@@ -1972,8 +1972,122 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         matches!((to_orig(a), to_orig(b)), (Some(oa), Some(ob)) if oa == ob)
     }
 
-    /// Every component of `s` outlives `region`.
+    /// Lockstep resolved-tree match between two substituted `Side`s (`cand` and `cur`),
+    /// resolving `PNode::Param` nodes through their environments at every step instead of
+    /// assuming flat `slots.len()` equality (so `<I as SliceIndex<[Spanned<DeValue<'i>>]>>::Output`
+    /// with 1 syntactic slot matches `<I as SliceIndex<[T]>>::Output` with 0 syntactic slots when
+    /// `T` is bound in `impl_env` to `Spanned<DeValue<'?x>>`).
+    ///
+    /// When `fallback` is `Some((out, len))`, mismatched slots `(sr, cr)` where `sr` is a
+    /// universal/static region (`Reg::Owner(_) | Reg::Static`) and `cr` is an inference
+    /// origin/slot (`Reg::Origin(_) | Reg::Slot(_)`) are recorded into `out[..*len]` so the
+    /// caller can equate them invariantly by type congruence. Returns `Some(true)` if every
+    /// resolved slot already satisfied `reg_eq`, `Some(false)` if fallback pairs were recorded,
+    /// and `None` if the two sides do not match.
+    fn match_resolved_alias_sides(
+        &self,
+        cand: Side<'c>,
+        cur: Side<'c>,
+        mut fallback: Option<(&mut [(Reg, Reg); 16], &mut usize)>,
+    ) -> Option<bool> {
+        const MAX_FRAMES: usize = 64;
+        let mut stack: [Option<(Side<'c>, Side<'c>, u32)>; MAX_FRAMES] = [None; MAX_FRAMES];
+        let mut sp = 1usize;
+        if let Some(slot) = stack.get_mut(0) {
+            *slot = Some((cand, cur, 0));
+        }
+        let mut budget = MOST_WALK_STEPS;
+        let mut all_eq = true;
+        if let Some((_, len)) = fallback.as_mut() {
+            **len = 0;
+        }
+        while let Some(top) = sp.checked_sub(1) {
+            sp = top;
+            let Some((sa, sb, d)) = stack.get(top).copied().flatten() else {
+                return None;
+            };
+            if d > MOST_WALK_DEPTH || budget == 0 {
+                return None;
+            }
+            budget -= 1;
+            let (Ok(Resolved::Side(sa)), Ok(Resolved::Side(sb))) = (self.resolve(sa), self.resolve(sb)) else {
+                return None;
+            };
+            let (Ok(na), Ok(nb)) = (self.node(sa), self.node(sb)) else {
+                return None;
+            };
+            if is_const(na) && is_const(nb) {
+                continue;
+            }
+            if !head_eq(na, nb) {
+                return None;
+            }
+            if self.fits(sa).is_err() || self.fits(sb).is_err() {
+                return None;
+            }
+            let (Ok(oa), Ok(ob)) = (self.own(sa), self.own(sb)) else {
+                return None;
+            };
+            if oa != ob {
+                return None;
+            }
+            for k in 0..oa.get() {
+                let (Ok(RegAt::Known(ra)), Ok(RegAt::Known(rb))) = (self.slot(sa, k), self.slot(sb, k)) else {
+                    return None;
+                };
+                if self.reg_eq(ra, rb) {
+                    continue;
+                }
+                let Some((pairs, len)) = fallback.as_mut() else {
+                    return None;
+                };
+                if !matches!(ra, Reg::Owner(_) | Reg::Static) || !matches!(rb, Reg::Origin(_) | Reg::Slot(_)) {
+                    return None;
+                }
+                let Some(slot) = pairs.get_mut(**len) else {
+                    return None;
+                };
+                *slot = (ra, rb);
+                **len += 1;
+                all_eq = false;
+            }
+            let (Ok(ka), Ok(kb)) = (self.kids_of(sa), self.kids_of(sb)) else {
+                return None;
+            };
+            if ka.len() != kb.len() {
+                return None;
+            }
+            if ka.len() > 0 {
+                let (Some((_, mut a_rest)), Some((_, mut b_rest))) = (sa.slots.split(oa), sb.slots.split(ob)) else {
+                    return None;
+                };
+                for k in 0..ka.len() {
+                    let Ok((ca, na_rest)) = self.kid(sa, &ka, a_rest, k) else {
+                        return None;
+                    };
+                    let Ok((cb, nb_rest)) = self.kid(sb, &kb, b_rest, k) else {
+                        return None;
+                    };
+                    a_rest = na_rest;
+                    b_rest = nb_rest;
+                    let Some(slot) = stack.get_mut(sp) else {
+                        return None;
+                    };
+                    *slot = Some((ca, cb, d + 1));
+                    sp += 1;
+                }
+            }
+        }
+        Some(all_eq)
+    }
+
+    /// Whether two alias `Side`s denote the same type and regions (first checking the exact
+    /// resolved lockstep walk across bound type parameters, then falling back to flat-slot
+    /// normalized equality when a nested alias normalizes).
     fn alias_side_eq(&mut self, a: Side<'c>, b: Side<'c>) -> bool {
+        if self.match_resolved_alias_sides(a, b, None) == Some(true) {
+            return true;
+        }
         let Some(n) = a.slots.len() else { return false };
         b.slots.len() == Some(n)
             && self.erased_sides(a, b)
@@ -2032,31 +2146,17 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         false
     }
 
-    /// Extract a slot-equating fallback candidate `(rhs_reg, cand_slots, nslots)` when `cand`
-    /// (from `owner.clauses()` or `owner.sig()`) has the exact same raw syntactic alias tree as
-    /// `cur` (`erased_sides_raw`), carries universal/static slots, and every slot of `cur` either
-    /// already equals `cand`'s slot or is an inference origin/slot that can be equated invariantly
-    /// by type congruence.
-    fn alias_slot_fallback_cand(&self, cand: Side<'c>, cur: Side<'c>, rhs_reg: Reg) -> Option<(Reg, [Reg; 16], usize)> {
-        let n = cand.slots.len()?;
-        let n_usize = usize::try_from(n.get()).ok()?;
-        if n_usize == 0 || n_usize > 16 || cur.slots.len() != Some(n) || !self.erased_sides_raw(cand, cur) {
-            return None;
+    /// Extract a slot-equating fallback candidate `(rhs_reg, resolved_pairs, npairs)` when `cand`
+    /// (from `owner.clauses()` or `owner.sig()`) matches `cur` through resolved `Param`s, carries
+    /// universal/static slots, and every mismatched slot of `cur` is an inference origin/slot
+    /// that can be equated invariantly with `cand`'s resolved slot by type congruence.
+    fn alias_slot_fallback_cand(&self, cand: Side<'c>, cur: Side<'c>, rhs_reg: Reg) -> Option<(Reg, [(Reg, Reg); 16], usize)> {
+        let mut pairs = [(Reg::Static, Reg::Static); 16];
+        let mut len = 0usize;
+        match self.match_resolved_alias_sides(cand, cur, Some((&mut pairs, &mut len))) {
+            Some(false) if len > 0 => Some((rhs_reg, pairs, len)),
+            _ => None,
         }
-        let mut regs = [Reg::Static; 16];
-        for k in 0..n.get() {
-            let Ok(RegAt::Known(sr)) = self.slot(cand, k) else { return None };
-            let Ok(RegAt::Known(cr)) = self.slot(cur, k) else { return None };
-            if !matches!(sr, Reg::Owner(_) | Reg::Static) {
-                return None;
-            }
-            if !(self.reg_eq(sr, cr) || matches!(cr, Reg::Origin(_) | Reg::Slot(_))) {
-                return None;
-            }
-            let ki = usize::try_from(k).ok()?;
-            *regs.get_mut(ki)? = sr;
-        }
-        Some((rhs_reg, regs, n_usize))
     }
 
     /// Whether `cur` (an unselected alias) is already assumed to outlive some region `rhs_reg`
@@ -2071,8 +2171,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             Some(Some(prev)) if prev == r => {}
             _ => *unique = Some(None),
         };
-        let mut unique_fallback: Option<Option<(Reg, [Reg; 16], usize)>> = None;
-        let record_fallback = |unique: &mut Option<Option<(Reg, [Reg; 16], usize)>>, cand: (Reg, [Reg; 16], usize)| match *unique {
+        let mut unique_fallback: Option<Option<(Reg, [(Reg, Reg); 16], usize)>> = None;
+        let record_fallback = |unique: &mut Option<Option<(Reg, [(Reg, Reg); 16], usize)>>, cand: (Reg, [(Reg, Reg); 16], usize)| match *unique {
             None => *unique = Some(Some(cand)),
             Some(Some(prev)) if prev.0 == cand.0 && prev.2 == cand.2 && prev.1.get(..prev.2) == cand.1.get(..cand.2) => {}
             _ => *unique = Some(None),
@@ -2192,7 +2292,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     let rhs_reg = if rhs == Region::Static { Reg::Static } else { Reg::Owner(rhs) };
                     let c = Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: oenv } };
                     if self.alias_side_eq(c, cur) {
-                        if rhs_reg == Reg::Static || rhs_reg == region {
+                        if rhs_reg == Reg::Static || self.reg_eq(rhs_reg, region) {
                             self.outlives(cur.ty, rhs_reg, region)?;
                             return Ok(true);
                         }
@@ -2253,7 +2353,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         if matches!(n, PNode::Alias { .. }) {
                             if let Some(rhs_reg) = under {
                                 if self.alias_side_eq(s, cur) {
-                                    if rhs_reg == Reg::Static || rhs_reg == region {
+                                    if rhs_reg == Reg::Static || self.reg_eq(rhs_reg, region) {
                                         direct_hit = Some(rhs_reg);
                                         break;
                                     }
@@ -2330,18 +2430,14 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             self.outlives(cur.ty, rhs_reg, region)?;
             return Ok(true);
         }
-        if matches!(region, Reg::Origin(_) | Reg::Slot(_))
-            && unique_rhs.is_none()
-            && let Some(Some((cand_rhs, cand_slots, nslots))) = unique_fallback
+        if unique_rhs.is_none()
+            && let Some(Some((cand_rhs, cand_pairs, npairs))) = unique_fallback
+            && (matches!(region, Reg::Origin(_) | Reg::Slot(_)) || cand_rhs == Reg::Static || self.reg_eq(cand_rhs, region))
             && self.cur_has_non_static_caller_param(cur, clauses)
         {
-            for k in 0..nslots {
-                if let (Some(&sr), Ok(k_u32)) = (cand_slots.get(k), u32::try_from(k))
-                    && let Ok(RegAt::Known(cr)) = self.slot(cur, k_u32)
-                {
-                    self.outlives(cur.ty, sr, cr)?;
-                    self.outlives(cur.ty, cr, sr)?;
-                }
+            for &(sr, cr) in cand_pairs.get(..npairs).unwrap_or(&[]) {
+                self.outlives(cur.ty, sr, cr)?;
+                self.outlives(cur.ty, cr, sr)?;
             }
             self.outlives(cur.ty, cand_rhs, region)?;
             return Ok(true);

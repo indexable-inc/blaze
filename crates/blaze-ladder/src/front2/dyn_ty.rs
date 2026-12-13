@@ -16,7 +16,7 @@ use blaze_typeck::dyn_compat::{FnFacts, MemberShape, Receiver, Unread};
 use blaze_typeck::{ItemKey, List, Name, PClause, PNode, PTy, PathIdx, PortableTys};
 
 use super::preds::{lifetimes_only, segment_args};
-use super::types::{Bounded, Builder, Env, Heads, Why, children, children_of, intern, intern_list, path_texts, path_texts_of, subst, subst_clause};
+use super::types::{Bounded, Builder, Env, Heads, SHADOW_BASE, Why, children, children_of, intern, intern_list, path_texts, path_texts_of, subst, subst_clause};
 use super::source::NamesSource;
 use crate::resolve::{Ns, Paths};
 
@@ -244,6 +244,38 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// through the supertraits), an `ExAuto` per auto trait (an auto trait by its own head), the
     /// lifetime dropped; `Fn(A, B) -> C` is `Fn<(A, B)>` with `Output = C` (`()` when no `->`).
     pub(super) fn dyn_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, bounds: lf::List, kids: &[PTy], r: Range) -> Result<PTy, Why> {
+        self.dyn_ty_inner(tys, env, v, bounds, kids, None, r)
+    }
+
+    /// Like [`Self::dyn_ty`], for `dyn_regions`'s shadow pass where `kids` holds
+    /// `Param(SHADOW_BASE + k)` placeholders for `real_kids[k]`: supertrait projections whose
+    /// un-shadowed `(owner, name, args, term)` already appear in an explicit binding are deduped
+    /// identically to the real pass so `shadow` and `made` stay aligned.
+    #[expect(clippy::too_many_arguments, reason = "trait object shadow pass with real_kids for exact supertrait projection dedup")]
+    pub(super) fn dyn_ty_shadow(
+        &self,
+        tys: &mut PortableTys<'_>,
+        env: &Env<'_>,
+        v: &ZirBodyView<'_>,
+        bounds: lf::List,
+        kids: &[PTy],
+        real_kids: &[PTy],
+        r: Range,
+    ) -> Result<PTy, Why> {
+        self.dyn_ty_inner(tys, env, v, bounds, kids, Some(real_kids), r)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "trait object bounds, lowered kids, optional shadow-to-real map, and span")]
+    fn dyn_ty_inner(
+        &self,
+        tys: &mut PortableTys<'_>,
+        env: &Env<'_>,
+        v: &ZirBodyView<'_>,
+        bounds: lf::List,
+        kids: &[PTy],
+        real_kids: Option<&[PTy]>,
+        r: Range,
+    ) -> Result<PTy, Why> {
         // `Self` of the trait object while its arguments are made: no parameter has this index,
         // so a default naming `Self` is seen (E0393) instead of read as some type.
         let erased = intern(tys, PNode::Param(u32::MAX))?;
@@ -271,7 +303,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         if at != kids.len() {
             return Err(Why::Program("a trait object's argument types are not all read".into(), r));
         }
-        self.finish_dyn(tys, principal, &mut preds, erased, r)
+        self.finish_dyn(tys, principal, &mut preds, erased, real_kids, r)
     }
 
     /// A Rust 2015/2018 bare trait object written as a single path without `dyn` (`&Error`,
@@ -306,6 +338,40 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         is_alias: bool,
         args: &[PTy],
         extra_given: &[PTy],
+        r: Range,
+    ) -> Result<PTy, Why> {
+        self.bare_dyn_ty_inner(tys, v, p, segs, found_key, is_alias, args, extra_given, None, r)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "bare trait object shadow pass with real_kids for exact supertrait projection dedup")]
+    pub(super) fn bare_dyn_ty_with_extra_shadow(
+        &self,
+        tys: &mut PortableTys<'_>,
+        v: &ZirBodyView<'_>,
+        p: PathIdx,
+        segs: &[lf::Segment],
+        found_key: LibKey,
+        is_alias: bool,
+        args: &[PTy],
+        extra_given: &[PTy],
+        real_kids: &[PTy],
+        r: Range,
+    ) -> Result<PTy, Why> {
+        self.bare_dyn_ty_inner(tys, v, p, segs, found_key, is_alias, args, extra_given, Some(real_kids), r)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one bare trait object path, its segments, target, written args, extra default args, and optional shadow map")]
+    fn bare_dyn_ty_inner(
+        &self,
+        tys: &mut PortableTys<'_>,
+        v: &ZirBodyView<'_>,
+        p: PathIdx,
+        segs: &[lf::Segment],
+        found_key: LibKey,
+        is_alias: bool,
+        args: &[PTy],
+        extra_given: &[PTy],
+        real_kids: Option<&[PTy]>,
         r: Range,
     ) -> Result<PTy, Why> {
         let Some((last, before)) = segs.split_last() else {
@@ -375,7 +441,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let mut principal: Option<(LibKey, List)> = None;
         let mut preds: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(alloc);
         self.add_dyn_bound(tys, target, &given, &binds, erased, r, shown, r, &mut principal, &mut preds)?;
-        self.finish_dyn(tys, principal, &mut preds, erased, r)
+        self.finish_dyn(tys, principal, &mut preds, erased, real_kids, r)
     }
 
     /// Processes one resolved bound (`Bounded::Trait` or `Bounded::Alias`) of a trait object
@@ -498,6 +564,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         principal: Option<(LibKey, List)>,
         preds: &mut blaze_own::Vec<PTy, A>,
         erased: PTy,
+        real_kids: Option<&[PTy]>,
         r: Range,
     ) -> Result<PTy, Why> {
         // Materialize associated-type equalities implied by the principal's supertraits
@@ -537,7 +604,11 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     }
                     let rest = intern_list(tys, &rest_v)?;
                     let ex = intern(tys, PNode::ExProj { trait_: owner, name, args: rest, term })?;
-                    if !preds.iter().any(|x| *x == ex) {
+                    let covered = preds.iter().any(|&x| {
+                        x == ex
+                            || real_kids.is_some_and(|rk| unshadow_pty_eq(tys.view(), x, ex, rk))
+                    });
+                    if !covered {
                         preds.push(ex);
                     }
                 }
@@ -581,4 +652,131 @@ pub(super) fn is_self(v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<bool, Why> {
     let lf::TypeRef::Path(p) = v.ty(t)? else { return Ok(false) };
     let segs = v.segments(v.path(p)?)?;
     Ok(segs.len() == 1 && lf::Segment::decode(segs[0])?.kind == lf::SegKind::SelfTy)
+}
+
+/// Structural equality of two `PTy`s in `tys` after replacing any `Param(SHADOW_BASE + k)`
+/// placeholder with `real_kids[k]`, zero-allocation and bounded for `finish_dyn`'s shadow pass.
+fn unshadow_pty_eq(tys: blaze_typeck::PTys<'_>, a: PTy, b: PTy, real_kids: &[PTy]) -> bool {
+    const MAX_STACK: usize = 64;
+    const MAX_STEPS: u32 = 256;
+    let resolve = |t: PTy| -> PTy {
+        if let Ok(PNode::Param(p)) = tys.node(t)
+            && let Some(off) = p.checked_sub(SHADOW_BASE)
+            && let Ok(k) = usize::try_from(off)
+            && let Some(&real) = real_kids.get(k)
+        {
+            return real;
+        }
+        t
+    };
+    let push_pair = |stack: &mut [(PTy, PTy); MAX_STACK], len: &mut usize, pa: PTy, pb: PTy| -> bool {
+        let Some(slot) = stack.get_mut(*len) else {
+            return false;
+        };
+        *slot = (pa, pb);
+        *len += 1;
+        true
+    };
+    let push_list = |stack: &mut [(PTy, PTy); MAX_STACK], len: &mut usize, la: List, lb: List| -> bool {
+        let (Ok(xa), Ok(xb)) = (tys.list(la), tys.list(lb)) else {
+            return false;
+        };
+        if xa.len() != xb.len() || *len + xa.len() > MAX_STACK {
+            return false;
+        }
+        for (&ea, &eb) in xa.iter().zip(xb.iter()) {
+            if !push_pair(stack, len, ea, eb) {
+                return false;
+            }
+        }
+        true
+    };
+    let mut stack = [(a, b); MAX_STACK];
+    let mut len = 1usize;
+    let mut steps = 0u32;
+    while len > 0 {
+        len -= 1;
+        steps += 1;
+        if steps > MAX_STEPS {
+            return false;
+        }
+        let Some(&(ra, rb)) = stack.get(len) else {
+            return false;
+        };
+        let (ca, cb) = (resolve(ra), resolve(rb));
+        if ca == cb {
+            continue;
+        }
+        let (Ok(na), Ok(nb)) = (tys.node(ca), tys.node(cb)) else {
+            return false;
+        };
+        let ok = match na {
+            PNode::Bool => matches!(nb, PNode::Bool),
+            PNode::Char => matches!(nb, PNode::Char),
+            PNode::Str => matches!(nb, PNode::Str),
+            PNode::Never => matches!(nb, PNode::Never),
+            PNode::Int(x) => matches!(nb, PNode::Int(y) if x == y),
+            PNode::Uint(x) => matches!(nb, PNode::Uint(y) if x == y),
+            PNode::Float(x) => matches!(nb, PNode::Float(y) if x == y),
+            PNode::Param(x) => matches!(nb, PNode::Param(y) if x == y),
+            PNode::ConstParam(x) => matches!(nb, PNode::ConstParam(y) if x == y),
+            PNode::Foreign(x) => matches!(nb, PNode::Foreign(y) if x == y),
+            PNode::ExAuto(x) => matches!(nb, PNode::ExAuto(y) if x == y),
+            PNode::Ref(ma, ia) => matches!(nb, PNode::Ref(mb, ib) if ma == mb && push_pair(&mut stack, &mut len, ia, ib)),
+            PNode::Ptr(ma, ia) => matches!(nb, PNode::Ptr(mb, ib) if ma == mb && push_pair(&mut stack, &mut len, ia, ib)),
+            PNode::OutRef(ia) => matches!(nb, PNode::OutRef(ib) if push_pair(&mut stack, &mut len, ia, ib)),
+            PNode::Slice(ia) => matches!(nb, PNode::Slice(ib) if push_pair(&mut stack, &mut len, ia, ib)),
+            PNode::Array(ia, la) => matches!(
+                nb,
+                PNode::Array(ib, lb) if push_pair(&mut stack, &mut len, ia, ib) && push_pair(&mut stack, &mut len, la, lb)
+            ),
+            PNode::Pat(ia, ra) => matches!(
+                nb,
+                PNode::Pat(ib, rb) if push_pair(&mut stack, &mut len, ia, ib) && push_list(&mut stack, &mut len, ra, rb)
+            ),
+            PNode::Tuple(la) => matches!(nb, PNode::Tuple(lb) if push_list(&mut stack, &mut len, la, lb)),
+            PNode::Union(la) => matches!(nb, PNode::Union(lb) if push_list(&mut stack, &mut len, la, lb)),
+            PNode::Dynamic(la) => matches!(nb, PNode::Dynamic(lb) if push_list(&mut stack, &mut len, la, lb)),
+            PNode::Record(sa, la) => matches!(nb, PNode::Record(sb, lb) if sa == sb && push_list(&mut stack, &mut len, la, lb)),
+            PNode::Adt(ka, la) => matches!(nb, PNode::Adt(kb, lb) if ka == kb && push_list(&mut stack, &mut len, la, lb)),
+            PNode::Opaque(ka, la) => matches!(nb, PNode::Opaque(kb, lb) if ka == kb && push_list(&mut stack, &mut len, la, lb)),
+            PNode::FnDef(ka, la) => matches!(nb, PNode::FnDef(kb, lb) if ka == kb && push_list(&mut stack, &mut len, la, lb)),
+            PNode::ExTrait(ka, la) => matches!(nb, PNode::ExTrait(kb, lb) if ka == kb && push_list(&mut stack, &mut len, la, lb)),
+            PNode::FnPtr(la, ha) => matches!(nb, PNode::FnPtr(lb, hb) if ha == hb && push_list(&mut stack, &mut len, la, lb)),
+            PNode::Alias { trait_: ta, name: na_n, args: la } => matches!(
+                nb,
+                PNode::Alias { trait_: tb, name: nb_n, args: lb } if ta == tb && na_n == nb_n && push_list(&mut stack, &mut len, la, lb)
+            ),
+            PNode::ExProj { trait_: ta, name: na_n, args: la, term: term_a } => matches!(
+                nb,
+                PNode::ExProj { trait_: tb, name: nb_n, args: lb, term: term_b }
+                    if ta == tb
+                        && na_n == nb_n
+                        && push_pair(&mut stack, &mut len, term_a, term_b)
+                        && push_list(&mut stack, &mut len, la, lb)
+            ),
+            PNode::Closure { owner: oa, ordinal: da, args: la } => matches!(
+                nb,
+                PNode::Closure { owner: ob, ordinal: db, args: lb } if oa == ob && da == db && push_list(&mut stack, &mut len, la, lb)
+            ),
+            PNode::Coroutine { owner: oa, ordinal: da, args: la } => matches!(
+                nb,
+                PNode::Coroutine { owner: ob, ordinal: db, args: lb } if oa == ob && da == db && push_list(&mut stack, &mut len, la, lb)
+            ),
+            PNode::Future(ea, out_a, int_a) => matches!(
+                nb,
+                PNode::Future(eb, out_b, int_b)
+                    if ea == eb && push_pair(&mut stack, &mut len, out_a, out_b) && push_pair(&mut stack, &mut len, int_a, int_b)
+            ),
+            PNode::ConstValue { ty: ta, bits: ba } => matches!(
+                nb,
+                PNode::ConstValue { ty: tb, bits: bb } if ba == bb && push_pair(&mut stack, &mut len, ta, tb)
+            ),
+            PNode::Infer | PNode::Error => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
