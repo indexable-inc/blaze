@@ -318,6 +318,18 @@ mod os {
             .access_mode(READ_CONTROL)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?;
+        handle_access(&file, gate, WRITES)
+    }
+
+    pub(super) fn require_private_handle(file: &std::fs::File) -> io::Result<()> {
+        let gate = Gate(user()?);
+        match handle_access(file, &gate, u32::MAX)? {
+            Access::Alone => Ok(()),
+            _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        }
+    }
+
+    fn handle_access(file: &std::fs::File, gate: &Gate, refused: u32) -> io::Result<Access> {
         let user = gate.user();
         let (mut owner, mut list): (PSID, *mut ACL) = (ptr::null_mut(), ptr::null_mut());
         let mut descriptor = ptr::null_mut();

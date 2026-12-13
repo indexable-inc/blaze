@@ -26,6 +26,8 @@
 //! machines' allocator `'a` as it is taken (blaze-own has no move between the two).
 
 use core::{fmt, time::Duration};
+#[cfg(unix)]
+use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
 use blaze_core::chan::{self, Receiver, Sender};
 use blaze_http::{
@@ -40,7 +42,7 @@ use crate::{
     http3,
     name::ObjectName,
     s3,
-    settings::{Credentials, FileWhy, Place, Settings, TRANSPORT_SETTING, Transport, as_path, joined, read_whole},
+    settings::{Credentials, FileWhy, Place, Settings, TRANSPORT_SETTING, Transport, as_path, joined, read_secret},
 };
 
 /// The most bytes an S3 answer that is not an object may be (XML of a multipart upload).
@@ -438,6 +440,10 @@ impl<'a, 'c> HttpBucket<'a, 'c> {
         #[cfg(not(unix))]
         let places = blaze_http::roots::Places::default();
         let driver = |what: &'static str, why: &dyn fmt::Display| Failure::Misused(Misuse::Driver { what, why: format_in!(alloc, "{why}") });
+        let places = blaze_http::roots::Places {
+            cert_file: var(env, "SSL_CERT_FILE").map_err(|e| driver("SSL_CERT_FILE", &e))?,
+            cert_dir: var(env, "SSL_CERT_DIR").map_err(|e| driver("SSL_CERT_DIR", &e))?,
+        };
         let tls = blaze_http::roots::system(places, alloc).map_err(|e| driver("the cache's HTTP client (the machine's TLS roots)", &e))?;
         let proxies = Proxies::from_vars(
             |name, put| put(env.get(OsStr::from_text(name)).map(|it| it.to_str().map_or(Var::NotUnicode, Var::Text))),

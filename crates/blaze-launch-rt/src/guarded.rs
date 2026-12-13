@@ -100,9 +100,9 @@ pub(crate) fn format<'a>(alloc: Alloc<'a>, args: core::fmt::Arguments<'_>) -> Gu
     text
 }
 
-// Unlike a teardown function pointer mentioning T, ManuallyDrop preserves T's
-// own variance. In particular it cannot make an invariant container covariant
-// in its elements. RunMode needs this owner on all supported targets.
+// A teardown function pointer mentioning T would make owners invariant in the
+// lifetimes of their elements. Wrapping in ManuallyDrop keeps both T and 'a
+// covariant while shielding enclosing structs from transitive linearity.
 pub(crate) struct Covariant<'a, T: for<'b> DropWith<Alloc<'b>>>(ManuallyDrop<(T, Alloc<'a>)>);
 
 impl<'a, T: for<'b> DropWith<Alloc<'b>>> Covariant<'a, T> {

@@ -19,6 +19,33 @@ fn a_missing_directory_is_made_and_is_the_users_alone() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn secrets_refuse_even_read_only_access_by_others() {
+    use std::{fs::File, io::ErrorKind, process::Command};
+
+    use super::check_secret_file;
+
+    let (root, _, _) = store("secret");
+    let path = root.join("empty");
+    let writer = File::create_new(&path).unwrap();
+    let change = |args: &[&str]| {
+        let status = Command::new("icacls.exe").arg(&path).args(args).status().unwrap();
+        assert!(status.success(), "icacls {args:?} failed: {status}");
+    };
+    // Use SIDs so the test works independent of the OS language. Grant only OWNER RIGHTS.
+    change(&["/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
+    check_secret_file(&writer).unwrap();
+    let reader = File::open(&path).unwrap();
+    check_secret_file(&reader).unwrap();
+
+    // Allow Everyone to read. Both handles must see the change before any bytes pass.
+    change(&["/grant", "*S-1-1-0:R"]);
+    for file in [&reader, &writer] {
+        assert_eq!(check_secret_file(file).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::{os::unix::fs::PermissionsExt as _, path::Path};
