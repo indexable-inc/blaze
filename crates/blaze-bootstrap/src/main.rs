@@ -233,8 +233,11 @@ fn drive<'a>(
     let trace = check_items.is_some() || (package == Some("blaze-cli") && !args.print_closure);
     let phase = |name: &str| -> Result<(), BootstrapError<'a>> {
         if trace {
-            write_err(&format!("blaze-bootstrap: phase={name}\n"))
-                .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))?;
+            write_err(&format!(
+                "blaze-bootstrap: phase={name}\nblaze-bootstrap: arena_used_bytes={} arena_held_bytes={}\n",
+                arena.used(), arena.held(),
+            ))
+            .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))?;
         }
         Ok(())
     };
