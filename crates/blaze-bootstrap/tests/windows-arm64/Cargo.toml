@@ -8,4 +8,4 @@ edition = "2024"
 
 [[bin]]
 name = "windows-arm64"
-path = "main.rs"
+path = "program.rs"
