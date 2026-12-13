@@ -10,6 +10,11 @@ extern "C" fn goodbye() {
     println!("hello from Windows ARM64");
 }
 
+// On Windows the CLI's served-process endpoint contains Infallible.
+struct Endpoint {
+    _never: core::convert::Infallible,
+}
+
 // The exit code also checks the target layout in the pinned sysroot.
 #[cfg(all(windows, target_arch = "aarch64", target_env = "msvc"))]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
@@ -21,6 +26,10 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     }
     if argc < 1 || argv.is_null() || unsafe { (*argv).is_null() || !(*argv.add(argc as usize)).is_null() } {
         return 4;
+    }
+    let mut endpoint: Option<Endpoint> = None;
+    if endpoint.as_ref().is_some() || endpoint.as_mut().is_some() {
+        return 7;
     }
     if argc != 1 {
         if argc != 4 {
