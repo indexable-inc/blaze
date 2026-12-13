@@ -23,6 +23,20 @@ enum MaybeHandle {
     None,
 }
 
+// An as_ref-style match still type-checks a borrow of the absent variant.
+// The layout has no address for that field when T is uninhabited.
+enum Never {}
+enum Value<T> { Present(T), Empty }
+
+impl<T> Value<T> {
+    fn as_ref(&self) -> Value<&T> {
+        match *self {
+            Value::Present(ref value) => Value::Present(value),
+            Value::Empty => Value::Empty,
+        }
+    }
+}
+
 fn answer(x: i32) -> i32 {
     // Like std's Windows utf16! macro, a local array bound names a sibling constant.
     const MASKS: [i32; LEN] = [2];
@@ -36,5 +50,12 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     if size_of::<MaybeHandle>() != 8 {
         return 1;
     }
-    answer(40)
+    let absent: Value<Never> = Value::Empty;
+    if let Value::Present(_) = absent.as_ref() {
+        return 2;
+    }
+    match Value::Present(40).as_ref() {
+        Value::Present(n) => answer(*n),
+        Value::Empty => 3,
+    }
 }
