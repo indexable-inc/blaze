@@ -1238,6 +1238,16 @@ mod tests {
     }
 
     #[test]
+    fn control_loop_observes_stop_even_at_an_expired_deadline() {
+        let heap = blaze_own::testing::heap();
+        let shared = test_shared(heap.shared());
+        assert!(shared.wait_timeout(Duration::ZERO).is_none());
+        shared.stop();
+        assert!(shared.is_stopping());
+        assert!(matches!(shared.wait_timeout(Duration::ZERO), Some(Event::Stop)));
+    }
+
+    #[test]
     fn stop_and_wait_wakes_on_control_exit_guard_and_avoids_self_deadlock() {
         let heap = blaze_own::testing::heap();
         let shared = Arc::new(test_shared(heap.shared()));
