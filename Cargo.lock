@@ -2698,6 +2698,7 @@ dependencies = [
  "blaze-sim",
  "blaze-surface",
  "blaze-text",
+ "blaze-toolchain",
  "blaze-zir",
  "edition",
 ]

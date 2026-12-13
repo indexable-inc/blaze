@@ -83,6 +83,7 @@ use blaze_script::{
     read_text_lossy, run_within,
 };
 use blaze_sha256::Sha256;
+use blaze_toolchain::{ToolchainId, ToolchainView};
 
 const SCRIPT: &str = "smoke";
 /// The quote's first line; the number is its format's version, raised on any change to it.
@@ -574,7 +575,70 @@ struct Smoke {
     root: PathBuf,
     /// This script's own HOME and PATH, the only variables handed on.
     home_dir: OsString,
+    /// Caller's ambient toolchain shelf (`${BLAZE_HOME:-$HOME/.blaze}/toolchain`), read-only
+    /// source for seeding each project's fresh `BLAZE_HOME/toolchain` with the checkout's `PINNED`
+    /// manifest and referenced packs without symlinks (`O_NOFOLLOW`) or remote 404 fetches.
+    ambient_toolchain_dir: PathBuf,
     path: OsString,
+}
+
+/// Seeds `dst_toolchain` with ONLY the checkout's `PINNED` toolchain manifest and its verified
+/// referenced packs from `src_toolchain` (hardlinking on the same filesystem, falling back to
+/// copying across devices so `openat2(RESOLVE_NO_SYMLINKS)` in `HomeShelf` works cleanly).
+/// Returns `Ok(true)` when the full pinned shelf was seeded, `Ok(false)` when `PINNED` or any
+/// referenced pack is absent in `src_toolchain` (leaving `blaze` to cut/fetch as usual).
+fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst_toolchain: &Path) -> Result<bool, String> {
+    let pinned_path = root.join("crates/blaze-toolchain/PINNED");
+    let raw_pin = match std::fs::read_to_string(&pinned_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", pinned_path.display())),
+    };
+    let pin_hex = raw_pin.trim();
+    let mut expected_bytes = [0u8; 32];
+    if pin_hex.len() != 64 || !matches!(blaze_hex::decode_into(pin_hex.as_bytes(), &mut expected_bytes), Ok(32)) {
+        return Err(format!("{}: invalid PINNED toolchain hex `{pin_hex}`", pinned_path.display()));
+    }
+    let expected_id = ToolchainId(expected_bytes);
+    let src_manifest = src_toolchain.join(pin_hex);
+    let manifest_bytes = match std::fs::read(&src_manifest) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
+    };
+    let Ok(view) = ToolchainView::open(&manifest_bytes, expected_id) else {
+        return Ok(false);
+    };
+    let mut pack_names: Vec<String, Global> = Vec::new_in(Global);
+    for krate in view.crates() {
+        let hex_name = blaze_hex::Hex(&krate.pack).to_string();
+        if !pack_names.iter().any(|seen| seen == &hex_name) {
+            if !src_toolchain.join(&hex_name).is_file() {
+                return Ok(false);
+            }
+            pack_names.push(hex_name);
+        }
+    }
+    std::fs::create_dir_all(dst_toolchain).map_err(|e| format!("{}: {e}", dst_toolchain.display()))?;
+    let link_or_copy = |name: &str| -> Result<(), String> {
+        let src = src_toolchain.join(name);
+        let dst = dst_toolchain.join(name);
+        if dst.is_file() {
+            return Ok(());
+        }
+        match std::fs::hard_link(&src, &dst) {
+            Ok(()) => Ok(()),
+            Err(_) => std::fs::copy(&src, &dst)
+                .map(|_| ())
+                .map_err(|e| format!("copying {} to {}: {e}", src.display(), dst.display())),
+        }
+    };
+    for pack in &pack_names {
+        link_or_copy(pack)?;
+    }
+    // Install the manifest last, matching `ensure.rs`'s atomic ordering invariant.
+    link_or_copy(pin_hex)?;
+    Ok(true)
 }
 
 impl Smoke {
@@ -706,7 +770,14 @@ impl Smoke {
     fn project(&self, project: &str, lines: &mut Vec<Line, Global>, failures: &mut Vec<String, Global>) {
         let dir = self.work.join(project);
         let home = self.work.join(format!("{project}-home"));
-        if let Err(why) = std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display())).and_then(|()| self.make(project, &dir)) {
+        if let Err(why) = std::fs::create_dir_all(&home)
+            .map_err(|e| format!("{}: {e}", home.display()))
+            .and_then(|()| {
+                let dst_toolchain = home.join(blaze_paths::home::names::TOOLCHAIN);
+                seed_pinned_toolchain_shelf(&self.root, &self.ambient_toolchain_dir, &dst_toolchain).map(|_| ())
+            })
+            .and_then(|()| self.make(project, &dir))
+        {
             fail(SCRIPT, &format!("{project}: the project could not be made: {why}"));
         }
         // The chain step that failed, when one has: the chain's later steps are skipped.
@@ -852,13 +923,21 @@ fn smoke(it: &Run) -> ! {
         fail(SCRIPT, &format!("the work directory {}: {e}", work.display()));
     }
     let work = canon("work", &it.work);
-    #[allow(clippy::disallowed_methods, reason = "a script hands its own HOME and PATH to the blaze it runs, and nothing else")]
-    let (home_dir, path) = (std::env::var_os("HOME"), std::env::var_os("PATH"));
+    #[allow(clippy::disallowed_methods, reason = "a script hands its own HOME and PATH to the blaze it runs, and resolves its ambient BLAZE_HOME toolchain shelf")]
+    let (home_dir, ambient_blaze_home, path) = (
+        std::env::var_os("HOME"),
+        std::env::var_os(blaze_paths::env_vars::BLAZE_HOME),
+        std::env::var_os("PATH"),
+    );
     let (Some(home_dir), Some(path)) = (home_dir, path) else { fail(SCRIPT, "HOME and PATH are set: the blaze under test gets both and nothing else") };
+    let ambient_toolchain_dir = match ambient_blaze_home.filter(|v| !v.is_empty()) {
+        Some(bh) => PathBuf::from(bh).join(blaze_paths::home::names::TOOLCHAIN),
+        None => PathBuf::from(&home_dir).join(blaze_paths::home::TOOLCHAIN),
+    };
     let (tree, dirty) = named_tree(&root).unwrap_or_else(|why| fail(SCRIPT, &why));
     let binary = hex(&sha256_file(&blaze).unwrap_or_else(|why| fail(SCRIPT, &why)));
     let cores = std::thread::available_parallelism().map_or(0, |it| u32::try_from(it.get()).unwrap_or(u32::MAX));
-    let run = Smoke { blaze, work: work.clone(), root, home_dir, path };
+    let run = Smoke { blaze, work: work.clone(), root, home_dir, ambient_toolchain_dir, path };
     let (mut lines, mut failures) = (Vec::new_in(Global), Vec::new_in(Global));
     for project in &it.projects {
         run.project(project, &mut lines, &mut failures);
@@ -1064,5 +1143,49 @@ mod tests {
         assert_eq!(archive_step_traces(&empty, &logs.join("hello-check")), Ok(()));
         assert!(!logs.join("hello-check.profile.txt").exists());
         assert!(!logs.join("hello-check.start.txt").exists());
+    }
+
+    #[test]
+    fn seed_pinned_toolchain_shelf_copies_only_manifest_and_referenced_packs() {
+        let tmp = blaze_script::TempDir::new("smoke-seed-tc-").expect("temp dir");
+        let root = tmp.path().join("repo");
+        let src_tc = tmp.path().join("ambient-tc");
+        let dst_tc = tmp.path().join("fresh-home/toolchain");
+        std::fs::create_dir_all(root.join("crates/blaze-toolchain")).expect("pinned dir");
+        std::fs::create_dir_all(&src_tc).expect("src tc dir");
+
+        let pack_digest = [0x42u8; 32];
+        let pack_hex = blaze_hex::Hex(&pack_digest).to_string();
+        let entry = blaze_toolchain::record::CrateIn {
+            name: "core",
+            version: "0.0.0",
+            edition: "2024",
+            lib: "core",
+            root: "src/lib.rs",
+            dir: "",
+            role: blaze_toolchain::Role::Core,
+            pack_kind: 3,
+            pack_len: 4,
+            pack: pack_digest,
+        };
+        let heap = blaze_own::testing::heap();
+        let manifest = blaze_toolchain::record::write(&[entry], &[], heap.alloc()).expect("write manifest");
+        let id = ToolchainView::id_of_bytes(&manifest);
+        let id_hex = id.hex().as_str().to_owned();
+
+        std::fs::write(root.join("crates/blaze-toolchain/PINNED"), format!("{id_hex}\n")).expect("write PINNED");
+        std::fs::write(src_tc.join(&id_hex), &manifest[..]).expect("write manifest");
+        std::fs::write(src_tc.join("unrelated-stale-pack"), b"stale").expect("write stale");
+
+        // Missing referenced pack -> returns Ok(false) and leaves dst untouched.
+        assert_eq!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc), Ok(false));
+        assert!(!dst_tc.exists());
+
+        // Present referenced pack -> seeds ONLY manifest + referenced pack, never unrelated files.
+        std::fs::write(src_tc.join(&pack_hex), b"pack").expect("write pack");
+        assert_eq!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc), Ok(true));
+        assert_eq!(std::fs::read(dst_tc.join(&id_hex)).expect("read dst manifest"), &manifest[..]);
+        assert_eq!(std::fs::read(dst_tc.join(&pack_hex)).expect("read dst pack"), b"pack");
+        assert!(!dst_tc.join("unrelated-stale-pack").exists());
     }
 }

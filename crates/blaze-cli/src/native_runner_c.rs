@@ -266,6 +266,7 @@ struct Setup {
 /// compile results cross worker threads there, native_c_tasks.rs `CTasksSetting::heap`).
 pub(crate) struct CTasks<'e, 'f> {
     home: Option<&'e str>,
+    home_root: Option<crate::store::HomeRoot<'e>>,
     /// The checkout's canonical root directory resolved once at the command's edge
     /// (`Served::root_text`), used to locate `Place::Checkout | Place::CheckoutDep` packages.
     checkout_root: Option<&'e str>,
@@ -284,6 +285,7 @@ impl<'e, 'f> CTasks<'e, 'f> {
     #[expect(clippy::too_many_arguments, reason = "command-edge capability bundle for deferred C/asm tasks")]
     pub(crate) fn new(
         home: Option<&'e str>,
+        home_root: Option<crate::store::HomeRoot<'e>>,
         checkout_root: Option<&'e str>,
         target: crate::graph::TargetTriple,
         sdk: TargetSdk<'e>,
@@ -293,13 +295,13 @@ impl<'e, 'f> CTasks<'e, 'f> {
         shelf_mode: ShelfMode,
         tls: TlsCertPlaces<'e>,
     ) -> CTasks<'e, 'f> {
-        CTasks { home, checkout_root, target, sdk, fs, workers, heap, shelf_mode, tls, setup: None, dirs: PackDirs::default() }
+        CTasks { home, home_root, checkout_root, target, sdk, fs, workers, heap, shelf_mode, tls, setup: None, dirs: PackDirs::default() }
     }
 
     /// The toolchain, set up once.
     fn setup<'w>(&mut self, cx: &Cx, scratch: &'w Frame) -> Result<&Setup, CTaskWhy<'w>> {
         if self.setup.is_none() {
-            self.setup = Some(set_up(cx, self.fs, self.home, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
+            self.setup = Some(set_up(cx, self.fs, self.home, self.home_root, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
         }
         Ok(self.setup.as_ref().expect("native_runner_c: set up just above"))
     }
@@ -356,6 +358,7 @@ fn set_up<'w>(
     cx: &Cx,
     fs: &bstd::fs::Fs,
     home: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     target: crate::graph::TargetTriple,
     sdk: TargetSdk<'_>,
     shelf_mode: ShelfMode,
@@ -493,17 +496,19 @@ fn set_up<'w>(
         .ok_or_else(|| CTaskWhy::Setup {
             words: kept_parts(scratch, &["the shelf ", setting.shelf.as_str(), " is not named by its digest"]),
         })?;
-    let mut area = String::from_str_in(home, alloc);
-    area.push('/');
-    area.push_str(crate::scripts::STORE_UNDER_HOME);
-    area.push('/');
-    area.push_str(blaze_build_script::outputs::FILE_AREA);
-    std::fs::create_dir_all(area.as_str())
-        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(area.as_str()), &e) })?;
-    let real = std::fs::canonicalize(area.as_str())
-        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(area.as_str()), &e) })?;
+    let area_path = home_root
+        .unwrap_or(crate::store::HomeRoot::UserHome(home))
+        .store_dir()
+        .join(blaze_build_script::outputs::FILE_AREA);
+    let area = area_path.to_str().ok_or_else(|| CTaskWhy::Setup {
+        words: "build-script file area path is not UTF-8",
+    })?;
+    std::fs::create_dir_all(area)
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(area), &e) })?;
+    let real = std::fs::canonicalize(area)
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(area), &e) })?;
     let real = real.to_str().ok_or_else(|| CTaskWhy::Setup {
-        words: kept_parts(scratch, &[area.as_str(), ": its real path is not UTF-8"]),
+        words: kept_parts(scratch, &[area, ": its real path is not UTF-8"]),
     })?;
     let area = String::from_str_in(real, alloc);
     let mut digest = Hasher::new("blaze-cli c tasks sdk root 1");
@@ -658,11 +663,11 @@ impl CStore for OnCStore<'_, '_, '_> {
 /// Requests are recorded in the sandbox's stable guest namespace. Keep the runner's CStore
 /// keys, which also cover the pinned toolchain and the files and directories actually read.
 fn cc_cache_for(
-    home: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     outputs: &OutputsRef<'_>,
     guest: GuestRoots<'_>,
 ) -> Option<OsCcCache> {
-    let home = Path::new(home?);
+    let store_dir = home_root?.store_dir();
     let roots = CcRoots {
         worktree_root: Path::new(if guest.package == blaze_expand::seen::PACKAGE_ROOT {
             blaze_expand::seen::PACKAGE_ROOT
@@ -696,7 +701,7 @@ fn cc_cache_for(
             cacheable = false;
         }
     }
-    cacheable.then(|| OsCcCache::new(home.join(blaze_paths::home::STORE)))
+    cacheable.then(|| OsCcCache::new(store_dir.join(crate::store::plain_place::STORE_ROOT)))
 }
 
 /// Where a crate's package files come from: either a fetched pack in the sources store, or a
@@ -822,7 +827,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         let Some(payload) = c_tasks_built::open_built(held.bytes) else {
             return Err(CTaskWhy::Built { words: kept(scratch, format_args!("the record at {key:?} is no built record (c_tasks_built.rs `BUILT_MAGIC`)")) });
         };
-        if built_stored_files_present(c.home, payload, alloc) {
+        if built_stored_files_present(c.home_root, payload) {
             let setup = c.setup.as_ref().expect("native_runner_c: set up above");
             if let Some(pin) = setup.linux_pin.as_ref()
                 && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
@@ -931,7 +936,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
         });
         return Err(CTaskWhy::Built { words: crate::work::held_str(text.as_str(), scratch) });
     }
-    let cc_cache = cc_cache_for(c.home, &outputs, roots);
+    let cc_cache = cc_cache_for(c.home_root, &outputs, roots);
     let mut on = OnCStore::new(store, &cx, cc_cache, setup.linux_pin.is_some(), alloc);
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
     let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, demand_text.as_slice(), &toolchain, &trees, &mut on, alloc);
@@ -993,7 +998,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
 /// `<home>/.blaze/build-script/files/<sha256>` with its recorded length.
 /// Auxiliary GC (`gc.rs`) evicts `v2/build-script/files` independently of the KV store, so a
 /// built record whose archive or process-tree blob was evicted must be treated as a cache miss.
-fn built_stored_files_present(home: Option<&str>, payload: &[u8], alloc: Alloc<'_>) -> bool {
+fn built_stored_files_present(home_root: Option<crate::store::HomeRoot<'_>>, payload: &[u8]) -> bool {
     let Some((_, record)) = crate::scripts::payload_parts(payload) else {
         return false;
     };
@@ -1004,16 +1009,14 @@ fn built_stored_files_present(home: Option<&str>, payload: &[u8], alloc: Alloc<'
     let Some(first) = stored.next() else {
         return true;
     };
-    let Some(home) = home else {
+    let Some(home_root) = home_root else {
         return false;
     };
-    let mut area_folder = String::new_in(alloc);
-    area_folder.push_str(home);
-    area_folder.push('/');
-    area_folder.push_str(crate::scripts::STORE_UNDER_HOME);
-    area_folder.push('/');
-    area_folder.push_str(blaze_build_script::outputs::FILE_AREA);
-    let area = blaze_proc_macro::native_c::FileArea { folder: area_folder.as_str() };
+    let area_path = home_root.store_dir().join(blaze_build_script::outputs::FILE_AREA);
+    let Some(area_folder) = area_path.to_str() else {
+        return false;
+    };
+    let area = blaze_proc_macro::native_c::FileArea { folder: area_folder };
     use blaze_build_script::c_tasks::{Area as _, FileRef};
     core::iter::once(first)
         .chain(stored)
@@ -1168,7 +1171,7 @@ fn lay_dep_out<'s>(c: &CTasks<'_, '_>, script: ScriptIn<'_>, key: [u8; 32], scra
     let folder = bstd::mem::format_in!(scratch, "{}/dep/{hex}", setup.setting.work.as_str());
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if !std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
-        let (opened, area) = crate::native_image::script_outputs(script.payload, c.home).map_err(|why| lay(format_args!("a `links` dependency's record: {why:?}")))?;
+        let (opened, area) = crate::native_image::script_outputs(script.payload, c.home_root).map_err(|why| lay(format_args!("a `links` dependency's record: {why:?}")))?;
         let opened = opened.with_area(&area);
         let part = bstd::mem::format_in!(scratch, "{folder}.part-{}", std::process::id());
         match std::fs::remove_dir_all(part.as_str()) {
@@ -1230,7 +1233,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
     if std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Ok((folder, digest.0));
     }
-    let from = PackHome { home: c.home, fs: c.fs, heap: c.heap };
+    let from = PackHome { home_root: c.home_root, fs: c.fs, heap: c.heap };
     let view = open_row(cx, from, row, k, &mut c.dirs, scratch).map_err(|words| lay(format_args!("{words}")))?;
     if view.tree().0 != files {
         return Err(lay(format_args!("its pack holds other files than its crate list row names")));
@@ -1756,6 +1759,7 @@ mod dep_out_tests {
         let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).expect("simulated cx");
         let mut tasks = CTasks::new(
             Some("/tmp/blaze-test-unused-home"),
+            Some(crate::store::HomeRoot::UserHome("/tmp/blaze-test-unused-home")),
             None,
             crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),
             TargetSdk::LinuxHost(&resolver),

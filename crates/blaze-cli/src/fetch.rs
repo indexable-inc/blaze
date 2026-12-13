@@ -63,11 +63,12 @@ pub const SOURCES: &str = blaze_paths::home::SOURCES;
 /// Sweeps any stale `.part-<tag>` reservation scratch files left behind by crashed processes
 /// (preserving scratch files whose encoded PID is still alive).
 pub(crate) fn sources_dir(cx: &Cx, env: &FetchEnv<'_>) -> Result<Dir<ReadWrite>, SourcesDirError> {
-    let Some(home) = env.home else {
+    let Some(home_root) = env.home_root() else {
         return Err(SourcesDirError::NoHome);
     };
-    let folder = Path::new(SOURCES).map_err(SourcesDirError::Path)?;
-    let dir = env.fs.home(cx, home, &folder).map_err(SourcesDirError::Home)?;
+    let dir = home_root
+        .open_subpath(cx, &env.fs, blaze_paths::home::names::SOURCES, cx.frame())
+        .map_err(SourcesDirError::Home)?;
     let simulated = cx.is_simulated();
     dir.sweep_parts(cx, |_name, tag| {
         let pid = u32::try_from(tag >> 32).unwrap_or(0);
@@ -123,8 +124,8 @@ impl From<SourcesDirError> for CliError {
 /// for the readers that map a record in place (graph.rs `Mapped`) and the reservations' driver.
 /// `None` when no home is set.
 pub(crate) fn sources_native<'f>(env: &FetchEnv<'_>, frame: &'f Frame) -> Option<bstd::mem::String<&'f Frame>> {
-    let home = env.home?;
-    Some(bstd::mem::format_in!(frame, "{}/{SOURCES}", home.trim_end_matches('/')))
+    let home_root = env.home_root()?;
+    Some(home_root.format_subpath(blaze_paths::home::names::SOURCES, frame))
 }
 
 const REFUSED_DOMAIN: &str = "blaze-cli fetch refused 1";
@@ -269,6 +270,9 @@ pub struct FetchEnv<'f> {
     /// The user's home, read at the edge (rule 75): the shared store is under it (the module
     /// store, macros.rs). `None` when `HOME` is not set.
     pub home: Option<&'f str>,
+    /// Explicit `$BLAZE_HOME` override read at the edge (rule 75): when non-empty, used directly
+    /// as blaze's `.blaze` root instead of `<HOME>/.blaze`.
+    pub blaze_home: Option<&'f str>,
     /// Cargo's home, read at the edge (rule 75; D78): `CARGO_HOME`, else `<HOME>/.cargo`; `None`
     /// when neither is set. Its `registry/cache` is the second place a crate's archive comes
     /// from (fetch.md, "Where bytes come from"), adopted only by the lock's pin.
@@ -292,6 +296,10 @@ pub struct FetchEnv<'f> {
     /// `Ok(None)` on macOS, pure-Rust commands, or when no Linux sysroot is present; `Err` when
     /// probing or hashing a concrete host path failed.
     pub(crate) linux_sysroot: Result<Option<crate::sdk::ResolvedLinuxHost<'f>>, &'f str>,
+    /// Edge-read Linux sysroot probe env (`PATH`, `NIX_CFLAGS_COMPILE`, `NIX_LDFLAGS`) so
+    /// deferred wave-0 proc-macro dependency build scripts can resolve non-FHS/NixOS sysroots
+    /// lazily without ambient `env::var` reads (Rule 75).
+    pub(crate) linux_sysroot_env: crate::sdk::LinuxSysrootEnv<'f>,
     /// The folder of the running blaze, read once at the edge (rule 75; main's ruling for N7):
     /// the fact shim (`blaze-fact-shim`) is looked for beside it (scripts.rs). A native script
     /// is refused naming why when it is not known.
@@ -314,6 +322,14 @@ pub struct FetchEnv<'f> {
     /// command keeps beyond a task's frame (the lock, its plan, the fetch machine) and what a
     /// task hands to the store is made on it.
     pub heap: &'static blaze_own::Heap,
+}
+
+impl<'f> FetchEnv<'f> {
+    /// Canonical `.blaze` home root (`$BLAZE_HOME` directly when set and non-empty, else
+    /// `$HOME/.blaze`, Rule 30).
+    pub(crate) fn home_root(&self) -> Option<crate::store::HomeRoot<'f>> {
+        crate::store::HomeRoot::resolve(self.blaze_home, self.home)
+    }
 }
 
 /// Configuration for optional parallel LAN UDP peer-to-peer `.crate` racing.
@@ -1636,10 +1652,12 @@ mod net {
             // every reservation fails as the store's, though `run` has stopped the command
             // first (`sources_dir` refuses no home).
             let mut sources = std::string::String::new();
-            if let Some(home) = env.home {
-                sources.push_str(home.trim_end_matches('/'));
-                sources.push('/');
-                sources.push_str(SOURCES);
+            if let Some(home_root) = env.home_root() {
+                sources = home_root
+                    .store_dir()
+                    .join(blaze_paths::home::names::SOURCES)
+                    .to_string_lossy()
+                    .into_owned();
             }
             Net {
                 machine,

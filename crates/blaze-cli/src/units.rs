@@ -3426,7 +3426,7 @@ version = \"0.29.0\"
             for leaf in rows.of(sweep::LeafKind::MacroFiles).filter(|leaf| !leaf.absent()) {
                 macro_dirs.push(blaze_own::AString::from_str_in(rows.path(leaf), heap.alloc()));
             }
-            let place = crate::macros::Place { home: None, checkout: "", members: Some(parts.member_dirs()), rows: &rows };
+            let place = crate::macros::Place { home_root: None, checkout: "", members: Some(parts.member_dirs()), rows: &rows };
             let locked = blaze_proc_macro::module::LockedPackages::of(lock);
             let empty_git = Default::default();
             let sqlx_unit = make_unit(lock, "sqlx-macros", "0.9.0", "sqlx_macros", heap);
@@ -3626,7 +3626,7 @@ unibind-test-support = { path = \"../unibind-test-support\" }
             }
             let lock = laid.lock.as_ref().expect("members lock").lock;
             let parts = laid.parts.as_ref().expect("parts");
-            let place = crate::macros::Place { home: None, checkout: "", members: Some(parts.member_dirs()), rows: &rows };
+            let place = crate::macros::Place { home_root: None, checkout: "", members: Some(parts.member_dirs()), rows: &rows };
             let locked = blaze_proc_macro::module::LockedPackages::of(lock);
             let pkg_id = lock.named("unibind").next().expect("unibind in lock");
             let unit = blaze_unit_graph::Unit {

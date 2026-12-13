@@ -930,7 +930,7 @@ pub(crate) fn ensure_local_toolchain_shelf_with<C: ToolchainCutter>(
 /// Live production cutter: cuts in-process from Blaze workspace sources or runs bounded
 /// `blaze sysroot fetch` for remote R2 shelves.
 struct LiveToolchainCutter<'a> {
-    home: &'a str,
+    home_root: crate::store::HomeRoot<'a>,
     sources_dir: Option<PathBuf>,
     cargo_home: Option<PathBuf>,
     offline: bool,
@@ -975,16 +975,24 @@ impl ToolchainCutter for LiveToolchainCutter<'_> {
             .exe_path
             .as_ref()
             .map_err(|why| RemoteFetchError::new(format!("cannot locate blaze binary for remote sysroot fetch: {why}")))?;
-        // Pin HOME and clear BLAZE_HOME so `blaze sysroot fetch` installs into the exact
-        // `<home>/.blaze/toolchain` shelf that `HomeShelf` opens.
-        let mut child = Command::new(exe)
-            .args(["sysroot", "fetch", "--target", target_triple])
-            .env(blaze_paths::env_vars::HOME, self.home)
-            .env_remove(blaze_paths::env_vars::BLAZE_HOME)
+        // Pin BLAZE_HOME (or HOME with BLAZE_HOME cleared) so `blaze sysroot fetch` installs into
+        // the exact shelf that `HomeShelf` opens (Rule 30).
+        let mut cmd = Command::new(exe);
+        cmd.args(["sysroot", "fetch", "--target", target_triple])
             .env(NO_AUTO_CUT_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match self.home_root {
+            crate::store::HomeRoot::BlazeHome(bh) => {
+                cmd.env(blaze_paths::env_vars::BLAZE_HOME, bh);
+            }
+            crate::store::HomeRoot::UserHome(uh) => {
+                cmd.env(blaze_paths::env_vars::HOME, uh)
+                    .env_remove(blaze_paths::env_vars::BLAZE_HOME);
+            }
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| RemoteFetchError::new(format!("spawning `{}` sysroot fetch: {e}", exe.display())))?;
 
@@ -1067,17 +1075,17 @@ fn read_truthy_env(name: &str) -> bool {
     }
 }
 
-/// Ensures `env.toolchain` is installed locally under `<home>/.blaze/toolchain`, using `env`'s
+/// Ensures `env.toolchain` is installed locally under `<home_root>/toolchain`, using `env`'s
 /// checkout/offline/TLS/clock capabilities.
 pub(crate) fn ensure_local_toolchain_shelf(
     cx: &Cx,
     env: &crate::fetch::FetchEnv<'_>,
-    home: &str,
+    home_root: crate::store::HomeRoot<'_>,
     alloc: Alloc<'_>,
 ) -> Result<EnsureOutcome, EnsureError> {
-    let home_path = PathBuf::from(home);
-    let shelf_dir = home_path.join(super::SHELF);
-    let sources_dir = home_path.join(blaze_paths::home::SOURCES);
+    let store_dir = home_root.store_dir();
+    let shelf_dir = store_dir.join(blaze_paths::home::names::TOOLCHAIN);
+    let sources_dir = store_dir.join(blaze_paths::home::names::SOURCES);
 
     let no_auto_cut = read_truthy_env(NO_AUTO_CUT_ENV);
     let offline = matches!(env.shelf_mode, ShelfMode::Offline) || read_truthy_env(OFFLINE_ENV);
@@ -1110,7 +1118,7 @@ pub(crate) fn ensure_local_toolchain_shelf(
         lock_wait_deadline: LOCK_WAIT_DEADLINE,
     };
     let mut cutter = LiveToolchainCutter {
-        home,
+        home_root,
         sources_dir: Some(sources_dir),
         cargo_home: env.cargo_home.map(PathBuf::from),
         offline,

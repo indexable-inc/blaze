@@ -5283,19 +5283,24 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
 ) -> Result<Status, DriveError> {
     let env = env.ok_or_else(|| DriveError::Missing(bstd::io::Missing { capability: "env" }))?;
     let one = DriveError::One;
-    // 1. The records folder and this command's test folder, under the command's own home
-    // (rule 75: read here, at the edge). Per-suite subfolders are created lazily on first run.
-    let home_name = bstd::env::VarName::new("HOME").map_err(|_| one(OneError::NoHome))?;
-    let home = env.get(&home_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?.ok_or_else(|| one(OneError::NoHome))?;
-    let home = home.trim_end_matches('/');
-    let home_blaze = fs.home(cx, home, &Path::new(blaze_paths::home::ROOT).map_err(|why| one(OneError::Path(why)))?).map_err(|why| one(OneError::Home(why)))?;
+    // 1. The records folder and this command's test folder, under the canonical home root
+    // (`$BLAZE_HOME` overriding `$HOME/.blaze`, rule 75: read here, at the edge). Per-suite
+    // subfolders are created lazily on first run.
+    let bh_name = bstd::env::VarName::new(blaze_paths::env_vars::BLAZE_HOME).map_err(|_| one(OneError::NoHome))?;
+    let home_name = bstd::env::VarName::new(blaze_paths::env_vars::HOME).map_err(|_| one(OneError::NoHome))?;
+    let home_root = crate::store::HomeRoot::resolve(
+        env.get(&bh_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?,
+        env.get(&home_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?,
+    )
+    .ok_or_else(|| one(OneError::NoHome))?;
+    let home_blaze = home_root.open_dir(cx, fs).map_err(|why| one(OneError::Home(why)))?;
     let test = made_or_there(cx, &home_blaze, "test").map_err(one)?;
     let temps = made_or_there(cx, &test, "tmp").map_err(one)?;
     let command = bstd::mem::format_in!(frame, "{}-{}", host.pid(), clock.now().since_start().as_nanos());
     let command_path = Path::new(command.as_str()).map_err(|why| one(OneError::Path(why)))?;
     let mine = temps.make_dir(cx, &command_path, Durable::No).map_err(|why| one(OneError::Temp(why)))?;
     let _mine_cleanup = MineCleanup { cx, temps: &temps, path: &command_path };
-    let store = bstd::mem::format_in!(frame, "{home}/{RECORDS}");
+    let store = home_root.format_subpath(RECORDS, frame);
     // 2. The launcher beside this binary, the spawner, the command's environment.
     let exe = host.exe().map_err(DriveError::Missing)?;
     let launcher = crate::own_process::launcher_beside(&exe, frame).map_err(|why| one(OneError::Launcher(why)))?;
@@ -5319,7 +5324,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
             crate::test_bins::BinServer::start(
                 cx,
                 fs,
-                home,
+                home_root,
                 sock_nonce,
                 launcher.as_str(),
                 store.as_str(),
@@ -5341,11 +5346,12 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     } else {
         None
     };
+    let temps_root = home_root.format_subpath(TEMPS, frame);
     let mut dirs = Vec::with_capacity_in(suites.len(), frame);
     for (index, suite) in suites.iter().enumerate() {
         if suite.is_some() {
             let dir = LazySuiteDir::new(&mine, index);
-            let temp = bstd::mem::format_in!(frame, "{home}/{TEMPS}/{}/{index}", command.as_str());
+            let temp = bstd::mem::format_in!(frame, "{}/{}/{index}", temps_root.as_str(), command.as_str());
             dirs.push(Some((dir, temp)));
         } else {
             dirs.push(None);

@@ -1435,7 +1435,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     pub(crate) fn start(
         cx: &Cx,
         fs: &'a bstd::fs::Fs,
-        home: &str,
+        home_root: crate::store::HomeRoot<'_>,
         sock_nonce: u64,
         launcher: &str,
         store: &str,
@@ -1449,14 +1449,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         make_watch: MakeWatch<'static>,
         backing_heads: Option<&blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
         shared_alloc: blaze_own::SharedAlloc<'static>,
-        _frame: &Frame,
+        frame: &Frame,
         alloc: Alloc<'a>,
     ) -> Result<BinServer<'a, 'h, 'm, 'p, 's, 'n>, BinStubError> {
-        let records_rel = Path::new(blaze_paths::home::EXTENTS).map_err(BinStubError::Path)?;
-        let records_dir = fs.home(cx, home, &records_rel).map_err(BinStubError::Home)?;
-        let mut extent_dir = String::new_in(alloc);
-        write!(extent_dir, "{}/{}", home.trim_end_matches('/'), blaze_paths::home::EXTENTS)
-            .expect("writing an extent directory into a string");
+        let records_dir = home_root
+            .open_subpath(cx, fs, blaze_paths::home::EXTENTS, frame)
+            .map_err(BinStubError::Home)?;
+        let extents_path = home_root.format_subpath(blaze_paths::home::EXTENTS, frame);
+        let extent_dir = String::from_str_in(extents_path.as_str(), alloc);
         let sock_dir_guard = create_private_socket_dir(sock_nonce, tables)?;
         let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 128).map_err(|errno| {
             BinStubError::Socket { path: owned_text(sock_dir_guard.socket.as_str(), tables), errno }
@@ -2423,7 +2423,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     pub(crate) fn start(
         _cx: &Cx,
         _fs: &'a bstd::fs::Fs,
-        _home: &str,
+        _home_root: crate::store::HomeRoot<'_>,
         _sock_nonce: u64,
         launcher: &str,
         _store: &str,

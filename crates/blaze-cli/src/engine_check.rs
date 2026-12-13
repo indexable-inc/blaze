@@ -1559,6 +1559,7 @@ fn edge_at<'l, R>(
         start: served.root_text(),
         sdk,
         linux_sysroot: Ok(None),
+        linux_sysroot_env,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode,
@@ -3530,7 +3531,8 @@ pub(crate) fn open_pinned_standing<R>(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
     checkout_abs: &str,
-    store_home: &str,
+    user_home: Option<&str>,
+    blaze_home: Option<&str>,
     manifest_cargo_home: Option<&str>,
     manifest_sdk_root: Option<&str>,
     reflect_patches: blaze_proc_macro::hook::ComptimePatch,
@@ -3549,7 +3551,7 @@ pub(crate) fn open_pinned_standing<R>(
     let producers = crate::producers::table_with_reflect_patches(host.build_id()?.as_bytes(), reflect_patches);
     let cargo_home_buf = match manifest_cargo_home {
         Some(c) => Some(bstd::mem::format_in!(frame, "{c}")),
-        None => Some(bstd::mem::format_in!(frame, "{}/.cargo", store_home.trim_end_matches('/'))),
+        None => user_home.map(|h| bstd::mem::format_in!(frame, "{}/.cargo", h.trim_end_matches('/'))),
     };
     // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
     let exe_dir = match host.exe() {
@@ -3564,7 +3566,7 @@ pub(crate) fn open_pinned_standing<R>(
     let xcrun_env = crate::sdk::XcrunEnv {
         path: var("PATH")?,
         developer_dir: var("DEVELOPER_DIR")?,
-        home: Some(store_home),
+        home: user_home,
         toolchains: var("TOOLCHAINS")?,
     };
     let async_sdk = crate::sdk::AsyncSdk::start(
@@ -3598,7 +3600,7 @@ pub(crate) fn open_pinned_standing<R>(
         linux_sysroot_env,
         target: pinned_target,
         darwin_sysroot_env,
-        home: Some(store_home),
+        home: user_home,
         shelf_mode,
         tls: blaze_proc_macro::clang_shelf::TlsCertPlaces { cert_file, cert_dir },
         async_sdk,
@@ -3618,13 +3620,14 @@ pub(crate) fn open_pinned_standing<R>(
         cert_file,
         cert_dir,
         rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
-        home: Some(store_home),
-        blaze_home: None,
+        home: user_home,
+        blaze_home,
         max_store_bytes,
         cargo_home: cargo_home_buf.as_ref().map(|c| c.as_str()),
         start: served.root_text().or(Some(checkout_abs)),
         sdk,
         linux_sysroot: Ok(None),
+        linux_sysroot_env,
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode,
@@ -3732,6 +3735,7 @@ pub(crate) fn open_pinned_standing<R>(
         native: crate::engine_native::NativeAsk {
             producer: producers.get::<blaze_ids::producer::Native>(),
             home: place.home,
+            home_root: place.home_root(),
             words: frame,
             fs: fs.clone(),
             shelf_mode: place.shelf_mode,
@@ -5150,6 +5154,7 @@ fn check_and_open<R>(
                         native: crate::engine_native::NativeAsk {
                             producer: producers.get::<blaze_ids::producer::Native>(),
                             home: place.home,
+                            home_root: place.home_root(),
                             words: frame,
                             fs: fs.clone(),
                             shelf_mode: place.shelf_mode,
@@ -5279,6 +5284,7 @@ pub(crate) struct Place<'f> {
     pub(crate) start: Option<&'f str>,
     pub(crate) sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
     pub(crate) linux_sysroot: Result<Option<crate::sdk::ResolvedLinuxHost<'f>>, &'f str>,
+    pub(crate) linux_sysroot_env: crate::sdk::LinuxSysrootEnv<'f>,
     pub(crate) exe_dir: Result<&'f str, crate::fetch::ExeDirWhy>,
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
     pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
@@ -5305,12 +5311,14 @@ impl<'f> Place<'f> {
             cert_dir: self.cert_dir,
             rustflags: self.rustflags,
             home: self.home,
+            blaze_home: self.blaze_home,
             cargo_home: self.cargo_home,
             start: self.start,
             toolchain,
             fs,
             sdk: self.sdk,
             linux_sysroot: self.linux_sysroot,
+            linux_sysroot_env: self.linux_sysroot_env,
             exe_dir: self.exe_dir,
             lan_peer: self.lan_peer,
             shelf_mode: self.shelf_mode,
@@ -7239,8 +7247,8 @@ fn checking<'f, 's: 'f>(
             }
             let mut names = names;
             names.set_unsafe_policy(unsafe_policy);
-            if let Some(home) = place.home {
-                let store_path = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+            if let Some(home_root) = place.home_root() {
+                let store_path = home_root.store_dir();
                 names.configure_host_sysroot_disk_dir(&store_path, crate::graph::TRIPLE, toolchain, &producers);
             }
             let names = Some(NamesStage::new(names, frame));
@@ -7698,8 +7706,8 @@ fn checking<'f, 's: 'f>(
             };
             let names = discovered.names.take().map(|mut world| {
                 world.set_unsafe_policy(unsafe_policy);
-                if let Some(home) = place.home {
-                    let store_path = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+                if let Some(home_root) = place.home_root() {
+                    let store_path = home_root.store_dir();
                     world.configure_host_sysroot_disk_dir(&store_path, crate::graph::TRIPLE, toolchain, &producers);
                 }
                 NamesStage::new(world, frame)
@@ -8368,7 +8376,7 @@ fn checking<'f, 's: 'f>(
         reflect_patches,
         elided_macros,
         lock: lockfile,
-        place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
+        place: crate::macros::Place { home_root: env.home_root(), checkout: env.checkout, members, rows: &rows },
         probes: command_probes.with_env(&env),
         scripts_producer: producers.get::<blaze_ids::producer::Scripts>(),
         // PHASE-MEM-DEBT(Names): the proc macros' expansions on the process heap
@@ -19297,6 +19305,7 @@ mod r4_tests {
                 start: Some("/"),
                 sdk: crate::sdk::NONE_IN_TESTS,
                 linux_sysroot: Ok(None),
+                linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,

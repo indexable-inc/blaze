@@ -3789,7 +3789,7 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
         }
     };
     state.tally.parts.own_records_ns = state.tally.parts.own_records_ns.saturating_add(lap(ctx.handles.clock, &mut member_mark));
-    let env = crate::body_types::owner_env_by(cx, store, &|script| ctx.names.input_of(script), ctx.list, slot.member, ctx.handles.env.home, ctx.frame)?;
+    let env = crate::body_types::owner_env_by(cx, store, &|script| ctx.names.input_of(script), ctx.list, slot.member, ctx.handles.env.home_root(), ctx.frame)?;
     let (env, script, env_refused) = match env {
         Ok((env, script)) => (env, script.map(|(name, _)| name), None),
         Err(why) => (None, None, Some(why)),

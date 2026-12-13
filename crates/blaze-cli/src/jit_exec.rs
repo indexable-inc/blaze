@@ -105,7 +105,7 @@ pub(crate) fn command(
     let overrides = OwnOverrides {
         launcher: Some(exe),
         arg0: Some(arg0),
-        store_home: Some(manifest.store_home.as_str()),
+        store_home: manifest.home_root(),
         pgo_key: Some(pgo_key),
         workspace_root: Some(manifest.checkout.as_str()),
         ..OwnOverrides::default()
@@ -121,7 +121,8 @@ pub(crate) fn command(
         phases,
         heap,
         manifest.checkout.as_str(),
-        manifest.store_home.as_str(),
+        manifest.store_home.as_deref(),
+        manifest.blaze_home.as_deref(),
         manifest.cargo_home.as_deref(),
         manifest.sdk_root.as_deref(),
         manifest.reflect_patches,

@@ -919,15 +919,98 @@ impl<'a> HomeRoot<'a> {
         }
     }
 
-    /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`.
+    /// Returns the host filesystem path of blaze's `.blaze` root directory:
+    /// - [`HomeRoot::BlazeHome`]: `<blaze_home>` directly.
+    /// - [`HomeRoot::UserHome`]: `<user_home>/.blaze`.
+    pub(crate) fn store_dir(self) -> std::path::PathBuf {
+        match self {
+            HomeRoot::BlazeHome(bh) => std::path::PathBuf::from(bh),
+            HomeRoot::UserHome(uh) => std::path::Path::new(uh).join(HOME_FOLDER),
+        }
+    }
+
+    /// Returns an absolute path anchor for opening the filesystem root capability (`open_fs_root`).
+    pub(crate) fn anchor_for_fs(self) -> &'a str {
+        match self {
+            HomeRoot::BlazeHome(bh) => bh,
+            HomeRoot::UserHome(uh) => uh,
+        }
+    }
+
+    /// Opens blaze's `.blaze` root directory through `Fs::home`, honoring `$BLAZE_HOME`.
+    pub(crate) fn open_dir(self, cx: &Cx, fs: &Fs) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+        let (parent, folder) = self.split_for_fs()?;
+        let path = Path::new(folder).map_err(|_| bstd::fs::HomeError {
+            home: self.anchor_for_fs().into(),
+            why: bstd::fs::HomeWhy::Dotted,
+        })?;
+        fs.home(cx, parent, &path)
+    }
+
+    /// Strips a leading `.blaze/` (or `.blaze`) prefix from a `blaze_paths::home::*` constant so
+    /// callers can pass canonical path constants directly without duplicating relative literals.
+    fn strip_root_prefix(rel: &str) -> &str {
+        let trimmed = rel.trim_start_matches(['/', '\\']);
+        if trimmed == HOME_FOLDER {
+            ""
+        } else if let Some(rest) = trimmed.strip_prefix(HOME_FOLDER)
+            && (rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            rest.trim_start_matches(['/', '\\'])
+        } else {
+            trimmed
+        }
+    }
+
+    /// Opens a subdirectory `rel` beneath blaze's `.blaze` root through `Fs::home`, honoring
+    /// `$BLAZE_HOME`. Accepts either bare subpaths (`"run/records"`) or `blaze_paths::home::*`
+    /// constants (`".blaze/run/records"`).
+    pub(crate) fn open_subpath(
+        self,
+        cx: &Cx,
+        fs: &Fs,
+        rel: &str,
+        frame: &bstd::mem::Frame,
+    ) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+        let (parent, folder) = self.split_for_fs()?;
+        let rel = Self::strip_root_prefix(rel);
+        let joined = if rel.is_empty() {
+            bstd::mem::format_in!(frame, "{folder}")
+        } else {
+            bstd::mem::format_in!(frame, "{folder}/{rel}")
+        };
+        let path = Path::new(joined.as_str()).map_err(|_| bstd::fs::HomeError {
+            home: self.anchor_for_fs().into(),
+            why: bstd::fs::HomeWhy::Dotted,
+        })?;
+        fs.home(cx, parent, &path)
+    }
+
+    /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`. Accepts either
+    /// bare subpaths (`"run/records"`) or `blaze_paths::home::*` constants (`".blaze/run/records"`).
     pub(crate) fn format_subpath<'f>(
         self,
         rel: &str,
         frame: &'f bstd::mem::Frame,
     ) -> blaze_own::String<&'f bstd::mem::Frame> {
+        let rel = Self::strip_root_prefix(rel);
         match self {
-            HomeRoot::BlazeHome(bh) => bstd::mem::format_in!(frame, "{}/{rel}", bh.trim_end_matches(['/', '\\'])),
-            HomeRoot::UserHome(uh) => bstd::mem::format_in!(frame, "{}/{}/{rel}", uh.trim_end_matches(['/', '\\']), HOME_FOLDER),
+            HomeRoot::BlazeHome(bh) => {
+                let base = bh.trim_end_matches(['/', '\\']);
+                if rel.is_empty() {
+                    bstd::mem::format_in!(frame, "{base}")
+                } else {
+                    bstd::mem::format_in!(frame, "{base}/{rel}")
+                }
+            }
+            HomeRoot::UserHome(uh) => {
+                let base = uh.trim_end_matches(['/', '\\']);
+                if rel.is_empty() {
+                    bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}")
+                } else {
+                    bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}/{rel}")
+                }
+            }
         }
     }
 
@@ -3144,5 +3227,73 @@ mod after_answer_commit_tests {
             Err(error) => Err::<(), _>(error).expect("unexpected error with both home variables unset"),
             Ok(_) => panic!("missing home variables must be refused"),
         }
+    }
+
+    /// Causal regression for Wave 25B `$BLAZE_HOME` run/records unification (Rule 23, Rule 30):
+    /// `engine_native::send_of`, `engine_start::native_image_for_cached`, `build::bundle`,
+    /// `own_process::run_own`, and `test_drive` all resolve `run_parent::RECORDS` through
+    /// [`HomeRoot::open_subpath`] / [`HomeRoot::format_subpath`], so a native library record
+    /// published under `$BLAZE_HOME/run/records/` is found at the exact `BLAZE_LAUNCH_STORE`
+    /// path and NEVER leaks into `$HOME/.blaze/run/records/`.
+    #[test]
+    fn home_root_unifies_run_records_between_engine_native_and_own_process() {
+        let io = Io::simulated(SimWorld::new(98, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let frame = cx.frame();
+        let heap = blaze_own::testing::heap();
+
+        let vars_bh = bstd::env::Vars::from_pairs_in(
+            &[("HOME", "/user-home"), ("BLAZE_HOME", "/isolated/smoke-home/")],
+            heap.shared(),
+        );
+        let env_bh = bstd::env::Env::from_vars(vars_bh);
+        let root_bh = HomeRoot::from_env(Some(&env_bh)).expect("from_env").expect("root");
+        assert!(root_bh == HomeRoot::BlazeHome("/isolated/smoke-home/"));
+
+        assert_eq!(
+            root_bh.format_subpath(crate::run_parent::RECORDS, frame).as_str(),
+            "/isolated/smoke-home/run/records"
+        );
+        assert_eq!(
+            root_bh.format_subpath(blaze_paths::home::EXTENTS, frame).as_str(),
+            "/isolated/smoke-home/store/extents"
+        );
+
+        let writer_dir = root_bh
+            .open_subpath(&cx, &fs, crate::run_parent::RECORDS, frame)
+            .expect("engine_native open_subpath");
+        let lib_name = Path::new("0123456789abcdef").expect("lib name");
+        writer_dir
+            .publish(&cx, &lib_name, bstd::fs::Content::bytes(b"native-elf-bytes"), bstd::fs::Durable::No)
+            .expect("publish native lib");
+
+        let reader_dir = root_bh
+            .open_subpath(&cx, &fs, crate::run_parent::RECORDS, frame)
+            .expect("own_process open_subpath");
+        assert!(reader_dir.stat(&cx, &lib_name).expect("stat reader").is_some());
+        assert!(
+            fs.root()
+                .stat(&cx, &Path::new("isolated/smoke-home/run/records/0123456789abcdef").expect("abs path"))
+                .expect("stat isolated")
+                .is_some(),
+            "native record must live directly under BLAZE_HOME/run/records"
+        );
+        assert!(
+            fs.root()
+                .stat(&cx, &Path::new("user-home/.blaze/run/records/0123456789abcdef").expect("home path"))
+                .expect("stat user home")
+                .is_none(),
+            "BLAZE_HOME must never leak native records into HOME/.blaze/run/records"
+        );
+
+        let vars_home = bstd::env::Vars::from_pairs_in(&[("HOME", "/user-home/")], heap.shared());
+        let env_home = bstd::env::Env::from_vars(vars_home);
+        let root_home = HomeRoot::from_env(Some(&env_home)).expect("from_env home").expect("root");
+        assert!(root_home == HomeRoot::UserHome("/user-home/"));
+        assert_eq!(
+            root_home.format_subpath(crate::run_parent::RECORDS, frame).as_str(),
+            "/user-home/.blaze/run/records"
+        );
     }
 }

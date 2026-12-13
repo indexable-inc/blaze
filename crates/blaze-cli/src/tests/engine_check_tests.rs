@@ -46,6 +46,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
             start: Some("/"),
             sdk: crate::sdk::NONE_IN_TESTS,
             linux_sysroot: Ok(None),
+            linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
             exe_dir: Err(fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,

@@ -275,7 +275,7 @@ impl<'n> RunProcs<'n, '_> {
             reflect_patches: self.reflect_patches,
             elided_macros: elided_macros.as_slice(),
             lock: lockfile,
-            place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
+            place: crate::macros::Place { home_root: env.home_root(), checkout: env.checkout, members, rows: &rows },
             probes: self.probes.with_env(env).with_sdk(resolved_sdk).with_checked_snapshot(),
             scripts_producer: self.scripts_producer,
             heap: env.heap,
@@ -2463,17 +2463,13 @@ pub(crate) fn native_image_for_cached<'r>(
         match decoded.send {
             None => return Ok(crate::engine_native::ProgramImage { key: decoded.key, send: None }),
             Some((load_mode, words, items)) => {
-                if let Some(home) = standing.native.home {
+                if let Some(home_root) = standing.native.home_root {
                     let refused = |words: &str| crate::engine_native::NativeError::Send {
                         words: crate::work::held_str(words, standing.native.words),
                     };
                     let hex_buf = bstd::mem::format_in!(frame, "{}", MemoHex(&decoded.key.0.0));
-                    let records = bstd::path::Path::new(crate::run_parent::RECORDS)
-                        .map_err(|why| refused(bstd::mem::format_in!(frame, "{why}").as_str()))?;
-                    let dir = standing
-                        .native
-                        .fs
-                        .home(cx, home, &records)
+                    let dir = home_root
+                        .open_subpath(cx, &standing.native.fs, crate::run_parent::RECORDS, frame)
                         .map_err(|why| refused(bstd::mem::format_in!(frame, "the records folder: {why}").as_str()))?;
                     let file = bstd::path::Path::new(hex_buf.as_str())
                         .map_err(|why| refused(bstd::mem::format_in!(frame, "{why}").as_str()))?;
@@ -2566,12 +2562,12 @@ pub(crate) fn run_jit_built(
 fn load_home_blzpgo_digest(
     cx: &Cx,
     fs: &bstd::fs::Fs,
-    home_dir: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     pgo_shape: ContentId,
     frame: &bstd::mem::Frame,
 ) -> Option<[u8; 32]> {
-    home_dir.and_then(|home| {
-        let raw_opt = match crate::pgo_store::load_home_blzpgo(cx, fs, home, pgo_shape, frame) {
+    home_root.and_then(|root| {
+        let raw_opt = match crate::pgo_store::load_home_blzpgo(cx, fs, root, pgo_shape, frame) {
             Ok(opt) => opt,
             Err(why) => {
                 bstd::error::ignored(why, Ignore::OptionalWarmReuse);
@@ -2651,7 +2647,7 @@ fn prefetch_run_startup(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     root_manifest: &str,
     fs: &bstd::fs::Fs,
-    home_dir: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     pgo_shape: ContentId,
     pgo_profile: Option<&str>,
     heap: &'static blaze_own::Heap,
@@ -2668,7 +2664,7 @@ fn prefetch_run_startup(
             .map_err(StartupPrefetchError::from_cli),
         None => Ok(None),
     };
-    let home_blzpgo_digest = load_home_blzpgo_digest(cx, fs, home_dir, pgo_shape, frame);
+    let home_blzpgo_digest = load_home_blzpgo_digest(cx, fs, home_root, pgo_shape, frame);
     RunStartupPrefetch { profile_settings, ext_pgo, home_blzpgo_digest }
 }
 
@@ -2788,7 +2784,7 @@ fn run_program_with(
     let closure = program_found.closure_in(alloc);
     let workspace_id = workspace_anchor_id(list, alloc);
     let pgo_shape = crate::build::build_program_shape(picked, workspace_id, list.key(at));
-    let home_dir = standing.place.home;
+    let home_root = standing.place.home_root();
     let pgo_profile = launch.pgo_profile;
     let launch_fs = launch.fs;
     // Capture active root manifest on the command thread BEFORE spawning worker tasks
@@ -2806,19 +2802,19 @@ fn run_program_with(
             2 << 20,
             move |wcx: &Cx| -> Result<RunStartupPrefetch, core::convert::Infallible> {
                 let _tree = crate::source_tree::ActiveSourceTreeGuard::enter(tree);
-                Ok(prefetch_run_startup(wcx, root, root_manifest, launch_fs, home_dir, pgo_shape, pgo_profile, heap, wcx.frame()))
+                Ok(prefetch_run_startup(wcx, root, root_manifest, launch_fs, home_root, pgo_shape, pgo_profile, heap, wcx.frame()))
             },
         );
         let native_res = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame);
         let prefetch = match prefetch_handle.join(cx) {
             Ok(p) => p,
-            Err(_) => prefetch_run_startup(cx, root, root_manifest, launch_fs, home_dir, pgo_shape, pgo_profile, heap, frame),
+            Err(_) => prefetch_run_startup(cx, root, root_manifest, launch_fs, home_root, pgo_shape, pgo_profile, heap, frame),
         };
         let _ = scope.join(cx);
         (native_res, prefetch)
     } else {
         let native_res = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame);
-        let prefetch = prefetch_run_startup(cx, root, root_manifest, launch_fs, home_dir, pgo_shape, pgo_profile, heap, frame);
+        let prefetch = prefetch_run_startup(cx, root, root_manifest, launch_fs, home_root, pgo_shape, pgo_profile, heap, frame);
         (native_res, prefetch)
     };
     let native = native_res.map_err(|error| {

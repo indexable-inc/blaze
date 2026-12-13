@@ -239,19 +239,18 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
                 heap,
             )
         })?;
-        let home = native_ask.home.ok_or_else(|| {
+        let home_root = native_ask.home_root.ok_or_else(|| {
             refused(
-                blaze_text::show_with(|out| _ = out.str("HOME is unset; cannot read native library record")),
+                blaze_text::show_with(|out| _ = out.str("BLAZE_HOME and HOME are unset; cannot read native library record")),
                 frame,
                 heap,
             )
         })?;
-        let records_rel = bstd::path::Path::new(crate::run_parent::RECORDS).map_err(|why| {
-            refused(blaze_text::show_with(|out| _ = out.str("records folder path: ").put_display(&why)), frame, heap)
-        })?;
-        let dir = native_ask.fs.home(cx, home, &records_rel).map_err(|why| {
-            refused(blaze_text::show_with(|out| _ = out.str("opening native records folder: ").put_display(&why)), frame, heap)
-        })?;
+        let dir = home_root
+            .open_subpath(cx, &native_ask.fs, crate::run_parent::RECORDS, frame)
+            .map_err(|why| {
+                refused(blaze_text::show_with(|out| _ = out.str("opening native records folder: ").put_display(&why)), frame, heap)
+            })?;
         let file_rel = bstd::path::Path::new(send.hex).map_err(|why| {
             refused(blaze_text::show_with(|out| _ = out.str("native record filename: ").put_display(&why)), frame, heap)
         })?;

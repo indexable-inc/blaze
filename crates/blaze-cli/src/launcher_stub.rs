@@ -1123,7 +1123,10 @@ pub(crate) const JIT_MANIFEST_VERSION: u32 = 2;
 pub(crate) struct JitBuildManifest<'a> {
     pub blaze: AString<'a>,
     pub checkout: AString<'a>,
-    pub store_home: AString<'a>,
+    /// User `$HOME` (optional when only `$BLAZE_HOME` is set).
+    pub store_home: Option<AString<'a>>,
+    /// Explicit `$BLAZE_HOME` override when set at build time (takes precedence over `store_home`).
+    pub blaze_home: Option<AString<'a>>,
     pub cargo_home: Option<AString<'a>>,
     pub sdk_root: Option<AString<'a>>,
     pub cert: [u8; 32],
@@ -1193,14 +1196,26 @@ impl<'a> JitBuildManifest<'a> {
         self.encode_with_blaze(self.blaze.as_str(), out);
     }
 
+    /// Canonical `.blaze` home root recorded in this manifest (`$BLAZE_HOME` overrides `$HOME`).
+    pub(crate) fn home_root(&self) -> Option<crate::store::HomeRoot<'_>> {
+        crate::store::HomeRoot::resolve(
+            self.blaze_home.as_ref().map(AString::as_str),
+            self.store_home.as_ref().map(AString::as_str),
+        )
+    }
+
     /// Like [`Self::encode`], but resolves `self.blaze` through
     /// [`resolve_canonical_blaze_path`] so built `--jit` executables pin to an immutable CAS
-    /// binary snapshot (`~/.blaze/bins/<16-hex>/blaze`) whenever active instead of a mutable
+    /// binary snapshot (`<blaze_home>/bins/<16-hex>/blaze`) whenever active instead of a mutable
     /// symlink or relative `target/release/blaze` path.
     #[allow(dead_code, reason = "used by write_jit_launcher and tests")]
     pub(crate) fn encode_canonical(&self, out: &mut AString<'_>, alloc: Alloc<'_>) {
-        let canonical = resolve_canonical_blaze_path(self.blaze.as_str(), self.store_home.as_str(), alloc);
-        self.encode_with_blaze(canonical.0.as_str(), out);
+        if let Some(root) = self.home_root() {
+            let canonical = resolve_canonical_blaze_path(self.blaze.as_str(), root, alloc);
+            self.encode_with_blaze(canonical.0.as_str(), out);
+        } else {
+            self.encode_with_blaze(self.blaze.as_str(), out);
+        }
     }
 
     fn encode_with_blaze(&self, blaze_path: &str, out: &mut AString<'_>) {
@@ -1213,9 +1228,16 @@ impl<'a> JitBuildManifest<'a> {
         out.push_str("checkout_hex=");
         blaze_hex::encode_append(self.checkout.as_bytes(), out);
         out.push('\n');
-        out.push_str("store_home_hex=");
-        blaze_hex::encode_append(self.store_home.as_bytes(), out);
-        out.push('\n');
+        if let Some(store_home) = self.store_home.as_ref() {
+            out.push_str("store_home_hex=");
+            blaze_hex::encode_append(store_home.as_bytes(), out);
+            out.push('\n');
+        }
+        if let Some(blaze_home) = self.blaze_home.as_ref() {
+            out.push_str("blaze_home_hex=");
+            blaze_hex::encode_append(blaze_home.as_bytes(), out);
+            out.push('\n');
+        }
         if let Some(cargo_home) = self.cargo_home.as_ref() {
             out.push_str("cargo_home_hex=");
             blaze_hex::encode_append(cargo_home.as_bytes(), out);
@@ -1288,7 +1310,17 @@ impl<'a> JitBuildManifest<'a> {
 
         let blaze = dec_str("blaze_hex")?;
         let checkout = dec_str("checkout_hex")?;
-        let store_home = dec_str("store_home_hex")?;
+        let store_home = match line("store_home_hex") {
+            Some(raw) => Some(decode_hex_str(raw, alloc).map_err(|why| JitManifestError::InvalidField { field: "store_home_hex", why })?),
+            None => None,
+        };
+        let blaze_home = match line("blaze_home_hex") {
+            Some(raw) => Some(decode_hex_str(raw, alloc).map_err(|why| JitManifestError::InvalidField { field: "blaze_home_hex", why })?),
+            None => None,
+        };
+        if store_home.is_none() && blaze_home.is_none() {
+            return Err(JitManifestError::MissingField("store_home_hex"));
+        }
         let cargo_home = match line("cargo_home_hex") {
             Some(raw) => Some(decode_hex_str(raw, alloc).map_err(|why| JitManifestError::InvalidField { field: "cargo_home_hex", why })?),
             None => None,
@@ -1321,6 +1353,7 @@ impl<'a> JitBuildManifest<'a> {
             blaze,
             checkout,
             store_home,
+            blaze_home,
             cargo_home,
             sdk_root,
             cert,
@@ -1346,15 +1379,15 @@ impl<'a> JitBuildManifest<'a> {
 }
 
 /// Resolves the host `blaze` binary path to its canonical immutable CAS shelf path
-/// (`<store_home>/.blaze/bins/<16-hex>/blaze`) whenever an active CAS snapshot matches, or its
+/// (`<blaze_home>/bins/<16-hex>/blaze`) whenever an active CAS snapshot matches, or its
 /// canonical absolute path otherwise — never relying on a mutable `target/release/blaze` or
 /// `current` symlink when an immutable CAS binary is active.
 pub(crate) fn resolve_canonical_blaze_path<'a>(
     blaze_exe: &str,
-    store_home: &str,
+    home_root: crate::store::HomeRoot<'_>,
     alloc: Alloc<'a>,
 ) -> crate::guarded::Guarded<'a, blaze_own::cap::String> {
-    crate::bin_shelf::resolve_canonical_blaze(blaze_exe, store_home, alloc)
+    crate::bin_shelf::resolve_canonical_blaze(blaze_exe, home_root, alloc)
 }
 
 /// Writes a JIT-on-call executable at `output_path` by resolving `manifest.blaze` to its
@@ -1384,7 +1417,8 @@ mod tests {
         let original = JitBuildManifest {
             blaze: String::from_str_in("/opt/blaze/bin/blaze", alloc),
             checkout: String::from_str_in("/Users/dev/my project/hello", alloc),
-            store_home: String::from_str_in("/Users/dev", alloc),
+            store_home: Some(String::from_str_in("/Users/dev", alloc)),
+            blaze_home: Some(String::from_str_in("/tmp/isolated-blaze-home", alloc)),
             cargo_home: Some(String::from_str_in("/Users/dev/.cargo", alloc)),
             sdk_root: Some(String::from_str_in("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", alloc)),
             cert: [0x11; 32],
@@ -1405,6 +1439,33 @@ mod tests {
 
         let decoded = JitBuildManifest::decode(encoded.as_bytes(), alloc).expect("round trip");
         assert_eq!(decoded, original);
+        assert!(decoded.home_root() == Some(crate::store::HomeRoot::BlazeHome("/tmp/isolated-blaze-home")));
+
+        // Manifest with only `blaze_home` (no `HOME`) also round-trips and resolves to `BlazeHome`.
+        let blaze_home_only = JitBuildManifest {
+            blaze: String::from_str_in("/opt/blaze/bin/blaze", alloc),
+            checkout: String::from_str_in("/Users/dev/my project/hello", alloc),
+            store_home: None,
+            blaze_home: Some(String::from_str_in("/tmp/isolated-blaze-home", alloc)),
+            cargo_home: None,
+            sdk_root: None,
+            cert: [0x11; 32],
+            package: String::from_str_in("hello", alloc),
+            bin: String::from_str_in("hello", alloc),
+            manifest: String::from_str_in("Cargo.toml", alloc),
+            root: String::from_str_in("src/main.rs", alloc),
+            edition: String::from_str_in("2024", alloc),
+            scope_kind: JitScopeKind::Bin,
+            reflect_patches: blaze_proc_macro::hook::ComptimePatch::Off,
+            toolchain: [0x22; 32],
+            pgo_key: [0x33; 32],
+            launcher_digest: [0x44; 32],
+        };
+        let mut only_encoded = String::new_in(alloc);
+        blaze_home_only.encode(&mut only_encoded);
+        let only_decoded = JitBuildManifest::decode(only_encoded.as_bytes(), alloc).expect("blaze_home only");
+        assert_eq!(only_decoded, blaze_home_only);
+        assert!(only_decoded.home_root() == Some(crate::store::HomeRoot::BlazeHome("/tmp/isolated-blaze-home")));
 
         // Hex round-trip as passed from blaze-launcher to `blaze jit-exec`.
         let mut hex = String::new_in(alloc);

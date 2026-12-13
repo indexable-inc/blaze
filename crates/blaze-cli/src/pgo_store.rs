@@ -1150,19 +1150,16 @@ pub(crate) fn load_external_blzpgo<'f>(
     Ok((bytes, digest))
 }
 
-/// Loads an existing persisted `<home>/.blaze/pgo/<64-hex>.blzpgo` profile if present.
+/// Loads an existing persisted `<blaze_home>/pgo/<64-hex>.blzpgo` profile if present.
 pub(crate) fn load_home_blzpgo<'f>(
     cx: &Cx,
     fs: &Fs,
-    home: &str,
+    home_root: crate::store::HomeRoot<'_>,
     program_shape: ContentId,
     frame: &'f Frame,
 ) -> Result<Option<Bytes<'f>>, PgoStoreError> {
     let dir_rel_str = home_pgo_dir_rel();
-    let Ok(dir_rel) = Path::new(dir_rel_str.as_str()) else {
-        return Ok(None);
-    };
-    let dir = match fs.home(cx, home, &dir_rel) {
+    let dir = match home_root.open_subpath(cx, fs, dir_rel_str.as_str(), frame) {
         Ok(d) => d,
         Err(HomeError { why: HomeWhy::Fs(e), .. }) if matches!(e.kind, FsKind::NotFound) => {
             return Ok(None);
@@ -1181,20 +1178,18 @@ pub(crate) fn load_home_blzpgo<'f>(
     }
 }
 
-/// Exports canonical deterministic `BLZPGO01` profile bytes to `<home>/.blaze/pgo/<64-hex>.blzpgo`.
+/// Exports canonical deterministic `BLZPGO01` profile bytes to `<blaze_home>/pgo/<64-hex>.blzpgo`.
 pub(crate) fn export_home_blzpgo(
     cx: &Cx,
     fs: &Fs,
-    home: &str,
+    home_root: crate::store::HomeRoot<'_>,
     program_shape: ContentId,
     blzpgo_bytes: &[u8],
+    frame: &Frame,
 ) -> Result<(), PgoStoreError> {
     let dir_rel_str = home_pgo_dir_rel();
-    let Ok(dir_rel) = Path::new(dir_rel_str.as_str()) else {
-        return Err(PgoStoreError::Portable("invalid home pgo directory path"));
-    };
-    let dir = fs
-        .home(cx, home, &dir_rel)
+    let dir = home_root
+        .open_subpath(cx, fs, dir_rel_str.as_str(), frame)
         .map_err(|_: HomeError| PgoStoreError::Portable("cannot open home `.blaze/pgo` directory"))?;
     let file_name = portable_pgo_file_name(program_shape);
     let Ok(file_rel) = Path::new(file_name.as_str()) else {

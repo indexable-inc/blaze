@@ -177,7 +177,7 @@ pub(crate) struct Wanted<'w> {
 #[expect(clippy::too_many_arguments, reason = "build-script module lookup takes cx, home, wanted, scripts_producer, compile inputs, live slot handle, task, and frame")]
 pub(crate) fn run<'b>(
     cx: &Cx,
-    home: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     wanted: Wanted<'_>,
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     compile: Option<crate::native_module_compile::CompileInputs<'_>>,
@@ -188,10 +188,10 @@ pub(crate) fn run<'b>(
     let _cx = cx.span("script module: look the module up");
     let name = task.name;
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
-    let Some(home) = home else {
-        return Ok(Did::Hole(refused("no home: the module store is under it"), "the build-script module store is under the home, and HOME is not set"));
+    let Some(home_root) = home_root else {
+        return Ok(Did::Hole(refused("no home: the module store is under it"), "the build-script module store is under BLAZE_HOME or HOME, and neither is set"));
     };
-    let store = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+    let store = home_root.store_dir();
     let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes } = wanted;
     let host = crate::graph::TRIPLE;
     let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
@@ -487,7 +487,7 @@ mod tests {
         // `prod_a` hits its exact record and returns its `bin-sha256` output digest.
         let res_a = run(
             &cx,
-            Some(home_s),
+            Some(crate::store::HomeRoot::UserHome(home_s)),
             make_wanted(),
             prod_a,
             None,
@@ -505,7 +505,7 @@ mod tests {
         // misses and reports the differing `producer` line.
         let res_b = run(
             &cx,
-            Some(home_s),
+            Some(crate::store::HomeRoot::UserHome(home_s)),
             make_wanted(),
             prod_b,
             None,
@@ -525,5 +525,128 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Causal regression for Wave 24A `$BLAZE_HOME` isolation (Rule 23, Rule 30):
+    /// When `HomeRoot::resolve(Some(blaze_home), Some(user_home))` resolves to
+    /// `HomeRoot::BlazeHome`, `script_modules::run` reads ONLY `<BLAZE_HOME>/build-script/modules/`
+    /// and NEVER reads or touches `<HOME>/.blaze/build-script/modules/`.
+    #[test]
+    fn script_modules_run_honors_blaze_home_and_ignores_user_home_dot_blaze() {
+        use super::{OUT_DOMAIN, Wanted, name, run, subject};
+        use crate::store::HomeRoot;
+        use crate::work::Did;
+        use blaze_drive::Key;
+        use blaze_ids::ContentId;
+        use blaze_ids::producer::{Producers, Scripts};
+        use blaze_proc_macro::script_unit::{
+            NATIVE_BOOTSTRAP_HEADER, NATIVE_SELF_LINE, PRODUCED_ID_PREFIX,
+        };
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let base = blaze_core::temp::TempDir::for_test("blaze-script-modules-blaze-home-");
+        let user_home = base.path().join("user-home");
+        let blaze_home = base.path().join("isolated-blaze-home");
+        let decoy_dir = user_home
+            .join(blaze_paths::home::ROOT)
+            .join("build-script/modules/decoy-record");
+        let host = crate::graph::TRIPLE;
+
+        let prod = Producers::for_tests(b"script-modules-blaze-home-prod").get::<Scripts>();
+        let prod_hex = crate::producers::proc_macro_compiler_id(prod);
+
+        let io = Io::simulated(SimWorld::new(2401, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let frame = cx.frame();
+
+        // Seed a valid record ONLY under `$HOME/.blaze` first (decoy).
+        std::fs::create_dir_all(&decoy_dir).expect("decoy dir");
+        let identity = bstd::mem::format_in!(
+            frame,
+            "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{PRODUCED_ID_PREFIX}{prod_hex}\n{NATIVE_SELF_LINE}\n"
+        );
+        std::fs::write(decoy_dir.join("identity"), identity.as_str()).expect("decoy identity");
+        std::fs::write(decoy_dir.join("bin-sha256"), "decoy_from_user_home\n").expect("decoy sha");
+        let erased = blaze_own::Erased::new(frame);
+        let alloc = erased.handle();
+        let subj = subject(RanAs::Native, "demo", "0.1.0", &["default"]);
+        let task = crate::engine_units::drive_task(
+            name(subj),
+            Key(subj),
+            subj,
+            blaze_own::Vec::new_in(alloc),
+            blaze_own::Vec::new_in(alloc),
+            alloc,
+        );
+        let make_wanted = || Wanted {
+            script_unit: blaze_unit_graph::UnitId(0),
+            ran_as: RanAs::Native,
+            package: "demo",
+            version: "0.1.0",
+            features: &["default"],
+            files: None,
+            deps: None,
+            expected_probes: None,
+        };
+
+        let user_home_s = user_home.to_str().expect("utf8 user_home");
+        let blaze_home_s = blaze_home.to_str().expect("utf8 blaze_home");
+        let resolved = HomeRoot::resolve(Some(blaze_home_s), Some(user_home_s));
+        assert!(resolved == Some(HomeRoot::BlazeHome(blaze_home_s)));
+        assert_eq!(resolved.expect("resolved").store_dir(), blaze_home);
+
+        // 1. With `$BLAZE_HOME` empty and `$HOME/.blaze` populated, lookup MUST MISS (zero reads
+        //    from `$HOME/.blaze`) and report `$BLAZE_HOME/build-script/modules` in the refusal.
+        let miss = run(
+            &cx,
+            resolved,
+            make_wanted(),
+            prod,
+            None,
+            crate::engine_status::SlotHandle::NONE,
+            &task,
+            frame,
+        )
+        .expect("run miss");
+        match miss {
+            Did::FailedSaying(_, words) => {
+                assert!(
+                    words.contains(blaze_home_s),
+                    "expected miss diagnostic to reference BLAZE_HOME `{blaze_home_s}`, got: {words}"
+                );
+                assert!(
+                    !words.contains("user-home"),
+                    "lookup under BLAZE_HOME must never fall back to HOME/.blaze, got: {words}"
+                );
+            }
+            _ => panic!("expected miss when record exists only under HOME/.blaze"),
+        }
+
+        // 2. Seed a distinct record directly under `$BLAZE_HOME/build-script/modules/` -> MUST HIT
+        //    `$BLAZE_HOME`'s exact digest (not `$HOME/.blaze`'s decoy).
+        let bhome_dir = blaze_home.join("build-script/modules/bhome-record");
+        std::fs::create_dir_all(&bhome_dir).expect("bhome dir");
+        std::fs::write(bhome_dir.join("identity"), identity.as_str()).expect("bhome identity");
+        std::fs::write(bhome_dir.join("bin-sha256"), "real_from_blaze_home\n").expect("bhome sha");
+
+        let hit = run(
+            &cx,
+            resolved,
+            make_wanted(),
+            prod,
+            None,
+            crate::engine_status::SlotHandle::NONE,
+            &task,
+            frame,
+        )
+        .expect("run hit");
+        match hit {
+            Did::Done(made) => assert_eq!(
+                made.out,
+                ContentId::of(OUT_DOMAIN, b"real_from_blaze_home"),
+                "must resolve build-script module from BLAZE_HOME, never HOME/.blaze"
+            ),
+            _ => panic!("expected Did::Done from BLAZE_HOME"),
+        }
     }
 }

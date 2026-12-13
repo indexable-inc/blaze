@@ -203,12 +203,7 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
         home: Option<crate::store::HomeRoot<'_>>,
     ) -> Self {
         if !cx.is_simulated() && cfg!(any(target_os = "linux", target_os = "macos", windows)) {
-            self.flight_root = home.map(|home| match home {
-                crate::store::HomeRoot::BlazeHome(path) => std::path::PathBuf::from(path),
-                crate::store::HomeRoot::UserHome(path) => {
-                    std::path::Path::new(path).join(crate::store::HOME_FOLDER)
-                }
-            });
+            self.flight_root = home.map(crate::store::HomeRoot::store_dir);
         }
         self
     }

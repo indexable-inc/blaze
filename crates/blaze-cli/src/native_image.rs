@@ -204,12 +204,12 @@ pub(crate) enum ScriptOpen {
 /// files (a native script's archives) are mapped from when the link reads them, never read into
 /// memory here. The caller holds the area for as long as it reads the outputs
 /// (`OutputsRef::with_area`). The one opener of the image's scripts (engine_native.rs).
-pub(crate) fn script_outputs<'b>(payload: &'b [u8], home: Option<&str>) -> Result<(blaze_build_script::outputs::OutputsRef<'b>, blaze_world::StoredFiles), ScriptOpen> {
+pub(crate) fn script_outputs<'b>(payload: &'b [u8], home_root: Option<crate::store::HomeRoot<'_>>) -> Result<(blaze_build_script::outputs::OutputsRef<'b>, blaze_world::StoredFiles), ScriptOpen> {
     let Some((_, record)) = crate::scripts::payload_parts(payload) else {
         return Err(ScriptOpen::NotARun);
     };
     let opened = blaze_build_script::outputs::OutputsRef::open(record).map_err(ScriptOpen::Outputs)?;
-    let area = crate::scripts::file_area(home, &opened);
+    let area = crate::scripts::file_area(home_root, &opened);
     Ok((opened, area))
 }
 

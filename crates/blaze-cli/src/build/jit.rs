@@ -788,7 +788,7 @@ fn prepare_jit_launcher_geometry(
     cx: &Cx,
     fs: &Fs,
     host: &bstd::host::Host,
-    store_home: &str,
+    home_root: crate::store::HomeRoot<'_>,
     heap: &'static blaze_own::Heap,
     frame: &Frame,
 ) -> Result<PrefetchedJitLauncher, LauncherPrefetchError> {
@@ -805,17 +805,16 @@ fn prepare_jit_launcher_geometry(
     let (mtime_ns, size) = crate::launcher_stub::stat_file(launcher_path.as_str()).map_err(|why| {
         LauncherPrefetchError::jit(format_args!("stat `{}` failed: {why}", launcher_path.as_str()), frame, shared)
     })?;
-    // Ensure `<store_home>/.blaze/run` exists and compute the deterministic geometry sidecar path.
-    let run_dir_rel = Path::new(blaze_paths::home::RUN).map_err(LauncherPrefetchError::OutputPath)?;
-    let _ = fs.home(cx, store_home, &run_dir_rel);
+    // Ensure `<blaze_home>/run` exists and compute the deterministic geometry sidecar path.
+    let _ = home_root.open_subpath(cx, fs, blaze_paths::home::RUN, frame);
     let path_hash = blaze_blake3::hash(launcher_path.as_str().as_bytes());
-    let sidecar_path = bstd::mem::format_in!(
+    let sidecar_rel = bstd::mem::format_in!(
         frame,
-        "{}/{}/launcher-geom-{}.bin",
-        store_home.trim_end_matches(['/', '\\']),
+        "{}/launcher-geom-{}.bin",
         blaze_paths::home::RUN,
         blaze_hex::Hex(&path_hash[..8]),
     );
+    let sidecar_path = home_root.format_subpath(sidecar_rel.as_str(), frame);
     #[cfg(unix)]
     let pid = u32::try_from(blaze_sys::posix::thread::getpid()).unwrap_or(0);
     #[cfg(windows)]
@@ -937,7 +936,7 @@ pub(super) fn build_jit_program<'f>(
     // skip reading and parsing the root `Cargo.toml` just to build unused lint rules.
     let mut facts = start_facts(&standing, fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
-    let prefetch_store_home = standing.place.home;
+    let prefetch_home_root = standing.place.home_root();
 
     let mut run_front_and_roots = || -> Result<_, CliError> {
         let mut run_crates_and_native = || -> Result<_, CliError> {
@@ -1276,7 +1275,7 @@ pub(super) fn build_jit_program<'f>(
     // body_ids + walk/roots pipeline (`Max`, never `Sum`, Rule 100).
     let (front_res, prefetched_launcher) = if bundle_scope.is_none() && !cx.is_simulated()
         && cx.workers() > 1
-        && let Some(home_for_launcher) = prefetch_store_home
+        && let Some(home_for_launcher) = prefetch_home_root
     {
         let scope = cx.scope();
         let launcher_handle = scope.may_overlap(
@@ -1324,9 +1323,9 @@ pub(super) fn build_jit_program<'f>(
                     heap,
                 )
             })?;
-            let store_home = standing.place.home.ok_or_else(|| {
+            let home_root = standing.place.home_root().ok_or_else(|| {
                 box_err(
-                    ExportCliError::JitLauncher { shown: owned_str("HOME is unset; JIT executable requires a store home path", heap.alloc()) },
+                    ExportCliError::JitLauncher { shown: owned_str("HOME and BLAZE_HOME are unset; JIT executable requires a store home path", heap.alloc()) },
                     heap,
                 )
             })?;
@@ -1334,7 +1333,7 @@ pub(super) fn build_jit_program<'f>(
             if !cx.is_simulated() {
                 let prepared = match prefetched_launcher {
                     Some(res) => res.map_err(|err| err.into_cli_error(frame, heap))?,
-                    None => prepare_jit_launcher_geometry(cx, fs, host, store_home, heap, frame)
+                    None => prepare_jit_launcher_geometry(cx, fs, host, home_root, heap, frame)
                         .map_err(|err| err.into_cli_error(frame, heap))?,
                 };
                 let PrefetchedJitLauncher {
@@ -1348,7 +1347,8 @@ pub(super) fn build_jit_program<'f>(
                 let manifest = crate::launcher_stub::JitBuildManifest {
                     blaze: String::from_str_in(blaze_exe.as_str(), alloc),
                     checkout: String::from_str_in(checkout_abs, alloc),
-                    store_home: String::from_str_in(store_home, alloc),
+                    store_home: standing.place.home.map(|h| String::from_str_in(h, alloc)),
+                    blaze_home: standing.place.blaze_home.map(|b| String::from_str_in(b, alloc)),
                     cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
                     sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
                     cert: standing.root.0,
@@ -1453,7 +1453,8 @@ pub(super) fn build_jit_program<'f>(
                 let manifest = crate::launcher_stub::JitBuildManifest {
                     blaze: String::from_str_in(&blaze_exe, alloc),
                     checkout: String::from_str_in(checkout_abs, alloc),
-                    store_home: String::from_str_in(store_home, alloc),
+                    store_home: standing.place.home.map(|h| String::from_str_in(h, alloc)),
+                    blaze_home: standing.place.blaze_home.map(|b| String::from_str_in(b, alloc)),
                     cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
                     sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
                     cert: standing.root.0,
