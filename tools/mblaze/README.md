@@ -21,6 +21,21 @@ and CompCert using only the six ISO C99 headers (`<stdint.h>`, `<stddef.h>`, `<s
 
 ## Build & Verify
 
+For a quick Stage-0 regression check, select one standalone fixture from
+`tools/mblaze/tests` by its filename without `.rs`.
+
+```sh
+make -j2 -C tools/mblaze test-stage0-case CASE=31_emit_c99_slices OUT=/tmp/blaze-stage-out/gated
+```
+
+Make reuses the Stage-0 compiler at `OUT` while its sources, headers and
+Makefile are current. Use a separate `OUT` when changing compiler flags.
+Each run emits fresh C in a private directory, compiles and runs it at
+`-O0` and `-O1`, and checks for zero exits and identical stdout. The first
+failure stops the check. This skips the workspace graph and Stage-1 build.
+Use `test-ladder` for external crates and expected stdout, and `test-host`
+for host and exit-code fixtures.
+
 Use Make's job slots to compile the C sources in parallel. Give concurrent builds
 different `OUT` paths so each uses its own object directory.
 
@@ -210,7 +225,7 @@ generated C file and object beside the compiler. Use library names from
 `--workspace crates/blaze-bootstrap --print-graph` or `main` for the executable.
 
 ```sh
-timeout 1800 make -C tools/mblaze -j2 test-stage1-units CC=clang OUT=/tmp/mblaze_stage1 STAGE1_UNITS="parser blaze_air main"
+make -C tools/mblaze -j2 test-stage1-units CC=clang OUT=/tmp/mblaze_stage1 STAGE1_UNITS="parser blaze_air main"
 ```
 
 For a runtime probe after editing generated C, relink the self-contained main
@@ -224,26 +239,109 @@ timeout 10 /tmp/mblaze_stage1_stage1_debug --help
 Use the full `bootstrap --stage1 --jobs 2` build for verification. The debug
 link omits the library object collision audit and uses unoptimized C.
 
+### Reproduce a Stage-1 type error
+
+Check the failing body before repeating the full Gate D build. From the
+repository root, use the smaller front-end fixture for a standard library
+or fixture function. The default context uses the actual CLI dependencies.
+
+```sh
+make -j2 -C tools/mblaze stage1-check-item ITEM='core::prefetch_read,helper::two,helper::check_projected_field' ITEM_CONTEXT=front-smoke
+make -j2 -C tools/mblaze stage1-check-item ITEM=core::prefetch_read
+```
+
+Make rebuilds Stage 1 as needed. Both body probes accept `ITEM_CONTEXT=front-smoke`,
+`ITEM_CONTEXT=blaze-bootstrap` or the default `ITEM_CONTEXT=blaze-cli`.
+To check compiler edits before rebuilding, pass `STAGE1_EXE=/absolute/path`
+to either probe. Make requires an executable, skips the build graph and
+marks the log `compiler=pinned`. This runs the selected binary exactly as
+linked, even if its source has changed. Gate D rejects this override.
+
+Use a unique `crate::function` or the 32-digit hex item key from a diagnostic
+in the same build context. To check several bodies, pass a comma-separated
+list in one `ITEM` or `--check-item` argument. Stage 1 resolves all selectors
+against one workspace graph before checking bodies in order. The first
+error stops the batch.
+
+### Check bodies touched by a Git diff
+
+Run from the repository root. By default, `stage1-check-changes` compares the
+working tree to `HEAD`, including staged and unstaged edits and non-ignored
+untracked Rust files. Set `BASE` to another commit or branch, and optionally
+set `PATH_FILTER` to one workspace-relative Rust file or directory.
+
+```sh
+make -j2 -C tools/mblaze stage1-check-changes
+make -j2 -C tools/mblaze stage1-check-changes BASE=origin/main ITEM_CONTEXT=front-smoke PATH_FILTER=crates/blaze-bootstrap/tests/front
+make -j2 -C tools/mblaze stage1-check-changes ITEM_CONTEXT=blaze-bootstrap PATH_FILTER=crates/blaze-bootstrap/src STAGE1_EXE=/tmp/blaze-stage-out/stage1-blaze-bootstrap-O1
+```
+
+Make writes a unique manifest under `STAGE1_SMOKE_DIR` before rebuilding
+and stops if generation fails or no Rust ranges match. The logged command
+includes the manifest path. To inspect ranges without a build, run
+`sh tools/mblaze/changed-items.sh HEAD crates/blaze-bootstrap/src`.
+Each tab-separated row gives the path, first new line and line count.
+A zero count marks a deletion after the given line.
+
+Coverage is partial. Stage 1 reports ranges it cannot map to checkable
+bodies in the selected context. Both probes skip the dedicated borrow
+checker, instance walk, native emission and link. Run the matching smoke
+test and Gate D to verify the executable.
+
+### Reuse an optimized Stage-1 compiler
+
+Keep the default `STAGE1_OPT=0` while editing the compiler for quick rebuilds.
+For repeated checks with a fixed compiler, add `STAGE1_OPT=1` to each Make
+invocation. On one Apple silicon host the initial optimized C build took
+about 12 minutes. The warm `core::prefetch_read` probe then took about
+14 seconds at `-O1` versus over 3 minutes at `-O0`. Batch related probes
+before deciding how often you will reuse the compiler.
+
+```sh
+make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated STAGE1_OPT=1 stage1-check-item ITEM=core::prefetch_read ITEM_CONTEXT=front-smoke
+make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated STAGE1_OPT=1 gate-d
+```
+
+Use the same `OUT` to share `graph.mk` and `main.c`. Each mode keeps its own
+main and runtime shim objects. Make appends `-O1` to the optimized compiler's
+base path, including a custom `STAGE1_BIN`. Leave the suffix off that variable.
+The default optimized executable is `/tmp/blaze-stage-out/stage1-blaze-bootstrap-O1`.
+The `test-stage1-*` smoke checks select the same mode and require a linked compiler.
+
 ### Rebuild Stage-1 and probe Gate D
 
 From the repository root, use a dedicated Stage-0 path for the incremental
 debug build. Both probes rebuild Stage-1 if needed. `stage1-front-smoke`
 compiles and runs the front-end fixture without a timeout and checks that
 stdout contains exactly two lines, `hello` and `sum = 4`.
+On macOS, run `make -C tools/mblaze check-front-imports` afterward with the
+same `STAGE1_SMOKE_DIR`. It inspects the existing binary with `xcrun dyld_info`
+and checks libSystem bindings for the direct `mach_task_self_` read in
+`__got` and the static pointers to `mach_task_self_` and `getpid` in `__const`.
 
 ```sh
 make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated stage1-blaze-bootstrap
 make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated stage1-front-smoke
-log=$(mktemp /tmp/blaze-stage-out/gate-d.XXXXXX) &&
-    printf 'Gate D log %s\n' "$log" &&
-    make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated gate-d >"$log" 2>&1
+make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated gate-d
 ```
 
-Direct redirection keeps Make’s exit status and captures both streams. Follow
-the printed path with `tail -f` in another shell. Every 65,536 instances and
-at the end of a large walk, Stage-1 reports `processed/queued`. The denominator
+After Stage-1 is ready, `gate-d` and both body probes print the path to a
+unique log under `STAGE1_SMOKE_DIR` (default `/tmp/blaze-stage-out`). Both
+compiler streams appear live on the console and in the log. The first line
+records the UTC start time and command. Phase starts and progress reports
+include cumulative `elapsed_s` in whole seconds. Subtract consecutive times
+to measure a phase or batch. The last line records total `elapsed_s` and
+the compiler's `exit` status, including failures. Make fails on a compiler
+or logging error. Run `make -j2 -C tools/mblaze test-stage1-log` to check
+failure reporting without building a compiler.
+
+Every 16,384 instances and at the end of a large walk, Stage-1 reports
+`processed/queued`. The denominator
 includes completed work and grows as new callees appear. Equal counts mean
-the walk finished. Native emission and linking still have to succeed.
+the walk finished. During `phase=emit`, Gate D reports `encoded/total`
+every 16,384 compiled functions and at the final count. This total is fixed
+and excludes synthetic TLS helpers. Watch for `phase=validate-records`,
+`phase=link` and `phase=write` before `phase=done`.
 
 `items` counts distinct definitions. The five largest `name[ItemKey]=count`
 entries include pending specializations. Many instances can share one checked
@@ -262,7 +360,7 @@ Stage-0 lists the 50 bootstrap crates in `$OUT.stage1/graph.mk.raw`. Make
 refreshes the graph when Stage-0, a tracked manifest or the lockfile changes.
 It uses `fd` to track files and directories in those crates’ `src/` trees.
 Editing only the CLI or ECS reuses Stage-1. The two host shim objects
-remain cached in `$OUT.stage1`. The probe runs the serial
+remain cached in `$OUT.stage1`. By default the probe runs the serial
 `/tmp/blaze-stage-out/stage1-blaze-bootstrap` and writes
 `/tmp/blaze-stage-out/stage2-blaze` on success. Use `test-stage1-cli` below
 to check the version banner under the real executable name.
@@ -277,9 +375,9 @@ With the pinned toolchain shelf installed and the linked compiler at
 `/tmp/blaze-stage-out/stage1-blaze-bootstrap`, run each gate in order.
 
 ```sh
-timeout 930 make -C tools/mblaze -j2 test-stage1-println
-timeout 930 make -C tools/mblaze -j2 test-stage1-shim
-timeout 930 make -C tools/mblaze -j2 test-stage1-cli
+make -C tools/mblaze -j2 test-stage1-println
+make -C tools/mblaze -j2 test-stage1-shim
+make -C tools/mblaze -j2 test-stage1-cli
 ```
 
 The hello check uses `$STAGE1_SMOKE_DIR/Cargo.toml` when present and otherwise

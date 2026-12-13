@@ -201,8 +201,8 @@ pub struct ConstStore<'a> {
     alloc: Alloc<'a>,
     /// Evaluated `ConstRecord`s keyed by `RecordKey::of(instance_key)`.
     pub records: Map<RecordKey, ConstRecord<Alloc<'a>>, FixedState, Alloc<'a>>,
-    /// Evaluated scalar `u64` values for non-generic integer constants (`World::const_value`).
-    pub scalar_u64: Map<ItemKey, u64, FixedState, Alloc<'a>>,
+    /// Raw bits for non-generic scalar constants, at the full width of `PNode::ConstValue`.
+    pub scalar_bits: Map<ItemKey, u128, FixedState, Alloc<'a>>,
     /// Evaluated `bool` values for `where const` conditions keyed by `RecordKey`.
     pub const_bools: Map<RecordKey, bool, FixedState, Alloc<'a>>,
     /// Evaluated explicit enum variant discriminants `(adt_key, variant_idx) -> i128`.
@@ -220,7 +220,7 @@ impl<'a> ConstStore<'a> {
         Self {
             alloc,
             records: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(256) }),
-            scalar_u64: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
+            scalar_bits: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             const_bools: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
             discriminants: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             explicit_discr_items: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
@@ -249,8 +249,8 @@ impl<'a> ConstStore<'a> {
         for v in rec.vtables.iter() {
             self.vtable_refs.insert(v.key, v.vtable);
         }
-        if is_non_generic && let Some(val) = decode_scalar_u64(&rec) {
-            self.scalar_u64.insert(item, val);
+        if is_non_generic && let Some(bits) = decode_scalar_bits(&rec) {
+            self.scalar_bits.insert(item, bits);
         }
         if let Some(b) = decode_scalar_bool(&rec) {
             self.const_bools.insert(key, b);
@@ -282,22 +282,21 @@ impl<'a> ConstStore<'a> {
     }
 }
 
-/// Decodes an integer scalar (1, 2, 4, or 8 bytes, no relocations) from a `ConstRecord`.
-pub fn decode_scalar_u64<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<u64> {
+/// Preserve the stored bits, including the declared width of negative signed values.
+fn decode_scalar_bits<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<u128> {
     let root = rec.data.allocs.first()?;
-    if !root.relocs.is_empty() {
+    let bytes = root.bytes.as_slice();
+    if !root.relocs.is_empty() || !matches!(bytes.len(), 1 | 2 | 4 | 8 | 16) {
         return None;
     }
-    let bytes = root.bytes.as_slice();
-    match bytes.len() {
-        1 => Some(u64::from(bytes[0])),
-        2 => Some(u64::from(u16::from_le_bytes([bytes[0], bytes[1]]))),
-        4 => Some(u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))),
-        8 => Some(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ])),
-        _ => None,
-    }
+    let mut bits = [0; 16];
+    bits[..bytes.len()].copy_from_slice(bytes);
+    Some(u128::from_le_bytes(bits))
+}
+
+/// Narrow a scalar only for consumers that require a `u64`.
+pub fn decode_scalar_u64<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<u64> {
+    u64::try_from(decode_scalar_bits(rec)?).ok()
 }
 
 /// Decodes a `bool` scalar (1 byte `0` or `1`, no relocations) from a `ConstRecord`.

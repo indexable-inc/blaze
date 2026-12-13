@@ -1640,8 +1640,11 @@ fn steal_impl_chunks<'n>(
     let mut slot = first_slot;
     while let Some(&(start, end)) = chunk_ranges.get(slot) {
         if let Some(slice) = ordered_rows.get(start..end) {
-            let chunk = file_impl_rows_chunk(view, 0, slice, shared)
-                .map_err(|_| TableReadRefused("its impl tables were not written (front2 buckets/records.rs `file_impl_rows_chunk`: a row its writer refuses)"))?;
+            let chunk = file_impl_rows_chunk(view, 0, slice, shared).map_err(|error| {
+                TableReadRefused(crate::engine_head_notes::leak(g, format_args!(
+                    "its impl tables were not written (`file_impl_rows_chunk`, rows {start}..{end}): {error}"
+                )))
+            })?;
             if let Some((_, why)) = opened.load.refused() {
                 return Err(TableReadRefused(why));
             }
@@ -1792,7 +1795,7 @@ fn tables_of<'p>(
         let recorder = Recorder::new(RecorderOpts { alloc: fa });
         let view = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &recorder });
         let (written, row_idx) = ImplTables::delta(view, 0, &rows, prev_framed, changed_modules, g)
-            .map_err(|_| "its impl tables were not written (front2 buckets/records.rs `delta_impl_tables`: a row its writer refuses)")?;
+            .map_err(|error| crate::engine_head_notes::leak(g, format_args!("its impl tables were not written (`delta_impl_tables`): {error}")))?;
         if let Some((_, why)) = opened.load.refused() {
             return Err(why);
         }
@@ -1935,7 +1938,7 @@ fn tables_of<'p>(
             return Err(why);
         }
         let written = finish_impl_tables(crate_key, &chunks, g)
-            .map_err(|_| "its impl tables were not written (front2 buckets/records.rs `finish_impl_tables`: a row its writer refuses)")?;
+            .map_err(|error| crate::engine_head_notes::leak(g, format_args!("its impl tables were not written (`finish_impl_tables`): {error}")))?;
         let out = impl_tables_out(&written.records);
         let mut defines: SVec<'p, (Cell, ContentId)> = SVec::with_capacity_in(written.defines.len(), at_phase);
         defines.extend(written.defines.iter().map(|(cell, digest)| (Cell(*cell), *digest)));
@@ -1952,8 +1955,12 @@ fn tables_of<'p>(
         if let Some(why) = packs.refused() {
             return Err(why);
         }
-        if done.failed.is_some() {
-            return Err("its impl tables were not written (front2 buckets/records.rs `impl_tables_task`: a row its writer refuses)");
+        if let Some(failed) = done.failed {
+            use blaze_ladder::front2::buckets::ImplTablesFailed;
+            return Err(match failed {
+                ImplTablesFailed::Tables(error) => crate::engine_head_notes::leak(g, format_args!("its impl tables were not written (`impl_tables_task`): {error}")),
+                ImplTablesFailed::Reads(error) => crate::engine_head_notes::leak(g, format_args!("its impl tables' reads were not recorded: {error}")),
+            });
         }
         if done.name != job.task.planned.name {
             return Err("its tables' crate key is not its task's (front2 buckets/records.rs `impl_tables_name`)");

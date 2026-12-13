@@ -412,6 +412,9 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     callees: &'b [CalleeTarget],
     layout_cx: LayoutCx<'g, 't>,
     layouts: Layouts<A>,
+    // This lowering owns one append-only ground table and borrows one set of
+    // layout and impl facts. A PTy is a stable key only within that scope.
+    drop_answers: crate::instance::PtyMap<bool, Alloc<'g>>,
     drops: DropAnalysis<A>,
     adts: &'g dyn Adts,
     coroutine: Option<AirCoroutine>,
@@ -510,6 +513,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             callees: &air.callees,
             layout_cx,
             layouts,
+            drop_answers: crate::instance::PtyMap::new_in(scratch),
             drops,
             adts,
             coroutine,
@@ -1030,14 +1034,23 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn ground_needs_drop(&mut self, ty: PTy) -> Result<bool, BuildError> {
-        crate::drop_facts::needs_drop(
-            ty,
-            self.layout_cx.ground,
-            self.layout_cx.facts,
-            self.adts.lang_adt(LangItem::ManuallyDrop),
-            &mut |ty, ground| self.adts.drop_impl(ty, ground),
-            self.layout_cx.scratch,
-        ).map_err(crate::shims::needs_drop_error)
+        let cx = &mut self.layout_cx;
+        // Primitive scalars own no fields. Keep invalid handles on the checked
+        // walk so they still produce the original drop_facts diagnostic.
+        if matches!(cx.ground.view().node(ty), Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_))) {
+            return Ok(false);
+        }
+        let adts = self.adts;
+        cached_drop_answer(&mut self.drop_answers, ty, || {
+            crate::drop_facts::needs_drop(
+                ty,
+                cx.ground,
+                cx.facts,
+                adts.lang_adt(LangItem::ManuallyDrop),
+                &mut |ty, ground| adts.drop_impl(ty, ground),
+                cx.scratch,
+            ).map_err(crate::shims::needs_drop_error)
+        })
     }
 
     fn drop_in_place_target(&mut self, ty: PTy) -> Result<DropTarget, BuildError> {
@@ -2298,6 +2311,37 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             bad
         })
     }
+}
+
+// Cache only complete root answers. A visited field may belong to an unfinished
+// walk, and an error (e.g. a missing projection) must remain retryable.
+fn cached_drop_answer(
+    answers: &mut crate::instance::PtyMap<bool, Alloc<'_>>,
+    ty: PTy,
+    query: impl FnOnce() -> Result<bool, BuildError>,
+) -> Result<bool, BuildError> {
+    if let Some(answer) = answers.get(ty) {
+        return Ok(answer);
+    }
+    let answer = query()?;
+    answers.set(ty, answer);
+    Ok(answer)
+}
+
+#[cfg(test)]
+#[test]
+fn drop_answers_retry_errors_and_reuse_both_outcomes() {
+    let mut answers = crate::instance::PtyMap::new_in(blaze_own::testing::heap().alloc());
+    let a = PTy(1 << 28);
+    let b = PTy(1);
+    let failed = cached_drop_answer(&mut answers, a, || Err(BuildError::Malformed { what: "missing" }));
+    assert!(matches!(failed, Err(BuildError::Malformed { what: "missing" })));
+    assert_eq!(answers.len(), 0);
+    for (ty, expected) in [(a, false), (b, true)] {
+        assert_eq!(cached_drop_answer(&mut answers, ty, || Ok(expected)).unwrap(), expected);
+        assert_eq!(cached_drop_answer(&mut answers, ty, || panic!("repeated drop walk")).unwrap(), expected);
+    }
+    assert_eq!(answers.len(), 2);
 }
 
 fn asm_decimal(bits: u128, format: u32) -> Option<([u8; 40], usize)> {

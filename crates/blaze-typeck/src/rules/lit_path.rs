@@ -257,6 +257,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(count as usize, self.alloc);
         for (i, &t) in written.iter().enumerate() {
             let declared = consts.and_then(|c| c.type_of(from + i as u32).map(|d| (d, c.types)));
+            if let Some((ty, _)) = declared
+                && let Some(deferred) = self.reads.deferred_const
+                && matches!(self.body.types.node(t)?, PNode::Infer)
+                && let Some(key) = deferred(seg.generic_args.start + i as u32, ty)
+            {
+                return Err(Stop::Need(crate::world::Question::Const(key)));
+            }
             v.push(self.generic_arg(at, t, declared)?);
         }
         // The anonymous parameters: type parameters, inferred from the arguments.
