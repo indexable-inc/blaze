@@ -34,9 +34,8 @@ use blaze_manifest::lock::Lock;
 use blaze_own::{AVec, Alloc};
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind, UnitRow};
 use blaze_unit_graph::{StdIs, Text, UnitGraph, UnitId, UnitKind, implicit};
-use edition::PackageEdition;
 
-use super::{Origin, PROFILE, UnitCrate, UnitsError, edition_of, joined_root, kind_name, numbered, toolchain_kind_name, unit_key};
+use super::{Origin, PROFILE, UnitCrate, UnitsError, edition_of, joined_root, kind_name, numbered, toolchain_edition, toolchain_kind_name, toolchain_unit_hasher, unit_key};
 
 /// The target a proc macro is built for (rule 10).
 pub const MACRO_TARGET: &str = "wasm32-wasip1";
@@ -330,8 +329,8 @@ fn side_toolchain<'a>(
             continue;
         }
         let krate = view.krate(row.krate);
-        let own = PackageEdition::of_manifest(krate.edition).map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
-        let edition = edition_of(own.syntax);
+        let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
+            .map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
         let proc_macro_kind = row.kind == ToolchainKind::ProcMacro;
         let base = numbered(TOOLCHAIN_PREFIX, u as u32, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
@@ -363,19 +362,13 @@ fn side_toolchain<'a>(
         let mut cfg = AVec::with_capacity_in(cfg_base.len() + features.len(), alloc);
         cfg.extend(cfg_base.iter().copied());
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
-        // The target-side key's bytes (the pack and the features), then the side.
-        let mut key = AVec::new_in(alloc);
-        key.extend_from_slice(&krate.pack);
-        for f in features.iter() {
-            key.extend_from_slice(f.as_bytes());
-            key.push(0);
-        }
+        let key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
         out.push(UnitCrate {
             name: krate.lib,
             origin: Origin::Toolchain { unit: u as u32, krate: row.krate },
-            key: side_key(CrateItemKey(ContentId::of("blaze toolchain unit", &key))),
+            key: side_key(CrateItemKey(key.finish())),
             edition,
-            implicit: implicit(own, if proc_macro_kind { &UnitKind::ProcMacro } else { &UnitKind::Lib }),
+            implicit,
             root,
             shown_from: base,
             seen: blaze_expand::seen::SeenRoot::Package,

@@ -20,9 +20,10 @@ use blaze_own::{AVec, Alloc, Bump, Erased};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, Names, NamesError, SourceTexts, resolve_crates};
 use blaze_scope::task::{Par, Scratch, Serial};
+use blaze_scope::units::{edition_of, toolchain_edition, toolchain_unit_hasher};
 use blaze_surface::Edition;
 use blaze_toolchain::{Role, Shelf, ToolchainError, ToolchainId, ToolchainView, UnitKind};
-use blaze_unit_graph::implicit;
+use blaze_unit_graph::{Implicit, implicit};
 use edition::PackageEdition;
 
 pub mod library;
@@ -130,7 +131,7 @@ pub struct UserCrate<'u> {
 /// dependencies (by index among the units kept).
 struct Unit {
     name: String,
-    edition: PackageEdition,
+    edition: Edition,
     root: String,
     shown_from: String,
     features: Vec<String>,
@@ -139,9 +140,7 @@ struct Unit {
     pack: ShelfFile,
     key: CrateItemKey,
     role: Role,
-    /// A proc-macro unit: Rust's edition rule (`std` is Rust's, `proc_macro` in its prelude),
-    /// its dependencies not in the graph.
-    proc_macro: bool,
+    implicit: Implicit,
 }
 
 /// The toolchain units a program reaches, their packs read and verified once.
@@ -212,7 +211,7 @@ impl Toolchain {
                 continue;
             }
             let krate = view.krate(row.krate);
-            let edition = PackageEdition::of_manifest(krate.edition)
+            let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
                 .map_err(|_| CratesError::Edition { krate: krate.name.into(), written: krate.edition.into() })?;
             let pack = blaze_toolchain::shelf::open_pack(shelf, id, &krate).map_err(CratesError::Toolchain)?;
             let base = format!("/toolchain/{u}/");
@@ -230,8 +229,8 @@ impl Toolchain {
                 features: row.features().map(str::to_owned).collect(),
                 // A proc macro's dependencies are the host's, not in this graph.
                 deps: if proc_macro { Vec::new() } else { row.deps().map(|(n, d)| (n.to_owned(), d as usize)).collect() },
-                proc_macro,
-                key: CrateItemKey(unit_key(&krate.pack, row.features(), cfg.iter().map(|(n, v)| (n.as_str(), v.as_deref())))),
+                implicit,
+                key: CrateItemKey(unit_key(&krate.pack, row.kind, krate.edition, row.features(), cfg.iter().map(|(n, v)| (n.as_str(), v.as_deref())))),
                 pack,
                 role: krate.role,
             });
@@ -267,18 +266,16 @@ fn target_cfg(alloc: Alloc<'_>) -> Vec<(String, Option<String>)> {
     cfg.atoms().iter().map(|&(n, v)| (n.to_owned(), v.map(str::to_owned))).collect()
 }
 
-/// A unit's key: its crate's pack digest, its features, and its sorted target cfg
+/// A unit's key combines its toolchain identity with its sorted target cfg
 /// (Rule 21: covers `ToolchainView::cfg`).
 fn unit_key<'f, 'c>(
     pack: &[u8; 32],
+    kind: UnitKind,
+    written: &str,
     features: impl Iterator<Item = &'f str>,
     cfg: impl Iterator<Item = (&'c str, Option<&'c str>)>,
 ) -> ContentId {
-    let mut hasher = blaze_ids::Hasher::new("blaze toolchain unit");
-    hasher.update(pack);
-    for f in features {
-        hasher.update(f.as_bytes()).update(&[0]);
-    }
+    let mut hasher = toolchain_unit_hasher(pack, kind, written, features);
     hasher.update(&[0xff]);
     for (name, value) in cfg {
         hasher.update(name.as_bytes());
@@ -339,12 +336,7 @@ impl<'t> SourceTexts<'t> for Texts<'t> {
 
 /// The syntax edition a package's edition is read in.
 pub fn syntax_of(e: PackageEdition) -> Edition {
-    match e.syntax {
-        edition::Edition::Edition2015 => Edition::E2015,
-        edition::Edition::Edition2018 => Edition::E2018,
-        edition::Edition::Edition2021 => Edition::E2021,
-        edition::Edition::Edition2024 => Edition::E2024,
-    }
+    edition_of(e.syntax)
 }
 
 /// The program crate's `Implicit`: a binary of its package's edition (under a blaze edition its
@@ -388,7 +380,7 @@ impl<'t> Inputs<'t> {
         let role = |r: Role| {
             tc.units
                 .iter()
-                .position(|u| u.role == r && !u.proc_macro)
+                .position(|u| u.role == r && !u.implicit.proc_macro)
                 .and_then(|i| u32::try_from(i + 1).ok())
                 .map(CrateId)
         };
@@ -442,8 +434,8 @@ impl<'t> Inputs<'t> {
             out.push(CrateInput {
                 name: &u.name,
                 key: u.key,
-                edition: syntax_of(u.edition),
-                implicit: implicit(u.edition, if u.proc_macro { &blaze_unit_graph::UnitKind::ProcMacro } else { &blaze_unit_graph::UnitKind::Lib }),
+                edition: u.edition,
+                implicit: u.implicit,
                 root: &u.root,
                 shown_from: &u.shown_from,
                 features: &self.features[i + 1],
@@ -544,14 +536,14 @@ impl Par for ScratchSerial {
 #[cfg(test)]
 mod tests {
     use blaze_own::cap::Vec;
-    use blaze_toolchain::ToolchainView;
+    use blaze_toolchain::{ToolchainView, UnitKind};
     use blaze_toolchain::record::{TargetIn, write};
 
     use super::unit_key;
     use crate::guarded::{dedup_sorted, guard};
 
     #[test]
-    fn unit_key_covers_target_cfg() -> Result<(), &'static str> {
+    fn unit_key_covers_edition_kind_and_target_cfg() -> Result<(), &'static str> {
         let pack = [0x42u8; 32];
         let feats = ["std", "alloc"];
         let macos_cfg = [("panic", Some("abort")), ("target_arch", Some("aarch64")), ("target_os", Some("macos"))];
@@ -578,17 +570,20 @@ mod tests {
 
         let mac_atoms = sorted_cfg("aarch64-apple-darwin")?;
         let linux_atoms = sorted_cfg("aarch64-unknown-linux-gnu")?;
-        let mac_key = unit_key(&pack, feats.iter().copied(), mac_atoms.0.iter().copied());
-        let linux_key = unit_key(&pack, feats.iter().copied(), linux_atoms.0.iter().copied());
+        let mac = |kind, written: &str| unit_key(&pack, kind, written, feats.iter().copied(), mac_atoms.0.iter().copied());
+        let mac_key = mac(UnitKind::Lib, "2024");
+        let linux_key = unit_key(&pack, UnitKind::Lib, "2024", feats.iter().copied(), linux_atoms.0.iter().copied());
 
         // Deterministic for identical inputs.
-        assert_eq!(mac_key, unit_key(&pack, feats.iter().copied(), mac_atoms.0.iter().copied()));
+        assert_eq!(mac_key, mac(UnitKind::Lib, "2024"));
+        assert_ne!(mac_key, mac(UnitKind::Lib, "blaze-2026.11"), "same Rust syntax, different prelude");
+        assert_ne!(mac_key, mac(UnitKind::ProcMacro, "2024"), "proc macros have different implicit externs");
         // Negative control: distinct target cfgs produce distinct unit keys.
         assert_ne!(mac_key, linux_key, "target cfg must enter Toolchain unit_key");
         // Flag (`None`) vs empty value (`Some("")`) hash distinctly.
         assert_ne!(
-            unit_key(&pack, feats.iter().copied(), [("custom_flag", None)].into_iter()),
-            unit_key(&pack, feats.iter().copied(), [("custom_flag", Some(""))].into_iter()),
+            unit_key(&pack, UnitKind::Lib, "2024", feats.iter().copied(), [("custom_flag", None)].into_iter()),
+            unit_key(&pack, UnitKind::Lib, "2024", feats.iter().copied(), [("custom_flag", Some(""))].into_iter()),
         );
         Ok(())
     }
@@ -659,7 +654,8 @@ mod tests {
         let tc = super::Toolchain::open_target(&mut shelf, ok_id, "aarch64-unknown-linux-gnu")
             .map_err(|_| "blaze-2026.11 toolchain crate must open")?;
         let ecs = tc.units.iter().find(|u| u.name == "blaze_ecs").ok_or("blaze_ecs unit missing")?;
-        assert_eq!(super::syntax_of(ecs.edition), blaze_surface::Edition::E2024);
+        assert_eq!(ecs.edition, blaze_surface::Edition::E2024);
+        assert!(matches!(ecs.implicit.prelude, blaze_unit_graph::Prelude::Blaze(_)));
 
         let bad_id = write_manifest("1999")?;
         let err = super::Toolchain::open_target(&mut shelf, bad_id, "aarch64-unknown-linux-gnu")

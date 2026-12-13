@@ -1356,7 +1356,6 @@ impl<'b> RecordView<'b> {
 
     /// The record back in memory, in `alloc`: what was sealed, so sealing it again encodes to
     /// these bytes.
-    #[expect(blaze::quadratic_loop_op, reason = "Record::position(i) is an O(1) indexed row accessor, not Iterator::position")]
     pub fn to_emitted<'a>(&self, alloc: Alloc<'a>) -> Emitted<'a> {
         let mut e = Emitted::new_in(alloc);
         e.is_x86_64 = self.is_x86_64();
@@ -1392,7 +1391,7 @@ impl<'b> RecordView<'b> {
             e.frames.push(self.inline_frame(i));
         }
         for i in 0..self.positions() {
-            e.positions.push(self.position(i));
+            e.positions.push(self.position_row(i));
         }
         for i in 0..self.reads() {
             e.reads.push(self.read_row(i));
@@ -1456,7 +1455,7 @@ trait Rows {
     fn inline_frames(&self) -> usize;
     fn inline_frame(&self, i: usize) -> InlineFrame;
     fn positions(&self) -> usize;
-    fn position(&self, i: usize) -> Position;
+    fn position_row(&self, i: usize) -> Position;
     fn reads(&self) -> usize;
     fn read_row(&self, i: usize) -> Read;
     fn names(&self) -> usize;
@@ -1547,7 +1546,7 @@ impl Rows for Mem<'_, '_> {
     fn positions(&self) -> usize {
         self.0.positions.len()
     }
-    fn position(&self, i: usize) -> Position {
+    fn position_row(&self, i: usize) -> Position {
         self.0.positions[i]
     }
     fn reads(&self) -> usize {
@@ -1664,7 +1663,7 @@ impl Rows for RecordView<'_> {
     fn positions(&self) -> usize {
         RecordView::positions(self)
     }
-    fn position(&self, i: usize) -> Position {
+    fn position_row(&self, i: usize) -> Position {
         RecordView::position(self, i)
     }
     fn reads(&self) -> usize {
@@ -1713,7 +1712,6 @@ impl Rows for RecordView<'_> {
 
 /// Every rule of the form (the module's documentation lists them), once, in one place: the seal
 /// runs it on the sorted record, [`read`] on the bytes.
-#[expect(blaze::quadratic_loop_op, reason = "Rows::position(i) is an O(1) indexed row accessor, not Iterator::position")]
 fn check(r: &impl Rows) -> Result<(), FormError> {
     let is_x64 = r.is_x86_64();
     let code = r.code_len();
@@ -1900,11 +1898,13 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
             return Err(FormError::FrameSpan { frame: u32::try_from(i).expect("record index fits in u32") });
         }
     }
+    let mut previous_at = None;
     for i in 0..r.positions() {
-        let p = r.position(i);
-        if i > 0 && r.position(i - 1).at >= p.at {
+        let p = r.position_row(i);
+        if previous_at.is_some_and(|at| at >= p.at) {
             return Err(FormError::PositionsUnsorted { at: p.at });
         }
+        previous_at = Some(p.at);
         if p.at >= code {
             return Err(FormError::PositionOutside { at: p.at });
         }
@@ -1981,10 +1981,14 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
     Ok(())
 }
 
+fn subject_tail_is_zero(subject: &Subject) -> bool {
+    let kept = usize::try_from(subject.count).expect("subject count fits in usize").min(SUBJECT_SHOWN);
+    subject.discriminants[kept..].iter().all(|&d| d == 0)
+}
+
 /// Trap rows: by offset, one a `brk` (ARM64, 4B aligned) or `ud2` (x86-64, 2B unaligned), each
 /// inside the code, no site the form's word for none, no held register past `x30`, no subject
 /// discriminant kept past its count.
-#[expect(blaze::quadratic_loop_op, reason = "subject.discriminants is a fixed-size [u64; SUBJECT_SHOWN] (<= 4 entries)")]
 fn check_traps(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> {
     let min_trap_len = if is_x64 { 2u64 } else { u64::from(INST) };
     for i in 0..r.traps() {
@@ -2003,11 +2007,10 @@ fn check_traps(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> 
         {
             return Err(FormError::HeldReg { at: t.at, reg });
         }
-        if let Some(subject) = t.subject {
-            let kept = usize::try_from(subject.count).expect("subject count fits in usize").min(SUBJECT_SHOWN);
-            if subject.discriminants[kept..].iter().any(|&d| d != 0) {
-                return Err(FormError::SubjectRest { at: t.at });
-            }
+        if let Some(subject) = &t.subject
+            && !subject_tail_is_zero(subject)
+        {
+            return Err(FormError::SubjectRest { at: t.at });
         }
     }
     Ok(())

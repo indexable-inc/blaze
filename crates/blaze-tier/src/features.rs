@@ -436,28 +436,30 @@ pub fn base(arch: Arch, os: Os) -> Features {
 /// Enables `list`, the form of `#[target_feature(enable = "..")]`: Rust names separated by
 /// `,` with nothing else around them; each brings what it implies, transitively. A name the
 /// table lacks, a name rustc keeps internal and an empty name are refused, each by name.
-#[expect(blaze::quadratic_loop_op, reason = "internal(arch) is a small static error-path slice scanned at most once before immediate Err return")]
 pub fn parse(arch: Arch, list: &str) -> Result<Features, FeatureError> {
     let rows = table(arch);
     let closed = closed(arch);
     let mut bits = 0u128;
     let mut at = 0usize;
-    for name in list.split(',') {
-        if name.is_empty() {
-            return Err(FeatureError::Empty { arch, at: u32::try_from(at).unwrap_or(u32::MAX) });
-        }
-        match row_of(rows, name.as_bytes()) {
-            Some(i) => bits |= closed[i],
-            None => {
-                if let Some(&(name, reason)) = internal(arch).iter().find(|(it, _)| *it == name) {
-                    return Err(FeatureError::Internal { arch, name, reason });
-                }
-                return Err(FeatureError::Unknown { arch, name: FeatureName::of(name) });
-            }
-        }
+    let mut names = list.split(',');
+    let invalid = loop {
+        let Some(name) = names.next() else {
+            return Ok(Features { arch, bits });
+        };
+        let Some(i) = row_of(rows, name.as_bytes()) else {
+            break name;
+        };
+        bits |= closed[i];
         at += name.len() + 1;
+    };
+    // Diagnose only the first rejected name, consulting the internal table once per list.
+    if invalid.is_empty() {
+        return Err(FeatureError::Empty { arch, at: u32::try_from(at).unwrap_or(u32::MAX) });
     }
-    Ok(Features { arch, bits })
+    if let Some(&(name, reason)) = internal(arch).iter().find(|(it, _)| *it == invalid) {
+        return Err(FeatureError::Internal { arch, name, reason });
+    }
+    Err(FeatureError::Unknown { arch, name: FeatureName::of(invalid) })
 }
 
 /// A set of one arch's features: bit `i` is row `i` of [`table`]. Part of a record key

@@ -557,7 +557,7 @@ fn run_frame<O: Bytes>(
     out: &mut O,
     body: impl FnOnce(&mut Writer<'_, O>),
 ) -> Result<(), WireError> {
-    let start = out.len();
+    let start = out.as_mut_slice().len();
     out.extend_from_slice(&[0; 4]);
     let mut to = Writer::new(out);
     to.map(3);
@@ -567,12 +567,13 @@ fn run_frame<O: Bytes>(
     to.uint(u64::from(RUN_SCHEMA));
     to.text("body");
     body(&mut to);
-    let len = (out.len() - start - 4) as u64;
+    let bytes = out.as_mut_slice();
+    let len = (bytes.len() - start - 4) as u64;
     if len > u64::from(LONGEST_FRAME) {
         out.truncate(start);
         return Err(WireError::Long { len });
     }
-    out[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+    bytes[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
     Ok(())
 }
 

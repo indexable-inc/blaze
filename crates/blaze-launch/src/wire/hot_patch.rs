@@ -229,7 +229,7 @@ pub fn is_hot_patch_frame(item: &[u8]) -> bool {
 impl HotPatchUp {
     /// Encodes this reply as one length-prefixed deterministic CBOR frame onto `out`.
     pub fn encode<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
-        let start = out.len();
+        let start = out.as_mut_slice().len();
         out.extend_from_slice(&[0; 4]);
         let mut to = Writer::new(out);
         // Canonical envelope key order: "id" (2) < "ph" (2) < "body" (4).
@@ -271,12 +271,13 @@ impl HotPatchUp {
                 to.uint(generation);
             }
         }
-        let len = (out.len() - start - 4) as u64;
+        let bytes = out.as_mut_slice();
+        let len = (bytes.len() - start - 4) as u64;
         if len > u64::from(LONGEST_FRAME) {
             out.truncate(start);
             return Err(WireError::Long { len });
         }
-        out[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+        bytes[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
         Ok(())
     }
 

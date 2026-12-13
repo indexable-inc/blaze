@@ -1997,26 +1997,27 @@ impl Io {
     /// says why (rule bounded-progress).
     pub(crate) fn settle(&self, tag: Tag, until: Deadline, span: &'static str) -> Result<Done, Stopped> {
         let mut idle = 0;
-        loop {
-            if let Some(done) = self.take(tag) {
+        let stopped = loop {
+            // Submission can leave a synchronous answer in the driver. Even a passed
+            // deadline permits a nonblocking poll to collect it.
+            if idle < self.limits.poll_fuel {
+                match self.take_or_poll(tag, until) {
+                    PollStep::Found(done) => return Ok(done),
+                    PollStep::Polled(0) => idle += 1,
+                    PollStep::Polled(_) => idle = 0,
+                }
+            } else if let Some(done) = self.take(tag) {
                 return Ok(done);
             }
-            let stopped = if until.passed(self.now()) {
-                Some(Stopped::Deadline { span, at: until.get() })
-            } else if idle == self.limits.poll_fuel {
-                Some(Stopped::Stalled { span, polls: idle })
-            } else {
-                None
-            };
-            if let Some(stopped) = stopped {
-                self.forget(tag, Ends::Once);
-                return Err(stopped);
+            if until.passed(self.now()) {
+                break Stopped::Deadline { span, at: until.get() };
             }
-            match self.poll(until) {
-                0 => idle += 1,
-                _ => idle = 0,
+            if idle == self.limits.poll_fuel {
+                break Stopped::Stalled { span, polls: idle };
             }
-        }
+        };
+        self.forget(tag, Ends::Once);
+        Err(stopped)
     }
 
     /// Every effect handed to the driver ended, waited for until `until`: what a command does

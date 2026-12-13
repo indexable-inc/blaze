@@ -66,11 +66,12 @@ fn sleb<O: Bytes>(out: &mut O, value: i64) {
 /// Ends the record that began at `start` of `out`: pads it with `DW_CFA_nop` to a multiple
 /// of 8 bytes and writes its length.
 fn finish<O: Bytes>(out: &mut O, start: usize) {
-    while (out.len() - start) % 8 != 0 {
+    while (out.as_mut_slice().len() - start) % 8 != 0 {
         out.push(0);
     }
-    let len = (out.len() - start - 4) as u32;
-    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    let bytes = out.as_mut_slice();
+    let len = (bytes.len() - start - 4) as u32;
+    bytes[start..start + 4].copy_from_slice(&len.to_le_bytes());
 }
 
 /// `DW_EH_PE_absptr`: an address as it is, 8 bytes.
@@ -124,7 +125,7 @@ pub fn write_entry<O: Bytes>(
             // `P` (its encoding, the address), `L`, `R`.
             uleb(out, 11);
             out.push(ABSPTR);
-            personality_at = Some(out.len());
+            personality_at = Some(out.as_mut_slice().len());
             out.extend_from_slice(&routine.to_le_bytes());
             out.extend_from_slice(&[ABSPTR, ABSPTR]);
         }
@@ -136,10 +137,10 @@ pub fn write_entry<O: Bytes>(
     out.extend_from_slice(unwind.cie);
     finish(out, 0);
     // The FDE: its length, then how far back its CIE begins, counted from this field.
-    let fde = out.len();
+    let fde = out.as_mut_slice().len();
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&((fde + 4) as u32).to_le_bytes());
-    let start_at = out.len();
+    let start_at = out.as_mut_slice().len();
     out.extend_from_slice(&start.to_le_bytes());
     out.extend_from_slice(&len.to_le_bytes());
     let mut lsda_at = None;
@@ -148,7 +149,7 @@ pub fn write_entry<O: Bytes>(
             uleb(out, 8);
             // A routine with no data area has a zero there, which is no address.
             if lsda.is_some() {
-                lsda_at = Some(out.len());
+                lsda_at = Some(out.as_mut_slice().len());
             }
             out.extend_from_slice(&lsda.unwrap_or(0).to_le_bytes());
         }

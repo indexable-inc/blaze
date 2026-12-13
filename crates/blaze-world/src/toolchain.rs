@@ -9,10 +9,10 @@
 
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::{AVec, BVec, Bump};
+use blaze_scope::units::{toolchain_edition, toolchain_unit_hasher};
 use blaze_surface::Edition;
 use blaze_toolchain::{Role, Shelf, ToolchainId, ToolchainView, UnitKind};
-use blaze_unit_graph::{Implicit, implicit};
-use edition::PackageEdition;
+use blaze_unit_graph::Implicit;
 
 use crate::{WorldError, join};
 
@@ -105,15 +105,6 @@ pub struct ToolchainCrate<'w> {
 pub struct Toolchain<'w, B> {
     crates: AVec<'w, ToolchainCrate<'w>>,
     packs: AVec<'w, B>,
-}
-
-fn edition_of(e: edition::Edition) -> Edition {
-    match e {
-        edition::Edition::Edition2015 => Edition::E2015,
-        edition::Edition::Edition2018 => Edition::E2018,
-        edition::Edition::Edition2021 => Edition::E2021,
-        edition::Edition::Edition2024 => Edition::E2024,
-    }
 }
 
 /// Optional `std` features and dependencies exclusively enabling DWARF/Mach-O/ELF backtrace
@@ -215,12 +206,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             }
             let krate = view.krate(row.krate);
             let name = bump.alloc_str(krate.lib);
-            // Its edition and implicit are its own, from its row (Rust 2015..2024 or a Blaze
-            // edition such as `blaze-2026.11` used by `bstd` / `blaze-ecs`); what it is given
-            // from the sysroot is its row's value and edges (`row.sysroot`, `row.deps()`).
-            let own = PackageEdition::of_manifest(krate.edition).map_err(|_| WorldError::ToolchainEdition { krate: name, written: bump.alloc_str(krate.edition) })?;
-            let edition = edition_of(own.syntax);
-            let own_implicit = implicit(own, if proc_macro { &blaze_unit_graph::UnitKind::ProcMacro } else { &blaze_unit_graph::UnitKind::Lib });
+            let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
+                .map_err(|_| WorldError::ToolchainEdition { krate: name, written: bump.alloc_str(krate.edition) })?;
             let pack_idx = if load_packs {
                 let pack = blaze_toolchain::shelf::open_pack(shelf, id, &krate).map_err(WorldError::Toolchain)?;
                 let idx = packs.len();
@@ -259,16 +246,10 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 &[]
             };
             cfg.extend(script.iter().map(|atom| (*atom, None)));
-            let mut key_bytes: AVec<'w, u8> = AVec::new_in(alloc);
-            key_bytes.extend_from_slice(&krate.pack);
-            for f in row.features().filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f)) {
-                key_bytes.extend_from_slice(f.as_bytes());
-                key_bytes.push(0);
-            }
-            key_bytes.extend_from_slice(b"\0script cfg");
+            let mut key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
+            key.update(b"\0script cfg");
             for atom in script {
-                key_bytes.extend_from_slice(atom.as_bytes());
-                key_bytes.push(0);
+                key.update(atom.as_bytes()).update(&[0]);
             }
             let mut deps: BVec<'w, (&'w str, usize)> = BVec::new_in(bump);
             if !proc_macro {
@@ -284,9 +265,9 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 name,
                 version: bump.alloc_str(krate.version),
                 unit: u as u32,
-                key: CrateItemKey(ContentId::of("blaze toolchain unit", &key_bytes)),
+                key: CrateItemKey(key.finish()),
                 edition,
-                implicit: own_implicit,
+                implicit,
                 sysroot: row.sysroot,
                 root: bump.alloc_str(&root),
                 shown_from: bump.alloc_str(&base),
@@ -308,7 +289,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             }
             c.deps = deps.into_bump_slice();
         }
-        // A crate's key is its identity: its pack's digest and features (set above), the
+        // A crate's key is its identity: its toolchain unit and script cfg (set above), the
         // target's cfg (the same pack is another crate on another target), and its dependencies'
         // keys by name. Dependencies first, by passes over the kept crates (no recursion): a
         // toolchain is a DAG, so each pass keys at least one crate; past `crates.len()` passes

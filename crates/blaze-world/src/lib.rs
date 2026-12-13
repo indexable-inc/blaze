@@ -501,7 +501,7 @@ pub enum WorldError<'w> {
     NoStdScriptCfg { triple: &'w str },
     /// The toolchain holds no crate of a role the graph needs.
     NoToolchainCrate { role: &'static str },
-    /// A toolchain crate's edition is none of 2015 to 2024.
+    /// A toolchain crate has an unknown package edition.
     ToolchainEdition { krate: &'w str, written: &'w str },
     /// A toolchain unit kept depends on a unit not kept (not a target-side library).
     ToolchainDependencyNotKept { krate: &'w str, dep: &'w str },

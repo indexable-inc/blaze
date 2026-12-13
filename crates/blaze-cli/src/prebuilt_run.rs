@@ -767,7 +767,7 @@ pub(crate) fn resolve_for_run<D: Driver>(
         Ok(kind) => kind,
         Err(e) => {
             let cli = to_cli_error(&e);
-            bstd::error::ignored(e, Ignore::ChunkStoreErrorTranslated);
+            bstd::error::ignored(e, Ignore::TargetErrorTranslated);
             return Err(cli);
         }
     };
@@ -1723,6 +1723,9 @@ impl<'l, D: Driver> LocalCasChunkStore<'l, D> {
 #[derive(Clone, Copy)]
 enum Ignore {
     ChunkStoreErrorTranslated,
+    TargetErrorTranslated,
+    #[cfg(target_os = "macos")]
+    UnlinkFailureWins,
     ChildStatusWins,
 }
 
@@ -1730,6 +1733,9 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::ChunkStoreErrorTranslated => "chunk-store-error-translated: local CAS store error is translated to StreamDriverError::ChunkStoreFailed or a cache miss so the streaming machine fetches from origin",
+            Ignore::TargetErrorTranslated => "target-error-translated: the CLI diagnostic carries the remote target refusal",
+            #[cfg(target_os = "macos")]
+            Ignore::UnlinkFailureWins => "unlink-failure-wins: report the executable left on disk even when launch also failed",
             Ignore::ChildStatusWins => "child-status-wins: a prefetch or diagnostic failure cannot replace the launched program's exit status",
         }
     }
@@ -3840,7 +3846,15 @@ fn with_private_executable<T>(
         }
         launch(&PinnedExecutable { file, program, stamp })
     })();
-    unlink_at(dir.fd(), path, Unlink::File).map_err(failed)?;
+    if let Err(why) = unlink_at(dir.fd(), path, Unlink::File) {
+        let mut msg = FixedString::<256>::new();
+        let _ = msg.str("failed to unlink private executable ").str(name.as_str())
+            .str(": ").str(why.what()).str(" (errno ").int(why.raw()).str(")");
+        if let Err(error) = result {
+            bstd::error::ignored(error, Ignore::UnlinkFailureWins);
+        }
+        return Err(CliError::Prebuilt(msg));
+    }
     result
 }
 

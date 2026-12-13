@@ -24,7 +24,8 @@
 //!
 //! Keys. A crate's [`CrateItemKey`] is from content alone (rules 21 and 25), never a path: a
 //! workspace unit's package name, version and source as the lock writes them, its kind (and
-//! binary name), its side and its features; a toolchain unit's pack digest and features.
+//! binary name), its side and its features. A toolchain unit's key covers its pack digest,
+//! unit kind, full manifest edition and features. Macro-side keys use a separate domain.
 //!
 //! cfg. A workspace unit's cfg is [`Unit::cfg`] (the target's atoms, the profile's and the
 //! unit's features) and, for a unit with a build script, its script's `rustc-cfg` atoms once
@@ -271,7 +272,7 @@ pub enum UnitsError<'a> {
     NoTarget { triple: &'a str },
     /// A kept crate depends on a unit this list does not keep.
     DependencyNotKept { krate: &'a str, kind: &'static str, dep: &'a str, dep_kind: &'static str, dep_for_host: bool },
-    /// A toolchain crate's edition is none of 2015 to 2024.
+    /// A toolchain crate has an unknown package edition.
     ToolchainEdition { krate: &'a str, written: &'a str },
     /// A unit's root file leaves its package's folder (`..` past it).
     RootLeavesPackage { krate: &'a str, root: &'a str },
@@ -526,11 +527,8 @@ fn toolchain_crates<'a>(
             continue;
         }
         let krate = view.krate(row.krate);
-        // Its edition and implicit are its own (Rust 2015..2024 or a Blaze edition such as
-        // `blaze-2026.11` used by `bstd` / `blaze-ecs`); what it is given from the sysroot is
-        // its row's edges.
-        let own = PackageEdition::of_manifest(krate.edition).map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
-        let edition = edition_of(own.syntax);
+        let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
+            .map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
         let proc_macro = row.kind == ToolchainKind::ProcMacro;
         let base = numbered("/toolchain/", u as u32, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
@@ -576,18 +574,13 @@ fn toolchain_crates<'a>(
             Role::Bstd if !row.for_host => sysroot.bstd = id,
             _ => {}
         }
-        let mut key = AVec::new_in(alloc);
-        key.extend_from_slice(&krate.pack);
-        for f in features.iter() {
-            key.extend_from_slice(f.as_bytes());
-            key.push(0);
-        }
+        let key = toolchain_unit_hasher(&krate.pack, row.kind, krate.edition, features.iter().copied());
         out.push(UnitCrate {
             name: krate.lib,
             origin: Origin::Toolchain { unit: u as u32, krate: row.krate },
-            key: CrateItemKey(ContentId::of("blaze toolchain unit", &key)),
+            key: CrateItemKey(key.finish()),
             edition,
-            implicit: implicit(own, if proc_macro { &UnitKind::ProcMacro } else { &UnitKind::Lib }),
+            implicit,
             root,
             shown_from: base,
             seen: SeenRoot::Package,
@@ -663,6 +656,40 @@ pub fn edition_of(e: edition::Edition) -> Edition {
         edition::Edition::Edition2021 => Edition::E2021,
         edition::Edition::Edition2024 => Edition::E2024,
     }
+}
+
+/// Common prefix for toolchain unit keys. A pack can serve multiple manifest rows.
+/// Keep the full edition because Rust and Blaze can share syntax but differ in prelude.
+pub fn toolchain_unit_hasher<'a>(
+    pack: &[u8; 32],
+    kind: ToolchainKind,
+    written: &str,
+    features: impl Iterator<Item = &'a str>,
+) -> blaze_ids::Hasher {
+    let mut key = blaze_ids::Hasher::new("blaze toolchain unit 2");
+    let tag = match kind {
+        ToolchainKind::Lib => 1,
+        ToolchainKind::ProcMacro => 2,
+        ToolchainKind::BuildScript => 3,
+    };
+    key.update(pack).update(&[tag]).part(written.as_bytes());
+    for feature in features {
+        key.update(&[1]).part(feature.as_bytes());
+    }
+    key.update(&[0]);
+    key
+}
+
+/// The parser uses the underlying Rust syntax. The prelude and extensions depend on
+/// the full package edition and the unit kind, independently of the row's sysroot edges.
+pub fn toolchain_edition(written: &str, kind: ToolchainKind) -> Result<(Edition, Implicit), edition::NoEdition> {
+    let package = PackageEdition::of_manifest(written)?;
+    let kind = match kind {
+        ToolchainKind::Lib => UnitKind::Lib,
+        ToolchainKind::ProcMacro => UnitKind::ProcMacro,
+        ToolchainKind::BuildScript => UnitKind::BuildScript,
+    };
+    Ok((edition_of(package.syntax), implicit(package, &kind)))
 }
 
 fn kind_name(kind: &UnitKind<'_>) -> &'static str {
