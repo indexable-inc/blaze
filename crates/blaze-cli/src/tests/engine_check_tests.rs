@@ -55,6 +55,7 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
             target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+            program_profile: None,
             target_given: false,
             target_sysroot_env: None,
             darwin_sysroot_env: None,

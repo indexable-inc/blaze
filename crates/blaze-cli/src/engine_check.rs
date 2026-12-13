@@ -1510,6 +1510,15 @@ fn tools_with_request_policy(
             }
         }
     }
+    // Keep previously sealed graphs with the generic unwind default out of
+    // Windows ARM64 requests, including when that target is the host.
+    if crate::engine_start::abort_only(target) {
+        for kind in [Kind::Units, Kind::UnitGraph] {
+            if let Some(slot) = tools.0.get_mut(kind.index()) {
+                fold(slot, 0x42, &[target.as_str(), "panic=abort"]);
+            }
+        }
+    }
     if !target.is_host() {
         let entries = [target.as_str()];
         for kind in [Kind::Units, Kind::UnitGraph, Kind::CrateScope, Kind::BodyCheck, Kind::Lint, Kind::Script] {
@@ -1758,6 +1767,7 @@ fn edge_at<'l, R>(
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode,
         target,
+        program_profile: None,
         target_given,
         target_sysroot_env,
         darwin_sysroot_env,
@@ -2220,7 +2230,20 @@ pub(crate) fn is_lazy_dep_bodies(scope: CheckScope<'_>, skip_lints: bool) -> boo
 pub(crate) enum StartScope<'a> {
     Bin(crate::run_package::Select<'a>),
     Export(crate::run_package::Select<'a>),
+    /// A temporary executable for a local run uses the dev profile.
+    RunExport(crate::run_package::Select<'a>),
     Test(crate::run_package::Select<'a>),
+}
+
+impl StartScope<'_> {
+    fn program_profile(self) -> Option<blaze_manifest::layout::profile::BuiltinProfile> {
+        use blaze_manifest::layout::profile::BuiltinProfile;
+        match self {
+            Self::Bin(_) | Self::RunExport(_) => Some(BuiltinProfile::Dev),
+            Self::Export(_) => Some(BuiltinProfile::Release),
+            Self::Test(_) => None,
+        }
+    }
 }
 
 /// Transitive unit closure in a `CrateList` for a scoped check: `allowed[at]` is `true` iff crate
@@ -3846,6 +3869,7 @@ pub(crate) fn open_pinned_standing<R>(
         lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
         shelf_mode,
         target: pinned_target,
+        program_profile: None,
         target_given: false,
         target_sysroot_env: None,
         darwin_sysroot_env,
@@ -5036,6 +5060,7 @@ fn check_and_open<R>(
         let mut start_first_missing: Option<crate::engine_answer::UnreadableKind> = None;
         loop {
             let mut attempt_opts = opts();
+            attempt_opts.place = place;
             attempt_opts.scope = check_scope;
             attempt_opts.skip_lints = skip_lints;
             let toolchain = attempt_opts.toolchain;
@@ -5397,6 +5422,9 @@ pub(crate) struct Place<'f> {
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
     pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
     pub(crate) target: crate::graph::TargetTriple,
+    /// A target requiring early profile validation carries the result through
+    /// check and export, so both phases use the same manifest snapshot.
+    pub(crate) program_profile: Option<crate::engine_start::ProfileSettings>,
     pub(crate) target_given: bool,
     pub(crate) target_sysroot_env: Option<&'f str>,
     pub(crate) darwin_sysroot_env: Option<&'f str>,
@@ -7845,7 +7873,15 @@ fn checking<'f, 's: 'f>(
                         Some(discovered) => discovered,
                         None => {
                             if let (Some(lockfile), Some(parts)) = (laid_here.lock.as_ref(), laid_here.parts.take()) {
-                                let program = crate::program::dev_profile_panic(cx, root, frame)?;
+                                let program = if let Some((panic, _)) = place.program_profile {
+                                    panic
+                                } else if crate::engine_start::abort_only(place.target) {
+                                    let manifest = crate::units::active_root_manifest(frame);
+                                    let dev = blaze_manifest::layout::profile::BuiltinProfile::Dev;
+                                    crate::engine_start::profile_settings(cx, root, manifest, dev, Some(place.target), frame)?.0
+                                } else {
+                                    crate::program::dev_profile_panic(cx, root, frame)?
+                                };
                                 // Each with the rustflags cargo gives its unit (graph.rs `target_of_for`): a `--cfg`
                                 // of the checkout's `.cargo/config.toml` reaches every unit's cfg, while
                                 // target units use the requested `--target` and host units (`BuildScript`,
@@ -19220,6 +19256,7 @@ mod r4_tests {
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
                 target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+                program_profile: None,
                 target_given: false,
                 target_sysroot_env: None,
                 darwin_sysroot_env: None,
@@ -20368,6 +20405,26 @@ mod scope_index_tests {
 
     use bstd::mem::Frame;
     use super::ScopeIndex;
+
+    #[test]
+    fn windows_arm64_uses_the_run_profile_for_both_run_paths_and_release_for_exports() {
+        use super::StartScope;
+        use blaze_manifest::layout::profile::BuiltinProfile;
+
+        let select = crate::run_package::Select::default();
+        assert!(StartScope::Bin(select).program_profile() == Some(BuiltinProfile::Dev));
+        assert!(StartScope::RunExport(select).program_profile() == Some(BuiltinProfile::Dev));
+        assert!(StartScope::Export(select).program_profile() == Some(BuiltinProfile::Release));
+        assert!(StartScope::Test(select).program_profile().is_none());
+
+        let producers = blaze_ids::producer::Producers::for_tests(b"windows-panic-policy");
+        let tools = crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules));
+        let target = TargetTriple::Aarch64PcWindowsMsvc;
+        let checked = super::tools_with_request_policy(tools, crate::names::UnsafePolicy::Allow, None, target);
+        for kind in [Kind::Units, Kind::UnitGraph] {
+            assert_ne!(checked.0[kind.index()].0, tools.0[kind.index()].0);
+        }
+    }
 
     fn test_name(kind: Kind, id: u8) -> Name {
         Name::new(kind, ContentId([id; 32]))
