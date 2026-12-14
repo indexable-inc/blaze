@@ -1,5 +1,5 @@
 //! The process's start block: the command line and environment where the kernel left them
-//! (docs/plan/design/std.md, "What a program pays for at start"). Nothing is copied: the
+//! (docs/plan/design/std.md, "What a program pays for at start"). On Unix the
 //! arguments are checked to be UTF-8 and kept as `&'static str`s over the kernel's bytes, and the
 //! environment's pointer array is taken as `&'static CStr`s; a variable is found by a scan when
 //! asked ([`crate::env::Env`]).
@@ -11,8 +11,10 @@
 //! - Linux (glibc): glibc calls each `.init_array` function with `(argc, argv, envp)`, as it
 //!   calls `main`; [`capture`] keeps them (Rust std does the same for its own `args`). Another
 //!   C library is refused by name at start: no other source is guessed at.
+//! - Windows: decode both UTF-16 blocks into one process-lifetime UTF-8 allocation.
+//!   Reject an unreadable environment rather than silently losing inherited restrictions.
 //!
-//! Why `'static` is sound: the argument and environment strings the kernel placed at exec live
+//! Why `'static` is sound on Unix: the argument and environment strings the kernel placed at exec live
 //! on the initial stack's top, above every frame, until the process exits; nothing frees them.
 //! The environment's pointer array is copied here (pointers only), so a later change of the
 //! array is not seen. The one assumption: no code in the process replaced a variable before this
@@ -207,8 +209,45 @@ fn parse_windows_cmd_line(
     Ok(())
 }
 
-/// Splits a double-NUL-terminated Windows UTF-16 environment block (`GetEnvironmentStringsW`),
-/// skipping empty and per-drive hidden (`=C:=...`) entries.
+/// A snapshot owned by Windows. Release it even if decoding fails partway through.
+#[cfg(windows)]
+struct WindowsEnvironment(*mut u16);
+
+#[cfg(windows)]
+impl WindowsEnvironment {
+    fn units(&self) -> Result<&[u16], &'static str> {
+        if self.0.is_null() {
+            return Err("bstd::entry: GetEnvironmentStringsW failed");
+        }
+        let mut len = 0usize;
+        let mut first = true;
+        loop {
+            // SAFETY: GetEnvironmentStringsW supplies NUL-terminated strings up to
+            // an empty one. Stop on its first NUL, including for an empty block.
+            let unit = unsafe { *self.0.add(len) };
+            len += 1;
+            if first && unit == 0 {
+                break;
+            }
+            first = unit == 0;
+        }
+        // SAFETY: the snapshot contains these units and lives for this borrow.
+        Ok(unsafe { core::slice::from_raw_parts(self.0, len) })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsEnvironment {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: our non-null snapshot came from GetEnvironmentStringsW.
+            let _freed = unsafe { blaze_sys::windows::system::FreeEnvironmentStringsW(self.0) };
+        }
+    }
+}
+
+/// Validate the entire environment, including values. Dropping an entry could
+/// hide an inherited policy. Never include environment contents in a diagnostic.
 #[cfg(any(windows, test))]
 fn parse_windows_env_block(rest: &[u16], mut on_entry: impl FnMut(&[u16])) {
     const EQUALS: u16 = 0x3d;
@@ -346,49 +385,10 @@ fn decode() -> Result<&'static Block, String> {
         }
 
         if bad_arg.is_none() {
-            // SAFETY: `GetEnvironmentStringsW` returns a double-NUL-terminated UTF-16 block
-            // (or null), owned until `FreeEnvironmentStringsW`.
-            let env_ptr = unsafe { blaze_sys::windows::system::GetEnvironmentStringsW() };
-            if !env_ptr.is_null() {
-                let mut len = 0usize;
-                // SAFETY: block ends with a double NUL (`0u16, 0u16`), or single NUL if empty.
-                loop {
-                    let unit = unsafe { *env_ptr.add(len) };
-                    len += 1;
-                    if unit == 0 && (len == 1 || unsafe { *env_ptr.add(len - 2) } == 0) {
-                        break;
-                    }
-                }
-                // SAFETY: `env_ptr` is valid for `len` `u16` units until `FreeEnvironmentStringsW`.
-                let env_units = unsafe { core::slice::from_raw_parts(env_ptr, len) };
-                parse_windows_env_block(env_units, |entry| {
-                    let start = slab.len();
-                    let mut utf8 = [0u8; 4];
-                    let mut valid = true;
-                    for decoded in core::char::decode_utf16(entry.iter().copied()) {
-                        match decoded {
-                            Ok('\0') => {
-                                valid = false;
-                                break;
-                            }
-                            Err(err) => {
-                                let _unpaired: u16 = err.unpaired_surrogate();
-                                valid = false;
-                                break;
-                            }
-                            Ok(ch) => slab.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes()),
-                        }
-                    }
-                    if valid {
-                        slab.push(0);
-                        env_spans.push((start, slab.len() - start));
-                    } else {
-                        slab.truncate(start);
-                    }
-                });
-                // SAFETY: `env_ptr` came from `GetEnvironmentStringsW` above and is not used after.
-                let _freed = unsafe { blaze_sys::windows::system::FreeEnvironmentStringsW(env_ptr) };
-            }
+            // SAFETY: GetEnvironmentStringsW takes no arguments. The guard owns its result.
+            let snapshot = WindowsEnvironment(unsafe { blaze_sys::windows::system::GetEnvironmentStringsW() });
+            parse_windows_env_block(snapshot.units()?, &mut slab, &mut env_spans)?;
+            drop(snapshot);
 
             // Leak the single contiguous byte slab once for the process's life.
             let static_bytes: &'static [u8] = slab.leak_static();
@@ -460,11 +460,11 @@ mod tests {
         assert_eq!(block.args.len(), std_args.len());
         assert!(block.args.iter().zip(&std_args).all(|(a, b)| *a == b.as_str()));
         let path = super::super::std::env::var("PATH").expect("a test runs with PATH set");
-        let found = block.env.iter().find_map(|it| it.to_bytes().strip_prefix(b"PATH=")).expect("PATH in the block");
-        assert_eq!(found, path.as_bytes());
+        // Windows preserves the spelling of names such as Path. Check through
+        // Env's platform-aware lookup without printing the variable's contents.
         let env = crate::env::Env::new(crate::env::Vars::process(block), crate::Plant::None);
         let name = crate::env::VarName::new("PATH").expect("a name");
-        assert_eq!(env.get(&name), Ok(Some(path.as_str())), "`Env` finds it by a scan of the block");
+        assert!(matches!(env.get(&name), Ok(Some(found)) if found == path.as_str()), "`Env` finds PATH in the block");
         let args = crate::args::Args::new(crate::args::ArgList::process(block));
         assert_eq!(args.get(0), std_args.first().map(alloc::string::String::as_str));
     }
@@ -514,7 +514,7 @@ mod tests {
         }
 
         assert_args(
-            r#""C:\Program Files\blaze\blaze.exe" check --dir "C:\a b\" --msg "hi ""win""" plain"#,
+            r#""C:\Program Files\blaze\blaze.exe" check --dir "C:\a b\" --msg "hi "win""" plain"#,
             &[
                 r"C:\Program Files\blaze\blaze.exe",
                 "check",
@@ -535,31 +535,44 @@ mod tests {
             ],
         );
 
-        let mut env_units = [0u16; 128];
-        let mut n_env = 0usize;
-        for u in "=C:=C:\\work\0Path=C:\\Windows\0USERPROFILE=C:\\Users\\me\0\0".encode_utf16() {
-            env_units[n_env] = u;
-            n_env += 1;
+        let heap = blaze_own::testing::heap().shared();
+        let mut slab = blaze_own::Vec::new_in(heap);
+        let mut spans = blaze_own::Vec::new_in(heap);
+        super::parse_windows_env_block(&[0], &mut slab, &mut spans).expect("empty environment");
+        assert!(spans.is_empty());
+        let units: alloc::vec::Vec<_> = "=C:=C:\\work\0Path=C:\\Windows\0USERPROFILE=C:\\Users\\me\0KEY=😀=\0\0".encode_utf16().collect();
+        super::parse_windows_env_block(&units, &mut slab, &mut spans).expect("valid environment");
+        assert_eq!(spans.len(), 3);
+        for (&(start, len), expected) in spans.iter().zip(["Path=C:\\Windows\0", "USERPROFILE=C:\\Users\\me\0", "KEY=😀=\0"]) {
+            assert_eq!(&slab[start..start + len], expected.as_bytes());
         }
-        env_units[n_env] = 0;
-        n_env += 1;
-        let mut bytes = [0u8; 128];
-        let mut byte_len = 0usize;
-        let mut spans = [(0usize, 0usize); 8];
-        let mut n_entries = 0usize;
-        super::parse_windows_env_block(&env_units[..n_env], |e| {
-            let start = byte_len;
-            let mut utf8 = [0u8; 4];
-            for ch in core::char::decode_utf16(e.iter().copied()) {
-                let encoded = ch.expect("utf16").encode_utf8(&mut utf8).as_bytes();
-                bytes[byte_len..byte_len + encoded.len()].copy_from_slice(encoded);
-                byte_len += encoded.len();
+    }
+
+    #[test]
+    fn windows_env_rejects_malformed_entries_without_disclosing_values() {
+        let heap = blaze_own::testing::heap().shared();
+        for bad in [0xd800, 0xdc00] {
+            for prefix in ["OK=1\0BLAZE_LAUNCH_GRANTS=private", "KEY"] {
+                let mut units: alloc::vec::Vec<_> = prefix.encode_utf16().collect();
+                units.extend([bad, 0x3d, 0, 0]);
+                let mut slab = blaze_own::Vec::new_in(heap);
+                let mut spans = blaze_own::Vec::new_in(heap);
+                let result = super::parse_windows_env_block(&units, &mut slab, &mut spans);
+                assert_eq!(result, Err("bstd::entry: unpaired UTF-16 surrogate in Windows environment"));
             }
-            spans[n_entries] = (start, byte_len);
-            n_entries += 1;
-        });
-        assert_eq!(n_entries, 2);
-        assert_eq!(core::str::from_utf8(&bytes[spans[0].0..spans[0].1]).expect("utf8"), "Path=C:\\Windows");
-        assert_eq!(core::str::from_utf8(&bytes[spans[1].0..spans[1].1]).expect("utf8"), "USERPROFILE=C:\\Users\\me");
+        }
+        for malformed in ["KEY=value\0", "KEY\0\0"] {
+            let units: alloc::vec::Vec<_> = malformed.encode_utf16().collect();
+            let mut slab = blaze_own::Vec::new_in(heap);
+            let mut spans = blaze_own::Vec::new_in(heap);
+            assert!(super::parse_windows_env_block(&units, &mut slab, &mut spans).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_env_refuses_a_missing_snapshot() {
+        let missing = super::WindowsEnvironment(core::ptr::null_mut());
+        assert_eq!(missing.units(), Err("bstd::entry: GetEnvironmentStringsW failed"));
     }
 }
