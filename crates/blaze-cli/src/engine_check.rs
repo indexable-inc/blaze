@@ -21,6 +21,16 @@
 //! What it does not do yet: build scripts and macro modules as a stage, the heads and bodies
 //! stages, the last answer, the profile, a member's scope.
 
+pub(crate) mod global;
+pub(crate) mod global_names;
+mod groups;
+pub(crate) use groups::record_key as signature_group_key;
+mod publish;
+mod schedule;
+pub(crate) use publish::frame_key as world_frame_key;
+mod shard_delta;
+pub(crate) mod world;
+
 use core::convert::Infallible;
 use core::fmt::{self, Write as _};
 use core::num::NonZeroU32;
@@ -67,6 +77,8 @@ pub(crate) const CAUSAL: &str = crate::clean::CheckoutEntry::Causal.path();
 pub enum EngineCheckError {
     /// The engine refused its own run (engine.rs `EngineError`).
     Engine(EngineError),
+    /// The compiled-world scheduler rejected a node, edge or completion.
+    Schedule(blaze_build::compiled_world::SchedulerError),
     /// The authenticated directory names a row absent from its page.
     MissingIndexedRow { name: Name },
     /// A standing producer must have a payload for the next stage to open.
@@ -302,6 +314,7 @@ impl fmt::Display for EngineCheckError {
                 write!(f, "the engine: {error} (run `blaze clean` to discard this checkout's cached answer)")
             }
             EngineCheckError::Engine(error) => write!(f, "the engine: {error}"),
+            EngineCheckError::Schedule(error) => write!(f, "the check schedule: {error}"),
             EngineCheckError::MissingIndexedRow { name } => write!(f, "stored answer directory names missing row {name:?}"),
             EngineCheckError::MissingRecord { name } => write!(f, "stored answer row {name:?} has no producer record"),
             EngineCheckError::NoPath { name } => write!(f, "{name:?}: a file part with no path in its record (engine_check.rs `plan`)"),
@@ -1832,7 +1845,9 @@ impl<'r, 'm> Standing<'r, 'm> {
             return Ok(None);
         };
         let tool = crate::engine_seeds::tool_of(&blaze_engine::Tools(self.tools));
-        let heads = crate::engine_seeds::StandingFrozenHeads::new(snapshot, crates, tool);
+        let mut globals = global::Globals::new(self.place.target.as_str(), tool, self.heap);
+        globals.probe_lent(self.lent, &crates)?;
+        let heads = crate::engine_seeds::StandingFrozenHeads::new(snapshot, crates, tool, globals);
         let handle: blaze_ladder::front2::program::lazy::BackingHeadsHandle =
             std::sync::Arc::new_in(heads, self.heap.shared());
         Ok(Some(handle))
@@ -7944,6 +7959,9 @@ fn checking<'f, 's: 'f>(
     let skipped = &setup.skipped;
     let file_places = &setup.file_places;
     let names = &mut setup.names;
+    if let Some(stage) = names.as_mut() {
+        stage.set_target(place.target.as_str());
+    }
     let graph = setup.graph;
     let deferred = &setup.deferred;
     let slots = setup.slots;
@@ -8280,6 +8298,13 @@ fn checking<'f, 's: 'f>(
     #[cfg(test)]
     let mut planted_kept = blaze_own::Vec::new_in(heap.alloc());
 
+    let mut upstream = blaze_own::Box::new_in(Upstream {
+        world: world::Builder::new(heap),
+        globals: global::Globals::new(place.target.as_str(), crate::engine_seeds::tool_of(&tools), heap),
+        pack_outlines: blaze_own::Share::share(&pack_outlines),
+        expansion_cache: blaze_own::Share::share(&expansion_cache),
+    }, heap.alloc());
+
     // 1c. On `Ready`, when `Signature` or `ImplBucket` tasks entered, pre-run them now (and
     // wake any second-wave caller bodies + load their deferred outlines) before creating `Drive`.
     let has_ready_heads = matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. })
@@ -8288,6 +8313,7 @@ fn checking<'f, 's: 'f>(
         && let Some(last) = stored.as_ref()
     {
         let (pre, puts) = ready_pre_heads(
+            &mut upstream,
             cx,
             root,
             &stamps,
@@ -8472,8 +8498,7 @@ fn checking<'f, 's: 'f>(
         pipelined: false,
         serve: &serving,
         found_served: false,
-        pack_outlines: &pack_outlines,
-        expansion_cache: &expansion_cache,
+        upstream: &mut upstream,
         resplit_sidecars: resplit_sidecars.as_slice(),
     });
     let mut streaming = crate::lazy_demand::LiveStreamingSession::from_planned(rq.planned, heap.alloc());
@@ -8497,7 +8522,7 @@ fn checking<'f, 's: 'f>(
         },
     };
     // The drive's last read: its borrows of this frame's stages end here.
-    let puts = rq.puts;
+    let mut puts = rq.puts;
     let drained = pipeline.drain(cx);
     drop(pipeline);
     let joined = scope.join(cx).map_err(CliError::Pool);
@@ -8592,6 +8617,37 @@ fn checking<'f, 's: 'f>(
         // The heap at each step of the tail (the profile's "tail heap" line): where it grows past
         // the Bodies phase is named by the step, never guessed (rule 17).
         let heap_engine = crate::engine_phase_mem::heap_now();
+
+        // Final publication starts here. The line writer also consumes semantic
+        // dependency parts, so all their payloads must be visible before lines_of.
+        if let Some(stage) = names.as_mut() {
+            for shard in stage.take_global_records() {
+                store.put_local(cx, shard.key, shard.buffer.as_bytes())?;
+                puts += 1;
+            }
+            puts += stage.put_semantic_deps(cx, &mut store, &mut *ledger, Stage::Names)?;
+        }
+        puts += heads.put_listings(cx, &mut store, &mut *ledger, Stage::Heads)?;
+        puts += upstream.world.commit(cx, &mut store, names.as_ref(), &mut *ledger)?;
+        puts += upstream.globals.commit(cx, &mut store)?;
+        let read_world = bstd::mem::format_in!(frame, "{aux_read_root}.world");
+        let previous = publish::reopen(cx, &mut store, read_world.as_str(), pointer.as_ref().map(|p| p.root), alloc)?;
+        let carry = !fresh && !own_whole && !did_project
+            && base != crate::engine_ready_edit::StoredBase::OtherCheckout
+            && matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. })
+            && stored.is_some();
+        let (frames, semantic_keys, relocated) = if carry
+            && let Some(frames) = publish::unchanged(&finished.answer, &records, &previous, alloc)?
+        {
+            (frames, SVec::new_in(alloc), SVec::new_in(alloc))
+        } else {
+            let image = upstream.world.finish()?;
+            let (frames, keys, moved, written) = publish::publish(
+                cx, &mut store, &mut records, &finished.answer, &image.view(), &previous, alloc,
+            )?;
+            puts += written;
+            (frames, keys, moved)
+        };
 
         // 3. Print: the whole answer's lines (engine_lines.rs), each entered task's block made from
         // its result now, each standing row's copied from the last request's record.
@@ -8732,6 +8788,7 @@ fn checking<'f, 's: 'f>(
         };
         let prior_causes = projected_causes.unwrap_or_else(|| SMap::new_in(alloc));
         let mut kept_answer = blaze_engine::pages::Kept::after(prior_causes, finished.answer, causes, payloads);
+        publish::carry_causes(&mut kept_answer, stored.as_ref(), &relocated)?;
         for &(cell, reader, bloom) in bodies.reader_blooms() {
             crate::engine_answer::insert_changed_reader_bloom(&mut kept_answer.answer, stored.as_ref(), cell, reader, bloom)
                 .map_err(crate::engine_answer::page_error)?;
@@ -8775,7 +8832,11 @@ fn checking<'f, 's: 'f>(
         // each head listing, sorted, one each (a record the root does not name is collected and made
         // again by the next command: correct, but past the floor).
         let mut merged_beside = heads.listing_keys(heap.alloc());
+        merged_beside.extend_from_slice(&frames);
+        merged_beside.extend_from_slice(&semantic_keys);
+        merged_beside.extend(upstream.globals.keys());
         if let Some(names_stage) = names.as_ref() {
+            merged_beside.extend(names_stage.global_keys());
             let scope_bsd1 = names_stage.semantic_deps_keys();
             if !scope_bsd1.is_empty() {
                 merged_beside.extend(scope_bsd1.iter().copied());
@@ -8854,6 +8915,18 @@ fn checking<'f, 's: 'f>(
         // 32-byte root record when this checkout's own root already names the exact same key, and
         // re-pin the standing key from `aux_read_root` on scoped `own_whole` / `OtherCheckout` runs.
         let same_own_root = !fresh && !own_whole && base != crate::engine_ready_edit::StoredBase::OtherCheckout;
+        if !save_skipped {
+            let root = bstd::mem::format_in!(frame, "{answer_root}.world");
+            let mut directory = SVec::with_capacity_in(frames.len() + 2, alloc);
+            directory.push(saved.root);
+            if !frames.is_empty() {
+                // WorkspaceBase export starts from the answer root without a checkout name.
+                store.index_beside(cx, saved.root, &frames)?;
+                directory.push(publish::frame_index_key(saved.root));
+            }
+            directory.extend_from_slice(&frames);
+            store.pin(root.as_str(), &directory)?;
+        }
         if !save_skipped && let Some(key) = next_grains {
             let unchanged = same_own_root && grains_record == Some(key);
             if !unchanged || !opened.lent.rely_root(grains_root.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
@@ -9726,7 +9799,9 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
         let journal_root = crate::journal_checkpoint::name(answer_root, frame);
         let mut reach_shards = blaze_own::Vec::new_in(frame);
         crate::engine_answer::push_reach_shards(store, answer_root, frame, &mut reach_shards)?;
-        let mut to_renew: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(6 + reach_shards.len(), frame);
+        let world = bstd::mem::format_in!(frame, "{answer_root}.world");
+        let mut to_renew: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(7 + reach_shards.len(), frame);
+        to_renew.push(world.as_str());
         to_renew.push(answer_root);
         to_renew.push(reach.as_str());
         to_renew.push(answer_index.as_str());
@@ -9826,6 +9901,13 @@ fn certificate_checked(
     }, heap.alloc()))
 }
 
+struct Upstream<'f> {
+    world: world::Builder<'f>,
+    globals: global::Globals,
+    pack_outlines: blaze_own::Arc<crate::front_load::SharedPackOutlines, SharedAlloc<'static>>,
+    expansion_cache: blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>,
+}
+
 /// The drive's state: what every stage of a request after its plan reads and writes, made once
 /// and placed in the request's frame ([`checking`]), each stage a call taking it by `&mut`. So
 /// [`checking`]'s own frame holds one pointer to it, and each stage's temporaries (its `?`
@@ -9886,14 +9968,7 @@ struct Drive<'d, 'f, 'r, 's, 'w> {
     serve: &'d ServeFound<'d, 'r>,
     /// Whether [`serve_found`] ran: once a request, before the first phase after the names.
     found_served: bool,
-    /// Command-scoped singleflight pack `FileItems` outline cache shared across `Heads` and
-    /// `Bodies` within this command (dropped when `checking` ends; zero cross-command state,
-    /// Rule 51).
-    pack_outlines: &'d blaze_own::Arc<crate::front_load::SharedPackOutlines, SharedAlloc<'static>>,
-    /// Command-scoped compressed + uncompressed expansion record cache shared across `Heads` and
-    /// `Bodies` within this command (dropped when `checking` ends; zero cross-command state,
-    /// Rule 51).
-    expansion_cache: &'d blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>,
+    upstream: &'d mut Upstream<'f>,
     /// New syntax pages and roots sorted by file name, published with the outline.
     resplit_sidecars: &'d [ResplitSidecarEntry<'r>],
 }
@@ -11609,8 +11684,7 @@ fn lookup_sorted_cursor(table: &[(Name, u32)], cursor: &mut usize, name: Name) -
     }
 }
 
-/// Transpose an immutable dependency table once. The same edges drive Kahn decrements
-/// and the propagation of a blocked member through shared active signatures.
+/// Reverse edges for propagating a D161 hold through members sharing an active signature.
 struct ReadersByCrate {
     offsets: Vec<usize, blaze_own::Alloc<'static>>,
     readers: Vec<usize, blaze_own::Alloc<'static>>,
@@ -11649,60 +11723,11 @@ impl ReadersByCrate {
     }
 }
 
-/// Counts include standing rows and D161 holds. Reconcile both directions because a newly
-/// discovered file can put a previously settled scope back behind reconciliation.
-struct HeadFrontier {
+/// Records which scopes hold each file. Discovery can temporarily invalidate a settled
+/// scope, so these semantic holds are separate from the scheduler's monotonic edges.
+struct ScopeIndex {
     consumers: ReadersByCrate,
     files: ReadersByCrate,
-    blocked: Vec<bool, blaze_own::Alloc<'static>>,
-    remaining: Vec<usize, blaze_own::Alloc<'static>>,
-}
-
-impl HeadFrontier {
-    fn new(
-        offsets: &[u32],
-        closures: &[u32],
-        files: &[(Name, u32, u32)],
-        members: &[u32],
-        alloc: blaze_own::Alloc<'static>,
-    ) -> Self {
-        let count = offsets.len() - 1;
-        let consumers = ReadersByCrate::new(count, offsets.windows(2).map(|pair| {
-            &closures[pair[0] as usize..pair[1] as usize]
-        }), alloc);
-        let files = ReadersByCrate::new(count, files.iter().map(|&(_, start, len)| {
-            &members[start as usize..start as usize + len as usize]
-        }), alloc);
-        let mut blocked = Vec::new_in(alloc);
-        blocked.resize(count, false);
-        let mut remaining = Vec::new_in(alloc);
-        remaining.resize(count, 0);
-        Self { consumers, files, blocked, remaining }
-    }
-
-    fn reconcile(&mut self, scopes: &[bool]) {
-        for (producer, &blocked) in scopes.iter().enumerate() {
-            if self.blocked[producer] == blocked {
-                continue;
-            }
-            self.blocked[producer] = blocked;
-            for &reader in self.consumers.of(producer) {
-                if blocked {
-                    self.remaining[reader] += 1;
-                } else {
-                    self.remaining[reader] -= 1;
-                }
-            }
-        }
-    }
-}
-
-/// Incremental per-crate DAG readiness tracker for overlapping `Stage::Heads` (`ImplBucket` +
-/// `Signature`) and `Stage::Bodies` (`BodyCheck`) with in-flight `Stage::Scripts`/`Stage::Names`
-/// on the shared worker pool while preserving D161 (`serve_found` / `FoundTwoRoots` /
-/// `FoundTwoOutlines`).
-struct PipelinedDag {
-    frontier: HeadFrontier,
     scope_names: blaze_own::Vec<Name, blaze_own::Alloc<'static>>,
     impl_names: blaze_own::Vec<Name, blaze_own::Alloc<'static>>,
     checkout_roots: blaze_own::Vec<Option<Name>, blaze_own::Alloc<'static>>,
@@ -11728,11 +11753,9 @@ struct PipelinedDag {
     slot_aliases: blaze_own::Vec<(Name, Name), blaze_own::Alloc<'static>>,
     member_held_scanned: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
     held_files: blaze_hash::HashSet<Name, blaze_own::Alloc<'static>>,
-    probe_heads: bool,
-    probe_bodies: bool,
 }
 
-impl PipelinedDag {
+impl ScopeIndex {
     fn build(
         list: &blaze_world::crate_list::CrateList<'static>,
         scoped: Option<&ScopedUnits>,
@@ -11936,7 +11959,12 @@ impl PipelinedDag {
         }
 
         Self {
-            frontier: HeadFrontier::new(&closure_off, &closure_crates, &file_members_index, &file_members_flat, alloc),
+            consumers: ReadersByCrate::new(crate_count, closure_off.windows(2).map(|pair| {
+                &closure_crates[pair[0] as usize..pair[1] as usize]
+            }), alloc),
+            files: ReadersByCrate::new(crate_count, file_members_index.iter().map(|&(_, start, len)| {
+                &file_members_flat[start as usize..start as usize + len as usize]
+            }), alloc),
             scope_names,
             impl_names,
             checkout_roots,
@@ -11954,8 +11982,6 @@ impl PipelinedDag {
             slot_aliases,
             member_held_scanned,
             held_files: blaze_hash::HashSet::new_in(alloc),
-            probe_heads: true,
-            probe_bodies: true,
         }
     }
 
@@ -11972,13 +11998,6 @@ impl PipelinedDag {
         let from = off as usize;
         let to = from.saturating_add(len as usize);
         self.file_members_flat.get(from..to).unwrap_or(&[])
-    }
-
-    fn note_stage_finished(&mut self, stage: Stage) {
-        if matches!(stage, Stage::Scripts | Stage::Names | Stage::Heads) {
-            self.probe_heads = true;
-            self.probe_bodies = true;
-        }
     }
 
     /// D161 reconciles all claims for a found file together. Block its owners, the units
@@ -12121,15 +12140,14 @@ impl PipelinedDag {
     /// Update the ready set from changed scope edges. Only active shared files couple
     /// members, so recompute their blocked component against this engine snapshot.
     fn prepare_heads_from_scopes<'f>(
-        &mut self,
+        &self,
         scope_unsettled: &[bool],
         unsettled: &dyn Fn(Name) -> bool,
         frame: &'f Frame,
     ) -> HeadsReadiness<'f> {
-        self.frontier.reconcile(scope_unsettled);
         let crate_count = self.scope_names.len();
         let crate_names_settled = frame.alloc_slice_fill_with(crate_count, |c| {
-            self.closure_valid[c] && self.frontier.remaining[c] == 0
+            self.closure_valid[c] && self.closure_slice(c).iter().all(|&dep| !scope_unsettled[dep as usize])
         });
         let file_count = self.file_members_index.len();
         let file_held = frame.alloc_slice_fill_with(file_count, |fi| {
@@ -12162,7 +12180,7 @@ impl PipelinedDag {
             let x = worklist[wl_head];
             wl_head += 1;
             if self.is_member[x] {
-                for &m in self.frontier.consumers.of(x) {
+                for &m in self.consumers.of(x) {
                     if !blocked[m] {
                         blocked[m] = true;
                         worklist[wl_len] = m;
@@ -12170,7 +12188,7 @@ impl PipelinedDag {
                     }
                 }
             }
-            for &fi_idx in self.frontier.files.of(x) {
+            for &fi_idx in self.files.of(x) {
                 if file_has_active_sig[fi_idx] && !file_tainted[fi_idx] {
                     file_tainted[fi_idx] = true;
                     for &u in self.file_members_at(fi_idx).iter() {
@@ -12197,7 +12215,7 @@ impl PipelinedDag {
 
     #[cfg(test)]
     fn prepare_heads_core<'f>(
-        &mut self,
+        &self,
         unsettled: &dyn Fn(Name) -> bool,
         found: &[bool],
         frame: &'f Frame,
@@ -12396,7 +12414,12 @@ impl PipelinedDag {
         body_to_file.dedup_by_key(|(n, _)| *n);
 
         Self {
-            frontier: HeadFrontier::new(&closure_off, &closure_crates, &file_members_index, &file_members_flat, alloc),
+            consumers: ReadersByCrate::new(crate_count, closure_off.windows(2).map(|pair| {
+                &closure_crates[pair[0] as usize..pair[1] as usize]
+            }), alloc),
+            files: ReadersByCrate::new(crate_count, file_members_index.iter().map(|&(_, start, len)| {
+                &file_members_flat[start as usize..start as usize + len as usize]
+            }), alloc),
             scope_names,
             impl_names,
             checkout_roots,
@@ -12414,8 +12437,6 @@ impl PipelinedDag {
             slot_aliases: blaze_own::Vec::new_in(alloc),
             member_held_scanned,
             held_files: blaze_hash::HashSet::new_in(alloc),
-            probe_heads: true,
-            probe_bodies: true,
         }
     }
 
@@ -12459,7 +12480,7 @@ fn merge_seed_counts(dst: &mut crate::engine_seeds::SeedCounts, src: crate::engi
 /// 2. Drive: each phase run, merged, its records put, until no phase is left.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "drive handles, each named")]
-fn drive<'d, 'f, 'r, 's, 'w, 'm>(
+fn drive<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     rq: &mut Drive<'d, 'f, 'r, 's, 'w>,
     engine: &mut Engine<'r, Everything>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
@@ -12479,7 +12500,7 @@ where
     let mut heads_snaps = crate::front_load::HeadsSnaps::new();
     let mut heads_snap_stale = false;
     let mut heads_once: Option<crate::engine_heads_once::HeadsOnce> = None;
-    let mut pipelined_dag: Option<PipelinedDag> = None;
+    let mut consumers = None;
     let mut upstream_sealed = false;
     loop {
         let mut heads_lazy: Option<crate::front_load::ScopeRecords<'_>> = None;
@@ -12502,7 +12523,7 @@ where
                 &mut heads_snap_stale,
                 &mut heads_lazy,
                 &mut heads_once,
-                &mut pipelined_dag,
+                &mut consumers,
                 &mut ran_stage,
                 &mut upstream_sealed,
                 streaming,
@@ -12536,7 +12557,6 @@ fn seal_upstream(
     rq: &mut Drive<'_, '_, '_, '_, '_>,
     engine: &Engine<'_, Everything>,
     pipeline: &mut crate::engine_scripts::Pipeline<'_, '_>,
-    store: &mut dyn crate::store::Store<'_>,
     heads_once: &mut Option<crate::engine_heads_once::HeadsOnce>,
     heads_lazy: &mut Option<crate::front_load::ScopeRecords<'_>>,
     sealed: &mut bool,
@@ -12558,9 +12578,9 @@ fn seal_upstream(
     if !crate::engine_memory::keep_upstream_construction() {
         *heads_lazy = None;
         if let Some(once) = heads_once.take() {
-            rq.heads.finish_once(once.counts(), once.put_keys(), rq.heap.shared());
+            rq.heads.once_counts = once.counts();
         }
-        rq.heads.release_construction(store.snapshot()?, rq.heap.alloc());
+        rq.heads.release_construction();
         if let Some(names) = rq.names.as_mut() {
             names.release_construction();
         }
@@ -12593,11 +12613,132 @@ fn consumer_slot(upstream: Option<usize>, width: u32) -> bool {
     }
 }
 
+/// Engine exposes pending and in-flight membership only during selection. Reconcile at
+/// the first candidate. A selection that only validated standing heads may release bodies
+/// without a merge, so reconcile again after such a selection.
+fn scheduled_consumer(
+    rq: &Drive<'_, '_, '_, '_, '_>,
+    engine: &mut Engine<'_, Everything>,
+    store: &crate::store::CommandStore<'_, '_, bstd::io::LentDriver>,
+    stage: &NamesStage<'_>,
+    index: &mut ScopeIndex,
+    schedule: &mut schedule::Schedule,
+    sealed: bool,
+) -> Result<Option<Phase>, CliError> {
+    let scratch = Frame::new(bstd::mem::Tag::Query)
+        .map_err(|_| CliError::Text { what: "the consumer readiness frame could not be reserved (engine_check.rs)" })?;
+    let mut snap_cache = None;
+    let mut refresh = true;
+    let mut try_heads = engine.has_pending_stage(Stage::Heads);
+    let mut try_bodies = engine.has_pending_stage(Stage::Bodies);
+    let mut prefer_bodies = false;
+    while try_heads || try_bodies {
+        let kind = if try_heads && !prefer_bodies { Stage::Heads } else { Stage::Bodies };
+        let mut fault = None;
+        let mut deferred = false;
+        let mut heads = None;
+        let mut bodies = None;
+        let mut selected = false;
+        let phase = engine.next_phase_in(kind, &mut |name, unsettled| {
+            if refresh {
+                refresh = false;
+                if let Err(error) = schedule.update(unsettled) {
+                    fault = Some(error);
+                } else if kind == Stage::Heads && try_bodies {
+                    // Engine may still have a semantic hold on the highest-ranked task.
+                    // Give its stage first choice, then offer the other stage the slot.
+                    deferred = schedule.preferred() == Some(Stage::Bodies);
+                }
+            }
+            if fault.is_some() || deferred || !schedule.ready(name) {
+                return false;
+            }
+            let ready = if sealed || (kind == Stage::Heads && rq.found_served) {
+                true
+            } else if kind == Stage::Heads {
+                let snap = heads.get_or_insert_with(|| {
+                    let found = index.found_units(rq.handles.found, stage.found(), rq.outlined, &scratch);
+                    let scopes = index.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch);
+                    index.prepare_heads_from_scopes(scopes, unsettled, &scratch)
+                });
+                index.head_ready_from(name, snap)
+            } else {
+                let snap = bodies.get_or_insert_with(|| {
+                    // Newly admitted signatures are outside the original scope index. Hold
+                    // their owners and readers until those signatures have settled.
+                    let found = if !rq.found_served {
+                        index.found_units(rq.handles.found, stage.found(), rq.outlined, &scratch)
+                    } else if let Some(served) = rq.serve.served.get() {
+                        let mut pending = Vec::new_in(&scratch);
+                        for &(file, place) in served.places.iter() {
+                            if let Some(place) = place && file_group(&served.planned, file).iter()
+                                .any(|p| p.phase.stage == Stage::Heads && unsettled(p.name))
+                            {
+                                pending.push((file, place));
+                            }
+                        }
+                        index.found_units(&pending, &[], rq.outlined, &scratch)
+                    } else {
+                        &[][..]
+                    };
+                    let scopes = index.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch);
+                    index.prepare_bodies_from_scopes(scopes, unsettled, &scratch)
+                });
+                index.body_ready_from(name, snap) || schedule.added_body_owner(name).is_some_and(|owner| {
+                    index.file_members_index.binary_search_by_key(&owner, |&(file, _, _)| file)
+                        .is_ok_and(|at| snap.file_body_ready[at])
+                })
+            };
+            selected |= ready;
+            ready
+        })?;
+        if let Some(error) = fault.take() {
+            return Err(error);
+        }
+        if phase.is_some() {
+            return Ok(phase);
+        }
+        refresh = selected;
+        prefer_bodies = deferred;
+        if kind == Stage::Heads {
+            try_heads = deferred;
+            if selected {
+                if rq.found_served && !engine.has_pending_stage(Stage::Heads) {
+                    // Seal before lending the last upstream snapshot to a body.
+                    return Ok(None);
+                }
+                try_bodies = engine.has_pending_stage(Stage::Bodies);
+            }
+        } else {
+            try_bodies = false;
+        }
+    }
+    Ok(None)
+}
+
+/// A producer pipeline with no live workers, or a sealed consumer frontier with no
+/// dispatch, cannot release a remaining candidate. Never bypass its edges via next_phase.
+fn refuse_stalled(engine: &mut Engine<'_, Everything>, stages: &[Stage]) -> Result<(), CliError> {
+    for &stage in stages {
+        if engine.has_pending_stage(stage) {
+            let mut pending = 0;
+            let mut first = None;
+            let _ = engine.next_phase_in(stage, &mut |name, _| {
+                pending += 1;
+                first.get_or_insert(name);
+                false
+            })?;
+            return Err(EngineCheckError::Stalled { stage, pending, first }.into());
+        }
+    }
+    Ok(())
+}
+
 /// One phase: picked, run in its own arena, merged, its records put and committed, its arena
 /// ended. `false` when no phase is left.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "phase handles, each named")]
-fn one_phase<'d, 'f, 'r, 's, 'w, 'm, 'l>(
+fn one_phase<'d, 'f: 'm, 'r, 's, 'w, 'm, 'l>(
     rq: &mut Drive<'d, 'f, 'r, 's, 'w>,
     engine: &mut Engine<'r, Everything>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
@@ -12611,7 +12752,7 @@ fn one_phase<'d, 'f, 'r, 's, 'w, 'm, 'l>(
     heads_snap_stale: &mut bool,
     heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
     heads_once: &mut Option<crate::engine_heads_once::HeadsOnce>,
-    pipelined_dag: &mut Option<PipelinedDag>,
+    consumers: &mut Option<(ScopeIndex, schedule::Schedule)>,
     ran_stage: &mut Option<Stage>,
     upstream_sealed: &mut bool,
     streaming: &mut crate::lazy_demand::LiveStreamingSession<blaze_own::Alloc<'static>>,
@@ -12635,27 +12776,25 @@ where
     let mut prior = engine.next_phase_in(Stage::Units, &mut |_, _| true)?;
     if prior.is_none() { prior = engine.next_phase_in(Stage::Outlines, &mut |_, _| true)?; }
     rq.pipelined |= rq.names.is_some() && (engine.has_pending_stage(Stage::Scripts) || engine.has_pending_stage(Stage::Names));
+    if prior.is_none() && consumers.is_none() && !*upstream_sealed
+        && (rq.pipelined || engine.has_pending_stage(Stage::Heads) || engine.has_pending_stage(Stage::Bodies))
+        && let Some(stage) = rq.names.as_mut()
+        && let Some(list) = stage.names.as_ref().map(|world| world.list())
+    {
+        let scratch = Frame::new(bstd::mem::Tag::Query)
+            .map_err(|_| CliError::Text { what: "the check schedule frame could not be reserved (engine_check.rs)" })?;
+        let index = ScopeIndex::build(list, rq.scoped, rq.outlined, rq.planned, rq.handles.found, heap.alloc(), &scratch);
+        let schedule = schedule::Schedule::new(&index, list, rq.outlined, rq.planned, rq.serve.demand, heap.alloc(), &scratch)?;
+        stage.set_dispatch_ranks(|name| schedule.name_rank(name));
+        *consumers = Some((index, schedule));
+    }
     let mut mixed = None;
     if prior.is_none() && rq.pipelined && !*upstream_sealed && let Some(stage) = rq.names.as_mut() {
         let _admit = board.enter_coordinator(CoordinatorOp::AdmitPipeline, board.now(clock));
         pipeline.admit(cx, &mut *engine, &mut *rq.scripts, &mut *stage, &mut *store, &mut *read, rq.handles, alloc, rq.frame)?;
         mixed = pipeline.first(stage);
         if mixed.is_none() {
-            for stage in [Stage::Scripts, Stage::Names] {
-                if engine.has_pending_stage(stage) {
-                    let mut pending = 0;
-                    let mut first = None;
-                    // Visit the pending names in wave order without admitting any of them.
-                    let _ = engine.next_phase_in(stage, &mut |name, _| {
-                        pending += 1;
-                        if first.is_none() {
-                            first = Some(name);
-                        }
-                        false
-                    })?;
-                    return Err(EngineCheckError::Stalled { stage, pending, first }.into());
-                }
-            }
+            refuse_stalled(engine, &[Stage::Scripts, Stage::Names])?;
         }
     }
     // Reconcile claims in name order before releasing the affected units (D161).
@@ -12664,22 +12803,16 @@ where
         && !rq.found_served
         && ![Stage::Units, Stage::Outlines, Stage::Scripts, Stage::Names].into_iter().any(|stage| engine.has_pending_stage(stage))
     {
-        serve_found(rq, engine, store, read, records)?;
-        *pipelined_dag = None;
-        // Stage due Names/Outlines puts in parallel into command-private mapped segments
-        // before Heads/Bodies begin (32 MiB watermark or checkpoint age); publish in `after_answer`.
-        let _flush = board.enter_coordinator(CoordinatorOp::FlushStore, board.now(clock));
-        store.flush_puts_par(cx)?;
+        serve_found(rq, engine, store, read, records, consumers.as_mut().map(|(_, schedule)| schedule))?;
     }
     if prior.is_none() && mixed.is_none() && !*upstream_sealed {
-        seal_upstream(rq, engine, pipeline, store, heads_once, heads_lazy, upstream_sealed)?;
+        seal_upstream(rq, engine, pipeline, heads_once, heads_lazy, upstream_sealed)?;
         if *upstream_sealed {
             // Return to the driver to drop the lazy scope's snapshot owners before dispatch.
             return Ok(true);
         }
     }
-    // Keep using the unit frontier after Names drains. A body can be ready while
-    // another unit still has a Head wave pending.
+    // The simulated global barrier is a negative control for the overlap tests.
     #[cfg(test)]
     let allow_overlap = !crate::engine_scripts::runner_clock().is_some_and(|clock| clock.global_names_barrier());
     #[cfg(not(test))]
@@ -12690,89 +12823,38 @@ where
     if prior.is_none()
         && allow_overlap
         && consumer_slot(mixed.map(|_| pipeline.runnable_upstream()), width)
-        && !*upstream_sealed
         && (mixed.is_some() || rq.found_served)
         && (engine.has_pending_stage(Stage::Heads) || engine.has_pending_stage(Stage::Bodies))
+        && let Some((index, schedule)) = consumers.as_mut()
         && let Some(stage) = rq.names.as_ref()
-        && let Some(list) = stage.names.as_ref().map(|world| world.list())
-        && pipelined_dag.as_ref().is_none_or(|dag| dag.probe_heads || dag.probe_bodies)
     {
-        let scratch = Frame::new(bstd::mem::Tag::Query)
-            .map_err(|_| CliError::Text { what: "the pipelined readiness frame could not be reserved (engine_check.rs)" })?;
-        let dag = pipelined_dag.get_or_insert_with(|| {
-            let mut found = Vec::new_in(&scratch);
-            if let Some(served) = rq.serve.served.get() {
-                found.extend(served.places.iter().filter_map(|&(file, place)| {
-                    place.filter(|place| place.flags & PLACE_FOUND != 0).map(|place| (file, place))
-                }));
-            } else {
-                found.extend_from_slice(rq.handles.found);
-            }
-            PipelinedDag::build(list, rq.scoped, rq.outlined, rq.planned, &found, heap.alloc(), &scratch)
-        });
-        let found = if rq.found_served { &[][..] } else { dag.found_units(rq.handles.found, stage.found(), rq.outlined, &scratch) };
-        let mut snap_cache = None;
-        let mut scopes = None;
-        let mut heads_ready = None;
-        let mut bodies_ready = None;
-        let mut admitted_head = false;
-        let mut ready = |kind, name, unsettled: &dyn Fn(Name) -> bool| match kind {
-            Stage::Heads if dag.probe_heads => {
-                let ready = heads_ready.get_or_insert_with(|| {
-                    let scopes = *scopes.get_or_insert_with(|| dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch));
-                    dag.prepare_heads_from_scopes(scopes, unsettled, &scratch)
-                });
-                let admit = dag.head_ready_from(name, ready);
-                admitted_head |= admit;
-                admit
-            }
-            Stage::Bodies if dag.probe_bodies || admitted_head => {
-                let ready = bodies_ready.get_or_insert_with(|| {
-                    let scopes = *scopes.get_or_insert_with(|| dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch));
-                    dag.prepare_bodies_from_scopes(scopes, unsettled, &scratch)
-                });
-                dag.body_ready_from(name, ready)
-            }
-            _ => false,
-        };
-        if mixed.is_some() {
-            // Fill spare capacity with newly released Heads before starting a synchronous
-            // Bodies run. A standing Head is already settled when Bodies is queried.
-            prior = engine.next_phase_in(Stage::Heads, &mut |name, unsettled| ready(Stage::Heads, name, unsettled))?;
-            if prior.is_none() {
-                prior = engine.next_phase_in(Stage::Bodies, &mut |name, unsettled| ready(Stage::Bodies, name, unsettled))?;
-            }
-        } else {
-            prior = engine.next_consumer_phase(&mut ready)?;
-        }
-        dag.probe_heads &= heads_ready.is_none();
-        dag.probe_bodies &= bodies_ready.is_none();
-        if prior.is_none() && mixed.is_none() && admitted_head {
-            // The body-first pass can settle a Head by standing without a merge callback.
-            let mut ready = None;
-            prior = engine.next_phase_in(Stage::Bodies, &mut |name, unsettled| {
-                let ready = ready.get_or_insert_with(|| {
-                    let scopes = *scopes.get_or_insert_with(|| dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch));
-                    dag.prepare_bodies_from_scopes(scopes, unsettled, &scratch)
-                });
-                dag.body_ready_from(name, ready)
-            })?;
-            dag.probe_bodies &= ready.is_none();
-        }
+        prior = scheduled_consumer(rq, engine, store, stage, index, schedule, *upstream_sealed)?;
         if prior.is_some() {
             mixed = None;
         } else if mixed.is_none() {
-            seal_upstream(rq, engine, pipeline, store, heads_once, heads_lazy, upstream_sealed)?;
-            if *upstream_sealed {
-                return Ok(true);
+            if !*upstream_sealed {
+                seal_upstream(rq, engine, pipeline, heads_once, heads_lazy, upstream_sealed)?;
+                if *upstream_sealed {
+                    return Ok(true);
+                }
             }
+            refuse_stalled(engine, &[Stage::Heads, Stage::Bodies])?;
         }
     }
     let mut phase = match prior.or_else(|| mixed.map(|task| task.planned.phase)) {
         Some(phase) => phase,
         None => {
             let _next = board.enter_coordinator(CoordinatorOp::NextPhase, board.now(clock));
-            match engine.next_phase()? { Some(phase) => phase, None => return Ok(false) }
+            match engine.next_phase()? {
+                Some(phase) => phase,
+                None => {
+                    // No pending or entered work. Settle the last standing and retired rows too.
+                    if let Some((_, schedule)) = consumers.as_mut() {
+                        schedule.update(&|_| false)?;
+                    }
+                    return Ok(false);
+                }
+            }
         }
     };
     // The driver's scheduling point (engine_status.rs): a stop asked during the last merge or
@@ -12812,7 +12894,19 @@ where
         );
     }
     let dispatch = board.enter_coordinator(CoordinatorOp::Dispatch, board.now(clock));
-    let phase_facts = run_stage(rq, engine, store, read, records, pipeline, last_lines, stored, files, &mut phase, mixed, &mut entered, at_phase, heads_snaps, heads_snap_stale, heads_lazy, heads_once)?;
+    // Engine keeps entered tasks in name order for merging. Lend the same ordering to
+    // the worker queues for reachability lookups without permuting the merge buffers.
+    let mut reachable = SVec::new_in(at_phase);
+    let priority = if matches!(phase.stage, Stage::Heads | Stage::Bodies) && rq.serve.demand.is_reachable_only()
+        && let Some((_, schedule)) = consumers.as_ref()
+    {
+        reachable.extend(entered.iter().map(|task| task.planned.name).filter(|&name| schedule.reachable(name)));
+        Some(reachable.as_slice())
+    } else {
+        None
+    };
+    let phase_facts = run_stage(rq, engine, store, read, records, pipeline, last_lines, stored, files, &mut phase, mixed, &mut entered, at_phase, heads_snaps, heads_snap_stale, heads_lazy, heads_once, priority)?;
+    drop(reachable);
     drop(dispatch);
     let ended_ns = ns(clock.now().since_start());
     streaming.note_wave_ended(entered.as_slice(), ended_ns.saturating_sub(began_ns), ended_ns);
@@ -12848,10 +12942,7 @@ where
     let putting = clock.now();
     let put_op = board.enter_coordinator(CoordinatorOp::PutPhase, board.now(clock));
     put_phase(rq, engine, store, read, records, phase, &entered, phase_facts.as_ref(), &mem, heads_once)?;
-    if let Some(dag) = pipelined_dag.as_mut() {
-        dag.note_stage_finished(phase.stage);
-    }
-    seal_upstream(rq, engine, pipeline, store, heads_once, heads_lazy, upstream_sealed)?;
+    seal_upstream(rq, engine, pipeline, heads_once, heads_lazy, upstream_sealed)?;
     if phase.stage == Stage::Lints && !engine.has_pending_stage(Stage::Lints) {
         rq.lints.release_priors();
     }
@@ -12890,12 +12981,13 @@ where
 ///    its outline (`Engine::plan_file`), one whose plan moved is planned again with none;
 /// 5. the filed outlines put as an Outlines phase's are, and the drive's tables re-pointed.
 #[inline(never)]
-fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
+fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     rq: &mut Drive<'d, 'f, 'r, 's, 'w>,
     engine: &mut Engine<'r, Everything>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &mut RecordKeys<'_>,
+    mut schedule: Option<&mut schedule::Schedule>,
 ) -> Result<(), CliError> {
     let board = rq.board;
     let _serve = board.enter_coordinator(CoordinatorOp::ServeFound, board.now(&rq.env.clock));
@@ -13253,7 +13345,7 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
     // 4. Each affected file in name order: dropped, filed, or planned again.
     let tasks = Tasks { outlined: &served.outlined };
     let mut filed: Vec<Task, &Frame> = Vec::new_in(&scratch);
-    for file in affected.iter().copied() {
+    for &(file, place) in served.places.iter() {
         let before = file_group(rq.planned, file);
         if !live.contains(&file) {
             if !before.is_empty() {
@@ -13263,6 +13355,9 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
         }
         let now = file_group(&served.planned, file);
         let upgraded_file = upgraded.contains(&file);
+        if (now != before || upgraded_file) && let Some(schedule) = schedule.as_deref_mut() {
+            schedule.admit_file(file, now, &served.outlined, serve.demand, place.map(|p| p.unit), &scratch)?;
+        }
         if rq.outlined.binary_search_by_key(&file, |one| one.name).is_err() || upgraded_file {
             if upgraded_file {
                 engine.drop_file(file)?;
@@ -13387,6 +13482,7 @@ fn run_stage<'d, 'f, 'r, 's, 'w, 'm, 'p, 'l>(
     heads_snap_stale: &mut bool,
     heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
     heads_once: &mut Option<crate::engine_heads_once::HeadsOnce>,
+    reachable: Option<&[Name]>,
 ) -> Result<Option<crate::engine_bodies::MadeFacts<'p>>, CliError>
 where
     'd: 'l,
@@ -13436,11 +13532,11 @@ where
             Some(stage) => stage.run_phase(cx, &mut *store, &mut *read, engine.view(), rq.handles, &entered[..], &mut rq.buffers[0], &mut *rq.times, alloc, frame)?,
             None => rq.buffers[0].done.extend(entered.iter().map(|task| crate::engine_tasks::failed(task, alloc))),
         },
-        (None, Stage::Bodies) => return bodies_phase(rq, engine, store, read, records, last_lines, stored, files, &entered[..], heads_once.as_ref(), at_phase).map(Some),
+        (None, Stage::Bodies) => return bodies_phase(rq, engine, store, read, records, last_lines, stored, files, &entered[..], at_phase, reachable).map(Some),
         // PHASE-MEM-DEBT(Scripts): as Names': `ScriptsStage::results` on the request frame and
         // the process heap, kept to the command's end; to take `at_phase`.
         (None, Stage::Scripts) => rq.buffers[0].done.extend(entered.iter().map(|task| crate::engine_tasks::failed(task, alloc))),
-        (None, Stage::Heads) => heads_phase(rq, engine, store, read, &entered[..], at_phase, heads_snaps, heads_snap_stale, heads_lazy, heads_once)?,
+        (None, Stage::Heads) => heads_phase(rq, engine, store, read, &entered[..], at_phase, heads_snaps, heads_snap_stale, heads_lazy, heads_once, reachable)?,
         // PHASE-MEM-DEBT(Lints): `LintsStage::made` on the process heap, kept to the command's
         // end for the put and the print; to take `at_phase`.
         (None, Stage::Lints) => {
@@ -13719,15 +13815,15 @@ fn bodies_phase<'r, 'm, 'p>(
     stored: Option<&crate::engine_answer::Stored<'_>>,
     files: &[(Name, &[Planned])],
     entered: &[Task],
-    heads_once: Option<&crate::engine_heads_once::HeadsOnce>,
     at_phase: SharedAlloc<'p>,
+    reachable: Option<&[Name]>,
 ) -> Result<crate::engine_bodies::MadeFacts<'p>, CliError> {
     #[cfg(test)]
     stack_probe::at("bodies_phase");
     share_names_trees(rq);
     let (cx, frame, alloc, heap, tools, planned) = (rq.cx, rq.frame, rq.alloc, rq.heap, rq.tools, rq.planned);
     let body_tool = tools.of(Name { kind: blaze_drive::Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
-    let handles = crate::engine_bodies::Handles { root: rq.root, env: rq.env, graph: rq.graph, names: rq.names.as_ref().map(crate::engine_names::NamesInputs::ran), outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
+    let handles = crate::engine_bodies::Handles { root: rq.root, env: rq.env, graph: rq.graph, names: rq.names.as_ref().map(crate::engine_names::NamesInputs::ran), outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped, reachable };
     // Read standing impl tables and frozen heads lazily from `stored` whenever `Units` did not
     // move: even when `ImplBucket` tasks ran this request, their freshly built tables already live
     // in `rq.bodies.shelf` (checked first by `TableSet::paged`) while `StoredShelfOverlay` blocks
@@ -13784,18 +13880,8 @@ fn bodies_phase<'r, 'm, 'p>(
     // The rule, or a test's plant (rule 23): where a body's own items are made.
     if let Some(table) = request_heads.as_mut() {
         table.body_locals = rq.body_locals;
-    }
-    // The dependency heads the Heads stage put by key are listed by the root too (including
-    // active `heads_once` puts when a pipelined `Bodies` wave overlaps with in-flight `Heads`).
-    if let Some(table) = request_heads.as_mut() {
-        if !rq.heads.once_put_keys().is_empty() {
-            table.list_too(rq.heads.once_put_keys());
-        }
-        if let Some(once) = heads_once
-            && !once.put_keys().is_empty()
-        {
-            table.list_too(once.put_keys());
-        }
+        table.world = Some(rq.upstream.world.view()?);
+        table.mount(cx, &mut *store, &mut rq.upstream.globals)?;
     }
     // Stand unchanged members from the last request's members record (StandingMembers) on the
     // phase path too: every outline entered earlier (plus any found file affected by serve_found)
@@ -13843,6 +13929,7 @@ fn bodies_phase<'r, 'm, 'p>(
     // The dependency heads frozen now, put sorted by key and listed by the root.
     if let Some(table) = &request_heads {
         let wave_counts = table.merge(cx, &mut *store, &seed_root, &mut *rq.ledger, rq.bodies.seeds)?;
+        table.seal_into(&mut rq.upstream.globals)?;
         merge_seed_counts(rq.seed_counts, wave_counts);
     } else {
         rq.seed_counts.bodies = rq.bodies.seeds;
@@ -14789,7 +14876,8 @@ const MAX_READY_HEAD_WAVES: usize = 8;
 /// in `READY_KINDS`, and runs a second `read_needed` pass when new caller crates wake.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "ready pre-heads coordinator edge, each handle named")]
-fn ready_pre_heads<'f, 'r, 'm>(
+fn ready_pre_heads<'f: 'm, 'r, 'm>(
+    upstream: &mut Upstream<'f>,
     cx: &Cx,
     root: &Dir<ReadWrite>,
     stamps: &FromMeta,
@@ -14896,6 +14984,8 @@ fn ready_pre_heads<'f, 'r, 'm>(
         let crates_global = crate::engine_seeds::crates_of(&list, inputs);
         let mut crates_vec = blaze_own::Vec::with_capacity_in(crates_global.len(), heap.shared());
         crates_vec.extend_from_slice(&crates_global);
+        upstream.globals.probe(cx, store, &crates_vec)?;
+        heads_once.with_globals(&upstream.globals);
         heads_once.find_dependencies(crate::engine_seeds::DependencyFinder::new(
             snap_records,
             crates_vec,
@@ -15073,6 +15163,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
             board,
             tool: body_tool,
             scoped,
+            reachable: None,
         };
         let crate::engine_bodies::BodiesStage { kept, shelf, .. } = &mut *bodies;
         let mut head_buf = Buffer::new_in(alloc);
@@ -15099,40 +15190,8 @@ fn ready_pre_heads<'f, 'r, 'm>(
         if let Some(&name) = names_missing.get() {
             return Err(EngineCheckError::MissingRecord { name }.into());
         }
-        // Put newly produced `Stage::Heads` records into `store` and record keys in `records.changes`.
-        let mut put: Vec<Put<'_>, blaze_own::Alloc<'_>> = Vec::new_in(mem.alloc());
-        for task in wave_tasks.iter() {
-            let name = task.planned.name;
-            let Some(one) = heads.result(name) else {
-                records.changes.insert(name, None);
-                continue;
-            };
-            let payload = &one.payload[..];
-            let reads = &one.reads[..];
-            let out = one.out;
-            let key = crate::engine_store::record_key(task.key, out, reads, payload);
-            records.changes.insert(name, Some(key));
-            put.push(Put {
-                key,
-                name,
-                source: task.planned.source,
-                out,
-                reads,
-                payload,
-                head: crate::engine_store::PutHead::Build(None),
-                extras: None,
-                sidecars: &[],
-            });
-        }
-        let mut put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, Stage::Heads, ledger, mem.alloc())?;
-        drop(put);
-        put_now += heads.put_listings(cx, &mut *store, ledger, Stage::Heads)?;
-        put_now += heads_once.put_dependencies(cx, &mut *store, ledger)?;
-        if put_now > 0 {
-            store.commit_puts_par(cx)?;
-            heads_once.committed(store.snapshot_in(heap.shared())?);
-        }
-        puts += put_now;
+        upstream.world.heads(&wave_tasks, heads, records, store, frame)?;
+        heads_once.seal_dependencies(&mut upstream.globals)?;
         for task in wave_tasks.iter() {
             let freed = heads.release_payload(task.planned.name);
             ledger.released(Stage::Heads, freed);
@@ -15177,9 +15236,9 @@ fn ready_pre_heads<'f, 'r, 'm>(
     }
     drop(heads_lazy);
     drop(heads_snaps);
-    heads.finish_once(heads_once.counts(), heads_once.put_keys(), heap.shared());
+    heads.once_counts = heads_once.counts();
     drop(heads_once);
-    heads.release_construction(store.snapshot()?, heap.alloc());
+    heads.release_construction();
     pre_heads.sort_unstable_by_key(|one| one.done.name);
     let row = mem.end();
     board.phase_mem(row.stage, phase_mem.add(row));
@@ -15323,7 +15382,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
         crate::engine_names::NamesInputs::stood(stage, crate::engine_names::Stood { pages, missing: &names_missing })
     });
     let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
-    let handles = crate::engine_bodies::Handles { root: rq.root, env, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
+    let handles = crate::engine_bodies::Handles { root: rq.root, env, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped, reachable: None };
     // The crates' impl tables, overlaid with any `ImplBucket` entered in `ready_pre_heads`,
     // lazily paging all standing crates in place from CAS mmap.
     let entered_impl_bucket = pre_heads.iter().any(|one| one.done.name.kind == Kind::ImplBucket);
@@ -15344,6 +15403,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
         | crate::engine_ready_edit::CommitPlant::HoldersKeyedByText
         | crate::engine_ready_edit::CommitPlant::DeferredNeverVisited => crate::engine_seeds::PagedPlant::None,
     };
+    let world = rq.upstream.world.view()?;
     let mut request_heads = match (rq.heads_from, names_inputs, rq.graph, stored) {
         (crate::engine_seeds::HeadsFrom::Frozen, Some(inputs), Some(graph), Some(stored)) => match rq.bodies.kept.list(cx, &mut *store, &graph, frame)? {
             Some(list) => {
@@ -15356,16 +15416,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
                         if pre.done.name.kind != Kind::Signature {
                             continue;
                         }
-                        let entry = if pre.done.failed {
-                            crate::engine_seeds::HeadEntry::Failed
-                        } else if pre.done.out == crate::engine_heads::no_units_out(pre.done.name) {
-                            crate::engine_seeds::HeadEntry::None
-                        } else {
-                            let Some(Some(key)) = records.changes.get(&pre.done.name).copied() else {
-                                return Err(CliError::Text { what: "a ready head task's row has no record key (engine_check.rs `ready_drive`)" });
-                            };
-                            crate::engine_seeds::HeadEntry::Record { key, source: crate::engine_seeds::HeadSource::Overlay }
-                        };
+                        let entry = pre.entry(&world, records.changes.get(&pre.done.name).copied().flatten())?;
                         overlay.push((pre.done.name, entry));
                     }
                     crate::engine_seeds::PagedHeads::with_overlay(stored, files, overlay, paged_plant, heap)
@@ -15378,11 +15429,8 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     };
     if let Some(table) = request_heads.as_mut() {
         table.body_locals = rq.body_locals;
-    }
-    if let Some(table) = request_heads.as_mut()
-        && !rq.heads.once_put_keys().is_empty()
-    {
-        table.list_too(rq.heads.once_put_keys());
+        table.world = Some(world);
+        table.mount(cx, &mut *store, &mut rq.upstream.globals)?;
     }
     let listing_snapshot = crate::store::Store::snapshot(&*store)?;
     let listings = rq.heads.listings(heap, listing_snapshot.as_ref(), handles.tool);
@@ -15446,7 +15494,10 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
         rq.heads.read_back += shelf.read();
     }
     match &request_heads {
-        Some(table) => *rq.seed_counts = table.merge(cx, &mut *store, &seed_root, &mut *rq.ledger, rq.bodies.seeds)?,
+        Some(table) => {
+            *rq.seed_counts = table.merge(cx, &mut *store, &seed_root, &mut *rq.ledger, rq.bodies.seeds)?;
+            table.seal_into(&mut rq.upstream.globals)?;
+        }
         None => rq.seed_counts.bodies = rq.bodies.seeds,
     }
     drop(request_heads);
@@ -15563,9 +15614,8 @@ fn ready_put<'m>(
             put_resplit_sidecar(cx, store, name, key, rq.resplit_sidecars, &mut *rq.ledger)?;
         }
     }
-    let mut put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, stage, &mut *rq.ledger, mem.alloc())?;
+    let put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, stage, &mut *rq.ledger, mem.alloc())?;
     drop(put);
-    put_now += rq.heads.put_listings(cx, &mut *store, &mut *rq.ledger, stage)?;
     if put_now > 0 {
         let _cx = cx.span("store: a phase's commit on the command thread (batch copy, layout copy, segment digest, flip, map)");
         store.commit_puts_par(cx)?;
@@ -15578,8 +15628,8 @@ fn ready_put<'m>(
 /// A Heads phase: the closed dependencies' heads found by key, then the head tasks run.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "heads phase handles, each named")]
-fn heads_phase<'d, 'r, 'm, 'p, 'l>(
-    rq: &mut Drive<'d, '_, 'r, '_, '_>,
+fn heads_phase<'d, 'f: 'l, 'r, 'm, 'p, 'l>(
+    rq: &mut Drive<'d, 'f, 'r, '_, '_>,
     engine: &Engine<'r, Everything>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
@@ -15589,6 +15639,7 @@ fn heads_phase<'d, 'r, 'm, 'p, 'l>(
     heads_snap_stale: &mut bool,
     heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
     heads_once: &mut Option<crate::engine_heads_once::HeadsOnce>,
+    reachable: Option<&[Name]>,
 ) -> Result<(), CliError>
 where
     'd: 'l,
@@ -15596,9 +15647,9 @@ where
     #[cfg(test)]
     stack_probe::at("heads_phase");
     share_names_trees(rq);
-    let (cx, frame, alloc, heap, tools, pack_outlines, expansion_cache, env_clock) = (rq.cx, rq.frame, rq.alloc, rq.heap, rq.tools, rq.pack_outlines, rq.expansion_cache, &rq.env.clock);
+    let (cx, frame, alloc, heap, tools, pack_outlines, expansion_cache, env_clock) = (rq.cx, rq.frame, rq.alloc, rq.heap, rq.tools, &rq.upstream.pack_outlines, &rq.upstream.expansion_cache, &rq.env.clock);
     let body_tool = tools.of(Name { kind: blaze_drive::Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
-    let handles = crate::engine_bodies::Handles { root: rq.root, env: rq.env, graph: rq.graph, names: rq.names.as_ref().map(crate::engine_names::NamesInputs::ran), outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
+    let handles = crate::engine_bodies::Handles { root: rq.root, env: rq.env, graph: rq.graph, names: rq.names.as_ref().map(crate::engine_names::NamesInputs::ran), outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped, reachable };
     let crate::engine_bodies::BodiesStage { kept, shelf, .. } = &mut *rq.bodies;
     let once = heads_once.get_or_insert_with(|| {
         crate::engine_heads_once::HeadsOnce::new(heap, crate::engine_heads_once::OncePlant::Rule, rq.heads.head_sources)
@@ -15615,6 +15666,8 @@ where
         if let Some(list) = kept.list(cx, &mut *store, &graph, frame)? {
             let records = store.snapshot_in(heap.shared())?;
             let crates = crate::engine_seeds::crates_in(&list, stage, heap.shared());
+            rq.upstream.globals.probe(cx, store, &crates)?;
+            once.with_globals(&rq.upstream.globals);
             once.find_dependencies(crate::engine_seeds::DependencyFinder::new(records, crates, crate::engine_seeds::tool_of(tools)));
             // Pre-initialize `heads_lazy` with the command-scoped `SharedPackOutlines` so `Heads`
             // and `Bodies` share one singleflight pack-outline cache without touching `engine_heads.rs`.
@@ -15631,6 +15684,7 @@ where
                         Some(env_clock),
                         heap,
                     )
+                    .with_live_names(stage.live_names())
                     .with_expansion_cache(blaze_own::Share::share(expansion_cache)),
                 );
             }
@@ -15639,12 +15693,11 @@ where
     rq.heads.run_phase(cx, &mut *store, &mut *read, &handles, kept, shelf, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, at_phase, frame, heads_snaps, heads_lazy, once, crate::engine_body_plan::OutlineReachMode::Complete)
 }
 
-/// The phase's records to the store, sorted by key, committed before the next phase reads
-/// them; each handed payload freed; each producer's mark for the phases after.
+/// Publish Names and Heads to the request and stage other producers in key order.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "put phase handles, each named")]
-fn put_phase<'m>(
-    rq: &mut Drive<'_, '_, '_, '_, '_>,
+fn put_phase<'f: 'm, 'm>(
+    rq: &mut Drive<'_, 'f, '_, '_, '_>,
     engine: &Engine<'_, Everything>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
@@ -15679,8 +15732,18 @@ fn put_phase<'m>(
     let mut put: Vec<Put<'_>, blaze_own::Alloc<'_>> = Vec::new_in(mem.alloc());
     let mut marks: Vec<(Name, Option<(blaze_drive::Key, blaze_ids::ContentId)>), blaze_own::Alloc<'_>> = Vec::new_in(mem.alloc());
     let names = rq.names.as_ref();
-    let (scripts, heads, lints) = (&*rq.scripts, &*rq.heads, &*rq.lints);
-    for (index, task) in entered.iter().enumerate() {
+    let (scripts, lints) = (&*rq.scripts, &*rq.lints);
+    let mut has_children = false;
+    let remaining = if phase.stage == Stage::Heads {
+        rq.upstream.world.heads(entered, rq.heads, records, store, rq.frame)?;
+        if let Some(once) = heads_once.as_mut() {
+            once.seal_dependencies(&mut rq.upstream.globals)?;
+        }
+        &[][..]
+    } else {
+        entered
+    };
+    for (index, task) in remaining.iter().enumerate() {
         let name = task.planned.name;
         // A file's outline is put whole (its parts, paths and findings): the next request that
         // finds the file unchanged reads it back and never the file (`plan`).
@@ -15692,13 +15755,6 @@ fn put_phase<'m>(
             // (run_ids.rs `workspace_of`). Put plain, the record held none, and the walk found no
             // body. The planner reads the layout instead (`units::lay`).
             Stage::Units if name.kind == Kind::Units => discovered.get(name).and_then(|one| one.made.as_ref().ok()).map(crate::engine_store::Listing::of),
-            Stage::Heads => heads.result(name).and_then(|one| one.semantic_deps_part.as_ref()).map(|part| crate::engine_store::Listing {
-                parts: core::slice::from_ref(part),
-                paths: &[],
-                path_bytes: &[],
-                findings: &[],
-                messages: &[],
-            }),
             _ => None,
         };
         let names_record = match phase.stage {
@@ -15717,7 +15773,7 @@ fn put_phase<'m>(
                 .map(|record| (record.out, &record.reads[..], record.payload_bytes())),
             Stage::Names => names_record.map(|(_, record)| (record.out, &record.reads[..], record.payload_bytes())),
             Stage::Scripts => scripts.result(name).and_then(|one| one.made.as_ref().ok()).map(|record| (record.out, &record.reads[..], record.payload_bytes())),
-            Stage::Heads => heads.result(name).map(|one| (one.out, &one.reads[..], Ok(&one.payload[..]))),
+            Stage::Heads => unreachable!("heads are filed together above"),
             Stage::Lints => lints.result(name).map(|one| (one.record.out, &one.record.reads[..], one.record.payload_bytes())),
             // A plain record: no reads of its own (its key holds the row's verdict digest and its
             // bytes), its payload the run facts.
@@ -15732,22 +15788,27 @@ fn put_phase<'m>(
         // Under its bytes' key (engine_store.rs `record_key`); the units and the outlines under
         // their task keys, which the scripts stage and the outline jobs read them by
         // (engine_scripts.rs `plan`, `outline_one`) and whose bytes their keys' text makes.
-        let (key, head) = match names_record {
-            Some((stage, _)) => {
-                let (key, head) = stage.publication(name)?;
-                (key, crate::engine_store::PutHead::Prepared(head))
-            }
-            None => {
-                let key = match phase.stage {
-                    Stage::Units | Stage::Outlines => task.key,
-                    Stage::Heads => match listing {
-                        Some(listed) => crate::engine_store::listed_record_key(task.key, out, reads, listed.parts, payload),
-                        None => crate::engine_store::record_key(task.key, out, reads, payload),
-                    },
-                    _ => crate::engine_store::record_key(task.key, out, reads, payload),
-                };
-                (key, crate::engine_store::PutHead::Build(listing))
-            }
+        let key = if let Some((stage, record)) = names_record {
+            let (key, head) = stage.publication(name)?;
+            let bytes = stage.live_record(name).ok_or(EngineCheckError::MissingRecord { name })?;
+            let owner = Put {
+                key, name, source: task.planned.source, out, reads, payload,
+                head: crate::engine_store::PutHead::Prepared(head),
+                extras: Some(&record.extras), sidecars: &record.sidecars,
+            };
+            let mut children = crate::engine_store::children(cx, store, &owner, &[head, payload], Stage::Names, rq.ledger, heap.shared())?;
+            has_children |= !children.is_empty();
+            children.sort_unstable();
+            children.dedup();
+            store.live_record(key, bytes)?;
+            rq.upstream.world.scope(task, key, children)?;
+            records.changes.insert(name, Some(key));
+            marks.push((name, Some((key, out))));
+            continue;
+        } else if matches!(phase.stage, Stage::Units | Stage::Outlines) {
+            task.key
+        } else {
+            crate::engine_store::record_key(task.key, out, reads, payload)
         };
         records.changes.insert(name, Some(key));
         // A body's facts record or a lint's record already held under its key (a file switched
@@ -15759,55 +15820,29 @@ fn put_phase<'m>(
             continue;
         }
         marks.push((name, Some((key, out))));
-        // A crate's expansion records and D189 sidecars, put after its record (engine_store.rs `put_all`).
-        let extras = names_record.map(|(_, record)| &record.extras);
-        let sidecars = names_record.map_or(&[][..], |(_, record)| record.sidecars.as_slice());
-        put.push(Put { key, name, source: task.planned.source, out, reads, payload, head, extras, sidecars });
+        put.push(Put { key, name, source: task.planned.source, out, reads, payload,
+            head: crate::engine_store::PutHead::Build(listing), extras: None, sidecars: &[] });
         if phase.stage == Stage::Outlines {
             put_resplit_sidecar(cx, store, name, key, rq.resplit_sidecars, &mut *rq.ledger)?;
         }
     }
-    // The store borrows the Names workers' headers through the sorted put.
-    let mut put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, phase.stage, &mut *rq.ledger, mem.alloc())?;
-    drop(put);
-    // The head listings this phase made (engine_heads.rs `Listings`), put with its records.
-    put_now += rq.heads.put_listings(cx, &mut *store, &mut *rq.ledger, phase.stage)?;
-    if phase.stage == Stage::Names && let Some(stage) = rq.names.as_mut() {
-        put_now += stage.put_semantic_deps(cx, &mut *store, &mut *rq.ledger, phase.stage)?;
-        stage.put_finished();
+    if has_children {
+        // Names stays in the request, but workers open expansion records from
+        // independent snapshots. AfterCommit snapshots cannot see arena puts.
+        let _flush = rq.board.enter_coordinator(CoordinatorOp::FlushStore, rq.board.now(&rq.env.clock));
+        store.flush_puts_par(cx)?;
     }
-    // The closed dependency heads frozen this phase, put under their keys (lane H9).
-    if phase.stage == Stage::Heads
-        && let Some(once) = heads_once.as_mut()
-    {
-        put_now += once.put_dependencies(cx, &mut *store, &mut *rq.ledger)?;
-    }
-    rq.puts += put_now;
-    // Parallel checkpoints and stage-boundary `store.flush_puts_par(cx)` stage due puts into
-    // command-private mapped segments (32 MiB watermark or checkpoint age), freeing large
-    // cold-stage `Names` / `Heads` arenas before the next stage allocates; publish in `after_answer`.
-    // Names can have every task admitted and many still running. Its one stage flush
-    // is at serve_found, after the pipeline drains. Keep per-publication checkpoints.
-    let flush_stage_end = phase.stage == Stage::Heads && !engine.has_pending_stage(Stage::Heads);
-    if put_now > 0 || flush_stage_end {
-        {
+    if !put.is_empty() {
+        let put_now = crate::engine_store::put_all(cx, store, &mut put, phase.stage, rq.ledger, mem.alloc())?;
+        rq.puts += put_now;
+        if put_now > 0 {
             let board = rq.board;
             let _flush = board.enter_coordinator(CoordinatorOp::FlushStore, board.now(&rq.env.clock));
-            let _cx = cx.span("store: a phase's commit on the command thread (batch copy, layout copy, segment digest, flip, map)");
-            if flush_stage_end {
-                store.flush_puts_par(cx)?;
-            } else {
-                store.commit_puts_par(cx)?;
-            }
-        }
-        if phase.stage == Stage::Heads
-            && let Some(once) = heads_once.as_mut()
-        {
-            once.committed(store.snapshot_in(heap.shared())?);
+            store.commit_puts_par(cx)?;
         }
     }
-    // Each put record's handed payload freed now it is in the store (rule 51): a result keeps
-    // its findings and lines, never its bytes; a later phase reads the store.
+    drop(put);
+    // The request owns the live payloads before wave construction storage is released.
     for task in entered.iter() {
         let name = task.planned.name;
         let freed = match phase.stage {
@@ -20236,15 +20271,14 @@ dependencies = [\"dep_a\"]
 }
 
 #[cfg(test)]
-mod pipelined_dag_tests {
+mod scope_index_tests {
     use blaze_proc_macro::clang_shelf::{ArchiveFetcher, ArchiveUnpacker, ClangShelfError, EnsureOutcome, ShelfMode};
     use crate::graph::TargetTriple;
     use blaze_drive::{Kind, Name};
-    use blaze_engine::Stage;
     use blaze_ids::ContentId;
 
     use bstd::mem::Frame;
-    use super::PipelinedDag;
+    use super::ScopeIndex;
 
     fn test_name(kind: Kind, id: u8) -> Name {
         Name::new(kind, ContentId([id; 32]))
@@ -20270,20 +20304,27 @@ mod pipelined_dag_tests {
     #[test]
     fn heads_wake_on_the_last_edge_and_reblock_on_a_found_claim() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut frontier = super::HeadFrontier::new(&[0, 1, 2, 5], &[0, 1, 0, 1, 2], &[], &[], alloc);
-        frontier.reconcile(&[true, true, false]);
-        assert_eq!(&frontier.remaining[..], &[1, 1, 2]);
-        frontier.reconcile(&[false, true, false]);
-        frontier.reconcile(&[false, true, false]);
-        assert_eq!(&frontier.remaining[..], &[0, 1, 1]);
-        frontier.reconcile(&[false, false, false]);
-        assert_eq!(&frontier.remaining[..], &[0, 0, 0]);
-        frontier.reconcile(&[true, false, false]);
-        assert_eq!(&frontier.remaining[..], &[1, 0, 1]);
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Query).expect("test frame");
+        let scope = |id| test_name(Kind::CrateScope, id);
+        let head = |id| test_name(Kind::ImplBucket, id);
+        let index = ScopeIndex::for_test(&[
+            (scope(0), head(0), false, false, &[0]),
+            (scope(1), head(1), false, false, &[1]),
+            (scope(2), head(2), true, true, &[0, 1, 2]),
+        ], &[], &[], &[], alloc);
+        let check = |pending: &[Name], found: &[bool]| {
+            let mut ready = index.prepare_heads_core(&|name| pending.contains(&name), found, &frame);
+            [0, 1, 2].map(|id| index.head_ready_from(head(id), &mut ready))
+        };
+        assert_eq!(check(&[scope(0), scope(1)], &[]), [false, false, false]);
+        assert_eq!(check(&[scope(1)], &[]), [true, false, false]);
+        assert_eq!(check(&[], &[]), [true, true, true]);
+        assert_eq!(check(&[], &[true, false, false]), [false, true, false]);
+        assert_eq!(check(&[], &[]), [true, true, true]);
     }
 
     #[test]
-    fn pipelined_dag_overlaps_heads_and_bodies_per_crate_preserving_d161() {
+    fn scope_index_overlaps_heads_and_bodies_per_crate_preserving_d161() {
         let alloc = blaze_own::testing::heap().alloc();
         // 5-crate graph:
         //   0: core     (non-member, non-checkout, closure [0])
@@ -20312,7 +20353,7 @@ mod pipelined_dag_tests {
         let body_fast_win = test_name(Kind::BodyCheck, 31);
         let body_slow_lib = test_name(Kind::BodyCheck, 32);
 
-        let mut dag = PipelinedDag::for_test(
+        let mut dag = ScopeIndex::for_test(
             &[
                 (s_core, i_core, false, false, &[0]),
                 (s_dep_fast, i_dep_fast, false, false, &[0, 1]),
@@ -20384,7 +20425,7 @@ mod pipelined_dag_tests {
     }
 
     #[test]
-    fn pipelined_dag_holds_coupled_signature_component_together() {
+    fn scope_index_holds_coupled_signature_component_together() {
         let alloc = blaze_own::testing::heap().alloc();
         // Member 0 = `lib` (settled), Member 1 = `bench` depending on `lib` (settled),
         // Member 2 = `lib_test` sharing `f_lib` with `lib` (NOT yet settled because dev-dep).
@@ -20402,7 +20443,7 @@ mod pipelined_dag_tests {
         let sig_lib = test_name(Kind::Signature, 120);
         let sig_bench = test_name(Kind::Signature, 121);
 
-        let mut dag = PipelinedDag::for_test(
+        let mut dag = ScopeIndex::for_test(
             &[
                 (s_lib, i_lib, true, true, &[0]),
                 (s_bench, i_bench, true, true, &[0, 1]),
@@ -20438,7 +20479,7 @@ mod pipelined_dag_tests {
     }
 
     #[test]
-    fn pipelined_dag_300_crates_6000_sigs_completes_under_20ms() {
+    fn scope_index_300_crates_6000_sigs_completes_under_20ms() {
         const CRATES: usize = 300;
         const DEPS: usize = 100;
         const MEMBERS: usize = CRATES - DEPS; // 200 member crates
@@ -20515,7 +20556,7 @@ mod pipelined_dag_tests {
             .map(|(&f, ms)| (f, ms.as_slice()))
             .collect();
 
-        let mut dag = PipelinedDag::for_test(&crate_defs, &sigs, &bodies, &file_members, alloc);
+        let mut dag = ScopeIndex::for_test(&crate_defs, &sigs, &bodies, &file_members, alloc);
         for &f in file_names.iter() {
             dag.mark_held_for_test(f);
         }
@@ -20544,7 +20585,7 @@ mod pipelined_dag_tests {
         // Reuse the complete pass, including the same callback closure types and timing calls,
         // so lazy JIT compilation of a new callback or an unvisited lookup path stays outside
         // the measured pass. Sampling a few lookups with separate closures does not warm it.
-        let mut run_pass = |frame: &Frame| {
+        let run_pass = |frame: &Frame| {
             // 300 ImplBuckets + 6,000 Signatures, then 6,000 BodyChecks.
             let began_heads = std::time::Instant::now();
             let mut heads_snap = dag.prepare_heads_core(&|n| heads_unsettled.contains(&n), &[], frame);
@@ -20587,13 +20628,13 @@ mod pipelined_dag_tests {
         assert_eq!(ready_bodies, 6_000, "all 6,000 BodyChecks must be ready once Names and Heads settle");
         assert!(
             elapsed.as_millis() < 20,
-            "300-crate / 6,000-sig PipelinedDag full Heads+Bodies pass took {:?} (heads={:?}, bodies={:?}), expected < 20 ms (O(V+E+S) regression)",
+            "300-crate / 6,000-sig ScopeIndex full Heads+Bodies pass took {:?} (heads={:?}, bodies={:?}), expected < 20 ms (O(V+E+S) regression)",
             elapsed,
             heads_elapsed,
             bodies_elapsed
         );
         std::println!(
-            "pipelined_dag 300-crate / 6,000-sig Heads+Bodies pass: {:?} (heads={:?}, bodies={:?})",
+            "scope_index 300-crate / 6,000-sig Heads+Bodies pass: {:?} (heads={:?}, bodies={:?})",
             elapsed,
             heads_elapsed,
             bodies_elapsed
@@ -20601,15 +20642,25 @@ mod pipelined_dag_tests {
     }
 
     #[test]
-    fn pipelined_dag_reprobes_after_one_producer_batch() {
+    fn sibling_body_waits_only_for_held_signatures() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut dag = PipelinedDag::for_test(&[], &[], &[], &[], alloc);
-        for stage in [Stage::Scripts, Stage::Names, Stage::Heads] {
-            dag.probe_heads = false;
-            dag.probe_bodies = false;
-            dag.note_stage_finished(stage);
-            assert!(dag.probe_heads && dag.probe_bodies);
-        }
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Query).expect("test frame");
+        let root = Name::file(b"src/lib.rs");
+        let child = Name::file(b"src/child.rs");
+        let sig = test_name(Kind::Signature, 1);
+        let body = test_name(Kind::BodyCheck, 1);
+        let mut index = ScopeIndex::for_test(
+            &[(test_name(Kind::CrateScope, 1), test_name(Kind::ImplBucket, 1), true, true, &[0])],
+            &[(sig, child)], &[(body, root)], &[(root, &[0]), (child, &[0])], alloc,
+        );
+        index.mark_held_for_test(root);
+        let ready = |index: &ScopeIndex| {
+            let mut snap = index.prepare_bodies_core(&|name| name == sig, &[], &frame);
+            index.body_ready_from(body, &mut snap)
+        };
+        assert!(ready(&index));
+        index.mark_held_for_test(child);
+        assert!(!ready(&index));
     }
 
     #[test]
@@ -20895,11 +20946,11 @@ mod pipelined_dag_tests {
     /// Regression test for `os_str_bytes@7.2.1`, `serde_derive_internals@0.30.0`, and `rustix@1.1.6`:
     /// a `#[cfg_attr(..., path = "sub/mod.rs")] mod imp;` module is outlined under its canonical
     /// module slot `src/sub.rs`, while a `CrateScope` read may name physical `src/sub/mod.rs`.
-    /// `PipelinedDag::insert_held_file` must resolve the physical alias onto the canonical slot so
+    /// `ScopeIndex::insert_held_file` must resolve the physical alias onto the canonical slot so
     /// `prepare_heads_core` admits `sub.rs`'s `Signature` heads AND `prepare_bodies_core` blocks
     /// sibling bodies until `sub.rs`'s `Signature` heads settle.
     #[test]
-    fn pipelined_dag_canonicalizes_mod_rs_held_alias_before_admitting_bodies() {
+    fn scope_index_canonicalizes_mod_rs_held_alias_before_admitting_bodies() {
         let alloc = blaze_own::testing::heap().alloc();
         let s_mem = test_name(Kind::CrateScope, 1);
         let i_mem = test_name(Kind::ImplBucket, 1);
@@ -20909,7 +20960,7 @@ mod pipelined_dag_tests {
         let sig_sub = test_name(Kind::Signature, 10);
         let body_lib = test_name(Kind::BodyCheck, 20);
 
-        let mut dag = PipelinedDag::for_test(
+        let mut dag = ScopeIndex::for_test(
             &[(s_mem, i_mem, true, true, &[0])],
             &[(sig_sub, f_sub_slot)],
             &[(body_lib, f_lib)],

@@ -179,6 +179,128 @@ fn promotion_reorders_ready_work_and_counts_unfinished_prerequisites_once() {
 }
 
 #[test]
+fn admission_reopens_finished_work_and_waits_only_for_unfinished_dependencies() {
+    let mut scheduler = DagBuilder::new_in(Global).build_scheduler(PriorityMode::Lpt).unwrap();
+    let done = scheduler.add_node_with_deps(1, &[], false).unwrap();
+    assert_eq!(scheduler.poll_ready(), Some(done));
+    scheduler.complete(done).unwrap();
+    assert!(scheduler.is_finished());
+
+    let first = scheduler.add_node_with_deps(2, &[done, done], false).unwrap();
+    assert!(!scheduler.is_finished());
+    assert_eq!(scheduler.ready_count(), 1);
+    assert_eq!(scheduler.poll_ready(), Some(first));
+    let second = scheduler.add_node_with_deps(1, &[], false).unwrap();
+    let join = scheduler.add_node_with_deps(9, &[first, done, second, first], false).unwrap();
+    assert_eq!(scheduler.total_nodes(), 4);
+    assert_eq!(scheduler.completed_count(), 1);
+    assert_eq!(scheduler.in_flight_count(), 1);
+    assert_eq!(scheduler.reachable_remaining(), 3);
+    assert_eq!(scheduler.ready_count(), 1);
+    assert_eq!(scheduler.poll_ready(), Some(second));
+    assert_eq!(scheduler.complete(first).unwrap().newly_ready, 0);
+    assert_eq!(scheduler.poll_ready(), None);
+    scheduler.check_progress().unwrap();
+    assert_eq!(scheduler.complete(second).unwrap().newly_ready, 1);
+    assert_eq!(scheduler.poll_ready(), Some(join));
+    scheduler.complete(join).unwrap();
+    assert_eq!(scheduler.completed_count(), 4);
+    assert_eq!(scheduler.in_flight_count(), 0);
+    assert_eq!(scheduler.reachable_remaining(), 0);
+    assert!(scheduler.is_finished());
+    scheduler.check_progress().unwrap();
+}
+
+#[test]
+fn admitted_demand_promotes_only_unfinished_ancestors_across_new_edges() {
+    let mut dag = DagBuilder::new_in(Global);
+    let done = dag.add_node(100);
+    let running = dag.add_node(90);
+    let cold = dag.add_node(80);
+    let ready = dag.add_node(1);
+    let mut scheduler = dag
+        .build_scheduler_with_mode(PriorityMode::Lpt, ScheduleMode::ReachableFirst { roots: &[] })
+        .unwrap();
+    assert_eq!(scheduler.poll_ready(), Some(done));
+    scheduler.complete(done).unwrap();
+    assert_eq!(scheduler.poll_ready(), Some(running));
+    let middle = scheduler.add_node_with_deps(2, &[ready, running], false).unwrap();
+    assert_eq!(scheduler.reachable_remaining(), 0);
+    let root = scheduler.add_node_with_deps(3, &[done, middle, running], true).unwrap();
+    assert_eq!(scheduler.reachable_remaining(), 4);
+    assert!(!scheduler.is_reachable(done));
+    assert!(!scheduler.is_reachable(cold));
+    assert_eq!(scheduler.promote_demand_root(root), Ok(0));
+    scheduler.complete(running).unwrap();
+    for id in [ready, middle, root] {
+        assert_eq!(scheduler.poll_ready(), Some(id));
+        scheduler.complete(id).unwrap();
+    }
+    assert_eq!(scheduler.reachable_remaining(), 0);
+    assert_eq!(scheduler.poll_ready(), Some(cold));
+    scheduler.complete(cold).unwrap();
+    assert!(scheduler.is_finished());
+}
+
+#[test]
+fn admission_extends_the_longest_path_once_across_a_diamond() {
+    for mode in [PriorityMode::CriticalPathLpt, PriorityMode::Lpt] {
+        let mut dag = DagBuilder::new_in(Global);
+        let ten = dag.add_node(10);
+        let left = dag.add_node(2);
+        let nine = dag.add_node(9);
+        let start = dag.add_node(1);
+        dag.add_edge(start, left).unwrap();
+        let mut scheduler = dag.build_scheduler(mode).unwrap();
+        let right = scheduler.add_node_with_deps(3, &[start], false).unwrap();
+        let join = scheduler.add_node_with_deps(6, &[left, right], false).unwrap();
+        // Critical paths tie start with ten and right with nine. Lower IDs win both ties.
+        let order = match mode {
+            PriorityMode::CriticalPathLpt => [ten, start, nine, right, left, join],
+            PriorityMode::Lpt => [ten, nine, start, right, left, join],
+        };
+        for id in order {
+            assert_eq!(scheduler.poll_ready(), Some(id));
+            scheduler.complete(id).unwrap();
+        }
+        assert!(scheduler.is_finished());
+    }
+}
+
+#[test]
+fn failed_admission_preserves_ids_edges_demand_and_priorities() {
+    let mut dag = DagBuilder::new_in(Global);
+    let start = dag.add_node(u64::MAX - 4);
+    let middle = dag.add_node(2);
+    let peer = dag.add_node(3);
+    dag.add_edge(start, middle).unwrap();
+    let mut scheduler = dag
+        .build_scheduler_with_mode(
+            PriorityMode::CriticalPathLpt,
+            ScheduleMode::ReachableFirst { roots: &[] },
+        )
+        .unwrap();
+    let next = NodeId(3);
+    assert_eq!(
+        scheduler.add_node_with_deps(1, &[peer, next], true),
+        Err(SchedulerError::UnknownNode(next))
+    );
+    assert_eq!(
+        scheduler.add_node_with_deps(3, &[middle], true),
+        Err(SchedulerError::CriticalPathOverflow(start))
+    );
+    assert_eq!(scheduler.total_nodes(), 3);
+    assert_eq!(scheduler.ready_count(), 2);
+    assert_eq!(scheduler.reachable_remaining(), 0);
+    assert_eq!(scheduler.add_node_with_deps(0, &[middle], false), Ok(next));
+    for id in [start, peer, middle, next] {
+        assert_eq!(scheduler.poll_ready(), Some(id));
+        scheduler.complete(id).unwrap();
+    }
+    assert!(scheduler.is_finished());
+}
+
+#[test]
 fn fast_branch_wakes_while_slow_branch_is_running() {
     let mut dag = DagBuilder::new_in(Global);
     let slow = dag.add_node(100);

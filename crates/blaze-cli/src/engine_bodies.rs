@@ -2361,18 +2361,6 @@ struct MemberSetupCtx<'s, 'f, 'r, 'snap> {
     silent_absent: bool,
 }
 
-/// Computes deterministic LPT job scheduling order: descending by `owed_files.len()`, tie-broken
-/// by ascending `job_idx` so heavy crates start first while reassembly restores exact `0..N` order.
-fn member_setup_work_order<A: core::alloc::Allocator>(
-    owed_counts: &[usize],
-    alloc: A,
-) -> Vec<usize, A> {
-    let mut order: Vec<usize, A> = Vec::with_capacity_in(owed_counts.len(), alloc);
-    order.extend(0..owed_counts.len());
-    order.sort_unstable_by(|&a, &b| owed_counts[b].cmp(&owed_counts[a]).then_with(|| a.cmp(&b)));
-    order
-}
-
 /// Executes one visited member's `open_stretch_records`, `MemberRow` open/make, `list_owed_files`,
 /// and owed-file entry matching into a worker-local [`MemberJobOut`] using reusable `member_frame`.
 fn execute_member_job<'f, 'r, 'snap>(
@@ -3520,7 +3508,11 @@ fn build_member_group<'f, 'r>(
         }
     };
     let whole = cut_words.is_none();
-    let d189_parts = match ctx.snapshot.get(own.at) {
+    let record = match ctx.names.live_record(own.name) {
+        Some(bytes) => Ok(Some(bytes)),
+        None => ctx.snapshot.get(own.at),
+    };
+    let d189_parts = match record {
         Ok(Some(bytes)) => match blaze_drive::record::open(bytes) {
             Ok(blaze_drive::record::Stored::Whole(whole)) => crate::engine_body_plan::d189_parts_of(own.name, &whole),
             _ => None,
@@ -3975,9 +3967,7 @@ fn run_member_setup_stage2<'f, 'r, 'snap>(
             results[job_idx] = Some(out);
         }
     } else {
-        let mut owed_counts: Vec<usize, blaze_own::Alloc<'static>> = Vec::with_capacity_in(jobs.len(), g);
-        owed_counts.extend(jobs.iter().map(|job| job.owed_files.len()));
-        let work_order = member_setup_work_order(&owed_counts, g);
+        let work_order = crate::engine_heads::ready_order(jobs.iter().map(|job| (job.owed_files.len() as u64, false)), g)?;
         let cursor = AtomicUsize::new(0);
         let mut worker_outs: Vec<CachePadded<Vec<(usize, MemberJobOut<'f>), SharedAlloc<'static>>>, blaze_own::Alloc<'static>> =
             Vec::with_capacity_in(worker_count, g);
@@ -4762,6 +4752,8 @@ fn scope_by_need<'f, 'r>(
         if let Some(planted) = ctx.planted_unreadable {
             let present: Result<(), crate::engine_records::ReadError> = if planted == name {
                 Err(crate::front_load::LoadError::NotInStore { name: input.name, at: input.at }.into())
+            } else if ctx.names.live_record(input.name).is_some() {
+                Ok(())
             } else {
                 crate::front_load::present(ctx.snapshot, &unopened).map_err(|why| {
                     CliError::Store(crate::store::StoreFailure::SnapshotRead {
@@ -5006,6 +4998,14 @@ pub(crate) struct Handles<'h, 'e, 'n, 'o> {
     /// When the check is scoped to a subset of workspace units (`blaze test <member>` / `blaze run`
     /// / `blaze export`), the transitive closure of active crate indices in the `CrateList`.
     pub(crate) scoped: Option<&'h crate::engine_check::ScopedUnits>,
+    /// Sorted task names promoted by the outer engine scheduler, if demand is restricted.
+    pub(crate) reachable: Option<&'h [Name]>,
+}
+
+impl Handles<'_, '_, '_, '_> {
+    pub(crate) fn is_reachable(&self, name: Name) -> bool {
+        self.reachable.is_some_and(|names| names.binary_search(&name).is_ok())
+    }
 }
 
 /// Why the Bodies stage checks no body this command, and the cells that stop is a function of
@@ -6783,6 +6783,9 @@ impl<'r> LazyScopeRecords<'r> {
         if let Some(cache) = expansion_cache {
             inner = inner.with_expansion_cache(cache);
         }
+        if let Some(keys) = names {
+            inner = inner.with_live_names(keys.live_names());
+        }
         LazyScopeRecords { inner, names, crates, resolved: bstd::sync::PublishOnce::new(), heap }
     }
 
@@ -8184,7 +8187,8 @@ impl<'f> BodiesStage<'f> {
             wholes.push(*one);
             false
         });
-        ones.sort_unstable_by_key(|one| (one.group, core::cmp::Reverse(predicted(one.costs, 0, one.items.len())), one.file, one.task.planned.name));
+        // Prepared entries already have stable member/file/name order. Keep demand classes
+        // separate in tiny batches and preserve original slots for the final merge.
         // Build dynamic LPT work-stealing items: macro-expansion slices first (each alone for
         // `join_slices`), then individual items for every body >= `SINGLE_BODY_BYTES`, and tiny
         // same-group batches (<= `TINY_BATCH_MAX` bodies and <= `TINY_BATCH_BYTES`) for trivial
@@ -8203,7 +8207,9 @@ impl<'f> BodiesStage<'f> {
             if first_cost < SINGLE_BODY_BYTES && tiny_batch_max > 1 {
                 let mut cost = first_cost;
                 while let Some(next_one) = ones.get(to) {
-                    if next_one.group != group || to - from >= tiny_batch_max {
+                    if next_one.group != group || to - from >= tiny_batch_max
+                        || handles.is_reachable(next_one.task.planned.name) != handles.is_reachable(first.task.planned.name)
+                    {
                         break;
                     }
                     let next = predicted(next_one.costs, 0, next_one.items.len());
@@ -8294,57 +8300,19 @@ impl<'f> BodiesStage<'f> {
             }
             self.seeds.add(&tally);
         } else if !runs.is_empty() {
-            // Sort each group's runs strictly descending by predicted body byte size, tie-broken
-            // deterministically by `ItemKey` (then original slot `at`) for reproducible LPT
-            // heaviest-first dispatch at t = 0.
-            let mut keyed: SVec<'p, (u32, u64, Option<ItemKey>, usize)> = SVec::with_capacity_in(runs.len(), at_phase);
+            let mut keyed = Vec::with_capacity_in(runs.len(), heap.alloc());
             for (at, &run) in runs.iter().enumerate() {
-                let group = run.first().map_or(0, |one| one.group);
-                let cost: u64 = run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum();
-                let tie_key = run.first().and_then(|one| one.items.first().copied());
-                keyed.push((group, cost, tie_key, at));
-            }
-            lpt_sort_group_runs(&mut keyed);
-            let mut group_runs_buf: SVec<'p, usize> = SVec::with_capacity_in(runs.len(), at_phase);
-            let mut group_suffix_buf: SVec<'p, u64> = SVec::with_capacity_in(runs.len().saturating_mul(2), at_phase);
-            let mut group_ranges = SVec::new_in(at_phase);
-            let mut pos = 0usize;
-            while let Some(&(group, heaviest, _, _)) = keyed.get(pos) {
-                let mut end = pos + 1;
-                while keyed.get(end).is_some_and(|entry| entry.0 == group) {
-                    end += 1;
-                }
-                let r_start = group_runs_buf.len();
-                let s_start = group_suffix_buf.len();
-                let mut total_cost = 0u64;
-                if let Some(slice) = keyed.get(pos..end) {
-                    for &(_, cost, _, at) in slice {
-                        group_runs_buf.push(at);
-                        total_cost = total_cost.saturating_add(cost);
-                    }
-                    let mut rem = total_cost;
-                    for &(_, cost, _, _) in slice {
-                        group_suffix_buf.push(rem);
-                        rem = rem.saturating_sub(cost);
-                    }
-                    group_suffix_buf.push(0);
-                }
-                group_ranges.push((group, heaviest, total_cost, r_start..group_runs_buf.len(), s_start..group_suffix_buf.len()));
-                pos = end;
-            }
-            group_ranges.sort_unstable_by_key(|(group, heaviest, total, _, _)| (core::cmp::Reverse((*heaviest, *total)), *group));
-            let runs_buf_slice = group_runs_buf.as_slice();
-            let suffix_buf_slice = group_suffix_buf.as_slice();
-            let mut group_queues: SVec<'p, GroupQueue<'_>> = SVec::with_capacity_in(group_ranges.len(), at_phase);
-            for (group, _, _, runs, costs) in group_ranges {
-                group_queues.push(GroupQueue {
-                    group,
-                    runs: &runs_buf_slice[runs],
-                    suffix_cost: &suffix_buf_slice[costs],
-                    cursor: CachePadded::new(AtomicUsize::new(0)),
-                    active_workers: CachePadded::new(AtomicUsize::new(0)),
+                let first = &run[0];
+                keyed.push(RunPriority {
+                    group: first.group,
+                    cost: run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum(),
+                    key: first.items.first().copied(),
+                    at,
+                    reachable: handles.is_reachable(first.task.planned.name),
                 });
             }
+            let queues = RunQueues::new(&mut keyed, found.groups.len(), heap.alloc(), at_phase)?;
+            drop(keyed);
             let worker_count = workers.min(runs.len());
             let mut worker_outs: SVec<'p, CachePadded<WorkerOut<'a, 'p, 'f>>> = SVec::with_capacity_in(worker_count, at_phase);
             for _ in 0..worker_count {
@@ -8357,7 +8325,7 @@ impl<'f> BodiesStage<'f> {
                 };
                 let shared = prepared.shared(found, stage_reads, &view, &by_need);
                 let runs_slice = runs.as_slice();
-                let queues_slice = group_queues.as_slice();
+                let queues = &queues;
                 let clock = prepared.clock;
                 let scope = cx.scope();
                 scope.narrow_workers(handles.workers, Class::Foreground);
@@ -8368,7 +8336,7 @@ impl<'f> BodiesStage<'f> {
                     let worker_checkout = checkout.clone();
                     running.push(scope.may_overlap("engine bodies worker", BODIES_FRAME, move |cx: &Cx| {
                         let _checkout = worker_checkout.enter();
-                        run_worker_stealing(cx, shared, runs_slice, queues_slice, worker_id, clock, worker_out, alloc, at_phase);
+                        run_worker_stealing(cx, shared, runs_slice, queues, worker_id, clock, worker_out, alloc, at_phase);
                         Ok::<(), Infallible>(())
                     }));
                 }
@@ -8387,7 +8355,11 @@ impl<'f> BodiesStage<'f> {
             // and return without merging to stay well within `STOP_BOUND` (rule 18).
             if handles.board.stopping().is_some() {
                 let mut unpulled = 0u64;
-                for q in group_queues.iter() {
+                let taken = queues.cursor.load(Ordering::Acquire).min(queues.priority.len());
+                for &(_, at) in &queues.priority[taken..] {
+                    unpulled = unpulled.saturating_add(runs[at].len() as u64);
+                }
+                for q in queues.groups.iter() {
                     let pulled = q.cursor.load(Ordering::Acquire).min(q.runs.len());
                     if let Some(rest) = q.runs.get(pulled..) {
                         for &at in rest {
@@ -8411,7 +8383,7 @@ impl<'f> BodiesStage<'f> {
             }
             // Rule 25: reassemble work items in exact original `0..runs.len()` order before merging.
             all_items.sort_unstable_by_key(|item| item.at);
-            if all_items.len() != runs.len() {
+            if all_items.len() != runs.len() || all_items.iter().enumerate().any(|(slot, item)| item.at != slot) {
                 return Err(CliError::Text { what: "the Bodies stage's work-stealing workers did not return every scheduled item (engine_bodies.rs `run_phase`)" });
             }
             for item in all_items.into_iter() {
@@ -10547,49 +10519,98 @@ impl<'a, 'b, 'f> WorkerOut<'a, 'b, 'f> {
     }
 }
 
-/// Per-member-group LPT queue (runs sorted strictly descending by predicted cost) with its own
-/// cache-line-padded cursor and active-worker count so workers keep one warm stretch per member
-/// crate until the group drains, while idle workers join the heaviest active group.
-struct GroupQueue<'q> {
+struct RunPriority {
     group: u32,
-    runs: &'q [usize],
-    /// `suffix_cost[i]` is the summed predicted cost of `runs[i..]` (`runs.len() + 1` entries).
-    suffix_cost: &'q [u64],
+    cost: u64,
+    key: Option<ItemKey>,
+    at: usize,
+    reachable: bool,
+}
+
+/// Keep small independent runs local to a warm member after the global priority
+/// queue drains. The suffix lets idle workers choose the busiest remaining group.
+struct GroupQueue<'p> {
+    group: u32,
+    runs: SVec<'p, usize>,
+    suffix_cost: SVec<'p, u64>,
     cursor: CachePadded<AtomicUsize>,
     active_workers: CachePadded<AtomicUsize>,
 }
 
-impl GroupQueue<'_> {
-    fn next_cost(&self, slot: usize) -> Option<u64> {
-        self.runs.get(slot)?;
-        Some(self.suffix_cost[slot] - self.suffix_cost[slot + 1])
-    }
-
-    fn claim(&self, slot: usize) -> Option<usize> {
-        let &at = self.runs.get(slot)?;
-        self.cursor.compare_exchange(slot, slot + 1, Ordering::Relaxed, Ordering::Relaxed).ok()?;
-        Some(at)
-    }
+struct RunQueues<'p> {
+    priority: SVec<'p, (usize, usize)>,
+    cursor: CachePadded<AtomicUsize>,
+    groups: SVec<'p, GroupQueue<'p>>,
 }
 
-/// The biggest current queue head. Equal costs keep the deterministic group order.
-fn heaviest_run(queues: &[GroupQueue<'_>], minimum: u64) -> Option<(usize, usize)> {
-    let mut best = None;
-    let mut cost = minimum;
-    for (idx, q) in queues.iter().enumerate() {
-        // The queues are sorted by their initial maximum. Their remaining maxima only fall.
-        if q.next_cost(0).is_none_or(|initial| initial < cost || (best.is_some() && initial == cost)) {
-            break;
+impl<'p> RunQueues<'p> {
+    fn new(
+        runs: &mut [RunPriority],
+        group_count: usize,
+        g: blaze_own::Alloc<'static>,
+        alloc: SharedAlloc<'p>,
+    ) -> Result<Self, CliError> {
+        // NodeId breaks equal-cost ties by member, ItemKey, then original run slot.
+        runs.sort_unstable_by_key(|run| (run.group, run.key, run.at));
+        let order = crate::engine_heads::ready_order(runs.iter().map(|run| (run.cost, run.reachable)), g)?;
+        let mut priority = SVec::new_in(alloc);
+        let mut groups = SVec::new_in(alloc);
+        let mut indices = Vec::with_capacity_in(group_count, g);
+        indices.resize(group_count, usize::MAX);
+        for at in order {
+            let run = &runs[at];
+            let idx = &mut indices[run.group as usize];
+            if *idx == usize::MAX {
+                *idx = groups.len();
+                groups.push(GroupQueue {
+                    group: run.group,
+                    runs: SVec::new_in(alloc),
+                    suffix_cost: SVec::new_in(alloc),
+                    cursor: CachePadded::new(AtomicUsize::new(0)),
+                    active_workers: CachePadded::new(AtomicUsize::new(0)),
+                });
+            }
+            if run.reachable || run.cost >= SINGLE_BODY_BYTES {
+                priority.push((*idx, run.at));
+            } else {
+                let queue = &mut groups[*idx];
+                queue.runs.push(run.at);
+                queue.suffix_cost.push(run.cost);
+            }
         }
-        let slot = q.cursor.load(Ordering::Relaxed);
-        if let Some(next) = q.next_cost(slot)
-            && (next > cost || (best.is_none() && next == cost))
-        {
-            best = Some((idx, slot));
-            cost = next;
+        for group in &mut groups {
+            let mut rest = 0u64;
+            for cost in group.suffix_cost.iter_mut().rev() {
+                rest = rest.saturating_add(*cost);
+                *cost = rest;
+            }
+        }
+        Ok(Self { priority, cursor: CachePadded::new(AtomicUsize::new(0)), groups })
+    }
+
+    /// A warm stretch may take the next global run only if it belongs to this member.
+    /// Otherwise yield so the worker immediately claims the next member in DAG order.
+    fn next_in_group(&self, queue: &GroupQueue<'_>) -> Option<usize> {
+        loop {
+            let slot = self.cursor.load(Ordering::Relaxed);
+            let Some(&(idx, at)) = self.priority.get(slot) else {
+                return queue.runs.get(queue.cursor.fetch_add(1, Ordering::Relaxed)).copied();
+            };
+            if self.groups[idx].group != queue.group {
+                return None;
+            }
+            if self.cursor.compare_exchange(slot, slot + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                return Some(at);
+            }
         }
     }
-    best
+
+    fn claim_priority(&self) -> Option<(usize, usize)> {
+        if self.cursor.load(Ordering::Relaxed) >= self.priority.len() {
+            return None;
+        }
+        self.priority.get(self.cursor.fetch_add(1, Ordering::Relaxed)).copied()
+    }
 }
 
 fn try_claim_unclaimed(queues: &[GroupQueue<'_>], idx: usize) -> Option<(usize, usize)> {
@@ -10629,30 +10650,13 @@ fn lpt_tail_stats(max_single_ns: u64, sum_cpu_ns: u64, wall_ns: u64, workers: No
     BodyLptTailStats { bodies_max_single_ms, bodies_lpt_tail_ratio, wall_over_ideal }
 }
 
-/// Deterministic LPT (Longest-Processing-Time-First) sort of `(group, predicted_bytes, tie_key, run_slot)`:
-/// groups adjacent runs by member group, and within each group sorts strictly descending by
-/// estimated body byte size, tie-broken deterministically by `ItemKey` then original slot.
-fn lpt_sort_group_runs(keyed: &mut [(u32, u64, Option<ItemKey>, usize)]) {
-    keyed.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
-    });
-}
-
-/// Claim every medium/heavy run (`>= SINGLE_BODY_BYTES`) globally heaviest-first at `t = 0` and
-/// on group switches so all heavy bodies launch immediately while small bodies pack around them.
-/// For tiny runs (`< SINGLE_BODY_BYTES`), spread out across unclaimed crates first, then help the
-/// busiest active crate.
-fn claim_group_work(queues: &[GroupQueue<'_>], preferred: Option<usize>) -> Option<(usize, usize)> {
-    while let Some((idx, slot)) = heaviest_run(queues, SINGLE_BODY_BYTES) {
-        let q = &queues[idx];
-        q.active_workers.fetch_add(1, Ordering::Relaxed);
-        if let Some(at) = q.claim(slot) {
-            return Some((idx, at));
-        }
-        q.active_workers.fetch_sub(1, Ordering::Relaxed);
+/// Claim reachable and medium/heavy work globally in O(1), then spread tiny runs
+/// across unclaimed members before helping the busiest active one.
+fn claim_group_work(plan: &RunQueues<'_>, preferred: Option<usize>) -> Option<(usize, usize)> {
+    let queues = plan.groups.as_slice();
+    if let Some((idx, at)) = plan.claim_priority() {
+        queues[idx].active_workers.fetch_add(1, Ordering::Relaxed);
+        return Some((idx, at));
     }
     if let Some(idx) = preferred
         && let Some(claimed) = try_claim_unclaimed(queues, idx)
@@ -10695,9 +10699,12 @@ fn claim_group_work(queues: &[GroupQueue<'_>], preferred: Option<usize>) -> Opti
     }
 }
 
-fn steal_any_run(queues: &[GroupQueue<'_>]) -> Option<usize> {
-    while let Some((idx, slot)) = heaviest_run(queues, 0) {
-        if let Some(at) = queues[idx].claim(slot) {
+fn steal_any_run(plan: &RunQueues<'_>) -> Option<usize> {
+    if let Some((_, at)) = plan.claim_priority() {
+        return Some(at);
+    }
+    for queue in &plan.groups {
+        if let Some(&at) = queue.runs.get(queue.cursor.fetch_add(1, Ordering::Relaxed)) {
             return Some(at);
         }
     }
@@ -10719,7 +10726,7 @@ enum StretchDriver<'d, 'a, 'b, 'f> {
         group: u32,
         runs: &'d [&'d [One<'f>]],
         queue: &'d GroupQueue<'d>,
-        queues: &'d [GroupQueue<'d>],
+        queues: &'d RunQueues<'d>,
         current: Option<(ItemDone<'a, 'b, 'f>, usize)>,
         worker_items: &'d mut SVec<'b, ItemDone<'a, 'b, 'f>>,
         worker_setup: &'d mut StretchSetup,
@@ -10846,19 +10853,7 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                         if shared.board.stopping().is_some() {
                             return None;
                         }
-                        let next_at = loop {
-                            let slot = queue.cursor.load(Ordering::Relaxed);
-                            queue.next_cost(slot)?;
-                            if let Some((idx, head)) = heaviest_run(queues, SINGLE_BODY_BYTES)
-                                && (!core::ptr::eq(*queue, &queues[idx]) || slot != head)
-                            {
-                                // Yield the warm stretch while a heavier medium/heavy run is still waiting.
-                                return None;
-                            }
-                            if let Some(at) = queue.claim(slot) {
-                                break at;
-                            }
-                        };
+                        let next_at = queues.next_in_group(queue)?;
                         let next_run = *runs.get(next_at)?;
                         *current = Some((ItemDone::new(next_at, next_run.len(), clock, alloc, at_phase), 0));
                         continue;
@@ -10914,7 +10909,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
     cx: &Cx,
     shared: &Shared<'s, 'a, 'f, '_, R>,
     runs: &[&[One<'f>]],
-    queues: &[GroupQueue<'_>],
+    queues: &RunQueues<'_>,
     worker_id: usize,
     clock: &Clock,
     worker: &mut WorkerOut<'a, 'b, 'f>,
@@ -10965,7 +10960,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
     };
     let mut body_mem = MergeBodyMem::new(&shared.board.bodies_mem);
     let binding_keys = blaze_ladder::front2::tables::recorder::SharedBindingKeys::new(shared.heap.alloc());
-    let mut preferred = (worker_id < queues.len()).then_some(worker_id);
+    let mut preferred = (worker_id < queues.groups.len()).then_some(worker_id);
     let mut current_group: Option<usize> = None;
     let mut pending: Option<Pending<'a, 'b, 'f>> = None;
     loop {
@@ -10986,7 +10981,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             }
             None => {
                 if let Some(prev) = current_group.take()
-                    && let Some(prev_q) = queues.get(prev)
+                    && let Some(prev_q) = queues.groups.get(prev)
                 {
                     prev_q.active_workers.fetch_sub(1, Ordering::Relaxed);
                 }
@@ -10998,7 +10993,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
                 (g_idx, Pending::Whole(at))
             }
         };
-        let Some(queue) = queues.get(group_idx) else { break };
+        let Some(queue) = queues.groups.get(group_idx) else { break };
         let (item, offset) = match next {
             Pending::Whole(at) => {
                 let Some(run) = runs.get(at).copied() else { continue };
@@ -11034,7 +11029,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
         }
     }
     if let Some(prev) = current_group.take()
-        && let Some(prev_q) = queues.get(prev)
+        && let Some(prev_q) = queues.groups.get(prev)
     {
         prev_q.active_workers.fetch_sub(1, Ordering::Relaxed);
     }
@@ -14779,7 +14774,7 @@ mod worker_frame_caps_tests {
         // 5. LPT work order starts heaviest members first, and slot reassembly restores exact
         //    ascending member order `0..N` regardless of worker completion order (rule 25).
         let owed_counts = [1usize, 12, 3, 12, 0, 7];
-        let order = member_setup_work_order(&owed_counts, g);
+        let order = crate::engine_heads::ready_order(owed_counts.iter().map(|&count| (count as u64, false)), g).expect("member setup order");
         assert_eq!(order.as_slice(), &[1, 3, 5, 2, 0, 4], "LPT descending with ascending index tie-break");
         let mut slots: Vec<Option<usize>, blaze_own::Alloc<'static>> = Vec::with_capacity_in(owed_counts.len(), g);
         slots.resize(owed_counts.len(), None);
@@ -15863,60 +15858,34 @@ mod worker_frame_caps_tests {
             bytes[0] = n;
             ItemKey(ContentId(bytes))
         };
-        // Same group: unsorted `[100B, 50_000B, 200B, 10_000B]` plus equal-size tie-break pair.
+        let heap = blaze_own::testing::heap();
+        let run = |group, cost, key, at, reachable| RunPriority { group, cost, key: Some(ik(key)), at, reachable };
         let mut keyed = [
-            (0u32, 100u64, Some(ik(4)), 0usize),
-            (0u32, 50_000u64, Some(ik(1)), 1usize),
-            (0u32, 200u64, Some(ik(3)), 2usize),
-            (0u32, 10_000u64, Some(ik(9)), 3usize),
-            (0u32, 10_000u64, Some(ik(2)), 4usize),
+            run(0, 50_000, 4, 10, false),
+            run(0, 2_048, 1, 11, false),
+            run(1, 10_000, 9, 20, false),
+            run(1, 10_000, 2, 21, false),
+            run(1, 200, 3, 22, false),
+            run(2, 100, 1, 30, false),
+            run(2, 50, 2, 31, true),
         ];
-        lpt_sort_group_runs(&mut keyed);
-        let ordered_sizes: [u64; 5] = [keyed[0].1, keyed[1].1, keyed[2].1, keyed[3].1, keyed[4].1];
-        assert_eq!(ordered_sizes, [50_000, 10_000, 10_000, 200, 100]);
-        // Tie at 10_000B breaks deterministically by ascending `ItemKey`.
-        assert_eq!(keyed[1].2, Some(ik(2)));
-        assert_eq!(keyed[2].2, Some(ik(9)));
-
-        // Cross-group `claim_group_work` dispatches all heavy/medium runs (>= SINGLE_BODY_BYTES)
-        // globally heaviest-first at t = 0 before spreading onto tiny runs.
-        let g0_runs = [10usize, 11usize];
-        let g0_suffix = [52_048u64, 2_048u64, 0u64]; // 50_000B then 2_048B (between 1KiB and 4KiB)
-        let g1_runs = [20usize, 21usize];
-        let g1_suffix = [10_200u64, 200u64, 0u64]; // 10_000B then 200B
-        let g2_runs = [30usize];
-        let g2_suffix = [100u64, 0u64]; // 100B
-        let queues = [
-            GroupQueue {
-                group: 0,
-                runs: &g0_runs,
-                suffix_cost: &g0_suffix,
-                cursor: CachePadded::new(AtomicUsize::new(0)),
-                active_workers: CachePadded::new(AtomicUsize::new(0)),
-            },
-            GroupQueue {
-                group: 1,
-                runs: &g1_runs,
-                suffix_cost: &g1_suffix,
-                cursor: CachePadded::new(AtomicUsize::new(0)),
-                active_workers: CachePadded::new(AtomicUsize::new(0)),
-            },
-            GroupQueue {
-                group: 2,
-                runs: &g2_runs,
-                suffix_cost: &g2_suffix,
-                cursor: CachePadded::new(AtomicUsize::new(0)),
-                active_workers: CachePadded::new(AtomicUsize::new(0)),
-            },
-        ];
-        // Workers claiming at t = 0 launch 50_000B, 10_000B, 2_048B strictly descending!
-        assert_eq!(claim_group_work(&queues, Some(2)), Some((0, 10)));
-        assert_eq!(claim_group_work(&queues, Some(2)), Some((1, 20)));
-        assert_eq!(claim_group_work(&queues, Some(2)), Some((0, 11)));
-        // Remaining tiny runs (< SINGLE_BODY_BYTES) respect preferred group / unclaimed spread.
-        assert_eq!(claim_group_work(&queues, Some(2)), Some((2, 30)));
-        assert_eq!(claim_group_work(&queues, None), Some((1, 21)));
-        assert_eq!(claim_group_work(&queues, None), None);
+        let queues = RunQueues::new(&mut keyed, 3, heap.alloc(), heap.shared()).expect("body dispatch");
+        let claim = |preferred| claim_group_work(&queues, preferred).map(|(idx, at)| (queues.groups[idx].group, at));
+        assert_eq!(claim(None), Some((2, 31)));
+        // A warm stretch must yield to a higher-priority member even with a tiny run left.
+        assert_eq!(queues.next_in_group(&queues.groups[0]), None);
+        assert_eq!(claim(None), Some((0, 10)));
+        assert_eq!(claim(None), Some((1, 21)));
+        // A consecutive claim on the same member shares the global cursor with other workers.
+        assert_eq!(queues.next_in_group(&queues.groups[2]), Some(20));
+        assert_eq!(claim(None), Some((0, 11)));
+        // Release the workers so tiny runs can use group affinity.
+        for queue in &queues.groups {
+            queue.active_workers.store(0, Ordering::Relaxed);
+        }
+        assert_eq!(claim(Some(0)), Some((2, 30)));
+        assert_eq!(claim(None), Some((1, 22)));
+        assert_eq!(claim(None), None);
 
         // LPT tail telemetry flags single-core straggler dominance cleanly.
         let workers = NonZeroU32::new(18).expect("non-zero");

@@ -422,6 +422,25 @@ pub(crate) struct PreHead<'a> {
     pub(crate) owed: bool,
 }
 
+impl PreHead<'_> {
+    /// Refuse a missing live row before a body can see a stale standing record.
+    pub(crate) fn entry(
+        &self, world: &crate::engine_check::world::World<'_>, record: Option<blaze_drive::Key>,
+    ) -> Result<crate::engine_seeds::HeadEntry, CliError> {
+        use crate::engine_seeds::{HeadEntry, HeadSource};
+        let name = self.done.name;
+        if self.done.failed {
+            return Ok(HeadEntry::Failed);
+        }
+        if self.done.out == crate::engine_heads::no_units_out(name) {
+            return Ok(HeadEntry::None);
+        }
+        let key = record.filter(|key| world.head(*key).is_some())
+            .ok_or(EngineCheckError::MissingRecord { name })?;
+        Ok(HeadEntry::Record { key, source: HeadSource::Overlay })
+    }
+}
+
 /// `Signature` or `ImplBucket` on `Ready`: waits until its file (for `Signature`) and every
 /// definer in its precomputed read list are final, then publishes the precomputed row through
 /// [`ran_of`] so `Recorded::placed` verifies every read against today's host digests.

@@ -1,7 +1,10 @@
 //! The caller drives time and execution. Each completion visits only its outgoing edges.
 
 use core::alloc::Allocator;
+use core::cmp::Reverse;
 use core::fmt;
+
+use blaze_own::Heap4;
 
 use super::NodeId;
 
@@ -22,6 +25,7 @@ pub enum ScheduleMode<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchedulerError {
     UnknownNode(NodeId),
+    NodeLimit,
     NotInFlight(NodeId),
     CriticalPathOverflow(NodeId),
     CycleDetected,
@@ -31,6 +35,7 @@ impl fmt::Display for SchedulerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownNode(id) => write!(f, "unknown DAG node {}", id.0),
+            Self::NodeLimit => f.write_str("DAG count exceeds u32"),
             Self::NotInFlight(id) => write!(f, "DAG node {} is not in flight", id.0),
             Self::CriticalPathOverflow(id) => {
                 write!(f, "critical path at node {} exceeds u64 nanoseconds", id.0)
@@ -54,13 +59,34 @@ enum State {
     Complete,
 }
 
+struct CriticalPath {
+    weight_ns: u64,
+    staged: u64,
+    rank: u32,
+}
+
 struct Node {
     priority: u64,
+    // One-based head of the outgoing edges appended after construction.
+    head: usize,
     remaining: usize,
     // Valid while pending with no remaining prerequisites.
     heap_index: u32,
     state: State,
     reachable: bool,
+}
+
+impl Node {
+    fn new(weight_ns: u64) -> Self {
+        Self {
+            priority: weight_ns,
+            head: 0,
+            remaining: 0,
+            heap_index: 0,
+            state: State::Pending,
+            reachable: false,
+        }
+    }
 }
 
 pub struct DagBuilder<A: Allocator + Copy> {
@@ -76,13 +102,7 @@ impl<A: Allocator + Copy> DagBuilder<A> {
     pub fn add_node(&mut self, weight_ns: u64) -> NodeId {
         assert!(self.nodes.len() < u32::MAX as usize, "DAG count exceeds u32");
         let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(Node {
-            priority: weight_ns,
-            remaining: 0,
-            heap_index: 0,
-            state: State::Pending,
-            reachable: false,
-        });
+        self.nodes.push(Node::new(weight_ns));
         id
     }
 
@@ -117,13 +137,23 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         let mut starts = Vec::new_in(alloc);
         let mut prerequisites = Vec::new_in(alloc);
         let mut work = Vec::new_in(alloc);
-        // Only demand scheduling needs the reverse CSR after construction.
+        let all = matches!(schedule, ScheduleMode::All);
+        let mut paths = Vec::new_in(alloc);
+        if priority == PriorityMode::CriticalPathLpt {
+            paths.reserve(n);
+            for node in &nodes {
+                paths.push(CriticalPath { weight_ns: node.priority, staged: 0, rank: 0 });
+            }
+        }
         if let ScheduleMode::ReachableFirst { roots } = schedule {
             for &root in roots {
                 let node = nodes.get_mut(root.0 as usize).ok_or(SchedulerError::UnknownNode(root))?;
                 node.reachable = true;
             }
             work.reserve(n);
+        }
+        // Both demand promotion and critical-path increases walk backwards.
+        if !all || priority == PriorityMode::CriticalPathLpt {
             starts.reserve(n + 1);
             let mut end = 0;
             for node in &nodes {
@@ -187,7 +217,6 @@ impl<A: Allocator + Copy> DagBuilder<A> {
 
         // Reverse topological order finalizes both bottom levels and the
         // prerequisite closure in one pass, even for overlapping roots.
-        let all = matches!(schedule, ScheduleMode::All);
         let mut reachable_remaining = 0;
         while next > 0 {
             next -= 1;
@@ -206,6 +235,7 @@ impl<A: Allocator + Copy> DagBuilder<A> {
                 reachable_remaining += 1;
             }
             if priority == PriorityMode::CriticalPathLpt {
+                paths[i].rank = next as u32;
                 nodes[i].priority = nodes[i]
                     .priority
                     .checked_add(longest)
@@ -214,6 +244,10 @@ impl<A: Allocator + Copy> DagBuilder<A> {
         }
         ready.truncate(roots);
         let mut scheduler = KahnLptScheduler {
+            all,
+            priority,
+            paths,
+            extra: Vec::new_in(alloc),
             nodes,
             offsets,
             targets,
@@ -234,9 +268,13 @@ impl<A: Allocator + Copy> DagBuilder<A> {
     }
 }
 
-/// The binary heap stores only IDs. The node array owns immutable priorities.
-/// All storage is allocated at construction, including capacity for the widest frontier.
+/// The ready heap stores IDs. Monotone priority increases only need a sift up.
+/// The initial outgoing CSR stays in place as new edges are appended.
 pub struct KahnLptScheduler<A: Allocator + Copy> {
+    all: bool,
+    priority: PriorityMode,
+    paths: Vec<CriticalPath, A>,
+    extra: Vec<(NodeId, usize), A>,
     nodes: Vec<Node, A>,
     offsets: Vec<usize, A>,
     targets: Vec<NodeId, A>,
@@ -250,6 +288,112 @@ pub struct KahnLptScheduler<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> KahnLptScheduler<A> {
+    /// Append a sink. Repeated prerequisites count once, completed ones are satisfied.
+    /// All dependencies must already exist, so admission cannot introduce a cycle.
+    /// Validation and path arithmetic finish before any graph or heap change.
+    pub fn add_node_with_deps(
+        &mut self,
+        weight_ns: u64,
+        deps: &[NodeId],
+        reachable: bool,
+    ) -> Result<NodeId, SchedulerError> {
+        if self.nodes.len() >= u32::MAX as usize {
+            return Err(SchedulerError::NodeLimit);
+        }
+        for &dep in deps {
+            if dep.0 as usize >= self.nodes.len() {
+                return Err(SchedulerError::UnknownNode(dep));
+            }
+        }
+        let id = NodeId(self.nodes.len() as u32);
+        if self.priority == PriorityMode::CriticalPathLpt {
+            if weight_ns != 0 {
+                self.raise_priorities(deps, weight_ns)?;
+            }
+            self.paths.push(CriticalPath { weight_ns, staged: 0, rank: id.0 });
+        }
+        let mut node = Node::new(weight_ns);
+        for &dep in deps {
+            let parent = &mut self.nodes[dep.0 as usize];
+            // This sink is the most recent target on every list it has joined.
+            if parent.state == State::Complete
+                || (parent.head != 0 && self.extra[parent.head - 1].0 == id)
+            {
+                continue;
+            }
+            self.extra.push((id, parent.head));
+            parent.head = self.extra.len();
+            node.remaining += 1;
+            if !self.starts.is_empty() {
+                self.prerequisites.push(dep);
+            }
+        }
+        if !self.starts.is_empty() {
+            self.starts.push(self.prerequisites.len());
+        }
+        self.offsets.push(self.targets.len());
+        node.reachable = self.all || reachable;
+        if node.reachable {
+            self.reachable_remaining += 1;
+        }
+        self.nodes.push(node);
+        if self.nodes[id.0 as usize].remaining == 0 {
+            self.wake(id);
+        } else if !self.all && reachable {
+            self.work.push(id);
+            self.promote_ancestors();
+        }
+        Ok(id)
+    }
+
+    // Process changed nodes in reverse topological order. All contributing children
+    // precede their parent, so even a diamond queues each increased node just once.
+    // Zero is a free scratch sentinel because every staged priority strictly grows.
+    fn raise_priorities(&mut self, deps: &[NodeId], weight_ns: u64) -> Result<(), SchedulerError> {
+        let mut queue = Heap4::new_in(*self.nodes.allocator());
+        let mut parents = deps;
+        let mut tail = weight_ns;
+        loop {
+            for &id in parents {
+                let node = &self.nodes[id.0 as usize];
+                if node.state == State::Complete {
+                    continue;
+                }
+                let path = &mut self.paths[id.0 as usize];
+                let Some(candidate) = path.weight_ns.checked_add(tail) else {
+                    while let Some(touched) = self.work.pop() {
+                        self.paths[touched.0 as usize].staged = 0;
+                    }
+                    return Err(SchedulerError::CriticalPathOverflow(id));
+                };
+                if candidate > node.priority && candidate > path.staged {
+                    if path.staged == 0 {
+                        queue.push(Reverse((path.rank, id)));
+                        self.work.push(id);
+                    }
+                    path.staged = candidate;
+                }
+            }
+            let Some(Reverse((_, id))) = queue.pop() else { break };
+            let i = id.0 as usize;
+            tail = self.paths[i].staged;
+            parents = if self.nodes[i].remaining == 0 {
+                &[]
+            } else {
+                &self.prerequisites[self.starts[i]..self.starts[i + 1]]
+            };
+        }
+        while let Some(id) = self.work.pop() {
+            let node = &mut self.nodes[id.0 as usize];
+            node.priority = core::mem::take(&mut self.paths[id.0 as usize].staged);
+            if node.state == State::Pending && node.remaining == 0 {
+                let index = node.heap_index as usize;
+                self.sift_up(index);
+            }
+        }
+        Ok(())
+    }
+
     /// Membership persists after completion. Unknown IDs are outside the closure.
     pub fn is_reachable(&self, node: NodeId) -> bool {
         match self.nodes.get(node.0 as usize) {
@@ -286,6 +430,11 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         }
         let before = self.reachable_remaining;
         self.promote(root);
+        self.promote_ancestors();
+        Ok(self.reachable_remaining - before)
+    }
+
+    fn promote_ancestors(&mut self) {
         while let Some(id) = self.work.pop() {
             let i = id.0 as usize;
             for edge in self.starts[i]..self.starts[i + 1] {
@@ -293,7 +442,6 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
                 self.promote(from);
             }
         }
-        Ok(self.reachable_remaining - before)
     }
 
     fn higher(&self, a: usize, b: usize) -> bool {
@@ -372,15 +520,24 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         self.in_flight -= 1;
         self.completed += 1;
         let before = self.ready.len();
+        let mut head = self.nodes[i].head;
+        while head != 0 {
+            let (to, next) = self.extra[head - 1];
+            self.release_edge(to);
+            head = next;
+        }
         for edge in self.offsets[i]..self.offsets[i + 1] {
-            let to = self.targets[edge];
-            let child = &mut self.nodes[to.0 as usize];
-            child.remaining -= 1;
-            if child.remaining == 0 {
-                self.wake(to);
-            }
+            self.release_edge(self.targets[edge]);
         }
         Ok(WakeReport { newly_ready: self.ready.len() - before })
+    }
+
+    fn release_edge(&mut self, to: NodeId) {
+        let child = &mut self.nodes[to.0 as usize];
+        child.remaining -= 1;
+        if child.remaining == 0 {
+            self.wake(to);
+        }
     }
 
     pub fn is_finished(&self) -> bool {

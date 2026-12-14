@@ -1,7 +1,7 @@
 //! Each shard is one inline extent. Offsets are relative to the start of the
 //! inner header. The manifest keeps its partition fixed across incremental edits.
 
-use std::alloc::Allocator;
+use core::alloc::Allocator;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_typeck::ItemKey;
@@ -43,6 +43,8 @@ pub enum ShardError {
     Checksum,
     DuplicateItem(ItemKey),
     MissingItem(ItemKey),
+    MissingUpsert(ItemKey),
+    InvalidDelta,
     DuplicateShard(ContentId),
     MissingShard(ContentId),
     TooManyMounts,
@@ -339,22 +341,22 @@ impl<'a, A: Allocator + Copy> ShardSetBuilder<'a, A> {
     pub fn finish(self) -> Result<ShardSet<A>, ShardError> {
         let alloc = *self.items.allocator();
         let count = shard_count_for_items(self.items.len());
-        let mut manifest = ShardManifest::empty_in(count, self.items.len(), alloc)?;
         let mut groups = Vec::with_capacity_in(count as usize, alloc);
         for _ in 0..count {
             groups.push(Vec::new_in(alloc));
         }
         for item in self.items {
-            manifest.insert(item.key, item.content_hash)?;
             let index = shard_index_for_key(item.key, count);
             groups[index.0 as usize].push(item);
         }
         let mut shards = Vec::with_capacity_in(count as usize, alloc);
+        let mut indices = Vec::with_capacity_in(count as usize, alloc);
         for mut group in groups {
             group.sort_unstable_by_key(|item| item.key);
+            indices.push(ShardIndex::from_items_in(count, &group, alloc)?);
             shards.push(encode_shard(shards.len() as u32, count, &group, None, alloc)?);
         }
-        Ok(ShardSet { shards, manifest })
+        Ok(ShardSet { shards, manifest: ShardManifest { shard_count: count, indices } })
     }
 }
 
@@ -364,13 +366,145 @@ pub struct ShardSet<A: Allocator + Copy> {
     manifest: ShardManifest<A>,
 }
 
+#[derive(Clone, Copy)]
+enum ShardEdit<'a> {
+    Add(ShardItem<'a>),
+    Change(ShardItem<'a>),
+    Remove,
+}
+
 impl<A: Allocator + Copy> ShardSet<A> {
+    /// Reopen one complete partition, in any order. Validation checks both
+    /// digests once. The original frames and stored item hashes are retained.
+    pub fn from_existing_shards_in(shards: &[&[u8]], alloc: A) -> Result<Self, ShardError> {
+        let count = u32::try_from(shards.len()).map_err(|_| ShardError::Overflow)?;
+        if !count.is_power_of_two() {
+            return Err(ShardError::InvalidPartition { index: 0, count });
+        }
+        let mut views = Vec::with_capacity_in(shards.len(), alloc);
+        for &bytes in shards {
+            views.push(ItemShardView::from_bytes(bytes)?);
+        }
+        views.sort_unstable_by_key(|view| view.header.shard_index);
+        let mut shards = Vec::with_capacity_in(views.len(), alloc);
+        let mut indices = Vec::with_capacity_in(views.len(), alloc);
+        for view in views {
+            let header = view.header;
+            // Validated rows hash to their shard, so unique slots also
+            // exclude duplicate keys across the entire partition.
+            if header.shard_count != count || header.shard_index as usize != shards.len() {
+                return Err(ShardError::InvalidPartition { index: header.shard_index, count });
+            }
+            let mut index = ShardIndex::empty_in(count, header.item_count as usize, alloc)?;
+            for i in 0..header.item_count {
+                let item = view.item(i).expect("validated shard row");
+                index.insert(item.key, item.content_hash)?;
+            }
+            indices.push(index);
+            shards.push(ItemShardBuf { header, bytes: view.as_bytes().to_vec_in(alloc) });
+        }
+        Ok(Self { shards, manifest: ShardManifest { shard_count: count, indices } })
+    }
+
     pub fn shards(&self) -> &[ItemShardBuf<A>] {
         &self.shards
     }
 
+    pub fn shard_bytes(&self, id: ShardId) -> Option<&[u8]> {
+        self.shards.get(id.0 as usize).map(ItemShardBuf::as_bytes)
+    }
+
     pub fn manifest(&self) -> &ShardManifest<A> {
         &self.manifest
+    }
+
+    /// Supply exactly one payload and digest per added or changed key, in
+    /// any order. Stage all replacements so an error leaves the set intact.
+    pub fn apply_delta(
+        &mut self,
+        plan: &ShardDeltaPlan<A>,
+        upserts: &[ShardItem<'_>],
+    ) -> Result<(), ShardError> {
+        let alloc = *self.shards.allocator();
+        let count = self.manifest.shard_count;
+        let mut supplied = upserts.to_vec_in(alloc);
+        supplied.sort_unstable_by_key(|item| item.key);
+        if let Some(pair) = supplied.windows(2).find(|pair| pair[0].key == pair[1].key) {
+            return Err(ShardError::DuplicateItem(pair[0].key));
+        }
+
+        let mut edits = Vec::new_in(alloc);
+        for keys in [&plan.added_items, &plan.changed_items, &plan.removed_items] {
+            if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(ShardError::InvalidDelta);
+            }
+        }
+        let upsert = |key| {
+            supplied
+                .binary_search_by_key(&key, |item| item.key)
+                .map(|slot| supplied[slot])
+                .map_err(|_| ShardError::MissingUpsert(key))
+        };
+        for &key in &plan.added_items {
+            edits.push((shard_index_for_key(key, count), key, ShardEdit::Add(upsert(key)?)));
+        }
+        for &key in &plan.changed_items {
+            edits.push((shard_index_for_key(key, count), key, ShardEdit::Change(upsert(key)?)));
+        }
+        if edits.len() != supplied.len() {
+            return Err(ShardError::InvalidDelta);
+        }
+        for &key in &plan.removed_items {
+            edits.push((shard_index_for_key(key, count), key, ShardEdit::Remove));
+        }
+        edits.sort_unstable_by_key(|&(id, key, _)| (id, key));
+        if edits.windows(2).any(|pair| pair[0].1 == pair[1].1) {
+            return Err(ShardError::InvalidDelta);
+        }
+
+        let mut staged = Vec::with_capacity_in(plan.dirty_shards.len(), alloc);
+        for group in edits.chunk_by(|a, b| a.0 == b.0) {
+            let id = group[0].0;
+            if plan.dirty_shards.get(staged.len()) != Some(&id) {
+                return Err(ShardError::InvalidDelta);
+            }
+            let view = self.shards[id.0 as usize].view();
+            let mut items = Vec::with_capacity_in(view.header.item_count as usize, alloc);
+            let mut old = (0..view.header.item_count)
+                .map(|i| view.item(i).expect("validated shard row"))
+                .peekable();
+            for &(_, key, edit) in group {
+                while let Some(item) = old.next_if(|item| item.key < key) {
+                    items.push(item);
+                }
+                match (edit, old.next_if(|item| item.key == key)) {
+                    (ShardEdit::Add(item), None) => items.push(item),
+                    (ShardEdit::Change(item), Some(prev)) => {
+                        if prev.content_hash == item.content_hash {
+                            return Err(ShardError::InvalidDelta);
+                        }
+                        items.push(item);
+                    }
+                    (ShardEdit::Remove, Some(_)) => {}
+                    (ShardEdit::Add(_), Some(_))
+                    | (ShardEdit::Change(_) | ShardEdit::Remove, None) => {
+                        return Err(ShardError::InvalidDelta);
+                    }
+                }
+            }
+            items.extend(old);
+            let index = ShardIndex::from_items_in(count, &items, alloc)?;
+            let shard = encode_shard(id.0, count, &items, None, alloc)?;
+            staged.push((id, index, shard));
+        }
+        if staged.len() != plan.dirty_shards.len() {
+            return Err(ShardError::InvalidDelta);
+        }
+        for (id, index, shard) in staged {
+            self.manifest.indices[id.0 as usize] = index;
+            self.shards[id.0 as usize] = shard;
+        }
+        Ok(())
     }
 
     /// Update both pieces only after successful encoding. No other shard is read.
@@ -382,26 +516,34 @@ impl<A: Allocator + Copy> ShardSet<A> {
     ) -> Result<ShardId, ShardError> {
         let count = self.manifest.shard_count;
         let id = shard_index_for_key(key, count);
-        let slot = self.manifest.slot(key);
-        if self.manifest.entries[slot].is_none() {
+        let index = &mut self.manifest.indices[id.0 as usize];
+        let slot = index.slot(key);
+        if index.entries[slot].is_none() {
             return Err(ShardError::MissingItem(key));
         }
         let alloc = *self.shards.allocator();
         let shard = &mut self.shards[id.0 as usize];
         *shard = shard.view().rewrite_item_in(key, content_hash, payload, alloc)?;
-        self.manifest.entries[slot] = Some((key, content_hash));
+        index.entries[slot] = Some((key, content_hash));
         Ok(id)
     }
 }
 
-/// Separate from payload storage so planning an edit never scans a shard.
+/// Each dirty shard can replace its own index without probing or resizing
+/// any of the clean shards' tables.
 #[derive(Debug)]
 pub struct ShardManifest<A: Allocator + Copy> {
     shard_count: u32,
+    indices: Vec<ShardIndex<A>, A>,
+}
+
+#[derive(Debug)]
+struct ShardIndex<A: Allocator + Copy> {
+    partition_bits: u32,
     entries: Vec<Option<(ItemKey, u128)>, A>,
 }
 
-impl<A: Allocator + Copy> ShardManifest<A> {
+impl<A: Allocator + Copy> ShardIndex<A> {
     fn empty_in(count: u32, len: usize, alloc: A) -> Result<Self, ShardError> {
         let size = len
             .checked_mul(2)
@@ -409,17 +551,21 @@ impl<A: Allocator + Copy> ShardManifest<A> {
             .ok_or(ShardError::Overflow)?;
         let mut entries = Vec::with_capacity_in(size, alloc);
         entries.resize(size, None);
-        Ok(Self { shard_count: count, entries })
+        Ok(Self { partition_bits: count.trailing_zeros(), entries })
     }
 
-    pub fn shard_count(&self) -> u32 {
-        self.shard_count
+    fn from_items_in(count: u32, items: &[ShardItem<'_>], alloc: A) -> Result<Self, ShardError> {
+        let mut index = Self::empty_in(count, items.len(), alloc)?;
+        for item in items {
+            index.insert(item.key, item.content_hash)?;
+        }
+        Ok(index)
     }
 
     // At most half full by construction. No tombstones or deletion.
     fn slot(&self, key: ItemKey) -> usize {
         let mask = self.entries.len() - 1;
-        let mut slot = key_hash(key) as usize & mask;
+        let mut slot = (key_hash(key) >> self.partition_bits) as usize & mask;
         while let Some((stored, _)) = self.entries[slot] {
             if stored == key {
                 break;
@@ -437,12 +583,23 @@ impl<A: Allocator + Copy> ShardManifest<A> {
         self.entries[slot] = Some((key, hash));
         Ok(())
     }
+}
+
+impl<A: Allocator + Copy> ShardManifest<A> {
+    pub fn shard_count(&self) -> u32 {
+        self.shard_count
+    }
+
+    fn hash(&self, key: ItemKey) -> Option<u128> {
+        let index = &self.indices[shard_index_for_key(key, self.shard_count).0 as usize];
+        index.entries[index.slot(key)].map(|(_, hash)| hash)
+    }
 
     pub fn single_edit(&self, key: ItemKey, hash: u128) -> Result<ShardDeltaPlan<A>, ShardError> {
-        let Some((_, old)) = self.entries[self.slot(key)] else {
+        let Some(old) = self.hash(key) else {
             return Err(ShardError::MissingItem(key));
         };
-        let mut plan = ShardDelta::new_in(*self.entries.allocator());
+        let mut plan = ShardDelta::new_in(*self.indices.allocator());
         if old != hash {
             plan.changed_items.push(key);
             plan.dirty_shards.push(shard_index_for_key(key, self.shard_count));
@@ -453,21 +610,21 @@ impl<A: Allocator + Copy> ShardManifest<A> {
     /// Compare the complete new key set using the existing partition, even when
     /// the number of items crosses a cold-build sizing threshold.
     pub fn diff(&self, updated: &[(ItemKey, u128)]) -> Result<ShardDeltaPlan<A>, ShardError> {
-        let alloc = *self.entries.allocator();
-        let mut next = Self::empty_in(self.shard_count, updated.len(), alloc)?;
+        let alloc = *self.indices.allocator();
+        let mut next = ShardIndex::empty_in(1, updated.len(), alloc)?;
         let mut plan = ShardDelta::new_in(alloc);
         let mut dirty = Vec::new_in(alloc);
         dirty.resize(self.shard_count as usize, false);
         for &(key, hash) in updated {
             next.insert(key, hash)?;
-            match self.entries[self.slot(key)] {
-                Some((_, old)) if old == hash => continue,
+            match self.hash(key) {
+                Some(old) if old == hash => continue,
                 Some(_) => plan.changed_items.push(key),
                 None => plan.added_items.push(key),
             }
             dirty[shard_index_for_key(key, self.shard_count).0 as usize] = true;
         }
-        for entry in &self.entries {
+        for entry in self.indices.iter().flat_map(|index| index.entries.iter()) {
             let Some((key, _)) = *entry else { continue };
             if next.entries[next.slot(key)].is_none() {
                 plan.removed_items.push(key);

@@ -153,7 +153,7 @@ pub(crate) const SLOT: usize = 64;
 pub(crate) const SLOT_AT: [u64; 2] = [0, 4096];
 
 /// The head file's length.
-pub(crate) const HEAD_LEN: usize = 4096 + SLOT;
+pub const HEAD_LEN: usize = 4096 + SLOT;
 
 /// The longest offset a place holds: 2^40 units of [`ALIGN`] (16 TiB a segment).
 pub(crate) const OFFSET_MOST: u64 = (1 << 40) * ALIGN;
@@ -2441,6 +2441,79 @@ mod par_tests {
             generation: 1, boot: 2, touched: 0,
         };
         Row::new(fields, 1, SEGMENT_MOST).unwrap().segment()
+    }
+
+    #[test]
+    fn inspection_replays_deltas_and_recovers_the_previous_generation() {
+        use crate::plain::{ManifestReader, inspect_head};
+
+        struct Log(Vec<u8>);
+        impl ManifestReader for Log {
+            fn read(&mut self, log: u64, at: u64, len: usize) -> Option<&[u8]> {
+                assert_eq!(log, 17);
+                let tail = self.0.get(at as usize..).unwrap_or_default();
+                Some(&tail[..tail.len().min(len)])
+            }
+        }
+
+        let mut base = Manifest { generation: 1, ..Manifest::default() };
+        base.push_segment(delta_segment(1));
+        // A compressed checkpoint, then a full chain of small raw row blocks.
+        base.retired.extend((100..356).map(|id| Retired { id, log: true, since_ns: 1, lost: None }));
+        let mut log = Log(base.encode(SEGMENT_MOST).unwrap());
+        assert!(log.0.starts_with(&COMPRESSED_MANIFEST_MAGIC));
+        let checkpoint = delta_slot(1, 0, &log.0);
+        let mut prev = checkpoint;
+        let mut chain = Chain { checkpoint, chain_len: 0 };
+        let mut head = [0; HEAD_LEN];
+        head[SLOT_AT[1] as usize..].copy_from_slice(&checkpoint.encode());
+        let first = inspect_head(&head, &mut log).unwrap();
+        assert!(!first.recovered);
+        assert_eq!(first.committed.unwrap().generation, 1);
+        let last = u8::try_from(DELTA_CHAIN_MAX + 1).unwrap();
+        for seed in 2..=last {
+            let mut next = base.clone();
+            next.generation += 1;
+            next.push_segment(delta_segment(seed));
+            if seed == 3 {
+                next.retain_segments(|s| s.id != delta_segment(1).id);
+                next.retired.push(Retired { id: delta_segment(1).id, log: false, since_ns: 1, lost: None });
+            }
+            let delta = ManifestDelta::between(&base, &next, prev, chain);
+            let bytes = delta.encode(SEGMENT_MOST).unwrap();
+            prev = delta_slot(next.generation, prev.log_end(), &bytes);
+            chain = delta.chain;
+            log.0.resize(prev.manifest_at as usize, 0);
+            log.0.extend_from_slice(&bytes);
+            let at = SLOT_AT[(prev.generation % 2) as usize] as usize;
+            head[at..at + SLOT].copy_from_slice(&prev.encode());
+            base = next;
+            let whole = inspect_head(&head, &mut log).unwrap();
+            assert!(!whole.recovered);
+            let summary = whole.committed.unwrap();
+            assert_eq!((summary.generation, summary.log), (base.generation, 17));
+            assert!(summary.active_segments().eq(base.segments.iter().map(|s| s.id)));
+            assert!(summary.retired_segments().eq(base.retired.iter().filter(|r| !r.log).map(|r| r.id)));
+        }
+
+        let mut torn = head;
+        let tip = SLOT_AT[(prev.generation % 2) as usize] as usize;
+        torn[tip + SLOT - 1] ^= 1;
+        let older = inspect_head(&torn, &mut log).unwrap();
+        assert!(older.recovered);
+        assert_eq!(older.committed.unwrap().generation, prev.generation - 1);
+        let end = log.0.pop().unwrap();
+        let older = inspect_head(&head, &mut log).unwrap();
+        assert!(older.recovered);
+        assert_eq!(older.committed.unwrap().generation, prev.generation - 1);
+        log.0.push(end);
+        log.0[prev.manifest_at as usize] ^= 1;
+        let older = inspect_head(&head, &mut log).unwrap();
+        assert!(older.recovered);
+        assert_eq!(older.committed.unwrap().generation, prev.generation - 1);
+        log.0[prev.manifest_at as usize] ^= 1;
+        log.0[0] ^= 1;
+        assert!(inspect_head(&head, &mut log).is_none(), "both tips depend on the damaged checkpoint");
     }
 
     #[test]

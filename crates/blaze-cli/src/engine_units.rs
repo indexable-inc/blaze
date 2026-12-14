@@ -68,7 +68,7 @@ use bstd::mem::Frame;
 
 use crate::fetch::FetchEnv;
 use crate::graph_payload::PayloadError;
-use crate::names::Names;
+use crate::names::{Names, NamesError};
 use crate::units::Laid;
 use crate::work::{Did, Made};
 use crate::{CliError, engine_check::EngineCheckError};
@@ -342,9 +342,7 @@ pub(crate) enum UnitsCause {
     /// A fetch this build could not make (built without `fetch`): its read list (cargo's
     /// archive cache) is no stamp of the sweep's, so it is asked again each command.
     Unfetched { name: Name },
-    /// The stored graph's world is not made again from its bytes (a shelf or source the world
-    /// reads moved under the same key), or the record was sealed with no crate list: the finding
-    /// of a world not made, which a units record does not keep, is made again.
+    /// An older graph record was sealed without a crate list. Rediscover the world.
     World,
     /// The stored record of a row that stands could not be read back (rule 3).
     Refused(BackRefused),
@@ -440,8 +438,8 @@ pub(crate) struct Published<'f> {
 /// What the stage found: every record, sorted by name, and the names world.
 pub(crate) struct Discovered<'f> {
     pub(crate) published: Vec<Published<'f>, &'f Frame>,
-    /// Made from the graph's record: `None` with no lock, or when it could not be made (the
-    /// graph's record then holds the finding).
+    /// Absent without a graph, on the ready path, or when the graph task failed.
+    /// A failed world publishes the graph's failure and diagnostic instead of a record.
     pub(crate) names: Option<Names<'f>>,
     /// What the stage did, and why.
     pub(crate) units: Units,
@@ -734,9 +732,7 @@ fn read_back<'f>(
     if view.out != standing.graph_out {
         return refused(BackRefused::Out { key });
     }
-    // A record sealed with no list holds the finding of a world that could not be made, which a
-    // units record keeps nowhere but its record: discovered in full, so the finding is made
-    // again (rare: the names did not resolve).
+    // Rediscover older records that encoded a failed world as an empty list.
     if sections.list.is_empty() {
         return Ok(Err(UnitsCause::World));
     }
@@ -1199,8 +1195,8 @@ pub(crate) fn discover<'f>(
             }
         };
         let made = match made {
-            Ok(mut record) => {
-                // The names world (work.rs's `UnitGraph` arm): every crate of the build.
+            Ok(record) => {
+                // The names world: every crate of the build.
                 // Reuses the already-mapped source packs and git package dirs from discovery.
                 let world = {
                     let span_cx = cx.span("names: make the world");
@@ -1215,30 +1211,11 @@ pub(crate) fn discover<'f>(
                         env,
                     )
                 };
-                // The record sealed with the crate list as work.rs's arm seals it: its readers
-                // (a `Script` job, a macro module's lookup) open its sections
-                // (graph_payload.rs); unsealed, they were refused "no trailer mark". Version 6
-                // (crate_list.rs), written with the world (names.rs `world`): the planners' facts
-                // too, so a later request plans from the list alone.
-                match world {
-                    Ok(made) => {
-                        record.out = crate::work::seal_graph(&mut record, sealed(made.list_bytes(), frame));
-                        crate::names::tell_public(store, &made);
-                        names = Some(made);
-                        Ok(record)
-                    }
-                    Err(error @ (crate::names::NamesError::List(_) | crate::names::NamesError::ListFact { .. } | crate::names::NamesError::ListDiffers(_))) => {
-                        let words = bstd::mem::format_in!(frame, "the crate list of the world could not be written: {error}");
-                        let failure = TaskFailure { name, why: blaze_drive::Why::Refused { what: "the crate list", rule: "crate_list.rs" } };
-                        Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) })
-                    }
-                    Err(error) => {
-                        let words = bstd::mem::format_in!(frame, "names not resolved: {error}");
-                        record.find(crate::fetch::SOURCE_REFUSED, (0, 0), &[words.as_str()]);
-                        record.out = crate::work::seal_graph(&mut record, &[]);
-                        Ok(record)
-                    }
-                }
+                seal_world(record, world, &mut owed, frame).map(|(record, made)| {
+                    crate::names::tell_public(store, &made);
+                    names = Some(made);
+                    record
+                })
             }
             Err(failure) => Err(failure),
         };
@@ -1253,6 +1230,39 @@ pub(crate) fn discover<'f>(
     owed.sort_unstable();
     owed.dedup();
     Ok(Discovered { published: records, names, units: counts, cause, plan, owed })
+}
+
+/// Only a complete world can supply the list hashed into the graph's out (rule 21).
+fn seal_world<'f>(
+    mut record: Made<'f>,
+    world: Result<Names<'f>, NamesError>,
+    owed: &mut Vec<Name, &'f Frame>,
+    frame: &'f Frame,
+) -> Result<(Made<'f>, Names<'f>), Failure<'f>> {
+    let name = record.name;
+    let made = match world {
+        Ok(made) => made,
+        Err(error) => {
+            match &error {
+                NamesError::List(_) | NamesError::ListFact { .. } | NamesError::ListDiffers(_) => {
+                    let words = bstd::mem::format_in!(frame, "the crate list of the world could not be written: {error}");
+                    let failure = TaskFailure { name, why: blaze_drive::Why::Refused { what: "the crate list", rule: "crate_list.rs" } };
+                    return Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) });
+                }
+                // World also carries script and dependency file I/O errors as text. Without
+                // a typed distinction, no such failure can certify the next command.
+                NamesError::NoHome | NamesError::Frame | NamesError::Shelf(_) | NamesError::Toolchain(_)
+                | NamesError::Sources(_) | NamesError::SourcesDir(_) | NamesError::World(_) => owed.push(name),
+                NamesError::Graph(_) | NamesError::NoLock | NamesError::NoMembers
+                | NamesError::SharedDirectory { .. } | NamesError::PathNotMember { .. } => {}
+            }
+            let words = bstd::mem::format_in!(frame, "names not resolved: {error}");
+            let failure = TaskFailure { name, why: blaze_drive::Why::Refused { what: "the names world", rule: "names.rs" } };
+            return Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) });
+        }
+    };
+    record.out = crate::work::seal_graph(&mut record, sealed(made.list_bytes(), frame));
+    Ok((record, made))
 }
 
 /// The graph's record the stored answer names (`records`, pages.rs), opened whole, and its two
@@ -1300,7 +1310,7 @@ impl Editions<'_> {
 /// The member crates' editions ([`Editions`]) from the stored answer's graph record
 /// (`records`): each member row of its crate list (its root, `/0/<folder>/<file>`, and its
 /// package's name and version) joined with the graph's units of that package, whose edition it
-/// takes. A list with no rows (the world was not made) gives none. `Err` names why the record
+/// takes. A list with no rows gives none. `Err` names why the record
 /// was not read (rule 3).
 pub(crate) fn stored_editions<'f>(cx: &Cx, store: &mut dyn crate::store::Store<'_>, records: &SMap<'_, Name, Key>, frame: &'f Frame) -> Result<Result<Editions<'f>, BackRefused>, CliError> {
     let (key, _, sections) = match stored_graph(cx, store, records)? {
@@ -1381,12 +1391,11 @@ pub(crate) fn crate_cell_id(key: &blaze_id::CrateItemKey) -> blaze_engine::CellI
 /// The cells the `UnitGraph` task defines beyond its whole record's: [`CRATE_CELLS`] (digest:
 /// the record's `out`) and each crate's ([`crate_cell`]), appended to `into` (the caller sorts
 /// its defines once, `Defines::sorted`'s rule). `payload` is the graph record's payload
-/// (graph_payload.rs `sections`); a graph with no crate list (no world: its finding says why)
-/// defines neither the mark nor a crate cell, so every settled read stays on the whole cell.
+/// (graph_payload.rs `sections`). Even a zero-row crate list has a header.
 pub(crate) fn crate_cells<'a>(payload: &[u8], out: ContentId, into: &mut blaze_engine::SVec<'a, (blaze_drive::cells::Cell, ContentId)>) -> Result<(), PayloadError> {
     use blaze_world::crate_list::CrateGraph;
     let Some(list) = crate::graph_payload::sections(payload)?.crates()? else {
-        return Ok(());
+        return Err(PayloadError::Form("missing crate list"));
     };
     into.push((CRATE_CELLS, out));
     for at in 0..CrateGraph::len(&list) {
@@ -1419,4 +1428,39 @@ pub(crate) fn crate_cells<'a>(payload: &[u8], out: ContentId, into: &mut blaze_e
     into[start..].sort_unstable();
     into.dedup();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_world_refuses_the_graph_and_keeps_the_workspace_diagnostic() {
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
+        let mut owed = Vec::new_in(&frame);
+        let name = Name::unit_graph();
+        let error = seal_world(Made::new_in(name, &frame), Err(NamesError::NoMembers), &mut owed, &frame)
+            .err().expect("no record without a world");
+        assert_eq!(error.failure, TaskFailure { name, why: blaze_drive::Why::Refused { what: "the names world", rule: "names.rs" } });
+        assert!(error.words.expect("diagnostic").contains("no member's directory"));
+        assert!(owed.is_empty());
+    }
+
+    #[test]
+    fn missing_home_leaves_the_graph_owed() {
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
+        let mut owed = Vec::new_in(&frame);
+        let name = Name::unit_graph();
+        assert!(seal_world(Made::new_in(name, &frame), Err(NamesError::NoHome), &mut owed, &frame).is_err());
+        assert_eq!(owed.as_slice(), &[name]);
+    }
+
+    #[test]
+    fn graph_cells_refuse_a_payload_without_a_crate_list() {
+        let heap = blaze_own::testing::heap();
+        let payload = crate::graph_payload::join(b"graph", &[], heap.alloc());
+        let mut cells = blaze_engine::SVec::new_in(heap.shared());
+        assert_eq!(crate_cells(&payload, ContentId([0; 32]), &mut cells), Err(PayloadError::Form("missing crate list")));
+        assert!(cells.is_empty());
+    }
 }

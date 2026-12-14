@@ -25,6 +25,8 @@ blaze-engine.workspace = true
 # The answer's stored form read in place (engine_answer_rows.rs), beside the page form until
 # the switch (runtime.md D5).
 blaze-answer.workspace = true
+# Compiled-world scheduling and incremental item shards.
+blaze-build.workspace = true
 # The store under the command (D114 (b), store/plain_place.rs): blaze-cas's plain store, its
 # vocabulary (blaze-keyed's `Namespace`, `Tag`, `StoreError`), and the arena's index by key.
 blaze-cas.workspace = true

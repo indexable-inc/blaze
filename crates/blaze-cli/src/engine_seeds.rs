@@ -1,12 +1,10 @@
 //! THE REQUEST'S FROZEN HEADS (plan rows A1's wiring and A3; runtime.md points 3, 4, 5): every
 //! body of `blaze engine-check` is checked from frozen heads, in one round, lowering no head.
 //!
-//! ONE TABLE A REQUEST ([`RequestTable`]), made on the coordinator after the Heads stage's
-//! records are committed, before the Bodies phase, and read by the workers while it runs. It
-//! reads NO head record when made: only each head task's record key (the stored answer's) and
-//! the root's list. Every head is read by the worker whose body asks it, on its first ask,
-//! in place through the store's `Sync` snapshot (blaze-cas plain/snapshot.rs), checked once and
-//! kept as "what was read" in a request-wide map that only inserts:
+//! Before Bodies, the coordinator gives [`RequestTable`] the live world, closed
+//! dependency mounts and the snapshot for standing tasks. Workers read a member
+//! head on first demand, preferring live bytes. Each validated standing shard
+//! contributes only offsets into the snapshot to the shared index.
 //! - a MEMBER's head: the cell of its outline entry's head task (engine_heads.rs `head_cell`, by
 //!   the item's name), found in that task's record (a payload run is "want bytes, the cell, a
 //!   u32 LE length, then the frozen bytes"; the runs are followed by the task's run facts,
@@ -42,9 +40,8 @@
 //! names answer from that crate's names record), so two workers that freeze one cell at once
 //! make equal bytes: the first is kept, the second counted (`twice`), other bytes refused.
 //!
-//! AT THE MERGE ([`RequestTable::merge`]): each dependency head frozen now is put under its key,
-//! sorted by key (rule 25), and the root lists them with those it listed before, so the next
-//! request, another checkout or a run after a reboot freezes none of them again.
+//! At merge the command verifies the workers' reads before sealing newly frozen
+//! dependency heads into the request's global mounts. The answer commit writes them.
 //!
 //! A body's read of a head is unchanged by where its bytes came from (engine_bodies.rs `widen`):
 //! a member's head is its head task's cell, a dependency's its crate's names record whole.
@@ -59,7 +56,7 @@ use blaze_core::Driver;
 use blaze_drive::cells::Cell;
 use blaze_drive::record::Stored;
 use blaze_drive::{Key, Kind, Name, Tool};
-use blaze_engine::{CellId, Planned, Stage, Tools, View};
+use blaze_engine::{CellId, Planned, Tools, View};
 use blaze_ids::ContentId;
 use blaze_ladder::front2::heads::Want;
 use blaze_ladder::front2::item_shown::ItemShown;
@@ -77,7 +74,9 @@ use crate::CliError;
 use crate::engine_head_notes::Failed;
 use crate::engine_heads::{HeadAt, Owners, Subjects};
 use crate::engine_names::NamesStage;
-use crate::store::{CommandStore, Sharing, Store as _};
+use crate::store::{CommandStore, Sharing};
+use crate::engine_check::global::Globals;
+use blaze_build::compiled_world::{ItemShardView, item_key_from_content_id};
 
 /// Why engine_seeds.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
@@ -207,10 +206,8 @@ pub(crate) fn crates_in(list: &CrateList<'static>, names: &NamesStage<'_>, alloc
     crates
 }
 
-/// Every crate of `list` by its key's prefix, sorted, its names record's key NOT asked
-/// (`names_at` is `None` for every crate): the ready driver's table ([`RequestTable::paged`])
-/// asks a crate's standing names row on the first head of it a body asks
-/// ([`CrateNames::Standing`]), never one row page per crate of the list (piece C).
+/// Every crate of `list` by its key's prefix, sorted. [`RequestTable::mount`]
+/// fills the closed crates' names keys once it knows which units are immutable.
 pub(crate) fn crates_unasked(list: &CrateList<'static>) -> std::vec::Vec<CrateAt, Global> {
     let mut crates = std::vec::Vec::with_capacity_in(CrateGraph::len(list), Global);
     each_crate_by(list, &|_: Name| None::<Key>, &mut |one| crates.push(one));
@@ -248,6 +245,7 @@ pub(crate) fn closed_crates_from_answer(
 /// `BZR1` envelopes. Any snapshot or format fault is captured in [`Self::fault`] (Rule 3) and
 /// never silently accepted as a cache hit.
 pub(crate) struct StandingFrozenHeads {
+    globals: Globals,
     snapshot: crate::store::SharedSnapshot,
     crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>,
     tool: Tool,
@@ -309,8 +307,9 @@ impl StandingFrozenHeads {
         snapshot: crate::store::SharedSnapshot,
         crates: blaze_own::Vec<CrateAt, SharedAlloc<'static>>,
         tool: Tool,
+        globals: Globals,
     ) -> Self {
-        Self { snapshot, crates, tool, fault: bstd::sync::PublishOnce::new() }
+        Self { snapshot, crates, tool, globals, fault: bstd::sync::PublishOnce::new() }
     }
 }
 
@@ -335,7 +334,11 @@ impl blaze_ladder::front2::program::lazy::FrozenHeadSource for StandingFrozenHea
         }
         let names_at = at.names_at?;
         let key = dependency_key(names_at, cell, self.tool);
-        let bytes = match self.snapshot.get(key) {
+        let record = match self.globals.get(names_at, key) {
+            Some(bytes) => Ok(Some(bytes)),
+            None => self.snapshot.get(key),
+        };
+        let bytes = match record {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return None,
             Err(why) => {
@@ -600,7 +603,7 @@ pub(crate) struct SeedCounts {
     pub(crate) frozen: u32,
     /// Freezes of a cell another worker had frozen already (equal bytes).
     pub(crate) twice: u32,
-    /// Keys of dependency heads the root listed when the request began.
+    /// Heads listed by mounted dependency shards and the standing per-key root.
     pub(crate) listed: u32,
     /// Distinct dependency head records looked up in the store (found or not): only those a
     /// body asked, never the root's whole list.
@@ -733,9 +736,15 @@ enum MemberRead {
     Bad(HeadReadFault),
 }
 
+/// Store offsets, never references into a sibling snapshot field. Each shard is
+/// validated once even when several workers first ask for different members.
+type ShardOffsets = blaze_own::Vec<(u128, usize, usize), SharedAlloc<'static>>;
+type ShardIndex = OnceLock<Result<ShardOffsets, &'static str>>;
+
 /// A dependency head's record looked up through the snapshot, once (rule 74).
 #[derive(Clone, Copy, Debug)]
 enum DependencyRead {
+    Mounted,
     /// Under its key, checked: raw uncompressed frozen bytes follow its names key in `snapshot`.
     Found,
     /// Under its key, checked: `BZR1`-compressed frozen bytes decompressed once into `decoded_deps`.
@@ -919,9 +928,8 @@ impl<'p> PagedHeads<'p> {
 /// roots). `Listed`: the crate list's [`CrateAt::names_at`], asked of every crate when the
 /// table is made (the phase path's: its names stage holds every crate's entry in memory).
 /// `ByNeed`: the crate's input by the names seam (engine_names.rs `NamesKeys`: entered this
-/// command, else its standing row on the stored answer), asked only for a crate a body asks a
-/// dependency head of or whose head was frozen now; never one row page per crate of the list
-/// (piece C). A crate asked twice reads its row's page once (blaze-engine headers.rs).
+/// command, else its standing row on the stored answer), resolved for closed
+/// crates when mounting their dependency shards.
 #[derive(Clone, Copy)]
 pub(crate) enum CrateNames<'p> {
     Listed,
@@ -931,7 +939,10 @@ pub(crate) enum CrateNames<'p> {
 /// The request's frozen heads (module docs). Read only while the Bodies phase runs, but for
 /// its maps, which only insert. `Sync`: the snapshot is, and so is every map.
 pub(crate) struct RequestTable<'p> {
-    /// The committed store as the Bodies phase began: every head record is read through it.
+    pub(crate) world: Option<crate::engine_check::world::World<'p>>,
+    globals: Option<Globals>,
+    shards: blaze_core::SharedMapBy<Key, ShardIndex, blaze_hash::DigestState, SharedAlloc<'static>>,
+    /// The committed store as the Bodies phase began, for standing records.
     snapshot: Snapshot<SharedAlloc<'static>>,
     /// Each head task's entry: built, or found on its first ask (rule 78).
     heads: HeadEntries<'p>,
@@ -1023,9 +1034,8 @@ impl<'p> RequestTable<'p> {
         self.heads.fault()
     }
 
-    /// The request's table (module docs), on the coordinator, after the Heads stage's records
-    /// are committed: the snapshot, each head task's record key (none of its bytes read), and
-    /// the keys the root lists (none of their records read).
+    /// The request's table on the coordinator. Each head task's key resolves to
+    /// a live payload or a standing record when a worker asks for its first cell.
     #[expect(clippy::too_many_arguments, reason = "the stage's edge: each argument one handle of it")]
     pub(crate) fn build<'m, D: Driver, S: Sharing>(
         cx: &Cx,
@@ -1087,6 +1097,9 @@ impl<'p> RequestTable<'p> {
         };
         let shared = heap.shared();
         Ok(RequestTable {
+            world: None,
+            globals: None,
+            shards: blaze_core::SharedMapBy::new_in("engine.workspace shard offsets", shared),
             snapshot: store.snapshot_in(shared)?,
             heads,
             crates,
@@ -1127,16 +1140,67 @@ impl<'p> RequestTable<'p> {
             }
         };
         let MemberRead::Found { key, at, len } = read else { return None };
-        let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
-            Ok(bytes) => bytes,
-            Err(err) => panic!("{REREAD_INVARIANT}: {err}"),
-        }?
-        .get(at..at + len)?;
+        let bytes = match self.world.as_ref().and_then(|world| world.head(key)) {
+            Some(payload) => payload,
+            None => match self.snapshot.get(&blaze_cas::Key(key.0)) {
+                Ok(bytes) => bytes?,
+                Err(err) => panic!("{REREAD_INVARIANT}: {err}"),
+            },
+        };
+        let bytes = bytes.get(at..at + len)?;
         let taken = self.taken.pin();
         if !taken.contains(&id) {
             taken.insert(id);
         }
         Some(bytes)
+    }
+
+    fn member_bytes(&self, key: Key, source: HeadSource) -> Result<&[u8], HeadReadFault> {
+        self.snapshot.get(&blaze_cas::Key(key.0))
+            .map_err(|why| HeadReadFault::StoreRead { dependency: false, key, why: crate::front_load::store_refusal(key, why) })?
+            .ok_or(HeadReadFault::Missing { key, snapshot_gen: self.snapshot.generation(), source })
+    }
+
+    fn member_payload(&self, name: Name, key: Key, source: HeadSource) -> Result<(Key, usize, &[u8]), HeadReadFault> {
+        if let Some(payload) = self.world.as_ref().and_then(|world| world.head(key)) {
+            return Ok((key, 0, payload));
+        }
+        let bytes = self.member_bytes(key, source)?;
+        let (key, frame) = if bytes.starts_with(&blaze_ids::extent::MANIFEST_MAGIC) {
+            (key, bytes)
+        } else {
+            let Ok(Stored::Whole(view)) = blaze_drive::record::open(bytes) else {
+                return Err("a member head record does not read as a whole record".into());
+            };
+            if view.name == name {
+                return Ok((key, view.payload.as_ptr() as usize - bytes.as_ptr() as usize, view.payload));
+            }
+            if view.name != Name::new(Kind::Signature, view.source) {
+                return Err("a member head record identifies another task".into());
+            }
+            let shard = Key(view.source);
+            (shard, self.member_bytes(shard, source)?)
+        };
+        let shards = self.shards.pin();
+        let index = shards.get_or_insert(key, OnceLock::new()).get_or_init(|| {
+            if crate::engine_check::world_frame_key(frame) != key {
+                return Err("workspace member head shard has the wrong digest");
+            }
+            let view = ItemShardView::from_bytes(frame).map_err(|_| "invalid workspace member head shard")?;
+            let count = view.header().item_count;
+            let mut offsets = ShardOffsets::with_capacity_in(count as usize, self.heap.shared());
+            for row in 0..count {
+                let item = view.item(row).ok_or("missing row in validated workspace member head shard")?;
+                let at = item.payload.as_ptr() as usize - frame.as_ptr() as usize;
+                offsets.push((item.key.0, at, item.payload.len()));
+            }
+            Ok(offsets)
+        }).as_ref().map_err(|why| HeadReadFault::Form(*why))?;
+        let id = item_key_from_content_id(name.subject);
+        let row = index.binary_search_by_key(&id.0, |item| item.0)
+            .map_err(|_| HeadReadFault::Form("member head missing from its workspace shard"))?;
+        let (_, at, len) = index[row];
+        Ok((key, at, &frame[at..at + len]))
     }
 
     /// Member cell `id` looked up in its entry's head task's record (module docs), for a reader
@@ -1147,22 +1211,14 @@ impl<'p> RequestTable<'p> {
             HeadEntry::Failed => return MemberRead::Lacked(Lack::Failed),
             HeadEntry::None => return MemberRead::Lacked(Lack::NoTask),
         };
-        let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return MemberRead::Bad(HeadReadFault::Missing { key, snapshot_gen: self.snapshot.generation(), source }),
-            Err(why) => {
-                return MemberRead::Bad(HeadReadFault::StoreRead { dependency: false, key, why: crate::front_load::store_refusal(key, why) });
-            }
-        };
-        let payload = match blaze_drive::record::open(bytes) {
-            Ok(Stored::Whole(view)) => view.payload,
-            Ok(Stored::Shape(_)) | Err(_) => return MemberRead::Bad("a head task's record does not read as a whole record (engine_seeds.rs `RequestTable::read_member`)".into()),
+        let (key, base, payload) = match self.member_payload(id.of, key, source) {
+            Ok(found) => found,
+            Err(why) => return MemberRead::Bad(why),
         };
         if payload.is_empty() {
             // A head task whose file was held by no member unit (`no_units_out`): 0 runs, 0 cells.
             return MemberRead::Lacked(Lack::NoCell);
         }
-        let base = payload.as_ptr() as usize - bytes.as_ptr() as usize;
         match run_of(payload, id.cell) {
             Ok(Some((from, len))) => match FrozenHead::read(&payload[from..from + len]) {
                 Ok(_) => MemberRead::Found { key, at: base + from, len },
@@ -1204,6 +1260,7 @@ impl<'p> RequestTable<'p> {
             }
         };
         match read {
+            DependencyRead::Mounted => self.globals.as_ref()?.get(names_at, key)?.get(KEY_BYTES..),
             DependencyRead::Found => match self.snapshot.get(&blaze_cas::Key(key.0)) {
                 Ok(bytes) => bytes.and_then(|bytes| bytes.get(KEY_BYTES..)),
                 Err(err) => panic!("{REREAD_INVARIANT}: {err}"),
@@ -1217,6 +1274,12 @@ impl<'p> RequestTable<'p> {
     /// bytes are the frozen head of `cell` (rule 21), transparently decoding a `BZR1` envelope
     /// after `KEY_BYTES` when compressed.
     fn read_dependency(&self, key: Key, names_at: Key, cell: Want) -> DependencyRead {
+        if let Some(bytes) = self.globals.as_ref().and_then(|globals| globals.get(names_at, key)) {
+            return match dependency_head(bytes, names_at, cell) {
+                Ok(_) => DependencyRead::Mounted,
+                Err(why) => DependencyRead::Bad(why.into()),
+            };
+        }
         let bytes = match self.snapshot.get(&blaze_cas::Key(key.0)) {
             Ok(Some(bytes)) => bytes,
             // This derived cache key is a probe, never a record promised by an answer row.
@@ -1239,9 +1302,8 @@ impl<'p> RequestTable<'p> {
         }
     }
 
-    /// Keys of dependency heads the Heads stage put this request (engine_heads_once.rs
-    /// `HeadsOnce::put_keys`): listed by the root with the rest at the merge, so the records
-    /// that stage put live as long as those this stage puts (lane H9).
+    /// Exercise renewal of a standing cache with a newly listed record.
+    #[cfg(test)]
     pub(crate) fn list_too(&mut self, keys: &[Key]) {
         if keys.is_empty() {
             return;
@@ -1294,47 +1356,38 @@ impl<'p> RequestTable<'p> {
         Ok(())
     }
 
-    /// After the Bodies phase, on the coordinator: each dependency head frozen now put under
-    /// its key, sorted (rule 25), the root listing them with those it listed, and the counts.
-    #[expect(clippy::too_many_arguments, reason = "the stage's edge: each argument one handle of it")]
-    pub(crate) fn merge<'m, D: Driver, S: Sharing>(
-        &self,
+    /// Mount closed dependency heads before workers access this table. A ready
+    /// edit only needs the names of closed crates, never every workspace scope.
+    pub(crate) fn mount<D: Driver, S: Sharing>(
+        &mut self,
         cx: &Cx,
-        store: &mut CommandStore<'m, '_, D, S>,
-        root: &str,
-        ledger: &mut crate::engine_store::Ledger,
-        bodies: SeedTally,
-    ) -> Result<SeedCounts, CliError> {
-        let cx = cx.span("engine: the dependency heads frozen now, put");
+        store: &mut CommandStore<'_, '_, D, S>,
+        globals: &mut Globals,
+    ) -> Result<(), CliError> {
+        if let CrateNames::ByNeed(names) = &self.names {
+            for at in self.crates.iter_mut().filter(|at| at.closed) {
+                at.names_at = names.input_of(blaze_drive::key::crate_scope_name(&at.key)).map(|input| input.at);
+            }
+            self.names = CrateNames::Listed;
+        }
+        globals.probe(cx, store, &self.crates)?;
+        self.globals = Some(globals.clone());
+        Ok(())
+    }
+
+    /// Mount the body's newly frozen closed dependencies for later stages. The
+    /// command's answer commit owns the only write to the store.
+    pub(crate) fn seal_into(&self, globals: &mut Globals) -> Result<(), CliError> {
+        let mut pending = blaze_own::Vec::with_capacity_in(self.fresh.len(), self.heap.alloc());
+        self.visit_pending(|entry| pending.push(entry));
+        pending.sort_unstable_by_key(|entry| entry.0);
+        globals.seal(&pending)
+    }
+
+    fn visit_pending(&self, mut visit: impl FnMut((Key, Key, &'static [u8]))) -> NotPut {
         let (crates, tool) = (&self.crates[..], self.tool);
-        // A hard error must win over a recoverable stored miss, regardless of iteration order.
-        use crate::engine_check::EngineCheckError;
-        let mut missing = None;
-        for (_, read) in self.members.pin().iter() {
-            let MemberRead::Bad(why) = *read else { continue };
-            match why {
-                HeadReadFault::Missing { source: HeadSource::Stored, .. } => { missing.get_or_insert(why); }
-                _ => return Err(EngineCheckError::from(why).into()),
-            }
-        }
-        let mut looked = 0u32;
-        let mut found = 0u32;
-        for (_, read) in self.dependencies.pin().iter() {
-            looked = looked.saturating_add(1);
-            match read {
-                DependencyRead::Found | DependencyRead::FoundDecoded(_) => found = found.saturating_add(1),
-                DependencyRead::Absent => {}
-                DependencyRead::Bad(why) => return Err(EngineCheckError::from(*why).into()),
-            }
-        }
-        if let Some(why) = missing {
-            return Err(EngineCheckError::from(why).into());
-        }
-        let g = self.heap.alloc();
-        let fresh = self.fresh.pin();
-        let mut puts: blaze_own::Vec<(Key, bool, blaze_own::Vec<u8, Alloc<'static>>), Alloc<'static>> = blaze_own::Vec::new_in(g);
         let mut not_put = NotPut::default();
-        for (_, one) in fresh.iter() {
+        for (_, one) in self.fresh.pin().iter() {
             // Only a dependency's: a member's head moves with its crate's every edit, so it
             // stays the request's. Its crate is the one the freezing worker's names gave
             // (`RequestHeads::publish`), never guessed from the cell key's bytes.
@@ -1352,42 +1405,62 @@ impl<'p> RequestTable<'p> {
                 not_put.no_names = not_put.no_names.saturating_add(1);
                 continue;
             };
-            let encoded = crate::store::record_codec::encode_selective_in(
-                one.bytes,
-                crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
-                g,
-            )
-            .map_err(|_| CliError::Text { what: "a dependency head could not be compressed into BZR1 (engine_seeds.rs `RequestTable::merge`)" })?;
-            let body = encoded.as_slice();
-            let mut payload = blaze_own::Vec::with_capacity_in(KEY_BYTES + body.len(), g);
-            payload.extend_from_slice(&names_at.0.0);
-            payload.extend_from_slice(body);
-            puts.push((dependency_key(names_at, one.cell, tool), krate.toolchain, payload));
+            visit((dependency_key(names_at, one.cell, tool), names_at, one.bytes));
         }
-        puts.sort_unstable_by_key(|(key, _, _)| *key);
-        puts.dedup_by_key(|(key, _, _)| *key);
-        for (key, is_toolchain, payload) in puts.iter() {
-            // Its payload is this vector's, freed below: none held after the merge.
-            ledger.put(Stage::Bodies, *key, &[payload.as_slice()], 0);
-            store.put(&cx, *key, payload.as_slice())?;
-            if *is_toolchain {
-                store.keep_with_toolchain(*key)?;
+        not_put
+    }
+
+    /// Check every worker refusal before sealing and renew any standing per-key
+    /// cache entries still used by the snapshot.
+    pub(crate) fn merge<'m, D: Driver, S: Sharing>(
+        &self,
+        cx: &Cx,
+        store: &mut CommandStore<'m, '_, D, S>,
+        root: &str,
+        _ledger: &mut crate::engine_store::Ledger,
+        bodies: SeedTally,
+    ) -> Result<SeedCounts, CliError> {
+        let _cx = cx.span("engine: validate dependency heads before sealing");
+        // A hard error must win over a recoverable stored miss, regardless of iteration order.
+        use crate::engine_check::EngineCheckError;
+        let mut missing = None;
+        for (_, read) in self.members.pin().iter() {
+            let MemberRead::Bad(why) = *read else { continue };
+            match why {
+                HeadReadFault::Missing { source: HeadSource::Stored, .. } => { missing.get_or_insert(why); }
+                _ => return Err(EngineCheckError::from(why).into()),
             }
         }
-        const RENEW_SENTINEL: blaze_toolchain::ToolchainId = blaze_toolchain::ToolchainId(*b"blaze-renew-no-toolchain-root\0\0\0");
+        let mut looked = 0u32;
+        let mut found = 0u32;
+        for (_, read) in self.dependencies.pin().iter() {
+            looked = looked.saturating_add(1);
+            match read {
+                DependencyRead::Mounted | DependencyRead::Found | DependencyRead::FoundDecoded(_) => found = found.saturating_add(1),
+                DependencyRead::Absent => {}
+                DependencyRead::Bad(why) => return Err(EngineCheckError::from(*why).into()),
+            }
+        }
+        if let Some(why) = missing {
+            return Err(EngineCheckError::from(why).into());
+        }
+        let g = self.heap.alloc();
+        let fresh = self.fresh.pin();
+        let mut pending = 0u32;
+        let not_put = self.visit_pending(|_| pending = pending.saturating_add(1));
         let mut unlisted = 0u32;
         let listed_count;
         // Set again by every request that lists heads, not only one that puts some: a root a
         // command reaches is renewed (store/roots.rs), so heads every checkout reads never expire
         // while one reads them. When nothing new was added to a live root (the common warm-edit
         // case), renew the root in O(1) without probing, sorting, or hashing all listed keys.
-        if puts.is_empty() && self.added_listed.is_empty() && self.had_root && self.listed_from_root <= MOST_CELLS {
+        if self.added_listed.is_empty() && self.had_root && self.listed_from_root <= MOST_CELLS {
             listed_count = self.listed_from_root;
             if self.listed_from_root > 0 && !store.renew_one(root)? {
                 return Err(CliError::Text { what: "the dependency heads' root expired before merge (engine_seeds.rs `merge`)" });
             }
-        } else if !puts.is_empty() || !self.added_listed.is_empty() || self.listed_from_root > 0 {
-            let mut keys: blaze_own::Vec<Key, Alloc<'static>> = blaze_own::Vec::with_capacity_in(self.listed_from_root + self.added_listed.len() + puts.len(), g);
+        } else if !self.added_listed.is_empty() || self.listed_from_root > 0 {
+            let mut keys: blaze_own::Vec<Key, Alloc<'static>> = blaze_own::Vec::with_capacity_in(self.listed_from_root + self.added_listed.len(), g);
             if let Some(existing) = store.named(root)? {
                 if existing.len() % 32 != 0 {
                     return Err(CliError::Text { what: "the dependency heads' root lists bytes that are no whole keys (engine_seeds.rs `root_name`)" });
@@ -1406,9 +1479,6 @@ impl<'p> RequestTable<'p> {
                 keys.dedup();
             }
             listed_count = keys.len();
-            keys.extend(puts.iter().map(|(key, _, _)| *key));
-            keys.sort_unstable();
-            keys.dedup();
             // Rule 18: the root lists at most a table's cells; past it, counted and said.
             if keys.len() > MOST_CELLS {
                 unlisted = u32::try_from(keys.len() - MOST_CELLS).unwrap_or(u32::MAX);
@@ -1418,6 +1488,7 @@ impl<'p> RequestTable<'p> {
         } else {
             listed_count = 0;
         }
+        let listed_count = listed_count.saturating_add(self.globals.as_ref().map_or(0, Globals::listed));
         Ok(SeedCounts {
             table: self.heads.count(),
             taken: u32::try_from(self.taken.pin().len()).unwrap_or(u32::MAX),
@@ -1427,7 +1498,7 @@ impl<'p> RequestTable<'p> {
             twice: self.twice.load(Ordering::Relaxed),
             listed: u32::try_from(listed_count).unwrap_or(u32::MAX),
             looked,
-            put: u32::try_from(puts.len()).unwrap_or(u32::MAX),
+            put: pending,
             unlisted,
             not_put,
             fresh: fresh_digest(&self.fresh, g),
@@ -1953,6 +2024,7 @@ impl RequestTable<'_> {
 
 #[cfg(test)]
 mod renew_tests {
+    use crate::store::Store as _;
     use super::*;
     use blaze_cas::plain::Settings;
     use bstd::io::{Io, Limits, SimWorld};

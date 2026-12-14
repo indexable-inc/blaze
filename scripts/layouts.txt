@@ -28,6 +28,8 @@ crates/blaze-build-script/src/git.rs	MOST_FORMAT	none
 crates/blaze-build-script/src/git.rs	VERSION	none
 crates/blaze-build-script/src/metadata_ask.rs	FORMAT_VERSION	none
 crates/blaze-build-script/src/outputs.rs	LAYOUT	none
+crates/blaze-build/src/compiled_world/shards.rs	MAGIC	none
+crates/blaze-build/src/compiled_world/shards.rs	VERSION	none
 crates/blaze-cad-field/src/tape.rs	MAGIC	none
 crates/blaze-cad-field/src/tape.rs	SCHEMA	none
 crates/blaze-cad-mesh/src/contour.rs	CONTOUR_SCHEMA	none
@@ -37,10 +39,12 @@ crates/blaze-cas/src/iblt.rs	MAGIC	not persisted: ephemeral reconciliation sketc
 crates/blaze-cas/src/iblt.rs	VERSION	not persisted: ephemeral reconciliation sketch on the remote wire
 crates/blaze-cas/src/plain/bottom.rs	MAGIC	none
 crates/blaze-cas/src/plain/format.rs	COMPRESSED_MANIFEST_MAGIC	none
+crates/blaze-cas/src/plain/format.rs	DELTA_MAGIC	none
 crates/blaze-cas/src/plain/format.rs	FORMAT	test a_previous_layout_is_refused_by_name
 crates/blaze-cas/src/plain/format.rs	HEAD_MAGIC	none
 crates/blaze-cas/src/plain/format.rs	MANIFEST_MAGIC	none
 crates/blaze-cas/src/plain/format.rs	MIN_FORMAT_FOR_BLPC_AND_TEMPERATURE	not persisted: minimum supported version asserted by a test
+crates/blaze-cas/src/plain/format.rs	MIN_FORMAT_FOR_BLPD	not persisted: minimum supported version asserted by a test
 crates/blaze-cas/src/plain/format.rs	MIN_SEGMENT_FORMAT_FOR_EOF_FOOTER	not persisted: minimum supported version asserted by a test
 crates/blaze-cas/src/plain/format.rs	SEGMENT_FORMAT	test refuses_previous_segment_layout
 crates/blaze-cas/src/plain/format.rs	SEGMENT_MAGIC	none

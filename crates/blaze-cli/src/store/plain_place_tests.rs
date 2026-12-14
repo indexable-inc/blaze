@@ -111,6 +111,80 @@ fn records_are_read_in_place_and_reach_the_next_process_by_the_commit_after_the_
     println!("plain place: 100 records read in place from the arena, then from a segment in the next process; two values refused");
 }
 
+#[test]
+fn active_form_reopens_a_delta_chain_and_is_excluded_from_cleanup() {
+    use super::{STORE_DIR, forms};
+    use crate::store::{Home, HomeRoot};
+    use blaze_cas::plain::PlaceName;
+    use bstd::fs::{Content, Durable};
+    use bstd::io::{Io, Limits, SimWorld};
+    use bstd::mem::{Bytes, TASK_FRAME};
+    use bstd::path::Path;
+
+    let io = Io::simulated(SimWorld::new(84, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, TASK_FRAME).expect("context");
+    let fs = io.need_fs().expect("files");
+    let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
+    let alloc = blaze_own::testing::heap().alloc();
+    let open = |nonce| home.open_store(&Settings::default(), Facts { boot: Some(1), nonce }, alloc).expect("open");
+    assert_eq!(PlaceName::THIS.as_str(), "f8s4");
+    for n in 1..=3u32 {
+        let lent = open(u64::from(n));
+        PlainPlace::new(&lent, false).put(key(n), false, &value(n)).expect("put");
+        after_answer(&cx, &lent, 0).expect("commit");
+        let head = lent.head_identity_on_disk().expect("read head").expect("committed head");
+        assert_eq!(head.generation, u64::from(n));
+        if n > 1 {
+            let name = bstd::mem::format_in!(cx.frame(), "{STORE_DIR}/manifests-{:016x}", head.log);
+            let path = Path::new(name.as_str()).expect("log path");
+            let mut log = Bytes::new_in(cx.frame(), "manifest log");
+            home.dir().read_all(&cx, &path, &mut log).expect("read log");
+            let at = usize::try_from(head.manifest_at).expect("log offset");
+            assert_eq!(&log.as_slice()[at..at + 4], b"BLPD");
+        }
+    }
+    let reader = home.dir().read_only();
+    let active = Path::new(STORE_DIR).expect("active store path");
+    let entries = reader.entries_confined(&cx, &active).expect("list store").expect("active store");
+    let index = entries.find("head").expect("head file");
+    let head = crate::store_usage::inspect_store_head(&cx, &reader, &entries, index).expect("inspect delta chain");
+    assert!(!head.recovered);
+    let summary = head.committed.expect("committed manifest");
+    assert_eq!(summary.generation, 3);
+    assert!(summary.active_segments().next().is_some());
+
+    {
+        let lent = open(4);
+        let place = PlainPlace::new(&lent, false);
+        for n in 1..=3 {
+            assert_eq!(place.get(key(n)).expect("get").expect("replayed record").bytes, value(n).as_slice());
+        }
+    }
+
+    // Cut the last byte of generation three's slot. Generation two is itself
+    // a delta, so accepting the surviving slot also requires replaying its log.
+    let path = entries.path(index).expect("head path");
+    let mut bytes = Bytes::new_in(cx.frame(), "test head");
+    reader.read_all(&cx, &path, &mut bytes).expect("read whole head");
+    let cut = &bytes.as_slice()[..blaze_cas::plain::HEAD_LEN - 1];
+    home.dir().publish(&cx, &path, Content::bytes(cut), Durable::No).expect("cut newest slot");
+    let entries = reader.entries_confined(&cx, &active).expect("list store").expect("active store");
+    let index = entries.find("head").expect("cut head file");
+    let head = crate::store_usage::inspect_store_head(&cx, &reader, &entries, index).expect("recover delta chain");
+    assert!(head.recovered);
+    assert_eq!(head.committed.expect("surviving manifest").generation, 2);
+
+    let root = forms::root().expect("store root");
+    let old = root.join(&Path::new("f7s4").expect("previous form"));
+    home.dir().make_dir(&cx, &old, Durable::No).expect("other store");
+    let others = forms::list(&cx, home.dir(), &root).expect("list other forms");
+    assert_eq!(others.len(), 1);
+    let forms::FormKind::Folder(name) = others.iter().next().expect("previous form").kind else {
+        panic!("unexpected legacy store");
+    };
+    assert_eq!(name.as_str(), "f7s4");
+}
+
 /// A refused put names the record (rule 19): its kind and subject as the drive prints names,
 /// each side's form, the first field the two differ in and, for a payload, its first differing
 /// byte; a read list that differs names its first differing read. Prints
