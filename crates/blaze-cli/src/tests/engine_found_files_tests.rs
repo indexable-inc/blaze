@@ -372,3 +372,26 @@ fn two_found_files_in_either_order_are_one_answer() {
     }
     assert_eq!(saids[0], saids[1], "the two orders give one answer of the found files");
 }
+
+/// Regression test for `os_str_bytes@7.2.1`, `serde_derive_internals@0.30.0`, and `rustix@1.1.6`:
+/// a `#[cfg_attr(..., path = "sub/mod.rs")] mod imp;` module whose `mod.rs` defines a function
+/// called from a sibling module (`sub/child.rs`) must check whole (`Status::OK`, zero
+/// `NOT checked: types`) without admitting `Bodies` before `sub/mod.rs`'s `Signature` heads settle.
+#[test]
+fn cfg_attr_path_mod_rs_with_cross_file_calls_checks_whole() {
+    let lib = "#[cfg_attr(not(any()), path = \"sub/mod.rs\")]\nmod imp;\npub fn use_it() -> i32 { imp::child::call() }\n";
+    let sub_mod = "pub mod child;\npub fn helper() -> i32 { 42 }\n";
+    let sub_child = "pub fn call() -> i32 { super::helper() }\n";
+    let (failed, said) = checked(
+        31,
+        &[
+            ("src/lib.rs", lib),
+            ("src/sub/mod.rs", sub_mod),
+            ("src/sub/child.rs", sub_child),
+        ],
+    );
+    assert!(
+        !failed && !said.contains("NOT checked: types"),
+        "cfg_attr path = sub/mod.rs with cross-file call must check whole without exit 3:\n{said}"
+    );
+}

@@ -5419,6 +5419,18 @@ pub(crate) struct Opts<'f> {
 /// limit is the kernel's (rule 50).
 pub(crate) const REQUEST_FRAME: usize = 64 << 30;
 
+/// Virtual cap for a single file's outline scratch frame (`outline_one_extra` and lint-prior
+/// outline decoding). `Frame::with_reserve` only records the cap and acquires backing blocks
+/// lazily on demand (0 bytes of physical RAM for normal files), while 1 GiB prevents giant
+/// generated files (e.g. `chrono-tz`'s `timezones.rs`) from panicking against `TASK_FRAME`'s
+/// 64 MiB cap when allocating `blaze_zir::nested::Block`s (rule 50).
+pub(crate) const OUTLINE_FRAME: usize = 1 << 30;
+
+#[inline]
+const fn outline_frame_reserve(base: usize) -> usize {
+    if base > OUTLINE_FRAME { base } else { OUTLINE_FRAME }
+}
+
 /// What one [`check`] did: its exit status, and the engine's counts.
 pub(crate) struct Checked {
     pub(crate) status: Status,
@@ -11583,6 +11595,11 @@ struct PipelinedDag {
     body_to_file: blaze_own::Vec<(Name, u32), blaze_own::Alloc<'static>>,
     file_members_index: blaze_own::Vec<(Name, u32, u32), blaze_own::Alloc<'static>>,
     file_members_flat: blaze_own::Vec<u32, blaze_own::Alloc<'static>>,
+    /// Sorted `(alias, canonical_slot)` pairs mapping physical file names (e.g. `src/sub/mod.rs`)
+    /// and sibling outline slots sharing one physical path onto every corresponding outline slot
+    /// in `file_members_index`, so `ensure_member_held` never misses a held file's `Signature`
+    /// heads even when reading standing CAS `CrateScope` records.
+    slot_aliases: blaze_own::Vec<(Name, Name), blaze_own::Alloc<'static>>,
     member_held_scanned: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
     held_files: blaze_hash::HashSet<Name, blaze_own::Alloc<'static>>,
     probe_heads: bool,
@@ -11758,6 +11775,40 @@ impl PipelinedDag {
             body_to_file.push((body_name, file_idx));
         }
 
+        // Build `(alias, canonical_slot)` pairs so `ensure_member_held` maps physical `.../mod.rs`
+        // names and sibling outline slots sharing one physical path onto every outline slot in
+        // `file_members_index`.
+        let mut slot_aliases: blaze_own::Vec<(Name, Name), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        {
+            let mut p = 0usize;
+            while p < by_path.len() {
+                let path = by_path[p].0;
+                let mut end = p + 1;
+                while end < by_path.len() && by_path[end].0 == path {
+                    end += 1;
+                }
+                let phys = Name::file(path);
+                let run = &by_path[p..end];
+                for &(_, slot) in run {
+                    if phys != slot {
+                        slot_aliases.push((phys, slot));
+                    }
+                }
+                if run.len() > 1 {
+                    for &(_, a) in run {
+                        for &(_, b) in run {
+                            if a != b {
+                                slot_aliases.push((a, b));
+                            }
+                        }
+                    }
+                }
+                p = end;
+            }
+            slot_aliases.sort_unstable();
+            slot_aliases.dedup();
+        }
+
         Self {
             scope_names,
             impl_names,
@@ -11773,6 +11824,7 @@ impl PipelinedDag {
             body_to_file,
             file_members_index,
             file_members_flat,
+            slot_aliases,
             member_held_scanned,
             held_files: blaze_hash::HashSet::new_in(alloc),
             probe_heads: true,
@@ -11858,6 +11910,17 @@ impl PipelinedDag {
         blocked
     }
 
+    fn insert_held_file(&mut self, file: Name) {
+        self.held_files.insert(file);
+        let from = self.slot_aliases.partition_point(|&(alias, _)| alias < file);
+        for &(alias, target) in self.slot_aliases[from..].iter() {
+            if alias != file {
+                break;
+            }
+            self.held_files.insert(target);
+        }
+    }
+
     fn ensure_member_held(
         &mut self,
         m: usize,
@@ -11876,7 +11939,7 @@ impl PipelinedDag {
             if let Ok(record) = row.made.as_ref() {
                 for &(read, out) in record.reads.iter() {
                     if read.kind == Kind::Surface && out != blaze_drive::key::ABSENT {
-                        self.held_files.insert(Name::new(Kind::FileItems, read.subject));
+                        self.insert_held_file(Name::new(Kind::FileItems, read.subject));
                     }
                 }
             }
@@ -11900,7 +11963,7 @@ impl PipelinedDag {
                     Ok(blaze_drive::record::Stored::Whole(view)) => {
                         for (read, out) in view.reads() {
                             if read.kind == Kind::Surface && out != blaze_drive::key::ABSENT {
-                                self.held_files.insert(Name::new(Kind::FileItems, read.subject));
+                                self.insert_held_file(Name::new(Kind::FileItems, read.subject));
                             }
                         }
                     }
@@ -12306,6 +12369,7 @@ impl PipelinedDag {
             body_to_file,
             file_members_index,
             file_members_flat,
+            slot_aliases: blaze_own::Vec::new_in(alloc),
             member_held_scanned,
             held_files: blaze_hash::HashSet::new_in(alloc),
             probe_heads: true,
@@ -12314,8 +12378,15 @@ impl PipelinedDag {
     }
 
     #[cfg(test)]
+    fn add_slot_alias_for_test(&mut self, alias: Name, target: Name) {
+        self.slot_aliases.push((alias, target));
+        self.slot_aliases.sort_unstable();
+        self.slot_aliases.dedup();
+    }
+
+    #[cfg(test)]
     fn mark_held_for_test(&mut self, file: Name) {
-        self.held_files.insert(file);
+        self.insert_held_file(file);
     }
 }
 
@@ -13347,7 +13418,7 @@ fn lint_priors<'a>(
     let snapshot = if pairs.len() > 1 && workers.get() > 1 { crate::store::Store::snapshot(&*store)? } else { None };
     let Some(snap) = snapshot else {
         let mut scratch = if pairs.len() > 1 {
-            Some(Frame::with_reserve(64 << 20, bstd::mem::Tag::Other).map_err(|_| CliError::Text { what: "a lint prior's frame could not be reserved (engine_check.rs)" })?)
+            Some(Frame::with_reserve(OUTLINE_FRAME, bstd::mem::Tag::Other).map_err(|_| CliError::Text { what: "a lint prior's frame could not be reserved (engine_check.rs)" })?)
         } else {
             None
         };
@@ -13389,7 +13460,7 @@ fn lint_priors<'a>(
         grain,
         "engine lint prior worker",
         64 << 10,
-        || Ok(Frame::with_reserve(64 << 20, bstd::mem::Tag::Other).ok()),
+        || Ok(Frame::with_reserve(OUTLINE_FRAME, bstd::mem::Tag::Other).ok()),
         |_cx: &Cx, base: usize, slice: &mut [Option<PriorOut>], scratch: &mut Option<Frame>| {
             let Some(scratch) = scratch.as_mut() else { return Ok(()) };
             for offset in 0..slice.len() {
@@ -19028,7 +19099,8 @@ fn outline_one_extra<'h>(
             && let Some(file_edition) = work::FileEdition::from_byte(want.edition)
         {
             let edition = file_edition.for_path(real_path_str);
-            let (made, sidecar) = match Frame::with_reserve(scratch.reserved(), bstd::mem::Tag::Other) {
+            let outline_limit = outline_frame_reserve(scratch.reserved());
+            let (made, sidecar) = match Frame::with_reserve(outline_limit, bstd::mem::Tag::Other) {
                 Err(_) => (Some(Err(Why::Refused {
                     what: "could not reserve the outline frame",
                     rule: "blaze-cli engine_check.rs, outline_one_extra",
@@ -19073,11 +19145,18 @@ fn outline_one_extra<'h>(
         expect: raw_source,
         lints: effective_lints,
     };
-    let made = match work::unwinding(|| work::outline_file(cx, root, &job, scratch, alloc)) {
-        Ok(Ok(made)) => made,
-        Ok(Err(Unread::Changed)) => Err(Why::Changed),
-        Ok(Err(error)) => return Err(Stopped::Unread(error)),
-        Err(work::Panicked) => Err(Why::Panicked { used: scratch.peak() as u64, limit: scratch.reserved() as u64 }),
+    let outline_limit = outline_frame_reserve(scratch.reserved());
+    let made = match Frame::with_reserve(outline_limit, bstd::mem::Tag::Other) {
+        Err(_) => Err(Why::Refused {
+            what: "could not reserve the outline frame",
+            rule: "blaze-cli engine_check.rs, outline_one_extra",
+        }),
+        Ok(frame) => match work::unwinding(|| work::outline_file(cx, root, &job, &frame, alloc)) {
+            Ok(Ok(made)) => made,
+            Ok(Err(Unread::Changed)) => Err(Why::Changed),
+            Ok(Err(error)) => return Err(Stopped::Unread(error)),
+            Err(work::Panicked) => Err(Why::Panicked { used: frame.peak() as u64, limit: frame.reserved() as u64 }),
+        },
     };
     Ok((Outlined { name: want.name, path, source: edition_source_id, outline_source, edition: want.edition, made }, probed, extra))
 }
@@ -19176,6 +19255,40 @@ mod ready_notes_tests {
         assert!(has_outside_notes(Some(&last_with_outside)));
         let found = unread_outside_notes(Some(&last_with_outside), slots.iter().map(|s| (s.as_str(), 0u8)), &frame, alloc);
         assert_eq!(found.as_slice(), &[outside_42], "must retain only the unread Outside note present in last_lines");
+    }
+
+    /// Regression test for `chrono-tz@0.10.4` (`engine_check.rs` `outline_one_extra`):
+    /// outlining a giant generated file allocates `> 64 MiB` of `blaze_zir::nested::Block`s.
+    /// `outline_frame_reserve` must exceed `TASK_FRAME` (64 MiB) and permit allocating > 64 MiB
+    /// of `blaze_zir::nested::Block` on demand without panicking, while reserving 0 bytes upfront.
+    #[test]
+    fn outline_frame_allows_large_nested_block_allocation_past_64_mib() {
+        use bstd::mem::TASK_FRAME;
+
+        let reserve = super::outline_frame_reserve(TASK_FRAME);
+        assert!(reserve >= 512 << 20, "outline frame reserve must exceed 512 MiB, got {reserve}");
+        assert_eq!(super::outline_frame_reserve(super::REQUEST_FRAME), super::REQUEST_FRAME);
+
+        let frame = Frame::with_reserve(reserve, bstd::mem::Tag::Other).expect("outline frame");
+        assert_eq!(frame.peak(), 0, "virtual reserve must commit 0 bytes before first allocation");
+
+        let block_size = core::mem::size_of::<blaze_zir::nested::Block>();
+        let count = (TASK_FRAME / block_size) + 4096;
+        let erased = blaze_own::Erased::new(&frame);
+        let mut blocks: blaze_own::AVec<'_, blaze_zir::nested::Block> = blaze_own::AVec::new_in(erased.handle());
+        blocks.try_reserve(count).expect("outline frame must accept > 64 MiB of nested::Block");
+        let zero = blaze_zir::nested::Block {
+            parent: None,
+            attrs: blaze_surface::Range::new(0, 0),
+            elem_attrs: blaze_surface::Range::new(0, 0),
+            open: 0,
+            close: 1,
+        };
+        for _ in 0..count {
+            blocks.push(zero);
+        }
+        assert_eq!(blocks.len(), count);
+        assert!(frame.peak() > TASK_FRAME, "peak {} must exceed 64 MiB TASK_FRAME {}", frame.peak(), TASK_FRAME);
     }
 }
 
@@ -20683,5 +20796,60 @@ mod pipelined_dag_tests {
             }
             other => panic!("expected Matched, got {other:?}"),
         }
+    }
+
+    /// Regression test for `os_str_bytes@7.2.1`, `serde_derive_internals@0.30.0`, and `rustix@1.1.6`:
+    /// a `#[cfg_attr(..., path = "sub/mod.rs")] mod imp;` module is outlined under its canonical
+    /// module slot `src/sub.rs`, while a `CrateScope` read may name physical `src/sub/mod.rs`.
+    /// `PipelinedDag::insert_held_file` must resolve the physical alias onto the canonical slot so
+    /// `prepare_heads_core` admits `sub.rs`'s `Signature` heads AND `prepare_bodies_core` blocks
+    /// sibling bodies until `sub.rs`'s `Signature` heads settle.
+    #[test]
+    fn pipelined_dag_canonicalizes_mod_rs_held_alias_before_admitting_bodies() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let s_mem = test_name(Kind::CrateScope, 1);
+        let i_mem = test_name(Kind::ImplBucket, 1);
+        let f_lib = Name::file(b"src/lib.rs");
+        let f_sub_slot = Name::file(b"src/sub.rs");
+        let f_sub_phys = Name::file(b"src/sub/mod.rs");
+        let sig_sub = test_name(Kind::Signature, 10);
+        let body_lib = test_name(Kind::BodyCheck, 20);
+
+        let mut dag = PipelinedDag::for_test(
+            &[(s_mem, i_mem, true, true, &[0])],
+            &[(sig_sub, f_sub_slot)],
+            &[(body_lib, f_lib)],
+            &[(f_lib, &[0]), (f_sub_slot, &[0])],
+            alloc,
+        );
+        dag.add_slot_alias_for_test(f_sub_phys, f_sub_slot);
+
+        let mut unsettled = blaze_hash::HashSet::new_in(alloc);
+        for n in [i_mem, sig_sub, body_lib] {
+            unsettled.insert(n);
+        }
+        // `CrateScope` settled and recorded `src/lib.rs` plus physical `src/sub/mod.rs`.
+        dag.mark_held_for_test(f_lib);
+        dag.mark_held_for_test(f_sub_phys);
+
+        let frame = Frame::with_reserve(2 << 20, bstd::mem::Tag::Query).expect("test frame");
+        let mut h1 = dag.prepare_heads_core(&|n| unsettled.contains(&n), &[], &frame);
+        assert!(
+            dag.head_ready_from(sig_sub, &mut h1),
+            "physical mod.rs read must mark canonical slot `src/sub.rs` held for pipelined Heads"
+        );
+
+        // Even once `ImplBucket` settles, `body_lib` MUST stay blocked while `sig_sub` is unsettled.
+        unsettled.remove(&i_mem);
+        let mut b1 = dag.prepare_bodies_core(&|n| unsettled.contains(&n), &[], &frame);
+        assert!(
+            !dag.body_ready_from(body_lib, &mut b1),
+            "Bodies must not be admitted while canonical slot `src/sub.rs`'s Signature is unsettled"
+        );
+
+        // Once `sig_sub` settles, `body_lib` becomes ready.
+        unsettled.remove(&sig_sub);
+        let mut b2 = dag.prepare_bodies_core(&|n| unsettled.contains(&n), &[], &frame);
+        assert!(dag.body_ready_from(body_lib, &mut b2));
     }
 }

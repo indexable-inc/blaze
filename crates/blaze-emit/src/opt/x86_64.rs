@@ -13108,6 +13108,7 @@ mod tests {
             has_mov_rsp_from_reg,
             "Op::StackRestore must emit `mov rsp, <saved>` (not be skipped as dead X64Loc::None)"
         );
+        let em_code_len = em.code.len();
         assert!(blaze_tier::record::seal(em).is_ok());
 
         // Also verify `Op::DynAlloca` with unused result pointer still emits its probe loop.
@@ -13125,7 +13126,7 @@ mod tests {
         let func2 = b2.finish_verified().expect("unused dyn_alloca + stack_restore verifies");
         let em2 = emit_opt_x64(func2.view(), &NoNames, CallMode::DirectBl, 0, alloc)
             .expect("x86-64 must emit unused dyn_alloca + stack_restore");
-        assert!(em2.code.len() > em.code.len(), "unused DynAlloca must still be emitted");
+        assert!(em2.code.len() > em_code_len, "unused DynAlloca must still be emitted");
         assert!(blaze_tier::record::seal(em2).is_ok());
     }
 

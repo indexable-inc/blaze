@@ -1080,7 +1080,7 @@ fn for_each_air_block_succ(
         | StmtKind::Intrinsic { next, unwind, .. }
         | StmtKind::InlineAsm { next, unwind, .. } => {
             if let Some(next) = next {
-                visit(next.0 as usize, false);
+                visit(next.0 as usize, true);
             }
             if let Unwind::Cleanup(target) = unwind {
                 visit(target.0 as usize, false);
@@ -1232,9 +1232,25 @@ fn compute_block_liveness(
                         mark_use_operand(op, use_bits.as_mut_slice());
                     }
                 }
-                StmtKind::CallPoly { callee, witness_args, using_args, args, dest, .. } => {
+                StmtKind::CallPoly { callee, witness_args, using_args, args, dest, next, unwind } => {
                     if let Some(dest) = dest {
-                        mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice());
+                        if next.is_some() {
+                            if matches!(unwind, Unwind::Cleanup(_)) {
+                                let row = view.places[dest.index()];
+                                if row.parent.is_none() {
+                                    let ssa = local_to_ssa[row.local.index()];
+                                    if ssa != NO_SSA {
+                                        resume_kill[b] = ssa;
+                                    }
+                                } else {
+                                    mark_use_place(dest, use_bits.as_mut_slice());
+                                }
+                            } else {
+                                mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice());
+                            }
+                        } else if view.places[dest.index()].parent.is_some() {
+                            mark_use_place(dest, use_bits.as_mut_slice());
+                        }
                     }
                     mark_use_callee(callee, use_bits.as_mut_slice());
                     for &op in &view.operands[index_range(witness_args)] {
@@ -1253,20 +1269,42 @@ fn compute_block_liveness(
                         mark_use_operand(op, use_bits.as_mut_slice());
                     }
                 }
-                StmtKind::Intrinsic { callee, args, dest, .. } => {
+                StmtKind::Intrinsic { callee, args, dest, next, unwind } => {
                     if let Some(dest) = dest {
-                        mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice());
+                        if next.is_some() {
+                            if matches!(unwind, Unwind::Cleanup(_)) {
+                                let row = view.places[dest.index()];
+                                if row.parent.is_none() {
+                                    let ssa = local_to_ssa[row.local.index()];
+                                    if ssa != NO_SSA {
+                                        resume_kill[b] = ssa;
+                                    }
+                                } else {
+                                    mark_use_place(dest, use_bits.as_mut_slice());
+                                }
+                            } else {
+                                mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice());
+                            }
+                        } else if view.places[dest.index()].parent.is_some() {
+                            mark_use_place(dest, use_bits.as_mut_slice());
+                        }
                     }
                     mark_use_callee(callee, use_bits.as_mut_slice());
                     for &op in &view.operands[index_range(args)] {
                         mark_use_operand(op, use_bits.as_mut_slice());
                     }
                 }
-                StmtKind::InlineAsm { operands, outputs, next, .. } => {
+                StmtKind::InlineAsm { operands, outputs, next, unwind, .. } => {
                     if next.is_some() {
                         for &out in view.asm_outputs[index_range(outputs)].iter().rev() {
                             if let Some(dest) = out {
-                                mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice());
+                                if matches!(unwind, Unwind::Cleanup(_)) {
+                                    if view.places[dest.index()].parent.is_some() {
+                                        mark_use_place(dest, use_bits.as_mut_slice());
+                                    }
+                                } else {
+                                    mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice());
+                                }
                             }
                         }
                     }
@@ -6629,6 +6667,74 @@ mod tests {
             // idx = 0 -> arr[0] overwritten by 42 -> 42 + 42 = 84
             let r2 = run_in(view, &[Val::Int(0), Val::Int(42)], 256, alloc).unwrap();
             assert!(matches!(r2, Outcome::Returned(values) if values.as_slice() == [Val::Int(84)]));
+        }
+    }
+
+    #[test]
+    fn compute_block_liveness_keeps_call_dest_live_on_unwind_edge() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let int = types.push(PortableTy::I32);
+            let mut body = AirBodyBuilder::new(types);
+            body.refs.push(RefEntry {
+                key: [0; 4], name_start: 0, name_end: 0, arity: 0, kind: 0, flags: 0,
+            });
+            let ret = add_local(&mut body, int, LocalKind::Return);
+            let x = add_local(&mut body, int, LocalKind::Var(0));
+            body.consts.push(ConstDecl { ty: int, kind: ConstKind::Scalar { bits: 7 } });
+            body.callees.push(Callee::FnItem { item: ItemId(0), args: EMPTY });
+
+            // Block 0: initialize `x = 7`, jump to Block 1.
+            add_statement(&mut body, StmtKind::Assign {
+                dest: x,
+                value: Value::Use(Operand::Const(ConstId(0))),
+            });
+            add_statement(&mut body, StmtKind::Goto(AirBlock(1)));
+            end_block(&mut body, 0);
+
+            // Block 1: `x = call()` with normal return to Block 2 and `Unwind::Cleanup` to Block 3.
+            let b1_start = body.statements.len() as u32;
+            add_statement(&mut body, StmtKind::CallPoly {
+                callee: CalleeId(0),
+                witness_args: EMPTY,
+                using_args: EMPTY,
+                args: EMPTY,
+                dest: Some(x),
+                next: Some(AirBlock(2)),
+                unwind: Unwind::Cleanup(AirBlock(3)),
+            });
+            end_block(&mut body, b1_start);
+
+            // Block 2 (normal return): returns newly written `x`.
+            let b2_start = body.statements.len() as u32;
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::Use(Operand::Copy(x)),
+            });
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, b2_start);
+
+            // Block 3 (unwind cleanup): reads previous `x` (call never wrote `dest` on unwind!).
+            let b3_start = body.statements.len() as u32;
+            add_statement(&mut body, StmtKind::Assign {
+                dest: ret,
+                value: Value::Use(Operand::Copy(x)),
+            });
+            add_statement(&mut body, StmtKind::Resume);
+            body.blocks.push(BlockDecl {
+                stmts: Range { start: b3_start, end: body.statements.len() as u32 },
+                kind: AirBlockKind::Cleanup,
+            });
+
+            let body = LinearGuard::new(body.finish(), |b| b.drop_with(alloc));
+            let checked = body.verify().unwrap();
+            let ssa_locals = [1u32]; // local 1 == `x`
+            let live_in = scratch(compute_block_liveness(checked.view(), &ssa_locals, Some(0)), alloc);
+            // `x` (bit 0) MUST remain live-in to Block 1 because Block 3 reads the pre-call `x`.
+            assert_eq!(live_in[1] & 1, 1, "unwinding CallPoly must not kill dest along Unwind::Cleanup edge");
+            assert_eq!(live_in[2] & 1, 1);
+            assert_eq!(live_in[3] & 1, 1);
         }
     }
 }
