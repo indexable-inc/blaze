@@ -1724,6 +1724,118 @@ impl Drop for SysrootScratchGuard {
     }
 }
 
+/// Canonical bounded-width parallel file outliner shared by `SysrootPar` and `CompilePar`
+/// (Rule 30): parses each module file into a `SharedOutline` across `cx.scope()` workers and
+/// lowers results into `alloc` in exact deterministic input order (Rule 25).
+#[expect(clippy::too_many_arguments, reason = "explicit parallel outline parameters matching Par::outline_files plus Cx/workers/shared")]
+pub(crate) fn outline_files_parallel<'a>(
+    cx: &Cx,
+    workers: core::num::NonZeroU32,
+    shared: SharedAlloc<'static>,
+    krate: &'a str,
+    files: &[(&'a str, &'a str)],
+    edition: blaze_surface::Edition,
+    defaults: blaze_zir::Extensions,
+    alloc: Alloc<'a>,
+    out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>,
+) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
+    let par_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
+    if files.len() < 2 || par_workers <= 1 {
+        for &(path, text) in files {
+            let file_defaults = edition::default_extensions_for_path(path, defaults);
+            out.push(blaze_zir::file_items::outline_with_defaults(
+                text,
+                edition,
+                blaze_zir::Bodies::Skipped,
+                file_defaults,
+                alloc,
+            ));
+        }
+        return Ok(());
+    }
+    let n = files.len();
+    let heap = shared;
+    let next = AtomicUsize::new(0);
+    let next_ref = &next;
+    let scope = cx.scope();
+    scope.narrow_workers(workers, bstd::task::Class::Foreground);
+    let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
+    let mut jobs = OwnVec::with_capacity_in(helpers, alloc);
+    for _ in 0..helpers {
+        jobs.push(scope.may_overlap(
+            "native scope: outline module file",
+            64 << 10,
+            move |_| {
+                let mut local: OwnVec<(usize, SharedOutline<'static>), SharedAlloc<'static>> =
+                    OwnVec::new_in(heap);
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(path, text)) = files.get(idx) else {
+                        break;
+                    };
+                    let file_defaults = edition::default_extensions_for_path(path, defaults);
+                    local.push((idx, SharedOutline::parse_with_defaults(text, edition, file_defaults, heap)));
+                }
+                Ok::<_, core::convert::Infallible>(local)
+            },
+        ));
+    }
+    let mut slots: OwnVec<Option<SharedOutline<'static>>, SharedAlloc<'static>> =
+        OwnVec::with_capacity_in(n, heap);
+    slots.resize_with(n, || None);
+    loop {
+        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+        let Some(&(path, text)) = files.get(idx) else {
+            break;
+        };
+        let file_defaults = edition::default_extensions_for_path(path, defaults);
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = Some(SharedOutline::parse_with_defaults(text, edition, file_defaults, heap));
+        }
+    }
+    let mut failed = None;
+    for job in jobs {
+        match job.join(cx) {
+            Ok(local) => {
+                for (idx, parsed) in local {
+                    if let Some(slot) = slots.get_mut(idx) {
+                        *slot = Some(parsed);
+                    }
+                }
+            }
+            Err(why) => {
+                failed.get_or_insert(why);
+            }
+        }
+    }
+    if let Err(why) = scope.join(cx) {
+        failed.get_or_insert(why);
+    }
+    if let Some(why) = failed {
+        let words = blaze_own::format_in!(shared, "{why}");
+        return Err(blaze_scope::resolve::NamesError::OutlineWorker {
+            krate,
+            path: krate,
+            why: blaze_own::Box::leak_static(words.into_boxed_str()),
+        });
+    }
+    out.reserve(n);
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let parsed = match slot {
+            Some(file) => file,
+            None => {
+                let Some(&(path, text)) = files.get(idx) else {
+                    continue;
+                };
+                let file_defaults = edition::default_extensions_for_path(path, defaults);
+                SharedOutline::parse_with_defaults(text, edition, file_defaults, heap)
+            }
+        };
+        out.push(parsed.into_frame(alloc));
+    }
+    Ok(())
+}
+
 /// Thread-safe [`Par`] implementation for parallel host-sysroot DAG resolution: parallelizes both
 /// `outline_files` and macro-expansion `map` waves across `cx.scope()` with thread-local scratch
 /// frames reclaimed on scope exit (zero `unsafe`, Rule 11 & Rule 70).
@@ -1799,101 +1911,17 @@ impl Par for SysrootPar<'_> {
         alloc: Alloc<'a>,
         out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
-        let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
-        if files.len() < 2 || par_workers <= 1 {
-            for &(path, text) in files {
-                let file_defaults = edition::default_extensions_for_path(path, defaults);
-                out.push(blaze_zir::file_items::outline_with_defaults(
-                    text,
-                    edition,
-                    blaze_zir::Bodies::Skipped,
-                    file_defaults,
-                    alloc,
-                ));
-            }
-            return Ok(());
-        }
-        let n = files.len();
-        let heap = self.shared;
-        let next = AtomicUsize::new(0);
-        let next_ref = &next;
-        let scope = self.cx.scope();
-        scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
-        let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
-        let mut jobs = OwnVec::with_capacity_in(helpers, alloc);
-        for _ in 0..helpers {
-            jobs.push(scope.may_overlap(
-                "native sysroot: outline module file",
-                64 << 10,
-                move |_| {
-                    let mut local: OwnVec<(usize, SharedOutline<'static>), SharedAlloc<'static>> =
-                        OwnVec::new_in(heap);
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(path, text)) = files.get(idx) else {
-                            break;
-                        };
-                        let file_defaults = edition::default_extensions_for_path(path, defaults);
-                        local.push((idx, SharedOutline::parse_with_defaults(text, edition, file_defaults, heap)));
-                    }
-                    Ok::<_, core::convert::Infallible>(local)
-                },
-            ));
-        }
-        let mut slots: OwnVec<Option<SharedOutline<'static>>, SharedAlloc<'static>> =
-            OwnVec::with_capacity_in(n, heap);
-        slots.resize_with(n, || None);
-        loop {
-            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-            let Some(&(path, text)) = files.get(idx) else {
-                break;
-            };
-            let file_defaults = edition::default_extensions_for_path(path, defaults);
-            if let Some(slot) = slots.get_mut(idx) {
-                *slot = Some(SharedOutline::parse_with_defaults(text, edition, file_defaults, heap));
-            }
-        }
-        let mut failed = None;
-        for job in jobs {
-            match job.join(self.cx) {
-                Ok(local) => {
-                    for (idx, parsed) in local {
-                        if let Some(slot) = slots.get_mut(idx) {
-                            *slot = Some(parsed);
-                        }
-                    }
-                }
-                Err(why) => {
-                    failed.get_or_insert(why);
-                }
-            }
-        }
-        if let Err(why) = scope.join(self.cx) {
-            failed.get_or_insert(why);
-        }
-        if let Some(why) = failed {
-            let words = blaze_own::format_in!(self.shared, "{why}");
-            return Err(blaze_scope::resolve::NamesError::OutlineWorker {
-                krate,
-                path: krate,
-                why: blaze_own::Box::leak_static(words.into_boxed_str()),
-            });
-        }
-        out.reserve(n);
-        for (idx, slot) in slots.into_iter().enumerate() {
-            let parsed = match slot {
-                Some(file) => file,
-                None => {
-                    let Some(&(path, text)) = files.get(idx) else {
-                        continue;
-                    };
-                    let file_defaults = edition::default_extensions_for_path(path, defaults);
-                    SharedOutline::parse_with_defaults(text, edition, file_defaults, heap)
-                }
-            };
-            out.push(parsed.into_frame(alloc));
-        }
-        Ok(())
+        outline_files_parallel(
+            self.cx,
+            self.workers,
+            self.shared,
+            krate,
+            files,
+            edition,
+            defaults,
+            alloc,
+            out,
+        )
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
@@ -2244,12 +2272,29 @@ struct DagQueue {
     failed: Option<std::string::String>,
 }
 
+/// Computes the per-crate inner parallelism for a host sysroot crate popped from [`DagQueue`]:
+/// when a single bottleneck root (like `core`, with `active_crates == 1`) is the only runnable
+/// crate, it receives 100% of `total_workers` instead of being statically throttled to
+/// `total_workers / 4`; as independent crates unlock (`alloc`, `compiler_builtins`, `std`, ...),
+/// width smoothly divides across `active_crates.clamp(1, dag_workers.min(4))`.
+pub(crate) fn compute_dynamic_per_crate_workers(
+    total_workers: usize,
+    dag_workers: usize,
+    active_crates: usize,
+) -> core::num::NonZeroU32 {
+    let total = total_workers.max(1);
+    let divisor = active_crates.clamp(1, dag_workers.clamp(1, 4));
+    let per_crate_u32 = u32::try_from((total / divisor).max(1)).unwrap_or(1);
+    core::num::NonZeroU32::new(per_crate_u32).unwrap_or(core::num::NonZeroU32::MIN)
+}
+
 fn resolve_missing_sysroot_crates<'tc>(
     cx: &Cx,
     clock: &bstd::clock::Clock,
     sysroot_dir: &Path,
     tc: &Toolchain<'tc, ShelfFile>,
     entries: std::vec::Vec<Option<SharedSysrootCrate>>,
+    worker_budget_override: Option<usize>,
     shared: SharedAlloc<'static>,
 ) -> Result<std::vec::Vec<SharedSysrootCrate>, std::string::String> {
     let tc_crates = tc.crates();
@@ -2326,16 +2371,15 @@ fn resolve_missing_sysroot_crates<'tc>(
     );
     let woken = BlazeSignal::new("native_sysroot.dag_queue.woken");
 
-    let total_workers = usize::try_from(cx.workers()).unwrap_or(1).max(1);
+    let pool_workers = usize::try_from(cx.workers()).unwrap_or(1).max(1);
+    let total_workers = worker_budget_override
+        .map_or(pool_workers, |ov| ov.max(1).min(pool_workers));
     let dag_workers = total_workers.min(left).max(1);
-    let per_crate_u32 = u32::try_from((total_workers / dag_workers.min(4)).max(1)).unwrap_or(1);
-    let per_crate_workers =
-        core::num::NonZeroU32::new(per_crate_u32).unwrap_or(core::num::NonZeroU32::MIN);
 
     let run_worker = |worker_cx: &Cx| {
         let _scratch_guard = SysrootScratchGuard::enter();
         loop {
-            let (at, snapshot_exports) = {
+            let (at, snapshot_exports, per_crate_workers) = {
                 let mut q = queue.lock();
                 let should_wait =
                     |q: &mut DagQueue| q.failed.is_none() && q.left > 0 && q.ready.is_empty() && q.in_flight > 0;
@@ -2359,6 +2403,9 @@ fn resolve_missing_sysroot_crates<'tc>(
                     return;
                 };
                 q.in_flight += 1;
+                let active_crates = q.in_flight.saturating_add(q.ready.len());
+                let per_crate_workers =
+                    compute_dynamic_per_crate_workers(total_workers, dag_workers, active_crates);
                 // Cheap refcount clones of upstream `Mapping`s so the lock is dropped before solve.
                 let mut snap: std::vec::Vec<(CrateItemKey, Mapping)> = std::vec::Vec::with_capacity(n);
                 for (i, slot) in q.exports.iter().enumerate() {
@@ -2368,7 +2415,7 @@ fn resolve_missing_sysroot_crates<'tc>(
                         snap.push((tc_crates[i].key, Mapping::copy(&[])));
                     }
                 }
-                (at, snap)
+                (at, snap, per_crate_workers)
             };
 
             // Coalesce with `Stage::Names` (or disk cache) via `HostSysrootBridge`'s per-crate
@@ -2589,6 +2636,7 @@ pub(crate) fn resolve_or_load_host_sysroot<'tc>(
     tc: &Toolchain<'tc, ShelfFile>,
     producers: &Producers,
     singleflight: Option<&HostSysrootSingleflight>,
+    worker_budget_override: Option<usize>,
     heap: &'static Heap,
 ) -> Result<OwnArc<ResolvedHostSysroot, SharedAlloc<'static>>, std::string::String> {
     let shared = heap.shared();
@@ -2637,8 +2685,15 @@ pub(crate) fn resolve_or_load_host_sysroot<'tc>(
             initial.push(None);
         }
 
-        let resolved_vec =
-            resolve_missing_sysroot_crates(cx, clock, &sysroot_dir, tc, initial, shared)?;
+        let resolved_vec = resolve_missing_sysroot_crates(
+            cx,
+            clock,
+            &sysroot_dir,
+            tc,
+            initial,
+            worker_budget_override,
+            shared,
+        )?;
         let crates = OwnArc::from_slice_in(&resolved_vec, shared);
         Ok(ResolvedHostSysroot { crates, target_cfg })
     };
@@ -2990,5 +3045,21 @@ mod tests {
             "unverified dummy names/items headers must be rejected cleanly on disk load (Rule 74)"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dynamic_sysroot_worker_budget_gives_lone_core_full_width() {
+        use super::compute_dynamic_per_crate_workers;
+        // On an 8-core host with 12 sysroot crates, when `core` is the sole ready root
+        // (`active_crates == 1`), it must receive all 8 workers instead of 8 / 4 = 2.
+        assert_eq!(compute_dynamic_per_crate_workers(8, 8, 1).get(), 8);
+        // Once 2 crates are active in parallel (e.g. `alloc` + `compiler_builtins`), each gets 4.
+        assert_eq!(compute_dynamic_per_crate_workers(8, 8, 2).get(), 4);
+        // Once 4+ leaf crates are active in parallel, width divides cleanly by 4 -> 2 each.
+        assert_eq!(compute_dynamic_per_crate_workers(8, 8, 4).get(), 2);
+        assert_eq!(compute_dynamic_per_crate_workers(8, 8, 7).get(), 2);
+        // Capped `--workers 2` host: lone root gets 2, 2 active crates get 1 each.
+        assert_eq!(compute_dynamic_per_crate_workers(2, 2, 1).get(), 2);
+        assert_eq!(compute_dynamic_per_crate_workers(2, 2, 2).get(), 1);
     }
 }

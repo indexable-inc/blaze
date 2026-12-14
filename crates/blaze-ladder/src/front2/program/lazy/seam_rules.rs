@@ -1308,7 +1308,21 @@ impl<'n> crate::front2::source::Records<'n> {
         site: u32,
         alloc: Alloc<'_>,
     ) -> Result<(u32, u32), PositionGap> {
-        position_of_source_key(self, item, site, alloc)
+        position_of_source_key_with_encloser(self, item, site, None, alloc)
+    }
+
+    /// Places a stored caller site with an optional candidate enclosing top-level/member item key
+    /// (from `local_enclosers_of` or the row's own `tabled` key). For written locals (`INNER`),
+    /// probes only that single encloser first in O(1) before falling back to a crate-wide
+    /// `enclosing_keys` scan.
+    pub fn source_position_with_encloser(
+        &'n self,
+        item: ItemKey,
+        site: u32,
+        encloser: Option<ItemKey>,
+        alloc: Alloc<'_>,
+    ) -> Result<(u32, u32), PositionGap> {
+        position_of_source_key_with_encloser(self, item, site, encloser, alloc)
     }
 }
 
@@ -1318,6 +1332,16 @@ fn position_of_source_key<'n, S: PositionSource<'n>>(
     names: S,
     item: ItemKey,
     site: u32,
+    alloc: Alloc<'_>,
+) -> Result<(u32, u32), PositionGap> {
+    position_of_source_key_with_encloser(names, item, site, None, alloc)
+}
+
+fn position_of_source_key_with_encloser<'n, S: PositionSource<'n>>(
+    names: S,
+    item: ItemKey,
+    site: u32,
+    encloser: Option<ItemKey>,
     alloc: Alloc<'_>,
 ) -> Result<(u32, u32), PositionGap> {
     let first = item.0.to_be_bytes();
@@ -1334,6 +1358,11 @@ fn position_of_source_key<'n, S: PositionSource<'n>>(
     }
     if first[8] & LibKey::INNER == 0 {
         return Err(PositionGap::NoItem);
+    }
+    if let Some(enc) = encloser
+        && let Some(pos) = local_position::in_encloser(names, krate, enc, item, site, alloc)?
+    {
+        return Ok(pos);
     }
     local_position::in_source(names, krate, item, site, alloc)
 }

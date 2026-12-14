@@ -188,6 +188,58 @@ fn collect_all<'n>(
     Ok(())
 }
 
+/// O(1)-body fast path for [`in_source`] when the caller knows a candidate enclosing top-level
+/// or member [`ItemKey`] (e.g. from `local_enclosers_of` or the row's own `tabled` key).
+/// Scans only that single body via [`find`] without calling `names.enclosing_keys(krate)`.
+/// Returns `Ok(None)` when `encloser` belongs to a different crate or does not contain `wanted`
+/// (e.g. an inlined written local from another function), so the caller falls back to [`in_source`].
+pub(super) fn in_encloser<'n, S: PositionSource<'n>>(
+    names: S,
+    krate: usize,
+    encloser: ItemKey,
+    wanted: ItemKey,
+    site: u32,
+    alloc: Alloc<'_>,
+) -> Result<Option<(u32, u32)>, PositionGap> {
+    let enc_first = encloser.0.to_be_bytes();
+    let enc_lib = if let Some(lib) = names.key_beginning(enc_first) {
+        if names.crate_of(lib) != Some(krate) {
+            return Ok(None);
+        }
+        lib
+    } else if let Some(lib) = names.member_beginning(krate, encloser)? {
+        lib
+    } else {
+        return Ok(None);
+    };
+    let Some(top) = Anchor::from_lib(names, enc_lib) else {
+        return Ok(None);
+    };
+    let Some(text) = top.text(names) else {
+        return Ok(None);
+    };
+    let key = names.crate_key(krate).ok_or(PositionGap::NoItem)?;
+    let edition = names.edition_of(krate).ok_or(PositionGap::NoItem)?;
+    let Some((_, old_start)) = find(key, enc_lib, text, edition, Find::Key(wanted), alloc)? else {
+        return Ok(None);
+    };
+    let place = top.placement(names, alloc)?;
+    let start = match place.2 {
+        Start::Copied(_, body) => {
+            find(key, top.lib(), body, edition, Find::Key(wanted), alloc)?
+                .ok_or(PositionGap::NoItem)?
+                .1
+        }
+        _ => old_start,
+    };
+    Ok(Some(position_at(
+        names,
+        place,
+        start.checked_add(site).ok_or(PositionGap::PastText)?,
+        alloc,
+    )?))
+}
+
 /// A written local's key can arrive before its enclosing body is checked.
 pub(super) fn in_source<'n, S: PositionSource<'n>>(
     names: S, krate: usize, wanted: ItemKey, site: u32, alloc: Alloc<'_>,
