@@ -15,8 +15,8 @@ use blaze_emit::opt::{emit_opt_record_with_profile, finish_stream};
 use blaze_emit::opt::direct_isel::{DirectIselError, DirectIselOpts};
 use blaze_emit::{CallMode, EmitError, EmitProfile, RecordEmitError, RoutinePlaces};
 use blaze_export::{
-    CExport, Data, DataPlace, Entry, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
-    ElfLinkMode, IncrementalLayoutConfig, SlotPadding, Tier, TlsRuntime, export_records_par_vec,
+    CExport, Data, DataPlace, Exported, Panic, RecordFunction, RecordsProgramIn, Tier,
+    TlsRuntime, export_records,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::{ContentId, Hasher};
@@ -2026,16 +2026,11 @@ pub fn emit_and_link<'a>(
         });
     }
 
-    let entry = match program.entry_kind {
-        EntryKind::RustMain => Entry::RustMain { main: program.entry_symbol },
-        EntryKind::CMain => Entry::CMain { main: program.entry_symbol },
-    };
-
     let program_in = RecordsProgramIn {
         name: bin_name,
         functions: &record_fns,
         data: &data_entries,
-        entry,
+        entry: program.entry,
         panic: Panic::Abort,
         personality: None,
         tls,
