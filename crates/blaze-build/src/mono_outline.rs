@@ -17,6 +17,7 @@ use blaze_typeck::{
     PNode, PTy, PTys, Pat, PatId, PortableTys, StableHasher, Stmt, StructBase,
 };
 
+use crate::checked_lookup::adjustments;
 use crate::instance::{PtyMap, each_child, type_id_hash};
 use crate::{Adts, BuildError, MonoOutlineTarget, Subst, UsingCap, UsingCapList, copy_written};
 
@@ -478,7 +479,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
 
     // 4. Candidate 1: Root block concrete suffix (`fn f<P: ...>(p: P, ...) { let x = p.as_ref(); <suffix> }`).
     let sig_output_concrete = is_concrete(sig.types, sig.output, owner, alloc);
-    let root_has_adjusts = !adjust_rows(checked, body.root).is_empty();
+    let root_has_adjusts = !adjustments(checked, body.root).is_empty();
     if sig_output_concrete
         && !root_has_adjusts
         && let Some(Expr::Block { stmts, tail, .. }) = body.exprs.get(body.root.ix()).copied()
@@ -680,16 +681,8 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     plan
 }
 
-fn adjust_rows(checked: &Checked<'_>, e: ExprId) -> core::ops::Range<usize> {
-    let col = checked.adjusts.column::<0>();
-    let start = col.partition_point(|&x| x < e);
-    let mut end = start;
-    while end < col.len() && col[end] == e {
-        end += 1;
-    }
-    start..end
-}
-
+// Keep the planner's binary-search selection for repeated expression rows.
+// AIR lowering takes the first row instead.
 fn expr_def(checked: &Checked<'_>, e: ExprId) -> Option<Def> {
     let col = checked.expr_defs.column::<0>();
     col.binary_search(&e).ok().map(|at| checked.expr_defs.column::<1>()[at])
@@ -953,16 +946,15 @@ fn record_pat_effects(
     pat_mutated: &mut [u8],
 ) -> Option<()> {
     // Adjustments taking a borrow/raw-borrow of `e` (e.g. method autoref `p.as_ref()`).
-    let rows = adjust_rows(checked, e);
-    for r in rows {
+    for &kind in adjustments(checked, e).kinds() {
         if matches!(
-            checked.adjusts.column::<1>()[r],
+            kind,
             AdjustKind::Borrow { .. } | AdjustKind::Deref { overloaded: Some(_) }
         ) {
             mark_place_root(body, e, pat_borrowed)?;
         }
         if matches!(
-            checked.adjusts.column::<1>()[r],
+            kind,
             AdjustKind::Borrow { mutbl: blaze_typeck::Mutbl::Mut, .. }
                 | AdjustKind::Deref { overloaded: Some(blaze_typeck::Mutbl::Mut) }
         ) {
@@ -1047,9 +1039,7 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
     if !is_concrete(tys, ety, owner, alloc) {
         return false;
     }
-    let rows = adjust_rows(checked, e);
-    for r in rows {
-        let aty = checked.adjusts.column::<2>()[r];
+    for (_, aty) in adjustments(checked, e).iter() {
         if !is_concrete(tys, aty, owner, alloc) {
             return false;
         }

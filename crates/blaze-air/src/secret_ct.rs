@@ -27,7 +27,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::tys::{
     AirBodyView, AirTy, BinOp, Callee, Local, Operand, PlaceId, PortableTy, PortableTysView, Proj,
-    StmtKind, Unwind, Value as AirValue,
+    StmtKind, Value as AirValue, air_stmt_succs,
 };
 
 const NONE_U32: u32 = u32::MAX;
@@ -1405,64 +1405,6 @@ fn air_value_taint(
         | AirValue::AlignOf(_)
         | AirValue::ThreadLocalAddr(_)
         | AirValue::OffsetOf { .. } => Taint::Public,
-    }
-}
-
-fn air_stmt_succs(body: AirBodyView<'_>, stmt: StmtKind, mut f: impl FnMut(u32)) {
-    match stmt {
-        StmtKind::Goto(next) => f(next.0),
-        StmtKind::SwitchInt { cases, otherwise, .. } => {
-            for case in body.cases.get(cases.range()).unwrap_or(&[]) {
-                f(case.target.0);
-            }
-            f(otherwise.0);
-        }
-        StmtKind::DropPlace { next, unwind, .. }
-        | StmtKind::DropWith { next, unwind, .. }
-        | StmtKind::Assert { next, unwind, .. }
-        | StmtKind::RefineCheck { next, unwind, .. } => {
-            f(next.0);
-            match unwind {
-                Unwind::Cleanup(b) => f(b.0),
-                Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => {}
-            }
-        }
-        StmtKind::CallPoly { next, unwind, .. }
-        | StmtKind::Intrinsic { next, unwind, .. }
-        | StmtKind::InlineAsm { next, unwind, .. } => {
-            if let Some(next) = next {
-                f(next.0);
-            }
-            match unwind {
-                Unwind::Cleanup(b) => f(b.0),
-                Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => {}
-            }
-        }
-        StmtKind::Suspend { resume, drop, .. } => {
-            f(resume.0);
-            f(drop.0);
-        }
-        StmtKind::Nop
-        | StmtKind::Assign { .. }
-        | StmtKind::BorrowPlace { .. }
-        | StmtKind::TwoPhaseActivate(_)
-        | StmtKind::LoadPlace { .. }
-        | StmtKind::StorePlace { .. }
-        | StmtKind::MovePlace { .. }
-        | StmtKind::StorageLive(_)
-        | StmtKind::StorageDead(_)
-        | StmtKind::MakeClosure { .. }
-        | StmtKind::Return
-        | StmtKind::Resume
-        | StmtKind::Unreachable
-        | StmtKind::Assume(_)
-        | StmtKind::SetDiscriminant { .. }
-        | StmtKind::Cancelled
-        | StmtKind::Terminate
-        | StmtKind::FakeRead(_)
-        | StmtKind::Deinit(_)
-        | StmtKind::Defer(_)
-        | StmtKind::TailCall { .. } => {}
     }
 }
 

@@ -4386,6 +4386,19 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
     fuel: EgraphBceFuel,
     alloc: Alloc<'a>,
 ) -> Result<EgraphBceOutput<'a>, StageBOptError> {
+    let (output, stats) = egraph_changes::<P>(view, fuel, alloc)?;
+    Ok(EgraphBceOutput {
+        changed: output.is_some(),
+        func: output.unwrap_or_else(|| view.to_func_in(alloc)),
+        stats,
+    })
+}
+
+pub(super) fn egraph_changes<'a, P: EgraphBcePlantPolicy>(
+    view: View<'_>,
+    fuel: EgraphBceFuel,
+    alloc: Alloc<'a>,
+) -> super::PassResult<'a, EgraphBceStats> {
     verify_in(view, alloc).map_err(|error| StageBOptError::Verify {
         pass: "egraph_bce_entry",
         error,
@@ -4405,11 +4418,7 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
     let n_insts = view.len();
     let n_blocks = view.blocks();
     if n_insts == 0 || n_blocks == 0 {
-        return Ok(EgraphBceOutput {
-            func: view.to_func_in(alloc),
-            stats: EgraphBceStats::default(),
-            changed: false,
-        });
+        return Ok((None, EgraphBceStats::default()));
     }
 
     let mut block_of = guard_vec(with alloc = alloc { Vec::from_elem(0u32, n_insts) }, alloc);
@@ -5328,7 +5337,7 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
     }
 
     if rewrites_left == fuel.max_rewrites - tagphi_promoted && !any_dp_rewrite {
-        return Ok(EgraphBceOutput { func: view.to_func_in(alloc), stats, changed: tagphi_promoted != 0 });
+        return Ok((promoted.map(|(func, _)| func), stats));
     }
 
     // 6. Rebuild verified Stage B `Func` in layout order over reachable blocks with fixups.
@@ -5579,5 +5588,5 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
     }
 
     let func = writer.finish_verified("egraph_bce")?;
-    Ok(EgraphBceOutput { func, stats, changed: true })
+    Ok((Some(func), stats))
 }

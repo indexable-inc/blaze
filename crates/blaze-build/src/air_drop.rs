@@ -6,8 +6,8 @@ use blaze_air::lower_stage_b::{
     DropField, DropFlags, DropPlan, DropProjection, DropState, DropStep, StageBError, VariantDrop,
 };
 use blaze_air::tys::{
-    AirBodyView, AirTy, Block, BorrowKind, Callee, CalleeId, Local, LocalKind, Operand, PlaceId,
-    PortableTy, Proj, Range, StmtKind, SuspendKind, Unwind, Value, VerifiedAirBody,
+    AirTy, Block, BorrowKind, Callee, CalleeId, Local, LocalKind, LoweringView, Operand, PlaceId,
+    PortableTy, Proj, Range, StmtKind, SuspendKind, Unwind, Value, VerifiedLowering,
 };
 use blaze_flow::flow::{
     Block as FlowBlock, BorrowKind as FlowBorrow, Flow, FlowBuilder, Local as FlowLocal,
@@ -129,19 +129,9 @@ impl<A: Allocator> DropAnalysis<A> {
     }
 }
 
-pub(crate) fn analyze<A: Allocator + Copy>(
-    body: VerifiedAirBody<'_>,
-    ground_types: &[PTy],
-    layouts: &mut Layouts<A>,
-    layout_cx: &mut LayoutCx<'_, '_>,
-    adts: &dyn Adts,
-    alloc: A,
-) -> Result<DropAnalysis<A>, BuildError> {
-    analyze_with_coroutine(body, ground_types, layouts, layout_cx, adts, &[], None, alloc)
-}
-
-pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
-    body: VerifiedAirBody<'_>,
+#[cfg(test)]
+fn analyze_with_linear<A: Allocator + Copy>(
+    body: VerifiedLowering<'_>,
     ground_types: &[PTy],
     layouts: &mut Layouts<A>,
     layout_cx: &mut LayoutCx<'_, '_>,
@@ -149,18 +139,19 @@ pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
     linear_locals: &[Local],
     alloc: A,
 ) -> Result<DropAnalysis<A>, BuildError> {
-    analyze_with_coroutine(body, ground_types, layouts, layout_cx, adts, linear_locals, None, alloc)
+    analyze_with_coroutine(body, ground_types, layouts, layout_cx, adts, linear_locals, None, None, alloc)
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit drop-analysis inputs avoid ambient state")]
 pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
-    body: VerifiedAirBody<'_>,
+    body: VerifiedLowering<'_>,
     ground_types: &[PTy],
     layouts: &mut Layouts<A>,
     layout_cx: &mut LayoutCx<'_, '_>,
     adts: &dyn Adts,
     linear_locals: &[Local],
     coroutine_state: Option<Local>,
+    has_drop: Option<bool>,
     alloc: A,
 ) -> Result<DropAnalysis<A>, BuildError> {
     let view = body.view();
@@ -173,11 +164,11 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
         flags: Vec::new_in(alloc),
         affected: Vec::new_in(alloc),
     };
-    if !view
-        .statements
-        .iter()
-        .any(|row| matches!(row.kind, StmtKind::DropPlace { .. } | StmtKind::DropWith { .. }))
-    {
+    if !has_drop.unwrap_or_else(|| {
+        (0..view.stmt_len()).any(|index| {
+            matches!(view.statement_at(index).kind, StmtKind::DropPlace { .. } | StmtKind::DropWith { .. })
+        })
+    }) {
         return Ok(analysis);
     }
     let projection = Projection::new(view, coroutine_state, alloc)?;
@@ -379,7 +370,7 @@ fn children_of(
 }
 
 fn is_coroutine_env_deref(
-    view: AirBodyView<'_>,
+    view: LoweringView<'_>,
     place: PlaceId,
     coroutine_state: Option<Local>,
 ) -> bool {
@@ -392,7 +383,7 @@ fn is_coroutine_env_deref(
         })
 }
 
-fn indirect(view: AirBodyView<'_>, mut place: PlaceId, coroutine_state: Option<Local>) -> bool {
+fn indirect(view: LoweringView<'_>, mut place: PlaceId, coroutine_state: Option<Local>) -> bool {
     loop {
         let row = view.places[place.index()];
         if matches!(row.projection, Some(Proj::Deref))
@@ -405,11 +396,11 @@ fn indirect(view: AirBodyView<'_>, mut place: PlaceId, coroutine_state: Option<L
     }
 }
 
-fn indexed(view: AirBodyView<'_>, place: PlaceId) -> bool {
+fn indexed(view: LoweringView<'_>, place: PlaceId) -> bool {
     has_projection(view, place, |proj| matches!(proj, Proj::Index(_)))
 }
 
-fn has_projection(view: AirBodyView<'_>, mut place: PlaceId, matches: impl Fn(Proj) -> bool) -> bool {
+fn has_projection(view: LoweringView<'_>, mut place: PlaceId, matches: impl Fn(Proj) -> bool) -> bool {
     loop {
         let row = view.places[place.index()];
         if row.projection.is_some_and(&matches) {
@@ -423,7 +414,7 @@ fn has_projection(view: AirBodyView<'_>, mut place: PlaceId, matches: impl Fn(Pr
 }
 
 struct DropAt<'a, A: Allocator> {
-    view: AirBodyView<'a>,
+    view: LoweringView<'a>,
     flow: &'a Flow<A>,
     inits: &'a Inits<A>,
     stmt: FlowStmt,
@@ -743,7 +734,7 @@ struct ObligationRow {
 }
 
 struct Projection<'a, A: Allocator + Copy> {
-    view: AirBodyView<'a>,
+    view: LoweringView<'a>,
     builder: FlowBuilder<A>,
     places: Vec<FlowPlace, A>,
     uncertain: Vec<Option<&'static str>, A>,
@@ -758,12 +749,12 @@ struct Projection<'a, A: Allocator + Copy> {
 }
 
 impl<'a, A: Allocator + Copy> Projection<'a, A> {
-    fn new(view: AirBodyView<'a>, coroutine_state: Option<Local>, alloc: A) -> Result<Self, BuildError> {
+    fn new(view: LoweringView<'a>, coroutine_state: Option<Local>, alloc: A) -> Result<Self, BuildError> {
         // Points double statement IDs. Each source row adds at most five rows.
         const LIMIT: usize = u32::MAX as usize / 10;
         if view.locals.len() >= LIMIT
             || view.places.len() >= LIMIT
-            || view.statements.len() >= LIMIT
+            || view.stmt_len() >= LIMIT
             || view.operands.len() >= LIMIT
             || view.cases.len() >= LIMIT
         {
@@ -993,7 +984,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                 self.builder.assign(env_place, FlowOperand::Const, FlowSpan::default());
             }
             for statement in row.stmts.range() {
-                let row = self.view.statements[statement];
+                let row = self.view.statement_at(statement);
                 let span = FlowSpan { lo: row.span.lo, hi: row.span.hi };
                 self.emit(statement as u32, row.kind, span, linear_locals)?;
             }
@@ -1330,7 +1321,7 @@ mod tests {
             let int = ground.intern(PNode::Int(IntTy::I32)).unwrap();
             let mut layout_cx = LayoutCx { ground: &mut ground, facts: &adts, scratch: alloc };
             let analysis = analyze_with_linear(
-                body, &[int], &mut Layouts::new_in(Global), &mut layout_cx, &adts,
+                body.as_lowering(), &[int], &mut Layouts::new_in(Global), &mut layout_cx, &adts,
                 &[linear_local], Global,
             ).unwrap();
 

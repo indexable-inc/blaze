@@ -247,6 +247,10 @@ pub fn optimize_stage_b_pipeline<'a, D: LoopDependenceOracle, C: CalleeProvider>
     optimize_stage_b_pipeline_with_toggles(view, config, StageBPassToggles::default(), alloc)
 }
 
+/// A missing replacement keeps the input borrowed. Only an owned API boundary
+/// needs to materialize unchanged columns.
+type PassResult<'a, S> = Result<(Option<Func<Alloc<'a>>>, S), StageBOptError>;
+
 pub(crate) fn optimize_stage_b_observed<'a, D, C, E>(
     view: View<'_>,
     config: &StageBOptConfig<'_, D, C>,
@@ -274,8 +278,7 @@ where
     }
 
     let mut stats = StageBOptStats::default();
-    let mut current: Func<Alloc<'a>> = view.to_func_in(alloc);
-    let mut cfg_mutated = false;
+    let mut current: Option<Func<Alloc<'a>>> = None;
     let mut checkpoint =
         |pass: &'static str, view: View<'_>, helpers: &[OutlinedHelper<'a>]| -> Result<(), E> {
             if toggles.verify_each_pass {
@@ -287,99 +290,88 @@ where
 
     // Pass 1: PGO-guided hot inlining at -O2 / -O3.
     if config.opt_level >= OptLevel::O2 && !toggles.disable_pgo_inline {
-        let inlined = pgo_inline_outline::inline_hot_calls(
-            current.view(),
+        let (replacement, hot_inlines) = pgo_inline_outline::inline_changes(
+            current.as_ref().map_or(view, Func::view),
             config.pgo_profile,
             &config.callees,
             config.pgo_config,
             alloc,
         )?;
-        stats.pgo_hot_inlines = inlined.hot_inlines;
-        if inlined.changed {
-            current = inlined.func;
-            cfg_mutated = true;
-        }
-        checkpoint("pgo_inline", current.view(), &[])?;
+        stats.pgo_hot_inlines = hot_inlines;
+        current = replacement.or(current);
+        checkpoint("pgo_inline", current.as_ref().map_or(view, Func::view), &[])?;
     }
 
     // Pass 2: Rust heap temporary elimination and stack-slot coloring at -O2 / -O3.
     if config.opt_level >= OptLevel::O2 && !toggles.disable_rust_mem {
-        let rm = rust_mem_opt::optimize_rust_mem(
-            current.view(), &config.callees, config.rust_mem_config, alloc,
+        let (replacement, rm) = rust_mem_opt::rust_mem_changes::<rust_mem_opt::NoRustMemPlant, C>(
+            current.as_ref().map_or(view, Func::view), &config.callees, config.rust_mem_config, alloc,
         )?;
-        stats.heap2stack_eliminated = rm.stats.heap2stack_eliminated;
-        stats.heapfwd_eliminated = rm.stats.heapfwd_eliminated;
-        stats.stackcolor_slots_merged = rm.stats.stackcolor_slots_merged;
-        stats.stackcolor_bytes_saved = rm.stats.stackcolor_bytes_saved;
-        if rm.changed {
-            current = rm.func;
-            cfg_mutated = true;
-        }
-        checkpoint("rust_mem_opt", current.view(), &[])?;
+        stats.heap2stack_eliminated = rm.heap2stack_eliminated;
+        stats.heapfwd_eliminated = rm.heapfwd_eliminated;
+        stats.stackcolor_slots_merged = rm.stackcolor_slots_merged;
+        stats.stackcolor_bytes_saved = rm.stackcolor_bytes_saved;
+        current = replacement.or(current);
+        checkpoint("rust_mem_opt", current.as_ref().map_or(view, Func::view), &[])?;
     }
 
     // Pass 3: Bounded E-Graph algebraic simplification and bounds-check elimination.
     if !toggles.disable_egraph_bce {
-        let eg = egraph_bce::optimize_egraph_and_bce(current.view(), config.egraph_fuel, alloc)?;
-        stats.egraph_rewrites_applied = eg.stats.egraph_rewrites_applied;
-        stats.verified_rules_applied = eg.stats.verified_rules_applied;
-        stats.bce_checks_eliminated = eg.stats.bce_checks_eliminated;
-        stats.colored_branch_facts_used = eg.stats.colored_branch_facts_used;
-        stats.treewidth_dp_extractions = eg.stats.treewidth_dp_extractions;
-        stats.treewidth_dp_cost_saved = eg.stats.treewidth_dp_cost_saved;
-        stats.treewidth_dp_fallbacks = eg.stats.treewidth_dp_fallbacks;
-        stats.tagphi_promoted = eg.stats.tagphi_promoted;
-        stats.bump_rewrites = eg.stats.bump_rewrites;
-        stats.slicecmp_inlined = eg.stats.slicecmp_inlined;
-        stats.switch_lut_emitted = eg.stats.switch_lut_emitted;
-        if eg.changed {
-            current = eg.func;
-            cfg_mutated = true;
-        }
-        checkpoint("egraph_bce", current.view(), &[])?;
+        let (replacement, eg) = egraph_bce::egraph_changes::<egraph_bce::NoBcePlant>(
+            current.as_ref().map_or(view, Func::view), config.egraph_fuel, alloc,
+        )?;
+        stats.egraph_rewrites_applied = eg.egraph_rewrites_applied;
+        stats.verified_rules_applied = eg.verified_rules_applied;
+        stats.bce_checks_eliminated = eg.bce_checks_eliminated;
+        stats.colored_branch_facts_used = eg.colored_branch_facts_used;
+        stats.treewidth_dp_extractions = eg.treewidth_dp_extractions;
+        stats.treewidth_dp_cost_saved = eg.treewidth_dp_cost_saved;
+        stats.treewidth_dp_fallbacks = eg.treewidth_dp_fallbacks;
+        stats.tagphi_promoted = eg.tagphi_promoted;
+        stats.bump_rewrites = eg.bump_rewrites;
+        stats.slicecmp_inlined = eg.slicecmp_inlined;
+        stats.switch_lut_emitted = eg.switch_lut_emitted;
+        current = replacement.or(current);
+        checkpoint("egraph_bce", current.as_ref().map_or(view, Func::view), &[])?;
     }
 
     // Pass 4: Inner-loop & straight-line SLP CPU auto-vectorizer at -O2 / -O3.
     if config.opt_level >= OptLevel::O2 && !toggles.disable_autovec {
-        let vec_out = cpu_autovec::vectorize_stage_b(
-            current.view(),
+        let (replacement, vec_out) = cpu_autovec::vectorize_changes::<D, cpu_autovec::NoAutovecPlant>(
+            current.as_ref().map_or(view, Func::view),
             config.simd_width,
             &config.dependence_oracle,
             config.autovec_fuel,
             alloc,
         )?;
-        stats.autovec_loops_vectorized = vec_out.stats.autovec_loops_vectorized;
-        stats.autovec_slp_packs = vec_out.stats.autovec_slp_packs;
-        if vec_out.changed {
-            current = vec_out.func;
-            cfg_mutated = true;
-        }
-        checkpoint("autovec", current.view(), &[])?;
+        stats.autovec_loops_vectorized = vec_out.autovec_loops_vectorized;
+        stats.autovec_slp_packs = vec_out.autovec_slp_packs;
+        current = replacement.or(current);
+        checkpoint("autovec", current.as_ref().map_or(view, Func::view), &[])?;
     }
 
     // Pass 5: Cold/panic basic-block outlining for hot-path L1i density.
     // Avoid querying stale block/branch profile indices after earlier CFG rewrites.
     let mut cold_tail_start = None;
     let outlined_helpers = if config.opt_level >= OptLevel::O2 && !toggles.disable_cold_outline {
-        let outline_profile = if cfg_mutated {
+        let outline_profile = if current.is_some() {
             PgoProfileView::default()
         } else {
             config.pgo_profile
         };
-        let outlined = pgo_inline_outline::outline_cold_blocks(
-            current.view(),
+        let outlined = pgo_inline_outline::outline_changes(
+            current.as_ref().map_or(view, Func::view),
             outline_profile,
             &config.callees,
             config.pgo_config,
+            false,
             alloc,
         )?;
         stats.cold_blocks_outlined = outlined.cold_blocks_outlined;
         stats.fastpath_splits = outlined.fastpath_splits;
         stats.sese_cold_outlined = outlined.sese_cold_outlined;
         cold_tail_start = outlined.cold_tail_start;
-        if outlined.changed {
-            current = outlined.func;
-        }
+        current = outlined.func.or(current);
         outlined.outlined_helpers
     } else {
         with alloc = alloc { Vec::new() }
@@ -389,16 +381,16 @@ where
         |helpers| drop_outlined_helpers(helpers, alloc),
     );
     if config.opt_level >= OptLevel::O2 && !toggles.disable_cold_outline {
-        checkpoint("cold_outline", current.view(), outlined_helpers.as_slice())?;
+        checkpoint("cold_outline", current.as_ref().map_or(view, Func::view), outlined_helpers.as_slice())?;
     }
 
-    verify_in(current.view(), alloc).map_err(|error| StageBOptError::Verify {
+    verify_in(current.as_ref().map_or(view, Func::view), alloc).map_err(|error| StageBOptError::Verify {
         pass: "stage_b_pipeline",
         error,
     })?;
 
     Ok(StageBOptOutput {
-        func: current,
+        func: current.unwrap_or_else(|| view.to_func_in(alloc)),
         stats,
         cold_tail_start,
         outlined_helpers: LinearGuard::dismiss(outlined_helpers),
@@ -489,17 +481,9 @@ pub(crate) const fn block_kind_byte(kind: BlockKind) -> u8 {
 
 /// Clones only the metadata tables of `view` into a fresh `Func` with empty op/block columns.
 pub(crate) fn func_with_tables_from<'a>(view: View<'_>, alloc: Alloc<'a>) -> Func<Alloc<'a>> {
-    let mut out = view.to_func_in(alloc);
-    out.ops.clear();
-    out.flags.clear();
-    out.tys.clear();
-    out.data.clear();
-    out.extra.clear();
-    out.attrs.clear();
-    out.locs.clear();
-    out.block_starts.clear();
-    out.block_kinds.clear();
-    out
+    view.tables()
+        .with_ops(&[], &[], &[], &[], &[], &[], &[], &[], &[])
+        .to_func_in(alloc)
 }
 
 /// Shared low-level columnar writer for Stage B `Func<Alloc<'a>>` passes.

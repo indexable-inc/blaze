@@ -61,7 +61,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             ConstKind::Item { item, args } => {
                 let key = *self.air_refs.get(item.index())
                     .ok_or(malformed("an AIR constant with no item identity"))?;
-                let args = self.body.tys().view().list(args)
+                let args = self.body.tys().list(args)
                     .ok_or(malformed("an AIR constant with invalid arguments"))?;
                 let mut ground = Vec::with_capacity_in(args.len(), self.layout_cx.scratch);
                 for arg in args {

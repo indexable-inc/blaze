@@ -427,7 +427,12 @@ impl PortableTys {
     }
 
     pub fn view(&self) -> PortableTysView<'_> {
-        PortableTysView { nodes: &self.nodes, lists: &self.lists, const_bits: &self.const_bits }
+        PortableTysView {
+            owner: Some(self),
+            nodes: &self.nodes,
+            lists: &self.lists,
+            const_bits: &self.const_bits,
+        }
     }
 }
 
@@ -451,14 +456,34 @@ impl core::fmt::Debug for PortableTys {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct PortableTysView<'a> {
+    // Stage B layout callbacks borrow the owning table. Wire records have no owner.
+    owner: Option<&'a PortableTys>,
     nodes: &'a [TyWords],
     lists: &'a [u32],
     const_bits: &'a [[u32; 4]],
 }
 
+impl core::fmt::Debug for PortableTysView<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PortableTysView")
+            .field("nodes", &self.nodes)
+            .field("lists", &self.lists)
+            .field("const_bits", &self.const_bits)
+            .finish()
+    }
+}
+
 impl<'a> PortableTysView<'a> {
+    fn materialize(self) -> PortableTys using alloc: Alloc<'_> {
+        PortableTys {
+            nodes: Vec::from_slice(self.nodes),
+            lists: Vec::from_slice(self.lists),
+            const_bits: Vec::from_slice(self.const_bits),
+        }
+    }
+
     pub fn get(self, ty: AirTy) -> Option<PortableTy> {
         decode_ty_form(*self.nodes.get(ty.index())?)
     }
@@ -1063,9 +1088,41 @@ macro_rules! define_body {
             $(pub $column: &'a [$ty],)*
         }
 
-        impl<'a> AirBodyView<'a> {
+        /// Borrowed Stage A columns. Statement references (including loans) are logical.
+        #[derive(Clone, Copy, Debug)]
+        pub struct LoweringView<'a> {
+            pub tys: PortableTysView<'a>,
+            pub lir: LirTablesView<'a>,
+            pub metadata: ItemMetadata,
+            pub flags: u32,
+            pub origins: u32,
+            pub refs: &'a [RefEntry],
+            pub local_items: &'a [LocalItemEntry],
+            pub data: &'a [u8],
+            /// Logical to physical permutation. Omit for canonical storage.
+            pub stmt_order: Option<&'a [u32]>,
+            $(pub $column: &'a [$ty],)*
+        }
+
+        impl<'a> LoweringView<'a> {
+            pub fn from_air_body_view(view: AirBodyView<'a>) -> Self {
+                Self {
+                    tys: view.tys,
+                    lir: view.lir,
+                    metadata: view.metadata,
+                    flags: view.flags,
+                    origins: view.origins,
+                    refs: view.refs,
+                    local_items: view.local_items,
+                    data: view.data,
+                    stmt_order: None,
+                    $($column: view.$column,)*
+                }
+            }
+
             fn columns(self) -> Columns<'a> {
                 Columns {
+                    stmt_order: self.stmt_order,
                     tys: self.tys,
                     lir: self.lir,
                     metadata: self.metadata,
@@ -1098,6 +1155,7 @@ macro_rules! define_body {
 
         #[derive(Clone, Copy)]
         struct Columns<'a> {
+            stmt_order: Option<&'a [u32]>,
             tys: PortableTysView<'a>,
             lir: LirTablesView<'a>,
             metadata: ItemMetadata,
@@ -1130,11 +1188,7 @@ macro_rules! define_body {
             /// Materialize a body for a pass that will mutate its columns.
             pub fn to_owned(self) -> AirBody using alloc: Alloc<'_> {
                 let body = AirBodyBuilder {
-                    tys: PortableTys {
-                        nodes: Vec::from_slice(self.0.tys.nodes),
-                        lists: Vec::from_slice(self.0.tys.lists),
-                        const_bits: Vec::from_slice(self.0.tys.const_bits),
-                    },
+                    tys: self.0.tys.materialize(),
                     lir: LirMetaRecord::copy(self.0.lir),
                     metadata: self.0.metadata,
                     flags: self.0.flags,
@@ -1190,7 +1244,7 @@ impl AirBody {
 
     pub fn verify(&self) -> Result<VerifiedAirBody<'_>, BodyError> {
         if !self.verified {
-            self.view().columns().verify()?;
+            LoweringView::from_air_body_view(self.view()).columns().verify(None)?;
         }
         Ok(VerifiedAirBody(self))
     }
@@ -1208,9 +1262,149 @@ impl<'a> VerifiedAirBody<'a> {
         self.0.view()
     }
 
+    pub fn as_lowering(&self) -> VerifiedLowering<'a> {
+        VerifiedLowering(LoweringView::from_air_body_view(self.view()))
+    }
+
     pub fn tys(self) -> &'a PortableTys {
         &self.0.body.tys
     }
+}
+
+pub(crate) fn air_stmt_succs(body: AirBodyView<'_>, stmt: StmtKind, mut f: impl FnMut(u32)) {
+    match stmt {
+        StmtKind::Goto(next) => f(next.0),
+        StmtKind::SwitchInt { cases, otherwise, .. } => {
+            for case in body.cases.get(cases.range()).unwrap_or(&[]) {
+                f(case.target.0);
+            }
+            f(otherwise.0);
+        }
+        StmtKind::DropPlace { next, unwind, .. }
+        | StmtKind::DropWith { next, unwind, .. }
+        | StmtKind::Assert { next, unwind, .. }
+        | StmtKind::RefineCheck { next, unwind, .. } => {
+            f(next.0);
+            match unwind {
+                Unwind::Cleanup(b) => f(b.0),
+                Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => {}
+            }
+        }
+        StmtKind::CallPoly { next, unwind, .. }
+        | StmtKind::Intrinsic { next, unwind, .. }
+        | StmtKind::InlineAsm { next, unwind, .. } => {
+            if let Some(next) = next {
+                f(next.0);
+            }
+            match unwind {
+                Unwind::Cleanup(b) => f(b.0),
+                Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => {}
+            }
+        }
+        StmtKind::Suspend { resume, drop, .. } => {
+            f(resume.0);
+            f(drop.0);
+        }
+        StmtKind::Nop
+        | StmtKind::Assign { .. }
+        | StmtKind::BorrowPlace { .. }
+        | StmtKind::TwoPhaseActivate(_)
+        | StmtKind::LoadPlace { .. }
+        | StmtKind::StorePlace { .. }
+        | StmtKind::MovePlace { .. }
+        | StmtKind::StorageLive(_)
+        | StmtKind::StorageDead(_)
+        | StmtKind::MakeClosure { .. }
+        | StmtKind::Return
+        | StmtKind::Resume
+        | StmtKind::Unreachable
+        | StmtKind::Assume(_)
+        | StmtKind::SetDiscriminant { .. }
+        | StmtKind::Cancelled
+        | StmtKind::Terminate
+        | StmtKind::FakeRead(_)
+        | StmtKind::Deinit(_)
+        | StmtKind::Defer(_)
+        | StmtKind::TailCall { .. } => {}
+    }
+}
+
+/// Optional facts collected while building the same body. Leave unknown facts unset.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoweringHints<'a> {
+    /// A DropPlace or DropWith statement occurs.
+    pub has_drop: Option<bool>,
+    /// At least one block is not Normal.
+    pub has_landing: Option<bool>,
+    /// A Suspend or Cancelled statement occurs.
+    pub has_suspend: Option<bool>,
+    /// First Suspend or Cancelled span in logical statement order.
+    pub first_suspend_span: Option<Span>,
+    /// First parentless place in column order for each local, indexed by local.
+    pub root_places: Option<&'a [Option<PlaceId>]>,
+}
+
+impl<'a> LoweringView<'a> {
+    pub fn stmt_len(&self) -> usize {
+        self.statements.len()
+    }
+
+    pub fn statement_at(&self, index: usize) -> &'a Statement {
+        &self.statements[physical_index(self.stmt_order, index)]
+    }
+
+    pub fn operand_ty(&self, op: &Operand) -> AirTy {
+        match *op {
+            Operand::Copy(place) | Operand::Move(place) => self.places[place.index()].ty,
+            Operand::Const(id) => self.consts[id.index()].ty,
+        }
+    }
+}
+
+fn physical_index(order: Option<&[u32]>, index: usize) -> usize {
+    match order {
+        Some(order) => order[index] as usize,
+        None => index,
+    }
+}
+
+/// A borrowed lowering input checked by the Stage A verifier.
+#[derive(Clone, Copy)]
+pub struct VerifiedLowering<'a>(LoweringView<'a>);
+
+impl<'a> VerifiedLowering<'a> {
+    pub fn view(&self) -> LoweringView<'a> {
+        self.0
+    }
+
+    pub fn tys(&self) -> PortableTysView<'a> {
+        self.0.tys
+    }
+
+    /// Only wire-backed types need scratch storage for the layout callback API.
+    pub(crate) fn with_tys<R>(&self, scratch: Alloc<'_>, f: impl FnOnce(&PortableTys) -> R) -> R {
+        if let Some(owner) = self.0.tys.owner {
+            return f(owner);
+        }
+        let tys = with alloc = scratch { self.0.tys.materialize() };
+        let guard = blaze_own::LinearGuard::new(tys, |tys: PortableTys| tys.drop_with(scratch));
+        f(&guard)
+    }
+}
+
+/// Verify without allocation, checking large permutations in bounded windows.
+pub fn verify_lowering<'a>(view: LoweringView<'a>) -> Result<VerifiedLowering<'a>, BodyError> {
+    view.columns().verify(None)?;
+    Ok(VerifiedLowering(view))
+}
+
+/// Check even large permutations in one pass using one scratch bit per statement.
+pub fn verify_lowering_in<'a>(
+    view: LoweringView<'a>,
+    scratch: Alloc<'_>,
+) -> Result<VerifiedLowering<'a>, BodyError> {
+    view.columns().verify(Some(scratch))?;
+    Ok(VerifiedLowering(view))
 }
 
 #[derive(Clone, Copy)]
@@ -1341,8 +1535,66 @@ impl PortableTy {
     }
 }
 
+// Equal length, in-range and injective implies a permutation. Windowing bounds
+// stack usage when callers do not have an allocator.
+fn verify_order(order: &[u32], len: usize, scratch: Option<Alloc<'_>>) -> Result<(), BodyError> {
+    if order.len() != len {
+        return Err(bad_row(BodyColumn::Statements, order.len().min(len)));
+    }
+    const WORDS: usize = 128;
+    let words = len.div_ceil(64);
+    let valid = if words > WORDS && let Some(alloc) = scratch {
+        let mut seen = with alloc = alloc { Vec::from_elem(0u64, words) };
+        let prefix = valid_order_prefix(order, len, 0, &mut seen);
+        seen.drop_with(alloc);
+        prefix
+    } else {
+        // An earlier logical duplicate can belong to a later physical window.
+        // Report the same first invalid row with and without scratch.
+        let mut prefix = len;
+        for start in (0..len).step_by(WORDS * 64) {
+            prefix = valid_order_prefix(&order[..prefix], len, start, &mut [0u64; WORDS]);
+            if prefix <= 1 {
+                break;
+            }
+        }
+        prefix
+    };
+    if valid != len {
+        return Err(bad_row(BodyColumn::Statements, valid));
+    }
+    Ok(())
+}
+
+fn valid_order_prefix(order: &[u32], len: usize, start: usize, seen: &mut [u64]) -> usize {
+    for (logical, &physical) in order.iter().enumerate() {
+        let index = physical as usize;
+        if index >= len {
+            return logical;
+        }
+        let Some(offset) = index.checked_sub(start) else { continue };
+        let Some(word) = seen.get_mut(offset / 64) else { continue };
+        let bit = 1u64 << (offset % 64);
+        if *word & bit != 0 {
+            return logical;
+        }
+        *word |= bit;
+    }
+    order.len()
+}
+
 impl Columns<'_> {
-    fn verify(self) -> Result<(), BodyError> {
+    fn statement_at(&self, logical: usize) -> Option<Statement> {
+        if logical >= self.statements.len() {
+            return None;
+        }
+        self.statements.get(physical_index(self.stmt_order, logical))
+    }
+
+    fn verify(self, scratch: Option<Alloc<'_>>) -> Result<(), BodyError> {
+        if let Some(order) = self.stmt_order {
+            verify_order(order, self.statements.len(), scratch)?;
+        }
         if self.flags & !(record_flags::ALL & !record_flags::STAGE_B) != 0 {
             return Err(BodyError::StageFlags(self.flags));
         }
@@ -1490,7 +1742,7 @@ impl Columns<'_> {
         verify_rows(self.loans, BodyColumn::Loans, |index, loan| {
             place(loan.place)
                 && loan.origin < self.origins
-                && self.statements.get(loan.statement as usize).is_some_and(|row| {
+                && self.statement_at(loan.statement as usize).is_some_and(|row| {
                     matches!(
                         row.kind,
                         StmtKind::BorrowPlace { place, kind, loan: id, .. }
@@ -1520,7 +1772,7 @@ impl Columns<'_> {
         for index in 0..self.blocks.len() {
             let block = self.blocks.get(index).ok_or_else(|| bad_row(BodyColumn::Blocks, index))?;
             for statement in block.stmts.range() {
-                let row = self.statements.get(statement)
+                let row = self.statement_at(statement)
                     .ok_or_else(|| bad_row(BodyColumn::Statements, statement))?;
                 if row.span.lo > row.span.hi
                     || row.kind.is_terminator() != (statement + 1 == block.stmts.end as usize)
@@ -1775,7 +2027,9 @@ macro_rules! air_body_record {
                 return Err(AirBodyRecordError::Header);
             };
             let columns = Columns {
+                stmt_order: None,
                 tys: PortableTysView {
+                    owner: None,
                     nodes: field!(root, AirBodyRecord, nodes).items().as_slice(),
                     lists: field!(root, AirBodyRecord, lists).items().as_slice(),
                     const_bits: field!(root, AirBodyRecord, const_bits).items().as_slice(),
@@ -1789,7 +2043,7 @@ macro_rules! air_body_record {
                 data: field!(root, AirBodyRecord, data).items().as_slice(),
                 $($column: Rows::Wire(field!(root, AirBodyRecord, $column).items().as_slice()),)*
             };
-            columns.verify().map_err(AirBodyRecordError::StageA)?;
+            columns.verify(None).map_err(AirBodyRecordError::StageA)?;
             for entry in columns.local_items {
                 let bytes = &columns.data[entry.body_start as usize..entry.body_end as usize];
                 let header = blaze_format::header(bytes).map_err(AirBodyRecordError::Format)?;
@@ -1985,6 +2239,99 @@ mod tests {
     use blaze_own::{Heap, LinearGuard};
 
     #[test]
+    fn lowering_order_checks_duplicates_beyond_first_bitmap_window() {
+        let alloc = Heap::process().alloc();
+        with alloc = alloc {
+            let len = 8194;
+            let mut order = LinearGuard::new(Vec::with_capacity(len), |v: Vec<u32>| v.drop_with(alloc));
+            order.extend_from_iter((0..len as u32).rev());
+            for scratch in [None, Some(alloc)] {
+                assert_eq!(verify_order(&order, len, scratch), Ok(()));
+            }
+            order[1] = 8193;
+            // A later duplicate in the first window must not mask row 1.
+            order[3] = 8191;
+            for scratch in [None, Some(alloc)] {
+                assert_eq!(verify_order(&order, len, scratch), Err(bad_row(BodyColumn::Statements, 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn lowering_checks_logical_loan_and_terminator_positions() {
+        let alloc = Heap::process().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let unit = types.push(PortableTy::Unit);
+            let mut builder = AirBodyBuilder::new(types);
+            builder.locals.push(LocalDecl {
+                ty: unit, kind: LocalKind::Return, mutable: false, drop_context: None,
+                region_alloc: false,
+            });
+            let place = PlaceId(0);
+            builder.places.push(Place { local: Local(0), parent: None, projection: None, ty: unit });
+            builder.origins = 1;
+            builder.loans.push(LoanDecl { place, kind: BorrowKind::Shared, origin: 0, statement: 0 });
+            let span = Span { lo: 1, hi: 2 };
+            let borrow = Statement {
+                kind: StmtKind::BorrowPlace { dest: place, place, kind: BorrowKind::Shared, loan: 0 },
+                span,
+            };
+            let ret = Statement { kind: StmtKind::Return, span };
+            builder.statements.push(borrow);
+            builder.statements.push(Statement { kind: StmtKind::Nop, span });
+            builder.statements.push(Statement { kind: StmtKind::Nop, span });
+            builder.statements.push(ret);
+            builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 4 }, kind: BlockKind::Normal });
+            let body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
+            let mut view = body.verify().unwrap().as_lowering().view();
+            assert!(view.stmt_order.is_none());
+            let physical = [ret, view.statements[1], borrow, view.statements[2]];
+            view.statements = &physical;
+            view.stmt_order = Some(&[2, 1, 3, 0]);
+            let proof = verify_lowering(view).unwrap();
+            assert_eq!(*proof.view().statement_at(0), borrow);
+            assert_eq!(*proof.view().statement_at(3), ret);
+            assert!(verify_lowering_in(view, alloc).is_ok());
+            assert_eq!(verify_order(&[], 0, None), Ok(()));
+            let empty = LoweringView {
+                statements: &[],
+                stmt_order: Some(&[]),
+                blocks: &[],
+                loans: &[],
+                ..view
+            };
+            assert_eq!(verify_lowering(empty).err(), Some(BodyError::MissingEntry));
+            let loans = [LoanDecl { statement: 4, ..view.loans[0] }];
+            assert_eq!(
+                verify_lowering(LoweringView { loans: &loans, ..view }).err(),
+                Some(bad_row(BodyColumn::Loans, 0)),
+            );
+            let blocks = [
+                BlockDecl { stmts: Range { start: 0, end: 1 }, kind: BlockKind::Normal },
+                BlockDecl { stmts: Range { start: 2, end: 4 }, kind: BlockKind::Normal },
+            ];
+            assert_eq!(
+                verify_lowering(LoweringView { blocks: &blocks, ..view }).err(),
+                Some(bad_row(BodyColumn::Blocks, 1)),
+            );
+            for (order, column, index) in [
+                (&[2, 1, 1, 0][..], BodyColumn::Statements, 2),
+                (&[2, 1, 4, 0][..], BodyColumn::Statements, 2),
+                (&[2, 1, 0][..], BodyColumn::Statements, 3),
+                (&[2, 1, 3, 0, 4][..], BodyColumn::Statements, 4),
+                (&[1, 2, 3, 0][..], BodyColumn::Loans, 0),
+                (&[2, 1, 0, 3][..], BodyColumn::Statements, 2),
+            ] {
+                assert_eq!(
+                    verify_lowering(LoweringView { stmt_order: Some(order), ..view }).err(),
+                    Some(bad_row(column, index)),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn check_rejects_invalid_reference_kinds_and_tls_addresses() {
         let alloc = Heap::process().alloc();
         with alloc = alloc {
@@ -2073,6 +2420,13 @@ mod tests {
                 panic!("expected const generic argument");
             };
             assert_eq!(opened.tys().const_bits(bits), Some(u128::MAX - 7));
+            let direct = proof.as_lowering();
+            direct.with_tys(alloc, |tys| assert!(core::ptr::eq(tys, proof.tys())));
+            let from_wire = verify_lowering(LoweringView { tys: opened.tys(), ..direct.view() }).unwrap();
+            from_wire.with_tys(alloc, |tys| {
+                assert_eq!(tys.get(wide), opened.tys().get(wide));
+                assert_eq!(tys.const_bits(bits), Some(u128::MAX - 7));
+            });
             let start = bytes.as_ptr() as usize;
             let type_address = opened.tys().words().as_ptr() as usize;
             assert!((start..start + bytes.len()).contains(&type_address));

@@ -13,7 +13,7 @@ use blaze_typeck::{
     AdjustKind, AdtKind, ExprId, FmtTrait, FmtUse, List, Mutbl, Name, PNode, PTy, UintTy,
 };
 
-use super::{Lower, ix, malformed};
+use super::{Adjustments, Lower, ix, malformed};
 use crate::{BuildError, FmtPiece};
 
 /// A literal piece's longest length in the one-byte form.
@@ -253,12 +253,12 @@ const fn counts_of(o: Options) -> usize {
     matches!(o.width, Some(Count::Arg)) as usize + matches!(o.precision, Some(Count::Arg)) as usize
 }
 
-struct ArgumentRef<A: Allocator> {
+struct ArgumentRef<'a> {
     expr: ExprId,
     value: Operand,
     /// When both the value and a deref-coerced count use this argument, start the count
     /// chain from the saved `&T` rather than evaluating the expression again.
-    dual_adjustments: Option<Vec<(AdjustKind, PTy), A>>,
+    dual_adjustments: Option<Adjustments<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -290,13 +290,13 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         for &arg in args {
             let adjusts = self.adjustments(arg);
             let dual = matches!(
-                adjusts.as_slice(),
-                [(AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }, _),
-                 (AdjustKind::Deref { overloaded: None }, _), chain @ ..,
-                 (AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }, _)]
-                if !chain.is_empty() && chain.iter().all(|(kind, _)| matches!(kind, AdjustKind::Deref { .. }))
+                adjusts.kinds(),
+                [AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. },
+                 AdjustKind::Deref { overloaded: None }, chain @ ..,
+                 AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }]
+                if !chain.is_empty() && chain.iter().all(|kind| matches!(kind, AdjustKind::Deref { .. }))
             );
-            let value = self.adjusted_operand(arg, if dual { &adjusts[..1] } else { &adjusts })?;
+            let value = self.adjusted_operand(arg, if dual { adjusts.prefix(1) } else { adjusts })?;
             let value = self.freeze(value, arg)?;
             let dual_adjustments = dual.then_some(adjusts);
             refs.push(ArgumentRef { expr: arg, value, dual_adjustments });
@@ -305,7 +305,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let Some(template) = template else {
             // The effect world has checked uses and adjustments. Keep the template's
             // expression identity and argument provenance until native lowering has its bytes.
-            let mut refs_in_use_order = Vec::new_in(self.backing);
+            let mark = self.expr_scratch.operands.len();
             for &use_ in uses {
                 let (reference, pointee) = self.format_argument_ref(&refs, use_)?;
                 if use_.trait_ == FmtTrait::Count {
@@ -316,9 +316,9 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                     let fits = self.test_value(expr, BinOp::Le, Operand::Copy(count), max)?;
                     self.assert(expr, fits, true, AssertKind::User, &[])?;
                 }
-                refs_in_use_order.push(reference);
+                self.expr_scratch.operands.push(reference);
             }
-            let args = self.ops(&refs_in_use_order)?;
+            let args = self.commit_operands(mark)?;
             return self.assign(dest, Value::FormatArgs { template: expr.0, args }, self.span(expr));
         };
 
@@ -383,14 +383,14 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
 
     fn format_argument_ref(
         &mut self,
-        refs: &[ArgumentRef<A>],
+        refs: &[ArgumentRef<'_>],
         use_: FmtUse,
     ) -> Result<(Operand, PTy), BuildError> using alloc: Alloc<'a> {
         let arg = refs.get(use_.arg as usize).ok_or(malformed("a format use past its arguments"))?;
         let value = if use_.trait_ == FmtTrait::Count
             && let Some(adjusts) = &arg.dual_adjustments
         {
-            self.apply_adjustments(arg.expr, arg.value, &adjusts[1..])?
+            self.apply_adjustments(arg.expr, arg.value, adjusts.suffix(1))?
         } else {
             arg.value
         };
@@ -404,7 +404,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         &mut self,
         expr: ExprId,
         uses: &[FmtUse],
-        refs: &[ArgumentRef<A>],
+        refs: &[ArgumentRef<'_>],
         args_field: PointerField,
     ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
         let adt = self.adts.fmt_argument_adt()

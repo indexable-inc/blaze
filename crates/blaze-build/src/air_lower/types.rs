@@ -1,14 +1,21 @@
 use core::alloc::Allocator;
 
 use blaze_air::tys::{
-    AirTy, Callee, ConstKind, ItemId, PortableTy, PortableTys, Range, RefEntry, ref_kind,
+    AirTy, Callee, ConstKind, ItemId, PortableTy, Range, RefEntry, ref_kind,
 };
-use blaze_own::{Alloc, LinearGuard, Vec, replace_linear};
+use blaze_own::{Alloc, Vec};
 use blaze_typeck::infer::assoc_def;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, UintTy};
 
-use super::{Lower, guard, ix, malformed};
+use super::{Lower, ix, malformed};
 use crate::BuildError;
+
+// PortableTys is append-only. Encode the prefix immediately and keep only the suffix
+// starting at the first item reference editable until canonical ItemIds are known.
+pub(super) enum PendingType {
+    Node(PortableTy),
+    Const { ty: AirTy, ground: PTy },
+}
 
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn air_type(&mut self, ground: PTy) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
@@ -27,7 +34,7 @@ using alloc: Alloc<'a> {
         let node =
             self.subst.ground.view().node(ground).map_err(|_| malformed("ground AIR type"))?;
         let depth = depth + 1;
-        let ty = match node {
+        let mut ty = match node {
             PNode::Bool => PortableTy::Bool,
             PNode::Char => PortableTy::Char,
             PNode::Never => PortableTy::Never,
@@ -127,7 +134,12 @@ using alloc: Alloc<'a> {
             PNode::ConstParam(index) => PortableTy::ConstParam(index),
             PNode::ConstValue { ty, bits } => {
                 let ty = self.convert_type(ty, depth)?;
-                let id = self.air.0.tys.push_const(ty, bits);
+                let id = if self.pending_types.is_empty() {
+                    self.air.0.tys.push_const(ty, bits)
+                } else {
+                    self.pending_types.push(PendingType::Const { ty, ground });
+                    AirTy(ix(self.ground_types.len())?)
+                };
                 self.ground_types.push(ground);
                 self.air_types.set(ground, id);
                 return Ok(id);
@@ -160,7 +172,12 @@ using alloc: Alloc<'a> {
                 });
             }
         };
-        let air = self.air.0.tys.push(ty);
+        let air = if self.pending_types.is_empty() && type_items(&mut ty).is_none() {
+            self.air.0.tys.push(ty)
+        } else {
+            self.pending_types.push(PendingType::Node(ty));
+            AirTy(ix(self.ground_types.len())?)
+        };
         self.ground_types.push(ground);
         self.air_types.set(ground, air);
         Ok(air)
@@ -168,15 +185,21 @@ using alloc: Alloc<'a> {
 
     pub(super) fn type_list(&mut self, list: List, depth: u32) -> Result<Range, BuildError>
 using alloc: Alloc<'a> {
-        let view = self.subst.ground.view();
-        let list = view.list(list).map_err(|_| malformed("ground AIR type list"))?;
-        let mut ground = Vec::new_in(self.backing);
-        ground.extend_from_slice(list);
-        let mut children = Vec::new_in(self.backing);
-        for &ty in &ground {
-            children.push(self.convert_type(ty, depth)?);
+        // Recursive conversions can append their own lists before this range starts.
+        // Read one ground handle at a time so no borrow crosses the conversion.
+        let mark = self.type_children.len();
+        for index in 0..self.ground_list(list)?.len() {
+            let ty = self.ground_list(list)?[index];
+            let child = self.convert_type(ty, depth)?;
+            self.type_children.push(child);
         }
-        Ok(self.air.0.tys.push_list(&children))
+        let range = self.air.0.tys.push_list(&self.type_children[mark..]);
+        self.type_children.truncate(mark);
+        Ok(range)
+    }
+
+    fn ground_list(&self, list: List) -> Result<&[PTy], BuildError> {
+        self.subst.ground.view().list(list).map_err(|_| malformed("ground AIR type list"))
     }
 
     pub(super) fn item(&mut self, key: ItemKey, kind: u16) -> Result<ItemId, BuildError>
@@ -203,102 +226,54 @@ using alloc: Alloc<'a> {
 
     pub(super) fn finish_refs(&mut self) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
-        if self.refs.windows(2).all(|pair| pair[0].0 < pair[1].0) {
-            return Ok(());
+        if !self.refs.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            self.canonicalize_refs()?;
         }
-        let mut ordered = Vec::new_in(self.backing);
-        ordered.extend(self.air.0.refs.iter().copied().enumerate());
-        ordered.sort_unstable_by_key(|(_, entry)| entry.fingerprint().0);
+        // Append in discovery order so both type handles and const payload indices
+        // agree with the already encoded prefix and the final type lists.
+        for pending in &self.pending_types {
+            match pending {
+                PendingType::Node(ty) => {
+                    self.air.0.tys.push(*ty);
+                }
+                PendingType::Const { ty, ground } => {
+                    let Ok(PNode::ConstValue { bits, .. }) = self.subst.ground.view().node(*ground) else {
+                        return Err(malformed("AIR const bits"));
+                    };
+                    self.air.0.tys.push_const(*ty, bits);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn canonicalize_refs(&mut self) -> Result<(), BuildError> {
+        self.air.0.refs.sort_unstable_by_key(|row| row.fingerprint().0);
         let mut remap = Vec::new_in(self.backing);
-        remap.resize(ordered.len(), ItemId(0));
-        for (now, &(old, row)) in ordered.iter().enumerate() {
+        remap.resize(self.refs.len(), ItemId(0));
+        for (now, row) in self.air.0.refs.iter().enumerate() {
+            let key = ItemKey(row.fingerprint().0);
+            let old = self
+                .ref_slots
+                .find_by(&self.refs, crate::instance::hash_item_key(key), |&item| item == key)
+                .ok_or(malformed("a missing AIR reference"))?;
             remap[old] = ItemId(ix(now)?);
-            self.air.0.refs[now] = row;
+        }
+        for (now, row) in self.air.0.refs.iter().enumerate() {
             self.refs[now] = ItemKey(row.fingerprint().0);
         }
         self.ref_slots.clear();
         let item = |id: ItemId| remap[id.index()];
-        let mut tys = guard(PortableTys::new(), alloc);
-        let old = self.air.0.tys.view();
-        let mut list = Vec::new_in(self.backing);
-        list.extend(old.list_words().iter().copied().map(AirTy));
-        tys.0.push_list(&list);
-        for at in 0..old.len() {
-            let ty = old.get(AirTy(ix(at)?)).ok_or(malformed("an encoded AIR type"))?;
-            let ty = match ty {
-                PortableTy::Adt { item: id, args } => PortableTy::Adt { item: item(id), args },
-                PortableTy::FnDef { item: id, args } => PortableTy::FnDef { item: item(id), args },
-                PortableTy::Closure { item: id, ordinal, args } => {
-                    PortableTy::Closure { item: item(id), ordinal, args }
+        for pending in &mut self.pending_types {
+            if let PendingType::Node(ty) = pending
+                && let Some((id, member)) = type_items(ty)
+            {
+                *id = item(*id);
+                if let Some(member) = member {
+                    *member = item(*member);
                 }
-                PortableTy::Coroutine { item: id, ordinal, args } => {
-                    PortableTy::Coroutine { item: item(id), ordinal, args }
-                }
-                PortableTy::Opaque { item: id, args } => {
-                    PortableTy::Opaque { item: item(id), args }
-                }
-                PortableTy::Alias { item: id, member, args } => {
-                    PortableTy::Alias { item: item(id), member: item(member), args }
-                }
-                PortableTy::ExTrait { item: id, args } => {
-                    PortableTy::ExTrait { item: item(id), args }
-                }
-                PortableTy::ExProjection { item: id, args, term } => {
-                    PortableTy::ExProjection { item: item(id), args, term }
-                }
-                PortableTy::ExAuto(id) => PortableTy::ExAuto(item(id)),
-                PortableTy::Foreign(id) => PortableTy::Foreign(item(id)),
-                PortableTy::ConstValue { ty, bits } => {
-                    tys.0.push_const(ty, old.const_bits(bits).ok_or(malformed("AIR const bits"))?);
-                    continue;
-                }
-                ty @ (PortableTy::Unit
-                | PortableTy::Bool
-                | PortableTy::Char
-                | PortableTy::Never
-                | PortableTy::I8
-                | PortableTy::I16
-                | PortableTy::I32
-                | PortableTy::I64
-                | PortableTy::I128
-                | PortableTy::Isize
-                | PortableTy::U8
-                | PortableTy::U16
-                | PortableTy::U32
-                | PortableTy::U64
-                | PortableTy::U128
-                | PortableTy::Usize
-                | PortableTy::BitInt { .. }
-                | PortableTy::F16
-                | PortableTy::F32
-                | PortableTy::F64
-                | PortableTy::F128
-                | PortableTy::Str
-                | PortableTy::SharedRef(_)
-                | PortableTy::MutRef(_)
-                | PortableTy::RawConst(_)
-                | PortableTy::RawMut(_)
-                | PortableTy::OutRef(_)
-                | PortableTy::Slice(_)
-                | PortableTy::Array(..)
-                | PortableTy::ArrayGeneric(..)
-                | PortableTy::Tuple(_)
-                | PortableTy::FnPtr { .. }
-                | PortableTy::Future { .. }
-                | PortableTy::DynTrait(_)
-                | PortableTy::Param(_)
-                | PortableTy::ConstParam(_)
-                | PortableTy::Record { .. }
-                | PortableTy::Union(_)
-                | PortableTy::Pattern { .. }
-                | PortableTy::Capability(_)
-                | PortableTy::Secret(_)) => ty,
-            };
-            tys.0.push(ty);
+            }
         }
-        use blaze_own::DropWith;
-        let (tys, _) = LinearGuard::dismiss(tys);
-        replace_linear(&mut self.air.0.tys, tys).drop_with(alloc);
         for callee in self.air.0.callees.iter_mut() {
             *callee = match *callee {
                 Callee::FnItem { item: id, args } => Callee::FnItem { item: item(id), args },
@@ -326,5 +301,62 @@ using alloc: Alloc<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn type_items(ty: &mut PortableTy) -> Option<(&mut ItemId, Option<&mut ItemId>)> {
+    match ty {
+        PortableTy::Alias { item, member, .. } => Some((item, Some(member))),
+        PortableTy::Adt { item, .. }
+        | PortableTy::FnDef { item, .. }
+        | PortableTy::Closure { item, .. }
+        | PortableTy::Coroutine { item, .. }
+        | PortableTy::Opaque { item, .. }
+        | PortableTy::ExTrait { item, .. }
+        | PortableTy::ExProjection { item, .. }
+        | PortableTy::ExAuto(item)
+        | PortableTy::Foreign(item) => Some((item, None)),
+        PortableTy::Unit
+        | PortableTy::Bool
+        | PortableTy::Char
+        | PortableTy::Never
+        | PortableTy::I8
+        | PortableTy::I16
+        | PortableTy::I32
+        | PortableTy::I64
+        | PortableTy::I128
+        | PortableTy::Isize
+        | PortableTy::U8
+        | PortableTy::U16
+        | PortableTy::U32
+        | PortableTy::U64
+        | PortableTy::U128
+        | PortableTy::Usize
+        | PortableTy::BitInt { .. }
+        | PortableTy::F16
+        | PortableTy::F32
+        | PortableTy::F64
+        | PortableTy::F128
+        | PortableTy::Str
+        | PortableTy::SharedRef(_)
+        | PortableTy::MutRef(_)
+        | PortableTy::RawConst(_)
+        | PortableTy::RawMut(_)
+        | PortableTy::OutRef(_)
+        | PortableTy::Slice(_)
+        | PortableTy::Array(..)
+        | PortableTy::ArrayGeneric(..)
+        | PortableTy::Tuple(_)
+        | PortableTy::FnPtr { .. }
+        | PortableTy::Future { .. }
+        | PortableTy::DynTrait(_)
+        | PortableTy::Param(_)
+        | PortableTy::ConstParam(_)
+        | PortableTy::Record { .. }
+        | PortableTy::Union(_)
+        | PortableTy::Pattern { .. }
+        | PortableTy::Capability(_)
+        | PortableTy::Secret(_)
+        | PortableTy::ConstValue { .. } => None,
     }
 }

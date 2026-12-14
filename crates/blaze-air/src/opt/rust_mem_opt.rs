@@ -1221,6 +1221,20 @@ pub(crate) fn optimize_rust_mem_with_policy<'a, P: RustMemOptPlantPolicy, C: Cal
     config: RustMemOptConfig,
     alloc: Alloc<'a>,
 ) -> Result<RustMemOptOutput<'a>, StageBOptError> {
+    let (output, stats) = rust_mem_changes::<P, C>(view, callees, config, alloc)?;
+    Ok(RustMemOptOutput {
+        changed: output.is_some(),
+        func: output.unwrap_or_else(|| view.to_func_in(alloc)),
+        stats,
+    })
+}
+
+pub(super) fn rust_mem_changes<'a, P: RustMemOptPlantPolicy, C: CalleeProvider>(
+    view: View<'_>,
+    callees: &C,
+    config: RustMemOptConfig,
+    alloc: Alloc<'a>,
+) -> super::PassResult<'a, RustMemOptStats> {
     let mut stats = RustMemOptStats::default();
     let forwarded = optimize_heap::<P, C>(view, callees, config, true, &mut stats, alloc)?;
     let input = forwarded.as_ref().map_or(view, |body| body.view());
@@ -1231,7 +1245,5 @@ pub(crate) fn optimize_rust_mem_with_policy<'a, P: RustMemOptPlantPolicy, C: Cal
     } else {
         None
     };
-    let changed = colored.is_some() || promoted.is_some() || forwarded.is_some();
-    let func = colored.or(promoted).or(forwarded).unwrap_or_else(|| view.to_func_in(alloc));
-    Ok(RustMemOptOutput { func, stats, changed })
+    Ok((colored.or(promoted).or(forwarded), stats))
 }

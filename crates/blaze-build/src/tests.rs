@@ -1230,8 +1230,7 @@ fn checked_body_streams_through_the_air_stage_b_entry() {
     assert_eq!(one(&built, &[]), 42);
 }
 
-#[test]
-fn air_stage_b_drops_only_on_the_initializing_branch() {
+fn conditional_drop_case() -> (TestWorld, BodyBuf, ExprId) {
     let alloc = blaze_own::testing::heap().alloc();
     let mut world = TestWorld::new();
     let g = g_world(&mut world);
@@ -1251,6 +1250,13 @@ fn air_stage_b_drops_only_on_the_initializing_branch() {
         Stmt::Let { pat: local, ty: Some(ty), init: None, else_: None },
         Stmt::Expr { expr: branch, semi: true },
     ], None);
+    (world, body, root)
+}
+
+#[test]
+fn air_stage_b_drops_only_on_the_initializing_branch() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let (world, body, root) = conditional_drop_case();
     let view = body.view(MAIN, root);
     let mut infer = InferCtx::new_in(alloc);
     let Outcome::Done(checked) =
@@ -1283,6 +1289,40 @@ fn air_stage_b_drops_only_on_the_initializing_branch() {
     ));
 }
 
+fn union_case(reversed_source: bool) -> (TestWorld, BodyBuf, ExprId) {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    let w_u32 = world.ty(PNode::Uint(UintTy::U32));
+    let w_u8 = world.ty(PNode::Uint(UintTy::U8));
+    let w_bool = world.ty(PNode::Bool);
+    let w_abc = world.types.intern_list(&[w_u32, w_u8, w_bool]).expect("abc list");
+    world.func(MAIN.0, "main", &[PNode::Bool], PNode::Union(w_abc));
+
+    let mut body = BodyBuf::new();
+    let cond_pat = body.bind("cond");
+    with alloc = alloc { body.params.0.push(cond_pat); }
+    let b_u32 = body.types.intern(PNode::Uint(UintTy::U32)).expect("b u32");
+    let b_u8 = body.types.intern(PNode::Uint(UintTy::U8)).expect("b u8");
+    let src_members = if reversed_source { [b_u8, b_u32] } else { [b_u32, b_u8] };
+    let b_src_list = body.types.intern_list(&src_members).expect("src union list");
+    let b_src_ty = body.types.intern(PNode::Union(b_src_list)).expect("src union ty");
+
+    let x_pat = body.bind("x");
+    let cond_e = body.local(cond_pat);
+    let lit_u32 = body.int(0x1234_5678, Some(IntSuffix::Uint(UintTy::U32)));
+    let lit_u8 = body.int(0x5A, Some(IntSuffix::Uint(UintTy::U8)));
+    let (then_val, else_val) = if reversed_source { (lit_u8, lit_u32) } else { (lit_u32, lit_u8) };
+    let then_blk = body.block(&[], Some(then_val));
+    let else_blk = body.block(&[], Some(else_val));
+    let if_expr = body.e(Expr::If { cond: cond_e, then: then_blk, else_: Some(else_blk) });
+    let ret_x = body.local(x_pat);
+    let root = body.block(
+        &[Stmt::Let { pat: x_pat, ty: Some(b_src_ty), init: Some(if_expr), else_: None }],
+        Some(ret_x),
+    );
+    (world, body, root)
+}
+
 #[test]
 fn union_widen_lowers_and_remaps_tags_via_air_interp() {
     use blaze_air::interp::{EvalMem, EvalOutcome, SimVal, eval_stage_b};
@@ -1291,35 +1331,7 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
 
     let run_case = |reversed_source: bool| {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut world = TestWorld::new();
-        let w_u32 = world.ty(PNode::Uint(UintTy::U32));
-        let w_u8 = world.ty(PNode::Uint(UintTy::U8));
-        let w_bool = world.ty(PNode::Bool);
-        let w_abc = world.types.intern_list(&[w_u32, w_u8, w_bool]).expect("abc list");
-        world.func(MAIN.0, "main", &[PNode::Bool], PNode::Union(w_abc));
-
-        let mut body = BodyBuf::new();
-        let cond_pat = body.bind("cond");
-        with alloc = alloc { body.params.0.push(cond_pat); }
-        let b_u32 = body.types.intern(PNode::Uint(UintTy::U32)).expect("b u32");
-        let b_u8 = body.types.intern(PNode::Uint(UintTy::U8)).expect("b u8");
-        let src_members = if reversed_source { [b_u8, b_u32] } else { [b_u32, b_u8] };
-        let b_src_list = body.types.intern_list(&src_members).expect("src union list");
-        let b_src_ty = body.types.intern(PNode::Union(b_src_list)).expect("src union ty");
-
-        let x_pat = body.bind("x");
-        let cond_e = body.local(cond_pat);
-        let lit_u32 = body.int(0x1234_5678, Some(IntSuffix::Uint(UintTy::U32)));
-        let lit_u8 = body.int(0x5A, Some(IntSuffix::Uint(UintTy::U8)));
-        let (then_val, else_val) = if reversed_source { (lit_u8, lit_u32) } else { (lit_u32, lit_u8) };
-        let then_blk = body.block(&[], Some(then_val));
-        let else_blk = body.block(&[], Some(else_val));
-        let if_expr = body.e(Expr::If { cond: cond_e, then: then_blk, else_: Some(else_blk) });
-        let ret_x = body.local(x_pat);
-        let root = body.block(
-            &[Stmt::Let { pat: x_pat, ty: Some(b_src_ty), init: Some(if_expr), else_: None }],
-            Some(ret_x),
-        );
+        let (world, body, root) = union_case(reversed_source);
 
         let view = body.view(MAIN, root);
         let mut infer = InferCtx::new_in(alloc);
@@ -5203,6 +5215,7 @@ mod closures;
 /// A closure environment's layout alone, per place (stage 2 of captures as places).
 mod capture_env;
 
+mod direct_lir;
 mod forms;
 mod projections;
 mod places;
