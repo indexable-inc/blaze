@@ -1,10 +1,13 @@
 //! Native machine-code emission (`blaze-emit`), `bzcode10` sealing (`blaze-tier`), and
 //! standalone Mach-O/ELF linking + structural verification (`blaze-export`).
 
+use blaze_build::compiled_world::{CompiledWorldView, TableView, WorldFnId, WorldItemId};
 use blaze_build::tls::index;
+use blaze_build::{PositionGap, SiteGap};
 use blaze_code::record::{Space, Symbol, Target, TrapSource};
 use blaze_emit::opt::emit_opt_record_with_profile;
 use blaze_emit::{EmitProfile, RoutinePlaces};
+use blaze_expand::PlaceOf;
 use blaze_export::{
     CExport, Data, DataPlace, Entry, Exported, Panic, RecordFunction, RecordsProgramIn, Tier,
     TlsRuntime, export_records,
@@ -12,15 +15,16 @@ use blaze_export::{
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_lir::body::{Bodies, BodyId};
-use blaze_lir::func::{RefId, RefKind};
+use blaze_lir::func::{FnAttrs, RefId, RefKind};
 use blaze_lir::inline::{TRIVIAL, inline_trivial};
 use blaze_lir::{Verified, View, verify_in};
 use blaze_own::{AVec, Alloc, HeapArena};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, read};
 use blaze_tier::{Named, Names, Outside};
+use blaze_typeck::ItemKey;
 
 use crate::error::{BootstrapError, fmt_msg};
-use crate::front::{CompiledFn, CompiledProgram, EntryKind};
+use crate::front::{Binding, CompiledFn, EmitData, EntryKind, HAS_TRAPS};
 use crate::target::TargetSpec;
 
 /// Linked native executable bytes and summary metadata.
@@ -30,51 +34,157 @@ pub struct LinkedBinary<'a> {
     pub function_count: usize,
 }
 
-/// Resolve direct calls against the original bodies, independent of emission order.
-struct BootstrapBodies<'p, 'a> {
-    program: &'p CompiledProgram<'a>,
-    functions: Map<Symbol, &'p CompiledFn<'a>, FixedState, Alloc<'a>>,
+fn source_position(
+    view: &CompiledWorldView<'_, ()>,
+    files: &[Result<&str, SiteGap>],
+    key: u128,
+    site: u32,
+) -> Result<(u32, u32), SiteGap> {
+    let item = ItemKey(key);
+    let id = view.lookup_item(item).ok_or(SiteGap::NoRow { item })?;
+    let row = view.outline(id).ok_or(SiteGap::NoRow { item })?;
+    let source = files.get(row.file_id as usize).copied().ok_or(SiteGap::NoAnchor { item })?;
+    let text = source?;
+    let past = SiteGap::Placement { item, gap: PositionGap::PastText };
+    // A bad relative offset can still land in valid text in the next item.
+    if site > row.span_len {
+        return Err(past);
+    }
+    let at = row.span_start.checked_add(site).ok_or(past)? as usize;
+    let line = PlaceOf::Line.counted(text, at).ok_or(past)?;
+    let column = PlaceOf::Column.counted(text, at).ok_or(past)?;
+    Ok((line, column))
 }
 
-impl Bodies for BootstrapBodies<'_, '_> {
-    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
-        let caller = self.functions.get(&Symbol(from.0))?;
-        let rec = caller.built.func.view().reference(reference);
-        if rec.kind != RefKind::Func as u32 {
-            return None;
-        }
-        let instance = caller.built.refs.get(rec.place as usize)?;
-        if self.program.extern_c_fns.contains_key(&instance.item) {
-            return None;
-        }
-        let key = self.program.instance_keys.get(instance)?;
-        let symbol = self.program.instance_symbols.get(key)?;
-        let callee = self.functions.get(symbol)?;
-        // Trap source indices belong to the emitting function's own table.
-        if !callee.built.traps.is_empty() {
-            return None;
-        }
-        Some((BodyId(symbol.0), callee.built.func.view()))
+/// AIR omits imports. The insertion point counts exactly the foreign places before this one.
+fn resolve_place<'a>(
+    foreign: &[(u32, &'a str)],
+    deps: TableView<'_, WorldFnId>,
+    place: u32,
+) -> Option<Binding<'a>> {
+    match foreign.binary_search_by_key(&place, |entry| entry.0) {
+        Ok(i) => Some(Binding::Foreign(foreign[i].1)),
+        Err(i) => Some(Binding::Local(deps.get(place - i as u32)?)),
     }
 }
 
-struct BootstrapNames<'a, 'b> {
-    callee_names: &'a [Named<'a>],
-    static_symbols: &'a [Named<'a>],
-    vtable_symbols: &'a [Symbol],
-    tls_symbols: &'a [Symbol],
-    runtime: &'a BootstrapDeclares<'b>,
+#[cfg(test)]
+#[test]
+fn mixed_places_preserve_local_order_and_caller_sites() {
+    use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
+
+    let arena = HeapArena::new();
+    let mut world = CompiledWorldBuilder::new_in(arena.alloc());
+    for key in [11, 22] {
+        world.push_outline(OutlineRow {
+            item_key: key, parent_item: u32::MAX, span_start: 2, span_len: 3,
+            ..OutlineRow::default()
+        }).unwrap();
+    }
+    // Two instances of one definition. The position belongs to a different item.
+    for id in 0..2 {
+        world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+        let air = AirRow { fn_id: id, stage_flags: id, ..AirRow::default() };
+        let calls = [WorldFnId(1), WorldFnId(0), WorldFnId(1)];
+        world.push_air(air, &[], if id == 0 { &calls } else { &[] }).unwrap();
+    }
+    let view = world.view().unwrap();
+    let deps = view.fn_emit_view(WorldFnId(0)).unwrap().air_deps;
+    let imports = [(0, "a"), (2, "b"), (3, "c"), (6, "d")];
+    for (place, name) in imports {
+        assert!(matches!(resolve_place(&imports, deps, place), Some(Binding::Foreign(n)) if n == name));
+    }
+    for (place, id) in [(1, 1), (4, 0), (5, 1)] {
+        assert!(matches!(resolve_place(&imports, deps, place), Some(Binding::Local(t)) if t.0 == id));
+    }
+    assert!(resolve_place(&imports, deps, 7).is_none());
+    let mixed = [(1, "external")];
+    assert!(matches!(resolve_place(&mixed, deps, 0), Some(Binding::Local(WorldFnId(1)))));
+    assert!(matches!(resolve_place(&mixed, deps, 1), Some(Binding::Foreign("external"))));
+    assert!(matches!(resolve_place(&mixed, deps, 2), Some(Binding::Local(WorldFnId(0)))));
+    assert_eq!(emission_tier(view.fn_emit_view(WorldFnId(1)).unwrap().air.stage_flags, 0), Tier::Fast);
+    assert_eq!(emission_tier(0, FnAttrs::NAKED), Tier::Fast);
+    assert_eq!(emission_tier(0, 0), Tier::Optimized);
+    assert_eq!(source_position(&view, &[Ok("a\nbcd")], 22, 1), Ok((2, 2)));
+    let gap = SiteGap::NoAnchor { item: ItemKey(22) };
+    assert_eq!(source_position(&view, &[Err(gap)], 22, 1), Err(gap));
+    assert_eq!(source_position(&view, &[Ok("a\nbcd next")], 22, 4), Err(SiteGap::Placement {
+        item: ItemKey(22), gap: PositionGap::PastText,
+    }));
+}
+
+#[derive(Clone, Copy)]
+enum Definition {
+    Function(WorldFnId),
+    Data(Space, u128),
+}
+
+struct BootstrapDeclares<'p, 'a> {
+    view: &'p CompiledWorldView<'p, ()>,
+    program: &'p EmitData<'a>,
+    descriptor: Symbol,
+    getter: Symbol,
+    items: Map<Symbol, Definition, FixedState, Alloc<'p>>,
+}
+
+/// Resolve direct calls against the original bodies, independent of emission order.
+impl Bodies for BootstrapDeclares<'_, '_> {
+    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+        let Some(&Definition::Function(id)) = self.items.get(&Symbol(from.0)) else { return None };
+        let caller = &self.program.functions[id.0 as usize];
+        let rec = caller.func.view().reference(reference);
+        if rec.kind != RefKind::Func as u32 {
+            return None;
+        }
+        let deps = self.view.fn_emit_view(id)?.air_deps;
+        let Binding::Local(to) = resolve_place(caller.foreign, deps, rec.place)? else { return None };
+        // Trap source indices belong to the emitting function's own table.
+        let callee = &self.program.functions[to.0 as usize];
+        let body = callee.func.view();
+        if emission_tier(self.view.air_body(to)?.stage_flags, body.head.attrs) == Tier::Fast {
+            return None;
+        }
+        Some((BodyId(callee.symbol.0), body))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum References<'p, 'a> {
+    Body(&'p CompiledFn<'a>, TableView<'p, WorldFnId>),
+    Tls(&'p [&'p str]),
+}
+
+struct BootstrapNames<'p, 'a> {
+    refs: References<'p, 'a>,
+    runtime: &'p BootstrapDeclares<'p, 'a>,
 }
 
 impl Names for BootstrapNames<'_, '_> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
-        match of {
-            Outside::Func(place) => self.callee_names.get(place as usize).copied(),
-            Outside::Static(place) => self.static_symbols.get(place as usize).copied(),
-            Outside::Vtable(place) => self.vtable_symbols.get(place as usize).copied().map(Named::Symbol),
-            Outside::Tls(place) => self.tls_symbols.get(place as usize).copied().map(Named::Symbol),
-            Outside::TlsDesc => Some(Named::Symbol(self.runtime.descriptor)),
-            Outside::TlsGetter => Some(Named::Symbol(self.runtime.getter)),
+        let program = self.runtime.program;
+        match (self.refs, of) {
+            (_, Outside::TlsDesc) => Some(Named::Symbol(self.runtime.descriptor)),
+            (_, Outside::TlsGetter) => Some(Named::Symbol(self.runtime.getter)),
+            (References::Tls(imports), Outside::Func(place)) => Some(Named::C(*imports.get(place as usize)?)),
+            (References::Tls(_), _) => None,
+            (References::Body(body, deps), Outside::Func(place)) => {
+                match resolve_place(body.foreign, deps, place)? {
+                    Binding::Foreign(name) => Some(Named::C(name)),
+                    Binding::Local(id) => Some(Named::Symbol(program.functions[id.0 as usize].symbol)),
+                }
+            }
+            (References::Body(body, _), Outside::Static(place)) => {
+                program.static_symbols.get(body.statics.get(place as usize)?).copied()
+            }
+            (References::Body(body, _), Outside::Vtable(place)) => {
+                let table = body.vtables.get(place as usize)?;
+                Some(Named::Symbol(*program.vtable_symbols.get(table)?))
+            }
+            (References::Body(body, _), Outside::Tls(place)) => {
+                let key = body.thread_locals.get(place as usize)?;
+                let Some(&Named::Symbol(symbol)) = program.static_symbols.get(key) else { return None };
+                Some(Named::Symbol(symbol))
+            }
         }
     }
 
@@ -83,13 +193,7 @@ impl Names for BootstrapNames<'_, '_> {
     }
 }
 
-struct BootstrapDeclares<'a> {
-    descriptor: Symbol,
-    getter: Symbol,
-    items: Map<Symbol, (Space, u128), FixedState, Alloc<'a>>,
-}
-
-impl Declares for BootstrapDeclares<'_> {
+impl Declares for BootstrapDeclares<'_, '_> {
     fn declared(&self, t: Target) -> Option<Declare<'_>> {
         if t.space == Space::Func && t.symbol == self.getter {
             return Some(Declare { kind: DeclaredKind::TlsGetter, item: 0, name: &[] });
@@ -99,7 +203,14 @@ impl Declares for BootstrapDeclares<'_> {
         }
         // These records go directly to the standalone exporter. Use the
         // canonical linked symbol to distinguish instances of one item.
-        let (symbol, &(space, item)) = self.items.get_key_value(&t.symbol)?;
+        let (symbol, &definition) = self.items.get_key_value(&t.symbol)?;
+        let (space, item) = match definition {
+            Definition::Function(id) => {
+                let row = self.view.fn_emit_view(id)?;
+                (Space::Func, self.view.outline(WorldItemId(row.checked.fn_item))?.item_key)
+            }
+            Definition::Data(space, item) => (space, item),
+        };
         if t.space != space {
             return None;
         }
@@ -113,16 +224,15 @@ impl Declares for BootstrapDeclares<'_> {
     }
 }
 
-// TrapSource ordinals count every unreachable in the original instruction order.
-// Inlining can add unannotated ones and MidOpt can remove dead ones. Neither
-// pass remaps this table, so keep the original LIR for functions that use it.
-fn emission_tier(traps: &[TrapSource]) -> Tier {
-    if traps.is_empty() { Tier::Optimized } else { Tier::Fast }
+// Keep naked assembly intact before the emitter takes its naked-function route.
+fn emission_tier(flags: u32, attrs: u32) -> Tier {
+    if flags & HAS_TRAPS != 0 || attrs & FnAttrs::NAKED != 0 { Tier::Fast } else { Tier::Optimized }
 }
 
 fn emit_record<'s, 'a>(
     func: Verified<'_>,
     names: &BootstrapNames<'_, '_>,
+    tier: Tier,
     traps: &[TrapSource],
     display_name: &str,
     target: TargetSpec,
@@ -134,7 +244,7 @@ fn emit_record<'s, 'a>(
         names,
         &RoutinePlaces::NONE,
         target.machine(),
-        match emission_tier(traps) {
+        match tier {
             Tier::Fast => EmitProfile::Fast,
             Tier::Optimized => EmitProfile::MidOpt,
         },
@@ -158,22 +268,12 @@ fn tls_record<'a>(
     func: Verified<'_>,
     imports: &[&str],
     display_name: &str,
-    runtime: &BootstrapDeclares<'_>,
+    runtime: &BootstrapDeclares<'_, '_>,
     target: TargetSpec,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, BootstrapError<'a>> {
-    let mut callees = AVec::with_capacity_in(imports.len(), alloc);
-    for &name in imports {
-        callees.push(Named::C(name));
-    }
-    let names = BootstrapNames {
-        callee_names: &callees,
-        static_symbols: &[],
-        vtable_symbols: &[],
-        tls_symbols: &[],
-        runtime,
-    };
-    let sealed = emit_record(func, &names, &[], display_name, target, alloc, alloc)?;
+    let names = BootstrapNames { refs: References::Tls(imports), runtime };
+    let sealed = emit_record(func, &names, Tier::Optimized, &[], display_name, target, alloc, alloc)?;
     let mut bytes = AVec::new_in(alloc);
     encode(&sealed, &mut bytes);
     Ok(bytes)
@@ -184,7 +284,8 @@ const EMIT_PROGRESS_INTERVAL: usize = 16_384;
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
 /// Mach-O/ELF executable via `blaze-export`, and structurally verifies the resulting image.
 pub fn emit_and_link<'a>(
-    program: &CompiledProgram<'a>,
+    view: &CompiledWorldView<'_, ()>,
+    program: &EmitData<'a>,
     bin_name: &str,
     target: TargetSpec,
     alloc: Alloc<'a>,
@@ -193,111 +294,75 @@ pub fn emit_and_link<'a>(
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
     let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
-    let mut encoded_records: AVec<'a, AVec<'a, u8>> = AVec::with_capacity_in(fn_count, alloc);
-    let mut symbols: AVec<'a, (Symbol, Tier)> = AVec::with_capacity_in(fn_count, alloc);
+    let mut encoded_records: AVec<'a, (AVec<'a, u8>, Tier)> = AVec::with_capacity_in(fn_count, alloc);
     let mut symbol_names: AVec<'a, (Symbol, &str)> = AVec::with_capacity_in(fn_count, alloc);
     let mut exports: AVec<'a, CExport<'_>> = AVec::new_in(alloc);
 
+    if view.air_bodies().len() as usize != program.functions.len() {
+        return Err(BootstrapError::Emit(fmt_msg(format_args!(
+            "AIR row count {} differs from LIR body count {}", view.air_bodies().len(), program.functions.len(),
+        ), alloc)));
+    }
+    let declarations = HeapArena::new();
     let mut runtime = BootstrapDeclares {
+        view,
+        program,
         descriptor: Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"descriptor").0),
         getter: Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"getter").0),
         items: Map::new(MapOpts {
             hasher: FixedState,
-            alloc,
+            alloc: declarations.alloc(),
             capacity: Some(fn_count + program.statics.len()),
         }),
     };
-    let mut bodies = BootstrapBodies {
-        program,
-        functions: Map::new(MapOpts {
-            hasher: FixedState,
-            alloc,
-            capacity: Some(program.functions.len()),
-        }),
-    };
-    for f in program.functions.iter() {
-        bodies.functions.insert(f.symbol, f);
-        runtime.items.insert(f.symbol, (Space::Func, f.item.0));
+    // Inlining can read a later callee before its own emission turn. Check the
+    // split AIR/LIR trap facts and symbol directory before exposing any body.
+    for (i, f) in program.functions.iter().enumerate() {
+        let id = WorldFnId(i as u32);
+        let air = view.air_body(id).ok_or_else(|| BootstrapError::Emit(fmt_msg(
+            format_args!("missing AIR row for `{}`", f.display_name.as_str()), alloc,
+        )))?;
+        let has_traps = !f.traps.is_empty();
+        if (air.stage_flags & HAS_TRAPS != 0) != has_traps {
+            return Err(BootstrapError::Emit(fmt_msg(
+                format_args!("AIR trap flag disagrees with LIR for `{}`", f.display_name.as_str()), alloc,
+            )));
+        }
+        if runtime.items.insert(f.symbol, Definition::Function(id)).is_some() {
+            return Err(BootstrapError::Emit(fmt_msg(
+                format_args!("duplicate function symbol for `{}`", f.display_name.as_str()), alloc,
+            )));
+        }
     }
     for data in program.statics.iter() {
-        runtime.items.insert(data.symbol, (data.space, data.item.0));
+        let definition = Definition::Data(data.space, data.item.0);
+        if runtime.items.insert(data.symbol, definition).is_some() {
+            return Err(BootstrapError::Emit(fmt_msg(
+                format_args!("duplicate data symbol for {:?}", data.item), alloc,
+            )));
+        }
     }
 
-    // Only the final encoded bytes survive each function. Reuse the arena
-    // for symbol tables, machine emission and record placement.
+    // Only the final encoded bytes survive each function.
     let mut arena = HeapArena::new();
-    for compiled in program.functions.iter() {
+    for (i, compiled) in program.functions.iter().enumerate() {
         arena.reset();
         let scratch = arena.alloc();
-        let mut callee_targets = AVec::with_capacity_in(compiled.built.refs.len(), scratch);
-        for &callee in compiled.built.refs.iter() {
-            if let Some(&c_name) = program.extern_c_fns.get(&callee.item) {
-                callee_targets.push(Named::C(c_name));
-                continue;
-            }
-            let key = program.instance_keys.get(&callee).ok_or_else(|| {
-                BootstrapError::Emit(fmt_msg(
-                    format_args!("missing reachability key for {callee:?} in `{}`", compiled.display_name.as_str()),
-                    alloc,
-                ))
-            })?;
-            let sym = program.instance_symbols.get(key).copied().ok_or_else(|| {
-                BootstrapError::Emit(fmt_msg(
-                    format_args!("missing symbol for {callee:?} ({key:?}) in `{}`", compiled.display_name.as_str()),
-                    alloc,
-                ))
-            })?;
-            callee_targets.push(Named::Symbol(sym));
-        }
-
-        let mut static_syms = AVec::with_capacity_in(compiled.built.statics.len(), scratch);
-        for &st_item in compiled.built.statics.iter() {
-            let sym = program.static_symbols.get(&st_item).copied().ok_or_else(|| {
-                BootstrapError::Emit(fmt_msg(
-                    format_args!("missing static {st_item:?} in `{}`", compiled.display_name.as_str()),
-                    alloc,
-                ))
-            })?;
-            static_syms.push(sym);
-        }
-
-        let mut vtable_symbols = AVec::with_capacity_in(compiled.built.vtables.len(), scratch);
-        for table in compiled.built.vtables.iter() {
-            let symbol = program.vtable_symbols.get(table).copied().ok_or_else(|| {
-                BootstrapError::Emit(fmt_msg(
-                    format_args!("missing vtable {table:?} in `{}`", compiled.display_name.as_str()),
-                    alloc,
-                ))
-            })?;
-            vtable_symbols.push(symbol);
-        }
-        let mut tls_symbols = AVec::with_capacity_in(compiled.built.thread_locals.len(), scratch);
-        for key in compiled.built.thread_locals.iter() {
-            let Some(&Named::Symbol(symbol)) = program.static_symbols.get(key) else {
-                return Err(BootstrapError::Emit(fmt_msg(
-                    format_args!("missing thread-local {key:?} in `{}`", compiled.display_name.as_str()),
-                    alloc,
-                )));
-            };
-            tls_symbols.push(symbol);
-        }
+        let display_name = compiled.display_name.as_str();
+        let row = view.fn_emit_view(WorldFnId(i as u32)).ok_or_else(|| BootstrapError::Emit(fmt_msg(
+            format_args!("missing compiled function {i} for `{display_name}`"), alloc,
+        )))?;
         let names = BootstrapNames {
-            callee_names: &callee_targets,
-            static_symbols: &static_syms,
-            vtable_symbols: &vtable_symbols,
-            tls_symbols: &tls_symbols,
+            refs: References::Body(compiled, row.air_deps),
             runtime: &runtime,
         };
-        let display_name = compiled.display_name.as_str();
         // Only inlining needs the other bodies. MidOpt handles scalar replacement,
         // constant folding and dead code elimination during emission.
-        let original = compiled.built.func.verified();
+        let original = compiled.func.verified();
         let inlined;
-        let tier = emission_tier(&compiled.built.traps);
-        let verified = if tier == Tier::Optimized
-            && callee_targets.iter().any(|target| matches!(target, Named::Symbol(_)))
-        {
-            inlined = inline_trivial(original.view(), BodyId(compiled.symbol.0), &bodies, TRIVIAL, scratch)
+        let tier = emission_tier(row.air.stage_flags, original.view().head.attrs);
+        let verified = if tier == Tier::Optimized && !row.air_deps.is_empty() {
+            inlined = inline_trivial(original.view(), BodyId(compiled.symbol.0), &runtime, TRIVIAL, scratch)
                 .map_err(|err| BootstrapError::Emit(fmt_msg(
                     format_args!("LIR inlining failed for `{display_name}`: {err}"), alloc,
                 )))?;
@@ -311,15 +376,7 @@ pub fn emit_and_link<'a>(
         } else {
             original
         };
-        let sealed = emit_record(
-            verified,
-            &names,
-            &compiled.built.traps,
-            display_name,
-            target,
-            scratch,
-            alloc,
-        )?;
+        let sealed = emit_record(verified, &names, tier, compiled.traps, display_name, target, scratch, alloc)?;
         let mut record_bytes = AVec::new_in(scratch);
         encode(&sealed, &mut record_bytes);
         // The standalone linker needs concrete `Location` fields. Resolve only after
@@ -328,12 +385,12 @@ pub fn emit_and_link<'a>(
             let mut placed = AVec::new_in(scratch);
             let result = blaze_export::materialize_record_bytes(
                 record_bytes.as_slice(),
-                |item, site| program.source_position(item, site),
+                |item, site| source_position(view, &program.files, item, site),
                 &mut placed,
                 scratch,
             ).map_err(|err| {
                 BootstrapError::Record(fmt_msg(
-                    format_args!("caller positions in `{}`: {err:?}", compiled.display_name.as_str()),
+                    format_args!("caller positions in `{display_name}`: {err:?}"),
                     alloc,
                 ))
             })?;
@@ -341,11 +398,10 @@ pub fn emit_and_link<'a>(
                 record_bytes = placed;
             }
         }
-        encoded_records.push(AVec::from_slice_in(record_bytes.as_slice(), alloc));
-        symbols.push((compiled.symbol, tier));
-        symbol_names.push((compiled.symbol, compiled.display_name.as_str()));
-        if let Some(ref cname) = compiled.export_c_name {
-            exports.push(CExport { name: cname.as_str().as_bytes(), symbol: compiled.symbol });
+        encoded_records.push((AVec::from_slice_in(record_bytes.as_slice(), alloc), tier));
+        symbol_names.push((compiled.symbol, display_name));
+        if let Some(cname) = compiled.export_c_name {
+            exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
         }
         // Count compiled functions only. Synthetic TLS records are appended below.
         let encoded = encoded_records.len();
@@ -365,33 +421,33 @@ pub fn emit_and_link<'a>(
         let ender = index::ender(alloc).map_err(|err| BootstrapError::Emit(fmt_msg(
             format_args!("building thread-local destructor: {err:?}"), alloc,
         )))?;
-        encoded_records.push(tls_record(
+        encoded_records.push((tls_record(
             getter.verified(), &index::GETTER_IMPORTS, "tls_getter", &runtime, target, alloc,
-        )?);
-        symbols.push((runtime.getter, emission_tier(&[])));
+        )?, Tier::Optimized));
         symbol_names.push((runtime.getter, "tls_getter"));
-        encoded_records.push(tls_record(
+        encoded_records.push((tls_record(
             ender.verified(), &index::ENDER_IMPORTS, "tls_ender", &runtime, target, alloc,
-        )?);
-        symbols.push((ender_symbol, emission_tier(&[])));
+        )?, Tier::Optimized));
         symbol_names.push((ender_symbol, "tls_ender"));
         Some(TlsRuntime { descriptor: runtime.descriptor, ender: ender_symbol })
     } else {
         None
     };
+    drop(runtime);
+    drop(declarations);
+    drop(arena);
     if trace {
         progress("blaze-bootstrap: phase=validate-records\n")?;
     }
     let mut record_fns: AVec<'_, RecordFunction<'_>> = AVec::with_capacity_in(fn_count, alloc);
-    for (idx, bytes) in encoded_records.iter().enumerate() {
+    for (idx, (bytes, tier)) in encoded_records.iter().enumerate() {
         let view = read(bytes.as_slice()).map_err(|err| {
             BootstrapError::Record(fmt_msg(
                 format_args!("read-back verification failed for record {idx}: {err}"),
                 alloc,
             ))
         })?;
-        let (symbol, tier) = symbols[idx];
-        record_fns.push(RecordFunction { symbol, record: view, tier });
+        record_fns.push(RecordFunction { symbol: symbol_names[idx].0, record: view, tier: *tier });
     }
 
     let mut data_entries: AVec<'_, Data<'_>> = AVec::with_capacity_in(program.statics.len(), alloc);

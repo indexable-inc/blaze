@@ -15,7 +15,7 @@ use blaze_scope::crate_roots::Copied;
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
 use blaze_scope::task::{Loc, Serial};
 use blaze_scope::units::{Origin, UnitCrates};
-use blaze_surface::{PathKind, ScopeError};
+use blaze_surface::{PathKind, ScopeError, Site};
 use blaze_unit_graph::UnitId;
 
 use crate::error::{BootstrapError, fmt_msg};
@@ -275,6 +275,13 @@ pub fn verify_workspace_scopes<'a>(
     crates: &UnitCrates<'_>,
     alloc: Alloc<'a>,
 ) -> Result<ScopeSummary, BootstrapError<'a>> {
+    if names.crates().len() != crates.crates.len() {
+        return Err(BootstrapError::Scope(fmt_msg(
+            format_args!("resolved {} crates for {} inputs", names.crates().len(), crates.crates.len()),
+            alloc,
+        )));
+    }
+    let mut toolchain_crates = 0usize;
     let mut modules = 0usize;
     let mut items = 0usize;
     let mut err_count = 0usize;
@@ -286,15 +293,19 @@ pub fn verify_workspace_scopes<'a>(
         modules += names.modules(k).count();
         items += names.items(k).count();
 
-        if k < crates.toolchain || c.implicit.proc_macro {
+        // The leading toolchain count excludes the proc-macro target's own sysroot.
+        if matches!(crates.crates[k].origin, Origin::Toolchain { .. }) {
+            toolchain_crates += 1;
+            continue;
+        }
+        if c.implicit.proc_macro {
             continue;
         }
         for done in c.done.values() {
-            let mpath = c.path_of(done.scope.module).unwrap_or("<root>");
             for error in done.scope.errors.iter() {
                 err_count += 1;
                 if err_count <= MAX_REPORTED {
-                    format_scope_error(&mut report, c, done.scope.module, mpath, error);
+                    format_scope_error(&mut report, c, done.scope.module, error);
                 }
             }
         }
@@ -310,8 +321,8 @@ pub fn verify_workspace_scopes<'a>(
 
     Ok(ScopeSummary {
         crates: names.crates().len(),
-        toolchain_crates: crates.toolchain,
-        workspace_crates: names.crates().len().saturating_sub(crates.toolchain),
+        toolchain_crates,
+        workspace_crates: names.crates().len() - toolchain_crates,
         modules,
         items,
     })
@@ -320,71 +331,52 @@ pub fn verify_workspace_scopes<'a>(
 fn format_scope_error(
     out: &mut AString<'_>,
     c: &CrateNames<'_>,
-    module: blaze_id::ItemKey,
-    mpath: &str,
+    module: ItemKey,
     error: &ScopeError<&str, blaze_surface::Path<'_, &str>>,
 ) {
+    let site = match error {
+        ScopeError::Import { site, .. } | ScopeError::WiderReexport { site, .. } => Some(Site::Import(*site)),
+        ScopeError::Ambiguous { site, .. } | ScopeError::Inconsistent { site, .. } => Some(*site),
+        ScopeError::Macro { call, .. } | ScopeError::RecursionLimit { call }
+        | ScopeError::Refused { call, .. } => Some(Site::Call(*call)),
+        ScopeError::ExternCrate { .. } | ScopeError::RestrictedNotAncestor { .. }
+        | ScopeError::Duplicate { .. } => None,
+    };
+    let loc = match site {
+        Some(Site::Import(site)) => c.tables.use_locs.get(&site.expansion.unwrap_or(module))
+            .and_then(|locs| locs.get(site.index as usize).copied()),
+        Some(Site::Call(call)) => c.tables.calls.get(&call).map(|src| src.loc),
+        None => None,
+    };
+    write!(out, "  {}: ", c.name).expect("formatting into AString cannot fail");
+    match loc.and_then(|l| c.line_of(l)) {
+        Some((file, line)) => write!(out, "{}:{line}", file.shown).expect("formatting into AString cannot fail"),
+        None => out.push_str(c.path_of(module).unwrap_or("<root>")),
+    }
     match error {
-        ScopeError::Import { site, path, segment, why } => {
-            let fragment = site.expansion.unwrap_or(module);
-            let loc = c
-                .tables
-                .use_locs
-                .get(&fragment)
-                .and_then(|locs| locs.get(site.index as usize).copied());
-            write!(out, "  {}: ", c.name).expect("formatting into AString cannot fail");
-            write_loc(out, c, mpath, loc);
+        ScopeError::Import { path, segment, why, .. } => {
             out.push_str(": unresolved import `");
             write_path(out, path.kind, &path.segments);
             writeln!(out, "` at segment {segment} ({why:?})")
-                .expect("formatting into AString cannot fail");
         }
-        ScopeError::Macro { call, path, segment, why } => {
-            let loc = c.tables.calls.get(call).map(|src| src.loc);
-            write!(out, "  {}: ", c.name).expect("formatting into AString cannot fail");
-            write_loc(out, c, mpath, loc);
+        ScopeError::Macro { path, segment, why, .. } => {
             out.push_str(": unresolved macro `");
             write_path(out, path.kind, &path.segments);
             writeln!(out, "!` at segment {segment} ({why:?})")
-                .expect("formatting into AString cannot fail");
         }
-        ScopeError::ExternCrate { name } => {
-            writeln!(out, "  {}: {mpath}: extern crate `{name}` not found", c.name)
-                .expect("formatting into AString cannot fail");
-        }
+        ScopeError::ExternCrate { name } => writeln!(out, ": extern crate `{name}` not found"),
         ScopeError::RestrictedNotAncestor { path } => {
-            write!(out, "  {}: {mpath}: visibility path `", c.name)
-                .expect("formatting into AString cannot fail");
+            out.push_str(": visibility path `");
             write_path(out, path.kind, &path.segments);
-            out.push_str("` is not an ancestor module\n");
+            writeln!(out, "` is not an ancestor module")
         }
-        ScopeError::Duplicate { ns, name, .. } => {
-            writeln!(out, "  {}: {mpath}: duplicate {ns:?} definition `{name}`", c.name)
-                .expect("formatting into AString cannot fail");
-        }
-        ScopeError::WiderReexport { ns, name, .. } => {
-            writeln!(out, "  {}: {mpath}: re-export of private {ns:?} item `{name}`", c.name)
-                .expect("formatting into AString cannot fail");
-        }
-        ScopeError::Ambiguous { ns, name, kind, .. } => {
-            writeln!(out, "  {}: {mpath}: ambiguous {ns:?} `{name}` ({kind:?})", c.name)
-                .expect("formatting into AString cannot fail");
-        }
-        ScopeError::Inconsistent { ns, name, .. } => {
-            writeln!(out, "  {}: {mpath}: inconsistent {ns:?} resolution for `{name}`", c.name)
-                .expect("formatting into AString cannot fail");
-        }
-        ScopeError::RecursionLimit { call } => {
-            let loc = c.tables.calls.get(call).map(|src| src.loc);
-            write!(out, "  {}: ", c.name).expect("formatting into AString cannot fail");
-            write_loc(out, c, mpath, loc);
-            out.push_str(": macro recursion limit exceeded\n");
-        }
+        ScopeError::Duplicate { ns, name, .. } => writeln!(out, ": duplicate {ns:?} definition `{name}`"),
+        ScopeError::WiderReexport { ns, name, .. } => writeln!(out, ": re-export of private {ns:?} item `{name}`"),
+        ScopeError::Ambiguous { ns, name, kind, .. } => writeln!(out, ": ambiguous {ns:?} `{name}` ({kind:?})"),
+        ScopeError::Inconsistent { ns, name, .. } => writeln!(out, ": inconsistent {ns:?} resolution for `{name}`"),
+        ScopeError::RecursionLimit { .. } => writeln!(out, ": macro recursion limit exceeded"),
         ScopeError::Refused { call, name, why } => {
             use blaze_scope::resolve::{ExpandNote, NamesNote};
-            let loc = c.tables.calls.get(call).map(|src| src.loc);
-            write!(out, "  {}: ", c.name).expect("formatting into AString cannot fail");
-            write_loc(out, c, mpath, loc);
             let failure = c.notes.iter().find_map(|note| match note {
                 NamesNote::Expand { call: key, note: ExpandNote::Failed { failed, .. }, .. }
                     if key == call => Some(failed),
@@ -394,18 +386,9 @@ fn format_scope_error(
                 Some(failed) => writeln!(out, ": macro `{name}` refused ({failed})"),
                 None => writeln!(out, ": macro `{name}` refused ({why:?})"),
             }
-            .expect("formatting into AString cannot fail");
         }
     }
-}
-
-fn write_loc(out: &mut AString<'_>, c: &CrateNames<'_>, mpath: &str, loc: Option<Loc>) {
-    match loc.and_then(|l| c.line_of(l)) {
-        Some((file, line)) => {
-            write!(out, "{}:{line}", file.shown).expect("formatting into AString cannot fail");
-        }
-        None => out.push_str(mpath),
-    }
+    .expect("formatting into AString cannot fail");
 }
 
 fn write_path(out: &mut AString<'_>, kind: PathKind, segments: &[&str]) {

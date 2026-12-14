@@ -37,6 +37,8 @@ pub enum BootstrapError<'a> {
     Typeck(AString<'a>),
     /// Checked body -> AIR -> LIR lowering error (`blaze-build`).
     Build(AString<'a>),
+    /// Compiled-world column construction or validation failed.
+    World(blaze_build::compiled_world::WorldFormatError),
     /// Native machine-code emission error (`blaze-emit`).
     Emit(AString<'a>),
     /// `bzcode10` record declaration, sealing, or read-back error (`blaze-tier`).
@@ -67,6 +69,7 @@ impl fmt::Display for BootstrapError<'_> {
             Self::Front(msg) => write!(f, "front-end error: {msg}"),
             Self::Typeck(msg) => write!(f, "type-check error: {msg}"),
             Self::Build(msg) => write!(f, "AIR/LIR build error: {msg}"),
+            Self::World(err) => write!(f, "compiled world error: {err}"),
             Self::Emit(msg) => write!(f, "machine-code emit error: {msg}"),
             Self::Record(msg) => write!(f, "code record error: {msg}"),
             Self::Export(msg) => write!(f, "executable link error: {msg}"),
@@ -75,6 +78,8 @@ impl fmt::Display for BootstrapError<'_> {
         }
     }
 }
+
+impl core::error::Error for BootstrapError<'_> {}
 
 /// Formats an arbitrary `core::fmt::Arguments` into a caller-allocated `AString`.
 pub fn fmt_msg<'a>(args: fmt::Arguments<'_>, alloc: blaze_own::Alloc<'a>) -> AString<'a> {

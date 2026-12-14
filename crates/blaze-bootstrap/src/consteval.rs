@@ -8,10 +8,10 @@
 
 use blaze_build::layout::{ClosureFacts as BuildClosureFacts, closure_facts};
 use blaze_build::vtable::{VtableKey, VtableRef};
-use blaze_build::{FnTrait, Instance, InstanceKey, instance_key};
+use blaze_build::{BuildError, FnTrait, Instance, InstanceKey, instance_key};
 use blaze_consteval::{ConstRecord, Lits, RecordKey};
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_ids::{ContentId, Hasher};
+use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc};
 use blaze_typeck::zir::TypeckBody;
 use blaze_typeck::{
@@ -37,51 +37,58 @@ pub struct OwnedLits<'a> {
 }
 
 impl<'a> OwnedLits<'a> {
+    fn append(&mut self, literal: &str) -> Result<Range, BuildError> {
+        let what = "literal spelling table exceeds u32 offsets";
+        let start = self.text.len();
+        let end = start.checked_add(literal.len()).ok_or(BuildError::Malformed { what })?;
+        let end = u32::try_from(end).map_err(|_| BuildError::Malformed { what })?;
+        self.text.push_str(literal);
+        Ok(Range { start: start as u32, end })
+    }
+
     /// Extracts every literal expression and literal pattern spelling in sorted `ExprId`/`PatId`
     /// order so `Lits::expr` / `Lits::pat` binary searches succeed in O(log n).
     pub fn from_body(
         zir: &ZirBody<'_, '_>,
         tc_body: &TypeckBody<'_>,
         alloc: Alloc<'a>,
-    ) -> Self {
+    ) -> Result<Self, BuildError> {
         let view = zir.view();
-        let mut text = AString::new_in(alloc);
-        let mut expr_ids = AVec::new_in(alloc);
-        let mut expr_ranges = AVec::new_in(alloc);
-        let mut pat_ids = AVec::new_in(alloc);
-        let mut pat_ranges = AVec::new_in(alloc);
+        let mut lits = Self {
+            text: AString::new_in(alloc),
+            expr_ids: AVec::new_in(alloc),
+            expr_ranges: AVec::new_in(alloc),
+            pat_ids: AVec::new_in(alloc),
+            pat_ranges: AVec::new_in(alloc),
+        };
 
         for (i, expr) in tc_body.exprs.iter().enumerate() {
             if matches!(expr, Expr::Lit(_)) {
-                let eid = ExprId(u32::try_from(i).unwrap_or(u32::MAX));
-                if let Ok(r) = view.expr_range(eid)
-                    && let Ok(lit_text) = view.text_at(r)
-                {
-                    let start = u32::try_from(text.len()).unwrap_or(u32::MAX);
-                    text.push_str(lit_text);
-                    let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
-                    expr_ids.push(eid);
-                    expr_ranges.push(Range { start, end });
-                }
+                let eid = ExprId(u32::try_from(i).map_err(|_| BuildError::Malformed {
+                    what: "a literal expression index exceeds u32",
+                })?);
+                let r = view.expr_range(eid).map_err(|_| BuildError::NoLiteralValue { expr: eid })?;
+                let text = view.text_at(r).map_err(|_| BuildError::NoLiteralValue { expr: eid })?;
+                let range = lits.append(text)?;
+                lits.expr_ids.push(eid);
+                lits.expr_ranges.push(range);
             }
         }
 
         for (i, pat) in tc_body.pats.iter().enumerate() {
             if matches!(pat, Pat::Lit(_) | Pat::NegLit(_)) {
-                let pid = PatId(u32::try_from(i).unwrap_or(u32::MAX));
-                if let Ok(r) = view.pat_range(pid)
-                    && let Ok(lit_text) = view.text_at(r)
-                {
-                    let start = u32::try_from(text.len()).unwrap_or(u32::MAX);
-                    text.push_str(lit_text);
-                    let end = u32::try_from(text.len()).unwrap_or(u32::MAX);
-                    pat_ids.push(pid);
-                    pat_ranges.push(Range { start, end });
-                }
+                let pid = PatId(u32::try_from(i).map_err(|_| BuildError::Malformed {
+                    what: "a literal pattern index exceeds u32",
+                })?);
+                let r = view.pat_range(pid).map_err(|_| BuildError::NoPatValue { pat: pid })?;
+                let text = view.text_at(r).map_err(|_| BuildError::NoPatValue { pat: pid })?;
+                let range = lits.append(text)?;
+                lits.pat_ids.push(pid);
+                lits.pat_ranges.push(range);
             }
         }
 
-        Self { text, expr_ids, expr_ranges, pat_ids, pat_ranges }
+        Ok(lits)
     }
 
     pub fn lend(&self) -> Lits<'_> {
@@ -114,7 +121,7 @@ pub struct CheckedBodyEntry<'a> {
     pub lits: OwnedLits<'a>,
     /// Precomputed `blaze-build` closure facts `(kind, sig, env)` per closure ordinal in
     /// `capture_tys`, built via `blaze_build::layout::closure_facts`.
-    pub build_closures: AVec<'a, Option<(FnTrait, PTy, PTy)>>,
+    pub build_closures: AVec<'a, (FnTrait, PTy, PTy)>,
     // Async closures use CLOSURE_BASE + closure ordinal, disjoint from async blocks.
     pub(crate) coroutines: Map<u32, Coroutine<'a>, FixedState, Alloc<'a>>,
     pub capture_tys: PortableTys<'a>,
@@ -129,30 +136,20 @@ impl<'a> CheckedBodyEntry<'a> {
         checked: Checked<'a>,
         generics: u32,
         alloc: Alloc<'a>,
-    ) -> Result<Self, blaze_build::BuildError> {
-        let mut h = Hasher::new("blaze-bootstrap body text 1");
-        h.update(text.as_bytes());
-        let hash = h.finish();
-        let lits = OwnedLits::from_body(&zir, &tc_body, alloc);
+    ) -> Result<Self, BuildError> {
+        let hash = ContentId::of("blaze-bootstrap body text 1", text.as_bytes());
+        let lits = OwnedLits::from_body(&zir, &tc_body, alloc)?;
 
         let closure_count = checked.closures.len();
         let mut build_closures = AVec::with_capacity_in(closure_count, alloc);
         let mut capture_tys = PortableTys::new_in(alloc);
         let bv = tc_body.view(body_tys.view());
-        if closure_count > 0 {
-            for ord in 0..closure_count {
-                let ord_u32 = u32::try_from(ord).unwrap_or(u32::MAX);
-                let facts = closure_facts(
-                    &bv,
-                    &checked,
-                    ord_u32,
-                    generics,
-                    &mut capture_tys,
-                    alloc,
-                )
-                .ok();
-                build_closures.push(facts);
-            }
+        for ord in 0..closure_count {
+            let ordinal = u32::try_from(ord).map_err(|_| BuildError::Malformed {
+                what: "a closure ordinal exceeds u32",
+            })?;
+            let facts = closure_facts(&bv, &checked, ordinal, generics, &mut capture_tys, alloc)?;
+            build_closures.push(facts);
         }
 
         let mut coroutines = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
@@ -185,7 +182,7 @@ impl<'a> CheckedBodyEntry<'a> {
     }
 
     pub fn build_closure_facts(&self, ordinal: u32) -> Option<BuildClosureFacts<'_>> {
-        let (kind, sig, env) = self.build_closures.get(ordinal as usize).copied().flatten()?;
+        let &(kind, sig, env) = self.build_closures.get(ordinal as usize)?;
         Some(BuildClosureFacts {
             types: self.capture_tys.view(),
             kind,
@@ -198,13 +195,10 @@ impl<'a> CheckedBodyEntry<'a> {
 /// Evaluated constant/static record store shared between `World`, `ConstWorld`, `LayoutFacts`,
 /// `Adts`, and `codegen`.
 pub struct ConstStore<'a> {
-    alloc: Alloc<'a>,
     /// Evaluated `ConstRecord`s keyed by `RecordKey::of(instance_key)`.
     pub records: Map<RecordKey, ConstRecord<Alloc<'a>>, FixedState, Alloc<'a>>,
     /// Raw bits for non-generic scalar constants, at the full width of `PNode::ConstValue`.
     pub scalar_bits: Map<ItemKey, u128, FixedState, Alloc<'a>>,
-    /// Evaluated `bool` values for `where const` conditions keyed by `RecordKey`.
-    pub const_bools: Map<RecordKey, bool, FixedState, Alloc<'a>>,
     /// Evaluated explicit enum variant discriminants `(adt_key, variant_idx) -> i128`.
     pub discriminants: Map<(ItemKey, u32), i128, FixedState, Alloc<'a>>,
     /// Synthetic anonymous const item key for each explicit enum discriminant `(adt, variant)`.
@@ -218,10 +212,8 @@ pub struct ConstStore<'a> {
 impl<'a> ConstStore<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
-            alloc,
             records: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(256) }),
             scalar_bits: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
-            const_bools: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
             discriminants: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             explicit_discr_items: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             fn_instances: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
@@ -252,33 +244,7 @@ impl<'a> ConstStore<'a> {
         if is_non_generic && let Some(bits) = decode_scalar_bits(&rec) {
             self.scalar_bits.insert(item, bits);
         }
-        if let Some(b) = decode_scalar_bool(&rec) {
-            self.const_bools.insert(key, b);
-        }
         self.records.insert(key, rec);
-    }
-
-    /// Looks up a previously evaluated record by `(item, args)` over `ground`.
-    pub fn record_of_args(
-        &self,
-        item: ItemKey,
-        args: &[PTy],
-        ground: &PortableTys<'_>,
-    ) -> Option<&ConstRecord<Alloc<'a>>> {
-        let mut scratch_tys = ground.fork_in(self.alloc).ok()?;
-        let list = scratch_tys.intern_list(args).ok()?;
-        let key = Self::key_of(item, list, &scratch_tys, self.alloc)?;
-        self.records.get(&key)
-    }
-
-    /// Looks up a previously evaluated non-generic record by `item` (empty args).
-    pub fn record_of_item(
-        &self,
-        item: ItemKey,
-        ground: &PortableTys<'_>,
-    ) -> Option<&ConstRecord<Alloc<'a>>> {
-        let key = Self::key_of(item, List::EMPTY, ground, self.alloc)?;
-        self.records.get(&key)
     }
 }
 
@@ -310,4 +276,35 @@ pub fn decode_scalar_bool<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Op
         [1] => Some(true),
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn boolean_requires_one_unrelocated_zero_or_one() {
+    use blaze_consteval::{DataRecord, DataReloc, DataTarget};
+
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let mut record = ConstRecord {
+        key: RecordKey(ContentId([0; 32])),
+        data: DataRecord::literal(&[0], alloc),
+        reads: AVec::new_in(alloc),
+        fns: AVec::new_in(alloc),
+        vtables: AVec::new_in(alloc),
+        type_ids: AVec::new_in(alloc),
+    };
+    assert_eq!(decode_scalar_bool(&record), Some(false));
+    record.data.allocs[0].bytes[0] = 1;
+    assert_eq!(decode_scalar_bool(&record), Some(true));
+    record.data.allocs[0].bytes[0] = 2;
+    assert_eq!(decode_scalar_bool(&record), None);
+    record.data.allocs[0].bytes[0] = 0;
+    record.data.allocs[0].relocs.push(DataReloc { offset: 0, target: DataTarget::Local(0) });
+    assert_eq!(decode_scalar_bool(&record), None);
+    record.data = DataRecord::literal(&[1, 0], alloc);
+    assert_eq!(decode_scalar_bool(&record), None);
+    record.data.allocs[0].bytes.clear();
+    assert_eq!(decode_scalar_bool(&record), None);
+    record.data.allocs.clear();
+    assert_eq!(decode_scalar_bool(&record), None);
 }
