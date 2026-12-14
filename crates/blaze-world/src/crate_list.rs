@@ -64,10 +64,15 @@ const MAGIC: &[u8; 4] = b"BZCL";
 /// bstd]`, 20 bytes, `HEADER_LEN = 64`); a version-8 list is refused by name and made again.
 /// 10: the [`ENV_GIT`] flag (a git dependency sees `/repo/<dir>`, D230), its dir in the
 /// member's dir slot; a version-9 list is refused by name and made again.
-pub const VERSION: u16 = 10;
+/// 11: deduplicated `cfg_atoms` (`CFG_ATOM = 20`) and per-row `cfg_refs` (`u32`) tables so plan
+/// time evaluates full unit cfgs (`target_arch`, `target_os`, `feature = ".."`, `unix`, `test`,
+/// etc.) directly from the list; a version-10 list is refused by name and made again.
+pub const VERSION: u16 = 11;
 /// magic 4, version 2, pad 2, `n` 4, `d` 4, heap 4, sysroot 20, `t` 4, `c` 4, `m` 4, `u` 4,
-/// `q` 4, `p` 4.
-pub const HEADER_LEN: usize = 64;
+/// `q` 4, `p` 4, `a` (cfg_atoms) 4, `r` (cfg_refs) 4.
+pub const HEADER_LEN: usize = 72;
+/// One deduplicated cfg atom: name 8, has_val 1 (`0` or `1`), pad 3, val 8.
+pub const CFG_ATOM: usize = 20;
 /// A build-script module: row 4, placement 1 (its maker's byte, never 0), pad 3, subject 32,
 /// the script's root file (package-relative) 8.
 pub const MODULE: usize = 48;
@@ -110,8 +115,8 @@ const SOURCE: u8 = 2;
 /// member's dir 8, env flags 1 ([`ENV_PACKAGE`] ..), pad 3, then the package's metadata: 8
 /// strings of 8 in `PackageMetaVars::NAMES`' order (all `""` without [`ENV_META`]), then the
 /// package's binaries 8 (blaze-scope `BinNames`, joined by `\n`; `""` for a crate not a test or
-/// bench).
-pub const ROW: usize = 216;
+/// bench), then the crate's cfg_refs range 8 (`from: u32, len: u32`).
+pub const ROW: usize = 224;
 /// Where a row's flags byte is ([`TEST`], [`PUBLIC`] ..): after the key, the five ranges and the
 /// side.
 pub const FLAGS_AT: usize = 65;
@@ -121,6 +126,8 @@ pub const ENV_AT: usize = 100;
 const META_AT: usize = 144;
 /// Where a row's package binaries are (after the 8 metadata strings).
 const BIN_EXES_AT: usize = META_AT + 64;
+/// Where a row's `cfg_refs` `(from, len)` pair starts.
+const CFG_REFS_AT: usize = BIN_EXES_AT + 8;
 
 /// The crate has a package (name and version at 108, 116); a toolchain crate has none.
 const ENV_PACKAGE: u8 = 1;
@@ -355,6 +362,31 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
     let mut row_of: AVec<'_, u32> = AVec::with_capacity_in(n, alloc);
     row_of.extend((0..n).map(|at| at as u32));
     let mut heap: AVec<'_, u8> = AVec::new_in(alloc);
+    // Deduplicated sorted table of all `(name, Option<val>)` cfg atoms across all rows (rule 25).
+    let mut unique_atoms: AVec<'_, (&str, Option<&str>)> = AVec::new_in(alloc);
+    for c in crates.iter() {
+        for &(name, val) in c.input.cfg.iter() {
+            unique_atoms.push((name, val));
+        }
+    }
+    unique_atoms.sort_unstable();
+    unique_atoms.dedup();
+    u32_of(unique_atoms.len(), "cfg atom count")?;
+    let mut cfg_atoms: AVec<'_, u8> = AVec::with_capacity_in(unique_atoms.len() * CFG_ATOM, alloc);
+    for &(name, val) in unique_atoms.iter() {
+        cfg_atoms.extend_from_slice(&text(name, &mut heap)?);
+        match val {
+            Some(v) => {
+                cfg_atoms.extend_from_slice(&[1, 0, 0, 0]);
+                cfg_atoms.extend_from_slice(&text(v, &mut heap)?);
+            }
+            None => {
+                cfg_atoms.extend_from_slice(&[0; 12]);
+            }
+        }
+    }
+    let mut cfg_refs: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut row_cfg_idx: AVec<'_, u32> = AVec::new_in(alloc);
     let mut rows: AVec<'_, u8> = AVec::with_capacity_in(n * ROW, alloc);
     let mut deps: AVec<'_, u8> = AVec::new_in(alloc);
     let mut d = 0usize;
@@ -450,6 +482,21 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
             rows.extend_from_slice(&text(value, &mut heap)?);
         }
         rows.extend_from_slice(&text(env.bin_exes.joined(), &mut heap)?);
+        row_cfg_idx.clear();
+        for &(name, val) in c.input.cfg.iter() {
+            if let Ok(idx) = unique_atoms.binary_search(&(name, val)) {
+                row_cfg_idx.push(idx as u32);
+            }
+        }
+        row_cfg_idx.sort_unstable();
+        row_cfg_idx.dedup();
+        let cfg_from = u32_of(cfg_refs.len() / 4, "cfg ref count")?;
+        let cfg_len = u32_of(row_cfg_idx.len(), "cfg ref count")?;
+        rows.extend_from_slice(&cfg_from.to_le_bytes());
+        rows.extend_from_slice(&cfg_len.to_le_bytes());
+        for &idx in row_cfg_idx.iter() {
+            cfg_refs.extend_from_slice(&idx.to_le_bytes());
+        }
     }
     // The trees past the checkout, in the world's order (tree `k` is pack `k - 1`).
     let (packs, origins) = (world.texts.packs(), world.texts.origins());
@@ -535,7 +582,7 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
     if unsorted {
         return Err(ListError::Form { what: "the macros are not strictly by subject", at: 0 });
     }
-    let tables = by_key.len() + modules.len() + runs.len() + producers.len() + macros.len();
+    let tables = by_key.len() + modules.len() + runs.len() + producers.len() + macros.len() + cfg_atoms.len() + cfg_refs.len();
     let mut out: AVec<'a, u8> = AVec::with_capacity_in(HEADER_LEN + rows.len() + deps.len() + trees.len() + corrected.len() + tables + heap.len(), alloc);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -552,6 +599,8 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
     out.extend_from_slice(&u32_of(runs.len() / RUN, "run count")?.to_le_bytes());
     out.extend_from_slice(&u32_of(producers.len() / SUBJECT, "producer count")?.to_le_bytes());
     out.extend_from_slice(&u32_of(macros.len() / SUBJECT, "macro count")?.to_le_bytes());
+    out.extend_from_slice(&u32_of(unique_atoms.len(), "cfg atom count")?.to_le_bytes());
+    out.extend_from_slice(&u32_of(cfg_refs.len() / 4, "cfg ref count")?.to_le_bytes());
     out.extend_from_slice(&rows);
     out.extend_from_slice(&deps);
     out.extend_from_slice(&trees);
@@ -561,6 +610,8 @@ pub fn encode_with<'a>(world: &World<'_>, facts: &dyn ListFacts, alloc: Alloc<'a
     out.extend_from_slice(&runs);
     out.extend_from_slice(&producers);
     out.extend_from_slice(&macros);
+    out.extend_from_slice(&cfg_atoms);
+    out.extend_from_slice(&cfg_refs);
     out.extend_from_slice(&heap);
     Ok(out)
 }
@@ -607,6 +658,8 @@ pub struct CrateList<'b> {
     runs: &'b [u8],
     producers: &'b [u8],
     macros: &'b [u8],
+    cfg_atoms: &'b [u8],
+    cfg_refs: &'b [u8],
     heap: &'b str,
     n: usize,
     sysroot: [u32; 5],
@@ -654,6 +707,8 @@ impl<'b> CrateList<'b> {
         let u = le32(bytes, 52) as usize;
         let q = le32(bytes, 56) as usize;
         let p = le32(bytes, 60) as usize;
+        let a = le32(bytes, 64) as usize;
+        let cr = le32(bytes, 68) as usize;
         let after = |start: usize, count: usize, size: usize, at: usize| {
             count.checked_mul(size).and_then(|len| start.checked_add(len)).ok_or(form("a table's length overflows", at))
         };
@@ -666,10 +721,12 @@ impl<'b> CrateList<'b> {
         let runs_end = after(modules_end, u, RUN, 52)?;
         let producers_end = after(runs_end, q, SUBJECT, 56)?;
         let macros_end = after(producers_end, p, SUBJECT, 60)?;
-        if macros_end.checked_add(h) != Some(bytes.len()) {
+        let cfg_atoms_end = after(macros_end, a, CFG_ATOM, 64)?;
+        let cfg_refs_end = after(cfg_atoms_end, cr, 4, 68)?;
+        if cfg_refs_end.checked_add(h) != Some(bytes.len()) {
             return Err(form("the lengths do not add up to the bytes", 16));
         }
-        let heap = core::str::from_utf8(&bytes[macros_end..]).map_err(|_| form("the string heap is not UTF-8", macros_end))?;
+        let heap = core::str::from_utf8(&bytes[cfg_refs_end..]).map_err(|_| form("the string heap is not UTF-8", cfg_refs_end))?;
         let mut sysroot = [NONE; 5];
         for (i, s) in sysroot.iter_mut().enumerate() {
             *s = le32(bytes, 20 + 4 * i);
@@ -687,6 +744,8 @@ impl<'b> CrateList<'b> {
             runs: &bytes[modules_end..runs_end],
             producers: &bytes[runs_end..producers_end],
             macros: &bytes[producers_end..macros_end],
+            cfg_atoms: &bytes[macros_end..cfg_atoms_end],
+            cfg_refs: &bytes[cfg_atoms_end..cfg_refs_end],
             heap,
             n,
             sysroot,
@@ -736,6 +795,35 @@ impl<'b> CrateList<'b> {
             }
             if row[FLAGS_AT] & !FLAGS != 0 {
                 return Err(form("a row's flags name no fact", HEADER_LEN + r * ROW + FLAGS_AT));
+            }
+            let (cfg_from, cfg_len) = (le32(row, CFG_REFS_AT) as usize, le32(row, CFG_REFS_AT + 4) as usize);
+            if cfg_from.checked_add(cfg_len).is_none_or(|end| end > cr) {
+                return Err(form("a row's cfg refs are outside the table", HEADER_LEN + r * ROW + CFG_REFS_AT));
+            }
+            for e in 0..cfg_len {
+                let idx = le32(list.cfg_refs, (cfg_from + e) * 4) as usize;
+                if idx >= a {
+                    return Err(form("a cfg ref names no cfg atom", cfg_atoms_end + (cfg_from + e) * 4));
+                }
+                if e > 0 && le32(list.cfg_refs, (cfg_from + e - 1) * 4) as usize >= idx {
+                    return Err(form("a row's cfg refs are not strictly ascending", cfg_atoms_end + (cfg_from + e) * 4));
+                }
+            }
+        }
+        for e in 0..a {
+            let atom = &list.cfg_atoms[e * CFG_ATOM..(e + 1) * CFG_ATOM];
+            if !text_ok(atom, 0) || atom[8] > 1 || atom[9..12] != [0, 0, 0] {
+                return Err(form("a cfg atom names no string or bad value tag", macros_end + e * CFG_ATOM));
+            }
+            if atom[8] == 1 {
+                if !text_ok(atom, 12) {
+                    return Err(form("a cfg atom's value string is outside the heap", macros_end + e * CFG_ATOM + 12));
+                }
+            } else if atom[12..20] != [0; 8] {
+                return Err(form("a valueless cfg atom has nonzero value bytes", macros_end + e * CFG_ATOM + 12));
+            }
+            if e > 0 && list.cfg_atom(e - 1) >= list.cfg_atom(e) {
+                return Err(form("the cfg atoms are not strictly sorted", macros_end + e * CFG_ATOM));
             }
         }
         // The by-key table: every entry a row, strictly by key, so each row once (n entries).
@@ -859,6 +947,40 @@ impl<'b> CrateList<'b> {
     /// Its cfg holds `test` with no value ([`TEST`]).
     pub fn test(&self, r: usize) -> bool {
         self.row(r)[FLAGS_AT] & TEST != 0
+    }
+
+    fn cfg_atom(&self, idx: usize) -> (&'b str, Option<&'b str>) {
+        let atom = &self.cfg_atoms[idx * CFG_ATOM..(idx + 1) * CFG_ATOM];
+        let name = self.text(atom, 0);
+        let val = (atom[8] == 1).then(|| self.text(atom, 12));
+        (name, val)
+    }
+
+    /// Every `(name, Option<value>)` cfg atom of row `r` (sorted, deduplicated, zero allocation).
+    pub fn cfg(&self, r: usize) -> impl Iterator<Item = (&'b str, Option<&'b str>)> + '_ {
+        let row = self.row(r);
+        let (from, len) = (le32(row, CFG_REFS_AT) as usize, le32(row, CFG_REFS_AT + 4) as usize);
+        (from..from + len).map(move |e| {
+            let idx = le32(self.cfg_refs, e * 4) as usize;
+            self.cfg_atom(idx)
+        })
+    }
+
+    /// Whether row `r`'s cfg holds `(name, value)` (O(log K) binary search, zero allocation).
+    pub fn has_cfg(&self, r: usize, name: &str, value: Option<&str>) -> bool {
+        let row = self.row(r);
+        let (from, len) = (le32(row, CFG_REFS_AT) as usize, le32(row, CFG_REFS_AT + 4) as usize);
+        let (mut lo, mut hi) = (0, len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let idx = le32(self.cfg_refs, (from + mid) * 4) as usize;
+            match self.cfg_atom(idx).cmp(&(name, value)) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
     }
     /// Its records may hold nothing of a project ([`PUBLIC`]).
     pub fn public(&self, r: usize) -> bool {

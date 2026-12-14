@@ -1743,7 +1743,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
         .then(|| crate::engine_check::ScopedUnits::of_target_package(standing.scope, list, scoped.as_ref(), standing.heap.alloc()))
         .flatten();
     let units_scope = eager_bodies.as_ref().or(scoped.as_ref());
-    let units = crate::run_ids::unit_roots_scoped(list, units_scope, alloc).map_err(refused)?;
+    let (units, cfg_set) = crate::run_ids::unit_roots_scoped(list, units_scope, alloc).map_err(refused)?;
     let walk_from = if units_scope.is_some() { crate::run_ids::WalkFrom::UnitRoots } else { crate::run_ids::WalkFrom::Workspace };
     let crate_table = LazyDepCrateTable { list, eager_bodies: eager_bodies.as_ref() };
     let body_tool = blaze_engine::Tools(tools).of(blaze_drive::Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
@@ -1790,6 +1790,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
                     scoped.as_ref(),
                     &tools,
                     &units,
+                    Some(&cfg_set),
                     walk_from,
                     &mut answer,
                     &prev_ids,
@@ -1813,10 +1814,10 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     let walk = if let Some(snap) = snapshot
         && let Some(sync_answer) = crate::engine_run_answer::SyncEngineAnswer::from_records(standing.records(), snap)
     {
-        crate::run_ids::workspace_of_scoped_sync(cx, &sync_answer, body_tool, &units, walk_from, alloc).map_err(refused)?
+        crate::run_ids::workspace_of_scoped_sync(cx, &sync_answer, body_tool, &units, Some(&cfg_set), walk_from, alloc).map_err(refused)?
     } else {
         let mut answer = standing.answer();
-        crate::run_ids::workspace_of_scoped(cx, &mut answer, body_tool, &units, walk_from, None, alloc).map_err(refused)?
+        crate::run_ids::workspace_of_scoped(cx, &mut answer, body_tool, &units, Some(&cfg_set), walk_from, None, alloc).map_err(refused)?
     };
     let mut answer = standing.answer();
     let ids = RunIds::from_walked_with_page_bits(cx, toolchain, &crate_table, scoped.as_ref(), &tools, &walk, &mut answer, None, page_bits, most, bump).map_err(refused)?;

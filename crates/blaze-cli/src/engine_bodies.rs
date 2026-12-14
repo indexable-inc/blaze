@@ -452,15 +452,15 @@ pub(crate) fn plan_views<'h, P: ViewPlan>(outlined: &[Outlined<'_>], skipped: &[
         let Ok(record) = &one.made else { continue };
         // Its bodies' cuts are read only where a unit reaches it (no crate list: none).
         let reached = reach.is_some_and(|reach| !reach.ranks(one.name).is_empty());
-        let cuts = match reached {
-            true => crate::engine_plan_cfg::file_cuts(one, alloc.local()),
-            false => None,
+        let cuts = match (reached, reach) {
+            (true, Some(reach)) => crate::engine_plan_cfg::file_cuts(one, reach.cfg_set(), alloc.local()),
+            _ => None,
         };
         for part in record.parts.iter() {
             if let (Kind::BodyCheck, Locate::Source(source)) = (part.name.kind, part.locate) {
                 let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
                 match reach {
-                    Some(reach) => reach.views_into(one.name, cut, &mut views),
+                    Some(reach) => reach.views_into(one.name, cuts.as_ref(), cut, &mut views),
                     None => views.clear(),
                 }
                 let source = crate::engine_tasks::edition_source(source, one.edition);
@@ -2127,8 +2127,9 @@ fn outline_at_path_indexed(
 /// Compact `Sync` projection of [`Reach`] for owed files alone, used by parallel member-setup
 /// workers on the rare cross-edition fallback path (`records.with_outline`).
 struct SyncOwedReach {
-    /// `(view, test_atom)` indexed by rank `0..reach.len()`.
-    units: Vec<(ViewKey, blaze_expand::Tri), SharedAlloc<'static>>,
+    cfg_set: crate::engine_plan_cfg::PlanCfgSet,
+    /// `(view, cfg_id)` indexed by rank `0..reach.len()`.
+    units: Vec<(ViewKey, crate::engine_plan_cfg::PlanCfgId), SharedAlloc<'static>>,
     /// `(file, rank)` sorted by `(file, rank)` for the phase's owed files only.
     file_ranks: Vec<(Name, u32), SharedAlloc<'static>>,
 }
@@ -2136,10 +2137,10 @@ struct SyncOwedReach {
 impl SyncOwedReach {
     fn build(reach: &Reach, outlined: &[Outlined<'_>], owed: &[u32], alloc: SharedAlloc<'static>) -> Self {
         let len = usize::try_from(reach.len()).unwrap_or(0);
-        let mut units: Vec<(ViewKey, blaze_expand::Tri), SharedAlloc<'static>> = Vec::with_capacity_in(len, alloc);
+        let mut units: Vec<(ViewKey, crate::engine_plan_cfg::PlanCfgId), SharedAlloc<'static>> = Vec::with_capacity_in(len, alloc);
         for rank in 0..reach.len() {
             if let Some(u) = reach.unit(rank) {
-                units.push((u.view, u.test_atom));
+                units.push((u.view, u.cfg));
             }
         }
         let mut file_ranks: Vec<(Name, u32), SharedAlloc<'static>> = Vec::new_in(alloc);
@@ -2150,12 +2151,13 @@ impl SyncOwedReach {
         }
         file_ranks.sort_unstable();
         file_ranks.dedup();
-        Self { units, file_ranks }
+        Self { cfg_set: reach.cfg_set().clone(), units, file_ranks }
     }
 
     fn view_in<A: core::alloc::Allocator>(
         &self,
         file: Name,
+        cuts: Option<&crate::engine_plan_cfg::FileCuts<'_>>,
         cut: crate::engine_plan_cfg::Cut,
         rank: u32,
         views: &mut Vec<ViewKey, A>,
@@ -2166,10 +2168,10 @@ impl SyncOwedReach {
         views.clear();
         let mut at = None;
         for &(_, r) in ranks {
-            let Some(&(view, test_atom)) = usize::try_from(r).ok().and_then(|i| self.units.get(i)) else {
+            let Some(&(view, cfg_id)) = usize::try_from(r).ok().and_then(|i| self.units.get(i)) else {
                 continue;
             };
-            if cut.cuts(test_atom) {
+            if cuts.is_some_and(|c| c.cuts(cut, cfg_id)) {
                 continue;
             }
             if r == rank {
@@ -2951,9 +2953,9 @@ fn execute_member_job<'f, 'r, 'snap>(
                         } else {
                             // Cross-edition shared file (rare): file was planned under a different
                             // edition than crate 0's, so outline in crate 0's edition.
-                            let file_cuts = match job.own_rank {
-                                Some(_) => file_outline.and_then(|one| crate::engine_plan_cfg::file_cuts(one, worker_g)),
-                                None => None,
+                            let file_cuts = match (ctx.owed_reach, job.own_rank) {
+                                (Some(plan), Some(_)) => file_outline.and_then(|one| crate::engine_plan_cfg::file_cuts(one, &plan.cfg_set, worker_g)),
+                                _ => None,
                             };
                             records.with_outline(file, worker_g, &mut |text, outline| {
                                 let mut chain_mark = ctx.clock.now();
@@ -2982,7 +2984,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                                     let own_view = match (ctx.owed_reach, job.own_rank) {
                                         (Some(plan), Some(rank)) => {
                                             let cut = file_cuts.as_ref().map_or(crate::engine_plan_cfg::Cut::HOLDS, |cuts| cuts.of(item.range.start));
-                                            match plan.view_in(file_name, cut, rank, &mut views) {
+                                            match plan.view_in(file_name, file_cuts.as_ref(), cut, rank, &mut views) {
                                                 Some(v) => v,
                                                 None => continue,
                                             }
@@ -3160,6 +3162,8 @@ struct GroupsStage1Ctx<'a, 'h, 'e, 'n, 'o, 'f, 'snap> {
     stand_ctx: &'a StandContext<'a, 'h, 'n>,
     rows_index: &'a RowsIndex,
     plan_reach: Option<&'a Reach>,
+    plan_cfg: &'a crate::engine_plan_cfg::PlanCfgSet,
+    member_cfg: &'a [crate::engine_plan_cfg::PlanCfgId],
     owed: &'a [u32],
     owed_slots: &'a [(Name, u32)],
     listings: &'a crate::engine_heads::Listings,
@@ -3194,8 +3198,8 @@ struct GroupsStage1State<'f, 'r, 'h, 'snap> {
 }
 
 /// Lazy caches local to Stage 1's member scan loop.
-struct Stage1Scratch<'h, 'o, 'f, 'r> {
-    plan_cuts: Option<crate::engine_plan_cfg::PlanCuts<'h, 'o, 'static>>,
+struct Stage1Scratch<'a, 'h, 'o, 'f, 'r> {
+    plan_cuts: Option<crate::engine_plan_cfg::PlanCuts<'h, 'o, 'a, 'static>>,
     outlined_by_path: Option<Vec<(&'h [u8], usize), blaze_own::Alloc<'static>>>,
     scopes: WorkspaceScopeSetup<'f>,
     records: crate::front_load::CrateRecordsCache<'r>,
@@ -3369,12 +3373,12 @@ fn try_stand_member<'f, 'h>(
 
 /// Computes a visited member's reached files (verifying moved files are outlined when `kept_below`
 /// reuses the prior members record, else walking `reached_under` and checking against `plan_reach`).
-fn resolve_member_reach<'h, 'o>(
-    ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, 'o, '_, '_>,
+fn resolve_member_reach<'a, 'h, 'o>(
+    ctx: &GroupsStage1Ctx<'a, 'h, '_, '_, 'o, '_, '_>,
     slot: &Stage1Member<'_>,
     kept_below: Option<(&crate::engine_members_record::HeldMember<'_>, &[Name])>,
     found: &[crate::engine_body_plan::FoundEdge],
-    plan_cuts: &mut Option<crate::engine_plan_cfg::PlanCuts<'h, 'o, 'static>>,
+    plan_cuts: &mut Option<crate::engine_plan_cfg::PlanCuts<'h, 'o, 'a, 'static>>,
 ) -> Result<Vec<Name, blaze_own::Alloc<'static>>, CliError> {
     if let Some((held, not_held)) = kept_below {
         let root = crate::engine_body_plan::root_file(ctx.list, slot.member);
@@ -3394,12 +3398,13 @@ fn resolve_member_reach<'h, 'o>(
         }
         Ok(Vec::new_in(ctx.g))
     } else {
-        let cuts = plan_cuts.get_or_insert_with(|| crate::engine_plan_cfg::PlanCuts::of(ctx.handles.outlined, ctx.g));
+        let cuts = plan_cuts.get_or_insert_with(|| crate::engine_plan_cfg::PlanCuts::of(ctx.handles.outlined, ctx.plan_cfg, ctx.g));
+        let profile = ctx.member_cfg.get(slot.member).copied().unwrap_or(crate::engine_plan_cfg::PlanCfgId(0));
         let reach = crate::engine_body_plan::reached_under(
             ctx.handles.outlined,
             cuts,
             crate::engine_body_plan::root_file(ctx.list, slot.member),
-            crate::engine_plan_cfg::test_atom(ctx.list, slot.member),
+            profile,
             found,
             ctx.g,
         )
@@ -3760,13 +3765,13 @@ fn queue_or_complete_stage1_member<'f, 'r, 'h, 'snap>(
 
 /// Visits one non-standing member in Stage 1: resolves reach, opens own records and env, scans
 /// files/row probe, opens scope if needed, builds its [`Group`], and queues or completes it.
-fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
-    ctx: &GroupsStage1Ctx<'_, 'h, '_, '_, 'o, 'f, 'snap>,
+fn visit_stage1_member<'a, 'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
+    ctx: &GroupsStage1Ctx<'a, 'h, '_, '_, 'o, 'f, 'snap>,
     cx: &Cx,
     store: &mut dyn crate::store::Store<'r>,
     read: &mut EngineRecords<'r>,
     state: &mut GroupsStage1State<'f, 'r, 'h, 'snap>,
-    scratch: &mut Stage1Scratch<'h, 'o, 'f, 'r>,
+    scratch: &mut Stage1Scratch<'a, 'h, 'o, 'f, 'r>,
     slot: Stage1Member<'f>,
 ) -> Result<Result<(), Stop<'f>>, CliError> {
     use crate::engine_members_record as rec;
@@ -5403,14 +5408,18 @@ impl<'a, 'r> MembersOut<'a, 'r> {
 struct StandingFileEntry {
     base: Name,
     row_at: u32,
-    cut: crate::engine_plan_cfg::Cut,
+    ranks_from: u32,
+    ranks_len: u32,
 }
 
 /// Cached standing-view lookup state for one file in [`StandingViewCache`].
 enum StandingFileState {
     Missing,
     NoMultiHolder,
-    Multi(blaze_hash::Map<Name, StandingFileEntry, blaze_hash::BuildKeyHasher, blaze_own::Alloc<'static>>),
+    Multi {
+        map: blaze_hash::Map<Name, StandingFileEntry, blaze_hash::BuildKeyHasher, blaze_own::Alloc<'static>>,
+        ranks: Vec<u32, blaze_own::Alloc<'static>>,
+    },
 }
 
 /// Coordinator-only lazy per-file cache for [`BodiesStage::standing_view`], turning O(F * N)
@@ -7735,10 +7744,10 @@ impl<'f> BodiesStage<'f> {
         // row's block names its body and units (engine_lines.rs `VIEW`, [`BodiesStage::lines`]).
         // A row's count is its body's holders (engine_body_plan.rs `TaskRow::rows`: its file's
         // reachers less those its cfg cuts).
-        if let Some(reach) = reach.as_ref() {
+        if let Some(_reach) = reach.as_ref() {
             // The entered rows plan time kept only because it could not decide their cfg
-            // (engine_body_plan.rs `Reach::undecided`): the profile's count, never a quiet guess.
-            let undecided = rows.iter().filter(|row| reach.undecided(row.rank, row.cut)).count();
+            // (engine_body_plan.rs `TaskRow::undecided`): the profile's count, never a quiet guess.
+            let undecided = rows.iter().filter(|row| row.undecided).count();
             self.outside.undecided = self.outside.undecided.saturating_add(u32::try_from(undecided).unwrap_or(u32::MAX));
             let shared = self.shared_rows.get_or_insert_with(|| Vec::new_in(heap.alloc()));
             shared.extend(rows.iter().filter(|row| row.rows >= 2).copied());
@@ -8689,6 +8698,16 @@ impl<'f> BodiesStage<'f> {
             tally,
         };
         {
+            let mut stage1_cfg = crate::engine_plan_cfg::PlanCfgSet::new();
+            let mut member_cfg: Vec<crate::engine_plan_cfg::PlanCfgId, blaze_own::Alloc<'static>> = Vec::with_capacity_in(CrateGraph::len(&list), g);
+            for at in 0..CrateGraph::len(&list) {
+                let id = if list.member(at) {
+                    stage1_cfg.intern_unit(&list, at)
+                } else {
+                    crate::engine_plan_cfg::PlanCfgId(0)
+                };
+                member_cfg.push(id);
+            }
             let stage1_ctx = GroupsStage1Ctx {
                 handles,
                 graph,
@@ -8702,6 +8721,8 @@ impl<'f> BodiesStage<'f> {
                 stand_ctx: &stand_ctx,
                 rows_index: &rows_index,
                 plan_reach,
+                plan_cfg: &stage1_cfg,
+                member_cfg: member_cfg.as_slice(),
                 owed,
                 owed_slots: &owed_slots,
                 listings,
@@ -8842,9 +8863,16 @@ impl<'f> BodiesStage<'f> {
         let row = self.shared_rows.as_deref().and_then(|rows| crate::engine_body_plan::row_named(rows, name));
         if let (true, Some(row), Some(reach)) = (says, row, self.reach.as_ref()) {
             let mut units: Vec<crate::engine_lines::ViewUnit<'_>, &Frame> = Vec::new_in(frame);
+            let erased = blaze_own::Erased::new(frame);
+            let cuts = outlined
+                .binary_search_by(|one| one.name.cmp(&row.file))
+                .ok()
+                .and_then(|at| outlined.get(at))
+                .and_then(|one| crate::engine_plan_cfg::file_cuts(one, reach.cfg_set(), erased.handle()));
+            let cut = cuts.as_ref().map_or(crate::engine_plan_cfg::Cut::HOLDS, |c| c.of(row.place));
             // The body's holders (its file's reachers less those its cfg cuts), whose places
             // `row.at` counts among.
-            for rank in reach.body_ranks(row.file, row.cut) {
+            for rank in reach.body_ranks(row.file, cuts.as_ref(), cut) {
                 units.push(reach.label(rank).ok_or(EngineCheckError::Unplaced { body: name, what: "a unit that holds a row of the body has no label in the plan's reach (engine_body_plan.rs `Reach::label`)" })?);
             }
             lines.view(name, row.base, row.at, &units);
@@ -8900,7 +8928,8 @@ impl<'f> BodiesStage<'f> {
             return Ok(Some(None));
         }
         let mut cache_slot = self.standing_views.borrow_mut();
-        let entry = if let Some(cache) = cache_slot.as_mut() {
+        let mut entry_ranks: Vec<u32, &'r Frame> = Vec::new_in(frame);
+        let (entry_base, entry_row_at) = if let Some(cache) = cache_slot.as_mut() {
             let tag = (outlined.as_ptr().addr(), outlined.len());
             if cache.outlined_tag != tag {
                 cache.files.clear();
@@ -8913,9 +8942,10 @@ impl<'f> BodiesStage<'f> {
                         Err(_) => StandingFileState::NoMultiHolder,
                         Ok(record) => {
                             let erased = blaze_own::Erased::new(frame);
-                            let cuts = crate::engine_plan_cfg::file_cuts(one, erased.handle());
+                            let cuts = crate::engine_plan_cfg::file_cuts(one, reach.cfg_set(), erased.handle());
                             let mut views: Vec<ViewKey, &'r Frame> = Vec::new_in(frame);
                             let mut ranks: Vec<u32, &'r Frame> = Vec::new_in(frame);
+                            let mut all_ranks: Vec<u32, blaze_own::Alloc<'static>> = Vec::new_in(cache.alloc);
                             let mut map: blaze_hash::Map<Name, StandingFileEntry, blaze_hash::BuildKeyHasher, blaze_own::Alloc<'static>> =
                                 blaze_hash::Map::new(blaze_hash::MapOpts {
                                     hasher: blaze_hash::BuildKeyHasher::default(),
@@ -8925,21 +8955,29 @@ impl<'f> BodiesStage<'f> {
                             for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
                                 let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
                                 ranks.clear();
-                                ranks.extend(reach.body_ranks(file, cut));
+                                ranks.extend(reach.body_ranks(file, cuts.as_ref(), cut));
                                 if ranks.len() < 2 {
                                     continue;
                                 }
-                                reach.views_into(file, cut, &mut views);
+                                reach.views_into(file, cuts.as_ref(), cut, &mut views);
+                                let ranks_from = u32::try_from(all_ranks.len()).unwrap_or(u32::MAX);
+                                let ranks_len = u32::try_from(ranks.len()).unwrap_or(u32::MAX);
+                                all_ranks.extend_from_slice(&ranks);
                                 for i in 0..ranks.len() {
                                     let view_name = at_view(part.name, Production::view_of(&views, i));
                                     map.entry(view_name).or_insert(StandingFileEntry {
                                         base: part.name,
                                         row_at: u32::try_from(i).unwrap_or(u32::MAX),
-                                        cut,
+                                        ranks_from,
+                                        ranks_len,
                                     });
                                 }
                             }
-                            if map.is_empty() { StandingFileState::NoMultiHolder } else { StandingFileState::Multi(map) }
+                            if map.is_empty() {
+                                StandingFileState::NoMultiHolder
+                            } else {
+                                StandingFileState::Multi { map, ranks: all_ranks }
+                            }
                         }
                     },
                 };
@@ -8948,8 +8986,13 @@ impl<'f> BodiesStage<'f> {
             match cache.files.get(&file) {
                 Some(StandingFileState::Missing) => return Ok(None),
                 Some(StandingFileState::NoMultiHolder) | None => return Ok(Some(None)),
-                Some(StandingFileState::Multi(map)) => match map.get(&name).copied() {
-                    Some(found) => found,
+                Some(StandingFileState::Multi { map, ranks: all_ranks }) => match map.get(&name).copied() {
+                    Some(found) => {
+                        let from = found.ranks_from as usize;
+                        let to = from.saturating_add(found.ranks_len as usize);
+                        entry_ranks.extend_from_slice(all_ranks.get(from..to).unwrap_or(&[]));
+                        (found.base, found.row_at)
+                    }
                     None => return Ok(Some(None)),
                 },
             }
@@ -8964,25 +9007,22 @@ impl<'f> BodiesStage<'f> {
                 return Ok(Some(None));
             };
             let erased = blaze_own::Erased::new(frame);
-            let cuts = crate::engine_plan_cfg::file_cuts(one, erased.handle());
+            let cuts = crate::engine_plan_cfg::file_cuts(one, reach.cfg_set(), erased.handle());
             let mut views: Vec<ViewKey, &'r Frame> = Vec::new_in(frame);
             let mut ranks: Vec<u32, &'r Frame> = Vec::new_in(frame);
             let mut found = None;
             for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
                 let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
                 ranks.clear();
-                ranks.extend(reach.body_ranks(file, cut));
-                reach.views_into(file, cut, &mut views);
+                ranks.extend(reach.body_ranks(file, cuts.as_ref(), cut));
+                reach.views_into(file, cuts.as_ref(), cut, &mut views);
                 for (i, _rank) in ranks.iter().enumerate() {
                     if at_view(part.name, Production::view_of(&views, i)) == name {
                         if ranks.len() < 2 {
                             return Ok(Some(None));
                         }
-                        found = Some(StandingFileEntry {
-                            base: part.name,
-                            row_at: u32::try_from(i).unwrap_or(u32::MAX),
-                            cut,
-                        });
+                        entry_ranks.extend_from_slice(&ranks);
+                        found = Some((part.name, u32::try_from(i).unwrap_or(u32::MAX)));
                         break;
                     }
                 }
@@ -8995,7 +9035,7 @@ impl<'f> BodiesStage<'f> {
         };
         drop(cache_slot);
         let mut units: Vec<crate::engine_lines::ViewUnit<'s>, &'r Frame> = Vec::new_in(frame);
-        for r in reach.body_ranks(file, entry.cut) {
+        for &r in entry_ranks.iter() {
             units.push(reach.label(r).ok_or(EngineCheckError::Unplaced {
                 body: name,
                 what: "a unit that holds a row of the body has no label in the plan's reach (engine_body_plan.rs `Reach::label`)",
@@ -9004,7 +9044,7 @@ impl<'f> BodiesStage<'f> {
         if units.len() < 2 {
             return Ok(Some(None));
         }
-        Ok(Some(Some((entry.base, entry.row_at, units))))
+        Ok(Some(Some((entry_base, entry_row_at, units))))
     }
 
     /// Body `name`'s item as written, when it ran.
@@ -14562,7 +14602,8 @@ mod worker_frame_caps_tests {
             file,
             rank,
             at: 0,
-            cut: crate::engine_plan_cfg::Cut::HOLDS,
+            place: 0,
+            undecided: false,
             rows: 1,
         };
         let rows = [

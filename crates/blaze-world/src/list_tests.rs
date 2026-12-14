@@ -718,17 +718,38 @@ fn an_old_crate_list_is_refused_by_name() {
     // Version 8: each row carries its package binaries (`CARGO_BIN_EXE_<name>`).
     // Version 9: the header's sysroot array holds `proc_macro` (5 entries, HEADER_LEN = 64).
     // Version 10: the `ENV_GIT` flag (a git dependency sees `/repo/<dir>`, D230).
-    assert_eq!(VERSION, 10);
+    // Version 11: deduplicated `cfg_atoms` and per-row `cfg_refs` tables (full plan-time cfg).
+    assert_eq!(VERSION, 11);
     bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
     let refused = CrateList::open(&bytes).err().expect("a version-2 list is refused");
     assert_eq!(refused, ListError::Version { found: 2 });
     let words = std::format!("{refused}");
-    assert!(words.contains("version 2, not 10"), "{words}");
+    assert!(words.contains("version 2, not 11"), "{words}");
     for old in 1..VERSION {
         bytes[4..6].copy_from_slice(&old.to_le_bytes());
         assert_eq!(CrateList::open(&bytes).err(), Some(ListError::Version { found: old }), "a version-{old} list is refused by name");
     }
     std::println!("crate list: an old list: {words}");
+}
+
+#[test]
+fn crate_list_round_trips_full_cfg_atoms_and_refs() {
+    use crate::crate_list::{CrateGraph as _, CrateList, differences, encode};
+    let w = hello(BLAZE);
+    let bytes = encode(&w, &|_| None, a()).unwrap_or_else(|e| panic!("{e}"));
+    let list = CrateList::open(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(differences(&w, &list), 0);
+    for r in 0..list.len() {
+        let mut expected: std::vec::Vec<(&str, Option<&str>)> = w.crates[r].input.cfg.iter().copied().collect();
+        expected.sort_unstable();
+        expected.dedup();
+        let got: std::vec::Vec<(&str, Option<&str>)> = list.cfg(r).collect();
+        assert_eq!(got, expected, "row {r} cfg round-trip mismatch");
+        for &(name, val) in &expected {
+            assert!(list.has_cfg(r, name, val), "row {r} missing cfg ({name:?}, {val:?})");
+        }
+        assert!(!list.has_cfg(r, "target_arch", Some("definitely_not_a_real_arch")));
+    }
 }
 
 /// An external checkout path package (`Place::Path`, e.g. `[patch.crates-io]` or an excluded path

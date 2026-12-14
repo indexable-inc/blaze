@@ -5,19 +5,12 @@
 
 use crate::shards::ShardedReadMap;
 use blaze_expand::{Call, ExpandCx, ExpandError, Expanded, MacroDefinition, Prepared, expand, expand_prepared, prepare};
-use blaze_zir::nested::TextualEffect;
+use blaze_zir::nested::TextualEffectInfo;
 use blaze_id::ItemKey;
 use blaze_own::{Alloc, Bump};
 
 /// Cached static textual-transparency classification for one macro definition.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct CachedTextualEffect {
-    pub effect: TextualEffect,
-    /// `true` when the definition makes an unqualified `<self>!` self-call at item position
-    /// (sound to skip only when invoked by its exact unaliased single-segment name, or under
-    /// `#[macro_export(local_inner_macros)]`).
-    pub bare_self_call: bool,
-}
+pub type CachedTextualEffect = TextualEffectInfo;
 
 /// Each declarative definition a call named, prepared once, by the key of its defining item:
 /// its definition does not depend on the call's shape or site, so the key covers every input
@@ -91,29 +84,22 @@ impl<'d> Prepares<'d> {
         }
         let answer = match body {
             crate::task::MacroBody::Rules(rules) => {
-                let (effect, bare_self_call) = blaze_zir::nested::textual_effect_rules_for(name, rules, local_inner);
-                CachedTextualEffect { effect, bare_self_call }
+                blaze_zir::nested::textual_effect_rules_for(name, rules, local_inner)
             }
             crate::task::MacroBody::Macro2 { params, body } => {
-                let (effect, bare_self_call) = blaze_zir::nested::textual_effect_macro2_for(name, params, body);
-                CachedTextualEffect { effect, bare_self_call }
+                blaze_zir::nested::textual_effect_macro2_for(name, params, body)
             }
             crate::task::MacroBody::BuiltinFn(builtin) => {
-                let effect = if blaze_zir::nested::is_non_textual_builtin(builtin) {
-                    TextualEffect::Never
+                if blaze_zir::nested::is_non_textual_builtin(builtin) {
+                    TextualEffectInfo::NEVER
                 } else {
-                    TextualEffect::Always
-                };
-                CachedTextualEffect { effect, bare_self_call: false }
+                    TextualEffectInfo::ALWAYS
+                }
             }
-            crate::task::MacroBody::BuiltinDerive { .. } => CachedTextualEffect {
-                effect: TextualEffect::Never,
-                bare_self_call: false,
-            },
-            crate::task::MacroBody::BuiltinOther(_) | crate::task::MacroBody::Proc { .. } => CachedTextualEffect {
-                effect: TextualEffect::Always,
-                bare_self_call: false,
-            },
+            crate::task::MacroBody::BuiltinDerive { .. } => TextualEffectInfo::NEVER,
+            crate::task::MacroBody::BuiltinOther(_) | crate::task::MacroBody::Proc { .. } => {
+                TextualEffectInfo::ALWAYS
+            }
         };
         self.textual_effects.get_or_insert(item, answer)
     }
@@ -171,6 +157,7 @@ impl<'d> Prepares<'d> {
 #[cfg(all(test, feature = "parallel"))]
 mod tests {
     use blaze_id::ContentId;
+    use blaze_zir::nested::TextualEffect;
 
     use super::*;
     use crate::tests::SyncFrame;
