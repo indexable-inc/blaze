@@ -18,7 +18,13 @@ unsafe extern "system" {
     fn fill(buffer: *mut u8, len: usize) -> i32;
 }
 
+// Import libraries apply to the whole program, including declarations elsewhere.
+#[link(name = "USER32")]
+unsafe extern "system" {}
+
 unsafe extern "system" {
+    #[link_name = "GetSystemMetrics"]
+    fn screen_metric(index: i32) -> i32;
     fn CreateThread(
         attrs: usize,
         stack: usize,
@@ -57,7 +63,8 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         // The odd-length inline literal also exercises PE unwind range alignment.
         COUNT = first(b"\x02ab" as *const u8);
         let mut byte = 0u8;
-        if fill(&raw mut byte, 1) == 0 {
+        // SM_CXSCREEN may be zero on a headless runner.
+        if fill(&raw mut byte, 1) == 0 || screen_metric(0) < 0 {
             return 1;
         }
         let thread = CreateThread(0, 0, worker, 0, 0, 0);

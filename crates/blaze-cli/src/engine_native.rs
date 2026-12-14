@@ -1151,9 +1151,11 @@ pub(crate) fn image_for_mode<'r>(
 /// object linker. Ordinary build-script cfg and environment outputs are fine.
 fn pe_native_input<'a>(krate: &ProgramCrate<'a>) -> Option<(&'static str, &'a str)> {
     // core::ffi selects the dynamic CRT with a /defaultlib directive. The PE
-    // writer already binds its CRT calls to ucrtbase.dll. Keep checking the
-    // rest of the table, including the static CRT and any import libraries.
-    if let Some(decl) = krate.links.decls.iter().find(|decl| !decl.is_msvc_dynamic_crt()) {
+    // writer already binds its CRT calls and known system APIs directly.
+    // Keep checking every other request, including the static CRT.
+    if let Some(decl) = krate.links.decls.iter().find(|decl| {
+        !decl.is_msvc_dynamic_crt() && !decl.is_windows_system_library()
+    }) {
         return Some(("native library", decl.name));
     }
     if let Some(init) = krate.links.inits.first() {
@@ -1960,7 +1962,7 @@ mod tests {
     }
 
     #[test]
-    fn pe_satisfies_only_the_verbatim_dynamic_crt_directive() {
+    fn pe_satisfies_only_the_dynamic_crt_directive_and_plain_system_libraries() {
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a frame");
         let erased = blaze_own::Erased::new(&frame);
         const CRT: &str = "/defaultlib:msvcrt";
@@ -1969,6 +1971,11 @@ mod tests {
             (&[CRT][..], false, Some(CRT)),
             (&["/defaultlib:libcmt"][..], true, Some("/defaultlib:libcmt")),
             (&[CRT, "z"][..], true, Some("z")),
+            (&["KERNEL32", "User32", "synchronization"][..], false, None),
+            (&["user32", "z"][..], false, Some("z")),
+            (&["kernel32"][..], true, Some("kernel32")),
+            (&["../user32"][..], false, Some("../user32")),
+            (&["user32.lib"][..], false, Some("user32.lib")),
         ] {
             let bytes = table(names);
             let Table::Links(mut links) = native_links::open_table(&bytes, erased.handle()).unwrap() else { panic!("link table") };
@@ -1992,6 +1999,7 @@ mod tests {
         for (line, expected) in [
             ("cargo::rustc-cfg=has_feature\n", None),
             ("cargo::rustc-link-lib=static=z\n", Some(("build-script library", "static=z"))),
+            ("cargo::rustc-link-lib=user32\n", Some(("build-script library", "user32"))),
             ("cargo::rustc-link-search=native=/out\n", Some(("library search path", "/out"))),
             ("cargo::rustc-link-arg=x.obj\n", Some(("linker argument", "x.obj"))),
         ] {
