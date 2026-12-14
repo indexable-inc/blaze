@@ -32,8 +32,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 #[cfg(any(target_os = "linux", test))]
 use std::process;
+use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::hook::AtomicList;
 #[cfg(any(target_os = "linux", test))]
@@ -646,9 +647,47 @@ impl HermeticClangProbe {
         shared: SharedAlloc<'static>,
         alloc: Alloc<'a>,
     ) -> Result<(HermeticClangProbe, [u8; 32]), AString<'a>> {
+        let shelf_root = Path::new(home).join(crate::native_setting::SHELF_DIR);
+        Self::open_from_shelf_at_root(
+            &shelf_root,
+            host,
+            sdk,
+            shelf_mode,
+            tls,
+            heap,
+            io,
+            shelf_dir_cap,
+            work_base_dir,
+            elf_record_dir,
+            work_rel,
+            work_root,
+            shared,
+            alloc,
+        )
+    }
+
+    /// [`Self::open_from_shelf`] rooted directly at `shelf_root` (`<blaze_root>/toolchain/clang`),
+    /// honoring `$BLAZE_HOME` without assuming `<home>/.blaze`.
+    #[expect(clippy::too_many_arguments, reason = "command-edge capability bundle passed explicitly without ambient globals")]
+    pub fn open_from_shelf_at_root<'a>(
+        shelf_root: &Path,
+        host: &str,
+        sdk: Option<(&str, &str)>,
+        shelf_mode: crate::clang_shelf::ShelfMode,
+        tls: crate::clang_shelf::TlsCertPlaces<'_>,
+        heap: &'static blaze_own::Heap,
+        io: bstd::io::Io,
+        shelf_dir_cap: bstd::fs::Dir<bstd::fs::ReadWrite>,
+        work_base_dir: bstd::fs::Dir<bstd::fs::ReadWrite>,
+        elf_record_dir: Option<bstd::fs::Dir<bstd::fs::ReadWrite>>,
+        work_rel: &str,
+        work_root: PathBuf,
+        shared: SharedAlloc<'static>,
+        alloc: Alloc<'a>,
+    ) -> Result<(HermeticClangProbe, [u8; 32]), AString<'a>> {
         let pin = toolchain::clang_pin(CLANG_JSON, host).map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let shelf_hex = blaze_hex::encode_in(&pin.sha256, alloc);
-        let shelf_path = Path::new(home).join(crate::native_setting::SHELF_DIR).join(shelf_hex.as_str());
+        let shelf_path = shelf_root.join(shelf_hex.as_str());
         let prog = shelf_pins::shelf_program(CLANG_JSON, host, "clang-23").map_err(|e| own_fmt(format_args!("{e}"), alloc))?;
         let clang_candidate = shelf_path.join(prog.shelf_path);
         let shelf_str = path_utf8(&shelf_path, shared, alloc)?;
@@ -915,9 +954,44 @@ pub fn open_command_c_probes_with_shelf<'a>(
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
 ) -> CProbeSetting {
+    let store_dir = Path::new(home).join(blaze_paths::home::ROOT);
+    open_command_c_probes_at_root(
+        cx,
+        fs,
+        home,
+        blaze_paths::home::ROOT,
+        &store_dir,
+        host,
+        sdk,
+        shelf_mode,
+        tls,
+        heap,
+        shared,
+        alloc,
+    )
+}
+
+/// [`open_command_c_probes_with_shelf`] rooted at an explicit `(home_parent, home_leaf, store_dir)`
+/// so `$BLAZE_HOME` and `<user_home>/.blaze` share one canonical probe store, shelf, and work dir
+/// (Rule 30).
+#[expect(clippy::too_many_arguments, reason = "command-edge capability bundle passed explicitly without ambient globals")]
+pub fn open_command_c_probes_at_root<'a>(
+    cx: &bstd::cx::Cx,
+    fs: &bstd::fs::Fs,
+    home_parent: &str,
+    home_leaf: &str,
+    store_dir: &Path,
+    host: &str,
+    sdk: Option<(&str, &str)>,
+    shelf_mode: crate::clang_shelf::ShelfMode,
+    tls: crate::clang_shelf::TlsCertPlaces<'_>,
+    heap: &'static blaze_own::Heap,
+    shared: SharedAlloc<'static>,
+    alloc: Alloc<'a>,
+) -> CProbeSetting {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (cx, fs, home, host, sdk, shelf_mode, tls, heap, alloc);
+        let _ = (cx, fs, home_parent, home_leaf, store_dir, host, sdk, shelf_mode, tls, heap, alloc);
         CProbeSetting::Unavailable(OwnArc::from_str_in(
             "hermetic live C compiler probes require Linux kernel-sealed execveat (MFD_EXEC); non-Linux hosts use pins/answers/clang.json",
             shared,
@@ -941,10 +1015,10 @@ pub fn open_command_c_probes_with_shelf<'a>(
             let msg = format_scratch(alloc, format_args!("{e}"));
             return CProbeSetting::Unavailable(OwnArc::from_str_in(msg.0.as_str(), shared));
         }
-        let Ok(home_rel) = bstd::path::Path::new(blaze_paths::home::ROOT) else {
+        let Ok(home_rel) = bstd::path::Path::new(home_leaf) else {
             return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid blaze home path", shared));
         };
-        let blaze_v2 = match fs.home(cx, home, &home_rel) {
+        let blaze_v2 = match fs.home(cx, home_parent, &home_rel) {
             Ok(dir) => dir,
             Err(e) => {
                 let msg = format_scratch(alloc, format_args!("c-probe home capability: {e}"));
@@ -952,10 +1026,6 @@ pub fn open_command_c_probes_with_shelf<'a>(
             }
         };
         let io = blaze_v2.world().share();
-        let Some(home_fs) = io.fs() else {
-            return CProbeSetting::Unavailable(OwnArc::from_str_in("c-probe home capability has no fs", shared));
-        };
-        let home_root = home_fs.root();
         // `DirStore::build_scripts` appends `build-script/records` itself, so pass the `.blaze`
         // root directly (matching `sweep.rs` reading `build-script/records/c-probe/<hex>`).
         let records: OwnArc<dyn CProbeStore, SharedAlloc<'static>> =
@@ -971,22 +1041,23 @@ pub fn open_command_c_probes_with_shelf<'a>(
         // behind 30s `clang-23` probe waits or `VerifiedExec` streaming on `blaze_v2`'s poll lock.
         let elf_rel_str = format_scratch(
             alloc,
-            format_args!("{}/{}", blaze_paths::home::ROOT, bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR),
+            format_args!("{home_leaf}/{}", bstd::procs::hermetic::ELF_INODE_RECORD_SUBDIR),
         );
         let Ok(elf_rel) = bstd::path::Path::new(elf_rel_str.0.as_str()) else {
             return CProbeSetting::Unavailable(OwnArc::from_str_in("invalid c-probe elf inode-record path", shared));
         };
-        let elf_record_dir = match fs.home(cx, home, &elf_rel) {
+        let elf_record_dir = match fs.home(cx, home_parent, &elf_rel) {
             Ok(dir) => Some(dir),
             Err(e) => {
                 let msg = format_scratch(alloc, format_args!("c-probe elf inode-record capability: {e}"));
                 return CProbeSetting::Unavailable(OwnArc::from_str_in(msg.0.as_str(), shared));
             }
         };
-        let work_rel = format_scratch(alloc, format_args!("{}/c-probes", crate::native_setting::NATIVE_WORK_DIR));
-        let work_root = Path::new(home).join(crate::native_setting::NATIVE_WORK_DIR).join("c-probes");
-        let (hermetic, clang_sha256) = match HermeticClangProbe::open_from_shelf(
-            home,
+        let work_rel = "native-work/c-probes";
+        let work_root = store_dir.join("native-work").join("c-probes");
+        let shelf_root = store_dir.join("toolchain").join("clang");
+        let (hermetic, clang_sha256) = match HermeticClangProbe::open_from_shelf_at_root(
+            &shelf_root,
             host,
             sdk,
             effective_mode,
@@ -994,9 +1065,9 @@ pub fn open_command_c_probes_with_shelf<'a>(
             heap,
             io,
             shelf_dir_cap,
-            home_root,
+            blaze_v2.share(),
             elf_record_dir,
-            work_rel.0.as_str(),
+            work_rel,
             work_root,
             shared,
             alloc,

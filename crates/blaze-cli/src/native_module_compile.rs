@@ -13,6 +13,7 @@
 use core::cell::RefCell;
 use core::fmt::Write as _;
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -100,6 +101,16 @@ pub(crate) enum CompileMode {
     ProcMacro = 1,
 }
 
+impl CompileMode {
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::BuildScript => 0,
+            Self::ProcMacro => 1,
+        }
+    }
+}
+
 /// Partition key isolating compiled host-toolchain [`CodeRecord`] caches by `(mode, is_verified_safe)`
 /// so `VerifiedSafe` build scripts (comptime-instrumented), `MemUnsafeOnly`/`NativeFfi` build
 /// scripts (OS-confined), and `ProcMacro` crates (`NATIVE_PROC_MACRO_SHIM`) share 100% of
@@ -114,9 +125,25 @@ pub(crate) struct NativeCodePartition {
 impl NativeCodePartition {
     pub(crate) const COUNT: usize = 4;
 
+    /// Canonical codegen partition for `(mode, shim_idx)`:
+    /// - Only a comptime-shimmed `BuildScript` (`shim_idx.is_some()`) alters codegen from an
+    ///   un-shimmed `BuildScript` and uses `is_verified_safe: true`.
+    /// - Both safe and unsafe `ProcMacro` crates share `(ProcMacro, false)` (identical
+    ///   `NATIVE_PROC_MACRO_SHIM` codegen), and both safe and unsafe un-shimmed `BuildScript`s
+    ///   share `(BuildScript, false)`, eliminating duplicate `std`/`proc-macro2`/`quote`/`syn`
+    ///   compilations across safety tiers while Layer-3 `verify_untrusted_code_no_outside` still
+    ///   checks every `VerifiedSafe` module (Rule 21, Rule 30).
+    #[inline]
+    pub(crate) const fn for_emit(mode: CompileMode, shim_idx: Option<usize>) -> Self {
+        Self {
+            mode,
+            is_verified_safe: matches!(mode, CompileMode::BuildScript) && shim_idx.is_some(),
+        }
+    }
+
     #[inline]
     pub(crate) const fn index(self) -> usize {
-        (self.mode as usize) * 2 + (self.is_verified_safe as usize)
+        self.mode.index() * 2 + usize::from(self.is_verified_safe)
     }
 }
 
@@ -244,6 +271,15 @@ impl SharedNativeCodeCache {
         guard.pointers.get(&key).map(|&(content, _)| content)
     }
 
+    /// Returns the persistence [`CodeShard`] of an already-cached content entry (including entries
+    /// loaded from `<store>/native-code-v1/` or inserted by an earlier compile in this wave) so
+    /// [`WaveCodeStore::point`] persists pointers to reused entries instead of dropping them into
+    /// ephemeral local storage.
+    fn shard_of_entry(&self, content: CodeKey) -> Option<CodeShard> {
+        let guard = self.inner.lock();
+        guard.entries.get(&content).map(|&(_, shard)| shard)
+    }
+
     fn is_verified(&self, key: CodeKey, under: CodeKey) -> bool {
         let guard = self.inner.lock();
         guard.verified.contains(&(key, under))
@@ -291,7 +327,7 @@ impl SharedNativeCodeCache {
     /// while `self.save_lock` is held. Returns `true` iff at least one verified pointer/entry
     /// was loaded from `path`.
     fn merge_shard_from_disk_locked(&self, shard: CodeShard, path: &Path) -> bool {
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(bytes) = fs::read(path) else {
             return false;
         };
         let Some((decoded_entries, decoded_pointers)) =
@@ -415,13 +451,13 @@ impl SharedNativeCodeCache {
             return;
         };
         if let Some(parent) = path.parent()
-            && std::fs::create_dir_all(parent).is_err()
+            && fs::create_dir_all(parent).is_err()
         {
             return;
         }
         let tmp = atomic_stage_tmp_path(path, "native-code.bin");
-        if std::fs::write(&tmp, &blob).is_ok() {
-            if std::fs::rename(&tmp, path).is_ok() {
+        if fs::write(&tmp, &blob).is_ok() {
+            if fs::rename(&tmp, path).is_ok() {
                 self.disk_saved_shards
                     .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 let mut guard = self.inner.lock();
@@ -561,6 +597,76 @@ fn atomic_stage_tmp_path(path: &Path, fallback_name: &str) -> PathBuf {
     ))
 }
 
+/// Formats `<mode>-<64-hex>.bin` (`bs-` / `pm-`) on the stack with zero heap allocations so
+/// `ScriptQueue` can detect cached per-mode toolchain shards in O(1) at startup without opening
+/// the host sysroot on the coordinator thread.
+fn mode_hex_bin_file_name(mode: CompileMode, digest: [u8; 32]) -> [u8; 71] {
+    let prefix: &[u8; 3] = match mode {
+        CompileMode::BuildScript => b"bs-",
+        CompileMode::ProcMacro => b"pm-",
+    };
+    let hex = Hex64::from_bytes(digest);
+    let mut buf = [0u8; 71];
+    buf[..3].copy_from_slice(prefix);
+    buf[3..67].copy_from_slice(hex.as_str().as_bytes());
+    buf[67..71].copy_from_slice(b".bin");
+    buf
+}
+
+#[derive(Clone, Copy)]
+enum DiskCacheProbeIgnore {
+    DirUnreadable,
+    EntryUnreadable,
+}
+
+impl bstd::error::Why for DiskCacheProbeIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::DirUnreadable => "native-code-v1-probe-dir: absent or unreadable cache dir falls back to cold warmup",
+            Self::EntryUnreadable => "native-code-v1-probe-entry: unreadable cache dir entry skipped during warmup hint scan",
+        }
+    }
+}
+
+/// Fast O(1) directory scan reporting whether `<store>/native-code-v1/` already holds a persisted
+/// host-toolchain shard for `[BuildScript, ProcMacro]` so `ScriptQueue` can fan out steady-state
+/// concurrent compiles immediately at `t = 0` on warm stores (still guarded by `CompileGate` if
+/// the on-disk shard belongs to an older producer).
+pub(crate) fn has_cached_toolchain_code_on_disk(store: &Path) -> [bool; 2] {
+    let dir = store.join("native-code-v1");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            bstd::error::ignored(err, DiskCacheProbeIgnore::DirUnreadable);
+            return [false, false];
+        }
+    };
+    let mut found = [false, false];
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                bstd::error::ignored(err, DiskCacheProbeIgnore::EntryUnreadable);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !name_str.ends_with(".bin") {
+            continue;
+        }
+        if name_str.starts_with("bs-") {
+            found[CompileMode::BuildScript.index()] = true;
+        } else if name_str.starts_with("pm-") {
+            found[CompileMode::ProcMacro.index()] = true;
+        }
+        if found[0] && found[1] {
+            break;
+        }
+    }
+    found
+}
+
 fn native_code_cache_path(
     store: &Path,
     producers_digest: &ContentId,
@@ -580,7 +686,7 @@ fn native_code_cache_path(
         h.part(&blaze_blake3::hash(NATIVE_PROC_MACRO_SHIM.as_bytes()));
     }
     let digest = h.finish();
-    let name = hex_bin_file_name(digest.0);
+    let name = mode_hex_bin_file_name(partition.mode, digest.0);
     let name_str = core::str::from_utf8(&name).unwrap_or("native-code.bin");
     store.join("native-code-v1").join(name_str)
 }
@@ -965,10 +1071,14 @@ impl Drop for CompileGateGuard<'_> {
 
 /// Maximum number of concurrent steady-state native module self-compiles for a pool of
 /// `total_workers` threads (ONE canonical home shared by `CompileGate` and `engine_scripts`,
-/// Rule 30).
+/// Rule 30):
+/// - `total = 1..=3` (e.g. 3-vCPU CI): `max = 1`, `budget = total`
+/// - `total = 4`: `max = 2`, `budget = 2`
+/// - `total = 8`: `max = 4`, `budget = 2` (eliminates `1.02x` serialization on 8-core hosts)
+/// - `total >= 12`: `max = 6`, `budget = total / 6`
 pub(crate) fn steady_max_compiles(total_workers: usize) -> usize {
     let total = total_workers.clamp(1, crate::code_pool::MAX_WORKERS);
-    (total / 6).clamp(1, 4)
+    (total / 2).clamp(1, 6)
 }
 
 /// Pool-slot budget (coordinator thread + `CodePool` workers) reserved per steady-state native
@@ -1241,6 +1351,7 @@ fn open_dep_linux_native_run(
     host_env: NativeHostEnv<'_>,
     heap: &'static blaze_own::Heap,
     shared: SharedAlloc<'static>,
+    require_clang_shelf: bool,
 ) -> Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, DepLinuxNativeRunError> {
     let err_str = |s: &str| DepLinuxNativeRunError(blaze_own::String::from_str_in(s, shared));
     let Some(workers) = core::num::NonZeroU32::new(workers) else {
@@ -1268,7 +1379,11 @@ fn open_dep_linux_native_run(
     let Some(shelf_root_str) = shelf_root_path.to_str() else {
         return Err(err_str("clang shelf root path is not UTF-8"));
     };
-    let work_path = store.join("native-work/native");
+    let work_path = store.join(if require_clang_shelf {
+        "native-work/native"
+    } else {
+        "native-work/native-safe"
+    });
     let Some(work_str) = work_path.to_str() else {
         return Err(err_str("native work folder path is not UTF-8"));
     };
@@ -1285,32 +1400,40 @@ fn open_dep_linux_native_run(
         ));
     };
 
-    let ensured = blaze_proc_macro::clang_shelf::ensure_clang_shelf_at_root(
-        shelf_root_str,
-        host,
-        host_env.shelf_mode,
-        blaze_proc_macro::clang_shelf::TlsCertPlaces {
-            cert_file: host_env.cert_file,
-            cert_dir: host_env.cert_dir,
-        },
-        heap,
-        None,
-    )
-    .map_err(|error| {
-        let msg = blaze_text::text_in(&scratch, |out| {
-            use blaze_text::{PutDisplay as _, Writes as _};
-            out.str("the native runner's setting (D112): ").put_display(&error)
-        });
-        err_str(msg.as_str())
-    })?;
-
-    let owned = blaze_proc_macro::native_setting::native_setting_from_resolved_linux(
-        ensured.shelf_dir(),
-        resolved.as_setting(),
-        work_str,
-        host,
-        scratch_alloc,
-    )
+    let owned = if require_clang_shelf {
+        let ensured = blaze_proc_macro::clang_shelf::ensure_clang_shelf_at_root(
+            shelf_root_str,
+            host,
+            host_env.shelf_mode,
+            blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                cert_file: host_env.cert_file,
+                cert_dir: host_env.cert_dir,
+            },
+            heap,
+            None,
+        )
+        .map_err(|error| {
+            let msg = blaze_text::text_in(&scratch, |out| {
+                use blaze_text::{PutDisplay as _, Writes as _};
+                out.str("the native runner's setting (D112): ").put_display(&error)
+            });
+            err_str(msg.as_str())
+        })?;
+        blaze_proc_macro::native_setting::native_setting_from_resolved_linux(
+            ensured.shelf_dir(),
+            resolved.as_setting(),
+            work_str,
+            host,
+            scratch_alloc,
+        )
+    } else {
+        blaze_proc_macro::native_setting::native_setting_from_resolved_linux_no_shelf(
+            resolved.as_setting(),
+            work_str,
+            host,
+            scratch_alloc,
+        )
+    }
     .map_err(|error| {
         let msg = blaze_text::text_in(&scratch, |out| {
             use blaze_text::{PutDisplay as _, Writes as _};
@@ -1764,6 +1887,16 @@ pub(crate) struct NativeWaveCache {
     linux_native_run: bstd::sync::Once<
         Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, DepLinuxNativeRunError>,
     >,
+    /// Lightweight clang-free Linux host native runner for pure-Rust `VerifiedSafe` dependency
+    /// build scripts when the 1.83 GiB clang archive is not yet unpacked on disk (Rule 3, Rule 51).
+    safe_linux_native_run: bstd::sync::Once<
+        Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, DepLinuxNativeRunError>,
+    >,
+    /// Wave-shared scanned host stdlib `staged_api` feature rows so multiple proc-macro compiles
+    /// in the same wave do not re-scan every toolchain pack (Rule 77).
+    host_feature_rows: bstd::sync::Once<
+        Result<OwnArc<[blaze_build_script::probe::Row], SharedAlloc<'static>>, blaze_own::String<SharedAlloc<'static>>>,
+    >,
 }
 
 const _: fn() = || {
@@ -1789,6 +1922,8 @@ impl NativeWaveCache {
             singleflight: ModuleSingleflight::new_in(shared),
             script_runtime: BlazeLock::new("native_compile.wave.script_runtime", None),
             linux_native_run: bstd::sync::Once::new("native_compile.wave.linux_native_run"),
+            safe_linux_native_run: bstd::sync::Once::new("native_compile.wave.safe_linux_native_run"),
+            host_feature_rows: bstd::sync::Once::new("native_compile.wave.host_feature_rows"),
         }
     }
 
@@ -1840,7 +1975,7 @@ impl NativeWaveCache {
     }
 
     #[expect(clippy::too_many_arguments, reason = "explicit wave-scoped Linux native runner initialization")]
-    fn linux_native_run(
+    fn linux_native_run_for_script(
         &self,
         cx: &bstd::cx::Cx,
         store: &Path,
@@ -1849,13 +1984,31 @@ impl NativeWaveCache {
         fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
         host_env: NativeHostEnv<'_>,
         heap: &'static blaze_own::Heap,
+        can_skip_clang_shelf: bool,
     ) -> Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, SelfCompileError> {
         let shared = heap.shared();
-        let slot = self
-            .linux_native_run
+        if let Some(Ok(run)) = self.linux_native_run.get() {
+            return Ok(OwnArc::clone(run));
+        }
+        let use_safe_slot =
+            can_skip_clang_shelf && !crate::scripts::clang_shelf_dir_present(store, host);
+        let once = if use_safe_slot {
+            &self.safe_linux_native_run
+        } else {
+            &self.linux_native_run
+        };
+        let require_shelf = !use_safe_slot;
+        let slot = once
             .get_or_make(cx, |_init_cx| {
                 Ok::<_, core::convert::Infallible>(open_dep_linux_native_run(
-                    store, host, workers, fs_root, host_env, heap, shared,
+                    store,
+                    host,
+                    workers,
+                    fs_root,
+                    host_env,
+                    heap,
+                    shared,
+                    require_shelf,
                 ))
             })
             .map_err(|error| {
@@ -1871,14 +2024,52 @@ impl NativeWaveCache {
         }
     }
 
-    /// Revalidates the lazily resolved Linux host sysroot (if any) before publishing a native
-    /// module record (Rule 21 / Rule 25).
+    /// Scans the host toolchain's `staged_api` feature rows at most once per active wave and
+    /// copies them into `alloc` for subsequent proc-macro / build-script compiles (Rule 77).
+    fn host_feature_rows_once<'a, 'tc>(
+        &self,
+        cx: &bstd::cx::Cx,
+        triple: &str,
+        tc: &blaze_world::Toolchain<'tc, ShelfFile>,
+        tc_packs: &[PackView<'a>],
+        tc_cfg: &[(&str, Option<&str>)],
+        arena: &'a Arena,
+        alloc: Alloc<'a>,
+        shared: SharedAlloc<'static>,
+    ) -> Result<AVec<'a, blaze_build_script::probe::Row>, SelfCompileError> {
+        let slot = self
+            .host_feature_rows
+            .get_or_make(cx, |_init_cx| {
+                let scanned = scan_host_feature_rows(triple, tc, tc_packs, tc_cfg, arena, alloc);
+                Ok::<_, core::convert::Infallible>(match scanned {
+                    Ok(rows) => Ok(OwnArc::from_slice_in(rows.as_slice(), shared)),
+                    Err(e) => Err(blaze_own::String::from_str_in(e.as_str(), shared)),
+                })
+            })
+            .map_err(|error| {
+                let msg = blaze_text::text_in(shared, |out| {
+                    use blaze_text::{PutDisplay as _, Writes as _};
+                    out.str("waiting for wave host feature-row scan: ").put_display(&error)
+                });
+                SelfCompileError::TimedOut(msg)
+            })?;
+        match slot {
+            Ok(rows) => Ok(OwnVec::from_slice_in(rows.as_ref(), alloc)),
+            Err(err) => Err(SelfCompileError::Failed(err.as_str().into())),
+        }
+    }
+
+    /// Revalidates any lazily resolved Linux host sysroot before publishing a native module
+    /// record (Rule 21 / Rule 25).
     fn verify_linux_native_run_unchanged(
         &self,
         host: &str,
         alloc: Alloc<'_>,
     ) -> Result<(), SelfCompileError> {
         if let Some(Ok(run)) = self.linux_native_run.get() {
+            run.verify_unchanged(host, alloc)?;
+        }
+        if let Some(Ok(run)) = self.safe_linux_native_run.get() {
             run.verify_unchanged(host, alloc)?;
         }
         Ok(())
@@ -4262,6 +4453,18 @@ fn run_dep_build_script(
     } else {
         deps_digest
     };
+    let producer_id = crate::producers::proc_macro_compiler_id(
+        producers.get::<blaze_ids::producer::Scripts>(),
+    );
+    let can_skip_clang_shelf = blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
+        store,
+        graph,
+        bs_id,
+        host,
+        files_digest.as_deref(),
+        Some(producer_id.as_str()),
+        alloc,
+    );
     let (c_probes, rustc_probes, spawn_setting, shared_native_run, wave_linux_native_run) = match dep_probes.shared {
         Some(shared) => {
             let cp = shared.c_probes(cx).map_err(|e| {
@@ -4286,11 +4489,11 @@ fn run_dep_build_script(
                 )
             })?;
             let workers = cx.workers().max(1);
-            let (shared_nr, wave_nr) = match shared.native_run(cx, workers) {
+            let (shared_nr, wave_nr) = match shared.native_run_for_script(cx, workers, can_skip_clang_shelf) {
                 Ok(nr) => (Some(nr), None),
                 Err(e) if is_deferred_linux_sysroot_error(host, &e) => match dep_probes.wave {
                     Some(wave) => {
-                        let lr = wave.linux_native_run(
+                        let lr = wave.linux_native_run_for_script(
                             cx,
                             store,
                             host,
@@ -4298,10 +4501,13 @@ fn run_dep_build_script(
                             linux_fs_root,
                             dep_probes.host_env,
                             heap,
+                            can_skip_clang_shelf,
                         )?;
                         (None, Some(lr))
                     }
                     None => {
+                        let require_shelf = !can_skip_clang_shelf
+                            || crate::scripts::clang_shelf_dir_present(store, host);
                         let lr = open_dep_linux_native_run(
                             store,
                             host,
@@ -4310,6 +4516,7 @@ fn run_dep_build_script(
                             dep_probes.host_env,
                             heap,
                             heap.shared(),
+                            require_shelf,
                         )
                         .map_err(|err| SelfCompileError::HostToolUnavailable(err.0.as_str().into()))?;
                         (None, Some(lr))
@@ -4327,9 +4534,6 @@ fn run_dep_build_script(
         }
         None => (None, None, SpawnSetting::off(), None, None),
     };
-    let producer_id = crate::producers::proc_macro_compiler_id(
-        producers.get::<blaze_ids::producer::Scripts>(),
-    );
     let setting = Setting {
         store,
         target: host,
@@ -4921,8 +5125,27 @@ fn compile_unit_in<'a, 'tc: 'a>(
         for (n, v) in &tc_cfg_owned {
             cfg_refs.push((n.as_str(), v.as_deref()));
         }
-        scan_host_feature_rows(host_triple, tc, tc_packs.as_slice(), cfg_refs.as_slice(), arena, alloc)
-            .map_err(|e| SelfCompileError::Failed(e.as_str().into()))?
+        match dep_probes.wave {
+            Some(wave) => wave.host_feature_rows_once(
+                cx,
+                host_triple,
+                tc,
+                tc_packs.as_slice(),
+                cfg_refs.as_slice(),
+                arena,
+                alloc,
+                heap.shared(),
+            )?,
+            None => scan_host_feature_rows(
+                host_triple,
+                tc,
+                tc_packs.as_slice(),
+                cfg_refs.as_slice(),
+                arena,
+                alloc,
+            )
+            .map_err(|e| SelfCompileError::Failed(e.as_str().into()))?,
+        }
     } else {
         OwnVec::new_in(alloc)
     };
@@ -6404,7 +6627,11 @@ impl CodeStore for WaveCodeStore<'_, '_> {
     fn point(&mut self, class: CodeClass, key: CodeKey, content: CodeKey) -> Result<(), StoreError> {
         if class == CodeClass::Toolchain
             && let Some(shared) = self.shared
-            && let Some(&shard) = self.shared_puts.get(&content)
+            && let Some(shard) = self
+                .shared_puts
+                .get(&content)
+                .copied()
+                .or_else(|| shared.shard_of_entry(content))
         {
             shared.point_in_shard(key, content, shard);
             return Ok(());
@@ -7780,7 +8007,7 @@ fn emit_native_from_records<'a, 'p>(
     let shared_alloc = heap.shared();
     let builder = native_builder(tc_id, producers)?;
 
-    let partition = NativeCodePartition { mode, is_verified_safe };
+    let partition = NativeCodePartition::for_emit(mode, shim_idx);
     let local_front: Option<SharedLazyFrontHandle> = match wave {
         Some(_) => None,
         None => Some(Arc::new_in(SharedLazyFront::new_in(shared_alloc), shared_alloc)),
@@ -8916,10 +9143,18 @@ mod tests {
     fn compile_gate_serializes_warmup_leader_then_fans_out_without_oversubscription() {
         use super::CompileGate;
 
-        assert_eq!(CompileGate::steady_worker_budget(18), 6);
-        assert_eq!(CompileGate::steady_worker_budget(8), 8);
-        assert_eq!(CompileGate::steady_worker_budget(24), 6);
-        assert_eq!(CompileGate::steady_worker_budget(1), 1);
+        bstd::test::assert_eq!(super::steady_max_compiles(1), 1);
+        bstd::test::assert_eq!(super::steady_max_compiles(3), 1);
+        bstd::test::assert_eq!(super::steady_max_compiles(4), 2);
+        bstd::test::assert_eq!(super::steady_max_compiles(8), 4);
+        bstd::test::assert_eq!(super::steady_max_compiles(18), 6);
+        bstd::test::assert_eq!(super::steady_max_compiles(24), 6);
+
+        bstd::test::assert_eq!(CompileGate::steady_worker_budget(18), 3);
+        bstd::test::assert_eq!(CompileGate::steady_worker_budget(8), 2);
+        bstd::test::assert_eq!(CompileGate::steady_worker_budget(4), 2);
+        bstd::test::assert_eq!(CompileGate::steady_worker_budget(24), 4);
+        bstd::test::assert_eq!(CompileGate::steady_worker_budget(1), 1);
 
         let heap = blaze_own::testing::heap();
         let shared = heap.shared();
@@ -8953,7 +9188,19 @@ mod tests {
         drop(leader);
 
         let follower_budget = worker.join().expect("follower joins");
-        assert_eq!(follower_budget, 6);
+        bstd::test::assert_eq!(follower_budget, 3);
+
+        // Wave 26A causal proof: on 8 workers, 4 warmed wave-0 compiles acquire concurrently
+        // (`4 * 2 == 8` workers, eliminating the previous `1.02x` serialization where `max == 1`).
+        let gate8 = CompileGate::new_in(shared);
+        let pm = NativeCodePartition::for_emit(CompileMode::ProcMacro, Some(1));
+        gate8.mark_partition_warmed(pm);
+        let g1 = gate8.acquire(&cx, &clock, pm, 8, shared).expect("slot 1/4");
+        let g2 = gate8.acquire(&cx, &clock, pm, 8, shared).expect("slot 2/4");
+        let g3 = gate8.acquire(&cx, &clock, pm, 8, shared).expect("slot 3/4");
+        let g4 = gate8.acquire(&cx, &clock, pm, 8, shared).expect("slot 4/4");
+        bstd::test::assert_eq!([g1.worker_budget(), g2.worker_budget(), g3.worker_budget(), g4.worker_budget()], [2, 2, 2, 2]);
+        drop((g1, g2, g3, g4));
     }
 
     #[test]
@@ -9120,15 +9367,15 @@ mod tests {
         let bs = NativeCodePartition { mode: CompileMode::BuildScript, is_verified_safe: false };
         let pm = NativeCodePartition { mode: CompileMode::ProcMacro, is_verified_safe: false };
 
-        // BuildScript partition is already warmed and holding 1 steady compile (6 of 18 workers).
+        // BuildScript partition is already warmed and holding 1 steady compile (3 of 18 workers).
         gate.mark_partition_warmed(bs);
         let bs_guard = gate.acquire(&cx, &clock, bs, 18, shared).expect("bs steady");
-        assert_eq!(bs_guard.worker_budget(), 6);
+        assert_eq!(bs_guard.worker_budget(), 3);
 
         // ProcMacro warmup leader must NOT starve waiting for active_workers == 0: it claims the
-        // remaining 12 workers immediately without oversubscribing 18.
+        // remaining 15 workers immediately without oversubscribing 18.
         let mut pm_leader = gate.acquire(&cx, &clock, pm, 18, shared).expect("pm warmup leader");
-        assert_eq!(pm_leader.worker_budget(), 12);
+        assert_eq!(pm_leader.worker_budget(), 15);
         pm_leader.mark_warmed();
         drop(pm_leader);
         drop(bs_guard);
@@ -10766,5 +11013,131 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
                 rpaths: &["/nix/store/demo-glibc/lib"],
             }))
         );
+    }
+
+    /// Wave 26A causal regression (Rule 23, Rule 21):
+    /// 1. `NativeCodePartition::for_emit` unifies safe & unsafe `ProcMacro` crates into one shared
+    ///    partition `(ProcMacro, false)` and un-shimmed `BuildScript`s into `(BuildScript, false)`,
+    ///    while isolating comptime-shimmed `BuildScript`s in `(BuildScript, true)`.
+    /// 2. `WaveCodeStore::point` persists call-site pointers targeting entries already loaded from
+    ///    `<store>/native-code-v1/deps/` (instead of dropping them into local storage when not
+    ///    present in `self.shared_puts`), so subsequent commands hit `pointed(key)` immediately.
+    /// 3. `has_cached_toolchain_code_on_disk` independently detects `bs-*.bin` and `pm-*.bin`.
+    #[test]
+    fn wave26a_unified_partition_disk_pointer_persistence_and_mode_cache_probe() {
+        use super::{CodeShard, CompileMode, NativeCodePartition, SharedNativeCodeCache, WaveCodeStore};
+
+        // 1. Partition unification invariant.
+        bstd::test::assert_eq!(
+            NativeCodePartition::for_emit(CompileMode::ProcMacro, Some(4)),
+            NativeCodePartition { mode: CompileMode::ProcMacro, is_verified_safe: false }
+        );
+        bstd::test::assert_eq!(
+            NativeCodePartition::for_emit(CompileMode::BuildScript, None),
+            NativeCodePartition { mode: CompileMode::BuildScript, is_verified_safe: false }
+        );
+        bstd::test::assert_eq!(
+            NativeCodePartition::for_emit(CompileMode::BuildScript, Some(2)),
+            NativeCodePartition { mode: CompileMode::BuildScript, is_verified_safe: true }
+        );
+
+        // 2. `WaveCodeStore::point` persists pointers to disk-loaded dep shard entries.
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let frame = Frame::new(Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let tmp_dir = blaze_core::temp::TempDir::for_test("blaze-w26a-point-persist-");
+
+        let producers = crate::producers::table(b"w26a-point-persist");
+        let edition = edition::PackageEdition::of_manifest("2024").expect("2024");
+        let builder = Builder {
+            isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::Linux },
+            tier: TierName::Reference,
+            settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Unwind),
+            toolchain: blaze_toolchain::PINNED,
+            producer: producers.get::<blaze_ids::producer::CodeBuilder>(),
+            edition,
+        };
+        let syn_crate = CrateItemKey(ContentId([0x41; 32]));
+        let std_crate = CrateItemKey(ContentId([0x42; 32]));
+        let keys = [syn_crate, std_crate];
+        let lang_crates = [1usize];
+        let part = NativeCodePartition::for_emit(CompileMode::ProcMacro, Some(1));
+        let ids = NativeToolchainBodyIds::new(
+            &keys,
+            &lang_crates,
+            blaze_toolchain::PINNED,
+            &producers,
+            &builder,
+            part,
+            alloc,
+        );
+
+        let dep_shard = CodeShard::Dep(syn_crate);
+        let dep_path = super::native_dep_code_cache_path(
+            tmp_dir.path(),
+            &ids.producers_digest,
+            part,
+            &keys,
+            &lang_crates,
+            syn_crate,
+        );
+        let content_key = CodeKey(ContentId([0x91; 32]));
+        let call_site_key_1 = CodeKey(ContentId([0x92; 32]));
+        let call_site_key_2 = CodeKey(ContentId([0x93; 32]));
+        let payload = b"syn-compiled-code-record";
+
+        // Command 1 saves `content_key` + `call_site_key_1` to `native-code-v1/deps/`.
+        let cmd1 = SharedNativeCodeCache::new_in(shared);
+        cmd1.put_in_shard(content_key, payload, dep_shard).expect("put syn entry");
+        cmd1.point_in_shard(call_site_key_1, content_key, dep_shard);
+        cmd1.save_shard_to_disk_if_dirty(dep_shard, &dep_path);
+        assert!(dep_path.is_file());
+
+        // Command 2 loads `dep_path` from disk (so `WaveCodeStore.shared_puts` is EMPTY),
+        // then calls `WaveCodeStore::point(Toolchain, call_site_key_2, content_key)`.
+        let cmd2 = SharedNativeCodeCache::new_in(shared);
+        assert!(cmd2.load_shard_from_disk_once(dep_shard, &dep_path));
+        let mut store2 = WaveCodeStore::new(Some(&cmd2), &ids, &frame, alloc, heap.alloc());
+        store2
+            .point(CodeClass::Toolchain, call_site_key_2, content_key)
+            .expect("point to disk-loaded entry");
+        bstd::test::assert_eq!(cmd2.pointed(call_site_key_2), Some(content_key));
+        cmd2.save_shard_to_disk_if_dirty(dep_shard, &dep_path);
+
+        // Command 3 reloads from disk and observes `call_site_key_2` immediately!
+        let cmd3 = SharedNativeCodeCache::new_in(shared);
+        assert!(cmd3.load_shard_from_disk_once(dep_shard, &dep_path));
+        bstd::test::assert_eq!(cmd3.pointed(call_site_key_1), Some(content_key));
+        bstd::test::assert_eq!(cmd3.pointed(call_site_key_2), Some(content_key));
+
+        // 3. `has_cached_toolchain_code_on_disk` detects `bs-*.bin` and `pm-*.bin` independently.
+        bstd::test::assert_eq!(super::has_cached_toolchain_code_on_disk(tmp_dir.path()), [false, false]);
+        let pm_tc_path = super::native_code_cache_path(
+            tmp_dir.path(),
+            &ids.producers_digest,
+            part,
+            &keys,
+            &lang_crates,
+        );
+        cmd3.put_in_shard(CodeKey(ContentId([0xaa; 32])), b"tc", CodeShard::Toolchain)
+            .expect("put tc");
+        cmd3.save_shard_to_disk_if_dirty(CodeShard::Toolchain, &pm_tc_path);
+        bstd::test::assert_eq!(super::has_cached_toolchain_code_on_disk(tmp_dir.path()), [false, true]);
+        let bs_part = NativeCodePartition::for_emit(CompileMode::BuildScript, None);
+        let bs_tc_path = super::native_code_cache_path(
+            tmp_dir.path(),
+            &ids.producers_digest,
+            bs_part,
+            &keys,
+            &lang_crates,
+        );
+        let cmd_bs = SharedNativeCodeCache::new_in(shared);
+        cmd_bs
+            .put_in_shard(CodeKey(ContentId([0xbb; 32])), b"tc-bs", CodeShard::Toolchain)
+            .expect("put bs tc");
+        cmd_bs.save_shard_to_disk_if_dirty(CodeShard::Toolchain, &bs_tc_path);
+        bstd::test::assert_eq!(super::has_cached_toolchain_code_on_disk(tmp_dir.path()), [true, true]);
     }
 }

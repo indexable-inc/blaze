@@ -408,6 +408,86 @@ pub fn module_is_verified_safe(module_dir: &str) -> Result<bool, NativeUnitError
     Ok(read_published_safety(module_dir)? == PublishedSafetyKind::VerifiedSafe)
 }
 
+fn script_closure_is_pure_rust(
+    graph: &UnitGraph<'_>,
+    script: UnitId,
+    alloc: Alloc<'_>,
+) -> bool {
+    let Some(unit) = graph.units.get(script.index()) else {
+        return false;
+    };
+    let name = unit.name.as_str();
+    if native::TOOLCHAIN_CLASS.binary_search(&name).is_ok()
+        || native::NO_WASM_CLASS.binary_search(&name).is_ok()
+        || toolchain::NATIVE_EVERY_MODE.contains(&name)
+    {
+        return false;
+    }
+    matches!(native::closure(graph, script, alloc).runner, Runner::Native { because } if because == script)
+}
+
+/// Returns `true` iff the compiled build script `script` is statically proven
+/// `PublishedSafetyKind::VerifiedSafe` (zero `unsafe`, zero FFI/asm), has no C-toolchain crate
+/// (`cc`/`cmake`/`bindgen`/`clang-sys`/`pkg-config`/`libloading`) in its closure, and has no
+/// granted host C/build tools in `pins/clang.json` — so it can run hermetically without
+/// downloading or unpacking the 1.83 GiB pinned Clang archive (Rule 3, Rule 30).
+pub fn script_can_skip_clang_shelf(
+    store: &Path,
+    graph: &UnitGraph<'_>,
+    script: UnitId,
+    host: &str,
+    files_digest: Option<&str>,
+    producer: Option<&str>,
+    alloc: Alloc<'_>,
+) -> bool {
+    let Some(unit) = graph.units.get(script.index()) else {
+        return false;
+    };
+    if !script_closure_is_pure_rust(graph, script, alloc) {
+        return false;
+    }
+    let table = match host_tools::host_tools(CLANG_JSON, host, alloc) {
+        Ok(table) => table,
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::SkipShelfProbe);
+            return false;
+        }
+    };
+    if !host_tools::granted(&table, unit.name.as_str(), alloc).is_empty() {
+        return false;
+    }
+    let mut features: AVec<'_, &str> = Vec::with_capacity_in(unit.features.len(), alloc);
+    for f in unit.features.iter() {
+        features.push(f.as_str());
+    }
+    let module_dir = match crate::script_unit::module_of_native_files(
+        store,
+        unit.name.as_str(),
+        unit.version.as_str(),
+        features.as_slice(),
+        host,
+        files_digest,
+        producer,
+    ) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return false,
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::SkipShelfProbe);
+            return false;
+        }
+    };
+    let Some(module_str) = module_dir.to_str() else {
+        return false;
+    };
+    match module_is_verified_safe(module_str) {
+        Ok(safe) => safe,
+        Err(err) => {
+            bstd::error::ignored(err, UnitIgnore::SkipShelfProbe);
+            false
+        }
+    }
+}
+
 /// Selects the automatic sandbox execution tier for a build script module directory:
 /// - `VerifiedSafe` + `script.dylib` -> [`BuildScriptExecTier::InProcVerifiedSafe`]
 /// - `VerifiedSafe` + `comptime-traced` -> [`BuildScriptExecTier::TracedConfinedChild`]
@@ -458,6 +538,7 @@ fn read_file_on(
 enum UnitIgnore {
     WorkCleanup,
     CertifyFallback,
+    SkipShelfProbe,
 }
 
 impl bstd::error::Why for UnitIgnore {
@@ -465,6 +546,7 @@ impl bstd::error::Why for UnitIgnore {
         match self {
             Self::WorkCleanup => "native-unit-work-cleanup: best-effort private scratch directory removal on drop",
             Self::CertifyFallback => "native-unit-certify-fallback: certification failure falls back to coarse whole-workspace read list",
+            Self::SkipShelfProbe => "native-unit-skip-shelf-probe: conservative false falls through to standard clang-shelf native runner",
         }
     }
 }
@@ -1082,7 +1164,26 @@ fn native_outputs_in<'a>(
             join_parts(&["pinned ", hex.as_str()])
         }
     };
-    let compiler = hex32(native.shelf.rsplit('/').next().unwrap_or("")).ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?;
+    let compiler = if native.shelf.is_empty() {
+        // Pure-Rust VerifiedSafe scripts with no C-toolchain closure or host tools may run without
+        // unpacking the 1.83 GiB pinned Clang archive while preserving the exact canonical pin
+        // digest in the run key (Rule 3, Rule 25). Every other script is refused loudly.
+        if !tools.is_empty()
+            || !script_closure_is_pure_rust(graph, script, alloc)
+            || !module_is_verified_safe(&module)?
+        {
+            return Err(NativeUnitError::Shelf { shelf: native.shelf.to_owned() });
+        }
+        toolchain::clang_pin(CLANG_JSON, setting.host)
+            .map_err(|e| {
+                let text = blaze_text::text_in(alloc, |out| blaze_text::PutDisplay::put_display(out, &e));
+                pin(text.as_str().to_owned())
+            })?
+            .sha256
+    } else {
+        hex32(native.shelf.rsplit('/').next().unwrap_or(""))
+            .ok_or_else(|| NativeUnitError::Shelf { shelf: native.shelf.to_owned() })?
+    };
     let parts = NativeKeyParts { compiler, target: setting.target, sysroot: sysroot_key.0.as_str(), host_tools: &tool_keys };
     let probe_table = Table { rows: setting.table.as_slice() };
     let answers = match &setting.probes {
@@ -1297,7 +1398,7 @@ fn native_outputs_in<'a>(
         }
     }
     let shelf = Shelf { dir: native.shelf, clang_major };
-    let linux_clang_cfg = if matches!(native.sysroot, Sysroot::LinuxHost | Sysroot::Pinned { .. }) {
+    let linux_clang_cfg = if !native.shelf.is_empty() && matches!(native.sysroot, Sysroot::LinuxHost | Sysroot::Pinned { .. }) {
         let mut shown_maps = Scratch::new();
         shown_maps.push(("/out", out_dir.as_str()));
         shown_maps.push((root.seen().mount(), package_dir.as_str()));
@@ -2225,7 +2326,65 @@ mod tests {
         let err = (with alloc = alloc { super::create_private_cfg_dir_in(&[("/tmp", false), (shared_s, false), ("/has space", false)], "blaze-test-cfg", my_uid) }).err()
             .expect("must refuse when no private whitespace-free parent exists");
         assert!(err.0.as_str().contains("no whitespace-free private user-owned directory"), "unexpected error: {}", err.0.as_str());
-
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn script_closure_is_pure_rust_allows_pure_scripts_and_blocks_cc_and_native_every_mode() {
+        use blaze_manifest::lock::LockId;
+        use blaze_unit_graph::{HostFeatureSide, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mk = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[u32]| {
+            let mut dep_vec = blaze_own::Vec::new_in(alloc);
+            for &d in deps {
+                dep_vec.push(UnitDep { name: Text::from_str_in("dep", alloc), unit: UnitId(d) });
+            }
+            Unit {
+                package: LockId(pkg),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in("1.0.0", alloc),
+                kind,
+                for_host: true,
+                feature_side: HostFeatureSide::Host,
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                crate_name: Text::from_str_in(&name.replace('-', "_"), alloc),
+                root: Text::from_str_in("build.rs", alloc),
+                features: blaze_own::Vec::new_in(alloc),
+                cfg: blaze_own::Vec::new_in(alloc),
+                deps: dep_vec,
+                build_script: None,
+                links: None,
+            }
+        };
+
+        // 0: pure-rust build script (serde-like)
+        // 1: cc (toolchain class)
+        // 2: C-compiling build script depending on cc
+        // 3: tikv-jemalloc-sys (NATIVE_EVERY_MODE)
+        let mut units = blaze_own::Vec::new_in(alloc);
+        units.push(mk(0, "serde", UnitKind::BuildScript, &[]));
+        units.push(mk(1, "cc", UnitKind::Lib, &[]));
+        units.push(mk(2, "zstd-sys", UnitKind::BuildScript, &[1]));
+        units.push(mk(3, "tikv-jemalloc-sys", UnitKind::BuildScript, &[]));
+        let graph = UnitGraph {
+            units,
+            resolver: Resolver::V2,
+            meta: blaze_own::Vec::new_in(alloc),
+            left_out: blaze_own::Vec::new_in(alloc),
+        };
+
+        assert!(
+            super::script_closure_is_pure_rust(&graph, UnitId(0), alloc),
+            "pure-Rust build script without C-toolchain deps can skip clang shelf when VerifiedSafe"
+        );
+        assert!(
+            !super::script_closure_is_pure_rust(&graph, UnitId(2), alloc),
+            "build script depending on `cc` must NEVER skip clang shelf"
+        );
+        assert!(
+            !super::script_closure_is_pure_rust(&graph, UnitId(3), alloc),
+            "NATIVE_EVERY_MODE build script must NEVER skip clang shelf"
+        );
     }
 }
