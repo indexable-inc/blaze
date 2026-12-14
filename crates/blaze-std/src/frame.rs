@@ -24,6 +24,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt::{self, Write as _};
 
+use blaze_hash::Fnv1a64;
 use blaze_own::{BrandedAlloc, DropWith, UnmanagedString, UnmanagedVec};
 
 // ---------------------------------------------------------------------------
@@ -213,16 +214,15 @@ impl<'a> ScalarRef<'a> {
     /// Deterministic 64-bit FNV-1a hash suitable for hash-join and group-by tables.
     #[must_use]
     pub fn hash_u64(self) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325_u64;
-        fnv_mix_u8(&mut h, self.type_rank());
+        let h = Fnv1a64::new().byte(self.type_rank());
         match self {
-            Self::Null => {}
-            Self::Bool(b) => fnv_mix_u8(&mut h, u8::from(b)),
-            Self::Int64(v) => fnv_mix_bytes(&mut h, &v.to_le_bytes()),
-            Self::Float64(v) => fnv_mix_bytes(&mut h, &canonical_f64(v).to_bits().to_le_bytes()),
-            Self::Str(s) => fnv_mix_bytes(&mut h, s.as_bytes()),
+            Self::Null => h,
+            Self::Bool(b) => h.byte(u8::from(b)),
+            Self::Int64(v) => h.bytes(&v.to_le_bytes()),
+            Self::Float64(v) => h.u64_le(canonical_f64(v).to_bits()),
+            Self::Str(s) => h.str(s),
         }
-        h
+        .get()
     }
 }
 
@@ -242,19 +242,6 @@ fn canonical_f64(v: f64) -> f64 {
         f64::NAN
     } else {
         v
-    }
-}
-
-#[inline]
-fn fnv_mix_u8(h: &mut u64, b: u8) {
-    *h ^= u64::from(b);
-    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-}
-
-#[inline]
-fn fnv_mix_bytes(h: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        fnv_mix_u8(h, b);
     }
 }
 
@@ -3056,12 +3043,12 @@ fn exec_group_agg<'id, A: Allocator>(
     let mut next_group = UnmanagedVec::new();
 
     for row in 0..input.row_count() {
-        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mut h = Fnv1a64::new();
         for &k in keys {
             let v = input.get(k, row).unwrap_or(ScalarRef::Null);
-            fnv_mix_bytes(&mut h, &v.hash_u64().to_le_bytes());
+            h = h.u64_le(v.hash_u64());
         }
-        let bucket = usize::try_from(h & (mask as u64)).unwrap_or(0);
+        let bucket = usize::try_from(h.get() & (mask as u64)).unwrap_or(0);
         let mut cur = heads[bucket];
         let mut found: Option<usize> = None;
         while cur != 0 {

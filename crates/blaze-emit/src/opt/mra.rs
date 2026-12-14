@@ -742,7 +742,7 @@ const fn is_sp_write(op: &MOp) -> bool {
 }
 
 /// Visits every register operand READ by `op` (exhaustive over all `MOp` variants).
-fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg)) {
+pub(super) fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg)) {
     match *op {
         MOp::Mov { src: a, .. }
         | MOp::MovSp { src: a, .. }
@@ -899,7 +899,7 @@ fn visit_op_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg))
 }
 
 /// Visits every register operand WRITTEN by `op` (exhaustive over all `MOp` variants).
-fn visit_op_defs(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg)) {
+pub(super) fn visit_op_defs(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(MReg)) {
     match *op {
         MOp::Mov { dst, .. }
         | MOp::MovImm { dst, .. }

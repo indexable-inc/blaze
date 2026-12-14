@@ -18,6 +18,7 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{Item, NONE, copy_remapped_checked, each, filled, owners},
+    set_at, to_idx,
 };
 use crate::{
     Block, BlockKind, Flags, Func, Head, Op, Ty, View,
@@ -54,11 +55,6 @@ pub struct RpoOrderOutput<A: Allocator> {
 }
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
 fn u32_of(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
@@ -66,13 +62,6 @@ fn u32_of(v: usize) -> u32 {
 #[inline]
 fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, val: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = val;
-    }
 }
 
 /// Deterministically identifies cold basic blocks in `view` and partitions the function layout so

@@ -31,6 +31,7 @@ use super::{
     SimplifyError,
     alias::provably_noalias_bases,
     dce::{Item, NONE, ValFixup, copy_remapped_with_fixups, each, filled, for_each_use},
+    at, set_at, to_idx, to_u32, trunc_u32, trunc_u64,
 };
 use crate::{
     Block, BlockKind, Flags, FloatCond, Func, IntCond, Op, Ty, View,
@@ -135,40 +136,6 @@ pub struct GemmOutput<A: Allocator> {
 // ---------------------------------------------------------------------------
 // Low-level ratchet-clean indexing, conversion, and inspection helpers
 // ---------------------------------------------------------------------------
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn trunc_u32(v: u64) -> u32 {
-    let [b0, b1, b2, b3, ..] = v.to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
-}
-
-#[inline]
-fn trunc_u64(v: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = v.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-#[inline]
-fn at<T: Copy + Default>(s: &[T], i: usize) -> T {
-    s.get(i).copied().unwrap_or_default()
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
-}
 
 #[inline]
 const fn int_cond_word(c: IntCond) -> u32 {

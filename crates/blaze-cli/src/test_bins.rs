@@ -1850,25 +1850,20 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         let head = bin.roots.head();
         let mut img_buf = Vec::new_in(self.alloc);
         let mut frontier_buf = Vec::new_in(self.alloc);
-        let bound_count = bin
-            .suite_cache
-            .borrow()
-            .build_warm_boot_image(head, geom, self.alloc, &mut img_buf, &mut frontier_buf)
-            .map_err(|why| BinServeError {
-                owner: None,
-                package: owned_text(bin.package, self.tables),
-                bin: owned_text(bin.bin_name, self.tables),
-                why: BinServeWhy::BootImage(owned_boot_err(why, self.tables)),
-            })?;
-        if bound_count == 0 {
-            return Ok(());
-        }
         let make_err = |why: crate::boot_image::BootImageError| BinServeError {
             owner: None,
             package: owned_text(bin.package, self.tables),
             bin: owned_text(bin.bin_name, self.tables),
             why: BinServeWhy::BootImage(owned_boot_err(why, self.tables)),
         };
+        let bound_count = bin
+            .suite_cache
+            .borrow()
+            .build_warm_boot_image(head, geom, self.alloc, &mut img_buf, &mut frontier_buf)
+            .map_err(make_err)?;
+        if bound_count == 0 {
+            return Ok(());
+        }
         let keys = crate::boot_image::save_cas(lent, boot_key, img_buf.as_slice()).map_err(make_err)?;
         let rec = keys.record;
         let (fptr, frec) =

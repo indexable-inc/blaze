@@ -1935,10 +1935,10 @@ fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, e
         }
     };
     let (head, self_path) = self_head(h.self_ty, h.params.as_slice());
-    let (trait_path, marks) = match h.trait_ {
+    let split = h.trait_.map(path_and_bare);
+    let (trait_path, marks) = match split {
         None => ("", 0),
-        Some(t) => {
-            let (path, bare) = path_and_bare(t);
+        Some((path, bare)) => {
             // A plain path, or one that reads as a simple path by its tokens: an expansion's
             // text writes `:: core :: clone :: Clone` (a derive's impl), which is kept as written
             // (a reader trims each segment). Measured 2026-11-16 (front2_records, 70 crates):
@@ -1954,8 +1954,8 @@ fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, e
     let negative = h.flags.bits() & ImplFlags::NEGATIVE.bits() != 0;
     // token-mark-2 R2: a path an expansion wrote with another crate's root keeps it; the row's
     // text alone would read `crate` as this crate.
-    let trait_root = match h.trait_ {
-        Some(t) => root_of_path(i.marks, path_and_bare(t).0, krate, i.key)?,
+    let trait_root = match split {
+        Some((path, _)) => root_of_path(i.marks, path, krate, i.key)?,
         None => None,
     };
     let self_root = match self_path {

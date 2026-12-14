@@ -721,20 +721,3 @@ impl ZirFile {
         self.view().lower_item_body_expanding(item, cfg, values, expand, alloc)
     }
 }
-
-/// Feeds `steps`, a parse's steps of `lexed`, to `m`.
-pub(crate) fn feed_steps<'s>(
-    m: &mut Machine<'_, '_, '_, '_>,
-    lexed: &LexedStr<'_>,
-    steps: impl Iterator<Item = OutlineStep<'s>>,
-    base: u32,
-) {
-    assert!(u32::try_from(lexed.as_str().len()).is_ok(), "an item of over 4 GiB: ranges are u32 pairs");
-    let mut at = Toks::Lexed(Cursor { lexed, pos: 0, offset: 0, base });
-    for step in steps {
-        apply(m, step, &mut at);
-        if let Some(request) = m.take_request() {
-            m.unexpanded(request, Why::Kind);
-        }
-    }
-}

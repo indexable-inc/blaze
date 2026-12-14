@@ -22,7 +22,10 @@ use blaze_own::{
 
 use blaze_own::cap::{Soa, Vec};
 
-use super::dce::{Edge, Item, NONE, each};
+use super::{
+    dce::{Edge, Item, NONE, each},
+    set_at, to_idx, to_u32,
+};
 use crate::{
     Block, BlockKind, Flags, IntCond, Op, Ty, View,
     arith::{compare, iconst_value, sext, wide_value},
@@ -52,16 +55,6 @@ const MEMO_SLOTS: usize = 16;
 const MAX_MULTI_PRED_REF_EDGES: usize = 64;
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn to_u8(v: u32) -> u8 {
     u8::try_from(v).unwrap_or(0)
 }
@@ -69,13 +62,6 @@ fn to_u8(v: u32) -> u8 {
 #[inline]
 fn at<T: Copy>(slice: &[T], idx: usize, default: T) -> T {
     slice.get(idx).copied().unwrap_or(default)
-}
-
-#[inline]
-fn set_at<T>(slice: &mut [T], idx: usize, value: T) {
-    if let Some(slot) = slice.get_mut(idx) {
-        *slot = value;
-    }
 }
 
 #[inline]

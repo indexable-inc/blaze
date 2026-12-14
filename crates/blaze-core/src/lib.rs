@@ -1496,156 +1496,6 @@ impl fmt::Display for Stream {
 /// NUL is written too: the kernel ends the trigger's text at the last byte written.
 pub const PSI_TRIGGER: &[u8] = b"some 300000 2000000\0";
 
-impl Effect {
-    pub fn tag(&self) -> Tag {
-        match self {
-            Effect::ReadAll { tag, .. }
-            | Effect::Read { tag, .. }
-            | Effect::ReadInto { tag, .. }
-            | Effect::ReadMany { tag, .. }
-            | Effect::WriteFrom { tag, .. }
-            | Effect::ReadLink { tag, .. }
-            | Effect::Append { tag, .. }
-            | Effect::Sync { tag, .. }
-            | Effect::Barrier { tag, .. }
-            | Effect::WriteBack { tag, .. }
-            | Effect::SyncDir { tag, .. }
-            | Effect::Truncate { tag, .. }
-            | Effect::Write { tag, .. }
-            | Effect::WriteUnsynced { tag, .. }
-            | Effect::List { tag, .. }
-            | Effect::WriteAt { tag, .. }
-            | Effect::Rename { tag, .. }
-            | Effect::RenameUnsynced { tag, .. }
-            | Effect::Mode { tag, .. }
-            | Effect::Seal { tag, .. }
-            | Effect::Private { tag, .. }
-            | Effect::Times { tag, .. }
-            | Effect::Clone { tag, .. }
-            | Effect::CopyData { tag, .. }
-            | Effect::Prewarm { tag, .. }
-            | Effect::Link { tag, .. }
-            | Effect::Stat { tag, .. }
-            | Effect::Lstat { tag, .. }
-            | Effect::Remove { tag, .. }
-            | Effect::Lock { tag, .. }
-            | Effect::Unlock { tag, .. }
-            | Effect::Watch { tag, .. }
-            | Effect::Journal { tag, .. }
-            | Effect::Unwatch { tag }
-            | Effect::Stamp { tag, .. }
-            | Effect::Entries { tag, .. }
-            | Effect::Flush { tag, .. }
-            | Effect::Timer { tag, .. }
-            | Effect::Map { tag, .. }
-            | Effect::MapWrite { tag, .. }
-            | Effect::Spawn { tag, .. }
-            | Effect::Kill { tag }
-            | Effect::Listen { tag, .. }
-            | Effect::Unlisten { tag }
-            | Effect::Connect { tag, .. }
-            | Effect::Recv { tag, .. }
-            | Effect::Send { tag, .. }
-            | Effect::Hangup { tag, .. }
-            | Effect::Pressure { tag }
-            | Effect::Bind { tag, .. }
-            | Effect::SendTo { tag, .. }
-            | Effect::RecvFrom { tag, .. }
-            | Effect::Unbind { tag, .. }
-            | Effect::Resolve { tag, .. }
-            | Effect::ReadStdin { tag, .. }
-            | Effect::WriteOut { tag, .. }
-            | Effect::Now { tag }
-            | Effect::Random { tag, .. }
-            | Effect::Roots { tag, .. }
-            | Effect::MakeDir { tag, .. }
-            | Effect::RemoveDir { tag, .. }
-            | Effect::Ancestors { tag, .. }
-            | Effect::Above { tag, .. }
-            | Effect::Allocate { tag, .. }
-            | Effect::Discard { tag, .. }
-            | Effect::ReadAdvise { tag, .. }
-            | Effect::Swap { tag, .. }
-            | Effect::WriteMany { tag, .. } => *tag,
-        }
-    }
-
-    /// The effect's tag, to be changed: for a driver lent over another's backend, which gives
-    /// each effect a tag of that backend's and maps its completion back (bstd `io::LentDriver`).
-    pub fn tag_mut(&mut self) -> &mut Tag {
-        match self {
-            Effect::ReadAll { tag, .. }
-            | Effect::Read { tag, .. }
-            | Effect::ReadInto { tag, .. }
-            | Effect::ReadMany { tag, .. }
-            | Effect::WriteFrom { tag, .. }
-            | Effect::ReadLink { tag, .. }
-            | Effect::Append { tag, .. }
-            | Effect::Sync { tag, .. }
-            | Effect::Barrier { tag, .. }
-            | Effect::WriteBack { tag, .. }
-            | Effect::SyncDir { tag, .. }
-            | Effect::Truncate { tag, .. }
-            | Effect::Write { tag, .. }
-            | Effect::WriteUnsynced { tag, .. }
-            | Effect::List { tag, .. }
-            | Effect::WriteAt { tag, .. }
-            | Effect::Rename { tag, .. }
-            | Effect::RenameUnsynced { tag, .. }
-            | Effect::Mode { tag, .. }
-            | Effect::Seal { tag, .. }
-            | Effect::Private { tag, .. }
-            | Effect::Times { tag, .. }
-            | Effect::Clone { tag, .. }
-            | Effect::CopyData { tag, .. }
-            | Effect::Prewarm { tag, .. }
-            | Effect::Link { tag, .. }
-            | Effect::Stat { tag, .. }
-            | Effect::Lstat { tag, .. }
-            | Effect::Remove { tag, .. }
-            | Effect::Lock { tag, .. }
-            | Effect::Unlock { tag, .. }
-            | Effect::Watch { tag, .. }
-            | Effect::Journal { tag, .. }
-            | Effect::Unwatch { tag }
-            | Effect::Stamp { tag, .. }
-            | Effect::Entries { tag, .. }
-            | Effect::Flush { tag, .. }
-            | Effect::Timer { tag, .. }
-            | Effect::Map { tag, .. }
-            | Effect::MapWrite { tag, .. }
-            | Effect::Spawn { tag, .. }
-            | Effect::Kill { tag }
-            | Effect::Listen { tag, .. }
-            | Effect::Unlisten { tag }
-            | Effect::Connect { tag, .. }
-            | Effect::Recv { tag, .. }
-            | Effect::Send { tag, .. }
-            | Effect::Hangup { tag, .. }
-            | Effect::Pressure { tag }
-            | Effect::Bind { tag, .. }
-            | Effect::SendTo { tag, .. }
-            | Effect::RecvFrom { tag, .. }
-            | Effect::Unbind { tag, .. }
-            | Effect::Resolve { tag, .. }
-            | Effect::ReadStdin { tag, .. }
-            | Effect::WriteOut { tag, .. }
-            | Effect::Now { tag }
-            | Effect::Random { tag, .. }
-            | Effect::Roots { tag, .. }
-            | Effect::MakeDir { tag, .. }
-            | Effect::RemoveDir { tag, .. }
-            | Effect::Ancestors { tag, .. }
-            | Effect::Above { tag, .. }
-            | Effect::Allocate { tag, .. }
-            | Effect::Discard { tag, .. }
-            | Effect::ReadAdvise { tag, .. }
-            | Effect::Swap { tag, .. }
-            | Effect::WriteMany { tag, .. } => tag,
-        }
-    }
-}
-
 /// Whether an [`Effect::ReadInto`] or [`Effect::WriteFrom`] goes through the system's page cache.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Cache {
@@ -2320,7 +2170,7 @@ impl Done {
     }
 }
 
-/// Generates [`EffectKind`] and [`Effect::kind`] from one list of [`Effect`]'s variants.
+/// Generates [`EffectKind`] and the kind and tag accessors for [`Effect`].
 macro_rules! effect_kinds {
     ($($variant:ident),* $(,)?) => {
         /// Which [`Effect`] was asked, with nothing of its payload: the operation an
@@ -2335,6 +2185,20 @@ macro_rules! effect_kinds {
             pub fn kind(&self) -> EffectKind {
                 match self {
                     $(Effect::$variant { .. } => EffectKind::$variant),*
+                }
+            }
+
+            pub fn tag(&self) -> Tag {
+                match self {
+                    $(Effect::$variant { tag, .. } => *tag),*
+                }
+            }
+
+            /// A lent driver (bstd `io::LentDriver`) uses this to assign the backend's tag
+            /// to each effect and map its completion back to the original tag.
+            pub fn tag_mut(&mut self) -> &mut Tag {
+                match self {
+                    $(Effect::$variant { tag, .. } => tag),*
                 }
             }
         }

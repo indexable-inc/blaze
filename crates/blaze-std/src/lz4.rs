@@ -318,7 +318,7 @@ fn write_extra_len<A: Allocator>(cur: &mut ByteCursor<'_, A>, mut rem: usize) {
 }
 
 #[inline]
-fn count_match(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn count_match(a: &[u8], b: &[u8]) -> usize {
     let limit = a.len().min(b.len());
     let (Some(sa), Some(sb)) = (a.get(..limit), b.get(..limit)) else {
         return 0;

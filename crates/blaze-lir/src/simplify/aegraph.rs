@@ -222,11 +222,6 @@ fn low_u64(v: u128) -> u64 {
 }
 
 #[inline]
-fn hash_to_usize(h: u64) -> usize {
-    usize::try_from(h).unwrap_or_else(|_| u32_ix(low_u32(u128::from(h))))
-}
-
-#[inline]
 const fn int_cond_byte(c: IntCond) -> u8 {
     match c {
         IntCond::Eq => 0,
@@ -539,114 +534,6 @@ fn eval_float_cmp(cond: FloatCond, ty: Ty, a: u64, b: u64) -> Option<bool> {
         FloatCond::Uno => !ord,
         FloatCond::True => true,
     })
-}
-
-/// Exact list of side-effect-free LIR ops eligible for DCE (matching `super::dce::removable`).
-#[inline]
-fn is_removable_pure_op(op: Op) -> bool {
-    matches!(
-        op,
-        Op::Iconst
-            | Op::IconstWide
-            | Op::Fconst
-            | Op::FconstWide
-            | Op::Vconst
-            | Op::Null
-            | Op::Uninit
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Neg
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Umulhi
-            | Op::Smulhi
-            | Op::UaddSat
-            | Op::SaddSat
-            | Op::UsubSat
-            | Op::SsubSat
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax
-            | Op::UaddOverflow
-            | Op::SaddOverflow
-            | Op::UsubOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow
-            | Op::Clz
-            | Op::Ctz
-            | Op::Popcnt
-            | Op::Bswap
-            | Op::Bitrev
-            | Op::Icmp
-            | Op::Fcmp
-            | Op::Select
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::FptoUi
-            | Op::FptoSi
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Bitcast
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::Fma
-            | Op::Fmuladd
-            | Op::Freeze
-            | Op::PtrAdd
-            | Op::PtrAddr
-            | Op::PtrWithAddr
-            | Op::FuncAddr
-            | Op::DataAddr
-            | Op::SlotAddr
-            | Op::Splat
-            | Op::Extract
-            | Op::Insert
-            | Op::Shuffle
-            | Op::ReduceAdd
-            | Op::ReduceMul
-            | Op::ReduceAnd
-            | Op::ReduceOr
-            | Op::ReduceXor
-            | Op::ReduceUmin
-            | Op::ReduceUmax
-            | Op::ReduceSmin
-            | Op::ReduceSmax
-            | Op::ReduceFadd
-            | Op::ReduceFmul
-            | Op::ReduceFmin
-            | Op::ReduceFmax
-            | Op::Bitmask
-            | Op::Project
-    )
 }
 
 /// Hash-consing key for pure expressions in [`ScopedGvn`].
@@ -4569,7 +4456,7 @@ fn elaborate<'a>(
                         !trap_free.get(inst).copied().unwrap_or(false)
                     }
                     Op::FptoUi | Op::FptoSi => flags != Flags::NONE,
-                    _ => !is_removable_pure_op(op),
+                    _ => !super::dce::removable(op),
                 };
             if is_root {
                 if let Some(slot) = pinned.get_mut(inst) {

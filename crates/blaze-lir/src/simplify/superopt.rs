@@ -22,6 +22,7 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{NONE, dead, filled},
+    at, set_at, to_u32,
 };
 use crate::{
     Block, Flags, Func, Op, Ty, View,
@@ -112,11 +113,6 @@ fn to_idx(v: u32) -> usize {
 }
 
 #[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn trunc_u32(v: u64) -> u32 {
     let b = v.to_le_bytes();
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
@@ -126,18 +122,6 @@ fn trunc_u32(v: u64) -> u32 {
 fn trunc_u64(v: u128) -> u64 {
     let b = v.to_le_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
-
-#[inline]
-fn at<T: Copy + Default>(s: &[T], i: usize) -> T {
-    s.get(i).copied().unwrap_or_default()
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 /// One pure scalar integer e-node inside a single basic block's e-graph.

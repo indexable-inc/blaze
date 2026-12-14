@@ -2268,23 +2268,6 @@ fn encode_leaves_fast<'g, 'p>(
     Ok(out)
 }
 
-/// Wire profile for `BER7`/`BEP7` answer serialization in [`save`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum EncodeMode {
-    /// Self-contained per-page `names_dict` (`PAGE_FLAG_COMPACT == 0`), retained for compatibility
-    /// with standalone self-contained `BEP7` callers.
-    #[allow(dead_code, reason = "compact BEP7/BER7 is now the global default; standard mode retained for explicit non-compact tests")]
-    Standard,
-    /// Compact `BER7`/`BEP7` `TaskTable` SoA mode (`PAGE_FLAG_COMPACT`): eliminates per-page
-    /// 33-byte `Name` duplication via global chunked `BEXT` `TaskTable` chunks persisted in CAS
-    /// and rooted in `base_direct_index` alongside `encoded.root`.
-    Compact,
-}
-
-/// Default encoding mode for [`save_edit`] / [`save_changes`] commits: compact `BER7`/`BEP7` +
-/// global chunked `BEXT` `TaskTable` SoA mode globally.
-const DEFAULT_ENCODE_MODE: EncodeMode = EncodeMode::Compact;
-
 #[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
 pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     cx: &Cx,
@@ -2306,35 +2289,7 @@ pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     (last_root, workers): (Option<Key>, core::num::NonZeroU32),
     save_base: SaveBase,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, DEFAULT_ENCODE_MODE)
-}
-
-/// [`save_edit`] encoding in compact `BER7`/`BEP7` + `BEXT` `TaskTable` mode (`encode_compact` /
-/// `encode_changes_compact`), persisting dirty `BEXT` chunks to CAS and pinning them under
-/// `{name}.answer` (`base_direct_index`).
-#[cfg_attr(not(test), allow(dead_code, reason = "compact BEP7/BER7 save entry wired for Phase 2 cutover"))]
-#[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
-pub(crate) fn save_edit_compact<'m, D: Driver, S: Sharing>(
-    cx: &Cx,
-    store: &mut CommandStore<'m, '_, D, S>,
-    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
-    name: &str,
-    toolchain: blaze_toolchain::ToolchainId,
-    target: crate::graph::TargetTriple,
-    tools: &Tools,
-    kept: &Kept<'_>,
-    printed: Printed,
-    lines: (Key, &[u8]),
-    last: Option<&Stored<'_>>,
-    rows: &Rows<'_>,
-    journal: &crate::journal_sweep::Taken<'_>,
-    alloc: SharedAlloc<'_>,
-    frame: &Frame,
-    row_keys: &[Key],
-    (last_root, workers): (Option<Key>, core::num::NonZeroU32),
-    save_base: SaveBase,
-) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, EncodeMode::Compact)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE)
 }
 
 /// [`save_edit`] keying every page into the reach root: the page edit test's planted control.
@@ -2358,7 +2313,7 @@ pub(crate) fn save_edit_rekeying_all<'m, D: Driver, S: Sharing>(
     frame: &Frame,
     last_root: Option<Key>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, &[], (last_root, Rekey::All), core::num::NonZeroU32::MIN, SaveBase::Keep, LastSaveHint::NONE, DEFAULT_ENCODE_MODE)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, &[], (last_root, Rekey::All), core::num::NonZeroU32::MIN, SaveBase::Keep, LastSaveHint::NONE)
 }
 
 /// The `Ready` driver's commit of an edit (D187, engine_ready_check.rs): `kept`'s changed rows
@@ -2388,35 +2343,7 @@ pub(crate) fn save_changes<'m, D: Driver, S: Sharing>(
     save_base: SaveBase,
     hint: LastSaveHint<'_>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, DEFAULT_ENCODE_MODE)
-}
-
-/// [`save_changes`] encoding in compact `BER7`/`BEP7` + `BEXT` `TaskTable` mode
-/// (`encode_changes_compact`).
-#[cfg_attr(not(test), allow(dead_code, reason = "compact BEP7/BER7 incremental save entry wired for Phase 2 cutover"))]
-#[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
-pub(crate) fn save_changes_compact<'m, D: Driver, S: Sharing>(
-    cx: &Cx,
-    store: &mut CommandStore<'m, '_, D, S>,
-    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
-    name: &str,
-    toolchain: blaze_toolchain::ToolchainId,
-    target: crate::graph::TargetTriple,
-    tools: &Tools,
-    kept: &Kept<'_>,
-    printed: Printed,
-    lines: (Key, &[u8]),
-    last: &Stored<'_>,
-    rows: &Rows<'_>,
-    journal: &crate::journal_sweep::Taken<'_>,
-    alloc: SharedAlloc<'_>,
-    frame: &Frame,
-    row_keys: &[Key],
-    (last_root, workers): (Option<Key>, core::num::NonZeroU32),
-    save_base: SaveBase,
-    hint: LastSaveHint<'_>,
-) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, EncodeMode::Compact)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint)
 }
 
 const SAVE_TASK_FRAME: usize = 64 << 10;
@@ -3022,7 +2949,6 @@ fn save<'m, D: Driver, S: Sharing>(
     workers: core::num::NonZeroU32,
     save_base: SaveBase,
     hint: LastSaveHint<'_>,
-    mode: EncodeMode,
 ) -> Result<Saved, CliError> {
     // Incremental edits (`last.is_some()` with few changed causes) reuse `request_alloc` and the
     // caller's scratch frame directly, avoiding the cost of reserving and unmapping a brand-new
@@ -3053,11 +2979,11 @@ fn save<'m, D: Driver, S: Sharing>(
     let encode_cx = cx.span("answer: encode");
     // A delta `Answer` (`work().is_some()`) MUST be merged into `last`'s existing page format:
     // compact bases take `encode_changes_compact` and non-compact bases take `encode_changes_radix`.
-    // Only whole answers (`work().is_none()`) go through whole-answer encoders (`encode_compact_par`
-    // / `encode_par`); routing a delta `kept` into a whole encoder silently encodes an empty root.
+    // Only whole answers (`work().is_none()`) go through `encode_compact_par`.
+    // Routing a delta `kept` into the whole encoder silently encodes an empty root.
     let is_delta = kept.answer.work().is_some();
-    let (mut encoded, page_crcs) = match (is_delta, last, mode) {
-        (true, Some(stored), _) if stored.root.is_compact() => {
+    let (mut encoded, page_crcs) = match (is_delta, last) {
+        (true, Some(stored)) if stored.root.is_compact() => {
             let mut tasks = stored.clone_task_table(alloc).map_err(page_error)?;
             let mut pool_err: Option<CliError> = None;
             let mut snap_err: Option<CliError> = None;
@@ -3089,7 +3015,7 @@ fn save<'m, D: Driver, S: Sharing>(
             }
             (encoded.map_err(page_error)?, blaze_own::Vec::new_in(alloc))
         }
-        (true, Some(stored), _) => {
+        (true, Some(stored)) => {
             let mut pool_err: Option<CliError> = None;
             let mut snap_err: Option<CliError> = None;
             let encoded = pages::encode_changes_radix(
@@ -3119,10 +3045,10 @@ fn save<'m, D: Driver, S: Sharing>(
             }
             (encoded.map_err(page_error)?, blaze_own::Vec::new_in(alloc))
         }
-        (true, None, _) => {
+        (true, None) => {
             return Err(page_error(PagesError::Base { serial: kept.answer.serial }));
         }
-        (false, _, EncodeMode::Compact) => {
+        (false, _) => {
             let mut tasks = match last {
                 Some(stored) if pages::reuses_compact_paging(kept, Some(stored.root)) => {
                     stored.clone_task_table(alloc).map_err(page_error)?
@@ -3171,58 +3097,6 @@ fn save<'m, D: Driver, S: Sharing>(
                 },
             )
             .map_err(page_error)?;
-            if let Some(error) = snap_err {
-                return Err(error);
-            }
-            if let Some(error) = part_err {
-                return Err(error);
-            }
-            if let Some(error) = pool_err {
-                return Err(error);
-            }
-            (out.encoded, out.page_crcs)
-        }
-        (false, _, EncodeMode::Standard) => {
-            let mut snap_err: Option<CliError> = None;
-            let mut part_err: Option<CliError> = None;
-            let mut pool_err: Option<CliError> = None;
-            let out = pages::encode_par(
-                kept,
-                last.map(|s| s.root),
-                |key| match last {
-                    Some(stored) => match stored.get_radix_record(key) {
-                        Ok(got) => got,
-                        Err(err) => {
-                            keep_first(&mut snap_err, CliError::from(crate::store::PlaceError::Snapshot(err)));
-                            None
-                        }
-                    },
-                    None => None,
-                },
-                alloc,
-                |part_jobs| {
-                    let part_cx = encode_cx.span("answer: encode: partition");
-                    match run_jobs_par(&part_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
-                        Ok(built) => built,
-                        Err(error) => {
-                            keep_first(&mut part_err, error);
-                            blaze_own::Vec::new_in(alloc)
-                        }
-                    }
-                },
-                |jobs| {
-                    let pages_cx = encode_cx.span("answer: encode: pages");
-                    match run_jobs_par_framed(&pages_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| {
-                        job.run_in_with_crc(alloc, scratch, Some(drive_crc))
-                    }) {
-                        Ok(built) => built,
-                        Err(error) => {
-                            keep_first(&mut pool_err, error);
-                            blaze_own::Vec::new_in(alloc)
-                        }
-                    }
-                },
-            );
             if let Some(error) = snap_err {
                 return Err(error);
             }
@@ -6398,8 +6272,8 @@ mod reach_shard_tests {
         assert_eq!(fast_grown.as_slice(), full_grown.as_slice(), "grown leaf set must match Leaves::bytes_in byte-for-byte");
     }
 
-    /// Pillar #4 `BER7`/`BEP7` compact codec + `BEXT` `TaskTable`: cold `save_edit_compact` and
-    /// incremental `save_changes_compact` persist `BEXT` chunks into CAS rooted under
+    /// Pillar #4 `BER7`/`BEP7` compact codec + `BEXT` `TaskTable`: cold `save_edit` and
+    /// incremental `save_changes` persist `BEXT` chunks into CAS rooted under
     /// `base_direct_index`, verify cleanly under both `Check::Store` and `Check::Hashed`
     /// (`open_whole_compact`), pass `verify_reach_roots`, and answer `Stored::header`,
     /// `Stored::planner_row`, `Stored::visit_rows`, and `load_answer` with exact round-trip parity.
@@ -6442,7 +6316,7 @@ mod reach_shard_tests {
         store.put(&cx, rec_a, b"compact-payload-a").expect("put rec_a");
         store.put(&cx, rec_b, b"compact-payload-b").expect("put rec_b");
 
-        // 1. Cold compact commit via `save_edit_compact`.
+        // 1. Cold compact commit via `save_edit`.
         let mut cold = Kept::new_in(alloc);
         cold.answer = Answer::new_in(alloc);
         cold.answer.serial = Gen(1);
@@ -6466,7 +6340,7 @@ mod reach_shard_tests {
         cold.causes.insert(task_a, (Gen(1), Cause::New));
         cold.records.insert(task_a, rec_a);
 
-        let saved_cold = save_edit_compact(
+        let saved_cold = save_edit(
             &cx,
             &mut store,
             &lent,
@@ -6486,7 +6360,7 @@ mod reach_shard_tests {
             (None, core::num::NonZeroU32::MIN),
             SaveBase::Skip,
         )
-        .expect("save_edit_compact");
+        .expect("save_edit");
         lent.commit().expect("commit cold compact");
 
         let root_cold = open_root(&cx, &mut store, saved_cold.root, alloc).expect("store").expect("valid compact root");
@@ -6519,7 +6393,7 @@ mod reach_shard_tests {
         assert_eq!(decoded_cold.answer.rows.len(), 1);
         assert_eq!(decoded_cold.records.get(&task_a).copied(), Some(rec_a));
 
-        // 2. Incremental compact commit via `save_changes_compact` adding a new file + task_b.
+        // 2. Incremental compact commit via `save_changes` adding a new file + task_b.
         let stored_store = Stored::new(&root_cold, &snap_cold, &headers_absent, pages::Check::Store, alloc);
         let planned_b = [Planned { name: task_b, phase, file: file_b, source: src_b }];
         let edit = Edit { files: &[(file_b, &planned_b)] };
@@ -6544,7 +6418,7 @@ mod reach_shard_tests {
         let blaze_engine::Finished { answer: edit_answer, causes: edit_causes, .. } = eng.finish().expect("finish");
 
         let inc = Kept::after(blaze_own::BTreeMap::new_in(alloc), edit_answer, &edit_causes, inc_records);
-        let saved_inc = save_changes_compact(
+        let saved_inc = save_changes(
             &cx,
             &mut store,
             &lent,
@@ -6565,7 +6439,7 @@ mod reach_shard_tests {
             SaveBase::Skip,
             LastSaveHint::NONE,
         )
-        .expect("save_changes_compact");
+        .expect("save_changes");
         lent.commit().expect("commit incremental compact");
 
         let root_inc = open_root(&cx, &mut store, saved_inc.root, alloc).expect("store").expect("valid incremental compact root");
@@ -6866,7 +6740,7 @@ mod reach_shard_tests {
         cold.causes.insert(task_reader, (Gen(1), Cause::New));
         cold.records.insert(task_reader, rec_v1);
 
-        let saved_cold = save_edit_compact(
+        let saved_cold = save_edit(
             &cx, &mut store, &lent, "dirty.pages.test", toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &cold,
             Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
             (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
@@ -6934,7 +6808,7 @@ mod reach_shard_tests {
                 }
             }
             let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc), edit_answer, &edit_causes, inc_records);
-            save_changes_compact(
+            save_changes(
                 &cx, &mut store, &lent, "dirty.pages.test", toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &kept,
                 Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
                 (lines.0, &lines.1), &stored, &rows, &journal, alloc, frame, &[],

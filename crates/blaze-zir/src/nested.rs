@@ -1277,12 +1277,7 @@ pub fn digest_body_blocks(text: &str, alloc: Alloc<'_>, feed: &mut impl FnMut(&[
     }
 
     let is_written = |b: u32| written.get(b as usize).copied().unwrap_or(false);
-    let any_written = written.iter().any(|&w| w);
-    if !any_written
-        && nested.items.is_empty()
-        && nested.calls.is_empty()
-        && nested.head_calls.is_empty()
-    {
+    if nested.items.is_empty() && nested.calls.is_empty() && nested.head_calls.is_empty() {
         feed(&[0]);
         return false;
     }
@@ -1764,7 +1759,6 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
         writes_kind: bool,
         surface_kind: bool,
         own_surface: bool,
-        braced: bool,
     }
     let mut root = scan_one(text, alloc);
     if root.end == NestedEnd::Unbalanced {
@@ -1780,7 +1774,6 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
         writes_kind: false,
         surface_kind: false,
         own_surface: false,
-        braced: false,
     });
     loop {
         let mut descend: Option<(&str, Nested<'a>, u16)> = None;
@@ -1825,7 +1818,6 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
                     top.writes_kind = writes_kind;
                     top.surface_kind = surface_kind;
                     top.own_surface = own_surface;
-                    top.braced = braced;
                     descend = Some((own, inner, top.depth + 1));
                     break;
                 }
@@ -1845,7 +1837,6 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
                 writes_kind: false,
                 surface_kind: false,
                 own_surface: false,
-                braced: false,
             });
             continue;
         }
@@ -1855,11 +1846,11 @@ fn scan_at<'a>(text: &str, depth: u16, alloc: Alloc<'a>) -> Nested<'a> {
         done.out.surface_by_text = done.out.items.iter().any(|i| i.surface);
         if let Some(parent) = stack.last_mut() {
             if let Some(item) = parent.out.items.get_mut(parent.next) {
-                if parent.writes_kind && parent.braced {
+                if parent.writes_kind {
                     item.body_writes = done.out.writes();
                 }
                 item.surface = parent.own_surface
-                    || (parent.surface_kind && parent.braced && done.out.surface_by_text);
+                    || (parent.surface_kind && done.out.surface_by_text);
             }
             parent.next += 1;
         } else {

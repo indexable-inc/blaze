@@ -25,6 +25,7 @@ use super::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each, filled,
         for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
     },
+    set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -56,16 +57,6 @@ pub struct LoopNestOutput<A: Allocator> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn trunc_u32(v: u64) -> u32 {
     u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0)
 }
@@ -88,13 +79,6 @@ fn at_u8(s: &[u8], i: usize) -> u8 {
 #[inline]
 fn at_bool(s: &[bool], i: usize) -> bool {
     s.get(i).copied().unwrap_or(false)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 fn push_inst<A: Allocator>(
@@ -281,7 +265,7 @@ fn build_cfg_info<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> (Vec<Vec<u
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
                 if let Some(pt) = preds.get_mut(tb) {
-                    if pt.scan_for(&b32).is_none() {
+                    if pt.as_slice().last() != Some(&b32) {
                         pt.push(b32);
                     }
                 }

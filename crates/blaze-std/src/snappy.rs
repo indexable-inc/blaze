@@ -20,6 +20,7 @@ use core::fmt;
 use blaze_own::{AllocFailure, ByteCursor, Vec};
 
 use crate::digest::crc32c;
+use crate::lz4::count_match;
 
 const HASH_LOG: u32 = 12;
 const HASH_SIZE: usize = 1 << HASH_LOG;
@@ -238,40 +239,6 @@ fn decode_varint_u32(input: &[u8]) -> Result<(u32, usize), SnappyError> {
         | blaze_leb128::LebError::PlaceTooSmall { .. } => SnappyError::InvalidVarint,
     })?;
     Ok((value, pos))
-}
-
-#[inline]
-fn count_match(a: &[u8], b: &[u8]) -> usize {
-    let limit = a.len().min(b.len());
-    let (Some(sa), Some(sb)) = (a.get(..limit), b.get(..limit)) else {
-        return 0;
-    };
-    let mut matched: usize = 0;
-    let chunks_a = sa.chunks_exact(8);
-    let chunks_b = sb.chunks_exact(8);
-    let rem_a = chunks_a.remainder();
-    let rem_b = chunks_b.remainder();
-    for (ca, cb) in chunks_a.zip(chunks_b) {
-        let Ok(aa) = <[u8; 8]>::try_from(ca) else {
-            break;
-        };
-        let Ok(bb) = <[u8; 8]>::try_from(cb) else {
-            break;
-        };
-        let diff = u64::from_le_bytes(aa) ^ u64::from_le_bytes(bb);
-        if diff != 0 {
-            let tz = usize::try_from(diff.trailing_zeros() >> 3).unwrap_or(0);
-            return matched + tz;
-        }
-        matched += 8;
-    }
-    for (&ba, &bb) in rem_a.iter().zip(rem_b.iter()) {
-        if ba != bb {
-            break;
-        }
-        matched += 1;
-    }
-    matched
 }
 
 #[inline]

@@ -13,6 +13,7 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{NONE, filled, for_each_operand_use},
+    set_at,
 };
 use crate::{
     Block, Flags, Func, Op, Ty, View,
@@ -45,13 +46,6 @@ fn get_u32(s: &[u32], i: usize) -> Option<u32> {
 #[inline]
 fn get_u8(s: &[u8], i: usize) -> Option<u8> {
     s.get(i).copied()
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 #[inline]

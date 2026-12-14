@@ -16,6 +16,8 @@ use core::fmt;
 
 use blaze_own::{AllocFailure, String, Vec};
 
+use crate::html::{parse_dec_scalar, parse_hex_scalar};
+
 /// Bounds enforced by [`XmlReader`] while parsing untrusted XML input.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct XmlLimits {
@@ -1110,39 +1112,6 @@ fn decode_xml_entity(rest: &str, offset: usize) -> Result<(char, usize), XmlErro
         _ => return Err(XmlError::UnknownEntity { offset }),
     };
     Ok((ch, consumed))
-}
-
-fn parse_dec_scalar(digits: &str) -> Option<u32> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut acc = 0u32;
-    for &b in digits.as_bytes() {
-        let d = match b {
-            b'0'..=b'9' => u32::from(b - b'0'),
-            _ => return None,
-        };
-        acc = acc.saturating_mul(10).saturating_add(d);
-        if acc > 0x10_FFFF {
-            return None;
-        }
-    }
-    Some(acc)
-}
-
-fn parse_hex_scalar(digits: &str) -> Option<u32> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut acc = 0u32;
-    for &b in digits.as_bytes() {
-        let d = u32::from(blaze_hex::nibble(b)?);
-        acc = acc.saturating_mul(16).saturating_add(d);
-        if acc > 0x10_FFFF {
-            return None;
-        }
-    }
-    Some(acc)
 }
 
 #[inline]

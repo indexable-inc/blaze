@@ -31,18 +31,6 @@ pub(crate) fn legalized<'a>(
     Ok((Some(owned), called))
 }
 
-/// Whether `func` holds an `f128` value: the one type whose operations become routine calls
-/// (an `f16` one is widened to `f32` in place; a vector is scalarized). The Fast tier legalizes
-/// exactly such a function before composing (compose/fast.rs) and keeps every other as it is:
-/// its `f16` and vector homes are its own (compose/analysis.rs `class_of`), while an `f128`
-/// has no class there and no template.
-pub(crate) fn holds_quad(func: &View<'_>) -> bool {
-    func.tys.iter().any(|&bits| {
-        let ty = blaze_lir::Ty(bits);
-        matches!(ty.form(), blaze_lir::ty::Form::Scalar) && matches!(ty.elem(), blaze_lir::Scalar::F128)
-    })
-}
-
 /// The routine table: blaze-tier's, the seam's input (`blaze_tier::Names::routines`).
 pub use blaze_tier::RoutinePlaces;
 

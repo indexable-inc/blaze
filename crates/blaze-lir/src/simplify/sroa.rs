@@ -38,7 +38,7 @@ use core::{alloc::Allocator, convert::Infallible};
 
 use blaze_own::Vec;
 
-use super::SimplifyError;
+use super::{SimplifyError, set_at, to_idx, to_u32};
 use crate::{
     Block, Flags, Func, Op, Ty, View,
     cfg::CfgAnalysis,
@@ -271,16 +271,6 @@ impl<A: Allocator + Copy> Cfg<A> {
 }
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn at_u32(s: &[u32], i: usize) -> u32 {
     s.get(i).copied().unwrap_or(0)
 }
@@ -303,13 +293,6 @@ fn at_u8(s: &[u8], i: usize) -> u8 {
 #[inline]
 fn at_bool(s: &[bool], i: usize) -> bool {
     s.get(i).copied().unwrap_or(false)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 /// The pointer-sized scalar integer type (`Ty::I64` on 64-bit, `Ty::I32` on 32-bit).

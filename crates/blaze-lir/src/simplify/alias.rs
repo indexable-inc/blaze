@@ -21,6 +21,7 @@ use super::{
     bce_hoist::{AssumeRel, assumes_prove_ule},
     dce::NONE,
     value_info::ValueInfo,
+    to_idx, to_u32, trunc_u64,
 };
 use crate::{
     Block, Flags, IntCond, Op, Ty, View,
@@ -42,16 +43,6 @@ const MAX_CONST_SPAN: i128 = 1i128 << 30;
 const MAX_SYM_COEFF: u64 = 1u64 << 30;
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn at_u32(s: &[u32], i: usize) -> u32 {
     s.get(i).copied().unwrap_or(0)
 }
@@ -59,12 +50,6 @@ fn at_u32(s: &[u32], i: usize) -> u32 {
 #[inline]
 fn at_u16(s: &[u16], i: usize) -> u16 {
     s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn trunc_u64(v: u128) -> u64 {
-    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = v.to_le_bytes();
-    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
 }
 
 #[inline]

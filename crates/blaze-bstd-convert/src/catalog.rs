@@ -1021,6 +1021,10 @@ pub fn is_std_core_module(module: &str) -> bool {
     STD_TO_CORE_MODULES.contains(&module)
 }
 
+pub(crate) fn is_std_core_leaf(module: &str, rest: &str) -> bool {
+    is_std_core_module(module) && !rest.contains("OsStr") && !rest.contains("CString")
+}
+
 /// Classification of an IO / ambient effect operation detected in Rust source code.
 /// Every `EffectKind` corresponds to a suspension point in the sans-IO state-machine compiler
 /// AND a concrete `bstd` capability in the thin driver!

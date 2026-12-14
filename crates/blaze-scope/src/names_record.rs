@@ -310,15 +310,11 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     // zero copy and zero format change (rule 25, rule 51).
     let mut chain_order = guard(Vec::with_capacity(modules.len()), alloc);
     for (idx, m) in modules.iter().enumerate() {
-        if names.chains.contains_key(m) {
-            chain_order.0.push((idx, *m));
+        if let Some(chain) = names.chains.get(m) {
+            chain_order.0.push((idx, chain.as_slice()));
         }
     }
-    chain_order.0.sort_unstable_by(|a, b| {
-        let la = names.chains.get(&a.1).map_or(0, |c| c.len());
-        let lb = names.chains.get(&b.1).map_or(0, |c| c.len());
-        lb.cmp(&la).then_with(|| a.1.cmp(&b.1))
-    });
+    chain_order.0.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     // Pass 1: pre-populate `chain_places` with the exact `chain_order.len()` module chains that
     // can ever be queried (mapped to `None`), then deduplicate longest-first updating only those
     // pre-existing slots. Because no new keys are ever inserted during the loop, `chain_places`
@@ -329,15 +325,11 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     let mut module_chain_at = guard(Vec::from_elem(NONE, modules.len()), alloc);
     // Only looked up, never iterated: its hash order reaches no byte of the record.
     let mut chain_places = guard(Map::<&[ItemKey], Option<u32>>::with_capacity(chain_order.len()), alloc);
-    for &(_, m) in chain_order.iter() {
-        if let Some(chain) = names.chains.get(&m) {
-            chain_places.0.insert(chain.as_slice(), None);
-        }
+    for &(_, slice) in chain_order.iter() {
+        chain_places.0.insert(slice, None);
     }
     let mut chain_keys = 0usize;
-    for &(idx, m) in chain_order.iter() {
-        let Some(chain) = names.chains.get(&m) else { continue };
-        let slice = chain.as_slice();
+    for &(idx, slice) in chain_order.iter() {
         let at = if let Some(existing) = chain_places.0.get(slice).copied().flatten() {
             existing
         } else {

@@ -1,7 +1,7 @@
 //! Default JIT-on-call `blaze build` (`--jit`): resolves minimal `RunIds`, cached `NativeImage`,
 //! and persisted `BPG1` PGO key, commits `JIT_BUILD_SHAPE` boot roots exactly once through the
 //! linear [`JitRootBudget`] token, pins the cert's `.answer`/`.reach*` roots, renews `RUN_SHAPE`
-//! in O(1), and emits a directly-executable self-describing `blaze-launcher` binary.
+//! without reading its held keys, and emits a directly-executable self-describing `blaze-launcher` binary.
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_hash::{FixedState, Set, SetOpts};
@@ -1258,7 +1258,7 @@ pub(super) fn build_jit_program<'f>(
             root_budget.commit_boot_only(lent, heap)?
         };
         // Pin this cert's `.answer`/`.reach*` roots so GC can never sweep its `UnitGraph` page, and
-        // renew `RUN_SHAPE` + `toolchain` in O(1) without overwriting or unrooting `blaze run` /
+        // renew `RUN_SHAPE` and `toolchain` without reading their held keys. This preserves `blaze run` /
         // `jit-exec`'s JIT code/start-list root or `--aot-experimental`'s code root.
         crate::engine_check::pin_jit_cert_roots(lent, standing.answer_root, standing.root, frame)?;
         crate::store::roots::renew_program(lent, &pgo_keys);

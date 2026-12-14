@@ -30,7 +30,7 @@ use syntax::{
 
 use crate::catalog::{
     DepDisposition, EffectKind, classify_call_effect, classify_macro_effect, is_c_interop_crate,
-    is_cpp_interop_crate, is_io_handle_type, is_std_core_module, lookup_crate,
+    is_cpp_interop_crate, is_io_handle_type, is_std_core_leaf, lookup_crate,
 };
 
 /// Upper bound on call-graph effect propagation iterations (`bounded-progress`).
@@ -665,7 +665,7 @@ fn analyze_rs_file(
                     let mod_name = rest.split("::").next().unwrap_or("");
                     if !mod_name.is_empty() {
                         *std_modules.entry(mod_name.to_owned()).or_default() += 1;
-                        if is_std_core_module(mod_name) && !rest.contains("OsStr") && !rest.contains("CString") {
+                        if is_std_core_leaf(mod_name, rest) {
                             *core_only_std_sites += 1;
                         } else {
                             *bstd_std_sites += 1;

@@ -58,6 +58,7 @@ use blaze_code::eh::{
 };
 use blaze_code::record::Symbol;
 use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, UnwindError, reg};
+use blaze_leb128::len_u64 as uleb_len;
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 #[cfg(feature = "native")]
@@ -534,39 +535,20 @@ impl<'a> SliceWriter<'a> {
     }
 
     #[inline]
-    fn uleb(&mut self, mut value: u64) {
-        loop {
-            let low = u8::try_from(value & 0x7f).unwrap_or(0);
-            value >>= 7;
-            self.push(if value == 0 { low } else { low | 0x80 });
-            if value == 0 {
-                return;
-            }
+    fn uleb(&mut self, value: u64) {
+        let (bytes, len) = blaze_leb128::encode_u64(value);
+        for &byte in &bytes[..len] {
+            self.push(byte);
         }
     }
 
     #[inline]
-    fn sleb(&mut self, mut value: i64) {
-        loop {
-            let low = u8::try_from(value & 0x7f).unwrap_or(0);
-            value >>= 7;
-            let done = (value == 0 && low & 0x40 == 0) || (value == -1 && low & 0x40 != 0);
-            self.push(if done { low } else { low | 0x80 });
-            if done {
-                return;
-            }
+    fn sleb(&mut self, value: i64) {
+        let (bytes, len) = blaze_leb128::encode_i64(value);
+        for &byte in &bytes[..len] {
+            self.push(byte);
         }
     }
-}
-
-#[inline]
-fn uleb_len(mut value: u64) -> usize {
-    let mut n = 1usize;
-    while value >= 0x80 {
-        value >>= 7;
-        n += 1;
-    }
-    n
 }
 
 fn action_entries(unwind: &MemberUnwind<'_>) -> (u64, u64) {

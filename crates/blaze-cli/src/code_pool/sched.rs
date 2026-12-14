@@ -774,27 +774,6 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         }
     }
 
-    /// Closes all channels, joins every spawned worker within `end_wait`, and returns the number
-    /// of unconsumed messages drained.
-    #[allow(dead_code, reason = "kept for pool teardown paths that discard remaining outputs")]
-    pub(crate) fn shutdown(mut self, end_wait: Duration) -> Result<usize, TaskError> {
-        self.channels.close();
-        let ending = self.cx.until(self.clock.deadline_after(end_wait));
-        let mut first_err: Option<TaskError> = None;
-        while let Some(task) = self.tasks.pop() {
-            if let Err(err) = task.join(&ending)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-        }
-        let dropped = self.channels.drain();
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(dropped),
-        }
-    }
-
     fn hand_off_err<T>(&self, channel: &'static str, worker: usize, err: SendError<T>) -> TieredJitError {
         let why = match err {
             SendError::Closed(_) => shared_fmt(format_args!("channel closed"), self.shared),

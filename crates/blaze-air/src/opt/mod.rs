@@ -526,11 +526,6 @@ impl<'a> FuncWriter<'a> {
         self.alloc
     }
 
-    #[inline]
-    pub(crate) fn next_value(&self) -> Value {
-        Value(self.func.ops.len() as u32)
-    }
-
     /// Starts a new basic block in layout order and returns its `Block` index.
     #[inline]
     pub(crate) fn begin_block(&mut self, kind: BlockKind) -> Block {

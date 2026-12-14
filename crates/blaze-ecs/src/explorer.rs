@@ -100,18 +100,12 @@ using alloc: Alloc<'a> {
     let (route_path, query_str) = split_path_query(path);
 
     if method == "GET" && (route_path == "/" || route_path == "/index.html") {
-        let mut out = guard(CapVec::<u8>::new(), alloc);
-        out.0.try_extend_from_slice(EXPLORER_HTML.as_bytes())?;
-        return Ok(ExplorerResponse { status: 200, content_type: CT_HTML, body: dismiss(out) });
+        return bytes_response(200, CT_HTML, EXPLORER_HTML.as_bytes());
     }
 
     if method == "GET" && route_path == "/explorer.wasm" {
         return match wasm {
-            Some(bytes) => {
-                let mut out = guard(CapVec::<u8>::new(), alloc);
-                out.0.try_extend_from_slice(bytes)?;
-                Ok(ExplorerResponse { status: 200, content_type: CT_WASM, body: dismiss(out) })
-            }
+            Some(bytes) => bytes_response(200, CT_WASM, bytes),
             None => json_error(404, "explorer.wasm not attached"),
         };
     }
@@ -128,13 +122,8 @@ using alloc: Alloc<'a> {
             Ok(v) => v,
             Err(err) => return reflect_error_response(err),
         };
-        let tab_result = blaze_tab::write_pretty(&val, alloc);
-        let mut out = guard(CapVec::<u8>::new(), alloc);
-        return match tab_result {
-            Ok(text) => {
-                out.0.try_extend_from_slice(text.as_str().as_bytes())?;
-                Ok(ExplorerResponse { status: 200, content_type: CT_TEXT, body: dismiss(out) })
-            }
+        return match blaze_tab::write_pretty(&val, alloc) {
+            Ok(text) => bytes_response(200, CT_TEXT, text.as_str().as_bytes()),
             Err(_) => json_error(500, "failed to serialize TAB snapshot"),
         };
     }
@@ -761,17 +750,24 @@ using alloc: Alloc<'a> {
     }
 }
 
+fn bytes_response(
+    status: u16,
+    content_type: &'static str,
+    bytes: &[u8],
+) -> Result<ExplorerResponse, AllocFailure>
+using alloc: Alloc<'_> {
+    let mut body = guard(CapVec::<u8>::new(), alloc);
+    body.0.try_extend_from_slice(bytes)?;
+    Ok(ExplorerResponse { status, content_type, body: dismiss(body) })
+}
+
 fn json_value_response<'a>(
     status: u16,
     val: &Value<Alloc<'a>>,
 ) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'a> {
     match blaze_json::to_string_in(val, JsonWriteOptions::COMPACT, alloc) {
-        Ok(s) => {
-            let mut body = guard(CapVec::<u8>::new(), alloc);
-            body.0.try_extend_from_slice(s.as_str().as_bytes())?;
-            Ok(ExplorerResponse { status, content_type: CT_JSON, body: dismiss(body) })
-        }
+        Ok(s) => bytes_response(status, CT_JSON, s.as_str().as_bytes()),
         Err(_) => json_error(500, "failed to serialize JSON response"),
     }
 }
@@ -784,11 +780,7 @@ using alloc: Alloc<'_> {
         Value::Text(OwnString::try_from_str_in(msg, alloc)?),
     );
     match blaze_json::to_string_in(&Value::Map(map), JsonWriteOptions::COMPACT, alloc) {
-        Ok(s) => {
-            let mut body = guard(CapVec::<u8>::new(), alloc);
-            body.0.try_extend_from_slice(s.as_str().as_bytes())?;
-            Ok(ExplorerResponse { status, content_type: CT_JSON, body: dismiss(body) })
-        }
+        Ok(s) => bytes_response(status, CT_JSON, s.as_str().as_bytes()),
         Err(_) => Ok(ExplorerResponse { status, content_type: CT_JSON, body: CapVec::new() }),
     }
 }
@@ -2079,9 +2071,9 @@ function wasmCallBytes(fn, str) {
   W.explorer_free(H, ptr, bytes.length || 1);
   return res;
 }
-function wasmReadOut(len) {
+function wasmReadOut(len, ptrGetter = W.explorer_out_ptr) {
   if (!len) return "";
-  return dec.decode(new Uint8Array(W.memory.buffer, W.explorer_out_ptr(H), len));
+  return dec.decode(new Uint8Array(W.memory.buffer, ptrGetter(H), len));
 }
 function dispatch(obj) {
   wasmCallBytes(W.explorer_action, JSON.stringify(obj));
@@ -2320,7 +2312,7 @@ async function mountWebGpu() {
     lctx.clearRect(0, 0, r.width, r.height);
     const lLen = W.explorer_graph_labels_len(H);
     if (lLen) {
-      const labels = JSON.parse(dec.decode(new Uint8Array(W.memory.buffer, W.explorer_graph_labels_ptr(H), lLen)));
+      const labels = JSON.parse(wasmReadOut(lLen, W.explorer_graph_labels_ptr));
       lctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif';
       lctx.textAlign = "center";
       lctx.textBaseline = "top";
