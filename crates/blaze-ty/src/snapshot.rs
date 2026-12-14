@@ -197,7 +197,7 @@ impl<'a> SnapshotWords<'a> {
     }
 
     pub fn iter(self) -> impl Iterator<Item = u32> + 'a {
-        self.0.chunks_exact(4).map(|b| word(b, 0))
+        self.0.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b))
     }
 }
 
@@ -367,8 +367,8 @@ impl<'a> TySnapshotView<'a> {
         }
         let used = self.type_count() % 8;
         if used != 0 {
-            for plane in self.sections[BITS].chunks_exact(stride) {
-                if plane[stride - 1] >> used != 0 {
+            for plane in 0..PLANES {
+                if self.sections[BITS][(plane + 1) * stride - 1] >> used != 0 {
                     return Err(SnapshotError::Padding);
                 }
             }

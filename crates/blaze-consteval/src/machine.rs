@@ -4,6 +4,7 @@
 //! each byte allocated counts against the memory bound; each call against the depth.
 
 mod code;
+mod portable;
 mod late;
 #[cfg(test)]
 mod late_tests;
@@ -11,9 +12,11 @@ mod late_tests;
 use core::alloc::Allocator;
 
 use blaze_build::vtable::{VtableKey, VtableRef, vtable_key};
-use blaze_build::{InstanceKey, instance_key};
+use blaze_build::{Instance, InstanceKey, instance_key};
+use blaze_hash::{HashMap, HashSet, IndexSet};
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Vec};
+use blaze_ty::unified::{ConstValId, ConstValRef, InternPool};
 use blaze_typeck::{AdtKind, BinOp, FloatTy, IntTy, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, PortableTys, UintTy, UnOp};
 
 pub use code::Codes;
@@ -97,7 +100,6 @@ const fn unsupported<'a>(what: &'static str) -> Stop<'a> {
 /// ground arguments `args` (a list of `ground`), as its record. The builder's seam
 /// (consteval.md, "Seams"): one call per constant used, its record placed as data. `codes` is
 /// the unit's compiled bodies: it lives as long as `ground` and `layout`, whose ids it holds.
-#[allow(clippy::too_many_arguments)]
 pub fn value_of<'a, W: ConstWorld, L: Layout, A: Allocator + Copy>(
     world: &W,
     layout: &mut L,
@@ -108,7 +110,6 @@ pub fn value_of<'a, W: ConstWorld, L: Layout, A: Allocator + Copy>(
     limits: Limits,
     alloc: Alloc<'a>,
 ) -> Result<Outcome<'a>, ConstError<'a>> {
-    codes.table.evaluation += 1;
     let Codes { table, work } = codes;
     let mut m = Machine::new(world, layout, ground, limits, alloc, work);
     let out = m.evaluate(table, item, args);
@@ -386,6 +387,16 @@ enum Val {
 }
 
 impl Val {
+    fn immediate(value: ConstValRef<'_>) -> Result<Self, Refusal<'static>> {
+        match value {
+            ConstValRef::Int { bits, .. } | ConstValRef::Float { bits, .. } => Ok(Self::int(bits)),
+            ConstValRef::Bool { value, .. } => Ok(Self::Int(u64::from(value))),
+            ConstValRef::FnItem { .. } | ConstValRef::Zst { .. } => Ok(Self::Zst),
+            ConstValRef::Bytes { .. } | ConstValRef::Tuple { .. } | ConstValRef::Array { .. }
+            | ConstValRef::Struct { .. } => Err(Refusal::Malformed { what: "a pooled aggregate used as an immediate" }),
+        }
+    }
+
     #[inline(always)]
     fn int(v: u128) -> Val {
         if v <= u64::MAX as u128 {
@@ -580,7 +591,7 @@ enum Flow {
 
 const _: () = assert!(core::mem::size_of::<Flow>() <= 8);
 
-/// The machine's working vectors, kept in [`Codes`] between evaluations of its unit and
+/// The machine's working storage, kept in [`Codes`] between evaluations of its unit and
 /// borrowed in place (`&mut Work`): each evaluation empties them and keeps their room, so
 /// after the first few nothing grows and nothing moves by value.
 pub(crate) struct Work<K: Allocator + Copy> {
@@ -589,20 +600,22 @@ pub(crate) struct Work<K: Allocator + Copy> {
     regs: Vec<Out, K>,
     locals: Vec<Option<AllocId>, K>,
     temps: Vec<AllocId, K>,
-    decoded: Vec<(RecordKey, AllocId), K>,
-    statics: Vec<(ItemKey, AllocId), K>,
-    fns: Vec<(ConstFn, AllocId), K>,
-    vtables: Vec<(ConstVtable, AllocId), K>,
-    /// Cached immutable string/byte-string literal allocations by `(code_idx << 32) | str_idx`.
-    strs: Vec<(u64, AllocId), K>,
+    decoded: HashMap<RecordKey, AllocId, K>,
+    /// Queue of reachable allocations and their indices in the result record.
+    order: IndexSet<AllocId, K>,
+    statics: HashMap<ItemKey, AllocId, K>,
+    fns: HashMap<InstanceKey, (Instance, AllocId), K>,
+    vtables: HashMap<VtableKey, (VtableRef, AllocId), K>,
+    /// Cached immutable string/byte-string literal allocations by `(code_idx << 32) | pc`.
+    strs: HashMap<u64, AllocId, K>,
     /// Cached `type_name::<T>()` allocations by ground `PTy`: `(ty, alloc, len)`.
-    type_names: Vec<(PTy, AllocId, u64), K>,
+    type_names: HashMap<PTy, (AllocId, u64), K>,
     /// Map of 128-bit `TypeId` values back to their ground type or field: each made in this
     /// evaluation (`record_type_id`, `type_id_field_representing_type`) or learned from a record
     /// it decoded ([`ConstRecord::type_ids`], `decode`).
-    type_ids: Vec<(u128, TypeIdTarget), K>,
-    reads: Vec<ContentId, K>,
-    entered: Vec<u32, K>,
+    type_ids: HashMap<u128, TypeIdTarget, K>,
+    reads: HashSet<ContentId, K>,
+    entered: HashSet<u32, K>,
 }
 
 impl<K: Allocator + Copy> Work<K> {
@@ -613,15 +626,16 @@ impl<K: Allocator + Copy> Work<K> {
             regs: Vec::new_in(alloc.clone()),
             locals: Vec::new_in(alloc.clone()),
             temps: Vec::new_in(alloc.clone()),
-            decoded: Vec::new_in(alloc.clone()),
-            statics: Vec::new_in(alloc.clone()),
-            fns: Vec::new_in(alloc.clone()),
-            vtables: Vec::new_in(alloc),
-            strs: Vec::new_in(alloc.clone()),
-            type_names: Vec::new_in(alloc.clone()),
-            type_ids: Vec::new_in(alloc),
-            reads: Vec::new_in(alloc.clone()),
-            entered: Vec::new_in(alloc),
+            decoded: HashMap::new_in(alloc),
+            order: IndexSet::new_in(alloc),
+            statics: HashMap::new_in(alloc),
+            fns: HashMap::new_in(alloc),
+            vtables: HashMap::new_in(alloc),
+            strs: HashMap::new_in(alloc),
+            type_names: HashMap::new_in(alloc),
+            type_ids: HashMap::new_in(alloc),
+            reads: HashSet::new_in(alloc),
+            entered: HashSet::new_in(alloc),
         }
     }
 
@@ -632,6 +646,7 @@ impl<K: Allocator + Copy> Work<K> {
         self.locals.clear();
         self.temps.clear();
         self.decoded.clear();
+        self.order.clear();
         self.statics.clear();
         self.fns.clear();
         self.vtables.clear();
@@ -640,6 +655,20 @@ impl<K: Allocator + Copy> Work<K> {
         self.type_ids.clear();
         self.reads.clear();
         self.entered.clear();
+    }
+}
+
+impl<A: Allocator + Copy> CodeTable<A> {
+    fn begin_evaluation(&mut self) {
+        // Reuse generation one only after retiring every old stamp. No frame is
+        // active here, so call links and their code slots stay intact.
+        if self.evaluation == u64::MAX {
+            for code in self.list.iter_mut() {
+                code.compiled_in = 0;
+            }
+            self.evaluation = 0;
+        }
+        self.evaluation += 1;
     }
 }
 
@@ -690,16 +719,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         Flow::Stop
     }
 
-    /// Adds `id` to the reads, kept sorted and without repeats.
+    /// Deduplicate on insertion, sort once when publishing the record.
     fn read_add(&mut self, id: ContentId) {
-        if let Err(at) = self.work.reads.binary_search(&id) {
-            self.work.reads.insert_shift(at, id);
-        }
+        self.work.reads.insert(id);
     }
 
     // ---- The evaluation ----
 
     fn evaluate<A: Allocator + Copy>(&mut self, codes: &mut CodeTable<A>, item: ItemKey, args: List) -> R<'a, ConstRecord<Alloc<'a>>> {
+        codes.begin_evaluation();
         let ci = self.code(codes, item, args, &[])?;
         let (code_id, ret) = {
             let c = &codes.list[ci as usize];
@@ -715,7 +743,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let data = self.intern(v, ret, held)?;
         data.check().map_err(|_| malformed("a record that breaks blaze-build's data form"))?;
         let mut reads = Vec::with_capacity_in(self.work.reads.len(), self.alloc);
-        reads.extend_from_slice(&self.work.reads);
+        reads.extend(self.work.reads.iter().copied());
+        reads.sort_unstable();
         let fns = self.fns_named(&data)?;
         let vtables = self.vtables_named(&data)?;
         let type_ids = self.type_ids_named(&data);
@@ -737,7 +766,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             for window in a.bytes.windows(16) {
                 let Ok(arr) = <[u8; 16]>::try_from(window) else { continue };
                 let bits = u128::from_le_bytes(arr);
-                let Some(&(_, target)) = self.work.type_ids.iter().find(|&&(k, _)| k == bits) else { continue };
+                let Some(&target) = self.work.type_ids.get(&bits) else { continue };
                 if let Err(at) = named.binary_search_by_key(&bits, |t| t.bits) {
                     named.insert_shift(at, ConstTypeId { bits, target });
                 }
@@ -755,8 +784,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             for r in a.relocs.iter() {
                 let DataTarget::Fn(key) = r.target else { continue };
                 let Err(at) = fns.binary_search_by_key(&key, |f| f.key) else { continue };
-                let named = self.work.fns.iter().find(|(f, _)| f.key == key).ok_or(malformed("a fn word whose instance the evaluation did not make"))?;
-                fns.insert_shift(at, named.0);
+                let &(instance, _) = self.work.fns.get(&key).ok_or(malformed("a fn word whose instance the evaluation did not make"))?;
+                fns.insert_shift(at, ConstFn { key, instance });
             }
         }
         Ok(fns)
@@ -771,8 +800,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             for r in a.relocs.iter() {
                 let DataTarget::Vtable(key) = r.target else { continue };
                 let Err(at) = vtables.binary_search_by_key(&key, |v| v.key) else { continue };
-                let named = self.work.vtables.iter().find(|(v, _)| v.key == key).ok_or(malformed("a vtable word whose table the evaluation did not make"))?;
-                vtables.insert_shift(at, named.0);
+                let &(vtable, _) = self.work.vtables.get(&key).ok_or(malformed("a vtable word whose table the evaluation did not make"))?;
+                vtables.insert_shift(at, ConstVtable { key, vtable });
             }
         }
         Ok(vtables)
@@ -798,8 +827,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         let c = &codes.list[ci as usize];
         // What the code read, once per evaluation: its body, and the records its compile read.
-        if self.work.entered.scan_for(&ci).is_none() {
-            self.work.entered.push(ci);
+        if self.work.entered.insert(ci) {
             self.world.entered_body(c.item);
             self.read_add(c.hash);
             for &r in c.reads.iter() {
@@ -842,7 +870,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }
                     continue 'frame;
                 }
-                match self.step(code, f, op) {
+                match self.step(code, &codes.pool, f, op) {
                     Flow::Next => f.pc += 1,
                     Flow::Goto(to) => f.pc = to,
                     Flow::Moved => continue 'frame,
@@ -934,7 +962,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     /// Runs one operation of frame `f`, returning a register-sized `Flow`.
-    fn step<A: Allocator + Clone>(&mut self, code: &Code<A>, f: Frame, op: Op) -> Flow {
+    fn step<A: Allocator + Copy>(&mut self, code: &Code<A>, pool: &InternPool<A>, f: Frame, op: Op) -> Flow {
         macro_rules! try_step {
             ($e:expr) => {
                 match $e {
@@ -945,26 +973,26 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         let b = f.base;
         match op {
-            Op::ImmZst { dst } => self.set(b, dst, Out::Zst),
-            Op::ImmU64 { dst, v } => self.set(b, dst, Out::Int(v)),
-            Op::Imm { dst, k } => self.set(b, dst, Out::val(code.imms[k as usize])),
-            Op::Str { dst, k } => {
-                let lit = code.strs[k as usize];
-                let cache_key = (u64::from(f.code) << 32) | u64::from(k);
-                let id = match self.work.strs.iter().find(|&&(ck, _)| ck == cache_key) {
-                    Some(&(_, id)) => id,
+            Op::Imm { dst, value } => {
+                let v = try_step!(Val::immediate(pool.const_val(value)));
+                self.set(b, dst, Out::val(v));
+            }
+            Op::Str { dst, value, kind } => {
+                let ConstValRef::Bytes { bytes, .. } = pool.const_val(value) else {
+                    return self.fail(malformed("a string without pooled bytes"));
+                };
+                let cache_key = (u64::from(f.code) << 32) | u64::from(f.pc);
+                let id = match self.work.strs.get(&cache_key) {
+                    Some(&id) => id,
                     None => {
-                        let bytes = try_step!(code.bytes.get(lit.at as usize..(lit.at + lit.len) as usize).ok_or(malformed("a string past its code's bytes")));
-                        let id = try_step!(self.work.mem.allocate(u64::from(lit.len), 0, true, Origin::Data));
-                        try_step!(self.work.mem.fill(id, bytes, &[]));
-                        try_step!(self.work.mem.get_mut(id)).mutable = false;
-                        self.work.strs.push((cache_key, id));
+                        let id = try_step!(self.work.mem.literal(bytes));
+                        self.work.strs.insert(cache_key, id);
                         id
                     }
                 };
                 let p = Pointer { alloc: id, offset: 0 };
-                let out = match lit.kind {
-                    StrKind::Wide => Out::Pair(Pair::of(Scalar::Ptr(p), Scalar::Int(u128::from(lit.len)))),
+                let out = match kind {
+                    StrKind::Wide => Out::Pair(Pair::of(Scalar::Ptr(p), Scalar::Int(bytes.len() as u128))),
                     StrKind::Thin => Out::Ptr(p),
                     StrKind::Mem => Out::Mem(p),
                 };
@@ -1083,14 +1111,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     Origin::Vtable(key) => key,
                     _ => return self.fail(malformed("a trait-object upcast whose metadata does not point to a vtable")),
                 };
-                let old = match self.work.vtables.iter().find(|(v, _)| v.key == old_key) {
+                let old = match self.work.vtables.get(&old_key) {
                     Some(&(named, _)) => named,
                     None => return self.fail(malformed("a trait-object upcast whose vtable was not registered")),
                 };
-                if old.vtable.principal == principal && old.vtable.args == args {
+                if old.principal == principal && old.args == args {
                     self.set(b, dst, Out::Pair(pair));
                 } else {
-                    let concrete = old.vtable.concrete;
+                    let concrete = old.concrete;
                     let key = try_step!(self.vtable_key_of(concrete, principal, args));
                     let vt = try_step!(self.vtable_ptr(ConstVtable { key, vtable: VtableRef { concrete, principal, args, slot_mask: None } }));
                     self.set(b, dst, Out::Pair(Pair::of(pair.first(), Scalar::Ptr(vt))));
@@ -1191,8 +1219,25 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Op::Build { dst, k } => {
                 let build = code.builds[k as usize];
                 let p = try_step!(self.temp_i(code.tys[build.ty as usize]));
+                let fields = match build.value {
+                    Some(id) => match pool.const_val(id) {
+                        ConstValRef::Struct { fields, .. } | ConstValRef::Tuple { elems: fields, .. }
+                        | ConstValRef::Array { elems: fields, .. } => Some(pool.const_list(fields)),
+                        ConstValRef::Int { .. } | ConstValRef::Float { .. } | ConstValRef::Bool { .. }
+                        | ConstValRef::Bytes { .. } | ConstValRef::FnItem { .. } | ConstValRef::Zst { .. } => {
+                            return self.fail(malformed("a pooled build without fields"));
+                        }
+                    },
+                    None => None,
+                };
                 for part in &code.parts[build.parts.0 as usize..(build.parts.0 + build.parts.1) as usize] {
-                    let v = try_step!(self.val(b, part.src));
+                    let v = match fields {
+                        Some(ids) if !matches!(code.tys[part.ty as usize].repr, Repr::Mem(_)) => {
+                            let raw = try_step!(ids.get(part.src as usize).ok_or(malformed("a field past its pooled value")));
+                            try_step!(Val::immediate(pool.const_val(ConstValId::from_raw(raw))))
+                        }
+                        Some(_) | None => try_step!(self.val(b, part.src)),
+                    };
                     try_step!(self.store_i(Place::of(p.at(part.off)), code.tys[part.ty as usize], v));
                 }
                 if let Some(w) = build.tag {
@@ -1692,14 +1737,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             });
         }
         let id = AllocId(pl.alloc);
-        if !raw && !self.work.mem.get(id)?.live {
+        let allocation = self.work.mem.get(id)?;
+        if !raw && !allocation.live {
             return Err(Stop::Refused(Refusal::Dangling));
         }
-        if self.work.decoded.iter().any(|&(_, d)| d == id) {
-            let (size, align) = {
-                let a = self.work.mem.get(id)?;
-                (a.len(), a.align_log2)
-            };
+        if allocation.decoded_root {
+            let (size, align) = (allocation.len(), allocation.align_log2);
             let copy = self.work.mem.allocate(size, align, true, Origin::Data)?;
             self.work.temps.push(copy);
             self.work.mem.copy(Pointer { alloc: id, offset: 0 }, Pointer { alloc: copy, offset: 0 }, size)?;
@@ -1715,11 +1758,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// The pointer to fn instance `named`: one zero-sized allocation per instance key an
     /// evaluation, which remembers the instance so the record can name it ([`ConstFn`]).
     fn fn_ptr(&mut self, named: ConstFn) -> R<'a, Pointer> {
-        let id = match self.work.fns.iter().find(|(f, _)| f.key == named.key) {
+        let id = match self.work.fns.get(&named.key) {
             Some(&(_, id)) => id,
             None => {
                 let id = self.work.mem.allocate(0, 0, false, Origin::Fn(named.key))?;
-                self.work.fns.push((named, id));
+                self.work.fns.insert(named.key, (named.instance, id));
                 id
             }
         };
@@ -1729,11 +1772,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// The pointer to vtable `named`: one zero-sized allocation per vtable key an evaluation,
     /// which remembers the table reference so the record can name it ([`ConstVtable`]).
     fn vtable_ptr(&mut self, named: ConstVtable) -> R<'a, Pointer> {
-        let id = match self.work.vtables.iter().find(|(v, _)| v.key == named.key) {
+        let id = match self.work.vtables.get(&named.key) {
             Some(&(_, id)) => id,
             None => {
                 let id = self.work.mem.allocate(0, 0, false, Origin::Vtable(named.key))?;
-                self.work.vtables.push((named, id));
+                self.work.vtables.insert(named.key, (named.vtable, id));
                 id
             }
         };
@@ -1741,7 +1784,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn static_alloc(&mut self, item: ItemKey, mutable: bool) -> R<'a, AllocId> {
-        if let Some(&(_, id)) = self.work.statics.iter().find(|(k, _)| *k == item) {
+        if let Some(&id) = self.work.statics.get(&item) {
             if mutable {
                 self.work.mem.get_mut(id)?.mut_static = true;
             }
@@ -1751,7 +1794,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let a = self.work.mem.get_mut(id)?;
         a.loaded = false;
         a.mut_static = mutable;
-        self.work.statics.push((item, id));
+        self.work.statics.insert(item, id);
         Ok(id)
     }
 
@@ -1765,9 +1808,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         // The `TypeId`s its bytes hold, learned: a reflection intrinsic asked of one resolves it
         // here as if this evaluation had made it (the bits are the type's, in every evaluation).
         for t in record.type_ids.iter() {
-            if !self.work.type_ids.iter().any(|&(k, _)| k == t.bits) {
-                self.work.type_ids.push((t.bits, t.target));
-            }
+            self.work.type_ids.entry(t.bits).or_insert(t.target);
         }
         let mut ids: Vec<AllocId, Alloc<'a>> = Vec::new_in(self.alloc);
         for (i, a) in rec.allocs.iter().enumerate() {
@@ -1807,14 +1848,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// The place of constant `item`'s value (record `key`), its record decoded once per
     /// evaluation.
     fn const_place(&mut self, item: ItemKey, args: List, key: RecordKey) -> R<'a, Place> {
-        if let Some(&(_, id)) = self.work.decoded.iter().find(|(k, _)| *k == key) {
+        if let Some(&id) = self.work.decoded.get(&key) {
             return Ok(Place::of(Pointer { alloc: id, offset: 0 }));
         }
         let world = self.world;
         let rec = world.record(key).map_err(|_| Stop::Need(Need { kind: NeedKind::Value, item, args }))?;
         self.read_add(key.0);
         let id = self.decode(rec, None)?;
-        self.work.decoded.push((key, id));
+        self.work.decoded.insert(key, id);
+        self.work.mem.get_mut(id)?.decoded_root = true;
         Ok(Place::of(Pointer { alloc: id, offset: 0 }))
     }
 
@@ -2430,9 +2472,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }));
                 }
                 let frt_bits = frt_hash(tid, variant, field);
-                if !self.work.type_ids.iter().any(|&(k, _)| k == frt_bits) {
-                    self.work.type_ids.push((frt_bits, TypeIdTarget::Field { base, variant, field }));
-                }
+                self.work.type_ids.entry(frt_bits).or_insert(TypeIdTarget::Field { base, variant, field });
                 self.write_type_id(frt_bits, rt)
             }
             Intrinsic::FieldRepresentingTypeActualTypeId => {
@@ -2821,9 +2861,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn record_type_id(&mut self, t: PTy) -> R<'a, u128> {
         let bits = blaze_build::instance::type_id_hash(t, self.ground.view(), self.alloc)
             .map_err(|_| unsupported("`type_id` of a type that is not ground (an alias, parameter or inference variable left)"))?;
-        if !self.work.type_ids.iter().any(|&(k, _)| k == bits) {
-            self.work.type_ids.push((bits, TypeIdTarget::Ty(t)));
-        }
+        self.work.type_ids.entry(bits).or_insert(TypeIdTarget::Ty(t));
         Ok(bits)
     }
 
@@ -3024,7 +3062,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn lookup_type_id_ty(&self, bits: u128) -> R<'a, PTy> {
-        match self.work.type_ids.iter().find(|&&(k, _)| k == bits).map(|&(_, v)| v) {
+        match self.work.type_ids.get(&bits).copied() {
             Some(TypeIdTarget::Ty(ty)) => Ok(ty),
             Some(TypeIdTarget::Field { .. }) => Err(malformed("expected a type's `TypeId`, found a `FieldRepresentingType`")),
             None => Err(unsupported("a `TypeId` neither made in this constant evaluation nor named by a record it read (bits made from no type: a transmuted integer)")),
@@ -3032,7 +3070,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn lookup_type_id_field(&self, bits: u128) -> R<'a, (PTy, u32, u32)> {
-        match self.work.type_ids.iter().find(|&&(k, _)| k == bits).map(|&(_, v)| v) {
+        match self.work.type_ids.get(&bits).copied() {
             Some(TypeIdTarget::Field { base, variant, field }) => Ok((base, variant, field)),
             Some(TypeIdTarget::Ty(_)) => Err(malformed("expected a `FieldRepresentingType` `TypeId`, found a type")),
             None => Err(unsupported("a `FieldRepresentingType` `TypeId` neither made in this constant evaluation nor named by a record it read")),
@@ -3117,8 +3155,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// `type_name::<t>()`: the ground type printed by the one printer (blaze-build
     /// type_name.rs), its bytes made once per ground type per evaluation.
     fn type_name_str(&mut self, t: PTy) -> R<'a, Val> {
-        let (id, len) = match self.work.type_names.iter().find(|&&(ty, _, _)| ty == t) {
-            Some(&(_, id, len)) => (id, len),
+        let (id, len) = match self.work.type_names.get(&t) {
+            Some(&cached) => cached,
             None => {
                 let world = self.world;
                 let names = world.type_names().ok_or(unsupported("`type_name` in a world that names no items (`ConstWorld::type_names`)"))?;
@@ -3127,7 +3165,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     other => unsupported(other.what()),
                 })?;
                 let (id, len) = self.static_bytes(text.as_bytes())?;
-                self.work.type_names.push((t, id, len));
+                self.work.type_names.insert(t, (id, len));
                 (id, len)
             }
         };
@@ -3466,12 +3504,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 root
             }
         };
-        let mut order: Vec<AllocId, Alloc<'a>> = Vec::new_in(self.alloc);
-        order.push(root);
+        // First discovery assigns the record index, including back edges to the root.
+        self.work.order.insert(root);
         // blaze-build's data form holds core's `Vec` in the caller's allocator.
         let mut allocs = alloc::vec::Vec::new_in(self.alloc);
         let mut next = 0;
-        while let Some(&id) = order.get(next) {
+        while let Some(&id) = self.work.order.get_index(next) {
             next += 1;
             self.ensure_loaded(id)?;
             let mut bytes = alloc::vec::Vec::new_in(self.alloc);
@@ -3480,13 +3518,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             self.work.mem.zero_unwritten(id, &mut bytes);
             let a = self.work.mem.get(id)?;
             let mut relocs = alloc::vec::Vec::new_in(self.alloc);
-            let pairs: Vec<(u64, AllocId), Alloc<'a>> = {
-                let mut v = Vec::new_in(self.alloc);
-                v.extend_from_slice(self.work.mem.relocs(id)?);
-                v
-            };
             let align_log2 = a.align_log2;
-            for (off, target) in pairs.iter().copied() {
+            for &(off, target) in self.work.mem.relocs(id)? {
                 let t = self.work.mem.get(target)?;
                 let target = match t.origin {
                     Origin::Static(k) => DataTarget::Static(k),
@@ -3496,13 +3529,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         if !t.live {
                             return Err(Stop::Refused(Refusal::Dangling));
                         }
-                        let at = match order.iter().position(|&x| x == target) {
-                            Some(i) => i,
-                            None => {
-                                order.push(target);
-                                order.len() - 1
-                            }
-                        };
+                        let (at, _) = self.work.order.insert_full(target);
                         DataTarget::Local(at as u32)
                     }
                 };
@@ -3831,7 +3858,6 @@ pub(crate) fn value_of_planted<'a, W: ConstWorld, L: Layout, A: Allocator + Copy
     plant: Plant,
     alloc: Alloc<'a>,
 ) -> Result<Outcome<'a>, ConstError<'a>> {
-    codes.table.evaluation += 1;
     let Codes { table, work } = codes;
     let mut m = Machine::new(world, layout, ground, Limits::DEFAULT, alloc, work);
     m.plant = plant;

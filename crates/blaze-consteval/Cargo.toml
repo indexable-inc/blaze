@@ -17,6 +17,7 @@ doctest = false
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types, `Def`, `Adt`.
 blaze-typeck = { path = "../blaze-typeck", default-features = false }
+blaze-ty.workspace = true
 # Typed comptime structural type construction (`Type::struct_from`, `SynthesizedStructKey`).
 blaze-comptime = { path = "../blaze-comptime", default-features = false }
 # `ground` (a type of another table at an instance's arguments) and `InstanceKey` (a fn

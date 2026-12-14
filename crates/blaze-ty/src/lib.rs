@@ -72,6 +72,7 @@ pub mod soa_ty;
 pub mod syscall_ty;
 pub mod type_desc;
 pub mod type_set;
+pub mod unified;
 pub mod union_ty;
 pub mod unsafe_cap;
 pub mod view_ty;
@@ -80,6 +81,7 @@ mod tys;
 #[cfg(test)]
 mod tests;
 
+pub use blaze_id::ItemKey;
 pub use cx::{Outlives, Snapshot, TyCx};
 pub use error::{FoldError, TypeError};
 pub use flags::{Flags, markers};
@@ -115,5 +117,9 @@ pub use impl_index::{ImplId, ImplSlice, SelfShapeKey, TraitId, TraitImplIndex, T
 pub use index::ShardedIndex;
 pub use properties::{Prop, PropConflict, PropState, TyPropsView};
 pub use snapshot::{SnapshotError, SnapshotWords, TySnapshot, TySnapshotView};
+pub use unified::{
+    ConstListId, ConstValId, ConstValRef, InternId, InternPool, InternPoolView, InternTag,
+    MonoKeyId, MonoKeyRef, PoolSnapshotError, PoolTyId, PoolTyListId, PoolTyRef,
+};
 /// Each worker owns one arena. Merge handles through the returned remapping.
 pub type TyInterner<'a> = Tys<'a>;
