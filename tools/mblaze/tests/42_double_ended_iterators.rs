@@ -23,6 +23,30 @@ fn ends() {
     assert!(iter.next().unwrap().0 == 0);
 }
 
+fn skipped_enumeration() {
+    let mut data = [0usize, 1, 2, 3];
+    let mut count = 0usize;
+    for (i, &v) in data.iter().skip(1).enumerate() {
+        assert!(i + 1 == v);
+        count += 1;
+    }
+    for (i, &v) in data.iter().enumerate().skip(1).skip(1) {
+        assert!(i == v);
+        count += 1;
+    }
+    assert!(count == 5);
+
+    // The register allocator uses this shape to link its free list.
+    for (i, slot) in data.iter_mut().enumerate().skip(1) {
+        *slot = i + 1;
+    }
+    assert!(data[0] == 0 && data[1] == 2 && data[2] == 3 && data[3] == 4);
+    for (i, slot) in data.iter_mut().skip(1).enumerate().skip(1).skip(1) {
+        *slot = i;
+    }
+    assert!(data[0] == 0 && data[1] == 2 && data[2] == 3 && data[3] == 2);
+}
+
 fn sources() {
     let mut iter = core::iter::empty::<u8>().chain(core::iter::once(9u8));
     assert!(iter.next_back().unwrap() == 9);
@@ -115,6 +139,7 @@ fn slice_keys() {
 }
 
 fn main() {
+    skipped_enumeration();
     slice_keys();
     ends();
     sources();
