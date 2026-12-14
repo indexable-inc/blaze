@@ -280,6 +280,27 @@ impl Clone for FillProbe {
     }
 }
 
+fn check_block_static_identity() {
+    static SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    struct OnExit;
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            SEEN.store(73, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    let read = || SEEN.load(core::sync::atomic::Ordering::Relaxed);
+    SEEN.store(11, core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(read(), 11);
+    drop(OnExit);
+    assert_eq!(read(), 73);
+    let inner = {
+        static SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        SEEN.load(core::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(inner, 0);
+}
+
 fn check_slice_fill() {
     let mut bytes = [1u8; 3];
     bytes.fill(0u8);
@@ -441,6 +462,7 @@ fn main() {
     assert!(VALUES[3] == x);
     assert!(explicit_width(width()).last(ENTRIES) == 3);
     check_const_arguments(0u8);
+    check_block_static_identity();
     check_slice_fill();
     const LOCAL: &str = "abc";
     let local = Width::<{ LOCAL.len() }>;
