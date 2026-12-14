@@ -347,18 +347,16 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
 #[cfg(target_os = "linux")]
 #[test]
 fn scripts_native_run_honors_blaze_home_and_skips_clang_shelf_for_verified_safe() {
-    use std::fs;
-    use super::SharedCommandProbes;
 
     let tmp = blaze_core::temp::TempDir::for_test("blaze-w26a-safe-native-");
     let bhome = tmp.path().join("custom-bhome");
     let fake_sdk = tmp.path().join("fake-sysroot");
     let fake_exe = tmp.path().join("bin");
-    fs::create_dir_all(&bhome).expect("bhome");
-    fs::create_dir_all(fake_sdk.join("include")).expect("fake-sdk/include");
-    fs::write(fake_sdk.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("features.h");
-    fs::create_dir_all(&fake_exe).expect("fake-exe");
-    fs::write(fake_exe.join(blaze_build_script::fact_shim::SHIM_NAME), b"#!/bin/sh\n").expect("shim");
+    std::fs::create_dir_all(&bhome).expect("bhome");
+    std::fs::create_dir_all(fake_sdk.join("include")).expect("fake-sdk/include");
+    std::fs::write(fake_sdk.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("features.h");
+    std::fs::create_dir_all(&fake_exe).expect("fake-exe");
+    std::fs::write(fake_exe.join(blaze_build_script::fact_shim::SHIM_NAME), b"#!/bin/sh\n").expect("shim");
 
     let frame = bstd::mem::Frame::with_reserve(2 << 20, bstd::mem::Tag::Other).expect("frame");
     let heap = blaze_own::testing::heap();
@@ -415,7 +413,7 @@ fn scripts_native_run_honors_blaze_home_and_skips_clang_shelf_for_verified_safe(
         heap,
     };
 
-    let holder = SharedCommandProbes::new();
+    let holder = super::SharedCommandProbes::new();
     let probes = holder.with_env(&env);
 
     // 1. `c_probes` honors `BLAZE_HOME` even when `HOME` is `None`.
