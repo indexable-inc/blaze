@@ -179,6 +179,76 @@ fn windows_arm64_lazy_tls() {
 }
 
 #[test]
+fn windows_arm64_lazy_child_destructor() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use blaze_code::a64::{self, Reg};
+    use blaze_code::record::{Space, Target};
+    use blaze_code::unwind::Frame;
+    use blaze_tier::record::{BasicDeclares, Reloc, RelocKind, declare};
+
+    static RESULT: AtomicU32 = AtomicU32::new(0);
+    struct OnExit(unsafe extern "C" fn() -> u32);
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            // SAFETY: the run keeps both the lazy thunk and its eventual
+            // body alive until Windows finishes this thread's destructors.
+            RESULT.store(unsafe { (self.0)() }, Ordering::Release);
+        }
+    }
+    std::thread_local! {
+        static END: std::cell::OnceCell<OnExit> = const { std::cell::OnceCell::new() };
+    }
+    unsafe extern "system" fn worker(arg: *mut core::ffi::c_void) -> u32 {
+        // SAFETY: the guest passes the declared thunk for a no-argument leaf.
+        let thunk = unsafe { core::mem::transmute::<*mut core::ffi::c_void, unsafe extern "C" fn() -> u32>(arg) };
+        END.with(|slot| { let _ = slot.set(OnExit(thunk)); });
+        0
+    }
+
+    let mut body = Emitted::new_in(blaze_own::testing::heap().alloc());
+    let cold = Symbol::of_name("first_called_at_child_exit");
+    let thunk = body.target(Target { space: Space::Func, symbol: cold });
+    let create = body.outside("kernel32.dll!CreateThread");
+    let close = body.outside("kernel32.dll!CloseHandle");
+    let start = worker as *const () as u64;
+    body.unwind_frame = Some(Frame::PLAIN);
+    // CloseHandle(CreateThread(NULL, 0, worker, thunk, 0, NULL)). Return
+    // immediately, leaving the host's private handle as the only join.
+    for instruction in [
+        a64::STP_FP_LR,
+        a64::MOV_FP_SP,
+        a64::movz(Reg::new(0), 0, 0),
+        a64::movz(Reg::new(1), 0, 0),
+        a64::movz(Reg::new(2), start as u16, 0),
+        a64::movk(Reg::new(2), (start >> 16) as u16, 1),
+        a64::movk(Reg::new(2), (start >> 32) as u16, 2),
+        a64::movk(Reg::new(2), (start >> 48) as u16, 3),
+        0x9000_0003, // adrp x3, thunk@GOT
+        0xf940_0063, // ldr x3, [x3, thunk@GOTLO12]
+        a64::movz(Reg::new(4), 0, 0),
+        a64::movz(Reg::new(5), 0, 0),
+        0x9000_0010, // adrp x16, CreateThread@GOT
+        0xf940_0210, // ldr x16, [x16, CreateThread@GOTLO12]
+        a64::BLR_X16,
+        0x9000_0010, // adrp x16, CloseHandle@GOT
+        0xf940_0210, // ldr x16, [x16, CloseHandle@GOTLO12]
+        a64::BLR_X16,
+        a64::LDP_FP_LR,
+        a64::RET,
+    ] {
+        body.code.extend_from_slice(&instruction.to_le_bytes());
+    }
+    for (at, target) in [(32, thunk), (48, create), (60, close)] {
+        body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    }
+    declare(&mut body, &BasicDeclares).expect("declare destructor thunk");
+    let status = run_lazy_c_main("windows_arm64_lazy_child_destructor", body, &[], Some(Extra::Child(cold)));
+    assert_ne!(status, 0, "guest must receive a closeable handle");
+    assert_eq!(RESULT.load(Ordering::Acquire), 42);
+}
+
+#[test]
 fn windows_arm64_lazy_seh_catch() {
     use blaze_code::a64::{self, Reg};
     use blaze_code::record::{Space, Target};
@@ -228,7 +298,7 @@ fn windows_arm64_lazy_seh_catch() {
     declare(&mut body, &BasicDeclares).expect("declare guest personality");
     // Its thunk is a cookie only. A call to it would cause a second Need
     // and fail the lazy entry protocol assertion below.
-    let status = run_lazy_c_main("windows_arm64_lazy_seh_catch", body, &[], Some(guest));
+    let status = run_lazy_c_main("windows_arm64_lazy_seh_catch", body, &[], Some(Extra::Personality(guest)));
     assert_eq!(status, 42, "SEH catch must receive its guest payload in x0");
 }
 
@@ -312,13 +382,18 @@ fn windows_arm64_lazy_seh_cleanup_resume() {
         body.pads.push(row.pad());
     }
     declare(&mut body, &BasicDeclares).expect("declare guest personality");
-    let status = run_lazy_c_main(name, body, &[], Some(guest));
+    let status = run_lazy_c_main(name, body, &[], Some(Extra::Personality(guest)));
     assert_eq!(status, 42, "outer catch must see exactly one inner cleanup");
+}
+
+enum Extra {
+    Personality(Symbol),
+    Child(Symbol),
 }
 
 // Delay publication until the first call reaches the resolver. A prepublished
 // body could satisfy the entry thunk without exercising the lazy stub at all.
-fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], personality: Option<Symbol>) -> i32 {
+fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], extra: Option<Extra>) -> i32 {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -346,12 +421,27 @@ fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], p
     Down::Bytes { record, at: 0, total, part: &bytes }.encode(1, &mut reply).expect("inline code");
     Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut reply).expect("declare entry");
     let mut id = 3;
-    if let Some(personality) = personality {
+    let mut child_reply = Vec::new_in(alloc);
+    if let Some(Extra::Personality(personality)) = extra {
         let slot = Slot(11);
         let routine = [Declared { symbol: WireSymbol(personality.0), slot }];
         Down::Declare { pairs: List::of(&routine) }.encode(id, &mut reply).expect("declare personality");
         Down::RustArm64SehV1 { slot }.encode(id + 1, &mut reply).expect("pin Rust SEH ABI");
         id += 2;
+    } else if let Some(Extra::Child(symbol)) = extra {
+        let slot = Slot(12);
+        let routine = [Declared { symbol: WireSymbol(symbol.0), slot }];
+        Down::Declare { pairs: List::of(&routine) }.encode(id, &mut reply).expect("declare child leaf");
+        id += 1;
+        let mut leaf = Emitted::new_in(alloc);
+        leaf.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
+        leaf.code.extend_from_slice(&RET.to_le_bytes());
+        let mut bytes = Vec::new_in(alloc);
+        encode(&seal(leaf).expect("seal leaf"), &mut bytes);
+        let record = RecordId(blaze_blake3::hash(&bytes));
+        let total = u64::try_from(bytes.len()).expect("leaf length");
+        Down::Bytes { record, at: 0, total, part: &bytes }.encode(id + 1, &mut child_reply).expect("inline leaf");
+        Down::Publish { slot, tier: Tier::Zero, record }.encode(id + 2, &mut child_reply).expect("publish leaf");
     }
     if !templates.is_empty() {
         let mut data = Vec::new_in(alloc);
@@ -387,7 +477,8 @@ fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], p
     });
 
     let mut inbox = Vec::new_in(alloc);
-    let mut answered = false;
+    let mut entry_thread = None;
+    let mut answered_child = false;
     let mut progress = Instant::now();
     loop {
         match bridge.recv_into(&mut inbox, Duration::from_secs(1)) {
@@ -396,10 +487,20 @@ fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], p
                 let Some((frame, used)) = split(&inbox).expect("valid run frame") else { continue };
                 assert_eq!(used, inbox.len(), "unexpected second frame");
                 let (_, up) = Up::decode(frame).expect("decode first call");
-                assert!(matches!(up, Up::Need { need: Needed::Symbol(name), .. } if name == symbol));
-                assert!(!answered, "entry requested twice");
-                assert!(bridge.send_to_guest(&reply), "guest closed before publication");
-                answered = true;
+                match up {
+                    Up::Need { need: Needed::Symbol(name), thread } if name == symbol => {
+                        assert!(entry_thread.replace(thread).is_none(), "entry requested twice");
+                        assert!(bridge.send_to_guest(&reply), "guest closed before publication");
+                    }
+                    Up::Need { need: Needed::Slot(Slot(12)), thread } if !child_reply.is_empty() => {
+                        assert_ne!(thread, entry_thread.expect("entry must be first"));
+                        assert_ne!(thread.0, 0, "worker must remain registered through TLS cleanup");
+                        assert!(!answered_child, "child requested twice");
+                        assert!(bridge.send_to_guest(&child_reply), "guest closed during child cleanup");
+                        answered_child = true;
+                    }
+                    _ => panic!("unexpected request: {up:?}"),
+                }
                 inbox.clear();
             }
             InProcessRecv::Closed => break,
@@ -411,14 +512,15 @@ fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], p
                 // last wire progress. A slow start has no separate deadline.
                 if progress.elapsed() >= STUB_BOUND {
                     bridge.request_stop();
-                    panic!("no JIT progress, answered={answered}, error={:?}", bridge.take_runtime_error());
+                    panic!("no JIT progress, entry={entry_thread:?}, error={:?}", bridge.take_runtime_error());
                 }
             }
         }
     }
     let status = runner.join().expect("JIT runner panicked").expect("JIT startup or execution failed");
     assert_eq!(bridge.take_runtime_error(), None);
-    assert!(answered, "first call never asked for its entry");
+    assert!(entry_thread.is_some(), "first call never asked for its entry");
+    assert_eq!(answered_child, !child_reply.is_empty(), "expected first call in worker destructor");
     assert!(inbox.is_empty(), "incomplete frame at shutdown");
     status
 }

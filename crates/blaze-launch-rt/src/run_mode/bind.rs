@@ -12,8 +12,8 @@
 //!    - [`LauncherOwn<B>`] intercepts `__dso_handle`, `pthread_create` (so every user thread
 //!      announces its birth to `threads.rs` and the sampler), `_Unwind_RaiseException` (Unix,
 //!      restores `span_exit` shadow frames before libunwind walks the stack), and Linux
-//!      `dl_iterate_phdr` (backtraces). On Windows ARM64 it owns `atexit` for the
-//!      lifetime of the guest entry, including guest std's FLS unload hook.
+//!      `dl_iterate_phdr` (backtraces). On Windows ARM64 it owns guest `CreateThread`
+//!      and `atexit` through the last descendant and guest std's FLS unload hook.
 //!    - [`ObservedBind<B>`] layers zero-touch telemetry wrappers (`malloc`, `calloc`, `realloc`,
 //!      `free`, `read`, `write`, `close`, `connect`, `getenv`, `pthread_mutex_lock`) on top of
 //!      `B`, emitting lock-free 64-byte events into `crate::telemetry` with zero overhead when
@@ -84,10 +84,10 @@ impl core::error::Error for BindError {}
 
 /// How a run binds a C name no record of the program defines.
 pub trait Bind {
-    /// Permit the run to place PE compiler leaves before process lookup.
+    /// Permit the run to supply PE compiler leaves and the scoped CreateThread shim.
     /// A restricted binder must retain authority over every name it refuses.
     #[cfg(all(windows, target_arch = "aarch64"))]
-    fn arm64_builtins(&self) -> bool {
+    fn arm64_runtime(&self) -> bool {
         false
     }
 
@@ -108,7 +108,7 @@ pub struct Dlsym;
 
 impl Bind for Dlsym {
     #[cfg(all(windows, target_arch = "aarch64"))]
-    fn arm64_builtins(&self) -> bool {
+    fn arm64_runtime(&self) -> bool {
         true
     }
 
@@ -430,8 +430,8 @@ impl<B: Bind> Bind for LauncherOwn<B> {
     }
 
     #[cfg(all(windows, target_arch = "aarch64"))]
-    fn arm64_builtins(&self) -> bool {
-        self.inner.arm64_builtins()
+    fn arm64_runtime(&self) -> bool {
+        self.inner.arm64_runtime()
     }
 
     fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
