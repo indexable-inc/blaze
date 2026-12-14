@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 const PREFIX: &[u8; 2] = b"ab";
 const SUFFIX: &[u8; 2] = b"yz";
 
