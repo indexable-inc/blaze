@@ -18,11 +18,13 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::Fnv1a64;
 use blaze_own::Vec;
 
 use super::{
     SimplifyError,
     dce::{EmitVal, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled, push_emit_val},
+    set_at, to_idx,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -62,25 +64,11 @@ pub fn sig_fingerprint(view: View<'_>, sig: SigId) -> Option<u64> {
     let end = first.checked_add(total)?;
     let slice = view.sig_params.get(first..end)?;
 
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    let mix = |mut h: u64, bytes: &[u8]| -> u64 {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        h
-    };
-
-    let mut h = FNV_OFFSET;
-    h = mix(h, &[rec.conv, rec.bits]);
-    h = mix(h, &rec.params.to_le_bytes());
-    h = mix(h, &rec.rets.to_le_bytes());
+    let mut h = Fnv1a64::new().byte(rec.conv).byte(rec.bits).u16_le(rec.params).u16_le(rec.rets);
     for p in slice {
-        h = mix(h, &p.ty.to_le_bytes());
-        h = mix(h, &[p.ext, p.kind]);
+        h = h.u16_le(p.ty).byte(p.ext).byte(p.kind);
     }
-    Some(h)
+    Some(h.get())
 }
 
 /// Unwraps `Op::Freeze` wrappers around `val` (bounded depth).
@@ -369,11 +357,6 @@ pub fn speculative_devirt<A: Allocator + Copy>(
 }
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
 fn u32_of(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
@@ -386,13 +369,6 @@ fn int_cond_word(c: IntCond) -> u32 {
 #[inline]
 fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, val: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = val;
-    }
 }
 
 fn devirt_one<A: Allocator + Copy>(

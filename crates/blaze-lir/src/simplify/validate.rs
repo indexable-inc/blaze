@@ -25,6 +25,7 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
+use super::{set_at, to_idx};
 use crate::{
     Block, View,
     eval::{self, EvalError, Outcome, Val},
@@ -197,11 +198,6 @@ const fn mask_u64(bits: u32) -> u64 {
 }
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
 fn trunc_u64(v: u128) -> u64 {
     u64::try_from(v & u128::from(u64::MAX)).unwrap_or(0)
 }
@@ -209,13 +205,6 @@ fn trunc_u64(v: u128) -> u64 {
 #[inline]
 fn trunc_u32(v: u64) -> u32 {
     u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0)
-}
-
-#[inline]
-fn set_at<T>(slice: &mut [T], idx: usize, val: T) {
-    if let Some(slot) = slice.get_mut(idx) {
-        *slot = val;
-    }
 }
 
 /// Validated scalar integer ABI extracted from a pair of LIR views.

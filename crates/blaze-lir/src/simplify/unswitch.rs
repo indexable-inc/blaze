@@ -21,6 +21,7 @@ use super::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, dead, each, filled, for_each_use,
         forward_fixups_with_aliases, map_data_val, push_emit_val, push_mapped_extra, resolve_or_forward_fixups,
     },
+    at, set_at, to_u32,
 };
 use crate::{Block, BlockKind, Func, Op, Ty, View, verify};
 
@@ -43,23 +44,6 @@ const MAX_UNSWITCH_INSTS: usize = 128;
 #[inline]
 fn to_idx(v: u32) -> usize {
     usize::try_from(v).unwrap_or(0)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn at<T: Copy + Default>(s: &[T], i: usize) -> T {
-    s.get(i).copied().unwrap_or_default()
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 #[inline]
@@ -952,7 +936,7 @@ fn find_unswitch_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Op
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
                 if let Some(p) = preds.get_mut(tb)
-                    && p.scan_for(&b_u32).is_none()
+                    && p.as_slice().last() != Some(&b_u32)
                 {
                     p.push(b_u32);
                 }

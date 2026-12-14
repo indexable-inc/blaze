@@ -240,36 +240,22 @@ impl<'a> Compiler<'a, '_> {
     pub(super) fn try_enum_constructor(&mut self, name: &str) -> Result<Option<u32>, Error> using alloc: Alloc<'_> {
         let hint = self.literal_hint.filter(|ty| matches!(ty, Ty::Enum(_)))
             .unwrap_or(self.frame().return_ty);
-        let Ty::Enum(expected) = hint else {
-            return self.qualified_enum_constructor(name);
-        };
         if self.cursor.peek() == "::" {
-            if self.enums.named(name).is_some() {
-                return self.qualified_enum_constructor(name);
-            }
-            if (name == "Result" && (RESULT..OPTION).contains(&expected))
-                || (name == "Option" && expected >= OPTION)
-            {
-                self.cursor.expect("::")?;
-                let variant = self.cursor.name()?;
-                return self.enum_constructor(expected, variant).map(Some);
-            }
-            return Ok(None);
+            let id = match (self.enums.named(name), hint) {
+                (Some(id), _) => id,
+                (None, Ty::Enum(id)) if name == "Result" && (RESULT..OPTION).contains(&id) => id,
+                (None, Ty::Enum(id)) if name == "Option" && id >= OPTION => id,
+                _ => return Ok(None),
+            };
+            self.cursor.at += 1;
+            let variant = self.cursor.name()?;
+            return self.enum_constructor(id, variant).map(Some);
         }
+        let Ty::Enum(expected) = hint else { return Ok(None); };
         if (RESULT..OPTION).contains(&expected) && matches!(name, "Ok" | "Err")
             || expected >= OPTION && matches!(name, "Some" | "None")
         {
             return self.enum_constructor(expected, name).map(Some);
-        }
-        Ok(None)
-    }
-
-    fn qualified_enum_constructor(&mut self, name: &str) -> Result<Option<u32>, Error> using alloc: Alloc<'_> {
-        if let Some(id) = self.enums.named(name) {
-            if self.cursor.eat("::") {
-                let variant = self.cursor.name()?;
-                return self.enum_constructor(id, variant).map(Some);
-            }
         }
         Ok(None)
     }

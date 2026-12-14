@@ -517,10 +517,6 @@ impl<'b> ZirBodyView<'b> {
         self.consts.iter().map(move |r| BodyRange::new(*r, lens))
     }
 
-    pub(crate) fn raw_consts(&self) -> &'b [Range] {
-        self.consts
-    }
-
     /// The ABI string's range of an `extern "abi"` item; `None` with no `extern` or `extern`
     /// alone.
     pub fn abi(&self) -> Option<BodyRange> {

@@ -174,11 +174,6 @@ pub(crate) const fn sub(rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0xcb00_0000 | (rm << 16) | (rn << 5) | rd
 }
 
-/// `sub xd, xn, xm, lsl #shift` (`shift` in `0..=63`).
-pub(crate) const fn sub_lsl(rd: Reg, rn: Reg, rm: Reg, shift: u32) -> u32 {
-    0xcb00_0000 | (rm << 16) | ((shift & 63) << 10) | (rn << 5) | rd
-}
-
 /// `sub xd, xn, wm, uxtb` (C6.2.387: SUB extended register, `option = 000`, `imm3 = 0`).
 /// Note: `rd == 31` or `rn == 31` encodes `sp`, never `xzr`.
 pub(crate) const fn sub_uxtb(rd: Reg, rn: Reg, rm: Reg) -> u32 {
@@ -217,21 +212,6 @@ pub(crate) const fn orr(rd: Reg, rn: Reg, rm: Reg) -> u32 {
 
 pub(crate) const fn eor(rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0xca00_0000 | (rm << 16) | (rn << 5) | rd
-}
-
-/// `eor xd, xn, xm, lsl #shift` (`shift` in `0..=63`).
-pub(crate) const fn eor_lsl(rd: Reg, rn: Reg, rm: Reg, shift: u32) -> u32 {
-    0xca00_0000 | (rm << 16) | ((shift & 63) << 10) | (rn << 5) | rd
-}
-
-/// `eor xd, xn, xm, lsr #shift` (`shift` in `0..=63`).
-pub(crate) const fn eor_lsr(rd: Reg, rn: Reg, rm: Reg, shift: u32) -> u32 {
-    0xca40_0000 | (rm << 16) | ((shift & 63) << 10) | (rn << 5) | rd
-}
-
-/// `eor xd, xn, xm, ror #shift` (`shift` in `0..=63`, C6.2.104).
-pub(crate) const fn eor_ror(rd: Reg, rn: Reg, rm: Reg, shift: u32) -> u32 {
-    0xcac0_0000 | (rm << 16) | ((shift & 63) << 10) | (rn << 5) | rd
 }
 
 /// `bic xd, xn, xm`: `xn & !xm` (C6.2.32).
@@ -295,21 +275,6 @@ pub(crate) const fn ubfm_w(rd: Reg, rn: Reg, immr: u32, imms: u32) -> u32 {
 /// `sbfm wd, wn, #immr, #imms` (32-bit bitfield signed move; `N=0`).
 pub(crate) const fn sbfm_w(rd: Reg, rn: Reg, immr: u32, imms: u32) -> u32 {
     0x1300_0000 | ((immr & 31) << 16) | ((imms & 31) << 10) | (rn << 5) | rd
-}
-
-/// `lsl wd, wn, #shift` (`shift` in 1..=31).
-pub(crate) const fn lsl_imm_w(rd: Reg, rn: Reg, shift: u32) -> u32 {
-    ubfm_w(rd, rn, 32 - shift, 31 - shift)
-}
-
-/// `lsr wd, wn, #shift` (`shift` in 0..=31).
-pub(crate) const fn lsr_imm_w(rd: Reg, rn: Reg, shift: u32) -> u32 {
-    ubfm_w(rd, rn, shift, 31)
-}
-
-/// `asr wd, wn, #shift` (`shift` in 0..=31).
-pub(crate) const fn asr_imm_w(rd: Reg, rn: Reg, shift: u32) -> u32 {
-    sbfm_w(rd, rn, shift, 31)
 }
 
 /// `csinc xd, xn, xm, cond`: `if cond { xn } else { xm + 1 }` (C6.2.72).
@@ -1649,12 +1614,6 @@ pub(crate) const fn cssc_minmax(unsigned: bool, is_min: bool, rd: Reg, rn: Reg, 
     0x9ac0_6000 | (rm << 16) | (opc << 10) | (rn << 5) | rd
 }
 
-/// `smax`/`umax`/`smin`/`umin xd, xn, #imm8` (CSSC 1-instruction scalar integer min/max immediate).
-pub(crate) const fn cssc_minmax_imm(unsigned: bool, is_min: bool, rd: Reg, rn: Reg, imm8: u32) -> u32 {
-    let opc = (bit(is_min) << 1) | bit(unsigned);
-    0x91c0_0000 | (opc << 18) | ((imm8 & 0xff) << 10) | (rn << 5) | rd
-}
-
 /// `cnt xd, xn` (CSSC 1-instruction scalar integer popcount without NEON domain crossing).
 pub(crate) const fn cssc_cnt(rd: Reg, rn: Reg) -> u32 {
     0xdac0_1c00 | (rn << 5) | rd
@@ -1699,67 +1658,9 @@ pub(crate) const fn bif_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x6ee0_1c00 | (rm << 16) | (rn << 5) | rd
 }
 
-// -----------------------------------------------------------------------------
-// ARMv8.2-SHA3 (`eor3`, `xar`) & ARMv8.0-CRC32 hardware intrinsics
-// -----------------------------------------------------------------------------
-
-/// `eor3 vd.16b, vn.16b, vm.16b, va.16b` (3-way 128-bit XOR in 1 instruction — Keccak/SHA3!).
-pub(crate) const fn eor3_v(rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
-    0xce00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
-}
-
-/// `xar vd.2d, vn.2d, vm.2d, #imm6` (128-bit XOR + 64-bit lane rotate-right in 1 instruction!).
-#[allow(dead_code)]
-pub(crate) const fn xar_v(rd: Reg, rn: Reg, rm: Reg, imm6: u32) -> u32 {
-    0xce80_0000 | (rm << 16) | ((imm6 & 0x3f) << 10) | (rn << 5) | rd
-}
-
-/// `bcax vd.16b, vn.16b, vm.16b, va.16b` (ARMv8.2-SHA3: `vd = vn ^ (vm & ~va)` — Keccak Chi step in 1 op!).
-pub(crate) const fn bcax_v(rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
-    0xce20_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
-}
-
-/// `rax1 vd.2d, vn.2d, vm.2d` (ARMv8.2-SHA3: `vd = vn ^ ROL64(vm, 1)` — Keccak Theta step in 1 op!).
-pub(crate) const fn rax1_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
-    0xce60_8c00 | (rm << 16) | (rn << 5) | rd
-}
-
 /// `tbl vd.16b, {vn.16b}, vm.16b` (NEON 16-byte single-table vectorized LUT lookup in 1 op!).
 pub(crate) const fn tbl1_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x4e00_0000 | (rm << 16) | (rn << 5) | rd
-}
-
-/// `ins vd.d[lane], xn` (insert 64-bit GPR into 64-bit lane 0 or 1 of a 128-bit NEON vector).
-pub(crate) const fn ins_d_gpr(rd: Reg, lane: u32, rn: Reg) -> u32 {
-    0x4e08_1c00 | ((lane & 1) << 20) | (rn << 5) | rd
-}
-
-// -----------------------------------------------------------------------------
-// ARMv8.2-DotProd (`sdot`/`udot`), ARMv8.6-I8MM (`smmla`/`ummla`), AES & SHA2
-// -----------------------------------------------------------------------------
-
-/// `sdot`/`udot vd.4s, vn.16b, vm.16b` (4x 4-lane int8 dot product accumulate into 4x i32!).
-#[allow(dead_code)]
-pub(crate) const fn dotprod_v(unsigned: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
-    0x4e80_9400 | (bit(unsigned) << 29) | (rm << 16) | (rn << 5) | rd
-}
-
-/// `smmla`/`ummla vd.4s, vn.16b, vm.16b` (ARMv8.6-I8MM 2x8 * 8x2 int8 matrix multiply-accumulate!).
-#[allow(dead_code)]
-pub(crate) const fn mmla_v(unsigned: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
-    0x4e80_a400 | (bit(unsigned) << 29) | (rm << 16) | (rn << 5) | rd
-}
-
-/// `aese vd.16b, vn.16b` (ARMv8-AES single-round encryption + AddRoundKey/SubBytes/ShiftRows).
-#[allow(dead_code)]
-pub(crate) const fn aese_v(rd: Reg, rn: Reg) -> u32 {
-    0x4e28_4800 | (rn << 5) | rd
-}
-
-/// `aesmc vd.16b, vn.16b` (ARMv8-AES MixColumns).
-#[allow(dead_code)]
-pub(crate) const fn aesmc_v(rd: Reg, rn: Reg) -> u32 {
-    0x4e28_6800 | (rn << 5) | rd
 }
 
 /// `sha256h qd, qn, vm.4s` (ARMv8-SHA2 hash update part 1, C7.2.266).
@@ -1790,11 +1691,6 @@ pub(crate) const fn prfm_pldl1keep(rn: Reg, imm12: u32) -> u32 {
 /// `uminv bd, vn.16b` (C7.2.369: unsigned horizontal minimum across 16 bytes -> `0` iff any lane is `0`).
 pub(crate) const fn uminv_b(rd: Reg, rn: Reg) -> u32 {
     0x6e31_a800 | (rn << 5) | rd
-}
-
-/// `smaxv`/`umaxv`/`sminv`/`uminv b/h/s, vn.16b/8h/4s` (C7.2 AdvSIMD across-lanes min/max; `size = 0..=2`).
-pub(crate) const fn minmaxv_v(unsigned: bool, is_min: bool, size: u32, rd: Reg, rn: Reg) -> u32 {
-    0x4e30_a800 | (bit(unsigned) << 29) | (size << 22) | (bit(is_min) << 16) | (rn << 5) | rd
 }
 
 /// `sqadd`/`uqadd`/`sqsub`/`uqsub vd.T, vn.T, vm.T` (C7.2 AdvSIMD saturating add/sub; `Q=1`, `size = 0..=3`).
@@ -1845,38 +1741,6 @@ pub(crate) const fn umull2_2d(rd: Reg, rn: Reg, rm: Reg) -> u32 {
 /// `uzp2 vd.4s, vn.4s, vm.4s` (C7.2.380: unzip odd 32-bit lanes = upper 32 bits of 4 64-bit products).
 pub(crate) const fn uzp2_4s(rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x4e80_5800 | (rm << 16) | (rn << 5) | rd
-}
-
-/// `uadalp vd.2d, vn.4s` (C7.2.357: unsigned zero-extending pairwise add-accumulate `<4 x u32>` into `<2 x u64>`).
-pub(crate) const fn uadalp_2d(rd: Reg, rn: Reg) -> u32 {
-    0x6ea0_6800 | (rn << 5) | rd
-}
-
-/// `ushr vd.4s, vn.4s, #shift` (`shift` in `1..=32`, C7.2.376).
-pub(crate) const fn ushr_4s_imm(rd: Reg, rn: Reg, shift: u32) -> u32 {
-    let imm = (64u32.saturating_sub(shift)) & 0x3f;
-    0x6f00_0400 | (imm << 16) | (rn << 5) | rd
-}
-
-/// `shl vd.4s, vn.4s, #shift` (`shift` in `0..=31`, C7.2.266).
-pub(crate) const fn shl_4s_imm(rd: Reg, rn: Reg, shift: u32) -> u32 {
-    0x4f20_5400 | ((shift & 31) << 16) | (rn << 5) | rd
-}
-
-/// `ins vd.s[lane], wn` (`lane` in `0..=3`, C7.2.172).
-pub(crate) const fn ins_s_gpr(rd: Reg, lane: u32, rn: Reg) -> u32 {
-    0x4e04_1c00 | ((lane & 3) << 19) | (rn << 5) | rd
-}
-
-/// `ushr vd.2d, vn.2d, #shift` (`shift` in `1..=64`, C7.2.376).
-pub(crate) const fn ushr_2d_imm(rd: Reg, rn: Reg, shift: u32) -> u32 {
-    let imm = (128u32.saturating_sub(shift)) & 0x7f;
-    0x6f00_0400 | (imm << 16) | (rn << 5) | rd
-}
-
-/// `shl vd.2d, vn.2d, #shift` (`shift` in `0..=63`, C7.2.266).
-pub(crate) const fn shl_2d_imm(rd: Reg, rn: Reg, shift: u32) -> u32 {
-    0x4f40_5400 | ((shift & 63) << 16) | (rn << 5) | rd
 }
 
 /// `neg vd.<T>, vn.<T>` (`size`: `0=16b, 1=8h, 2=4s, 3=2d`, C7.2.212).

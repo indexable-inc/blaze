@@ -36,6 +36,7 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{Edit, Edge, Item, NONE, coalesce_cfg, dead, each, filled, for_each_use, reachable, rebuild},
+    set_at, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -69,25 +70,8 @@ const MULTI_PRED: u32 = u32::MAX - 1;
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, val: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = val;
-    }
 }
 
 /// Signed integer constant value of `inst` if it is a flagless scalar `iconst` / `iconst_wide`.

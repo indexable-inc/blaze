@@ -23,6 +23,7 @@ use super::{
         Item, NONE, ValFixup, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
         filled, for_each_use, incoming, reachable,
     },
+    set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -338,16 +339,6 @@ fn resolve_val(val_map: &[u32], old_val: u32) -> EmitVal {
 }
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn trunc_u32(v: u64) -> u32 {
     u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0)
 }
@@ -360,13 +351,6 @@ fn at_u16(s: &[u16], i: usize) -> u16 { s.get(i).copied().unwrap_or(0) }
 #[inline]
 fn at_u8(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
@@ -735,7 +719,7 @@ fn find_if_pattern<A: Allocator + Copy>(
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
                 if let Some(p) = preds.get_mut(tb) {
-                    if p.scan_for(&b32).is_none() {
+                    if p.as_slice().last() != Some(&b32) {
                         p.push(b32);
                     }
                 }

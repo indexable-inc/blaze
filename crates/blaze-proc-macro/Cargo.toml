@@ -60,8 +60,7 @@ blaze-hex.workspace = true
 blaze-mem.workspace = true
 # The bridge's byte cursor (`wire.rs`).
 blaze-format = { workspace = true, optional = true }
-# The spans a worker waiting on a module load (`host.rs`) or an hvbox spawn (`spawn_hvbox.rs`)
-# opens. Already below blaze-std; no new crate is built.
+# The span a worker opens while waiting on a module load (`host.rs`).
 blaze-trace.workspace = true
 # `script_unit.rs`: a unit graph's build-script units, run for the units they serve.
 blaze-unit-graph = { workspace = true, optional = true }
@@ -79,7 +78,7 @@ blaze-roots.workspace = true
 blaze-comptime = { workspace = true, optional = true }
 # Multi-call native fact shim (`shim_main`, `rpc_ask_rustc_probe`, `load_rpc_ready`).
 blaze-fact-shim = { workspace = true, optional = true }
-# `host.rs`, `jobserver.rs`, `fact_pins.rs`, `native_script.rs`, `sandbox.rs`, `spawn_hvbox.rs`,
+# `host.rs`, `jobserver.rs`, `fact_pins.rs`, `native_script.rs`, `sandbox.rs`,
 # `comptime_script.rs`: OS syscalls, dynamic loader, signals, sockets, fifos and poll.
 blaze-sys.workspace = true
 # Canonical `.blaze/` home and checkout paths (`blaze_paths`).

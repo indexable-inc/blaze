@@ -533,9 +533,7 @@ impl Machine<'_, '_, '_, '_> {
                                 Count::Name(word) => {
                                     let start = word.as_ptr().addr() - spec_text.as_ptr().addr();
                                     let (ws, we) = (spec_v.start + start, spec_v.start + start + word.len());
-                                    if let Some(name) = text.get(ws..we) {
-                                        self.fmt_named(&written, &mut captured, name, Range::new(at(ws), at(we)));
-                                    }
+                                    self.fmt_named(&written, &mut captured, word, Range::new(at(ws), at(we)));
                                 }
                                 Count::Star => next += 1,
                                 Count::Index(_) => {}
@@ -553,9 +551,7 @@ impl Machine<'_, '_, '_, '_> {
                             let Some(word) = before.get(start..) else { continue };
                             if word.chars().next().is_some_and(|c| !c.is_ascii_digit()) {
                                 let (ws, we) = (spec_v.start + start, spec_v.start + d);
-                                if let Some(name) = text.get(ws..we) {
-                                    self.fmt_named(&written, &mut captured, name, Range::new(at(ws), at(we)));
-                                }
+                                self.fmt_named(&written, &mut captured, word, Range::new(at(ws), at(we)));
                             }
                         }
                         if spec_text.contains(".*") {

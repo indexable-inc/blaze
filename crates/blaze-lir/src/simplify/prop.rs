@@ -31,6 +31,7 @@ use super::{
     SimplifyError,
     dce::{Edit, Incoming, NONE, filled, incoming, rebuild, reachable},
     value_info::{ValFact, ValueInfo, eval_icmp_facts, scalar_int_width, width_mask},
+    set_at, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -874,25 +875,8 @@ impl<A: Allocator> Facts<'_, A> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn at<T: Copy>(slice: &[T], i: usize, default: T) -> T {
     slice.get(i).copied().unwrap_or(default)
-}
-
-#[inline]
-fn set_at<T>(slice: &mut [T], i: usize, val: T) {
-    if let Some(slot) = slice.get_mut(i) {
-        *slot = val;
-    }
 }
 
 fn wake_users<A: Allocator + Copy>(

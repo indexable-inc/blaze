@@ -10,7 +10,10 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
-use super::dce::{Item, NONE, each, filled};
+use super::{
+    dce::{Item, NONE, each, filled},
+    set_at,
+};
 use crate::{Block, Op, Ty, View, cfg::CfgAnalysis};
 
 /// One PGO + loop + register-pressure guided opportunistic JIT inline decision.
@@ -77,13 +80,6 @@ fn get_u32(s: &[u32], i: usize) -> Option<u32> {
 #[inline]
 fn get_u16(s: &[u16], i: usize) -> Option<u16> {
     s.get(i).copied()
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 /// Estimates instruction execution latency (cycles) for cost-guided extraction & scheduling.

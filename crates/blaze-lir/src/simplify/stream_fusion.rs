@@ -34,6 +34,7 @@ use super::{
         dead, each, filled, for_each_use, push_emit_val,
     },
     propagate,
+    at, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -70,28 +71,6 @@ pub struct StreamFusionStats {
 pub struct StreamFusionOutput<A: Allocator> {
     pub func: Func<A>,
     pub stats: StreamFusionStats,
-}
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn at<T: Copy + Default>(s: &[T], i: usize) -> T {
-    s.get(i).copied().unwrap_or_default()
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, val: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = val;
-    }
 }
 
 #[inline]

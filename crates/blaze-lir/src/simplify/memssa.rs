@@ -35,6 +35,7 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{Item, NONE, dead, each, filled, for_each_use},
+    set_at, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, Op, Ty, View,
@@ -212,16 +213,6 @@ pub struct MemLoc {
 // ============================================================================
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn trunc_u32(v: u128) -> u32 {
     u32::try_from(v & u128::from(u32::MAX)).unwrap_or(0)
 }
@@ -254,13 +245,6 @@ fn at_bool(s: &[bool], i: usize) -> bool {
 #[inline]
 fn at_ver(s: &[MemVersion], i: usize) -> MemVersion {
     s.get(i).copied().unwrap_or(MemVersion::LIVE_ON_ENTRY)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 #[inline]

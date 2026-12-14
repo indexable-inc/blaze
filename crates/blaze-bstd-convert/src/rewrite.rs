@@ -33,7 +33,7 @@ use syntax::{
 
 use crate::{
     analyze::{CrateAnalysis, DepSection, WorkspaceAnalysis, WorkspaceSnapshot},
-    catalog::{BstdFeature, is_c_interop_crate, is_std_core_module, lookup_crate},
+    catalog::{BstdFeature, is_c_interop_crate, is_std_core_leaf, lookup_crate},
     questions::{AllocStrategy, CInteropChoice, ComptimeChoice, Decisions, DepChoice, SmLiftMode},
     sm_compiler::{
         SmAllocMode, SmRefusal, compile_file_functions_opts, compile_struct_sm, generate_blaze_c_toml_section,
@@ -522,7 +522,7 @@ pub fn map_std_leaf_no_std_core(rest: &str) -> (&'static str, String) {
     if rest.starts_with("borrow::Cow") || rest.starts_with("borrow::ToOwned") {
         return ("alloc", rest.to_owned());
     }
-    if is_std_core_module(mod_name) && !rest.contains("OsStr") && !rest.contains("CString") {
+    if is_std_core_leaf(mod_name, rest) {
         return ("core", rest.to_owned());
     }
     if rest.starts_with("sync::atomic") || rest.starts_with("time::Duration") {
@@ -911,7 +911,7 @@ pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
 /// into its `(target_root, leaf_path)` (`"core"`, `"bstd"`, or `"std"` if still std-only).
 fn map_std_leaf(rest: &str) -> (&'static str, String) {
     let mod_name = rest.split("::").next().unwrap_or("");
-    if is_std_core_module(mod_name) && !rest.contains("OsStr") && !rest.contains("CString") {
+    if is_std_core_leaf(mod_name, rest) {
         return ("core", rest.to_owned());
     }
     if rest.starts_with("sync::atomic") {

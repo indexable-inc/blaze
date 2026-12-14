@@ -727,7 +727,7 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
 /// nothing, traps never, and its only undefined behaviour is a promise (`nsw`, `in_range`, a
 /// lane past the end) whose removal makes the program more defined. Division and remainder
 /// trap, loads may be volatile or fault, `expose` exposes, `assume` states a fact: all stay.
-fn removable(op: Op) -> bool {
+pub(super) fn removable(op: Op) -> bool {
     matches!(
         op,
         Op::Iconst
@@ -1598,32 +1598,6 @@ fn copy_remapped_impl<A: Allocator, E>(
     func.attrs.push(attr);
     func.locs.push(loc);
     Ok(u32::try_from(new_inst).unwrap_or(u32::MAX))
-}
-
-/// Copies instruction `inst` of `view` into `func`, remapping all value operands through `val_map`
-/// and (when `blk_map` is `Some`) all block operands through `blk_map`.
-pub(crate) fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    blk_map: Option<&[u32]>,
-    func: &mut Func<A>,
-) -> u32 {
-    match copy_remapped_impl::<A, core::convert::Infallible>(
-        view,
-        inst,
-        func,
-        |v, _, _| Ok(val_map.get(usize::try_from(v).unwrap_or(usize::MAX)).copied().unwrap_or(0)),
-        |b| {
-            Ok(match blk_map {
-                Some(m) => m.get(usize::try_from(b).unwrap_or(usize::MAX)).copied().unwrap_or(0),
-                None => b,
-            })
-        },
-    ) {
-        Ok(out) => out,
-        Err(never) => match never {},
-    }
 }
 
 /// Copies instruction `inst` of `view` into `func`, recording a [`ValFixup`] whenever a value

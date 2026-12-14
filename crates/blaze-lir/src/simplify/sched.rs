@@ -24,6 +24,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, soa, with_brand};
 use super::{
     SimplifyError,
     dce::{Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled, for_each_operand_use, for_each_use},
+    set_at, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
@@ -146,16 +147,6 @@ const MAX_LIVENESS_ITERS: usize = 16;
 const MULTI_BLOCK: u32 = u32::MAX - 1;
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
 fn at_u64(s: &[u64], i: usize) -> u64 { s.get(i).copied().unwrap_or(0) }
 #[inline]
 fn at_u32(s: &[u32], i: usize) -> u32 { s.get(i).copied().unwrap_or(0) }
@@ -206,13 +197,6 @@ fn set_flag16(s: &mut [u16], i: usize, bit: u16, val: bool) {
         } else {
             *slot &= !bit;
         }
-    }
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
     }
 }
 

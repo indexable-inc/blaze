@@ -144,25 +144,6 @@ impl<'a> SuiteDigestContext<'a> {
     }
 }
 
-/// Computes deterministic per-suite [`SuiteDigests`] over `unit`'s transitive crate dependency
-/// closure in `list` (rules 21, 25).
-#[cfg_attr(not(test), allow(dead_code, reason = "single-suite convenience wrapper over compute_suite_digests_with_ctx"))]
-#[expect(clippy::too_many_arguments, reason = "computes closed and full suite closure digests from engine standing state")]
-pub(crate) fn compute_suite_digests(
-    unit: TestUnit<'_>,
-    builder: &Builder,
-    list: &blaze_world::crate_list::CrateList<'_>,
-    ids: &RunIds<'_>,
-    tools_digest: [u8; 32],
-    standing_root: ContentId,
-    standing_errors: u32,
-    engine_root: Option<&blaze_engine::pages::Root<'_>>,
-    alloc: Alloc<'_>,
-) -> SuiteDigests {
-    let ctx = SuiteDigestContext::new(engine_root, standing_errors, alloc);
-    compute_suite_digests_with_ctx(unit, builder, list, ids, tools_digest, standing_root, engine_root, &ctx, alloc)
-}
-
 /// Computes deterministic per-suite [`SuiteDigests`] reusing a precomputed [`SuiteDigestContext`].
 #[expect(clippy::too_many_arguments, reason = "computes closed and full suite closure digests from engine standing state")]
 pub(crate) fn compute_suite_digests_with_ctx(

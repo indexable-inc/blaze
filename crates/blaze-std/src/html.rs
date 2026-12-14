@@ -209,7 +209,7 @@ fn decode_entity(rest: &str) -> Option<(char, usize)> {
     Some((ch, consumed))
 }
 
-fn parse_dec_scalar(digits: &str) -> Option<u32> {
+pub(crate) fn parse_dec_scalar(digits: &str) -> Option<u32> {
     if digits.is_empty() {
         return None;
     }
@@ -227,7 +227,7 @@ fn parse_dec_scalar(digits: &str) -> Option<u32> {
     Some(acc)
 }
 
-fn parse_hex_scalar(digits: &str) -> Option<u32> {
+pub(crate) fn parse_hex_scalar(digits: &str) -> Option<u32> {
     if digits.is_empty() {
         return None;
     }
