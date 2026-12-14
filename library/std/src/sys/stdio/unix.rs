@@ -45,10 +45,44 @@ impl Stdout {
 
 impl io::Write for Stdout {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+            crate::sys::provider::caps::stdout_write(buf)
+        {
+            return res;
+        }
         unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDOUT_FILENO)).write(buf) }
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
+        if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+            crate::sys::provider::caps::stdout_write(first)
+        {
+            let mut total = res?;
+            if total == first.len() && !first.is_empty() {
+                let mut seen_first = false;
+                for slice in bufs {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    if !seen_first {
+                        seen_first = true;
+                        continue;
+                    }
+                    match crate::sys::provider::caps::stdout_write(slice) {
+                        crate::sys::provider::caps::HookOutcome::Handled(Ok(n)) => {
+                            total += n;
+                            if n < slice.len() {
+                                break;
+                            }
+                        }
+                        crate::sys::provider::caps::HookOutcome::Handled(Err(_))
+                        | crate::sys::provider::caps::HookOutcome::Passthrough => break,
+                    }
+                }
+            }
+            return Ok(total);
+        }
         unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDOUT_FILENO)).write_vectored(bufs) }
     }
 
@@ -71,10 +105,44 @@ impl Stderr {
 
 impl io::Write for Stderr {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+            crate::sys::provider::caps::stderr_write(buf)
+        {
+            return res;
+        }
         unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDERR_FILENO)).write(buf) }
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let first = bufs.iter().find(|b| !b.is_empty()).map_or(&[][..], |b| &**b);
+        if let crate::sys::provider::caps::HookOutcome::Handled(res) =
+            crate::sys::provider::caps::stderr_write(first)
+        {
+            let mut total = res?;
+            if total == first.len() && !first.is_empty() {
+                let mut seen_first = false;
+                for slice in bufs {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    if !seen_first {
+                        seen_first = true;
+                        continue;
+                    }
+                    match crate::sys::provider::caps::stderr_write(slice) {
+                        crate::sys::provider::caps::HookOutcome::Handled(Ok(n)) => {
+                            total += n;
+                            if n < slice.len() {
+                                break;
+                            }
+                        }
+                        crate::sys::provider::caps::HookOutcome::Handled(Err(_))
+                        | crate::sys::provider::caps::HookOutcome::Passthrough => break,
+                    }
+                }
+            }
+            return Ok(total);
+        }
         unsafe { ManuallyDrop::new(FileDesc::from_raw_fd(STDERR_FILENO)).write_vectored(bufs) }
     }
 

@@ -187,6 +187,16 @@ cfg_select! {
             pub fn random_fill(_buf: &mut [u8]) -> bool {
                 false
             }
+
+            #[inline(always)]
+            pub fn stdout_write(_buf: &[u8]) -> HookOutcome<io::Result<usize>> {
+                HookOutcome::Passthrough
+            }
+
+            #[inline(always)]
+            pub fn stderr_write(_buf: &[u8]) -> HookOutcome<io::Result<usize>> {
+                HookOutcome::Passthrough
+            }
         }
     }
 }

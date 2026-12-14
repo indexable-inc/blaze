@@ -223,6 +223,16 @@ pub trait HostHooks: Send + Sync {
     fn random_fill(&self, _buf: &mut [u8]) -> HookOutcome<()> {
         HookOutcome::Passthrough
     }
+
+    // -- Standard I/O --
+
+    fn stdout_write(&self, _buf: &[u8]) -> HookOutcome<io::Result<usize>> {
+        HookOutcome::Passthrough
+    }
+
+    fn stderr_write(&self, _buf: &[u8]) -> HookOutcome<io::Result<usize>> {
+        HookOutcome::Passthrough
+    }
 }
 
 /// RAII guard returned by [`install_thread_hooks`].
@@ -1456,4 +1466,50 @@ fn random_fill_slow(m: u8, buf: &mut [u8]) -> bool {
         return matches!(hooks.random_fill(buf), HookOutcome::Handled(()));
     }
     false
+}
+
+// ============================================================================
+// Standard I/O helpers (`sys/stdio/unix.rs`)
+// ============================================================================
+
+/// Hook gate for `sys::stdio::Stdout::write`.
+#[inline(always)]
+pub fn stdout_write(buf: &[u8]) -> HookOutcome<io::Result<usize>> {
+    let m = mode();
+    if likely(m == UNRESTRICTED) {
+        return HookOutcome::Passthrough;
+    }
+    stdout_write_slow(m, buf)
+}
+
+#[cold]
+#[inline(never)]
+fn stdout_write_slow(m: u8, buf: &[u8]) -> HookOutcome<io::Result<usize>> {
+    if resolve_mode(m) == MOCKED
+        && let Some(hooks) = current_thread_hooks()
+    {
+        return hooks.stdout_write(buf);
+    }
+    HookOutcome::Passthrough
+}
+
+/// Hook gate for `sys::stdio::Stderr::write`.
+#[inline(always)]
+pub fn stderr_write(buf: &[u8]) -> HookOutcome<io::Result<usize>> {
+    let m = mode();
+    if likely(m == UNRESTRICTED) {
+        return HookOutcome::Passthrough;
+    }
+    stderr_write_slow(m, buf)
+}
+
+#[cold]
+#[inline(never)]
+fn stderr_write_slow(m: u8, buf: &[u8]) -> HookOutcome<io::Result<usize>> {
+    if resolve_mode(m) == MOCKED
+        && let Some(hooks) = current_thread_hooks()
+    {
+        return hooks.stderr_write(buf);
+    }
+    HookOutcome::Passthrough
 }

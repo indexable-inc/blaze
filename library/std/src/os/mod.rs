@@ -4,6 +4,7 @@
 #![allow(missing_docs, nonstandard_style, missing_debug_implementations)]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+pub mod exo;
 pub mod raw;
 
 // # Important platforms

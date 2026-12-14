@@ -38,6 +38,7 @@ cfg_select! {
         all(target_family = "wasm", not(target_feature = "atomics"), not(target_os = "wasi")),
         target_os = "uefi",
         target_os = "zkvm",
+        target_os = "exo",
         target_os = "trusty",
         target_os = "vexos",
         // blaze: the GPU device target (naga-unknown-unknown), one invocation per thread.
@@ -115,6 +116,7 @@ pub(crate) mod guard {
             all(target_family = "wasm", not(target_os = "wasi")),
             target_os = "uefi",
             target_os = "zkvm",
+            target_os = "exo",
             target_os = "trusty",
             target_os = "vexos",
             // blaze: the GPU device target (naga-unknown-unknown).

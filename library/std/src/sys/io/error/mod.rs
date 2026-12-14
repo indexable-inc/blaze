@@ -32,7 +32,7 @@ cfg_select! {
         pub use xous::*;
     }
     // blaze: `target_arch = "naga"`, the GPU device target (naga-unknown-unknown).
-    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "trusty", target_arch = "naga") => {
+    any(target_os = "vexos", target_family = "wasm", target_os = "zkvm", target_os = "exo", target_os = "trusty", target_arch = "naga") => {
         mod generic;
         pub use generic::*;
     }

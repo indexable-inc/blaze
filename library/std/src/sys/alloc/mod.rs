@@ -115,12 +115,16 @@ cfg_select! {
         mod zkvm;
         use zkvm as imp;
     }
+    target_os = "exo" => {
+        mod exo;
+        use exo as imp;
+    }
 }
 
 pub use imp::{alloc, dealloc, realloc};
 
 cfg_select! {
-    any(target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm") => {
+    any(target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm", target_os = "exo") => {
         #[inline]
         pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
             let ptr = unsafe { alloc(layout) };
