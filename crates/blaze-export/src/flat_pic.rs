@@ -23,7 +23,7 @@ use blaze_text::{Put, Show, Writes};
 
 use crate::error::ExportError;
 use crate::input::{Data, DataPlace, Platform, Profile, RecordFunction};
-use crate::layout::{InitPlan, Member, Plan, lay_out_with_tls_par};
+use crate::layout::{InitPlan, Member, Plan, fill_traps, lay_out_with_tls_par};
 use crate::par::{ExportLinkTimes, SequentialExportRunner, usize_to_u64};
 
 /// 4 KiB page alignment for flat-PIC `rodata` placement (matches Linux `mmap` page granularity
@@ -345,10 +345,6 @@ pub fn export_flat_pic<'a>(
             out.extend_from_slice(laid.konst.as_slice());
         }
 
-        if out.as_slice().starts_with(b"\x7fELF") {
-            out.clear();
-            return Err(FlatPicError::ElfHeaderPrefix);
-        }
         if out.len() != total_usize {
             out.clear();
             return Err(FlatPicError::SizeOverflow);
@@ -409,11 +405,8 @@ fn encode_entry_stub(arch: FlatPicArch, entry_off: u64) -> Result<[u8; 16], Flat
     match arch {
         FlatPicArch::LinuxAarch64 => {
             let b_insn = a64::b(0, entry_off).map_err(FlatPicError::StubOutOfReach)?;
-            let brk0 = a64::brk(0).to_le_bytes();
             stub[0..4].copy_from_slice(&b_insn.to_le_bytes());
-            stub[4..8].copy_from_slice(&brk0);
-            stub[8..12].copy_from_slice(&brk0);
-            stub[12..16].copy_from_slice(&brk0);
+            fill_traps(&mut stub[4..], false);
         }
         FlatPicArch::LinuxX86_64 => {
             let disp_u64 = entry_off.checked_sub(5).ok_or(FlatPicError::SizeOverflow)?;
@@ -422,7 +415,7 @@ fn encode_entry_stub(arch: FlatPicArch, entry_off: u64) -> Result<[u8; 16], Flat
             ))?;
             stub[0] = 0xE9;
             stub[1..5].copy_from_slice(&disp.to_le_bytes());
-            stub[5..16].fill(0xCC);
+            fill_traps(&mut stub[5..], true);
         }
     }
     Ok(stub)

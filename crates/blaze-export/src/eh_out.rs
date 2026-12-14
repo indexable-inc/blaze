@@ -69,7 +69,7 @@ use blaze_native::unwind::{self as native_unwind, Row};
 #[cfg(not(feature = "native"))]
 use crate::unwind_info::{self as native_unwind, Row};
 
-use crate::bytes::{sleb, uleb};
+use crate::bytes::{sleb, u64_of, uleb, up, usize_of};
 use crate::error::ExportError;
 use crate::input::Platform;
 use crate::layout::{Laid, Member};
@@ -182,9 +182,40 @@ impl Outside<'_, '_> {
     fn eh_frame(&self) -> Result<(u64, &[u8]), ExportError> {
         let missing = ExportError::Native(MergeError::NoRegion { region: NativeRegion::EhFrame });
         let region = self.image.region(NativeRegion::EhFrame).ok_or(missing)?;
-        let from = region.at.checked_sub(self.image.file_start).ok_or(missing)? as usize;
-        let bytes = self.image.bytes.get(from..from + region.len as usize).ok_or(missing)?;
+        let from = usize_of(region.at.checked_sub(self.image.file_start).ok_or(missing)?, "native eh_frame start")?;
+        let len = usize_of(region.len, "native eh_frame length")?;
+        let bytes = self.image.bytes.get(from..).and_then(|tail| tail.get(..len)).ok_or(missing)?;
         Ok((region.at, bytes))
+    }
+
+    /// Only copied native bytes are writable. Rust FDEs and the terminator stay outside this slice.
+    fn relocate_eh_frame(&self, was: u64, base: u64, start: usize, dst: &mut [u8]) -> Result<(), ExportError> {
+        let len = u64_of(dst.len(), "native eh_frame length")?;
+        let now = base.checked_add(u64_of(start, "native eh_frame offset")?)
+            .ok_or(ExportError::TooLarge { what: "native eh_frame address", len: u64::MAX })?;
+        let map = |x: u64| {
+            let moved = match x.checked_sub(was) {
+                Some(offset) if offset < len => now.checked_add(offset),
+                _ => x.checked_add(self.shift),
+            };
+            moved.ok_or(ExportError::Native(MergeError::Shape { what: "native eh_frame address overflow", at: x }))
+        };
+        for p in self.image.eh_pointers.iter() {
+            let invalid = ExportError::Native(MergeError::Shape { what: "invalid native eh_frame pointer field", at: p.at });
+            let offset = usize_of(p.at.checked_sub(was).ok_or(invalid)?, "native eh_frame pointer offset")?;
+            let field = dst.get_mut(offset..).and_then(|tail| tail.get_mut(..usize::from(p.width))).ok_or(invalid)?;
+            let value = map(p.to)?.wrapping_sub(map(p.minus)?);
+            match p.width {
+                4 => {
+                    let v = i32::try_from(value.cast_signed())
+                        .map_err(|_| ExportError::TooLarge { what: "a native eh_frame pointer past 32 bits once moved", len: value })?;
+                    field.copy_from_slice(&v.to_le_bytes());
+                }
+                8 => field.copy_from_slice(&value.to_le_bytes()),
+                _ => return Err(invalid),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -262,16 +293,6 @@ enum PatchTo {
     Image(u64),
     /// An offset in `except_tab`.
     Lsda(u64),
-}
-
-fn up(n: u64, to: u64) -> u64 {
-    (n + to - 1) & !(to - 1)
-}
-
-fn pad(out: &mut Vec<u8>, to: usize) using alloc: Alloc<'_> {
-    while out.len() % to != 0 {
-        out.push(0);
-    }
 }
 
 /// `target - field` as the 4 bytes of an `sdata4`, or the distance named as too large.
@@ -445,7 +466,7 @@ fn measure_tables(
         eh_frame_len += fde_len;
     }
     #[cfg(feature = "native")]
-    let native_at = usize::try_from(eh_frame_len).map_err(|_| ExportError::TooLarge { what: "native eh_frame offset", len: eh_frame_len })?;
+    let native_at = usize_of(eh_frame_len, "native eh_frame offset")?;
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;
@@ -777,9 +798,10 @@ fn tables_par<R: ExportRunner>(
             if personality_at.is_none() {
                 return Err(ExportError::NoPersonality { symbol: c.symbol });
             }
-            let padded = (except_len + 3) & !3;
-            let offset = u64::try_from(padded).map_err(|_| ExportError::TooLarge { what: "except_tab offset", len: u64::MAX })?;
-            let len = usize::try_from(m.lsda_len).map_err(|_| ExportError::TooLarge { what: "an LSDA's length", len: u64::from(m.lsda_len) })?;
+            let padded = except_len.checked_next_multiple_of(4)
+                .ok_or(ExportError::TooLarge { what: "except_tab offset", len: u64::MAX })?;
+            let offset = u64_of(padded, "except_tab offset")?;
+            let len = usize_of(u64::from(m.lsda_len), "an LSDA's length")?;
             let end = padded.checked_add(len).ok_or(ExportError::TooLarge { what: "except_tab length", len: u64::MAX })?;
             lsda_indices.push(k);
             // Each split covers `[prev_end .. end]`; the worker writes at `padded - prev_end .. end - prev_end`
@@ -861,7 +883,7 @@ fn tables_par<R: ExportRunner>(
         }) else {
             continue;
         };
-        let fde_len = usize::try_from(m.fde_len).map_err(|_| ExportError::TooLarge { what: "an eh_frame entry's length", len: u64::from(m.fde_len) })?;
+        let fde_len = usize_of(u64::from(m.fde_len), "an eh_frame entry's length")?;
         let start = fde_cursor;
         let _ = u32_of(u64::try_from(start + 4 - cie_at).unwrap_or(u64::MAX), "an FDE's CIE pointer")?;
         let _ = u32_of(u64::try_from(fde_len.saturating_sub(4)).unwrap_or(u64::MAX), "an eh_frame entry's length")?;
@@ -973,31 +995,9 @@ fn tables_par<R: ExportRunner>(
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (was, bytes) = o.eh_frame()?;
-        if let Some(dst) = f.get_mut(native_at..native_at + bytes.len()) {
-            dst.copy_from_slice(bytes);
-        }
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let now = eh_frame_at + u64::try_from(native_at).unwrap_or(u64::MAX);
-        let map = |x: u64| if x >= was && x < was + len { now + (x - was) } else { x + o.shift };
-        for p in o.image.eh_pointers.iter() {
-            let rel_off = usize::try_from(p.at - was).map_err(|_| ExportError::TooLarge { what: "native eh_frame pointer offset", len: p.at - was })?;
-            let field = native_at + rel_off;
-            let value = map(p.to).wrapping_sub(map(p.minus));
-            match p.width {
-                4 => {
-                    let v = i32::try_from(i64::from_le_bytes(value.to_le_bytes()))
-                        .map_err(|_| ExportError::TooLarge { what: "a native eh_frame pointer past 32 bits once moved", len: value })?;
-                    if let Some(dst) = f.get_mut(field..field + 4) {
-                        dst.copy_from_slice(&v.to_le_bytes());
-                    }
-                }
-                _ => {
-                    if let Some(dst) = f.get_mut(field..field + 8) {
-                        dst.copy_from_slice(&value.to_le_bytes());
-                    }
-                }
-            }
-        }
+        let dst = &mut f[native_at..native_at + bytes.len()];
+        dst.copy_from_slice(bytes);
+        o.relocate_eh_frame(was, eh_frame_at, native_at, dst)?;
     }
 
     let mut unwind_info = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.free());
@@ -1122,7 +1122,7 @@ fn tables(
                 if personality_at.is_none() {
                     return Err(ExportError::NoPersonality { symbol: c.symbol });
                 }
-                pad(&mut except, 4);
+                crate::bytes::pad(&mut except, 4);
                 let offset = u64::try_from(except.len()).unwrap_or(u64::MAX);
                 let lsda_len = lsda_table_len(&c.unwind);
                 let base = except.len();
@@ -1200,8 +1200,9 @@ fn tables(
     let native_at = f.len();
     #[cfg(feature = "native")]
     if let Some(o) = outside {
-        let (_, bytes) = o.eh_frame()?;
+        let (was, bytes) = o.eh_frame()?;
         f.extend_from_slice(bytes);
+        o.relocate_eh_frame(was, at, native_at, &mut f[native_at..])?;
         functions += o.image.frames.len() as u32;
     }
     f.extend_from_slice(&[0; 4]);
@@ -1216,27 +1217,6 @@ fn tables(
         };
         let bytes = rel32(target, eh_frame_at + field as u64, "a pc-relative pointer in eh_frame")?;
         f[field..field + 4].copy_from_slice(&bytes);
-    }
-    // The image's pc-relative fields: an address inside its eh_frame moved with the copy, any
-    // other with the image (`shift`); each field is the difference of the two, re-encoded.
-    #[cfg(feature = "native")]
-    if let Some(o) = outside {
-        let (was, bytes) = o.eh_frame()?;
-        let len = bytes.len() as u64;
-        let now = eh_frame_at + native_at as u64;
-        let map = |x: u64| if x >= was && x < was + len { now + (x - was) } else { x + o.shift };
-        for p in o.image.eh_pointers.iter() {
-            let field = native_at + (p.at - was) as usize;
-            let value = map(p.to).wrapping_sub(map(p.minus));
-            match p.width {
-                4 => {
-                    let v = i32::try_from(value as i64)
-                        .map_err(|_| ExportError::TooLarge { what: "a native eh_frame pointer past 32 bits once moved", len: value })?;
-                    f[field..field + 4].copy_from_slice(&v.to_le_bytes());
-                }
-                _ => f[field..field + 8].copy_from_slice(&value.to_le_bytes()),
-            }
-        }
     }
 
     let mut unwind_info = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.free());
@@ -1361,7 +1341,7 @@ fn write_eh_frame_hdr(
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (was, _) = o.eh_frame()?;
-        let native_off = u64::try_from(native_at).map_err(|_| ExportError::TooLarge { what: "native eh_frame offset", len: u64::MAX })?;
+        let native_off = u64_of(native_at, "native eh_frame offset")?;
         let native_base = eh_frame_at + native_off;
         for frame in o.image.frames.iter() {
             let fde_off = frame.at.checked_sub(was).ok_or(ExportError::Native(MergeError::NoRegion { region: NativeRegion::EhFrame }))?;
@@ -1638,7 +1618,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
     }
 
     #[cfg(feature = "native")]
-    let native_at = usize::try_from(eh_frame_len).map_err(|_| ExportError::TooLarge { what: "native eh_frame offset", len: eh_frame_len })?;
+    let native_at = usize_of(eh_frame_len, "native eh_frame offset")?;
     #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;

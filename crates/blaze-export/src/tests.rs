@@ -2368,7 +2368,7 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
         assert_eq!(slice_encoded, encoded, "{platform:?}, {workers} workers, shuffled={shuffled}");
         with alloc = alloc { slice_bytes.free(); }
         assert_eq!(&encoded[..8], b"BLZSLT01");
-        assert_eq!(&encoded[8..12], &3u32.to_le_bytes());
+        assert_eq!(&encoded[8..12], &5u32.to_le_bytes());
         assert!(times.aot_parallel_mmap_atoms > 0);
         assert_eq!(times.aot_full_relink_count, 1);
         assert_eq!(crate::summarize_records_incremental(&input, &slots, image.len()).unwrap(), exported);
@@ -2388,7 +2388,7 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
 }
 
 #[test]
-fn padded_sink_and_v3_slots_are_deterministic_across_workers_and_input_orders() {
+fn padded_sink_and_slots_are_deterministic_across_workers_and_input_orders() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         for platform in [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64] {

@@ -17,6 +17,7 @@ use blaze_tier::record::{
     FormError, RecordView, encode, read as read_record, seal, seal_x86_64,
 };
 
+use crate::bytes::{eq_name16, rd_u16, rd_u32, rd_u64};
 use crate::dwarf::{DebugLineInfo, encode_debug_line_for_layout};
 use crate::eh_out::{eh_room_with_par, eh_sections_with_par};
 #[cfg(feature = "native")]
@@ -28,8 +29,9 @@ use crate::input::{
 };
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
-    IncrementalLayoutConfig, SlotExportContext, SlotTable, TextEmitPlan, TlsPlan, count_shared_stencils as layout_count_shared_stencils, dedup_by,
-    hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
+    IncrementalLayoutConfig, SlotExportContext, SlotPadding, SlotTable, TextEmitPlan, TlsPlan,
+    count_shared_stencils as layout_count_shared_stencils, dedup_by,
+    hash_fn_code, hash_raw_record, hash_record_relro, hash_record_unwind, lay_out_plan_par, parse_link_section,
     relocate_delta_slot_bytes,
 };
 #[cfg(feature = "native")]
@@ -347,6 +349,20 @@ pub fn export_records_with_slots<'a>(
         .map(|(exported, _, slots)| (exported, slots))
 }
 
+/// Exports a Mach-O or ELF executable with fixed function slots and no overflow arena.
+/// The returned table is the baseline for [`crate::SlotDirectory`].
+pub fn export_records_with_padding<'a>(
+    program: &RecordsProgramIn<'_>,
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    padding: SlotPadding,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+) -> Result<(Exported, SlotTable<'a>), ExportError> {
+    export_records_par_with_padding(program, platform, link_mode, padding, out, alloc, &SequentialExportRunner)
+        .map(|(exported, _, slots)| (exported, slots))
+}
+
 /// Exports `program` (`bzcode10`) as a native shared library (`MH_DYLIB` on macOS arm64; `ET_DYN`
 /// `.so` on Linux arm64 / x86-64).
 pub fn export_records_dylib<'a>(
@@ -400,7 +416,7 @@ pub fn export_records_par_with_debug_lines<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_vec(program, &[], debug_lines, platform, ElfLinkMode::DynamicGlibc, out, false, runner)
+            export_records_par_vec(program, &[], debug_lines, platform, ElfLinkMode::DynamicGlibc, out, None, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -418,7 +434,7 @@ pub fn export_records_par_with_link_mode<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_vec(program, sections, None, platform, link_mode, out, false, runner)
+            export_records_par_vec(program, sections, None, platform, link_mode, out, None, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -448,8 +464,33 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
     with alloc = alloc {
         with_export_output(out, |out| {
             export_records_par_vec(
-                program, &[], None, platform, ElfLinkMode::DynamicGlibc, out, platform == Platform::MacosArm64, runner,
+                program, &[], None, platform, ElfLinkMode::DynamicGlibc, out,
+                (platform == Platform::MacosArm64).then_some(IncrementalLayoutConfig::COMPACT), runner,
             )
+        })
+    }
+}
+
+/// Parallel [`export_records_with_padding`] with the link timings from `runner`.
+pub fn export_records_par_with_padding<'a, R: ExportRunner>(
+    program: &RecordsProgramIn<'_>,
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    padding: SlotPadding,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes, SlotTable<'a>), ExportError> {
+    if platform.is_windows() {
+        return Err(ExportError::UnsupportedPlatform);
+    }
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            let (exported, times, slots) = export_records_par_vec(
+                program, &[], None, platform, link_mode, out,
+                Some(IncrementalLayoutConfig::padded_fixed(padding)), runner,
+            )?;
+            Ok((exported, times, slots.ok_or(ExportError::IncompleteWorker { what: "slot capture" })?))
         })
     }
 }
@@ -537,12 +578,13 @@ fn export_records_par_vec<'a, R: ExportRunner>(
     platform: Platform,
     link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
-    capture_slots: bool,
+    slots: Option<IncrementalLayoutConfig>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
     match export_records_par_inner(
-        program, sections, debug_lines, platform, link_mode, IncrementalLayoutConfig::COMPACT, &mut sink, capture_slots, runner,
+        program, sections, debug_lines, platform, link_mode,
+        slots.unwrap_or(IncrementalLayoutConfig::COMPACT), &mut sink, slots.is_some(), runner,
     ) {
         Ok(export) => Ok(export),
         Err(EmitError::Export(error)) => Err(error),
@@ -1397,107 +1439,77 @@ fn summarize_exported(
     })
 }
 
-#[inline]
-fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
-    let end = at.checked_add(2)?;
-    let arr = <[u8; 2]>::try_from(bytes.get(at..end)?).ok()?;
-    Some(u16::from_le_bytes(arr))
-}
-
-#[inline]
-fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    let arr = <[u8; 4]>::try_from(bytes.get(at..end)?).ok()?;
-    Some(u32::from_le_bytes(arr))
-}
-
-#[inline]
-fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    let end = at.checked_add(8)?;
-    let arr = <[u8; 8]>::try_from(bytes.get(at..end)?).ok()?;
-    Some(u64::from_le_bytes(arr))
-}
-
-#[inline]
-fn macho_name16_eq(field: &[u8], expected: &[u8]) -> bool {
-    if field.len() != 16 || expected.len() > 16 {
-        return false;
+// Limit both metadata readers to the declared command area and each command's own bytes.
+fn macho_commands(bytes: &[u8]) -> Option<impl Iterator<Item = (u32, &[u8])>> {
+    if rd_u32(bytes, 0)? != macho::MH_MAGIC_64 {
+        return None;
     }
-    let (Some(head), Some(tail)) = (field.get(..expected.len()), field.get(expected.len()..)) else {
-        return false;
-    };
-    head == expected && tail.iter().all(|&b| b == 0)
+    let count = rd_u32(bytes, 16)?;
+    let size = usize::try_from(rd_u32(bytes, 20)?).ok()?;
+    let commands = bytes.get(32..)?.get(..size)?;
+    Some((0..count).scan(commands, |rest, _| {
+        let kind = rd_u32(rest, 0)?;
+        let len = usize::try_from(rd_u32(rest, 4)?).ok()?;
+        if len < 8 || !len.is_multiple_of(8) {
+            return None;
+        }
+        let (command, tail) = (*rest).split_at_checked(len)?;
+        *rest = tail;
+        Some((kind, command))
+    }))
+}
+
+fn producer_at(bytes: &[u8], offset: usize, len: usize) -> Option<&str> {
+    let raw = bytes.get(offset..)?.get(..len)?;
+    core::str::from_utf8(raw.split(|&b| b == 0).next()?).ok()
 }
 
 /// Reads back the compiler provenance stamp embedded by `blaze-export` from any Mach-O
 /// (`__TEXT,__blaze_ver`, executable or dylib) or ELF (`.comment`, executable or shared object)
 /// image. Returns `None` if `bytes` is not a recognized image or carries no valid UTF-8 stamp.
 pub fn read_producer(bytes: &[u8]) -> Option<&str> {
-    if le_u32(bytes, 0) == Some(macho::MH_MAGIC_64) {
-        let ncmds = usize::try_from(le_u32(bytes, 16)?).ok()?;
-        let sizeofcmds = usize::try_from(le_u32(bytes, 20)?).ok()?;
-        let cmds_end = 32usize.checked_add(sizeofcmds)?;
-        if cmds_end > bytes.len() {
-            return None;
-        }
-        let mut at = 32usize;
-        for _ in 0..ncmds {
-            let cmd = le_u32(bytes, at)?;
-            let cmdsize = usize::try_from(le_u32(bytes, at.checked_add(4)?)?).ok()?;
-            let next = at.checked_add(cmdsize)?;
-            if cmdsize < 8 || !cmdsize.is_multiple_of(8) || next > cmds_end {
+    if let Some(commands) = macho_commands(bytes) {
+        for (kind, command) in commands {
+            if kind != macho::LC_SEGMENT_64 || command.len() < 72 || !eq_name16(command.get(8..24)?, b"__TEXT") {
+                continue;
+            }
+            let count = usize::try_from(rd_u32(command, 64)?).ok()?;
+            let sections = command.get(72..)?;
+            if sections.len() != count.checked_mul(80)? {
                 return None;
             }
-            if cmd == macho::LC_SEGMENT_64 && cmdsize >= 72 {
-                let seg_name = bytes.get(at.checked_add(8)?..at.checked_add(24)?)?;
-                if macho_name16_eq(seg_name, b"__TEXT") {
-                    let nsects = usize::try_from(le_u32(bytes, at.checked_add(64)?)?).ok()?;
-                    let expected_size = 72usize.checked_add(nsects.checked_mul(80)?)?;
-                    if cmdsize != expected_size {
-                        return None;
-                    }
-                    for k in 0..nsects {
-                        let s = at.checked_add(72)?.checked_add(k.checked_mul(80)?)?;
-                        let sect_name = bytes.get(s..s.checked_add(16)?)?;
-                        if macho_name16_eq(sect_name, macho::BLAZE_VER_SECTION.as_bytes()) {
-                            let size = usize::try_from(le_u64(bytes, s.checked_add(40)?)?).ok()?;
-                            let offset = usize::try_from(le_u32(bytes, s.checked_add(48)?)?).ok()?;
-                            let end = offset.checked_add(size)?;
-                            let raw = bytes.get(offset..end)?;
-                            let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                            return core::str::from_utf8(raw.get(..nul)?).ok();
-                        }
-                    }
+            for section in sections.chunks_exact(80) {
+                if eq_name16(section.get(..16)?, macho::BLAZE_VER_SECTION.as_bytes()) {
+                    let size = usize::try_from(rd_u64(section, 40)?).ok()?;
+                    let offset = usize::try_from(rd_u32(section, 48)?).ok()?;
+                    return producer_at(bytes, offset, size);
                 }
             }
-            at = next;
         }
         return None;
     }
 
     if bytes.get(..6) == Some(&[0x7F, b'E', b'L', b'F', 2, 1][..]) {
-        let shoff = usize::try_from(le_u64(bytes, 40)?).ok()?;
-        let shentsize = usize::from(le_u16(bytes, 58)?);
-        let shnum = usize::from(le_u16(bytes, 60)?);
-        let shstrndx = usize::from(le_u16(bytes, 62)?);
+        let shoff = usize::try_from(rd_u64(bytes, 40)?).ok()?;
+        let shentsize = usize::from(rd_u16(bytes, 58)?);
+        let shnum = usize::from(rd_u16(bytes, 60)?);
+        let shstrndx = usize::from(rd_u16(bytes, 62)?);
         if shoff == 0 || shentsize < 64 || shnum == 0 || shstrndx >= shnum {
             return None;
         }
         let shstr_hdr = shoff.checked_add(shstrndx.checked_mul(shentsize)?)?;
-        let shstr_off = usize::try_from(le_u64(bytes, shstr_hdr.checked_add(24)?)?).ok()?;
-        let shstr_size = usize::try_from(le_u64(bytes, shstr_hdr.checked_add(32)?)?).ok()?;
+        let shstr_off = usize::try_from(rd_u64(bytes, shstr_hdr.checked_add(24)?)?).ok()?;
+        let shstr_size = usize::try_from(rd_u64(bytes, shstr_hdr.checked_add(32)?)?).ok()?;
         let shstrtab = bytes.get(shstr_off..shstr_off.checked_add(shstr_size)?)?;
         for k in 0..shnum {
             let hdr = shoff.checked_add(k.checked_mul(shentsize)?)?;
-            let name_off = usize::try_from(le_u32(bytes, hdr)?).ok()?;
+            let name_off = usize::try_from(rd_u32(bytes, hdr)?).ok()?;
             let tail = shstrtab.get(name_off..)?;
             let name_len = tail.iter().position(|&b| b == 0)?;
             if tail.get(..name_len) == Some(b".comment".as_slice()) {
-                let off = usize::try_from(le_u64(bytes, hdr.checked_add(24)?)?).ok()?;
-                let size = usize::try_from(le_u64(bytes, hdr.checked_add(32)?)?).ok()?;
-                let raw = bytes.get(off..off.checked_add(size)?)?;
-                let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                return core::str::from_utf8(raw.get(..nul)?).ok();
+                let off = usize::try_from(rd_u64(bytes, hdr.checked_add(24)?)?).ok()?;
+                let size = usize::try_from(rd_u64(bytes, hdr.checked_add(32)?)?).ok()?;
+                return producer_at(bytes, off, size);
             }
         }
     }
@@ -1507,29 +1519,10 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
 /// Reads the 16-byte `LC_UUID` from a 64-bit Mach-O binary (`MH_MAGIC_64`), returning `None` if
 /// `bytes` is malformed or lacks a valid `LC_UUID` load command.
 pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
-    if le_u32(bytes, 0) != Some(macho::MH_MAGIC_64) {
-        return None;
-    }
-    let ncmds = usize::try_from(le_u32(bytes, 16)?).ok()?;
-    let sizeofcmds = usize::try_from(le_u32(bytes, 20)?).ok()?;
-    let cmds_end = 32usize.checked_add(sizeofcmds)?;
-    if cmds_end > bytes.len() {
-        return None;
-    }
-    let mut at = 32usize;
-    for _ in 0..ncmds {
-        let cmd = le_u32(bytes, at)?;
-        let cmdsize = usize::try_from(le_u32(bytes, at.checked_add(4)?)?).ok()?;
-        let next = at.checked_add(cmdsize)?;
-        if cmdsize < 8 || !cmdsize.is_multiple_of(8) || next > cmds_end {
-            return None;
+    for (kind, command) in macho_commands(bytes)? {
+        if kind == macho::LC_UUID && command.len() == 24 {
+            return command.get(8..)?.try_into().ok();
         }
-        if cmd == macho::LC_UUID && cmdsize == 24 {
-            let start = at.checked_add(8)?;
-            let end = start.checked_add(16)?;
-            return <[u8; 16]>::try_from(bytes.get(start..end)?).ok();
-        }
-        at = next;
     }
     None
 }
@@ -1893,7 +1886,7 @@ pub enum DeltaRefusal {
     UnresolvedPosition { symbol: Symbol },
     /// A changed function carries relro bytes/words or a `SiteKind::Relro` relocation.
     RelroNotSupported { symbol: Symbol },
-    /// A changed function's unwind metadata changed, or a landing-pad function grew past its
+    /// A changed function's unwind metadata changed, or a function grew past its
     /// baseline FDE `pc_range`.
     UnwindChanged { symbol: Symbol },
     /// A changed function references a C import absent from the baseline GOT or upgrades a weak
@@ -2063,6 +2056,9 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
             PatchSkipReason::MissingExistingImage,
         )));
     }
+    if prev_slots.image_len() != 0 && prev_slots.image_len() != usize_to_u64(prev_binary.len()) {
+        return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::ImageMismatch));
+    }
     let expected_uuid = prev_slots.binary_uuid();
     if expected_uuid != [0u8; 16] && read_macho_uuid(prev_binary) != Some(expected_uuid) {
         return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(
@@ -2106,21 +2102,19 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
         let Some(&prev_slot) = prev_slots.slots().get(slot_idx) else {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }));
         };
-        let actual_abi = crate::layout::compute_record_abi_hash(symbol, record, None);
-        if actual_abi != prev_slot.abi_hash {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::AbiMismatch {
-                symbol,
-                expected: prev_slot.abi_hash,
-                actual: actual_abi,
-            }));
-        }
+        let Some(meta) = prev_slots.slot_meta(slot_idx) else {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::ImageMismatch));
+        };
         if prev_slot.shared_slot {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FoldedSlotShared { symbol }));
+        }
+        if meta.has_interior_incoming {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
         }
         if record.position_slots() != 0 {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnresolvedPosition { symbol }));
         }
-        if !record.relro().is_empty() || record.words() != 0 {
+        if !record.relro().is_empty() || record.words() != 0 || hash_record_relro(record) != meta.relro_digest {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelroNotSupported { symbol }));
         }
         let Ok(new_len) = u64::try_from(record.code().len()) else {
@@ -2133,18 +2127,29 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
                 have: prev_slot.slot_cap,
             }));
         }
-        if let Some(meta) = prev_slots.slot_meta(slot_idx) {
-            if hash_record_unwind(record) != meta.unwind_digest {
-                return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }));
-            }
-            if meta.has_lsda && new_len > meta.baseline_code_len {
-                return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }));
-            }
-        } else if new_len > prev_slot.code_len && record_has_lsda(record) {
+        if hash_record_unwind(record) != meta.unwind_digest
+            || (meta.has_unwind && new_len > meta.baseline_code_len)
+        {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }));
         }
-        if !new_len.is_multiple_of(4) || !prev_slot.code_len.is_multiple_of(4) {
+        let actual_abi = crate::layout::compute_record_abi_hash(symbol, record, None);
+        if actual_abi != prev_slot.abi_hash {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::AbiMismatch {
+                symbol,
+                expected: prev_slot.abi_hash,
+                actual: actual_abi,
+            }));
+        }
+        if let Err(reason) = crate::inplace_patch::validate_fixed_relocations(prev_slots, symbol, record) {
+            return Ok(DeltaResult::RequiresFullLink(reason));
+        }
+        if !(new_len | prev_slot.code_len | prev_slot.at).is_multiple_of(4) {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
+        }
+        if crate::inplace_patch::image_range(prev_binary, prev_slot.at, prev_slot.code_len)
+            .map(hash_fn_code) != Some(prev_slot.code_digest)
+        {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::ImageMismatch));
         }
         let write_len_u64 = new_len.max(prev_slot.code_len);
         if write_len_u64 > prev_slot.slot_cap {
@@ -2205,7 +2210,6 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
     // Collect every actually-changed slot in deterministic file-offset order for `DeltaPlan`.
     let mut patches = LinearGuard::new(Vec::<PatchedSlot>::with_capacity(prepared.len()), move |v| v.drop_with(alloc));
     let mut patch_bytes = LinearGuard::new(Vec::<u8>::with_capacity(total_staging), move |v| v.drop_with(alloc));
-    let mut slot_updates = LinearGuard::new(Vec::<(usize, u64, [u8; 32], [u8; 32])>::with_capacity(prepared.len()), move |v| v.drop_with(alloc));
 
     for (part_idx, item) in prepared.iter().enumerate() {
         let Some(Some(res)) = reloc_results.get(part_idx) else {
@@ -2242,12 +2246,6 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
             bytes_offset,
             bytes_len,
         ));
-        slot_updates.push((
-            item.slot_idx,
-            item.new_len,
-            code_digest,
-            item.raw_digest,
-        ));
     }
 
     patches.sort_unstable_by_key(|p| p.file_offset);
@@ -2277,8 +2275,19 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
         }
         PatchOutcome::Patched { patched_fns: _, rehashed_pages } => {
             let mut updated_slots = prev_slots.clone_in(alloc);
-            for &(slot_idx, new_len, code_digest, rec_digest) in slot_updates.iter() {
-                updated_slots.update_slot(slot_idx, new_len, code_digest, rec_digest);
+            // A changed record can relocate to identical bytes while its relocation count changes.
+            for (item, result) in prepared.iter().zip(reloc_results.iter()) {
+                let Some(Ok(digest)) = *result else {
+                    return Err(ExportError::IncompleteWorker { what: "delta relocation" });
+                };
+                let count = u32::try_from(item.record.relocs()).map_err(|_| ExportError::TooLarge {
+                    what: "slot relocation count",
+                    len: usize_to_u64(item.record.relocs()),
+                })?;
+                updated_slots.update_slot(item.slot_idx, item.new_len, digest, item.raw_digest, count);
+            }
+            if updated_slots.reloc_first(updated_slots.slots().len()).is_none() {
+                return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::ImageMismatch));
             }
             if let Some(new_uuid) = read_macho_uuid(bytes.as_slice()) {
                 updated_slots.set_binary_uuid(new_uuid);

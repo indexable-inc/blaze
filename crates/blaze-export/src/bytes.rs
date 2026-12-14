@@ -4,6 +4,26 @@
 
 use blaze_own::{Alloc, cap::Vec};
 
+use crate::error::ExportError;
+
+/// Round a bounded writer offset up without allowing wraparound into the header.
+pub fn up(n: u64, to: u64) -> u64 {
+    n.checked_next_multiple_of(to).expect("invalid or overflowing image alignment")
+}
+
+#[cfg(feature = "native")]
+pub fn end_of(p: &blaze_native::image::Placed) -> u64 {
+    p.at.checked_add(p.len).expect("native region end overflow")
+}
+
+pub fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
+    u64::try_from(n).map_err(|_| ExportError::TooLarge { what, len: u64::MAX })
+}
+
+pub fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
+    usize::try_from(n).map_err(|_| ExportError::TooLarge { what, len: n })
+}
+
 pub fn u8(out: &mut Vec<u8>, value: u8) using alloc: Alloc<'_> {
     out.push(value);
 }
@@ -51,7 +71,7 @@ pub fn name16(out: &mut Vec<u8>, name: &str) using alloc: Alloc<'_> {
 
 /// Zeros until `out.len()` is a multiple of `align` (a power of two).
 pub fn pad(out: &mut Vec<u8>, align: usize) using alloc: Alloc<'_> {
-    let len = (out.len() + align - 1) & !(align - 1);
+    let len = out.len().checked_next_multiple_of(align).expect("invalid or overflowing buffer alignment");
     out.resize(len, 0);
 }
 
@@ -83,3 +103,23 @@ pub fn get_be64(bytes: &[u8], at: usize) -> u64 {
     (u64::from(get_be32(bytes, at)) << 32) | u64::from(get_be32(bytes, at + 4))
 }
 
+/// Checked readers for offsets from an untrusted image.
+#[inline]
+pub fn rd_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+}
+
+#[inline]
+pub fn rd_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+}
+
+#[inline]
+pub fn rd_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+}
+
+#[inline]
+pub fn eq_name16(field: &[u8], expected: &[u8]) -> bool {
+    field.len() == 16 && field.strip_prefix(expected).is_some_and(|tail| tail.iter().all(|&b| b == 0))
+}

@@ -52,6 +52,7 @@ use blaze_native::image::{Addr56, FixTo as NativeFix, Image, Region, TlsReloc};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, LinearGuard};
 
+use crate::bytes::up;
 use crate::elf;
 use crate::input::CExport;
 use crate::layout::Laid;
@@ -315,10 +316,6 @@ impl MergedElf<'_> {
     pub(crate) fn file_of(&self, at: u64, file: u64) -> u64 {
         if at >= self.text_at { at - self.text_at + file } else { at }
     }
-}
-
-fn up(n: u64, to: u64) -> u64 {
-    n.div_ceil(to) * to
 }
 
 fn u64_of_usize(n: usize, what: &'static str) -> Result<u64, MergeError> {
@@ -753,6 +750,7 @@ mod tests {
 
     use super::{MergeError, merge};
     use crate::eh_out::{Outside, eh_sections_with};
+    use crate::error::ExportError;
     use crate::input::{CExport, Platform};
     use crate::layout::{Laid, Placed as Home};
     use crate::macho::{Chain, PAGE};
@@ -1010,6 +1008,29 @@ mod tests {
                 "program_import_the_image_defines_is_direct: row 1 (c_entry) rebases to {:#x}; the image's binds start at row 1; control: at row 2",
                 0x4000 + SHIFT
             );
+        }
+    }
+
+    #[test]
+    fn native_eh_pointer_must_fit_the_copied_region() {
+        let alloc = alloc();
+        with alloc = alloc {
+            let mut img = image(false);
+            let program = LinearGuard::new(laid(&[]), |v| v.free());
+            // The copied region is 0x4008..0x4028. Even the following terminator is off limits.
+            for (at, width) in [(0x4007, 4), (0x4024, 8), (0x4028, 4), (0x4018, 2)] {
+                img.eh_pointers[0].at = at;
+                img.eh_pointers[0].width = width;
+                let outside = Outside { image: &img, shift: SHIFT };
+                match eh_sections_with(&program, &[], None, Platform::MacosArm64, Some(&outside)) {
+                    Err(ExportError::Native(MergeError::Shape { at: bad, .. })) => assert_eq!(bad, at),
+                    Err(e) => panic!("unexpected native unwind error {e:?}"),
+                    Ok(sections) => {
+                        sections.free();
+                        panic!("accepted invalid native unwind field at {at:#x} of width {width}");
+                    }
+                }
+            }
         }
     }
 

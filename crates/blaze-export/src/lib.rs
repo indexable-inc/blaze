@@ -57,7 +57,7 @@ pub mod native_so;
 pub mod native_merge;
 pub mod overlay;
 pub mod par;
-mod patch;
+mod inplace_patch;
 pub mod pe;
 mod plant;
 pub mod sign;
@@ -82,14 +82,15 @@ pub use export::{
     export_records_par_with_link_mode, export_records_par_with_sections,
     export_records_par_with_debug_lines, export_records_with_debug_lines,
     export_records_par_with_slots, export_records_with_link_mode, export_records_with_sections,
-    export_records_with_slots, materialize_record_bytes, raw_record_digest, read_macho_uuid,
+    export_records_with_slots, export_records_with_padding, export_records_par_with_padding,
+    materialize_record_bytes, raw_record_digest, read_macho_uuid,
     read_producer, records_delta_inputs_digest, summarize_records_incremental, summarize_records_macho_delta,
 };
 pub use icf::{IcfStats, ParamMergeGroup};
 pub use layout::{
     DeltaPlan, FileStamp, FreeHole, GotSlot, IncrementalLayoutConfig, IncrementalPatchResult,
     PatchBatch, PatchCommitState, PatchOutcome, PatchSkipReason, PatchSpan, PatchedSlot, PlacedSection,
-    SLOT_TABLE_MAGIC, SlotEntry, SlotMeta, SlotTable, SlotTableCodecError, apply_patch_batch_to_slice,
+    SLOT_TABLE_MAGIC, SlotEntry, SlotMeta, SlotPadding, SlotTable, SlotTableCodecError, apply_patch_batch_to_slice,
     compute_record_abi_hash, parse_link_section,
 };
 pub use overlay::{
@@ -102,7 +103,9 @@ pub use par::{
     MemSliceWriter, SequentialExportRunner, SliceOutOfBounds, SliceOutputSink, VecImageSink,
     flush_patch_batch_to_writer,
 };
-pub use patch::{
+pub use inplace_patch::{
+    CodeSignatureLayout, InPlacePatchOps, RelinkRequired, RelocSpan, SlotDirectory, SlotRecord,
+    SlotUpdate, plan_inplace_patch, plan_inplace_patch_par,
     PatchEdit, plan_records_par_activate_got_stubs, plan_records_par_incremental_patch,
     plan_records_par_incremental_patch_checked,
 };
@@ -113,5 +116,7 @@ pub use input::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod inplace_patch_tests;
 #[cfg(test)]
 mod optimized_tests;

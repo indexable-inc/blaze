@@ -31,7 +31,7 @@ use blaze_ids::Hasher;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{String, Vec as CapVec};
 
-use crate::bytes;
+use crate::bytes::{self, eq_name16, rd_u32, rd_u64, u64_of, up, usize_of};
 use crate::commands::{self, Command, Commands, CommandsError, Header, Section, Segment, segment_size};
 use crate::eh_out::EhSections;
 use crate::error::ExportError;
@@ -199,20 +199,7 @@ pub fn command_room(native_libraries: Option<&[String]>) -> u64 {
 }
 
 pub fn command_room_with_sections(native_libraries: Option<&[String]>, extra_const_sections: usize, extra_data_sections: usize) -> u64 {
-    // __PAGEZERO, __TEXT, __DATA_CONST, __DATA and __LINKEDIT; the native image's two.
-    let mut room = commands::HEADER
-        + segment_size(0)
-        + segment_size(u64::try_from(TEXT_SECTIONS).unwrap_or(u64::MAX))
-        + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
-        + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
-        + segment_size(0);
-    #[cfg(feature = "native")]
-    if native_libraries.is_some() {
-        room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
-            + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
-    }
-    tail(&Tail::default(), native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| room += command.size());
-    room
+    command_room_for(None, native_libraries, extra_const_sections, extra_data_sections)
 }
 
 /// The dylib's header and load commands at their largest, in bytes (no `__PAGEZERO`, no
@@ -227,17 +214,29 @@ pub fn command_room_dylib_with_sections(
     extra_const_sections: usize,
     extra_data_sections: usize,
 ) -> u64 {
+    command_room_for(Some(install_name), native_libraries, extra_const_sections, extra_data_sections)
+}
+
+fn command_room_for(
+    install_name: Option<&str>,
+    native_libraries: Option<&[String]>,
+    extra_const_sections: usize,
+    extra_data_sections: usize,
+) -> u64 {
     let mut room = commands::HEADER
         + segment_size(u64::try_from(TEXT_SECTIONS).unwrap_or(u64::MAX))
         + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
         + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
         + segment_size(0);
+    if install_name.is_none() {
+        room += segment_size(0); // __PAGEZERO
+    }
     #[cfg(feature = "native")]
     if native_libraries.is_some() {
         room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
             + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
     }
-    tail_dylib(&Tail::default(), install_name, native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| room += command.size());
+    tail(&Tail::default(), install_name, native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| room += command.size());
     room
 }
 
@@ -261,47 +260,21 @@ struct Tail {
     signature: (u64, u64),
 }
 
-/// The executable's commands after its segments, in order: [`write_native`] builds them with
-/// the file's values and [`command_room`] with zeros, so the room is this list's size.
-fn tail<'n>(t: &Tail, libraries: impl IntoIterator<Item = &'n str>, mut push: impl FnMut(Command<'n>)) {
-    push(Command::LinkeditData { cmd: LC_DYLD_CHAINED_FIXUPS, off: t.fixups.0, size: t.fixups.1 });
-    push(Command::Symtab { symoff: t.symtab_at, nsyms: t.n_local + t.n_undef, stroff: t.strtab.0, strsize: t.strtab.1 });
-    // Local function symbols first (0..n_local), then undefined imports (n_local..n_local + n_undef),
-    // one indirect row per GOT cell pointing at its undefined symbol index (or INDIRECT_SYMBOL_LOCAL).
-    push(Command::Dysymtab {
-        fields: [
-            0, t.n_local,
-            t.n_local, 0,
-            t.n_local, t.n_undef,
-            0, 0,
-            0, 0,
-            0, 0,
-            t.indirect_at, t.n_indirect,
-            0, 0,
-            0, 0,
-        ],
-    });
-    push(Command::Dylinker { name: DYLD });
-    push(Command::Uuid);
-    push(Command::BuildVersion { platform: PLATFORM_MACOS, minos: MIN_MACOS, sdk: MIN_MACOS });
-    push(Command::Main { entry: t.entry, stack: 0 }); // stacksize 0: the default
-    // libSystem first (LIBSYSTEM_ORDINAL), then the native image's libraries (flat lookup binds
-    // among all of them); timestamp 2, as ld64 writes it.
-    push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: LIB_SYSTEM, timestamp: 2, current: LIB_SYSTEM_CURRENT, compat: LIB_SYSTEM_COMPAT });
-    for path in libraries {
-        push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path, timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
+/// The shared suffix after the segments. Measure with a zeroed Tail and write
+/// with the final offsets, keeping the two command lists in lockstep.
+fn tail<'n>(
+    t: &Tail,
+    install_name: Option<&'n str>,
+    libraries: impl IntoIterator<Item = &'n str>,
+    mut push: impl FnMut(Command<'n>),
+) {
+    if let Some(name) = install_name {
+        push(Command::Dylib { cmd: LC_ID_DYLIB, name, timestamp: 1, current: DYLIB_VERSION, compat: DYLIB_VERSION });
     }
-    push(Command::LinkeditData { cmd: LC_FUNCTION_STARTS, off: t.starts.0, size: t.starts.1 });
-    push(Command::LinkeditData { cmd: LC_CODE_SIGNATURE, off: t.signature.0, size: t.signature.1 });
-}
-
-/// The dylib's commands after its segments, in order (`LC_ID_DYLIB`, `LC_DYLD_CHAINED_FIXUPS`,
-/// `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_UUID`, `LC_BUILD_VERSION`,
-/// `LC_LOAD_DYLIB`s, `LC_FUNCTION_STARTS`, `LC_CODE_SIGNATURE`; no `LC_LOAD_DYLINKER` or `LC_MAIN`).
-fn tail_dylib<'n>(t: &Tail, install_name: &'n str, libraries: impl IntoIterator<Item = &'n str>, mut push: impl FnMut(Command<'n>)) {
-    push(Command::Dylib { cmd: LC_ID_DYLIB, name: install_name, timestamp: 1, current: DYLIB_VERSION, compat: DYLIB_VERSION });
     push(Command::LinkeditData { cmd: LC_DYLD_CHAINED_FIXUPS, off: t.fixups.0, size: t.fixups.1 });
-    push(Command::LinkeditData { cmd: LC_DYLD_EXPORTS_TRIE, off: t.trie.0, size: t.trie.1 });
+    if install_name.is_some() {
+        push(Command::LinkeditData { cmd: LC_DYLD_EXPORTS_TRIE, off: t.trie.0, size: t.trie.1 });
+    }
     push(Command::Symtab {
         symoff: t.symtab_at,
         nsyms: t.n_local + t.n_extdef + t.n_undef,
@@ -321,18 +294,22 @@ fn tail_dylib<'n>(t: &Tail, install_name: &'n str, libraries: impl IntoIterator<
             0, 0,
         ],
     });
+    if install_name.is_none() {
+        push(Command::Dylinker { name: DYLD });
+    }
     push(Command::Uuid);
     push(Command::BuildVersion { platform: PLATFORM_MACOS, minos: MIN_MACOS, sdk: MIN_MACOS });
+    if install_name.is_none() {
+        push(Command::Main { entry: t.entry, stack: 0 });
+    }
+    // libSystem first (LIBSYSTEM_ORDINAL), then the native image's libraries (flat lookup binds
+    // among all of them); timestamp 2, as ld64 writes it.
     push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: LIB_SYSTEM, timestamp: 2, current: LIB_SYSTEM_CURRENT, compat: LIB_SYSTEM_COMPAT });
     for path in libraries {
         push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path, timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
     }
     push(Command::LinkeditData { cmd: LC_FUNCTION_STARTS, off: t.starts.0, size: t.starts.1 });
     push(Command::LinkeditData { cmd: LC_CODE_SIGNATURE, off: t.signature.0, size: t.signature.1 });
-}
-
-fn up(n: u64, to: u64) -> u64 {
-    (n + to - 1) & !(to - 1)
 }
 
 /// A segment as the load commands and the chained fixups see it.
@@ -736,8 +713,7 @@ fn any_undef_symbol(
 }
 
 /// Dead-strips provably unused `LC_LOAD_DYLIB` entries from `native.libraries` (analogous to
-/// `ld64 -dead_strip_dylibs`; `/usr/lib/libSystem.B.dylib` is always emitted first by `tail` /
-/// `tail_dylib`):
+/// `ld64 -dead_strip_dylibs`). The shared `tail` always emits libSystem first.
 /// - When the image has zero undefined external symbols at all (`kept.is_empty()` and
 ///   `native.imports.is_empty()`), no extra dylib can satisfy a bind, so all extra dylibs are
 ///   dropped.
@@ -961,14 +937,6 @@ fn segment(seg: &Seg, base: u64) -> Segment<'static> {
 /// `section_64`: `addr` an image offset, `offset` its file offset (0 for zero fill).
 fn section<'s>(name: &'s str, seg: &'s str, base: u64, addr: u64, size: u64, offset: u64, align: u32, flags: u32) -> Section<'s> {
     Section { name, seg, addr: base + addr, size, offset, align, flags, reserved1: 0 }
-}
-
-fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
-    u64::try_from(n).map_err(|_| ExportError::TooLarge { what, len: u64::MAX })
-}
-
-fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
-    usize::try_from(n).map_err(|_| ExportError::TooLarge { what, len: n })
 }
 
 /// Returns `(sanitized_len, has_nul)` in one pass over `name`'s bytes (for Mach-O `strtab`).
@@ -1740,8 +1708,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let strtab_len = u64_of(link.len(), "the Mach-O string table size")? - strtab_at;
     bytes::pad(&mut link, sign::ALIGNMENT);
     let link_pre_sig = u64_of(link.len(), "__LINKEDIT")?;
-    let code_limit = link_off + link_pre_sig;
+    let code_limit = link_off.checked_add(link_pre_sig).ok_or(ExportError::TooLarge {
+        what: "the Mach-O pre-signature size", len: u64::MAX,
+    })?;
+    if code_limit > u64::from(u32::MAX) {
+        return Err(ExportError::TooLarge { what: "LC_CODE_SIGNATURE dataoff", len: code_limit });
+    }
     let sig_len = sign::len(identifier, code_limit);
+    if sig_len > u64::from(u32::MAX) {
+        return Err(ExportError::TooLarge { what: "LC_CODE_SIGNATURE datasize", len: sig_len });
+    }
     let link_len = link_pre_sig + sig_len;
     let link_seg = Seg {
         name: "__LINKEDIT",
@@ -1808,11 +1784,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let native_flags = 0;
     let (header, what_header) = match kind {
         OutputKind::Executable => {
-            tail(&t, libraries, |command| cmds.push(command));
+            tail(&t, None, libraries, |command| cmds.push(command));
             (Header { filetype: MH_EXECUTE, flags: MH_FLAGS | native_flags }, "the executable")
         }
         OutputKind::Dylib { install_name, .. } => {
-            tail_dylib(&t, install_name, libraries, |command| cmds.push(command));
+            tail(&t, Some(install_name), libraries, |command| cmds.push(command));
             (Header { filetype: MH_DYLIB, flags: MH_DYLIB_FLAGS | native_flags }, "the dylib")
         }
     };
@@ -1897,7 +1873,6 @@ fn segs_with_linkedit(segs: &[Seg], end: u64) -> CapVec<Seg> using alloc: Alloc<
 }
 
 const MACHO_AUX_DIGEST_DOMAIN: &str = "blaze-export macho aux digest 1";
-const CS_HASHTYPE_SHA256: u8 = 2;
 
 /// Computes the deterministic BLAKE3 digest of writer-owned non-text Mach-O metadata
 /// (`EhSections`, deduplicated `symbol_names`, and code-signature `identifier`) for
@@ -1943,49 +1918,6 @@ pub fn macho_aux_digest(
 }
 
 #[inline]
-fn read_le_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    let slice = bytes.get(at..end)?;
-    let arr = <[u8; 4]>::try_from(slice).ok()?;
-    Some(u32::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_le_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    let end = at.checked_add(8)?;
-    let slice = bytes.get(at..end)?;
-    let arr = <[u8; 8]>::try_from(slice).ok()?;
-    Some(u64::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_be_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    let slice = bytes.get(at..end)?;
-    let arr = <[u8; 4]>::try_from(slice).ok()?;
-    Some(u32::from_be_bytes(arr))
-}
-
-#[inline]
-fn read_be_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    let end = at.checked_add(8)?;
-    let slice = bytes.get(at..end)?;
-    let arr = <[u8; 8]>::try_from(slice).ok()?;
-    Some(u64::from_be_bytes(arr))
-}
-
-#[inline]
-fn name16_eq(field: &[u8], expected: &[u8]) -> bool {
-    if field.len() != 16 || expected.len() > 16 {
-        return false;
-    }
-    let (Some(head), Some(tail)) = (field.get(..expected.len()), field.get(expected.len()..)) else {
-        return false;
-    };
-    head == expected && tail.iter().all(|&b| b == 0)
-}
-
-#[inline]
 fn mark_dirty_pages(start: usize, len: usize, page_bytes: usize, dirty_pages: &mut CapVec<usize>) using alloc: Alloc<'_> {
     if len == 0 || page_bytes == 0 {
         return;
@@ -2003,7 +1935,7 @@ pub(crate) struct ParsedMachoPatchLayout {
     pub(crate) uuid_off: Option<usize>,
     pub(crate) code_limit: usize,
     pub(crate) page_bytes: usize,
-    n_code_slots: usize,
+    pub(crate) n_code_slots: usize,
     pub(crate) hash_table_off: usize,
 }
 
@@ -2015,12 +1947,12 @@ pub(crate) fn inspect_macho_for_patch(
     if image.is_empty() {
         return Err(PatchSkipReason::MissingExistingImage);
     }
-    let magic = read_le_u32(image, 0).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-    let cputype = read_le_u32(image, 4).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-    let filetype = read_le_u32(image, 12).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-    let ncmds = read_le_u32(image, 16).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-    let sizeofcmds_u32 = read_le_u32(image, 20).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || filetype != MH_EXECUTE {
+    let magic = rd_u32(image, 0).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let cputype = rd_u32(image, 4).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let filetype = rd_u32(image, 12).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let ncmds = rd_u32(image, 16).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let sizeofcmds_u32 = rd_u32(image, 20).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || rd_u32(image, 8) != Some(0) || filetype != MH_EXECUTE {
         return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
     }
     let sizeofcmds = usize::try_from(sizeofcmds_u32)
@@ -2036,11 +1968,12 @@ pub(crate) fn inspect_macho_for_patch(
     let mut text_sect: Option<(u64, u64)> = None;
     let mut uuid_off: Option<usize> = None;
     let mut sig_cmd: Option<(usize, usize)> = None;
+    let mut linkedit_start = None;
 
     let mut at = 32usize;
     for _ in 0..ncmds {
-        let cmd = read_le_u32(image, at).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-        let cmdsize_u32 = read_le_u32(image, at.saturating_add(4))
+        let cmd = rd_u32(image, at).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+        let cmdsize_u32 = rd_u32(image, at.saturating_add(4))
             .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
         let cmdsize = usize::try_from(cmdsize_u32)
             .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
@@ -2051,68 +1984,56 @@ pub(crate) fn inspect_macho_for_patch(
             return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
         }
 
+        let command = &image[at..next];
         match cmd {
             LC_SEGMENT_64 => {
-                if cmdsize < 72 {
+                let sections = command.get(72..).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                let (sections, remainder) = sections.as_chunks::<80>();
+                if !remainder.is_empty() || rd_u32(command, 64) != u32::try_from(sections.len()).ok() {
                     return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
                 }
-                let seg_name = image
-                    .get(at.saturating_add(8)..at.saturating_add(24))
-                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                let fileoff = read_le_u64(image, at.saturating_add(40))
-                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                let filesize = read_le_u64(image, at.saturating_add(48))
-                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                let nsects_u32 = read_le_u32(image, at.saturating_add(64))
-                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                let nsects = usize::try_from(nsects_u32)
-                    .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                let expect_size = 72usize
-                    .checked_add(nsects.checked_mul(80).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?)
-                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                if cmdsize != expect_size {
-                    return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
-                }
-                if name16_eq(seg_name, b"__TEXT") {
-                    if fileoff != 0 || usize::try_from(filesize).is_err() {
+                let name = &command[8..24];
+                let fileoff = bytes::get64(command, 40);
+                let filesize = bytes::get64(command, 48);
+                if eq_name16(name, b"__LINKEDIT") {
+                    if linkedit_start.replace(fileoff).is_some()
+                        || fileoff.checked_add(filesize) != Some(usize_to_u64(image.len()))
+                    {
+                        return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+                    }
+                } else if eq_name16(name, b"__TEXT") {
+                    if fileoff != 0 || text_seg_filesize.replace(filesize).is_some()
+                        || rd_u64(command, 24) != Some(BASE)
+                        || rd_u64(command, 32) != Some(filesize)
+                        || rd_u32(command, 60) != Some(VM_PROT_READ | VM_PROT_EXECUTE)
+                    {
                         return Err(PatchSkipReason::TextOffsetMismatch);
                     }
-                    text_seg_filesize = Some(filesize);
-                    for k in 0..nsects {
-                        let s = at.saturating_add(72).saturating_add(k.saturating_mul(80));
-                        let sect_name = image
-                            .get(s..s.saturating_add(16))
-                            .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                        if name16_eq(sect_name, b"__text") {
-                            let sect_size = read_le_u64(image, s.saturating_add(40))
-                                .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
-                            let sect_off = u64::from(
-                                read_le_u32(image, s.saturating_add(48))
-                                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?,
-                            );
-                            text_sect = Some((sect_off, sect_size));
+                    for section in sections {
+                        if eq_name16(&section[..16], b"__text") {
+                            let size = bytes::get64(section, 40);
+                            let offset = u64::from(bytes::get32(section, 48));
+                            if text_sect.replace((offset, size)).is_some()
+                                || !eq_name16(&section[16..32], b"__TEXT")
+                                || rd_u64(section, 32) != Some(BASE + offset)
+                            {
+                                return Err(PatchSkipReason::TextOffsetMismatch);
+                            }
                         }
                     }
                 }
             }
             LC_UUID => {
-                if cmdsize != 24 {
+                if cmdsize != 24 || uuid_off.replace(at + 8).is_some() {
                     return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
                 }
-                uuid_off = Some(at.saturating_add(8));
             }
             LC_CODE_SIGNATURE => {
-                if cmdsize != 16 {
+                if cmdsize != 16 || sig_cmd.is_some() {
                     return Err(PatchSkipReason::SignatureMissing);
                 }
-                let dataoff = usize::try_from(
-                    read_le_u32(image, at.saturating_add(8)).ok_or(PatchSkipReason::SignatureMissing)?,
-                )
-                .map_err(|_| PatchSkipReason::SignatureMissing)?;
-                let datasize = usize::try_from(
-                    read_le_u32(image, at.saturating_add(12)).ok_or(PatchSkipReason::SignatureMissing)?,
-                )
-                .map_err(|_| PatchSkipReason::SignatureMissing)?;
+                let dataoff = usize::try_from(bytes::get32(command, 8)).map_err(|_| PatchSkipReason::SignatureMissing)?;
+                let datasize = usize::try_from(bytes::get32(command, 12)).map_err(|_| PatchSkipReason::SignatureMissing)?;
                 sig_cmd = Some((dataoff, datasize));
             }
             _ => {}
@@ -2120,6 +2041,9 @@ pub(crate) fn inspect_macho_for_patch(
         at = next;
     }
 
+    if at != cmds_end {
+        return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+    }
     let text_seg_len = text_seg_filesize.ok_or(PatchSkipReason::TextOffsetMismatch)?;
     let (sect_off_u64, sect_size_u64) = text_sect.ok_or(PatchSkipReason::TextOffsetMismatch)?;
     if sect_off_u64 != text_at || sect_size_u64 != text_len {
@@ -2130,103 +2054,20 @@ pub(crate) fn inspect_macho_for_patch(
     let text_sect_end = text_sect_off
         .checked_add(text_sect_size)
         .ok_or(PatchSkipReason::TextOffsetMismatch)?;
-    if text_sect_end > image.len() {
+    if text_sect_off < cmds_end || usize_to_u64(text_sect_end) > text_seg_len {
         return Err(PatchSkipReason::TextOffsetMismatch);
     }
 
     // Validate `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory` SHA-256 slot table).
     let (sig_off, sig_size) = sig_cmd.ok_or(PatchSkipReason::SignatureMissing)?;
     let sig_end = sig_off.checked_add(sig_size).ok_or(PatchSkipReason::SignatureMissing)?;
-    if !sig_off.is_multiple_of(sign::ALIGNMENT) || sig_end != image.len() || text_sect_end > sig_off || cmds_end > sig_off {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-    let sig_blob = image.get(sig_off..sig_end).ok_or(PatchSkipReason::SignatureMissing)?;
-    if sig_blob.len() < sign::BLOB_HEADER {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-    let sb_magic = read_be_u32(sig_blob, 0).ok_or(PatchSkipReason::SignatureMissing)?;
-    let sb_len = usize::try_from(read_be_u32(sig_blob, 4).ok_or(PatchSkipReason::SignatureMissing)?)
-        .map_err(|_| PatchSkipReason::SignatureMissing)?;
-    let sb_count = read_be_u32(sig_blob, 8).ok_or(PatchSkipReason::SignatureMissing)?;
-    let index_end = usize::try_from(sb_count).ok().and_then(|count| count.checked_mul(8))
-        .and_then(|bytes| 12usize.checked_add(bytes)).ok_or(PatchSkipReason::SignatureMissing)?;
-    if sb_magic != sign::SUPER_BLOB || sb_len > sig_size || sb_count == 0 || index_end > sb_len {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-    let mut cd_rel: Option<usize> = None;
-    let bounded_count = usize::try_from(sb_count).unwrap_or(0).min(16);
-    for i in 0..bounded_count {
-        let idx_off = 12usize.saturating_add(i.saturating_mul(8));
-        let slot_type = read_be_u32(sig_blob, idx_off).ok_or(PatchSkipReason::SignatureMissing)?;
-        let slot_off = read_be_u32(sig_blob, idx_off.saturating_add(4))
-            .ok_or(PatchSkipReason::SignatureMissing)?;
-        if slot_type == 0 {
-            cd_rel = usize::try_from(slot_off).ok();
-            break;
-        }
-    }
-    let cd_rel_off = cd_rel.ok_or(PatchSkipReason::SignatureMissing)?;
-    let cd_abs_off = sig_off.checked_add(cd_rel_off).ok_or(PatchSkipReason::SignatureMissing)?;
-    if cd_rel_off < index_end {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-    let cd_slice = image.get(cd_abs_off..sig_off + sb_len).ok_or(PatchSkipReason::SignatureMissing)?;
-    if cd_slice.len() < sign::DIRECTORY_HEADER {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-
-    let cd_magic = read_be_u32(cd_slice, 0).ok_or(PatchSkipReason::SignatureMissing)?;
-    let cd_length = usize::try_from(read_be_u32(cd_slice, 4).ok_or(PatchSkipReason::SignatureMissing)?)
-        .map_err(|_| PatchSkipReason::SignatureMissing)?;
-    let cd_version = read_be_u32(cd_slice, 8).ok_or(PatchSkipReason::SignatureMissing)?;
-    let hash_offset = usize::try_from(read_be_u32(cd_slice, 16).ok_or(PatchSkipReason::SignatureMissing)?)
-        .map_err(|_| PatchSkipReason::SignatureMissing)?;
-    let n_special_slots = read_be_u32(cd_slice, 24).ok_or(PatchSkipReason::SignatureMissing)?;
-    let n_code_slots = usize::try_from(read_be_u32(cd_slice, 28).ok_or(PatchSkipReason::SignatureMissing)?)
-        .map_err(|_| PatchSkipReason::SignatureMissing)?;
-    let code_limit_32 = u64::from(read_be_u32(cd_slice, 32).ok_or(PatchSkipReason::SignatureMissing)?);
-    let hash_size = *cd_slice.get(36).ok_or(PatchSkipReason::SignatureMissing)?;
-    let hash_type = *cd_slice.get(37).ok_or(PatchSkipReason::SignatureMissing)?;
-    let page_shift = *cd_slice.get(39).ok_or(PatchSkipReason::SignatureMissing)?;
-    let code_limit_64 = read_be_u64(cd_slice, 56).ok_or(PatchSkipReason::SignatureMissing)?;
-    let exec_seg_limit = read_be_u64(cd_slice, 72).ok_or(PatchSkipReason::SignatureMissing)?;
-
-    if cd_magic != sign::CODE_DIRECTORY
-        || cd_length < sign::DIRECTORY_HEADER
-        || cd_length > cd_slice.len()
-        || n_special_slots != 0
-        || usize::from(hash_size) != sign::HASH
-        || hash_type != CS_HASHTYPE_SHA256
-        || page_shift == 0
-        || page_shift > 20
+    if !sig_off.is_multiple_of(sign::ALIGNMENT) || sig_end != image.len()
+        || linkedit_start.is_none_or(|start| start < text_seg_len || start > usize_to_u64(sig_off))
     {
         return Err(PatchSkipReason::SignatureMissing);
     }
-    let page_bytes = 1usize
-        .checked_shl(u32::from(page_shift))
-        .ok_or(PatchSkipReason::SignatureMissing)?;
-    let effective_limit = if code_limit_64 != 0 { code_limit_64 } else { code_limit_32 };
-    let sig_off_u64 = u64::try_from(sig_off).map_err(|_| PatchSkipReason::SignatureMissing)?;
-    if effective_limit != sig_off_u64 {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-    if cd_version >= sign::VERSION && exec_seg_limit != text_seg_len {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-    if n_code_slots != sig_off.div_ceil(page_bytes) {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-    let hash_table_len = n_code_slots
-        .checked_mul(sign::HASH)
-        .ok_or(PatchSkipReason::SignatureMissing)?;
-    let hash_table_end = hash_offset
-        .checked_add(hash_table_len)
-        .ok_or(PatchSkipReason::SignatureMissing)?;
-    if hash_offset < sign::DIRECTORY_HEADER || hash_table_end > cd_length {
-        return Err(PatchSkipReason::SignatureMissing);
-    }
-    let hash_table_off = cd_abs_off
-        .checked_add(hash_offset)
+    let sig_blob = image.get(sig_off..sig_end).ok_or(PatchSkipReason::SignatureMissing)?;
+    let hashes = sign::executable_hash_offset(sig_blob, sig_off, text_seg_len)
         .ok_or(PatchSkipReason::SignatureMissing)?;
 
     Ok(ParsedMachoPatchLayout {
@@ -2234,9 +2075,9 @@ pub(crate) fn inspect_macho_for_patch(
         text_sect_size,
         uuid_off,
         code_limit: sig_off,
-        page_bytes,
-        n_code_slots,
-        hash_table_off,
+        page_bytes: sign::PAGE,
+        n_code_slots: sig_off.div_ceil(sign::PAGE),
+        hash_table_off: sig_off + hashes,
     })
 }
 

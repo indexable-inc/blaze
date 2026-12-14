@@ -26,7 +26,7 @@ const HASH_SHA256: u8 = 2;
 pub const HASH: usize = 32;
 /// File alignment of the signature blob and its offset in `LC_CODE_SIGNATURE`.
 pub(crate) const ALIGNMENT: usize = 16;
-const PAGE_SHIFT: u8 = 12;
+pub(crate) const PAGE_SHIFT: u8 = 12;
 /// The page the directory hashes: 4 KiB whatever the file's segments' pages.
 pub const PAGE: usize = 1 << PAGE_SHIFT;
 /// The super blob's header (magic, length, count) and its one `CS_BlobIndex`.
@@ -52,8 +52,9 @@ pub(crate) fn refresh_page(image: &mut [u8], code_limit: usize, hash_table: usiz
 
 /// How long the signature of a file of `code_limit` bytes before it is, 16-aligned.
 pub fn len(identifier: &str, code_limit: u64) -> u64 {
-    let pages = (code_limit as usize).div_ceil(PAGE);
-    (BLOB_HEADER + DIRECTORY_HEADER + identifier.len() + 1 + pages * HASH).next_multiple_of(ALIGNMENT) as u64
+    let pages = code_limit.div_ceil(usize_to_u64(PAGE));
+    let header = usize_to_u64(BLOB_HEADER + DIRECTORY_HEADER + 1);
+    (header + usize_to_u64(identifier.len()) + pages * usize_to_u64(HASH)).next_multiple_of(usize_to_u64(ALIGNMENT))
 }
 
 /// Appends the signature of `file` (every byte of it: `file.len()` is the code limit) to it.
@@ -130,9 +131,9 @@ fn hash_page_with_overlay(
     Some(hash.finish())
 }
 
-fn signature_header(limit: usize, identifier: &str, text_len: u64, main: bool) -> [u8; BLOB_HEADER + DIRECTORY_HEADER] {
+fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main: bool) -> [u8; BLOB_HEADER + DIRECTORY_HEADER] {
     let pages = limit.div_ceil(PAGE);
-    let hashes_at = DIRECTORY_HEADER + identifier.len() + 1;
+    let hashes_at = DIRECTORY_HEADER + identifier_len + 1;
     let directory_len = hashes_at + pages * HASH;
     let mut header = [0; BLOB_HEADER + DIRECTORY_HEADER];
     let fields = [
@@ -167,11 +168,30 @@ fn signature_header(limit: usize, identifier: &str, text_len: u64, main: bool) -
     header
 }
 
+/// Accept only the single ad-hoc CodeDirectory we emit. Reconstruct its fixed fields
+/// from the executable layout and bounded identifier size, so even an in-bounds
+/// redirect of the hash array cannot overwrite the identifier or another directory.
+pub(crate) fn executable_hash_offset(blob: &[u8], limit: usize, text_len: u64) -> Option<usize> {
+    let header = blob.get(..BLOB_HEADER + DIRECTORY_HEADER)?;
+    let offset = usize::try_from(crate::bytes::get_be32(header, BLOB_HEADER + 16)).ok()?;
+    let hashes = BLOB_HEADER.checked_add(offset)?;
+    let identifier = blob.get(header.len()..hashes)?.strip_suffix(&[0])?;
+    let end = hashes.checked_add(limit.div_ceil(PAGE).checked_mul(HASH)?)?;
+    if identifier.contains(&0) || core::str::from_utf8(identifier).is_err()
+        || end.checked_next_multiple_of(ALIGNMENT)? != blob.len()
+        || blob[end..].iter().any(|&byte| byte != 0)
+        || header != signature_header(limit, identifier.len(), text_len, true).as_slice()
+    {
+        return None;
+    }
+    Some(hashes)
+}
+
 pub(crate) fn write_signature_via_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
     writer: &W, limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R,
 ) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
     const PAGES_PER_JOB: usize = 16;
-    let header = signature_header(limit, identifier, text_len, main);
+    let header = signature_header(limit, identifier.len(), text_len, main);
     writer.write_slice_at(usize_to_u64(limit), &header).map_err(EmitError::Storage)?;
     writer.write_slice_at(usize_to_u64(limit + header.len()), identifier.as_bytes()).map_err(EmitError::Storage)?;
     let hash_table = limit + header.len() + identifier.len() + 1;
@@ -197,7 +217,7 @@ fn write_signature<R: ExportRunner>(file: &mut [u8], limit: usize, identifier: &
     let pages = limit.div_ceil(PAGE);
     let (payload, signature) = file.split_at_mut(limit);
     let (header, tail) = signature.split_at_mut(BLOB_HEADER + DIRECTORY_HEADER);
-    header.copy_from_slice(&signature_header(limit, identifier, text_len, main));
+    header.copy_from_slice(&signature_header(limit, identifier.len(), text_len, main));
     tail[..identifier.len()].copy_from_slice(identifier.as_bytes());
     if pages == 0 {
         return;
@@ -209,7 +229,7 @@ fn write_signature<R: ExportRunner>(file: &mut [u8], limit: usize, identifier: &
             let page = first_page + k;
             let from = page * PAGE;
             let to = (from + PAGE).min(limit);
-            *slot = blaze_sha256::digest(&payload[from..to]);
+            *slot = page_digest(&payload[from..to]);
         }
     });
 }
