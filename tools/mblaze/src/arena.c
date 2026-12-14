@@ -21,38 +21,6 @@ MbStr mb_str_empty(void) {
     return s;
 }
 
-MbStr mb_str_from_cstr(const char *s) {
-    MbStr out;
-    if (s == NULL) {
-        out.ptr = "";
-        out.len = 0u;
-        return out;
-    }
-    out.ptr = s;
-    out.len = strlen(s);
-    return out;
-}
-
-bool mb_str_eq(MbStr a, MbStr b) {
-    if (a.len != b.len) {
-        return false;
-    }
-    if (a.len == 0u) {
-        return true;
-    }
-    if (a.ptr == NULL || b.ptr == NULL) {
-        return false;
-    }
-    if (a.ptr == b.ptr) {
-        return true;
-    }
-    return memcmp(a.ptr, b.ptr, a.len) == 0;
-}
-
-bool mb_str_eq_cstr(MbStr a, const char *b) {
-    return mb_str_eq(a, mb_str_from_cstr(b));
-}
-
 void mb_arena_init(MbArena *arena, size_t default_cap) {
     if (arena == NULL) {
         mb_arena_fatal("null arena in mb_arena_init");

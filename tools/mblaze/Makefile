@@ -15,6 +15,7 @@ SRCS := \
 	src/const_eval.c \
 	src/trait_solver.c \
 	src/workspace.c \
+	src/process_pool.c \
 	src/parser.c \
 	src/resolve.c \
 	src/emit_c99.c \
@@ -24,23 +25,54 @@ OUT ?= /tmp/mblaze
 TEST_TEMP_FLAG := '-DMB_TEST_TEMP_DIR="$(abspath $(dir $(OUT)))"'
 PARALLEL_OBJ_DIR := $(OUT).obj
 PARALLEL_OBJS := $(patsubst src/%.c,$(PARALLEL_OBJ_DIR)/%.o,$(SRCS))
+PARALLEL_FLAGS := $(PARALLEL_OBJ_DIR)/flags.stamp
 WORKSPACE_CRATES ?= blaze-memchr blaze-ids blaze-id blaze-code
 
-.PHONY: all mblaze mblaze-parallel force-parallel-object error-census test test-diag test-engines test-workspace-c99 verify-chain clean
+.PHONY: all mblaze mblaze-parallel error-census test test-diag test-engines test-workspace-c99 verify-chain clean
 
 all: mblaze
 
-mblaze: $(SRCS)
-	$(CC) $(CFLAGS) $(SANFLAGS) $(SRCS) -o $(OUT)
+mblaze-parallel: $(OUT)
 
-mblaze-parallel: $(PARALLEL_OBJS)
-	$(CC) $(CFLAGS) $(SANFLAGS) $(PARALLEL_OBJS) -o $(OUT)
+# All three entry points write the same binary. Choose one writer per make.
+ifneq ($(filter mblaze-parallel,$(MAKECMDGOALS)),)
+mblaze: $(OUT)
+# Publish the stamp only after linking. A failed or interrupted build must
+# never leave a stamp certifying a mixture of old and new objects.
+.PHONY: check-parallel-link
+$(OUT): $(PARALLEL_OBJS) check-parallel-link
+	$(if $(or $(parallel_rebuilt),$(filter-out check-parallel-link,$?)),\
+	    set -eu; $(CC) $(CFLAGS) $(SANFLAGS) $(PARALLEL_OBJS) -o "$@"; \
+	    tmp=$$(mktemp "$(PARALLEL_FLAGS).XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	    $(parallel_flags) > "$$tmp"; mv "$$tmp" "$(PARALLEL_FLAGS)")
+else
+mblaze: $(SRCS)
+	rm -f "$(PARALLEL_FLAGS)"
+	$(CC) $(CFLAGS) $(SANFLAGS) $(SRCS) -o "$(OUT)"
+
+# Fixture and bootstrap checks use an unsanitized Stage-0 executable.
+$(OUT): $(SRCS) $(wildcard src/*.h) Makefile
+	mkdir -p "$(@D)"
+	rm -f "$(PARALLEL_FLAGS)"
+	$(CC) $(CFLAGS) $(SRCS) -o "$@"
+endif
 
 $(PARALLEL_OBJ_DIR):
 	mkdir -p "$@"
 
-# Recompile each translation unit so CC, CFLAGS and SANFLAGS can change between runs.
-$(PARALLEL_OBJS): $(PARALLEL_OBJ_DIR)/%.o: src/%.c force-parallel-object | $(PARALLEL_OBJ_DIR)
+# macOS Make 3.81 can see equal timestamps after a fast rebuild. Force all
+# objects on a flag mismatch, independent of the stamp's modification time.
+parallel_quote = '$(subst ','"'"',$(1))'
+parallel_flags = printf '%s\000' $(call parallel_quote,$(CC)) $(call parallel_quote,$(CFLAGS)) $(call parallel_quote,$(SANFLAGS))
+ifneq ($(filter mblaze-parallel $(PARALLEL_OBJS),$(MAKECMDGOALS)),)
+ifneq ($(shell $(parallel_flags) | cmp -s - "$(PARALLEL_FLAGS)" || echo changed),)
+.PHONY: force-parallel-object
+PARALLEL_FORCE := force-parallel-object
+endif
+endif
+$(PARALLEL_OBJS): $(PARALLEL_OBJ_DIR)/%.o: src/%.c $(wildcard src/*.h) Makefile $(PARALLEL_FORCE) | $(PARALLEL_OBJ_DIR)
+	$(eval parallel_rebuilt := yes)
+	@rm -f "$(PARALLEL_FLAGS)"
 	$(CC) $(CFLAGS) $(SANFLAGS) -c "$<" -o "$@"
 
 error-census: src/diag.c src/diag.h src/error_census.c
@@ -73,18 +105,19 @@ test-engines:
 	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
 	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt"
 
-test: test-engines test-diag test-abi-contract test-ladder
+.PHONY: test-process-pool
+test-process-pool: tests/test_process_pool.c src/process_pool.c src/process_pool.h
+	$(CC) $(CFLAGS) $(SANFLAGS) tests/test_process_pool.c src/process_pool.c -o "$(OUT)_test_pool"
+	"$(abspath $(OUT))_test_pool"
+	rm -f "$(OUT)_test_pool"
+
+test: test-engines test-diag test-abi-contract test-ladder test-process-pool
 
 .PHONY: test-ladder
 test-ladder: mblaze
 	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) tests/verify_stage0.c -o $(abspath $(OUT))_verify_stage0
 	cd ../.. && $(abspath $(OUT))_verify_stage0 --ladder "$(abspath $(OUT))" tools/mblaze $(CC) "$(SANFLAGS)"
 	rm -f $(abspath $(OUT))_verify_stage0
-
-# Use the same incremental Stage-0 executable for fixture and bootstrap checks.
-$(OUT): $(SRCS) $(wildcard src/*.h) Makefile
-	mkdir -p "$(@D)"
-	$(CC) $(CFLAGS) $(SRCS) -o "$@"
 
 # Match raw CASE against in-tree filenames before Make can build the compiler.
 ifneq ($(filter test-stage0-case,$(MAKECMDGOALS)),)
@@ -119,7 +152,7 @@ verify-chain:
 
 clean:
 	rm -f $(OUT) "$(OUT)_test_diag" $(abspath $(OUT))_verify_stage0 /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
-	rm -f $(PARALLEL_OBJS)
+	rm -f $(PARALLEL_OBJS) "$(PARALLEL_FLAGS)"
 	if test -d "$(PARALLEL_OBJ_DIR)"; then rmdir "$(PARALLEL_OBJ_DIR)"; fi
 
 BOOTSTRAP_OUT ?= $(OUT)-bootstrap
@@ -133,8 +166,15 @@ STAGE1_CFLAGS := $(CFLAGS) $(SANFLAGS)
 mblaze-stage0: $(SRCS)
 	$(CC) $(CFLAGS) $(SRCS) -o "$(STAGE0_OUT)"
 
-bootstrap:
+bootstrap: bootstrap.c bootstrap_cache.inc bootstrap_sources.inc src/hop_chain.h src/hop_chain.c src/process_pool.h src/process_pool.c
 	$(CC) $(STAGE1_CFLAGS) bootstrap.c -o "$(BOOTSTRAP_OUT)"
+
+.PHONY: test-cache test-stage1-cache
+test-cache: $(OUT) bootstrap
+	cd ../.. && sh tools/mblaze/tests/test_parallel.sh "$(abspath $(OUT))" "$(abspath $(BOOTSTRAP_OUT))"
+
+test-stage1-cache:
+	+@sh tests/test_stage1_cache.sh '$(MAKE)' '$(CC)'
 
 stage1-live: mblaze-stage0 bootstrap
 	cd ../.. && "$(abspath $(BOOTSTRAP_OUT))" --stage1-live --sanitize --cc "$(CC)" --mblaze-bin "$(abspath $(STAGE0_OUT))" --out-dir "$(abspath $(STAGE1_OUT))"
@@ -201,6 +241,7 @@ stage1-debug-link:
 		runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -o "$(abspath $(OUT))_stage1_debug"
 
 STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
+STAGE1_CACHE_DIR ?= $(if $(strip $(HOME)),$(HOME)/.cache/mblaze/stage1)
 STAGE1_BIN ?= $(STAGE1_SMOKE_DIR)/stage1-blaze-bootstrap
 STAGE1_OPT ?= 0
 ifeq ($(STAGE1_OPT),0)
@@ -271,17 +312,25 @@ stage1-check-changes: probe_args = $(ITEM_ARGS) --check-changes "$$_CHANGE_MANIF
 endif
 endif
 
-# The executable translation unit embeds only the Stage-1 dependency graph.
 ifeq ($(PINNED_STAGE1),)
-ifneq ($(filter stage1-blaze-bootstrap stage1-front-smoke $(PROBES),$(MAKECMDGOALS)),)
 STAGE1_OBJ_DIR := $(abspath $(OUT)).stage1
 STAGE1_OBJS := $(addprefix $(STAGE1_OBJ_DIR)/,$(addsuffix $(STAGE1_SUFFIX).o,main mblaze_std_shim mblaze_sys_bridge))
-.DELETE_ON_ERROR:
-.PHONY: stage1-blaze-bootstrap
-stage1-blaze-bootstrap: $(STAGE1_EXE)
 
 $(STAGE1_OBJ_DIR):
 	mkdir -p "$@"
+
+# Check the key even when timestamps look fresh. CC can change in place,
+# and another OUT may have installed a different executable at STAGE1_BIN.
+.PHONY: check-stage1-key
+STAGE1_CACHE_ARGS = "$@" "$(STAGE1_OPT)" "$(STAGE1_CACHE_DIR)" '$(CC)'
+$(STAGE1_OBJ_DIR)/%$(STAGE1_SUFFIX).o: runtime/%.c $(wildcard runtime/*.h) check-stage1-key | $(STAGE1_OBJ_DIR)
+	@sh stage1-cache.sh obj $(STAGE1_CACHE_ARGS) "$<"
+
+# Direct runtime object builds need neither Stage-0 nor the workspace graph.
+ifneq ($(filter stage1-blaze-bootstrap stage1-front-smoke $(PROBES),$(MAKECMDGOALS)),)
+.DELETE_ON_ERROR:
+.PHONY: stage1-blaze-bootstrap
+stage1-blaze-bootstrap: $(STAGE1_EXE)
 
 # Make remakes this include after building Stage-0, then rereads the graph.
 STAGE1_GRAPH := $(STAGE1_OBJ_DIR)/graph.mk
@@ -290,13 +339,18 @@ STAGE1_MANIFESTS := $(addsuffix /Cargo.toml,$(STAGE1_CRATES))
 # A removed dependency can disappear before the graph is refreshed.
 $(STAGE1_MANIFESTS):
 $(STAGE1_GRAPH): $(OUT) ../../Cargo.toml ../../Cargo.lock $(STAGE1_MANIFESTS) | $(STAGE1_OBJ_DIR)
-	cd ../.. && "$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph > "$@.raw"
+	@set -eu; cd ../..; \
+	raw=$$(mktemp "$@.raw.XXXXXX"); tmp=; \
+	trap 'rm -f "$$raw" "$$tmp"' EXIT; \
+	tmp=$$(mktemp "$@.XXXXXX"); \
+	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph > "$$raw"; \
 	awk 'BEGIN { printf "STAGE1_CRATES :=" } \
 		{ if (NF != 3 || !sub(/^\(/, "", $$3) || !sub(/\/src\/lib\.rs\)$$/, "", $$3)) \
 		    { print "Invalid Stage-1 graph row: " $$0 > "/dev/stderr"; exit 1 } \
 		  printf " %s", $$3 } \
-		END { print ""; if (NR != 50) { print "Expected 50 Stage-1 crates, got " NR > "/dev/stderr"; exit 1 } }' "$@.raw" > "$@.tmp"
-	mv "$@.tmp" "$@"
+		END { print ""; if (NR != 50) { print "Expected 50 Stage-1 crates, got " NR > "/dev/stderr"; exit 1 } }' "$$raw" > "$$tmp"; \
+	mv "$$raw" "$@.raw"; \
+	mv "$$tmp" "$@"
 
 # Include directories so removing or renaming a module invalidates the C.
 STAGE1_ROOTS := $(wildcard $(addsuffix /src,$(STAGE1_CRATES)))
@@ -307,17 +361,17 @@ $(error Could not list Stage-1 source files with fd)
 endif
 endif
 $(STAGE1_OBJ_DIR)/main.c: $(STAGE1_GRAPH) runtime/blaze_sys_c99.rs $(addsuffix /src,$(STAGE1_CRATES)) $(STAGE1_INPUTS) | $(STAGE1_OBJ_DIR)
-	cd ../.. && "$(abspath $(OUT))" --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs -o "$@"
+	@set -eu; cd ../..; \
+	tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	"$(abspath $(OUT))" --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs -o "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
 
-$(STAGE1_OBJ_DIR)/main$(STAGE1_SUFFIX).o: $(STAGE1_OBJ_DIR)/main.c $(wildcard runtime/*.h)
-	$(CC) -std=c99 -O$(STAGE1_OPT) -I runtime -c "$<" -o "$@"
+$(STAGE1_OBJ_DIR)/main$(STAGE1_SUFFIX).o: $(STAGE1_OBJ_DIR)/main.c $(wildcard runtime/*.h) check-stage1-key
+	@sh stage1-cache.sh obj $(STAGE1_CACHE_ARGS) "$<"
 
-$(STAGE1_OBJ_DIR)/%$(STAGE1_SUFFIX).o: runtime/%.c $(wildcard runtime/*.h) Makefile | $(STAGE1_OBJ_DIR)
-	$(CC) -std=c99 -O$(STAGE1_OPT) -I runtime -c "$<" -o "$@"
-
-$(STAGE1_EXE): $(STAGE1_OBJS)
-	mkdir -p "$(@D)"
-	$(CC) $(STAGE1_OBJS) -o "$@"
+$(STAGE1_EXE): $(STAGE1_OBJS) check-stage1-key
+	@mkdir -p "$(@D)"
+	@sh stage1-cache.sh bin $(STAGE1_CACHE_ARGS) $(STAGE1_OBJS)
 
 stage1-front-smoke: stage1-blaze-bootstrap
 $(PROBES): stage1-blaze-bootstrap
@@ -369,21 +423,22 @@ test-stage1-log:
 	    'echo "blaze-bootstrap: 1/2 reachable instances" >&2' \
 	    'echo "blaze-bootstrap: 2/2 compiled functions encoded" >&2' \
 	    'echo "probe failed"' 'exit 37' > "$$dir/probe"; chmod +x "$$dir/probe"; \
-	rc=0; LC_ALL=C $(MAKE) gate-d OUT="$$dir/out" STAGE1_OPT=0 STAGE1_BIN="$$dir/probe" STAGE1_SMOKE_DIR="$$dir" \
+	rc=0; LC_ALL=C $(MAKE) stage1-check-item ITEM=probe::body OUT="$$dir/out" STAGE1_OPT=0 STAGE1_BIN="$$dir/probe" STAGE1_SMOKE_DIR="$$dir" \
 	    -o "$$dir/out.stage1/graph.mk" -o "$$dir/probe" > "$$dir/console" 2>&1 || rc=$$?; \
 	test "$$rc" -ne 0 && rg -q 'Error 37' "$$dir/console" || { cat "$$dir/console"; exit 1; }; \
-	for stream in "$$dir/console" "$$dir"/gate-d.*; do \
+	for stream in "$$dir/console" "$$dir"/stage1-check-item.*; do \
 	    rg -q '^blaze-bootstrap: phase=reachable elapsed_s=[0-9]+$$' "$$stream"; \
 	    rg -q '^blaze-bootstrap: 1/2 reachable instances elapsed_s=[0-9]+$$' "$$stream"; \
 	    rg -q '^blaze-bootstrap: 2/2 compiled functions encoded elapsed_s=[0-9]+$$' "$$stream"; \
 	    rg -q '^probe failed$$' "$$stream"; \
 	    rg -q '^elapsed_s=[0-9]+ exit=37$$' "$$stream"; \
 	done; \
+	mkdir "$$dir/pinned-logs"; \
 	rc=0; LC_ALL=C $(MAKE) stage1-check-item ITEM_CONTEXT=blaze-bootstrap ITEM=probe::body \
-	    STAGE1_EXE="$$dir/probe" STAGE1_SMOKE_DIR="$$dir" OUT="$$dir/unused" CC=false \
+	    STAGE1_EXE="$$dir/probe" STAGE1_SMOKE_DIR="$$dir/pinned-logs" OUT="$$dir/unused" CC=false \
 	    > "$$dir/pinned" 2>&1 || rc=$$?; \
 	test "$$rc" -ne 0 && rg -q 'Error 37' "$$dir/pinned" || { cat "$$dir/pinned"; exit 1; }; \
-	rg -q 'compiler=pinned command=.* build -p blaze-bootstrap --bin blaze-bootstrap --check-item probe::body$$' "$$dir"/stage1-check-item.*; \
+	rg -q 'compiler=pinned command=.* build -p blaze-bootstrap --bin blaze-bootstrap --check-item probe::body$$' "$$dir"/pinned-logs/stage1-check-item.*; \
 	test ! -e "$$dir/unused.stage1"
 
 STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli stage1-front-smoke

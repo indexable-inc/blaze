@@ -2,8 +2,8 @@
 
 `mblaze` is a zero-dependency, human-auditable ISO C99 transpiler that lowers Blaze/Rust `.rs`
 sources directly to deterministic, zero-UB ISO C99. It compiles cleanly under GCC, Clang, TinyCC,
-and CompCert using only the six ISO C99 headers (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>`,
-`<stdio.h>`, `<stdlib.h>`, `<string.h>`).
+and CompCert. The workspace driver uses POSIX processes for parallel work
+and runs serially on Windows.
 
 ## Frozen-Snapshot + Auditable Portable Seed + DDC Plan
 
@@ -37,11 +37,13 @@ Use `test-ladder` for external crates and expected stdout, and `test-host`
 for host and exit-code fixtures.
 
 Use Make's job slots to compile the C sources in parallel. Give concurrent builds
-different `OUT` paths so each uses its own object directory.
+different `OUT` paths so each uses its own object directory. Make tracks source
+and header changes. Changing `CC`, `CFLAGS` or `SANFLAGS` updates
+`$OUT.obj/flags.stamp` and rebuilds all parallel objects.
 
 ```sh
-make -C tools/mblaze -j8 mblaze-parallel CC=clang SANFLAGS= OUT=/tmp/mblaze-fast
-make -C tools/mblaze -j8 mblaze-parallel CC=clang OUT=/tmp/mblaze
+make -C tools/mblaze -j4 mblaze-parallel CC=clang SANFLAGS= OUT=/tmp/mblaze-fast
+make -C tools/mblaze -j4 mblaze-parallel CC=clang OUT=/tmp/mblaze
 ```
 
 Both use strict C99 with conversion and sign-conversion warnings. The second build
@@ -49,21 +51,67 @@ also enables ASan and UBSan.
 
 ```sh
 # 1. Build mblaze (strict ISO C99 + ASan/UBSan)
-cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined \
+cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion -fsanitize=address,undefined \
   tools/mblaze/src/arena.c tools/mblaze/src/diag.c tools/mblaze/src/lexer.c tools/mblaze/src/macro.c \
   tools/mblaze/src/clone.c tools/mblaze/src/core_prelude.c tools/mblaze/src/const_eval.c \
-  tools/mblaze/src/trait_solver.c tools/mblaze/src/workspace.c tools/mblaze/src/parser.c \
+  tools/mblaze/src/trait_solver.c tools/mblaze/src/workspace.c tools/mblaze/src/process_pool.c \
+  tools/mblaze/src/parser.c \
   tools/mblaze/src/resolve.c tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
 # 2. Run full suite (27/27 tests incl. 37 real crates live + 16 leaf .o + 39 full real crates .o + 5-mod harness)
-cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
+cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
 # 3. Run zero-dep DDC SHA-256 chain verifier across all 82 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
-cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
+cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
+```
+
+## Parallel workspace checks
+
+`mblaze --check --workspace DIR -j4` reads and lexes dependencies in
+parallel, then processes them in graph order. Add `--check-crates` to check
+each crate separately with its dependencies and replay diagnostics in graph
+order. The compiler accepts `-j4`, `-j 4` and `--jobs 4`. The job count
+ranges from 1 through 1024 and defaults to one.
+
+`--print-graph-deps` extends each `--print-graph` row with tab-separated
+fields for direct dependency indices, crate directory and active features.
+Indices refer to zero-based output rows. Lists use commas.
+
+To time an older compiler against a new build, run this from the repository root.
+
+```sh
+sh tools/mblaze/tests/compare_checks.sh /tmp/mblaze-wt-fast /tmp/mblaze-wt-final
+```
+
+The script checks the `blaze-bootstrap` main file and each crate in the
+`blaze-code` graph. For older compilers without `--check-crates`, the
+`blaze-code` baseline includes `--print-graph` and one `--workspace-pkg`
+process per crate in graph order. The new build checks the graph in one
+invocation per job count. The script compares stdout, stderr and exit status
+against the baseline at both `-j1` and `-j4`. Matching diagnostics with
+exit 1 count as a match even though the compiler rejected the input.
+
+Bootstrap reuses generated C and objects under `<out-dir>/cache/{c,obj}`.
+It checks the copied bytes against SHA-256 sidecars before installing them.
+Object keys include compiler bytes and, for Clang and GCC, preprocessed input.
+Both `--no-cache` and `--verify-ddc` bypass the cache. On POSIX, bootstrap
+locks `<out-dir>/.bootstrap.lock` for the build, including uncached runs,
+because logs, stage outputs and receipts share that directory. Use different
+output directories for simultaneous builds and leave the lock file in place.
+
+To compare serial and parallel output, run these commands
+from the repository root. Omit the bootstrap argument to skip the cold,
+warm, bypass and damaged-cache runs of `--subset-29`. The
+`test-process-pool` target exercises the worker pool in isolation.
+
+```sh
+make -C tools/mblaze test-process-pool CC=clang SANFLAGS= OUT=/tmp/mblaze-fast
+make -C tools/mblaze -j4 mblaze-parallel bootstrap CC=clang SANFLAGS= OUT=/tmp/mblaze-fast
+sh tools/mblaze/tests/test_parallel.sh /tmp/mblaze-fast /tmp/mblaze-fast-bootstrap
 ```
 
 ## Host CLI checks
@@ -310,6 +358,29 @@ main and runtime shim objects. Make appends `-O1` to the optimized compiler's
 base path, including a custom `STAGE1_BIN`. Leave the suffix off that variable.
 The default optimized executable is `/tmp/blaze-stage-out/stage1-blaze-bootstrap-O1`.
 The `test-stage1-*` smoke checks select the same mode and require a linked compiler.
+
+Gate D and Gate E share Stage-1 objects and executables across `OUT` paths
+through `STAGE1_CACHE_DIR`. It defaults to `$HOME/.cache/mblaze/stage1`
+when `HOME` is set and nonempty. Otherwise sharing defaults to off.
+Pass `STAGE1_CACHE_DIR=` to disable sharing explicitly.
+
+Keys include the compiler command, version, tool bytes, optimization mode
+and relevant environment variables. Object keys cover source, runtime headers
+and preprocessed input. Link keys include linker bytes and the ordered object
+snapshots passed to the linker. Writers install a payload named by its digest
+before atomically replacing the key's `.sha256` pointer. Readers verify a
+private copy and rebuild missing or corrupt entries.
+
+Keep both caches local and writable only by trusted users. Anyone who can
+replace both a payload and its digest can supply executable code. Keep sources
+and tools stable during a build. Start a fresh cache after changes to SDK
+libraries or hidden wrapper dependencies. A wrapper must forward tool probes
+and expose changes in its behavior through the hashed command, tool bytes,
+version or environment. Disable caching if it cannot do so.
+
+Run
+`make -C tools/mblaze test-stage1-cache CC=clang` to check reuse and recovery
+without running either gate.
 
 ### Rebuild Stage-1 and probe Gate D
 

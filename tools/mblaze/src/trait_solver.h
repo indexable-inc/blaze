@@ -272,6 +272,12 @@ typedef struct MbTsActiveGoal {
     MbStr assoc_name;
 } MbTsActiveGoal;
 
+typedef struct MbTsMethodIndex {
+    size_t *heads;
+    size_t bucket_count;
+    struct MbTsMethodLink *links;
+} MbTsMethodIndex;
+
 typedef struct MbTraitSolver {
     MbArena *arena;
     uint32_t max_depth;
@@ -306,6 +312,9 @@ typedef struct MbTraitSolver {
     MbTsTraitImpl *trait_impls;
     size_t trait_impl_count;
     size_t trait_impl_cap;
+
+    MbTsMethodIndex inherent_methods;
+    MbTsMethodIndex trait_methods;
 
     MbTsWherePred *assumptions;
     size_t assumption_count;

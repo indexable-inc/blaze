@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef struct MbStr {
     const char *ptr;
@@ -11,9 +12,29 @@ typedef struct MbStr {
 } MbStr;
 
 MbStr mb_str_empty(void);
-MbStr mb_str_from_cstr(const char *s);
-bool mb_str_eq(MbStr a, MbStr b);
-bool mb_str_eq_cstr(MbStr a, const char *b);
+
+/* Expose literal lengths to the caller so mismatches need no byte comparison. */
+static inline MbStr mb_str_from_cstr(const char *s) {
+    MbStr out = {s != NULL ? s : "", s != NULL ? strlen(s) : 0u};
+    return out;
+}
+
+static inline bool mb_str_eq(MbStr a, MbStr b) {
+    if (a.len != b.len) {
+        return false;
+    }
+    if (a.len == 0u) {
+        return true;
+    }
+    if (a.ptr == NULL || b.ptr == NULL) {
+        return false;
+    }
+    return a.ptr == b.ptr || memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+
+static inline bool mb_str_eq_cstr(MbStr a, const char *b) {
+    return mb_str_eq(a, mb_str_from_cstr(b));
+}
 
 typedef struct MbArenaChunk {
     struct MbArenaChunk *next;
