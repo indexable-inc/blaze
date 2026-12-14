@@ -231,7 +231,8 @@ pub(crate) fn with_fleet_origin<T>(
         return run();
     };
     let flags = crate::parse_flags_in(args, cx.frame(), |_| {})?;
-    if flags.offline {
+    // An explicit Windows JIT run always builds the served records locally.
+    if flags.offline || (flags.subcommand == "run" && flags.jit) {
         return run();
     }
     let endpoint = crate::env_var(env, "BLAZE_REMOTE_CACHE_FLEET_ORIGIN")?

@@ -655,7 +655,7 @@ pub(crate) struct Flags<'a> {
     pub(crate) active_target: Option<graph::TargetTriple>,
     /// `--release` / `-r`: deprecated alias on `blaze build` (warn and guide toward `--jit` / `--aot-experimental`).
     release: bool,
-    /// `--jit`: build a fast slot-based JIT + persisted PGO executable (`blaze build`, primary path).
+    /// `--jit`: build a JIT executable or explicitly select a one-shot Windows ARM64 JIT run.
     pub(crate) jit: bool,
     /// `--aot-experimental`: opt-in experimental standalone AOT native executable export (`blaze build`).
     pub(crate) aot_experimental: bool,

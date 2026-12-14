@@ -59,3 +59,22 @@ expect_abort() {
 }
 expect_abort --abort second
 expect_abort --abort-ffi nounwind
+
+# Exercise the exact sibling binaries packaged by release-build.sh, using
+# the fetched toolchain. Inherited restrictions must survive --allow-all.
+test -s "$root/target/blaze-launcher.exe"
+cd "$root/crates/blaze-bootstrap/tests/windows-jit"
+jit=("$cli" run --jit --offline --allow-all --workers 1 -- "guest argument")
+status=0
+output=$(Blaze_Launch_Grants=restricted "${jit[@]}" 2>&1) || status=$?
+if [[ "$status" == 0 || "$status" == 42 || "$output" != *"cannot enforce inherited capability or grant restrictions"* ]]; then
+  echo "::error::unexpected inherited grant result ($status) '$output'" >&2
+  exit 1
+fi
+
+status=0
+output=$("${jit[@]}") || status=$?
+if [[ "$status" != 42 || "${output//$'\r'/}" != $'windows jit cleanup 1\nwindows jit cleanup 2' ]]; then
+  echo "::error::unexpected Windows JIT result ($status) '$output'" >&2
+  exit 1
+fi
