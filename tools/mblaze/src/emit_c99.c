@@ -1687,10 +1687,58 @@ static bool is_table_data(const MbEmitter *em, const MbExpr *value) {
     return false;
 }
 
+static const MbItem *drop_type_item(const MbEmitter *em, const MbType *ty);
+
 /* A shared borrow of a literal table may escape the enclosing match arm
- * and function. Restrict promotion to operands whose entire initializer
- * is immutable data. Dynamic arguments and mutable borrows need fresh
- * storage on each evaluation. */
+ * and function. Only promote fully immutable initializers. A tuple such as
+ * (Flags::NSW, "nsw", P) must outlive the function just like a scalar. */
+static bool promotes_table_element(const MbEmitter *em, const MbExpr *value) {
+    if (value->kind == MB_EXPR_INT || value->kind == MB_EXPR_BOOL ||
+        value->kind == MB_EXPR_CHAR || value->kind == MB_EXPR_FLOAT ||
+        value->kind == MB_EXPR_STR) {
+        return true;
+    }
+    if (value->kind == MB_EXPR_TUPLE && value->elem_count != 0u) {
+        for (size_t i = 0u; i < value->elem_count; i += 1u) {
+            if (!promotes_table_element(em, value->elems[i])) { return false; }
+        }
+        return true;
+    }
+    if (value->kind == MB_EXPR_PATH && value->resolved_enum_idx >= 0 &&
+        (size_t)value->resolved_enum_idx < em->prog->enum_count &&
+        value->resolved_variant_idx >= 0) {
+        const MbItem *en = em->prog->enums[value->resolved_enum_idx];
+        return (size_t)value->resolved_variant_idx < en->variant_count &&
+               en->variants[value->resolved_variant_idx].kind == MB_VAR_UNIT;
+    }
+    /* Use the resolved const identity, never the spelling of a local.
+     * Accept scalar constants and non-generic Copy wrappers only. */
+    if ((value->kind == MB_EXPR_IDENT || value->kind == MB_EXPR_PATH) &&
+        value->resolved_const_item_idx >= 0 &&
+        (size_t)value->resolved_const_item_idx < em->prog->const_count) {
+        const MbItem *c = em->prog->consts[value->resolved_const_item_idx];
+        const MbType *ty = c->const_ty;
+        if (ty == NULL || c->resolve_failed) { return false; }
+        if (ty->kind == MB_TY_PRIM) { return true; }
+        const MbItem *item = drop_type_item(em, ty);
+        if (item == NULL || !item->derives_copy || item->drop_method != NULL ||
+            item->is_union || item->generic_count != 0u || item->inst_type_arg_count != 0u) {
+            return false;
+        }
+        /* Copy alone permits pointers to block-scope compound literals. */
+        for (size_t i = 0u; i < item->field_count; i += 1u) {
+            if (item->fields[i].ty == NULL || item->fields[i].ty->kind != MB_TY_PRIM) {
+                return false;
+            }
+        }
+        for (size_t i = 0u; i < item->variant_count; i += 1u) {
+            if (item->variants[i].kind != MB_VAR_UNIT) { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+
 static bool promotes_array_borrow(const MbEmitter *em, const MbExpr *borrow) {
     const MbExpr *array = borrow->lhs;
     if (borrow->un_op != MB_UN_REF || borrow->resolved_ty == NULL ||
@@ -1702,7 +1750,11 @@ static bool promotes_array_borrow(const MbEmitter *em, const MbExpr *borrow) {
         array->resolved_ty->array_len == 0u) {
         return false;
     }
-    return is_table_data(em, array);
+    for (i = 0u; i < (array->is_array_repeat ? 1u : array->elem_count); i += 1u) {
+        const MbExpr *value = array->is_array_repeat ? array->lhs : array->elems[i];
+        if (!promotes_table_element(em, value)) { return false; }
+    }
+    return true;
 }
 
 /* A shared borrow can address the emitted C const object, including
@@ -7982,8 +8034,12 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                         mb_strbuf_free(&sb);
                         return emit_coerce(em, opv, slice_expr_repr(e->lhs, &slice_repr), e->resolved_ty);
                     }
-                    /* Array literals already have addressable backing storage. */
-                    if (!expr_is_c99_lvalue_for(e->lhs, e->un_op == MB_UN_REF) &&
+                    /* A shared borrow can use a named constant's static storage.
+                     * Mutable borrows need a fresh copy. Array literals already
+                     * have addressable backing storage. */
+                    bool shared_const = e->un_op == MB_UN_REF &&
+                        e->lhs->kind == MB_EXPR_IDENT && e->lhs->resolved_const_item_idx >= 0;
+                    if (!shared_const && !expr_is_c99_lvalue(e->lhs) &&
                         !(e->lhs->kind == MB_EXPR_ARRAY_LIT && e->lhs->resolved_ty != NULL &&
                           e->lhs->resolved_ty->array_len != 0u)) {
                         MbStr tmp = em_fresh_tmp(em, "_mb_rv");
