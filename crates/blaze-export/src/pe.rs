@@ -9,6 +9,8 @@
 //!   sorted exports, sorted `.pdata`/`.xdata` unwind records, sorted `.reloc` `DIR64` base
 //!   relocation blocks, full `.idata` IAT + ILT + Import Directory Table, `HIGH_ENTROPY_VA |
 //!   DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE`, and standard Windows PE checksum).
+//! - The records exporter also embeds its image identity as a CodeView RSDS GUID in a
+//!   read-only `.buildid` section. The running compiler uses that identity to key its caches.
 //! - [`verify_pe32plus`] is a pure `#![no_std]`, zero-allocation structural validator checking
 //!   DOS/PE headers, `0x1000` VA / `0x200` file alignment, data directory bounds, IAT/ILT/IDT
 //!   parity, Export Directory sort order, `.pdata`/`.xdata` unwind tables, base relocation block
@@ -195,6 +197,7 @@ pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
 pub const DIR_EXCEPTION: usize = 3;
 pub const DIR_BASERELOC: usize = 5;
+pub const DIR_DEBUG: usize = 6;
 pub const DIR_TLS: usize = 9;
 pub const DIR_IAT: usize = 12;
 pub const DIR_DELAY_IMPORT: usize = 13;
@@ -209,6 +212,11 @@ const OPTIONAL_HEADER_LEN: usize = 240;
 const SECTION_HEADER_LEN: usize = 40;
 const SECTION_HEADER_LEN_U32: u32 = 40;
 const CHECKSUM_OPT_OFFSET: usize = 64;
+const DEBUG_DIRECTORY_SIZE: u32 = 28;
+const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
+// RSDS signature, GUID, age and a NUL for the empty PDB path.
+const RSDS_SIZE: u32 = 4 + 16 + 4 + 1;
+const BUILD_ID_SIZE: u32 = DEBUG_DIRECTORY_SIZE + RSDS_SIZE;
 const IMPORT_DESCRIPTOR_LEN: usize = 20;
 const IMPORT_DESCRIPTOR_LEN_U32: u32 = 20;
 const EXPORT_DIRECTORY_LEN: usize = 40;
@@ -2441,6 +2449,32 @@ pub fn verify_pe32plus_with_imports(
     })
 }
 
+// Check that reading the on-disk prefix and following the mapped RVAs yield the same GUID.
+fn verify_build_id(file: &[u8], section: VerifiedSection, dir: (u32, u32)) -> Result<(), PeVerifyError> {
+    let raw = section.pointer_to_raw_data;
+    let end = add_u32(raw, BUILD_ID_SIZE, "debug.range")?;
+    if dir != (section.virtual_address, DEBUG_DIRECTORY_SIZE)
+        || section.characteristics != (IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ)
+        || section.virtual_size != BUILD_ID_SIZE
+        || section.size_of_raw_data < BUILD_ID_SIZE
+        || end > 64 << 10
+    {
+        return Err(PeVerifyError::Bounds { what: "debug.directory", at: dir.0 });
+    }
+    let data = &file[u32_to_usize(raw)..u32_to_usize(end)];
+    if bytes::get32(data, 12) != IMAGE_DEBUG_TYPE_CODEVIEW
+        || bytes::get32(data, 16) != RSDS_SIZE
+        || bytes::get32(data, 20) != section.virtual_address + DEBUG_DIRECTORY_SIZE
+        || bytes::get32(data, 24) != raw + DEBUG_DIRECTORY_SIZE
+        || &data[28..32] != b"RSDS"
+        || bytes::get32(data, 48) != 1
+        || data[52] != 0
+    {
+        return Err(PeVerifyError::Bounds { what: "debug.codeview", at: dir.0 });
+    }
+    Ok(())
+}
+
 // The directory is located by RVA, but its pointers are absolute virtual addresses.
 fn tls_rva(va: u64, base: u64, what: &'static str) -> Result<u32, PeVerifyError> {
     let delta = va.checked_sub(base).ok_or(PeVerifyError::Field { what, value: va })?;
@@ -3106,12 +3140,12 @@ fn verify_relocs(
 
 const PE_IDENTITY_DOMAIN: &str = "blaze-export pe identity 1";
 
-/// Layout [`Plan`] for Windows PE32+ executables and DLLs (4 KiB section alignment, `.text` at
-/// RVA `0x1000`, zero const-region head).
+/// The first 4 KiB page contains the headers. Keep the CodeView identity in the next
+/// page, before potentially large code, so a 64 KiB file prefix always suffices.
 pub fn plan_for() -> Plan {
     Plan {
         page: u64::from(SECTION_ALIGNMENT),
-        text_at: u64::from(SECTION_ALIGNMENT),
+        text_at: 2 * u64::from(SECTION_ALIGNMENT),
         const_head: 0,
     }
 }
@@ -3698,9 +3732,9 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         }
     }
 
-    // Count sections and size headers: `.text`, `.rdata`, `.data` keep exact `Laid` RVAs,
+    // Count sections and size headers: `.buildid`, then `.text`, `.rdata`, `.data` at `Laid` RVAs,
     // followed by `.idata`, `.edata`, `.pdata`, `.xdata`, `.reloc`.
-    let mut sec_count_usize: usize = 1; // .text
+    let mut sec_count_usize: usize = 2; // .buildid + .text
     if has_rdata {
         sec_count_usize += 1;
     }
@@ -3734,17 +3768,40 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     let mut next_rva = align_up_u32(size_of_headers, SECTION_ALIGNMENT).map_err(ExportError::PeEmit)?;
     let mut next_file = size_of_headers;
 
-    let mut sections: [PlannedSection; 8] = [PlannedSection {
+    let mut sections: [PlannedSection; 9] = [PlannedSection {
         name: [0u8; 8],
         virtual_size: 0,
         virtual_address: 0,
         size_of_raw_data: 0,
         pointer_to_raw_data: 0,
         characteristics: 0,
-    }; 8];
+    }; 9];
     let mut sec_cursor: usize = 0;
 
-    // 1. `.text` (must match `laid.text_at == 0x1000`)
+    // The loader follows AddressOfRawData (RVA), the on-disk reader PointerToRawData
+    // (file offset). Both point just past the single IMAGE_DEBUG_DIRECTORY entry.
+    let debug_rva = next_rva;
+    let debug_file = next_file;
+    let mut build_id = [0u8; 28 + 25]; // IMAGE_DEBUG_DIRECTORY followed by RSDS
+    bytes::set32(&mut build_id, 12, IMAGE_DEBUG_TYPE_CODEVIEW);
+    bytes::set32(&mut build_id, 16, RSDS_SIZE);
+    bytes::set32(&mut build_id, 20, debug_rva + DEBUG_DIRECTORY_SIZE);
+    bytes::set32(&mut build_id, 24, debug_file + DEBUG_DIRECTORY_SIZE);
+    build_id[28..32].copy_from_slice(b"RSDS");
+    bytes::set32(&mut build_id, 48, 1); // Age
+    sections[sec_cursor] = PlannedSection {
+        name: *b".buildid",
+        virtual_size: BUILD_ID_SIZE,
+        virtual_address: debug_rva,
+        size_of_raw_data: FILE_ALIGNMENT,
+        pointer_to_raw_data: debug_file,
+        characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+    };
+    sec_cursor += 1;
+    next_rva += SECTION_ALIGNMENT;
+    next_file += FILE_ALIGNMENT;
+
+    // 1. `.text` (must match the precomputed code addresses).
     if u64::from(next_rva) != laid.text_at {
         return Err(ExportError::Remeasured {
             what: "PE32+ .text RVA",
@@ -4151,8 +4208,9 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         return Err(ExportError::PeEmit(PeEmitError::ImageTooLarge));
     }
 
-    // Payloads in exact section order: .text, .rdata, .data, .idata, .edata, .pdata, .xdata, .reloc.
+    // Payloads in exact section order. Hash with zero GUID and checksum to avoid self-reference.
     let payloads = [
+        Some(build_id.as_slice()),
         Some(text_buf.as_slice()),
         has_rdata.then_some(rdata_buf.as_slice()),
         has_data.then_some(data_buf.as_slice()),
@@ -4162,7 +4220,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         has_unwind.then_some(xdata_bytes.as_slice()),
         has_reloc.then_some(reloc_bytes.as_slice()),
     ];
-    let mut regions: [(usize, &[u8]); 8] = [(0, &[]); 8];
+    let mut regions: [(usize, &[u8]); 9] = [(0, &[]); 9];
     for (region, (section, payload)) in regions
         .iter_mut()
         .zip(sections.iter().zip(payloads.into_iter().flatten()))
@@ -4204,6 +4262,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
                 out.copy(usize_to_u64(at), payload, runner)?;
             }
         }
+        out.copy(u64::from(debug_file) + 32, &identity, runner)?;
         let mut sum = 0;
         let mut scratch = [0; 16 << 10];
         for start in (0..total_file_usize).step_by(scratch.len()) {
@@ -5323,6 +5382,27 @@ mod tests {
         assert_eq!(status.expect("run argv check").code(), Some(42));
     }
 
+    // Both bstd readers need the same 20 bytes (GUID + age). The roster only reads
+    // the first 64 KiB, while the running process follows the mapped RVA.
+    fn check_build_id(image: &[u8], identity: &[u8; 16]) -> usize {
+        let head = &image[..image.len().min(64 << 10)];
+        let opt = u32_to_usize(bytes::get32(head, 0x3c)) + 24;
+        let debug = opt + 112 + DIR_DEBUG * 8;
+        let section = opt + OPTIONAL_HEADER_LEN;
+        assert_eq!(&head[section..section + 8], b".buildid");
+        let rva = bytes::get32(head, section + 12);
+        let raw = u32_to_usize(bytes::get32(head, section + 20));
+        assert_eq!(bytes::get32(head, debug), rva);
+        assert_eq!(bytes::get32(head, debug + 4), 28);
+        let record = u32_to_usize(bytes::get32(head, raw + 24));
+        assert_eq!(record, raw + u32_to_usize(bytes::get32(head, raw + 20) - rva));
+        assert_eq!(&head[record..record + 4], b"RSDS");
+        assert_eq!(&head[record + 4..record + 20], identity);
+        assert_eq!(bytes::get32(head, record + 20), 1);
+        assert_eq!(head[record + 24], 0);
+        raw
+    }
+
     #[test]
     fn export_records_windows_x86_64_and_arm64_end_to_end() {
         use blaze_code::record::{Space, Symbol, Target};
@@ -5371,7 +5451,7 @@ mod tests {
         let data = [
             Data {
                 target: Target { space: Space::Static, symbol: ro_sym },
-                bytes: &zero8,
+                bytes: &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0],
                 align: 8,
                 words: &ro_words,
                 outside: &[],
@@ -5429,7 +5509,11 @@ mod tests {
                 assert!(exe1.is_empty());
             }
             let sum1 = ok(export_records(&prog, platform, &mut exe1, alloc), "export windows exe #1");
-            let sum2 = ok(export_records(&prog, platform, &mut exe2, alloc), "export windows exe #2");
+            let runner = crate::tests::ThreadExportRunner::new_forced(4);
+            let (sum2, _) = ok(
+                crate::export_records_par(&prog, platform, &mut exe2, alloc, &runner),
+                "parallel Windows export",
+            );
             assert!(sum1 == sum2);
             assert!(exe1.as_slice() == exe2.as_slice());
             assert!(sum1.platform == platform);
@@ -5439,6 +5523,33 @@ mod tests {
 
             let facts = ok(verify_pe32plus(exe1.as_slice()), "verify windows exe");
             let opt = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN;
+            let raw = check_build_id(&exe1, &sum1.identity);
+            exe2[raw + 32] ^= 1;
+            assert!(matches!(verify_pe32plus(&exe2), Err(PeVerifyError::BadChecksum { .. })));
+            exe2[raw + 32] ^= 1;
+            for field in [12, 16, 20, 24, 28, 48, 52] {
+                exe2[raw + field] ^= 1;
+                assert!(matches!(verify_pe32plus(&exe2), Err(PeVerifyError::Bounds { what: "debug.codeview", .. })));
+                exe2[raw + field] ^= 1;
+            }
+            bytes::set32(&mut exe2, opt + 112 + DIR_DEBUG * 8 + 4, 27);
+            assert!(matches!(verify_pe32plus(&exe2), Err(PeVerifyError::Bounds { what: "debug.directory", .. })));
+
+            // Swapping two u16 words preserves the old header-only identity, including
+            // the folded PE checksum. The embedded GUID must still distinguish the images.
+            let mut changed_data = data;
+            changed_data[0].bytes = &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0];
+            let changed = RecordsProgramIn { data: &changed_data, ..prog };
+            let mut changed_exe = AVec::new_in(alloc);
+            let changed_sum = ok(
+                export_records(&changed, platform, &mut changed_exe, alloc),
+                "export changed Windows data",
+            );
+            assert_eq!(changed_exe.len(), exe1.len());
+            assert_eq!(&changed_exe[..opt + 64], &exe1[..opt + 64]);
+            assert_eq!(&changed_exe[opt + 68..raw], &exe1[opt + 68..raw]);
+            assert_ne!(changed_sum.identity, sum1.identity);
+            assert_eq!(check_build_id(&changed_exe, &changed_sum.identity), raw);
             let reserve = if platform == Platform::WindowsArm64 { 16 << 20 } else { 1 << 20 };
             assert_eq!(bytes::get64(&exe1, opt + 72), reserve);
             assert_eq!(bytes::get64(&exe1, opt + 80), 4096);
@@ -5486,6 +5597,7 @@ mod tests {
             };
             assert!(dll_sum.platform == platform);
             let dll_facts = ok(verify_pe32plus(dll.as_slice()), "verify windows dll");
+            check_build_id(&dll, &dll_sum.identity);
             assert!(dll_facts.arch == expected_arch);
             assert!(dll_facts.is_dll);
             assert!(dll_facts.export_count == 1);
