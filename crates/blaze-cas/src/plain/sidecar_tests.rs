@@ -99,6 +99,88 @@ pub(super) fn assert_indexed_root_filter(bytes: &[u8]) {
 }
 
 #[test]
+fn root_filter_hashing_tracks_distinct_keys_across_commits_and_reopen() {
+    use super::sidecar::{reset_root_filter_digest_calls, root_filter_digest_calls};
+
+    let root = test_root();
+    let mut store =
+        Driven::with(Sim::new(45, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
+            .expect("open writer");
+    store.disable_auto_merge();
+    reset_root_filter_digest_calls();
+    for n in 0..16 {
+        store.put(key(n), Namespace::LOCAL, TAG, &value(n)).unwrap();
+        store.root(&format!("root-{n}"), &[key(n)]).unwrap();
+    }
+    store.root("alias", &[key(0)]).unwrap();
+    store.commit_with(&[]).unwrap();
+    assert_eq!(root_filter_digest_calls(), 16);
+
+    reset_root_filter_digest_calls();
+    store.unroot("root-0");
+    store.root("another", &[key(0)]).unwrap();
+    store.commit_with(&[]).unwrap();
+    store.put(key(16), Namespace::LOCAL, TAG, &value(16)).unwrap();
+    store.commit_with(&[]).unwrap();
+    assert_eq!(root_filter_digest_calls(), 0);
+
+    store.root("alias", &[key(16)]).unwrap();
+    store.commit_with(&[]).unwrap();
+    assert_eq!(root_filter_digest_calls(), 1);
+    let sim = store.into_driver();
+    reset_root_filter_digest_calls();
+    let mut reopened = Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root).unwrap();
+    assert_eq!(root_filter_digest_calls(), 17);
+    assert_eq!(read_bytes(&mut reopened, &key(0)), Some(value(0)));
+}
+
+#[test]
+fn one_kib_commit_leaves_a_thousand_unrelated_roots_untouched() {
+    use super::{
+        format::{HeadRead, read_head},
+        sidecar::{reset_root_filter_digest_calls, root_filter_digest_calls},
+    };
+
+    let root = test_root();
+    let mut store =
+        Driven::with(Sim::new(47, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
+            .expect("open writer");
+    store.disable_auto_merge();
+    // The default simulation rotates at 16 KiB, smaller than this checkpoint alone.
+    store.core_mut().use_large_log_for_test();
+    reset_root_filter_digest_calls();
+    for n in 0..1_000 {
+        let k = key(n);
+        store.put(k, Namespace::LOCAL, TAG, &value(n)).unwrap();
+        // Content-addressed names keep the baseline large even with checkpoint compression.
+        store.root(&format!("{:x}/{:x}", k.0, key(n + 1_000).0), &[k]).unwrap();
+    }
+    store.commit_with(&[]).unwrap();
+    assert_eq!(root_filter_digest_calls(), 1_000);
+
+    reset_root_filter_digest_calls();
+    store.put(key(2_000), Namespace::LOCAL, TAG, &[7; 1_024]).unwrap();
+    store.commit_with(&[]).unwrap();
+    assert_eq!(root_filter_digest_calls(), 0);
+
+    // Measure both actual log records through their committed head slots.
+    let head = store.driver().contents(&FileName::new("plain/head").unwrap());
+    let HeadRead::Committed(delta, Some(full), _) = read_head(&head) else {
+        panic!("expected both commits in the head");
+    };
+    assert_eq!(delta.log, full.log);
+    assert_eq!(delta.manifest_at, full.log_end());
+    let file = FileName::new(&format!("plain/manifests-{:016x}", delta.log)).unwrap();
+    let log = store.driver().contents(&file);
+    let at = full.manifest_at as usize;
+    assert!(matches!(&log[at..at + 4], b"BLPM" | b"BLPC"));
+    let at = delta.manifest_at as usize;
+    assert_eq!(&log[at..at + 4], b"BLPD");
+    assert!(full.manifest_len > 60_000, "checkpoint was {} bytes", full.manifest_len);
+    assert!(delta.manifest_len < 1_024, "delta was {} bytes", delta.manifest_len);
+}
+
+#[test]
 fn ribbon_maps_alongside_the_head_and_uses_less_space_than_a_twelve_bit_filter() {
     use super::core::Plain;
     use blaze_core::{Effect, Extent};
@@ -248,6 +330,26 @@ fn sidecar_skips_non_matching_segments_and_root_hint_maps_two_without_sidecar() 
             "warm no-op sequence must map at most 2 of 120 segments even without sidecar"
         );
     }
+}
+
+#[test]
+fn first_hit_on_a_parked_run_schedules_its_missing_filter() {
+    let root = test_root();
+    let mut writer =
+        Driven::with(Sim::new(48, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root).unwrap();
+    writer.put(key(1), Namespace::LOCAL, TAG, &value(1)).unwrap();
+    let id = writer.commit_with(&[]).unwrap().segments[0];
+    let file = FileName::new("plain/ribbon").unwrap();
+    let mut sim = writer.into_driver();
+    sim.delete(&file);
+
+    let mut next = Driven::with(sim, "/sim".as_ref(), cfg(1, 2, &root), &root).unwrap();
+    assert_eq!(read_bytes(&mut next, &key(1)), Some(value(1)));
+    assert!(next.core().fully_checked().contains(&id));
+    next.put(key(2), Namespace::LOCAL, TAG, &value(2)).unwrap();
+    next.commit_with(&[]).unwrap();
+    let bytes = next.driver().contents(&file);
+    assert!(records(&bytes).any(|record| record[8..16] == id.to_le_bytes()));
 }
 
 /// Deleting `sidecar` on an existing store, then running a single commit (which maps all segments)

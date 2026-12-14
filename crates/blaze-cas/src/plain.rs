@@ -18,7 +18,7 @@
 //!
 //! - `head`, 4160 bytes: two 64-byte slots at 0 and 4096 (a sector apart, so a torn write of
 //!   one never touches the other; nothing assumes a page size). Generation `g` lives in slot
-//!   `g % 2`. A slot: 0..4 `BLPH`, 4..8 format (2), 8..16 generation, 16..24 the manifest
+//!   `g % 2`. A slot: 0..4 `BLPH`, 4..8 [`FORMAT`], 8..16 generation, 16..24 the manifest
 //!   log's id, 24..32 the manifest's offset in it, 32..36 its length, 36..40 its CRC-32C,
 //!   40..60 zero, 60..64 CRC-32C of 0..60. The newest whole slot whose manifest is whole is
 //!   the committed generation. The file is made at its full length (zeros) and synced at the
@@ -28,9 +28,11 @@
 //!   when another magic stands where a slot begins. A torn slot is reported, and what no whole
 //!   generation names is read from the segments' footers and reported.
 //! - `manifests-<id:016x>`: manifests appended at 16-byte-aligned offsets, a new log past
-//!   4 MiB (the old one retired). A manifest begins with `BLPM` for raw rows or `BLPC` for
-//!   rANS-coded rows, followed by its format and generation. See `format::Manifest::encode`
-//!   for the row layout. A segment's id is the first 8 bytes of its digest.
+//!   4 MiB (the old one retired). Checkpoints use `BLPM` for raw rows or `BLPC` for
+//!   rANS-coded rows. Up to 64 `BLPD` records follow a checkpoint in the same log.
+//!   Each links to its predecessor and checkpoint by offset, length and CRC-32C.
+//!   See `format::Manifest::encode` and `format::ManifestDelta::encode` for the layouts.
+//!   A segment's id is the first 8 bytes of its digest.
 //! - `seg-<id:016x>`, written once, never changed, and the wire format of the shared cache as
 //!   it lies (nothing of the machine in it): a 128-byte header (`BLPS`, format u32, namespace
 //!   u64, 112 zero bytes); payloads
@@ -81,12 +83,12 @@
 //!    when another process flipped since (so no update is lost); the new manifest is built
 //!    (this segment added, roots changed, files retired past the grace period dropped) and
 //!    appended to the log; the inactive slot is written. No sync (durable: the log is synced
-//!    before the slot is written and the head after). Unlock. Held for: one 4 KiB-ish head
-//!    read, at most one manifest read, two small writes; tens of microseconds, never a copy
-//!    of a record. A step that fails under the lock lets it go as the store stops, so a
+//!    before the slot is written and the head after). Unlink eligible files before unlock.
+//!    A writer one flip behind reads only the tip. Catching up across multiple deltas
+//!    takes one more range read from the checkpoint through the tip.
+//!    A step that fails under the lock lets it go as the store stops, so a
 //!    process living on with a broken store never holds every other process's commit.
-//! 4. Files retired more than [`GRACE_NS`] ago are unlinked; new segments of other processes
-//!    are mapped.
+//! 4. After unlock, adopt the committed generation and map newly required segments.
 //!
 //! # Integrity without syncs
 //!
@@ -146,9 +148,11 @@
 //! (`segments_most`; [`SEGMENTS_MOST`], 276, under 256 GiB), what a miss probes; the bytes merges copy are
 //! amortised to at most `16 W + 1.25 MiB * C` over `C` commits of `W` bytes, all after the
 //! answer. The copy is written with no lock; the
-//! flip replaces them only if they are all still named (else the slice aborts and removes its
-//! copy), and retires them. A retired file is unlinked [`GRACE_NS`] after: a process that read
-//! a head maps what it names within milliseconds, and a mapping outlives an unlink. A
+//! flip replaces and retires the inputs only if they are all still named. Otherwise
+//! the slice aborts and queues its unreferenced canonical copy for ordinary retirement.
+//! Unlinking requires a session scan. The retired file's
+//! [`GRACE_NS`] must have elapsed by the scan and by the start of every active reader
+//! or live lease. An existing mapping outlives an unlink. A
 //! published segment is never rewritten: a merge leaves it, and pruning only stops holding it
 //! here.
 //!
@@ -158,8 +162,7 @@
 //! go of by the clock). A slice rewrites a run from a segment under half live, so the store
 //! holds at most twice its live bytes and a slice. A command's slice is folded into its own
 //! commit after the answer ([`Driven::fold_slice`]): written with no lock, named by the flip
-//! the command makes anyway, so no command ever waits on cleanup. A retired file also waits
-//! for every live lease whose holder opened before it was retired. A commit whose roots name
+//! the command makes anyway, so no command ever waits on cleanup. A commit whose roots name
 //! a record a slice swept since it was read carries the record forward from its own mapping
 //! into a segment of its own and flips again (at most [`CARRY_ROUNDS`]), so no command's
 //! work after its answer is refused or lost.
