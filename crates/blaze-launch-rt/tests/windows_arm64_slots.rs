@@ -63,6 +63,115 @@ fn windows_arm64_binds_and_runs_wide_builtins() {
 }
 
 #[test]
+fn windows_arm64_ucrt_calls_and_registered_frames() {
+    use blaze_launch_rt::run_mode::{Dlsym, LauncherOwn};
+    use blaze_sys::windows::diagnostics::{
+        CONTEXT, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+    };
+
+    let heap = blaze_own::testing::heap();
+    let shared = heap.shared();
+    let registry = Box::leak_static(Box::new_in(Registry::new_in(6, shared).expect("registry"), shared));
+    let writer = registry.writer().expect("unwind writer");
+    let mut memory = NativeMemory::new(LauncherOwn::new(Dlsym), heap.alloc(), shared, writer).expect("code");
+    let record = RecordId([0x35; 32]);
+    memory.begin_code_batch();
+    for (name, frame_size) in [
+        ("snprintf", 80), ("printf", 80), ("fprintf", 80),
+        ("vsnprintf", 16), ("ldexpf", 16), ("frexpf", 16),
+    ] {
+        let expected = memory.reserve(0, 4).expect("next code address");
+        let symbol = Symbol::of_name(name);
+        let body = memory.outside(record, symbol, name, false).expect("SDK wrapper").value;
+        assert_eq!(body, expected);
+        assert_eq!(memory.outside(record, symbol, name, true).expect("cached wrapper").value, body);
+        let mut base = 0;
+        let pc = body as usize + 8;
+        // SAFETY: base is writable and the table is retained for this run.
+        let table = unsafe { RtlLookupFunctionEntry(pc, &mut base, core::ptr::null_mut()) };
+        assert!(!table.is_null());
+        assert_eq!(table as u64, registry.lookup(body).expect("registered wrapper").eh_at);
+
+        #[repr(C, align(16))]
+        struct Saved([u64; 10]);
+        let saved = Saved([0, body + 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let sp = saved.0.as_ptr() as u64;
+        // SAFETY: integer-only Windows ARM64 context. At +8 FP points to
+        // the saved FP/LR, followed by argument homes on variadic wrappers.
+        unsafe {
+            let mut context: CONTEXT = core::mem::zeroed();
+            context.Sp = sp;
+            context.Pc = pc as u64;
+            context.Anonymous.X[29] = sp;
+            let mut data = core::ptr::null_mut();
+            let mut establisher = 0;
+            let handler = RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, table, &mut context,
+                &mut data, &mut establisher, core::ptr::null_mut());
+            assert!(handler.is_none());
+            assert_eq!(context.Sp, sp + frame_size);
+            assert_eq!(context.Pc, body + 4);
+        }
+        // SAFETY: the published wrappers implement these exact C signatures.
+        // snprintf receives five register varargs and two stacked arguments.
+        unsafe {
+            if name == "snprintf" {
+                let snprintf: unsafe extern "C" fn(*mut u8, usize, *const u8, ...) -> i32 =
+                    core::mem::transmute(body);
+                let mut buf = [0u8; 10];
+                let written = snprintf(buf.as_mut_ptr(), buf.len(), b"%d%d%d%d%d%d%.1f\0".as_ptr(),
+                    1, 2, 3, 4, 5, 6, 7.5f64);
+                assert_eq!(written, 9);
+                assert_eq!(buf, *b"1234567.5\0");
+            } else if name == "vsnprintf" {
+                let vsnprintf: unsafe extern "C" fn(*mut u8, usize, *const u8, *const u64) -> i32 =
+                    core::mem::transmute(body);
+                let args = [12345u64];
+                let mut buf = [b'!'; 5];
+                assert_eq!(vsnprintf(buf.as_mut_ptr(), 4, b"%d\0".as_ptr(), args.as_ptr()), 5);
+                assert_eq!(buf, *b"123\0!");
+            } else if name == "printf" {
+                let printf: unsafe extern "C" fn(*const u8, ...) -> i32 = core::mem::transmute(body);
+                assert_eq!(printf(b"%s\0".as_ptr(), b"\0".as_ptr()), 0);
+            } else if name == "fprintf" {
+                let stream = Dlsym.address("ucrtbase.dll!__acrt_iob_func", c"ucrtbase.dll!__acrt_iob_func").expect("iob");
+                let iob: unsafe extern "C" fn(u32) -> *mut u8 = core::mem::transmute(stream);
+                let stdout = iob(1);
+                assert!(!stdout.is_null());
+                let fprintf: unsafe extern "C" fn(*mut u8, *const u8, ...) -> i32 = core::mem::transmute(body);
+                assert_eq!(fprintf(stdout, b"%s\0".as_ptr(), b"\0".as_ptr()), 0);
+            } else if name == "ldexpf" {
+                let ldexpf: unsafe extern "C" fn(f32, i32) -> f32 = core::mem::transmute(body);
+                assert_eq!(ldexpf(0.75, 4), 12.0);
+            } else if name == "frexpf" {
+                let frexpf: unsafe extern "C" fn(f32, *mut i32) -> f32 = core::mem::transmute(body);
+                let mut exponent = 0;
+                assert_eq!(frexpf(12.0, &mut exponent), 0.75);
+                assert_eq!(exponent, 4);
+            }
+        }
+    }
+    let explicit = "ucrtbase.dll!snprintf";
+    let missing = memory.outside(record, Symbol::of_name(explicit), explicit, true).expect("weak import");
+    let direct = Dlsym.address(explicit, c"ucrtbase.dll!snprintf").unwrap_or(0);
+    assert_eq!(missing.value, direct, "a qualified import cannot select an SDK inline wrapper");
+    memory.finish_code_batch().expect("finish batch");
+
+    struct RefuseStream;
+    impl Bind for RefuseStream {
+        fn arm64_runtime(&self) -> bool { true }
+        fn address(&mut self, name: &str, _: &CStr) -> Result<u64, BindError> {
+            assert_eq!(name, "ucrtbase.dll!__acrt_iob_func");
+            Err(BindError::NotInTable)
+        }
+    }
+    drop(memory);
+    let writer = registry.writer().expect("release prior writer");
+    let mut denied = NativeMemory::new(RefuseStream, heap.alloc(), shared, writer).expect("code");
+    let result = denied.outside(record, Symbol::of_name("printf"), "printf", true);
+    assert!(matches!(result, Err(RunModeError::Outside { why, .. }) if why == BindError::NotInTable.reason()));
+}
+
+#[test]
 fn arm64_promotes_the_live_entry_thunk() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();

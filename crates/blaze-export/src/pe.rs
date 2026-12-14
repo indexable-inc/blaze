@@ -28,7 +28,7 @@ use crate::input::Platform;
 use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
 
 mod float_to_wide;
-mod ucrt;
+pub mod ucrt;
 mod wide_div;
 mod wide_to_float;
 use crate::par::{
@@ -743,9 +743,6 @@ pub fn arm64_jit_unwind_with_handler(
     let Some(saves) = Arm64Unwind::record_frame(symbol, record, code, false, handler_rva.is_some())? else {
         return Ok(0);
     };
-    let mut entries = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
-    let mut scopes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
-    let mut xdata = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let handler = if let Some(personality) = handler_rva
         && crate::layout::record_has_lsda(record)
     {
@@ -754,6 +751,44 @@ pub fn arm64_jit_unwind_with_handler(
     } else {
         None
     };
+    arm64_jit_table(code, code_rva, table_rva, saves, handler, handler_rva, out)
+}
+
+impl ucrt::Shim {
+    /// A hosted wrapper has a canonical frame and no language landing pads.
+    /// Check the final code including the JIT's own call sequences.
+    pub fn jit_unwind(
+        self,
+        symbol: blaze_code::record::Symbol,
+        code: &[u8],
+        code_rva: u32,
+        table_rva: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<u32, PeEmitError> using alloc: Alloc<'_> {
+        out.clear();
+        if (code_rva | table_rva) & 3 != 0 {
+            return Err(PeEmitError::UnwindMisaligned);
+        }
+        let saves = self.saves();
+        if !Arm64Unwind::canonical(code, saves) {
+            return Err(PeEmitError::InvalidArm64Frame { symbol });
+        }
+        arm64_jit_table(code, code_rva, table_rva, saves, None, None, out)
+    }
+}
+
+fn arm64_jit_table(
+    code: &[u8],
+    code_rva: u32,
+    table_rva: u32,
+    saves: Arm64Saves,
+    handler: Option<Arm64Handler<'_>>,
+    handler_rva: Option<u32>,
+    out: &mut Vec<u8>,
+) -> Result<u32, PeEmitError> using alloc: Alloc<'_> {
+    let mut entries = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut scopes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut xdata = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     Arm64Unwind::plan_frame(code, saves, 0, handler, &mut entries, &mut scopes)?;
     let count = u32::try_from(entries.len()).map_err(|_| PeEmitError::ImageTooLarge)?;
     let xdata_rva = count.checked_mul(8).and_then(|n| table_rva.checked_add(n))

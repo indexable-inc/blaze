@@ -1,13 +1,13 @@
 //! Windows ARM64 wrappers for CRT functions implemented inline in the SDK.
-//! The PE writer resolves each Call through the same UCRT import table as the
-//! rest of the image. No CRT startup object changes the default printf options.
+//! The PE writer resolves each call through its import table. The JIT uses
+//! the same instructions with calls to the pinned UCRT module.
 
 use blaze_code::a64::{self, Reg};
 
 use super::Arm64Saves;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Shim {
+pub enum Shim {
     Printf,
     Fprintf,
     Snprintf,
@@ -17,13 +17,16 @@ pub(super) enum Shim {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Inst {
+pub enum Inst {
     Word(u32),
     Call(&'static str),
 }
 
 impl Shim {
-    pub(super) fn named(name: &str) -> Option<Self> {
+    /// The hosted runtime keeps one slot per wrapper for the entire run.
+    pub const COUNT: usize = 6;
+
+    pub fn named(name: &str) -> Option<Self> {
         match name {
             "printf" => Some(Self::Printf),
             "fprintf" => Some(Self::Fprintf),
@@ -42,7 +45,7 @@ impl Shim {
         }
     }
 
-    pub(super) fn emit(self, emit: &mut impl FnMut(Inst)) {
+    pub fn emit(self, emit: &mut impl FnMut(Inst)) {
         use self::Inst::{Call, Word};
 
         const X0: Reg = Reg::new(0);
