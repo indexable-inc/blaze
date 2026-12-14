@@ -2873,6 +2873,9 @@ fn default_windows_dll(raw: &str) -> &'static str {
         // The UCRT exports the callback registration entry under its CRT name.
         return ("ucrtbase.dll", "_crt_atexit");
     }
+    if raw == "hypotf" {
+        return ("ucrtbase.dll", "_hypotf");
+    }
     // RegisterWait* and Register*Notification are not registry functions.
     if (raw.starts_with("Reg") && !raw.starts_with("Register"))
         || raw.starts_with("Crypt")
@@ -2935,6 +2938,15 @@ fn default_windows_dll(raw: &str) -> &'static str {
             | "sqrt"
             | "cbrt"
             | "hypot"
+            | "_hypot"
+            | "acosh"
+            | "asinh"
+            | "atanh"
+            | "expm1"
+            | "log1p"
+            | "tgamma"
+            | "erf"
+            | "erfc"
             | "floor"
             | "ceil"
             | "round"
@@ -2960,7 +2972,15 @@ fn default_windows_dll(raw: &str) -> &'static str {
             | "powf"
             | "sqrtf"
             | "cbrtf"
-            | "hypotf"
+            | "_hypotf"
+            | "acoshf"
+            | "asinhf"
+            | "atanhf"
+            | "expm1f"
+            | "log1pf"
+            | "tgammaf"
+            | "erff"
+            | "erfcf"
             | "floorf"
             | "ceilf"
             | "roundf"

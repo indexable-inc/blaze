@@ -52,6 +52,13 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     if !wide_arithmetic(argc as u128) {
         return 9;
     }
+    // std's MSVC bindings for hypot and hypotf use underscored UCRT names.
+    let scale = argc as f32;
+    if (3.0f32 * scale).hypot(4.0f32 * scale) != 5.0f32 * scale
+        || (3.0 * scale as f64).hypot(4.0 * scale as f64) != 5.0 * scale as f64
+    {
+        return 10;
+    }
     let mut endpoint: Option<Endpoint> = None;
     if endpoint.as_ref().is_some() || endpoint.as_mut().is_some() {
         return 7;
