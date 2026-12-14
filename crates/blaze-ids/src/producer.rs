@@ -8,10 +8,9 @@
 //! - [`ProducerId<P>`]: one producer's id, typed by its marker ([`Expander`], [`Lowering`],
 //!   [`BodyChecker`], [`Names`], [`CodeBuilder`]): a key that asks for the expander's id does not
 //!   take the lowering's (rule 76).
-//! - [`Producers`]: the table, made once at the entry ([`Producers::of_build`]: every row from
-//!   the binary's id while every producing function is in the entry crate) and passed down by
-//!   reference; tests make theirs with [`Producers::for_tests`]. There is no default and
-//!   no global (rule 75).
+//! - [`Producers`]: the table, made once at the entry and passed down by reference.
+//!   [`Producers::of_subsystems`] keeps a row tied to the build until every subsystem
+//!   it depends on has a behavior identity. Tests use [`Producers::for_tests`].
 
 use core::{fmt, hash, marker::PhantomData};
 
@@ -70,8 +69,8 @@ impl Row {
         Row::Native,
     ];
 
-    /// All 11 source-keyed rows (every row except [`Row::Whole`]).
-    pub const SOURCE_KEYED: [Row; 11] = [
+    /// Every row eligible for a subsystem identity, in table order.
+    pub const SUBSYSTEMS: [Row; 11] = [
         Row::Expander,
         Row::Lowering,
         Row::BodyChecker,
@@ -85,7 +84,59 @@ impl Row {
         Row::Native,
     ];
 
-    /// The row's name: what a manifest's `[package.metadata.blaze] producer` list says.
+    /// Immediate upstream producers whose behavior can affect this row (Rule 21).
+    pub const fn direct_deps(self) -> &'static [Row] {
+        match self {
+            Row::Units | Row::Lowering | Row::Whole => &[],
+            Row::Expander | Row::FileItems => &[Row::Lowering],
+            // Lints read units and outlines, independently of name and type checking.
+            Row::Lint => &[Row::Units, Row::FileItems],
+            Row::Names => &[Row::FileItems, Row::Expander],
+            Row::Heads => &[Row::Names],
+            Row::BodyChecker => &[Row::Heads],
+            Row::CodeBuilder => &[Row::BodyChecker],
+            // Native module keys mix their compiler inputs separately.
+            Row::Scripts | Row::Native => &[Row::Units],
+        }
+    }
+
+    /// This row and all its upstream producers, one bit per table index.
+    pub const fn transitive_closure_mask(self) -> u16 {
+        const UNITS: u16 = 1 << (Row::Units as u8);
+        const LOWERING: u16 = 1 << (Row::Lowering as u8);
+        const WHOLE: u16 = 1 << (Row::Whole as u8);
+        const EXPANDER: u16 = (1 << (Row::Expander as u8)) | LOWERING;
+        const FILE_ITEMS: u16 = (1 << (Row::FileItems as u8)) | LOWERING;
+        const LINT: u16 = (1 << (Row::Lint as u8)) | UNITS | FILE_ITEMS;
+        const NAMES: u16 = (1 << (Row::Names as u8)) | FILE_ITEMS | EXPANDER;
+        const HEADS: u16 = (1 << (Row::Heads as u8)) | NAMES;
+        const BODY_CHECKER: u16 = (1 << (Row::BodyChecker as u8)) | HEADS;
+        const CODE_BUILDER: u16 = (1 << (Row::CodeBuilder as u8)) | BODY_CHECKER;
+        const SCRIPTS: u16 = (1 << (Row::Scripts as u8)) | UNITS;
+        const NATIVE: u16 = (1 << (Row::Native as u8)) | UNITS;
+
+        match self {
+            Row::Expander => EXPANDER,
+            Row::Lowering => LOWERING,
+            Row::BodyChecker => BODY_CHECKER,
+            Row::Names => NAMES,
+            Row::CodeBuilder => CODE_BUILDER,
+            Row::Whole => WHOLE,
+            Row::FileItems => FILE_ITEMS,
+            Row::Heads => HEADS,
+            Row::Units => UNITS,
+            Row::Scripts => SCRIPTS,
+            Row::Lint => LINT,
+            Row::Native => NATIVE,
+        }
+    }
+
+    /// Whether a change to `upstream` can affect this row, including itself.
+    pub const fn depends_on(self, upstream: Row) -> bool {
+        (self.transitive_closure_mask() & (1u16 << upstream.index())) != 0
+    }
+
+    /// The stable name mixed into producer digests.
     pub const fn name(self) -> &'static str {
         match self {
             Row::Expander => "expander",
@@ -200,10 +251,77 @@ impl<P: Producer> fmt::Debug for ProducerId<P> {
 }
 
 const BUILD_DOMAIN: &str = "blaze producer of the build";
-const SOURCE_DOMAIN: &str = "blaze producer of sources 1";
+const SUBSYSTEM_CODE_DOMAIN: &str = "blaze producer of subsystem code 1";
 const CODE_DOMAIN: &str = "blaze producer of code 1";
 const TEST_DOMAIN: &str = "blaze producer for a test";
 const TABLE_DOMAIN: &str = "blaze producer table";
+
+/// Behavior identities for subsystem entry points. Each supplied identity must
+/// cover the implementation and all transitive callees within that subsystem.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct SubsystemCodeIds {
+    entries: [[u8; 32]; 12],
+    present_mask: u16,
+}
+
+impl SubsystemCodeIds {
+    /// No verified identities. Every producer follows the build.
+    pub const EMPTY: Self = Self { entries: [[0u8; 32]; 12], present_mask: 0 };
+
+    /// Start with all subsystem identities absent.
+    pub const fn new() -> Self {
+        Self::EMPTY
+    }
+
+    /// Replace one identity. A zero digest clears any previous entry, and
+    /// [`Row::Whole`] always belongs to the build.
+    pub const fn with(mut self, row: Row, code_id: [u8; 32]) -> Self {
+        let index = row.index();
+        let bit = 1u16 << index;
+        if index == Row::Whole.index() || is_zero_digest(&code_id) {
+            self.present_mask &= !bit;
+            self.entries[index] = [0u8; 32];
+        } else {
+            self.present_mask |= bit;
+            self.entries[index] = code_id;
+        }
+        self
+    }
+
+    /// The supplied identity for a single subsystem, independent of its dependencies.
+    pub const fn get(&self, row: Row) -> Option<[u8; 32]> {
+        if self.present_mask & (1u16 << row.index()) != 0 {
+            Some(self.entries[row.index()])
+        } else {
+            None
+        }
+    }
+
+    /// Whether this row can safely be keyed independently of the build.
+    pub const fn has_complete_closure(&self, row: Row) -> bool {
+        self.complete_mask(row) != 0
+    }
+
+    // Every closure includes the row itself, so zero means the build must supply its key.
+    const fn complete_mask(&self, row: Row) -> u16 {
+        if row.index() == Row::Whole.index() || self.present_mask & (1u16 << row.index()) == 0 {
+            return 0;
+        }
+        let mask = row.transitive_closure_mask();
+        if (self.present_mask & mask) == mask { mask } else { 0 }
+    }
+}
+
+const fn is_zero_digest(digest: &[u8; 32]) -> bool {
+    let mut i = 0;
+    while i < 32 {
+        if digest[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Every producer's id, one per [`Row`]. Made once at the entry and passed down.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -219,24 +337,30 @@ impl Producers {
         Producers { rows: Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id)) }
     }
 
-    /// Every row from `build_id`, except each `(row, source_digest)` override whose producing
-    /// function lives inside a crate dependency closure covered by `source_digest` (D105,
-    /// `docs/plan/design/producer-id.md`). [`Row::Whole`] is never overridden and stays keyed
-        /// by `build_id`.
-    pub fn of_build_with_sources(build_id: &[u8], sources: &[(Row, [u8; 32])]) -> Producers {
-        let mut rows = Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id));
-        for &(row, digest) in sources {
-            if row != Row::Whole {
-                rows[row.index()] = row_digest(SOURCE_DOMAIN, row, &digest);
+    /// Hash each complete closure in table order under the shared configuration.
+    /// Incomplete closures and [`Row::Whole`] use exactly [`Self::of_build`]'s keys.
+    pub fn of_subsystems(build_id: &[u8], cfg_digest: &[u8], code_ids: &SubsystemCodeIds) -> Producers {
+        let rows = Row::ALL.map(|row| {
+            let mask = code_ids.complete_mask(row);
+            if mask == 0 {
+                return row_digest(BUILD_DOMAIN, row, build_id);
             }
-        }
+            let mut hasher = Hasher::new(SUBSYSTEM_CODE_DOMAIN);
+            hasher.part(row.name().as_bytes()).part(cfg_digest);
+            for dep in Row::ALL {
+                if mask & (1u16 << dep.index()) != 0 {
+                    hasher.part(dep.name().as_bytes()).part(&code_ids.entries[dep.index()]);
+                }
+            }
+            hasher.finish()
+        });
         Producers { rows }
     }
 
     /// Every row from `build_id`, overridden for each `(row, code_id)` entry under
-    /// [`CODE_DOMAIN`] (`"blaze producer of code 1"`), where `code_id` is a function's compile-time
-    /// behaviour identity (`core::reflect::code_id_of`). [`Row::Whole`] stays keyed by `build_id`
-    /// unless explicitly overridden in `entries`.
+    /// `CODE_DOMAIN` (`"blaze producer of code 1"`). The caller must ensure each override
+    /// covers the row's entire behavior, including transitive callees and configuration.
+    /// [`Row::Whole`] stays keyed by `build_id` unless explicitly overridden in `entries`.
     pub fn of_code(build_id: &[u8], entries: &[(Row, [u8; 32])]) -> Producers {
         let mut rows = Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id));
         for &(row, code_id) in entries {
@@ -288,7 +412,11 @@ fn row_digest(domain: &'static str, row: Row, bytes: &[u8]) -> ContentId {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BUILD_DOMAIN, BodyChecker, CODE_DOMAIN, CodeBuilder, Expander, Names, Producers, Row,
+        SUBSYSTEM_CODE_DOMAIN, SubsystemCodeIds, Whole,
+    };
+    use crate::Hasher;
 
     /// The causal claim (rule 23): one producer's id moved moves exactly its row and the table's
     /// digest; every other row stays. Without the plant (the same seed) nothing moves.
@@ -303,7 +431,6 @@ mod tests {
             assert_ne!(planted.digest(), base.digest());
         }
         assert_eq!(Producers::for_tests(b"test"), base);
-        std::println!("producers: each of {} rows moves alone", Row::COUNT);
     }
 
     /// Typed ids read their own row; another build id moves every row (rule 21: the build's
@@ -319,28 +446,10 @@ mod tests {
             assert_eq!(Row::named(row.name()), Some(row));
         }
         assert_eq!(Producers::of_build(b"one"), one);
-        std::println!("producers: typed ids hold; another build moves all {} rows", Row::COUNT);
-    }
-
-    /// Source-keyed rows stay identical across different binary build ids and move when their
-    /// source digest moves; `Row::Whole` and non-overridden rows always follow `build_id`.
-    #[test]
-    fn source_override_decouples_row_from_build_id() {
-        let src_a = [0x11u8; 32];
-        let src_b = [0x22u8; 32];
-        let one = Producers::of_build_with_sources(b"build-1", &[(Row::CodeBuilder, src_a), (Row::Whole, src_a)]);
-        let two = Producers::of_build_with_sources(b"build-2", &[(Row::CodeBuilder, src_a), (Row::Whole, src_a)]);
-        let moved = Producers::of_build_with_sources(b"build-1", &[(Row::CodeBuilder, src_b)]);
-
-        assert_eq!(one.get::<CodeBuilder>(), two.get::<CodeBuilder>(), "same source keeps CodeBuilder across builds");
-        assert_ne!(one.get::<CodeBuilder>(), moved.get::<CodeBuilder>(), "changed source moves CodeBuilder");
-        assert_ne!(one.get::<Whole>(), two.get::<Whole>(), "Whole always follows build_id");
-        assert_ne!(one.get::<Names>(), two.get::<Names>(), "non-overridden rows follow build_id");
-        assert_ne!(one.get::<CodeBuilder>().id(), Producers::of_build(b"build-1").get::<CodeBuilder>().id());
     }
 
     /// Code-id rows (`Producers::of_code`) stay identical across different binary build ids under
-    /// `"blaze producer of code 1"`, are domain-separated from source/build rows, and keep
+    /// `"blaze producer of code 1"`, are domain-separated from build rows, and keep
     /// `Row::Whole` on `build_id` unless explicitly overridden.
     #[test]
     fn code_override_decouples_rows_and_allows_whole_override() {
@@ -358,48 +467,146 @@ mod tests {
         assert_eq!(one.get::<Names>(), moved.get::<Names>(), "unchanged code id keeps Names");
         assert_ne!(one.get::<Whole>(), two.get::<Whole>(), "Whole stays on build_id when not overridden");
         assert_eq!(with_whole.get::<Whole>(), with_whole_two.get::<Whole>(), "Whole follows code_id when explicitly overridden");
-        assert_ne!(
-            one.get::<CodeBuilder>().id(),
-            Producers::of_build_with_sources(b"build-1", &[(Row::CodeBuilder, code_a)]).get::<CodeBuilder>().id(),
-            "CODE_DOMAIN is distinct from SOURCE_DOMAIN"
-        );
         assert_ne!(one.get::<CodeBuilder>().id(), Producers::of_build(b"build-1").get::<CodeBuilder>().id());
     }
 
-    /// All 11 source-keyed rows stay identical across two different `build_id`s when overridden
-    /// via `Producers::of_build_with_sources`, while `Row::Whole` tracks `build_id` and moving
-    /// one source digest moves only that row (Rule 21, Rule 23).
     #[test]
-    fn all_eleven_source_keyed_rows_decouple_from_build_id() {
-        let base_sources =
-            Row::SOURCE_KEYED.map(|row| (row, [u8::try_from(row.index() + 1).unwrap_or(1); 32]));
-        let a = Producers::of_build_with_sources(b"build-a", &base_sources);
-        let b = Producers::of_build_with_sources(b"build-b", &base_sources);
+    fn subsystem_dag_has_exact_edges_and_closures() {
+        for (index, row) in Row::ALL.into_iter().enumerate() {
+            assert_eq!(row.index(), index, "{row:?} is out of table order");
+        }
+        assert!(Row::SUBSYSTEMS.into_iter().eq(Row::ALL.into_iter().filter(|&row| row != Row::Whole)));
 
-        assert_eq!(a.get::<Expander>(), b.get::<Expander>());
-        assert_eq!(a.get::<Lowering>(), b.get::<Lowering>());
-        assert_eq!(a.get::<Names>(), b.get::<Names>());
-        assert_eq!(a.get::<BodyChecker>(), b.get::<BodyChecker>());
-        assert_eq!(a.get::<CodeBuilder>(), b.get::<CodeBuilder>());
-        assert_eq!(a.get::<FileItems>(), b.get::<FileItems>());
-        assert_eq!(a.get::<Heads>(), b.get::<Heads>());
-        assert_eq!(a.get::<Units>(), b.get::<Units>());
-        assert_eq!(a.get::<Scripts>(), b.get::<Scripts>());
-        assert_eq!(a.get::<Lint>(), b.get::<Lint>());
-        assert_eq!(a.get::<Native>(), b.get::<Native>());
-        assert_ne!(a.get::<Whole>(), b.get::<Whole>(), "Whole must still follow build_id");
-
-        for (i, &moved_row) in Row::SOURCE_KEYED.iter().enumerate() {
-            let mut moved_sources = base_sources;
-            moved_sources[i].1[0] ^= 0xff;
-            let moved = Producers::of_build_with_sources(b"build-a", &moved_sources);
-            for row in Row::SOURCE_KEYED {
+        // An independent topological ordering. Each parent must already have a closure.
+        let graph: [(Row, &[Row]); 12] = [
+            (Row::Units, &[]),
+            (Row::Lowering, &[]),
+            (Row::Expander, &[Row::Lowering]),
+            (Row::FileItems, &[Row::Lowering]),
+            (Row::Lint, &[Row::Units, Row::FileItems]),
+            (Row::Names, &[Row::FileItems, Row::Expander]),
+            (Row::Heads, &[Row::Names]),
+            (Row::BodyChecker, &[Row::Heads]),
+            (Row::CodeBuilder, &[Row::BodyChecker]),
+            (Row::Scripts, &[Row::Units]),
+            (Row::Native, &[Row::Units]),
+            (Row::Whole, &[]),
+        ];
+        let mut closures = [0u16; 12];
+        for (row, parents) in graph {
+            assert_eq!(row.direct_deps(), parents, "{row:?}");
+            assert_eq!(closures[row.index()], 0, "duplicate {row:?}");
+            let mut mask = 1u16 << row.index();
+            for &parent in parents {
+                assert_ne!(closures[parent.index()], 0, "{parent:?} must precede {row:?}");
+                mask |= closures[parent.index()];
+            }
+            closures[row.index()] = mask;
+            assert_eq!(row.transitive_closure_mask(), mask, "{row:?}");
+            for upstream in Row::ALL {
                 assert_eq!(
-                    moved.row(row) == a.row(row),
-                    row != moved_row,
-                    "row {row:?} with {moved_row:?} moved"
+                    row.depends_on(upstream),
+                    mask & (1u16 << upstream.index()) != 0,
+                    "{row:?} depends on {upstream:?}"
                 );
             }
         }
+    }
+
+    fn subsystem_ids_except(missing: Option<Row>) -> SubsystemCodeIds {
+        let mut ids = SubsystemCodeIds::new();
+        for row in Row::SUBSYSTEMS {
+            if Some(row) != missing {
+                ids = ids.with(row, [1; 32]);
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn lint_hashes_its_closure_in_table_order() {
+        let ids = SubsystemCodeIds::new()
+            .with(Row::Lint, [1; 32])
+            .with(Row::Units, [2; 32])
+            .with(Row::FileItems, [3; 32])
+            .with(Row::Lowering, [4; 32]);
+        let mut expected = Hasher::new("blaze producer of subsystem code 1");
+        expected.part(b"lint").part(b"cfg");
+        expected.part(b"lowering").part(&[4; 32]);
+        expected.part(b"file-items").part(&[3; 32]);
+        expected.part(b"units").part(&[2; 32]);
+        expected.part(b"lint").part(&[1; 32]);
+        let table = Producers::of_subsystems(b"build", b"cfg", &ids);
+        assert_eq!(table.row(Row::Lint), &expected.finish());
+    }
+
+    #[test]
+    fn moving_each_subsystem_moves_exactly_its_dependents() {
+        let ids = subsystem_ids_except(None);
+        let base = Producers::of_subsystems(b"build", b"cfg", &ids);
+        for moved in Row::SUBSYSTEMS {
+            assert_eq!(ids.get(moved), Some([1; 32]));
+            let changed = Producers::of_subsystems(b"build", b"cfg", &ids.with(moved, [2; 32]));
+            for row in Row::ALL {
+                assert_eq!(
+                    changed.row(row) != base.row(row),
+                    row.depends_on(moved),
+                    "{row:?} with {moved:?} moved"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_zero_code_ids_restore_build_keys_for_exactly_the_affected_rows() {
+        assert_eq!(SubsystemCodeIds::default(), SubsystemCodeIds::EMPTY);
+        let mut last_byte = [0u8; 32];
+        last_byte[31] = 1;
+        let single = SubsystemCodeIds::new().with(Row::Lowering, last_byte);
+        assert_eq!(single.get(Row::Lowering), Some(last_byte));
+        assert_eq!(single.with(Row::Lowering, [0; 32]), SubsystemCodeIds::EMPTY);
+
+        let full = subsystem_ids_except(None);
+        let base = Producers::of_subsystems(b"build-a", b"cfg", &full);
+        let build = Producers::of_build(b"build-a");
+        assert_eq!(Producers::of_subsystems(b"build-a", b"cfg", &SubsystemCodeIds::EMPTY), build);
+        for missing in Row::SUBSYSTEMS {
+            let partial = subsystem_ids_except(Some(missing));
+            let cleared = full.with(missing, [0; 32]);
+            assert_eq!(cleared, partial, "zero must revoke {missing:?}");
+            assert_eq!(cleared.get(missing), None);
+            let a = Producers::of_subsystems(b"build-a", b"cfg", &partial);
+            let b = Producers::of_subsystems(b"build-b", b"cfg", &cleared);
+            for row in Row::ALL {
+                let fallback = row == Row::Whole || row.depends_on(missing);
+                assert_eq!(partial.has_complete_closure(row), !fallback, "{row:?} without {missing:?}");
+                assert_eq!(a.row(row) != b.row(row), fallback, "{row:?} without {missing:?}");
+                let expected = if fallback { build.row(row) } else { base.row(row) };
+                assert_eq!(a.row(row), expected, "{row:?} without {missing:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn subsystem_keys_have_their_own_domain_and_config_but_whole_always_tracks_build() {
+        let ids = subsystem_ids_except(None).with(Row::Whole, [1; 32]);
+        assert_eq!(ids.get(Row::Whole), None);
+        assert!(!ids.has_complete_closure(Row::Whole));
+        assert_ne!(SUBSYSTEM_CODE_DOMAIN, BUILD_DOMAIN);
+        assert_ne!(SUBSYSTEM_CODE_DOMAIN, CODE_DOMAIN);
+        let build = Producers::of_build(b"build");
+        let code = Producers::of_code(b"build", &Row::SUBSYSTEMS.map(|row| (row, [1; 32])));
+        let base = Producers::of_subsystems(b"build", b"cfg", &ids);
+        let other = Producers::of_subsystems(b"build", b"other", &ids);
+        let rebuilt = Producers::of_subsystems(b"rebuilt", b"cfg", &ids);
+        for row in Row::SUBSYSTEMS {
+            assert_ne!(base.row(row), build.row(row), "{row:?}");
+            assert_ne!(base.row(row), code.row(row), "{row:?}");
+            assert_ne!(base.row(row), other.row(row), "{row:?}");
+            assert_eq!(base.row(row), rebuilt.row(row), "{row:?}");
+        }
+        assert_eq!(base.get::<Whole>(), build.get::<Whole>());
+        assert_eq!(base.get::<Whole>(), other.get::<Whole>());
+        assert_ne!(base.get::<Whole>(), rebuilt.get::<Whole>());
     }
 }

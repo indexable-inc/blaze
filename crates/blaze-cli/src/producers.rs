@@ -1,38 +1,36 @@
 //! The producers' table, made once at the entry (decision D105; docs/plan/design/producer-id.md).
 //!
-//! **Zero `build.rs`:** Every producer row and auxiliary driver digest (`pack_file_items_source`,
-//! `lto_driver_source`, `scripts_source`, `compiler_source_tag`) is derived directly from the
-//! running binary's linker build identity (`Host::build_id` / `bstd::host::build_id_self` —
-//! Mach-O `LC_UUID` on macOS, `.note.gnu.build-id` on Linux, PE `RSDS` on Windows) mixed with
-//! build configuration (`CARGO_PKG_VERSION`, `pins/toolchain`, target arch/OS, `debug_assertions`,
-//! optional `BLAZE_GIT_SHA`).
-//!
-//! Cache-key soundness (Rule 21): rebuilding `blaze` after editing ANY compiler or driver crate
-//! produces a distinct binary build ID, so every cached record key moves automatically with zero
-//! manual version bumps and zero build-script execution overhead.
+//! Rule 21 permits reuse across builds only for rows with complete transitive code IDs.
+//! Until both compilers supply them, the running binary's linker ID and configuration
+//! determine every row. Auxiliary driver digests always track the binary image.
 
 use blaze_ids::Hasher;
-use blaze_ids::producer::Producers;
+use blaze_ids::producer::{Producers, SubsystemCodeIds};
 
 const BUILD_CFG_DOMAIN: &str = "blaze-cli build configuration 3";
+const BUILD_CFG_ONLY_DOMAIN: &str = "blaze-cli build cfg 1";
 const IMAGE_IDENTITY_DOMAIN: &str = "blaze-cli image identity 1";
 const PACK_FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli pack-file-items cfg 2";
 const LTO_DRIVER_CFG_DOMAIN: &str = "blaze-cli lto-driver cfg 2";
 const SCRIPTS_CFG_DOMAIN: &str = "blaze-cli scripts cfg 2";
 const PINNED_TOOLCHAIN: &str = include_str!("../../../pins/toolchain");
 
-/// Mixes `build_id` with target/version/toolchain/profile build configuration under `domain`.
-fn mix_build_cfg(domain: &'static str, build_id: &[u8]) -> [u8; 32] {
-    let mut hasher = Hasher::new(domain);
+/// Configuration shared by semantically identical builds, independent of image and revision.
+fn build_cfg_digest() -> [u8; 32] {
+    let mut hasher = Hasher::new(BUILD_CFG_ONLY_DOMAIN);
     hasher
-        .part(build_id)
         .part(env!("CARGO_PKG_VERSION").as_bytes())
         .part(PINNED_TOOLCHAIN.trim().as_bytes())
         .part(std::env::consts::ARCH.as_bytes())
         .part(std::env::consts::OS.as_bytes())
         .part(&[u8::from(cfg!(debug_assertions))]);
-    // Some callers have no linker ID (see image_identity). Keep the revision as
-    // identity evidence even when the build configuration otherwise matches.
+    hasher.finish().0
+}
+
+fn mix_build_cfg(domain: &'static str, build_id: &[u8], cfg_digest: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Hasher::new(domain);
+    hasher.part(build_id).part(cfg_digest);
+    // Only build-bound keys include the revision.
     if let Some(sha) = option_env!("BLAZE_GIT_SHA").filter(|s| !s.is_empty()) {
         hasher.part(sha.as_bytes());
     }
@@ -54,58 +52,89 @@ pub(crate) fn semantic_producer(builder: &blaze_ladder::code_records::Builder) -
 
 /// Deterministic 32-byte identity of the currently running `blaze` binary image (zero `build.rs`,
 /// O(1) in-place mapped header read via [`bstd::host::build_id_self`]).
+/// JIT/test images without a linker ID still mix in `build_cfg_digest()` and
+/// `BLAZE_GIT_SHA` when available.
 pub(crate) fn image_identity() -> [u8; 32] {
+    let cfg_digest = build_cfg_digest();
     match bstd::host::build_id_self() {
-        Some(id) => mix_build_cfg(IMAGE_IDENTITY_DOMAIN, id.as_bytes()),
-        None => mix_build_cfg(IMAGE_IDENTITY_DOMAIN, b"no-image-build-id"),
+        Some(id) => mix_build_cfg(IMAGE_IDENTITY_DOMAIN, id.as_bytes(), &cfg_digest),
+        None => mix_build_cfg(IMAGE_IDENTITY_DOMAIN, b"no-image-build-id", &cfg_digest),
     }
 }
 
-/// The table: all 12 producer rows derived deterministically from `build_id` + build cfg
-/// (zero `build.rs`, 100% Rule 21 cache-key sound across every compiler or driver edit).
-pub fn table(build_id: &[u8]) -> Producers {
-    let seed = mix_build_cfg(BUILD_CFG_DOMAIN, build_id);
-    Producers::of_build(&seed)
+const TRANSITIVE_CODE_ID_READY: bool = false;
+
+/// Keep all rows build-bound until both Rule 21 prerequisites hold.
+/// 1. Wire `crates/blaze-ladder/src/front2/code_id.rs::compute_fn_code_id` into
+///    `ConstWorld::code_id`. Today `crates/blaze-ladder/src/front2/consts.rs::item_code_id`
+///    hashes only one item's key and available text, missing callee changes.
+/// 2. Make `crates/blaze-bootstrap/src/lower.rs::code_id_of` cover bodies and callees.
+///    Its current nonzero hash of `ItemKey` alone would pass the zero-digest guard.
+fn compiled_subsystem_code_ids() -> SubsystemCodeIds {
+    const { assert!(!TRANSITIVE_CODE_ID_READY, "wire the compiled subsystem roots before enabling reuse") };
+    SubsystemCodeIds::EMPTY
 }
 
-/// A request that disables patches has its own producer keys for checked and native code and
-/// for proc-macro and build-script modules. The default patch mode uses the binary's table.
+/// Derive the default table from the code identities supported by the compiler.
+pub(crate) fn table(build_id: &[u8]) -> Producers {
+    table_from_code_ids(build_id, &compiled_subsystem_code_ids())
+}
+
+/// Supplied IDs must cover the entire call graph of each subsystem's entry points.
+fn table_from_code_ids(build_id: &[u8], code_ids: &SubsystemCodeIds) -> Producers {
+    table_from_code_ids_with_reflect_patches(build_id, code_ids, blaze_proc_macro::hook::ComptimePatch::On)
+}
+
+/// Disabling reflect patches isolates every row, including rows keyed by subsystem code.
+/// The default patch mode uses the binary's table.
 pub(crate) fn table_with_reflect_patches(
     build_id: &[u8],
     mode: blaze_proc_macro::hook::ComptimePatch,
 ) -> Producers {
-    if mode == blaze_proc_macro::hook::ComptimePatch::On {
-        return table(build_id);
+    table_from_code_ids_with_reflect_patches(build_id, &compiled_subsystem_code_ids(), mode)
+}
+
+fn table_from_code_ids_with_reflect_patches(
+    build_id: &[u8],
+    code_ids: &SubsystemCodeIds,
+    mode: blaze_proc_macro::hook::ComptimePatch,
+) -> Producers {
+    let mut cfg_seed = build_cfg_digest();
+    let mut fallback_seed = mix_build_cfg(BUILD_CFG_DOMAIN, build_id, &cfg_seed);
+    if mode == blaze_proc_macro::hook::ComptimePatch::Off {
+        fallback_seed = without_reflect_patches(&fallback_seed);
+        cfg_seed = without_reflect_patches(&cfg_seed);
     }
+    Producers::of_subsystems(&fallback_seed, &cfg_seed, code_ids)
+}
+
+fn without_reflect_patches(seed: &[u8; 32]) -> [u8; 32] {
     let mut hash = Hasher::new("blaze-cli producers without reflect patches 1");
-    hash.part(build_id).part(blaze_proc_macro::comptime_patch::COMPTIME_PATCH_VERSION);
-    table(&hash.finish().0)
+    hash.part(seed).part(blaze_proc_macro::comptime_patch::COMPTIME_PATCH_VERSION);
+    hash.finish().0
+}
+
+fn derive_image_source(domain: &'static str) -> [u8; 32] {
+    let mut hasher = Hasher::new(domain);
+    hasher.part(&image_identity());
+    hasher.finish().0
 }
 
 /// Pack `FileItems` producer digest (`front_load::pack_file_items_key`; Rule 21, Rule 52, Rule 54),
 /// bound to the running binary's linker build ID and compiler build cfg with zero `build.rs`.
 pub(crate) fn pack_file_items_source() -> [u8; 32] {
-    let id = image_identity();
-    let mut hasher = Hasher::new(PACK_FILE_ITEMS_CFG_DOMAIN);
-    hasher.part(&id);
-    hasher.finish().0
+    derive_image_source(PACK_FILE_ITEMS_CFG_DOMAIN)
 }
 
 /// LTO/BLZLIR driver producer digest (`lto_producer_id`; Rule 21, Rule 54), bound to the running
 /// binary's linker build ID and build cfg with zero `build.rs`.
 pub(crate) fn lto_driver_source() -> [u8; 32] {
-    let id = image_identity();
-    let mut hasher = Hasher::new(LTO_DRIVER_CFG_DOMAIN);
-    hasher.part(&id);
-    hasher.finish().0
+    derive_image_source(LTO_DRIVER_CFG_DOMAIN)
 }
 
 /// Default scripts producer seed when no explicit `Producers` table is supplied (tests/probes).
 pub(crate) fn scripts_source() -> [u8; 32] {
-    let id = image_identity();
-    let mut hasher = Hasher::new(SCRIPTS_CFG_DOMAIN);
-    hasher.part(&id);
-    hasher.finish().0
+    derive_image_source(SCRIPTS_CFG_DOMAIN)
 }
 
 /// Canonical 64-hex compiler/producer identity folded into `<store>/proc-macro/modules/<key>`
@@ -144,17 +173,75 @@ pub(crate) fn compiler_source_tag() -> [u8; 4] {
 mod tests {
     use std::path::Path;
 
-    use blaze_ids::producer::{CodeBuilder, Row, Whole};
+    use blaze_ids::producer::{CodeBuilder, Producers, Row, SubsystemCodeIds, Whole};
+    use blaze_proc_macro::hook::ComptimePatch;
 
-    use super::*;
+    use super::{
+        lto_driver_source, pack_file_items_source, scripts_source, table, table_from_code_ids,
+        table_from_code_ids_with_reflect_patches, table_with_reflect_patches,
+    };
+
+    fn complete_ids() -> SubsystemCodeIds {
+        let mut ids = SubsystemCodeIds::new();
+        for row in Row::SUBSYSTEMS {
+            ids = ids.with(row, [1; 32]);
+        }
+        ids
+    }
+
+    #[test]
+    fn unrelated_driver_emitter_and_checker_edits_have_distinct_scopes() {
+        let ids = complete_ids();
+        let base = table_from_code_ids(b"build-a", &ids);
+        let driver = table_from_code_ids(b"build-b", &ids);
+        let emitter = table_from_code_ids(b"build-a", &ids.with(Row::CodeBuilder, [2; 32]));
+        let checker = table_from_code_ids(b"build-a", &ids.with(Row::BodyChecker, [2; 32]));
+        for row in Row::ALL {
+            assert_eq!(base.row(row) != driver.row(row), row == Row::Whole, "driver edit at {row:?}");
+            assert_eq!(base.row(row) != emitter.row(row), row == Row::CodeBuilder, "emitter edit at {row:?}");
+            assert_eq!(
+                base.row(row) != checker.row(row),
+                matches!(row, Row::BodyChecker | Row::CodeBuilder),
+                "checker edit at {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_reflect_patches_isolates_every_row_with_complete_ids() {
+        let ids = complete_ids();
+        let on = table_from_code_ids_with_reflect_patches(b"build-a", &ids, ComptimePatch::On);
+        let off = table_from_code_ids_with_reflect_patches(b"build-a", &ids, ComptimePatch::Off);
+        let other = table_from_code_ids_with_reflect_patches(b"build-b", &ids, ComptimePatch::Off);
+        assert_eq!(on, table_from_code_ids(b"build-a", &ids));
+        for row in Row::ALL {
+            assert_ne!(on.row(row), off.row(row), "patch mode must move {row:?}");
+            assert_eq!(off.row(row) != other.row(row), row == Row::Whole, "unpatched {row:?}");
+        }
+    }
+
+    #[test]
+    fn missing_checker_uses_build_keys_for_its_dependents_in_both_patch_modes() {
+        let ids = complete_ids();
+        let partial = ids.with(Row::BodyChecker, [0; 32]);
+        for mode in [ComptimePatch::On, ComptimePatch::Off] {
+            let complete = table_from_code_ids_with_reflect_patches(b"build", &ids, mode);
+            let empty = table_from_code_ids_with_reflect_patches(b"build", &SubsystemCodeIds::EMPTY, mode);
+            let mixed = table_from_code_ids_with_reflect_patches(b"build", &partial, mode);
+            for row in Row::ALL {
+                let build_bound = matches!(row, Row::Whole | Row::BodyChecker | Row::CodeBuilder);
+                let expected = if build_bound { empty.row(row) } else { complete.row(row) };
+                assert_eq!(mixed.row(row), expected, "{mode:?} at {row:?}");
+            }
+        }
+    }
 
     #[test]
     fn all_twelve_producers_are_nonzero_deterministic_and_track_build_id() {
-        use blaze_proc_macro::hook::ComptimePatch;
-
         let t1 = table(b"build-a");
         let t2 = table(b"build-b");
         let unpatched = table_with_reflect_patches(b"build-a", ComptimePatch::Off);
+        let unpatched_rebuild = table_with_reflect_patches(b"build-b", ComptimePatch::Off);
         assert_eq!(table(b"build-a"), t1, "table must be deterministic for the same build_id");
         assert_eq!(table_with_reflect_patches(b"build-a", ComptimePatch::On), t1);
         assert_eq!(table_with_reflect_patches(b"build-a", ComptimePatch::Off), unpatched);
@@ -162,6 +249,7 @@ mod tests {
         for row in Row::ALL {
             assert_ne!(t1.row(row).0, [0u8; 32], "{row:?} must be non-zero");
             assert_ne!(t1.row(row), unpatched.row(row), "patch mode must move {row:?}");
+            assert_ne!(unpatched.row(row), unpatched_rebuild.row(row), "unpatched build must move {row:?}");
             assert_ne!(
                 t1.row(row),
                 t2.row(row),
