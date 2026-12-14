@@ -45,6 +45,12 @@ fn main() {
 )))]
 #[forbid(unsafe_code)]
 fn main() {
+    // Guest arguments belong to the guest, even one whose first argument is
+    // "bootstrap". Only the private served-child environment selects this path.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    if windows::requested() {
+        windows::run();
+    }
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "bootstrap") {
         bootstrap::run_from_cli(blaze_own::SharedAlloc::global());
     }

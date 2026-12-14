@@ -9,12 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::vec::Vec;
 
 use blaze_code::tls::{CAP, DESC_VARS, ROW_ALIGN, ROW_BYTES, ROW_INIT, ROW_INIT_LEN, ROW_SIZE};
-use blaze_sys::windows::{Bool, Handle, OwnedHandle};
+use blaze_sys::windows::{Handle, OwnedHandle};
 use blaze_sys::windows::foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
-    GetLastError, set_last_error,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GetLastError, duplicate, set_last_error,
 };
-use blaze_sys::windows::threading::{INFINITE, Wait, get_current_process, wait_for_single_object};
+use blaze_sys::windows::threading::{INFINITE, Wait, wait_for_single_object};
 
 use super::ThreadKey;
 use super::super::{Bind, Dlsym, in_process::entry_thread};
@@ -96,19 +95,6 @@ unsafe extern "system" fn start_child(arg: *mut c_void) -> u32 {
     }
 }
 
-fn duplicate(source: Handle) -> Result<OwnedHandle, u32> {
-    let process = get_current_process();
-    let mut copy = Handle::NULL;
-    // SAFETY: source is our live OS handle. copy receives a fresh handle
-    // in the same process, with inheritance disabled.
-    unsafe {
-        if !DuplicateHandle(process, source, process, &raw mut copy, 0, Bool::FALSE, DUPLICATE_SAME_ACCESS).is_true() {
-            return Err(GetLastError());
-        }
-        Ok(OwnedHandle::from_raw(copy))
-    }
-}
-
 /// Intercept std's null-security-attributes, non-suspended CreateThread.
 /// The caller supplies a valid Windows start routine, argument and optional
 /// writable thread ID. Only scoped guests whose workers terminate can use it.
@@ -123,9 +109,10 @@ pub(in super::super) unsafe extern "system" fn create_thread(
     let result = if !attributes.is_null() || flags & !STACK_RESERVATION != 0 {
         Err(ERROR_NOT_SUPPORTED)
     } else if let Some(routine) = routine {
+        let guest_handle = |source| duplicate(source, false).map_err(|why| why.code());
         // SAFETY: installed only by the entry and start_child. Drain keeps
         // the session live through all descendants and every exit callback.
-        unsafe { launch(Start { session: SESSION.get(), routine, argument }, stack, flags, id, duplicate) }
+        unsafe { launch(Start { session: SESSION.get(), routine, argument }, stack, flags, id, guest_handle) }
     } else {
         Err(ERROR_INVALID_PARAMETER)
     };
@@ -427,7 +414,10 @@ mod tests {
                 if child.is_null() {
                     return false;
                 }
-                drop(OwnedHandle::from_raw(child));
+                let handle = OwnedHandle::from_raw(child);
+                if !matches!(blaze_sys::windows::foundation::handle_inheritable(handle.handle()), Ok(false)) {
+                    return false;
+                }
             }
             id != 0
         }
