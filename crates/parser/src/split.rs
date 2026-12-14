@@ -1,0 +1,167 @@
+//! Source partitions. Byte ranges are for scheduling source work. The parser
+//! independently certifies token cuts against the grammar on the original input.
+
+mod lexical;
+#[cfg(test)]
+mod tests;
+
+pub use lexical::split_top_level_chunks;
+
+use crate::{
+    SyntaxKind::{self, EOF, LAZY_BODY, SOURCE_FILE},
+    T, Tokens,
+    event::EventDrive,
+    grammar::entry::top::{source_header, source_items},
+    parser::{Parser, closed_curlies},
+    sink::EventSink,
+};
+
+/// Runs parser chunks serially or in parallel on borrowed input.
+pub trait ChunkPar {
+    /// Call `f` exactly once for each index in `0..count`, in any order.
+    /// Wait for all calls to finish and return their results in index order.
+    fn map_chunks<T: Send>(&self, count: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T>;
+}
+
+/// Indexed execution on the calling thread, including on bootstrap hosts.
+pub struct SerialChunkPar;
+
+impl ChunkPar for SerialChunkPar {
+    fn map_chunks<T: Send>(&self, count: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+        let mut results = Vec::with_capacity(count);
+        for i in 0..count {
+            results.push(f(i));
+        }
+        results
+    }
+}
+
+// Roughly 100 KiB of events at the usual 3.1 events per input token.
+pub(super) const TARGET: usize = 4096;
+
+fn cuts(input: Tokens<'_>, start: usize, target: usize) -> Vec<usize> {
+    let mut cuts = vec![start];
+    let mut last = start;
+    let mut depth = 0usize;
+    for at in start..input.len() {
+        match input.kind(at) {
+            EOF => break,
+            T!['{'] if input.contextual_kind(at) == LAZY_BODY => (),
+            T!['('] | T!['['] | T!['{'] => {
+                depth += 1;
+                continue;
+            }
+            T![')'] | T![']'] => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            T!['}'] => depth = depth.saturating_sub(1),
+            T![;] => (),
+            _ => continue,
+        }
+        let next = at + 1;
+        if depth == 0 && next - last >= target && next < input.len() {
+            cuts.push(next);
+            last = next;
+        }
+    }
+    cuts.push(input.len());
+    cuts
+}
+
+pub(super) fn source<P: ChunkPar>(
+    input: Tokens<'_>,
+    outline: bool,
+    target: usize,
+    par: Option<&P>,
+    drive: &mut impl EventDrive,
+) {
+    let target = target.max(1);
+    let closed = par.map(|_| closed_curlies(input));
+    let sink = EventSink::for_tokens(target.min(input.len()));
+    let mut parser = Parser::chunk(input, outline, 0, sink, closed.as_deref());
+    // SOURCE_FILE is a list that can never be preceded or abandoned. Its
+    // children therefore have no forward-parent edges across these batches.
+    drive.enter_node(SOURCE_FILE);
+    source_header(&mut parser);
+    if let (Some(par), Some(closed)) = (par, closed.as_deref()) {
+        indexed(input, outline, target, par, closed, parser, drive);
+    } else {
+        // With no executor, observe real boundaries as we go. Reuse the same
+        // cursor, recovery cache and event allocation across all batches.
+        loop {
+            let goal = parser.token_index().saturating_add(target);
+            source_items(&mut parser, goal);
+            parser.flush(drive);
+            if parser.at(EOF) {
+                break;
+            }
+        }
+    }
+    drive.leave_node();
+}
+
+fn parse_chunk(
+    input: Tokens<'_>,
+    outline: bool,
+    closed: &[u64],
+    start: usize,
+    goal: usize,
+    previous: Option<SyntaxKind>,
+) -> (usize, EventSink) {
+    let mut sink = EventSink::for_tokens(goal - start);
+    sink.previous = previous;
+    let mut p = Parser::chunk(input, outline, start, sink, Some(closed));
+    source_items(&mut p, goal);
+    (p.token_index(), p.into_sink())
+}
+
+fn indexed(
+    input: Tokens<'_>,
+    outline: bool,
+    target: usize,
+    par: &impl ChunkPar,
+    closed: &[u64],
+    header: Parser<'_>,
+    drive: &mut impl EventDrive,
+) {
+    let mut cursor = header.token_index();
+    let mut prefix = header.into_sink();
+    prefix.flush(drive);
+    let mut previous = prefix.previous;
+    drop(prefix);
+    if input.kind(cursor) == EOF {
+        return;
+    }
+    let cuts = cuts(input, cursor, target);
+    let count = cuts.len() - 1;
+    let chunks = par.map_chunks::<(usize, EventSink)>(count, &|i: usize| {
+        let start = cuts[i];
+        let prior = if i == 0 {
+            previous
+        } else if input.contextual_kind(start - 1) == LAZY_BODY {
+            Some(T!['}'])
+        } else {
+            Some(input.kind(start - 1))
+        };
+        parse_chunk(input, outline, closed, start, cuts[i + 1], prior)
+    });
+    assert_eq!(chunks.len(), count, "ChunkPar must return one result per index");
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let goal = cuts[i + 1];
+        if cursor >= goal || input.kind(cursor) == EOF {
+            continue;
+        }
+        // Inductive certificate: only commit a run from the known next
+        // item with the actual last emitted token (including remaps).
+        let (end, mut sink) = if cuts[i] == cursor && chunk.1.previous == previous {
+            chunk
+        } else {
+            parse_chunk(input, outline, closed, cursor, goal, previous)
+        };
+        sink.flush(drive);
+        previous = sink.previous;
+        cursor = end;
+    }
+    debug_assert_eq!(input.kind(cursor), EOF);
+}

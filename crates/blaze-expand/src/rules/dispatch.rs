@@ -1,0 +1,211 @@
+//! First-token postings. Each hash slot names the first arm with that exact key.
+//! Links use arm + 1 so zero ends a list and also marks a vacant hash slot.
+
+use blaze_own::{AVec, Alloc, Vec};
+
+use super::{Arm, Def, First, Style, input::View};
+use crate::tokens::{Delim, TokenKind, hash_bytes, index, row_slot};
+
+/// Borrow spellings only during lookup. Identifiers have already lost their raw prefix.
+/// Literal kind and punctuation spacing are left to the matcher, as in `View::admits`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key<'a> {
+    Any,
+    Empty,
+    Ident(&'a [u8]),
+    Literal(&'a [u8]),
+    Punct(char),
+    Group(Delim),
+}
+
+impl<'a> Key<'a> {
+    fn token(kind: TokenKind, bytes: &'a [u8]) -> Self {
+        match kind {
+            TokenKind::Ident { .. } => Self::Ident(bytes),
+            TokenKind::Literal { .. } => Self::Literal(bytes),
+            TokenKind::Punct { char, .. } => Self::Punct(char),
+            TokenKind::Open(delim) => Self::Group(delim),
+            TokenKind::Close(_) => unreachable!("a checked input cannot start with a close"),
+        }
+    }
+
+    fn of(def: Def<'a>, first: First) -> Self {
+        match first {
+            First::Any => Self::Any,
+            First::Empty => Self::Empty,
+            First::Crate => Self::Ident(b"$crate"),
+            First::Token(tok) => Self::token(def.kind(tok), def.bytes(tok)),
+            First::Group(delim) => Self::Group(delim),
+        }
+    }
+
+    fn hash(self, style: Style) -> u64 {
+        let seed = 0x9e37_79b9_7f4a_7c15 ^ ((style as u64) << 8);
+        match self {
+            Self::Any => seed,
+            Self::Empty => seed ^ 1,
+            Self::Ident(bytes) => hash_bytes(seed ^ 2, bytes),
+            Self::Literal(bytes) => hash_bytes(seed ^ 3, bytes),
+            Self::Punct(ch) => hash_bytes(seed ^ 4, &(ch as u32).to_le_bytes()),
+            Self::Group(delim) => seed ^ (5 + delim as u64),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Links {
+    next: u32,
+    invisible: u32,
+}
+
+pub(super) struct Index<'a> {
+    heads: AVec<'a, u32>,
+    links: AVec<'a, Links>,
+    /// All fixed tokens admitted by an invisible input, in source order.
+    invisible: [u32; 3],
+    styles: u8,
+}
+
+impl<'a> Index<'a> {
+    pub(super) fn new_in(alloc: Alloc<'a>) -> Self {
+        Self {
+            heads: Vec::new_in(alloc),
+            links: Vec::new_in(alloc),
+            invisible: [0; 3],
+            styles: 0,
+        }
+    }
+
+    fn slot(&self, def: Def<'_>, arms: &[Arm], style: Style, key: Key<'_>) -> usize {
+        row_slot(&self.heads, key.hash(style), |idx| {
+            let arm = arms[idx];
+            arm.style == style && Key::of(def, arm.first) == key
+        })
+    }
+
+    pub(super) fn build(&mut self, def: Def<'_>, arms: &[Arm]) {
+        self.heads.clear();
+        self.links.clear();
+        self.invisible = [0; 3];
+        self.styles = 0;
+        if arms.is_empty() {
+            return;
+        }
+        let mut size = 2;
+        while size / 2 < arms.len() {
+            size *= 2;
+        }
+        self.heads.resize(size, 0);
+        self.links.resize(arms.len(), Links { next: 0, invisible: 0 });
+        // Prepending in reverse makes both lists strictly increasing without a sort.
+        for idx in (0..arms.len()).rev() {
+            let arm = arms[idx];
+            let style = arm.style as usize;
+            self.styles |= 1 << style;
+            let slot = self.slot(def, arms, arm.style, Key::of(def, arm.first));
+            let id = index(idx + 1);
+            self.links[idx].next = core::mem::replace(&mut self.heads[slot], id);
+            // First::Crate shares the ident bucket but never admits an invisible group.
+            if matches!(arm.first, First::Token(_) | First::Group(Delim::Invisible)) {
+                self.links[idx].invisible = core::mem::replace(&mut self.invisible[style], id);
+            }
+        }
+    }
+
+    pub(super) fn has(&self, style: Style) -> bool {
+        self.styles & (1 << style as usize) != 0
+    }
+
+    pub(super) fn candidates(
+        &self,
+        def: Def<'_>,
+        arms: &[Arm],
+        style: Style,
+        view: &View<'_, '_>,
+    ) -> Candidates<'_> {
+        let key = if view.top().is_empty() {
+            Key::Empty
+        } else {
+            Key::token(view.kind(0), view.bytes(0))
+        };
+        let invisible = key == Key::Group(Delim::Invisible);
+        let fixed = if invisible {
+            self.invisible[style as usize]
+        } else {
+            self.heads[self.slot(def, arms, style, key)]
+        };
+        Candidates {
+            links: &self.links,
+            any: self.heads[self.slot(def, arms, style, Key::Any)],
+            fixed,
+            invisible,
+        }
+    }
+}
+
+/// Merge two disjoint ordered lists without borrowing the mutable input window.
+pub(super) struct Candidates<'a> {
+    links: &'a [Links],
+    any: u32,
+    fixed: u32,
+    invisible: bool,
+}
+
+impl Candidates<'_> {
+    pub(super) fn next(&mut self) -> Option<usize> {
+        if self.fixed == 0 || (self.any != 0 && self.any < self.fixed) {
+            let idx = self.any.checked_sub(1)? as usize;
+            self.any = self.links[idx].next;
+            Some(idx)
+        } else {
+            let idx = (self.fixed - 1) as usize;
+            let link = self.links[idx];
+            self.fixed = if self.invisible { link.invisible } else { link.next };
+            Some(idx)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::DefTok;
+    use crate::{Call, CallSite, Edition, lex};
+
+    #[test]
+    fn colliding_spellings_keep_distinct_ordered_postings() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let edition = Edition::E2021;
+        let body = lex("a b c d e f g h i", edition, alloc).expect("nine identifiers");
+        let def = Def { body: &body, params: None };
+        let style = Style::FnLike;
+        // Four arms use eight slots. Nine distinct spellings force a probe collision.
+        let mut seen = [None; 8];
+        let (a, b) = (0..body.len()).find_map(|idx| {
+            let key = Key::Ident(body.bytes_at(idx));
+            let slot = (key.hash(style) & 7) as usize;
+            seen[slot].replace(idx).map(|prev| (prev, idx))
+        }).expect("more keys than slots");
+        let arm = |first| Arm {
+            style, locs: 0, ops: 0, ops_end: 0, binders: 0, names: 0, first,
+        };
+        let fixed = |at| arm(First::Token(DefTok(index(at))));
+        let arms = [fixed(a), arm(First::Any), fixed(b), fixed(a)];
+        let mut table = Index::new_in(alloc);
+        table.build(def, &arms);
+        assert_eq!(table.heads.len(), seen.len());
+        assert!(!table.has(Style::Derive));
+        crate::frame::task(crate::frame::Tag::Expand, |frame| {
+            for (at, expected) in [(a, &[0, 1, 3][..]), (b, &[1, 2][..])] {
+                let input = lex(body.text_at(at), edition, alloc).expect("identifier");
+                let call = Call::fn_like(&input, CallSite::root(edition));
+                let view = View::new_in(&call, frame).expect("balanced input");
+                let mut candidates = table.candidates(def, &arms, style, &view);
+                for &idx in expected {
+                    assert_eq!(candidates.next(), Some(idx));
+                }
+                assert_eq!(candidates.next(), None);
+            }
+        });
+    }
+}

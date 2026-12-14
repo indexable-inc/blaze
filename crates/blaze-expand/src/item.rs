@@ -296,6 +296,9 @@ impl<'a> ItemAttrs<'a> {
     /// ([`crate::same_path`]), so an item of a file's text and one an expansion wrote are found
     /// alike, a `$crate` head held as one token, as a `$` then `crate`, or rendered `crate`.
     pub fn attr_is(&self, attr: Range<u32>, path: &TokenStream<'_>) -> bool {
+        if attr.end as usize > self.item.len() || attr.end.saturating_sub(attr.start) < 3 {
+            return false;
+        }
         // `#`, `[`, then the path (inside the invisible groups that are all of a `$m:meta`).
         let meta = meta_at(&self.item, attr.start as usize + 1, attr.end as usize - 1);
         let start = meta.start;
@@ -350,14 +353,18 @@ fn outer_attr(item: &TokenStream<'_>, at: usize) -> Option<usize> {
 /// `#[cfg(x)]`): its tokens without the invisible groups that are all of it, as `#[$attr]`
 /// writes a `$attr:meta` fragment (libc's `s!`, pin-project-lite).
 fn meta_at(item: &TokenStream<'_>, open: usize, close: usize) -> Range<usize> {
-    let mut meta = open + 1..close;
-    while meta.len() >= 2
-        && item.tokens()[meta.start].kind == TokenKind::Open(Delim::Invisible)
-        && item.close_of(meta.start) == Some(meta.end - 1)
-    {
-        meta = meta.start + 1..meta.end - 1;
-    }
-    meta
+    item.peel_invisible(open + 1..close)
+}
+
+#[cfg(test)]
+#[test]
+fn attr_is_rejects_ranges_outside_the_item() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let item = ItemAttrs::new(crate::lex("#[a] struct S;", Edition::E2021, alloc).expect("item"));
+    let path = crate::lex("a", Edition::E2021, alloc).expect("path");
+    assert!(item.attr_is(0..4, &path));
+    assert!(!item.attr_is(0..0, &path));
+    assert!(!item.attr_is(0..u32::MAX, &path));
 }
 
 /// Whether the `#[cfg(pred)]` at `at` holds, `meta` its `cfg(pred)`.
@@ -512,16 +519,14 @@ fn derive_input<'a, E>(
                 let mut kept: AVec<'a, Range<u32>> = Vec::new_in(alloc);
                 let mut removed = false;
                 for meta in metas.iter() {
-                    if derive_meta(&copy, meta.clone(), alloc).is_some() {
+                    // Read a forwarded `$m:meta` inside its wrappers. Keep the
+                    // original range, including wrappers, for inert attributes.
+                    let inner = copy.peel_invisible(meta.start as usize..meta.end as usize);
+                    if derive_meta(&copy, index(inner.start)..index(inner.end), alloc).is_some() {
                         continue;
                     }
-                    let is_cfg = matches!(copy.tokens()[meta.start as usize].kind, TokenKind::Ident { .. })
-                        && copy.text_at(meta.start as usize) == "cfg"
-                        && meta.end - meta.start >= 2;
-                    if is_cfg {
-                        let inside = meta.start as usize + 2..meta.end as usize - 1;
-                        removed |= !cfg_predicate_at_with_version(&copy, inside, cfg_version, alloc, atom)
-                            .map_err(|error| ItemAttrsError::Cfg { token: index(at), error })?;
+                    if meta_name(&copy, &inner) == "cfg" {
+                        removed = !cfg_holds(&copy, at, inner, cfg_version, alloc, atom)?;
                         if removed {
                             break;
                         }
@@ -571,4 +576,38 @@ fn derive_input<'a, E>(
         out.push_from(item, t)?;
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+#[test]
+fn field_cfg_attr_applies_forwarded_metas() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let edition = Edition::E2021;
+    let ctx = Ctx::root(edition);
+    let template = crate::lex("struct S { #[cfg_attr(on, fragment)] x: u8, y: u8 }", edition, alloc)
+        .expect("item");
+    for (meta, keep) in [("cfg(off)", false), ("cfg(on)", true), ("derive(Clone)", true)] {
+        let mut item = TokenStream::new_in(alloc);
+        for at in 0..template.len() {
+            if template.text_at(at) == "fragment" {
+                let fragment = crate::lex(meta, edition, alloc).expect("meta");
+                item.open(Delim::Invisible, ctx).expect("open");
+                for i in 0..fragment.len() {
+                    item.push_from(&fragment, i).expect("copy meta");
+                }
+                item.close(Delim::Invisible, ctx).expect("close");
+            } else {
+                item.push_from(&template, at).expect("copy item");
+            }
+        }
+        let derives = ItemAttrs::new(item)
+            .derives(&mut |name, _| Ok::<bool, ()>(name == "on"))
+            .expect("attributes apply")
+            .expect("the struct stays");
+        let input = &derives.input;
+        let has = |name: &str| input.tokens().iter().any(|token| input.text_of(token) == name);
+        assert_eq!(has("x"), keep);
+        assert!(has("y"));
+        assert!(!has("cfg_attr") && !has("cfg") && !has("derive"));
+    }
 }

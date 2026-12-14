@@ -1,6 +1,5 @@
-//! A call's tokens as the matcher reads them: one flat array over the call's streams, each
-//! group's close found once, and the parser's words of every token made once a call, so a
-//! fragment's parse reads a slice of them.
+//! A borrowed view of the call. Delimiter validation indexes the groups once, and fragment
+//! parses build parser words only for the windows they read.
 
 use crate::frame::Frame;
 use blaze_own::{Alloc, Vec};
@@ -8,26 +7,33 @@ use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 use parser::{PrefixEntryPoint, Step, SyntaxKind, T, Tokens};
 
-use super::{At, CallError, Def, DefTok, Engine, First, Msg, SITE, Style};
+use super::{At, CallError, Def, DefTok, Engine, First, Msg, SITE};
 use crate::{
-    call::Call,
+    call::{Call, CallKind, Checked},
+    error::{ExpandError, Stream, StreamError, Table},
     expansion::TokenOrigin,
     tokens::{Delim, Edition, LitKind, Raw, Spacing, TokenKind, TokenStream, WholeText, parser_edition},
 };
 
 /// Where a token of the view is from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Src {
+enum Src {
     Input(u32),
     Args(u32),
     /// The parentheses an `attr(..)` rule's input is put in.
     Made,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Tok {
-    pub(crate) kind: TokenKind,
-    pub(crate) src: Src,
+/// One row of matching metadata. The token itself stays in its original stream.
+#[derive(Clone, Copy)]
+struct Position {
+    close: u32,
+    suffix: u32,
+}
+
+fn record_pair(positions: &mut [Position], open: u32, close: u32) {
+    positions[open as usize].close = close;
+    positions[close as usize].suffix = 0;
 }
 
 /// One level of the view: the tokens `at..end`, the inside of one group.
@@ -43,12 +49,15 @@ impl Level {
     }
 }
 
-/// A call's input as one flat array of tokens.
+/// The logical sequence is either the input alone, or `( args ) ( input )`. The four
+/// parentheses have no source stream and carry the call site's edition.
 pub(crate) struct View<'c, 'f> {
-    call: &'c Call<'c>,
-    toks: Guarded<'f, CapVec<Tok>>,
-    /// For a token that opens a group, the index of its close; else unused.
-    close: Guarded<'f, CapVec<u32>>,
+    _checked: Checked,
+    input: &'c TokenStream<'c>,
+    args: Option<&'c TokenStream<'c>>,
+    input_start: u32,
+    len: u32,
+    positions: Guarded<'f, CapVec<Position>>,
     site: Edition,
     /// The parser's words of the window a fragment is parsed in, then [`Tokens::PAD`] words
     /// `EOF`: made for the window's tokens alone, so a parse costs by the fragment's length,
@@ -57,69 +66,91 @@ pub(crate) struct View<'c, 'f> {
 }
 
 impl<'c, 'f> View<'c, 'f> {
-    /// The tokens an arm of `style` matches: an attribute's arguments and item as two
-    /// parenthesized groups, else the input.
-    pub(crate) fn new_in(call: &'c Call<'c>, style: Style, frame: &'f Frame) -> View<'c, 'f> {
+    /// Derive both the layout and the streams to index from the same call.
+    pub(crate) fn new_in(
+        call: &Call<'c>,
+        frame: &'f Frame,
+    ) -> Result<View<'c, 'f>, ExpandError> {
         with alloc = Alloc::of(frame) {
-            Self::new(call, style, frame)
+            Self::new(call, frame)
         }
     }
 
-    fn new(call: &'c Call<'c>, style: Style, frame: &'f Frame) -> View<'c, 'f> using alloc: Alloc<'f> {
+    fn new(
+        call: &Call<'c>,
+        frame: &'f Frame,
+    ) -> Result<View<'c, 'f>, ExpandError> using alloc: Alloc<'f> {
         let input = call.input();
         let args = call.attr_args();
-        let extra = match style {
-            Style::Attr => 4 + args.map_or(0, TokenStream::len),
-            _ => 0,
+        let extra = match call.kind {
+            CallKind::Attr { .. } => 4 + args.map_or(0, TokenStream::len) as u64,
+            CallKind::FnLike { .. } | CallKind::Derive { .. } => 0,
         };
-        let len = input.len() + extra;
-        let mut token_storage = guard(CapVec::with_capacity(len), alloc);
-        let toks = &mut token_storage.0;
-        let made = |kind| Tok { kind, src: Src::Made };
-
-        fn stream(toks: &mut CapVec<Tok>, stream: &TokenStream<'_>, args: bool) using alloc: Alloc<'_> {
-            for (at, token) in stream.tokens().iter().enumerate() {
-                let at = crate::tokens::index(at);
-                let src = if args { Src::Args(at) } else { Src::Input(at) };
-                toks.push(Tok { kind: token.kind, src });
-            }
+        // Each stream fits separately. A combined attribute view must fit as well.
+        let Ok(len) = u32::try_from(input.len() as u64 + extra) else {
+            call.check()?;
+            return Err(ExpandError::Stream {
+                stream: None,
+                error: StreamError::TooLarge { table: Table::Tokens },
+            });
+        };
+        let input_start = (extra as u32).saturating_sub(1);
+        let row = Position { close: super::NONE, suffix: 1 };
+        let mut positions = guard(CapVec::from_elem(row, len as usize), alloc);
+        // Check the input first, even though the arguments precede it in the logical view.
+        // Answers are validated in order too, but are never visible to the matcher.
+        let checked = call.check_groups(|stream, open, close| {
+            let base = match stream {
+                Stream::Input => input_start,
+                Stream::AttrArgs => 1,
+                Stream::Answer(_) => return,
+                Stream::Def | Stream::Params | Stream::Produced => unreachable!("not call streams"),
+            };
+            record_pair(&mut positions.0, base + open, base + close);
+        })?;
+        if input_start != 0 {
+            record_pair(&mut positions.0, 0, input_start - 2);
+            record_pair(&mut positions.0, input_start - 1, len - 1);
         }
-        match style {
-            Style::Attr => {
-                toks.push(made(TokenKind::Open(Delim::Paren)));
-                if let Some(args) = args {
-                    stream(toks, args, true);
-                }
-                toks.push(made(TokenKind::Close(Delim::Paren)));
-                toks.push(made(TokenKind::Open(Delim::Paren)));
-                stream(toks, input, false);
-                toks.push(made(TokenKind::Close(Delim::Paren)));
-            }
-            Style::FnLike | Style::Derive => stream(toks, input, false),
+        // Non-close tokens count once. Subtracting two suffixes counts any nested level.
+        let mut suffix = 0;
+        for pos in positions.0.iter_mut().rev() {
+            suffix += pos.suffix;
+            pos.suffix = suffix;
         }
-        let mut close = guard(CapVec::from_elem(super::NONE, toks.len()), alloc);
-        let mut open = guard(CapVec::new(), alloc);
-        for (at, tok) in toks.iter().enumerate() {
-            match tok.kind {
-                TokenKind::Open(_) => open.0.push(at),
-                TokenKind::Close(_) => {
-                    let start = open.0.pop().expect("the call's streams were checked balanced (`Checked`)");
-                    close.0[start] = crate::tokens::index(at);
-                }
-                _ => {}
-            }
-        }
-        View {
-            call,
-            toks: token_storage,
-            close,
+        Ok(View {
+            _checked: checked,
+            input,
+            args,
+            input_start,
+            len,
+            positions,
             site: call.site.edition,
             window: Vec::new_in(frame),
-        }
+        })
     }
 
     pub(crate) fn len(&self) -> u32 {
-        crate::tokens::index(self.toks.0.len())
+        self.len
+    }
+
+    pub(crate) fn remaining(&self, level: Level) -> usize {
+        let suffix = |at: u32| {
+            if at == self.len { 0 } else { self.positions.0[at as usize].suffix }
+        };
+        if level.is_empty() { 0 } else { (suffix(level.at) - suffix(level.end)) as usize }
+    }
+
+    fn src(&self, at: u32) -> Src {
+        if self.input_start == 0 {
+            Src::Input(at)
+        } else if at >= self.input_start && at < self.len - 1 {
+            Src::Input(at - self.input_start)
+        } else if at > 0 && at < self.input_start - 2 {
+            Src::Args(at - 1)
+        } else {
+            Src::Made
+        }
     }
 
     /// The whole input: the top level.
@@ -128,12 +159,17 @@ impl<'c, 'f> View<'c, 'f> {
     }
 
     pub(crate) fn kind(&self, at: u32) -> TokenKind {
-        self.toks.0[at as usize].kind
+        match self.src(at) {
+            Src::Input(i) => self.input.tokens()[i as usize].kind,
+            Src::Args(i) => self.args().tokens()[i as usize].kind,
+            Src::Made if at == 0 || at == self.input_start - 1 => TokenKind::Open(Delim::Paren),
+            Src::Made => TokenKind::Close(Delim::Paren),
+        }
     }
 
     /// The close of the group opened at `at`.
     pub(crate) fn close_of(&self, at: u32) -> u32 {
-        self.close.0[at as usize]
+        self.positions.0[at as usize].close
     }
 
     /// The inside of the group opened at `at`.
@@ -150,8 +186,8 @@ impl<'c, 'f> View<'c, 'f> {
     }
 
     pub(crate) fn text(&self, at: u32) -> &'c str {
-        match self.toks.0[at as usize].src {
-            Src::Input(i) => self.call.input().text_at(i as usize),
+        match self.src(at) {
+            Src::Input(i) => self.input.text_at(i as usize),
             Src::Args(i) => self.args().text_at(i as usize),
             Src::Made => "",
         }
@@ -159,8 +195,8 @@ impl<'c, 'f> View<'c, 'f> {
 
     /// [`View::text`] as bytes: what a match compares (a copy writes [`View::whole`]).
     pub(crate) fn bytes(&self, at: u32) -> &'c [u8] {
-        match self.toks.0[at as usize].src {
-            Src::Input(i) => self.call.input().bytes_at(i as usize),
+        match self.src(at) {
+            Src::Input(i) => self.input.bytes_at(i as usize),
             Src::Args(i) => self.args().bytes_at(i as usize),
             Src::Made => b"",
         }
@@ -168,20 +204,20 @@ impl<'c, 'f> View<'c, 'f> {
 
     /// [`View::text`] as a [`WholeText`]: what a copy writes, with no UTF-8 check.
     pub(crate) fn whole(&self, at: u32) -> WholeText<'c> {
-        match self.toks.0[at as usize].src {
-            Src::Input(i) => self.call.input().whole_at(i as usize),
+        match self.src(at) {
+            Src::Input(i) => self.input.whole_at(i as usize),
             Src::Args(i) => self.args().whole_at(i as usize),
             Src::Made => WholeText::of(""),
         }
     }
 
     fn args(&self) -> &'c TokenStream<'c> {
-        self.call.attr_args().expect("a token of the arguments is of an attribute call")
+        self.args.expect("a token of the arguments is of an attribute call")
     }
 
     pub(crate) fn edition(&self, at: u32) -> Edition {
-        let (stream, i) = match self.toks.0[at as usize].src {
-            Src::Input(i) => (self.call.input(), i),
+        let (stream, i) = match self.src(at) {
+            Src::Input(i) => (self.input, i),
             Src::Args(i) => (self.args(), i),
             Src::Made => return self.site,
         };
@@ -190,7 +226,7 @@ impl<'c, 'f> View<'c, 'f> {
 
     /// The origin of the token at `at` where an output token or a diagnostic names it.
     pub(crate) fn origin(&self, at: u32) -> TokenOrigin {
-        match self.toks.0[at as usize].src {
+        match self.src(at) {
             Src::Input(i) => TokenOrigin::Input(i),
             Src::Args(i) => TokenOrigin::AttrArgs(i),
             Src::Made => SITE,
@@ -667,6 +703,74 @@ mod tests {
     use super::*;
     use crate::{CallSite, Ctx, DefAt, DefSite, Export, LocalInner, MacroDefinition, lex};
 
+    #[test]
+    fn attribute_segments_keep_stream_indices_and_count_each_non_close_once() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let args = lex("[x]", Edition::E2021, alloc).expect("arguments lex");
+        let item = lex("{y}", Edition::E2021, alloc).expect("item lexes");
+        let site = CallSite::root(Edition::E2021);
+        crate::frame::task(crate::frame::Tag::Expand, |frame| {
+            let call = Call::attr(Some(&args), &item, site);
+            let view = View::new_in(&call, frame).expect("balanced streams");
+            assert_eq!(view.len(), 10);
+            assert_eq!((view.close_of(0), view.close_of(1)), (4, 3));
+            assert_eq!((view.close_of(5), view.close_of(6)), (9, 8));
+            for at in [0, 4, 5, 9] {
+                assert_eq!(view.origin(at), SITE);
+                assert_eq!(view.edition(at), site.edition);
+            }
+            assert_eq!((view.text(2), view.origin(2)), ("x", TokenOrigin::AttrArgs(1)));
+            assert_eq!((view.text(7), view.origin(7)), ("y", TokenOrigin::Input(1)));
+            for at in 0..=view.len() {
+                for end in at..=view.len() {
+                    let n = (at..end).filter(|&i| !matches!(view.kind(i), TokenKind::Close(_))).count();
+                    assert_eq!(view.remaining(Level { at, end }), n);
+                }
+            }
+            let bare = Call::attr(None, &item, site);
+            let bare = View::new_in(&bare, frame).expect("empty arguments");
+            assert_eq!(bare.close_of(0), 1);
+            assert_eq!(bare.origin(4), TokenOrigin::Input(1));
+        });
+    }
+
+    #[test]
+    fn validation_reports_the_input_before_the_earlier_argument_segment() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let site = CallSite::root(Edition::E2021);
+        let mut args = TokenStream::new_in(alloc);
+        args.push(TokenKind::Close(Delim::Brace), "", site.ctx).expect("token fits");
+        let mut item = TokenStream::new_in(alloc);
+        item.push(TokenKind::Open(Delim::Bracket), "", site.ctx).expect("token fits");
+        item.push(TokenKind::Close(Delim::Paren), "", site.ctx).expect("token fits");
+        let call = Call::attr(Some(&args), &item, site);
+        crate::frame::task(crate::frame::Tag::Expand, |frame| {
+            assert_eq!(
+                View::new_in(&call, frame).err(),
+                Some(ExpandError::Unbalanced { stream: Stream::Input, token: 1 })
+            );
+        });
+    }
+
+    #[test]
+    fn answers_are_checked_but_never_indexed_into_the_input() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let site = CallSite::root(Edition::E2021);
+        let input = TokenStream::new_in(alloc);
+        let good = lex("([x])", site.edition, alloc).expect("answer lexes");
+        let mut bad = TokenStream::new_in(alloc);
+        bad.open(Delim::Brace, site.ctx).expect("token fits");
+        let answers = [&good, &bad];
+        let mut call = Call::fn_like(&input, site);
+        call.eager.answers = &answers;
+        crate::frame::task(crate::frame::Tag::Expand, |frame| {
+            assert_eq!(
+                View::new_in(&call, frame).err(),
+                Some(ExpandError::Unbalanced { stream: Stream::Answer(1), token: 1 })
+            );
+        });
+    }
+
     /// The Reference, "Macros By Example", "Transcribing": "When matching, no lookahead is
     /// performed; if the compiler cannot unambiguously determine how to parse the macro
     /// invocation one token at a time, then it is an error." A fragment is so decided by the
@@ -700,7 +804,7 @@ mod tests {
         let call = Call::fn_like(&input, site);
         crate::frame::task(crate::frame::Tag::Expand, |frame| {
             let mut engine = Engine::new_in(&program, Def::of(&def), frame);
-            let mut view = View::new_in(&call, Style::FnLike, frame);
+            let mut view = View::new_in(&call, frame).expect("balanced input");
             let top = view.top();
             let (end, error, _) = view.parse_fragment(&mut engine, PrefixEntryPoint::Vis, top);
             assert_eq!((end, error.is_none()), (4, true), "`pub(crate)` is the `vis`");

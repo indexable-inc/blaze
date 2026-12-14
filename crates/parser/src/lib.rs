@@ -1,24 +1,8 @@
 //! The Rust parser.
 //!
-//! NOTE: The crate is undergoing refactors, don't believe everything the docs
-//! say :-)
-//!
-//! The parser doesn't know about concrete representation of tokens
-//! and syntax trees. Abstract [`Input`] and [`Output`] traits are
-//! used to provide tokens instead. As a consequence, this crate does
-//! not contain a lexer.
-//!
-//! The [`Parser`] struct from the [`parser`] module is a cursor into the
-//! sequence of tokens.  Parsing routines use [`Parser`] to inspect current
-//! state and advance the parsing.
-//!
-//! The actual parsing happens in the [`grammar`] module.
-//!
-//! Tests for this crate live in the `syntax` crate.
-//!
-//! [`Parser`]: crate::parser::Parser
+//! The grammar reads borrowed [`Tokens`] and produces [`Output`] or drives a
+//! [`TreeSink`] with trivia from [`LexedStr`].
 
-#![allow(rustdoc::private_intra_doc_links)]
 #![deny(unsafe_code)]
 // `#[expect(blaze::..)]` names blaze's own lints; inert under rustc.
 #![feature(register_tool)]
@@ -42,6 +26,7 @@ pub(crate) use blaze_mem::scratch;
 pub(crate) mod scratch;
 mod shortcuts;
 mod sink;
+pub mod split;
 mod syntax_kind;
 mod token_set;
 pub mod token_key;
@@ -66,6 +51,7 @@ pub use crate::{
     output::{OutlineStep, Output, Step},
     shortcuts::{Joiner, Joins, OutlineStrStep, StrStep, TreeSink},
     sink::{Done, Message, Sink},
+    split::{ChunkPar, SerialChunkPar, split_top_level_chunks},
     syntax_kind::SyntaxKind,
 };
 
@@ -112,13 +98,24 @@ pub enum TopEntryPoint {
 
 impl TopEntryPoint {
     pub fn parse<'t>(&self, input: impl Into<Tokens<'t>>) -> Output {
-        self.parse_with(input.into(), false)
+        self.parse_with(input.into(), false, split::TARGET, None::<&SerialChunkPar>)
+    }
+
+    /// Parse a source file in batches of roughly `target_tokens` non-trivia tokens.
+    /// A goal of zero or one tries every candidate. Other entries parse directly.
+    pub fn parse_chunked<'t>(
+        &self,
+        input: impl Into<Tokens<'t>>,
+        target_tokens: usize,
+        par: &impl ChunkPar,
+    ) -> Output {
+        self.parse_with(input.into(), false, target_tokens, Some(par))
     }
 
     /// As [`TopEntryPoint::parse`], as an outline: each `fn` item's body a lazy node
     /// ([`OutlineStep::Lazy`], [`lazy_block_len`]) when it can be one, else parsed in full.
     pub fn parse_outline<'t>(&self, input: impl Into<Tokens<'t>>) -> Output {
-        self.parse_with(input.into(), true)
+        self.parse_with(input.into(), true, split::TARGET, None::<&SerialChunkPar>)
     }
 
     /// Run one grammar invocation to produce both resolved [`Output`] and a caller's projection.
@@ -145,17 +142,33 @@ impl TopEntryPoint {
     ) -> bool {
         #[cfg(feature = "trace")]
         let _p = blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse_into_tree", ?self, outline).entered();
-        let entry_point = self.entry_fn();
         let input = input.into();
-        let mut p = match outline {
-            true => parser::Parser::new_outline(input),
-            false => parser::Parser::new(input),
-        };
-        entry_point(&mut p);
-        let (events, errors) = p.finish();
-        let mut drive = shortcuts::TriviaDrive::new(lexed, sink);
-        event::process_into(events, errors, &mut drive);
-        drive.finish()
+        if *self == Self::SourceFile && input.len() >= split::TARGET {
+            return drive_tree(lexed, sink, |drive| {
+                split::source(input, outline, split::TARGET, None::<&SerialChunkPar>, drive);
+            });
+        }
+        Reparser(self.entry_fn()).parse_into_tree(input, lexed, outline, sink)
+    }
+
+    /// Like [`Self::parse_into_tree`], with the indexed execution policy of
+    /// [`Self::parse_chunked`]. Only the caller's thread touches the sink.
+    pub fn parse_into_tree_chunked<'t, S: TreeSink>(
+        &self,
+        input: impl Into<Tokens<'t>>,
+        lexed: &LexedStr<'_>,
+        outline: bool,
+        sink: &mut S,
+        target_tokens: usize,
+        par: &impl ChunkPar,
+    ) -> bool {
+        if *self != Self::SourceFile {
+            return self.parse_into_tree(input, lexed, outline, sink);
+        }
+        let input = input.into();
+        drive_tree(lexed, sink, |drive| {
+            split::source(input, outline, target_tokens, Some(par), drive);
+        })
     }
 
     fn entry_fn<S: Sink>(&self) -> fn(&'_ mut parser::Parser<'_, S>) {
@@ -170,18 +183,24 @@ impl TopEntryPoint {
         }
     }
 
-    fn parse_with(&self, input: Tokens<'_>, outline: bool) -> Output {
+    fn parse_with<P: ChunkPar>(
+        &self,
+        input: Tokens<'_>,
+        outline: bool,
+        target: usize,
+        par: Option<&P>,
+    ) -> Output {
         #[cfg(feature = "trace")]
         let _p =
             blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse", ?self, outline).entered();
-        let entry_point = self.entry_fn();
-        let mut p = match outline {
-            true => parser::Parser::new_outline(input),
-            false => parser::Parser::new(input),
+        let res = if *self == Self::SourceFile && (par.is_some() || input.len() >= target) {
+            let mut output = Output::with_event_capacity(input.len() * 3);
+            split::source(input, outline, target, par, &mut output);
+            output
+        } else {
+            let entry = Reparser(self.entry_fn());
+            if outline { entry.parse_outline(input) } else { entry.parse(input) }
         };
-        entry_point(&mut p);
-        let (events, errors) = p.finish();
-        let res = event::process(events, errors);
 
         if cfg!(debug_assertions) {
             let mut depth = 0;
@@ -329,10 +348,8 @@ impl Reparser {
             false => parser::Parser::new(tokens),
         };
         r(&mut p);
-        let (events, errors) = p.finish();
-        let mut drive = shortcuts::TriviaDrive::new(lexed, sink);
-        event::process_into(events, errors, &mut drive);
-        drive.finish()
+        let (mut events, errors) = p.finish();
+        drive_tree(lexed, sink, |drive| event::process_into(&mut events, errors, drive))
     }
 
     fn parse_with(self, mut p: parser::Parser<'_>) -> Output {
@@ -341,4 +358,14 @@ impl Reparser {
         let (events, errors) = p.finish();
         event::process(events, errors)
     }
+}
+
+fn drive_tree<S: TreeSink>(
+    lexed: &LexedStr<'_>,
+    sink: &mut S,
+    emit: impl FnOnce(&mut shortcuts::TriviaDrive<'_, '_, S>),
+) -> bool {
+    let mut drive = shortcuts::TriviaDrive::new(lexed, sink);
+    emit(&mut drive);
+    drive.finish()
 }

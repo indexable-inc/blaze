@@ -25,6 +25,10 @@ impl<'d> Prepared<'d> {
     pub fn def(&self) -> &'d MacroDefinition<'d> {
         self.def
     }
+
+    pub(crate) fn rules_program(&self) -> &rules::Program<'d> {
+        self.program.as_ref().expect("`prepare` compiles a declarative definition")
+    }
 }
 
 /// Compiles a declarative definition's rules; other kinds have nothing to prepare. A definition
@@ -68,18 +72,21 @@ pub fn expand_prepared<'a>(
     {
         return Err(ExpandError::Unsealed { stream: Stream::Params });
     }
-    let checked = call.check()?;
     if let Some(shape) = def.kind().shape()
         && shape != call.shape()
     {
+        // Stream errors take precedence even when no matcher will run.
+        call.check()?;
         return Err(ExpandError::WrongCallKind { def: shape, call: call.shape() });
+    }
+    // Only the matcher combines validation with indexing the call's groups.
+    if prepared.program.is_none() {
+        call.check()?;
     }
     let mut out = Out { exp: Expansion::new_in(alloc), def, call, alloc };
     match def.kind() {
         MacroKind::Rules | MacroKind::Macro2 => {
-            let program =
-                prepared.program.as_ref().expect("`prepare` compiles a declarative definition");
-            rules::expand(program, &mut out, checked)?;
+            rules::expand(prepared.rules_program(), &mut out)?;
         }
         MacroKind::BuiltinFn(which) => {
             if let builtin::Step::Needs(calls) = builtin::expand(which, &mut out, cx)? {

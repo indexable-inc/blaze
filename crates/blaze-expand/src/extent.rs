@@ -278,20 +278,91 @@ impl Tree<'_> {
     }
 }
 
+/// Invisible delimiters at one token boundary. The prefix depth is signed
+/// so a malformed stream with extra closes still gives a typed refusal.
+#[derive(Clone, Copy)]
+struct Boundary {
+    depth: i64,
+    parent: u32,
+    /// Consecutive opens to the left and closes to the right.
+    opens: u32,
+    closes: u32,
+    /// First visible token at or after this boundary.
+    visible: u32,
+}
+
+fn boundaries<'a>(tokens: &[Token], alloc: Alloc<'a>) -> AVec<'a, Boundary> {
+    let mut rows = Vec::with_capacity_in(tokens.len() + 1, alloc);
+    let mut row = Boundary { depth: 0, parent: ROOT, opens: 0, closes: 0, visible: 0 };
+    for (at, t) in tokens.iter().enumerate() {
+        rows.push(row);
+        match t.kind {
+            TokenKind::Open(Delim::Invisible) => {
+                row.depth += 1;
+                row.parent = index(at);
+                row.opens += 1;
+            }
+            TokenKind::Close(Delim::Invisible) => {
+                row.depth -= 1;
+                if row.parent != ROOT {
+                    row.parent = rows[row.parent as usize].parent;
+                }
+                row.opens = 0;
+            }
+            _ => row.opens = 0,
+        }
+    }
+    row.visible = index(tokens.len());
+    rows.push(row);
+    for at in (0..tokens.len()).rev() {
+        let next = rows[at + 1];
+        match tokens[at].kind {
+            TokenKind::Open(Delim::Invisible) => rows[at].visible = next.visible,
+            TokenKind::Close(Delim::Invisible) => {
+                rows[at].visible = next.visible;
+                rows[at].closes = next.closes + 1;
+            }
+            _ => rows[at].visible = index(at),
+        }
+    }
+    rows
+}
+
 /// A stream's parser words: what every extent of it is read from, converted once.
 pub struct Words<'s, 'a> {
     tokens: &'s [Token],
     words: ParserWords<'a>,
-    /// Whether the stream holds an invisible group at all: else no range needs closing.
-    invisible: bool,
+    /// Inverse of word_at, empty for the identity mapping.
+    first: AVec<'a, u32>,
+    /// No boundary storage or range adjustment for ordinary streams.
+    invisible: Option<AVec<'a, Boundary>>,
 }
 
 impl<'s, 'a> Words<'s, 'a> {
     /// Prepare a token stream for repeated syntax extent reads.
     pub fn new(stream: &'s TokenStream<'_>, alloc: Alloc<'a>) -> Words<'s, 'a> {
         let tokens = stream.tokens();
-        let invisible = tokens.iter().any(|t| t.kind == TokenKind::Open(Delim::Invisible));
-        Words { tokens, words: parser_words(stream, alloc), invisible }
+        let words = parser_words(stream, alloc);
+        let count = words.word_at[tokens.len()] as usize;
+        let mut first = Vec::new_in(alloc);
+        if count != tokens.len() {
+            first.reserve(count + 1);
+            for (at, &word) in words.word_at.iter().enumerate() {
+                if first.len() == word as usize {
+                    first.push(index(at));
+                }
+            }
+        }
+        // Each token starts at most one word. Invisible groups and joined
+        // lifetimes are the only reasons this mapping can be shorter.
+        let invisible = if count != tokens.len()
+            && tokens.iter().any(|t| matches!(t.kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)))
+        {
+            Some(boundaries(tokens, alloc))
+        } else {
+            None
+        };
+        Words { tokens, words, first, invisible }
     }
 
     /// The word the token `at` starts (the next one, for an invisible delimiter).
@@ -301,32 +372,36 @@ impl<'s, 'a> Words<'s, 'a> {
 
     /// The first token whose word is `word` or later.
     fn token_at(&self, word: usize) -> usize {
-        self.words.word_at.partition_point(|&w| (w as usize) < word).min(self.tokens.len())
+        if self.first.is_empty() {
+            word.min(self.tokens.len())
+        } else {
+            self.first.get(word).map_or(self.tokens.len(), |&at| at as usize)
+        }
     }
 
-    fn is(&self, at: usize, kind: TokenKind) -> bool {
-        self.tokens.get(at).is_some_and(|t| t.kind == kind)
+    fn visible(&self, start: usize, end: usize) -> usize {
+        match &self.invisible {
+            Some(rows) => (rows[start].visible as usize).min(end),
+            None => start,
+        }
     }
 
-    /// `start..end` with each invisible group it opens closed: `None` when it closes one it
-    /// does not open, or opens one that does not close right after it.
-    fn closed(&self, start: usize, mut end: usize) -> Option<usize> {
-        if !self.invisible {
-            return Some(end);
+    /// Extend both endpoints through adjacent delimiters to the shallowest
+    /// depth reachable from both. Equal depths alone could be siblings:
+    /// the enclosing opener must also be identical. This proves balance
+    /// without revisiting the interior of each left-associated expression.
+    fn balanced(&self, start: usize, end: usize, from: usize) -> Option<Range<usize>> {
+        let Some(rows) = &self.invisible else { return Some(start..end) };
+        let left = rows[start];
+        let right = rows[end];
+        let opens = (left.opens as usize).min(start - from);
+        let depth = (left.depth - opens as i64).max(right.depth - i64::from(right.closes));
+        if depth > left.depth || depth > right.depth {
+            return None;
         }
-        let mut depth = 0u32;
-        for t in &self.tokens[start..end] {
-            match t.kind {
-                TokenKind::Open(Delim::Invisible) => depth += 1,
-                TokenKind::Close(Delim::Invisible) => depth = depth.checked_sub(1)?,
-                _ => {}
-            }
-        }
-        while depth > 0 && self.is(end, TokenKind::Close(Delim::Invisible)) {
-            end += 1;
-            depth -= 1;
-        }
-        (depth == 0).then_some(end)
+        let s = start - (left.depth - depth) as usize;
+        let e = end + (right.depth - depth) as usize;
+        (rows[s].parent == rows[e].parent).then_some(s..e)
     }
 
     /// Where the element `prefix` reads from the token `from` ends: the token past it, the
@@ -453,12 +528,9 @@ impl<'s, 'a> Words<'s, 'a> {
             let range = match node.leaf {
                 // A token: without the invisible delimiters before it (a lifetime from its `'`).
                 true => {
-                    let mut start = self.token_at(node.start as usize).max(from);
+                    let start = self.token_at(node.start as usize).max(from);
                     let end = self.token_at(node.end as usize).max(start);
-                    while start < end && self.is_invisible(start) {
-                        start += 1;
-                    }
-                    Some(start..end)
+                    Some(self.visible(start, end)..end)
                 }
                 false => self.node_range(node.start as usize, node.end as usize, from),
             };
@@ -480,7 +552,8 @@ impl<'s, 'a> Words<'s, 'a> {
         let start = from;
         let end = self.token_at(word).max(start);
         let end = self
-            .closed(start, end)
+            .balanced(start, end, start)
+            .map(|range| range.end)
             .ok_or(ExtentError { what: prefix.extent(), why: ExtentWhy::Unbalanced, token: index(start) })?;
         Ok(Tree { nodes: node_storage, end })
     }
@@ -496,53 +569,9 @@ impl<'s, 'a> Words<'s, 'a> {
     /// stream's own tokens, never a flattened copy: each keeps its marks, and an output cut
     /// from them keeps the groups that make a fragment one operand.
     fn node_range(&self, start: usize, end: usize, from: usize) -> Option<Range<usize>> {
-        let invisible_open = TokenKind::Open(Delim::Invisible);
-        let invisible_close = TokenKind::Close(Delim::Invisible);
-        // The first token at or past the first word: the delimiters before its token are the
-        // groups' ends and starts around it, taken back below as the node holds them.
-        let mut s = self.token_at(start).max(from);
-        let mut e = self.token_at(end).max(s);
-        while s < e && self.is_invisible(s) {
-            s += 1;
-        }
-        // Inside: the groups that close in it unopened, and those that open in it unclosed.
-        let (mut depth, mut lowest) = (0i64, 0i64);
-        for t in &self.tokens[s..e] {
-            match t.kind {
-                kind if kind == invisible_open => depth += 1,
-                kind if kind == invisible_close => {
-                    depth -= 1;
-                    lowest = lowest.min(depth);
-                }
-                _ => {}
-            }
-        }
-        // A group closed inside it opens right before its first token, or it is cut.
-        for _ in 0..-lowest {
-            if s > from && self.is(s - 1, invisible_open) {
-                s -= 1;
-            } else {
-                return None;
-            }
-        }
-        // A group opened inside it closes right after its last token, or it is cut.
-        for _ in 0..depth - lowest {
-            if self.is(e, invisible_close) {
-                e += 1;
-            } else {
-                return None;
-            }
-        }
-        // Balanced now: each group right around it is all its tokens, so it is the node's.
-        while s > from && self.is(s - 1, invisible_open) && self.is(e, invisible_close) {
-            s -= 1;
-            e += 1;
-        }
-        Some(s..e)
-    }
-
-    fn is_invisible(&self, at: usize) -> bool {
-        self.tokens.get(at).is_some_and(|t| matches!(t.kind, TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)))
+        let s = self.token_at(start).max(from);
+        let e = self.token_at(end).max(s);
+        self.balanced(self.visible(s, e), e, from)
     }
 }
 
@@ -554,14 +583,7 @@ pub(crate) fn meta_of(stream: &TokenStream<'_>, tree: &Tree<'_>, attr: usize) ->
         let end = tree.range(attr).end;
         return end..end;
     };
-    let mut range = tree.range(meta);
-    while range.len() >= 2
-        && stream.tokens()[range.start].kind == TokenKind::Open(Delim::Invisible)
-        && stream.close_of(range.start) == Some(range.end - 1)
-    {
-        range = range.start + 1..range.end - 1;
-    }
-    range
+    stream.peel_invisible(tree.range(meta))
 }
 
 /// The item that is all of `stream`, parsed once into a [`Tree`] in `alloc`: its root is node
@@ -573,4 +595,70 @@ pub(crate) fn item<'b>(stream: &TokenStream<'_>, alloc: Alloc<'b>) -> Result<Tre
         return Err(ExtentError { what: Extent::Item, why: ExtentWhy::Trailing, token: index(tree.end) });
     }
     Ok(tree)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokens::{Ctx, Edition, Spacing};
+
+    #[test]
+    fn left_associated_nodes_keep_exact_token_ranges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ctx = Ctx::root(Edition::E2021);
+        for wrapped in [false, true] {
+            let mut stream = TokenStream::new_in(alloc);
+            let terms = 4096;
+            for i in 0..terms {
+                if i != 0 {
+                    stream.punct('+', Spacing::Alone, ctx).unwrap();
+                }
+                if wrapped {
+                    stream.open(Delim::Invisible, ctx).unwrap();
+                }
+                stream.ident("x", ctx).unwrap();
+                if wrapped {
+                    stream.close(Delim::Invisible, ctx).unwrap();
+                }
+            }
+            let words = Words::new(&stream, alloc);
+            assert_eq!(words.invisible.is_some(), wrapped);
+            let tree = words.tree(Prefix::Expr, 0, alloc).unwrap();
+            assert_eq!(tree.end(), stream.len());
+            let mut n = terms;
+            for node in 0..tree.len() {
+                if tree.kind(node) == SyntaxKind::BIN_EXPR {
+                    assert_eq!(tree.range(node), 0..n * (if wrapped { 4 } else { 2 }) - 1);
+                    n -= 1;
+                }
+            }
+            assert_eq!(n, 1);
+        }
+    }
+
+    #[test]
+    fn adjacent_fragments_at_equal_depth_have_distinct_parents() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ctx = Ctx::root(Edition::E2021);
+        let mut stream = TokenStream::new_in(alloc);
+        let depth = 4096;
+        for _ in 0..depth {
+            stream.open(Delim::Invisible, ctx).unwrap();
+        }
+        for _ in 0..2 {
+            stream.open(Delim::Invisible, ctx).unwrap();
+            stream.ident("x", ctx).unwrap();
+            stream.ident("y", ctx).unwrap();
+            stream.close(Delim::Invisible, ctx).unwrap();
+        }
+        for _ in 0..depth {
+            stream.close(Delim::Invisible, ctx).unwrap();
+        }
+        let words = Words::new(&stream, alloc);
+        assert_eq!(stream.peel_invisible(0..stream.len()), depth..depth + 8);
+        assert_eq!(words.node_range(0, 4, 0), Some(0..stream.len()));
+        assert_eq!(words.node_range(0, 2, 0), Some(depth..depth + 4));
+        assert_eq!(words.node_range(1, 3, 0), None);
+        assert_eq!(words.node_range(0, 4, depth + 1), None);
+    }
 }

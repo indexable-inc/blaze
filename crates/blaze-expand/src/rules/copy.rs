@@ -37,14 +37,24 @@ use crate::{
 pub(crate) trait Copying: Values {
     /// Fragments are copied as runs ([`copy_frags`]); else token by token.
     const RANGES: bool;
+    /// A whole top-level repetition captured without individual bindings.
+    fn direct_run(&self, binder: u32) -> Option<(Toks, u32)>;
 }
 
 impl Copying for Flat<'_, '_> {
     const RANGES: bool = true;
+
+    fn direct_run(&self, binder: u32) -> Option<(Toks, u32)> {
+        self.run(binder)
+    }
 }
 
 impl Copying for Bindings<'_> {
     const RANGES: bool = false;
+
+    fn direct_run(&self, _binder: u32) -> Option<(Toks, u32)> {
+        None
+    }
 }
 
 /// A bug planted in the range copy, for the oracle's control: with one planted, the oracle

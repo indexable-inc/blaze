@@ -267,8 +267,16 @@ impl<'a> Call<'a> {
     /// marks, or name a call-site context that is not of [`Call::input`]: any of these would be
     /// read wrong. The proof is what code that pairs delimiters takes.
     pub(crate) fn check(&self) -> Result<Checked, ExpandError> {
+        self.check_groups(|_, _, _| {})
+    }
+
+    /// Observe delimiter pairs without changing the order of stream and context checks.
+    pub(crate) fn check_groups(
+        &self,
+        mut pair: impl FnMut(Stream, u32, u32),
+    ) -> Result<Checked, ExpandError> {
         for (stream, tokens) in self.streams() {
-            if let Some(token) = tokens.unbalanced() {
+            if let Some(token) = tokens.check_groups(|open, close| pair(stream, open, close)) {
                 return Err(ExpandError::Unbalanced { stream, token });
             }
             if tokens.has_own_marks() {

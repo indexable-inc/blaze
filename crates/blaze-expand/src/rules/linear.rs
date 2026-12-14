@@ -34,11 +34,12 @@ use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 
 use super::{
-    Arm, Bound as Refused, DEPTH_BOUND, Def, Engine, Frag, Loc, NONE, Program, RepKind,
+    Arm, Bound as Refused, ConcatElem, DEPTH_BOUND, Def, Engine, Frag, Loc, NONE, Op, Program,
+    REP_LIMIT, RepKind,
     input::{Level, View, same_puncts},
     matcher::{Fragment, Origin, Toks, expect_separator, expect_tt, match_meta_var},
 };
-use crate::tokens::{Delim, Raw, TokenKind};
+use crate::tokens::{Delim, Raw, Spacing, TokenKind};
 
 /// What a node of a match's bindings is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,6 +82,8 @@ pub(crate) struct Nests<'a> {
 struct NestTables {
     /// For each binder (`Arm::names + binder`), the innermost repetition around it, or [`NONE`].
     var_rep: CapVec<u32>,
+    /// No template use of this binder needs to address a single iteration.
+    direct: CapVec<bool>,
     /// For each repetition, the one around it, or [`NONE`].
     rep_parent: CapVec<u32>,
     /// For each repetition, how many are around it.
@@ -91,8 +94,9 @@ struct NestTables {
 impl<'a> DropWith<Alloc<'a>> for NestTables {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { var_rep, rep_parent, rep_depth, arms } = self;
+        let Self { var_rep, direct, rep_parent, rep_depth, arms } = self;
         var_rep.drop_with(alloc);
+        direct.drop_with(alloc);
         rep_parent.drop_with(alloc);
         rep_depth.drop_with(alloc);
         arms.drop_with(alloc);
@@ -104,6 +108,7 @@ impl<'a> Nests<'a> {
         Nests {
             tables: guard(NestTables {
                 var_rep: CapVec::new(),
+                direct: CapVec::new(),
                 rep_parent: CapVec::new(),
                 rep_depth: CapVec::new(),
                 arms: CapVec::new(),
@@ -120,17 +125,52 @@ pub(crate) fn nest(program: &mut Program<'_>) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn force_exact(program: &mut Program<'_>) {
+    for arm in program.nests.tables.0.arms.iter_mut() {
+        arm.dup = true;
+    }
+}
+
 fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
     const UNSEEN: u32 = NONE - 1;
     if program.error.is_some() {
         return;
     }
-    let Program { arms, locs, reps, names, nests, .. } = program;
+    let Program { arms, locs, reps, binder_count, ops, concat, nests, .. } = program;
     let nests = &mut nests.tables.0;
-    nests.var_rep.resize(names.len(), UNSEEN);
+    nests.var_rep.resize(*binder_count as usize, UNSEEN);
+    nests.direct.resize(*binder_count as usize, true);
     nests.rep_parent.resize(reps.len(), NONE);
     nests.rep_depth.resize(reps.len(), 0);
     for arm in arms.iter() {
+        // Only skip references in top-level, separator-free `$($x)*` runs. A single
+        // other use (including a count or concat) requires ordinary bindings.
+        let direct = &mut nests.direct[arm.names as usize..(arm.names + arm.binders) as usize];
+        let mut outer_end = arm.ops;
+        let mut pc = arm.ops;
+        while pc < arm.ops_end {
+            match ops[pc as usize] {
+                Op::Repeat { end, sep, .. } if pc >= outer_end => {
+                    if sep == NONE && end == pc + 2 && matches!(ops[pc as usize + 1], Op::Var { .. }) {
+                        pc = end;
+                        continue;
+                    }
+                    outer_end = end;
+                }
+                Op::Var { binder, .. } | Op::Ignore { binder, .. } | Op::Count { binder, .. }
+                    if binder != NONE => direct[binder as usize] = false,
+                Op::Concat { start, len, .. } => {
+                    for &elem in &concat[start as usize..(start + len) as usize] {
+                        if let ConcatElem::Var { binder, .. } = elem && binder != NONE {
+                            direct[binder as usize] = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            pc += 1;
+        }
         let (mut cur, mut depth) = (NONE, 0u32);
         let (mut lo, mut hi) = (NONE, 0u32);
         let mut dup = false;
@@ -184,12 +224,19 @@ pub(crate) struct Flat<'p, 'f> {
     rep_lo: u32,
     /// Per binder, its fragments in the order bound: one per iteration of its innermost
     /// repetition, counted over the whole match.
-    vals: Vec<Vec<Fragment, &'f Frame>, &'f Frame>,
+    vals: Vec<ValuesOfBinder<'f>, &'f Frame>,
     /// Per repetition, for each time it was reached (once per iteration of the repetition
     /// around it), how many iterations it had made before.
     offs: Vec<Vec<u32, &'f Frame>, &'f Frame>,
     /// Per repetition, its iterations so far.
     total: Vec<u32, &'f Frame>,
+}
+
+struct ValuesOfBinder<'f> {
+    fragments: Vec<Fragment, &'f Frame>,
+    /// A single unseparated run instead of individual fragments. Its count is
+    /// already kept in `Flat::total`, as for every other repetition.
+    run: Option<Toks>,
 }
 
 /// A node of [`Flat`]: `binder` under `level` repetitions, at the iteration `ord` of the
@@ -206,13 +253,14 @@ impl<'p, 'f> Flat<'p, 'f> {
         (self.names, self.binders, self.rep_lo) = (arm.names, arm.binders, nest.rep_lo);
         let (binders, reps) = (arm.binders as usize, nest.reps as usize);
         while self.vals.len() < binders {
-            self.vals.push(Vec::new_in(self.frame));
+            self.vals.push(ValuesOfBinder { fragments: Vec::new_in(self.frame), run: None });
         }
         while self.offs.len() < reps {
             self.offs.push(Vec::new_in(self.frame));
         }
         for vals in self.vals[..binders].iter_mut() {
-            vals.clear();
+            vals.fragments.clear();
+            vals.run = None;
         }
         for offs in self.offs[..reps].iter_mut() {
             offs.clear();
@@ -224,7 +272,7 @@ impl<'p, 'f> Flat<'p, 'f> {
     #[inline]
     fn apply(&mut self, event: Event) {
         match event {
-            Event::Bind(binder, fragment) => self.vals[binder as usize].push(fragment),
+            Event::Bind(binder, fragment) => self.vals[binder as usize].fragments.push(fragment),
             Event::Enter(rep) => {
                 let rep = (rep - self.rep_lo) as usize;
                 let total = self.total[rep];
@@ -232,6 +280,15 @@ impl<'p, 'f> Flat<'p, 'f> {
             }
             Event::Iter(rep) => self.total[(rep - self.rep_lo) as usize] += 1,
         }
+    }
+
+    pub(super) fn run(&self, binder: u32) -> Option<(Toks, u32)> {
+        if binder >= self.binders {
+            return None;
+        }
+        let toks = self.vals[binder as usize].run?;
+        let rep = self.nests.tables.0.var_rep[(self.names + binder) as usize];
+        Some((toks, self.total[(rep - self.rep_lo) as usize]))
     }
 
     /// The repetition `level` repetitions deep around `binder`, or `None` when the binder is
@@ -261,7 +318,7 @@ impl Values for Flat<'_, '_> {
 
     fn kind(&self, node: FlatNode) -> NodeKind {
         match self.rep_at(node.binder, node.level) {
-            None => NodeKind::Fragment(self.vals[node.binder as usize][node.ord as usize]),
+            None => NodeKind::Fragment(self.vals[node.binder as usize].fragments[node.ord as usize]),
             Some(rep) => {
                 let rep = (rep - self.rep_lo) as usize;
                 let offs = &self.offs[rep];
@@ -284,18 +341,42 @@ impl Values for Flat<'_, '_> {
 
 /// Whether two bindings are the same values: every binder's node, and under it every
 /// iteration's. The oracle's comparison of the two matchers.
-pub(crate) fn same<A: Values, B: Values>(a: &A, b: &B, binders: u32, frame: &Frame) -> bool {
+pub(crate) fn same<A: Values>(
+    a: &A, b: &Flat<'_, '_>, binders: u32, frame: &Frame, view: &View<'_, '_>,
+) -> bool {
     with alloc = Alloc::of(frame) {
-        same_in(a, b, binders)
+        same_in(a, b, binders, view)
     }
 }
 
-fn same_in<A: Values, B: Values>(a: &A, b: &B, binders: u32) -> bool using alloc: Alloc<'_> {
+fn same_in<A: Values>(
+    a: &A, b: &Flat<'_, '_>, binders: u32, view: &View<'_, '_>,
+) -> bool using alloc: Alloc<'_> {
     let mut storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
     let work = &mut storage.0;
     for binder in 0..binders {
         match (a.root(binder), b.root(binder)) {
-            (Some(x), Some(y)) => work.push((x, y)),
+            (Some(x), Some(y)) => {
+                if let Some((toks, len)) = b.run(binder) {
+                    if a.kind(x) != NodeKind::Nested(len) {
+                        return false;
+                    }
+                    let mut src = Level { at: toks.at, end: toks.end };
+                    for idx in 0..len {
+                        let at = src.at;
+                        if !expect_tt(view, &mut src)
+                            || a.kind(a.child(x, idx)) != NodeKind::Fragment(tt_fragment(view, at, src.at))
+                        {
+                            return false;
+                        }
+                    }
+                    if !src.is_empty() {
+                        return false;
+                    }
+                } else {
+                    work.push((x, y));
+                }
+            }
             (None, None) => {}
             _ => return false,
         }
@@ -312,6 +393,28 @@ fn same_in<A: Values, B: Values>(a: &A, b: &B, binders: u32) -> bool using alloc
         }
     }
     true
+}
+
+fn tt_fragment(view: &View<'_, '_>, at: u32, end: u32) -> Fragment {
+    let whole = view.kind(at) == TokenKind::Open(Delim::Invisible) && view.close_of(at) + 1 == end;
+    let origin = if whole { Origin::Ast } else { Origin::Raw };
+    Fragment::Tokens { toks: Toks { at, end }, origin }
+}
+
+/// Can the copy omit `set_last_alone` at this internal tree boundary? A trailing
+/// punct written Joint needs the correction. Inside trailing closes even a
+/// JointHidden punct might have been rejoined to the first close. These suffixes
+/// are disjoint across trees, including empty and invisible groups.
+fn needs_boundary(view: &View<'_, '_>, end: u32) -> bool {
+    let mut last = end - 1;
+    while matches!(view.kind(last), TokenKind::Close(_)) {
+        last -= 1;
+    }
+    match view.kind(last) {
+        TokenKind::Punct { spacing: Spacing::Joint, .. } => true,
+        TokenKind::Punct { spacing: Spacing::JointHidden, .. } => last + 1 < end,
+        _ => false,
+    }
 }
 
 /// A position: a place in the arm's matcher, and the events it has made since it parted from
@@ -530,18 +633,38 @@ pub(crate) fn match_<'f>(
                         && program.locs[rep.body as usize + 1] == Loc::RepEnd(r)
                         && !src.is_empty()
                     {
+                        // One invocation of this repetition in the match, and no use of an
+                        // individual iteration. Keep the stack machine for runs reaching
+                        // its rollback limit and fragments requiring spacing corrections.
+                        let at = src.at;
+                        let mut direct = program.nests.tables.0.rep_depth[r as usize] == 0
+                            && program.nests.tables.0.direct[(arm.names + binder) as usize];
                         while !src.is_empty() {
                             engine.budget.step()?;
                             let start = src.at;
                             if !expect_tt(view, &mut src) {
                                 return Ok(Outcome::Failed);
                             }
-                            let toks = Toks { at: start, end: src.at };
-                            let whole = view.kind(start) == TokenKind::Open(Delim::Invisible)
-                                && view.close_of(start) + 1 == src.at;
-                            let origin = if whole { Origin::Ast } else { Origin::Raw };
                             m.flat.apply(Event::Iter(r));
-                            m.flat.apply(Event::Bind(binder, Fragment::Tokens { toks, origin }));
+                            if direct && (m.flat.total[(r - nest.rep_lo) as usize] == REP_LIMIT
+                                || (!src.is_empty() && needs_boundary(view, src.at)))
+                            {
+                                // Materialize the preceding prefix once, without charging
+                                // again for the trees already matched.
+                                let mut prefix = Level { at, end: src.end };
+                                while prefix.at < start {
+                                    let from = prefix.at;
+                                    assert!(expect_tt(view, &mut prefix), "matched tt prefix lost a tree");
+                                    m.flat.apply(Event::Bind(binder, tt_fragment(view, from, prefix.at)));
+                                }
+                                direct = false;
+                            }
+                            if !direct {
+                                m.flat.apply(Event::Bind(binder, tt_fragment(view, start, src.at)));
+                            }
+                        }
+                        if direct {
+                            m.flat.vals[binder as usize].run = Some(Toks { at, end: src.at });
                         }
                         // The level is at its end, and nothing of it is taken yet: the one
                         // position goes on after the repetition, with the end under it.

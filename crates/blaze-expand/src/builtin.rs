@@ -112,7 +112,7 @@ impl Args<'_> {
         let words = Words::new(self.stream, alloc);
         let mut pieces = words.list(Prefix::Expr, 0..self.stream.len(), alloc)?;
         for piece in pieces.iter_mut() {
-            *piece = self.unwrap(piece.clone());
+            *piece = self.stream.peel_invisible(piece.clone());
         }
         Ok(pieces)
     }
@@ -124,18 +124,6 @@ impl Args<'_> {
             && tokens[range.start].kind == TokenKind::Open(Delim::Bracket)
             && self.stream.close_of(range.start) == Some(range.end - 1);
         whole.then(|| range.start + 1..range.end - 1)
-    }
-
-    /// `range` without the invisible groups that wrap all of it.
-    fn unwrap(&self, mut range: core::ops::Range<usize>) -> core::ops::Range<usize> {
-        let tokens = self.stream.tokens();
-        while range.len() >= 2
-            && tokens[range.start].kind == TokenKind::Open(Delim::Invisible)
-            && self.stream.close_of(range.start) == Some(range.end - 1)
-        {
-            range = range.start + 1..range.end - 1;
-        }
-        range
     }
 
     /// Where the expression that starts the input ends (rustc's `parse_expr`, as
@@ -475,7 +463,7 @@ fn bytes_array(
     };
     let tree = Words::new(args.stream, alloc).tree(Prefix::Expr, array.start, alloc).map_err(|e| args_refused(args, e))?;
     let root = 0;
-    let mut elements = tree.children(root).filter(|&child| !tree.is_token(child)).map(|child| args.unwrap(tree.range(child)));
+    let mut elements = tree.children(root).filter(|&child| !tree.is_token(child)).map(|child| args.stream.peel_invisible(tree.range(child)));
     if tree.child(root, parser::SyntaxKind::SEMICOLON).is_some() {
         let (Some(byte), Some(count)) = (elements.next(), elements.next()) else {
             return Err(("the repeated array does not parse", at_token(args, array.start)));
@@ -647,14 +635,9 @@ fn included_tokens(
     path: &str,
     text: &str,
 ) -> Result<(), ExpandError> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let text = match text.strip_prefix("#!") {
-        // `#![attr]` is an inner attribute, not a shebang.
-        Some(rest) if !rest.trim_start().starts_with('[') => {
-            rest.find('\n').map_or("", |at| &rest[at..])
-        }
-        _ => text,
-    };
+    // Match all three BOM bytes even during bootstrap. LexedStr already
+    // distinguishes shebangs from inner attributes with intervening comments.
+    let text = text.strip_prefix("\u{feff}").unwrap_or(text);
     let tokens = match crate::tokens::lex(text, out.call.site.edition, out.alloc) {
         Ok(tokens) => tokens,
         Err(crate::error::LexError::Refused { .. }) => {
@@ -692,7 +675,7 @@ fn assert(out: &mut Out<'_, '_>) -> Result<(), ExpandError> {
     let Some(end) = args.expr_end(out.alloc) else {
         return refuse(out, "`assert!` takes a boolean expression, then optionally `,` and a message", None);
     };
-    let cond = args.unwrap(0..end);
+    let cond = args.stream.peel_invisible(0..end);
     if cond.is_empty() {
         return refuse(out, "`assert!` takes a boolean expression", None);
     }
@@ -1272,4 +1255,34 @@ fn panic(out: &mut Out<'_, '_>, name: &str) -> Result<(), ExpandError> {
         out.push(token.kind, input.text_of(token), TokenOrigin::Input(index(at)))?;
     }
     out.made(TokenKind::Close(Delim::Paren), "", MADE)
+}
+
+#[cfg(test)]
+#[test]
+fn include_preserves_inner_attributes_after_a_bom() {
+    use blaze_id::{ContentId, CrateItemKey};
+    use crate::{Call, CallSite, DefAt, DefSite, Edition, Expansion, Export, LocalInner, MacroDefinition};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let edition = Edition::E2021;
+    let at = DefAt {
+        site: DefSite { krate: CrateItemKey(ContentId([7; 32])), module: None },
+        edition,
+        export: Export::Local,
+        local_inner: LocalInner::No,
+        transparency: None,
+    };
+    let def = MacroDefinition::builtin_fn(BuiltinFn::Include, at, alloc);
+    let input = TokenStream::new_in(alloc);
+    let call = Call::fn_like(&input, CallSite::root(edition));
+    for source in [
+        "\u{feff}#! /* comment */ [test]\nfn f() {}",
+        "\u{feff}#!/bin/blaze\n#! /* comment */ [test]\nfn f() {}",
+    ] {
+        let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
+        included_tokens(&mut out, "m.rs", source).expect("include expands");
+        let expected = crate::lex("#! /* comment */ [test]\nfn f() {}", edition, alloc).expect("item");
+        assert_eq!(out.exp.tokens, expected);
+        assert_eq!(out.exp.tokens.text_at(3), "test");
+    }
 }

@@ -7,7 +7,7 @@ use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind;
 
 use super::{
-    Arm, Bound, CallError, ConcatElem, DEPTH_BOUND, DefTok, Engine, Frag, Msg, NONE, Op, RepKind,
+    Arm, Bound, CallError, ConcatElem, DEPTH_BOUND, DefTok, Engine, Frag, Msg, NONE, Op, REP_LIMIT, RepKind,
     SITE, Sep,
     copy::{self, Copying, set_last_alone, written, written_input},
     input::View,
@@ -20,7 +20,7 @@ use crate::{
     guarded::{Guarded, guard},
     literal::Buf,
     expansion::TokenOrigin,
-    tokens::{Ctx, Delim, LitKind, Raw, Spacing, StreamMark, TokenKind, WholeText},
+    tokens::{Ctx, Delim, LitKind, Raw, Spacing, StreamMark, TokenKind, WholeText, index, probe_row, row_slot},
 };
 
 /// One repetition's place: rustc's `NestingState`.
@@ -63,12 +63,26 @@ struct Entry {
     seq: Seq,
 }
 
+#[derive(Clone, Copy)]
+struct Memo {
+    key: (u8, u32),
+    ctx: Ctx,
+    /// Output position when this mapping was first needed, for suffix rollback.
+    at: usize,
+}
+
+fn memo_hash((role, raw): (u8, u32)) -> u64 {
+    let key = u64::from(raw) | (u64::from(role) << 32);
+    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    mixed ^ (mixed >> 32)
+}
+
 /// The transcriber's lists, kept across the arms of a call.
 pub(crate) struct Scratch<'f> {
     stack: Guarded<'f, CapVec<Entry>>,
     nesting: Guarded<'f, CapVec<Nesting>>,
-    /// The contexts made for source contexts: (stream role, the source context, this one's).
-    memo: Vec<(u8, u32, Ctx), &'f Frame>,
+    memo: Vec<Memo, &'f Frame>,
+    slots: Guarded<'f, CapVec<u32>>,
     /// The memo's entry the last token took.
     last: usize,
     text: Buf<'f>,
@@ -81,6 +95,7 @@ impl<'f> Scratch<'f> {
             stack: guard(CapVec::new(), alloc),
             nesting: guard(CapVec::new(), alloc),
             memo: Vec::new_in(frame),
+            slots: guard(CapVec::new(), alloc),
             last: 0,
             text: Buf::new_in(alloc),
         }
@@ -99,8 +114,21 @@ impl<'f> Scratch<'f> {
         }
         out.exp.tokens.truncate(mark);
         out.exp.origins.truncate(mark.tokens);
-        let contexts = out.exp.tokens.contexts().len();
-        self.memo.retain(|&(_, _, ctx)| ctx.node().is_none_or(|node| (node as usize) < contexts));
+        // First uses are ordered by output position. As with the stream's context
+        // index, no earlier insertion can have probed through a later one.
+        while let Some(&entry) = self.memo.last() {
+            if entry.at < mark.tokens {
+                break;
+            }
+            let row = self.memo.len() - 1;
+            if row == 0 {
+                self.slots.0.clear();
+            } else {
+                let slot = row_slot(&self.slots.0, memo_hash(entry.key), |at| at == row);
+                self.slots.0[slot] = 0;
+            }
+            self.memo.truncate(row);
+        }
         self.last = 0;
         // The token now last was joined to one let go of: it is last, so `Alone`.
         if let Some(last) = mark.tokens.checked_sub(1)
@@ -133,22 +161,31 @@ fn memo_ctx(
     origin: TokenOrigin,
     key: (u8, u32),
 ) -> Result<Ctx, ExpandError> {
-    // Most tokens are of the context the last one was; else the few made so far are searched.
-    Ok(match scratch.memo.get(scratch.last) {
-        Some(&(role, raw, ctx)) if (role, raw) == key => ctx,
-        _ => match scratch.memo.iter().position(|it| (it.0, it.1) == key) {
-            Some(at) => {
-                scratch.last = at;
-                scratch.memo[at].2
-            }
-            None => {
-                let ctx = out.ctx_for(origin)?;
-                scratch.last = scratch.memo.len();
-                scratch.memo.push((key.0, key.1, ctx));
-                ctx
-            }
-        },
-    })
+    let memo = &mut scratch.memo;
+    if memo.is_empty() {
+        let ctx = out.ctx_for(origin)?;
+        memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
+        return Ok(ctx);
+    }
+    if let Some(entry) = memo.get(scratch.last)
+        && entry.key == key
+    {
+        return Ok(entry.ctx);
+    }
+    let alloc = scratch.slots.1;
+    let slot = probe_row(
+        &mut scratch.slots.0, memo.len(), memo_hash(key),
+        |at| memo_hash(memo[at].key), |at| memo[at].key == key, alloc,
+    );
+    if let Some(row) = scratch.slots.0[slot].checked_sub(1) {
+        scratch.last = row as usize;
+        return Ok(memo[scratch.last].ctx);
+    }
+    let ctx = out.ctx_for(origin)?;
+    scratch.last = memo.len();
+    memo.push(Memo { key, ctx, at: out.exp.tokens.len() });
+    scratch.slots.0[slot] = index(memo.len());
+    Ok(ctx)
 }
 
 fn push_def(
@@ -205,7 +242,7 @@ fn strip_invisible(view: &View<'_, '_>, toks: Toks) -> Toks {
 /// `PAREN_EXPR` (`Expr::Missing`) when the `cfg` is false.
 fn split_leading_outer_attrs(view: &View<'_, '_>, toks: Toks) -> (Toks, Toks) {
     let mut at = toks.at;
-    while at + 1 < toks.end
+    while toks.end - at >= 2
         && view.char(at) == Some('#')
         && view.kind(at + 1) == TokenKind::Open(Delim::Bracket)
     {
@@ -358,10 +395,10 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         && end == at + 2
                         && scratch.stack.0.len() < DEPTH_BOUND
                         && let Op::Var { binder, .. } = program.ops[(at + 1) as usize]
-                        && let Some((node, len)) = tt_run(bindings, &scratch.nesting.0, binder)
+                        && let Some((run, len)) = tt_run(bindings, &scratch.nesting.0, binder)
                     {
                         scratch.stack.0[top].at = end;
-                        if let Err(error) = repeat_run(engine, view, bindings, scratch, out, node, len)? {
+                        if let Err(error) = repeat_run(engine, view, bindings, scratch, out, run, len)? {
                             return Ok(Err(error));
                         }
                         continue;
@@ -399,9 +436,12 @@ pub(crate) fn transcribe<'f, B: Copying>(
                 }
                 Op::Index { depth } => {
                     let nesting = &scratch.nesting.0;
-                    let index = (nesting.len() as u32)
-                        .checked_sub(1 + depth)
-                        .map_or(0, |at| nesting[at as usize].idx);
+                    // The definition reader maps oversized depths to u32::MAX.
+                    let index = if (depth as usize) < nesting.len() {
+                        nesting[nesting.len() - 1 - depth as usize].idx
+                    } else {
+                        0
+                    };
                     if let Err(error) = integer(scratch, out, index) {
                         return Ok(Err(error));
                     }
@@ -475,7 +515,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     state.hit = false;
                     restore = out.exp.tokens.mark();
                     counter += 1;
-                    if counter == 65536 {
+                    if counter == REP_LIMIT {
                         scratch.truncate(out, initial);
                         err = Some(CallError::LimitExceeded);
                         finished = true;
@@ -512,6 +552,11 @@ fn push_entry(scratch: &mut Scratch<'_>, entry: Entry) -> Result<(), Bound> {
     }
 }
 
+enum Run<N> {
+    Direct(Toks),
+    Fragments(N),
+}
+
 /// A `$($x)*` (one metavariable, no separator) whose iterations the copy writes as one run:
 /// `$x`'s node at the repetition and its `len` iterations, when `$x` is repeated at every
 /// repetition around it and at this one, `1 <= len < 65536`, and each iteration's value is a
@@ -519,7 +564,10 @@ fn push_entry(scratch: &mut Scratch<'_>, entry: Entry) -> Result<(), Bound> {
 /// `ident`, `lifetime`, `literal`, `pat`, `meta` bind). Reads only: `None` leaves every other case
 /// (no iteration, the iteration limit, a value put in a group or parenthesized, a binder not
 /// repeated here, a name no binder declares) to the stack machine, which decides it as before.
-fn tt_run<B: Values>(bindings: &B, nesting: &[Nesting], binder: u32) -> Option<(B::Node, u32)> {
+fn tt_run<B: Copying>(bindings: &B, nesting: &[Nesting], binder: u32) -> Option<(Run<B::Node>, u32)> {
+    if nesting.is_empty() && let Some((toks, len)) = bindings.direct_run(binder) {
+        return Some((Run::Direct(toks), len));
+    }
     let mut node = bindings.root(binder)?;
     for state in nesting {
         match bindings.kind(node) {
@@ -528,7 +576,7 @@ fn tt_run<B: Values>(bindings: &B, nesting: &[Nesting], binder: u32) -> Option<(
         }
     }
     let NodeKind::Nested(len) = bindings.kind(node) else { return None };
-    if len == 0 || len >= 65536 {
+    if len == 0 || len >= REP_LIMIT {
         return None;
     }
     for idx in 0..len {
@@ -538,7 +586,7 @@ fn tt_run<B: Values>(bindings: &B, nesting: &[Nesting], binder: u32) -> Option<(
             _ => return None,
         }
     }
-    Some((node, len))
+    Some((Run::Fragments(node), len))
 }
 
 /// [`tt_run`]'s repetition written as the stack machine writes it: its steps charged (per
@@ -552,15 +600,20 @@ fn repeat_run<B: Values>(
     bindings: &B,
     scratch: &mut Scratch<'_>,
     out: &mut Out<'_, '_>,
-    node: B::Node,
+    run: Run<B::Node>,
     len: u32,
 ) -> Result<Result<(), ExpandError>, Bound> {
-    for _ in 0..2 * (len + 1) {
-        engine.budget.step()?;
-    }
+    engine.budget.charge(2 * (u64::from(len) + 1))?;
     for state in scratch.nesting.0.iter_mut() {
         state.hit = true;
     }
+    let node = match run {
+        Run::Fragments(node) => node,
+        Run::Direct(toks) => {
+            // The matcher proved internal boundaries need no spacing corrections.
+            return Ok(push_view(scratch, out, view, toks, true, true));
+        }
+    };
     let frag = |idx: u32| match bindings.kind(bindings.child(node, idx)) {
         NodeKind::Fragment(Fragment::Tokens { toks, .. }) => toks,
         other => unreachable!("`tt_run` checked every iteration's value, found {other:?}"),

@@ -1,17 +1,12 @@
-//! Why no arm matched: every arm of the call's style matched again with a tracker that keeps
+//! Why no arm matched: the exhaustive exact pass also keeps
 //! the furthest any got, the token there and what the arm expected (rustc's
 //! `failed_to_match_macro`). Run only for a call that fails, so a call that expands pays nothing.
 
-use crate::frame::Frame;
-use blaze_own::Alloc;
-use blaze_own::cap::Vec;
 use core::fmt::{self, Write as _};
-use crate::guarded::{Guarded, guard};
 
 use super::{
-    At, Bound, Def, DefTok, Engine, Loc, NONE, Program, SITE, Sep, Style,
+    At, Bound, Budget, Def, DefTok, Engine, Loc, NONE, Program, SITE, Sep,
     input::{Level, View},
-    matcher::{self, Buffers, Match},
     write_literal,
 };
 use crate::{
@@ -49,23 +44,28 @@ struct Best {
 }
 
 /// The tracker the matcher calls at each location and token.
-pub(crate) struct Tracker<'f> {
+pub(crate) struct Tracker {
+    start_steps: u64,
     position: u32,
-    closes: Guarded<'f, Vec<(Delim, At)>>,
     remaining: Option<Seen>,
     best: Option<Best>,
-    /// The rule being matched now (set by [`match_failure`] before each).
-    arm: u32,
+    /// The rule being matched now, in definition order.
+    pub(super) arm: u32,
 }
 
-impl<'f> Tracker<'f> {
-    fn new_in(frame: &'f Frame) -> Self {
-        Tracker { position: 0, closes: guard(Vec::new(), Alloc::of(frame)), remaining: None, best: None, arm: 0 }
+impl Tracker {
+    pub(super) fn new(start_steps: u64) -> Self {
+        Tracker { start_steps, position: 0, remaining: None, best: None, arm: 0 }
+    }
+
+    /// The old diagnostic replay visited exactly the same locations as the exact pass.
+    fn charge_replay(&self, budget: &mut Budget) -> Result<(), Bound> {
+        let replay_steps = budget.steps - self.start_steps;
+        budget.charge(replay_steps)
     }
 
     pub(crate) fn start(&mut self) {
         self.position = 0;
-        self.closes.0.clear();
     }
 
     pub(crate) fn before_loc(&mut self, program: &Program<'_>, dot: u32, sep_matched: bool, last: bool) {
@@ -78,22 +78,6 @@ impl<'f> Tracker<'f> {
         self.position += tokens;
     }
 
-    pub(crate) fn step(&mut self, view: &View<'_, '_>, next: Option<u32>) {
-        self.position += 1;
-        match next {
-            Some(at) => {
-                if let TokenKind::Open(delim) = view.kind(at) {
-                    with alloc = self.closes.1 {
-                        self.closes.0.push((delim, view.origin(view.close_of(at))));
-                    }
-                }
-            }
-            None => {
-                self.closes.0.pop();
-            }
-        }
-    }
-
     pub(crate) fn fail(&mut self, view: &View<'_, '_>, src: Option<Level>) {
         if self.best.as_ref().is_some_and(|best| self.position <= best.position) {
             return;
@@ -102,17 +86,20 @@ impl<'f> Tracker<'f> {
         let (found, at) = match src {
             None => (None, SITE),
             Some(src) => {
-                let (found, at) = self.token_at(view, src);
+                let (found, at) = Self::token_at(view, src);
                 (Some(found), at)
             }
         };
         self.best = Some(Best { position: self.position, found, at, remaining, arm: self.arm });
     }
 
-    fn token_at(&self, view: &View<'_, '_>, src: Level) -> (Found, At) {
+    fn token_at(view: &View<'_, '_>, src: Level) -> (Found, At) {
         if src.is_empty() {
-            let &(delim, at) = self.closes.0.last().expect("the input ends in a group");
-            return (Found::Delim { delim, closing: true }, at);
+            // Top-level EOF is passed as None. An inner level ends at its checked close.
+            let TokenKind::Close(delim) = view.kind(src.end) else {
+                unreachable!("the level ends at its close")
+            };
+            return (Found::Delim { delim, closing: true }, view.origin(src.end));
         }
         let at = src.at;
         match view.kind(at) {
@@ -158,22 +145,14 @@ pub(crate) fn tokens(view: &View<'_, '_>, from: u32, to: u32) -> u32 {
 }
 
 /// The error of a call no arm matched: the best of every arm's failures, if any made one.
-pub(crate) fn match_failure<'f>(
-    engine: &mut Engine<'_, '_, 'f>,
-    style: Style,
-    view: &mut View<'_, 'f>,
-    buffers: &mut Buffers<'f>,
-    scratch: &mut Match<'f>,
+pub(crate) fn match_failure(
+    engine: &mut Engine<'_, '_, '_>,
+    track: &Tracker,
+    view: &View<'_, '_>,
     out: &mut Out<'_, '_>,
 ) -> Result<Result<Option<Diagnostic>, ExpandError>, Bound> {
-    let mut track = Tracker::new_in(engine.frame);
-    for idx in 0..engine.program.arms.len() {
-        let arm = engine.program.arms[idx];
-        if arm.style == style {
-            track.arm = crate::tokens::index(idx);
-            matcher::match_(engine, &arm, view, buffers, scratch, Some(&mut track))?;
-        }
-    }
+    // Charge only on this diagnostic path, even when the tracker found no candidate.
+    track.charge_replay(&mut engine.budget)?;
     let Some(best) = track.best else { return Ok(Ok(None)) };
     let def = engine.def;
     let rules = crate::tokens::index(engine.program.arms.len());
@@ -189,6 +168,28 @@ pub(crate) fn match_failure<'f>(
         Err(error) => return Ok(Err(error)),
     };
     Ok(Ok(Some(Diagnostic::NoRuleMatched { rules, closest: Some(best.arm), token, expected, at: Some(best.at) })))
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_budget_counts_only_the_exact_pass_twice() {
+    use super::{RulesLimit, STEP_BOUND};
+
+    for left in [0, 1, 4, 5, 6] {
+        let mut budget = Budget { steps: STEP_BOUND - 5 - left };
+        let track = Tracker::new(budget.steps);
+        for _ in 0..5 {
+            budget.step().unwrap();
+        }
+        let charged = track.charge_replay(&mut budget);
+        if left < 5 {
+            assert_eq!(charged, Err(Bound(RulesLimit::Steps)));
+            assert_eq!(budget.steps, STEP_BOUND + 1);
+        } else {
+            assert_eq!(charged, Ok(()));
+            assert_eq!(budget.steps, STEP_BOUND + 5 - left);
+        }
+    }
 }
 
 /// Which keyword an identifier is, for its description.
@@ -258,6 +259,11 @@ fn raw_of(kind: TokenKind) -> Raw {
     }
 }
 
+fn write_lifetime(f: &mut fmt::Formatter<'_>, text: &str, kind: TokenKind) -> fmt::Result {
+    let prefix = if raw_of(kind) == Raw::Yes { "r#" } else { "" };
+    write!(f, "`'{prefix}{text}`")
+}
+
 struct FoundText<'v, 'c, 'f> {
     found: Found,
     view: &'v View<'c, 'f>,
@@ -274,7 +280,7 @@ impl fmt::Display for FoundText<'_, '_, '_> {
                 }
                 f.write_str("`")
             }
-            Found::Lifetime { name } => write!(f, "`'{}`", view.text(name)),
+            Found::Lifetime { name } => write_lifetime(f, view.text(name), view.kind(name)),
             Found::Ident(at) => write_ident(f, view.text(at), raw_of(view.kind(at)), view.edition(at)),
             Found::Literal(at) => {
                 let TokenKind::Literal { kind, suffix_len, .. } = view.kind(at) else {
@@ -339,7 +345,7 @@ impl fmt::Display for Describe<'_, '_> {
                         write_ident(f, def.text(tok), raw_of(def.kind(tok)), def.edition(tok))
                     }
                     Sep::Puncts { at, len } => write_def_puncts(f, def, at, len),
-                    Sep::Lifetime { name, .. } => write!(f, "`'{}`", def.text(name)),
+                    Sep::Lifetime { name, .. } => write_lifetime(f, def.text(name), def.kind(name)),
                 }
             }
             Loc::Eof => f.write_str("end of macro"),

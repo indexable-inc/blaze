@@ -97,6 +97,20 @@ pub(crate) mod entry {
 
         pub(crate) fn source_file<S: Sink>(p: &mut Parser<'_, S>) {
             let m = p.start_list(SOURCE_FILE);
+            source_header(p);
+            source_items(p, usize::MAX);
+            m.complete(p, SOURCE_FILE);
+        }
+
+        /// Only this loop sees the goal. A trailing semicolon, a type following
+        /// a macro or recovery can take the cursor past it.
+        pub(crate) fn source_items<S: Sink>(p: &mut Parser<'_, S>, goal: usize) {
+            while p.token_index() < goal && !p.at(EOF) {
+                top_level_item(p);
+            }
+        }
+
+        pub(crate) fn source_header<S: Sink>(p: &mut Parser<'_, S>) {
             // test frontmatter
             // #!/usr/bin/env cargo
             //
@@ -108,8 +122,7 @@ pub(crate) mod entry {
             // fn main() {}
             p.eat(SHEBANG);
             p.eat(FRONTMATTER);
-            items::mod_contents(p, false);
-            m.complete(p, SOURCE_FILE);
+            attributes::inner_attrs(p);
         }
 
         pub(crate) fn macro_stmts<S: Sink>(p: &mut Parser<'_, S>) {

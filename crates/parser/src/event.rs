@@ -223,21 +223,19 @@ pub(super) fn process(mut events: scratch::Lent<Events>, errors: Vec<Message>) -
     // Each event becomes roughly one u32 in Output, so preallocate to avoid
     // the amortized grow-one churn we used to see in Output::enter_node.
     let mut res = Output::with_event_capacity(events.len());
-    scratch::with::<ForwardParents, _>(|forward_parents| {
-        drive_with(&mut events, errors, forward_parents, &mut res);
-    });
+    process_into(&mut events, errors, &mut res);
     res
 }
 
 /// Resolves `events` and streams them straight into `drive`, skipping the intermediate [`Output`]
 /// `u32` buffer completely.
 pub(super) fn process_into<D: EventDrive>(
-    mut events: scratch::Lent<Events>,
+    events: &mut [Event],
     errors: Vec<Message>,
     drive: &mut D,
 ) {
     scratch::with::<ForwardParents, _>(|forward_parents| {
-        drive_with(&mut events, errors, forward_parents, drive);
+        drive_with(events, errors, forward_parents, drive);
     });
 }
 

@@ -427,13 +427,7 @@ fn cfg_attr_metas_in<'a, E>(
     let index = |at: usize| u32::try_from(at).unwrap_or(u32::MAX);
     // `name(..)` at `m`: the range inside its parentheses when `name` is `cfg_attr`.
     let cfg_attr_inside = |m: &Range<usize>| -> Option<Range<usize>> {
-        let mut r = m.clone();
-        while r.start < r.end
-            && matches!(list.get(r.start).map(|t| t.kind), Some(TokenKind::Open(Delim::Invisible)))
-            && attr.close_of(r.start) == Some(r.end - 1)
-        {
-            r = r.start + 1..r.end - 1;
-        }
+        let r = attr.peel_invisible(m.clone());
         let is_name = matches!(list.get(r.start).map(|t| t.kind), Some(TokenKind::Ident { .. })) && attr.text_at(r.start) == "cfg_attr";
         let is_paren = matches!(list.get(r.start + 1).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren)));
         (is_name && is_paren && attr.close_of(r.start + 1) == Some(r.end - 1)).then(|| r.start + 2..r.end - 1)

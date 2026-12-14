@@ -12,7 +12,7 @@ use crate::{
     tokens::Edition,
 };
 
-/// A table of a stream or an expansion whose `u32` index ran out.
+/// A stream or expansion table indexed by `u32`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Table {
     Tokens,
@@ -55,7 +55,8 @@ impl fmt::Display for Stream {
 /// A token stream refused an operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StreamError {
-    /// A table would pass `u32::MAX` entries or bytes.
+    /// A table cannot represent an index or byte offset. For [`Table::Text`]
+    /// this includes suffixes starting outside a literal or inside a UTF-8 character.
     TooLarge { table: Table },
     /// A context names no context of its stream: a parent not yet pushed, or a token's context
     /// from another stream.
@@ -65,6 +66,9 @@ pub enum StreamError {
 impl fmt::Display for StreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StreamError::TooLarge { table: Table::Text } => {
+                f.write_str("token text exceeds the 32-bit offset limit or has an invalid literal suffix boundary")
+            }
             StreamError::TooLarge { table } => {
                 write!(f, "the {table:?} table of a token stream passed 2^32 entries")
             }
@@ -90,7 +94,7 @@ pub enum Unbuilt {
 pub enum ExpandError {
     /// This kind of macro is not built here yet.
     NotBuilt { what: Unbuilt },
-    /// A stream's table ran out, or a context was not its stream's.
+    /// A stream refused a token, context or table length.
     Stream { stream: Option<Stream>, error: StreamError },
     /// The context could not answer an outside read.
     Host(HostError),
@@ -154,6 +158,11 @@ impl fmt::Display for ExpandError {
                     "the builtin attribute `#[{}]` is not built in blaze-expand yet",
                     it.name()
                 )
+            }
+            ExpandError::Stream { stream: Some(stream), error: StreamError::TooLarge { table: Table::Tokens } }
+                if matches!(stream, Stream::Def | Stream::Params) =>
+            {
+                write!(f, "{stream} exceeds the macro compiler's token index limit")
             }
             ExpandError::Stream { stream: Some(stream), error } => write!(f, "{stream}: {error}"),
             ExpandError::Stream { stream: None, error } => write!(f, "{error}"),

@@ -337,8 +337,13 @@ impl Built<'_> {
 }
 
 fn hash(seed: u64, word: u32, suffix_len: u32, text: &[u8]) -> u64 {
+    hash_bytes(seed ^ (u64::from(word) | u64::from(suffix_len) << 32), text)
+}
+
+/// Select a probe sequence. Callers compare the full key on every hit.
+pub(crate) fn hash_bytes(seed: u64, text: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = (seed ^ (u64::from(word) | u64::from(suffix_len) << 32)).wrapping_mul(K);
+    let mut h = seed.wrapping_mul(K);
     let mut chunks = text.chunks_exact(8);
     for chunk in &mut chunks {
         let mut word = [0u8; 8];

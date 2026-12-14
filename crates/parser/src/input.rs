@@ -11,11 +11,11 @@ use crate::SyntaxKind;
 /// `Tokens` doesn't include whitespace and comments. Main input to the parser.
 ///
 /// One `u32` word a token, the lexer's word family ([`crate::LexedStr`], the flat tree): the
-/// kind in the low [`KIND_BITS`] bits, then the contextual kind, the edition, whether the token
+/// kind in the low `KIND_BITS` bits, then the contextual kind, the edition, whether the token
 /// is joint to the next and whether it starts a fragment a macro transcribed. 4 bytes a token
 /// against the 5.25 of five columns, and every question about a token is one load.
 ///
-/// `words` ends in [`PAD`] words of an `EOF` token past the last real one, as every
+/// `words` ends in [`Tokens::PAD`] words of an `EOF` token past the last real one, as every
 /// [`Tokens`] does. Every word is made by [`word`] from `SyntaxKind`s or appended by
 /// [`Input::extend_from_words`] with its kinds checked, and only the flag bits [`JOINT`] and
 /// [`FRAGMENT`], above both kinds, are set after.
@@ -26,7 +26,7 @@ use crate::SyntaxKind;
 /// whole file's tokens hold none there: its parse names the file's crate's once
 /// ([`Tokens::with_extensions`]).
 ///
-/// The words are the thread's [`InputWords`], back on its shelf when the input is dropped, so a
+/// The words are the thread's `InputWords`, back on its shelf when the input is dropped, so a
 /// warm input allocates nothing.
 pub struct Input {
     words: crate::scratch::Lent<InputWords>,
@@ -253,7 +253,7 @@ impl Input {
     /// Marks every token from `from` on as parsed under `extensions` too: the tokens just
     /// pushed for a token of a crate that turned them on (`#![blaze::uniq]`,
     /// `#![blaze::error_unions]`), wherever a macro carried it
-    /// ([`Tokens::extensions_at`]).
+    /// (`Tokens::extensions_at`).
     #[inline]
     pub fn mark_extensions(&mut self, from: usize, extensions: Extensions) {
         if extensions.is_none() {
@@ -314,7 +314,7 @@ impl Input {
 /// `is_fragment_start` reads `false` past the end at any index, and `edition` panics there.
 ///
 /// A token is parsed under the syntax extensions of the crate whose source wrote it
-/// ([`Tokens::extensions_at`]): those the caller names for all of them, a file's crate's
+/// (`Tokens::extensions_at`): those the caller names for all of them, a file's crate's
 /// ([`Tokens::with_extensions`]), and those its own word is marked with, a token tree's
 /// ([`Input::mark_extensions`]). With neither, the parse is Rust's grammar.
 #[derive(Clone, Copy, Debug)]
