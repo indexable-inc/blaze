@@ -92,6 +92,7 @@ pub(super) fn frames(bytes: &[u8]) -> std::vec::Vec<std::string::String> {
             Down::Positioned { slot, record, values, .. } => format!("Positioned {} {} {values:?}", slot.0, record.0[0]),
             Down::Failed { why, .. } => format!("Failed {why:?}"),
             Down::Personality { slot } => format!("Personality {}", slot.0),
+            Down::RustArm64SehV1 { slot } => format!("RustArm64SehV1 {}", slot.0),
             Down::Native { library, words } => format!("Native {} {}", library.0[0], words.len()),
             Down::Data { data } => {
                 let data: std::vec::Vec<_> = data.iter().map(|it| (it.symbol.0[0], it.record.0[0])).collect();
@@ -384,7 +385,7 @@ pub(super) struct ToyStart {
 
 impl Start for ToyStart {
     fn head(&self) -> StartHead {
-        StartHead { line: EntryLine { form: LineForm::Unit, symbol: CodeSymbol(symbol_of(self.root).0) }, personality: Some(CodeSymbol(symbol_of(PERSONALITY).0)) }
+        StartHead { line: EntryLine { form: LineForm::Unit, symbol: CodeSymbol(symbol_of(self.root).0) }, personality: Some(GuestPersonality::Routine(CodeSymbol(symbol_of(PERSONALITY).0))) }
     }
 
     fn root_count(&self) -> usize {
@@ -787,13 +788,18 @@ fn the_personality_is_named_before_the_first_publish() {
     let mut kept = with alloc = alloc { CapScratch::new() };
     let mut out = wire_out(alloc);
     let head = ahead_of(None, &mut lazy, &mut needs, &mut kept, &mut out).expect("the roots");
-    assert_eq!(head.personality, Some(CodeSymbol(symbol_of(PERSONALITY).0)), "the roots' head names no routine");
+    assert_eq!(head.personality, Some(GuestPersonality::Routine(CodeSymbol(symbol_of(PERSONALITY).0))), "the roots' head names no routine");
     needs.serve(&mut lazy, &need(Needed::Symbol(symbol_of(MAIN))), &mut out).expect("served");
     let said = frames(&out);
     assert_eq!(said[..2], [format!("Declare [({}, 0)]", symbol_of(PERSONALITY).0[0]), "Personality 0".to_owned()], "the personality was not named first: {said:?}");
     let published = said.iter().position(|frame| frame.starts_with("Publish")).expect("main was published");
     assert!(published > 1, "a record was published before the personality was named: {said:?}");
     assert!(said[published].starts_with("Publish 1 "), "main was not published under the slot after the routine's: {said:?}");
+    let mut windows = Needs::new(alloc);
+    let mut windows_out = wire_out(alloc);
+    let guest = GuestPersonality::RustArm64SehV1(CodeSymbol(symbol_of(PERSONALITY).0));
+    windows.name_personality(Some(guest), &mut windows_out).expect("named ARM64 personality");
+    assert_eq!(frames(&windows_out), [said[0].clone(), "RustArm64SehV1 0".to_owned()]);
     let mut abort = Needs::new(alloc);
     let mut nothing = wire_out(alloc);
     abort.name_personality(None, &mut nothing).expect("nothing to name");
@@ -1585,7 +1591,7 @@ fn the_native_library_is_the_first_frame() {
     let mut needs = Needs::new(alloc);
     let mut out = wire_out(alloc);
     needs.tell_native(RecordId([5; 32]), &words, &mut out).expect("told first");
-    needs.name_personality(Some(CodeSymbol([9; 32])), &mut out).expect("the personality named");
+    needs.name_personality(Some(GuestPersonality::Routine(CodeSymbol([9; 32]))), &mut out).expect("the personality named");
     let said = frames(&out);
     assert_eq!(said, ["Native 5 2", "Declare [(9, 2)]", "Personality 2"], "the library was not the first frame: {said:?}");
     let (_, first) = Down::decode(split(&out).expect("a frame").expect("one frame").0).expect("a run wire message");
@@ -1596,7 +1602,7 @@ fn the_native_library_is_the_first_frame() {
 
     let mut late = Needs::new(alloc);
     let mut before = wire_out(alloc);
-    late.name_personality(Some(CodeSymbol([9; 32])), &mut before).expect("the personality named");
+    late.name_personality(Some(GuestPersonality::Routine(CodeSymbol([9; 32]))), &mut before).expect("the personality named");
     let mut after = wire_out(alloc);
     match late.tell_native(RecordId([5; 32]), &words, &mut after) {
         Err(ParentError::NativeLate { slots: 1 }) => {}
@@ -1654,7 +1660,7 @@ fn lazy_native_sends_before_first_foreign_record_and_reuses_declared_slots() {
     let mut needs = Needs::new(alloc);
     needs.arm_lazy_native(library, &words);
     let mut out = wire_out(alloc);
-    needs.name_personality(Some(CodeSymbol([9; 32])), &mut out).expect("personality");
+    needs.name_personality(Some(GuestPersonality::Routine(CodeSymbol([9; 32]))), &mut out).expect("personality");
 
     let mut model = LazyModel { foreign_1, foreign_2 };
     // 1. Pure call to `word_a` (also exported to C): assigns slot 1 and must NOT send `Native`.

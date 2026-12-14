@@ -1232,7 +1232,7 @@ fn export_program_core<'f>(
     })?;
 
     let entry = entry_of_roots(&roots);
-    let personality = roots.head().personality;
+    let personality = roots.head().personality.map(|p| p.symbol());
     let maker_entry = match roots.shim() {
         Some(shim) => Some(shim.main.tabled),
         None => (!roots.is_empty()).then(|| roots.root(0).tabled),

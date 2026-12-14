@@ -49,8 +49,9 @@ use blaze_ids::extent::{
 };
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
-use blaze_ladder::code_records::{CodeStore, EntryError, StoreError};
-use blaze_ladder::run::special::{EntryForm, StartHead};
+use blaze_ladder::code_records::{CodeKey, CodeStore, EntryError, StoreError, entry_of};
+use blaze_ladder::run::special::{EntryForm, GuestPersonality, StartHead};
+use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
 use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
@@ -303,9 +304,12 @@ fn hash_head(h: &mut Hasher, head: StartHead) {
         None => {
             h.update(&[0]);
         }
-        Some(sym) => {
-            h.update(&[1]);
-            h.update(&sym.0);
+        Some(personality) => {
+            h.update(&[match personality {
+                GuestPersonality::Routine(_) => 1,
+                GuestPersonality::RustArm64SehV1(_) => 2,
+            }]);
+            h.update(&personality.symbol().0);
         }
     }
 }
@@ -473,6 +477,7 @@ pub(crate) enum BootImageError {
     Unwind { symbol: [u8; 32], why: UnwindError },
     Eh { symbol: [u8; 32], why: EhError },
     EhOffsetMismatch { symbol: [u8; 32], what: &'static str },
+    UnsupportedArm64Seh,
     UnsupportedTarget { symbol: [u8; 32], space: Space },
     Store(StoreError),
     Entry(EntryError),
@@ -496,19 +501,20 @@ impl fmt::Display for BootImageError {
             BootImageError::Overflow { what } => write!(f, "BZEX01 arithmetic overflow in {what}"),
             BootImageError::LimitExceeded { what, count, cap } => write!(f, "BZEX01 {what} count {count} exceeds cap {cap}"),
             BootImageError::BadSection { what } => write!(f, "BZEX01 malformed section: {what}"),
-            BootImageError::MissingRecord { symbol } => write!(f, "BZEX01 missing code or datum record {}", Hex(symbol)),
-            BootImageError::MissingStatic { symbol } => write!(f, "BZEX01 referenced static {} missing from image groups", Hex(symbol)),
-            BootImageError::MissingOutsideName { symbol } => write!(f, "BZEX01 outside target {} missing C symbol name", Hex(symbol)),
-            BootImageError::DuplicateSlot { symbol } => write!(f, "BZEX01 duplicate bound function slot {}", Hex(symbol)),
-            BootImageError::DuplicateStatic { symbol } => write!(f, "BZEX01 duplicate static symbol {}", Hex(symbol)),
-            BootImageError::DecodeCode { symbol, why } => write!(f, "BZEX01 code decode {}: {why}", Hex(symbol)),
-            BootImageError::DecodeDatum { symbol, why } => write!(f, "BZEX01 datum decode {}: {why}", Hex(symbol)),
-            BootImageError::Place { symbol, why } => write!(f, "BZEX01 place {}: {why}", Hex(symbol)),
-            BootImageError::Fill { symbol, why } => write!(f, "BZEX01 datum fill {}: {why}", Hex(symbol)),
-            BootImageError::Unwind { symbol, why } => write!(f, "BZEX01 unwind {}: {why}", Hex(symbol)),
-            BootImageError::Eh { symbol, why } => write!(f, "BZEX01 eh {}: {why}", Hex(symbol)),
-            BootImageError::EhOffsetMismatch { symbol, what } => write!(f, "BZEX01 eh ABSPTR offset mismatch for {what} in {}", Hex(symbol)),
-            BootImageError::UnsupportedTarget { symbol, space } => write!(f, "BZEX01 unsupported target space {space:?} for {}", Hex(symbol)),
+            BootImageError::MissingRecord { .. } => f.write_str("BZEX01 missing code or datum record in store"),
+            BootImageError::MissingStatic { .. } => f.write_str("BZEX01 referenced static not present in image groups"),
+            BootImageError::MissingOutsideName { .. } => f.write_str("BZEX01 outside target missing C symbol name"),
+            BootImageError::DuplicateSlot { .. } => f.write_str("BZEX01 duplicate bound function slot"),
+            BootImageError::DuplicateStatic { .. } => f.write_str("BZEX01 duplicate static symbol"),
+            BootImageError::DecodeCode { why, .. } => write!(f, "BZEX01 code decode: {why}"),
+            BootImageError::DecodeDatum { why, .. } => write!(f, "BZEX01 datum decode: {why}"),
+            BootImageError::Place { why, .. } => write!(f, "BZEX01 place: {why}"),
+            BootImageError::Fill { why, .. } => write!(f, "BZEX01 datum fill: {why}"),
+            BootImageError::Unwind { why, .. } => write!(f, "BZEX01 unwind: {why}"),
+            BootImageError::Eh { why, .. } => write!(f, "BZEX01 eh: {why}"),
+            BootImageError::EhOffsetMismatch { what, .. } => write!(f, "BZEX01 eh ABSPTR offset mismatch for {what}"),
+            BootImageError::UnsupportedArm64Seh => f.write_str("BZEX01 does not encode the Rust ARM64 SEH dispatch ABI"),
+            BootImageError::UnsupportedTarget { space, .. } => write!(f, "BZEX01 unsupported target space {space:?}"),
             BootImageError::Store(why) => write!(f, "BZEX01 code store: {why}"),
             BootImageError::Entry(why) => write!(f, "BZEX01 entry decode: {why}"),
             BootImageError::AdmissionRecord { record, why } => write!(f, "BZEX01 group admission record {}: {why}", Hex(record)),
@@ -917,7 +923,8 @@ fn build_image_with_cx(
 
     let _entry_slot = ensure_slot(head.line.symbol.0, &mut slot_list, &mut slot_map.0)?;
     let personality_slot = match head.personality {
-        Some(p) => ensure_slot(p.0, &mut slot_list, &mut slot_map.0)?,
+        Some(GuestPersonality::Routine(p)) => ensure_slot(p.0, &mut slot_list, &mut slot_map.0)?,
+        Some(GuestPersonality::RustArm64SehV1(_)) => return Err(BootImageError::UnsupportedArm64Seh),
         None => NONE_U32,
     };
     let tls_ender_slot = if has_tls {
@@ -3055,11 +3062,15 @@ mod tests {
         }];
         let head = StartHead {
             line: EntryLine { form: EntryForm::CMain, symbol: CodeSymbol(entry_sym) },
-            personality: Some(CodeSymbol(pers_sym)),
+            personality: Some(GuestPersonality::Routine(CodeSymbol(pers_sym))),
         };
         let geom = Geometry::for_page_size(16_384).expect("16K geometry");
 
-        let mut img_a = with alloc = alloc { Scratch::new() };
+        let mut img_a = Vec::new_in(alloc);
+        let seh = StartHead { personality: Some(GuestPersonality::RustArm64SehV1(CodeSymbol(pers_sym))), ..head };
+        assert!(matches!(build_image(seh, &groups, geom, false, alloc, &mut img_a),
+            Err(BootImageError::UnsupportedArm64Seh)));
+        assert!(img_a.is_empty());
         build_image(head, &groups, geom, false, alloc, &mut img_a).expect("build A");
         let mut img_b = with alloc = alloc { Scratch::new() };
         with alloc = alloc { img_b.extend_from_slice(b"prefix"); }

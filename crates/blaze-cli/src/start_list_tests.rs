@@ -50,8 +50,26 @@ const OTHER: Certificate = Certificate::for_tests([0x7b; 32]);
 /// The model run's head: a Rust start's shim, and a personality routine.
 const ENTRY: StartHead = StartHead {
     line: EntryLine { form: EntryForm::CMain, symbol: blaze_code::record::Symbol([0x5e; 32]) },
-    personality: Some(blaze_code::record::Symbol([0x9e; 32])),
+    personality: Some(GuestPersonality::Routine(blaze_code::record::Symbol([0x9e; 32]))),
 };
+
+#[test]
+fn rust_arm64_seh_v1_is_replayed_only_for_todays_certificate() {
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    let personality = GuestPersonality::RustArm64SehV1(blaze_code::record::Symbol([0x9e; 32]));
+    let head = StartHead { personality: Some(personality), ..ENTRY };
+    let mut bytes = with alloc = alloc { crate::guarded::Scratch::new() };
+    encode_lines_to(&TODAY, head, &rows(1), |chunk| {
+        with alloc = alloc { bytes.extend_from_slice(chunk); }
+    }).expect("one row fits");
+    assert_eq!(&bytes[84..88], &2u32.to_le_bytes());
+    let view = read(bytes.as_slice(), alloc).expect("guest ABI reads");
+    let Held::Today(today) = view.under(&TODAY) else { panic!("certificate mismatch") };
+    assert_eq!(today.head(), head);
+    assert!(matches!(view.under(&OTHER), Held::Other(_)));
+}
 
 /// Asserts: encode then read gives the certificate and every row in order; encoding the read
 /// rows again gives equal bytes (deterministic); under today's certificate the rows come back
@@ -169,8 +187,8 @@ fn truncated_or_oversized_input_is_a_typed_error() {
     form[48..52].copy_from_slice(&unknown.to_le_bytes());
     assert_eq!(read(&form, alloc).map(|_| ()), Err(ReadError::Form { found: unknown }), "an entry form no launcher has was read");
     let mut word = std::vec::Vec::from(whole);
-    word[84..88].copy_from_slice(&2u32.to_le_bytes());
-    assert_eq!(read(&word, alloc).map(|_| ()), Err(ReadError::Personality { found: 2 }), "a personality word past 1 was read");
+    word[84..88].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(read(&word, alloc).map(|_| ()), Err(ReadError::Personality { found: 3 }), "a personality word past 2 was read");
     let mut stray = std::vec::Vec::from(whole);
     stray[84..88].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(read(&stray, alloc).map(|_| ()), Err(ReadError::Personality { found: 0 }), "no routine with a symbol that is not zero was read");

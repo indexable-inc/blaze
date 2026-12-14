@@ -93,7 +93,7 @@ fn windows_arm64_lazy_c_main() {
     // The resolver must preserve w0 across its call back into the runtime.
     body.code.extend_from_slice(&0x1100_a000u32.to_le_bytes()); // add w0, w0, #40
     body.code.extend_from_slice(&RET.to_le_bytes());
-    let status = run_lazy_c_main("windows_arm64_lazy_c_main", body, &[]);
+    let status = run_lazy_c_main("windows_arm64_lazy_c_main", body, &[], None);
     assert_eq!(status, 42, "ARM64 C main must receive both arguments");
 }
 
@@ -142,13 +142,151 @@ fn windows_arm64_lazy_tls() {
     body.code.extend_from_slice(&0xb940_0000u32.to_le_bytes()); // ldr w0, [x0]
     body.code.extend_from_slice(&LDP_FP_LR.to_le_bytes());
     body.code.extend_from_slice(&RET.to_le_bytes());
-    let status = run_lazy_c_main("windows_arm64_lazy_tls", body, &[(a, 40), (b, 7)]);
+    let status = run_lazy_c_main("windows_arm64_lazy_tls", body, &[(a, 40), (b, 7)], None);
     assert_eq!(status, 42, "TLS must preserve the mutated copy across getter calls");
+}
+
+#[test]
+fn windows_arm64_lazy_seh_catch() {
+    use blaze_code::a64::{self, Reg};
+    use blaze_code::record::{Space, Target};
+    use blaze_code::unwind::{Action, Frame, Row};
+    use blaze_tier::record::{BasicDeclares, Reloc, RelocKind, declare};
+
+    let mut body = Emitted::new_in(blaze_own::testing::heap().alloc());
+    let guest = Symbol::of_name("guest_rust_eh_personality");
+    let cookie = body.target(Target { space: Space::Func, symbol: guest });
+    let raise = body.outside("kernel32.dll!RaiseException");
+    body.unwind_frame = Some(Frame::PLAIN);
+    // Raise with [guest personality address, &value]. The landing is in
+    // this same frame so the live stack slot holding 42 survives the unwind.
+    for instruction in [
+        a64::STP_FP_LR,
+        a64::MOV_FP_SP,
+        0xd100_83ff, // sub sp, sp, #32
+        0x9000_0004, // adrp x4, guest@GOT
+        0xf940_0084, // ldr x4, [x4, guest@GOTLO12]
+        0x9100_43e5, // add x5, sp, #16
+        a64::movz_w(Reg::new(6), 42, 0),
+        0xb900_00a6, // str w6, [x5]
+        0xa900_17e4, // stp x4, x5, [sp]
+        a64::movz_w(Reg::new(0), 0x4c5a, 0),
+        a64::movk_w(Reg::new(0), 0xe042, 1),
+        a64::movz_w(Reg::new(1), 1, 0),
+        a64::movz_w(Reg::new(2), 2, 0),
+        a64::mov_sp(Reg::new(3), Reg::SP),
+        0x9000_0010, // adrp x16, RaiseException@GOT
+        0xf940_0210, // ldr x16, [x16, RaiseException@GOTLO12]
+        a64::BLR_X16,
+        a64::brk(0), // a noncontinuable exception must not return
+        0xb940_0000, // catch: ldr w0, [x0]
+        a64::mov_sp(Reg::SP, Reg::FP),
+        a64::LDP_FP_LR,
+        a64::RET,
+    ] {
+        body.code.extend_from_slice(&instruction.to_le_bytes());
+    }
+    for (at, target) in [(12, cookie), (56, raise)] {
+        body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    }
+    let row = Row { start: 64, len: 4, landing: 72, action: Action::Catch };
+    body.unwind.push(row);
+    body.pads.push(row.pad());
+    declare(&mut body, &BasicDeclares).expect("declare guest personality");
+    // Its thunk is a cookie only. A call to it would cause a second Need
+    // and fail the lazy entry protocol assertion below.
+    let status = run_lazy_c_main("windows_arm64_lazy_seh_catch", body, &[], Some(guest));
+    assert_eq!(status, 42, "SEH catch must receive its guest payload in x0");
+}
+
+#[test]
+fn windows_arm64_lazy_seh_cleanup_resume() {
+    use blaze_code::a64::{self, Reg};
+    use blaze_code::record::{Space, Target};
+    use blaze_code::unwind::{Action, Frame, Row};
+    use blaze_tier::record::{BasicDeclares, Reloc, RelocKind, declare};
+
+    let name = "windows_arm64_lazy_seh_cleanup_resume";
+    let mut body = Emitted::new_in(blaze_own::testing::heap().alloc());
+    let guest = Symbol::of_name("guest_rust_eh_personality");
+    let cookie = body.target(Target { space: Space::Func, symbol: guest });
+    let raise = body.outside("kernel32.dll!RaiseException");
+    body.unwind_frame = Some(Frame::PLAIN);
+    // Recurse once. The outer frame owns [cookie, self, value] through
+    // both raises. The inner frame has a cleanup followed by Resume.
+    for instruction in [
+        a64::STP_FP_LR,
+        a64::MOV_FP_SP,
+        0xd100_83ff, // sub sp, sp, #32
+        a64::cbz(Reg::new(0), 12, 52).expect("inner frame"),
+        0x9000_0004, // adrp x4, guest@GOT
+        0xf940_0084, // ldr x4, [x4, guest@GOTLO12]
+        a64::mov_sp(Reg::new(1), Reg::SP),
+        0xa900_07e4, // stp x4, x1, [sp]
+        a64::movz_w(Reg::new(6), 40, 0),
+        0xb900_1026, // str w6, [x1, #16]
+        a64::movz_w(Reg::new(0), 0, 0),
+        a64::bl(44, 0, Symbol::of_name(name)).expect("recursive call"),
+        a64::brk(0),
+        a64::mov(Reg::new(3), Reg::new(1)), // inner frame, x3 = payload
+    ] {
+        body.code.extend_from_slice(&instruction.to_le_bytes());
+    }
+    for resume in [false, true] {
+        if resume {
+            // The first landing receives the payload in x0. Running the
+            // cleanup twice, or skipping it altogether, changes the result.
+            for instruction in [
+                0xb940_1006, // ldr w6, [x0, #16]
+                0x1100_08c6, // add w6, w6, #2
+                0xb900_1006, // str w6, [x0, #16]
+                a64::mov(Reg::new(3), Reg::new(0)),
+            ] {
+                body.code.extend_from_slice(&instruction.to_le_bytes());
+            }
+        }
+        for instruction in [
+            a64::movz_w(Reg::new(0), 0x4c5a, 0),
+            a64::movk_w(Reg::new(0), 0xe042, 1),
+            a64::movz_w(Reg::new(1), 1, 0),
+            a64::movz_w(Reg::new(2), 2, 0),
+            0x9000_0010, // adrp x16, RaiseException@GOT
+            0xf940_0210, // ldr x16, [x16, RaiseException@GOTLO12]
+            a64::BLR_X16,
+            a64::brk(0),
+        ] {
+            body.code.extend_from_slice(&instruction.to_le_bytes());
+        }
+    }
+    for instruction in [
+        0xb940_1000, // outer catch: ldr w0, [x0, #16]
+        a64::mov_sp(Reg::SP, Reg::FP),
+        a64::LDP_FP_LR,
+        a64::RET,
+    ] {
+        body.code.extend_from_slice(&instruction.to_le_bytes());
+    }
+    for (at, target) in [(16, cookie), (72, raise), (120, raise)] {
+        body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    }
+    for row in [
+        Row { start: 44, len: 4, landing: 136, action: Action::Catch },
+        Row { start: 80, len: 4, landing: 88, action: Action::Cleanup },
+        Row { start: 128, len: 4, landing: 0, action: Action::Continue },
+    ] {
+        body.unwind.push(row);
+        body.pads.push(row.pad());
+    }
+    declare(&mut body, &BasicDeclares).expect("declare guest personality");
+    let status = run_lazy_c_main(name, body, &[], Some(guest));
+    assert_eq!(status, 42, "outer catch must see exactly one inner cleanup");
 }
 
 // Delay publication until the first call reaches the resolver. A prepublished
 // body could satisfy the entry thunk without exercising the lazy stub at all.
-fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)]) -> i32 {
+fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], personality: Option<Symbol>) -> i32 {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -176,6 +314,13 @@ fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)]) -
     Down::Bytes { record, at: 0, total, part: &bytes }.encode(1, &mut reply).expect("inline code");
     Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut reply).expect("declare entry");
     let mut id = 3;
+    if let Some(personality) = personality {
+        let slot = Slot(11);
+        let routine = [Declared { symbol: WireSymbol(personality.0), slot }];
+        Down::Declare { pairs: List::of(&routine) }.encode(id, &mut reply).expect("declare personality");
+        Down::RustArm64SehV1 { slot }.encode(id + 1, &mut reply).expect("pin Rust SEH ABI");
+        id += 2;
+    }
     if !templates.is_empty() {
         let mut data = Vec::new_in(alloc);
         for &(variable, initial) in templates {

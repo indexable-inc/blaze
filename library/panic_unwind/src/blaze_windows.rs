@@ -18,7 +18,7 @@ struct Exception {
 
 unsafe extern "Rust" {
     #[rustc_std_internal_symbol]
-    safe fn __blaze_seh_cookie() -> usize;
+    safe fn __blaze_seh_cookie_v1() -> usize;
 }
 
 #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
@@ -28,7 +28,7 @@ unsafe extern "system-unwind" {
 
 pub(crate) fn panic(data: &mut dyn PanicPayload) -> u32 {
     let exception = Box::into_raw(Box::new(Exception {
-        arguments: [__blaze_seh_cookie(), 0],
+        arguments: [__blaze_seh_cookie_v1(), 0],
         payload: data.take_box(),
     }));
     // SAFETY: this allocation is exclusively ours. Windows copies the two
@@ -47,7 +47,7 @@ pub(crate) unsafe fn cleanup(payload: *mut u8) -> Box<dyn Any + Send> {
     // Validate its prefix before taking the one owning reference back.
     unsafe {
         if exception.is_null()
-            || (*exception).arguments[0] != __blaze_seh_cookie()
+            || (*exception).arguments[0] != __blaze_seh_cookie_v1()
             || (*exception).arguments[1] != payload as usize
         {
             super::__rust_foreign_exception();
