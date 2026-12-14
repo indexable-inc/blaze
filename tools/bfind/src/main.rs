@@ -30,7 +30,7 @@ use bfind::rank::{
     rank_and_diversify_with_signals,
 };
 use bfind::signals::{
-    DocId, EventKind, SignalAckMeta, SignalEvent, SignalLedger, collect_positive_navboost_docs,
+    DocId, EventKind, SignalAckMeta, SignalEvent, collect_positive_navboost_docs,
     doc_id_for_path, format_signal_ack, query_signature,
 };
 use driver::{
@@ -238,8 +238,22 @@ fn main() -> ExitCode {
     let mut bg_refresh_spawned = false;
     let mut index_freshness = IndexFreshness::Unindexed;
 
+    let direct_walk = || parallel_walk(&root_path, &compiled, walk_cfg, alloc);
+    let cold_build = || {
+        parallel_walk_and_build_index(
+            &canonical_root,
+            root_hash,
+            Some(&compiled),
+            query_max_depth,
+            build_cfg,
+            &index_path,
+            alloc,
+        )
+        .map(|(cands, stats, _)| (cands, stats))
+    };
+
     // Dedicated `similar:<path>` perceptual visual similarity path over `bfind-gpu`!
-    let (mut candidates, stats) = if let Some(ref target_img) = compiled.similar_target {
+    let result = if let Some(ref target_img) = compiled.similar_target {
         if !cli.no_index && index_path.exists() {
             let storage = match map_index_storage(&index_path) {
                 Ok(st) => st,
@@ -260,54 +274,22 @@ fn main() -> ExitCode {
                 }
             };
             index_freshness = IndexFreshness::Fresh;
-            match search_similar_images(
+            search_similar_images(
                 &canonical_root,
                 target_img.as_str(),
                 &compiled,
                 Some(&view),
                 walk_cfg,
                 alloc,
-            ) {
-                Ok(res) => res,
-                Err(msg) => {
-                    let _ = writeln!(io::stderr(), "bfind: {msg}");
-                    return ExitCode::FAILURE;
-                }
-            }
+            )
         } else {
-            match search_similar_images(&canonical_root, target_img.as_str(), &compiled, None, walk_cfg, alloc) {
-                Ok(res) => res,
-                Err(msg) => {
-                    let _ = writeln!(io::stderr(), "bfind: {msg}");
-                    return ExitCode::FAILURE;
-                }
-            }
+            search_similar_images(&canonical_root, target_img.as_str(), &compiled, None, walk_cfg, alloc)
         }
     } else if cli.no_index {
-        match parallel_walk(&root_path, &compiled, walk_cfg, alloc) {
-            Ok(res) => res,
-            Err(msg) => {
-                let _ = writeln!(io::stderr(), "bfind: {msg}");
-                return ExitCode::FAILURE;
-            }
-        }
+        direct_walk()
     } else if cli.reindex {
         index_freshness = IndexFreshness::ColdBuilt;
-        match parallel_walk_and_build_index(
-            &canonical_root,
-            root_hash,
-            Some(&compiled),
-            query_max_depth,
-            build_cfg,
-            &index_path,
-            alloc,
-        ) {
-            Ok((cands, st, _)) => (cands, st),
-            Err(msg) => {
-                let _ = writeln!(io::stderr(), "bfind: {msg}");
-                return ExitCode::FAILURE;
-            }
-        }
+        cold_build()
     } else if index_path.exists() {
         let t_read_idx = Instant::now();
         let raw_storage = match map_index_storage(&index_path) {
@@ -333,13 +315,7 @@ fn main() -> ExitCode {
                         io::stderr(),
                         "bfind: note: cached index flags differ from request; running direct walk"
                     );
-                    match parallel_walk(&root_path, &compiled, walk_cfg, alloc) {
-                        Ok(res) => res,
-                        Err(msg) => {
-                            let _ = writeln!(io::stderr(), "bfind: {msg}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
+                    direct_walk()
                 } else {
                     // Use the newer of `hdr.built_at_secs` and the index file's on-disk mtime so a
                     // large index that took >30s to serialize & atomically rename does not appear
@@ -383,23 +359,18 @@ fn main() -> ExitCode {
                                 refresh_us = elapsed_us(t_ref);
                                 index_freshness = IndexFreshness::Fresh;
                                 match IndexView::open_lazy(fresh_bytes.as_slice(), Some(root_hash)) {
-                                    Ok(fresh_view) => match search_with_index(
+                                    Ok(fresh_view) => search_with_index(
                                         &canonical_root,
                                         &fresh_view,
                                         &compiled,
                                         walk_cfg,
                                         max_content_candidates,
                                         alloc,
-                                    ) {
-                                        Ok((cands, st, pt)) => {
-                                            phase_timings = Some(pt);
-                                            (cands, st)
-                                        }
-                                        Err(msg) => {
-                                            let _ = writeln!(io::stderr(), "bfind: {msg}");
-                                            return ExitCode::FAILURE;
-                                        }
-                                    },
+                                    )
+                                    .map(|(cands, st, pt)| {
+                                        phase_timings = Some(pt);
+                                        (cands, st)
+                                    }),
                                     Err(err) => {
                                         let _ = writeln!(
                                             io::stderr(),
@@ -410,10 +381,7 @@ fn main() -> ExitCode {
                                     }
                                 }
                             }
-                            Err(msg) => {
-                                let _ = writeln!(io::stderr(), "bfind: {msg}");
-                                return ExitCode::FAILURE;
-                            }
+                            Err(msg) => Err(msg),
                         }
                     } else {
                         // Default path: ALWAYS answer immediately from the on-demand Merkle-verified
@@ -458,7 +426,7 @@ fn main() -> ExitCode {
                         } else {
                             index_freshness = IndexFreshness::Fresh;
                         }
-                        res
+                        Ok(res)
                     }
                 }
             }
@@ -469,21 +437,7 @@ fn main() -> ExitCode {
                     "bfind: {}: index version {found} != {expected}; rebuilding index",
                     index_path.display()
                 );
-                match parallel_walk_and_build_index(
-                    &canonical_root,
-                    root_hash,
-                    Some(&compiled),
-                    query_max_depth,
-                    build_cfg,
-                    &index_path,
-                    alloc,
-                ) {
-                    Ok((cands, st, _)) => (cands, st),
-                    Err(msg) => {
-                        let _ = writeln!(io::stderr(), "bfind: {msg}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+                cold_build()
             }
             Err(err) => {
                 let _ = writeln!(
@@ -495,29 +449,16 @@ fn main() -> ExitCode {
             }
         }
     } else if cli.names_only {
-        match parallel_walk(&root_path, &compiled, walk_cfg, alloc) {
-            Ok(res) => res,
-            Err(msg) => {
-                let _ = writeln!(io::stderr(), "bfind: {msg}");
-                return ExitCode::FAILURE;
-            }
-        }
+        direct_walk()
     } else {
         index_freshness = IndexFreshness::ColdBuilt;
-        match parallel_walk_and_build_index(
-            &canonical_root,
-            root_hash,
-            Some(&compiled),
-            query_max_depth,
-            build_cfg,
-            &index_path,
-            alloc,
-        ) {
-            Ok((cands, st, _)) => (cands, st),
-            Err(msg) => {
-                let _ = writeln!(io::stderr(), "bfind: {msg}");
-                return ExitCode::FAILURE;
-            }
+        cold_build()
+    };
+    let (mut candidates, stats) = match result {
+        Ok(res) => res,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            return ExitCode::FAILURE;
         }
     };
 
@@ -752,7 +693,19 @@ fn run_index_only(
         gpu_filter: false,
     };
 
-    let (action, stats): (&str, IndexBuildStats) = if !cli.reindex && index_path.exists() {
+    let build = |action| {
+        parallel_walk_and_build_index(
+            canonical_root,
+            root_hash,
+            None,
+            cli.max_depth,
+            walk_cfg,
+            index_path,
+            alloc,
+        )
+        .map(|(_, _, stats)| (action, stats))
+    };
+    let result = if !cli.reindex && index_path.exists() {
         let raw_storage = match map_index_storage(index_path) {
             Ok(res) => res,
             Err(e) => {
@@ -769,29 +722,10 @@ fn run_index_only(
                     && hdr.config.max_depth == cli.max_depth
                     && hdr.config.max_file_size == cli.max_file_size;
                 if same_cfg {
-                    match incremental_refresh_index(canonical_root, &view, walk_cfg, index_path, alloc) {
-                        Ok((_, st)) => ("refreshed", st),
-                        Err(msg) => {
-                            let _ = writeln!(io::stderr(), "bfind: {msg}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
+                    incremental_refresh_index(canonical_root, &view, walk_cfg, index_path, alloc)
+                        .map(|(_, stats)| ("refreshed", stats))
                 } else {
-                    match parallel_walk_and_build_index(
-                        canonical_root,
-                        root_hash,
-                        None,
-                        cli.max_depth,
-                        walk_cfg,
-                        index_path,
-                        alloc,
-                    ) {
-                        Ok((_, _, st)) => ("rebuilt", st),
-                        Err(msg) => {
-                            let _ = writeln!(io::stderr(), "bfind: {msg}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
+                    build("rebuilt")
                 }
             }
             Err(IndexError::UnsupportedVersion { found, expected }) => {
@@ -800,21 +734,7 @@ fn run_index_only(
                     "bfind: {}: index version {found} != {expected}; rebuilding index",
                     index_path.display()
                 );
-                match parallel_walk_and_build_index(
-                    canonical_root,
-                    root_hash,
-                    None,
-                    cli.max_depth,
-                    walk_cfg,
-                    index_path,
-                    alloc,
-                ) {
-                    Ok((_, _, st)) => ("rebuilt", st),
-                    Err(msg) => {
-                        let _ = writeln!(io::stderr(), "bfind: {msg}");
-                        return ExitCode::FAILURE;
-                    }
-                }
+                build("rebuilt")
             }
             Err(err) => {
                 let _ = writeln!(
@@ -826,20 +746,13 @@ fn run_index_only(
             }
         }
     } else {
-        match parallel_walk_and_build_index(
-            canonical_root,
-            root_hash,
-            None,
-            cli.max_depth,
-            walk_cfg,
-            index_path,
-            alloc,
-        ) {
-            Ok((_, _, st)) => (if cli.reindex { "rebuilt" } else { "built" }, st),
-            Err(msg) => {
-                let _ = writeln!(io::stderr(), "bfind: {msg}");
-                return ExitCode::FAILURE;
-            }
+        build(if cli.reindex { "rebuilt" } else { "built" })
+    };
+    let (action, stats): (&str, IndexBuildStats) = match result {
+        Ok(res) => res,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "bfind: {msg}");
+            return ExitCode::FAILURE;
         }
     };
 
@@ -1019,7 +932,6 @@ fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'stati
     ExitCode::SUCCESS
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_multi_branch_search(
     cli: &CliArgs<'_>,
     compiled: &CompiledQuery<'static>,

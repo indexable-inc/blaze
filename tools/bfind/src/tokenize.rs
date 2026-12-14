@@ -5,11 +5,7 @@
 
 use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 
-/// ASCII lowercase fold for a single byte.
-#[inline(always)]
-pub const fn fold_ascii(b: u8) -> u8 {
-    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
-}
+pub use bfind_expr::{byte_rarity, fold_ascii, pick_rarest_byte_index, to_ascii_lowercase_in};
 
 /// Returns true if `b` is an ASCII alphanumeric byte (word character for identifiers).
 #[inline(always)]
@@ -599,16 +595,6 @@ fn subsequence_coverage_cased(haystack: &[u8], needle: &[u8], case_sensitive: bo
     None
 }
 
-/// Lowers `text` into a caller-allocated ASCII-folded string.
-pub fn to_ascii_lowercase_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnString<SharedAlloc<'a>> {
-    let mut out = OwnString::new_in(alloc);
-    let _ = out.try_reserve(text.len());
-    for &b in text.as_bytes() {
-        let _ = out.try_push(fold_ascii(b) as char);
-    }
-    out
-}
-
 /// Collects lowercase identifier tokens of `text` into an allocator-backed `Vec`.
 pub fn collect_tokens_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnVec<OwnString<SharedAlloc<'a>>, SharedAlloc<'a>> {
     let mut out = OwnVec::new_in(alloc);
@@ -620,35 +606,4 @@ pub fn collect_tokens_in<'a>(text: &str, alloc: SharedAlloc<'a>) -> OwnVec<OwnSt
         let _ = out.try_push(s);
     }
     out
-}
-
-/// Approximate rarity rank of ASCII lowercase bytes in English + source code.
-/// Higher value = rarer byte -> better anchor for SIMD `memchr2` prefiltering!
-#[inline(always)]
-pub const fn byte_rarity(b: u8) -> u8 {
-    match fold_ascii(b) {
-        b'z' | b'q' | b'x' | b'j' => 250,
-        b'k' | b'v' | b'w' | b'y' => 220,
-        b'b' | b'g' | b'p' | b'f' => 190,
-        b'm' | b'h' | b'c' | b'u' => 155,
-        b'd' | b'l' | b'r' => 120,
-        b'n' | b's' | b'i' | b'o' => 85,
-        b't' | b'a' | b'e' => 50,
-        b'0'..=b'9' => 175,
-        b' ' | b'\n' | b'\t' => 5,
-        _ => 210, // punctuation / non-ASCII bytes are very rare
-    }
-}
-
-/// Picks the index of the rarest byte in `needle` for SIMD anchor scanning.
-#[inline]
-pub fn pick_rarest_byte_index(needle: &[u8]) -> usize {
-    needle
-        .iter()
-        .enumerate()
-        .fold((0usize, 0u8), |(best_i, best_r), (i, &b)| {
-            let r = byte_rarity(b);
-            if r > best_r { (i, r) } else { (best_i, best_r) }
-        })
-        .0
 }

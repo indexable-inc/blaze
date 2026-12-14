@@ -1,15 +1,19 @@
-static/sound/igniter.wav: the home page scene's gas igniter (client/lib/hero/sound.ts IGNITER_BANK).
+static/sound/igniter.wav: the home page scene's gas igniter.
 
-Cut by site/scripts/igniter-bank.ts from two recordings, both under Creative Commons Zero 1.0 (CC0 1.0), as
+Cut from two recordings, both under Creative Commons Zero 1.0 (CC0 1.0), as
 stated on their pages (https://creativecommons.org/publicdomain/zero/1.0/):
 
   The spark clicks: "Gas Stove 170427_1445.wav" by megashroom
   https://freesound.org/people/megashroom/sounds/390159/
+  Preview https://cdn.freesound.org/previews/390/390159_1830834-hq.mp3
+  SHA-256 74a0c9d3ce68acfc90b2e8469d43b7324afd76af8a323ce21104605d5f72fcce
 
   The gas catching: "Gas Stove Ignition 3" by C-V
   https://freesound.org/people/C-V/sounds/751151/
+  Preview https://cdn.freesound.org/previews/751/751151_8956746-hq.mp3
+  SHA-256 777b236d4129b5413d50a2346a09d54e8e1e5c7c622f004ddb4dd025e9d6cb89
 
-Taken from Freesound's HQ previews of them (sha256s in site/scripts/igniter-reference.json): the first six of
+Taken from Freesound's HQ previews of them: the first six of
 390159's spark clicks that do not clip, each cut to 40 ms (faded out by 30 ms), then 0.7 s of 751151's gas
 catching from 0.03 s after its last click (faded in over 5 ms and out over 0.35 s, scaled so it stands to the
 clicks as it does to its own recording's), all scaled together to a peak of 0.9, 48 kHz 16-bit mono. CC0 asks

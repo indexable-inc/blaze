@@ -86,6 +86,65 @@ impl PathMatchSummary {
         }
     }
 
+    #[inline]
+    fn record_term(
+        &mut self,
+        ti: usize,
+        term: &crate::query::QueryTerm<'_>,
+        bm: TokenMatch,
+        parent: &str,
+        match_parent: impl Fn(&str) -> TokenMatch,
+    ) {
+        let stop_scale = (if term.is_stopword { 0.25 } else { 1.0 }) * term.boost;
+        let mut best_parent = TokenMatch::NONE;
+        if !parent.is_empty() {
+            for seg in parent.split('/') {
+                if seg.is_empty() {
+                    continue;
+                }
+                let sm = match_parent(seg);
+                if sm.kind > best_parent.kind
+                    || (sm.kind == best_parent.kind && sm.coverage > best_parent.coverage)
+                {
+                    best_parent = sm;
+                }
+            }
+        }
+
+        if bm.is_hit() {
+            self.distinct_basename_terms += 1;
+            self.basename_weight += bm.weight() * stop_scale;
+            if bm.kind > self.best_basename_kind {
+                self.best_basename_kind = bm.kind;
+            }
+            if (term.clause_id as usize) < 64 {
+                self.basename_clause_mask |= 1u64 << term.clause_id;
+            }
+        }
+
+        let overall = if bm.kind >= best_parent.kind { bm } else { best_parent };
+        if overall.is_hit() {
+            self.distinct_path_terms += 1;
+            if !bm.is_hit() {
+                self.parent_weight += best_parent.weight() * stop_scale;
+            } else if best_parent.is_hit() {
+                // Both parent and basename match -> small reinforcement.
+                self.parent_weight += best_parent.weight() * 0.25 * stop_scale;
+            }
+            if overall.kind > self.best_path_kind {
+                self.best_path_kind = overall.kind;
+            }
+            if (term.clause_id as usize) < 64 {
+                self.path_clause_mask |= 1u64 << term.clause_id;
+            }
+            if overall.kind >= MatchKind::ExactToken {
+                self.exact_term_mask |= 1u64 << ti;
+            } else {
+                self.non_exact_term_mask |= 1u64 << ti;
+            }
+        }
+    }
+
     #[inline(always)]
     pub const fn any_hit(self) -> bool {
         (self.distinct_path_terms > 0 || self.phrase_hits > 0) && !self.excluded
@@ -158,7 +217,6 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
         if (candidate_term_mask & (1u64 << ti)) == 0 {
             continue;
         }
-        let stop_scale = (if term.is_stopword { 0.25 } else { 1.0 }) * term.boost;
         let term_bytes = if case_sensitive || term.is_compound_ident {
             term.bytes_raw()
         } else {
@@ -166,53 +224,9 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
         };
         let bm = match_name_term_cased(basename, term_bytes, case_sensitive, allow_fuzzy);
 
-        let mut best_parent = TokenMatch::NONE;
-        if !parent.is_empty() {
-            for seg in parent.split('/') {
-                if seg.is_empty() {
-                    continue;
-                }
-                let sm = match_name_term_cased(seg, term_bytes, case_sensitive, false);
-                if sm.kind > best_parent.kind
-                    || (sm.kind == best_parent.kind && sm.coverage > best_parent.coverage)
-                {
-                    best_parent = sm;
-                }
-            }
-        }
-
-        if bm.is_hit() {
-            summary.distinct_basename_terms += 1;
-            summary.basename_weight += bm.weight() * stop_scale;
-            if bm.kind > summary.best_basename_kind {
-                summary.best_basename_kind = bm.kind;
-            }
-            if (term.clause_id as usize) < 64 {
-                summary.basename_clause_mask |= 1u64 << term.clause_id;
-            }
-        }
-
-        let overall = if bm.kind >= best_parent.kind { bm } else { best_parent };
-        if overall.is_hit() {
-            summary.distinct_path_terms += 1;
-            if !bm.is_hit() {
-                summary.parent_weight += best_parent.weight() * stop_scale;
-            } else if best_parent.is_hit() {
-                // Both parent and basename match -> small reinforcement.
-                summary.parent_weight += best_parent.weight() * 0.25 * stop_scale;
-            }
-            if overall.kind > summary.best_path_kind {
-                summary.best_path_kind = overall.kind;
-            }
-            if (term.clause_id as usize) < 64 {
-                summary.path_clause_mask |= 1u64 << term.clause_id;
-            }
-            if overall.kind >= MatchKind::ExactToken {
-                summary.exact_term_mask |= 1u64 << ti;
-            } else {
-                summary.non_exact_term_mask |= 1u64 << ti;
-            }
-        }
+        summary.record_term(ti, term, bm, parent, |seg| {
+            match_name_term_cased(seg, term_bytes, case_sensitive, false)
+        });
     }
 
     // Check quoted phrases on path / basename (literal or identifier-style token sequence such as
@@ -273,61 +287,16 @@ fn score_path_cross_script(rel_path: &str, query: &Query<'_>, term_count: usize)
             continue;
         }
         let is_cjk = matches!(term.script, ScriptKind::Han | ScriptKind::Kana | ScriptKind::Hangul);
-        let stop_scale = (if term.is_stopword { 0.25 } else { 1.0 }) * term.boost;
 
-        let mut bm = match_segment_cross_script(basename, stem, needle, is_cjk);
-        if !bm.is_hit() && !term.is_non_ascii && term.is_compound_ident {
-            bm = match_name_term_cased(basename, term.bytes_raw(), false, false);
-        }
-        let mut best_parent = TokenMatch::NONE;
-        if !parent.is_empty() {
-            for seg in parent.split('/') {
-                if seg.is_empty() {
-                    continue;
-                }
-                let mut sm = match_segment_cross_script(seg, seg, needle, is_cjk);
-                if !sm.is_hit() && !term.is_non_ascii && term.is_compound_ident {
-                    sm = match_name_term_cased(seg, term.bytes_raw(), false, false);
-                }
-                if sm.kind > best_parent.kind
-                    || (sm.kind == best_parent.kind && sm.coverage > best_parent.coverage)
-                {
-                    best_parent = sm;
-                }
-            }
-        }
-
-        if bm.is_hit() {
-            summary.distinct_basename_terms += 1;
-            summary.basename_weight += bm.weight() * stop_scale;
-            if bm.kind > summary.best_basename_kind {
-                summary.best_basename_kind = bm.kind;
-            }
-            if (term.clause_id as usize) < 64 {
-                summary.basename_clause_mask |= 1u64 << term.clause_id;
-            }
-        }
-
-        let overall = if bm.kind >= best_parent.kind { bm } else { best_parent };
-        if overall.is_hit() {
-            summary.distinct_path_terms += 1;
-            if !bm.is_hit() {
-                summary.parent_weight += best_parent.weight() * stop_scale;
-            } else if best_parent.is_hit() {
-                summary.parent_weight += best_parent.weight() * 0.25 * stop_scale;
-            }
-            if overall.kind > summary.best_path_kind {
-                summary.best_path_kind = overall.kind;
-            }
-            if (term.clause_id as usize) < 64 {
-                summary.path_clause_mask |= 1u64 << term.clause_id;
-            }
-            if overall.kind >= MatchKind::ExactToken {
-                summary.exact_term_mask |= 1u64 << ti;
+        let match_segment = |seg: &str, stem: &str| {
+            let sm = match_segment_cross_script(seg, stem, needle, is_cjk);
+            if !sm.is_hit() && !term.is_non_ascii && term.is_compound_ident {
+                match_name_term_cased(seg, term.bytes_raw(), false, false)
             } else {
-                summary.non_exact_term_mask |= 1u64 << ti;
+                sm
             }
-        }
+        };
+        summary.record_term(ti, term, match_segment(basename, stem), parent, |seg| match_segment(seg, seg));
     }
 
     for phrase in query.phrases.iter() {

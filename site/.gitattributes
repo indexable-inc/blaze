@@ -1,3 +1,0 @@
-# The collide ratchet's baseline merges entry by entry (scripts/collide-baseline-merge.ts; set the driver up as
-# README.md says, once per clone).
-scripts/hero-collide-baseline.json merge=collide-baseline

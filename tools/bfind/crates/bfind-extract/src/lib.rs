@@ -23,6 +23,8 @@
 #[cfg(test)]
 extern crate std;
 
+use blaze_own::{SharedAlloc, String as OwnString};
+
 pub mod code;
 pub mod media;
 pub mod pdf;
@@ -41,3 +43,17 @@ pub use media::{
     visual_descriptor_rgba,
 };
 pub use pdf::{PdfDoc, PdfLimits, PdfWarning, extract_pdf};
+
+/// Decode complete big-endian units, replacing unpaired surrogates without losing the next unit.
+fn utf16be(bytes: &[u8]) -> impl Iterator<Item = char> + '_ {
+    let units = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes);
+    char::decode_utf16(units).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
+fn append_bounded(chars: impl Iterator<Item = char>, out: &mut OwnString<SharedAlloc<'_>>, max_bytes: usize) {
+    for ch in chars.filter(|&ch| ch != '\0') {
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes || out.try_push(ch).is_err() {
+            break;
+        }
+    }
+}

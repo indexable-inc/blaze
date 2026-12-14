@@ -1,7 +1,7 @@
 //! The `UnitGraph` task (docs/plan/design/units.md, "The record"): which crates a request
 //! compiles, and with which features and cfgs, as one record (blaze-unit-graph).
 //!
-//! Inputs, all known before the work: the lock's bytes, the workspace members' facts with the
+//! Inputs, all known before the work: the lock's bytes, resolver, members, path packages and outside patches with the
 //! digest of the `Units` record's out (what the workspace layout read, the toolchain's id with
 //! it), the target and host descriptions and the ask. Their digest
 //! ([`blaze_unit_graph::record::Source`]) is the task's source; the record is valid by its key.
@@ -51,13 +51,16 @@ pub struct UnitGraphInputs<'i, 'a> {
 
 /// The task's source: the digest of its inputs, computed before any work (rule 65).
 pub fn source(inputs: &UnitGraphInputs<'_, '_>) -> ContentId {
+    let UnitGraphInputs { lock, workspace_read, members, path_packages, outside_patches, resolver, target, host, ask } = inputs;
     let mut s = Source::new();
-    s.lock(inputs.lock);
-    s.workspace(&inputs.workspace_read.0);
+    s.lock(lock);
+    s.workspace(&workspace_read.0);
+    // Layout reads alone do not specify which facts the caller bound to each lock id.
+    s.resolution(*resolver, members, path_packages, outside_patches);
     // The toolchain's id is not added here: the `Units` record's out already carries it, and
     // `workspace_read` is that (one home per input, rule 30).
-    s.platform("target", inputs.target).platform("host", inputs.host);
-    s.ask(inputs.ask);
+    s.platform("target", target).platform("host", host);
+    s.ask(ask);
     ContentId(s.finish().0)
 }
 
@@ -401,6 +404,97 @@ mod session_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rule_21_keys_the_facts_handed_to_resolution() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = |s: &str| Text::from_str_in(s, alloc);
+        let lock_bytes = b"version = 4\n[[package]]\nname = \"app\"\nversion = \"1.0.0\"\n";
+        let lock = Lock::read(lock_bytes, alloc).expect("lock");
+        let id = lock.named("app").next().expect("app");
+        let app = member_from_toml("[package]\nname = \"app\"\nversion = \"1.0.0\"\n[features]\nfast = []\n", alloc);
+        let members = [(id, app)];
+        let atom = CfgAtom::pair("target_os", "macos", alloc);
+        let target = TargetDesc::new("aarch64-apple-darwin", blaze_own::vec_in![alloc; atom.clone()], alloc);
+        let ask = Ask {
+            roots: blaze_own::vec_in![alloc; id],
+            features: Vec::new_in(alloc),
+            all_features: false,
+            no_default_features: false,
+            tests: false,
+        };
+        let inputs = UnitGraphInputs {
+            lock: lock_bytes,
+            workspace_read: ContentId([1; 32]),
+            members: &members,
+            path_packages: &[],
+            outside_patches: &[],
+            resolver: Resolver::V2,
+            target: &target,
+            host: &target,
+            ask: &ask,
+        };
+        let encode = |i: &UnitGraphInputs<'_, 'static>| {
+            match run(i, &lock, ExternalRecords, PackView::open_source_put, Unheld { failed: &[], refused: &[] }, alloc).expect("resolve") {
+                Entry::Made(made) => made.record,
+                _ => panic!("checkout-only fixture must settle"),
+            }
+        };
+        let first = encode(&inputs);
+        let mut expanded = members.clone();
+        for name in ["one", "two", "three", "four", "five"] {
+            expanded[0].1.bins.push(blaze_unit_graph::Bin { name: text(name), root: text("src/main.rs"), required_features: Vec::new_in(alloc) });
+        }
+        let larger = UnitGraphInputs { members: &expanded, ..inputs };
+        assert!(encode(&larger).len() > first.len());
+        assert_ne!(first.as_slice(), encode(&UnitGraphInputs { resolver: Resolver::V3, ..inputs }).as_slice());
+        let duplicate_cfg = TargetDesc::new(&target.triple, blaze_own::vec_in![alloc; atom.clone(), atom], alloc);
+        let replay = UnitGraphInputs { target: &duplicate_cfg, host: &duplicate_cfg, ..inputs };
+        assert_eq!(source(&inputs), source(&replay));
+        assert_eq!(first.as_slice(), encode(&replay).as_slice());
+
+        let mut seen = Vec::new_in(alloc);
+        let mut distinct = |i: &UnitGraphInputs<'_, '_>, field: &'static str| {
+            let key = source(i);
+            assert!(!seen.contains(&key), "source collision changing {field}");
+            seen.push(key);
+        };
+        distinct(&inputs, "baseline");
+        distinct(&larger, "member targets");
+        distinct(&UnitGraphInputs { lock: b"other lock", ..inputs }, "lock");
+        distinct(&UnitGraphInputs { workspace_read: ContentId([2; 32]), ..inputs }, "layout");
+        distinct(&UnitGraphInputs { resolver: Resolver::V1, ..inputs }, "resolver 1");
+        distinct(&UnitGraphInputs { resolver: Resolver::V3, ..inputs }, "resolver 3");
+        distinct(&UnitGraphInputs { members: &[], ..inputs }, "members");
+        distinct(&UnitGraphInputs { members: &[(LockId(1), members[0].1.clone())], ..inputs }, "member id");
+        distinct(&UnitGraphInputs { members: &[], path_packages: &members, ..inputs }, "path binding");
+        distinct(&UnitGraphInputs { members: &[], path_packages: &expanded, ..inputs }, "path targets");
+        distinct(&UnitGraphInputs { members: &[], path_packages: &[(LockId(1), members[0].1.clone())], ..inputs }, "path id");
+        for (src, package, path) in [("s", "a", "p"), ("t", "a", "p"), ("s", "b", "p"), ("s", "a", "q")] {
+            let patch = OutsidePatch { source: text(src), package: text(package), path: text(path) };
+            distinct(&UnitGraphInputs { outside_patches: &[patch], ..inputs }, "outside patch");
+        }
+        for platform in [
+            TargetDesc { triple: text("other"), ..target.clone() },
+            TargetDesc::new(&target.triple, Vec::new_in(alloc), alloc),
+            TargetDesc::new(&target.triple, blaze_own::vec_in![alloc; CfgAtom::flag("target_os", alloc)], alloc),
+            TargetDesc::new(&target.triple, blaze_own::vec_in![alloc; CfgAtom::pair("target_os", "linux", alloc)], alloc),
+            TargetDesc::new(&target.triple, blaze_own::vec_in![alloc; CfgAtom::pair("other", "macos", alloc)], alloc),
+        ] {
+            distinct(&UnitGraphInputs { target: &platform, ..inputs }, "target");
+            distinct(&UnitGraphInputs { host: &platform, ..inputs }, "host");
+        }
+        for request in [
+            Ask { roots: blaze_own::vec_in![alloc; LockId(1)], ..ask.clone() },
+            Ask { features: blaze_own::vec_in![alloc; text("fast")], ..ask.clone() },
+            Ask { features: blaze_own::vec_in![alloc; text("slow")], ..ask.clone() },
+            Ask { all_features: true, ..ask.clone() },
+            Ask { no_default_features: true, ..ask.clone() },
+            Ask { tests: true, ..ask.clone() },
+        ] {
+            distinct(&UnitGraphInputs { ask: &request, ..inputs }, "ask");
         }
     }
 

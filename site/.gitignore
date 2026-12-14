@@ -3,5 +3,3 @@ node_modules
 dist/
 .gen/
 .dev.vars*
-scripts/hero-*-map.json
-scripts/hero-*-map.json.*.tmp

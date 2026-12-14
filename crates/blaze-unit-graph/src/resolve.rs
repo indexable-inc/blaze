@@ -1027,8 +1027,6 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 (true, Some(script)) => Some(add(id, Target::BuildScript(script), Side::Host, key.fside, &mut keys, &mut index, &mut tmp)),
                 _ => None,
             };
-            deps.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
-            deps.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
             tmp[at].deps = deps;
             tmp[at].build_script = build_script;
         }
@@ -1049,9 +1047,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         let sort_key = |k: &Key| {
             let p = self.lock.package(LockId(k.id));
-            (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside)
+            (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside, k.id)
         };
-        order.sort_by(|a, b| sort_key(&keys[UnitId(*a).index()]).cmp(&sort_key(&keys[UnitId(*b).index()])));
+        order.sort_unstable_by(|a, b| sort_key(&keys[UnitId(*a).index()]).cmp(&sort_key(&keys[UnitId(*b).index()])));
         let mut new_id: AVec<'a, u32> = Vec::with_capacity_in(keys.len(), alloc);
         new_id.resize(keys.len(), 0);
         for (pos, &old) in order.iter().enumerate() {
@@ -1111,6 +1109,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
         for (name, cu) in t.deps.iter() {
             deps.push(UnitDep { name: name.clone(), unit: UnitId(new_id[UnitId(*cu).index()]) });
         }
+        // Equal extern names must tie-break on final IDs. Temporary IDs reflect discovery order.
+        deps.sort_unstable_by(|a, b| (a.name.as_str(), a.unit).cmp(&(b.name.as_str(), b.unit)));
+        deps.dedup();
         let locked = self.lock.package(id);
         Unit {
             package: id,

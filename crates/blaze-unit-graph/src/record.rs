@@ -11,11 +11,14 @@
 //! - [`decode`]: the bytes back, every length and index checked once; `encode(decode(b)) == b`.
 //! - [`Source`]: the record's source digest, what it read, in the order read: the lock's bytes
 //!   (which pin every dependency's sources, so their manifests are covered by it), each
-//!   workspace manifest and listing the layout read, the target and host descriptions, the ask,
+//!   workspace manifest and listing the layout read, the resolver and lock-bound checkout
+//!   facts, the target and host descriptions, the ask,
 //!   and the toolchain's id when the sysroot's units are joined. The driver keys the task by it
 //!   (its key is H(tool, kind, subject, source)); the record is valid by that key.
 
 #![blaze::sans_io]
+
+mod resolution;
 
 use core::fmt;
 
@@ -35,7 +38,15 @@ use crate::{Ask, CfgAtom, ExtraUnit, HostFeatureSide, LeftOut, LeftOutKind, Pack
 /// `BUG5`: bit 1 of each unit's flags byte stores `feature_side == HostFeatureSide::Host`.
 pub const MAGIC: &[u8; 4] = b"BUG5";
 /// The domain of [`Source`]'s digest.
-pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v1";
+pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v2";
+
+fn resolver_tag(resolver: Resolver) -> u8 {
+    match resolver {
+        Resolver::V1 => 1,
+        Resolver::V2 => 2,
+        Resolver::V3 => 3,
+    }
+}
 
 /// A unit whose cfg set is not the one its platform, features and kind make: the graph was
 /// not made by [`crate::Resolution`] for these platforms, and its record would not decode to it.
@@ -56,11 +67,7 @@ impl fmt::Display for NotItsCfg {
 pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &TargetDesc<'g>, alloc: Alloc<'r>) -> Result<AVec<'r, u8>, NotItsCfg> {
     let mut w = Writer(Vec::with_capacity_in(graph.units.len().saturating_mul(256).max(1024), alloc));
     w.0.extend_from_slice(MAGIC);
-    w.u8(match graph.resolver {
-        Resolver::V1 => 1,
-        Resolver::V2 => 2,
-        Resolver::V3 => 3,
-    });
+    w.u8(resolver_tag(graph.resolver));
     for desc in [target, host] {
         w.text(&desc.triple);
         w.count(desc.cfg.len());
@@ -631,7 +638,7 @@ impl Source {
         self.0.part(b"listing").part(dir.as_bytes());
         match entries {
             Some(entries) => {
-                self.0.part(&u64::try_from(entries.len()).expect("hash length fits in u64").to_le_bytes());
+                self.count(entries.len());
                 for e in entries {
                     self.0.part(e.name.as_bytes()).part(&[u8::from(e.is_dir)]);
                 }
@@ -645,10 +652,12 @@ impl Source {
 
     /// The target's or the host's description (`role`: `"target"` or `"host"`).
     pub fn platform(&mut self, role: &str, desc: &TargetDesc<'_>) -> &mut Source {
-        self.0.part(role.as_bytes()).part(desc.triple.as_bytes()).part(&u64::try_from(desc.cfg.len()).expect("hash length fits in u64").to_le_bytes());
-        for atom in desc.cfg.iter() {
-            self.0.part(atom.name.as_bytes());
-            match &atom.value {
+        let TargetDesc { triple, cfg } = desc;
+        self.0.part(role.as_bytes()).part(triple.as_bytes());
+        self.count(cfg.len());
+        for CfgAtom { name, value } in cfg.iter() {
+            self.0.part(name.as_bytes());
+            match value {
                 Some(v) => self.0.part(b"=").part(v.as_bytes()),
                 None => self.0.part(b"flag"),
             };
@@ -659,15 +668,14 @@ impl Source {
     /// What was asked: the roots (positions in the lock, which the lock's bytes fix), the
     /// features and the flags.
     pub fn ask(&mut self, ask: &Ask<'_>) -> &mut Source {
-        self.0.part(b"ask").part(&u64::try_from(ask.roots.len()).expect("hash length fits in u64").to_le_bytes());
-        for root in ask.roots.iter() {
+        let Ask { roots, features, all_features, no_default_features, tests } = ask;
+        self.0.part(b"ask");
+        self.count(roots.len());
+        for root in roots.iter() {
             self.0.part(&root.0.to_le_bytes());
         }
-        self.0.part(&u64::try_from(ask.features.len()).expect("hash length fits in u64").to_le_bytes());
-        for f in ask.features.iter() {
-            self.0.part(f.as_bytes());
-        }
-        self.0.part(&[u8::from(ask.all_features), u8::from(ask.no_default_features), u8::from(ask.tests)]);
+        self.texts(features);
+        self.0.part(&[u8::from(*all_features), u8::from(*no_default_features), u8::from(*tests)]);
         self
     }
 
