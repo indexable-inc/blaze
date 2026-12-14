@@ -381,6 +381,8 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::Foundation::CloseHandle
     pub fn CloseHandle(hobject: Handle) -> Bool;
+    /// GetHandleInformation (handleapi.h).
+    pub fn GetHandleInformation(handle: Handle, flags: *mut u32) -> Bool;
     /// `DuplicateHandle` (handleapi.h).
     ///
     /// replaces windows_sys::Win32::Foundation::DuplicateHandle
@@ -489,6 +491,16 @@ pub fn set_handle_inherit(handle: Handle, inherit: bool) -> Result<(), WinError>
     let flags = if inherit { HANDLE_FLAG_INHERIT } else { 0 };
     // SAFETY: `SetHandleInformation` takes only a kernel handle and integer bitmasks.
     check_bool(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, flags) })
+}
+
+/// Whether the handle is currently inheritable by a child process.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn handle_inheritable(handle: Handle) -> Result<bool, WinError> {
+    let mut flags = 0u32;
+    // SAFETY: flags is a writable DWORD for the duration of this call.
+    check_bool(unsafe { GetHandleInformation(handle, &raw mut flags) })?;
+    Ok(flags & HANDLE_FLAG_INHERIT != 0)
 }
 
 /// Duplicates `source` in the current process with `DUPLICATE_SAME_ACCESS` and `bInheritHandle`

@@ -68,6 +68,15 @@ pub struct DeadlinePipe {
 }
 
 impl DeadlinePipe {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn ready(&self) -> Result<bool, ChannelError> {
+        match peek_pipe_available(self.handle.handle()) {
+            Ok(n) => Ok(n != 0),
+            Err(err) if matches!(err.code(), ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF) => Ok(true),
+            Err(err) => Err(ChannelError::Os { op: ChannelOp::Wait, os: err.code().cast_signed() }),
+        }
+    }
+
     /// Wraps an owned non-inheritable read-end pipe handle.
     pub fn new(handle: OwnedHandle, what: &'static str) -> DeadlinePipe {
         DeadlinePipe { handle, what }
@@ -251,6 +260,19 @@ impl LinkedChild {
             .map_err(|err| self.error(LinkOp::Reap, i32::from_ne_bytes(err.code().to_ne_bytes())))?
             .unwrap_or(STILL_ACTIVE);
         Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())))
+    }
+
+    /// Only after the process handle signaled. At that point GetExitCodeProcess
+    /// returns the child's final DWORD, including 259. The polling wrapper
+    /// represents exactly that value as None while a process may still be live.
+    fn final_exit_code(&self) -> Result<u32, WinError> {
+        process_exit_code(self.process.handle()).map(|code| code.unwrap_or(STILL_ACTIVE))
+    }
+
+    fn read_exit_code(&self) -> Result<Exit, LinkError> {
+        self.final_exit_code()
+            .map(|code| Exit::Exited(code.cast_signed()))
+            .map_err(|err| self.error(LinkOp::Reap, err.code().cast_signed()))
     }
 
     fn error(&self, op: LinkOp, os: i32) -> LinkError {
@@ -463,6 +485,32 @@ fn validate_command(command: &Command) -> Result<(), LinkError> {
 /// Starts `command` as a linked Windows child bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 /// Job Object with explicit standard streams and zero leaked parent handles.
 pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkError> {
+    start_with(command, link, None)
+}
+
+/// Start with a private duplex channel independent of the three standard streams.
+/// The caller cannot supply, override or duplicate our handle token.
+#[cfg(target_arch = "aarch64")]
+pub fn start_served(mut command: Command, link: &RunLink<'_>) -> Result<(Started, crate::win_channel::Channel), LinkError> {
+    use crate::win_channel::{WINDOWS_CHANNEL_VAR, pair};
+    validate_command(&command)?;
+    for (name, _) in &command.env {
+        if name.to_str().is_none_or(|s| s.to_uppercase() == WINDOWS_CHANNEL_VAR) {
+            return Err(refuse_command(&command, LinkOp::Spawn, ERROR_INVALID_PARAMETER.cast_signed()));
+        }
+    }
+    let (parent, ends, token) = pair(PIPE_BUF)
+        .map_err(|why| refuse_command(&command, LinkOp::NoPipe, why.code().cast_signed()))?;
+    command.env.push((OsString::from(WINDOWS_CHANNEL_VAR), token));
+    let started = start_with(&command, link, Some(ends))?;
+    Ok((started, parent))
+}
+
+fn start_with(
+    command: &Command,
+    link: &RunLink<'_>,
+    channel: Option<[OwnedHandle; 2]>,
+) -> Result<Started, LinkError> {
     validate_command(command)?;
     // On Windows the Job Object with `KILL_ON_JOB_CLOSE` enforces kernel-level parent-death
     // cleanup for all `ParentDeath` modes.
@@ -540,6 +588,13 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         None
     };
 
+    let all_handles;
+    let inherit_handles = if let Some([read, write]) = &channel {
+        all_handles = [std_handles[0], std_handles[1], std_handles[2], read.handle(), write.handle()];
+        all_handles.as_slice()
+    } else {
+        std_handles.as_slice()
+    };
     let spawned = spawn_with_stdio(SpawnStdio {
         application,
         command_line: cmd_line.as_mut_slice(),
@@ -547,10 +602,13 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         current_dir,
         flags,
         std_handles: Some(std_handles),
-        inherit_handles: &std_handles,
+        inherit_handles,
     })
     .map_err(map_win)?;
 
+    // Close our child-end copies before resuming the process, including
+    // on all the job assignment and thread resumption failure paths.
+    drop(channel);
     // Drop the parent's copies of child stdio handles immediately so the child holds the sole
     // write ends of stdout/stderr pipes.
     drop(streams.child_in);
@@ -742,6 +800,48 @@ mod tests {
             panic!("cmd.exe still running");
         };
         assert_eq!(exit, Exit::Exited(259));
+    }
+
+    #[test]
+    fn windows_linked_wait_preserves_the_full_exit_code() {
+        let clock = Monotonic::new();
+        let link = RunLink {
+            own_group: false,
+            streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+            arg0: None,
+            parent_death: ParentDeath::Kernel,
+        };
+        let system = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"));
+        for (text, expected) in [("0", 0), ("256", 256), ("259", 259)] {
+            let mut command = cmd(&["/D", "/C", "exit", "/B", text]);
+            command.program = system.join("System32").join("cmd.exe");
+            let child = start_run(&command, &link).expect("cmd.exe starts").child;
+            let bound = Deadline::after(clock.now(), Duration::from_secs(10));
+            let Waited::Ended(exit) = child.wait_until_on(bound, &clock).expect("wait") else {
+                panic!("cmd.exe still running");
+            };
+            assert_eq!(exit, Exit::Exited(expected));
+        }
+    }
+
+    #[test]
+    fn windows_linked_terminate_keeps_a_completed_259() {
+        let mut command = cmd(&["/D", "/C", "exit", "/B", "259"]);
+        command.program = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"))
+            .join("System32").join("cmd.exe");
+        for own_group in [false, true] {
+            let link = RunLink {
+                own_group,
+                streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+                arg0: None,
+                parent_death: ParentDeath::Kernel,
+            };
+            let child = start_run(&command, &link).expect("cmd.exe starts").child;
+            assert!(matches!(wait_for_single_object(child.process.handle(), 10_000), Ok(Wait::Signaled)));
+            child.terminate().expect("already ended");
+            let exit = if own_group { child.kill_group() } else { child.kill_now() };
+            assert_eq!(exit.expect("already ended"), Exit::Exited(259));
+        }
     }
 
     #[test]

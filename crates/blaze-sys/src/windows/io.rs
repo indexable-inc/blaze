@@ -359,6 +359,8 @@ pub type NAMED_PIPE_MODE = u32;
 /// `PIPE_WAIT` (winbase.h): blocking mode (0).
 /// replaces windows_sys::Win32::System::Pipes::PIPE_WAIT
 pub const PIPE_WAIT: NAMED_PIPE_MODE = 0u32;
+/// PIPE_NOWAIT (winbase.h): a byte-pipe write can return a short count.
+pub const PIPE_NOWAIT: NAMED_PIPE_MODE = 1u32;
 /// `PIPE_READMODE_BYTE` (winbase.h): read as a byte stream (0).
 /// replaces windows_sys::Win32::System::Pipes::PIPE_READMODE_BYTE
 pub const PIPE_READMODE_BYTE: NAMED_PIPE_MODE = 0u32;
@@ -384,6 +386,17 @@ unsafe extern "system" {
     /// `GetNamedPipeClientProcessId` (winbase.h): the process ID of the instance's client.
     /// replaces windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId
     pub fn GetNamedPipeClientProcessId(pipe: Handle, clientprocessid: *mut u32) -> Bool;
+
+    /// GetFileType (fileapi.h).
+    pub fn GetFileType(file: Handle) -> u32;
+
+    /// SetNamedPipeHandleState (namedpipeapi.h), also valid for anonymous pipes.
+    pub fn SetNamedPipeHandleState(
+        pipe: Handle,
+        mode: *const NAMED_PIPE_MODE,
+        max_collection_count: *const u32,
+        collect_data_timeout: *const u32,
+    ) -> Bool;
 
     /// `PeekNamedPipe` (namedpipeapi.h): copies without removing; every pointer may be null.
     /// replaces windows_sys::Win32::System::Pipes::PeekNamedPipe
@@ -611,6 +624,25 @@ pub fn create_pipe_pair(
         super::foundation::set_handle_inherit(write.handle(), true)?;
     }
     Ok((read, write))
+}
+
+/// Reject inherited files, device and invalid handles before using pipe APIs.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn is_pipe(handle: Handle) -> bool {
+    const FILE_TYPE_PIPE: u32 = 3;
+    // SAFETY: the OS checks the handle and returns FILE_TYPE_UNKNOWN on error.
+    unsafe { GetFileType(handle) == FILE_TYPE_PIPE }
+}
+
+/// Make writes to an anonymous byte pipe return immediately, including when
+/// the reader has stopped draining. Never fall back to blocking writes.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn nonblocking_pipe_writer(pipe: Handle) -> Result<(), WinError> {
+    let mode = PIPE_NOWAIT | PIPE_READMODE_BYTE;
+    // SAFETY: mode is a live DWORD input and the collection settings are optional.
+    unsafe { SetNamedPipeHandleState(pipe, &raw const mode, core::ptr::null(), core::ptr::null()) }.ok()
 }
 
 /// `PeekNamedPipe`: returns the number of unread bytes currently buffered in `pipe` without

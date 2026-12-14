@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `bstd::procs::Spawner` on Windows (`CreateProcessW`,
 //! `CreatePipe` + `SetHandleInformation`, `JobObject(KILL_ON_JOB_CLOSE)`, `OutPipe`, `Run`,
-//! `DetachedSpec`, and typed `Unsupported` refusal for `start_served`).
+//! `DetachedSpec`, and native or unsupported `start_served` depending on architecture).
 //!
 //! Kept as an integration test target (`--features testing --test windows_procs`) so Stage-0
 //! `cargo +nightly test` on `windows-latest` CI exercises the real public `bstd::procs` API
@@ -26,7 +26,7 @@ mod native_windows {
     use bstd::{
         mem::TASK_FRAME,
         procs::{
-            ChannelError, DetachedSpec, Exit, Input, OutPipe, Output, ParentDeath, Read, RunFault,
+            DetachedSpec, Exit, Input, OutPipe, Output, ParentDeath, Read,
             RunSpec, Started, Streams, Waited,
         },
     };
@@ -45,7 +45,7 @@ mod native_windows {
     }
 
     #[test]
-    fn windows_spawner_runs_cmd_pipes_exit_codes_detached_and_refuses_served() {
+    fn windows_spawner_runs_cmd_pipes_exit_codes_detached_and_served() {
         let io = bstd::test::native(".".as_ref()).expect("native Windows world");
         let spawner = io
             .need_host()
@@ -124,15 +124,23 @@ mod native_windows {
         let pid = spawner.start_detached(&cx, &detached).expect("Spawner::start_detached");
         assert!(pid.0 > 0, "expected positive detached PID, got {pid}");
 
-        // 5. start_served returns typed ChannelError::Unsupported on Windows
-        let served_err = spawner
-            .start_served(&cx, &hello_spec)
-            .err()
-            .expect("start_served must fail loudly on Windows");
-        assert!(
-            matches!(served_err.fault, RunFault::Channel(ChannelError::Unsupported { .. })),
-            "expected typed ChannelError::Unsupported, got {served_err:?}"
-        );
+        #[cfg(target_arch = "aarch64")]
+        {
+            use bstd::procs::{Message, RunChild as _};
+            let Started { child, .. } = spawner.start_served(&cx, &exit7_spec).expect("start_served");
+            let Waited::Ended(mut reaped) = child.wait(bound).expect("served wait") else {
+                panic!("served cmd.exe still running");
+            };
+            assert_eq!(reaped.exit, Exit::Exited(7));
+            let mut buf = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+            assert_eq!(reaped.left.recv_message(&mut buf, 64, bound).expect("closed channel"), Message::Closed);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            use bstd::procs::{ChannelError, RunFault};
+            let error = spawner.start_served(&cx, &hello_spec).err().expect("unsupported channel");
+            assert!(matches!(error.fault, RunFault::Channel(ChannelError::Unsupported { .. })));
+        }
     }
 
     #[test]
