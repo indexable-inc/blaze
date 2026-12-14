@@ -22,6 +22,15 @@
 #include <dirent.h>
 #endif
 
+/* Only hosts linking with -pthread opt in. Even independent arenas share
+ * the global allocation counters, so they require hardware atomics. */
+#if defined(MBLAZE_PTHREADS) && MBLAZE_OS_POSIX && MBLAZE_ATOMICS_HW
+#include <pthread.h>
+#define MB_STD_PARALLEL 1
+#else
+#define MB_STD_PARALLEL 0
+#endif
+
 /* -------------------------------------------------------------------------
  * Internal helpers & global runtime state
  * ------------------------------------------------------------------------- */
@@ -2854,6 +2863,73 @@ bool mb_btreemap_iter_next(MbBTreeIter *it, const void **out_key, void **out_val
 /* -------------------------------------------------------------------------
  * 3. Host CLI / Filesystem / Path / IO / Env / Process Runtime
  * ------------------------------------------------------------------------- */
+
+size_t mb_std_cpu_count(void) {
+#if !MB_STD_PARALLEL
+    return 1u;
+#elif defined(_SC_NPROCESSORS_ONLN)
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    return online > 0 ? (size_t)online : 0u;
+#else
+    return 0u;
+#endif
+}
+
+#if MB_STD_PARALLEL
+typedef struct MbStdWorker {
+    pthread_t thread;
+    void (*run)(uint8_t *);
+    uint8_t *slot;
+} MbStdWorker;
+
+static void *mb_std_worker_start(void *ctx) {
+    MbStdWorker *worker = (MbStdWorker *)ctx;
+    worker->run(worker->slot);
+    return NULL;
+}
+
+static void mb_std_check_thread(int rc, const char *operation) {
+    if (rc != 0) {
+        (void)fprintf(stderr, "mblaze: %s failed: %s\n", operation, strerror(rc));
+        /* Returning before a successful join would invalidate borrowed slots. */
+        abort();
+    }
+}
+#endif
+
+void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(uint8_t *)) {
+    if (count == 0u) return;
+    if (base == NULL || run == NULL || stride == 0u || count > SIZE_MAX / stride) {
+        mb_std_panic("invalid worker slots", __FILE__, __LINE__);
+    }
+    if (count == 1u) {
+        run(base);
+        return;
+    }
+#if MB_STD_PARALLEL
+    pthread_attr_t attr;
+    MbStdWorker *workers = calloc(count - 1u, sizeof(*workers));
+    if (workers == NULL) mb_std_panic("worker allocation failed", __FILE__, __LINE__);
+    mb_std_check_thread(pthread_attr_init(&attr), "pthread_attr_init");
+    /* Generated C uses large stack frames, especially with optimization off. */
+    mb_std_check_thread(pthread_attr_setstacksize(&attr, 16u << 20), "pthread_attr_setstacksize");
+    for (size_t i = 1u; i < count; ++i) {
+        MbStdWorker *worker = &workers[i - 1u];
+        worker->run = run;
+        worker->slot = base + i * stride;
+        mb_std_check_thread(pthread_create(&worker->thread, &attr, mb_std_worker_start, worker),
+                            "pthread_create");
+    }
+    mb_std_check_thread(pthread_attr_destroy(&attr), "pthread_attr_destroy");
+    run(base);
+    for (size_t i = 1u; i < count; ++i) {
+        mb_std_check_thread(pthread_join(workers[i - 1u].thread, NULL), "pthread_join");
+    }
+    free(workers);
+#else
+    mb_std_panic("parallel workers require -DMBLAZE_PTHREADS -pthread and hardware atomics", __FILE__, __LINE__);
+#endif
+}
 
 void mb_std_init_args(int argc, const char *const *argv) {
     if (argc > 0 && argv != NULL) {

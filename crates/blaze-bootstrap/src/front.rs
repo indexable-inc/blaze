@@ -87,9 +87,14 @@ use crate::lower::{
 mod coroutines;
 mod literals;
 
-/// A separate total work budget for wide graphs, enforced before queue insertion.
-const MAX_REACHABLE_INSTANCES: usize = 1 << 20;
+/// Queue references and WorldFnId use u32. Keep the new count representable
+/// too, without imposing a smaller limit on unrelated specializations.
+const MAX_REACHABLE_INSTANCES: usize = u32::MAX as usize;
 const MAX_INSTANCE_RECURSION: usize = 128;
+
+fn can_discover_instance(count: usize, depth: usize) -> bool {
+    count < MAX_REACHABLE_INSTANCES && depth <= MAX_INSTANCE_RECURSION
+}
 
 /// Upper bound on demand-driven `Outcome::Need` settle rounds when checking a single body.
 const MAX_CHECK_ROUNDS: usize = 16;
@@ -6548,7 +6553,7 @@ impl<'s, 'a> Reachability<'s, 'a> {
             }
             ancestor = self.parents[ancestor];
         }
-        if depth > MAX_INSTANCE_RECURSION || queue.len() >= MAX_REACHABLE_INSTANCES {
+        if !can_discover_instance(queue.len(), depth) {
             let name = items.get(&instance.item).and_then(|info| info.name).unwrap_or("<anonymous>");
             return Err(BootstrapError::Build(fmt_msg(format_args!(
                 "reachability limit for {name} {instance:?}: {depth}/{MAX_INSTANCE_RECURSION} same-item ancestors, {}/{MAX_REACHABLE_INSTANCES} distinct instances",
@@ -6578,6 +6583,15 @@ impl<'s, 'a> Reachability<'s, 'a> {
 
 #[cfg(test)]
 #[test]
+fn wide_reachability_is_limited_by_row_capacity() {
+    assert!(can_discover_instance(1 << 20, 0));
+    assert!(can_discover_instance(u32::MAX as usize - 1, MAX_INSTANCE_RECURSION));
+    assert!(!can_discover_instance(u32::MAX as usize, 0));
+    assert!(!can_discover_instance(1 << 20, MAX_INSTANCE_RECURSION + 1));
+}
+
+#[cfg(test)]
+#[test]
 fn recursion_limit_counts_ancestors_not_siblings() {
     let arena = blaze_own::HeapArena::new();
     let alloc = arena.alloc();
@@ -6603,8 +6617,8 @@ fn recursion_limit_counts_ancestors_not_siblings() {
 
 const REACH_PROGRESS_INTERVAL: usize = 16_384;
 
-/// Sample the queue only on large walks. Counts include pending instances so
-/// a growing family is visible even before its bodies reach the cursor.
+/// Report the final count for every nonempty walk. Periodic samples on large
+/// walks include pending instances so growing families are visible early.
 fn report_reachability<'a>(
     world: &BootstrapWorld<'_, '_>,
     queue: &[(InstanceKey, Instance)],
@@ -7043,7 +7057,7 @@ pub fn compile_reachable<'a>(
             continue;
         }
         let cursor = seen.bindings.len();
-        if cursor >= REACH_PROGRESS_INTERVAL && (cursor == seen.queue.len() || cursor % REACH_PROGRESS_INTERVAL == 0) {
+        if cursor != 0 && (cursor == seen.queue.len() || cursor % REACH_PROGRESS_INTERVAL == 0) {
             report_reachability(&world, &seen.queue, cursor, persistent, progress)?;
         }
         if cursor == seen.queue.len() {

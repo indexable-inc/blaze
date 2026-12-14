@@ -5,8 +5,8 @@ export LC_ALL=C
 kind=$1 target=$2 opt=$3 cache=$4 cc=$5
 shift 5
 case $kind in
-    obj) flags="-std=c99 -O$opt -I runtime"; suffix=.o ;;
-    bin) flags=; suffix= ;;
+    obj) flags="-std=c99 -O$opt -DMBLAZE_PTHREADS -pthread -I runtime"; suffix=.o ;;
+    bin) flags=-pthread; suffix= ;;
     *) echo "Unknown Stage-1 artifact: $kind" >&2; exit 1 ;;
 esac
 
@@ -114,7 +114,7 @@ fi
 if [ "$kind" = obj ]; then
     compiler $flags -c "$@" -o "$tmp"
 else
-    compiler "$@" -o "$tmp"
+    compiler $flags "$@" -o "$tmp"
 fi
 if [ -n "$cache" ]; then
     if [ "$kind" = obj ]; then

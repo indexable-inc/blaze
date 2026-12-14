@@ -381,6 +381,14 @@ void mb_std_init_args(int argc, const char *const *argv);
 size_t mb_std_arg_count(void);
 const char *mb_std_arg_get(size_t idx);
 
+/* One for serial builds. Parallel builds report online processors or zero if unknown. */
+size_t mb_std_cpu_count(void);
+
+/* Borrow count disjoint stride-byte slots through the last join. Each callback
+ * owns its slot. Keep process-wide host state (args, filesystem, panic hook)
+ * on the caller outside this scope. */
+void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(uint8_t *));
+
 /* Filesystem */
 typedef struct MbDirEntry {
     char *name;

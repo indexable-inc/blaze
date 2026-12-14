@@ -409,8 +409,8 @@ the compiler's `exit` status, including failures. Make fails on a compiler
 or logging error. Run `make -j2 -C tools/mblaze test-stage1-log` to check
 failure reporting without building a compiler.
 
-Every 16,384 instances and at the end of a large walk, Stage-1 reports
-`processed/queued`. The denominator
+Stage-1 reports `processed/queued` every 16,384 instances and at the end of
+every walk, including small smoke tests. The denominator
 includes completed work and grows as new callees appear. Equal counts mean
 the walk finished. During `phase=emit`, Gate D reports `encoded/total`
 every 16,384 compiled functions and at the final count. This total is fixed
@@ -419,9 +419,12 @@ and excludes synthetic TLS helpers. Watch for `phase=validate-records`,
 
 `items` counts distinct definitions. The five largest `name[ItemKey]=count`
 entries include pending specializations. Many instances can share one checked
-body. A `reachability limit` error gives both the number of same-item ancestors
-on the discovery path and the total distinct instance count. Check which limit
-tripped before investigating recursive type growth or broad fan-out.
+body. For example, each closure type can specialize the same `Fn::call` item.
+Gate D already emitted 1,031,998 functions in #3597, close to the former
+1,048,576-instance cutoff. A `reachability limit` error reports two independent
+limits. A new instance may have up to 128 ancestors of the same item on its
+discovery path. Siblings only count toward the total of `u32::MAX` distinct
+instances, which keeps queue indices and function IDs representable.
 `inconsistent reachability index` means a queued instance failed the lookup
 check against its interned arguments or structural key.
 
@@ -434,10 +437,20 @@ Stage-0 lists the 50 bootstrap crates in `$OUT.stage1/graph.mk.raw`. Make
 refreshes the graph when Stage-0, a tracked manifest or the lockfile changes.
 It uses `fd` to track files and directories in those crates’ `src/` trees.
 Editing only the CLI or ECS reuses Stage-1. The two host shim objects
-remain cached in `$OUT.stage1`. By default the probe runs the serial
+remain cached in `$OUT.stage1`. By default the probe runs
 `/tmp/blaze-stage-out/stage1-blaze-bootstrap` and writes
 `/tmp/blaze-stage-out/stage2-blaze` on success. Use `test-stage1-cli` below
 to check the version banner under the real executable name.
+
+Stage-1 emits functions with up to eight workers by default (online CPU count,
+or four if unavailable). C99 builds without `-DMBLAZE_PTHREADS -pthread`
+or hardware atomics default to one worker.
+Set `BLAZE_BOOTSTRAP_JOBS=1` for serial emission or
+choose a larger count independently of Make's `-j`. To rebuild Stage-1
+and compare the complete front-smoke executable at 1, 4 and 8 workers, run
+`make -j4 -C tools/mblaze test-stage1-determinism`. To cap this comparison
+at four workers, add `STAGE1_DETERMINISM_JOBS='1 2 4'`. The list must start
+with the serial reference `1` followed by at least one parallel worker count.
 
 For Gate E runs with grants, use `make -C tools/mblaze -j2 gate-e-launcher`
 with the same `STAGE1_SMOKE_DIR` as Gate D. Stage-1 builds `blaze-launcher`

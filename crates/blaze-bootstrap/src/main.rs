@@ -6,9 +6,11 @@
 
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod output;
+#[expect(unsafe_code, reason = "scoped host thread boundary for frozen codegen inputs")]
+mod workers;
 
 use core::cell::Cell;
 use core::fmt;
@@ -62,7 +64,7 @@ fn main() -> ExitCode {
         }
         CliAction::Build(args) => {
             let arena = HeapArena::new();
-            match run_build(&args, &arena) {
+            match run_build(&args, &arena, heap) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     drop(write_err(&format!("blaze-bootstrap: {err}\n")));
@@ -73,7 +75,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), BootstrapError<'a>> {
+fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> Result<(), BootstrapError<'a>> {
     let bump = arena.bump();
     let alloc = bump.alloc();
 
@@ -339,7 +341,10 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
     phase("emit")?;
     let CompiledProgram { mut world, emit } = compiled;
     let view = world.view().map_err(BootstrapError::World)?;
-    let linked = emit_and_link(&view, &emit, bin_name, target, alloc, trace, &mut progress)?;
+    let linked = emit_and_link(
+        &view, &emit, bin_name, target, alloc, trace, &mut progress,
+        heap, workers::jobs(), workers::run,
+    )?;
 
     // Stage 7: Write verified executable to `--out` or `<out_dir>/<bin_name>`.
     phase("write")?;

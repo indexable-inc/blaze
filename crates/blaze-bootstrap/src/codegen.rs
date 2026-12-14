@@ -18,7 +18,7 @@ use blaze_lir::body::{Bodies, BodyId};
 use blaze_lir::func::{FnAttrs, RefId, RefKind};
 use blaze_lir::inline::{TRIVIAL, inline_trivial};
 use blaze_lir::{Verified, View, verify_in};
-use blaze_own::{AVec, Alloc, HeapArena};
+use blaze_own::{AVec, Alloc, Heap, HeapArena};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, read};
 use blaze_tier::{Named, Names, Outside};
 use blaze_typeck::ItemKey;
@@ -281,6 +281,98 @@ fn tls_record<'a>(
 
 const EMIT_PROGRESS_INTERVAL: usize = 16_384;
 
+type Encoded<'a> = Result<(AVec<'a, u8>, Tier), BootstrapError<'a>>;
+
+/// One exclusive lane in a batch. The host joins every lane before returning.
+/// The shared declarations and all original bodies stay frozen for the batch.
+/// Never allocate through their arena handles, even for an error message.
+pub struct EmitWorker<'p, 'a> {
+    runtime: &'p BootstrapDeclares<'p, 'a>,
+    target: TargetSpec,
+    heap: &'a Heap,
+    start: usize,
+    end: usize,
+    stride: usize,
+    records: AVec<'a, Option<Encoded<'a>>>,
+}
+
+impl EmitWorker<'_, '_> {
+    /// Run this lane once. Only encoded records or diagnostics escape scratch.
+    pub fn run(&mut self) {
+        let mut arena = HeapArena::new();
+        let mut i = self.start;
+        while i < self.end {
+            let result = emit_one(self.runtime, i, self.target, arena.alloc(), self.heap.alloc());
+            self.records.push(Some(result));
+            arena.reset();
+            i += self.stride;
+        }
+    }
+}
+
+fn emit_one<'a>(
+    runtime: &BootstrapDeclares<'_, '_>,
+    i: usize,
+    target: TargetSpec,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+) -> Encoded<'a> {
+    let view = runtime.view;
+    let program = runtime.program;
+    let compiled = &program.functions[i];
+    let display_name = compiled.display_name.as_str();
+    let row = view.fn_emit_view(WorldFnId(i as u32)).ok_or_else(|| BootstrapError::Emit(fmt_msg(
+        format_args!("missing compiled function {i} for `{display_name}`"), alloc,
+    )))?;
+    let names = BootstrapNames {
+        refs: References::Body(compiled, row.air_deps),
+        runtime,
+    };
+    // Only inlining needs the other bodies. MidOpt handles scalar replacement,
+    // constant folding and dead code elimination during emission.
+    let original = compiled.func.verified();
+    let inlined;
+    let tier = emission_tier(row.air.stage_flags, original.view().head.attrs);
+    let verified = if tier == Tier::Optimized && !row.air_deps.is_empty() {
+        inlined = inline_trivial(original.view(), BodyId(compiled.symbol.0), runtime, TRIVIAL, scratch)
+            .map_err(|err| BootstrapError::Emit(fmt_msg(
+                format_args!("LIR inlining failed for `{display_name}`: {err}"), alloc,
+            )))?;
+        if inlined.read.is_empty() {
+            original
+        } else {
+            verify_in(inlined.func.view(), scratch).map_err(|err| BootstrapError::Emit(fmt_msg(
+                format_args!("invalid inlined LIR for `{display_name}`: {err}"), alloc,
+            )))?
+        }
+    } else {
+        original
+    };
+    let sealed = emit_record(verified, &names, tier, compiled.traps, display_name, target, scratch, alloc)?;
+    let mut record_bytes = AVec::new_in(scratch);
+    encode(&sealed, &mut record_bytes);
+    // The standalone linker needs concrete `Location` fields. Resolve only after
+    // sealing has checked the offsets and proved no slot overlaps a relocation.
+    if !sealed.record().position_slots.is_empty() {
+        let mut placed = AVec::new_in(scratch);
+        let result = blaze_export::materialize_record_bytes(
+            record_bytes.as_slice(),
+            |item, site| source_position(view, &program.files, item, site),
+            &mut placed,
+            scratch,
+        ).map_err(|err| {
+            BootstrapError::Record(fmt_msg(
+                format_args!("caller positions in `{display_name}`: {err:?}"),
+                alloc,
+            ))
+        })?;
+        if let blaze_export::MaterializedRecord::Encoded = result {
+            record_bytes = placed;
+        }
+    }
+    Ok((AVec::from_slice_in(record_bytes.as_slice(), alloc), tier))
+}
+
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
 /// Mach-O/ELF executable via `blaze-export`, and structurally verifies the resulting image.
 pub fn emit_and_link<'a>(
@@ -291,6 +383,9 @@ pub fn emit_and_link<'a>(
     alloc: Alloc<'a>,
     trace: bool,
     progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
+    heap: &'a Heap,
+    jobs: usize,
+    run: fn(&mut [EmitWorker<'_, 'a>]),
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
     let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
@@ -343,72 +438,46 @@ pub fn emit_and_link<'a>(
         }
     }
 
-    // Only the final encoded bytes survive each function.
-    let mut arena = HeapArena::new();
-    for (i, compiled) in program.functions.iter().enumerate() {
-        arena.reset();
-        let scratch = arena.alloc();
-        let display_name = compiled.display_name.as_str();
-        let row = view.fn_emit_view(WorldFnId(i as u32)).ok_or_else(|| BootstrapError::Emit(fmt_msg(
-            format_args!("missing compiled function {i} for `{display_name}`"), alloc,
-        )))?;
-        let names = BootstrapNames {
-            refs: References::Body(compiled, row.air_deps),
-            runtime: &runtime,
-        };
-        // Only inlining needs the other bodies. MidOpt handles scalar replacement,
-        // constant folding and dead code elimination during emission.
-        let original = compiled.func.verified();
-        let inlined;
-        let tier = emission_tier(row.air.stage_flags, original.view().head.attrs);
-        let verified = if tier == Tier::Optimized && !row.air_deps.is_empty() {
-            inlined = inline_trivial(original.view(), BodyId(compiled.symbol.0), &runtime, TRIVIAL, scratch)
-                .map_err(|err| BootstrapError::Emit(fmt_msg(
-                    format_args!("LIR inlining failed for `{display_name}`: {err}"), alloc,
-                )))?;
-            if inlined.read.is_empty() {
-                original
-            } else {
-                verify_in(inlined.func.view(), scratch).map_err(|err| BootstrapError::Emit(fmt_msg(
-                    format_args!("invalid inlined LIR for `{display_name}`: {err}"), alloc,
-                )))?
-            }
-        } else {
-            original
-        };
-        let sealed = emit_record(verified, &names, tier, compiled.traps, display_name, target, scratch, alloc)?;
-        let mut record_bytes = AVec::new_in(scratch);
-        encode(&sealed, &mut record_bytes);
-        // The standalone linker needs concrete `Location` fields. Resolve only after
-        // sealing has checked the offsets and proved no slot overlaps a relocation.
-        if !sealed.record().position_slots.is_empty() {
-            let mut placed = AVec::new_in(scratch);
-            let result = blaze_export::materialize_record_bytes(
-                record_bytes.as_slice(),
-                |item, site| source_position(view, &program.files, item, site),
-                &mut placed,
-                scratch,
-            ).map_err(|err| {
-                BootstrapError::Record(fmt_msg(
-                    format_args!("caller positions in `{display_name}`: {err:?}"),
-                    alloc,
-                ))
-            })?;
-            if let blaze_export::MaterializedRecord::Encoded = result {
-                record_bytes = placed;
+    // Bound temporary results by the progress interval. Striping distributes
+    // adjacent bodies across lanes without a shared queue or atomic cursor.
+    let mut base = 0usize;
+    while base < program.functions.len() {
+        let end = (base + EMIT_PROGRESS_INTERVAL).min(program.functions.len());
+        let stride = jobs.max(1).min(end - base);
+        let mut workers: AVec<'_, EmitWorker<'_, 'a>> = AVec::with_capacity_in(stride, heap.alloc());
+        for lane in 0..stride {
+            let start = base + lane;
+            let count = 1 + (end - 1 - start) / stride;
+            workers.push(EmitWorker {
+                runtime: &runtime,
+                target,
+                heap,
+                start,
+                end,
+                stride,
+                records: AVec::with_capacity_in(count, heap.alloc()),
+            });
+        }
+        run(workers.as_mut_slice());
+
+        // Invert the stripe in original WorldFnId order. This also selects
+        // exactly the first serial diagnostic when several bodies fail.
+        for i in base..end {
+            let offset = i - base;
+            let lane = &mut workers[offset % stride];
+            let result = lane.records[offset / stride].take().expect("missing emitted record");
+            encoded_records.push(result?);
+            let compiled = &program.functions[i];
+            symbol_names.push((compiled.symbol, compiled.display_name.as_str()));
+            if let Some(cname) = compiled.export_c_name {
+                exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
             }
         }
-        encoded_records.push((AVec::from_slice_in(record_bytes.as_slice(), alloc), tier));
-        symbol_names.push((compiled.symbol, display_name));
-        if let Some(cname) = compiled.export_c_name {
-            exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
-        }
-        // Count compiled functions only. Synthetic TLS records are appended below.
-        let encoded = encoded_records.len();
-        if trace && (encoded % EMIT_PROGRESS_INTERVAL == 0 || encoded == program.functions.len()) {
+        base = end;
+        if trace {
             let line = fmt_msg(format_args!(
-                "blaze-bootstrap: {encoded}/{} compiled functions encoded\n", program.functions.len(),
-            ), scratch);
+                "blaze-bootstrap: {end}/{} compiled functions encoded\n", program.functions.len(),
+            ), alloc);
             progress(line.as_str())?;
         }
     }
@@ -435,7 +504,6 @@ pub fn emit_and_link<'a>(
     };
     drop(runtime);
     drop(declarations);
-    drop(arena);
     if trace {
         progress("blaze-bootstrap: phase=validate-records\n")?;
     }

@@ -2,11 +2,60 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "../../../crates/blaze-bootstrap/src/output.rs"]
 mod output;
 
+unsafe extern "C" {
+    fn mb_std_run_workers(base: *mut u8, count: usize, stride: usize, run: extern "C" fn(*mut u8));
+}
+
+static VISITS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn visit(slot: *mut u8) {
+    // SAFETY: the caller supplies a distinct aligned usize per callback.
+    unsafe { *(slot as *mut usize) += 1; }
+    for _ in 0..4096 {
+        VISITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn check_enumerate_skip() {
+    // LexBFS reserves slot zero and links the remaining slots by original index.
+    let mut links = [0usize, 0, 0, 0];
+    for (i, link) in links.iter_mut().enumerate().skip(1) {
+        *link = i + 1;
+    }
+    assert_eq!(links[0], 0);
+    assert_eq!(links[1], 2);
+    let mut count = 0usize;
+    for (i, link) in links.iter().enumerate().skip(1).skip(1) {
+        assert_eq!(i, count + 2);
+        assert_eq!(*link, i + 1);
+        count += 1;
+    }
+    assert_eq!(count, 2);
+    count = 0;
+    for (i, link) in links.iter().skip(1).enumerate() {
+        assert_eq!(i, count);
+        assert_eq!(*link, i + 2);
+        count += 1;
+    }
+    assert_eq!(count, 3);
+}
+
 fn main() -> ExitCode {
+    check_enumerate_skip();
+    let mut slots = [1usize, 2, 3, 4];
+    // SAFETY: the shim joins all callbacks before returning the slice.
+    unsafe {
+        mb_std_run_workers(slots.as_mut_ptr() as *mut u8, slots.len(), core::mem::size_of::<usize>(), visit);
+    }
+    for i in 0..slots.len() {
+        assert_eq!(slots[i], i + 2);
+    }
+    assert_eq!(VISITS.load(Ordering::Relaxed), 4 * 4096);
     let cwd = std::env::current_dir().unwrap();
     let name = String::from("tools");
     let tools = cwd.join(&name);
