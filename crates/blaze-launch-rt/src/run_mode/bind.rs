@@ -42,6 +42,9 @@ use crate::telemetry::{AllocOp, Event, IoOp, current_thread_id, emit_lossy, now_
 pub enum BindError {
     /// No loaded image defines the symbol (`dlsym`).
     NotFound,
+    /// A Windows qualified import names an unsupported DLL or export.
+    #[cfg(windows)]
+    UnsupportedDllImport,
     /// A compile-time program requested a C name outside `blaze-comptime-sys`'s table.
     NotInTable,
     /// `blaze-comptime-sys`'s table answers this name only on the other OS.
@@ -55,6 +58,8 @@ impl BindError {
     pub const fn reason(self) -> &'static str {
         match self {
             BindError::NotFound => "no image of this process defines it (`dlsym`)",
+            #[cfg(windows)]
+            BindError::UnsupportedDllImport => "expected an allowed Windows system DLL and a named export (dll!symbol)",
             BindError::NotInTable => {
                 "a compile-time program binds only the names blaze-comptime-sys's table answers (table.rs `NAMES`), and it has no row for this one"
             }
@@ -113,9 +118,159 @@ impl Bind for Dlsym {
         }
         #[cfg(target_os = "windows")]
         {
+            if name.as_bytes() != cname.to_bytes() {
+                return Err(BindError::UnsupportedDllImport);
+            }
+            if let Some((dll, symbol)) = name.split_once('!') {
+                return windows_import::qualified(dll, symbol, cname);
+            }
             blaze_sys::windows::system::find_process_symbol(cname)
                 .map(wide)
                 .ok_or(BindError::NotFound)
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_import {
+    use core::ffi::CStr;
+    use std::sync::OnceLock;
+
+    use blaze_sys::windows::{
+        Handle,
+        foundation::HMODULE,
+        system::{GetProcAddress, GetSystemDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+    };
+
+    use super::BindError;
+
+    struct SystemDll {
+        name: &'static str,
+        module: OnceLock<Option<usize>>,
+    }
+
+    // Only the system libraries used by std and blaze-sys. Neither a DLL path
+    // nor a search directory from the program reaches the loader.
+    static DLLS: &[SystemDll] = &[
+        SystemDll::new("advapi32.dll"),
+        SystemDll::new("api-ms-win-core-memory-l1-1-5.dll"),
+        SystemDll::new("api-ms-win-core-memory-l1-1-6.dll"),
+        SystemDll::new("api-ms-win-core-synch-l1-2-0.dll"),
+        SystemDll::new("bcryptprimitives.dll"),
+        SystemDll::new("crypt32.dll"),
+        SystemDll::new("kernel32.dll"),
+        SystemDll::new("mswsock.dll"),
+        SystemDll::new("ntdll.dll"),
+        SystemDll::new("ucrtbase.dll"),
+        SystemDll::new("userenv.dll"),
+        SystemDll::new("winhvplatform.dll"),
+        SystemDll::new("ws2_32.dll"),
+    ];
+
+    impl SystemDll {
+        const fn new(name: &'static str) -> Self {
+            Self { name, module: OnceLock::new() }
+        }
+
+        fn load(&self) -> Option<usize> {
+            let mut path = [0u16; 512];
+            let mut at = 0;
+            // API sets name loader contracts. Use an absolute path for files so
+            // an already loaded library with the same basename cannot win.
+            if !self.name.starts_with("api-ms-win-") {
+                // SAFETY: path has room for the declared count of UTF-16 units.
+                let n = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+                if n == 0 || n >= path.len() {
+                    return None;
+                }
+                at = n;
+                if path[n - 1] != u16::from(b'\\') {
+                    path[at] = u16::from(b'\\');
+                    at += 1;
+                }
+            }
+            if at + self.name.len() >= path.len() {
+                return None;
+            }
+            for b in self.name.bytes() {
+                path[at] = u16::from(b);
+                at += 1;
+            }
+            // SAFETY: NUL-terminated allowlisted ASCII name, system directory only,
+            // including dependency search. The reserved file handle must be null.
+            let module = unsafe { LoadLibraryExW(path.as_ptr(), Handle::NULL, LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            (!module.is_null()).then_some(module as usize)
+        }
+
+        fn resolve(&'static self, symbol: &CStr) -> Result<u64, BindError> {
+            // Guest code can outlive its binder. Keep one loader reference per
+            // allowlisted module for the process lifetime, shared across runs.
+            let module = (*self.module.get_or_init(|| self.load())).ok_or(BindError::NotFound)?;
+            // SAFETY: the module remains loaded and the export name is NUL-terminated.
+            let proc = unsafe { GetProcAddress(module as HMODULE, symbol.as_ptr().cast()) }
+                .ok_or(BindError::NotFound)?;
+            Ok(proc as *const () as u64)
+        }
+    }
+
+    pub(super) fn qualified(dll: &str, symbol: &str, cname: &CStr) -> Result<u64, BindError> {
+        let invalid = BindError::UnsupportedDllImport;
+        let library = DLLS.iter().find(|row| row.name.eq_ignore_ascii_case(dll)).ok_or(invalid)?;
+        if symbol.is_empty() || !symbol.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(invalid);
+        }
+        let bytes = cname.to_bytes_with_nul().get(dll.len() + 1..).ok_or(invalid)?;
+        let export = CStr::from_bytes_with_nul(bytes).map_err(|_| invalid)?;
+        library.resolve(export)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{BindError, CStr, SystemDll};
+        use crate::run_mode::bind::{Bind, Dlsym};
+
+        fn lookup(name: &CStr) -> Result<u64, BindError> {
+            Dlsym.address(name.to_str().expect("ASCII test import"), name)
+        }
+
+        #[test]
+        fn system_imports_use_their_own_module_and_keep_it_loaded() {
+            let name = c"GetCurrentProcessId";
+            let plain = blaze_sys::windows::system::find_process_symbol(name).expect("kernel32");
+            assert_eq!(lookup(name), Ok(plain as u64));
+            let qualified = lookup(c"KERNEL32.dll!GetCurrentProcessId").expect("qualified");
+            assert_ne!(qualified, 0);
+            assert_eq!(lookup(c"kernel32.DLL!GetCurrentProcessId"), Ok(qualified));
+            assert!(lookup(c"api-ms-win-core-synch-l1-2-0.dll!WaitOnAddress").is_ok());
+            // The process has GetCurrentProcessId, but the specified DLL does not.
+            assert_eq!(lookup(c"ucrtbase.dll!GetCurrentProcessId"), Err(BindError::NotFound));
+        }
+
+        #[test]
+        fn missing_module_or_export_never_falls_through_to_process_search() {
+            static MISSING: SystemDll = SystemDll::new("blaze-missing-system-test-44e1b641.dll");
+            assert_eq!(MISSING.resolve(c"GetCurrentProcessId"), Err(BindError::NotFound));
+            assert_eq!(lookup(c"kernel32.dll!BlazeMissingExport"), Err(BindError::NotFound));
+            assert_eq!(lookup(c"kernel32.dll!getcurrentprocessid"), Err(BindError::NotFound));
+        }
+
+        #[test]
+        fn qualified_imports_refuse_paths_unknown_modules_and_malformed_exports() {
+            for name in [
+                c"..\\kernel32.dll!GetCurrentProcessId",
+                c"C:/Windows/System32/kernel32.dll!GetCurrentProcessId",
+                c"example.dll!GetCurrentProcessId",
+                c"!GetCurrentProcessId",
+                c"kernel32.dll!",
+                c"kernel32.dll!#1",
+                c"kernel32.dll!x!GetCurrentProcessId",
+            ] {
+                assert_eq!(lookup(name), Err(BindError::UnsupportedDllImport));
+            }
+            assert_eq!(
+                Dlsym.address("kernel32.dll!x", c"GetCurrentProcessId"),
+                Err(BindError::UnsupportedDllImport),
+            );
         }
     }
 }
