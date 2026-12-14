@@ -1058,7 +1058,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let mut types = scratch.types(1, self.alloc)?;
         types.push(root_ty);
-        scratch.work.push((rows, types, 0usize, None));
+        scratch.work.push((rows, types, 0, None));
 
         let mut steps = 0;
         while let Some((rows, col_tys, depth, witness)) = scratch.work.pop() {

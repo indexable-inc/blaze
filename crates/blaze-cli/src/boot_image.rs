@@ -3059,8 +3059,10 @@ mod tests {
 
         let mut img_a = Vec::new_in(alloc);
         let seh = StartHead { personality: Some(GuestPersonality::RustArm64SehV1(CodeSymbol(pers_sym))), ..head };
-        assert!(matches!(build_image(seh, &groups, geom, false, alloc, &mut img_a),
-            Err(BootImageError::UnsupportedArm64Seh)));
+        match bstd::test::expect_err(build_image(seh, &groups, geom, false, alloc, &mut img_a)) {
+            BootImageError::UnsupportedArm64Seh => {}
+            other => panic!("unexpected ARM64 SEH boot image error: {other:?}"),
+        }
         assert!(img_a.is_empty());
         build_image(head, &groups, geom, false, alloc, &mut img_a).expect("build A");
         let mut img_b = with alloc = alloc { Scratch::new() };

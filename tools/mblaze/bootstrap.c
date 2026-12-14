@@ -2361,8 +2361,13 @@ static int compile_worker(void *ctx, size_t index, FILE *output) {
             if (!os_spawn_capture(task->mblaze_argv, false, NULL, 0u, NULL, &rc,
                                   false, task->mb_log) || !os_is_file(task->c_path)) {
                 if (rc <= 0 || rc >= 126) {
+#ifdef _WIN32
+                    (void)fprintf(stderr, "error[parallel]: mblaze failed producing '%s' (exit 0x%08x)\n",
+                                  task->c_path, (unsigned int)rc);
+#else
                     (void)fprintf(stderr, "error[parallel]: mblaze failed producing '%s' (exit %d)\n",
                                   task->c_path, rc);
+#endif
                     return 1;
                 }
                 report.mblaze_ms = elapsed_ms_since(start_ms);
@@ -2613,6 +2618,7 @@ typedef struct ObjectSymbol {
     size_t owner;
 } ObjectSymbol;
 
+#ifndef _WIN32
 static int compare_object_symbols(const void *a, const void *b) {
     const ObjectSymbol *sa = (const ObjectSymbol *)a;
     const ObjectSymbol *sb = (const ObjectSymbol *)b;
@@ -2648,7 +2654,7 @@ static bool audit_object_collisions(const ParallelCompileTask *tasks, size_t cou
                                     size_t *collisions) {
 #ifndef _WIN32
     ObjectSymbol *symbols = NULL;
-    size_t used = 0u, cap = 0u, i;
+    size_t used = 0u, i;
     const size_t capture_cap = 4u * 1024u * 1024u;
     char *capture = (char *)malloc(capture_cap);
 #endif

@@ -30,6 +30,18 @@ for exe in "$out/stage0/mblaze.exe" "$compiler"; do
   }
 done
 test -s "$out/bootstrap_chain.bzhc01"
+
+# These Stage 0 miscompilations first surfaced deep in the optimized CLI build.
+# Exercise them on the native ABI before publishing the Stage 1 artifact.
+for case in 31_emit_c99_slices 42_double_ended_iterators 80_range_bounds 81_move_capture_drop; do
+  src="tools/mblaze/tests/$case.rs"
+  "$out/stage0/mblaze.exe" --check "$src"
+  "$out/stage0/mblaze.exe" "$src" -o "$out/$case.c"
+  "$bin/aarch64-w64-mingw32-clang.exe" -std=c99 -O2 -Wall -Wextra -Wpedantic \
+    -Werror -Wconversion -Wsign-conversion -Itools/mblaze/runtime "$out/$case.c" -o "$out/$case.exe"
+  "$out/$case.exe"
+done
+
 "$compiler" --help
 check_closure() {
   local target=$1 closure

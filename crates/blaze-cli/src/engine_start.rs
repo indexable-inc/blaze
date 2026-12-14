@@ -763,7 +763,9 @@ pub(crate) fn command(
                         if windows_run::on_host() {
                             let local = windows_run::authorize_local_run(cx, &standing, &launch, flags.multi_target_count())?;
                             if flags.jit {
-                                let proof = local.ok_or(CliError::Usage("Windows ARM64 --jit requires --allow-all"))?;
+                                let Some(proof) = local else {
+                                    return Err(CliError::Usage("Windows ARM64 --jit requires --allow-all"));
+                                };
                                 return run_program_with(
                                     cx, standing, &picked, &launch, crate::own_process::OwnOverrides::default(),
                                     phases, watch, Some(status_out), Some(proof),
@@ -3036,8 +3038,9 @@ fn run_program_with(
             if !no_native_image || native_send.is_some() || warm_image || overrides.is_remote {
                 return Err(CliError::Usage("Windows ARM64 --jit requires a fresh local guest without native modules"));
             }
-            let hosted = builder.for_windows_hosted()
-                .ok_or(CliError::Usage("Windows ARM64 --jit requires baseline code generation"))?;
+            let Some(hosted) = builder.for_windows_hosted() else {
+                return Err(CliError::Usage("Windows ARM64 --jit requires baseline code generation"));
+            };
             let front = crate::run_parent::CommandFront::new(
                 root, &mut names, &mut ids, typed, hosted, heap, alloc, watch, &[],
                 crate::run_parent::command_make_watch(), None, backing_heads.clone(), None, impl_shelf,
@@ -4760,7 +4763,7 @@ mod tests {
         // manifest, even when it differs from the profile now on disk.
         let checked = super::ProgramProfile::Checked((ProfilePanic::Abort, OverflowChecks::On));
         let prechecked = super::prefetch_run_startup(&cx, &root, checked, &fs, None, shape, None, heap, &frame);
-        assert!(matches!(prechecked.profile_settings, Ok((ProfilePanic::Abort, OverflowChecks::On))));
+        assert_eq!(bstd::test::expect_ok(prechecked.profile_settings), (ProfilePanic::Abort, OverflowChecks::On));
         let rel_pref = super::release_profile_settings(&cx, &root, root_manifest, &frame);
 
         let Ok(test_prof) = test_pref.profile_settings else {

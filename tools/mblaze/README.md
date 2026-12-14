@@ -69,40 +69,97 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion 
 /tmp/verify_chain
 ```
 
-## Tracing a `using` argument
+### Windows ARM64 host
 
-1. In [parser.c](src/parser.c), `parse_using_clauses` records requirements in declaration
-   order. `parse_with_binding` lowers providers to scoped `let using` bindings and keeps
-   the body as the block's tail expression.
-2. In [clone.c](src/clone.c), `clone_usings` substitutes each requirement's type.
-   `mb_clone_expr_subst` discards resolved arguments so each specialization chooses its own.
-3. In [resolve.c](src/resolve.c), follow `resolve_using_signature`, then
-   `resolve_using_for_call` and `select_using`. Check `closure_ensure_using_capture`
-   for enclosing providers and `resolve_drop_with` for contextual cleanup.
-4. In [emit_c99.c](src/emit_c99.c), `finish_abi_call` emits array result storage
-   first when needed, then the receiver if present, ordinary arguments and finally
-   `using` arguments in declaration order. Bare function pointers include those
-   trailing arguments in their explicit parameter list. Check the same order in
-   `emit_fn_sig` for prototypes and definitions across shards and in
-   `push_vtable_sig` for vtable slots and wrappers, where `_data` replaces `self`.
+Put LLVM-MinGW's `bin` directory on `PATH` and run these commands from the
+repository root in Command Prompt. With `CC` unset, `bootstrap.cmd` prefers
+`aarch64-w64-mingw32-clang.exe` on ARM64, including under an emulated shell.
+The live harness reuses the Stage 0 compiler from the first command.
 
-[test_shards.sh](tests/test_shards.sh) compares single-file and four-shard output for
-[scopes and closures](tests/80_using_scopes.rs),
-[cross-module containers](tests/81_using_cap_containers.rs),
-[generic and dynamic dispatch](tests/82_using_dispatch.rs), and
-[`Provide` and `DropWith`](tests/83_using_provide_drop.rs).
-
-Run these static checks from the repository root. They leave linking, generated C,
-fixture execution and Stage-1 compatibility unchecked.
-
-```sh
-cc -std=c99 -Wall -Wextra -fsyntax-only tools/mblaze/src/*.c
-cc -std=c99 -Wall -Wextra -Itools/mblaze/src -Itools/mblaze/runtime -fsyntax-only \
-  tools/mblaze/tests/test_abi_contract.c tools/mblaze/tests/test_drop_match.c \
-  tools/mblaze/tests/test_mono.c tools/mblaze/tests/verify_stage0.c
-bash -n tools/mblaze/tests/test_shards.sh
-git diff --check
+```bat
+bootstrap.cmd --stage1
+target\bootstrap\stage1\blaze-bootstrap.exe --help
+bootstrap.cmd --stage1-live --mblaze-bin target\bootstrap\stage0\mblaze.exe
 ```
+
+Stage 1 selects `aarch64-pc-windows-msvc` by default on a Windows ARM64 host.
+To check target resolution without an offline sysroot, run
+
+```bat
+target\bootstrap\stage1\blaze-bootstrap.exe build --manifest-path crates\blaze-bootstrap\tests\front\Cargo.toml --target aarch64-pc-windows-msvc --print-closure
+```
+
+Windows ARM64 output is experimental. Stage 1 links PE32+ executables with
+an `.exe` suffix unless an explicit output path is supplied. To build and run
+the freestanding smoke test from a native Windows ARM64 command prompt, use
+
+```bat
+target\bootstrap\stage1\blaze-bootstrap.exe build --manifest-path crates\blaze-bootstrap\tests\freestanding\Cargo.toml --no-sysroot
+target\blaze-bootstrap\freestanding.exe
+echo %ERRORLEVEL%
+```
+
+The program returns 42. Every crate in a `--no-sysroot` build must declare
+`#![no_core]`. Regular projects, including `#![no_std]` crates that use
+`core`, require an offline sysroot containing the target.
+
+The release workflow provides `windows-arm64-bootstrap` and
+`windows-arm64-sysroot` as separate Actions artifacts. Extract both from the
+same workflow run into `target\bootstrap` and `target\sysroot` respectively.
+The compiler checks the manifest against its embedded toolchain ID.
+This fixture prints `hello from Windows ARM64` from an `atexit` callback and
+returns 8, the pointer size in bytes.
+
+```bat
+target\bootstrap\stage1\blaze-bootstrap.exe build --sysroot target\sysroot --manifest-path crates\blaze-bootstrap\tests\windows-arm64\Cargo.toml
+target\blaze-bootstrap\windows-arm64.exe
+echo %ERRORLEVEL%
+```
+
+The reference emitter supports scalar Windows variadic calls and definitions.
+Windows ARM64 executables use loader-managed static thread-local storage
+with alignment up to 8192 bytes. Stage 1 honors named Windows `raw-dylib`
+imports, including `link_name` and `+verbatim`. The `windows-tls` fixture
+checks DLL resolution, initialization and isolation across two threads.
+The PE entry passes UTF-8 arguments to C main and lang_start, including
+empty arguments, and exits with code 87 on invalid UTF-16. PE unwind
+metadata covers canonical frame-pointer functions with integer and
+floating-point saves, multiple exits, and large function fragments.
+Unrecognized frames use end-only records. The default panic strategy is
+abort. Select `panic = "unwind"` in the active profile to run Rust cleanup
+and catch handlers. The ARM64 SEH protocol is private to Blaze. Unwinding
+across DLLs or a non-unwinding ABI is unsupported.
+
+To build the Stage 2 CLI and its companion executables from the repository
+root, use the same Stage 1 and sysroot for all three binaries.
+
+```bat
+target\bootstrap\stage1\blaze-bootstrap.exe build -p blaze-cli --bin blaze --sysroot target\sysroot --out target\blaze.exe
+target\bootstrap\stage1\blaze-bootstrap.exe build -p blaze-launcher --bin blaze-launcher --sysroot target\sysroot --out target\blaze-launcher.exe
+target\bootstrap\stage1\blaze-bootstrap.exe build -p blaze-fact-shim --bin blaze-fact-shim --sysroot target\sysroot --out target\blaze-fact-shim.exe
+target\blaze.exe --version
+```
+
+Keep the companion executables beside `blaze.exe`. The release test in
+`.github/scripts/windows-arm64-stage2.sh` demonstrates how to install the
+packaged sysroot and build the storage and Rust unwind fixtures offline.
+For trusted local projects, `blaze run --allow-all` runs a standalone PE.
+Adding `--jit` requests code on demand in a single-use launcher. Both modes
+give the program unrestricted access under your Windows account. Windows
+cannot enforce individual capability grants for these runs.
+
+To check Stage 0 with MSVC, run the following in a separate ARM64 Developer
+Command Prompt with the ARM64 build tools installed.
+
+```bat
+set "CC=cl"
+bootstrap.cmd --stage0-only
+```
+
+Stage 1 needs LLVM-MinGW because the generated C represents zero-sized Rust
+markers with empty structs. MSVC rejects these structs and some static
+initializers. Clang targeting the Microsoft ABI gives an empty struct four
+bytes, changing the layout of types that contain it.
 
 ## Parallel workspace checks
 
