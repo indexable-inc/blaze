@@ -15,6 +15,7 @@ mod air_stage_b;
 pub mod asm_discard;
 pub mod cabi;
 mod closure;
+pub mod compiled_world;
 mod coroutine;
 pub mod coroutine_niche;
 pub mod coroutine_state;
