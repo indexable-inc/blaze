@@ -4191,20 +4191,20 @@ static const MbType *mut_receiver_value_type(const MbType *ty) {
 
 /* Bind the receiver's storage once. Only a value rvalue needs owned storage;
    references and raw pointers always retain the original cursor's identity. */
-static MbStr emit_mut_receiver_ptr(MbEmitter *em, const MbExpr *recv,
-                                   MbStr value, const MbType *ty) {
+static MbStr emit_receiver_ptr(MbEmitter *em, const MbExpr *recv,
+                               MbStr value, const MbType *ty, bool writable) {
     const MbType *base = mut_receiver_value_type(ty);
     MbStr ptr = em_fresh_tmp(em, "_mb_recv");
     MbType ref = {0};
     ref.kind = MB_TY_RAW_PTR;
     ref.inner = (MbType *)base;
-    ref.is_mut = true;
+    ref.is_mut = writable;
     if (ty != base) {
         while (ty->inner != base) {
             value = iter_format(em, "(*(%.*s))", (int)value.len, value.ptr);
             ty = ty->inner;
         }
-        ref.is_mut = ty->is_mut;
+        ref.is_mut = writable && ty->is_mut;
     } else {
         if (!expr_is_c99_lvalue(recv)) {
             MbStr storage = em_fresh_tmp(em, "_mb_recv_value");
@@ -4228,6 +4228,11 @@ static MbStr emit_mut_receiver_ptr(MbEmitter *em, const MbExpr *recv,
     }
     iter_decl(em, &ref, ptr, mb_arena_strdup(em->arena, value));
     return ptr;
+}
+
+static MbStr emit_mut_receiver_ptr(MbEmitter *em, const MbExpr *recv,
+                                   MbStr value, const MbType *ty) {
+    return emit_receiver_ptr(em, recv, value, ty, true);
 }
 
 static void emit_option_iter_init(MbEmitter *em, const char *state, const char *opt,
@@ -5581,10 +5586,19 @@ static MbStr emit_iter_consumer(MbEmitter *em, const MbExpr *e) {
     bool collect = mb_str_eq_cstr(method, "collect");
     bool collect_box = collect && emit_iter_is(e->resolved_ty->name, "Box");
     MbStr box_cap = mb_str_empty();
+    bool query = mb_str_eq_cstr(method, "len") || mb_str_eq_cstr(method, "size_hint");
     bool borrow = once || peek || next_if_eq || by_ref || try_fold || try_each || any || all ||
-                  next_if || find || find_map || position || nth || mb_str_eq_cstr(method, "len") ||
-                  mb_str_eq_cstr(method, "size_hint");
-    MbStr state = iter_state(em, e->lhs, borrow);
+                  next_if || find || find_map || position || nth || query;
+    MbStr state;
+    if (query && expr_is_c99_lvalue(e->lhs)) {
+        /* A shared capture can expose only const storage. Bind it once even
+         * when the count expression reads several fields. Temporaries below
+         * retain writable storage so their callbacks can be dropped. */
+        MbStr ptr = emit_receiver_ptr(em, e->lhs, emit_place(em, e->lhs), e->lhs->resolved_ty, false);
+        state = iter_format(em, "(*%s)", ptr.ptr);
+    } else {
+        state = iter_state(em, e->lhs, borrow);
+    }
     const char *it = state.ptr;
     if (mb_str_eq_cstr(method, "into_iter")) { return mb_str_from_cstr(it); }
     if (by_ref) { return iter_format(em, "&(%s)", it); }

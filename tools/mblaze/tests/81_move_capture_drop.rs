@@ -83,6 +83,24 @@ fn temporaries() {
     assert_eq!(borrowed.get(), 1u32);
 }
 
+// A closure borrows the iterator through a const pointer. Both queries
+// leave the captured state alive for a subsequent consuming walk.
+fn shared_queries() {
+    let items = [1u32, 2, 3];
+    let drops = Cell::new(0u32);
+    let mut state = Tracker { drops: &drops, last: 0 };
+    let iter = items.iter().copied().map(move |value| {
+        assert!(state.changed(value));
+        value
+    });
+    let query = || iter.len() == 3 && iter.size_hint().0 == 3;
+    assert!(query());
+    assert!(query());
+    assert_eq!(drops.get(), 0u32);
+    assert_eq!(iter.count(), 3usize);
+    assert_eq!(drops.get(), 1u32);
+}
+
 fn direct() {
     let drops = Cell::new(0u32);
     // The source's scope outlives the closure. Only the closure can drop
@@ -107,5 +125,6 @@ fn main() {
     assert_eq!(second(&drops), 2u32);
     assert_eq!(drops.get(), 1u32);
     temporaries();
+    shared_queries();
     direct();
 }
