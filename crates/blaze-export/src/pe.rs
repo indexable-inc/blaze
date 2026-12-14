@@ -875,6 +875,7 @@ pub enum PeEmitError {
     EntryOutOfBounds,
     MissingEntryForExecutable,
     EmptyImportDllName,
+    ImportDllPath,
     EmptyImportList,
     EmptyImportSymbolName,
     InvalidAsciiString,
@@ -1120,7 +1121,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
     }
 
     for dll in spec.imports {
-        validate_ascii_cstr(dll.dll_name, PeEmitError::EmptyImportDllName)?;
+        validate_import_dll_name(dll.dll_name)?;
         if dll.symbols.is_empty() {
             return Err(PeEmitError::EmptyImportList);
         }
@@ -3150,6 +3151,16 @@ pub fn plan_for() -> Plan {
     }
 }
 
+/// Bare SDK import-library names whose system calls the PE writer routes directly.
+/// A library request is program-wide. It cannot bind an extern block's symbols to
+/// a particular DLL, and it must never supply a filename or search path to the loader.
+pub fn is_windows_system_library(name: &str) -> bool {
+    [
+        "advapi32", "bcrypt", "crypt32", "kernel32", "mswsock", "ntdll", "ole32",
+        "shell32", "synchronization", "user32", "userenv", "ws2_32",
+    ].iter().any(|lib| lib.eq_ignore_ascii_case(name))
+}
+
 /// Classifies an unmangled Windows external symbol into `(dll_name, import_name)`.
 ///
 /// Supports explicit `"dll!symbol"` syntax; otherwise maps standard Win32/NT/Winsock/BCrypt/UCRT
@@ -3176,6 +3187,38 @@ fn default_windows_dll(raw: &str) -> &'static str {
     if raw == "ProcessPrng" {
         return ("bcryptprimitives.dll", raw);
     }
+    // Exact names precede the broader registry and CryptoAPI families below.
+    // In particular, RegisterClass* belongs to user32 and Crypt* can live in
+    // either crypt32 or advapi32.
+    if matches!(
+        raw,
+        "GetSystemMetrics" | "GetSystemMetricsForDpi" | "GetDesktopWindow" | "GetForegroundWindow"
+            | "MessageBoxA" | "MessageBoxW" | "RegisterClassA" | "RegisterClassW"
+            | "RegisterClassExA" | "RegisterClassExW" | "RegisterWindowMessageA" | "RegisterWindowMessageW"
+            | "CreateWindowExA" | "CreateWindowExW" | "DestroyWindow" | "ShowWindow" | "UpdateWindow"
+            | "DefWindowProcA" | "DefWindowProcW" | "GetMessageA" | "GetMessageW" | "TranslateMessage"
+            | "DispatchMessageA" | "DispatchMessageW" | "PostQuitMessage"
+    ) {
+        return ("user32.dll", raw);
+    }
+    if matches!(raw, "CommandLineToArgvW" | "ShellExecuteA" | "ShellExecuteW" | "SHGetKnownFolderPath") {
+        return ("shell32.dll", raw);
+    }
+    if matches!(raw, "CoInitialize" | "CoInitializeEx" | "CoUninitialize" | "CoCreateInstance"
+        | "CoTaskMemAlloc" | "CoTaskMemFree" | "CoTaskMemRealloc" | "CoCreateGuid")
+    {
+        return ("ole32.dll", raw);
+    }
+    if matches!(raw, "CertOpenStore" | "CertCloseStore" | "CertEnumCertificatesInStore"
+        | "CertFreeCertificateContext" | "CertVerifyTimeValidity" | "CryptStringToBinaryA"
+        | "CryptStringToBinaryW" | "CryptBinaryToStringA" | "CryptBinaryToStringW"
+        | "CryptProtectData" | "CryptUnprotectData")
+    {
+        return ("crypt32.dll", raw);
+    }
+    if matches!(raw, "AcceptEx" | "GetAcceptExSockaddrs" | "TransmitFile") {
+        return ("mswsock.dll", raw);
+    }
     if raw.starts_with("WSA")
         || matches!(
             raw,
@@ -3195,6 +3238,14 @@ fn default_windows_dll(raw: &str) -> &'static str {
                 | "getsockname"
                 | "getpeername"
                 | "GetHostNameW"
+                | "gethostname"
+                | "getnameinfo"
+                | "htons"
+                | "htonl"
+                | "ntohs"
+                | "ntohl"
+                | "inet_pton"
+                | "inet_ntop"
                 | "getaddrinfo"
                 | "freeaddrinfo"
                 | "ioctlsocket"
@@ -3219,7 +3270,10 @@ fn default_windows_dll(raw: &str) -> &'static str {
     // RegisterWait* and Register*Notification are not registry functions.
     if (raw.starts_with("Reg") && !raw.starts_with("Register"))
         || raw.starts_with("Crypt")
-        || matches!(raw, "OpenProcessToken" | "GetTokenInformation" | "LookupAccountSidW")
+        || matches!(raw, "OpenProcessToken" | "GetTokenInformation" | "LookupAccountSidA" | "LookupAccountSidW"
+            | "AddAccessAllowedAce" | "AddMandatoryAce" | "CopySid" | "CreateWellKnownSid" | "InitializeAcl"
+            | "InitializeSecurityDescriptor" | "SetSecurityDescriptorDacl" | "SetSecurityDescriptorSacl"
+            | "EqualSid" | "GetAce" | "IsWellKnownSid" | "GetSecurityInfo")
     {
         return "advapi32.dll";
     }
@@ -4285,6 +4339,16 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
 }
 
 // ---- Pure Internal Helpers (0 `as` casts, 0 `core::fmt`) ----
+
+// A qualified link_name can also reach the writer without a raw-dylib
+// declaration. Apply the same basename restriction to the final loader name.
+fn validate_import_dll_name(dll: &str) -> Result<(), PeEmitError> {
+    validate_ascii_cstr(dll, PeEmitError::EmptyImportDllName)?;
+    if matches!(dll, "." | "..") || dll.bytes().any(|b| matches!(b, b'\\' | b'/' | b':' | b'!')) {
+        return Err(PeEmitError::ImportDllPath);
+    }
+    Ok(())
+}
 
 fn validate_ascii_cstr(s: &str, empty_err: PeEmitError) -> Result<(), PeEmitError> {
     if s.is_empty() {
