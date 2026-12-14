@@ -139,19 +139,14 @@ impl Cursor<'_> {
     pub(super) fn frontmatter_start(&mut self) -> Option<TokenKind> {
         let first = self.first();
         if is_whitespace(first) {
-            self.bump();
-            let mut last = first;
-            while is_whitespace(self.first()) {
-                let Some(c) = self.bump() else {
-                    break;
-                };
-                last = c;
-            }
-            let kind = if last != '\n' && self.starts_with(b"---") {
-                self.bump();
+            self.pos += first.len_utf8();
+            let whitespace = self.whitespace();
+            // The run is nonempty and no UTF-8 continuation byte can be LF.
+            let kind = if self.bytes[self.pos - 1] != b'\n' && self.starts_with(b"---") {
+                self.pos += 1;
                 self.frontmatter(true)
             } else {
-                TokenKind::Whitespace
+                whitespace
             };
             return Some(kind);
         }
@@ -202,16 +197,8 @@ impl Cursor<'_> {
                 }
                 _ => self.ident_or_unknown_prefix(),
             },
-            // `c_or_byte_string` opens a literal only before `'` (bytes only), `"` or `r`; before
-            // anything else it is `ident_or_unknown_prefix`, called here without its lookahead.
-            First::B => match self.bytes.get(self.pos) {
-                Some(b'\'' | b'"' | b'r') => self.c_or_byte_string(Prefix::Byte),
-                _ => self.ident_or_unknown_prefix(),
-            },
-            First::C => match self.bytes.get(self.pos) {
-                Some(b'\'' | b'"' | b'r') => self.c_or_byte_string(Prefix::C),
-                _ => self.ident_or_unknown_prefix(),
-            },
+            First::B => self.c_or_byte_string(Prefix::Byte),
+            First::C => self.c_or_byte_string(Prefix::C),
             First::Digit => {
                 let kind = self.number(char::from(byte));
                 let suffix_start = self.pos_within_token();

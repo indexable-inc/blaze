@@ -524,12 +524,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// Look up or instantiate a higher-ranked bound variable as an existential (subtype) or
     /// placeholder (supertype) origin within the current relation.
     fn hr_origin(&mut self, node: PTy, key: BoundAt, kind: Kind) -> Result<Origin, Refused> {
-        if let Some(used) = self.hr.get(..self.hr_len) {
-            for &(k, o, _) in used.iter().flatten() {
-                if k == key {
-                    return Ok(o);
-                }
-            }
+        if let Some(o) = self.lookup_hr(key) {
+            return Ok(o);
         }
         let Some(slot) = self.hr.get_mut(self.hr_len) else {
             return Err(self.malformed(node, Bad::StepBound));
@@ -559,10 +555,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         *slot = Some((key, o, Kind::Placeholder));
         self.hr_len += 1;
         Ok(o)
-    }
-
-    fn hr_has(&self, key: BoundAt) -> bool {
-        self.hr.get(..self.hr_len).is_some_and(|used| used.iter().flatten().any(|&(k, _, _)| k == key))
     }
 
     fn lookup_hr(&self, key: BoundAt) -> Option<Origin> {
@@ -606,7 +598,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         {
             let ka = BoundAt { env: ea, binder: x, var: y };
             let kb = BoundAt { env: eb, binder: p, var: q };
-            if !self.hr_has(ka) && !self.hr_has(kb) {
+            if self.lookup_hr(ka).is_none() && self.lookup_hr(kb).is_none() {
                 return self.bound_pair(node, ka, kb);
             }
         }
@@ -5915,6 +5907,19 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         self.truncate_envs(env_mark);
         Ok(None)
     }
+
+    fn clauses(&mut self, clauses: &[Clause<'c>]) -> Result<(), Refused> {
+        for &clause in clauses {
+            match clause {
+                Clause::Outlives { long, short, at } => self.outlives(at, long, short)?,
+                Clause::TypeOutlives { subject, region } => self.components(subject, region, 0)?,
+                Clause::Trait { subject, trait_ref } => self.tie(subject, trait_ref)?,
+                Clause::TraitOf { trait_ref, binders } => self.tie_of(trait_ref, binders)?,
+                Clause::ProjOf { proj, binders } => self.proj_of(proj, binders)?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Two nodes of one head: one variant and the same non-type payload. Children are walked.
@@ -6021,15 +6026,7 @@ pub(crate) fn run_call<'c, 'k: 'c, A: Allocator + Copy>(
     w.budget = MOST_WALK_STEPS;
     w.walk(output, Side::caller(dest), Variance::Co, 0)?;
     w.budget = MOST_WALK_STEPS;
-    for c in clauses.iter() {
-        match *c {
-            Clause::Outlives { long, short, at } => w.outlives(at, long, short)?,
-            Clause::TypeOutlives { subject, region } => w.components(subject, region, 0)?,
-            Clause::Trait { subject, trait_ref } => w.tie(subject, trait_ref)?,
-            Clause::TraitOf { trait_ref, binders } => w.tie_of(trait_ref, binders)?,
-            Clause::ProjOf { proj, binders } => w.proj_of(proj, binders)?,
-        }
-    }
+    w.clauses(clauses)?;
     w.budget = MOST_WALK_STEPS;
     for &input in inputs.iter() {
         w.wf(input, 0)?;
@@ -6075,14 +6072,5 @@ pub fn clauses<'c, 'k: 'c, A: Allocator + Copy>(cx: &mut Cx<'k, '_>, inst: &mut 
     let item = inst.item;
     let mut impl_seen = Vec::new_in(inst.envs.alloc());
     let mut w = walker(cx, &mut inst.envs, &mut impl_seen, item);
-    for c in inst.clauses.iter() {
-        match *c {
-            Clause::Outlives { long, short, at } => w.outlives(at, long, short)?,
-            Clause::TypeOutlives { subject, region } => w.components(subject, region, 0)?,
-            Clause::Trait { subject, trait_ref } => w.tie(subject, trait_ref)?,
-            Clause::TraitOf { trait_ref, binders } => w.tie_of(trait_ref, binders)?,
-            Clause::ProjOf { proj, binders } => w.proj_of(proj, binders)?,
-        }
-    }
-    Ok(())
+    w.clauses(inst.clauses.as_slice())
 }

@@ -72,7 +72,7 @@
 //! rows (local, parent, projection, the bits its type gives) and, per statement of the last
 //! pass, the rows whose bits are set after it ([`Pass::show_rows`]): what the pass saw.
 
-use blaze_air::borrow::{Block, BorrowAir, BorrowAirBuilder, Local, Operand, Place, Proj, Stmt, StmtKind, Value};
+use blaze_air::borrow::{Block, BorrowAir, BorrowAirBuilder, Local, Operand, Origin, Place, Proj, Stmt, StmtKind, Value};
 use blaze_flow::LocalBorrowState;
 use blaze_own::Vec;
 use blaze_typeck::drop_with::{BindingForm, BorrowState};
@@ -1046,21 +1046,116 @@ enum EdgeFact {
     Variant { at: Place, v: u32 },
 }
 
+/// Brand matching follows subset edges in both directions, independent of statement.
+/// Two locals reach a common placeholder exactly when they share a component
+/// containing one. Keep just those components, once per local.
+pub(crate) struct Brands<A: Allocator> {
+    rows: Vec<(Local, Origin), A>,
+}
+
+impl<A: Allocator + Copy> Brands<A> {
+    pub(crate) fn new(flow: &BorrowAir<A>, alloc: A) -> Self {
+        let mut rows = Vec::new_in(alloc);
+        let n = flow.origins as usize;
+        if n == 0 || flow.local_origins.is_empty() || !flow.placeholder.iter().take(n).any(|&p| p) {
+            return Self { rows };
+        }
+
+        // Parent, rank, and whether the component contains a placeholder.
+        fn root(nodes: &mut [(Origin, u8, bool)], mut o: Origin) -> Origin {
+            while nodes[o.index()].0 != o {
+                let parent = nodes[o.index()].0;
+                let grandparent = nodes[parent.index()].0;
+                nodes[o.index()].0 = grandparent;
+                o = grandparent;
+            }
+            o
+        }
+        let mut nodes = Vec::with_capacity_in(n, alloc);
+        for i in 0..flow.origins {
+            let o = Origin(i);
+            nodes.push((o, 0u8, flow.placeholder.get(o.index()).copied().unwrap_or(false)));
+        }
+        for &(_, a, b) in flow.subsets.iter() {
+            if a.index() >= n || b.index() >= n {
+                continue;
+            }
+            let mut x = root(&mut nodes, a);
+            let mut y = root(&mut nodes, b);
+            if x == y {
+                continue;
+            }
+            if nodes[x.index()].1 < nodes[y.index()].1 {
+                core::mem::swap(&mut x, &mut y);
+            }
+            let (_, rank, marked) = nodes[y.index()];
+            nodes[y.index()].0 = x;
+            let winner = &mut nodes[x.index()];
+            winner.2 |= marked;
+            if winner.1 == rank {
+                winner.1 += 1;
+            }
+        }
+        for &(local, o) in flow.local_origins.iter() {
+            if o.index() < n {
+                let component = root(&mut nodes, o);
+                if nodes[component.index()].2 {
+                    rows.push((local, component));
+                }
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        Self { rows }
+    }
+
+    fn components(&self, local: Local) -> &[(Local, Origin)] {
+        let start = self.rows.partition_point(|&(l, _)| l < local);
+        let rest = &self.rows[start..];
+        &rest[..rest.partition_point(|&(l, _)| l == local)]
+    }
+
+    pub(crate) fn compatible(&self, a: Local, b: Local) -> bool {
+        let mut left = self.components(a);
+        if left.is_empty() {
+            return true;
+        }
+        let mut right = self.components(b);
+        if right.is_empty() {
+            return true;
+        }
+        while let (Some(&(_, x)), Some(&(_, y))) = (left.first(), right.first()) {
+            match x.cmp(&y) {
+                core::cmp::Ordering::Equal => return true,
+                core::cmp::Ordering::Less => left = &left[1..],
+                core::cmp::Ordering::Greater => right = &right[1..],
+            }
+        }
+        false
+    }
+}
+
 /// Lazily computed move-init, active-loan, and lexical-scope-liveness facts for `DropWith<C>`
 /// context resolution inside [`Pass`]. Allocated only when a body actually drops a `DropWith<C>`
 /// linear value.
-struct DropWithFlowEnv<A: Allocator> {
+pub(crate) struct DropWithFlowEnv<A: Allocator> {
     loan_facts: blaze_flow::loans::Facts<A>,
+    brands: Brands<A>,
     /// Per block: bitset (`words` u64s) of locals lexically in scope at block entry.
     live_in: Vec<Vec<u64, A>, A>,
     /// Whether each block was reached during the forward scope-liveness dataflow.
     reached: Vec<bool, A>,
-    words: usize,
+    /// Scratch reused across drops and overwrites, including several drops at a return.
+    live_bits: Vec<u64, A>,
+    /// Statement whose entry state is in `live_bits`.
+    live_position: Option<(Block, Stmt)>,
+    candidates: Vec<DropWithCandidate, A>,
 }
 
 impl<A: Allocator + Copy> DropWithFlowEnv<A> {
-    fn build(flow: &BorrowAir<A>, identity: &[Identity], alloc: A) -> Option<Self> {
+    pub(crate) fn build(flow: &BorrowAir<A>, identity: &[Identity], alloc: A) -> Option<Self> {
         let loan_facts = blaze_flow::loans::facts(flow, alloc).ok()?;
+        let brands = Brands::new(flow, alloc);
         let nb = flow.blocks.len();
         let n_locals = flow.locals as usize;
         let words = n_locals.div_ceil(64);
@@ -1072,8 +1167,9 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
         }
         let mut reached = Vec::with_capacity_in(nb, alloc);
         reached.resize(nb, false);
+        let candidates = Vec::new_in(alloc);
         if nb == 0 {
-            return Some(Self { loan_facts, live_in, reached, words });
+            return Some(Self { loan_facts, brands, live_in, reached, live_bits: Vec::new_in(alloc), live_position: None, candidates });
         }
         // Entry block: all argument locals (`1..=flow.args`, including params renamed to
         // `Identity::Binding(p)` without an explicit `StorageLive`) are lexically in scope at entry.
@@ -1105,23 +1201,7 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
             }
             cur.copy_from_slice(live_in[b].as_slice());
             let range = flow.blocks[b];
-            for s_idx in range.start..range.end {
-                match flow.stmt(Stmt(s_idx)).kind {
-                    StmtKind::StorageLive(l) => {
-                        let li = l.index();
-                        if li < n_locals {
-                            cur[li / 64] |= 1u64 << (li % 64);
-                        }
-                    }
-                    StmtKind::StorageDead(l) => {
-                        let li = l.index();
-                        if li < n_locals {
-                            cur[li / 64] &= !(1u64 << (li % 64));
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            Self::apply_storage(flow, range.start..range.end, &mut cur);
             if range.end > range.start {
                 let last = Stmt(range.end - 1);
                 flow.for_each_succ(last, |succ_stmt| {
@@ -1149,24 +1229,12 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
                 });
             }
         }
-        Some(Self { loan_facts, live_in, reached, words })
+        Some(Self { loan_facts, brands, live_in, reached, live_bits: cur, live_position: None, candidates })
     }
 
-    /// Computes the bitset of locals lexically in scope at the entry of statement `s`.
-    fn live_at(&self, flow: &BorrowAir<A>, s: Stmt, out: &mut Vec<u64, A>) {
-        out.clear();
-        out.resize(self.words, 0u64);
-        let Some(&blk) = flow.stmt_block.get(s.index()) else {
-            return;
-        };
-        let b = blk.index();
-        if !self.reached.get(b).copied().unwrap_or(false) {
-            return;
-        }
-        out.copy_from_slice(self.live_in[b].as_slice());
-        let range = flow.blocks[b];
+    fn apply_storage(flow: &BorrowAir<A>, range: core::ops::Range<u32>, out: &mut [u64]) {
         let n_locals = flow.locals as usize;
-        for s_idx in range.start..s.0 {
+        for s_idx in range {
             match flow.stmt(Stmt(s_idx)).kind {
                 StmtKind::StorageLive(l) => {
                     let li = l.index();
@@ -1183,6 +1251,26 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
                 _ => {}
             }
         }
+    }
+
+    /// Computes the bitset of locals lexically in scope at the entry of statement `s`.
+    pub(crate) fn live_at(&mut self, flow: &BorrowAir<A>, blk: Block, s: Stmt) -> &[u64] {
+        let b = blk.index();
+        if !self.reached.get(b).copied().unwrap_or(false) {
+            self.live_bits.fill(0);
+            self.live_position = None;
+            return &self.live_bits;
+        }
+        let start = match self.live_position {
+            Some((block, prev)) if block == blk && prev.0 <= s.0 => prev.0,
+            _ => {
+                self.live_bits.copy_from_slice(self.live_in[b].as_slice());
+                flow.blocks[b].start
+            }
+        };
+        Self::apply_storage(flow, start..s.0, &mut self.live_bits);
+        self.live_position = Some((blk, s));
+        &self.live_bits
     }
 }
 
@@ -1572,10 +1660,13 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                             ops.push(local(p));
                         }
                     }
-                    for &a in ops.iter() {
+                    // Only transitive reach is observed. Connect each operand both ways to
+                    // the first traversable local instead of emitting every ordered pair.
+                    if let Some(&a) = ops.iter().find(|&&l| l < flow.locals) {
                         for &b in ops.iter() {
                             if a != b {
                                 edges.push((a, b));
+                                edges.push((b, a));
                             }
                         }
                     }
@@ -1815,7 +1906,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
 
     /// Each row of `p` kept to the bits it may carry ([`Pass::mmask`]).
     fn masked(&self, st: &mut [u8], p: Place) {
-        for q in self.collect(p) {
+        for q in self.subtree(p) {
             st[q] &= self.mmask[q];
         }
     }
@@ -2188,24 +2279,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     }
 
     fn zero(&self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], p: Place) {
-        let rows: Vec<usize, A> = self.collect(p);
-        for q in rows {
+        for q in self.subtree(p) {
             st[q] = 0;
             origins[q] = None;
         }
     }
 
-    fn collect(&self, p: Place) -> Vec<usize, A> {
-        let mut v = Vec::new_in(self.alloc);
-        for q in self.subtree(p) {
-            v.push(q);
-        }
-        v
-    }
-
     /// Every row of `p` set as a value of its type it knows nothing of (a call's result).
     fn fill(&self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], p: Place) {
-        for q in self.collect(p) {
+        for q in self.subtree(p) {
             st[q] = self.own[q] | (self.rest[q] << REST_SHIFT);
             origins[q] = None;
         }
@@ -2254,10 +2336,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// A source row with no counterpart under `dest` puts its bits into the deepest one (the
     /// second loop), so nothing the source may hold is lost.
     fn write_from(&self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], dest: Place, src: Place, snap: &[(usize, u8, Option<blaze_air::borrow::Span>)]) {
-        for q in self.collect(dest) {
+        for q in self.subtree(dest) {
             let Some((path, n)) = self.path(dest, Place(q as u32)) else { continue };
             let (r, whole) = self.descend(src, &path[..n]);
-            let (bits, orig) = snap.iter().find(|(x, _, _)| *x == r.index()).map_or((0, None), |&(_, b, o)| (b, o));
+            // Per-local rows are built in place index order. Filtering to a subtree
+            // preserves that order and each place appears in the snapshot at most once.
+            let (bits, orig) = snap.binary_search_by_key(&r.index(), |&(x, _, _)| x).map_or((0, None), |i| {
+                let (_, b, o) = snap[i];
+                (b, o)
+            });
             st[q] = if whole {
                 (bits & OWN) | (bits & (self.rest[q] << REST_SHIFT))
             } else if bits >> REST_SHIFT != 0 {
@@ -2317,53 +2404,6 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         out.push(LinearFinding { lo: s.lo, hi: s.hi, kind, must_handle: bits & L == 0 });
     }
 
-    /// Collects placeholder origins reachable from `local`'s declared origins over `flow.subsets`.
-    fn local_placeholders(&self, local: Local) -> Vec<blaze_air::borrow::Origin, A> {
-        let mut out: Vec<blaze_air::borrow::Origin, A> = Vec::new_in(self.alloc);
-        let o_count = self.flow.origins as usize;
-        if o_count == 0 {
-            return out;
-        }
-        let mut seen: Vec<bool, A> = Vec::with_capacity_in(o_count, self.alloc);
-        seen.resize(o_count, false);
-        let mut stack: Vec<blaze_air::borrow::Origin, A> = Vec::new_in(self.alloc);
-        for &(l, o) in self.flow.local_origins.iter() {
-            if l == local && o.index() < o_count && !seen[o.index()] {
-                seen[o.index()] = true;
-                stack.push(o);
-            }
-        }
-        while let Some(cur) = stack.pop() {
-            if self.flow.placeholder.get(cur.index()).copied().unwrap_or(false) {
-                out.push(cur);
-            }
-            for &(_, a, b) in self.flow.subsets.iter() {
-                if a == cur && b.index() < o_count && !seen[b.index()] {
-                    seen[b.index()] = true;
-                    stack.push(b);
-                } else if b == cur && a.index() < o_count && !seen[a.index()] {
-                    seen[a.index()] = true;
-                    stack.push(a);
-                }
-            }
-        }
-        out
-    }
-
-    /// Whether `cand` is brand-compatible with `dropped`: if both carry invariant placeholder
-    /// origins (e.g. distinct `with_brand` scopes `'id1` vs `'id2`), they must share one.
-    fn brand_compatible(&self, dropped: Local, cand: Local) -> bool {
-        let dp = self.local_placeholders(dropped);
-        if dp.is_empty() {
-            return true;
-        }
-        let cp = self.local_placeholders(cand);
-        if cp.is_empty() {
-            return true;
-        }
-        dp.iter().any(|o| cp.contains(o))
-    }
-
     /// Attempts automatic `DropWith<C>` unique-binding resolution for a pure-linear (`c & M == 0`)
     /// place `p` dropped or overwritten at statement `s`.
     ///
@@ -2387,12 +2427,13 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         if self.drop_with_env.is_none() {
             self.drop_with_env = Some(DropWithFlowEnv::build(self.flow, &self.lower.identity, self.alloc));
         }
-        let Some(env) = self.drop_with_env.as_ref().and_then(|o| o.as_ref()) else {
+        let Some(env) = self.drop_with_env.as_mut().and_then(|o| o.as_mut()) else {
             return Some(Err(LinearKind::DropWithMissing));
         };
 
-        let mut live_bits: Vec<u64, A> = Vec::new_in(self.alloc);
-        env.live_at(self.flow, s, &mut live_bits);
+        let blk = *self.flow.stmt_block.get(s.index())?;
+        env.live_at(self.flow, blk, s);
+        env.candidates.clear();
 
         let local_pat = |loc: Local| -> Option<PatId> {
             match self.lower.identity.get(loc.index()).copied() {
@@ -2406,8 +2447,6 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         let pinned_region_pat = local_pat(dropped_local)
             .and_then(|pat| self.lower.ck.local_region_owner_of(pat));
 
-        let blk = *self.flow.stmt_block.get(s.index())?;
-        let mut candidates: Vec<DropWithCandidate, A> = Vec::new_in(self.alloc);
         for l_idx in 1..self.flow.locals {
             let l = Local(l_idx);
             if l == dropped_local {
@@ -2434,14 +2473,14 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             }
             let word = l.index() / 64;
             let bit = 1u64 << (l.index() % 64);
-            if live_bits.get(word).copied().unwrap_or(0) & bit == 0 {
+            if env.live_bits.get(word).copied().unwrap_or(0) & bit == 0 {
                 continue;
             }
             let lp = self.flow.local_place(l);
             let Some(l_ty) = self.ty.get(lp.index()).copied().flatten() else {
                 continue;
             };
-            if !self.brand_compatible(dropped_local, l) {
+            if !env.brands.compatible(dropped_local, l) {
                 continue;
             }
             let (base_ty, form) = match self.types.tys.node(l_ty) {
@@ -2456,7 +2495,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 LocalBorrowState::SharedBorrowed => BorrowState::SharedBorrowed,
                 LocalBorrowState::MutablyBorrowed => BorrowState::MutablyBorrowed,
             };
-            candidates.push(DropWithCandidate {
+            env.candidates.push(DropWithCandidate {
                 local: l.0,
                 base_ty,
                 form,
@@ -2465,7 +2504,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             });
         }
 
-        self.types.lin.resolve_drop_with(self.types.tys, p_ty, &candidates)
+        self.types.lin.resolve_drop_with(self.types.tys, p_ty, &env.candidates)
     }
 
     /// A drop point: what `p` still holds is reported (when `out` is given) and cleared.
@@ -3148,7 +3187,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 if param_idx < 64 && (consumes_params & (1u64 << param_idx)) != 0 {
                     continue;
                 }
-                for q in self.collect(self.flow.local_place(Local(l))) {
+                for q in self.subtree(self.flow.local_place(Local(l))) {
                     entry[start.index() * width + q] = self.own[q] | (self.rest[q] << REST_SHIFT);
                 }
             }
@@ -3167,6 +3206,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         edge.resize(width, 0);
         let mut edge_origins: Vec<Option<blaze_air::borrow::Span>, A> = Vec::new_in(self.alloc);
         edge_origins.resize(m, None);
+        let mut targets: Vec<(Block, Option<(Stmt, u32)>), A> = Vec::new_in(self.alloc);
         // Each row's bits only grow: four row bits, one open bit, and one rest-origin slot.
         let limit = (nb as u64).saturating_mul(m as u64).saturating_mul(6).saturating_add(nb as u64 + 1);
         let mut pops = 0u64;
@@ -3196,26 +3236,29 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             for s in range.start..range.end {
                 self.step(Stmt(s), &mut cur, &mut cur_origins, None);
             }
-            let mut targets: Vec<(Block, Option<(Stmt, u32)>), A> = Vec::new_in(self.alloc);
+            targets.clear();
             self.succs(Block(b as u32), |t, e| targets.push((t, e)));
-            for (t, e) in targets {
-                edge.copy_from_slice(&cur);
-                edge_origins.copy_from_slice(&cur_origins);
-                if let Some((s, k)) = e {
+            for &(t, e) in targets.iter() {
+                let (state, source_origins) = if let Some((s, k)) = e {
+                    edge.copy_from_slice(&cur);
+                    edge_origins.copy_from_slice(&cur_origins);
                     self.edge(s, k, &mut edge, &mut edge_origins);
-                }
+                    (&edge, &edge_origins)
+                } else {
+                    (&cur, &cur_origins)
+                };
                 let ti = t.index();
                 let row = &mut entry[ti * width..(ti + 1) * width];
                 let orow = &mut entry_origins[ti * m..(ti + 1) * m];
                 let mut changed = !reached[ti];
                 reached[ti] = true;
-                for (x, &y) in row.iter_mut().zip(edge.iter()) {
+                for (x, &y) in row.iter_mut().zip(state.iter()) {
                     if *x | y != *x {
                         *x |= y;
                         changed = true;
                     }
                 }
-                for (x, &y) in orow.iter_mut().zip(edge_origins.iter()) {
+                for (x, &y) in orow.iter_mut().zip(source_origins.iter()) {
                     if x.is_none() && y.is_some() {
                         *x = y;
                         changed = true;

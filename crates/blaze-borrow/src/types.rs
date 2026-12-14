@@ -246,11 +246,18 @@ struct CountFrame<'t> {
 
 fn count_in<T: RegionTypes + ?Sized>(types: &T, root: PTy) -> Result<SlotCount, Unknown> {
     const MAX_FRAMES: usize = 257; // MOST_DEPTH (256) + 1
-    let mut budget = MOST_COUNT_STEPS;
+    // A leaf needs no walk stack. Charge the root once before walking its children.
+    let acc = types.own(root)?;
+    let kids = types.kids(root)?;
+    if kids.len() == 0 {
+        return Ok(acc);
+    }
+    let mut budget = MOST_COUNT_STEPS - 1;
     let mut stack: [Option<CountFrame<'_>>; MAX_FRAMES] = [None; MAX_FRAMES];
-    let mut sp: usize = 0;
+    stack[0] = Some(CountFrame { ty: root, kids, next_k: 0, acc });
+    let mut sp: usize = 1;
 
-    let mut enter = Some(root);
+    let mut enter: Option<PTy> = None;
     let mut finished: Option<SlotCount> = None;
 
     loop {
