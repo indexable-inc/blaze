@@ -28,8 +28,8 @@ use blaze_consteval::{
     Answer, Codes, ConstWorld, DataTarget, FnKind, Limits, Need, NeedKind, RecordKey, Settle,
     Typed, value_of,
 };
-use blaze_export::DataWord;
-use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
+use blaze_export::{DataWord, Entry};
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as ScopeItemKey};
 use blaze_lir::func::FnAttrs;
 use blaze_own::{Alloc, Bump, DropWith, LinearGuard};
@@ -4604,7 +4604,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
     }
 
     /// Locates the root `main` function item in `bin_krate`.
-    fn find_main(&self, bin_krate: usize) -> Result<(ItemKey, EntryKind), BootstrapError<'n>> {
+    fn find_main(&self, bin_krate: usize) -> Result<ItemKey, BootstrapError<'n>> {
         let root_mod = self.names.root(bin_krate);
         let written = Written { kind: PathKind::Plain, segments: &["main"] };
         let resolved = self
@@ -4620,7 +4620,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 ))
             })?;
         let main_key = to_tc_key(resolved.def.key);
-        let sig = self.fn_sigs.get(&main_key).ok_or_else(|| {
+        self.fn_sigs.get(&main_key).filter(|_| {
+            self.items.get(&main_key).is_some_and(|info| matches!(info.detail, ItemDetail::Fn { .. }))
+        }).ok_or_else(|| {
             BootstrapError::Front(fmt_msg(
                 format_args!(
                     "resolved `main` in `{}` is not a lowered function item",
@@ -4629,19 +4631,72 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 self.alloc,
             ))
         })?;
-        use blaze_typeck::Abi;
-        let entry_kind = match sig.header.abi {
-            Abi::C | Abi::CUnwind | Abi::System | Abi::SystemUnwind => EntryKind::CMain,
-            Abi::Rust | Abi::RustCall | Abi::LlvmIntrinsic | Abi::Swift | Abi::Aapcs | Abi::AapcsUnwind
-            | Abi::AvrInterrupt | Abi::AvrNonBlockingInterrupt | Abi::Cdecl | Abi::CdeclUnwind
-            | Abi::CmseNonsecureCall | Abi::CmseNonsecureEntry | Abi::Custom | Abi::EfiApi | Abi::Fastcall
-            | Abi::FastcallUnwind | Abi::GpuKernel | Abi::Msp430Interrupt | Abi::PtxKernel | Abi::RiscvInterruptM
-            | Abi::RiscvInterruptS | Abi::RustCold | Abi::RustInvalid | Abi::RustPreserveNone | Abi::Stdcall
-            | Abi::StdcallUnwind | Abi::SysV64 | Abi::SysV64Unwind | Abi::RustTail | Abi::Thiscall
-            | Abi::ThiscallUnwind | Abi::Vectorcall | Abi::VectorcallUnwind | Abi::Win64 | Abi::Win64Unwind
-            | Abi::X86Interrupt => EntryKind::RustMain,
-        };
-        Ok((main_key, entry_kind))
+        Ok(main_key)
+    }
+
+    /// Keep both entry roots on the ordinary instance walk. A Rust aggregate
+    /// return may require a hidden result pointer even when its size is one byte.
+    fn program_entry(
+        &self,
+        item: ItemKey,
+        ground: &mut PortableTys<'n>,
+        seen: &mut Reachability<'n>,
+        symbols: &mut Map<InstanceKey, Symbol, FixedState, Alloc<'n>>,
+        queue: &mut AVec<'n, (InstanceKey, Instance)>,
+        alloc: Alloc<'n>,
+    ) -> Result<Entry, BootstrapError<'n>> {
+        let refuse = |why: &str| BootstrapError::Front(fmt_msg(format_args!("invalid `main`: {why}"), alloc));
+        let sig = self.fn_sigs.get(&item).ok_or_else(|| refuse("missing signature"))?;
+        if !sig.has_body || sig.parent_count != 0 || sig.own_count != 0 || sig.header.c_variadic
+            || !sig.using_params.is_empty() || sig.is_track_caller
+        {
+            return Err(refuse("expected a non-generic definition without variadic or implicit parameters"));
+        }
+        let main = enqueue_instance(self, Instance { item, args: List::EMPTY }, ground, seen, symbols, queue, alloc)?;
+        // The signature's PTy indexes the world's declaration table. Resolve
+        // projections and opaque returns exactly as the body builder does.
+        let scratch = seen.scratch.alloc();
+        let output = blaze_build::ground(
+            self.tys.view(), sig.output, &[], ground, scratch, &WorldLayoutFacts::new(self, scratch),
+        ).map_err(|error| BootstrapError::Build(fmt_msg(
+            format_args!("grounding `main` return type: {error:?}"), alloc,
+        )))?;
+        let node = ground.view().node(output).map_err(|_| refuse("missing ground return type"))?;
+        match sig.header.abi {
+            blaze_typeck::Abi::C | blaze_typeck::Abi::CUnwind
+            | blaze_typeck::Abi::System | blaze_typeck::Abi::SystemUnwind => {
+                if !matches!(node, PNode::Int(blaze_typeck::IntTy::I32) | PNode::Never) {
+                    return Err(refuse("C entry must return i32 or !"));
+                }
+                return Ok(Entry::CMain { main });
+            }
+            blaze_typeck::Abi::Rust => {}
+            _ => return Err(refuse("unsupported entry ABI")),
+        }
+        if !sig.inputs.is_empty() || sig.header.safety != blaze_typeck::Safety::Safe {
+            return Err(refuse("expected a safe Rust function with no arguments"));
+        }
+        if !self.std_linked {
+            return match node {
+                PNode::Tuple(fields) if fields.len == 0 => Ok(Entry::RustMain { main }),
+                PNode::Never => Ok(Entry::RustMain { main }),
+                _ => Err(refuse("Rust entry without std must return () or !")),
+            };
+        }
+        let start = self.langs_by_name.get("start").copied()
+            .ok_or_else(|| refuse("linked std has no `start` lang item"))?;
+        let termination = self.langs_by_name.get("termination").copied()
+            .ok_or_else(|| refuse("linked std has no `termination` lang item"))?;
+        if !holds(self, termination, &[output], ground, scratch).map_err(|error| {
+            BootstrapError::Typeck(fmt_msg(format_args!("checking `main` return type for Termination: {error:?}"), alloc))
+        })? {
+            return Err(refuse("return type does not implement std::process::Termination"));
+        }
+        let args = ground.intern_list(&[output]).map_err(|error| BootstrapError::Build(fmt_msg(
+            format_args!("interning lang_start arguments: {error:?}"), alloc,
+        )))?;
+        let lang_start = enqueue_instance(self, Instance { item: start, args }, ground, seen, symbols, queue, alloc)?;
+        Ok(Entry::LangStart { lang_start, main })
     }
 
     /// Foreign declarations bind in the surrounding block, including its

@@ -210,6 +210,21 @@ jobs:
           output=$(target/windows-arm64.exe 'é x' '' '😀') || status=$?
           [[ "$status" == 8 ]] || { echo "::error::expected an 8-byte pointer, got $status" >&2; exit 1; }
           [[ "$output" == "hello from Windows ARM64" ]] || { echo "::error::unexpected output '$output'" >&2; exit 1; }
+      - name: Verify typed Rust main and reject invalid return types
+        shell: bash
+        run: |
+          set -euo pipefail
+          compiler=target/bootstrap/stage1/blaze-bootstrap.exe
+          manifest=crates/blaze-bootstrap/tests/exit-code/Cargo.toml
+          "$compiler" build --sysroot target/sysroot --manifest-path "$manifest" --bin exit-code --out-dir target
+          status=0
+          target/exit-code.exe || status=$?
+          [[ "$status" == 42 ]] || { echo "::error::Rust ExitCode returned $status, expected 42" >&2; exit 1; }
+          if "$compiler" build --sysroot target/sysroot --manifest-path "$manifest" --bin invalid-main --out-dir target > target/invalid-main.log 2>&1; then
+            echo "::error::accepted Rust main returning i32" >&2
+            exit 1
+          fi
+          grep -F 'does not implement std::process::Termination' target/invalid-main.log
       - name: Exercise Windows directory flushing, system randomness and Rust threads
         shell: bash
         run: |

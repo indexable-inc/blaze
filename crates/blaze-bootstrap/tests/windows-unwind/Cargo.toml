@@ -12,3 +12,6 @@ path = "program.rs"
 
 [profile.dev]
 panic = "unwind"
+
+[profile.release]
+panic = "unwind"

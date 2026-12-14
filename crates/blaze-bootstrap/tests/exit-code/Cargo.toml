@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "exit-code"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "exit-code"
+path = "program.rs"
+
+[[bin]]
+name = "invalid-main"
+path = "invalid.rs"
