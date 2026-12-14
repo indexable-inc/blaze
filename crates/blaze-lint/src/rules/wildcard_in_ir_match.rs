@@ -11,7 +11,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::WildcardInIrMatch,
     name: "wildcard-in-ir-match",
     lint: "wildcard_in_ir_match",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "wildcard",
@@ -19,7 +19,7 @@ pub(crate) const RULE: Module = Module {
     }],
 };
 
-const CORE_IR: [&str; 7] = ["Expr", "Pat", "Def", "Op", "PNode", "StmtKind", "AirOp"];
+const CORE_IR: [&str; 8] = ["Expr", "Pat", "Def", "Op", "PNode", "StmtKind", "AirOp", "ZirTag"];
 
 pub(crate) fn check_match(v: &View<'_, '_>, i: usize, saw_marker: bool, sink: &mut Sink<'_, '_>) {
     let Some(open) = match_body(v, i + 1) else { return };
@@ -35,32 +35,45 @@ pub(crate) fn check_match(v: &View<'_, '_>, i: usize, saw_marker: bool, sink: &m
 }
 
 fn match_body(v: &View<'_, '_>, mut at: usize) -> Option<usize> {
-    // Each leading nested match has an arm block before the outer match's.
-    let mut nested = 0;
-    while v.is_ident(at, "match") {
-        nested += 1;
-        at += 1;
-    }
-    if matches!(v.ident(at), Some("unsafe" | "const")) && v.punct(at + 1, b'{') {
-        at += 1;
-    }
-    if v.punct(at, b'{') {
-        at = v.closing(at)? + 1;
-    }
-    loop {
+    let directly_nested = at >= 2 && v.is_ident(at - 2, "match");
+    let mut nested = 0usize;
+    at = after_closure_params(v, at, v.len())?;
+    while at < v.len() {
         match v.kind(at)? {
-            K::P(b'{') if nested == 0 => return Some(at),
+            K::Ident if v.is_ident(at, "match") => {
+                nested += 1;
+                at = after_closure_params(v, at + 1, v.len())?;
+                continue;
+            }
             K::P(b'{') => {
-                nested -= 1;
-                at = v.closing(at)?;
+                let close = v.closing(at)?;
+                let prev = at.checked_sub(1)?;
+                // A branch, record or block expression can be followed by any
+                // operator. Only an arm list has a top-level => outside a macro.
+                // An empty match on an uninhabited type has no arrow.
+                let empty_match = close == at + 1
+                    && (nested > 0 || directly_nested || !v.punct(close + 1, b'{'))
+                    && !v.is_ident(close + 1, "else")
+                    && !matches!(v.ident(prev), Some("match" | "else" | "unsafe" | "const" | "async" | "loop"));
+                if !v.punct(prev, b'!')
+                    && (empty_match || arm_arrow(v, at + 1, close).is_some())
+                {
+                    if nested == 0 {
+                        return Some(at);
+                    }
+                    nested -= 1;
+                }
+                at = close;
             }
             K::P(b'(' | b'[') => at = v.closing(at)?,
+            K::P(b'=') if v.pair(at, b'=', b'>') => return None,
             K::P(b'<') if at > 1 && v.colons(at - 2) => at = matching_angle_close(v, at)?,
             K::P(b';' | b',' | b'}' | b')' | b']') | K::Hole => return None,
             _ => {}
         }
         at += 1;
     }
+    None
 }
 
 /// Visit each pattern and track the first unconditional wildcard in the match.
@@ -114,7 +127,7 @@ fn arm_arrow(v: &View<'_, '_>, mut at: usize, close: usize) -> Option<(usize, Op
 
 fn wildcard_token(v: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let (from, to) = pattern_bounds(v, from, to);
-    (from + 1 == to && v.is_ident(from, "_")).then_some(from)
+    (from + 1 == to && v.ident(from).is_some_and(|name| name.starts_with('_'))).then_some(from)
 }
 
 fn pattern_bounds(v: &View<'_, '_>, mut from: usize, mut to: usize) -> (usize, usize) {
@@ -122,11 +135,10 @@ fn pattern_bounds(v: &View<'_, '_>, mut from: usize, mut to: usize) -> (usize, u
         if v.punct(from, b'(') && v.closing(from) == Some(to - 1) {
             from += 1;
             to -= 1;
-        } else if v.punct(from, b'&') {
+        } else if v.punct(from, b'&') || matches!(v.ident(from), Some("ref" | "mut")) {
             from += 1;
-            if v.is_ident(from, "mut") {
-                from += 1;
-            }
+        } else if from + 1 < to && v.path_ident(from).is_some() && v.punct(from + 1, b'@') {
+            from += 2;
         } else {
             break;
         }
@@ -160,28 +172,35 @@ fn alternatives<'v, 'u, 't>(
     })
 }
 
-fn next_arm(v: &View<'_, '_>, body: usize, close: usize) -> Option<usize> {
+/// Commas between closure parameters do not end a scrutinee or arm.
+fn after_closure_params(v: &View<'_, '_>, body: usize, close: usize) -> Option<usize> {
     let mut at = body;
-    let block_expr = v.punct(body, b'{')
-        || matches!(v.ident(body), Some("if" | "match" | "loop" | "while" | "for" | "unsafe" | "const" | "async"));
-    // Commas between closure parameters do not end the arm.
     if v.is_ident(at, "async") {
         at += 1;
     }
     if v.is_ident(at, "move") {
         at += 1;
     }
-    if v.punct(at, b'|') {
-        at += 1;
-        while at < close && !v.punct(at, b'|') {
-            match v.kind(at)? {
-                K::P(b'(' | b'[' | b'{') => at = v.closing(at)?,
-                _ => {}
-            }
-            at += 1;
+    if !v.punct(at, b'|') {
+        return Some(body);
+    }
+    at += 1;
+    while at < close {
+        match v.kind(at)? {
+            K::P(b'|') => return Some(at + 1),
+            K::P(b'(' | b'[' | b'{') => at = v.closing(at)?,
+            K::P(b';' | b'}' | b')' | b']') | K::Hole => return None,
+            _ => {}
         }
         at += 1;
     }
+    None
+}
+
+fn next_arm(v: &View<'_, '_>, body: usize, close: usize) -> Option<usize> {
+    let mut at = after_closure_params(v, body, close)?;
+    let block_expr = v.punct(body, b'{')
+        || matches!(v.ident(body), Some("if" | "match" | "loop" | "while" | "for" | "unsafe" | "const" | "async"));
     while at < close {
         match v.kind(at)? {
             K::P(b',') => return Some(at + 1),
@@ -191,6 +210,7 @@ fn next_arm(v: &View<'_, '_>, body: usize, close: usize) -> Option<usize> {
                 at = v.closing(at)?;
                 let next = at + 1;
                 if block_expr
+                    && !v.punct(next, b'{')
                     && !matches!(v.ident(next), Some("else" | "as"))
                     && arm_arrow(v, next, close).is_some()
                 {
@@ -298,6 +318,59 @@ mod tests {
             [("wildcard", "_")]
         );
         none(R, &["fn f() { match x { Expr::B | Expr::A => () } }"]);
+    }
+
+    #[test]
+    fn skips_blocks_in_the_scrutinee_but_keeps_match_results() {
+        for expr in [
+            "if c { a } else { b }",
+            "if c { a } else if d { b } else { c }",
+            "if { flag() } && enabled { a } else { b }",
+            "{ x }",
+            "Foo { a: 1 }",
+            "Foo {}",
+            "choose! { condition => a }",
+            "move |a, b| { a + b }",
+            "read(|a, b| { a + b })",
+            "match never {}",
+            "match if c { a } else { b } { 0 => a, _ => b }",
+            "if match x { A => true, _ => false } { a } else { b }",
+        ] {
+            let bad = format!("fn f() {{ match {expr} {{ Expr::A => 0, _ => 1 }} }}");
+            assert_eq!(found(R, &bad, FILE), [("wildcard", "_")]);
+        }
+        assert_eq!(
+            found(R, "fn f() { match x { Expr::A => a, _ => b }.get() }", FILE),
+            [("wildcard", "_")]
+        );
+        assert_eq!(
+            found(R, "fn f() { match x { Expr::A => match { n } { 0 => a, _ => b } _rest => c } }", FILE),
+            [("wildcard", "_rest")]
+        );
+    }
+
+    #[test]
+    fn catches_unconditional_wildcard_bindings_only() {
+        for (pat, token) in [
+            ("_other", "_other"), ("&_rest", "_rest"), ("x @ _", "_"),
+            ("ref _", "_"), ("mut _", "_"), ("ref mut _", "_"),
+            ("ref x @ (_)", "_"),
+        ] {
+            let bad = format!("fn f() {{ match x {{ ZirTag::Bind => {{}} {pat} => {{}} }} }}");
+            assert_eq!(found(R, &bad, FILE), [("wildcard", token)]);
+        }
+        assert_eq!(
+            found(R, "fn f() { match x { ref v @ ZirTag::Bind => 0, rest @ (ref _tail) => 1 } }", FILE),
+            [("wildcard", "_tail")]
+        );
+        none(R, &[
+            "fn f() { match x { ZirTag::Bind => 0, x @ _ if c => 1, ZirTag::Call => 2 } }",
+            "fn f() { match x { Expr::A => 0, _other if c => 1, Expr::B => 2 } }",
+            "fn f() { match x { Expr::A => 0, x @ Expr::B(_) => 1 } }",
+            "fn f() { match x { Expr::A => 0, Expr::B(_rest) => 1 } }",
+            "fn f() { match x { Ok(Expr::A) => 0, _rest => 1 } }",
+            "fn f() { match x { Other::A => 0, x @ _ => 1 } }",
+        ]);
     }
 
     #[test]

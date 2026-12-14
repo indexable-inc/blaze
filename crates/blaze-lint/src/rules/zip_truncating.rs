@@ -13,7 +13,7 @@
 
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View};
-use crate::sequences::{W_INTO_ITER, W_ITER, W_ITER_MUT, W_MIN, W_ZIP};
+use crate::sequences::{W_INTO_ITER, W_ITER, W_ITER_MUT, W_MIN};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {

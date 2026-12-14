@@ -12,7 +12,7 @@
 
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close, path_start};
 use crate::rules::{Kind, Module, Sink, View};
-use crate::sequences::{W_NEW, W_NEW_IN, WC_MOD_COMPILE_PAT, WORD_CLASS};
+use crate::sequences::{W_NEW, W_NEW_IN};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {

@@ -7,7 +7,6 @@
 
 use crate::rules::scope_track::{is_locally_allowed, path_start};
 use crate::rules::{Kind, Module, Sink, View};
-use crate::sequences::W_CLONE;
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {

@@ -55,6 +55,7 @@ pub(crate) mod freestanding_bound;
 pub(crate) mod func_scan;
 pub(crate) mod host_target_fact;
 pub(crate) mod impure_combinator_capture;
+pub(crate) mod incomplete_key_hash_destructure;
 pub(crate) mod indexed_slice_loop;
 pub(crate) mod manual_any_all_find;
 pub(crate) mod manual_cap_threading;
@@ -77,6 +78,7 @@ pub(crate) mod raw_thread_math;
 pub(crate) mod scope_track;
 pub(crate) mod sequential_float_accum;
 pub(crate) mod shared_lock;
+pub(crate) mod silent_store_error_drop;
 pub(crate) mod string_dispatch;
 pub(crate) mod swallowed_error_cause;
 pub(crate) mod temp_vec_between_loops;
@@ -143,6 +145,8 @@ pub(crate) const MODULES: &[&Module] = &[
     &duplicate_container::RULE,
     &chained_str_match::RULE,
     &crate::redundant_auto_derive::RULE,
+    &silent_store_error_drop::RULE,
+    &incomplete_key_hash_destructure::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -450,13 +454,6 @@ impl Sink<'_, '_> {
     pub(crate) fn report_arg(&mut self, range: Span, arg: u32) {
         with alloc = self.alloc {
             self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(arg)), plan: Plan::None });
-        }
-    }
-
-    /// The same, with one mechanical fix: `edit` replaced by `text`.
-    pub(crate) fn report_fixed(&mut self, range: Span, kind: u8, edit: Span, text: &'static str) {
-        with alloc = self.alloc {
-            self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::Replace { range: edit, text } });
         }
     }
 }
@@ -821,7 +818,7 @@ fn attr_is_gpu(view: &View<'_, '_>, open: usize, close: usize, attr_names: &[&st
 /// `(params_open, params_close, body_open, body_close)`. Returns `None` for function pointer types
 /// (`fn(u32)`), trait/extern declarations ending in `;`, or malformed tokens.
 pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize, usize, usize, usize)> {
-    if view.ident(fn_idx + 1).is_none() {
+    if view.path_ident(fn_idx + 1).is_none() {
         return None;
     }
     let mut cur = fn_idx + 2;
@@ -897,7 +894,7 @@ pub(crate) fn nested_item_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
     }
     match view.ident(i)? {
         "fn" => {
-            if view.ident(i + 1).is_none() {
+            if view.path_ident(i + 1).is_none() {
                 return None;
             }
         }

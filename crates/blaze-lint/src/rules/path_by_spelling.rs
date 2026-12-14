@@ -29,7 +29,7 @@
 //! reported (it is a decision by spelling all the same: keep the words in the table file).
 //! Test code is not read (a test compares names to what it expects).
 
-use crate::rules::{Kind, Module, SPELLING_TABLE, Sink, View};
+use crate::rules::{Kind, Module, Sink, View};
 use crate::sequences::{W_CONST, W_MATCH, W_MATCHES, W_STATIC, WC_MOD_SPELLING_METHOD};
 use crate::{Rule, Span, Template, TestBits};
 

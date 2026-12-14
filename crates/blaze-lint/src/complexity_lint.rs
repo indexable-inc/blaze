@@ -6,7 +6,7 @@
 //!    `Arena` / `Bump` / `Alloc` without dominating `with_capacity` / `reserve` (the exact
 //!    `insert_prologue_epilogue` 4.2 GiB geometric bump-arena leak).
 //! 2. **`quadratic-loop-op`** (`blaze::quadratic_loop_op`, deny-by-default):
-//!    detects `O(N)` collection operations (`insert_shift`, `remove_shift`, `insert(0, ..)`,
+//!    detects `O(N)` collection operations (`insert_shift`, `try_insert_shift`, `remove_shift`, `insert(0, ..)`,
 //!    `remove(0)`, `.contains(..)`, `.position(..)`, `.iter().find(..)`, `.scan_for(..)`) nested
 //!    inside a non-constant loop over a collection (`O(N²)` blowup).
 //! 3. **`max-complexity-attr`** (`blaze::max_complexity_attr`, deny-by-default):
@@ -27,10 +27,11 @@ use blaze_own::{Alloc, cap::Vec};
 use bstd::int::Int as _;
 
 use crate::engine::{Cand, K, Plan, Tok as EngineTok};
+use crate::loop_tokens::{
+    Token, is_double_colon, is_ident, is_linear_seq_type_name, is_map_or_set_type_name, match_delim,
+    parse_uint_lit, preceding_iter_chain_dot, receiver_is_small_array, small_array, text_slice, tok_str,
+};
 use crate::{Arg, Cost, Rule, RuleSet, Span, Template};
-
-/// Sentinel in delimiter-matching tables for non-delimiter or unmatched tokens.
-const NO_MATCH: u32 = u32::MAX;
 
 /// Workspace-relative crate path prefixes for Blaze's core compiler crates where complexity &
 /// bump-arena leak lints are enforced as hard deny-by-default errors.
@@ -185,6 +186,7 @@ impl ComplexityLintKind {
 /// One compile-time complexity or bump-arena leak finding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ComplexityFinding {
+    /// Check that produced this finding.
     pub kind: ComplexityLintKind,
     /// Byte span of the offending loop, operation, call, or attribute in the source text.
     pub range: Span,
@@ -205,6 +207,7 @@ pub struct ComplexityConfig {
 }
 
 impl ComplexityConfig {
+    /// Treat constant trip counts up to and including 64 as small.
     pub const DEFAULT: ComplexityConfig = ComplexityConfig { small_const_loop_bound: 64 };
 }
 
@@ -468,40 +471,13 @@ const KNOWN_LINEAR_CALLEES: [&str; 6] = [
     "full_gc_sweep",
 ];
 
-#[inline]
-fn text_slice(text: &str, span: Span) -> &str {
-    let start = usize::try_from(span.start).unwrap_or(usize::MAX);
-    let end = usize::try_from(span.end).unwrap_or(usize::MAX);
-    text.get(start..end).unwrap_or("")
-}
-
-#[inline]
-fn tok_str<'t>(text: &'t str, tok: Tok) -> &'t str {
-    text_slice(text, Span::new(tok.start, tok.end))
-}
-
-#[inline]
-fn is_ident(text: &str, tok: Tok, name: &str) -> bool {
-    tok.kind == TokenKind::Ident && tok_str(text, tok) == name
-}
-
-#[inline]
-fn is_double_colon(toks: &[Tok], at: usize) -> bool {
-    match (toks.get(at), toks.get(at + 1)) {
-        (Some(a), Some(b)) => {
-            a.kind == TokenKind::Colon && b.kind == TokenKind::Colon && a.end == b.start
-        }
-        _ => false,
+impl Token for Tok {
+    fn span(self) -> Span {
+        Span::new(self.start, self.end)
     }
-}
 
-#[inline]
-fn match_delim(match_pos: &[u32], idx: usize) -> Option<usize> {
-    let m = *match_pos.get(idx)?;
-    if m == NO_MATCH {
-        None
-    } else {
-        usize::try_from(m).ok()
+    fn kind(self) -> K {
+        crate::engine::token_kind(self.kind)
     }
 }
 
@@ -534,53 +510,6 @@ fn comment_has_complexity_proof(comment: &str) -> bool {
         i += 1;
     }
     false
-}
-
-/// Parses an unsigned integer literal (decimal/hex/octal/binary, with optional `_` and Rust
-/// integer type suffix) into `u64`.
-fn parse_uint_lit(raw: &str) -> Option<u64> {
-    let stripped = raw
-        .strip_suffix("usize")
-        .or_else(|| raw.strip_suffix("isize"))
-        .or_else(|| raw.strip_suffix("u128"))
-        .or_else(|| raw.strip_suffix("i128"))
-        .or_else(|| raw.strip_suffix("u64"))
-        .or_else(|| raw.strip_suffix("i64"))
-        .or_else(|| raw.strip_suffix("u32"))
-        .or_else(|| raw.strip_suffix("i32"))
-        .or_else(|| raw.strip_suffix("u16"))
-        .or_else(|| raw.strip_suffix("i16"))
-        .or_else(|| raw.strip_suffix("u8"))
-        .or_else(|| raw.strip_suffix("i8"))
-        .unwrap_or(raw);
-    let (radix, digits) = if let Some(h) = stripped.strip_prefix("0x").or_else(|| stripped.strip_prefix("0X")) {
-        (16u64, h)
-    } else if let Some(b) = stripped.strip_prefix("0b").or_else(|| stripped.strip_prefix("0B")) {
-        (2u64, b)
-    } else if let Some(o) = stripped.strip_prefix("0o").or_else(|| stripped.strip_prefix("0O")) {
-        (8u64, o)
-    } else {
-        (10u64, stripped)
-    };
-    let mut val = 0u64;
-    let mut saw_digit = false;
-    for b in digits.bytes() {
-        if b == b'_' {
-            continue;
-        }
-        let d = match b {
-            b'0'..=b'9' => u64::from(b - b'0'),
-            b'a'..=b'f' if radix == 16 => u64::from(b - b'a' + 10),
-            b'A'..=b'F' if radix == 16 => u64::from(b - b'A' + 10),
-            _ => return None,
-        };
-        if d >= radix {
-            return None;
-        }
-        val = val.checked_mul(radix)?.checked_add(d)?;
-        saw_digit = true;
-    }
-    saw_digit.then_some(val)
 }
 
 #[inline]
@@ -645,7 +574,7 @@ pub fn analyze_complexity_with(
     let mut init_i = 0usize;
     // Bounded: one entry per token.
     while init_i < n {
-        match_pos.push(NO_MATCH);
+        match_pos.push(crate::engine::NO_MATCH_POS);
         init_i += 1;
     }
     let mut delim_stack = Vec::<(u32, TokenKind)>::with_capacity(64);
@@ -1115,7 +1044,9 @@ fn analyze_function(
             TokenKind::OpenBrace => {
                 let enclosing_depth = brace_depth;
                 brace_depth = brace_depth.saturating_add(1);
-                if let Some((header_span, is_small_const, header_proof)) = pending_loop.take() {
+                if pending_loop.is_some_and(|(header, _, _)| tok.start >= header.end)
+                    && let Some((header_span, is_small_const, header_proof)) = pending_loop.take()
+                {
                     let body_first_proof =
                         toks.get(i + 1).is_some_and(|next| next.proof_before);
                     let line_proof = has_proof_on_line(proof_lines, tok.line);
@@ -1205,7 +1136,10 @@ fn analyze_function(
                 brace_depth = brace_depth.saturating_sub(1);
             }
             TokenKind::Semi => {
-                pending_loop = None;
+                // A semicolon inside the iterator (e.g. [x; N]) is part of the for header.
+                if pending_loop.is_some_and(|(header, _, _)| tok.start >= header.end) {
+                    pending_loop = None;
+                }
                 pending_with_alloc = None;
             }
             TokenKind::Ident => {
@@ -1300,6 +1234,7 @@ fn analyze_function(
                         text,
                         toks,
                         match_pos,
+                        config.small_const_loop_bound,
                         i,
                         body_open,
                         brace_depth,
@@ -1444,56 +1379,6 @@ fn is_growable_collection_type(name: &str) -> bool {
 
 fn is_explicit_bump_collection_type(name: &str) -> bool {
     matches!(name, "FrameVec" | "FrameString" | "FrameSoa")
-}
-
-fn is_linear_seq_type_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Vec"
-            | "AVec"
-            | "StdVec"
-            | "FrameVec"
-            | "UnmanagedVec"
-            | "CompactVec"
-            | "SmallVec"
-            | "FixedVec"
-            | "VecDeque"
-            | "ADeque"
-    )
-}
-
-fn is_map_or_set_type_name(name: &str) -> bool {
-    matches!(
-        name,
-        "HashMap"
-            | "BTreeMap"
-            | "IndexMap"
-            | "ByHash"
-            | "SharedMap"
-            | "FxHashMap"
-            | "AHashMap"
-            | "DashMap"
-            | "SlotMap"
-            | "Slab"
-            | "Map"
-            | "OrderMap"
-            | "FlatMap"
-            | "GenMap"
-            | "HashSet"
-            | "BTreeSet"
-            | "IndexSet"
-            | "ByHashSet"
-            | "FxHashSet"
-            | "AHashSet"
-            | "Set"
-            | "OrderSet"
-            | "FlatSet"
-            | "BitSet"
-            | "DenseSet"
-            | "SmallSet"
-            | "LintSet"
-            | "RuleSet"
-    )
 }
 
 fn is_string_type_name(name: &str) -> bool {
@@ -2365,34 +2250,7 @@ fn is_small_const_iter(
         && toks[arr_start].kind == TokenKind::OpenBracket
         && match_delim(match_pos, arr_start) == Some(end - 1)
     {
-        let mut count = 0u64;
-        let mut has_elem = false;
-        let mut k = arr_start + 1;
-        while k + 1 < end {
-            match toks[k].kind {
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                    has_elem = true;
-                    if let Some(close) = match_delim(match_pos, k) {
-                        k = close + 1;
-                        continue;
-                    }
-                }
-                TokenKind::Comma => {
-                    if has_elem {
-                        count = count.saturating_add(1);
-                        has_elem = false;
-                    }
-                }
-                _ => {
-                    has_elem = true;
-                }
-            }
-            k += 1;
-        }
-        if has_elem {
-            count = count.saturating_add(1);
-        }
-        return count <= config.small_const_loop_bound;
+        return small_array(text, toks, match_pos, arr_start, end - 1, config.small_const_loop_bound);
     }
 
     // Constant range `<lo>..<hi>` or `<lo>..=<hi>` (with optional `.rev()`).
@@ -2439,8 +2297,8 @@ fn is_small_const_iter(
             parse_uint_lit(tok_str(text, toks[start])),
             parse_uint_lit(tok_str(text, toks[start + 4])),
         ) {
-            let trips = if hi >= lo { hi - lo + 1 } else { 0 };
-            return trips <= config.small_const_loop_bound;
+            // Compare the distance directly. A full inclusive u64 range has 2^64 trips.
+            return hi < lo || hi - lo < config.small_const_loop_bound;
         }
     }
 
@@ -2464,6 +2322,7 @@ fn handle_method_call(
     text: &str,
     toks: &[Tok],
     match_pos: &[u32],
+    small_bound: u64,
     method_idx: usize,
     body_open: usize,
     brace_depth: u32,
@@ -2543,11 +2402,10 @@ fn handle_method_call(
         return;
     }
 
-    // 3a. Always-linear shifts (`insert_shift`, `remove_shift`, `insert_slice_shift`,
-    //     `try_insert_slice_shift`) and `scan_for`.
+    // 3a. Always-linear shifts and explicit scans.
     if matches!(
         method,
-        "insert_shift" | "remove_shift" | "insert_slice_shift" | "try_insert_slice_shift" | "scan_for"
+        "insert_shift" | "try_insert_shift" | "remove_shift" | "insert_slice_shift" | "try_insert_slice_shift" | "scan_for"
     ) {
         out.push(ComplexityFinding {
             kind: ComplexityLintKind::QuadraticLoopOp,
@@ -2574,7 +2432,8 @@ fn handle_method_call(
     }
     if method == "insert" {
         let first_comma = find_top_level_comma(toks, match_pos, paren_idx + 1, close_paren);
-        if is_single_zero_arg(text, toks, paren_idx + 1, first_comma)
+        if first_comma + 1 < close_paren
+            && is_single_zero_arg(text, toks, paren_idx + 1, first_comma)
             && !receiver_is_map_or_set(text, toks, dot_idx, body_open, locals)
         {
             out.push(ComplexityFinding {
@@ -2590,7 +2449,7 @@ fn handle_method_call(
 
     // 3c. `.contains(...)` on non-Map/Set, non-Range, non-ArrayLit, non-String receivers.
     if method == "contains" {
-        if receiver_is_array_literal(text, toks, match_pos, dot_idx)
+        if receiver_is_small_array(text, toks, match_pos, dot_idx, small_bound)
             || receiver_is_range_or_str_lit(text, toks, match_pos, dot_idx)
             || arg_is_str_or_char_lit(toks, paren_idx + 1, close_paren)
             || receiver_is_map_or_set(text, toks, dot_idx, body_open, locals)
@@ -2608,34 +2467,22 @@ fn handle_method_call(
         return;
     }
 
-    // 3d. Direct `.position(...)` or `.rposition(...)` (not on inline array literals).
-    if matches!(method, "position" | "rposition") {
-        if !chain_root_is_array_literal(text, toks, match_pos, dot_idx) {
-            out.push(ComplexityFinding {
-                kind: ComplexityLintKind::QuadraticLoopOp,
-                range: Span::new(toks[method_idx].start, toks[close_paren].end),
-                fn_name: item.name_span,
-                observed: non_const_loop_depth,
-                limit: 0,
-            });
-        }
-        return;
-    }
-
-    // 3e. `.iter().find(...)` / `.iter().any(...)` / `.iter_mut().find(...)` /
-    //     `.into_iter().find(...)` / `.iter().rev().find(...)`.
-    if matches!(method, "find" | "any") {
-        if let Some(iter_dot) = preceding_iter_chain_dot(text, toks, match_pos, dot_idx)
-            && !receiver_is_array_literal(text, toks, match_pos, iter_dot)
-        {
-            out.push(ComplexityFinding {
-                kind: ComplexityLintKind::QuadraticLoopOp,
-                range: Span::new(toks[iter_dot + 1].start, toks[close_paren].end),
-                fn_name: item.name_span,
-                observed: non_const_loop_depth,
-                limit: 0,
-            });
-        }
+    // Position takes a predicate even on a direct receiver. Require an explicit iterator
+    // for the other searches to avoid classifying string searches as iterator scans.
+    let direct = matches!(method, "position" | "rposition");
+    if (direct || matches!(method, "find" | "any"))
+        && close_paren > paren_idx + 1
+        && let Some(root) = preceding_iter_chain_dot(text, toks, match_pos, dot_idx, direct)
+        && !receiver_is_small_array(text, toks, match_pos, root, small_bound)
+    {
+        let start = if direct { method_idx } else { root + 1 };
+        out.push(ComplexityFinding {
+            kind: ComplexityLintKind::QuadraticLoopOp,
+            range: Span::new(toks[start].start, toks[close_paren].end),
+            fn_name: item.name_span,
+            observed: non_const_loop_depth,
+            limit: 0,
+        });
     }
 }
 
@@ -2792,96 +2639,6 @@ fn receiver_is_range_or_str_lit(
         }
         _ => false,
     }
-}
-
-fn receiver_is_array_literal(
-    text: &str,
-    toks: &[Tok],
-    match_pos: &[u32],
-    dot_idx: usize,
-) -> bool {
-    let Some(close_b) = dot_idx.checked_sub(1) else { return false };
-    if toks[close_b].kind != TokenKind::CloseBracket {
-        return false;
-    }
-    let Some(open_b) = match_delim(match_pos, close_b) else { return false };
-    let Some(prev_idx) = open_b.checked_sub(1) else { return true };
-    let prev = toks[prev_idx];
-    match prev.kind {
-        TokenKind::RawIdent
-        | TokenKind::Literal { .. }
-        | TokenKind::CloseParen
-        | TokenKind::CloseBracket
-        | TokenKind::CloseBrace => false,
-        TokenKind::Ident => matches!(
-            tok_str(text, prev),
-            "return"
-                | "break"
-                | "in"
-                | "if"
-                | "else"
-                | "while"
-                | "match"
-                | "let"
-                | "mut"
-                | "ref"
-                | "uniq"
-                | "const"
-                | "static"
-        ),
-        _ => true,
-    }
-}
-
-fn chain_root_is_array_literal(
-    text: &str,
-    toks: &[Tok],
-    match_pos: &[u32],
-    dot_idx: usize,
-) -> bool {
-    if receiver_is_array_literal(text, toks, match_pos, dot_idx) {
-        return true;
-    }
-    if let Some(iter_dot) = preceding_iter_chain_dot(text, toks, match_pos, dot_idx) {
-        return receiver_is_array_literal(text, toks, match_pos, iter_dot);
-    }
-    false
-}
-
-/// If `toks[..dot_idx]` ends in `.iter()`, `.iter_mut()`, `.into_iter()`, or `.iter().rev()`,
-/// returns the index of the leading `.` token before `iter`/`iter_mut`/`into_iter`.
-fn preceding_iter_chain_dot(
-    text: &str,
-    toks: &[Tok],
-    match_pos: &[u32],
-    mut dot_idx: usize,
-) -> Option<usize> {
-    // Optionally peel `.rev()` / `.copied()` / `.cloned()` / `.enumerate()`.
-    let mut hops = 0u8;
-    // Bounded: at most 4 chained zero-arg iterator adapters.
-    while hops < 4 {
-        let close_p = dot_idx.checked_sub(1)?;
-        if toks[close_p].kind != TokenKind::CloseParen {
-            return None;
-        }
-        let open_p = match_delim(match_pos, close_p)?;
-        let name_idx = open_p.checked_sub(1)?;
-        let prev_dot = name_idx.checked_sub(1)?;
-        if toks[prev_dot].kind != TokenKind::Dot || toks[name_idx].kind != TokenKind::Ident {
-            return None;
-        }
-        let name = tok_str(text, toks[name_idx]);
-        if matches!(name, "iter" | "iter_mut" | "into_iter") {
-            return Some(prev_dot);
-        }
-        if matches!(name, "rev" | "copied" | "cloned" | "enumerate") {
-            dot_idx = prev_dot;
-            hops += 1;
-            continue;
-        }
-        return None;
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -3272,6 +3029,92 @@ mod tests {
         );
         let findings = run(clean);
         assert!(findings.is_empty(), "expected 0 findings on clean code, got: {findings:?}");
+    }
+
+    #[test]
+    fn quadratic_checks_iterator_roots_arguments_and_shift() {
+        let bad = "fn f() { for x in xs {
+            ys.try_insert_shift(0, x);
+            ys.iter().rev().copied().enumerate().find(pred);
+            ys.iter().cloned().rposition(pred);
+        } }";
+        let findings = run(bad);
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert_eq!(text_slice(bad, findings[1].range), "iter().rev().copied().enumerate().find(pred)");
+        let clean = "fn f() { for x in xs {
+            cursor.position(); cursor.rposition(); ys.iter().position(); ys.iter().rposition();
+            ys.iter(arg).find(pred); ys.iter().rev(arg).find(pred);
+            ys.iter().rev(arg).copied().position(pred); ys.iter(arg).rposition(pred);
+            ys.iter().copied(arg).any(pred); ys.iter().cloned(arg).find(pred);
+            ys.iter().enumerate(arg).find(pred); text.rfind('a');
+            ys.iter().find_map(pred); ys.iter().all(pred); ys.iter().rev().rfind(pred);
+            ids.insert(0); ids.insert(0,);
+        } }";
+        assert!(run(clean).is_empty());
+    }
+
+    #[test]
+    fn inclusive_range_and_array_receivers_respect_custom_bound() {
+        let src = "fn f() {
+            for x in 0..=18446744073709551615u64 { ys.remove(0); }
+            for x in xs { [0; 3].iter().find(pred); [0; 3].contains(x); [0; 2].contains(x); }
+        }";
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let findings = analyze_complexity_with(src, ComplexityConfig { small_const_loop_bound: 2 });
+            assert_eq!(findings.len(), 3);
+            findings.free();
+        }
+    }
+
+    #[test]
+    fn repeated_array_size_must_be_proven_small() {
+        let bad = "fn f() {
+            for x in [0; 65] { ys.remove(0); }
+            for x in &[value(); N] { ys.remove(0); }
+            for x in [0; 1 + 1] { ys.remove(0); }
+            for x in xs { [0; N].iter().find(pred); [0; 65].contains(x); }
+        }";
+        let findings = run(bad);
+        assert_eq!(findings.len(), 5, "{findings:?}");
+        let clean = "fn f() {
+            for x in [0; 64usize] { ys.remove(0); }
+            for x in &[value(); 0x40] { ys.remove(0); }
+            for x in [[0; N], [1; N]] { ys.remove(0); }
+            for x in xs { [0; 64].iter().find(pred); }
+        }";
+        assert!(run(clean).is_empty());
+    }
+
+    #[test]
+    fn linear_advice_triggers_for_each_new_method_in_isolation() {
+        let rules = RuleSet::only(&[Rule::LinearInLoop]);
+        let alloc = blaze_own::testing::heap().alloc();
+        for (text, expected) in [
+            ("fn f() { loop { ys.try_insert_shift(0, x); } }", 1),
+            ("fn f() { loop { ys.iter().rev().rfind(pred); } }", 1),
+            ("fn f() { loop { text.rfind('x'); ys.iter().rev(x).rfind(pred); } }", 0),
+            ("fn f() { loop { ids.insert(0,); } }", 0),
+            ("fn f() { let ids = blaze_own::cap::BTreeMap::new(); loop { ids.insert(0, x); } }", 0),
+            ("fn f() { loop { ys.iter().rev(x).rev().rev().rev().rev().rev().any(pred); } }", 0),
+            ("fn f() { loop { ys.iter().rev().rev().rev().rev().rev().any(pred); } }", 1),
+            ("fn f() { loop { ys.iter().copied().find_map(pred); } }", 1),
+            ("fn f() { loop { ys.into_iter().enumerate().all(pred); } }", 1),
+            ("fn f() { loop { ys.iter().position(); ys.iter().rposition(); } }", 0),
+            ("fn f() { loop { ys.iter().rev(x).find(pred); ys.iter(x).any(pred); } }", 0),
+            ("fn f() { loop { [0; 64].iter().all(pred); [0; N].iter().all(pred); } }", 1),
+            ("fn f(lookup: &Map<K, V>) { loop { lookup.insert(0, v); } }", 0),
+            ("fn f(xs: &SmallVec<T>) { loop { xs.contains(x); } }", 1),
+            ("fn f(xs: &[u8]) { fn g(xs: &Map<K, V>) {} loop { xs.contains(x); } }", 1),
+            ("fn f(xs: &[u8]) {} fn g(xs: &Map<K,V>, a: &[u8], b: &[u8], c: &[u8], d: &[u8]) {
+                loop { xs.insert(0, x); }
+            }", 0),
+        ] {
+            let mut out = Findings::new_in(alloc);
+            let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
+            lint(&rules, &unit, alloc, &mut out).expect("lint ok");
+            assert_eq!(out.list.len(), expected, "{text}");
+        }
     }
 
     // ---- 3. max-complexity-attr ----

@@ -13,8 +13,9 @@
 use blaze_own::Alloc;
 use blaze_own::cap::{BTreeMap, Vec};
 
-use crate::engine::{Cand, K, NO_MATCH_POS, Pass, Plan, Tok};
-use crate::sequences::{W_AVEC, W_LET, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC};
+use crate::engine::{Cand, K, Pass, Plan, Tok};
+use crate::loop_tokens::{is_double_colon, is_ident, is_punct, match_delim, text_slice, tok_str};
+use crate::sequences::{W_AVEC, W_IF, W_LET, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC, W_WHILE};
 use crate::{Arg, Rule, Run, Span, Template};
 
 /// Maximum entries in one single-level braced `use` group analyzed without heap allocation.
@@ -42,37 +43,6 @@ impl UseEntry {
         is_anon: false,
         used: false,
     };
-}
-
-/// Safe text slice helper (no panics / unchecked indexing).
-#[inline]
-fn text_slice(text: &str, span: Span) -> &str {
-    let start = usize::try_from(span.start).unwrap_or(usize::MAX);
-    let end = usize::try_from(span.end).unwrap_or(usize::MAX);
-    text.get(start..end).unwrap_or("")
-}
-
-#[inline]
-fn tok_str<'u>(text: &'u str, tok: Tok) -> &'u str {
-    text_slice(text, Span::new(tok.start, tok.end))
-}
-
-#[inline]
-fn is_ident(text: &str, tok: Tok, want: &str) -> bool {
-    tok.k == K::Ident && tok_str(text, tok) == want
-}
-
-#[inline]
-fn is_punct(tok: Tok, ch: u8) -> bool {
-    tok.k == K::P(ch)
-}
-
-#[inline]
-fn is_double_colon(toks: &[Tok], at: usize) -> bool {
-    match (toks.get(at), toks.get(at + 1)) {
-        (Some(a), Some(b)) => is_punct(*a, b':') && is_punct(*b, b':') && a.end == b.start,
-        _ => false,
-    }
 }
 
 pub(crate) struct IoRefs {
@@ -191,13 +161,6 @@ fn attr_end(toks: &[Tok], matches: &[u32], i: usize, tok: Tok) -> Option<usize> 
         return None;
     }
     match_delim(matches, open).map(|close| close + 1)
-}
-
-/// O(1) matching closing delimiter lookup via precomputed `match_pos`.
-#[inline]
-fn match_delim(match_pos: &[u32], idx: usize) -> Option<usize> {
-    let m = *match_pos.get(idx)?;
-    (m != NO_MATCH_POS).then_some(m as usize)
 }
 
 /// Checks if the token at `start` is immediately preceded by any attribute `#[...]` containing
@@ -331,6 +294,12 @@ fn is_assign_after(toks: &[Tok], ident_idx: usize) -> bool {
     false
 }
 
+/// A conditional binding only lives in the branch. Its body can mutate the binding,
+/// and a binding of the same name outside the branch remains visible afterwards.
+fn conditional_let(toks: &[Tok], i: usize) -> bool {
+    i > 0 && (matches!(toks[i - 1].word(), W_IF | W_WHILE) || is_punct(toks[i - 1], b'&'))
+}
+
 /// Scans `toks[scan_start..scan_end]` to see if local variable `var_name` may be mutated.
 /// Conservative: returns `true` on any `&mut`, `*`, assignment/compound-assignment, method/field
 /// access (`var.`), indexing (`var[`), or macro invocation argument containing `var`.
@@ -368,10 +337,12 @@ fn var_may_be_mutated(
             K::P(b')') => paren_depth = paren_depth.saturating_sub(1),
             K::P(b'[') => bracket_depth = bracket_depth.saturating_add(1),
             K::P(b']') => bracket_depth = bracket_depth.saturating_sub(1),
-            K::Ident => {
+            K::Ident | K::Raw => {
                 // Detect shadowing `let [mut] <var_name>` at depth 0: finish scanning its initializer
                 // (which can still mutate the outer `var_name`), then stop!
-                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && tok.word() == W_LET {
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && tok.word() == W_LET
+                    && !conditional_let(toks, i)
+                {
                     let mut pat = i + 1;
                     if toks.get(pat).is_some_and(|t| t.word() == W_MUT) {
                         pat += 1;
@@ -436,7 +407,9 @@ fn var_may_be_mutated(
                 }
 
                 // Fast length check before slicing `text`!
-                if tok.end - tok.start == var_len && tok_str(text, tok) == var_name {
+                if (tok.end - tok.start == var_len && tok_str(text, tok) == var_name)
+                    || (tok.k == K::Raw && tok_str(text, tok).get(2..) == Some(var_name))
+                {
                     // Skip field/method names (`.x`), path segments (`a::x`), and struct field labels (`x:`).
                     let after_dot = i > scan_start && tok.after_dot();
                     let after_colons = i >= scan_start + 2 && tok.after_colons();
@@ -536,9 +509,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     // Check `&Io`, `&bstd::Io`, `&bstd::io::Io`.
                     let bare = self.toks.get(j).is_some_and(|t| is_ident(self.text, *t, "Io"))
                         && !is_double_colon(self.toks, j + 1);
-                    let hit_end = if bare
-                        && !is_double_colon(self.toks, j + 1)
-                    {
+                    let hit_end = if bare {
                         self.toks.get(j).map(|t| t.end)
                     } else if self.toks.get(j).is_some_and(|t| is_ident(self.text, *t, "bstd"))
                         && is_double_colon(self.toks, j + 1)
@@ -708,7 +679,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 is_anon: false,
                 used: false,
             },
-            3 if matches!(first.k, K::Ident | K::Raw) && matches!(last.k, K::Ident | K::Raw)
+            // Keep aliased `self` grouped. Collapsing it to `a::self as alias` is invalid.
+            3 if matches!(first.k, K::Ident | K::Raw) && !is_ident(self.text, first, "self")
+                && matches!(last.k, K::Ident | K::Raw)
                 && is_ident(self.text, self.toks[start + 1], "as") => UseEntry {
                 text: Span::new(first.start, last.end),
                 name: Span::new(last.start, last.end),
@@ -743,7 +716,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     fn finish_use_tree(&mut self, tree: UseTree, refs: &Imports<'u>) using alloc: Alloc<'_> {
-        if tree.glob_or_complex {
+        if tree.glob_or_complex || tree.semi >= tree.scope_end || tree.semi <= tree.start + 1 {
             return;
         }
         let u_idx = tree.start;
@@ -910,6 +883,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Fused single-pass check for [`Rule::UnusedMut`] Case 1 (`let mut <ident> ...;`) at `i`,
     /// called directly from `Pass::on_word` when `!self.frames.is_empty()`.
     pub(crate) fn check_unused_mut_let_at(&mut self, i: usize) using alloc: Alloc<'_> {
+        if conditional_let(self.toks, i) {
+            return;
+        }
         let len = self.toks.len();
         if let (Some(mut_tok), Some(var_tok), Some(after_var)) =
             (self.toks.get(i + 1).copied(), self.toks.get(i + 2).copied(), self.toks.get(i + 3).copied())
@@ -1092,13 +1068,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if self.toks.get(i + 1).is_some_and(|n| is_punct(*n, b'(')) && i > 0 {
             let hit_start = if self.toks.get(i - 1).is_some_and(|p| is_punct(*p, b'.')) {
                 self.toks.get(i - 1).map(|p| p.start)
-            } else if i >= 2 && is_double_colon(self.toks, i - 2) {
-                let is_root = i >= 3 && self.toks.get(i - 3).is_some_and(|p| p.word() == W_ROOT);
-                if is_root {
-                    None
-                } else {
-                    self.toks.get(i - 3).map_or(Some(tok.start), |p| Some(p.start))
-                }
+            } else if i >= 3 && is_double_colon(self.toks, i - 2) {
+                let owner = self.toks[i - 3];
+                (owner.word() != W_ROOT && matches!(owner.k, K::Ident | K::Raw | K::P(b'>')))
+                    .then_some(owner.start)
             } else {
                 None
             };
