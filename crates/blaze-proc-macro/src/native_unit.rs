@@ -1175,10 +1175,7 @@ fn native_outputs_in<'a>(
             return Err(NativeUnitError::Shelf { shelf: native.shelf.to_owned() });
         }
         toolchain::clang_pin(CLANG_JSON, setting.host)
-            .map_err(|e| {
-                let text = blaze_text::text_in(alloc, |out| blaze_text::PutDisplay::put_display(out, &e));
-                pin(text.as_str().to_owned())
-            })?
+            .map_err(|e| pin(e.to_string()))?
             .sha256
     } else {
         hex32(native.shelf.rsplit('/').next().unwrap_or(""))
