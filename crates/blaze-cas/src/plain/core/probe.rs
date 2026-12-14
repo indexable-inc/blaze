@@ -495,8 +495,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     self.checked.insert(id);
                     self.report.checked += 1;
                 }
-                self.by_id.insert(id, self.maps.len());
-                self.maps.push(proved);
+                self.register_map(proved);
             }
             Err((seg, file, what)) => {
                 let why = format!("it was written in an earlier boot and did not survive its end whole ({what}): a power cut before the kernel wrote it back; its records are dropped");

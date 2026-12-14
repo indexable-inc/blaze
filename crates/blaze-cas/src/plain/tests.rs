@@ -148,6 +148,8 @@ struct Actor<'f> {
 #[derive(Default)]
 struct Meter {
     on: bool,
+    /// Ranges requested while measuring one concurrent rebase.
+    manifest_reads: Option<Vec<(u64, usize)>>,
     /// Each write in flight: its bytes, and whether they are the index's.
     flying: BTreeMap<u64, (u64, bool)>,
     alive: u64,
@@ -164,6 +166,12 @@ struct Meter {
 
 impl Meter {
     fn asked(&mut self, effect: &Effect) {
+        if let Some(reads) = &mut self.manifest_reads
+            && let Effect::Read { file, at, len, .. } = effect
+            && file.as_str().starts_with("plain/manifests-")
+        {
+            reads.push((*at, *len));
+        }
         let Effect::WriteAt { file, bytes, tag, .. } = effect else { return };
         let segment = file.as_str().rsplit('/').next().is_some_and(|leaf| leaf.starts_with("seg-"));
         if !self.on || !segment {
@@ -735,15 +743,44 @@ fn survived_on_disk(sim: &Sim) -> u64 {
             continue;
         }
         let held = sim.contents(&log);
-        let (from, len) = (slot.manifest_at as usize, slot.manifest_len as usize);
-        let Some(manifest) = held.get(from..from + len) else { continue };
-        let whole = blaze_ids::crc32c::crc32c(manifest) == slot.manifest_crc
-            && format::Manifest::decode(manifest, SEGMENT_MOST).is_ok_and(|it| it.generation == slot.generation);
-        if whole {
+        if disk_manifest(&held, slot).is_some() {
             survived = survived.max(slot.generation);
         }
     }
     survived
+}
+
+/// The cut oracle walks the simulated disk independently of the opener's read schedule.
+/// An intact tip alone proves nothing if a write to an earlier part of its log was lost.
+fn disk_manifest(log: &[u8], mut slot: Slot) -> Option<format::Manifest> {
+    let mut pending = Vec::new_in(Global);
+    let mut checkpoint = None;
+    loop {
+        let at = usize::try_from(slot.manifest_at).ok()?;
+        let bytes = log.get(at..at.checked_add(slot.manifest_len as usize)?)?;
+        if blaze_ids::crc32c::crc32c(bytes) != slot.manifest_crc {
+            return None;
+        }
+        if !bytes.starts_with(b"BLPD") {
+            let mut manifest = format::Manifest::decode(bytes, SEGMENT_MOST).ok()?;
+            if manifest.generation != slot.generation || checkpoint.is_some_and(|base| base != slot) {
+                return None;
+            }
+            while let Some(delta) = pending.pop() {
+                manifest.apply_delta(delta).ok()?;
+            }
+            return Some(manifest);
+        }
+        let delta = format::ManifestDelta::decode(bytes, slot, SEGMENT_MOST).ok()?;
+        if pending.len() >= usize::from(format::DELTA_CHAIN_MAX)
+            || checkpoint.replace(delta.chain.checkpoint).is_some_and(|base| base != delta.chain.checkpoint)
+            || delta.prev.manifest_at >= slot.manifest_at
+        {
+            return None;
+        }
+        slot = delta.prev;
+        pending.push(delta);
+    }
 }
 
 /// The manifest `slot` names, read from its log as the disk holds it now.
@@ -760,6 +797,9 @@ fn named_manifest(sim: &Sim, slot: &Slot) -> String {
 }
 
 fn manifest_says(bytes: &[u8]) -> String {
+    if bytes.starts_with(b"BLPD") {
+        return format!("manifest delta ({} bytes)", bytes.len());
+    }
     match format::Manifest::decode(bytes, SEGMENT_MOST) {
         Ok(manifest) => {
             let mut out = format!("generation {} segments [", manifest.generation);
@@ -1436,6 +1476,320 @@ fn two_writers_commit_at_once() {
     }
 }
 
+fn newest_slot(sim: &Sim) -> Slot {
+    let head = sim.contents(&FileName::new("plain/head").unwrap());
+    let format::HeadRead::Committed(slot, _, _) = format::read_head(&head) else { panic!("no committed slot") };
+    slot
+}
+
+fn manifest_log(slot: Slot) -> FileName {
+    FileName::new(&format!("plain/manifests-{:016x}", slot.log)).unwrap()
+}
+
+fn manifest_record(sim: &Sim, slot: Slot) -> Vec<u8> {
+    let log = sim.contents(&manifest_log(slot));
+    let at = slot.manifest_at as usize;
+    let bytes = &log[at..at + slot.manifest_len as usize];
+    assert_eq!(blaze_ids::crc32c::crc32c(bytes), slot.manifest_crc);
+    bytes.to_vec()
+}
+
+/// Install a full checkpoint at the end of a durable log, updating its matching slot.
+fn replace_checkpoint(sim: &mut Sim, manifest: &format::Manifest) -> Slot {
+    let mut slot = newest_slot(sim);
+    assert_eq!(slot.generation, manifest.generation);
+    let bytes = manifest.encode(SEGMENT_MOST).unwrap();
+    slot.manifest_len = u32::try_from(bytes.len()).unwrap();
+    slot.manifest_crc = blaze_ids::crc32c::crc32c(&bytes);
+    sim.rot(&manifest_log(slot), slot.manifest_at, &bytes);
+    let at = format::SLOT_AT[(slot.generation % 2) as usize];
+    sim.rot(&FileName::new("plain/head").unwrap(), at, &slot.encode());
+    slot
+}
+
+#[test]
+fn delta_chain_rolls_over_in_the_same_log_and_reopens_all_tables() {
+    let root = test_root();
+    let mut sim = Sim::new(51, Faults::default());
+    one_local_commit(&mut sim, 1..3, &root);
+    // Seed an existing checkpoint, including rows that ordinarily require a GC history.
+    let mut seed = format::Manifest::decode(&manifest_record(&sim, newest_slot(&sim)), SEGMENT_MOST).unwrap();
+    seed.root_ghosts.push(key(9).0);
+    seed.leases.push(format::Lease { holder: 17, since: 1, opened_ns: sim.wall_ns(), expires_ns: format::NEVER, boot: 1, pid: 0 });
+    seed.retired.push(format::Retired { id: 32, log: true, since_ns: sim.wall_ns(), lost: None });
+    let mut slot = replace_checkpoint(&mut sim, &seed);
+    let mut writer = reader(&mut sim, 1, 1, &root);
+    assert_eq!(writer.store.manifest_for_test(), &seed);
+    writer.store.use_large_log_for_test();
+    let mut checkpoint = slot;
+    for step in 1..=format::DELTA_CHAIN_MAX + 2 {
+        writer.store.root("answer", &[key(1 + u32::from(step % 2))]).unwrap();
+        writer.store.commit(&[], sim.wall_ns(), &mut writer.effects).unwrap();
+        settle(&mut sim, std::slice::from_mut(&mut writer));
+        let generation = writer.store.take_committed().unwrap().unwrap().generation;
+        let current = newest_slot(&sim);
+        assert_eq!(current.generation, generation);
+        assert_eq!(generation, slot.generation + 1);
+        assert_eq!((current.log, current.manifest_at), (slot.log, slot.log_end()));
+        let record = manifest_record(&sim, current);
+        if step == format::DELTA_CHAIN_MAX + 1 {
+            assert_eq!(&format::Manifest::decode(&record, SEGMENT_MOST).unwrap(), writer.store.manifest_for_test());
+            checkpoint = current;
+        } else {
+            let delta = format::ManifestDelta::decode(&record, current, SEGMENT_MOST).unwrap();
+            assert_eq!(delta.prev, slot);
+            assert_eq!(delta.chain.checkpoint, checkpoint);
+            assert_eq!(u64::from(delta.chain.chain_len), generation - checkpoint.generation);
+        }
+        if step >= format::DELTA_CHAIN_MAX {
+            let mut cold = Actor::new(cfg(2, 1, false, &root), &root, Plant::None);
+            cold.meter.manifest_reads = Some(Vec::new_in(Global));
+            settle(&mut sim, std::slice::from_mut(&mut cold));
+            assert_eq!(cold.store.broken(), None);
+            assert_eq!(cold.store.report().whole, Some(generation));
+            assert_eq!(cold.store.manifest_for_test(), writer.store.manifest_for_test());
+            let mut reads = vec![(current.manifest_at, current.manifest_len as usize)];
+            if checkpoint != current {
+                reads.push((checkpoint.manifest_at, (current.manifest_at - checkpoint.manifest_at) as usize + record.len()));
+            }
+            assert_eq!(cold.meter.manifest_reads.unwrap(), reads);
+        }
+        slot = current;
+    }
+    let final_state = writer.store.manifest_for_test();
+    assert!(!final_state.segments.is_empty() && !final_state.roots.is_empty());
+    assert_eq!(final_state.root_ghosts, seed.root_ghosts);
+    assert_eq!(final_state.retired, seed.retired);
+    assert_eq!(final_state.leases, seed.leases);
+}
+
+#[test]
+fn torn_delta_and_corrupt_ancestors_use_the_other_slot() {
+    #[derive(Debug, Copy, Clone)]
+    enum Damage { ShortTip, Tip, Predecessor, Checkpoint, SharedCheckpoint, BadLink, WrongGeneration }
+    for damage in [
+        Damage::ShortTip, Damage::Tip, Damage::Predecessor, Damage::Checkpoint,
+        Damage::SharedCheckpoint, Damage::BadLink, Damage::WrongGeneration,
+    ] {
+        let root = test_root();
+        let mut sim = Sim::new(53, Faults::default());
+        let mut writer = [Actor::new(cfg(0, 1, true, &root), &root, Plant::None)];
+        settle(&mut sim, &mut writer);
+        let mut ledger = Ledger::default();
+        commit_local(&mut sim, &mut writer, 1..2, &mut ledger);
+        let first = newest_slot(&sim);
+        commit_local(&mut sim, &mut writer, 2..3, &mut ledger);
+        // Replace generation two with a full checkpoint. Keep generation one's
+        // slot to model an independently surviving head sector after the next two flips.
+        let base = replace_checkpoint(&mut sim, writer[0].store.manifest_for_test());
+        drop(writer);
+        let head = FileName::new("plain/head").unwrap();
+        let log = manifest_log(base);
+        let mut writer = [Actor::new(cfg(1, 1, true, &root), &root, Plant::None)];
+        settle(&mut sim, &mut writer);
+        commit_local(&mut sim, &mut writer, 3..4, &mut ledger);
+        let prev = newest_slot(&sim);
+        commit_local(&mut sim, &mut writer, 4..5, &mut ledger);
+        let tip = newest_slot(&sim);
+        assert_eq!((prev.log, tip.log), (base.log, base.log));
+        assert!(manifest_record(&sim, prev).starts_with(b"BLPD"));
+        assert!(manifest_record(&sim, tip).starts_with(b"BLPD"));
+        drop(writer);
+        sim.crash();
+        let expected = match damage {
+            Damage::ShortTip => {
+                let len = tip.manifest_at + u64::from(tip.manifest_len) - 1;
+                assert!(matches!(ask(&mut sim, Effect::Truncate { file: log.clone(), len, tag: EffectTag(OWN) }), Done::Truncated));
+                Some(3)
+            }
+            Damage::Tip => {
+                sim.rot(&log, tip.manifest_at, b"!");
+                Some(3)
+            }
+            Damage::BadLink | Damage::WrongGeneration => {
+                // Keep the outer CRC valid so the decoder must reject the link itself.
+                let mut record = manifest_record(&sim, tip);
+                let offset = if matches!(damage, Damage::BadLink) { 36 } else { 12 };
+                record[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+                let bad = Slot { manifest_crc: blaze_ids::crc32c::crc32c(&record), ..tip };
+                sim.rot(&log, tip.manifest_at, &record);
+                sim.rot(&head, format::SLOT_AT[(tip.generation % 2) as usize], &bad.encode());
+                Some(3)
+            }
+            Damage::SharedCheckpoint => {
+                // Normal adjacent delta heads share a checkpoint. Neither can survive.
+                sim.rot(&log, base.manifest_at, b"!");
+                None
+            }
+            Damage::Predecessor | Damage::Checkpoint => {
+                sim.rot(&head, format::SLOT_AT[1], &first.encode());
+                let damaged = if matches!(damage, Damage::Checkpoint) { base } else { prev };
+                sim.rot(&log, damaged.manifest_at, b"!");
+                Some(1)
+            }
+        };
+        let cold = reader_with(&mut sim, 2, 2, Plant::None, &root);
+        assert_eq!(cold.store.report().whole, expected, "{damage:?}");
+        assert!(cold.store.report().lost.iter().any(|lost| lost.file == log), "{damage:?}");
+        for n in 1..=4 {
+            assert_eq!(cold.store.get(&key(n)).is_some(), u64::from(n) <= expected.unwrap_or(0), "{damage:?}, record {n}");
+        }
+    }
+}
+
+#[test]
+fn power_cut_at_every_delta_completion_selects_one_complete_generation() {
+    for cut in 0..1000 {
+        let root = test_root();
+        let mut sim = Sim::new(52, Faults::default());
+        let mut writer = [Actor::new(cfg(0, 1, true, &root), &root, Plant::None)];
+        settle(&mut sim, &mut writer);
+        commit_local(&mut sim, &mut writer, 1..2, &mut Ledger::default());
+        let actor = &mut writer[0];
+        actor.store.put(key(2), Namespace::LOCAL, TAG, &value(2)).unwrap();
+        actor.store.root("new", &[key(2)]).unwrap();
+        actor.store.commit(&[], sim.wall_ns(), &mut actor.effects).unwrap();
+        let settled = run(&mut sim, &mut writer, &mut Some(cut));
+        if settled {
+            assert_eq!(writer[0].store.take_committed().unwrap().unwrap().generation, 2);
+            assert!(manifest_record(&sim, newest_slot(&sim)).starts_with(b"BLPD"));
+        }
+        drop(writer);
+        sim.crash();
+        let survived = survived_on_disk(&sim);
+        assert!(matches!(survived, 1 | 2), "cut {cut}");
+        let cold = reader(&mut sim, 1, 2, &root);
+        assert_eq!(cold.store.report().whole, Some(survived), "cut {cut}");
+        assert_eq!(cold.store.get(&key(1)).unwrap().bytes, value(1));
+        assert_eq!(cold.store.root_named("new").is_some(), survived == 2);
+        assert_eq!(cold.store.get(&key(2)).map(|row| row.bytes.to_vec()), (survived == 2).then(|| value(2)));
+        if settled {
+            assert_eq!(survived, 2);
+            return;
+        }
+    }
+    panic!("a single durable delta did not settle");
+}
+
+#[test]
+fn concurrent_root_commits_rebase_by_reading_only_the_winning_delta() {
+    let root = test_root();
+    let mut sim = Sim::new(54, Faults::default());
+    one_local_commit(&mut sim, 1..3, &root);
+    let mut writers = [reader(&mut sim, 1, 1, &root), reader(&mut sim, 2, 1, &root)];
+    let mut edits = Vec::new_in(Global);
+    for (writer, (name, n)) in writers.iter_mut().zip([("left", 1), ("right", 2)]) {
+        assert_eq!(writer.store.generation(), 1);
+        writer.meter.manifest_reads = Some(Vec::new_in(Global));
+        edits.push((name, writer.store.root(name, &[key(n)]).unwrap()));
+        writer.store.commit(&[], sim.wall_ns(), &mut writer.effects).unwrap();
+    }
+    settle(&mut sim, &mut writers);
+    let mut landed = writers.each_mut().map(|writer| writer.store.take_committed().unwrap().unwrap().generation);
+    landed.sort_unstable();
+    assert_eq!(landed, [2, 3]);
+    let slot = newest_slot(&sim);
+    let delta = format::ManifestDelta::decode(&manifest_record(&sim, slot), slot, SEGMENT_MOST).unwrap();
+    let winner = delta.prev;
+    assert!(manifest_record(&sim, winner).starts_with(b"BLPD"));
+    let reads: Vec<_> = writers.into_iter().flat_map(|writer| writer.meter.manifest_reads.unwrap()).collect();
+    assert_eq!(reads, [(winner.manifest_at, winner.manifest_len as usize)]);
+    let cold = reader(&mut sim, 3, 1, &root);
+    for (name, expected) in edits {
+        assert_eq!(cold.store.root_named(name), Some(expected));
+    }
+}
+
+#[test]
+fn refused_rebase_keeps_the_readable_snapshot_and_retries_the_pending_root() {
+    let root = test_root();
+    let mut sim = Sim::new(56, Faults::default());
+    one_local_commit(&mut sim, 1..2, &root);
+    let mut writer = reader_with(&mut sim, 1, 1, Plant::CommitTooSlowBlind, &root);
+    let mut winner = [reader(&mut sim, 2, 1, &root)];
+    let before = writer.store.manifest_for_test().clone();
+    let pending = writer.store.root("pending", &[key(1)]).unwrap();
+    writer.store.commit(&[], sim.wall_ns(), &mut writer.effects).unwrap();
+    run_until_it_asks_the_lock(&mut sim, &mut writer);
+
+    // A single append would allow a direct delta rebase. Force a refusal under
+    // the lock, after reading the winner but before publishing our own edit.
+    commit_local(&mut sim, &mut winner, 2..3, &mut Ledger::default());
+    let landed = newest_slot(&sim);
+    assert!(manifest_record(&sim, landed).starts_with(b"BLPD"));
+    sim.advance(Duration::from_nanos(super::GRACE_NS + 1));
+    settle(&mut sim, std::slice::from_mut(&mut writer));
+    assert!(matches!(writer.store.take_committed(), Some(Err(StoreError::CommitTooSlow { .. }))));
+    assert_eq!(newest_slot(&sim), landed);
+    assert_eq!(writer.store.manifest_for_test(), &before);
+    assert_eq!(writer.store.get(&key(1)).unwrap().bytes, value(1));
+    assert!(writer.store.get(&key(2)).is_none());
+
+    writer.store.commit(&[], sim.wall_ns(), &mut writer.effects).unwrap();
+    settle(&mut sim, std::slice::from_mut(&mut writer));
+    assert_eq!(writer.store.take_committed().unwrap().unwrap().generation, landed.generation + 1);
+    assert_eq!(writer.store.get(&key(2)).unwrap().bytes, value(2));
+    assert_eq!(writer.store.root_named("pending"), Some(pending));
+    let cold = reader(&mut sim, 3, 1, &root);
+    assert_eq!(writer.store.manifest_for_test(), cold.store.manifest_for_test());
+}
+
+#[test]
+fn delta_commits_keep_retired_snapshot_files_until_a_fresh_scan() {
+    let root = test_root();
+    let mut sim = Sim::new(55, Faults::default());
+    let mut writer = [Actor::new(cfg(0, 1, false, &root), &root, Plant::None)];
+    settle(&mut sim, &mut writer);
+    let mut ledger = Ledger::default();
+    for n in 1..=40 {
+        commit_local(&mut sim, &mut writer, n..n + 1, &mut ledger);
+    }
+    let old = newest_slot(&sim);
+    let snapshot = reader(&mut sim, 1, 1, &root);
+    let opened = sim.wall_ns();
+    assert!(writer[0].store.compact(&mut writer[0].effects));
+    settle(&mut sim, &mut writer);
+    assert!(!writer[0].store.take_sliced().unwrap().aborted);
+    let mut files = Vec::new_in(Global);
+    for row in &writer[0].store.manifest_for_test().retired {
+        if !row.log {
+            files.push(FileName::new(&format!("plain/seg-{:016x}", row.id)).unwrap());
+        }
+    }
+    assert!(!files.is_empty());
+    files.push(manifest_log(old));
+    // Cross the small test log's byte limit while the earlier reader is still live.
+    for n in 100..200 {
+        if newest_slot(&sim).log != old.log {
+            break;
+        }
+        commit_local(&mut sim, &mut writer, n..n + 1, &mut ledger);
+    }
+    assert_ne!(newest_slot(&sim).log, old.log);
+    assert!(writer[0].store.manifest_for_test().retired.iter().any(|row| row.log && row.id == old.log));
+    wait(&mut sim, Duration::from_nanos(super::GRACE_NS + 1_000_000_000));
+    for n in 201..=203 {
+        if n == 202 {
+            writer[0].store.set_external_reader_since(Some(opened), sim.wall_ns());
+        }
+        commit_local(&mut sim, &mut writer, n..n + 1, &mut ledger);
+        assert!(manifest_record(&sim, newest_slot(&sim)).starts_with(b"BLPD"));
+        for file in &files {
+            assert!(sim.exists(file), "{} disappeared at commit {n}", file.as_str());
+        }
+        assert_eq!(snapshot.store.get(&key(1)).unwrap().bytes, value(1));
+    }
+    drop(snapshot);
+    writer[0].store.set_external_reader_since(None, sim.wall_ns());
+    commit_local(&mut sim, &mut writer, 204..205, &mut ledger);
+    assert!(manifest_record(&sim, newest_slot(&sim)).starts_with(b"BLPD"));
+    for file in &files {
+        assert!(!sim.exists(file), "{} still present after scan", file.as_str());
+    }
+    let cold = reader(&mut sim, 2, 1, &root);
+    assert_eq!(cold.store.manifest_for_test(), writer[0].store.manifest_for_test());
+}
+
 /// A store of one writer that has committed `keys` under `LOCAL` in one commit, durably; the
 /// commit's one segment and its ledger.
 fn one_local_commit(sim: &mut Sim, keys: std::ops::Range<u32>, root: &Frame) -> (u64, Ledger) {
@@ -1825,7 +2179,7 @@ fn a_previous_layout_is_refused_by_name() {
     };
     let old = refused(b"BLZHEAD\x03 a content-addressed store's head".to_vec());
     assert_eq!(old, StoreError::Head { what: format::HEAD_FOREIGN, at: format::SLOT_AT[0] });
-    for (format, at) in [(6u32, 0usize), (6, 1), (5, 0), (5, 1), (4, 0), (4, 1), (3, 0), (3, 1), (2, 0), (2, 1), (1, 0), (1, 1), (0, 0)] {
+    for (format, at) in (0..FORMAT).flat_map(|version| [(version, 0usize), (version, 1)]) {
         let slot = Slot { generation: 2 + at as u64, log: 7, manifest_at: 0, manifest_len: 64, manifest_crc: 0 }.encode_as(format);
         let mut head = vec![0u8; format::HEAD_LEN];
         let start = format::SLOT_AT[at] as usize;
@@ -1834,7 +2188,7 @@ fn a_previous_layout_is_refused_by_name() {
     }
 
     // Older format numbers on an otherwise valid empty manifest must be refused.
-    for old in [2u32, 3, 4, 5, 6] {
+    for old in 2..FORMAT {
         let mut manifest = format::Manifest::default().encode(SEGMENT_MOST).expect("an empty manifest encodes");
         manifest[4..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(format::Manifest::decode(&manifest, SEGMENT_MOST), Err(StoreError::Format { what: "a plain store's manifest", found: old, wanted: FORMAT }));

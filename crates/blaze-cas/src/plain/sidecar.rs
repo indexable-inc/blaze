@@ -8,9 +8,9 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use blaze_core::Mapping;
+use blaze_core::{Mapping, lock::Lock};
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
 use blaze_keyed::store::ENTRY;
@@ -41,7 +41,26 @@ const STATE_CORRUPT: u8 = 3;
 
 pub(super) const PAR_MIN_KEYS: usize = 4096;
 
+// Isolate exact counts from unrelated stores in parallel tests.
+#[cfg(test)]
+std::thread_local! {
+    static ROOT_FILTER_DIGEST_CALLS: core::sync::atomic::AtomicUsize =
+        const { core::sync::atomic::AtomicUsize::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_root_filter_digest_calls() {
+    ROOT_FILTER_DIGEST_CALLS.with(|calls| calls.store(0, Ordering::Relaxed));
+}
+
+#[cfg(test)]
+pub(crate) fn root_filter_digest_calls() -> usize {
+    ROOT_FILTER_DIGEST_CALLS.with(|calls| calls.load(Ordering::Relaxed))
+}
+
 pub(crate) fn root_filter_digest(key: &ContentId) -> ContentId {
+    #[cfg(test)]
+    ROOT_FILTER_DIGEST_CALLS.with(|calls| calls.fetch_add(1, Ordering::Relaxed));
     ContentId::of("blaze plain root reach filter 1", &key.0)
 }
 
@@ -116,12 +135,11 @@ impl SidecarBuilder {
         mut flags: u32,
         digest: &ContentId,
     ) -> Vec<u8, Kept> {
-        let mut record = Vec::new_in(SIDECAR_ALLOC);
-        let Some(ribbon) = RibbonFilter::build(keys, width, SIDECAR_ALLOC) else {
-            return record;
+        let hash = if flags != 0 && count >= 256 {
+            PtrHash::build_with_hashes(keys, SIDECAR_ALLOC)
+        } else {
+            None
         };
-        let hash =
-            if flags != 0 && count >= 256 { PtrHash::build(keys, SIDECAR_ALLOC) } else { None };
         let learned = if flags != 0 && count >= 64 && hash.is_none() {
             match RePgm::build_by(count, |i| digest_prefix(&keys[i]), 8, SIDECAR_ALLOC) {
                 Ok(index) => Some(index),
@@ -137,41 +155,54 @@ impl SidecarBuilder {
         } else {
             None
         };
-        let ptrhash = hash.as_ref().map_or(&[][..], PtrHash::as_bytes);
+        let ptrhash = hash.as_ref().map_or(&[][..], |(table, _)| table.as_bytes());
         let repgm = learned.as_ref().map_or(&[][..], RePgm::as_bytes);
-        let ribbon = ribbon.as_bytes();
         let rows_len = if hash.is_some() {
             flags |= FLAG_HAS_ROWS;
             count * 4
         } else {
             0
         };
-        let raw_len = RECORD_HEADER + ribbon.len() + ptrhash.len() + rows_len + repgm.len();
-        record.reserve(raw_len.next_multiple_of(ALIGN));
-        record.extend_from_slice(&MAGIC);
-        record.extend_from_slice(&VERSION.to_le_bytes());
-        record.extend_from_slice(&digest.0);
-        for value in [count, ribbon.len(), ptrhash.len(), repgm.len()] {
-            record.extend_from_slice(
-                &u32::try_from(value).expect("segment sidecar field fits u32").to_le_bytes(),
-            );
-        }
-        record.extend_from_slice(&flags.to_le_bytes());
-        record.extend_from_slice(&[0; 4]);
-        record.extend_from_slice(ribbon);
+        let begin = |ribbon_len: usize| {
+            use blaze_own::AllocFailure;
+
+            let raw_len = RECORD_HEADER + ribbon_len + ptrhash.len() + rows_len + repgm.len();
+            let capacity = raw_len.next_multiple_of(ALIGN);
+            let mut record = match Vec::try_with_capacity_in(capacity, SIDECAR_ALLOC) {
+                Ok(record) => record,
+                Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => {
+                    return None;
+                }
+            };
+            record.extend_from_slice(&MAGIC);
+            record.extend_from_slice(&VERSION.to_le_bytes());
+            record.extend_from_slice(&digest.0);
+            for value in [count, ribbon_len, ptrhash.len(), repgm.len()] {
+                record.extend_from_slice(
+                    &u32::try_from(value).expect("segment sidecar field fits u32").to_le_bytes(),
+                );
+            }
+            record.extend_from_slice(&flags.to_le_bytes());
+            record.extend_from_slice(&[0; 4]);
+            Some(record)
+        };
+        let Some(mut record) = RibbonFilter::build_in(keys, width, SIDECAR_ALLOC, begin) else {
+            return Vec::new_in(SIDECAR_ALLOC);
+        };
         record.extend_from_slice(ptrhash);
-        if let Some(hash) = hash.as_ref() {
+        if let Some((table, hashes)) = hash.as_ref() {
             let rows_at = record.len();
             record.resize(rows_at + rows_len, 0);
-            let hash = hash.as_ref();
-            for (row, key) in keys.iter().enumerate() {
-                let at = rows_at + hash.index(key) * 4;
+            let table = table.as_ref();
+            for (row, &hash) in hashes.iter().enumerate() {
+                let at = rows_at + table.index_hashed(hash) * 4;
                 record[at..at + 4].copy_from_slice(
                     &u32::try_from(row).expect("segment row fits u32").to_le_bytes(),
                 );
             }
         }
         record.extend_from_slice(repgm);
+        let raw_len = record.len();
         let crc = record_crc(&record, raw_len);
         record[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
         record.resize(raw_len.next_multiple_of(ALIGN), 0);
@@ -301,6 +332,14 @@ impl SidecarRef {
                 }
                 let valid = self.valid(record);
                 state.store(if valid { STATE_VALID } else { STATE_CORRUPT }, Ordering::Release);
+                if !valid {
+                    // Only the winner of STATE_VERIFYING reports this slot. Keep the
+                    // notification on the mapping so old snapshots cannot taint a reload.
+                    let digest = ContentId(*record[8..].first_chunk::<32>().expect("parsed header"));
+                    let mut pending = shared.0.corrupt_slots.lock();
+                    pending.push((self.slot, digest));
+                    shared.0.has_corrupt_slots.store(true, Ordering::Release);
+                }
                 valid.then_some(record)
             }
         }
@@ -316,10 +355,6 @@ impl SidecarRef {
         Some(parts)
     }
 
-    pub(crate) fn may_contain(self, mapped: Option<&SidecarMapped>, key: &[u8; 32]) -> bool {
-        self.accel(mapped).is_none_or(|accel| accel.may_contain(key))
-    }
-
     pub(crate) fn probe_segment(
         self,
         mapped: Option<&SidecarMapped>,
@@ -333,6 +368,9 @@ impl SidecarRef {
 struct MappedRecords {
     map: Mapping,
     states: Vec<AtomicU8, Kept>,
+    // Allocate and lock only when a verifier discovers a bad record.
+    corrupt_slots: Lock<Vec<(usize, ContentId), Kept>>,
+    has_corrupt_slots: AtomicBool,
 }
 
 pub(crate) struct SidecarMapped(Arc<MappedRecords, Kept>);
@@ -352,10 +390,6 @@ impl SidecarOwned {
         self.layout.parts(&self.record)
     }
 
-    fn may_contain(&self, key: &[u8; 32]) -> bool {
-        self.accel().is_none_or(|accel| accel.may_contain(key))
-    }
-
     fn probe_segment(&self, run: &[u8], key: &Key) -> IndexProbe {
         probe_segment(self.accel(), run, key)
     }
@@ -371,13 +405,6 @@ impl SnapshotSidecar {
         match self {
             Self::Mapped(layout) => layout.accel(mapped),
             Self::Owned(owned) => owned.accel(),
-        }
-    }
-
-    pub(crate) fn may_contain(&self, mapped: Option<&SidecarMapped>, key: &[u8; 32]) -> bool {
-        match self {
-            Self::Mapped(layout) => layout.may_contain(mapped, key),
-            Self::Owned(owned) => owned.may_contain(key),
         }
     }
 
@@ -474,21 +501,98 @@ pub(super) fn probe_segment(accel: Option<SealedAccel<'_>>, run: &[u8], key: &Ke
     }
 }
 
-pub(super) fn probe_segment_checked(
-    accel: Option<SealedAccel<'_>>,
-    run: &[u8],
-    key: &Key,
-) -> IndexProbe {
-    match accel {
-        Some(accel) => accel.probe_segment_checked(run, key),
-        None => IndexProbe::Sorted(format::find(run, &key.0)),
+type DigestMap<T> = Map<[u8; 32], T, BuildKeyHasher, Kept>;
+
+fn digest_map<T>() -> DigestMap<T> {
+    Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: None })
+}
+
+// The file id is derived from the digest. Generation, touch and lease changes
+// do not affect sidecar membership.
+#[derive(Clone, Copy)]
+struct LiveSegment {
+    count: u32,
+    sealed: bool,
+}
+
+impl From<&Segment> for LiveSegment {
+    fn from(seg: &Segment) -> Self {
+        Self { count: seg.count, sealed: seg.sealed }
+    }
+}
+
+/// Digests computed while staging a commit are private until its slot lands.
+/// The commit may be refused or may ultimately omit some of its proposed roots.
+pub(super) struct PendingRoots(DigestMap<ContentId>);
+
+impl PendingRoots {
+    pub(super) fn new() -> Self {
+        Self(digest_map())
+    }
+
+    pub(super) fn digest(&mut self, index: &SidecarIndex, key: &ContentId) -> ContentId {
+        index.root_digests.get(&key.0).copied().unwrap_or_else(|| {
+            *self.0.entry(key.0).or_insert_with(|| root_filter_digest(key))
+        })
+    }
+}
+
+/// Collect actual edits while building the manifest. Until the slot lands, readers
+/// continue to see the previous generation, even on a refused or retried flip.
+pub(super) struct SidecarDelta {
+    roots: DigestMap<(usize, usize)>,
+    segments: DigestMap<Option<LiveSegment>>,
+    filters: DigestMap<usize>,
+    pending: PendingRoots,
+}
+
+impl SidecarDelta {
+    pub(super) fn new() -> Self {
+        Self { roots: digest_map(), segments: digest_map(), filters: digest_map(), pending: PendingRoots::new() }
+    }
+
+    pub(super) fn add_root(&mut self, key: ContentId) {
+        self.roots.entry(key.0).or_insert((0, 0)).0 += 1;
+    }
+
+    pub(super) fn remove_root(&mut self, key: ContentId) {
+        self.roots.entry(key.0).or_insert((0, 0)).1 += 1;
+    }
+
+    pub(super) fn set_segment(&mut self, seg: Segment) {
+        self.segments.insert(seg.digest.0, seg.local.then(|| LiveSegment::from(&seg)));
+    }
+
+    pub(super) fn remove_segment(&mut self, digest: ContentId) {
+        self.segments.insert(digest.0, None);
+    }
+
+    pub(super) fn resolve(&mut self, index: &SidecarIndex, pending: PendingRoots) {
+        self.pending = pending;
+        for (key, &(added, removed)) in self.roots.iter() {
+            let digest = self.pending.digest(index, &ContentId(*key));
+            let old = index.filter_refs.get(&digest.0).copied().unwrap_or(0);
+            self.filters.insert(digest.0, old + added - removed);
+        }
+    }
+
+    pub(super) fn live(&self, index: &SidecarIndex, digest: &ContentId) -> bool {
+        self.segments.get(&digest.0).map_or_else(
+            || index.segments.contains_key(&digest.0),
+            Option::is_some,
+        ) || self.filters.get(&digest.0).or_else(|| index.filter_refs.get(&digest.0)).is_some_and(|&n| n != 0)
     }
 }
 
 pub(crate) struct SidecarIndex {
+    root_digests: DigestMap<ContentId>,
+    filter_refs: DigestMap<usize>,
+    segments: DigestMap<LiveSegment>,
+    missing_sidecar_segs: DigestMap<bool>,
+    live_bytes: u64,
     mapping: Option<Mapping>,
     shared: Option<SidecarMapped>,
-    entries: Map<[u8; 32], SnapshotSidecar, BuildKeyHasher, Kept>,
+    entries: DigestMap<SnapshotSidecar>,
     mapped_bytes: u64,
     torn_tail: bool,
 }
@@ -498,11 +602,12 @@ impl SidecarIndex {
         Self {
             mapping: None,
             shared: None,
-            entries: Map::new(MapOpts {
-                hasher: BuildKeyHasher::default(),
-                alloc: SIDECAR_ALLOC,
-                capacity: None,
-            }),
+            entries: digest_map(),
+            root_digests: digest_map(),
+            filter_refs: digest_map(),
+            segments: digest_map(),
+            missing_sidecar_segs: digest_map(),
+            live_bytes: 0,
             mapped_bytes: 0,
             torn_tail: false,
         }
@@ -518,23 +623,22 @@ impl SidecarIndex {
     }
 
     pub(crate) fn index_manifest(&mut self, segments: &[Segment], roots: &[Root]) {
-        let Some(map) = self.mapping.take() else { return };
-        self.entries.retain(|_, slot| matches!(slot, SnapshotSidecar::Owned(_)));
-        let mut live = Map::new(MapOpts {
-            hasher: BuildKeyHasher::default(),
-            alloc: SIDECAR_ALLOC,
-            capacity: Some(segments.len().saturating_add(roots.len())),
-        });
-        for segment in segments {
-            live.insert(segment.digest.0, segment.count);
+        // On open there is no previous generation to diff. Even a store without
+        // a ribbon file needs its live sets before the first lazy map or commit.
+        for seg in segments.iter().filter(|seg| seg.local) {
+            self.segments.insert(seg.digest.0, LiveSegment::from(seg));
         }
         for root in roots {
-            live.insert(root_filter_digest(&root.key).0, 0u32);
+            let digest = self.intern_root(&root.key);
+            *self.filter_refs.entry(digest.0).or_insert(0) += 1;
         }
-        let mut states = Vec::with_capacity_in(live.len(), SIDECAR_ALLOC);
+        let Some(map) = self.mapping.take() else { return };
+        let mut states = Vec::with_capacity_in(self.segments.len() + self.filter_refs.len(), SIDECAR_ALLOC);
         let mut at = 0;
         while let Some((digest, mut layout)) = SidecarRef::parse(map.bytes(), at, states.len()) {
-            if live.get(&digest.0) == Some(&layout.entry_count) {
+            if self.segments.get(&digest.0).is_some_and(|seg| seg.count == layout.entry_count)
+                || (layout.entry_count == 0 && self.filter_refs.contains_key(&digest.0))
+            {
                 match self.entries.get(&digest.0) {
                     Some(SnapshotSidecar::Owned(_)) => {}
                     Some(SnapshotSidecar::Mapped(previous)) => {
@@ -552,11 +656,17 @@ impl SidecarIndex {
             at += layout.record_len;
         }
         self.torn_tail = at != map.bytes().len();
-        self.shared =
-            Some(SidecarMapped(Arc::new_in(MappedRecords { map, states }, SIDECAR_ALLOC)));
+        let records = MappedRecords {
+            map,
+            states,
+            corrupt_slots: Lock::new("store.plain.corrupt_slots", Vec::new_in(SIDECAR_ALLOC)),
+            has_corrupt_slots: AtomicBool::new(false),
+        };
+        self.shared = Some(SidecarMapped(Arc::new_in(records, SIDECAR_ALLOC)));
+        self.live_bytes = self.entries.values().map(Self::record_len).sum();
     }
 
-    pub(crate) fn insert_owned(&mut self, record: Vec<u8, Kept>) {
+    pub(super) fn insert_owned(&mut self, record: Vec<u8, Kept>, mapped: impl Fn(u64) -> bool) {
         let Some((digest, layout)) = SidecarRef::parse(&record, 0, 0) else { return };
         // Verify CRC and accelerator layout once before admitting into `SidecarOwned`, ensuring
         // `PtrHashRef::from_verified_bytes` and `RePgmView::from_verified_bytes` only ever read
@@ -565,22 +675,125 @@ impl SidecarIndex {
             return;
         }
         let owned = Arc::new_in(SidecarOwned { record, layout }, SIDECAR_ALLOC);
+        self.discard(&digest);
+        self.live_bytes += layout.record_len as u64;
         self.entries.insert(digest.0, SnapshotSidecar::Owned(owned));
+        self.missing_sidecar_segs.remove(&digest.0);
+        if layout.flags & FLAG_SEALED_ACCEL == 0 && mapped(format::segment_id(&digest)) {
+            self.mapped(&digest);
+        }
     }
 
-    pub(crate) fn prune(&mut self, segments: &[Segment], roots: &[Root]) {
-        let mut live = Map::new(MapOpts {
-            hasher: BuildKeyHasher::default(),
-            alloc: SIDECAR_ALLOC,
-            capacity: Some(segments.len().saturating_add(roots.len())),
-        });
-        for segment in segments {
-            live.insert(segment.digest.0, ());
+    fn record_len(entry: &SnapshotSidecar) -> u64 {
+        match entry {
+            SnapshotSidecar::Mapped(layout) => layout.record_len as u64,
+            SnapshotSidecar::Owned(owned) => owned.layout.record_len as u64,
+        }
+    }
+
+    fn discard(&mut self, digest: &ContentId) {
+        if let Some(old) = self.entries.remove(&digest.0) {
+            self.live_bytes -= Self::record_len(&old);
+        }
+    }
+
+    fn intern_root(&mut self, key: &ContentId) -> ContentId {
+        *self.root_digests.entry(key.0).or_insert_with(|| root_filter_digest(key))
+    }
+
+    pub(super) fn root_digest(&self, key: &ContentId) -> ContentId {
+        *self.root_digests.get(&key.0).expect("manifest root indexed")
+    }
+
+    /// Only a foreign generation needs a complete membership diff.
+    pub(super) fn reload(&self, segments: &[Segment], roots: &[Root]) -> SidecarDelta {
+        let mut delta = SidecarDelta::new();
+        for (key, digest) in self.root_digests.iter() {
+            let refs = self.filter_refs.get(&digest.0).copied().unwrap_or(0);
+            delta.roots.insert(*key, (0, refs));
         }
         for root in roots {
-            live.insert(root_filter_digest(&root.key).0, ());
+            delta.add_root(root.key);
         }
-        self.entries.retain(|digest, _| live.get(digest).is_some());
+        for digest in self.segments.keys() {
+            delta.remove_segment(ContentId(*digest));
+        }
+        for seg in segments {
+            delta.set_segment(*seg);
+        }
+        delta
+    }
+
+    pub(super) fn apply(&mut self, delta: SidecarDelta, mapped: impl Fn(u64) -> bool) {
+        for key in delta.roots.keys() {
+            let digest = *self.root_digests.get(key).or_else(|| delta.pending.0.get(key))
+                .expect("resolved root digest");
+            let refs = *delta.filters.get(&digest.0).expect("resolved root delta");
+            if refs == 0 {
+                self.root_digests.remove(key);
+                self.filter_refs.remove(&digest.0);
+                self.discard(&digest);
+            } else {
+                self.root_digests.insert(*key, digest);
+                self.filter_refs.insert(digest.0, refs);
+            }
+        }
+        for (digest, next) in delta.segments {
+            self.missing_sidecar_segs.remove(&digest);
+            if let Some(seg) = next {
+                self.segments.insert(digest, seg);
+                let digest = ContentId(digest);
+                if mapped(format::segment_id(&digest)) {
+                    self.mapped(&digest);
+                }
+            } else {
+                self.segments.remove(&digest);
+                self.discard(&ContentId(digest));
+            }
+        }
+    }
+
+    // Only mapped local runs can be backfilled. A lazy map makes the run eligible.
+    pub(super) fn mapped(&mut self, digest: &ContentId) {
+        let Some(seg) = self.segments.get(&digest.0) else { return };
+        if self.layout(digest).is_none_or(|layout| seg.sealed && layout.flags & FLAG_SEALED_ACCEL == 0) {
+            self.missing_sidecar_segs.insert(digest.0, seg.sealed);
+        }
+    }
+
+    pub(super) fn has_missing(&self) -> bool {
+        !self.missing_sidecar_segs.is_empty()
+    }
+
+    pub(super) fn missing(&self) -> impl Iterator<Item = (ContentId, bool)> + '_ {
+        self.missing_sidecar_segs.iter().map(|(digest, sealed)| (ContentId(*digest), *sealed))
+    }
+
+    pub(super) fn drain_corrupt(&mut self, mapped: impl Fn(u64) -> bool) {
+        while let Some(digest) = self.take_corrupt_digest() {
+            self.discard(&digest);
+            if mapped(format::segment_id(&digest)) {
+                self.mapped(&digest);
+            }
+        }
+    }
+
+    fn take_corrupt_digest(&self) -> Option<ContentId> {
+        let records = &self.shared.as_ref()?.0;
+        if !records.has_corrupt_slots.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut pending = records.corrupt_slots.lock();
+        while let Some((slot, digest)) = pending.pop() {
+            if let Some(SnapshotSidecar::Mapped(layout)) = self.entries.get(&digest.0)
+                && layout.slot == slot
+            {
+                records.has_corrupt_slots.store(!pending.is_empty(), Ordering::Release);
+                return Some(digest);
+            }
+        }
+        records.has_corrupt_slots.store(false, Ordering::Release);
+        None
     }
 
     pub(crate) fn corrupt(&self) -> u32 {
@@ -682,34 +895,46 @@ impl SidecarIndex {
         self.layout(&seg.digest).is_some_and(|layout| layout.flags & FLAG_SEALED_ACCEL != 0)
     }
 
-    pub(crate) fn live_bytes_for_keys(&self, segments: &[Segment], root_keys: &[ContentId]) -> u64 {
-        segments
-            .iter()
-            .filter(|seg| seg.local)
-            .map(|seg| seg.digest)
-            .chain(root_keys.iter().map(root_filter_digest))
-            .filter_map(|digest| self.layout(&digest))
-            .fold(0u64, |sum, layout| sum.saturating_add(layout.record_len as u64))
+    pub(super) fn live_bytes(&self) -> u64 {
+        self.live_bytes
     }
 
-    pub(crate) fn needs_compact_for(
-        &self,
-        segments: &[Segment],
-        root_keys: &[ContentId],
-        pending_bytes: u64,
-    ) -> bool {
-        let live = self.live_bytes_for_keys(segments, root_keys).saturating_add(pending_bytes);
-        self.mapped_bytes > live.saturating_mul(2).saturating_add(64 << 10)
+    /// Rebuild membership independently of the incremental edits at simulation checkpoints.
+    #[cfg(test)]
+    pub(super) fn assert_matches(&self, manifest: &format::Manifest, mapped: impl Fn(u64) -> bool) {
+        let mut refs = std::collections::BTreeMap::new();
+        for root in &manifest.roots {
+            *refs.entry(root.key).or_insert(0usize) += 1;
+        }
+        assert_eq!(self.root_digests.len(), refs.len());
+        assert_eq!(self.filter_refs.len(), refs.len());
+        for (key, count) in refs {
+            let digest = root_filter_digest(&key);
+            assert_eq!(self.root_digest(&key), digest);
+            assert_eq!(self.filter_refs.get(&digest.0), Some(&count));
+        }
+        let mut missing = 0;
+        let mut local = 0;
+        for seg in manifest.segments.iter().filter(|seg| seg.local) {
+            local += 1;
+            let live = self.segments.get(&seg.digest.0).expect("live local segment");
+            assert_eq!((live.count, live.sealed), (seg.count, seg.sealed));
+            let present = if seg.sealed { self.has_sealed(seg) } else { self.has(seg) };
+            if mapped(seg.id) && !present {
+                missing += 1;
+                assert_eq!(self.missing_sidecar_segs.get(&seg.digest.0), Some(&seg.sealed));
+            }
+        }
+        assert_eq!(self.segments.len(), local);
+        assert_eq!(self.missing_sidecar_segs.len(), missing);
+        assert!(self.entries.keys().all(|key| self.segments.contains_key(key) || self.filter_refs.contains_key(key)));
+        assert_eq!(self.live_bytes, self.entries.values().map(Self::record_len).sum::<u64>());
     }
 
-    pub(crate) fn needs_urgent_compact_for(
-        &self,
-        segments: &[Segment],
-        root_keys: &[ContentId],
-        pending_bytes: u64,
-    ) -> bool {
-        let live = self.live_bytes_for_keys(segments, root_keys).saturating_add(pending_bytes);
-        self.mapped_bytes > live.saturating_mul(4).saturating_add(1 << 20)
+    pub(super) fn needs_compact(&self, pending_bytes: u64, urgent: bool) -> bool {
+        let live = self.live_bytes.saturating_add(pending_bytes);
+        let (factor, slack) = if urgent { (4, 1 << 20) } else { (2, 64 << 10) };
+        self.mapped_bytes > live.saturating_mul(factor).saturating_add(slack)
     }
 }
 
@@ -773,7 +998,73 @@ mod tests {
             IndexProbe::Sorted(Some(64))
         ));
         assert_eq!(index.corrupt(), 1);
+        index.drain_corrupt(|_| true);
+        assert_eq!(index.missing().next(), Some((seg.digest, seg.sealed)));
+        assert_eq!(index.live_bytes(), 0);
         assert!(!index.has_sealed(&seg));
+
+        // A snapshot can discover corruption in the old mapping after a repair.
+        let mut index = SidecarIndex::new();
+        index.set_mapping(Mapping::copy(&bytes));
+        index.index_manifest(&[seg], &[]);
+        let stale = index.snapshot_ref(&seg, false).unwrap();
+        let shared = index.shared_mapped();
+        let repaired_len = sealed.len() as u64;
+        index.insert_owned(sealed, |_| true);
+        assert!(matches!(
+            stale.probe_segment(shared.as_ref(), &run, &key),
+            IndexProbe::Sorted(Some(64))
+        ));
+        index.drain_corrupt(|_| true);
+        assert!(!index.has_missing());
+        assert_eq!(index.live_bytes(), repaired_len);
+        assert!(index.has_sealed(&seg));
+
+        // Evicting a published run must discard its bytes; adopting the same
+        // digest again without a record must schedule a new backfill.
+        let mut remote = seg;
+        remote.local = false;
+        remote.published = true;
+        remote.sealed = false;
+        let mut delta = SidecarDelta::new();
+        delta.set_segment(remote);
+        index.apply(delta, |_| true);
+        assert!(!index.has_missing());
+        assert_eq!(index.live_bytes(), 0);
+        let mut delta = SidecarDelta::new();
+        delta.set_segment(Segment { local: true, ..remote });
+        index.apply(delta, |_| true);
+        assert_eq!(index.missing().next(), Some((seg.digest, false)));
+        let mut delta = SidecarDelta::new();
+        delta.set_segment(seg);
+        index.apply(delta, |_| true);
+        assert_eq!(index.missing().next(), Some((seg.digest, true)));
+    }
+
+    #[test]
+    fn staged_root_digests_stay_private_until_applied() {
+        let mut index = SidecarIndex::new();
+        let key = ContentId([1; 32]);
+        let omitted = ContentId([2; 32]);
+        reset_root_filter_digest_calls();
+        for commit in [false, true] {
+            let mut pending = PendingRoots::new();
+            let digest = pending.digest(&index, &key);
+            pending.digest(&index, &omitted);
+            let mut delta = SidecarDelta::new();
+            delta.add_root(key);
+            delta.resolve(&index, pending);
+            assert!(delta.live(&index, &digest));
+            assert!(index.root_digests.is_empty());
+            assert!(index.filter_refs.is_empty());
+            if commit {
+                index.apply(delta, |_| false);
+                assert_eq!(index.root_digests.len(), 1);
+                assert_eq!(index.root_digest(&key), digest);
+                assert_eq!(index.filter_refs.get(&digest.0), Some(&1));
+            }
+        }
+        assert_eq!(root_filter_digest_calls(), 4);
     }
 
     #[test]
@@ -802,11 +1093,31 @@ mod tests {
         }
         let mut index = SidecarIndex::new();
         index.set_mapping(Mapping::copy(&bytes));
+        reset_root_filter_digest_calls();
         index.index_manifest(&[], &roots);
+        assert_eq!(root_filter_digest_calls(), roots.len());
+        let mut delta = SidecarDelta::new();
+        delta.add_root(roots[0].key);
+        delta.resolve(&index, PendingRoots::new());
+        index.apply(delta, |_| false);
+        let mut delta = SidecarDelta::new();
+        delta.remove_root(roots[0].key);
+        delta.resolve(&index, PendingRoots::new());
+        index.apply(delta, |_| false);
+        assert_eq!(root_filter_digest_calls(), roots.len());
         assert_eq!(index.shared.as_ref().unwrap().0.states.len(), records.len());
         for (digest, range) in &records {
             assert_eq!(index.raw_record_digest(digest), Some(&bytes[range.clone()]));
         }
+        let before = index.live_bytes();
+        let mut delta = SidecarDelta::new();
+        delta.remove_root(roots[0].key);
+        delta.resolve(&index, PendingRoots::new());
+        assert!(!delta.live(&index, &records[0].0));
+        index.apply(delta, |_| false);
+        assert_eq!(index.live_bytes(), before - records[0].1.len() as u64);
+        assert!(!index.has_digest(&records[0].0));
+        assert_eq!(root_filter_digest_calls(), roots.len());
     }
 
     #[test]

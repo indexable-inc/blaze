@@ -42,6 +42,24 @@ fn blocks(starts: usize) -> usize {
 impl<A: Allocator + Clone> RibbonFilter<A> {
     /// Dependent equations reduce to zero and require no special case or retry.
     pub fn build(keys: &[[u8; 32]], width: Width, alloc: A) -> Option<Self> {
+        let output = alloc.clone();
+        let bytes = Self::build_in(keys, width, alloc, |len| {
+            match Vec::try_with_capacity_in(len, output) {
+                Ok(bytes) => Some(bytes),
+                Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => None,
+            }
+        })?;
+        Some(Self { bytes })
+    }
+
+    /// Give the caller the encoded length to reserve its whole frame, then solve
+    /// the filter directly after the prefix returned by `begin`.
+    pub(crate) fn build_in(
+        keys: &[[u8; 32]],
+        width: Width,
+        alloc: A,
+        begin: impl FnOnce(usize) -> Option<Vec<u8, A>>,
+    ) -> Option<Vec<u8, A>> {
         let n = keys.len();
         let starts = match n.checked_add(n.div_ceil(50))?.narrow::<u32>() {
             Ok(starts) => starts,
@@ -49,13 +67,12 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
         };
         let slots = blocks(starts as usize) * 64;
         let len = HEADER + slots / 8 * width as usize;
-        let mut bytes = match Vec::try_with_capacity_in(len, alloc.clone()) {
-            Ok(bytes) => bytes,
-            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
-        };
-        bytes.extend_from_slice(&starts.to_le_bytes());
-        bytes.push(width as u8);
-        bytes.resize(len, 0);
+        let mut frame = begin(len)?;
+        let prefix = frame.len();
+        frame.extend_from_slice(&starts.to_le_bytes());
+        frame.push(width as u8);
+        frame.resize(prefix + len, 0);
+        let bytes = &mut frame[prefix..];
         let mut pivots = match Vec::try_with_capacity_in(slots, alloc) {
             Ok(pivots) => pivots,
             Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
@@ -89,7 +106,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
                 bytes[at] = (bytes[at] & !mask) | (parity as u8 * mask);
             }
         }
-        Some(Self { bytes })
+        Some(frame)
     }
 
     pub fn as_bytes(&self) -> &[u8] {
