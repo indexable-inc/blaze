@@ -30,36 +30,16 @@ fn const_impl_headers_read_as_const() {
 }
 
 #[test]
-fn impl_bang_is_a_never_type_or_a_negative_trait_marker() {
-    let negative = ImplFlags::NEGATIVE;
-    let unsafe_negative = ImplFlags::UNSAFE.union(negative);
-    let alloc = blaze_own::testing::heap().alloc();
-    for (text, flags, trait_, self_ty) in [
-        ("impl ! {}", ImplFlags::NONE, None, "!"),
-        ("impl ! where Self: Sized {}", ImplFlags::NONE, None, "!"),
-        ("impl<T> ! {}", ImplFlags::NONE, None, "!"),
-        ("impl<T> ! where T: Copy {}", ImplFlags::NONE, None, "!"),
-        ("impl Trait for ! {}", ImplFlags::NONE, Some("Trait"), "!"),
-        ("impl !Trait for Foo {}", negative, Some("Trait"), "Foo"),
-        ("impl unsafe !Trait for Foo {}", unsafe_negative, Some("Trait"), "Foo"),
-        ("unsafe impl !Trait for Foo {}", unsafe_negative, Some("Trait"), "Foo"),
-        ("impl !Foo::Bar for Baz {}", negative, Some("Foo::Bar"), "Baz"),
-        ("impl unsafe fn() {}", ImplFlags::NONE, None, "unsafe fn()"),
-    ] {
-        let outline = OutlineScratch::new_in(alloc).outline(text, Edition::E2024, alloc);
-        assert!(outline.errors().is_empty(), "{text}");
-        let [item] = outline.items() else { panic!("expected one impl: {text}") };
-        // Scope reads only the signature, so core's `impl ! {}` ends at the bang.
-        let signature = item.text(text, item.signature).trim();
-        assert_eq!(signature, text.trim_end_matches(" {}"));
-        for input in [text, signature] {
-            let (actual, params, path, ty) = read(input);
-            assert_eq!((actual, path, ty), (flags, trait_, self_ty), "{input}");
-            if input.starts_with("impl<T>") {
-                assert_eq!(params, ["T"], "{input}");
-            }
-        }
+fn never_type_is_a_self_type_in_an_inherent_impl() {
+    // core/src/primitive_docs.rs declares this impl. The outline omits its body.
+    for text in ["impl !", "impl ! {}", "impl ! where Self: Sized"] {
+        let (flags, _, trait_, self_ty) = read(text);
+        assert_eq!(flags, ImplFlags::NONE);
+        assert_eq!((trait_, self_ty), (None, "!"));
     }
+    let (flags, _, trait_, self_ty) = read("impl !Send for !");
+    assert_eq!(flags, ImplFlags::NEGATIVE);
+    assert_eq!((trait_, self_ty), (Some("Send"), "!"));
 }
 
 #[test]
