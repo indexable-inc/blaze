@@ -17,8 +17,6 @@ use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
 use bstd::io::bulk::{BulkError, NativeSliceWriter};
 #[cfg(any(target_os = "macos", windows))]
 use bstd::io::bulk::SliceWriter;
-#[cfg(target_os = "linux")]
-use bstd::io::bulk::{BulkWriter, FixedSlabPool, FixedSlabPoolOpts, SlabPolicy};
 use bstd::mem::Frame;
 use bstd::path::Path;
 
@@ -580,7 +578,7 @@ struct HostSliceOutputSink<'a> {
 #[cfg(unix)]
 fn posix_slice_backend() -> BulkIoBackend {
     #[cfg(target_os = "linux")]
-    return BulkIoBackend::LinuxIoUringFixed;
+    return BulkIoBackend::LinuxParallelPwrite;
     #[cfg(target_os = "macos")]
     return BulkIoBackend::MacosParallelPwrite;
 }
@@ -590,36 +588,8 @@ struct PosixNativeSliceWriter<'a> {
     fd: &'a blaze_sys::posix::io::OwnedFd,
     path: &'a str,
     shared: SharedAlloc<'static>,
-    #[cfg(target_os = "linux")]
-    cx: &'a Cx,
-    #[cfg(target_os = "linux")]
-    lanes: Vec<bstd::sync::Lock<Option<LinuxSliceLane>>, SharedAlloc<'static>>,
     #[cfg(target_os = "macos")]
     writer: NativeSliceWriter<'static>,
-}
-
-#[cfg(target_os = "linux")]
-struct LinuxSliceLane {
-    // Drop the ring before the registered slab.
-    writer: NativeSliceWriter<'static>,
-    slab: FixedSlabPool,
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxSliceLane {
-    const SLOT_BYTES: usize = 256 << 10;
-
-    fn new(fd: blaze_sys::Fd) -> Result<Self, BulkError> {
-        let fd = blaze_sys::posix::io::dup_at_least(fd, 0, true)
-            .map_err(|errno| BulkError::Os { op: bstd::io::bulk::BulkOp::Open, errno })?;
-        let writer = NativeSliceWriter::from_owned_fd_worker_pool(fd)?;
-        let slab = FixedSlabPool::try_new(FixedSlabPoolOpts {
-            slot_bytes: Self::SLOT_BYTES,
-            slot_count: 1,
-            policy: SlabPolicy::StandardAligned,
-        })?;
-        Ok(Self { writer, slab })
-    }
 }
 
 #[cfg(unix)]
@@ -635,15 +605,7 @@ impl<'a> PosixNativeSliceWriter<'a> {
             if let Some(len) = len {
                 NativeSliceWriter::prepare_file(fd.fd(), len as u64).map_err(error)?;
             }
-            // Bound total pinned buffers to 4 MiB. A patch emitter runs sequentially.
-            let lanes = len.map_or(1, |len| {
-                len.div_ceil(LinuxSliceLane::SLOT_BYTES)
-                    .min(sink.cx.workers() as usize)
-                    .clamp(1, 16)
-            });
-            let mut ring_lanes = Vec::with_capacity_in(lanes, sink.shared);
-            ring_lanes.resize_with(lanes, || bstd::sync::Lock::new("export: fixed write ring", None));
-            Ok(Self { fd, path: sink.output_path, shared: sink.shared, cx: sink.cx, lanes: ring_lanes })
+            Ok(Self { fd, path: sink.output_path, shared: sink.shared })
         }
         #[cfg(target_os = "macos")]
         {
@@ -677,20 +639,7 @@ impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
     fn write_slice_at(&self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
         let error = |error| bulk_output_error(self.path, error, self.shared);
         #[cfg(target_os = "linux")]
-        {
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            let stripe = offset / LinuxSliceLane::SLOT_BYTES as u64;
-            let index = (stripe % self.lanes.len() as u64) as usize;
-            let mut slot = self.lanes[index].lock(self.cx)
-                .map_err(|_| OutputIoWorkerError::TaskStopped("export fixed write ring"))?;
-            let lane = match &mut *slot {
-                Some(lane) => lane,
-                vacant => vacant.insert(LinuxSliceLane::new(self.fd.fd()).map_err(error)?),
-            };
-            lane.writer.write_slice_at(&mut lane.slab, offset, bytes).map(|_| ()).map_err(error)
-        }
+        return bstd::io::bulk::write_output_slice_at(self.fd.fd(), offset, bytes).map_err(error);
         #[cfg(target_os = "macos")]
         self.writer.write_positioned_slice(offset, bytes).map(|_| ()).map_err(error)
     }

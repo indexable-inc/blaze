@@ -1124,7 +1124,14 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                         with alloc = scratch { events.push((s_raw << 1) | 1); }
                     }
                 }
-                Op::SlotAddr | Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast => {}
+                Op::SlotAddr => {
+                    if let Some(&s_raw) = view.data.get(inst)
+                        && idx(s_raw) < slot_count
+                    {
+                        with alloc = scratch { events.push(s_raw << 1); }
+                    }
+                }
+                Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast => {}
                 _ => {
                     let mut val_ord: usize = 0;
                     walk_operands(view, inst, &mut |w| {
@@ -1375,6 +1382,44 @@ mod slot_escape_tests {
         assert_eq!(
             packed_ctrl.slot_at[0], packed_ctrl.slot_at[1],
             "non-escaping dead s0 must still share stack storage with subsequent s1",
+        );
+    }
+
+    /// Regression test (Wave 28C): materializing `SlotAddr(s0)` without a preceding `SlotLive(s0)`
+    /// must start `s0`'s live interval immediately at `SlotAddr(s0)` so a slot `s1` that lives and
+    /// dies before `s0` is dereferenced cannot share stack addresses with `s0`.
+    #[test]
+    fn pack_slots_marks_slot_addr_live_without_slot_live() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let func = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let s0 = b.slot(1024, 3, SlotKind::Named);
+            let s1 = b.slot(1024, 3, SlotKind::Named);
+            let p0 = b.slot_addr(s0);
+            b.slot_live(s1);
+            let p1 = b.slot_addr(s1);
+            let c1 = b.iconst(Ty::I64, 1);
+            b.store(Flags::NONE, c1, p1, 0, MemAttrs::aligned(3));
+            let v1 = b.load(Ty::I64, Flags::NONE, p1, 0, MemAttrs::aligned(3));
+            b.slot_dead(s1);
+            let c0 = b.iconst(Ty::I64, 2);
+            b.store(Flags::NONE, c0, p0, 0, MemAttrs::aligned(3));
+            let v0 = b.load(Ty::I64, Flags::NONE, p0, 0, MemAttrs::aligned(3));
+            let sum = b.binary(Op::Add, Flags::NONE, v0, v1);
+            b.ret(&[sum]);
+            b.finish_checked().unwrap()
+        };
+        let packed = pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        assert!(
+            packed.slot_at[0] + 1024 <= packed.slot_at[1]
+                || packed.slot_at[1] + 1024 <= packed.slot_at[0],
+            "SlotAddr-live s0 ({}) must not overlap s1 ({}) that lived after SlotAddr(s0)",
+            packed.slot_at[0],
+            packed.slot_at[1],
         );
     }
 }

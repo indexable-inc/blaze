@@ -1939,7 +1939,7 @@ fn format_lto_and_link_phases_lines_render_expected_fields() {
             write_ns: 7_000_000,
             uuid_ns: 8_000_000,
             sign_ns: 9_000_000,
-            aot_io_backend: blaze_export::BulkIoBackend::LinuxPwriteFallback,
+            aot_io_backend: blaze_export::BulkIoBackend::LinuxParallelPwrite,
             aot_parallel_mmap_atoms: 12,
             aot_in_place_patched_atoms: 13,
             aot_full_relink_count: 14,
@@ -1948,7 +1948,7 @@ fn format_lto_and_link_phases_lines_render_expected_fields() {
     );
     assert_eq!(
         link_line.as_str(),
-        "link phases: assemble=11ms eh_room=1ms order=2ms fold=3ms reloc=4ms fixups=5ms eh=6ms write=7ms uuid=8ms sign=9ms io=10ms aot_io_backend=linux-pwrite-fallback aot_parallel_mmap_atoms=12 aot_in_place_patched_atoms=13 aot_full_relink_count=14"
+        "link phases: assemble=11ms eh_room=1ms order=2ms fold=3ms reloc=4ms fixups=5ms eh=6ms write=7ms uuid=8ms sign=9ms io=10ms aot_io_backend=linux-parallel-pwrite aot_parallel_mmap_atoms=12 aot_in_place_patched_atoms=13 aot_full_relink_count=14"
     );
 }
 
