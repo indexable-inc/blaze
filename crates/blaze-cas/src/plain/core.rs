@@ -12662,48 +12662,30 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         };
         let most = self.tiers().segment_most();
-        let (manifest, chain) = if let Some(chain) = *replay {
-            match replay_chain(bytes, slot, chain, most) {
-                Ok(manifest) => (manifest, chain),
-                Err(why @ StoreError::Row { why: RowRefused::TooLong { .. }, .. }) => return Err(why),
-                Err(_) => return self.manifest_torn(ctx, slots, at, now_ns, effects),
+        let (manifest, chain) = match manifest_read(bytes, slot, *replay, most)? {
+            None => return self.manifest_torn(ctx, slots, at, now_ns, effects),
+            Some(PendingManifest::Full(manifest)) => (manifest, replay.unwrap_or(Chain { checkpoint: slot, chain_len: 0 })),
+            Some(PendingManifest::Delta(delta)) => {
+                let chain = delta.chain;
+                if self.slot != Some(delta.prev) || self.manifest.generation != delta.prev.generation || self.chain.is_none() {
+                    // The last record need not have its trailing alignment padding on disk.
+                    let (start, len) = replay_range(slot, chain);
+                    effects.push(Effect::Read { file: log, at: start, len, tag: self.tag(MANIFEST_READ, 0) });
+                    self.phase = Phase::ReadManifest { ctx, slots, at, fell_back, replay: Some(chain) };
+                    return Ok(());
+                }
+                if self.chain != Some(Chain { checkpoint: chain.checkpoint, chain_len: chain.chain_len - 1 }) {
+                    return self.manifest_torn(ctx, slots, at, now_ns, effects);
+                }
+                // A foreign tip belongs to the draft. Even an append-only rebase can
+                // still refuse, leaving the reader on its original generation.
+                let mut view = copy_manifest(&self.manifest);
+                if view.apply_delta(delta).is_err() {
+                    return self.manifest_torn(ctx, slots, at, now_ns, effects);
+                }
+                (view, chain)
             }
-        } else if bytes.len() != slot.manifest_len as usize || crc32c::crc32c(bytes) != slot.manifest_crc {
-            return self.manifest_torn(ctx, slots, at, now_ns, effects);
-        } else if bytes.starts_with(&format::DELTA_MAGIC) {
-            let delta = match ManifestDelta::decode(bytes, slot, most) {
-                Ok(delta) => delta,
-                Err(why @ StoreError::Row { why: RowRefused::TooLong { .. }, .. }) => return Err(why),
-                Err(_) => return self.manifest_torn(ctx, slots, at, now_ns, effects),
-            };
-            let chain = delta.chain;
-            if slot.log_end() > LOG_MOST {
-                return self.manifest_torn(ctx, slots, at, now_ns, effects);
-            }
-            if self.slot != Some(delta.prev) || self.manifest.generation != delta.prev.generation || self.chain.is_none() {
-                // The last record need not have its trailing alignment padding on disk.
-                let start = chain.checkpoint.manifest_at;
-                let len = (slot.manifest_at - start) as usize + bytes.len();
-                effects.push(Effect::Read { file: log, at: start, len, tag: self.tag(MANIFEST_READ, 0) });
-                self.phase = Phase::ReadManifest { ctx, slots, at, fell_back, replay: Some(chain) };
-                return Ok(());
-            }
-            if self.chain != Some(Chain { checkpoint: chain.checkpoint, chain_len: chain.chain_len - 1 }) {
-                return self.manifest_torn(ctx, slots, at, now_ns, effects);
-            }
-            // A foreign tip belongs to the draft. Even an append-only rebase can
-            // still refuse, leaving the reader on its original generation.
-            let mut view = copy_manifest(&self.manifest);
-            if view.apply_delta(delta).is_err() {
-                return self.manifest_torn(ctx, slots, at, now_ns, effects);
-            }
-            (view, chain)
-        } else {
-            (Manifest::decode(bytes, most)?, Chain { checkpoint: slot, chain_len: 0 })
         };
-        if manifest.generation != slot.generation {
-            return self.manifest_torn(ctx, slots, at, now_ns, effects);
-        }
         if ctx == Ctx::Open {
             self.report.whole = Some(manifest.generation);
         }
@@ -13726,6 +13708,100 @@ fn sorted_keys<A: Allocator>(keys: &[Key], alloc: A) -> Vec<u8, A> {
     }
     bytes.truncate(kept * 32);
     bytes
+}
+
+/// Decode a tip or its requested replay, exactly as at open. A torn record permits
+/// recovery from the other slot. A refused checkpoint or segment cap is fatal.
+fn manifest_read(bytes: &[u8], slot: Slot, replay: Option<Chain>, most: u64) -> Result<Option<PendingManifest>, StoreError> {
+    let decoded = if let Some(chain) = replay {
+        replay_chain(bytes, slot, chain, most).map(PendingManifest::Full)
+    } else if bytes.len() != slot.manifest_len as usize || crc32c::crc32c(bytes) != slot.manifest_crc {
+        return Ok(None);
+    } else if bytes.starts_with(&format::DELTA_MAGIC) {
+        ManifestDelta::decode(bytes, slot, most).map(PendingManifest::Delta)
+    } else {
+        Ok(PendingManifest::Full(Manifest::decode(bytes, most)?))
+    };
+    match decoded {
+        Ok(PendingManifest::Full(manifest)) if manifest.generation != slot.generation => Ok(None),
+        Ok(PendingManifest::Delta(_)) if slot.log_end() > LOG_MOST => Ok(None),
+        Ok(record) => Ok(Some(record)),
+        Err(why @ StoreError::Row { why: RowRefused::TooLong { .. }, .. }) => Err(why),
+        Err(StoreError::Manifest { .. } | StoreError::Format { .. } | StoreError::Row { .. }) => Ok(None),
+        Err(why) => Err(why),
+    }
+}
+
+/// Through the tip, excluding alignment padding that need not have landed.
+fn replay_range(slot: Slot, chain: Chain) -> (u64, usize) {
+    let start = chain.checkpoint.manifest_at;
+    (start, (slot.manifest_at - start) as usize + slot.manifest_len as usize)
+}
+
+/// Read a range of a manifest log. A missing log or a short read returns a short
+/// slice (possibly empty). An IO refusal returns `None` and stops inspection.
+pub trait ManifestReader {
+    fn read(&mut self, log: u64, at: u64, len: usize) -> Option<&[u8]>;
+}
+
+/// The newest whole generation, if any, and whether a slot or its manifest was torn.
+pub struct HeadInspection {
+    pub committed: Option<ManifestSummary>,
+    pub recovered: bool,
+}
+
+/// The committed log and the segment files named by its replayed manifest.
+pub struct ManifestSummary {
+    pub generation: u64,
+    pub log: u64,
+    manifest: Manifest,
+}
+
+impl ManifestSummary {
+    /// All segment rows, including remote-only rows.
+    pub fn segment_count(&self) -> usize {
+        self.manifest.segments.len()
+    }
+
+    /// Local files only. A remote-only row can have a retired local copy.
+    pub fn active_segments(&self) -> impl Iterator<Item = u64> + '_ {
+        self.manifest.segments.iter().filter(|s| s.local).map(|s| s.id)
+    }
+
+    pub fn retired_segments(&self) -> impl Iterator<Item = u64> + '_ {
+        self.manifest.retired.iter().filter(|r| !r.log).map(|r| r.id)
+    }
+}
+
+/// Inspect both head slots without opening or repairing the store. As on open, try
+/// the older generation only if the newest was torn. Refuse foreign layouts, IO
+/// failures and committed heads for which neither generation survived.
+pub fn inspect_head(head: &[u8], reader: &mut impl ManifestReader) -> Option<HeadInspection> {
+    let (newest, older, torn) = match format::read_head(head) {
+        HeadRead::Fresh { torn } => return Some(HeadInspection { committed: None, recovered: torn.is_some() }),
+        HeadRead::Committed(newest, older, torn) => (newest, older, torn),
+        HeadRead::Version { .. } | HeadRead::Refused(_) => return None,
+    };
+    let mut recovered = torn.is_some();
+    for slot in [Some(newest), older].into_iter().flatten() {
+        let mut replay = None;
+        loop {
+            let (at, len) = replay.map_or((slot.manifest_at, slot.manifest_len as usize), |chain| replay_range(slot, chain));
+            let bytes = reader.read(slot.log, at, len)?;
+            // A refused record stops inspection. Only a torn record permits recovery.
+            let Ok(record) = manifest_read(bytes, slot, replay, SEGMENT_MOST) else { return None };
+            match record {
+                None => break,
+                Some(PendingManifest::Delta(delta)) => replay = Some(delta.chain),
+                Some(PendingManifest::Full(manifest)) => {
+                    let committed = Some(ManifestSummary { generation: manifest.generation, log: slot.log, manifest });
+                    return Some(HeadInspection { committed, recovered });
+                }
+            }
+        }
+        recovered = true;
+    }
+    None
 }
 
 /// Check each record against its child's link, including the head a second

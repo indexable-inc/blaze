@@ -209,6 +209,115 @@ fn shard_images_ignore_crate_partition_and_rewrite_only_the_edited_shard() {
 }
 
 #[test]
+fn reopen_preserves_a_sparse_partition_and_rejects_invalid_frames() {
+    let mut builder = ShardSetBuilder::new_in(Global);
+    for n in 0..257 {
+        builder.push_item(ItemKey(n), n, b"old");
+    }
+    let mut set = builder.finish().unwrap();
+    let remaining = [(ItemKey(0), 0)];
+    let plan = set.manifest().diff(&remaining).unwrap();
+    set.apply_delta(&plan, &[]).unwrap();
+    // A cold build would collapse the empty partition.
+    assert_eq!(shard_count_for_items(remaining.len()), 1);
+    let frames = [set.shards()[0].as_bytes(), set.shards()[1].as_bytes()];
+    let reopened = ShardSet::from_existing_shards_in(&[frames[1], frames[0]], Global).unwrap();
+    assert_eq!(reopened.manifest().shard_count(), 2);
+    assert!(reopened.manifest().diff(&remaining).unwrap().dirty_shards.is_empty());
+    for (shard, frame) in reopened.shards().iter().zip(frames) {
+        assert_eq!(shard.as_bytes(), frame);
+        assert_ne!(shard.as_bytes().as_ptr(), frame.as_ptr());
+    }
+
+    let occupied = frames[shard_index_for_key(ItemKey(0), 2).0 as usize];
+    for invalid in [&[][..], &[occupied][..], &[occupied, occupied][..]] {
+        assert!(matches!(
+            ShardSet::from_existing_shards_in(invalid, Global),
+            Err(ShardError::InvalidPartition { .. })
+        ));
+    }
+    let torn = &frames[1][..frames[1].len() - 1];
+    assert!(matches!(
+        ShardSet::from_existing_shards_in(&[frames[0], torn], Global),
+        Err(ShardError::Frame(_))
+    ));
+}
+
+#[test]
+fn mixed_delta_matches_a_fresh_build_and_only_queues_dirty_frames() {
+    let mut before = ShardSetBuilder::new_in(Global);
+    let mut after = ShardSetBuilder::new_in(Global);
+    let mut digests = Vec::new_in(Global);
+    let key_in = |start: u128, id| {
+        (start..start + 513).map(ItemKey).find(|&key| shard_index_for_key(key, 4) == id).unwrap()
+    };
+    let removed = key_in(0, ShardId(0));
+    let edit = ShardItem { key: key_in(0, ShardId(1)), content_hash: NEW_HASH, payload: REPLACEMENT };
+    let add = ShardItem { key: key_in(513, ShardId(0)), content_hash: 77, payload: b"new" };
+    for n in 0..513 {
+        let key = ItemKey(n);
+        before.push_item(key, n, b"old");
+        if key != removed && key != edit.key {
+            after.push_item(key, n, b"old");
+            digests.push((key, n));
+        }
+    }
+    for item in [edit, add] {
+        after.push_item(item.key, item.content_hash, item.payload);
+        digests.push((item.key, item.content_hash));
+    }
+    let before = before.finish().unwrap();
+    let after = after.finish().unwrap();
+    let mut frames = Vec::new_in(Global);
+    for shard in before.shards() {
+        frames.push(shard.as_bytes());
+    }
+    let mut set = ShardSet::from_existing_shards_in(&frames, Global).unwrap();
+    let mut plan = set.manifest().diff(&digests).unwrap();
+    assert_eq!(plan.dirty_shards.as_slice(), &[ShardId(0), ShardId(1)]);
+    assert_eq!(plan.removed_items.as_slice(), &[removed]);
+    assert_eq!(plan.changed_items.as_slice(), &[edit.key]);
+    assert_eq!(plan.added_items.as_slice(), &[add.key]);
+    for (provided, missing) in [(add, edit), (edit, add)] {
+        assert_eq!(set.apply_delta(&plan, &[provided]), Err(ShardError::MissingUpsert(missing.key)));
+        for (shard, original) in set.shards().iter().zip(&frames) {
+            assert_eq!(shard.as_bytes(), *original);
+        }
+        let retry = set.manifest().diff(&digests).unwrap();
+        assert_eq!(retry.removed_items, plan.removed_items);
+        assert_eq!(retry.changed_items, plan.changed_items);
+        assert_eq!(retry.added_items, plan.added_items);
+    }
+    assert_eq!(plan.dirty_shards.pop(), Some(ShardId(1)));
+    assert!(set.apply_delta(&plan, &[add, edit]).is_err());
+    plan.dirty_shards.push(ShardId(1));
+    assert_eq!(
+        set.apply_delta(&plan, &[add, edit, add]),
+        Err(ShardError::DuplicateItem(add.key))
+    );
+    let clean = [2, 3].map(|i| set.shards()[i].as_bytes().as_ptr());
+    set.apply_delta(&plan, &[add, edit]).unwrap();
+    assert_eq!(clean, [2, 3].map(|i| set.shards()[i].as_bytes().as_ptr()));
+    assert!(set.manifest().diff(&digests).unwrap().dirty_shards.is_empty());
+    assert!(set.manifest().single_edit(add.key, add.content_hash).unwrap().dirty_shards.is_empty());
+    assert!(matches!(set.manifest().single_edit(removed, 0), Err(ShardError::MissingItem(_))));
+    for (i, shard) in set.shards().iter().enumerate() {
+        assert_eq!(shard.as_bytes(), after.shards()[i].as_bytes());
+        assert_eq!(shard.as_bytes() != frames[i], i < 2);
+    }
+    let mut queued = Vec::new_in(Global);
+    set.enqueue_dirty(&plan, |id, bytes| {
+        assert_eq!(set.shard_bytes(id), Some(bytes));
+        assert_eq!(&bytes[..6], &MANIFEST_MAGIC);
+        assert_eq!(ItemShardView::from_bytes(bytes).unwrap().header().shard_index, id.0);
+        queued.push(id);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    assert_eq!(queued, plan.dirty_shards);
+}
+
+#[test]
 fn manifest_diff_classifies_changes_and_refuses_ambiguous_keys() {
     let empty = ShardSetBuilder::new_in(Global).finish().unwrap();
     assert_eq!(empty.shards().len(), 1);

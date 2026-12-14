@@ -28,7 +28,7 @@ use bstd::cli::{ParseOutcome, parse_in};
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, Entries, EntryKind, Fs, ReadOnly};
+use bstd::fs::{Dir, Entries, EntryKind, Fs, FsKind, ReadOnly};
 use bstd::mem::Bytes;
 use bstd::out::Out;
 use bstd::path::Path;
@@ -52,15 +52,6 @@ const MAX_SCAN_ENTRIES: usize = 200_000;
 /// store finishes in tens of milliseconds.
 const MAX_DRIVE_PROBES: usize = 1024;
 const MAX_DRIVE_PROBES_PER_SEGMENT: usize = 64;
-/// Plain store `head` file length (two 64 B slots a page apart, matching `blaze-cas`).
-const HEAD_LEN: usize = 4096 + 64;
-const MANIFEST_HEADER: usize = 40;
-const SEGMENT_ROW: usize = 88;
-const MANIFEST_PREFIX: usize = 16;
-const MANIFEST_COMPRESSED_HEADER: usize = 20;
-const MANIFEST_COMPRESS_MIN: usize = 4096;
-const MANIFEST_COMPRESS_MAX: usize = 1 << 20;
-
 /// Grouping mode for `blaze store --by <hybrid|kind|path|crate>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StoreUsageBy {
@@ -1030,10 +1021,10 @@ pub(crate) fn render_json<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// Read-Only `$BLAZE_HOME` & `f7s4` Plain Store Scanner
+// Read-Only `$BLAZE_HOME` & current-format Plain Store Scanner
 // ---------------------------------------------------------------------------
 
-/// Semantic record kind buckets inside the active `f7s4` plain store.
+/// Semantic record kind buckets inside the active plain store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 enum RecordBucket {
@@ -1192,183 +1183,51 @@ fn classify_drive_magic(magic: &[u8]) -> RecordBucket {
     RecordBucket::Other
 }
 
-fn read_u32_le(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..)?.first_chunk::<4>().copied()?))
+/// Both diagnostics read only the ranges requested by the store's replay engine.
+/// A missing log may be a torn commit. A failed confined read must stop inspection.
+struct ManifestLogs<'a> {
+    cx: &'a Cx,
+    home: &'a Dir<ReadOnly>,
+    entries: &'a Entries,
+    bytes: Bytes<'a>,
 }
 
-fn read_u64_le(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(at..)?.first_chunk::<8>().copied()?))
-}
-
-#[derive(Clone, Copy)]
-struct HeadSlot {
-    generation: u64,
-    log: u64,
-    at: u64,
-    len: usize,
-    crc: u32,
-}
-
-fn decode_head_slots(bytes: &[u8]) -> Option<[Option<HeadSlot>; 2]> {
-    if bytes.len() != HEAD_LEN {
-        return None;
-    }
-    let mut slots = [None; 2];
-    for (parity, (at, decoded)) in [0usize, 4096usize].into_iter().zip(&mut slots).enumerate() {
-        let slot = bytes.get(at..at + 64)?;
-        if slot.iter().all(|&b| b == 0) {
-            continue;
-        }
-        if slot.get(..4) != Some(b"BLPH") {
-            continue;
-        }
-        if read_u32_le(slot, 60)? != blaze_ids::crc32c::crc32c(slot.get(..60)?) {
-            continue;
-        }
-        let generation = read_u64_le(slot, 8)?;
-        if read_u32_le(slot, 4)? != plain::FORMAT || generation % 2 != parity as u64 {
-            continue;
-        }
-        *decoded = Some(HeadSlot {
-            generation,
-            log: read_u64_le(slot, 16)?,
-            at: read_u64_le(slot, 24)?,
-            len: usize::try_from(read_u32_le(slot, 32)?).ok()?,
-            crc: read_u32_le(slot, 36)?,
-        });
-    }
-    slots.sort_unstable_by_key(|s| core::cmp::Reverse(s.map(|x| x.generation)));
-    Some(slots)
-}
-
-struct ActiveManifest<'a> {
-    active_log: u64,
-    active_segments: Vec<u64, Alloc<'a>>,
-}
-
-impl ActiveManifest<'_> {
-    fn contains_segment(&self, id: u64) -> bool {
-        self.active_segments.binary_search(&id).is_ok()
-    }
-}
-
-/// Decode active segment IDs from the committed `f7s4` head + manifest log (supports both raw
-/// `BLPM` and rANS-compressed `BLPC`). Returns `None` if head/manifest is absent or unreadable.
-fn read_active_manifest<'a>(
-    cx: &Cx,
-    home: &Dir<ReadOnly>,
-    entries: &Entries,
-    alloc: Alloc<'a>,
-) -> Option<ActiveManifest<'a>> {
-    let head_idx = entries.find("head")?;
-    if entries.kind(head_idx) != EntryKind::File || entries.len_of(head_idx) != HEAD_LEN as u64 {
-        return None;
-    }
-    let head_path = entries.path(head_idx).ok()?;
-    let mut buf = Bytes::new_in(cx.frame(), "store usage head");
-    if !home
-        .read_range_confined(cx, &head_path, 0, HEAD_LEN + 1, &mut buf)
-        .is_ok_and(|n| n == HEAD_LEN)
-    {
-        return None;
-    }
-    let slots = decode_head_slots(buf.as_slice())?;
-    for slot in slots.into_iter().flatten() {
-        if let Some(m) = decode_manifest_slot(cx, home, entries, slot, alloc) {
-            return Some(m);
-        }
-    }
-    None
-}
-
-fn decode_manifest_slot<'a>(
-    cx: &Cx,
-    home: &Dir<ReadOnly>,
-    entries: &Entries,
-    slot: HeadSlot,
-    alloc: Alloc<'a>,
-) -> Option<ActiveManifest<'a>> {
-    if slot.len < MANIFEST_PREFIX || slot.len > MANIFEST_COMPRESS_MAX {
-        return None;
-    }
-    if !slot.at.is_multiple_of(plain::ALIGN) {
-        return None;
-    }
-    let name = bstd::mem::format_in!(cx.frame(), "manifests-{:016x}", slot.log);
-    let log_idx = entries.find(name.as_str())?;
-    if entries.kind(log_idx) != EntryKind::File {
-        return None;
-    }
-    if slot.at.checked_add(slot.len as u64)? > entries.len_of(log_idx) {
-        return None;
-    }
-    let log_path = entries.path(log_idx).ok()?;
-
-    let mut raw = Vec::with_capacity_in(slot.len, alloc);
-    let mut chunk = Bytes::new_in(cx.frame(), "store usage manifest");
-    let mut offset = 0usize;
-    while offset < slot.len {
-        chunk.clear();
-        let want = (slot.len - offset).min(64 * 1024);
-        let got = home
-            .read_range_confined(cx, &log_path, slot.at + offset as u64, want, &mut chunk)
-            .ok()?;
-        if got != want {
+impl plain::ManifestReader for ManifestLogs<'_> {
+    fn read(&mut self, log: u64, at: u64, len: usize) -> Option<&[u8]> {
+        let name = bstd::mem::format_in!(self.cx.frame(), "manifests-{log:016x}");
+        let Some(index) = self.entries.find(name.as_str()) else { return Some(&[]) };
+        if self.entries.kind(index) != EntryKind::File {
             return None;
         }
-        raw.extend_from_slice(chunk.as_slice());
-        offset += want;
-    }
-
-    if blaze_ids::crc32c::crc32c(raw.as_slice()) != slot.crc {
-        return None;
-    }
-
-    let decoded_buf: Vec<u8, Alloc<'a>>;
-    let body: &[u8] = match raw.get(..4) {
-        Some(b"BLPM") => raw.as_slice(),
-        Some(b"BLPC") => {
-            if raw.len() < MANIFEST_COMPRESSED_HEADER {
-                return None;
-            }
-            let total_len = usize::try_from(read_u32_le(raw.as_slice(), MANIFEST_PREFIX)?).ok()?;
-            if !(MANIFEST_COMPRESS_MIN..=MANIFEST_COMPRESS_MAX).contains(&total_len)
-                || total_len <= raw.len()
-            {
-                return None;
-            }
-            let mut out = Vec::new_in(alloc);
-            out.resize(total_len, 0u8);
-            out[..MANIFEST_PREFIX].copy_from_slice(&raw[..MANIFEST_PREFIX]);
-            blaze_cas::rans::decode(&raw[MANIFEST_COMPRESSED_HEADER..], &mut out[MANIFEST_PREFIX..]).ok()?;
-            decoded_buf = out;
-            decoded_buf.as_slice()
+        if at.checked_add(len as u64)? > self.entries.len_of(index) {
+            return Some(&[]);
         }
-        _ => return None,
-    };
+        let path = self.entries.path(index).ok()?;
+        self.bytes.clear();
+        match self.home.read_range_confined(self.cx, &path, at, len, &mut self.bytes) {
+            Ok(_) => Some(self.bytes.as_slice()),
+            Err(error) if error.kind == FsKind::NotFound => Some(&[]),
+            Err(_) => None,
+        }
+    }
+}
 
-    if body.len() < MANIFEST_HEADER
-        || read_u32_le(body, 4) != Some(plain::FORMAT)
-        || read_u64_le(body, 8) != Some(slot.generation)
-        || read_u32_le(body, 36) != Some(0)
-    {
+pub(crate) fn inspect_store_head(
+    cx: &Cx,
+    home: &Dir<ReadOnly>,
+    entries: &Entries,
+    index: usize,
+) -> Option<plain::HeadInspection> {
+    if entries.kind(index) != EntryKind::File || entries.len_of(index) > plain::HEAD_LEN as u64 {
         return None;
     }
-    let seg_count = usize::try_from(read_u32_le(body, 16)?).ok()?;
-    let segs_end = MANIFEST_HEADER.checked_add(seg_count.checked_mul(SEGMENT_ROW)?)?;
-    if segs_end > body.len() {
-        return None;
-    }
-
-    let mut active_segments = Vec::with_capacity_in(seg_count, alloc);
-    for i in 0..seg_count {
-        let row_at = MANIFEST_HEADER + i * SEGMENT_ROW;
-        let seg_id = read_u64_le(body, row_at)?;
-        active_segments.push(seg_id);
-    }
-    active_segments.sort_unstable();
-    active_segments.dedup();
-    Some(ActiveManifest { active_log: slot.log, active_segments })
+    let path = entries.path(index).ok()?;
+    let mut head = Bytes::new_in(cx.frame(), "store head");
+    // A cut second slot can leave the first slot and its entire chain intact.
+    // Read one extra byte so CAS also rejects a head that grew past its limit.
+    home.read_range_confined(cx, &path, 0, plain::HEAD_LEN + 1, &mut head).ok()?;
+    let mut logs = ManifestLogs { cx, home, entries, bytes: Bytes::new_in(cx.frame(), "store manifest") };
+    plain::inspect_head(head.as_slice(), &mut logs)
 }
 
 struct StoreScan<'a> {
@@ -1383,8 +1242,8 @@ struct StoreScan<'a> {
 }
 
 /// Read-only inspection of `$BLAZE_HOME/store`:
-/// - Active `f7s4` segments: header + footer + 48 B index entries -> semantic record buckets.
-/// - Retired/orphaned `f7s4` segments, stale manifests/tmp files, and other-format stores (`f6s3`,
+/// - Active current-format segments: header + footer + 48 B index entries -> semantic record buckets.
+/// - Retired/orphaned current-format segments, stale manifests/tmp files, and other-format stores (`f6s3`,
 ///   legacy <=4 files) -> accounted explicitly under `reclaimable_bytes`.
 fn scan_store_dir<'a>(
     cx: &Cx,
@@ -1433,7 +1292,7 @@ fn scan_store_dir<'a>(
                     scan.total_bytes = scan.total_bytes.saturating_add(dir_bytes);
                     scan.total_records = scan.total_records.saturating_add(dir_files);
                     if PlaceName::parse(name).is_some() {
-                        // Superseded / other-version store folder (e.g. `f6s3` beside `f7s4`).
+                        // Superseded / other-version store folder (e.g. `f6s3` beside `PlaceName::THIS`).
                         scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(dir_bytes);
                         scan.other_form_bytes = scan.other_form_bytes.saturating_add(dir_bytes);
                         scan.other_forms.push((String::from_str_in(name, alloc), dir_bytes, dir_files));
@@ -1467,7 +1326,15 @@ fn scan_active_format_dir(
 ) {
     let Ok(dir_path) = Path::new(STORE_DIR) else { return };
     let Ok(Some(entries)) = home.entries_confined(cx, &dir_path) else { return };
-    let manifest = read_active_manifest(cx, home, &entries, alloc);
+    let manifest = entries.find("head")
+        .and_then(|index| inspect_store_head(cx, home, &entries, index))
+        .and_then(|head| head.committed)
+        .map(|summary| {
+            let mut active = Vec::with_capacity_in(summary.segment_count(), alloc);
+            active.extend(summary.active_segments());
+            active.sort_unstable();
+            (summary.log, active)
+        });
 
     let mut head_buf = Bytes::new_in(cx.frame(), "store usage seg head");
     let mut foot_buf = Bytes::new_in(cx.frame(), "store usage seg foot");
@@ -1504,7 +1371,7 @@ fn scan_active_format_dir(
         if let Some(hex) = name.strip_prefix("manifests-")
             && let Ok(log_id) = u64::from_str_radix(hex, 16)
         {
-            if manifest.as_ref().is_some_and(|m| m.active_log != log_id) {
+            if manifest.as_ref().is_some_and(|(log, _)| *log != log_id) {
                 scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(len);
             } else {
                 scan.buckets[RecordBucket::Index as usize].bytes =
@@ -1518,7 +1385,7 @@ fn scan_active_format_dir(
             && plain::store_leaf(name)
             && let Ok(seg_id) = u64::from_str_radix(hex, 16)
         {
-            let is_retired = manifest.as_ref().is_some_and(|m| !m.contains_segment(seg_id));
+            let is_retired = manifest.as_ref().is_some_and(|(_, active)| active.binary_search(&seg_id).is_err());
             if is_retired {
                 scan.retired_segments += 1;
                 scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(len);
@@ -2521,7 +2388,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_synthetic_blaze_home_with_f7s4_segment_other_form_and_buckets() {
+    fn scan_synthetic_blaze_home_with_current_segment_other_form_and_buckets() {
         let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
@@ -2534,7 +2401,7 @@ mod tests {
             .home(&cx, "/home/u", &Path::new(".blaze").expect("path"))
             .expect("open synthetic home");
 
-        // 1. Build a real `f7s4` segment via `blaze_cas::plain::seal_segment` containing a
+        // 1. Build a real current-format segment via `blaze_cas::plain::seal_segment` containing a
         //    `CodeRecord` entry and an `AIR` (`Body`) entry!
         let code_payload = [0xABu8; 4096];
         let air_payload = [0xCDu8; 2048];
@@ -2548,7 +2415,7 @@ mod tests {
         let seg_rel = bstd::mem::format_in!(&frame, "{STORE_DIR}/seg-{seg_id:016x}");
         home_rw
             .publish(&cx, &Path::new(seg_rel.as_str()).expect("seg path"), Content::bytes(&seg_bytes), Durable::No)
-            .expect("write f7s4 segment");
+            .expect("write current segment");
 
         // 2. Plant an older-format store directory `store/f6s3/seg-old` (must show as reclaimable!).
         let old_payload = [0x11u8; 3072];

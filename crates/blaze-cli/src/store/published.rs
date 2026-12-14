@@ -330,7 +330,7 @@ fn key_of(bytes: &[u8]) -> CasKey {
 pub struct WorkspaceBaseWalk {
     /// Non-empty `BEP7` pages walked (lower-half content + upper-half `READERS`).
     pub pages: u32,
-    /// Radix leaf shards (`BEX1`) and directory sub-records (`BEF1`/`BEPL`/`BES1`) walked.
+    /// Radix records, Names/Heads index and distinct BZEX01 shards walked.
     pub tree_records: u32,
     /// `BEXT` `TaskTable` chunk records walked.
     pub task_chunks: u32,
@@ -354,6 +354,7 @@ const fn is_workspace_base_task_kind(kind: DriveKind) -> bool {
 /// - the `BER7` root and any radix directory sub-records (`BEF1`/`BEPL`/`BES1`) and leaf shards (`BEX1`);
 /// - every `BEXT` `TaskTable` chunk;
 /// - every live `BEP7` page (content + `READERS`);
+/// - the answer's Names/Heads index and BZEX01 frames, including shared Signature sources;
 /// - every `CrateScope`, `Signature`, `ImplBucket`, and `BodyCheck` task record referenced by
 ///   content pages (plus any `Expansion` records filed beside `CrateScope` records).
 ///
@@ -567,6 +568,27 @@ pub fn walk_workspace_base<'l, D: Driver>(
     }
     task_keys.truncate(kept);
 
+    // The answer index also covers partitions with no Signature rows.
+    let mut frames = with alloc = alloc { Scratch::new() };
+    let index = beside_key(CasKey(root_key.0));
+    let invalid = |key: CasKey, what: &'static str| PublishedError::WorkspaceBase {
+        what: "Names/Heads",
+        why: PagesError::Reach { owner: root_key, index: DriveKey(key.0), what },
+    };
+    if let Some(rec) = lent.get(&index)
+        .map_err(|why| PublishedError::RecordStore { what: "Names/Heads index", key: index, why })?
+    {
+        if !ReservedTag::Index.is(rec.tag) || rec.bytes.is_empty() || !rec.bytes.len().is_multiple_of(32) {
+            return Err(invalid(index, "malformed shard index"));
+        }
+        with alloc = alloc {
+            collected.push(Walked { key: index.0, tag: rec.tag, namespace: rec.namespace, bytes: rec.bytes });
+            for bytes in rec.bytes.chunks_exact(32) {
+                frames.push(key_of(bytes));
+            }
+        }
+        summary.tree_records = summary.tree_records.saturating_add(1);
+    }
     let mut beside_expansion_keys = with alloc = alloc { Scratch::new() };
     for &(kind, key) in task_keys.iter() {
         let Some(rec) = lent
@@ -579,6 +601,19 @@ pub fn walk_workspace_base<'l, D: Driver>(
             collected.push(Walked { key: key.0, tag: rec.tag, namespace: rec.namespace, bytes: rec.bytes });
         }
         summary.task_records = summary.task_records.saturating_add(1);
+        // A group names its backing frame even in answers predating the index.
+        // Ordinary Signature sources are input digests, not CAS references.
+        if kind == DriveKind::Signature && crate::engine_check::signature_group_key(rec.bytes).0 == key.0 {
+            let Ok(blaze_drive::record::Stored::Whole(group)) = blaze_drive::record::open(rec.bytes) else {
+                return Err(invalid(key, "malformed Signature group"));
+            };
+            if group.name != DriveName::new(DriveKind::Signature, group.source) {
+                return Err(invalid(key, "Signature group names another shard"));
+            }
+            with alloc = alloc {
+                frames.push(CasKey(group.source));
+            }
+        }
         if kind == DriveKind::CrateScope {
             let bkey = beside_key(key);
             if let Some(b_rec) = lent
@@ -597,6 +632,24 @@ pub fn walk_workspace_base<'l, D: Driver>(
                 }
             }
         }
+    }
+
+    frames.sort_unstable();
+    dedup_sorted(&mut frames);
+    for &key in frames.iter() {
+        let what = "workspace base BZEX01 Names/Heads shard";
+        let rec = lent.get(&key)
+            .map_err(|why| PublishedError::RecordStore { what, key, why })?
+            .ok_or(PublishedError::MissingRecord { what, key })?;
+        if crate::engine_check::world_frame_key(rec.bytes).0 != key.0
+            || blaze_build::compiled_world::ItemShardView::from_bytes(rec.bytes).is_err()
+        {
+            return Err(invalid(key, "invalid or mismatched BZEX01 shard"));
+        }
+        with alloc = alloc {
+            collected.push(Walked { key: key.0, tag: rec.tag, namespace: rec.namespace, bytes: rec.bytes });
+        }
+        summary.tree_records = summary.tree_records.saturating_add(1);
     }
 
     beside_expansion_keys.sort_unstable();
@@ -1358,14 +1411,22 @@ mod tests {
         let file_name = DriveName::new(DriveKind::FileItems, ContentId([6; 32]));
 
         let scope_bytes = b"crate-scope-payload";
-        let sig_bytes = b"signature-payload";
+        let mut builder = blaze_build::compiled_world::ShardSetBuilder::new_in(alloc);
+        builder.push_item(blaze_build::compiled_world::item_key_from_content_id(sig_name.subject), 1, b"signature-payload");
+        let shards = builder.finish().expect("build head shard");
+        let frame = shards.shards()[0].as_bytes();
+        let frame_key = crate::engine_check::world_frame_key(frame);
+        let sig_bytes = blaze_drive::record::write_listed(
+            DriveName::new(DriveKind::Signature, frame_key.0), frame_key.0, frame_key.0, &[],
+            &blaze_drive::record::Listed { parts: &[], paths: &[], findings: &[] }, b"trailer", alloc,
+        );
         let impl_bytes = b"impl-bucket-payload";
         let body_bytes = b"body-check-payload";
         let lint_bytes = b"local-lint-payload";
         let exp_bytes = b"macro-expansion-payload";
 
         let scope_key = blaze_drive::key::content_key(scope_bytes);
-        let sig_key = blaze_drive::key::content_key(sig_bytes);
+        let sig_key = crate::engine_check::signature_group_key(&sig_bytes);
         let impl_key = blaze_drive::key::content_key(impl_bytes);
         let body_key = blaze_drive::key::content_key(body_bytes);
         let lint_key = blaze_drive::key::content_key(lint_bytes);
@@ -1416,6 +1477,7 @@ mod tests {
             for &(k, bytes) in &[
                 (scope_key, &scope_bytes[..]),
                 (sig_key, &sig_bytes[..]),
+                (frame_key, frame),
                 (impl_key, &impl_bytes[..]),
                 (body_key, &body_bytes[..]),
                 (lint_key, &lint_bytes[..]),
@@ -1440,10 +1502,18 @@ mod tests {
         assert!(has_key(encoded.root), "BER7 root walked");
         assert!(has_key(scope_key), "CrateScope walked");
         assert!(has_key(sig_key), "Signature walked");
+        assert!(has_key(frame_key), "Signature source walked without a directory");
         assert!(has_key(impl_key), "ImplBucket walked");
         assert!(has_key(body_key), "BodyCheck walked");
         assert!(has_key(exp_key), "Expansion walked");
         assert!(!has_key(lint_key), "Lint record is NOT part of WorkspaceBase semantic closure");
+
+        let root = CasKey(encoded.root.0);
+        let index = lent.index_beside(root, &[CasKey(frame_key.0)]).expect("index head shards");
+        let mut indexed = OwnVec::new_in(alloc);
+        walk_workspace_base(&lent, encoded.root, shared, &mut indexed).expect("walk indexed workspace base");
+        assert!(indexed.iter().any(|w| w.key == index.0));
+        assert_eq!(indexed.iter().filter(|w| w.key == frame_key.0).count(), 1);
     }
 
     #[test]

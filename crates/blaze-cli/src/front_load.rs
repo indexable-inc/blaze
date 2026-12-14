@@ -2,7 +2,7 @@
 //!
 //! front2 checks a body over `Records` (front2 source.rs), which asks a [`Load`] for a crate's
 //! names section, its items section and the texts their rows point into, each the first time
-//! a question reaches it. Here those come from the command's store: a crate's two sections are
+//! a question reaches it. Live request sections take precedence. Unchanged sections are
 //! read from its `CrateScope` record ([`crate::names::sections`]: the record names.rs `run`
 //! files), found by the record's key as the request machine gave it (an [`Input`]); the texts
 //! come from the world's trees (`/<tree>/<path>`: the checkout, the toolchain's packs, the
@@ -1140,6 +1140,7 @@ impl Drop for HeadsSnaps {
 
 pub(crate) struct ScopeRecords<'r> {
     snapshot: &'r StoreSnapshot,
+    live: Option<&'r dyn crate::engine_names::LiveNames>,
     heap: &'static blaze_own::Heap,
     crates: usize,
     /// Allocated lazily on first `records()` ask so unused `ScopeRecords` (e.g. `groups` setup
@@ -1186,6 +1187,7 @@ impl<'r> ScopeRecords<'r> {
     ) -> ScopeRecords<'r> {
         ScopeRecords {
             snapshot,
+            live: None,
             heap,
             crates,
             slots: SingleflightSlot::new(),
@@ -1309,9 +1311,19 @@ impl<'r> ScopeRecords<'r> {
             .map_err(|&e| e)
     }
 
-    /// The one read of crate `one`'s record: from the snapshot by its key, in place, opened.
+    pub(crate) fn with_live_names(mut self, live: &'r dyn crate::engine_names::LiveNames) -> Self {
+        self.live = Some(live);
+        self
+    }
+
+    /// The append-only request index sees later waves without advancing the
+    /// snapshot. A newly published payload needs no store framing or copy.
     fn read(&self, one: &Unopened, counts: &mut crate::engine_records::ReadCounts) -> Result<CrateRecords<'r>, ByNeedError> {
         let name = one.input.name;
+        if let Some(parts) = self.live.and_then(|live| live.sections(one.input)) {
+            return checked_records_lazy(name, one.key, parts.exports, parts.names, parts.items, parts.expansions)
+                .map_err(|error| ByNeedError::Read(error.into()));
+        }
         let bytes = self.snapshot.get(one.input.at).map_err(|error| ByNeedError::Snapshot { name, at: one.input.at, error })?;
         let bytes = bytes.ok_or_else(|| ByNeedError::Read(LoadError::NotInStore { name, at: one.input.at }.into()))?;
         let record = blaze_cas::plain::Aligned16::new(bytes).map_err(|why| ByNeedError::Read(crate::engine_records::ReadError::NotInPlace { name, why: blaze_cas::plain::NotInPlace::Misaligned(why) }))?;
@@ -1409,7 +1421,8 @@ impl<'r> CrateRecordsCache<'r> {
             )));
         }
         let unopened = Unopened { input, key: list.key(at), world_at: at, name, package: list.shown_from(at) };
-        match present(snapshot, &unopened) {
+        let present = if names.live_names().sections(input).is_some() { Ok(Ok(())) } else { present(snapshot, &unopened) };
+        match present {
             Ok(Ok(())) => {
                 if let Some(slot) = self.present.get_mut(at) {
                     *slot = Some(unopened);

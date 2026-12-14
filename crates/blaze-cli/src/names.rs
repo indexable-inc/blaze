@@ -31,6 +31,7 @@
 use std::alloc::Global;
 use std::string::String;
 
+use blaze_build::compiled_world::{ChunkItem, split_top_level_chunks};
 use blaze_drive::{Kind, Name, TaskFailure, Why};
 use blaze_fetch::SourceId;
 use blaze_fetch::pack::PackView;
@@ -1218,6 +1219,62 @@ fn scope_record_mode<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: &blaze_s
     // return warm chunks to the chunk cache on drop), so giant generated crates such as
     // `aws_sdk_ec2` never hit an artificial 256 MiB cap in parallel section workers.
     scope_record_with_scratch(cx, workers, done, crate_name, member, has_surface, waits, metered, kept, force_par, scope::CALL_SCRATCH)
+}
+
+/// Resolve a contiguous list of modules or outline entries. Each item id starts
+/// a subtree. A chunk owns all descendants up to the next chunk's first id.
+#[derive(Clone, Copy)]
+pub(crate) struct NamesPool<'a>(pub(crate) Option<(&'a Cx, core::num::NonZeroU32)>);
+
+impl<'a> NamesPool<'a> {
+    pub(crate) fn new(cx: &'a Cx, workers: core::num::NonZeroU32) -> Self {
+        let width = workers.get().min(cx.workers());
+        Self(core::num::NonZeroU32::new(width).map(|count| (cx, count)))
+    }
+
+    pub(crate) fn map<T: Send>(
+        self,
+        len: usize,
+        items: impl FnOnce() -> blaze_own::Vec<ChunkItem, Global>,
+        resolve: impl Fn(core::ops::Range<usize>) -> T + Sync,
+        mut merge: impl FnMut(T),
+    ) -> Result<(), bstd::task::TaskError> {
+        let Some((cx, workers)) = self.0.filter(|(_, workers)| len >= 128 && workers.get() > 1) else {
+            merge(resolve(0..len));
+            return Ok(());
+        };
+        let items = items();
+        if items.len() < 2 {
+            merge(resolve(0..len));
+            return Ok(());
+        }
+        let lanes = workers.get().saturating_mul(4);
+        let weight = items.iter().map(|item| item.weight).sum::<u64>();
+        let target = weight.div_ceil(u64::from(lanes));
+        let limit = u32::try_from(items.len()).expect("Names rows fit u32").div_ceil(lanes).max(8);
+        let chunks = split_top_level_chunks(&items, target, limit, Global);
+        let mut slots = blaze_own::Vec::with_capacity_in(chunks.len(), Global);
+        for chunk in chunks {
+            let start = items[chunk.first_item_idx as usize].item_id as usize;
+            let next = (chunk.first_item_idx + chunk.item_count) as usize;
+            let end = items.get(next).map_or(len, |item| item.item_id as usize);
+            slots.push((start..end, None));
+        }
+        drop(items);
+        crate::par_split::for_each_mut::<_, bstd::task::TaskError, _>(
+            cx, workers, &mut slots, 1, "names: resolve module items", 64 << 10,
+            |_, _, part| {
+                for (range, result) in part {
+                    *result = Some(resolve(range.clone()));
+                }
+                Ok(())
+            },
+        )?;
+        for (_, result) in slots {
+            merge(result.expect("each Names chunk completed before merge"));
+        }
+        Ok(())
+    }
 }
 
 struct ItemsWorkers<'a> {

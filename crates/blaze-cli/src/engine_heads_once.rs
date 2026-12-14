@@ -49,14 +49,10 @@
 //! is a member (engine_seeds.rs `CrateAt::closed`) has text a fetched pack's, named by its crate
 //! key, so its head's record is keyed before the freeze (engine_seeds.rs `dependency_key`: its
 //! names record's key, the cell, the form's version, the tool). The table finds it under that
-//! key in the store's committed snapshot, in place ([`KnownHeads::known`]); one frozen this
-//! command is put at the phase's commit ([`HeadsOnce::put_dependencies`]) and found by the next
-//! command, nothing frozen again. A reader's read of it is its crate's `WHOLE` cell alone
+//! key in the request's immutable mounts or committed snapshot ([`KnownHeads::known`]).
+//! New freezes stay in the table across waves. [`HeadsOnce::seal_dependencies`] groups
+//! them for downstream readers and the answer commit. A reader takes its crate's `WHOLE` cell alone
 //! ([`task_reads`]): no [`Cover`], which stays for a dependency that depends on a member.
-//!
-//! NOT YET: the committed bytes are still lent from the request's heap to its end (the floor
-//! is 0 held after each commit); a member head's bytes are in its task's payload as well as in
-//! the table (2 copies; floor 1).
 //!
 //! WHY IT IS SOUND: a frozen head is a function of its cell and the names it read (head.rs
 //! `freeze_seeded`); a reader's bytes are a function of its own reads and the bytes of the heads
@@ -99,7 +95,7 @@ use std::sync::OnceLock;
 use blaze_cas::plain::Snapshot;
 use blaze_core::lock::{Lock, Signal};
 use blaze_drive::{Key, Name};
-use blaze_engine::{CellId, Stage, Task, View};
+use blaze_engine::{CellId, Task, View};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_ids::ContentId;
 use blaze_ladder::front2::buckets::{ImplShelf, ShelfSource, TableSet, check_framed, impl_tables_name, impl_tables_task};
@@ -120,11 +116,13 @@ use blaze_ladder::front2::receiver::Pointers;
 use blaze_own::pod::bytes_of_slice;
 use blaze_own::{Alloc, SharedAlloc, Vec};
 use blaze_world::crate_list::CrateGraph;
+#[cfg(test)]
 use bstd::cx::Cx;
 use bstd::mem::Frame;
 use bstd::sync::CachePadded;
 
 use crate::CliError;
+use crate::engine_check::global::Globals;
 use crate::engine_seeds::{DependencyFinder, HeadRecords, KEY_BYTES, Keyed};
 use crate::engine_head_consts::{HeadConsts, UnplacedIn, source_read, text_cell};
 use crate::engine_head_notes::{Cause, head_result, leak, published};
@@ -366,6 +364,9 @@ struct InFlightEntry {
 
 struct FlightShard {
     entries: Lock<Vec<InFlightEntry, SharedAlloc<'static>>>,
+    /// One slab handle per newly won closed cell. Drained between waves without walking
+    /// every frozen member or copying any head payload.
+    pending: Lock<Vec<(Key, Key, SliceRef), SharedAlloc<'static>>>,
     signal: Signal,
 }
 
@@ -567,15 +568,16 @@ pub(crate) struct FailedEntry<'a> {
     pub(crate) heads: &'a [Want],
 }
 
-/// What the table found of a closed dependency head under its key, on its first look this
-/// command (or since the last commit, [`HeadsOnce::committed`]).
+/// What the table found of a closed dependency head under its key on its first look.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Looked {
+    /// A raw head inside the immutable request mounts, checked against its names key and cell.
+    Mounted,
     /// A raw uncompressed record, checked (engine_seeds.rs `dependency_head`): read in place.
     Found,
     /// A `BZR1`-compressed record, decompressed and checked once into `self.bytes_slab`.
     FoundDecoded(SliceRef),
-    /// None: a worker freezes it, and the phase's commit puts it ([`HeadsOnce::put_dependencies`]).
+    /// None: a worker freezes it and retains it in this request's slabs.
     Absent,
     /// A record that is not the head its key names, or a store that could not read: the phase's
     /// put stops the request by it (rule 3); the cell is frozen meanwhile, never taken.
@@ -652,18 +654,18 @@ pub(crate) struct HeadsOnce<R = CommandRecords> {
     /// The finder of closed dependency heads by key (`None`: none is found by key, as before
     /// lane H9; the engine-seam tests without a store).
     deps: Option<DependencyFinder<R>>,
-    /// Each closed dependency cell looked up under its key, by its bytes ([`Looked`]).
-    looked: blaze_core::SharedMap<[u8; WANT_BYTES], Looked, SharedAlloc<'static>>,
+    globals: Option<Globals>,
+    /// Independent of the capped lookup cache, so saturation cannot hide a malformed record.
+    read_fault: OnceLock<&'static str>,
+    /// A lookup is valid for the full dependency key, including the names record.
+    looked: blaze_core::SharedMap<Key, Looked, SharedAlloc<'static>>,
     /// O(1) entry count for `looked` (avoids scanning all 256 `SharedMap` shards per insert).
     looked_count: CachePadded<AtomicUsize>,
     /// Closed dependency heads found under their keys (each once), and frozen here (128B padded, rule 86).
     deps_found: CachePadded<AtomicU32>,
     deps_frozen: CachePadded<AtomicU32>,
-    /// The keys this request put (sorted), for the root (engine_seeds.rs `RequestTable::list_too`).
-    put_keys: Vec<Key, SharedAlloc<'static>>,
-    /// The bytes of the dependency heads whose records were committed: answered from the store
-    /// since, and reclaimed when [`HeadsOnce`] drops at the end of `Stage::Heads`.
-    committed_bytes: u64,
+    /// Closed dependency cells handed to the immutable shard builder.
+    deps_sealed: u32,
     /// The cells the planted [`OncePlant::ForgetAtPut`] stopped answering.
     forgot: blaze_core::SharedSet<[u8; WANT_BYTES], SharedAlloc<'static>>,
     sources: Sources,
@@ -817,9 +819,8 @@ pub(crate) struct OnceCounts {
     /// floor of `deps_frozen` is 0 once a machine has run the workspace).
     pub(crate) deps_found: u32,
     pub(crate) deps_frozen: u32,
-    /// Dependency heads put to the store, and the bytes of those whose records are committed.
-    pub(crate) deps_put: u32,
-    pub(crate) committed_bytes: u64,
+    /// Dependency heads handed to the request's immutable shards.
+    pub(crate) deps_sealed: u32,
     /// Constant cache hits and singleflight waits (`OnceConsts`).
     pub(crate) const_hits: u32,
     pub(crate) const_waits: u32,
@@ -846,35 +847,30 @@ impl HeadsOnce {
         HeadsOnce::empty(heap, plant, sources)
     }
 
-    /// The Heads phase's commit, on the coordinator (lane H9): each closed dependency head frozen
-    /// now put to `store` under its key, sorted (rule 25), and counted in `ledger`; how many.
-    /// The caller commits the store, then hands the new snapshot to [`HeadsOnce::committed`].
-    /// A record found bad under its key stops the request here (rule 3).
-    pub(crate) fn put_dependencies(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, ledger: &mut crate::engine_store::Ledger) -> Result<u32, CliError> {
-        if let Some(why) = self.bad() {
-            return Err(CliError::Text { what: why });
+    pub(crate) fn with_globals(&mut self, globals: &Globals) {
+        self.globals = Some(globals.clone());
+    }
+
+    /// Lend this wave's new cells to the request mounts. The slab still answers subsequent
+    /// waves, and the coordinator only writes the grouped shards at answer commit.
+    pub(crate) fn seal_dependencies(&mut self, globals: &mut Globals) -> Result<(), CliError> {
+        if let Some(&what) = self.read_fault.get() {
+            return Err(CliError::Text { what });
         }
-        let g = self.heap.alloc();
-        let keys: Vec<Key, Alloc<'static>> = {
-            let puts = self.pending_puts(g);
-            for (key, names_at, bytes) in puts.iter() {
-                let encoded = crate::store::record_codec::encode_selective_in(
-                    bytes,
-                    crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES,
-                    g,
-                )
-                .map_err(|_| CliError::Text { what: "a closed dependency head could not be compressed into BZR1 (engine_heads_once.rs `put_dependencies`)" })?;
-                let parts: [&[u8]; 2] = [&names_at.0.0, encoded.as_slice()];
-                ledger.put(Stage::Heads, *key, &parts, 0);
-                store.put_parts(cx, *key, &parts)?;
+        let pending = self.pending_puts(self.heap.alloc());
+        if !pending.is_empty() {
+            if pending.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(CliError::Text { what: "two closed dependency heads disagree under one key" });
             }
-            let mut keys = Vec::with_capacity_in(puts.len(), g);
-            keys.extend(puts.iter().map(|(key, _, _)| *key));
-            keys
-        };
-        let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
-        self.mark_put(&keys);
-        Ok(count)
+            globals.seal(&pending)?;
+            let count = u32::try_from(pending.len()).unwrap_or(u32::MAX);
+            drop(pending);
+            self.deps_sealed = self.deps_sealed.saturating_add(count);
+            for shard in self.flights.iter() {
+                shard.pending.lock().clear();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -886,17 +882,19 @@ impl<R: HeadRecords> HeadsOnce<R> {
         for _ in 0..FLIGHT_SHARDS {
             flights.push(CachePadded::new(FlightShard {
                 entries: Lock::new("engine.heads singleflight shard", Vec::new_in(shared)),
+                pending: Lock::new("engine.heads closed dependencies to seal", Vec::new_in(shared)),
                 signal: Signal::new("engine.heads singleflight wait"),
             }));
         }
         HeadsOnce {
             deps: None,
+            globals: None,
+            read_fault: OnceLock::new(),
             looked: blaze_core::SharedMap::new_in("engine.dependency heads looked up by key", shared),
             looked_count: CachePadded::new(AtomicUsize::new(0)),
             deps_found: CachePadded::new(AtomicU32::new(0)),
             deps_frozen: CachePadded::new(AtomicU32::new(0)),
-            put_keys: Vec::new_in(shared),
-            committed_bytes: 0,
+            deps_sealed: 0,
             forgot: blaze_core::SharedSet::new_in("engine.dependency heads forgotten at their put (planted)", shared),
             sources,
             cells: blaze_core::SharedMap::new_in("engine.heads frozen or failed once a request, with their reads", shared),
@@ -1085,6 +1083,10 @@ impl<R: HeadRecords> HeadsOnce<R> {
         let stored = self.store_entry(entry)?;
         match cells.try_insert(key, CellOutcome::Frozen(stored)) {
             Ok(_) => {
+                if let Some((record, names)) = stored.record {
+                    let shard = usize::try_from(shard_of_want(entry.want)).unwrap_or(0) & (FLIGHT_SHARDS - 1);
+                    self.flights[shard].pending.lock().push((record, names, stored.bytes));
+                }
                 self.cells_count.fetch_add(1, Ordering::Relaxed);
                 match entry.member {
                     true => self.members.fetch_add(1, Ordering::Relaxed),
@@ -1209,8 +1211,7 @@ impl<R: HeadRecords> HeadsOnce<R> {
             covers_unequal: self.covers_unequal.load(Ordering::Relaxed),
             deps_found: self.deps_found.load(Ordering::Relaxed),
             deps_frozen: self.deps_frozen.load(Ordering::Relaxed),
-            deps_put: u32::try_from(self.put_keys.len()).unwrap_or(u32::MAX),
-            committed_bytes: self.committed_bytes,
+            deps_sealed: self.deps_sealed,
             const_hits: self.const_hits.load(Ordering::Relaxed),
             const_waits: self.const_waits.load(Ordering::Relaxed),
             const_eval_ns: self.const_eval_ns.load(Ordering::Relaxed),
@@ -1614,28 +1615,60 @@ impl<R: HeadRecords> HeadsOnce<R> {
         }
     }
 
+    /// Only this insert-only table can change while workers share a finder and its mounts.
+    /// A peer publishes here before releasing its claim. Read the bytes directly from the
+    /// slab, without reconstructing the cell's read lists or touching a flight shard.
+    fn resident(&self, at: &[u8; WANT_BYTES]) -> Known<'_> {
+        match self.cells.pin().get(at) {
+            Some(CellOutcome::Frozen(entry)) => {
+                if self.plant == OncePlant::ForgetAtPut && self.forgot.pin().contains(at) {
+                    return Known::Freeze;
+                }
+                Known::Bytes(self.bytes_slab.get(entry.bytes))
+            }
+            Some(CellOutcome::Failed(failed)) => Known::Refused(NotTheirs::Failed { said: failed.cause.words }),
+            None => Known::Freeze,
+        }
+    }
+
     /// Closed dependency head `cell`'s frozen bytes in place in the records, when a record is
     /// under its key (checked on the first look, [`Looked`]); `None` for any other cell.
     fn found_by_key(&self, cell: Want) -> Option<&[u8]> {
         let finder = self.deps.as_ref()?;
         let Keyed::Closed { key, names_at, .. } = finder.keyed(cell) else { return None };
-        let at = want_bytes(cell);
         let looked = {
             let pin = self.looked.pin();
-            match pin.get(&at) {
+            match pin.get(&key) {
+                // Bodies can extend the mounted set between Heads dispatches. A negative
+                // snapshot probe must never hide a newly sealed request head.
+                Some(Looked::Absent) => {
+                    return self.globals.as_ref()?.get(names_at, key).map(|bytes| &bytes[KEY_BYTES..]);
+                }
                 Some(looked) => *looked,
                 None => {
-                    let looked = look_up(&finder.records, key, names_at, cell, &self.bytes_slab, shard_of_want(cell), self.heap.shared());
+                    // Mounted::open validated the names prefix and recomputed the full
+                    // dependency key from the frozen cell. Keep the first hit zero-copy.
+                    let mounted = self.globals.as_ref().and_then(|globals| globals.get(names_at, key));
+                    let looked = match mounted {
+                        Some(_) => Looked::Mounted,
+                        None => look_up(&finder.records, key, names_at, cell, &self.bytes_slab, shard_of_want(cell), self.heap.shared()),
+                    };
+                    if let Looked::Bad(why) = looked {
+                        self.read_fault.get_or_init(|| why);
+                    }
                     // Past the cap a look is made again on each ask, never kept (rule 18): the
                     // answer is the same, its cost a probe of the store's index.
                     if self.looked_count.load(Ordering::Relaxed) >= MOST_CELLS {
                         looked
                     } else {
-                        match pin.try_insert(at, looked) {
+                        match pin.try_insert(key, looked) {
                             Ok(_) => {
                                 self.looked_count.fetch_add(1, Ordering::Relaxed);
-                                if matches!(looked, Looked::Found | Looked::FoundDecoded(_)) {
+                                if matches!(looked, Looked::Mounted | Looked::Found | Looked::FoundDecoded(_)) {
                                     self.deps_found.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if let Some(bytes) = mounted {
+                                    return Some(&bytes[KEY_BYTES..]);
                                 }
                                 looked
                             }
@@ -1646,45 +1679,44 @@ impl<R: HeadRecords> HeadsOnce<R> {
             }
         };
         match looked {
-            Looked::Found => finder.records.record(key).ok().flatten().and_then(|bytes| bytes.get(KEY_BYTES..)),
+            Looked::Mounted => {
+                let bytes = self.globals.as_ref().and_then(|globals| globals.get(names_at, key));
+                if bytes.is_none() {
+                    self.read_fault.get_or_init(|| "a validated dependency head vanished from its immutable mount");
+                }
+                bytes.map(|bytes| &bytes[KEY_BYTES..])
+            }
+            Looked::Found => match finder.records.record(key) {
+                Ok(Some(bytes)) if bytes.len() > KEY_BYTES && bytes.starts_with(&names_at.0.0) => Some(&bytes[KEY_BYTES..]),
+                Ok(_) | Err(_) => {
+                    self.read_fault.get_or_init(|| "a validated dependency head could not be reread from the store snapshot");
+                    None
+                }
+            },
             Looked::FoundDecoded(slice) => Some(self.bytes_slab.get(slice)),
             Looked::Absent | Looked::Bad(_) => None,
         }
     }
 
-    /// The first bad look under a key, if any: what stops the request at the put.
-    fn bad(&self) -> Option<&'static str> {
-        self.looked.pin().iter().find_map(|(_, looked)| match looked {
-            Looked::Bad(why) => Some(*why),
-            Looked::Found | Looked::FoundDecoded(_) | Looked::Absent => None,
-        })
-    }
-
-    /// Each closed dependency head frozen in this request and not yet put: (its key, its names
-    /// key, its frozen bytes), sorted by key, each once (rule 25). A cell found under its key
-    /// is the store's already and is not here.
+    /// Pending closed dependencies in key order. Keep conflicts so sealing can refuse them.
     pub(crate) fn pending_puts<'a, A: core::alloc::Allocator>(&'a self, alloc: A) -> Vec<(Key, Key, &'a [u8]), A> {
         let mut puts = Vec::new_in(alloc);
-        let looked = self.looked.pin();
-        for (at, outcome) in self.cells.pin().iter() {
-            let CellOutcome::Frozen(entry) = outcome else { continue };
-            let Some((key, names_at)) = entry.record else { continue };
-            if matches!(looked.get(at), Some(Looked::Found | Looked::FoundDecoded(_))) {
-                continue;
+        for shard in self.flights.iter() {
+            for &(key, names_at, bytes) in shard.pending.lock().iter() {
+                puts.push((key, names_at, self.bytes_slab.get(bytes)));
             }
-            if self.put_keys.binary_search(&key).is_ok() {
-                continue;
-            }
-            puts.push((key, names_at, self.bytes_slab.get(entry.bytes)));
         }
         puts.sort_unstable_by_key(|(key, _, _)| *key);
-        puts.dedup_by_key(|(key, _, _)| *key);
+        puts.dedup();
         puts
     }
 
-    /// `keys` were put to the store (not yet committed): kept for the root. Under the planted
-    /// [`OncePlant::ForgetAtPut`] the table also stops answering their cells now.
+    /// The model store staged `keys`. The planted bug stops answering their cells now.
+    #[cfg(test)]
     pub(crate) fn mark_put(&mut self, keys: &[Key]) {
+        for shard in self.flights.iter() {
+            shard.pending.lock().retain(|(key, _, _)| keys.binary_search(key).is_err());
+        }
         if self.plant == OncePlant::ForgetAtPut {
             let forgot = self.forgot.pin();
             for (at, outcome) in self.cells.pin().iter() {
@@ -1694,33 +1726,16 @@ impl<R: HeadRecords> HeadsOnce<R> {
                 }
             }
         }
-        self.put_keys.extend_from_slice(keys);
-        self.put_keys.sort_unstable();
-        self.put_keys.dedup();
     }
 
-    /// The store committed what was put: `records` is its new snapshot. Each closed dependency
-    /// head is looked up again under its key (a cell absent before may be held now), so from now
-    /// on a reader takes it in place from the store, never from the table.
+    /// Advance the simulation's snapshot after its model commit.
+    #[cfg(test)]
     pub(crate) fn committed(&mut self, records: R) {
         if let Some(finder) = &mut self.deps {
             finder.records = records;
         }
         self.looked.pin().clear();
         self.looked_count.store(0, Ordering::Relaxed);
-        let mut bytes = 0u64;
-        for (_, outcome) in self.cells.pin().iter() {
-            let CellOutcome::Frozen(entry) = outcome else { continue };
-            if entry.record.is_some_and(|(key, _)| self.put_keys.binary_search(&key).is_ok()) {
-                bytes = bytes.saturating_add(u64::try_from(self.bytes_slab.get(entry.bytes).len()).unwrap_or(u64::MAX));
-            }
-        }
-        self.committed_bytes = bytes;
-    }
-
-    /// The keys this request put, sorted (engine_seeds.rs `RequestTable::list_too`).
-    pub(crate) fn put_keys(&self) -> &[Key] {
-        &self.put_keys
     }
 }
 
@@ -1760,21 +1775,11 @@ impl<R: HeadRecords> ShelfSource for HeadsOnce<R> {
 }
 
 impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
-    /// A closed dependency's head found under its key, in place; else the table's entry; else
-    /// the asker freezes it (and puts it, [`publish_since`]).
+    /// Prefer the request's own freezes, then mounted or standing dependency bytes.
     fn known(&self, cell: Want) -> Known<'_> {
-        if let Some(bytes) = self.found_by_key(cell) {
-            return Known::Bytes(bytes);
-        }
-        // A cell some worker failed (lane HF1): refused by its own words, never frozen again; a
-        // cell that needs it fails naming it (front2 tables/head.rs `CellFailure::Needs`).
-        if let Some(failed) = self.look_failed(cell) {
-            return Known::Refused(NotTheirs::Failed { said: failed.cause.words });
-        }
-        match self.look(cell) {
-            Some(_) if self.plant == OncePlant::ForgetAtPut && self.forgot.pin().contains(&want_bytes(cell)) => Known::Freeze,
-            Some(entry) => Known::Bytes(entry.bytes),
-            None => Known::Freeze,
+        match self.resident(&want_bytes(cell)) {
+            Known::Freeze => self.found_by_key(cell).map_or(Known::Freeze, Known::Bytes),
+            hit => hit,
         }
     }
 
@@ -1791,24 +1796,22 @@ impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
         if self.plant != OncePlant::Rule {
             return KnownClaim::Freeze(None);
         }
-        let key = FlightKey::Head(want_bytes(cell));
+        let at = want_bytes(cell);
+        let key = FlightKey::Head(at);
         let shard_idx = usize::try_from(shard_of_want(cell)).unwrap_or(0) & (FLIGHT_SHARDS - 1);
         let Some(shard) = self.flights.get(shard_idx) else {
             return KnownClaim::Freeze(None);
         };
         let may_wait = self.can_wait_for(cell, caller_stack);
         let mut waited = false;
+        // Race closure needs only the request table. Never rehash dependency keys,
+        // probe mounts or decode a snapshot under the shard mutex. A signal wait
+        // already returns with this guard held, so reuse it after a wake.
+        let mut guard = shard.entries.lock();
         loop {
-            let mut guard = shard.entries.lock();
-            match self.known(cell) {
-                Known::Bytes(bytes) => {
-                    drop(guard);
-                    return KnownClaim::Bytes(bytes);
-                }
-                Known::Refused(why) => {
-                    drop(guard);
-                    return KnownClaim::Refused(why);
-                }
+            match self.resident(&at) {
+                Known::Bytes(bytes) => return KnownClaim::Bytes(bytes),
+                Known::Refused(why) => return KnownClaim::Refused(why),
                 Known::Freeze => {}
             }
             if let Some(in_flight) = guard.iter().find(|e| e.key == key).copied() {
@@ -1824,7 +1827,6 @@ impl<R: HeadRecords> KnownHeads for HeadsOnce<R> {
                     |entries| entries.iter().any(|e| e.key == key && e.token == target_tok),
                     FLIGHT_WAIT_TIMEOUT,
                 );
-                drop(guard);
                 if timed_out {
                     self.flight_timeouts.fetch_add(1, Ordering::Relaxed);
                     return KnownClaim::Freeze(None);
@@ -1926,35 +1928,26 @@ pub(crate) fn profile(counts: &OnceCounts, into: &mut blaze_own::String<&Frame>)
         hundredths / 100,
         hundredths % 100
     );
-    // THE BOUND (rule 67, lane H8). The floor of the bytes held is 0 once the Heads phase's
-    // records are committed (a reader then takes them in place from the store's snapshot); the
-    // table holds them to the request's end today, and a member head's bytes are in its head
-    // task's payload too (engine_heads.rs `WorkedHead::payload`): 2 copies of a member's, 1 of a
-    // dependency's (engine_heads_once.rs module docs, "NOT YET").
+    // The freeze slabs live through the upstream waves.
     let _ = writeln!(
         into,
-        "heads: table: entries {} (member {}, dependency {}), bytes held {} (floor: 0 after each commit) · copies of a head's bytes: member 2, dependency 1 (floor 1) · dependency covers {} (unequal at a race {})",
+        "heads: table: entries {} (member {}, dependency {}), bytes held {} · dependency covers {} (unequal at a race {})",
         counts.cells, counts.members, counts.dependencies, counts.bytes_held, counts.covers, counts.covers_unequal
     );
-    // THE BOUNDS of lane H9 (rule 67): a closed dependency's head is found by its key, never
-    // frozen again once a machine has run the workspace; the table's bytes are the store's after
-    // the commit (still lent from the heap today: `committed`, module docs "NOT YET"); a task's
-    // read of such a head is one cell.
+    // A task's read of a closed dependency head is one cell.
     let _ = writeln!(
         into,
-        "heads: dependency heads: found {}, frozen {} (floor: {} = 0 once a machine has run), put {} · singleflight waits {} (timeouts {}) · dep_freeze {} ms · constants: hits {}, waits {}, const_eval {} ms · table: bytes held {} (floor 0 after each commit; committed, still lent {}) · read list: mean {} cells, most {} (floor: a task's own cells + one a head read)",
+        "heads: dependency heads: found {}, frozen {} (floor: {} = 0 once a machine has run), sealed {} · singleflight waits {} (timeouts {}) · dep_freeze {} ms · constants: hits {}, waits {}, const_eval {} ms · read list: mean {} cells, most {} (floor: a task's own cells + one a head read)",
         counts.deps_found,
         counts.deps_frozen,
         counts.deps_frozen,
-        counts.deps_put,
+        counts.deps_sealed,
         counts.flight_waits,
         counts.flight_timeouts,
         counts.dep_freeze_ns / 1_000_000,
         counts.const_hits,
         counts.const_waits,
         counts.const_eval_ns / 1_000_000,
-        counts.bytes_held,
-        counts.committed_bytes,
         counts.read_mean(),
         counts.read_most
     );

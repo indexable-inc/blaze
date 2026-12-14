@@ -81,6 +81,7 @@ use core::convert::Infallible;
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use blaze_build::compiled_world::{DagBuilder, NodeId, PriorityMode, ScheduleMode, SchedulerError};
 use blaze_drive::cells::Cell;
 use blaze_drive::{Input, Key, Kind, Locate, Name};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task, View};
@@ -836,9 +837,6 @@ pub(crate) struct HeadsStage {
     pub(crate) head_sources: crate::engine_heads_once::Sources,
     /// Counts folded from `HeadsOnce` when `Stage::Heads` finishes and its table/arena are dropped.
     pub(crate) once_counts: crate::engine_heads_once::OnceCounts,
-    /// Closed dependency head keys put by `HeadsOnce` during `Stage::Heads` (sorted), kept after
-    /// `HeadsOnce` is dropped so `Bodies` lists them on the seed root.
-    once_put_keys: Option<Vec<Key, SharedAlloc<'static>>>,
     /// How a crate's head tasks are cut into pool jobs and its listing shared (the command's:
     /// [`HeadJobs::RULE`]; a test's plant otherwise).
     pub(crate) jobs: HeadJobs,
@@ -876,7 +874,6 @@ impl HeadsStage {
             scope_reads,
             head_sources: crate::engine_heads_once::Sources::Job,
             once_counts: crate::engine_heads_once::OnceCounts::default(),
-            once_put_keys: None,
             jobs: HeadJobs::RULE,
             listings: None,
             task_labels: std::vec::Vec::new_in(Global),
@@ -930,41 +927,16 @@ impl HeadsStage {
             .is_some_and(|(_, label)| into.write_str(label).is_ok())
     }
 
-    /// Saves the summary counts and put keys from `HeadsOnce` right before `HeadsOnce` is dropped
-    /// at the end of `Stage::Heads`.
-    pub(crate) fn finish_once(&mut self, counts: crate::engine_heads_once::OnceCounts, put_keys: &[Key], alloc: SharedAlloc<'static>) {
-        self.once_counts = counts;
-        if !put_keys.is_empty() {
-            let kept = self.once_put_keys.get_or_insert_with(|| Vec::new_in(alloc));
-            kept.extend_from_slice(put_keys);
-            kept.sort_unstable();
-            kept.dedup();
-        }
-    }
-
-    /// Closed dependency head keys put during `Stage::Heads`, sorted.
-    pub(crate) fn once_put_keys(&self) -> &[Key] {
-        self.once_put_keys.as_deref().unwrap_or(&[])
-    }
-
-    /// Once the last upstream wave is filed, listings keep their decoded lookup rows
-    /// and record identities. Subsequent reads use the newly sealed snapshot.
-    pub(crate) fn release_construction(&mut self, snapshot: Option<crate::store::SharedSnapshot>, g: Alloc<'static>) {
+    /// Release scratch after the last upstream wave. The live listings and semantic
+    /// dependencies are request outputs, still needed by Bodies and the answer writer.
+    pub(crate) fn release_construction(&mut self) {
         drop(core::mem::take(&mut self.prev_impl_deltas));
-        debug_assert!(self.semantic_deps_pending.is_empty());
-        drop(core::mem::take(&mut self.semantic_deps_pending));
         self.expansion_cache = None;
-        if let Some(listings) = self.listings.as_mut() {
-            listings.release_construction(snapshot, g);
-        }
     }
 
     #[cfg(test)]
     pub(crate) fn construction_live(&self) -> bool {
-        self.expansion_cache.is_some()
-            || self.prev_impl_deltas.capacity() != 0
-            || self.semantic_deps_pending.capacity() != 0
-            || self.listings.as_ref().is_some_and(|listings| listings.construction.get().is_some())
+        self.expansion_cache.is_some() || self.prev_impl_deltas.capacity() != 0
     }
 
     /// The request's crate listings over its heap (`heap`: the request's, the one the Heads
@@ -979,16 +951,20 @@ impl HeadsStage {
         self.listings.get_or_insert_with(|| Listings::new(heap, plant, snapshot.cloned(), tool))
     }
 
-    /// The listing records made this request and not yet put, put under their keys at the
-    /// phase's merge (engine_check.rs, after `put_all`, at every phase: a Bodies stretch makes
-    /// listings too), counted in `ledger` under `stage`; how many.
+    /// Publish the request's listing records and distinct semantic dependency sets once,
+    /// after the final Bodies stretch has finished extending the shared listing table.
     pub(crate) fn put_listings(&mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, ledger: &mut crate::engine_store::Ledger, stage: Stage) -> Result<u32, CliError> {
         let mut count = match &self.listings {
             Some(listings) => listings.put_made(cx, store, ledger, stage)?,
             None => 0,
         };
         if !self.semantic_deps_pending.is_empty() {
-            let pending = core::mem::replace(&mut self.semantic_deps_pending, std::vec::Vec::new_in(Global));
+            let mut pending = core::mem::take(&mut self.semantic_deps_pending);
+            pending.sort_unstable_by_key(|(key, _)| *key);
+            pending.dedup();
+            if pending.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(CliError::Text { what: "two head semantic dependency sets have unequal bytes under one key" });
+            }
             for (key, bytes) in pending {
                 let put = store.put_record(
                     cx,
@@ -1036,8 +1012,8 @@ impl HeadsStage {
         self.made.binary_search_by_key(&name, |one| one.name).ok().map(|at| &self.made[at])
     }
 
-    /// Releases `name`'s handed payload bytes and record read list once `put_phase` has committed
-    /// them to the store (rule 51): keeps the `Made` header so `engine_head_notes` still knows
+    /// Releases `name`'s handed payload bytes and record read list once the request world
+    /// owns the payload: keeps the `Made` header so `engine_head_notes` still knows
     /// the task ran.
     pub(crate) fn release_payload(&mut self, name: Name) -> usize {
         let Ok(at) = self.made.binary_search_by_key(&name, |one| one.name) else {
@@ -1329,12 +1305,9 @@ impl HeadsStage {
         let max_workers = handles.workers;
         let mut worked: SVec<'p, (Result<Result<Worked<'p>, &'static str>, work::Panicked>, u64)> = SVec::with_capacity_in(jobs.len(), at_phase);
         if !jobs.is_empty() {
-            let mut job_dispatch: Vec<usize, Alloc<'static>> = Vec::with_capacity_in(jobs.len(), g);
-            job_dispatch.extend(0..jobs.len());
-            job_dispatch.sort_unstable_by_key(|&at| {
-                let weight = jobs.get(at).map_or(0, |job| impl_job_weight(job, g));
-                (core::cmp::Reverse(weight), at)
-            });
+            let job_dispatch = ready_order(jobs.iter().map(|job| {
+                (impl_job_weight(job, g) as u64, handles.is_reachable(job.task.planned.name))
+            }), g)?;
             let scope = cx.scope();
             scope.narrow_workers(handles.workers, Class::Foreground);
             let mut running = Vec::with_capacity_in(jobs.len(), g);
@@ -3297,7 +3270,7 @@ pub(crate) struct ListingCounts {
 /// join's key moved, the crate is walked ([`walk_crate`]: its items rows and expansion
 /// directory, no text), and each file's part is read by its key or made from its text, so an
 /// item added to one file makes that file's part alone; the join is made again. What is made
-/// is opened from its own bytes, the path a read takes (rule 26), and put at the phase's merge
+/// is opened from its own bytes, the path a read takes (rule 26), and put at answer commit
 /// ([`HeadsStage::put_listings`]); every key read or put is named by the answer's root
 /// ([`HeadsStage::listing_keys`]). A record found damaged at its key, or a store read that
 /// failed, is made again, counted, and never put over; a listing made while its records filed
@@ -3321,8 +3294,6 @@ pub(crate) struct Listings {
     /// `CrateScope` CAS key (`HeldKey::Scope`, avoiding O(bytes) BLAKE3 re-hashing of `over.items`
     /// and `over.names` in `join_key`).
     held: blaze_core::SharedMap<HeldKey, HeldVal, SharedAlloc<'static>>,
-    /// The keys of `held` already put ([`HeadsStage::put_listings`]).
-    put: blaze_core::SharedSet<Key, SharedAlloc<'static>>,
     /// Hot atomic counters isolated onto separate 128-byte cache lines ([`CachePadded`], rule 86)
     /// so 128 workers querying crate listings never false-share `asks` with adjacent fields.
     made: CachePadded<AtomicU32>,
@@ -3336,9 +3307,8 @@ pub(crate) struct Listings {
     unequal: CachePadded<AtomicU32>,
     asks: CachePadded<AtomicU32>,
     full: CachePadded<AtomicU32>,
-    /// Backs encoded records and transient row construction. Decoded lookup rows own
-    /// their strings and columns independently of this arena.
-    construction: std::sync::OnceLock<crate::engine_heads_once::SliceSlab<u8>>,
+    /// Immutable records shared by Heads, Bodies and the final answer writer.
+    records: std::sync::OnceLock<crate::engine_heads_once::SliceSlab<u8>>,
 }
 
 /// Key inside [`Listings::held`]: either a listing record key or a crate scope CAS key.
@@ -3356,18 +3326,12 @@ enum HeldVal {
 }
 
 /// A listing record this request holds ([`Listings::held`]): read from the store (named by the
-/// root, not put) or made now (put at the merge), a crate's join or a file's part.
+/// root, not put) or made now (put at answer commit), a crate's join or a file's part.
 #[derive(Clone, Copy)]
 struct Held {
-    bytes: HeldBytes,
+    bytes: crate::engine_heads_once::SliceRef,
     made: bool,
     join: bool,
-}
-
-#[derive(Clone, Copy)]
-enum HeldBytes {
-    Live(crate::engine_heads_once::SliceRef),
-    Sealed(ContentId),
 }
 
 /// What a listing record's key found ([`Listings::stored`]). A read that failed is not here: it
@@ -3433,7 +3397,6 @@ impl Listings {
             tool,
             lists: blaze_core::SharedMap::new_in("engine.heads: each crate's listing once a request", heap.shared()),
             held: blaze_core::SharedMap::new_in("engine.heads: each listing record and crate scope key", heap.shared()),
-            put: blaze_core::SharedSet::new_in("engine.heads: each listing record put", heap.shared()),
             made: CachePadded::new(AtomicU32::new(0)),
             read: CachePadded::new(AtomicU32::new(0)),
             parts_made: CachePadded::new(AtomicU32::new(0)),
@@ -3445,44 +3408,18 @@ impl Listings {
             unequal: CachePadded::new(AtomicU32::new(0)),
             asks: CachePadded::new(AtomicU32::new(0)),
             full: CachePadded::new(AtomicU32::new(0)),
-            construction: std::sync::OnceLock::new(),
+            records: std::sync::OnceLock::new(),
         }
     }
 
     fn keep_bytes(&self, bytes: Vec<u8, SharedAlloc<'static>>) -> Result<crate::engine_heads_once::SliceRef, &'static str> {
         let hint = bytes.as_ptr().addr() as u64 >> 6;
-        self.construction.get_or_init(|| crate::engine_heads_once::SliceSlab::new(self.heap.shared()))
+        self.records.get_or_init(|| crate::engine_heads_once::SliceSlab::new(self.heap.shared()))
             .push_vec(hint, bytes).ok_or("the head listing byte slab is full")
     }
 
     fn bytes(&self, at: crate::engine_heads_once::SliceRef) -> &[u8] {
-        self.construction.get().expect("live listing bytes have a slab").get(at)
-    }
-
-    fn bytes_digest(&self, bytes: HeldBytes) -> ContentId {
-        match bytes {
-            HeldBytes::Live(at) => listing_record::bytes_digest(self.bytes(at)),
-            HeldBytes::Sealed(digest) => digest,
-        }
-    }
-
-    fn release_construction(&mut self, snapshot: Option<crate::store::SharedSnapshot>, g: Alloc<'static>) {
-        let held = self.held.pin();
-        let mut sealed = Vec::new_in(g);
-        for (&key, value) in held.iter() {
-            if let HeldVal::Record(one) = *value
-                && let HeldBytes::Live(_) = one.bytes
-            {
-                debug_assert!(!one.made || matches!(key, HeldKey::Record(at) if self.put.pin().contains(&at)));
-                sealed.push((key, HeldVal::Record(Held { bytes: HeldBytes::Sealed(self.bytes_digest(one.bytes)), ..one })));
-            }
-        }
-        for (key, value) in sealed {
-            held.insert(key, value);
-        }
-        drop(held);
-        drop(self.construction.take());
-        self.snapshot = snapshot;
+        self.records.get().expect("live listing bytes have a slab").get(at)
     }
 
     /// Records crate `key`'s `CrateScope` CAS key (`Input::at`) so [`Self::list_crate`] can
@@ -3506,7 +3443,7 @@ impl Listings {
     /// is [`Found::Absent`]; a read the store refused, or an envelope that does not decode, is the
     /// error by key and reason (making the listing again over it would be a fallback, rule 3).
     fn stored(&self, key: Key) -> Result<Found, ListingError> {
-        if let Some(HeldVal::Record(Held { bytes: HeldBytes::Live(bytes), .. })) = self.held.pin().get(&HeldKey::Record(key)).copied() {
+        if let Some(HeldVal::Record(Held { bytes, .. })) = self.held.pin().get(&HeldKey::Record(key)).copied() {
             return Ok(Found::Bytes(bytes));
         }
         let Some(snapshot) = self.snapshot.as_ref() else { return Ok(Found::NoStore) };
@@ -3528,15 +3465,12 @@ impl Listings {
         }
     }
 
-    /// `bytes` held under `key` (read, or `made` now and put at the merge). Two makes of one key
+    /// `bytes` held under `key` (read, or `made` now and put at answer commit). Two makes of one key
     /// that are not equal are two values under one key (rule 21): refused by name.
     fn hold(&self, key: Key, bytes: crate::engine_heads_once::SliceRef, made: bool, join: bool) -> Result<(), &'static str> {
-        match self.held.pin().try_insert(HeldKey::Record(key), HeldVal::Record(Held { bytes: HeldBytes::Live(bytes), made, join })) {
+        match self.held.pin().try_insert(HeldKey::Record(key), HeldVal::Record(Held { bytes, made, join })) {
             Ok(_) => Ok(()),
-            Err(occupied) if matches!(occupied.current, HeldVal::Record(held) if match held.bytes {
-                HeldBytes::Live(old) => self.bytes(old) == self.bytes(bytes),
-                HeldBytes::Sealed(digest) => digest == self.bytes_digest(HeldBytes::Live(bytes)),
-            }) => Ok(()),
+            Err(occupied) if matches!(occupied.current, HeldVal::Record(held) if self.bytes(held.bytes) == self.bytes(bytes)) => Ok(()),
             Err(_) => {
                 self.unequal.fetch_add(1, Ordering::Relaxed);
                 Err(LISTINGS_UNEQUAL)
@@ -3954,15 +3888,12 @@ impl Listings {
         Ok(opened)
     }
 
-    /// Every listing record made this request and not yet put, put to `store` under its key,
-    /// sorted (rule 25), and counted in `ledger` under `stage`; how many. On the coordinator,
-    /// at a phase's merge (engine_check.rs, after `put_all`).
+    /// The answer writer visits every made record once, in key order.
     fn put_made(&self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, ledger: &mut crate::engine_store::Ledger, stage: Stage) -> Result<u32, CliError> {
         let g = self.heap.alloc();
-        let put = self.put.pin();
         let mut puts: Vec<(Key, &[u8]), Alloc<'static>> = Vec::new_in(g);
         puts.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
-            (HeldKey::Record(key), HeldVal::Record(Held { bytes: HeldBytes::Live(bytes), made: true, .. })) if !put.contains(key) => Some((*key, self.bytes(*bytes))),
+            (HeldKey::Record(key), HeldVal::Record(Held { bytes, made: true, .. })) => Some((*key, self.bytes(*bytes))),
             _ => None,
         }));
         puts.sort_unstable_by_key(|(key, _)| *key);
@@ -3976,7 +3907,6 @@ impl Listings {
             let stored = encoded.as_slice();
             ledger.put(stage, *key, &[stored], 0);
             store.put(cx, *key, stored)?;
-            put.insert(*key);
         }
         Ok(u32::try_from(puts.len()).unwrap_or(u32::MAX))
     }
@@ -3984,10 +3914,9 @@ impl Listings {
     /// The keys of every listing record this request read, or made and put, sorted: what the
     /// answer's root names, so each lives while the answer does and the next command reads it.
     fn keys(&self, g: Alloc<'static>) -> Vec<Key, Alloc<'static>> {
-        let put = self.put.pin();
         let mut keys: Vec<Key, Alloc<'static>> = Vec::with_capacity_in(self.held.len(), g);
         keys.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
-            (HeldKey::Record(key), HeldVal::Record(held)) if !held.made || put.contains(key) => Some(*key),
+            (HeldKey::Record(key), HeldVal::Record(_)) => Some(*key),
             _ => None,
         }));
         keys.sort_unstable();
@@ -4008,7 +3937,7 @@ impl Listings {
         }
         let mut joins: Vec<(Key, ContentId), Alloc<'static>> = Vec::new_in(g);
         joins.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
-            (HeldKey::Record(key), HeldVal::Record(held)) if held.join => Some((*key, self.bytes_digest(held.bytes))),
+            (HeldKey::Record(key), HeldVal::Record(held)) if held.join => Some((*key, listing_record::bytes_digest(self.bytes(held.bytes)))),
             _ => None,
         }));
         joins.sort_unstable_by_key(|(key, _)| *key);
@@ -5478,18 +5407,15 @@ impl HeadsStage {
         let mut split_files = 0usize;
         {
             let max_workers = handles.workers;
+            // Plan both lists before spawning. The stable job indices still own the outputs.
+            let setup_dispatch = ready_order(jobs.iter().map(|job| {
+                (job.tasks.len() as u64, job.tasks.iter().any(|task| handles.is_reachable(task.planned.name)))
+            }), g)?;
+            let closed_dispatch = ready_order(closed_jobs.iter().map(|(_, job)| {
+                (impl_job_weight(job, g) as u64, handles.is_reachable(job.task.planned.name))
+            }), g)?;
             let scope = cx.scope();
             scope.narrow_workers(handles.workers, Class::Foreground);
-            // Spawn `crate_setup` largest-first (LPT) so `HeadsSplit` is never queued behind small
-            // crates or small dep `ImplBucket` tasks, then immediately spawn `closed_jobs` in LPT
-            // order so heavy dep crates (`core`, `std`, `regex-automata`, ...) overlap with
-            // `HeadsSetup` and `HeadsSplit` from t=0 without sitting at the tail.
-            let mut setup_dispatch: Vec<usize, &Frame> = Vec::with_capacity_in(jobs.len(), frame);
-            setup_dispatch.extend(0..jobs.len());
-            setup_dispatch.sort_unstable_by_key(|&at| {
-                let tasks_len = jobs.get(at).map_or(0, |job| job.tasks.len());
-                (core::cmp::Reverse(tasks_len), at)
-            });
             let mut running = Vec::with_capacity_in(jobs.len(), frame);
             for at in setup_dispatch.into_iter() {
                 let Some(job) = jobs.get(at) else { continue };
@@ -5504,12 +5430,6 @@ impl HeadsStage {
                     }),
                 ));
             }
-            let mut closed_dispatch: Vec<usize, &Frame> = Vec::with_capacity_in(closed_jobs.len(), frame);
-            closed_dispatch.extend(0..closed_jobs.len());
-            closed_dispatch.sort_unstable_by_key(|&at| {
-                let weight = closed_jobs.get(at).map_or(0, |(_, job)| impl_job_weight(job, g));
-                (core::cmp::Reverse(weight), at)
-            });
             let mut running_closed = Vec::with_capacity_in(closed_jobs.len(), frame);
             for at in closed_dispatch.into_iter() {
                 let Some((_, job)) = closed_jobs.get(at) else { continue };
@@ -5577,8 +5497,6 @@ impl HeadsStage {
                 }
             }
             if stopped.is_none() {
-                let split_scope = cx.scope();
-                split_scope.narrow_workers(handles.workers, Class::Foreground);
                 // Sum per-crate weights already computed in parallel inside `crate_setup`.
                 let mut total_weight = 0usize;
                 for (job, (setup, _)) in jobs.iter().zip(setups.iter()) {
@@ -5650,49 +5568,9 @@ impl HeadsStage {
                     }
                     most_splits = most_splits.max(splits.len() - before);
                 }
-                // Dispatch splits in bottom-up topological crate-rank order (leaf member crates
-                // first, root binaries last), breaking ties heaviest-crate-first, contiguous by
-                // crate, then heaviest-split-first. Freezing lower-rank member crates first lets
-                // higher-rank crates hit `HeadsOnce` in O(1) instead of thundering-herding on
-                // shared dependency/member heads while persistent workers still reuse their opened
-                // crate scope and warm `SeededHeads` tables across consecutive stolen chunks.
-                // `in_split_order` restores deterministic split order using each split's `at`.
-                let mut dispatch: Vec<usize, &Frame> = Vec::with_capacity_in(splits.len(), frame);
-                dispatch.extend(0..splits.len());
-                dispatch.sort_unstable_by(|&a, &b| {
-                    let sa = splits.get(a);
-                    let sb = splits.get(b);
-                    let ja = sa.map_or(0, |s| s.job);
-                    let jb = sb.map_or(0, |s| s.job);
-                    let rank_a = usize::try_from(ja)
-                        .ok()
-                        .and_then(|i| jobs.get(i))
-                        .and_then(|j| once.rank_of(j.prefix))
-                        .unwrap_or(u32::MAX);
-                    let rank_b = usize::try_from(jb)
-                        .ok()
-                        .and_then(|i| jobs.get(i))
-                        .and_then(|j| once.rank_of(j.prefix))
-                        .unwrap_or(u32::MAX);
-                    let cw_a = usize::try_from(ja)
-                        .ok()
-                        .and_then(|i| setups.get(i))
-                        .and_then(|(s, _)| s.as_ref().ok().and_then(|r| r.as_ref().ok()))
-                        .map_or(0, |s| s.total_weight);
-                    let cw_b = usize::try_from(jb)
-                        .ok()
-                        .and_then(|i| setups.get(i))
-                        .and_then(|(s, _)| s.as_ref().ok().and_then(|r| r.as_ref().ok()))
-                        .map_or(0, |s| s.total_weight);
-                    let wa = sa.map_or(0, |s| s.weight);
-                    let wb = sb.map_or(0, |s| s.weight);
-                    rank_a
-                        .cmp(&rank_b)
-                        .then_with(|| cw_b.cmp(&cw_a))
-                        .then_with(|| ja.cmp(&jb))
-                        .then_with(|| wb.cmp(&wa))
-                        .then_with(|| a.cmp(&b))
-                });
+                let dispatch = split_order(&list, &jobs, &splits, handles, g)?;
+                let split_scope = cx.scope();
+                split_scope.narrow_workers(handles.workers, Class::Foreground);
                 // Persistent work-stealing workers (one `FreezeScratch` and one `crate_frame` per
                 // worker instead of per split), then merged in split order ([`in_split_order`]).
                 arrived.reserve(splits.len());
@@ -6090,6 +5968,102 @@ struct SplitAt {
     weight: u64,
 }
 
+/// The DAG here orders *dispatch*, never worker completion. A stolen split can still
+/// overlap a dependent one. The real dependency checks belong to HeadsOnce and the engine.
+/// Only integer indices cross the pool boundary, always merged in original slot order.
+struct Dispatch {
+    dag: DagBuilder<Alloc<'static>>,
+    roots: Vec<NodeId, Alloc<'static>>,
+    alloc: Alloc<'static>,
+}
+
+impl Dispatch {
+    fn new(alloc: Alloc<'static>) -> Self {
+        Self { dag: DagBuilder::new_in(alloc), roots: Vec::new_in(alloc), alloc }
+    }
+
+    fn task(&mut self, weight: u64, reachable: bool) -> NodeId {
+        let node = self.dag.add_node(weight);
+        if reachable {
+            self.roots.push(node);
+        }
+        node
+    }
+
+    fn order(self, tasks: usize) -> Result<Vec<usize, Alloc<'static>>, SchedulerError> {
+        let mode = if self.roots.is_empty() || self.roots.len() == tasks {
+            ScheduleMode::All
+        } else {
+            ScheduleMode::ReachableFirst { roots: &self.roots }
+        };
+        let mut scheduler = self.dag.build_scheduler_with_mode(PriorityMode::CriticalPathLpt, mode)?;
+        let mut order = Vec::with_capacity_in(tasks, self.alloc);
+        while let Some(node) = scheduler.poll_ready() {
+            // Zero-cost join nodes follow the task IDs and have no worker payload.
+            if (node.0 as usize) < tasks {
+                order.push(node.0 as usize);
+            }
+            scheduler.complete(node)?;
+        }
+        scheduler.check_progress()?;
+        Ok(order)
+    }
+}
+
+/// Independent leaves of the outer engine DAG. Equal weights use admission order.
+pub(crate) fn ready_order(
+    weights: impl ExactSizeIterator<Item = (u64, bool)>,
+    g: Alloc<'static>,
+) -> Result<Vec<usize, Alloc<'static>>, CliError> {
+    let tasks = weights.len();
+    if tasks <= 1 {
+        let mut order = Vec::with_capacity_in(tasks, g);
+        order.extend(0..tasks);
+        return Ok(order);
+    }
+    let mut dispatch = Dispatch::new(g);
+    for (weight, reachable) in weights {
+        dispatch.task(weight, reachable);
+    }
+    Ok(dispatch.order(tasks).map_err(EngineCheckError::Schedule)?)
+}
+
+/// Two zero-cost vertices per active crate keep the split fan-out linear. A dependency's
+/// splits feed its exit, then the consumer's entry, then the consumer's splits.
+fn split_order(
+    list: &blaze_world::crate_list::CrateList<'static>,
+    jobs: &[ItemJob<'_, '_>],
+    splits: &[SplitAt],
+    handles: &Handles<'_, '_, '_, '_>,
+    g: Alloc<'static>,
+) -> Result<Vec<usize, Alloc<'static>>, CliError> {
+    let mut dispatch = Dispatch::new(g);
+    for split in splits {
+        let tasks = &jobs[split.job as usize].tasks[split.from as usize..split.to as usize];
+        dispatch.task(split.weight, tasks.iter().any(|task| handles.is_reachable(task.planned.name)));
+    }
+    let mut gates = Vec::with_capacity_in(jobs.len(), g);
+    for _ in jobs {
+        gates.push((dispatch.dag.add_node(0), dispatch.dag.add_node(0)));
+    }
+    for (at, split) in splits.iter().enumerate() {
+        let (entry, exit) = gates[split.job as usize];
+        let node = NodeId(at as u32);
+        dispatch.dag.add_edge(entry, node).map_err(EngineCheckError::Schedule)?;
+        dispatch.dag.add_edge(node, exit).map_err(EngineCheckError::Schedule)?;
+    }
+    // Jobs are in crate-prefix order after holder selection. Inactive dependencies
+    // already have their heads, so they need no vertices in the dispatch graph.
+    for (at, job) in jobs.iter().enumerate() {
+        for dep in CrateGraph::deps(list, job.own.world_at) {
+            if let Ok(producer) = jobs.binary_search_by_key(&list.key(dep).prefix(), |job| job.prefix) {
+                dispatch.dag.add_edge(gates[producer].1, gates[at].0).map_err(EngineCheckError::Schedule)?;
+            }
+        }
+    }
+    Ok(dispatch.order(splits.len()).map_err(EngineCheckError::Schedule)?)
+}
+
 /// What a crate's split jobs share, made once a crate a phase by [`crate_setup`], each list
 /// in phase memory so every split reads it in place on any worker and the phase's drop unmaps
 /// every byte (zero `.leak_static()`). What cannot be shared: the records themselves (a reader
@@ -6369,7 +6343,7 @@ struct HeadsWorkerEnv<'e, 'a, 'p, 'r, 'h> {
     max_workers: usize,
 }
 
-/// Persistent worker loop for `HeadsSplit`: steals chunks from `cursor` in crate-affinity LPT
+/// Persistent worker loop for `HeadsSplit`: steals chunks from `cursor` in critical-path LPT
 /// order (`env.dispatch`), holding one reusable `FreezeScratch` and one reusable `crate_frame`
 /// across the whole phase instead of reserving/opening per split. Consecutive stolen chunks of the
 /// same crate reuse the opened scope and warm `SeededHeads`/`Owners` batch while keeping per-chunk

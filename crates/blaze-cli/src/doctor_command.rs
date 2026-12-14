@@ -16,7 +16,7 @@ use bstd::clock::Clock;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, Entries, EntryKind, Fs, FsKind, ReadOnly};
+use bstd::fs::{Dir, EntryKind, Fs, FsKind, ReadOnly};
 use bstd::mem::{Bytes, Frame, Tag};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -78,12 +78,19 @@ struct Verification {
     corrupt_records: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Committed {
+    generation: u64,
+    active: usize,
+    retired: usize,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct StoreFacts {
     root: Looked,
     format: Looked,
     head: Looked,
-    has_manifest: bool,
+    committed: Option<Committed>,
     recovered_head: bool,
     flip: Looked,
     custom_home: bool,
@@ -138,7 +145,7 @@ impl fmt::Display for Detail {
             Self::Store(store) => {
                 let format = PlaceName::THIS;
                 let head = match store.head {
-                    Looked::Present if store.has_manifest => "head and manifest checksum checked",
+                    Looked::Present if store.committed.is_some() => "head and manifest verified",
                     Looked::Present => "empty head checked",
                     Looked::Missing => "head absent",
                     Looked::Invalid => "head or active manifest invalid",
@@ -149,6 +156,10 @@ impl fmt::Display for Detail {
                     Looked::Invalid => "flip lock path invalid",
                 };
                 write!(out, "{}: {head}, {lock}, {} stale temporary files", format.as_str(), store.stale)?;
+                if let Some(manifest) = store.committed {
+                    write!(out, ". Generation {}, {} active local segments, {} retired segments",
+                        manifest.generation, manifest.active, manifest.retired)?;
+                }
                 if store.recovered_head {
                     out.write_str(". A newer or torn head slot could not be verified")?;
                 }
@@ -323,127 +334,6 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
     DoctorReport { checks: [store_check, bins_check, device_check, pin_check, permission_check] }
 }
 
-#[derive(Clone, Copy)]
-struct HeadSlot {
-    generation: u64,
-    log: u64,
-    at: u64,
-    len: usize,
-    crc: u32,
-}
-
-fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..)?.first_chunk::<4>().copied()?))
-}
-
-fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(at..)?.first_chunk::<8>().copied()?))
-}
-
-const HEAD_LEN: usize = 4096 + 64;
-
-fn head_slots(bytes: &[u8]) -> Option<([Option<HeadSlot>; 2], bool)> {
-    // Two 64-byte BLPH slots on different pages, as in blaze-cas plain::format.
-    if bytes.len() != HEAD_LEN {
-        return None;
-    }
-    let mut slots = [None; 2];
-    let mut torn = false;
-    for (parity, (at, decoded)) in [0, 4096].into_iter().zip(&mut slots).enumerate() {
-        let slot = bytes.get(at..at + 64)?;
-        if slot.iter().all(|&byte| byte == 0) {
-            continue;
-        }
-        let magic = slot.first_chunk::<4>()?;
-        let matching = magic.iter().zip(b"BLPH").take_while(|(a, b)| a == b).count();
-        if matching != 4 {
-            if magic.get(matching..)?.iter().any(|&byte| byte != 0) {
-                return None;
-            }
-            torn = true;
-            continue;
-        }
-        if read_u32(slot, 60)? != blaze_ids::crc32c::crc32c(slot.get(..60)?) {
-            torn = true;
-            continue;
-        }
-        let generation = read_u64(slot, 8)?;
-        if read_u32(slot, 4)? != plain::FORMAT || generation % 2 != parity as u64 {
-            return None;
-        }
-        *decoded = Some(HeadSlot {
-            generation,
-            log: read_u64(slot, 16)?,
-            at: read_u64(slot, 24)?,
-            len: usize::try_from(read_u32(slot, 32)?).ok()?,
-            crc: read_u32(slot, 36)?,
-        });
-    }
-    slots.sort_unstable_by_key(|slot| core::cmp::Reverse(slot.map(|slot| slot.generation)));
-    Some((slots, torn))
-}
-
-/// Whether a committed manifest was found and whether a head slot needed recovery.
-fn verify_head(cx: &Cx, home: &Dir<ReadOnly>, entries: &Entries, index: usize) -> Option<(bool, bool)> {
-    let path = entries.path(index).ok()?;
-    let mut bytes = Bytes::new_in(cx.frame(), "doctor store head");
-    if entries.kind(index) != EntryKind::File || entries.len_of(index) != HEAD_LEN as u64
-        || !home.read_range_confined(cx, &path, 0, HEAD_LEN + 1, &mut bytes).is_ok_and(|read| read == HEAD_LEN)
-    {
-        return None;
-    }
-    let ([newest, older], torn) = head_slots(bytes.as_slice())?;
-    let Some(newest) = newest else { return Some((false, torn)) };
-    if verify_manifest(cx, home, entries, newest, &mut bytes)? {
-        return Some((true, torn));
-    }
-    verify_manifest(cx, home, entries, older?, &mut bytes)?.then_some((true, true))
-}
-
-/// A missing or torn log allows recovery from the older slot. A complete log with an
-/// unsupported layout, or a log that cannot be read, is an integrity failure.
-fn verify_manifest(cx: &Cx, home: &Dir<ReadOnly>, entries: &Entries, slot: HeadSlot, bytes: &mut Bytes<'_>) -> Option<bool> {
-    let name = bstd::mem::format_in!(cx.frame(), "manifests-{:016x}", slot.log);
-    let Some(log) = entries.find(name.as_str()) else { return Some(false) };
-    let path = entries.path(log).ok()?;
-    if entries.kind(log) != EntryKind::File || !slot.at.is_multiple_of(plain::ALIGN) {
-        return None;
-    }
-    if slot.at.checked_add(slot.len as u64)? > entries.len_of(log) {
-        return Some(false);
-    }
-    let mut crc = 0;
-    let mut offset = 0;
-    let mut valid_header = false;
-    while offset < slot.len {
-        bytes.clear();
-        let len = (slot.len - offset).min(64 * 1024);
-        match home.read_range_confined(cx, &path, slot.at + offset as u64, len, bytes) {
-            Ok(read) if read == len => {}
-            Ok(_) => return Some(false),
-            Err(error) if error.kind == FsKind::NotFound => return Some(false),
-            Err(_) => return None,
-        }
-        if offset == 0 {
-            let manifest = bytes.as_slice();
-            let layout = match manifest.first_chunk::<4>() {
-                Some(b"BLPM") => slot.len >= 40 && read_u32(manifest, 36) == Some(0),
-                Some(b"BLPC") => read_u32(manifest, 16).and_then(|len| usize::try_from(len).ok())
-                    .is_some_and(|decoded| (4096..=(1 << 20)).contains(&decoded) && decoded > slot.len),
-                _ => false,
-            };
-            valid_header = layout && read_u32(manifest, 4) == Some(plain::FORMAT)
-                && read_u64(manifest, 8) == Some(slot.generation);
-        }
-        crc = blaze_ids::crc32c::extend(crc, bytes.as_slice());
-        offset += len;
-    }
-    if crc != slot.crc {
-        return Some(false);
-    }
-    valid_header.then_some(true)
-}
-
 fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
     let described = plain::check_segment(bytes);
     let structurally_readable = bytes.get(..HEADER).zip(bytes.last_chunk::<FOOTER>())
@@ -500,11 +390,16 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
     };
     facts.format = Looked::Present;
     if let Some(index) = entries.find("head") {
-        let head = verify_head(cx, home, &entries, index);
-        facts.head = if head.is_some() { Looked::Present } else { Looked::Invalid };
-        if let Some((has_manifest, recovered)) = head {
-            facts.has_manifest = has_manifest;
-            facts.recovered_head = recovered;
+        if let Some(head) = crate::store_usage::inspect_store_head(cx, home, &entries, index) {
+            facts.head = Looked::Present;
+            facts.recovered_head = head.recovered;
+            facts.committed = head.committed.map(|summary| Committed {
+                generation: summary.generation,
+                active: summary.active_segments().count(),
+                retired: summary.retired_segments().count(),
+            });
+        } else {
+            facts.head = Looked::Invalid;
         }
     }
     if let Some(index) = entries.find("flip") {
@@ -519,7 +414,7 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
         }
         let Some(id) = name.strip_prefix("seg-").filter(|_| plain::store_leaf(name))
             .and_then(|hex| u64::from_str_radix(hex, 16).ok()) else { continue };
-        if !facts.has_manifest {
+        if facts.committed.is_none() {
             facts.head = Looked::Invalid;
         }
         if !verify {
@@ -857,7 +752,7 @@ mod tests {
                 root: Looked::Present,
                 format: Looked::Present,
                 head: Looked::Present,
-                has_manifest: true,
+                committed: Some(Committed { generation: 2, active: 1, retired: 0 }),
                 recovered_head: false,
                 flip: Looked::Present,
                 custom_home: false,
@@ -921,18 +816,12 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_slot_preserves_the_previous_committed_head() {
-        let mut bytes = [0; HEAD_LEN];
-        bytes[..4].copy_from_slice(b"BLPH");
-        bytes[4..8].copy_from_slice(&plain::FORMAT.to_le_bytes());
-        bytes[8..16].copy_from_slice(&2u64.to_le_bytes());
-        let crc = blaze_ids::crc32c::crc32c(&bytes[..60]);
-        bytes[60..64].copy_from_slice(&crc.to_le_bytes());
-        bytes[4096..4100].copy_from_slice(b"BLPH");
-        let ([newest, older], torn) = head_slots(&bytes).expect("recoverable head");
-        assert!(torn);
-        assert_eq!(newest.expect("previous head slot").generation, 2);
-        assert!(older.is_none());
+    fn a_recovered_head_warns_without_marking_the_store_corrupt() {
+        let mut snapshot = healthy();
+        snapshot.store.recovered_head = true;
+        let report = evaluate_doctor(&snapshot);
+        assert_eq!(status(&report, "store_integrity"), CheckStatus::Warn);
+        assert_eq!(report.status(), Status::OK);
     }
 
     fn corrupt_store(snapshot: &mut DoctorSnapshot) {
@@ -959,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_f7s4_store_fails_with_verification_enabled() {
+    fn corrupt_current_store_fails_with_verification_enabled() {
         let mut snapshot = healthy();
         corrupt_store(&mut snapshot);
         assert!(store_oracle(&evaluate_doctor(&snapshot)));

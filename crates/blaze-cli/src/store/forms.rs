@@ -1,6 +1,6 @@
 //! Stores of other forms beside this blaze's (D160: a store's format is part of its place).
 //!
-//! The one store of this blaze is `<home>/.blaze/`[`STORE_DIR`] (`v2/store/f5s3`). Beside it,
+//! The one store of this blaze is `<home>/.blaze/`[`STORE_DIR`], named by [`PlaceName::THIS`]. Beside it,
 //! under [`STORE_ROOT`], a home may hold stores this blaze does not read:
 //!
 //! - THE LEGACY LAYOUT: a store of format 4 or before, whose files (`head`, `flip`, `seg-*`,
@@ -42,7 +42,7 @@ pub(crate) const OTHER_FORMS_LOOKED: &str = "blaze.other-forms-looked";
 pub(crate) const SPOTLIGHT_NO_INDEX: &str = ".metadata_never_index";
 
 /// How long a store of another form is kept after its last use: 3 days, so superseded store
-/// formats (like `f5s2`/`f5s3`) do not linger for a month consuming tens of gigabytes. A blaze
+/// formats do not linger for a month consuming tens of gigabytes. A blaze
 /// of that form that still runs updates its head on every commit, and so keeps it alive.
 pub(crate) const EXPIRY_DAYS: u64 = 3;
 

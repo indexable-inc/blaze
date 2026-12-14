@@ -1,13 +1,14 @@
 //! The command's store on blaze-cas's plain store (D114 piece (b); drive.md,
 //! "The store under the command"): ONE store a user of each form, at `<home>/.blaze/`
-//! [`STORE_DIR`] (`v2/store/f5s3`, D160), read and written by every checkout and worktree;
+//! [`STORE_DIR`] ([`PlaceName::THIS`], D160), read and written by every checkout and worktree;
 //! records read IN PLACE.
 //!
-//! Every byte a get lends is owned by blaze-cas's [`Lent`] (the plain store's segment mappings,
+//! Apart from immutable records lent directly by the request's world, bytes are owned by
+//! blaze-cas's [`Lent`] (the plain store's segment mappings,
 //! never unmapped while it is open, and this command's puts in an arena of chunks that never
 //! move): its one `unsafe` lives there (plain/lent.rs), so this crate keeps
 //! `#![forbid(unsafe_code)]`. [`PlainPlace`] is the handle over `&'m Lent`: a get returns
-//! [`Held<'m>`], whose bytes borrow the `Lent`, never the handle, so a later get (which may map
+//! [`Held<'m>`], whose bytes borrow the world or the `Lent`, never the handle, so a later get (which may map
 //! another segment), a put (which may add a chunk) or a commit leaves them as they are.
 //!
 //! WRITES. A put is copied once into the arena. When a checkpoint comes due or the arena
@@ -49,8 +50,8 @@ pub(crate) mod forms;
 pub(crate) const STORE_ROOT: &str = blaze_paths::home::names::STORE;
 
 /// THE PLACE OF THIS BLAZE'S STORE (D160): `v2/store/<forms>`, the forms every blaze must agree
-/// on to read it, named by blaze-cas alone ([`PlaceName::THIS`], `f5s3` today: the store's
-/// files' format and its segments'). Nothing else names the store's folder: every reader of it
+/// on to read it, named by blaze-cas alone ([`PlaceName::THIS`] from [`blaze_cas::plain::FORMS`]).
+/// Nothing else names the store's folder: every reader of it
 /// goes through this constant, and a bump of either form moves it, so a blaze of a new form
 /// makes its own folder beside the old, and none stops because another wrote a store.
 //
@@ -273,7 +274,8 @@ pub fn open_par_at<D: Driver, P: Par>(
 /// 1. the bytes lie in a segment proved once this boot: by its manifest row (written or checked
 ///    this boot), by its seal, or by the full check of its length, layout and digest at its
 ///    first hit after a restart (blaze-cas plain probe.rs);
-/// 2. the bytes are this command's own put, copied into the `Lent`'s arena by this tool;
+/// 2. the bytes were made by this command, lent immutably from its world or copied into
+///    the `Lent`'s arena by this tool;
 /// 3. the bytes were fetched, checked against their signed statement and digest at the fetch,
 ///    and adopted by a flip (from then on, case 1).
 ///
@@ -354,9 +356,10 @@ pub struct Counts {
 }
 
 /// The store handle the command's `Store` seam is implemented on: the namespace a record goes
-/// to is decided here (drive.md), every byte lives in the `Lent`.
+/// to is decided here (drive.md). The live index only participates in reads.
 pub struct PlainPlace<'m, D: Driver> {
     lent: &'m Lent<D, StoreAlloc>,
+    live: blaze_hash::Map<Key, &'m [u8], blaze_hash::DigestState, StoreAlloc>,
     /// Whether this machine may write [`Namespace::PUBLIC`] (a trusted builder).
     public_writer: bool,
     plant: PlacePlant,
@@ -367,6 +370,26 @@ pub struct PlainPlace<'m, D: Driver> {
     /// boundary that saw uncommitted puts, from which [`CHECKPOINT_AGE_NS`] runs; cleared by
     /// each commit.
     aging_since: Option<u64>,
+}
+
+impl<'m, D: Driver, S: super::Sharing> super::CommandStore<'m, '_, D, S> {
+    /// Lend only this request's locally produced bytes. Fetched bytes must go through
+    /// the store's verification path. A live entry never counts as a durable put.
+    pub(crate) fn live_record(&mut self, key: Key, bytes: &'m [u8]) -> Result<(), crate::CliError> {
+        if let Some(&old) = self.place.live.get(&key) {
+            if old != bytes {
+                return Err(crate::CliError::Text { what: "two different live records under one key (plain_place.rs live_record)" });
+            }
+        } else {
+            self.place.live.insert(key, bytes);
+        }
+        Ok(())
+    }
+
+    /// Subsequent publication checks must prove availability in the store itself.
+    pub(crate) fn clear_live_records(&mut self) {
+        self.place.live.clear();
+    }
 }
 
 impl<'m, D: Driver> PlainPlace<'m, D> {
@@ -404,6 +427,11 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     pub(crate) fn planted(lent: &'m Lent<D, StoreAlloc>, public_writer: bool, plant: PlacePlant) -> PlainPlace<'m, D> {
         PlainPlace {
             lent, public_writer, plant, commits: 0, segments_written: 0,
+            live: blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::DigestState,
+                alloc: *lent.alloc(),
+                capacity: None,
+            }),
             watermark: capped_watermark(STAGE_FLUSH_BYTES, lent.cap_bytes()), aging_since: None,
         }
     }
@@ -425,16 +453,32 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         self.lent.machine(paths);
     }
 
-    /// The record under `key`, in place, for `'m`: this command's own put, else the committed
+    fn live_held(&self, key: Key) -> Option<Held<'m>> {
+        let &bytes = self.live.get(&key)?;
+        Some(Held {
+            bytes,
+            proof: Checked { _private: PhantomData },
+            place: blaze_cas::plain::Aligned16::new(bytes).map_err(blaze_cas::plain::NotInPlace::Misaligned),
+        })
+    }
+
+    /// The record under `key`, in place, for `'m`: a live record, this command's own put, else the committed
     /// record of the first namespace read that holds it. `None`: absent.
     pub fn get(&self, key: Key) -> Result<Option<Held<'m>>, PlaceError> {
+        if let Some(held) = self.live_held(key) {
+            return Ok(Some(held));
+        }
         let lent: &'m Lent<D, StoreAlloc> = self.lent;
         Ok(lent.get(&CasKey(key.0))?.map(|lend| Held { bytes: lend.bytes, proof: Checked { _private: PhantomData }, place: lend.in_place() }))
     }
 
-    /// Committed-only in-place lookup: borrows a committed segment for `'m` without pinning any
-    /// uncommitted arena; returns [`CommittedLend::InArena`] when the record is an uncommitted put.
+    /// Stable in-place lookup. A live slice can be lent for `'m` without pinning a CAS
+    /// arena. Misalignment is reported by `Held::place` since a CAS snapshot cannot
+    /// supply a live record.
     pub fn get_committed(&self, key: Key) -> Result<super::Committed<'m>, PlaceError> {
+        if let Some(held) = self.live_held(key) {
+            return Ok(super::Committed::Found(held));
+        }
         let lent: &'m Lent<D, StoreAlloc> = self.lent;
         Ok(match lent.get_committed(&CasKey(key.0))? {
             blaze_cas::plain::CommittedLend::Found(lend) => {
@@ -447,11 +491,14 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
 
     /// Non-lending existence check (uncommitted puts or committed segments); never pins an arena.
     pub fn contains(&self, key: Key) -> Result<bool, PlaceError> {
-        Ok(self.lent.tag_of(&CasKey(key.0))?.is_some())
+        Ok(self.live.contains_key(&key) || self.lent.tag_of(&CasKey(key.0))?.is_some())
     }
 
     /// Reads `key`'s bytes inside `f` without lending them past the call; never pins an arena.
     pub fn with_bytes<R>(&self, key: Key, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>, PlaceError> {
+        if let Some(&bytes) = self.live.get(&key) {
+            return Ok(Some(f(bytes)));
+        }
         Ok(self.lent.with_bytes(&CasKey(key.0), |_tag, _ns, bytes| f(bytes))?)
     }
 
