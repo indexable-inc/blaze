@@ -584,6 +584,16 @@ pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_
     .map_err(ParentError::NotEmitting)
 }
 
+/// Only the runtime on this host can create a guest TLS descriptor. A
+/// Windows PE loader descriptor must never be treated as a JIT descriptor.
+fn run_tls_descriptor() -> [u8; 32] {
+    if cfg!(all(windows, target_arch = "aarch64")) {
+        blaze_code::tls::windows_hosted_descriptor().0
+    } else {
+        blaze_ladder::symbols::tls_desc_symbol().0
+    }
+}
+
 /// The launcher run mode's environment: the command's own (`env`, each pair in the world's
 /// order), then the names the launcher reads, each set once (a pair of the command's own under
 /// one of those names is left out: the parent's word is the run's). `grants` is
@@ -3767,7 +3777,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
         let mut avail_statics: Set<[u8; 32], BuildKeyHasher, Alloc<'g>> =
             Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(available_statics_in.len().saturating_add(16)) });
-        avail_statics.insert(blaze_ladder::symbols::tls_desc_symbol().0);
+        avail_statics.insert(run_tls_descriptor());
         for &st in available_statics_in {
             avail_statics.insert(st);
         }
@@ -4807,7 +4817,7 @@ pub(crate) fn opt_publication_verified<'b>(
     if !opt_functions_known(&view, function_known) {
         return Ok(None);
     }
-    let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+    let descriptor = run_tls_descriptor();
     let mut ready = true;
     blaze_ladder::code_records::statics::each_code_static_named(&view, |target| {
         let symbol = Symbol(target.0);
@@ -5337,7 +5347,11 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     kept: &mut CapVec<TodayGroup<'b>>,
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<(), ParentError> {
-    let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+    let descriptor = run_tls_descriptor();
+    // The statics the groups kept so far send.
+    let mut on: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: lazy.alloc, capacity: None });
+    // Optional opt overrides aligned 1:1 with `kept` for groups whose
+    // opt `CodeRecord` hits CAS (`Front::opt_record_for`), matching `Lazy::publication`.
     let alloc = lazy.alloc;
     let mut admitted: ByHash<[u8; 32], CodeKey, Alloc<'_>> = ByHash::new_in(alloc);
     let mut data_at: ByHash<[u8; 32], usize, Alloc<'_>> = ByHash::new_in(alloc);
@@ -5737,10 +5751,10 @@ impl<'a> Needs<'a> {
                     let id = self.id();
                     Down::Data { data: List::of(self.batch.as_slice()) }.encode(id, out)?;
                 }
-                // The thread-local descriptor is the child's own (its key and root are facts of
-                // that process): named once, with the key's destructor, before the first record
-                // naming it (wire/thread_locals.rs). Each thread-local's template went in `data`.
-                let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+                // The child makes its descriptor once, before the first record
+                // naming it. The hosted Windows getter needs no ender and ignores
+                // that wire field. Each thread-local's template went in `data`.
+                let descriptor = run_tls_descriptor();
                 if named.iter().any(|it| it.0 == descriptor) && self.sent.insert(descriptor) {
                     let id = self.id();
                     let ender = Symbol(blaze_ladder::tls_index::tls_ender_symbol().0);
@@ -6098,7 +6112,7 @@ impl<'a> Needs<'a> {
             for &datum in filtered_data.iter() {
                 self.first_sent.insert(datum.symbol.0);
             }
-            let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+            let descriptor = run_tls_descriptor();
             if direct_named.iter().any(|it| it.0 == descriptor) {
                 self.first_sent.insert(descriptor);
             }
@@ -6138,7 +6152,7 @@ impl<'a> Needs<'a> {
         for &datum in combined_data.iter() {
             self.first_sent.insert(datum.symbol.0);
         }
-        let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+        let descriptor = run_tls_descriptor();
         if combined_named.iter().any(|it| it.0 == descriptor) {
             self.first_sent.insert(descriptor);
         }

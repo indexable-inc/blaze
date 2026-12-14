@@ -2778,7 +2778,10 @@ fn finish_code_record<'d>(
         return Ok(());
     }
     let reads = run.reads.seal(ground, alloc).map_err(|e| fail(CodeRecordError::Reads(e)))?;
-    let entry = crate::code_records::make_entry_reading(func, names, routines, &mut declared, &reads, run.builder.isa, alloc).map_err(fail)?;
+    let (entry, _) = crate::code_records::make_body_entry_with_vtables(
+        crate::code_records::CodeBody::Lir(func), names, &mut blaze_own::Vec::new_in(alloc),
+        routines, &mut declared, &reads, &[], run.builder.isa, run.builder.windows_hosted_tls(), alloc,
+    ).map_err(fail)?;
     // Put under its content key, and its code key pointed at it: an entry built again
     // after a stale one replaces the pointer, never the bytes under a key.
     let content = crate::code_records::content_key(&entry);

@@ -139,6 +139,9 @@ pub(crate) fn emit_record_sourced<'a>(
     let mut out = Code::new_in(alloc);
     let mut guarded_form = LinearGuard::new(Form::new_in(alloc), Form::free);
     let form = &mut *guarded_form;
+    form.windows_hosted_tls = isa.os == crate::Os::Windows
+        && func.refs.iter().any(|r| r.kind == blaze_lir::func::RefKind::Tls as u32)
+        && matches!(names.name(Outside::TlsDesc), Some(Named::Symbol(s)) if s == blaze_code::tls::windows_hosted_descriptor());
     pass::run(
         func,
         &[],

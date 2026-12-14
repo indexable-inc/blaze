@@ -27,7 +27,7 @@ use std::ffi::CString;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-mod entry_thread;
+pub(super) mod entry_thread;
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::wire::RecordId;
@@ -637,7 +637,11 @@ fn run_entry_and_stop(
     shared: &Shared,
     entry: impl FnOnce() -> Result<EntryExit, RunModeError> + Send,
 ) -> Result<EntryExit, RunModeError> {
-    let outcome = entry_thread::run(JIT_ENTRY_STACK_BYTES, entry)
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    use super::thread_locals::windows::run;
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    use self::entry_thread::run;
+    let outcome = run(JIT_ENTRY_STACK_BYTES, entry)
         .map_err(|what| RunModeError::Thread { what })
         .flatten();
     if matches!(outcome, Ok(EntryExit::Returned(_))) {

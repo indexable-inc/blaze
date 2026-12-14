@@ -298,7 +298,7 @@ fn for_each_toy_named(entry: &[u8], mut f: impl FnMut(Symbol)) {
         }
         if len == TLS_ROW {
             f(tls_of(u128::from_le_bytes(wide)));
-            f(Symbol(blaze_ladder::symbols::tls_desc_symbol().0));
+            f(Symbol(run_tls_descriptor()));
             at += 20;
             continue;
         }
@@ -1216,8 +1216,11 @@ fn every_publish_stands_on_its_statics_on_the_wire() {
     assert_eq!(kinds.as_slice(), ["Declare", "Data", "ThreadLocals", "Publish"], "run 3: {said:?}");
     assert_eq!(statics_before_publish(&thready, &folder), Ok(1), "run 3: {said:?}");
     // The control: the same messages with the `ThreadLocals` cut out.
-    let tls = blaze_ladder::symbols::tls_desc_symbol().0;
-    let mut untold = Covariant::new(CapVec::new(), alloc);
+    let tls = run_tls_descriptor();
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    assert_eq!(tls, blaze_code::tls::windows_hosted_descriptor().0);
+    assert_ne!(tls, blaze_code::tls::windows_descriptor().0);
+    let mut untold = Vec::new_in(alloc);
     let mut at = 0;
     while let Some((item, len)) = split(&thready[at..]).expect("run 3's frames") {
         if !matches!(Down::decode(item), Ok((_, Down::ThreadLocals { .. }))) {

@@ -814,6 +814,8 @@ pub fn vtable_symbol_of_parts(principal: ItemKey, trees: &[u8], scratch: Alloc<'
 pub(crate) enum TlsAbi {
     Indexed,
     WindowsArm64,
+    /// A scoped in-process guest calls the host getter via the descriptor.
+    WindowsArm64Hosted,
 }
 
 impl TlsAbi {
@@ -828,13 +830,14 @@ impl TlsAbi {
         match self {
             Self::Indexed => tls_desc_symbol(),
             Self::WindowsArm64 => blaze_code::tls::windows_descriptor(),
+            Self::WindowsArm64Hosted => blaze_code::tls::windows_hosted_descriptor(),
         }
     }
 
     pub(crate) fn getter(self) -> Option<Symbol> {
         match self {
             Self::Indexed => Some(tls_getter_symbol()),
-            Self::WindowsArm64 => None,
+            Self::WindowsArm64 | Self::WindowsArm64Hosted => None,
         }
     }
 }
