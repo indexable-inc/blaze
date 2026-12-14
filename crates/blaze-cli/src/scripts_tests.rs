@@ -366,7 +366,7 @@ fn scripts_native_run_honors_blaze_home_and_skips_clang_shelf_for_verified_safe(
         root: tmp.path(),
         threads: 1,
         env: bstd::env::Vars::given(Default::default()),
-        args: bstd::env::ArgList::given(Default::default()),
+        args: bstd::args::ArgList::given(Default::default()),
         host_name: Default::default(),
         seed: Some(26),
         above: 0,

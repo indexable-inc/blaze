@@ -10397,7 +10397,7 @@ mod tests {
 
         // (1) Missing exe_dir must fail explicitly as HostToolUnavailable (zero ambient current_exe).
         let wave_no_exe = NativeWaveCache::new_in(heap.shared());
-        let err = match wave_no_exe.linux_native_run(
+        let err = match wave_no_exe.linux_native_run_for_script(
             &cx,
             &store,
             host,
@@ -10405,6 +10405,7 @@ mod tests {
             blaze_own::Share::share(&fs_root),
             NativeHostEnv::default(),
             heap,
+            false,
         ) {
             Ok(_) => panic!("missing exe_dir must fail"),
             Err(err) => err,
@@ -10424,10 +10425,10 @@ mod tests {
             linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
         };
         let run1 = wave
-            .linux_native_run(&cx, &store, host, 2, blaze_own::Share::share(&fs_root), env, heap)
+            .linux_native_run_for_script(&cx, &store, host, 2, blaze_own::Share::share(&fs_root), env, heap, false)
             .expect("first wave linux_native_run succeeds");
         let run2 = wave
-            .linux_native_run(&cx, &store, host, 2, fs_root, env, heap)
+            .linux_native_run_for_script(&cx, &store, host, 2, fs_root, env, heap, false)
             .expect("second wave linux_native_run coalesces");
         assert!(
             OwnArc::ptr_eq(&run1, &run2),
