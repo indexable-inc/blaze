@@ -80,9 +80,15 @@ struct FileMeta {
 }
 
 type Digest = [u8; 32];
+const CONTRIBUTION_DOMAIN: &str = "blaze-source-tree contribution v1";
+const VERIFIED_TREE: &[u8] = b"BlazeVerifiedSourceTree\x01";
+const VERIFIED_HEADER: usize = VERIFIED_TREE.len() + sweep::FILE_DOMAIN.len() + CONTRIBUTION_DOMAIN.len()
+    + 20 + blaze_cas::lthash::BYTES;
+// Path length, executable bit, content ID, contribution and blob length.
+const VERIFIED_ROW: usize = 2 + 1 + 32 + 32 + 8;
 
 pub(crate) fn file_contribution(path: &str, bytes: &[u8], rust: bool) -> Digest {
-    let mut hash = blaze_blake3::Hasher::new_derive_key("blaze-source-tree contribution v1");
+    let mut hash = blaze_blake3::Hasher::new_derive_key(CONTRIBUTION_DOMAIN);
     hash.update(&[u8::from(rust)]);
     hash.update(&(path.len() as u64).to_le_bytes());
     hash.update(path.as_bytes());
@@ -248,17 +254,6 @@ struct WorkspaceOverlay {
 }
 
 impl WorkspaceOverlay {
-    fn from_files(files: BTreeMap<String, Vec<u8>>) -> Self {
-        let mut root = LtHash::zero();
-        let state = files.iter().map(|(path, bytes)| {
-            let edition = inferred_rust_file(path).map(|rust| rust.edition);
-            let contribution = file_contribution(path, bytes, edition.is_some());
-            root.add(&contribution);
-            (path.clone(), FileState { contribution, edition, items: None })
-        }).collect();
-        Self { files, state, pending: BTreeMap::new(), root, stats: OverlayStats::default() }
-    }
-
     fn lookup(&self, path: &str) -> Option<&[u8]> {
         self.files.get(path).map(Vec::as_slice)
     }
@@ -356,14 +351,31 @@ struct BaseIndex {
 
 impl BaseTree {
     fn from_files(files: BTreeMap<String, Vec<u8>>) -> Self {
-        let mut dir_sets = BTreeMap::<String, BTreeSet<(String, bool)>>::new();
+        let mut state = BTreeMap::new();
+        let mut root = LtHash::zero();
         let file_meta = files.iter().map(|(path, bytes)| {
-            record_path_in_dirs(&mut dir_sets, path);
+            let edition = inferred_rust_file(path).map(|rust| rust.edition);
+            let contribution = file_contribution(path, bytes, edition.is_some());
+            root.add(&contribution);
+            state.insert(path.clone(), FileState { contribution, edition, items: None });
             let content_id = ContentId::of(sweep::FILE_DOMAIN, bytes);
             (path.clone(), FileMeta { content_id, stamp: None })
         }).collect();
+        Self::indexed(files, file_meta, state, root)
+    }
+
+    fn indexed(
+        files: BTreeMap<String, Vec<u8>>,
+        file_meta: BTreeMap<String, FileMeta>,
+        state: BTreeMap<String, FileState>,
+        root: LtHash,
+    ) -> Self {
+        let mut dir_sets = BTreeMap::new();
+        for path in files.keys() {
+            record_path_in_dirs(&mut dir_sets, path);
+        }
         let dirs = dir_sets.into_iter().map(|(dir, set)| (dir, set.into_iter().collect())).collect();
-        let overlay = WorkspaceOverlay::from_files(files);
+        let overlay = WorkspaceOverlay { files, state, pending: BTreeMap::new(), root, stats: OverlayStats::default() };
         Self { index: BaseIndex { files: file_meta, dirs }, overlay }
     }
 }
@@ -570,11 +582,112 @@ impl SourceTree {
             }
         }
         expand_pack_links(&mut files, &links, &mut executables, remaining)?;
-        let base = BaseTree::from_files(files);
+        Self::remote(BaseTree::from_files(files), commit_oid, executables, heap)
+    }
+
+    fn remote(
+        base: BaseTree,
+        commit_oid: Oid,
+        executables: BTreeSet<String>,
+        heap: &'static Heap,
+    ) -> Result<Self, String> {
+        if let Some(path) = base.index.dirs.keys().find(|path| base.index.files.contains_key(*path)) {
+            return Err(format!("Git tree contains both a file and directory at {path}"));
+        }
         let mut tree = Self::from_base(base, false, heap);
         tree.remote_commit = Some(commit_oid);
         tree.remote_executables = executables;
         Ok(tree)
+    }
+
+    /// Snapshot only the immutable result of PACK verification, before any live edits.
+    /// Sorted paths include expanded links. One extent checksum covers data and metadata.
+    pub(crate) fn encode_verified(&self) -> Vec<u8> {
+        let guard = self.overlay.read().expect("source overlay lock");
+        assert!(guard.entries.is_empty(), "cannot cache a modified Git checkout");
+        let overlay = &guard.overlay;
+        let rows = overlay.files.iter().map(|(path, bytes)| {
+            VERIFIED_ROW + path.len() + bytes.len()
+        }).sum::<usize>();
+        let size = VERIFIED_HEADER + rows + 32;
+        let mut out = Vec::with_capacity(size);
+        out.extend_from_slice(VERIFIED_TREE);
+        out.extend_from_slice(sweep::FILE_DOMAIN.as_bytes());
+        out.extend_from_slice(CONTRIBUTION_DOMAIN.as_bytes());
+        out.extend_from_slice(&self.remote_commit.expect("verified Git commit").0);
+        out.extend_from_slice(&overlay.root.to_bytes());
+        for (path, bytes) in &overlay.files {
+            let len = u16::try_from(path.len()).expect("verified Git path fits TreeLimits");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
+            out.push(u8::from(self.remote_executables.contains(path)));
+            out.extend_from_slice(&self.base.files[path].content_id.0);
+            out.extend_from_slice(&overlay.state[path].contribution);
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let checksum = blaze_blake3::hash(&out);
+        out.extend_from_slice(&checksum);
+        debug_assert_eq!(out.len(), size);
+        out
+    }
+
+    /// Restore both digest domains and the accumulated root without opening the
+    /// PACK or computing any per-file hashes. A torn or stale extent is a miss.
+    pub(crate) fn open_verified(commit: Oid, bytes: &[u8], heap: &'static Heap) -> Option<Self> {
+        let (body, checksum) = bytes.split_last_chunk::<32>()?;
+        let limits = blaze_git_fetch::TreeLimits::SHIPPED;
+        let pack = blaze_git_fetch::PackLimits::SHIPPED;
+        let max_body = VERIFIED_HEADER as u64 + pack.most_total
+            + u64::from(limits.most_files) * (VERIFIED_ROW as u64 + u64::from(limits.most_path));
+        if body.len() < VERIFIED_HEADER || body.len() as u64 > max_body {
+            return None;
+        }
+        let mut rows = body.strip_prefix(VERIFIED_TREE)?
+            .strip_prefix(sweep::FILE_DOMAIN.as_bytes())?
+            .strip_prefix(CONTRIBUTION_DOMAIN.as_bytes())?
+            .strip_prefix(&commit.0)?;
+        if &blaze_blake3::hash(body) != checksum {
+            return None;
+        }
+        let (root, rest) = rows.split_first_chunk()?;
+        rows = rest;
+        let mut remaining = pack.most_total;
+        let mut files = BTreeMap::<String, Vec<u8>>::new();
+        let mut meta = BTreeMap::new();
+        let mut state = BTreeMap::new();
+        let mut executables = BTreeSet::new();
+        while !rows.is_empty() {
+            let len = u16::from_le_bytes(rows.split_off(..2)?.try_into().ok()?);
+            let path = core::str::from_utf8(rows.split_off(..usize::from(len))?).ok()?;
+            if len > limits.most_path || files.len() >= limits.most_files as usize
+                || files.last_key_value().is_some_and(|(prev, _)| prev.as_str() >= path)
+                || path.matches('/').count() > usize::from(limits.most_depth)
+                || path.contains(['\\', '\0'])
+                || path.split('/').any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
+            {
+                return None;
+            }
+            match *rows.split_off_first()? {
+                0 => {}
+                1 => { executables.insert(path.to_owned()); }
+                _ => return None,
+            }
+            let content_id = ContentId(rows.split_off(..32)?.try_into().ok()?);
+            let contribution = rows.split_off(..32)?.try_into().ok()?;
+            let size = u64::from_le_bytes(rows.split_off(..8)?.try_into().ok()?);
+            if size > pack.most_object {
+                return None;
+            }
+            remaining = remaining.checked_sub(size)?;
+            let bytes = rows.split_off(..usize::try_from(size).ok()?)?;
+            let edition = inferred_rust_file(path).map(|rust| rust.edition);
+            state.insert(path.to_owned(), FileState { contribution, edition, items: None });
+            meta.insert(path.to_owned(), FileMeta { content_id, stamp: None });
+            files.insert(path.to_owned(), bytes.to_vec());
+        }
+        let base = BaseTree::indexed(files, meta, state, LtHash::from_bytes(root));
+        Self::remote(base, commit, executables, heap).ok()
     }
 
     /// Native scripts and path macros can open arbitrary checkout-relative inputs.
@@ -1510,6 +1623,53 @@ mod tests {
     }
 
     #[test]
+    fn remote_github_verified_tree_restores_digests_without_rehashing() {
+        let heap = test_heap();
+        let commit = Oid([7; 20]);
+        let path = "src/tool.rs";
+        let conflicting = BaseTree::from_files(BTreeMap::from([
+            ("src".to_owned(), Vec::new()),
+            (path.to_owned(), Vec::new()),
+        ]));
+        assert!(SourceTree::remote(conflicting, commit, BTreeSet::new(), heap).is_err());
+        let mut base = BaseTree::from_files(BTreeMap::from([(path.to_owned(), b"fn main() {}".to_vec())]));
+        // Sentinels make rebuilding any of the three hashes observable.
+        base.index.files.get_mut(path).unwrap().content_id = ContentId([1; 32]);
+        base.overlay.state.get_mut(path).unwrap().contribution = [2; 32];
+        base.overlay.root = LtHash::zero();
+        let tree = SourceTree::remote(base, commit, BTreeSet::from([path.to_owned()]), heap)
+            .expect("valid remote paths");
+        let mut record = tree.encode_verified();
+        let restored = SourceTree::open_verified(commit, &record, heap).expect("verified snapshot");
+        assert_eq!(restored.encode_verified(), record);
+        assert_eq!(restored.base.dirs, tree.base.dirs);
+        assert!(SourceTree::open_verified(Oid([8; 20]), &record, heap).is_none());
+        for end in 0..record.len() {
+            assert!(SourceTree::open_verified(commit, &record[..end], heap).is_none());
+        }
+        // Recompute the checksum so these failures exercise the decoder itself.
+        let mode = VERIFIED_HEADER + 2 + path.len();
+        for (offset, value) in [
+            (0, b'?'),
+            (VERIFIED_TREE.len() - 1, 2),
+            (VERIFIED_HEADER + 1, 0xff),
+            (VERIFIED_HEADER + 2, b'/'),
+            (mode, 2),
+            (mode + 1 + 64, 0xff),
+            (mode + 1 + 64 + 3, 0x40),
+        ] {
+            let mut bad = record.clone();
+            bad[offset] = value;
+            let (body, checksum) = bad.split_at_mut(record.len() - 32);
+            checksum.copy_from_slice(&blaze_blake3::hash(body));
+            assert!(SourceTree::open_verified(commit, &bad, heap).is_none(), "offset {offset}");
+        }
+        let last_blob_byte = record.len() - 33;
+        record[last_blob_byte] ^= 1;
+        assert!(SourceTree::open_verified(commit, &record, heap).is_none());
+    }
+
+    #[test]
     fn remote_github_pack_symlinks_enforce_limits() {
         let mut files = BTreeMap::new();
         files.insert(String::from("pkg/brew/f"), vec![42u8]);
@@ -1566,6 +1726,8 @@ mod tests {
         }
 
         let tree = import("pkg/brew").expect("in-tree directory and file links");
+        let tree = SourceTree::open_verified(tree.remote_commit.unwrap(), &tree.encode_verified(), test_heap())
+            .expect("restore expanded Git links");
         assert!(!tree.has_disk_backing());
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root cx");
