@@ -11122,8 +11122,10 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
             &keys,
             &lang_crates,
         );
-        cmd3.put_in_shard(CodeKey(ContentId([0xaa; 32])), b"tc", CodeShard::Toolchain)
+        let pm_tc_key = CodeKey(ContentId([0xaa; 32]));
+        cmd3.put_in_shard(pm_tc_key, b"tc", CodeShard::Toolchain)
             .expect("put tc");
+        cmd3.point_in_shard(CodeKey(ContentId([0xab; 32])), pm_tc_key, CodeShard::Toolchain);
         cmd3.save_shard_to_disk_if_dirty(CodeShard::Toolchain, &pm_tc_path);
         bstd::test::assert_eq!(super::has_cached_toolchain_code_on_disk(tmp_dir.path()), [false, true]);
         let bs_part = NativeCodePartition::for_emit(CompileMode::BuildScript, None);
@@ -11135,9 +11137,11 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
             &lang_crates,
         );
         let cmd_bs = SharedNativeCodeCache::new_in(shared);
+        let bs_tc_key = CodeKey(ContentId([0xbb; 32]));
         cmd_bs
-            .put_in_shard(CodeKey(ContentId([0xbb; 32])), b"tc-bs", CodeShard::Toolchain)
+            .put_in_shard(bs_tc_key, b"tc-bs", CodeShard::Toolchain)
             .expect("put bs tc");
+        cmd_bs.point_in_shard(CodeKey(ContentId([0xbc; 32])), bs_tc_key, CodeShard::Toolchain);
         cmd_bs.save_shard_to_disk_if_dirty(CodeShard::Toolchain, &bs_tc_path);
         bstd::test::assert_eq!(super::has_cached_toolchain_code_on_disk(tmp_dir.path()), [true, true]);
     }

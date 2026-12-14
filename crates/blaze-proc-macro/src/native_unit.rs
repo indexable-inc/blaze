@@ -2358,12 +2358,12 @@ mod tests {
         // 0: pure-rust build script (serde-like)
         // 1: cc (toolchain class)
         // 2: C-compiling build script depending on cc
-        // 3: tikv-jemalloc-sys (NATIVE_EVERY_MODE)
+        // 3: sha3-asm (NATIVE_EVERY_MODE)
         let mut units = blaze_own::Vec::new_in(alloc);
         units.push(mk(0, "serde", UnitKind::BuildScript, &[]));
         units.push(mk(1, "cc", UnitKind::Lib, &[]));
         units.push(mk(2, "zstd-sys", UnitKind::BuildScript, &[1]));
-        units.push(mk(3, "tikv-jemalloc-sys", UnitKind::BuildScript, &[]));
+        units.push(mk(3, "sha3-asm", UnitKind::BuildScript, &[]));
         let graph = UnitGraph {
             units,
             resolver: Resolver::V2,
