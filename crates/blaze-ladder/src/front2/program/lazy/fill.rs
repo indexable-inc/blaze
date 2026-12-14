@@ -22,11 +22,23 @@ pub enum StaticMade<'a> {
     Foreign { kind: blaze_build::StaticItem },
 }
 
-#[derive(Default)]
 pub(super) struct Lowerings {
     count: LoweringCounts,
+    // Membership only. The seam still reads the sorted records in const_values.
+    tabled_consts: Map<ItemKey, (), Global>,
     #[cfg(test)]
     refork: Option<PortableTys<'static>>,
+}
+
+impl Default for Lowerings {
+    fn default() -> Self {
+        Self {
+            count: LoweringCounts::default(),
+            tabled_consts: Map::new_in(Global),
+            #[cfg(test)]
+            refork: None,
+        }
+    }
 }
 
 /// Where a body's checked columns come from in [`LazyProgram::check_one_key_by`]: chosen by the
@@ -154,14 +166,54 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // rung": `main`'s callee, a member of an impl no other body here had asked, had no row
         // path). Over a checked body each step finds its item already filed and does nothing.
         // The ADT heads first: a callee that is a ctor is filed by its ADT's head.
-        self.adt_rows(checked)?;
-        // Each fn the body names as a value: filed AND its head row made (`callee_row`), so
-        // `bind_internal`, fn-pointer coercion (`Adts::fn_abi`), and the walk's `check_one` all
-        // see its ABI and signature even when the body was read from a cached `Typed` record
-        // without running `check_body`.
-        for &def in checked.expr_defs.column::<1>() {
-            if let tc::Def::Fn(k) = def {
-                self.callee_row(k)?;
+        enum Head {
+            Callee(ItemKey),
+            Opaque(ItemKey),
+        }
+        let mut adts = Vec::new_in(self.alloc);
+        let mut heads = Vec::new_in(self.alloc);
+        let mut objects = Vec::new_in(self.alloc);
+        let types = checked.types.view();
+        for &node in types.nodes() {
+            match node {
+                tc::PNode::Adt(k, _) if !self.store.adts.contains_key(&k) => adts.push(k),
+                tc::PNode::Dynamic(list) => {
+                    if let Some(k) = tc::object_principal(types, list)
+                        && !self.objects.contains_key(&k)
+                    {
+                        objects.push(k);
+                    }
+                }
+                // Preserve type order, after constructors and explicit calls have rows.
+                tc::PNode::FnDef(k, _) if self.rows.by_key.get().0.get(&k).is_none() => heads.push(Head::Callee(k)),
+                tc::PNode::Opaque(k, _) => heads.push(Head::Opaque(k)),
+                tc::PNode::Adt(..) | tc::PNode::FnDef(..) // already filed
+                | tc::PNode::Bool | tc::PNode::Char | tc::PNode::Int(_) | tc::PNode::Uint(_)
+                | tc::PNode::Float(_) | tc::PNode::Str | tc::PNode::Never
+                | tc::PNode::Tuple(_) | tc::PNode::Record(..) | tc::PNode::Union(_)
+                | tc::PNode::Ref(..) | tc::PNode::OutRef(_) | tc::PNode::Ptr(..)
+                | tc::PNode::Array(..) | tc::PNode::Slice(_) | tc::PNode::Pat(..)
+                | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. } | tc::PNode::Future(..)
+                | tc::PNode::Coroutine { .. } | tc::PNode::Param(_) | tc::PNode::Alias { .. }
+                | tc::PNode::Infer | tc::PNode::Error | tc::PNode::ConstValue { .. }
+                | tc::PNode::ConstParam(_) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
+                | tc::PNode::ExAuto(_) | tc::PNode::Foreign(_) => {}
+            }
+        }
+        self.adt_rows(adts)?;
+        let mut consts = Vec::new_in(self.alloc);
+        let mut statics = Vec::new_in(self.alloc);
+        let at_args = checked.const_args.column::<0>();
+        for (e, &def) in checked.expr_defs.column::<0>().iter().zip(checked.expr_defs.column::<1>().iter()) {
+            match def {
+                tc::Def::Fn(k) => {
+                    self.callee_row(k)?;
+                }
+                tc::Def::Const(k) if !self.lowerings.tabled_consts.contains_key(&k) && at_args.binary_search(e).is_err() => consts.push(k),
+                tc::Def::Static(k, _) if self.statics.kind(k).is_none() => statics.push(k),
+                tc::Def::Const(_) | tc::Def::Static(..) | tc::Def::Ctor { .. }
+                | tc::Def::Adt(_) | tc::Def::Trait(_) | tc::Def::TyParam(_)
+                | tc::Def::Prim(_) | tc::Def::SelfTy | tc::Def::Alias(_) => {}
             }
         }
         // Each fn the body calls: its head row (the build reads a call's ABI and signature
@@ -174,18 +226,14 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // default twins `rpitit::default_key`, opaques, or `extern "C"` fn-item types whose owner
         // was not a direct callee when the body was read from a typed record): ensure its defining
         // head / callee row exists.
-        for n in checked.types.view().nodes() {
-            match *n {
-                tc::PNode::Opaque(k, _) => {
-                    let filed = crate::front2::rpitit::filed_as(&self.store, k);
-                    if !self.store.opaques.contains_key(&filed) {
-                        self.ensure_opaque(k)?;
-                    }
+        for head in heads {
+            match head {
+                Head::Opaque(k) => {
+                    self.ensure_opaque(k)?;
                 }
-                tc::PNode::FnDef(k, _) => {
+                Head::Callee(k) => {
                     self.callee_row(k)?;
                 }
-                _ => {}
             }
         }
         self.async_rows(&made)?;
@@ -194,10 +242,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         self.fmt_rows(&made, fmt_owner, function)?;
         // Again after the callees' and async items' heads: their types name ADTs too (the
         // rounds over the store's table pick them up; nothing missing is nothing made).
-        self.adt_rows(checked)?;
-        self.body_consts(checked, fmt_owner)?;
-        self.body_statics(checked, fmt_owner, function)?;
-        self.body_objects(checked, function)?;
+        self.adt_rows(Vec::new_in(self.alloc))?;
+        self.body_consts(checked, fmt_owner, consts)?;
+        self.body_statics(checked, fmt_owner, function, statics)?;
+        self.body_objects(objects, function)?;
         // Its async blocks' state recipes (coroutine_recipes.rs, as `Front2Program::make_from`
         // makes them), AFTER its callees' heads are in the store: the lowering relates a call
         // through its callee's signature (an `async fn` called with an `.await`, its future's
@@ -337,7 +385,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 .map_err(|e| LazyRefusal::Head { item: self.refused_shown(key), why: format!("head_row (lazy/fill.rs) of a fn item: {e}").into_boxed_str() })?;
             self.make_want(want, key, "head_row (a fn item with no body checked)")?;
         }
-        self.callee_row(key)
+        self.located_callee_row(key)
     }
 
     /// The seam's `done`: row `i`'s body is dropped (its head facts stay).
@@ -353,6 +401,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// declared in a body); the container's head is then the want, made on demand.
     fn target_of(&mut self, key: ItemKey) -> Result<(LowerTarget, Want), LazyRefusal> {
         self.locate(key)?;
+        self.located_target(key)
+    }
+
+    fn located_target(&self, key: ItemKey) -> Result<(LowerTarget, Want), LazyRefusal> {
         if let Some(lib) = self.front.keys.library_in(self.front.names, key) {
             // A free body owner's head is its own key's want (a fn's, constant's or static's
             // signature, an item declared in a body by the kind its lowering filed: fill.rs
@@ -562,12 +614,17 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return Ok(i as usize);
         }
         self.locate(callee)?;
+        self.located_callee_row(callee)
+    }
+
+    /// Both entry points have already ruled out a cached row and located the key.
+    fn located_callee_row(&mut self, callee: ItemKey) -> Result<usize, LazyRefusal> {
         if !self.store.fns.contains_key(&callee) && !self.store.ctors.contains_key(&callee) {
-            let (_, want) = self.target_of(callee)?;
+            let (_, want) = self.located_target(callee)?;
             self.make_want(want, callee, "callee_row")?;
         }
         let of_trait = matches!(self.front.keys.origin(callee), Some(Origin::Member { container, kind: MemberKind::Fn, .. }) if !self.store.impls.contains_key(container));
-        self.row(callee, of_trait)
+        self.make_located_row(callee, of_trait)
     }
 
     /// Returns `true` iff `key` has a verified non-body-local origin in `self.front.keys`, so its
@@ -617,6 +674,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return Ok(i as usize);
         }
         self.locate(key)?;
+        self.make_located_row(key, of_trait)
+    }
+
+    fn make_located_row(&mut self, key: ItemKey, of_trait: bool) -> Result<usize, LazyRefusal> {
         let shared = self.shared();
         let cacheable_row = self.is_non_local_fn_key(key) && self.export_override_crates.is_empty();
         if cacheable_row
@@ -642,7 +703,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 }
             } else {
                 if !self.store.fns.contains_key(&key) {
-                    let (_, want) = self.target_of(key)?;
+                    let (_, want) = self.located_target(key)?;
                     self.make_want(want, key, "row")?;
                 }
                 self.ensure_impl_trait_members(key)?;
@@ -696,7 +757,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return Ok(self.push(key, FnKind::Ctor, ctor, false, blaze_lir::func::FnAttrs::default(), at, &path, "", None, None));
         }
         if !self.store.fns.contains_key(&key) {
-            let (_, want) = self.target_of(key)?;
+            let (_, want) = self.located_target(key)?;
             self.make_want(want, key, "row")?;
         }
         self.ensure_impl_trait_members(key)?;
@@ -1031,41 +1092,35 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         Some((file, line, column))
     }
 
-    /// The row of every ADT `checked`'s types and the heads' table name, in rounds as a row's
-    /// fields name more (make_from's loop, over ONE body). Uses an append-only cursor into
-    /// `self.store.tys` so earlier bodies' head types are never rescanned.
-    fn adt_rows(&mut self, checked: &Checked<'static>) -> Result<(), LazyRefusal> {
+    /// Close the body's missing ADTs over newly appended head types. Later calls
+    /// need only the store suffix since the body types are immutable.
+    fn adt_rows(&mut self, mut missing: Vec<ItemKey, Alloc<'n>>) -> Result<(), LazyRefusal> {
         for round in 0.. {
-            let mut missing = Covariant::new(CapVec::new(), self.alloc);
             {
                 let store_view = self.store.tys.view();
                 let total = store_view.len();
                 let start = self.adt_scanned_tys.min(total);
-                for n in store_view.nodes().skip(start) {
-                    if let tc::PNode::Adt(k, _) = n
-                        && !self.store.adts.contains_key(k)
-                    {
-                        with alloc = self.alloc { missing.push(*k); }
+                if start < total {
+                    for n in store_view.nodes().skip(start) {
+                        if let tc::PNode::Adt(k, _) = n
+                            && !self.store.adts.contains_key(k)
+                        {
+                            missing.push(*k);
+                        }
                     }
                 }
                 self.adt_scanned_tys = total;
             }
-            if round == 0 {
-                for n in checked.types.view().nodes() {
-                    if let tc::PNode::Adt(k, _) = n
-                        && !self.store.adts.contains_key(k)
-                    {
-                        with alloc = self.alloc { missing.push(*k); }
-                    }
-                }
-            }
             missing.sort_unstable();
-            dedup_sorted(&mut missing);
+            missing.dedup();
             let Some(&first) = missing.first() else { break };
             if round == super::super::super::reach::MOST_FNS {
                 return Err(LazyRefusal::Adt { adt: self.refused_shown(first), why: Box::from("rows still missing after the most rounds") });
             }
-            for &k in missing.iter() {
+            for k in missing.drain(..) {
+                if self.store.adts.contains_key(&k) {
+                    continue;
+                }
                 // `library_in`: over records the keys map files no item (keys.rs).
                 let Some(lib) = self.front.keys.library_in(self.front.names, k) else {
                     return Err(LazyRefusal::Adt { adt: self.refused_shown(k), why: Box::from("no library key") });
@@ -1251,22 +1306,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// Each constant `checked` reads by value, evaluated once ([`const_values`], the one home),
     /// filed in key order.
-    fn body_consts(&mut self, checked: &Checked<'static>, owner: ItemKey) -> Result<(), LazyRefusal> {
-        let at_args = checked.const_args.column::<0>();
+    fn body_consts(&mut self, checked: &Checked<'static>, owner: ItemKey, mut to_locate: Vec<ItemKey, Alloc<'n>>) -> Result<(), LazyRefusal> {
         let pat_at_args = checked.pat_const_args.column::<0>();
-        let mut to_locate: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
-        for (e, d) in checked.expr_defs.column::<0>().iter().zip(checked.expr_defs.column::<1>().iter()) {
-            if let tc::Def::Const(k) = *d
-                && at_args.binary_search(e).is_err()
-                && self.const_values.binary_search_by_key(&k, |(x, _)| *x).is_err()
-            {
-                to_locate.push(k);
-            }
-        }
         for (p, d) in checked.pat_defs.column::<0>().iter().zip(checked.pat_defs.column::<1>().iter()) {
             if let tc::Def::Const(k) = *d
+                && !self.lowerings.tabled_consts.contains_key(&k)
                 && pat_at_args.binary_search(p).is_err()
-                && self.const_values.binary_search_by_key(&k, |(x, _)| *x).is_err()
             {
                 to_locate.push(k);
             }
@@ -1283,9 +1328,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 && let Some(record) = shared.get_pure_const(k)
             {
                 self.locate_record_statics(&record);
-                if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
-                    with alloc = self.alloc { self.const_values.insert_shift(at, (k, record)); }
-                }
+                self.file_const(k, record);
                 continue;
             }
             // Locate cold constants (associated consts of traits/impls or body-local consts)
@@ -1318,9 +1361,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     {
                         shared.put_pure_const(k, &record);
                     }
-                    if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
-                        with alloc = self.alloc { self.const_values.insert_shift(at, (k, record)); }
-                    }
+                    self.file_const(k, record);
                 }
                 Err(e) => {
                     let said = format!("{e}");
@@ -1332,19 +1373,18 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         Ok(())
     }
 
+    fn file_const(&mut self, k: ItemKey, record: DataRecord<Global>) {
+        if let Err(at) = self.const_values.binary_search_by_key(&k, |(x, _)| *x) {
+            with alloc = self.alloc { self.const_values.insert_shift(at, (k, record)); }
+        }
+        self.lowerings.tabled_consts.insert(k, ());
+    }
+
     /// Each static `checked` names that this program has not made, with each static their
     /// records point at, evaluated once (statics.rs `static_values`, the one home) and merged
     /// into the sorted `statics`. A refused static stops the run, naming it (as `make_from`'s
     /// run does: never an empty answer to the getter).
-    fn body_statics(&mut self, checked: &Checked<'static>, owner: ItemKey, function: &str) -> Result<(), LazyRefusal> {
-        let mut to_locate: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
-        for d in checked.expr_defs.column::<1>() {
-            if let tc::Def::Static(k, _) = *d
-                && self.statics.kind(k).is_none()
-            {
-                to_locate.push(k);
-            }
-        }
+    fn body_statics(&mut self, checked: &Checked<'static>, owner: ItemKey, function: &str, mut to_locate: Vec<ItemKey, Alloc<'n>>) -> Result<(), LazyRefusal> {
         if to_locate.is_empty() {
             return Ok(());
         }
@@ -1518,28 +1558,22 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// prefetch only. What an instance's build reads is asked by name when it is missing
     /// ([`Self::object_asked`], the seam's `object_table`), so no make depends on which bodies
     /// were checked before it (D194: a `dyn` only an instance's ground arguments hold).
-    fn body_objects(&mut self, checked: &Checked<'static>, function: &str) -> Result<(), LazyRefusal> {
-        let mut asked: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
+    fn body_objects(&mut self, mut asked: Vec<ItemKey, Alloc<'n>>, function: &str) -> Result<(), LazyRefusal> {
         {
             let store_view = self.store.tys.view();
             let total = store_view.len();
             let start = self.object_scanned_tys.min(total);
-            for n in store_view.nodes().skip(start) {
-                if let tc::PNode::Dynamic(l) = *n
-                    && let Some(k) = tc::object_principal(store_view, l)
-                {
-                    asked.push(k);
+            if start < total {
+                for n in store_view.nodes().skip(start) {
+                    if let tc::PNode::Dynamic(l) = *n
+                        && let Some(k) = tc::object_principal(store_view, l)
+                        && !self.objects.contains_key(&k)
+                    {
+                        asked.push(k);
+                    }
                 }
             }
             self.object_scanned_tys = total;
-        }
-        let body_view = checked.types.view();
-        for n in body_view.nodes() {
-            if let tc::PNode::Dynamic(l) = *n
-                && let Some(k) = tc::object_principal(body_view, l)
-            {
-                asked.push(k);
-            }
         }
         asked.sort_unstable();
         asked.dedup();
