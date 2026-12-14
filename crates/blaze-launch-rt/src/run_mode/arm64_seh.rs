@@ -6,7 +6,74 @@ use core::ffi::c_void;
 
 use blaze_sys::windows::diagnostics::EXCEPTION_RECORD;
 
-use super::{Bind, Dlsym, RunModeError};
+use super::{Bind, Dlsym, Memory, RunModeError};
+
+/// A raw test has no guest `lang_start`. Catch at the guest boundary using
+/// the same immutable personality cookie as the test's own cleanup frames.
+/// The launcher may be abort-only and must never consume the guest payload.
+pub(super) fn test_entry(
+    memory: &mut impl Memory,
+    entry: blaze_run::SlotId,
+    cookie: u64,
+    unit: bool,
+    alloc: blaze_own::Alloc<'_>,
+) -> Result<u64, RunModeError> {
+    use blaze_code::a64::{self, Reg};
+    use blaze_code::unwind::{Action, Frame, Row};
+    use blaze_tier::record::{Emitted, encode, seal};
+    use super::{At, CodeSymbol, RecordId, Step, prepare_placing, read_record};
+
+    // The test thunk sees argc/argv in x0/x1 for a report shim. A unit
+    // entry ignores them. Keep every possible i32 distinct from the catch.
+    let mut body = Emitted::new_in(alloc);
+    let target = a64::mov_u64_fixed(Reg::new(16), memory.thunk(entry));
+    for word in [
+        a64::STP_FP_LR, a64::MOV_FP_SP,
+        target[0], target[1], target[2], target[3],
+        a64::BLR_X16,
+        if unit { a64::movz_w(Reg::new(0), 0, 0) } else { 0x2a00_03e0 }, // mov w0, w0
+        0x1400_0002, // b epilogue
+        a64::movz(Reg::new(0), 1, 2), // catch: mov x0, #1 << 32
+        a64::mov_sp(Reg::SP, Reg::FP), a64::LDP_FP_LR, a64::RET,
+    ] {
+        body.code.extend_from_slice(&word.to_le_bytes());
+    }
+    let row = Row { start: 24, len: 4, landing: 36, action: Action::Catch };
+    body.unwind_frame = Some(Frame::PLAIN);
+    body.unwind.push(row);
+    body.pads.push(row.pad());
+    let sealed = seal(body).map_err(|_| RunModeError::NotBuilt { what: "Windows test entry record" })?;
+    let mut bytes = blaze_own::Vec::new_in(alloc);
+    encode(&sealed, &mut bytes);
+    let record = RecordId(blaze_blake3::hash(&bytes));
+    let view = read_record(&bytes).map_err(|why| RunModeError::Decode { record, why })?;
+    let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
+    let at = At { code: memory.reserve(view.code().len(), 16)?, relro: memory.reserve(0, 8)? };
+    let name = CodeSymbol::of_name("blaze_windows_test_entry");
+    let mut table = blaze_own::Vec::new_in(alloc);
+    let placing = prepare_placing(memory, entry, record, name, view, &unwind, at, view.code(), &[], Some(cookie), &mut table)?;
+    if placing.arm64.is_none() {
+        return Err(RunModeError::NotBuilt { what: "Windows test entry SEH table" });
+    }
+    // The wrapper has no slot of its own. Never store it over the test's
+    // lazy entry word, which must continue to point to the guest body.
+    memory.carry(Step::Copy, &placing)?;
+    memory.carry(Step::Flush, &placing)?;
+    memory.carry(Step::Register, &placing)?;
+    Ok(at.code)
+}
+
+/// SAFETY: `address` is the registered wrapper returned by `test_entry`.
+/// Its argc/argv are the process-lifetime arguments of this guest.
+pub(super) unsafe fn call_test(
+    address: u64, argc: core::ffi::c_int, argv: *const *const core::ffi::c_char,
+) -> super::EntryExit {
+    // SAFETY: only the wrapper above has this private tagged-result ABI.
+    let entry: extern "C" fn(i32, *const *const core::ffi::c_char) -> u64 =
+        unsafe { core::mem::transmute(address) };
+    let value = entry(argc, argv);
+    if value == 1 << 32 { super::EntryExit::Unwound } else { super::EntryExit::Returned(value as i32) }
+}
 
 /// A leaf tail transfer. Windows supplies x0..x3. Supply the immutable guest
 /// function pointer as the cookie in x4 and the pinned ntdll export in x5.

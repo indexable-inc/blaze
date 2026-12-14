@@ -10,7 +10,7 @@ use blaze_core::{
     linked::{
         Exit, LinkOp, Waited,
         channel::{Channel, ChannelError, Message, WINDOWS_CHANNEL_VAR, Write},
-        run::{ParentDeath, RunLink, Streams, start_served},
+        run::{ParentDeath, RunLink, Streams, start_served, start_served_test},
     },
     wait::{Clock, Deadline, Monotonic},
 };
@@ -41,8 +41,58 @@ fn entry(which: &str) {
             pipe.send(response, deadline(&clock), &clock).expect("ready");
             std::thread::sleep(Duration::from_secs(5));
         }
+        "confined" => {
+            use std::fs::{File, OpenOptions};
+            use std::io::ErrorKind;
+            // The parent can open the same file. Confirm access denial, not a missing path.
+            assert_eq!(File::open("private").unwrap_err().kind(), ErrorKind::PermissionDenied);
+            let write = OpenOptions::new().write(true).open("private");
+            assert_eq!(write.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            let cmd = std::env::var_os("TEST_CMD").expect("absolute cmd.exe path");
+            let status = std::process::Command::new(cmd).args(["/D", "/C", "exit", "0"]).status();
+            // ERROR_NOT_ENOUGH_QUOTA: the job permits only its current member.
+            assert_eq!(status.unwrap_err().raw_os_error(), Some(1816));
+            pipe.send(response, deadline(&clock), &clock).expect("confined response");
+        }
         _ => panic!("unexpected child mode"),
     }
+}
+
+#[test]
+fn windows_served_test_confines_a_single_child() {
+    let clock = Monotonic::new();
+    let link = RunLink { own_group: true, streams: Streams::PIPED, arg0: None, parent_death: ParentDeath::Kernel };
+    let dir = std::env::temp_dir().join(format!("blaze-confined-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("fresh private working directory");
+    let private = dir.join("private");
+    std::fs::write(&private, b"private").expect("parent writes");
+    let make = || {
+        let mut test = command("confined");
+        test.dir = dir.clone();
+        let root = std::env::var_os("SystemRoot").expect("Windows system root");
+        let cmd = std::path::PathBuf::from(root).join("System32").join("cmd.exe");
+        test.env.push(("TEST_CMD".into(), cmd.into_os_string()));
+        test
+    };
+    let mut relative = make();
+    relative.program = "cmd.exe".into();
+    assert!(start_served_test(relative, &link).is_err());
+    assert!(start_served_test(command("confined"), &link).is_err());
+    let mut spoof = make();
+    spoof.env.push(("LocalAppData".into(), dir.clone().into_os_string()));
+    assert!(start_served_test(spoof, &link).is_err());
+    let inherit = RunLink { own_group: true, streams: Streams::INHERIT, arg0: None, parent_death: ParentDeath::Kernel };
+    assert!(start_served_test(make(), &inherit).is_err());
+
+    let (started, mut pipe) = start_served_test(make(), &link).expect("confined child");
+    let mut inbox = blaze_own::Vec::new_in(Global);
+    let msg = pipe.recv_message(&mut inbox, LIMIT, deadline(&clock), &clock);
+    let end = started.child.wait_until_on(deadline(&clock), &clock);
+    std::fs::remove_file(private).expect("parent removes file");
+    std::fs::remove_dir(dir).expect("no guest files");
+    assert!(matches!(end, Ok(Waited::Ended(Exit::Exited(0)))));
+    assert_eq!(msg, Ok(Message::Whole { len: 5 }));
+    assert_eq!(inbox.as_slice(), &[0, 0, 0, 1, 42]);
 }
 
 fn command(which: &str) -> Command {

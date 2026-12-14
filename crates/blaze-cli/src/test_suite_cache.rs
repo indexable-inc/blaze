@@ -1474,7 +1474,7 @@ impl<'h> SuiteCache<'h> {
             out_inline.push((entry.record, entry.bytes.as_slice()));
         }
 
-        let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+        let descriptor = run_parent::run_tls_descriptor();
         let mut idx = 0usize;
         while let Some(&static_sym) = out_named.get(idx) {
             idx += 1;
@@ -1733,7 +1733,7 @@ impl<'h> SuiteCache<'h> {
         if warm.is_empty() {
             return Ok(0);
         }
-        let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol().0;
+        let tls_desc_sym = run_parent::run_tls_descriptor();
         let entry_sym = head.line.symbol.0;
 
         // Canonical deterministic ordering (Rule 25): entry symbol first (if warm), then every
@@ -2328,7 +2328,7 @@ fn preflight_entry_wire_bytes(
     let mut declares_count = 1usize.saturating_add(entry.declares.len());
     let mut data_count = 0usize;
     let mut touches_tls = false;
-    let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
+    let descriptor = run_parent::run_tls_descriptor();
     let mut idx = 0usize;
     while let Some(&static_sym) = work_named.get(idx) {
         idx += 1;

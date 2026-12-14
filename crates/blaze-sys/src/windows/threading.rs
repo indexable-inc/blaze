@@ -24,6 +24,9 @@ pub type STARTUPINFOW_FLAGS = u32;
 pub type WORKER_THREAD_FLAGS = u32;
 /// WinBase.h: ProcThreadAttributeValue(ProcThreadAttributeJobList, FALSE, TRUE, FALSE).
 pub const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000d;
+/// WinBase.h: opt out of resources granted to ALL APPLICATION PACKAGES (LPAC).
+const PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY: usize = 0x0002_000f;
+const PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT: u32 = 1;
 
 /// `LPPROC_THREAD_ATTRIBUTE_LIST`: an opaque attribute list the caller allocates (a pointer to
 /// memory, not a kernel handle).
@@ -909,6 +912,32 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
                 core::ptr::null(),
             )
         })?;
+        if let Some((capabilities, job)) = lpac {
+            // SAFETY: three slots remain. The caller keeps the capabilities, SID and job
+            // handle live until after the list is deleted. The opt-out DWORD also outlives
+            // the list guard. JOB_LIST accepts an array of handles, here exactly one.
+            unsafe {
+                super::confine::attach_security_capabilities(list_ptr, capabilities)?;
+                super::foundation::check_bool(UpdateProcThreadAttribute(
+                    list_ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                    core::ptr::from_ref(job).cast(),
+                    size_of::<Handle>(),
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                ))?;
+                super::foundation::check_bool(UpdateProcThreadAttribute(
+                    list_ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+                    core::ptr::from_ref(&opt_out).cast(),
+                    size_of::<u32>(),
+                    core::ptr::null_mut(),
+                    core::ptr::null(),
+                ))?;
+            }
+        }
         list_ptr
     } else {
         core::ptr::null_mut()

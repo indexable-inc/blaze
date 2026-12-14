@@ -485,13 +485,56 @@ fn validate_command(command: &Command) -> Result<(), LinkError> {
 /// Starts `command` as a linked Windows child bound to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 /// Job Object with explicit standard streams and zero leaked parent handles.
 pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkError> {
-    start_with(command, link, None)
+    start_with(command, link, None, Launch::Ordinary)
+}
+
+enum Launch {
+    Ordinary,
+    #[cfg(target_arch = "aarch64")]
+    ConfinedTest,
 }
 
 /// Start with a private duplex channel independent of the three standard streams.
 /// The caller cannot supply, override or duplicate our handle token.
 #[cfg(target_arch = "aarch64")]
-pub fn start_served(mut command: Command, link: &RunLink<'_>) -> Result<(Started, crate::win_channel::Channel), LinkError> {
+pub fn start_served(command: Command, link: &RunLink<'_>) -> Result<(Started, crate::win_channel::Channel), LinkError> {
+    served(command, link, Launch::Ordinary)
+}
+
+/// One self-contained test, with no inherited console, PATH search, filesystem grants or
+/// AppContainer capabilities. The caller supplies only the test's own environment and a fresh
+/// private working directory. Nothing grants the guest permission to write there.
+#[cfg(target_arch = "aarch64")]
+pub fn start_served_test(
+    mut command: Command,
+    link: &RunLink<'_>,
+) -> Result<(Started, crate::win_channel::Channel), LinkError> {
+    use std::path::{Component, Prefix};
+    let local = |path: &Path| {
+        path.is_absolute() && matches!(path.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    };
+    if !local(&command.program)
+        || !local(&command.dir)
+        || link.streams != Streams::PIPED
+        || command.env.iter().any(|(name, _)| {
+            name.to_str().is_none_or(|s| matches!(s.to_uppercase().as_str(), "LOCALAPPDATA" | "TEMP" | "TMP"))
+        })
+    {
+        return Err(refuse_command(&command, LinkOp::Spawn, ERROR_INVALID_PARAMETER.cast_signed()));
+    }
+    // CreateProcessW requires LOCALAPPDATA in the explicit environment to construct the
+    // package-local LOCALAPPDATA, TEMP and TMP. Never copy the parent's environment here.
+    command.env.push((OsString::from("LOCALAPPDATA"), OsString::from(command.dir.as_os_str())));
+    served(command, link, Launch::ConfinedTest)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn served(
+    mut command: Command,
+    link: &RunLink<'_>,
+    launch: Launch,
+) -> Result<(Started, crate::win_channel::Channel), LinkError> {
     use crate::win_channel::{WINDOWS_CHANNEL_VAR, pair};
     validate_command(&command)?;
     for (name, _) in &command.env {
@@ -502,14 +545,42 @@ pub fn start_served(mut command: Command, link: &RunLink<'_>) -> Result<(Started
     let (parent, ends, token) = pair(PIPE_BUF)
         .map_err(|why| refuse_command(&command, LinkOp::NoPipe, why.code().cast_signed()))?;
     command.env.push((OsString::from(WINDOWS_CHANNEL_VAR), token));
-    let started = start_with(&command, link, Some(ends))?;
+    let started = start_with(&command, link, Some(ends), launch)?;
     Ok((started, parent))
+}
+
+/// Windows requires a registered package SID even for a single LPAC launch. Use a fresh
+/// 128-bit random name, never join an existing profile, and delete it before guest code runs.
+#[cfg(target_arch = "aarch64")]
+fn spawn_test(
+    spec: SpawnStdio<'_>,
+    job: &JobObject,
+) -> Result<blaze_sys::windows::SpawnedProcess, WinError> {
+    use blaze_sys::windows::{confine::AppContainerSid, security::process_prng, threading::spawn_with_lpac};
+    let mut random = [0u8; 32];
+    process_prng(&mut random)?;
+    let mut units = [0u16; 39];
+    for (unit, &byte) in units.iter_mut().zip(b"blaze.") {
+        *unit = u16::from(byte);
+    }
+    for (unit, &byte) in units.iter_mut().skip(6).zip(&random) {
+        *unit = u16::from(b'a' + (byte & 15));
+    }
+    let name = WideCStr::new(&units).ok_or(WinError(ERROR_INVALID_PARAMETER))?;
+    let sid = AppContainerSid::create_profile(name, name, name, &[])?;
+    let spawned = spawn_with_lpac(spec, &sid, job);
+    // Delete even on creation failure. userenv specifies repeating a failed deletion to
+    // finish partial cleanup. If that fails, return without resuming: closing our sole job
+    // handle kills the suspended process already assigned by JOB_LIST.
+    AppContainerSid::delete_profile(name).or_else(|_| AppContainerSid::delete_profile(name))?;
+    spawned
 }
 
 fn start_with(
     command: &Command,
     link: &RunLink<'_>,
     channel: Option<[OwnedHandle; 2]>,
+    launch: Launch,
 ) -> Result<Started, LinkError> {
     validate_command(command)?;
     // On Windows the Job Object with `KILL_ON_JOB_CLOSE` enforces kernel-level parent-death
@@ -547,16 +618,20 @@ fn start_with(
 
     let streams = prepare_streams(command, link.streams)?;
 
-    let job = JobObject::create_with_limits(JobLimits {
-        kill_on_close: true,
-        die_on_unhandled_exception: true,
-        active_process_limit: None,
-        job_memory_limit: None,
-        process_memory_limit: None,
-        job_time_limit_100ns: None,
-        restrict_ui: false,
-    })
-    .map_err(map_win)?;
+    let limits = match launch {
+        Launch::Ordinary => JobLimits {
+            kill_on_close: true,
+            die_on_unhandled_exception: true,
+            active_process_limit: None,
+            job_memory_limit: None,
+            process_memory_limit: None,
+            job_time_limit_100ns: None,
+            restrict_ui: false,
+        },
+        #[cfg(target_arch = "aarch64")]
+        Launch::ConfinedTest => JobLimits::confined(1, 1 << 30),
+    };
+    let job = JobObject::create_with_limits(limits).map_err(map_win)?;
 
     let mut flags = CREATE_SUSPENDED;
     if link.own_group {
@@ -595,7 +670,7 @@ fn start_with(
     } else {
         std_handles.as_slice()
     };
-    let spawned = spawn_with_stdio(SpawnStdio {
+    let spec = SpawnStdio {
         application,
         command_line: cmd_line.as_mut_slice(),
         environment: Some(env_block.as_slice()),
@@ -603,8 +678,12 @@ fn start_with(
         flags,
         std_handles: Some(std_handles),
         inherit_handles,
-    })
-    .map_err(map_win)?;
+    };
+    let spawned = match launch {
+        Launch::Ordinary => spawn_with_stdio(spec),
+        #[cfg(target_arch = "aarch64")]
+        Launch::ConfinedTest => spawn_test(spec, &job),
+    }.map_err(map_win)?;
 
     // Close our child-end copies before resuming the process, including
     // on all the job assignment and thread resumption failure paths.
@@ -615,7 +694,9 @@ fn start_with(
     drop(streams.child_out);
     drop(streams.child_err);
 
-    if let Err(err) = job.assign_process(spawned.process.handle()) {
+    if matches!(launch, Launch::Ordinary)
+        && let Err(err) = job.assign_process(spawned.process.handle())
+    {
         if let Err(term_err) = terminate_process(spawned.process.handle(), KILL_EXIT_CODE) {
             let _ = term_err;
         }

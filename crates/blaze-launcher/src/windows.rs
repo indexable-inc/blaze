@@ -9,7 +9,8 @@ use std::time::Duration;
 use blaze_code::record::Symbol;
 use blaze_core::linked::channel::{Channel, Message, WINDOWS_CHANNEL_VAR, Write};
 use blaze_core::wait::{Clock, Deadline, Monotonic};
-use blaze_launch::wire::{LONGEST_FRAME, RecordId, run::Down, split};
+use blaze_launch::wire::run::{Down, WindowsTestOutcome};
+use blaze_launch::wire::{LONGEST_FRAME, RecordId, split};
 use blaze_launch::{Tier, WINDOWS_ENTRY_VAR};
 use blaze_launch_rt::run_mode::{
     Dlsym, InProcessBridge, InProcessHanded, InProcessRecv, LauncherOwn, RecordSource, RunModeError,
@@ -28,6 +29,11 @@ fn entry(token: &str) -> Result<(Symbol, InProcessHanded<NoHost>), &'static str>
         (hex, InProcessHanded::CMain)
     } else if let Some(hex) = token.strip_prefix("v1:u:") {
         (hex, InProcessHanded::Unit)
+    } else if let Some(fields) = token.strip_prefix("v1:tu:").or_else(|| token.strip_prefix("v1:tc:")) {
+        let (hex, personality) = fields.split_once(':').ok_or("missing Windows test personality")?;
+        let key = blaze_hex::decode_lower_array::<32>(personality.as_bytes())
+            .map_err(|_| "invalid Windows test personality")?;
+        (hex, InProcessHanded::WindowsTest { personality: Symbol(key), unit: token.starts_with("v1:tu:") })
     } else {
         return Err("unsupported Windows guest version or entry form");
     };
@@ -67,7 +73,7 @@ fn check(frame: &[u8]) -> Result<(), String> {
 fn relay(
     channel: &mut Channel,
     bridge: &InProcessBridge,
-    guest: &JoinHandle<Result<i32, String>>,
+    guest: &JoinHandle<Result<WindowsTestOutcome, String>>,
 ) -> Result<(), String> {
     let clock = Monotonic::new();
     let alloc = SharedAlloc::global().local();
@@ -127,6 +133,7 @@ fn execute() -> Result<i32, String> {
         std::env::remove_var(WINDOWS_CHANNEL_VAR);
     }
     let (symbol, handed) = entry(&token)?;
+    let test = matches!(&handed, InProcessHanded::WindowsTest { .. });
     let mut channel = Channel::from_inherited(&channel).map_err(|why| why.to_string())?;
     // No launcher switches on the command line. Windows std reads it directly,
     // while a C main gets the same argument vector from run_in_process.
@@ -139,8 +146,8 @@ fn execute() -> Result<i32, String> {
         match run_in_process::<_, _, NoHost, (), ()>(
             &link, &InlineOnly, symbol, None, None, &args, handed, LauncherOwn::new(Dlsym), SharedAlloc::global(),
         ) {
-            Ok(status) => Ok(status),
-            Err(RunModeError::Unwound) => Ok(101),
+            Ok(status) => Ok(WindowsTestOutcome::Returned(status)),
+            Err(RunModeError::Unwound) => Ok(WindowsTestOutcome::Panicked),
             Err(why) => Err(why.to_string()),
         }
     }).map_err(|why| why.to_string())?;
@@ -154,10 +161,16 @@ fn execute() -> Result<i32, String> {
         std::process::abort();
     }
     let result = guest.join().map_err(|_| "Windows guest runner panicked")?;
-    match bridge.take_runtime_error() {
-        Some(why) => Err(why),
-        None => result,
+    if let Some(why) = bridge.take_runtime_error() {
+        return Err(why);
     }
+    let outcome = result?;
+    // The parent owns the test deadline. The relay has already drained every
+    // guest message and no thread can append a Need after this final frame.
+    if test {
+        channel.send(&outcome.frame(), Deadline::NEVER, &Monotonic::new()).map_err(|why| why.to_string())?;
+    }
+    Ok(outcome.status())
 }
 
 pub(super) fn run() -> ! {
@@ -169,4 +182,21 @@ pub(super) fn run() -> ! {
             std::process::exit(127);
         }
     }
+}
+
+#[test]
+fn windows_test_entry_requires_both_symbols() {
+    let symbol = "01".repeat(32);
+    let cookie = "ab".repeat(32);
+    for (form, want_unit) in [("tu", true), ("tc", false)] {
+        let token = format!("v1:{form}:{symbol}:{cookie}");
+        let (entry_symbol, handed) = entry(&token).expect("complete test token");
+        assert_eq!(entry_symbol, Symbol([1; 32]));
+        assert!(matches!(handed, InProcessHanded::WindowsTest { personality, unit }
+            if personality == Symbol([0xab; 32]) && unit == want_unit));
+        assert!(entry(&format!("v1:{form}:{symbol}")).is_err());
+        assert!(entry(&format!("{token}:more")).is_err());
+    }
+    assert!(entry(&format!("v1:c:{symbol}:{cookie}")).is_err());
+    assert!(matches!(entry(&format!("v1:u:{symbol}")), Ok((_, InProcessHanded::Unit))));
 }
