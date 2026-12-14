@@ -78,3 +78,21 @@ if [[ "$status" != 42 || "${output//$'\r'/}" != $'windows jit cleanup 1\nwindows
   echo "::error::unexpected Windows JIT result ($status) '$output'" >&2
   exit 1
 fi
+
+# Test functions have no Rust main wrapper. Check confinement, both entry
+# ABIs and a real unwind. An explicit exit(101) must not pass should_panic.
+suite=("$cli" test --offline --workers 1 --bin windows-jit)
+status=0
+output=$(BLAZE_TEST_PARENT_ONLY=private "${suite[@]}" 2>&1) || status=$?
+printf '%s\n' "$output"
+if [[ "$status" != 0 || "$output" != *"ran 3: 3 passed, 0 failed"* ]]; then
+  echo "::error::unexpected Windows test result ($status)" >&2
+  exit 1
+fi
+status=0
+output=$("${suite[@]}" -- --ignored exits_without_panicking 2>&1) || status=$?
+printf '%s\n' "$output"
+if [[ "$status" == 0 || "$output" != *"exited with code 101 and wrote no report"* || "$output" != *"ran 1: 0 passed, 1 failed"* ]]; then
+  echo "::error::Windows test runner did not distinguish exit(101) from panic ($status)" >&2
+  exit 1
+fi

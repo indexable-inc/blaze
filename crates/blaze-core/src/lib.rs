@@ -149,7 +149,7 @@ pub mod linked {
         pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
         pub use crate::win_linked::{RunLink, start_detached, start_run};
         #[cfg(target_arch = "aarch64")]
-        pub use crate::win_linked::start_served;
+        pub use crate::win_linked::{start_served, start_served_test};
     }
 }
 /// Platform-independent linked-child and channel types on non-Unix, non-Windows targets (one home:

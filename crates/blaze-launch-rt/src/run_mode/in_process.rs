@@ -501,8 +501,20 @@ where
     }
     let _close_guard = GuestCloseGuard { bridge };
 
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let test = match &handed {
+        InProcessHanded::WindowsTest { personality, unit } => {
+            if native.is_some() || boot_image.is_some() || *personality == entry {
+                return Err(RunModeError::NotBuilt { what: "Windows tests need distinct entry and personality slots and no native or boot image" });
+            }
+            Some((*personality, *unit))
+        }
+        _ => None,
+    };
     let (argc, argv) = match &handed {
         InProcessHanded::CMain => build_guest_args(guest_args)?,
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        InProcessHanded::WindowsTest { .. } => build_guest_args(guest_args)?,
         InProcessHanded::Unit | InProcessHanded::Hosted(_) => {
             if cfg!(any(target_os = "linux", target_os = "macos")) {
                 build_guest_args(guest_args)?
@@ -542,6 +554,8 @@ where
                     bind,
                     #[cfg(target_os = "macos")]
                     darwin_args,
+                    #[cfg(all(windows, target_arch = "aarch64"))]
+                    test,
                     alloc,
                     open_bridge,
                     &ready,
@@ -596,6 +610,8 @@ where
             let resolved_handed = match entry_args.handed {
                 InProcessHanded::Unit => Handed::Unit,
                 InProcessHanded::CMain => Handed::CMain,
+                #[cfg(all(windows, target_arch = "aarch64"))]
+                InProcessHanded::WindowsTest { .. } => Handed::CMain,
                 InProcessHanded::Hosted(make) => {
                     let (owner, table) = make().map_err(|what| RunModeError::Thread { what })?;
                     host_owner = Some(owner);
@@ -614,6 +630,11 @@ where
             // the last thread destructor and synchronous exit callback.
             #[cfg(all(windows, target_arch = "aarch64"))]
             let exit = super::thread_locals::windows::with_exit_callbacks(shared_ref, || {
+                if test.is_some() {
+                    // SAFETY: for tests control sends Ready only after the SEH
+                    // wrapper has been registered. The guest argv remains live.
+                    return unsafe { super::arm64_seh::call_test(thunk, argc, entry_args.argv) };
+                }
                 call_entry_with(thunk, resolved_handed, argc, entry_args.argv)
             });
             #[cfg(not(all(windows, target_arch = "aarch64")))]
@@ -692,6 +713,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     boot_image: Option<(&[u8], Option<&[u8]>)>,
     bind: B,
     #[cfg(target_os = "macos")] darwin_args: (c_int, usize),
+    #[cfg(all(windows, target_arch = "aarch64"))] test: Option<(CodeSymbol, bool)>,
     alloc: blaze_own::SharedAlloc<'static>,
     open_bridge: Option<(
         &crate::sys::Handoff<Option<RecordId>>,
@@ -772,7 +794,11 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             NativeExpect::Lazy { record }
         }
     };
-    if !matches!(expect, NativeExpect::Eager { .. }) {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let wait_for_test_personality = test.is_some();
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    let wait_for_test_personality = false;
+    if !wait_for_test_personality && !matches!(expect, NativeExpect::Eager { .. }) {
         ready.send(Ok((memory.thunk(entry), Arc::clone(&shared), None)));
     }
 

@@ -6,7 +6,7 @@ use core::ffi::CStr;
 
 use blaze_code::a64::RET;
 use blaze_code::record::Symbol;
-use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
+use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol, WindowsTestOutcome};
 use blaze_launch::wire::{List, RecordId};
 use blaze_launch::{Slot, Tier};
 use blaze_launch_rt::run_mode::{
@@ -357,20 +357,18 @@ fn windows_arm64_lazy_child_destructor() {
     assert_eq!(RESULT.load(Ordering::Acquire), 42);
 }
 
-#[test]
-fn windows_arm64_lazy_seh_catch() {
+fn raising_test(guest: Symbol, catches: bool) -> Emitted<'static> {
     use blaze_code::a64::{self, Reg};
     use blaze_code::record::{Space, Target};
     use blaze_code::unwind::{Action, Frame, Row};
     use blaze_tier::record::{BasicDeclares, Reloc, RelocKind, declare};
 
     let mut body = Emitted::new_in(blaze_own::testing::heap().alloc());
-    let guest = Symbol::of_name("guest_rust_eh_personality");
     let cookie = body.target(Target { space: Space::Func, symbol: guest });
     let raise = body.outside("kernel32.dll!RaiseException");
     body.unwind_frame = Some(Frame::PLAIN);
-    // Raise with [guest personality address, &value]. The landing is in
-    // this same frame so the live stack slot holding 42 survives the unwind.
+    // The local catch may read the live stack value. The outer test wrapper
+    // must discard the opaque payload without touching the unwound stack.
     for instruction in [
         a64::STP_FP_LR,
         a64::MOV_FP_SP,
@@ -401,14 +399,42 @@ fn windows_arm64_lazy_seh_catch() {
         body.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
         body.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
     }
-    let row = Row { start: 64, len: 4, landing: 72, action: Action::Catch };
-    body.unwind.push(row);
-    body.pads.push(row.pad());
+    if catches {
+        let row = Row { start: 64, len: 4, landing: 72, action: Action::Catch };
+        body.unwind.push(row);
+        body.pads.push(row.pad());
+    }
     declare(&mut body, &BasicDeclares).expect("declare guest personality");
+    body
+}
+
+#[test]
+fn windows_arm64_lazy_seh_catch() {
+    let guest = Symbol::of_name("guest_rust_eh_personality");
+    let body = raising_test(guest, true);
     // Its thunk is a cookie only. A call to it would cause a second Need
     // and fail the lazy entry protocol assertion below.
     let status = run_lazy_c_main("windows_arm64_lazy_seh_catch", body, &[], Some(Extra::Personality(guest)));
     assert_eq!(status, 42, "SEH catch must receive its guest payload in x0");
+}
+
+#[test]
+fn windows_arm64_test_entry_distinguishes_return_from_uncaught_panic() {
+    use blaze_code::a64::{self, Reg};
+    use WindowsTestOutcome::{Panicked, Returned};
+
+    let guest = Symbol::of_name("guest_rust_eh_personality");
+    let run = |body, unit| run_lazy("hosted_test", body, &[], Some(Extra::Personality(guest)), Some(unit));
+    assert_eq!(run(raising_test(guest, false), true), Panicked);
+    assert_eq!(run(raising_test(guest, true), false), Returned(42));
+    for (unit, status) in [(true, 0), (false, 101)] {
+        let mut body = Emitted::new_in(blaze_own::testing::heap().alloc());
+        // Even a high word left over by the guest cannot set the wrapper tag.
+        for word in [a64::movz(Reg::new(0), 101, 0), a64::movk(Reg::new(0), 1, 2), RET] {
+            body.code.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(run(body, unit), Returned(status));
+    }
 }
 
 #[test]
@@ -503,6 +529,15 @@ enum Extra {
 // Delay publication until the first call reaches the resolver. A prepublished
 // body could satisfy the entry thunk without exercising the lazy stub at all.
 fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], extra: Option<Extra>) -> i32 {
+    let WindowsTestOutcome::Returned(status) = run_lazy(name, body, templates, extra, None) else {
+        panic!("ordinary guest unwound");
+    };
+    status
+}
+
+fn run_lazy(
+    name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], extra: Option<Extra>, test_unit: Option<bool>,
+) -> WindowsTestOutcome {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -531,11 +566,19 @@ fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], e
     Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut reply).expect("declare entry");
     let mut id = 3;
     let mut child_reply = Vec::new_in(alloc);
+    let mut ahead = Vec::new_in(alloc);
+    let mut handed = InProcessHanded::CMain;
     if let Some(Extra::Personality(personality)) = extra {
         let slot = Slot(11);
         let routine = [Declared { symbol: WireSymbol(personality.0), slot }];
-        Down::Declare { pairs: List::of(&routine) }.encode(id, &mut reply).expect("declare personality");
-        Down::RustArm64SehV1 { slot }.encode(id + 1, &mut reply).expect("pin Rust SEH ABI");
+        let out = if let Some(unit) = test_unit {
+            handed = InProcessHanded::WindowsTest { personality, unit };
+            &mut ahead
+        } else {
+            &mut reply
+        };
+        Down::Declare { pairs: List::of(&routine) }.encode(id, out).expect("declare personality");
+        Down::RustArm64SehV1 { slot }.encode(id + 1, out).expect("pin Rust SEH ABI");
         id += 2;
     } else if let Some(Extra::Child(symbol)) = extra {
         let slot = Slot(12);
@@ -574,15 +617,20 @@ fn run_lazy_c_main(name: &str, body: Emitted<'_>, templates: &[(Symbol, u32)], e
     Down::Publish { slot, tier: Tier::Zero, record }.encode(id, &mut reply).expect("publish entry");
 
     let bridge = InProcessBridge::new().expect("create in-process bridge");
+    assert!(bridge.send_to_guest(&ahead));
     let guest = Arc::clone(&bridge);
     // Keep ownership of the join handle outside a thread scope. On a broken
     // startup the parent can report the failure without waiting in scope teardown.
     let runner = std::thread::spawn(move || {
         type NoHost = fn() -> Result<((), ()), &'static str>;
-        run_in_process::<_, _, NoHost, (), ()>(
+        match run_in_process::<_, _, NoHost, (), ()>(
             &guest, &Folder::new(b"."), entry, None, None, &["jit-smoke", "arg"],
-            InProcessHanded::CMain, LauncherOwn::new(Dlsym), heap.shared(),
-        ).map_err(|why| why.to_string())
+            handed, LauncherOwn::new(Dlsym), heap.shared(),
+        ) {
+            Ok(code) => Ok(WindowsTestOutcome::Returned(code)),
+            Err(RunModeError::Unwound) => Ok(WindowsTestOutcome::Panicked),
+            Err(why) => Err(why.to_string()),
+        }
     });
 
     let mut inbox = Vec::new_in(alloc);

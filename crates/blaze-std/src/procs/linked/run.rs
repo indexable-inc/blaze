@@ -393,6 +393,17 @@ impl Spawner {
         Ok(Started { child: Served { run, channel }, pipes })
     }
 
+    /// Run one self-contained test in a fresh less privileged AppContainer without capabilities.
+    /// The caller provides a drive-absolute launcher and private working directory, a minimal
+    /// explicit environment and [`Streams::PIPED`]. No filesystem grants are added. A one-process
+    /// job bounds commit to 1 GiB and restricts UI. Failure to confine is a start error.
+    #[cfg(target_arch = "aarch64")]
+    pub fn start_served_test(&self, cx: &Cx, spec: &RunSpec<'_>) -> Result<Started<Served>, RunError> {
+        let (Started { child: run, pipes }, channel) =
+            self.start_windows(cx, spec, blaze_core::linked::run::start_served_test)?;
+        Ok(Started { child: Served { run, channel }, pipes })
+    }
+
     /// Refuse where the native served channel is unavailable.
     #[cfg(not(target_arch = "aarch64"))]
     pub fn start_served(&self, _cx: &Cx, _spec: &RunSpec<'_>) -> Result<Started<Served>, RunError> {

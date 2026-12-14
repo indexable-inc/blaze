@@ -95,6 +95,7 @@ pub(crate) const END_DEADLINE: Nanos = Nanos(5_000_000_000);
 pub(crate) enum Host {
     Macos,
     Linux,
+    WindowsArm64,
     Other,
 }
 
@@ -104,17 +105,20 @@ impl Host {
         Host::Linux
     } else if cfg!(target_os = "macos") {
         Host::Macos
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        Host::WindowsArm64
     } else {
         Host::Other
     };
 
-    /// A test sandbox exists here (macOS `sandbox_init` / Seatbelt; Linux Landlock + seccomp:
-    /// test.md piece 9).
+    /// Only these hosts support the Unix test helpers and binary stub server.
+    pub(crate) const fn unix_sandbox(self) -> bool {
+        matches!(self, Host::Macos | Host::Linux)
+    }
+
+    /// A confined test can be requested. The OS must still accept the sandbox at spawn.
     pub(crate) const fn has_sandbox(self) -> bool {
-        match self {
-            Host::Macos | Host::Linux => true,
-            Host::Other => false,
-        }
+        self.unix_sandbox() || matches!(self, Host::WindowsArm64)
     }
 }
 
@@ -1108,13 +1112,13 @@ mod host_sandbox_tests {
         }
     }
 
-    /// Both macOS (Seatbelt) and Linux (`enter_test_sandbox` via `test_sandbox.rs`) have a test
-    /// sandbox and proceed to `Zygotes::start`; unsupported hosts (`Host::Other`) refuse every
-    /// run with `CannotRun::NoSandbox` without starting anything.
+    /// Only hosts with a sandbox proceed to `Zygotes::start`.
     #[test]
-    fn linux_and_macos_start_behind_test_sandbox_while_other_hosts_refuse() {
+    fn supported_hosts_start_behind_test_sandbox_while_other_hosts_refuse() {
         assert!(Host::Macos.has_sandbox());
         assert!(Host::Linux.has_sandbox());
+        assert!(Host::WindowsArm64.has_sandbox());
+        assert!(!Host::WindowsArm64.unix_sandbox());
         assert!(!Host::Other.has_sandbox());
 
         let plan = Config {
@@ -1135,11 +1139,13 @@ mod host_sandbox_tests {
             deadline: Nanos(5_000_000_000),
         };
 
-        let mut linux_runner = Runner::new(CountingZygotes { starts: 0 }, &plan, Host::Linux, alloc);
-        if let Err(err) = linux_runner.effect(&effect) {
-            panic!("Linux runner starts suite: {err}");
+        for host in [Host::Macos, Host::Linux, Host::WindowsArm64] {
+            let mut runner = Runner::new(CountingZygotes { starts: 0 }, &plan, host, alloc);
+            if let Err(err) = runner.effect(&effect) {
+                panic!("{host:?} runner starts suite: {err}");
+            }
+            assert_eq!(runner.zygotes().starts, 1, "{host:?} must start behind the test sandbox");
         }
-        assert_eq!(linux_runner.zygotes().starts, 1, "Linux must start behind the test sandbox");
 
         let mut other_runner = Runner::new(CountingZygotes { starts: 0 }, &plan, Host::Other, alloc);
         if let Err(err) = other_runner.effect(&effect) {

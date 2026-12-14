@@ -31,8 +31,11 @@
 //! and `Spawner::start_served_test`, with `blaze-launcher` entering
 //! `blaze_sys::linux::confine::enter_test_sandbox` (user/net/ipc/mount namespaces, read-only `/`,
 //! Landlock ABI >= 6, seccomp, capability drop, `RLIMIT_CORE = 0`) while keeping fd-3 code
-//! serving, checked read tracking, and the launcher-owned fd-4 unwind channel intact. On
-//! unsupported hosts (`Host::Other`) the runner answers every run `CannotRun::NoSandbox`
+//! serving, checked read tracking, and the launcher-owned fd-4 unwind channel intact.
+//! Windows ARM64 uses the restricted test spawner with a fresh working directory and only an
+//! entry token. All code arrives over the private channel. Without read tracing its test
+//! results are never cached.
+//! On unsupported hosts (`Host::Other`) the runner answers every run `CannotRun::NoSandbox`
 //! (test_run.rs `Host::has_sandbox`) before this file starts anything.
 //!
 //! Up to the plan's width of children run at once. Their parents take turns serving first
@@ -243,9 +246,8 @@ pub(crate) enum OneError {
     Temp(FsError),
     Home(bstd::fs::HomeError),
     NoHome,
-    /// The command's environment may not read `HOME` (its capability was narrowed): never
-    /// taken for `HOME` unset ([`OneError::NoHome`]).
-    HomeNotAllowed(bstd::env::NotAllowed),
+    /// Home resolution failed, e.g. because the environment capability was narrowed.
+    HomeEnvironment(Box<str>),
     Parent(ParentError),
     CodeKeys(core::cell::BorrowMutError),
     PrefetchState { suite: SuiteId, missing: &'static str },
@@ -257,8 +259,10 @@ pub(crate) enum OneError {
     NoLauncher { launcher: Box<str>, exe: Box<str> },
     /// Whether the launcher is at `launcher` could not be looked at: the refusal's words.
     LauncherNotLooked { launcher: Box<str>, why: Box<str> },
-    /// The Seatbelt profile could not say a path, or words did not fit: in words.
+    /// The sandbox cannot represent the requested test or one of its paths.
     Profile { why: Box<str> },
+    #[cfg(any(test, all(windows, target_arch = "aarch64")))]
+    WindowsReport,
     Start(ProcError),
     Pipe(ProcError),
     MissingPipe { stream: &'static str },
@@ -291,8 +295,8 @@ impl fmt::Display for OneError {
             OneError::Path(error) => write!(f, "a test's folder name: {error:?}"),
             OneError::Temp(error) => write!(f, "a test's temporary folder: {error}"),
             OneError::Home(error) => write!(f, "the home's folders: {error}"),
-            OneError::NoHome => f.write_str("the command's environment names no `HOME`"),
-            OneError::HomeNotAllowed(why) => write!(f, "the command's environment: {why}"),
+            OneError::NoHome => f.write_str("the command's environment names no Blaze or user home"),
+            OneError::HomeEnvironment(why) => write!(f, "the command's environment: {why}"),
             OneError::Parent(error) => write!(f, "a test's run parent: {error}"),
             OneError::CodeKeys(error) => write!(f, "recording persisted code keys in the test suite: {error}"),
             OneError::PrefetchState { suite, missing } => write!(f, "prefetching test suite {}: missing {missing}", suite.0),
@@ -306,6 +310,8 @@ impl fmt::Display for OneError {
             ),
             OneError::LauncherNotLooked { launcher, why } => write!(f, "whether the launcher is at `{launcher}` could not be looked at: {why}"),
             OneError::Profile { why } => write!(f, "a test's sandbox profile: {why}"),
+            #[cfg(any(test, all(windows, target_arch = "aarch64")))]
+            OneError::WindowsReport => f.write_str("unexpected data after the Windows test launcher finished"),
             #[cfg(target_os = "macos")]
             OneError::Start(error) => write!(f, "a test's launcher did not start under {SANDBOX_EXEC}: {error}"),
             #[cfg(target_os = "linux")]
@@ -3773,7 +3779,20 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             signals.begin(Doing::Starting);
             self.spawner.start_served_test(cx, &spec, &sandbox).map_err(OneError::Start)?
         };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let Started { child: mut run, pipes: given } = {
+            // Build from the two validated inputs alone. Never forward the Unix launcher
+            // environment, command arguments, workspace, store or grant variables.
+            let test = WindowsTest::new(temp.as_str(), head, frame)?;
+            let env = test.env();
+            let spec = RunSpec {
+                program: self.launcher, arg0: None, args: &[], env: &env, dir: test.dir.as_str(),
+                streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST,
+            };
+            signals.begin(Doing::Starting);
+            self.spawner.start_served_test(cx, &spec).map_err(OneError::Start)?
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux", all(windows, target_arch = "aarch64"))))]
         let Started { child: mut run, pipes: given }: Started<bstd::procs::Served> = {
             let _ = (vars, signals);
             return Err(OneError::Profile { why: Box::from("no test sandbox is built for this host") });
@@ -3800,6 +3819,8 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         let mut published = 0;
         let mut service_time = Duration::ZERO;
         let mut torn = None;
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let mut report = WindowsReport::default();
         let child_error = |error| OneError::Loop(RunLoopError::Child(error));
         let (mut ended, mut over) = loop {
             next_turn().await;
@@ -4081,6 +4102,16 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                     }
                 };
                 if let Some(len) = got {
+                    #[cfg(all(windows, target_arch = "aarch64"))]
+                    match report.receive(inbox.get(..len).unwrap_or(&[])) {
+                        Ok(true) => {
+                            inbox.copy_within(len.., 0);
+                            inbox.truncate(inbox.len() - len);
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => return Err(stop_after(run, error)),
+                    }
                     compact_reply(&mut reply, &mut reply_at);
                     self.watch.see(blaze_screen::Step::Waits);
                     signals.begin(Doing::Serving);
@@ -4132,7 +4163,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                             // suite functions in one batch. Pure tests never receive pre-published
                             // functions so their `entered_fns` and `BZTR` addresses stay exact.
                             let warm_len = self.suite_cache.borrow().warm_len();
-                            if keep.is_err()
+                            if warm && keep.is_err()
                                 && child_sent.warm_cursor < warm_len
                                 && (was_keep_ok || warm_len.saturating_sub(child_sent.warm_cursor) >= 256)
                             {
@@ -5762,7 +5793,7 @@ fn load_suite_verified_once<D: blaze_core::Driver>(
     loaded: &mut [bool],
     suite_caches: &[Option<RefCell<suite_cache::SuiteCache<'_>>>],
 ) -> Result<(), DriveError> {
-    if !TestHost::THIS.has_sandbox() {
+    if !TestHost::THIS.unix_sandbox() {
         return Ok(());
     }
     let loc = usize::try_from(flat).ok().and_then(|i| locations.get(i)).ok_or_else(|| DriveError::One(OneError::NoRow { row: flat }))?;
@@ -6005,16 +6036,21 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
 ) -> Result<Status, DriveError> {
     let env = env.ok_or_else(|| DriveError::Missing(bstd::io::Missing { capability: "env" }))?;
     let one = DriveError::One;
+    if TestHost::THIS == TestHost::WindowsArm64
+        && (grants_wire.is_some() || !bins.is_empty()
+            || suites.iter().flatten().any(|s| !s.unit.tests.harnessed() || matches!(s.native, Ok(Some(_)))))
+    {
+        return Err(one(OneError::Profile { why: Box::from("Windows ARM64 requires harnessed tests without grants, native libraries or binary helpers") }));
+    }
     // 1. The records folder and this command's test folder, under the canonical home root
     // (`$BLAZE_HOME` overriding `$HOME/.blaze`, rule 75: read here, at the edge). Per-suite
     // subfolders are created lazily on first run.
-    let bh_name = bstd::env::VarName::new(blaze_paths::env_vars::BLAZE_HOME).map_err(|_| one(OneError::NoHome))?;
-    let home_name = bstd::env::VarName::new(blaze_paths::env_vars::HOME).map_err(|_| one(OneError::NoHome))?;
-    let home_root = crate::store::HomeRoot::resolve(
-        env.get(&bh_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?,
-        env.get(&home_name).map_err(|why| one(OneError::HomeNotAllowed(why)))?,
-    )
-    .ok_or_else(|| one(OneError::NoHome))?;
+    // Match the store's precedence, including USERPROFILE and LOCALAPPDATA on Windows.
+    let home_root = crate::store::HomeRoot::from_env(Some(env)).map_err(|why| {
+        let text = bstd::mem::format_in!(frame, "{why}");
+        bstd::error::ignored(why, Ignore::HomeEnvironment);
+        one(OneError::HomeEnvironment(Box::from(text.as_str())))
+    })?.ok_or_else(|| one(OneError::NoHome))?;
     let home_blaze = home_root.open_dir(cx, fs).map_err(|why| one(OneError::Home(why)))?;
     let test = made_or_there(cx, &home_blaze, "test").map_err(one)?;
     let temps = made_or_there(cx, &test, "tmp").map_err(one)?;
@@ -6039,8 +6075,11 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     };
     // 2. The launcher beside this binary, the spawner, the command's environment.
     let exe = host.exe().map_err(DriveError::Missing)?;
+    if TestHost::THIS == TestHost::WindowsArm64 && !crate::engine_start::windows_run::compiler_drive_path(&exe) {
+        return Err(one(OneError::Profile { why: Box::from("the Windows ARM64 test launcher requires a local absolute compiler path") }));
+    }
     let launcher = crate::own_process::launcher_beside(&exe, frame).map_err(|why| one(OneError::Launcher(why)))?;
-    if crate::test_run::Host::THIS.has_sandbox() && !launcher_there(cx, fs, launcher.as_str(), frame).map_err(one)? {
+    if TestHost::THIS.unix_sandbox() && !launcher_there(cx, fs, launcher.as_str(), frame).map_err(one)? {
         return Err(one(OneError::NoLauncher { launcher: Box::from(launcher.as_str()), exe: Box::from(&*exe) }));
     }
     let spawner = host.spawner().map_err(DriveError::Missing)?;
@@ -6055,7 +6094,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
         child_base,
         shared_alloc,
     });
-    let bin_server = if !bins.is_empty() && TestHost::THIS.has_sandbox() {
+    let bin_server = if !bins.is_empty() && TestHost::THIS.unix_sandbox() {
         Some(RefCell::new(
             crate::test_bins::BinServer::start(
                 cx,
@@ -6195,7 +6234,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
         locations,
         prior_not_kept,
         nocapture,
-        explicit_process_mode,
+        explicit_process_mode: explicit_process_mode || TestHost::THIS == TestHost::WindowsArm64,
         alloc,
     };
     let pool_width = usize::try_from(config.plan.width).unwrap_or(1).max(1);

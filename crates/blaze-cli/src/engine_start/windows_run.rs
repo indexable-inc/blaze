@@ -23,6 +23,11 @@ pub(super) const fn on_host() -> bool {
 pub(super) const REQUIRES_NATIVE: &str =
     "Windows ARM64 can interpret only small, pure programs without host I/O. A trusted local program can run as an unrestricted standalone executable with --allow-all.";
 
+fn scoped_caps(caps: CapCliFlags<'_>) -> bool {
+    !caps.allow_read.is_empty() || !caps.allow_write.is_empty() || !caps.allow_env.is_empty()
+        || !caps.allow_net.is_empty() || !caps.allow_run.is_empty()
+}
+
 fn check_options(
     caps: CapCliFlags<'_>,
     remote: bool,
@@ -33,9 +38,7 @@ fn check_options(
     if remote {
         return Err(CliError::Usage("Windows ARM64 cannot confine a remote run"));
     }
-    if grants || !caps.allow_read.is_empty() || !caps.allow_write.is_empty()
-        || !caps.allow_env.is_empty() || !caps.allow_net.is_empty() || !caps.allow_run.is_empty()
-    {
+    if grants || scoped_caps(caps) {
         return Err(CliError::Usage("Windows ARM64 cannot enforce per-capability or hosted grants"));
     }
     if telemetry {
@@ -81,17 +84,14 @@ fn check_environment(env: &bstd::env::Env) -> Result<(), CliError> {
             let raw = value.to_str().map_err(|_| CliError::Usage("BLAZE_INPROC must be UTF-8"))?;
             let mode = FastRunMode::from_env_and_flag(Some(raw), false).map_err(|err| CliError::Usage(err.summary()))?;
             if mode == FastRunMode::ForceInproc {
-                return Err(CliError::Usage("Windows ARM64 --allow-all conflicts with BLAZE_INPROC=1"));
+                return Err(CliError::Usage("Windows ARM64 native execution conflicts with BLAZE_INPROC=1"));
             }
         }
     }
     Ok(())
 }
 
-/// Proof that the local command explicitly selected an unrestricted native run.
-pub(super) struct Local<'e>(&'e bstd::env::Env);
-
-fn check_local<'e>(cx: &Cx, env: Option<&'e bstd::env::Env>) -> Result<Local<'e>, CliError> {
+fn checked_environment<'e>(cx: &Cx, env: Option<&'e bstd::env::Env>) -> Result<&'e bstd::env::Env, CliError> {
     if cx.is_simulated() {
         return Err(CliError::Usage("a simulated command cannot start a native Windows executable"));
     }
@@ -99,14 +99,43 @@ fn check_local<'e>(cx: &Cx, env: Option<&'e bstd::env::Env>) -> Result<Local<'e>
         return Err(CliError::Usage("Windows ARM64 requires the environment to verify inherited permissions"));
     };
     check_environment(env)?;
-    Ok(Local(env))
+    Ok(env)
 }
+
+/// Windows tests always use a fresh, confined child. No option can turn a
+/// test into an unrestricted run, or opt into reusing another test's process.
+pub(super) fn check_tests(
+    cx: &Cx,
+    standing: &Standing<'_, '_>,
+    launch: &program::Launch<'_>,
+    args: &crate::test_args::TestArgs<'_, '_>,
+) -> Result<(), CliError> {
+    if !standing.target.is_host() || standing.is_remote || program::is_remote_checkout(cx, standing.checkout)? {
+        return Err(CliError::Usage("Windows ARM64 tests require a local checkout and the host target"));
+    }
+    if launch.cap_flags.allow_all || scoped_caps(launch.cap_flags)
+        || !launch.grants.is_empty() || !launch.grants_specs.is_empty() || !launch.raw_grants.is_empty()
+    {
+        return Err(CliError::Usage("Windows ARM64 tests cannot override the test sandbox"));
+    }
+    if args.process_mode == blaze_run::zygote::ProcessMode::One {
+        return Err(CliError::Usage("Windows ARM64 tests require a separate process per test"));
+    }
+    if args.selection_mode == Some(crate::test_args::TestSelectionMode::SmartAffected) {
+        return Err(CliError::Usage("Windows ARM64 tests cannot reuse previous results for --affected"));
+    }
+    checked_environment(cx, launch.env)?;
+    Ok(())
+}
+
+/// Proof that the local command explicitly selected an unrestricted native run.
+pub(super) struct Local<'e>(&'e bstd::env::Env);
 
 /// Check the request before resolving a package, fetching a remote, trying a
 /// prebuilt or starting the checker. Recheck the resolved checkout at launch.
 pub(super) fn check_jit_request(cx: &Cx, flags: &crate::Flags<'_>, env: Option<&bstd::env::Env>) -> Result<(), CliError> {
     check_jit_options(flags, env)?;
-    check_local(cx, env)?;
+    checked_environment(cx, env)?;
     Ok(())
 }
 
@@ -162,7 +191,7 @@ pub(super) fn authorize_local_run<'e>(
     if !launch.cap_flags.allow_all {
         return Ok(None);
     }
-    check_local(cx, launch.env).map(Some)
+    checked_environment(cx, launch.env).map(|env| Some(Local(env)))
 }
 
 fn child_error<#[blaze::linear] E: core::fmt::Display>(cx: &Cx, why: E) -> CliError {
@@ -259,7 +288,7 @@ fn guest_form(head: StartHead, panic: PanicStrategy) -> Result<&'static str, Cli
 /// GetModuleFileNameW can retain the verbatim prefix. Check the drive root
 /// beneath it, leaving the original spelling intact for the sibling launch.
 /// A root-relative, drive-relative, device or network path is not a local drive.
-fn compiler_drive_path(exe: &str) -> bool {
+pub(crate) fn compiler_drive_path(exe: &str) -> bool {
     let path = match exe.strip_prefix(r"\\?\") {
         Some(path) if path.contains('/') => return false,
         Some(path) => path,

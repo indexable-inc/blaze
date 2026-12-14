@@ -37,7 +37,7 @@ use crate::phases::Phases;
 use crate::run_ids::{ReadableRunIds, RunIds, RunIdsError};
 use crate::{CliError, program, run_names, run_package};
 
-mod windows_run;
+pub(crate) mod windows_run;
 
 /// Why engine_start.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
@@ -2745,7 +2745,7 @@ fn inspect_run_native<'r>(
     let inputs = crate::engine_native::export_native_for(cx, standing, closure, watch, frame, erased.bump())?;
     if inputs.image.is_some() || !inputs.items.is_empty() || !inputs.inits.is_empty() || !inputs.exports.is_empty() {
         return Err(crate::engine_native::NativeError::Link {
-            what: "Windows ARM64 run inputs",
+            what: "Windows ARM64 guest inputs",
             words: "this execution mode cannot load native modules or initializer sections",
         });
     }
@@ -3639,6 +3639,13 @@ pub(crate) fn run_tests_status(
     };
     let mut plan = args.config(workers).map_err(CliError::TestPool)?;
     plan.width = plan.width.min(workers.max(1));
+    let windows_tests = windows_run::on_host() && !args.list;
+    if windows_tests {
+        windows_run::check_tests(cx, &standing, launch, &args)?;
+        // The isolated launcher does not yet report its filesystem reads.
+        // Never answer a Windows test from a previous invocation's result.
+        plan.run_all = true;
+    }
     let width = out.size().map_or(80, |size| size.cols.clamp(4, 120));
     let style = match args.format {
         blaze_run::report::Format::Text => blaze_run::report::Style {
@@ -3682,7 +3689,11 @@ pub(crate) fn run_tests_status(
         let panic = blaze_ladder::panic_strategy::of_profile(blaze_world::panic::TEST_PROFILE);
         // Boxed in the process heap: the error outlives this frame to `main`'s print.
         let parent = move |why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Parent(why), heap.alloc()));
-        let isa = crate::run_parent::isa().map_err(parent)?;
+        let isa = if windows_tests {
+            standing.target.emit_isa().ok_or_else(|| parent(crate::run_parent::ParentError::NoCodeTarget))?
+        } else {
+            crate::run_parent::isa().map_err(parent)?
+        };
         let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
         let certificate = crate::start_list::Certificate::of_answer(&standing);
         let test_grants_wire = match prefetched_grants {
@@ -3694,6 +3705,9 @@ pub(crate) fn run_tests_status(
             None => crate::program::encode_launch_grants_wire_for(cx, root, is_remote, launch, alloc)?
                 .map(|wire| blaze_own::String::from_str_in(wire.0.as_str(), heap.shared())),
         };
+        if windows_tests && test_grants_wire.is_some() {
+            return Err(CliError::Usage("Windows ARM64 tests require a local checkout without hosted grants"));
+        }
         let tools_digest = prefetched_tools_digest.unwrap_or_else(|| crate::test_cache::tools_digest(&standing.tools));
         let grants_digest = crate::test_cache::grants_digest(test_grants_wire.as_deref());
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3857,13 +3871,21 @@ pub(crate) fn run_tests_status(
                 // hit the CAS memo with zero `CrateScope` reads and zero segment mmaps.
                 let mut images = GuardedVec::with_capacity_in(inventory.suites.len(), frame.arena().alloc());
                 for (at, (_, unit)) in inventory.suites.iter().enumerate() {
-                    if !dirty.is_suite_dirty(at) || !crate::native_image::linked(list, unit.at) {
+                    if !dirty.is_suite_dirty(at) || (!windows_tests && !crate::native_image::linked(list, unit.at)) {
                         images.push(Ok(None));
                         continue;
                     }
+                    if windows_tests && !unit.tests.harnessed() {
+                        return Err(CliError::Usage("Windows ARM64 tests require the built-in test harness"));
+                    }
                     let closure = suite_closure(list, unit.at, alloc);
-                    let image = native_image_for_cached(cx, &mut standing, list, closure.as_slice(), false, watch, frame)
-                        .map(|image| image.send)
+                    let image = if windows_tests {
+                        inspect_run_native(cx, &mut standing, list, closure.as_slice(), watch, true)
+                    } else {
+                        native_image_for_cached(cx, &mut standing, list, closure.as_slice(), false, watch, frame).map(Some)
+                    };
+                    let image = image
+                        .map(|image| image.and_then(|image| image.send))
                         .map_err(|error| {
                             let refusal = crate::work::held_str(blaze_own::text::format(frame, core::format_args!("{error}")).as_str(), frame);
                             bstd::error::ignored(error, Ignore::SaidInRefusal);

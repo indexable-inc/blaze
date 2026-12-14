@@ -586,7 +586,7 @@ pub(crate) fn builder_for(edition: &str, overflow: OverflowChecks, panic: blaze_
 
 /// Only the runtime on this host can create a guest TLS descriptor. A
 /// Windows PE loader descriptor must never be treated as a JIT descriptor.
-fn run_tls_descriptor() -> [u8; 32] {
+pub(crate) fn run_tls_descriptor() -> [u8; 32] {
     if cfg!(all(windows, target_arch = "aarch64")) {
         blaze_code::tls::windows_hosted_descriptor().0
     } else {
