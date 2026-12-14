@@ -401,8 +401,14 @@ pub(crate) fn command(
     if flags.emit_stream_bundle.is_some() {
         return Err(CliError::Usage("--emit-stream-bundle is `blaze build`'s"));
     }
-    if flags.jit || flags.aot_experimental || flags.release {
-        return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
+    if flags.aot_experimental || flags.release {
+        return Err(CliError::Usage("--aot-experimental and --release are `blaze build`'s"));
+    }
+    if flags.jit {
+        if command != Command::Run || !windows_run::on_host() {
+            return Err(CliError::Usage("explicit --jit on run requires a Windows ARM64 host"));
+        }
+        windows_run::check_jit_request(cx, &flags, env)?;
     }
     if flags.bundle.is_some() || flags.fast_dev {
         return Err(CliError::Usage("--bundle and --fast-dev are `blaze build`'s"));
@@ -494,8 +500,11 @@ pub(crate) fn command(
     };
     let include_doctests = command == Command::Test && test_target_filter.include_doctests();
     let doc_only = command == Command::Test && test_target_filter.doc_only();
-    let from_source = flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::FromSource;
+    let from_source = flags.jit || flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::FromSource;
     let store_bundle = flags.dir.filter(|raw| command == Command::Run && is_store_bundle_target(raw));
+    if flags.jit && (store_bundle.is_some() || github.is_some()) {
+        return Err(CliError::Usage("Windows ARM64 --jit requires a local source checkout"));
+    }
     // Existing paths retain precedence. A missing bare name can resolve through the profile
     // before checkout validation, which prevents walking up into an unrelated workspace.
     if let Some(raw) = flags.dir.filter(|raw| {
@@ -606,7 +615,7 @@ pub(crate) fn command(
         line.terminal.progress = false;
     }
     let start_scope = match command {
-        Command::Run if windows_run::on_host() && flags.cap_allow_all => crate::engine_check::StartScope::RunExport(select),
+        Command::Run if windows_run::on_host() && flags.cap_allow_all && !flags.jit => crate::engine_check::StartScope::RunExport(select),
         Command::Run => crate::engine_check::StartScope::Bin(select),
         Command::Test => crate::engine_check::StartScope::Test(select),
         Command::Check => return Err(CliError::Usage("`check` is engine_check.rs's; engine_start.rs starts `run` and `test`")),
@@ -707,14 +716,7 @@ pub(crate) fn command(
             let label = blaze_own::text::format(cx.frame(), core::format_args!("Building {repo} ({short}) from source"));
             status_out.remote_phase(label.as_str(), !cached_source);
         }
-        let cap_flags = crate::cap_sandbox::CapCliFlags {
-            allow_read: flags.cap_allow_read.as_slice(),
-            allow_write: flags.cap_allow_write.as_slice(),
-            allow_net: flags.cap_allow_net.as_slice(),
-            allow_env: flags.cap_allow_env.as_slice(),
-            allow_run: flags.cap_allow_run.as_slice(),
-            allow_all: flags.cap_allow_all,
-        };
+        let cap_flags = capability_flags(&flags);
         let launch = program::Launch {
             fs,
             env,
@@ -739,8 +741,8 @@ pub(crate) fn command(
             let (root, frame) = (standing.checkout, standing.frame);
             crate::check_cancelled()?;
             check_errors = standing.errors;
-            let standalone = matches!(start_scope, crate::engine_check::StartScope::RunExport(_));
-            if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, standalone) {
+            let stop_on_errors = flags.jit || matches!(start_scope, crate::engine_check::StartScope::RunExport(_));
+            if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, stop_on_errors) {
                 check_blocked = true;
                 watch.see(blaze_screen::Step::Says);
                 if let Err(why) = write_start_profile(cx, root, phases, frame) {
@@ -758,10 +760,18 @@ pub(crate) fn command(
                         None => run_package::pick(cx, root, select, frame),
                     };
                     picked.and_then(|picked| {
-                        if windows_run::on_host()
-                            && let Some(local) = windows_run::authorize_local_run(cx, &standing, &launch, flags.multi_target_count())?
-                        {
-                            return windows_run::run_standalone(local, cx, standing, &picked, &launch, phases, watch, bg, status_out);
+                        if windows_run::on_host() {
+                            let local = windows_run::authorize_local_run(cx, &standing, &launch, flags.multi_target_count())?;
+                            if flags.jit {
+                                let proof = local.ok_or(CliError::Usage("Windows ARM64 --jit requires --allow-all"))?;
+                                return run_program_with(
+                                    cx, standing, &picked, &launch, crate::own_process::OwnOverrides::default(),
+                                    phases, watch, Some(status_out), Some(proof),
+                                );
+                            }
+                            if let Some(local) = local {
+                                return windows_run::run_standalone(local, cx, standing, &picked, &launch, phases, watch, bg, status_out);
+                            }
                         }
                         run_program(cx, standing, &picked, &launch, phases, watch, status_out)
                     })
@@ -2556,7 +2566,7 @@ pub(crate) fn run_program(
     watch: &dyn blaze_screen::Watch,
     status_out: &crate::run_line::RunStatusOut<'_, '_>,
 ) -> Result<Status, CliError> {
-    run_program_with(cx, standing, picked, launch, crate::own_process::OwnOverrides::default(), phases, watch, Some(status_out))
+    run_program_with(cx, standing, picked, launch, crate::own_process::OwnOverrides::default(), phases, watch, Some(status_out), None)
 }
 
 /// Executes a JIT-on-call binary built by default `blaze build` (`blaze jit-exec`): shares the
@@ -2569,7 +2579,7 @@ pub(crate) fn run_jit_built(
     overrides: crate::own_process::OwnOverrides<'_>,
     phases: &mut Phases,
 ) -> Result<Status, CliError> {
-    run_program_with(cx, standing, picked, launch, overrides, phases, &blaze_screen::Unwatched, None)
+    run_program_with(cx, standing, picked, launch, overrides, phases, &blaze_screen::Unwatched, None, None)
 }
 
 /// Only an absent home profile contributes no digest to the launch identity.
@@ -2699,25 +2709,42 @@ fn mount_lazy_run_ids<'a, 'r: 'a>(
     })
 }
 
-/// Validate every native input even when the interpreter needs no launcher image.
+fn capability_flags<'a>(flags: &'a crate::Flags<'_>) -> crate::cap_sandbox::CapCliFlags<'a> {
+    crate::cap_sandbox::CapCliFlags {
+        allow_read: flags.cap_allow_read.as_slice(),
+        allow_write: flags.cap_allow_write.as_slice(),
+        allow_net: flags.cap_allow_net.as_slice(),
+        allow_env: flags.cap_allow_env.as_slice(),
+        allow_run: flags.cap_allow_run.as_slice(),
+        allow_all: flags.cap_allow_all,
+    }
+}
+
+/// A single-use Windows guest must never consult a previous run's CAS
+/// profile, even when the caller supplied a key. None skips the store read.
+fn run_pgo_key(isolated: bool, key: Option<blaze_cas::Key>, shape: ContentId) -> Option<blaze_cas::Key> {
+    if isolated { None } else { Some(key.unwrap_or_else(|| crate::pgo_store::pgo_ptr_key(shape))) }
+}
+
+/// Validate every native input even when no separate native image is loaded.
 fn inspect_run_native<'r>(
     cx: &Cx,
     standing: &mut Standing<'r, '_>,
     list: &blaze_world::crate_list::CrateList<'_>,
     closure: &[crate::engine_seeds::CrateAt],
     watch: &dyn blaze_screen::Watch,
-    interpreter_only: bool,
+    no_native_image: bool,
 ) -> Result<Option<crate::engine_native::ProgramImage<'r>>, crate::engine_native::NativeError<'r>> {
     let frame = standing.frame;
-    if !interpreter_only {
+    if !no_native_image {
         return native_image_for_cached(cx, standing, list, closure, true, watch, frame).map(Some);
     }
     let erased = blaze_own::Erased::new(frame);
     let inputs = crate::engine_native::export_native_for(cx, standing, closure, watch, frame, erased.bump())?;
     if inputs.image.is_some() || !inputs.items.is_empty() || !inputs.inits.is_empty() || !inputs.exports.is_empty() {
         return Err(crate::engine_native::NativeError::Link {
-            what: "the interpreter's native inputs",
-            words: windows_run::REQUIRES_NATIVE,
+            what: "Windows ARM64 run inputs",
+            words: "this execution mode cannot load native modules or initializer sections",
         });
     }
     Ok(None)
@@ -2733,6 +2760,7 @@ fn run_program_with(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     status_out: Option<&crate::run_line::RunStatusOut<'_, '_>>,
+    windows_jit: Option<windows_run::Local<'_>>,
 ) -> Result<Status, CliError> {
     let mut overrides = crate::own_process::OwnOverrides {
         // jit-exec must re-enter its own embedded executable.
@@ -2784,9 +2812,9 @@ fn run_program_with(
     // Overlap independent startup disk I/O (single-pass `[profile.dev]` manifest parse,
     // external `--pgo-profile` read, and home `.blzpgo` digest decode) with
     // `native_image_for_cached` (`Max`, never `Sum`, Rule 100).
-    // Windows PE uses loader-managed TLS and imports. Only a proved-pure AIR
-    // closure can run without the PE loader. A persisted JIT launch never enters this path.
-    let interpreter_only = windows_run::on_host() && status_out.is_some();
+    // Both the pure interpreter and single-use Windows JIT check native inputs
+    // without building a shared library. A persisted JIT launch stays excluded.
+    let no_native_image = windows_run::on_host() && status_out.is_some();
     let (native_res, prefetch) = if cx.workers() > 1 {
         let scope = cx.scope();
         let tree = crate::source_tree::active_source_tree();
@@ -2798,7 +2826,7 @@ fn run_program_with(
                 Ok(prefetch_run_startup(wcx, root, profile, launch_fs, home_root, pgo_shape, pgo_profile, heap, wcx.frame()))
             },
         );
-        let native_res = inspect_run_native(cx, &mut standing, list, &closure, watch, interpreter_only);
+        let native_res = inspect_run_native(cx, &mut standing, list, &closure, watch, no_native_image);
         let prefetch = match prefetch_handle.join(cx) {
             Ok(p) => p,
             Err(_) => prefetch_run_startup(cx, root, profile, launch_fs, home_root, pgo_shape, pgo_profile, heap, frame),
@@ -2806,7 +2834,7 @@ fn run_program_with(
         let _ = scope.join(cx);
         (native_res, prefetch)
     } else {
-        let native_res = inspect_run_native(cx, &mut standing, list, &closure, watch, interpreter_only);
+        let native_res = inspect_run_native(cx, &mut standing, list, &closure, watch, no_native_image);
         let prefetch = prefetch_run_startup(cx, root, profile, launch_fs, home_root, pgo_shape, pgo_profile, heap, frame);
         (native_res, prefetch)
     };
@@ -2823,7 +2851,7 @@ fn run_program_with(
     let panic = blaze_ladder::panic_strategy::of_profile(profile_panic);
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
     let parent = move |why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Parent(why), heap.alloc()));
-    let isa = if interpreter_only {
+    let isa = if no_native_image {
         match standing.target.emit_isa() {
             Some(isa) => isa,
             None => return Err(parent(crate::run_parent::ParentError::NoCodeTarget)),
@@ -3004,6 +3032,18 @@ fn run_program_with(
     let ran = (|| -> Result<u8, CliError> {
         use crate::run_parent::{Front, Gate};
         use blaze_ladder::front2::source::NamesSource;
+        if let Some(local) = windows_jit {
+            if !no_native_image || native_send.is_some() || warm_image || overrides.is_remote {
+                return Err(CliError::Usage("Windows ARM64 --jit requires a fresh local guest without native modules"));
+            }
+            let hosted = builder.for_windows_hosted()
+                .ok_or(CliError::Usage("Windows ARM64 --jit requires baseline code generation"))?;
+            let front = crate::run_parent::CommandFront::new(
+                root, &mut names, &mut ids, typed, hosted, heap, alloc, watch, &[],
+                crate::run_parent::command_make_watch(), None, backing_heads.clone(), None, impl_shelf,
+            );
+            return windows_run::run_jit(local, cx, launch, picked.bin, front, hosted, heap);
+        }
         let caps = launch.cap_flags;
         let mut policy = crate::fast_run::FastRunPolicy::with_mode(fast_mode);
         let mut fast_facts = crate::fast_run::FastRunProgramFacts {
@@ -4327,6 +4367,16 @@ mod tests {
             super::load_native_image_memo(&lent2, &with_script_a, true, &frame).expect("the reopened C memo read"),
             Some(super::DecodedNativeMemo { key: c_img_key, send: Some((NativeLoadMode::Lazy, &words[..], &items[..])) })
         );
+    }
+
+    #[test]
+    fn single_use_windows_guest_skips_both_explicit_and_default_pgo_keys() {
+        let shape = blaze_ids::ContentId::of("test program shape", b"guest");
+        let supplied = blaze_cas::Key(shape);
+        assert!(super::run_pgo_key(true, None, shape).is_none());
+        assert!(super::run_pgo_key(true, Some(supplied), shape).is_none());
+        assert!(super::run_pgo_key(false, Some(supplied), shape) == Some(supplied));
+        assert!(super::run_pgo_key(false, None, shape) == Some(crate::pgo_store::pgo_ptr_key(shape)));
     }
 
     #[test]

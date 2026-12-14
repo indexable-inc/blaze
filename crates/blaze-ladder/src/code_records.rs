@@ -167,7 +167,7 @@ pub struct Settings {
     pub overflow_checks: blaze_build::OverflowChecks,
     pub debug_assertions: bool,
     pub panic: PanicStrategy,
-    // Only Builder::for_windows_hosted opts into a scoped in-process guest.
+    // Only Builder::for_windows_hosted opts into launcher-managed guest TLS.
     windows_hosted_tls: bool,
 }
 
@@ -221,10 +221,10 @@ impl fmt::Display for NotEmitting {
 }
 
 impl Builder {
-    /// A baseline, single-threaded Windows ARM64 guest with an entry lifetime
-    /// bounded by the in-process runner. Unwinding guests require the checked
-    /// Rust ARM64 SEH personality and must catch panics before returning to the
-    /// host. Exclude escaping code, callbacks and threads, tier-up and boot images.
+    /// Baseline Windows ARM64 guest using launcher-managed TLS. Unwinding
+    /// guests require the checked Rust ARM64 SEH personality. The launcher
+    /// must keep code and TLS alive through every guest thread and callback.
+    /// No tier-up or boot images.
     pub fn for_windows_hosted(mut self) -> Option<Self> {
         self.settings.windows_hosted_tls = true;
         self.windows_hosted_tls().then_some(self)

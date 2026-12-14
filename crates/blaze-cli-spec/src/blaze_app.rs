@@ -760,6 +760,11 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
     NO_PATCHES,
     FlagSpec {
+        long: "jit",
+        help: "Run trusted local code in a single-use Windows ARM64 JIT process (requires --allow-all)",
+        ..
+    },
+    FlagSpec {
         long: "quiet",
         short: Some('q'),
         help: "Do not print status lines",
@@ -4051,6 +4056,15 @@ mod tests {
             panic!("expected Matched for `run --allow-all`");
         };
         assert!(all.flag("allow-all"));
+        assert!(!all.flag("jit"));
+        let Ok(ParseOutcome::Matched(jit)) =
+            parse_in(&BLAZE_APP, &["run", "--jit", "--allow-all", "--", "--jit"], alloc)
+        else {
+            panic!("expected Matched for Windows ARM64 JIT run");
+        };
+        assert!(jit.flag("jit") && jit.flag("allow-all"));
+        assert_eq!(jit.passthrough(), ["--jit"]);
+        assert!(parse_in(&BLAZE_APP, &["test", "--jit"], alloc).is_err());
 
         // `--pgo-profile` on `blaze build`.
         let Ok(ParseOutcome::Matched(bld)) =
