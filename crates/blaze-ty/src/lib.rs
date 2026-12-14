@@ -3,8 +3,9 @@
 //! blaze-typeck (`portable`).
 //!
 //! Layout: a term is a row of a column set (`kind: u8`, `a: u32`, `b: u32`, `flags: u16`) in
-//! [`Tys`], named by a 4-byte id whose low two bits say its class (type, region, const, list).
-//! Rows are hash-consed through an open-addressed index probed sixteen tags at a time with
+//! [`Tys`]. Typed handles store the row number. A [`Node`] packs the row and its class
+//! (type, region, const, list) into four bytes, with the class in the low two bits.
+//! Rows are hash-consed through an open-addressed index probed 24 tags at a time with
 //! `core::simd`, so equal terms are equal ids and comparing types is comparing `u32`s. Every
 //! walk (relate, fold, print) runs on an explicit stack: no recursion,
 //! however deep a type. Everything is allocated in the `Alloc<'a>` the task names.
@@ -41,6 +42,10 @@ mod error;
 mod flags;
 mod fold;
 mod guarded;
+mod canonical;
+mod impl_index;
+mod properties;
+mod snapshot;
 mod hash;
 mod ids;
 mod index;
@@ -52,7 +57,6 @@ mod relate;
 pub mod context_ty;
 pub mod effect_ty;
 pub mod inline_closure;
-pub mod intern_pool;
 pub mod lit_union;
 pub mod mode_ty;
 pub mod numeric_contract;
@@ -84,14 +88,9 @@ pub use lit_union::{
     LiteralAtom, LiteralAtomKind, LiteralUnionError, LiteralUnionLayout, LiteralUnionSet,
     LiteralUnionTagWidth, LiteralWidenPlan, MAX_LITERAL_UNION_ATOMS, MAX_U8_LITERAL_UNION_ATOMS,
 };
-pub use intern_pool::{
-    InferUnifyTable, InferVar, InternIdx, InternPool, InternPoolError, InternPoolSnapshot,
-    InternPoolStats, InternPoolView, PoolContentHash, PoolKey, PoolMemoryBytes, TyClass, TyTag,
-    UnifyError, UnifySnapshot,
-};
 pub use fold::{AllInvariant, BoundTo, VarianceOf};
 pub use ids::{
-    Arg, ArgKind, Const, Def, FloatTy, InferTy, IntTy, List, Mutability, Node, Pred, Region, Ty, UintTy, Universe,
+    Arg, ArgKind, Const, Def, FloatTy, InferTy, IntTy, List, Mutability, Node, Pred, Region, Ty, TyId, TyListId, UintTy, Universe,
     VarKind, Variance,
 };
 pub use mode_ty::{
@@ -111,3 +110,10 @@ pub use region_lattice::{
     StaticUsageContext,
 };
 pub use tys::{AliasKind, ConstKind, FnHeader, PredKind, RegionKind, TyKind, Tys};
+pub use canonical::TyRemap;
+pub use impl_index::{ImplId, ImplSlice, SelfShapeKey, TraitId, TraitImplIndex, TraitImplIndexBuilder};
+pub use index::ShardedIndex;
+pub use properties::{Prop, PropConflict, PropState, TyPropsView};
+pub use snapshot::{SnapshotError, SnapshotWords, TySnapshot, TySnapshotView};
+/// Each worker owns one arena. Merge handles through the returned remapping.
+pub type TyInterner<'a> = Tys<'a>;

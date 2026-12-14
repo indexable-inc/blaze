@@ -396,3 +396,21 @@ pub(crate) fn small(x: u32) -> u8 {
 pub(crate) const fn ix8(i: u8) -> usize {
     Cast::<u8, usize>::widen(i)
 }
+
+/// The arena's canonical type handle, including the fixed preset prefix.
+pub type TyId = Ty;
+
+/// An interned homogeneous slice. Unlike List, its elements carry no class tags.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct TyListId(pub(crate) u32);
+
+impl TyListId {
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+pub(crate) const PRESETS: [u32; 4] = [Ty::PRESET, Region::PRESET, Const::PRESET, 1];

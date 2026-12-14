@@ -7,38 +7,24 @@
 //! column of `u128`s. Every class is hash-consed: a row is interned once, so equal types are
 //! equal ids, and `==` on a `Ty` is type equality (up to inference variables).
 //!
-//! Memory per distinct type: a 12-byte row (`a`, `b`, `kind`, `flags`) and a 4-byte markers
-//! column, and about 6 bytes of index (5.3 bytes a slot at 7/8 load at most): a floor of about
-//! 21 bytes, against rustc's 48-byte `WithCachedTypeInfo<TyKind>` behind a pointer in a
-//! sharded set. Measured (examples/cost.rs, 2026-11-15, this Mac): 25.2 bytes a type at
-//! 1,000,000 types, ratio 1.20 (doubling slack); 33.6 at 10,000 (the presets' and the first
-//! grow's slack), ratio 1.60. No hash column: a grow recomputes each row's hash in one multiply.
-//!
-//! Rows, not one column per field (a deviation from the brief's columns): a hit compares
-//! `a`, `b` and `kind` and a walk reads the flags and then the row, so one 12-byte record is
-//! one cache line where three columns were three; on a million-row table that cut a cold
-//! hit from 56.5 ns to 25.0 ns.
-//!
-//! The intern floor: one hash (one multiply, 0.5 ns measured), one group probe (one cache
-//! line: [`crate::index`]) and one row compare. A hot hit measured 10.0 ns (find alone 9.1)
-//! in a loop where each lookup takes the last one's result: a chain of about six dependent
-//! L1 loads and the multiply, about 30 cycles; independent hot lookups overlap. A miss adds
-//! two pushes and the flags of at most two children; a hit computes no flags.
+//! A hit compares both words and the kind in one 12-byte row. A miss also publishes
+//! the marker slot and property planes. Variable-width summaries live with their lists.
 
 use blaze_id::ItemKey;
 use blaze_int::Cast;
 use blaze_own::Alloc;
-
-use crate::guarded::GuardedVec;
+use blaze_own::cap::Lists;
 
 use crate::flags::Flags;
+use crate::guarded::{Guard, GuardedVec, guard};
 use crate::hash;
 use crate::ids::{
-    Arg, Const, Def, FloatTy, IntTy, List, MOST_ROWS, Mutability, Node, Pred, Region, TAG_CONST, TAG_REGION, TAG_TY, Ty,
-    UintTy, Universe, ix, row,
+    Arg, Const, Def, FloatTy, IntTy, List, MOST_ROWS, Mutability, Node, PRESETS, Pred, Region, TAG_CONST, TAG_REGION,
+    TAG_TY, Ty, TyId, TyListId, UintTy, Universe, ix, row,
 };
-use crate::index::{Index, Probe};
+use crate::index::{Index, Probe, ShardedIndex};
 use crate::kind::{self, Desc, Role, ct, re, ty};
+use crate::properties::TyProperties;
 
 #[cold]
 #[inline(never)]
@@ -78,13 +64,13 @@ pub(crate) const INTERN_BATCH: usize = 16;
 /// One class's rows.
 pub(crate) struct Rows<'a> {
     rows: GuardedVec<'a, Row>,
-    pub(crate) index: Index<'a>,
+    pub(crate) index: ShardedIndex<'a>,
     name: &'static str,
 }
 
 impl<'a> Rows<'a> {
     fn with_capacity_in(rows: usize, name: &'static str, alloc: Alloc<'a>) -> Rows<'a> {
-        Rows { rows: GuardedVec::with_capacity_in(rows, alloc), index: Index::with_capacity_in(rows, alloc), name }
+        Rows { rows: GuardedVec::with_capacity_in(rows, alloc), index: ShardedIndex::with_capacity_in(rows, alloc), name }
     }
 
     #[inline(always)]
@@ -143,6 +129,26 @@ impl<'a> Rows<'a> {
 
     fn bytes(&self) -> usize {
         self.rows.capacity() * core::mem::size_of::<Row>() + self.index.bytes()
+    }
+}
+
+/// Fixed row identities shared by arena initialization and the wire verifier.
+pub(crate) fn preset(tag: u32, i: u32) -> (u8, u32, u32) {
+    match tag {
+        TAG_TY => match i {
+            0 => (ty::BOOL, 0, 0),
+            1 => (ty::CHAR, 0, 0),
+            2 => (ty::STR, 0, 0),
+            3 => (ty::NEVER, 0, 0),
+            4 => (ty::ERROR, 0, 0),
+            5 => (ty::TUPLE, List::EMPTY.node().bits(), 0),
+            Ty::INT0..Ty::UINT0 => (ty::INT, i - Ty::INT0, 0),
+            Ty::UINT0..Ty::FLOAT0 => (ty::UINT, i - Ty::UINT0, 0),
+            _ => (ty::FLOAT, i - Ty::FLOAT0, 0),
+        },
+        TAG_REGION => ([re::STATIC, re::ERASED, re::ERROR][ix(i)], 0, 0),
+        TAG_CONST => (ct::ERROR, 0, 0),
+        _ => unreachable!(),
     }
 }
 
@@ -413,9 +419,12 @@ pub struct Tys<'a> {
     pub(crate) list_flags: GuardedVec<'a, Flags>,
     pub(crate) pool: GuardedVec<'a, Arg>,
     list_index: Index<'a>,
-    items: GuardedVec<'a, ItemKey>,
+    pub(crate) props: TyProperties<'a>,
+    slices: Guard<'a, Lists<TyId>>,
+    slice_index: Index<'a>,
+    pub(crate) items: GuardedVec<'a, ItemKey>,
     item_index: Index<'a>,
-    scalars: GuardedVec<'a, u128>,
+    pub(crate) scalars: GuardedVec<'a, u128>,
     scalar_index: Index<'a>,
 }
 
@@ -440,8 +449,13 @@ impl<'a> Tys<'a> {
     /// An arena with room for about `types` types before a column grows.
     pub fn with_capacity_in(types: usize, alloc: Alloc<'a>) -> Tys<'a> {
         let types = types.max(64);
+        let mut slices = guard(Lists::new(), alloc);
+        with alloc = alloc { slices.0.push_slice(&[]); }
         let mut t = Tys {
             alloc,
+            props: TyProperties::new_in(alloc),
+            slices,
+            slice_index: Index::with_capacity_in(0, alloc),
             ty: Rows::with_capacity_in(types, "type", alloc),
             markers: GuardedVec::with_capacity_in(types, alloc),
             re: Rows::with_capacity_in(types / 4, "region", alloc),
@@ -460,31 +474,13 @@ impl<'a> Tys<'a> {
         t.list_start.push(0);
         t.list_len.push(0);
         t.list_flags.push(Flags::default());
-        let presets = [
-            t.intern_ty(ty::BOOL, 0, 0),
-            t.intern_ty(ty::CHAR, 0, 0),
-            t.intern_ty(ty::STR, 0, 0),
-            t.intern_ty(ty::NEVER, 0, 0),
-            t.intern_ty(ty::ERROR, 0, 0),
-            t.intern_ty(ty::TUPLE, List::EMPTY.node().bits(), 0),
-        ];
-        debug_assert!(presets == [Ty::BOOL, Ty::CHAR, Ty::STR, Ty::NEVER, Ty::ERROR, Ty::UNIT]);
-        for c in 0..6 {
-            t.intern_ty(ty::INT, c, 0);
+        for tag in TAG_TY..=TAG_CONST {
+            for i in 0..PRESETS[ix(tag)] {
+                let (kind, a, b) = preset(tag, i);
+                let n = t.intern_node(tag, kind, a, b);
+                debug_assert_eq!(n.index(), i);
+            }
         }
-        for c in 0..6 {
-            t.intern_ty(ty::UINT, c, 0);
-        }
-        for c in 0..4 {
-            t.intern_ty(ty::FLOAT, c, 0);
-        }
-        debug_assert!(t.ty.len() == ix(Ty::PRESET));
-        t.intern_re(re::STATIC, 0, 0);
-        t.intern_re(re::ERASED, 0, 0);
-        t.intern_re(re::ERROR, 0, 0);
-        debug_assert!(t.re.len() == ix(Region::PRESET));
-        t.intern_ct(ct::ERROR, 0, 0);
-        debug_assert!(t.ct.len() == ix(Const::PRESET));
         t
     }
 
@@ -517,6 +513,7 @@ impl<'a> Tys<'a> {
                 let f = self.row_flags(kind::ty_d(kind), kind == ty::BOUND, a, b);
                 let id = self.ty.push(v, kind, a, b, f);
                 self.markers.push(0);
+                self.init_props(Ty(id));
                 Ty(id)
             }
         }
@@ -623,8 +620,12 @@ impl<'a> Tys<'a> {
     }
 
     /// Interns the elements pushed since `mark`; a list already in the arena gives its id and
-    /// drops the pushed copy.
+    /// drops the pushed copy. A mark must still be in the uncommitted suffix.
     pub fn list_finish(&mut self, mark: usize) -> List {
+        // A stale mark could make a duplicate truncate a previously interned list.
+        let last = self.list_start.len() - 1;
+        let committed = ix(self.list_start[last]) + ix(self.list_len[last]);
+        assert!(committed <= mark && mark <= self.pool.len(), "blaze-ty: invalid list mark");
         let len = self.pool.len() - mark;
         if len == 0 {
             return List::EMPTY;
@@ -655,6 +656,7 @@ impl<'a> Tys<'a> {
                 self.list_start.push(start);
                 self.list_len.push(n);
                 self.list_flags.push(f);
+                self.init_list_props(List(id));
                 let (pool, starts, lens) = (&self.pool, &self.list_start, &self.list_len);
                 self.list_index.fill(v, id, |r| {
                     let i = ix(r);
@@ -664,6 +666,33 @@ impl<'a> Tys<'a> {
                 List(id)
             }
         }
+    }
+
+    /// Hashes the untagged type words directly, without building an Arg list.
+    pub fn intern_ty_slice(&mut self, tys: &[TyId]) -> TyListId {
+        if tys.is_empty() {
+            return TyListId::EMPTY;
+        }
+        let lists = &mut self.slices.0;
+        let hash = |ts: &[TyId]| hash::words(ts.iter().map(|t| t.index()));
+        match self.slice_index.probe(hash(tys), |i| lists.row(ix(i)) == tys) {
+            Probe::Found(id) => TyListId(id),
+            Probe::Vacant(slot) => {
+                let Some(id) = row(lists.len()) else { full("type slices") };
+                let alloc = self.alloc;
+                with alloc = alloc { lists.push_slice(tys); }
+                self.slice_index.fill(slot, id, |i| hash(lists.row(ix(i))));
+                TyListId(id)
+            }
+        }
+    }
+
+    pub fn ty_slice(&self, id: TyListId) -> &[TyId] {
+        self.slices.0.row(ix(id.index()))
+    }
+
+    pub fn ty_slice_count(&self) -> usize {
+        self.slices.0.len()
     }
 
     /// Interns a list of arguments.
@@ -851,9 +880,12 @@ impl<'a> Tys<'a> {
         self.ty.len()
     }
 
-    /// Bytes the arena holds, every column and index.
+    /// Allocated column and index bytes, counting committed words for compact lists.
     pub fn bytes(&self) -> usize {
         self.ty.bytes()
+            + self.props.bytes()
+            + self.slice_index.bytes()
+            + (self.slices.0.items_len() + self.ty_slice_count()) * 4
             + self.markers.capacity() * 4
             + self.re.bytes()
             + self.ct.bytes()
@@ -870,6 +902,10 @@ impl<'a> Tys<'a> {
     pub fn ty_kind(&self, t: Ty) -> TyKind {
         let i = ix(t.0);
         let Row { kind: k, a, b, .. } = self.ty.at(i);
+        Self::decode_ty(k, a, b, |index| self.scalar_value(index))
+    }
+
+    pub(crate) fn decode_ty(k: u8, a: u32, b: u32, scalar: impl FnOnce(u32) -> u128) -> TyKind {
         let na = Node(a);
         let nb = Node(b);
         match k {
@@ -916,7 +952,7 @@ impl<'a> Tys<'a> {
             ty::CORO_WITNESS => TyKind::CoroutineWitness(Def(a), nb.list()),
             ty::TUPLE => TyKind::Tuple(na.list()),
             ty::RECORD => {
-                let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = self.scalar_value(b).to_le_bytes();
+                let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = scalar(b).to_le_bytes();
                 TyKind::Record(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]), na.list())
             }
             ty::UNION => TyKind::Union(na.list()),
@@ -956,12 +992,16 @@ impl<'a> Tys<'a> {
     pub fn const_kind(&self, c: Const) -> ConstKind {
         let i = ix(c.0);
         let Row { kind: k, a, b, .. } = self.ct.at(i);
+        Self::decode_const(k, a, b, |index| self.scalar_value(index))
+    }
+
+    pub(crate) fn decode_const(k: u8, a: u32, b: u32, scalar: impl FnOnce(u32) -> u128) -> ConstKind {
         match k {
             ct::PARAM => ConstKind::Param(a),
             ct::VAR => ConstKind::Var(a),
             ct::BOUND => ConstKind::Bound(a, b),
             ct::PLACEHOLDER => ConstKind::Placeholder(Universe(a), b),
-            ct::VALUE => ConstKind::Value(Node(a).ty(), self.scalar_value(b)),
+            ct::VALUE => ConstKind::Value(Node(a).ty(), scalar(b)),
             ct::UNEVALUATED => ConstKind::Unevaluated(Def(a), Node(b).list()),
             ct::CANONICAL => ConstKind::Canonical(a),
             _ => ConstKind::Error,
@@ -1059,14 +1099,14 @@ impl<'a> Tys<'a> {
         self.intern_ty(ty::FN_PTR, sig.node().bits(), header.0)
     }
 
-    /// `dyn ..`: `preds` are `EX_*` rows (`ex_trait`, `ex_projection`, `ex_auto`), principal
-    /// first, in the order the front end sorts them.
     /// A pattern type over `base` with `ranges`, already canonical (blaze-typeck's
     /// `PortableTys::pattern` makes the form).
     pub fn pat(&mut self, base: Ty, ranges: List) -> Ty {
         self.intern_ty(ty::PAT, base.node().bits(), ranges.node().bits())
     }
 
+    /// `dyn ..`: `preds` are `EX_*` rows (`ex_trait`, `ex_projection`, `ex_auto`), principal
+    /// first, in the order the front end sorts them.
     pub fn dynamic(&mut self, preds: List, r: Region) -> Ty {
         self.intern_ty(ty::DYNAMIC, preds.node().bits(), r.node().bits())
     }
@@ -1304,16 +1344,17 @@ impl<'a> Tys<'a> {
     pub fn pred_ambiguous(&mut self) -> Pred {
         self.pred(ty::P_AMBIGUOUS, 0, 0)
     }
+}
 
-    /// Exports every non-predicate type in this arena into a canonical, hash-consed Enum-SoA
-    /// [`crate::InternPool`] ready for 1-cycle equality and zero-copy `blaze-format` snapshots.
-    pub fn snapshot_intern_pool(
-        &self,
-    ) -> Result<crate::intern_pool::InternPool, crate::intern_pool::InternPoolError>
-    using alloc: Alloc<'_>
-    {
-        crate::intern_pool::InternPool::try_from_tys(self)
-    }
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "blaze-ty: invalid list mark")]
+fn stale_mark_cannot_truncate_an_interned_list() {
+    let mut tys = Tys::new_in(blaze_own::testing::heap().alloc());
+    let mark = tys.list_mark();
+    tys.list_push(Ty::BOOL.arg());
+    tys.list_finish(mark);
+    tys.list_finish(mark);
 }
 
 #[cfg(test)]

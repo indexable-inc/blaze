@@ -5,35 +5,35 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
-type WithAlloc<'a, T> = (Vec<T>, Alloc<'a>);
-type Cleanup<'a, T> = LinearGuard<WithAlloc<'a, T>, fn(WithAlloc<'a, T>)>;
+type WithAlloc<'a, T> = (T, Alloc<'a>);
+pub(crate) type Guard<'a, T> = LinearGuard<WithAlloc<'a, T>, fn(WithAlloc<'a, T>)>;
 
-pub(crate) struct GuardedVec<'a, T>(Cleanup<'a, T>);
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Guard<'a, T> {
+    fn release<'a, T: DropWith<Alloc<'a>>>(#[blaze::consumes] (value, alloc): WithAlloc<'a, T>) {
+        value.drop_with(alloc);
+    }
+    let release_fn: fn(WithAlloc<'a, T>) = release::<T>;
+    LinearGuard::new((value, alloc), release_fn)
+}
+
+pub(crate) struct GuardedVec<'a, T>(Guard<'a, Vec<T>>);
 
 impl<'a, T> GuardedVec<'a, T> {
     #[inline]
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
-        Self::guard(Vec::new(), alloc)
+        Self(guard(Vec::new(), alloc))
     }
 
     #[inline]
     pub(crate) fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
         let vec = with alloc = alloc { Vec::with_capacity(capacity) };
-        Self::guard(vec, alloc)
+        Self(guard(vec, alloc))
     }
 
     #[inline]
     pub(crate) fn try_with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
         let vec = with alloc = alloc { Vec::try_with_capacity(capacity) }?;
-        Ok(Self::guard(vec, alloc))
-    }
-
-    #[inline]
-    fn guard(#[blaze::consumes] vec: Vec<T>, alloc: Alloc<'a>) -> Self {
-        fn release<T>(#[blaze::consumes] (vec, alloc): (Vec<T>, Alloc<'_>)) {
-            vec.drop_with(alloc);
-        }
-        Self(LinearGuard::new((vec, alloc), release::<T> as fn(_)))
+        Ok(Self(guard(vec, alloc)))
     }
 
     #[inline]
