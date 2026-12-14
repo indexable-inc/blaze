@@ -3,7 +3,7 @@
 use core::alloc::Allocator;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use blaze_code::record::{Subject, Symbol as CodeSymbol, TrapKind, TrapSource};
+use blaze_code::record::{Symbol as CodeSymbol, TrapSource};
 use blaze_core::{SharedMap, SharedSet};
 use blaze_tier::record::read as read_record;
 use blaze_hash::{FixedState, Map, MapOpts};
@@ -11,14 +11,14 @@ use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use crate::guarded::{Guarded, Scratch, dedup_sorted, guard};
 use blaze_ladder::body_ids::{DeclaredList, Grant};
 use blaze_ladder::code_records::{
-    Builder, Callee, CodeClass, ForeignStatic, InstanceNames, emit_code_record_for_machine,
+    Callee, CodeClass, CodeKey, ForeignStatic, InstanceNames, emit_code_record_for_machine,
 };
 use blaze_ladder::front2::builtins_shim::Routines;
 use blaze_ladder::run::make_one::export_lto::{
-    ExportLtoMachine, prepare_built_lir_in_place,
+    ExportLtoMachine, LtoProducerId, built_lir_cache_key, prepare_built_lir_in_place,
 };
 use blaze_ladder::run::make_one::{
-    BuiltCallee, BuiltForeignStatic, BuiltLir, Maker, RecordsProgram, Typing,
+    BuiltCallee, BuiltLir, Maker, RecordsProgram, Typing,
 };
 use blaze_lir::body::{Bodies, BodyId, DatumId, Target};
 use blaze_lir::func::{RefId, RefKind};
@@ -33,8 +33,42 @@ use bstd::sync::CachePadded;
 
 use crate::store::StoreSnapshot;
 
-/// Canonical `BLZLIR02` pre-LTO / Tier-1 cached LIR magic (imported from `blaze_ladder::run::make_one::export_lto`).
-pub(crate) use blaze_ladder::run::make_one::export_lto::BUILT_LIR_CACHE_MAGIC as BLZLIR02_MAGIC;
+pub(crate) use blaze_ladder::run::make_one::export_lto::BUILT_LIR_CACHE_MAGIC;
+
+/// Shared inputs to the pre-LTO and Tier-1 LIR cache key.
+#[derive(Clone, Copy)]
+pub(crate) struct LirKeyCtx<'a> {
+    pub(crate) producer_digest: LtoProducerId,
+    pub(crate) machine: ExportLtoMachine,
+    pub(crate) symbol: CodeSymbol,
+    pub(crate) body_key: [u8; 32],
+    pub(crate) reads: &'a [blaze_ladder::body_ids::Read],
+}
+
+impl<'a> LirKeyCtx<'a> {
+    #[inline]
+    pub(crate) fn from_body(
+        producer_digest: LtoProducerId,
+        machine: ExportLtoMachine,
+        symbol: CodeSymbol,
+        body: blaze_ladder::body_ids::BodyId<'a>,
+    ) -> Self {
+        Self { producer_digest, machine, symbol, body_key: body.key.0, reads: body.reads }
+    }
+
+    /// Export supplies the stored entry's content key, runtime supplies the base code key.
+    #[inline]
+    pub(crate) fn key_for(&self, content_key: CodeKey) -> [u8; 32] {
+        built_lir_cache_key(
+            self.producer_digest,
+            self.machine,
+            self.symbol,
+            content_key.0.0,
+            self.body_key,
+            self.reads,
+        )
+    }
+}
 
 /// Maximum distinct items tracked by the dependency AIR writeback claim set.
 pub(crate) const MAX_DEP_AIR_ATTEMPTED: usize = 131_072;
@@ -186,7 +220,7 @@ pub(crate) fn decode_built_lir_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<
     blaze_ladder::run::make_one::export_lto::decode_built_lir_body_in(bytes, alloc)
 }
 
-/// Lowers `(tabled, name)` through `maker` into a verified, libm-prepared `BLZLIR02` payload
+/// Lowers `(tabled, name)` through `maker` into a verified, libm-prepared `BLZLIR03` payload
 /// inside `scratch_frame` (reset before and after use), writing the encoded bytes into `out`.
 ///
 /// Rejects `NORETURN` functions and any lowering/verification failure cleanly (`false`).
@@ -229,14 +263,14 @@ where
     ok
 }
 
-/// Maximum total raw `BLZLIR02` bytes retained in [`BlzlirBodyCache`] for Tier-1 opt
+/// Maximum total raw `BLZLIR03` bytes retained in [`BlzlirBodyCache`] for Tier-1 opt
 /// cross-function inlining within one run (Rule 18).
 pub(crate) const MAX_BLZLIR_BODY_CACHE_BYTES: usize = 32 << 20;
 
 /// Maximum distinct callee symbols cached in [`BlzlirBodyCache`] (Rule 18).
 pub(crate) const MAX_BLZLIR_BODY_CACHE_ENTRIES: usize = 8_192;
 
-/// Maximum size of one callee `BLZLIR02` payload accepted into [`BlzlirBodyCache`] (Rule 18):
+/// Maximum size of one callee `BLZLIR03` payload accepted into [`BlzlirBodyCache`] (Rule 18):
 /// larger functions exceed [`TIER1_INLINE_POLICY`]'s `max_callee_insts` anyway.
 pub(crate) const MAX_BLZLIR_CALLEE_BYTES: usize = 256 << 10;
 
@@ -256,16 +290,16 @@ pub(crate) const TIER1_INLINE_POLICY: InlinePolicy = InlinePolicy {
     allow_loops: true,
 };
 
-/// Immutable, zero-copy shared `BLZLIR02` payload entry inside [`BlzlirBodyCache`].
+/// Immutable, zero-copy shared `BLZLIR03` payload entry inside [`BlzlirBodyCache`].
 #[derive(Clone)]
 pub(crate) struct CachedBlzlirEntry {
     /// BLAKE3 digest of `bytes` (contributes to Rule 21 opt cache keys when spliced).
     pub digest: [u8; 32],
-    /// Immutable shared `BLZLIR02` wire bytes (`Arc::clone` only; zero duplicate deep-clones).
+    /// Immutable shared `BLZLIR03` wire bytes (`Arc::clone` only; zero duplicate deep-clones).
     pub bytes: Arc<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
 }
 
-/// Thread-safe, bounded, lock-free-read `BLZLIR02` body cache backed by [`SharedMap`]
+/// Thread-safe, bounded, lock-free-read `BLZLIR03` body cache backed by [`SharedMap`]
 /// (`blaze_reclaim` epoch reads — zero locks and zero shared RMWs on cache hits) for Tier-1 opt
 /// cross-function `inline_guided_with_cache` (Rules 11, 12, 18, 21, 25, 86).
 pub(crate) struct BlzlirBodyCache {
@@ -297,11 +331,11 @@ impl BlzlirBodyCache {
         }
     }
 
-    /// Inserts or refreshes immutable `BLZLIR02` bytes for `symbol`, enforcing explicit byte and
+    /// Inserts or refreshes immutable `BLZLIR03` bytes for `symbol`, enforcing explicit byte and
     /// entry caps (Rule 18). Returns `true` when the cache was updated.
     pub(crate) fn insert(&self, symbol: CodeSymbol, blzlir_bytes: &[u8]) -> bool {
         let new_len = blzlir_bytes.len();
-        if new_len > MAX_BLZLIR_CALLEE_BYTES || !blzlir_bytes.starts_with(BLZLIR02_MAGIC) {
+        if new_len > MAX_BLZLIR_CALLEE_BYTES || !blzlir_bytes.starts_with(BUILT_LIR_CACHE_MAGIC) {
             return false;
         }
         let digest = blaze_blake3::hash(blzlir_bytes);
@@ -373,7 +407,7 @@ impl BlzlirBodyCache {
         true
     }
 
-    /// Zero-copy lock-free lookup returning a shared `Arc` handle to the cached `BLZLIR02` bytes
+    /// Zero-copy lock-free lookup returning a shared `Arc` handle to the cached `BLZLIR03` bytes
     /// and digest (0 locks, 0 RMWs on hit).
     pub(crate) fn get(&self, symbol: CodeSymbol) -> Option<CachedBlzlirEntry> {
         let pinned = self.entries.pin();
@@ -434,7 +468,7 @@ struct DecodedBlzlirCallee<'a> {
     built: BuiltLir<Alloc<'a>>,
 }
 
-/// Frame-scoped, read-only [`Bodies`] provider over decoded `BLZLIR02` callees from
+/// Frame-scoped, read-only [`Bodies`] provider over decoded `BLZLIR03` callees from
 /// [`BlzlirBodyCache`] for Tier-1 opt `inline_guided_with_cache` (Rules 11, 18, 25).
 struct BlzlirBodies<'r, 'a> {
     root_id: BodyId,
@@ -617,7 +651,7 @@ fn emit_opt_code_record_with_cache_in<'a>(
         .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
         .count();
 
-    // Cross-function Tier-1 opt inlining through bounded `BLZLIR02`-backed `BlzlirBodies`.
+    // Cross-function Tier-1 opt inlining through bounded `BLZLIR03`-backed `BlzlirBodies`.
     // Declared before `funcs`/`c_statics` so any borrowed C symbol slices from spliced callees
     // strictly outlive `funcs`/`c_statics` across `emit_code_record_for_machine`.
     let bodies_opt = body_cache
@@ -807,7 +841,7 @@ fn emit_opt_code_record_with_cache_in<'a>(
     }
 }
 
-/// Compiles a cached `BLZLIR02` payload to a sealed opt `CodeRecord` for `machine` inside the
+/// Compiles a cached `BLZLIR03` payload to a sealed opt `CodeRecord` for `machine` inside the
 /// worker's resettable `worker_frame`, optionally inlining cross-function callees from
 /// `body_cache` via `blaze_lir::inline::inline_guided_with_cache` and returning the exact sorted
 /// `inlined_callees` (`(callee_symbol, blzlir_digest)`) for Rule 21 cache keying.
@@ -843,7 +877,7 @@ pub(crate) fn compile_blzlir_to_opt_with_cache_in<'t>(
     result
 }
 
-/// Compiles a cached `BLZLIR02` payload to a sealed opt `CodeRecord` for `machine` inside the
+/// Compiles a cached `BLZLIR03` payload to a sealed opt `CodeRecord` for `machine` inside the
 /// worker's resettable `worker_frame`, copying only the finished record bytes into `out_arena`.
 ///
 /// Supports both position-free and positioned (`view.positions() > 0`) functions; late-bound
@@ -894,12 +928,12 @@ mod tests {
 
                 let sym = CodeSymbol(blaze_blake3::hash(&k.to_le_bytes()));
                 let mut payload = [0u8; 24];
-                payload[..8].copy_from_slice(BLZLIR02_MAGIC);
+                payload[..8].copy_from_slice(BUILT_LIR_CACHE_MAGIC);
                 payload[8..16].copy_from_slice(&(k as u64).to_le_bytes());
                 payload[16..24].copy_from_slice(&((t & 1) as u64).to_le_bytes());
                 let _ = cache.insert(sym, &payload);
                 if let Some(hit) = cache.get(sym) {
-                    assert!(hit.bytes.as_slice().starts_with(BLZLIR02_MAGIC));
+                    assert!(hit.bytes.as_slice().starts_with(BUILT_LIR_CACHE_MAGIC));
                     assert!(hit.digest == blaze_blake3::hash(hit.bytes.as_slice()));
                 }
             }
@@ -917,7 +951,7 @@ mod tests {
         let alloc = heap().alloc();
         assert!(decode_built_lir_in(b"", alloc).is_none());
         assert!(decode_built_lir_in(b"NOTLIR02\0\0\0\0\0\0\0\0", alloc).is_none());
-        assert!(decode_built_lir_in(b"BLZLIR02\x01\0\0", alloc).is_none());
+        assert!(decode_built_lir_in(BUILT_LIR_CACHE_MAGIC, alloc).is_none());
     }
 
     #[test]
@@ -956,7 +990,7 @@ mod tests {
             };
             let declared = DeclaredList::new_in(alloc);
             let mut out = Vec::new_in(alloc);
-            encode_built_lir_in(&built, &declared, alloc, &mut out).expect("encode BLZLIR02");
+            encode_built_lir_in(&built, &declared, alloc, &mut out).expect("encode BLZLIR03");
             out
         };
 

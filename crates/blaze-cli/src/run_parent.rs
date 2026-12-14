@@ -61,6 +61,7 @@ use blaze_hex::Hex;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ladder::body_ids::{self, BodyIds, DeclaredList, Form, How, Make, RowKind, Scratch, Unkeyed, Walk, WalkError};
 use blaze_ladder::code_records::{Builder, CodeKey, CodeRecordError, CodeStore, EntryError, NotEmitting, Settings, StoreError, TierName, content_key};
+use blaze_ladder::front2::program::WorldImage;
 use blaze_launch::wire::data::Datum;
 use blaze_ladder::run::make_one::{ByKind, LoweringCounts, MOST_WALKED, MakeSizes, MakeWatch, NamesRecords};
 use blaze_ladder::run::special::{self, Roots, RootsError, SpecialMade, StartHead, make_special, special_of};
@@ -77,7 +78,7 @@ use bstd::fs::{Content, Dir, Durable, FsError, ReadWrite};
 use bstd::path::{Path, PathError};
 use bstd::procs::Exit;
 
-use crate::code_pool::LIR_SCRATCH_FRAME_RESERVE;
+use crate::code_pool::{BUILT_LIR_CACHE_MAGIC, LIR_SCRATCH_FRAME_RESERVE, LirKeyCtx};
 use crate::guarded::Scratch as CapScratch;
 use crate::run_bytes::{Kept, Sent, SentWhy};
 use crate::run_ids::{NotRunnable, ReadableRunIds, Runnable};
@@ -915,20 +916,6 @@ pub(crate) trait Front: Publication {
     fn take_verified(&mut self, _maker: Option<&mut Self::Maker>) -> Option<crate::test_cache::VerifiedCache> {
         None
     }
-    /// Lowers `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR02` payload
-    /// appended to `out` (used by background opt tier-up for hot functions whose `BLZLIR02`
-    /// is not yet in CAS). Returns `false` when the front cannot or declines to lower LIR.
-    fn build_blzlir(
-        &self,
-        _maker: &mut Self::Maker,
-        _grant: &Runnable,
-        _tabled: ItemKey,
-        _name: &[u8],
-        _machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
-        _out: &mut AVec<'_, u8>,
-    ) -> bool {
-        false
-    }
     /// Checks CAS for an opt-compiled `CodeRecord` for `(symbol, base_key)` on first `Need`
     /// BEFORE falling back to the `-O0` JIT baseline entry. When present, appends the opt
     /// `CodeRecord` bytes to `out` and returns `true`.
@@ -965,11 +952,7 @@ pub(crate) trait Front: Publication {
     fn take_last_make(&self, _maker: &mut Self::Maker) -> Option<MakeSizes> {
         None
     }
-    /// Takes the most recently captured `BLZLIR02` side-car payload from `maker`, if any.
-    fn take_captured_lir(&self, _maker: &mut Self::Maker) -> Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>> {
-        None
-    }
-    /// Persists a `BLZLIR02` side-car payload (e.g. produced by a background prefetch worker) into
+    /// Persists a `BLZLIR03` side-car payload (e.g. produced by a background prefetch worker) into
     /// CAS under the exact key for `(symbol, tabled, under)` so tier-up hits in O(1).
     fn persist_captured_lir(&self, _ids: &Self::Ids, _symbol: CodeSymbol, _tabled: ItemKey, _under: CodeKey, _lir: &[u8]) {}
 }
@@ -979,6 +962,7 @@ pub(crate) trait Front: Publication {
 /// [`blaze_ladder::front2::program::lazy::SharedLazyFrontHandle`] with the main thread's maker.
 #[derive(Clone)]
 pub(crate) struct PrefetchContext<'h> {
+    pub(crate) world: Option<WorldImage<'h>>,
     pub root: &'h Dir<ReadWrite>,
     pub crates: crate::run_names::RunCrates<'h>,
     pub typed: crate::engine_body_record::SyncTypedFrom<'h>,
@@ -1014,6 +998,7 @@ fn prepare_publication<F: Front>(
 /// stepped). `heap` is the process's heap, where the head store's, the lazy program's tables, and
 /// shared front live (`'static`); `alloc` holds the roots; `watch` is told each stage begun.
 pub(crate) struct CommandFront<'h, 'c, 'r> {
+    pub(crate) world: Option<WorldImage<'h>>,
     root: &'h Dir<ReadWrite>,
     names: &'c mut dyn FnMut() -> Result<(NamesRecords<'h>, crate::run_names::RunCrates<'h>), ParentError>,
     ids: &'c mut dyn FnMut() -> Result<ReadableRunIds<'h>, ParentError>,
@@ -1076,6 +1061,7 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
         impl_shelf: Option<&'h dyn blaze_ladder::front2::buckets::ShelfSource>,
     ) -> CommandFront<'h, 'c, 'r> {
         CommandFront {
+            world: None,
             root,
             names,
             ids,
@@ -1148,10 +1134,6 @@ impl<'h> VerifiedRunMaker<'h> {
         self.inner.take_last_make()
     }
 
-    pub(crate) fn take_captured_lir(&mut self) -> Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>> {
-        self.inner.take_captured_lir()
-    }
-
     pub(crate) fn prefetch_context(&self) -> Option<PrefetchContext<'h>> {
         self.prefetch.clone()
     }
@@ -1187,7 +1169,7 @@ impl<'h> VerifiedRunMaker<'h> {
         Some((verified, shared))
     }
 
-    /// Lowers `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR02` payload
+    /// Lowers `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR03` payload
     /// (with full reached `declared` rows, byte-identical to `export_lto::encode_built_lir`)
     /// inside this maker's resettable bump frame, appending the encoded bytes into `out`.
     pub(crate) fn build_blzlir(
@@ -1343,10 +1325,10 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
             .clone();
         let builder_ref: &'h Builder = &*names.frame.alloc(self.builder);
         // `run_roots` start by the rule (`MakerStart::ByRule`): what `Maker::new` did, sealed
-        // through `CodePool::serial_maker_of_roots` (Rules 30, 73, 74). Cold Tier-0 compiles skip
-        // eager `EmitMode::Full` `BLZLIR02` deep-cloning; Tier-1 opt lowers LIR on demand only
+        // through `CodePool::serial_maker_of_roots_with_world` (Rules 30, 73, 74). Cold Tier-0 compiles skip
+        // eager `EmitMode::Full` `BLZLIR03` deep-cloning; Tier-1 opt lowers LIR on demand only
         // for promoted hot functions.
-        let inner = crate::code_pool::CodePool::serial_maker_of_roots(
+        let inner = crate::code_pool::CodePool::serial_maker_of_roots_with_world(
             names,
             start.maker_entry(),
             start,
@@ -1357,8 +1339,10 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
             None,
             None,
             tables,
+            self.world,
         );
         let prefetch = PrefetchContext {
+            world: self.world,
             root: self.root,
             crates,
             typed: self.typed.sync_over(*ids),
@@ -1465,18 +1449,6 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         maker.and_then(VerifiedRunMaker::take_verified).or_else(|| self.verified.take())
     }
 
-    fn build_blzlir(
-        &self,
-        maker: &mut VerifiedRunMaker<'h>,
-        grant: &Runnable,
-        tabled: ItemKey,
-        name: &[u8],
-        machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
-        out: &mut AVec<'_, u8>,
-    ) -> bool {
-        maker.build_blzlir(grant, tabled, name, machine, out)
-    }
-
     fn clock(&self) -> Option<blaze_core::wait::Monotonic> {
         Some(self.make_watch.clock)
     }
@@ -1491,10 +1463,6 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
 
     fn take_last_make(&self, maker: &mut VerifiedRunMaker<'h>) -> Option<MakeSizes> {
         maker.take_last_make()
-    }
-
-    fn take_captured_lir(&self, maker: &mut VerifiedRunMaker<'h>) -> Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>> {
-        maker.take_captured_lir()
     }
 
     fn item_text_bytes(&mut self, item: ItemKey) -> Option<usize> {
@@ -3188,7 +3156,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
     /// Finishes an in-flight pooled row (`symbol`) whose code `entry` was built by a Tier-0 worker.
     /// Stores the result in `self.ahead` (and puts it into `self.store` under its key), persists
-    /// an optional side-car `BLZLIR02` payload into CAS, appends newly discovered uncached direct
+    /// an optional side-car `BLZLIR03` payload into CAS, appends newly discovered uncached direct
     /// callees (PGO-weighted or bounded cold depth-2 wavefront) onto `out_callees`, and appends
     /// `HomeCodeStore`-hit callees onto `out_cached_ready` for immediate unsolicited publication.
     /// For `Speculative` rows, walk errors are held per-symbol in `self.held_errors`; for `Demand`
@@ -4033,7 +4001,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         Ok(())
     }
 
-    /// Fast, non-blocking O(1) CAS lookup for an already-persisted `BLZLIR02` payload when
+    /// Fast, non-blocking O(1) CAS lookup for an already-persisted `BLZLIR03` payload when
     /// `self.started` and `heavy` already exist and `sym` already has a row in the walk.
     /// NEVER calls `ensure`, `heavy`, `step`, or `build_blzlir` (strictly sub-millisecond).
     pub(crate) fn fetch_cached_blzlir<'m, StoreD: blaze_core::Driver>(
@@ -4056,14 +4024,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         if body.reads.is_empty() {
             return None;
         }
-        let lir_key = blaze_ladder::run::make_one::export_lto::built_lir_cache_key(
-            producer,
-            machine,
-            code,
-            base_key,
-            body.key.0,
-            body.reads,
-        );
+        let lir_key = LirKeyCtx::from_body(producer, machine, code, body)
+            .key_for(CodeKey(blaze_ids::ContentId(base_key)));
         let cas_key = blaze_cas::Key(blaze_ids::ContentId(lir_key));
         let held_lir = match lent.get(&cas_key) {
             Ok(Some(held_lir)) => held_lir,
@@ -4073,11 +4035,13 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 return None;
             }
         };
-        Some((held_lir.bytes, cas_key))
+        (held_lir.tag == blaze_keyed::kind::ReservedTag::Code.tag()
+            && held_lir.bytes.starts_with(BUILT_LIR_CACHE_MAGIC))
+            .then_some((held_lir.bytes, cas_key))
     }
 
     /// Prepares an owned, `Send` [`BlzlirJob`] descriptor for background `TierUpJob::LowerAndOptimize`
-    /// when `BLZLIR02` is not yet in CAS (never blocking the parent loop on LIR lowering).
+    /// when `BLZLIR03` is not yet in CAS (never blocking the parent loop on LIR lowering).
     /// Walks placed rows via `walk.begin` CAS hits if `sym` is not yet in `walk` (abandoning any
     /// `Begun::Make` immediately so no dangling `Making` row is left). Returns `None` if `sym` is
     /// not a runnable `Instance` (e.g. a special record or unchecked item).
@@ -4153,164 +4117,14 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
         let lir_cas_key = heavy_ref.ids.body_check(tabled).and_then(|body| {
             (!body.reads.is_empty()).then(|| {
-                blaze_ladder::run::make_one::export_lto::built_lir_cache_key(
-                    producer,
-                    machine,
-                    code,
-                    base_key,
-                    body.key.0,
-                    body.reads,
-                )
+                LirKeyCtx::from_body(producer, machine, code, body)
+                    .key_for(CodeKey(blaze_ids::ContentId(base_key)))
             })
         });
         let raw_name = started.walk.name(row);
         let mut name = Vec::with_capacity_in(raw_name.len(), shared);
         name.extend_from_slice(raw_name);
         Some(BlzlirJob { symbol: sym, base_key, tabled, name, proof, enclosers, lir_cas_key })
-    }
-
-    /// Fetches a cached `BLZLIR02` payload from `lent` CAS for hot instance `sym`, or lowers
-    /// `(tabled, name)` on demand into a verified, libm-prepared `BLZLIR02` payload, persists it
-    /// to `lent` CAS when keyed (non-empty body check reads), and returns a slice valid for `'t`
-    /// (borrowed zero-copy from `lent` on a CAS hit, or copied into `out_local` on a miss).
-    ///
-    /// Returns `(blzlir_bytes, cas_key)` where `cas_key` is `Some(key)` whenever a `BLZLIR02`
-    /// CAS record was read or written and should be rooted under the program's GC root.
-    #[cfg_attr(not(test), allow(dead_code, reason = "on-demand BLZLIR02 builder retained for tests; drive_tiered never blocks on synchronous build_blzlir"))]
-    #[expect(clippy::too_many_arguments, reason = "on-demand BLZLIR02 fetch/build: symbol, key inputs, CAS, and output arena")]
-    pub(crate) fn fetch_or_build_blzlir<'m, 't, StoreD: blaze_core::Driver>(
-        &mut self,
-        sym: [u8; 32],
-        base_key: [u8; 32],
-        producer: blaze_ladder::run::make_one::export_lto::LtoProducerId,
-        machine: blaze_ladder::run::make_one::export_lto::ExportLtoMachine,
-        lent: &'m blaze_cas::plain::Lent<StoreD, crate::store::plain_place::StoreAlloc>,
-        out_local: &blaze_mem::ArenaLocal<'t>,
-    ) -> Option<(&'t [u8], Option<blaze_cas::Key>)>
-    where
-        'm: 't,
-    {
-        let code = CodeSymbol(sym);
-        let has_row = self.started.as_ref().and_then(|s| s.walk.row_of(&code));
-        if has_row.is_none() {
-            if self.codes != Codes::Serial || !self.in_flight.is_empty() {
-                return None;
-            }
-            if self.placed.binary_search_by_key(&sym, |p| p.0).is_err() {
-                return None;
-            }
-            let started = match ensure(&mut self.started, &mut self.front, self.alloc) {
-                Ok(started) => started,
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::OptTierUp);
-                    return None;
-                }
-            };
-            let mut at = 0usize;
-            while started.walk.row_of(&code).is_none() && at < started.walk.len() {
-                if started.walk.how(at) == How::Waiting
-                    && let Some(cleared) = Cleared::placed(&started.walk, self.placed.as_slice(), at)
-                {
-                    let (WalkRow(r), _proof, Some(placed_key)) = cleared.into_placed_parts() else {
-                        at += 1;
-                        continue;
-                    };
-                    let rsym = started.walk.symbol(r).0;
-                    match started.walk.step_placed::<RunError>(
-                        r,
-                        placed_key,
-                        &*self.store,
-                        self.front.form(),
-                        MOST_WALKED,
-                        &mut started.scratch,
-                    ) {
-                        Ok(body_ids::PlacedStep::Stepped(_)) => {}
-                        Ok(body_ids::PlacedStep::Evicted { .. }) => {
-                            remove_placed(&mut self.placed, rsym);
-                            self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
-                            return None;
-                        }
-                        Err(why) => {
-                            bstd::error::ignored(why, Ignore::OptTierUp);
-                            return None;
-                        }
-                    }
-                }
-                at += 1;
-            }
-        }
-        let started = self.started.as_mut()?;
-        let row = started.walk.row_of(&code)?;
-        if started.walk.kind(row) != RowKind::Instance {
-            return None;
-        }
-        let tabled = started.walk.tabled(row);
-        let heavy = match heavy(&mut self.front, &mut started.heavy, &started.start) {
-            Ok(heavy) => heavy,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::OptTierUp);
-                return None;
-            }
-        };
-        let lir_key = heavy.ids.body_check(tabled).and_then(|body| {
-            (!body.reads.is_empty()).then(|| {
-                blaze_ladder::run::make_one::export_lto::built_lir_cache_key(
-                    producer,
-                    machine,
-                    code,
-                    base_key,
-                    body.key.0,
-                    body.reads,
-                )
-            })
-        });
-        if let Some(key) = lir_key {
-            let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-            match lent.get(&cas_key) {
-                Ok(Some(held_lir)) => return Some((held_lir.bytes, Some(cas_key))),
-                Ok(None) => {}
-                Err(why) => bstd::error::ignored(why, Ignore::OptTierUp),
-            }
-        }
-        let cleared = match Cleared::placed(&started.walk, self.placed.as_slice(), row) {
-            Some(cleared) => cleared,
-            None => match Cleared::gated(&started.walk, &heavy.ids, row) {
-                Ok(cleared) => cleared,
-                Err(why) => {
-                    bstd::error::ignored(why, Ignore::OptTierUp);
-                    return None;
-                }
-            },
-        };
-        let (_, proof) = cleared.into_parts();
-        let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
-        self.front.set_local_enclosers(&mut heavy.maker, enclosers);
-        let name = started.walk.name(row);
-        let Ok(out_frame) = bstd::mem::Frame::new(bstd::mem::Tag::Other) else {
-            return None;
-        };
-        let out_erased = blaze_own::Erased::new(&out_frame);
-        let mut encoded: AVec<'_, u8> = Vec::new_in(out_erased.handle());
-        if !self.front.build_blzlir(&mut heavy.maker, &proof, tabled, name, machine, &mut encoded)
-            || encoded.is_empty()
-        {
-            return None;
-        }
-        let mut persisted_key = None;
-        if let Some(key) = lir_key {
-            let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-            match lent.put(
-                &cas_key,
-                blaze_cas::plain::Namespace::LOCAL,
-                blaze_keyed::kind::ReservedTag::Code.tag(),
-                encoded.as_slice(),
-            ) {
-                Ok(_) => persisted_key = Some(cas_key),
-                Err(why) => bstd::error::ignored(why, Ignore::OptTierUp),
-            }
-        }
-        let copied: &'t [u8] = out_local.alloc_slice_copy(encoded.as_slice());
-        Some((copied, persisted_key))
     }
 
     /// Marks `groups` as already pre-loaded via a `WarmBootImage` (0 bytes sent over IPC),
@@ -6527,7 +6341,7 @@ fn find_osr_header_block(
 /// and emits a sealed `Opt` `CodeRecord` for `machine`.
 ///
 /// Extracts the sorted `LiveKey` rows directly from `fast_record`'s `loops`/`live` table, decodes
-/// `blzlir_bytes` (`BLZLIR02`), prepares libm/target lowering, builds the loop-entry variant via
+/// `blzlir_bytes` (`BLZLIR03`), prepares libm/target lowering, builds the loop-entry variant via
 /// `entry_variant`, verifies it, and emits via `emit_code_record_for_machine`. Returns
 /// `Some((record_id, code_bytes))`, or `None` if the header/live-map/LIR cannot form a valid OSR
 /// variant (never guessing or falling back).

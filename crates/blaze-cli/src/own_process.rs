@@ -56,7 +56,7 @@ use blaze_ladder::body_ids::{BodyIds, Form};
 #[cfg(test)]
 use blaze_ladder::code_records::CodeStore;
 use blaze_ladder::code_records::{Builder, CodeKey, EntryError, TierName, export_machine};
-use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, built_lir_cache_key};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId};
 use blaze_ladder::run::special::EntryForm;
 use blaze_launch::Slot;
 use blaze_launch::grants::{self, GrantsError, MOST_BYTES};
@@ -98,8 +98,8 @@ use bstd::procs::{
 use crate::boot_image::{SLOT_FLAG_NO_TIERUP, SLOT_FLAG_OPT, OptOverride, opt_digest_of};
 use crate::guarded::Scratch;
 use crate::code_pool::{
-    BLZLIR02_MAGIC, BlzlirBodyCache, CachedLirTierPool, CachedLirWork, CodePool, CompileError,
-    CompileRequest, CompileSuccess, DepBodyIrPool, DepBodyIrRecord, PoolClock, RunCratesSource,
+    BUILT_LIR_CACHE_MAGIC, BlzlirBodyCache, CachedLirTierPool, CachedLirWork, CodePool, CompileError,
+    CompileRequest, CompileSuccess, DepBodyIrPool, DepBodyIrRecord, LirKeyCtx, PoolClock, RunCratesSource,
     TierUpOutcome, TierUpWork, TieredJitError, TieredJitPool, WALK_END_WAIT,
     scan_blzlir_direct_callees,
 };
@@ -130,7 +130,7 @@ enum Ignore {
     /// An optional `BZEX01` warm-boot image build/load/materialize failed; execution proceeds via
     /// the standard lazy start-list path.
     WarmBootImageOptional,
-    /// An optional opt or `BLZLIR02` CAS lookup/put failed; execution continues at `-O0`.
+    /// An optional opt or `BLZLIR03` CAS lookup/put failed; execution continues at `-O0`.
     OptionalOptCas,
     /// An OSR request needs the baseline code record as input.
     OsrSourceUnavailable,
@@ -145,7 +145,7 @@ impl bstd::error::Why for Ignore {
             Ignore::KeptAfterRun => "kept-after-run: the program has ended and its status is the answer; the failure is said on stderr by name, and the next run builds or verifies what was not kept (the module doc: the list is a hint)",
             Ignore::Unsaid => "unsaid: a line to stderr failed while the run's own outcome was still to be returned; the run's error, or the first failed line when the run did not fail, is returned instead",
             Ignore::WarmBootImageOptional => "warm-boot-image-optional: building, loading, or materializing the optional BZEX01 warm-boot slab failed; the run proceeds via the standard lazy start-list path",
-            Ignore::OptionalOptCas => "optional-opt-cas: reading or writing an optional opt or BLZLIR02 cache record failed; the function runs at -O0 without it",
+            Ignore::OptionalOptCas => "optional-opt-cas: reading or writing an optional opt or BLZLIR03 cache record failed; the function runs at -O0 without it",
             Ignore::OsrSourceUnavailable => "osr-source-unavailable: the baseline code record could not be read, so this OSR request ends and the active loop continues",
             Ignore::WithdrawInFlight => "withdraw-in-flight: abandoning speculative in-flight walk jobs when switching to serial mode or after child exit failed; the run's own outcome is preserved",
         }
@@ -2573,7 +2573,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     }
-    // Collect any opt and captured BLZLIR02 CAS keys (plus actually-executed opt symbols for
+    // Collect any opt and captured BLZLIR03 CAS keys (plus actually-executed opt symbols for
     // weighted PGO — never polluting `BPG1` with unexecuted speculative publishes) before
     // dropping `lazy`.
     lazy.image_sources().0.collect_loaded_opt_keys(&mut opt_cas_keys);
@@ -3157,7 +3157,7 @@ const OPT_CODE_REC_DOMAIN: &str = blaze_ladder::place::CODE_DOMAIN;
 /// (wire/R2-CAS tag preserved for published std/bstd compatibility).
 const OPT_CODE_TAG: &[u8] = b"sota-tier-up-v2";
 /// Disambiguating tag inside [`opt_ptr_key_with_inlined`] for opt records that spliced one or
-/// more cross-function `BLZLIR02` callees (wire/R2-CAS tag preserved for published std/bstd
+/// more cross-function `BLZLIR03` callees (wire/R2-CAS tag preserved for published std/bstd
 /// compatibility; Rule 21: disjoint from non-inlined records and covers every inlined callee's
 /// `(symbol, blzlir_digest)`).
 const OPT_INLINED_CODE_TAG: &[u8] = b"sota-tier-up-v2-inlined";
@@ -3176,11 +3176,11 @@ const MAX_OPT_INLINED_DEPS: usize = 256;
 /// Maximum direct callees probed from CAS per Tier-1 opt dispatch to warm [`BlzlirBodyCache`] (Rule 18).
 const MAX_TIER1_CALLEE_PROBES: usize = 32;
 /// Secondary CAS pointer domain mapping `(symbol, base_code_key, producer, isa, features)` to a
-/// persisted `BLZLIR02` record so warm `BZEX01` runs hit `BLZLIR02` in O(1) with zero front-end work.
+/// persisted `BLZLIR03` record so warm `BZEX01` runs hit `BLZLIR03` in O(1) with zero front-end work.
 const BLZLIR_BASE_PTR_DOMAIN: &str = "blaze-cli blzlir by base key 1";
 
 /// Deterministic CAS pointer key from `(symbol, base_key, producer, isa, features)` to a
-/// persisted `BLZLIR02` record (Rule 21: covers schema, producer, target ISA/features, symbol, and
+/// persisted `BLZLIR03` record (Rule 21: covers schema, producer, target ISA/features, symbol, and
 /// full `-O0` base code key).
 fn blzlir_base_ptr_key(
     symbol: [u8; 32],
@@ -3203,7 +3203,7 @@ fn blzlir_base_ptr_key(
     CasKey(h.finish())
 }
 
-/// Looks up a persisted `BLZLIR02` payload in CAS via [`blzlir_base_ptr_key`] without touching
+/// Looks up a persisted `BLZLIR03` payload in CAS via [`blzlir_base_ptr_key`] without touching
 /// the front end or `BodyIds` (works on 100% warm `BZEX01` runs in O(1)).
 fn load_blzlir_by_base_key<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
@@ -3231,7 +3231,7 @@ fn load_blzlir_by_base_key<'m, D: Driver>(
             return None;
         }
     };
-    held.bytes.starts_with(BLZLIR02_MAGIC).then_some((held.bytes, ptr, rec))
+    held.bytes.starts_with(BUILT_LIR_CACHE_MAGIC).then_some((held.bytes, ptr, rec))
 }
 
 /// Portable baseline [`ExportLtoMachine`] for `isa` (no M4-only extensions like SME/SME2/CSSC/SHA3)
@@ -3251,8 +3251,8 @@ pub(crate) fn portable_opt_machine(isa: Isa) -> ExportLtoMachine {
 /// Wraps a [`Front`] to:
 /// 1. Serve CAS-cached opt `CodeRecord`s on first `Need` BEFORE falling back to `-O0` baseline
 ///    entries (`Front::opt_record_for`), keeping crash trap decoding working (`Front::read_opt_record`);
-/// 2. Persist side-car `BLZLIR02` captured during `Up::Need` / prefetch compilation into CAS under
-///    both `built_lir_cache_key` and `blzlir_base_ptr_key` so background opt tier-up hits in O(1)
+/// 2. Persist side-car `BLZLIR03` captured during `Up::Need` / prefetch compilation into CAS under
+///    both `LirKeyCtx::key_for` and `blzlir_base_ptr_key` so background opt tier-up hits in O(1)
 ///    with zero front-end work.
 struct TierUpFront<'a, 'l, F, D: Driver> {
     inner: F,
@@ -3325,7 +3325,7 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
     }
 
     fn persist_blzlir_bytes(&self, symbol: CodeSymbol, base_key: [u8; 32], lir_key: [u8; 32], lir_bytes: &[u8]) {
-        if !lir_bytes.starts_with(BLZLIR02_MAGIC) {
+        if !lir_bytes.starts_with(BUILT_LIR_CACHE_MAGIC) {
             return;
         }
         let cas_key = CasKey(ContentId(lir_key));
@@ -3414,9 +3414,9 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         under: CodeKey,
         builder: &Builder,
     ) {
-        // Cold Tier-0 compiles do NOT eagerly deep-clone/encode/persist `BLZLIR02` into CAS:
+        // Cold Tier-0 compiles do NOT eagerly deep-clone/encode/persist `BLZLIR03` into CAS:
         // Tier-1 opt workers lower LIR on demand ONLY for hot functions promoted past
-        // `TIER_UP_CALL_THRESHOLD` (or proactive PGO), persisting `BLZLIR02` once there.
+        // `TIER_UP_CALL_THRESHOLD` (or proactive PGO), persisting `BLZLIR03` once there.
         self.inner.record_made(maker, ids, symbol, tabled, name, entry, under, builder);
     }
 
@@ -3446,18 +3446,6 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
 
     fn take_verified(&mut self, maker: Option<&mut Self::Maker>) -> Option<crate::test_cache::VerifiedCache> {
         self.inner.take_verified(maker)
-    }
-
-    fn build_blzlir(
-        &self,
-        maker: &mut Self::Maker,
-        grant: &crate::run_ids::Runnable,
-        tabled: ItemKey,
-        name: &[u8],
-        machine: ExportLtoMachine,
-        out: &mut AVec<'_, u8>,
-    ) -> bool {
-        self.inner.build_blzlir(maker, grant, tabled, name, machine, out)
     }
 
     fn opt_record_for(&mut self, symbol: WireSymbol, base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
@@ -3516,15 +3504,11 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
         self.inner.take_last_make(maker)
     }
 
-    fn take_captured_lir(&self, maker: &mut Self::Maker) -> Option<blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>> {
-        self.inner.take_captured_lir(maker)
-    }
-
     fn persist_captured_lir(&self, ids: &Self::Ids, symbol: CodeSymbol, tabled: ItemKey, under: CodeKey, lir: &[u8]) {
         if let Some(body) = ids.body_check(tabled)
             && !body.reads.is_empty()
         {
-            let key = built_lir_cache_key(self.producer, self.machine, symbol, under.0.0, body.key.0, body.reads);
+            let key = LirKeyCtx::from_body(self.producer, self.machine, symbol, body).key_for(under);
             self.persist_blzlir_bytes(symbol, under.0.0, key, lir);
             self.blzlir_keys.borrow_mut().insert(symbol.0, key);
         }
@@ -4011,29 +3995,54 @@ fn record_loaded_slot_flags<'id, A: Allocator>(
     }
 }
 
+enum OptPointer {
+    Code,
+    InlinedCode,
+    Dependencies,
+}
+
+impl OptPointer {
+    fn hasher(self, symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> Hasher {
+        let (domain, tag) = match self {
+            Self::Code => (OPT_CODE_KEY_DOMAIN, OPT_CODE_TAG),
+            Self::InlinedCode => (OPT_CODE_KEY_DOMAIN, OPT_INLINED_CODE_TAG),
+            Self::Dependencies => (OPT_DEPS_PTR_DOMAIN, OPT_INLINED_CODE_TAG),
+        };
+        let mut h = Hasher::new(domain);
+        h.part(tag);
+        h.part(&symbol);
+        h.part(&base_code_key);
+        let os_byte: u8 = match isa.os {
+            Os::MacOs => 1,
+            Os::Linux => 2,
+        };
+        // The manifest wire format omits both the tier and the optional x86_64 part.
+        match self {
+            Self::Dependencies => {
+                h.part(&[os_byte, u8::from(isa.lse)]);
+            }
+            Self::Code | Self::InlinedCode => {
+                let tier_byte: u8 = match TierName::Optimizer {
+                    TierName::Reference => 0,
+                    TierName::Fast => 1,
+                    TierName::Optimizer => 2,
+                };
+                h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
+                if isa.arch == blaze_emit::Arch::X86_64 {
+                    h.part(b"x86_64");
+                }
+            }
+        }
+        h.part(&features.to_le_bytes());
+        h
+    }
+}
+
 /// Deterministic, input-complete CAS key for an opt-tiered `CodeRecord` (Rule 21),
 /// covering `symbol`, the full `-O0` `base_code_key` (body, reads, ground types, edition,
 /// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimizer`.
 pub(crate) fn opt_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
-    let os_byte: u8 = match isa.os {
-        Os::MacOs => 1,
-        Os::Linux => 2,
-    };
-    let tier_byte: u8 = match TierName::Optimizer {
-        TierName::Reference => 0,
-        TierName::Fast => 1,
-        TierName::Optimizer => 2,
-    };
-    let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
-    h.part(OPT_CODE_TAG);
-    h.part(&symbol);
-    h.part(&base_code_key);
-    h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
-    if isa.arch == blaze_emit::Arch::X86_64 {
-        h.part(b"x86_64");
-    }
-    h.part(&features.to_le_bytes());
-    CasKey(h.finish())
+    CasKey(OptPointer::Code.hasher(symbol, base_code_key, isa, features).finish())
 }
 
 /// Rule 21 input-complete CAS key for an opt-tiered `CodeRecord` that spliced cross-function
@@ -4053,24 +4062,7 @@ pub(crate) fn opt_ptr_key_with_inlined(
     if inlined_callees.is_empty() {
         return opt_ptr_key(symbol, base_code_key, isa, features);
     }
-    let os_byte: u8 = match isa.os {
-        Os::MacOs => 1,
-        Os::Linux => 2,
-    };
-    let tier_byte: u8 = match TierName::Optimizer {
-        TierName::Reference => 0,
-        TierName::Fast => 1,
-        TierName::Optimizer => 2,
-    };
-    let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
-    h.part(OPT_INLINED_CODE_TAG);
-    h.part(&symbol);
-    h.part(&base_code_key);
-    h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
-    if isa.arch == blaze_emit::Arch::X86_64 {
-        h.part(b"x86_64");
-    }
-    h.part(&features.to_le_bytes());
+    let mut h = OptPointer::InlinedCode.hasher(symbol, base_code_key, isa, features);
     let count_u32 = u32::try_from(inlined_callees.len()).unwrap_or(u32::MAX);
     h.part(&count_u32.to_le_bytes());
     for &(callee_sym, callee_digest) in inlined_callees {
@@ -4087,17 +4079,7 @@ pub(crate) fn opt_deps_ptr_key(
     isa: Isa,
     features: u64,
 ) -> CasKey {
-    let os_byte: u8 = match isa.os {
-        Os::MacOs => 1,
-        Os::Linux => 2,
-    };
-    let mut h = Hasher::new(OPT_DEPS_PTR_DOMAIN);
-    h.part(OPT_INLINED_CODE_TAG);
-    h.part(&symbol);
-    h.part(&base_code_key);
-    h.part(&[os_byte, u8::from(isa.lse)]);
-    h.part(&features.to_le_bytes());
-    CasKey(h.finish())
+    CasKey(OptPointer::Dependencies.hasher(symbol, base_code_key, isa, features).finish())
 }
 
 /// One verified cross-function callee dependency persisted in a `BZS1` opt inline-deps manifest.
@@ -4421,17 +4403,17 @@ enum TierUpDispatch<'t> {
 
 /// Controls whether Tier-1 opt dispatch may wake a cold front end to run full MIR/LIR lowering
 /// (`TierUpDispatch::LowerAndOptimize`), or must restrict itself to O(1) CAS hits (`opt` and
-/// `BLZLIR02` `FromCachedLir`) (Rules 60, 73, 86).
+/// `BLZLIR03` `FromCachedLir`) (Rules 60, 73, 86).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TierUpLoweringPolicy {
     /// Zero-frontend policy for proactive PGO (startup and post-compile): serve opt CAS hits and
-    /// `BLZLIR02` `FromCachedLir` hits only; never call `lazy.begin_blzlir_job(...)` and never
+    /// `BLZLIR03` `FromCachedLir` hits only; never call `lazy.begin_blzlir_job(...)` and never
     /// mark CAS-absent symbols `no_tierup` so an actual runtime `TierUpUp::Request` can still
     /// promote them when the current invocation executes them hotly.
     CachedOnly,
     /// Full lowering policy for actual runtime `TierUpUp::Request` frames from the running child:
     /// falls through to `lazy.begin_blzlir_job(...)` -> `TierUpDispatch::LowerAndOptimize` when
-    /// neither opt nor `BLZLIR02` is in CAS.
+    /// neither opt nor `BLZLIR03` is in CAS.
     AllowFrontendLower,
 }
 
@@ -4459,7 +4441,7 @@ trait TieredPool<'r, 'a, 'm, 't, F: Front, StoreD: Driver> {
     fn wake_pipe(&self) -> Option<&WakePipe> {
         None
     }
-    /// Optional shared bounded `BLZLIR02` body cache backing Tier-1 opt cross-function
+    /// Optional shared bounded `BLZLIR03` body cache backing Tier-1 opt cross-function
     /// `inline_guided_with_cache`.
     fn blzlir_cache(&self) -> Option<&BlzlirBodyCache> {
         None
@@ -4483,7 +4465,7 @@ fn build_pool_backing<'h, 'b>(
 where
     'h: 'b,
 {
-    // Cold Tier-0 workers run with `lto_lir_mode: None` (no eager `EmitMode::Full` `BLZLIR02`
+    // Cold Tier-0 workers run with `lto_lir_mode: None` (no eager `EmitMode::Full` `BLZLIR03`
     // deep-clone on every cold function); Tier-1 opt workers lower LIR on demand ONLY for hot
     // functions promoted past `TIER_UP_CALL_THRESHOLD` or proactive PGO.
     let source = RunCratesSource::new(
@@ -4498,7 +4480,8 @@ where
         None,
         true,
         pctx.heap,
-    );
+    )
+    .with_world_image(pctx.world);
     PoolBacking { source, shared_front: pctx.shared_front.clone() }
 }
 
@@ -4940,11 +4923,11 @@ fn append_osr_ready(
 }
 
 /// Compiles a mid-loop OSR variant for `(symbol, header)` from the published fast `CodeRecord`'s
-/// `loops`/`live` table and cached `BLZLIR02` via `run_parent::compile_osr_variant_in` (which uses
+/// `loops`/`live` table and cached `BLZLIR03` via `run_parent::compile_osr_variant_in` (which uses
 /// `blaze_lir::loop_entry::entry_variant`), then resolves any late-bound source-position values.
 #[expect(
     clippy::too_many_arguments,
-    reason = "parent OSR compiler reads published fast record, BLZLIR02 cache/CAS, machine config, and resolves position values"
+    reason = "parent OSR compiler reads published fast record, BLZLIR03 cache/CAS, machine config, and resolves position values"
 )]
 fn compile_osr_ready_payload<'r, 'a, 'm, F: Front, StoreD: Driver>(
     symbol: [u8; 32],
@@ -5874,13 +5857,13 @@ where
                 );
                 dock.finish();
 
-                // Persist any opt / BLZLIR02 / worker typed-batch records finished while the child
+                // Persist any opt / BLZLIR03 / worker typed-batch records finished while the child
                 // was exiting before shutting down the pool so `BZEX01` and post-run roots keep them.
                 // When Tier-1 opt jobs were actually dispatched in flight (`tier_up_in_flight > 0`),
                 // close worker inboxes first and drain `tier_up_done` up to `POST_EXIT_TIER_UP_DRAIN`
                 // (250 ms, Rule 18 bounded; 0 ms on 100% warm runs) so short CLI runs persist opt,
                 // then cooperatively stop remaining workers via `join_and_drain` so NO completed
-                // opt or captured `BLZLIR02` outcome is ever discarded on shutdown.
+                // opt or captured `BLZLIR03` outcome is ever discarded on shutdown.
                 let mut remaining_tier_up = live_pool.tier_up_in_flight;
                 let pool_opt = live_pool.pool.take();
                 let cached_opt = live_pool.cached_lir_pool.take();
@@ -6019,7 +6002,7 @@ where
 
 /// Resolves a Tier-1 opt tier-up dispatch payload for `(slot, sym, base_key)` without blocking
 /// the parent thread on LIR lowering:
-/// - O(1) `BLZLIR02` CAS hit -> warms [`BlzlirBodyCache`] (root + bounded CAS-cached direct callees)
+/// - O(1) `BLZLIR03` CAS hit -> warms [`BlzlirBodyCache`] (root + bounded CAS-cached direct callees)
 ///   and returns `TierUpDispatch::FromCachedLir`
 /// - Otherwise -> `lazy.begin_blzlir_job(...)` -> `TierUpDispatch::LowerAndOptimize` (background worker!)
 #[expect(clippy::too_many_arguments, reason = "non-blocking Tier-1 opt job preparation over CAS, Lazy, Needs, and BlzlirBodyCache")]
@@ -8234,9 +8217,9 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let encoded = test_leaf_blzlir(alloc);
-        assert!(decode_built_lir_in(encoded.as_slice(), alloc).is_some(), "BLZLIR02 round-trip must decode");
+        assert!(decode_built_lir_in(encoded.as_slice(), alloc).is_some(), "BLZLIR03 round-trip must decode");
 
-        // Stage non-CAS `BLZLIR02` bytes in `tier_arena` (lifetime `'t`), send via `TierUpWork<'t>`,
+        // Stage non-CAS `BLZLIR03` bytes in `tier_arena` (lifetime `'t`), send via `TierUpWork<'t>`,
         // compile to a verified opt `CodeRecord`, save to CAS, and reload cleanly.
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
         let producer_local = tier_arena.local();
@@ -8276,7 +8259,7 @@ mod tests {
         let worker_out = tier_arena.local();
         let (record_id, code_bytes) =
             compile_blzlir_to_opt_in(blzlir_bytes, machine, &mut worker_frame, &worker_out)
-                .expect("opt compilation of arena BLZLIR02 must succeed");
+                .expect("opt compilation of arena BLZLIR03 must succeed");
         assert_eq!(blaze_blake3::hash(code_bytes), record_id);
         let view = read_record(code_bytes).expect("sealed opt bzcode10 record");
         assert_eq!(view.position_slots(), 0);
@@ -8306,9 +8289,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_or_build_blzlir_caches_in_cas_and_hits_warm_without_relowering() {
-        use core::cell::Cell;
-
+    fn blzlir_job_persists_for_warm_lookup_without_relowering() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
         use blaze_core::FileName;
         use blaze_core::sim::{Faults, Sim};
@@ -8385,7 +8366,7 @@ mod tests {
             type Error = LadderRunError;
             type Grant = crate::code_pool::PoolGrant<Runnable>;
             fn make(&mut self, _: &Self::Grant, _: ItemKey, _: &[u8], _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
-                unreachable!("on-demand BLZLIR02 test does not invoke -O0 make")
+                unreachable!("on-demand BLZLIR03 test does not invoke -O0 make")
             }
             fn make_static(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), LadderRunError> {
                 unreachable!()
@@ -8398,18 +8379,16 @@ mod tests {
             }
         }
 
-        struct StubFront<'b> {
+        struct StubFront {
             root_name: [u8; 20],
             root_sym: [u8; 32],
-            blzlir: &'b [u8],
-            builds: &'b Cell<usize>,
         }
-        impl Publication for StubFront<'_> {
+        impl Publication for StubFront {
             fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
                 Ok(false)
             }
         }
-        impl Front for StubFront<'_> {
+        impl Front for StubFront {
             type Start = StubStart;
             type Ids = StubIds;
             type Maker = StubMaker;
@@ -8422,27 +8401,10 @@ mod tests {
             fn maker(&mut self, _start: &StubStart, _ids: &StubIds) -> Result<StubMaker, ParentError> {
                 Ok(StubMaker)
             }
-            fn build_blzlir(
-                &self,
-                _maker: &mut StubMaker,
-                _grant: &Runnable,
-                tabled: ItemKey,
-                _name: &[u8],
-                _machine: ExportLtoMachine,
-                out: &mut AVec<'_, u8>,
-            ) -> bool {
-                if tabled.0 != ROOT_ITEM {
-                    return false;
-                }
-                self.builds.set(self.builds.get() + 1);
-                out.clear();
-                out.extend_from_slice(self.blzlir);
-                true
-            }
         }
 
         let alloc = blaze_own::testing::heap().alloc();
-        let encoded = test_leaf_blzlir(alloc);
+        let shared = blaze_own::testing::heap().shared();
         let mut root_name = [0u8; 20];
         root_name[..16].copy_from_slice(&ROOT_ITEM.to_le_bytes());
         let root_sym = blaze_ladder::symbols::fn_symbol_of_name(&root_name).0;
@@ -8476,15 +8438,11 @@ mod tests {
         };
 
         let tier_arena = Arena::new(bstd::mem::Tag::Other);
-        let tier_local = tier_arena.local();
         let base_key = [0x99u8; 32];
 
-        // 1. Cold run: `fetch_or_build_blzlir` lowers on demand, persists `BLZLIR02` into CAS,
-        //    copies into `tier_arena`, and produces bytes that compile cleanly to opt.
-        let cold_builds = Cell::new(0usize);
         let mut cold_store = MemoryStore::new_in(alloc);
         let cold_front = TierUpFront::new(
-            StubFront { root_name, root_sym, blzlir: encoded.as_slice(), builds: &cold_builds },
+            StubFront { root_name, root_sym },
             &lent,
             isa,
             machine,
@@ -8494,20 +8452,30 @@ mod tests {
         let mut cold_lazy = Lazy::new(&cx, cold_front, RecordsDir { cx: &cx, dir: &root_dir }, &mut cold_store, builder, alloc);
         let _ = cold_lazy.head().expect("cold head");
 
-        let (cold_bytes, cold_cas_key) = cold_lazy
-            .fetch_or_build_blzlir(root_sym, base_key, producer_bytes, machine, &lent, &tier_local)
-            .expect("cold fetch_or_build_blzlir must build BLZLIR02");
-        assert_eq!(cold_builds.get(), 1, "cold miss must lower exactly once");
+        let job = cold_lazy
+            .begin_blzlir_job(root_sym, base_key, producer_bytes, machine, shared)
+            .expect("runnable root");
+        assert_eq!(job.tabled.0, ROOT_ITEM);
+        assert_eq!(job.name.as_slice(), root_name.as_slice());
+        assert!(cold_lazy.fetch_cached_blzlir(root_sym, base_key, producer_bytes, machine, &lent).is_none());
+
+        // Publish a worker result using the descriptor's exact key and base pointer.
+        let lir_key = job.lir_cas_key.expect("keyed body");
+        let encoded = test_leaf_blzlir(alloc);
+        cold_lazy.image_sources().0.persist_blzlir_bytes(
+            CodeSymbol(job.symbol), job.base_key, lir_key, encoded.as_slice(),
+        );
+        let (cold_bytes, _, cas_key) = load_blzlir_by_base_key(
+            &lent, root_sym, base_key, producer_bytes, isa, machine.features,
+        ).expect("base pointer resolves to persisted worker result");
+        assert_eq!(cas_key, CasKey(ContentId(lir_key)));
         assert_eq!(cold_bytes, encoded.as_slice());
-        let cas_key = cold_cas_key.expect("keyed body must persist BLZLIR02 to CAS");
-        let stored = lent.get(&cas_key).expect("cas get").expect("BLZLIR02 present in CAS");
-        assert_eq!(stored.bytes, encoded.as_slice());
 
         let mut worker_frame = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
         let worker_out = tier_arena.local();
         let (record_id, opt_bytes) =
             compile_blzlir_to_opt_in(cold_bytes, machine, &mut worker_frame, &worker_out)
-                .expect("opt compilation from cold on-demand BLZLIR02 must succeed");
+                .expect("opt compilation from cold on-demand BLZLIR03 must succeed");
         assert_eq!(blaze_blake3::hash(opt_bytes), record_id);
         let ptr = opt_ptr_key(root_sym, base_key, isa, machine.features);
         let _ = save_opt_cas(&lent, ptr, opt_bytes).expect("save opt CAS");
@@ -8516,17 +8484,14 @@ mod tests {
         // Unknown symbol returns `None` without lowering.
         assert!(
             cold_lazy
-                .fetch_or_build_blzlir([0xee; 32], base_key, producer_bytes, machine, &lent, &tier_local)
+                .begin_blzlir_job([0xee; 32], base_key, producer_bytes, machine, shared)
                 .is_none()
         );
-        assert_eq!(cold_builds.get(), 1);
 
-        // 2. Warm run (fresh `Lazy`, empty `blzlir_keys`): hits persisted `BLZLIR02` in CAS in O(1)
-        //    with ZERO re-lowering (`warm_builds == 0`).
-        let warm_builds = Cell::new(0usize);
+        // Initialize body IDs for a fresh walk, without dispatching another worker.
         let mut warm_store = MemoryStore::new_in(alloc);
         let warm_front = TierUpFront::new(
-            StubFront { root_name, root_sym, blzlir: encoded.as_slice(), builds: &warm_builds },
+            StubFront { root_name, root_sym },
             &lent,
             isa,
             machine,
@@ -8534,13 +8499,14 @@ mod tests {
             alloc,
         );
         let mut warm_lazy = Lazy::new(&cx, warm_front, RecordsDir { cx: &cx, dir: &root_dir }, &mut warm_store, builder, alloc);
-        let _ = warm_lazy.head().expect("warm head");
-
+        let warm_job = warm_lazy
+            .begin_blzlir_job(root_sym, base_key, producer_bytes, machine, shared)
+            .expect("warm root");
+        assert_eq!(warm_job.lir_cas_key, Some(lir_key));
         let (warm_bytes, warm_cas_key) = warm_lazy
-            .fetch_or_build_blzlir(root_sym, base_key, producer_bytes, machine, &lent, &tier_local)
-            .expect("warm fetch_or_build_blzlir must hit CAS");
-        assert_eq!(warm_builds.get(), 0, "warm CAS hit must not re-lower");
-        assert_eq!(warm_cas_key, Some(cas_key));
+            .fetch_cached_blzlir(root_sym, base_key, producer_bytes, machine, &lent)
+            .expect("warm keyed lookup must hit CAS");
+        assert_eq!(warm_cas_key, cas_key);
         assert_eq!(warm_bytes, encoded.as_slice());
     }
 
@@ -9080,7 +9046,7 @@ mod tests {
         lazy.make_by(run_parent::Codes::Pooled);
 
         // Pre-populate `needs` with `M_A` already published with a known `CodeKey`, and seed its
-        // `BLZLIR02` in CAS so proactive PGO promotion dispatches `FromCachedLir` at startup!
+        // `BLZLIR03` in CAS so proactive PGO promotion dispatches `FromCachedLir` at startup!
         let a_sym = sym_of(M_A);
         let a_base_key = [0x42u8; 32];
         let a_rec = RecordId(blaze_blake3::hash(&M_A.to_le_bytes()));
@@ -9115,7 +9081,7 @@ mod tests {
         }
         assert_eq!(needs.symbol_slot_key(&a_sym), Some((Slot(0), CodeKey(ContentId(a_base_key)))));
 
-        // Persist `BLZLIR02` under `blzlir_base_ptr_key` so proactive PGO finds it in O(1).
+        // Persist `BLZLIR03` under `blzlir_base_ptr_key` so proactive PGO finds it in O(1).
         let lir_key = blaze_blake3::hash(leaf_blzlir);
         lazy.image_sources().0.persist_blzlir_bytes(CodeSymbol(a_sym), a_base_key, lir_key, leaf_blzlir);
 
@@ -10933,10 +10899,10 @@ mod tests {
 
     /// Regression DST for the 1.3–10 s warm JIT startup/teardown bug (`bfind --version`):
     /// - When a warm `Held::Today` run (`lazy.is_cold() == true`) has PGO-hot symbols in `BPG1`
-    ///   that lack both opt CAS and `BLZLIR02` CAS, startup proactive PGO MUST NOT wake the cold
+    ///   that lack both opt CAS and `BLZLIR03` CAS, startup proactive PGO MUST NOT wake the cold
     ///   front end (`lazy.is_cold()` stays `true`), MUST dispatch 0 `LowerAndOptimize` jobs, and
     ///   MUST NOT falsely mark those symbols `no_tierup`.
-    /// - A sibling PGO-hot symbol WITH `BLZLIR02` in CAS still promotes proactively via
+    /// - A sibling PGO-hot symbol WITH `BLZLIR03` in CAS still promotes proactively via
     ///   `FromCachedLir` while keeping `lazy.is_cold() == true`.
     /// - When the child actually executes the uncached symbol hotly and sends `TierUpUp::Request`,
     ///   `TierUpLoweringPolicy::AllowFrontendLower` engages and promotes it on demand.
@@ -11216,7 +11182,7 @@ mod tests {
         let mut lazy = Lazy::new(&cx, front, folder, &mut code_store, builder, alloc);
         lazy.make_by(run_parent::Codes::Pooled);
 
-        // Pre-place BOTH hot PGO symbols, but seed `BLZLIR02` ONLY for `M_CACHED`.
+        // Pre-place BOTH hot PGO symbols, but seed `BLZLIR03` ONLY for `M_CACHED`.
         let cached_sym = sym_of(M_CACHED);
         let uncached_sym = sym_of(M_UNCACHED);
         let cached_base = [0x51u8; 32];
@@ -11332,7 +11298,7 @@ mod tests {
             )
         });
         assert!(still_cold, "startup proactive PGO MUST keep warm run front end 100% cold");
-        assert!(promoted_cached, "BLZLIR02-cached hot symbol must still proactively promote");
+        assert!(promoted_cached, "BLZLIR03-cached hot symbol must still proactively promote");
         assert!(!promoted_uncached, "uncached hot symbol must not trigger startup LowerAndOptimize");
         assert!(!uncached_no_tierup, "skipped startup proactive symbol must NOT be poisoned as no_tierup");
         assert_eq!(pool.cached_dispatches, 1);
@@ -11466,7 +11432,7 @@ mod tests {
                 panic!("scope.join: {err:?}");
             }
             assert_eq!(drained, 1, "completed cached-LIR Tier-1 outcome must be delivered exactly once");
-            assert!(got_compiled, "leaf BLZLIR02 must compile cleanly to opt without any front end");
+            assert!(got_compiled, "leaf BLZLIR03 must compile cleanly to opt without any front end");
         });
         assert_eq!(exit.0.0, 0);
     }

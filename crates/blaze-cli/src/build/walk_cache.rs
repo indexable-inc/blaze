@@ -11,11 +11,12 @@ use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
-use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, built_lir_cache_key};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId};
 use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
 
+pub(super) use crate::code_pool::LirKeyCtx;
 use crate::code_pool::{DepBodyIrRecord, PoolGrant, SerialMaker, VerifyCandidate};
 use crate::code_store::HomeCodeStore;
 use crate::{CliError, run_package};
@@ -131,8 +132,8 @@ pub(super) fn keep_export_roots<D: blaze_core::Driver>(
     ExportRootsKept { program, toolchain }
 }
 
-/// Selects the target [`ExportLtoMachine`] shared identically by `export_walk` (for `BLZLIR02`
-/// preparation and keying) and `run_export_lto_phase` (for `BLZLIR02` lookup and opt emission).
+/// Selects the target [`ExportLtoMachine`] shared identically by `export_walk` (for `BLZLIR03`
+/// preparation and keying) and `run_export_lto_phase` (for `BLZLIR03` lookup and opt emission).
 ///
 /// Always emits portable baseline features for standalone AOT exports (`blaze build
 /// --aot-experimental`) so binaries built on newer Apple Silicon (e.g. M4/M5 with
@@ -150,7 +151,7 @@ pub(super) fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
     batches: &mut Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>>,
     dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
-    frame: &Frame,
+    _frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     if batches.is_empty() {
@@ -198,7 +199,7 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
     puts: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
     dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
-    frame: &Frame,
+    _frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
     if puts.is_empty() {
@@ -235,34 +236,6 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
             blaze_ladder::code_records::CodeClass::Program => with alloc = heap.alloc() { dep_typed_program.push(put.key) },
             blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
                 with alloc = heap.alloc() { dep_typed_toolchain.push(put.key); }
-            }
-            blaze_ladder::code_records::CodeClass::Toolchain => {}
-        }
-    }
-    Ok(())
-}
-
-/// Persists a parallel export worker's newly typechecked dependency/toolchain `Checked` records
-/// into `lent` and records program-class hits/writes and newly written toolchain keys for closing
-/// GC root registration.
-pub(super) fn persist_worker_typed_batch<'a, D: blaze_core::Driver>(
-    lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
-    batch: Option<crate::engine_body_record::WorkerTypedBatch>,
-    dep_typed_program: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
-    dep_typed_toolchain: &mut crate::guarded::Scratch<'a, blaze_cas::Key>,
-    heap: &'static blaze_own::Heap,
-) -> Result<(), CliError> {
-    let Some(batch) = batch else { return Ok(()) };
-    with alloc = heap.alloc() { dep_typed_program.extend_from_slice(batch.hit_program.as_slice()); }
-    with alloc = heap.alloc() { dep_typed_toolchain.extend_from_slice(batch.hit_toolchain.as_slice()); }
-    for put in batch.puts {
-        let cas_key = blaze_cas::Key(put.key.0);
-        let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice())
-            .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
-        match put.class {
-            blaze_ladder::code_records::CodeClass::Program => with alloc = heap.alloc() { dep_typed_program.push(cas_key) },
-            blaze_ladder::code_records::CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => {
-                with alloc = heap.alloc() { dep_typed_toolchain.push(cas_key); }
             }
             blaze_ladder::code_records::CodeClass::Toolchain => {}
         }
@@ -325,7 +298,7 @@ pub(super) fn checkpoint_export_roots<D: blaze_core::Driver>(
             .commit_and_pin(sentinel)
             .map_err(|why| box_err(ExportCliError::KeepCode(why), heap))?;
         // If `commit_and_pin` adopted an external manifest flip (e.g. concurrent `blaze gc`
-        // swept an unrooted pre-existing `BLZLIR02` or `BLZLRS01` segment between the initial
+        // swept an unrooted pre-existing `BLZLIR03` or `BLZLRS01` segment between the initial
         // `ensure_persisted` and the closing root commit), restore any swept pinned entries and
         // commit them before `run_export_lto_phase` reads them (Rules 3, 51).
         if lent.generation() > gen_before_commit.saturating_add(1) {
@@ -348,7 +321,7 @@ pub(super) enum RowOutcome {
     Unkeyed(Vec<u8, SharedAlloc<'static>>),
     /// Unkeyed lightweight `BLZLRS01` LIR-only walk stub produced during `EmitMode::LirOnly` walks
     /// (zero throwaway `TierName::Reference` machine code emitted), together with its walk-captured
-    /// `BLZLIR02` payload so export LTO never falls back to re-lowering (Rule 3). Stored in
+    /// `BLZLIR03` payload so export LTO never falls back to re-lowering (Rule 3). Stored in
     /// `SharedAlloc` so it is freed immediately when replaced by `LtoCached` or `Lto` before
     /// linking (never exhausts `export_frame`).
     LirStub {
@@ -398,31 +371,6 @@ pub(super) fn lir_stub_ptr_key(key: CodeKey) -> CodeKey {
     CodeKey(blaze_ids::ContentId::of(LIR_STUB_PTR_DOMAIN, &key.0.0))
 }
 
-/// Per-row inputs needed to derive a `BLZLIR02` key from a `BLZLRS01` `content_key` (Rule 21),
-/// bit-for-bit identical to `HomeLtoCache::lir_key` and `code_pool::LirKeySpec`.
-#[derive(Clone, Copy)]
-pub(super) struct LirKeyCtx<'a> {
-    pub(super) producer_digest: LtoProducerId,
-    pub(super) machine: ExportLtoMachine,
-    pub(super) symbol: CodeSymbol,
-    pub(super) body_key: [u8; 32],
-    pub(super) reads: &'a [blaze_ladder::body_ids::Read],
-}
-
-impl LirKeyCtx<'_> {
-    #[inline]
-    pub(super) fn key_for(&self, content_key: CodeKey) -> [u8; 32] {
-        built_lir_cache_key(
-            self.producer_digest,
-            self.machine,
-            self.symbol,
-            content_key.0.0,
-            self.body_key,
-            self.reads,
-        )
-    }
-}
-
 pub(super) fn cold_flight_key(
     key: CodeKey,
     lir_only: bool,
@@ -454,26 +402,20 @@ pub(super) fn lir_key_ctx_for<'i>(
     if body.reads.is_empty() {
         return None;
     }
-    Some(LirKeyCtx {
-        producer_digest,
-        machine,
-        symbol: walk.symbol(row),
-        body_key: body.key.0,
-        reads: body.reads,
-    })
+    Some(LirKeyCtx::from_body(producer_digest, machine, walk.symbol(row), body))
 }
 
 /// [`blaze_ladder::code_records::CodeStore`] wrapper enforcing atomic write-before-publish,
 /// GC re-rooting, and `BZCE` isolation during `EmitMode::LirOnly` walks (Rules 3, 21, 51):
 /// - Real `CodeRecord`, static, and TLS entries (`lir_only_instance == false`) pass straight
 ///   through under their regular `CodeKey` and never resolve `BLZLRS01` stubs.
-/// - `BLZLRS01` stubs (`lir_only_instance == true`) persist their paired `BLZLIR02` payload via
+/// - `BLZLRS01` stubs (`lir_only_instance == true`) persist their paired `BLZLIR03` payload via
 ///   [`HomeCodeStore::put_lir_payload`] BEFORE writing `BLZLRS01` and BEFORE pointing
 ///   [`lir_stub_ptr_key(key)`], under `Walk::end`'s exact `CodeClass`.
 /// - On read (`pointed(key)` when `lir_only_instance == true`), probes ONLY
 ///   `lir_stub_ptr_key(key)` (never accepting a `BZCE` from `blaze test`/`run`), verifies &
-///   re-roots the paired `BLZLIR02` via [`HomeCodeStore::has_and_reach_code`] in O(1), and
-///   returns `Ok(None)` if `BLZLIR02` is absent (self-healing legacy dirty stores cleanly).
+///   re-roots the paired `BLZLIR03` via [`HomeCodeStore::has_and_reach_code`] in O(1), and
+///   returns `Ok(None)` if `BLZLIR03` is absent (self-healing legacy dirty stores cleanly).
 pub(super) struct LirOnlyCodeStore<'s, 'm, 'k, 'l, D: blaze_core::Driver> {
     inner: &'s mut HomeCodeStore<'m, D>,
     lir_only_instance: bool,
@@ -551,7 +493,7 @@ impl<D: blaze_core::Driver> blaze_ladder::code_records::CodeStore for LirOnlyCod
             if !skip_lir {
                 let (precomputed_key, lir_bytes) = self.pending_lir.take().ok_or(StoreError::Failed {
                     key,
-                    what: "BLZLRS01 stub put without staged BLZLIR02 payload (engine_export.rs `LirOnlyCodeStore::put`)",
+                    what: "BLZLRS01 stub put without staged BLZLIR03 payload (walk_cache.rs `LirOnlyCodeStore::put`)",
                 })?;
                 let lir_key = match precomputed_key {
                     Some(k) => k,
@@ -559,11 +501,11 @@ impl<D: blaze_core::Driver> blaze_ladder::code_records::CodeStore for LirOnlyCod
                         .lir_key_ctx
                         .ok_or(StoreError::Failed {
                             key,
-                            what: "BLZLRS01 stub put without LirKeyCtx to derive BLZLIR02 key (engine_export.rs `LirOnlyCodeStore::put`)",
+                            what: "BLZLRS01 stub put without LirKeyCtx to derive BLZLIR03 key (walk_cache.rs `LirOnlyCodeStore::put`)",
                         })?
                         .key_for(key),
                 };
-                // Write-before-publish (Rules 3, 51): persist `BLZLIR02` BEFORE `BLZLRS01` and its pointer.
+                // Write-before-publish (Rules 3, 51): persist `BLZLIR03` BEFORE `BLZLRS01` and its pointer.
                 self.inner.put_lir_payload(class, CodeKey(blaze_ids::ContentId(lir_key)), lir_bytes)?;
                 self.resolved_lir_key.set(Some(lir_key));
             }
@@ -833,7 +775,6 @@ pub(super) fn is_zero_read_row_closed(walk: &Walk<'_>, row: usize, ids: &crate::
 /// Loads one persisted `BLZCEG01` [`WalkEdgeCache`] pointer + record from `lent`.
 /// Returns `Ok(None)` ONLY on a genuine cache miss or GC-expired target; corrupt payloads or
 /// store I/O errors are refused with a typed [`CliError`] (Rule 3).
-#[expect(clippy::too_many_arguments, reason = "loads one BLZCEG01 pointer+record with GC root registration and typed refusal")]
 fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     ptr_key: blaze_cas::Key,
@@ -879,7 +820,6 @@ fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
 
 /// Persists a non-empty canonical `BLZCEG01` [`WalkEdgeCache`] into `Namespace::LOCAL` under
 /// `ptr_key` and registers both pointer and record keys for closing GC rooting (Rules 3, 21, 51).
-#[expect(clippy::too_many_arguments, reason = "persists canonical BLZCEG01 edge cache record and pointer with GC root registration")]
 fn save_one_walk_edge_cache<D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     ptr_key: blaze_cas::Key,
@@ -1358,7 +1298,7 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
     let made = if let Some((root, (key, flight_key))) = codes.flight_root().zip(flight_keys) {
         use crate::code_store::{CodeHandoff, single_flight_code_entry};
         use crate::single_flight::FlightRunError;
-        use blaze_ladder::body_ids::{Make, WalkError};
+        use blaze_ladder::body_ids::WalkError;
         use blaze_ladder::code_records::reads::Verdict;
         let maker = core::cell::RefCell::new(&mut *verify_maker);
         let verified = single_flight_code_entry(
@@ -1432,7 +1372,7 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
 
 /// Bounded periodic CAS flusher for `walk_remaining_parallel` (Rules 3, 18).
 ///
-/// Tracks staged `CodeRecord` and spilled `BLZLIR02` puts in `unflushed_puts` and commits `Lent`
+/// Tracks staged `CodeRecord` and spilled `BLZLIR03` puts in `unflushed_puts` and commits `Lent`
 /// every `batch` puts (and on walk exit). Committing `Lent` on the coordinator thread is safe
 /// while parallel workers hold `StoreSnapshot`: `Snapshot` owns cloned `Arc`-backed segment
 /// mappings and `ArenaView`s, while `Lent::commit` appends immutable segments and keeps any
@@ -1462,7 +1402,7 @@ impl ExportPutFlusher {
     }
 
     /// Commits any staged puts through `codes.commit_and_pin_if_needed` (so both `BLZLRS01` stubs
-    /// and `BLZLIR02` pre-LTO payloads are pinned into `lent_entries` before concurrent GC can
+    /// and `BLZLIR03` pre-LTO payloads are pinned into `lent_entries` before concurrent GC can
     /// sweep an unrooted segment) when `unflushed_puts > 0` and resets `unflushed_puts`.
     /// Returns `Ok(true)` when a commit was performed, `Ok(false)` otherwise.
     pub(super) fn flush<D: blaze_core::Driver>(
