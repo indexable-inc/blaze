@@ -3,20 +3,19 @@
 //! Compiles hot functions and mandatory roots in parallel. Calls to omitted functions
 //! terminate with a diagnostic in the bundled executable.
 //!
-//! - When a workspace `BPG1` PGO profile (or merged `--pgo-profile`) is present: selects entry
-//!   roots, statics/TLS, and every positive-weight PGO-hot symbol (ranked descending by weight up
-//!   to [`DEFAULT_HOT_MAX_SYMBOLS`]), skipping all cold symbols.
-//! - When no `BPG1` profile exists yet: fails loudly with an informative notice and falls back
-//!   explicitly to an entry-bounded shallow call-graph (`max_depth = 6`) restricted to the hot
-//!   compiler/runtime crates (`blaze-cli`, `blaze-ladder`, `blaze-air`, `blaze-emit`, `blaze-cas`)
-//!   plus the immediate depth-2 entry spine.
+//! A positive BPG1 profile selects the shortest ranked prefix covering 95% of execution
+//! weight. Without samples, keep the depth-two entry spine and bounded compiler/runtime
+//! paths. Both modes always admit mandatory roots and static/TLS data.
 
-use blaze_emit::OptTier;
-use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_emit::{OptTier, opt::pgo::automatic_opt_tier};
 use blaze_ladder::body_ids::RowKind;
+use blaze_lir::pgo::{BodyWeight, PgoSiteTable, SiteEntry};
+use blaze_own::Alloc;
 #[cfg(test)]
-use blaze_own::AVec;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{AVec, Vec};
+use blaze_profile::heat::{ParetoConfig, ParetoHotSet, WeightedSymbol};
+
+use crate::pgo_store::PgoStoreError;
 
 /// Explicit bundle closure scope for `blaze build --bundle=<hot|all>` (Rule 3, Rule 30).
 ///
@@ -50,9 +49,6 @@ impl BundleScope {
     }
 }
 
-/// Default function budget for `--bundle=hot`. Mandatory roots are always admitted.
-pub(crate) const DEFAULT_HOT_MAX_SYMBOLS: usize = 5_000;
-
 /// Default call-graph depth bound when no `BPG1` PGO profile exists yet.
 pub(crate) const DEFAULT_FALLBACK_MAX_DEPTH: u32 = 6;
 
@@ -69,8 +65,8 @@ pub(crate) const DEFAULT_FALLBACK_HOT_CRATES: &[&str] = &[
 /// argument parsing, and top-level dispatch start with zero cold traps.
 pub(crate) const FALLBACK_ENTRY_SPINE_DEPTH: u32 = 2;
 
-/// Loud, explicit diagnostic emitted when `--bundle=hot` runs before any `BPG1` profile exists.
-pub(crate) const FALLBACK_NO_BPG1_NOTICE: &str = "note: bundle=hot: no BPG1 PGO profile found; falling back to entry-bounded call-graph (max_depth=6) + hot crates (blaze-cli, blaze-ladder, blaze-air, blaze-emit, blaze-cas)";
+/// Emitted for an absent profile or one without effective samples.
+pub(crate) const FALLBACK_NO_BPG1_NOTICE: &str = "note: bundle=hot: no positive BPG1 weights; using the depth-2 entry spine and hot crates through max_depth=6 (blaze-cli, blaze-ladder, blaze-air, blaze-emit, blaze-cas)";
 
 /// Tuning parameters for `--bundle=hot`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -83,7 +79,8 @@ pub(crate) struct HotBundleConfig {
 
 impl HotBundleConfig {
     pub(crate) const DEFAULT: Self = Self {
-        max_hot_symbols: DEFAULT_HOT_MAX_SYMBOLS,
+        // Coverage alone limits the default set. An explicit budget may cap it further.
+        max_hot_symbols: usize::MAX,
         fallback_max_depth: DEFAULT_FALLBACK_MAX_DEPTH,
         fallback_hot_crates: DEFAULT_FALLBACK_HOT_CRATES,
         fast_dev: false,
@@ -132,10 +129,44 @@ pub(crate) struct HotBundleSummary {
     pub(crate) verify_ns: u64,
 }
 
+/// Decode canonicalizes bodies by body ID and sites by (caller, instruction).
+/// As in [`PgoSiteTable::body_weight`], an explicit body observation, even zero,
+/// overrides all of its sites.
+fn effective_weights<'a>(
+    mut bodies: &'a [BodyWeight],
+    mut sites: &'a [SiteEntry],
+) -> impl Iterator<Item = WeightedSymbol> + 'a {
+    core::iter::from_fn(move || loop {
+        let id = match (bodies.first(), sites.first()) {
+            (Some(body), Some(site)) => body.body.min(site.caller),
+            (Some(body), None) => body.body,
+            (None, Some(site)) => site.caller,
+            (None, None) => return None,
+        };
+        let mut weight = 0u64;
+        while let Some((site, rest)) = sites.split_first() {
+            if site.caller != id {
+                break;
+            }
+            weight = weight.saturating_add(site.weight);
+            sites = rest;
+        }
+        if let Some((body, rest)) = bodies.split_first()
+            && body.body == id
+        {
+            weight = body.weight;
+            bodies = rest;
+        }
+        if weight != 0 {
+            return Some(WeightedSymbol { symbol: id.0, weight });
+        }
+    })
+}
+
 /// Sans-IO hot-symbol classifier for `--bundle=hot`.
 pub(crate) struct HotBundlePolicy {
     config: HotBundleConfig,
-    pgo_hot_symbols: Option<Set<[u8; 32], FixedState, Alloc<'static>>>,
+    hot_set: ParetoHotSet<'static>,
 }
 
 impl HotBundlePolicy {
@@ -148,54 +179,28 @@ impl HotBundlePolicy {
         pgo_bytes: Option<&[u8]>,
         config: HotBundleConfig,
         alloc: Alloc<'static>,
-    ) -> Result<Self, crate::pgo_store::PgoStoreError> {
-        let Some(bytes) = pgo_bytes else {
-            return Ok(Self { config, pgo_hot_symbols: None });
+    ) -> Result<Self, PgoStoreError> {
+        let table = pgo_bytes
+            .map(|bytes| PgoSiteTable::decode(bytes, alloc))
+            .transpose()
+            .map_err(PgoStoreError::Decode)?;
+        let (bodies, sites): (&[BodyWeight], &[SiteEntry]) = match &table {
+            Some(profile) => (profile.body_entries(), profile.site_entries()),
+            None => (&[], &[]),
         };
-        let hot_map = crate::pgo_store::hot_symbols_in(bytes, alloc)
-            .map_err(crate::pgo_store::PgoStoreError::Decode)?;
-        if hot_map.is_empty() {
-            return Ok(Self { config, pgo_hot_symbols: None });
-        }
-        let mut ranked: Vec<([u8; 32], u64), Alloc<'static>> =
-            Vec::with_capacity_in(hot_map.len(), alloc);
-        for (&sym, &weight) in hot_map.iter() {
-            if weight > 0 {
-                ranked.push((sym, weight));
-            }
-        }
-        if ranked.is_empty() {
-            return Ok(Self { config, pgo_hot_symbols: None });
-        }
-        // Deterministic descending weight order (tie-broken lexicographically by symbol bytes, Rule 25).
-        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let keep = ranked.len().min(config.max_hot_symbols);
-        let mut set: Set<[u8; 32], FixedState, Alloc<'static>> =
-            Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(keep) });
-        for &(sym, _) in ranked.iter().take(keep) {
-            set.insert(sym);
-        }
-        Ok(Self {
-            config,
-            pgo_hot_symbols: Some(set),
-        })
+        let hot_set = ParetoHotSet::from_canonical_weights(
+            effective_weights(bodies, sites),
+            ParetoConfig::DEFAULT.with_max_symbols(config.max_hot_symbols),
+            alloc,
+        )
+        .map_err(|err| PgoStoreError::Portable(err.message()))?;
+        Ok(Self { config, hot_set })
     }
 
     #[inline]
     pub(crate) fn uses_pgo(&self) -> bool {
-        self.pgo_hot_symbols.is_some()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn pgo_entry_count(&self) -> usize {
-        self.pgo_hot_symbols.as_ref().map_or(0, |symbols| symbols.len())
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn config(&self) -> HotBundleConfig {
-        self.config
+        // An explicit zero budget can select nothing even when samples exist.
+        self.hot_set.stats().positive_symbol_count != 0
     }
 
     /// Returns the explicit loud notice to print when no `BPG1` profile was available.
@@ -246,35 +251,35 @@ impl HotBundleWalkPolicy<'_> {
             RowKind::Static | RowKind::ThreadLocal => return HotRowDecision::AdmitData,
             RowKind::Instance => {}
         }
+        if !is_root && hot_selected_so_far >= self.row_function_budget {
+            return HotRowDecision::SkipColdLazy;
+        }
+        if self.policy.hot_set.contains(&symbol) {
+            return HotRowDecision::CompileHot {
+                reason: HotReason::PgoHot,
+                opt_tier: automatic_opt_tier(true, false, config.fast_dev),
+            };
+        }
         if is_root {
             return HotRowDecision::CompileHot {
                 reason: HotReason::EntryRoot,
-                opt_tier: OptTier::for_function(config.fast_dev, false, self.policy.uses_pgo()),
+                opt_tier: OptTier::FastDev,
             };
         }
-        if hot_selected_so_far >= self.row_function_budget {
-            return HotRowDecision::SkipColdLazy;
-        }
-        if let Some(pgo_set) = &self.policy.pgo_hot_symbols {
-            if pgo_set.contains(&symbol) {
-                return HotRowDecision::CompileHot {
-                    reason: HotReason::PgoHot,
-                    opt_tier: OptTier::for_function(config.fast_dev, false, true),
-                };
-            }
+        if self.policy.uses_pgo() {
             return HotRowDecision::SkipColdLazy;
         }
         if depth <= config.fallback_max_depth {
             if depth <= FALLBACK_ENTRY_SPINE_DEPTH {
                 return HotRowDecision::CompileHot {
                     reason: HotReason::FallbackEntrySpine,
-                    opt_tier: OptTier::for_function(config.fast_dev, false, false),
+                    opt_tier: OptTier::FastDev,
                 };
             }
             if crate_name.is_some_and(|c| self.is_fallback_hot_crate(c)) {
                 return HotRowDecision::CompileHot {
                     reason: HotReason::FallbackHotCrateDepth,
-                    opt_tier: OptTier::for_function(config.fast_dev, false, false),
+                    opt_tier: OptTier::FastDev,
                 };
             }
         }
@@ -302,18 +307,11 @@ pub(crate) fn plan_hot_closure<'a>(
 ) -> (AVec<'a, usize>, HotBundleSummary) {
     let mut visited = Vec::with_capacity_in(nodes.len(), alloc);
     visited.resize(nodes.len(), false);
-    let mut depth_of = Vec::with_capacity_in(nodes.len(), alloc);
-    depth_of.resize(nodes.len(), u32::MAX);
-    let mut is_root = Vec::with_capacity_in(nodes.len(), alloc);
-    is_root.resize(nodes.len(), false);
-    let mut queue: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(nodes.len(), alloc);
-
-    for &r in root_indices {
-        if r < nodes.len() && !visited[r] {
-            visited[r] = true;
-            depth_of[r] = 0;
-            is_root[r] = true;
-            queue.push(r);
+    let mut queue = Vec::with_capacity_in(nodes.len(), alloc);
+    for &root in root_indices {
+        if root < nodes.len() && !visited[root] {
+            visited[root] = true;
+            queue.push((root, 0u32));
         }
     }
 
@@ -327,15 +325,14 @@ pub(crate) fn plan_hot_closure<'a>(
 
     let walk_policy = policy.for_walk(0);
     while head < queue.len() {
-        let idx = queue[head];
+        let (idx, depth) = queue[head];
         head += 1;
         let node = &nodes[idx];
-        let depth = depth_of[idx];
         let decision = walk_policy.classify_row(
             node.symbol,
             Some(node.crate_name),
             depth,
-            is_root[idx],
+            depth == 0,
             node.kind,
             hot_selected,
         );
@@ -354,14 +351,13 @@ pub(crate) fn plan_hot_closure<'a>(
             }
             HotRowDecision::SkipColdLazy => {
                 cold_skipped += 1;
+                continue;
             }
         }
-        // Traverse full reachability graph so `total_reachable` counts all reachable symbols.
         for &callee in node.callees {
             if callee < nodes.len() && !visited[callee] {
                 visited[callee] = true;
-                depth_of[callee] = depth.saturating_add(1);
-                queue.push(callee);
+                queue.push((callee, depth.saturating_add(1)));
             }
         }
     }
@@ -376,7 +372,7 @@ pub(crate) fn plan_hot_closure<'a>(
         fast_dev_bodies,
         balanced_bodies,
         used_pgo: policy.uses_pgo(),
-        fast_dev: policy.config().fast_dev,
+        fast_dev: policy.config.fast_dev,
         walk_ns: 0,
         verify_ns: 0,
     };
@@ -385,7 +381,11 @@ pub(crate) fn plan_hot_closure<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BodyWeight, BundleScope, FALLBACK_NO_BPG1_NOTICE, HotBundleConfig, HotBundlePolicy,
+        HotReason, HotRowDecision, OptTier, PgoSiteTable, PgoStoreError, ReachNode, RowKind,
+        SiteEntry, Vec, effective_weights, plan_hot_closure,
+    };
 
     fn sym(id: u32) -> [u8; 32] {
         let mut out = [0u8; 32];
@@ -393,138 +393,210 @@ mod tests {
         out
     }
 
-    /// Rule 23 causal proof for `--bundle=hot` with `BPG1` PGO:
-    /// - Filters out cold symbols (`compiled_count < total_reachable`, `cold_skipped > 0`)
-    /// - Keeps EVERY PGO-hot symbol and entry root present (`pgo_hot_hits == hot_count > 0`)
-    /// - Routes hot symbols to `OptTier::Balanced` and cold/fallback to `OptTier::FastDev`.
-    #[test]
-    fn bundle_hot_pgo_filters_cold_symbols_while_retaining_every_hot_symbol() {
+    fn body(id: u32, weight: u64) -> BodyWeight {
+        BodyWeight { body: blaze_lir::body::BodyId(sym(id)), weight }
+    }
+
+    fn site(id: u32, site_inst: u32, weight: u64) -> SiteEntry {
+        SiteEntry { caller: blaze_lir::body::BodyId(sym(id)), site_inst, weight }
+    }
+
+    fn profile(bodies: &[BodyWeight], sites: &[SiteEntry], config: HotBundleConfig) -> HotBundlePolicy {
         let alloc = blaze_own::testing::heap().alloc();
+        let bytes = PgoSiteTable::new_in(sites, bodies, 1, alloc).encode(alloc);
+        HotBundlePolicy::from_pgo_bytes(Some(bytes.as_slice()), config, alloc).expect("BPG1")
+    }
 
-        // Build a 100-node reachable call graph:
-        // - nodes 0..2: entry roots
-        // - nodes 2..14 (12 nodes): PGO-hot symbols recorded in BPG1
-        // - nodes 14..100 (86 nodes): cold symbols to omit
-        let mut callee_lists = Vec::with_capacity_in(100, alloc);
-        for i in 0..100usize {
-            let mut edges = Vec::new_in(alloc);
-            if i == 0 {
-                edges.push(1);
-                for h in 2..14 {
-                    edges.push(h);
-                }
-                for c in 14..30 {
-                    edges.push(c);
-                }
-            } else if i < 99 {
-                edges.push(i + 1);
-            }
-            callee_lists.push(edges);
-        }
-        let mut nodes = Vec::with_capacity_in(100, alloc);
-        for i in 0..100usize {
-            nodes.push(ReachNode {
-                symbol: sym(i as u32 + 1),
-                crate_name: if i % 2 == 0 { "blaze-cli" } else { "regex_automata" },
-                kind: RowKind::Instance,
-                callees: callee_lists[i].as_slice(),
-            });
-        }
+    fn classify(policy: &HotBundlePolicy, id: u32, root: bool) -> HotRowDecision {
+        policy.for_walk(0).classify_row(sym(id), None, 1, root, RowKind::Instance, 0)
+    }
 
-        // Encode genuine BPG1 PGO bytes for nodes 2..14.
-        let mut counts = Vec::new_in(alloc);
-        for h in 2..14usize {
-            counts.push((nodes[h].symbol, 500 + h as u32));
+    #[test]
+    fn bpg1_selects_the_shortest_prefix_and_caps_only_hot_tiers_in_fast_dev() {
+        for (fast_dev, opt_tier) in [(false, OptTier::Release), (true, OptTier::Balanced)] {
+            let config = HotBundleConfig::DEFAULT.with_fast_dev(fast_dev);
+            let policy = profile(&[body(1, 94), body(2, 4), body(3, 2), body(4, 0)], &[], config);
+            assert!(policy.uses_pgo());
+            assert!(policy.fallback_notice().is_none());
+            assert_eq!(policy.hot_set.stats().selected_weight, 98);
+            let hot = HotRowDecision::CompileHot { reason: HotReason::PgoHot, opt_tier };
+            assert_eq!(classify(&policy, 1, true), hot);
+            assert_eq!(classify(&policy, 2, false), hot);
+            assert_eq!(classify(&policy, 3, false), HotRowDecision::SkipColdLazy);
+            assert_eq!(
+                classify(&policy, 4, true),
+                HotRowDecision::CompileHot { reason: HotReason::EntryRoot, opt_tier: OptTier::FastDev }
+            );
         }
-        let bpg1 = crate::pgo_store::merge_jit_call_counts(None, counts.as_slice(), &[], alloc)
-            .expect("encode BPG1");
+    }
 
-        let policy = HotBundlePolicy::from_pgo_bytes(
-            Some(bpg1.as_slice()),
-            HotBundleConfig::DEFAULT,
+    #[test]
+    fn body_overrides_sites_and_site_only_callers_sum_in_any_order() {
+        let mut bodies = [body(1, 0), body(3, 5)];
+        let mut sites = [site(1, 0, 800), site(2, 0, 60), site(2, 1, 35), site(3, 0, 700)];
+        let policy = profile(&bodies, &sites, HotBundleConfig::DEFAULT);
+        assert_eq!(policy.hot_set.stats().total_weight, 100);
+        assert_eq!(policy.hot_set.as_slice(), &[sym(2)]);
+        bodies.reverse();
+        sites.reverse();
+        let reversed = profile(&bodies, &sites, HotBundleConfig::DEFAULT);
+        assert_eq!(policy.hot_set.stats(), reversed.hot_set.stats());
+        for id in 1..=3 {
+            assert_eq!(classify(&policy, id, false), classify(&reversed, id, false));
+        }
+        let saturated = profile(&[], &[site(1, 0, u64::MAX), site(1, 1, 1)], HotBundleConfig::DEFAULT);
+        assert_eq!(saturated.hot_set.stats().total_weight, u128::from(u64::MAX));
+    }
+
+    #[test]
+    fn merged_weights_match_decoded_lookup_across_duplicate_and_interleaved_rows() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let bytes = PgoSiteTable::new_in(
+            &[site(4, 1, 9), site(2, 1, 30), site(3, 0, 99), site(2, 0, 10), site(2, 1, 5)],
+            &[body(5, 8), body(1, 4), body(3, 0), body(1, 6)],
+            1,
             alloc,
         )
-        .expect("load policy from BPG1");
-        assert!(policy.uses_pgo());
-        assert_eq!(policy.pgo_entry_count(), 12);
-        assert!(policy.fallback_notice().is_none());
-
-        let (compiled, summary) = plan_hot_closure(nodes.as_slice(), &[0, 1], &policy, alloc);
-        assert_eq!(summary.total_reachable, 100);
-        assert!(
-            summary.hot_compiled < summary.total_reachable,
-            "bundle-hot must filter cold symbols: compiled={} total={}",
-            summary.hot_compiled,
-            summary.total_reachable
-        );
-        assert_eq!(summary.hot_compiled, 14, "2 roots + 12 PGO-hot symbols");
-        assert_eq!(summary.cold_skipped, 86, "all 86 cold symbols must stay lazy");
-        assert_eq!(summary.pgo_hot_hits, 12, "hot_hits must match all 12 BPG1 symbols");
-        assert!(summary.used_pgo);
-
-        // Every root and every PGO-hot symbol must be present; zero cold symbols compiled.
-        for must_have in 0..14usize {
-            assert!(
-                compiled.as_slice().contains(&must_have),
-                "hot/root node {must_have} must be compiled"
-            );
+        .encode(alloc);
+        let table = PgoSiteTable::decode(bytes.as_slice(), alloc).expect("BPG1");
+        let mut merged = effective_weights(table.body_entries(), table.site_entries());
+        for id in [1, 2, 4, 5] {
+            let row = merged.next().expect("positive caller");
+            assert_eq!(row.symbol, sym(id));
+            assert_eq!(row.weight, table.body_weight(blaze_lir::body::BodyId(row.symbol)));
         }
-        for cold in 14..100usize {
-            assert!(
-                !compiled.as_slice().contains(&cold),
-                "cold node {cold} must NOT be compiled eagerly"
-            );
-        }
+        assert!(merged.next().is_none());
+    }
 
-        // Verify OptTier assignment: PGO-hot gets Balanced, cold is SkipColdLazy.
-        assert_eq!(
-            policy.for_walk(0).classify_row(nodes[2].symbol, Some("blaze-cli"), 1, false, RowKind::Instance, 0),
-            HotRowDecision::CompileHot { reason: HotReason::PgoHot, opt_tier: OptTier::Balanced }
+    #[test]
+    fn profile_coverage_includes_all_observations_before_any_budget() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bodies = Vec::new_in(alloc);
+        for id in 0..6_000 {
+            bodies.push(body(id, 1));
+        }
+        let policy = profile(bodies.as_slice(), &[], HotBundleConfig::DEFAULT);
+        assert_eq!(policy.hot_set.len(), 5_700);
+        let capped = profile(
+            bodies.as_slice(), &[],
+            HotBundleConfig { max_hot_symbols: 3, ..HotBundleConfig::DEFAULT },
         );
+        assert_eq!(capped.hot_set.stats().total_weight, 6_000);
+        assert!(capped.hot_set.stats().budget_capped);
+        assert_eq!(capped.hot_set.len(), 3);
+        let zero = profile(
+            &[body(1, 1)], &[],
+            HotBundleConfig { max_hot_symbols: 0, ..HotBundleConfig::DEFAULT },
+        );
+        assert!(zero.uses_pgo());
+        assert!(zero.fallback_notice().is_none());
+        assert!(zero.hot_set.is_empty());
+        assert_eq!(classify(&zero, 1, false), HotRowDecision::SkipColdLazy);
         assert_eq!(
-            policy.for_walk(0).classify_row(nodes[50].symbol, Some("blaze-cli"), 1, false, RowKind::Instance, 0),
-            HotRowDecision::SkipColdLazy
+            classify(&zero, 1, true),
+            HotRowDecision::CompileHot { reason: HotReason::EntryRoot, opt_tier: OptTier::FastDev }
         );
     }
 
-    /// Rule 23 causal proof for `--bundle=hot` fallback when no `BPG1` exists yet:
-    /// - Emits a loud informative fallback notice
-    /// - Compiles depth <= 6 in hot crates (`blaze-cli`, `blaze-ladder`, `blaze-air`, `blaze-emit`, `blaze-cas`)
-    /// - Skips cold crates past depth 2 and any symbol past depth 6!
     #[test]
-    fn bundle_hot_fallback_without_bpg1_bounds_depth_and_hot_crates() {
+    fn damaged_bpg1_digest_is_not_a_missing_profile() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = PgoSiteTable::new_in(&[], &[body(1, 5)], 1, alloc).encode(alloc);
+        *bytes.last_mut().expect("digest") ^= 1;
+        assert!(matches!(
+            HotBundlePolicy::from_pgo_bytes(Some(bytes.as_slice()), HotBundleConfig::DEFAULT, alloc),
+            Err(PgoStoreError::Decode(blaze_lir::pgo::PgoRecordError::BadDigest))
+        ));
+    }
+
+    fn node(id: u32, kind: RowKind, callees: &[usize]) -> ReachNode<'_> {
+        ReachNode { symbol: sym(id), crate_name: "cold_dep", kind, callees }
+    }
+
+    #[test]
+    fn skipped_parent_stops_discovery_even_for_a_hot_descendant() {
+        let policy = profile(&[body(3, 1)], &[], HotBundleConfig::DEFAULT);
+        let nodes = [
+            node(1, RowKind::Instance, &[1]),
+            node(2, RowKind::Instance, &[2, 3]),
+            node(3, RowKind::Instance, &[]),
+            node(4, RowKind::Instance, &[]),
+        ];
+        let (compiled, summary) = plan_hot_closure(&nodes, &[0], &policy, blaze_own::testing::heap().alloc());
+        assert_eq!(compiled.as_slice(), &[0]);
+        assert_eq!(summary.total_reachable, 2);
+        assert_eq!(summary.cold_skipped, 1);
+        assert_eq!(summary.pgo_hot_hits, 0);
+    }
+
+    #[test]
+    fn static_and_tls_data_leave_the_function_budget_intact() {
+        let config = HotBundleConfig { max_hot_symbols: 2, ..HotBundleConfig::DEFAULT };
+        let policy = profile(&[body(4, 1)], &[], config);
+        let nodes = [
+            node(1, RowKind::Instance, &[1, 2, 3]),
+            node(2, RowKind::Static, &[]),
+            node(3, RowKind::ThreadLocal, &[]),
+            node(4, RowKind::Instance, &[]),
+        ];
+        let (compiled, summary) = plan_hot_closure(&nodes, &[0], &policy, blaze_own::testing::heap().alloc());
+        assert_eq!(compiled.as_slice(), &[0, 1, 2, 3]);
+        assert_eq!(summary.hot_selected, 2);
+        assert_eq!(summary.fast_dev_bodies, 1);
+        assert_eq!(summary.balanced_bodies, 1);
+        assert_eq!(summary.pgo_hot_hits, 1);
+        // Reserve one shim and one TLS function, exhausting the budget.
+        let walk = policy.for_walk(2);
+        assert_eq!(walk.classify_row(sym(4), None, 1, false, RowKind::Instance, 0), HotRowDecision::SkipColdLazy);
+        assert!(matches!(
+            walk.classify_row(sym(4), None, 0, true, RowKind::Instance, 0),
+            HotRowDecision::CompileHot { reason: HotReason::PgoHot, opt_tier: OptTier::Release }
+        ));
+    }
+
+    #[test]
+    fn absent_empty_and_zero_profiles_keep_exactly_the_entry_spine_in_cold_crates() {
+        let config = HotBundleConfig::DEFAULT;
+        let alloc = blaze_own::testing::heap().alloc();
+        let nodes = [
+            node(1, RowKind::Instance, &[1]),
+            node(2, RowKind::Instance, &[2]),
+            node(3, RowKind::Instance, &[3]),
+            node(4, RowKind::Instance, &[4]),
+            node(5, RowKind::Instance, &[]),
+        ];
+        for policy in [
+            HotBundlePolicy::from_pgo_bytes(None, config, alloc).expect("absent"),
+            profile(&[], &[], config),
+            profile(&[body(1, 0)], &[site(1, 0, 42)], config),
+        ] {
+            assert!(!policy.uses_pgo());
+            assert_eq!(policy.fallback_notice(), Some(FALLBACK_NO_BPG1_NOTICE));
+            let (compiled, summary) = plan_hot_closure(&nodes, &[0], &policy, alloc);
+            assert_eq!(compiled.as_slice(), &[0, 1, 2]);
+            assert_eq!(summary.fast_dev_bodies, 3);
+            assert_eq!(summary.total_reachable, 4);
+            assert_eq!(summary.cold_skipped, 1);
+        }
+    }
+
+    #[test]
+    fn fallback_extends_only_hot_crates_through_depth_six() {
         let alloc = blaze_own::testing::heap().alloc();
         let policy = HotBundlePolicy::from_pgo_bytes(None, HotBundleConfig::DEFAULT.with_fast_dev(true), alloc)
             .expect("fallback policy");
-        assert!(!policy.uses_pgo());
-        let notice = policy.fallback_notice().expect("fallback must emit loud notice");
-        assert!(notice.contains("max_depth=6"), "{notice}");
-        assert!(notice.contains("blaze-cli"), "{notice}");
-
-        // Chain of depth 0..9 in `blaze_ladder` (underscore variant) + side branch in cold crate at depth 3.
-        let nodes = [
-            ReachNode { symbol: sym(1), crate_name: "blaze_cli", kind: RowKind::Instance, callees: &[1] },     // depth 0 (root)
-            ReachNode { symbol: sym(2), crate_name: "blaze_cli", kind: RowKind::Instance, callees: &[2] },     // depth 1 (spine)
-            ReachNode { symbol: sym(3), crate_name: "cold_dep", kind: RowKind::Instance, callees: &[3, 4] },   // depth 2 (spine)
-            ReachNode { symbol: sym(4), crate_name: "cold_dep", kind: RowKind::Instance, callees: &[] },       // depth 3 (cold crate -> skip!)
-            ReachNode { symbol: sym(5), crate_name: "blaze_ladder", kind: RowKind::Instance, callees: &[5] },  // depth 3 (hot crate -> compile)
-            ReachNode { symbol: sym(6), crate_name: "blaze-air", kind: RowKind::Instance, callees: &[6] },     // depth 4 (hot crate -> compile)
-            ReachNode { symbol: sym(7), crate_name: "blaze-emit", kind: RowKind::Instance, callees: &[7] },    // depth 5 (hot crate -> compile)
-            ReachNode { symbol: sym(8), crate_name: "blaze-cas", kind: RowKind::Instance, callees: &[8] },     // depth 6 (hot crate -> compile)
-            ReachNode { symbol: sym(9), crate_name: "blaze-cas", kind: RowKind::Instance, callees: &[] },      // depth 7 (> max_depth -> skip!)
-        ];
-
-        let (compiled, summary) = plan_hot_closure(&nodes, &[0], &policy, alloc);
-        assert_eq!(summary.total_reachable, 9);
-        assert_eq!(summary.hot_compiled, 7, "depth 0..6 in hot crates + depth<=2 spine");
-        assert_eq!(summary.cold_skipped, 2, "cold crate at depth 3 + hot crate at depth 7 skipped");
-        assert!(!compiled.as_slice().contains(&3), "cold crate at depth 3 must be skipped");
-        assert!(!compiled.as_slice().contains(&8), "depth 7 (> max_depth=6) must be skipped");
-        assert!(compiled.as_slice().contains(&7), "depth 6 in blaze-cas must be kept");
-        assert_eq!(
-            policy.for_walk(0).classify_row(sym(5), Some("blaze_ladder"), 3, false, RowKind::Instance, 0),
-            HotRowDecision::CompileHot { reason: HotReason::FallbackHotCrateDepth, opt_tier: OptTier::FastDev }
-        );
+        let notice = policy.fallback_notice().expect("fallback notice");
+        assert!(notice.contains("max_depth=6") && notice.contains("blaze-cli"));
+        let walk = policy.for_walk(0);
+        let at = |name, depth| walk.classify_row(sym(1), Some(name), depth, false, RowKind::Instance, 0);
+        for name in ["blaze_ladder", "blaze-cli", "blaze-air", "blaze_emit", "blaze-cas"] {
+            assert_eq!(
+                at(name, 6),
+                HotRowDecision::CompileHot { reason: HotReason::FallbackHotCrateDepth, opt_tier: OptTier::FastDev }
+            );
+            assert_eq!(at(name, 7), HotRowDecision::SkipColdLazy);
+        }
+        assert_eq!(at("blaze-cli-extra", 3), HotRowDecision::SkipColdLazy);
     }
 
     #[test]
@@ -533,15 +605,15 @@ mod tests {
         let config = HotBundleConfig { max_hot_symbols: 4, ..HotBundleConfig::DEFAULT };
         let policy = HotBundlePolicy::from_pgo_bytes(None, config, alloc).expect("fallback policy");
         let walk = policy.for_walk(2);
-        let classify = |kind, root, functions| walk.classify_row(sym(1), None, 1, root, kind, functions);
-        assert!(matches!(classify(RowKind::Instance, false, 1), HotRowDecision::CompileHot { .. }));
-        assert_eq!(classify(RowKind::Instance, false, 2), HotRowDecision::SkipColdLazy);
+        let decide = |kind, root, functions| walk.classify_row(sym(1), None, 1, root, kind, functions);
+        assert!(matches!(decide(RowKind::Instance, false, 1), HotRowDecision::CompileHot { .. }));
+        assert_eq!(decide(RowKind::Instance, false, 2), HotRowDecision::SkipColdLazy);
         assert!(matches!(
-            classify(RowKind::Instance, true, 2),
+            decide(RowKind::Instance, true, 2),
             HotRowDecision::CompileHot { reason: HotReason::EntryRoot, .. }
         ));
-        assert_eq!(classify(RowKind::Static, false, 2), HotRowDecision::AdmitData);
-        assert_eq!(classify(RowKind::ThreadLocal, false, 2), HotRowDecision::AdmitData);
+        assert_eq!(decide(RowKind::Static, false, 2), HotRowDecision::AdmitData);
+        assert_eq!(decide(RowKind::ThreadLocal, false, 2), HotRowDecision::AdmitData);
     }
 
     #[test]

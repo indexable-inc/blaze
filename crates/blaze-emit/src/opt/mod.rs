@@ -47,6 +47,7 @@ pub mod mopt;
 pub mod mra;
 mod mra_chordal;
 pub mod msched;
+pub mod pgo;
 mod release_opts;
 #[cfg(feature = "sfi")]
 mod sfi_meter;
@@ -57,6 +58,10 @@ pub mod stack_protect;
 mod x86_64;
 
 pub use lir_helpers::ScratchOrder;
+pub use pgo::{
+    PgoTierClass, automatic_emit_profile, automatic_opt_tier, classify_pareto_tier,
+    classify_pareto_tier_for_mode, select_emit_profile_for_view, select_tier_for_view, view_has_loops,
+};
 
 #[cfg(test)]
 mod fallback_tests;
@@ -208,8 +213,7 @@ pub enum EmitProfile {
     /// `tail_duplicate_dispatch`, `schedule_dag`, `partition_cold_blocks`, and redundant
     /// pre-`aegraph` SROA when already clean).
     MidOpt,
-    /// **Full hot-PGO / `--opt-all` optimizing tier (reserved for `BPG1` PGO-hot functions with
-    /// `weight >= min_pgo_weight` and explicit `--opt-all`):**
+    /// **Full optimizing tier for Pareto-hot functions and explicit release optimization.**
     /// Runs the full 25-pass LIR mid-end (`aegraph` + LICM + BCE + loop-versioning BCE hoisting +
     /// GEMM/SME2 + unswitch + if-convert + memory LICM/DSE + AoS->SoA + loop fusion/interchange +
     /// SIMD idioms + AMAC + auto-vectorize + SLP + unroll + rotate + prefetch + SMS + tail-dup +
@@ -931,7 +935,9 @@ pub(crate) struct Staged<'i, 'a> {
     cur: StagedCur<'a>,
     plant: Plant,
     verify_each_pass: bool,
+    #[cfg(test)]
     verify_runs: u32,
+    #[cfg(test)]
     fast_path_hit: bool,
     counters: MidendCounters,
 }
@@ -951,7 +957,9 @@ impl<'i, 'a> Staged<'i, 'a> {
             cur: StagedCur::AtInput,
             plant,
             verify_each_pass: verify_each_pass || plant != Plant::None,
+            #[cfg(test)]
             verify_runs: 0,
+            #[cfg(test)]
             fast_path_hit: false,
             counters: MidendCounters::default(),
         }
@@ -986,7 +994,10 @@ impl<'i, 'a> Staged<'i, 'a> {
                 Ok(())
             }
             StagedCur::Pending { pass, func } => {
-                self.verify_runs = self.verify_runs.saturating_add(1);
+                #[cfg(test)]
+                {
+                    self.verify_runs = self.verify_runs.saturating_add(1);
+                }
                 let verified =
                     VerifiedFunc::new(func).map_err(|why| MidendError::BrokeVerify { pass, why })?;
                 self.cur = StagedCur::Verified(verified);
@@ -1008,8 +1019,7 @@ impl<'i, 'a> Staged<'i, 'a> {
             StagedCur::AtInput => self.input,
             StagedCur::Verified(f) => f.verified(),
             StagedCur::Pending { .. } => {
-                debug_assert!(false, "Staged::verified called before Staged::finalize");
-                self.input
+                unreachable!("Staged::verified called before Staged::finalize")
             }
         }
     }
@@ -1042,7 +1052,10 @@ impl<'i, 'a> Staged<'i, 'a> {
             func.head.sig = u32::MAX;
         }
         if self.verify_each_pass {
-            self.verify_runs = self.verify_runs.saturating_add(1);
+            #[cfg(test)]
+            {
+                self.verify_runs = self.verify_runs.saturating_add(1);
+            }
             let verified =
                 VerifiedFunc::new(func).map_err(|why| MidendError::BrokeVerify { pass, why })?;
             self.cur = StagedCur::Verified(verified);
@@ -1247,6 +1260,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     // hoisting nor GEMM modified the IR) + Loop Unswitching + If-Conversion.
     let mut gemm_ir_changed = false;
     let bce_changed = if has_loops && (did_hoist || did_gemm) {
+        st.counters.bce_runs = st.counters.bce_runs.saturating_add(1);
         let o = st.ran(MidendPass::EliminateRedundantChecks, eliminate_redundant_checks(st.view(), alloc))?;
         let changed = o.stats.checks_eliminated > 0;
         if changed || st.plants(MidendPass::EliminateRedundantChecks) {
@@ -1314,6 +1328,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     };
     if bce_changed || unsw_changed || ifc_changed {
         gemm_ir_changed = true;
+        st.counters.aegraph_runs = st.counters.aegraph_runs.saturating_add(1);
         let out = st.ran(
             MidendPass::OptOptimizeFixpoint,
             aegraph_optimize(st.view(), AegraphOpts::new(reg_budget.hardware_fma), alloc),
@@ -1439,6 +1454,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                 }
             }
             if did_vectorize || did_gemm || did_simd_idiom {
+                st.counters.aegraph_runs = st.counters.aegraph_runs.saturating_add(1);
                 let out = st.ran(
                     MidendPass::OptOptimizeFixpoint,
                     aegraph_optimize(st.view(), AegraphOpts::new(reg_budget.hardware_fma), alloc),
@@ -1700,7 +1716,10 @@ pub(crate) fn optimize_midopt_midend_with_verify<'i, 'a>(
         && !has_assume_or_pure_call(st.view())
         && store_count(st.view()) < 2
     {
-        st.fast_path_hit = true;
+        #[cfg(test)]
+        {
+            st.fast_path_hit = true;
+        }
         let has_bulk = has_bulk_memop(st.view());
         if has_bulk {
             if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
@@ -1833,6 +1852,7 @@ pub(crate) fn optimize_opt_midend_with_bpg2<'i, 'a>(
 /// Inner opt mid-end with explicit `verify_each_pass` control (default: `cfg!(debug_assertions)`).
 /// In release builds (`verify_each_pass == false`), intermediate passes defer IR verification and
 /// [`Staged::finalize`] runs [`VerifiedFunc::new`] once at mid-end exit (zero soundness loss).
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "mid-end verification test entry point")]
 pub(crate) fn optimize_opt_midend_with_verify<'i, 'a>(
     input: Verified<'i>,
@@ -1926,7 +1946,10 @@ fn optimize_opt_midend_inner<'i, 'a>(
         && !has_assume_or_pure_call(st.view())
         && store_count(st.view()) < 2
     {
-        st.fast_path_hit = true;
+        #[cfg(test)]
+        {
+            st.fast_path_hit = true;
+        }
         let has_bulk = has_bulk_memop(st.view());
         if has_bulk {
             if let Some(f) = st.ran(MidendPass::ScalarizeSmallMemops, scalarize_small_memops(st.view(), alloc))? {
@@ -1934,6 +1957,7 @@ fn optimize_opt_midend_inner<'i, 'a>(
             }
         }
         if has_bulk || !st.view().slots.is_empty() {
+            st.counters.pre_sroa_runs = st.counters.pre_sroa_runs.saturating_add(1);
             run_sroa_thread_cleanup(&mut st, alloc)?;
         }
         st.finalize()?;
@@ -2114,7 +2138,10 @@ fn x64_legalize_error(error: LegalizeError) -> TierError {
     match error {
         LegalizeError::NoRoutine(r) => TierError::Refused { tier, inst: None, what: r.symbol() },
         LegalizeError::Scalable => TierError::Refused { tier, inst: None, what: "scalable vector" },
-        LegalizeError::Refused { inst, what, .. } => TierError::Refused { tier, inst: Some(inst as u32), what },
+        LegalizeError::Refused { inst, what, .. } => match u32::try_from(inst) {
+            Ok(inst) => TierError::Refused { tier, inst: Some(inst), what },
+            Err(_) => TierError::TooLarge { tier, what: "LIR instruction index" },
+        },
         LegalizeError::Full { table } => TierError::TooLarge { tier, what: table },
         LegalizeError::Verify(why) => TierError::PassBrokeVerify { tier, pass: "legalize_for", why },
     }
@@ -3026,6 +3053,11 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
+    if machine.arch.is_gpu() {
+        return Err(RecordEmitError::Emit(EmitError::Record {
+            why: "GPU code (expected an AArch64 or x86-64 target)",
+        }));
+    }
     if machine.arch == Arch::X86_64 {
         let is_naked = (func.view().head.attrs & FnAttrs::NAKED) != 0;
         let effective_profile = if is_naked || is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };

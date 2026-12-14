@@ -3,7 +3,7 @@
 //! Deduplication Engine.
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero external dependencies,
-//! zero stored allocators, zero symlink forests, identical across Linux, macOS, and Windows:
+//! explicit allocation, zero symlink forests, identical across Linux, macOS, and Windows:
 //!
 //! 1. **[`dedup`] (`SharedCodeRegistry`, `AppManifest`, `CodeRecordRef`, `DedupStats`)**:
 //!    Content-addressed function-level `CodeRecord` store keyed by
@@ -21,6 +21,10 @@
 //! 4. **[`wire`] (`encode_profile`, `decode_profile`, `BZEX01`)**:
 //!    The authenticated profile contract binds generation deltas, application roots and
 //!    page identities to the shared extent table.
+//! 5. **[`heat`]** selects the shortest ranked prefix meeting a coverage target,
+//!    stopping early if the symbol budget runs out.
+//!    The scratch tree stores no allocator. The compact hot set owns its allocation for
+//!    use after the scratch brand expires.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -38,6 +42,7 @@
 pub mod dedup;
 pub mod gc;
 pub mod generation;
+pub mod heat;
 pub mod wire;
 
 #[cfg(test)]
@@ -60,6 +65,10 @@ pub use generation::{
     CommandBinding, DirectoryPin, Generation, GenerationId, GenerationLog, MAX_PATH_LEN,
     ResolutionSource, ResolvedCommand, canonicalize_dir_path, empty_generation_hash,
 };
+pub use heat::{
+    HeatError, PARETO_DEFAULT_COVERAGE_DEN, PARETO_DEFAULT_COVERAGE_NUM, ParetoConfig, ParetoHotSet,
+    ParetoStats, SymbolKey, WeightedPatriciaTree, WeightedSymbol,
+};
 pub use wire::{
     DecodedProfile, EncodedProfile, MAX_WIRE_APPS, MAX_WIRE_BINDINGS_PER_GEN, MAX_WIRE_DIR_PINS,
     MAX_WIRE_GENERATIONS, MAX_WIRE_PAGES, MAX_WIRE_PAYLOAD_BYTES, MAX_WIRE_REFS_PER_APP,
@@ -73,6 +82,12 @@ pub use wire::{
 pub struct ProfileStore<'id> {
     registry: SharedCodeRegistry<'id>,
     generations: GenerationLog<'id>,
+}
+
+impl Default for ProfileStore<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<'id> ProfileStore<'id> {
