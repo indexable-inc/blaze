@@ -3,7 +3,8 @@
 //! or graph, while item keys survive changes to file and crate boundaries.
 //!
 //! Cold stages borrow columns through [`CompiledWorldBuilder::view`]. A [`ShardMountSet`]
-//! resolves imports against immutable global and workspace images without patching them.
+//! resolves imports against sealed global images and upstream API images without patching them.
+//! [`CrateShardSplit`] keeps private implementation bytes out of the upstream API digest.
 //! At commit, [`ShardSet::enqueue_dirty`] lends only changed frames to the writer.
 
 #![forbid(unsafe_code)]

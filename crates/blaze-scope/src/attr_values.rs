@@ -298,7 +298,35 @@ struct ValueWorld<'q, 'r, 'a> {
     /// The site's module, and the length of its textual sequence at the item.
     module: ItemKey,
     cut: u32,
-    alloc: Alloc<'a>,
+    alloc: Alloc<'q>,
+}
+
+/// Walk a type in the same finished scopes as an attribute call. Type paths never
+/// consult the textual macro sequence. Only their reads survive the scratch frame.
+pub(crate) fn type_path<'a>(
+    own: &CrateNames<'a>,
+    built: &Built<'_, 'a>,
+    module: ItemKey,
+    path: Written<'_, &'a str>,
+    alloc: Alloc<'_>,
+) -> Result<crate::names::Resolved, PathError> {
+    let world = ValueWorld { own, built, module, cut: 0, alloc };
+    crate::names::path(&world, module, Namespace::Types, path, alloc)
+}
+
+/// A nested glob can supply a shadowed name through several modules or a cycle.
+/// Use the resolver's fixed point and keep the same dependency read tracking.
+pub(crate) fn glob_binding<'a>(
+    own: &CrateNames<'a>,
+    built: &Built<'_, 'a>,
+    source: blaze_surface::Def,
+    ns: Namespace,
+    name: &'a str,
+    alloc: Alloc<'_>,
+    scratch: &mut blaze_surface::ThroughScratch<'_>,
+) -> Result<Option<blaze_surface::Passed>, Why> {
+    let world = ValueWorld { own, built, module: source.key, cut: 0, alloc };
+    crate::names::in_source(&world, source, ns, name, scratch)
 }
 
 impl<'a> ValueWorld<'_, '_, 'a> {
@@ -333,18 +361,18 @@ enum ValueScope<'w, 'a> {
     Own { scope: &'w ScopeBuilder<'w, &'a str>, cut: Option<u32> },
     /// A module of a dependency: each name its whole answer there ([`Built::lookup`], its own
     /// binding then its globs), noted as a question of the read list.
-    Dep { built: &'w Built<'w, 'a>, module: ItemKey, alloc: Alloc<'a> },
+    Dep { built: &'w Built<'w, 'a>, module: ItemKey, alloc: Alloc<'w> },
 }
 
 /// A crate's root as [`ValueWorld`] reads it.
 #[derive(Clone, Copy)]
 enum ValueRoot<'w, 'a> {
     Own(&'w CrateRootBuilder<'w, &'a str>),
-    Dep { head: CrateRootHead, built: &'w Built<'w, 'a>, alloc: Alloc<'a> },
+    Dep { head: CrateRootHead, built: &'w Built<'w, 'a>, alloc: Alloc<'w> },
 }
 
 /// `name` in `ns` of a dependency's `module`, its answer noted.
-fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'a>) -> Option<Binding> {
+pub(crate) fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'_>) -> Option<Binding> {
     let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
     let tracked = built.lookup_tracked_in(module, ns, name, &mut scratch);
     match tracked {
@@ -496,6 +524,15 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
         if self.own(owner) {
             return Some(variant_in(self.own.tables.enums.get(&owner)?.as_slice(), name));
         }
+        // Enum walks bypass ScopeRead::get. Record both parts of the hit:
+        // its key in Types and whether its constructor exists in Values.
+        // A unit variant becoming a record variant changes only the latter.
+        for ns in [Namespace::Types, Namespace::Values] {
+            self.built.ask(|| {
+                let found = self.built.lookup(owner, ns, name, self.alloc);
+                Question::lookup(owner, ns, name, found, self.alloc)
+            });
+        }
         Some(self.built.of(owner)?.enum_of(owner)?.find(name))
     }
 
@@ -589,7 +626,7 @@ fn one_call(stream: &TokenStream<'_>) -> Option<CallAt> {
 
 impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
     fn alloc(&self) -> Alloc<'a> {
-        self.world.alloc
+        self.bump.alloc()
     }
 
     fn refused(&self, why: ValueWhy<'a>) -> ValueRefused<'a> {

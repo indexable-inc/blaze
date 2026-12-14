@@ -26,9 +26,9 @@ use std::vec::Vec;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::testing::Counting;
-use blaze_own::{AVec, Alloc, Box, Erased};
+use blaze_own::{AVec, Alloc, Erased};
 use blaze_surface::{
-    Binding, BindingState, BuildError, CallShape, Def, DefKind, Edition, GlobEdge, Namespace, Origin, ProcKind, RecordBytes,
+    Binding, BindingState, BuildError, CallShape, Def, DefKind, Edition, GlobEdge, Namespace, Origin, ProcKind,
     ScopeBuilder, ScopeEntry, Visibility,
 };
 
@@ -36,7 +36,7 @@ use super::entry::{Texts, input};
 use crate::crate_scope::{Dep, DepScope, Form, Ready, RecordRead, error_record, hand, read_record, resolve_by_records_in};
 use crate::graph::Sysroot;
 use crate::resolve::aligned;
-use crate::scope_record::{DepRecord, Module, Parts, Verified, write};
+use crate::scope_record::{CheckedHead, DepRecord, Module, ModuleBitmap, Parts, Verified, write};
 use crate::task::{MacroBody, MacroSrc, Serial, Variant};
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -58,6 +58,8 @@ pub mod c {
     pub enum E { V, W {}, X() }
 }
 pub use c::E;
+pub trait PublicTrait { fn value(&self) -> u32; }
+impl PublicTrait for a::S { fn value(&self) -> u32 { 1 } }
 #[macro_export]
 macro_rules! mac { () => {} }
 pub macro m2($x:expr) { $x }
@@ -92,7 +94,7 @@ pub mod own {
 static TEXTS: Texts = Texts(&[&[("/k0/lib.rs", K0)], &[("/k1/lib.rs", K1)], &[("/k2/lib.rs", K2)]]);
 
 /// The section names a refusal names, in the record's order (scope_record.rs `SECTIONS`).
-const SECTIONS: [&str; 8] = ["reaches", "module rows", "chain keys", "enum rows", "variant rows", "macro rows", "strings", "blob"];
+const SECTIONS: [&str; 9] = ["reaches", "module rows", "chain keys", "enum rows", "variant rows", "macro rows", "strings", "blob", "declarations"];
 /// Where section `i`'s count is in the header; its offset is the next four bytes.
 const fn field(i: usize) -> usize {
     116 + 8 * i
@@ -478,6 +480,18 @@ fn hostile_bytes_are_refused_by_table_and_offset_never_a_panic() {
     let (solved, _) = resolve_by_records_in(&inputs, Sysroot::default(), &TEXTS, &Serial, &Ready::serial(WAIT), false, Form::InPlace, g)
         .unwrap_or_else(|e| panic!("k0: {e:?}"));
     let k0: Vec<u8> = solved[0].record.to_vec();
+    assert!(!crate::scope_record::declarations(&k0).expect("k0 declarations").is_empty());
+    let mut bad = k0.clone();
+    bad[crate::scope_record::ERRORED_AT] = crate::scope_record::ERRORED;
+    assert!(matches!(check_or_read(&bad), Err(RecordRead::BadByte { what: "declarations in an error record", .. })));
+    bad[crate::scope_record::ERRORED_AT] = 0;
+    bad[75] = 1;
+    let as_inner = crate::scope_record::inner_binds(aligned(&bad, g), solved[0].names.root, "a");
+    assert!(matches!(as_inner, Err(RecordRead::BadByte { what: "declarations in an inner record", .. })));
+    let base = le32(&k0, field(8) + 4) as usize;
+    let mut bad = k0.clone();
+    bad[base] = u8::MAX;
+    assert!(matches!(check_or_read(&bad), Err(RecordRead::BadByte { at, .. }) if at == base));
     let all = generated(g);
     let mut cases: Vec<(&str, Vec<u8>, usize)> = std::vec![("k0", k0, 1)];
     cases.extend(all.iter().map(|(what, b)| (*what, b.to_vec(), if b.len() > 8192 { 61 } else { 1 })));
@@ -488,7 +502,7 @@ fn hostile_bytes_are_refused_by_table_and_offset_never_a_panic() {
         for n in (0..good.len()).filter(|n| n % stride == 0 || good.len() - n <= 256) {
             assert!(check_or_read(&good[..n]).is_err(), "{what}: cut to {n} of {} bytes, accepted", good.len());
         }
-        for i in 0..8 {
+        for i in 0..SECTIONS.len() {
             let (count, at) = (le32(good, field(i)), le32(good, field(i) + 4));
             // A count one too many, past the end, or u32::MAX: refused, naming this section.
             for c in [count.wrapping_add(1), good.len() as u32, u32::MAX] {
@@ -531,14 +545,49 @@ fn hostile_bytes_are_refused_by_table_and_offset_never_a_panic() {
             let _ = check_or_read(&bad);
         }
     }
-    // Not this record: another version, or a v4 record's head.
+    // Version 12 had no declarations descriptor. Both readers must refuse its tag.
     let mut old = cases[0].1.clone();
-    set32(&mut old, 4, 4);
-    assert!(matches!(check_or_read(&old), Err(RecordRead::NotThisRecord)));
+    for version in [4, 12] {
+        set32(&mut old, 4, version);
+        assert!(matches!(check_or_read(&old), Err(RecordRead::NotThisRecord)));
+        assert!(matches!(Verified::check_header(aligned(&old, g)), Err(RecordRead::NotThisRecord)));
+    }
     // Unaligned bytes are refused before any is read: `aligned`'s copy starts on 16, so one
     // byte on does not.
     let a = aligned(&cases[0].1, g);
     assert!(matches!(Verified::check(&a[1..]), Err(RecordRead::Unaligned)));
+}
+
+#[test]
+fn an_inner_record_without_marks_or_textual_scope_cannot_be_mounted_as_exports() {
+    let bump = super::SyncFrame::leaked();
+    let root = key("root", 0);
+    let parts = base("empty", root);
+    let raw = crate::scope_record::write_with_blooms(&parts, &[], None, bump.alloc()).expect("write inner");
+    let inner = aligned(&raw, bump);
+    assert!(!crate::scope_record::inner_binds(inner, root, "absent").expect("check inner"));
+    assert!(matches!(crate::PublicApiSlice::read(inner), Err(RecordRead::NotThisRecord)));
+    assert!(matches!(Verified::check_header(inner), Err(RecordRead::NotThisRecord)));
+    assert!(matches!(crate::scope_record::peek_reaches(inner), Err(RecordRead::NotThisRecord)));
+}
+
+#[test]
+fn rebind_refuses_invalid_utf8_at_the_same_address() {
+    let bump = super::SyncFrame::leaked();
+    let raw = write(&base("scope", key("root", 0)), bump.alloc()).expect("write record");
+    let mut buf = std::vec![0u8; raw.len() + 15];
+    let pad = buf.as_ptr().align_offset(16);
+    let bytes = &mut buf[pad..pad + raw.len()];
+    bytes.copy_from_slice(&raw);
+    let full = CheckedHead::check(bytes).expect("check");
+    let lazy = CheckedHead::check_header(bytes).expect("header");
+    let strings = le32(bytes, field(6) + 4) as usize;
+    bytes[strings] = 0xff;
+    let bitmap = ModuleBitmap::<1>::for_bytes(bytes);
+    for head in [full, lazy] {
+        assert!(head.rebind(bytes).is_none());
+        assert!(head.rebind_with_bitmap(bytes, &bitmap).is_none());
+    }
 }
 
 #[test]
