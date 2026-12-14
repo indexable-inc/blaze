@@ -19,11 +19,11 @@
 //!    each first call answered by one step of the record walk, until the program ends: its
 //!    status is `blaze run`'s ([`crate::run_parent::status_of`]).
 //!
-//! THE START LIST (start_list.rs; run.md stage 7, D124). Read before the spawn under the list's
-//! name for this (program, request shape). Written under today's certificate, its rows whose
-//! record file is there are placed as they are right after the start, before any need is read
-//! ([`crate::run_parent::Needs::place_ahead`]); under another, it is its symbols only, and each
-//! is resolved at its first call like any other (old code is never published). The parent
+//! THE START LIST (start_list.rs; run.md stage 7, D124). Look up the exact program, certificate,
+//! target and producer before spawning. Today's list permits placement before the first need
+//! ([`crate::run_parent::Needs::place_ahead`]). On a miss, a previous descriptor can suggest
+//! symbols. Only groups proven closed under today's dependency digest can cross certificates
+//! without a fresh workspace check. The parent
 //! records its first answers as the program runs, and at exit the list of them is written
 //! under today's certificate with today's entry line, unless it equals the one held. A list
 //! that does not read (an older form, torn bytes) is said on the error stream, the run starts
@@ -468,6 +468,8 @@ pub enum OwnError {
     Pgo(crate::pgo_store::PgoStoreError),
     FleetJumpStart(&'static str),
     WarmPlan(&'static str),
+    OptStore(LentError),
+    BootImage(crate::boot_image::BootImageError),
     /// `--open` was passed, but live telemetry is unavailable for this run.
     OpenWithoutTelemetry { why: &'static str },
     /// A line on the command's error stream.
@@ -492,6 +494,8 @@ impl fmt::Display for OwnError {
         match self {
             OwnError::FleetJumpStart(error) => f.write_str(error),
             OwnError::WarmPlan(error) => write!(f, "{rule}: could not prepare the cached program: {error}"),
+            OwnError::OptStore(error) => write!(f, "{rule}: optimized code or scan epoch in the store: {error}"),
+            OwnError::BootImage(error) => write!(f, "blaze run: warm boot image: {error}"),
             OwnError::Parent(error) => write!(f, "{error}"),
             OwnError::Loop(error) => write!(f, "{error}"),
             OwnError::Missing(missing) => write!(f, "{rule}: {missing}"),
@@ -636,8 +640,8 @@ pub(crate) struct OwnOverrides<'a> {
 
 /// Monotonic per-program SOTA CAS scan epoch (Rule 73 newtype).
 ///
-/// Bumped ONLY when a run promotes new SOTA/opt code records into CAS so an unchanged `Held::Today`
-/// warm boot image (even with `sota_slot_count == 0`) never rescans SOTA CAS on every rerun.
+/// Advances when a run adds optimized code or changes its inline dependency manifest.
+/// Rooting cached hits leaves an unchanged image reusable even with `opt_slot_count == 0`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SotaScanEpoch(pub(crate) u32);
 
@@ -645,8 +649,8 @@ impl SotaScanEpoch {
     pub(crate) const INITIAL: SotaScanEpoch = SotaScanEpoch(1);
 
     #[inline]
-    pub(crate) const fn next(self) -> SotaScanEpoch {
-        SotaScanEpoch(self.0.saturating_add(1))
+    fn next(self) -> Result<SotaScanEpoch, OwnError> {
+        self.0.checked_add(1).map(SotaScanEpoch).ok_or(OwnError::WarmPlan("SOTA scan epoch exhausted"))
     }
 }
 
@@ -719,55 +723,62 @@ pub(crate) fn sota_epoch_ptr_key(program_shape: blaze_ids::ContentId) -> CasKey 
 pub(crate) fn load_sota_scan_epoch<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     program_shape: Option<blaze_ids::ContentId>,
-) -> SotaScanEpoch {
+) -> Result<SotaScanEpoch, OwnError> {
     let Some(shape) = program_shape else {
-        return SotaScanEpoch::INITIAL;
+        return Ok(SotaScanEpoch::INITIAL);
     };
     let ptr = sota_epoch_ptr_key(shape);
     let tag = ReservedTag::Drive.tag();
-    let rec_key = match lent.pointed(tag, &ptr) {
-        Ok(Some(k)) => k,
-        Ok(None) => return SotaScanEpoch::INITIAL,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return SotaScanEpoch::INITIAL;
-        }
+    let Some(rec_key) = lent.pointed(tag, &ptr).map_err(OwnError::OptStore)? else {
+        return Ok(SotaScanEpoch::INITIAL);
     };
-    let held = match lent.get(&rec_key) {
-        Ok(Some(h)) => h,
-        Ok(None) => return SotaScanEpoch::INITIAL,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-            return SotaScanEpoch::INITIAL;
-        }
-    };
-    let Some(raw) = held.bytes.get(..4) else {
-        return SotaScanEpoch::INITIAL;
-    };
-    let mut buf = [0u8; 4];
-    buf.copy_from_slice(raw);
-    let val = u32::from_le_bytes(buf);
-    if val == 0 { SotaScanEpoch::INITIAL } else { SotaScanEpoch(val) }
+    let held = lent.get(&rec_key).map_err(OwnError::OptStore)?
+        .ok_or(OwnError::WarmPlan("missing SOTA scan epoch record"))?;
+    let raw = held.bytes.try_into().map_err(|_| OwnError::WarmPlan("invalid SOTA scan epoch length"))?;
+    if rec_key != CasKey(ContentId::of(SOTA_EPOCH_REC_DOMAIN, held.bytes)) {
+        return Err(OwnError::WarmPlan("SOTA scan epoch digest mismatch"));
+    }
+    let val = u32::from_le_bytes(raw);
+    if val == 0 {
+        return Err(OwnError::WarmPlan("zero SOTA scan epoch"));
+    }
+    Ok(SotaScanEpoch(val))
 }
 
 pub(crate) fn save_sota_scan_epoch<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     program_shape: blaze_ids::ContentId,
     epoch: SotaScanEpoch,
-) -> Option<(CasKey, CasKey)> {
+) -> Result<(CasKey, CasKey), OwnError> {
     let ptr = sota_epoch_ptr_key(program_shape);
     let bytes = epoch.0.to_le_bytes();
     let rec = CasKey(blaze_ids::ContentId::of(SOTA_EPOCH_REC_DOMAIN, &bytes));
     let tag = ReservedTag::Drive.tag();
-    if let Err(why) = lent.put(&rec, Namespace::LOCAL, tag, &bytes) {
-        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-        return None;
+    lent.put(&rec, Namespace::LOCAL, tag, &bytes).map_err(OwnError::OptStore)?;
+    lent.point(tag, &ptr, &rec).map_err(OwnError::OptStore)?;
+    Ok((ptr, rec))
+}
+
+/// Rebuilding a program root must keep its epoch alive even when all optimized code was cached.
+fn finish_sota_scan_epoch<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    shape: Option<ContentId>,
+    epoch: SotaScanEpoch,
+    wrote_new_opt: bool,
+    walked: &mut std::vec::Vec<CasKey, StoreAlloc>,
+) -> Result<SotaScanEpoch, OwnError> {
+    let Some(shape) = shape else { return Ok(epoch) };
+    if wrote_new_opt {
+        let next = epoch.next()?;
+        let (ptr, rec) = save_sota_scan_epoch(lent, shape, next)?;
+        walked.extend_from_slice(&[ptr, rec]);
+        return Ok(next);
     }
-    if let Err(why) = lent.point(tag, &ptr, &rec) {
-        bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-        return None;
+    let ptr = sota_epoch_ptr_key(shape);
+    if let Some(rec) = lent.pointed(ReservedTag::Drive.tag(), &ptr).map_err(OwnError::OptStore)? {
+        walked.extend_from_slice(&[ptr, rec]);
     }
-    Some((ptr, rec))
+    Ok(epoch)
 }
 
 fn load_warm_launch_meta<D: Driver>(
@@ -888,7 +899,52 @@ pub(crate) fn warm_pgo_digest(
     h.finish().0
 }
 
-/// Indexed by program shape, across certificates. These rows only prioritize
+/// Discovery across workspace edits. This names a candidate descriptor and
+/// its proof cache, never a list that can be placed under today's certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaunchHint {
+    name: start_list::ListName,
+    verified: ContentId,
+}
+
+impl LaunchHint {
+    const RECORD: &str = "blaze run previous descriptor record 1";
+
+    fn pointer(shape: ContentId, closed: &[u8; 32], producer: ContentId) -> CasKey {
+        let mut hash = Hasher::new("blaze run previous descriptor pointer 1");
+        hash.id(&shape).update(closed).id(&producer);
+        CasKey(hash.finish())
+    }
+
+    fn load<D: Driver>(lent: &Lent<D, StoreAlloc>, ptr: CasKey) -> Result<Option<Self>, OwnError> {
+        let store = |why| OwnError::StartList(start_list::ListError::Store(why));
+        let rec = match lent.pointed(ReservedTag::Drive.tag(), &ptr) {
+            Ok(Some(rec)) => rec,
+            Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+            Err(why) => return Err(store(why)),
+        };
+        let Some(held) = lent.get(&rec).map_err(store)? else { return Ok(None) };
+        let ([name, verified], []) = held.bytes.as_chunks::<32>() else {
+            return Err(OwnError::WarmPlan("invalid previous descriptor hint length"));
+        };
+        if ContentId::of(Self::RECORD, held.bytes) != rec.0 {
+            return Err(OwnError::WarmPlan("previous descriptor hint digest mismatch"));
+        }
+        Ok(Some(Self { name: start_list::ListName::from_id(ContentId(*name)), verified: ContentId(*verified) }))
+    }
+
+    fn save<D: Driver>(self, lent: &Lent<D, StoreAlloc>, ptr: CasKey) -> Result<(), LentError> {
+        let ids = [self.name.id().0, self.verified.0];
+        let bytes = ids.as_flattened();
+        let rec = CasKey(ContentId::of(Self::RECORD, bytes));
+        let tag = ReservedTag::Drive.tag();
+        lent.put(&rec, Namespace::LOCAL, tag, bytes)?;
+        lent.point(tag, &ptr, &rec)?;
+        Ok(())
+    }
+}
+
+/// Indexed by launch descriptor. These rows only prioritize
 /// speculative work. No key from this index can authorize code placement.
 fn slot_index_ptr(name: start_list::ListName) -> CasKey {
     CasKey(ContentId::of("blaze-cli warm symbol index pointer 1", &name.id().0))
@@ -1087,7 +1143,8 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
             None
         }
     });
-    let sota_epoch = load_sota_scan_epoch(lent, pgo_shape);
+    // Only decline the speculative probe here. run_own reports epoch failures before launch.
+    let Ok(sota_epoch) = load_sota_scan_epoch(lent, pgo_shape) else { return None };
     let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
         target_abi_digest: warm_target_abi_digest(builder.isa, machine.features, geom, native_library),
         pgo_digest: warm_pgo_digest(bpg1_rec, home_blzpgo_digest, external_blzpgo_digest),
@@ -1240,13 +1297,29 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         // them over descriptor 3 and files none).
         let mut lazy = Lazy::new(cx, front, Chosen::of(Delivery::Inline, RecordsDir { cx, dir: &folder }, alloc), &mut codes, builder, alloc);
         let store = home_root.format_subpath(RECORDS, frame);
-        // 2. The start list held for this (program, request shape), read before the spawn; its
-        // rows placed, and the entry line.
+        // 2. Prefer today's exact descriptor. Only consult the previous generation on a miss.
         let held = start_list::held(lent, &today.name).map_err(OwnError::StartList)?;
+        let hint_ptr = || overrides.pgo_shape.map(|shape| {
+            LaunchHint::pointer(shape, &closed_crates_digest, crate::producers::semantic_producer(&builder))
+        });
+        let previous = if held.is_none() && let Some(ptr) = hint_ptr() {
+            LaunchHint::load(lent, ptr)?
+        } else {
+            None
+        };
+        let candidate = match previous {
+            Some(hint) => start_list::held(lent, &hint.name).map_err(OwnError::StartList)?,
+            None => held,
+        };
+        let mut inherited = None;
         // What the list was, for the profile's start-list line (an older form is said there too).
         let mut listed = run_parent::ListHeld::None;
-        let list = match held.map(|bytes| start_list::read(bytes, alloc)) {
+        let list = match candidate.map(|bytes| start_list::read(bytes, alloc)) {
             None => None,
+            Some(Ok(view)) if previous.is_some() => match view.under(&today.certificate) {
+                other @ start_list::Held::Other(_) => Some(other),
+                start_list::Held::Today(_) => None,
+            },
             Some(Ok(view)) => {
                 // Seed pure `(CodeKey -> RecordId)` hash-skip memo before pre-placement/lazy resolution.
                 let held_list = view.under(&today.certificate);
@@ -1341,7 +1414,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 }
             }
         }
-        let sota_epoch = load_sota_scan_epoch(lent, overrides.pgo_shape);
+        let sota_epoch = load_sota_scan_epoch(lent, overrides.pgo_shape)?;
         let active_pgo_digest = warm_pgo_digest(
             existing_pgo_rec,
             home_blzpgo_digest,
@@ -1380,21 +1453,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     with alloc = alloc {
                         placed.extend_from_iter(rows.groups());
                     }
-                    // Rule 74 `verify-once`: `find_and_materialize` validates the `BZEX01` slab
-                    // once and returns its proof-carrying `ImageView` for all subsequent checks.
-                    let existing = match crate::boot_image::find_and_materialize(cx, &extent_dir, lent, img_key) {
-                        Ok(found) => found,
-                        Err(why) => {
-                            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-                            None
-                        }
-                    };
-                    let existing_view = existing.as_ref().and_then(|(_, view)| {
-                        (view.header.entry_symbol == today_head.line.symbol.0 && view.header.geometry == geom)
-                            .then_some(view)
-                    });
+                    let extent = crate::boot_image::find_and_materialize(cx, &extent_dir, lent, img_key)
+                        .map_err(OwnError::BootImage)?;
+                    let existing = mapped_image(extent.as_ref(), today_head.line.symbol.0, geom, false)?;
                     let loaded = existing.as_ref().and_then(|(keys, _)| {
-                        existing_view?;
                         load_warm_launch_meta(lent, img_key)
                             .filter(|(m, _)| m.image == keys.record.0.0)
                     });
@@ -1473,7 +1535,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         }
                         let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
                         let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
-                        let opt_changed = existing_view.is_none_or(|v| {
+                        let opt_changed = existing.as_ref().is_none_or(|(_, v)| {
                             v.header.opt_slot_count != new_opt_count || v.header.opt_digest != new_opt_digest
                         });
                         if scan_complete && opt_changed && !placed.is_empty() {
@@ -1524,14 +1586,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                 boot_image_record = Some(keys.record);
                                                 hit = true;
                                             }
-                                            Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
+                                            Err(why) => return Err(OwnError::BootImage(why)),
                                         }
                                     }
-                                    Ok(_) => {}
-                                    Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
+                                    Ok(_) => return Err(OwnError::WarmPlan("rebuilt image disagrees with today's entry or geometry")),
+                                    Err(why) => return Err(OwnError::BootImage(why)),
                                 },
                                 Ok(false) => {}
-                                Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
+                                Err(why) => return Err(OwnError::BootImage(why)),
                             }
                         } else if scan_complete && !opt_changed && let Some((keys, _)) = existing.as_ref() {
                             // Scanned SOTA CAS and confirmed existing image matches this epoch:
@@ -1551,11 +1613,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             }
                         }
                     }
-                    if !hit
-                        && let Some((keys, view)) = existing
-                        && view.header.entry_symbol == today_head.line.symbol.0
-                        && view.header.geometry == geom
-                    {
+                    if !hit && let Some((keys, view)) = existing {
                         record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                         needs.load_boot_image(&view, placed.as_slice()).map_err(OwnError::Parent)?;
                         lazy.note_boot_image_loaded(placed.as_slice());
@@ -1589,7 +1647,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         Some(start_list::Held::Other(symbols)) => {
             listed = run_parent::ListHeld::Other;
             lazy.make_by(run_parent::Codes::Pooled);
-            let closed = lazy.verified_closed_contents(alloc);
+            let closed = if let Some(hint) = previous {
+                let mut cache = crate::test_cache::VerifiedCache::new(heap.alloc());
+                cache.load_split(lent, hint.verified, *today.certificate.bytes(), closed_crates_digest)
+                    .map_err(|why| OwnError::Parent(ParentError::VerifiedCache(why)))?;
+                let closed = cache.closed_contents(alloc);
+                inherited = Some(cache);
+                closed
+            } else {
+                lazy.verified_closed_contents(alloc)
+            };
             let mut hit_head = None;
             if let Some(geom) = boot_geom {
                 let closed_groups = if closed.is_empty() {
@@ -1610,17 +1677,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             builder.isa,
                             native_library,
                         ));
-                        let existing = match crate::boot_image::find_and_materialize(cx, &extent_dir, lent, closed_key) {
-                            Ok(found) => found,
-                            Err(why) => {
-                                bstd::error::ignored(why, Ignore::WarmBootImageOptional);
-                                None
-                            }
-                        };
-                        if let Some((keys, view)) = existing
-                            && view.header.entry_symbol == fresh_head.line.symbol.0
-                            && view.header.geometry == geom
-                        {
+                        let extent = crate::boot_image::find_and_materialize(cx, &extent_dir, lent, closed_key)
+                            .map_err(OwnError::BootImage)?;
+                        if let Some((keys, view)) = mapped_image(extent.as_ref(), fresh_head.line.symbol.0, geom, true)? {
                             record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                             needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
                             with alloc = alloc {
@@ -1633,7 +1692,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         }
                     }
                     if hit_head.is_none() {
-                        let index = match slot_index(lent, today.name) {
+                        let index = match slot_index(lent, previous.map_or(today.name, |hint| hint.name)) {
                             Ok(index) => index,
                             Err(why) => {
                                 bstd::error::ignored(why, Ignore::WarmBootImageOptional);
@@ -1829,14 +1888,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                 boot_image_record = Some(keys.record);
                                                 hit_head = Some(fresh_head);
                                             }
-                                            Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
+                                            Err(why) => return Err(OwnError::BootImage(why)),
                                         }
                                     }
-                                    Ok(_) => {}
-                                    Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
+                                    Ok(_) => return Err(OwnError::WarmPlan("overlay disagrees with today's entry or geometry")),
+                                    Err(why) => return Err(OwnError::BootImage(why)),
                                 },
                                 Ok(false) => {}
-                                Err(why) => bstd::error::ignored(why, Ignore::WarmBootImageOptional),
+                                Err(why) => return Err(OwnError::BootImage(why)),
                             }
                         }
                     }
@@ -2264,6 +2323,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         };
         crate::run_fault::report(fault, &mut lazy, record)
     });
+    if let Some(why) = tier_table.opt_save_error.take() {
+        return Err(OwnError::OptStore(why));
+    }
     // 100% warm hit fast path: when an existing `Held::Today` `BZEX01` slab was reused verbatim
     // with zero newly resolved functions and zero newly opt-promoted functions, neither the start
     // list nor the `BZEX01` slabs changed — skip re-encoding the start list, scanning 16k+ opt
@@ -2285,7 +2347,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     } else {
         needs.first().encode(&today.certificate, head, &mut bytes)
     };
-    let verified = lazy.take_verified();
+    let mut verified = lazy.take_verified();
+    // Carry closed proofs through a chain of edits even if the corresponding
+    // groups were placed from the closed image without invoking the maker.
+    if let (Some(cache), Some(previous)) = (verified.as_mut(), inherited) {
+        for &pair in previous.closed.iter() {
+            cache.dirty |= cache.closed.insert(pair);
+        }
+    }
     // GC also retains superseded slabs. Only a successfully materialized,
     // current full image may certify the final tier epoch.
     let mut checkpoint_image = None;
@@ -2378,70 +2447,18 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             native_library,
         ));
         today_warm_key = Some(full_key);
-        match crate::boot_image::load_cas(lent, full_key) {
-            Ok(Some((keys, existing))) => {
-                let existing_matches_opt = match crate::boot_image::ImageView::read(existing) {
-                    Ok(view) => {
-                        view.header.opt_slot_count == new_opt_count
-                            && view.header.opt_digest == new_opt_digest
-                    }
-                    Err(why) => {
-                        bstd::error::ignored(why, Ignore::KeptAfterRun);
-                        false
-                    }
-                };
-                if !existing_matches_opt || has_new_no_tierup {
-                    let mut img_buf = Vec::new_in(alloc);
-                    let upgraded: Result<Option<crate::boot_image::ImageKeys>, crate::boot_image::BootImageError> = (|| {
-                        if !crate::boot_image::build_from_groups_with_opt(
-                            head,
-                            needs.first().groups(),
-                            img_front,
-                            img_store,
-                            opt_arg,
-                            no_tierup_arg,
-                            geom,
-                            false,
-                            alloc,
-                            &mut img_buf,
-                        )? {
-                            return Ok(None);
-                        }
-                        let new_keys = crate::boot_image::save_cas(lent, full_key, img_buf.as_slice())?;
-                        crate::boot_image::materialize_record(cx, &extent_dir, new_keys.record, img_buf.as_slice())?;
-                        Ok(Some(new_keys))
-                    })();
-                    let replaced = match upgraded {
-                        Ok(Some(new_keys)) => {
-                            boot_image_keys.extend_from_slice(&full_key.rooted(new_keys.all()));
-                            checkpoint_image = Some((full_key, new_keys.record));
-                            true
-                        }
-                        Ok(None) => false,
-                        Err(why) => {
-                            bstd::error::ignored(why, Ignore::KeptAfterRun);
-                            false
-                        }
-                    };
-                    if !replaced {
-                        match crate::boot_image::materialize_record(cx, &extent_dir, keys.record, existing) {
-                            Ok(()) => boot_image_keys.extend_from_slice(&full_key.rooted(keys.all())),
-                            Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
-                        }
-                    }
-                } else {
-                    match crate::boot_image::materialize_record(cx, &extent_dir, keys.record, existing) {
-                        Ok(()) => {
-                            boot_image_keys.extend_from_slice(&full_key.rooted(keys.all()));
-                            checkpoint_image = Some((full_key, keys.record));
-                        }
-                        Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
-                    }
-                }
-            }
-            Ok(None) => {
-                let mut img_buf = Vec::new_in(alloc);
+        match crate::boot_image::find_and_materialize(cx, &extent_dir, lent, full_key) {
+            Ok(extent) => {
+                let existing = mapped_image(extent.as_ref(), head.line.symbol.0, geom, false)?;
                 let built: Result<Option<crate::boot_image::ImageKeys>, crate::boot_image::BootImageError> = (|| {
+                    if !has_new_no_tierup
+                        && let Some((keys, view)) = existing.as_ref()
+                        && view.header.opt_slot_count == new_opt_count
+                        && view.header.opt_digest == new_opt_digest
+                    {
+                        return Ok(Some(*keys));
+                    }
+                    let mut img_buf = Vec::new_in(alloc);
                     if !crate::boot_image::build_from_groups_with_opt(
                         head,
                         needs.first().groups(),
@@ -2460,16 +2477,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     crate::boot_image::materialize_record(cx, &extent_dir, keys.record, img_buf.as_slice())?;
                     Ok(Some(keys))
                 })();
-                match built {
-                    Ok(Some(keys)) => {
-                        boot_image_keys.extend_from_slice(&full_key.rooted(keys.all()));
-                        checkpoint_image = Some((full_key, keys.record));
-                    }
-                    Ok(None) => {}
-                    Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
+                let current = built.map_err(OwnError::BootImage)?;
+                if let Some(keys) = current {
+                    boot_image_keys.extend_from_slice(&full_key.rooted(keys.all()));
+                    checkpoint_image = Some((full_key, keys.record));
+                } else if let Some((keys, _)) = existing {
+                    // Keep the prior image rooted without certifying it for the new epoch.
+                    boot_image_keys.extend_from_slice(&full_key.rooted(keys.all()));
                 }
             }
-            Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
+            Err(why) => return Err(OwnError::BootImage(why)),
         }
         // 2. `Closed` prefix warm-boot image so the next 1-line workspace edit (`Held::Other`)
         //    maps all closed toolchain/dependency functions in ~15 ms and only overlays changed fns.
@@ -2515,68 +2532,18 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                         }
                     }
                     let closed_opt_arg = (!closed_overrides.is_empty()).then_some(&closed_overrides);
-                    match crate::boot_image::load_cas(lent, closed_key) {
-                        Ok(Some((keys, existing))) => {
-                            let closed_opt_count = u32::try_from(closed_sig.len()).unwrap_or(u32::MAX);
-                            let closed_opt_digest = opt_digest_of(&mut closed_sig);
-                            let existing_matches_closed = match crate::boot_image::ImageView::read(existing) {
-                                Ok(view) => {
-                                    view.header.opt_slot_count == closed_opt_count
-                                        && view.header.opt_digest == closed_opt_digest
-                                }
-                                Err(why) => {
-                                    bstd::error::ignored(why, Ignore::KeptAfterRun);
-                                    false
-                                }
-                            };
-                            if (closed_opt_count > 0 && !existing_matches_closed) || has_new_no_tierup {
-                                let mut img_buf = Vec::new_in(alloc);
-                                let upgraded: Result<Option<crate::boot_image::ImageKeys>, crate::boot_image::BootImageError> = (|| {
-                                    if !crate::boot_image::build_from_today_groups_with_opt(
-                                        head,
-                                        closed_groups.as_slice(),
-                                        img_front,
-                                        img_store,
-                                        closed_opt_arg,
-                                        no_tierup_arg,
-                                        geom,
-                                        true,
-                                        alloc,
-                                        &mut img_buf,
-                                    )? {
-                                        return Ok(None);
-                                    }
-                                    let new_keys = crate::boot_image::save_cas(lent, closed_key, img_buf.as_slice())?;
-                                    crate::boot_image::materialize_record(cx, &extent_dir, new_keys.record, img_buf.as_slice())?;
-                                    Ok(Some(new_keys))
-                                })();
-                                let replaced = match upgraded {
-                                    Ok(Some(new_keys)) => {
-                                        boot_image_keys.extend_from_slice(&closed_key.rooted(new_keys.all()));
-                                        true
-                                    }
-                                    Ok(None) => false,
-                                    Err(why) => {
-                                        bstd::error::ignored(why, Ignore::KeptAfterRun);
-                                        false
-                                    }
-                                };
-                                if !replaced {
-                                    match crate::boot_image::materialize_record(cx, &extent_dir, keys.record, existing) {
-                                        Ok(()) => boot_image_keys.extend_from_slice(&closed_key.rooted(keys.all())),
-                                        Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
-                                    }
-                                }
-                            } else {
-                                match crate::boot_image::materialize_record(cx, &extent_dir, keys.record, existing) {
-                                    Ok(()) => boot_image_keys.extend_from_slice(&closed_key.rooted(keys.all())),
-                                    Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            let mut img_buf = Vec::new_in(alloc);
+                    match crate::boot_image::find_and_materialize(cx, &extent_dir, lent, closed_key) {
+                        Ok(extent) => {
+                            let existing = mapped_image(extent.as_ref(), head.line.symbol.0, geom, true)?;
                             let built: Result<Option<crate::boot_image::ImageKeys>, crate::boot_image::BootImageError> = (|| {
+                                if !has_new_no_tierup
+                                    && let Some((keys, view)) = existing.as_ref()
+                                    && u32::try_from(closed_sig.len()) == Ok(view.header.opt_slot_count)
+                                    && view.header.opt_digest == opt_digest_of(&mut closed_sig)
+                                {
+                                    return Ok(Some(*keys));
+                                }
+                                let mut img_buf = Vec::new_in(alloc);
                                 if !crate::boot_image::build_from_today_groups_with_opt(
                                     head,
                                     closed_groups.as_slice(),
@@ -2595,13 +2562,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                 crate::boot_image::materialize_record(cx, &extent_dir, keys.record, img_buf.as_slice())?;
                                 Ok(Some(keys))
                             })();
-                            match built {
-                                Ok(Some(keys)) => boot_image_keys.extend_from_slice(&closed_key.rooted(keys.all())),
-                                Ok(None) => {}
-                                Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
+                            let current = built.map_err(OwnError::BootImage)?;
+                            if let Some(keys) = current.or_else(|| existing.map(|(keys, _)| keys)) {
+                                boot_image_keys.extend_from_slice(&closed_key.rooted(keys.all()));
                             }
                         }
-                        Err(why) => bstd::error::ignored(why, Ignore::KeptAfterRun),
+                        Err(why) => return Err(OwnError::BootImage(why)),
                     }
                 }
             }
@@ -2684,7 +2650,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         walked.push(key);
     }
     let mut toolchain_made = codes.toolchain_made();
-    let had_new_aux = !opt_cas_keys.is_empty()
+    let wrote_new_opt = tier_table.wrote_new_opt || !fleet_warmed.is_empty();
+    let had_new_aux = wrote_new_opt
         || !blzlir_cas_keys.is_empty()
         || !hit_program_air.is_empty()
         || !pending_typed_batches.is_empty()
@@ -2900,20 +2867,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     }
-    // Bump `SotaScanEpoch` ONLY when this run promoted new SOTA/opt code records into CAS so the
-    // next run knows to refresh the `BZEX01` slab; unchanged runs keep the same epoch and take
-    // `DirectMmap` with zero SOTA CAS rescan even when `opt_slot_count == 0`.
-    let mut final_sota_epoch = sota_epoch;
-    if !opt_cas_keys.is_empty()
-        && let Some(shape) = overrides.pgo_shape
-    {
-        let next_epoch = sota_epoch.next();
-        if let Some((ep_ptr, ep_rec)) = save_sota_scan_epoch(lent, shape, next_epoch) {
-            walked.push(ep_ptr);
-            walked.push(ep_rec);
-            final_sota_epoch = next_epoch;
-        }
-    }
+    let trivial_warm_renew_only = persist_plan.skip_boot_image_and_list
+        && persist_plan.skip_verified_cache
+        && persist_plan.skip_pgo_write
+        && !had_new_aux;
+    let final_sota_epoch = if trivial_warm_renew_only {
+        sota_epoch
+    } else {
+        finish_sota_scan_epoch(lent, overrides.pgo_shape, sota_epoch, wrote_new_opt, &mut walked)?
+    };
     // Record `WarmLaunchMeta` for the persisted full `BZEX01` slab whenever this run built or
     // updated it (so the very next unchanged rerun hits `DirectMmap` with zero `body_ids` /
     // zero SOTA CAS rescan / zero `BZEX01` rewrite).
@@ -2949,7 +2911,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             .map_err(start_list::ListError::Cap)
             .and_then(|()| start_list::write(lent, &today.name, held, bytes.as_slice()));
         match wrote {
-            Ok(_) => {
+            Ok(outcome) => {
+                if outcome == start_list::Wrote::Written
+                    && let Some(ptr) = hint_ptr()
+                {
+                    LaunchHint { name: today.name, verified: run_verified_id }.save(lent, ptr)
+                        .map_err(|why| OwnError::StartList(start_list::ListError::Store(why)))?;
+                }
                 let mut rows = Vec::new_in(alloc);
                 for group in needs.first().groups() {
                     let code = group.code;
@@ -2970,9 +2938,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     };
-    // The program's code and its list, named by the program root (per program, request shape
-    // and user, store/roots.rs) for the next run from any checkout: the start list's keys and
-    // the walk's, one index, one root.
+    // Keep the list and walk together under this descriptor's own program root.
     #[cfg(feature = "publish")]
     if ran.status == 0
         // The pre-run profile selected the code's contexts and therefore its producer key.
@@ -2991,11 +2957,6 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         publish_fleet_pgo(cx, &output, &signer, lent, fleet_snapshot_key(program, builder.isa, machine.features), profile, &pairs, alloc)
             .map_err(OwnError::FleetJumpStart)?;
     }
-    let trivial_warm_renew_only = persist_plan.skip_boot_image_and_list
-        && persist_plan.skip_verified_cache
-        && persist_plan.skip_pgo_write
-        && !had_new_aux
-        && toolchain_made.is_empty();
     if trivial_warm_renew_only {
         // Zero new code, PGO, or verified records: renew existing program and warm-boot roots in
         // O(1) without writing new CAS index records on trivial warm exits (e.g. `--version`).
@@ -3011,6 +2972,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             crate::store::roots::renew_warm_boot_image(lent, &full_key.root_id());
         }
     } else {
+        if let Some(ptr) = hint_ptr() {
+            match lent.pointed(ReservedTag::Drive.tag(), &ptr) {
+                Ok(Some(rec)) => walked.extend_from_slice(&[ptr, rec]),
+                Ok(None) | Err(LentError::TargetGone { .. }) => {}
+                Err(why) => return Err(OwnError::StartList(start_list::ListError::Store(why))),
+            }
+        }
         // Read the live index even on unchanged launches. If its pointer
         // cannot be read, preserve the old root instead of pruning its keys.
         let rooted = match slot_index_keys(lent, today.name) {
@@ -3681,6 +3649,9 @@ struct SymbolTierTable<'id, 't> {
     pgo_count: u32,
     loaded_opt_count: u32,
     newly_no_tierup_count: u32,
+    wrote_new_opt: bool,
+    // Let the child finish and drain all workers before reporting the first failed save.
+    opt_save_error: Option<LentError>,
 }
 
 impl<'id, 't> SymbolTierTable<'id, 't> {
@@ -3700,6 +3671,8 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             pgo_count: 0,
             loaded_opt_count: 0,
             newly_no_tierup_count: 0,
+            wrote_new_opt: false,
+            opt_save_error: None,
         }
     }
 
@@ -4000,6 +3973,26 @@ impl PgoWeights for SymbolTierTable<'_, '_> {
     }
 }
 
+/// Borrow the standalone extent for structural checks. The child verifies the record digest.
+fn mapped_image(
+    extent: Option<&(crate::boot_image::ImageKeys, blaze_core::Mapping)>,
+    entry_symbol: [u8; 32],
+    geometry: crate::boot_image::Geometry,
+    closed: bool,
+) -> Result<Option<(crate::boot_image::ImageKeys, crate::boot_image::ImageView<'_>)>, OwnError> {
+    let Some((keys, mapping)) = extent else { return Ok(None) };
+    let view = crate::boot_image::ImageView::read(mapping.bytes()).map_err(OwnError::BootImage)?;
+    if view.header.entry_symbol != entry_symbol
+        || view.header.geometry != geometry
+        || (view.header.flags & crate::boot_image::FLAG_CLOSED_PREFIX != 0) != closed
+    {
+        return Err(OwnError::BootImage(crate::boot_image::BootImageError::BadSection {
+            what: "entry, geometry or closed prefix disagrees with the launch descriptor",
+        }));
+    }
+    Ok(Some((*keys, view)))
+}
+
 /// Records symbols whose `BZEX01` slot carries [`SLOT_FLAG_OPT`] or [`SLOT_FLAG_NO_TIERUP`]
 /// into `tier_table` so redundant tier-up requests and front-end boots are skipped in O(N) without
 /// hashing `-O0` records.
@@ -4161,7 +4154,7 @@ fn decode_opt_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<AVec
 
 /// Persists an opt `CodeRecord` into CAS, incorporating `inlined_callees` into the Rule 21 key
 /// and writing a verified `BZS1` dep-manifest whenever cross-function callees were spliced.
-/// Appends all persisted `(ptr, rec)` pairs to `opt_cas_keys` for GC rooting.
+/// Roots all pairs and reports whether the code or its dependency manifest changed.
 #[expect(clippy::too_many_arguments, reason = "Rule 21 opt CAS save over lent, key inputs, inlined callees, base-key lookup, and root accumulator")]
 fn save_opt_cas_with_inlined<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
@@ -4174,46 +4167,36 @@ fn save_opt_cas_with_inlined<D: Driver>(
     mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
     opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
     alloc: Alloc<'_>,
-) -> Result<(), LentError> {
+) -> Result<bool, LentError> {
     if inlined_callees.is_empty() {
         let ptr = opt_ptr_key(symbol, base_key, isa, features);
-        let pair = save_opt_cas(lent, ptr, code_bytes)?;
-        opt_cas_keys.push(pair);
-        return Ok(());
+        let (rec, wrote_new) = save_opt_cas(lent, ptr, code_bytes)?;
+        opt_cas_keys.push((ptr, rec));
+        return Ok(wrote_new);
     }
     if inlined_callees.len() > MAX_OPT_INLINED_DEPS {
-        return Ok(());
+        return Ok(false);
     }
     let mut deps: AVec<'_, OptInlinedDep> = Vec::with_capacity_in(inlined_callees.len(), alloc);
     for &(callee_sym, callee_lir_digest) in inlined_callees {
         let Some(callee_base_key) = base_key_of(&callee_sym) else {
             // Rule 21: never persist an inlined opt record without a verifiable base_key for
             // every spliced callee.
-            return Ok(());
+            return Ok(false);
         };
         deps.push(OptInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
     }
     let Some(manifest_bytes) = encode_opt_inlined_deps_in(deps.as_slice(), alloc) else {
-        return Ok(());
+        return Ok(false);
     };
     let inlined_ptr = opt_ptr_key_with_inlined(symbol, base_key, isa, features, inlined_callees);
-    let code_pair = save_opt_cas(lent, inlined_ptr, code_bytes)?;
-    opt_cas_keys.push(code_pair);
+    let (code_rec, wrote_new) = save_opt_cas(lent, inlined_ptr, code_bytes)?;
+    opt_cas_keys.push((inlined_ptr, code_rec));
 
     let deps_ptr = opt_deps_ptr_key(symbol, base_key, isa, features);
-    let deps_rec = CasKey(ContentId::of(OPT_DEPS_REC_DOMAIN, manifest_bytes.as_slice()));
-    let tag = ReservedTag::Code.tag();
-    let already = match lent.pointed(tag, &deps_ptr) {
-        Ok(Some(cur)) => cur == deps_rec,
-        Ok(None) | Err(LentError::TargetGone { .. }) => false,
-        Err(why) => return Err(why),
-    };
-    if !already {
-        lent.put(&deps_rec, Namespace::LOCAL, tag, manifest_bytes.as_slice())?;
-        lent.point(tag, &deps_ptr, &deps_rec)?;
-    }
+    let (deps_rec, deps_changed) = save_local_opt_record(lent, deps_ptr, OPT_DEPS_REC_DOMAIN, &manifest_bytes)?;
     opt_cas_keys.push((deps_ptr, deps_rec));
-    Ok(())
+    Ok(wrote_new || deps_changed)
 }
 
 /// Loads a cached opt `CodeRecord` for `(symbol, base_code_key, isa, host_features)`, verifying
@@ -4331,37 +4314,48 @@ pub(crate) fn save_opt_cas_public<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr: CasKey,
     code_bytes: &[u8],
-) -> Result<(CasKey, CasKey), LentError> {
-    let tag = ReservedTag::Code.tag();
-    if lent.tag_of(&ptr)?.is_none() {
-        lent.put(&ptr, Namespace::PUBLIC, tag, code_bytes)?;
-    }
-    Ok((ptr, ptr))
+) -> Result<(CasKey, bool), LentError> {
+    use blaze_keyed::store::Put;
+
+    // A tag alone cannot distinguish an equal save from conflicting code under the same key.
+    let wrote = match lent.put(&ptr, Namespace::PUBLIC, ReservedTag::Code.tag(), code_bytes)? {
+        Put::Written => true,
+        Put::Same => false,
+        Put::Other => unreachable!("Lent::put returns LentError::TwoValues on conflict"),
+    };
+    Ok((ptr, wrote))
 }
 
 /// Persists verified opt `CodeRecord` bytes into CAS under `ReservedTag::Code`: writes directly
 /// into `Namespace::PUBLIC` when `TRUSTED_BUILDER` is set, and into `Namespace::LOCAL` otherwise.
-/// Returns `(ptr_key, rec_key)` for GC rooting.
+/// Returns the record key for GC and whether this save changed the cache.
 pub(crate) fn save_opt_cas<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr: CasKey,
     code_bytes: &[u8],
-) -> Result<(CasKey, CasKey), LentError> {
+) -> Result<(CasKey, bool), LentError> {
     if crate::store::TRUSTED_BUILDER {
         return save_opt_cas_public(lent, ptr, code_bytes);
     }
-    let rec = CasKey(ContentId::of(OPT_CODE_REC_DOMAIN, code_bytes));
+    save_local_opt_record(lent, ptr, OPT_CODE_REC_DOMAIN, code_bytes)
+}
+
+fn save_local_opt_record<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr: CasKey,
+    domain: &'static str,
+    bytes: &[u8],
+) -> Result<(CasKey, bool), LentError> {
+    let rec = CasKey(ContentId::of(domain, bytes));
     let tag = ReservedTag::Code.tag();
-    let already = match lent.pointed(tag, &ptr) {
-        Ok(Some(cur)) => cur == rec,
-        Ok(None) | Err(LentError::TargetGone { .. }) => false,
+    match lent.pointed(tag, &ptr) {
+        Ok(Some(cur)) if cur == rec => return Ok((rec, false)),
+        Ok(_) | Err(LentError::TargetGone { .. }) => {}
         Err(why) => return Err(why),
-    };
-    if !already {
-        lent.put(&rec, Namespace::LOCAL, tag, code_bytes)?;
-        lent.point(tag, &ptr, &rec)?;
     }
-    Ok((ptr, rec))
+    lent.put(&rec, Namespace::LOCAL, tag, bytes)?;
+    lent.point(tag, &ptr, &rec)?;
+    Ok((rec, true))
 }
 
 #[derive(Clone, Copy)]
@@ -5903,7 +5897,7 @@ where
                             );
                         }
                         if let Some((record_id, code_bytes)) = done.compiled {
-                            if let Err(why) = save_opt_cas_with_inlined(
+                            match save_opt_cas_with_inlined(
                                 lent,
                                 done.symbol,
                                 done.base_key,
@@ -5915,7 +5909,8 @@ where
                                 opt_cas_keys,
                                 alloc,
                             ) {
-                                bstd::error::ignored(why, Ignore::OptionalOptCas);
+                                Ok(wrote) => tier_table.wrote_new_opt |= wrote,
+                                Err(why) => { tier_table.opt_save_error.get_or_insert(why); }
                             }
                             if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
                                 tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
@@ -7203,7 +7198,7 @@ where
                 lazy.image_sources().0.persist_blzlir_bytes(CodeSymbol(done.symbol), done.base_key, lir_key, lir_bytes);
             }
             let ok = if let Some((record_id, code_bytes)) = done.compiled {
-                if let Err(why) = save_opt_cas_with_inlined(
+                match save_opt_cas_with_inlined(
                     lent,
                     done.symbol,
                     done.base_key,
@@ -7215,7 +7210,8 @@ where
                     opt_cas_keys,
                     alloc,
                 ) {
-                    bstd::error::ignored(why, Ignore::OptionalOptCas);
+                    Ok(wrote) => tier_table.wrote_new_opt |= wrote,
+                    Err(why) => { tier_table.opt_save_error.get_or_insert(why); }
                 }
                 if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
                     tier_table.mark_opt_verified_identical(brand_alloc, done.symbol);
@@ -8043,6 +8039,64 @@ mod tests {
     }
 
     #[test]
+    fn sota_epoch_tracks_opt_writes_not_cached_roots() {
+        use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let settings = StoreSettings { trusted_writer: true, ..StoreSettings::default() };
+        let mut cfg = config(FileName::new("store").expect("dir"), &settings, Facts { boot: Some(1), nonce: 1 }, alloc);
+        cfg.liveness = Liveness::Reached;
+        let Ok(lent) = open(Sim::new(17, Faults::default()), cfg, alloc) else {
+            panic!("open store");
+        };
+        let shape = ContentId([1; 32]);
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
+        let code = fleet_test_code_record(alloc);
+        // Write new code, repeat the identical save, then change only the callee's base key.
+        for (callee_base, expected) in [(2, 2), (2, 2), (3, 3)] {
+            let epoch = load_sota_scan_epoch(&lent, Some(shape)).expect("load epoch");
+            let mut opt_cas_keys = Vec::new_in(alloc);
+            let wrote = save_opt_cas_with_inlined(
+                &lent, [4; 32], [5; 32], isa, 1, &code, &[([6; 32], [7; 32])],
+                |_| Some([callee_base; 32]), &mut opt_cas_keys, alloc,
+            ).expect("save optimized code and dependencies");
+            assert_eq!(opt_cas_keys.len(), 2);
+            assert_eq!(wrote, expected != epoch.0);
+            let mut walked = std::vec::Vec::new_in(*lent.alloc());
+            let after = finish_sota_scan_epoch(&lent, Some(shape), epoch, wrote, &mut walked).expect("finish epoch");
+            assert_eq!(after.0, expected);
+            assert_eq!(load_sota_scan_epoch(&lent, Some(shape)).expect("reload epoch").0, expected);
+            let ptr = sota_epoch_ptr_key(shape);
+            let rec = lent.pointed(ReservedTag::Drive.tag(), &ptr).expect("read epoch").expect("epoch");
+            assert_eq!(walked.as_slice(), &[ptr, rec]);
+        }
+        let ptr = sota_epoch_ptr_key(shape);
+        let tag = ReservedTag::Drive.tag();
+        for bytes in [&[0u8; 4][..], &[1; 5][..], &[1; 3][..], &[1; 4][..]] {
+            let rec = if bytes == [1; 4] {
+                CasKey(ContentId([0xab; 32]))
+            } else {
+                CasKey(ContentId::of(SOTA_EPOCH_REC_DOMAIN, bytes))
+            };
+            lent.put(&rec, Namespace::LOCAL, tag, bytes).expect("plant invalid epoch");
+            lent.point(tag, &ptr, &rec).expect("point at invalid epoch");
+            assert!(matches!(load_sota_scan_epoch(&lent, Some(shape)), Err(OwnError::WarmPlan(_))));
+        }
+        assert!(SotaScanEpoch(u32::MAX).next().is_err());
+        let bad_shape = ContentId([0xcd; 32]);
+        lent.put(&sota_epoch_ptr_key(bad_shape), Namespace::LOCAL, tag, b"not a pointer").expect("plant collision");
+        let mut walked = std::vec::Vec::new_in(*lent.alloc());
+        assert!(matches!(
+            finish_sota_scan_epoch(&lent, Some(bad_shape), SotaScanEpoch::INITIAL, true, &mut walked),
+            Err(OwnError::OptStore(LentError::PointerTag { .. }))
+        ));
+        assert!(walked.is_empty());
+    }
+
+    #[test]
     fn opt_cas_round_trip_persists_and_verifies_code_record() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
         use blaze_core::FileName;
@@ -8069,10 +8123,10 @@ mod tests {
         let mut code_bytes = Vec::new_in(alloc);
         encode(&seal(rec).expect("seal"), &mut code_bytes);
 
-        let (saved_ptr, saved_rec) = save_opt_cas(&lent, ptr, code_bytes.as_slice()).expect("save");
-        assert_eq!(saved_ptr, ptr);
+        let (saved_rec, wrote) = save_opt_cas(&lent, ptr, code_bytes.as_slice()).expect("save");
+        assert!(wrote);
         let (loaded_ptr, loaded_rec, loaded_bytes) = load_opt_cas(&lent, ptr).expect("load").expect("hit");
-        assert_eq!(loaded_ptr, saved_ptr);
+        assert_eq!(loaded_ptr, ptr);
         assert_eq!(loaded_rec, saved_rec);
         assert_eq!(loaded_bytes, code_bytes.as_slice());
 
@@ -8081,8 +8135,13 @@ mod tests {
         let mac_isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let portable_features = portable_opt_machine(mac_isa).features;
         let pub_ptr = opt_ptr_key([0x66u8; 32], [0x77u8; 32], mac_isa, portable_features);
-        let (pp, pr) = save_opt_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save public");
-        assert_eq!(pp, pub_ptr);
+        let (pr, wrote) = save_opt_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save public");
+        assert!(wrote);
+        assert!(!save_opt_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save again").1);
+        assert!(matches!(
+            save_opt_cas_public(&lent, pub_ptr, b"conflicting code"),
+            Err(LentError::TwoValues { .. })
+        ));
         assert_eq!(pr, pub_ptr);
         assert_eq!(lent.get(&pub_ptr).expect("get public").expect("present").namespace, Namespace::PUBLIC);
         // Simulate an M4 host with extra feature bits hitting the portable PUBLIC record:
@@ -8237,10 +8296,11 @@ mod tests {
             Err(err) => panic!("open store: {err:?}"),
         };
         let ptr = opt_ptr_key(symbol, got_base, isa, machine.features);
-        let (saved_ptr, saved_rec) = save_opt_cas(&lent, ptr, code_bytes).expect("save opt CAS");
+        let (saved_rec, wrote) = save_opt_cas(&lent, ptr, code_bytes).expect("save opt CAS");
+        assert!(wrote);
         let (loaded_ptr, loaded_rec, loaded_bytes) =
             load_opt_cas(&lent, ptr).expect("load opt CAS").expect("opt CAS hit");
-        assert_eq!(loaded_ptr, saved_ptr);
+        assert_eq!(loaded_ptr, ptr);
         assert_eq!(loaded_rec, saved_rec);
         assert_eq!(loaded_bytes, code_bytes);
     }
@@ -9343,10 +9403,10 @@ mod tests {
         let isa = Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true };
         let ptr = opt_ptr_key([2; 32], [3; 32], isa, 1);
         let code = fleet_test_code_record(alloc);
-        let pair = save_opt_cas(&source, ptr, &code).expect("save optimized code");
+        let (rec, _) = save_opt_cas(&source, ptr, &code).expect("save optimized code");
         let snapshot = fleet_snapshot_key(program, isa, 1);
         let signer = blaze_remote::Signer::from_seed(&[4; 32]);
-        let objects = seal_fleet_pgo(&signer, &source, snapshot, profile, &[pair], alloc)
+        let objects = seal_fleet_pgo(&signer, &source, snapshot, profile, &[(ptr, rec)], alloc)
             .expect("seal fleet publication");
         let wrong_ledger = blaze_remote::trust::Ledger::new(alloc);
         let wrong_keys = [blaze_remote::Signer::from_seed(&[5; 32]).public()];
@@ -10492,7 +10552,7 @@ mod tests {
         let sim = Sim::new(902, Faults::default());
         let mut cfg = config(
             FileName::new("store").expect("dir"),
-            &StoreSettings::default(),
+            &StoreSettings { trusted_writer: true, ..StoreSettings::default() },
             Facts { boot: Some(1), nonce: 1 },
             alloc,
         );
@@ -10521,7 +10581,12 @@ mod tests {
 
         // Seed opt CAS with the EXACT same bytes as the published `-O0` record.
         let opt_ptr = opt_ptr_key(sym, base_key, isa, machine.features);
-        let _ = save_opt_cas(&lent, opt_ptr, rec_bytes).expect("save opt cas");
+        let (_, wrote) = save_opt_cas(&lent, opt_ptr, rec_bytes).expect("save opt cas");
+        let shape = Some(ContentId([0x28; 32]));
+        let mut walked = std::vec::Vec::new_in(*lent.alloc());
+        let seeded = finish_sota_scan_epoch(&lent, shape, SotaScanEpoch::INITIAL, wrote, &mut walked).expect("seed epoch");
+        assert_eq!(seeded.0, 2);
+        walked.clear();
 
         // Pre-populate `needs` with `sym` already published at `rec_id` (simulating BZEX01 load
         // where `record_loaded_opt_symbols` skipped `sym` because `entry.record_id == o0_rec`).
@@ -10620,6 +10685,10 @@ mod tests {
                 alloc,
             )
             .expect("drive_tiered byte-identical opt run");
+            let warm = finish_sota_scan_epoch(&lent, shape, seeded, tier_table.wrote_new_opt, &mut walked).expect("warm epoch");
+            assert_eq!(warm.0, seeded.0, "cached opt hits advanced the scan epoch");
+            assert_eq!(load_sota_scan_epoch(&lent, shape).expect("reload epoch").0, seeded.0);
+            assert_eq!(walked.len(), 2, "a warm root must retain the epoch pair");
             let promoted_empty = tier_table.promoted_len() == 0;
             (ran, promoted_empty)
         });
@@ -10774,7 +10843,7 @@ mod tests {
             &mut rooted,
             alloc,
         ) {
-            Ok(()) => {}
+            Ok(wrote) => assert!(wrote),
             Err(err) => panic!("save v1 inlined opt: {err:?}"),
         }
         assert_eq!(rooted.len(), 2, "must root both inlined code record and BZS1 manifest");
@@ -10826,7 +10895,7 @@ mod tests {
             &mut rooted,
             alloc,
         ) {
-            Ok(()) => {}
+            Ok(wrote) => assert!(wrote),
             Err(err) => panic!("save v2 inlined opt: {err:?}"),
         }
         let hit_v2 = match load_opt_cas_for_machine_with_deps(
@@ -11403,6 +11472,75 @@ mod tests {
     }
 
     #[test]
+    fn mapped_image_checks_entry_geometry_and_prefix_before_reuse() {
+        use blaze_cas::plain::Settings;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use blaze_ladder::run::special::{EntryLine, StartHead};
+        use crate::boot_image::{Geometry, GroupInput, ImageKey, build_image, save_cas};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(FileName::new("store").expect("dir"), &Settings::default(), Facts { boot: Some(1), nonce: 9 }, alloc);
+        let Ok(lent) = open(Sim::new(2042, Faults::default()), cfg, alloc) else { panic!("open store") };
+        let symbol = [1; 32];
+        let head = StartHead { line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(symbol) }, personality: None };
+        let geom = Geometry::for_page_size(4096).expect("geometry");
+        let code = fleet_test_code_record(alloc);
+        let group = GroupInput {
+            symbol,
+            record_id: blaze_blake3::hash(&code),
+            code_bytes: &code,
+            values: &[],
+            datums: &[],
+            names_tls_desc: false,
+            slot_flags: 0,
+        };
+        let mut bytes = Vec::new_in(alloc);
+        build_image(head, &[group], geom, false, alloc, &mut bytes).expect("build image");
+        let keys = save_cas(&lent, ImageKey(ContentId([2; 32])), &bytes).expect("save image");
+        let extent = (keys, blaze_core::Mapping::copy(&bytes));
+        let (_, view) = mapped_image(Some(&extent), symbol, geom, false).expect("valid image").expect("hit");
+        assert_eq!(view.raw().as_ptr(), extent.1.bytes().as_ptr());
+        let other = Geometry::for_page_size(16_384).expect("geometry");
+        for (entry, geometry, prefix) in [([3; 32], geom, false), (symbol, other, false), (symbol, geom, true)] {
+            assert!(matches!(mapped_image(Some(&extent), entry, geometry, prefix), Err(OwnError::BootImage(_))));
+        }
+    }
+
+    #[test]
+    fn previous_descriptor_hint_is_scoped_and_never_repoints_a_list() {
+        use blaze_cas::plain::Settings;
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(FileName::new("store").expect("dir"), &Settings::default(), Facts { boot: Some(1), nonce: 9 }, alloc);
+        let Ok(lent) = open(Sim::new(2041, Faults::default()), cfg, alloc) else { panic!("open store") };
+        let shape = ContentId([1; 32]);
+        let producer = ContentId([2; 32]);
+        let ptr = LaunchHint::pointer(shape, &[3; 32], producer);
+        let a = LaunchHint { name: start_list::ListName::of(&ContentId([4; 32])), verified: ContentId([5; 32]) };
+        let b = LaunchHint { name: start_list::ListName::of(&ContentId([6; 32])), verified: ContentId([7; 32]) };
+        for hint in [a, b] {
+            start_list::write(&lent, &hint.name, None, &hint.name.id().0).expect("write descriptor");
+            hint.save(&lent, ptr).expect("write hint");
+            assert_eq!(LaunchHint::load(&lent, ptr).expect("read hint"), Some(hint));
+        }
+        for hint in [a, b] {
+            assert_eq!(start_list::held(&lent, &hint.name).expect("read descriptor"), Some(hint.name.id().0.as_slice()));
+        }
+        for other in [
+            LaunchHint::pointer(ContentId([8; 32]), &[3; 32], producer),
+            LaunchHint::pointer(shape, &[8; 32], producer),
+            LaunchHint::pointer(shape, &[3; 32], ContentId([8; 32])),
+        ] {
+            assert_eq!(LaunchHint::load(&lent, other).expect("read unrelated hint"), None);
+        }
+    }
+
+    #[test]
     fn warm_launch_plan_skips_sota_rescan_when_sota_slot_count_is_zero_and_rescans_on_epoch_bump() {
         use blaze_cas::plain::{Liveness, Settings as StoreSettings};
         use blaze_core::FileName;
@@ -11444,7 +11582,7 @@ mod tests {
         let closed_digest = [0x33u8; 32];
 
         // Initial epoch is 1. Before `WarmLaunchMeta` is stored, rescan is required once.
-        let epoch1 = super::load_sota_scan_epoch(&lent, Some(shape));
+        let epoch1 = super::load_sota_scan_epoch(&lent, Some(shape)).expect("initial epoch");
         assert_eq!(epoch1.0, 1);
         let id1 = blaze_run::warm_reuse::WarmImageIdentity {
             target_abi_digest: abi,
@@ -11498,9 +11636,9 @@ mod tests {
 
             // Bumping `SotaScanEpoch` (after a run promotes new SOTA records) invalidates DirectMmap
             // once so the next run picks up newly promoted SOTA slots.
-            let epoch2 = epoch1.next();
-            assert!(super::save_sota_scan_epoch(&lent, shape, epoch2).is_some());
-            assert_eq!(super::load_sota_scan_epoch(&lent, Some(shape)).0, 2);
+            let epoch2 = epoch1.next().expect("advance epoch");
+            super::save_sota_scan_epoch(&lent, shape, epoch2).expect("save epoch");
+            assert_eq!(super::load_sota_scan_epoch(&lent, Some(shape)).expect("reload epoch").0, 2);
             let id2 = blaze_run::warm_reuse::WarmImageIdentity {
                 target_abi_digest: abi,
                 pgo_digest: pgo,

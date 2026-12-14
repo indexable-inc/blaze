@@ -6249,6 +6249,7 @@ mod boot_image_rt {
     };
 
     use crate::embed::BootImage;
+    use core::ptr::NonNull;
 
     pub(super) fn map_bzex_err(why: BzexError) -> RunModeError {
         let msg = match why {
@@ -6276,34 +6277,139 @@ mod boot_image_rt {
         Ok(u32::from_le_bytes(raw))
     }
 
+    /// Keep the view alive through validation and installation, including early errors.
+    struct MappedExtent {
+        base: NonNull<u8>,
+        len: usize,
+        // Keep write sharing denied until after UnmapViewOfFile.
+        #[cfg(windows)]
+        _file: std::fs::File,
+    }
+
+    impl MappedExtent {
+        fn bytes(&self) -> &[u8] {
+            // SAFETY: map_extent owns a readable, length-checked view. The store
+            // publishes closed, immutable files and replaces them only by rename.
+            // This borrow ends before the mapping can be dropped.
+            unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) }
+        }
+    }
+
+    impl Drop for MappedExtent {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            // SAFETY: we own the original mapping and no borrows remain.
+            unsafe { blaze_sys::posix::io::munmap(self.base, self.len) }
+                .expect("unmap cached program extent");
+            #[cfg(windows)]
+            // SAFETY: this is the original view base and no borrows remain.
+            unsafe { blaze_sys::windows::memory::unmap_view(self.base.cast()) }
+                .expect("unmap cached program extent");
+        }
+    }
+
     /// In-process callers open their own paths under the ordinary filesystem policy.
-    fn read_image(path: &[u8]) -> Result<std::vec::Vec<u8>, RunModeError> {
+    fn map_image(path: &[u8]) -> Result<MappedExtent, RunModeError> {
         if path.is_empty() || path.len() >= PATH_MOST || path.contains(&0) {
             return Err(err("image path invalid or too long"));
         }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
         #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt as _;
+        let name = {
+            use blaze_sys::posix::io::OpenFlags;
+            use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+            let flags = OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK;
+            options.custom_flags(i32::try_from(flags.bits()).expect("open flags fit int"));
             std::ffi::OsStr::from_bytes(path)
         };
-        #[cfg(target_os = "windows")]
-        let path = core::str::from_utf8(path).map_err(|_| err("image path is not UTF-8"))?;
-        let file = std::fs::File::open(path).map_err(|_| err("could not open the cached program"))?;
-        snapshot(file)
+        #[cfg(windows)]
+        let name = {
+            use blaze_sys::windows::fs::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+            core::str::from_utf8(path).map_err(|_| err("image path is not UTF-8"))?
+        };
+        map_extent(options.open(name).map_err(|_| err("could not open the cached program"))?)
     }
 
-    /// A private file mapping can observe concurrent writes and truncation.
-    /// Snapshot before hashing and close the file before any guest code can run.
-    fn snapshot(mut file: std::fs::File) -> Result<std::vec::Vec<u8>, RunModeError> {
-        use std::io::Read as _;
+    /// Validate and map one handle. Bulk I/O's whole-file read-ahead would
+    /// prefetch the entire extent before the verifier touches the first byte.
+    fn map_extent(file: std::fs::File) -> Result<MappedExtent, RunModeError> {
         let meta = file.metadata().map_err(|_| err("image metadata unavailable"))?;
         let size = usize::try_from(meta.len()).map_err(|_| err("image size overflow"))?;
         if !meta.is_file() || !(HEADER_LEN..=MOST_BOOT_IMAGE_BYTES).contains(&size) {
             return Err(err("image file size invalid or past cap"));
         }
-        let mut bytes = std::vec![0; size];
-        file.read_exact(&mut bytes).map_err(|_| err("could not read the cached program"))?;
-        Ok(bytes)
+        if !meta.permissions().readonly() {
+            return Err(err("cached program extent is writable"));
+        }
+        #[cfg(unix)]
+        let base = {
+            use blaze_sys::posix::io::{MapFlags, Prot, mmap};
+            use std::os::{fd::AsRawFd as _, unix::fs::MetadataExt as _};
+            if meta.mode() & 0o7777 != 0o444 {
+                return Err(err("cached program extent must have mode 0444"));
+            }
+            let fd = blaze_sys::Fd::new(file.as_raw_fd());
+            // SAFETY: the kernel chooses a fresh range over the checked inode.
+            // No writable alias is retained by the immutable extent publisher.
+            unsafe { mmap(None, size, Prot::READ, MapFlags::PRIVATE, Some(fd), 0) }
+                .map_err(|_| err("could not map the cached program"))?
+        };
+        #[cfg(windows)]
+        let base = {
+            use blaze_sys::windows::{Handle, OwnedHandle, memory};
+            use std::os::windows::io::AsRawHandle as _;
+            let handle = Handle::from_raw(file.as_raw_handle());
+            let raw = memory::create_file_mapping_read_only(handle)
+                .map_err(|_| err("could not create cached program section"))?;
+            // SAFETY: the new section handle is owned solely by this guard.
+            let section = unsafe { OwnedHandle::from_raw(raw) };
+            memory::map_view_read_only(section.handle(), 0, size)
+                .map_err(|_| err("could not map the cached program"))?.cast::<u8>()
+        };
+        Ok(MappedExtent {
+            base,
+            len: size,
+            #[cfg(windows)]
+            _file: file,
+        })
+    }
+
+    #[cfg(all(test, unix))]
+    #[test]
+    fn extent_checks_the_open_inode_and_survives_atomic_replacement() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("blaze-bzex-map-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create mapping test directory");
+        let path = dir.join("image");
+        let staged = dir.join("staged");
+        let open = || map_image(path.as_os_str().as_encoded_bytes());
+        assert!(matches!(
+            map_image(dir.as_os_str().as_encoded_bytes()),
+            Err(RunModeError::BootImage { why: "image file size invalid or past cap" })
+        ));
+        std::fs::write(&path, [1u8; HEADER_LEN]).expect("write original extent");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).expect("make executable");
+        assert!(matches!(
+            open(),
+            Err(RunModeError::BootImage { why: "cached program extent must have mode 0444" })
+        ));
+        let protect = |p: &std::path::Path| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o444)).expect("protect extent");
+        };
+        protect(&path);
+        let original = open().expect("map original");
+        std::fs::write(&staged, [2u8; HEADER_LEN]).expect("stage replacement");
+        protect(&staged);
+        std::fs::rename(&staged, &path).expect("publish replacement");
+        let replacement = open().expect("map replacement");
+        std::fs::remove_file(&path).expect("unlink replacement");
+        std::fs::remove_dir(&dir).expect("remove mapping test directory");
+        assert_eq!(original.bytes(), &[1u8; HEADER_LEN]);
+        assert_eq!(replacement.bytes(), &[2u8; HEADER_LEN]);
     }
 
     pub(super) struct ParsedImage<'b> {
@@ -6428,7 +6534,7 @@ mod boot_image_rt {
             return load_image(BootImage::Sealed(image), entry, mode, memory, ImageLoadMode::ParentDriven, prepare_native);
         }
         let image = crate::embed::IMAGE_CACHE.get_or_prepare(digest, || {
-            crate::embed::CachedImage::new(&read_image(path)?, digest).map_err(parent_image_error)
+            crate::embed::CachedImage::new(map_image(path)?.bytes(), digest).map_err(parent_image_error)
         })?;
         #[cfg(target_os = "linux")]
         {
@@ -6453,8 +6559,8 @@ mod boot_image_rt {
         prepare_native: impl FnOnce(&mut NativeMemory<'a, B>) -> Result<(), RunModeError>,
     ) -> Result<(), RunModeError> {
         let expected_digest = parent_digest(expected_digest_hex)?;
-        let raw = snapshot(file)?;
-        let verified = bzex::VerifiedImage::verify(&raw, Some(expected_digest)).map_err(parent_image_error)?;
+        let raw = map_extent(file)?;
+        let verified = bzex::VerifiedImage::verify(raw.bytes(), Some(expected_digest)).map_err(parent_image_error)?;
         load_image(BootImage::Bytes(verified.view()), expected_entry, mode, memory, ImageLoadMode::ParentDriven, prepare_native)
     }
 
@@ -7550,6 +7656,38 @@ mod boot_image_native_tests {
         assert_eq!(acts.as_slice(), &[Act::Native { record: lib_id }]);
     }
 
+    fn write_extent(path: &std::path::Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, bytes).expect("write test image");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).expect("protect test image");
+    }
+
+    #[test]
+    fn boot_image_rejects_writable_and_short_extents_before_installation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let heap = blaze_own::testing::heap();
+        let mut memory = make_memory(heap.shared());
+        let mut mode = RunMode::new(heap.alloc());
+        let mut acts = Vec::new_in(heap.alloc());
+        mode.start(ENTRY_SYM, &mut acts).expect("start");
+        let page = crate::sys::page().expect("page size");
+        let image = build_bzex(ENTRY_SYM.0, page, &memory.layout);
+        let digest: [u8; 64] = blaze_hex::encode_array(&crate::bzex::record_id(&image));
+        let path = std::env::temp_dir().join(format!("blaze-bzex-mode-{}", std::process::id()));
+        let mut load = || boot_image_rt::load_boot_image(
+            std::fs::File::open(&path).expect("open test image"),
+            Some(&digest), ENTRY_SYM, &mut mode, &mut memory,
+            |_| panic!("invalid extent must not run native constructors"),
+        );
+        std::fs::write(&path, &image).expect("write writable image");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("make writable");
+        assert!(matches!(load(), Err(RunModeError::BootImage { why: "cached program extent is writable" })));
+        write_extent(&path, &image[..crate::bzex::HEADER_LEN - 1]);
+        assert!(matches!(load(), Err(RunModeError::BootImage { why: "image file size invalid or past cap" })));
+        std::fs::remove_file(path).expect("remove test image");
+    }
+
     #[test]
     fn boot_image_digest_mismatch_precedes_slot_installation() {
         let heap = blaze_own::testing::heap();
@@ -7562,7 +7700,7 @@ mod boot_image_native_tests {
         let folder = std::env::temp_dir().join(format!("blaze-bzex-mismatch-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("create test directory");
         let path = folder.join(format!("{}", blaze_hex::Hex(&expected)));
-        std::fs::write(&path, &image).expect("write mismatched image");
+        write_extent(&path, &image);
         let mut memory = make_memory(heap.shared());
         let next = memory.next;
         let data_next = memory.data_next;
@@ -7600,7 +7738,7 @@ mod boot_image_native_tests {
         let folder = std::env::temp_dir().join(format!("blaze-bzex-explicit-digest-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("create test directory");
         let path = folder.join("arbitrary-non-digest-name");
-        std::fs::write(&path, &image).expect("write image");
+        write_extent(&path, &image);
         let open = || std::fs::File::open(&path).expect("open test image");
 
         // Missing BLAZE_LAUNCH_IMAGE_DIGEST -> clear version-mismatch error.
@@ -7662,8 +7800,7 @@ mod boot_image_native_tests {
         let digest = crate::bzex::record_id(&image);
         let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
         let bzex_path = folder.join(format!("{}", blaze_hex::Hex(&digest)));
-        std::fs::write(&bzex_path, &image)
-            .unwrap_or_else(|e| panic!("write {}: {e}", bzex_path.display()));
+        write_extent(&bzex_path, &image);
         let open = || std::fs::File::open(&bzex_path).expect("open test image");
         let source = Folder::new(folder.as_os_str().as_encoded_bytes());
 

@@ -73,9 +73,8 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// The start list's shape for `run` and default JIT `build` of the program at `root`
-/// (start_list.rs `ListName::of`): the command and the program's crate root, never the checkout,
-/// so two worktrees of one program share one list.
+/// Program shape used by JIT build for lease renewal. A run additionally binds
+/// its checked answer and builder in `ListName::for_launch`.
 pub(crate) const RUN_SHAPE: &str = "blaze run: the start list of a program 1";
 
 /// The start's profile beside the check's (print.rs `PROFILE`, which the check wrote): the
@@ -2835,10 +2834,10 @@ fn run_program_with(
     // The start list (start_list.rs): under the answer's root, named by the program; its
     // tables are the root's body ids and the program's image, so both stay rooted beside it.
     let cert = body_ids_cert(standing.root, standing.scope);
-    let shape = ContentId::of(RUN_SHAPE, picked.root.as_bytes());
+    let certificate = crate::start_list::Certificate::of_answer(&standing);
     let today = crate::start_list::Today {
-        certificate: crate::start_list::Certificate::of_answer(&standing),
-        name: crate::start_list::ListName::of(&shape),
+        certificate,
+        name: crate::start_list::ListName::for_launch(picked.root, &certificate, &builder),
         tables: [blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0), blaze_cas::Key(native.key.0)],
     };
     if overrides.pgo_key.is_none() {

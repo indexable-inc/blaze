@@ -36,7 +36,7 @@ use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol as CodeSymbol, Targe
 use blaze_tier::record::{FormError, RecordView, place_resolved, read as read_record};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_BYTES as TLS_DESC_BYTES, ROW_BYTES as TLS_ROW_BYTES};
 use blaze_code::unwind::{self, UnwindError};
-use blaze_core::Driver;
+use blaze_core::{Driver, Mapping};
 use blaze_emit::Isa;
 use blaze_hash::{BuildKeyHasher, ByHash};
 use blaze_hash::cap::Map;
@@ -53,7 +53,10 @@ use blaze_launch::wire::data::Datum;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use bstd::Cx;
-use bstd::fs::{Content, Dir, Durable, FsError, ReadWrite};
+use bstd::fs::{
+    Content, Dir, Durable, EntryKind, FileMode, FsError, ReadWrite, RemoveAllOpts, TempDirError,
+    Unsynced, WalkError, WalkLimits,
+};
 use bstd::path::{Path, PathError};
 
 use crate::guarded::{Scratch, dedup_sorted, guard};
@@ -70,8 +73,6 @@ enum Ignore {
     AfterFirstRefusal,
     /// A malformed vtable entry skipped while scanning for a vtable datum; missing datum fails at the caller.
     MalformedVtableEntry,
-    /// A cached `BZEX01` image that fails structural validation is treated as a cache miss and rebuilt.
-    InvalidCachedImage,
 }
 
 impl bstd::error::Why for Ignore {
@@ -79,7 +80,6 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::AfterFirstRefusal => "after-first-refusal: BuildBinder::refused already holds the first failure that the build returns; this later one was met on the way out",
             Ignore::MalformedVtableEntry => "malformed-vtable-entry: vtable entry scan failed while searching for a datum; absent datum is refused by the caller as MissingStatic",
-            Ignore::InvalidCachedImage => "invalid-cached-image: cached BZEX01 bytes failed structural verification and are treated as a cache miss so a fresh image is built",
         }
     }
 }
@@ -1780,6 +1780,9 @@ fn local_image<D: Driver>(
     let Some(held) = lent.get(&manifest).map_err(BootImageError::Cas)? else {
         return Ok(None);
     };
+    if held.tag != ReservedTag::Image.tag() {
+        return Err(BootImageError::BadSection { what: "local boot manifest tag" });
+    }
     let (image_key, extent) = blaze_launch_rt::bzex::local_extent(held.bytes, manifest.0.0)
         .map_err(BootImageError::from_bzex)?;
     if image_key != key.0.0 {
@@ -1815,6 +1818,14 @@ pub(crate) fn load_cas<'m, D: Driver>(
     let Some((keys, extent)) = local_image(lent, key)? else {
         return Ok(None);
     };
+    load_extent(lent, keys, extent)
+}
+
+fn load_extent<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    keys: ImageKeys,
+    extent: ExtentRef,
+) -> Result<Option<(ImageKeys, &[u8])>, BootImageError> {
     let Some(held) = lent.get(&keys.record).map_err(BootImageError::Cas)? else {
         return Ok(None);
     };
@@ -1898,47 +1909,123 @@ pub(crate) fn load_bin_frontier<'m, D: Driver>(
     Ok(Some((ptr, frec, held.bytes)))
 }
 
-/// Publish the complete image atomically and leave an existing digest path in place.
+fn record_path(record: CasKey) -> Result<Path, BootImageError> {
+    let name = record_file_name(record);
+    let text = core::str::from_utf8(&name).map_err(|_| BootImageError::BadSection { what: "file name not UTF-8" })?;
+    Path::new(text).map_err(BootImageError::Path)
+}
+
+const READ_ONLY: FileMode = match FileMode::new(0o444) {
+    Ok(mode) => mode,
+    Err(_) => panic!("invalid boot extent permissions"),
+};
+
+/// The digest path comes from the authenticated LocalStore manifest. Only borrow the
+/// immutable inode for planning. The launcher verifies its bytes against the digest.
+fn mapped_record(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    path: &Path,
+    len: u64,
+) -> Result<Option<Mapping>, BootImageError> {
+    let meta = dir.look(cx, path).map_err(BootImageError::Fs)?;
+    match meta.look.kind {
+        EntryKind::Gone => return Ok(None),
+        EntryKind::File => {}
+        EntryKind::Unknown => return Err(BootImageError::BadSection { what: "cannot stat boot extent" }),
+        EntryKind::Dir | EntryKind::Link | EntryKind::Other => {
+            return Err(BootImageError::BadSection { what: "boot extent is not a regular file" });
+        }
+    }
+    // A writable or truncated copy needs fresh publication from verified bytes.
+    if meta.mode & 0o7777 != READ_ONLY.bits() || meta.look.len != len {
+        return Ok(None);
+    }
+    if len < HEADER_LEN as u64 || len > MOST_IMAGE_BYTES as u64 {
+        return Err(BootImageError::BadSection { what: "invalid boot extent length" });
+    }
+    let mapping = dir.map_read(cx, path).map_err(BootImageError::Fs)?;
+    if mapping.bytes().len() as u64 != len {
+        return Err(BootImageError::DigestMismatch);
+    }
+    Ok(Some(mapping))
+}
+
+/// Stage privately so concurrent publishers never chmod or truncate a live mapping.
+/// Order the bytes before rename so a crash cannot expose a torn read-only extent.
+fn publish_record(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), BootImageError> {
+    blaze_launch_rt::bzex::image_header(bytes).map_err(BootImageError::from_bzex)?;
+    let stage = dir.temp_dir(cx, "bzex", Unsynced::No).map_err(|why| match why {
+        TempDirError::Fs(why) => BootImageError::Fs(why),
+        TempDirError::Name(why) => BootImageError::Path(why),
+        TempDirError::Prefix { .. } | TempDirError::Stopped(_) =>
+            BootImageError::BadSection { what: "cannot create boot image staging name" },
+    })?;
+    let staged = stage.path().join(path);
+    let published = (|| {
+        // Windows needs a writable handle for its barrier. If a crash loses the
+        // mode change, mapped_record refuses the writable inode on the next run.
+        dir.publish(cx, &staged, Content::bytes(bytes), Durable::Barrier)?;
+        dir.set_mode(cx, &staged, READ_ONLY, Durable::No)?;
+        dir.rename_replacing(cx, &staged, path, Durable::No)
+    })();
+    let cleanup = stage.finish(cx, RemoveAllOpts {
+        limits: WalkLimits { folders: 1, entries: 2, depth: 1 },
+        frame: cx.frame(),
+    });
+    published.map_err(BootImageError::Fs)?;
+    cleanup.map_err(|why| match why {
+        WalkError::Fs(why) => BootImageError::Fs(why),
+        WalkError::Name(why) => BootImageError::Path(why),
+        _ => BootImageError::BadSection { what: "unexpected boot image staging contents" },
+    })?;
+    Ok(())
+}
+
+/// `record` is the digest computed for these bytes by save_cas or verified by load_cas.
 pub(crate) fn materialize_record(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
     record: CasKey,
     bytes: &[u8],
 ) -> Result<(), BootImageError> {
-    let name_buf = record_file_name(record);
-    let name = core::str::from_utf8(&name_buf).map_err(|_| BootImageError::BadSection { what: "file name not UTF-8" })?;
-    let rel = Path::new(name).map_err(BootImageError::Path)?;
-    if records_dir.stat(cx, &rel).map_err(BootImageError::Fs)?.is_none() {
-        if blaze_launch_rt::bzex::record_id(bytes) != record.0.0 {
-            return Err(BootImageError::DigestMismatch);
-        }
-        records_dir.publish_new(cx, &rel, Content::bytes(bytes), Durable::No).map_err(BootImageError::Fs)?;
+    let path = record_path(record)?;
+    if let Some(mapping) = mapped_record(cx, records_dir, &path, bytes.len() as u64)? {
+        blaze_launch_rt::bzex::image_header(mapping.bytes()).map_err(BootImageError::from_bzex)?;
+    } else {
+        publish_record(cx, records_dir, &path, bytes)?;
     }
     Ok(())
 }
 
-/// Resolves `key` in CAS and materializes the image under its record digest if needed.
-/// Validates structural integrity once (Rule 74 `verify-once`)
-/// and returns `Ok(Some((keys, view)))` on hit so callers reuse the proof-carrying view.
-pub(crate) fn find_and_materialize<'m, D: Driver>(
+/// Return the mapping that owns the caller's structural ImageView. A warm hit
+/// consults only the pointer and manifest, never the packed CAS image. The caller
+/// must use ImageView::read to authenticate the prefix and validate rows once.
+pub(crate) fn find_and_materialize<D: Driver>(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
-    lent: &'m Lent<D, StoreAlloc>,
+    lent: &Lent<D, StoreAlloc>,
     key: ImageKey,
-) -> Result<Option<(ImageKeys, ImageView<'m>)>, BootImageError> {
-    let Some((keys, bytes)) = load_cas(lent, key)? else {
+) -> Result<Option<(ImageKeys, Mapping)>, BootImageError> {
+    let Some((keys, extent)) = local_image(lent, key)? else {
         return Ok(None);
     };
-    // Structural check once before trusting cached image for fast boot (Rule 74).
-    let view = match ImageView::read(bytes) {
-        Ok(view) => view,
-        Err(why) => {
-            bstd::error::ignored(why, Ignore::InvalidCachedImage);
-            return Ok(None);
-        }
+    let path = record_path(keys.record)?;
+    if let Some(mapping) = mapped_record(cx, records_dir, &path, extent.len)? {
+        return Ok(Some((keys, mapping)));
+    }
+    let Some((_, bytes)) = load_extent(lent, keys, extent)? else {
+        return Ok(None);
     };
-    materialize_record(cx, records_dir, keys.record, bytes)?;
-    Ok(Some((keys, view)))
+    publish_record(cx, records_dir, &path, bytes)?;
+    let mapping = mapped_record(cx, records_dir, &path, extent.len)?
+        .ok_or(BootImageError::BadSection { what: "missing or invalid boot extent after publication" })?;
+    Ok(Some((keys, mapping)))
 }
 
 /// Authenticate the standalone launcher ABI and bundle scope in one pass.
@@ -2414,16 +2501,20 @@ mod tests {
         use crate::store::plain_place::{Facts, config, open};
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut cfg = config(
-            FileName::new("store").expect("store path"),
-            &Settings::default(),
-            Facts { boot: Some(1), nonce: 9 },
-            alloc,
-        );
-        cfg.liveness = Liveness::Reached;
-        let Ok(lent) = open(Sim::new(2040, Faults::default()), cfg, alloc) else {
-            panic!("open store");
+        let store = || {
+            let mut cfg = config(
+                FileName::new("store").expect("store path"),
+                &Settings::default(),
+                Facts { boot: Some(1), nonce: 9 },
+                alloc,
+            );
+            cfg.liveness = Liveness::Reached;
+            let Ok(lent) = open(Sim::new(2040, Faults::default()), cfg, alloc) else {
+                panic!("open store");
+            };
+            lent
         };
+        let lent = store();
         let io = Io::simulated(SimWorld::new(2040, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
         let records = io.need_fs().expect("files").root();
@@ -2465,9 +2556,59 @@ mod tests {
         let (old_name, old_image) = save_revision(0);
         let (new_name, new_image) = save_revision(SLOT_FLAG_NO_TIERUP);
         assert_ne!(old_name, new_name);
+        let (selected, _) = load_cas(&lent, key).expect("resolve revision").expect("selected revision");
+
+        // A store with just the pointer and manifest cannot serve a payload read.
+        let sparse = store();
+        let manifest = lent.get(&selected.manifest).expect("get manifest").expect("saved manifest");
+        let tag = ReservedTag::Image.tag();
+        sparse.put(&selected.manifest, Namespace::LOCAL, tag, manifest.bytes).expect("copy manifest");
+        sparse.point(tag, &selected.pointer, &selected.manifest).expect("point to manifest");
+        assert!(load_cas(&sparse, key).expect("no backing").is_none());
+        let (warm, mapping) = find_and_materialize(&cx, &records, &sparse, key)
+            .expect("warm lookup").expect("standalone extent");
+        assert_eq!(warm, selected);
+        assert_eq!(mapping.bytes(), new_image.as_slice());
+        let path = record_path(selected.record).expect("record path");
+        records.publish(&cx, &path, Content::bytes(&new_image), Durable::No).expect("legacy writable image");
+        assert!(find_and_materialize(&cx, &records, &sparse, key).expect("writable lookup").is_none());
+        records.publish(&cx, &path, Content::bytes(&new_image[..HEADER_LEN]), Durable::No).expect("short copy");
+        records.set_mode(&cx, &path, READ_ONLY, Durable::No).expect("seal short copy");
+        assert!(find_and_materialize(&cx, &records, &sparse, key).expect("short lookup").is_none());
+        assert_eq!(mapping.bytes(), new_image.as_slice(), "old mapping survives a truncated replacement");
+        materialize_record(&cx, &records, selected.record, &new_image).expect("replace truncated inode");
+        let mut corrupt = Vec::from_slice_in(new_image.as_slice(), alloc);
+        corrupt[0] ^= 1;
+        records.publish(&cx, &path, Content::bytes(&corrupt), Durable::No).expect("corrupt copy");
+        records.set_mode(&cx, &path, READ_ONLY, Durable::No).expect("seal corrupt copy");
+        assert!(materialize_record(&cx, &records, selected.record, &new_image).is_err(), "reject corrupt headers");
+        let (_, bad) = find_and_materialize(&cx, &records, &lent, key).expect("lookup").expect("mapped file");
+        assert!(ImageView::read(bad.bytes()).is_err(), "never mask a corrupt header with CAS");
+        drop(bad);
+        records.set_mode(&cx, &path, FileMode::FILE, Durable::No).expect("legacy writable mode");
+        materialize_record(&cx, &records, selected.record, &new_image).expect("replace writable inode");
+        assert_eq!(mapping.bytes(), new_image.as_slice(), "previous mapping survives replacement");
+
+        // The final rename is unsynced. A power cut may lose the name, but
+        // whenever it survives, the barrier must have preserved all the bytes.
+        for seed in 1..=16 {
+            let disk = Io::simulated(SimWorld::new(seed, Limits::USUAL));
+            let dir = disk.need_fs().expect("files").root();
+            let before = disk.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("writer");
+            materialize_record(&before, &dir, selected.record, &new_image).expect("publish before crash");
+            drop(before);
+            assert!(disk.crash());
+            let after = disk.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("reader");
+            let seen = dir.look(&after, &path).expect("inspect after crash");
+            if seen.look.kind != EntryKind::Gone {
+                assert_eq!(seen.look.kind, EntryKind::File);
+                assert_eq!(seen.mode & 0o7777, READ_ONLY.bits());
+                assert_eq!(dir.map_read(&after, &path).expect("map after crash").bytes(), new_image.as_slice());
+            }
+        }
+
         // Sharing the extent across two launch contracts is valid. Replaying one
         // contract's authentic manifest under the other pointer must be rejected.
-        let (selected, _) = load_cas(&lent, key).expect("resolve revision").expect("selected revision");
         let other = ImageKey(ContentId([0x99; 32]));
         let shared = save_cas(&lent, other, &new_image).expect("reuse backing");
         assert_eq!(selected.record, shared.record);
@@ -2476,6 +2617,7 @@ mod tests {
         assert!(matches!(load_cas(&lent, other), Err(BootImageError::DigestMismatch)));
         for (name, image) in [(old_name, old_image), (new_name, new_image)] {
             let path = Path::new(core::str::from_utf8(&name).expect("ASCII filename")).expect("image path");
+            assert_eq!(records.look(&cx, &path).expect("image mode").mode & 0o7777, 0o444);
             let mut read = bstd::mem::Bytes::new_in(cx.frame(), "materialized image revision");
             records.read_all(&cx, &path, &mut read).expect("read both revisions");
             assert_eq!(read.as_slice(), image.as_slice());
