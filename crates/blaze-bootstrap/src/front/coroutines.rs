@@ -27,7 +27,7 @@ impl<'a> Request<'a> {
 
 impl<'w, 'n, 's> WorldLayoutFacts<'w, 'n, 's> {
     pub(super) fn new(world: &'w BootstrapWorld<'w, 'n>, scratch: Alloc<'s>) -> Self {
-        Self { world, scratch, pending: core::cell::Cell::new(None) }
+        Self { world, scratch, pending: core::cell::Cell::new(None), body_root: None }
     }
 
     // LayoutMissing carries only an item. Keep the ordinal and substitution
@@ -78,10 +78,7 @@ impl<'n> BootstrapWorld<'_, 'n> {
             )?;
             let entry = &self.checked_bodies[&owner];
             let zir = entry.zir.view();
-            let adts = BodyBuildAdts {
-                world: self, facts: WorldLayoutFacts::new(self, scratch), owner,
-                zir: Some(&zir), pre_eval_consts: &pre_eval, scratch_bump: arena.bump(),
-            };
+            let adts = BodyBuildAdts::new(self, owner, Some(&zir), &pre_eval, arena.bump());
             let mut subst = Subst { args, ground, scratch };
             // No persisted layout contract in the offline build. Stage B assigns
             // slots from liveness and returns the physical state with its code.

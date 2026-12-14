@@ -83,14 +83,20 @@ pub struct ImplBuckets<'a> {
     /// `trait_ -> sorted, deduped blanket impl keys` (returned when `(trait_, shape)` has no
     /// concrete bucket of its own).
     pub trait_blankets: Map<ItemKey, AVec<'a, ItemKey>, FixedState, Alloc<'a>>,
-    /// Deterministic `blaze-impls::trait_mark` fingerprint per indexed trait.
+    /// A replay must retain the scope trait's `NoImplsOf` mark.
     pub trait_marks: Map<ItemKey, u64, FixedState, Alloc<'a>>,
     /// `(shape, member_name) -> sorted, deduped inherent associated items`.
     pub inherent_buckets: Map<(Shape, Name), AVec<'a, AssocItem>, FixedState, Alloc<'a>>,
     /// `member_name -> blanket inherent associated items` (self shape `Shape::Param`).
     pub inherent_blankets: Map<Name, AVec<'a, AssocItem>, FixedState, Alloc<'a>>,
-    empty_keys: AVec<'a, ItemKey>,
-    empty_assoc: AVec<'a, AssocItem>,
+}
+
+fn numeric_group(shape: Shape) -> Option<Shape> {
+    match shape {
+        Shape::Int(_) | Shape::Uint(_) => Some(Shape::AnyInt),
+        Shape::Float(_) => Some(Shape::AnyFloat),
+        _ => None,
+    }
 }
 
 impl<'a> ImplBuckets<'a> {
@@ -164,14 +170,15 @@ impl<'a> ImplBuckets<'a> {
             trait_marks: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             inherent_buckets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
             inherent_blankets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
-            empty_keys: AVec::new_in(alloc),
-            empty_assoc: AVec::new_in(alloc),
         }
     }
 
     /// Registers a lowered trait definition and computes its canonical `blaze-impls::trait_mark`.
     pub fn insert_trait(&mut self, key: ItemKey, scope_key: ScopeItemKey, def: LoweredTraitDef<'a>) {
-        self.trait_marks.insert(key, trait_mark(scope_key));
+        let mark = trait_mark(scope_key);
+        if let Some(old) = self.trait_marks.insert(key, mark) {
+            assert!(old == mark, "trait mark changed during signature replay");
+        }
         self.traits.insert(key, def);
     }
 
@@ -190,6 +197,9 @@ impl<'a> ImplBuckets<'a> {
                 push_bucket(&mut self.trait_blankets, trait_, key, self.alloc);
             } else {
                 push_bucket(&mut self.trait_buckets, (trait_, shape), key, self.alloc);
+                if let Some(group) = numeric_group(shape) {
+                    push_bucket(&mut self.trait_buckets, (trait_, group), key, self.alloc);
+                }
             }
         }
     }
@@ -218,6 +228,9 @@ impl<'a> ImplBuckets<'a> {
                 push_bucket(&mut self.inherent_blankets, name, assoc, self.alloc);
             } else {
                 push_bucket(&mut self.inherent_buckets, (shape, name), assoc, self.alloc);
+                if let Some(group) = numeric_group(shape) {
+                    push_bucket(&mut self.inherent_buckets, (group, name), assoc, self.alloc);
+                }
             }
         }
     }
@@ -227,38 +240,11 @@ impl<'a> ImplBuckets<'a> {
         self.assoc_generics.insert((trait_, name), generics);
     }
 
-    /// Finalizes all buckets after indexing:
-    /// 1. Builds `(trait_, Shape::AnyInt)` and `(trait_, Shape::AnyFloat)` union buckets.
-    /// 2. Merges each trait's blanket impls (`Shape::Param`) into every concrete bucket of that
-    ///    trait so `impls_of(trait_, shape)` returns a single contiguous slice.
-    /// 3. Builds `(Shape::AnyInt, name)` and `(Shape::AnyFloat, name)` inherent union buckets
-    ///    and merges blanket inherent members into concrete buckets.
-    /// 4. Sorts and deduplicates every bucket deterministically by `ItemKey`.
+    /// Merge blankets into concrete and numeric union buckets, then sort and deduplicate.
     pub fn finalize(&mut self) {
-        // 1. Collect AnyInt / AnyFloat trait buckets.
-        let mut int_additions: AVec<'a, ((ItemKey, Shape), ItemKey)> = AVec::new_in(self.alloc);
-        for (&(trait_, shape), list) in self.trait_buckets.iter() {
-            let group = match shape {
-                Shape::Int(_) | Shape::Uint(_) => Some(Shape::AnyInt),
-                Shape::Float(_) => Some(Shape::AnyFloat),
-                _ => None,
-            };
-            if let Some(any_shape) = group {
-                for &imp in list.iter() {
-                    int_additions.push(((trait_, any_shape), imp));
-                }
-            }
-        }
-        for (bucket_key, imp) in int_additions.iter().copied() {
-            push_bucket(&mut self.trait_buckets, bucket_key, imp, self.alloc);
-        }
-
-        // 2. Merge blanket impls into every concrete `(trait_, shape)` bucket and sort/dedup.
         for (&(trait_, _shape), list) in self.trait_buckets.iter_mut() {
             if let Some(blankets) = self.trait_blankets.get(&trait_) {
-                for &b in blankets.iter() {
-                    list.push(b);
-                }
+                list.extend_from_slice(blankets.as_slice());
             }
             list.sort_unstable();
             list.dedup();
@@ -268,30 +254,9 @@ impl<'a> ImplBuckets<'a> {
             list.dedup();
         }
 
-        // 3. Collect AnyInt / AnyFloat inherent buckets.
-        let mut inh_additions: AVec<'a, ((Shape, Name), AssocItem)> = AVec::new_in(self.alloc);
-        for (&(shape, name), list) in self.inherent_buckets.iter() {
-            let group = match shape {
-                Shape::Int(_) | Shape::Uint(_) => Some(Shape::AnyInt),
-                Shape::Float(_) => Some(Shape::AnyFloat),
-                _ => None,
-            };
-            if let Some(any_shape) = group {
-                for &assoc in list.iter() {
-                    inh_additions.push(((any_shape, name), assoc));
-                }
-            }
-        }
-        for (bucket_key, assoc) in inh_additions.iter().copied() {
-            push_bucket(&mut self.inherent_buckets, bucket_key, assoc, self.alloc);
-        }
-
-        // 4. Merge blanket inherent items and sort/dedup deterministically.
         for (&(_shape, name), list) in self.inherent_buckets.iter_mut() {
             if let Some(blankets) = self.inherent_blankets.get(&name) {
-                for &b in blankets.iter() {
-                    list.push(b);
-                }
+                list.extend_from_slice(blankets.as_slice());
             }
             list.sort_unstable_by_key(|a| (a.container, a.item));
             list.dedup();
@@ -310,7 +275,7 @@ impl<'a> ImplBuckets<'a> {
         if let Some(blankets) = self.trait_blankets.get(&trait_) {
             return blankets.as_slice();
         }
-        self.empty_keys.as_slice()
+        &[]
     }
 
     /// O(1) lookup for `World::inherent(shape, name)`.
@@ -321,7 +286,7 @@ impl<'a> ImplBuckets<'a> {
         if let Some(blankets) = self.inherent_blankets.get(&name) {
             return blankets.as_slice();
         }
-        self.empty_assoc.as_slice()
+        &[]
     }
 
     /// Builds a borrowed `ImplHeader` view over `tys`.

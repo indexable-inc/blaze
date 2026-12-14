@@ -9,6 +9,9 @@
 
 use core::fmt::Write as _;
 
+use blaze_build::compiled_world::{
+    AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow, WorldFnId, WorldItemId,
+};
 use blaze_build::data::DataRead;
 use blaze_build::intrinsics::Which as BuiltinIntrinsic;
 use blaze_build::layout::{
@@ -69,7 +72,7 @@ use blaze_zir::body::{
 use crate::buckets::{ImplBuckets, LoweredImplHeader, LoweredTraitDef, shape_of_pty};
 use crate::cli::CheckItem;
 use crate::consteval::{
-    CheckedBodyEntry, ConstStore, MAX_CONST_DEPTH, MAX_CONST_STEPS,
+    CheckedBodyEntry, ConstStore, MAX_CONST_DEPTH, MAX_CONST_STEPS, decode_scalar_bool,
 };
 use crate::error::{BootstrapError, fmt_msg};
 use crate::lower::{
@@ -98,14 +101,21 @@ pub enum EntryKind {
     CMain,
 }
 
-/// One compiled, verified LIR function instance ready for native emission and linking.
+// Trap ordinals belong to the original instruction order. Neither inlining
+// nor MidOpt remaps them, so these bodies must stay on the fast tier.
+pub(crate) const HAS_TRAPS: u32 = 1;
+
+/// Only the LIR and directories the shared world does not already encode.
 pub struct CompiledFn<'a> {
     pub symbol: Symbol,
-    pub key: InstanceKey,
-    pub item: ItemKey,
     pub display_name: AString<'a>,
-    pub export_c_name: Option<AString<'a>>,
-    pub built: Built<Alloc<'a>>,
+    pub export_c_name: Option<&'a str>,
+    pub func: blaze_lir::VerifiedFunc<Alloc<'a>>,
+    pub traps: &'a [blaze_code::record::TrapSource],
+    pub statics: &'a [ItemKey],
+    pub thread_locals: &'a [ItemKey],
+    pub vtables: &'a [VtableRef],
+    pub foreign: &'a [(u32, &'a str)],
 }
 
 /// One evaluated static datum ready for `blaze-export` data section emission.
@@ -120,25 +130,19 @@ pub struct CompiledStatic<'a> {
     pub outside: AVec<'a, (Symbol, &'a str)>,
 }
 
-/// Complete compiled program produced by the offline Stage-1 front end.
 pub struct CompiledProgram<'a> {
+    pub world: CompiledWorldBuilder<Alloc<'a>>,
+    pub emit: EmitData<'a>,
+}
+
+pub struct EmitData<'a> {
     pub entry_symbol: Symbol,
     pub entry_kind: EntryKind,
     pub functions: AVec<'a, CompiledFn<'a>>,
     pub statics: AVec<'a, CompiledStatic<'a>>,
-    /// Maps each foreign `extern "C"` declaration item to its C symbol name.
-    pub extern_c_fns: Map<ItemKey, &'a str, FixedState, Alloc<'a>>,
-    /// Maps every compiled (or trait-resolved) `InstanceKey` to its canonical `Symbol`.
-    pub instance_symbols: Map<InstanceKey, Symbol, FixedState, Alloc<'a>>,
-    /// Both code and data references name the same local datum or foreign import.
     pub static_symbols: Map<ItemKey, Named<'a>, FixedState, Alloc<'a>>,
     pub vtable_symbols: Map<VtableRef, Symbol, FixedState, Alloc<'a>>,
-    /// Raw references in Built::refs retain the ground indices used during reachability.
-    pub(crate) instance_keys: Map<Instance, InstanceKey, FixedState, Alloc<'a>>,
-    // Keep source anchors until the exporter resolves #[track_caller] position slots.
-    locations: crate::scope::BodyLocations<'a>,
-    names: &'a Names<'a>,
-    items: Map<ItemKey, IndexedItem<'a>, FixedState, Alloc<'a>>,
+    pub files: AVec<'a, Result<&'a str, SiteGap>>,
 }
 
 fn source_anchor<'a>(
@@ -158,21 +162,49 @@ fn source_anchor<'a>(
     Ok((*file, loc.offset, fixed))
 }
 
-impl CompiledProgram<'_> {
-    pub(crate) fn source_position(
-        &self,
-        key: u128,
-        site: u32,
-    ) -> Result<(u32, u32), SiteGap> {
-        use blaze_build::PositionGap;
-        use blaze_expand::PlaceOf;
-        let item = ItemKey(key);
-        let (file, start, _) = source_anchor(self.names, &self.locations, &self.items, item)?;
-        let past = SiteGap::Placement { item, gap: PositionGap::PastText };
-        let at = start.checked_add(site).ok_or(past)? as usize;
-        let line = PlaceOf::Line.counted(file.text, at).ok_or(past)?;
-        let column = PlaceOf::Column.counted(file.text, at).ok_or(past)?;
-        Ok((line, column))
+/// Many instances share one definition, and many definitions share a file.
+/// Keep placement failures for synthetic items until a slot actually needs one.
+struct Outlines<'s, 'a> {
+    items: Map<ItemKey, WorldItemId, FixedState, Alloc<'s>>,
+    texts: Map<blaze_ids::ContentId, u32, FixedState, Alloc<'s>>,
+    files: AVec<'a, Result<&'a str, SiteGap>>,
+}
+
+impl<'s, 'a> Outlines<'s, 'a> {
+    fn intern(
+        &mut self,
+        front: &BootstrapWorld<'_, 'a>,
+        world: &mut CompiledWorldBuilder<Alloc<'a>>,
+        item: ItemKey,
+    ) -> Result<WorldItemId, BootstrapError<'a>> {
+        if let Some(&id) = self.items.get(&item) {
+            return Ok(id);
+        }
+        let overflow = || BootstrapError::Front(fmt_msg(format_args!("source span overflow for {item:?}"), front.alloc));
+        let mut row = OutlineRow {
+            item_key: item.0, parent_item: u32::MAX,
+            file_id: u32::try_from(self.files.len()).map_err(|_| overflow())?,
+            content_hash: 0, span_start: 0, span_len: 0, kind: 0, flags: 0,
+        };
+        match source_anchor(front.names, &front.locations, &front.items, item) {
+            Ok((file, start, fixed)) => {
+                // A fixed expansion points at its invocation, not a span of expanded text.
+                let len = if fixed { 0 } else { front.items[&item].text.len() };
+                row.span_start = start;
+                row.span_len = u32::try_from(len).map_err(|_| overflow())?;
+                start.checked_add(row.span_len).ok_or_else(overflow)?;
+                if let Some(&id) = self.texts.get(&file.id) {
+                    row.file_id = id;
+                } else {
+                    self.texts.insert(file.id, row.file_id);
+                    self.files.push(Ok(file.text));
+                }
+            }
+            Err(gap) => self.files.push(Err(gap)),
+        }
+        let id = world.push_outline(row).map_err(BootstrapError::World)?;
+        self.items.insert(item, id);
+        Ok(id)
     }
 }
 
@@ -219,7 +251,35 @@ struct LoweredFnSig<'a> {
     fn_attrs: FnAttrs,
 }
 
-impl LoweredFnSig<'_> {
+impl<'a> LoweredFnSig<'a> {
+    /// Constants, statics and ADT constructors have value signatures.
+    fn value(output: PTy, has_body: bool, alloc: Alloc<'a>) -> Self {
+        Self {
+            parent_count: 0,
+            own_count: 0,
+            declared_count: 0,
+            self_param: false,
+            legacy_const_generics: AVec::new_in(alloc),
+            header: FnPtrHeader {
+                abi: blaze_typeck::Abi::Rust,
+                safety: blaze_typeck::Safety::Safe,
+                c_variadic: false,
+            },
+            inputs: AVec::new_in(alloc),
+            output,
+            using_params: AVec::new_in(alloc),
+            explicit_empty_using: false,
+            has_body,
+            is_const: true,
+            is_intrinsic: false,
+            is_nounwind: false,
+            is_track_caller: false,
+            no_mangle: false,
+            symbol: Ok(None),
+            fn_attrs: FnAttrs::default(),
+        }
+    }
+
     // The checker moves these arguments into the callee's const substitutions.
     // AIR must omit the very same positions from the runtime arguments.
     fn sig_meta(&self) -> FnSigMeta<'_> {
@@ -228,6 +288,41 @@ impl LoweredFnSig<'_> {
             legacy_const_generics: self.legacy_const_generics.as_slice(),
         }
     }
+}
+
+fn extern_block_abi(
+    written: &str,
+    edition: blaze_surface::Edition,
+    alloc: Alloc<'_>,
+) -> Option<blaze_typeck::Abi> {
+    let written = written.trim();
+    // The file outline includes the extern keyword, unlike ZIR signature ranges.
+    let raw = if written.is_empty() { "" } else { written.strip_prefix("extern")?.trim() };
+    if raw.is_empty() {
+        return Some(blaze_typeck::Abi::C);
+    }
+    if raw.starts_with('/') {
+        let stream = blaze_expand::lex(raw, edition, alloc).ok()?;
+        let [token] = stream.tokens() else { return None };
+        return crate::lower::abi_literal(stream.text_of(token), alloc);
+    }
+    crate::lower::abi_literal(raw, alloc)
+}
+
+#[cfg(test)]
+#[test]
+fn foreign_abi_requires_a_known_name_when_explicit() {
+    use blaze_typeck::Abi;
+
+    let arena = blaze_own::HeapArena::new();
+    let read = |text: &str| extern_block_abi(text, blaze_surface::Edition::E2024, arena.alloc());
+    assert_eq!(read("extern"), Some(Abi::C));
+    assert_eq!(read("extern /* note */ \"cdecl\""), Some(Abi::Cdecl));
+    assert_eq!(read("extern \"rust-preserve-none\""), Some(Abi::RustPreserveNone));
+    assert_eq!(read("extern r#\"Rust\"#"), Some(Abi::Rust));
+    assert_eq!(read("extern \"\\x43-unwind\""), Some(Abi::CUnwind));
+    assert_eq!(read("extern \"typo\""), None);
+    assert_eq!(read("extern \"\""), None);
 }
 
 fn legacy_const_positions<'a>(
@@ -850,8 +945,6 @@ struct BootstrapWorld<'s, 'n> {
     item_param_names: Map<ItemKey, AVec<'n, (Name, u32, bool)>, FixedState, Alloc<'n>>,
     /// Cached `Self` type per impl/trait container for `resolve_path` (`Def::SelfTy`).
     container_self_ty: Map<ItemKey, PTy, FixedState, Alloc<'n>>,
-    empty_clauses: AVec<'n, PClause>,
-    empty_const_params: AVec<'n, (u32, PTy)>,
     /// Active body context during `blaze_typeck::check`.
     active_owner: Option<ItemKey>,
     active_names: Map<Name, AString<'n>, FixedState, Alloc<'n>>,
@@ -889,6 +982,29 @@ struct HeadLowerCtx<'w, 'n> {
     pending_signatures: &'w PendingHeads<'n>,
     missing_alias: core::cell::Cell<Option<ItemKey>>,
     const_store: &'w ConstStore<'n>,
+}
+
+// Expand the field borrows at the call site so lowering can still mutate
+// tys and other disjoint fields. Each pass tracks its own missing alias.
+macro_rules! head_ctx {
+    ($world:ident, $marks:expr, $owner:expr, $imports:expr) => {
+        HeadLowerCtx {
+            marks: $marks,
+            names: $world.names,
+            items: &$world.items,
+            core_lang_items: &$world.core_lang_items,
+            buckets: &$world.buckets,
+            variant_parents: &$world.variant_parents,
+            const_params: &$world.const_params,
+            head_defaults: &$world.head_defaults,
+            type_aliases: &$world.type_aliases,
+            imports: $imports,
+            owner: $owner,
+            pending_signatures: &$world.pending_signatures,
+            missing_alias: core::cell::Cell::new(None),
+            const_store: &$world.const_store,
+        }
+    };
 }
 
 impl HeadLowerCtx<'_, '_> {
@@ -1249,11 +1365,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         if let Some(parent) = tree.item(idx).parent {
                             let block = tree.item(parent);
                             if let ItemDetail::ExternBlock { abi } = block.detail {
-                                let raw = abi.map_or("", |range| block.text(whole, range)).trim();
-                                let raw = raw.strip_prefix("extern").unwrap_or(raw).trim();
-                                foreign_abi = Some(if raw.is_empty() { blaze_typeck::Abi::C } else {
-                                    crate::lower::parse_abi_str(crate::lower::strip_plain_string_quotes(raw).ok_or_else(malformed)?)
-                                });
+                                let written = abi.map_or("", |range| block.text(whole, range));
+                                foreign_abi = Some(extern_block_abi(written, c.edition, alloc).ok_or_else(|| {
+                                    BootstrapError::Front(fmt_msg(format_args!(
+                                        "invalid ABI {written:?} for {}::{:?}", c.name, it.name,
+                                    ), alloc))
+                                })?);
                             }
                             break;
                         }
@@ -1433,8 +1550,6 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             anon_consts: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(256) }),
             item_param_names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(2048) }),
             container_self_ty: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(1024) }),
-            empty_clauses: AVec::new_in(alloc),
-            empty_const_params: AVec::new_in(alloc),
             active_owner: None,
             active_names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(256) }),
             active_paths: AVec::new_in(alloc),
@@ -1720,22 +1835,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
         let self_ty = scope.self_ty.expect("trait parameters include Self");
         let (supertraits, preds) = {
-            let ctx = HeadLowerCtx {
-                marks,
-                names: self.names,
-                items: &self.items,
-                core_lang_items: &self.core_lang_items,
-                buckets: &self.buckets,
-                variant_parents: &self.variant_parents,
-                const_params: &self.const_params,
-                head_defaults: &self.head_defaults,
-                type_aliases: &self.type_aliases,
-                imports: &[],
-                owner: tc_key,
-                pending_signatures: &self.pending_signatures,
-                missing_alias: core::cell::Cell::new(None),
-                const_store: &self.const_store,
-            };
+            let ctx = head_ctx!(self, marks, tc_key, &[]);
             let mut supertraits = AVec::new_in(self.alloc);
             let bounds = lower_supertraits(
                 &view,
@@ -1854,11 +1954,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
         let mut identity = AVec::with_capacity_in(generics as usize, self.alloc);
         for i in 0..generics {
-            let node = if scope.entries.iter().any(|e| e.index == i && e.is_const) {
-                PNode::ConstParam(i)
-            } else {
-                PNode::Param(i)
-            };
+            let node = scope.identity_param(i);
             identity.push(self.tys.intern(node).map_err(|e| BootstrapError::Front(
                 fmt_msg(format_args!("trait parameter {i}: {e:?}"), self.alloc),
             ))?);
@@ -1900,22 +1996,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             {
                                 let mut m_scope = ParamScope::child_of(&scope, self.alloc);
                                 m_scope.signature_owner = Some(m_tc);
-                                let ctx = HeadLowerCtx {
-                                    marks,
-                                    names: self.names,
-                                    items: &self.items,
-                                    core_lang_items: &self.core_lang_items,
-                                    buckets: &self.buckets,
-                                    variant_parents: &self.variant_parents,
-                                    const_params: &self.const_params,
-                                    head_defaults: &self.head_defaults,
-                                    type_aliases: &self.type_aliases,
-                                    imports: &[],
-                                    owner: tc_key,
-                                    pending_signatures: &self.pending_signatures,
-                                    missing_alias: core::cell::Cell::new(None),
-                                    const_store: &self.const_store,
-                                };
+                                let ctx = head_ctx!(self, marks, tc_key, &[]);
                                 collect_generic_params(
                                     &m_view,
                                     m_info.module,
@@ -1998,10 +2079,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 });
                             }
                         }
-                        let m_clauses = self
-                            .predicates
-                            .get(&m_tc)
-                            .map_or(self.empty_clauses.as_slice(), AVec::as_slice);
+                        let m_clauses = self.predicates.get(&m_tc).map(|v| v.as_slice()).unwrap_or(&[]);
                         let facts = trait_fn_member_facts(
                             m_name,
                             receiver,
@@ -2059,22 +2137,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             let Some(tid) = view.head_opt(head::TY) else {
                 return Ok(None);
             };
-            let ctx = HeadLowerCtx {
-                marks,
-                names: self.names,
-                items: &self.items,
-                core_lang_items: &self.core_lang_items,
-                buckets: &self.buckets,
-                variant_parents: &self.variant_parents,
-                const_params: &self.const_params,
-                head_defaults: &self.head_defaults,
-                type_aliases: &self.type_aliases,
-                imports: &[],
-                owner: tc_key,
-                pending_signatures: &self.pending_signatures,
-                missing_alias: core::cell::Cell::new(None),
-                const_store: &self.const_store,
-            };
+            let ctx = head_ctx!(self, marks, tc_key, &[]);
             collect_generic_params(&view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc).ok();
             let defaults =
                 lower_generic_defaults(&view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc)
@@ -2138,22 +2201,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             })?;
         }
         let (defaults, missing) = {
-            let ctx = HeadLowerCtx {
-                marks,
-                names: self.names,
-                items: &self.items,
-                core_lang_items: &self.core_lang_items,
-                buckets: &self.buckets,
-                variant_parents: &self.variant_parents,
-                const_params: &self.const_params,
-                head_defaults: &self.head_defaults,
-                type_aliases: &self.type_aliases,
-                imports: &[],
-                owner: tc_key,
-                pending_signatures: &self.pending_signatures,
-                missing_alias: core::cell::Cell::new(None),
-                const_store: &self.const_store,
-            };
+            let ctx = head_ctx!(self, marks, tc_key, &[]);
             collect_generic_params(view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc).ok();
             let defaults = lower_generic_defaults(view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc)
                 .map_err(|why| BootstrapError::Front(fmt_msg(
@@ -2197,33 +2245,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut attrs = TypeAttrs::default();
         attrs.0 |= TypeAttrs::CONST_BODY;
         self.item_attrs.insert(tc_key, attrs);
-        self.fn_sigs.insert(
-            tc_key,
-            LoweredFnSig {
-                parent_count,
-                own_count: 0,
-                declared_count: 0,
-                self_param: false,
-                legacy_const_generics: AVec::new_in(self.alloc),
-                header: FnPtrHeader {
-                    abi: blaze_typeck::Abi::Rust,
-                    safety: blaze_typeck::Safety::Safe,
-                    c_variadic: false,
-                },
-                inputs: AVec::new_in(self.alloc),
-                output,
-                using_params: AVec::new_in(self.alloc),
-                explicit_empty_using: false,
-                has_body: true,
-                is_const: true,
-                is_intrinsic: false,
-                is_nounwind: false,
-                is_track_caller: false,
-                no_mangle: false,
-                symbol: Ok(None),
-                fn_attrs: FnAttrs::default(),
-            },
-        );
+        let mut sig = LoweredFnSig::value(output, true, self.alloc);
+        sig.parent_count = parent_count;
+        self.fn_sigs.insert(tc_key, sig);
     }
 
     /// Resolve the restriction once at the definition. A block's anonymous
@@ -2311,8 +2335,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             format_args!("constructing Self for {:?}: {err:?}", info.name), alloc,
         ));
         for i in 0..generics {
-            let is_const = scope.entries.iter().any(|e| e.index == i && e.is_const);
-            let node = if is_const { PNode::ConstParam(i) } else { PNode::Param(i) };
+            let node = scope.identity_param(i);
             param_tys.push(self.tys.intern(node).map_err(bad)?);
         }
         let adt_args = self.tys.intern_list(&param_tys).map_err(bad)?;
@@ -2321,22 +2344,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         scope.signature_owner = Some(tc_key);
 
         {
-            let ctx = HeadLowerCtx {
-                marks,
-                names: self.names,
-                items: &self.items,
-                core_lang_items: &self.core_lang_items,
-                buckets: &self.buckets,
-                variant_parents: &self.variant_parents,
-                const_params: &self.const_params,
-                head_defaults: &self.head_defaults,
-                type_aliases: &self.type_aliases,
-                imports: &[],
-                owner: tc_key,
-                pending_signatures: &self.pending_signatures,
-                missing_alias: core::cell::Cell::new(None),
-                const_store: &self.const_store,
-            };
+            let ctx = head_ctx!(self, marks, tc_key, &[]);
             lower_predicates(&view, tc_key, info.module, &ctx, &mut scope, &mut self.tys, &mut preds, self.alloc).ok();
         }
         let field_rows = view.rows(view.list(head::FIELDS)).unwrap_or(&[]);
@@ -2352,22 +2360,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         None => Name::of_index(u32::try_from(fi).unwrap_or(u32::MAX)),
                     };
                     let field_ty = {
-                        let ctx = HeadLowerCtx {
-                            marks,
-                            names: self.names,
-                            items: &self.items,
-                            core_lang_items: &self.core_lang_items,
-                            buckets: &self.buckets,
-                            variant_parents: &self.variant_parents,
-                            const_params: &self.const_params,
-                            head_defaults: &self.head_defaults,
-                            type_aliases: &self.type_aliases,
-                            imports: &[],
-                            owner: tc_key,
-                            pending_signatures: &self.pending_signatures,
-                            missing_alias: core::cell::Cell::new(None),
-                            const_store: &self.const_store,
-                        };
+                        let ctx = head_ctx!(self, marks, tc_key, &[]);
                         lower_type_ref(
                             &view,
                             f.ty,
@@ -2423,22 +2416,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 None => Name::of_index(u32::try_from(fi).unwrap_or(u32::MAX)),
                             };
                             let fty = {
-                                let ctx = HeadLowerCtx {
-                                    marks,
-                                    names: self.names,
-                                    items: &self.items,
-                                    core_lang_items: &self.core_lang_items,
-                                    buckets: &self.buckets,
-                                    variant_parents: &self.variant_parents,
-                                    const_params: &self.const_params,
-                                    head_defaults: &self.head_defaults,
-                                    type_aliases: &self.type_aliases,
-                                    imports: &[],
-                                    owner: tc_key,
-                                    pending_signatures: &self.pending_signatures,
-                                    missing_alias: core::cell::Cell::new(None),
-                                    const_store: &self.const_store,
-                                };
+                                let ctx = head_ctx!(self, marks, tc_key, &[]);
                                 lower_type_ref(
                                     &view,
                                     f.ty,
@@ -2552,33 +2530,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 }
             }
             self.ctor_fns.insert(ckey, (tc_key, vidx));
-            self.fn_sigs.insert(
-                ckey,
-                LoweredFnSig {
-                    parent_count: 0,
-                    own_count: generics,
-                    declared_count: generics,
-                    self_param: false,
-                    legacy_const_generics: AVec::new_in(self.alloc),
-                    header: FnPtrHeader {
-                        abi: blaze_typeck::Abi::Rust,
-                        safety: blaze_typeck::Safety::Safe,
-                        c_variadic: false,
-                    },
-                    inputs: c_inputs,
-                    output: adt_out,
-                    using_params: AVec::new_in(self.alloc),
-                    explicit_empty_using: false,
-                    has_body: false,
-                    is_const: true,
-                    is_intrinsic: false,
-                    is_nounwind: true,
-                    is_track_caller: false,
-                    no_mangle: false,
-                    symbol: Ok(None),
-                    fn_attrs: FnAttrs::default(),
-                },
-            );
+            let mut sig = LoweredFnSig::value(adt_out, false, self.alloc);
+            sig.own_count = generics;
+            sig.declared_count = generics;
+            sig.inputs = c_inputs;
+            sig.is_nounwind = true;
+            self.fn_sigs.insert(ckey, sig);
             let mut cpreds = AVec::with_capacity_in(preds.len(), self.alloc);
             cpreds.extend_from_slice(&preds);
             self.predicates.insert(ckey, cpreds);
@@ -2630,22 +2587,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut scope = ParamScope::empty(self.alloc);
         scope.signature_owner = Some(tc_key);
         let (self_ty, self_shape, trait_key, trait_args, preds) = {
-            let ctx = HeadLowerCtx {
-                marks,
-                names: self.names,
-                items: &self.items,
-                core_lang_items: &self.core_lang_items,
-                buckets: &self.buckets,
-                variant_parents: &self.variant_parents,
-                const_params: &self.const_params,
-                head_defaults: &self.head_defaults,
-                type_aliases: &self.type_aliases,
-                imports: &[],
-                owner: tc_key,
-                pending_signatures: &self.pending_signatures,
-                missing_alias: core::cell::Cell::new(None),
-                const_store: &self.const_store,
-            };
+            let ctx = head_ctx!(self, marks, tc_key, &[]);
             collect_generic_params(&view, info.module, &ctx, &mut scope, &mut self.tys, self.alloc).ok();
 
             // A receiver such as ControlFlow<R, R::Output> needs R's bounds
@@ -2769,22 +2711,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         {
                             let mut m_scope = ParamScope::child_of(&scope, self.alloc);
                             m_scope.signature_owner = Some(m_tc);
-                            let ctx = HeadLowerCtx {
-                                marks,
-                                names: self.names,
-                                items: &self.items,
-                                core_lang_items: &self.core_lang_items,
-                                buckets: &self.buckets,
-                                variant_parents: &self.variant_parents,
-                                const_params: &self.const_params,
-                                head_defaults: &self.head_defaults,
-                                type_aliases: &self.type_aliases,
-                                imports: &[],
-                                owner: tc_key,
-                                pending_signatures: &self.pending_signatures,
-                                missing_alias: core::cell::Cell::new(None),
-                                const_store: &self.const_store,
-                            };
+                            let ctx = head_ctx!(self, marks, tc_key, &[]);
                             collect_generic_params(
                                 &m_view,
                                 m_info.module,
@@ -2978,7 +2905,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         };
         let c_variadic = (flags & sig::VARIADIC) != 0;
         let explicit_empty_using = (flags & sig::EXPLICIT_EMPTY_USING) != 0;
-        let abi = info.foreign_abi.unwrap_or_else(|| parse_fn_abi(&view, flags));
+        let abi = match info.foreign_abi {
+            Some(abi) => abi,
+            None => parse_fn_abi(&view, flags, self.alloc).map_err(|why| {
+                BootstrapError::Front(fmt_msg(format_args!("ABI of {:?}: {why:?}", info.name), self.alloc))
+            })?,
+        };
         let meta = parse_fn_meta(&view, flags);
         if let Some(name) = info.name
             && name.starts_with("__")
@@ -3022,22 +2954,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
         scope.signature_owner = Some(tc_key);
         let (declared_own, inputs, using_params, self_param, receiver, output) = {
-            let ctx = HeadLowerCtx {
-                marks,
-                names: self.names,
-                items: &self.items,
-                core_lang_items: &self.core_lang_items,
-                buckets: &self.buckets,
-                variant_parents: &self.variant_parents,
-                const_params: &self.const_params,
-                head_defaults: &self.head_defaults,
-                type_aliases: &self.type_aliases,
-                imports: self.declaration_imports(tc_key),
-                owner: tc_key,
-                pending_signatures: &self.pending_signatures,
-                missing_alias: core::cell::Cell::new(None),
-                const_store: &self.const_store,
-            };
+            let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key));
             collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc).ok();
             let declared_own = scope.declared_count;
             // Resolve shorthand projections in the inputs and return type against the declared bounds.
@@ -3306,22 +3223,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         preds.extend_from_slice(parent_preds);
         scope.signature_owner = Some(tc_key);
         let value_ty = {
-            let ctx = HeadLowerCtx {
-                marks,
-                names: self.names,
-                items: &self.items,
-                core_lang_items: &self.core_lang_items,
-                buckets: &self.buckets,
-                variant_parents: &self.variant_parents,
-                const_params: &self.const_params,
-                head_defaults: &self.head_defaults,
-                type_aliases: &self.type_aliases,
-                imports: self.declaration_imports(tc_key),
-                owner: tc_key,
-                pending_signatures: &self.pending_signatures,
-                missing_alias: core::cell::Cell::new(None),
-                const_store: &self.const_store,
-            };
+            let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key));
             collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc).ok();
             let vty = match view.head_opt(head::TY) {
                 Some(tid) => lower_type_ref(
@@ -3350,33 +3252,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         self.predicates.insert(tc_key, preds);
         self.const_params.insert(tc_key, cp);
         self.item_attrs.insert(tc_key, attrs);
-        self.fn_sigs.insert(
-            tc_key,
-            LoweredFnSig {
-                parent_count: scope.parent_count,
-                own_count: scope.own_count,
-                declared_count: scope.declared_count,
-                self_param: false,
-                legacy_const_generics: AVec::new_in(self.alloc),
-                header: FnPtrHeader {
-                    abi: blaze_typeck::Abi::Rust,
-                    safety: blaze_typeck::Safety::Safe,
-                    c_variadic: false,
-                },
-                inputs: AVec::new_in(self.alloc),
-                output: value_ty,
-                using_params: AVec::new_in(self.alloc),
-                explicit_empty_using: false,
-                has_body,
-                is_const: true,
-                is_intrinsic: false,
-                is_nounwind: false,
-                is_track_caller: false,
-                no_mangle: false,
-                symbol: Ok(None),
-                fn_attrs: FnAttrs::default(),
-            },
-        );
+        let mut sig = LoweredFnSig::value(value_ty, has_body, self.alloc);
+        sig.parent_count = scope.parent_count;
+        sig.own_count = scope.own_count;
+        sig.declared_count = scope.declared_count;
+        self.fn_sigs.insert(tc_key, sig);
         Ok(())
     }
 
@@ -3418,22 +3298,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut scope = ParamScope::empty(self.alloc);
         scope.signature_owner = Some(tc_key);
         let value_ty = {
-            let ctx = HeadLowerCtx {
-                marks,
-                names: self.names,
-                items: &self.items,
-                core_lang_items: &self.core_lang_items,
-                buckets: &self.buckets,
-                variant_parents: &self.variant_parents,
-                const_params: &self.const_params,
-                head_defaults: &self.head_defaults,
-                type_aliases: &self.type_aliases,
-                imports: self.declaration_imports(tc_key),
-                owner: tc_key,
-                pending_signatures: &self.pending_signatures,
-                missing_alias: core::cell::Cell::new(None),
-                const_store: &self.const_store,
-            };
+            let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key));
             match view.head_opt(head::TY) {
                 Some(tid) => lower_type_ref(
                     &view,
@@ -3456,33 +3321,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
         self.item_attrs.insert(tc_key, attrs);
         self.statics.insert(tc_key, StaticItem { thread_local, mutable, extern_weak });
-        self.fn_sigs.insert(
-            tc_key,
-            LoweredFnSig {
-                parent_count: 0,
-                own_count: 0,
-                declared_count: 0,
-                self_param: false,
-                legacy_const_generics: AVec::new_in(self.alloc),
-                header: FnPtrHeader {
-                    abi: blaze_typeck::Abi::Rust,
-                    safety: blaze_typeck::Safety::Safe,
-                    c_variadic: false,
-                },
-                inputs: AVec::new_in(self.alloc),
-                output: value_ty,
-                using_params: AVec::new_in(self.alloc),
-                explicit_empty_using: false,
-                has_body,
-                is_const: has_body,
-                is_intrinsic: false,
-                is_nounwind: false,
-                is_track_caller: false,
-                no_mangle: false,
-                symbol,
-                fn_attrs: FnAttrs::default(),
-            },
-        );
+        let mut sig = LoweredFnSig::value(value_ty, has_body, self.alloc);
+        sig.is_const = has_body;
+        sig.symbol = symbol;
+        self.fn_sigs.insert(tc_key, sig);
         Ok(())
     }
 
@@ -3593,18 +3435,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         if !blaze_scope::task::item_attrs(&c.cfg, &outline, parent, block, alloc).cfg_ok {
             return Ok(());
         }
-        let abi = match abi {
-            Some(range) => {
-                let written = parent.text(block, range).trim();
-                let raw = written.strip_prefix("extern").unwrap_or(written).trim();
-                if raw.is_empty() {
-                    blaze_typeck::Abi::C
-                } else {
-                    crate::lower::parse_abi_str(crate::lower::strip_plain_string_quotes(raw).ok_or_else(malformed)?)
-                }
-            }
-            None => blaze_typeck::Abi::C,
-        };
+        let written = abi.map_or("", |range| parent.text(block, range));
+        let abi = extern_block_abi(written, c.edition, alloc).ok_or_else(|| {
+            BootstrapError::Front(fmt_msg(format_args!(
+                "invalid local ABI {written:?} in {:?} at {:?}", info.name, local.range,
+            ), alloc))
+        })?;
         let block_key = local_value_key(item, local);
         let scope_key = self.item_owner(info)?;
         for (_, child) in outline.children(Some(block_idx)) {
@@ -4685,7 +4521,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             generics,
             self.alloc,
         ).map_err(|error| BootstrapError::Build(fmt_msg(
-            format_args!("coroutine facts for `{display_name}`: {error:?}"), self.alloc,
+            format_args!("checked body facts for `{display_name}`: {error:?}"), self.alloc,
         )))?;
         self.checked_bodies.insert(item, entry);
         for definer in reveal {
@@ -4753,9 +4589,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         continue;
                     }
                     let outcome = {
-                        let cw = BootstrapConstWorld {
-                            world: self, body_root, facts: WorldLayoutFacts::new(self, scratch),
-                        };
+                        let mut cw = WorldLayoutFacts::new(self, scratch);
+                        cw.body_root = body_root;
                         value_of(
                             &cw,
                             layouts,
@@ -4942,10 +4777,7 @@ impl World for BootstrapWorld<'_, '_> {
     }
 
     fn predicates(&self, _seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
-        let clauses = self
-            .predicates
-            .get(&item)
-            .map_or(self.empty_clauses.as_slice(), AVec::as_slice);
+        let clauses = self.predicates.get(&item).map(|v| v.as_slice()).unwrap_or(&[]);
         Ok(Predicates { clauses, types: self.tys.view(), regions: None })
     }
 
@@ -5197,17 +5029,8 @@ impl World for BootstrapWorld<'_, '_> {
         Ok(Some(blaze_typeck::CoroutineFacts { output, interior, types: checked.types.view(), is }))
     }
 
-    fn closure(&self, _seal: Seal, owner: ItemKey, ordinal: u32) -> Fetch<Option<ClosureFacts<'_>>> {
-        let Some(entry) = self.checked_bodies.get(&owner) else {
-            return Err(Missing);
-        };
-        let row = ordinal as usize;
-        if row >= entry.checked.closures.len() {
-            return Ok(None);
-        }
-        let kind = entry.checked.closures.column::<1>()[row];
-        let sig = entry.checked.closures.column::<2>()[row];
-        Ok(Some(ClosureFacts { kind, sig, types: entry.checked.types.view() }))
+    fn closure(&self, seal: Seal, owner: ItemKey, ordinal: u32) -> Fetch<Option<ClosureFacts<'_>>> {
+        Ok(self.closure_with_captures(seal, owner, ordinal)?.map(|pair| pair.0))
     }
 
     fn closure_with_captures(
@@ -5288,18 +5111,16 @@ impl World for BootstrapWorld<'_, '_> {
         let Some(key) = ConstStore::key_of(cond, list, &local_tys, scratch) else {
             return Ok(ConstHolds::Error);
         };
-        match self.const_store.const_bools.get(&key) {
-            Some(&true) => Ok(ConstHolds::True),
-            Some(&false) => Ok(ConstHolds::False),
-            None => Err(Missing),
+        let record = self.const_store.records.get(&key).ok_or(Missing)?;
+        match decode_scalar_bool(record) {
+            Some(true) => Ok(ConstHolds::True),
+            Some(false) => Ok(ConstHolds::False),
+            None => Ok(ConstHolds::Error),
         }
     }
 
     fn const_params(&self, _seal: Seal, item: ItemKey) -> Fetch<ConstParams<'_>> {
-        let params = self
-            .const_params
-            .get(&item)
-            .map_or(self.empty_const_params.as_slice(), AVec::as_slice);
+        let params = self.const_params.get(&item).map(|v| v.as_slice()).unwrap_or(&[]);
         Ok(ConstParams { params, types: self.tys.view() })
     }
 }
@@ -5658,6 +5479,7 @@ struct WorldLayoutFacts<'w, 'n, 's> {
     // Ground IDs and pending coroutine requests outlive the work used to resolve them.
     scratch: Alloc<'s>,
     pending: core::cell::Cell<Option<coroutines::Request<'n>>>,
+    body_root: Option<BodyConstRoot>,
 }
 
 impl LayoutFacts for WorldLayoutFacts<'_, '_, '_> {
@@ -5784,82 +5606,6 @@ fn const_block_item(owner: ItemKey, block: ExprId) -> ItemKey {
     anon_const_key(owner, 7, block.0)
 }
 
-/// Offline `blaze-consteval::ConstWorld` adapter over `BootstrapWorld`.
-struct BootstrapConstWorld<'w, 'n, 's> {
-    world: &'w BootstrapWorld<'w, 'n>,
-    body_root: Option<BodyConstRoot>,
-    facts: WorldLayoutFacts<'w, 'n, 's>,
-}
-
-impl LayoutFacts for BootstrapConstWorld<'_, '_, '_> {
-    fn coroutine(&self, owner: ItemKey, ordinal: u32) -> Option<blaze_build::CoroutineFacts<'_>> {
-        self.facts.coroutine(owner, ordinal)
-    }
-
-    fn coroutine_state(&self, owner: ItemKey, ordinal: u32, args: &[PTy], ground: PTys<'_>)
-        -> Result<Option<blaze_build::StateShape>, LayoutMissing>
-    {
-        self.facts.coroutine_state(owner, ordinal, args, ground)
-    }
-
-    fn coroutine_niche(&self, owner: ItemKey, ordinal: u32, args: &[PTy], ground: PTys<'_>)
-        -> Result<Option<blaze_build::StateNiche>, LayoutMissing>
-    {
-        self.facts.coroutine_niche(owner, ordinal, args, ground)
-    }
-
-    fn opaque_hidden(&self, opaque: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
-        self.facts.opaque_hidden(opaque, args, ground)
-    }
-
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.world.adt_view(key)
-    }
-
-    fn repr(&self, key: ItemKey) -> Result<ReprAttrs, LayoutMissing> {
-        self.world
-            .adts
-            .get(&key)
-            .map(|a| a.repr)
-            .ok_or(LayoutMissing { item: key })
-    }
-
-    fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, LayoutMissing> {
-        if let Some(&val) = self.world.const_store.discriminants.get(&(key, variant)) {
-            return Ok(Some(val));
-        }
-        if let Some(&item) = self.world.const_store.explicit_discr_items.get(&(key, variant)) {
-            return Err(LayoutMissing { item });
-        }
-        Ok(None)
-    }
-
-    fn valid_range(&self, key: ItemKey) -> Result<ValidRange, LayoutMissing> {
-        self.world
-            .adts
-            .get(&key)
-            .map(|a| a.valid_range)
-            .ok_or(LayoutMissing { item: key })
-    }
-
-    fn normalize(
-        &self,
-        trait_: ItemKey,
-        name: Name,
-        args: &[PTy],
-        ground: &mut PortableTys<'_>,
-    ) -> Result<NormStep, BuildError> {
-        self.facts.normalize(trait_, name, args, ground)
-    }
-
-    fn closure(&self, owner: ItemKey, ordinal: u32) -> Option<BuildClosureFacts<'_>> {
-        self.world
-            .checked_bodies
-            .get(&owner)
-            .and_then(|entry| entry.build_closure_facts(ordinal))
-    }
-}
-
 // Both CTFE and the builder use blaze-build's type printer. Supply only the declaration
 // spellings that cannot be recovered from the hashes in the checked type table.
 impl blaze_build::type_name::TypeNames for WorldLayoutFacts<'_, '_, '_> {
@@ -5977,9 +5723,9 @@ impl BootstrapWorld<'_, '_> {
     }
 }
 
-impl ConstWorld for BootstrapConstWorld<'_, '_, '_> {
+impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
     fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {
-        Some(&self.facts)
+        Some(self)
     }
 
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
@@ -6077,7 +5823,7 @@ impl ConstWorld for BootstrapConstWorld<'_, '_, '_> {
         ty: PTy,
         ground: &mut PortableTys<'_>,
     ) -> Option<Result<Option<ItemKey>, BuildError>> {
-        Some(resolve_drop_impl(self.world, ty, ground, self.facts.scratch))
+        Some(resolve_drop_impl(self.world, ty, ground, self.scratch))
     }
 
     fn implements_trait(
@@ -6087,15 +5833,15 @@ impl ConstWorld for BootstrapConstWorld<'_, '_, '_> {
         args: List,
         ground: &mut PortableTys<'_>,
     ) -> Option<Result<bool, BuildError>> {
-        let mut all = AVec::new_in(self.facts.scratch);
+        let Ok(rest) = ground.view().list(args) else {
+            return Some(Err(BuildError::Malformed {
+                what: "trait arguments outside the ground type table",
+            }));
+        };
+        let mut all = AVec::with_capacity_in(1 + rest.len(), self.scratch);
         all.push(concrete);
-        if let Ok(rest) = ground.view().list(args) {
-            all.extend_from_slice(rest);
-        }
-        match holds(self.world, trait_, &all, ground, self.facts.scratch) {
-            Ok(b) => Some(Ok(b)),
-            Err(_) => Some(Ok(false)),
-        }
+        all.extend_from_slice(rest);
+        Some(holds(self.world, trait_, &all, ground, self.scratch).map_err(BuildError::Select))
     }
 
     fn manually_drop(&self) -> Option<Option<ItemKey>> {
@@ -6123,18 +5869,22 @@ fn resolve_drop_impl(
     ground: &PortableTys<'_>,
     alloc: Alloc<'_>,
 ) -> Result<Option<ItemKey>, BuildError> {
-    let Ok(PNode::Adt(adt_key, _)) = ground.view().node(ty) else {
+    let node = ground.view().node(ty).map_err(|_| BuildError::Malformed {
+        what: "drop type outside the ground type table",
+    })?;
+    let PNode::Adt(adt_key, _) = node else {
         return Ok(None);
     };
     let Some(drop_trait) = world.lang_item_raw(LangItem::Drop) else {
         return Ok(None);
     };
     match adt_drop_impl(world, drop_trait, adt_key, alloc).map_err(BuildError::Select)? {
-        Some(_) => Ok(world
+        Some(_) => world
             .buckets
             .assoc_items
             .get(&(drop_trait, Name::of("drop")))
-            .map(|a| a.item)),
+            .map(|a| Some(a.item))
+            .ok_or(BuildError::NoLangFn { expr: None, name: "drop" }),
         None => Ok(None),
     }
 }
@@ -6150,7 +5900,18 @@ struct BodyBuildAdts<'w, 'n, 'b, 'z, 's> {
     scratch_bump: Bump<'s>,
 }
 
-impl BodyBuildAdts<'_, '_, '_, '_, '_> {
+impl<'w, 'n, 'b, 'z, 's> BodyBuildAdts<'w, 'n, 'b, 'z, 's> {
+    fn new(
+        world: &'w BootstrapWorld<'w, 'n>,
+        owner: ItemKey,
+        zir: Option<&'b ZirBodyView<'z>>,
+        pre_eval_consts: &'w Map<(ItemKey, AVec<'s, PTy>), RecordKey, FixedState, Alloc<'s>>,
+        scratch_bump: Bump<'s>,
+    ) -> Self {
+        let facts = WorldLayoutFacts::new(world, scratch_bump.alloc());
+        Self { world, facts, owner, zir, pre_eval_consts, scratch_bump }
+    }
+
     fn tracked_site(&self, item: ItemKey, site: Option<u32>) -> Result<CallerSite<'_>, SiteGap> {
         let (file, _, fixed) = source_anchor(self.world.names, &self.world.locations, &self.world.items, item)?;
         let info = self.world.items.get(&item).ok_or(SiteGap::NoRow { item })?;
@@ -6200,7 +5961,20 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
         let zir = self.zir.filter(|_| owner == self.owner)?;
         let range = zir.expr_range(expr).ok()?;
         let text = zir.text_at(range).ok()?;
-        parse_float_bits(text)
+        let checked = &self.world.checked_bodies.get(&owner)?.checked;
+        let ty = *checked.expr_ty.get(expr.0 as usize)?;
+        parse_float_bits(text, checked.types.view().node(ty).ok()?, self.facts.scratch)
+    }
+
+    fn float_pat(&self, owner: ItemKey, pat: PatId) -> Option<u128> {
+        let zir = self.zir.filter(|_| owner == self.owner)?;
+        let range = zir.pat_range(pat).ok()?;
+        let text = zir.text_at(range).ok()?;
+        let checked = &self.world.checked_bodies.get(&owner)?.checked;
+        let ty = *checked.pat_ty.get(pat.0 as usize)?;
+        // AIR applies the sign of a NegLit after reading the magnitude.
+        let magnitude = text.trim_start().trim_start_matches('-');
+        parse_float_bits(magnitude, checked.types.view().node(ty).ok()?, self.facts.scratch)
     }
 
     fn str_lit(&self, owner: ItemKey, expr: ExprId) -> Option<&str> {
@@ -6669,19 +6443,64 @@ fn describe_adt_arities(world: &BootstrapWorld<'_, '_>, ground: PTys<'_>, messag
     }
 }
 
-/// Stable keys decide reachability. Interned ground lists let every raw or
+#[derive(Clone, Copy)]
+pub(crate) enum Binding<'a> {
+    Local(WorldFnId),
+    Foreign(&'a str),
+}
+
+impl<'a> Binding<'a> {
+    fn data_target(
+        self,
+        functions: &[CompiledFn<'a>],
+        outside: &mut AVec<'a, (Symbol, &'a str)>,
+    ) -> Target {
+        match self {
+            Self::Local(id) => Target {
+                space: Space::Func, symbol: functions[id.0 as usize].symbol,
+            },
+            Self::Foreign(name) => {
+                let symbol = Symbol::of_name(name);
+                outside.push((symbol, name));
+                Target { space: Space::Outside, symbol }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn foreign_data_word_uses_the_link_name_without_a_local_function() {
+    let arena = blaze_own::HeapArena::new();
+    let mut outside = AVec::new_in(arena.alloc());
+    let target = Binding::Foreign("linked_name").data_target(&[], &mut outside);
+    let symbol = Symbol::of_name("linked_name");
+    assert_eq!(target, Target { space: Space::Outside, symbol });
+    assert_eq!(outside.as_slice(), &[(symbol, "linked_name")]);
+}
+
+/// Stable keys decide reachability. Interned ground lists let each
 /// resolved instance pay for its structural digest only once in this walk.
-struct Reachability<'a> {
-    by_key: Map<InstanceKey, usize, FixedState, Alloc<'a>>,
-    keys: Map<Instance, InstanceKey, FixedState, Alloc<'a>>,
-    parents: AVec<'a, usize>,
+struct Reachability<'s, 'a> {
+    queue: AVec<'s, (InstanceKey, Instance)>,
+    bindings: AVec<'s, Binding<'a>>,
+    // Queue indices in LIR place order, delimited by one end per local body.
+    refs: AVec<'s, u32>,
+    ends: AVec<'s, usize>,
+    by_key: Map<InstanceKey, usize, FixedState, Alloc<'s>>,
+    keys: Map<Instance, InstanceKey, FixedState, Alloc<'s>>,
+    parents: AVec<'s, usize>,
     current: usize,
     scratch: blaze_own::HeapArena,
 }
 
-impl<'a> Reachability<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
+impl<'s, 'a> Reachability<'s, 'a> {
+    fn new(alloc: Alloc<'s>) -> Self {
         Self {
+            queue: AVec::new_in(alloc),
+            bindings: AVec::new_in(alloc),
+            refs: AVec::new_in(alloc),
+            ends: AVec::new_in(alloc),
             by_key: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
             keys: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
             parents: AVec::new_in(alloc),
@@ -6712,12 +6531,12 @@ impl<'a> Reachability<'a> {
         items: &Map<ItemKey, IndexedItem<'a>, FixedState, Alloc<'a>>,
         key: InstanceKey,
         instance: Instance,
-        queue: &mut AVec<'a, (InstanceKey, Instance)>,
         alloc: Alloc<'a>,
-    ) -> Result<(), BootstrapError<'a>> {
-        if self.by_key.get(&key).is_some() {
-            return Ok(());
+    ) -> Result<usize, BootstrapError<'a>> {
+        if let Some(&row) = self.by_key.get(&key) {
+            return Ok(row);
         }
+        let queue = &mut self.queue;
 
         // Like blaze-ladder's Walk, count only prior instances of this item
         // on its first discovery path. Siblings never consume recursion depth.
@@ -6753,7 +6572,7 @@ impl<'a> Reachability<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(n - 1)
     }
 }
 
@@ -6766,18 +6585,17 @@ fn recursion_limit_counts_ancestors_not_siblings() {
     let mut ground = PortableTys::new_in(alloc);
     for chain in [false, true] {
         let mut seen = Reachability::new(alloc);
-        let mut queue = AVec::new_in(alloc);
         for i in 0..=MAX_INSTANCE_RECURSION + 1 {
             let n = ground.usize_value(i as u64).unwrap();
             let instance = Instance { item: ItemKey(1), args: ground.intern_list(&[n]).unwrap() };
             let key = seen.key(instance, ground.view(), alloc).unwrap();
-            let result = seen.discover(&items, key, instance, &mut queue, alloc);
+            let result = seen.discover(&items, key, instance, alloc);
             assert_eq!(result.is_err(), chain && i > MAX_INSTANCE_RECURSION);
             if result.is_ok() {
                 seen.current = if chain { i } else { 0 };
                 // Rediscovery never extends a path, even at the limit.
-                seen.discover(&items, key, instance, &mut queue, alloc).unwrap();
-                assert_eq!(queue.len(), i + 1);
+                seen.discover(&items, key, instance, alloc).unwrap();
+                assert_eq!(seen.queue.len(), i + 1);
             }
         }
     }
@@ -7146,22 +6964,23 @@ pub fn compile_reachable<'a>(
         BootstrapError::Build(fmt_msg(format_args!("intern empty args: {e:?}"), alloc))
     })?;
     let entry_instance = Instance { item: main_item, args: empty_args };
-    let entry_key = instance_key(code_id_of(main_item), empty_args, ground_tys.view(), alloc)
+    let traversal = blaze_own::HeapArena::new();
+    let work = traversal.alloc();
+    let mut seen = Reachability::new(work);
+    let entry_key = instance_key(code_id_of(main_item), empty_args, ground_tys.view(), work)
         .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("entry key: {e:?}"), alloc)))?;
     let entry_symbol = Symbol(entry_key.0.0);
-
-    let mut queue = AVec::new_in(alloc);
-    let mut seen = Reachability::new(alloc);
+    seen.keys.insert(entry_instance, entry_key);
+    seen.discover(&world.items, entry_key, entry_instance, alloc)?;
     let mut functions: AVec<'a, CompiledFn<'a>> = AVec::new_in(alloc);
     let mut statics = AVec::new_in(alloc);
-    let mut tables = Tables::new(alloc);
-    let mut static_records = AVec::new_in(alloc);
+    let mut tables = Tables::new(alloc, work);
+    let mut static_records = AVec::new_in(work);
     let mut built_cursor = 0usize;
-    let mut extern_c_fns = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut instance_symbols = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) });
+    let mut static_fns = Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(64) });
     let mut seen_statics = ReachedStatics {
         names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
-        definitions: AVec::new_in(alloc),
+        definitions: AVec::new_in(work),
     };
 
     let drop_in_place_fn = world.langs_by_name.get("drop_in_place").copied();
@@ -7169,13 +6988,8 @@ pub fn compile_reachable<'a>(
         .lang_item_raw(LangItem::Clone)
         .and_then(|tr| world.buckets.assoc_items.get(&(tr, Name::of("clone"))).map(|a| a.item));
 
-    seen.keys.insert(entry_instance, entry_key);
-    seen.discover(&world.items, entry_key, entry_instance, &mut queue, alloc)?;
-    instance_symbols.insert(entry_key, entry_symbol);
-
     // Reuse AIR, grounding and builder storage after copying the finished body.
     let mut scratch_arena = blaze_own::HeapArena::new();
-    let mut cursor = 0usize;
     loop {
         scratch_arena.reset();
         let scratch_bump = scratch_arena.bump();
@@ -7183,14 +6997,14 @@ pub fn compile_reachable<'a>(
         // A method reached through a table may itself construct another object.
         // Walk each body and each static exactly once, including addresses in data.
         while built_cursor < functions.len() {
-            for &table in functions[built_cursor].built.vtables.iter() {
+            for &table in functions[built_cursor].vtables.iter() {
                 tables.reach(table, &world, &mut ground_tys, alloc, scratch)?;
             }
             built_cursor += 1;
         }
         if let Some(table) = tables.pending.pop() {
-            let data = tables.materialize(table, &world, &mut ground_tys, &mut layouts,
-                &mut seen, &mut instance_symbols, &mut queue, alloc, scratch)?;
+            let data = tables.materialize(table, statics.len(), &world, &mut ground_tys, &mut layouts,
+                &mut seen, alloc, scratch)?;
             statics.push(data);
             continue;
         }
@@ -7213,9 +7027,8 @@ pub fn compile_reachable<'a>(
                                 .ok_or_else(|| BootstrapError::Build(fmt_msg(
                                     format_args!("missing static function relocation {key:?}"), alloc,
                                 )))?;
-                            let symbol = enqueue_instance(&world, instance, &mut ground_tys, &mut seen,
-                                &mut instance_symbols, &mut queue, alloc)?;
-                            instance_symbols.insert(key, symbol);
+                            let row = seen.enqueue(&world, instance, &mut ground_tys)?;
+                            static_fns.insert(key, row);
                         }
                         DataTarget::Vtable(key) => {
                             let table = world.const_store.vtable_refs.get(&key).copied()
@@ -7229,15 +7042,15 @@ pub fn compile_reachable<'a>(
             }
             continue;
         }
-        if cursor >= REACH_PROGRESS_INTERVAL && (cursor == queue.len() || cursor % REACH_PROGRESS_INTERVAL == 0) {
-            report_reachability(&world, &queue, cursor, persistent, progress)?;
+        let cursor = seen.bindings.len();
+        if cursor >= REACH_PROGRESS_INTERVAL && (cursor == seen.queue.len() || cursor % REACH_PROGRESS_INTERVAL == 0) {
+            report_reachability(&world, &seen.queue, cursor, persistent, progress)?;
         }
-        if cursor == queue.len() {
+        if cursor == seen.queue.len() {
             break;
         }
         seen.current = cursor;
-        let (inst_key, instance) = queue[cursor];
-        cursor += 1;
+        let (_, instance) = seen.queue[cursor];
 
         let helper = if let Some((co, part)) = coroutines::part(&world, instance, ground_tys.view()) {
             let args = ground_tys.view().list(co.owner_args).map_err(|e| BootstrapError::Build(
@@ -7263,14 +7076,7 @@ pub fn compile_reachable<'a>(
             })?;
             let zir = entry.zir.view();
             let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(0) });
-            let adts = BodyBuildAdts {
-                world: &world,
-                facts: WorldLayoutFacts::new(&world, scratch),
-                owner: target.owner,
-                zir: Some(&zir),
-                pre_eval_consts: &pre_eval,
-                scratch_bump,
-            };
+            let adts = BodyBuildAdts::new(&world, target.owner, Some(&zir), &pre_eval, scratch_bump);
             let mut subst = Subst { args: &[], ground: &mut ground_tys, scratch };
             let built = blaze_build::build_mono_outline(
                 &entry.body_view(), &entry.checked, &sig, target, &mut subst, &adts, scratch,
@@ -7283,25 +7089,16 @@ pub fn compile_reachable<'a>(
                 .map(|built| ("vtable shim", built))
         };
         if let Some((name, built)) = helper {
-            enqueue_refs(
-                &world, &built, &mut ground_tys, &mut seen, &mut instance_symbols, &mut queue,
-                &mut seen_statics, alloc,
-            )?;
-            functions.push(CompiledFn {
-                symbol: instance_symbols[&inst_key],
-                key: inst_key,
-                item: instance.item,
-                display_name: AString::from_str_in(name, alloc),
-                export_c_name: None,
-                built: built.copy_in(alloc),
-            });
+            seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                &built, AString::from_str_in(name, alloc), None)?;
             continue;
         }
 
-        let mut args_buf = AVec::new_in(scratch);
-        if let Ok(slice) = ground_tys.view().list(instance.args) {
-            args_buf.extend_from_slice(slice);
-        }
+        let args = ground_tys.view().list(instance.args).map_err(|err| {
+            BootstrapError::Build(fmt_msg(format_args!("arguments of {instance:?}: {err:?}"), alloc))
+        })?;
+        let mut args_buf = AVec::with_capacity_in(args.len(), scratch);
+        args_buf.extend_from_slice(args);
 
         // The linked drop-glue lang item is synthesized for each concrete type.
         if drop_in_place_fn == Some(instance.item) {
@@ -7317,14 +7114,7 @@ pub fn compile_reachable<'a>(
                     ))
                 })?;
                 let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
-                let adts = BodyBuildAdts {
-                    world: &world,
-                    facts: WorldLayoutFacts::new(&world, scratch),
-                    owner: instance.item,
-                    zir: None,
-                    pre_eval_consts: &pre_eval,
-                    scratch_bump,
-                };
+                let adts = BodyBuildAdts::new(&world, instance.item, None, &pre_eval, scratch_bump);
                 build_drop_glue(&bv, &entry.checked, &sig_view, &mut subst, &adts, scratch).map_err(
                     |err| {
                         let mut message = fmt_msg(
@@ -7336,25 +7126,8 @@ pub fn compile_reachable<'a>(
                     },
                 )?
             };
-            enqueue_refs(
-                &world,
-                &built,
-                &mut ground_tys,
-                &mut seen,
-                &mut instance_symbols,
-                &mut queue,
-                &mut seen_statics,
-                alloc,
-            )?;
-            let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
-            functions.push(CompiledFn {
-                symbol: sym,
-                key: inst_key,
-                item: instance.item,
-                display_name: AString::from_str_in("core::ptr::drop_glue", alloc),
-                export_c_name: None,
-                built: built.copy_in(alloc),
-            });
+            seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                &built, AString::from_str_in("core::ptr::drop_glue", alloc), None)?;
             continue;
         }
 
@@ -7388,14 +7161,7 @@ pub fn compile_reachable<'a>(
                     })?;
                     let mut subst =
                         Subst { args: &owner_args, ground: &mut ground_tys, scratch };
-                    let adts = BodyBuildAdts {
-                        world: &world,
-                        facts: WorldLayoutFacts::new(&world, scratch),
-                        owner: cl.owner,
-                        zir: Some(&zir_view),
-                        pre_eval_consts: &pre_eval,
-                        scratch_bump,
-                    };
+                    let adts = BodyBuildAdts::new(&world, cl.owner, Some(&zir_view), &pre_eval, scratch_bump);
                     let result = build_closure(
                         &bv,
                         &entry.checked,
@@ -7417,25 +7183,8 @@ pub fn compile_reachable<'a>(
                         ))
                     })?
                 };
-                enqueue_refs(
-                    &world,
-                    &built,
-                    &mut ground_tys,
-                    &mut seen,
-                    &mut instance_symbols,
-                    &mut queue,
-                    &mut seen_statics,
-                    alloc,
-                )?;
-                let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
-                functions.push(CompiledFn {
-                    symbol: sym,
-                    key: inst_key,
-                    item: instance.item,
-                    display_name: fmt_msg(format_args!("closure#{}", cl.ordinal), alloc),
-                    export_c_name: None,
-                    built: built.copy_in(alloc),
-                });
+                seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                    &built, fmt_msg(format_args!("closure#{}", cl.ordinal), alloc), None)?;
                 continue;
             }
             if matches!(
@@ -7456,14 +7205,7 @@ pub fn compile_reachable<'a>(
                     let sig_view = fn_sig_opt.and_then(|k| world.fn_sig_view(k));
                     let mut subst =
                         Subst { args: &fn_args, ground: &mut ground_tys, scratch };
-                    let adts = BodyBuildAdts {
-                        world: &world,
-                        facts: WorldLayoutFacts::new(&world, scratch),
-                        owner: instance.item,
-                        zir: None,
-                        pre_eval_consts: &pre_eval,
-                        scratch_bump,
-                    };
+                    let adts = BodyBuildAdts::new(&world, instance.item, None, &pre_eval, scratch_bump);
                     build_fn_shim(
                         callee_ty,
                         tuple_ty,
@@ -7480,25 +7222,8 @@ pub fn compile_reachable<'a>(
                         ))
                     })?
                 };
-                enqueue_refs(
-                    &world,
-                    &built,
-                    &mut ground_tys,
-                    &mut seen,
-                    &mut instance_symbols,
-                    &mut queue,
-                    &mut seen_statics,
-                    alloc,
-                )?;
-                let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
-                functions.push(CompiledFn {
-                    symbol: sym,
-                    key: inst_key,
-                    item: instance.item,
-                    display_name: AString::from_str_in("fn_shim", alloc),
-                    export_c_name: None,
-                    built: built.copy_in(alloc),
-                });
+                seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                    &built, AString::from_str_in("fn_shim", alloc), None)?;
                 continue;
             }
         }
@@ -7514,14 +7239,7 @@ pub fn compile_reachable<'a>(
                     ))
                 })?;
                 let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
-                let adts = BodyBuildAdts {
-                    world: &world,
-                    facts: WorldLayoutFacts::new(&world, scratch),
-                    owner: instance.item,
-                    zir: None,
-                    pre_eval_consts: &pre_eval,
-                    scratch_bump,
-                };
+                let adts = BodyBuildAdts::new(&world, instance.item, None, &pre_eval, scratch_bump);
                 build_ctor_fn(instance.item, variant_idx, &sig_view, &mut subst, &adts, scratch)
                     .map_err(|err| {
                         BootstrapError::Build(fmt_msg(
@@ -7530,15 +7248,8 @@ pub fn compile_reachable<'a>(
                         ))
                     })?
             };
-            let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
-            functions.push(CompiledFn {
-                symbol: sym,
-                key: inst_key,
-                item: instance.item,
-                display_name: fmt_msg(format_args!("ctor#{variant_idx}"), alloc),
-                export_c_name: None,
-                built: built.copy_in(alloc),
-            });
+            seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                &built, fmt_msg(format_args!("ctor#{variant_idx}"), alloc), None)?;
             continue;
         }
 
@@ -7550,21 +7261,17 @@ pub fn compile_reachable<'a>(
                 Ok(PNode::Tuple(_) | PNode::Closure { .. } | PNode::FnDef(_, _) | PNode::FnPtr(_, _))
             )
         {
-            let is_copy = world
-                .lang_item_raw(LangItem::Copy)
-                .and_then(|copy_tr| holds(&world, copy_tr, &args_buf, &mut ground_tys, scratch).ok())
-                .unwrap_or(false);
+            let is_copy = match world.lang_item_raw(LangItem::Copy) {
+                Some(copy_tr) => holds(&world, copy_tr, &args_buf, &ground_tys, scratch)
+                    .map_err(|err| BootstrapError::Build(fmt_msg(
+                        format_args!("Copy selection for {instance:?}: {err:?}"), alloc,
+                    )))?,
+                None => false,
+            };
             let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
             let built = {
                 let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
-                let adts = BodyBuildAdts {
-                    world: &world,
-                    facts: WorldLayoutFacts::new(&world, scratch),
-                    owner: instance.item,
-                    zir: None,
-                    pre_eval_consts: &pre_eval,
-                    scratch_bump,
-                };
+                let adts = BodyBuildAdts::new(&world, instance.item, None, &pre_eval, scratch_bump);
                 build_builtin_clone(instance.item, is_copy, &mut subst, &adts, scratch).map_err(
                     |err| {
                         BootstrapError::Build(fmt_msg(
@@ -7574,25 +7281,8 @@ pub fn compile_reachable<'a>(
                     },
                 )?
             };
-            enqueue_refs(
-                &world,
-                &built,
-                &mut ground_tys,
-                &mut seen,
-                &mut instance_symbols,
-                &mut queue,
-                &mut seen_statics,
-                alloc,
-            )?;
-            let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
-            functions.push(CompiledFn {
-                symbol: sym,
-                key: inst_key,
-                item: instance.item,
-                display_name: AString::from_str_in("core::clone::Clone::clone", alloc),
-                export_c_name: None,
-                built: built.copy_in(alloc),
-            });
+            seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                &built, AString::from_str_in("core::clone::Clone::clone", alloc), None)?;
             continue;
         }
 
@@ -7627,16 +7317,30 @@ pub fn compile_reachable<'a>(
                 alloc,
             )));
         }
-        // Foreign `extern "C"` declaration with no Rust body: bind as an external C symbol.
+        if BuildAbi::from_typeck(fn_sig_owned.header.abi).is_none() {
+            return Err(BootstrapError::Build(fmt_msg(
+                format_args!("unsupported ABI {:?} for {fn_name}", fn_sig_owned.header.abi.name()),
+                alloc,
+            )));
+        }
+        // A bodyless trait method can supply a virtual call's ABI. It cannot
+        // supply a direct reference unless selection found an implementation.
         if !fn_sig_owned.has_body {
-            extern_c_fns.insert(instance.item, explicit.unwrap_or(fn_name));
+            if instance == entry_instance {
+                return Err(BootstrapError::Front(fmt_msg(
+                    format_args!("entry point {fn_name} has no body"), alloc,
+                )));
+            }
+            if info.foreign_abi.is_none() {
+                return Err(BootstrapError::Build(fmt_msg(
+                    format_args!("direct reference to {fn_name} {instance:?} has no body or foreign declaration"),
+                    alloc,
+                )));
+            }
+            seen.bindings.push(Binding::Foreign(explicit.unwrap_or(fn_name)));
             continue;
         }
-        let export_c_name = match explicit {
-            Some(name) => Some(AString::from_str_in(name, alloc)),
-            None if fn_sig_owned.no_mangle => Some(AString::from_str_in(fn_name, alloc)),
-            None => None,
-        };
+        let export_c_name = explicit.or(fn_sig_owned.no_mangle.then_some(fn_name));
 
         // Check body once (cached across all monomorphizations of this generic function).
         world.ensure_body_checked(instance.item, &mut ground_tys, &mut layouts, &mut codes)?;
@@ -7666,14 +7370,7 @@ pub fn compile_reachable<'a>(
                 ))
             })?;
             let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
-            let adts = BodyBuildAdts {
-                world: &world,
-                facts: WorldLayoutFacts::new(&world, scratch),
-                owner: instance.item,
-                zir: Some(&zir_view),
-                pre_eval_consts: &pre_eval,
-                scratch_bump,
-            };
+            let adts = BodyBuildAdts::new(&world, instance.item, Some(&zir_view), &pre_eval, scratch_bump);
             let result = build(&bv, &entry.checked, &sig_view, &mut subst, &adts, scratch);
             if result.is_err() && let Some(request) = adts.facts.pending.take() {
                 world.ensure_split(request, &mut ground_tys, &mut layouts, &mut codes)?;
@@ -7755,29 +7452,17 @@ pub fn compile_reachable<'a>(
             })?
         };
 
-        enqueue_refs(
-            &world,
-            &built,
-            &mut ground_tys,
-            &mut seen,
-            &mut instance_symbols,
-            &mut queue,
-            &mut seen_statics,
-            alloc,
-        )?;
-
         let krate_name = names.krate(info.krate).name;
         let display_name = fmt_msg(format_args!("{krate_name}::{fn_name}"), alloc);
-        let symbol = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
+        seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+            &built, display_name, export_c_name)?;
+    }
 
-        functions.push(CompiledFn {
-            symbol,
-            key: inst_key,
-            item: instance.item,
-            display_name,
-            export_c_name,
-            built: built.copy_in(alloc),
-        });
+    // Only now does every queued method have its final local or import binding.
+    for &(datum, word, row) in tables.fn_words.iter() {
+        let data = &mut statics[datum];
+        let target = seen.bindings[row].data_target(&functions, &mut data.outside);
+        data.words[word].target = Some(target);
     }
 
     // Emit every sub-allocation (`Local(n > 0)`) as its own `Space::Static` datum so pointers
@@ -7789,38 +7474,41 @@ pub fn compile_reachable<'a>(
                 alloc,
             )));
         };
+        // DataRecord checks log2 alignments, local targets and each 8-byte addend.
+        rec.data.check().map_err(|err| BootstrapError::Build(fmt_msg(
+            format_args!("invalid data for static {st_item:?}: {err}"), alloc,
+        )))?;
         let root_space = if world.statics.get(&st_item).is_some_and(|s| s.thread_local) {
             Space::Tls
         } else {
             Space::Static
         };
-        let mut sub_symbols = AVec::with_capacity_in(rec.data.allocs.len(), alloc);
+        let mut sub_symbols = AVec::with_capacity_in(rec.data.allocs.len(), work);
         for alloc_idx in 0..rec.data.allocs.len() {
             if alloc_idx == 0 {
                 sub_symbols.push(root_symbol);
             } else {
-                let sub_key = anon_const_key(
-                    st_item,
-                    4,
-                    u32::try_from(alloc_idx).unwrap_or(u32::MAX),
-                );
+                let index = u32::try_from(alloc_idx).map_err(|_| BootstrapError::Build(fmt_msg(
+                    format_args!("sub-allocation index overflow for static {st_item:?}"), alloc,
+                )))?;
+                let sub_key = anon_const_key(st_item, 4, index);
                 sub_symbols.push(Symbol(code_id_of(sub_key).0));
             }
         }
         for (alloc_idx, data_alloc) in rec.data.allocs.iter().enumerate() {
             let mut bytes = AVec::with_capacity_in(data_alloc.bytes.len(), alloc);
             bytes.extend_from_slice(data_alloc.bytes.as_slice());
-            let align = 1u32.checked_shl(u32::from(data_alloc.align)).unwrap_or(8);
+            let align = 1u32 << data_alloc.align;
             let mutable = (alloc_idx == 0
                 && world.statics.get(&st_item).is_some_and(|s| s.mutable))
                 || data_alloc.mutable;
             let mut words = AVec::with_capacity_in(data_alloc.relocs.len(), alloc);
             let mut outside = AVec::new_in(alloc);
             for reloc in data_alloc.relocs.iter() {
-                let addend = bytes
-                    .get(reloc.offset as usize..reloc.offset as usize + 8)
-                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
-                    .map_or(0i64, i64::from_le_bytes);
+                let at = reloc.offset as usize;
+                let mut word = [0u8; 8];
+                word.copy_from_slice(&bytes[at..at + 8]);
+                let addend = i64::from_le_bytes(word);
                 let target = match reloc.target {
                     DataTarget::Local(idx) if idx as usize == alloc_idx => None,
                     DataTarget::Local(idx) => Some(Target {
@@ -7843,16 +7531,9 @@ pub fn compile_reachable<'a>(
                             }
                         })
                     }
-                    DataTarget::Fn(fkey) => {
-                        let instance = world.const_store.fn_instances[&fkey];
-                        Some(if let Some(&name) = extern_c_fns.get(&instance.item) {
-                            let symbol = Symbol::of_name(name);
-                            outside.push((symbol, name));
-                            Target { space: Space::Outside, symbol }
-                        } else {
-                            Target { space: Space::Func, symbol: instance_symbols[&fkey] }
-                        })
-                    }
+                    DataTarget::Fn(fkey) => Some(
+                        seen.bindings[static_fns[&fkey]].data_target(&functions, &mut outside),
+                    ),
                     DataTarget::Vtable(key) => {
                         let table = world.const_store.vtable_refs[&key];
                         Some(Target { space: Space::Vtable, symbol: tables.symbols[&table] })
@@ -7873,20 +7554,19 @@ pub fn compile_reachable<'a>(
         }
     }
 
-    Ok(Some(CompiledProgram {
-        locations: world.locations,
-        names,
-        items: world.items,
-        entry_symbol,
-        entry_kind,
-        functions,
-        statics,
-        extern_c_fns,
-        instance_symbols,
+    let mut outlines = Outlines {
+        items: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(world.checked_bodies.len()) }),
+        texts: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(256) }),
+        files: AVec::new_in(alloc),
+    };
+    let world = seen.compile_world(&world, &mut functions, &mut outlines, work)?;
+    let emit = EmitData {
+        entry_symbol, entry_kind, functions, statics,
+        files: outlines.files,
         static_symbols: seen_statics.names,
         vtable_symbols: tables.symbols,
-        instance_keys: seen.keys,
-    }))
+    };
+    Ok(Some(CompiledProgram { world, emit }))
 }
 
 /// Written impls and specialization ancestors take precedence. A builtin
@@ -7974,12 +7654,12 @@ fn resolve_callee(
 
 /// A foreign static names storage supplied by the loader. Only Rust definitions
 /// enter the initializer queue, whether reached from code or another datum.
-struct ReachedStatics<'a> {
+struct ReachedStatics<'s, 'a> {
     names: Map<ItemKey, Named<'a>, FixedState, Alloc<'a>>,
-    definitions: AVec<'a, (ItemKey, Symbol)>,
+    definitions: AVec<'s, (ItemKey, Symbol)>,
 }
 
-impl<'a> ReachedStatics<'a> {
+impl<'s, 'a> ReachedStatics<'s, 'a> {
     fn reach(
         &mut self,
         world: &BootstrapWorld<'_, 'a>,
@@ -8020,69 +7700,130 @@ impl<'a> ReachedStatics<'a> {
     }
 }
 
-/// Resolves trait method calls through `blaze_typeck::resolve_instance`, records canonical
-/// symbol mappings for both raw and resolved keys, and enqueues newly discovered callee instances
-/// and static items.
-fn enqueue_refs<'a>(
-    world: &BootstrapWorld<'_, 'a>,
-    built: &Built<Alloc<'_>>,
-    ground_tys: &mut PortableTys<'a>,
-    seen: &mut Reachability<'a>,
-    instance_symbols: &mut Map<InstanceKey, Symbol, FixedState, Alloc<'a>>,
-    queue: &mut AVec<'a, (InstanceKey, Instance)>,
-    seen_statics: &mut ReachedStatics<'a>,
-    alloc: Alloc<'a>,
-) -> Result<(), BootstrapError<'a>> {
-    for &callee in built.refs.iter() {
-        enqueue_instance(world, callee, ground_tys, seen, instance_symbols, queue, alloc)?;
+impl<'s, 'a> Reachability<'s, 'a> {
+    fn enqueue(
+        &mut self,
+        world: &BootstrapWorld<'_, 'a>,
+        callee: Instance,
+        ground: &mut PortableTys<'a>,
+    ) -> Result<usize, BootstrapError<'a>> {
+        self.scratch.reset();
+        let resolved = resolve_callee(world, callee, ground, self.scratch.alloc()).map_err(|err| {
+            let name = world.items.get(&callee.item).and_then(|info| info.name).unwrap_or("<anonymous>");
+            BootstrapError::Build(fmt_msg(format_args!("callee resolution failed for {name}: {err}"), world.alloc))
+        })?;
+        let key = self.key(resolved, ground.view(), world.alloc)?;
+        self.discover(&world.items, key, resolved, world.alloc)
     }
 
-    for &st_item in built.statics.iter().chain(built.thread_locals.iter()) {
-        seen_statics.reach(world, st_item, alloc)?;
+    fn finish_fn(
+        &mut self,
+        world: &BootstrapWorld<'_, 'a>,
+        ground: &mut PortableTys<'a>,
+        statics: &mut ReachedStatics<'_, 'a>,
+        functions: &mut AVec<'a, CompiledFn<'a>>,
+        built: &Built<Alloc<'_>>,
+        display_name: AString<'a>,
+        export_c_name: Option<&'a str>,
+    ) -> Result<(), BootstrapError<'a>> {
+        for &callee in built.refs.iter() {
+            let row = self.enqueue(world, callee, ground)?;
+            self.refs.push(row as u32);
+        }
+        for &item in built.statics.iter().chain(built.thread_locals.iter()) {
+            statics.reach(world, item, world.alloc)?;
+        }
+        // Both indices are bounded by MAX_REACHABLE_INSTANCES at discovery.
+        self.ends.push(self.refs.len());
+        self.bindings.push(Binding::Local(WorldFnId(functions.len() as u32)));
+        let (key, _) = self.queue[self.current];
+        functions.push(CompiledFn {
+            symbol: Symbol(key.0.0),
+            display_name,
+            export_c_name,
+            func: built.func.verified().to_verified_in(world.alloc),
+            traps: world.bump.alloc_slice_copy(&built.traps),
+            statics: world.bump.alloc_slice_copy(&built.statics),
+            thread_locals: world.bump.alloc_slice_copy(&built.thread_locals),
+            vtables: world.bump.alloc_slice_copy(&built.vtables),
+            foreign: &[],
+        });
+        Ok(())
     }
 
-    Ok(())
-}
-
-fn enqueue_instance<'a>(
-    world: &BootstrapWorld<'_, 'a>,
-    callee: Instance,
-    ground_tys: &mut PortableTys<'a>,
-    seen: &mut Reachability<'a>,
-    instance_symbols: &mut Map<InstanceKey, Symbol, FixedState, Alloc<'a>>,
-    queue: &mut AVec<'a, (InstanceKey, Instance)>,
-    alloc: Alloc<'a>,
-) -> Result<Symbol, BootstrapError<'a>> {
-    seen.scratch.reset();
-    let raw_key = seen.key(callee, ground_tys.view(), alloc)?;
-    let resolved_inst = resolve_callee(world, callee, ground_tys, seen.scratch.alloc()).map_err(|err| {
-        let name = world.items.get(&callee.item).and_then(|info| info.name).unwrap_or("<anonymous>");
-        BootstrapError::Build(fmt_msg(format_args!("callee resolution failed for {name}: {err}"), alloc))
-    })?;
-
-    let resolved_key = seen.key(resolved_inst, ground_tys.view(), alloc)?;
-    let sym = *instance_symbols
-        .get(&resolved_key)
-        .unwrap_or(&Symbol(resolved_key.0.0));
-    instance_symbols.insert(raw_key, sym);
-    instance_symbols.insert(resolved_key, sym);
-
-    seen.discover(&world.items, resolved_key, resolved_inst, queue, alloc)?;
-    Ok(sym)
+    fn compile_world(
+        &self,
+        front: &BootstrapWorld<'_, 'a>,
+        functions: &mut [CompiledFn<'a>],
+        outlines: &mut Outlines<'_, 'a>,
+        scratch: Alloc<'_>,
+    ) -> Result<CompiledWorldBuilder<Alloc<'a>>, BootstrapError<'a>> {
+        let mut world = CompiledWorldBuilder::new_in(front.alloc);
+        let mut deps: AVec<'_, WorldFnId> = AVec::new_in(scratch);
+        let mut foreign: AVec<'_, (u32, &'a str)> = AVec::new_in(scratch);
+        let mut start = 0;
+        for (row, &binding) in self.bindings.iter().enumerate() {
+            let Binding::Local(id) = binding else { continue };
+            let index = id.0 as usize;
+            let function = &mut functions[index];
+            let item = self.queue[row].1.item;
+            let owner = outlines.intern(front, &mut world, item)?;
+            for pos in function.func.view().data_positions {
+                outlines.intern(front, &mut world, ItemKey(pos.item_key()))?;
+            }
+            deps.clear();
+            foreign.clear();
+            let end = self.ends[index];
+            for (place, &target) in self.refs[start..end].iter().enumerate() {
+                match self.bindings[target as usize] {
+                    Binding::Local(callee) => deps.push(callee),
+                    Binding::Foreign(name) => {
+                        let place = u32::try_from(place).map_err(|_| BootstrapError::Build(fmt_msg(
+                            format_args!("function reference place overflow for {item:?}"), front.alloc,
+                        )))?;
+                        foreign.push((place, name));
+                    }
+                }
+            }
+            start = end;
+            if !foreign.is_empty() {
+                function.foreign = front.bump.alloc_slice_copy(&foreign);
+            }
+            // LIR already owns the verified body. Only its identity, scheduling
+            // facts and local reference places belong in these columns.
+            let checked = CheckedBodyRow {
+                fn_item: owner.0, body_off: 0, body_len: 0, body_hash: 0,
+                adt_start: 0, adt_len: 0, callee_start: 0, callee_len: 0,
+                opaque_start: 0, opaque_len: 0, const_start: 0, const_len: 0,
+            };
+            let fn_id = world.push_checked_body(checked, &[], &[], &[], &[], &[])
+                .map_err(BootstrapError::World)?;
+            let air = AirRow {
+                fn_id: fn_id.0,
+                stage_flags: if function.traps.is_empty() { 0 } else { HAS_TRAPS },
+                air_off: 0, air_len: 0, air_hash: 0, dep_start: 0, dep_len: 0,
+            };
+            world.push_air(air, &[], &deps).map_err(BootstrapError::World)?;
+        }
+        Ok(world)
+    }
 }
 
 /// The ground table interns all type and argument indices, so references make
 /// cheap worklist keys. The linked symbols use the stable, structural keys.
-struct Tables<'a> {
+struct Tables<'s, 'a> {
     symbols: Map<VtableRef, Symbol, FixedState, Alloc<'a>>,
-    pending: AVec<'a, VtableRef>,
+    pending: AVec<'s, VtableRef>,
+    // (static index, word index, resolved queue row) in traversal storage.
+    fn_words: AVec<'s, (usize, usize, usize)>,
 }
 
-impl<'a> Tables<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
+impl<'s, 'a> Tables<'s, 'a> {
+    fn new(alloc: Alloc<'a>, scratch: Alloc<'s>) -> Self {
         Self {
             symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) }),
-            pending: AVec::new_in(alloc),
+            pending: AVec::new_in(scratch),
+            fn_words: AVec::new_in(scratch),
         }
     }
 
@@ -8122,12 +7863,11 @@ impl<'a> Tables<'a> {
     fn materialize(
         &mut self,
         table: VtableRef,
+        datum: usize,
         world: &BootstrapWorld<'_, 'a>,
         ground: &mut PortableTys<'a>,
         layouts: &mut Layouts<Alloc<'a>>,
-        seen: &mut Reachability<'a>,
-        symbols: &mut Map<InstanceKey, Symbol, FixedState, Alloc<'a>>,
-        queue: &mut AVec<'a, (InstanceKey, Instance)>,
+        seen: &mut Reachability<'_, 'a>,
         alloc: Alloc<'a>,
         scratch: Alloc<'_>,
     ) -> Result<CompiledStatic<'a>, BootstrapError<'a>> {
@@ -8162,10 +7902,10 @@ impl<'a> Tables<'a> {
         let mut words = AVec::with_capacity_in(built.relocs.len(), alloc);
         for &(at, to) in built.relocs.iter() {
             let target = match to {
-                VtableTarget::Super(super_table) => Target {
+                VtableTarget::Super(super_table) => Some(Target {
                     space: Space::Vtable,
                     symbol: self.reach(super_table, world, ground, alloc, scratch)?,
-                },
+                }),
                 VtableTarget::Fn(f) | VtableTarget::ByValueShim(f) => {
                     let callee = if matches!(to, VtableTarget::ByValueShim(_)) {
                         let resolved = resolve_callee(world, f, ground, scratch)
@@ -8175,13 +7915,12 @@ impl<'a> Tables<'a> {
                     } else {
                         f
                     };
-                    Target {
-                        space: Space::Func,
-                        symbol: enqueue_instance(world, callee, ground, seen, symbols, queue, alloc)?,
-                    }
+                    let row = seen.enqueue(world, callee, ground)?;
+                    self.fn_words.push((datum, words.len(), row));
+                    None
                 }
             };
-            words.push(DataWord { at, target: Some(target), addend: 0 });
+            words.push(DataWord { at, target, addend: 0 });
         }
         let mut bytes = AVec::with_capacity_in(built.bytes.len(), alloc);
         bytes.extend_from_slice(built.bytes.as_slice());
@@ -8239,14 +7978,7 @@ fn build_table_helper<'a, 's>(
         )))?),
     };
     let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(0) });
-    let adts = BodyBuildAdts {
-        world,
-        facts: WorldLayoutFacts::new(world, scratch),
-        owner: target.item,
-        zir: None,
-        pre_eval_consts: &pre_eval,
-        scratch_bump,
-    };
+    let adts = BodyBuildAdts::new(world, target.item, None, &pre_eval, scratch_bump);
     let mut subst = Subst { args: &args, ground, scratch };
     blaze_build::build_vtable_shim(target, sig.as_ref(), &mut subst, &adts, scratch)
         .map(Some)

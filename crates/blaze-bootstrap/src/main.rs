@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use blaze_bootstrap::cli::{BuildArgs, CliAction, USAGE, parse_args, parse_changes};
 use blaze_bootstrap::codegen::emit_and_link;
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
-use blaze_bootstrap::front::compile_reachable;
+use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
     bin_name_of, bootstrap_crates, build_ask, format_closure, format_missing_packages, select_target_bin, topo_sort,
 };
@@ -88,11 +88,11 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
     };
     let check_items = changes.as_deref().or(args.check_items.as_deref());
 
+    let host = TargetSpec::host_default();
     let target = match args.target.as_ref() {
         Some(triple) => TargetSpec::parse(triple.as_str(), alloc)?,
-        None => TargetSpec::host_default(),
+        None => host,
     };
-    let host = TargetSpec::host_default();
 
     let (workspace_root, manifest_path) = resolve_manifest_root(args.manifest_path.as_ref(), alloc)?;
 
@@ -112,10 +112,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
         Some(selected.name.as_str())
     };
 
-    let package = match args.package.as_ref() {
-        Some(name) => Some(name.as_str()),
-        None => member,
-    };
+    let package = args.package.as_ref().map(AString::as_str).or(member);
     // The Stage-0 Rust subset has no Instant. Mark phase boundaries for the
     // host to timestamp, including the start of a phase that later fails.
     let trace = check_items.is_some() || (package == Some("blaze-cli") && !args.print_closure);
@@ -150,8 +147,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
         ))
     })?;
 
-    let ask_val = build_ask(&ws, lock, package, alloc)?;
-    let ask: &'a blaze_unit_graph::Ask<'a> = bump.alloc_val(ask_val);
+    let ask: &'a blaze_unit_graph::Ask<'a> = bump.alloc_val(build_ask(&ws, lock, package, alloc)?);
     let target_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(target.target_desc(alloc));
     let host_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(host.target_desc(alloc));
 
@@ -181,8 +177,8 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
         })?;
     }
 
-    let records_dirs = offline_records_dirs(args.out_dir.as_ref().map(AString::as_str));
-    let folder = OfflineRecords { dirs: records_dirs, bump };
+    let out_dir = args.out_dir.as_ref().map(AString::as_str);
+    let folder = OfflineRecords { dirs: offline_records_dirs(out_dir), bump };
     let mut sources = StoreSources::new(lock, folder, PackView::open_source_put, alloc)
         .map_err(|err| BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc)))?;
 
@@ -197,12 +193,10 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
         alloc,
     );
 
-    let selected_opt = selected_bin.as_ref().ok().copied();
     if args.print_closure {
-        let closure_text = format_closure(graph, &topo, selected_opt, target.triple(), alloc);
-        write_out(closure_text.as_str())
-            .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stdout: {err}"), alloc)))?;
-        return Ok(());
+        let closure_text = format_closure(graph, &topo, selected_bin.ok(), target.triple(), alloc);
+        return write_out(closure_text.as_str())
+            .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stdout: {err}"), alloc)));
     }
 
     let selected_unit = selected_bin?;
@@ -260,25 +254,18 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
         })?;
         // UnitCrates has no lock entry for sysroot units. The verified toolchain manifest
         // supplies the package identity used by both file! and CARGO_PKG_*.
-        let env = match c.origin {
+        let place = match c.origin {
             Origin::Toolchain { krate, .. } => {
                 let row = tc_view.krate(krate);
                 let base: &'a CrateEnv<'a> = bump.alloc_val(env);
                 let mut facts = base.facts();
                 facts.package = Some((row.name, row.version));
-                CrateEnv::of(facts, alloc).map_err(|err| {
+                envs.push(CrateEnv::of(facts, alloc).map_err(|err| {
                     BootstrapError::Toolchain(fmt_msg(format_args!("environment of {}: {err}", c.name), alloc))
-                })?
-            }
-            Origin::Unit(_) => env,
-        };
-        envs.push(env);
-        let place = match c.origin {
-            Origin::Toolchain { krate, .. } => {
+                })?);
                 let pack_view = if let Some(&cached) = loaded_packs.get(&krate) {
                     cached
                 } else {
-                    let row = tc_view.krate(krate);
                     let raw = open_pack(&mut shelf, tc_id, &row).map_err(|err| {
                         BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
                     })?;
@@ -295,6 +282,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
                 SourcePlace::Pack(pack_view, String::new())
             }
             Origin::Unit(u) => {
+                envs.push(env);
                 let pkg = graph.units[u.index()].package;
                 match c.seen {
                     blaze_expand::seen::SeenRoot::Member { .. } => SourcePlace::Disk(workspace_root.clone()),
@@ -349,19 +337,15 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
 
     // Stage 6: Native codegen + standalone Mach-O/ELF linking (`blaze-emit`, `blaze-tier`, `blaze-export`).
     phase("emit")?;
-    let linked = emit_and_link(&compiled, bin_name, target, alloc, trace, &mut progress)?;
+    let CompiledProgram { mut world, emit } = compiled;
+    let view = world.view().map_err(BootstrapError::World)?;
+    let linked = emit_and_link(&view, &emit, bin_name, target, alloc, trace, &mut progress)?;
 
     // Stage 7: Write verified executable to `--out` or `<out_dir>/<bin_name>`.
     phase("write")?;
     let out_path = match args.out.as_ref() {
         Some(explicit) => PathBuf::from(explicit.as_str()),
-        None => {
-            let dir = args
-                .out_dir
-                .as_ref()
-                .map_or("target/blaze-bootstrap", AString::as_str);
-            Path::new(dir).join(bin_name)
-        }
+        None => Path::new(out_dir.unwrap_or("target/blaze-bootstrap")).join(bin_name),
     };
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()

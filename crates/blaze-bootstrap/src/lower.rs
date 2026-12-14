@@ -7,6 +7,7 @@
 //! (`PClause::Trait`, `PClause::Projection`, `PClause::Const`, `PClause::ForFields`, plus implicit
 //! `Sized` unless `?Sized`), purity/repr/valid-range attributes, and full `LangItem` mapping.
 
+use blaze_build::compiled_world::item_key_from_content_id;
 use blaze_build::layout::{IntRepr, ReprAttrs, ValidRange};
 use blaze_expand::{
     ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf,
@@ -57,9 +58,7 @@ pub struct IndexedItem<'n> {
 /// Converts a 32-byte `blaze_id::ItemKey` to its 16-byte `blaze_typeck::ItemKey` prefix.
 #[inline]
 pub fn to_tc_key(key: ScopeItemKey) -> ItemKey {
-    let mut lo = [0u8; 16];
-    lo.copy_from_slice(&key.0.0[..16]);
-    ItemKey(u128::from_le_bytes(lo))
+    item_key_from_content_id(key.0)
 }
 
 /// Deterministic content id for a `blaze_typeck::ItemKey` when keying instances and const records.
@@ -76,10 +75,7 @@ pub fn anon_const_key(owner: ItemKey, tag: u8, ordinal: u32) -> ItemKey {
     h.update(&owner.0.to_le_bytes());
     h.update(&[tag]);
     h.update(&ordinal.to_le_bytes());
-    let digest = h.finish().0;
-    let mut lo = [0u8; 16];
-    lo.copy_from_slice(&digest[..16]);
-    ItemKey(u128::from_le_bytes(lo))
+    item_key_from_content_id(h.finish())
 }
 
 /// One generic parameter entry in a `ParamScope`.
@@ -154,38 +150,33 @@ impl<'a> ParamScope<'a> {
 
     /// Creates a child scope inheriting every parameter of `parent` as parent parameters.
     pub fn child_of(parent: &ParamScope<'_>, alloc: Alloc<'a>) -> Self {
-        let mut entries = AVec::with_capacity_in(parent.entries.len(), alloc);
-        entries.extend_from_slice(&parent.entries);
-        let mut bounds = AVec::with_capacity_in(parent.bounds.len(), alloc);
-        bounds.extend_from_slice(&parent.bounds);
-        let mut const_params = AVec::with_capacity_in(parent.const_params.len(), alloc);
-        const_params.extend_from_slice(&parent.const_params);
-        let total = parent.parent_count.saturating_add(parent.own_count);
-        Self {
-            entries,
-            bounds,
-            parent_count: total,
-            own_count: 0,
-            declared_count: 0,
-            self_ty: parent.self_ty,
-            self_trait: parent.self_trait,
-            self_impl: parent.self_impl,
-            body_owner: None,
-            body_modules: AVec::new_in(alloc),
-            signature_owner: None,
-            pending_expr: None,
-            pending_bound: None,
-            return_owner: None,
-            return_bounds: AVec::new_in(alloc),
-            const_params,
+        let mut child = Self::empty(alloc);
+        child.entries.extend_from_slice(&parent.entries);
+        child.bounds.extend_from_slice(&parent.bounds);
+        child.const_params.extend_from_slice(&parent.const_params);
+        child.parent_count = parent.total_count();
+        child.self_ty = parent.self_ty;
+        child.self_trait = parent.self_trait;
+        child.self_impl = parent.self_impl;
+        child
+    }
+
+    pub(crate) fn identity_param(&self, index: u32) -> PNode {
+        if self.entries.iter().any(|e| e.index == index && e.is_const) {
+            PNode::ConstParam(index)
+        } else {
+            PNode::Param(index)
         }
+    }
+
+    fn reserve_declared(&mut self) -> u32 {
+        self.declared_count = self.declared_count.saturating_add(1);
+        self.reserve_param()
     }
 
     /// Reserves `Self` at parameter index `0` for a trait definition (`Param(0)`).
     pub fn push_trait_self(&mut self, trait_key: ItemKey, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
-        let idx = self.parent_count.saturating_add(self.own_count);
-        self.own_count = self.own_count.saturating_add(1);
-        self.declared_count = self.declared_count.saturating_add(1);
+        let idx = self.reserve_declared();
         self.entries.push(ParamEntry {
             name: Name::of("Self"),
             index: idx,
@@ -198,9 +189,9 @@ impl<'a> ParamScope<'a> {
         Ok(self_ty)
     }
 
-    /// Registers an anonymous generic type parameter (for argument-position `impl Trait`).
-    pub fn push_anon_type_param(&mut self) -> u32 {
-        let idx = self.parent_count.saturating_add(self.own_count);
+    /// Anonymous argument-position `impl Trait` reserves an index without a declaration.
+    fn reserve_param(&mut self) -> u32 {
+        let idx = self.total_count();
         self.own_count = self.own_count.saturating_add(1);
         idx
     }
@@ -277,9 +268,7 @@ pub fn collect_generic_params<'n>(
             GenericParam::Lifetime { .. } => {}
             GenericParam::Type { name, .. } => {
                 let text = view.name_text(name).unwrap_or("");
-                let idx = scope.parent_count.saturating_add(scope.own_count);
-                scope.own_count = scope.own_count.saturating_add(1);
-                scope.declared_count = scope.declared_count.saturating_add(1);
+                let idx = scope.reserve_declared();
                 scope.entries.push(ParamEntry {
                     name: Name::of(text),
                     index: idx,
@@ -289,9 +278,7 @@ pub fn collect_generic_params<'n>(
             }
             GenericParam::Const { name, ty, .. } => {
                 let text = view.name_text(name).unwrap_or("");
-                let idx = scope.parent_count.saturating_add(scope.own_count);
-                scope.own_count = scope.own_count.saturating_add(1);
-                scope.declared_count = scope.declared_count.saturating_add(1);
+                let idx = scope.reserve_declared();
                 let cty = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
                 scope.entries.push(ParamEntry {
                     name: Name::of(text),
@@ -455,14 +442,7 @@ pub fn lower_predicates<'n>(
                 WherePred::Const { .. } => {
                     let cond = anon_const_key(owner, 1, const_pred_ord);
                     const_pred_ord = const_pred_ord.saturating_add(1);
-                    let total = scope.total_count();
-                    let mut id_args = AVec::with_capacity_in(total as usize, alloc);
-                    for i in 0..total {
-                        let is_const = scope.entries.iter().any(|e| e.index == i && e.is_const);
-                        let node = if is_const { PNode::ConstParam(i) } else { PNode::Param(i) };
-                        id_args.push(tys.intern(node)?);
-                    }
-                    let args = tys.intern_list(&id_args)?;
+                    let args = identity_args(scope, tys, alloc)?;
                     out_clauses.push(PClause::Const { cond, args });
                 }
                 WherePred::ForFields { container, bounds, .. } => {
@@ -507,14 +487,9 @@ fn identity_args<'n>(
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<List, Refused> {
-    let mut args = AVec::new_in(alloc);
+    let mut args = AVec::with_capacity_in(scope.total_count() as usize, alloc);
     for i in 0..scope.total_count() {
-        let node = if scope.entries.iter().any(|e| e.index == i && e.is_const) {
-            PNode::ConstParam(i)
-        } else {
-            PNode::Param(i)
-        };
-        args.push(tys.intern(node)?);
+        args.push(tys.intern(scope.identity_param(i))?);
     }
     Ok(tys.intern_list(&args)?)
 }
@@ -531,9 +506,7 @@ fn reserve_return_opaque<'n>(
     let mut hash = Hasher::new("blaze-bootstrap opaque return 1");
     hash.update(&owner.0.to_le_bytes());
     hash.update(&(slot as u64).to_le_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&hash.finish().0[..16]);
-    let key = ItemKey(u128::from_le_bytes(bytes));
+    let key = item_key_from_content_id(hash.finish());
     let args = identity_args(scope, tys, alloc)?;
     let opaque = tys.intern(PNode::Opaque(key, args))?;
     scope.return_bounds.push((key, AVec::new_in(alloc)));
@@ -925,8 +898,7 @@ fn push_bound<'n>(
     if args.len != arity {
         return Err(Refused::Form { what: "wrong number of trait alias arguments", range });
     }
-    let mut actual = AVec::new_in(alloc);
-    actual.extend_from_slice(tys.view().list(args)?);
+    let actual = AVec::from_slice_in(tys.view().list(args)?, alloc);
     for &clause in clauses {
         let ty = |tys: &mut PortableTys<'_>, t: PTy| match src {
             Some(src) => tys.copy_from(src, t, Some(&actual)),
@@ -986,8 +958,7 @@ fn declaring_trait<'n>(
     if depth >= 128 {
         return Err(Refused::Form { what: "recursive supertrait projection", range });
     }
-    let mut actual = AVec::new_in(alloc);
-    actual.extend_from_slice(tys.view().list(args)?);
+    let actual = AVec::from_slice_in(tys.view().list(args)?, alloc);
     let mut candidate = None;
     for parent in supers {
         let mut applied = AVec::new_in(alloc);
@@ -1586,17 +1557,8 @@ pub fn lower_type_ref<'n>(
             };
             list.push(ret_ty);
             let interned = tys.intern_list(&list)?;
-            let parsed_abi = if !extern_ {
-                Abi::Rust
-            } else {
-                parse_abi_str(
-                    abi.and_then(|r| view.text_at(r).ok())
-                        .and_then(strip_plain_string_quotes)
-                        .unwrap_or("C"),
-                )
-            };
             let header = FnPtrHeader {
-                abi: parsed_abi,
+                abi: signature_abi(view, extern_, abi, alloc)?,
                 safety: if unsafety { Safety::Unsafe } else { Safety::Safe },
                 c_variadic: variadic,
             };
@@ -1610,7 +1572,7 @@ pub fn lower_type_ref<'n>(
         }
         TypeRef::Impl(bounds) => {
             if let Some(clauses) = impl_trait_clauses {
-                let idx = scope.push_anon_type_param();
+                let idx = scope.reserve_param();
                 let param_ty = tys.intern(PNode::Param(idx))?;
                 let sizing = written_size(view, bounds, module, ctx, alloc);
                 if let Some(sized) = sizing.implied(ctx, ctx.lang_item(LangItem::Sized)) {
@@ -1978,9 +1940,7 @@ fn lower_path_type<'n>(
             } else {
                 let trait_params = if scope.parent_count == 0 { scope.total_count() } else { scope.parent_count };
                 for i in 0..trait_params {
-                    let is_const = scope.entries.iter().any(|e| e.index == i && e.is_const);
-                    let n = if is_const { PNode::ConstParam(i) } else { PNode::Param(i) };
-                    all_args.push(tys.intern(n)?);
+                    all_args.push(tys.intern(scope.identity_param(i))?);
                 }
             }
             let args = tys.intern_list(&all_args)?;
@@ -2442,38 +2402,39 @@ pub fn parse_trait_flags(view: &ZirBodyView<'_>, flags: u32) -> TraitFlags {
     TraitFlags(bits)
 }
 
-/// Parses an `extern "<abi>"` ABI string into `blaze_typeck::Abi`.
-pub fn parse_abi_str(abi: &str) -> Abi {
-    match abi {
-        "llvm-intrinsic" => Abi::LlvmIntrinsic,
-        "Rust" => Abi::Rust,
-        "rust-call" => Abi::RustCall,
-        "rust-cold" => Abi::RustCold,
-        "C-unwind" => Abi::CUnwind,
-        "system" => Abi::System,
-        "system-unwind" => Abi::SystemUnwind,
-        "sysv64" => Abi::SysV64,
-        "sysv64-unwind" => Abi::SysV64Unwind,
-        "win64" => Abi::Win64,
-        "win64-unwind" => Abi::Win64Unwind,
-        "aapcs" => Abi::Aapcs,
-        "aapcs-unwind" => Abi::AapcsUnwind,
-        _ => Abi::C,
+/// Keep the full checker ABI identity even when the backend cannot emit it.
+pub(crate) fn abi_literal(token: &str, alloc: Alloc<'_>) -> Option<Abi> {
+    if let Some(name) = strip_plain_string_quotes(token)
+        && !name.contains('\\')
+    {
+        return Abi::of_name(name);
     }
+    let mut name = AString::new_in(alloc);
+    if !blaze_expand::decode_str_literal(token, |ch| name.push(ch)) {
+        return None;
+    }
+    Abi::of_name(name.as_str())
 }
 
 /// Parses function ABI from ZIR signature flags and ABI string.
-pub fn parse_fn_abi(view: &ZirBodyView<'_>, flags: u32) -> Abi {
-    if (flags & sig::EXTERN) == 0 {
-        return Abi::Rust;
+pub(crate) fn parse_fn_abi(view: &ZirBodyView<'_>, flags: u32, alloc: Alloc<'_>) -> Result<Abi, Refused> {
+    signature_abi(view, (flags & sig::EXTERN) != 0, view.abi(), alloc)
+}
+
+fn signature_abi(
+    view: &ZirBodyView<'_>,
+    extern_: bool,
+    abi: Option<BodyRange>,
+    alloc: Alloc<'_>,
+) -> Result<Abi, Refused> {
+    let Some(range) = abi else {
+        return Ok(if extern_ { Abi::C } else { Abi::Rust });
+    };
+    let token = view.text_at(range)?;
+    match abi_literal(token, alloc) {
+        Some(abi) => Ok(abi),
+        None => Err(Refused::Form { what: "invalid explicit ABI (E0703)", range: view.site(range)? }),
     }
-    let Some(range) = view.abi() else {
-        return Abi::C;
-    };
-    let Ok(raw) = view.text_at(range) else {
-        return Abi::C;
-    };
-    parse_abi_str(strip_plain_string_quotes(raw).unwrap_or("C"))
 }
 
 /// Parsed function-level attributes (export/linkage/intrinsic/inline/effects/purity).
@@ -2788,43 +2749,187 @@ fn integer_literal(raw: &str) -> Option<(u128, Option<Prim>)> {
     saw_digit.then_some((acc, suffix))
 }
 
-/// Parses a floating-point literal into IEEE-754 bits (f32 in low 32 bits, f64 in low 64 bits).
-pub fn parse_float_bits(raw: &str) -> Option<u128> {
+/// Parse at the checked width, including unsuffixed literals inferred as f32.
+pub(crate) fn parse_float_bits(raw: &str, ty: PNode, scratch: Alloc<'_>) -> Option<u128> {
     let trimmed = raw.trim();
-    if let Some(num) = trimmed.strip_suffix("f32") {
-        let cleaned = strip_underscores_f32(num)?;
-        return Some(u128::from(cleaned.to_bits()));
+    let (num, single) = match ty {
+        PNode::Float(FloatTy::F32) => (trimmed.strip_suffix("f32").unwrap_or(trimmed), true),
+        PNode::Float(FloatTy::F64) => (trimmed.strip_suffix("f64").unwrap_or(trimmed), false),
+        _ => return None,
+    };
+    let mut digits = AString::new_in(scratch);
+    let cleaned = if num.contains('_') {
+        for ch in num.chars() {
+            if ch != '_' {
+                digits.push(ch);
+            }
+        }
+        digits.as_str()
+    } else {
+        num
+    };
+    // mblaze parses through a 128-byte strtod buffer, even for f32. Narrowing
+    // that result can round twice when the first rounding lands on a midpoint.
+    if !single && cleaned.len() < 128 {
+        return Some(u128::from(cleaned.parse::<f64>().ok()?.to_bits()));
     }
-    let num = trimmed.strip_suffix("f64").unwrap_or(trimmed);
-    let cleaned = strip_underscores_f64(num)?;
-    Some(u128::from(cleaned.to_bits()))
+    Some(u128::from(decimal_bits(cleaned.as_bytes(), single, scratch)?))
 }
 
-fn strip_underscores_f32(s: &str) -> Option<f32> {
-    let mut buf = [0u8; 64];
-    let len = copy_without_underscores(s, &mut buf)?;
-    core::str::from_utf8(&buf[..len]).ok()?.parse::<f32>().ok()
+/// Digits are least significant first. The value is the integer they spell
+/// times 10^(point - len). Halving is multiplication by five and a point shift.
+fn scale_decimal(digits: &mut AVec<'_, u8>, point: &mut i64, halve: bool) {
+    let factor = if halve { 5u8 } else { 2u8 };
+    if halve {
+        *point -= 1;
+    }
+    let mut carry = 0u8;
+    for d in digits.iter_mut() {
+        let n = *d * factor + carry;
+        *d = n % 10;
+        carry = n / 10;
+    }
+    if carry != 0 {
+        digits.push(carry);
+        *point += 1;
+    }
 }
 
-fn strip_underscores_f64(s: &str) -> Option<f64> {
-    let mut buf = [0u8; 64];
-    let len = copy_without_underscores(s, &mut buf)?;
-    core::str::from_utf8(&buf[..len]).ok()?.parse::<f64>().ok()
-}
+fn decimal_bits(text: &[u8], single: bool, scratch: Alloc<'_>) -> Option<u64> {
+    let (fraction, max_exp) = if single { (23u32, 127i32) } else { (52u32, 1023i32) };
+    let min_exp = 1 - max_exp;
+    let infinity = ((max_exp * 2 + 1) as u64) << fraction;
+    let mut digits: AVec<'_, u8> = AVec::new_in(scratch);
+    let mut point = 0i64;
+    let mut dot = false;
+    let mut saw_digit = false;
+    let mut sticky = false;
+    let mut i = 0usize;
+    while i < text.len() {
+        let b = text[i];
+        i += 1;
+        match b {
+            b'.' if !dot => dot = true,
+            b'0'..=b'9' => {
+                saw_digit = true;
+                if !dot {
+                    point += 1;
+                }
+                if digits.is_empty() && b == b'0' {
+                    point -= 1;
+                } else if digits.len() < 800 {
+                    // Even a fractional f64 midpoint needs at most 768 digits:
+                    // removing its denominator gives at most (2^54 - 1) * 5^1075.
+                    digits.push(b - b'0');
+                } else if b != b'0' {
+                    sticky = true;
+                }
+            }
+            b'e' | b'E' => {
+                if i == text.len() {
+                    return None;
+                }
+                let negative = text[i] == b'-';
+                if negative || text[i] == b'+' {
+                    i += 1;
+                }
+                if i == text.len() {
+                    return None;
+                }
+                let mut exponent = 0i64;
+                while i < text.len() {
+                    let b = text[i];
+                    if !b.is_ascii_digit() {
+                        return None;
+                    }
+                    // Body text offsets are u32. No larger exponent can cancel.
+                    if exponent < (1i64 << 33) {
+                        exponent = exponent * 10 + i64::from(b - b'0');
+                    }
+                    i += 1;
+                }
+                point += if negative { -exponent } else { exponent };
+            }
+            _ => return None,
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    if digits.is_empty() || point < -323 {
+        return Some(0);
+    }
+    if point > 309 {
+        return Some(infinity);
+    }
+    digits.reverse();
+    let mut exp = 0i32;
+    while point > 1 || (point == 1 && digits[digits.len() - 1] >= 2) {
+        if exp == max_exp {
+            return Some(infinity);
+        }
+        scale_decimal(&mut digits, &mut point, true);
+        exp += 1;
+    }
+    while point < 1 && exp > min_exp {
+        scale_decimal(&mut digits, &mut point, false);
+        exp -= 1;
+    }
 
-fn copy_without_underscores(s: &str, buf: &mut [u8]) -> Option<usize> {
-    let mut len = 0usize;
-    for b in s.bytes() {
-        if b == b'_' {
+    // Extract the implicit bit, fraction and one guard bit. At min_exp
+    // the implicit bit can be zero, giving a subnormal without a second round.
+    let mut bits = 0u64;
+    for _ in 0..(fraction + 2) {
+        bits <<= 1;
+        if digits.is_empty() {
             continue;
         }
-        if len >= buf.len() {
-            return None;
+        if point == 1 {
+            bits |= 1;
+            let _ = digits.pop();
+            point -= 1;
+            while !digits.is_empty() && digits[digits.len() - 1] == 0 {
+                let _ = digits.pop();
+                point -= 1;
+            }
         }
-        buf[len] = b;
-        len += 1;
+        scale_decimal(&mut digits, &mut point, false);
     }
-    (len > 0).then_some(len)
+    let mut significand = bits >> 1;
+    if bits & 1 != 0 && (sticky || !digits.is_empty() || significand & 1 != 0) {
+        significand += 1;
+    }
+    // Add the implicit bit into the exponent, including any rounding carry.
+    Some((((exp - min_exp) as u64) << fraction) + significand)
+}
+
+#[cfg(test)]
+#[test]
+fn checked_float_width_rounds_once() {
+    let arena = blaze_own::HeapArena::new();
+    let a = arena.alloc();
+    let narrow = PNode::Float(FloatTy::F32);
+    let wide = PNode::Float(FloatTy::F64);
+    assert_eq!(parse_float_bits("1.5", narrow, a), Some(0x3fc00000));
+    assert_eq!(parse_float_bits("1.5_f64", wide, a), Some(0x3ff8000000000000));
+    assert_eq!(parse_float_bits("1.000000059604644775390625", narrow, a), Some(0x3f800000));
+    assert_eq!(parse_float_bits("1.000000059604644775390626", narrow, a), Some(0x3f800001));
+    assert_eq!(parse_float_bits("16777219.0", narrow, a), Some(0x4b800002));
+    let mut above = AString::from_str_in("1.000000059604644775390625", a);
+    for _ in 0..800 {
+        above.push('0');
+    }
+    above.push('1');
+    assert_eq!(parse_float_bits(above.as_str(), narrow, a), Some(0x3f800001));
+    assert_eq!(parse_float_bits("1e-45_f32", narrow, a), Some(1));
+    assert_eq!(parse_float_bits("1e-46", narrow, a), Some(0));
+    assert_eq!(parse_float_bits("3.5e38", narrow, a), Some(0x7f800000));
+    let mut long = AString::from_str_in("5", a);
+    for _ in 0..130 {
+        long.push('0');
+    }
+    long.push_str("e-454");
+    assert_eq!(parse_float_bits(long.as_str(), wide, a), Some(1));
 }
 
 /// Strips outer double quotes from a plain string literal.
