@@ -478,7 +478,7 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
     if let Some(error) = cx.failure {
         return Err(error);
     }
-    let lir = result.map_err(BuildError::AirStageB)?;
+    let lir = result.map_err(|error| cx.stage_error(error))?;
     finish_stage_b(cx, lir)
 }
 

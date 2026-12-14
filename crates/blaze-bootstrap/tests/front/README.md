@@ -1,8 +1,8 @@
 # Stage 1 front-end smoke
 
-The standalone fixtures use `program.rs` so the parent package does not
-discover `tests/<fixture>/main.rs` as an integration test without the
-fixture's own dependencies and target settings.
+The standalone fixtures declare their binary paths explicitly. A file named
+`tests/<fixture>/main.rs` would also run as an integration test of the parent
+package without the fixture's dependencies and target settings.
 
 From the repository root on a supported Unix host with a freshly linked Stage 1 on PATH and the pinned
 toolchain shelf installed, run
