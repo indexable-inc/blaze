@@ -145,10 +145,8 @@ esac
 
 if command -v curl >/dev/null 2>&1; then
     fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"; }
-    stream_url() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$1"; }
 elif command -v wget >/dev/null 2>&1; then
     fetch() { wget -q -O "$2" "$1"; }
-    stream_url() { wget -q -O - "$1"; }
 else
     fail "downloading blaze needs curl or wget, and neither is installed."
 fi
@@ -185,6 +183,12 @@ is_sha256_hex() {
     [ "${#1}" -eq 64 ]
 }
 
+verify_sha256() {
+    _got_sha=$(sha256 "$1")
+    [ "$_got_sha" = "$3" ] || fail "$4, so it was not installed. Running this again downloads it again." \
+        "$2: sha256 $_got_sha, the release's SHA256SUMS says $3"
+}
+
 stream_gz_binary() {
     _url="$1"
     _label="$2"
@@ -193,15 +197,12 @@ stream_gz_binary() {
     is_sha256_hex "$_want_sha" ||
         fail "invalid SHA-256 entry in SHA256SUMS for $_label." "$_want_sha"
     step "streaming $_label"
-    if ! stream_url "$_url" 2>"$tmp/error" | gzip -dc > "$_dst" 2>>"$tmp/error" || [ ! -s "$_dst" ]; then
+    if ! fetch "$_url" - 2>"$tmp/error" | gzip -dc > "$_dst" 2>>"$tmp/error" || [ ! -s "$_dst" ]; then
         fail "streaming $_label stopped before it finished; running this again retries it." \
             "$(cat "$tmp/error")
 $_url"
     fi
-    _got_sha=$(sha256 "$_dst")
-    [ "$_got_sha" = "$_want_sha" ] ||
-        fail "the streamed binary did not match the release checksum, so it was not installed. Running this again downloads it again." \
-            "$_label: sha256 $_got_sha, the release's SHA256SUMS says $_want_sha"
+    verify_sha256 "$_dst" "$_label" "$_want_sha" "the streamed binary did not match the release checksum"
     chmod 755 "$_dst"
 }
 
@@ -341,10 +342,7 @@ $releases/$tag/SHA256SUMS"
             fail "the download of blaze stopped before it finished; running this again retries it." \
                 "$(cat "$tmp/error")
 $releases/$tag/$asset"
-        got_arc_sha=$(sha256 "$tmp/$asset")
-        [ "$got_arc_sha" = "$want_arc_sha" ] ||
-            fail "the download is not the file the release published, so it was not installed. Running this again downloads it again." \
-                "$asset: sha256 $got_arc_sha, the release's SHA256SUMS says $want_arc_sha"
+        verify_sha256 "$tmp/$asset" "$asset" "$want_arc_sha" "the download is not the file the release published"
         unpack_archive "$tmp/$asset" "$asset"
     fi
 fi

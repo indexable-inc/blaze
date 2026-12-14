@@ -151,6 +151,8 @@ fn make_dir_cand(
 
 #[test]
 fn tokenizer_splits_identifiers_and_classifies_boundaries() {
+    let folded = crate::tokenize::to_ascii_lowercase_in("CAFÉ東京", test_alloc());
+    assert_eq!(folded.as_str(), "cafÉ東京");
     let toks: std::vec::Vec<&str> = TokenIter::new(b"instaStory_HTTPServer/install.sh")
         .map(|sp| core::str::from_utf8(sp.slice(b"instaStory_HTTPServer/install.sh")).unwrap())
         .collect();

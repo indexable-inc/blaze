@@ -3,6 +3,9 @@
 //! workspaces: enabling a feature removes nothing, and the order the work is taken in changes
 //! nothing.
 
+mod order;
+mod source;
+
 use core::fmt;
 
 use blaze_manifest::layout::{DepKind, ExtraKind};
@@ -1354,7 +1357,7 @@ fn graph_record(files: &[(Txt, Txt)]) -> (Vs<u8>, [u8; 32]) {
     }
     let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false };
     let target = mac();
-    source.platform("target", &target).platform("host", &target).ask(&ask);
+    source.resolution(Resolver::V2, &members, &[], &[]).platform("target", &target).platform("host", &target).ask(&ask);
     let mut res = Resolution::new(lock, &target, &target, &ask, Resolver::V2, a());
     for (id, p) in members {
         res.member(id, p).expect("member");

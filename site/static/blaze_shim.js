@@ -3,10 +3,13 @@ const scriptEl = document.currentScript || document.querySelector('script[data-w
 const wasmUrl = scriptEl?.dataset?.wasm || './blaze_site.wasm';
 const enc = new TextEncoder();
 const dec = new TextDecoder('utf-8');
+const scores = ['cargo', 'blaze'].map(name => ({
+  bar: `[data-bar="${name}"]`, value: `[data-v="${name}"]`, pct: name + 'Pct', text: name + 'Text',
+}));
 
 let wasm = null;
 let handle = 0;
-let rafId = 0;
+let rafId = null;
 
 function readOut() {
   const ptr = wasm.site_wasm_out_ptr(handle);
@@ -24,10 +27,11 @@ function callStr(fn, arg, ...prefix) {
 }
 
 function dispatch(code, arg = '') {
-  if (!wasm) return;
-  const raw = callStr(wasm.site_wasm_dispatch, arg, code);
-  if (!raw) return;
-  for (const p of JSON.parse(raw)) applyPatch(p);
+  if (wasm) applyPatches(callStr(wasm.site_wasm_dispatch, arg, code));
+}
+
+function applyPatches(raw) {
+  if (raw) JSON.parse(raw).forEach(applyPatch);
 }
 
 function applyPatch(p) {
@@ -54,21 +58,16 @@ function applyPatch(p) {
       btn.setAttribute('aria-pressed', String(on));
       btn.toggleAttribute('data-running', on && p.b === 'running');
     }
-    if (p.b === 'running') {
-      startTickLoop();
-    } else if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
+    if (rafId !== null) cancelAnimationFrame(rafId);
+    rafId = p.b === 'running' ? requestAnimationFrame(tick) : null;
   } else if (p.op === 'bars') {
     const row = document.querySelector(`button.pick[data-pick="${CSS.escape(p.target)}"]`);
     if (!row) return;
-    for (const el of row.querySelectorAll('[data-bar="cargo"]')) el.setAttribute('width', p.cargoPct);
-    for (const el of row.querySelectorAll('[data-bar="blaze"]')) el.setAttribute('width', p.blazePct);
-    const cv = row.querySelector('[data-v="cargo"]');
-    const bv = row.querySelector('[data-v="blaze"]');
-    if (cv) cv.textContent = p.cargoText;
-    if (bv) bv.textContent = p.blazeText;
+    for (const {bar, value, pct, text} of scores) {
+      for (const el of row.querySelectorAll(bar)) el.setAttribute('width', p[pct]);
+      const label = row.querySelector(value);
+      if (label) label.textContent = p[text];
+    }
     if (p.done) row.removeAttribute('data-running');
   } else if (p.op === 'sidebar') {
     document.documentElement.classList.toggle('side-shut', p.a === 'shut');
@@ -83,15 +82,10 @@ function applyPatch(p) {
   }
 }
 
-function startTickLoop() {
-  if (rafId) cancelAnimationFrame(rafId);
-  const step = (now) => {
-    const more = wasm.site_wasm_tick(handle, Math.round(now) >>> 0);
-    const raw = readOut();
-    if (raw) for (const p of JSON.parse(raw)) applyPatch(p);
-    rafId = more > 0 ? requestAnimationFrame(step) : 0;
-  };
-  rafId = requestAnimationFrame(step);
+function tick(now) {
+  const more = wasm.site_wasm_tick(handle, Math.round(now) >>> 0);
+  applyPatches(readOut());
+  rafId = more > 0 ? requestAnimationFrame(tick) : null;
 }
 
 async function boot() {

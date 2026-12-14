@@ -219,14 +219,7 @@ pub fn parse_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutcom
         }
 
         // Split `--opt=val` cleanly if present.
-        let (flag, inline_val) = if arg.starts_with("--") {
-            match arg.find('=') {
-                Some(eq) => (&arg[..eq], Some(&arg[eq + 1..])),
-                None => (arg, None),
-            }
-        } else {
-            (arg, None)
-        };
+        let (flag, inline_val) = split_flag(arg);
 
         match flag {
             "-n" | "--limit" => {
@@ -539,14 +532,7 @@ fn parse_vote_args<'a>(args: &[&str], alloc: SharedAlloc<'a>) -> Result<CliOutco
             i += 1;
             continue;
         }
-        let (flag, inline_val) = if arg.starts_with("--") {
-            match arg.find('=') {
-                Some(eq) => (&arg[..eq], Some(&arg[eq + 1..])),
-                None => (arg, None),
-            }
-        } else {
-            (arg, None)
-        };
+        let (flag, inline_val) = split_flag(arg);
         match flag {
             "--actor" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -628,14 +614,7 @@ fn parse_signal_common<'a>(
             let _ = h.try_push_str(HELP_TEXT);
             return Ok(CliOutcome::Help(h));
         }
-        let (flag, inline_val) = if arg.starts_with("--") {
-            match arg.find('=') {
-                Some(eq) => (&arg[..eq], Some(&arg[eq + 1..])),
-                None => (arg, None),
-            }
-        } else {
-            (arg, None)
-        };
+        let (flag, inline_val) = split_flag(arg);
         match flag {
             "--actor" => {
                 let v = next_val(args, &mut i, inline_val, flag, alloc)?;
@@ -711,6 +690,13 @@ fn parse_signal_common<'a>(
         format,
         signals_path,
     }))
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--") && let Some((flag, value)) = arg.split_once('=') {
+        return (flag, Some(value));
+    }
+    (arg, None)
 }
 
 fn next_val<'s, 'a>(

@@ -108,12 +108,10 @@ impl<'a> CompiledQuery<'a> {
             QueryCompileError { message }
         })?;
         let hints = QueryHints { case_sensitive, ..QueryHints::DEFAULT };
-        let strict_from_syntax = raw_uses_strict_boolean_syntax(input);
         Ok(Self::from_parsed(
-            input,
+            Some(input),
             ParsedQuery::single(expr, hints, alloc),
             case_sensitive,
-            strict_from_syntax,
             extra_exts,
             alloc,
         ))
@@ -131,16 +129,7 @@ impl<'a> CompiledQuery<'a> {
             let _ = write!(message, "--query-tab error: {err}");
             QueryCompileError { message }
         })?;
-        let display = format_parsed_display(&parsed, alloc);
-        let force_strict = parsed.branches.is_empty();
-        Ok(Self::from_parsed(
-            display.as_str(),
-            parsed,
-            case_sensitive,
-            force_strict,
-            extra_exts,
-            alloc,
-        ))
+        Ok(Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc))
     }
 
     /// Compiles an LLM-first `--query-json` structured query via `bfind_expr::parse_query_json`.
@@ -155,23 +144,13 @@ impl<'a> CompiledQuery<'a> {
             let _ = write!(message, "--query-json error: {err}");
             QueryCompileError { message }
         })?;
-        let display = format_parsed_display(&parsed, alloc);
-        let force_strict = parsed.branches.is_empty();
-        Ok(Self::from_parsed(
-            display.as_str(),
-            parsed,
-            case_sensitive,
-            force_strict,
-            extra_exts,
-            alloc,
-        ))
+        Ok(Self::from_parsed(None, parsed, case_sensitive, extra_exts, alloc))
     }
 
     fn from_parsed(
-        display_str: &str,
+        raw_input: Option<&str>,
         parsed: ParsedQuery<'a>,
         cli_case_sensitive: bool,
-        force_strict: bool,
         extra_exts: &[OwnString<SharedAlloc<'a>>],
         alloc: SharedAlloc<'a>,
     ) -> Self {
@@ -184,9 +163,15 @@ impl<'a> CompiledQuery<'a> {
         };
         let positive = extract_positive_terms(&parsed.expr, alloc);
 
-        let mut display_query = OwnString::new_in(alloc);
-        let _ = display_query.try_push_str(display_str);
-
+        let (display_query, force_strict) = match raw_input {
+            Some(input) => {
+                let mut display = OwnString::new_in(alloc);
+                let _ = display.try_push_str(input);
+                (display, raw_uses_strict_boolean_syntax(input))
+            }
+            None => (format_parsed_display(&parsed, alloc), parsed.branches.is_empty()),
+        };
+        let display_str = raw_input.unwrap_or(display_query.as_str());
         let mut acc = BridgeAcc::new(display_str, case_sensitive, hints, alloc);
         for ext in extra_exts {
             let mut s = OwnString::new_in(alloc);
@@ -199,7 +184,6 @@ impl<'a> CompiledQuery<'a> {
         // Compile each weighted RRF branch cleanly, inheriting top-level extension & path filters.
         let mut compiled_branches = OwnVec::new_in(alloc);
         for QueryBranch { terms, expr, lang, weight } in parsed.branches.into_iter() {
-            let branch_strict = raw_uses_strict_boolean_syntax(terms.as_str());
             let mut branch_exts = OwnVec::new_in(alloc);
             for ext in acc.ext_filters.iter() {
                 let mut copy = OwnString::new_in(alloc);
@@ -207,10 +191,9 @@ impl<'a> CompiledQuery<'a> {
                 let _ = branch_exts.try_push(copy);
             }
             let mut b_compiled = Self::from_parsed(
-                terms.as_str(),
+                Some(terms.as_str()),
                 ParsedQuery::single(expr, hints, alloc),
                 case_sensitive,
-                branch_strict,
                 branch_exts.as_slice(),
                 alloc,
             );

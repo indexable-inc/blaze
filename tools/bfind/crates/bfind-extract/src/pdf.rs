@@ -838,74 +838,23 @@ fn parse_pdf_number_int(tok: &[u8]) -> Option<i64> {
 }
 
 fn decode_pdf_bytes_into(raw: &[u8], out: &mut OwnString<SharedAlloc<'_>>, max_bytes: usize) {
-    // Handle UTF-16BE BOM (`FE FF`).
-    if let Some(utf16_bytes) = raw.strip_prefix(&[0xFE, 0xFF]) {
-        decode_utf16be_into(utf16_bytes, out, max_bytes);
-        return;
-    }
-    // Fast path: already valid UTF-8.
-    if let Ok(s) = core::str::from_utf8(raw) {
-        for ch in s.chars() {
-            if !push_clean_char(ch, out, max_bytes) {
-                break;
-            }
-        }
-        return;
-    }
-    // Otherwise interpret bytes as Latin-1 / PDFDocEncoding code points.
-    for &b in raw {
-        let ch = char::from(b);
-        if !push_clean_char(ch, out, max_bytes) {
-            break;
-        }
+    if let Some(bytes) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        push_clean_chars(crate::utf16be(bytes), out, max_bytes);
+    } else if let Ok(s) = core::str::from_utf8(raw) {
+        push_clean_chars(s.chars(), out, max_bytes);
+    } else {
+        // Interpret bytes as Latin-1 / PDFDocEncoding code points.
+        push_clean_chars(raw.iter().copied().map(char::from), out, max_bytes);
     }
 }
 
-fn decode_utf16be_into(bytes: &[u8], out: &mut OwnString<SharedAlloc<'_>>, max_bytes: usize) {
-    let mut chunks = bytes.chunks_exact(2);
-    while let Some(pair) = chunks.next() {
-        let Some(&[hi, lo]) = pair.first_chunk::<2>() else {
-            break;
-        };
-        let unit = u16::from_be_bytes([hi, lo]);
-        let ch = if (0xD800..=0xDBFF).contains(&unit) {
-            // High surrogate: try pairing with low surrogate.
-            if let Some(next_pair) = chunks.next()
-                && let Some(&[lo_hi, lo_lo]) = next_pair.first_chunk::<2>()
-            {
-                let low = u16::from_be_bytes([lo_hi, lo_lo]);
-                if (0xDC00..=0xDFFF).contains(&low) {
-                    let cp = 0x1_0000
-                        + (((unit - 0xD800).widen_to::<u32>()) << 10)
-                        + (low - 0xDC00).widen_to::<u32>();
-                    char::from_u32(cp).unwrap_or('\u{FFFD}')
-                } else {
-                    '\u{FFFD}'
-                }
-            } else {
-                '\u{FFFD}'
-            }
-        } else {
-            char::from_u32(unit.widen_to::<u32>()).unwrap_or('\u{FFFD}')
-        };
-        if !push_clean_char(ch, out, max_bytes) {
-            break;
-        }
-    }
-}
-
-fn push_clean_char(ch: char, out: &mut OwnString<SharedAlloc<'_>>, max_bytes: usize) -> bool {
-    let normalized = match ch {
-        '\0' => return true,
+fn push_clean_chars(chars: impl Iterator<Item = char>, out: &mut OwnString<SharedAlloc<'_>>, max_bytes: usize) {
+    let cleaned = chars.map(|ch| match ch {
         '\r' => '\n',
-        c if c.is_control() && c != '\n' && c != '\t' => ' ',
+        c if c.is_control() && c != '\n' && c != '\t' && c != '\0' => ' ',
         c => c,
-    };
-    let needed = normalized.len_utf8();
-    if out.len().saturating_add(needed) > max_bytes {
-        return false;
-    }
-    out.try_push(normalized).is_ok()
+    });
+    crate::append_bounded(cleaned, out, max_bytes);
 }
 
 fn append_separator(out: &mut OwnString<SharedAlloc<'_>>, sep: char, max_bytes: usize) {

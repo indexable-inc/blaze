@@ -1511,37 +1511,5 @@ fn append_utf16be_bounded(
     max_bytes: usize,
 ) {
     let trimmed = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
-    let mut chunks = trimmed.chunks_exact(2);
-    while let Some(pair) = chunks.next() {
-        let Some(&[hi, lo]) = pair.first_chunk::<2>() else {
-            break;
-        };
-        let unit = u16::from_be_bytes([hi, lo]);
-        if unit == 0 {
-            continue;
-        }
-        let ch = if (0xD800..=0xDBFF).contains(&unit) {
-            if let Some(next_pair) = chunks.next()
-                && let Some(&[lhi, llo]) = next_pair.first_chunk::<2>()
-            {
-                let low = u16::from_be_bytes([lhi, llo]);
-                if (0xDC00..=0xDFFF).contains(&low) {
-                    let cp = 0x1_0000
-                        + (((unit - 0xD800).widen_to::<u32>()) << 10)
-                        + (low - 0xDC00).widen_to::<u32>();
-                    char::from_u32(cp).unwrap_or('\u{FFFD}')
-                } else {
-                    '\u{FFFD}'
-                }
-            } else {
-                '\u{FFFD}'
-            }
-        } else {
-            char::from_u32(unit.widen_to::<u32>()).unwrap_or('\u{FFFD}')
-        };
-        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
-            break;
-        }
-        let _ = out.try_push(ch);
-    }
+    crate::append_bounded(crate::utf16be(trimmed), out, max_bytes);
 }

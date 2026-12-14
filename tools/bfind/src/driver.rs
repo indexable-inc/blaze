@@ -187,6 +187,12 @@ struct WorkerScratch {
     extractor: TrigramExtractor,
 }
 
+struct DirMarkers {
+    has_project_marker: bool,
+    has_gitignore: bool,
+    has_dot_ignore: bool,
+}
+
 impl WorkerScratch {
     fn new() -> Self {
         Self {
@@ -198,6 +204,46 @@ impl WorkerScratch {
             child_batch: Vec::with_capacity(32),
             extractor: TrigramExtractor::new(),
         }
+    }
+
+    fn read_entries(&mut self, dir_fd: Fd, no_ignore: bool) -> Option<DirMarkers> {
+        self.name_pool.clear();
+        self.entries.clear();
+        let mut has_project_marker = false;
+        let mut has_gitignore = false;
+        let mut has_dot_ignore = false;
+
+        let list_ok = list_dir_entries(dir_fd, &mut self.bulk_buf, |ent| {
+            if ent.name == "." || ent.name == ".." {
+                return;
+            }
+            if is_project_marker(ent.name) {
+                has_project_marker = true;
+            }
+            if !no_ignore {
+                if ent.name == ".gitignore" && ent.is_file {
+                    has_gitignore = true;
+                } else if ent.name == ".ignore" && ent.is_file {
+                    has_dot_ignore = true;
+                }
+            }
+            let Ok(name_len) = u16::try_from(ent.name.len()) else {
+                return;
+            };
+            let Ok(name_start) = u32::try_from(self.name_pool.len()) else {
+                return;
+            };
+            self.name_pool.extend_from_slice(ent.name.as_bytes());
+            self.entries.push(EntryMeta {
+                name_start,
+                name_len,
+                is_dir: ent.is_dir,
+                is_file: ent.is_file,
+                size: ent.size,
+                mtime_secs: ent.mtime_secs,
+            });
+        });
+        list_ok.then_some(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore })
     }
 }
 
@@ -372,27 +418,10 @@ pub fn populate_winner_snippets(
     let mut read_buf = vec![0u8; INITIAL_READ_BUF];
     let mut pbuf = [0u8; 4096];
 
-    // 1. Populate all displayed `top_results` that matched content (always <= ~20 files!).
-    for hit in outcome.top_results.as_mut_slice().iter_mut() {
-        if hit.kind != EntryKind::File || !hit.tags.matched_content || !hit.snippets.is_empty() {
-            continue;
-        }
-        if let Some(snips) = read_and_extract_snippets(
-            root_fd,
-            hit.rel_path.as_str(),
-            hit.file_size,
-            max_file_size,
-            query,
-            &mut read_buf,
-            &mut pbuf,
-            alloc,
-        ) {
-            hit.snippets = snips;
-        }
-    }
-
-    // 2. Also populate top `max_spill_snippets` entries of `all_ranked` for rich spill output.
-    for hit in outcome.all_ranked.as_mut_slice().iter_mut().take(max_spill_snippets) {
+    // Displayed hits always get snippets. Only the spill output has a separate cap.
+    let displayed = outcome.top_results.as_mut_slice().iter_mut();
+    let spill = outcome.all_ranked.as_mut_slice().iter_mut().take(max_spill_snippets);
+    for hit in displayed.chain(spill) {
         if hit.kind != EntryKind::File || !hit.tags.matched_content || !hit.snippets.is_empty() {
             continue;
         }
@@ -413,7 +442,6 @@ pub fn populate_winner_snippets(
     let _ = close(root_owned);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_and_extract_snippets(
     root_fd: Fd,
     rel_path: &str,
@@ -479,50 +507,14 @@ fn process_directory(
 
     local_stats.total_dirs_scanned += 1;
 
-    // Decode all entries into reusable per-worker `name_pool` + `entries` (ZERO per-entry heap allocs!).
-    scratch.name_pool.clear();
-    scratch.entries.clear();
-    let mut has_project_marker = false;
-    let mut has_gitignore = false;
-    let mut has_dot_ignore = false;
-
-    let list_ok = list_dir_entries(dir_fd, &mut scratch.bulk_buf, |ent| {
-        if ent.name == "." || ent.name == ".." {
-            return;
-        }
-        if is_project_marker(ent.name) {
-            has_project_marker = true;
-        }
-        if !shared.cfg.no_ignore {
-            if ent.name == ".gitignore" && ent.is_file {
-                has_gitignore = true;
-            } else if ent.name == ".ignore" && ent.is_file {
-                has_dot_ignore = true;
-            }
-        }
-        let Ok(name_len) = u16::try_from(ent.name.len()) else {
-            return;
-        };
-        let Ok(name_start) = u32::try_from(scratch.name_pool.len()) else {
-            return;
-        };
-        scratch.name_pool.extend_from_slice(ent.name.as_bytes());
-        scratch.entries.push(EntryMeta {
-            name_start,
-            name_len,
-            is_dir: ent.is_dir,
-            is_file: ent.is_file,
-            size: ent.size,
-            mtime_secs: ent.mtime_secs,
-        });
-    });
-
-    if !list_ok {
+    let Some(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore }) =
+        scratch.read_entries(dir_fd, shared.cfg.no_ignore)
+    else {
         if let Some(fd) = owned_dir_fd {
             let _ = close(fd);
         }
         return;
-    }
+    };
 
     let current_project_bucket: &str = if has_project_marker && !task.rel_path.is_empty() {
         &task.rel_path
@@ -1672,49 +1664,14 @@ fn process_directory_for_build(
 
     batch.stats.total_dirs_scanned += 1;
 
-    scratch.name_pool.clear();
-    scratch.entries.clear();
-    let mut has_project_marker = false;
-    let mut has_gitignore = false;
-    let mut has_dot_ignore = false;
-
-    let list_ok = list_dir_entries(dir_fd, &mut scratch.bulk_buf, |ent| {
-        if ent.name == "." || ent.name == ".." {
-            return;
-        }
-        if is_project_marker(ent.name) {
-            has_project_marker = true;
-        }
-        if !shared.cfg.no_ignore {
-            if ent.name == ".gitignore" && ent.is_file {
-                has_gitignore = true;
-            } else if ent.name == ".ignore" && ent.is_file {
-                has_dot_ignore = true;
-            }
-        }
-        let Ok(name_len) = u16::try_from(ent.name.len()) else {
-            return;
-        };
-        let Ok(name_start) = u32::try_from(scratch.name_pool.len()) else {
-            return;
-        };
-        scratch.name_pool.extend_from_slice(ent.name.as_bytes());
-        scratch.entries.push(EntryMeta {
-            name_start,
-            name_len,
-            is_dir: ent.is_dir,
-            is_file: ent.is_file,
-            size: ent.size,
-            mtime_secs: ent.mtime_secs,
-        });
-    });
-
-    if !list_ok {
+    let Some(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore }) =
+        scratch.read_entries(dir_fd, shared.cfg.no_ignore)
+    else {
         if let Some(fd) = owned_dir_fd {
             let _ = close(fd);
         }
         return;
-    }
+    };
 
     let current_project_bucket: &str = if has_project_marker && !task.rel_path.is_empty() {
         &task.rel_path
@@ -2266,49 +2223,14 @@ fn process_directory_for_refresh(
         }
     };
 
-    scratch.name_pool.clear();
-    scratch.entries.clear();
-    let mut has_project_marker = false;
-    let mut has_gitignore = false;
-    let mut has_dot_ignore = false;
-
-    let list_ok = list_dir_entries(dir_fd, &mut scratch.bulk_buf, |ent| {
-        if ent.name == "." || ent.name == ".." {
-            return;
-        }
-        if is_project_marker(ent.name) {
-            has_project_marker = true;
-        }
-        if !shared.cfg.no_ignore {
-            if ent.name == ".gitignore" && ent.is_file {
-                has_gitignore = true;
-            } else if ent.name == ".ignore" && ent.is_file {
-                has_dot_ignore = true;
-            }
-        }
-        let Ok(name_len) = u16::try_from(ent.name.len()) else {
-            return;
-        };
-        let Ok(name_start) = u32::try_from(scratch.name_pool.len()) else {
-            return;
-        };
-        scratch.name_pool.extend_from_slice(ent.name.as_bytes());
-        scratch.entries.push(EntryMeta {
-            name_start,
-            name_len,
-            is_dir: ent.is_dir,
-            is_file: ent.is_file,
-            size: ent.size,
-            mtime_secs: ent.mtime_secs,
-        });
-    });
-
-    if !list_ok {
+    let Some(DirMarkers { has_project_marker, has_gitignore, has_dot_ignore }) =
+        scratch.read_entries(dir_fd, shared.cfg.no_ignore)
+    else {
         if let Some(fd) = owned_dir_fd {
             let _ = close(fd);
         }
         return;
-    }
+    };
 
     let current_project_bucket: &str = if has_project_marker && !task.rel_path.is_empty() {
         &task.rel_path
@@ -3114,7 +3036,6 @@ pub fn search_with_index(
     Ok((merged_cands, stats, timings))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn scan_one_candidate(
     root_fd: Fd,
     view: &IndexView<'_>,
@@ -3344,7 +3265,6 @@ struct RichEvalResult<'a> {
     meta_snippets: OwnVec<Snippet<'a>, SharedAlloc<'a>>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_file_rich(
     dir_fd: Fd,
     open_rel: &str,
@@ -3452,7 +3372,6 @@ fn evaluate_file_rich(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_file_rich_with_bytes(
     _dir_fd: Fd,
     _open_rel: &str,
@@ -3658,7 +3577,6 @@ fn evaluate_file_rich_with_bytes(
 
 /// Evaluates a video file using ONLY bounded header/tail metadata reads (NEVER reads multi-GB
 /// video streams!) + optional bounded sidecar `.srt`/`.vtt` transcripts (`bfind-extract`).
-#[allow(clippy::too_many_arguments)]
 fn evaluate_video_file(
     dir_fd: Fd,
     open_rel: &str,
@@ -4215,7 +4133,6 @@ where
 /// `kind:`, `--content-only`).
 ///
 /// Costs ZERO work when `navboost_doc_ids` is empty or all voted docs are already in `candidates`.
-#[allow(clippy::too_many_arguments)]
 pub fn inject_navboost_candidates(
     canonical_root: &Path,
     root_prefix: &str,
@@ -4460,7 +4377,6 @@ pub fn inject_navboost_candidates(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_navboost_candidate(
     candidates: &mut OwnVec<Candidate<'static>, SharedAlloc<'static>>,
     kind: EntryKind,

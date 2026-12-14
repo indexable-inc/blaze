@@ -1,15 +1,19 @@
-static/sound/thorn.wav: the home page scene's fox's yelp and whimper in the thorn scene (client/lib/hero/sound.ts THORN_BANK).
+static/sound/thorn.wav: the home page scene's fox's yelp and whimper in the thorn scene.
 
-Cut by site/scripts/thorn-bank.ts from two recordings of red foxes, both under Creative Commons Zero 1.0
+Cut from two recordings of red foxes, both under Creative Commons Zero 1.0
 (CC0 1.0), as stated on their pages (https://creativecommons.org/publicdomain/zero/1.0/):
 
   The yelp: "Fox Cry.wav" by Simon Spiers
   https://freesound.org/people/Simon%20Spiers/sounds/431302/
+  Preview https://cdn.freesound.org/previews/431/431302_213249-hq.mp3
+  SHA-256 0cdba8f8d414c69450328cc69013941023cd372f46117f89bafff995a4e0e418
 
   The whimper: "Foxes crying at night in Brockley" by zybil
   https://freesound.org/people/zybil/sounds/267958/
+  Preview https://cdn.freesound.org/previews/267/267958_694969-hq.mp3
+  SHA-256 8b152beec6125987bf47fe6e6b96269f8c43f05b5810d2f775c8d57a380b5a1c
 
-Taken from Freesound's HQ previews of them (sha256s in site/scripts/thorn-reference.json): 0.5 s of 431302's
+Taken from Freesound's HQ previews of them: 0.5 s of 431302's
 last cry from 10 ms before its onset (43.426 s), faded in over 4 ms and out over its last 0.2 s; then 1.3 s of
 267958's falling whine from 20 ms before its onset (162.222 s), faded in over 40 ms and out over its last 0.35 s;
 each band-passed (600 Hz to 7 kHz) and scaled to a peak of 0.9, 48 kHz 16-bit mono. CC0 asks for no credit; it

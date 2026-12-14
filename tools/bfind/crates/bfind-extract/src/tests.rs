@@ -273,6 +273,13 @@ fn pdf_extract_uncompressed_metadata_pages_and_text_ops() {
 }
 
 #[test]
+fn pdf_malformed_surrogate_preserves_following_text() {
+    let pdf = b"%PDF-1.7\n1 0 obj << /Title <FEFFD8000041D83DDE00> >> endobj\n%%EOF\n";
+    let doc = extract_pdf(pdf, PdfLimits::standard(), test_alloc());
+    assert_eq!(doc.title.as_deref(), Some("\u{FFFD}A\u{1F600}"));
+}
+
+#[test]
 fn pdf_extract_flate_decode_compressed_stream_via_blaze_deflate() {
     let alloc = test_alloc();
     let content_stream = b"BT /F1 14 Tf (Compressed FlateDecode Works!) Tj T* [(Zero) -200 (Third-Party) -200 (Deps)] TJ ET";
