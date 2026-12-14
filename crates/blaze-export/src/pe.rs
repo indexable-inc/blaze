@@ -229,6 +229,15 @@ pub enum PeKind {
 }
 
 impl PeKind {
+    // The main thread can enter the same compiler routines as a bstd worker.
+    // Match its 16 MiB reserve on ARM64. Windows commits pages on demand.
+    fn stack_reserve(self, arch: PeArch) -> u64 {
+        match (self, arch) {
+            (Self::Executable, PeArch::Aarch64) => 16 << 20,
+            _ => 1 << 20,
+        }
+    }
+
     pub const fn default_image_base(self) -> u64 {
         match self {
             Self::Executable => DEFAULT_EXE_IMAGE_BASE,
@@ -1383,7 +1392,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
     bytes::u32(out, 0); // CheckSum (patched after full emission)
     bytes::u16(out, spec.subsystem.to_u16()); // Subsystem
     bytes::u16(out, DEFAULT_DLL_CHARACTERISTICS); // DllCharacteristics
-    bytes::u64(out, 0x0010_0000); // SizeOfStackReserve (1 MiB)
+    bytes::u64(out, spec.kind.stack_reserve(spec.arch));
     bytes::u64(out, 0x1000); // SizeOfStackCommit (4 KiB)
     bytes::u64(out, 0x0010_0000); // SizeOfHeapReserve (1 MiB)
     bytes::u64(out, 0x1000); // SizeOfHeapCommit (4 KiB)
@@ -3718,7 +3727,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     bytes::u32(out, 0); // CheckSum patched after full image emission
     bytes::u16(out, PeSubsystem::WindowsCui.to_u16());
     bytes::u16(out, DEFAULT_DLL_CHARACTERISTICS);
-    bytes::u64(out, 0x0010_0000);
+    bytes::u64(out, kind.stack_reserve(arch));
     bytes::u64(out, 0x1000);
     bytes::u64(out, 0x0010_0000);
     bytes::u64(out, 0x1000);
@@ -4176,6 +4185,10 @@ mod tests {
             let mut exe = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
             let _ = ok(emit_pe32plus(&exe_spec, &mut exe), "emit aarch64 exe");
             let exe_facts = ok(verify_pe32plus(&exe), "verify aarch64 exe");
+            let opt = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN;
+            assert_eq!(bytes::get64(&exe, opt + 72), 16 << 20);
+            assert_eq!(bytes::get64(&exe, opt + 80), 4096);
+            assert_eq!(bytes::get64(&dll1, opt + 72), 1 << 20);
             assert!(exe_facts.arch == PeArch::Aarch64);
             assert!(!exe_facts.is_dll);
             assert!(exe_facts.export_count == 0);
@@ -4815,6 +4828,10 @@ mod tests {
             assert_eq!(sum1.imports, symbol_count);
 
             let facts = ok(verify_pe32plus(exe1.as_slice()), "verify windows exe");
+            let opt = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN;
+            let reserve = if platform == Platform::WindowsArm64 { 16 << 20 } else { 1 << 20 };
+            assert_eq!(bytes::get64(&exe1, opt + 72), reserve);
+            assert_eq!(bytes::get64(&exe1, opt + 80), 4096);
             assert!(facts.arch == expected_arch);
             assert!(!facts.is_dll);
             assert_eq!(facts.import_dll_count, dll_count);

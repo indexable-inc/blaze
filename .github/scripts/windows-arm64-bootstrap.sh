@@ -56,6 +56,8 @@ for name in freestanding windows-tls; do
   "$compiler" build --manifest-path "$fixture/$name/Cargo.toml" --no-sysroot --out-dir "$out"
   header=$("$bin/llvm-readobj.exe" --file-headers "$out/$name.exe")
   [[ "$header" == *"Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)"* ]]
+  # Stage 2 enters compiler code on the main thread before worker dispatch.
+  [[ "$header" == *"SizeOfStackReserve: 16777216"* && "$header" == *"SizeOfStackCommit: 4096"* ]]
   if [[ "$name" == windows-tls ]]; then
     records=$("$bin/llvm-readobj.exe" --coff-imports --coff-tls-directory --unwind "$out/$name.exe")
     [[ "$records" == *"Name: bcryptprimitives.dll"*"Symbol: ProcessPrng"* ]]
