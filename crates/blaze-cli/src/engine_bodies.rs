@@ -15939,7 +15939,7 @@ mod worker_frame_caps_tests {
             head_failed: None,
         });
 
-        let mut stage = BodiesStage::new(crate::engine_scope_reads::ScopeReadsAs::Frozen);
+        let mut stage = BodiesStage::new(crate::engine_scope_reads::ScopeReadsAs::Cells);
         let mut wave1: Vec<Ran<'_>, Global> = Vec::new_in(Global);
         wave1.push(Ran { note: Some(note), ..Ran::without_check(body_b, "b", 0) });
         wave1.push(Ran::without_check(body_a, "a", 0));
