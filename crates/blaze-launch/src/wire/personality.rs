@@ -1,11 +1,9 @@
 //! The run wire's [`super::run::Down::Personality`]: the parent names the slot of the program's
 //! `#[lang = "eh_personality"]` fn (port27/tempo-run/UNWIND.md, 3.3; piece P3).
 //!
-//! Sent once, after the `Declare` naming that fn and before any `Publish`: every placed record's
-//! unwind entry names that slot's entry thunk as its personality routine (blaze-code eh.rs
-//! `Placed::personality`; the thunk's address is fixed for the run, blaze-code place.rs). The
-//! body is `{"Personality": {"slot": uint}}`, in the wire's deterministic encoding like every
-//! other variant (one key, so its order is the only one).
+//! Sent once, after the `Declare` naming that fn and before any `Publish`.
+//! Both variants contain a single slot number. For `Personality` the guest
+//! thunk is callable. `RustArm64SehV1` uses that address only as a cookie.
 
 use crate::sink::Bytes;
 
@@ -15,10 +13,11 @@ use crate::Slot;
 
 /// The variant's name in a body.
 pub(super) const NAME: &str = "Personality";
+pub(super) const RUST_ARM64_SEH_V1: &str = "RustArm64SehV1";
 
-/// Writes the variant's body: `{"Personality": {"slot": slot}}`.
-pub(super) fn write<O: Bytes>(to: &mut Writer<'_, O>, slot: Slot) {
-    variant(to, NAME, 1);
+/// Write the single slot field for this dispatch ABI.
+pub(super) fn write<O: Bytes>(to: &mut Writer<'_, O>, name: &'static str, slot: Slot) {
+    variant(to, name, 1);
     to.text("slot");
     to.uint(u64::from(slot.0));
 }
@@ -35,6 +34,24 @@ mod tests {
     use super::super::WireError;
     use super::super::run::Down;
     use crate::Slot;
+
+    #[test]
+    fn rust_arm64_seh_v1_never_decodes_as_an_ordinary_personality() {
+        let mut out = std::vec::Vec::new();
+        let message = Down::RustArm64SehV1 { slot: Slot(300) };
+        message.encode(7, &mut out).expect("SEH v1 encodes");
+        let (item, took) = super::super::split(&out).expect("frame").expect("whole frame");
+        assert_eq!(took, out.len());
+        assert_eq!(Down::decode(item), Ok((7, message)));
+        for cut in 0..item.len() {
+            assert!(Down::decode(&item[..cut]).is_err());
+        }
+        let mut unknown = item.to_vec();
+        let at = unknown.windows(super::RUST_ARM64_SEH_V1.len())
+            .position(|w| w == super::RUST_ARM64_SEH_V1.as_bytes()).expect("ABI tag");
+        unknown[at + super::RUST_ARM64_SEH_V1.len() - 1] = b'2';
+        assert!(matches!(Down::decode(&unknown), Err(WireError::Variant { .. })));
+    }
 
     /// The message the parent sends once per run reads back as written, from its own frame (the
     /// envelope's four-byte length stripped by `split`); a frame cut anywhere is refused, never

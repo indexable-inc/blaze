@@ -77,6 +77,7 @@ enum Said {
     Positioned { symbol: Symbol, record: RecordId, values: std::vec::Vec<u8> },
     ThreadLocals,
     Personality(Symbol),
+    RustArm64SehV1(Symbol),
     Failed,
     Native,
 }
@@ -110,6 +111,7 @@ fn said(bytes: &[u8], firsts: bool) -> std::vec::Vec<Said> {
                 }
             }
             Down::ThreadLocals { .. } => out.push(Said::ThreadLocals),
+            Down::RustArm64SehV1 { slot } => out.push(Said::RustArm64SehV1(*slots.get(&slot.0).expect("ARM64 personality never declared"))),
             Down::Personality { slot } => out.push(Said::Personality(*slots.get(&slot.0).expect("a personality slot never declared"))),
             Down::Failed { .. } => out.push(Said::Failed),
             Down::Native { .. } => out.push(Said::Native),

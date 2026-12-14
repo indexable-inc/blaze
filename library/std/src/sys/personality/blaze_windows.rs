@@ -34,11 +34,12 @@ mod runtime {
 
     use crate::sys::pal::c;
 
-    static COOKIE: u8 = 0;
-
+    // The V1 symbol name also identifies this dispatch ABI to the launcher.
+    // A guest function pointer is its immutable entry thunk. The handler
+    // compares that address as data and never calls into lazy guest code.
     #[rustc_std_internal_symbol]
-    fn __blaze_seh_cookie() -> usize {
-        (&raw const COOKIE) as usize
+    fn __blaze_seh_cookie_v1() -> usize {
+        rust_eh_personality as *const () as usize
     }
 
     // Prefix of the Windows SDK's ARM64 DISPATCHER_CONTEXT through
@@ -86,7 +87,7 @@ mod runtime {
         // Do not read exception arguments until their count is known.
         let ours = unsafe {
             super::dispatches((*exception).ExceptionCode, flags, (*exception).NumberParameters)
-                && (*exception).ExceptionInformation[0] == __blaze_seh_cookie()
+                && (*exception).ExceptionInformation[0] == __blaze_seh_cookie_v1()
         };
         if !ours {
             // In particular, never initiate a second unwind on RtlUnwindEx's

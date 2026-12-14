@@ -53,7 +53,7 @@
 //! | 16 | 32 | the certificate it was written under |
 //! | 48 | 4 | the entry's launcher form, little-endian: 0 `unit`, 1 `c-main`, 2 `hosted` |
 //! | 52 | 32 | the entry's symbol |
-//! | 84 | 4 | whether a personality routine is named, little-endian: 0 none, 1 one |
+//! | 84 | 4 | personality, little-endian: 0 none, 1 ordinary, 2 Rust ARM64 SEH v1 |
 //! | 88 | 32 | its symbol; all zero when none is named |
 //! | 120 | 97 a row | the rows, in first-answer order (below) |
 //!
@@ -86,7 +86,7 @@ use blaze_hash::ByHashSet;
 use blaze_hex::Hex;
 use blaze_ids::ContentId;
 use blaze_ladder::code_records::CodeKey;
-use blaze_ladder::run::special::{EntryForm, EntryLine, StartHead};
+use blaze_ladder::run::special::{EntryForm, EntryLine, GuestPersonality, StartHead};
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
@@ -99,7 +99,8 @@ pub(crate) const MAGIC: [u8; 8] = *b"blzstart";
 
 /// The form's version. A list of another is refused by name ([`ReadError::Old`] for an older
 /// one, [`ReadError::Version`] for a newer): the run proceeds as with none, says so, and
-/// writes today's form at exit. Version 6: the code rows' records are of entry form 8
+/// writes today's form at exit. Version 7 records the guest personality ABI
+/// before replay. Version 6: the code rows' records are of entry form 8
 /// (`blaze_ladder::code_records::ENTRY_FORM`), whose instance names are form 2, a shared forest
 /// (symbols.rs); a version 5 list's symbols name instances in the old tree form, so it is
 /// `Old` at its head, before any row or entry is read. Version 5: a positioned record's group holds its position
@@ -110,7 +111,7 @@ pub(crate) const MAGIC: [u8; 8] = *b"blzstart";
 /// record naming a static (so `println!`'s path was resolved again on every run, building the
 /// front end); version 2 could hold a record naming a static an earlier answer told, which the
 /// child then met before that static's `Data`.
-pub(crate) const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 7;
 
 /// The most rows a list holds in production: raised from 8,192 to 262,144 so large workspaces
 /// (e.g. ripgrep's 17,444+ functions) never clip and cascade into front-end rebuilds; bounded
@@ -620,9 +621,13 @@ fn put_head(certificate: &[u8; 32], head: StartHead, rows: usize, out: &mut impl
             out(&0u32.to_le_bytes());
             out(&[0u8; 32]);
         }
-        Some(symbol) => {
-            out(&1u32.to_le_bytes());
-            out(&symbol.0);
+        Some(personality) => {
+            let tag = match personality {
+                GuestPersonality::Routine(_) => 1u32,
+                GuestPersonality::RustArm64SehV1(_) => 2u32,
+            };
+            out(&tag.to_le_bytes());
+            out(&personality.symbol().0);
         }
     }
 }
@@ -647,7 +652,7 @@ pub(crate) enum ReadError {
     Length { len: usize, want: usize },
     /// The entry's form word names no launcher form.
     Form { found: u32 },
-    /// The personality's word is neither 0 nor 1, or is 0 with a symbol that is not all zero.
+    /// The personality's word is unknown, or is 0 with a symbol that is not all zero.
     Personality { found: u32 },
     /// One symbol in two code rows (the writer answers each symbol first once).
     Twice { symbol: Symbol },
@@ -680,7 +685,7 @@ impl fmt::Display for ReadError {
             ReadError::Length { len, want } => write!(f, "{what} is {len} bytes where its head says {want}: truncated or overlong"),
             ReadError::Form { found } => write!(f, "{what}'s entry form is {found}, which names no launcher form (0 `unit`, 1 `c-main`, 2 `hosted`)"),
             ReadError::Personality { found } => {
-                write!(f, "{what}'s personality word is {found}: 0 (none, its symbol all zero) or 1 (one) is read, nothing else")
+                write!(f, "{what}'s personality word {found} must be 0 (none, symbol all zero), 1 (ordinary), or 2 (Rust ARM64 SEH v1)")
             }
             ReadError::Twice { symbol } => {
                 write!(f, "{what} holds the symbol {} in two code rows", Hex(&symbol.0))
@@ -748,7 +753,8 @@ pub(crate) fn read<'b>(bytes: &'b [u8], alloc: Alloc<'_>) -> Result<ListView<'b>
     routine.copy_from_slice(&head[88..120]);
     let personality = match word(84) {
         0 if routine == [0u8; 32] => None,
-        1 => Some(blaze_code::record::Symbol(routine)),
+        1 => Some(GuestPersonality::Routine(blaze_code::record::Symbol(routine))),
+        2 => Some(GuestPersonality::RustArm64SehV1(blaze_code::record::Symbol(routine))),
         found => return Err(ReadError::Personality { found }),
     };
     let line = EntryLine { form, symbol: blaze_code::record::Symbol(entry) };

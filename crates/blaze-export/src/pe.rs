@@ -693,8 +693,8 @@ impl Arm64Unwind {
 
 /// Build one dynamic ARM64 table followed by its .xdata. Both RVAs use
 /// the base of the launcher's run view, never its writable alias. The count
-/// includes every fragment. A leaf needs no table. Reject Rust landing pads
-/// until the JIT can safely dispatch them through a resident personality.
+/// includes every fragment. A leaf needs no table. Without a pinned handler
+/// a record requiring a landing pad must fail before publication.
 pub fn arm64_jit_unwind(
     symbol: blaze_code::record::Symbol,
     record: blaze_tier::record::RecordView<'_>,
@@ -703,17 +703,42 @@ pub fn arm64_jit_unwind(
     table_rva: u32,
     out: &mut Vec<u8>,
 ) -> Result<u32, PeEmitError> using alloc: Alloc<'_> {
+    arm64_jit_unwind_with_handler(symbol, record, code, code_rva, table_rva, None, out)
+}
+
+/// As [`arm64_jit_unwind`], with an immutable resident Rust SEH handler.
+/// Its run-view RVA must remain callable until all these frames retire.
+pub fn arm64_jit_unwind_with_handler(
+    symbol: blaze_code::record::Symbol,
+    record: blaze_tier::record::RecordView<'_>,
+    code: &[u8],
+    code_rva: u32,
+    table_rva: u32,
+    handler_rva: Option<u32>,
+    out: &mut Vec<u8>,
+) -> Result<u32, PeEmitError> using alloc: Alloc<'_> {
     out.clear();
     if (code_rva | table_rva) & 3 != 0 || code.len() % 4 != 0 {
         return Err(PeEmitError::UnwindMisaligned);
     }
-    let Some(saves) = Arm64Unwind::record_frame(symbol, record, code, false, false)? else {
+    if handler_rva.is_some_and(|rva| rva == 0 || rva & 3 != 0) {
+        return Err(PeEmitError::UnwindOutOfBounds);
+    }
+    let Some(saves) = Arm64Unwind::record_frame(symbol, record, code, false, handler_rva.is_some())? else {
         return Ok(0);
     };
     let mut entries = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let mut scopes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let mut xdata = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
-    Arm64Unwind::plan_frame(code, saves, 0, None, &mut entries, &mut scopes)?;
+    let handler = if let Some(personality) = handler_rva
+        && crate::layout::record_has_lsda(record)
+    {
+        let unwind = record.unwind().map_err(|_| PeEmitError::InvalidArm64Frame { symbol })?;
+        Some(Arm64Handler { personality, function: code_rva, unwind, next: 0 })
+    } else {
+        None
+    };
+    Arm64Unwind::plan_frame(code, saves, 0, handler, &mut entries, &mut scopes)?;
     let count = u32::try_from(entries.len()).map_err(|_| PeEmitError::ImageTooLarge)?;
     let xdata_rva = count.checked_mul(8).and_then(|n| table_rva.checked_add(n))
         .ok_or(PeEmitError::ImageTooLarge)?;
@@ -722,7 +747,9 @@ pub fn arm64_jit_unwind(
         .ok_or(PeEmitError::ImageTooLarge)?;
     let code_end = u32::try_from(code.len()).ok().and_then(|n| code_rva.checked_add(n))
         .ok_or(PeEmitError::ImageTooLarge)?;
-    if table_rva < code_end && code_rva < table_end {
+    if table_rva < code_end && code_rva < table_end
+        || handler_rva.is_some_and(|at| (code_rva..code_end).contains(&at) || (table_rva..table_end).contains(&at))
+    {
         return Err(PeEmitError::UnwindOverlap);
     }
     out.extend_from_slice(&xdata);
@@ -4926,6 +4953,17 @@ mod tests {
                     Err(PeEmitError::UnsupportedArm64LandingPad { symbol })
                 );
                 assert!(jit.is_empty());
+                assert_eq!(
+                    arm64_jit_unwind_with_handler(symbol, record, record.code(), 0x1000, 0x2000, Some(0x800), &mut jit),
+                    Ok(1)
+                );
+                let data = verify_arm64_xdata(&jit[8..], &[]).expect("JIT handler");
+                assert_eq!(data.handler, 0x800);
+                assert_eq!(data.rows.len(), 16);
+                assert_eq!(bytes::get32(data.rows, 0), 0x1008);
+                assert_eq!(bytes::get32(data.rows, 4), 4);
+                assert_eq!(bytes::get32(data.rows, 8), 0x100c);
+                assert_eq!(bytes::get32(data.rows, 12), action.code());
             }
 
             let personality = Symbol::of_name("rust_eh_personality");

@@ -1284,6 +1284,9 @@ pub struct RunMode<'a> {
     /// The local slot of the program's `eh_personality` fn, once the parent's `Personality`
     /// named it (run_mode/personality.rs); every entry made after names its entry thunk.
     personality: Option<SlotId>,
+    /// A generic personality message does not certify the Rust panic ABI.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    rust_arm64_seh: bool,
     /// The program's native library: waiting for the parent's `Native`, declared, or loaded
     /// (run_mode/native.rs).
     native: native::NativeState<'a>,
@@ -1375,6 +1378,8 @@ impl<'a> RunMode<'a> {
             closed: false,
             stopped: false,
             personality: None,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            rust_arm64_seh: false,
             native: native::NativeState::Waiting,
             statics: HashIndexMap::new_in(alloc),
             told: HashIndexMap::new_in(alloc),
@@ -1615,6 +1620,14 @@ impl<'a> RunMode<'a> {
             Down::Publish { slot, tier, record } => self.publication(slot, tier, record, &[], out),
             Down::Positioned { slot, tier, record, values } => self.publication(slot, tier, record, values, out),
             Down::Personality { slot } => self.bind_personality(slot),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            Down::RustArm64SehV1 { slot } => {
+                self.bind_personality(slot)?;
+                self.rust_arm64_seh = true;
+                Ok(())
+            }
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
+            Down::RustArm64SehV1 { .. } => Err(RunModeError::NotBuilt { what: "Rust ARM64 SEH v1" }),
             Down::Data { data } => {
                 for told in data.iter() {
                     let symbol = CodeSymbol(told.symbol.0);
@@ -2687,7 +2700,9 @@ impl<'a> RunMode<'a> {
             let invalid = match view.unwind() {
                 Err(_) => true,
                 #[cfg(all(windows, target_arch = "aarch64"))]
-                Ok(unwind) if memory.arm64_table_location().is_some() => view.is_x86_64() || unwind.lands(),
+                Ok(unwind) if memory.arm64_table_location().is_some() => {
+                    view.is_x86_64() || (unwind.lands() && (!self.rust_arm64_seh || self.personality == Some(local)))
+                }
                 Ok(_) => false,
             };
             if invalid {
@@ -3985,6 +4000,8 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             outside: OutsideSymbolTable::new_in(alloc),
             shared,
             unwind,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            arm64_handler: None,
             data_base,
             data_next: 0,
             #[cfg(windows)]
@@ -4125,6 +4142,23 @@ fn reservation(base: u64, next: usize, limit: usize, len: usize, align: usize) -
 impl<B: Bind> Memory for NativeMemory<'_, B> {
     fn execution_arch(&self) -> Option<blaze_tier::Arch> {
         Some(native_arch())
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_dispatcher(&mut self, cookie: u64) -> Result<u64, RunModeError> {
+        if let Some((bound, at)) = self.arm64_handler {
+            return if bound == cookie { Ok(at) } else {
+                Err(RunModeError::NotBuilt { what: "changing a live guest SEH cookie" })
+            };
+        }
+        let thunk = arm64_seh::thunk(cookie)?;
+        let at = self.reserve(thunk.len(), 8)?;
+        let offset = self.offset(at);
+        // The same append-only mapping pins code, tables, and this thunk.
+        // Step::Flush covers the staged thunk before Step::Register.
+        self.code.stage_exec(offset, &thunk).map_err(RunModeError::Sys)?;
+        self.arm64_handler = Some((cookie, at));
+        Ok(at)
     }
 
     fn begin_code_batch(&mut self) {
@@ -5936,6 +5970,8 @@ pub mod bind;
 pub mod fault_report;
 pub mod in_process;
 mod native;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod arm64_seh;
 mod personality;
 mod received;
 mod thread_locals;

@@ -31,7 +31,7 @@
 //!   it (its data in one `Data`, then its `Publish`, through the one writer), and
 //!   [`Needs::first`] is this run's first-answer order with each answer's statics, the next list.
 //! - [`ahead_of`]: the program's personality routine named (its slot declared, then
-//!   `Down::Personality`, before any `Publish`: [`Needs::name_personality`]), today's start list
+//!   the matching personality message before any `Publish`: [`Needs::name_personality`]), today's start list
 //!   placed ([`Needs::place_ahead`]), each group whose record's or datum's file is not in the
 //!   folder, or that names a static no group kept before it sent, left out whole (rule 3:
 //!   nothing is published that is not there; it is resolved at its first call), and
@@ -64,7 +64,7 @@ use blaze_ladder::code_records::{Builder, CodeKey, CodeRecordError, CodeStore, E
 use blaze_ladder::front2::program::WorldImage;
 use blaze_launch::wire::data::Datum;
 use blaze_ladder::run::make_one::{ByKind, LoweringCounts, MOST_WALKED, MakeSizes, MakeWatch, NamesRecords};
-use blaze_ladder::run::special::{self, Roots, RootsError, SpecialMade, StartHead, make_special, special_of};
+use blaze_ladder::run::special::{self, GuestPersonality, Roots, RootsError, SpecialMade, StartHead, make_special, special_of};
 use blaze_ladder::run::{OverflowChecks, RunError};
 use blaze_launch::wire::run::{BYTES_PART_MOST, Declared, Down, Failure, Needed, Symbol, Up};
 use blaze_launch::wire::{List, RecordId, WireError, split};
@@ -1016,8 +1016,7 @@ const _: fn() = || {
 /// ([`ParentError::NoPersonality`]): `personality` is the run's head's; `function`, the record's
 /// fn (`None`: a special record). The same decoded record supplies the position values.
 fn prepare_publication<F: Front>(
-    front: &mut F, personality: Option<CodeSymbol>, function: Option<ItemKey>, symbol: [u8; 32],
-    record: &[u8], proof: Option<VerifiedRecordBytes<'_>>, values: &mut Covariant<'_, CapVec<u8>>,
+    front: &mut F, personality: Option<GuestPersonality>, function: Option<ItemKey>, symbol: [u8; 32], record: &[u8], values: &mut AVec<'_, u8>,
 ) -> Result<(), ParentError> {
     let needs_personality = match proof {
         Some(checked) if core::ptr::eq(checked.bytes(), record) => front.for_verified_publication(symbol, checked, personality.is_none(), values)?,
@@ -6234,15 +6233,18 @@ impl<'a> Needs<'a> {
 
     /// The program's personality routine named before anything is published (UNWIND.md 3.3,
     /// piece P3; blaze-launch wire/personality.rs): its symbol's slot numbered and told in a
-    /// `Declare`, then `Down::Personality` naming that slot, once. The symbol is NOT resolved:
-    /// its record is made at the routine's first call (the first throw), like any fn's, through
-    /// the slot's thunk. `None` (built `panic = "abort"`) sends nothing.
-    pub(crate) fn name_personality<A: Allocator>(&mut self, personality: Option<CodeSymbol>, out: &mut std::vec::Vec<u8, A>) -> Result<(), ParentError> {
-        let Some(symbol) = personality else { return Ok(()) };
-        let slot = self.slot_of(Symbol(symbol.0))?;
+    /// `Declare`, then its ABI-specific message. Ordinary personalities
+    /// resolve on first call. ARM64 SEH uses the immutable entry address only
+    /// as a cookie for resident dispatch. Aborting runs send no message.
+    pub(crate) fn name_personality<A: Allocator>(&mut self, personality: Option<GuestPersonality>, out: &mut std::vec::Vec<u8, A>) -> Result<(), ParentError> {
+        let Some(personality) = personality else { return Ok(()) };
+        let slot = self.slot_of(Symbol(personality.symbol().0))?;
         self.declare(out)?;
-        let id = self.id();
-        Down::Personality { slot }.encode(id, out)?;
+        let message = match personality {
+            GuestPersonality::Routine(_) => Down::Personality { slot },
+            GuestPersonality::RustArm64SehV1(_) => Down::RustArm64SehV1 { slot },
+        };
+        message.encode(self.id(), out)?;
         Ok(())
     }
 

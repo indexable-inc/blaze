@@ -37,8 +37,9 @@ use crate::{Slot, Thread, Tier, Txn};
 /// read list for automatic hook-toggle deoptimization. 6: `Down::Bytes` carries a record's bytes
 /// inline, in parts, before the message that names it (wire/bytes.rs). 7: `Down::SlotSig`,
 /// `Down::PatchSlot`, and `Down::UpdateBlob` add live atomic slot hot-patching and live blob
-/// updates (wire/hot_patch.rs).
-pub const RUN_SCHEMA: u32 = 7;
+/// updates (wire/hot_patch.rs). 8 distinguishes the resident Rust ARM64
+/// SEH v1 dispatch ABI from an ordinary guest personality.
+pub const RUN_SCHEMA: u32 = 8;
 
 /// Prefix the harness's `BLAZE_LAUNCH_UNWOUND_FILE` path or `fd:N` with this to request
 /// one completion per test. The guest must use the single-argument `blaze_test_entry!`
@@ -346,6 +347,10 @@ pub enum Down<'a> {
     /// naming the program's `eh_personality` fn and before any `Publish`: every placed record's
     /// unwind entry names that slot's entry thunk (wire/personality.rs).
     Personality { slot: Slot },
+    /// The pinned guest Rust ARM64 SEH v1 runtime. The immutable address
+    /// of this declared slot identifies the guest. The resident dispatcher
+    /// must never call its thunk during exception search.
+    RustArm64SehV1 { slot: Slot },
     /// The program's native library record `library` (NATIVE.md 3.1) and, in its word order, the
     /// Rust functions its C code calls: pair i's slot's entry thunk fills the library's word i.
     /// Sent once, first, before any `Declare` of the entry; each pair declares its slot as a
@@ -559,7 +564,8 @@ impl<'a> Down<'a> {
                 to.text("values");
                 to.bytes(values);
             }
-            Down::Personality { slot } => personality::write(to, slot),
+            Down::Personality { slot } => personality::write(to, personality::NAME, slot),
+            Down::RustArm64SehV1 { slot } => personality::write(to, personality::RUST_ARM64_SEH_V1, slot),
             Down::Native { library, words } => native::write(to, library, words),
             Down::Data { data } => data::write(to, data),
             Down::ThreadLocals { descriptor, ender } => thread_locals::write(to, descriptor, ender),
@@ -647,6 +653,7 @@ impl<'a> Down<'a> {
                 }
             }
             personality::NAME => Down::Personality { slot: personality::read(&mut from)? },
+            personality::RUST_ARM64_SEH_V1 => Down::RustArm64SehV1 { slot: personality::read(&mut from)? },
             native::NAME => {
                 let (library, words) = native::read(&mut from)?;
                 Down::Native { library, words }

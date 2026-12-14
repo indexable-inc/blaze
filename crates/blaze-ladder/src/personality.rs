@@ -5,8 +5,9 @@
 //! `#![no_core]` program's own. It is in no code record: every record's unwind entry names it
 //! through the CIE's personality pointer, which is written at placement (blaze-code eh.rs
 //! `Placed::personality`), so the run's parent tells the program which slot it is
-//! (blaze-launch's run wire, `Down::Personality`) and the program's run mode writes that slot's
-//! entry thunk into every entry it makes. The walk takes the fn as a root: nothing calls it; the
+//! (blaze-launch's run wire). Ordinary personalities supply a callable thunk.
+//! Rust ARM64 SEH v1 uses the same address only as a cookie for resident dispatch.
+//! The walk takes the fn as a root: nothing calls it; the
 //! system's unwinder does, through the pointer (crate::seam's [`FnLang::ALL`] holds it, and
 //! front2/reach.rs queues every fn of that list the program's world declares).
 //!
@@ -112,6 +113,28 @@ pub fn personality_of<'n, S: NamesSource<'n>>(names: S, lang_crates: &[usize], p
     Ok(found.map(|(key, _, _)| key))
 }
 
+/// The active guest cfg selects the Windows runtime even when compiling
+/// from another host. Require the precise versioned internal definition in
+/// the same sysroot crate as the lang item. Old std, custom personalities,
+/// missing facts and ambiguous markers all keep ordinary dispatch.
+pub(crate) fn rust_arm64_seh_v1<'n, S: NamesSource<'n>>(names: S, routine: LibKey, alloc: blaze_own::Alloc<'_>) -> bool {
+    let Some(owner) = names.crate_of(routine) else { return false };
+    let Some(cfg) = names.cfg_atoms(owner) else { return false };
+    if !cfg.contains(&("target_os", Some("windows")))
+        || !cfg.contains(&("target_arch", Some("aarch64")))
+        || !cfg.contains(&("target_env", Some("msvc")))
+        || names.sysroot_std() != Some(Some(owner))
+        || names.name_of(routine) != Some("rust_eh_personality")
+    {
+        return false;
+    }
+    let marker = crate::front2::internal_symbol::definition(
+        names, "__blaze_seh_cookie_v1", blaze_build::Panic::Unwind, alloc,
+    );
+    let Some(module) = names.home_of(routine) else { return false };
+    matches!(marker, Ok(key) if names.crate_of(key) == Some(owner) && names.home_of(key) == Some(module))
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_id::CrateItemKey;
@@ -131,6 +154,54 @@ mod tests {
     impl<'a> SourceTexts<'a> for MapTexts<'a> {
         fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
             self.0.iter().find(|&&(p, _)| p == path).map(|&(_, text)| text)
+        }
+    }
+
+    #[test]
+    fn resident_dispatch_requires_the_windows_arm64_std_marker() {
+        use blaze_scope::graph::CrateId;
+
+        const TARGET: &[(&str, Option<&str>)] = &[
+            ("target_os", Some("windows")), ("target_arch", Some("aarch64")), ("target_env", Some("msvc")),
+        ];
+        const CURRENT: &str = r#"#![no_core]
+            #[lang = "eh_personality"] fn rust_eh_personality() {}
+            #[rustc_std_internal_symbol] fn __blaze_seh_cookie_v1() -> usize { 1 }
+        "#;
+        const LEGACY: &str = r#"#![no_core]
+            #[lang = "eh_personality"] fn rust_eh_personality() {}
+            #[rustc_std_internal_symbol] fn __blaze_seh_cookie() -> usize { 1 }
+        "#;
+        const DUPLICATE: &str = r#"#![no_core]
+            #[rustc_std_internal_symbol] fn __blaze_seh_cookie_v1() -> usize { 2 }
+        "#;
+        let empty = "#![no_core]\n";
+        for (source, extra, cfg, std, expected) in [
+            (CURRENT, empty, TARGET, Some(CrateId(0)), true),
+            (LEGACY, empty, TARGET, Some(CrateId(0)), false),
+            (CURRENT, empty, &TARGET[..2], Some(CrateId(0)), false),
+            (CURRENT, empty, TARGET, None, false),
+            (CURRENT, DUPLICATE, TARGET, Some(CrateId(0)), false),
+            (LEGACY, DUPLICATE, TARGET, Some(CrateId(0)), false),
+        ] {
+            let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+            let erased = blaze_own::Erased::new(&frame);
+            let files = [("/std/lib.rs", source), ("/extra/lib.rs", extra)];
+            let texts = MapTexts(&files);
+            let input = |name: &'static str, root: &'static str| CrateInput {
+                name,
+                key: CrateItemKey(ContentId::of("guest SEH marker", name.as_bytes())),
+                root,
+                shown_from: "/",
+                edition: Edition::E2021,
+                implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+                features: &[], deps: &[], cfg, script: None,
+            };
+            let inputs = [input("std", "/std/lib.rs"), input("extra", "/extra/lib.rs")];
+            let sysroot = Sysroot { std, ..Sysroot::default() };
+            let names = resolve_crates(&inputs, sysroot, &texts, &Serial, erased.bump()).expect("resolve");
+            let routine = personality_of(&names, &[0], PanicStrategy::Unwind).expect("one personality").expect("present");
+            assert_eq!(super::rust_arm64_seh_v1(&names, routine, erased.handle()), expected);
         }
     }
 

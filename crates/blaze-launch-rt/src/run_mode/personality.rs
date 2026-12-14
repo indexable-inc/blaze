@@ -43,6 +43,10 @@ impl RunMode<'_> {
     /// The address every entry made now names as its personality routine: the bound slot's
     /// entry thunk, or `None` before the parent named one.
     pub(super) fn personality_at(&self, memory: &impl Memory) -> Option<u64> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if memory.arm64_table_location().is_some() && !self.rust_arm64_seh {
+            return None;
+        }
         self.personality.map(|slot: SlotId| memory.thunk(slot))
     }
 }
