@@ -3,6 +3,7 @@
 
 use core::fmt::Write as _;
 
+use blaze_build::compiled_world::{DagBuilder, NodeId, PriorityMode, SchedulerError};
 use blaze_manifest::layout::Units;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AString, AVec, Alloc, Bump, Vec};
@@ -189,107 +190,87 @@ pub fn topo_sort<'a>(
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, UnitId>, BootstrapError<'a>> {
     let n = graph.units.len();
-    let mut indegree = AVec::with_capacity_in(n, alloc);
-    indegree.resize(n, 0u32);
-
-    // Reverse adjacency: dep -> list of units that depend on `dep`.
-    let mut rev_counts = AVec::with_capacity_in(n, alloc);
-    rev_counts.resize(n, 0usize);
-    for (u_idx, unit) in graph.units.iter().enumerate() {
-        for dep in unit.deps.iter() {
-            let d = dep.unit.index();
-            if d < n {
-                indegree[u_idx] += 1;
-                rev_counts[d] += 1;
-            }
-        }
-        if let Some(bs) = unit.build_script {
-            let b = bs.index();
-            if b < n {
-                indegree[u_idx] += 1;
-                rev_counts[b] += 1;
-            }
-        }
-    }
-
-    // Prefix offsets for flat CSR reverse-dependency array (zero per-node Vecs).
-    let mut rev_off = AVec::with_capacity_in(n + 1, alloc);
-    let mut total_edges = 0usize;
-    for &c in rev_counts.iter() {
-        rev_off.push(total_edges);
-        total_edges += c;
-    }
-    rev_off.push(total_edges);
-
-    let mut rev_cursor = AVec::with_capacity_in(n, alloc);
-    rev_cursor.extend_from_slice(&rev_off[..n]);
-    let mut rev_adj = AVec::with_capacity_in(total_edges, alloc);
-    rev_adj.resize(total_edges, 0usize);
-
-    for (u_idx, unit) in graph.units.iter().enumerate() {
-        for dep in unit.deps.iter() {
-            let d = dep.unit.index();
-            if d < n {
-                let slot = rev_cursor[d];
-                rev_adj[slot] = u_idx;
-                rev_cursor[d] = slot + 1;
-            }
-        }
-        if let Some(bs) = unit.build_script {
-            let b = bs.index();
-            if b < n {
-                let slot = rev_cursor[b];
-                rev_adj[slot] = u_idx;
-                rev_cursor[b] = slot + 1;
-            }
-        }
-    }
-
-    // Ready set maintained in descending order so `pop()` always yields the smallest UnitId.
-    let mut ready = AVec::with_capacity_in(n, alloc);
-    for (idx, &deg) in indegree.iter().enumerate() {
-        if deg == 0 {
-            ready.push(idx);
-        }
-    }
-    ready.sort_unstable_by_key(|&idx| core::cmp::Reverse(idx));
-
-    let mut order = AVec::with_capacity_in(n, alloc);
-    while let Some(u_idx) = ready.pop() {
-        order.push(UnitId(u32::try_from(u_idx).unwrap_or(u32::MAX)));
-        let start = rev_off[u_idx];
-        let end = rev_off[u_idx + 1];
-        for &dependent in &rev_adj[start..end] {
-            indegree[dependent] -= 1;
-            if indegree[dependent] == 0 {
-                // Insert keeping descending order so pop() returns minimum UnitId.
-                let pos = ready.partition_point(|&existing| existing > dependent);
-                ready.insert_shift(pos, dependent);
-            }
-        }
-    }
-
-    if order.len() != n {
-        let mut stuck = AString::new_in(alloc);
-        let mut first = true;
-        for (idx, &deg) in indegree.iter().enumerate() {
-            if deg > 0 {
-                if !first {
-                    stuck.push_str(", ");
-                }
-                first = false;
-                let u = &graph.units[idx];
-                write!(stuck, "{} ({})", u.crate_name.as_str(), u.name.as_str())
-                    .expect("formatting into AString cannot fail");
-            }
-        }
-        return Err(BootstrapError::Cycle(fmt_msg(
-            format_args!("cycle involving units: {stuck}"),
+    if n > u32::MAX as usize {
+        return Err(BootstrapError::UnitGraph(fmt_msg(
+            format_args!("unit count {n} exceeds the scheduler's u32 limit"),
             alloc,
         )));
     }
 
+    // Equal weights leave the scheduler's ascending node ID as the only tie-breaker.
+    let mut builder = DagBuilder::new_in(alloc);
+    for i in 0..n {
+        let node = builder.add_node(0);
+        assert!(node.0 as usize == i, "DAG node IDs must match unit ordinals");
+    }
+    let refused = |err: SchedulerError| {
+        BootstrapError::UnitGraph(fmt_msg(format_args!("unit scheduling: {err}"), alloc))
+    };
+    for (i, unit) in graph.units.iter().enumerate() {
+        let dependent = NodeId(i as u32);
+        for dep in unit.deps.iter() {
+            builder.add_edge(NodeId(dep.unit.0), dependent).map_err(refused)?;
+        }
+        if let Some(script) = unit.build_script {
+            builder.add_edge(NodeId(script.0), dependent).map_err(refused)?;
+        }
+    }
+
+    let mut sched = match builder.build_scheduler(PriorityMode::Lpt) {
+        Ok(sched) => sched,
+        Err(SchedulerError::CycleDetected) => return Err(cycle_error(graph, alloc)),
+        Err(err) => return Err(refused(err)),
+    };
+    let mut order = AVec::with_capacity_in(n, alloc);
+    while let Some(node) = sched.poll_ready() {
+        order.push(UnitId(node.0));
+        sched.complete(node).map_err(refused)?;
+    }
+    if !sched.is_finished() {
+        return Err(BootstrapError::UnitGraph(fmt_msg(
+            format_args!("unit scheduler stopped after {} of {n} units", order.len()),
+            alloc,
+        )));
+    }
     Ok(order)
+}
+
+// The scheduler validates all endpoints but returns no partial order on a cycle.
+// Recover the blocked units, including dependents of cycles, only for the diagnostic.
+#[cold]
+fn cycle_error<'a>(graph: &UnitGraph<'_>, alloc: Alloc<'a>) -> BootstrapError<'a> {
+    let mut resolved = AVec::with_capacity_in(graph.units.len(), alloc);
+    resolved.resize(graph.units.len(), false);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, unit) in graph.units.iter().enumerate() {
+            if resolved[i] {
+                continue;
+            }
+            if let Some(script) = unit.build_script
+                && !resolved[script.index()]
+            {
+                continue;
+            }
+            if unit.deps.iter().all(|dep| resolved[dep.unit.index()]) {
+                resolved[i] = true;
+                changed = true;
+            }
+        }
+    }
+
+    let mut stuck = AString::new_in(alloc);
+    for (i, unit) in graph.units.iter().enumerate() {
+        if !resolved[i] {
+            if !stuck.is_empty() {
+                stuck.push_str(", ");
+            }
+            write!(stuck, "{} ({})", unit.crate_name.as_str(), unit.name.as_str())
+                .expect("formatting into AString cannot fail");
+        }
+    }
+    BootstrapError::Cycle(fmt_msg(format_args!("cycle involving units: {stuck}"), alloc))
 }
 
 /// Selects the target binary [`UnitId`] to compile and link given optional `-p` and `--bin`.
@@ -317,7 +298,10 @@ pub fn select_target_bin<'a>(
         {
             continue;
         }
-        matches.push((UnitId(u32::try_from(idx).unwrap_or(u32::MAX)), unit.name.as_str(), bin_name.as_str()));
+        let id = u32::try_from(idx).map_err(|_| {
+            BootstrapError::UnitGraph(fmt_msg(format_args!("binary unit index {idx} exceeds u32"), alloc))
+        })?;
+        matches.push((UnitId(id), unit.name.as_str(), bin_name.as_str()));
     }
 
     match matches.len() {

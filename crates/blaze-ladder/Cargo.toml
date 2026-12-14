@@ -37,6 +37,8 @@ blaze-drive.workspace = true
 parser.workspace = true
 # The body form, the checker and its type context (`InferCtx`).
 blaze-typeck = { workspace = true }
+# Trait implementation index for the checker's world.
+blaze-ty.workspace = true
 # front2/tables/goals.rs: the shared goal table implements the solver's `GoalShare` seam
 # (tests/front2_solver_cost.rs names its question kinds too).
 blaze-solve = { workspace = true }
@@ -112,8 +114,6 @@ blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # tests/per_fn_bump_frame_allocs.rs: per-function Global heap allocation budget proof.
 blaze-alloc-count.workspace = true
-# tests/front2_do_defer_run.rs: effect polymorphism & syscall policy end-to-end tests.
-blaze-ty.workspace = true
 
 [features]
 # D161 step 3's oracle over every body any test checks (front2 tables/task.rs `compare_asks`):

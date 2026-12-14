@@ -1436,6 +1436,17 @@ const char *mb_core_vec_source(void) {
         "        unsafe { self.ptr.add(self.len).write(value); }\n"
         "        self.len += 1;\n"
         "    }\n"
+        /* Both slots are initialized and distinct during the swap. Exclude
+         * the last slot from the live prefix before moving its value out. */
+        "    pub fn swap_remove(&mut self, index: usize) -> T {\n"
+        "        if index >= self.len { __mb_panic(\"swap_remove index out of bounds\"); }\n"
+        "        let last = self.len - 1usize;\n"
+        "        if index != last {\n"
+        "            unsafe { core::mem::swap(&mut *self.ptr.add(index), &mut *self.ptr.add(last)); }\n"
+        "        }\n"
+        "        self.len = last;\n"
+        "        unsafe { self.ptr.add(last).read() }\n"
+        "    }\n"
         "    fn clear(&mut self) {\n"
         "        while self.len != 0 {\n"
         "            self.len -= 1;\n"

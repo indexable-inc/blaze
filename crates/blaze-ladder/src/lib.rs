@@ -15,6 +15,8 @@
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
+pub use blaze_build::compiled_world;
+
 pub mod argv;
 pub mod body_ids;
 mod callee_shown;

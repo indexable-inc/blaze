@@ -1,20 +1,22 @@
 //! Trait impl buckets, inherent impl buckets, trait definitions, and associated-item indices for
 //! Stage-1 `blaze-bootstrap`.
 //!
-//! Files every trait impl under `(trait, Shape)` plus blanket/any-int/any-float buckets and every
-//! inherent impl member under `(Shape, Name)`. Trait fingerprints use `blaze_impls::trait_mark`.
+//! Materializes `TraitImplIndex` answers for borrowed lookup and files inherent impl members
+//! under `(Shape, Name)`. Trait fingerprints use `blaze_impls::trait_mark`.
 
 use blaze_build::vtable::{MethodDispatch, ObjectMethod, ObjectSuper, ObjectTrait};
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_ids::{ContentId, Hasher};
 use blaze_id::ItemKey as ScopeItemKey;
+use blaze_ids::{ContentId, Hasher};
 use blaze_impls::trait_mark;
 use blaze_own::{AVec, Alloc};
+use blaze_ty::{ImplId, ImplSlice, SelfShapeKey, TraitId, TraitImplIndexBuilder};
 use blaze_typeck::dyn_compat::{MemberFacts, MemberShape, MemberVerdict, Receiver, member_verdict};
+use blaze_typeck::infer::item_key;
 use blaze_typeck::{
-    ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ImplHeader,
-    ImplPolarity, ItemKey, LangItem, Name, PClause, PNode, PTy, PTys, PortableTys, Shape, TraitDef,
-    TraitDefaults, TraitFlags, TraitMembers,
+    ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, FloatTy, ImplHeader,
+    ImplPolarity, IntTy, ItemKey, LangItem, Mutbl, Name, PClause, PNode, PTy, PTys, PortableTys, Shape,
+    TraitDef, TraitDefaults, TraitFlags, TraitMembers, UintTy,
 };
 
 /// Lowered trait definition owned by `ImplBuckets`.
@@ -78,11 +80,9 @@ pub struct ImplBuckets<'a> {
     pub assoc_items: Map<(ItemKey, Name), AssocItem, FixedState, Alloc<'a>>,
     pub assoc_parents: Map<ItemKey, AssocParent, FixedState, Alloc<'a>>,
     pub assoc_generics: Map<(ItemKey, Name), AssocGenerics, FixedState, Alloc<'a>>,
-    /// `(trait_, shape) -> sorted, deduped impl keys` (with blanket impls pre-merged on finalize).
-    pub trait_buckets: Map<(ItemKey, Shape), AVec<'a, ItemKey>, FixedState, Alloc<'a>>,
-    /// `trait_ -> sorted, deduped blanket impl keys` (returned when `(trait_, shape)` has no
-    /// concrete bucket of its own).
-    pub trait_blankets: Map<ItemKey, AVec<'a, ItemKey>, FixedState, Alloc<'a>>,
+    /// Half-open ranges into `trait_keys`. `Shape::Param` holds the blanket-only answer.
+    trait_buckets: Map<(ItemKey, Shape), (usize, usize), FixedState, Alloc<'a>>,
+    trait_keys: AVec<'a, ItemKey>,
     /// A replay must retain the scope trait's `NoImplsOf` mark.
     pub trait_marks: Map<ItemKey, u64, FixedState, Alloc<'a>>,
     /// `(shape, member_name) -> sorted, deduped inherent associated items`.
@@ -92,10 +92,94 @@ pub struct ImplBuckets<'a> {
 }
 
 fn numeric_group(shape: Shape) -> Option<Shape> {
+    if matches!(shape, Shape::Int(_) | Shape::Uint(_)) {
+        Some(Shape::AnyInt)
+    } else if matches!(shape, Shape::Float(_)) {
+        Some(Shape::AnyFloat)
+    } else {
+        None
+    }
+}
+
+/// The index deliberately coarsens some heads. Keep the original Shape for verification.
+fn index_key(shape: Shape) -> SelfShapeKey {
+    use blaze_ty::{FloatTy as F, IntTy as I, SelfShapeKey as K, SubByteInt, UintTy as U};
     match shape {
-        Shape::Int(_) | Shape::Uint(_) => Some(Shape::AnyInt),
-        Shape::Float(_) => Some(Shape::AnyFloat),
-        _ => None,
+        Shape::Bool => K::BOOL,
+        Shape::Char => K::CHAR,
+        Shape::Int(i) => K::int(match i {
+            IntTy::Isize => I::Isize,
+            IntTy::I8 => I::I8,
+            IntTy::I16 => I::I16,
+            IntTy::I32 => I::I32,
+            IntTy::I64 => I::I64,
+            IntTy::I128 => I::I128,
+            IntTy::Bits(w) => return K::sub_byte_int(SubByteInt::signed(w.get()).expect("signed impl width")),
+        }),
+        Shape::Uint(u) => K::uint(match u {
+            UintTy::Usize => U::Usize,
+            UintTy::U8 => U::U8,
+            UintTy::U16 => U::U16,
+            UintTy::U32 => U::U32,
+            UintTy::U64 => U::U64,
+            UintTy::U128 => U::U128,
+            UintTy::Bits(w) => return K::sub_byte_int(SubByteInt::unsigned(w.get()).expect("unsigned impl width")),
+        }),
+        Shape::Float(f) => K::float(match f {
+            FloatTy::F16 => F::F16,
+            FloatTy::F32 => F::F32,
+            FloatTy::F64 => F::F64,
+            FloatTy::F128 => F::F128,
+        }),
+        Shape::Str => K::STR,
+        Shape::Never => K::NEVER,
+        Shape::Tuple(n) => K::tuple(n),
+        Shape::Record(schema, n) => K::record(schema, n),
+        Shape::Union(n) => K::union(n),
+        Shape::Ref(Mutbl::Not) => K::REF,
+        Shape::Ref(Mutbl::Mut) => K::MUT_REF,
+        Shape::OutRef => K::OUT_REF,
+        Shape::Ptr(Mutbl::Not) => K::PTR,
+        Shape::Ptr(Mutbl::Mut) => K::MUT_PTR,
+        Shape::Array => K::ARRAY,
+        Shape::Slice => K::SLICE,
+        Shape::Pat => K::PAT,
+        Shape::Adt(k) | Shape::Foreign(k) | Shape::FnDef(k) | Shape::Opaque(k) => K::nominal(item_key(k.0)),
+        Shape::FnPtr(n) => K::fn_ptr(n),
+        // Shape erases closure identity, so all closures share one nominal bucket.
+        Shape::Closure => K::nominal(item_key(0)),
+        Shape::Dynamic(_) => K::DYN_TRAIT,
+        Shape::Param => K::BLANKET,
+        Shape::AnyInt => K::ANY_INT,
+        Shape::AnyFloat => K::ANY_FLOAT,
+    }
+}
+
+/// Each unique header belongs to exactly one of the two sorted slices.
+fn merge_impls(
+    rows: &[(ItemKey, ItemKey, Shape)],
+    shape: Shape,
+    hits: ImplSlice<'_>,
+    keys: &mut AVec<'_, ItemKey>,
+) {
+    fn row_index(id: ImplId) -> usize {
+        usize::try_from(id.0).expect("bootstrap impl row index")
+    }
+
+    let mut b = 0;
+    for &id in hits.exact {
+        let (key, _, head) = rows[row_index(id)];
+        if head != shape && numeric_group(head) != Some(shape) {
+            continue;
+        }
+        while b < hits.blanket.len() && hits.blanket[b] < id {
+            keys.push(rows[row_index(hits.blanket[b])].0);
+            b += 1;
+        }
+        keys.push(key);
+    }
+    for id in &hits.blanket[b..] {
+        keys.push(rows[row_index(*id)].0);
     }
 }
 
@@ -165,8 +249,8 @@ impl<'a> ImplBuckets<'a> {
             assoc_items: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(1024) }),
             assoc_parents: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(1024) }),
             assoc_generics: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(256) }),
-            trait_buckets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
-            trait_blankets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
+            trait_buckets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            trait_keys: AVec::new_in(alloc),
             trait_marks: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
             inherent_buckets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
             inherent_blankets: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
@@ -182,7 +266,7 @@ impl<'a> ImplBuckets<'a> {
         self.traits.insert(key, def);
     }
 
-    /// Registers a lowered trait or inherent impl header and files it into its trait bucket.
+    /// Registers a lowered trait or inherent impl header.
     pub fn insert_impl(&mut self, key: ItemKey, header: LoweredImplHeader<'a>) {
         // Settling a deferred constant replays the header after finalize().
         // Refresh its types, but file each declaration only once.
@@ -190,17 +274,6 @@ impl<'a> ImplBuckets<'a> {
         let shape = header.self_shape;
         if let Some(old) = self.impls.insert(key, header) {
             assert!(old.trait_ == trait_ && old.self_shape == shape, "impl bucket changed during signature replay");
-            return;
-        }
-        if let Some(trait_) = trait_ {
-            if shape == Shape::Param {
-                push_bucket(&mut self.trait_blankets, trait_, key, self.alloc);
-            } else {
-                push_bucket(&mut self.trait_buckets, (trait_, shape), key, self.alloc);
-                if let Some(group) = numeric_group(shape) {
-                    push_bucket(&mut self.trait_buckets, (trait_, group), key, self.alloc);
-                }
-            }
         }
     }
 
@@ -240,19 +313,46 @@ impl<'a> ImplBuckets<'a> {
         self.assoc_generics.insert((trait_, name), generics);
     }
 
-    /// Merge blankets into concrete and numeric union buckets, then sort and deduplicate.
-    pub fn finalize(&mut self) {
-        for (&(trait_, _shape), list) in self.trait_buckets.iter_mut() {
-            if let Some(blankets) = self.trait_blankets.get(&trait_) {
-                list.extend_from_slice(blankets.as_slice());
+    /// Assign ordinals in checker key order, then retain only the answers World borrows.
+    fn finalize_traits(&mut self) {
+        self.trait_buckets.clear();
+        self.trait_keys.clear();
+        let mut rows = AVec::new_in(self.alloc);
+        for (&key, header) in self.impls.iter() {
+            if let Some(tr) = header.trait_ {
+                rows.push((key, tr, header.self_shape));
             }
-            list.sort_unstable();
-            list.dedup();
         }
-        for list in self.trait_blankets.values_mut() {
-            list.sort_unstable();
-            list.dedup();
+        if rows.is_empty() {
+            return;
         }
+        rows.sort_unstable_by_key(|row| row.0);
+        self.trait_keys.reserve(rows.len());
+        let mut traits: Map<ItemKey, TraitId, FixedState, Alloc<'a>> =
+            Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
+        let mut builder = TraitImplIndexBuilder::new_in(self.alloc);
+        for (i, &(_, tr, shape)) in rows.iter().enumerate() {
+            let next = TraitId(u32::try_from(traits.len()).expect("bootstrap trait ordinal"));
+            let id = *traits.entry(tr).or_insert(next);
+            let imp = ImplId(u32::try_from(i).expect("bootstrap impl ordinal"));
+            assert!(!matches!(shape, Shape::AnyInt | Shape::AnyFloat), "numeric wildcard impl head");
+            builder.insert(id, index_key(shape), imp);
+            self.trait_buckets.entry((tr, shape)).or_insert((0, 0));
+            if let Some(group) = numeric_group(shape) {
+                self.trait_buckets.entry((tr, group)).or_insert((0, 0));
+            }
+        }
+
+        let index = builder.build();
+        for (&(tr, shape), range) in self.trait_buckets.iter_mut() {
+            let start = self.trait_keys.len();
+            merge_impls(&rows, shape, index.lookup(traits[&tr], index_key(shape)), &mut self.trait_keys);
+            *range = (start, self.trait_keys.len());
+        }
+    }
+
+    pub fn finalize(&mut self) {
+        self.finalize_traits();
 
         for (&(_shape, name), list) in self.inherent_buckets.iter_mut() {
             if let Some(blankets) = self.inherent_blankets.get(&name) {
@@ -269,13 +369,12 @@ impl<'a> ImplBuckets<'a> {
 
     /// O(1) lookup for `World::impls_of(trait_, shape)`.
     pub fn impls_of(&self, trait_: ItemKey, shape: Shape) -> &[ItemKey] {
-        if let Some(list) = self.trait_buckets.get(&(trait_, shape)) {
-            return list.as_slice();
+        let range = self.trait_buckets.get(&(trait_, shape))
+            .or_else(|| self.trait_buckets.get(&(trait_, Shape::Param)));
+        match range {
+            Some(&(start, end)) => &self.trait_keys[start..end],
+            None => &[],
         }
-        if let Some(blankets) = self.trait_blankets.get(&trait_) {
-            return blankets.as_slice();
-        }
-        &[]
     }
 
     /// O(1) lookup for `World::inherent(shape, name)`.
@@ -349,24 +448,14 @@ pub fn shape_of_pty(tys: PTys<'_>, ty: PTy) -> Shape {
         PNode::Adt(k, _) => Shape::Adt(k),
         PNode::FnDef(k, _) => Shape::FnDef(k),
         PNode::FnPtr(io, _) => Shape::FnPtr(io.len.saturating_sub(1)),
-        PNode::Closure { .. } => Shape::Closure,
+        PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } => Shape::Closure,
         PNode::Opaque(k, _) => Shape::Opaque(k),
         PNode::Foreign(k) => Shape::Foreign(k),
-        PNode::Dynamic(preds) => {
-            let principal = tys.list(preds).ok().and_then(|ps| {
-                ps.iter().find_map(|&p| match tys.node(p).ok()? {
-                    PNode::ExTrait(tr, _) => Some(tr),
-                    _ => None,
-                })
-            });
-            Shape::Dynamic(principal)
-        }
+        PNode::Dynamic(preds) => Shape::Dynamic(blaze_typeck::object_principal(tys, preds)),
         PNode::Param(_)
         | PNode::Alias { .. }
         | PNode::Infer
         | PNode::Error
-        | PNode::Future(_, _, _)
-        | PNode::Coroutine { .. }
         | PNode::ConstValue { .. }
         | PNode::ConstParam(_)
         | PNode::ExTrait(_, _)

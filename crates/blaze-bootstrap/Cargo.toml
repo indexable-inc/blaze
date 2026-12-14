@@ -57,6 +57,8 @@ blaze-surface.workspace = true
 blaze-tier.workspace = true
 # Pinned sysroot toolchain manifest and pack shelf reader.
 blaze-toolchain.workspace = true
+# Trait implementation index for the checker's world.
+blaze-ty.workspace = true
 # Per-body type checker (`InferCtx`, `check`, `World`, `PortableTys`, `zir::to_typeck`)
 # without `blaze-formal`, `blaze-machine`, `blaze-lint-defs`, or `blaze-regex`.
 blaze-typeck = { path = "../blaze-typeck", default-features = false }

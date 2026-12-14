@@ -33,6 +33,7 @@ use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_scope::items_record::{ImplRow, SelfHead};
 use blaze_scope::resolve::Names;
 use blaze_surface::{FloatWidth, ImplFlags, IntWidth, UintWidth};
+use blaze_ty::{ImplId, ImplSlice, SelfShapeKey, TraitId, TraitImplIndexBuilder};
 use blaze_typeck::{AssocItem, AssocKind, FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, Shape, UintTy};
 
 use super::heads::{CoherenceMarks, HeadError, Store, Want, with_lowered};
@@ -493,14 +494,74 @@ pub(crate) fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
     })
 }
 
-/// Whether an impl whose self type has shape `of` (`None`: a blanket) answers a question about
-/// `asked`.
-fn fits(of: Option<Shape>, asked: Shape) -> bool {
-    match (of, asked) {
-        (None, _) => true,
-        (Some(Shape::Int(_) | Shape::Uint(_)), Shape::AnyInt) | (Some(Shape::Float(_)), Shape::AnyFloat) => true,
-        (Some(s), a) => s == a,
+/// Mirrors the checker's fixture. These keys narrow the search and `fits` checks collisions.
+fn index_key(shape: Shape) -> SelfShapeKey {
+    use blaze_ty::{FloatTy as F, IntTy as I, SelfShapeKey as K, SubByteInt, UintTy as U};
+    match shape {
+        Shape::Bool => K::BOOL,
+        Shape::Char => K::CHAR,
+        Shape::Int(i) => K::int(match i {
+            IntTy::Isize => I::Isize,
+            IntTy::I8 => I::I8,
+            IntTy::I16 => I::I16,
+            IntTy::I32 => I::I32,
+            IntTy::I64 => I::I64,
+            IntTy::I128 => I::I128,
+            IntTy::Bits(w) => return K::sub_byte_int(SubByteInt::signed(w.get()).expect("signed impl width")),
+        }),
+        Shape::Uint(u) => K::uint(match u {
+            UintTy::Usize => U::Usize,
+            UintTy::U8 => U::U8,
+            UintTy::U16 => U::U16,
+            UintTy::U32 => U::U32,
+            UintTy::U64 => U::U64,
+            UintTy::U128 => U::U128,
+            UintTy::Bits(w) => return K::sub_byte_int(SubByteInt::unsigned(w.get()).expect("unsigned impl width")),
+        }),
+        Shape::Float(f) => K::float(match f {
+            FloatTy::F16 => F::F16,
+            FloatTy::F32 => F::F32,
+            FloatTy::F64 => F::F64,
+            FloatTy::F128 => F::F128,
+        }),
+        Shape::Str => K::STR,
+        Shape::Never => K::NEVER,
+        Shape::Tuple(n) => K::tuple(n),
+        Shape::Record(schema, n) => K::record(schema, n),
+        Shape::Union(n) => K::union(n),
+        Shape::Ref(Mutbl::Not) => K::REF,
+        Shape::Ref(Mutbl::Mut) => K::MUT_REF,
+        Shape::OutRef => K::OUT_REF,
+        Shape::Ptr(Mutbl::Not) => K::PTR,
+        Shape::Ptr(Mutbl::Mut) => K::MUT_PTR,
+        Shape::Array => K::ARRAY,
+        Shape::Slice => K::SLICE,
+        Shape::Pat => K::PAT,
+        Shape::Adt(k) | Shape::Foreign(k) | Shape::FnDef(k) | Shape::Opaque(k) => K::nominal(blaze_typeck::infer::item_key(k.0)),
+        Shape::FnPtr(n) => K::fn_ptr(n),
+        // The checker erases closure identity.
+        Shape::Closure => K::nominal(blaze_typeck::infer::item_key(0)),
+        Shape::Dynamic(_) => K::DYN_TRAIT,
+        Shape::Param => K::BLANKET,
+        Shape::AnyInt => K::ANY_INT,
+        Shape::AnyFloat => K::ANY_FLOAT,
     }
+}
+
+/// The extra query answered by each concrete numeric head, before and after lowering.
+fn numeric_group(shape: Shape) -> Option<Shape> {
+    if matches!(shape, Shape::Int(_) | Shape::Uint(_)) {
+        Some(Shape::AnyInt)
+    } else if matches!(shape, Shape::Float(_)) {
+        Some(Shape::AnyFloat)
+    } else {
+        None
+    }
+}
+
+/// A blanket answers every query. Concrete heads must match in full or by numeric family.
+fn fits(of: Option<Shape>, asked: Shape) -> bool {
+    of.is_none_or(|head| head == asked || numeric_group(head) == Some(asked))
 }
 
 /// The shape of a primitive type's name.
@@ -1414,12 +1475,12 @@ fn coherence_wants<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, 
         Ask::Trait(t, shape) => (facts.library(keys, t).map(Want::Head), shape),
         Ask::Inherent(shape) => (None, shape),
     };
-    let nominal = match shape {
-        // An ADT's field length can itself name one of its inherent or trait associated constants.
-        // The declaration (`Want::Head`) already supplies its marks before those fields have types.
-        Shape::Adt(k) => facts.library(keys, k).map(Want::Head),
-        Shape::Dynamic(Some(k)) if matches!(ask, Ask::Inherent(_)) => facts.library(keys, k).map(Want::Head),
-        _ => None,
+    // An ADT's field length can itself name one of its inherent or trait associated constants.
+    // The declaration (`Want::Head`) already supplies its marks before those fields have types.
+    let nominal = if let (Shape::Adt(k), _) | (Shape::Dynamic(Some(k)), Ask::Inherent(_)) = (shape, ask) {
+        facts.library(keys, k).map(Want::Head)
+    } else {
+        None
     };
     [trait_, nominal]
 }
@@ -1550,7 +1611,8 @@ fn inherent_crates<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, 
         Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Uint(_) | Shape::Float(_) | Shape::AnyInt | Shape::AnyFloat | Shape::Str | Shape::Never | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_) | Shape::Slice | Shape::Array | Shape::Ptr(_) | Shape::Ref(_) | Shape::FnPtr(_) => {
             return Homes::one(Home::Incoherent);
         }
-        _ => return Homes::ANY,
+        Shape::OutRef | Shape::FnDef(_) | Shape::Closure | Shape::Param | Shape::Opaque(_)
+        | Shape::Pat | Shape::Foreign(_) | Shape::Dynamic(None) => return Homes::ANY,
     };
     let Some(lib) = facts.library(keys, nominal) else { return Homes::ANY };
     match marks {
@@ -1561,16 +1623,6 @@ fn inherent_crates<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, 
     match facts.crate_of(lib) {
         Some(c) => Homes::one(Home::In(c, None)),
         None => Homes::ANY,
-    }
-}
-
-/// Whether a negative impl filed at `filed` (`None`: any self type) can answer a question at
-/// `asked`: as the positive buckets are filed (`put`), a blanket one always, one at a shape
-/// for that shape, an integer or float one for `{integer}` or `{float}`.
-fn negative_fits(filed: Option<Shape>, asked: Shape) -> bool {
-    match filed {
-        None => true,
-        Some(s) => s == asked || (asked == Shape::AnyInt && matches!(s, Shape::Int(_) | Shape::Uint(_))) || (asked == Shape::AnyFloat && matches!(s, Shape::Float(_))),
     }
 }
 
@@ -2300,10 +2352,8 @@ impl BucketIndex {
             match filed {
                 Filed::Trait(tr, Some(s), _) => {
                     push(&mut b.by_shape, (tr, s), key);
-                    match s {
-                        Shape::Int(_) | Shape::Uint(_) => push(&mut b.by_shape, (tr, Shape::AnyInt), key),
-                        Shape::Float(_) => push(&mut b.by_shape, (tr, Shape::AnyFloat), key),
-                        _ => {}
+                    if let Some(group) = numeric_group(s) {
+                        push(&mut b.by_shape, (tr, group), key);
                     }
                 }
                 Filed::Trait(tr, None, _) => push(&mut b.any, tr, key),
@@ -2327,10 +2377,8 @@ impl BucketIndex {
                         (true, None) => b.unread_any.push(key),
                         (true, Some(s)) => {
                             push(&mut b.unread_by_shape, s, key);
-                            match s {
-                                Shape::Int(_) | Shape::Uint(_) => push(&mut b.unread_by_shape, Shape::AnyInt, key),
-                                Shape::Float(_) => push(&mut b.unread_by_shape, Shape::AnyFloat, key),
-                                _ => {}
+                            if let Some(group) = numeric_group(s) {
+                                push(&mut b.unread_by_shape, group, key);
                             }
                         }
                     }
@@ -2432,7 +2480,7 @@ impl BucketIndex {
     pub fn negative_of(&self, trait_: ItemKey, shape: Shape, home: Homes) -> blaze_own::Vec<LibKey, blaze_own::Alloc<'static>> {
         let mut out = blaze_own::Vec::new_in(self.work_alloc());
         let filed = self.negative.get().0.get(&trait_).map_or(&[][..], |v| v.as_slice());
-        out.extend(filed.iter().filter(|(_, at)| negative_fits(*at, shape)).map(|(k, _)| *k));
+        out.extend(filed.iter().filter(|(_, at)| fits(*at, shape)).map(|(k, _)| *k));
         self.keep_home(&mut out, home);
         out.sort_unstable();
         out
@@ -2530,8 +2578,11 @@ impl Buckets {
             return Ok(());
         }
         let view = store.tys.view();
-        let mut pairs = Covariant::new(CapVec::new(), self.alloc);
-        // Candidates come sorted, so the first failed one is the least key.
+        let work_alloc = store.work_alloc();
+        let mut rows = Covariant::new(CapVec::new(), work_alloc);
+        let mut builder = TraitImplIndexBuilder::new_in(work_alloc);
+        // Both callers sort and deduplicate library keys. checker_of reads their big-endian
+        // prefix, so row ordinals preserve checker-key order across exact and blanket runs.
         let mut first_failed = None;
         let mut used_provisional = false;
         {
@@ -2544,7 +2595,8 @@ impl Buckets {
                     first_failed = first_failed.or(Some(k));
                     continue;
                 }
-                let (h, provisional) = store.impl_or_provisional(checker_of(k)).ok_or(Unfilled::Impl(k))?;
+                let key = checker_of(k);
+                let (h, provisional) = store.impl_or_provisional(key).ok_or(Unfilled::Impl(k))?;
                 if provisional {
                     used_provisional = true;
                 }
@@ -2555,18 +2607,41 @@ impl Buckets {
                     first_failed = first_failed.or(Some(k));
                     continue;
                 }
-                if h.trait_ == Some(trait_) && fits(shape_of(view, h.self_ty), shape) {
-                    let fp = blaze_typeck::infer::fingerprint_portable_impl(view, h.self_ty, h.trait_args.list());
-                    with alloc = self.alloc { pairs.push((checker_of(k), fp)); }
+                if h.trait_ == Some(trait_) {
+                    let head = shape_of(view, h.self_ty);
+                    let id = ImplId(u32::try_from(rows.len()).expect("trait answer impl ordinal exceeds u32"));
+                    match head {
+                        Some(s) => builder.insert(TraitId(0), index_key(s), id),
+                        None => builder.insert_blanket(TraitId(0), id),
+                    }
+                    with alloc = work_alloc { rows.push((key, head, h)); }
                 }
             }
         }
-        pairs.sort_unstable_by_key(|&(k, _)| k);
-        let mut got = blaze_own::Vec::with_capacity_in(pairs.len(), self.alloc);
-        let mut fps = blaze_own::Vec::with_capacity_in(pairs.len(), self.alloc);
-        for &(k, fp) in pairs.iter() {
-            got.push(k);
-            fps.push(fp);
+        let index = builder.build();
+        let ImplSlice { exact, blanket } = index.lookup(TraitId(0), index_key(shape));
+        let capacity = exact.len() + blanket.len();
+        let mut got = blaze_own::Vec::with_capacity_in(capacity, self.alloc);
+        let mut fps = blaze_own::Vec::with_capacity_in(capacity, self.alloc);
+        let row = |id: ImplId| rows[usize::try_from(id.0).expect("trait answer impl ordinal exceeds usize")];
+        let mut emit = |id: ImplId| {
+            let (key, _, h) = row(id);
+            got.push(key);
+            fps.push(blaze_typeck::infer::fingerprint_portable_impl(view, h.self_ty, h.trait_args.list()));
+        };
+        let mut b = 0;
+        for &id in exact {
+            if !fits(row(id).1, shape) {
+                continue;
+            }
+            while b < blanket.len() && blanket[b] < id {
+                emit(blanket[b]);
+                b += 1;
+            }
+            emit(id);
+        }
+        for &id in &blanket[b..] {
+            emit(id);
         }
         // The gap and fingerprints first: a reader asks `trait_gap` / `impl_fingerprints`
         // once `answers` is populated.
