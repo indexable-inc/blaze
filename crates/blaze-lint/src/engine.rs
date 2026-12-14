@@ -18,19 +18,19 @@ use crate::sequences::{
     SAW_COMPILE_PAT, SAW_FMT_MAGIC, SAW_HASH, SAW_IO, SAW_LEN, SAW_LINEAR_OP, SAW_LIT,
     SAW_MAP_SET, SAW_MATCH, SAW_MUT, SAW_QUERY, SAW_SEQ, SAW_TOO_MANY_ARGS, SAW_USE, SAW_VEC,
     SAW_ZIP, SEP, SEQ_DFA, SEQ_TOK_LEN, SEQ_WORD_COUNT, SEQS, W_ALLOC, W_ALLOC_TYPE, W_ALLOW,
-    W_ARC, W_AS, W_ASM, W_AVEC, W_BLAZE_SYS, W_BLOCK_ON, W_BOX, W_BREAK, W_CLONE, W_COLLECT,
+    W_ARC, W_AS, W_ASM, W_BLAZE_SYS, W_BLOCK_ON, W_BREAK, W_CLONE,
     W_CONST, W_CRATE, W_EXPECT, W_EXPORT_NAME, W_EXTERN, W_FALSE, W_FILE, W_FIND, W_FN, W_FOR,
     W_GET, W_GLOBAL, W_GLOBAL_ASM, W_GLOBAL_FN, W_IMPL, W_IN, W_INSTANT, W_IS_SOME_AND, W_JOIN,
-    W_LEAK, W_LEN, W_LET, W_LIBC, W_LINKED_LIST, W_LINK_SECTION, W_LOCK, W_LOOP, W_MATCH, W_MOD,
-    W_MUT, W_MUTEX, W_NAKED_ASM, W_NO_MANGLE, W_ORDERING, W_PROC_MACRO, W_PROC_MACRO_ATTRIBUTE,
-    W_PROC_MACRO_DERIVE, W_RECV, W_REF, W_RETURN, W_RUSTIX, W_RWLOCK, W_SELF, W_SEQCST, W_SOME,
+    W_LEAK, W_LEN, W_LET, W_LIBC, W_LINK_SECTION, W_LOCK, W_LOOP, W_MATCH, W_MOD,
+    W_MUT, W_NAKED_ASM, W_NO_MANGLE, W_ORDERING, W_PROC_MACRO, W_PROC_MACRO_ATTRIBUTE,
+    W_PROC_MACRO_DERIVE, W_RECV, W_REF, W_RETURN, W_RUSTIX, W_SELF, W_SEQCST, W_SOME,
     W_STARTS_WITH, W_STD, W_STRING, W_STRUCT, W_SYSTEM_TIME, W_THREAD_LOCAL, W_TRAIT, W_TRUE,
-    W_TRY_INTO, W_TYPE, W_UNIQ, W_UNSAFE, W_UNWRAP, W_USE, W_VEC, W_WAIT, W_WHILE, W_ZIP,
+    W_TRY_INTO, W_TYPE, W_UNIQ, W_UNSAFE, W_UNWRAP, W_USE, W_VEC, W_WAIT, W_WHILE,
     WC_COLLECTION, WC_DECL_INTRO, WC_DEFINING, WC_DISPATCHED, WC_IO_MODULE, WC_IO_TYPE,
     WC_LOCK_TYPE, WC_MOD_ALLOC_LOOP, WC_MOD_ANY, WC_MOD_COLLECT, WC_MOD_COMPILE_PAT,
     WC_MOD_CORE_ASSERT, WC_MOD_DISCARDED, WC_MOD_FREESTANDING, WC_MOD_HOST_TARGET,
     WC_MOD_PTR_CHASE, WC_MOD_SHARED_LOCK, WC_MOD_SPELLING_KW, WC_MOD_SPELLING_METHOD,
-    WC_MOD_SWALLOWED_ERROR, WC_MOD_WILDCARD_IR, WC_MOD_ZIP,
+    WC_MOD_STORE_DROP, WC_MOD_SWALLOWED_ERROR, WC_MOD_WILDCARD_IR, WC_MOD_ZIP,
     WC_PRINT_MACRO, WC_RENAME, WC_SANS_IO, WC_STATIC, WORD_CLASS, WORD_MASK, WORD_TRIGGERS,
     lookup_word_in,
 };
@@ -93,6 +93,47 @@ pub(crate) enum K {
     /// A child item's range, left out of this item's own bytes.
     Hole,
     Other,
+}
+
+/// Map non-trivia lexer tokens to the kinds shared by the lint passes.
+#[inline]
+pub(crate) fn token_kind(kind: TokenKind) -> K {
+    match kind {
+        TokenKind::Ident => K::Ident,
+        TokenKind::RawIdent | TokenKind::ForcedKeywordIdent => K::Raw,
+        TokenKind::Lifetime { .. } | TokenKind::RawLifetime => K::Life,
+        TokenKind::Literal { kind: LiteralKind::Int { .. }, .. } => K::Int,
+        TokenKind::Literal { kind: LiteralKind::Float { .. }, .. } => K::Float,
+        TokenKind::Literal { .. } => K::Lit,
+        TokenKind::Semi => K::P(b';'),
+        TokenKind::Comma => K::P(b','),
+        TokenKind::Dot => K::P(b'.'),
+        TokenKind::OpenParen => K::P(b'('),
+        TokenKind::CloseParen => K::P(b')'),
+        TokenKind::OpenBrace => K::P(b'{'),
+        TokenKind::CloseBrace => K::P(b'}'),
+        TokenKind::OpenBracket => K::P(b'['),
+        TokenKind::CloseBracket => K::P(b']'),
+        TokenKind::At => K::P(b'@'),
+        TokenKind::Pound => K::P(b'#'),
+        TokenKind::Tilde => K::P(b'~'),
+        TokenKind::Question => K::P(b'?'),
+        TokenKind::Colon => K::P(b':'),
+        TokenKind::Dollar => K::P(b'$'),
+        TokenKind::Eq => K::P(b'='),
+        TokenKind::Bang => K::P(b'!'),
+        TokenKind::Lt => K::P(b'<'),
+        TokenKind::Gt => K::P(b'>'),
+        TokenKind::Minus => K::P(b'-'),
+        TokenKind::And => K::P(b'&'),
+        TokenKind::Or => K::P(b'|'),
+        TokenKind::Plus => K::P(b'+'),
+        TokenKind::Star => K::P(b'*'),
+        TokenKind::Slash => K::P(b'/'),
+        TokenKind::Caret => K::P(b'^'),
+        TokenKind::Percent => K::P(b'%'),
+        _ => K::Other,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -861,6 +902,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 // These parser tokens group source that the lint lexer reads one lexeme at a time.
                 SyntaxKind::FRONTMATTER | SyntaxKind::SHEBANG => self.lex_run(start as usize, end as usize, st),
+                // A grouped operator such as `..=` must yield the same touching single-byte
+                // punctuation tokens as the source pass, including their individual spans.
+                _ if end.saturating_sub(start) > 1 && kind.is_punct() => self.lex_run(start as usize, end as usize, st),
                 _ => {
                     let text = &self.bytes[start as usize..end as usize];
                     let k = match kind {
@@ -920,40 +964,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     continue;
                 }
                 TokenKind::Eof => break,
-                TokenKind::Ident => K::Ident,
-                TokenKind::RawIdent | TokenKind::ForcedKeywordIdent => K::Raw,
-                TokenKind::Lifetime { .. } | TokenKind::RawLifetime => K::Life,
-                TokenKind::Literal { kind: LiteralKind::Int { .. }, .. } => K::Int,
-                TokenKind::Literal { kind: LiteralKind::Float { .. }, .. } => K::Float,
-                TokenKind::Literal { .. } => K::Lit,
-                TokenKind::Semi => K::P(b';'),
-                TokenKind::Comma => K::P(b','),
-                TokenKind::Dot => K::P(b'.'),
-                TokenKind::OpenParen => K::P(b'('),
-                TokenKind::CloseParen => K::P(b')'),
-                TokenKind::OpenBrace => K::P(b'{'),
-                TokenKind::CloseBrace => K::P(b'}'),
-                TokenKind::OpenBracket => K::P(b'['),
-                TokenKind::CloseBracket => K::P(b']'),
-                TokenKind::At => K::P(b'@'),
-                TokenKind::Pound => K::P(b'#'),
-                TokenKind::Tilde => K::P(b'~'),
-                TokenKind::Question => K::P(b'?'),
-                TokenKind::Colon => K::P(b':'),
-                TokenKind::Dollar => K::P(b'$'),
-                TokenKind::Eq => K::P(b'='),
-                TokenKind::Bang => K::P(b'!'),
-                TokenKind::Lt => K::P(b'<'),
-                TokenKind::Gt => K::P(b'>'),
-                TokenKind::Minus => K::P(b'-'),
-                TokenKind::And => K::P(b'&'),
-                TokenKind::Or => K::P(b'|'),
-                TokenKind::Plus => K::P(b'+'),
-                TokenKind::Star => K::P(b'*'),
-                TokenKind::Slash => K::P(b'/'),
-                TokenKind::Caret => K::P(b'^'),
-                TokenKind::Percent => K::P(b'%'),
-                _ => K::Other,
+                kind => token_kind(kind),
             };
             self.push_token(k, start, end, st);
         }
@@ -2105,6 +2116,24 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 W_FN => {
                     self.fn_word(i, t);
+                    if self.saw & crate::sequences::SAW_KEY_BUILDER != 0
+                        && !t.in_attr()
+                        && rules.runs(Rule::IncompleteKeyHashDestructure)
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink {
+                            cands: self.cands,
+                            template: Template::IncompleteKeyHashDestructure,
+                            alloc,
+                        };
+                        crate::rules::incomplete_key_hash_destructure::check_fn(&view, &mut sink, i);
+                    }
                     // `fn_word` reads the signature for each of these rules that runs.
                     for rule in [Rule::Allocs, Rule::Untyped, Rule::Recursion] {
                         if rules.runs(rule) {
@@ -2572,6 +2601,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::WildcardInIrMatch, alloc };
                     let saw_marker = self.saw & crate::sequences::SAW_EXHAUSTIVE_IR != 0;
                     crate::rules::wildcard_in_ir_match::check_match(&view, i, saw_marker, &mut sink);
+                }
+                if class & WC_MOD_STORE_DROP != 0 && !t.in_attr() && rules.runs(Rule::SilentStoreErrorDrop) {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SilentStoreErrorDrop, alloc };
+                    crate::rules::silent_store_error_drop::check_word(&view, i, &mut sink);
                 }
                 if (class & WC_MOD_SWALLOWED_ERROR) != 0 && rules.runs(Rule::SwallowedErrorCause) {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SwallowedErrorCause, alloc };

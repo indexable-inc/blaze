@@ -58,6 +58,7 @@ pub mod dup;
 mod engine;
 mod fix;
 mod linear_in_loop;
+mod loop_tokens;
 mod marks;
 mod message;
 pub mod pgo;
@@ -576,6 +577,10 @@ pub enum Rule {
     /// in Blaze editions (machine-applicable autofix): `blaze::redundant_auto_derive`,
     /// redundant_auto_derive.rs.
     RedundantAutoDerive = 112,
+    /// A store failure discarded or silently treated as a cache miss.
+    SilentStoreErrorDrop = 113,
+    /// Rest pattern hides fields from a cache-key digest.
+    IncompleteKeyHashDestructure = 114,
 }
 
 impl Rule {
@@ -606,6 +611,7 @@ impl Rule {
     /// Every rule, by id: the built-in rules and the module rules (rules.rs `MODULES`), each at
     /// `id - 1` (the module rules hold 49..57; the built-in rules added after them go on at 58).
     pub const ALL: [Rule; Rule::COUNT] = {
+        assert!(Rule::COUNT < u128::BITS as usize, "rule ids must fit in RuleSet, with bit zero reserved");
         let mut all = [Rule::Casts; Rule::COUNT];
         let mut filled = [false; Rule::COUNT];
         let mut b = 0;
@@ -890,7 +896,10 @@ impl Rule {
             return module.version;
         }
         match self {
-            Rule::AmbientHeap | Rule::AmbientHasher | Rule::MaxComplexityAttr => 2,
+            Rule::AmbientHeap | Rule::AmbientHasher | Rule::UnusedMut | Rule::UnusedImport | Rule::HeapLeak => 2,
+            // Repeat-array bounds affect every consumer of the complexity loop frames.
+            Rule::LinearInLoop | Rule::QuadraticLoopOp | Rule::InterleavedBumpVecPush => 2,
+            Rule::MaxComplexityAttr => 3,
             _ => 1,
         }
     }
@@ -1202,6 +1211,10 @@ pub enum Template {
     DuplicateContainer = 1107,
     ChainedStrMatch = 1108,
     RedundantAutoDerive = 1112,
+    /// A discarded store result or an error converted to a cache miss.
+    SilentStoreErrorDrop = 1113,
+    /// The `..` that omits fields from a cache-key input pattern.
+    IncompleteKeyHashDestructure = 1114,
 }
 
 impl Template {
@@ -2122,7 +2135,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 43] = [
+    pub const EDITION: [Rule; 45] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2161,6 +2174,8 @@ impl Step {
         Rule::PreferExpectOverAllow,
         Rule::WildcardInIrMatch,
         Rule::SwallowedErrorCause,
+        Rule::SilentStoreErrorDrop,
+        Rule::IncompleteKeyHashDestructure,
         Rule::BlazeEditionAsCast,
         Rule::InterleavedBumpVecPush,
         Rule::QuadraticLoopOp,
@@ -2220,6 +2235,8 @@ impl Step {
                 .with(Rule::PreferExpectOverAllow)
                 .with(Rule::WildcardInIrMatch)
                 .with(Rule::SwallowedErrorCause)
+                .with(Rule::SilentStoreErrorDrop)
+                .with(Rule::IncompleteKeyHashDestructure)
                 .with(Rule::BlazeEditionAsCast)
                 .with(Rule::ChainedStrMatch)
                 .with(Rule::InterleavedBumpVecPush)
@@ -2259,6 +2276,7 @@ impl Step {
             .with(Rule::PreferExpectOverAllow, Level::Error)
             .with(Rule::WildcardInIrMatch, Level::Error)
             .with(Rule::SwallowedErrorCause, Level::Error)
+            .with(Rule::IncompleteKeyHashDestructure, Level::Error)
             .with(Rule::BlazeEditionAsCast, Level::Error)
             .with(Rule::InterleavedBumpVecPush, Level::Error)
             .with(Rule::QuadraticLoopOp, Level::Error)

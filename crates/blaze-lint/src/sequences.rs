@@ -117,7 +117,7 @@ pub(crate) const WORDS: &[&str] = &[
     "matches", "ends_with", "strip_prefix", "strip_suffix",
     // `linear_in_loop`
     "insert_shift", "remove_shift", "insert_slice_shift", "try_insert_slice_shift", "rposition",
-    "any", "scan_for",
+    "any", "scan_for", "try_insert_shift", "rfind", "find_map", "all",
     // `pointer_chasing_collection`
     "LinkedList",
     // Fast-path lex/attribute/fmt-idiom/loop triggers (eliminates string checks on hot paths)
@@ -130,7 +130,7 @@ pub(crate) const WORDS: &[&str] = &[
     "option_env", "MaybeUninit", "replace", "from_mode", "splitn", "step_by", "skip",
     "resize", "OpenOptions",
     // IR exhaustiveness and error provenance.
-    "exhaustive_ir", "map_err",
+    "exhaustive_ir", "map_err", "ignored", "Source",
 ];
 
 const _: () = {
@@ -503,6 +503,7 @@ pub(crate) const WC_MOD_COLLECT: u64 = 1 << 21;
 pub(crate) const WC_DECL_INTRO: u64 = 1 << 22;
 pub(crate) const WC_MOD_WILDCARD_IR: u64 = 1 << 23;
 pub(crate) const WC_MOD_SWALLOWED_ERROR: u64 = 1 << 24;
+pub(crate) const WC_MOD_STORE_DROP: u64 = 1 << 25;
 pub(crate) const WC_MOD_ANY: u64 = WC_MOD_DISCARDED
     | WC_MOD_HOST_TARGET
     | WC_MOD_CORE_ASSERT
@@ -516,7 +517,8 @@ pub(crate) const WC_MOD_ANY: u64 = WC_MOD_DISCARDED
     | WC_MOD_ZIP
     | WC_MOD_COLLECT
     | WC_MOD_WILDCARD_IR
-    | WC_MOD_SWALLOWED_ERROR;
+    | WC_MOD_SWALLOWED_ERROR
+    | WC_MOD_STORE_DROP;
 
 /// Bitmask of trigger tokens observed during `Pass::lex_run` (64 bits), allowing optional passes
 /// and fused checks to skip in O(1) when their trigger token never appeared in the unit.
@@ -556,6 +558,7 @@ pub(crate) const SAW_ZIP: u64 = 1 << 32;
 pub(crate) const SAW_COMPILE_PAT: u64 = 1 << 33;
 pub(crate) const SAW_COLLECT: u64 = 1 << 34;
 pub(crate) const SAW_EXHAUSTIVE_IR: u64 = 1 << 35;
+pub(crate) const SAW_KEY_BUILDER: u64 = 1 << 36;
 
 /// Word indices in [`WORDS`] for O(1) integer dispatch without string comparisons.
 pub(crate) const W_USE: u16 = word("use");
@@ -650,12 +653,7 @@ pub(crate) const W_SHARED_BUMP: u16 = word("SharedBump");
 pub(crate) const W_ROOT: u16 = word("Root");
 pub(crate) const W_CONST: u16 = word("const");
 pub(crate) const W_MATCHES: u16 = word("matches");
-pub(crate) const W_MUTEX: u16 = word("Mutex");
-pub(crate) const W_RWLOCK: u16 = word("RwLock");
-pub(crate) const W_CONDVAR: u16 = word("Condvar");
 pub(crate) const W_LOCK_TYPE: u16 = word("Lock");
-pub(crate) const W_READ_LOCK: u16 = word("ReadLock");
-pub(crate) const W_RANKED_LOCK: u16 = word("RankedLock");
 pub(crate) const W_TRY_LOCK: u16 = word("try_lock");
 pub(crate) const W_READ: u16 = word("read");
 pub(crate) const W_TRY_READ: u16 = word("try_read");
@@ -675,11 +673,8 @@ pub(crate) const W_ITER_MUT: u16 = word("iter_mut");
 pub(crate) const W_INTO_ITER: u16 = word("into_iter");
 pub(crate) const W_BREAK: u16 = word("break");
 pub(crate) const W_RETURN: u16 = word("return");
-pub(crate) const W_ELSE: u16 = word("else");
 pub(crate) const W_PUB: u16 = word("pub");
 pub(crate) const W_MIN: u16 = word("min");
-pub(crate) const W_ZIP: u16 = word("zip");
-pub(crate) const W_COLLECT: u16 = word("collect");
 
 const fn mark_all(table: &mut [u64; WORDS.len()], words: &[&str], bit: u64) {
     let mut at = 0;
@@ -751,6 +746,7 @@ pub(crate) const WORD_CLASS: [u64; WORDS.len()] = {
     mark_all(&mut table, &["collect"], WC_MOD_COLLECT);
     mark_all(&mut table, &["match"], WC_MOD_WILDCARD_IR);
     mark_all(&mut table, &["map_err", "Err"], WC_MOD_SWALLOWED_ERROR);
+    mark_all(&mut table, &["ok", "_", "Err", "ignored"], WC_MOD_STORE_DROP);
     let mut at = 0;
     while at < RENAMES.len() {
         table[word(RENAMES[at].old) as usize] |= WC_RENAME;
@@ -787,6 +783,7 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
     mark_all(&mut table, &["const"], SAW_CONST);
     mark_all(&mut table, &["Duration"], SAW_DURATION);
     mark_all(&mut table, &["Hasher", "ContentId", "blake3", "Digest"], SAW_DIGEST);
+    mark_all(&mut table, &["Hasher", "ContentId", "Source"], SAW_KEY_BUILDER);
     mark_all(
         &mut table,
         &["ByHash", "HashMap", "BTreeMap", "UnmanagedMap", "FrameMap", "HashSet", "UnmanagedSet", "FrameSet"],
@@ -799,6 +796,7 @@ pub(crate) const WORD_TRIGGERS: [u64; WORDS.len()] = {
         &[
             "insert", "remove", "contains", "find", "position", "insert_shift", "remove_shift",
             "insert_slice_shift", "try_insert_slice_shift", "rposition", "any", "scan_for",
+            "try_insert_shift", "rfind", "find_map", "all",
         ],
         SAW_LINEAR_OP,
     );

@@ -11,7 +11,7 @@
 
 use crate::engine::K;
 use crate::rules::fmt_idiom::string_or_bytes_content;
-use crate::rules::{Kind, Module, SPELLING_TABLE, Sink, View};
+use crate::rules::{Kind, Module, Sink, View};
 use crate::sequences::{W_FN, W_IMPL, W_MATCH};
 use crate::{Rule, Template, TestBits};
 

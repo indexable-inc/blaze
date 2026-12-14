@@ -24,8 +24,7 @@ use crate::rules::func_scan::{
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close, path_start};
 use crate::rules::{Kind, Module, Sink, View, nested_item_end};
 use crate::sequences::{
-    W_FORMAT, W_NEW, W_TO_OWNED, W_TO_STRING, W_TO_VEC, W_WITH_CAPACITY, WC_MOD_ALLOC_LOOP,
-    WORD_CLASS,
+    W_FORMAT, W_NEW, W_TO_OWNED, W_TO_STRING, W_TO_VEC, W_WITH_CAPACITY,
 };
 use crate::{Rule, Template, TestBits};
 

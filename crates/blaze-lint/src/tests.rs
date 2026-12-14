@@ -62,6 +62,7 @@ fn walk_visits_every_token_once() {
         "mod m {\n",
         "    use api::{Thing, Missing};\n",
         "    fn cached_child() {}\n",
+        "    fn digest(i: Inputs) -> ContentId { let Inputs { x, .. } = i; let _ = store.put(x); hash(x) }\n",
         "    fn demo(io: &Io, thing: Thing) {\n",
         "        let mut n = 0; bump(&uniq n);\n",
         "        let a = Vec::new(); let b = Vec::new(); let c = Vec::new();\n",
@@ -79,7 +80,10 @@ fn walk_visits_every_token_once() {
     let item = crate::lint_in_scratch(&RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut out).unwrap();
     assert!(item.tokens > 0);
     assert_eq!(item.walk_visits, item.tokens as usize + holes.len());
-    for rule in [Rule::MutForUniqBorrow, Rule::IoRef, Rule::ParallelVecs, Rule::LinearInLoop, Rule::RawThreadMath] {
+    for rule in [
+        Rule::MutForUniqBorrow, Rule::IoRef, Rule::ParallelVecs, Rule::LinearInLoop, Rule::RawThreadMath,
+        Rule::SilentStoreErrorDrop, Rule::IncompleteKeyHashDestructure,
+    ] {
         assert!(out.list.iter().any(|finding| finding.template.rule() == rule), "missing {}", rule.name());
     }
 
@@ -738,10 +742,17 @@ fn new_rules_are_off_until_named() {
 }
 
 #[test]
-fn ir_and_error_cause_rules_are_registered_with_deny_defaults() {
+fn strict_module_rules_are_registered_with_deny_defaults() {
     for (rule, template, id, name, lint) in [
         (Rule::WildcardInIrMatch, Template::WildcardInIrMatch, 99, "wildcard-in-ir-match", "wildcard_in_ir_match"),
         (Rule::SwallowedErrorCause, Template::SwallowedErrorCause, 100, "swallowed-error-cause", "swallowed_error_cause"),
+        (
+            Rule::IncompleteKeyHashDestructure,
+            Template::IncompleteKeyHashDestructure,
+            114,
+            "incomplete-key-hash-destructure",
+            "incomplete_key_hash_destructure",
+        ),
     ] {
         assert_eq!(rule.id(), id);
         assert_eq!(template as u16, id + crate::rules::TEMPLATE_BASE);
@@ -754,6 +765,37 @@ fn ir_and_error_cause_rules_are_registered_with_deny_defaults() {
             assert_eq!(step.rules().runs(rule), matches!(step, Step::Edition | Step::Strict));
             assert_eq!(step.levels().of(rule), Level::Error);
         }
+    }
+}
+
+#[test]
+fn store_and_key_levels_follow_root_marks_and_render_module_messages() {
+    let store = Rule::SilentStoreErrorDrop;
+    let key = Rule::IncompleteKeyHashDestructure;
+    assert_eq!(store.id(), 113);
+    assert_eq!(Template::SilentStoreErrorDrop.rule(), store);
+    assert_eq!(Rule::from_name("silent-store-error-drop"), Some(store));
+    assert_eq!(Rule::from_lint("silent_store_error_drop"), Some(store));
+    for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+        assert_eq!(step.rules().runs(store), matches!(step, Step::Edition | Step::Strict));
+        assert_eq!(step.levels().of(store), Level::Advice);
+    }
+    let marks = RootMarks::read(
+        "#![deny(blaze::silent_store_error_drop)]\n#![warn(blaze::incomplete_key_hash_destructure)]",
+    );
+    let rules = marks.rules(Step::Rust.rules());
+    let levels = marks.levels(Step::Rust.levels());
+    assert_eq!(levels.of(store), Level::Error);
+    assert_eq!(levels.of(key), Level::Advice);
+    let text = "fn f() -> ContentId { let Inputs { x, .. } = i; let _ = store.put(x); digest(x) }";
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let unit = Unit { text, holes: &[], scope: FILE };
+    assert!(lint(&rules, &unit, alloc, &mut out).is_ok());
+    assert_eq!(out.list.len(), 2);
+    for (rule, phrase) in [(store, "store result"), (key, "cache key")] {
+        let finding = out.list.iter().find(|f| f.template.rule() == rule).expect("module finding");
+        assert!(message(&rules, text, &out, finding).as_str().contains(phrase));
     }
 }
 
@@ -1590,12 +1632,22 @@ pub(super) fn parsed_zir<'a>(text: &str, alloc: Alloc<'a>) -> LinearGuard<ZirFil
 
 #[test]
 fn zir_tokens_match_text_lint_around_item_holes() {
-    let text = "#![no_std]\nmod μ {\n    /// A documented item.\n    fn f() {\n        todo /* trivia */ !();\n    }\n    // alloc: after the child\n}\n";
+    let text = concat!(
+        "#![no_std]\nmod μ {\n    /// A documented item.\n",
+        "    fn f(inputs: Inputs) -> ids::ContentId {\n",
+        "        let crate::keys::Inputs { tag, n, .. } = inputs;\n",
+        "        let value = match store.read(n) { Err(_) => None, Ok(x) => x };\n",
+        "        match tag { ZirTag::Bind if n != 0 => digest(0..=n, value), _ => todo /* trivia */ !() }\n",
+        "    }\n    // alloc: after the child\n}\n",
+    );
     let alloc = blaze_own::testing::heap().alloc();
     let zir = parsed_zir(text, alloc);
     let view = zir.view();
     let units = Units::plan_zir(view, alloc).expect("plan ZIR fixture");
-    let rules = RuleSet::only(&[Rule::Allocs, Rule::LeftUndone]);
+    let rules = RuleSet::only(&[
+        Rule::Allocs, Rule::LeftUndone, Rule::IncompleteKeyHashDestructure, Rule::SilentStoreErrorDrop,
+        Rule::WildcardInIrMatch,
+    ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
     let mut actual = Findings::new_in(alloc);
@@ -1606,6 +1658,9 @@ fn zir_tokens_match_text_lint_around_item_holes() {
     zir_run.expect("lint fixture from ZIR tokens");
     assert!(expected.list.iter().any(|finding| finding.template == Template::UndoneTodo));
     assert!(expected.list.iter().any(|finding| finding.template == Template::AllocComment));
+    for template in [Template::IncompleteKeyHashDestructure, Template::SilentStoreErrorDrop, Template::WildcardInIrMatch] {
+        assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
+    }
     assert_eq!(&*actual.list, &*expected.list);
 }
 
@@ -2925,6 +2980,7 @@ fn unused_import_minimizes_and_autofixes() {
         "pub use bstd::io::Io;\nfn f() {}\n",
         "pub(crate) use bstd::io::Io;\nfn f() {}\n",
         "use core::fmt::Write as _;\nfn f() {}\n",
+        "use a::{self as module};\nfn f() { module::run(); }\n",
         "use bstd::io::*;\nfn f() {}\n",
         "#[cfg(unix)]\nuse bstd::io::Io;\nfn f() {}\n",
         "#[allow(unused_imports)]\nuse bstd::io::Io;\nfn f() {}\n",
@@ -2961,6 +3017,8 @@ fn unused_mut_autofixes_and_preserves_mutations() {
     for mutated in [
         "fn f() { let mut x = 0; x = 1; }",
         "fn f() { let mut x = 0; x += 1; }",
+        "fn f() { let mut x = 0; r#x += 1; }",
+        "fn f() { if let mut x = 0 { x += 1; }; }",
         "fn f() { let mut x = 0; take(&mut x); }",
         "fn f() { let mut v = Vec::new(); v.push(1); }",
         "fn f() { let mut a = [0; 4]; a[0] = 1; }",
@@ -2990,6 +3048,7 @@ fn heap_leak_flags_leak_and_allows_root_and_bump() {
     assert_eq!(found(&only, "fn f() { let _ = Vec::leak(v); }", FILE), [("heap-leak", "Vec::leak")]);
 
     none(rule, &[
+        "::leak(x);",
         "fn f(frame: &Frame) { let _ = v.into_bump_slice(); }",
         "fn f(frame: &Frame) { let _ = s.into_bump_str(); }",
         "fn f(root: Root) { let _ = Root::leak(root); }",
@@ -3441,23 +3500,26 @@ fn constant_time_scope_and_div_lint() {
 fn tok_size_and_word_table_invariants() {
     use crate::sequences::{
         NO_WORD, SEQ_WORD_COUNT, SYMS, W_MAP_ERR, WC_MOD_ANY, WC_MOD_SWALLOWED_ERROR,
-        WC_MOD_WILDCARD_IR, WORD_CLASS, WORDS,
+        WC_MOD_STORE_DROP, WC_MOD_WILDCARD_IR, WORD_CLASS, WORDS, WORD_TRIGGERS, SAW_KEY_BUILDER,
     };
     assert_eq!(core::mem::size_of::<crate::engine::Tok>(), 12, "Tok must stay 12 bytes with packed flags");
     assert!(WORDS.len() < NO_WORD as usize, "WORDS must fit in 10-bit word id");
     assert!(SYMS <= 160, "SEQ_DFA symbol alphabet stayed compact: {SYMS}");
     assert!(SEQ_WORD_COUNT < WORDS.len());
     assert_eq!(WORDS[W_MAP_ERR as usize], "map_err");
-    let new_classes = WC_MOD_WILDCARD_IR | WC_MOD_SWALLOWED_ERROR;
+    let new_classes = WC_MOD_WILDCARD_IR | WC_MOD_SWALLOWED_ERROR | WC_MOD_STORE_DROP;
     assert_eq!(WC_MOD_ANY & new_classes, new_classes);
     // Every word in WORDS is unique.
     for (i, a) in WORDS.iter().enumerate() {
         let expected = match *a {
             "match" => WC_MOD_WILDCARD_IR,
-            "map_err" | "Err" => WC_MOD_SWALLOWED_ERROR,
+            "map_err" => WC_MOD_SWALLOWED_ERROR,
+            "Err" => WC_MOD_SWALLOWED_ERROR | WC_MOD_STORE_DROP,
+            "ok" | "_" | "ignored" => WC_MOD_STORE_DROP,
             _ => 0,
         };
         assert_eq!(WORD_CLASS[i] & new_classes, expected, "dispatch classes for {a}");
+        assert_eq!(WORD_TRIGGERS[i] & SAW_KEY_BUILDER != 0, matches!(*a, "Source" | "Hasher" | "ContentId"));
         for (j, b) in WORDS.iter().enumerate().skip(i + 1) {
             assert_ne!(a, b, "duplicate word in WORDS at {i} and {j}: {a}");
         }

@@ -19,7 +19,7 @@
 //! A `cfg` that names only features, `test`, `debug_assertions` or `miri` is not reported (they
 //! are facts of the build, which the key holds). Test code is not read.
 
-use crate::rules::{HOST_GLUE, Kind, Module, Sink, View};
+use crate::rules::{Kind, Module, Sink, View};
 use crate::sequences::{W_CFG, W_CFG_ATTR};
 use crate::{Rule, Template, TestBits};
 

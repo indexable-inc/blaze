@@ -30,7 +30,7 @@ use crate::rules::func_scan::{
 };
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close};
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open, nested_item_end};
-use crate::sequences::{W_COLLECT, W_INTO_ITER, W_ITER, W_ITER_MUT};
+use crate::sequences::{W_INTO_ITER, W_ITER, W_ITER_MUT};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {

@@ -45,8 +45,8 @@ pub(crate) const RULE: Module = Module {
 const RAW_BYTES: u8 = 0;
 const SENTINEL: u8 = 1;
 
-const HASHER: u16 = word("Hasher");
-const CONTENT_ID: u16 = word("ContentId");
+pub(super) const HASHER: u16 = word("Hasher");
+pub(super) const CONTENT_ID: u16 = word("ContentId");
 const BLAKE3: u16 = word("blake3");
 const DIGEST: u16 = word("Digest");
 const UPDATE: u16 = word("update");

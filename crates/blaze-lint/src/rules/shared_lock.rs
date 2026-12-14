@@ -13,8 +13,8 @@ use crate::engine::K;
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close, path_start};
 use crate::rules::{Kind, Module, Sink, View};
 use crate::sequences::{
-    W_AS, W_CONDVAR, W_ENUM, W_FN, W_LET, W_LOCK, W_LOCK_TYPE, W_MOD, W_MUT, W_MUTEX,
-    W_RANKED_LOCK, W_READ, W_READ_LOCK, W_RWLOCK, W_STRUCT, W_TRAIT, W_TRY_LOCK, W_TRY_READ,
+    W_AS, W_ENUM, W_FN, W_LET, W_LOCK, W_LOCK_TYPE, W_MOD, W_MUT,
+    W_READ, W_STRUCT, W_TRAIT, W_TRY_LOCK, W_TRY_READ,
     W_TRY_WRITE, W_TYPE, W_UNION, W_WRITE,
 };
 use crate::{Rule, Template, TestBits};

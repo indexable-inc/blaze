@@ -15,7 +15,8 @@
 use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::engine::K;
-use crate::rules::scope_track::{is_locally_allowed, matching_angle_close};
+use crate::rules::func_scan::{parse_let_binding_name, skip_let_type_to_eq};
+use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View, find_loop_body_open, nested_item_end};
 use crate::{Rule, Template, TestBits};
 
@@ -24,7 +25,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SequentialFloatAccum,
     name: "sequential-float-accum",
     lint: "sequential_float_accum",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "sequential-float-accum",
@@ -50,10 +51,13 @@ struct FloatAcc<'u> {
     let_idx: usize,
     block_depth: usize,
     fn_depth: usize,
+    shadowed_at: Option<usize>,
 }
 
 impl<'u> FloatAcc<'u> {
-    const EMPTY: FloatAcc<'static> = FloatAcc { name: "", let_idx: 0, block_depth: 0, fn_depth: 0 };
+    const EMPTY: FloatAcc<'static> = FloatAcc {
+        name: "", let_idx: 0, block_depth: 0, fn_depth: 0, shadowed_at: None,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +74,6 @@ impl Reduction<'_> {
 struct Loop<'u> {
     open: usize,
     close: usize,
-    in_while: bool,
     skip_to: usize,
     reductions: [Reduction<'u>; MAX_ACCS],
     len: usize,
@@ -137,18 +140,19 @@ impl<'u> Stream<'u> {
         self.loops.drop_with(alloc);
     }
 
-    fn start_loop(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize, in_while: bool) {
+    fn start_loop(&mut self, view: &View<'u, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         if self.accs_len == 0 {
             return;
         }
         let Some(open) = find_loop_body_open(view, i + 1) else { return };
         let Some(close) = view.closing(open) else { return };
         let mut entry = Loop {
-            open, close, in_while, skip_to: 0,
+            open, close, skip_to: 0,
             reductions: [Reduction::EMPTY; MAX_ACCS], len: 0,
         };
         for acc in &self.accs[..self.accs_len] {
             if acc.fn_depth == self.fn_depth
+                && acc.shadowed_at.is_none()
                 && !is_locally_allowed(view, acc.let_idx, "sequential_float_accum")
             {
                 entry.reductions[entry.len] = Reduction { name: acc.name, ..Reduction::EMPTY };
@@ -188,10 +192,10 @@ impl<'u> Stream<'u> {
                 continue;
             }
             if i < entry.open {
-                if entry.in_while {
-                    for reduction in &mut entry.reductions[..entry.len] {
-                        reduction.invalid |= view.is_ident(i, reduction.name);
-                    }
+                // A while condition can read the accumulator, and a for pattern
+                // can bind an unrelated variable with the same spelling.
+                for reduction in &mut entry.reductions[..entry.len] {
+                    reduction.invalid |= view.is_ident(i, reduction.name);
                 }
                 continue;
             }
@@ -266,6 +270,9 @@ impl<'u> Stream<'u> {
                         self.accs[a] = self.accs[self.accs_len - 1];
                         self.accs_len -= 1;
                     } else {
+                        if self.accs[a].shadowed_at == Some(self.block_depth) {
+                            self.accs[a].shadowed_at = None;
+                        }
                         a += 1;
                     }
                 }
@@ -284,34 +291,28 @@ impl<'u> Stream<'u> {
                     self.item_group = 0;
                 }
                 "let" => {
-                    if let Some(name) = parse_zero_float_let(view, i) {
-                        // Replace shadowed entry in same scope or push new.
-                        let mut updated = false;
+                    if let Some(name) = parse_let_binding_name(view, i) {
+                        // A nested binding hides the outer accumulator only until
+                        // the end of this block. A same-block rebinding replaces it.
                         let mut a = 0;
                         // Bounded: at most `MAX_ACCS` entries.
                         while a < self.accs_len {
-                            if self.accs[a].fn_depth == self.fn_depth && self.accs[a].name == name {
-                                self.accs[a] = FloatAcc { name, let_idx: i, block_depth: self.block_depth, fn_depth: self.fn_depth };
-                                updated = true;
-                                break;
+                            let acc = self.accs[a];
+                            if acc.fn_depth == self.fn_depth && acc.name == name && acc.shadowed_at.is_none() {
+                                if acc.block_depth == self.block_depth {
+                                    self.accs[a] = self.accs[self.accs_len - 1];
+                                    self.accs_len -= 1;
+                                    break;
+                                }
+                                self.accs[a].shadowed_at = Some(self.block_depth);
                             }
                             a += 1;
                         }
-                        if !updated && self.accs_len < MAX_ACCS {
-                            self.accs[self.accs_len] = FloatAcc { name, let_idx: i, block_depth: self.block_depth, fn_depth: self.fn_depth };
+                        if self.accs_len < MAX_ACCS && is_zero_float_let(view, i) {
+                            self.accs[self.accs_len] = FloatAcc {
+                                name, let_idx: i, block_depth: self.block_depth, fn_depth: self.fn_depth, shadowed_at: None,
+                            };
                             self.accs_len += 1;
-                        }
-                    } else if let Some(shadowed) = parse_let_binding_name(view, i) {
-                        // A non-zero-float rebinding shadows any previous accumulator of the same name.
-                        let mut a = 0;
-                        // Bounded: at most `MAX_ACCS` entries.
-                        while a < self.accs_len {
-                            if self.accs[a].fn_depth == self.fn_depth && self.accs[a].name == shadowed {
-                                self.accs[a] = self.accs[self.accs_len - 1];
-                                self.accs_len -= 1;
-                            } else {
-                                a += 1;
-                            }
                         }
                     }
                 }
@@ -319,9 +320,9 @@ impl<'u> Stream<'u> {
                     && !view.punct(i + 1, b'<')
                     && !view.is_ident(i + 1, "const") =>
                 {
-                    self.start_loop(view, sink, i, false);
+                    self.start_loop(view, sink, i);
                 }
-                "while" => self.start_loop(view, sink, i, true),
+                "while" => self.start_loop(view, sink, i),
                 _ => {}
             },
             _ => {}
@@ -330,61 +331,13 @@ impl<'u> Stream<'u> {
 }
 
 
-/// Matches `let mut <name> [: <ty>] = <zero_float>;` and returns `<name>`.
-fn parse_zero_float_let<'u>(view: &View<'u, '_>, let_idx: usize) -> Option<&'u str> {
+/// Matches `let mut <name> [: <ty>] = <zero_float>;` after parsing the name.
+fn is_zero_float_let(view: &View<'_, '_>, let_idx: usize) -> bool {
     if !view.is_ident(let_idx + 1, "mut") {
-        return None;
+        return false;
     }
-    let name = view.ident(let_idx + 2)?;
-    if name == "_" {
-        return None;
-    }
-    let mut cur = let_idx + 3;
-    // Optional type annotation `: <ty>`.
-    if view.punct(cur, b':') && !view.colons(cur) {
-        cur += 1;
-        let len = view.len();
-        let mut group = 0u32;
-        // Bounded: scans to `=` at depth 0, stopping on `;` / `{` / `}`.
-        while cur < len {
-            if view.punct(cur, b'<') {
-                if let Some(gt) = matching_angle_close(view, cur) {
-                    cur = gt + 1;
-                    continue;
-                }
-                return None;
-            }
-            if view.punct(cur, b'(') || view.punct(cur, b'[') {
-                group = group.saturating_add(1);
-            } else if view.punct(cur, b')') || view.punct(cur, b']') {
-                group = group.checked_sub(1)?;
-            } else if group == 0 {
-                if view.punct(cur, b'=') && !view.pair(cur, b'=', b'=') {
-                    break;
-                }
-                if view.punct(cur, b';') || view.punct(cur, b'{') || view.punct(cur, b'}') {
-                    return None;
-                }
-            }
-            cur += 1;
-        }
-    }
-    if !view.punct(cur, b'=') || view.pair(cur, b'=', b'=') {
-        return None;
-    }
-    let lit_idx = cur + 1;
-    if is_zero_float_lit(view, lit_idx) && view.punct(lit_idx + 1, b';') {
-        Some(name)
-    } else {
-        None
-    }
-}
-
-/// Extracts `<name>` from a simple `let [mut] <name> ...` binding to detect shadowing.
-fn parse_let_binding_name<'u>(view: &View<'u, '_>, let_idx: usize) -> Option<&'u str> {
-    let idx = if view.is_ident(let_idx + 1, "mut") { let_idx + 2 } else { let_idx + 1 };
-    let name = view.ident(idx)?;
-    if name == "_" { None } else { Some(name) }
+    let Some(eq) = skip_let_type_to_eq(view, let_idx + 3) else { return false };
+    is_zero_float_lit(view, eq + 1) && view.punct(eq + 2, b';')
 }
 
 #[inline]
@@ -419,6 +372,10 @@ mod tests {
 
     #[test]
     fn flags_sequential_float_accumulators() {
+        assert_eq!(
+            found(R, "fn f() { let mut x = 0.0; { let mut x = 0; for n in ns { x+=n; } } for y in ys { x += y; } }", FILE),
+            [("sequential-float-accum", "x +=")]
+        );
         assert!(
             found(R, "fn sum(xs: &[f32]) -> f32 { let mut acc = 0.0; for &x in xs { acc += x; } acc }", FILE)
                 == [("sequential-float-accum", "acc +=")]
@@ -468,6 +425,7 @@ mod tests {
                 // `while` condition reads `acc`.
                 "fn until_limit(step: f32) -> f32 { let mut acc = 0.0; while acc < 10.0 { acc += step; } acc }",
                 // Out-of-scope block or shadowed binding.
+                "fn f() { let mut x = 0.0; for mut x in xs { x += 1; } }",
                 "fn scoped(xs: &[f32]) { { let mut acc = 0.0; } let mut acc = 1; for &x in xs { acc += 1; } }",
                 // Nested `fn` inside a function does not inherit outer `acc`.
                 "fn outer(xs: &[f32]) { let mut acc = 0.0; fn inner(xs: &[u32]) { let mut acc = 0; for &x in xs { acc += x; } } inner(&[]); }",

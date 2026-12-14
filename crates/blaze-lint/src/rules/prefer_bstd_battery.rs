@@ -28,7 +28,7 @@ use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View};
 use crate::sequences::{
     W_AS, W_CONST, W_CRATE, W_ENUM, W_EXTERN, W_FN, W_LET, W_MOD, W_SELF, W_STATIC, W_STRUCT,
-    W_TRAIT, W_TYPE, W_UNION, W_USE,
+    W_TRAIT, W_TYPE, W_UNION,
 };
 use crate::{ChildHoles, Rule, Template, TestBits};
 
