@@ -575,6 +575,58 @@ fn ctor_relates_fields_to_its_lifetimes() {
     assert!(rejects(&rec, &[2], &[4]), "a local field in a value whose first lifetime is the caller's");
 }
 
+/// A leaf has depth zero. One reference past the limit fails at that same leaf.
+#[test]
+fn region_count_accepts_the_depth_limit_and_names_the_first_node_past_it() {
+    let mut t = Tys::new();
+    let leaf = t.u8();
+    let mut at_limit = leaf;
+    for _ in 0..256 {
+        at_limit = t.r(at_limit);
+    }
+    let past_limit = t.r(at_limit);
+    let facts = Facts::default();
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    assert_eq!(cols.count(leaf), Ok(SlotCount::ZERO));
+    assert_eq!(cols.count(at_limit), Ok(SlotCount::new(256)));
+    assert_eq!(cols.count(past_limit), Err(Unknown { node: leaf, why: Why::Bound }));
+}
+
+/// Releasing a smaller owner preempts unrelated ready fields. Duplicate edges count once.
+#[test]
+fn self_ref_drop_order_and_cycle_witness_use_the_lowest_remaining_index() {
+    use crate::self_ref::{
+        BackingKind, FieldIdx, SelfBorrowKind, SelfRefEdge, SelfRefError, SelfRefFieldSpec,
+        SelfRefStructSpec, verify_self_ref_struct,
+    };
+
+    let fields: SVec<_> = (0..256u16)
+        .map(|i| SelfRefFieldSpec { index: FieldIdx(i), backing: BackingKind::HeapStable, needs_drop: true })
+        .collect_in(alloc());
+    let edge = |dependent, owner| SelfRefEdge {
+        dependent: FieldIdx(dependent), owner: FieldIdx(owner), borrow_kind: SelfBorrowKind::RawRef,
+    };
+    let edges = [edge(1, 0), edge(1, 0), edge(2, 0)];
+    let spec = SelfRefStructSpec { struct_id: 42, fields: &fields[..4], edges: &edges };
+    let plan = verify_self_ref_struct(&spec, alloc()).expect("two dependents and an unrelated field");
+    assert_eq!(plan.drop_order.as_slice(), &[FieldIdx(1), FieldIdx(2), FieldIdx(0), FieldIdx(3)]);
+
+    let cycle = [edge(1, 2), edge(2, 1)];
+    let cyclic = SelfRefStructSpec { edges: &cycle, ..spec };
+    assert_eq!(verify_self_ref_struct(&cyclic, alloc()), Err(SelfRefError::CyclicSelfDependency { cycle_field: FieldIdx(1) }));
+
+    // At the field limit each field borrows every lower field, crossing all four words.
+    let mut dense = SVec::new_in(alloc());
+    for i in 0..256u16 {
+        for j in 0..i {
+            dense.push(edge(i, j));
+        }
+    }
+    let full = SelfRefStructSpec { struct_id: 42, fields: &fields, edges: &dense };
+    let plan = verify_self_ref_struct(&full, alloc()).expect("dense acyclic dependencies");
+    assert!(plan.drop_order.iter().copied().eq((0..256u16).rev().map(FieldIdx)));
+}
+
 /// A closure `for<'r> |x: &'r u8| -> &'r u8`: its binder instantiated fresh (100).
 #[test]
 fn closure_instantiates_its_binder_and_reads_the_owners_regions() {
@@ -598,6 +650,74 @@ fn closure_instantiates_its_binder_and_reads_the_owners_regions() {
     assert_eq!(res, Ok(()));
     assert_eq!(set(&rec), pairs(&[(0, 10), (100, 1)]));
     assert!(rejects(&rec, &[0], &[10]));
+}
+
+/// Only an outgoing path to an owner prevents the escape. The first external for each
+/// origin decides its role, including origins reached inside the cycle.
+#[test]
+fn closure_escape_follows_directed_bounds_through_sparse_cycles() {
+    use crate::lower::{External, escapes_closure};
+
+    let from = Origin(7);
+    let into = Origin(8);
+    let owner = Origin(9);
+    let node = |i: u32| Origin(u32::MAX - 101 * i);
+    let externals = [
+        (from, External::Late), (into, External::Capture(1)), (owner, External::SigOwner(0)),
+        (node(2), External::Late), (node(2), External::Static),
+    ];
+    let escapes = |known: &[(Origin, Origin)]| escapes_closure(&externals, known, from, into, alloc());
+    assert!(escapes(&[]));
+    let mut known = SVec::from_array_in([(from, node(0)), (owner, node(15))], alloc());
+    for i in 0..16 {
+        for j in 0..16 {
+            known.push((node(i), node(j)));
+        }
+    }
+    assert!(escapes(&known), "only the reverse bound is known");
+    known.push((node(15), owner));
+    assert!(!escapes(&known), "the late region transitively outlives the owner");
+}
+
+/// Fresh origins follow first occurrence across inputs and output, even with sparse variable
+/// numbers. A nested binder's variable with the same number stays bound.
+#[test]
+fn closure_binder_fresh_order_and_lookup_agree_for_dense_and_sparse_variables() {
+    use crate::Reg;
+    use crate::inst::{Late, RegAt, Slots, instantiate};
+
+    let mut t = Tys::new();
+    let u8_ = t.u8();
+    let r = t.r(u8_);
+    let nested = t.fnptr(&[r, u8_]);
+    for dense_prefix in [66u32, 32, 0] {
+        let var = |i: u32| if i < dense_prefix { i } else { u32::MAX - i * 17 };
+        let late = |i| Region::Late { binder: 0, var: var(i) };
+        let regions: SVec<_> = (0..65).map(late).collect_in(alloc());
+        let mut inputs = SVec::new_in(alloc());
+        for region in &regions[..64] {
+            inputs.push(Typed { ty: r, col: core::slice::from_ref(region) });
+        }
+        inputs.push(ty(nested, L10));
+        for region in regions[..64].iter().rev() {
+            inputs.push(Typed { ty: r, col: core::slice::from_ref(region) });
+        }
+        let output = Typed { ty: r, col: &regions[64..] };
+        let callee = Callee::Closure { owner: OWNER, ordinal: 0, binder: 0, inputs: &inputs, output };
+        let mut next = 0u32;
+        let inst = instantiate(callee, no_generics(), &mut |key| {
+            assert_eq!(key, Late::Bound { binder: 0, var: var(next) });
+            next += 1;
+            Origin(99 + next)
+        }, alloc()).expect("closure binder");
+        assert_eq!(next, 65);
+        let Slots::Sig { env, .. } = inst.output.slots else { panic!("expected signature slots") };
+        for i in 0..65 {
+            assert!(matches!(inst.envs.reg(env, late(i)), Ok(RegAt::Known(Reg::Origin(o))) if o == Origin(100 + i)));
+        }
+        assert!(matches!(inst.envs.reg(env, L10[0]), Ok(RegAt::Known(Reg::Bound { binder: 1, var: 0 }))));
+        assert_eq!(inst.envs.reg(env, late(65)).expect_err("unmade variable"), Bad::LateUnmade { binder: 0, var: var(65) });
+    }
 }
 
 /// A fn pointer `fn(&T) -> &U` (elided: one binder variable), and one whose input is itself a
@@ -5403,4 +5523,88 @@ fn wave26c_cyclic_alias_normalization_probes_each_step_and_terminates() {
         matches!(res_bad, Err(Refused::Unselected { trait_, .. }) if trait_ == T_BSIZES),
         "NEGATIVE (hmac): missing _BlockSize: BlockSizes must terminate and refuse Unselected(T_BSIZES), got {res_bad:?}"
     );
+}
+
+/// DropWith compares the sets of reachable placeholders, even when the body issues no loans.
+/// The same graph without placeholders must accept every pair.
+#[test]
+fn drop_with_brands_match_placeholder_sets_on_a_loan_free_graph() {
+    use blaze_air::borrow::{BorrowAirBuilder, Local, Span};
+    use crate::lower::linear::Brands;
+
+    for branded in [false, true] {
+        let mut b = BorrowAirBuilder::new_in(7, 0, alloc());
+        let entry = b.block();
+        b.start(entry);
+        b.ret(Span::default());
+
+        // Two disconnected dense components. Each placeholder lies between the endpoints,
+        // so one endpoint reaches it only by following subset edges backwards.
+        for (left, right) in [(1, 2), (3, 4)] {
+            let mut nodes = [Origin(0); 16];
+            for (i, node) in nodes.iter_mut().enumerate() {
+                *node = b.origin(branded && i == 8);
+            }
+            for (i, &from) in nodes.iter().enumerate() {
+                for &into in &nodes[i + 1..] {
+                    b.subset(from, into);
+                }
+            }
+            b.mentions(left, nodes[0]);
+            b.mentions(right, nodes[15]);
+            b.mentions(5, nodes[2]);
+            b.mentions(5, nodes[3]);
+        }
+        let isolated = b.origin(false);
+        b.mentions(6, isolated);
+        let flow = b.finish().expect("loan-free flow");
+        let brands = Brands::new(&flow, alloc());
+
+        // Local 0 has no origins, 5 mentions both components, 6 has no placeholder.
+        let masks = [0u8, 1, 1, 2, 2, 3, 0];
+        for a in 0..flow.locals {
+            for b in 0..flow.locals {
+                let x = masks[Local(a).index()];
+                let y = masks[Local(b).index()];
+                let expected = !branded || x == 0 || y == 0 || x & y != 0;
+                assert_eq!(brands.compatible(Local(a), Local(b)), expected, "branded={branded}, locals {a} and {b}");
+            }
+        }
+    }
+}
+
+/// DropWith sees the scope just before each statement, even on repeated and out-of-order queries.
+#[test]
+fn drop_with_scope_tracks_loan_free_storage_across_blocks() {
+    use blaze_air::borrow::{BorrowAirBuilder, Local, Span, StmtKind};
+    use crate::lower::linear::DropWithFlowEnv;
+
+    let mut b = BorrowAirBuilder::new_in(65, 1, alloc());
+    let entry = b.block();
+    let next = b.block();
+    let unreachable = b.block();
+    let span = Span::default();
+    b.start(entry);
+    let live = b.stmt(StmtKind::StorageLive(Local(64)), span);
+    let dead = b.stmt(StmtKind::StorageDead(Local(64)), span);
+    b.stmt(StmtKind::StorageLive(Local(2)), span);
+    let jump = b.goto(next, span);
+    b.start(next);
+    let end = b.stmt(StmtKind::StorageDead(Local(2)), span);
+    let ret = b.ret(span);
+    b.start(unreachable);
+    let unused = b.ret(span);
+    let flow = b.finish().expect("loan-free storage flow");
+    let mut env = DropWithFlowEnv::build(&flow, &[], alloc()).expect("drop facts");
+
+    // Argument 1 starts live. Local 64 occupies the low bit of the second word.
+    assert_eq!(env.live_at(&flow, entry, live), &[2, 0]);
+    assert_eq!(env.live_at(&flow, entry, dead), &[2, 1]);
+    assert_eq!(env.live_at(&flow, entry, jump), &[6, 0]);
+    assert_eq!(env.live_at(&flow, entry, dead), &[2, 1]);
+    assert_eq!(env.live_at(&flow, next, end), &[6, 0]);
+    assert_eq!(env.live_at(&flow, next, ret), &[2, 0]);
+    assert_eq!(env.live_at(&flow, next, ret), &[2, 0]);
+    assert_eq!(env.live_at(&flow, unreachable, unused), &[0, 0]);
+    assert_eq!(env.live_at(&flow, next, ret), &[2, 0]);
 }

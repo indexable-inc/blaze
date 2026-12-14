@@ -185,7 +185,7 @@ fn pressure_witness(masks: &[u32]) -> u32 {
     0
 }
 
-fn spill(meta: VRegMeta, slot: &mut AllocLoc, spills: &mut SpillSlots) -> Result<(), MRaError> {
+pub(super) fn spill(meta: VRegMeta, slot: &mut AllocLoc, spills: &mut SpillSlots) -> Result<(), MRaError> {
     *slot = if meta.is_remat {
         AllocLoc::Remat { def_inst: meta.def_inst }
     } else {
@@ -218,14 +218,16 @@ impl<T> Csr<'_, T> {
     }
 }
 
-/// Counting-sort undirected edges into CSR, then compact duplicates with row stamps.
+/// Counting-sort undirected edges into CSR, then compact duplicates in place.
+/// On entry offsets are zero and locations are NONE, one per vertex.
 /// The combiner accumulates the weights of repeated copies before ranking them.
 fn fill_csr<T: Copy>(
     edges: &[Edge<T>],
     off: &mut [usize],
     data: &mut [Neighbor<T>],
+    locations: &mut [usize],
     combine: impl Fn(T, T) -> T,
-) using alloc: Alloc<'_> {
+) {
     let n = off.len() - 1;
     for &(u, v, _) in edges {
         for vertex in [u, v] {
@@ -239,32 +241,31 @@ fn fill_csr<T: Copy>(
         prefix += *end;
         *end = prefix;
     }
-    let mut cursor = scratch_vec(Vec::from_slice(off.get(..n).unwrap_or_default()));
+    // Advancing each row's start leaves its exclusive end in the same slot.
     for &(u, v, value) in edges {
         for (src, dst) in [(u, v), (v, u)] {
-            if let Some(at) = cursor.get_mut(src) {
+            if let Some(at) = off.get_mut(src) {
                 slice_set(data, *at, (dst, value));
                 *at += 1;
             }
         }
     }
-    cursor.fill(NONE);
-    let mut locations = scratch_vec(Vec::from_elem(0, n));
     let mut read = 0;
     let mut write = 0;
     for v in 0..n {
-        let end = slice_at(off, v + 1, 0);
-        slice_set(off, v, write);
+        let end = slice_at(off, v, 0);
+        let start = write;
+        slice_set(off, v, start);
         for at in read..end {
             if let Some(&(dst, value)) = data.get(at) {
-                if slice_at(&cursor, dst, NONE) == v {
-                    let dst_at = slice_at(&locations, dst, NONE);
+                // Earlier rows only point below start. The position doubles as a row stamp.
+                let dst_at = slice_at(locations, dst, NONE);
+                if dst_at != NONE && dst_at >= start {
                     if let Some((_, stored)) = data.get_mut(dst_at) {
                         *stored = combine(*stored, value);
                     }
                 } else {
-                    slice_set(&mut cursor, dst, v);
-                    slice_set(&mut locations, dst, write);
+                    slice_set(locations, dst, write);
                     slice_set(data, write, (dst, value));
                     write += 1;
                 }
@@ -524,20 +525,24 @@ fn affinity_row(row: &[Neighbor<u64>]) -> &[Neighbor<u64>] {
 /// The rest of the deduplicated row is retained for counting eliminated copies.
 fn filter_and_rank_copies(
     graph: &Csr<'_, ()>, off: &mut [usize], data: &mut [Neighbor<u64>],
-) using alloc: Alloc<'_> {
-    let mut blocked = scratch_vec(Vec::from_elem(NONE, off.len() - 1));
+    blocked: &mut [usize],
+) {
+    blocked.fill(NONE);
     let mut read = 0;
     let mut write = 0;
     for v in 0..blocked.len() {
         let end = slice_at(off, v + 1, 0);
-        for &(u, ()) in graph.row(v) {
-            slice_set(&mut blocked, u, v);
-        }
         let start = write;
         slice_set(off, v, start);
+        if read == end {
+            continue;
+        }
+        for &(u, ()) in graph.row(v) {
+            slice_set(blocked, u, v);
+        }
         for at in read..end {
             if let Some(&(u, w)) = data.get(at)
-                && slice_at(&blocked, u, NONE) != v
+                && slice_at(blocked, u, NONE) != v
             {
                 slice_set(data, write, (u, w));
                 write += 1;
@@ -643,7 +648,8 @@ fn color(
                 available &= !reg_bit(hw);
             }
         }
-        let coalesced = hinted_register(m, copies.row(v), loc, available);
+        let row = copies.row(v);
+        let coalesced = hinted_register(m, row, loc, available);
         let slot = loc.get_mut(v).ok_or(MRaError::FunctionTooLarge)?;
         if let Some(hw) = coalesced.or_else(|| bank.preferred(available, used)) {
             let preg = if m.bank == RegBank::Gpr { PReg::Gpr(hw) } else { PReg::V(hw) };
@@ -652,21 +658,19 @@ fn color(
             if coalesced.is_some() {
                 stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
             }
+            // Copy rows are symmetric and deduplicated. Only the second endpoint
+            // colored sees an assigned partner, including copies beyond the hint cap.
+            for &(u, _) in row {
+                if reg_hw(slice_at(loc, u, AllocLoc::Unassigned)) == Some(hw) {
+                    stats.chordal.coalesced_copies = stats.chordal.coalesced_copies.saturating_add(1);
+                }
+            }
         } else {
             spill(m, slot, spills)?;
             stats.chordal.spills_inserted += 1;
         }
     }
     stats.chordal.colors_used += used.count_ones();
-    for &v in order {
-        if let Some(hw) = reg_hw(slice_at(loc, v, AllocLoc::Unassigned)) {
-            for &(u, _) in copies.row(v) {
-                if v < u && reg_hw(slice_at(loc, u, AllocLoc::Unassigned)) == Some(hw) {
-                    stats.chordal.coalesced_copies = stats.chordal.coalesced_copies.saturating_add(1);
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -732,13 +736,18 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
         return Ok(());
     }
     let directed = edges.len().checked_mul(2).ok_or(MRaError::FunctionTooLarge)?;
-    let mut off = scratch_vec(Vec::from_elem(0, n + 1));
+    // Reuse the LexBFS positions as CSR locations and then interference marks.
+    // LexBFS overwrites every surviving vertex before the PEO check reads it.
+    let mut pos = scratch_vec(Vec::new());
+    let mut off = scratch_vec(Vec::from_elem(0, if directed == 0 { 0 } else { n + 1 }));
     let mut adj = scratch_vec(Vec::from_elem((NONE, ()), directed));
-    fill_csr(&edges, &mut off, &mut adj, |(), ()| ());
+    if directed != 0 {
+        pos.resize(n, NONE);
+        fill_csr(&edges, &mut off, &mut adj, &mut pos, |(), ()| ());
+    }
     drop(edges);
     let graph = Csr { off: &off, data: &adj };
 
-    let mut copy_off = scratch_vec(Vec::from_elem(0, n + 1));
     let mut copy_edges = scratch_vec(Vec::new());
     for &(u, v, w) in raw_copies {
         let (u, v) = (to_idx(u), to_idx(v));
@@ -751,15 +760,27 @@ fn allocate_bank<const PLANT_SKIP_CONFLICT_EDGE: bool>(
         }
     }
     let directed = copy_edges.len().checked_mul(2).ok_or(MRaError::FunctionTooLarge)?;
+    let mut copy_off = scratch_vec(Vec::from_elem(0, if directed == 0 { 0 } else { n + 1 }));
     let mut copy_adj = scratch_vec(Vec::from_elem((NONE, 0), directed));
-    fill_csr(&copy_edges, &mut copy_off, &mut copy_adj, u64::saturating_add);
+    let copies = if directed == 0 {
+        Csr { off: &[], data: &[] }
+    } else {
+        pos.clear();
+        pos.resize(n, NONE);
+        fill_csr(&copy_edges, &mut copy_off, &mut copy_adj, &mut pos, u64::saturating_add);
+        filter_and_rank_copies(&graph, &mut copy_off, &mut copy_adj, &mut pos);
+        let copies = Csr { off: &copy_off, data: &copy_adj };
+        propagate_hints(meta, &bank, &vertices, &copies);
+        copies
+    };
     drop(copy_edges);
-    filter_and_rank_copies(&graph, &mut copy_off, &mut copy_adj);
-    let copies = Csr { off: &copy_off, data: &copy_adj };
-    propagate_hints(meta, &bank, &vertices, &copies);
 
+    // With no neighbors LexBFS leaves the nonempty vertex list in input order.
+    if adj.is_empty() {
+        stats.chordal.max_clique_width += 1;
+        return color(&vertices, &graph, &copies, &bank, meta, loc, spills, stats);
+    }
     let mut order = scratch_vec(Vec::with_capacity(vertices.len()));
-    let mut pos = scratch_vec(Vec::from_elem(NONE, n));
     lex_bfs(&graph, &vertices, &mut order, &mut pos);
     if order.len() != vertices.len() {
         return Err(MRaError::FunctionTooLarge);
@@ -822,14 +843,14 @@ mod tests {
         with alloc = test_alloc() {
             let mut off = scratch_vec(Vec::from_elem(0, n + 1));
             let mut adj = scratch_vec(Vec::from_elem((NONE, ()), edges.len() * 2));
-            fill_csr(edges, &mut off, &mut adj, |(), ()| ());
+            let mut pos = scratch_vec(Vec::from_elem(NONE, n));
+            fill_csr(edges, &mut off, &mut adj, &mut pos, |(), ()| ());
             let graph = Csr { off: &off, data: &adj };
             let mut vertices = scratch_vec(Vec::with_capacity(n));
             for v in 0..n {
                 vertices.push(v);
             }
             let mut order = scratch_vec(Vec::with_capacity(n));
-            let mut pos = scratch_vec(Vec::from_elem(NONE, n));
             lex_bfs(&graph, &vertices, &mut order, &mut pos);
             assert_eq!(order.len(), n);
             assert_eq!(verify_peo_chordal(&graph, &order, &pos), want);
@@ -847,6 +868,51 @@ mod tests {
                 assert_eq!(to_idx(used.count_ones()), width);
             }
         }
+    }
+
+    #[test]
+    fn copy_rows_merge_reversed_duplicates_without_leaking_across_gaps() {
+        let mut off = [0; 6];
+        let mut adj = [(NONE, 0); 8];
+        let mut locations = [NONE; 5];
+        let edges = [(0, 2, 3), (4, 2, 11), (2, 0, 7), (2, 4, u64::MAX)];
+        fill_csr(&edges, &mut off, &mut adj, &mut locations, u64::saturating_add);
+        let copies = Csr { off: &off, data: &adj };
+        assert_eq!(copies.row(0), &[(2, 10)]);
+        assert!(copies.row(1).is_empty());
+        assert_eq!(copies.row(2), &[(0, 10), (4, u64::MAX)]);
+        assert!(copies.row(3).is_empty());
+        assert_eq!(copies.row(4), &[(2, u64::MAX)]);
+    }
+
+    #[test]
+    fn disjoint_copy_chain_counts_each_affinity_once() {
+        let mut f = new_ssa();
+        let block = f.new_block(false);
+        f.begin_block(block);
+        let a = gpr(&mut f);
+        let b = gpr(&mut f);
+        let c = gpr(&mut f);
+        add_imm(&mut f, a, MReg::gpr(0), 1);
+        f.push_parallel_copy(&[(b, a)], MInstFlags::NONE);
+        f.push_parallel_copy(&[(c, b)], MInstFlags::NONE);
+        finish(&mut f, block, c, false);
+        let out = allocate_mfunc(&mut f, MRaOpts::default(), test_alloc()).expect("copy chain");
+        assert_eq!(mverify(&f), Ok(()));
+        assert_eq!(out.stats.chordal.max_clique_width, 1);
+        assert_eq!(out.stats.chordal.colors_used, 1);
+        assert_eq!(out.stats.chordal.coalesced_copies, 2);
+    }
+
+    #[test]
+    fn clobbered_live_ranges_spill_without_collisions() {
+        let shape = Shape {
+            gprs: 24, fps: 20, rounds: 2, call: Some(CallClobbers::C_ABI_ARM64),
+            fixed: true, ..Shape::default()
+        };
+        let out = check_fixture(&mut fixture(shape), shape).expect("live values across a call");
+        assert!(out.stats.chordal.spills_inserted > 0);
+        assert!(out.stats.spill_slots_used > 0 && out.spill_bytes > 0);
     }
 
     #[test]

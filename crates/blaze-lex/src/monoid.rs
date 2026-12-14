@@ -136,8 +136,17 @@ pub fn classify_hazard_and_braces_16(chunk: &[u8; 16]) -> ChunkBraceSummary {
 fn summarize_braces(chunk: &[u8; 16]) -> (ChunkBraceSummary, bool) {
     let counts = classify_brace_lanes_16(chunk);
     let hazard = counts >> 16 != 0;
+    let open = counts & 0xff;
+    let close = (counts >> 8) & 0xff;
     let has_braces = counts & 0xffff != 0;
-    let braces = if !hazard && has_braces { fold_braces(chunk) } else { StackMonoid::IDENTITY };
+    let braces = if hazard {
+        StackMonoid::IDENTITY
+    } else if open == 0 || close == 0 {
+        // Without both kinds there is no cancellation to resolve in byte order.
+        StackMonoid { open, close }
+    } else {
+        fold_braces(chunk)
+    };
     (ChunkBraceSummary { hazard, braces }, has_braces)
 }
 
@@ -171,8 +180,10 @@ fn summarize_brackets(
         chunk.iter().enumerate().fold(MultiStackMonoid::IDENTITY, |summary, (index, &byte)| {
             if let Some((kind, open)) = delimiter(byte) {
                 observe(index, kind, open);
+                summary.combine(MultiStackMonoid::from_byte(byte))
+            } else {
+                summary
             }
-            summary.combine(MultiStackMonoid::from_byte(byte))
         })
     };
     (hazard, summary)

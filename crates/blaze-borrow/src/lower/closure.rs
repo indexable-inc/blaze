@@ -161,18 +161,38 @@ pub fn escapes_closure<A: Allocator>(
     if end(from) != Some(External::Late) || !owner_names(end(into)) {
         return false;
     }
-    let mut reached: Vec<Origin, A> = Vec::with_capacity_in(known.len().clamp(1, 32), alloc);
-    reached.push(from);
-    let mut i = 0;
-    while i < reached.len() {
-        let cur = reached[i];
-        i += 1;
-        for &(a, b) in known {
-            if a == cur && !reached.contains(&b) {
-                if owner_names(end(b)) {
-                    return false;
-                }
-                reached.push(b);
+    let Some(&(_, first)) = known.iter().find(|&&(a, _)| a == from) else {
+        return true;
+    };
+    if owner_names(end(first)) {
+        return false;
+    }
+    if known.len() == 1 {
+        return true;
+    }
+    // Sparse origin IDs. Keep the first external for each origin, just as `end` does.
+    let mut states: blaze_own::BTreeMap<Origin, (bool, bool), &A> = blaze_own::BTreeMap::new_in(&alloc);
+    for &(o, w) in externals {
+        states.entry(o).or_insert((owner_names(Some(w)), o == from));
+    }
+    let mut edges = Vec::with_capacity_in(known.len(), &alloc);
+    edges.extend_from_slice(known);
+    edges.sort_unstable_by_key(|&(a, _)| a);
+    let mut todo = crate::lower::SmallStack::<Origin, 16, _>::new_in(&alloc);
+    todo.push(from);
+    while let Some(cur) = todo.pop() {
+        let start = edges.partition_point(|&(a, _)| a < cur);
+        for &(a, b) in &edges.as_slice()[start..] {
+            if a != cur {
+                break;
+            }
+            let (owner, reached) = states.entry(b).or_insert((false, false));
+            if *owner {
+                return false;
+            }
+            if !*reached {
+                *reached = true;
+                todo.push(b);
             }
         }
     }

@@ -34,12 +34,10 @@
 //! it, as tokenizing would.
 
 use blaze_int::Int;
-use blaze_memchr::simd::{self, scalar_oracle};
 
 use crate::Cpu;
 use crate::classify::{Structure, select_at};
-use crate::cpu::Path;
-use crate::lexer::{Cursor, Plant, block_comment_end, quoted_end};
+use crate::lexer::{Cursor, Plant, block_comment_end, find_byte, quoted_end, scan_ascii_ident_continue};
 use crate::monoid::advance_brace_chunks;
 
 /// Why there is no closing brace.
@@ -101,12 +99,7 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                 Some(b'/') => {
                     let start = q + 2;
                     let rest = bytes.get(start..).ok_or(SkipError::Unclosed)?;
-                    let newline = if cpu.path == Path::Scalar {
-                        scalar_oracle::find_byte(rest, b'\n')
-                    } else {
-                        simd::find_byte(rest, b'\n')
-                    };
-                    start + newline.ok_or(SkipError::Unclosed)?
+                    start + find_byte(cpu, rest, b'\n').ok_or(SkipError::Unclosed)?
                 }
                 Some(b'*') => match block_comment_end(cpu, bytes, q + 2) {
                     (end, true) => end,
@@ -121,23 +114,11 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                 {
                     f_string_end(bytes, q + 1).ok_or(SkipError::Unclosed)?
                 } else if q == pos || bytes[q - 1] != b'r' {
-                    let end = quoted_end(cpu, bytes, q + 1, plant).ok_or(SkipError::Unclosed)?;
-                    match bytes.get(end) {
-                        Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
-                            string_suffix(cpu, text, end, plant)
-                        }
-                        _ => end,
-                    }
+                    ordinary_string_end(cpu, text, q + 1, plant)?
                 } else {
                     match token_start(bytes, pos, q) {
                         Some(start) if !matches!(&bytes[start..q], b"r" | b"br" | b"cr") => {
-                            let end = quoted_end(cpu, bytes, q + 1, plant).ok_or(SkipError::Unclosed)?;
-                            match bytes.get(end) {
-                                Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
-                                    string_suffix(cpu, text, end, plant)
-                                }
-                                _ => end,
-                            }
+                            ordinary_string_end(cpu, text, q + 1, plant)?
                         }
                         Some(start) => exact(cpu, text, start, q, plant),
                         None => exact(cpu, text, resync(bytes, pos, q), q, plant),
@@ -176,12 +157,7 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                 {
                     let start = q + 2;
                     let rest = bytes.get(start..).ok_or(SkipError::Unclosed)?;
-                    let end = start
-                        + if cpu.path == Path::Scalar {
-                            scalar_oracle::scan_ascii_ident_continue(rest)
-                        } else {
-                            simd::scan_ascii_ident_continue(rest)
-                        };
+                    let end = start + scan_ascii_ident_continue(cpu, rest);
                     match bytes.get(end) {
                         Some(&b) if b == b'\'' || b == b'#' || b >= 0x80 => {
                             let start = token_start(bytes, pos, q).unwrap_or_else(|| resync(bytes, pos, q));
@@ -375,6 +351,17 @@ fn f_string_end(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Skip a non-raw string and any identifier suffix.
+#[inline]
+fn ordinary_string_end(cpu: Cpu, text: &str, start: usize, plant: Plant) -> Result<usize, SkipError> {
+    let bytes = text.as_bytes();
+    let end = quoted_end(cpu, bytes, start, plant).ok_or(SkipError::Unclosed)?;
+    Ok(match bytes.get(end) {
+        Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => string_suffix(cpu, text, end, plant),
+        _ => end,
+    })
 }
 
 /// Eats an identifier suffix after a double-quoted string literal (rare in Rust).

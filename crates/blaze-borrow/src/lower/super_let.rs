@@ -91,10 +91,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 }
                 // vars[from..from + n] to vars[m..m + n]; every scope opened from `d` on starts
                 // `n` later.
-                for k in 0..n {
-                    let l = self.vars.remove_shift(from + k);
-                    self.vars.insert_shift(m + k, l);
-                }
+                self.vars.as_mut_slice()[m..].rotate_right(n);
                 for x in self.scope_marks.iter_mut().skip(d) {
                     *x += n as u32;
                 }
@@ -110,10 +107,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 if m > self.temps.len() {
                     return self.refuse(Form::Malformed, block);
                 }
-                for j in 0..n {
-                    let l = self.vars.remove_shift(from);
-                    self.temps.insert_shift(m + j, l);
-                }
+                self.temps.extend_from_slice(&self.vars.as_slice()[from..]);
+                self.vars.truncate(from);
+                self.temps.as_mut_slice()[m..].rotate_right(n);
                 self.temp_marks[k - 1] += n as u32;
                 // A variable scope opened inside temporary scope `k - 2` (the block's, so after
                 // its temporaries so far) has these `n` around it too (`Lower::scope_temps`).

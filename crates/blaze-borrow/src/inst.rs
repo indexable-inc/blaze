@@ -458,6 +458,13 @@ fn range_of(start: u32, len: u32) -> core::ops::Range<usize> {
     lo..lo + (len as usize)
 }
 
+/// Dense binders store variable i at i. Sparse columns and cloned environments
+/// can put it elsewhere, and a different binder may use the same variable number.
+fn late_origin(late: &[(u32, u32, Origin)], binder: u32, var: u32) -> Option<Origin> {
+    let origin = |&(b, v, o): &(u32, u32, Origin)| (b == binder && v == var).then_some(o);
+    late.get(var as usize).and_then(origin).or_else(|| late.iter().find_map(origin))
+}
+
 impl<'c, A: Allocator + Copy> Envs<'c, A> {
     pub fn new_in(alloc: A) -> Envs<'c, A> {
         Envs {
@@ -710,7 +717,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
                 }
             }
             (Mode::Item { .. }, Region::Late { binder, var }) => {
-                if let Some(&(_, _, o)) = late.iter().find(|&&(x, v, _)| x == binder && v == var) {
+                if let Some(o) = late_origin(late, binder, var) {
                     RegAt::Known(Reg::Origin(o))
                 } else {
                     RegAt::Known(Reg::Bound { binder, var })
@@ -718,8 +725,8 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
             }
             (Mode::Owner { .. }, Region::Param(i)) => RegAt::Known(Reg::Owner(Region::Param(i))),
             (Mode::Owner { binder: Some(b) }, Region::Late { binder, var }) if binder == b => {
-                match late.iter().find(|&&(x, v, _)| x == binder && v == var) {
-                    Some(&(_, _, o)) => RegAt::Known(Reg::Origin(o)),
+                match late_origin(late, binder, var) {
+                    Some(o) => RegAt::Known(Reg::Origin(o)),
                     None => return Err(Bad::LateUnmade { binder, var }),
                 }
             }
@@ -924,12 +931,20 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
                 envs.types.push(Some(Side::caller(*a)));
             }
             // The binder's variables, fresh once each, in column order (inputs, then output).
+            // While first occurrences are 0, 1, ... the length alone decides membership.
+            let mut dense = true;
             for t in inputs.iter().chain(core::iter::once(&output)) {
                 for r in t.col {
-                    if let Region::Late { binder: b, var } = *r
-                        && b == binder
-                        && !envs.late[late_start as usize..].iter().any(|&(x, v, _)| x == b && v == var)
-                    {
+                    if let Region::Late { binder: b, var } = *r && b == binder {
+                        let late = &envs.late[late_start as usize..];
+                        if dense {
+                            if (var as usize) < late.len() {
+                                continue;
+                            }
+                            dense = var as usize == late.len();
+                        } else if late_origin(late, b, var).is_some() {
+                            continue;
+                        }
                         envs.late.push((b, var, fresh(Late::Bound { binder: b, var })));
                     }
                 }

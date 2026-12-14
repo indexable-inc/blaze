@@ -314,47 +314,37 @@ pub fn verify_self_ref_struct<'a>(
 
     // Kahn's algorithm with deterministic lowest-FieldIdx tie-breaking:
     // A field with `in_degree == 0` has no remaining live dependents and is safe to drop next.
-    let mut dropped = FieldSet::EMPTY;
+    let mut remaining = seen;
+    let mut ready = seen.difference(owner_fields);
     let mut drop_order: Vec<FieldIdx, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
 
-    for _ in 0..n {
-        let mut next_ready: Option<u16> = None;
-        for idx in 0..n_u16 {
-            if !dropped.contains(idx) && in_degree[usize::from(idx)] == 0 {
-                next_ready = Some(idx);
-                break;
-            }
-        }
-        let Some(ready) = next_ready else {
-            let mut cycle_idx = 0u16;
-            for idx in 0..n_u16 {
-                if !dropped.contains(idx) {
-                    cycle_idx = idx;
-                    break;
-                }
-            }
-            return Err(SelfRefError::CyclicSelfDependency { cycle_field: FieldIdx(cycle_idx) });
-        };
+    while let Some(field) = ready.first_set() {
+        let bit = FieldSet::singleton(field);
+        ready = ready.difference(bit);
+        remaining = remaining.difference(bit);
+        drop_order.push(FieldIdx(field));
 
-        dropped = dropped.with(ready);
-        drop_order.push(FieldIdx(ready));
-
-        // Release prerequisites on every owner borrowed by `ready`.
-        let mut rem_owners = dep_to_owners[usize::from(ready)];
+        // Release prerequisites on every owner borrowed by `field`.
+        let mut rem_owners = dep_to_owners[usize::from(field)];
         while let Some(owner_idx) = rem_owners.first_set() {
             rem_owners = rem_owners.difference(FieldSet::singleton(owner_idx));
             let own_slot = usize::from(owner_idx);
             in_degree[own_slot] = in_degree[own_slot].saturating_sub(1);
+            if in_degree[own_slot] == 0 {
+                ready = ready.with(owner_idx);
+            }
         }
     }
+    if let Some(field) = remaining.first_set() {
+        return Err(SelfRefError::CyclicSelfDependency { cycle_field: FieldIdx(field) });
+    }
 
-    let all_fields = FieldSet::all_of(n_u16);
-    let unrelated_fields = all_fields.difference(owner_fields.union(dependent_fields));
+    let unrelated_fields = seen.difference(owner_fields.union(dependent_fields));
 
     Ok(VerifiedSelfRefPlan {
         struct_id: spec.struct_id,
         is_movable: true,
-        all_fields,
+        all_fields: seen,
         owner_fields,
         dependent_fields,
         unrelated_fields,
@@ -387,7 +377,7 @@ pub fn check_self_field_access(
                 Ok(())
             }
         }
-        SelfFieldAccess::MutField(field) => {
+        SelfFieldAccess::MutField(field) | SelfFieldAccess::MoveField(field) => {
             if !plan.all_fields.contains(field.0) {
                 Err(SelfRefError::UnknownField { field })
             } else if plan.owner_fields.contains(field.0) {
@@ -396,26 +386,10 @@ pub fn check_self_field_access(
                     dependent_fields: plan.dependent_fields,
                 })
             } else if plan.dependent_fields.contains(field.0) {
-                Err(SelfRefError::DependentMutated {
-                    dependent: field,
-                    owner_fields: plan.owner_fields,
-                })
-            } else {
-                Ok(())
-            }
-        }
-        SelfFieldAccess::MoveField(field) => {
-            if !plan.all_fields.contains(field.0) {
-                Err(SelfRefError::UnknownField { field })
-            } else if plan.owner_fields.contains(field.0) {
-                Err(SelfRefError::OwnerMutatedWhileBorrowed {
-                    owner: field,
-                    dependent_fields: plan.dependent_fields,
-                })
-            } else if plan.dependent_fields.contains(field.0) {
-                Err(SelfRefError::DependentMovedOut {
-                    dependent: field,
-                    owner_fields: plan.owner_fields,
+                Err(if matches!(access, SelfFieldAccess::MoveField(_)) {
+                    SelfRefError::DependentMovedOut { dependent: field, owner_fields: plan.owner_fields }
+                } else {
+                    SelfRefError::DependentMutated { dependent: field, owner_fields: plan.owner_fields }
                 })
             } else {
                 Ok(())

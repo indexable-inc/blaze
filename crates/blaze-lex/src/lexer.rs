@@ -189,6 +189,24 @@ fn is_emoji(c: char) -> bool {
     !c.is_ascii() && blaze_unicode::is_emoji(c)
 }
 
+#[inline]
+pub(crate) fn find_byte(cpu: Cpu, bytes: &[u8], byte: u8) -> Option<usize> {
+    if cpu.path == Path::Scalar {
+        scalar_oracle::find_byte(bytes, byte)
+    } else {
+        simd::find_byte(bytes, byte)
+    }
+}
+
+#[inline]
+pub(crate) fn scan_ascii_ident_continue(cpu: Cpu, bytes: &[u8]) -> usize {
+    if cpu.path == Path::Scalar {
+        scalar_oracle::scan_ascii_ident_continue(bytes)
+    } else {
+        simd::scan_ascii_ident_continue(bytes)
+    }
+}
+
 /// The end of a double-quoted string whose opening quote ends at `from`: the offset after its
 /// closing quote, or `None` when the text ends first. rustc_lexer's rule: a `\` followed by `\`
 /// or `"` takes that byte with it.
@@ -307,11 +325,6 @@ impl<'a> Cursor<'a> {
     }
 
     #[inline(always)]
-    fn third(&self) -> char {
-        self.peek(2)
-    }
-
-    #[inline(always)]
     fn is_eof(&self) -> bool {
         self.pos >= self.bytes.len()
     }
@@ -331,18 +344,16 @@ impl<'a> Cursor<'a> {
 
     #[inline(always)]
     fn eat_while(&mut self, mut predicate: impl FnMut(char) -> bool) {
-        while predicate(self.first()) && !self.is_eof() {
-            self.bump();
+        while let Some(c) = self.char_at(self.pos) {
+            if !predicate(c) {
+                break;
+            }
+            self.pos += c.len_utf8();
         }
     }
 
     fn eat_until(&mut self, byte: u8) {
-        let rest = self.bytes.get(self.pos..).unwrap_or_default();
-        let found = if self.cpu.path == Path::Scalar {
-            scalar_oracle::find_byte(rest, byte)
-        } else {
-            simd::find_byte(rest, byte)
-        };
+        let found = find_byte(self.cpu, &self.bytes[self.pos..], byte);
         self.pos = found.map_or(self.bytes.len(), |index| self.pos + index);
     }
 
@@ -355,12 +366,7 @@ impl<'a> Cursor<'a> {
     #[inline(always)]
     fn eat_id_continue(&mut self) {
         loop {
-            let rest = self.bytes.get(self.pos..).unwrap_or_default();
-            self.pos += if self.cpu.path == Path::Scalar {
-                scalar_oracle::scan_ascii_ident_continue(rest)
-            } else {
-                simd::scan_ascii_ident_continue(rest)
-            };
+            self.pos += scan_ascii_ident_continue(self.cpu, &self.bytes[self.pos..]);
             match self.bytes.get(self.pos) {
                 Some(&byte) if byte >= 0x80 => {
                     let c = self.first();
@@ -504,18 +510,19 @@ impl<'a> Cursor<'a> {
     }
 
     fn c_or_byte_string(&mut self, prefix: Prefix) -> TokenKind {
-        match (self.first(), self.second(), prefix) {
-            ('\'', _, Prefix::Byte) => {
-                self.bump();
-                let terminated = self.single_quoted_string();
+        match (self.bytes.get(self.pos), prefix) {
+            (Some(b'\''), Prefix::Byte) => {
+                self.pos += 1;
+                let first = self.first();
+                let terminated = self.single_quoted_string(first);
                 let suffix_start = self.pos_within_token();
                 if terminated {
                     self.eat_identifier();
                 }
                 TokenKind::Literal { kind: LiteralKind::Byte { terminated }, suffix_start }
             }
-            ('"', _, _) => {
-                self.bump();
+            (Some(b'"'), _) => {
+                self.pos += 1;
                 let terminated = self.double_quoted_string();
                 let suffix_start = self.pos_within_token();
                 if terminated {
@@ -527,8 +534,8 @@ impl<'a> Cursor<'a> {
                 };
                 TokenKind::Literal { kind, suffix_start }
             }
-            ('r', '"', _) | ('r', '#', _) => {
-                self.bump();
+            (Some(b'r'), _) if matches!(self.bytes.get(self.pos + 1), Some(b'"' | b'#')) => {
+                self.pos += 1;
                 let n_hashes = self.raw_double_quoted_string();
                 let suffix_start = self.pos_within_token();
                 if n_hashes.is_some() {
@@ -551,14 +558,14 @@ impl<'a> Cursor<'a> {
                 'b' => {
                     base = Base::Binary;
                     self.bump();
-                    if !self.eat_decimal_digits() {
+                    if !self.eat_required_digits() {
                         return LiteralKind::Int { base, empty_int: true };
                     }
                 }
                 'o' => {
                     base = Base::Octal;
                     self.bump();
-                    if !self.eat_decimal_digits() {
+                    if !self.eat_required_digits() {
                         return LiteralKind::Int { base, empty_int: true };
                     }
                 }
@@ -580,8 +587,12 @@ impl<'a> Cursor<'a> {
         }
 
         match self.first() {
-            '.' if self.second() != '.' && !is_id_start(self.second()) => {
-                self.bump();
+            '.' => {
+                let next = self.second();
+                if next == '.' || is_id_start(next) {
+                    return LiteralKind::Int { base, empty_int: false };
+                }
+                self.pos += 1;
                 let mut empty_exponent = false;
                 if self.first().is_ascii_digit() {
                     self.eat_decimal_digits();
@@ -602,15 +613,14 @@ impl<'a> Cursor<'a> {
     }
 
     fn lifetime_or_char(&mut self) -> TokenKind {
-        let can_be_a_lifetime = if self.second() == '\'' {
-            false
-        } else {
-            is_id_start(self.first()) || self.first().is_ascii_digit()
-        };
-        let can_be_a_lifetime = can_be_a_lifetime && self.plant != Plant::LifetimeAsChar;
+        let first = self.first();
+        let starts_with_number = first.is_ascii_digit();
+        let can_be_a_lifetime = self.bytes.get(self.pos + first.len_utf8()) != Some(&b'\'')
+            && (is_id_start(first) || starts_with_number)
+            && self.plant != Plant::LifetimeAsChar;
 
         if !can_be_a_lifetime {
-            let terminated = self.single_quoted_string();
+            let terminated = self.single_quoted_string(first);
             let suffix_start = self.pos_within_token();
             if terminated {
                 self.eat_identifier();
@@ -618,32 +628,31 @@ impl<'a> Cursor<'a> {
             return TokenKind::Literal { kind: LiteralKind::Char { terminated }, suffix_start };
         }
 
-        if self.first() == 'r' && self.second() == '#' && is_id_start(self.third()) {
-            self.bump();
-            self.bump();
-            self.bump();
-            self.eat_id_continue();
-            return TokenKind::RawLifetime;
+        if first == 'r' && self.bytes.get(self.pos + 1) == Some(&b'#') {
+            let name = self.char_at(self.pos + 2).unwrap_or(EOF_CHAR);
+            if is_id_start(name) {
+                self.pos += 2 + name.len_utf8();
+                self.eat_id_continue();
+                return TokenKind::RawLifetime;
+            }
         }
 
-        let starts_with_number = self.first().is_ascii_digit();
-        self.bump();
+        self.pos += first.len_utf8();
         self.eat_id_continue();
 
-        match self.first() {
-            '\'' => {
-                self.bump();
+        match self.bytes.get(self.pos) {
+            Some(b'\'') => {
+                self.pos += 1;
                 TokenKind::Literal { kind: LiteralKind::Char { terminated: true }, suffix_start: self.pos_within_token() }
             }
-            '#' if !starts_with_number => TokenKind::UnknownPrefixLifetime,
+            Some(b'#') if !starts_with_number => TokenKind::UnknownPrefixLifetime,
             _ => TokenKind::Lifetime { starts_with_number },
         }
     }
 
-    fn single_quoted_string(&mut self) -> bool {
-        if self.second() == '\'' && self.first() != '\\' {
-            self.bump();
-            self.bump();
+    fn single_quoted_string(&mut self, first: char) -> bool {
+        if first != '\\' && self.bytes.get(self.pos + first.len_utf8()) == Some(&b'\'') {
+            self.pos += first.len_utf8() + 1;
             return true;
         }
         loop {
@@ -766,21 +775,35 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Digits and `_` by mask; whether any was a digit.
-    fn eat_decimal_digits(&mut self) -> bool {
-        let rest = self.bytes.get(self.pos..).unwrap_or_default();
-        let digits = if self.cpu.path == Path::Scalar {
+    fn eat_decimal_digits(&mut self) {
+        let rest = &self.bytes[self.pos..];
+        self.pos += if self.cpu.path == Path::Scalar {
             scalar_oracle::scan_ascii_digits_or_underscore(rest)
         } else {
             simd::scan_ascii_digits_or_underscore(rest)
         };
-        self.pos += digits;
-        rest.get(..digits).is_some_and(|run| run.iter().any(u8::is_ascii_digit))
+    }
+
+    /// After a base prefix or exponent marker, underscores alone mean an empty run.
+    /// Skip them first so any progress in the remaining run proves it contains a digit.
+    fn eat_required_digits(&mut self) -> bool {
+        if self.bytes.get(self.pos) == Some(&b'_') {
+            self.pos += 1;
+            let rest = &self.bytes[self.pos..];
+            self.pos += if self.cpu.path == Path::Scalar {
+                scalar_oracle::count_leading_byte(rest, b'_', rest.len())
+            } else {
+                simd::count_leading_byte(rest, b'_', rest.len())
+            };
+        }
+        let start = self.pos;
+        self.eat_decimal_digits();
+        self.pos != start
     }
 
     fn eat_hexadecimal_digits(&mut self) -> bool {
-        if self.cpu.path == crate::cpu::Path::Scalar {
-            return self.eat_hexadecimal_digits_scalar();
+        if self.cpu.path == Path::Scalar {
+            return self.eat_hexadecimal_digits_scalar(false);
         }
         let mut has_digits = false;
         let zero = Simd::<u8, 16>::splat(b'0');
@@ -808,6 +831,10 @@ impl<'a> Cursor<'a> {
                 return has_digits;
             }
         }
+        self.eat_hexadecimal_digits_scalar(has_digits)
+    }
+
+    fn eat_hexadecimal_digits_scalar(&mut self, has_digits: bool) -> bool {
         let mut flags = 0u8;
         while let Some(&byte) = self.bytes.get(self.pos) {
             let class = HEX_BYTE[usize::from(byte)];
@@ -820,36 +847,20 @@ impl<'a> Cursor<'a> {
         has_digits || (flags & 2) != 0
     }
 
-    fn eat_hexadecimal_digits_scalar(&mut self) -> bool {
-        let mut has_digits = false;
-        loop {
-            match self.first() {
-                '_' => {
-                    self.bump();
-                }
-                '0'..='9' | 'a'..='f' | 'A'..='F' => {
-                    has_digits = true;
-                    self.bump();
-                }
-                _ => break,
-            }
-        }
-        has_digits
-    }
-
     fn eat_float_exponent(&mut self) -> bool {
-        if self.first() == '-' || self.first() == '+' {
-            self.bump();
+        if matches!(self.bytes.get(self.pos), Some(b'-' | b'+')) {
+            self.pos += 1;
         }
-        self.eat_decimal_digits()
+        self.eat_required_digits()
     }
 
     /// An identifier (a literal's suffix, a raw identifier's name), `_` included.
     pub(crate) fn eat_identifier(&mut self) {
-        if !is_id_start(self.first()) {
+        let first = self.first();
+        if !is_id_start(first) {
             return;
         }
-        self.bump();
+        self.pos += first.len_utf8();
         self.eat_id_continue();
     }
 }

@@ -390,6 +390,45 @@ fn shared_byte_scanner_preserves_tokens_and_newline_offsets() {
     assert_eq!(counted.stats.vector_chunks * simd_width() + counted.stats.tail_bytes, text.len());
 }
 
+#[test]
+fn token_spans_match_at_every_word_offset() {
+    let paths = cpus();
+    for len in 0..=72 {
+        let run = "a".repeat(len);
+        let spaces = " ".repeat(len);
+        let separators = "_".repeat(len);
+        for offset in 0..8 {
+            let pad = ";".repeat(offset);
+            let text = format!(
+                "{pad}{run}é漢_9{run};{spaces}\t\u{2028}{spaces}\r\n\
+                 //{run}🦀\r\n/*{run}/*é*/{run}*/ //{run}\n\
+                 \"{run}\\\"{run}🦀\"é{run}; 'é' 'a{run} 'r#é; \
+                 0b{separators}; 0o{separators}7; 1e+{separators}; 1e-{separators}9f32"
+            );
+            let want = reference(&text, FrontmatterAllowed::No);
+            for &cpu in &paths {
+                let mut tokens = tokenize(&text, FrontmatterAllowed::No, cpu);
+                let mut start = 0usize;
+                for &token in &want {
+                    let end = start + token.len.widen_to::<usize>();
+                    assert_eq!(tokens.next(), Some(token), "{cpu:?} {start}..{end} in {text:?}");
+                    assert!(text.get(start..end).is_some());
+                    start = end;
+                }
+                assert_eq!(start, text.len());
+                assert_eq!(tokens.next(), None);
+            }
+        }
+        for ending in ["\n", "\r\n", "\r\n ", "\u{200e}"] {
+            let text = format!("{spaces}{ending}---toml\nx\n---\nfn f() {{}}");
+            for &cpu in &paths {
+                same_tokens("leading whitespace", &text, FrontmatterAllowed::Yes, cpu, Plant::Clean)
+                    .expect("frontmatter matches rustc_lexer");
+            }
+        }
+    }
+}
+
 const PIECES: &[&str] = &[
     "r", "b", "c", "k", "br", "cr", "r#", "k#", "r#a", "k#fn", "r#_", "#", "##", "#\"", "##\"a\"##", "\"", "\"a\"",
     "\"\\\"\"", "\"\\\\\"", "\"\\\\\\\"\"", "\"a\\\nb\"", "\"{\"", "\"}\"", "\"//\"", "\"/*\"", "'", "'a", "'a'", "'\\''",
@@ -536,6 +575,32 @@ const SEQUENCES: &[&[u8]] = &[
     b"\xf0\x9f",
 ];
 
+#[test]
+fn utf8_after_ascii_runs_at_unaligned_offsets() {
+    let paths = cpus();
+    let mut bytes = [b'x'; 7 + 72 + 4 + 8];
+    for offset in 0..8 {
+        for len in 0..=72 {
+            let at = offset + len;
+            bytes[at..at + 4].copy_from_slice("🦀".as_bytes());
+            for &cpu in &paths {
+                for end in at..=at + 4 {
+                    same_utf8("ASCII and a possibly truncated scalar", &bytes[offset..end], cpu)
+                        .expect("validity and first error offset match core");
+                }
+                same_utf8("UTF-8 between ASCII runs", &bytes[offset..at + 12], cpu)
+                    .expect("mixed word matches core");
+            }
+            bytes[at] = 0xff;
+            for &cpu in &paths {
+                same_utf8("invalid lead between ASCII runs", &bytes[offset..at + 12], cpu)
+                    .expect("first error offset matches core");
+            }
+            bytes[at..at + 4].fill(b'x');
+        }
+    }
+}
+
 fn utf8_case(tape: &Tape) -> Vec<u8> {
     let mut bytes = vec![b'a'; tape.index(80, "alignment")];
     let pieces = tape.vec(0..=12, "sequences", |tape| {
@@ -634,6 +699,31 @@ fn every_class_of_every_byte_on_every_path_is_its_predicate() {
         }
         Ok(())
     });
+}
+
+#[test]
+fn brace_counts_preserve_order_and_yield_to_hazards() {
+    use crate::monoid::{StackMonoid, classify_hazard_and_braces_16};
+
+    for n in 0..=16usize {
+        let count = n.narrow_or_stop::<u32>();
+        for (byte, open, close) in [(b'{', count, 0), (b'}', 0, count)] {
+            let mut chunk = [b' '; 16];
+            chunk[..n].fill(byte);
+            let clean = classify_hazard_and_braces_16(&chunk);
+            assert!(!clean.hazard);
+            assert_eq!(clean.braces, StackMonoid { open, close });
+            chunk[15] = b'/';
+            let hazardous = classify_hazard_and_braces_16(&chunk);
+            assert!(hazardous.hazard);
+            assert_eq!(hazardous.braces, StackMonoid::IDENTITY);
+        }
+    }
+    let mut chunk = [b' '; 16];
+    chunk[..2].copy_from_slice(b"}{");
+    assert_eq!(classify_hazard_and_braces_16(&chunk).braces, StackMonoid { close: 1, open: 1 });
+    chunk.swap(0, 1);
+    assert_eq!(classify_hazard_and_braces_16(&chunk).braces, StackMonoid::IDENTITY);
 }
 
 #[test]

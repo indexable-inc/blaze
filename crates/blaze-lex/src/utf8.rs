@@ -12,6 +12,8 @@
 use core::simd::Simd;
 use core::simd::num::SimdUint;
 
+use blaze_memchr::simd::swar::ByteChunk;
+
 use crate::Cpu;
 use crate::cpu::Path;
 #[cfg(target_arch = "x86_64")]
@@ -82,7 +84,16 @@ pub(crate) fn first_invalid_scalar(bytes: &[u8]) -> Option<usize> {
     while at < bytes.len() {
         let lead = bytes[at];
         if lead < 0x80 {
+            // Skip only complete ASCII characters. Resume at the first high bit
+            // so the sequence checks below still see every non-ASCII lead.
             at += 1;
+            while let Some(word) = ByteChunk::load_unaligned(&bytes[at..]) {
+                if word.any_non_ascii() {
+                    at += word.to_mask().first_set().expect("non-ASCII word has a high bit");
+                    break;
+                }
+                at += ByteChunk::WIDTH;
+            }
             continue;
         }
         let width = match lead {
