@@ -672,11 +672,43 @@ using alloc: Alloc<'_> {
     LinearGuard::dismiss(rpo)
 }
 
-/// Packs LIR stack slots starting at `base_offset` using sound forward may-addressed lifetime
-/// coloring (`SlotLive`, `SlotDead`, and provenance-tracked `SlotAddr` uses), refusing if the
-/// packed frame reaches `frame_limit`.
+/// Whether consuming a `SlotAddr`-derived value as the `value_operand_index`-th
+/// `Word::Value` operand of `op` can leak/escape the slot's address outside direct
+/// SSA provenance tracking (e.g. stored into memory, passed to a call/invoke/asm,
+/// converted to an integer or vector, selected, or forwarded across a CFG edge).
 ///
-/// Reused by `pass.rs` (Reference tier), `opt/misel.rs` (AArch64 opt/fast), and `opt/x86_64.rs`
+/// Sound by construction: only the closed set of pure non-escaping address-dereference
+/// and comparison positions return `false`; every other op conservatively escapes and
+/// pins the slot (`never_kill = true`) so `SlotDead` cannot recycle its stack bytes
+/// while a hidden or derived pointer may still alias them.
+#[inline]
+pub(crate) const fn slot_value_operand_escapes(op: Op, value_operand_index: usize) -> bool {
+    match op {
+        // Pure memory reads through address operand 0 only.
+        Op::Load | Op::AtomicLoad => value_operand_index != 0,
+        // `Store(val, addr, off)` / `AtomicStore(val, addr)`:
+        // operand 0 is the stored value (ESCAPES), operand 1 is the destination address.
+        Op::Store | Op::AtomicStore => value_operand_index != 1,
+        // `AtomicRmw(rmw, addr, val)` / `Cmpxchg(addr, expected, new)`:
+        // operand 0 is the address; stored/compared operand values escape.
+        Op::AtomicRmw | Op::Cmpxchg => value_operand_index != 0,
+        // Bulk memory ops dereference their address operands without leaking the pointer values.
+        Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => false,
+        // `MaskedLoad(addr, mask, passthru)` / `Gather(addrs, mask, passthru)`:
+        // operand 0 is address(es), operand 1 is mask, operand 2 (`passthru`) may escape.
+        Op::MaskedLoad | Op::Gather => value_operand_index != 0 && value_operand_index != 1,
+        // `MaskedStore(val, addr, mask)` / `Scatter(vals, addrs, mask)`:
+        // operand 0 is stored value(s) (ESCAPES), operands 1..=2 are address(es)/mask.
+        Op::MaskedStore | Op::Scatter => value_operand_index == 0,
+        // Pure comparisons/assumptions produce `i1` / void without leaking pointer provenance.
+        Op::Icmp | Op::Assume => false,
+        // Every other op (`Call*`, `Invoke*`, `TailCall*`, `TargetIntrinsic`, `Asm*`, `Select`,
+        // `Expose`, `PtrAddr`, `Bitcast`, `Splat`, `Insert`, `Shuffle`, `Swizzle`, terminators,
+        // and any future op) conservatively escapes the slot address.
+        _ => true,
+    }
+}
+
 /// Computes compact, lifetime-colored stack-slot offsets from pre-collected per-block slot
 /// `Live`/`Dead` events and an arbitrary CFG successor oracle (`succs_of`).
 ///
@@ -685,7 +717,8 @@ using alloc: Alloc<'_> {
 ///
 /// Each entry in `events[event_start[b]..event_start[b + 1]]` encodes `(slot_idx << 1)` for a
 /// `Live` event or `(slot_idx << 1) | 1` for a `Dead` event. `never_kill[slot_idx]` disables
-/// `Dead` kills for slots whose address escaped to a `Select` or block-parameter/terminator edge.
+/// `Dead` kills for slots whose address escaped outside direct SSA provenance tracking
+/// ([`slot_value_operand_escapes`]).
 #[expect(clippy::too_many_arguments, reason = "shared slot coloring core parameterized by slots, CFG, events, and layout bounds")]
 pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
     slots: &[blaze_lir::func::SlotRec],
@@ -1044,7 +1077,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                         set_u32(&mut val_slot, inst, s_raw);
                     }
                 }
-                Op::PtrAdd | Op::Freeze | Op::PtrWithAddr => {
+                Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast => {
                     let mut first_val = NONE;
                     walk_operands(view, inst, &mut |w| {
                         if first_val == NONE
@@ -1091,17 +1124,19 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                         with alloc = scratch { events.push((s_raw << 1) | 1); }
                     }
                 }
-                Op::SlotAddr | Op::PtrAdd | Op::Freeze | Op::PtrWithAddr => {}
+                Op::SlotAddr | Op::PtrAdd | Op::Freeze | Op::PtrWithAddr | Op::AddrSpaceCast => {}
                 _ => {
-                    let escapes_to_phi_or_select = op == Op::Select || op.is_terminator();
+                    let mut val_ord: usize = 0;
                     walk_operands(view, inst, &mut |w| {
                         if let Word::Value(v) = w {
+                            let escapes = slot_value_operand_escapes(op, val_ord);
+                            val_ord += 1;
                             let vi = idx(v);
                             if vi < n {
                                 let s_raw = get_u32(&val_slot, vi);
                                 if s_raw != NONE {
                                     with alloc = scratch { events.push(s_raw << 1); }
-                                    if escapes_to_phi_or_select
+                                    if escapes
                                         && let Some(nk) = never_kill.get_mut(idx(s_raw))
                                     {
                                         *nk = true;
@@ -1183,4 +1218,163 @@ pub(crate) fn sole_switch_defaults<A: Allocator + Copy>(view: View<'_>, alloc: A
         }
     }
     switch_term
+}
+
+#[cfg(test)]
+mod slot_escape_tests {
+    use super::pack_slots;
+    use blaze_lir::{
+        Flags, Op, Ty,
+        builder::{Builder, Full, MemAttrs, Param, Variadic},
+        func::{BlockKind, Conv, RefKind, SlotKind},
+    };
+    use blaze_own::Alloc;
+
+    /// Regression test (Wave 26B): `pack_slots` must treat a `SlotAddr`-derived pointer
+    /// consumed in any escaping position (`Store` value operand, `Call` argument, `Expose`)
+    /// as `never_kill` so a subsequent `SlotDead` cannot overlap another slot onto stack bytes
+    /// still reachable through the escaped pointer, while non-escaping `Store` destination
+    /// addresses still pack cleanly.
+    #[test]
+    fn pack_slots_pins_escaped_slot_addresses_and_packs_nonescaping() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        // 1. `Store(val = &s0, addr = &holder)` escapes `s0` (value operand 0); even after
+        //    `SlotDead(s0)`, `s1` MUST NOT share stack bytes with `s0`.
+        let store_escape = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let holder = b.slot(8, 3, SlotKind::Named);
+            let s0 = b.slot(1024, 3, SlotKind::Named);
+            let s1 = b.slot(1024, 3, SlotKind::Named);
+            b.slot_live(holder);
+            b.slot_live(s0);
+            let ph = b.slot_addr(holder);
+            let p0 = b.slot_addr(s0);
+            let c1 = b.iconst(Ty::I64, 0x1111_2222);
+            b.store(Flags::NONE, c1, p0, 0, MemAttrs::aligned(3));
+            // Store `&s0` as the *value* into `holder`: provenance escapes SSA.
+            b.store(Flags::NONE, p0, ph, 0, MemAttrs::aligned(3));
+            b.slot_dead(s0);
+            b.slot_live(s1);
+            let p1 = b.slot_addr(s1);
+            let c2 = b.iconst(Ty::I64, 0x9999_8888);
+            b.store(Flags::NONE, c2, p1, 0, MemAttrs::aligned(3));
+            let reloaded_p0 = b.load(Ty::PTR, Flags::NONE, ph, 0, MemAttrs::aligned(3));
+            let out = b.load(Ty::I64, Flags::NONE, reloaded_p0, 0, MemAttrs::aligned(3));
+            b.slot_dead(s1);
+            b.slot_dead(holder);
+            b.ret(&[out]);
+            b.finish_checked().unwrap()
+        };
+        let packed_store = pack_slots(store_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        assert!(
+            packed_store.slot_at[1] + 1024 <= packed_store.slot_at[2]
+                || packed_store.slot_at[2] + 1024 <= packed_store.slot_at[1],
+            "store-escaped s0 ({}) and s1 ({}) must never overlap",
+            packed_store.slot_at[1],
+            packed_store.slot_at[2],
+        );
+
+        // 2. `Call(callee, [&s0])` escapes `s0` (e.g. `Option::as_ref(&tmp)` returning a derived
+        //    pointer whose SSA provenance is untracked); `s1` MUST NOT overlap `s0`.
+        let call_escape = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let callee_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::PTR)]);
+            let callee_ref = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let s0 = b.slot(1024, 3, SlotKind::Named);
+            let s1 = b.slot(1024, 3, SlotKind::Named);
+            b.slot_live(s0);
+            let p0 = b.slot_addr(s0);
+            let derived = b.call(Flags::NONE, callee_ref, callee_sig, &[p0]);
+            b.slot_dead(s0);
+            b.slot_live(s1);
+            let p1 = b.slot_addr(s1);
+            let c2 = b.iconst(Ty::I64, 7);
+            b.store(Flags::NONE, c2, p1, 0, MemAttrs::aligned(3));
+            let out = b.load(Ty::I64, Flags::NONE, derived, 0, MemAttrs::aligned(3));
+            b.slot_dead(s1);
+            b.ret(&[out]);
+            b.finish_checked().unwrap()
+        };
+        let packed_call = pack_slots(call_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        assert!(
+            packed_call.slot_at[0] + 1024 <= packed_call.slot_at[1]
+                || packed_call.slot_at[1] + 1024 <= packed_call.slot_at[0],
+            "call-escaped s0 ({}) and s1 ({}) must never overlap",
+            packed_call.slot_at[0],
+            packed_call.slot_at[1],
+        );
+
+        // 3. `Expose(&s0)` escapes `s0`; `s1` MUST NOT overlap `s0`.
+        let expose_escape = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let s0 = b.slot(1024, 3, SlotKind::Named);
+            let s1 = b.slot(1024, 3, SlotKind::Named);
+            b.slot_live(s0);
+            let p0 = b.slot_addr(s0);
+            let addr_int = b.convert(Op::Expose, Flags::NONE, Ty::I64, p0);
+            b.slot_dead(s0);
+            b.slot_live(s1);
+            let p1 = b.slot_addr(s1);
+            let c2 = b.iconst(Ty::I64, 9);
+            b.store(Flags::NONE, c2, p1, 0, MemAttrs::aligned(3));
+            let p0_back = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, addr_int);
+            let out = b.load(Ty::I64, Flags::NONE, p0_back, 0, MemAttrs::aligned(3));
+            b.slot_dead(s1);
+            b.ret(&[out]);
+            b.finish_checked().unwrap()
+        };
+        let packed_expose = pack_slots(expose_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        assert!(
+            packed_expose.slot_at[0] + 1024 <= packed_expose.slot_at[1]
+                || packed_expose.slot_at[1] + 1024 <= packed_expose.slot_at[0],
+            "expose-escaped s0 ({}) and s1 ({}) must never overlap",
+            packed_expose.slot_at[0],
+            packed_expose.slot_at[1],
+        );
+
+        // 4. Causal control: non-escaping `Store(const, &s0)` (destination address operand 1)
+        //    followed by `SlotDead(s0)` MUST still pack `s0` and `s1` onto the same offset.
+        let non_escape = {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let s0 = b.slot(1024, 3, SlotKind::Named);
+            let s1 = b.slot(1024, 3, SlotKind::Named);
+            b.slot_live(s0);
+            let p0 = b.slot_addr(s0);
+            let c1 = b.iconst(Ty::I64, 1);
+            b.store(Flags::NONE, c1, p0, 0, MemAttrs::aligned(3));
+            let v0 = b.load(Ty::I64, Flags::NONE, p0, 0, MemAttrs::aligned(3));
+            b.slot_dead(s0);
+            b.slot_live(s1);
+            let p1 = b.slot_addr(s1);
+            let c2 = b.iconst(Ty::I64, 2);
+            b.store(Flags::NONE, c2, p1, 0, MemAttrs::aligned(3));
+            let v1 = b.load(Ty::I64, Flags::NONE, p1, 0, MemAttrs::aligned(3));
+            b.slot_dead(s1);
+            let sum = b.binary(Op::Add, Flags::NONE, v0, v1);
+            b.ret(&[sum]);
+            b.finish_checked().unwrap()
+        };
+        let packed_ctrl = pack_slots(non_escape.view(), 0, crate::pass::FRAME_LIMIT, alloc).expect("packs");
+        assert_eq!(
+            packed_ctrl.slot_at[0], packed_ctrl.slot_at[1],
+            "non-escaping dead s0 must still share stack storage with subsequent s1",
+        );
+    }
 }

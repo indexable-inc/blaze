@@ -3272,14 +3272,18 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
         if let Some(record_of) = surface_outline_of(file, path)
             && let Some(digest) = crate::engine_tasks::surface_of(record_of)
         {
-            record.reads.push((surface, digest));
+            // Canonicalize `record.reads` to the outline's owning slot (`record_of.name`), matching
+            // `reads` and `front_load.rs`: a `#[cfg_attr(..., path = ".../mod.rs")]` found file is
+            // outlined under its module slot (`.../dir.rs`), so storing the physical path here made
+            // `PipelinedDag::ensure_member_held` miss the file's `Signature` heads.
+            record.reads.push((Name::new(Kind::Surface, record_of.name.subject), digest));
             reads.push((CellId { of: record_of.name, cell: crate::engine_tasks::SURFACE }, digest));
         } else if let Some(record_of) = outline_of(file, path)
             && record_of.out == crate::work::failed_out()
         {
             // A failed outline (e.g. non-UTF-8 `FILE_NOT_TEXT`) defines `WHOLE = failed_out()`
             // and no `SURFACE` cell; bind to `WHOLE` so fixing the file wakes this crate.
-            record.reads.push((file, record_of.out));
+            record.reads.push((record_of.name, record_of.out));
             reads.push((CellId { of: record_of.name, cell: WHOLE }, record_of.out));
         } else {
             return Err(unseen(surface, path).into());

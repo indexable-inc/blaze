@@ -7728,6 +7728,58 @@ impl<'f> BodiesStage<'f> {
         self.ownerless == 0 && self.ran.iter().all(|one| matches!(one.said(), None | Some(Said::BorrowsUnchecked(_))))
     }
 
+    /// Merges newly completed `Ran` entries into sorted `self.ran`, replacing any prior entry with
+    /// the same task `name`. Enforces strict `name` uniqueness so re-entered bodies across multiple
+    /// pipelined `Bodies` waves never leave stale failed entries that poison `whole()` or make
+    /// `binary_search_by_key` ambiguous.
+    fn merge_ran(&mut self, incoming: &mut Vec<Ran<'f>, Global>) {
+        if incoming.is_empty() {
+            return;
+        }
+        incoming.sort_by_key(|one| one.name);
+        // Keep the latest entry if `incoming` itself contains duplicate names.
+        let mut deduped: Vec<Ran<'f>, Global> = Vec::with_capacity_in(incoming.len(), Global);
+        for one in incoming.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && last.name == one.name
+            {
+                *last = one;
+            } else {
+                deduped.push(one);
+            }
+        }
+        if self.ran.is_empty() {
+            self.ran = deduped;
+            return;
+        }
+        let cap = self.ran.len() + deduped.len();
+        let existing = core::mem::replace(&mut self.ran, Vec::with_capacity_in(cap, Global));
+        let mut old_iter = existing.into_iter().peekable();
+        let mut new_iter = deduped.into_iter().peekable();
+        loop {
+            match (old_iter.peek(), new_iter.peek()) {
+                (Some(old), Some(new)) => match old.name.cmp(&new.name) {
+                    core::cmp::Ordering::Less => self.ran.push(old_iter.next().expect("peeked old")),
+                    core::cmp::Ordering::Greater => self.ran.push(new_iter.next().expect("peeked new")),
+                    core::cmp::Ordering::Equal => {
+                        let _ = old_iter.next();
+                        self.ran.push(new_iter.next().expect("peeked new"));
+                    }
+                },
+                (Some(_), None) => {
+                    self.ran.extend(old_iter);
+                    break;
+                }
+                (None, Some(_)) => {
+                    self.ran.extend(new_iter);
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        debug_assert!(self.ran.windows(2).all(|w| w[0].name < w[1].name), "BodiesStage::ran must stay strictly sorted and unique by name");
+    }
+
     /// A Bodies phase's setup, on the coordinator, once a phase: each member crate's check scope
     /// and files the entered bodies touch, their listings and item keys (`groups`), and each
     /// task decided: a body to check (in [`Prepared`]), or its row now, in `buffer` (a refusal at
@@ -7867,6 +7919,7 @@ impl<'f> BodiesStage<'f> {
         };
         // 2. Each task: a body to check, or its result now.
         let mut ones: Vec<One<'f>, &'f Frame> = Vec::with_capacity_in(tasks.len(), frame);
+        let mut planned_ran: Vec<Ran<'f>, Global> = Vec::new_in(Global);
         // Who checks each body (engine_body_plan.rs `Holders::decide`), and what that is a
         // function of; reused a task.
         // In `Global` as `Holders::decide` takes them (engine_body_plan.rs, moved here unchanged).
@@ -7968,7 +8021,7 @@ impl<'f> BodiesStage<'f> {
                                 self.outside.push(row.base, file, is);
                             }
                             self.clean += 1;
-                            self.ran.push(Ran::without_check(name, label, file));
+                            planned_ran.push(Ran::without_check(name, label, file));
                             continue;
                         }
                         // No member crate's records hold the body's file: checked by no crate. It
@@ -7987,7 +8040,7 @@ impl<'f> BodiesStage<'f> {
                             let out = ContentId::of(OWNERLESS_DOMAIN, &name.subject.0);
                             buffer.done.push(Outcome::made(task, out, SVec::new_in(alloc), reads, 0, false));
                             self.clean += 1;
-                            self.ran.push(Ran::without_check(name, "", file));
+                            planned_ran.push(Ran::without_check(name, "", file));
                             continue;
                         }
                     }
@@ -8012,8 +8065,9 @@ impl<'f> BodiesStage<'f> {
                 false => label,
             };
             let note = frame.alloc(BodyNote { said: Said::RefusedAtPlan(refused), head_failed: None });
-            self.ran.push(Ran { note: Some(note), ..Ran::without_check(name, label, file) });
+            planned_ran.push(Ran { note: Some(note), ..Ran::without_check(name, label, file) });
         }
+        self.merge_ran(&mut planned_ran);
         self.outside.finish();
         // The reach is the request's: every later Bodies phase names its rows from it too.
         self.reach = reach;
@@ -8511,6 +8565,7 @@ impl<'f> BodiesStage<'f> {
             }
             store.put_local_batch_with_crc(cx, put_batch.as_slice())?;
         }
+        let mut incoming_ran: Vec<Ran<'f>, Global> = Vec::new_in(Global);
         for (run_at, (mut out, mut ran, run_out)) in buffers.into_iter().enumerate() {
             buffer.done.append(&mut out.done);
             buffer.made.append(&mut out.made);
@@ -8647,10 +8702,10 @@ impl<'f> BodiesStage<'f> {
                     made.index.push((one.name, u32::try_from(from).unwrap_or(u32::MAX), u32::try_from(made.bytes.len()).unwrap_or(u32::MAX)));
                 }
             }
-            self.ran.extend(ran.drain(..));
+            incoming_ran.extend(ran.drain(..));
         }
         made.index.sort_unstable_by_key(|row| row.0);
-        self.ran.sort_unstable_by_key(|one| one.name);
+        self.merge_ran(&mut incoming_ran);
         Ok(made)
     }
 
@@ -15869,5 +15924,36 @@ mod worker_frame_caps_tests {
         assert!((stats.bodies_max_single_ms - 36_000.0).abs() < 1e-6);
         assert!((stats.bodies_lpt_tail_ratio - 0.9).abs() < 1e-6);
         assert!((stats.wall_over_ideal - 4.0).abs() < 1e-6);
+    }
+
+    /// Regression test: re-entering a body in a later `Bodies` wave must replace its earlier failed
+    /// `Ran` entry instead of leaving a stale duplicate that poisons `BodiesStage::whole()` with
+    /// `NOT checked: types` (`exit_code: 3`) despite zero findings.
+    #[test]
+    fn merge_ran_replaces_stale_failed_entry_on_reentry_and_restores_whole() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Query).expect("test frame");
+        let body_a = Name::new(Kind::BodyCheck, ContentId([1u8; 32]));
+        let body_b = Name::new(Kind::BodyCheck, ContentId([2u8; 32]));
+        let note = frame.alloc(BodyNote {
+            said: Said::Unchecked { why: "unfrozen head in wave 1", calls: &[] },
+            head_failed: None,
+        });
+
+        let mut stage = BodiesStage::new(crate::engine_scope_reads::ScopeReadsAs::Frozen);
+        let mut wave1: Vec<Ran<'_>, Global> = Vec::new_in(Global);
+        wave1.push(Ran { note: Some(note), ..Ran::without_check(body_b, "b", 0) });
+        wave1.push(Ran::without_check(body_a, "a", 0));
+        stage.merge_ran(&mut wave1);
+        assert_eq!(stage.ran.len(), 2);
+        assert!(!stage.whole(), "failed wave-1 entry must mark stage not whole");
+        assert!(stage.not_checked(body_b));
+
+        // Wave 2 re-runs `body_b` cleanly: `merge_ran` replaces the stale failed row.
+        let mut wave2: Vec<Ran<'_>, Global> = Vec::new_in(Global);
+        wave2.push(Ran::without_check(body_b, "b", 0));
+        stage.merge_ran(&mut wave2);
+        assert_eq!(stage.ran.len(), 2, "re-entered body must replace prior Ran entry, not duplicate");
+        assert!(stage.whole(), "clean re-entry must restore BodiesStage::whole()");
+        assert!(!stage.not_checked(body_b), "clean re-entry must clear not_checked(body_b)");
     }
 }

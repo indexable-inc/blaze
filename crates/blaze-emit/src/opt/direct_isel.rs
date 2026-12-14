@@ -1838,7 +1838,7 @@ impl<'a> DirectFastIselSink<'a> {
                     self.slot_prov_incomplete = true;
                 }
             }
-        } else if op == Op::Freeze {
+        } else if op == Op::Freeze || op == Op::AddrSpaceCast {
             let src_idx = to_idx(data);
             if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
                 self.val_slot_prov[v_idx] = inherited;
@@ -1890,7 +1890,7 @@ impl<'a> DirectFastIselSink<'a> {
                 Layout::Data(_) => core::slice::from_ref(&data),
                 Layout::Extra(_) => extra,
             };
-            let escapes = op == Op::Select || op.is_terminator();
+            let mut val_ord: usize = 0;
             let mut incomplete = false;
             let val_slot_prov = &self.val_slot_prov;
             let slot_events = &mut self.slot_events;
@@ -1899,6 +1899,8 @@ impl<'a> DirectFastIselSink<'a> {
             let multi_event_slots = &mut self.multi_event_slots;
             let walked = walk::<()>(words, layout.fields(), ty, &[], &mut |w| {
                 if let Word::Value(v_raw) = w {
+                    let escapes = crate::pass::frame::slot_value_operand_escapes(op, val_ord);
+                    val_ord += 1;
                     let vi = to_idx(v_raw);
                     if let Some(&s_raw) = val_slot_prov.get(vi) {
                         if s_raw != NONE_U32 {
@@ -7152,5 +7154,96 @@ mod tests {
             &i64_to_f64, &i128_to_f64, &u128_to_f64, &f64_to_i64, &f64_to_u64,
             &f64_to_i128, &f64_to_u128, &f32_to_i128, &f32_to_u128, &f32_to_f64, &f64_to_f32,
         );
+    }
+
+    /// Regression test (Wave 26B): `DirectFastIselSink::pack_slots_colored` (active on multi-slot
+    /// frames > 1 KiB) must pin slots whose address escapes as a `Store` value operand or `Call`
+    /// argument so `SlotDead` cannot recycle their stack bytes onto a later slot and corrupt live
+    /// data read through the escaped pointer, while non-escaping dead slots still pack cleanly.
+    #[test]
+    fn direct_isel_slot_coloring_pins_store_and_call_escaped_slots() {
+        let alloc = heap().alloc();
+
+        // 1. Escaped via `Store` value operand: `s0` (1024 B) address stored in `holder`, then
+        //    `SlotDead(s0)`, then `s1` (1024 B) written, then `s0` read back through `holder`.
+        //    Before the fix, `s0` and `s1` overlapped at the same offset (frame < 2048 B) and
+        //    writing `s1` clobbered `s0`'s bytes (`0x1111_2222` -> `0x9999_8888`)!
+        let escaped_store = compile_via_direct_sink(|b| {
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let holder = b.slot(16, 3, SlotKind::Named);
+            let s0 = b.slot(1024, 3, SlotKind::Named);
+            let s1 = b.slot(1024, 3, SlotKind::Named);
+            b.slot_live(holder);
+            b.slot_live(s0);
+            let ph = b.slot_addr(holder);
+            let p0 = b.slot_addr(s0);
+            let c1 = b.iconst(Ty::I64, 0x1111_2222);
+            b.store(Flags::NONE, c1, p0, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, p0, ph, 0, MemAttrs::aligned(3));
+            b.slot_dead(s0);
+            b.slot_live(s1);
+            let p1 = b.slot_addr(s1);
+            let c2 = b.iconst(Ty::I64, 0x9999_8888);
+            b.store(Flags::NONE, c2, p1, 0, MemAttrs::aligned(3));
+            let p0_loaded = b.load(Ty::PTR, Flags::NONE, ph, 0, MemAttrs::aligned(3));
+            let out = b.load(Ty::I64, Flags::NONE, p0_loaded, 0, MemAttrs::aligned(3));
+            b.slot_dead(s1);
+            b.slot_dead(holder);
+            b.ret(&[out]);
+        }, alloc);
+        assert!(
+            escaped_store.stats.frame_bytes >= 2048,
+            "store-escaped s0 (1024 B) and s1 (1024 B) must stay disjoint, got frame_bytes={}",
+            escaped_store.stats.frame_bytes,
+        );
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute verified AArch64 direct-isel code with matching C ABI")]
+        unsafe {
+            use crate::opt::tests::std_readiness_tests::load_exec_with_syms;
+            let (exec, _) = load_exec_with_syms(escaped_store.emitted, &[]);
+            let f: extern "C" fn() -> i64 = exec.as_fn();
+            assert_eq!(f(), 0x1111_2222, "escaped s0 must not be clobbered by s1");
+        }
+
+        // 2. Causal control: non-escaping `Store` destination address + `SlotDead(s0)` STILL
+        //    packs `s0` (1024 B) and `s1` (1024 B) onto the same 1024 B slice (frame < 2048 B).
+        let non_escaped = compile_via_direct_sink(|b| {
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let s0 = b.slot(1024, 3, SlotKind::Named);
+            let s1 = b.slot(1024, 3, SlotKind::Named);
+            b.slot_live(s0);
+            let p0 = b.slot_addr(s0);
+            let c1 = b.iconst(Ty::I64, 10);
+            b.store(Flags::NONE, c1, p0, 0, MemAttrs::aligned(3));
+            let v0 = b.load(Ty::I64, Flags::NONE, p0, 0, MemAttrs::aligned(3));
+            b.slot_dead(s0);
+            b.slot_live(s1);
+            let p1 = b.slot_addr(s1);
+            let c2 = b.iconst(Ty::I64, 32);
+            b.store(Flags::NONE, c2, p1, 0, MemAttrs::aligned(3));
+            let v1 = b.load(Ty::I64, Flags::NONE, p1, 0, MemAttrs::aligned(3));
+            b.slot_dead(s1);
+            let sum = b.binary(Op::Add, Flags::NONE, v0, v1);
+            b.ret(&[sum]);
+        }, alloc);
+        assert!(
+            non_escaped.stats.frame_bytes < 2048,
+            "non-escaping dead s0 (1024 B) and s1 (1024 B) must pack, got frame_bytes={}",
+            non_escaped.stats.frame_bytes,
+        );
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute verified AArch64 direct-isel code with matching C ABI")]
+        unsafe {
+            use crate::opt::tests::std_readiness_tests::load_exec_with_syms;
+            let (exec, _) = load_exec_with_syms(non_escaped.emitted, &[]);
+            let f: extern "C" fn() -> i64 = exec.as_fn();
+            assert_eq!(f(), 42);
+        }
     }
 }

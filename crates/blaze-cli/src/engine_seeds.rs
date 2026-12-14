@@ -286,11 +286,11 @@ impl blaze_ladder::front2::program::lazy::PolyCodeBacking for StandingPolyCodeBa
         let (target, bytes) = match self.snapshot.get_pointed_code(key) {
             Ok(found) => found?,
             Err(error) => {
-                let why = crate::store::PlaceError::Snapshot(error);
+                let refusal = crate::front_load::store_refusal(Key(key.0), error);
                 // Keep only the first diagnostic in the request heap, even when readers race.
                 self.fault.get_or_init(|| blaze_ladder::code_records::StoreError::Failed {
                     key,
-                    what: crate::engine_head_notes::leak(alloc.local(), format_args!("cannot read canonical code from the store snapshot: {why:?}")),
+                    what: crate::engine_head_notes::leak(alloc.local(), format_args!("cannot read canonical code from the store snapshot: {refusal:?}")),
                 });
                 return None;
             }
