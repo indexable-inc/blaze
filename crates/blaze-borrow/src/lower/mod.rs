@@ -687,29 +687,40 @@ enum WantCallable {
 }
 
 /// Continuation frame for [`Lower::trace_container_callable_root`]'s explicit worklist.
+/// Pending projection while tracing a callable expression back to its declared head container.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadProj {
+    None,
+    /// Element `k` of a tuple container (e.g. `(self.0)(input)` on `&(fn1, fn2)`).
+    TupleElem(u32),
+    /// Type-parameter argument `param` of a generic ADT container (e.g. `(vtable.lhs)(..)` on
+    /// `CmpExpr<C, L, R>` whose `lhs` field has declared type `Param(1)`).
+    AdtArg { adt: ItemKey, param: u32 },
+}
+
 enum TraceCallableFrame<'r> {
     AfterReceiver {
         args: List,
-        tidx: Option<u32>,
+        proj: HeadProj,
         depth: u8,
     },
     AfterArg {
         args: List,
-        tidx: Option<u32>,
+        proj: HeadProj,
         next_idx: usize,
         depth: u8,
         found: Option<(PTy, &'r [Region], bool)>,
     },
     AfterMatchArm {
         arms: List,
-        tidx: Option<u32>,
+        proj: HeadProj,
         next_idx: usize,
         depth: u8,
         found: Option<(PTy, &'r [Region], bool)>,
     },
     AfterIfElse {
         else_expr: ExprId,
-        tidx: Option<u32>,
+        proj: HeadProj,
         depth: u8,
     },
     JoinIfElse {
@@ -842,8 +853,17 @@ pub enum Plant {
     ArmTempsToStatement,
 }
 
+/// Extra language-trait identities provided alongside `blaze_typeck::borrow_air::Facts`.
+pub trait LowerFacts: Facts {
+    /// `core::convert::From`, when known (carries the coherent reflexive blanket
+    /// `impl<T> From<T> for T`).
+    fn from_trait(&self) -> Option<ItemKey> {
+        None
+    }
+}
+
 /// Lowers one checked body.
-pub fn lower<A: Allocator + Copy, F: Facts>(
+pub fn lower<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     facts: &F,
@@ -853,7 +873,7 @@ pub fn lower<A: Allocator + Copy, F: Facts>(
 }
 
 #[doc(hidden)]
-pub fn lower_planted<A: Allocator + Copy, F: Facts>(
+pub fn lower_planted<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     facts: &F,
@@ -864,6 +884,7 @@ pub fn lower_planted<A: Allocator + Copy, F: Facts>(
         return Err(Refusal { form: Form::Coroutine, range: range_of(body, body.root) });
     }
     let mut l: blaze_own::Box<Lower<'_, '_, F, A, one_call::Production>, A> = Lower::new(body, ck, facts, alloc);
+    l.from_trait = facts.from_trait();
     l.plant = plant;
     l.run()?;
     let stats = l.stats;
@@ -1525,6 +1546,8 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// head signature (e.g. `MutexGuard<'g, C::RawMutex, T>` -> `C::RawMutex: 'g`), exposed via
     /// `CallOwner::clauses` so `blaze-borrow`'s `alias_assumed_outlives` sees them.
     sig_alias_outlives: Option<Vec<(blaze_typeck::regions::RegionCol<A>, Region), A>>,
+    /// `core::convert::From`, when known (coherent reflexive `impl<T> From<T> for T`).
+    pub(crate) from_trait: Option<ItemKey>,
 }
 
 /// Every type walk visits each node at most once per position: bounded by the table's size.
@@ -1649,6 +1672,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             local_fn_field: Vec::new_in(alloc),
             const_init: false,
             sig_alias_outlives: None,
+            from_trait: None,
         };
         blaze_own::Box::new_in(l, alloc)
     }
@@ -10444,12 +10468,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
         let facts: &'b F = self.facts;
         let mut frames: Vec<TraceCallableFrame<'b>, A> = Vec::new_in(self.alloc);
-        let mut active: Option<(ExprId, Option<u32>, u8)> = Some((start, None, 0));
+        let mut active: Option<(ExprId, HeadProj, u8)> = Some((start, HeadProj::None, 0));
         let mut last_result: Option<(PTy, &'b [Region], bool)> = None;
         let mut steps = 0usize;
 
         loop {
-            if let Some((mut cur, mut tidx, depth)) = active.take() {
+            if let Some((mut cur, mut proj, depth)) = active.take() {
                 if depth >= MAX_DEPTH || steps >= MAX_STEPS {
                     last_result = None;
                 } else {
@@ -10468,10 +10492,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             | Expr::Cast { operand: i, .. }
                             | Expr::Block { tail: Some(i), .. } => cur = i,
                             Expr::Tuple { elems } => {
-                                let Some(k) = tidx else { break };
+                                let HeadProj::TupleElem(k) = proj else { break };
                                 let Some(es) = self.body.expr_lists.get(elems.range()) else { break };
                                 let Some(&el) = usize::try_from(k).ok().and_then(|idx| es.get(idx)) else { break };
-                                tidx = None;
+                                proj = HeadProj::None;
                                 cur = el;
                             }
                             Expr::Call { callee: call_callee, args: call_args } => {
@@ -10479,7 +10503,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     && let Ok(sig) = facts.sig(callee)
                                     && let Some(out_slots) = sig.output()
                                     && let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e)
-                                    && let Some((ty, sl)) = self.extract_callable_from_head(out_ty, out_slots, heads, want, e)?
+                                    && let Some((ty, sl)) = self.extract_projected_callable(out_ty, out_slots, proj, heads, want, e)?
                                 {
                                     result = Some((ty, sl, false));
                                     break;
@@ -10510,7 +10534,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     && let Ok(sig) = facts.sig(callee)
                                     && let Some(out_slots) = sig.output()
                                     && let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e)
-                                    && let Some((ty, sl)) = self.extract_callable_from_head(out_ty, out_slots, heads, want, e)?
+                                    && let Some((ty, sl)) = self.extract_projected_callable(out_ty, out_slots, proj, heads, want, e)?
                                 {
                                     result = Some((ty, sl, false));
                                     break;
@@ -10520,10 +10544,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 // in `args[0]`), try each argument and accept only when a unique one matches.
                                 frames.push(TraceCallableFrame::AfterReceiver {
                                     args: call_args,
-                                    tidx,
+                                    proj,
                                     depth: depth.saturating_add(1),
                                 });
-                                active = Some((receiver, tidx, depth.saturating_add(1)));
+                                active = Some((receiver, proj, depth.saturating_add(1)));
                                 pushed_child = true;
                                 break;
                             }
@@ -10533,7 +10557,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     if let Ok(sig) = facts.sig(item)
                                         && let Some(out_slots) = sig.output()
                                         && let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e)
-                                        && let Some((ty, sl)) = self.extract_callable_from_head(out_ty, out_slots, heads, want, e)?
+                                        && let Some((ty, sl)) = self.extract_projected_callable(out_ty, out_slots, proj, heads, want, e)?
                                     {
                                         result = Some((ty, sl, false));
                                     }
@@ -10547,20 +10571,31 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     Expr::TupleField { index, .. } => Some(index),
                                     _ => None,
                                 };
-                                if tidx.is_none()
-                                    && let Some(fi) = field_idx
+                                if let Some(fi) = field_idx
                                     && let Some(adt) = self.peel_field_adt(base, e)?
                                     && let Ok(col) = facts.regions().field(adt, 0, fi)
-                                    && let Some((ty, sl)) = self.extract_callable_from_head(col.ty(), col.as_slice(), heads, want, e)?
                                 {
-                                    result = Some((ty, sl, false));
-                                    break;
-                                }
-                                if let Expr::TupleField { index, .. } = self.expr(cur)? {
-                                    if tidx.is_some() {
+                                    if let Some((ty, sl)) = self.extract_projected_callable(col.ty(), col.as_slice(), proj, heads, want, e)? {
+                                        result = Some((ty, sl, false));
                                         break;
                                     }
-                                    tidx = Some(index);
+                                    // Generic ADT field whose declared type is a bare type parameter
+                                    // `Param(p)` (e.g. `CmpExpr<C, L, R>::lhs: L` where `vtable` has
+                                    // declared type `&'static Self::VTable = &'static CmpExpr<fn1, fn2, fn3>`):
+                                    // trace `base` to its container head and project `adt`'s `p`-th arg.
+                                    if proj == HeadProj::None
+                                        && let Some(param) = self.head_bare_param(col.ty(), e)
+                                    {
+                                        proj = HeadProj::AdtArg { adt, param };
+                                        cur = base;
+                                        continue;
+                                    }
+                                }
+                                if let Expr::TupleField { index, .. } = self.expr(cur)? {
+                                    if proj != HeadProj::None {
+                                        break;
+                                    }
+                                    proj = HeadProj::TupleElem(index);
                                 }
                                 cur = base;
                             }
@@ -10574,10 +10609,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     (true, true) => {
                                         frames.push(TraceCallableFrame::AfterIfElse {
                                             else_expr: el,
-                                            tidx,
+                                            proj,
                                             depth: depth.saturating_add(1),
                                         });
-                                        active = Some((then, tidx, depth.saturating_add(1)));
+                                        active = Some((then, proj, depth.saturating_add(1)));
                                         pushed_child = true;
                                         break;
                                     }
@@ -10605,19 +10640,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 if let Some(next_idx) = second_live {
                                     frames.push(TraceCallableFrame::AfterMatchArm {
                                         arms,
-                                        tidx,
+                                        proj,
                                         next_idx,
                                         depth: depth.saturating_add(1),
                                         found: None,
                                     });
-                                    active = Some((arm.body, tidx, depth.saturating_add(1)));
+                                    active = Some((arm.body, proj, depth.saturating_add(1)));
                                     pushed_child = true;
                                     break;
                                 }
                                 // `?` desugaring (`match Try::branch(x) { Continue(v) => v, Break(r) => return .. }`):
                                 // unwrap directly to `x` when `scrutinee` is `Try::branch(x)` (its declared
                                 // output carries no callable of its own and `x`'s ADT args contain `v`'s type).
-                                if tidx.is_none()
+                                if proj == HeadProj::None
                                     && let Expr::Local(v) = self.expr(arm.body)?
                                     && self.pat_contains(arm.pat, v)?
                                     && let Expr::Call { args, .. } = self.expr(scrutinee)?
@@ -10643,37 +10678,37 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 cur = arm.body;
                             }
                             Expr::Local(p) => {
-                                if tidx.is_none()
-                                    && let Some((adt, variant, field)) = self.pat_field_source(p)?
+                                if let Some((adt, variant, field)) = self.pat_field_source(p)?
                                     && let Ok(col) = facts.regions().field(adt, variant, field)
-                                    && let Some((ty, sl)) = self.extract_callable_from_head(col.ty(), col.as_slice(), heads, want, e)?
+                                    && let Some((ty, sl)) = self.extract_projected_callable(col.ty(), col.as_slice(), proj, heads, want, e)?
                                 {
                                     result = Some((ty, sl, false));
                                     break;
                                 }
-                                if tidx.is_none()
-                                    && let Some(param) = self.body.params.iter().position(|x| *x == p)
+                                if let Some(param) = self.body.params.iter().position(|x| *x == p)
                                     && let Ok(param32) = u32::try_from(param)
                                     && let Ok(own_sig) = facts.sig(self.body.owner)
                                     && let Some(in_slots) = own_sig.input(param32)
                                     && let Ok(in_ty) = self.sig_declared(own_sig, param32, e)
-                                    && let Some((ty, sl)) = self.extract_callable_from_head(in_ty, in_slots, heads, want, e)?
+                                    && let Some((ty, sl)) = self.extract_projected_callable(in_ty, in_slots, proj, heads, want, e)?
                                 {
                                     result = Some((ty, sl, true));
                                     break;
                                 }
                                 if let Some((i, pat_tidx)) = self.local_binding_init_with_tuple(p)? {
-                                    if tidx.is_some() && pat_tidx.is_some() {
-                                        break;
+                                    if let Some(k) = pat_tidx {
+                                        if proj != HeadProj::None {
+                                            break;
+                                        }
+                                        proj = HeadProj::TupleElem(k);
                                     }
-                                    tidx = tidx.or(pat_tidx);
                                     cur = i;
                                     continue;
                                 }
                                 // Parameter of a closure passed to a fn/method call whose declared signature
                                 // or `Fn*` clause gives the parameter's callable type (e.g.
                                 // `written(|put| ours.write(id, &mut |s| put(s)))`).
-                                if tidx.is_none()
+                                if proj == HeadProj::None
                                     && self.in_nested
                                     && let Some((ty, sl)) = self.closure_param_callee_sig(p, want, heads, e)?
                                 {
@@ -10684,10 +10719,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                 if self.in_nested
                                     && let Some((next, pat_tidx)) = self.closure_param_call_receiver_for_leaves(p)?
                                 {
-                                    if tidx.is_some() && pat_tidx.is_some() {
-                                        break;
+                                    if let Some(k) = pat_tidx {
+                                        if proj != HeadProj::None {
+                                            break;
+                                        }
+                                        proj = HeadProj::TupleElem(k);
                                     }
-                                    tidx = tidx.or(pat_tidx);
                                     cur = next;
                                     continue;
                                 }
@@ -10707,20 +10744,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return Ok(last_result);
             };
             match frame {
-                TraceCallableFrame::AfterReceiver { args, tidx, depth } => {
+                TraceCallableFrame::AfterReceiver { args, proj, depth } => {
                     if last_result.is_some() {
                         continue;
                     }
                     if let Some(alist) = self.body.expr_lists.get(args.range())
                         && let Some(&first_arg) = alist.first()
                     {
-                        frames.push(TraceCallableFrame::AfterArg { args, tidx, next_idx: 1, depth, found: None });
-                        active = Some((first_arg, tidx, depth));
+                        frames.push(TraceCallableFrame::AfterArg { args, proj, next_idx: 1, depth, found: None });
+                        active = Some((first_arg, proj, depth));
                     } else {
                         last_result = None;
                     }
                 }
-                TraceCallableFrame::AfterArg { args, tidx, next_idx, depth, mut found } => {
+                TraceCallableFrame::AfterArg { args, proj, next_idx, depth, mut found } => {
                     if let Some(cand) = last_result {
                         match found {
                             None => found = Some(cand),
@@ -10734,13 +10771,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if let Some(alist) = self.body.expr_lists.get(args.range())
                         && let Some(&next_arg) = alist.get(next_idx)
                     {
-                        frames.push(TraceCallableFrame::AfterArg { args, tidx, next_idx: next_idx + 1, depth, found });
-                        active = Some((next_arg, tidx, depth));
+                        frames.push(TraceCallableFrame::AfterArg { args, proj, next_idx: next_idx + 1, depth, found });
+                        active = Some((next_arg, proj, depth));
                     } else {
                         last_result = found;
                     }
                 }
-                TraceCallableFrame::AfterMatchArm { arms, tidx, next_idx, depth, mut found } => {
+                TraceCallableFrame::AfterMatchArm { arms, proj, next_idx, depth, mut found } => {
                     // Every live arm of a `match` MUST resolve and agree on its callable signature.
                     let Some(cand) = last_result else {
                         last_result = None;
@@ -10768,19 +10805,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         scan += 1;
                     }
                     if let Some((idx, body_e)) = next_live {
-                        frames.push(TraceCallableFrame::AfterMatchArm { arms, tidx, next_idx: idx + 1, depth, found });
-                        active = Some((body_e, tidx, depth));
+                        frames.push(TraceCallableFrame::AfterMatchArm { arms, proj, next_idx: idx + 1, depth, found });
+                        active = Some((body_e, proj, depth));
                     } else {
                         last_result = found;
                     }
                 }
-                TraceCallableFrame::AfterIfElse { else_expr, tidx, depth } => {
+                TraceCallableFrame::AfterIfElse { else_expr, proj, depth } => {
                     let Some(then_res) = last_result else {
                         last_result = None;
                         continue;
                     };
                     frames.push(TraceCallableFrame::JoinIfElse { then_res });
-                    active = Some((else_expr, tidx, depth));
+                    active = Some((else_expr, proj, depth));
                 }
                 TraceCallableFrame::JoinIfElse { then_res } => {
                     last_result = match last_result {
@@ -11260,6 +11297,174 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
         }
         Ok(None)
+    }
+
+    /// If head-table type `ty` is a bare type parameter `Param(p)` (optionally under reference
+    /// layers `&Param(p)`), returns `Some(p)`.
+    fn head_bare_param(&self, mut ty: PTy, e: ExprId) -> Option<u32> {
+        for _ in 0..8 {
+            match self.head_node(ty, e).ok()? {
+                PNode::Param(p) => return Some(p),
+                PNode::Ref(_, inner) | PNode::OutRef(inner) => ty = inner,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Normalizes a head-table associated type `<S as Tr>::Name` (`ty`, with `slots`) through
+    /// its selected impl (or the body owner's enclosing trait impl) when the impl's self type
+    /// matches `S` identically and every `Region::Param(p)` in the impl's associated type value
+    /// maps to the same `Region::Param(p)` in `slots` (zero renumbering needed).
+    fn normalize_head_alias_identity(
+        &self,
+        ty: PTy,
+        slots: &'b [Region],
+        heads: &crate::Columns<'_>,
+        e: ExprId,
+    ) -> Option<(PTy, &'b [Region])> {
+        use crate::{Kids, RegionTypes};
+        let PNode::Alias { trait_, name, .. } = self.head_node(ty, e).ok()? else { return None };
+        let key_args = match heads.kids(ty) {
+            Ok(Kids::List(args)) => Some(args),
+            _ => None,
+        };
+        let imp = self.sig_impl(heads, trait_, name, key_args).ok().flatten()?;
+        let regions = self.facts.regions();
+        let (self_col, trait_col) = regions.impl_header(imp).ok()?;
+        let value = regions.impl_assoc(imp, name).ok()?;
+        let params = regions.lifetime_params(imp).ok()?;
+        let own = heads.own(ty).ok()?;
+        let own_len = own.len();
+        let trait_own: &[Region] = match trait_col {
+            Some(tc) => tc.own(),
+            None if own_len == 0 => &[],
+            None => return None,
+        };
+        let tl = trait_own.len();
+        if own_len != tl {
+            return None;
+        }
+        let decl_trait_lts = slots.get(..tl)?;
+        let after_own = slots.get(own_len..)?;
+        let Kids::List(args) = heads.kids(ty).ok()? else { return None };
+        let &self_ty = args.first()?;
+        // Exact head-table `PTy` equality on `Self`: prevents `impl Tr for Wrap<u8>` from
+        // matching `<Wrap<i32> as Tr>::VTable`.
+        if self_col.ty() != self_ty {
+            return None;
+        }
+        let self_n = heads.count(self_ty).ok()?;
+        let decl_self = after_own.get(..self_n.len())?;
+        if self_col.as_slice().len() != decl_self.len() {
+            return None;
+        }
+        let pcount = usize::try_from(params.count()).ok()?;
+        let mut map: Vec<Option<Region>, A> = Vec::from_elem_in(None, pcount, self.alloc);
+        for (&r, &decl) in trait_own.iter().zip(decl_trait_lts.iter()).chain(self_col.as_slice().iter().zip(decl_self.iter())) {
+            match r {
+                Region::Static => {
+                    if decl != Region::Static {
+                        return None;
+                    }
+                }
+                Region::Param(i) => {
+                    let idx = usize::try_from(i).ok()?;
+                    let slot = map.get_mut(idx)?;
+                    if let Some(prev) = *slot {
+                        if prev != decl {
+                            return None;
+                        }
+                    } else {
+                        *slot = Some(decl);
+                    }
+                }
+                Region::Late { .. } => return None,
+            }
+        }
+        for &r in value.as_slice() {
+            if let Region::Param(i) = r {
+                let idx = usize::try_from(i).ok()?;
+                if map.get(idx).copied().flatten() != Some(Region::Param(i)) {
+                    return None;
+                }
+            }
+        }
+        Some((value.ty(), value.as_slice()))
+    }
+
+    /// Applies pending `HeadProj` (tuple element or generic ADT type-parameter argument) to
+    /// head-table container `(root, slots)`, peeling reference layers and identity-numbered
+    /// enclosing-impl aliases along the way.
+    fn narrow_head_by_proj(
+        &self,
+        mut ty: PTy,
+        mut slots: &'b [Region],
+        proj: HeadProj,
+        heads: &crate::Columns<'_>,
+        e: ExprId,
+    ) -> Result<Option<(PTy, &'b [Region])>, Refusal> {
+        use crate::RegionTypes;
+        if proj == HeadProj::None {
+            return Ok(Some((ty, slots)));
+        }
+        for _ in 0..8 {
+            match self.head_node(ty, e)? {
+                PNode::Ref(_, inner) | PNode::OutRef(inner) => {
+                    let Some((_, rest)) = slots.split_at_checked(1) else { return Ok(None) };
+                    ty = inner;
+                    slots = rest;
+                }
+                PNode::Ptr(_, inner) => {
+                    ty = inner;
+                }
+                PNode::Alias { .. } => {
+                    let Some((next_ty, next_slots)) = self.normalize_head_alias_identity(ty, slots, heads, e) else {
+                        return Ok(None);
+                    };
+                    ty = next_ty;
+                    slots = next_slots;
+                }
+                _ => break,
+            }
+        }
+        let target_idx = match (proj, self.head_node(ty, e)?) {
+            (HeadProj::TupleElem(k), PNode::Tuple(_)) => k,
+            (HeadProj::AdtArg { adt, param }, PNode::Adt(k, _)) if k == adt => param,
+            _ => return Ok(None),
+        };
+        let Ok(own) = heads.own(ty) else { return Ok(None) };
+        let Ok(kids) = heads.kids(ty) else { return Ok(None) };
+        if target_idx >= kids.len() {
+            return Ok(None);
+        }
+        let Some((_, mut rest)) = slots.split_at_checked(own.len()) else { return Ok(None) };
+        for k in 0..kids.len() {
+            let Some(kid) = kids.get(k) else { return Ok(None) };
+            let Ok(kc) = heads.count(kid) else { return Ok(None) };
+            let Some((kslots, next_rest)) = rest.split_at_checked(kc.len()) else { return Ok(None) };
+            if k == target_idx {
+                return Ok(Some((kid, kslots)));
+            }
+            rest = next_rest;
+        }
+        Ok(None)
+    }
+
+    /// Narrows `(root, slots)` by `proj` (if any) and extracts the unique callable matching `want`.
+    fn extract_projected_callable(
+        &self,
+        root: PTy,
+        slots: &'b [Region],
+        proj: HeadProj,
+        heads: &crate::Columns<'_>,
+        want: WantCallable,
+        e: ExprId,
+    ) -> Result<Option<(PTy, &'b [Region])>, Refusal> {
+        let Some((ty, sl)) = self.narrow_head_by_proj(root, slots, proj, heads, e)? else {
+            return Ok(None);
+        };
+        self.extract_callable_from_head(ty, sl, heads, want, e)
     }
 
     /// Extracts the unique head-table callable subtree matching `want` from `(root, slots)`.

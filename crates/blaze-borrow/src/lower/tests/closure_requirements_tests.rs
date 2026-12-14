@@ -30,6 +30,8 @@ use super::region_fixture::{Decls, FnHead, P0, P1, findings};
 
 struct ClosureFacts(ExprId);
 
+impl crate::lower::LowerFacts for ClosureFacts {}
+
 impl Facts for ClosureFacts {
     // Every other fact not known here, written out: `Facts` has no default answer.
     fn regions(&self) -> &dyn crate::lower::RegionFacts {

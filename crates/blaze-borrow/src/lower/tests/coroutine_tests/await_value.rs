@@ -38,6 +38,8 @@ use crate::lower::{AdtFacts, CalleeFacts, Facts, Region};
 /// Plain structs needing drop, no lifetimes; nothing said of any future.
 struct ValueFacts;
 
+impl crate::lower::LowerFacts for ValueFacts {}
+
 impl Facts for ValueFacts {
     // Every other fact not known here, written out: `Facts` has no default answer.
     fn regions(&self) -> &dyn crate::lower::RegionFacts {

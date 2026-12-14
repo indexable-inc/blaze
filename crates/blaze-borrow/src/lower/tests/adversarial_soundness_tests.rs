@@ -40,6 +40,8 @@ struct AdvFacts {
     deref_mut_adt: Option<ItemKey>,
 }
 
+impl crate::lower::LowerFacts for AdvFacts {}
+
 impl Facts for AdvFacts {
     fn regions(&self) -> &dyn crate::lower::RegionFacts {
         &crate::lower::NoRegions

@@ -74,7 +74,7 @@ use blaze_air::borrow::{BorrowAir, BorrowAirBuilder, BorrowKind, Local, Operand,
 use blaze_typeck::{BodyView, CaptureKind, Checked, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PatId, PortableTys, Range};
 
 use crate::lower::identity::{Identity, Role};
-use crate::lower::{At, AwaitUnrelated, BodyOut, External, Facts, Form, Lower, MOST_POSITIONS, Refusal, Region, Task, TyD, range_of};
+use crate::lower::{At, AwaitUnrelated, BodyOut, External, Facts, Form, Lower, LowerFacts, MOST_POSITIONS, Refusal, Region, Task, TyD, range_of};
 
 /// An async block's body lowered as its own flow.
 pub struct LoweredAsync<A: Allocator + Copy> {
@@ -113,14 +113,14 @@ pub struct LoweredAsync<A: Allocator + Copy> {
 }
 
 /// The body of async block `block` (an `Expr::AsyncBlock` of `body`) as its own flow.
-pub fn lower_async<A: Allocator + Copy, F: Facts>(
+pub fn lower_async<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     block: ExprId,
     facts: &F,
     alloc: A,
 ) -> Result<LoweredAsync<A>, Refusal> {
-    lower_async_with::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, alloc)
+    lower_async_with::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, facts.from_trait(), alloc)
 }
 
 /// [`lower_async`] under the call rule `R`.
@@ -129,6 +129,7 @@ fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::lower::one_call::Ca
     ck: &Checked<'_>,
     block: ExprId,
     facts: &F,
+    from_trait: Option<ItemKey>,
     alloc: A,
 ) -> Result<LoweredAsync<A>, Refusal> {
     let range = range_of(body, block);
@@ -163,6 +164,7 @@ fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::lower::one_call::Ca
     // Only expressions evaluated by this block contribute suspension points. Evaluating a
     // closure or nested async block constructs its captures; its body has a flow of its own.
     let mut l: blaze_own::Box<Lower<'_, '_, F, A, R>, A> = Lower::new_nested(body, ck, facts, inner, alloc);
+    l.from_trait = from_trait;
     l.async_root = Some(block);
     let mut externals: Vec<(blaze_air::borrow::Origin, External), A> = Vec::new_in(alloc);
     l.run_async(block, inner, closure_params, &mut externals)?;
@@ -303,7 +305,7 @@ pub fn lower_async_witness<A: Allocator + Copy, F: Facts>(
     facts: &F,
     alloc: A,
 ) -> Result<AsyncWitness<A>, Refusal> {
-    let lowered = lower_async_with::<A, F, crate::lower::one_call::Erased>(body, ck, block, facts, alloc)?;
+    let lowered = lower_async_with::<A, F, crate::lower::one_call::Erased>(body, ck, block, facts, None, alloc)?;
     Ok(AsyncWitness { lowered })
 }
 

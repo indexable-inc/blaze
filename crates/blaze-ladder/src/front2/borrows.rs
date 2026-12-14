@@ -683,6 +683,7 @@ pub struct BorrowFacts<'a> {
     fn_traits: [Option<tc::ItemKey>; 3],
     future_trait: Option<tc::ItemKey>,
     into_future_trait: Option<tc::ItemKey>,
+    from_trait: Option<tc::ItemKey>,
     discriminant_kind: Option<tc::ItemKey>,
     pointee: Option<tc::ItemKey>,
     try_as_dyn: Option<tc::ItemKey>,
@@ -780,6 +781,7 @@ impl<'a> BorrowFacts<'a> {
             fn_traits: [None; 3],
             future_trait: None,
             into_future_trait: None,
+            from_trait: None,
             discriminant_kind: None,
             pointee: None,
             try_as_dyn: None,
@@ -1051,6 +1053,12 @@ impl Facts for ReadBy<'_, '_> {
     // operand is not this body's own future is refused `Form::AwaitOperand` by name.
     fn is_future(&self, _: tc::PTy) -> Option<bool> {
         None
+    }
+}
+
+impl blaze_borrow::lower::LowerFacts for ReadBy<'_, '_> {
+    fn from_trait(&self) -> Option<tc::ItemKey> {
+        self.facts.from_trait
     }
 }
 
@@ -1790,6 +1798,7 @@ fn gather_facts_in<'n, 'a, S: NamesSource<'n>>(
     g.fn_traits = langs.fn_traits;
     g.future_trait = langs.future;
     g.into_future_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::IntoFuture).ok().flatten().map(checker_of);
+    g.from_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::From).ok().flatten().map(checker_of);
     g.discriminant_kind = langs.discriminant_kind;
     g.pointee = langs.pointee;
     g.try_as_dyn = langs.try_as_dyn;
@@ -8862,6 +8871,244 @@ fn main() {}
                 "move_non_copy_array_bad must report E0507: {:?}",
                 bad.findings
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod wave26c_top1k_borrowck_classes_tests {
+    use crate::front2::project::BodyRef;
+
+    use super::opaque_output_free_regions_tests::with_single_file_world;
+
+    const SOURCE: &str = r#"
+use core::marker::PhantomData;
+
+// === Fix A: [NoContainer] with higher-ranked fn-ptr impl self types (backon, tracing-subscriber) ===
+pub struct Writer<'a>(&'a mut u8);
+
+pub trait Hook {
+    fn invoke(&self, w: &mut Writer<'_>);
+}
+
+impl Hook for fn(&mut Writer<'_>) {
+    fn invoke(&self, w: &mut Writer<'_>) {
+        (self)(w);
+    }
+}
+
+pub struct RetryWithContext<F = fn(&mut Writer<'_>)> {
+    pub f: F,
+}
+
+impl RetryWithContext {
+    pub fn run_ok(&self, w: &mut Writer<'_>) {
+        (self.f)(w);
+    }
+}
+
+pub struct WrapLifetime<'a>(pub &'a u8);
+
+impl<'a> WrapLifetime<'a> {
+    pub fn hrtb_arg_bad<'b>(&self, _f: fn(&mut Writer<'_>), _x: &'b u8) -> &'b u8 {
+        self.0
+    }
+}
+
+// === Fix B: [NoContainer] with defaulted trait args in qualified paths (ordered-float) ===
+pub trait MyAdd<Rhs = Self> {
+    type Output;
+    fn my_add(self, rhs: Rhs) -> Self::Output;
+}
+
+impl<'a> MyAdd<&'a u8> for &'a u8 {
+    type Output = &'a u8;
+    fn my_add(self, _rhs: &'a u8) -> &'a u8 {
+        self
+    }
+}
+
+pub fn defaulted_rhs_self_ok<'a>(x: &'a u8) -> <&'a u8 as MyAdd>::Output {
+    x
+}
+
+pub fn defaulted_rhs_self_bad<'a, 'b>(x: &'a u8, _y: &'b u8) -> <&'b u8 as MyAdd>::Output {
+    x
+}
+
+pub trait DefaultFromParam<A, B = A> {
+    type Out;
+}
+
+impl<'a, 'b> DefaultFromParam<&'b u8, &'b u8> for &'a u8 {
+    type Out = &'b u8;
+}
+
+pub fn defaulted_from_param_ok<'a, 'b>(_a: &'a u8, b: &'b u8) -> <&'a u8 as DefaultFromParam<&'b u8>>::Out {
+    b
+}
+
+pub fn defaulted_from_param_bad<'a, 'b>(a: &'a u8, _b: &'b u8) -> <&'a u8 as DefaultFromParam<&'b u8>>::Out {
+    a
+}
+
+// === Fix C: PositionsNotSlots with Self in ADT field (universal-hash, cipher) ===
+pub trait BlockSizeUser {
+    type BlockSize;
+}
+
+pub struct Block<B: BlockSizeUser>(pub PhantomData<B::BlockSize>);
+
+pub struct SelfFieldCtx<'a, BS: BlockSizeUser> {
+    pub block: &'a mut Block<Self>,
+    pub _m: PhantomData<BS>,
+}
+
+impl<'a, BS: BlockSizeUser> BlockSizeUser for SelfFieldCtx<'a, BS> {
+    type BlockSize = BS::BlockSize;
+}
+
+pub fn adt_self_field_ok<'a, BS: BlockSizeUser>(ctx: SelfFieldCtx<'a, BS>) -> &'a mut Block<SelfFieldCtx<'a, BS>> {
+    ctx.block
+}
+
+pub fn adt_self_field_bad<'a, 'b, BS: BlockSizeUser>(
+    ctx: SelfFieldCtx<'a, BS>,
+    _other: &'b u8,
+) -> &'b mut Block<SelfFieldCtx<'a, BS>> {
+    ctx.block
+}
+
+// === Fix E: NoMacro(r#try!) (sha1_smol) ===
+macro_rules! r#try {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        }
+    };
+}
+
+pub fn raw_try_macro_ok(x: Result<u8, u8>) -> Result<u8, u8> {
+    Ok(r#try!(x))
+}
+
+// === Fix G: Lower(Bound) for conditional Copy with assoc Sized bound (ecdsa, primeorder) ===
+pub trait ArraySize {
+    type ArrayType<T>;
+}
+
+pub struct Array<T, U: ArraySize>(pub U::ArrayType<T>);
+
+impl<T: Copy, U: ArraySize> Copy for Array<T, U> where U::ArrayType<T>: Copy {}
+impl<T: Clone, U: ArraySize> Clone for Array<T, U>
+where
+    U::ArrayType<T>: Clone,
+{
+    fn clone(&self) -> Self {
+        Array(self.0.clone())
+    }
+}
+
+pub trait Curve {
+    type FieldBytesSize: ArraySize<ArrayType<u8>: Copy>;
+}
+
+pub fn curve_assoc_copy_ok<C: Curve>(x: &Array<u8, C::FieldBytesSize>) -> Array<u8, C::FieldBytesSize> {
+    *x
+}
+
+pub trait CurveNoCopy {
+    type FieldBytesSize: ArraySize;
+}
+
+pub fn curve_assoc_copy_missing_bound_bad<C: CurveNoCopy>(
+    x: &Array<u8, C::FieldBytesSize>,
+) -> Array<u8, C::FieldBytesSize> {
+    *x
+}
+
+pub trait ArraySizeUnsized {
+    type ArrayType<T>;
+}
+
+pub struct ArrayU<T, U: ArraySizeUnsized + ?Sized>(pub PhantomData<(T, fn(&U))>);
+
+impl<T: Copy, U: ArraySizeUnsized> Copy for ArrayU<T, U> where U::ArrayType<T>: Copy {}
+impl<T: Clone, U: ArraySizeUnsized> Clone for ArrayU<T, U>
+where
+    U::ArrayType<T>: Clone,
+{
+    fn clone(&self) -> Self {
+        ArrayU(PhantomData)
+    }
+}
+
+pub trait CurveUnsized {
+    type FieldBytesSize: ArraySizeUnsized<ArrayType<u8>: Copy> + ?Sized;
+}
+
+pub fn curve_assoc_copy_unsized_bad<C: CurveUnsized>(
+    x: &ArrayU<u8, C::FieldBytesSize>,
+) -> ArrayU<u8, C::FieldBytesSize> {
+    *x
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn wave26c_top1k_front2_borrowck_classes() {
+        with_single_file_world("w26c_top1k", "/w26c_top1k/", "/w26c_top1k/src/main.rs", SOURCE, |names, world, alloc| {
+            let bodies = world.bodies(alloc);
+            let by_name = |name: &str| {
+                bodies
+                    .iter()
+                    .find_map(|&(body, _)| match body {
+                        BodyRef::Free(k) => (names.item_text(k).and_then(|item| item.name) == Some(name)).then_some(body),
+                        BodyRef::Member { is_trait: false, name: mname, .. } => (mname == name).then_some(body),
+                        BodyRef::Member { is_trait: true, .. } => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing fixture body {name}"))
+            };
+
+            // Positive cases across Fixes A, B, C, E, G:
+            for name in [
+                "invoke",
+                "run_ok",
+                "defaulted_rhs_self_ok",
+                "defaulted_from_param_ok",
+                "adt_self_field_ok",
+                "raw_try_macro_ok",
+                "curve_assoc_copy_ok",
+            ] {
+                let (types, borrows) = world.check_borrows(by_name(name), alloc);
+                assert!(types.is_clean(), "POSITIVE {name} types: {types:?}");
+                assert!(borrows.is_clean(), "POSITIVE {name} borrows: {borrows:?}");
+            }
+
+            // Negative lifetime soundness controls (Fixes A, B, C):
+            for name in ["hrtb_arg_bad", "defaulted_rhs_self_bad", "defaulted_from_param_bad", "adt_self_field_bad"] {
+                let (types, bad) = world.check_borrows(by_name(name), alloc);
+                assert!(types.is_clean(), "NEGATIVE {name} types: {types:?}");
+                assert!(bad.refused.is_none(), "NEGATIVE {name} refused: {bad:?}");
+                assert!(
+                    !bad.findings.is_empty(),
+                    "NEGATIVE {name} must report a borrow/lifetime error, got clean"
+                );
+            }
+
+            // Negative Copy soundness controls (Fix G):
+            for name in ["curve_assoc_copy_missing_bound_bad", "curve_assoc_copy_unsized_bad"] {
+                let (types, bad) = world.check_borrows(by_name(name), alloc);
+                assert!(types.is_clean(), "NEGATIVE {name} types: {types:?}");
+                assert!(bad.refused.is_none(), "NEGATIVE {name} refused: {bad:?}");
+                assert!(
+                    bad.findings.iter().any(|f| f.code == "E0507"),
+                    "NEGATIVE {name} must report E0507, got {:?}",
+                    bad.findings
+                );
+            }
         });
     }
 }

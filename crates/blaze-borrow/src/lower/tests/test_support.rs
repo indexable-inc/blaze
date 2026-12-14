@@ -4,11 +4,11 @@ use blaze_own::{String, format_in};
 use blaze_typeck::{BodyView, Checked, ExprId};
 use core::alloc::Allocator;
 
-use crate::lower::{Facts, LoweredAsync, Refusal, lower_async, lower_async_witness};
+use crate::lower::{LowerFacts, LoweredAsync, Refusal, lower_async, lower_async_witness};
 
 /// Production lowering for async block `block` ([`crate::lower::lower_async`]), cross-checked against
 /// the region-erased witness lowering ([`crate::lower::coroutine::lower_async_witness`]).
-pub(crate) fn lower_async_checked<A: Allocator + Copy, F: Facts>(
+pub(crate) fn lower_async_checked<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     block: ExprId,

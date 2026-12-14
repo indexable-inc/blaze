@@ -46,16 +46,16 @@
 //! [`lower_const_block_linear`], as for a closure's (closure.rs `lower_closure_linear`).
 
 use blaze_air::borrow::{BorrowAirBuilder, Local};
-use blaze_typeck::{BodyView, Checked, Expr, ExprId, List};
+use blaze_typeck::{BodyView, Checked, Expr, ExprId, ItemKey, List};
 use core::alloc::Allocator;
 
-use crate::lower::{Facts, Form, Lower, Lowered, Refusal, Region, Task, TyD, range_of};
+use crate::lower::{Facts, Form, Lower, LowerFacts, Lowered, Refusal, Region, Task, TyD, range_of};
 
 /// The body of inline const block `block` (an `Expr::ConstBlock` of `body`) as its own flow:
 /// no argument, its return place the block's type with each position `'static` (module doc).
 /// The owner's flow takes the block's value as a constant only under facts that say every such
 /// body is checked ([`Facts::const_block_bodies_checked`]); this is the check.
-pub fn lower_const_block<A: Allocator + Copy, F: Facts>(
+pub fn lower_const_block<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     block: ExprId,
@@ -63,7 +63,7 @@ pub fn lower_const_block<A: Allocator + Copy, F: Facts>(
     alloc: A,
 ) -> Result<Lowered<A>, Refusal> {
     let range = range_of(body, block);
-    let mut l = const_block_walk::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, false, alloc)?;
+    let mut l = const_block_walk::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, facts.from_trait(), false, alloc)?;
     let stats = l.stats;
     let b = core::mem::replace(&mut l.b, BorrowAirBuilder::new_in(1, 0, alloc));
     let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
@@ -83,7 +83,7 @@ pub(crate) fn lower_const_block_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     alloc: A,
 ) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::lower::one_call::Production>, A>, blaze_air::borrow::BorrowAir<A>), Refusal> {
     let range = range_of(body, block);
-    let mut l = const_block_walk::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, true, alloc)?;
+    let mut l = const_block_walk::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, None, true, alloc)?;
     let b = core::mem::replace(&mut l.b, BorrowAirBuilder::new_in(1, 0, alloc));
     let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
     Ok((l, flow))
@@ -96,6 +96,7 @@ fn const_block_walk<'b, 'c, A: Allocator + Copy, F: Facts, R: crate::lower::one_
     ck: &'c Checked<'c>,
     block: ExprId,
     facts: &'b F,
+    from_trait: Option<ItemKey>,
     lin: bool,
     alloc: A,
 ) -> Result<blaze_own::Box<Lower<'b, 'c, F, A, R>, A>, Refusal> {
@@ -105,6 +106,7 @@ fn const_block_walk<'b, 'c, A: Allocator + Copy, F: Facts, R: crate::lower::one_
         _ => return Err(Refusal { form: Form::Malformed, range }),
     };
     let mut l: blaze_own::Box<Lower<'b, 'c, F, A, R>, A> = Lower::new_nested(body, ck, facts, block, alloc);
+    l.from_trait = from_trait;
     if lin {
         l.lin = Some(crate::lower::linear::Hooks::new_in(alloc));
     }

@@ -13,6 +13,8 @@ struct MoveWorld {
     non_copy: ItemKey,
 }
 
+impl crate::lower::LowerFacts for MoveWorld {}
+
 impl Facts for MoveWorld {
     fn regions(&self) -> &dyn crate::lower::RegionFacts { &crate::lower::NoRegions }
     fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }

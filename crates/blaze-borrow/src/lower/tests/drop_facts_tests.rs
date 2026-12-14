@@ -30,6 +30,8 @@ struct DropWorld {
     drop_strict: Option<&'static [bool]>,
 }
 
+impl crate::lower::LowerFacts for DropWorld {}
+
 impl Facts for DropWorld {
     fn regions(&self) -> &dyn crate::lower::RegionFacts { &crate::lower::NoRegions }
     fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }

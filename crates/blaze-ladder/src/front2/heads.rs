@@ -2560,7 +2560,8 @@ fn impl_container(v: &ZirBodyView<'_>, sink: &RegionSink<'_>, alloc: Alloc<'stat
                 Region::Param(declared + j)
             }
             SlotKind::Given(r) => r,
-            SlotKind::Late { .. } | SlotKind::Bound(_) => {
+            SlotKind::Late { binder, var } => Region::Late { binder, var },
+            SlotKind::Bound(_) => {
                 return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::BoundVariable, Range::new(0, 0))));
             }
         };
@@ -2966,7 +2967,7 @@ fn push_self_slots(sink: &mut RegionSink<'_>, env: &Env<'_>, own: Option<SlotKin
         }
         if let SelfTy::Ty(..) = env.self_ {
             for &g in given {
-                slots.0.push(Slot::quiet(SlotKind::Given(g)));
+                slots.0.push(Slot::quiet(SlotKind::from_given(g)));
             }
         }
         let binders = if let SelfTy::Ty(..) = env.self_ { binders } else { 0 };
@@ -7435,8 +7436,13 @@ impl<'n> Store<'n> {
                 written
             };
             let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
-            let own_bounds = with_own_param_bounds(&b, &mut self.tys, &self.regions, &arity, &env, v, &preds, &scope, SelfGiven::NONE, Captures::NONE, alloc)?;
-            let adt_given = SelfGiven { param_bounds: &own_bounds, ..SelfGiven::NONE };
+            let mut self_ident = blaze_own::Vec::with_capacity_in(scope.params() as usize, alloc);
+            for li in 0..scope.params() {
+                self_ident.push(Region::Param(li));
+            }
+            let adt_self_given = SelfGiven { self_: Some(&self_ident), ..SelfGiven::NONE };
+            let own_bounds = with_own_param_bounds(&b, &mut self.tys, &self.regions, &arity, &env, v, &preds, &scope, adt_self_given, Captures::NONE, alloc)?;
+            let adt_given = SelfGiven { self_: Some(&self_ident), param_bounds: &own_bounds, ..SelfGiven::NONE };
             let laid = lay_listed(&b, &mut self.tys, &env, v, (&preds, &written.0), adt_given, Captures::NONE, alloc)?;
             let cx = hreg::Cx { v, facts: &arity, supers: Some(&arity), written: &laid, scope: &scope, made: &[], alloc };
             let mut head = hreg::adt_regions(&cx, &mut self.tys, &preds, &field_at.0).map_err(RegionGap::Clauses);

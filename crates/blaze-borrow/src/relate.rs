@@ -1444,16 +1444,27 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             return Err(self.malformed(s.ty, Bad::StepBound));
         }
         let mut normalized = false;
+        let mut seen: [Option<Side<'c>>; 8] = [None; 8];
+        let mut seen_len = 0usize;
         for step in 0..8u32 {
             let Resolved::Side(cur) = self.resolve(s)? else { break };
             s = cur;
             let n @ PNode::Alias { .. } = self.node(s)? else { break };
+            if let Some(slot) = seen.get_mut(seen_len) {
+                *slot = Some(s);
+                seen_len += 1;
+            }
             let saved = (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v);
             let env_mark = self.envs.len();
             let seen_mark = self.impl_seen.len();
             match self.normalize(s, n, depth + step + 1) {
                 Ok(next) => {
                     (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
+                    if seen.iter().take(seen_len).flatten().any(|&prev| self.erased_sides_raw(prev, next)) {
+                        self.impl_seen.truncate(seen_mark);
+                        self.truncate_envs(env_mark);
+                        break;
+                    }
                     s = next;
                     normalized = true;
                 }
@@ -1469,6 +1480,96 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             }
         }
         Ok((s, normalized))
+    }
+
+    /// Steps through alias normalizations of `s`, probing `try_prove_trait_non_impl` at every
+    /// intermediate alias before advancing so a cyclic alias pair (`BlockSize` <-> `_BlockSize`
+    /// under `SmallBlockSizeUser` + blanket impl) or an intermediate bounded associated type
+    /// proves the trait immediately. Returns `Ok(None)` when proven, or `Ok(Some((final_s,
+    /// normalized)))` when impl selection is still needed.
+    fn try_prove_or_normalize_subject(
+        &mut self,
+        mut s: Side<'c>,
+        trait_ref: Side<'c>,
+        has_subject: bool,
+        trait_: ItemKey,
+    ) -> Result<Option<(Side<'c>, bool)>, Refused> {
+        let mut normalized = false;
+        let mut seen: [Option<Side<'c>>; 8] = [None; 8];
+        let mut seen_len = 0usize;
+        for step in 0..8u32 {
+            let Resolved::Side(cur) = self.resolve(s)? else { break };
+            s = cur;
+            let n @ PNode::Alias { .. } = self.node(s)? else { break };
+            if let Some(slot) = seen.get_mut(seen_len) {
+                *slot = Some(s);
+                seen_len += 1;
+            }
+            let saved = (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v);
+            let env_mark = self.envs.len();
+            let seen_mark = self.impl_seen.len();
+            match self.normalize(s, n, step + 1) {
+                Ok(next) => {
+                    (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
+                    if seen.iter().take(seen_len).flatten().any(|&prev| self.erased_sides_raw(prev, next)) {
+                        self.impl_seen.truncate(seen_mark);
+                        self.truncate_envs(env_mark);
+                        break;
+                    }
+                    s = next;
+                    normalized = true;
+                    if self.try_prove_trait_non_impl(s, trait_ref, has_subject, trait_)? {
+                        return Ok(None);
+                    }
+                }
+                Err(err) => {
+                    (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
+                    self.impl_seen.truncate(seen_mark);
+                    self.truncate_envs(env_mark);
+                    match err {
+                        Refused::Unselected { .. } => break,
+                        other => return Err(other),
+                    }
+                }
+            }
+        }
+        Ok(Some((s, normalized)))
+    }
+
+    /// Coherent reflexive blanket `impl<T> core::convert::From<T> for T`: when no caller
+    /// `where`-clause matched and `select_keyed` returned `GenericSelf`/`Unanswered`, if
+    /// `trait_` is `core::convert::From` and `subject` and its argument share the same erased
+    /// type (after normalization), relate them invariantly (`T == T`).
+    fn try_prove_reflexive_from(
+        &mut self,
+        subject: Side<'c>,
+        trait_ref: Side<'c>,
+        has_subject: bool,
+        trait_: ItemKey,
+    ) -> Result<bool, Refused> {
+        if !self.selected.is_from_trait(trait_) {
+            return Ok(false);
+        }
+        self.fits(trait_ref)?;
+        let own = self.own(trait_ref)?;
+        let kids = self.kids_of(trait_ref)?;
+        let arg_idx = u32::from(has_subject);
+        if own != SlotCount::ZERO || kids.len() != arg_idx + 1 {
+            return Ok(false);
+        }
+        let (_, mut rest) = trait_ref.slots.split(own).ok_or(self.malformed(trait_ref.ty, Bad::StepBound))?;
+        if has_subject {
+            let (_, r0) = self.kid(trait_ref, &kids, rest, 0)?;
+            rest = r0;
+        }
+        let (raw_arg, _) = self.kid(trait_ref, &kids, rest, arg_idx)?;
+        let Resolved::Side(arg_s) = self.resolve(raw_arg)? else { return Ok(false) };
+        let arg_norm = self.try_normalize_subject(arg_s, 0)?;
+        if !self.erased_sides(subject, arg_norm) {
+            return Ok(false);
+        }
+        self.walk(subject, arg_norm, Variance::In, 1)?;
+        Ok(true)
     }
 
     /// The selected impl's (or bound's / builtin callable's) value for the alias `s` (its node `n`).
@@ -2871,10 +2972,9 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if self.try_prove_trait_non_impl(raw_subject, trait_ref, false, trait_)? {
             return Ok(());
         }
-        let (subject, normalized) = self.try_normalize_subject_flag(raw_subject, 0)?;
-        if (normalized || subject.ty != raw_subject.ty) && self.try_prove_trait_non_impl(subject, trait_ref, false, trait_)? {
+        let Some((subject, _normalized)) = self.try_prove_or_normalize_subject(raw_subject, trait_ref, false, trait_)? else {
             return Ok(());
-        }
+        };
         let param_miss = matches!(self.node(subject)?, PNode::Param(_));
         let mut norm_args = [None; MAX_NORM_ARGS];
         if self.fits(trait_ref).is_ok()
@@ -2923,6 +3023,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 self.impl_where(head.imp, trait_, trait_ref.ty, env, head.lifetimes, None)
             }
             Selection::Not(NotSelected::Builtin) if self.nothing_to_tie(trait_ref, 0)? => Ok(()),
+            Selection::Not(NotSelected::Unanswered | NotSelected::Generic | NotSelected::GenericSelf(_))
+                if self.try_prove_reflexive_from(subject, trait_ref, false, trait_)? =>
+            {
+                Ok(())
+            }
             Selection::Not(NotSelected::Unanswered | NotSelected::Generic | NotSelected::GenericSelf(_)) if param_miss => {
                 Err(Refused::Unselected { item: self.item, node: trait_ref.ty, trait_, name: None, why: NotSelected::NoBound })
             }
@@ -3788,7 +3893,9 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if self.try_prove_trait_non_impl(raw_subject, trait_ref, true, trait_)? {
             return Ok(());
         }
-        let (subject, normalized) = self.try_normalize_subject_flag(raw_subject, 0)?;
+        let Some((subject, _normalized)) = self.try_prove_or_normalize_subject(raw_subject, trait_ref, true, trait_)? else {
+            return Ok(());
+        };
         // Normalize any alias trait arguments (`k in 1..kids.len()`) so both the all-inert check
         // and `select_keyed` see concrete normalized types (e.g. `EthApiError: From<M::Err> +
         // From<H::Err>` distinguishes `From<ErrA>` from `From<ErrB>` instead of colliding as
@@ -3844,15 +3951,17 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
             }
         }
-        if (normalized || subject.ty != raw_subject.ty) && self.try_prove_trait_non_impl(subject, trait_ref, true, trait_)? {
-            return Ok(());
-        }
         let param_miss = matches!(self.node(subject)?, PNode::Param(_));
         let key = Keyer::new(&*self, AskAt::SubjectKids { subject, of: trait_ref, len: kids.len(), norm: norm_args });
         let head = match key.checked(selected.select_keyed(Ask { trait_, name: None, written: trait_ref.ty }, &key))? {
             Selection::Impl { head, .. } => head,
             Selection::Not(NotSelected::Builtin) if self.nothing_to_tie(trait_ref, 1)? => return Ok(()),
             Selection::Not(NotSelected::GenericSelf(_)) if selected.is_auto_trait(trait_) && self.nothing_to_tie(trait_ref, 1)? => return Ok(()),
+            Selection::Not(NotSelected::Unanswered | NotSelected::Generic | NotSelected::GenericSelf(_))
+                if self.try_prove_reflexive_from(subject, trait_ref, true, trait_)? =>
+            {
+                return Ok(());
+            }
             Selection::Not(NotSelected::Unanswered | NotSelected::Generic | NotSelected::GenericSelf(_)) if param_miss => {
                 return Err(Refused::Unselected { item: self.item, node: trait_ref.ty, trait_, name: None, why: NotSelected::NoBound });
             }

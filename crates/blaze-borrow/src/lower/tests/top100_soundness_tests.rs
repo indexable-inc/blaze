@@ -45,6 +45,7 @@ struct Top100World {
     trait_lts: AVec<'static, (ItemKey, u32)>,
     alias_lts: AVec<'static, (ItemKey, Name, u32)>,
     drop_args: AVec<'static, (ItemKey, &'static [bool])>,
+    from_trait: Option<ItemKey>,
 }
 
 impl Default for Top100World {
@@ -70,7 +71,14 @@ impl Default for Top100World {
             trait_lts: AVec::new_in(a),
             alias_lts: AVec::new_in(a),
             drop_args: AVec::new_in(a),
+            from_trait: None,
         }
+    }
+}
+
+impl crate::lower::LowerFacts for Top100World {
+    fn from_trait(&self) -> Option<ItemKey> {
+        self.from_trait
     }
 }
 
@@ -2666,4 +2674,198 @@ fn wave24b_supertrait_any_and_rfc1214_fn_ptr_dyn_transitive_adt_soundness() {
             bad.lines
         );
     }
+}
+
+/// 13. Wave 26C (Fix D1, `combine@4.6.10`): tuple-parameter fn-pointer callable `(pair.0)(x)`
+/// where `pair: &mut (fn(&'a u8) -> &'a u8, fn(&'b u8) -> &'b u8)`.
+/// - POSITIVE: `(pair.0)(x)` returning `&'a u8` extracts element 0's exact region slice `[P0, P0]`
+///   and checks cleanly with 0 findings.
+/// - NEGATIVE: returning `&'b u8` from `(pair.0)(x)` MUST report `UnprovenOutlives` (proving
+///   element 0's `'a` is never confused with element 1's `'b`).
+#[test]
+fn wave26c_combine_tuple_param_callable_and_soundness() {
+    fn run_case(ret_b: bool) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let u8_ = fx.u8();
+        let ru8 = fx.r(Mutbl::Not, u8_);
+        let fn_ru8_l = fx.list(&[ru8, ru8]);
+        let fn_ru8 = fx.ty(PNode::FnPtr(fn_ru8_l, blaze_typeck::FnPtrHeader::RUST));
+        let pair_ty = fx.tuple(&[fn_ru8, fn_ru8]);
+        let rmut_pair = fx.r(Mutbl::Mut, pair_ty);
+        let caller = fx.func("call_tuple_fn", 0, &[rmut_pair, ru8], ru8, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        let ret_slot = if ret_b { P1 } else { P0 };
+        // `fn call_tuple_fn<'a, 'b, 'c>(pair: &'c mut (fn(&'a u8) -> &'a u8, fn(&'b u8) -> &'b u8), x: &'a u8) -> &'ret u8`
+        decls.func(
+            caller,
+            FnHead {
+                lifetimes: 3,
+                late: &[0, 1, 2],
+                outlives: &[],
+                inputs: &[rmut_pair, ru8],
+                output: ru8,
+                slots: &[P2, P0, P0, P1, P1, P0, ret_slot],
+            },
+        );
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+
+        let mut b = Bb::new();
+        let p_pair = b.param("pair");
+        let p_x = b.param("x");
+        let l_pair = b.local(p_pair);
+        let deref_pair = b.deref_expr(l_pair);
+        let elem0 = b.field_expr(deref_pair, "0");
+        b.exprs[elem0.ix()] = blaze_typeck::Expr::TupleField { base: deref_pair, index: 0 };
+        let l_x = b.local(p_x);
+        let call = b.call(elem0, &[l_x]);
+        let root = b.block(&[], Some(call));
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    let ok = run_case(false).expect("POSITIVE (combine): (pair.0)(x) must lower cleanly");
+    assert!(ok.lines.is_empty(), "POSITIVE (combine): expected 0 findings, got {:?}", ok.lines);
+
+    let bad = run_case(true).expect("NEGATIVE (combine): returning &'b from elem0 (&'a) must lower and report error");
+    assert!(
+        bad.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE (combine): expected UnprovenOutlives when returning &'b from elem0 (&'a), got {:?}",
+        bad.lines
+    );
+}
+
+/// 14. Wave 26C (Fix D2, `equator@0.6.0`): generic ADT field callable `(vtable.lhs)(x)` through
+/// `vtable: &'static <Wrap<'a, 'b> as Expr>::VTable` where `type VTable = VTab<fn_b, fn_a, fn_b>`
+/// and `VTab<C, L, R>::lhs: L` (`Param(1)`).
+/// - POSITIVE: `(vtable.lhs)(x)` returning `&'a u8` extracts `VTab`'s arg 1 (`fn(&'a u8) -> &'a u8`)
+///   and checks cleanly with 0 findings.
+/// - NEGATIVE 1: returning `&'b u8` from `(vtable.lhs)(x)` MUST report `UnprovenOutlives` (proving
+///   `lhs` is never confused with `cmp`/`rhs`).
+/// - NEGATIVE 2: mismatched impl `self_col.ty()` (`OtherWrap` instead of `Wrap`) MUST refuse
+///   `Form::CalleeValueUnknown` rather than extracting another impl's `VTable`.
+#[test]
+fn wave26c_equator_vtable_adt_param_callable_and_soundness() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Ok,
+        BadRetB,
+        BadSelfMismatch,
+    }
+
+    fn run_case(mode: Mode) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let u8_ = fx.u8();
+        let ru8 = fx.r(Mutbl::Not, u8_);
+        let fn_ru8_l = fx.list(&[ru8, ru8]);
+        let fn_ru8 = fx.ty(PNode::FnPtr(fn_ru8_l, blaze_typeck::FnPtrHeader::RUST));
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let p2 = fx.param(2);
+
+        let wrap_k = fx.strukt("Wrap", 0, &[("a", ru8), ("b", ru8)]);
+        let wrap_ty = fx.adt(wrap_k, &[]);
+        let other_k = fx.strukt("OtherWrap", 0, &[("a", ru8), ("b", ru8)]);
+        let other_ty = fx.adt(other_k, &[]);
+        let vtab_k = fx.strukt("VTab", 3, &[("cmp", p0), ("lhs", p1), ("rhs", p2)]);
+        let vtab_fns = fx.adt(vtab_k, &[fn_ru8, fn_ru8, fn_ru8]);
+
+        let expr_tr = fx.tr("Expr", 1, Default::default(), &["VTable"]);
+        let imp_expr = fx.imp("impl Expr for Wrap", 0, wrap_ty, Some((expr_tr, &[])), &[("VTable", vtab_fns)], Default::default());
+        let alias_vtable = fx.alias(expr_tr, "VTable", &[wrap_ty]);
+        let ref_vtable = fx.r(Mutbl::Not, alias_vtable);
+        let caller = fx.func("eval_vtable", 0, &[ref_vtable, ru8], ru8, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(wrap_k, 2);
+        decls.adt(other_k, 2);
+        decls.adt(vtab_k, 0);
+        decls.field(vtab_k, 0, 0, p0, &[]);
+        decls.field(vtab_k, 0, 1, p1, &[]);
+        decls.field(vtab_k, 0, 2, p2, &[]);
+        decls.trait_(expr_tr, 0);
+        decls.alias(expr_tr, "VTable", 0);
+        let impl_self_ty = match mode {
+            Mode::BadSelfMismatch => other_ty,
+            Mode::Ok | Mode::BadRetB => wrap_ty,
+        };
+        decls.imp(
+            imp_expr,
+            ImplHead {
+                lifetimes: 2,
+                outlives: &[],
+                self_ty: impl_self_ty,
+                self_slots: &[P0, P1],
+                trait_ref: Some((expr_tr, &[], &[])),
+            },
+        );
+        // `type VTable = VTab<fn(&'b u8) -> &'b u8, fn(&'a u8) -> &'a u8, fn(&'b u8) -> &'b u8>;`
+        decls.impl_assoc(imp_expr, "VTable", vtab_fns, &[P1, P1, P0, P0, P1, P1]);
+
+        let ret_slot = matches!(mode, Mode::BadRetB).then_some(P1).unwrap_or(P0);
+        // Use a distinct outer reference lifetime `'c` (`P2`) on `vtable: &'c Self::VTable` so
+        // RFC 1214 implied bounds only relate `'a: 'c` and `'b: 'c` (keeping `'a` and `'b`
+        // unrelated, unlike `'static` which would imply `'a: 'static: 'b`).
+        decls.func(
+            caller,
+            FnHead {
+                lifetimes: 3,
+                late: &[0, 1, 2],
+                outlives: &[],
+                inputs: &[ref_vtable, ru8],
+                output: ru8,
+                slots: &[P2, P0, P1, P0, ret_slot],
+            },
+        );
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        const CO2: [Variance; 2] = [Variance::Co, Variance::Co];
+        const INV3: [Variance; 3] = [Variance::In, Variance::In, Variance::In];
+        world.adts.push((wrap_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 2, union: false, is_enum: false, is_box: false }));
+        world.adts.push((other_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 2, union: false, is_enum: false, is_box: false }));
+        world.adts.push((vtab_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        world.variances.push((wrap_k, &CO2));
+        world.variances.push((other_k, &CO2));
+        world.variances.push((vtab_k, &INV3));
+        world.field_counts.push((vtab_k, 3));
+        world.trait_lts.push((expr_tr, 0));
+        world.alias_lts.push((expr_tr, Name::of("VTable"), 0));
+        world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
+            imp: imp_expr,
+            trait_: expr_tr,
+            generics: 0,
+            self_shape: crate::SelfShape::Adt(wrap_k),
+            is_enclosing: true,
+        });
+
+        let mut b = Bb::new();
+        let p_vt = b.param("vtable");
+        let p_x = b.param("x");
+        let l_vt = b.local(p_vt);
+        let lhs_fn = b.field_expr(l_vt, "lhs");
+        let l_x = b.local(p_x);
+        let call = b.call(lhs_fn, &[l_x]);
+        let root = b.block(&[], Some(call));
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    let ok = run_case(Mode::Ok).expect("POSITIVE (equator): (vtable.lhs)(x) must lower cleanly");
+    assert!(ok.lines.is_empty(), "POSITIVE (equator): expected 0 findings, got {:?}", ok.lines);
+
+    let bad_ret = run_case(Mode::BadRetB).expect("NEGATIVE 1 (equator): returning &'b from lhs (&'a) must lower and report error");
+    assert!(
+        bad_ret.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE 1 (equator): expected UnprovenOutlives, got {:?}",
+        bad_ret.lines
+    );
+
+    let bad_self = run_case(Mode::BadSelfMismatch);
+    assert!(
+        matches!(bad_self, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
+        "NEGATIVE 2 (equator): mismatched impl self_col.ty() must refuse CalleeValueUnknown, got {bad_self:?}"
+    );
 }

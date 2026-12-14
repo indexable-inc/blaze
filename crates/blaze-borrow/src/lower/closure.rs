@@ -80,11 +80,11 @@ use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, It
 use core::alloc::Allocator;
 
 use crate::lower::one_call::Production;
-use crate::lower::{At, ClosureSigWhy, Facts, Form, Lower, Lowered, MOST_POSITIONS, Refusal, Region, Task, TyD, Val, range_of};
+use crate::lower::{At, ClosureSigWhy, Facts, Form, Lower, LowerFacts, Lowered, MOST_POSITIONS, Refusal, Region, Task, TyD, Val, range_of};
 
 /// The body of closure `closure` (an `Expr::Closure` of `body`, not `async`) as its own flow:
 /// its captures, then its parameters, as the arguments (the module doc).
-pub fn lower_closure<A: Allocator + Copy, F: Facts>(
+pub fn lower_closure<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     closure: ExprId,
@@ -182,7 +182,7 @@ pub fn escapes_closure<A: Allocator>(
 /// [`lower_closure`], with what each placeholder of the flow stands for in the owner
 /// ([`ClosureFlow::externals`]), so the flow's outlives results among its captures become the
 /// owner's requirements ([`requirement`]).
-pub fn lower_closure_external<A: Allocator + Copy, F: Facts>(
+pub fn lower_closure_external<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     closure: ExprId,
@@ -195,7 +195,7 @@ pub fn lower_closure_external<A: Allocator + Copy, F: Facts>(
 /// [`lower_closure_external`], overriding the closure's call kind to `kind` (for example,
 /// `ClosureKind::FnOnce` when the enclosing call consumes the closure strictly as `FnOnce` even
 /// though `blaze-typeck` inferred `FnMut` because captures are only reborrowed).
-pub fn lower_closure_with_kind<A: Allocator + Copy, F: Facts>(
+pub fn lower_closure_with_kind<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     closure: ExprId,
@@ -210,7 +210,7 @@ pub fn lower_closure_with_kind<A: Allocator + Copy, F: Facts>(
 /// inferred kind: `ByValue` captures become owned argument locals (dropped at closure exit, so
 /// returning a reference to a capture local itself is still rejected as a dangling local borrow,
 /// while reborrowing `&mut *captured_ref` keeps its capture lifetime without `External::Env`).
-pub fn lower_closure_as_fn_once<A: Allocator + Copy, F: Facts>(
+pub fn lower_closure_as_fn_once<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     closure: ExprId,
@@ -220,7 +220,7 @@ pub fn lower_closure_as_fn_once<A: Allocator + Copy, F: Facts>(
     lower_closure_with_kind(body, ck, closure, ClosureKind::FnOnce, facts, alloc)
 }
 
-fn lower_closure_with_override<A: Allocator + Copy, F: Facts>(
+fn lower_closure_with_override<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     closure: ExprId,
@@ -229,7 +229,7 @@ fn lower_closure_with_override<A: Allocator + Copy, F: Facts>(
     alloc: A,
 ) -> Result<ClosureFlow<A>, Refusal> {
     let range = range_of(body, closure);
-    let (mut l, mut externals) = closure_walk(body, ck, closure, kind_override, facts, false, alloc)?;
+    let (mut l, mut externals) = closure_walk(body, ck, closure, kind_override, facts, facts.from_trait(), false, alloc)?;
     // `'static` and any universal lifetime parameters of the enclosing fn met during the walk
     // (`Lower::universal`).
     for &(r, o) in l.uni.iter() {
@@ -266,7 +266,7 @@ pub(crate) fn lower_closure_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     alloc: A,
 ) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, Production>, A>, blaze_air::borrow::BorrowAir<A>), Refusal> {
     let range = range_of(body, closure);
-    let (mut l, _) = closure_walk(body, ck, closure, None, facts, true, alloc)?;
+    let (mut l, _) = closure_walk(body, ck, closure, None, facts, None, true, alloc)?;
     let b = core::mem::replace(&mut l.b, BorrowAirBuilder::new_in(1, 0, alloc));
     let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
     Ok((l, flow))
@@ -276,12 +276,14 @@ pub(crate) fn lower_closure_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
 /// still in its builder, and what each capture's and signature position's placeholder stands for
 /// in the owner. `lin`: the linearity check's tables on (`Lower::lin`).
 #[expect(clippy::type_complexity, reason = "the kept lowering and its externals")]
+#[expect(clippy::too_many_arguments, reason = "closure walk parameters")]
 fn closure_walk<'b, 'c, A: Allocator + Copy, F: Facts>(
     body: &'b BodyView<'b>,
     ck: &'c Checked<'c>,
     closure: ExprId,
     kind_override: Option<ClosureKind>,
     facts: &'b F,
+    from_trait: Option<ItemKey>,
     lin: bool,
     alloc: A,
 ) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, Production>, A>, Vec<(Origin, External), A>), Refusal> {
@@ -322,6 +324,7 @@ fn closure_walk<'b, 'c, A: Allocator + Copy, F: Facts>(
     };
     let Some(row) = row else { return Err(Refusal { form: Form::Malformed, range }) };
     let mut l = Lower::new_nested(body, ck, facts, inner, alloc);
+    l.from_trait = from_trait;
     if lin {
         l.lin = Some(crate::lower::linear::Hooks::new_in(alloc));
     }
@@ -333,7 +336,7 @@ fn closure_walk<'b, 'c, A: Allocator + Copy, F: Facts>(
 /// The body of an `async fn` (`BodyView::coroutine` is `Some`) as its own flow, its `.await`s
 /// suspensions (the module doc). A body that is not an `async fn`'s is refused as malformed:
 /// [`crate::lower::lower`] takes it.
-pub fn lower_async_fn<A: Allocator + Copy, F: Facts>(
+pub fn lower_async_fn<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     facts: &F,
@@ -344,6 +347,7 @@ pub fn lower_async_fn<A: Allocator + Copy, F: Facts>(
         return Err(Refusal { form: Form::Malformed, range });
     }
     let mut l: blaze_own::Box<Lower<'_, '_, F, A, Production>, A> = Lower::new(body, ck, facts, alloc);
+    l.from_trait = facts.from_trait();
     l.async_root = Some(body.root);
     l.run()?;
     let suspends = l.points.len();

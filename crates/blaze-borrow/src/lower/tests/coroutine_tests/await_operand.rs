@@ -43,6 +43,8 @@ use crate::lower::{AdtFacts, CalleeFacts, Facts, Form, Region, interior};
 /// Plain structs needing drop; nothing said of any future.
 struct LibFacts;
 
+impl crate::lower::LowerFacts for LibFacts {}
+
 impl Facts for LibFacts {
     // Every other fact not known here, written out: `Facts` has no default answer.
     fn regions(&self) -> &dyn crate::lower::RegionFacts {
