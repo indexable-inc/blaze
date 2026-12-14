@@ -28,6 +28,8 @@ use crate::guarded::GuardedVec;
 
 /// Slots a group holds.
 const SLOTS: usize = 24;
+/// Seven eighths full. Use the same threshold for reservation and growth.
+const LOAD_PER_GROUP: usize = SLOTS * 7 / 8;
 const EMPTY: u8 = 0;
 /// The padding lanes' byte: neither empty nor any tag (tags have the high bit set).
 const PAD: u8 = 0x7f;
@@ -50,10 +52,13 @@ const BLANK: Group = {
     Group { tags, ids: [0; SLOTS] }
 };
 
-/// The tag of a hash: its top seven bits, with the high bit set so no tag is `EMPTY`.
+const PREFIX_BITS: u32 = 2;
+
+/// Seven bits below the shard prefix, with the high bit set so no tag is `EMPTY`.
+/// Keeping the prefix out of the tag preserves all seven filter bits within a shard.
 #[inline(always)]
 fn tag(hash: u64) -> u8 {
-    0x80 | (hash >> 57).truncate_to::<u8>()
+    0x80 | (hash >> (57 - PREFIX_BITS)).truncate_to::<u8>()
 }
 
 /// A probe's answer.
@@ -76,6 +81,100 @@ pub(crate) struct Index<'a> {
     /// Groups minus one; the group count is a power of two.
     mask: usize,
     len: usize,
+}
+
+/// Independent probe tables over a shared row number space. A growth only
+/// rehashes the affected prefix. Row ids never contain the shard number.
+pub struct ShardedIndex<'a> {
+    shards: [Index<'a>; 1 << PREFIX_BITS],
+}
+
+impl<'a> ShardedIndex<'a> {
+    pub const SHARDS: usize = 1 << PREFIX_BITS;
+
+    pub fn with_capacity_in(rows: usize, alloc: Alloc<'a>) -> Self {
+        let per_shard = rows.div_ceil(Self::SHARDS);
+        Self { shards: core::array::from_fn(|_| Index::with_capacity_in(per_shard, alloc)) }
+    }
+
+    #[inline(always)]
+    pub fn shard(hash: u64) -> usize {
+        (hash >> (64 - PREFIX_BITS)).truncate_to::<usize>()
+    }
+
+    pub fn len(&self) -> usize {
+        let mut len = 0;
+        for shard in &self.shards {
+            len += shard.len();
+        }
+        len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn bytes(&self) -> usize {
+        let mut bytes = 0;
+        for shard in &self.shards {
+            bytes += shard.bytes();
+        }
+        bytes
+    }
+
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, hash: u64) {
+        self.shards[Self::shard(hash)].prefetch(hash);
+    }
+
+    #[inline(always)]
+    pub(crate) fn ahead(&self, hash: u64) -> Option<u32> {
+        self.shards[Self::shard(hash)].ahead(hash)
+    }
+
+    #[inline]
+    pub(crate) fn probe(&self, hash: u64, is: impl FnMut(u32) -> bool) -> Probe {
+        self.shards[Self::shard(hash)].probe(hash, is)
+    }
+
+    #[inline]
+    pub(crate) fn fill(&mut self, v: Vacant, id: u32, rehash: impl Fn(u32) -> u64) {
+        self.shards[Self::shard(v.hash)].fill(v, id, rehash);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reservation_matches_the_growth_threshold() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (rows, mask) in [(0, 0), (LOAD_PER_GROUP, 0), (LOAD_PER_GROUP + 1, 1), (2 * LOAD_PER_GROUP, 1)] {
+        let index = Index::with_capacity_in(rows, alloc);
+        assert_eq!(index.mask, mask);
+        assert!(matches!(index.probe(0, |_| false), Probe::Vacant(_)));
+        assert_eq!(index.ahead(0), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn equal_tags_and_home_groups_survive_shard_growth() {
+    fn hash(id: u32) -> u64 {
+        u64::from(id % 4) << 62
+    }
+    let mut index = ShardedIndex::with_capacity_in(0, blaze_own::testing::heap().alloc());
+    for id in 0..256 {
+        let Probe::Vacant(slot) = index.probe(hash(id), |row| row == id) else {
+            panic!("unexpected duplicate row");
+        };
+        index.fill(slot, id, hash);
+    }
+    assert_eq!(index.len(), 256);
+    for shard in &index.shards {
+        assert_eq!(shard.len(), 64);
+    }
+    for id in 0..256 {
+        assert!(matches!(index.probe(hash(id), |row| row == id), Probe::Found(row) if row == id));
+    }
 }
 
 /// The lanes of `g` holding `byte`, one bit a lane at its lane's top bit (bit `8 * lane + 7`
@@ -104,7 +203,7 @@ fn first(m: &[u64; 3]) -> Option<usize> {
 impl<'a> Index<'a> {
     /// An index with room for about `rows` ids before it grows.
     pub(crate) fn with_capacity_in(rows: usize, alloc: Alloc<'a>) -> Index<'a> {
-        let groups = (rows.saturating_mul(8) / 7 / SLOTS + 1).next_power_of_two();
+        let groups = rows.div_ceil(LOAD_PER_GROUP).max(1).next_power_of_two();
         let mut g = GuardedVec::new_in(alloc);
         g.resize(groups, BLANK);
         Index { groups: g, mask: groups - 1, len: 0 }
@@ -169,8 +268,7 @@ impl<'a> Index<'a> {
     /// table grow first.
     #[inline]
     pub(crate) fn fill(&mut self, v: Vacant, id: u32, rehash: impl Fn(u32) -> u64) {
-        let cap = self.groups.len() * SLOTS;
-        if (self.len + 1) * 8 > cap * 7 {
+        if self.len >= self.groups.len() * LOAD_PER_GROUP {
             self.grow(rehash);
             self.place(v.hash, id);
         } else {
