@@ -122,6 +122,9 @@ mod process;
 #[cfg(windows)]
 #[path = "process/win_linked.rs"]
 mod win_linked;
+#[cfg(all(windows, target_arch = "aarch64"))]
+#[path = "process/win_channel.rs"]
+mod win_channel;
 /// A process started linked to its parent: descriptors given, a group of its own, a wait by a
 /// deadline and a kill of the whole group ([`linked::start_linked`]).
 #[cfg(unix)]
@@ -139,10 +142,14 @@ pub mod linked {
             WakePipe, Write, whole_messages,
         };
         pub use crate::win_linked::DeadlinePipe;
+        #[cfg(target_arch = "aarch64")]
+        pub use crate::win_channel::{Channel, WINDOWS_CHANNEL_VAR};
     }
     pub mod run {
         pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
         pub use crate::win_linked::{RunLink, start_detached, start_run};
+        #[cfg(target_arch = "aarch64")]
+        pub use crate::win_linked::start_served;
     }
 }
 /// Platform-independent linked-child and channel types on non-Unix, non-Windows targets (one home:
