@@ -1596,15 +1596,11 @@ impl<'a> CommandProbes<'a> {
 }
 
 pub(crate) fn clang_shelf_dir_present(store_dir: &Path, host: &str) -> bool {
-    let pin = match blaze_build_script::toolchain::clang_pin(blaze_pins::CLANG_JSON, host) {
-        Ok(pin) => pin,
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::ClangShelfProbe);
-            return false;
-        }
+    let Some(sha256) = blaze_proc_macro::probe_clang::active_clang_pin(host) else {
+        return false;
     };
     let mut hex = [0u8; 64];
-    for (i, &b) in pin.sha256.iter().enumerate() {
+    for (i, &b) in sha256.iter().enumerate() {
         let hi = b >> 4;
         let lo = b & 15;
         hex[2 * i] = if hi < 10 { b'0' + hi } else { b'a' + (hi - 10) };

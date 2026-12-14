@@ -143,7 +143,7 @@ impl NativeCodePartition {
 
     #[inline]
     pub(crate) const fn index(self) -> usize {
-        self.mode.index() * 2 + usize::from(self.is_verified_safe)
+        self.mode.index() * 2 + if self.is_verified_safe { 1 } else { 0 }
     }
 }
 
