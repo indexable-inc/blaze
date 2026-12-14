@@ -45,6 +45,15 @@ pub struct Modifiers { pub whole_archive: bool, pub verbatim: bool }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LinkDecl<'a> { pub name: &'a str, pub kind: LinkKind, pub modifiers: Modifiers, pub block: ItemIndex }
 
+impl LinkDecl<'_> {
+    /// MSVC's dynamic CRT selection as written by core::ffi. Without
+    /// +verbatim the name denotes a library, not a linker directive.
+    pub fn is_msvc_dynamic_crt(&self) -> bool {
+        self.kind == LinkKind::Dylib && self.modifiers.verbatim && !self.modifiers.whole_archive
+            && self.name == "/defaultlib:msvcrt"
+    }
+}
+
 /// What [`crate_links`] gives.
 pub struct CrateLinks<'a> {
     /// Source order (file order, then item order; expansions after the files, by call key).
