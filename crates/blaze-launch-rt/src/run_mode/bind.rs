@@ -161,6 +161,7 @@ mod windows_import {
         SystemDll::new("kernel32.dll"),
         SystemDll::new("mswsock.dll"),
         SystemDll::new("ntdll.dll"),
+        SystemDll::new("shell32.dll"),
         SystemDll::new("ucrtbase.dll"),
         SystemDll::new("userenv.dll"),
         SystemDll::new("winhvplatform.dll"),

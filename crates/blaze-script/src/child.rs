@@ -1,9 +1,10 @@
 //! A program run with its whole environment given, its outputs to files, under a deadline that
 //! kills its whole process group: how a script that times a program (`in_process`) or checks
-//! that it works (`smoke`) runs it. Reaped with `wait4`, so the kernel's peak resident memory
+//! that it works (`smoke`) runs it. Unix uses `wait4`, Windows a Job Object and the process handle.
+//! In both cases the kernel's peak resident memory
 //! and CPU time of the child come back with its exit status.
 //!
-//! The child leads a process group of its own, so the kill at the deadline takes what it
+//! On Unix the child leads a process group of its own, so the kill at the deadline takes what it
 //! started too (a build's helpers, a program `blaze run` runs); a daemon, which starts in a
 //! group of its own, outlives it, and the caller stops it (`blaze stop`).
 
@@ -16,6 +17,13 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::{os::unix::process::CommandExt as _, time::Instant};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::alive;
 
 /// How often a running child is asked whether it ended: the wall time's resolution.
 pub const POLL: Duration = Duration::from_millis(1);
@@ -50,10 +58,13 @@ struct Rusage {
 }
 
 /// `struct rusage`'s size on 64-bit macOS and Linux, which [`Rusage`] must have.
+#[cfg(unix)]
 const RUSAGE_BYTES: usize = 144;
 const _: [(); RUSAGE_BYTES] = [(); std::mem::size_of::<Rusage>()];
 
+#[cfg(unix)]
 const WNOHANG: i32 = 1;
+#[cfg(unix)]
 const SIGKILL: i32 = 9;
 const ESRCH: i32 = 3;
 const ECHILD: i32 = 10;
@@ -229,7 +240,7 @@ pub fn alive(pid: i32) -> bool {
     unsafe { kill(pid, 0) == 0 || Error::last_os_error().kind() == ErrorKind::PermissionDenied }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
