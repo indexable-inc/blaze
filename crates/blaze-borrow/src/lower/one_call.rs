@@ -496,6 +496,8 @@ struct CallSel<'s, F: Facts> {
     /// Synthetic augmented clause slices for associated items whose declared trait bounds
     /// transitively imply `'static` via supertraits (`(assoc_item, lifetimes, views)`).
     extra_assoc: &'s [(ItemKey, u32, &'s [ClauseView<'s>])],
+    /// `core::convert::From`, when known (coherent reflexive `impl<T> From<T> for T`).
+    from_trait: Option<ItemKey>,
 }
 
 /// Encodes a closure's laid [`crate::lower::closure::SigSlot`]s into `out` as [`Region`]s for
@@ -682,6 +684,9 @@ impl<F: Facts> Selected for CallSel<'_, F> {
     fn is_into_future_trait(&self, trait_: ItemKey) -> bool {
         self.facts.is_into_future_trait(trait_)
     }
+    fn is_from_trait(&self, trait_: ItemKey) -> bool {
+        self.from_trait == Some(trait_)
+    }
     fn fn_def_sig(&self, item: ItemKey) -> Result<(blaze_typeck::region_facts::ParamsView<'_>, blaze_typeck::region_facts::ColView<'_>, ImplWhere<'_>), NotSelected> {
         // Not read: `HeadUnread`, passed up by blaze-borrow (relate.rs `builtin_fn_trait`).
         // Never an empty where-clause list: its outlives bounds are enforced at the proof, and
@@ -817,23 +822,50 @@ impl<F: Facts> Selected for CallSel<'_, F> {
                     || r.name == ask.name
                     || (r.name.is_none() && matches!(r.selected, blaze_typeck::Selected::Impl { .. })))
         };
+        // By Rust coherence, a `Selected::Impl` row for another associated item of the same trait
+        // (e.g. a trait method's RPITIT row on `Bytes::from_request(req, state).await`) names the
+        // same unique impl for every associated type of `ask.trait_` at identical `[Self, TraitArgs..]`.
+        // Only accepted on an exact `Keyed::Same` prefix match so loose alias rows never collide.
+        let other_assoc_impl = |r: &Projected| {
+            r.trait_ == ask.trait_
+                && ask.name.is_some()
+                && r.name.is_some()
+                && r.name != ask.name
+                && matches!(r.selected, blaze_typeck::Selected::Impl { .. })
+        };
+        let match_prefix_exact = |r: &Projected| -> bool {
+            let (Ok(list), Some(n)) = (self.tys.list(r.args), args.count()) else { return false };
+            let Some(n_usize) = usize::try_from(n).ok() else { return false };
+            if n_usize == 0 || list.len() < n_usize {
+                return false;
+            }
+            (0..n).zip(list.iter()).all(|(k, &t)| args.compare(k, t) == Keyed::Same)
+        };
         let mut exact: Option<&Projected> = None;
         let mut exact_conflict = false;
         let mut loose: Option<&Projected> = None;
         let mut loose_conflict = false;
-        for r in self.rows.iter().filter(answers) {
-            match self.match_row(r, args) {
-                Keyed::Differ => continue,
-                Keyed::Same => match exact {
+        for r in self.rows.iter() {
+            if answers(&r) {
+                match self.match_row(r, args) {
+                    Keyed::Differ => continue,
+                    Keyed::Same => match exact {
+                        None => exact = Some(r),
+                        Some(f) if same_selected(f.selected, r.selected) => {}
+                        Some(_) => exact_conflict = true,
+                    },
+                    Keyed::Unknown => match loose {
+                        None => loose = Some(r),
+                        Some(f) if same_selected(f.selected, r.selected) => {}
+                        Some(_) => loose_conflict = true,
+                    },
+                }
+            } else if other_assoc_impl(r) && match_prefix_exact(r) {
+                match exact {
                     None => exact = Some(r),
                     Some(f) if same_selected(f.selected, r.selected) => {}
                     Some(_) => exact_conflict = true,
-                },
-                Keyed::Unknown => match loose {
-                    None => loose = Some(r),
-                    Some(f) if same_selected(f.selected, r.selected) => {}
-                    Some(_) => loose_conflict = true,
-                },
+                }
             }
         }
         let loose_is_impl = loose.is_some_and(|r| matches!(r.selected, blaze_typeck::Selected::Impl { .. }));
@@ -852,11 +884,13 @@ impl<F: Facts> Selected for CallSel<'_, F> {
             // operand in the same call) shadow an exact body match or the owner's own impl.
             let mut body_exact: Option<&Projected> = None;
             let mut body_conflict = false;
-            for r in self.body_rows.iter().filter(answers) {
+            for r in self.body_rows.iter() {
                 if matches!(r.selected, blaze_typeck::Selected::Unanswered) {
                     continue;
                 }
-                if self.match_row(r, args) == Keyed::Same {
+                let matched = (answers(&r) && self.match_row(r, args) == Keyed::Same)
+                    || (other_assoc_impl(r) && match_prefix_exact(r));
+                if matched {
                     match body_exact {
                         None => body_exact = Some(r),
                         Some(f) if same_selected(f.selected, r.selected) => {}
@@ -1443,6 +1477,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             facts,
             tys: self.tys,
             extra_assoc: &extra_assoc_slices[..],
+            from_trait: self.from_trait,
         };
         let res = {
             let who = CallOwner {
@@ -2152,7 +2187,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             let head_tys = facts.region_tys().unwrap_or(self.tys);
             self.seed_owner_params(head_tys, own_opt.map(|own| own.regions().col.ty()), bounds, &[], &mut sc.seen, e)?;
-            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys, extra_assoc: &[] };
+            let sel = CallSel {
+                rows: self.ck.call_selections(e),
+                body_rows: &self.ck.selected,
+                facts,
+                tys: self.tys,
+                extra_assoc: &[],
+                from_trait: self.from_trait,
+            };
             let output = match out_match {
                 Some((ty, col)) => Typed { ty, col },
                 // When the callable has no `Output = ..` clause (so returns `()`, 0 slots), pass
@@ -2455,7 +2497,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             self.seed_owner_params(head_tys, Some(own.regions().col.ty()), bounds, &sc.closure_rows, &mut sc.seen, e)?;
             let own_opt = Some(own);
-            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys, extra_assoc: &[] };
+            let sel = CallSel {
+                rows: self.ck.call_selections(e),
+                body_rows: &self.ck.selected,
+                facts,
+                tys: self.tys,
+                extra_assoc: &[],
+                from_trait: self.from_trait,
+            };
             let mut buffered_subsets: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
             let proven = {
                 let who = CallOwner {
@@ -2630,7 +2679,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             self.seed_owner_params(head_tys, Some(own.regions().col.ty()), bounds, &[], &mut sc.seen, e)?;
             let own_opt = Some(own);
-            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys, extra_assoc: &[] };
+            let sel = CallSel {
+                rows: self.ck.call_selections(e),
+                body_rows: &self.ck.selected,
+                facts,
+                tys: self.tys,
+                extra_assoc: &[],
+                from_trait: self.from_trait,
+            };
             let field_typed = Typed { ty: col.ty(), col: col.as_slice() };
             let fields = [field_typed];
             let callee = Callee::Ctor { adt, variant, lifetimes, fields: &fields, output: field_typed };
@@ -3105,5 +3161,195 @@ impl<'s> BodyParams<'s> {
     fn of(&self, t: PTy) -> Option<&'s [u32]> {
         let &(_, start, len) = self.rows.iter().find(|r| r.0 == t)?;
         self.held.get(start as usize..start.checked_add(len)? as usize)
+    }
+}
+
+#[cfg(test)]
+mod wave26c_select_keyed_tests {
+    use blaze_typeck::region_facts::{ClauseView, ColView, HeadRegions, Outlives, ParamsView, RegionFacts, RegionsUnread, SigRegions, UnreadWhy};
+    use blaze_typeck::regions::{Arity, Count, LifetimeParams, RegionCol};
+    use blaze_typeck::{ExprId, ItemKey, Name, PNode, PTy, PortableTys, Projected, Selected as TcSelected};
+
+    use super::*;
+
+    const TEST_TR: ItemKey = ItemKey(0x26c3_01);
+
+    struct TestArity(ItemKey);
+    impl Arity for TestArity {
+        fn adt_lifetimes(&self, _: ItemKey) -> Count { Count::Known(0) }
+        fn opaque_captures(&self, _: ItemKey) -> Count { Count::Known(0) }
+        fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Count { Count::Known(0) }
+        fn trait_lifetimes(&self, tr: ItemKey) -> Count {
+            if tr == self.0 { Count::Known(0) } else { Count::NotKnown }
+        }
+    }
+
+    struct TestRegions<'a> {
+        imp: ItemKey,
+        rej: Name,
+        head: &'a HeadRegions<blaze_own::Alloc<'static>>,
+        assoc: &'a RegionCol<blaze_own::Alloc<'static>>,
+    }
+    impl RegionFacts for TestRegions<'_> {
+        fn sig(&self, item: ItemKey) -> Result<SigRegions<'_>, RegionsUnread> {
+            Err(RegionsUnread { item, why: UnreadWhy::NoHead })
+        }
+        fn clauses(&self, item: ItemKey) -> Result<&[ClauseView<'_>], RegionsUnread> {
+            Err(RegionsUnread { item, why: UnreadWhy::NoHead })
+        }
+        fn outlives(&self, item: ItemKey) -> Result<&[Outlives], RegionsUnread> {
+            Err(RegionsUnread { item, why: UnreadWhy::NoHead })
+        }
+        fn field(&self, adt: ItemKey, _: u32, _: u32) -> Result<ColView<'_>, RegionsUnread> {
+            Err(RegionsUnread { item: adt, why: UnreadWhy::NoHead })
+        }
+        fn impl_header(&self, item: ItemKey) -> Result<(ColView<'_>, Option<ColView<'_>>), RegionsUnread> {
+            if item == self.imp
+                && let Some((s, t)) = self.head.impl_header.as_ref()
+            {
+                Ok((ColView::of(s), t.as_ref().map(ColView::of)))
+            } else {
+                Err(RegionsUnread { item, why: UnreadWhy::NoHead })
+            }
+        }
+        fn opaque_captures(&self, opaque: ItemKey) -> Result<u32, RegionsUnread> {
+            Err(RegionsUnread { item: opaque, why: UnreadWhy::NoHead })
+        }
+        fn lifetime_params(&self, item: ItemKey) -> Result<ParamsView<'_>, RegionsUnread> {
+            if item == self.imp {
+                Ok(ParamsView::of(&self.head.params))
+            } else {
+                Err(RegionsUnread { item, why: UnreadWhy::NoHead })
+            }
+        }
+        fn impl_assoc(&self, imp: ItemKey, name: Name) -> Result<ColView<'_>, RegionsUnread> {
+            if imp == self.imp && name == self.rej {
+                Ok(ColView::of(self.assoc))
+            } else {
+                Err(RegionsUnread { item: imp, why: UnreadWhy::NoHead })
+            }
+        }
+    }
+
+    struct TestFacts<'a>(&'a TestRegions<'a>);
+    impl Facts for TestFacts<'_> {
+        fn regions(&self) -> &dyn RegionFacts { self.0 }
+        fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
+        fn adt_variances(&self, _: ItemKey) -> Option<&[Variance]> { None }
+        fn implied_bounds(&self) -> Option<(&[(u32, Region)], &[(Region, Region)])> { None }
+        fn constant_initializer(&self) -> bool { false }
+        fn fn_binders(&self) -> bool { true }
+        fn closure_bodies_checked(&self) -> bool { false }
+        fn closure_requirements(&self, _: ExprId) -> &[blaze_typeck::borrow_air::Requirement] { &[] }
+        fn async_bodies_checked(&self) -> bool { false }
+        fn is_future(&self, _: PTy) -> Option<bool> { None }
+        fn shape(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::Shape<'_>> { None }
+        fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { None }
+        fn call_bounds(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::CallBounds<'_>> { None }
+        fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { Some(0) }
+        fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> { Some(0) }
+        fn ties(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::Ties<'_>> { None }
+        fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<blaze_typeck::borrow_air::FieldLead> { None }
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[blaze_typeck::borrow_air::FieldRegion]> { None }
+        fn adt(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::AdtFacts> { None }
+        fn callee(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::CalleeFacts> { None }
+    }
+
+    struct ExactArgs<'a>(&'a [PTy]);
+    impl AskArgs for ExactArgs<'_> {
+        fn count(&self) -> Option<u32> { Some(self.0.len() as u32) }
+        fn compare(&self, k: u32, row_arg: PTy) -> Keyed {
+            match self.0.get(k as usize) {
+                Some(&want) if want == row_arg => Keyed::Same,
+                Some(_) => Keyed::Differ,
+                None => Keyed::Differ,
+            }
+        }
+    }
+
+    /// Wave 26C (Fix F3, `axum-core@0.5.6`): exact `Selected::Impl` row for another assoc item
+    /// of the same trait (e.g. RPITIT method row on `Bytes::from_request(req, state).await`)
+    /// supplies the unique coherent impl for `FromRequest::Rejection`, while differing args,
+    /// `Unkeyed`, and non-`Impl` (`Selected::Generic`) rows are NOT reused.
+    #[test]
+    fn wave26c_select_keyed_reuses_exact_other_assoc_impl_and_rejects_mismatches() {
+        const TR: ItemKey = TEST_TR;
+        const IMP: ItemKey = ItemKey(0x26c3_02);
+        const BYTES: ItemKey = ItemKey(0x26c3_03);
+        const OTHER: ItemKey = ItemKey(0x26c3_04);
+        const REJ: Name = Name::of("Rejection");
+        const RPITIT: Name = Name::of("$rpitit_from_request");
+
+        let a = blaze_own::testing::heap().alloc();
+        let mut tys = PortableTys::new_in(a);
+        let bytes_ty = tys.intern(PNode::Adt(BYTES, List::EMPTY)).expect("intern");
+        let other_ty = tys.intern(PNode::Adt(OTHER, List::EMPTY)).expect("intern");
+        let state_ty = tys.intern(PNode::Param(0)).expect("intern");
+        let marker_ty = tys.intern(PNode::Bool).expect("intern");
+        let extra_ty = tys.intern(PNode::Char).expect("intern");
+        let rej_ty = tys.intern(PNode::Tuple(List::EMPTY)).expect("intern");
+        let impl_tr_list = tys.intern_list(&[bytes_ty, state_ty, marker_ty]).expect("intern_list");
+        let impl_tr_ty = tys.intern(PNode::ExTrait(TR, impl_tr_list)).expect("intern");
+        let rpitit_args = tys.intern_list(&[bytes_ty, state_ty, marker_ty, extra_ty]).expect("intern_list");
+        let impl_args = tys.intern_list(&[state_ty]).expect("intern_list");
+
+        let arity = TestArity(TR);
+        let mut head = HeadRegions::new_in(LifetimeParams::new_in(0, a), a);
+        let self_col = RegionCol::lay(tys.view(), bytes_ty, &arity, &[], a).expect("lay self_col");
+        let trait_col = RegionCol::lay(tys.view(), impl_tr_ty, &arity, &[], a).expect("lay trait_col");
+        head.impl_header = Some((self_col, Some(trait_col)));
+        let assoc = RegionCol::lay(tys.view(), rej_ty, &arity, &[], a).expect("lay assoc");
+        let regions = TestRegions { imp: IMP, rej: REJ, head: &head, assoc: &assoc };
+        let facts = TestFacts(&regions);
+
+        let rpitit_row = Projected {
+            expr: ExprId(0),
+            at: 0,
+            trait_: TR,
+            name: Some(RPITIT),
+            args: rpitit_args,
+            selected: TcSelected::Impl { imp: IMP, args: impl_args },
+            global_env: false,
+        };
+        let sel = CallSel {
+            rows: &[rpitit_row],
+            body_rows: &[],
+            facts: &facts,
+            tys: tys.view(),
+            extra_assoc: &[],
+            from_trait: None,
+        };
+        let ask_rej = Ask { trait_: TR, name: Some(REJ), written: impl_tr_ty };
+
+        // POSITIVE: exact prefix match `[Bytes, S, M]` on RPITIT row selects `IMP` + `Rejection`.
+        let got = sel.select_keyed(ask_rej, &ExactArgs(&[bytes_ty, state_ty, marker_ty]));
+        assert!(
+            matches!(got, Selection::Impl { head, value: Some(_) } if head.imp == IMP),
+            "POSITIVE (axum-core): exact prefix match on other assoc Selected::Impl must answer Rejection, got {got:?}"
+        );
+
+        // NEGATIVE 1: differing Self arg `[Other, S, M]` MUST NOT reuse `IMP`.
+        let diff = sel.select_keyed(ask_rej, &ExactArgs(&[other_ty, state_ty, marker_ty]));
+        assert!(
+            matches!(diff, Selection::Not(NotSelected::Unanswered)),
+            "NEGATIVE 1: differing Self arg must return Unanswered, got {diff:?}"
+        );
+
+        // NEGATIVE 2: `Unkeyed` (`count() == None`) MUST NOT reuse other assoc row.
+        let unkeyed = sel.select_keyed(ask_rej, &Unkeyed);
+        assert!(
+            matches!(unkeyed, Selection::Not(NotSelected::Unanswered)),
+            "NEGATIVE 2: Unkeyed ask must NOT reuse other assoc row, got {unkeyed:?}"
+        );
+
+        // NEGATIVE 3: `Selected::Generic` on another assoc item MUST NOT be reused.
+        let generic_row = Projected { selected: TcSelected::Generic, ..rpitit_row };
+        let sel_gen = CallSel { rows: &[generic_row], ..sel };
+        let got_gen = sel_gen.select_keyed(ask_rej, &ExactArgs(&[bytes_ty, state_ty, marker_ty]));
+        assert!(
+            matches!(got_gen, Selection::Not(NotSelected::Unanswered)),
+            "NEGATIVE 3: Selected::Generic on another assoc item must NOT be reused, got {got_gen:?}"
+        );
     }
 }

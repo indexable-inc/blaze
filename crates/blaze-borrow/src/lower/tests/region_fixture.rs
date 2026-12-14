@@ -40,7 +40,7 @@ use blaze_typeck::region_facts::{ClauseRegions, ClauseView, ColView, HeadRegions
 use blaze_typeck::regions::{Arity, Count, LifetimeParams, Region, RegionCol};
 use blaze_typeck::{BodyView, Checked, ExprId, FnPtrHeader, InferCtx, ItemKey, List, Name, Needs, Outcome, PNode, PTy, PTys, PortableTys};
 
-use crate::lower::{AdtFacts, CallBounds, CalleeFacts, Facts, FieldLead, FieldRegion, Plant, Refusal, Requirement, Shape, Stats, Ties, Variance};
+use crate::lower::{AdtFacts, CallBounds, CalleeFacts, Facts, FieldLead, FieldRegion, LowerFacts, Plant, Refusal, Requirement, Shape, Stats, Ties, Variance};
 
 /// The fixtures' allocator: the test heap.
 pub(crate) fn alloc() -> Alloc<'static> {
@@ -668,6 +668,12 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     }
 }
 
+impl<F: LowerFacts> LowerFacts for WithRegions<'_, F> {
+    fn from_trait(&self) -> Option<ItemKey> {
+        self.base.from_trait()
+    }
+}
+
 /// What one run gives a test: the findings, one line each (`move <kind> at <place> span
 /// <lo>..<hi>`, `borrow <finding>`), the lowering's counts and the flow's text.
 #[derive(Debug)]
@@ -694,7 +700,7 @@ pub(crate) fn checked(fx: &Fx, view: &BodyView<'_>) -> Checked<'static> {
 
 /// `view`, checked as `c`, lowered under `facts` with `decls` laid into `c`'s table, and its flow
 /// checked; or the lowering's refusal.
-pub(crate) fn lower<F: Facts>(fx: &Fx, view: &BodyView<'_>, c: &mut Checked<'static>, facts: &F, decls: &Decls, plant: Plant) -> Result<Run, Refusal> {
+pub(crate) fn lower<F: LowerFacts>(fx: &Fx, view: &BodyView<'_>, c: &mut Checked<'static>, facts: &F, decls: &Decls, plant: Plant) -> Result<Run, Refusal> {
     let regions = decls.lay(fx.t.view(), &mut c.types);
     let with = WithRegions { base: facts, regions: &regions };
     let lowered = crate::lower::lower_planted(view, c, &with, plant, alloc())?;
@@ -720,13 +726,13 @@ pub(crate) fn lower<F: Facts>(fx: &Fx, view: &BodyView<'_>, c: &mut Checked<'sta
 }
 
 /// `view` checked, lowered under `facts` and `decls`' heads, and its flow checked ([`lower`]).
-pub(crate) fn run<F: Facts>(fx: &Fx, view: &BodyView<'_>, facts: &F, decls: &Decls, plant: Plant) -> Result<Run, Refusal> {
+pub(crate) fn run<F: LowerFacts>(fx: &Fx, view: &BodyView<'_>, facts: &F, decls: &Decls, plant: Plant) -> Result<Run, Refusal> {
     let mut c = checked(fx, view);
     lower(fx, view, &mut c, facts, decls, plant)
 }
 
 /// The findings of `root`, the body of `owner`, under `facts` and `decls`' heads ([`run`]).
-pub(crate) fn findings<F: Facts>(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId, facts: &F, decls: &Decls, plant: Plant) -> Result<vec::Vec<String>, Refusal> {
+pub(crate) fn findings<F: LowerFacts>(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId, facts: &F, decls: &Decls, plant: Plant) -> Result<vec::Vec<String>, Refusal> {
     run(fx, &b.view(owner, root), facts, decls, plant).map(|r| r.lines)
 }
 

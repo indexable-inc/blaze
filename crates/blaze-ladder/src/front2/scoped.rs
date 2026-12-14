@@ -268,10 +268,9 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         with alloc = alloc {
             segments.0.extend_from_iter(path.split(|c: char| c == ':' || c.is_whitespace()).filter(|s| !s.is_empty()));
         }
-        let segments = segments.0.as_slice();
         let absolute = path.trim_start().starts_with(':');
-        let Some(&first) = segments.first() else { return Err(NoMacro::NotAPath) };
-        if segments.iter().skip(1).any(|s| matches!(*s, "$crate" | "crate")) {
+        let Some(&first) = segments.0.first() else { return Err(NoMacro::NotAPath) };
+        if segments.0.iter().skip(1).any(|s| matches!(*s, "$crate" | "crate")) {
             return Err(NoMacro::NotAPath);
         }
         // Where the call's name is read, by its first token's mark: the one rule
@@ -280,7 +279,7 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         // crate (`$crate::name!`).
         let site = blaze_zir::body::mark_site::site_of(at.mark, first, absolute, self.module).map_err(NoMacro::Site)?;
         let local_inner_krate = match (kind, site.dollar_crate) {
-            (ProcKind::FnLike, None) => blaze_zir::body::mark_site::local_inner_crate(at.mark, first, segments.len(), absolute),
+            (ProcKind::FnLike, None) => blaze_zir::body::mark_site::local_inner_crate(at.mark, first, segments.0.len(), absolute),
             _ => None,
         };
         let (written_kind, rest) = match (first, site.dollar_crate, local_inner_krate) {
@@ -291,12 +290,16 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
             "crate" => (PathKind::Crate, 1),
             "self" => (PathKind::SelfMod, 1),
             "super" => {
-                let supers = segments.iter().take_while(|s| **s == "super").count();
+                let supers = segments.0.iter().take_while(|s| **s == "super").count();
                 (PathKind::Super(u8::try_from(supers).map_err(|_| NoMacro::NotAPath)?), supers)
             }
             _ => (PathKind::Plain, 0),
             },
         };
+        for seg in &mut segments.0[rest..] {
+            *seg = seg.strip_prefix("r#").unwrap_or(seg);
+        }
+        let segments = segments.0.as_slice();
         let written = Written { kind: written_kind, segments: &segments[rest..] };
         let shape = match kind {
             ProcKind::FnLike => CallShape::FnLike,

@@ -34,6 +34,8 @@ pub(super) fn declare(decls: &mut Decls, item: ItemKey, inputs: &[PTy], output: 
 /// Nothing is said of futures: an `.await`'s future is the record's (`Checked::awaited`).
 struct AsyncFacts;
 
+impl crate::lower::LowerFacts for AsyncFacts {}
+
 impl Facts for AsyncFacts {
     // Every other fact not known here, written out: `Facts` has no default answer.
     fn regions(&self) -> &dyn crate::lower::RegionFacts {

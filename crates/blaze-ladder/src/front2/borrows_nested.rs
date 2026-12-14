@@ -368,6 +368,12 @@ impl Facts for NestedFacts<'_, '_> {
     }
 }
 
+impl blaze_borrow::lower::LowerFacts for NestedFacts<'_, '_> {
+    fn from_trait(&self) -> Option<tc::ItemKey> {
+        blaze_borrow::lower::LowerFacts::from_trait(&self.facts)
+    }
+}
+
 /// The item-relative range of the closure, async block or const block `of` is the flow of,
 /// when it is a nested one (`FlowOf::is_nested`) or a const block's; `None` for the owner's
 /// flow: where a refusal of that flow is (borrows.rs `BorrowVerdict::within`).

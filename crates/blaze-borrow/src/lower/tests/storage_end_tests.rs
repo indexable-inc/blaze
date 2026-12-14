@@ -49,6 +49,8 @@ struct World {
     heads: Heads,
 }
 
+impl crate::lower::LowerFacts for World {}
+
 impl Facts for World {
     // Every other fact not known here, written out: `Facts` has no default answer.
     fn regions(&self) -> &dyn crate::lower::RegionFacts {

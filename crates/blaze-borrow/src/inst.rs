@@ -1321,6 +1321,12 @@ pub trait Selected {
         let _ = trait_;
         false
     }
+    /// Whether `trait_` is `core::convert::From` (which carries the coherent reflexive blanket
+    /// `impl<T> From<T> for T`).
+    fn is_from_trait(&self, trait_: ItemKey) -> bool {
+        let _ = trait_;
+        false
+    }
     /// Whether `trait_` is `core::any::TryAsDynCompatible` (`#[lang = "try_as_dyn"]`):
     /// compiler-builtin (`#[rustc_deny_explicit_impl]`) for `dyn Trait<'b, ..> + 'a`, tying
     /// the trait's lifetime parameter `'a` invariantly to the object's lifetime.

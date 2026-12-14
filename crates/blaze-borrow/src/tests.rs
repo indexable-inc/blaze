@@ -5063,3 +5063,344 @@ fn wave22c_indicatif_unused_existential_proj_witness_soundness() {
         "NEGATIVE CONTROL 2: constrained S (`S: 'static`) must NOT skip `T: Iterator<Item = S>`: {res_used:?}"
     );
 }
+
+/// Wave 26C (Fix F1, `fallible-iterator@0.3.0`): coherent reflexive `impl<T> core::convert::From<T> for T`
+/// discharges `X: From<X>` when `blaze-typeck` conservatively emits `Selected::Generic` / `GenericSelf` /
+/// `Unanswered`, while relating `X` and `arg` invariantly and rejecting mismatched or non-`From` traits.
+#[test]
+fn wave26c_reflexive_from_fallback_invariant_and_sound() {
+    const T_FROM: ItemKey = ItemKey(0x26c1_01);
+    const T_CUSTOM: ItemKey = ItemKey(0x26c1_02);
+    const T_ITER: ItemKey = ItemKey(0x26c1_03);
+    const F_CALL: ItemKey = ItemKey(0x26c1_04);
+    const ERR_NM: Name = Name::of("Error");
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let u8_ = t.u8();
+    let ref_u8 = t.r(u8_);
+    let p0 = t.param(0);
+    let p1 = t.param(1);
+    let p2 = t.param(2);
+    let alias_err = t.alias(T_ITER, ERR_NM, &[p2]);
+
+    let cl_from_00 = t.extrait(T_FROM, &[p0, p0]);
+    let cl_from_01 = t.extrait(T_FROM, &[p0, p1]);
+    let cl_custom_00 = t.extrait(T_CUSTOM, &[p0, p0]);
+
+    let facts = Facts::default()
+        .trait_(T_FROM, 0)
+        .trait_(T_CUSTOM, 0)
+        .trait_(T_ITER, 0)
+        .alias(T_ITER, ERR_NM, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    struct FromSel {
+        why: NotSelected,
+    }
+    impl Selected for FromSel {
+        fn select(&self, _: Ask) -> Selection<'_> {
+            Selection::Not(self.why)
+        }
+        fn is_from_trait(&self, trait_: ItemKey) -> bool {
+            trait_ == T_FROM
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    let callee_params = params(0, &[]);
+
+    // POSITIVE 1: `E: From<E>` with `NotSelected::Generic` passes cleanly.
+    let clauses_01 = [ClauseIn::TraitOf { trait_ref: ty(cl_from_01, NONE), binders: 0 }];
+    let sig_from_01 = Sig {
+        item: F_CALL,
+        params: ParamsView::of(&callee_params),
+        inputs: &[],
+        output: ty(unit, NONE),
+        clauses: &clauses_01,
+    };
+    let (res_param, _) = run(
+        &cols,
+        &FromSel { why: NotSelected::Generic },
+        &Own::default(),
+        0,
+        Callee::Fn(sig_from_01),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0), arg(p0, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_param, Ok(()), "POSITIVE 1: E: From<E> must pass via reflexive From: {res_param:?}");
+
+    // POSITIVE 2: `<T as Iter>::Error: From<<T as Iter>::Error>` with `GenericSelf(Alias)` passes.
+    let (res_alias, _) = run(
+        &cols,
+        &FromSel { why: NotSelected::GenericSelf(crate::inst::SelfHead::Alias) },
+        &Own::default(),
+        0,
+        Callee::Fn(sig_from_01),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(alias_err, 0, 0), arg(alias_err, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_alias, Ok(()), "POSITIVE 2: T::Error: From<T::Error> must pass via reflexive From: {res_alias:?}");
+
+    // POSITIVE 3 + SOUNDNESS: `&'0 u8: From<&'1 u8>` passes AND emits INVARIANT `0: 1` AND `1: 0`!
+    let (res_ref, rec_ref) = run(
+        &cols,
+        &FromSel { why: NotSelected::Unanswered },
+        &Own::default(),
+        2,
+        Callee::Fn(sig_from_01),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(ref_u8, 0, 1), arg(ref_u8, 1, 1)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_ref, Ok(()), "POSITIVE 3: &'0 u8: From<&'1 u8> must pass: {res_ref:?}");
+    assert!(
+        reach(&rec_ref, 0).contains(&1) && reach(&rec_ref, 1).contains(&0),
+        "SOUNDNESS: reflexive From<&'1 u8> for &'0 u8 MUST equate '0 and '1 invariantly: subsets={:?}",
+        rec_ref.subsets
+    );
+
+    // NEGATIVE 1: `E: From<F>` (distinct params) MUST still fail with `NoBound`.
+    let (res_diff, _) = run(
+        &cols,
+        &FromSel { why: NotSelected::Generic },
+        &Own::default(),
+        0,
+        Callee::Fn(sig_from_01),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0), arg(p1, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert!(
+        matches!(res_diff, Err(Refused::Unselected { trait_, why: NotSelected::NoBound, .. }) if trait_ == T_FROM),
+        "NEGATIVE 1: E: From<F> must refuse NoBound, got {res_diff:?}"
+    );
+
+    // NEGATIVE 2: `E: From<T::Error>` (param vs alias) MUST still fail with `NoBound`.
+    let (res_pa, _) = run(
+        &cols,
+        &FromSel { why: NotSelected::Generic },
+        &Own::default(),
+        0,
+        Callee::Fn(sig_from_01),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0), arg(alias_err, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert!(
+        matches!(res_pa, Err(Refused::Unselected { trait_, why: NotSelected::NoBound, .. }) if trait_ == T_FROM),
+        "NEGATIVE 2: E: From<T::Error> must refuse NoBound, got {res_pa:?}"
+    );
+
+    // NEGATIVE 3: `E: CustomTrait<E>` (`is_from_trait == false`) MUST still fail with `NoBound`.
+    let clauses_custom = [ClauseIn::TraitOf { trait_ref: ty(cl_custom_00, NONE), binders: 0 }];
+    let sig_custom = Sig {
+        item: F_CALL,
+        params: ParamsView::of(&callee_params),
+        inputs: &[],
+        output: ty(unit, NONE),
+        clauses: &clauses_custom,
+    };
+    let (res_custom, _) = run(
+        &cols,
+        &FromSel { why: NotSelected::Generic },
+        &Own::default(),
+        0,
+        Callee::Fn(sig_custom),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert!(
+        matches!(res_custom, Err(Refused::Unselected { trait_, why: NotSelected::NoBound, .. }) if trait_ == T_CUSTOM),
+        "NEGATIVE 3: E: CustomTrait<E> must NOT use reflexive From fallback, got {res_custom:?}"
+    );
+
+    // Keep `cl_from_00` exercised too: `E: From<E>` with single param.
+    let clauses_00 = [ClauseIn::TraitOf { trait_ref: ty(cl_from_00, NONE), binders: 0 }];
+    let sig_from_00 = Sig {
+        item: F_CALL,
+        params: ParamsView::of(&callee_params),
+        inputs: &[],
+        output: ty(unit, NONE),
+        clauses: &clauses_00,
+    };
+    let (res_00, _) = run(
+        &cols,
+        &FromSel { why: NotSelected::Generic },
+        &Own::default(),
+        0,
+        Callee::Fn(sig_from_00),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_00, Ok(()));
+}
+
+/// Wave 26C (Fix F2, `hmac@0.13.0`): cyclic alias normalization (`BlockSize` <-> `_BlockSize`
+/// under `SmallBlockSizeUser: BlockSizeUser<BlockSize = Self::_BlockSize>` + blanket impl
+/// `impl<T: BlockSizeUser> SmallBlockSizeUser for T where T::BlockSize: BlockSizes { type _BlockSize = T::BlockSize; }`)
+/// must probe `try_prove_trait_non_impl` at every intermediate alias step and break cycles cleanly.
+const WAVE26C_T_BSU: ItemKey = ItemKey(0x26c2_01);
+
+#[test]
+fn wave26c_cyclic_alias_normalization_probes_each_step_and_terminates() {
+    const T_BSU: ItemKey = WAVE26C_T_BSU;
+    const T_SBSU: ItemKey = ItemKey(0x26c2_02);
+    const T_BSIZES: ItemKey = ItemKey(0x26c2_03);
+    const I_SBSU: ItemKey = ItemKey(0x26c2_04);
+    const F_USE: ItemKey = ItemKey(0x26c2_05);
+    const BS_NM: Name = Name::of("BlockSize");
+    const UBS_NM: Name = Name::of("_BlockSize");
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let p0 = t.param(0);
+
+    let bs_of_p0 = t.alias(T_BSU, BS_NM, &[p0]);
+    let ubs_of_p0 = t.alias(T_SBSU, UBS_NM, &[p0]);
+    let hdr_sbsu = t.extrait(T_SBSU, &[p0]);
+    let w_p0_bsu = t.extrait(T_BSU, &[p0]);
+    let w_bs_bsizes = t.extrait(T_BSIZES, &[bs_of_p0]);
+    let tr_sbsu_bsu = t.extrait(T_BSU, &[p0]);
+    let tr_sbsu_proj = t.exproj(T_BSU, BS_NM, &[p0], ubs_of_p0);
+    let assoc_ubs_bsizes = t.extrait(T_BSIZES, &[ubs_of_p0]);
+
+    let facts = Facts::default()
+        .trait_(T_BSU, 0)
+        .trait_(T_SBSU, 0)
+        .trait_(T_BSIZES, 0)
+        .alias(T_BSU, BS_NM, 0)
+        .alias(T_SBSU, UBS_NM, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let c_w_bsu = regions::RegionCol::lay(t.t.view(), w_p0_bsu, &facts, NONE, alloc()).expect("lay w_bsu");
+    let c_w_bsizes = regions::RegionCol::lay(t.t.view(), w_bs_bsizes, &facts, NONE, alloc()).expect("lay w_bsizes");
+    let c_tr_bsu = regions::RegionCol::lay(t.t.view(), tr_sbsu_bsu, &facts, NONE, alloc()).expect("lay tr_bsu");
+    let c_tr_proj = regions::RegionCol::lay(t.t.view(), tr_sbsu_proj, &facts, NONE, alloc()).expect("lay tr_proj");
+    let c_assoc_bsizes = regions::RegionCol::lay(t.t.view(), assoc_ubs_bsizes, &facts, NONE, alloc()).expect("lay assoc_bsizes");
+    let c_own_sbsu = regions::RegionCol::lay(t.t.view(), hdr_sbsu, &facts, NONE, alloc()).expect("lay own_sbsu");
+
+    let impl_views = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_bsu), outlives: None },
+        blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_bsizes), outlives: None },
+    ];
+    let sbsu_trait_views = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_tr_bsu), outlives: None },
+        blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_tr_proj), outlives: None },
+    ];
+    let assoc_views = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_assoc_bsizes), outlives: None },
+    ];
+    let own_views = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_own_sbsu), outlives: None },
+    ];
+
+    struct HmacSel<'a> {
+        hdr_sbsu: PTy,
+        bs_of_p0: PTy,
+        impl_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+        sbsu_trait_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+        assoc_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+    }
+    impl Selected for HmacSel<'_> {
+        fn select(&self, ask: Ask) -> Selection<'_> {
+            if ask.trait_ == T_SBSU {
+                let value = (ask.name == Some(UBS_NM)).then_some(ImplValue {
+                    value: ty(self.bs_of_p0, NONE),
+                    gat_lifetimes: 0,
+                });
+                Selection::Impl {
+                    head: ImplHead { imp: I_SBSU, lifetimes: 0, types: 1, trait_ref: ty(self.hdr_sbsu, NONE) },
+                    value,
+                }
+            } else if ask.trait_ == T_BSIZES {
+                Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Alias))
+            } else {
+                Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
+            }
+        }
+        fn impl_where(&self, imp: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
+            if imp == I_SBSU {
+                Ok(ImplWhere { params: &[], outlives: &[], views: self.impl_views })
+            } else {
+                Ok(ImplWhere::NONE)
+            }
+        }
+        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+            clauses_if(trait_ == T_SBSU, 0, self.sbsu_trait_views)
+        }
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+            clauses_if(trait_ == T_SBSU && name == UBS_NM && !self.assoc_views.is_empty(), 0, self.assoc_views)
+        }
+        absent!(opaque_clauses, rpitit_target);
+    }
+
+    struct HmacOwn<'a>(&'a [blaze_typeck::region_facts::ClauseView<'a>]);
+    impl Owner for HmacOwn<'_> {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, _: Region) -> Option<Origin> { None }
+        fn param(&self, p: u32) -> Option<Origin> { (p == 0).then_some(Origin(40)) }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+        fn clauses(&self) -> &[blaze_typeck::region_facts::ClauseView<'_>] { self.0 }
+    }
+
+    let callee_params = params(0, &[]);
+    // Callee demands `<D as BlockSizeUser>::BlockSize: BlockSizes` while the caller only has
+    // `D: SmallBlockSizeUser` (triggering the `BlockSize` -> `_BlockSize` -> `BlockSize` cycle).
+    let callee_clauses = [ClauseIn::TraitOf { trait_ref: ty(w_bs_bsizes, NONE), binders: 0 }];
+    let sig = Sig {
+        item: F_USE,
+        params: ParamsView::of(&callee_params),
+        inputs: &[],
+        output: ty(unit, NONE),
+        clauses: &callee_clauses,
+    };
+
+    // POSITIVE: intermediate `_BlockSize` carries `: BlockSizes` bound; probing at step 1 proves it.
+    let sel_ok = HmacSel {
+        hdr_sbsu,
+        bs_of_p0,
+        impl_views: &impl_views,
+        sbsu_trait_views: &sbsu_trait_views,
+        assoc_views: &assoc_views,
+    };
+    let (res_ok, _) = run(
+        &cols,
+        &sel_ok,
+        &HmacOwn(&own_views),
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_ok, Ok(()), "POSITIVE (hmac): cyclic BlockSize <-> _BlockSize must prove BlockSizes at step 1: {res_ok:?}");
+
+    // NEGATIVE: without `_BlockSize: BlockSizes`, cycle detection breaks cleanly and refuses Unselected(T_BSIZES).
+    let sel_bad = HmacSel {
+        hdr_sbsu,
+        bs_of_p0,
+        impl_views: &impl_views,
+        sbsu_trait_views: &sbsu_trait_views,
+        assoc_views: &[],
+    };
+    let (res_bad, _) = run(
+        &cols,
+        &sel_bad,
+        &HmacOwn(&own_views),
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert!(
+        matches!(res_bad, Err(Refused::Unselected { trait_, .. }) if trait_ == T_BSIZES),
+        "NEGATIVE (hmac): missing _BlockSize: BlockSizes must terminate and refuse Unselected(T_BSIZES), got {res_bad:?}"
+    );
+}

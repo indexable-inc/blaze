@@ -5281,11 +5281,15 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         if owner_matches(trait_) {
             return Truth::True;
         }
-        if Some(trait_) == meta_sized
-            && let Some(sz) = sized
-            && owner_matches(sz)
-        {
-            return Truth::True;
+        if Some(trait_) == meta_sized {
+            if let Some(sz) = sized
+                && self.owner_traits.iter().any(|(ot, oargs, _)| *ot == sz && oargs.as_slice() == [self_ty])
+            {
+                return Truth::True;
+            }
+            if self.owner_traits.iter().any(|(ot, oargs, _)| *ot == trait_ && oargs.as_slice() == [self_ty]) {
+                return Truth::True;
+            }
         }
         if Some(trait_) == sized || Some(trait_) == meta_sized {
             return match self.is_known_sized(r, sized, self_ty, 0, budget) {
@@ -5476,7 +5480,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             | tc::PNode::ConstParam(_) => Some(true),
             tc::PNode::Str | tc::PNode::Slice(_) | tc::PNode::Dynamic(_) | tc::PNode::Foreign(_) => Some(false),
             tc::PNode::Pat(inner, _) => self.is_known_sized(r, sized, inner, depth + 1, budget),
-            tc::PNode::Param(_) => {
+            tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) => {
                 if let Some(sz) = sized
                     && self.owner_traits.iter().any(|(ot, oargs, _)| *ot == sz && oargs.as_slice() == [ty])
                 {
