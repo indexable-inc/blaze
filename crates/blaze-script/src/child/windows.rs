@@ -74,7 +74,8 @@ mod tests {
         let tmp = TempDir::new("blaze-script-child-").unwrap();
         let log = tmp.path().join("child");
         let system = std::env::var_os("SystemRoot").unwrap();
-        let cmd = Path::new(&system).join("System32/cmd.exe");
+        // cmd interprets a slash in its own command line as a switch.
+        let cmd = Path::new(&system).join("System32").join("cmd.exe");
         let run = |script: &str, limit| {
             let args = [cmd.to_str().unwrap(), "/d", "/c", script].map(str::to_owned);
             run_logged(&args, tmp.path(), &[("SystemRoot", &system)], &log, limit).unwrap()
