@@ -128,12 +128,12 @@ const TARGET_TRIPLE_VALUES: &[PossibleValue<'static>] = &[
 ];
 
 const EMIT_VALUES: &[PossibleValue<'static>] = &[
-    PossibleValue { name: "jit", help: "Lazy JIT CodeRecords in store + persisted PGO (default)", .. },
+    PossibleValue { name: "jit", help: "Lazy JIT CodeRecords in store + persisted PGO (default on supported hosts)", .. },
     PossibleValue { name: "precompiled", help: "Eager parallel CodeRecords in store, zero AOT linking", .. },
     PossibleValue { name: "bundle", help: "Self-contained portable CodeRecord bundle + PGO hot tier", .. },
     PossibleValue {
         name: "standalone",
-        help: "Standalone native Mach-O/ELF executable (full link on --release, incremental on dev)",
+        help: "Standalone Mach-O, ELF or PE executable (default for cross-target and Windows ARM64 builds)",
         ..
     },
     PossibleValue {
@@ -407,7 +407,7 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     },
     FlagSpec {
         long: "jit",
-        help: "Build a fast slot-based JIT + persisted PGO executable (default; primary path)",
+        help: "Build a slot-based JIT executable with persisted PGO (unavailable on Windows ARM64)",
         ..
     },
     FlagSpec {
@@ -417,7 +417,7 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     },
     FlagSpec {
         long: "aot-experimental",
-        help: "Experimental: opt-in standalone Mach-O/ELF native binary export via ThinLTO + linking (no blaze runtime needed; default is lazy slot-based JIT + persisted PGO)",
+        help: "Experimental standalone native export for Mach-O, ELF or PE (no Blaze runtime required)",
         ..
     },
     FlagSpec {
@@ -976,7 +976,7 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
 
 const RUN_CMD: CommandSpec<'static> = CommandSpec {
     name: "run",
-    about: "Compile what is reached and run a binary (slot-based JIT + persisted PGO)",
+    about: "Compile and run a program (Windows ARM64 can interpret pure programs or run trusted local code with --allow-all)",
     usage_args: "[dir] [options] [-- <program args>...]",
     flags: RUN_FLAGS,
     opts: RUN_OPTS,

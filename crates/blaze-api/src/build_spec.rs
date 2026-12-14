@@ -166,7 +166,7 @@ pub enum EmitMode {
     Precompiled,
     /// Self-contained portable `CodeRecord` bundle + PGO hot tier (canonical name for `--bundle`).
     Bundle,
-    /// Standalone native Mach-O/ELF executable via LTO + native link (canonical name for
+    /// Standalone native Mach-O, ELF or PE executable via LTO + native link (canonical name for
     /// `--aot-experimental`, with explicit [`LinkMode::Full`] or [`LinkMode::Incremental`] and
     /// [`LtoMode::Thin`] (default) or [`LtoMode::Full`]).
     Standalone { link: LinkMode, lto: LtoMode },
