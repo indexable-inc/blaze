@@ -566,11 +566,16 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             return Err(refuse(PackWhy::Size { declared: entry.size, got: out.len() as u64 }));
         }
         match (entry.base, self.cached(found.at)) {
+            (_, Some(slot)) => {
+                // The requested object itself is resident. Skip the chain scratch buffer.
+                out.copy_from_slice(&self.slots[slot].bytes);
+                self.stats.hits += 1;
+            }
             (Base::Whole, None) => {
                 inflate_into(&self.pack[entry.data as usize..], out).map_err(refuse)?;
                 self.stats.inflated += entry.raw;
             }
-            _ => {
+            (Base::Ofs | Base::Ref(_), None) => {
                 self.resolve(found.at).map_err(refuse)?;
                 out.copy_from_slice(&self.now);
             }

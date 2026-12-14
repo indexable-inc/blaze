@@ -14,6 +14,8 @@ Blaze is a full-stack Rust toolchain and runtime (language, comptime, standard l
 
 ## Non-Negotiables
 
+- **Neon** owns profiling, bottleneck diagnosis, architecture, and planning.
+- **Codex `gpt-6.3-astra` (`medium`)** executes scoped code edits, refactors, and tests.
 - **No silent fallbacks or stubs:** fail loudly naming what broke and where; put any compile failure or unchecked item at the top of your reply.
 - **Primitives over compiler magic:** build features in `bstd` using existing language primitives (`comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, `#[blaze::linear]`) rather than compiler special cases; touch the compiler only to add or strengthen a general primitive that `bstd` cannot express.
 - **Protect the shared store:** never bypass a broken `~/.blaze/store` with a scratch `/tmp` home — stop and fix the store bug as P0.

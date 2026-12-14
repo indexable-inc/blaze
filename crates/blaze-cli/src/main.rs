@@ -2076,6 +2076,11 @@ fn command(
         // `run` and `test` start from the engine's answer (engine_start.rs, D147): the engine's
         // check, then the program or the tests over what it stored.
         "run" => own_process::with_fleet_origin(cx, effective_args, fs, env, net, heap, || {
+            if let Some(status) = remote_checkout::fast_launch::try_run(
+                cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap,
+            )? {
+                return Ok(status);
+            }
             engine_start::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run)
         }),
         "test" => engine_start::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
