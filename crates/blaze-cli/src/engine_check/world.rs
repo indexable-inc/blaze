@@ -191,3 +191,48 @@ impl<'a, Image> World<'a, Image> {
         (full == key).then_some(part)?
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_engine::{Phase, Planned};
+    use blaze_ids::ContentId;
+
+    fn check_heads<Image>(world: World<'_, Image>) {
+        assert_eq!(world.rows.len(), 3);
+        for (ordinal, byte) in [9, 2, 7].into_iter().enumerate() {
+            let key = Key(ContentId([byte; 32]));
+            let item = item_key_from_content_id(key.0);
+            assert_eq!(world.rows[ordinal].0, key);
+            assert_eq!(world.view.lookup_item(item).expect("indexed head").0 as usize, ordinal);
+            assert_eq!(world.head(key), Some([byte].as_slice()));
+
+            let mut collision = key;
+            collision.0.0[31] ^= 1;
+            assert_eq!(item_key_from_content_id(collision.0), item);
+            assert_eq!(world.head(collision), None);
+        }
+    }
+
+    #[test]
+    fn heads_keep_append_order_and_require_the_full_key_before_and_after_finish() {
+        let mut builder = Builder::new(blaze_own::testing::heap());
+        let file = Name::new(Kind::FileItems, ContentId([0; 32]));
+        // The canonical signature order deliberately differs from record-key order.
+        for (signature, byte) in [(1, 9), (2, 2), (3, 7), (1, 9)] {
+            let source = ContentId([signature; 32]);
+            let task = Task {
+                planned: Planned {
+                    name: Name::new(Kind::Signature, source),
+                    phase: Phase::new(Stage::Heads, 0),
+                    file,
+                    source,
+                },
+                key: Key(source),
+            };
+            builder.append(&task, Key(ContentId([byte; 32])), &[byte], None).expect("append head");
+        }
+        check_heads(builder.view().expect("live world"));
+        check_heads(builder.finish().expect("seal world").view());
+    }
+}

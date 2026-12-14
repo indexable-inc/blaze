@@ -7,7 +7,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::mem::Frame;
 
-use super::{CheckDemand, CliError, EngineCheckError, Kind, Name, Outlined, Planned, ScopeIndex, Stage};
+use super::{CliError, EngineCheckError, Kind, Name, Outlined, Planned, ScopeIndex, Stage};
 
 type Heap = Alloc<'static>;
 
@@ -36,7 +36,7 @@ struct Tasks {
 // the walk finishes, so allocating fresh per-file maps costs the sum of all outlines.
 struct FileScratch<'a> {
     parts: HashMap<Name, u32, &'a Frame>,
-    spans: HashMap<u32, (u64, u64, bool), &'a Frame>,
+    spans: HashMap<u32, (u64, u64), &'a Frame>,
     heads: HashMap<u32, NodeId, &'a Frame>,
     deps: Vec<NodeId, &'a Frame>,
 }
@@ -74,7 +74,7 @@ impl Tasks {
         &mut self,
         plan: &[Planned],
         outlined: &[Outlined<'_>],
-        demand: CheckDemand<'_>,
+        reachable: Option<&[Name]>,
         owner: Option<Name>,
         scratch: &mut FileScratch<'_>,
         mut add: impl FnMut(u64, &[NodeId], bool) -> Result<NodeId, EngineCheckError>,
@@ -96,20 +96,12 @@ impl Tasks {
         {
             let view = blaze_surface::FileItemsView::read(record.payload_bytes()?)
                 .map_err(|_| CliError::Text { what: "invalid scheduled item's outline (engine_check/schedule.rs)" })?;
-            let entries = match demand {
-                CheckDemand::ReachableFromEntry { entry_root, entry_items, .. }
-                    if file == Name::file(entry_root.as_bytes()) || outlined[at].path.as_slice() == entry_root.as_bytes() => entry_items,
-                _ => &[][..],
-            };
             let mut total = 0u64;
             for entry in view.items() {
                 let item = entry.item;
-                let root = item.kind() == blaze_surface::ItemKind::Function
-                    && entries.contains(&blaze_scope::task::unraw(entry.name))
-                    && item.parent.is_none_or(|p| view.item(p).is_some_and(|parent| parent.kind() == blaze_surface::ItemKind::Module));
                 let body = u64::from(item.body.unwrap_or(item.range).len()).max(1);
                 total += body;
-                spans.insert(item.range.start, (u64::from(item.signature.len()).max(1), body, root));
+                spans.insert(item.range.start, (u64::from(item.signature.len()).max(1), body));
             }
             mean = (total / (view.len() as u64).max(1)).max(1);
             for part in record.parts.iter().filter(|p| matches!(p.name.kind, Kind::Signature | Kind::BodyCheck)) {
@@ -136,12 +128,16 @@ impl Tasks {
                 let id = if let Some(&known) = self.ids.get(&task.name) {
                     known
                 } else {
-                    let (head, body, root) = place.and_then(|at| spans.get(at)).copied().unwrap_or((mean, mean, false));
+                    let (head, body) = place.and_then(|at| spans.get(at)).copied().unwrap_or((mean, mean));
                     let bytes = if kind == Kind::Signature { head } else { body };
                     let initial = deps.len();
                     if kind == Kind::BodyCheck && let Some(&sig) = place.and_then(|at| heads.get(at)) {
                         deps.push(sig);
                     }
+                    // Calls establish demand, not execution order. Even mutually recursive
+                    // bodies are independent roots with their own producer prerequisites.
+                    let root = kind == Kind::BodyCheck
+                        && reachable.is_some_and(|names| names.binary_search(&task.name).is_ok());
                     let id = add(bytes, deps, root)?;
                     if kind == Kind::BodyCheck {
                         for dep in deps.iter() {
@@ -163,12 +159,14 @@ impl Tasks {
 }
 
 impl Schedule {
+    /// `None` schedules the entire workspace. `Some` holds the demand plan's sorted
+    /// production body names, including the empty set for a selective request.
     pub(super) fn new(
         index: &ScopeIndex,
         list: &CrateList<'static>,
         outlined: &[Outlined<'_>],
         planned: &[Planned],
-        demand: CheckDemand<'_>,
+        reachable: Option<&[Name]>,
         alloc: Heap,
         frame: &Frame,
     ) -> Result<Self, CliError> {
@@ -209,12 +207,6 @@ impl Schedule {
             let table = builder.add_node(cost);
             tasks.record(table, index.impl_names[c], Stage::Heads, cost);
             units.push((scope, table));
-            if let CheckDemand::ReachableFromEntry { entry_crate, entry_root, .. } = demand
-                && list.package(c) == entry_crate
-                && list.root(c).strip_prefix("/0/").unwrap_or(list.root(c)) == entry_root
-            {
-                roots.push(table);
-            }
         }
         let mut direct = Vec::new_in(frame);
         for (c, &(scope, table)) in units.iter().enumerate() {
@@ -250,7 +242,7 @@ impl Schedule {
         }
         let mut scratch = FileScratch::new(frame);
         for group in planned.chunk_by(|a, b| a.file == b.file) {
-            tasks.file(group, outlined, demand, None, &mut scratch, |weight, deps, root| {
+            tasks.file(group, outlined, reachable, None, &mut scratch, |weight, deps, root| {
                 let id = builder.add_node(weight);
                 for &dep in deps {
                     builder.add_edge(dep, id).map_err(EngineCheckError::Schedule)?;
@@ -259,9 +251,9 @@ impl Schedule {
                 Ok(id)
             })?;
         }
-        let mode = match demand {
-            CheckDemand::AllWorkspaceBodies => ScheduleMode::All,
-            CheckDemand::ReachableFromEntry { .. } => ScheduleMode::ReachableFirst { roots: &roots },
+        let mode = match reachable {
+            None => ScheduleMode::All,
+            Some(_) => ScheduleMode::ReachableFirst { roots: &roots },
         };
         let scheduler = builder.build_scheduler_with_mode(PriorityMode::CriticalPathLpt, mode)
             .map_err(EngineCheckError::Schedule)?;
@@ -271,10 +263,25 @@ impl Schedule {
             added_body_owners: HashMap::new_in(alloc),
             claimed: Vec::new_in(alloc),
             next: 0,
-            selective: demand.is_reachable_only(),
+            selective: reachable.is_some(),
         };
         schedule.poll();
+        #[cfg(test)]
+        super::r4_tests::reachability::observe_schedule(&schedule, planned);
         Ok(schedule)
+    }
+
+    /// A discovered module can reach an already scheduled body even when its file's
+    /// plan is unchanged. Promote those roots once per replan before admitting new rows.
+    pub(super) fn promote_reachable(&mut self, reachable: Option<&[Name]>) -> Result<(), CliError> {
+        if let Some(names) = reachable {
+            for name in names {
+                if let Some(&id) = self.tasks.ids.get(name) {
+                    self.scheduler.promote_demand_root(id).map_err(EngineCheckError::Schedule)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn admit_file(
@@ -282,13 +289,13 @@ impl Schedule {
         file: Name,
         now: &[Planned],
         outlined: &[Outlined<'_>],
-        demand: CheckDemand<'_>,
+        reachable: Option<&[Name]>,
         owner: Option<Name>,
         frame: &Frame,
     ) -> Result<(), CliError> {
         debug_assert!(now.iter().all(|p| p.file == file));
         let first = self.tasks.rows.len();
-        self.tasks.file(now, outlined, demand, owner, &mut FileScratch::new(frame), |weight, deps, root| {
+        self.tasks.file(now, outlined, reachable, owner, &mut FileScratch::new(frame), |weight, deps, root| {
             self.scheduler.add_node_with_deps(weight, deps, root).map_err(EngineCheckError::Schedule)
         })?;
         let owner = if self.tasks.owners.contains_key(&file) { Some(file) } else { owner };

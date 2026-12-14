@@ -3259,10 +3259,8 @@ impl Job<'_, '_> {
             (env, _) => env,
         };
         let implicit_entry_root = input.implicit.entry.then(|| input.root.strip_prefix("/0/")).flatten();
-        // Single-pass D189 (`BlockScopes::Bodies`): safe pure-Rust workspace member crates solve
-        // directly with `BlockScopes::Bodies` in `names/scope.rs` and emit `HeldBodiesRecord`
-        // (`BZHB` v2), `TreeRecord` (`BZMT` v5), and `ItemsRecord` v21 with `MacroEffect`s from
-        // that pass without a redundant second resolve pass.
+        // Bodies emits the D189 sidecars. Only crates with held bodies then need a Modules
+        // solve for the block-local items in the primary names and items records.
         let block_scopes = if krate.member
             && self.procs.is_none()
             && implicit_entry_root.is_none()
@@ -5404,8 +5402,17 @@ mod proc_macro_reads_tests {
         assert!(!tree_rec.modules.is_empty(), "tree record must contain root module");
         assert!(!sidecar.effect_items_bytes.is_empty(), "MacroEffect items record must be non-empty");
 
+        let body_names = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), scope.names).expect("body names");
+        let body_items = blaze_scope::items_record::encode(scope.names, alloc).expect("body items");
+        // A Modules solve includes Local, but loses the held body that supplies its D189 row.
+        let scope = resolve_crate(
+            &input, &[], Sysroot::default(), &MemTexts(src), 0, &blaze_scope::task::Serial, prepares, bump,
+        ).expect("resolve under BlockScopes::Modules");
+        assert!(scope.names.bodies.is_empty());
         let names_bytes = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), scope.names).expect("names record");
         let items_bytes = blaze_scope::items_record::encode(scope.names, alloc).expect("items record");
+        assert_ne!(names_bytes.as_slice(), body_names.as_slice(), "Local must have a block scope");
+        assert_ne!(items_bytes.as_slice(), body_items.as_slice(), "Local must have an item row");
         let names_aligned = blaze_scope::resolve::aligned(&names_bytes, bump);
         let names_v = blaze_scope::names_record::Verified::check_header(names_aligned).expect("names header");
         let names_rec = blaze_scope::names_record::NamesRecord::open(names_v);

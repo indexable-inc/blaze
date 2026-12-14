@@ -207,14 +207,6 @@ const STRETCH_KEEP: usize = 16 << 20;
 /// execution (reset and trimmed back to [`STRETCH_KEEP`] between members; rule 18).
 const SETUP_MEMBER_FRAME: usize = 256 << 20;
 
-/// Small-phase inline execution thresholds: when a Bodies phase has at most `INLINE_RUNS_MAX`
-/// scheduled runs and at most `INLINE_BYTES_MAX` total predicted bytes (e.g. a single tiny
-/// incremental body task), run inline on the caller thread reusing one pair of stretch and
-/// scratch frames and skip pool spawns. Multi-body runs (such as 2-body bin+test edits like
-/// `rg::main`) fan out immediately.
-const INLINE_RUNS_MAX: usize = 1;
-const INLINE_BYTES_MAX: u64 = 4 << 10;
-
 /// Direct single-pass listing of a member crate's owed files' file-entry bodies from `items`,
 /// sorted by `(file, body)`: identical to filtering `list_files_with(records,
 /// Listing::FnsAndInitializers, owed_files, alloc)` to `entry.is_some()` and sorting by file,
@@ -7107,11 +7099,11 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
 
     /// Runs `work` on the current thread while pre-opening the distinct lang crates (`core`,
     /// `alloc`, `std`, `bstd`) of active groups in parallel on `workers`. Skips spawning worker
-    /// threads for tiny edits (`<= INLINE_RUNS_MAX` bodies) so lang crates open lazily on demand
+    /// threads for tiny edits (at most one body) so lang crates open lazily on demand
     /// without waking 3 parallel opener workers.
     pub(crate) fn pre_open_lang_with<T>(&self, cx: &Cx, by_need: &LazyScopeRecords<'_>, workers: NonZeroU32, work: impl FnOnce(&Cx) -> T) -> Result<T, CliError> {
         let Some(found) = self.found.as_ref() else { return Ok(work(cx)) };
-        if self.ones.len() <= INLINE_RUNS_MAX || workers.get() <= 1 {
+        if self.ones.len() <= 1 || workers.get() <= 1 {
             return Ok(work(cx));
         }
         let mut to_open: [Option<&crate::front_load::Unopened>; 8] = [None; 8];
@@ -7393,6 +7385,10 @@ impl<'f> BodiesStage<'f> {
         Ok(Some(out))
     }
 
+    pub(crate) fn reach(&self) -> Option<&Reach> {
+        self.reach.as_ref()
+    }
+
     /// THE PLAN'S REACH (D191): which member units reach each file, made once a request from
     /// `list`, THE CRATE LIST THE PLAN ALREADY HOLDS (the names stage's world, engine_names.rs
     /// `NamesStage`: on the phase path made or read back by engine_units.rs `discover` before
@@ -7412,10 +7408,6 @@ impl<'f> BodiesStage<'f> {
     /// member, refuses the ready request ([`crate::engine_ready_edit::ReadyRefused::Members`],
     /// rule 3), never a reach guessed.
     #[expect(clippy::too_many_arguments, reason = "the plan's edge: each argument one handle of it")]
-    pub(crate) fn reach(&self) -> Option<&Reach> {
-        self.reach.as_ref()
-    }
-
     pub(crate) fn plan_reach<'r>(
         &mut self,
         cx: &Cx,
@@ -8200,30 +8192,15 @@ impl<'f> BodiesStage<'f> {
         let workers = usize::try_from(handles.workers.get()).unwrap_or(1).max(1);
         let tiny_batch_max = if ones.len() <= workers.saturating_mul(4) { 1 } else { TINY_BATCH_MAX };
         let mut from = 0usize;
-        while let Some(first) = ones.get(from) {
-            let group = first.group;
-            let first_cost = predicted(first.costs, 0, first.items.len());
-            let mut to = from + 1;
-            if first_cost < SINGLE_BODY_BYTES && tiny_batch_max > 1 {
-                let mut cost = first_cost;
-                while let Some(next_one) = ones.get(to) {
-                    if next_one.group != group || to - from >= tiny_batch_max
-                        || handles.is_reachable(next_one.task.planned.name) != handles.is_reachable(first.task.planned.name)
-                    {
-                        break;
-                    }
-                    let next = predicted(next_one.costs, 0, next_one.items.len());
-                    if next >= SINGLE_BODY_BYTES || cost.saturating_add(next) > TINY_BATCH_BYTES {
-                        break;
-                    }
-                    cost = cost.saturating_add(next);
-                    to += 1;
-                }
-            }
-            if let Some(slice) = ones.get(from..to) {
-                runs.push(slice);
-            }
-            from = to;
+        while from < ones.len() {
+            let len = batch_len(
+                ones[from..].iter().map(|one| {
+                    (one.group, handles.is_reachable(one.task.planned.name), predicted(one.costs, 0, one.items.len()))
+                }),
+                tiny_batch_max,
+            );
+            runs.push(&ones[from..from + len]);
+            from += len;
         }
         self.runs = u32::try_from(runs.len()).unwrap_or(u32::MAX);
         let Some(found) = prepared.found.as_ref() else {
@@ -8248,12 +8225,12 @@ impl<'f> BodiesStage<'f> {
         let plant_no_inline = PLANT_CHECK_ONLY_GUARD.get();
         #[cfg(not(test))]
         let plant_no_inline = false;
-        let run_inline = !plant_no_inline && should_run_inline(&runs, !wholes.is_empty());
+        let run_inline = !plant_no_inline && should_run_inline(runs.len());
         if !run_inline {
             prepared.pre_open_lang(&cx, &by_need, handles.workers)?;
         }
         if run_inline {
-            // Small-phase inline fast path (1–4 tiny runs, <= `INLINE_BYTES_MAX`): skips both
+            // The single-run inline fast path has no ordering choice. It skips both
             // `pre_open_lang` and work-stealing pool spawns and reuses one set of stretch/scratch
             // frames on the caller thread.
             let stage_reads = match paged_shelf {
@@ -8311,7 +8288,7 @@ impl<'f> BodiesStage<'f> {
                     reachable: handles.is_reachable(first.task.planned.name),
                 });
             }
-            let queues = RunQueues::new(&mut keyed, found.groups.len(), heap.alloc(), at_phase)?;
+            let queues = RunQueues::new(&mut keyed, heap.alloc(), at_phase)?;
             drop(keyed);
             let worker_count = workers.min(runs.len());
             let mut worker_outs: SVec<'p, CachePadded<WorkerOut<'a, 'p, 'f>>> = SVec::with_capacity_in(worker_count, at_phase);
@@ -8331,12 +8308,12 @@ impl<'f> BodiesStage<'f> {
                 scope.narrow_workers(handles.workers, Class::Foreground);
                 let mut running = Vec::with_capacity_in(worker_count, heap.alloc());
                 let checkout = crate::source_tree::CheckoutBinding::capture();
-                for (worker_id, worker_out) in worker_outs.iter_mut().enumerate() {
+                for worker_out in worker_outs.iter_mut() {
                     let shared = &shared;
                     let worker_checkout = checkout.clone();
                     running.push(scope.may_overlap("engine bodies worker", BODIES_FRAME, move |cx: &Cx| {
                         let _checkout = worker_checkout.enter();
-                        run_worker_stealing(cx, shared, runs_slice, queues, worker_id, clock, worker_out, alloc, at_phase);
+                        run_worker_stealing(cx, shared, runs_slice, queues, clock, worker_out, alloc, at_phase);
                         Ok::<(), Infallible>(())
                     }));
                 }
@@ -8351,21 +8328,13 @@ impl<'f> BodiesStage<'f> {
                     return Err(CliError::Pool(error));
                 }
             }
-            // Stopped while the phase ran: account for any unpulled items across all group queues
+            // Stopped while the phase ran: account for any unpulled items
             // and return without merging to stay well within `STOP_BOUND` (rule 18).
             if handles.board.stopping().is_some() {
                 let mut unpulled = 0u64;
                 let taken = queues.cursor.load(Ordering::Acquire).min(queues.priority.len());
                 for &(_, at) in &queues.priority[taken..] {
                     unpulled = unpulled.saturating_add(runs[at].len() as u64);
-                }
-                for q in queues.groups.iter() {
-                    let pulled = q.cursor.load(Ordering::Acquire).min(q.runs.len());
-                    if let Some(rest) = q.runs.get(pulled..) {
-                        for &at in rest {
-                            unpulled = unpulled.saturating_add(runs.get(at).map_or(0, |r| u64::try_from(r.len()).unwrap_or(u64::MAX)));
-                        }
-                    }
                 }
                 if unpulled > 0 {
                     handles.board.refused(Stage::Bodies, unpulled);
@@ -10527,76 +10496,54 @@ struct RunPriority {
     reachable: bool,
 }
 
-/// Keep small independent runs local to a warm member after the global priority
-/// queue drains. The suffix lets idle workers choose the busiest remaining group.
-struct GroupQueue<'p> {
-    group: u32,
-    runs: SVec<'p, usize>,
-    suffix_cost: SVec<'p, u64>,
-    cursor: CachePadded<AtomicUsize>,
-    active_workers: CachePadded<AtomicUsize>,
+/// Take one run from the prepared order. A batch inherits its first body's demand
+/// and member, so neither may change before the next run.
+fn batch_len(bodies: impl Iterator<Item = (u32, bool, u64)>, limit: usize) -> usize {
+    let mut bodies = bodies.take(limit);
+    let Some((group, reachable, mut cost)) = bodies.next() else { return 0 };
+    let mut len = 1;
+    if cost < SINGLE_BODY_BYTES {
+        for (member, demand, next) in bodies {
+            if member != group || demand != reachable || next >= SINGLE_BODY_BYTES || cost.saturating_add(next) > TINY_BATCH_BYTES {
+                break;
+            }
+            cost += next;
+            len += 1;
+        }
+    }
+    len
 }
 
+/// Every run, including a tiny batch, competes on the same global cursor.
+/// Slots retain their original run ordinals for the deterministic merge.
 struct RunQueues<'p> {
-    priority: SVec<'p, (usize, usize)>,
+    priority: SVec<'p, (u32, usize)>,
     cursor: CachePadded<AtomicUsize>,
-    groups: SVec<'p, GroupQueue<'p>>,
 }
 
 impl<'p> RunQueues<'p> {
     fn new(
         runs: &mut [RunPriority],
-        group_count: usize,
         g: blaze_own::Alloc<'static>,
         alloc: SharedAlloc<'p>,
     ) -> Result<Self, CliError> {
         // NodeId breaks equal-cost ties by member, ItemKey, then original run slot.
         runs.sort_unstable_by_key(|run| (run.group, run.key, run.at));
         let order = crate::engine_heads::ready_order(runs.iter().map(|run| (run.cost, run.reachable)), g)?;
-        let mut priority = SVec::new_in(alloc);
-        let mut groups = SVec::new_in(alloc);
-        let mut indices = Vec::with_capacity_in(group_count, g);
-        indices.resize(group_count, usize::MAX);
+        let mut priority = SVec::with_capacity_in(runs.len(), alloc);
         for at in order {
             let run = &runs[at];
-            let idx = &mut indices[run.group as usize];
-            if *idx == usize::MAX {
-                *idx = groups.len();
-                groups.push(GroupQueue {
-                    group: run.group,
-                    runs: SVec::new_in(alloc),
-                    suffix_cost: SVec::new_in(alloc),
-                    cursor: CachePadded::new(AtomicUsize::new(0)),
-                    active_workers: CachePadded::new(AtomicUsize::new(0)),
-                });
-            }
-            if run.reachable || run.cost >= SINGLE_BODY_BYTES {
-                priority.push((*idx, run.at));
-            } else {
-                let queue = &mut groups[*idx];
-                queue.runs.push(run.at);
-                queue.suffix_cost.push(run.cost);
-            }
+            priority.push((run.group, run.at));
         }
-        for group in &mut groups {
-            let mut rest = 0u64;
-            for cost in group.suffix_cost.iter_mut().rev() {
-                rest = rest.saturating_add(*cost);
-                *cost = rest;
-            }
-        }
-        Ok(Self { priority, cursor: CachePadded::new(AtomicUsize::new(0)), groups })
+        Ok(Self { priority, cursor: CachePadded::new(AtomicUsize::new(0)) })
     }
 
-    /// A warm stretch may take the next global run only if it belongs to this member.
-    /// Otherwise yield so the worker immediately claims the next member in DAG order.
-    fn next_in_group(&self, queue: &GroupQueue<'_>) -> Option<usize> {
+    /// A warm stretch can keep its scratch only if the next global run belongs to it.
+    fn next_in_group(&self, group: u32) -> Option<usize> {
         loop {
             let slot = self.cursor.load(Ordering::Relaxed);
-            let Some(&(idx, at)) = self.priority.get(slot) else {
-                return queue.runs.get(queue.cursor.fetch_add(1, Ordering::Relaxed)).copied();
-            };
-            if self.groups[idx].group != queue.group {
+            let &(member, at) = self.priority.get(slot)?;
+            if member != group {
                 return None;
             }
             if self.cursor.compare_exchange(slot, slot + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
@@ -10605,28 +10552,8 @@ impl<'p> RunQueues<'p> {
         }
     }
 
-    fn claim_priority(&self) -> Option<(usize, usize)> {
-        if self.cursor.load(Ordering::Relaxed) >= self.priority.len() {
-            return None;
-        }
+    fn claim_priority(&self) -> Option<(u32, usize)> {
         self.priority.get(self.cursor.fetch_add(1, Ordering::Relaxed)).copied()
-    }
-}
-
-fn try_claim_unclaimed(queues: &[GroupQueue<'_>], idx: usize) -> Option<(usize, usize)> {
-    let q = queues.get(idx)?;
-    if q.cursor.load(Ordering::Relaxed) >= q.runs.len() {
-        return None;
-    }
-    if q.active_workers.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-        return None;
-    }
-    let slot = q.cursor.fetch_add(1, Ordering::Relaxed);
-    if let Some(&at) = q.runs.get(slot) {
-        Some((idx, at))
-    } else {
-        q.active_workers.fetch_sub(1, Ordering::Relaxed);
-        None
     }
 }
 
@@ -10650,70 +10577,9 @@ fn lpt_tail_stats(max_single_ns: u64, sum_cpu_ns: u64, wall_ns: u64, workers: No
     BodyLptTailStats { bodies_max_single_ms, bodies_lpt_tail_ratio, wall_over_ideal }
 }
 
-/// Claim reachable and medium/heavy work globally in O(1), then spread tiny runs
-/// across unclaimed members before helping the busiest active one.
-fn claim_group_work(plan: &RunQueues<'_>, preferred: Option<usize>) -> Option<(usize, usize)> {
-    let queues = plan.groups.as_slice();
-    if let Some((idx, at)) = plan.claim_priority() {
-        queues[idx].active_workers.fetch_add(1, Ordering::Relaxed);
-        return Some((idx, at));
-    }
-    if let Some(idx) = preferred
-        && let Some(claimed) = try_claim_unclaimed(queues, idx)
-    {
-        return Some(claimed);
-    }
-    for idx in 0..queues.len() {
-        if let Some(claimed) = try_claim_unclaimed(queues, idx) {
-            return Some(claimed);
-        }
-    }
-    loop {
-        let mut best: Option<(usize, u64, usize)> = None;
-        for (idx, q) in queues.iter().enumerate() {
-            let cur = q.cursor.load(Ordering::Relaxed);
-            if cur >= q.runs.len() {
-                continue;
-            }
-            let rem_runs = q.runs.len() - cur;
-            let rem_cost = q.suffix_cost.get(cur).copied().unwrap_or(0).max(1);
-            let active = u64::try_from(q.active_workers.load(Ordering::Relaxed)).unwrap_or(u64::MAX);
-            let denom = active.saturating_add(1);
-            let score = rem_cost.saturating_add(denom - 1) / denom;
-            let better = match best {
-                None => true,
-                Some((_, best_score, best_rem)) => score > best_score || (score == best_score && rem_runs > best_rem),
-            };
-            if better {
-                best = Some((idx, score, rem_runs));
-            }
-        }
-        let Some((idx, _, _)) = best else { return None };
-        let Some(q) = queues.get(idx) else { return None };
-        q.active_workers.fetch_add(1, Ordering::Relaxed);
-        let slot = q.cursor.fetch_add(1, Ordering::Relaxed);
-        if let Some(&at) = q.runs.get(slot) {
-            return Some((idx, at));
-        }
-        q.active_workers.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-fn steal_any_run(plan: &RunQueues<'_>) -> Option<usize> {
-    if let Some((_, at)) = plan.claim_priority() {
-        return Some(at);
-    }
-    for queue in &plan.groups {
-        if let Some(&at) = queue.runs.get(queue.cursor.fetch_add(1, Ordering::Relaxed)) {
-            return Some(at);
-        }
-    }
-    None
-}
-
 /// Feeds bodies into [`run_stretch_with`]: either a fixed slice ([`run_bodies`], used by the
 /// single-item fast path and the `Ready` driver) or a group-affinity LPT work-stealing worker
-/// that stays on its claimed member group's queue until drained (or [`STRETCH_FULL`]).
+/// that reuses the current stretch for consecutive claims on the same member.
 enum StretchDriver<'d, 'a, 'b, 'f> {
     Fixed {
         run: &'d [One<'f>],
@@ -10725,7 +10591,6 @@ enum StretchDriver<'d, 'a, 'b, 'f> {
     Stealing {
         group: u32,
         runs: &'d [&'d [One<'f>]],
-        queue: &'d GroupQueue<'d>,
         queues: &'d RunQueues<'d>,
         current: Option<(ItemDone<'a, 'b, 'f>, usize)>,
         worker_items: &'d mut SVec<'b, ItemDone<'a, 'b, 'f>>,
@@ -10836,7 +10701,7 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                 *at += 1;
                 Some((one, out, ran, run_out))
             }
-            StretchDriver::Stealing { runs, queue, queues, current, worker_items, pending, .. } => {
+            StretchDriver::Stealing { runs, group, queues, current, worker_items, pending, .. } => {
                 loop {
                     let needs_next = match current.as_ref() {
                         None => true,
@@ -10853,7 +10718,7 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                         if shared.board.stopping().is_some() {
                             return None;
                         }
-                        let next_at = queues.next_in_group(queue)?;
+                        let next_at = queues.next_in_group(*group)?;
                         let next_run = *runs.get(next_at)?;
                         *current = Some((ItemDone::new(next_at, next_run.len(), clock, alloc, at_phase), 0));
                         continue;
@@ -10900,17 +10765,14 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
     }
 }
 
-/// Long-lived Bodies worker: reserves one [`BODY_SCRATCH`] frame for the phase, claims a member
-/// group from `queues` via group-affinity LPT work stealing, and keeps its [`BODIES_FRAME`]
-/// stretch alive until that group's queue is drained (opening a fresh stretch only when switching
-/// to a new group, `frame.used() > STRETCH_FULL`, or an unwind poisons the stretch).
+/// Long-lived Bodies worker. Keep one scratch frame for the phase and reuse the
+/// stretch until a member change, the frame limit, or an unwind.
 #[expect(clippy::too_many_arguments, reason = "a stealing worker's edge: each argument one handle of it")]
 fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
     cx: &Cx,
     shared: &Shared<'s, 'a, 'f, '_, R>,
     runs: &[&[One<'f>]],
     queues: &RunQueues<'_>,
-    worker_id: usize,
     clock: &Clock,
     worker: &mut WorkerOut<'a, 'b, 'f>,
     alloc: SharedAlloc<'a>,
@@ -10924,7 +10786,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             if shared.board.stopping().is_some() {
                 return;
             }
-            let Some(at) = steal_any_run(queues) else { return };
+            let Some((_, at)) = queues.claim_priority() else { return };
             let Some(run) = runs.get(at).copied() else { continue };
             let mut item = ItemDone::new(at, run.len(), clock, alloc, at_phase);
             let _ = refuse::<R>(run, "the scratch frame of its run's bodies could not be reserved (engine_bodies.rs `BODY_SCRATCH`)", None, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
@@ -10937,7 +10799,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             if shared.board.stopping().is_some() {
                 return;
             }
-            let Some(at) = steal_any_run(queues) else { return };
+            let Some((_, at)) = queues.claim_priority() else { return };
             let Some(run) = runs.get(at).copied() else { continue };
             let mut item = ItemDone::new(at, run.len(), clock, alloc, at_phase);
             let _ = refuse::<R>(run, "the dependency-head freeze scratch frame could not be reserved (engine_bodies.rs `FREEZE_SCRATCH`)", None, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
@@ -10950,7 +10812,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             if shared.board.stopping().is_some() {
                 return;
             }
-            let Some(at) = steal_any_run(queues) else { return };
+            let Some((_, at)) = queues.claim_priority() else { return };
             let Some(run) = runs.get(at).copied() else { continue };
             let mut item = ItemDone::new(at, run.len(), clock, alloc, at_phase);
             let _ = refuse::<R>(run, "the frame of its run's stretch could not be reserved (engine_bodies.rs `BODIES_FRAME`)", None, &mut item.out, &mut item.ran, &mut item.run_out, alloc);
@@ -10960,12 +10822,10 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
     };
     let mut body_mem = MergeBodyMem::new(&shared.board.bodies_mem);
     let binding_keys = blaze_ladder::front2::tables::recorder::SharedBindingKeys::new(shared.heap.alloc());
-    let mut preferred = (worker_id < queues.groups.len()).then_some(worker_id);
-    let mut current_group: Option<usize> = None;
-    let mut pending: Option<Pending<'a, 'b, 'f>> = None;
+    let mut pending: Option<(u32, Pending<'a, 'b, 'f>)> = None;
     loop {
-        let (group_idx, next) = match pending.take() {
-            Some(item) => {
+        let (group, next) = match pending.take() {
+            Some((group, item)) => {
                 if shared.board.stopping().is_some() {
                     let rem = match item {
                         Pending::Whole(at) => runs.get(at).map_or(0, |r| r.len()),
@@ -10976,24 +10836,16 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
                     }
                     break;
                 }
-                let Some(g_idx) = current_group else { break };
-                (g_idx, item)
+                (group, item)
             }
             None => {
-                if let Some(prev) = current_group.take()
-                    && let Some(prev_q) = queues.groups.get(prev)
-                {
-                    prev_q.active_workers.fetch_sub(1, Ordering::Relaxed);
-                }
                 if shared.board.stopping().is_some() {
                     break;
                 }
-                let Some((g_idx, at)) = claim_group_work(queues, preferred.take()) else { break };
-                current_group = Some(g_idx);
-                (g_idx, Pending::Whole(at))
+                let Some((group, at)) = queues.claim_priority() else { break };
+                (group, Pending::Whole(at))
             }
         };
-        let Some(queue) = queues.groups.get(group_idx) else { break };
         let (item, offset) = match next {
             Pending::Whole(at) => {
                 let Some(run) = runs.get(at).copied() else { continue };
@@ -11010,9 +10862,8 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
         }
         let stretch_cycle = stretch.reset_guard(caps.stretch_keep.min(STRETCH_KEEP));
         let mut driver = StretchDriver::Stealing {
-            group: queue.group,
+            group,
             runs,
-            queue,
             queues,
             current: Some((item, offset)),
             worker_items: &mut worker.items,
@@ -11025,43 +10876,19 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
         worker.frames.stretch_committed_most = worker.frames.stretch_committed_most.max(stretch_cycle.committed() as u64);
         drop(stretch_cycle);
         if let StretchDriver::Stealing { pending: carry, .. } = driver {
-            pending = carry;
+            pending = carry.map(|item| (group, item));
         }
-    }
-    if let Some(prev) = current_group.take()
-        && let Some(prev_q) = queues.groups.get(prev)
-    {
-        prev_q.active_workers.fetch_sub(1, Ordering::Relaxed);
     }
     worker.frames.scratch_committed_most = worker.frames.scratch_committed_most.max(u64::try_from(scratch.committed()).unwrap_or(u64::MAX));
 }
 
-/// Pure predicate for [`should_run_inline`]: true when `run_count == 1`, or when `1..=INLINE_RUNS_MAX`
-/// unsliced runs total at most `INLINE_BYTES_MAX` predicted bytes.
-const fn should_run_inline_costs(run_count: usize, total_cost: u64, has_wholes: bool) -> bool {
-    if run_count == 0 {
-        return false;
-    }
-    if run_count == 1 {
-        return true;
-    }
-    !has_wholes && run_count <= INLINE_RUNS_MAX && total_cost <= INLINE_BYTES_MAX
-}
-
-/// Whether a Bodies phase's scheduled runs are small enough to execute inline on the caller
-/// thread (reusing one stretch + scratch frame pair and skipping both `pre_open_lang` and
-/// work-stealing pool spawns).
-fn should_run_inline(runs: &[&[One<'_>]], has_wholes: bool) -> bool {
-    let total_cost: u64 = runs
-        .iter()
-        .map(|run| run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum::<u64>())
-        .sum();
-    should_run_inline_costs(runs.len(), total_cost, has_wholes)
+/// A single run has no parallel work or ordering choice, regardless of cost.
+const fn should_run_inline(run_count: usize) -> bool {
+    run_count == 1
 }
 
 /// One run over caller-owned reusable `scratch`, `freeze_scratch`, and `stretch` frames: its
-/// bodies checked in stretches, each over a frame reset between stretches ([`STRETCH_FULL`]), so
-/// small inline multi-run phases reuse one set of frames instead of allocating per run.
+/// bodies checked in stretches, each over a frame reset between stretches ([`STRETCH_FULL`]).
 #[expect(clippy::too_many_arguments, reason = "a run's edge: each argument one handle of it")]
 fn run_bodies_with_frames<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
     cx: &Cx,
@@ -13558,8 +13385,8 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> RecordBodyScopes<'a, S> {
         }
     }
 
-    #[allow(dead_code, reason = "diagnostic accessor for BodyScope solve refusals")]
-    pub(crate) fn refusals(&self) -> usize {
+    #[cfg(test)]
+    fn refusals(&self) -> usize {
         self.refusals.borrow().len()
     }
 
@@ -13795,13 +13622,9 @@ mod worker_frame_caps_tests {
 
     #[test]
     fn small_phase_inline_fast_path_boundaries() {
-        assert!(!should_run_inline_costs(0, 0, false), "empty phase does not run inline");
-        assert!(should_run_inline_costs(1, 100 << 10, false), "single run always runs inline");
-        assert!(!should_run_inline_costs(2, 512, false), "2 tiny bodies (lib+test edit) fan out to pool");
-        assert!(should_run_inline_costs(INLINE_RUNS_MAX, INLINE_BYTES_MAX, false), "exact cap runs inline");
-        assert!(!should_run_inline_costs(INLINE_RUNS_MAX + 1, 512, false), "past INLINE_RUNS_MAX fans out to pool");
-        assert!(!should_run_inline_costs(2, INLINE_BYTES_MAX + 1, false), "past INLINE_BYTES_MAX fans out to pool");
-        assert!(!should_run_inline_costs(2, 512, true), "sliced macro expansions fan out to pool");
+        assert!(!should_run_inline(0), "empty phase does not run inline");
+        assert!(should_run_inline(1), "single run always runs inline");
+        assert!(!should_run_inline(2), "even two tiny runs fan out to the pool");
     }
 
     #[test]
@@ -15851,41 +15674,97 @@ mod worker_frame_caps_tests {
         assert_eq!(fwd.len(), 5 + 2 + 1 + 1, "5 own + 2 dep_fine + 1 dep_wide(WHOLE) + 1 dep_whole(WHOLE)");
     }
 
+    fn dispatch_run(group: u32, cost: u64, key: u8, at: usize, reachable: bool) -> RunPriority {
+        RunPriority { group, cost, key: Some(ItemKey(ContentId([key; 32]))), at, reachable }
+    }
+
+    #[test]
+    fn all_dispatch_is_heaviest_first_across_groups() {
+        let heap = blaze_own::testing::heap();
+        let mut keyed = [
+            dispatch_run(0, 50_000, 4, 0, false),
+            dispatch_run(0, 300, 1, 1, false),
+            dispatch_run(1, 10_000, 9, 2, false),
+            dispatch_run(1, 800, 2, 3, false),
+            dispatch_run(2, 600, 3, 4, false),
+        ];
+        let queues = RunQueues::new(&mut keyed, heap.alloc(), heap.shared()).expect("body dispatch");
+        assert_eq!(queues.claim_priority(), Some((0, 0)));
+        assert_eq!(queues.next_in_group(0), None);
+        assert_eq!(queues.claim_priority(), Some((1, 2)));
+        assert_eq!(queues.next_in_group(1), Some(3));
+        assert_eq!(queues.next_in_group(0), None);
+        assert_eq!(queues.claim_priority(), Some((2, 4)));
+        assert_eq!(queues.claim_priority(), Some((0, 1)));
+        assert_eq!(queues.claim_priority(), None);
+    }
+
+    #[test]
+    fn all_dispatch_breaks_equal_cost_ties_by_canonical_identity() {
+        let heap = blaze_own::testing::heap();
+        let mut keyed = [
+            dispatch_run(1, 512, 1, 0, false),
+            dispatch_run(0, 512, 9, 1, false),
+            dispatch_run(0, 512, 2, 3, false),
+            dispatch_run(0, 512, 2, 2, false),
+        ];
+        for _ in 0..2 {
+            let queues = RunQueues::new(&mut keyed, heap.alloc(), heap.shared()).expect("body dispatch");
+            assert_eq!(queues.priority.as_slice(), &[(0, 2), (0, 3), (0, 1), (1, 0)]);
+            keyed.reverse();
+        }
+    }
+
+    #[test]
+    fn reachable_dispatch_precedes_heavier_cold_runs() {
+        let heap = blaze_own::testing::heap();
+        let mut keyed = [
+            dispatch_run(0, 50_000, 4, 0, false),
+            dispatch_run(1, 256, 1, 1, true),
+            dispatch_run(0, 512, 2, 2, true),
+            dispatch_run(1, 800, 3, 3, false),
+        ];
+        let queues = RunQueues::new(&mut keyed, heap.alloc(), heap.shared()).expect("body dispatch");
+        assert_eq!(queues.claim_priority(), Some((0, 2)));
+        assert_eq!(queues.next_in_group(0), None);
+        assert_eq!(queues.claim_priority(), Some((1, 1)));
+        assert_eq!(queues.next_in_group(1), None);
+        assert_eq!(queues.claim_priority(), Some((0, 0)));
+        assert_eq!(queues.claim_priority(), Some((1, 3)));
+        assert_eq!(queues.claim_priority(), None);
+    }
+
+    #[test]
+    fn tiny_batches_do_not_cross_demand_classes() {
+        let bodies = [(0, false, 256), (0, false, 256), (0, true, 256), (0, false, 256), (1, false, 256)];
+        assert_eq!(batch_len(bodies.iter().copied(), TINY_BATCH_MAX), 2);
+        assert_eq!(batch_len(bodies[2..].iter().copied(), TINY_BATCH_MAX), 1);
+        assert_eq!(batch_len(bodies[3..].iter().copied(), TINY_BATCH_MAX), 1);
+        assert_eq!(batch_len(bodies.iter().copied(), 1), 1);
+    }
+
     #[test]
     fn lpt_body_dispatch_orders_heaviest_first_with_deterministic_item_key_tiebreak() {
-        let ik = |n: u8| {
-            let mut bytes = [0u8; 32];
-            bytes[0] = n;
-            ItemKey(ContentId(bytes))
-        };
         let heap = blaze_own::testing::heap();
-        let run = |group, cost, key, at, reachable| RunPriority { group, cost, key: Some(ik(key)), at, reachable };
         let mut keyed = [
-            run(0, 50_000, 4, 10, false),
-            run(0, 2_048, 1, 11, false),
-            run(1, 10_000, 9, 20, false),
-            run(1, 10_000, 2, 21, false),
-            run(1, 200, 3, 22, false),
-            run(2, 100, 1, 30, false),
-            run(2, 50, 2, 31, true),
+            dispatch_run(0, 50_000, 4, 10, false),
+            dispatch_run(0, 2_048, 1, 11, false),
+            dispatch_run(1, 10_000, 9, 20, false),
+            dispatch_run(1, 10_000, 2, 21, false),
+            dispatch_run(1, 200, 3, 22, false),
+            dispatch_run(2, 100, 1, 30, false),
+            dispatch_run(2, 50, 2, 31, true),
         ];
-        let queues = RunQueues::new(&mut keyed, 3, heap.alloc(), heap.shared()).expect("body dispatch");
-        let claim = |preferred| claim_group_work(&queues, preferred).map(|(idx, at)| (queues.groups[idx].group, at));
-        assert_eq!(claim(None), Some((2, 31)));
-        // A warm stretch must yield to a higher-priority member even with a tiny run left.
-        assert_eq!(queues.next_in_group(&queues.groups[0]), None);
-        assert_eq!(claim(None), Some((0, 10)));
-        assert_eq!(claim(None), Some((1, 21)));
-        // A consecutive claim on the same member shares the global cursor with other workers.
-        assert_eq!(queues.next_in_group(&queues.groups[2]), Some(20));
-        assert_eq!(claim(None), Some((0, 11)));
-        // Release the workers so tiny runs can use group affinity.
-        for queue in &queues.groups {
-            queue.active_workers.store(0, Ordering::Relaxed);
-        }
-        assert_eq!(claim(Some(0)), Some((2, 30)));
-        assert_eq!(claim(None), Some((1, 22)));
-        assert_eq!(claim(None), None);
+        let queues = RunQueues::new(&mut keyed, heap.alloc(), heap.shared()).expect("body dispatch");
+        assert_eq!(queues.claim_priority(), Some((2, 31)));
+        assert_eq!(queues.next_in_group(2), None);
+        assert_eq!(queues.claim_priority(), Some((0, 10)));
+        assert_eq!(queues.claim_priority(), Some((1, 21)));
+        assert_eq!(queues.next_in_group(1), Some(20));
+        assert_eq!(queues.claim_priority(), Some((0, 11)));
+        assert_eq!(queues.claim_priority(), Some((1, 22)));
+        assert_eq!(queues.claim_priority(), Some((2, 30)));
+        assert_eq!(queues.claim_priority(), None);
 
         // LPT tail telemetry flags single-core straggler dominance cleanly.
         let workers = NonZeroU32::new(18).expect("non-zero");

@@ -26,6 +26,8 @@ pub(crate) mod global_names;
 mod groups;
 pub(crate) use groups::record_key as signature_group_key;
 mod publish;
+mod demand;
+use demand::{DeferredReason, DemandPlan, ReachableSourceFile, compute_reachable_body_names};
 mod schedule;
 pub(crate) use publish::frame_key as world_frame_key;
 mod shard_delta;
@@ -61,7 +63,6 @@ use crate::engine_tasks::{Outlined, Tasks, WHOLE};
 use crate::engine_times::{Coordinator, ns};
 use crate::fetch::FetchEnv;
 use crate::journal_sweep::ChangedSince as _;
-use crate::lazy_demand::is_rust_keyword;
 use crate::phases::Phases;
 use crate::run_package::FastTestSelection;
 use crate::store::Store as _;
@@ -6207,8 +6208,7 @@ struct CheckedSetup<'f, 'h> {
     ready_woken: Option<(SVec<'h, Name>, crate::engine_ready_edit::Woke, SVec<'h, Task>)>,
     scoped: Option<ScopedUnits>,
     eager_bodies: Option<ScopedUnits>,
-    eager_dep_bodies_skipped: u32,
-    eager_target_bodies_skipped: u32,
+    body_plan: Option<DemandPlan<'h>>,
     lazy_demand: crate::lazy_demand::LazyDemandCounts,
     lint_texts: SVec<'h, InHandLintText>,
     resplit_sidecars: SVec<'h, ResplitSidecarEntry<'h>>,
@@ -7073,13 +7073,17 @@ fn checking<'f, 's: 'f>(
         Some(ids) => crate::engine_ready_edit::changed_at(followed, ids.iter().copied(), request),
         None => crate::engine_ready_edit::changed_leaves(followed, request),
     });
+    // A demand-only base has no rows for cold bodies or skipped lints. Even a dirty sweep
+    // cannot wake those absent rows in untouched files. Replan when enabling the lint tools.
+    let enabling_lints = !skip_lints && pointer.as_ref().is_some_and(|p| p.facts.printed.lints_skipped);
     let choose_base = if own_whole
         || own_scoped
         || (base == crate::engine_ready_edit::StoredBase::OtherCheckout && !check_scope.is_whole())
     {
         crate::engine_ready_edit::StoredBase::ScopedNarrow
-    } else if base == crate::engine_ready_edit::StoredBase::OtherCheckout
-        && !pointer.as_ref().is_some_and(|p| p.certifies_under(&tools))
+    } else if enabling_lints
+        || (base == crate::engine_ready_edit::StoredBase::OtherCheckout
+            && !pointer.as_ref().is_some_and(|p| p.certifies_under(&tools)))
     {
         crate::engine_ready_edit::StoredBase::ToolsMoved
     } else {
@@ -7312,22 +7316,8 @@ fn checking<'f, 's: 'f>(
             ) {
                 return Ok(Err(ReadyRefused::Members { unit: None }));
             }
-            let (eager_dep_bodies_skipped, eager_target_bodies_skipped) = prune_start_bodies(
-                cx,
-                root,
-                &mut planned,
-                check_scope,
-                demand,
-                plan_list,
-                reach,
-                scoped.as_ref(),
-                eager_bodies.as_ref(),
-                &outlined,
-                frame,
-                heap,
-            );
-            let lazy_demand = prune_lazy_demand_heads(
-                &LazyHeadPruneCtx {
+            let (body_plan, lazy_demand) = plan_demand(
+                &DemandContext {
                     cx,
                     root,
                     demand,
@@ -7337,15 +7327,8 @@ fn checking<'f, 's: 'f>(
                     skipped_files: &skipped.files,
                     external_files: &skipped.external,
                 },
-                &mut planned,
+                &mut planned, check_scope, unsafe_policy, reach, eager_bodies.as_ref(), frame, heap,
             );
-            if unsafe_policy.forbids_non_blessed() {
-                for one in planned.iter_mut() {
-                    if one.name.kind == Kind::BodyCheck {
-                        one.source = crate::engine_bodies::source_with_unsafe_policy(one.source, unsafe_policy);
-                    }
-                }
-            }
             if scoped.is_some() && !skipped.files.is_empty() {
                 planned.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped.files.binary_search(&one.file).is_ok()));
             }
@@ -7404,8 +7387,7 @@ fn checking<'f, 's: 'f>(
                     ready_woken: Some((woken, woke, entering_tasks)),
                     scoped,
                     eager_bodies,
-                    eager_dep_bodies_skipped,
-                    eager_target_bodies_skipped,
+                    body_plan,
                     lazy_demand,
                     lint_texts,
                     resplit_sidecars,
@@ -7866,22 +7848,8 @@ fn checking<'f, 's: 'f>(
             let eager_bodies = lazy_dep_bodies
                 .then(|| plan_list.and_then(|list| ScopedUnits::of_target_package(check_scope, list, scoped.as_ref(), heap.alloc())))
                 .flatten();
-            let (eager_dep_bodies_skipped, eager_target_bodies_skipped) = prune_start_bodies(
-                cx,
-                root,
-                &mut planned,
-                check_scope,
-                demand,
-                plan_list,
-                reach,
-                scoped.as_ref(),
-                eager_bodies.as_ref(),
-                &outlined,
-                frame,
-                heap,
-            );
-            let lazy_demand = prune_lazy_demand_heads(
-                &LazyHeadPruneCtx {
+            let (body_plan, lazy_demand) = plan_demand(
+                &DemandContext {
                     cx,
                     root,
                     demand,
@@ -7891,15 +7859,8 @@ fn checking<'f, 's: 'f>(
                     skipped_files: &skipped.files,
                     external_files: &skipped.external,
                 },
-                &mut planned,
+                &mut planned, check_scope, unsafe_policy, reach, eager_bodies.as_ref(), frame, heap,
             );
-            if unsafe_policy.forbids_non_blessed() {
-                for one in planned.iter_mut() {
-                    if one.name.kind == Kind::BodyCheck {
-                        one.source = crate::engine_bodies::source_with_unsafe_policy(one.source, unsafe_policy);
-                    }
-                }
-            }
             if scoped.is_some() && !skipped.files.is_empty() {
                 planned.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped.files.binary_search(&one.file).is_ok()));
             }
@@ -7926,8 +7887,7 @@ fn checking<'f, 's: 'f>(
                     ready_woken: None,
                     scoped,
                     eager_bodies,
-                    eager_dep_bodies_skipped,
-                    eager_target_bodies_skipped,
+                    body_plan,
                     lazy_demand,
                     lint_texts,
                     resplit_sidecars,
@@ -7970,8 +7930,7 @@ fn checking<'f, 's: 'f>(
     let given_answers = &mut setup.given_answers;
     let scoped = setup.scoped.as_ref();
     let eager_bodies = setup.eager_bodies.as_ref();
-    let eager_dep_bodies_skipped = setup.eager_dep_bodies_skipped;
-    let eager_target_bodies_skipped = setup.eager_target_bodies_skipped;
+    let body_plan = setup.body_plan.as_ref();
     let lazy_demand = setup.lazy_demand;
     let resplit_sidecars = &setup.resplit_sidecars;
     let mut lints = made_boxed(heap, || crate::engine_lints::LintsStage::new((!skip_lints).then_some(linting.rules), tools.0[blaze_drive::Kind::Lint.index()].0));
@@ -7987,22 +7946,16 @@ fn checking<'f, 's: 'f>(
     heads.freeze = head_units;
     heads.jobs = head_jobs;
     heads.head_sources = head_sources;
-    let planned_now: &SVec<'_, Planned> = &planned;
-    // The edit's files and each phase's count, in a frame of their own ([`own_frame`]).
-    let (mut files, phase_counts, kept_files, retired_files) = own_frame(|| {
+    // The edit's files, in a frame of their own ([`own_frame`]).
+    let (mut files, kept_files, retired_files) = own_frame(|| {
         let mut files: SVec<'_, (Name, &[Planned])> = SVec::new_in(alloc);
         let mut today: SSet<'_, Name> = SSet::new_in(alloc);
         let mut kept_files: SVec<'_, Name> = SVec::new_in(alloc);
-        let mut phase_counts = SMap::new_in(alloc);
-        for group in planned_now.chunk_by(|a, b| a.file == b.file) {
+        for group in planned.chunk_by(|a, b| a.file == b.file) {
             let file = group[0].file;
             today.insert(file);
             if last_root.is_some_and(|root| root.files.contains_key(&file)) {
                 kept_files.push(file);
-            }
-            for task in group {
-                let count = phase_counts.entry(task.phase).or_insert(0u32);
-                *count = count.saturating_add(1);
             }
             if last_root.and_then(|root| root.files.get(&file)).copied().flatten()
                 .is_some_and(|last| last == blaze_engine::pages::plan_digest(file, group, &tools, alloc))
@@ -8035,7 +7988,7 @@ fn checking<'f, 's: 'f>(
                 }
             }
         }
-        (files, phase_counts, kept_files, retired_files)
+        (files, kept_files, retired_files)
     });
     // Restore the producer marks the current plan can consume. Only a build script needs its
     // old read list, to order this request's checkout reads and script runs. In a frame of its
@@ -8328,6 +8281,9 @@ fn checking<'f, 's: 'f>(
             graph,
             scoped,
             names.as_ref(),
+            body_plan,
+            planned,
+            found_places,
             deferred,
             slots,
             followed_kept.as_ref(),
@@ -8452,7 +8408,7 @@ fn checking<'f, 's: 'f>(
     let scope = cx.scope();
     let mut pipeline = crate::engine_scripts::Pipeline::new(&scope, job_frame, job_alloc.handle(), &handles);
     // What the names say of the found files, set once by the drive ([`serve_found`]).
-    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, scope: check_scope, demand, eager_bodies, skipped_counts: core::cell::Cell::new(None), lazy_demand: core::cell::Cell::new(None), served: core::cell::OnceCell::new() };
+    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, scope: check_scope, demand, eager_bodies, body_plan, lazy_demand: core::cell::Cell::new(None), served: core::cell::OnceCell::new() };
     // The drive's state, made once and placed in the request's frame: every stage from here is
     // a call taking it by `&mut`, so this frame holds its pointer and each stage's temporaries
     // die with its call (rule 54; [`Drive`]).
@@ -8556,11 +8512,10 @@ fn checking<'f, 's: 'f>(
     {
         return Err(EngineCheckError::FoundOnReady { task, file }.into());
     }
-    // The request's outlines from here: the served table when the names moved the found files
-    // ([`Served`]), else the walk's.
-    let outlined: &[Outlined<'_>] = match serving.served.get() {
-        Some(served) => &served.outlined[..],
-        None => &outlined[..],
+    // Keep the counts and causal labels on the same plan as the final outlines.
+    let (outlined, planned) = match serving.served.get() {
+        Some(served) => (served.outlined.as_slice(), served.planned.as_slice()),
+        None => (outlined.as_slice(), planned.as_slice()),
     };
     // 3. The tail, in two calls of their own ([`own_frame`]): from the drive's end through the
     // store's last write, then (after the commit) the profile and the request's counts. Under a
@@ -8574,8 +8529,12 @@ fn checking<'f, 's: 'f>(
         // standing tasks once, to the last batch of that wave, for the profile.
         if !ran.is_empty() {
             let mut counts = SMap::new_in(alloc);
+            for task in planned {
+                let count = counts.entry(task.phase).or_insert(0u32);
+                *count = count.saturating_add(1);
+            }
             for (phase, planned, entered) in ran.iter_mut() {
-                let left = counts.entry(*phase).or_insert_with(|| phase_counts.get(phase).copied().unwrap_or(0));
+                let left = counts.entry(*phase).or_insert(0);
                 *planned = (*left).min(*entered);
                 *left -= *planned;
             }
@@ -8645,6 +8604,8 @@ fn checking<'f, 's: 'f>(
             let (frames, keys, moved, written) = publish::publish(
                 cx, &mut store, &mut records, &finished.answer, &image.view(), &previous, alloc,
             )?;
+            #[cfg(test)]
+            r4_tests::heads_shards::capture(cx, &mut store, &records, &finished.answer, &heads, &frames);
             puts += written;
             (frames, keys, moved)
         };
@@ -9099,7 +9060,7 @@ fn checking<'f, 's: 'f>(
                 phases.in_main(),
                 report.certified,
                 &causes,
-                planned.as_slice(),
+                planned,
                 outlined,
                 rows,
                 world,
@@ -9113,10 +9074,7 @@ fn checking<'f, 's: 'f>(
         // are on the process heap.
         let mut kept = blaze_own::Vec::new_in(heap.alloc());
         kept.extend(because.iter().copied());
-        let (final_dep_skipped, final_target_skipped) = serving
-            .skipped_counts
-            .get()
-            .unwrap_or((eager_dep_bodies_skipped, eager_target_bodies_skipped));
+        let (final_dep_skipped, final_target_skipped) = serving.current_plan().map_or((0, 0), DemandPlan::skipped);
         // Under `CheckScope::Export`, `final_target_skipped` counts target bodies deferred to
         // `build/mod.rs`'s export walk (including `main` and its callees), NOT bodies proven
         // unreachable during check. `build/mod.rs` computes the exact reachable vs unreachable
@@ -9995,13 +9953,21 @@ struct ServeFound<'d, 'r> {
     /// Target-package subset of `scoped` when demand-driven dependency body checking is active
     /// (`is_lazy_dep_bodies`), so dynamically discovered dependency files also skip eager `Stage::Bodies`.
     eager_bodies: Option<&'d ScopedUnits>,
-    /// Updated `(eager_dep_bodies_skipped, eager_target_bodies_skipped)` recorded if `serve_found`
-    /// re-prunes the plan after discovering computed modules.
-    skipped_counts: core::cell::Cell<Option<(u32, u32)>>,
+    body_plan: Option<&'d DemandPlan<'r>>,
     /// Updated Zig-style lazy demand counts recorded if `serve_found` re-prunes heads.
     lazy_demand: core::cell::Cell<Option<crate::lazy_demand::LazyDemandCounts>>,
     /// Set once, by [`serve_found`], only when what the names said moves the plan.
     served: core::cell::OnceCell<Served<'r>>,
+}
+
+impl<'r> ServeFound<'_, 'r> {
+    fn current_plan(&self) -> Option<&DemandPlan<'r>> {
+        self.served.get().map_or(self.body_plan, |served| served.body_plan.as_ref())
+    }
+
+    fn reachable(&self) -> Option<&[Name]> {
+        self.current_plan().map(|plan| plan.reachable.as_slice())
+    }
 }
 
 /// Computes the per-reach-rank eagerness bitmask for `eager_bodies`. Returns `None` when
@@ -10081,65 +10047,78 @@ fn ready_edit_splits_eager_target(
     })
 }
 
-/// Filters `Kind::BodyCheck` tasks in `planned` according to `scope` and `demand`, returning
-/// `(eager_dep_bodies_skipped, eager_target_bodies_skipped)` (Rule 23 causal counters):
-/// - `CheckDemand::AllWorkspaceBodies` (`blaze check`, `blaze test`): skips 0 bodies.
-/// - `CheckScope::Export` (`blaze build --aot-experimental`): skips dep bodies and defers all
-///   target bodies to `build/mod.rs`'s demand-driven reachability walk.
-/// - `CheckDemand::ReachableFromEntry` under `CheckScope::Bin` (`blaze build` / `blaze run`):
-///   skips non-target workspace dep bodies (deferred to `SharedTyping`) AND prunes unreachable
-///   target-package bodies via [`compute_reachable_body_names`], preserving 100% identical
-///   per-item `Name`/`source`/`task.key` records for every checked body (Rule 21).
-#[expect(clippy::too_many_arguments, reason = "demand-driven body pruning over plan, scope/demand, crate list, reach, outlined files, and checkout root")]
-fn prune_start_bodies(
-    cx: &Cx,
-    root: &Dir<ReadWrite>,
-    planned: &mut SVec<'_, Planned>,
+/// The three paths share the exact ordering of source key derivation and pruning.
+#[expect(clippy::too_many_arguments, reason = "shared request policy and production body views")]
+fn plan_demand<'a>(
+    ctx: &DemandContext<'_>,
+    planned: &mut SVec<'a, Planned>,
     scope: CheckScope<'_>,
-    demand: CheckDemand<'_>,
-    list: Option<&blaze_world::crate_list::CrateList<'_>>,
+    unsafe_policy: crate::names::UnsafePolicy,
     reach: Option<&crate::engine_body_plan::Reach>,
-    scoped: Option<&ScopedUnits>,
     eager_bodies: Option<&ScopedUnits>,
-    outlined: &[Outlined<'_>],
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> (u32, u32) {
-    if matches!(demand, CheckDemand::AllWorkspaceBodies) {
-        return (0, 0);
-    }
-    if let CheckScope::Export { package, root: bin_root } = scope {
-        let target = list.and_then(|list| ScopedUnits::of_target_package(
-            CheckScope::Bin { package, root: bin_root }, list, scoped, heap.alloc(),
-        ));
-        let deps = prune_lazy_dep_body_tasks(planned, list, reach, target.as_ref(), frame);
-        let targets = prune_lazy_dep_body_tasks(planned, list, reach, eager_bodies, frame);
-        return (deps, targets);
-    }
-    let deps = prune_lazy_dep_body_tasks(planned, list, reach, eager_bodies, frame);
-    let targets = match demand {
-        CheckDemand::AllWorkspaceBodies => 0,
-        CheckDemand::ReachableFromEntry { entry_root, entry_items, .. } => {
-            prune_unreachable_entry_body_tasks(
-                cx,
-                root,
-                planned,
-                list,
-                reach,
-                eager_bodies,
-                outlined,
-                entry_root,
-                entry_items,
-                frame,
-                heap,
-            )
+) -> (Option<DemandPlan<'a>>, crate::lazy_demand::LazyDemandCounts) {
+    if unsafe_policy.forbids_non_blessed() {
+        for task in planned.iter_mut().filter(|task| task.name.kind == Kind::BodyCheck) {
+            task.source = crate::engine_bodies::source_with_unsafe_policy(task.source, unsafe_policy);
         }
-    };
-    (deps, targets)
+    }
+    let plan = plan_start_bodies(ctx, planned, scope, reach, eager_bodies, frame, heap);
+    (plan, prune_lazy_demand_heads(ctx, planned))
 }
 
-/// Context handed to [`prune_lazy_demand_heads`].
-struct LazyHeadPruneCtx<'a> {
+/// Partition the complete production task set before removing any task. A missing plan means
+/// all-workspace mode, which does no reachability work.
+fn plan_start_bodies<'a>(
+    ctx: &DemandContext<'_>,
+    planned: &mut SVec<'a, Planned>,
+    scope: CheckScope<'_>,
+    reach: Option<&crate::engine_body_plan::Reach>,
+    eager_bodies: Option<&ScopedUnits>,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Option<DemandPlan<'a>> {
+    let CheckDemand::ReachableFromEntry { entry_root, entry_items, .. } = ctx.demand else {
+        return None;
+    };
+    let export = matches!(scope, CheckScope::Export { .. });
+    let target = if let CheckScope::Export { package, root } = scope {
+        ctx.list.and_then(|list| ScopedUnits::of_target_package(
+            CheckScope::Bin { package, root }, list, ctx.scoped, heap.alloc(),
+        ))
+    } else {
+        None
+    };
+    let ranks = eager_rank_mask(ctx.list, reach, target.as_ref().or(eager_bodies), frame);
+    let entry = match (export, reach, ranks.as_deref()) {
+        (false, Some(reach), Some(ranks)) => entry_tasks(ctx.cx, ctx.root, reach, ranks, ctx.outlined, entry_root, entry_items, frame, heap),
+        _ => None,
+    };
+    let plan = DemandPlan::from_tasks(planned, *planned.allocator(), |task| {
+        if let (Some(reach), Some(ranks)) = (reach, ranks.as_deref())
+            && !reach.ranks(task.file).is_empty()
+            && !file_in_eager_ranks(reach, ranks, task.file)
+        {
+            return (false, Some(DeferredReason::Dependency));
+        }
+        if export {
+            return (false, Some(DeferredReason::ExportWalk));
+        }
+        // A failed outline/source proof retains every target body. Only positively mapped,
+        // unvisited items can be classified as cold.
+        let Some((roots, cold)) = &entry else { return (false, None) };
+        (roots.binary_search(&task.name).is_ok(), cold.binary_search(&task.name).is_ok().then_some(DeferredReason::ColdTarget))
+    });
+    debug_assert!(plan.roots.iter().all(|name| plan.reachable.binary_search(name).is_ok()));
+    #[cfg(test)]
+    r4_tests::reachability::observe_plan(&plan, planned);
+    planned.retain(|task| task.name.kind != Kind::BodyCheck || plan.reachable.binary_search(&task.name).is_ok());
+    Some(plan)
+}
+
+/// Shared inputs for body and head demand.
+struct DemandContext<'a> {
     cx: &'a Cx,
     root: &'a Dir<ReadWrite>,
     demand: CheckDemand<'a>,
@@ -10158,7 +10137,7 @@ struct LazyHeadPruneCtx<'a> {
 /// for every retained task (Rule 21). `Kind::ImplBucket` tasks stay planned for every crate in
 /// `check_scope` so `ImplShelf` lookups never fail with `NoTables`.
 fn prune_lazy_demand_heads(
-    ctx: &LazyHeadPruneCtx<'_>,
+    ctx: &DemandContext<'_>,
     planned: &mut SVec<'_, Planned>,
 ) -> crate::lazy_demand::LazyDemandCounts {
     let CheckDemand::ReachableFromEntry { entry_crate, entry_root, entry_items } = ctx.demand else {
@@ -10354,1146 +10333,41 @@ fn prune_lazy_demand_heads(
     counts
 }
 
-fn prune_lazy_dep_body_tasks(
-    planned: &mut SVec<'_, Planned>,
-    list: Option<&blaze_world::crate_list::CrateList<'_>>,
-    reach: Option<&crate::engine_body_plan::Reach>,
-    eager_bodies: Option<&ScopedUnits>,
-    frame: &Frame,
-) -> u32 {
-    if eager_bodies.is_some_and(|eager| eager.allowed.is_empty()) {
-        let before = planned.len();
-        planned.retain(|one| one.name.kind != Kind::BodyCheck);
-        return u32::try_from(before - planned.len()).unwrap_or(u32::MAX);
-    }
-    let Some(reach_ref) = reach else {
-        return 0;
-    };
-    let Some(eager_rank) = eager_rank_mask(list, reach, eager_bodies, frame) else {
-        return 0;
-    };
-    let before = planned.len();
-    planned.retain(|one| {
-        if one.name.kind != Kind::BodyCheck {
-            return true;
-        }
-        let ranks = reach_ref.ranks(one.file);
-        ranks.is_empty() || file_in_eager_ranks(reach_ref, eager_rank.as_slice(), one.file)
-    });
-    u32::try_from(before.saturating_sub(planned.len())).unwrap_or(u32::MAX)
-}
-
-/// One outlined source file handed into the pure sans-IO reachability core
-/// ([`compute_reachable_body_names`]).
-struct ReachableSourceFile<'a> {
-    name: Name,
-    path: &'a str,
-    view: blaze_surface::FileItemsView<'a>,
-    text: &'a str,
-    /// Sorted base `Kind::BodyCheck` part names emitted by this file's outline.
-    body_parts: &'a [Name],
-}
-
-/// Pure sans-IO result of [`compute_reachable_body_names`].
-struct ReachablePlan<'a> {
-    /// Sorted, deduplicated base `Kind::BodyCheck` names reachable from entry + soundness roots.
-    reachable_bases: blaze_own::Vec<Name, &'a Frame>,
-    /// Sorted, deduplicated set of ALL base `Kind::BodyCheck` names positively mapped to an
-    /// outline item. Any planned task whose base name is absent from `mapped_bases` is retained
-    /// conservatively (fail-closed — only positively-mapped unreachable items are pruned).
-    mapped_bases: blaze_own::Vec<Name, &'a Frame>,
-}
-
-/// Traits whose methods can be invoked implicitly by the compiler (drop glue, operators,
-/// indexing, deref, formatting, closures, futures, iterators, `?`, global allocator, coercion)
-/// without their method name appearing in the caller's tokens.
-#[inline]
-fn is_implicit_trait(name: &str) -> bool {
-    matches!(
-        name,
-        "Drop" | "DropWith" | "Deref" | "DerefMut" | "Index" | "IndexMut"
-            | "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"
-            | "Future" | "IntoFuture" | "Iterator" | "IntoIterator"
-            | "Try" | "FromResidual" | "Termination"
-            | "Display" | "Debug" | "LowerHex" | "UpperHex" | "Octal" | "Binary"
-            | "Pointer" | "LowerExp" | "UpperExp"
-            | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash"
-            | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not"
-            | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
-            | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign"
-            | "BitAndAssign" | "BitOrAssign" | "BitXorAssign" | "ShlAssign" | "ShrAssign"
-            | "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut"
-            | "Borrow" | "BorrowMut" | "Clone" | "Copy" | "Default" | "Error"
-            | "GlobalAlloc" | "Allocator" | "Write" | "Read"
-            | "CoerceUnsized" | "DispatchFromDyn"
-    )
-}
-
-#[inline]
-fn is_soundness_attr_name(name: &str, multi_segment: bool) -> bool {
-    matches!(
-        name,
-        "start" | "no_mangle" | "export_name" | "used" | "link_section" | "linkage"
-            | "global_allocator" | "panic_handler" | "alloc_error_handler"
-            | "lang" | "rustc_std_internal_symbol" | "ctor" | "dtor"
-    ) || (multi_segment && matches!(name, "main" | "entry"))
-}
-
-/// Recursively walks comma-separated attribute meta items inside `#[...]`, `unsafe(...)`, and
-/// `cfg_attr(<pred>, ...)` (to arbitrary nesting depth) to detect linker/runtime soundness roots.
-fn attr_meta_list_has_soundness_root(tokens: &[(blaze_lex::TokenKind, &str)]) -> bool {
-    use blaze_lex::TokenKind;
-    let mut start = 0usize;
-    let mut depth = 0u32;
-    let mut idx = 0usize;
-    while idx <= tokens.len() {
-        let at_split = if idx == tokens.len() {
-            true
-        } else {
-            match tokens[idx].0 {
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                    depth += 1;
-                    false
-                }
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                    depth = depth.saturating_sub(1);
-                    false
-                }
-                TokenKind::Comma if depth == 0 => true,
-                _ => false,
-            }
-        };
-        if at_split {
-            let item = &tokens[start..idx];
-            if attr_meta_item_has_soundness_root(item) {
-                return true;
-            }
-            start = idx + 1;
-        }
-        idx += 1;
-    }
-    false
-}
-
-fn attr_meta_item_has_soundness_root(item: &[(blaze_lex::TokenKind, &str)]) -> bool {
-    use blaze_lex::TokenKind;
-    if item.is_empty() {
-        return false;
-    }
-    let mut pos = 0usize;
-    let mut last_seg: Option<&str> = None;
-    let mut multi_seg = false;
-    while pos < item.len() {
-        match item[pos] {
-            (TokenKind::Ident | TokenKind::RawIdent, word) => {
-                let ident = word.strip_prefix("r#").unwrap_or(word);
-                last_seg = Some(ident);
-                pos += 1;
-            }
-            (TokenKind::Colon, _) => {
-                if last_seg.is_some() {
-                    multi_seg = true;
-                }
-                pos += 1;
-            }
-            _ => break,
-        }
-    }
-    let Some(seg) = last_seg else {
-        return false;
-    };
-    if is_soundness_attr_name(seg, multi_seg) {
-        return true;
-    }
-    if multi_seg || !matches!(seg, "unsafe" | "cfg_attr") {
-        return false;
-    }
-    if !matches!(item.get(pos), Some((TokenKind::OpenParen, _))) {
-        return false;
-    }
-    let inner_start = pos + 1;
-    let mut depth = 1u32;
-    let mut scan = inner_start;
-    let mut inner_end = item.len();
-    while scan < item.len() {
-        match item[scan].0 {
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    inner_end = scan;
-                    break;
-                }
-            }
-            _ => {}
-        }
-        scan += 1;
-    }
-    let inner = &item[inner_start..inner_end];
-    if seg == "unsafe" {
-        return attr_meta_list_has_soundness_root(inner);
-    }
-    // `cfg_attr(<predicate>, <attr1>, <attr2>, ...)`: skip the predicate up to the first depth-0 comma.
-    let mut pdepth = 0u32;
-    for (at, &(kind, _)) in inner.iter().enumerate() {
-        match kind {
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => pdepth += 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                pdepth = pdepth.saturating_sub(1);
-            }
-            TokenKind::Comma if pdepth == 0 => {
-                return attr_meta_list_has_soundness_root(&inner[at + 1..]);
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Returns `true` when an outer attribute marks a linker/runtime soundness root (`#[start]`,
-/// `#[no_mangle]`, `#[export_name]`, `#[used]`, `#[link_section]`, `#[global_allocator]`,
-/// `#[panic_handler]`, `#[alloc_error_handler]`, `#[lang]`, `#[ctor]`, `#[dtor]`,
-/// `#[unsafe(no_mangle)]`, arbitrarily nested `#[cfg_attr(..., cfg_attr(..., unsafe(no_mangle)))]`,
-/// or `#[tokio::main]` / `#[blaze::entry]`).
-fn is_soundness_root_attr(attr_text: &str, frame: &Frame) -> bool {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-    let mut tokens: blaze_own::Vec<(TokenKind, &str), &Frame> = blaze_own::Vec::new_in(frame);
-    let mut pos = 0usize;
-    for tok in tokenize(attr_text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
-        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
-            continue;
-        }
-        if let Some(word) = attr_text.get(start..pos) {
-            tokens.push((tok.kind, word));
-        }
-    }
-    let slice = tokens.as_slice();
-    let Some(open) = slice.iter().position(|&(k, _)| k == TokenKind::OpenBracket) else {
-        return attr_meta_list_has_soundness_root(slice);
-    };
-    let Some(close) = slice.iter().rposition(|&(k, _)| k == TokenKind::CloseBracket) else {
-        return attr_meta_list_has_soundness_root(&slice[open + 1..]);
-    };
-    if close <= open {
-        return false;
-    }
-    attr_meta_list_has_soundness_root(&slice[open + 1..close])
-}
-
-#[inline]
-fn is_ident_start_char(c: char) -> bool {
-    c == '_' || c.is_alphabetic()
-}
-
-#[inline]
-fn is_ident_continue_char(c: char) -> bool {
-    c == '_' || c.is_alphanumeric()
-}
-
-/// Extracts Rust 2021+ implicit format-string identifier captures (`"{IDENT}"`, `"{CAFÉ:?}"`)
-/// AND width/precision `$`-parameter captures (`"{:WIDTH$}"`, `"{:.PREC$}"`) from a string
-/// literal without heap allocation.
-fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a str)) {
-    let bytes = lit.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'{' {
-            if bytes.get(i + 1) == Some(&b'{') {
-                i += 2;
-                continue;
-            }
-            let inner_start = i + 1;
-            let mut end = inner_start;
-            while end < bytes.len() && bytes[end] != b'}' {
-                end += 1;
-            }
-            if end < bytes.len()
-                && let Some(inner) = lit.get(inner_start..end)
-            {
-                let (arg_part, spec_part) = match inner.find(':') {
-                    Some(colon) => (&inner[..colon], Some(&inner[colon + 1..])),
-                    None => (inner, None),
-                };
-                let mut arg_chars = arg_part.chars();
-                if let Some(first) = arg_chars.next()
-                    && is_ident_start_char(first)
-                    && arg_chars.all(is_ident_continue_char)
-                    && !is_rust_keyword(arg_part)
-                {
-                    emit(arg_part);
-                }
-                if let Some(spec) = spec_part {
-                    // Scan for `<ident>$` width/precision parameter captures (e.g. `WIDTH$`, `.PREC$`).
-                    let mut chars = spec.char_indices().peekable();
-                    while let Some((start_idx, ch)) = chars.next() {
-                        if is_ident_start_char(ch) {
-                            let mut stop_idx = start_idx + ch.len_utf8();
-                            while let Some(&(next_idx, next_ch)) = chars.peek() {
-                                if is_ident_continue_char(next_ch) {
-                                    stop_idx = next_idx + next_ch.len_utf8();
-                                    chars.next();
-                                } else {
-                                    break;
-                                }
-                            }
-                            if matches!(chars.peek(), Some(&(_, '$')))
-                                && let Some(ident) = spec.get(start_idx..stop_idx)
-                                && !is_rust_keyword(ident)
-                            {
-                                emit(ident);
-                            }
-                        }
-                    }
-                }
-                i = end + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
-
-/// Zero-allocation streaming identifier extractor over a Rust source slice (`blaze_lex::tokenize`).
-/// Automatically skips comments and whitespace while capturing raw idents and format captures.
-fn scan_idents_in_slice<'a>(slice: &'a str, emit: &mut impl FnMut(&'a str)) {
-    use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-    let mut pos = 0usize;
-    for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
-        match tok.kind {
-            TokenKind::Ident => {
-                if let Some(word) = slice.get(start..pos)
-                    && !is_rust_keyword(word)
-                {
-                    emit(word);
-                }
-            }
-            TokenKind::RawIdent => {
-                if let Some(word) = slice.get(start..pos) {
-                    let unraw = word.strip_prefix("r#").unwrap_or(word);
-                    if !unraw.is_empty() {
-                        emit(unraw);
-                    }
-                }
-            }
-            TokenKind::Literal { kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. }, .. } => {
-                if let Some(word) = slice.get(start..pos) {
-                    scan_format_captures(word, emit);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Extracts `orig as alias` rename edges from a `use` item's text into `aliases` as `(alias, orig)`.
-fn extract_use_aliases<'a>(use_text: &'a str, aliases: &mut blaze_own::Vec<(&'a str, &'a str), &Frame>) {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-    let mut pos = 0usize;
-    let mut prev_ident: Option<&'a str> = None;
-    let mut saw_as = false;
-    for tok in tokenize(use_text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
-        match tok.kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
-            TokenKind::Ident | TokenKind::RawIdent => {
-                let Some(word) = use_text.get(start..pos) else { continue };
-                let ident = word.strip_prefix("r#").unwrap_or(word);
-                if saw_as {
-                    if let Some(orig) = prev_ident.take()
-                        && ident != "_"
-                        && !is_rust_keyword(ident)
-                        && !is_rust_keyword(orig)
-                    {
-                        aliases.push((ident, orig));
-                    }
-                    saw_as = false;
-                } else if ident == "as" {
-                    saw_as = true;
-                } else {
-                    prev_ident = Some(ident);
-                }
-            }
-            _ => {
-                saw_as = false;
-                if matches!(tok.kind, TokenKind::Comma | TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace) {
-                    prev_ident = None;
-                }
-            }
-        }
-    }
-}
-
-struct ParsedImplHeader<'a> {
-    trait_name: Option<&'a str>,
-    uncertain: bool,
-}
-
-#[inline]
-fn is_arrow_gt(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
-    at > 0 && matches!(tokens[at - 1].0, blaze_lex::TokenKind::Minus | blaze_lex::TokenKind::Eq)
-}
-
-#[inline]
-fn is_path_prefix(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
-    matches!(tokens.get(at + 1), Some((blaze_lex::TokenKind::Colon, _)))
-        && matches!(tokens.get(at + 2), Some((blaze_lex::TokenKind::Colon, _)))
-}
-
-/// Parses an `impl` header (`impl<...> [Trait<...> for] SelfTy<...> [where ...]`), returning
-/// `ParsedImplHeader` (with `trait_name` and fail-closed `uncertain` flag) and pushing every
-/// concrete non-keyword, non-generic-param, non-module-prefix type identifier mentioned in the
-/// `Self` type or trait generic arguments into `header_types`.
-fn parse_impl_header<'a>(
-    sig: &'a str,
-    header_types: &mut blaze_own::Vec<&'a str, &Frame>,
-    frame: &Frame,
-) -> ParsedImplHeader<'a> {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-    let mut tokens: blaze_own::Vec<(TokenKind, &'a str), &Frame> = blaze_own::Vec::new_in(frame);
-    let mut pos = 0usize;
-    for tok in tokenize(sig, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
-        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
-            continue;
-        }
-        if let Some(word) = sig.get(start..pos) {
-            tokens.push((tok.kind, word));
-        }
-    }
-    let slice = tokens.as_slice();
-    let mut idx = 0usize;
-    let mut bracket_depth = 0u32;
-    let mut found_impl = false;
-    while idx < slice.len() {
-        match slice[idx] {
-            (TokenKind::OpenBracket, _) => bracket_depth += 1,
-            (TokenKind::CloseBracket, _) => bracket_depth = bracket_depth.saturating_sub(1),
-            (TokenKind::Ident, "impl") if bracket_depth == 0 => {
-                found_impl = true;
-                idx += 1;
-                break;
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    if !found_impl {
-        return ParsedImplHeader { trait_name: None, uncertain: true };
-    }
-    let mut generic_params: blaze_own::Vec<&'a str, &Frame> = blaze_own::Vec::new_in(frame);
-    let mut uncertain = false;
-    if matches!(slice.get(idx), Some((TokenKind::Lt, _))) {
-        let mut depth = 0u32;
-        let mut paren_depth = 0u32;
-        let mut expect_param = true;
-        while idx < slice.len() {
-            match slice[idx] {
-                (TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => paren_depth += 1,
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                }
-                (TokenKind::Lt, _) if paren_depth == 0 => {
-                    depth += 1;
-                    if depth == 1 {
-                        expect_param = true;
-                    }
-                }
-                (TokenKind::Gt, _) if paren_depth == 0 && !is_arrow_gt(slice, idx) => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        idx += 1;
-                        break;
-                    }
-                }
-                (TokenKind::Comma, _) if depth == 1 && paren_depth == 0 => {
-                    expect_param = true;
-                }
-                (TokenKind::Colon | TokenKind::Eq, _) if depth == 1 && paren_depth == 0 => {
-                    expect_param = false;
-                }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if depth == 1 && paren_depth == 0 && expect_param => {
-                    let ident = word.strip_prefix("r#").unwrap_or(word);
-                    if ident != "const" {
-                        generic_params.push(ident);
-                        expect_param = false;
-                    }
-                }
-                _ => {}
-            }
-            idx += 1;
-        }
-        if depth != 0 || paren_depth != 0 {
-            uncertain = true;
-        }
-    }
-    let head_start = idx;
-    let mut head_end = slice.len();
-    let mut for_at: Option<usize> = None;
-    let mut depth = 0u32;
-    for at in head_start..slice.len() {
-        match slice[at] {
-            (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => depth += 1,
-            (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => depth = depth.saturating_sub(1),
-            (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                depth = depth.saturating_sub(1);
-            }
-            (TokenKind::Ident, "where") if depth == 0 => {
-                head_end = at;
-                break;
-            }
-            (TokenKind::Ident, "for") if depth == 0 && for_at.is_none() => {
-                for_at = Some(at);
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        uncertain = true;
-    }
-    let trait_name = for_at.and_then(|for_idx| {
-        let mut d = 0u32;
-        let mut last = None;
-        for at in head_start..for_idx {
-            match slice[at] {
-                (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => d += 1,
-                (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => d = d.saturating_sub(1),
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    d = d.saturating_sub(1);
-                }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if d == 0 => {
-                    let ident = word.strip_prefix("r#").unwrap_or(word);
-                    if !is_rust_keyword(ident) {
-                        last = Some(ident);
-                    }
-                }
-                _ => {}
-            }
-        }
-        last
-    });
-    let mut push_type_ident = |at: usize, word: &'a str| {
-        if is_path_prefix(slice, at) {
-            return;
-        }
-        let ident = word.strip_prefix("r#").unwrap_or(word);
-        if !is_rust_keyword(ident)
-            && !generic_params.iter().any(|&p| p == ident)
-            && trait_name != Some(ident)
-            && !header_types.iter().any(|&t| t == ident)
-        {
-            header_types.push(ident);
-        }
-    };
-    if let Some(for_idx) = for_at {
-        // Collect concrete type arguments inside trait `<...>` (never module prefixes like `std::fmt`).
-        let mut d = 0u32;
-        for at in head_start..for_idx {
-            match slice[at] {
-                (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => d += 1,
-                (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => d = d.saturating_sub(1),
-                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
-                    d = d.saturating_sub(1);
-                }
-                (TokenKind::Ident | TokenKind::RawIdent, word) if d > 0 => push_type_ident(at, word),
-                _ => {}
-            }
-        }
-        // Collect concrete type identifiers in the `Self` type (`for_idx + 1 .. head_end`).
-        for at in (for_idx + 1)..head_end {
-            if matches!(slice[at].0, TokenKind::Ident | TokenKind::RawIdent) {
-                push_type_ident(at, slice[at].1);
-            }
-        }
-    } else {
-        for at in head_start..head_end {
-            if matches!(slice[at].0, TokenKind::Ident | TokenKind::RawIdent) {
-                push_type_ident(at, slice[at].1);
-            }
-        }
-    }
-    ParsedImplHeader { trait_name, uncertain }
-}
-
-#[inline]
-fn range_in_sorted_by_key<'a, V>(slice: &'a [(&'a str, V)], key: &str) -> &'a [(&'a str, V)] {
-    let lo = slice.partition_point(|&(k, _)| k < key);
-    let hi = slice.partition_point(|&(k, _)| k <= key);
-    &slice[lo..hi]
-}
-
-/// Pure sans-IO demand-driven BFS/Kahn reachability core (Rule 14): computes the exact set of
-/// base `Kind::BodyCheck` names in `files` transitively reachable from `entry_root` + `entry_items`
-/// and all runtime/linker soundness roots (`#[start]`, `#[no_mangle]`, `#[export_name]`,
-/// `#[used]`, `#[link_section]`, `#[global_allocator]`, `#[panic_handler]`,
-/// `#[alloc_error_handler]`, `#[lang]`, anonymous `const _`, and macro-call expansions).
-///
-/// Unreachable function/const/static bodies are NEVER lexed (only their `FileItemsView` headers
-/// are indexed, hitting `O(reachable_bytes + item_headers)`). Returns `None` (fail-closed) when
-/// `files` contain `BodyCheck` items yet zero entry/soundness roots were identified.
-fn compute_reachable_body_names<'a, 'f>(
-    files: &[ReachableSourceFile<'a>],
-    entry_root: &str,
-    entry_items: &[&str],
-    frame: &'f Frame,
-) -> Option<ReachablePlan<'f>> {
-    use blaze_surface::{Item, ItemIndex, ItemKind};
-
-    struct Node<'a> {
-        file_idx: usize,
-        item: Item,
-        name: &'a str,
-        parent: Option<usize>,
-        end_node: usize,
-        base_body_name: Option<Name>,
-    }
-
-    struct ImplInfo<'a> {
-        node_id: usize,
-        trait_name: Option<&'a str>,
-        implicit_trait: bool,
-        has_local_type: bool,
-        has_member_macro: bool,
-    }
-
-    let entry_file_name = Name::file(entry_root.as_bytes());
-    let total_entries: usize = files.iter().map(|f| f.view.len()).sum();
-    let mut nodes: blaze_own::Vec<Node<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
-    let mut by_ident: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
-    let mut defined_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut use_aliases: blaze_own::Vec<(&'a str, &'a str), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut impl_nodes: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut mapped_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
-
-    // Step A: Build item table & symbol indexes from `FileItemsView` headers (0 body lexing!).
-    for (fi, file) in files.iter().enumerate() {
-        let base_node = nodes.len();
-        for (raw_idx, entry) in file.view.items().enumerate() {
-            let item_idx = ItemIndex(u32::try_from(raw_idx).unwrap_or(u32::MAX));
-            let item = entry.item;
-            let unraw = blaze_scope::task::unraw(entry.name);
-            let parent = item.parent.map(|p| base_node + p.at());
-            let end_node = base_node + item.end.at();
-            let base_body_name = if !file.body_parts.is_empty()
-                && (crate::work::checked_body_view(file.view, &item).is_some()
-                    || crate::work::expansion_entry_view(file.view, &item, file.text))
-            {
-                let candidate = crate::work::body_name_from_chain(
-                    file.name,
-                    crate::signature::stored_chain(file.view, item_idx),
-                );
-                if file.body_parts.binary_search(&candidate).is_ok() {
-                    mapped_bases.push(candidate);
-                    Some(candidate)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let node_id = nodes.len();
-            nodes.push(Node {
-                file_idx: fi,
-                item,
-                name: unraw,
-                parent,
-                end_node,
-                base_body_name,
-            });
-            match item.kind() {
-                ItemKind::Function
-                | ItemKind::Const
-                | ItemKind::Static
-                | ItemKind::Struct
-                | ItemKind::Enum
-                | ItemKind::Union
-                | ItemKind::TypeAlias
-                | ItemKind::Trait
-                | ItemKind::TraitAlias
-                | ItemKind::MacroRules
-                | ItemKind::Macro2 => {
-                    if !unraw.is_empty() {
-                        by_ident.push((unraw, node_id));
-                    }
-                    if matches!(item.kind(), ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias)
-                        && !unraw.is_empty()
-                    {
-                        defined_types.insert(unraw);
-                    }
-                }
-                ItemKind::Variant => {
-                    if !unraw.is_empty()
-                        && let Some(enum_node) = parent
-                    {
-                        by_ident.push((unraw, enum_node));
-                    }
-                }
-                ItemKind::Impl => {
-                    impl_nodes.push(node_id);
-                }
-                ItemKind::Use => {
-                    if let Some(use_slice) = item.range.get(file.text) {
-                        extract_use_aliases(use_slice, &mut use_aliases);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    mapped_bases.sort_unstable();
-    mapped_bases.dedup();
-    if mapped_bases.is_empty() {
-        return Some(ReachablePlan {
-            reachable_bases: blaze_own::Vec::new_in(frame),
-            mapped_bases,
-        });
-    }
-
-    by_ident.sort_unstable();
-    by_ident.dedup();
-    use_aliases.sort_unstable();
-    use_aliases.dedup();
-
-    // Index `impl` blocks by header type/trait names (lexing ONLY the tiny impl signature!),
-    // resolving trait aliases through `use_aliases` so `use core::ops::Drop as Cleanup; impl Cleanup for Guard`
-    // is still classified as an implicit trait.
-    let mut impl_infos: blaze_own::Vec<ImplInfo<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
-    let mut impls_by_type: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut impls_by_trait: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut header_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut alias_stack: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut alias_seen: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    for &node_id in impl_nodes.iter() {
-        let node = &nodes[node_id];
-        let file = &files[node.file_idx];
-        let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
-        header_types.clear();
-        let parsed = parse_impl_header(sig_slice, &mut header_types, frame);
-        let trait_name = parsed.trait_name;
-        let impl_idx = impl_infos.len();
-        let mut implicit_trait = parsed.uncertain;
-        if let Some(tr) = trait_name {
-            alias_stack.clear();
-            alias_seen.clear();
-            alias_stack.push(tr);
-            while let Some(cur) = alias_stack.pop() {
-                if !alias_seen.insert(cur) {
-                    continue;
-                }
-                impls_by_trait.push((cur, impl_idx));
-                if is_implicit_trait(cur) {
-                    implicit_trait = true;
-                }
-                for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), cur) {
-                    alias_stack.push(orig);
-                }
-            }
-        }
-        let has_member_macro = (node_id + 1..node.end_node.min(nodes.len()))
-            .any(|child| nodes[child].item.kind() == ItemKind::MacroCall && nodes[child].base_body_name.is_some());
-        let mut has_local_type = false;
-        for &ty_ident in header_types.iter() {
-            if defined_types.contains(ty_ident) {
-                has_local_type = true;
-            }
-            impls_by_type.push((ty_ident, impl_idx));
-        }
-        impl_infos.push(ImplInfo {
-            node_id,
-            trait_name,
-            implicit_trait,
-            has_local_type,
-            has_member_macro,
-        });
-    }
-
-    impls_by_type.sort_unstable();
-    impls_by_type.dedup();
-    impls_by_trait.sort_unstable();
-    impls_by_trait.dedup();
-
-    // Step B: Seed Wave 0 (entry points + linker/runtime soundness roots).
-    let mut visited_nodes = blaze_own::Vec::from_elem_in(false, nodes.len(), frame);
-    let mut activated_impls = blaze_own::Vec::from_elem_in(false, impl_infos.len(), frame);
-    let mut visited_idents: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut reached_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut reached_traits: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-    let mut frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut next_frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut pending_idents: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
-
-    let seed_node = |node_id: usize, visited_nodes: &mut [bool], frontier: &mut blaze_own::Vec<usize, &'f Frame>| {
-        if let Some(slot) = visited_nodes.get_mut(node_id)
-            && !*slot
-        {
-            *slot = true;
-            frontier.push(node_id);
-        }
-    };
-
-    let activate_impl = |impl_idx: usize,
-                         impl_infos: &[ImplInfo<'a>],
-                         nodes: &[Node<'a>],
-                         activated_impls: &mut [bool],
-                         visited_nodes: &mut [bool],
-                         target_frontier: &mut blaze_own::Vec<usize, &'f Frame>| {
-        if activated_impls[impl_idx] {
-            return;
-        }
-        activated_impls[impl_idx] = true;
-        let impl_node = impl_infos[impl_idx].node_id;
-        let end = nodes[impl_node].end_node.min(nodes.len());
-        if !visited_nodes[impl_node] {
-            visited_nodes[impl_node] = true;
-            target_frontier.push(impl_node);
-        }
-        for child in (impl_node + 1)..end {
-            if nodes[child].base_body_name.is_some() && !visited_nodes[child] {
-                visited_nodes[child] = true;
-                target_frontier.push(child);
-            }
-        }
-    };
-
-    let mut entry_file_has_bodies = false;
-    let mut entry_fn_seeded = false;
-    for (node_id, node) in nodes.iter().enumerate() {
-        let file = &files[node.file_idx];
-        let is_entry_file = file.name == entry_file_name || file.path == entry_root;
-        if is_entry_file && node.base_body_name.is_some() {
-            entry_file_has_bodies = true;
-        }
-        let mut is_root = false;
-        if is_entry_file
-            && node.item.kind() == ItemKind::Function
-            && entry_items.contains(&node.name)
-            && node.parent.is_none_or(|p| nodes[p].item.kind() == ItemKind::Module)
-        {
-            is_root = true;
-            entry_fn_seeded = true;
-        }
-        if !is_root && node.base_body_name.is_some() {
-            let has_root_attr = file.view.attrs(&node.item).any(|attr| {
-                !attr.inner
-                    && !matches!(attr.kind, blaze_surface::AttrKind::Doc | blaze_surface::AttrKind::Cfg)
-                    && is_soundness_root_attr(node.item.text(file.text, attr.range), frame)
-            });
-            let is_anon_const = node.item.kind() == ItemKind::Const && node.item.name.is_none();
-            let is_macro_call = node.item.kind() == ItemKind::MacroCall;
-            if has_root_attr || is_anon_const || is_macro_call {
-                is_root = true;
-            }
-        }
-        if is_root {
-            seed_node(node_id, visited_nodes.as_mut_slice(), &mut frontier);
-        }
-    }
-
-    // Handle re-exported entry point in `entry_root` independently of attribute roots
-    // (e.g. `mod inner; pub use inner::entry as alias; pub use alias as main;`), following
-    // alias chains to a fixed point.
-    if !entry_fn_seeded {
-        for node in nodes.iter() {
-            let file = &files[node.file_idx];
-            if (file.name == entry_file_name || file.path == entry_root)
-                && node.item.kind() == ItemKind::Use
-                && let Some(use_slice) = node.item.range.get(file.text)
-            {
-                scan_idents_in_slice(use_slice, &mut |ident| {
-                    if entry_items.contains(&ident) {
-                        pending_idents.push(ident);
-                    }
-                });
-            }
-        }
-        alias_seen.clear();
-        for &seed_ident in pending_idents.iter() {
-            alias_stack.clear();
-            alias_stack.push(seed_ident);
-            while let Some(ident) = alias_stack.pop() {
-                if !alias_seen.insert(ident) {
-                    continue;
-                }
-                for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), ident) {
-                    alias_stack.push(orig);
-                }
-                for &(_, target) in range_in_sorted_by_key(by_ident.as_slice(), ident) {
-                    seed_node(target, visited_nodes.as_mut_slice(), &mut frontier);
-                }
-            }
-        }
-        pending_idents.clear();
-    }
-
-    for (impl_idx, info) in impl_infos.iter().enumerate() {
-        if info.implicit_trait && !info.has_local_type {
-            activate_impl(
-                impl_idx,
-                impl_infos.as_slice(),
-                nodes.as_slice(),
-                activated_impls.as_mut_slice(),
-                visited_nodes.as_mut_slice(),
-                &mut frontier,
-            );
-        }
-    }
-
-    if frontier.is_empty() && entry_file_has_bodies {
-        return None;
-    }
-
-    // Step C: BFS / Kahn frontier waves (lazy lexing of reached items ONLY!).
-    while !frontier.is_empty() {
-        next_frontier.clear();
-        pending_idents.clear();
-
-        for &node_id in frontier.iter() {
-            let node = &nodes[node_id];
-            let file = &files[node.file_idx];
-
-            if let Some(parent_id) = node.parent
-                && nodes[parent_id].item.kind() == ItemKind::Impl
-                && !visited_nodes[parent_id]
-            {
-                visited_nodes[parent_id] = true;
-                next_frontier.push(parent_id);
-            }
-
-            match node.item.kind() {
-                ItemKind::Impl => {
-                    let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
-                    scan_idents_in_slice(sig_slice, &mut |ident| pending_idents.push(ident));
-                }
-                ItemKind::Trait | ItemKind::TraitAlias => {
-                    // Activate default-method / associated-const bodies on any reached trait.
-                    let end = node.end_node.min(nodes.len());
-                    for child in (node_id + 1)..end {
-                        if nodes[child].base_body_name.is_some() && !visited_nodes[child] {
-                            visited_nodes[child] = true;
-                            next_frontier.push(child);
-                        }
-                    }
-                    if !node.name.is_empty() && reached_traits.insert(node.name) {
-                        for &(_, impl_idx) in range_in_sorted_by_key(impls_by_trait.as_slice(), node.name) {
-                            let info = &impl_infos[impl_idx];
-                            if !info.has_local_type
-                                || info.implicit_trait
-                                || impls_by_type
-                                    .iter()
-                                    .any(|&(ty, idx)| idx == impl_idx && reached_types.contains(ty))
-                            {
-                                activate_impl(
-                                    impl_idx,
-                                    impl_infos.as_slice(),
-                                    nodes.as_slice(),
-                                    activated_impls.as_mut_slice(),
-                                    visited_nodes.as_mut_slice(),
-                                    &mut next_frontier,
-                                );
-                            }
-                        }
-                    }
-                    let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
-                    scan_idents_in_slice(sig_slice, &mut |ident| pending_idents.push(ident));
-                }
-                ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias => {
-                    if !node.name.is_empty() && reached_types.insert(node.name) {
-                        for &(_, impl_idx) in range_in_sorted_by_key(impls_by_type.as_slice(), node.name) {
-                            let info = &impl_infos[impl_idx];
-                            if info.implicit_trait
-                                || info.has_member_macro
-                                || info.trait_name.is_some_and(|tr| reached_traits.contains(tr))
-                            {
-                                activate_impl(
-                                    impl_idx,
-                                    impl_infos.as_slice(),
-                                    nodes.as_slice(),
-                                    activated_impls.as_mut_slice(),
-                                    visited_nodes.as_mut_slice(),
-                                    &mut next_frontier,
-                                );
-                            }
-                        }
-                    }
-                    if let Some(full) = node.item.range.get(file.text) {
-                        scan_idents_in_slice(full, &mut |ident| pending_idents.push(ident));
-                    }
-                }
-                ItemKind::Function
-                | ItemKind::Const
-                | ItemKind::Static
-                | ItemKind::MacroCall
-                | ItemKind::MacroRules
-                | ItemKind::Macro2 => {
-                    if let Some(full) = node.item.range.get(file.text) {
-                        scan_idents_in_slice(full, &mut |ident| pending_idents.push(ident));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        for &raw_ident in pending_idents.iter() {
-            alias_stack.clear();
-            alias_stack.push(raw_ident);
-            while let Some(ident) = alias_stack.pop() {
-                if !visited_idents.insert(ident) {
-                    continue;
-                }
-                for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), ident) {
-                    alias_stack.push(orig);
-                }
-                for &(_, target) in range_in_sorted_by_key(by_ident.as_slice(), ident) {
-                    if !visited_nodes[target] {
-                        visited_nodes[target] = true;
-                        next_frontier.push(target);
-                    }
-                }
-                if !range_in_sorted_by_key(impls_by_trait.as_slice(), ident).is_empty()
-                    && reached_traits.insert(ident)
-                {
-                    for &(_, impl_idx) in range_in_sorted_by_key(impls_by_trait.as_slice(), ident) {
-                        let info = &impl_infos[impl_idx];
-                        if !info.has_local_type
-                            || info.implicit_trait
-                            || impls_by_type
-                                .iter()
-                                .any(|&(ty, idx)| idx == impl_idx && reached_types.contains(ty))
-                        {
-                            activate_impl(
-                                impl_idx,
-                                impl_infos.as_slice(),
-                                nodes.as_slice(),
-                                activated_impls.as_mut_slice(),
-                                visited_nodes.as_mut_slice(),
-                                &mut next_frontier,
-                            );
-                        }
-                    }
-                }
-                if !range_in_sorted_by_key(impls_by_type.as_slice(), ident).is_empty()
-                    && reached_types.insert(ident)
-                {
-                    for &(_, impl_idx) in range_in_sorted_by_key(impls_by_type.as_slice(), ident) {
-                        let info = &impl_infos[impl_idx];
-                        if info.implicit_trait
-                            || info.has_member_macro
-                            || info.trait_name.is_some_and(|tr| reached_traits.contains(tr))
-                        {
-                            activate_impl(
-                                impl_idx,
-                                impl_infos.as_slice(),
-                                nodes.as_slice(),
-                                activated_impls.as_mut_slice(),
-                                visited_nodes.as_mut_slice(),
-                                &mut next_frontier,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        core::mem::swap(&mut frontier, &mut next_frontier);
-    }
-
-    // Step D: Collect sorted base `Kind::BodyCheck` names for every reached body-bearing node.
-    let mut reachable_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
-    for (node_id, node) in nodes.iter().enumerate() {
-        if visited_nodes[node_id]
-            && let Some(base_name) = node.base_body_name
-        {
-            reachable_bases.push(base_name);
-        }
-    }
-    reachable_bases.sort_unstable();
-    reachable_bases.dedup();
-    if reachable_bases.is_empty() && !mapped_bases.is_empty() {
-        return None;
-    }
-    Some(ReachablePlan {
-        reachable_bases,
-        mapped_bases,
-    })
-}
-
-/// Thin IO driver over [`compute_reachable_body_names`]: reads the target package's outlined
-/// files, computes the reachable `Kind::BodyCheck` task set (preserving multi-unit views via
-/// `blaze_drive::view::Production`), and prunes unreachable target-package `Kind::BodyCheck`
-/// tasks from `planned` while leaving every kept task's `Name`/`source`/`task.key` 100% intact.
-#[expect(clippy::too_many_arguments, reason = "demand-driven target body pruner over checkout root, plan, crate list, reach, outlined files, and entry spec")]
-fn prune_unreachable_entry_body_tasks(
+/// Map positive root and cold proofs to the same concrete production views as plan_views.
+#[expect(clippy::too_many_arguments, reason = "checkout and outlined entry selection")]
+fn entry_tasks<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
-    planned: &mut SVec<'_, Planned>,
-    list: Option<&blaze_world::crate_list::CrateList<'_>>,
-    reach: Option<&crate::engine_body_plan::Reach>,
-    eager_bodies: Option<&ScopedUnits>,
+    reach_ref: &crate::engine_body_plan::Reach,
+    eager_rank: &[bool],
     outlined: &[Outlined<'_>],
     entry_root: &str,
     entry_items: &[&str],
-    frame: &Frame,
+    frame: &'f Frame,
     heap: &'static blaze_own::Heap,
-) -> u32 {
-    let Some(reach_ref) = reach else {
-        return 0;
-    };
-    let Some(eager_rank) = eager_rank_mask(list, reach, eager_bodies, frame) else {
-        return 0;
-    };
-    let scratch = match Frame::new(bstd::mem::Tag::Query) {
-        Ok(scratch) => scratch,
-        Err(_) => return 0,
-    };
-    let mut eager_file_indices: blaze_own::Vec<usize, &Frame> = blaze_own::Vec::new_in(&scratch);
-    let mut eager_file_names: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::new_in(&scratch);
-    for (idx, one) in outlined.iter().enumerate() {
-        if file_in_eager_ranks(reach_ref, eager_rank.as_slice(), one.name) {
-            eager_file_indices.push(idx);
-            eager_file_names.push(one.name);
-        }
-    }
-    if eager_file_indices.is_empty() {
-        return 0;
-    }
-    eager_file_names.sort_unstable();
-    eager_file_names.dedup();
-
-    let mut owned_texts: blaze_own::Vec<&str, &Frame> =
-        blaze_own::Vec::with_capacity_in(eager_file_indices.len(), &scratch);
-    let mut owned_parts: blaze_own::Vec<blaze_own::Vec<Name, &Frame>, &Frame> =
-        blaze_own::Vec::with_capacity_in(eager_file_indices.len(), &scratch);
-    for &idx in eager_file_indices.iter() {
-        let one = &outlined[idx];
-        let Ok(record) = &one.made else { return 0 };
-        if crate::data_include::is_data(one.edition) {
-            owned_texts.push("");
-            owned_parts.push(blaze_own::Vec::new_in(&scratch));
+) -> Option<(Vec<Name, &'f Frame>, Vec<Name, &'f Frame>)> {
+    let scratch = Frame::new(bstd::mem::Tag::Query).ok()?;
+    let mut eager_files = Vec::new_in(&scratch);
+    let mut source_files = Vec::new_in(&scratch);
+    let mut parts = Vec::new_in(&scratch);
+    for one in outlined {
+        if crate::data_include::is_data(one.edition) || !file_in_eager_ranks(reach_ref, eager_rank, one.name) {
             continue;
         }
-        let Ok(path_str) = core::str::from_utf8(one.path.as_slice()) else { return 0 };
+        let record = one.made.as_ref().ok()?;
+        let view = blaze_surface::FileItemsView::read(record.payload_bytes().ok()?).ok()?;
+        let path_str = core::str::from_utf8(one.path.as_slice()).ok()?;
         let mut raw = bstd::mem::Bytes::new_in(&scratch, "demand-driven reachability file text");
         if crate::sweep::read_checkout_file(cx, root, path_str, &mut raw).is_err() {
-            return 0;
+            return None;
         }
         // Fail-closed if the file changed on disk after outlining (ranges in `FileItemsView`
         // would no longer correspond to these bytes).
         let raw_digest = blaze_ids::ContentId::of(crate::sweep::FILE_DOMAIN, raw.as_slice());
         if crate::engine_tasks::edition_source(raw_digest, one.edition) != one.source {
-            return 0;
+            return None;
         }
-        let Ok(text_str) = core::str::from_utf8(raw.as_slice()) else { return 0 };
-        owned_texts.push(scratch.alloc_str(text_str));
-        let mut parts: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::new_in(&scratch);
+        parts.clear();
         for part in record.parts.iter() {
             if matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_))) {
                 parts.push(part.name);
@@ -11501,80 +10375,54 @@ fn prune_unreachable_entry_body_tasks(
         }
         parts.sort_unstable();
         parts.dedup();
-        owned_parts.push(parts);
-    }
-
-    let mut source_files: blaze_own::Vec<ReachableSourceFile<'_>, &Frame> =
-        blaze_own::Vec::with_capacity_in(eager_file_indices.len(), &scratch);
-    for (slot, &idx) in eager_file_indices.iter().enumerate() {
-        let one = &outlined[idx];
-        if crate::data_include::is_data(one.edition) {
-            continue;
-        }
-        let Ok(record) = &one.made else { return 0 };
-        let Ok(payload) = record.payload_bytes() else { return 0 };
-        let Ok(view) = blaze_surface::FileItemsView::read(payload) else { return 0 };
-        let Ok(path_str) = core::str::from_utf8(one.path.as_slice()) else { return 0 };
+        eager_files.push((one, record));
         source_files.push(ReachableSourceFile {
             name: one.name,
             path: path_str,
             view,
-            text: owned_texts[slot],
-            body_parts: owned_parts[slot].as_slice(),
+            text: scratch.alloc_str(core::str::from_utf8(raw.as_slice()).ok()?),
+            body_parts: scratch.alloc_slice_copy(parts.as_slice()),
         });
     }
 
-    let Some(plan) = compute_reachable_body_names(source_files.as_slice(), entry_root, entry_items, &scratch) else {
-        return 0;
-    };
-
-    let mut reachable_tasks: blaze_own::Vec<Name, &Frame> =
-        blaze_own::Vec::with_capacity_in(plan.reachable_bases.len(), &scratch);
-    let mut views: blaze_own::Vec<blaze_drive::view::ViewKey, blaze_own::Alloc<'static>> =
-        blaze_own::Vec::new_in(heap.alloc());
-    for &idx in eager_file_indices.iter() {
-        let one = &outlined[idx];
-        let Ok(record) = &one.made else { continue };
+    let plan = compute_reachable_body_names(source_files.as_slice(), entry_root, entry_items, &scratch)?;
+    let mut roots = Vec::new_in(frame);
+    let mut cold = Vec::new_in(frame);
+    let mut views = Vec::new_in(heap.alloc());
+    for &(one, record) in &eager_files {
         let cuts = crate::engine_plan_cfg::file_cuts(one, heap.alloc());
         for part in record.parts.iter() {
-            // Keep every body part that is either positively reachable OR not mapped to any
-            // outline node (fail-closed: never drop unmapped body parts).
-            if matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))
-                && (plan.reachable_bases.binary_search(&part.name).is_ok()
-                    || plan.mapped_bases.binary_search(&part.name).is_err())
+            if !matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_))) {
+                continue;
+            }
+            let names = if plan.root_bases.binary_search(&part.name).is_ok() {
+                &mut roots
+            } else if plan.mapped_bases.binary_search(&part.name).is_ok()
+                && plan.reachable_bases.binary_search(&part.name).is_err()
             {
-                let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
-                reach_ref.views_into(one.name, cut, &mut views);
-                if views.is_empty() {
-                    reachable_tasks.push(part.name);
-                } else {
-                    for at in 0..views.len() {
-                        let view = <blaze_drive::view::Production as blaze_drive::view::ViewPlan>::view_of(&views, at);
-                        reachable_tasks.push(blaze_drive::view::at_view(part.name, view));
-                    }
-                }
+                &mut cold
+            } else {
+                continue;
+            };
+            let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
+            // This file has an eager rank. Like plan_views, emit no row when all views cut it.
+            reach_ref.views_into(one.name, cut, &mut views);
+            for at in 0..views.len() {
+                let view = <blaze_drive::view::Production as blaze_drive::view::ViewPlan>::view_of(&views, at);
+                names.push(blaze_drive::view::at_view(part.name, view));
             }
         }
     }
-    reachable_tasks.sort_unstable();
-    reachable_tasks.dedup();
-
-    let before = planned.len();
-    planned.retain(|one| {
-        if one.name.kind != Kind::BodyCheck {
-            return true;
-        }
-        if eager_file_names.binary_search(&one.file).is_err() {
-            return true;
-        }
-        reachable_tasks.binary_search(&one.name).is_ok()
-    });
-    u32::try_from(before.saturating_sub(planned.len())).unwrap_or(u32::MAX)
+    roots.sort_unstable();
+    cold.sort_unstable();
+    Some((roots, cold))
 }
 
 /// What the names said of the found files (D161), applied ([`serve_found`]): the request's
 /// outlines and plan from here on, and what the answer's tail keeps of them.
 struct Served<'r> {
+    /// Complete replacement from merged live files, including promotions and deletions.
+    body_plan: Option<DemandPlan<'r>>,
     /// Every outline of the request, sorted by name: the walk's, copied, and each found file's
     /// (a worker's, and the files its parts name), less each file dropped.
     outlined: SVec<'r, Outlined<'r>>,
@@ -12784,7 +11632,7 @@ where
         let scratch = Frame::new(bstd::mem::Tag::Query)
             .map_err(|_| CliError::Text { what: "the check schedule frame could not be reserved (engine_check.rs)" })?;
         let index = ScopeIndex::build(list, rq.scoped, rq.outlined, rq.planned, rq.handles.found, heap.alloc(), &scratch);
-        let schedule = schedule::Schedule::new(&index, list, rq.outlined, rq.planned, rq.serve.demand, heap.alloc(), &scratch)?;
+        let schedule = schedule::Schedule::new(&index, list, rq.outlined, rq.planned, rq.serve.reachable(), heap.alloc(), &scratch)?;
         stage.set_dispatch_ranks(|name| schedule.name_rank(name));
         *consumers = Some((index, schedule));
     }
@@ -12897,7 +11745,10 @@ where
     // Engine keeps entered tasks in name order for merging. Lend the same ordering to
     // the worker queues for reachability lookups without permuting the merge buffers.
     let mut reachable = SVec::new_in(at_phase);
-    let priority = if matches!(phase.stage, Stage::Heads | Stage::Bodies) && rq.serve.demand.is_reachable_only()
+    let serve = rq.serve;
+    let priority = if phase.stage == Stage::Bodies {
+        serve.reachable()
+    } else if phase.stage == Stage::Heads && serve.demand.is_reachable_only()
         && let Some((_, schedule)) = consumers.as_ref()
     {
         reachable.extend(entered.iter().map(|task| task.planned.name).filter(|&name| schedule.reachable(name)));
@@ -13253,23 +12104,8 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     }
     let mut plan_now: SVec<'r, Planned> = SVec::new_in(alloc);
     crate::engine_ready_edit::file_tasks(&merged, &skipped_now, &external_now, true, serve.rules.as_ref(), reach, alloc, &mut plan_now);
-    let (served_deps_skipped, served_targets_skipped) = prune_start_bodies(
-        cx,
-        rq.root,
-        &mut plan_now,
-        serve.scope,
-        serve.demand,
-        Some(list),
-        reach,
-        rq.scoped,
-        serve.eager_bodies,
-        &merged,
-        &scratch,
-        rq.heap,
-    );
-    serve.skipped_counts.set(Some((served_deps_skipped, served_targets_skipped)));
-    let served_lazy_demand = prune_lazy_demand_heads(
-        &LazyHeadPruneCtx {
+    let (body_plan, served_lazy_demand) = plan_demand(
+        &DemandContext {
             cx,
             root: rq.root,
             demand: serve.demand,
@@ -13279,16 +12115,9 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
             skipped_files: &skipped_now,
             external_files: &external_now,
         },
-        &mut plan_now,
+        &mut plan_now, serve.scope, serve.unsafe_policy, reach, serve.eager_bodies, &scratch, rq.heap,
     );
     serve.lazy_demand.set(Some(served_lazy_demand));
-    if serve.unsafe_policy.forbids_non_blessed() {
-        for one in plan_now.iter_mut() {
-            if one.name.kind == Kind::BodyCheck {
-                one.source = crate::engine_bodies::source_with_unsafe_policy(one.source, serve.unsafe_policy);
-            }
-        }
-    }
     if rq.scoped.is_some() && !skipped_now.is_empty() {
         plan_now.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped_now.binary_search(&one.file).is_ok()));
     }
@@ -13305,11 +12134,11 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
             let before_demand = file_group(rq.planned, one.name)
                 .iter()
                 .filter(|t| matches!(t.name.kind, Kind::BodyCheck | Kind::Signature))
-                .map(|t| t.name);
+                .map(|t| (t.name, t.source));
             let now_demand = file_group(&plan_now, one.name)
                 .iter()
                 .filter(|t| matches!(t.name.kind, Kind::BodyCheck | Kind::Signature))
-                .map(|t| t.name);
+                .map(|t| (t.name, t.source));
             if !before_demand.eq(now_demand) {
                 affected.insert(one.name);
                 live.insert(one.name);
@@ -13340,8 +12169,11 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     drop(news);
     drop(fresh);
     let first = affected.first().copied().unwrap_or(Name::units());
-    serve.served.set(Served { outlined: merged, planned, places, probes }).map_err(|_| EngineCheckError::Twice { task: first })?;
+    serve.served.set(Served { body_plan, outlined: merged, planned, places, probes }).map_err(|_| EngineCheckError::Twice { task: first })?;
     let served = serve.served.get().ok_or(EngineCheckError::MissingEntry { task: first, table: Table::FoundServed, key: first })?;
+    if let Some(schedule) = schedule.as_deref_mut() {
+        schedule.promote_reachable(serve.reachable())?;
+    }
     // 4. Each affected file in name order: dropped, filed, or planned again.
     let tasks = Tasks { outlined: &served.outlined };
     let mut filed: Vec<Task, &Frame> = Vec::new_in(&scratch);
@@ -13356,7 +12188,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
         let now = file_group(&served.planned, file);
         let upgraded_file = upgraded.contains(&file);
         if (now != before || upgraded_file) && let Some(schedule) = schedule.as_deref_mut() {
-            schedule.admit_file(file, now, &served.outlined, serve.demand, place.map(|p| p.unit), &scratch)?;
+            schedule.admit_file(file, now, &served.outlined, serve.reachable(), place.map(|p| p.unit), &scratch)?;
         }
         if rq.outlined.binary_search_by_key(&file, |one| one.name).is_err() || upgraded_file {
             if upgraded_file {
@@ -14892,6 +13724,9 @@ fn ready_pre_heads<'f: 'm, 'r, 'm>(
     graph: Option<blaze_drive::Input>,
     scoped: Option<&ScopedUnits>,
     names_stage: Option<&NamesStage<'f>>,
+    body_plan: Option<&DemandPlan<'_>>,
+    planned: &[Planned],
+    found_places: &[(Name, FilePlace)],
     deferred: &[u32],
     slots: Option<u32>,
     followed: Option<&sweep::Followed<'_>>,
@@ -15006,6 +13841,19 @@ fn ready_pre_heads<'f: 'm, 'r, 'm>(
         }
     }
 
+    // Ready runs heads before Drive exists. Use the same producer edges and all reachable
+    // body roots as the phase scheduler. Standing prerequisites need no special handling.
+    let schedule = if let Some(plan) = body_plan
+        && let Some(list) = names_stage.and_then(|stage| stage.names.as_ref()).map(|world| world.list())
+    {
+        let scratch = Frame::new(bstd::mem::Tag::Query)
+            .map_err(|_| CliError::Text { what: "could not reserve the Ready head schedule frame" })?;
+        let index = ScopeIndex::build(list, scoped, outlined, planned, found_places, heap.alloc(), &scratch);
+        Some(schedule::Schedule::new(&index, list, outlined, planned, Some(&plan.reachable), heap.alloc(), &scratch)?)
+    } else {
+        None
+    };
+    let mut priority = SVec::new_in(at_phase);
     for _wave in 0..MAX_READY_HEAD_WAVES {
         let mut wave_tasks: SVec<'r, Task> = SVec::new_in(alloc);
         for task in entering_tasks.iter() {
@@ -15152,6 +14000,13 @@ fn ready_pre_heads<'f: 'm, 'r, 'm>(
                 _ => break,
             }
         }
+        let reachable = schedule.as_ref().map(|schedule| {
+            priority.clear();
+            priority.extend(wave_tasks.iter().map(|task| task.planned.name).filter(|&name| schedule.reachable(name)));
+            priority.sort_unstable();
+            priority.dedup();
+            priority.as_slice()
+        });
         let handles = crate::engine_bodies::Handles {
             root,
             env,
@@ -15163,7 +14018,7 @@ fn ready_pre_heads<'f: 'm, 'r, 'm>(
             board,
             tool: body_tool,
             scoped,
-            reachable: None,
+            reachable,
         };
         let crate::engine_bodies::BodiesStage { kept, shelf, .. } = &mut *bodies;
         let mut head_buf = Buffer::new_in(alloc);
@@ -15234,6 +14089,8 @@ fn ready_pre_heads<'f: 'm, 'r, 'm>(
             }
         }
     }
+    drop(priority);
+    drop(schedule);
     drop(heads_lazy);
     drop(heads_snaps);
     heads.once_counts = heads_once.counts();
@@ -15382,7 +14239,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
         crate::engine_names::NamesInputs::stood(stage, crate::engine_names::Stood { pages, missing: &names_missing })
     });
     let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
-    let handles = crate::engine_bodies::Handles { root: rq.root, env, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped, reachable: None };
+    let handles = crate::engine_bodies::Handles { root: rq.root, env, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped, reachable: rq.serve.reachable() };
     // The crates' impl tables, overlaid with any `ImplBucket` entered in `ready_pre_heads`,
     // lazily paging all standing crates in place from CAS mmap.
     let entered_impl_bucket = pre_heads.iter().any(|one| one.done.name.kind == Kind::ImplBucket);
@@ -19398,7 +18255,8 @@ mod ready_notes_tests {
 
 #[cfg(test)]
 mod r4_tests {
-    mod reachability;
+    pub(super) mod heads_shards;
+    pub(super) mod reachability;
 
     use bstd::fs::{Content, Durable};
     use bstd::io::{Io, Limits, SimWorld};
@@ -19406,9 +18264,10 @@ mod r4_tests {
     use bstd::path::Path;
     use bstd::test::BUDGET;
 
+    use super::demand::{is_soundness_root_attr, parse_impl_header, scan_format_captures};
     use super::{
-        CheckScope, Checked, Opts, Place, REQUEST_FRAME, check, is_soundness_root_attr,
-        manifest_dir_for, parse_impl_header, resolve_test_target_selection, scan_format_captures,
+        CheckScope, Checked, Opts, Place, REQUEST_FRAME, check,
+        manifest_dir_for, resolve_test_target_selection,
     };
     use crate::phases::Phases;
     use crate::test_args::TestTargetFilter;
@@ -19493,7 +18352,7 @@ mod r4_tests {
         let opts = Opts {
             tools: crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
             producers,
-            workers: core::num::NonZeroU32::new(1).expect("1 worker"),
+            workers: heads_shards::workers(),
             toolchain,
             heap: blaze_own::testing::heap(),
             place: Place {
@@ -19537,15 +18396,17 @@ mod r4_tests {
             scope,
             skip_lints,
         };
-        let mut shown = crate::print::Shown::new(
-            blaze_report::frame::Caps::LINES,
-            blaze_report::frame::plain::View::Person,
-            "/ws",
-            cx.frame(),
-        );
-        let checked = check(&cx, &fs, &host, &mut rng, None, None, &root, opts, &mut shown, &mut phases, &out, &err)
-            .expect("check succeeds");
-        (shown.counts.errors, checked)
+        heads_shards::with_workers(io, &cx, opts.workers, |cx| {
+            let mut shown = crate::print::Shown::new(
+                blaze_report::frame::Caps::LINES,
+                blaze_report::frame::plain::View::Person,
+                "/ws",
+                cx.frame(),
+            );
+            let checked = check(cx, &fs, &host, &mut rng, None, None, &root, opts, &mut shown, &mut phases, &out, &err)
+                .expect("check succeeds");
+            (shown.counts.errors, checked)
+        })
     }
 
     #[test]

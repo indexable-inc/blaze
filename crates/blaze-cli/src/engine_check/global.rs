@@ -52,8 +52,42 @@ impl Unit {
     }
 }
 
+// Snapshot::get probes the snapshot's segments. Keep the successful projection
+// with its owner so looking up a row never needs to probe those segments again.
+#[expect(unsafe_code, reason = "the snapshot pins its immutable mapped bytes for the lifetime of Stored")]
+mod pinned {
+    use super::{Arc, CliError, Key, PlaceError, Shared, Snapshot};
+
+    pub(super) struct Stored {
+        _owner: Arc<Snapshot<Shared>, Shared>,
+        bytes: *const [u8],
+    }
+
+    impl Stored {
+        pub(super) fn open(owner: Arc<Snapshot<Shared>, Shared>, key: Key) -> Result<Self, CliError> {
+            let bytes = owner.get(&blaze_cas::Key(key.0)).map_err(PlaceError::Snapshot)?
+                .ok_or(CliError::Text { what: "a global dependency root names a missing shard" })?;
+            let bytes = core::ptr::from_ref(bytes);
+            Ok(Self { _owner: owner, bytes })
+        }
+
+        pub(super) fn bytes(&self) -> &[u8] {
+            // SAFETY: only open constructs Stored. Snapshot::get lends immutable
+            // mapped or arena bytes until the snapshot drops. Moving the Arc cannot
+            // move its target, and this borrow keeps that Arc alive.
+            unsafe { &*self.bytes }
+        }
+    }
+
+    // SAFETY: Snapshot<Shared> is Send + Sync and the projection only lends
+    // shared byte slices. Neither the owner nor the pointer can be replaced.
+    unsafe impl Send for Stored where Arc<Snapshot<Shared>, Shared>: Send + Sync {}
+    // SAFETY: concurrent readers borrow the same immutable snapshot bytes.
+    unsafe impl Sync for Stored where Arc<Snapshot<Shared>, Shared>: Send + Sync {}
+}
+
 enum Backing {
-    Stored(Arc<Snapshot<Shared>, Shared>),
+    Stored(pinned::Stored),
     Fresh(SealedShardBuf<Shared>),
 }
 
@@ -68,20 +102,23 @@ struct Mounted {
 impl Mounted {
     fn bytes(&self) -> &[u8] {
         match &self.backing {
-            Backing::Stored(snapshot) => snapshot.get(&blaze_cas::Key(self.key.0))
-                .expect("the pinned global shard was already read")
-                .expect("the pinned global shard cannot disappear"),
+            Backing::Stored(stored) => stored.bytes(),
             Backing::Fresh(buf) => buf.as_bytes(),
         }
+    }
+
+    fn get(&self, key: Key) -> Option<&[u8]> {
+        let at = self.rows.binary_search_by_key(&item_key_from_content_id(key.0), |(record, _)| item_key_from_content_id(record.0)).ok()?;
+        let (record, range) = &self.rows[at];
+        (*record == key).then(|| &self.bytes()[range.clone()])
     }
 
     fn open(
         key: Key, backing: Backing, names: Key, tool: Tool, unit: &Unit, alloc: Shared,
     ) -> Result<Arc<Self, Shared>, CliError> {
         let view = match &backing {
-            Backing::Stored(snapshot) => {
-                let bytes = snapshot.get(&blaze_cas::Key(key.0)).map_err(PlaceError::Snapshot)?
-                    .ok_or(CliError::Text { what: "a global dependency root names a missing shard" })?;
+            Backing::Stored(stored) => {
+                let bytes = stored.bytes();
                 if unit.generation(bytes) != key {
                     return Err(CliError::Text { what: "the global shard does not match its closed dependency generation" });
                 }
@@ -137,6 +174,11 @@ impl Globals {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn probe_empty(&mut self, crates: &[CrateAt]) {
+        self.probe_with(crates, |_| Ok(None), |_| unreachable!("no named roots")).expect("empty roots");
+    }
+
     fn probe_with<'m>(
         &mut self, crates: &[CrateAt],
         named: impl Fn(&str) -> Result<Option<&'m [u8]>, CliError>,
@@ -168,7 +210,8 @@ impl Globals {
                 if snapshot.is_none() {
                     snapshot = Some(Arc::new_in(open(alloc)?, alloc));
                 }
-                let backing = Backing::Stored(snapshot.as_ref().expect("installed above").share());
+                let owner = snapshot.as_ref().expect("installed above").share();
+                let backing = Backing::Stored(pinned::Stored::open(owner, key)?);
                 unit.mounted = Some(Mounted::open(key, backing, names, self.tool, &unit, alloc)?);
             }
             Arc::make_mut(&mut self.units).insert(names, unit);
@@ -177,10 +220,7 @@ impl Globals {
     }
 
     pub(crate) fn get(&self, names: Key, key: Key) -> Option<&[u8]> {
-        let mounted = self.units.get(&names)?.mounted.as_ref()?;
-        let at = mounted.rows.binary_search_by_key(&item_key_from_content_id(key.0), |(record, _)| item_key_from_content_id(record.0)).ok()?;
-        let (record, range) = &mounted.rows[at];
-        (*record == key).then(|| &mounted.bytes()[range.clone()])
+        self.units.get(&names)?.mounted.as_ref()?.get(key)
     }
 
     /// Merge new demands with the previous generation. Identical repeated publications
@@ -220,7 +260,13 @@ impl Globals {
                 .map_err(|_| CliError::Text { what: "could not seal the closed dependency's head shard" })?;
             drop(items);
             let key = unit.generation(buf.as_bytes());
-            unit.mounted = Some(Mounted::open(key, Backing::Fresh(buf), names, self.tool, unit, alloc)?);
+            let mounted = Mounted::open(key, Backing::Fresh(buf), names, self.tool, unit, alloc)?;
+            // The wire directory holds only fingerprints. Check each newly supplied
+            // full key against the identity reconstructed from the frozen payload.
+            if batch.iter().any(|(record, _)| mounted.get(*record).is_none()) {
+                return Err(CliError::Text { what: "a sealed dependency head has the wrong full record key" });
+            }
+            unit.mounted = Some(mounted);
         }
         Ok(())
     }
