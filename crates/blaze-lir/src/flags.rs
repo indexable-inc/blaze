@@ -444,55 +444,74 @@ const P: FlagKind = FlagKind::Promise;
 const M: FlagKind = FlagKind::Meaning;
 const H: FlagKind = FlagKind::Hint;
 
+// Name the backing arrays so the Stage 0 C emitter gives them static storage.
+const WRAP_FLAGS: [Named; 2] = [(Flags::NSW, "nsw", P), (Flags::NUW, "nuw", P)];
+const NEG_FLAGS: [Named; 1] = [(Flags::NSW, "nsw", P)];
+const DIV_FLAGS: [Named; 3] = [
+    (Flags::NSW, "nsw", P),
+    (Flags::EXACT, "exact", P),
+    (Flags::NONZERO, "nonzero", P),
+];
+const REM_FLAGS: [Named; 2] = [(Flags::NSW, "nsw", P), (Flags::NONZERO, "nonzero", P)];
+const OR_FLAGS: [Named; 1] = [(Flags::DISJOINT, "disjoint", P)];
+const SHL_FLAGS: [Named; 3] = [
+    (Flags::NSW, "nsw", P),
+    (Flags::NUW, "nuw", P),
+    (Flags::IN_RANGE, "in_range", P),
+];
+const SHR_FLAGS: [Named; 2] = [(Flags::EXACT, "exact", P), (Flags::IN_RANGE, "in_range", P)];
+const COUNT_FLAGS: [Named; 1] = [(Flags::NONZERO, "nonzero", P)];
+const CVT_FLAGS: [Named; 1] = [(Flags::IN_RANGE, "in_range", P)];
+const FLOAT_FLAGS: [Named; 7] = [
+    (Flags::NNAN, "nnan", P),
+    (Flags::NINF, "ninf", P),
+    (Flags::NSZ, "nsz", P),
+    (Flags::ARCP, "arcp", P),
+    (Flags::CONTRACT, "contract", P),
+    (Flags::AFN, "afn", P),
+    (Flags::REASSOC, "reassoc", P),
+];
+const PTR_ADD_FLAGS: [Named; 2] = [(Flags::INBOUNDS, "inbounds", P), (Flags::NUW, "nuw", P)];
+const MEM_FLAGS: [Named; 3] = [
+    (Flags::VOLATILE, "volatile", M),
+    (Flags::INBOUNDS, "inbounds", P),
+    (Flags::NONTEMPORAL, "nontemporal", H),
+];
+const VOLATILE_FLAGS: [Named; 1] = [(Flags::VOLATILE, "volatile", M)];
+const CMPXCHG_FLAGS: [Named; 2] = [(Flags::WEAK, "weak", M), (Flags::VOLATILE, "volatile", M)];
+const FENCE_FLAGS: [Named; 1] = [(Flags::SINGLE_THREAD, "single_thread", M)];
+const BR_FLAGS: [Named; 3] = [
+    (Flags::EXPECT_TRUE, "expect_true", H),
+    (Flags::EXPECT_FALSE, "expect_false", H),
+    (Flags::UNPREDICTABLE, "unpredictable", H),
+];
+const SELECT_FLAGS: [Named; 1] = [(Flags::UNPREDICTABLE, "unpredictable", H)];
+const CALL_FLAGS: [Named; 2] = [(Flags::COLD, "cold", H), (Flags::PURE, "pure", P)];
+
 impl FlagClass {
     /// The single bits of the class, in the order the text form writes them. The ordering
     /// fields of `Atomic`, `Cmpxchg` and `Fence` are not among them ([`FlagClass::orderings`]).
     pub const fn named(self) -> &'static [Named] {
         match self {
             FlagClass::None => &[],
-            FlagClass::Wrap => &[(Flags::NSW, "nsw", P), (Flags::NUW, "nuw", P)],
-            FlagClass::Neg => &[(Flags::NSW, "nsw", P)],
-            FlagClass::Div => &[
-                (Flags::NSW, "nsw", P),
-                (Flags::EXACT, "exact", P),
-                (Flags::NONZERO, "nonzero", P),
-            ],
-            FlagClass::Rem => &[(Flags::NSW, "nsw", P), (Flags::NONZERO, "nonzero", P)],
-            FlagClass::Or => &[(Flags::DISJOINT, "disjoint", P)],
-            FlagClass::Shl => &[
-                (Flags::NSW, "nsw", P),
-                (Flags::NUW, "nuw", P),
-                (Flags::IN_RANGE, "in_range", P),
-            ],
-            FlagClass::Shr => &[(Flags::EXACT, "exact", P), (Flags::IN_RANGE, "in_range", P)],
-            FlagClass::Count => &[(Flags::NONZERO, "nonzero", P)],
-            FlagClass::Cvt => &[(Flags::IN_RANGE, "in_range", P)],
-            FlagClass::Float => &[
-                (Flags::NNAN, "nnan", P),
-                (Flags::NINF, "ninf", P),
-                (Flags::NSZ, "nsz", P),
-                (Flags::ARCP, "arcp", P),
-                (Flags::CONTRACT, "contract", P),
-                (Flags::AFN, "afn", P),
-                (Flags::REASSOC, "reassoc", P),
-            ],
-            FlagClass::PtrAdd => &[(Flags::INBOUNDS, "inbounds", P), (Flags::NUW, "nuw", P)],
-            FlagClass::Mem => &[
-                (Flags::VOLATILE, "volatile", M),
-                (Flags::INBOUNDS, "inbounds", P),
-                (Flags::NONTEMPORAL, "nontemporal", H),
-            ],
-            FlagClass::Bulk => &[(Flags::VOLATILE, "volatile", M)],
-            FlagClass::Atomic => &[(Flags::VOLATILE, "volatile", M)],
-            FlagClass::Cmpxchg => &[(Flags::WEAK, "weak", M), (Flags::VOLATILE, "volatile", M)],
-            FlagClass::Fence => &[(Flags::SINGLE_THREAD, "single_thread", M)],
-            FlagClass::Br => &[
-                (Flags::EXPECT_TRUE, "expect_true", H),
-                (Flags::EXPECT_FALSE, "expect_false", H),
-                (Flags::UNPREDICTABLE, "unpredictable", H),
-            ],
-            FlagClass::Select => &[(Flags::UNPREDICTABLE, "unpredictable", H)],
-            FlagClass::Call => &[(Flags::COLD, "cold", H), (Flags::PURE, "pure", P)],
+            FlagClass::Wrap => &WRAP_FLAGS,
+            FlagClass::Neg => &NEG_FLAGS,
+            FlagClass::Div => &DIV_FLAGS,
+            FlagClass::Rem => &REM_FLAGS,
+            FlagClass::Or => &OR_FLAGS,
+            FlagClass::Shl => &SHL_FLAGS,
+            FlagClass::Shr => &SHR_FLAGS,
+            FlagClass::Count => &COUNT_FLAGS,
+            FlagClass::Cvt => &CVT_FLAGS,
+            FlagClass::Float => &FLOAT_FLAGS,
+            FlagClass::PtrAdd => &PTR_ADD_FLAGS,
+            FlagClass::Mem => &MEM_FLAGS,
+            FlagClass::Bulk | FlagClass::Atomic => &VOLATILE_FLAGS,
+            FlagClass::Cmpxchg => &CMPXCHG_FLAGS,
+            FlagClass::Fence => &FENCE_FLAGS,
+            FlagClass::Br => &BR_FLAGS,
+            FlagClass::Select => &SELECT_FLAGS,
+            FlagClass::Call => &CALL_FLAGS,
         }
     }
 

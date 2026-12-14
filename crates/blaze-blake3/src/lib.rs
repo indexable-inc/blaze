@@ -369,7 +369,7 @@ pub(crate) fn single(e: Engine, cv: &[u32; 8], block: &[u32; 16], counter: u64, 
         Single::Rows => {
             #[cfg(target_arch = "x86_64")]
             {
-                x86::rows(e.isa, cv, block, counter, block_len, flags)
+                x86::compress_rows(e.isa, cv, block, counter, block_len, flags)
             }
             #[cfg(not(target_arch = "x86_64"))]
             {
@@ -1189,7 +1189,7 @@ mod x86 {
         }
     }
 
-    pub(crate) fn rows(
+    pub(crate) fn compress_rows(
         isa: Isa,
         cv: &[u32; 8],
         block: &[u32; 16],

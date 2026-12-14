@@ -57,6 +57,8 @@
 #define BOOTSTRAP_MAX_CRATES 256u
 #define BOOTSTRAP_MAX_EXTRA_FLAGS 16u
 #define BOOTSTRAP_WIN32_CMDLINE_CAP 65536u
+/* The deepest Stage 1 crates need more than the default PE stack reserve. */
+#define BOOTSTRAP_WINDOWS_STACK_RESERVE "67108864"
 
 /* =========================================================================
  * Built-in FIPS 180-4 SHA-256 (pure ISO C99, zero external dependencies)
@@ -944,7 +946,19 @@ typedef struct CompilerInfo {
     char version_line[256];
     CompilerFamily family;
     bool available;
+#ifdef _WIN32
+    bool clang_msvc_target;
+#endif
 } CompilerInfo;
+
+static bool compiler_uses_msvc_abi(const CompilerInfo *cc) {
+    if (cc->family == CC_FAMILY_MSVC) { return true; }
+#ifdef _WIN32
+    return cc->clang_msvc_target;
+#else
+    return false;
+#endif
+}
 
 static const char *compiler_family_name(CompilerFamily fam) {
     switch (fam) {
@@ -1008,7 +1022,11 @@ static void probe_compiler(const char *bin, CompilerInfo *out) {
     (void)snprintf(out->bin, sizeof(out->bin), "%s", bin);
 
 #ifdef _WIN32
-    if (strcmp(bin, "cl") == 0 || strcmp(bin, "cl.exe") == 0) {
+    const char *name = bin;
+    for (const char *part = bin; *part != '\0'; ++part) {
+        if (*part == '/' || *part == '\\') { name = part + 1; }
+    }
+    if (_stricmp(name, "cl") == 0 || _stricmp(name, "cl.exe") == 0) {
         const char *argv_cl[2];
         argv_cl[0] = bin;
         argv_cl[1] = NULL;
@@ -1041,6 +1059,9 @@ static void probe_compiler(const char *bin, CompilerInfo *out) {
     out->available = true;
     if (contains_ci(out->version_line, "clang")) {
         out->family = CC_FAMILY_CLANG;
+#ifdef _WIN32
+        out->clang_msvc_target = contains_ci(cap, "windows-msvc");
+#endif
     } else if (contains_ci(out->version_line, "tinycc") || contains_ci(out->version_line, "tcc")) {
         out->family = CC_FAMILY_TCC;
     } else if (contains_ci(out->version_line, "gcc") ||
@@ -1171,8 +1192,11 @@ static bool cc_compile_logged(
         argv[argc++] = cc->bin;
         argv[argc++] = "/nologo";
         argv[argc++] = "/TC";
+        argv[argc++] = "/Zc:preprocessor";
         argv[argc++] = (strcmp(opt_flag, "-O0") == 0) ? "/Od" : "/O2";
         if (compile_only) {
+            /* A generated Stage-1 crate can exceed the classic COFF section limit. */
+            argv[argc++] = "/bigobj";
             argv[argc++] = "/c";
             n = snprintf(msvc_out, sizeof(msvc_out), "/Fo:%s", out_path);
         } else {
@@ -1192,6 +1216,11 @@ static bool cc_compile_logged(
         for (i = 0u; i < source_count; i += 1u) {
             if (argc + 2u >= BOOTSTRAP_MAX_ARGV) { return false; }
             argv[argc++] = sources[i];
+        }
+        if (!compile_only) {
+            if (argc + 2u >= BOOTSTRAP_MAX_ARGV) { return false; }
+            argv[argc++] = "/link";
+            argv[argc++] = "/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
         }
         argv[argc] = NULL;
     } else {
@@ -1216,6 +1245,20 @@ static bool cc_compile_logged(
             if (argc + 4u >= BOOTSTRAP_MAX_ARGV) { return false; }
             argv[argc++] = sources[i];
         }
+#ifdef _WIN32
+        if (!compile_only && cc->clang_msvc_target) {
+            if (argc + 5u >= BOOTSTRAP_MAX_ARGV) { return false; }
+            argv[argc++] = "-Wl,/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
+            argv[argc++] = "-Wl,/DEFAULTLIB:bcrypt.lib";
+            argv[argc++] = "-Wl,/DEFAULTLIB:synchronization.lib";
+        } else if (!compile_only && (cc->family == CC_FAMILY_CLANG || cc->family == CC_FAMILY_GCC)) {
+            if (argc + 5u >= BOOTSTRAP_MAX_ARGV) { return false; }
+            argv[argc++] = "-Wl,--stack," BOOTSTRAP_WINDOWS_STACK_RESERVE;
+            /* GNU-style linkers need the Windows bridge's imports after the objects. */
+            argv[argc++] = "-lbcrypt";
+            argv[argc++] = "-lsynchronization";
+        }
+#endif
         argv[argc++] = "-o";
         argv[argc++] = out_path;
         argv[argc] = NULL;
@@ -1257,6 +1300,57 @@ static bool cc_compile(
 ) {
     return cc_compile_ext(cc, opt_flag, compile_only, include_dir, NULL, 0u,
                           sources, source_count, out_path);
+}
+
+static bool cc_link_objects(
+    const CompilerInfo *cc,
+    const char *const *extra_flags,
+    size_t extra_flag_count,
+    const char *const *objects,
+    size_t object_count,
+    const char *out_path,
+    const char *log_path
+) {
+#ifdef _WIN32
+    if (cc->family == CC_FAMILY_MSVC) {
+        const char *argv[BOOTSTRAP_MAX_ARGV];
+        char linker[BOOTSTRAP_PATH_CAP];
+        char out_arg[BOOTSTRAP_PATH_CAP + 6u];
+        size_t argc = 0u;
+        size_t prefix_len = 0u;
+        size_t i;
+        int rc = -1;
+        int n;
+
+        /* cl.exe /TC treats the bootstrap's .o files as C sources. Use the
+         * matching MSVC linker directly for objects; their CRT directives still apply. */
+        for (i = 0u; cc->bin[i] != '\0'; i += 1u) {
+            if (cc->bin[i] == '/' || cc->bin[i] == '\\') { prefix_len = i + 1u; }
+        }
+        n = snprintf(linker, sizeof(linker), "%.*slink.exe", (int)prefix_len, cc->bin);
+        if (n < 0 || (size_t)n >= sizeof(linker)) { return false; }
+        n = snprintf(out_arg, sizeof(out_arg), "/OUT:%s", out_path);
+        if (n < 0 || (size_t)n >= sizeof(out_arg) || object_count > BOOTSTRAP_MAX_ARGV - 5u) {
+            return false;
+        }
+        argv[argc++] = linker;
+        argv[argc++] = "/NOLOGO";
+        argv[argc++] = out_arg;
+        argv[argc++] = "/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
+        for (i = 0u; i < object_count; i += 1u) { argv[argc++] = objects[i]; }
+        argv[argc] = NULL;
+        if (!os_spawn_capture(argv, false, NULL, 0u, NULL, &rc, false, log_path)) {
+            if (log_path == NULL) {
+                (void)fprintf(stderr, "error[link]: MSVC linker '%s' failed (exit %d) building '%s'\n",
+                              linker, rc, out_path);
+            }
+            return false;
+        }
+        return true;
+    }
+#endif
+    return cc_compile_logged(cc, "-O2", false, NULL, extra_flags, extra_flag_count,
+                             objects, object_count, out_path, log_path);
 }
 
 /* =========================================================================
@@ -1821,7 +1915,8 @@ static bool write_compile_status(
     const ParallelCompileTask *task,
     CompileStatus status,
     uint64_t mblaze_ms,
-    uint64_t cc_ms
+    uint64_t cc_ms,
+    int mblaze_exit
 ) {
     char error[512] = "";
     FILE *f;
@@ -1841,6 +1936,14 @@ static bool write_compile_status(
         if (error[0] == '\0') {
             (void)snprintf(error, sizeof(error), "command failed (see %s)",
                            status == COMPILE_FAIL_MB ? ".mb.err" : ".cc.err");
+#ifdef _WIN32
+            if (status == COMPILE_FAIL_MB && mblaze_exit != -1) {
+                (void)snprintf(error, sizeof(error), "mblaze exited with status 0x%08x (see .mb.err)",
+                               (unsigned int)mblaze_exit);
+            }
+#else
+            (void)mblaze_exit;
+#endif
         }
     }
     f = fopen(task->status_path, "w");
@@ -1898,7 +2001,7 @@ static bool run_single_compile_task(
                 (void)fprintf(stderr, "error[parallel]: mblaze failed on '%s' (exit %d)\n",
                               task->label, rc);
             }
-            return write_compile_status(task, COMPILE_FAIL_MB, mblaze_ms, UINT64_C(0));
+            return write_compile_status(task, COMPILE_FAIL_MB, mblaze_ms, UINT64_C(0), rc);
         }
     }
 
@@ -1936,7 +2039,7 @@ static bool run_single_compile_task(
     return write_compile_status(task,
                                 cc_ok && (!record || os_is_file(task->o_path))
                                     ? COMPILE_PASS_OBJ : COMPILE_FAIL_CC,
-                                mblaze_ms, os_mono_ms() - start_ms);
+                                mblaze_ms, os_mono_ms() - start_ms, -1);
 }
 
 static bool run_parallel_compile_tasks(
@@ -2709,6 +2812,7 @@ static bool run_stage1(
     size_t i;
     uint64_t elapsed_ms = UINT64_C(0);
     char bin_hex[65];
+    bool use_msvc_abi = compiler_uses_msvc_abi(cc);
     bool ok = false;
     size_t passed = 0u, collisions = 0u, compiled_crates = 0u;
     char audit_path[BOOTSTRAP_PATH_CAP];
@@ -2778,6 +2882,7 @@ static bool run_stage1(
         if (n < 0 || (size_t)n >= sizeof(t->o_path)) { goto cleanup; }
 
         t->mblaze_argv[a++] = mblaze_bin;
+        if (use_msvc_abi) { t->mblaze_argv[a++] = "--msvc"; }
         t->mblaze_argv[a++] = "--lib";
         t->mblaze_argv[a++] = "--max-errors";
         t->mblaze_argv[a++] = "1";
@@ -2810,6 +2915,7 @@ static bool run_stage1(
             goto cleanup;
         }
         t->mblaze_argv[a++] = mblaze_bin;
+        if (use_msvc_abi) { t->mblaze_argv[a++] = "--msvc"; }
         t->mblaze_argv[a++] = "--max-errors";
         t->mblaze_argv[a++] = "1";
         t->mblaze_argv[a++] = "--workspace";
@@ -2882,7 +2988,8 @@ static bool run_stage1(
 
     if (mblaze_ddc_cc2 != NULL && mblaze_ddc_cc2[0] != '\0') {
         char ddc_c2[BOOTSTRAP_PATH_CAP];
-        const char *argv_mb2[7];
+        const char *argv_mb2[8];
+        size_t a = 0u;
         uint8_t d1[32];
         uint8_t d2[32];
         char h1[65];
@@ -2892,13 +2999,14 @@ static bool run_stage1(
         if (!path_join2(ddc_c2, sizeof(ddc_c2), obj_dir, "blaze_bootstrap_bin_cc2.c")) {
             goto cleanup;
         }
-        argv_mb2[0] = mblaze_ddc_cc2;
-        argv_mb2[1] = "--workspace";
-        argv_mb2[2] = STAGE1_WS;
-        argv_mb2[3] = STAGE1_ENTRY;
-        argv_mb2[4] = "-o";
-        argv_mb2[5] = ddc_c2;
-        argv_mb2[6] = NULL;
+        argv_mb2[a++] = mblaze_ddc_cc2;
+        if (use_msvc_abi) { argv_mb2[a++] = "--msvc"; }
+        argv_mb2[a++] = "--workspace";
+        argv_mb2[a++] = STAGE1_WS;
+        argv_mb2[a++] = STAGE1_ENTRY;
+        argv_mb2[a++] = "-o";
+        argv_mb2[a++] = ddc_c2;
+        argv_mb2[a] = NULL;
         if (!os_spawn(argv_mb2, false, NULL, 0u, NULL, &rc)) {
             (void)fprintf(stderr, "error[stage1-ddc]: mblaze-cc2 failed on '%s' (exit %d)\n",
                           STAGE1_ENTRY, rc);
@@ -2928,8 +3036,7 @@ static bool run_stage1(
             link_flags[lfc++] = "-fsanitize=address,undefined";
             link_flags[lfc++] = "-fno-sanitize-recover=all";
         }
-        if (!cc_compile_ext(cc, "-O2", false, NULL, link_flags, lfc,
-                            link_objs, task_count, out_stage1_bin)) {
+        if (!cc_link_objects(cc, link_flags, lfc, link_objs, task_count, out_stage1_bin, NULL)) {
             goto cleanup;
         }
     }
@@ -3251,8 +3358,7 @@ static bool run_subset29_smoke(
             link_flags[lfc++] = "-fsanitize=address,undefined";
             link_flags[lfc++] = "-fno-sanitize-recover=all";
         }
-        if (!cc_compile_ext(cc, "-O2", false, NULL, link_flags, lfc,
-                            link_objs, task_count, live_bin)) {
+        if (!cc_link_objects(cc, link_flags, lfc, link_objs, task_count, live_bin, NULL)) {
             goto cleanup;
         }
     }
@@ -3395,6 +3501,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
     char binary_hex[65], tip[65];
     MbBootstrapHop hop;
     FILE *manifest = NULL;
+    bool use_msvc_abi = compiler_uses_msvc_abi(cc);
     bool ok = false;
     int rc = -1;
 
@@ -3438,6 +3545,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
             n = snprintf(t->c_path, sizeof(t->c_path), "%s/%s.c", obj_dir, t->label);
             if (n < 0 || (size_t)n >= sizeof(t->c_path)) { goto cleanup; }
             t->mblaze_argv[a++] = mblaze_bin;
+            if (use_msvc_abi) { t->mblaze_argv[a++] = "--msvc"; }
             t->mblaze_argv[a++] = "--lib";
             t->mblaze_argv[a++] = "--max-errors";
             t->mblaze_argv[a++] = "1";
@@ -3475,6 +3583,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
             n = snprintf(t->c_path, sizeof(t->c_path), "%s/stage1_live_mono.c", obj_dir);
             if (n < 0 || (size_t)n >= sizeof(t->c_path)) { goto cleanup; }
             t->mblaze_argv[a++] = mblaze_bin;
+            if (use_msvc_abi) { t->mblaze_argv[a++] = "--msvc"; }
             t->mblaze_argv[a++] = "--lib";
             t->mblaze_argv[a++] = "--max-errors";
             t->mblaze_argv[a++] = "1";
@@ -3579,8 +3688,8 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
     start = os_mono_ms();
     {
         const char *flags[] = {"-fsanitize=address,undefined", "-fno-sanitize-recover=all"};
-        if (!cc_compile_logged(cc, "-O2", false, NULL, flags, cfg->sanitize ? 2u : 0u,
-                                objects, linked, binary, link_log)) {
+        if (!cc_link_objects(cc, flags, cfg->sanitize ? 2u : 0u,
+                             objects, linked, binary, link_log)) {
             (void)fprintf(stderr, "error[stage1-live]: link failed; see %s\n", link_log);
             goto cleanup;
         }

@@ -26,6 +26,7 @@ static void print_usage(FILE *out) {
                   "  -o <path>            Write generated C99 output to <path> (default: stdout)\n"
                   "  --check              Lex, expand macros, parse, and resolve only\n"
                   "  --lib                Emit library C99 without requiring fn main()\n"
+                  "  --msvc               Use the MSVC C aggregate ABI\n"
                   "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
                   "  --cfg feature=<name> Enable a feature for the input and loaded crates\n"
                   "  --workspace <dir>    Resolve Cargo.toml workspace deps in topological order\n"
@@ -170,6 +171,7 @@ int main(int argc, char **argv) {
     const char *rt_header = "mblaze_rt.h";
     bool check_only = false;
     bool is_lib = false;
+    bool use_msvc_abi = false;
     bool print_graph = false;
     bool all_errors = true;
     bool group_errors = false;
@@ -208,6 +210,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(arg, "--check") == 0) {
             check_only = true;
+            continue;
+        }
+        if (strcmp(arg, "--msvc") == 0) {
+            use_msvc_abi = true;
             continue;
         }
         if (strcmp(arg, "--lib") == 0) {
@@ -593,7 +599,7 @@ int main(int argc, char **argv) {
     if (explicit_crate_name != NULL) {
         root_crate_name = explicit_crate_name;
     }
-    if (!mb_emit_c99(&arena, &prog, rt_header, is_lib,
+    if (!mb_emit_c99(&arena, &prog, rt_header, is_lib, use_msvc_abi,
                      (is_lib && (explicit_crate_name != NULL || has_ws_graph)) ? root_crate_name : NULL,
                      &out_c, stderr)) {
         goto cleanup;

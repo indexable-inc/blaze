@@ -1761,6 +1761,26 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
  * 4. Clocks, entropy, process & telemetry (blaze-sys / meter / trace / spawn)
  * ------------------------------------------------------------------------- */
 
+#if MB_SYS_OS_WINDOWS
+uint32_t mb_sys_qpc_sample(int64_t *ticks_out, int64_t *frequency_out) {
+    LARGE_INTEGER ticks;
+    LARGE_INTEGER frequency;
+    if (ticks_out == NULL || frequency_out == NULL) {
+        return (uint32_t)ERROR_INVALID_PARAMETER;
+    }
+    if (!QueryPerformanceCounter(&ticks) || !QueryPerformanceFrequency(&frequency)) {
+        DWORD error = GetLastError();
+        return (uint32_t)(error != ERROR_SUCCESS ? error : ERROR_INVALID_FUNCTION);
+    }
+    if (ticks.QuadPart < 0 || frequency.QuadPart <= 0) {
+        return (uint32_t)ERROR_INVALID_FUNCTION;
+    }
+    *ticks_out = (int64_t)ticks.QuadPart;
+    *frequency_out = (int64_t)frequency.QuadPart;
+    return (uint32_t)ERROR_SUCCESS;
+}
+#endif
+
 uint64_t mb_sys_mono_ns(void) {
 #if MB_SYS_OS_POSIX
     {
@@ -1771,14 +1791,11 @@ uint64_t mb_sys_mono_ns(void) {
     }
 #elif MB_SYS_OS_WINDOWS
     {
-        LARGE_INTEGER counter;
-        LARGE_INTEGER freq;
-        if (QueryPerformanceCounter(&counter) &&
-            QueryPerformanceFrequency(&freq) &&
-            counter.QuadPart >= 0 &&
-            freq.QuadPart > 0) {
-            uint64_t c = (uint64_t)counter.QuadPart;
-            uint64_t f = (uint64_t)freq.QuadPart;
+        int64_t counter;
+        int64_t freq;
+        if (mb_sys_qpc_sample(&counter, &freq) == ERROR_SUCCESS) {
+            uint64_t c = (uint64_t)counter;
+            uint64_t f = (uint64_t)freq;
             uint64_t sec = c / f;
             uint64_t rem = c % f;
             uint64_t rem_ns = (rem <= UINT64_MAX / MB_SYS_NS_PER_SEC)
@@ -1923,6 +1940,19 @@ static bool mb_sys_fill_urandom(uint8_t *dst, size_t len, MbSysErr *err_out) {
     (void)close(fd);
     mb_sys_set_err(err_out, MB_SYS_OK);
     return true;
+}
+#endif
+
+#if MB_SYS_OS_WINDOWS
+/* Preserve the OS draw even when the bootstrap's own entropy is deterministic. */
+int32_t mb_sys_process_prng(uint8_t *buf, size_t len) {
+    typedef BOOL (WINAPI *ProcessPrngFn)(PBYTE, SIZE_T);
+    HMODULE library = LoadLibraryExW(L"bcryptprimitives.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (library == NULL) { return 0; }
+    ProcessPrngFn draw = (ProcessPrngFn)(void (*)(void))GetProcAddress(library, "ProcessPrng");
+    BOOL result = draw == NULL ? FALSE : draw(buf, len);
+    (void)FreeLibrary(library);
+    return result != FALSE ? 1 : 0;
 }
 #endif
 

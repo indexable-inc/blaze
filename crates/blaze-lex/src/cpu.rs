@@ -1,6 +1,6 @@
 //! The vector path a call runs on, chosen once by the caller and passed in (rule 75).
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 use crate::vector::Avx2;
 
 /// Which of the three paths a call takes. Every path gives the same answer on every input; the
@@ -19,7 +19,7 @@ pub(crate) enum Path {
     /// `core::simd` at 32 lanes inside `#[target_feature(enable = "avx2")]` functions, with
     /// `vpshufb` for the table lookups (`swizzle_dyn` picks its instruction by the crate's
     /// static features, so it cannot see AVX2 enabled per function).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
     Avx2(Avx2),
 }
 
@@ -38,7 +38,7 @@ impl Cpu {
     ///
     /// The CPU this value is used on has AVX2 (for example, `is_x86_feature_detected!("avx2")`
     /// said so): every function that takes this `Cpu` runs AVX2 instructions.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
     pub const unsafe fn avx2_unchecked() -> Cpu {
         // SAFETY: this function's caller promised the CPU has AVX2, which is `Avx2`'s contract.
         let avx2 = unsafe { Avx2::new_unchecked() };
@@ -50,7 +50,7 @@ impl Cpu {
         match self.path {
             Path::Scalar => "scalar",
             Path::Portable => "baseline vectors",
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
             Path::Avx2(_) => "avx2",
         }
     }
@@ -59,7 +59,7 @@ impl Cpu {
     pub fn and_narrower(self) -> impl Iterator<Item = Cpu> {
         let wide = match self.path {
             Path::Scalar | Path::Portable => None,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
             Path::Avx2(_) => Some(self),
         };
         let baseline = match self.path {

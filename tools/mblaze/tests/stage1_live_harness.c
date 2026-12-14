@@ -1,5 +1,7 @@
 /* Native checks for the Stage-1 objects selected by bootstrap.c.
  * The guarded declarations mirror the mblaze C99 ABI of the selected crates.
+ * The emitter erases marker fields for MSVC and uses zero-sized C structs
+ * for GNU-compatible compilers.
  */
 #include "mblaze_core.h"
 #include "mblaze_rt.h"
@@ -441,7 +443,11 @@ static void run_rng(void) {
 #endif
 
 #if MB_HAVE_blaze_reclaim
-typedef struct Slot {
+#if defined(_MSC_VER)
+typedef struct __declspec(align(128)) Slot {
+#else
+typedef struct __attribute__((__aligned__(128))) Slot {
+#endif
     MbAtomicU64 since;
     MbAtomicBool taken;
     MbAtomicUsize parked;
@@ -450,11 +456,15 @@ typedef struct Block {
     Slot slots[128];
     MbAtomicPtr next;
 } Block;
-typedef struct PhantomData__cptr_unit {
-    uint8_t _empty;
-} PhantomData__cptr_unit;
+#if !defined(_MSC_VER)
+__extension__ typedef struct PhantomData__cptr_unit {} PhantomData__cptr_unit;
+#endif
 typedef struct Guard {
+#if defined(_MSC_VER)
+    uint8_t _empty;
+#else
     PhantomData__cptr_unit _thread;
+#endif
 } Guard;
 typedef struct Grace {
     uint64_t _0;
@@ -597,17 +607,25 @@ static void run_int(void) {
 #endif
 
 #if MB_HAVE_blaze_fixed
-typedef struct PhantomData__fnptr_ref_unit_ret_ref_unit {
-    uint8_t _empty;
-} PhantomData__fnptr_ref_unit_ret_ref_unit;
+#if !defined(_MSC_VER)
+__extension__ typedef struct PhantomData__fnptr_ref_unit {} PhantomData__fnptr_ref_unit;
+#endif
 typedef struct brand__Brand {
-    PhantomData__fnptr_ref_unit_ret_ref_unit _0;
+#if defined(_MSC_VER)
+    uint8_t _empty;
+#else
+    PhantomData__fnptr_ref_unit _0;
+#endif
 } brand__Brand;
 brand__Brand blaze_fixed__brand__Brand__of_arena_borrow(void);
 
 static void run_fixed(void) {
     brand__Brand brand = blaze_fixed__brand__Brand__of_arena_borrow();
-    CHECK(brand._0._empty == 0u);
+#if defined(_MSC_VER)
+    CHECK(brand._empty == 0u);
+#else
+    CHECK(sizeof(brand) == 0u);
+#endif
 }
 #endif
 
@@ -639,6 +657,9 @@ typedef struct SpinWait {
 } SpinWait;
 SpinWait blaze_spin__SpinWait__new(void);
 bool blaze_spin__SpinWait__spin(SpinWait *self);
+#if defined(_WIN32)
+void blaze_spin__mb_fn_busy(MbDuration duration);
+#endif
 
 static void run_spin(void) {
     SpinWait spin = blaze_spin__SpinWait__new();
@@ -646,6 +667,20 @@ static void run_spin(void) {
         CHECK(blaze_spin__SpinWait__spin(&spin) && spin.round == round);
     }
     CHECK(!blaze_spin__SpinWait__spin(&spin) && spin.round == 16u);
+#if defined(_WIN32)
+    int64_t ticks;
+    int64_t frequency;
+    uint32_t error = mb_sys_qpc_sample(&ticks, &frequency);
+    CHECK(error == 0u);
+    if (error == 0u) {
+        CHECK(ticks >= 0 && frequency > 0);
+        const uint64_t delay = UINT64_C(1000000);
+        uint64_t start = mb_sys_mono_ns();
+        blaze_spin__mb_fn_busy(MbDuration__from_nanos(delay));
+        uint64_t end = mb_sys_mono_ns();
+        CHECK(end >= start && end - start >= delay);
+    }
+#endif
 }
 #endif
 
@@ -1068,12 +1103,14 @@ typedef struct MbOwnAllocTable {
 struct MbOwnAllocHeader {
     const MbOwnAllocTable *table;
 };
-typedef struct MbOwnPhantomHeader {
-    uint8_t _empty;
-} MbOwnPhantomHeader;
+#if !defined(_MSC_VER)
+__extension__ typedef struct MbOwnPhantomHeader {} MbOwnPhantomHeader;
+#endif
 typedef struct MbOwnAlloc {
     MbOwnNonNullAllocHeader header;
+#if !defined(_MSC_VER)
     MbOwnPhantomHeader borrow;
+#endif
 } MbOwnAlloc;
 
 typedef struct LiveArenaSlab {
@@ -1245,7 +1282,7 @@ static const MbOwnAllocTable g_live_arena_vtable = {
 static MbOwnAlloc live_arena_init(LiveArena *arena) {
     memset(arena, 0, sizeof(*arena));
     arena->header.table = &g_live_arena_vtable;
-    return (MbOwnAlloc){{&arena->header}, {0u}};
+    return (MbOwnAlloc){.header = {&arena->header}};
 }
 
 static void live_arena_destroy(LiveArena *arena) {
@@ -1291,14 +1328,16 @@ typedef struct MbOwnOptionArchetypeHandle {
 typedef struct MbOwnNonNullU64 {
     uint64_t *ptr;
 } MbOwnNonNullU64;
-typedef struct MbOwnPhantomU64 {
-    uint8_t _empty;
-} MbOwnPhantomU64;
+#if !defined(_MSC_VER)
+__extension__ typedef struct MbOwnPhantomU64 {} MbOwnPhantomU64;
+#endif
 typedef struct MbOwnRawPartsU64U32 {
     MbOwnNonNullU64 ptr;
     uint32_t len;
     uint32_t cap;
+#if !defined(_MSC_VER)
     MbOwnPhantomU64 _owns;
+#endif
 } MbOwnRawPartsU64U32;
 typedef struct MbOwnCapVecU64U32 {
     MbOwnRawPartsU64U32 raw;
@@ -2395,20 +2434,24 @@ typedef struct MbIdsIterU64 {
     uint64_t *ptr;
     size_t len;
 } MbIdsIterU64;
-typedef struct MbIdsPhantom {
-    uint8_t _empty;
-} MbIdsPhantom;
+#if !defined(_MSC_VER)
+__extension__ typedef struct MbIdsPhantom {} MbIdsPhantom;
+#endif
 typedef struct MbIdsOnesUsize {
     uint64_t front;
     size_t front_at;
     uint64_t back;
     size_t back_at;
     MbIdsIterU64 middle;
+#if !defined(_MSC_VER)
     MbIdsPhantom index;
+#endif
 } MbIdsOnesUsize;
 typedef struct MbIdsBitsSliceUsize {
     MbSliceConst_u64 words;
+#if !defined(_MSC_VER)
     MbIdsPhantom index;
+#endif
 } MbIdsBitsSliceUsize;
 typedef struct MbIdsOptionUsize {
     uint32_t tag;

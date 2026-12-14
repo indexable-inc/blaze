@@ -3632,6 +3632,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             self.enclosing_blocks.insert(key, (item, scope));
             if matches!(child.detail, ItemDetail::Static { .. }) {
                 self.lower_static_head(key, decl)?;
+                if !self.statics.contains_key(&key) {
+                    self.enclosing_blocks.remove(&key);
+                    continue;
+                }
             } else {
                 let mut params = ParamScope::empty(alloc);
                 if self.lower_fn_head(key, decl, &mut params, &[])?.is_none() {

@@ -2,6 +2,7 @@
 #define MBLAZE_CORE_H
 
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -3965,7 +3966,7 @@ static inline double mb_f64_ceil(double x) {
 }
 
 static inline double mb_f64_sqrt(double x) {
-    if (x <= 0.0 || x != x) { return (x == 0.0) ? 0.0 : (0.0 / 0.0); }
+    if (x <= 0.0 || x != x) { return (x == 0.0) ? 0.0 : NAN; }
     {
         uint64_t u = 0u;
         double g;
@@ -3981,7 +3982,7 @@ static inline double mb_f64_sqrt(double x) {
 }
 
 static inline double mb_f64_ln(double x) {
-    if (x <= 0.0 || x != x) { return (x == 0.0) ? (-1.0 / 0.0) : (0.0 / 0.0); }
+    if (x <= 0.0 || x != x) { return (x == 0.0) ? -INFINITY : NAN; }
     {
         uint64_t u = 0u;
         int exp_i;

@@ -182,6 +182,16 @@ struct Guard {
     value: u32,
 }
 
+trait Value {
+    fn value(&self) -> u32;
+}
+
+impl Value for Guard {
+    fn value(&self) -> u32 {
+        self.value
+    }
+}
+
 // Like LazyProgram, this has a default type and a deferred array field length.
 // Settling the length replays the impl header and must register Drop only once.
 struct CountDrop<'a, T = u8>(&'a mut u32, T, [u8; ENTRIES.len()]);
@@ -443,6 +453,7 @@ fn main() {
     }
     assert!(EMPTY.enabled && table.enabled && !disabled.enabled);
     assert!(GUARD_IS_STRUCT);
+    assert!(<Guard as Value>::value(&Guard { value: 42 }) == 42);
     // type_id_vtable lays out DynMetadata through NonNull<VTable>, whose
     // pointee is an extern type with no ADT definition.
     assert!(const { TypeId::of::<u8>().trait_info_of_trait_type_id(TypeId::of::<dyn Probe>()).is_some() });
