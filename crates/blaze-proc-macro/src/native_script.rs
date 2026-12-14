@@ -1741,15 +1741,17 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     let needs_linker = runs_out_dir || c.sysroot_kind == Sysroot::LinuxHost;
     let linker: &[&str] = if needs_linker { &["bin/ld64.lld", "bin/ld.lld", "bin/lld"] } else { &[] };
     let mut exec = Scratch::new();
-    for name in ["bin/clang-23", "bin/clang", "bin/clang++", "bin/llvm-ar"].iter().chain(linker) {
-        let mut path = guard(CapString::from_str(c.shelf.dir), alloc);
-        path.0.push('/');
-        path.0.push_str(name);
-        // Linux Landlock opens every plan path (`O_PATH`) when building the ruleset; skip shelf
-        // binaries absent on disk (e.g. empty test shelves or platform-specific linkers) without
-        // weakening confinement.
-        if Path::new(path.0.as_str()).exists() {
-            exec.push(path);
+    if !c.shelf.dir.is_empty() {
+        for name in ["bin/clang-23", "bin/clang", "bin/clang++", "bin/llvm-ar"].iter().chain(linker) {
+            let mut path = guard(CapString::from_str(c.shelf.dir), alloc);
+            path.0.push('/');
+            path.0.push_str(name);
+            // Linux Landlock opens every plan path (`O_PATH`) when building the ruleset; skip shelf
+            // binaries absent on disk (e.g. empty test shelves or platform-specific linkers) without
+            // weakening confinement.
+            if Path::new(path.0.as_str()).exists() {
+                exec.push(path);
+            }
         }
     }
     // Each tool and the programs it starts itself (perl's piped `open`: /bin/sh, /bin/bash), at
@@ -1799,7 +1801,9 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     if script.confined.is_none() {
         reads.push(c.package);
     }
-    reads.push(c.shelf.dir);
+    if !c.shelf.dir.is_empty() {
+        reads.push(c.shelf.dir);
+    }
     reads.push(primary_sysroot_read.0.as_str());
     // Linux Landlock split sysroot roots (`<sdk_extra>/include`, `sdk_lib`, `sdk_rpaths`,
     // external `sdk_dynamic_linker`, keyed FHS/GCC files) and staged `clang.cfg` folder
@@ -2010,7 +2014,7 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
             } else if path.starts_with('/')
                 && !path.starts_with(c.package)
                 && !path.starts_with(c.out_dir)
-                && !path.starts_with(c.shelf.dir)
+                && (c.shelf.dir.is_empty() || !path.starts_with(c.shelf.dir))
                 && !c.sysroot_extra_reads.iter().any(|extra| path.starts_with(extra))
             {
                 other_reads += 1;

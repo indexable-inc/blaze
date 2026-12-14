@@ -409,8 +409,6 @@ pub(crate) struct Shared<'f> {
     c_probes: blaze_proc_macro::probe_clang::CProbeSetting,
     /// Blaze front-end `rustc` probe checker + CAS `<store>/probes/` record store (Issue #2909).
     probes: Option<blaze_proc_macro::script_probes::ScriptProbes>,
-    /// The native runner handle (shared via `SharedCommandProbes`), or why the command has none.
-    native: Result<Arc<SharedNativeRun>, &'f str>,
     /// The command resolved no macOS SDK (sdk.rs). A native run's key then holds "no SDK"
     /// ([`sdk_bytes`]), so its refusal is a function of its key: filed as its record, standing
     /// until an SDK resolves, which moves the key. Never a hole, which left tempo's answer
@@ -468,12 +466,15 @@ enum Ignore {
     /// here) is written into [`SetupError::Setting`]: words by design, handed to every `Script`
     /// task, each of which fails with them.
     SaidInSetup,
+    /// Conservative clang-shelf presence probe falls through to standard shelf setup.
+    ClangShelfProbe,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidInSetup => "said-in-setup: the shared setup's refusal borrows inputs that end here; its words go into SetupError::Setting, with which every Script task fails",
+            Ignore::ClangShelfProbe => "clang-shelf-probe: conservative false falls through to standard clang-shelf native runner",
         }
     }
 }
@@ -724,16 +725,15 @@ impl<'f> Scripts<'f> {
         store: &mut dyn Store<'_>,
         tool: blaze_drive::Tool,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
-        workers: u32,
         world: &blaze_world::World<'_>,
         frame: &'f Frame,
     ) -> Result<&'f Shared<'f>, &'f str> {
         if let Some(opened) = self.shared {
             return opened;
         }
-        let _cx = cx.span("scripts: the shared setup opened (the runtime, each side's probe answers, the native runner)");
+        let _cx = cx.span("scripts: the shared setup opened (the runtime and each side's probe answers)");
         self.setups_opened = self.setups_opened.saturating_add(1);
-        let opened = Scripts::open_shared(cx, env, probes, store, tool, scripts_producer, workers, world, self.graph_record, frame).map_err(|error| said(frame, format_args!("{error}")));
+        let opened = Scripts::open_shared(cx, env, probes, store, tool, scripts_producer, world, self.graph_record, frame).map_err(|error| said(frame, format_args!("{error}")));
         self.shared = Some(opened);
         opened
     }
@@ -749,7 +749,6 @@ impl<'f> Scripts<'f> {
         records: &mut dyn Store<'_>,
         tool: blaze_drive::Tool,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
-        workers: u32,
         world: &blaze_world::World<'_>,
         graph_record: &'f [u8],
         frame: &'f Frame,
@@ -769,14 +768,10 @@ impl<'f> Scripts<'f> {
             SetupError::Runtime(crate::work::held_str(text.as_str(), frame))
         })?;
         let host = crate::graph::TRIPLE;
-        // The native runner (pinned clang shelf, resolved SDK/sysroot, fact shim, jobserver) is
-        // opened at most once per command in `SharedCommandProbes` and shared between wave-0
-        // dependency build scripts (`native_module_compile.rs`) and wave-1 workspace `Script`
-        // tasks so both observe the identical toolchain and share one jobserver fifo (Rule 30).
-        let native: Result<Arc<SharedNativeRun>, &'f str> = match probes.native_run(cx, workers) {
-            Ok(run) => Ok(run),
-            Err(error) => Err(crate::work::held_str(error.detail.as_str(), frame)),
-        };
+        // Native runner setup (clang shelf download/verification, jobserver FIFO, fact shim) runs
+        // lazily on the worker thread inside `scripts::run` (never synchronously on the coordinator
+        // thread during `AdmitPipeline`), and skips the 1.83 GiB clang download for pure-Rust
+        // `VerifiedSafe` build scripts (Rule 3, Rule 30, Rule 100).
         let spawn_snapshot = match probes.spawn_setting_snapshot(cx) {
             Ok(spawn) => spawn,
             Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
@@ -818,7 +813,7 @@ impl<'f> Scripts<'f> {
         };
         let producer_hex = crate::producers::proc_macro_compiler_id(scripts_producer);
         let producer_id = crate::work::held_str(producer_hex.as_str(), frame);
-        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, probes: rustc_probes, native, no_sdk, linux_sysroot, producer_id, target: env.target, graph_record }, frame));
+        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, probes: rustc_probes, no_sdk, linux_sysroot, producer_id, target: env.target, graph_record }, frame));
         Ok(shared)
     }
 
@@ -847,7 +842,8 @@ impl<'f> Scripts<'f> {
 /// planned zero `RanAs::Native` build scripts), refuses without touching `/usr/include` or the GCC
 /// runtime directory (preventing redundant recursive sysroot hashing).
 fn linux_native_setting_for_env<'f>(
-    home: &str,
+    shelf_dir: Option<&str>,
+    work_dir: &str,
     linux_sysroot: Result<Option<crate::sdk::ResolvedLinuxHost<'_>>, &str>,
     host: &'f str,
     alloc: Alloc<'f>,
@@ -855,20 +851,30 @@ fn linux_native_setting_for_env<'f>(
 ) -> Result<blaze_proc_macro::native_setting::OwnedNativeSetting<'f>, &'f str> {
     match linux_sysroot {
         Err(why) => Err(crate::work::held_str(why, frame)),
-        Ok(Some(resolved)) => blaze_proc_macro::native_setting::command_native_setting_from_resolved_linux(
-            home,
-            resolved.as_setting(),
-            NATIVE_WORK,
-            host,
-            alloc,
-        )
-        .map_err(|error| {
-            let text = blaze_text::text_in(frame, |out| {
-                use blaze_text::{PutDisplay as _, Writes as _};
-                out.str("the native runner's setting (D112): ").put_display(&error)
-            });
-            crate::work::held_str(text.as_str(), frame)
-        }),
+        Ok(Some(resolved)) => {
+            let built = match shelf_dir {
+                Some(shelf) => blaze_proc_macro::native_setting::native_setting_from_resolved_linux(
+                    shelf,
+                    resolved.as_setting(),
+                    work_dir,
+                    host,
+                    alloc,
+                ),
+                None => blaze_proc_macro::native_setting::native_setting_from_resolved_linux_no_shelf(
+                    resolved.as_setting(),
+                    work_dir,
+                    host,
+                    alloc,
+                ),
+            };
+            built.map_err(|error| {
+                let text = blaze_text::text_in(frame, |out| {
+                    use blaze_text::{PutDisplay as _, Writes as _};
+                    out.str("the native runner's setting (D112): ").put_display(&error)
+                });
+                crate::work::held_str(text.as_str(), frame)
+            })
+        }
         Ok(None) => Err(
             "the native runner's setting (D112): Linux host sysroot was not resolved for this command (no native build script planned)",
         ),
@@ -1151,6 +1157,7 @@ pub(crate) struct SharedCommandProbes {
     rustc_probes: bstd::sync::Once<Result<Option<blaze_proc_macro::script_probes::ScriptProbes>, ProbeSetupError>>,
     spawn_setting: bstd::sync::Once<Result<SpawnSetting, ProbeSetupError>>,
     native_run: bstd::sync::Once<Result<Arc<SharedNativeRun>, ProbeSetupError>>,
+    safe_native_run: bstd::sync::Once<Result<Arc<SharedNativeRun>, ProbeSetupError>>,
     fs_root: bstd::sync::Once<Result<bstd::fs::Dir<bstd::fs::ReadWrite>, ProbeSetupError>>,
     /// Dependency-probe identity published by the completed `check` (or pinned certificate),
     /// reused by start-time proc-macro runners (`RunProcs` via `Standing`) so `run`/`test`/`export`
@@ -1169,6 +1176,7 @@ impl SharedCommandProbes {
             rustc_probes: bstd::sync::Once::new("command.rustc_probes"),
             spawn_setting: bstd::sync::Once::new("command.spawn_setting"),
             native_run: bstd::sync::Once::new("command.native_run"),
+            safe_native_run: bstd::sync::Once::new("command.safe_native_run"),
             fs_root: bstd::sync::Once::new("command.fs_root"),
             checked_dep_probe_hex: CheckedHexSlot::new(),
             #[cfg(test)]
@@ -1183,6 +1191,7 @@ impl SharedCommandProbes {
             rustc_probes: bstd::sync::Once::new("command.rustc_probes"),
             spawn_setting: bstd::sync::Once::new("command.spawn_setting"),
             native_run: bstd::sync::Once::new("command.native_run"),
+            safe_native_run: bstd::sync::Once::new("command.safe_native_run"),
             fs_root: bstd::sync::Once::new("command.fs_root"),
             checked_dep_probe_hex: CheckedHexSlot::new(),
             plant,
@@ -1216,6 +1225,16 @@ impl SharedCommandProbes {
     #[cfg(test)]
     pub(crate) fn spawn_setting_initialized(&self) -> bool {
         self.spawn_setting.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_run_initialized(&self) -> bool {
+        self.native_run.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn safe_native_run_initialized(&self) -> bool {
+        self.safe_native_run.get().is_some()
     }
 }
 
@@ -1298,7 +1317,7 @@ impl<'a> CommandProbes<'a> {
         let slot = self
             .inner
             .native_run
-            .get_or_make(cx, |_cx| Ok::<_, core::convert::Infallible>(open_native_run(self.env, self.sdk, workers, fs_root, shared)))
+            .get_or_make(cx, |_cx| Ok::<_, core::convert::Infallible>(open_native_run(self.env, self.sdk, workers, fs_root, shared, true)))
             .map_err(|error| {
                 let mut msg = blaze_own::String::from_str_in("opening command native runner: ", shared);
                 let err_s = error.to_string();
@@ -1309,6 +1328,47 @@ impl<'a> CommandProbes<'a> {
             Ok(run) => Ok(Arc::clone(run)),
             Err(err) => Err(err.duplicate()),
         }
+    }
+
+    /// Lazily opens a [`SharedNativeRun`] for a build script:
+    /// - Reuses the full clang-shelf runner if already opened or if the pinned clang shelf is
+    ///   already unpacked on disk under `HomeRoot`.
+    /// - When `can_skip_clang_shelf` is `true` (pure-Rust `VerifiedSafe` build script with zero
+    ///   C-toolchain closure or host tools) and the 1.83 GiB clang archive is not yet unpacked,
+    ///   opens a lightweight clang-free runner (`shelf = ""`) with zero download (Rule 3, Rule 30).
+    pub(crate) fn native_run_for_script(
+        &self,
+        cx: &Cx,
+        workers: u32,
+        can_skip_clang_shelf: bool,
+    ) -> Result<Arc<SharedNativeRun>, ProbeSetupError> {
+        if let Some(Ok(run)) = self.inner.native_run.get() {
+            return Ok(Arc::clone(run));
+        }
+        if can_skip_clang_shelf
+            && self.env.home_root().is_some_and(|hr| !clang_shelf_dir_present(&hr.store_dir(), crate::graph::TRIPLE))
+        {
+            let shared = self.env.heap.shared();
+            let fs_root = self.fs_root(cx)?;
+            let slot = self
+                .inner
+                .safe_native_run
+                .get_or_make(cx, |_cx| {
+                    Ok::<_, core::convert::Infallible>(open_native_run(self.env, self.sdk, workers, fs_root, shared, false))
+                })
+                .map_err(|error| {
+                    let msg = blaze_text::text_in(shared, |out| {
+                        use blaze_text::{PutDisplay as _, Writes as _};
+                        out.str("opening safe command native runner: ").put_display(&error)
+                    });
+                    ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg)
+                })?;
+            return match slot {
+                Ok(run) => Ok(Arc::clone(run)),
+                Err(err) => Err(err.duplicate()),
+            };
+        }
+        self.native_run(cx, workers)
     }
 
     /// Overrides the macOS SDK snapshot carried by this probe handle (used by start-time
@@ -1327,15 +1387,15 @@ impl<'a> CommandProbes<'a> {
         Self { reuse_checked_dep_probes: true, ..self }
     }
 
-    /// Lazily opens and shares the single command-level `CProbeSetting` (`Ok(None)` when `HOME`
-    /// is unset).
+    /// Lazily opens and shares the single command-level `CProbeSetting` (`Ok(None)` when neither
+    /// `BLAZE_HOME` nor `HOME` is set).
     pub(crate) fn c_probes(
         &self,
         cx: &Cx,
     ) -> Result<Option<blaze_proc_macro::probe_clang::CProbeSetting>, ProbeSetupError> {
         self.c_probes_with(cx, |cx| {
-            self.env.home.map(|home| {
-                open_c_probes_with_sdk(cx, self.env, self.sdk, home, crate::graph::TRIPLE, self.env.heap.alloc())
+            self.env.home_root().map(|home_root| {
+                open_c_probes_with_sdk(cx, self.env, self.sdk, home_root, crate::graph::TRIPLE, self.env.heap.alloc())
             })
         })
     }
@@ -1535,17 +1595,57 @@ impl<'a> CommandProbes<'a> {
     }
 }
 
+pub(crate) fn clang_shelf_dir_present(store_dir: &Path, host: &str) -> bool {
+    let Some(sha256) = blaze_proc_macro::probe_clang::active_clang_pin(host) else {
+        return false;
+    };
+    let mut hex = [0u8; 64];
+    for (i, &b) in sha256.iter().enumerate() {
+        let hi = b >> 4;
+        let lo = b & 15;
+        hex[2 * i] = if hi < 10 { b'0' + hi } else { b'a' + (hi - 10) };
+        hex[2 * i + 1] = if lo < 10 { b'0' + lo } else { b'a' + (lo - 10) };
+    }
+    let hex_str = match core::str::from_utf8(&hex) {
+        Ok(s) => s,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::ClangShelfProbe);
+            return false;
+        }
+    };
+    store_dir.join("toolchain").join("clang").join(hex_str).is_dir()
+}
+
 fn open_native_run(
     env: &FetchEnv<'_>,
     sdk: Result<blaze_apple_sdk::Sdk<'_>, blaze_apple_sdk::SdkRefused<'_>>,
     workers: u32,
     fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
     shared: blaze_own::SharedAlloc<'static>,
+    require_clang_shelf: bool,
 ) -> Result<Arc<SharedNativeRun>, ProbeSetupError> {
-    let Some(home) = env.home else {
+    let Some(home_root) = env.home_root() else {
         return Err(ProbeSetupError::from_str(
             ProbeErrorKind::NativeRunOpen,
-            "HOME is not set: the native runner's clang shelf and work folder are under it",
+            "BLAZE_HOME and HOME are not set: the native runner's clang shelf and work folder are under them",
+            shared,
+        ));
+    };
+    let store_dir = home_root.store_dir();
+    let shelf_root_path = store_dir.join("toolchain").join("clang");
+    let Some(shelf_root_str) = shelf_root_path.to_str() else {
+        return Err(ProbeSetupError::from_str(
+            ProbeErrorKind::NativeRunOpen,
+            "the native runner's clang shelf root path is not UTF-8",
+            shared,
+        ));
+    };
+    let work_leaf = if require_clang_shelf { NATIVE_WORK } else { "native-safe" };
+    let work_path = store_dir.join("native-work").join(work_leaf);
+    let Some(work_str) = work_path.to_str() else {
+        return Err(ProbeSetupError::from_str(
+            ProbeErrorKind::NativeRunOpen,
+            "the native runner's work folder path is not UTF-8",
             shared,
         ));
     };
@@ -1565,17 +1665,15 @@ fn open_native_run(
         ));
     };
     let ensure_shelf = || {
-        blaze_proc_macro::clang_shelf::ensure_clang_shelf(
-            blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
-                home,
-                host,
-                mode: env.shelf_mode,
-                tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
-                    cert_file: env.cert_file,
-                    cert_dir: env.cert_dir,
-                },
-                heap: env.heap,
+        blaze_proc_macro::clang_shelf::ensure_clang_shelf_at_root(
+            shelf_root_str,
+            host,
+            env.shelf_mode,
+            blaze_proc_macro::clang_shelf::TlsCertPlaces {
+                cert_file: env.cert_file,
+                cert_dir: env.cert_dir,
             },
+            env.heap,
             None,
         )
     };
@@ -1588,13 +1686,32 @@ fn open_native_run(
                 return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, text.as_str(), shared));
             }
             Ok(sdk) => {
-                if let Err(error) = ensure_shelf() {
-                    let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
-                    let err_s = error.to_string();
-                    msg.push_str(err_s.as_str());
-                    return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
-                }
-                match blaze_proc_macro::native_setting::command_native_setting(home, sdk.folder(), NATIVE_WORK, host, scratch_alloc) {
+                let built = if require_clang_shelf {
+                    let ensured = match ensure_shelf() {
+                        Ok(ensured) => ensured,
+                        Err(error) => {
+                            let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
+                            let err_s = error.to_string();
+                            msg.push_str(err_s.as_str());
+                            return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+                        }
+                    };
+                    blaze_proc_macro::native_setting::native_setting(
+                        ensured.shelf_dir(),
+                        sdk.folder(),
+                        work_str,
+                        host,
+                        scratch_alloc,
+                    )
+                } else {
+                    blaze_proc_macro::native_setting::native_setting_no_shelf(
+                        sdk.folder(),
+                        work_str,
+                        host,
+                        scratch_alloc,
+                    )
+                };
+                match built {
                     Ok(owned) => owned,
                     Err(error) => {
                         let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
@@ -1606,15 +1723,27 @@ fn open_native_run(
             }
         },
         Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::LinuxHost)) => {
-            if let Ok(Some(_)) = env.linux_sysroot {
-                if let Err(error) = ensure_shelf() {
-                    let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
-                    let err_s = error.to_string();
-                    msg.push_str(err_s.as_str());
-                    return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+            let ensured_shelf = if require_clang_shelf && matches!(env.linux_sysroot, Ok(Some(_))) {
+                match ensure_shelf() {
+                    Ok(ensured) => Some(ensured),
+                    Err(error) => {
+                        let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
+                        let err_s = error.to_string();
+                        msg.push_str(err_s.as_str());
+                        return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+                    }
                 }
-            }
-            match linux_native_setting_for_env(home, env.linux_sysroot, host, scratch_alloc, &scratch) {
+            } else {
+                None
+            };
+            match linux_native_setting_for_env(
+                ensured_shelf.as_ref().map(|e| e.shelf_dir()),
+                work_str,
+                env.linux_sysroot,
+                host,
+                scratch_alloc,
+                &scratch,
+            ) {
                 Ok(owned) => owned,
                 Err(why) => return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, why, shared)),
             }
@@ -1625,13 +1754,22 @@ fn open_native_run(
                 TargetSysrootKind::CrossPinned(cross_target) => (cross_target, None),
                 TargetSysrootKind::Host(_) => unreachable!(),
             };
-            if let Err(error) = ensure_shelf() {
-                let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
-                let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
-                msg.push_str(err_s.as_str());
-                return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
-            }
+            let ensured_shelf = if require_clang_shelf {
+                match ensure_shelf() {
+                    Ok(ensured) => Some(ensured),
+                    Err(error) => {
+                        let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
+                        let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
+                        msg.push_str(err_s.as_str());
+                        return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+                    }
+                }
+            } else {
+                None
+            };
+            let cross_home = env.home;
             if env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
+                && let Some(home) = cross_home
                 && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, sysroot_target).is_ok()
                 && let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
                     blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
@@ -1655,7 +1793,7 @@ fn open_native_run(
             let (sysroot_path, observed_sha256, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
                 sysroot_target,
                 env.target_sysroot_env,
-                Some(home),
+                cross_home,
                 scratch_alloc,
             ) {
                 Ok(found) => found,
@@ -1677,13 +1815,22 @@ fn open_native_run(
                     return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, msg.as_str(), shared));
                 }
             };
-            match blaze_proc_macro::native_setting::command_native_setting_for_pinned(
-                home,
-                &verified,
-                NATIVE_WORK,
-                host,
-                scratch_alloc,
-            ) {
+            let built = match ensured_shelf.as_ref() {
+                Some(ensured) => blaze_proc_macro::native_setting::native_setting_for_pinned(
+                    ensured.shelf_dir(),
+                    &verified,
+                    work_str,
+                    host,
+                    scratch_alloc,
+                ),
+                None => blaze_proc_macro::native_setting::native_setting_for_pinned_no_shelf(
+                    &verified,
+                    work_str,
+                    host,
+                    scratch_alloc,
+                ),
+            };
+            match built {
                 Ok(owned) => owned,
                 Err(error) => {
                     let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
@@ -1800,23 +1947,39 @@ fn encode_sdk_hex<'a>(
     Some((sdk.folder(), id_str))
 }
 
-/// Opens the command's hermetic C compiler probe setting (`probe_clang::open_command_c_probes`)
-/// for `host`, encoding any resolved Apple SDK identity into the `(folder, hex_id)` pair.
+/// Opens the command's hermetic C compiler probe setting (`probe_clang::open_command_c_probes_at_root`)
+/// for `host`, honoring `HomeRoot` (`$BLAZE_HOME` or `<home>/.blaze`) and encoding any resolved
+/// Apple SDK identity into the `(folder, hex_id)` pair.
 /// Called lazily at most once per command through [`SharedCommandProbes`] (rule 30).
 fn open_c_probes_with_sdk(
     cx: &Cx,
     env: &FetchEnv<'_>,
     sdk: Result<blaze_apple_sdk::Sdk<'_>, blaze_apple_sdk::SdkRefused<'_>>,
-    home: &str,
+    home_root: crate::store::HomeRoot<'_>,
     host: &str,
     alloc: Alloc<'_>,
 ) -> blaze_proc_macro::probe_clang::CProbeSetting {
+    let (home_parent, home_leaf) = match home_root.split_for_fs() {
+        Ok(pair) => pair,
+        Err(error) => {
+            let msg = blaze_text::text_in(env.heap.shared(), |out| {
+                use blaze_text::{PutDisplay as _, Writes as _};
+                out.str("c-probe home root: ").put_display(&error)
+            });
+            return blaze_proc_macro::probe_clang::CProbeSetting::Unavailable(
+                blaze_own::Arc::from_str_in(msg.as_str(), env.heap.shared()),
+            );
+        }
+    };
+    let store_dir = home_root.store_dir();
     let mut sdk_hex = [0u8; blaze_apple_sdk::SdkId::KEY_LEN * 2];
     let sdk_pair = encode_sdk_hex(sdk, &mut sdk_hex);
-    blaze_proc_macro::probe_clang::open_command_c_probes_with_shelf(
+    blaze_proc_macro::probe_clang::open_command_c_probes_at_root(
         cx,
         &env.fs,
-        home,
+        home_parent,
+        home_leaf,
+        &store_dir,
         host,
         sdk_pair,
         env.shelf_mode,
@@ -1856,6 +2019,10 @@ enum Files<'j> {
 pub(crate) struct ScriptJob<'j> {
     name: Name,
     shared: &'j Shared<'j>,
+    /// Command-level lazy probe/native-runner handle resolved on the worker thread so
+    /// `AdmitPipeline` never blocks synchronously on clang shelf downloads or jobserver setup.
+    probes: CommandProbes<'j>,
+    workers: u32,
     script: UnitId,
     /// The side of the crates that read it: a macro-side run has TARGET [`MACRO_TARGET`].
     side: Side,
@@ -2000,7 +2167,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     scripts: &mut Option<Result<Scripts<'f>, &'f str>>,
     names: &mut Option<crate::names::Names<'f>>,
     env: &FetchEnv<'_>,
-    probes: CommandProbes<'_>,
+    probes: CommandProbes<'j>,
     planned_script_probes: &[(ContentId, crate::engine_scripts::PlannedProbe)],
     tool: blaze_drive::Tool,
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
@@ -2185,7 +2352,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     };
     // The first job made ready opens what the pool shares; a job that only asked for inputs
     // (above) opened none.
-    let shared = match scripts.shared(&cx, env, probes, store, tool, scripts_producer, workers, world, frame) {
+    let shared = match scripts.shared(&cx, env, probes, store, tool, scripts_producer, world, frame) {
         Ok(shared) => shared,
         Err(words) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{words}")), hole: true }),
     };
@@ -2243,7 +2410,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(folded) => folded,
         Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
     };
-    Ok(Prepared::Ready(ScriptJob { name: task.name, shared, script, side, cfg, files, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest }))
+    Ok(Prepared::Ready(ScriptJob { name: task.name, shared, probes, workers, script, side, cfg, files, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest }))
 }
 
 /// Folds the dependency build-script probe identity digest into `deps_digest` when `script`'s
@@ -2379,17 +2546,6 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         Ok(served) => served,
         Err(ran) => return ran,
     };
-    // The one choice point (D112 / D175 zero-Wasm), before anything runs: a script placed native
-    // needs the command's native setting, or fails naming why it has none.
-    let runner = blaze_proc_macro::native_unit::placed_in_store(&shared.store, graph, job.script, MODE, crate::graph::TRIPLE, alloc);
-    let ran_as = RanAs::of(&runner);
-    let native = match (runner, &shared.native) {
-        // No SDK: a function of the run's key, which holds "no SDK" ([`Shared::no_sdk`]), so
-        // filed. An SDK and the setting still refused (its shelf, its fact shim): a fact of the
-        // machine no key holds yet, so a hole, asked again next command.
-        (Runner::Native { .. }, Err(why)) => return failed("a native build script with no native setting", format_args!("the build script of {package} runs native (D112): {why}"), !shared.no_sdk),
-        (Runner::Native { .. }, Ok(native)) => Some(native.setting()),
-    };
     let files_digest = match (&job.files, shared.checkout) {
         (Files::Member { dir } | Files::External { dir }, crate::engine_script_reads::Served::Root(checkout)) => {
             let pkg_dir = if dir.is_empty() { checkout.path().to_path_buf() } else { checkout.path().join(dir) };
@@ -2404,6 +2560,30 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         }
         _ => None,
     };
+    // The one choice point (D112 / D175 zero-Wasm), opened lazily on the worker thread so
+    // `AdmitPipeline` never blocks on clang shelf downloads, and skipping the 1.83 GiB clang
+    // archive altogether for statically verified pure-Rust build scripts (Rule 3, Rule 30).
+    let runner = blaze_proc_macro::native_unit::placed_in_store(&shared.store, graph, job.script, MODE, crate::graph::TRIPLE, alloc);
+    let ran_as = RanAs::of(&runner);
+    let can_skip_clang_shelf = blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
+        &shared.store,
+        graph,
+        job.script,
+        crate::graph::TRIPLE,
+        files_digest.as_deref(),
+        Some(shared.producer_id),
+        alloc,
+    );
+    let native_run = match runner {
+        Runner::Native { .. } => match job.probes.native_run_for_script(cx, job.workers, can_skip_clang_shelf) {
+            // No SDK: a function of the run's key, which holds "no SDK" ([`Shared::no_sdk`]), so
+            // filed. An SDK and the setting still refused (its shelf, its fact shim): a fact of the
+            // machine no key holds yet, so a hole, asked again next command.
+            Err(why) => return failed("a native build script with no native setting", format_args!("the build script of {package} runs native (D112): {why}"), !shared.no_sdk),
+            Ok(native) => Some(native),
+        },
+    };
+    let native = native_run.as_deref().map(SharedNativeRun::setting);
     let script_target = match job.side {
         Side::Target => shared.target.as_str(),
         Side::Macro => crate::graph::TRIPLE,

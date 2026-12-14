@@ -303,9 +303,10 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
         std::process::id(),
         0u32
     ));
-    let _ = std::fs::remove_dir_all(&cross_root);
-    std::fs::create_dir_all(cross_root.join("include")).expect("create cross include dir");
-    std::fs::write(cross_root.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("write features.h");
+    use std::fs;
+    let _ = fs::remove_dir_all(&cross_root);
+    fs::create_dir_all(cross_root.join("include")).expect("create cross include dir");
+    fs::write(cross_root.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("write features.h");
     let cross_root_str = cross_root.to_str().expect("utf8 cross_root");
     env.target_sysroot_env = Some(cross_root_str);
     assert!(
@@ -316,13 +317,14 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
         "cross-target with BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU must key by NativeSysrootId::Pinned"
     );
     drop(env);
-    let _ = std::fs::remove_dir_all(&cross_root);
+    let _ = fs::remove_dir_all(&cross_root);
 
     // Commands that did not resolve a Linux host sysroot leave `env.linux_sysroot = Ok(None)`:
     // `linux_native_setting_for_env` MUST refuse immediately without touching `/usr/include`.
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
     let deferred_err = super::linux_native_setting_for_env(
-        "/nonexistent-home",
+        Some("/nonexistent-shelf"),
+        "/nonexistent-work",
         Ok(None),
         LINUX_HOST,
         blaze_own::testing::heap().alloc(),
@@ -332,6 +334,120 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
     assert!(
         deferred_err.contains("Linux host sysroot was not resolved"),
         "unexpected deferred error: {deferred_err}"
+    );
+}
+
+/// Wave 26A causal regression (Rule 23, Rule 30):
+/// 1. `CommandProbes::c_probes` and `CommandProbes::native_run_for_script` honor `BLAZE_HOME`
+///    even when `HOME` is unset or points elsewhere (fixing the `BLAZE_HOME` vs `HOME/.blaze`
+///    split-brain that caused 1.83 GiB redundant clang downloads).
+/// 2. `native_run_for_script(can_skip_clang_shelf = true)` opens a lightweight clang-free
+///    `safe_native_run` (`shelf == ""`) in Offline mode without touching or downloading any
+///    clang archive when no shelf is unpacked, leaving `native_run_initialized() == false`.
+#[cfg(target_os = "linux")]
+#[test]
+fn scripts_native_run_honors_blaze_home_and_skips_clang_shelf_for_verified_safe() {
+
+    let tmp = blaze_core::temp::TempDir::for_test("blaze-w26a-safe-native-");
+    let bhome = tmp.path().join("custom-bhome");
+    let fake_sdk = tmp.path().join("fake-sysroot");
+    let fake_exe = tmp.path().join("bin");
+    std::fs::create_dir_all(&bhome).expect("bhome");
+    std::fs::create_dir_all(fake_sdk.join("include")).expect("fake-sdk/include");
+    std::fs::write(fake_sdk.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("features.h");
+    std::fs::create_dir_all(&fake_exe).expect("fake-exe");
+    std::fs::write(fake_exe.join(blaze_build_script::fact_shim::SHIM_NAME), b"#!/bin/sh\n").expect("shim");
+
+    let frame = bstd::mem::Frame::with_reserve(2 << 20, bstd::mem::Tag::Other).expect("frame");
+    let heap = blaze_own::testing::heap();
+    let io = bstd::io::Io::native(bstd::io::NativeWorld {
+        root: tmp.path(),
+        threads: 1,
+        env: bstd::env::Vars::given(Default::default()),
+        args: bstd::args::ArgList::given(Default::default()),
+        host_name: Default::default(),
+        seed: Some(26),
+        above: 0,
+        limits: bstd::io::Limits::USUAL,
+    })
+    .expect("native io");
+    let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
+    let bhome_str = bhome.to_str().expect("utf8 bhome");
+    let exe_str = fake_exe.to_str().expect("utf8 exe");
+    let sdk_str = fake_sdk.to_str().expect("utf8 sdk");
+
+    let resolved_linux = crate::sdk::linux_host_with_id(
+        Ok(Some(crate::sdk::LinuxHostSysroot {
+            dir: sdk_str,
+            lib_dir: None,
+            dynamic_linker: None,
+            rpaths: &[],
+        })),
+        heap.alloc(),
+        &frame,
+    )
+    .expect("resolve fake linux sysroot");
+
+    let env = crate::fetch::FetchEnv {
+        clock: io.need_clock().expect("clock"),
+        checkout: "",
+        served: crate::engine_script_reads::Served::Simulated,
+        cert_file: None,
+        cert_dir: None,
+        rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+        home: None,
+        blaze_home: Some(bhome_str),
+        cargo_home: None,
+        start: None,
+        toolchain: blaze_toolchain::PINNED,
+        fs: io.need_fs().expect("fs"),
+        sdk: crate::sdk::NONE_IN_TESTS,
+        linux_sysroot: Ok(resolved_linux),
+        linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
+        exe_dir: Ok(exe_str),
+        lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+        shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+        target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),
+        target_given: false,
+        target_sysroot_env: None,
+        heap,
+    };
+
+    let holder = super::SharedCommandProbes::new();
+    let probes = holder.with_env(&env);
+
+    // 1. `c_probes` honors `BLAZE_HOME` even when `HOME` is `None`.
+    let cp = probes.c_probes(&cx).expect("c_probes succeeds");
+    assert!(cp.is_some(), "c_probes must resolve via BLAZE_HOME when HOME is None");
+
+    // 2. Pure-Rust `VerifiedSafe` script (`can_skip_clang_shelf = true`) opens `safe_native_run`
+    //    with `shelf == ""` and ZERO clang shelf present under `bhome` in Offline mode.
+    let safe = probes
+        .native_run_for_script(&cx, 2, true)
+        .expect("VerifiedSafe script must open clang-free native runner in Offline mode");
+    let setting = safe.setting();
+    bstd::test::assert_eq!(setting.shelf, "");
+    assert!(
+        setting.work.starts_with(bhome_str),
+        "native work folder `{}` must live under BLAZE_HOME `{bhome_str}`",
+        setting.work
+    );
+    assert!(holder.safe_native_run_initialized());
+    assert!(
+        !holder.native_run_initialized(),
+        "full clang-shelf native_run must remain uninitialized when only VerifiedSafe scripts ran"
+    );
+
+    // 3. Control: requesting a full C-toolchain script (`can_skip_clang_shelf = false`) in
+    //    Offline mode without an unpacked clang shelf MUST fail loudly (Rule 3).
+    let full_err = probes
+        .native_run_for_script(&cx, 2, false)
+        .err()
+        .expect("non-safe script without clang shelf must fail loudly in Offline mode");
+    assert!(
+        full_err.detail.as_str().contains(bhome_str) || full_err.detail.as_str().contains("offline") || full_err.detail.as_str().contains("Offline"),
+        "full native_run error should reference BLAZE_HOME or offline mode: {}",
+        full_err.detail.as_str()
     );
 }
 

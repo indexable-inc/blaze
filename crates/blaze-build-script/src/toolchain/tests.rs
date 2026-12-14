@@ -262,6 +262,34 @@ fn c_env_includes_step_a_determinism_vars_sorted() {
     assert_eq!(crate::c_tasks_tree::FIXED_ENV, DETERMINISTIC_SCRIPT_ENV);
 }
 
+/// Pure-Rust `VerifiedSafe` build scripts running without an unpacked Clang shelf (`shelf.dir == ""`)
+/// must omit `CC`/`CXX`/`AR`/`CFLAGS`/`CXXFLAGS`/`LIBCLANG_PATH`/`BINDGEN_EXTRA_CLANG_ARGS`
+/// while preserving all Step-A determinism variables sorted (Wave 26A).
+#[test]
+fn c_env_empty_shelf_omits_clang_vars_and_keeps_determinism_vars() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let c = CInputs {
+        shelf: Shelf { dir: "", clang_major: "23" },
+        sysroot_kind: Sysroot::LinuxHost,
+        sysroot: "/usr",
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
+        out_dir: "/o",
+        package: "/p",
+        seen: blaze_expand::seen::SeenRoot::Package,
+        macos_min: "11.0",
+    };
+    let env = c_env(&c, alloc);
+    assert!(env.windows(2).all(|w| w[0].0.as_str() < w[1].0.as_str()));
+    let get = |k: &str| env.iter().find(|(name, _)| name.as_str() == k).map(|(_, v)| v.as_str());
+    for omitted in ["AR", "BINDGEN_EXTRA_CLANG_ARGS", "CC", "CCC_OVERRIDE_OPTIONS", "CFLAGS", "CXX", "CXXFLAGS", "LIBCLANG_PATH"] {
+        assert_eq!(get(omitted), None, "empty shelf must not emit {omitted}");
+    }
+    for (k, v) in DETERMINISTIC_SCRIPT_ENV {
+        assert_eq!(get(k), Some(v), "empty shelf must still emit {k}={v}");
+    }
+}
+
 /// Every build script is placed natively across `Check`, `Build`, and `Run`, preserving its
 /// closure's `because` unit.
 #[test]

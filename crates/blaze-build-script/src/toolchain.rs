@@ -1021,49 +1021,56 @@ pub const DETERMINISTIC_SCRIPT_ENV: [(&str, &str); 5] = [
 /// it ([`depfile_reads`]), which the runner reads into the read list and removes. Sorted by name.
 pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AString<'a>)> {
     let text = |parts: &[&str]| join_output(parts, alloc);
-    let [clang, clangxx, ar] = c.shelf.programs(alloc);
     let mut env: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
     let mut put = |k: &str, v: AString<'a>| env.push((text(&[k]), v));
-    match c.sysroot_kind {
-        Sysroot::MacosSdk => {
-            let flags = text(&[
-                "-isysroot ",
-                c.sysroot,
-                " -ffile-prefix-map=",
-                c.out_dir,
-                "=/out -ffile-prefix-map=",
-                c.package,
-                "=",
-                c.seen.mount(),
-                " -fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument",
-            ]);
-            put("AR", ar);
-            // D112 N5: libclang in the script's process finds no builtin headers by itself.
-            put("BINDGEN_EXTRA_CLANG_ARGS", text(&["-isysroot ", c.sysroot, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
-            put("CC", clang);
-            put("CFLAGS", flags.clone_in(alloc));
-            put("CXX", clangxx);
-            put("CXXFLAGS", flags);
-            put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
-            put("MACOSX_DEPLOYMENT_TARGET", text(&[c.macos_min]));
-            put("SDKROOT", text(&[c.sysroot]));
-        }
-        Sysroot::LinuxHost | Sysroot::Pinned { .. } => {
-            // Keep `CFLAGS`/`CXXFLAGS` 100% host-path-free on Linux: sysroot, `-resource-dir`,
-            // `-ffile-prefix-map`, and split NixOS link flags live in `c.linux_clang_cfg` applied
-            // via `CCC_OVERRIDE_OPTIONS` (Rule 25, Rule 30).
-            let flags = text(&["-fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument"]);
-            let sysroot_prefix = linux_sysroot_prefix(c.sysroot);
-            put("AR", ar);
-            put("BINDGEN_EXTRA_CLANG_ARGS", text(&["--sysroot=", sysroot_prefix, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
-            put("CC", clang);
-            if let Some(cfg_path) = c.linux_clang_cfg {
-                put("CCC_OVERRIDE_OPTIONS", linux_clang_override_options(cfg_path, alloc));
+    if !c.shelf.dir.is_empty() {
+        let [clang, clangxx, ar] = c.shelf.programs(alloc);
+        match c.sysroot_kind {
+            Sysroot::MacosSdk => {
+                let flags = text(&[
+                    "-isysroot ",
+                    c.sysroot,
+                    " -ffile-prefix-map=",
+                    c.out_dir,
+                    "=/out -ffile-prefix-map=",
+                    c.package,
+                    "=",
+                    c.seen.mount(),
+                    " -fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument",
+                ]);
+                put("AR", ar);
+                // D112 N5: libclang in the script's process finds no builtin headers by itself.
+                put("BINDGEN_EXTRA_CLANG_ARGS", text(&["-isysroot ", c.sysroot, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
+                put("CC", clang);
+                put("CFLAGS", flags.clone_in(alloc));
+                put("CXX", clangxx);
+                put("CXXFLAGS", flags);
+                put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
+                put("MACOSX_DEPLOYMENT_TARGET", text(&[c.macos_min]));
+                put("SDKROOT", text(&[c.sysroot]));
             }
-            put("CFLAGS", flags.clone_in(alloc));
-            put("CXX", clangxx);
-            put("CXXFLAGS", flags);
-            put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
+            Sysroot::LinuxHost | Sysroot::Pinned { .. } => {
+                // Keep `CFLAGS`/`CXXFLAGS` 100% host-path-free on Linux: sysroot, `-resource-dir`,
+                // `-ffile-prefix-map`, and split NixOS link flags live in `c.linux_clang_cfg` applied
+                // via `CCC_OVERRIDE_OPTIONS` (Rule 25, Rule 30).
+                let flags = text(&["-fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument"]);
+                let sysroot_prefix = linux_sysroot_prefix(c.sysroot);
+                put("AR", ar);
+                put("BINDGEN_EXTRA_CLANG_ARGS", text(&["--sysroot=", sysroot_prefix, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
+                put("CC", clang);
+                if let Some(cfg_path) = c.linux_clang_cfg {
+                    put("CCC_OVERRIDE_OPTIONS", linux_clang_override_options(cfg_path, alloc));
+                }
+                put("CFLAGS", flags.clone_in(alloc));
+                put("CXX", clangxx);
+                put("CXXFLAGS", flags);
+                put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
+            }
+        }
+    } else if matches!(c.sysroot_kind, Sysroot::MacosSdk) {
+        put("MACOSX_DEPLOYMENT_TARGET", text(&[c.macos_min]));
+        if !c.sysroot.is_empty() {
+            put("SDKROOT", text(&[c.sysroot]));
         }
     }
     for (k, v) in DETERMINISTIC_SCRIPT_ENV {

@@ -280,6 +280,17 @@ enum ModuleJob<'a> {
     Fixture,
 }
 
+impl ModuleJob<'_> {
+    fn compile_mode(&self) -> crate::native_module_compile::CompileMode {
+        match self {
+            ModuleJob::Build { .. } => crate::native_module_compile::CompileMode::BuildScript,
+            ModuleJob::Proc { .. } => crate::native_module_compile::CompileMode::ProcMacro,
+            #[cfg(test)]
+            ModuleJob::Fixture => crate::native_module_compile::CompileMode::ProcMacro,
+        }
+    }
+}
+
 enum ModuleAnswer {
     Found { out: ContentId, payload: Vec<u8, SharedAlloc<'static>> },
     Failed(TaskFailure, Option<blaze_own::String<SharedAlloc<'static>>>, bool),
@@ -488,6 +499,7 @@ impl<'a> ScriptReady<'a> {
 struct ColdCompileTask<'s> {
     task: EngineTask,
     lane: ScriptLane,
+    mode: crate::native_module_compile::CompileMode,
     job: ModuleJob<'s>,
     drive: blaze_drive::Task<'static>,
 }
@@ -500,7 +512,7 @@ struct Running<'s> {
     handle: bstd::task::Task<'s, ()>,
     lane: ScriptLane,
     reserved_slots: usize,
-    is_cold_compile: bool,
+    cold_mode: Option<crate::native_module_compile::CompileMode>,
 }
 
 /// Admission to the single physical pool, shared by both coordinator-side queues. The
@@ -542,7 +554,8 @@ pub(crate) struct ScriptQueue<'s> {
     width: usize,
     native_running: usize,
     cold_compiles_running: usize,
-    cold_warmed: bool,
+    cold_running_by_mode: [usize; 2],
+    cold_warmed: [bool; 2],
     compile_inputs: Option<crate::native_module_compile::CompileInputs<'s>>,
     /// Strong wave lease holding `NativeWaveCache` alive across sequential and concurrent cold
     /// native compiles in `Stage::Scripts` so the isolated warmup leader's `SharedNativeCodeCache`,
@@ -571,7 +584,8 @@ impl<'s> ScriptQueue<'s> {
         Self {
             scope, jobs, waiter: jobs.alloc(blaze_core::wait::Parker::new()),
             slots: jobs.alloc(PoolSlots { width, used: core::cell::Cell::new(0) }),
-            width, native_running: 0, cold_compiles_running: 0, cold_warmed: false,
+            width, native_running: 0, cold_compiles_running: 0,
+            cold_running_by_mode: [0, 0], cold_warmed: [false, false],
             compile_inputs: None,
             wave_lease: None,
             unit_weights: Vec::new_in(jobs),
@@ -654,6 +668,11 @@ impl<'s> ScriptQueue<'s> {
         if self.wave_lease.is_none() {
             self.wave_lease = crate::native_module_compile::acquire_wave_lease(built);
         }
+        if let Some(home_root) = handles.env.home_root() {
+            let cached = crate::native_module_compile::has_cached_toolchain_code_on_disk(&home_root.store_dir());
+            self.cold_warmed[0] |= cached[0];
+            self.cold_warmed[1] |= cached[1];
+        }
         self.compile_inputs = Some(built);
         Ok(self.compile_inputs)
     }
@@ -678,20 +697,43 @@ impl<'s> ScriptQueue<'s> {
             .map_or(0, |(_, w)| *w)
     }
 
-    /// True when at least one cold-missing `MacroModule` is waiting for a compile slot and
-    /// `cold_compiles_running` is below the active concurrency limit (`1` during warmup,
-    /// `steady_max_compiles(width)` in steady state). Used to pause admitting competing `Names`
-    /// tasks until enough `PoolSlots` drain so `BatchWalkDriver` never starves.
+    /// True when at least one cold-missing `MacroModule` is waiting for `PoolSlots` to drain so
+    /// either an unwarmed mode's warmup leader can launch at full machine width or a warmed mode
+    /// can launch up to `steady_max_compiles(width)` concurrent compiles. Used to pause admitting
+    /// competing `Names` / `Script` tasks until enough `PoolSlots` free up.
     pub(crate) fn needs_slots_for_cold_compile(&self) -> bool {
         if self.cold_waiting.is_empty() {
             return false;
         }
-        let max_cold = if self.cold_warmed {
-            crate::native_module_compile::steady_max_compiles(self.width)
-        } else {
-            1
-        };
-        self.cold_compiles_running < max_cold
+        let steady_max = crate::native_module_compile::steady_max_compiles(self.width);
+        self.cold_waiting.values().any(|cold| {
+            let m = cold.mode.index();
+            if !self.cold_warmed[m] {
+                self.cold_running_by_mode[m] == 0
+            } else {
+                self.cold_compiles_running < steady_max
+            }
+        })
+    }
+
+    /// Picks the highest-weight (LPT) admittable cold compile from `cold_waiting` together with
+    /// its reserved `PoolSlots` budget:
+    /// - An unwarmed mode's warmup leader runs at full `width` once `slots.used() == 0` so all
+    ///   `width - 1` pool threads stay genuinely idle for `BatchWalkDriver::scope.must_overlap`.
+    /// - Warmed modes fan out up to `steady_max_compiles(width)` concurrent compiles (`4` on 8
+    ///   workers, `2` on 4 workers), boosting a lone remaining tail compile to all `free` slots.
+    /// - Guaranteed progress: whenever `slots.used() == 0 && !cold_waiting.is_empty()`, returns
+    ///   `Some`.
+    fn next_admittable_cold(&self) -> Option<((u32, bool, Name), usize)> {
+        next_admittable_cold_from(
+            &self.cold_waiting,
+            |cold| cold.mode,
+            self.width,
+            self.slots.used(),
+            self.cold_compiles_running,
+            &self.cold_running_by_mode,
+            &self.cold_warmed,
+        )
     }
 
     fn next_dispatchable(&self, max_native_roots: usize) -> Option<(ScriptLane, bool, Name)> {
@@ -726,8 +768,10 @@ impl<'s> ScriptQueue<'s> {
             // Frame cells have no destructor. Drop an unconsumed worker result on error.
             drop(run.output.lock().take());
             self.slots.release_n(run.reserved_slots);
-            if run.is_cold_compile {
+            if let Some(mode) = run.cold_mode {
                 self.cold_compiles_running = self.cold_compiles_running.saturating_sub(1);
+                self.cold_running_by_mode[mode.index()] =
+                    self.cold_running_by_mode[mode.index()].saturating_sub(1);
             }
         }
         while let Some(handle) = self.joined_later.pop() {
@@ -1421,7 +1465,7 @@ struct SpawnWorkerArgs<'s> {
     job: ScriptWork<'s>,
     drive: blaze_drive::Task<'static>,
     reserved_slots: usize,
-    is_cold_compile: bool,
+    cold_mode: Option<crate::native_module_compile::CompileMode>,
 }
 
 impl<'f> ScriptsStage<'f> {
@@ -1775,7 +1819,7 @@ impl<'f> ScriptsStage<'f> {
 
     /// Make the immutable worker input from the producer records the driver filed.
     fn prepare_run<'j>(
-        &mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, handles: &Handles<'_, 'f>,
+        &mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, handles: &Handles<'j, 'f>,
         names: &mut NamesStage<'f>, task: EngineTask, frame: &'f Frame, jobs: &'j Frame,
     ) -> Result<Dispatch<'f, 'j>, CliError>
     where
@@ -1961,7 +2005,7 @@ impl<'f> ScriptsStage<'f> {
             job,
             drive,
             reserved_slots,
-            is_cold_compile,
+            cold_mode,
         } = args;
         let (work_kind, label) = self.status_info(name, Some(&job));
         queue.slots.take_n(reserved_slots);
@@ -2006,15 +2050,16 @@ impl<'f> ScriptsStage<'f> {
             Ok::<_, CliError>(())
         });
         queue.native_running += usize::from(lane == ScriptLane::Native);
-        if is_cold_compile {
+        if let Some(mode) = cold_mode {
             queue.cold_compiles_running += 1;
+            queue.cold_running_by_mode[mode.index()] += 1;
         }
         // A script runs once: it was just taken from `waiting`/`cold_waiting`, so a running task
         // under its name is the queue's bug, and its handle is never overwritten (an overwrite
         // dropped the live task unjoined).
         match queue.running.entry(name) {
             blaze_own::btree::Entry::Vacant(slot) => {
-                slot.insert(Running { task, drive, finished, output, handle, lane, reserved_slots, is_cold_compile });
+                slot.insert(Running { task, drive, finished, output, handle, lane, reserved_slots, cold_mode });
             }
             blaze_own::btree::Entry::Occupied(_) => panic!("Scripts dispatch: `{name:?}` is already running; a script leaves `waiting` once (engine_scripts.rs `dispatch`)"),
         }
@@ -2075,9 +2120,10 @@ impl<'f> ScriptsStage<'f> {
                 }
                 Dispatch::ColdCompile { job, drive, weight } => {
                     let inv_weight = u32::MAX.saturating_sub(weight);
+                    let mode = job.compile_mode();
                     queue.cold_waiting.insert(
                         (inv_weight, leaf, name),
-                        ColdCompileTask { task, lane, job, drive },
+                        ColdCompileTask { task, lane, mode, job, drive },
                     );
                 }
                 Dispatch::Run(job, drive) => {
@@ -2092,7 +2138,7 @@ impl<'f> ScriptsStage<'f> {
                                 job,
                                 drive,
                                 reserved_slots: 1,
-                                is_cold_compile: false,
+                                cold_mode: None,
                             },
                         );
                     } else {
@@ -2104,30 +2150,14 @@ impl<'f> ScriptsStage<'f> {
         }
 
         // 2. Admit cold-missing native module compiles in LPT heaviest-first order, reserving
-        //    `reserved` slots on `PoolSlots` (`width` for the warmup leader once all slots drain;
-        //    `steady_worker_budget` per steady compile) so `reserved - 1` `bstd::task::Pool`
-        //    threads stay genuinely idle for `BatchWalkDriver`'s `scope.must_overlap`
-        //    (eliminating 1-core serialization).
-        let steady_max = crate::native_module_compile::steady_max_compiles(queue.width);
-        let steady_budget = crate::native_module_compile::steady_worker_budget(queue.width);
-        let max_cold = if queue.cold_warmed { steady_max } else { 1 };
-        while queue.cold_compiles_running < max_cold && !queue.cold_waiting.is_empty() {
-            let free = queue.slots.free_slots();
-            let reserved = if !queue.cold_warmed {
-                // Warmup leader runs at full machine width so all `width - 1` pool threads are
-                // genuinely idle when `BatchWalkDriver` calls `scope.must_overlap`.
-                if queue.slots.used() > 0 {
-                    break;
-                }
-                free.max(1)
-            } else {
-                let needed = steady_budget.min(queue.width).max(1);
-                if free < needed && queue.slots.used() > 0 {
-                    break;
-                }
-                needed.min(free).max(1)
-            };
-            let Some(((_, _, name), mut cold)) = queue.cold_waiting.pop_first() else { break };
+        //    `reserved` slots on `PoolSlots` (`width` for an unwarmed mode's warmup leader once
+        //    all slots drain; `steady_worker_budget` per steady compile once warmed or pre-seeded
+        //    from `<store>/native-code-v1/`) so `reserved - 1` `bstd::task::Pool` threads stay
+        //    genuinely idle for `BatchWalkDriver`'s `scope.must_overlap` (eliminating `1.02x`
+        //    wave-0 serialization).
+        while let Some((key, reserved)) = queue.next_admittable_cold() {
+            let Some(mut cold) = queue.cold_waiting.remove(&key) else { break };
+            let (_, _, name) = key;
             cold.job.set_worker_budget(reserved);
             self.spawn_worker(
                 handles,
@@ -2139,7 +2169,7 @@ impl<'f> ScriptsStage<'f> {
                     job: ScriptWork::Module(cold.job),
                     drive: cold.drive,
                     reserved_slots: reserved,
-                    is_cold_compile: true,
+                    cold_mode: Some(cold.mode),
                 },
             );
         }
@@ -2173,9 +2203,10 @@ impl<'f> ScriptsStage<'f> {
                 }
                 Dispatch::ColdCompile { job, drive, weight } => {
                     let inv_weight = u32::MAX.saturating_sub(weight);
+                    let mode = job.compile_mode();
                     queue.cold_waiting.insert(
                         (inv_weight, leaf, name),
-                        ColdCompileTask { task, lane, job, drive },
+                        ColdCompileTask { task, lane, mode, job, drive },
                     );
                 }
                 Dispatch::Run(job, drive) => {
@@ -2189,7 +2220,7 @@ impl<'f> ScriptsStage<'f> {
                             job,
                             drive,
                             reserved_slots: 1,
-                            is_cold_compile: false,
+                            cold_mode: None,
                         },
                     );
                 }
@@ -2232,15 +2263,17 @@ impl<'f> ScriptsStage<'f> {
         let finished = queue.running.get(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?.finished;
         // A simulated completion still waits for the real worker to hand over its bytes.
         wait_finished(cx, queue.clock, queue.waiter, || finished.is_set(), "the selected Scripts worker to return", 1)?;
-        let Running { task, drive, handle, output, lane, reserved_slots, is_cold_compile, .. } = queue.running.remove(&name)
+        let Running { task, drive, handle, output, lane, reserved_slots, cold_mode, .. } = queue.running.remove(&name)
             .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
-        let join_err = if is_cold_compile {
+        let join_err = if let Some(mode) = cold_mode {
             // Join the finished cold-compile worker BEFORE releasing its reserved `PoolSlots` so
             // its physical `bstd::task::Pool` thread is genuinely idle before the next cold
             // compile calls `scope.must_overlap`.
             let res = handle.join(cx);
             queue.slots.release_n(reserved_slots);
             queue.cold_compiles_running = queue.cold_compiles_running.saturating_sub(1);
+            queue.cold_running_by_mode[mode.index()] =
+                queue.cold_running_by_mode[mode.index()].saturating_sub(1);
             res.err()
         } else {
             queue.slots.release_n(reserved_slots);
@@ -2252,8 +2285,10 @@ impl<'f> ScriptsStage<'f> {
             return Err(CliError::Pool(err));
         }
         let (answer, start, end) = taken.ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
-        if is_cold_compile && matches!(answer, WorkerOutput::Module(ModuleAnswer::Found { .. })) {
-            queue.cold_warmed = true;
+        if let Some(mode) = cold_mode
+            && matches!(answer, WorkerOutput::Module(ModuleAnswer::Found { .. }))
+        {
+            queue.cold_warmed[mode.index()] = true;
         }
         let done = match answer {
             WorkerOutput::Run(pooled) => Completed::pooled(drive, pooled, frame)?,
@@ -3403,6 +3438,45 @@ fn next_dispatchable_from(
         .copied()
 }
 
+/// Pure sans-IO cold-compile admission policy (Rule 14, Rule 30):
+/// - An unwarmed mode's warmup leader runs at full `width` once `used == 0`.
+/// - Warmed modes fan out up to `steady_max_compiles(width)` concurrent compiles (`4` on 8
+///   workers, `2` on 4 workers), boosting a lone remaining tail compile to all `free` slots.
+/// - Progress guarantee: whenever `used == 0 && !cold_waiting.is_empty()`, returns `Some`.
+fn next_admittable_cold_from<K: Copy, V>(
+    cold_waiting: &BTreeMap<K, V, &Frame>,
+    mode_of: impl Fn(&V) -> crate::native_module_compile::CompileMode,
+    width: usize,
+    used: usize,
+    cold_compiles_running: usize,
+    cold_running_by_mode: &[usize; 2],
+    cold_warmed: &[bool; 2],
+) -> Option<(K, usize)> {
+    if cold_waiting.is_empty() {
+        return None;
+    }
+    let steady_max = crate::native_module_compile::steady_max_compiles(width);
+    let steady_budget = crate::native_module_compile::steady_worker_budget(width);
+    let free = width.saturating_sub(used);
+    let needed = steady_budget.min(width).max(1);
+    for (&key, cold) in cold_waiting.iter() {
+        let m = mode_of(cold).index();
+        if !cold_warmed[m] {
+            if used == 0 && cold_running_by_mode[m] == 0 {
+                return Some((key, free.max(1)));
+            }
+        } else if cold_compiles_running < steady_max && (free >= needed || used == 0) {
+            let reserved = if cold_compiles_running == 0 && cold_waiting.len() == 1 {
+                free.max(1)
+            } else {
+                needed.min(free).max(1)
+            };
+            return Some((key, reserved));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod readiness_tests {
     use super::*;
@@ -3829,17 +3903,131 @@ mod readiness_tests {
         slots.release_n(14);
         assert_eq!(slots.free_slots(), 14);
 
-        // Steady state: two concurrent compiles reserve `steady_worker_budget(14) == 7` each.
+        // Steady state on 14 workers: 6 concurrent compiles reserve `steady_worker_budget(14) == 2` each.
         let steady = crate::native_module_compile::steady_worker_budget(14);
-        assert_eq!(steady, 7);
+        assert_eq!(steady, 2);
         slots.take_n(steady);
-        assert_eq!(slots.free_slots(), 7);
+        assert_eq!(slots.free_slots(), 12);
         slots.take_n(steady);
-        assert_eq!(slots.free_slots(), 0);
+        assert_eq!(slots.free_slots(), 10);
         slots.release_n(steady);
-        assert_eq!(slots.free_slots(), 7);
+        assert_eq!(slots.free_slots(), 12);
         slots.release_n(steady);
         assert_eq!(slots.free_slots(), 14);
+    }
+
+    #[test]
+    fn script_queue_admits_four_parallel_wave0_compiles_on_eight_workers_and_boosts_tail() {
+        use crate::native_module_compile::CompileMode;
+
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let mut cold_waiting: BTreeMap<u32, CompileMode, &Frame> = BTreeMap::new_in(&frame);
+        for id in 1..=5u32 {
+            cold_waiting.insert(id, CompileMode::ProcMacro);
+        }
+        let width = 8usize;
+        let mut used = 0usize;
+        let mut cold_running = 0usize;
+        let mut running_by_mode = [0usize; 2];
+        let mut warmed = [false; 2];
+
+        // 1. Cold store: 5 proc-macros queued -> first leader reserves all 8 slots.
+        let (first_key, first_slots) = next_admittable_cold_from(
+            &cold_waiting,
+            |&m| m,
+            width,
+            used,
+            cold_running,
+            &running_by_mode,
+            &warmed,
+        )
+        .expect("warmup leader");
+        bstd::test::assert_eq!(first_key, 1);
+        bstd::test::assert_eq!(first_slots, 8);
+        cold_waiting.remove(&first_key);
+        used += first_slots;
+        cold_running += 1;
+        running_by_mode[CompileMode::ProcMacro.index()] += 1;
+        assert!(
+            next_admittable_cold_from(
+                &cold_waiting,
+                |&m| m,
+                width,
+                used,
+                cold_running,
+                &running_by_mode,
+                &warmed,
+            )
+            .is_none(),
+            "no follower while warmup leader runs"
+        );
+
+        // Warmup completes -> ProcMacro mode warmed, slots released.
+        used = 0;
+        cold_running = 0;
+        running_by_mode[CompileMode::ProcMacro.index()] = 0;
+        warmed[CompileMode::ProcMacro.index()] = true;
+
+        // 2. Steady state on 8 workers: ALL 4 remaining proc-macros admit concurrently (2 slots each)!
+        let mut admitted = 0usize;
+        while let Some((k, reserved)) = next_admittable_cold_from(
+            &cold_waiting,
+            |&m| m,
+            width,
+            used,
+            cold_running,
+            &running_by_mode,
+            &warmed,
+        ) {
+            bstd::test::assert_eq!(reserved, 2);
+            cold_waiting.remove(&k);
+            used += reserved;
+            cold_running += 1;
+            running_by_mode[CompileMode::ProcMacro.index()] += 1;
+            admitted += 1;
+        }
+        bstd::test::assert_eq!(admitted, 4);
+        bstd::test::assert_eq!(used, 8);
+
+        // 3. Tail boost: when 1 warmed cold compile remains and pool is idle, it gets all 8 slots.
+        used = 0;
+        cold_running = 0;
+        running_by_mode[CompileMode::ProcMacro.index()] = 0;
+        cold_waiting.insert(9, CompileMode::ProcMacro);
+        let (tail_key, tail_slots) = next_admittable_cold_from(
+            &cold_waiting,
+            |&m| m,
+            width,
+            used,
+            cold_running,
+            &running_by_mode,
+            &warmed,
+        )
+        .expect("tail compile");
+        bstd::test::assert_eq!(tail_key, 9);
+        bstd::test::assert_eq!(tail_slots, 8);
+
+        // 4. Cross-mode progress: an unwarmed BuildScript never blocks while warmed ProcMacros
+        //    fill steady slots, and immediately leads at full width once slots drain to 0.
+        cold_waiting.clear();
+        cold_waiting.insert(1, CompileMode::BuildScript);
+        cold_waiting.insert(2, CompileMode::ProcMacro);
+        cold_waiting.insert(3, CompileMode::ProcMacro);
+        used = 2;
+        cold_running = 1;
+        running_by_mode[CompileMode::ProcMacro.index()] = 1;
+        let (next_k, next_slots) = next_admittable_cold_from(
+            &cold_waiting,
+            |&m| m,
+            width,
+            used,
+            cold_running,
+            &running_by_mode,
+            &warmed,
+        )
+        .expect("warmed ProcMacro must bypass unwarmed BuildScript while slots are busy");
+        bstd::test::assert_eq!(next_k, 2);
+        bstd::test::assert_eq!(next_slots, 2);
     }
 
     #[test]

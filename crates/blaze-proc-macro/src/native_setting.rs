@@ -1201,6 +1201,29 @@ pub fn native_setting_from_resolved_linux<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
     let (shelf, sysroot) = validate_shelf(shelf, host, alloc)?;
+    native_setting_from_resolved_linux_with_shelf(shelf, sysroot, linux, work, alloc)
+}
+
+/// [`native_setting_from_resolved_linux`] for pure-Rust `VerifiedSafe` build scripts that require
+/// no C compiler or host tools (`shelf = ""`, zero 1.83 GiB clang archive download, Rule 3/30).
+pub fn native_setting_from_resolved_linux_no_shelf<'a>(
+    linux: ResolvedLinuxSetting<'_>,
+    work: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let _pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    let sysroot = toolchain::sysroot(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    native_setting_from_resolved_linux_with_shelf(String::new_in(alloc), sysroot, linux, work, alloc)
+}
+
+fn native_setting_from_resolved_linux_with_shelf<'a>(
+    shelf: AString<'a>,
+    sysroot: Sysroot,
+    linux: ResolvedLinuxSetting<'_>,
+    work: &str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
     let sdk_version = match sysroot {
         Sysroot::LinuxHost => String::from_str_in(linux.sdk_version, alloc),
         Sysroot::Pinned { sha256 } => blaze_hex::encode_in(&sha256, alloc),
@@ -1392,6 +1415,27 @@ pub fn native_setting_for_pinned<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
     let (shelf, _host_sysroot) = validate_shelf(shelf, host, alloc)?;
+    native_setting_for_pinned_with_shelf(shelf, verified, work, alloc)
+}
+
+/// [`native_setting_for_pinned`] without requiring an unpacked clang shelf (`shelf = ""`) for
+/// pure-Rust `VerifiedSafe` build scripts.
+pub fn native_setting_for_pinned_no_shelf<'a>(
+    verified: &toolchain::VerifiedPinnedSysroot<'_>,
+    work: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let _pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    native_setting_for_pinned_with_shelf(String::new_in(alloc), verified, work, alloc)
+}
+
+fn native_setting_for_pinned_with_shelf<'a>(
+    shelf: AString<'a>,
+    verified: &toolchain::VerifiedPinnedSysroot<'_>,
+    work: &str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
     let sdk = resolved(
         verified.path(),
         |path, error| NativeSettingError::NoSdk { path, error },
@@ -1521,6 +1565,19 @@ pub fn native_setting_with_link<'a>(
     native_setting_with_link_in(CLANG_JSON, shelf, sdk, link, work, host, alloc)
 }
 
+/// [`native_setting`] without requiring an unpacked clang shelf (`shelf = ""`) for pure-Rust
+/// `VerifiedSafe` build scripts that never invoke C compilers or host tools.
+pub fn native_setting_no_shelf<'a>(
+    sdk: &str,
+    work: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let _pin = toolchain::clang_pin(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    let sysroot = toolchain::sysroot(CLANG_JSON, host).map_err(NativeSettingError::Pin)?;
+    native_setting_with_validated_shelf(String::new_in(alloc), sysroot, sdk, LinuxLinkInputs::default(), work, host, alloc)
+}
+
 #[cfg_attr(not(test), allow(dead_code, reason = "custom pin table seam exercised by native_setting_tests"))]
 pub(crate) fn native_setting_with_link_in<'a>(
     clang_json: &'a str,
@@ -1532,6 +1589,18 @@ pub(crate) fn native_setting_with_link_in<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
     let (shelf, sysroot) = validate_shelf_in(clang_json, shelf, host, alloc)?;
+    native_setting_with_validated_shelf(shelf, sysroot, sdk, link, work, host, alloc)
+}
+
+fn native_setting_with_validated_shelf<'a>(
+    shelf: AString<'a>,
+    sysroot: Sysroot,
+    sdk: &str,
+    link: LinuxLinkInputs<'_>,
+    work: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
 
     let (sdk, sdk_extra, sdk_lib, sdk_gcc_lib, sdk_dynamic_linker, sdk_rpaths, sdk_extra_reads, sdk_version) = match sysroot {
         Sysroot::MacosSdk => {
