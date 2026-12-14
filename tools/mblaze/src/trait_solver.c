@@ -188,6 +188,12 @@ void mb_ts_init(MbTraitSolver *s, MbArena *arena) {
     s->max_depth = MB_TS_DEFAULT_MAX_DEPTH;
 }
 
+static void mb_ts_clear_method_index(MbTsMethodIndex *index) {
+    free(index->heads);
+    free(index->links);
+    *index = (MbTsMethodIndex){0};
+}
+
 void mb_ts_free(MbTraitSolver *s) {
     if (s == NULL) {
         return;
@@ -199,6 +205,8 @@ void mb_ts_free(MbTraitSolver *s) {
     free(s->trait_index);
     free(s->inherent_impls);
     free(s->trait_impls);
+    mb_ts_clear_method_index(&s->inherent_methods);
+    mb_ts_clear_method_index(&s->trait_methods);
     free(s->assumptions);
     free(s->active_goals);
     memset(s, 0, sizeof(MbTraitSolver));
@@ -1232,8 +1240,9 @@ typedef struct MbTsTraitSlot {
     size_t trait_idx_plus_one;
 } MbTsTraitSlot;
 
-static uint64_t mb_ts_trait_hash(MbStr name) {
+static uint64_t mb_ts_name_hash(MbStr name) {
     uint64_t hash = UINT64_C(14695981039346656037);
+    if (name.ptr == NULL) { return hash; }
     for (size_t i = 0u; i < name.len; i += 1u) {
         hash ^= (unsigned char)name.ptr[i];
         hash *= UINT64_C(1099511628211);
@@ -1273,7 +1282,7 @@ static void mb_ts_index_trait(MbTraitSolver *s, size_t idx) {
         free(old_index);
     }
     MbStr name = s->traits[idx].name;
-    uint64_t hash = mb_ts_trait_hash(name);
+    uint64_t hash = mb_ts_name_hash(name);
     MbTsTraitSlot *slot = mb_ts_probe_trait(s, name, hash);
     /* Preserve the first declaration for duplicate names. */
     if (slot->trait_idx_plus_one == 0u) {
@@ -1283,7 +1292,7 @@ static void mb_ts_index_trait(MbTraitSolver *s, size_t idx) {
 
 static const MbTsTraitDef *mb_ts_find_trait(const MbTraitSolver *s, MbStr name) {
     if (s->trait_index_cap == 0u) { return NULL; }
-    const MbTsTraitSlot *slot = mb_ts_probe_trait(s, name, mb_ts_trait_hash(name));
+    const MbTsTraitSlot *slot = mb_ts_probe_trait(s, name, mb_ts_name_hash(name));
     return slot->trait_idx_plus_one == 0u ? NULL : &s->traits[slot->trait_idx_plus_one - 1u];
 }
 
@@ -1323,6 +1332,7 @@ size_t mb_ts_add_trait(MbTraitSolver *s, const MbTsTraitDef *def) {
     s->traits[idx] = copy;
     s->trait_count += 1u;
     mb_ts_index_trait(s, idx);
+    mb_ts_clear_method_index(&s->trait_methods);
     return idx;
 }
 
@@ -1347,6 +1357,7 @@ int32_t mb_ts_add_inherent_impl(MbTraitSolver *s, const MbTsInherentImpl *impl) 
     );
     s->inherent_impls[s->inherent_impl_count] = copy;
     s->inherent_impl_count += 1u;
+    mb_ts_clear_method_index(&s->inherent_methods);
     return id;
 }
 
@@ -1412,6 +1423,7 @@ int32_t mb_ts_add_trait_impl(MbTraitSolver *s, const MbTsTraitImpl *impl) {
     );
     s->trait_impls[s->trait_impl_count] = copy;
     s->trait_impl_count += 1u;
+    mb_ts_clear_method_index(&s->trait_methods);
     return id;
 }
 
@@ -2700,6 +2712,52 @@ static MbMethodStatus mb_ts_finalize_method_call(
     return MB_METHOD_OK;
 }
 
+typedef struct MbTsMethodLink {
+    size_t impl_idx;
+    size_t next;
+} MbTsMethodLink;
+
+/* Reverse insertion keeps registration order. Each bucket lists an impl once,
+ * even for overrides, duplicate names or collisions. The probe still checks
+ * exact names and visits methods within an impl in declaration order. */
+static size_t mb_ts_method_head(MbTraitSolver *s, MbTsMethodIndex *index, MbStr name) {
+    if (index->heads == NULL) {
+        bool inherent = index == &s->inherent_methods;
+        size_t count = inherent ? s->inherent_impl_count : s->trait_impl_count;
+        size_t len = 0u;
+        size_t cap = 0u;
+        if (count == 0u) { return 0u; }
+        if (count > SIZE_MAX / 4u / sizeof(size_t)) { mb_ts_oom("method buckets"); }
+        index->bucket_count = count * 4u;
+        index->heads = calloc(index->bucket_count, sizeof(size_t));
+        if (index->heads == NULL) { mb_ts_oom("method buckets"); }
+        for (size_t i = count; i-- > 0u;) {
+            const MbTsMethodSig *methods;
+            size_t n;
+            const MbTsTraitDef *def = NULL;
+            if (inherent) {
+                methods = s->inherent_impls[i].methods;
+                n = s->inherent_impls[i].method_count;
+            } else {
+                methods = s->trait_impls[i].methods;
+                n = s->trait_impls[i].method_count;
+                def = mb_ts_find_trait(s, s->trait_impls[i].trait_name);
+            }
+            size_t total = n + (def == NULL ? 0u : def->method_count);
+            for (size_t m = 0u; m < total; m += 1u) {
+                MbStr key = m < n ? methods[m].name : def->methods[m - n].name;
+                size_t *head = &index->heads[mb_ts_name_hash(key) % index->bucket_count];
+                if (*head != 0u && index->links[*head - 1u].impl_idx == i) { continue; }
+                index->links = mb_ts_grow_array(index->links, &cap, len + 1u,
+                                                sizeof(*index->links), "method links");
+                index->links[len++] = (MbTsMethodLink){ i, *head };
+                *head = len;
+            }
+        }
+    }
+    return index->heads[mb_ts_name_hash(name) % index->bucket_count];
+}
+
 static bool mb_ts_find_method_for_trait_impl(
     const MbTraitSolver *s,
     const MbTsTraitImpl *impl,
@@ -2998,6 +3056,8 @@ MbMethodStatus mb_resolve_method_call(
         }
     }
     res.deref_chain_len = step_count;
+    size_t inherent_head = mb_ts_method_head(s, &s->inherent_methods, query->method_name);
+    size_t trait_head = mb_ts_method_head(s, &s->trait_methods, query->method_name);
 
     /* ---------------------------------------------------------------------
      * Step 2: Exact Rust Probe Order (rustc probe.rs `pick_all_method`):
@@ -3023,7 +3083,8 @@ MbMethodStatus mb_resolve_method_call(
                 size_t win_impl_idx = 0u;
                 size_t win_meth_idx = 0u;
 
-                for (j = 0u; j < s->inherent_impl_count; j += 1u) {
+                for (size_t k = inherent_head; k != 0u; k = s->inherent_methods.links[k - 1u].next) {
+                    j = s->inherent_methods.links[k - 1u].impl_idx;
                     const MbTsInherentImpl *imp = &s->inherent_impls[j];
                     size_t m;
                     for (m = 0u; m < imp->method_count; m += 1u) {
@@ -3121,7 +3182,8 @@ MbMethodStatus mb_resolve_method_call(
                 }
 
                 /* 1b. Global concrete, generic, and blanket trait impls */
-                for (j = 0u; j < s->trait_impl_count; j += 1u) {
+                for (size_t k = trait_head; k != 0u; k = s->trait_methods.links[k - 1u].next) {
+                    j = s->trait_methods.links[k - 1u].impl_idx;
                     const MbTsTraitImpl *imp = &s->trait_impls[j];
                     const MbTsMethodSig *meth = NULL;
                     size_t meth_idx = 0u;
@@ -3302,7 +3364,9 @@ MbMethodStatus mb_resolve_assoc_fn(
         return res.status;
     }
 
-    for (j = 0u; j < s->inherent_impl_count; j += 1u) {
+    for (size_t k = mb_ts_method_head(s, &s->inherent_methods, fn_name); k != 0u;
+         k = s->inherent_methods.links[k - 1u].next) {
+        j = s->inherent_methods.links[k - 1u].impl_idx;
         const MbTsInherentImpl *imp = &s->inherent_impls[j];
         size_t m;
         for (m = 0u; m < imp->method_count; m += 1u) {

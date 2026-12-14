@@ -158,10 +158,10 @@ static bool rvec_push(MbRVec *v, const void *elem) {
 
 typedef struct MbLookupSlot {
     uint64_t hash;
-    MbStr name;
-    MbStr qualifier;
     int32_t mod_id;
     uint32_t value;
+    MbStr name;
+    MbStr qualifier;
 } MbLookupSlot;
 
 typedef struct MbLookupIndex {
@@ -184,26 +184,46 @@ typedef struct MbActiveTraitCheck {
     int32_t trait_idx;
 } MbActiveTraitCheck;
 
+/* Slots are private and never iterated for resolution, so native byte order
+ * is fine. Read unaligned words via memcpy, overlapping the final word to
+ * cover the tail without reading past the slice. */
 static uint64_t lookup_hash_str(uint64_t hash, MbStr str) {
-    size_t i;
-    for (i = 0u; i < str.len; i += 1u) {
-        unsigned char ch = str.ptr != NULL ? (unsigned char)str.ptr[i] : 0u;
-        hash = (hash ^ ch) * UINT64_C(1099511628211);
+    const char *p = str.ptr;
+    size_t n = str.len;
+    const uint64_t prime = UINT64_C(0x9e3779b97f4a7c15);
+    hash = (hash ^ n) * prime;
+    if (n == 0u || p == NULL) {
+        return hash;
     }
-    return hash;
+    if (n >= 8u) {
+        uint64_t word;
+        while (n > 8u) {
+            memcpy(&word, p, sizeof(word));
+            hash = (hash ^ word) * prime;
+            p += 8u;
+            n -= 8u;
+        }
+        memcpy(&word, str.ptr + (str.len - 8u), sizeof(word));
+        return hash ^ word;
+    }
+    if (n >= 4u) {
+        uint32_t first, last;
+        memcpy(&first, p, sizeof(first));
+        memcpy(&last, p + (n - 4u), sizeof(last));
+        return hash ^ ((uint64_t)first << 32u) ^ last;
+    }
+    return hash ^ ((uint64_t)(unsigned char)p[0] << 16u) ^
+           ((uint64_t)(unsigned char)p[n / 2u] << 8u) ^ (unsigned char)p[n - 1u];
 }
 
 static uint64_t lookup_hash(int32_t mod_id, MbStr name, MbStr qualifier) {
-    uint64_t hash = UINT64_C(14695981039346656037);
-    uint32_t id = (uint32_t)mod_id;
-    unsigned int shift;
-    /* Encode the module ID in little-endian order on every host. */
-    for (shift = 0u; shift < 32u; shift += 8u) {
-        hash = (hash ^ ((id >> shift) & 255u)) * UINT64_C(1099511628211);
+    uint64_t hash = lookup_hash_str((uint64_t)(uint32_t)mod_id << 32u, name);
+    if (qualifier.len != 0u) {
+        hash = lookup_hash_str(hash, qualifier);
     }
-    hash = lookup_hash_str(hash, name);
-    hash = (hash ^ UINT64_C(255)) * UINT64_C(1099511628211);
-    return lookup_hash_str(hash, qualifier);
+    hash *= UINT64_C(0xbf58476d1ce4e5b9);
+    hash = (hash ^ (hash >> 32u)) * UINT64_C(0x94d049bb133111eb);
+    return hash ^ (hash >> 32u);
 }
 
 static size_t lookup_index_probe(const MbLookupIndex *index, MbLookupSlot key) {
@@ -252,13 +272,13 @@ static uint32_t lookup_index_get(const MbLookupIndex *index, int32_t mod_id,
     if (index->cap == 0u) {
         return UINT32_MAX;
     }
-    MbLookupSlot key = {lookup_hash(mod_id, name, qualifier), name, qualifier, mod_id, 0u};
+    MbLookupSlot key = {lookup_hash(mod_id, name, qualifier), mod_id, 0u, name, qualifier};
     return index->slots[lookup_index_probe(index, key)].value;
 }
 
 static bool lookup_index_add(MbLookupIndex *index, int32_t mod_id,
                              MbStr name, MbStr qualifier, uint32_t value) {
-    MbLookupSlot key = {lookup_hash(mod_id, name, qualifier), name, qualifier, mod_id, value};
+    MbLookupSlot key = {lookup_hash(mod_id, name, qualifier), mod_id, value, name, qualifier};
     size_t pos = 0u;
     if (value == UINT32_MAX) {
         return false;
@@ -8092,34 +8112,41 @@ static void collect_captures_expr(
     MbRVec *caps
 );
 
-static void collect_captures_pat_names(const MbPat *p, MbRVec *extra_bound) {
+/* Shadow checks can stop at the first match. Capture collection uses the
+ * same binding order but visits every name, including shorthand fields. */
+typedef bool (*MbVisitPatName)(MbStr name, void *ctx);
+
+static bool visit_pat_names(const MbPat *p, MbVisitPatName visit, void *ctx) {
     size_t i;
-    if (p == NULL) {
-        return;
+    if (p == NULL) { return false; }
+    if (p->kind == MB_PAT_IDENT) { return visit(p->name, ctx); }
+    if (p->kind == MB_PAT_BIND_AT && visit(p->name, ctx)) { return true; }
+    if (p->kind == MB_PAT_BIND_AT || p->kind == MB_PAT_REF) {
+        return visit_pat_names(p->inner, visit, ctx);
     }
-    if (p->kind == MB_PAT_IDENT) {
-        (void)rvec_push(extra_bound, &p->name);
-    } else if (p->kind == MB_PAT_BIND_AT) {
-        (void)rvec_push(extra_bound, &p->name);
-        collect_captures_pat_names(p->inner, extra_bound);
-    } else if (p->kind == MB_PAT_REF) {
-        collect_captures_pat_names(p->inner, extra_bound);
-    } else if (p->kind == MB_PAT_TUPLE || p->kind == MB_PAT_ARRAY || p->kind == MB_PAT_OR) {
+    if (p->kind == MB_PAT_TUPLE || p->kind == MB_PAT_ARRAY || p->kind == MB_PAT_OR ||
+        p->kind == MB_PAT_VARIANT || p->kind == MB_PAT_STRUCT) {
         for (i = 0u; i < p->sub_pat_count; i += 1u) {
-            collect_captures_pat_names(p->sub_pats[i], extra_bound);
+            if (visit_pat_names(p->sub_pats[i], visit, ctx)) { return true; }
         }
-    } else if (p->kind == MB_PAT_VARIANT || p->kind == MB_PAT_STRUCT) {
-        for (i = 0u; i < p->sub_pat_count; i += 1u) {
-            collect_captures_pat_names(p->sub_pats[i], extra_bound);
-        }
+    }
+    if (p->kind == MB_PAT_VARIANT || p->kind == MB_PAT_STRUCT) {
         for (i = 0u; i < p->field_pat_count; i += 1u) {
-            if (p->field_pats[i].pat != NULL) {
-                collect_captures_pat_names(p->field_pats[i].pat, extra_bound);
-            } else {
-                (void)rvec_push(extra_bound, &p->field_pats[i].bind_name);
-            }
+            if (p->field_pats[i].pat != NULL
+                    ? visit_pat_names(p->field_pats[i].pat, visit, ctx)
+                    : visit(p->field_pats[i].bind_name, ctx)) { return true; }
         }
     }
+    return false;
+}
+
+static bool collect_pat_name(MbStr name, void *ctx) {
+    (void)rvec_push((MbRVec *)ctx, &name);
+    return false;
+}
+
+static void collect_captures_pat_names(const MbPat *p, MbRVec *extra_bound) {
+    (void)visit_pat_names(p, collect_pat_name, extra_bound);
 }
 
 static void collect_captures_expr(
@@ -13854,20 +13881,12 @@ static MbType *lookahead_expr_type(MbResolver *r, const MbExpr *e) {
     }
 }
 
+static bool matches_pat_name(MbStr binding, void *ctx) {
+    return mb_str_eq(binding, *(const MbStr *)ctx);
+}
+
 static bool lookahead_binds(const MbPat *pat, MbStr name) {
-    MbRVec names = { NULL, 0u, 0u, sizeof(MbStr) };
-    size_t i;
-    bool found = false;
-    if (pat == NULL) { return false; }
-    collect_captures_pat_names(pat, &names);
-    for (i = 0u; i < names.len; i += 1u) {
-        if (mb_str_eq(((const MbStr *)names.data)[i], name)) {
-            found = true;
-            break;
-        }
-    }
-    free(names.data);
-    return found;
+    return pat != NULL && visit_pat_names(pat, matches_pat_name, &name);
 }
 
 static bool lookahead_ident(const MbExpr *e, MbStr name) {
@@ -14282,6 +14301,11 @@ static MbStr lookahead_ident_through_deref(const MbExpr *e) {
     return (MbStr){ NULL, 0u };
 }
 
+static bool lookahead_bind_untyped(MbStr name, void *ctx) {
+    lookahead_local((MbResolver *)ctx, name, NULL);
+    return false;
+}
+
 static void lookahead_bind_pattern(MbResolver *r, const MbPat *pat, MbType *type) {
     size_t i;
     MbType *base = deref_base(type);
@@ -14348,12 +14372,7 @@ static void lookahead_bind_pattern(MbResolver *r, const MbPat *pat, MbType *type
             }
         }
     } else {
-        MbRVec names = { NULL, 0u, 0u, sizeof(MbStr) };
-        collect_captures_pat_names(pat, &names);
-        for (i = 0u; i < names.len; i += 1u) {
-            lookahead_local(r, ((const MbStr *)names.data)[i], NULL);
-        }
-        free(names.data);
+        (void)visit_pat_names(pat, lookahead_bind_untyped, r);
     }
 }
 
@@ -14797,7 +14816,6 @@ static bool visit_block_binding_uses(MbResolver *r, const MbExpr *block, size_t 
 static bool visit_binding_uses_inner(MbResolver *r, const MbExpr *use, MbStr name,
                                      MbBindingUse visit, void *ctx) {
     size_t i;
-    if (use == NULL) { return false; }
     if (use->kind == MB_EXPR_CLOSURE) {
         for (i = 0u; i < use->closure_param_count; i += 1u) {
             if (mb_str_eq(use->closure_params[i].name, name)) { return false; }
@@ -14867,7 +14885,9 @@ static bool visit_binding_uses_inner(MbResolver *r, const MbExpr *use, MbStr nam
                 visit_binding_uses(r, use->then_branch, inner_name, visit, ctx);
         r->locals.len = locals;
         if (found) { return true; }
-    } else if (!lookahead_binds(use->for_pat, name) && !lookahead_binds(use->let_pat, name)) {
+    } else if ((use->kind == MB_EXPR_FOR || use->let_pat != NULL ||
+                use->let_guard != NULL || use->then_branch != NULL) &&
+               !lookahead_binds(use->for_pat, name) && !lookahead_binds(use->let_pat, name)) {
         size_t locals = r->locals.len;
         bool found;
         if (use->kind == MB_EXPR_FOR) {
@@ -14986,11 +15006,13 @@ static bool visit_binding_uses_inner(MbResolver *r, const MbExpr *use, MbStr nam
             if (found) { return true; }
         }
     }
-    return visit_block_binding_uses(r, use, 0u, name, visit, ctx);
+    return (use->stmt_count != 0u || use->tail != NULL) &&
+           visit_block_binding_uses(r, use, 0u, name, visit, ctx);
 }
 
 static bool visit_binding_uses(MbResolver *r, const MbExpr *use, MbStr name,
                                MbBindingUse visit, void *ctx) {
+    if (use == NULL) { return false; }
     size_t locals = r->locals.len;
     bool found = visit_binding_uses_inner(r, use, name, visit, ctx);
     r->locals.len = locals;
