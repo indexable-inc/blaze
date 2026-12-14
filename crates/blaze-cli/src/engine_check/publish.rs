@@ -177,7 +177,7 @@ pub(super) fn publish<'a>(
         shard_count_for_items(rows.len())
     } else {
         u32::try_from(old.len()).ok().filter(|count| count.is_power_of_two())
-            .ok_or(CliError::Text { what: "invalid standing Names/Heads shard count" })?
+            .ok_or_else(|| CliError::Text { what: "invalid standing Names/Heads shard count" })?
     };
     let mut partitions = SVec::with_capacity_in(count as usize, alloc);
     partitions.resize_with(count as usize, || SVec::new_in(alloc));
@@ -305,7 +305,7 @@ pub(super) fn reopen<'a, 'm>(
     let index = frame_index_key(base);
     for bytes in keys.chunks_exact(32).filter(|key| *key != base.0.0 && *key != index.0.0) {
         let key = Key(ContentId(bytes.try_into().expect("one content ID")));
-        let held = store.get(cx, key)?.ok_or(CliError::Text { what: "workspace shard missing from the standing answer" })?;
+        let held = store.get(cx, key)?.ok_or_else(|| CliError::Text { what: "workspace shard missing from the standing answer" })?;
         if frame_key(held.bytes) != key {
             return Err(CliError::Text { what: "workspace shard digest disagrees with the standing answer" });
         }

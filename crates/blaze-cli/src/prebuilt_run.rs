@@ -4208,10 +4208,10 @@ mod tests {
     #[test]
     fn prebuilt_runtime_grants_cannot_bypass_an_inherited_ceiling() {
         let parent = Some("/parent.blzcap");
-        assert!(checked_prebuilt_grants(None, None).is_err());
-        assert!(checked_prebuilt_grants(Some(""), Some("1:")).is_err());
-        assert!(checked_prebuilt_grants(parent, Some("1:all")).is_err());
-        assert!(checked_prebuilt_grants(parent, Some("1:fs=/")).is_err());
+        bstd::test::assert_err(checked_prebuilt_grants(None, None));
+        bstd::test::assert_err(checked_prebuilt_grants(Some(""), Some("1:")));
+        bstd::test::assert_err(checked_prebuilt_grants(parent, Some("1:all")));
+        bstd::test::assert_err(checked_prebuilt_grants(parent, Some("1:fs=/")));
         assert_eq!(checked_prebuilt_grants(parent, Some("1:")).expect("deny all"), "1:");
         assert_eq!(checked_prebuilt_grants(None, Some("1:time")).expect("explicit grant"), "1:time");
     }
@@ -4294,7 +4294,7 @@ mod tests {
         assert_eq!(split.header.executable_len, 3);
         let mut partial = BundlePages::new_in(heap.alloc());
         partial.push((0, blaze_own::Vec::from_slice_in(b"a", heap.alloc())));
-        assert!(assemble_bundle_image(partial, split.header.executable_len, heap.alloc()).is_err());
+        bstd::test::assert_err(assemble_bundle_image(partial, split.header.executable_len, heap.alloc()));
         pack_startup_store_bundle(
             StoreBundleMeta { namespace, toolchain: "stable", target: SAMPLE_TARGET, cfg: "default" },
             &[&page(0, b"a"), &page(1, b"b"), &page(2, b"c"), &page(3, b"d"), &page(4, b"ef"),
@@ -4387,7 +4387,7 @@ mod tests {
                     assert_eq!(session.report().segments_completed, 5);
                     assert_eq!(session.report().fast_path_hits, 1);
                     assert_eq!(session.report().bytes_downloaded, u64::try_from(left - start + end - right).expect("span bytes"));
-                    assert!(session.fault_fill_cold_segment(5).is_err());
+                    bstd::test::assert_err(session.fault_fill_cold_segment(5));
                     assert!(session.cold_profile.is_none());
                     assert!(session.fault_fill_cold_segment(6).expect("first cold miss"));
                     // The first miss captured an empty profile. A second lookup
@@ -4395,7 +4395,7 @@ mod tests {
                     profile.publish_synced(&cx, &Path::new("profile.bzex01").expect("path"), Content::bytes(b"invalid"))
                         .expect("replace profile");
                     assert!(session.fault_fill_cold_segment(7).expect("second miss must reuse profile snapshot"));
-                    assert!(session.complete_cold_prefetch().is_err(), "background verification must reject corrupt cold bytes");
+                    bstd::test::assert_err(session.complete_cold_prefetch());
                     Ok(Status(2))
                 },
             );
@@ -4415,7 +4415,7 @@ mod tests {
                 SAMPLE_TARGET, &[], &mut transport, &alloc,
                 |_, _| -> Result<(), CliError> { panic!("corrupt offline bundle launched") },
             );
-            assert!(result.is_err());
+            bstd::test::assert_err(result);
             pack_startup_store_bundle(
                 StoreBundleMeta { namespace, toolchain: "stable", target: SAMPLE_TARGET, cfg: "default" },
                 &[&page(0, b"a"), &cold(10)], 1, &mut bundle, heap.alloc(),
@@ -4534,20 +4534,18 @@ mod tests {
     #[test]
     fn envelope_origin_allows_plain_http_only_on_loopback() {
         for origin in ["http://registry.example", "http://localhost:80@registry.example", "http://[::1]other"] {
-            assert!(matches!(
-                classify_run_target_with_origin(
-                    Some("github:BurntSushi/ripgrep"), Some(SAMPLE_SHA), None, None, SAMPLE_TARGET, Some(origin),
-                ),
-                Err(PrebuiltRunError::Stream(StreamDriverError::InsecureRegistry))
-            ));
+            match bstd::test::expect_err(classify_run_target_with_origin(
+                Some("github:BurntSushi/ripgrep"), Some(SAMPLE_SHA), None, None, SAMPLE_TARGET, Some(origin),
+            )) {
+                PrebuiltRunError::Stream(StreamDriverError::InsecureRegistry) => {}
+                other => panic!("unexpected rejection of {origin}: {}", blaze_text::Shown(&other)),
+            }
         }
         for origin in ["https://registry.example", "http://[::1]:8080", "http://localhost", "http://127.0.0.1:80"] {
-            assert!(matches!(
-                classify_run_target_with_origin(
-                    Some("github:BurntSushi/ripgrep"), Some(SAMPLE_SHA), None, None, SAMPLE_TARGET, Some(origin),
-                ),
-                Ok(RunTargetKind::Remote(_))
+            let target = bstd::test::expect_ok(classify_run_target_with_origin(
+                Some("github:BurntSushi/ripgrep"), Some(SAMPLE_SHA), None, None, SAMPLE_TARGET, Some(origin),
             ));
+            assert!(matches!(target, RunTargetKind::Remote(_)));
         }
     }
 

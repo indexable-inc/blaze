@@ -210,15 +210,30 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
         return Err(error);
     }
     let lir = result.map_err(BuildError::AirStageB)?;
-    finish_stage_b(cx, lir, VerifiedStageB::view)
+    finish_stage_b(cx, lir)
 }
 
-fn finish_stage_b<A: Allocator + Copy, L>(
+trait StageBLir {
+    fn lir_view(&self) -> blaze_lir::View<'_>;
+}
+
+impl<A: Allocator> StageBLir for VerifiedStageB<A> {
+    fn lir_view(&self) -> blaze_lir::View<'_> {
+        self.view()
+    }
+}
+
+impl<A: Allocator> StageBLir for PlainLir<A> {
+    fn lir_view(&self) -> blaze_lir::View<'_> {
+        self.verified().view()
+    }
+}
+
+fn finish_stage_b<A: Allocator + Copy, L: StageBLir>(
     cx: LowerCx<'_, '_, '_, A>,
     lir: L,
-    view: impl FnOnce(&L) -> blaze_lir::View<'_>,
 ) -> Result<AirStageB<A, L>, BuildError> {
-    let view = view(&lir);
+    let view = lir.lir_view();
     for reference in view.refs {
         let limit = match RefKind::from_word(reference.kind) {
             Some(RefKind::Func) => cx.refs.len(),
@@ -447,7 +462,7 @@ fn prepare_cold<'a>(
             refs: cx.refs, vtables: cx.vtables, opts: selection, plan, selected,
         })),
         ColdSelection::Materialized(lir) => {
-            finish_stage_b(cx, lir, |lir| lir.verified().view()).map(ColdAirStageB::Materialized)
+            finish_stage_b(cx, lir).map(ColdAirStageB::Materialized)
         }
     }
 }

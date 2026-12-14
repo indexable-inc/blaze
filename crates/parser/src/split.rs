@@ -40,7 +40,8 @@ impl ChunkPar for SerialChunkPar {
 pub(super) const TARGET: usize = 4096;
 
 fn cuts(input: Tokens<'_>, start: usize, target: usize) -> Vec<usize> {
-    let mut cuts = vec![start];
+    let mut cuts = Vec::with_capacity(2);
+    cuts.push(start);
     let mut last = start;
     let mut depth = 0usize;
     for at in start..input.len() {
@@ -135,7 +136,9 @@ fn indexed(
     }
     let cuts = cuts(input, cursor, target);
     let count = cuts.len() - 1;
-    let chunks = par.map_chunks::<(usize, EventSink)>(count, &|i: usize| {
+    // Store in reverse so popping releases each event buffer in source order.
+    let mut chunks = par.map_chunks::<(usize, EventSink)>(count, &|index: usize| {
+        let i = count - 1 - index;
         let start = cuts[i];
         let prior = if i == 0 {
             previous
@@ -147,21 +150,20 @@ fn indexed(
         parse_chunk(input, outline, closed, start, cuts[i + 1], prior)
     });
     assert_eq!(chunks.len(), count, "ChunkPar must return one result per index");
-    for (i, chunk) in chunks.into_iter().enumerate() {
+    for i in 0..count {
+        let mut chunk = chunks.pop().expect("one result per chunk");
         let goal = cuts[i + 1];
         if cursor >= goal || input.kind(cursor) == EOF {
             continue;
         }
         // Inductive certificate: only commit a run from the known next
         // item with the actual last emitted token (including remaps).
-        let (end, mut sink) = if cuts[i] == cursor && chunk.1.previous == previous {
-            chunk
-        } else {
-            parse_chunk(input, outline, closed, cursor, goal, previous)
-        };
-        sink.flush(drive);
-        previous = sink.previous;
-        cursor = end;
+        if cuts[i] != cursor || chunk.1.previous != previous {
+            chunk = parse_chunk(input, outline, closed, cursor, goal, previous);
+        }
+        chunk.1.flush(drive);
+        previous = chunk.1.previous;
+        cursor = chunk.0;
     }
     debug_assert_eq!(input.kind(cursor), EOF);
 }

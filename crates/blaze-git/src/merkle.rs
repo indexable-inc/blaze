@@ -3,7 +3,7 @@
 //! Every VCS object in Virtual-First `bgit` has a deterministic 1-to-1 dual identity
 //! [`DualId`] (`(B3Id, Oid)`):
 //! - **Blobs** use [`FILE_DOMAIN`] (`"blaze v2 bgit vfs file 1"`) for deterministic BLAKE3
-//!   blob identity alongside Git's SHA-1 `Oid::of(Blob, raw)` so zero re-hashing happens at the
+//!   blob identity alongside Git's SHA-1 `oid_of(Blob, raw)` so zero re-hashing happens at the
 //!   GitHub wire boundary.
 //! - **Trees** ([`B3TreeView`]) store entries sorted in Git's exact [`git_tree_name_cmp`] order
 //!   with both `(child_b3, child_sha1)` plus recursive `(subtree_files, subtree_bytes)` counters,
@@ -17,7 +17,7 @@
 
 use core::{cmp::Ordering, fmt};
 
-use blaze_git_fetch::{Kind as ObjectKind, Oid};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_memchr::memchr;
 use blaze_own::{
@@ -155,7 +155,7 @@ pub fn file_b3(raw: &[u8]) -> B3Id {
 /// Computes the dual `(B3Id, Oid)` identity of a raw blob payload.
 #[inline]
 pub fn blob_dual_id(raw: &[u8]) -> DualId {
-    DualId { b3: file_b3(raw), sha1: Oid::of(ObjectKind::Blob, raw) }
+    DualId { b3: file_b3(raw), sha1: oid_of(ObjectKind::Blob, raw) }
 }
 
 /// Computes the canonical BLAKE3 ID of the empty `B3Tree`.
@@ -782,7 +782,7 @@ pub fn encode_b3_commit_planted<P: Planted<GitEnginePlant>>(
     }
     b3_h.update(commit_metadata_suffix(git_body));
     let b3 = B3Id(b3_h.finalize());
-    let sha1 = Oid::of(ObjectKind::Commit, git_body);
+    let sha1 = oid_of(ObjectKind::Commit, git_body);
 
     out.clear();
     out.reserve(B3_COMMIT_PREFIX_LEN + input.parent_b3s.len() * 32 + git_body.len());
@@ -889,7 +889,7 @@ pub fn encode_b3_tag(input: &B3TagInput<'_>, out: &mut CapVec<u8>) -> DualId usi
     b3_h.update(&input.target_b3.0);
     b3_h.update(input.raw_git_tag);
     let b3 = B3Id(b3_h.finalize());
-    let sha1 = Oid::of(ObjectKind::Tag, input.raw_git_tag);
+    let sha1 = oid_of(ObjectKind::Tag, input.raw_git_tag);
 
     out.clear();
     out.reserve(B3_TAG_PREFIX_LEN + input.raw_git_tag.len());

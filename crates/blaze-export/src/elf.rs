@@ -1402,7 +1402,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // Build the trailing section headers before opening the final storage.
     let final_len = usize_of(total_file_len, "ELF final length")?;
 
-    let mut section_headers = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut section_headers = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let mut section = |s: Shdr| s.write(&mut section_headers);
     section(Shdr::default());
     section(Shdr {

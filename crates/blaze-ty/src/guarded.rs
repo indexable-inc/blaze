@@ -26,13 +26,13 @@ impl<'a, T> GuardedVec<'a, T> {
 
     #[inline]
     pub(crate) fn with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Self {
-        let vec = with alloc = alloc { Vec::with_capacity(capacity) };
+        let vec = with alloc = alloc { Vec::<T>::with_capacity(capacity) };
         Self(guard(vec, alloc))
     }
 
     #[inline]
     pub(crate) fn try_with_capacity_in(capacity: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
-        let vec = with alloc = alloc { Vec::try_with_capacity(capacity) }?;
+        let vec = with alloc = alloc { Vec::<T>::try_with_capacity(capacity) }?;
         Ok(Self(guard(vec, alloc)))
     }
 

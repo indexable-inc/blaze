@@ -396,7 +396,7 @@ impl<'f> LiveScopes<'f> {
         let slot = self.slot(name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
         let align = blaze_drive::record::PAYLOAD_ALIGN;
         let size = head.len().checked_add(payload.len()).and_then(|len| len.checked_add(align - 1))
-            .ok_or(CliError::Text { what: "a live CrateScope record exceeded the address space" })?;
+            .ok_or_else(|| CliError::Text { what: "a live CrateScope record exceeded the address space" })?;
         let mut buffer = Vec::<u8, _>::with_capacity_in(size, frame);
         let pad = buffer.as_ptr().align_offset(align);
         buffer.resize(pad, 0u8);

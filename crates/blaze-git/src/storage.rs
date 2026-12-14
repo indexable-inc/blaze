@@ -13,7 +13,7 @@ use core::{
     hash::{Hash, Hasher},
 };
 
-use blaze_git_fetch::{Kind as ObjectKind, Oid};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_memchr::memchr;
 use blaze_own::{
@@ -571,7 +571,7 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
     }
 
     fn write_object(&mut self, kind: ObjectKind, body: &[u8]) -> Result<Oid, GitError> {
-        let oid = Oid::of(kind, body);
+        let oid = oid_of(kind, body);
         if self.objects.0.contains_key(&oid) {
             return Ok(oid);
         }

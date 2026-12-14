@@ -11491,7 +11491,7 @@ fn scheduled_consumer(
             if refresh {
                 refresh = false;
                 if let Err(error) = schedule.update(unsettled) {
-                    fault = Some(error);
+                    keep_first(&mut fault, error);
                 } else if kind == Stage::Heads && try_bodies {
                     // Engine may still have a semantic hold on the highest-ranked task.
                     // Give its stage first choice, then offer the other stage the slot.
@@ -11539,10 +11539,11 @@ fn scheduled_consumer(
             };
             selected |= ready;
             ready
-        })?;
-        if let Some(error) = fault.take() {
+        });
+        if let Some(error) = fault {
             return Err(error);
         }
+        let phase = phase?;
         if phase.is_some() {
             return Ok(phase);
         }
@@ -18869,7 +18870,7 @@ mod r4_tests {
         assert_eq!((pe1, pc1.failures), (0, 0));
         let (pe2, pc2) = run_check_in(&io_plant, "ws", tc_plant, app_scope, false, None);
         assert_eq!((pe2, pc2.failures), (0, 0));
-        let (_pe3, pc3) = with_skip_missing_head_units_wakeup(|| {
+        let (_pe3, pc3) = super::with_skip_missing_head_units_wakeup(|| {
             run_check_in(&io_plant, "ws", tc_plant, dep_all, false, None)
         });
         assert!(
@@ -19768,11 +19769,12 @@ mod scope_index_tests {
             parse(&["blaze", "warm-toolchain", "--target=aarch64-unknown-linux-gnu", "--fresh", "--offline"]).expect("eq target"),
             (true, "aarch64-unknown-linux-gnu")
         );
-        assert!(matches!(
-            parse(&["blaze", "warm-toolchain", "--origin", "https://example.org", "--offline"]),
-            Err(crate::CliError::Usage(_))
-        ));
-        assert!(parse(&["blaze", "warm-toolchain", "--offline", "--origin", "local"]).is_ok());
+        match parse(&["blaze", "warm-toolchain", "--origin", "https://example.org", "--offline"]) {
+            Err(crate::CliError::Usage(_)) => {}
+            Err(other) => panic!("offline remote origin must fail with Usage, got {other:?}"),
+            Ok(parsed) => panic!("offline remote origin must fail, got {parsed:?}"),
+        }
+        parse(&["blaze", "warm-toolchain", "--offline", "--origin", "local"]).expect("offline local origin");
         assert_eq!(
             parse(&["blaze", "warm-toolchain", "--target=aarch64-apple-darwin"]).expect("darwin target"),
             (false, "aarch64-apple-darwin")

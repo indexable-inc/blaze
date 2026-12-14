@@ -111,10 +111,11 @@ impl<'a> SlotDirectory<'a> {
 
     /// One linear pass, in symbol order. Only random lookup needs a prefix query.
     pub fn iter(&self) -> impl Iterator<Item = SlotRecord> + '_ {
-        (0..self.table.slots().len()).scan(0, move |first, i| {
-            let slot = self.record(i, *first).expect("validated slot directory");
-            *first += slot.reloc_span.count;
-            Some(slot)
+        let mut first = 0u32;
+        (0..self.table.slots().len()).map(move |i| {
+            let slot = self.record(i, first).expect("validated slot directory");
+            first += slot.reloc_span.count;
+            slot
         })
     }
 
@@ -587,10 +588,10 @@ fn plan<'a, R: ExportRunner>(
     } else {
         0
     };
-    let mut splits = AVec::new_in(alloc);
+    let mut splits = AVec::<usize>::new_in(alloc);
     splits.push(0);
-    let mut placements = AVec::new_in(alloc);
-    let mut moves = AVec::new_in(alloc);
+    let mut placements = AVec::<(usize, u64, u64)>::new_in(alloc);
+    let mut moves = AVec::<(crate::layout::SlotEntry, u64)>::new_in(alloc);
     for edit in edits.iter() {
         let (symbol, record) = (edit.symbol, edit.record);
         let idx = previous.slot_index(symbol).ok_or(Refusal::FunctionNotInSlots { symbol })?;
@@ -690,7 +691,7 @@ fn plan<'a, R: ExportRunner>(
     // PC-relative relocations use the same address space for the site and every target.
     let base = if fixed { previous.image_base_vaddr() } else { 0 };
     let view = previous.view();
-    let mut results = AVec::new_in(alloc);
+    let mut results = AVec::<Option<Result<[u8; 32], Failure>>>::new_in(alloc);
     results.resize(edits.len(), None);
     let reloc_started = runner.now_ns();
     let edits = edits.as_slice();
@@ -771,8 +772,8 @@ fn plan<'a, R: ExportRunner>(
         }
         let (offset, value) = if signature.is_some() {
             const TARGET_MASK: u64 = 0x000F_FFFF_FFFF;
-            let word = image_range(image, old.got_at, 8).and_then(|b| b.try_into().ok())
-                .map(u64::from_le_bytes).ok_or(Refusal::ImageMismatch)?;
+            let entry = image_range(image, old.got_at, 8).ok_or(Refusal::ImageMismatch)?;
+            let word = crate::bytes::get64(entry, 0);
             if word & TARGET_MASK != old.at || at & !TARGET_MASK != 0 {
                 return Err(Refusal::ImageMismatch.into());
             }

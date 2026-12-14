@@ -650,7 +650,7 @@ impl SotaScanEpoch {
 
     #[inline]
     fn next(self) -> Result<SotaScanEpoch, OwnError> {
-        self.0.checked_add(1).map(SotaScanEpoch).ok_or(OwnError::WarmPlan("SOTA scan epoch exhausted"))
+        self.0.checked_add(1).map(SotaScanEpoch).ok_or_else(|| OwnError::WarmPlan("SOTA scan epoch exhausted"))
     }
 }
 
@@ -733,7 +733,7 @@ pub(crate) fn load_sota_scan_epoch<D: Driver>(
         return Ok(SotaScanEpoch::INITIAL);
     };
     let held = lent.get(&rec_key).map_err(OwnError::OptStore)?
-        .ok_or(OwnError::WarmPlan("missing SOTA scan epoch record"))?;
+        .ok_or_else(|| OwnError::WarmPlan("missing SOTA scan epoch record"))?;
     let raw = held.bytes.try_into().map_err(|_| OwnError::WarmPlan("invalid SOTA scan epoch length"))?;
     if rec_key != CasKey(ContentId::of(SOTA_EPOCH_REC_DOMAIN, held.bytes)) {
         return Err(OwnError::WarmPlan("SOTA scan epoch digest mismatch"));
@@ -1144,7 +1144,13 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
         }
     });
     // Only decline the speculative probe here. run_own reports epoch failures before launch.
-    let Ok(sota_epoch) = load_sota_scan_epoch(lent, pgo_shape) else { return None };
+    let sota_epoch = match load_sota_scan_epoch(lent, pgo_shape) {
+        Ok(epoch) => epoch,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::WarmBootImageOptional);
+            return None;
+        }
+    };
     let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
         target_abi_digest: warm_target_abi_digest(builder.isa, machine.features, geom, native_library),
         pgo_digest: warm_pgo_digest(bpg1_rec, home_blzpgo_digest, external_blzpgo_digest),
@@ -2323,9 +2329,18 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         };
         crate::run_fault::report(fault, &mut lazy, record)
     });
-    if let Some(why) = tier_table.opt_save_error.take() {
-        return Err(OwnError::OptStore(why));
-    }
+    // Preserve the child failure if both the run and an optimized record save failed.
+    let ran = match (ran, blaze_own::take_option(&mut tier_table.opt_save_error)) {
+        (run, None) => run,
+        (Ok(_), Some(why)) => return Err(OwnError::OptStore(why)),
+        (Err(run), Some(why)) => {
+            if let Err(unsaid) = err.line(cx, format_args!("blaze run: optimized code was not kept: {why}")) {
+                bstd::error::ignored(unsaid, Ignore::Unsaid);
+            }
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            Err(run)
+        }
+    };
     // 100% warm hit fast path: when an existing `Held::Today` `BZEX01` slab was reused verbatim
     // with zero newly resolved functions and zero newly opt-promoted functions, neither the start
     // list nor the `BZEX01` slabs changed — skip re-encoding the start list, scanning 16k+ opt
@@ -2359,12 +2374,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // current full image may certify the final tier epoch.
     let mut checkpoint_image = None;
     let mut scan_complete = true;
-    if !warm_boot_unchanged
-        && ran.is_ok()
-        && line.form != EntryForm::Comptime
-        && encoded_list.is_ok()
-        && let Some(geom) = boot_geom
-    {
+    // Keep failed runs for post-run cleanup. Only a completed run can publish images.
+    let ran = 'images: {
+        let completed = match ran {
+            Ok(completed) => completed,
+            Err(why) => break 'images Err(why),
+        };
+        if warm_boot_unchanged || line.form == EntryForm::Comptime || encoded_list.is_err() {
+            break 'images Ok(completed);
+        }
+        let Some(geom) = boot_geom else { break 'images Ok(completed) };
         let mut opt_overrides: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
         let mut opt_sig_entries = with alloc = alloc { Scratch::new() };
         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
@@ -2572,7 +2591,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 }
             }
         }
-    }
+        Ok(completed)
+    };
     // Collect any opt and captured BLZLIR03 CAS keys (plus actually-executed opt symbols for
     // weighted PGO — never polluting `BPG1` with unexecuted speculative publishes) before
     // dropping `lazy`.
@@ -3657,6 +3677,21 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             newly_no_tierup_count: 0,
             wrote_new_opt: false,
             opt_save_error: None,
+        }
+    }
+
+    /// Both drain paths stop saving after the first failure, but continue processing outcomes.
+    fn save_opt(&mut self, save: impl FnOnce() -> Result<bool, LentError>) {
+        if self.opt_save_error.is_some() {
+            return;
+        }
+        match save() {
+            Ok(wrote) => self.wrote_new_opt |= wrote,
+            Err(why) => {
+                if let Some(previous) = blaze_own::replace_linear(&mut self.opt_save_error, Some(why)) {
+                    unreachable!("the empty opt save slot already held {previous}");
+                }
+            }
         }
     }
 
@@ -5880,21 +5915,20 @@ where
                             );
                         }
                         if let Some((record_id, code_bytes)) = done.compiled {
-                            match save_opt_cas_with_inlined(
-                                lent,
-                                done.symbol,
-                                done.base_key,
-                                isa,
-                                machine.features,
-                                code_bytes,
-                                done.inlined_callees,
-                                |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
-                                opt_cas_keys,
-                                alloc,
-                            ) {
-                                Ok(wrote) => tier_table.wrote_new_opt |= wrote,
-                                Err(why) => { tier_table.opt_save_error.get_or_insert(why); }
-                            }
+                            tier_table.save_opt(|| {
+                                save_opt_cas_with_inlined(
+                                    lent,
+                                    done.symbol,
+                                    done.base_key,
+                                    isa,
+                                    machine.features,
+                                    code_bytes,
+                                    done.inlined_callees,
+                                    |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
+                                    opt_cas_keys,
+                                    alloc,
+                                )
+                            });
                             if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
                                 tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                             } else if OptForTierUp::check(code_bytes, lazy, needs).is_some() {
@@ -7181,21 +7215,20 @@ where
                 lazy.image_sources().0.persist_blzlir_bytes(CodeSymbol(done.symbol), done.base_key, lir_key, lir_bytes);
             }
             let ok = if let Some((record_id, code_bytes)) = done.compiled {
-                match save_opt_cas_with_inlined(
-                    lent,
-                    done.symbol,
-                    done.base_key,
-                    isa,
-                    machine.features,
-                    code_bytes,
-                    done.inlined_callees,
-                    |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
-                    opt_cas_keys,
-                    alloc,
-                ) {
-                    Ok(wrote) => tier_table.wrote_new_opt |= wrote,
-                    Err(why) => { tier_table.opt_save_error.get_or_insert(why); }
-                }
+                tier_table.save_opt(|| {
+                    save_opt_cas_with_inlined(
+                        lent,
+                        done.symbol,
+                        done.base_key,
+                        isa,
+                        machine.features,
+                        code_bytes,
+                        done.inlined_callees,
+                        |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0),
+                        opt_cas_keys,
+                        alloc,
+                    )
+                });
                 if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
                     tier_table.mark_opt_verified_identical(brand_alloc, done.symbol);
                     tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
@@ -7991,7 +8024,10 @@ mod tests {
         assert!(vars.is_empty());
         let refusal = explore_env(OpenExplore::Open, Telemetry::Restricted, &mut vars).expect_err("sandboxed --open");
         let message = bstd::mem::format_in!(&frame, "{refusal}");
-        assert!(message.as_str().contains("Run again without `--open`"));
+        match refusal {
+            OwnError::OpenWithoutTelemetry { .. } => assert!(message.as_str().contains("Run again without `--open`")),
+            other => panic!("unexpected sandboxed --open refusal: {other:?}"),
+        }
         assert!(vars.is_empty());
         match explore_env(OpenExplore::Open, Telemetry::DisabledByEnv, &mut vars) {
             Err(OwnError::OpenWithoutTelemetry { .. }) => {}
@@ -8066,16 +8102,25 @@ mod tests {
             };
             lent.put(&rec, Namespace::LOCAL, tag, bytes).expect("plant invalid epoch");
             lent.point(tag, &ptr, &rec).expect("point at invalid epoch");
-            assert!(matches!(load_sota_scan_epoch(&lent, Some(shape)), Err(OwnError::WarmPlan(_))));
+            match load_sota_scan_epoch(&lent, Some(shape)) {
+                Err(OwnError::WarmPlan(_)) => {}
+                Err(other) => panic!("unexpected corrupt epoch error: {other:?}"),
+                Ok(_) => panic!("accepted corrupt epoch"),
+            }
         }
-        assert!(SotaScanEpoch(u32::MAX).next().is_err());
+        match SotaScanEpoch(u32::MAX).next() {
+            Err(OwnError::WarmPlan("SOTA scan epoch exhausted")) => {}
+            Err(other) => panic!("unexpected overflow error: {other:?}"),
+            Ok(_) => panic!("scan epoch wrapped"),
+        }
         let bad_shape = ContentId([0xcd; 32]);
         lent.put(&sota_epoch_ptr_key(bad_shape), Namespace::LOCAL, tag, b"not a pointer").expect("plant collision");
         let mut walked = std::vec::Vec::new_in(*lent.alloc());
-        assert!(matches!(
-            finish_sota_scan_epoch(&lent, Some(bad_shape), SotaScanEpoch::INITIAL, true, &mut walked),
-            Err(OwnError::OptStore(LentError::PointerTag { .. }))
-        ));
+        match finish_sota_scan_epoch(&lent, Some(bad_shape), SotaScanEpoch::INITIAL, true, &mut walked) {
+            Err(OwnError::OptStore(LentError::PointerTag { .. })) => {}
+            Err(other) => panic!("unexpected epoch pointer error: {other:?}"),
+            Ok(_) => panic!("accepted epoch pointer collision"),
+        }
         assert!(walked.is_empty());
     }
 
@@ -8121,10 +8166,11 @@ mod tests {
         let (pr, wrote) = save_opt_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save public");
         assert!(wrote);
         assert!(!save_opt_cas_public(&lent, pub_ptr, code_bytes.as_slice()).expect("save again").1);
-        assert!(matches!(
-            save_opt_cas_public(&lent, pub_ptr, b"conflicting code"),
-            Err(LentError::TwoValues { .. })
-        ));
+        match save_opt_cas_public(&lent, pub_ptr, b"conflicting code") {
+            Err(LentError::TwoValues { .. }) => {}
+            Err(other) => panic!("unexpected public record conflict: {other:?}"),
+            Ok(_) => panic!("accepted conflicting public record"),
+        }
         assert_eq!(pr, pub_ptr);
         assert_eq!(lent.get(&pub_ptr).expect("get public").expect("present").namespace, Namespace::PUBLIC);
         // Simulate an M4 host with extra feature bits hitting the portable PUBLIC record:
@@ -11470,7 +11516,11 @@ mod tests {
         assert_eq!(view.raw().as_ptr(), extent.1.bytes().as_ptr());
         let other = Geometry::for_page_size(16_384).expect("geometry");
         for (entry, geometry, prefix) in [([3; 32], geom, false), (symbol, other, false), (symbol, geom, true)] {
-            assert!(matches!(mapped_image(Some(&extent), entry, geometry, prefix), Err(OwnError::BootImage(_))));
+            match mapped_image(Some(&extent), entry, geometry, prefix) {
+                Err(OwnError::BootImage(crate::boot_image::BootImageError::BadSection { .. })) => {}
+                Err(other) => panic!("unexpected image mismatch: {other:?}"),
+                Ok(_) => panic!("accepted incompatible launch descriptor"),
+            }
         }
     }
 
@@ -11535,7 +11585,7 @@ mod tests {
         let Ok(keys) = super::persist_slot_index(&lent, name, &mut rows) else {
             panic!("persist slot index");
         };
-        assert!(matches!(super::slot_index_keys(&lent, name), Ok(Some(pair)) if pair == keys));
+        assert_eq!(super::slot_index_keys(&lent, name).expect("read slot index keys"), Some(keys));
         let Ok(Some(index)) = super::slot_index(&lent, name) else {
             panic!("persisted slot index missing");
         };

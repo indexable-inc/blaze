@@ -203,7 +203,7 @@ impl<'a> TraitImplIndexBuilder<'a> {
         let mut index = Index::with_capacity_in(count, alloc);
         let rows = with alloc = alloc { Soa::<Bucket>::with_capacity(count) };
         let mut rows = guard(rows, alloc);
-        let members = with alloc = alloc { CompactVec::with_capacity(self.entries.len()) };
+        let members = with alloc = alloc { CompactVec::<ImplId>::with_capacity(self.entries.len()) };
         let mut members = guard(members, alloc);
         // Sorted runs give the prefix offsets directly, including blanket runs.
         let mut i = 0;

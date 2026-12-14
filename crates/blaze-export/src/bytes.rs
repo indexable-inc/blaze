@@ -106,17 +106,17 @@ pub fn get_be64(bytes: &[u8], at: usize) -> u64 {
 /// Checked readers for offsets from an untrusted image.
 #[inline]
 pub fn rd_u16(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+    Some(get16(bytes.get(at..)?.get(..2)?, 0))
 }
 
 #[inline]
 pub fn rd_u32(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+    Some(get32(bytes.get(at..)?.get(..4)?, 0))
 }
 
 #[inline]
 pub fn rd_u64(bytes: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
+    Some(get64(bytes.get(at..)?.get(..8)?, 0))
 }
 
 #[inline]

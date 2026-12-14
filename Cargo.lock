@@ -198,6 +198,7 @@ dependencies = [
  "blaze-surface",
  "blaze-tier",
  "blaze-toolchain",
+ "blaze-ty",
  "blaze-typeck",
  "blaze-unit-graph",
  "blaze-zir",
@@ -427,6 +428,7 @@ dependencies = [
  "blaze-machine",
  "blaze-mem",
  "blaze-own",
+ "blaze-queue",
  "blaze-sim",
  "blaze-std",
  "blaze-sys",
@@ -485,6 +487,7 @@ dependencies = [
  "blaze-api",
  "blaze-apple-sdk",
  "blaze-blake3",
+ "blaze-build",
  "blaze-build-script",
  "blaze-cap",
  "blaze-cas",
@@ -654,6 +657,7 @@ dependencies = [
  "blaze-sim",
  "blaze-std",
  "blaze-surface",
+ "blaze-ty",
  "blaze-typeck",
  "blaze-zir",
 ]
@@ -1943,6 +1947,7 @@ dependencies = [
  "blaze-ids",
  "blaze-own",
  "blaze-sim",
+ "blaze-sys",
 ]
 
 [[package]]

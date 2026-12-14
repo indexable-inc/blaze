@@ -66,7 +66,7 @@ pub(crate) fn probe(
             source_shard: key.0.0, item_key: item_key_from_content_id(id).0, local_slot: 0, kind: 0, flags: 0,
         };
         let reference = mounts.resolve(&import).map_err(|_| CliError::Text { what: "missing global Names export" })?;
-        let found = mounts.item(reference).ok_or(CliError::Text { what: "invalid global Names local index" })?;
+        let found = mounts.item(reference).ok_or_else(|| CliError::Text { what: "invalid global Names local index" })?;
         if found.content_hash != item(id, found.payload).content_hash {
             return Err(CliError::Text { what: "wrong payload under a global Names export key" });
         }
@@ -124,6 +124,6 @@ impl Fresh {
         let reference = mounts.resolve(&import)
             .map_err(|_| CliError::Text { what: "missing newly sealed global Names scope" })?;
         mounts.item(reference).map(|row| row.payload)
-            .ok_or(CliError::Text { what: "invalid newly sealed global Names index" })
+            .ok_or_else(|| CliError::Text { what: "invalid newly sealed global Names index" })
     }
 }

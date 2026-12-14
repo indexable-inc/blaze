@@ -1163,8 +1163,10 @@ impl<'id> GenerationLog<'id> {
             if slot.is_some() {
                 *slot = Some(leaf_count);
                 if i != leaf_count {
-                    let (before, after) = self.leaves.as_mut_slice().split_at_mut(i);
-                    swap_linear(&mut before[leaf_count], &mut after[0]);
+                    let [dest, .., src] = &mut self.leaves.as_mut_slice()[leaf_count..=i] else {
+                        unreachable!("distinct leaf slots during compaction");
+                    };
+                    swap_linear(dest, src);
                 }
                 leaf_count += 1;
             }

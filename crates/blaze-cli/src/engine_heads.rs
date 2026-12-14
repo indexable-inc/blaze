@@ -6897,8 +6897,16 @@ mod nested {
                 assert_eq!((row.ns, elapsed), (index as u64, index as u64));
             }
         }
-        for slots in [&[0, 2][..], &[0, 1, 1], &[0, 1, 3]] {
-            assert!(merge(slots).is_err());
+        for (slots, expected) in [
+            (&[0, 2][..], MergeError::Missing { split: 1 }),
+            (&[0, 1, 1], MergeError::Twice { split: 1 }),
+            (&[0, 1, 3], MergeError::Past { split: 3, splits: 3 }),
+        ] {
+            match merge(slots) {
+                Err(CliError::Text { what }) => assert_eq!(what, std::format!("{expected}")),
+                Err(error) => panic!("unexpected merge error for {slots:?}: {error}"),
+                Ok(_) => panic!("merged invalid slots {slots:?}"),
+            }
         }
     }
 

@@ -12,7 +12,8 @@ edition = "2024"
 
 [[bin]]
 name = "front-smoke"
-path = "main.rs"
+# tests/front/main.rs would also register as a blaze-bootstrap integration test.
+path = "smoke.rs"
 
 [dependencies]
 helper = { path = "helper" }

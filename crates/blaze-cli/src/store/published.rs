@@ -638,9 +638,11 @@ pub fn walk_workspace_base<'l, D: Driver>(
     dedup_sorted(&mut frames);
     for &key in frames.iter() {
         let what = "workspace base BZEX01 Names/Heads shard";
-        let rec = lent.get(&key)
+        let Some(rec) = lent.get(&key)
             .map_err(|why| PublishedError::RecordStore { what, key, why })?
-            .ok_or(PublishedError::MissingRecord { what, key })?;
+        else {
+            return Err(PublishedError::MissingRecord { what, key });
+        };
         if crate::engine_check::world_frame_key(rec.bytes).0 != key.0
             || blaze_build::compiled_world::ItemShardView::from_bytes(rec.bytes).is_err()
         {

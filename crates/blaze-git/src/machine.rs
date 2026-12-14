@@ -9,7 +9,7 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::{
-    Kind as ObjectKind, Oid,
+    Kind as ObjectKind, Oid, oid_of,
     store::{self, Base, Commit, Idx},
 };
 use blaze_hash::{BuildKeyHasher, cap::Map};
@@ -1039,7 +1039,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         self.record_worktree_entry(path_bytes, FileStatus::TypeChanged);
                         continue;
                     };
-                    if Oid::of(ObjectKind::Blob, target) != entry.oid {
+                    if oid_of(ObjectKind::Blob, target) != entry.oid {
                         self.counts.modified = self.counts.modified.saturating_add(1);
                         self.record_sample_bytes(path_bytes, ChangeKind::Modified);
                         self.record_worktree_entry(path_bytes, FileStatus::Modified);
@@ -1987,7 +1987,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         })?;
                         core::mem::swap(&mut current, &mut scratch);
                     }
-                    if Oid::of(kind, &current) != pending.want_oid {
+                    if oid_of(kind, &current) != pending.want_oid {
                         return Err(GitError {
                             file: GitFile::PackData(pack_oid),
                             at: pending.offset,
@@ -2203,7 +2203,7 @@ fn conflict_xy(stage_mask: u8) -> (FileStatus, FileStatus) {
 /// conversion for non-binary files when configured.
 pub fn hash_worktree_blob(bytes: &[u8], autocrlf: AutoCrlf) -> Oid using alloc: Alloc<'_> {
     if autocrlf == AutoCrlf::False || memchr(b'\r', bytes).is_none() || is_binary(bytes) {
-        return Oid::of(ObjectKind::Blob, bytes);
+        return oid_of(ObjectKind::Blob, bytes);
     }
     let mut cleaned = Scratch::with_capacity(bytes.len());
     let mut i = 0;
@@ -2215,7 +2215,7 @@ pub fn hash_worktree_blob(bytes: &[u8], autocrlf: AutoCrlf) -> Oid using alloc: 
         cleaned.push(bytes[i]);
         i += 1;
     }
-    Oid::of(ObjectKind::Blob, &cleaned)
+    oid_of(ObjectKind::Blob, &cleaned)
 }
 
 /// Git's standard binary sniff (`buffer_is_binary`): NUL byte in the first 8000 bytes.

@@ -1037,7 +1037,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             if round == super::super::super::reach::MOST_FNS {
                 return Err(LazyRefusal::Adt { adt: self.refused_shown(first), why: Box::from("rows still missing after the most rounds") });
             }
-            for k in missing.drain(..) {
+            for &k in missing.as_slice() {
                 if self.store.adts.contains_key(&k) {
                     continue;
                 }
@@ -1047,6 +1047,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 };
                 self.adt_row(lib, k)?;
             }
+            missing.clear();
         }
         Ok(())
     }

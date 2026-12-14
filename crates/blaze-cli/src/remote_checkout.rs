@@ -90,11 +90,16 @@ pub enum RemoteCheckoutError {
     Fs { path: AString<'static>, error: FsError },
     /// A relative path inside the remote checkout cache or tarball was invalid.
     Path { raw: AString<'static>, error: PathError },
+    /// The installed launcher could not be read to identify its runtime.
+    Launcher { path: AString<'static>, why: AString<'static> },
 }
 
 impl fmt::Display for RemoteCheckoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            RemoteCheckoutError::Launcher { path, why } => {
+                write!(f, "remote checkout: cannot identify launcher at `{}`: {}", path.as_str(), why.as_str())
+            }
             RemoteCheckoutError::Spec { raw, why } => {
                 write!(f, "remote checkout `{}`: invalid specifier: {} (remote_checkout.rs)", raw.as_str(), why.as_str())
             }
@@ -1611,7 +1616,11 @@ mod tests {
         tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("repopulate lost input");
         assert_eq!(checkout.map_read(&cx, &source).expect("restored").bytes(), b"fn main() {}");
         checkout.publish_unsynced(&cx, &source, Content::bytes(b"fn evil() {}"), Unsynced::No).expect("alter");
-        assert!(matches!(tree.prepare_native_inputs(&cx, &checkout, cx.frame()), Err(CliError::Changed { .. })));
+        match tree.prepare_native_inputs(&cx, &checkout, cx.frame()) {
+            Err(CliError::Changed { paths }) => assert!(paths.ends_with("main.rs"), "{paths}"),
+            Err(other) => panic!("unexpected checkout refusal: {other}"),
+            Ok(()) => panic!("accepted a changed native input"),
+        }
 
         let other = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).expect("other commit");
         dir.publish_synced(&cx, &path(other), Content::bytes(pack.as_slice())).expect("wrong pack");
@@ -2044,6 +2053,21 @@ mod tests {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LaunchFailure {
+    CleanupReported,
+    DiagnosticWrite,
+}
+
+impl bstd::error::Why for LaunchFailure {
+    fn id(self) -> &'static str {
+        match self {
+            Self::CleanupReported => "cleanup-reported: returning the prebuilt resolution failure after reporting cleanup",
+            Self::DiagnosticWrite => "diagnostic-write: stderr refused diagnostics while returning the original failure",
+        }
+    }
+}
+
 mod launch_policy {
     use super::{CliError, Cx, Fs, GitRequest, Out, resolve_run};
     use crate::{Flags, env_var, prebuilt_run, store};
@@ -2088,8 +2112,24 @@ mod launch_policy {
             &mut prebuilt_run::HttpStreamTransport::new(clock, heap),
             Some(&mut prebuilt_run::LocalCasChunkStore::new(&lent)), cx.frame(),
         );
-        store::after_answer_printed(cx, lent, &store, false, clock, err)?;
-        match decision? {
+        let cleanup = store::after_answer_printed(cx, lent, &store, false, clock, err);
+        let decision = match decision {
+            Ok(value) => {
+                cleanup?;
+                value
+            }
+            Err(primary) => {
+                if let Err(why) = cleanup {
+                    let told = err.line(cx, format_args!("blaze run: prebuilt store cleanup failed: {why}"));
+                    bstd::error::ignored(why, super::LaunchFailure::CleanupReported);
+                    if let Err(write) = told {
+                        bstd::error::ignored(write, super::LaunchFailure::DiagnosticWrite);
+                    }
+                }
+                return Err(primary);
+            }
+        };
+        match decision {
             prebuilt_run::LivePrebuiltDecision::CompileFromSource => Ok(Some(commit)),
             prebuilt_run::LivePrebuiltDecision::RunVerifiedPrebuilt { .. } => Ok(None),
             prebuilt_run::LivePrebuiltDecision::LocalWorkspace => {
@@ -2110,22 +2150,32 @@ mod launch_record {
         pub(super) fn new(
             cx: &Cx, host: &bstd::host::Host, args: &bstd::args::Args,
             env: Option<&bstd::env::Env>, commit: blaze_git::Oid, secret: &crate::store::env_secret::EnvSecret,
-        ) -> Option<Self> {
+            heap: &'static blaze_own::Heap,
+        ) -> Result<Option<Self>, CliError> {
+            use crate::own_process::OwnError;
             // Never accept the producer's missing-build-id sentinel as an image identity.
-            bstd::host::build_id_self()?;
-            let exe = host.exe().ok()?;
-            let path = crate::own_process::launcher_beside(&exe, cx.frame()).ok()?;
+            let Some(_) = bstd::host::build_id_self() else { return Ok(None) };
+            let own = |why| CliError::OwnProcess(blaze_own::Box::new_in(why, heap.alloc()));
+            let exe = host.exe()?;
+            let path = crate::own_process::launcher_beside(&exe, cx.frame()).map_err(own)?;
+            let launcher_error = |error| CliError::RemoteCheckout(blaze_own::Box::new_in(
+                RemoteCheckoutError::Launcher {
+                    path: owned_str(path.as_str(), heap.alloc()),
+                    why: format_owned(format_args!("{error}"), heap.alloc()),
+                },
+                heap.alloc(),
+            ));
             // The launcher can be tens of MiB. Read just its Mach-O UUID or ELF build note.
-            let (_, size) = crate::launcher_stub::stat_file(path.as_str()).ok()?;
+            let (_, size) = crate::launcher_stub::stat_file(path.as_str()).map_err(launcher_error)?;
             let mut head = [0; blaze_launch::STUB_SLOT_SIZE];
-            if !crate::launcher_stub::read_slot_at(path.as_str(), 0, size, &mut head).ok()? {
-                return None;
+            if !crate::launcher_stub::read_slot_at(path.as_str(), 0, size, &mut head).map_err(launcher_error)? {
+                return Ok(None);
             }
-            let launcher = bstd::host::build_id_in(&head)?;
-            let isa = crate::run_parent::isa().ok()?;
+            let Some(launcher) = bstd::host::build_id_in(&head) else { return Ok(None) };
+            let isa = crate::run_parent::isa().map_err(|why| own(OwnError::Parent(why)))?;
             let abi = crate::own_process::warm_target_abi_digest(
                 isa, blaze_ladder::code_records::export_machine(isa).features,
-                crate::boot_image::Geometry::for_host().ok()?, None,
+                crate::boot_image::Geometry::for_host().map_err(|why| own(OwnError::BootImage(why)))?, None,
             );
             let mut runtime = Hasher::new("blaze github bundle runtime 1");
             runtime.part(&crate::producers::image_identity()).part(&abi).part(launcher.as_bytes());
@@ -2136,7 +2186,8 @@ mod launch_record {
             }
             // Only a per-install keyed digest of the environment may reach a cache filename.
             let sealed = secret.hash_env_opt("blaze github run env 1", Some(&runtime.finish().0));
-            Some(Self::key(commit, crate::graph::TargetTriple::host()?.as_str(), args.each(), ContentId(sealed)))
+            let Some(target) = crate::graph::TargetTriple::host() else { return Ok(None) };
+            Ok(Some(Self::key(commit, target.as_str(), args.each(), ContentId(sealed))))
         }
 
         fn key<'a>(
@@ -2253,7 +2304,11 @@ mod launch_record {
             malformed.extend_from_slice(invalid.as_bytes());
             dir.publish_synced(&cx, &record, Content::bytes(&malformed)).expect("invalid name");
             miss(&target);
-            assert!(target.publish(&cx, &dir, invalid).is_err());
+            match target.publish(&cx, &dir, invalid) {
+                Err(CliError::Text { what: "invalid GitHub run bundle or binary name" }) => {}
+                Err(other) => panic!("unexpected refusal for {invalid:?}: {other}"),
+                Ok(image) => panic!("published {} bytes under invalid binary name {invalid:?}", image.bytes().len()),
+            }
         }
         target.publish(&cx, &dir, "rg").expect("commit record");
         let (image, bin) = key(1, "host", "rg", "pcre", "second").lookup(&cx, &dir).expect("lookup").expect("hit");
@@ -2367,7 +2422,7 @@ pub(crate) mod fast_launch {
             cx, fs, env, net, host, clock, rng, err, heap, home, raw, &flags,
         )? else { return Ok(None) };
         let secret = crate::store::Home::of_env(cx, fs, env)?.load_env_secret(cx, rng, cx.frame())?;
-        let Some(target) = FastLaunchTarget::new(cx, host, args, env, commit, &secret) else { return Ok(None) };
+        let Some(target) = FastLaunchTarget::new(cx, host, args, env, commit, &secret, heap)? else { return Ok(None) };
         let remote = |why| CliError::RemoteCheckout(blaze_own::Box::new_in(why, heap.alloc()));
         let dir = super::checkout_cache(cx, fs, home, heap.alloc()).map_err(remote)?;
         let (bundle, bin) = if let Some(hit) = target.lookup(cx, &dir)? {
@@ -2399,12 +2454,21 @@ pub(crate) mod fast_launch {
             let result = bundle_status(crate::build::command(
                 cx, &build, fs, env, net, host, clock, rng, &capture.out, build_err, phases, heap,
             ));
-            if !matches!(&result, Ok(None) | Ok(Some(Status::OK))) {
+            let report = || {
                 let (stdout, stderr) = capture.take_strings(heap.alloc());
                 err.write(cx, stdout.as_str())?;
-                err.write(cx, stderr.as_str())?;
-            }
-            let Some(status) = result? else {
+                err.write(cx, stderr.as_str())
+            };
+            let status = match result {
+                Ok(status) => status,
+                Err(primary) => {
+                    if let Err(write) = report() {
+                        bstd::error::ignored(write, super::LaunchFailure::DiagnosticWrite);
+                    }
+                    return Err(primary);
+                }
+            };
+            let Some(status) = status else {
                 if !flags.quiet {
                     err.line(cx, "Comptime entry requires the run engine. Starting it directly.")?;
                 }
@@ -2412,6 +2476,7 @@ pub(crate) mod fast_launch {
                 return Ok(None);
             };
             if status != Status::OK {
+                report()?;
                 return Ok(Some(Status(crate::program::NOT_RUN)));
             }
             (target.publish(cx, &dir, bin)?, bin.to_owned())
@@ -2424,9 +2489,13 @@ pub(crate) mod fast_launch {
     #[test]
     fn only_comptime_entries_return_to_the_run_engine() {
         let unsupported = CliError::Usage("--bundle cannot launch a comptime entry");
-        assert!(matches!(bundle_status(Err(unsupported)), Ok(None)));
-        assert!(matches!(bundle_status(Err(CliError::Usage("bad option"))), Err(CliError::Usage("bad option"))));
-        assert!(matches!(bundle_status(Ok(Status::FAILED)), Ok(Some(status)) if status == Status::FAILED));
+        assert!(bundle_status(Err(unsupported)).expect("comptime entry").is_none());
+        match bundle_status(Err(CliError::Usage("bad option"))) {
+            Err(CliError::Usage("bad option")) => {}
+            Err(other) => panic!("unexpected usage refusal: {other}"),
+            Ok(_) => panic!("accepted a bad option"),
+        }
+        assert_eq!(bundle_status(Ok(Status::FAILED)).expect("build status"), Some(Status::FAILED));
         let local = Args::from_list(ArgList::from_slices_in(
             &["blaze", "run", ".", "--", "github:org/repo"], blaze_own::testing::heap().shared(),
         ));

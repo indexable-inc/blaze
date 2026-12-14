@@ -131,9 +131,9 @@ pub(super) fn intern_portable_ty<A: Allocator + Copy>(
         return Ok(id);
     }
     let alloc = *imports.allocator();
-    let mut stack = Vec::new_in(alloc);
-    let mut children = Vec::new_in(alloc);
-    let mut ids = Vec::new_in(alloc);
+    let mut stack: Vec<(PTy, Option<usize>), A> = Vec::new_in(alloc);
+    let mut children: Vec<PTy, A> = Vec::new_in(alloc);
+    let mut ids: Vec<PoolTyId, A> = Vec::new_in(alloc);
     // A finish task replaces its ordered child results by the parent's ID.
     stack.push((t, None));
     while let Some((current, finish)) = stack.pop() {

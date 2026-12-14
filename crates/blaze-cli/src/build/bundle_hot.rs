@@ -503,10 +503,11 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut bytes = PgoSiteTable::new_in(&[], &[body(1, 5)], 1, alloc).encode(alloc);
         *bytes.last_mut().expect("digest") ^= 1;
-        assert!(matches!(
-            HotBundlePolicy::from_pgo_bytes(Some(bytes.as_slice()), HotBundleConfig::DEFAULT, alloc),
-            Err(PgoStoreError::Decode(blaze_lir::pgo::PgoRecordError::BadDigest))
-        ));
+        match HotBundlePolicy::from_pgo_bytes(Some(bytes.as_slice()), HotBundleConfig::DEFAULT, alloc) {
+            Err(PgoStoreError::Decode(blaze_lir::pgo::PgoRecordError::BadDigest)) => {}
+            Err(other) => panic!("expected BPG1 digest failure, got {other}"),
+            Ok(_) => panic!("accepted a profile with a damaged BPG1 digest"),
+        }
     }
 
     fn node(id: u32, kind: RowKind, callees: &[usize]) -> ReachNode<'_> {

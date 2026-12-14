@@ -28,6 +28,8 @@ use crate::world::{AdtKind, Def, World};
 const MAX_DEPTH: usize = 16;
 /// Maximum total matrix usefulness steps per `match` expression (Rule 18).
 const MAX_STEPS: usize = 4096;
+/// Largest slice length enumerated during matrix specialization.
+const MAX_SLICE_LEN_CHECK: usize = 16;
 /// Maximum depth when checking whether a type is uninhabited (Rule 18).
 const MAX_UNINHAB_DEPTH: usize = 8;
 /// Maximum total node evaluations per `is_uninhabited` query (prevents exponential blowup
@@ -848,15 +850,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Uses an explicit iterative DFS worklist (zero direct recursion per Rule 18).
     fn matrix_has_uncovered(&mut self, arms: &[Arm], root_ty: Ty) -> Result<Option<Ty>, Stop> {
         let mut scratch = MatrixScratch::new(self.alloc);
-        let mut rows = Vec::with_capacity_in(arms.len(), self.alloc);
+        let mut rows: Matrix<'a> = Vec::with_capacity_in(arms.len(), self.alloc);
         for arm in arms {
             if arm.guard.is_none() {
-                let mut row = Vec::with_capacity_in(1, self.alloc);
+                let mut row: Row<'a> = Vec::with_capacity_in(1, self.alloc);
                 row.push(Cell::Pat(arm.pat));
                 rows.push(row);
             }
         }
-        let mut types = Vec::with_capacity_in(1, self.alloc);
+        let mut types: Columns<'a> = Vec::with_capacity_in(1, self.alloc);
         types.push(root_ty);
         scratch.work.push((rows, types, 0, None));
 
@@ -1187,7 +1189,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
             TyView::Slice(elem_ty) => {
-                const MAX_SLICE_LEN_CHECK: usize = 16;
                 let mut beyond_exact = 0usize;
                 let mut max_prefix = 0usize;
                 let mut max_suffix = 0usize;

@@ -695,14 +695,15 @@ mod tests {
         let _guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(tree));
         assert_eq!(script_files_digest_in_dir(&cx, &root_ro, "", "./build/main.rs", &out_frame, &scratch).expect("virtual script"), script_got);
         assert_eq!(package_files_digest_in_dir(&cx, &root_ro, "", &out_frame, &scratch).expect("virtual package"), pkg_got);
-        assert!(matches!(
-            script_files_digest_in_dir(&cx, &root_ro, "", "missing.rs", &out_frame, &scratch),
-            Err(CliError::MacroFiles(MacroFilesError::MissingInput { at })) if at == "missing.rs"
-        ));
-        assert!(matches!(
-            package_files_digest_in_dir(&cx, &root_ro, "missing", &out_frame, &scratch),
-            Err(CliError::MacroFiles(MacroFilesError::MissingInput { at })) if at == "missing"
-        ));
+        fn assert_missing(expected: &str, digest: Result<&str, CliError>) {
+            match digest {
+                Err(CliError::MacroFiles(MacroFilesError::MissingInput { at })) => assert_eq!(at, expected),
+                Err(error) => panic!("unexpected digest error for {expected}: {error}"),
+                Ok(_) => panic!("computed digest for missing input {expected}"),
+            }
+        }
+        assert_missing("missing.rs", script_files_digest_in_dir(&cx, &root_ro, "", "missing.rs", &out_frame, &scratch));
+        assert_missing("missing", package_files_digest_in_dir(&cx, &root_ro, "missing", &out_frame, &scratch));
     }
 
     #[test]

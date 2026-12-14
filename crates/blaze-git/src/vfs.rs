@@ -12,7 +12,7 @@
 
 #![blaze::sans_io]
 
-use blaze_git_fetch::{Kind as ObjectKind, Oid};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 
@@ -1277,7 +1277,7 @@ impl<'a> LazyVfs<'a> {
                             let modified = if f.mode != base_norm {
                                 true
                             } else if let Some(ref bytes) = f.overlay_bytes {
-                                Oid::of(ObjectKind::Blob, bytes) != b.oid
+                                oid_of(ObjectKind::Blob, bytes) != b.oid
                             } else {
                                 f.base_oid != Some(b.oid)
                             };
@@ -1293,7 +1293,7 @@ impl<'a> LazyVfs<'a> {
                         }
                         NodeBody::Symlink(s) if base_is_symlink => {
                             let modified = if let Some(ref tgt) = s.overlay_target {
-                                Oid::of(ObjectKind::Blob, tgt) != b.oid
+                                oid_of(ObjectKind::Blob, tgt) != b.oid
                             } else {
                                 s.base_oid != Some(b.oid)
                             };
@@ -1551,7 +1551,7 @@ impl<'a> LazyVfs<'a> {
                     }
                     let sub_oid = self.write_dir_tree(*child_ino, depth + 1, store)?;
                     // Skip empty subtrees created after child deletion.
-                    if sub_oid == Oid::of(ObjectKind::Tree, &[]) {
+                    if sub_oid == oid_of(ObjectKind::Tree, &[]) {
                         continue;
                     }
                     (0o040000, sub_oid)

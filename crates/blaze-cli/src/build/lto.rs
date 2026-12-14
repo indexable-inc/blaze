@@ -1071,9 +1071,9 @@ impl LtoProgressSink for CliLtoProgress<'_> {
 /// Parallel snapshot probes stay lock-free on hits and misses. Only faults take the lock.
 struct HomeLtoSyncReader {
     snapshot: blaze_cas::plain::Snapshot<blaze_own::SharedAlloc<'static>>,
-    // ErrorText owns a thread-local Alloc. Keep the store error intact until the coordinator
-    // can format it after the workers join.
-    fault: blaze_core::lock::Lock<Option<([u8; 32], blaze_cas::plain::SnapshotError)>>,
+    // ErrorText owns a thread-local Alloc. Send the first diagnostic through the shared heap.
+    shared: SharedAlloc<'static>,
+    fault: blaze_core::lock::Lock<Option<([u8; 32], blaze_own::String<SharedAlloc<'static>>)>>,
     clock: bstd::clock::Clock,
     began: bstd::clock::Instant,
 }
@@ -1097,7 +1097,8 @@ impl ExportLtoSyncReader for HomeLtoSyncReader {
             Err(why) => {
                 let mut fault = self.fault.lock();
                 if fault.is_none() {
-                    *fault = Some((key, why));
+                    *fault = Some((key, blaze_own::format_in!(self.shared, "{why}")));
+                    bstd::error::ignored(why, Ignore::KeptAsWords);
                 } else {
                     bstd::error::ignored(why, Ignore::SnapshotProbe);
                 }
@@ -1161,6 +1162,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
             Ok(()) => match lent.snapshot_in(heap.shared()) {
                 Ok(snapshot) => Some(HomeLtoSyncReader {
                     snapshot,
+                    shared: heap.shared(),
                     fault: blaze_core::lock::Lock::new("export LTO snapshot fault", None),
                     clock: phases.clock().clone(),
                     began,
@@ -1204,9 +1206,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
     pub(super) fn take_error(&self) -> Option<LtoCacheFault> {
         // A failed probe can lead to a second error writing the same key.
         if let Some((key, why)) = self.sync_reader.as_ref().and_then(|r| r.fault.lock().take()) {
-            let shown = Self::format_display_in(&why, self.frame, self.heap);
-            bstd::error::ignored(why, Ignore::KeptAsWords);
-            return Some(LtoCacheFault::Read { key, why: shown });
+            return Some(LtoCacheFault::Read { key, why: owned_str(why.as_str(), self.heap.alloc()) });
         }
         self.io_error.borrow_mut().take()
     }

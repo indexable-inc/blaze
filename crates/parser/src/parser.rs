@@ -572,7 +572,9 @@ impl<'t, S: Sink> Parser<'t, S> {
         if open >= inp.len() {
             return false;
         }
-        let closed = self.closed_curlies.get_or_insert_with(|| Cow::Owned(closed_curlies(inp)));
+        let closed = self
+            .closed_curlies
+            .get_or_insert_with(|| -> Cow<'t, [u64]> { Cow::Owned(closed_curlies(inp)) });
         let word = match closed {
             Cow::Borrowed(bits) => bits[open >> 6],
             Cow::Owned(bits) => bits[open >> 6],

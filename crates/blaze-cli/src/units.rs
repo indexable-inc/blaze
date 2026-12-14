@@ -4223,7 +4223,11 @@ native = { package = "real-native", version = "1" }
         assert!(names.contains("real-native"));
         assert!(!names.contains("helper"));
         assert!(!names.contains("runtime"));
-        assert!(build_dep_package_names(&cx, &root, "missing", blaze_world::PathKind::Member, cx.frame()).is_err());
+        match build_dep_package_names(&cx, &root, "missing", blaze_world::PathKind::Member, cx.frame()) {
+            Err(CliError::Fs(error)) => assert_eq!(error.kind, bstd::fs::FsKind::NotFound),
+            Err(error) => panic!("unexpected manifest error: {error}"),
+            Ok(_) => panic!("read build dependencies without a manifest"),
+        }
 
         put("vendor/Cargo.toml", "[workspace.dependencies]\nhelper = { package = \"nested-helper\", version = \"1\" }\n");
         put("vendor/libs/pkg/Cargo.toml", "[build-dependencies]\nhelper.workspace = true\n");

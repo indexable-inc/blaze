@@ -5,6 +5,19 @@ description: "How to find out why a blaze run did what it did from what it recor
 
 # Debugging blaze from its profile
 
+## Identify the compiler behind a staged JIT executable
+
+Read the embedded v2 launcher manifest without executing the file. Set `exe` to its path.
+
+```sh
+rg -aUo '(?-u:BZSTUB_SLOT_0001PATCHED_STUB_001(?s:.{4})mode=jit-exec\nversion=2\nblaze_hex=[0-9a-f]+\ncheckout_hex=[0-9a-f]+)' "$exe" |
+  perl -ne 'print "$1=",pack("H*",$2),"\n" if /^(blaze|checkout)_hex=([0-9a-f]+)$/'
+```
+
+The launcher re-execs the printed compiler for JIT work (blaze-launcher/src/unix.rs).
+Resolve its symlinks and check the installed generation's meta.json before attributing a
+compiler failure to the checkout. No match means this probe found no v2 JIT header.
+
 ## ask-the-profile-first (rule 17)
 
 Every check already records each phase's tasks planned and entered, its wasted entries and why tasks

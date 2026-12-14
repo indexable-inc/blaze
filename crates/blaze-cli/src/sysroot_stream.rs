@@ -2654,7 +2654,7 @@ mod tests {
                     total_len: Some(bundle_v2.len() as u64),
                 })
             },
-            || unreachable!("up-to-date store must not open full GET"),
+            || -> Result<std::vec::Vec<u8>, SysrootError> { unreachable!("up-to-date store must not open full GET") },
             |_, _, _, _| unreachable!("up-to-date store must not stream full GET"),
         )
         .expect("up-to-date range fetch");
@@ -2715,7 +2715,9 @@ mod tests {
                     total_len: Some(bundle_v2.len() as u64),
                 })
             },
-            || unreachable!("already-verified pinned bundle must not re-download"),
+            || -> Result<std::vec::Vec<u8>, SysrootError> {
+                unreachable!("already-verified pinned bundle must not re-download")
+            },
             |_, _, _, _| unreachable!("already-verified pinned bundle must not re-stream"),
         )
         .expect("pinned noop");
@@ -2782,7 +2784,9 @@ mod tests {
                     })
                 }
             },
-            || unreachable!("tampered 206 must fail loudly, never fall back"),
+            || -> Result<std::vec::Vec<u8>, SysrootError> {
+                unreachable!("tampered 206 must fail loudly, never fall back")
+            },
             |_, _, _, _| unreachable!("tampered 206 must fail loudly"),
         )
         .expect_err("1-bit tampered range segment must be rejected");

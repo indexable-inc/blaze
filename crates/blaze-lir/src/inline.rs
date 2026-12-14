@@ -256,7 +256,7 @@ fn inline_as<A: Allocator + Copy>(
     swap: bool,
     alloc: A,
 ) -> Result<Inlined<A>, InlineError> {
-    let mut summaries = new_map(&alloc);
+    let mut summaries: Map<BodyId, FnSummary, FixedState, A> = new_map(&alloc);
     let (nodes, children) = plan_trivial(view, root, bodies, bound, &mut summaries, &alloc)?;
     let (func, _imported) = emit(&nodes, &children, bodies, false, swap, &alloc)?;
     let mut read = Vec::with_capacity_in(nodes.len().saturating_sub(1), alloc);
@@ -276,7 +276,7 @@ pub fn inline_guided<A: Allocator + Copy>(
     policy: InlinePolicy,
     alloc: A,
 ) -> Result<GuidedInlined<A>, InlineError> {
-    let mut summaries = new_map(&alloc);
+    let mut summaries: Map<BodyId, FnSummary, FixedState, A> = new_map(&alloc);
     inline_guided_with_cache(view, root, bodies, weights, policy, &mut summaries, alloc)
 }
 

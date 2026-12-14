@@ -167,12 +167,15 @@ impl<'w> IntoWorldBridge<'w> for CompiledWorldView<'w, ()> {
     }
 }
 
-impl<'w, I> IntoWorldBridge<'w> for &CompiledWorldView<'w, I>
-where
-    CompiledWorldView<'w, I>: Copy + IntoWorldBridge<'w>,
-{
+impl<'w> IntoWorldBridge<'w> for &CompiledWorldView<'w> {
     fn into_world_bridge(self, alloc: Alloc<'static>) -> WorldBridge<'w> {
-        (*self).into_world_bridge(alloc)
+        WorldBridge::from_view(self, alloc)
+    }
+}
+
+impl<'w> IntoWorldBridge<'w> for &CompiledWorldView<'w, ()> {
+    fn into_world_bridge(self, alloc: Alloc<'static>) -> WorldBridge<'w> {
+        WorldBridge::from_live_view(self, alloc)
     }
 }
 

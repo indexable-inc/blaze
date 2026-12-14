@@ -801,7 +801,8 @@ mod tests {
         use crate::engine_ready_edit::{Chosen, Driver, DriverFacts, Entering, StoredBase, choose_driver, cold_candidates};
         use bstd::io::{Io, Limits, SimWorld};
         let facts = DriverFacts { forced: Some(Driver::Ready), root: None, base: StoredBase::Own, changed: &[], stood: false, lines: false };
-        assert!(matches!(choose_driver(&facts, || panic!("no stored readers")), Ok(Ok(Chosen::Wake { files: 0 }))));
+        let chosen = choose_driver(&facts, || panic!("no stored readers")).expect("choose ready driver");
+        assert_eq!(chosen, Ok(Chosen::Wake { files: 0 }));
         let io = Io::simulated(SimWorld::new(45, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let clock = io.need_clock().expect("clock");
