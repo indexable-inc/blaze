@@ -95,6 +95,10 @@ const _: () = {
     assert!(core::mem::offset_of!(SYSTEM_INFO, wProcessorRevision) == 46);
 };
 
+/// Restrict the library and dependency search to the Windows system directory.
+/// replaces windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
 // ---- Functions -------------------------------------------------------------------------------
 
 // SAFETY: kernel32 system ABI with pointer-sized module handles, DWORD capacities,
@@ -105,6 +109,10 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::SystemInformation::GetSystemInfo
     pub fn GetSystemInfo(lpsysteminfo: *mut SYSTEM_INFO);
+
+    /// System directory length excluding NUL, required capacity on truncation, or zero on failure.
+    /// replaces windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW
+    pub fn GetSystemDirectoryW(lpbuffer: PWSTR, size: u32) -> u32;
 
     /// `GetModuleHandleW` (libloaderapi.h): the base of a loaded module, the executable's for a
     /// null name; null when no such module is loaded. Takes no reference to it.
@@ -128,6 +136,10 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::LibraryLoader::LoadLibraryW
     pub fn LoadLibraryW(lplibfilename: PCWSTR) -> HMODULE;
+
+    /// Load a library with explicit search flags. The reserved file handle must be null.
+    /// replaces windows_sys::Win32::System::LibraryLoader::LoadLibraryExW
+    pub fn LoadLibraryExW(lplibfilename: PCWSTR, hfile: Handle, dwflags: u32) -> HMODULE;
 
     /// `FreeLibrary` (libloaderapi.h): decrements the reference count of a module loaded via
     /// `LoadLibraryW`, unmapping it when the count reaches zero.

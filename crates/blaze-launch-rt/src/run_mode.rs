@@ -663,6 +663,9 @@ pub enum RunModeError {
     Unwind { record: RecordId, why: UnwindError },
     /// The record's unwind entry could not be made.
     Eh { record: RecordId, why: EhError },
+    /// A native ARM64 Windows frame is invalid or requires a language handler.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    Arm64Unwind { record: RecordId, why: blaze_export::pe::PeEmitError },
     /// The record could not be placed.
     Place { record: RecordId, why: PlaceError },
     /// A C name record `record` calls or reads: unnamed in the record, too long, not in this
@@ -806,6 +809,10 @@ impl fmt::Display for RunModeError {
             RunModeError::Decode { record, why } => write!(f, "record {}: {why}", Short(&record.0)),
             RunModeError::Unwind { record, why } => write!(f, "record {}: {why}", Short(&record.0)),
             RunModeError::Eh { record, why } => write!(f, "record {}: {why}", Short(&record.0)),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            RunModeError::Arm64Unwind { record, why } => {
+                write!(f, "record {}: Windows ARM64 JIT unwind metadata refused ({why:?})", Short(&record.0))
+            }
             RunModeError::Place { record, why } => write!(f, "record {}: {why}", Short(&record.0)),
             RunModeError::Outside { record, symbol, name, why } => {
                 write!(f, "record {} names the C name {name} (symbol {symbol}): {why}", Short(&record.0))
@@ -2677,7 +2684,13 @@ impl<'a> RunMode<'a> {
                     reason: HotPatchRefuse::RecordInvalid,
                 });
             };
-            if view.unwind().is_err() {
+            let invalid = match view.unwind() {
+                Err(_) => true,
+                #[cfg(all(windows, target_arch = "aarch64"))]
+                Ok(unwind) if memory.arm64_table_location().is_some() => view.is_x86_64() || unwind.lands(),
+                Ok(_) => false,
+            };
+            if invalid {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
@@ -4286,11 +4299,31 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 if let Some((entry_off, bytes)) = entry {
                     self.code.copy_data(entry_off, bytes).map_err(RunModeError::Sys)?;
                 }
+                #[cfg(all(windows, target_arch = "aarch64"))]
+                if let Some(table) = placing.arm64 {
+                    let offset = self.offset(table.at);
+                    self.code.copy_data(offset, table.bytes).map_err(RunModeError::Sys)?;
+                }
             }
             Step::Flush => {
                 let _ = self.code.flush_staged().map_err(RunModeError::Sys)?;
             }
             Step::Register => {
+                #[cfg(all(windows, target_arch = "aarch64"))]
+                if let Some(table) = placing.arm64 {
+                    let span = crate::unwind_reg::Span {
+                        code_lo: placing.code_at,
+                        code_hi: placing.code_at + placing.code.len() as u64,
+                        eh_at: table.at,
+                        eh_len: table.bytes.len() as u64,
+                        id: u64::from(placing.slot.0),
+                    };
+                    // SAFETY: prepare_placing encoded both RVAs against this run view.
+                    // Copy and Flush completed before Register. The append-only mapping
+                    // pins every generation, even after the control thread returns.
+                    unsafe { self.unwind.add_arm64(span, table.count, self.base as usize) }
+                        .map_err(RunModeError::Unwinder)?;
+                }
                 if let Some(span) = personality::span_of(placing) {
                     // SAFETY: only the run's placement paths build Placing, with eh.rs
                     // bytes for this code and entry address. Copy and Flush precede

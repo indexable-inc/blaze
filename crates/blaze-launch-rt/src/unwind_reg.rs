@@ -64,8 +64,9 @@ pub const READ_TRIES: u32 = 1 << 10;
 /// a binary search: thousands of spins are already a stuck reader.
 pub const DRAIN_SPINS: u32 = 1 << 22;
 
-/// One placed record: its code `[code_lo, code_hi)` and its unwind entry's `.eh_frame` part
-/// (CIE, FDE and the ending zero, not the LSDA) at `[eh_at, eh_at + eh_len)`.
+/// One placed record: its code `[code_lo, code_hi)` and its unwind entry
+/// at `[eh_at, eh_at + eh_len)`. DWARF entries contain CIE, FDE and the ending
+/// zero, excluding the LSDA. Windows ARM64 entries contain .pdata then .xdata.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Span {
     pub code_lo: u64,
@@ -480,6 +481,48 @@ impl<'r> Writer<'r> {
     /// Internal table-only remove (without calling OS unwinder deregistration).
     fn remove_table(&mut self, code_lo: u64) -> Result<Span, RegError> {
         self.run_edit(code_lo, SpareState::Behind(PendingEdit::Remove(code_lo)), |spans, _| remove(spans, code_lo))
+    }
+
+    /// Register the run view's ARM64 .pdata with Windows before publishing its slot.
+    ///
+    /// # Safety
+    ///
+    /// The table at `span.eh_at` contains `count` sorted ARM64 entries followed by
+    /// valid .xdata, with RVAs from `base`. Both code and table stay pinned and
+    /// unchanged until a successful [`Writer::remove_arm64`] or process exit.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub unsafe fn add_arm64(&mut self, span: Span, count: u32, base: usize) -> Result<(), RegError> {
+        use blaze_sys::windows::diagnostics::add_function_table;
+
+        self.add_table(span)?;
+        // SAFETY: the caller pinned a complete table in the same image as its code.
+        if let Err(why) = unsafe { add_function_table(span.eh_at as *mut _, count, base) } {
+            self.remove_table(span.code_lo)?;
+            return Err(RegError::Refused { symbol: "RtlAddFunctionTable", code: why.code().cast_signed() });
+        }
+        Ok(())
+    }
+
+    /// Withdraw an explicitly retired ARM64 table. Merely replacing a slot is
+    /// insufficient: an old generation can still have frames on other stacks.
+    ///
+    /// # Safety
+    ///
+    /// `code_lo` names a table registered by [`Writer::add_arm64`]. No thread
+    /// may execute, unwind through or retain a pointer into this generation.
+    /// On any error, keep its code and table pinned.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub unsafe fn remove_arm64(&mut self, code_lo: u64) -> Result<Span, RegError> {
+        use blaze_sys::windows::diagnostics::delete_function_table;
+
+        let span = self.remove_table(code_lo)?;
+        // SAFETY: the exact run-view pointer supplied to RtlAddFunctionTable,
+        // after quiescence and draining the launcher's own registry readers.
+        if let Err(why) = unsafe { delete_function_table(span.eh_at as *mut _) } {
+            self.add_table(span)?;
+            return Err(RegError::Refused { symbol: "RtlDeleteFunctionTable", code: why.code().cast_signed() });
+        }
+        Ok(span)
     }
 
     /// Registers `span`: from the return, a throw through its code finds its entry.
