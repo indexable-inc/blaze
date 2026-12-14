@@ -156,10 +156,9 @@ pub struct CompiledProgram<'a> {
 }
 
 pub struct EmitData<'a> {
-    pub entry_symbol: Symbol,
-    pub entry_kind: EntryKind,
-    pub functions: Buffer<'a, CompiledFn<'a>>,
-    pub statics: Buffer<'a, CompiledStatic<'a>>,
+    pub entry: Entry,
+    pub functions: AVec<'a, CompiledFn<'a>>,
+    pub statics: AVec<'a, CompiledStatic<'a>>,
     pub static_symbols: Map<ItemKey, Named<'a>, FixedState, Alloc<'a>>,
     pub vtable_symbols: Map<VtableRef, Symbol, FixedState, Alloc<'a>>,
     pub files: Buffer<'a, Result<&'a str, SiteGap>>,
@@ -2394,6 +2393,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         if let Some(parent) = tree.items().get(idx.at()).ok_or_else(malformed)?.parent {
                             let block = tree.items().get(parent.at()).ok_or_else(malformed)?;
                             if let ItemDetail::ExternBlock { abi } = block.detail {
+                                if let Some(dll) = blaze_scope::task::item_attrs(&c.cfg, tree, block, whole, alloc).raw_dylib {
+                                    raw_dylibs.insert(tc_key, dll);
+                                }
                                 let written = abi.map_or("", |range| block.text(whole, range));
                                 foreign_abi = Some(extern_block_abi(written, c.edition, alloc).ok_or_else(|| {
                                     BootstrapError::Front(fmt_msg(format_args!(
@@ -5031,9 +5033,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         &self,
         item: ItemKey,
         ground: &mut PortableTys<'n>,
-        seen: &mut Reachability<'n>,
-        symbols: &mut Map<InstanceKey, Symbol, FixedState, Alloc<'n>>,
-        queue: &mut AVec<'n, (InstanceKey, Instance)>,
+        seen: &mut Reachability<'_, 'n>,
         alloc: Alloc<'n>,
     ) -> Result<Entry, BootstrapError<'n>> {
         let refuse = |why: &str| BootstrapError::Front(fmt_msg(format_args!("invalid `main`: {why}"), alloc));
@@ -5043,7 +5043,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         {
             return Err(refuse("expected a non-generic definition without variadic or implicit parameters"));
         }
-        let main = enqueue_instance(self, Instance { item, args: List::EMPTY }, ground, seen, symbols, queue, alloc)?;
+        let row = seen.enqueue(self, Instance { item, args: List::EMPTY }, ground)?;
+        let (key, _) = seen.queue[row];
+        let main = Symbol(key.0.0);
         // The signature's PTy indexes the world's declaration table. Resolve
         // projections and opaque returns exactly as the body builder does.
         let scratch = seen.scratch.alloc();
@@ -5086,7 +5088,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let args = ground.intern_list(&[output]).map_err(|error| BootstrapError::Build(fmt_msg(
             format_args!("interning lang_start arguments: {error:?}"), alloc,
         )))?;
-        let lang_start = enqueue_instance(self, Instance { item: start, args }, ground, seen, symbols, queue, alloc)?;
+        let row = seen.enqueue(self, Instance { item: start, args }, ground)?;
+        let (key, _) = seen.queue[row];
+        let lang_start = Symbol(key.0.0);
         Ok(Entry::LangStart { lang_start, main })
     }
 
@@ -9759,7 +9763,7 @@ pub fn compile_reachable<'a>(
     extra_envs: &ExtraCrateEnvs<'a>,
     bin_krate: usize,
     persistent: &'a blaze_own::HeapArena,
-    reclaiming: Alloc<'a>,
+    alloc: Alloc<'a>,
     check_items: Option<&[CheckItem<'_>]>,
     heap: &'a blaze_own::Heap,
     runner: &impl BodyRunner,
@@ -10031,9 +10035,9 @@ fn prepare_lowering<'s, 'a>(
     let mut world = BootstrapWorld::build(names, crates, bin_krate, sources, extra_envs, bump)?;
     let (main_item, entry_kind) = world.find_main(bin_krate)?;
 
-    let mut ground_tys = PortableTys::new_in(alloc);
-    let mut layouts = Layouts::new_in(alloc);
-    let mut codes = Codes::new_in(alloc);
+    let mut ground_tys = PortableTys::new_in(bump.alloc());
+    let mut layouts = Layouts::new_in(bump.alloc());
+    let mut codes = Codes::new_in(bump.alloc());
 
     // Type declarations are consumed directly by layout and trait lookup.
     // Value signatures settle lazily on Question::FnSig or body entry.
@@ -10934,7 +10938,7 @@ fn walk<'a>(
                         }
                         let mut ancestor = seen.current;
                         for _ in 0..8 {
-                            let Some(&(_, caller)) = queue.get(ancestor) else { break };
+                            let Some(&(_, caller)) = seen.queue.get(ancestor) else { break };
                             world.describe_item("instance", caller.item, &mut message);
                             if let Ok(args) = ground.list(caller.args) {
                                 for &ty in args.iter().take(12) {

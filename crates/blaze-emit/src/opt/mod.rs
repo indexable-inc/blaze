@@ -3169,6 +3169,9 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
+    if machine.os == blaze_tier::Os::Windows && machine.arch != Arch::Arm64 {
+        return Err(RecordEmitError::Emit(EmitError::Signature { why: "Windows on a non-ARM64 target" }));
+    }
     if machine.arch.is_gpu() {
         return Err(RecordEmitError::Emit(EmitError::Record {
             why: "GPU code (expected an AArch64 or x86-64 target)",

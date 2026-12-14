@@ -30,7 +30,7 @@ use blaze_bootstrap::cache::{
 use blaze_bootstrap::cli::{BuildArgs, CliAction, RunArgs, USAGE, parse_args, parse_changes};
 use blaze_bootstrap::codegen::emit_and_link;
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
-use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
+use blaze_bootstrap::front::compile_reachable;
 use blaze_bootstrap::graph::{
     ExtraCrateEnvs, StageEnvTable, WorkspaceFs, bin_name_of, bootstrap_crates, build_ask, compute_cli_stage_envs,
     find_path_lock_id, format_closure, format_missing_packages, join_script, script_directory,
@@ -490,7 +490,7 @@ fn drive<'a>(
                 let pack_view = if let Some(&cached) = loaded_packs.get(&krate) {
                     cached
                 } else {
-                    let raw = open_pack(&mut shelf, tc_id, &row).map_err(|err| {
+                    let raw = open_pack(shelf, PINNED, &row).map_err(|err| {
                         BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
                     })?;
                     let bytes: &'a [u8] = bump.alloc_slice_copy(&raw);

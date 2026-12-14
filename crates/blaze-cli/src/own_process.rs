@@ -4594,6 +4594,348 @@ fn record_loaded_slot_flags<'id>(
     bound
 }
 
+enum OptPointer {
+    Code,
+    InlinedCode,
+    Dependencies,
+}
+
+impl OptPointer {
+    fn hasher(self, symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> Hasher {
+        let (domain, tag) = match self {
+            Self::Code => (OPT_CODE_KEY_DOMAIN, OPT_CODE_TAG),
+            Self::InlinedCode => (OPT_CODE_KEY_DOMAIN, OPT_INLINED_CODE_TAG),
+            Self::Dependencies => (OPT_DEPS_PTR_DOMAIN, OPT_INLINED_CODE_TAG),
+        };
+        let mut h = Hasher::new(domain);
+        h.part(tag);
+        h.part(&symbol);
+        h.part(&base_code_key);
+        let os_byte = isa.os.tier().key_byte();
+        // The manifest wire format omits both the tier and the optional x86_64 part.
+        match self {
+            Self::Dependencies => {
+                h.part(&[os_byte, u8::from(isa.lse)]);
+            }
+            Self::Code | Self::InlinedCode => {
+                let tier_byte: u8 = match TierName::Optimizer {
+                    TierName::Reference => 0,
+                    TierName::Fast => 1,
+                    TierName::Optimizer => 2,
+                };
+                h.part(&[os_byte, u8::from(isa.lse), tier_byte]);
+                if isa.arch == blaze_emit::Arch::X86_64 {
+                    h.part(b"x86_64");
+                }
+            }
+        }
+        h.part(&features.to_le_bytes());
+        h
+    }
+}
+
+/// Deterministic, input-complete CAS key for an opt-tiered `CodeRecord` (Rule 21),
+/// covering `symbol`, the full `-O0` `base_code_key` (body, reads, ground types, edition,
+/// settings, toolchain, producer), target OS/LSE, `features`, and `TierName::Optimizer`.
+pub(crate) fn opt_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, features: u64) -> CasKey {
+    CasKey(OptPointer::Code.hasher(symbol, base_code_key, isa, features).finish())
+}
+
+/// Rule 21 input-complete CAS key for an opt-tiered `CodeRecord` that spliced cross-function
+/// `inlined_callees` (`(callee_symbol, blzlir_digest)` pairs, sorted deterministically).
+///
+/// When `inlined_callees.is_empty()`, returns the exact [`opt_ptr_key`] (preserving compatibility
+/// with non-inlined / R2-published `std` + `bstd` opt records). When non-empty, hashes
+/// [`OPT_INLINED_CODE_TAG`] and every `(callee_symbol, blzlir_digest)` pair so any callee edit
+/// produces a strictly distinct CAS key.
+pub(crate) fn opt_ptr_key_with_inlined(
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    features: u64,
+    inlined_callees: &[([u8; 32], [u8; 32])],
+) -> CasKey {
+    if inlined_callees.is_empty() {
+        return opt_ptr_key(symbol, base_code_key, isa, features);
+    }
+    let mut h = OptPointer::InlinedCode.hasher(symbol, base_code_key, isa, features);
+    let count_u32 = u32::try_from(inlined_callees.len()).unwrap_or(u32::MAX);
+    h.part(&count_u32.to_le_bytes());
+    for &(callee_sym, callee_digest) in inlined_callees {
+        h.part(&callee_sym);
+        h.part(&callee_digest);
+    }
+    CasKey(h.finish())
+}
+
+/// CAS pointer key to the `BZS1` inline-dependency manifest for `(symbol, base_code_key, isa, features)`.
+pub(crate) fn opt_deps_ptr_key(
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    features: u64,
+) -> CasKey {
+    CasKey(OptPointer::Dependencies.hasher(symbol, base_code_key, isa, features).finish())
+}
+
+/// One verified cross-function callee dependency persisted in a `BZS1` opt inline-deps manifest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct OptInlinedDep {
+    callee_sym: [u8; 32],
+    callee_base_key: [u8; 32],
+    callee_lir_digest: [u8; 32],
+}
+
+fn encode_opt_inlined_deps_in<'a>(deps: &[OptInlinedDep], alloc: Alloc<'a>) -> Option<AVec<'a, u8>> {
+    if deps.is_empty() || deps.len() > MAX_OPT_INLINED_DEPS {
+        return None;
+    }
+    let count = u32::try_from(deps.len()).ok()?;
+    let total = 8usize.checked_add(deps.len().checked_mul(96)?)?;
+    let mut out: AVec<'a, u8> = Vec::with_capacity_in(total, alloc);
+    out.extend_from_slice(&OPT_INLINED_DEPS_MAGIC);
+    out.extend_from_slice(&count.to_le_bytes());
+    for d in deps {
+        out.extend_from_slice(&d.callee_sym);
+        out.extend_from_slice(&d.callee_base_key);
+        out.extend_from_slice(&d.callee_lir_digest);
+    }
+    Some(out)
+}
+
+fn decode_opt_inlined_deps_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<AVec<'a, OptInlinedDep>> {
+    if bytes.len() < 8 || bytes[0..4] != OPT_INLINED_DEPS_MAGIC {
+        return None;
+    }
+    let count = usize::try_from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])).ok()?;
+    if count == 0 || count > MAX_OPT_INLINED_DEPS {
+        return None;
+    }
+    let expected = 8usize.checked_add(count.checked_mul(96)?)?;
+    if bytes.len() != expected {
+        return None;
+    }
+    let mut out: AVec<'a, OptInlinedDep> = Vec::with_capacity_in(count, alloc);
+    let mut cur = 8usize;
+    for _ in 0..count {
+        let mut callee_sym = [0u8; 32];
+        let mut callee_base_key = [0u8; 32];
+        let mut callee_lir_digest = [0u8; 32];
+        callee_sym.copy_from_slice(&bytes[cur..cur + 32]);
+        callee_base_key.copy_from_slice(&bytes[cur + 32..cur + 64]);
+        callee_lir_digest.copy_from_slice(&bytes[cur + 64..cur + 96]);
+        cur += 96;
+        out.push(OptInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
+    }
+    Some(out)
+}
+
+/// Persists an opt `CodeRecord` into CAS, incorporating `inlined_callees` into the Rule 21 key
+/// and writing a verified `BZS1` dep-manifest whenever cross-function callees were spliced.
+/// Roots all pairs and reports whether the code or its dependency manifest changed.
+#[expect(clippy::too_many_arguments, reason = "Rule 21 opt CAS save over lent, key inputs, inlined callees, base-key lookup, and root accumulator")]
+fn save_opt_cas_with_inlined<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    symbol: [u8; 32],
+    base_key: [u8; 32],
+    isa: Isa,
+    features: u64,
+    code_bytes: &[u8],
+    inlined_callees: &[([u8; 32], [u8; 32])],
+    mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
+    alloc: Alloc<'_>,
+) -> Result<bool, LentError> {
+    if inlined_callees.is_empty() {
+        let ptr = opt_ptr_key(symbol, base_key, isa, features);
+        let (rec, wrote_new) = save_opt_cas(lent, ptr, code_bytes)?;
+        opt_cas_keys.push((ptr, rec));
+        return Ok(wrote_new);
+    }
+    if inlined_callees.len() > MAX_OPT_INLINED_DEPS {
+        return Ok(false);
+    }
+    let mut deps: AVec<'_, OptInlinedDep> = Vec::with_capacity_in(inlined_callees.len(), alloc);
+    for &(callee_sym, callee_lir_digest) in inlined_callees {
+        let Some(callee_base_key) = base_key_of(&callee_sym) else {
+            // Rule 21: never persist an inlined opt record without a verifiable base_key for
+            // every spliced callee.
+            return Ok(false);
+        };
+        deps.push(OptInlinedDep { callee_sym, callee_base_key, callee_lir_digest });
+    }
+    let Some(manifest_bytes) = encode_opt_inlined_deps_in(deps.as_slice(), alloc) else {
+        return Ok(false);
+    };
+    let inlined_ptr = opt_ptr_key_with_inlined(symbol, base_key, isa, features, inlined_callees);
+    let (code_rec, wrote_new) = save_opt_cas(lent, inlined_ptr, code_bytes)?;
+    opt_cas_keys.push((inlined_ptr, code_rec));
+
+    let deps_ptr = opt_deps_ptr_key(symbol, base_key, isa, features);
+    let (deps_rec, deps_changed) = save_local_opt_record(lent, deps_ptr, OPT_DEPS_REC_DOMAIN, &manifest_bytes)?;
+    opt_cas_keys.push((deps_ptr, deps_rec));
+    Ok(wrote_new || deps_changed)
+}
+
+/// Loads a cached opt `CodeRecord` for `(symbol, base_code_key, isa, host_features)`, verifying
+/// any `BZS1` cross-function inline-dependency manifest against `base_key_of` first (Rule 21:
+/// if ANY spliced callee's current `base_key` changed, returns `Ok(None)` so stale inlined machine
+/// code is NEVER served!).
+fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    host_features: u64,
+    mut base_key_of: impl FnMut(&[u8; 32]) -> Option<[u8; 32]>,
+    opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'_>>,
+    alloc: Alloc<'_>,
+) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
+    let tag = ReservedTag::Code.tag();
+    let deps_ptr = opt_deps_ptr_key(symbol, base_code_key, isa, host_features);
+    let deps_rec_opt = match lent.pointed(tag, &deps_ptr) {
+        Ok(found) => found,
+        Err(LentError::TargetGone { .. }) => None,
+        Err(why) => return Err(why),
+    };
+    if let Some(deps_rec) = deps_rec_opt
+        && let Some(held) = lent.get(&deps_rec)?
+    {
+        let Some(deps) = decode_opt_inlined_deps_in(held.bytes, alloc) else {
+            return Ok(None);
+        };
+        let mut pairs = with alloc = alloc { Scratch::with_capacity(deps.len()) };
+        for d in deps.iter() {
+            if base_key_of(&d.callee_sym) != Some(d.callee_base_key) {
+                // Rule 21 invalidation: at least one inlined callee changed since this opt record
+                // was compiled -> refuse stale record and force fresh Tier-1 recompilation!
+                return Ok(None);
+            }
+            with alloc = alloc {
+                pairs.push((d.callee_sym, d.callee_lir_digest));
+            }
+        }
+        let inlined_ptr =
+            opt_ptr_key_with_inlined(symbol, base_code_key, isa, host_features, pairs.as_slice());
+        if let Some(hit) = load_opt_cas(lent, inlined_ptr)? {
+            opt_cas_keys.push((deps_ptr, deps_rec));
+            return Ok(Some(hit));
+        }
+        return Ok(None);
+    }
+    load_opt_cas_for_machine(lent, symbol, base_code_key, isa, host_features)
+}
+
+/// Looks up a previously cached opt `CodeRecord` in CAS under `ReservedTag::Code` and verifies
+/// its `CodeView` header before returning `(ptr_key, rec_key, bytes)`.
+///
+/// Supports BOTH direct `ReservedTag::Code` records stored at `ptr` (used for `Namespace::PUBLIC`
+/// R2-published `std` + `bstd` opt records, since `Lent::point` is `LOCAL`-only) and legacy
+/// `Namespace::LOCAL` pointer entries (`LentError::PointerTag`).
+pub(crate) fn load_opt_cas<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    ptr: CasKey,
+) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
+    let tag = ReservedTag::Code.tag();
+    match lent.get(&ptr) {
+        Ok(Some(held)) => {
+            if held.tag == tag && read_record(held.bytes).is_ok() {
+                return Ok(Some((ptr, ptr, held.bytes)));
+            }
+            return Ok(None);
+        }
+        Ok(None) => return Ok(None),
+        Err(LentError::PointerTag { .. }) => {}
+        Err(why) => return Err(why),
+    }
+    let rec = match lent.pointed(tag, &ptr) {
+        Ok(Some(rec)) => rec,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(why),
+    };
+    let Some(held) = lent.get(&rec)? else {
+        return Ok(None);
+    };
+    if read_record(held.bytes).is_err() {
+        return Ok(None);
+    }
+    Ok(Some((ptr, rec, held.bytes)))
+}
+
+/// Looks up an opt `CodeRecord` in CAS for `(symbol, base_code_key, isa)`: tries exact
+/// `host_features` first, then falls back to [`portable_opt_machine`]`(isa).features` so
+/// developer machines (e.g. Apple M4) hit portable R2-fetched `std` + `bstd` opt records.
+pub(crate) fn load_opt_cas_for_machine<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    symbol: [u8; 32],
+    base_code_key: [u8; 32],
+    isa: Isa,
+    host_features: u64,
+) -> Result<Option<(CasKey, CasKey, &'m [u8])>, LentError> {
+    let host_ptr = opt_ptr_key(symbol, base_code_key, isa, host_features);
+    if let Some(hit) = load_opt_cas(lent, host_ptr)? {
+        return Ok(Some(hit));
+    }
+    let portable = portable_opt_machine(isa).features;
+    if portable != host_features {
+        let port_ptr = opt_ptr_key(symbol, base_code_key, isa, portable);
+        if let Some(hit) = load_opt_cas(lent, port_ptr)? {
+            return Ok(Some(hit));
+        }
+    }
+    Ok(None)
+}
+
+/// Persists verified opt `CodeRecord` bytes directly at `ptr` in `Namespace::PUBLIC` under
+/// `ReservedTag::Code` so `blaze store publish` bundles them for R2 fetch.
+pub(crate) fn save_opt_cas_public<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr: CasKey,
+    code_bytes: &[u8],
+) -> Result<(CasKey, bool), LentError> {
+    use blaze_keyed::store::Put;
+
+    // A tag alone cannot distinguish an equal save from conflicting code under the same key.
+    let wrote = match lent.put(&ptr, Namespace::PUBLIC, ReservedTag::Code.tag(), code_bytes)? {
+        Put::Written => true,
+        Put::Same => false,
+        Put::Other => unreachable!("Lent::put returns LentError::TwoValues on conflict"),
+    };
+    Ok((ptr, wrote))
+}
+
+/// Persists verified opt `CodeRecord` bytes into CAS under `ReservedTag::Code`: writes directly
+/// into `Namespace::PUBLIC` when `TRUSTED_BUILDER` is set, and into `Namespace::LOCAL` otherwise.
+/// Returns the record key for GC and whether this save changed the cache.
+pub(crate) fn save_opt_cas<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr: CasKey,
+    code_bytes: &[u8],
+) -> Result<(CasKey, bool), LentError> {
+    if crate::store::TRUSTED_BUILDER {
+        return save_opt_cas_public(lent, ptr, code_bytes);
+    }
+    save_local_opt_record(lent, ptr, OPT_CODE_REC_DOMAIN, code_bytes)
+}
+
+fn save_local_opt_record<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    ptr: CasKey,
+    domain: &'static str,
+    bytes: &[u8],
+) -> Result<(CasKey, bool), LentError> {
+    let rec = CasKey(ContentId::of(domain, bytes));
+    let tag = ReservedTag::Code.tag();
+    match lent.pointed(tag, &ptr) {
+        Ok(Some(cur)) if cur == rec => return Ok((rec, false)),
+        Ok(_) | Err(LentError::TargetGone { .. }) => {}
+        Err(why) => return Err(why),
+    }
+    lent.put(&rec, Namespace::LOCAL, tag, bytes)?;
+    lent.point(tag, &ptr, &rec)?;
+    Ok((rec, true))
+}
+
 #[derive(Clone, Copy)]
 struct OptPromoted<'t> {
     record_id: [u8; 32],

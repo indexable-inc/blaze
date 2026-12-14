@@ -1090,7 +1090,7 @@ mod tests {
             shown_from: "/ring/",
             features: &[],
             deps: &[],
-            cfg: &[],
+            cfg,
             #[cfg(feature = "build-script")]
             script: None,
         };
