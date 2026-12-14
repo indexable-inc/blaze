@@ -229,7 +229,10 @@ fn check_summaries() using alloc: Alloc<'_> {
     let got = MacroWrites::of(&debug, alloc).expect("a builtin").for_call(None, &mut out);
     check("derive(Debug)", got, &out, Want::Only(&[], false));
     // The unfolded summary of `outer` lists its call and is Any until closed.
-    let open = MacroWrites::of(&defs.0[5], alloc).expect("compiles");
+    let open = {
+        let prepared = crate::prepare(&defs.0[5]).expect("compiles");
+        MacroWrites::of_prepared(&prepared, alloc)
+    };
     assert_eq!(open.open_calls().len(), 1, "outer's one nested call, unfolded");
     assert_eq!(open.for_call(None, &mut out), CallWrites::Any(AnyWhy::NestedCall));
     std::println!("macro writes: {} definitions, {calls} calls, every summary as derived by hand", ROWS.len() + 3);

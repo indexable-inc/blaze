@@ -37,7 +37,7 @@ impl Default for Output {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Step<'a> {
     Token { kind: SyntaxKind, n_input_tokens: u8 },
     FloatSplit { ends_in_dot: bool },
@@ -48,7 +48,7 @@ pub enum Step<'a> {
 
 /// A step of an outline's output ([`crate::TopEntryPoint::parse_outline`]): one of a full
 /// parse, or a node the parser skipped.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum OutlineStep<'a> {
     Step(Step<'a>),
     /// A node of `kind` over the next `n_input_tokens` input tokens, not parsed.

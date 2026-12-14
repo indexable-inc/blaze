@@ -1,0 +1,327 @@
+//! Exercise dispatch and forwarding against the position-set matcher and its token-at-a-time
+//! transcriber. Each test owns its program, so no process-wide oracle flags need changing.
+
+use super::{Def, Engine, First, Program, Style, compile, input, linear};
+use crate::expand::Out;
+use crate::frame::{Tag, task};
+use crate::{
+    Call, CallSite, Ctx, CtxNode, DefAt, DefSite, Delim, Diagnostic, Edition, Expansion, Export,
+    LocalInner, MacroDefinition, Mark, MarkOf, Raw, Spacing, TokenKind, TokenOrigin, TokenStream,
+    Transparency, lex,
+};
+use blaze_id::{ContentId, CrateItemKey};
+use blaze_own::{AString, Alloc};
+use core::fmt::Write;
+
+const ED: Edition = Edition::E2021;
+const ROOT: Ctx = Ctx::root(ED);
+const SITE: CallSite = CallSite::root(ED);
+const IDENT: TokenKind = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
+const FORWARD: &str = "($($t:tt)*) => { $($t)* }";
+
+fn alloc() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+fn tokens(text: &str) -> TokenStream<'static> {
+    lex(text, ED, alloc()).expect("fixture lexes")
+}
+
+fn definition(body: TokenStream<'static>) -> MacroDefinition<'static> {
+    MacroDefinition::rules(
+        body,
+        DefAt {
+            site: DefSite { krate: CrateItemKey(ContentId([7; 32])), module: None },
+            edition: ED,
+            export: Export::Local,
+            local_inner: LocalInner::No,
+            transparency: None,
+        },
+    )
+}
+
+fn run(
+    program: &Program<'_>,
+    def: &MacroDefinition<'_>,
+    call: &Call<'_>,
+    style: Style,
+) -> (Expansion<'static>, u64) {
+    let mut out = Out { exp: Expansion::new_in(alloc()), def, call, alloc: alloc() };
+    let steps = task(Tag::Expand, |frame| {
+        let mut engine = Engine::new_in(program, Def::of(def), frame);
+        let view = input::View::new_in(call, frame).expect("valid call");
+        // A successful expansion alone cannot detect skipped shadowed candidates or
+        // spurious admissions. Check the full sequence before matching mutates the view.
+        assert_eq!(program.dispatch.has(style), program.arms.iter().any(|arm| arm.style == style));
+        if program.dispatch.has(style) {
+            let mut candidates =
+                program.dispatch.candidates(engine.def, &program.arms, style, &view);
+            for (idx, arm) in program.arms.iter().enumerate() {
+                if arm.style == style && view.admits(engine.def, arm.first) {
+                    assert_eq!(candidates.next(), Some(idx));
+                }
+            }
+            assert_eq!(candidates.next(), None);
+        }
+        engine.run(style, &mut out, view).expect("within bounds").expect("expansion");
+        engine.budget.steps
+    });
+    (out.exp, steps)
+}
+
+fn compare(
+    def: &MacroDefinition<'_>,
+    call: &Call<'_>,
+    style: Style,
+    arm: Option<u32>,
+) -> (Expansion<'static>, u64) {
+    let mut program = compile(def).expect("valid definition streams");
+    assert_eq!(program.error, None);
+    let (got, steps) = run(&program, def, call, style);
+    // One posting list containing every arm, with no admission filtering. The duplicate-name
+    // route selects the exact matcher without changing a single matcher or template operation.
+    for rule in program.arms.iter_mut() {
+        rule.first = First::Any;
+    }
+    program.dispatch.build(Def::of(def), &program.arms);
+    linear::force_exact(&mut program);
+    let (expected, _) = run(&program, def, call, style);
+    // Expansion equality includes token kinds and spacing, text bytes, the ordered context
+    // table, every origin, the chosen arm and the complete diagnostics and notes.
+    assert_eq!(got, expected);
+    assert_eq!(got.arm, arm);
+    assert_eq!(got.diagnostics.is_empty(), arm.is_some());
+    (got, steps)
+}
+
+pub(super) fn check(body: &str, input: &TokenStream<'_>, arm: Option<u32>) -> Expansion<'static> {
+    compare(&definition(tokens(body)), &Call::fn_like(input, SITE), Style::FnLike, arm).0
+}
+
+#[test]
+fn an_earlier_wildcard_shadows_a_more_specific_arm() {
+    let mixed = "()=>{zero}; (r#type)=>{raw}; (type)=>{keyword}; (42)=>{number}; \
+        (=>)=>{arrow}; ([x])=>{square}; ((x))=>{round}; ({x})=>{brace}; ($t:tt)=>{$t}";
+    for (arm, input) in
+        ["", "r#type", "type", "42", "=>", "[x]", "(x)", "{x}", "r#match"].iter().enumerate()
+    {
+        check(mixed, &tokens(input), Some(crate::tokens::index(arm)));
+    }
+    for (body, input) in [
+        ("($x:ident)=>{$x}; (match)=>{later}", "match"),
+        ("($x:expr)=>{$x}; (42)=>{later}", "42"),
+        ("($x:tt)=>{$x}; ([x])=>{later}", "[x]"),
+        ("($($t:tt)*)=>{$($t)*}; ()=>{later}", ""),
+    ] {
+        check(body, &tokens(input), Some(0));
+    }
+    check("(one two)=>{}; ($i:ident)=>{$i}; (one)=>{later}", &tokens("one"), Some(1));
+    // The first arm matches but cannot transcribe its binding outside the repetition.
+    check("($($i:ident)*)=>{$i}; (one)=>{second}", &tokens("one"), Some(1));
+}
+
+#[test]
+fn a_rejection_uses_the_first_of_tied_furthest_arms() {
+    let out = check("((x y))=>{}; ((x z))=>{}; (z)=>{}", &tokens("(x)"), None);
+    let [
+        Diagnostic::NoRuleMatched {
+            rules: 3,
+            closest: Some(0),
+            token: Some(token),
+            at: Some(TokenOrigin::Input(2)),
+            ..
+        },
+    ] = &out.diagnostics[..]
+    else {
+        panic!("wrong failure: {:?}", out.diagnostics)
+    };
+    assert_eq!(out.note_text(*token), "`)`");
+    check("(a $x:ident)=>{}; (b $y:expr)=>{}", &tokens("b struct"), None);
+}
+
+fn marked(stream: &mut TokenStream<'_>, id: u32, transparency: Transparency) -> Ctx {
+    let mut bytes = [0; 32];
+    bytes[..4].copy_from_slice(&id.to_le_bytes());
+    stream
+        .context(CtxNode {
+            parent: ROOT,
+            mark: Mark {
+                of: MarkOf::Outer(ContentId(bytes)),
+                transparency,
+                edition: ED,
+                site: DefSite { krate: CrateItemKey(ContentId([3; 32])), module: None },
+                local_inner: false,
+            },
+        })
+        .expect("outer mark")
+}
+
+#[test]
+fn binder_names_ignore_only_transparent_marks() {
+    let source = tokens("($x:ident $x:ident)=>{$x $x}");
+    let mut body = TokenStream::new_in(alloc());
+    let opaque = marked(&mut body, 1, Transparency::Opaque);
+    let transparent = marked(&mut body, 2, Transparency::Transparent);
+    let mut contexts = [ROOT, opaque, opaque, transparent].into_iter();
+    for token in source.tokens() {
+        let text = source.text_of(token);
+        let ctx = if text == "x" { contexts.next().unwrap() } else { ROOT };
+        body.push(token.kind, text, ctx).unwrap();
+    }
+    let input = tokens("left right");
+    let (out, _) = compare(&definition(body), &Call::fn_like(&input, SITE), Style::FnLike, Some(0));
+    assert_eq!(out.origins[..], [TokenOrigin::Input(1), TokenOrigin::Input(0)]);
+}
+
+#[test]
+fn crate_raw_and_invisible_tokens_keep_their_hygiene() {
+    let mut input = TokenStream::new_in(alloc());
+    let ctx = marked(&mut input, 1, Transparency::Opaque);
+    input.push(IDENT, "$crate", ctx).unwrap();
+    check("(crate)=>{wrong}; ($crate)=>{$crate}; ($x:tt)=>{$x}", &input, Some(1));
+    input.push(TokenKind::Open(Delim::Invisible), "", ctx).unwrap();
+    input.push(TokenKind::Ident { raw: Raw::Yes, spacing: Spacing::Alone }, "match", ctx).unwrap();
+    input.push(TokenKind::Close(Delim::Invisible), "", ctx).unwrap();
+    let group = input.copy_in(1..4, alloc()).unwrap();
+    check("(r#match)=>{}; ($x:tt)=>{$x}", &group, Some(1));
+    let out = check(FORWARD, &input, Some(0));
+    assert_eq!(out.tokens, input);
+    assert_eq!(out.origins[3], TokenOrigin::Input(3));
+}
+
+#[test]
+fn direct_runs_count_trees_and_preserve_punctuation_boundaries() {
+    let input = tokens("'a :: -> ..= (a [b {c}]) r#match");
+    let def = definition(tokens(FORWARD));
+    let call = Call::fn_like(&input, SITE);
+    let program = compile(&def).unwrap();
+    task(Tag::Expand, |frame| {
+        let mut engine = Engine::new_in(&program, Def::of(&def), frame);
+        let mut view = input::View::new_in(&call, frame).unwrap();
+        let mut matcher = linear::Linear::new_in(&program, frame);
+        assert_eq!(
+            linear::match_(&mut engine, 0, &mut view, &mut matcher).unwrap(),
+            linear::Outcome::Matched
+        );
+        let (span, count) = matcher.flat.run(0).expect("one contiguous capture");
+        assert_eq!((span.at, span.end, count), (0, view.len(), 6));
+    });
+    let (_, steps) = compare(&def, &call, Style::FnLike, Some(0));
+    // Match the repetition and EOF, charge one per tree, then two transcription steps
+    // per iteration including the terminal probe plus the repeat and top-level end.
+    assert_eq!(steps, 2 + 6 + 2 * (6 + 1) + 2);
+    for text in ["", "'static", "x::y->z..=w", "::: ->> ..== +=&", "({a}) []", "a (b+) +! c"] {
+        check(FORWARD, &tokens(text), Some(0));
+    }
+    check("($($t:tt)+)=>{prefix[$($t)+]suffix}", &input, Some(0));
+    check("($($t:tt)*)=>{$($t)* ${count($t)}}", &input, Some(0));
+    check("(($($t:tt)*))=>{$($t)*}", &tokens("(a::b -> 'c)"), Some(0));
+    check("($($t:tt)+)=>{$($t)+}", &tokens(""), None);
+}
+
+#[test]
+fn packed_definition_indices_reserve_the_stream_bit_and_sentinel() {
+    use crate::{ExpandError, Stream, StreamError, Table};
+
+    for (source, limit) in [(Stream::Def, 1usize << 31), (Stream::Params, (1usize << 31) - 1)] {
+        assert_eq!(super::check_def_len(source, limit), Ok(()));
+        assert_eq!(
+            super::check_def_len(source, limit + 1),
+            Err(ExpandError::Stream {
+                stream: Some(source),
+                error: StreamError::TooLarge { table: Table::Tokens },
+            })
+        );
+    }
+}
+
+#[test]
+fn out_of_range_index_depth_is_zero() {
+    for body in ["()=>{${index(4294967295)}}", "()=>{${index(4294967296)}}"] {
+        let out = check(body, &tokens(""), Some(0));
+        assert_eq!(out.tokens.text_at(0), "0");
+    }
+}
+
+#[test]
+fn repetition_limit_is_in_iterations() {
+    let mut input = TokenStream::new_in(alloc());
+    for _ in 0..65535 {
+        input.push(IDENT, "a", ROOT).unwrap();
+    }
+    assert_eq!(check(FORWARD, &input, Some(0)).tokens.len(), 65535);
+    input.push(IDENT, "a", ROOT).unwrap();
+    assert_eq!(check(FORWARD, &input, None).diagnostics[..], [Diagnostic::LimitExceeded]);
+}
+
+#[test]
+fn empty_and_mixed_style_tables_keep_source_arm_numbers() {
+    let item = tokens("struct S;");
+    let call = Call::derive(&item, crate::DeriveFacts::PLAIN, SITE);
+    for body in ["", "(struct S;)=>{}; attr()(struct S;)=>{}"] {
+        compare(&definition(tokens(body)), &call, Style::Derive, None);
+    }
+    let body = "(struct S;)=>{}; attr()(struct S;)=>{}; derive()(struct S;)=>{ok}";
+    compare(&definition(tokens(body)), &call, Style::Derive, Some(2));
+}
+
+#[test]
+fn virtual_attribute_groups_distinguish_args_from_item() {
+    let args = tokens("a::b");
+    let item = tokens("struct S;");
+    let call = Call::attr(Some(&args), &item, SITE);
+    let def = definition(tokens("($($t:tt)*)=>{}; attr($($a:tt)*)($($i:tt)*)=>{$($a)* $($i)*}"));
+    let (out, _) = compare(&def, &call, Style::Attr, Some(1));
+    assert_eq!(out.origins[0], TokenOrigin::AttrArgs(0));
+    assert_eq!(out.origins[args.len()], TokenOrigin::Input(0));
+}
+
+#[test]
+fn many_distinct_first_tokens_visit_only_the_requested_posting() {
+    let mut body = AString::new_in(alloc());
+    for i in 0..4096 {
+        write!(body, "(word{i})=>{{{i}}};").unwrap();
+    }
+    let def = definition(tokens(&body));
+    let input = tokens("word4095");
+    let call = Call::fn_like(&input, SITE);
+    let program = compile(&def).unwrap();
+    task(Tag::Expand, |frame| {
+        let view = input::View::new_in(&call, frame).unwrap();
+        let mut postings =
+            program.dispatch.candidates(Def::of(&def), &program.arms, Style::FnLike, &view);
+        assert_eq!(postings.next(), Some(4095));
+        assert_eq!(postings.next(), None);
+    });
+    let (out, _) = compare(&def, &call, Style::FnLike, Some(4095));
+    assert_eq!(out.tokens.text_at(0), "4095");
+}
+
+#[test]
+fn many_binders_and_concats_resolve_in_reverse_order() {
+    let mut body = AString::new_in(alloc());
+    body.push('(');
+    let mut text = AString::new_in(alloc());
+    let mut input = TokenStream::new_in(alloc());
+    for i in 0..1024 {
+        write!(body, "$x{i}:ident ").unwrap();
+        let ctx = marked(&mut input, i, Transparency::Opaque);
+        text.clear();
+        write!(text, "arg{i}").unwrap();
+        input.push(IDENT, &text, ctx).unwrap();
+    }
+    body.push_str(")=>{");
+    for i in (0..1024).rev() {
+        write!(body, "$x{i} ${{concat($x{i}, _suffix)}} ").unwrap();
+    }
+    body.push('}');
+    let out = check(&body, &input, Some(0));
+    assert_eq!(out.tokens.len(), 2048);
+    for i in 0..1024 {
+        let at = 1023 - i;
+        assert_eq!(out.origins[2 * i], TokenOrigin::Input(crate::tokens::index(at)));
+        text.clear();
+        write!(text, "arg{at}_suffix").unwrap();
+        assert_eq!(out.tokens.text_at(2 * i + 1), text.as_str());
+    }
+}

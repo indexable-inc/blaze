@@ -22,10 +22,13 @@
 //! bookkeeping rustc's `failed_to_match_macro` does, so a call that expands pays nothing for it.
 
 mod copy;
+mod dispatch;
 mod failure;
 mod input;
 mod linear;
 mod matcher;
+#[cfg(test)]
+mod oracle_tests;
 
 pub(crate) use input::{consumed, words_of};
 mod transcribe;
@@ -38,9 +41,9 @@ use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{
-    call::{CallKind, Checked},
+    call::CallKind,
     def::{MacroDefinition, MacroKind},
-    error::{ExpandError, RulesLimit, Stream},
+    error::{ExpandError, RulesLimit, Stream, StreamError, Table},
     expand::Out,
     expansion::{Diagnostic, TokenOrigin},
     key::call_key,
@@ -58,6 +61,8 @@ const STEP_BOUND: u64 = 1 << 26;
 /// How deep the input's groups may nest under the matcher, and the template's groups and
 /// repetitions under the transcriber.
 const DEPTH_BOUND: usize = 1024;
+/// Reaching this iteration rolls back the repetition and reports a limit error.
+const REP_LIMIT: u32 = 65536;
 
 /// The bit of a [`DefTok`] that says it is of the parameters of `macro m(params)`.
 const PARAMS: u32 = 1 << 31;
@@ -132,6 +137,17 @@ impl<'d> Def<'d> {
             TokenKind::Punct { char, .. } => char,
             _ => '\0',
         }
+    }
+
+    /// Hash exactly the text and nontransparent marks that `same_name` compares. A context
+    /// index is local to one stream, and roots of different editions still compare equal.
+    fn name_hash(self, name: DefTok) -> u64 {
+        let mut hash = crate::tokens::hash_bytes(0xcbf2_9ce4_8422_2325, self.bytes(name));
+        let mut ctx = self.token(name).ctx;
+        while let Some(mark) = opaque_node(self.stream(name), &mut ctx) {
+            hash = crate::tokens::hash_bytes(hash, &crate::tokens::hash_mark(mark).to_le_bytes());
+        }
+        hash
     }
 
     /// Whether two metavariable names are one name: the same text, and the same context once
@@ -334,8 +350,9 @@ pub(crate) struct Arm {
     /// The template: `Program::ops[ops..ops_end]`.
     pub(crate) ops: u32,
     pub(crate) ops_end: u32,
-    /// How many names the matcher binds; their declarations are `Program::names[names..]`.
+    /// Number of distinct names this matcher binds.
     pub(crate) binders: u32,
+    /// Offset of this arm's binders in the linear matcher's tables.
     pub(crate) names: u32,
     pub(crate) first: First,
 }
@@ -362,6 +379,7 @@ impl fmt::Display for DefError {
 /// the definition, so it holds nothing of the machine and could be written as a record keyed by
 /// the definition's content.
 pub(crate) struct Program<'a> {
+    dispatch: dispatch::Index<'a>,
     pub(crate) arms: AVec<'a, Arm>,
     pub(crate) locs: AVec<'a, Loc>,
     pub(crate) reps: AVec<'a, Rep>,
@@ -369,8 +387,8 @@ pub(crate) struct Program<'a> {
     pub(crate) seps: AVec<'a, Sep>,
     pub(crate) ops: AVec<'a, Op>,
     pub(crate) concat: AVec<'a, ConcatElem>,
-    /// Each arm's binders' declaring tokens.
-    pub(crate) names: AVec<'a, DefTok>,
+    /// Number of binder slots across all arms.
+    pub(crate) binder_count: u32,
     /// The first parse error; the arms before it are kept, as rustc keeps them.
     pub(crate) error: Option<DefError>,
     /// The matchers' nesting, for the linear matcher ([`linear::nest`]).
@@ -399,16 +417,9 @@ pub fn rules_oracle_counts() -> [u64; 5] {
 /// Compiles `def`, a `macro_rules!` or `macro`, in the definition's allocator.
 pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, ExpandError> {
     let body = def.body();
-    if let Some(token) = body.unbalanced() {
-        return Err(ExpandError::Unbalanced { stream: Stream::Def, token });
-    }
-    if let Some(params) = def.params()
-        && let Some(token) = params.unbalanced()
-    {
-        return Err(ExpandError::Unbalanced { stream: Stream::Params, token });
-    }
     let alloc = body.allocator();
     let mut program = Program {
+        dispatch: dispatch::Index::new_in(alloc),
         arms: Vec::new_in(alloc),
         locs: Vec::new_in(alloc),
         reps: Vec::new_in(alloc),
@@ -416,7 +427,7 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
         seps: Vec::new_in(alloc),
         ops: Vec::new_in(alloc),
         concat: Vec::new_in(alloc),
-        names: Vec::new_in(alloc),
+        binder_count: 0,
         error: None,
         nests: linear::Nests::new_in(alloc),
     };
@@ -426,13 +437,18 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
         call: None,
     };
     task(Tag::Expand, |frame| {
+        let body_close = closes(body, Stream::Def, frame)?;
+        let params_close = match def.params() {
+            Some(params) => Some(closes(params, Stream::Params, frame)?),
+            None => None,
+        };
         let defs = Def::of(def);
-        let body_close = closes(body, frame);
-        let params_close = def.params().map(|params| closes(params, frame));
         let mut c = Compiler {
             def: defs,
             program: &mut program,
             scratch: guard(CapVec::new(), Alloc::of(frame)),
+            declarations: guard(CapVec::new(), Alloc::of(frame)),
+            binder_slots: guard(CapVec::new(), Alloc::of(frame)),
             body: Src { close: &body_close.0, base: 0 },
             params: params_close.as_ref().map(|close| Src { close: &close.0, base: PARAMS }),
             frame,
@@ -452,32 +468,46 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
             Err(Stop::Deep) => Err(refused(RulesLimit::Depth)),
         }
     })?;
+    if program.error.is_none() {
+        program.dispatch.build(Def::of(def), &program.arms);
+    }
     linear::nest(&mut program);
     Ok(program)
 }
 
+/// The high bit selects the stream and the all-ones value denotes a missing specifier.
+fn check_def_len(source: Stream, len: usize) -> Result<(), ExpandError> {
+    let limit = if source == Stream::Params { PARAMS - 1 } else { PARAMS };
+    if len > limit as usize {
+        return Err(ExpandError::Stream {
+            stream: Some(source),
+            error: StreamError::TooLarge { table: Table::Tokens },
+        });
+    }
+    Ok(())
+}
+
 /// For each token of `stream`, the index of its group's `Close` if it opens one, else [`NONE`].
-fn closes<'f>(stream: &TokenStream<'_>, frame: &'f Frame) -> Guarded<'f, CapVec<u32>> {
+fn closes<'f>(
+    stream: &TokenStream<'_>,
+    source: Stream,
+    frame: &'f Frame,
+) -> Result<Guarded<'f, CapVec<u32>>, ExpandError> {
     with alloc = Alloc::of(frame) {
-        closes_in(stream)
+        closes_in(stream, source)
     }
 }
 
-fn closes_in<'f>(stream: &TokenStream<'_>) -> Guarded<'f, CapVec<u32>> using alloc: Alloc<'f> {
-    let tokens = stream.tokens();
-    let mut close = guard(CapVec::from_elem(NONE, tokens.len()), alloc);
-    let mut open = guard(CapVec::new(), alloc);
-    for (at, token) in tokens.iter().enumerate() {
-        match token.kind {
-            TokenKind::Open(_) => open.0.push(at),
-            TokenKind::Close(_) => {
-                let start = open.0.pop().expect("the stream was checked balanced");
-                close.0[start] = crate::tokens::index(at);
-            }
-            _ => {}
-        }
+fn closes_in<'f>(
+    stream: &TokenStream<'_>,
+    source: Stream,
+) -> Result<Guarded<'f, CapVec<u32>>, ExpandError> using alloc: Alloc<'f> {
+    check_def_len(source, stream.len())?;
+    let mut close = guard(CapVec::from_elem(NONE, stream.len()), alloc);
+    if let Some(token) = stream.check_groups(|start, end| close.0[start as usize] = end) {
+        return Err(ExpandError::Unbalanced { stream: source, token });
     }
-    close
+    Ok(close)
 }
 
 /// What [`Compiler::next_op`] read: an operation to push, or a group or repetition already
@@ -530,6 +560,9 @@ struct Compiler<'p, 'd, 'f> {
     program: &'p mut Program<'d>,
     /// A pattern's operations while it is read, before they become matcher locations.
     scratch: Guarded<'f, CapVec<Op>>,
+    /// The current arm's names in declaration order. Cache hashes for table growth.
+    declarations: Guarded<'f, CapVec<(DefTok, u64)>>,
+    binder_slots: Guarded<'f, CapVec<u32>>,
     body: Src<'f>,
     params: Option<Src<'f>>,
     frame: &'f Frame,
@@ -719,65 +752,61 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
 
     /// The pattern in the scratch and the template `rhs` as an arm.
     fn finish_rule(&mut self, style: Style, rhs: Cur<'f>) -> Result<(), Stop> {
-        let names = crate::tokens::index(self.program.names.len());
-        // The binders: one per name, in the order the names first appear.
-        for op in self.scratch.0.iter() {
-            if let Op::Var { name, .. } = *op
-                && !self.program.names[names as usize..].iter().any(|&it| self.def.same_name(it, name))
-            {
-                self.program.names.push(name);
-            }
-        }
-        let binders = crate::tokens::index(self.program.names.len()) - names;
+        let names = self.program.binder_count;
         let locs = crate::tokens::index(self.program.locs.len());
-        let empty = guard(CapVec::new(), self.scratch.1);
-        let mut scratch = core::mem::replace(&mut self.scratch, empty);
-        for op in scratch.0.iter_mut() {
-            if let Op::Var { binder, name, .. } = op {
-                *binder = self.binder(names, *name);
-            }
+        self.declarations.0.clear();
+        self.binder_slots.0.clear();
+        with alloc = Alloc::of(self.frame) {
+            self.flatten();
         }
-        self.flatten(&scratch.0, 0, scratch.0.len())?;
+        let binders = crate::tokens::index(self.declarations.0.len());
+        self.program.binder_count += binders;
         self.program.locs.push(Loc::Eof);
         let first = self.first(locs);
-        self.scratch = scratch;
         let ops = crate::tokens::index(self.program.ops.len());
         self.template(rhs, 0)?;
         let ops_end = crate::tokens::index(self.program.ops.len());
-        for at in ops as usize..ops_end as usize {
-            match &mut self.program.ops[at] {
-                Op::Var { binder, name, .. }
-                | Op::Ignore { binder, name }
-                | Op::Count { binder, name, .. } => {
-                    *binder = binder_of(&self.program.names, self.def, names, binders, *name);
-                }
-                _ => {}
-            }
-        }
-        for elem in self.program.concat.iter_mut() {
-            if let ConcatElem::Var { binder, name } = elem
-                && *binder == NONE - 1
-            {
-                *binder = binder_of(&self.program.names, self.def, names, binders, *name);
-            }
-        }
         self.program.arms.push(Arm { style, locs, ops, ops_end, binders, names, first });
         Ok(())
     }
 
-    fn binder(&self, names: u32, name: DefTok) -> u32 {
-        let binders = crate::tokens::index(self.program.names.len()) - names;
-        binder_of(&self.program.names, self.def, names, binders, name)
-    }
-
-    /// The scratch's pattern operations `[from, to)` as matcher locations.
-    fn flatten(&mut self, ops: &[Op], from: usize, to: usize) -> Result<(), Stop> {
-        with alloc = Alloc::of(self.frame) {
-            self.flatten_in(ops, from, to)
+    /// Number binders in flattened pattern order (including reordered attribute groups).
+    fn declare(&mut self, name: DefTok) -> u32 using alloc: Alloc<'_> {
+        let def = self.def;
+        let hash = def.name_hash(name);
+        let rows = &mut self.declarations.0;
+        let slots = &mut self.binder_slots.0;
+        let at = crate::tokens::probe_row(
+            slots,
+            rows.len(),
+            hash,
+            |i| rows[i].1,
+            |i| rows[i].1 == hash && def.same_name(rows[i].0, name),
+            alloc,
+        );
+        if slots[at] == 0 {
+            rows.push((name, hash));
+            slots[at] = crate::tokens::index(rows.len());
         }
+        slots[at] - 1
     }
 
-    fn flatten_in(&mut self, ops: &[Op], from: usize, to: usize) -> Result<(), Stop> using alloc: Alloc<'_> {
+    /// Resolve each template reference as it is read, including inside `${concat(..)}`.
+    fn binder(&self, name: DefTok) -> u32 {
+        let slots = &self.binder_slots.0;
+        if slots.is_empty() {
+            return NONE;
+        }
+        let hash = self.def.name_hash(name);
+        let at = crate::tokens::row_slot(slots, hash, |i| {
+            let (decl, stored) = self.declarations.0[i];
+            stored == hash && self.def.same_name(decl, name)
+        });
+        slots[at].wrapping_sub(1)
+    }
+
+    /// The scratch's pattern operations as matcher locations.
+    fn flatten(&mut self) using alloc: Alloc<'_> {
         enum Close {
             Group(Delim),
             Repeat { rep: u32, body: u32 },
@@ -789,7 +818,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         }
         let mut storage = guard(CapVec::new(), alloc);
         let stack = &mut storage.0;
-        stack.push(FlatFrame { at: from, to, close: None });
+        let mut repetitions = 0usize;
+        stack.push(FlatFrame { at: 0, to: self.scratch.0.len(), close: None });
         while let Some(top) = stack.last_mut() {
             if top.at >= top.to {
                 let Some(done) = stack.pop() else { break };
@@ -800,18 +830,21 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                         }
                     }
                     Some(Close::Repeat { rep, body }) => {
+                        repetitions -= 1;
                         self.program.locs.push(Loc::RepEnd(rep));
                         let after = crate::tokens::index(self.program.locs.len());
+                        let vars_end = crate::tokens::index(self.program.rep_vars.len());
                         let rep = &mut self.program.reps[rep as usize];
                         rep.body = body;
                         rep.after = after;
+                        rep.vars_len = vars_end - rep.vars;
                     }
                     None => {}
                 }
                 continue;
             }
             let at = top.at;
-            match ops[at] {
+            match self.scratch.0[at] {
                 Op::Tok(tok) => {
                     self.program.locs.push(match self.def.kind(tok) {
                         TokenKind::Literal { .. } => Loc::Literal(tok),
@@ -827,7 +860,12 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                     self.program.locs.push(Loc::Punct { at: tok, len });
                     top.at = at + 1;
                 }
-                Op::Var { binder, kind, name, spec } => {
+                Op::Var { kind, name, spec, .. } => {
+                    let binder = self.declare(name);
+                    // Nested repetitions share slices of one declaration-order list.
+                    if repetitions != 0 {
+                        self.program.rep_vars.push(binder);
+                    }
                     self.program.locs.push(Loc::Var { binder, kind, name, spec });
                     top.at = at + 1;
                 }
@@ -843,13 +881,8 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 Op::Repeat { end, sep, kind } => {
                     let rep = crate::tokens::index(self.program.reps.len());
                     let vars = crate::tokens::index(self.program.rep_vars.len());
-                    for op in &ops[at + 1..end as usize] {
-                        if let Op::Var { binder, .. } = *op {
-                            self.program.rep_vars.push(binder);
-                        }
-                    }
-                    let vars_len = crate::tokens::index(self.program.rep_vars.len()) - vars;
-                    self.program.reps.push(Rep { body: 0, after: 0, vars, vars_len, sep, kind });
+                    repetitions += 1;
+                    self.program.reps.push(Rep { body: 0, after: 0, vars, vars_len: 0, sep, kind });
                     self.program.locs.push(Loc::RepStart(rep));
                     let body = crate::tokens::index(self.program.locs.len());
                     top.at = end as usize;
@@ -862,7 +895,6 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                 | Op::Concat { .. } => unreachable!("a pattern has no metavariable expressions"),
             }
         }
-        Ok(())
     }
 
     /// What the first input token must be for the matcher at `locs` to match.
@@ -1077,11 +1109,14 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                         if self.def.text(second_tok) == "crate" {
                             return Ok(Next::Op(Op::Crate(second_tok)));
                         }
-                        let (kind, spec) = match mode {
-                            Mode::Pattern => self.fragment_spec(c)?,
-                            Mode::Template => (None, DefTok(NONE)),
+                        let (binder, kind, spec) = match mode {
+                            Mode::Pattern => {
+                                let (kind, spec) = self.fragment_spec(c)?;
+                                (NONE, kind, spec)
+                            }
+                            Mode::Template => (self.binder(second_tok), None, DefTok(NONE)),
                         };
-                        Ok(Next::Op(Op::Var { binder: NONE, kind, name: second_tok, spec }))
+                        Ok(Next::Op(Op::Var { binder, kind, name: second_tok, spec }))
                     }
                     TokenKind::Punct { char: '$', .. } => {
                         self.next(c);
@@ -1182,7 +1217,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             "ignore" => {
                 self.expect_dollar(&mut args)?;
                 let name = self.expect_ident(&mut args, false)?;
-                Op::Ignore { binder: NONE, name }
+                Op::Ignore { binder: self.binder(name), name }
             }
             "index" => Op::Index { depth: self.depth(&mut args)? },
             "len" => Op::Len { depth: self.depth(&mut args)? },
@@ -1198,7 +1233,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                     }
                     false => 0,
                 };
-                Op::Count { binder: NONE, name, depth }
+                Op::Count { binder: self.binder(name), name, depth }
             }
             "concat" => {
                 let start = crate::tokens::index(self.program.concat.len());
@@ -1215,8 +1250,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                             }
                             let name = self.expect_ident(&mut args, true)?;
                             match var {
-                                // Resolved with the arm's binders once its pattern is read.
-                                true => ConcatElem::Var { binder: NONE - 1, name },
+                                true => ConcatElem::Var { binder: self.binder(name), name },
                                 false => ConcatElem::Ident(name),
                             }
                         }
@@ -1262,12 +1296,6 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
             _ => None,
         }
     }
-}
-
-/// The binder `name` declares among the arm's `binders` names from `names`; [`NONE`] if none.
-fn binder_of(all: &[DefTok], def: Def<'_>, names: u32, binders: u32, name: DefTok) -> u32 {
-    let names = &all[names as usize..(names + binders) as usize];
-    names.iter().position(|&it| def.same_name(it, name)).map_or(NONE, crate::tokens::index)
 }
 
 /// After moving `moved` operations before the `item_ops` at `item`, a group's or repetition's
@@ -1418,11 +1446,18 @@ pub(crate) struct Budget {
 impl Budget {
     #[inline]
     pub(crate) fn step(&mut self) -> Result<(), Bound> {
-        self.steps += 1;
-        match self.steps > STEP_BOUND {
-            true => Err(Bound(RulesLimit::Steps)),
-            false => Ok(()),
+        self.charge(1)
+    }
+
+    /// Charge a batch as if stepping until the first refusal.
+    #[inline]
+    pub(crate) fn charge(&mut self, steps: u64) -> Result<(), Bound> {
+        if steps > STEP_BOUND || self.steps > STEP_BOUND - steps {
+            self.steps = STEP_BOUND + 1;
+            return Err(Bound(RulesLimit::Steps));
         }
+        self.steps += steps;
+        Ok(())
     }
 }
 
@@ -1430,9 +1465,9 @@ impl Budget {
 pub(crate) fn expand(
     program: &Program<'_>,
     out: &mut Out<'_, '_>,
-    _balanced: Checked,
 ) -> Result<(), ExpandError> {
     if let Some(error) = program.error {
+        out.call.check()?;
         let message = out.note_display(&error)?;
         out.diagnose(Diagnostic::BadDefinition { message });
         return Ok(());
@@ -1451,7 +1486,11 @@ pub(crate) fn expand(
     };
     let result = task(Tag::Expand, |frame| {
         let mut engine = Engine::new_in(program, def, frame);
-        engine.run(style, out)
+        let view = match input::View::new_in(call, frame) {
+            Ok(view) => view,
+            Err(error) => return Ok(Err(error)),
+        };
+        engine.run(style, out, view)
     });
     match result {
         Ok(Ok(())) => Ok(()),
@@ -1480,14 +1519,12 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         &mut self,
         style: Style,
         out: &mut Out<'_, '_>,
+        mut view: input::View<'_, 'f>,
     ) -> Result<Result<(), ExpandError>, Bound> {
-        let call = out.call;
-        let any = self.program.arms.iter().any(|arm| arm.style == style);
-        if !any {
+        if !self.program.dispatch.has(style) {
             let rules = crate::tokens::index(self.program.arms.len());
             return Ok(diagnose(out, CallError::NoMatchingRule(SITE), rules, self));
         }
-        let mut view = input::View::new_in(call, style, self.frame);
         let mut buffers = matcher::Buffers::new_in(self.frame);
         let mut scratch = matcher::Match::new_in(self.frame);
         let mut tx = transcribe::Scratch::new_in(self.frame);
@@ -1499,7 +1536,8 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         if oracle {
             ORACLE_COUNTS[4].fetch_add(1, Ordering::Relaxed);
         }
-        for idx in 0..self.program.arms.len() {
+        let mut candidates = self.program.dispatch.candidates(self.def, &self.program.arms, style, &view);
+        while let Some(idx) = candidates.next() {
             let arm = self.program.arms[idx];
             if arm.style != style || !view.admits(self.def, arm.first) {
                 continue;
@@ -1549,13 +1587,15 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         if oracle {
             ORACLE_COUNTS[3].fetch_add(1, Ordering::Relaxed);
         }
+        let mut track = failure::Tracker::new(self.budget.steps);
         let mut best: Option<(matcher::Match<'f>, usize)> = None;
         for idx in 0..self.program.arms.len() {
             let arm = self.program.arms[idx];
             if arm.style != style {
                 continue;
             }
-            matcher::match_(self, &arm, &mut view, &mut buffers, &mut scratch, None)?;
+            track.arm = crate::tokens::index(idx);
+            matcher::match_(self, &arm, &mut view, &mut buffers, &mut scratch, Some(&mut track))?;
             match &mut best {
                 Some((prev, prev_idx)) => {
                     let better = (scratch.unmatched, -(scratch.bound as i64))
@@ -1577,7 +1617,7 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         let error = match best.err {
             Some(matcher::MatchError::Fragment(error)) => error,
             Some(error) => {
-                match failure::match_failure(self, style, &mut view, &mut buffers, &mut scratch, out)? {
+                match failure::match_failure(self, &track, &view, out)? {
                     Ok(Some(found)) => {
                         out.diagnose(found);
                         return Ok(Ok(()));
@@ -1619,27 +1659,26 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         let old = scratch.err.is_none();
         let mut equal = old == (outcome == linear::Outcome::Matched);
         if equal && old {
-            equal = linear::same(&scratch.bindings, &lin.flat, arm.binders, self.frame);
+            equal = linear::same(&scratch.bindings, &lin.flat, arm.binders, self.frame, view);
             let start = out.exp.tokens.mark();
             let a = match transcribe::transcribe(self, arm, view, &scratch.bindings, out, tx)? {
                 Ok(error) => error,
                 Err(error) => return Ok(Err(error)),
             };
-            let mut wrote = Vec::new_in(self.frame);
-            for at in start.tokens..out.exp.tokens.len() {
-                wrote.push((out.exp.tokens.tokens()[at].kind, out.exp.origins[at]));
-            }
+            // Compare complete tables, including any spacing changed at the join.
+            // TokenStream equality checks token rows, text bytes and context nodes.
+            let wrote = out.exp.tokens.clone_in(Alloc::of(self.frame));
+            let mut origins = Vec::new_in(self.frame);
+            origins.extend_from_slice(&out.exp.origins);
             tx.truncate(out, start);
             let b = match transcribe::transcribe(self, arm, view, &lin.flat, out, tx)? {
                 Ok(error) => error,
                 Err(error) => return Ok(Err(error)),
             };
-            equal &= a == b && out.exp.tokens.len() - start.tokens == wrote.len();
-            equal = equal
-                && wrote.iter().enumerate().all(|(i, &(kind, origin))| {
-                    let at = start.tokens + i;
-                    out.exp.tokens.tokens()[at].kind == kind && out.exp.origins[at] == origin
-                });
+            equal &= a == b
+                && wrote == out.exp.tokens
+                && origins.len() == wrote.len()
+                && origins.as_slice() == out.exp.origins.as_slice();
             tx.truncate(out, start);
         }
         ORACLE_COUNTS[if equal { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);

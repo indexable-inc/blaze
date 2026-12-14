@@ -37,18 +37,18 @@ use crate::{
 
 /// The tokens of a text, the last an `EOF` of no length.
 ///
-/// A token is one `u32`: its kind in the low [`KIND_BITS`] bits and its length in bytes in the
-/// rest. A length of [`LONG`] (4 MiB) or more, a huge string literal or comment, is written as
-/// [`LONG`] and kept in `long`, a side table sorted by token. Starts are arithmetic, as in the
-/// flat syntax tree: `checkpoints` holds the start of every [`CHECKPOINT`]th token, and a start
+/// A token is one `u32`: its kind in the low `KIND_BITS` bits and its length in bytes in the
+/// rest. A length of `LONG` (4 MiB) or more, a huge string literal or comment, is written as
+/// `LONG` and kept in `long`, a side table sorted by token. Starts are arithmetic, as in the
+/// flat syntax tree: `checkpoints` holds the start of every `CHECKPOINT`th token, and a start
 /// is its checkpoint plus the lengths of the tokens between. So a token costs 4 bytes and a
 /// sixteenth of a checkpoint's 4, 4.25 bytes, against the 6 of a kind (`u16`) and a start
 /// (`u32`) each; finding a start reads at most 15 lengths, and walking the tokens in order
 /// (`to_input`, `intersperse_trivia`) keeps a running offset instead.
 ///
-/// Both columns are the worker's `u32` scratch ([`scratch::lend_u32s`]), back on the shelf of
+/// Both columns are the worker's `u32` scratch (`scratch::lend_u32s`), back on the shelf of
 /// the thread that drops the `LexedStr`, so a warm lex allocates nothing. A shelf holds
-/// [`scratch::DEPTH`] buffers: more than four `LexedStr`s alive at once on a thread allocate
+/// `scratch::DEPTH` buffers: more than four `LexedStr`s alive at once on a thread allocate
 /// the extra columns.
 pub struct LexedStr<'a> {
     text: &'a str,
@@ -102,7 +102,7 @@ impl<'a> LexedStr<'a> {
     /// The tokens of an item's text for an outline ([`crate::TopEntryPoint::parse_outline`]):
     /// [`LexedStr::new`]'s, but each `fn` body of the item, or of an `impl`'s or `trait`'s
     /// member, is ONE token of kind [`SyntaxKind::LAZY_BODY`] over its `{ .. }`, when the
-    /// outline would leave it unparsed (`members`, [`scan::body_len`]); no token of the body is
+    /// outline would leave it unparsed (`members`, `scan::body_len`); no token of the body is
     /// lexed. The parser takes that token as the lazy `BLOCK_EXPR` it would have made of the
     /// body's tokens, so the outline's steps are those of [`LexedStr::new`]'s tokens, the body
     /// one input token instead of many. A body the outline would parse (a refusal of

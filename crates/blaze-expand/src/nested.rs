@@ -22,40 +22,41 @@ pub fn find_calls<'a>(
     let mut found = Vec::new_in(alloc);
     let tokens = stream.tokens();
     let mut at = 0;
+    // Earliest viable start of the path ending here. Keep it only across a segment
+    // followed by `::` or a `::` followed by an identifier. In particular, a keyword
+    // rejected as a segment leaves the next `::` free to start an absolute path.
+    let mut start = 0;
     while at < tokens.len() {
-        if let Some((call, next)) = definition_at(stream, at).or_else(|| call_at(stream, at)) {
+        if is_path_sep(stream, at) && plain_or_raw_ident(stream, at + 2).is_some() {
+            at += 2;
+        }
+        if let Some((call, next)) = definition_at(stream, at) {
             found.push(call);
             at = next;
+        } else if let Some(is_name) = segment(stream, at) {
+            at += 1;
+            if is_path_sep(stream, at) {
+                continue;
+            }
+            if is_name && is_punct(stream, at, '!') {
+                if let Some(close) = stream.close_of(at + 1) {
+                    found.push(NestedCall {
+                        kind: NestedKind::FnLike,
+                        path: Range { start: index(start), end: index(at) },
+                        name: None,
+                        args: Range { start: index(at + 1), end: index(close + 1) },
+                        params: None,
+                        scope: PathScope::AsWritten,
+                    });
+                    at = close + 1;
+                }
+            }
         } else {
             at += 1;
         }
+        start = at;
     }
     Ok(found)
-}
-
-/// `path ! group` at `at`: the call and the index after its group.
-fn call_at(stream: &TokenStream<'_>, at: usize) -> Option<(NestedCall, usize)> {
-    // The shape first, by kinds alone, then the names: most identifiers are no call's.
-    let shape = path_shape_at(stream, at)?;
-    let tokens = stream.tokens();
-    if !is_punct(stream, shape, '!') || !matches!(tokens.get(shape + 1)?.kind, TokenKind::Open(_)) {
-        return None;
-    }
-    // `path_at` ends at the shape's end, or earlier, before a `::`, so at no call.
-    let end = path_at(stream, at)?;
-    if end != shape {
-        return None;
-    }
-    let close = stream.close_of(end + 1)?;
-    let call = NestedCall {
-        kind: NestedKind::FnLike,
-        path: Range { start: index(at), end: index(end) },
-        name: None,
-        args: Range { start: index(end + 1), end: index(close + 1) },
-        params: None,
-        scope: PathScope::AsWritten,
-    };
-    Some((call, close + 1))
 }
 
 /// `macro_rules ! name group` or `macro name (params)? {body}` at `at`.
@@ -108,42 +109,6 @@ fn definition_at(stream: &TokenStream<'_>, at: usize) -> Option<(NestedCall, usi
         }
         _ => None,
     }
-}
-
-/// The end of a macro path that starts at `at`: `::`? segment (`::` segment)*. The last
-/// segment, the macro's name, is no keyword; one before it may be `crate`, `self`, `super`,
-/// `Self` or `$crate`.
-fn path_at(stream: &TokenStream<'_>, at: usize) -> Option<usize> {
-    let mut next = at;
-    if is_path_sep(stream, next) {
-        next += 2;
-    }
-    let mut last_is_name = segment(stream, next)?;
-    next += 1;
-    while is_path_sep(stream, next) && segment(stream, next + 2).is_some() {
-        last_is_name = segment(stream, next + 2)?;
-        next += 3;
-    }
-    last_is_name.then_some(next)
-}
-
-/// The end of `::`? ident (`::` ident)* at `at`, by the tokens' kinds alone: where
-/// [`path_at`] can end at the furthest.
-fn path_shape_at(stream: &TokenStream<'_>, at: usize) -> Option<usize> {
-    let tokens = stream.tokens();
-    let ident = |at: usize| matches!(tokens.get(at).map(|it| it.kind), Some(TokenKind::Ident { .. }));
-    let mut next = at;
-    if is_path_sep(stream, next) {
-        next += 2;
-    }
-    if !ident(next) {
-        return None;
-    }
-    next += 1;
-    while is_path_sep(stream, next) && ident(next + 2) {
-        next += 3;
-    }
-    Some(next)
 }
 
 /// Whether the token at `at` can be a path segment, and if so whether it can be a macro's
@@ -236,4 +201,48 @@ fn is_keyword(text: &str, edition: Edition) -> bool {
     let since_2018 = edition >= Edition::E2018 && matches!(text, "async" | "await" | "dyn" | "try");
     let since_2024 = edition >= Edition::E2024 && text == "gen";
     all || since_2018 || since_2024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Edition, NestedKind, Range, find_calls};
+    use crate::{literal::Buf, tokens::lex};
+
+    #[test]
+    fn long_paths_keep_the_first_viable_start() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut source = Buf::new_in(alloc);
+        for _ in 0..16_384 {
+            source.push_str("a::");
+        }
+        source.push_str("end; ::");
+        for _ in 0..16_384 {
+            source.push_str("b::");
+        }
+        source.push_str("r#match!(hidden!())");
+        let stream = lex(source.as_str(), Edition::E2024, alloc).expect("path tokens");
+        let calls = find_calls(&stream, alloc).expect("balanced paths");
+        assert_eq!(calls.len(), 1);
+        let start = 3 * 16_384 + 2;
+        let end = start + 2 + 3 * 16_384 + 1;
+        assert_eq!(calls[0].path, Range { start, end });
+        assert_eq!(calls[0].args, Range { start: end + 1, end: end + 7 });
+    }
+
+    #[test]
+    fn keywords_restart_paths_and_definitions_skip_their_bodies() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let stream = lex(
+            "a::if::self::r#type!{} super!() a:::b![] c::macro_rules! m { hidden!() }",
+            Edition::E2024,
+            alloc,
+        )
+        .expect("path tokens");
+        let calls = find_calls(&stream, alloc).expect("balanced paths");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].path, Range { start: 4, end: 10 });
+        assert_eq!(calls[1].path, Range { start: 19, end: 22 });
+        assert_eq!(calls[2].kind, NestedKind::MacroRules);
+        assert_eq!(calls[2].path, Range { start: 28, end: 29 });
+    }
 }

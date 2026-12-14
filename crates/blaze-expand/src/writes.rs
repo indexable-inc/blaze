@@ -59,6 +59,7 @@ use crate::guarded::{Guarded, guard};
 
 use crate::def::{BuiltinAttr, BuiltinDerive, BuiltinFn, LocalInner, MacroContent, MacroDefinition, MacroKind};
 use crate::error::ExpandError;
+use crate::expand::{Prepared, prepare};
 use crate::rules::{self, Def, Frag, Loc, NONE, Op, Program, Sep};
 use crate::tokens::{Delim, Raw, TokenKind, TokenStream};
 
@@ -235,10 +236,17 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
 
     /// The summary of `def` read from it alone: its nested calls listed, not folded.
     pub fn of(def: &'d MacroDefinition<'d>, alloc: Alloc<'a>) -> Result<MacroWrites<'d, 'a>, ExpandError> {
+        Ok(Self::of_prepared(&prepare(def)?, alloc))
+    }
+
+    /// Like [`Self::of`], reusing the program compiled for expansion. The summary borrows
+    /// names from the definition, so the prepared program can be dropped after the walk.
+    pub fn of_prepared(prepared: &Prepared<'d>, alloc: Alloc<'a>) -> MacroWrites<'d, 'a> {
+        let def = prepared.def();
         let mut out = MacroWrites::empty(def.content(), alloc);
         match def.kind() {
             MacroKind::Rules | MacroKind::Macro2 => {
-                let program = rules::compile(def)?;
+                let program = prepared.rules_program();
                 let local_inner = def.at().local_inner == LocalInner::Yes;
                 for arm in program.arms.iter() {
                     let mut frags = with alloc = alloc {
@@ -253,7 +261,7 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
                         }
                         at += 1;
                     }
-                    let walk = Walk { p: &program, d: Def::of(def), frags: &frags.0, local_inner, alloc };
+                    let walk = Walk { p: program, d: Def::of(def), frags: &frags.0, local_inner, alloc };
                     let atoms = walk.atoms(arm.ops, arm.ops_end, 0, &mut out);
                     walk.items(&atoms.0, 0, &mut out);
                 }
@@ -279,7 +287,7 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
             MacroKind::BuiltinDerive(_) => {}
             MacroKind::ProcMacro { .. } => out.set_any(AnyWhy::ProcMacro),
         }
-        Ok(out)
+        out
     }
 
     /// Folds every nested call through `callees`, bounded by [`MOST_NESTED`].

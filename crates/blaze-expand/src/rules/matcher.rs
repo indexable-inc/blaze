@@ -528,7 +528,7 @@ pub(crate) fn match_<'f>(
     view: &mut View<'_, 'f>,
     a: &mut Buffers<'f>,
     res: &mut Match<'f>,
-    track: Option<&mut Tracker<'_>>,
+    track: Option<&mut Tracker>,
 ) -> Result<(), Bound> {
     match_loop(engine, arm, view, a, res, track)?;
     let bindings = &res.bindings;
@@ -559,7 +559,7 @@ fn match_loop_inner<'f>(
     src: Level,
     res: &mut Match<'f>,
     a: &mut Buffers<'f>,
-    mut track: Option<&mut Tracker<'_>>,
+    mut track: Option<&mut Tracker>,
 ) -> Result<(), Bound> {
     let program = engine.program;
     let def = engine.def;
@@ -780,7 +780,7 @@ fn match_loop<'f>(
     view: &mut View<'_, 'f>,
     a: &mut Buffers<'f>,
     res: &mut Match<'f>,
-    mut track: Option<&mut Tracker<'_>>,
+    mut track: Option<&mut Tracker>,
 ) -> Result<(), Bound> {
     let mut src = view.top();
     a.clear();
@@ -821,7 +821,7 @@ fn match_loop<'f>(
             || !(a.bb_items.is_empty() || a.next_items.is_empty())
             || a.bb_items.len() > 1;
         if has_leftover_tokens {
-            res.unmatched += remaining(view, src);
+            res.unmatched += view.remaining(src);
             res.add_err(MatchError::Built(CallError::LeftoverTokens(SITE)));
             if a.bb_items.is_empty()
                 && a.next_items.is_empty()
@@ -840,14 +840,8 @@ fn match_loop<'f>(
                 for item in a.next_items.iter_mut() {
                     item.meta = NONE;
                 }
-                if let Some(track) = track.as_deref_mut() {
-                    track.bump(1);
-                }
             } else {
                 let next = (!src.is_empty()).then_some(src.at);
-                if let Some(track) = track.as_deref_mut() {
-                    track.step(view, next);
-                }
                 match next {
                     Some(at) => match view.kind(at) {
                         TokenKind::Open(_) => {
@@ -866,6 +860,9 @@ fn match_loop<'f>(
                         }
                     }
                 }
+            }
+            if let Some(track) = track.as_deref_mut() {
+                track.bump(1);
             }
             let mut next = core::mem::replace(&mut a.next_items, Vec::new_in(a.frame));
             a.cur_items.append(&mut next);
@@ -890,11 +887,6 @@ fn match_loop<'f>(
             a.cur_items.push(item);
         }
     }
-}
-
-/// The tokens of `src` left, a group counted once with its inside and its close not at all.
-fn remaining(view: &View<'_, '_>, src: Level) -> usize {
-    (src.at..src.end).filter(|&at| !matches!(view.kind(at), TokenKind::Close(_))).count()
 }
 
 /// Takes a fragment of `kind` at `src`: its value and the first error.
@@ -929,14 +921,10 @@ pub(super) fn match_meta_var<'f>(
         }
         Frag::Expr | Frag::Expr2021 => {
             if !src.is_empty()
-                && let TokenKind::Ident { raw, .. } = view.kind(src.at)
+                && let TokenKind::Ident { raw: Raw::No, .. } = view.kind(src.at)
             {
                 let text = view.bytes(src.at);
-                let refused = match raw == Raw::No && kind == Frag::Expr2021 {
-                    true => matches!(text, b"_" | b"let" | b"const"),
-                    false => text == b"let",
-                };
-                if refused {
+                if text == b"let" || (kind == Frag::Expr2021 && matches!(text, b"_" | b"const")) {
                     let error = CallError::NoMatchingRule(view.origin(src.at));
                     return (Fragment::Empty, Some(MatchError::Built(error)));
                 }
@@ -1013,7 +1001,7 @@ fn expect_literal(view: &View<'_, '_>, src: &mut Level) -> Option<u32> {
     let at = expect_leaf(view, src)?;
     match view.kind(at) {
         TokenKind::Literal { .. } => Some(at),
-        TokenKind::Ident { .. } if matches!(view.bytes(at), b"true" | b"false") => Some(at),
+        TokenKind::Ident { raw: Raw::No, .. } if matches!(view.bytes(at), b"true" | b"false") => Some(at),
         _ => None,
     }
 }
@@ -1071,21 +1059,20 @@ fn eat_char(view: &View<'_, '_>, src: &mut Level, c: char) -> bool {
 pub(super) fn expect_separator(view: &View<'_, '_>, def: super::Def<'_>, src: Level, sep: Sep) -> Option<u32> {
     let mut fork = src;
     let ok = match sep {
-        Sep::Ident(lhs) => {
-            expect_ident(view, &mut fork, true).is_some_and(|at| view.bytes(at) == def.bytes(lhs))
-        }
+        Sep::Ident(lhs) => same_name(view, expect_ident(view, &mut fork, true)?, def, lhs),
+        Sep::Lifetime { name, .. } => same_name(view, expect_lifetime(view, &mut fork)?, def, name),
         // mbe compares a literal's text alone, `'a'` equal to `"a"`; this compares kinds too,
         // as rustc's token equality does.
-        Sep::Literal(lhs) => expect_literal(view, &mut fork).is_some_and(|at| {
-            view.bytes(at) == def.bytes(lhs)
-                && match (view.kind(at), def.kind(lhs)) {
-                    (TokenKind::Literal { kind: a, .. }, TokenKind::Literal { kind: b, .. }) => {
-                        a.without_doc_provenance() == b.without_doc_provenance()
-                    }
-                    (TokenKind::Ident { .. }, _) => true,
-                    _ => false,
+        Sep::Literal(lhs) => {
+            let at = expect_leaf(view, &mut fork)?;
+            match (view.kind(at), def.kind(lhs)) {
+                (TokenKind::Literal { kind: a, .. }, TokenKind::Literal { kind: b, .. }) => {
+                    a.without_doc_provenance() == b.without_doc_provenance()
+                        && view.bytes(at) == def.bytes(lhs)
                 }
-        }),
+                _ => false,
+            }
+        }
         Sep::Puncts { at: lhs, len } => {
             let glued = match fork.is_empty() {
                 true => 0,
@@ -1095,9 +1082,76 @@ pub(super) fn expect_separator(view: &View<'_, '_>, def: super::Def<'_>, src: Le
             fork.at += u32::from(glued);
             same
         }
-        Sep::Lifetime { name, .. } => {
-            expect_lifetime(view, &mut fork).is_some_and(|at| view.bytes(at) == def.bytes(name))
-        }
     };
     ok.then_some(fork.at)
+}
+
+/// The spelling of an identifier excludes its raw prefix. Compare that bit separately.
+fn same_name(view: &View<'_, '_>, at: u32, def: super::Def<'_>, name: super::DefTok) -> bool {
+    match (view.kind(at), def.kind(name)) {
+        (TokenKind::Ident { raw, .. }, TokenKind::Ident { raw: want, .. }) => {
+            raw == want && view.bytes(at) == def.bytes(name)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Ctx, Diagnostic, Edition, Spacing, TokenStream, lex};
+    use super::super::oracle_tests::check;
+
+    #[test]
+    fn raw_names_are_identifiers_even_when_their_spelling_is_a_keyword() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (body, input, arm) in [
+            ("($e:expr)=>{}; ($i:ident)=>{}", "r#let", 0),
+            ("($e:expr)=>{}; ($i:ident)=>{}", "let", 1),
+            ("($l:literal)=>{}; ($i:ident)=>{}", "r#true", 1),
+            ("($l:literal)=>{}; ($i:ident)=>{}", "r#false", 1),
+            ("($l:literal)=>{}; ($i:ident)=>{}", "true", 0),
+            ("($l:literal)=>{}; ($i:ident)=>{}", "false", 0),
+        ] {
+            let input = lex(input, Edition::E2021, alloc).expect("identifier");
+            check(body, &input, Some(arm));
+        }
+    }
+
+    #[test]
+    fn separators_match_rawness_and_token_kind() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ed = Edition::E2021;
+        let ctx = Ctx::root(ed);
+        for (name, source, arm) in [("sep", "a 'sep b", 0), ("r#sep", "a 'r#sep b", 1)] {
+            let mut input = TokenStream::new_in(alloc);
+            input.ident("a", ctx).unwrap();
+            input.ident(name, ctx).unwrap();
+            input.ident("b", ctx).unwrap();
+            check("($($i:ident)sep*)=>{}; ($($i:ident)r#sep*)=>{}", &input, Some(arm));
+
+            let mut lifetime = TokenStream::new_in(alloc);
+            lifetime.ident("a", ctx).unwrap();
+            lifetime.punct('\'', Spacing::Joint, ctx).unwrap();
+            lifetime.ident(name, ctx).unwrap();
+            lifetime.ident("b", ctx).unwrap();
+            let lexed = lex(source, ed, alloc).expect("lifetime separator");
+            assert_eq!(lexed, lifetime);
+            check("($($i:ident)'sep*)=>{}; ($($i:ident)'r#sep*)=>{}", &lifetime, Some(arm));
+        }
+        let input = lex("a true b", ed, alloc).expect("boolean separator");
+        check("($($i:ident)\"true\"*)=>{}; ($($t:tt)*)=>{}", &input, Some(1));
+    }
+
+    #[test]
+    fn lifetime_diagnostic_preserves_both_raw_prefixes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let input = lex("a 'r#found b", Edition::E2021, alloc).expect("lifetime separator");
+        let out = check("($($i:ident)'r#wanted*)=>{}", &input, None);
+        let [Diagnostic::NoRuleMatched { token: Some(token), expected, .. }] = &out.diagnostics[..]
+        else {
+            panic!("wrong failure: {:?}", out.diagnostics)
+        };
+        assert_eq!(out.note_text(*token), "`'r#found`");
+        assert_eq!(out.note_text(*expected), "`'r#wanted`");
+    }
 }

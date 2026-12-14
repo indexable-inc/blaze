@@ -12,7 +12,7 @@
 //!   `\r` (and in bytes anything not ASCII, in C strings a NUL).
 //! - [`check_for_errors`]: only the errors, for any [`Mode`].
 //!
-//! The three string kinds differ only in what a character, a `\x` and a `\u` make ([`Unit`]):
+//! The three string kinds differ only in what a character, a `\x` and a `\u` make (`Unit`):
 //! a `char` (any `\x` under 0x80), a `u8` (any `\x`, no `\u`), or a [`MixedUnit`] of a C string
 //! (a character or a high byte, never zero).
 

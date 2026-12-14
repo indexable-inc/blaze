@@ -111,6 +111,8 @@ pub struct EventSink {
     /// Side table of error messages. `Event::Error { err }` carries an index
     /// into this vec, keeping `Event` itself a flat 8-byte enum.
     pub(crate) errors: Vec<Message>,
+    /// The last token before this batch, including any grammar remapping.
+    pub(crate) previous: Option<SyntaxKind>,
 }
 
 impl EventSink {
@@ -119,7 +121,28 @@ impl EventSink {
         EventSink {
             events: event::lend_events(tokens),
             errors: Vec::new(), // alloc: empty until the first syntax error, an error path
+            previous: None,
         }
+    }
+
+    /// Resolve a batch of complete items, retaining the buffer and token context.
+    pub(crate) fn flush(&mut self, drive: &mut impl event::EventDrive) {
+        self.previous = self.last_token_before(self.events.len());
+        event::process_into(&mut self.events, core::mem::take(&mut self.errors), drive);
+        self.events.clear();
+    }
+
+    fn last_token_before(&self, end: usize) -> Option<SyntaxKind> {
+        self.events[..end]
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Token { kind, .. } => Some(*kind),
+                // A lazy node is a balanced `{ ... }`.
+                Event::Lazy { .. } => Some(T!['}']),
+                _ => None,
+            })
+            .or(self.previous)
     }
 
     fn start_event(&mut self, at: usize) -> (&mut SyntaxKind, &mut Option<NonZeroU32>) {
@@ -202,12 +225,7 @@ impl Sink for EventSink {
     fn last_token(&self, end: u32, _input: Tokens<'_>) -> Option<SyntaxKind> {
         let end = end as usize;
         debug_assert_eq!(self.events[end - 1], Event::Finish);
-        self.events[..end].iter().rev().find_map(|event| match event {
-            Event::Token { kind, .. } => Some(*kind),
-            // A lazy node is a balanced `{ ... }`.
-            Event::Lazy { .. } => Some(T!['}']),
-            _ => None,
-        })
+        self.last_token_before(end)
     }
 }
 

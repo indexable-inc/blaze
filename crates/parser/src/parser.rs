@@ -1,5 +1,7 @@
 //! See [`Parser`].
 
+use std::borrow::Cow;
+
 use crate::{
     Edition, Message,
     SyntaxKind::{self, EOF, ERROR},
@@ -33,8 +35,8 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     depth: u32,
     /// Whether `fn` bodies are skipped as lazy nodes ([`crate::outline`]).
     outline: bool,
-    /// Compact bitset of `{` tokens closed by a `}` ([`Parser::curly_closes`]), made when first asked.
-    closed_curlies: Option<Vec<u64>>,
+    /// Compact bitset of `{` tokens closed by a `}` ([`Parser::curly_closes`]), shared by chunk workers.
+    closed_curlies: Option<Cow<'t, [u64]>>,
     /// Whether a path type followed by the contextual `is` is a bare pattern type `T is PAT`
     /// (`#![blaze::pattern_types]`, docs/plan/design/edition.md, section 8). True for a
         /// whole file or expansion, where `T is` was never valid; false for a macro fragment
@@ -66,6 +68,29 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     comptime_for_depth: u32,
 }
 
+/// A reverse scan needs only the number of unpaired closes to the right.
+pub(super) fn closed_curlies(inp: Tokens<'_>) -> Vec<u64> {
+    let mut closed = vec![0u64; inp.len().div_ceil(64)];
+    let mut available = 0usize;
+    for at in (0..inp.len()).rev() {
+        match inp.kind(at) {
+            EOF => available = 0,
+            T!['}'] => available += 1,
+            T!['{'] => {
+                if inp.contextual_kind(at) != SyntaxKind::LAZY_BODY {
+                    if available == 0 {
+                        continue;
+                    }
+                    available -= 1;
+                }
+                closed[at >> 6] |= 1u64 << (at & 63);
+            }
+            _ => (),
+        }
+    }
+    closed
+}
+
 const PARSER_STEP_LIMIT: usize = if cfg!(debug_assertions) { 150_000 } else { 15_000_000 };
 
 /// Maximum syntactic nesting depth before the parser stops recursing and emits an error.
@@ -90,6 +115,26 @@ impl<'t> Parser<'t> {
 
     pub(super) fn new_outline(inp: impl Into<Tokens<'t>>) -> Parser<'t> {
         Parser { outline: true, ..Parser::new(inp) }
+    }
+
+    /// Start at a token in the original input. In particular, lookbehind, lookahead
+    /// and extension gates still address the whole file.
+    pub(super) fn chunk(
+        inp: Tokens<'t>,
+        outline: bool,
+        pos: usize,
+        sink: EventSink,
+        closed: Option<&'t [u64]>,
+    ) -> Self {
+        Parser {
+            pos,
+            closed_curlies: closed.map(Cow::Borrowed),
+            ..Parser::with_sink(inp, outline, sink)
+        }
+    }
+
+    pub(super) fn flush(&mut self, drive: &mut impl crate::event::EventDrive) {
+        self.sink.flush(drive);
     }
 
     pub(crate) fn finish(self) -> (crate::scratch::Lent<Events>, Vec<Message>) {
@@ -524,31 +569,15 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// nearest `{` before it not yet closed, as rustc's token trees pair them.
     pub(crate) fn curly_closes(&mut self, open: usize) -> bool {
         let inp = self.inp;
-        let closed = self.closed_curlies.get_or_insert_with(|| {
-            let n = inp.len();
-            let mut closed = vec![0u64; n.div_ceil(64)]; // alloc: once a parse, an error path
-            let mut unclosed = Vec::with_capacity(64); // alloc: once a parse, an error path
-            for at in 0..n {
-                match inp.kind(at) {
-                    // A whole body in one token ([`Parser::lazy_body`]): closed by itself.
-                    T!['{'] if inp.contextual_kind(at) == SyntaxKind::LAZY_BODY => {
-                        closed[at >> 6] |= 1u64 << (at & 63);
-                    }
-                    T!['{'] => unclosed.push(at),
-                    T!['}'] => {
-                        if let Some(it) = unclosed.pop() {
-                            closed[it >> 6] |= 1u64 << (it & 63);
-                        }
-                    }
-                    _ => (),
-                }
-            }
-            closed
-        });
         if open >= inp.len() {
             return false;
         }
-        closed.get(open >> 6).is_some_and(|&word| (word >> (open & 63)) & 1 != 0)
+        let closed = self.closed_curlies.get_or_insert_with(|| Cow::Owned(closed_curlies(inp)));
+        let word = match closed {
+            Cow::Borrowed(bits) => bits[open >> 6],
+            Cow::Owned(bits) => bits[open >> 6],
+        };
+        (word >> (open & 63)) & 1 != 0
     }
 
     /// Counts one step that consumed no token, and panics when there have been too many: the
@@ -816,12 +845,19 @@ impl<'t, S: Sink> Parser<'t, S> {
     pub(crate) fn err_and_bump(&mut self, message: &'static str) {
         let m = self.start();
         self.error(message);
-        if self.at(T!['{']) && self.curly_closes(self.pos) {
+        // An outline lexer can give us a whole balanced body as one token.
+        // Its closing brace is inside the token, even on a recovery path.
+        if self.at(T!['{']) && self.at_contextual_kw(SyntaxKind::LAZY_BODY) {
+            self.bump_lazy(SyntaxKind::BLOCK_EXPR, 1);
+        } else if self.at(T!['{']) && self.curly_closes(self.pos) {
             // Every `{` after a closed one is closed before it: a stack pairs them.
             let mut inner = Vec::new(); // alloc: an error path, one marker a nested pair
             self.bump_any();
             loop {
                 match self.current() {
+                    T!['{'] if self.at_contextual_kw(SyntaxKind::LAZY_BODY) => {
+                        self.bump_lazy(SyntaxKind::BLOCK_EXPR, 1);
+                    }
                     T!['{'] => {
                         inner.push(self.start());
                         self.bump_any();
@@ -993,6 +1029,29 @@ mod tests {
             input.push(kind, Edition::CURRENT);
         }
         input
+    }
+
+    #[test]
+    fn recovery_skips_self_closed_bodies_without_waiting_for_another_brace() {
+        let mut words = [Tokens::EOF_WORD; 5 + Tokens::PAD];
+        let body = crate::word(T!['{'], SyntaxKind::LAZY_BODY, Edition::CURRENT);
+        words[0] = body;
+        words[1] = crate::word(T!['{'], EOF, Edition::CURRENT);
+        words[2] = body;
+        words[3] = crate::word(T!['}'], EOF, Edition::CURRENT);
+        words[4] = crate::word(T![;], EOF, Edition::CURRENT);
+        let mut parser = Parser::new_outline(Tokens::new(&words, false));
+        parser.err_and_bump("bad body");
+        assert_eq!(parser.token_index(), 1);
+        parser.err_and_bump("bad group");
+        assert_eq!(parser.token_index(), 4);
+
+        // Input::push also accepts an explicit EOF. A close after it cannot
+        // be reached by bump_any, so it must not certify the open before it.
+        let tokens = input(&[T!['{'], EOF, T!['}']]);
+        let mut parser = Parser::new(&tokens);
+        parser.err_and_bump("unfinished group");
+        assert_eq!(parser.token_index(), 1);
     }
 
     #[test]
