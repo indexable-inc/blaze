@@ -1446,8 +1446,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let value = inst_value(inst)?;
         let view = self.view;
         let op = view.op(inst);
-        if self.isa.os == crate::Os::Windows && matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume) {
-            return Err(unsupported(inst, op, crate::WINDOWS_EH));
+        // Neither literal code nor Windows variadic records carry landing pads.
+        if self.isa.os == crate::Os::Windows
+            && matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume)
+            && (!self.in_record() || self.va_start.is_some())
+        {
+            return Err(unsupported(inst, op, "Windows ARM64 unwinding requires a non-variadic record"));
         }
         let flags = view.flags(inst);
         // Promises and hints only allow UB or say nothing, so they are dropped; a meaning must

@@ -3214,9 +3214,9 @@ impl<'a> ProgramProfile<'a> {
     }
 }
 
-/// Windows ARM64 currently has stack unwind metadata but no language exception
-/// handler. Only an omitted panic setting may default to abort on this target.
-pub(crate) fn abort_only(target: crate::graph::TargetTriple) -> bool {
+/// Keep the bootstrap default for Windows ARM64 unless the profile explicitly
+/// selects the Rust SEH runtime.
+pub(crate) fn defaults_to_abort(target: crate::graph::TargetTriple) -> bool {
     target == crate::graph::TargetTriple::Aarch64PcWindowsMsvc
 }
 
@@ -3244,7 +3244,7 @@ fn parse_profile_settings(
         end: u32::try_from(r.end).unwrap_or(u32::MAX),
     };
     let manifest = || blaze_own::String::from_str_in(root_manifest, alloc);
-    let default_panic = if target.is_some_and(abort_only) { ProfilePanic::Abort } else { ProfilePanic::Unwind };
+    let default_panic = if target.is_some_and(defaults_to_abort) { ProfilePanic::Abort } else { ProfilePanic::Unwind };
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
         let default_overflow = if profile.default_overflow_checks() {
             blaze_ladder::run::OverflowChecks::On
@@ -3284,11 +3284,6 @@ fn parse_profile_settings(
         let panic = match table.get("panic") {
             None => default_panic,
             Some(item) => match item.as_str() {
-                Some("unwind") if default_panic == ProfilePanic::Abort => {
-                    return Err(refused(&format_args!(
-                        "{root_manifest} [profile.{name}] requests panic = \"unwind\", which Blaze does not yet support on aarch64-pc-windows-msvc. Set panic = \"abort\" or omit the setting."
-                    )));
-                }
                 Some("unwind") => ProfilePanic::Unwind,
                 Some("abort") => ProfilePanic::Abort,
                 Some("immediate-abort") => {
@@ -4487,15 +4482,7 @@ mod tests {
         assert_eq!(parse(dev_unwind, Release, windows).expect("no panic key"), (ProfilePanic::Abort, OverflowChecks::On));
         assert_eq!(parse(release_unwind, Dev, windows).expect("explicit abort"), (ProfilePanic::Abort, OverflowChecks::Off));
         for (text, profile) in [(dev_unwind, Dev), (release_unwind, Release)] {
-            match parse(text, profile, windows) {
-                Err(crate::CliError::Program(error)) => {
-                    assert!(error.why.contains("pkg/Cargo.toml"));
-                    assert!(error.why.contains(profile.name()));
-                    assert!(error.why.contains("aarch64-pc-windows-msvc"));
-                    assert!(error.why.contains("panic = \"abort\""));
-                }
-                other => panic!("explicit unwind must fail before code generation, got {other:?}"),
-            }
+            assert_eq!(parse(text, profile, windows).expect("explicit Windows unwind").0, ProfilePanic::Unwind);
             let linux = Some(TargetTriple::Aarch64UnknownLinuxGnu);
             assert_eq!(parse(text, profile, linux).expect("explicit unwind on Linux").0, ProfilePanic::Unwind);
             assert_eq!(parse("", profile, linux).expect("default on Linux").0, ProfilePanic::Unwind);

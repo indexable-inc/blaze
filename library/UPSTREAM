@@ -111,3 +111,7 @@ rust-src https://static.rust-lang.org/dist/2026-10-27/rust-src-nightly.tar.xz a9
 #   `sys::provider::spawning()` at the top of `Command::spawn` and `Command::exec` in
 #   std/src/sys/process/unix/unix.rs, which gives each child a seed of its own through
 #   `replace_entry` (new) in std/src/sys/env/unix.rs.
+# - panic_unwind/src/blaze_windows.rs and std/src/sys/personality/blaze_windows.rs
+#   (new), selected in panic_unwind/src/lib.rs and std/src/sys/personality/mod.rs
+#   for Windows ARM64 MSVC with panic=unwind. Blaze uses SEH with its own call-site
+#   tables and a heap-owned Rust panic payload that survives cleanup and resume.

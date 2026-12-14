@@ -14,8 +14,8 @@
 //!   library's eh.rs: "Ip is not present in the table. This indicates a nounwind call.", then
 //!   `EHAction::Terminate`, "Process should be terminated as the call site does not permit
 //!   unwinding"): a destructor that panics while the stack unwinds ends the process, as rustc's
-//!   own cleanups do with their terminate edge. The one exception is `resume`'s call of
-//!   `_Unwind_Resume`, whose row continues (below): the unwind goes on through it.
+//!   own cleanups do with their terminate edge. The one exception is `resume`'s call,
+//!   whose row continues even in cleanup code.
 //! - **Cleanup code** is every block reached from a `cleanup` or `terminate` landing block by
 //!   ordinary edges (a drop flag's test makes ordinary blocks inside a cleanup). A `catch`
 //!   landing block's code is not: the unwind has stopped there, and a call in it unwinds as any.
@@ -23,9 +23,8 @@
 //!   pinned library's gcc.rs: `UNWIND_DATA_REG: (i32, i32) = (0, 1); // R0, R1 / X0, X1` and
 //!   `_Unwind_SetGR(context, UNWIND_DATA_REG.0, exception_object.cast())`) and `sp`, `x29` as
 //!   at the call (restored from the callee's frame): its one parameter's cell is stored first.
-//! - **`resume`** calls `_Unwind_Resume` with the exception; it does not return. Its `blr` has a
-//!   `Continue` row, cleanup code or not: `_Unwind_Resume`'s phase 2 asks this frame's
-//!   personality routine of that call, and with no row the process aborts.
+//! - **`resume`** calls `_Unwind_Resume` or re-raises a Windows Rust panic. Both unwind
+//!   through the call site and require an explicit `Continue` row there.
 //!
 //! The literal-word form refuses all of it by name: it places no unwind entry.
 
@@ -204,7 +203,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
     }
 
-    /// `resume exception`: `_Unwind_Resume(exception)`, which does not return. Its `blr` gets a
+    /// `resume exception` re-raises the same payload on Windows. On other targets it calls
+    /// `_Unwind_Resume(exception)`, which does not return. Its `blr` gets a
     /// row that lands nowhere (`Continue`), though it is in cleanup code: `_Unwind_Resume` goes
     /// on with phase 2 from its caller, this frame at this call, and asks the personality
     /// routine of it. With no row the pinned library's eh.rs gives `EHAction::Terminate` ("Ip is
@@ -215,12 +215,24 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `_Unwind_Resume` call a call-site entry with no landing pad, which is this row.
     pub(super) fn resume(&mut self, inst: usize) {
         let exception: Value = self.view.operands(inst).value();
-        self.ld(X0, exception);
+        let windows = self.isa.os == crate::Os::Windows;
+        if windows {
+            // The landing argument points at the two exception information words.
+            self.ld(3, exception);
+            self.mov_imm(X0, crate::WINDOWS_RUST_PANIC);
+            self.mov_imm(enc::X1, 1);
+            self.mov_imm(enc::X2, 2);
+        } else {
+            self.ld(X0, exception);
+        }
         self.call_routine(Routine::UnwindResume);
         // `call_routine` ends with the `blr`.
         let at = self.here() - INST;
         if let Some(form) = self.record.as_deref_mut() {
             with alloc = form.unwind.alloc.handle() { form.unwind.calls.push(Call { at, landing: None }); }
+        }
+        if windows {
+            self.put(enc::brk(super::BRK_UNREACHABLE));
         }
     }
 
