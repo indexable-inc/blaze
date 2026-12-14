@@ -125,6 +125,10 @@ pub enum Tier {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CodeId(pub [u8; 32]);
 
+/// Windows ARM64 single-use run entry: `v1:c:<symbol>` (C main) or
+/// `v1:u:<symbol>` (unit), with 64 lowercase hexadecimal symbol digits.
+pub const WINDOWS_ENTRY_VAR: &str = "BLAZE_LAUNCH_WINDOWS_ENTRY";
+
 pub const WARM_BOOT_IMAGE_ENV: &str = "BLAZE_LAUNCH_IMAGE";
 pub const WARM_BOOT_IMAGE_ENV_C: &core::ffi::CStr = {
     let name = core::ffi::CStr::from_bytes_with_nul(b"BLAZE_LAUNCH_IMAGE\0");
