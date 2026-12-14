@@ -1,6 +1,6 @@
 //! The start list (docs/plan/design/run.md, stage 7 of "End state (D113)", "Start list" in
-//! "The child and the parent", and "The cut to the lazy parent (D124)"): a HINT, one mutable
-//! root a (program, request shape) and user. It holds the certificate it was written under,
+//! "The child and the parent", and "The cut to the lazy parent (D124)"): a hint with a root
+//! per launch descriptor. It holds the certificate it was written under,
 //! then at most [`MOST_ROWS`] rows ([`Group`]s of them) in the order the parent first answered inside
 //! the start window: each first answer is a GROUP, its `Data` rows (the statics its answer sent
 //! the child, each `(symbol, datum record)`, in the batch's order: every datum once in the list,
@@ -25,8 +25,8 @@
 //! read: nothing keyed or looked up ([`Held::Today`]). Under another (an edit, an undo, another
 //! worktree, a pull) a row is only a symbol ([`Held::Other`] hands out [`Symbols`], which has
 //! no key and no record): each is resolved like any first call, so an old list can cost time
-//! and never run old code. Last writer wins; it is never shared by content, because its order
-//! is a fact of one run.
+//! and never run old code. Different certificates retain independent lists, even across
+//! worktrees sharing one store.
 //!
 //! Two halves. The sans-IO core: [`Rows`] (the cap, refused by name), [`encode`] (deterministic
 //! bytes: little-endian words, rows in first-answer order, nothing of the machine) and [`read`]
@@ -261,16 +261,34 @@ impl Certificate {
     }
 }
 
-/// The name a (program, request shape) list hangs from: a key derived from the request's shape
-/// (blaze-drive `request::shape_of`, which holds the command and the program), in the user's
-/// one store. Not the checkout's: two worktrees of one program share one list, and the
-/// certificate decides whether its rows are placed.
+/// A launch descriptor's store name, also used for its program root.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ListName(ContentId);
 
 impl ListName {
+    /// Bind the checked answer and code-generation inputs before PgoKeyBundle
+    /// specializes the name. A different generation cannot replace this list.
+    pub(crate) fn for_launch(
+        program_root: &str,
+        certificate: &Certificate,
+        builder: &blaze_ladder::code_records::Builder,
+    ) -> ListName {
+        let mut launch = blaze_ids::Hasher::new("blaze run launch descriptor 1");
+        launch.part(program_root.as_bytes());
+        launch.part(certificate.bytes());
+        launch.id(&crate::producers::semantic_producer(builder));
+        Self::of(&launch.finish())
+    }
+
+    /// Name an already-derived shape, including a witness-specialized descriptor.
     pub(crate) fn of(shape: &ContentId) -> ListName {
         ListName(ContentId::of(NAME_DOMAIN, &shape.0))
+    }
+
+    /// Recover a previous descriptor's name from a hint. Its certificate
+    /// still has to be checked by `ListView::under` before placement.
+    pub(crate) fn from_id(id: ContentId) -> ListName {
+        ListName(id)
     }
 
     /// The name's key: what the program root's name is made from (store/roots.rs).
@@ -287,8 +305,7 @@ pub(crate) struct Today {
     pub name: ListName,
     /// The certificate's run tables (run_ids.rs `table_key`, run_names.rs `inputs_key`): read
     /// by the next run under this certificate, so named by the program root beside the list
-    /// (store/roots.rs `keep_program`). An older certificate's tables are named by no root once
-    /// the program root is renewed under a new one: dead, and swept.
+    /// (store/roots.rs `keep_program`). Each certificate's root has its own lease.
     pub tables: [CasKey; 2],
 }
 
@@ -947,7 +964,6 @@ pub(crate) enum Held<'b> {
     /// resolves as any first call, through the front end. The end state there (NOT BUILT YET):
     /// positions made from records, the item's line from its file's outline record plus the
     /// item-relative position kept beside the code, never from a rebuilt front end.
-    #[allow(dead_code, reason = "compiled-behind (run.md piece 10) reads the symbols; today a run resolves each at its first call")]
     Other(Symbols<'b>),
 }
 
@@ -1015,9 +1031,7 @@ pub(crate) struct Symbols<'b> {
 }
 
 impl<'b> Symbols<'b> {
-    /// The symbols in the list's order. Read by compiled-behind (run.md piece 10) to resolve
-    /// them ahead; today a run resolves each at its first call.
-    #[allow(dead_code, reason = "compiled-behind (run.md piece 10) resolves these ahead; the tests read them now")]
+    /// The symbols in list order for the startup PGO frontier.
     pub(crate) fn iter(&self) -> impl Iterator<Item = Symbol> + Clone + 'b {
         self.view.iter().map(|row| row.symbol)
     }

@@ -10,12 +10,9 @@
 //! Cache-key soundness (Rule 21): rebuilding `blaze` after editing ANY compiler or driver crate
 //! produces a distinct binary build ID, so every cached record key moves automatically with zero
 //! manual version bumps and zero build-script execution overhead.
-//!
-//! - [`table_from_code_ids`] is the Stage-3 per-fn `code_id_of` seam over [`Producers::of_code`],
-//!   ready to flip once Stage-2 carries transitive `BlazeCodeId` without breaking Stage-1 bootstrap.
 
 use blaze_ids::Hasher;
-use blaze_ids::producer::{Producers, Row};
+use blaze_ids::producer::Producers;
 
 const BUILD_CFG_DOMAIN: &str = "blaze-cli build configuration 3";
 const IMAGE_IDENTITY_DOMAIN: &str = "blaze-cli image identity 1";
@@ -34,10 +31,25 @@ fn mix_build_cfg(domain: &'static str, build_id: &[u8]) -> [u8; 32] {
         .part(std::env::consts::ARCH.as_bytes())
         .part(std::env::consts::OS.as_bytes())
         .part(&[u8::from(cfg!(debug_assertions))]);
+    // Some callers have no linker ID (see image_identity). Keep the revision as
+    // identity evidence even when the build configuration otherwise matches.
     if let Some(sha) = option_env!("BLAZE_GIT_SHA").filter(|s| !s.is_empty()) {
         hasher.part(sha.as_bytes());
     }
     hasher.finish().0
+}
+
+/// The CodeBuilder identity with the same target, ABI, edition, toolchain and
+/// settings as an emitted record. Fix the per-instance fields as in LtoProducerId
+/// so new builder inputs automatically partition launch descriptors too.
+pub(crate) fn semantic_producer(builder: &blaze_ladder::code_records::Builder) -> blaze_ids::ContentId {
+    use blaze_ladder::code_records::{KeyParts, code_key};
+    let fixed = KeyParts {
+        symbol: blaze_code::record::Symbol([0; 32]),
+        body: blaze_ids::ContentId([0; 32]),
+        ground: blaze_ids::ContentId([0; 32]),
+    };
+    code_key(&fixed, builder).0
 }
 
 /// Deterministic 32-byte identity of the currently running `blaze` binary image (zero `build.rs`,
@@ -128,14 +140,6 @@ pub(crate) fn compiler_source_tag() -> [u8; 4] {
     [id[0], id[1], id[2], id[3]]
 }
 
-/// Stage-3 per-function `code_id_of` producer table seam: constructs [`Producers`] from
-/// compile-time behaviour digests (`core::reflect::code_id_of`) under `"blaze producer of code 1"`,
-/// keeping `Row::Whole` on `build_id` unless overridden.
-#[allow(dead_code, reason = "Stage-3 per-fn code_id_of seam; wired once Stage-2 carries BlazeCodeId")]
-pub fn table_from_code_ids(build_id: &[u8], code_ids: &[(Row, [u8; 32])]) -> Producers {
-    Producers::of_code(build_id, code_ids)
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -178,8 +182,8 @@ mod tests {
         assert_ne!(pfi, scr, "pack_file_items_source and scripts_source must be domain-separated");
         assert_ne!(lto, scr, "lto_driver_source and scripts_source must be domain-separated");
 
-        let c1 = table_from_code_ids(b"build-a", &[(Row::CodeBuilder, lto)]);
-        let c2 = table_from_code_ids(b"build-b", &[(Row::CodeBuilder, lto)]);
+        let c1 = Producers::of_code(b"build-a", &[(Row::CodeBuilder, lto)]);
+        let c2 = Producers::of_code(b"build-b", &[(Row::CodeBuilder, lto)]);
         assert_eq!(c1.get::<CodeBuilder>(), c2.get::<CodeBuilder>());
         assert_ne!(
             c1.get::<CodeBuilder>(),

@@ -191,18 +191,30 @@ fn truncated_or_oversized_input_is_a_typed_error() {
     std::println!("start list: every truncation and overlong input refused by kind");
 }
 
-/// Asserts, over the command's one store on the simulation: no list before one is written; a
-/// list written by one process is read in the next with equal bytes; writing equal bytes again
-/// is `Wrote::Nothing` and leaves the store with nothing uncommitted and no put counted; writing
-/// other bytes (another certificate) is `Written`, and the next process reads the newer one (the
-/// pointer's newest commit wins). A writer that put and pointed every time would count a put.
-/// Prints "start list store: written once, equal list writes nothing, the newer list wins".
+/// Three processes run A, B, then A again over one store. Both generations must retain
+/// every placement group, and an equal rewrite must leave no uncommitted bytes.
 #[test]
-fn an_equal_list_writes_nothing_and_the_newer_wins() {
+fn launch_descriptors_survive_a_certificate_round_trip() {
+    use blaze_emit::{Arch, Isa, Os};
+    use blaze_ids::producer::Producers;
+    use blaze_ladder::run::{OverflowChecks, Panic};
+
     let frame = bstd::mem::Frame::with_reserve(1 << 22, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
-    let name = ListName::of(&ContentId::of("start list test shape", b"run hello"));
+    let isa = Isa { arch: Arch::Arm64, os: Os::MacOs, lse: true };
+    let producer = Producers::for_tests(b"launch test").get();
+    let builder = crate::run_parent::builder_for("2024", OverflowChecks::On, Panic::Unwind, producer, isa).expect("a run builder");
+    let root = "hello/src/main.rs";
+    let name = ListName::for_launch(root, &TODAY, &builder);
+    let other = ListName::for_launch(root, &OTHER, &builder);
+    assert_ne!(name, ListName::for_launch("another/src/main.rs", &TODAY, &builder));
+    let mut changed = builder;
+    changed.isa.lse = false;
+    assert_ne!(name, ListName::for_launch(root, &TODAY, &changed));
+    changed = builder;
+    changed.producer = Producers::for_tests(b"another builder").get();
+    assert_ne!(name, ListName::for_launch(root, &TODAY, &changed));
     let mut first = with alloc = alloc { crate::guarded::Scratch::new() };
     encode_lines_to(&TODAY, ENTRY, &rows(5), |chunk| {
         with alloc = alloc { first.extend_from_slice(chunk); }
@@ -222,11 +234,17 @@ fn an_equal_list_writes_nothing_and_the_newer_wins() {
     encode_lines_to(&OTHER, ENTRY, &rows(2), |chunk| {
         with alloc = alloc { second.extend_from_slice(chunk); }
     }).expect("2 rows");
-    assert_eq!(write(&lent, &name, Some(kept), second.as_slice()).expect("a write"), Wrote::Written);
+    assert_eq!(held(&lent, &other).expect("a read"), None, "B inherited A's descriptor");
+    assert_eq!(write(&lent, &other, None, second.as_slice()).expect("a write"), Wrote::Written);
     after_answer(&cx, &lent, 0).expect("the commit after the answer");
     let lent = process(back(lent), 3);
-    assert_eq!(held(&lent, &name).expect("a read"), Some(second.as_slice()), "the newer list did not win");
-    let other = ListName::of(&ContentId::of("start list test shape", b"test hello"));
-    assert_eq!(held(&lent, &other).expect("a read"), None, "another shape's name read this one's list");
-    std::println!("start list store: written once, equal list writes nothing, the newer list wins");
+    for (certificate, count) in [(TODAY, 5), (OTHER, 2)] {
+        let key = ListName::for_launch(root, &certificate, &builder);
+        let bytes = held(&lent, &key).expect("a read").expect("a retained generation");
+        let Held::Today(today) = read(bytes, alloc).expect("a list").under(&certificate) else {
+            panic!("another certificate displaced this generation");
+        };
+        assert_eq!(today.head(), ENTRY);
+        assert!(today.groups().map(|group| group.code()).eq((0..count).map(row)), "missing or changed placement groups");
+    }
 }
