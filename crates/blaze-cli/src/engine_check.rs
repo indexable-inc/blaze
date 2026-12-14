@@ -4038,6 +4038,53 @@ fn try_test_selection_from_stored<'f>(
     Ok(None)
 }
 
+/// Target roots are part of the scope key, so before selection only the whole root
+/// is known. Defer the store-wide census until that direct lookup fails to resolve
+/// the selection. Keep the original deterministic order and bound on scoped probes.
+fn selection_roots<'f, I: IntoIterator<Item = (std::string::String, blaze_cas::Key)>>(
+    roots: impl FnOnce() -> I,
+    checkout: &str,
+    frame: &'f Frame,
+) -> impl Iterator<Item = bstd::mem::String<&'f Frame>> {
+    let whole = crate::engine_answer::root_name(checkout, frame);
+    let prefix = bstd::mem::format_in!(frame, "{}.s.", whole.as_str());
+    let scoped = core::iter::once_with(move || {
+        let mut names = Vec::new_in(frame);
+        for (name, _) in roots() {
+            if let Some(rest) = name.as_str().strip_prefix(prefix.as_str())
+                && !rest.is_empty()
+                && !rest.contains('.')
+            {
+                names.push(bstd::mem::format_in!(frame, "{}", name.as_str()));
+            }
+        }
+        names.sort_unstable();
+        names.into_iter().take(8)
+    });
+    core::iter::once(whole).chain(scoped.flatten())
+}
+
+#[test]
+fn selection_probes_whole_before_enumerating_scopes() {
+    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+    let whole = crate::engine_answer::root_name("checkout", &frame);
+    let enumerated = core::cell::Cell::new(false);
+    let roots = || {
+        enumerated.set(true);
+        let key = blaze_cas::Key(blaze_ids::ContentId([1; 32]));
+        ["b", "a.journal", "a"].map(|suffix| (std::format!("{}.s.{suffix}", whole.as_str()), key))
+    };
+    let mut candidates = selection_roots(roots, "checkout", &frame);
+    assert_eq!(candidates.next(), Some(whole.clone()));
+    assert!(!enumerated.get());
+    for suffix in ["a", "b"] {
+        let expected = bstd::mem::format_in!(&frame, "{}.s.{suffix}", whole.as_str());
+        assert_eq!(candidates.next(), Some(expected));
+    }
+    assert!(candidates.next().is_none());
+    assert!(enumerated.get());
+}
+
 /// Warm-store fast path for target-scoped `blaze test` (`--lib`, `--test <name>`, `--bin <name>`):
 /// resolves `(CheckScope::Test, packages)` directly from a standing stored answer's `UnitGraph` +
 /// `CrateList` after checking manifest, target-directory (`src`, `src/bin`, `tests`), and target
@@ -4064,25 +4111,7 @@ fn try_test_target_selection_from_stored<'f>(
     let alloc = heap.shared();
     let stamps = FromMeta::now(clock);
 
-    let whole_root = crate::engine_answer::root_name(checkout, frame);
-    let scoped_prefix = bstd::mem::format_in!(frame, "{}.s.", whole_root.as_str());
-    let mut candidates: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
-    candidates.push(whole_root);
-    let mut scoped_names: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
-    for (name, _) in opened.lent.roots() {
-        if let Some(rest) = name.as_str().strip_prefix(scoped_prefix.as_str())
-            && !rest.is_empty()
-            && !rest.contains('.')
-        {
-            scoped_names.push(bstd::mem::format_in!(frame, "{}", name.as_str()));
-        }
-    }
-    scoped_names.sort_unstable();
-    for s in scoped_names.into_iter().take(8) {
-        candidates.push(s);
-    }
-
-    for root_name in candidates.iter() {
+    for root_name in selection_roots(|| opened.lent.roots(), checkout, frame) {
         let Some(Ok(pointer)) = crate::engine_answer::load_pointer_from_lent(&opened.lent, root_name.as_str())? else {
             continue;
         };
@@ -4522,27 +4551,7 @@ fn try_bin_selection_from_stored<'f>(
     let alloc = heap.shared();
     let stamps = FromMeta::now(clock);
 
-    // Check whole-workspace root first, then any scoped pointer root (`<whole>.s.<hex>`) of this
-    // checkout so repeat `blaze build --jit` / `blaze run` hits even if `blaze check` never ran.
-    let whole_root = crate::engine_answer::root_name(checkout, frame);
-    let scoped_prefix = bstd::mem::format_in!(frame, "{}.s.", whole_root.as_str());
-    let mut candidates: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
-    candidates.push(whole_root);
-    let mut scoped_names: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
-    for (name, _) in opened.lent.roots() {
-        if let Some(rest) = name.as_str().strip_prefix(scoped_prefix.as_str())
-            && !rest.is_empty()
-            && !rest.contains('.')
-        {
-            scoped_names.push(bstd::mem::format_in!(frame, "{}", name.as_str()));
-        }
-    }
-    scoped_names.sort_unstable();
-    for s in scoped_names.into_iter().take(8) {
-        candidates.push(s);
-    }
-
-    for root_name in candidates.iter() {
+    for root_name in selection_roots(|| opened.lent.roots(), checkout, frame) {
         let Some(Ok(pointer)) = crate::engine_answer::load_pointer_from_lent(&opened.lent, root_name.as_str())? else {
             continue;
         };
@@ -6590,13 +6599,7 @@ fn checking<'f, 's: 'f>(
         let me = crate::journal_ask::Me::of(&host.build_id()?, place.served.root_text(), place.home, frame);
         let exe = (!cfg!(test) && !cx.is_simulated()).then(|| host.exe().ok()).flatten();
         let start = crate::journal_ask::HelperStart::detached(host, exe.as_deref(), place.served.root_text(), place.home);
-        let replay = if cx.is_simulated() {
-            crate::journal_ask::ReplayPolicy::Always
-        } else {
-            crate::journal_ask::ReplayPolicy::Auto {
-                stored_leaves: pointer.as_ref().map(|p| p.leaves.len()),
-            }
-        };
+        let replay = replay_policy(cx.is_simulated(), &chosen, pointer.as_ref().map(|p| p.leaves.len()));
         let strategy = crate::journal_ask::Shipped { me, start, replay };
         strategy.changed_since(cx, fs, root, opened.home.dir(), phases.clock(), chosen.places(), frame)?
     };
@@ -6838,11 +6841,7 @@ fn checking<'f, 's: 'f>(
             let me = crate::journal_ask::Me::of(&host.build_id()?, place.served.root_text(), place.home, frame);
             let exe = (!cfg!(test) && !cx.is_simulated()).then(|| host.exe().ok()).flatten();
             let start = crate::journal_ask::HelperStart::detached(host, exe.as_deref(), place.served.root_text(), place.home);
-            let replay = if cx.is_simulated() {
-                crate::journal_ask::ReplayPolicy::Always
-            } else {
-                crate::journal_ask::ReplayPolicy::Auto { stored_leaves: Some(whole_ptr.leaves.len()) }
-            };
+            let replay = replay_policy(cx.is_simulated(), &whole_chosen, Some(whole_ptr.leaves.len()));
             let strategy = crate::journal_ask::Shipped { me, start, replay };
             strategy.changed_since(cx, fs, root, opened.home.dir(), phases.clock(), whole_chosen.places(), frame)?
         };
@@ -9101,6 +9100,44 @@ fn checking<'f, 's: 'f>(
             member_rows: bodies.member_row_counts(),
         }, heap.alloc()))
     })
+}
+
+/// A checkout cursor bound to this pointer warrants a replay even below the
+/// direct-sweep threshold. It proves only where to start. The journal must still
+/// vouch for continuity or the sweep checks every affected row before certification.
+fn replay_policy(
+    simulated: bool,
+    chosen: &crate::journal_checkpoint::Chosen<'_>,
+    stored_leaves: Option<usize>,
+) -> crate::journal_ask::ReplayPolicy {
+    if simulated || chosen.places().has_checkout_cursor() {
+        crate::journal_ask::ReplayPolicy::Always
+    } else {
+        crate::journal_ask::ReplayPolicy::Auto { stored_leaves }
+    }
+}
+
+#[test]
+fn small_checkout_replays_from_its_pointer_or_matching_checkpoint_only() {
+    use crate::journal_ask::ReplayPolicy;
+    use crate::journal_checkpoint::{Plant, choose, decode, encode};
+    use crate::journal_sweep::{Stored, Where};
+
+    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+    let mut bytes = Vec::new_in(&frame);
+    let cursor = bstd::fs::Cursor::Sim { journal: 1, next: 2 };
+    Stored::encode_units(core::iter::once((Where::Checkout as u8, "", cursor)), None, &mut bytes);
+    let places = Stored::of(&bytes).expect("encoded checkout cursor");
+    let key = blaze_drive::Key(blaze_ids::ContentId([1; 32]));
+    let other = blaze_drive::Key(blaze_ids::ContentId([2; 32]));
+    let (_, checkpoint) = encode(key, places, &frame);
+    let policy = |answer, pointer| {
+        let chosen = choose(answer, Some(decode(&checkpoint, pointer, Plant::None)), &frame);
+        replay_policy(false, &chosen, Some(1))
+    };
+    assert_eq!(policy(Stored::NONE, key), ReplayPolicy::Always);
+    assert_eq!(policy(places, other), ReplayPolicy::Always);
+    assert_eq!(policy(Stored::NONE, other), ReplayPolicy::Auto { stored_leaves: Some(1) });
 }
 
 /// Maximum leaf count for an unjournaled direct sweep (`marked.is_none()`) that stays well below
@@ -11572,11 +11609,100 @@ fn lookup_sorted_cursor(table: &[(Name, u32)], cursor: &mut usize, name: Name) -
     }
 }
 
+/// Transpose an immutable dependency table once. The same edges drive Kahn decrements
+/// and the propagation of a blocked member through shared active signatures.
+struct ReadersByCrate {
+    offsets: Vec<usize, blaze_own::Alloc<'static>>,
+    readers: Vec<usize, blaze_own::Alloc<'static>>,
+}
+
+impl ReadersByCrate {
+    fn new<'a>(
+        crates: usize,
+        rows: impl Iterator<Item = &'a [u32]> + Clone,
+        alloc: blaze_own::Alloc<'static>,
+    ) -> Self {
+        let mut offsets = Vec::new_in(alloc);
+        offsets.resize(crates + 1, 0usize);
+        for &producer in rows.clone().flatten() {
+            offsets[producer as usize] += 1;
+        }
+        for at in 1..=crates {
+            let previous = offsets[at - 1];
+            offsets[at] += previous;
+        }
+        let mut readers = Vec::new_in(alloc);
+        readers.resize(offsets[crates], 0usize);
+        // Fill backwards from the exclusive ends, leaving the row starts in place.
+        for (reader, row) in rows.enumerate() {
+            for &producer in row {
+                let end = &mut offsets[producer as usize];
+                *end -= 1;
+                readers[*end] = reader;
+            }
+        }
+        Self { offsets, readers }
+    }
+
+    fn of(&self, producer: usize) -> &[usize] {
+        &self.readers[self.offsets[producer]..self.offsets[producer + 1]]
+    }
+}
+
+/// Counts include standing rows and D161 holds. Reconcile both directions because a newly
+/// discovered file can put a previously settled scope back behind reconciliation.
+struct HeadFrontier {
+    consumers: ReadersByCrate,
+    files: ReadersByCrate,
+    blocked: Vec<bool, blaze_own::Alloc<'static>>,
+    remaining: Vec<usize, blaze_own::Alloc<'static>>,
+}
+
+impl HeadFrontier {
+    fn new(
+        offsets: &[u32],
+        closures: &[u32],
+        files: &[(Name, u32, u32)],
+        members: &[u32],
+        alloc: blaze_own::Alloc<'static>,
+    ) -> Self {
+        let count = offsets.len() - 1;
+        let consumers = ReadersByCrate::new(count, offsets.windows(2).map(|pair| {
+            &closures[pair[0] as usize..pair[1] as usize]
+        }), alloc);
+        let files = ReadersByCrate::new(count, files.iter().map(|&(_, start, len)| {
+            &members[start as usize..start as usize + len as usize]
+        }), alloc);
+        let mut blocked = Vec::new_in(alloc);
+        blocked.resize(count, false);
+        let mut remaining = Vec::new_in(alloc);
+        remaining.resize(count, 0);
+        Self { consumers, files, blocked, remaining }
+    }
+
+    fn reconcile(&mut self, scopes: &[bool]) {
+        for (producer, &blocked) in scopes.iter().enumerate() {
+            if self.blocked[producer] == blocked {
+                continue;
+            }
+            self.blocked[producer] = blocked;
+            for &reader in self.consumers.of(producer) {
+                if blocked {
+                    self.remaining[reader] += 1;
+                } else {
+                    self.remaining[reader] -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Incremental per-crate DAG readiness tracker for overlapping `Stage::Heads` (`ImplBucket` +
 /// `Signature`) and `Stage::Bodies` (`BodyCheck`) with in-flight `Stage::Scripts`/`Stage::Names`
 /// on the shared worker pool while preserving D161 (`serve_found` / `FoundTwoRoots` /
 /// `FoundTwoOutlines`).
 struct PipelinedDag {
+    frontier: HeadFrontier,
     scope_names: blaze_own::Vec<Name, blaze_own::Alloc<'static>>,
     impl_names: blaze_own::Vec<Name, blaze_own::Alloc<'static>>,
     checkout_roots: blaze_own::Vec<Option<Name>, blaze_own::Alloc<'static>>,
@@ -11810,6 +11936,7 @@ impl PipelinedDag {
         }
 
         Self {
+            frontier: HeadFrontier::new(&closure_off, &closure_crates, &file_members_index, &file_members_flat, alloc),
             scope_names,
             impl_names,
             checkout_roots,
@@ -11848,7 +11975,7 @@ impl PipelinedDag {
     }
 
     fn note_stage_finished(&mut self, stage: Stage) {
-        if matches!(stage, Stage::Names | Stage::Heads) {
+        if matches!(stage, Stage::Scripts | Stage::Names | Stage::Heads) {
             self.probe_heads = true;
             self.probe_bodies = true;
         }
@@ -11991,24 +12118,18 @@ impl PipelinedDag {
         }
     }
 
-    /// Single `O(V + E + S)` precomputation for one `Stage::Heads` admission pass.
-    ///
-    /// Computes `crate_names_settled` for every crate and `file_sig_ready` for every file via one
-    /// reverse taint propagation over coupled member components (preserving the closure-complete
-    /// `Signature` wave invariant without per-task BFS or repeated `Engine::unsettled` scans).
+    /// Update the ready set from changed scope edges. Only active shared files couple
+    /// members, so recompute their blocked component against this engine snapshot.
     fn prepare_heads_from_scopes<'f>(
-        &self,
+        &mut self,
         scope_unsettled: &[bool],
         unsettled: &dyn Fn(Name) -> bool,
         frame: &'f Frame,
     ) -> HeadsReadiness<'f> {
+        self.frontier.reconcile(scope_unsettled);
         let crate_count = self.scope_names.len();
         let crate_names_settled = frame.alloc_slice_fill_with(crate_count, |c| {
-            self.closure_valid.get(c).copied().unwrap_or(false)
-                && self
-                    .closure_slice(c)
-                    .iter()
-                    .all(|&u| scope_unsettled.get(u as usize).is_some_and(|&u_unsettled| !u_unsettled))
+            self.closure_valid[c] && self.frontier.remaining[c] == 0
         });
         let file_count = self.file_members_index.len();
         let file_held = frame.alloc_slice_fill_with(file_count, |fi| {
@@ -12024,119 +12145,39 @@ impl PipelinedDag {
             }
         }
 
-        // Build reverse member-closure adjacency (`u -> m` where `u in closure(m)` and `is_member[u]`).
-        let rev_counts = frame.alloc_slice_fill_with(crate_count, |_| 0u32);
-        let mut total_rev = 0usize;
-        for m in 0..crate_count {
-            for &u in self.closure_slice(m).iter() {
-                let u_idx = u as usize;
-                if u_idx < crate_count && self.is_member[u_idx] {
-                    rev_counts[u_idx] = rev_counts[u_idx].saturating_add(1);
-                    total_rev += 1;
-                }
-            }
-        }
-        let rev_dep_off = frame.alloc_slice_fill_with(crate_count + 1, |_| 0u32);
-        let mut rev_acc = 0u32;
-        for u in 0..crate_count {
-            rev_dep_off[u] = rev_acc;
-            rev_acc = rev_acc.saturating_add(rev_counts[u]);
-        }
-        rev_dep_off[crate_count] = rev_acc;
-        let rev_dep_cur = frame.alloc_slice_copy(&rev_dep_off[..crate_count]);
-        let rev_dep_flat = frame.alloc_slice_fill_with(total_rev, |_| 0u32);
-        for m in 0..crate_count {
-            let m_u32 = u32::try_from(m).unwrap_or(u32::MAX);
-            for &u in self.closure_slice(m).iter() {
-                let u_idx = u as usize;
-                if u_idx < crate_count && self.is_member[u_idx] {
-                    let pos = rev_dep_cur[u_idx] as usize;
-                    if pos < total_rev {
-                        rev_dep_flat[pos] = m_u32;
-                        rev_dep_cur[u_idx] = rev_dep_cur[u_idx].saturating_add(1);
-                    }
-                }
-            }
-        }
-
-        // Build crate -> active-files adjacency for shared unsettled held files.
-        let af_counts = frame.alloc_slice_fill_with(crate_count, |_| 0u32);
-        let mut total_af = 0usize;
-        for fi in 0..file_count {
-            if !file_has_active_sig[fi] {
-                continue;
-            }
-            for &m in self.file_members_at(fi).iter() {
-                let m_idx = m as usize;
-                if m_idx < crate_count {
-                    af_counts[m_idx] = af_counts[m_idx].saturating_add(1);
-                    total_af += 1;
-                }
-            }
-        }
-        let af_off = frame.alloc_slice_fill_with(crate_count + 1, |_| 0u32);
-        let mut af_acc = 0u32;
-        for c in 0..crate_count {
-            af_off[c] = af_acc;
-            af_acc = af_acc.saturating_add(af_counts[c]);
-        }
-        af_off[crate_count] = af_acc;
-        let af_cur = frame.alloc_slice_copy(&af_off[..crate_count]);
-        let af_flat = frame.alloc_slice_fill_with(total_af, |_| 0u32);
-        for fi in 0..file_count {
-            if !file_has_active_sig[fi] {
-                continue;
-            }
-            let fi_u32 = u32::try_from(fi).unwrap_or(u32::MAX);
-            for &m in self.file_members_at(fi).iter() {
-                let m_idx = m as usize;
-                if m_idx < crate_count {
-                    let pos = af_cur[m_idx] as usize;
-                    if pos < total_af {
-                        af_flat[pos] = fi_u32;
-                        af_cur[m_idx] = af_cur[m_idx].saturating_add(1);
-                    }
-                }
-            }
-        }
-
         // Single bounded reverse taint BFS (`wl_len <= crate_count`): any crate whose transitive
         // closure or coupled shared active-file component reaches an unsettled crate is blocked.
         let blocked = frame.alloc_slice_fill_with(crate_count, |c| !crate_names_settled[c]);
         let file_tainted = frame.alloc_slice_fill_with(file_count, |_| false);
-        let worklist = frame.alloc_slice_fill_with(crate_count, |_| 0u32);
+        let worklist = frame.alloc_slice_fill_with(crate_count, |_| 0usize);
         let mut wl_len = 0usize;
         for c in 0..crate_count {
             if blocked[c] {
-                worklist[wl_len] = u32::try_from(c).unwrap_or(u32::MAX);
+                worklist[wl_len] = c;
                 wl_len += 1;
             }
         }
         let mut wl_head = 0usize;
         while wl_head < wl_len {
-            let x = worklist[wl_head] as usize;
+            let x = worklist[wl_head];
             wl_head += 1;
-            let r_from = rev_dep_off[x] as usize;
-            let r_to = rev_dep_off[x + 1] as usize;
-            for &m in rev_dep_flat[r_from..r_to].iter() {
-                let m_idx = m as usize;
-                if m_idx < crate_count && !blocked[m_idx] {
-                    blocked[m_idx] = true;
-                    worklist[wl_len] = m;
-                    wl_len += 1;
+            if self.is_member[x] {
+                for &m in self.frontier.consumers.of(x) {
+                    if !blocked[m] {
+                        blocked[m] = true;
+                        worklist[wl_len] = m;
+                        wl_len += 1;
+                    }
                 }
             }
-            let a_from = af_off[x] as usize;
-            let a_to = af_off[x + 1] as usize;
-            for &fi in af_flat[a_from..a_to].iter() {
-                let fi_idx = fi as usize;
-                if fi_idx < file_count && !file_tainted[fi_idx] {
+            for &fi_idx in self.frontier.files.of(x) {
+                if file_has_active_sig[fi_idx] && !file_tainted[fi_idx] {
                     file_tainted[fi_idx] = true;
                     for &u in self.file_members_at(fi_idx).iter() {
                         let u_idx = u as usize;
                         if u_idx < crate_count && self.is_member[u_idx] && !blocked[u_idx] {
                             blocked[u_idx] = true;
-                            worklist[wl_len] = u;
+                            worklist[wl_len] = u_idx;
                             wl_len += 1;
                         }
                     }
@@ -12156,7 +12197,7 @@ impl PipelinedDag {
 
     #[cfg(test)]
     fn prepare_heads_core<'f>(
-        &self,
+        &mut self,
         unsettled: &dyn Fn(Name) -> bool,
         found: &[bool],
         frame: &'f Frame,
@@ -12355,6 +12396,7 @@ impl PipelinedDag {
         body_to_file.dedup_by_key(|(n, _)| *n);
 
         Self {
+            frontier: HeadFrontier::new(&closure_off, &closure_crates, &file_members_index, &file_members_flat, alloc),
             scope_names,
             impl_names,
             checkout_roots,
@@ -12541,6 +12583,16 @@ fn stop_point(rq: &Drive<'_, '_, '_, '_, '_>) -> Result<(), CliError> {
     }
 }
 
+/// Upstream dispatch has first claim on pool slots. With no remaining runnable jobs
+/// a nonempty pipeline has answers to file immediately. A full pool also needs the
+/// coordinator in collect, where any completion can release a slot and wake readers.
+fn consumer_slot(upstream: Option<usize>, width: u32) -> bool {
+    match upstream {
+        None => true,
+        Some(runnable) => runnable != 0 && runnable < width as usize,
+    }
+}
+
 /// One phase: picked, run in its own arena, merged, its records put and committed, its arena
 /// ended. `false` when no phase is left.
 #[inline(never)]
@@ -12632,8 +12684,12 @@ where
     let allow_overlap = !crate::engine_scripts::runner_clock().is_some_and(|clock| clock.global_names_barrier());
     #[cfg(not(test))]
     let allow_overlap = true;
+    let width = rq.workers.get().min(cx.workers());
+    #[cfg(test)]
+    let width = if crate::engine_scripts::runner_clock().is_some() { rq.workers.get() } else { width };
     if prior.is_none()
         && allow_overlap
+        && consumer_slot(mixed.map(|_| pipeline.runnable_upstream()), width)
         && !*upstream_sealed
         && (mixed.is_some() || rq.found_served)
         && (engine.has_pending_stage(Stage::Heads) || engine.has_pending_stage(Stage::Bodies))
@@ -12656,36 +12712,47 @@ where
         });
         let found = if rq.found_served { &[][..] } else { dag.found_units(rq.handles.found, stage.found(), rq.outlined, &scratch) };
         let mut snap_cache = None;
+        let mut scopes = None;
         let mut heads_ready = None;
         let mut bodies_ready = None;
-        let mut try_bodies_again = false;
-        prior = engine.next_consumer_phase(&mut |kind, name, unsettled| match kind {
+        let mut admitted_head = false;
+        let mut ready = |kind, name, unsettled: &dyn Fn(Name) -> bool| match kind {
             Stage::Heads if dag.probe_heads => {
                 let ready = heads_ready.get_or_insert_with(|| {
-                    let scopes = dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch);
+                    let scopes = *scopes.get_or_insert_with(|| dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch));
                     dag.prepare_heads_from_scopes(scopes, unsettled, &scratch)
                 });
-                let ready = dag.head_ready_from(name, ready);
-                try_bodies_again |= ready;
-                ready
+                let admit = dag.head_ready_from(name, ready);
+                admitted_head |= admit;
+                admit
             }
-            Stage::Bodies if dag.probe_bodies => {
+            Stage::Bodies if dag.probe_bodies || admitted_head => {
                 let ready = bodies_ready.get_or_insert_with(|| {
-                    let scopes = dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch);
+                    let scopes = *scopes.get_or_insert_with(|| dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch));
                     dag.prepare_bodies_from_scopes(scopes, unsettled, &scratch)
                 });
                 dag.body_ready_from(name, ready)
             }
             _ => false,
-        })?;
+        };
+        if mixed.is_some() {
+            // Fill spare capacity with newly released Heads before starting a synchronous
+            // Bodies run. A standing Head is already settled when Bodies is queried.
+            prior = engine.next_phase_in(Stage::Heads, &mut |name, unsettled| ready(Stage::Heads, name, unsettled))?;
+            if prior.is_none() {
+                prior = engine.next_phase_in(Stage::Bodies, &mut |name, unsettled| ready(Stage::Bodies, name, unsettled))?;
+            }
+        } else {
+            prior = engine.next_consumer_phase(&mut ready)?;
+        }
         dag.probe_heads &= heads_ready.is_none();
         dag.probe_bodies &= bodies_ready.is_none();
-        if prior.is_none() && try_bodies_again {
-            // A Head candidate can settle by standing, without an entered batch to wake us.
+        if prior.is_none() && mixed.is_none() && admitted_head {
+            // The body-first pass can settle a Head by standing without a merge callback.
             let mut ready = None;
             prior = engine.next_phase_in(Stage::Bodies, &mut |name, unsettled| {
                 let ready = ready.get_or_insert_with(|| {
-                    let scopes = dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch);
+                    let scopes = *scopes.get_or_insert_with(|| dag.prepare_scopes(unsettled, found, stage, &mut snap_cache, store, &scratch));
                     dag.prepare_bodies_from_scopes(scopes, unsettled, &scratch)
                 });
                 dag.body_ready_from(name, ready)
@@ -15719,7 +15786,9 @@ fn put_phase<'m>(
     // Parallel checkpoints and stage-boundary `store.flush_puts_par(cx)` stage due puts into
     // command-private mapped segments (32 MiB watermark or checkpoint age), freeing large
     // cold-stage `Names` / `Heads` arenas before the next stage allocates; publish in `after_answer`.
-    let flush_stage_end = matches!(phase.stage, Stage::Names | Stage::Heads) && !engine.has_pending_stage(phase.stage);
+    // Names can have every task admitted and many still running. Its one stage flush
+    // is at serve_found, after the pipeline drains. Keep per-publication checkpoints.
+    let flush_stage_end = phase.stage == Stage::Heads && !engine.has_pending_stage(Stage::Heads);
     if put_now > 0 || flush_stage_end {
         {
             let board = rq.board;
@@ -20189,6 +20258,31 @@ mod pipelined_dag_tests {
     }
 
     #[test]
+    fn consumer_dispatch_uses_the_first_spare_slot() {
+        assert!(super::consumer_slot(None, 1));
+        assert!(!super::consumer_slot(Some(0), 18)); // answered, file now
+        assert!(!super::consumer_slot(Some(1), 1));
+        assert!(super::consumer_slot(Some(17), 18));
+        assert!(!super::consumer_slot(Some(18), 18));
+        assert!(!super::consumer_slot(Some(19), 18));
+    }
+
+    #[test]
+    fn heads_wake_on_the_last_edge_and_reblock_on_a_found_claim() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut frontier = super::HeadFrontier::new(&[0, 1, 2, 5], &[0, 1, 0, 1, 2], &[], &[], alloc);
+        frontier.reconcile(&[true, true, false]);
+        assert_eq!(&frontier.remaining[..], &[1, 1, 2]);
+        frontier.reconcile(&[false, true, false]);
+        frontier.reconcile(&[false, true, false]);
+        assert_eq!(&frontier.remaining[..], &[0, 1, 1]);
+        frontier.reconcile(&[false, false, false]);
+        assert_eq!(&frontier.remaining[..], &[0, 0, 0]);
+        frontier.reconcile(&[true, false, false]);
+        assert_eq!(&frontier.remaining[..], &[1, 0, 1]);
+    }
+
+    #[test]
     fn pipelined_dag_overlaps_heads_and_bodies_per_crate_preserving_d161() {
         let alloc = blaze_own::testing::heap().alloc();
         // 5-crate graph:
@@ -20450,7 +20544,7 @@ mod pipelined_dag_tests {
         // Reuse the complete pass, including the same callback closure types and timing calls,
         // so lazy JIT compilation of a new callback or an unvisited lookup path stays outside
         // the measured pass. Sampling a few lookups with separate closures does not warm it.
-        let run_pass = |frame: &Frame| {
+        let mut run_pass = |frame: &Frame| {
             // 300 ImplBuckets + 6,000 Signatures, then 6,000 BodyChecks.
             let began_heads = std::time::Instant::now();
             let mut heads_snap = dag.prepare_heads_core(&|n| heads_unsettled.contains(&n), &[], frame);
@@ -20510,7 +20604,7 @@ mod pipelined_dag_tests {
     fn pipelined_dag_reprobes_after_one_producer_batch() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut dag = PipelinedDag::for_test(&[], &[], &[], &[], alloc);
-        for stage in [Stage::Names, Stage::Heads] {
+        for stage in [Stage::Scripts, Stage::Names, Stage::Heads] {
             dag.probe_heads = false;
             dag.probe_bodies = false;
             dag.note_stage_finished(stage);

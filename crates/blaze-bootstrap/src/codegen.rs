@@ -11,13 +11,16 @@ use blaze_export::{
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
-use blaze_lir::Verified;
+use blaze_lir::body::{Bodies, BodyId};
+use blaze_lir::func::{RefId, RefKind};
+use blaze_lir::inline::{TRIVIAL, inline_trivial};
+use blaze_lir::{Verified, View, verify_in};
 use blaze_own::{AVec, Alloc, HeapArena};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, read};
 use blaze_tier::{Named, Names, Outside};
 
 use crate::error::{BootstrapError, fmt_msg};
-use crate::front::{CompiledProgram, EntryKind};
+use crate::front::{CompiledFn, CompiledProgram, EntryKind};
 use crate::target::TargetSpec;
 
 /// Linked native executable bytes and summary metadata.
@@ -25,6 +28,34 @@ pub struct LinkedBinary<'a> {
     pub bytes: AVec<'a, u8>,
     pub exported: Exported,
     pub function_count: usize,
+}
+
+/// Resolve direct calls against the original bodies, independent of emission order.
+struct BootstrapBodies<'p, 'a> {
+    program: &'p CompiledProgram<'a>,
+    functions: Map<Symbol, &'p CompiledFn<'a>, FixedState, Alloc<'a>>,
+}
+
+impl Bodies for BootstrapBodies<'_, '_> {
+    fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
+        let caller = self.functions.get(&Symbol(from.0))?;
+        let rec = caller.built.func.view().reference(reference);
+        if rec.kind != RefKind::Func as u32 {
+            return None;
+        }
+        let instance = caller.built.refs.get(rec.place as usize)?;
+        if self.program.extern_c_fns.contains_key(&instance.item) {
+            return None;
+        }
+        let key = self.program.instance_keys.get(instance)?;
+        let symbol = self.program.instance_symbols.get(key)?;
+        let callee = self.functions.get(symbol)?;
+        // Trap source indices belong to the emitting function's own table.
+        if !callee.built.traps.is_empty() {
+            return None;
+        }
+        Some((BodyId(symbol.0), callee.built.func.view()))
+    }
 }
 
 struct BootstrapNames<'a, 'b> {
@@ -82,6 +113,13 @@ impl Declares for BootstrapDeclares<'_> {
     }
 }
 
+// TrapSource ordinals count every unreachable in the original instruction order.
+// Inlining can add unannotated ones and MidOpt can remove dead ones. Neither
+// pass remaps this table, so keep the original LIR for functions that use it.
+fn emission_tier(traps: &[TrapSource]) -> Tier {
+    if traps.is_empty() { Tier::Optimized } else { Tier::Fast }
+}
+
 fn emit_record<'s, 'a>(
     func: Verified<'_>,
     names: &BootstrapNames<'_, '_>,
@@ -96,7 +134,10 @@ fn emit_record<'s, 'a>(
         names,
         &RoutinePlaces::NONE,
         target.machine(),
-        EmitProfile::Fast,
+        match emission_tier(traps) {
+            Tier::Fast => EmitProfile::Fast,
+            Tier::Optimized => EmitProfile::MidOpt,
+        },
         traps,
         scratch,
     )
@@ -153,7 +194,7 @@ pub fn emit_and_link<'a>(
     let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
     let mut encoded_records: AVec<'a, AVec<'a, u8>> = AVec::with_capacity_in(fn_count, alloc);
-    let mut symbols: AVec<'a, Symbol> = AVec::with_capacity_in(fn_count, alloc);
+    let mut symbols: AVec<'a, (Symbol, Tier)> = AVec::with_capacity_in(fn_count, alloc);
     let mut symbol_names: AVec<'a, (Symbol, &str)> = AVec::with_capacity_in(fn_count, alloc);
     let mut exports: AVec<'a, CExport<'_>> = AVec::new_in(alloc);
 
@@ -166,7 +207,16 @@ pub fn emit_and_link<'a>(
             capacity: Some(fn_count + program.statics.len()),
         }),
     };
+    let mut bodies = BootstrapBodies {
+        program,
+        functions: Map::new(MapOpts {
+            hasher: FixedState,
+            alloc,
+            capacity: Some(program.functions.len()),
+        }),
+    };
     for f in program.functions.iter() {
+        bodies.functions.insert(f.symbol, f);
         runtime.items.insert(f.symbol, (Space::Func, f.item.0));
     }
     for data in program.statics.iter() {
@@ -238,11 +288,34 @@ pub fn emit_and_link<'a>(
             tls_symbols: &tls_symbols,
             runtime: &runtime,
         };
+        let display_name = compiled.display_name.as_str();
+        // Only inlining needs the other bodies. MidOpt handles scalar replacement,
+        // constant folding and dead code elimination during emission.
+        let original = compiled.built.func.verified();
+        let inlined;
+        let tier = emission_tier(&compiled.built.traps);
+        let verified = if tier == Tier::Optimized
+            && callee_targets.iter().any(|target| matches!(target, Named::Symbol(_)))
+        {
+            inlined = inline_trivial(original.view(), BodyId(compiled.symbol.0), &bodies, TRIVIAL, scratch)
+                .map_err(|err| BootstrapError::Emit(fmt_msg(
+                    format_args!("LIR inlining failed for `{display_name}`: {err}"), alloc,
+                )))?;
+            if inlined.read.is_empty() {
+                original
+            } else {
+                verify_in(inlined.func.view(), scratch).map_err(|err| BootstrapError::Emit(fmt_msg(
+                    format_args!("invalid inlined LIR for `{display_name}`: {err}"), alloc,
+                )))?
+            }
+        } else {
+            original
+        };
         let sealed = emit_record(
-            compiled.built.func.verified(),
+            verified,
             &names,
             &compiled.built.traps,
-            compiled.display_name.as_str(),
+            display_name,
             target,
             scratch,
             alloc,
@@ -269,7 +342,7 @@ pub fn emit_and_link<'a>(
             }
         }
         encoded_records.push(AVec::from_slice_in(record_bytes.as_slice(), alloc));
-        symbols.push(compiled.symbol);
+        symbols.push((compiled.symbol, tier));
         symbol_names.push((compiled.symbol, compiled.display_name.as_str()));
         if let Some(ref cname) = compiled.export_c_name {
             exports.push(CExport { name: cname.as_str().as_bytes(), symbol: compiled.symbol });
@@ -295,12 +368,12 @@ pub fn emit_and_link<'a>(
         encoded_records.push(tls_record(
             getter.verified(), &index::GETTER_IMPORTS, "tls_getter", &runtime, target, alloc,
         )?);
-        symbols.push(runtime.getter);
+        symbols.push((runtime.getter, emission_tier(&[])));
         symbol_names.push((runtime.getter, "tls_getter"));
         encoded_records.push(tls_record(
             ender.verified(), &index::ENDER_IMPORTS, "tls_ender", &runtime, target, alloc,
         )?);
-        symbols.push(ender_symbol);
+        symbols.push((ender_symbol, emission_tier(&[])));
         symbol_names.push((ender_symbol, "tls_ender"));
         Some(TlsRuntime { descriptor: runtime.descriptor, ender: ender_symbol })
     } else {
@@ -317,11 +390,8 @@ pub fn emit_and_link<'a>(
                 alloc,
             ))
         })?;
-        record_fns.push(RecordFunction {
-            symbol: symbols[idx],
-            record: view,
-            tier: Tier::Fast,
-        });
+        let (symbol, tier) = symbols[idx];
+        record_fns.push(RecordFunction { symbol, record: view, tier });
     }
 
     let mut data_entries: AVec<'_, Data<'_>> = AVec::with_capacity_in(program.statics.len(), alloc);
