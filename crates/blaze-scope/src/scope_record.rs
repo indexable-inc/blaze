@@ -10,9 +10,9 @@
 //! The bytes (integers little-endian; every section starts at a multiple of 16 after the one
 //! before it, the gap zero):
 //! - a 192-byte header: `BZCS`, version u32, crate key, root key, edition u8, has-proc u8,
-//!   errored u8 ([`ERRORED`]), a zero byte, the proc key (zeros without), the crate's name (at
-//!   u32 and length u32 into the strings), then for each of the eight sections below its count
-//!   u32 (bytes, for the strings and the blob) and its offset u32; zeros to 192;
+//!   errored u8 ([`ERRORED`]), inner u8, the proc key (zeros without), the crate's name (at
+//!   u32 and length u32 into the strings), then for each of the nine sections below its count
+//!   u32 (bytes for strings, blob and declarations) and its offset u32; zeros to 192;
 //! - reaches: crate keys, strictly increasing;
 //! - module rows, 64 bytes, strictly increasing by key: key, scope at u32 into the blob (each
 //!   scope where the one before ends, rounded up to 16) and length u32, first chain key u32
@@ -26,9 +26,10 @@
 //!   export u8, local-inner u8, body tag u8 (0 `macro_rules!`, 1 a 2.0 `macro`, 2 a builtin
 //!   function, 3 a builtin attribute, 4 a proc macro, 5 a builtin derive), extra u8 (a 2.0
 //!   macro's has-params, a call shape, a proc-macro kind; else 0), has-dollar-crate u8 (0 or 1),
-//!   3 zeros, dollar-crate 32 bytes (zeros without);
+//!   macro effect u8, 2 zeros, dollar-crate 32 bytes (zeros without);
 //! - the strings: the name, variant names and macro texts, each range checked UTF-8 once;
-//! - the blob: each module's blaze-surface `ModuleScope` record.
+//! - the blob: each module's blaze-surface `ModuleScope` record;
+//! - public declarations ([`crate::public_api`]), empty in an inner or error record.
 //!
 //! Sorted rows and a binary search, not a hash table: no seed and no machine in the bytes (rule
 //! 25: the bytes are a function of the content alone, so two builders of one key write equal
@@ -90,7 +91,9 @@ pub const MAGIC: [u8; 4] = *b"BZCS";
 // 12: Goldilocks 3-grain widens `MODULE_ROW` from 48 to 64 bytes to store each module's canonical
 // 128-bit `export_bloom: u128` at bytes `48..64`, verified in `check()`, for O(1) zero-fault
 // `DepRecord::may_export` / `module_export_bloom`; a version-11 record is refused (`NotThisRecord`).
-pub const VERSION: u32 = 12;
+// 13: public declarations follow the aligned module blob. The last section descriptor fits
+// in the old header padding. Byte 75 distinguishes inner records even without textual scopes.
+pub const VERSION: u32 = 13;
 pub(crate) const ALIGN: usize = 16;
 /// The errored flag of an error crate's record (crate_scope.rs `error_record`); 0 in any other.
 pub(crate) const ERRORED: u8 = 1;
@@ -102,6 +105,7 @@ const KEY: usize = 32;
 const NONE: u32 = u32::MAX;
 const EDITION_AT: usize = 72;
 const HAS_PROC_AT: usize = 73;
+const INNER_AT: usize = 75;
 const PROC_AT: usize = 76;
 const NAME_AT: usize = 108;
 const SECTIONS_AT: usize = 116;
@@ -118,9 +122,11 @@ const VARIANTS: usize = 4;
 const MACROS: usize = 5;
 const STRINGS: usize = 6;
 const BLOB: usize = 7;
+const DECLARATIONS: usize = 8;
+const SECTION_COUNT: usize = 9;
 /// The sections after the header, in their order in the bytes: what a refusal names each, and
 /// its row's width (1: bytes).
-const SECTIONS: [(&str, usize); 8] = [
+const SECTIONS: [(&str, usize); SECTION_COUNT] = [
     ("reaches", KEY),
     ("module rows", MODULE_ROW),
     ("chain keys", KEY),
@@ -129,6 +135,7 @@ const SECTIONS: [(&str, usize); 8] = [
     ("macro rows", MACRO_ROW),
     ("strings", 1),
     ("blob", 1),
+    ("declarations", 1),
 ];
 
 /// The field of section `i`'s count; its offset is the next four bytes.
@@ -230,7 +237,7 @@ pub(crate) struct Parts<'p> {
     pub(crate) enums: &'p [(ItemKey, &'p [Variant<&'p str>])],
     pub(crate) macros: &'p [(ItemKey, MacroSrc<'p>)],
     /// Precomputed [`blaze_zir::nested::MacroEffect`]s sorted by definition key (D189).
-    /// When `None` or a key is absent, the row records [`MacroEffect::ANY`] (conservative).
+    /// When `None` or a key is absent, the row records [`blaze_zir::nested::MacroEffect::ANY`] (conservative).
     pub(crate) macro_effects: Option<&'p [(ItemKey, blaze_zir::nested::MacroEffect)]>,
 }
 
@@ -292,16 +299,19 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
     assemble(parts, |i| {
         let m = &parts.modules[i];
         scope_export_bloom(m.key, m.scope, &mut scratch)
-    }, alloc)
+    }, Some(&[]), alloc)
 }
 
 /// Each mask belongs to the module at the same input index, before any reordering.
-pub(crate) fn write_with_blooms<'b>(parts: &Parts<'_>, blooms: &[u128], alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
+/// Only an inner record has no declaration section payload (`None` versus `Some(&[])`).
+pub(crate) fn write_with_blooms<'b>(parts: &Parts<'_>, blooms: &[u128], declarations: Option<&[u8]>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
     assert_eq!(parts.modules.len(), blooms.len());
-    assemble(parts, |i| blooms[i], alloc)
+    assemble(parts, |i| blooms[i], declarations, alloc)
 }
 
-fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
+fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declarations: Option<&[u8]>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
+    let inner = declarations.is_none();
+    let declarations = declarations.unwrap_or(&[]);
     let mut reaches = AVec::from_slice_in(parts.reaches, alloc);
     reaches.sort_unstable();
     reaches.dedup();
@@ -412,7 +422,7 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, alloc: 
         macro_rows.extend_from_slice(&m.dollar_crate.map_or([0; KEY], |k| k.0.0));
     }
 
-    // The last section goes straight into the final buffer at the prefix offsets above.
+    // The module blob and declarations go straight into the final buffer.
     let sections: [(&[u8], usize); 7] = [
         (&reach_keys, reaches.len()),
         (&module_rows, modules.len()),
@@ -422,21 +432,24 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, alloc: 
         (&macro_rows, macros.len()),
         (&strings, strings.len()),
     ];
-    let mut at = [0usize; 8];
+    let offsets = BuildError::TooLarge { table: "CrateScope offsets" };
+    let mut at = [0usize; SECTION_COUNT];
     let mut end = HEADER;
     for (i, (bytes, _)) in sections.iter().enumerate() {
-        at[i] = end.next_multiple_of(ALIGN);
-        end = at[i] + bytes.len();
+        at[i] = end.checked_next_multiple_of(ALIGN).ok_or(offsets)?;
+        end = at[i].checked_add(bytes.len()).ok_or(offsets)?;
     }
-    at[BLOB] = end.next_multiple_of(ALIGN);
+    at[BLOB] = end.checked_next_multiple_of(ALIGN).ok_or(offsets)?;
     let blob_count = u32_of(blob_len, SECTIONS[BLOB].0)?;
-    end = at[BLOB].checked_add(blob_len).ok_or(BuildError::TooLarge { table: "CrateScope offsets" })?;
+    at[DECLARATIONS] = at[BLOB].checked_add(blob_len).ok_or(offsets)?;
+    end = at[DECLARATIONS].checked_add(declarations.len()).filter(|n| *n <= isize::MAX as usize).ok_or(offsets)?;
+    u32_of(end, "CrateScope offsets")?;
     let mut out = RecordBytes::with_capacity_in(end, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&parts.key.0.0);
     out.extend_from_slice(&parts.root.0.0);
-    out.extend_from_slice(&[parts.edition.byte(), u8::from(parts.proc_key.is_some()), if parts.errored { ERRORED } else { 0 }, 0]);
+    out.extend_from_slice(&[parts.edition.byte(), u8::from(parts.proc_key.is_some()), if parts.errored { ERRORED } else { 0 }, u8::from(inner)]);
     out.extend_from_slice(&parts.proc_key.map_or([0; KEY], |k| k.0.0));
     out.extend_from_slice(&name.0.to_le_bytes());
     out.extend_from_slice(&name.1.to_le_bytes());
@@ -446,6 +459,8 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, alloc: 
     }
     out.extend_from_slice(&blob_count.to_le_bytes());
     word(&mut out, at[BLOB], "CrateScope offsets")?;
+    word(&mut out, declarations.len(), SECTIONS[DECLARATIONS].0)?;
+    word(&mut out, at[DECLARATIONS], "CrateScope offsets")?;
     out.resize(HEADER, 0);
     for (i, (bytes, _)) in sections.iter().enumerate() {
         out.resize(at[i], 0);
@@ -456,6 +471,8 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, alloc: 
         out.extend_from_slice(modules[module_at(ordinal)].scope);
         pad(&mut out);
     }
+    debug_assert_eq!(out.len(), at[DECLARATIONS]);
+    out.extend_from_slice(declarations);
     debug_assert_eq!(out.len(), end);
     Ok(out)
 }
@@ -470,14 +487,14 @@ fn is_this(bytes: &[u8]) -> bool {
 
 /// Whether `bytes`, a record of this version, is an error crate's: one byte of its head.
 pub(crate) fn is_errored(bytes: &[u8]) -> bool {
-    is_this(bytes) && bytes[ERRORED_AT] == ERRORED
+    is_this(bytes) && bytes[INNER_AT] == 0 && bytes[ERRORED_AT] == ERRORED
 }
 
 /// A record's crate key and reach list (32 bytes each, as held), read from its head in place
 /// and bounds-checked, nothing else: what a caller asks for before it hands the records
 /// (crate_scope.rs `unmet_reaches`). The bytes need no alignment.
 pub(crate) fn peek_reaches(bytes: &[u8]) -> Result<(CrateItemKey, &[[u8; KEY]]), RecordRead> {
-    if !is_this(bytes) {
+    if !is_this(bytes) || bytes[INNER_AT] != 0 {
         return Err(RecordRead::NotThisRecord);
     }
     let field = field_of(REACHES);
@@ -501,7 +518,7 @@ pub(crate) fn peek_name(bytes: &[u8]) -> Option<(CrateItemKey, &str)> {
 
 /// What a record's header says, each section checked to start where the one before it ends
 /// (rounded up to 16) and to end inside the bytes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Head {
     key: CrateItemKey,
     root: ItemKey,
@@ -511,7 +528,7 @@ struct Head {
     /// The crate's name: (at, length) in the strings.
     name: (usize, usize),
     /// Each section's (count, offset).
-    sections: [(usize, usize); 8],
+    sections: [(usize, usize); SECTION_COUNT],
 }
 
 /// The bytes of `range` all zero, or the first that is not, named `what`.
@@ -533,11 +550,15 @@ fn flag(bytes: &[u8], at: usize, what: &'static str) -> Result<bool, RecordRead>
 
 impl Head {
     /// The header of `bytes` (16-aligned), every section's place checked: O(1).
-    fn read(bytes: &[u8]) -> Result<Head, RecordRead> {
+    fn read(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
         if !(bytes.as_ptr() as usize).is_multiple_of(ALIGN) {
             return Err(RecordRead::Unaligned);
         }
-        if !is_this(bytes) {
+        Self::layout(bytes, holds)
+    }
+
+    fn layout(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
+        if !is_this(bytes) || bytes[INNER_AT] != u8::from(holds == Holds::Inner) {
             return Err(RecordRead::NotThisRecord);
         }
         let edition = Edition::from_byte(bytes[EDITION_AT]).ok_or(RecordRead::BadByte { at: EDITION_AT, what: "edition" })?;
@@ -547,12 +568,14 @@ impl Head {
             ERRORED => true,
             _ => return Err(RecordRead::BadByte { at: ERRORED_AT, what: "errored flag" }),
         };
-        zeros(bytes, ERRORED_AT + 1..PROC_AT, "header pad")?;
+        if errored && holds == Holds::Inner {
+            return Err(RecordRead::BadByte { at: ERRORED_AT, what: "errored inner record" });
+        }
         if !has_proc {
             zeros(bytes, PROC_AT..PROC_AT + KEY, "proc key of a crate with none")?;
         }
         zeros(bytes, field_of(SECTIONS.len())..HEADER, "header pad")?;
-        let mut sections = [(0usize, 0usize); 8];
+        let mut sections = [(0usize, 0usize); SECTION_COUNT];
         let mut end = HEADER;
         for (i, &(table, width)) in SECTIONS.iter().enumerate() {
             let field = field_of(i);
@@ -570,8 +593,11 @@ impl Head {
             end = next;
             sections[i] = (count, at);
         }
-        if end != bytes.len() {
-            return Err(RecordRead::Layout { table: "blob", next: "the record's end", at: field_of(BLOB) });
+        if end != bytes.len() || u32::try_from(end).is_err() {
+            return Err(RecordRead::Layout { table: SECTIONS[DECLARATIONS].0, next: "the record's end", at: field_of(DECLARATIONS) });
+        }
+        if errored && sections[DECLARATIONS].0 != 0 {
+            return Err(RecordRead::BadByte { at: field_of(DECLARATIONS), what: "declarations in an error record" });
         }
         let name = (le32(bytes, NAME_AT) as usize, le32(bytes, NAME_AT + 4) as usize);
         if name.0.checked_add(name.1).is_none_or(|e| e > sections[STRINGS].0) {
@@ -580,6 +606,13 @@ impl Head {
         let proc = CrateItemKey(key_at(bytes, PROC_AT).0);
         Ok(Head { key: CrateItemKey(key_at(bytes, 8).0), root: key_at(bytes, 40), edition, proc_key: has_proc.then_some(proc), errored, name, sections })
     }
+}
+
+/// The bounded declaration bytes, including for an unaligned writer buffer. The caller
+/// validates their contents before interpreting them. No module pages are read.
+pub(crate) fn declarations(bytes: &[u8]) -> Result<&[u8], RecordRead> {
+    let head = Head::layout(bytes, Holds::Exports)?;
+    Ok(&bytes[head.sections[DECLARATIONS].1..])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -612,7 +645,10 @@ fn increasing(bytes: &[u8], head: &Head, section: usize) -> Result<(), RecordRea
 /// and is that module's; each run (scopes, chains, variants) starts where the one before ends;
 /// every flag, tag and pad byte is the writer's.
 fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
-    let head = Head::read(bytes)?;
+    let head = Head::read(bytes, holds)?;
+    if holds == Holds::Inner && head.sections[DECLARATIONS].0 != 0 {
+        return Err(RecordRead::BadByte { at: field_of(DECLARATIONS), what: "declarations in an inner record" });
+    }
     let (strings_len, strings_at) = head.sections[STRINGS];
     // The texts in the writer's order (the name, each enum's variants, each macro's name and
     // texts), each where the one before ends, so the strings are covered exactly once: a
@@ -749,13 +785,15 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
     if strings_end.get() != strings_len {
         return Err(RecordRead::Layout { table: "strings", next: "blob", at: field_of(STRINGS) });
     }
+    let base = head.sections[DECLARATIONS].1;
+    crate::public_api::validate(&bytes[base..], base)?;
     Ok(head)
 }
 
 /// Checks only the header, alignment, section bounds, and crate name UTF-8 in O(1) without
 /// faulting body pages (rule 74: CAS segments are already BLAKE3-verified on open/fetch).
 fn check_header_only(bytes: &[u8]) -> Result<Head, RecordRead> {
-    let head = Head::read(bytes)?;
+    let head = Head::read(bytes, Holds::Exports)?;
     let (strings_len, strings_at) = head.sections[STRINGS];
     let name_end = head.name.0.checked_add(head.name.1).filter(|e| *e <= strings_len).ok_or(RecordRead::Past { table: "crate name", at: NAME_AT })?;
     let name_slice = bytes.get(strings_at + head.name.0..strings_at + name_end).ok_or(RecordRead::Past { table: "crate name", at: NAME_AT })?;
@@ -860,8 +898,8 @@ impl<'a> Verified<'a> {
 
 /// A checked exports record header tied to the immutable address and length of the bytes that
 /// passed [`CheckedHead::check`] or [`CheckedHead::check_header`] (such as a record inside a
-/// shared `AppendVec` store arena). Re-lends [`Verified`] in O(1) without re-checking while the
-/// owning snapshot stays alive, and refuses any mismatched slice by returning `None`.
+/// shared `AppendVec` store arena). This token has no borrow of the original allocation.
+/// A rebind must therefore recheck the supplied bytes at the original verification level.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedHead {
     head: Head,
@@ -885,25 +923,24 @@ impl CheckedHead {
         Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: false })
     }
 
-    /// Re-lends [`Verified<'a>`] in O(1) if `bytes` is the exact slice previously checked.
+    /// Recheck the current borrow. A buffer can be modified or replaced at the same address
+    /// between calls, so the cached address and length alone cannot justify unchecked reads.
     pub fn rebind<'a>(self, bytes: &'a [u8]) -> Option<Verified<'a>> {
-        if bytes.as_ptr().addr() == self.addr && bytes.len() == self.len {
-            let mode = if self.full { CheckMode::Full } else { CheckMode::Lazy(&[]) };
-            Some(Verified { bytes, head: self.head, mode })
-        } else {
-            None
+        if bytes.as_ptr().addr() != self.addr || bytes.len() != self.len {
+            return None;
         }
+        let proof = if self.full { Verified::check(bytes) } else { Verified::check_header(bytes) }.ok()?;
+        (proof.head == self.head).then_some(proof)
     }
 
-    /// Re-lends [`Verified<'a>`] in O(1) with a branded per-module verification bitmap when
+    /// Rechecks as in [`Self::rebind`] with a branded per-module verification bitmap when
     /// checked header-only, so each accessed module verifies at most once across readers.
     pub fn rebind_with_bitmap<'a, const WORDS: usize>(self, bytes: &'a [u8], bitmap: &'a ModuleBitmap<'a, WORDS>) -> Option<Verified<'a>> {
-        if bytes.as_ptr().addr() == self.addr && bytes.len() == self.len {
-            let mode = if self.full { CheckMode::Full } else { CheckMode::Lazy(bitmap.slice_for(bytes)) };
-            Some(Verified { bytes, head: self.head, mode })
-        } else {
-            None
+        let mut proof = self.rebind(bytes)?;
+        if !self.full {
+            proof.mode = CheckMode::Lazy(bitmap.slice_for(bytes));
         }
+        Some(proof)
     }
 }
 
@@ -1418,7 +1455,7 @@ mod bzcs_v12_export_bloom_tests {
                 macro_effects: None,
             };
             let raw = write(&parts, alloc).map_err(|e| Broke::Oracle(std::format!("write bzcs: {e:?}")))?;
-            let direct = write_with_blooms(&parts, &[root_scope.bloom, 0], alloc)
+            let direct = write_with_blooms(&parts, &[root_scope.bloom, 0], Some(&[]), alloc)
                 .map_err(|e| Broke::Oracle(std::format!("write with builder masks: {e:?}")))?;
             assert_eq!(direct.as_slice(), raw.as_slice());
             let aligned_bytes = crate::resolve::aligned(&raw, bump);

@@ -3,8 +3,8 @@
 //!
 //! A dependent reads of a dependency exactly what [`crate::resolve`]'s `Built` serves: its key,
 //! root module, edition and proc-macro key; each module's finished scope and chain; each enum's
-//! variants; each macro's source. The record holds those and nothing else (no files, no read
-//! lists, no notes), plus `reaches`: every other crate whose items its scopes name, near or far,
+//! variants; each macro's source. The exports record also carries public trait and impl
+//! declarations, plus `reaches`: every other crate whose items its scopes name, near or far,
 //! so a dependent asks for all it may walk into in one `Need`.
 //!
 //! The record's bytes are crate::scope_record's: a fixed header of section offsets, sorted
@@ -20,12 +20,12 @@ use core::time::Duration;
 use crate::sync_shim::{Lock, LockGuard, Signal};
 use blaze_format::FormatError;
 use blaze_hash::{HashMap, HashSet};
-use blaze_hash::cap::{Map, Set};
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::producer::{Expander, ProducerId};
 use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, BVec, Bump};
-use blaze_surface::{BuildError, Edition, GlobEdge, Namespace, RecordBytes, ScopeBuilder, Unresolved, Visibility};
+use blaze_surface::{BindingState, BuildError, Def, DefKind, Edition, GlobEdge, Namespace, RecordBytes, ScopeBuilder, Unresolved, Visibility};
 
 use crate::asked::{Asked, Question, ReadListError, Stale};
 use crate::graph::{CrateGraph, CrateId, GraphCrate, GraphDep, Sysroot};
@@ -134,7 +134,8 @@ impl<'a> Dep<'a> {
     pub(crate) fn macro_effect(self, key: ItemKey) -> Option<blaze_zir::nested::MacroEffect> {
         match self {
             Dep::InPlace(r) => r.macro_effect(key),
-            Dep::Whole(_) | Dep::Record(_) | Dep::Lazy(_) => None,
+            Dep::Record(d) => d.macro_effects.get(&key).copied(),
+            Dep::Whole(_) | Dep::Lazy(_) => None,
         }
     }
 
@@ -192,6 +193,7 @@ pub struct DepScope<'a> {
     pub chains: HashMap<ItemKey, AVec<'a, ItemKey>, Alloc<'a>>,
     pub enums: HashMap<ItemKey, AVec<'a, Variant<&'a str>>, Alloc<'a>>,
     pub macros: HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>,
+    pub macro_effects: HashMap<ItemKey, blaze_zir::nested::MacroEffect, Alloc<'a>>,
     /// An error crate's record ([`error_record`]): the crate failed (its build script, its own
     /// names), and every name read in it is unknown.
     pub errored: bool,
@@ -350,9 +352,13 @@ pub fn read_record<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<DepScope<'a>
         }
     }
     let mut macros = HashMap::new_in(alloc);
+    let mut macro_effects = HashMap::new_in(alloc);
     for def in record.macros() {
         if let Some(m) = record.macro_of(def) {
             macros.insert(def, m);
+        }
+        if let Some(effect) = record.macro_effect(def) {
+            macro_effects.insert(def, effect);
         }
     }
     Ok(DepScope {
@@ -366,6 +372,7 @@ pub fn read_record<'a>(bytes: &'a [u8], alloc: Alloc<'a>) -> Result<DepScope<'a>
         chains,
         enums,
         macros,
+        macro_effects,
         errored: record.errored(),
     })
 }
@@ -438,31 +445,42 @@ pub fn why_reported<'a>(why: Unresolved, inner: &[u8], module: ItemKey, name: &s
 /// The rest (private names, errors, textual `macro_rules!` scopes, unreachable modules) is the
 /// crate's own: its inner record, which no dependent reads or keys on.
 struct Outside<'b> {
-    /// Each module a 2.0 macro is defined in, and its ancestors, sorted.
-    def_site: AVec<'b, ItemKey>,
+    /// Visible definition sites and their ancestors. Only these lift privacy.
+    def_site: HashSet<ItemKey, Alloc<'b>>,
+    /// Modules with restricted rows, indexed by the site that can unlock them.
+    waiting: HashMap<ItemKey, AVec<'b, ItemKey>, Alloc<'b>>,
 }
 
-impl Outside<'_> {
-    fn sees(&self, vis: Visibility) -> bool {
-        match vis {
-            Visibility::Public => true,
-            Visibility::Crate(_) => !self.def_site.is_empty(),
-            Visibility::Restricted(m) => self.def_site.binary_search(&m).is_ok(),
+impl<'b> Outside<'b> {
+    fn sees(&mut self, module: ItemKey, root: ItemKey, vis: Visibility) -> bool {
+        let site = match vis {
+            Visibility::Public => return true,
+            Visibility::Crate(_) => root,
+            Visibility::Restricted(m) => m,
+        };
+        if self.def_site.contains(&site) {
+            return true;
         }
+        let alloc = *self.waiting.allocator();
+        let pending = self.waiting.entry(site).or_insert_with(|| AVec::new_in(alloc));
+        if pending.last() != Some(&module) {
+            pending.push(module);
+        }
+        false
     }
 }
 
 /// Only local enums are cached. A dependency lookup can itself record a lazy read.
-type VariantNames<'a, 'b> = HashMap<ItemKey, HashSet<&'a str, Alloc<'b>>, Alloc<'b>>;
+type VariantNames<'a, 'b> = HashMap<(ItemKey, Namespace), HashSet<&'a str, Alloc<'b>>, Alloc<'b>>;
 
-/// Whether a binding `name` in `ns` of a module whose visible globs are `globs` may shadow a
-/// name one of them brings: the glob's source binds the name, or has globs of its own (not
-/// walked: the binding is kept).
+/// Keep a blocker only where a visible glob can supply that name. An ambiguous
+/// or incomplete walk must still be blocked by the module's own binding.
 fn may_shadow<'a>(
     names: &CrateNames<'a>,
     built: &Built<'_, 'a>,
     globs: &[GlobEdge],
     variants: &mut VariantNames<'a, '_>,
+    scratch: &mut blaze_surface::ThroughScratch<'_>,
     ns: Namespace,
     name: &'a str,
 ) -> bool {
@@ -471,25 +489,49 @@ fn may_shadow<'a>(
         let key = g.source.key;
         if key.0.0[..8] == own {
             if let Some(r) = names.done.get(&key) {
-                return !r.scope.globs.is_empty() || r.scope.get(ns, name).is_some();
+                if let Some(binding) = r.scope.get(ns, name) {
+                    return binding.vis == Visibility::Public || g.vis != Visibility::Public;
+                }
+                if r.scope.globs.is_empty() {
+                    return false;
+                }
+                return match crate::attr_values::glob_binding(names, built, g.source, ns, name, *variants.allocator(), scratch) {
+                    Ok(binding) => binding.is_some_and(|b| b.vis == Visibility::Public || g.vis != Visibility::Public),
+                    Err(_) => true,
+                };
             }
             let Some(rows) = names.tables.enums.get(&key) else { return true };
+            // A record variant has no constructor in the value namespace.
+            if ns == Namespace::Macros {
+                return false;
+            }
             if rows.len() < 16 {
-                return rows.iter().any(|v| v.name == name);
+                return rows.iter().any(|v| v.name == name && (ns == Namespace::Types || !v.record));
             }
             let alloc = *variants.allocator();
-            let index = variants.entry(key).or_insert_with(|| {
+            let index = variants.entry((key, ns)).or_insert_with(|| {
                 let mut index = HashSet::with_capacity_in(rows.len(), alloc);
                 for row in rows.iter() {
-                    index.insert(row.name);
+                    if ns == Namespace::Types || !row.record {
+                        index.insert(row.name);
+                    }
                 }
                 index
             });
             return index.contains(&name);
         }
-        let may = dep_may_shadow(built, key, ns, name);
-        built.ask(|| crate::asked::Question::shadow(key, ns, name, may));
-        may
+        // A direct hit can become a glob miss while the conservative shadow
+        // answer stays true. Track the precise answer, including negative walks.
+        if built.of(key).is_none() {
+            built.ask(|| Question::shadow(key, ns, name, true));
+            return true;
+        }
+        let lookup = built.lookup_tracked_in(key, ns, name, scratch);
+        built.ask(|| match lookup {
+            crate::resolve::DepLookup::Direct(b) => Question::direct_name(key, ns, name, b),
+            crate::resolve::DepLookup::Walked(b) => Question::lookup(key, ns, name, b, *variants.allocator()),
+        });
+        lookup.binding().is_some_and(|b| b.vis == Visibility::Public)
     })
 }
 
@@ -500,7 +542,70 @@ pub(crate) fn dep_may_shadow(built: &Built<'_, '_>, key: ItemKey, ns: Namespace,
     if let Some(s) = dep.scope(key) {
         return !s.globs().is_empty() || s.get(ns, name).is_some();
     }
-    dep.enum_of(key).is_none_or(|v| v.find(name).is_some())
+    dep.enum_of(key).is_none_or(|v| v.find(name).is_some_and(|hit| ns == Namespace::Types || (ns == Namespace::Values && !hit.record)))
+}
+
+/// A glob source must be readable for lookup, but its own public bindings can
+/// be shadowed or ambiguous at every public path into it. Walk named modules
+/// separately, resolving each candidate at the actual point of re-export.
+fn public_targets<'a, 'b>(
+    names: &CrateNames<'a>,
+    built: &Built<'_, 'a>,
+    scratch: &mut blaze_surface::ThroughScratch<'_>,
+    alloc: Alloc<'b>,
+) -> (HashSet<ItemKey, Alloc<'b>>, AVec<'b, ItemKey>) {
+    let mut public = HashSet::new_in(alloc);
+    let mut traits = AVec::new_in(alloc);
+    let mut modules = AVec::new_in(alloc);
+    let mut sources = AVec::new_in(alloc);
+    let mut seen = HashSet::new_in(alloc);
+    public.insert(names.root);
+    modules.push(names.root);
+    while let Some(module) = modules.pop() {
+        seen.clear();
+        sources.push(module);
+        while let Some(source) = sources.pop() {
+            if !seen.insert(source) {
+                continue;
+            }
+            let Some(done) = names.done.get(&source) else { continue };
+            for edge in done.scope.globs.iter() {
+                if edge.vis == Visibility::Public && edge.source.kind == DefKind::Module {
+                    sources.push(edge.source.key);
+                }
+            }
+            for t in done.scope.traits.iter() {
+                if t.vis == Visibility::Public && t.def.kind == DefKind::Trait
+                    && t.def.key.crate_prefix() == names.key.prefix() && public.insert(t.def.key)
+                {
+                    traits.push(t.def.key);
+                }
+            }
+            for entry in done.scope.bindings.iter() {
+                let binding = entry.binding;
+                let def = binding.def;
+                if binding.vis != Visibility::Public
+                    || binding.state != BindingState::Determined || def.key.crate_prefix() != names.key.prefix()
+                    || public.contains(&def.key)
+                {
+                    continue;
+                }
+                if source != module {
+                    let found = crate::attr_values::glob_binding(names, built, Def::module(module), entry.ns, entry.name, alloc, scratch);
+                    if !matches!(found, Ok(Some(b)) if b.vis == Visibility::Public && b.def == def) {
+                        continue;
+                    }
+                }
+                public.insert(def.key);
+                match def.kind {
+                    DefKind::Module => modules.push(def.key),
+                    DefKind::Trait => traits.push(def.key),
+                    DefKind::Macro(_) | DefKind::Enum | DefKind::Other => {}
+                }
+            }
+        }
+    }
+    (public, traits)
 }
 
 /// A crate's two `CrateScope` records: `exports`, what its dependents read and key on (the rule
@@ -539,28 +644,38 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
 ) -> Result<Records<'b>, BuildError> using alloc: Alloc<'b> {
     let write_inner = opts.write_inner;
     let own = names.key.prefix();
-    let mut def_site = AVec::new_in(alloc);
-    for m in names.tables.macros.values() {
-        if matches!(m.body, MacroBody::Macro2 { .. }) {
-            def_site.push(m.module);
-            if let Some(chain) = names.chains.get(&m.module) {
-                def_site.extend_from_slice(chain);
-            }
-        }
-    }
-    def_site.sort_unstable();
-    def_site.dedup();
-    let outside = Outside { def_site };
-    // Split ONLY the modules a dependent can actually walk into (BFS from `names.root` and
-    // `outside.def_site`), allocating in `alloc` (the scratch frame). When `write_inner` is
-    // `false`, private halves and unwalked modules are skipped completely.
+    let mut outside = Outside { def_site: HashSet::new_in(alloc), waiting: HashMap::new_in(alloc) };
+    let mut sites = AVec::new_in(alloc);
     let mut variants = HashMap::new_in(alloc);
+    let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
     let mut split = guard(Map::new(), alloc);
-    let mut named = guard(Set::new(), alloc);
+    let mut named = HashSet::new_in(alloc);
+    let (public, traits) = public_targets(names, built, &mut scratch, alloc);
+    let mut targets = AVec::new_in(alloc);
     let mut work = guard(Vec::new(), alloc);
     work.0.push(names.root);
-    work.0.extend_from_slice(&outside.def_site);
-    while let Some(m) = work.0.pop() {
+    loop {
+        let Some(m) = work.0.pop() else {
+            if sites.is_empty() {
+                break;
+            }
+            // Only a reachable Macro 2.0 definition can extend privacy. Close over
+            // its ancestors, including any further macros visible at that site.
+            for &site in sites.iter() {
+                if outside.def_site.insert(site) {
+                    work.0.push(site);
+                    if let Some(pending) = outside.waiting.remove(&site) {
+                        for &module in pending.iter() {
+                            if split.0.remove(&module).is_some() {
+                                work.0.push(module);
+                            }
+                        }
+                    }
+                }
+            }
+            sites.clear();
+            continue;
+        };
         if split.0.contains_key(&m) {
             continue;
         }
@@ -568,10 +683,12 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
         let src = &done.scope;
         let mut exports = ScopeBuilder::new_in(m, alloc);
         let mut inner = if write_inner { Some(ScopeBuilder::new_in(m, alloc)) } else { None };
+        targets.clear();
         // Filter once, in source order. Shadow checks must ask exactly the same prefix of
         // visible dependencies for each private binding, including every negative answer.
         for &g in src.globs.iter() {
-            if outside.sees(g.vis) {
+            if outside.sees(m, names.root, g.vis) {
+                targets.push(g.source);
                 exports.globs.push(g);
             } else if let Some(inner) = inner.as_mut() {
                 inner.globs.push(g);
@@ -582,19 +699,29 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
             if leak_private {
                 entry.binding.vis = Visibility::Public;
             }
-            let keep = outside.sees(entry.binding.vis) || may_shadow(names, built, &exports.globs, &mut variants, entry.ns, entry.name);
-            if keep {
+            if outside.sees(m, names.root, entry.binding.vis) {
+                targets.push(entry.binding.def);
+                exports.bindings.push(entry);
+            } else if may_shadow(names, built, &exports.globs, &mut variants, &mut scratch, entry.ns, entry.name) {
                 exports.bindings.push(entry);
             } else if let Some(inner) = inner.as_mut() {
                 inner.bindings.push(entry);
             }
         }
         for &t in src.traits.iter() {
-            if outside.sees(t.vis) {
+            if outside.sees(m, names.root, t.vis) {
+                targets.push(t.def);
                 exports.traits.push(t);
             } else if let Some(inner) = inner.as_mut() {
                 inner.traits.push(t);
             }
+        }
+        // A private import inserted earlier in this file must not renumber
+        // anonymous trait exports. Dependents consume their definitions only.
+        exports.traits.sort_unstable_by_key(|t| (t.def, t.vis));
+        for (index, t) in exports.traits.iter_mut().enumerate() {
+            t.site.expansion = None;
+            t.site.index = u32::try_from(index).map_err(|_| BuildError::TooLarge { table: "exported traits" })?;
         }
         exports.macro_exports.extend_from_slice(&src.macro_exports);
         if let Some(inner) = inner.as_mut() {
@@ -605,28 +732,35 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
                 inner.errors.push(clone_scope_error_in(err, alloc));
             }
         }
-        let keys = exports
-            .bindings
-            .iter()
-            .map(|e| e.binding.def.key)
-            .chain(exports.globs.iter().map(|g| g.source.key))
-            .chain(exports.traits.iter().map(|t| t.def.key))
-            .chain(exports.macro_exports.iter().map(|t| t.def));
-        for key in keys {
-            named.0.insert(key);
-            if key.0.0[..8] == own && names.done.contains_key(&key) && !split.0.contains_key(&key) {
+        // A private shadow stops lookup. It does not make its target module,
+        // enum variants, macro body or impls reachable.
+        for def in targets.iter() {
+            let key = def.key;
+            if key.crate_prefix() != own {
+                continue;
+            }
+            if matches!(def.kind, DefKind::Macro(_)) && !public.contains(&key) && outside.def_site.is_empty() {
+                continue;
+            }
+            if named.insert(key) && matches!(def.kind, DefKind::Macro(_))
+                && let Some(mac) = names.tables.macros.get(&key)
+                && matches!(mac.body, MacroBody::Macro2 { .. })
+                && !outside.def_site.contains(&mac.module)
+            {
+                sites.push(mac.module);
+                if let Some(chain) = names.chains.get(&mac.module) {
+                    sites.extend_from_slice(chain);
+                }
+            }
+            if def.kind == DefKind::Module && !split.0.contains_key(&key) {
                 work.0.push(key);
             }
         }
         split.0.insert(m, (exports, inner));
     }
-    // A `#[macro_export]` macro is a binding of the root for other crates (its own crate does
-    // not see it by path), and a dependent reads its definition by key.
-    for (def, m) in names.tables.macros.iter() {
-        if m.export {
-            named.0.insert(*def);
-        }
-    }
+    let mut exported = PartTables::new(alloc);
+    let mut private = PartTables::new(alloc);
+    let declarations = crate::public_api::project(names, built, &public, &traits, |key| exported.reach.add(key, own, built), alloc)?;
     let mut modules = if write_inner {
         AVec::from_iter_in(names.done.keys().copied(), alloc)
     } else {
@@ -634,39 +768,51 @@ fn write_records_in<'a: 'b, 'b, P: Par>(
     };
     modules.sort_unstable();
     let mut inputs = AVec::with_capacity_in(modules.len(), alloc);
-    let mut exports_reach = ReachList::new(alloc);
-    let mut inner_reach = ReachList::new(alloc);
     for &m in modules.iter() {
         if let Some((exports, inner)) = split.0.get(&m) {
-            exports_reach.add_scope(exports, own, built);
+            exported.reach.add_scope(exports, own, built);
             if let Some(scope) = inner {
-                inner_reach.add_scope(scope, own, built);
+                private.reach.add_scope(scope, own, built);
             }
             inputs.push((m, Some(exports), inner.as_ref()));
         } else {
             // Only the full walk includes unvisited modules, wholly in the inner record.
             let scope = &names.done.get(&m).expect("module from names.done").scope;
-            inner_reach.add_scope(scope, own, built);
+            private.reach.add_scope(scope, own, built);
             inputs.push((m, None, Some(scope)));
         }
     }
-    for (def, m) in names.tables.macros.iter() {
-        if let Some(dc) = m.dollar_crate {
-            if named.0.contains(def) {
-                exports_reach.add(ItemKey(dc.0), own, built);
-            } else if write_inner {
-                inner_reach.add(ItemKey(dc.0), own, built);
-            }
+    for (&key, &mac) in names.tables.macros.iter() {
+        let part = if named.contains(&key) || mac.export {
+            &mut exported
+        } else if write_inner {
+            &mut private
+        } else {
+            continue;
+        };
+        part.macros.push((key, mac));
+        if let Some(dc) = mac.dollar_crate {
+            part.reach.add(ItemKey(dc.0), own, built);
+        }
+    }
+    for (&key, rows) in names.tables.enums.iter() {
+        if named.contains(&key) {
+            exported.enums.push((key, rows.as_slice()));
+        } else if write_inner {
+            private.enums.push((key, rows.as_slice()));
         }
     }
     let encoded = crate::scope_record::encode_modules(&inputs, par, opts, alloc)?;
-    let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
-    let write = |exported: bool, reaches: &[CrateItemKey]| {
-        let scopes = encoded.iter().map(|(export, inner)| if exported { export.as_ref() } else { inner.as_ref() });
-        write_part(names, &modules, scopes, reaches, &|k| named.0.contains(k) == exported, &macro_effects, alloc)
+    let write = |tables: &PartTables<'_, '_>, rows: Option<&[u8]>| {
+        // A deep private call chain can cache a conservative effect at the
+        // recursion limit. Never let that cache influence the exports record.
+        let mut keys = AVec::from_iter_in(tables.macros.iter().map(|&(key, _)| key), alloc);
+        let effects = crate::macro_effect::effects_for(names, Some(built), &mut keys, alloc);
+        let scopes = encoded.iter().map(|(outer, inner)| if rows.is_some() { outer.as_ref() } else { inner.as_ref() });
+        write_part(names, &modules, scopes, tables, &effects, rows, alloc)
     };
-    let exports = write(true, &exports_reach.keys)?;
-    let inner = if write_inner { write(false, &inner_reach.keys)? } else { RecordBytes::new_in(alloc) };
+    let exports = write(&exported, Some(&declarations))?;
+    let inner = if write_inner { write(&private, None)? } else { RecordBytes::new_in(alloc) };
     Ok(Records { exports, inner })
 }
 
@@ -699,6 +845,9 @@ impl<'b> ReachList<'b> {
         for glob in scope.globs.iter() {
             self.add(glob.source.key, own, built);
         }
+        for t in scope.traits.iter() {
+            self.add(t.def.key, own, built);
+        }
     }
 }
 
@@ -725,15 +874,26 @@ fn clone_scope_error_in<'b, N: Copy>(
     }
 }
 
-/// One record: each of `modules` that has a scope's bytes in `scopes`, the crates it `reaches`,
-/// and the enums and macros `keeps`, in crate::scope_record's form.
+/// Side tables partitioned once for the two records.
+struct PartTables<'a, 'b> {
+    reach: ReachList<'b>,
+    enums: AVec<'b, (ItemKey, &'a [Variant<&'a str>])>,
+    macros: AVec<'b, (ItemKey, MacroSrc<'a>)>,
+}
+
+impl<'a, 'b> PartTables<'a, 'b> {
+    fn new(alloc: Alloc<'b>) -> Self {
+        Self { reach: ReachList::new(alloc), enums: AVec::new_in(alloc), macros: AVec::new_in(alloc) }
+    }
+}
+
 fn write_part<'b, 's, 'e: 's>(
     names: &CrateNames<'_>,
     modules: &[ItemKey],
     scopes: impl Iterator<Item = Option<&'s Encoded<'e>>>,
-    reaches: &[CrateItemKey],
-    keeps: &dyn Fn(&ItemKey) -> bool,
+    tables: &PartTables<'_, '_>,
     macro_effects: &[(ItemKey, blaze_zir::nested::MacroEffect)],
+    declarations: Option<&[u8]>,
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, BuildError> {
     let mut rows = AVec::with_capacity_in(modules.len(), alloc);
@@ -743,8 +903,6 @@ fn write_part<'b, 's, 'e: 's>(
         blooms.push(encoded.bloom);
         rows.push(Module { key: *m, scope: &encoded.bytes, chain: names.chains.get(m).map(|c| c.as_slice()) });
     }
-    let enums = AVec::from_iter_in(names.tables.enums.iter().filter(|(k, _)| keeps(k)).map(|(k, v)| (*k, v.as_slice())), alloc);
-    let macros = AVec::from_iter_in(names.tables.macros.iter().filter(|(k, _)| keeps(k)).map(|(k, m)| (*k, *m)), alloc);
     let parts = Parts {
         key: names.key,
         root: names.root,
@@ -752,13 +910,13 @@ fn write_part<'b, 's, 'e: 's>(
         proc_key: names.proc_key,
         errored: false,
         name: names.name,
-        reaches,
+        reaches: &tables.reach.keys,
         modules: &rows,
-        enums: &enums,
-        macros: &macros,
+        enums: &tables.enums,
+        macros: &tables.macros,
         macro_effects: Some(macro_effects),
     };
-    crate::scope_record::write_with_blooms(&parts, &blooms, alloc)
+    crate::scope_record::write_with_blooms(&parts, &blooms, declarations, alloc)
 }
 
 /// One crate's names against its dependencies' `CrateScope` records, and its own record.
@@ -1002,7 +1160,6 @@ pub(crate) fn resolve_by_records_with<'a, S: SourceTexts<'a>, P: Par>(
 
 /// [`resolve_by_records_with`] with each handed record read in `form`: the seam the two forms
 /// are tested equal at (tests/scope_record.rs).
-#[allow(clippy::too_many_arguments, reason = "the entry's arguments, the planted bug's switch and the form")]
 pub(crate) fn resolve_by_records_in<'a, S: SourceTexts<'a>, P: Par>(
     crates: &[CrateInput<'a>],
     sysroot: Sysroot,
@@ -1025,8 +1182,6 @@ pub(crate) fn resolve_by_records_in<'a, S: SourceTexts<'a>, P: Par>(
     Ok((all, needs))
 }
 
-#[allow(clippy::too_many_lines, reason = "one worker's loop: take, find or resolve with its Needs, publish")]
-#[allow(clippy::too_many_arguments, reason = "the entry's arguments, the planted bug's switch, the kept solves and the form")]
 fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     crates: &[CrateInput<'a>],
     sysroot: Sysroot,
@@ -1318,7 +1473,6 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
     Ok((all, q.needs))
 }
 
-#[allow(clippy::too_many_arguments, reason = "the entry's arguments and the planted bug's switch")]
 pub(crate) fn resolve_crate_with<'a, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
     deps: &[&'a [u8]],
@@ -1338,7 +1492,6 @@ pub(crate) fn resolve_crate_with<'a, S: SourceTexts<'a>, P: Par>(
 /// once where its bytes entered the process (a wave's mapped record: blaze-cli engine_names)
 /// and handed to every dependent of the request: opening one is O(1) and allocates one small
 /// box, nothing per table, module or name.
-#[allow(clippy::too_many_arguments, reason = "the entry's arguments, each named")]
 pub fn resolve_crate_verified<'a, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
     deps: &[Verified<'a>],
@@ -1356,7 +1509,6 @@ pub fn resolve_crate_verified<'a, S: SourceTexts<'a>, P: Par>(
 /// serialization on the engine path, and enabling intra-crate parallel lowering, scope
 /// writing, and wave-batched macro expansion) and a stage-shared [`Prepares`] whose arena
 /// lifetime `'p` outlives this crate's frame `'a`.
-#[allow(clippy::too_many_arguments, reason = "the entry's arguments, each named")]
 pub fn resolve_crate_verified_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
     deps: &[Verified<'a>],
@@ -1378,7 +1530,6 @@ pub fn resolve_crate_verified_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
 
 /// [`resolve_crate_with`] given its dependencies' records already handed: the ready queue
 /// checks each record once for the whole call and gives every reader the same one.
-#[allow(clippy::too_many_arguments, reason = "the entry's arguments and the planted bug's switch")]
 fn resolve_crate_decoded<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
     deps: &[Dep<'a>],
@@ -1440,7 +1591,6 @@ fn resolve_crate_decoded<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
 /// or the one it made walking again: the caller hands that one to its next solve). No crate
 /// record is written or decoded: the groups' records are the answer (the crate's exports are
 /// its groups' business, read by cell).
-#[allow(clippy::too_many_arguments, reason = "the entry's arguments, each named")]
 pub fn resolve_members<'a, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
     deps: &[&'a [u8]],
@@ -1591,7 +1741,6 @@ impl<P: Par> Par for Strategy<'_, P> {
 /// Both halves in the one `alloc`: [`block_scopes_modules_side`] then
 /// [`block_scopes_bodies_side`]. The command runs the halves each in a frame of its own, in
 /// sequence (blaze-cli names/scope.rs), so its peak is one solve, never two.
-#[allow(clippy::too_many_arguments, reason = "resolve_crate's arguments, each named")]
 #[cfg(feature = "records")]
 pub fn block_scopes_differential<'a, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
@@ -1611,7 +1760,6 @@ pub fn block_scopes_differential<'a, S: SourceTexts<'a>, P: Par>(
 /// `BlockScopes::Modules` in `alloc`, and what the comparison reads of it (its impl rows, their
 /// modules' chains, its headers) copied into `out` ([`crate::body_scope::ModulesSide`]). The
 /// caller may then drop `alloc`'s frame: nothing of the result is in it. An error is in `alloc`.
-#[allow(clippy::too_many_arguments, reason = "resolve_crate's arguments, each named")]
 #[cfg(feature = "records")]
 pub fn block_scopes_modules_side<'a, 'o, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
@@ -1639,7 +1787,6 @@ pub fn block_scopes_modules_side<'a, 'o, S: SourceTexts<'a>, P: Par>(
 /// `BlockScopes::Bodies` in `alloc`, every held body solved as its own, and the impl table
 /// compared with the `Modules` side `modules` ([`block_scopes_modules_side`], in a frame that
 /// outlives this one).
-#[allow(clippy::too_many_arguments, reason = "resolve_crate's arguments, each named")]
 #[cfg(feature = "records")]
 pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
     modules: &crate::body_scope::ModulesSide<'o>,
@@ -1721,7 +1868,6 @@ pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
 /// One crate's names (through [`resolve_one_with`]) against its dependencies' records, handed to
 /// `then` with the dependencies as the solve read them; the answer is `then`'s, and every
 /// question the solve asked of the dependencies.
-#[allow(clippy::too_many_arguments, reason = "the entry's arguments, each named")]
 fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
     input: &CrateInput<'a>,
     deps: &[Dep<'a>],

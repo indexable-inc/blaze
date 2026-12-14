@@ -11,6 +11,8 @@ use super::{FRAME_LEN, ShardId, WorldFormatError, key_hash, open_frame, seal_fra
 pub const SHARD_TARGET_ITEMS: usize = 256;
 pub(super) const TAG: [u8; 8] = *b"BZSHRD01";
 pub(super) const SEALED_TAG: [u8; 8] = *b"BZSEAL01";
+pub const CONTRACT_API_SHARD: [u8; 8] = *b"BZAPI001";
+pub const CONTRACT_PRIV_SHARD: [u8; 8] = *b"BZPRV001";
 const IMPORT_STRIDE: usize = 56;
 const MAGIC: [u8; 4] = *b"BZSH";
 const VERSION: u32 = 1;
@@ -40,7 +42,12 @@ pub enum ShardError {
     HeaderBounds,
     PayloadBounds,
     UnsortedKeys,
+    UnsortedImports,
+    DuplicateImport,
     Checksum,
+    DigestMismatch { expected: ContentId, actual: ContentId },
+    ApiCountMismatch { expected: u32, actual: u32 },
+    AliasedDigests,
     DuplicateItem(ItemKey),
     MissingItem(ItemKey),
     MissingUpsert(ItemKey),
@@ -106,13 +113,14 @@ fn decode_header(body: &[u8], tag: [u8; 8]) -> Result<ItemShardHeader, ShardErro
     let delta_table_off = word(body, 20);
     let payload_off = word(body, 24);
     let total_bytes = word(body, 28);
-    // Sealed shards are a single partition. Only their contract admits an
-    // import table in the gap between the header and the first item row.
+    // Only raw shards can span partitions. Sealed and API images can
+    // carry imports between the header and the first item row.
     let import_bytes = (delta_table_off as usize)
         .checked_sub(HEADER)
         .ok_or(ShardError::HeaderBounds)?;
-    if (tag == TAG && import_bytes != 0)
-        || (tag == SEALED_TAG && (count != 1 || import_bytes % IMPORT_STRIDE != 0))
+    if (tag != TAG && count != 1)
+        || (tag != SEALED_TAG && tag != CONTRACT_API_SHARD && import_bytes != 0)
+        || import_bytes % IMPORT_STRIDE != 0
         || u64::from(payload_off) != u64::from(delta_table_off) + u64::from(item_count) * STRIDE as u64
         || payload_off > total_bytes
         || total_bytes as usize != body.len()
@@ -150,6 +158,22 @@ impl<'a> ItemShardView<'a> {
             return Err(ShardError::Checksum);
         }
         let view = Self { bytes, header };
+        if tag == CONTRACT_API_SHARD {
+            let imports = view.imports();
+            let mut previous = None;
+            for i in 0..imports.len() {
+                let entry = imports.get(i).ok_or(ShardError::HeaderBounds)?;
+                if let Some(prev) = previous {
+                    if prev == entry {
+                        return Err(ShardError::DuplicateImport);
+                    }
+                    if prev > entry {
+                        return Err(ShardError::UnsortedImports);
+                    }
+                }
+                previous = Some(entry);
+            }
+        }
         let mut cursor = header.payload_off;
         let mut previous = None;
         for i in 0..header.item_count {
@@ -183,6 +207,11 @@ impl<'a> ItemShardView<'a> {
 
     pub fn header(&self) -> ItemShardHeader {
         self.header
+    }
+
+    fn imports(&self) -> ShardImportTable<'a> {
+        let end = FRAME_LEN + self.header.delta_table_off as usize;
+        ShardImportTable { bytes: &self.bytes[FRAME_LEN + HEADER..end] }
     }
 
     fn row(&self, i: u32) -> &'a [u8] {
@@ -241,7 +270,7 @@ impl<'a> ItemShardView<'a> {
         if !found {
             return Err(ShardError::MissingItem(key));
         }
-        encode_shard(self.header.shard_index, self.header.shard_count, &items, None, alloc)
+        encode_shard(self.header.shard_index, self.header.shard_count, &items, TAG, &[], alloc)
     }
 }
 
@@ -269,13 +298,10 @@ fn encode_shard<A: Allocator + Copy>(
     index: u32,
     count: u32,
     items: &[ShardItem<'_>],
-    sealed_imports: Option<&[ShardImportEntry]>,
+    tag: [u8; 8],
+    imports: &[ShardImportEntry],
     alloc: A,
 ) -> Result<ItemShardBuf<A>, ShardError> {
-    let (tag, imports) = match sealed_imports {
-        Some(imports) => (SEALED_TAG, imports),
-        None => (TAG, &[][..]),
-    };
     let rows_off = HEADER
         .checked_add(imports.len().checked_mul(IMPORT_STRIDE).ok_or(ShardError::Overflow)?)
         .ok_or(ShardError::Overflow)?;
@@ -288,6 +314,10 @@ fn encode_shard<A: Allocator + Copy>(
     }
     let total_bytes = u32::try_from(total).map_err(|_| ShardError::Overflow)?;
     let capacity = FRAME_LEN.checked_add(total).ok_or(ShardError::Overflow)?;
+    // The wire length can exceed Vec's maximum allocation on 32-bit hosts.
+    if capacity > isize::MAX as usize {
+        return Err(ShardError::Overflow);
+    }
     let mut bytes = Vec::with_capacity_in(capacity, alloc);
     bytes.resize(FRAME_LEN, 0);
     bytes.extend_from_slice(&MAGIC);
@@ -354,7 +384,7 @@ impl<'a, A: Allocator + Copy> ShardSetBuilder<'a, A> {
         for mut group in groups {
             group.sort_unstable_by_key(|item| item.key);
             indices.push(ShardIndex::from_items_in(count, &group, alloc)?);
-            shards.push(encode_shard(shards.len() as u32, count, &group, None, alloc)?);
+            shards.push(encode_shard(shards.len() as u32, count, &group, TAG, &[], alloc)?);
         }
         Ok(ShardSet { shards, manifest: ShardManifest { shard_count: count, indices } })
     }
@@ -494,7 +524,7 @@ impl<A: Allocator + Copy> ShardSet<A> {
             }
             items.extend(old);
             let index = ShardIndex::from_items_in(count, &items, alloc)?;
-            let shard = encode_shard(id.0, count, &items, None, alloc)?;
+            let shard = encode_shard(id.0, count, &items, TAG, &[], alloc)?;
             staged.push((id, index, shard));
         }
         if staged.len() != plan.dirty_shards.len() {
@@ -707,7 +737,9 @@ pub struct MountedItemRef {
 
 /// An import names a portable export. The slot belongs to the importing
 /// shard, so it need not coincide with the exporting shard's row number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Field declaration order defines strict canonical API import order. Two
+/// local slots may import the same export, but an exact row cannot repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ShardImportEntry {
     pub source_shard: [u8; 32],
     pub item_key: u128,
@@ -768,7 +800,7 @@ impl<A: Allocator + Copy> SealedShardBuf<A> {
                 return Err(ShardError::UnsortedKeys);
             }
         }
-        Ok(Self(encode_shard(0, 1, items, Some(imports), alloc)?))
+        Ok(Self(encode_shard(0, 1, items, SEALED_TAG, imports, alloc)?))
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -793,8 +825,7 @@ impl<'a> SealedShardView<'a> {
     }
 
     pub fn imports(&self) -> ShardImportTable<'a> {
-        let end = FRAME_LEN + self.0.header.delta_table_off as usize;
-        ShardImportTable { bytes: &self.0.bytes[FRAME_LEN + HEADER..end] }
+        self.0.imports()
     }
 
     pub fn item(&self, local: LocalShardId) -> Option<ShardItem<'a>> {
@@ -802,10 +833,243 @@ impl<'a> SealedShardView<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardVisibility {
+    PublicApi,
+    PrivateImpl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisibleShardItem<'a> {
+    pub item: ShardItem<'a>,
+    pub visibility: ShardVisibility,
+}
+
+fn api_digest(bytes: &[u8]) -> ContentId {
+    ContentId::of("blaze api shard 1", bytes)
+}
+
+fn priv_digest(bytes: &[u8]) -> ContentId {
+    ContentId::of("blaze private shard 1", bytes)
+}
+
+#[derive(Debug)]
+pub struct ApiShardBuf<A: Allocator + Copy> {
+    inner: ItemShardBuf<A>,
+    digest: ContentId,
+}
+
+impl<A: Allocator + Copy> ApiShardBuf<A> {
+    pub fn as_bytes(&self) -> &[u8] {
+        self.inner.as_bytes()
+    }
+
+    pub fn digest(&self) -> ContentId {
+        self.digest
+    }
+
+    pub fn view(&self) -> ApiShardView<'_> {
+        ApiShardView { inner: self.inner.view(), digest: self.digest }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ApiShardView<'a> {
+    inner: ItemShardView<'a>,
+    digest: ContentId,
+}
+
+impl<'a> ApiShardView<'a> {
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, ShardError> {
+        let inner = ItemShardView::open(bytes, CONTRACT_API_SHARD)?;
+        Ok(Self { inner, digest: api_digest(bytes) })
+    }
+
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.inner.as_bytes()
+    }
+
+    pub fn digest(&self) -> ContentId {
+        self.digest
+    }
+
+    pub fn visibility(&self) -> ShardVisibility {
+        ShardVisibility::PublicApi
+    }
+
+    pub fn header(&self) -> ItemShardHeader {
+        self.inner.header()
+    }
+
+    pub fn imports(&self) -> ShardImportTable<'a> {
+        self.inner.imports()
+    }
+
+    pub fn item(&self, i: u32) -> Option<ShardItem<'a>> {
+        self.inner.item(i)
+    }
+
+    pub fn lookup_item(&self, key: ItemKey) -> Option<ShardItem<'a>> {
+        self.inner.lookup_item(key)
+    }
+}
+
+#[derive(Debug)]
+pub struct PrivShardBuf<A: Allocator + Copy> {
+    inner: ItemShardBuf<A>,
+    digest: ContentId,
+}
+
+impl<A: Allocator + Copy> PrivShardBuf<A> {
+    pub fn as_bytes(&self) -> &[u8] {
+        self.inner.as_bytes()
+    }
+
+    pub fn digest(&self) -> ContentId {
+        self.digest
+    }
+
+    pub fn view(&self) -> PrivShardView<'_> {
+        PrivShardView { inner: self.inner.view(), digest: self.digest }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PrivShardView<'a> {
+    inner: ItemShardView<'a>,
+    digest: ContentId,
+}
+
+impl<'a> PrivShardView<'a> {
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, ShardError> {
+        let inner = ItemShardView::open(bytes, CONTRACT_PRIV_SHARD)?;
+        Ok(Self { inner, digest: priv_digest(bytes) })
+    }
+
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.inner.as_bytes()
+    }
+
+    pub fn digest(&self) -> ContentId {
+        self.digest
+    }
+
+    pub fn visibility(&self) -> ShardVisibility {
+        ShardVisibility::PrivateImpl
+    }
+
+    pub fn header(&self) -> ItemShardHeader {
+        self.inner.header()
+    }
+
+    pub fn imports(&self) -> ShardImportTable<'a> {
+        self.inner.imports()
+    }
+
+    pub fn item(&self, i: u32) -> Option<ShardItem<'a>> {
+        self.inner.item(i)
+    }
+
+    pub fn lookup_item(&self, key: ItemKey) -> Option<ShardItem<'a>> {
+        self.inner.lookup_item(key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrateApiSummary {
+    pub api_digest: ContentId,
+    pub priv_digest: ContentId,
+    pub api_item_count: u32,
+    pub priv_item_count: u32,
+}
+
+impl CrateApiSummary {
+    pub fn api_changed(&self, other: &Self) -> bool {
+        self.api_digest != other.api_digest
+    }
+
+    pub fn priv_changed(&self, other: &Self) -> bool {
+        self.priv_digest != other.priv_digest
+    }
+}
+
+#[derive(Debug)]
+pub struct CrateShardSplit<A: Allocator + Copy> {
+    pub summary: CrateApiSummary,
+    pub api: ApiShardBuf<A>,
+    pub priv_impl: PrivShardBuf<A>,
+}
+
+fn sort_unique_items(items: &mut [ShardItem<'_>]) -> Result<(), ShardError> {
+    items.sort_unstable_by_key(|item| item.key);
+    for i in 1..items.len() {
+        if items[i - 1].key == items[i].key {
+            return Err(ShardError::DuplicateItem(items[i].key));
+        }
+    }
+    Ok(())
+}
+
+impl<A: Allocator + Copy> CrateShardSplit<A> {
+    /// Each visibility owns a single frame, independent of the other frame's
+    /// item count, row offsets and payloads. Only public imports enter the API.
+    pub fn build_in(
+        items: &[VisibleShardItem<'_>],
+        public_imports: &[ShardImportEntry],
+        alloc: A,
+    ) -> Result<Self, ShardError> {
+        let mut public = Vec::new_in(alloc);
+        let mut private = Vec::new_in(alloc);
+        for entry in items {
+            match entry.visibility {
+                ShardVisibility::PublicApi => public.push(entry.item),
+                ShardVisibility::PrivateImpl => private.push(entry.item),
+            }
+        }
+        sort_unique_items(&mut public)?;
+        sort_unique_items(&mut private)?;
+        // A key cannot belong to both frames. Scan both sorted lists once.
+        let mut i = 0;
+        for item in &public {
+            while i < private.len() && private[i].key < item.key {
+                i += 1;
+            }
+            if i < private.len() && private[i].key == item.key {
+                return Err(ShardError::DuplicateItem(item.key));
+            }
+        }
+        let mut imports = public_imports.to_vec_in(alloc);
+        imports.sort_unstable();
+        for i in 1..imports.len() {
+            if imports[i - 1] == imports[i] {
+                return Err(ShardError::DuplicateImport);
+            }
+        }
+        let api = encode_shard(0, 1, &public, CONTRACT_API_SHARD, &imports, alloc)?;
+        let priv_impl = encode_shard(0, 1, &private, CONTRACT_PRIV_SHARD, &[], alloc)?;
+        let summary = CrateApiSummary {
+            api_digest: api_digest(api.as_bytes()),
+            priv_digest: priv_digest(priv_impl.as_bytes()),
+            api_item_count: api.header.item_count,
+            priv_item_count: priv_impl.header.item_count,
+        };
+        Ok(Self {
+            summary,
+            api: ApiShardBuf { inner: api, digest: summary.api_digest },
+            priv_impl: PrivShardBuf { inner: priv_impl, digest: summary.priv_digest },
+        })
+    }
+}
+
+struct MountedShard<'a> {
+    view: ItemShardView<'a>,
+    visibility: Option<ShardVisibility>,
+}
+
 /// Views stay in mount order while a separate sorted index maps store IDs
 /// to stable handles. Mounts borrow validated images without re-opening them.
 pub struct ShardMountSet<'a, A: Allocator + Copy> {
-    views: Vec<ItemShardView<'a>, A>,
+    views: Vec<MountedShard<'a>, A>,
     index: Vec<(ContentId, MountId), A>,
 }
 
@@ -816,18 +1080,78 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
 
     /// The store supplies the association between a build key and its image.
     pub fn mount(&mut self, id: ContentId, view: SealedShardView<'a>) -> Result<MountId, ShardError> {
-        self.insert(id, view.0)
+        self.insert(id, MountedShard { view: view.0, visibility: None })
     }
 
-    pub fn mount_workspace(
+    pub fn mount_api(
         &mut self,
-        id: ContentId,
-        view: ItemShardView<'a>,
+        expected_api_digest: ContentId,
+        view: ApiShardView<'a>,
     ) -> Result<MountId, ShardError> {
-        self.insert(id, view)
+        self.mount_checked_api(expected_api_digest, view, None)
     }
 
-    fn insert(&mut self, id: ContentId, view: ItemShardView<'a>) -> Result<MountId, ShardError> {
+    fn mount_checked_api(
+        &mut self,
+        expected_api_digest: ContentId,
+        view: ApiShardView<'a>,
+        expected_count: Option<u32>,
+    ) -> Result<MountId, ShardError> {
+        let actual = view.digest();
+        if actual != expected_api_digest {
+            return Err(ShardError::DigestMismatch { expected: expected_api_digest, actual });
+        }
+        if let Some(expected) = expected_count {
+            let actual = view.header().item_count;
+            if expected != actual {
+                return Err(ShardError::ApiCountMismatch { expected, actual });
+            }
+        }
+        self.insert(actual, MountedShard { view: view.inner, visibility: Some(view.visibility()) })
+    }
+
+    pub fn mount_api_bytes(
+        &mut self,
+        expected_api_digest: ContentId,
+        bytes: &'a [u8],
+    ) -> Result<MountId, ShardError> {
+        self.mount_api(expected_api_digest, ApiShardView::from_bytes(bytes)?)
+    }
+
+    /// Request exactly one API image. Reject an ambiguous summary before touching the store.
+    pub fn mount_upstream_api<F>(
+        &mut self,
+        summary: &CrateApiSummary,
+        fetch_by_digest: F,
+    ) -> Result<MountId, ShardError>
+    where
+        F: FnOnce(ContentId) -> Option<&'a [u8]>,
+    {
+        let id = summary.api_digest;
+        if id == summary.priv_digest {
+            return Err(ShardError::AliasedDigests);
+        }
+        let bytes = fetch_by_digest(id).ok_or(ShardError::MissingShard(id))?;
+        let view = ApiShardView::from_bytes(bytes)?;
+        self.mount_checked_api(id, view, Some(summary.api_item_count))
+    }
+
+    /// Sealed global images carry no visibility tag. Unknown handles also return None.
+    pub fn mount_visibility(&self, mount: MountId) -> Option<ShardVisibility> {
+        self.views.get(usize::from(mount.0))?.visibility
+    }
+
+    pub fn api_mount_count(&self) -> usize {
+        let mut count = 0;
+        for mounted in &self.views {
+            if mounted.visibility == Some(ShardVisibility::PublicApi) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn insert(&mut self, id: ContentId, view: MountedShard<'a>) -> Result<MountId, ShardError> {
         let slot = match self.index.binary_search_by_key(&id, |entry| entry.0) {
             Ok(_) => return Err(ShardError::DuplicateShard(id)),
             Err(slot) => slot,
@@ -845,12 +1169,12 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
             .map_err(|_| ShardError::MissingShard(id))?;
         let mount = self.index[slot].1;
         let key = ItemKey(import.item_key);
-        let local = self.views[usize::from(mount.0)].local_id(key)
+        let local = self.views[usize::from(mount.0)].view.local_id(key)
             .ok_or(ShardError::MissingItem(key))?;
         Ok(MountedItemRef { mount, local })
     }
 
     pub fn item(&self, reference: MountedItemRef) -> Option<ShardItem<'a>> {
-        self.views.get(usize::from(reference.mount.0))?.item(reference.local.0)
+        self.views.get(usize::from(reference.mount.0))?.view.item(reference.local.0)
     }
 }

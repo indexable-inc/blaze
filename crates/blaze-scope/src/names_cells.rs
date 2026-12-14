@@ -62,9 +62,10 @@ use crate::resolve::{CrateNames, aligned_ref};
 
 pub use crate::cell_key::{KEY_DOMAIN, NameCell, Section};
 use crate::cell_key::KEYS;
-/// The domain of a cell's digest. "1": a `Module` cell that held the module's textual macros
+/// The default domain of a cell's digest. "1": a `Module` cell that held the module's textual macros
 /// and marks, now the `Textual` cell's. "4": 128-bit cell digests in `TABLE_ROW` (32 B rows).
 /// "5": `ModExports` covers `chain`, `refused`, and `macro_exports`; adds `ModImplRows` (tag 25).
+/// `ModExports` now has its own domain for anonymous traits and private glob shadows.
 pub const DIGEST_DOMAIN: &str = "blaze v2 crate names cell digest 5";
 
 static DIGESTS: Domain = Domain::new(DIGEST_DOMAIN);
@@ -741,8 +742,9 @@ fn module_digest(record: &NamesRecord<'_>, module: ItemKey, scope: Option<ScopeV
                 h.std(&anon);
             }
             h.update(&[0xfb]);
-            for entry in view.bindings() {
-                if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
+            // Scope rows are namespace-sorted, with types first.
+            for entry in view.bindings().take_while(|entry| entry.ns == Namespace::Types) {
+                if entry.binding.def.kind == DefKind::Trait {
                     h.id(&entry.binding.def.key.0);
                 }
             }
@@ -1329,7 +1331,7 @@ pub enum InterfaceCell {
     /// and marks, and every binding) as a single module-grain cell.
     ModNames { module: ItemKey },
     /// Public / exported surface of `module` (chain, refused call, exported globs, exported
-    /// bindings, and `#[macro_export]` defs) as a single module-grain cell.
+    /// bindings, exported anonymous traits, and `#[macro_export]` defs) as a single module-grain cell.
     ModExports { module: ItemKey },
     /// Crate-level metadata (`Root`, and when `ItemsRecord` is provided: `Lang`, `Incoherent`,
     /// `InternalSymbols`, `Links`, `Files`, `Extensions`, `CfgAtoms`, `Exports`) as one
@@ -1369,76 +1371,114 @@ impl InterfaceCell {
 /// Digest of [`InterfaceCell::ModNames`] for `module`, or `None` when `record` holds neither a
 /// chain nor a scope for `module`.
 pub fn mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    let scope = record.scope(module);
-    let mod_part = module_digest(record, module, scope)?;
-    let mut h = Hasher::of(&DIGESTS);
-    h.update(&[22]).id(&mod_part);
-    match scope.map(textual_cell_digest) {
-        Some(t) => h.update(&[1]).id(&t),
-        None => h.update(&[0]),
-    };
-    match scope {
-        None => {
-            h.update(&[0]);
-        }
-        Some(view) => {
-            h.update(&[1]);
-            for entry in view.bindings() {
-                h.update(&[ns_bloom_tag(entry.ns)]).part(entry.name.as_bytes()).std(&entry.binding);
-            }
-        }
-    }
-    Some(norm_digest(h.finish()))
+    interface_digests(record, module, InterfacePart::Names).0
 }
 
 /// Digest of [`InterfaceCell::ModExports`] for `module`: covers `record.chain(module)`,
-/// `ScopeView::refused(&view)`, every exported glob edge and binding (`vis != Restricted(module)`),
+/// `ScopeView::refused(&view)`, exported globs, anonymous traits, bindings and possible glob shadows,
 /// and `view.macro_exports()`. Returns `None` when `record` holds neither a chain nor a scope for
 /// `module`.
 pub fn mod_exports_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    let chain = record.chain(module);
+    interface_digests(record, module, InterfacePart::Exports).1
+}
+
+enum InterfacePart {
+    Names,
+    Exports,
+    Both,
+}
+
+fn exported_globs<'a>(view: &ScopeView<'a>, module: ItemKey) -> impl Iterator<Item = blaze_surface::GlobEdge> + use<'a> {
+    ScopeView::globs(view).filter(move |edge| is_exported_vis(module, edge.vis))
+}
+
+// A local binding takes precedence over a glob even when it is inaccessible to
+// the importer. The names record need not hold the glob's source, so track all
+// potential blockers by name. The Bloom mask still limits wakes to readers.
+fn binding_filter(view: &ScopeView<'_>, module: ItemKey) -> Option<ItemKey> {
+    exported_globs(view, module).next().is_none().then_some(module)
+}
+
+fn included_binding(filter: Option<ItemKey>, binding: Binding) -> bool {
+    filter.is_none_or(|module| is_exported_vis(module, binding.vis))
+}
+
+// The local use ordinal is not observable by importers.
+fn exported_traits<'a>(view: &ScopeView<'a>, module: ItemKey) -> impl Iterator<Item = (blaze_surface::Def, blaze_surface::Visibility)> + use<'a> {
+    view.traits().filter(move |anon| is_exported_vis(module, anon.vis)).map(|anon| (anon.def, anon.vis))
+}
+
+fn feed_binding(h: &mut Hasher, entry: blaze_surface::ScopeEntry<&str>) {
+    h.update(&[ns_bloom_tag(entry.ns)]).part(entry.name.as_bytes()).std(&entry.binding);
+}
+
+// The table needs both cells. Decode each binding once for their shared name stream.
+fn interface_digests(record: &NamesRecord<'_>, module: ItemKey, part: InterfacePart) -> (Option<ContentId>, Option<ContentId>) {
     let scope = record.scope(module);
+    let chain = record.chain(module);
     if chain.is_none() && scope.is_none() {
-        return None;
+        return (None, None);
     }
-    let mut h = Hasher::of(&DIGESTS);
-    h.update(&[23]);
-    match chain {
-        Some(chain) => {
-            h.update(&(chain.len() as u64).to_le_bytes());
+    let mut names = if matches!(part, InterfacePart::Exports) {
+        None
+    } else {
+        module_digest(record, module, scope).map(|mod_part| {
+            let mut h = Hasher::of(&DIGESTS);
+            h.update(&[22]).id(&mod_part);
+            match scope.map(textual_cell_digest) {
+                Some(t) => h.update(&[1]).id(&t),
+                None => h.update(&[0]),
+            };
+            h.update(&[u8::from(scope.is_some())]);
+            h
+        })
+    };
+    let mut exports = if matches!(part, InterfacePart::Names) {
+        None
+    } else {
+        // Version this cell independently. An older digest omitted anonymous
+        // traits and shadows and could otherwise match after their removal.
+        static MOD_EXPORTS: Domain = Domain::new("blaze v2 module exports digest 2");
+        let mut h = Hasher::of(&MOD_EXPORTS);
+        if let Some(chain) = chain {
+            h.update(&[1]).update(&(chain.len() as u64).to_le_bytes());
             for key in chain {
                 h.id(&key.0);
             }
-        }
-        None => {
-            h.update(&[0xff]);
-        }
-    }
-    match scope {
-        None => {
+        } else {
             h.update(&[0]);
         }
-        Some(view) => {
-            h.update(&[1]);
+        h.update(&[u8::from(scope.is_some())]);
+        if let Some(view) = scope {
             h.std(&ScopeView::refused(&view));
-            for edge in ScopeView::globs(&view) {
-                if is_exported_vis(module, edge.vis) {
-                    h.std(&edge);
-                }
+            for edge in exported_globs(&view, module) {
+                h.update(&[0xfb]).std(&edge);
+            }
+            for anon in exported_traits(&view, module) {
+                h.update(&[0xfc]).std(&anon);
             }
             h.update(&[0xfe]);
-            for entry in view.bindings() {
-                if is_exported_vis(module, entry.binding.vis) {
-                    h.update(&[ns_bloom_tag(entry.ns)]).part(entry.name.as_bytes()).std(&entry.binding);
-                }
+        }
+        Some(h)
+    };
+    if let Some(view) = scope {
+        let filter = exports.as_ref().and_then(|_| binding_filter(&view, module));
+        for entry in view.bindings() {
+            if let Some(h) = &mut names {
+                feed_binding(h, entry);
             }
+            if let Some(h) = &mut exports && included_binding(filter, entry.binding) {
+                feed_binding(h, entry);
+            }
+        }
+        if let Some(h) = &mut exports {
             h.update(&[0xfd]);
             for def in view.macro_exports() {
                 h.std(&def);
             }
         }
     }
-    Some(norm_digest(h.finish()))
+    (names.map(|h| norm_digest(h.finish())), exports.map(|h| norm_digest(h.finish())))
 }
 
 /// Computes per-module impl-row digests ([`InterfaceCell::ModImplRows`], tag `25`) for every
@@ -1579,10 +1619,11 @@ fn interface_table_inner<'a, 'b>(
     let meta = crate_meta_digest_inner(record, items, cell_table)?;
     rows.push((InterfaceCell::CrateMeta { krate }.key(), cell_digest(meta)));
     for module in record.modules() {
-        if let Some(d) = mod_names_digest(record, module) {
+        let (names, exports) = interface_digests(record, module, InterfacePart::Both);
+        if let Some(d) = names {
             rows.push((InterfaceCell::ModNames { module }.key(), cell_digest(d)));
         }
-        if let Some(d) = mod_exports_digest(record, module) {
+        if let Some(d) = exports {
             rows.push((InterfaceCell::ModExports { module }.key(), cell_digest(d)));
         }
     }
@@ -1607,6 +1648,57 @@ fn interface_table_inner<'a, 'b>(
     Ok(bytes)
 }
 
+// Both the module table and each scope's bindings have unique, ordered keys.
+// Merge their streams once, without a binary search per row in the opposite table.
+fn merge_rows<K: Ord + Copy, V: Copy>(
+    mut old: impl Iterator<Item = (K, V)>,
+    mut new: impl Iterator<Item = (K, V)>,
+    mut visit: impl FnMut(K, Option<V>, Option<V>),
+) {
+    let mut left = old.next();
+    let mut right = new.next();
+    while let (Some((a, x)), Some((b, y))) = (left, right) {
+        let order = a.cmp(&b);
+        match order {
+            core::cmp::Ordering::Equal => visit(a, Some(x), Some(y)),
+            core::cmp::Ordering::Less => visit(a, Some(x), None),
+            core::cmp::Ordering::Greater => visit(b, None, Some(y)),
+        }
+        if !order.is_gt() {
+            left = old.next();
+        }
+        if !order.is_lt() {
+            right = new.next();
+        }
+    }
+    for (key, x) in left.into_iter().chain(old) {
+        visit(key, Some(x), None);
+    }
+    for (key, y) in right.into_iter().chain(new) {
+        visit(key, None, Some(y));
+    }
+}
+
+fn bindings<'a>(view: &ScopeView<'a>, exported_from: Option<ItemKey>) -> impl Iterator<Item = ((Namespace, &'a str), Binding)> + use<'a> {
+    let filter = exported_from.and_then(|module| binding_filter(view, module));
+    view.bindings()
+        .filter(move |entry| included_binding(filter, entry.binding))
+        .map(|entry| ((entry.ns, entry.name), entry.binding))
+}
+
+fn diff_bindings<'a>(a: &ScopeView<'a>, b: &ScopeView<'a>, exported_from: Option<ItemKey>) -> (bool, u128) {
+    let mut traits = false;
+    let mut bits = 0;
+    merge_rows(bindings(a, exported_from), bindings(b, exported_from), |(ns, name), old, new| {
+        if old != new {
+            bits |= name_bloom_bits(ns, name);
+            traits |= ns == Namespace::Types && (old.is_some_and(|v| v.def.kind == DefKind::Trait)
+                || new.is_some_and(|v| v.def.kind == DefKind::Trait));
+        }
+    });
+    (traits, bits)
+}
+
 /// Diffs one module's old and new [`ScopeView`]s into `(globs_or_traits_changed, changed_name_bits)`.
 ///
 /// - `globs_or_traits_changed`: `true` if the module was added/removed, any glob edge changed,
@@ -1625,38 +1717,23 @@ pub fn diff_module_scope(old: Option<&ScopeView<'_>>, new: Option<&ScopeView<'_>
             (true, bits)
         }
         (Some(a), Some(b)) => {
-            let mut globs_or_traits = ScopeView::refused(a) != ScopeView::refused(b)
+            let (traits, bits) = diff_bindings(a, b, None);
+            let globs_or_traits = traits
+                || ScopeView::refused(a) != ScopeView::refused(b)
                 || !ScopeView::globs(a).eq(ScopeView::globs(b))
                 || !a.traits().eq(b.traits())
                 || !ScopeView::textual(a).eq(ScopeView::textual(b))
                 || !a.marks().eq(b.marks());
-            let mut bits = 0u128;
-            for entry in a.bindings() {
-                if b.get(entry.ns, entry.name) != Some(entry.binding) {
-                    bits |= name_bloom_bits(entry.ns, entry.name);
-                    if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                        globs_or_traits = true;
-                    }
-                }
-            }
-            for entry in b.bindings() {
-                if a.get(entry.ns, entry.name) != Some(entry.binding) {
-                    bits |= name_bloom_bits(entry.ns, entry.name);
-                    if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                        globs_or_traits = true;
-                    }
-                }
-            }
             (globs_or_traits, bits)
         }
     }
 }
 
-/// Diffs one module's exported surface (`chain`, `refused`, exported globs, exported bindings,
+/// Diffs one module's exported surface (`chain`, `refused`, exported globs, anonymous traits, bindings,
 /// and `#[macro_export]` defs) into `(structural_changed, changed_export_bits)`.
 ///
 /// - `structural_changed`: `true` if `chain` changed, module scope was added/removed, `refused`
-///   changed, any exported glob edge changed, or any exported `Types` `DefKind::Trait` binding
+///   changed, any exported glob or anonymous trait changed, or any exported `Types` `DefKind::Trait` binding
 ///   changed.
 /// - `changed_export_bits`: 128-bit Bloom mask over `(ns, ident)` for every exported binding or
 ///   `#[macro_export]` added, removed, or altered (zero false negatives).
@@ -1672,47 +1749,23 @@ pub fn diff_module_exports(
         (None, None) => (chain_changed, 0),
         (Some(v), None) | (None, Some(v)) => (true, mod_export_bloom(v, module)),
         (Some(a), Some(b)) => {
-            let old_globs = ScopeView::globs(a).filter(|e| is_exported_vis(module, e.vis));
-            let new_globs = ScopeView::globs(b).filter(|e| is_exported_vis(module, e.vis));
-            let mut structural = chain_changed
+            let (traits, mut bits) = diff_bindings(a, b, Some(module));
+            let structural = traits || chain_changed
                 || ScopeView::refused(a) != ScopeView::refused(b)
-                || !old_globs.eq(new_globs);
-            let mut bits = 0u128;
-            for entry in a.bindings() {
-                if !is_exported_vis(module, entry.binding.vis) {
-                    continue;
-                }
-                let other = b.get(entry.ns, entry.name).filter(|bind| is_exported_vis(module, bind.vis));
-                if other != Some(entry.binding) {
-                    bits |= name_bloom_bits(entry.ns, entry.name);
-                    if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                        structural = true;
-                    }
-                }
-            }
-            for entry in b.bindings() {
-                if !is_exported_vis(module, entry.binding.vis) {
-                    continue;
-                }
-                let other = a.get(entry.ns, entry.name).filter(|bind| is_exported_vis(module, bind.vis));
-                if other != Some(entry.binding) {
-                    bits |= name_bloom_bits(entry.ns, entry.name);
-                    if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                        structural = true;
-                    }
-                }
-            }
-            // Diff `#[macro_export]` entries; mark their names in `Namespace::Macros` and flag
-            // structural if order/definition changed in a way non-binding readers inspect.
-            if !a.macro_exports().eq(b.macro_exports()) {
-                for def in a.macro_exports() {
-                    if !b.macro_exports().any(|o| o == def) {
-                        bits |= name_bloom_bits(Namespace::Macros, def.name);
-                    }
-                }
-                for def in b.macro_exports() {
-                    if !a.macro_exports().any(|o| o == def) {
-                        bits |= name_bloom_bits(Namespace::Macros, def.name);
+                || !exported_globs(a, module).eq(exported_globs(b, module))
+                || !exported_traits(a, module).eq(exported_traits(b, module));
+            // Expansion exports follow tree order. A shifted suffix can contribute extra
+            // Bloom bits, but every added, removed or changed macro is covered in one pass.
+            let mut left = a.macro_exports();
+            let mut right = b.macro_exports();
+            loop {
+                match (left.next(), right.next()) {
+                    (None, None) => break,
+                    (x, y) if x == y => continue,
+                    (x, y) => {
+                        for def in x.into_iter().chain(y) {
+                            bits |= name_bloom_bits(Namespace::Macros, def.name);
+                        }
                     }
                 }
             }
@@ -1730,48 +1783,14 @@ pub fn diff_module_bindings<'b>(
     new: &NamesRecord<'_>,
     alloc: Alloc<'b>,
 ) -> AVec<'b, (ItemKey, bool, u128)> {
-    let mut out: AVec<'b, (ItemKey, bool, u128)> = AVec::new_in(alloc);
-    let mut old_it = old.modules().peekable();
-    let mut new_it = new.modules().peekable();
-    loop {
-        let module = match (old_it.peek().copied(), new_it.peek().copied()) {
-            (Some(a), Some(b)) => match a.cmp(&b) {
-                core::cmp::Ordering::Less => {
-                    old_it.next();
-                    a
-                }
-                core::cmp::Ordering::Greater => {
-                    new_it.next();
-                    b
-                }
-                core::cmp::Ordering::Equal => {
-                    old_it.next();
-                    new_it.next();
-                    a
-                }
-            },
-            (Some(a), None) => {
-                old_it.next();
-                a
-            }
-            (None, Some(b)) => {
-                new_it.next();
-                b
-            }
-            (None, None) => break,
-        };
-        let (mut globs_or_traits, bits) = diff_module_scope(old.scope(module).as_ref(), new.scope(module).as_ref());
-        if old.chain(module) != new.chain(module)
+    diff_modules(old, new, alloc, |module| {
+        let (traits, bits) = diff_module_scope(old.scope(module).as_ref(), new.scope(module).as_ref());
+        let structural = traits
+            || old.chain(module) != new.chain(module)
             || old.no_implicit_prelude(module) != new.no_implicit_prelude(module)
-            || old.anonymous(module) != new.anonymous(module)
-        {
-            globs_or_traits = true;
-        }
-        if globs_or_traits || bits != 0 {
-            out.push((module, globs_or_traits, bits));
-        }
-    }
-    out
+            || old.anonymous(module) != new.anonymous(module);
+        (structural, bits)
+    })
 }
 
 /// Diffs all module export surfaces between `old` and `new` [`NamesRecord`]s, returning a
@@ -1783,47 +1802,24 @@ pub fn diff_crate_exports<'b>(
     new: &NamesRecord<'_>,
     alloc: Alloc<'b>,
 ) -> AVec<'b, (ItemKey, bool, u128)> {
-    let mut out: AVec<'b, (ItemKey, bool, u128)> = AVec::new_in(alloc);
-    let mut old_it = old.modules().peekable();
-    let mut new_it = new.modules().peekable();
-    loop {
-        let module = match (old_it.peek().copied(), new_it.peek().copied()) {
-            (Some(a), Some(b)) => match a.cmp(&b) {
-                core::cmp::Ordering::Less => {
-                    old_it.next();
-                    a
-                }
-                core::cmp::Ordering::Greater => {
-                    new_it.next();
-                    b
-                }
-                core::cmp::Ordering::Equal => {
-                    old_it.next();
-                    new_it.next();
-                    a
-                }
-            },
-            (Some(a), None) => {
-                old_it.next();
-                a
-            }
-            (None, Some(b)) => {
-                new_it.next();
-                b
-            }
-            (None, None) => break,
-        };
-        let (structural, bits) = diff_module_exports(
-            module,
-            old.chain(module),
-            new.chain(module),
-            old.scope(module).as_ref(),
-            new.scope(module).as_ref(),
-        );
+    diff_modules(old, new, alloc, |module| {
+        diff_module_exports(module, old.chain(module), new.chain(module), old.scope(module).as_ref(), new.scope(module).as_ref())
+    })
+}
+
+fn diff_modules<'b>(
+    old: &NamesRecord<'_>,
+    new: &NamesRecord<'_>,
+    alloc: Alloc<'b>,
+    diff: impl Fn(ItemKey) -> (bool, u128),
+) -> AVec<'b, (ItemKey, bool, u128)> {
+    let mut out = AVec::new_in(alloc);
+    merge_rows(old.modules().map(|k| (k, ())), new.modules().map(|k| (k, ())), |module, _, _| {
+        let (structural, bits) = diff(module);
         if structural || bits != 0 {
             out.push((module, structural, bits));
         }
-    }
+    });
     out
 }
 
@@ -1948,6 +1944,34 @@ mod interface_tests {
     }
 
     #[test]
+    fn export_diff_includes_parent_visibility_and_anonymous_traits() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
+        let bump = arena.arena().bump();
+        let module = key("child");
+        let parent = Visibility::Restricted(key("parent"));
+        let def = Def { key: key("trait"), kind: DefKind::Trait };
+        let local = make_scope(module, &[(Namespace::Types, "T", def, Visibility::Restricted(module))], &[], alloc);
+        let shared = make_scope(module, &[(Namespace::Types, "T", def, parent)], &[], alloc);
+        let a = ScopeView::read(aligned(&local, bump)).expect("local");
+        let b = ScopeView::read(aligned(&shared, bump)).expect("parent visible");
+        let bits = name_bloom_bits(Namespace::Types, "T");
+        assert_eq!(diff_module_exports(module, None, None, Some(&a), Some(&b)), (true, bits));
+        assert_eq!(diff_module_exports(module, None, None, Some(&b), Some(&a)), (true, bits));
+
+        let mut anon = ScopeBuilder::<'_, &str>::new_in(module, alloc);
+        anon.traits.push(blaze_surface::AnonImport {
+            site: blaze_surface::UseSite { expansion: None, index: 0 },
+            def,
+            vis: parent,
+        });
+        let bytes = anon.write(alloc).expect("write anonymous import");
+        let c = ScopeView::read(aligned(&bytes, bump)).expect("anonymous import");
+        assert_eq!(diff_module_exports(module, None, None, Some(&a), Some(&c)), (true, 0));
+    }
+
+    #[test]
     fn mod_exports_soundness_covers_chain_refused_and_export_bloom() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
@@ -2024,6 +2048,19 @@ mod interface_tests {
         let (st_g, _) = diff_module_exports(m, Some(&chain1), Some(&chain1), Some(&v_base), Some(&v_glob));
         assert!(st_g, "exported glob change must mark structural");
         assert_eq!(mod_export_bloom(&v_glob, m), u128::MAX);
+        let shadow = make_scope(
+            m,
+            &[
+                (Namespace::Values, "alpha", fn_a, Visibility::Public),
+                (Namespace::Values, "secret", fn_priv, Visibility::Restricted(m)),
+            ],
+            &[blaze_surface::GlobEdge { source: Def::module(src_g), vis: Visibility::Public, expansion: 0 }],
+            alloc,
+        );
+        let v_shadow = ScopeView::read(aligned(&shadow, bump)).expect("glob with local shadow");
+        let changed = (false, name_bloom_bits(Namespace::Values, "secret"));
+        assert_eq!(diff_module_exports(m, None, None, Some(&v_glob), Some(&v_shadow)), changed);
+        assert_eq!(diff_module_exports(m, None, None, Some(&v_shadow), Some(&v_glob)), changed);
         // Base export bloom contains `alpha` and not private `secret`.
         let b = mod_export_bloom(&v_priv, m);
         assert!(bloom_may_contain(b, Namespace::Values, "alpha"));

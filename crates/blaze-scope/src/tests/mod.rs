@@ -102,6 +102,7 @@ pub(crate) use oracle::{B, Imp, reference_imports, reference_world};
 mod per_crate;
 mod pkg_meta_env;
 mod prelude_records;
+mod public_api;
 mod recursion_limit;
 mod super_in_block;
 mod written_module;

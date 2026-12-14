@@ -22,7 +22,7 @@ use blaze_zir::nested::{MacroEffect, effect_through};
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::{AVec, Alloc};
-use blaze_surface::Namespace;
+use blaze_surface::{BindingState, Namespace};
 
 use crate::task::{MacroBody, MacroSrc};
 
@@ -60,7 +60,7 @@ pub trait EffectNames<'a> {
     /// Macro `def`'s source, from its crate's record.
     fn source(&self, def: ItemKey) -> Option<MacroSrc<'a>>;
     /// Precomputed [`MacroEffect`] of `def` when persisted in its defining crate's record
-    /// (`ScopeRecord` v11 / `ItemsRecord` v21); `None` when not persisted and computed from
+    /// (`ScopeRecord` / `ItemsRecord`); `None` when not persisted and computed from
     /// [`EffectNames::source`].
     fn effect_of(&self, _def: ItemKey) -> Option<MacroEffect> {
         None
@@ -196,12 +196,13 @@ impl<'k> Effects<'k> {
 }
 
 /// Finished-names adapter over a crate's [`CrateNames`] and optional finished dependencies
-/// (`Built`), used to compute persisted [`MacroEffect`] rows for `ScopeRecord` v11 and
-/// `ItemsRecord` v21. Cross-crate definitions with a persisted `DepRecord::macro_effect` are
+/// (`Built`), used to compute persisted [`MacroEffect`] rows for `ScopeRecord` and
+/// `ItemsRecord`. Cross-crate definitions with a persisted `DepRecord::macro_effect` are
 /// answered in O(log M) without re-lexing their text.
 struct CrateEffectNames<'r, 'a> {
     names: &'r crate::resolve::CrateNames<'a>,
     built: Option<&'r crate::resolve::Built<'r, 'a>>,
+    alloc: Alloc<'r>,
 }
 
 impl<'a> EffectNames<'a> for CrateEffectNames<'_, 'a> {
@@ -213,35 +214,51 @@ impl<'a> EffectNames<'a> for CrateEffectNames<'_, 'a> {
     }
 
     fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Option<ItemKey> {
-        if let Some(r) = self.names.done.get(&module) {
-            return r.scope.get(ns, name).map(|b| b.def.key);
+        if module.crate_prefix() != self.names.key.prefix() {
+            let binding = crate::attr_values::dep_lookup(self.built?, module, ns, name, self.alloc)?;
+            return (binding.state == BindingState::Determined).then_some(binding.def.key);
         }
-        self.built
-            .and_then(|b| b.of(module))
-            .and_then(|d| d.scope(module))
-            .and_then(|s| s.get(ns, name))
-            .map(|b| b.def.key)
+        let scope = &self.names.done.get(&module)?.scope;
+        if let Some(binding) = scope.get(ns, name) {
+            return (binding.state == BindingState::Determined).then_some(binding.def.key);
+        }
+        if scope.globs.is_empty() {
+            return None;
+        }
+        // An ambiguous or incomplete walk has unknown effect (ANY in Effects::walk).
+        let mut scratch = blaze_surface::ThroughScratch::new_in(self.alloc);
+        let source = blaze_surface::Def::module(module);
+        match crate::attr_values::glob_binding(self.names, self.built?, source, ns, name, self.alloc, &mut scratch) {
+            Ok(Some(binding)) => Some(binding.def.key),
+            Ok(None) | Err(_) => None,
+        }
     }
 
     fn source(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
-        self.names
-            .tables
-            .macros
-            .get(&def)
-            .copied()
-            .or_else(|| self.built.and_then(|b| b.of(def)).and_then(|d| d.macro_of(def)))
+        if def.crate_prefix() == self.names.key.prefix() {
+            return self.names.tables.macros.get(&def).copied();
+        }
+        let built = self.built?;
+        let source = built.of(def)?.macro_of(def);
+        if let Some(asked) = built.asked {
+            asked.ask_macro(def, source);
+        }
+        source
     }
 
     fn effect_of(&self, def: ItemKey) -> Option<MacroEffect> {
-        if self.names.tables.macros.contains_key(&def) {
+        if def.crate_prefix() == self.names.key.prefix() {
             return None;
         }
-        self.built.and_then(|b| b.of(def)).and_then(|d| d.macro_effect(def))
+        let built = self.built?;
+        let effect = built.of(def)?.macro_effect(def);
+        built.ask(|| crate::asked::Question::macro_effect(def, effect));
+        effect
     }
 }
 
 /// Computes the deterministic [`MacroEffect`] of every macro definition in `names`, sorted by
-/// definition key (rule 25), for persistence into `ScopeRecord` v11 and `ItemsRecord` v21.
+/// definition key (rule 25), for persistence into `ItemsRecord`.
 pub fn compute_crate_effects<'a, 'b>(
     names: &crate::resolve::CrateNames<'a>,
     built: Option<&crate::resolve::Built<'_, 'a>>,
@@ -249,18 +266,27 @@ pub fn compute_crate_effects<'a, 'b>(
 ) -> AVec<'b, (ItemKey, MacroEffect)> {
     let mut keys: AVec<'b, ItemKey> = AVec::with_capacity_in(names.tables.macros.len(), alloc);
     keys.extend(names.tables.macros.keys().copied());
+    effects_for(names, built, &mut keys, alloc)
+}
+
+/// Each half of the scope record starts its own effect walk over local macro keys.
+pub(crate) fn effects_for<'a, 'b>(
+    names: &crate::resolve::CrateNames<'a>,
+    built: Option<&crate::resolve::Built<'_, 'a>>,
+    keys: &mut [ItemKey],
+    alloc: Alloc<'b>,
+) -> AVec<'b, (ItemKey, MacroEffect)> {
     keys.sort_unstable();
     let mut out: AVec<'b, (ItemKey, MacroEffect)> = AVec::with_capacity_in(keys.len(), alloc);
     if keys.is_empty() {
         return out;
     }
-    let view = CrateEffectNames { names, built };
+    let view = CrateEffectNames { names, built, alloc };
     let mut effects = Effects::new_in(alloc);
     for &def in keys.iter() {
-        if let Some(&src) = names.tables.macros.get(&def) {
-            let eff = effects.of(&view, def, src, alloc);
-            out.push((def, eff));
-        }
+        let &src = names.tables.macros.get(&def).expect("effect key from the local macro table");
+        let eff = effects.of(&view, def, src, alloc);
+        out.push((def, eff));
     }
     out
 }

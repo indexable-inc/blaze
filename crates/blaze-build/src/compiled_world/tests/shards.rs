@@ -4,6 +4,7 @@ use blaze_ids::ContentId;
 use blaze_ids::extent::MANIFEST_MAGIC;
 use blaze_typeck::ItemKey;
 
+use crate::compiled_world::ShardVisibility::{PrivateImpl, PublicApi};
 use crate::compiled_world::shards::{HEADER, SEALED_TAG, STRIDE, TAG, checksum};
 use crate::compiled_world::*;
 
@@ -76,9 +77,8 @@ fn unaligned_shards_resolve_imports_without_relocating_tables_or_payloads() {
     let entry = imports.get(0).unwrap();
     assert_eq!(entry, import);
 
-    let mut builder = ShardSetBuilder::new_in(Global);
-    builder.push_item(target.key, 3, b"workspace fn");
-    let workspace = builder.finish().unwrap();
+    let export = visible(target.key.0, b"workspace fn", PublicApi);
+    let workspace = CrateShardSplit::build_in(&[export], &[], Global).unwrap();
     let mut mounts = ShardMountSet::new_in(Global);
     let dep = mounts.mount(dep_id, dep_view).unwrap();
     assert_eq!(mounts.resolve(&entry), Err(ShardError::MissingShard(core_id)));
@@ -93,13 +93,222 @@ fn unaligned_shards_resolve_imports_without_relocating_tables_or_payloads() {
     let missing = ShardImportEntry { item_key: 42, ..entry };
     assert_eq!(mounts.resolve(&missing), Err(ShardError::MissingItem(ItemKey(42))));
 
-    let workspace_id = ContentId([0; 32]);
-    let local = mounts.mount_workspace(workspace_id, workspace.shards()[0].view()).unwrap();
+    let workspace_id = workspace.summary.api_digest;
+    let local = mounts.mount_api(workspace_id, workspace.api.view()).unwrap();
+    assert_eq!(mounts.api_mount_count(), 1);
+    assert_eq!(mounts.mount_visibility(source), None);
+    assert_eq!(mounts.mount_visibility(local), Some(PublicApi));
     let local_ref = ShardImportEntry { source_shard: workspace_id.0, ..entry };
     let local_item = mounts.resolve(&local_ref).unwrap();
     assert_eq!(local_item, MountedItemRef { mount: local, local: LocalShardId(0) });
     assert_eq!(mounts.item(local_item).unwrap().payload, b"workspace fn");
     assert_eq!(mounts.resolve(&entry), Ok(resolved));
+}
+
+fn visible(key: u128, payload: &[u8], visibility: ShardVisibility) -> VisibleShardItem<'_> {
+    VisibleShardItem { item: ShardItem { key: ItemKey(key), content_hash: key, payload }, visibility }
+}
+
+fn dependency(source: ContentId, key: u128) -> ShardImportEntry {
+    ShardImportEntry { source_shard: source.0, item_key: key, local_slot: 7, kind: 1, flags: 0 }
+}
+
+#[test]
+fn private_edits_and_partition_boundaries_leave_the_api_byte_identical() {
+    let mut items = Vec::new_in(Global);
+    items.push(visible(0, b"api", PublicApi));
+    for i in 1..=513 {
+        items.push(visible(i, b"body", PrivateImpl));
+    }
+    let imports = [dependency(ContentId([1; 32]), 2)];
+    let mut before = CrateShardSplit::build_in(&items[..2], &imports, Global).unwrap();
+    // Keep the supplied content hash fixed so the digest must cover the payload.
+    items[1].item.payload = b"edit";
+    for count in [1, 2, 1, 0, 255, 256, 257, 511, 512, 513, 512, 256] {
+        let after = CrateShardSplit::build_in(&items[..=count], &imports, Global).unwrap();
+        assert_eq!(after.summary.api_item_count, 1);
+        assert_eq!(after.summary.priv_item_count as usize, count);
+        assert_eq!(before.api.as_bytes(), after.api.as_bytes());
+        assert_eq!(before.summary.api_digest, after.summary.api_digest);
+        assert!(!before.summary.api_changed(&after.summary));
+        assert_ne!(before.priv_impl.as_bytes(), after.priv_impl.as_bytes());
+        assert_ne!(before.summary.priv_digest, after.summary.priv_digest);
+        assert!(before.summary.priv_changed(&after.summary));
+        before = after;
+    }
+}
+
+#[test]
+fn split_is_canonical_and_public_inputs_only_change_the_api() {
+    let mut items = [
+        visible(4, b"d", PrivateImpl),
+        visible(2, b"b", PublicApi),
+        visible(1, b"a", PublicApi),
+        visible(3, b"c", PrivateImpl),
+    ];
+    let first = dependency(ContentId([1; 32]), 1);
+    let second = ShardImportEntry { local_slot: 8, ..first };
+    let split = CrateShardSplit::build_in(&items, &[second, first], Global).unwrap();
+    items.reverse();
+    let reordered = CrateShardSplit::build_in(&items, &[first, second], Global).unwrap();
+    assert_eq!(split.summary, reordered.summary);
+    assert_eq!(split.api.as_bytes(), reordered.api.as_bytes());
+    assert_eq!(split.priv_impl.as_bytes(), reordered.priv_impl.as_bytes());
+    let api = ApiShardView::from_bytes(split.api.as_bytes()).unwrap();
+    let private = PrivShardView::from_bytes(split.priv_impl.as_bytes()).unwrap();
+    assert_eq!(api.visibility(), PublicApi);
+    assert_eq!(private.visibility(), PrivateImpl);
+    assert_eq!(api.header().item_count, 2);
+    assert_eq!(private.header().item_count, 2);
+    assert_eq!(api.digest(), split.summary.api_digest);
+    assert_eq!(private.digest(), split.summary.priv_digest);
+    assert_eq!(api.digest(), ContentId::of("blaze api shard 1", api.as_bytes()));
+    assert_eq!(private.digest(), ContentId::of("blaze private shard 1", private.as_bytes()));
+    assert_eq!(api.imports().get(0), Some(first));
+    assert_eq!(api.imports().get(1), Some(second));
+    assert!(private.imports().is_empty());
+    assert_eq!(api.item(0), Some(items[1].item));
+    assert_eq!(private.item(0), Some(items[0].item));
+    assert_eq!(private.lookup_item(ItemKey(4)), Some(items[3].item));
+    assert_eq!(api.lookup_item(ItemKey(4)), None);
+
+    let changed = ShardImportEntry { flags: 1, ..first };
+    let import_edit = CrateShardSplit::build_in(&items, &[changed, second], Global).unwrap();
+    items[1].item.payload = b"x";
+    let public_edit = CrateShardSplit::build_in(&items, &[first, second], Global).unwrap();
+    for other in [&import_edit, &public_edit] {
+        assert_ne!(split.api.as_bytes(), other.api.as_bytes());
+        assert_ne!(split.summary.api_digest, other.summary.api_digest);
+        assert!(split.summary.api_changed(&other.summary));
+        assert_eq!(split.priv_impl.as_bytes(), other.priv_impl.as_bytes());
+        assert!(!split.summary.priv_changed(&other.summary));
+    }
+}
+
+#[test]
+fn upstream_fetch_and_resolution_are_api_only() {
+    let items = [visible(1, b"private", PrivateImpl), visible(2, b"public", PublicApi)];
+    let split = CrateShardSplit::build_in(&items, &[], Global).unwrap();
+    let summary = &split.summary;
+    let mut mounts = ShardMountSet::new_in(Global);
+    let mut requests = Vec::new_in(Global);
+    let mount = mounts
+        .mount_upstream_api(summary, |id| {
+            assert_ne!(id, summary.priv_digest);
+            assert_eq!(id, summary.api_digest);
+            requests.push(id);
+            Some(split.api.as_bytes())
+        })
+        .unwrap();
+    assert_eq!(requests.as_slice(), &[summary.api_digest]);
+    assert_eq!(mounts.api_mount_count(), 1);
+    let public = mounts.resolve(&dependency(summary.api_digest, 2)).unwrap();
+    assert_eq!(public, MountedItemRef { mount, local: LocalShardId(0) });
+    let item = mounts.item(public).unwrap();
+    assert_eq!(item, items[1].item);
+    assert!(split.api.as_bytes().as_ptr_range().contains(&item.payload.as_ptr()));
+    assert_eq!(
+        mounts.resolve(&dependency(summary.api_digest, 1)),
+        Err(ShardError::MissingItem(ItemKey(1)))
+    );
+    assert_eq!(
+        mounts.resolve(&dependency(summary.priv_digest, 1)),
+        Err(ShardError::MissingShard(summary.priv_digest))
+    );
+}
+
+#[test]
+fn api_mount_rejects_other_contracts_and_wrong_digests_before_insertion() {
+    let split = CrateShardSplit::build_in(&[], &[], Global).unwrap();
+    let sealed = SealedShardBuf::new_in(&[], &[], Global).unwrap();
+    let raw = ShardSetBuilder::new_in(Global).finish().unwrap();
+    let mut mounts = ShardMountSet::new_in(Global);
+    let actual = split.summary.api_digest;
+    let expected = split.summary.priv_digest;
+    assert_ne!(expected, actual);
+    let contract = ShardError::Frame(WorldFormatError::Invalid("BZEX01 store bundle contract"));
+    for bytes in [split.priv_impl.as_bytes(), sealed.as_bytes(), raw.shards()[0].as_bytes()] {
+        assert_eq!(ApiShardView::from_bytes(bytes).unwrap_err(), contract);
+        assert_eq!(mounts.mount_api_bytes(actual, bytes), Err(contract));
+    }
+    assert_eq!(PrivShardView::from_bytes(split.api.as_bytes()).unwrap_err(), contract);
+    let mismatch = ShardError::DigestMismatch { expected, actual };
+    assert_eq!(mounts.mount_api(expected, split.api.view()), Err(mismatch));
+    assert_eq!(mounts.mount_api_bytes(expected, split.api.as_bytes()), Err(mismatch));
+    let aliased = CrateApiSummary { api_digest: expected, ..split.summary };
+    assert_eq!(
+        mounts.mount_upstream_api(&aliased, |_| panic!("requested a private digest")),
+        Err(ShardError::AliasedDigests)
+    );
+    assert_eq!(
+        mounts.mount_upstream_api(&split.summary, |_| None),
+        Err(ShardError::MissingShard(actual))
+    );
+    assert_eq!(
+        mounts.mount_upstream_api(&split.summary, |_| Some(split.priv_impl.as_bytes())),
+        Err(contract)
+    );
+    let wrong_count = CrateApiSummary { api_item_count: 1, ..split.summary };
+    assert_eq!(
+        mounts.mount_upstream_api(&wrong_count, |_| Some(split.api.as_bytes())),
+        Err(ShardError::ApiCountMismatch { expected: 1, actual: 0 })
+    );
+    assert_eq!(mounts.api_mount_count(), 0);
+    assert_eq!(mounts.mount_api_bytes(actual, split.api.as_bytes()), Ok(MountId(0)));
+}
+
+#[test]
+fn split_rejects_duplicate_inputs_and_resealed_corrupt_tables() {
+    for (a, b) in [(PublicApi, PublicApi), (PrivateImpl, PrivateImpl), (PublicApi, PrivateImpl)] {
+        let duplicate = [visible(1, b"x", a), visible(1, b"y", b)];
+        assert_eq!(
+            CrateShardSplit::build_in(&duplicate, &[], Global).unwrap_err(),
+            ShardError::DuplicateItem(ItemKey(1))
+        );
+    }
+    let items = [visible(1, b"a", PublicApi), visible(2, b"b", PublicApi)];
+    let imports = [
+        dependency(ContentId([1; 32]), 1),
+        ShardImportEntry { local_slot: 8, ..dependency(ContentId([2; 32]), 2) },
+    ];
+    let repeated = [imports[0], imports[1], imports[0]];
+    assert_eq!(
+        CrateShardSplit::build_in(&items, &repeated, Global).unwrap_err(),
+        ShardError::DuplicateImport
+    );
+    let split = CrateShardSplit::build_in(&items, &imports, Global).unwrap();
+    let bytes = split.api.as_bytes();
+    let mut bad = bytes.to_vec_in(Global);
+    bad[bytes.len() - 1] ^= 1;
+    seal_frame(&mut bad, CONTRACT_API_SHARD).unwrap();
+    assert_eq!(ApiShardView::from_bytes(&bad).unwrap_err(), ShardError::Checksum);
+
+    let rows = split.api.view().header().delta_table_off as usize;
+    bad.copy_from_slice(bytes);
+    let body = &mut bad[FRAME_LEN..];
+    let second = HEADER + (rows - HEADER) / 2;
+    body.copy_within(HEADER..second, second);
+    let hash = checksum(body);
+    body[32..HEADER].copy_from_slice(&hash);
+    seal_frame(&mut bad, CONTRACT_API_SHARD).unwrap();
+    assert_eq!(ApiShardView::from_bytes(&bad).unwrap_err(), ShardError::DuplicateImport);
+
+    for (offset, value, error) in [
+        (rows, 2, ShardError::UnsortedKeys),
+        (rows, 3, ShardError::UnsortedKeys),
+        (HEADER, 3, ShardError::UnsortedImports),
+    ] {
+        bad.copy_from_slice(bytes);
+        let body = &mut bad[FRAME_LEN..];
+        body[offset] = value;
+        let hash = checksum(body);
+        body[32..HEADER].copy_from_slice(&hash);
+        seal_frame(&mut bad, CONTRACT_API_SHARD).unwrap();
+        assert_eq!(ApiShardView::from_bytes(&bad).unwrap_err(), error);
+    }
+    bad.copy_from_slice(bytes);
+    seal_frame(&mut bad, CONTRACT_PRIV_SHARD).unwrap();
+    assert_eq!(PrivShardView::from_bytes(&bad).unwrap_err(), ShardError::HeaderBounds);
 }
 
 #[test]

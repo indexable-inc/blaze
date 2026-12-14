@@ -541,7 +541,7 @@ fn lexical<'w, N: Name, W: World<N>>(
 }
 
 /// `name` in `source` (a module, through its globs, or an enum).
-fn in_source<N: Name, W: World<N>>(
+pub(crate) fn in_source<N: Name, W: World<N>>(
     world: &W,
     source: Def,
     ns: Namespace,

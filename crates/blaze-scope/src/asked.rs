@@ -52,7 +52,7 @@ pub enum Kind {
     TextualEntry = 2,
     /// `Read::TextualOut`: what a `#[macro_use]` on a module carries out.
     TextualOut = 3,
-    /// A macro's source, read to expand a call of it or for a derive's helpers.
+    /// A macro's source (subtag 0) or its persisted effect (subtag 1).
     Macro = 4,
     /// A name looked up through globs ([`Built::lookup`]): the std prelude's path.
     Lookup = 5,
@@ -77,6 +77,15 @@ pub(crate) struct Question<'a> {
 }
 
 impl<'a> Question<'a> {
+    /// A macro's body can stay fixed while a helper it calls changes effect.
+    /// Macro questions have no namespace, so that byte selects the field read.
+    pub(crate) fn macro_effect(def: ItemKey, effect: Option<blaze_zir::nested::MacroEffect>) -> Question<'a> {
+        let mut h = answer_hasher(Kind::Macro);
+        // The first byte of a source digest is 0 or 1. Effects occupy 0..=3.
+        h.update(&[2, effect.map_or(4, crate::macro_effect::encode_effect)]);
+        Question { kind: Kind::Macro, module: def, ns: 1, name: "", answer: h.finish() }
+    }
+
     /// Direct own-binding hit in `module`'s binding table (no glob edge walked): recorded as
     /// [`Kind::Name`] so both `BZRL` replay and per-symbol dependency summaries depend ONLY on
     /// `(module, ns, name)` and never widen to a module-wide/glob read.
@@ -444,8 +453,9 @@ struct Bytes<'s> {
 
 impl<'s> Bytes<'s> {
     fn take(&mut self, n: usize, what: &'static str) -> Result<&'s [u8], ReadListError> {
-        let part = self.bytes.get(self.at..self.at + n).ok_or(ReadListError::Short(what))?;
-        self.at += n;
+        let end = self.at.checked_add(n).ok_or(ReadListError::Short(what))?;
+        let part = self.bytes.get(self.at..end).ok_or(ReadListError::Short(what))?;
+        self.at = end;
         Ok(part)
     }
 
@@ -471,6 +481,11 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
     }
     let here = CrateItemKey(r.id("the crate's key")?);
     let n = r.u32("the handed count")?;
+    // Each handed crate needs a 32-byte key and a 32-byte exports digest.
+    // Bound the count before reserving, without multiplying an untrusted u32.
+    if n > (bytes.len() - r.at) / 64 {
+        return Err(ReadListError::Short("the handed crates"));
+    }
     let mut slots: AVec<'a, Option<Dep<'a>>> = AVec::with_capacity_in(n, alloc);
     let mut index = AVec::with_capacity_in(n, alloc);
     let mut by_prefix = HashMap::new_in(alloc);
@@ -497,6 +512,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
         let at = r.at;
         let head = r.take(4, "a question's kind")?;
         let kind = *Kind::ALL.get(head[0] as usize).ok_or(ReadListError::BadByte { at, what: "a byte that is no question kind" })?;
+        let ns_at = at + 1;
         let ns_byte = head[1];
         let len = r.u32("a question's name length")?;
         let module = ItemKey(r.id("a question's module")?);
@@ -508,13 +524,17 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
         if kind != Kind::Lookup && !moved.contains(&prefix) {
             continue;
         }
-        let ns = || Namespace::from_byte(ns_byte).ok_or(ReadListError::BadByte { at, what: "a byte that is no namespace" });
+        let ns = || Namespace::from_byte(ns_byte).ok_or(ReadListError::BadByte { at: ns_at, what: "a byte that is no namespace" });
         let answer = match kind {
             Kind::Name => Some(own_digest(check.answer(kind, Read::Name { module, ns: ns()?, name }, here)?)),
             Kind::Globs => Some(own_digest(check.answer(kind, Read::Globs { module }, here)?)),
             Kind::TextualEntry => Some(own_digest(check.answer(kind, Read::TextualEntry { module }, here)?)),
             Kind::TextualOut => Some(own_digest(check.answer(kind, Read::TextualOut { module }, here)?)),
-            Kind::Macro => Some(macro_digest(built.of(module).and_then(|d| d.macro_of(module)))),
+            Kind::Macro => match ns_byte {
+                0 => Some(macro_digest(built.of(module).and_then(|d| d.macro_of(module)))),
+                1 => Some(Question::macro_effect(module, built.of(module).and_then(|d| d.macro_effect(module))).answer),
+                _ => return Err(ReadListError::BadByte { at: ns_at, what: "unknown macro question" }),
+            },
             Kind::Lookup => Some(Question::lookup(module, ns()?, name, built.lookup(module, ns()?, name, alloc), alloc).answer),
             Kind::Shadow => Some(Question::shadow(module, ns()?, name, crate::crate_scope::dep_may_shadow(&built, module, ns()?, name)).answer),
             Kind::Crate => built.of(module).map(|d| crate_digest(d, alloc)),
@@ -648,7 +668,7 @@ pub enum DepExportRead {
     /// Structural module/glob/textual read (`Kind::Globs`, `Kind::Lookup`, `Kind::TextualEntry`,
     /// `Kind::TextualOut`) on `module`.
     Module { crate_prefix: [u8; 8], module: ItemKey },
-    /// Macro definition source read (`Kind::Macro`) for `def`.
+    /// Macro definition source or effect read (`Kind::Macro`) for `def`.
     Macro { crate_prefix: [u8; 8], def: ItemKey },
     /// Handed crate header/reach facts (`Kind::Crate`) for `crate_prefix`.
     CrateFacts { crate_prefix: [u8; 8] },
@@ -717,6 +737,56 @@ mod dep_read_tests {
         bytes[0] = prefix;
         bytes[16] = id;
         ItemKey(ContentId(bytes))
+    }
+
+    #[test]
+    fn replay_rejects_overflowing_ranges_and_impossible_counts() {
+        let mut cursor = Bytes { bytes: &[0], at: 1 };
+        assert!(matches!(cursor.take(usize::MAX, "name"), Err(ReadListError::Short("name"))));
+        assert_eq!(cursor.at, 1);
+
+        let heap = blaze_own::testing::heap();
+        let mut read = encode_handed(CrateItemKey(key(1, 0).0), &[], heap.alloc());
+        read[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            check(&read, &|_| panic!("invalid count reached dependency lookup"), heap.alloc()),
+            Err(ReadListError::Short("the handed crates"))
+        ));
+    }
+
+    #[test]
+    fn replay_checks_the_effect_even_when_the_macro_source_is_unchanged() {
+        use crate::crate_scope::{Form, hand};
+        use crate::scope_record::{Parts, write};
+        use blaze_zir::nested::MacroEffect;
+
+        let frame = crate::tests::SyncFrame::new();
+        let bump = frame.bump();
+        let alloc = bump.alloc();
+        let root = key(1, 0);
+        let owner = CrateItemKey(root.0);
+        let def = key(1, 1);
+        let src = MacroSrc {
+            name: "outer", module: root, export: true, local_inner: false, dollar_crate: None,
+            body: MacroBody::Rules("() => { $crate::helper!() }"),
+        };
+        let asked = Asked::new_in(bump);
+        asked.ask_macro(def, Some(src));
+        asked.push(Question::macro_effect(def, Some(MacroEffect::NONE)));
+        let read = encode(CrateItemKey(key(2, 0).0), &[(owner, ContentId([0; 32]))], &asked.take(), alloc);
+        for effect in [MacroEffect::NONE, MacroEffect::ANY] {
+            let effects = [(def, effect)];
+            let parts = Parts {
+                key: owner, root, edition: Edition::E2021, proc_key: None, errored: false, name: "dep",
+                reaches: &[], modules: &[], enums: &[], macros: &[(def, src)], macro_effects: Some(&effects),
+            };
+            let bytes = crate::resolve::aligned(&write(&parts, alloc).expect("scope"), bump);
+            for form in [Form::InPlace, Form::Heap] {
+                let dep = hand(form, bytes, bump).expect("dependency");
+                let stale = check(&read, &|_| Some(Some((0, ContentId([1; 32]), dep))), alloc).expect("replay");
+                assert_eq!(stale.is_some(), effect != MacroEffect::NONE, "{form:?}");
+            }
+        }
     }
 
     #[test]

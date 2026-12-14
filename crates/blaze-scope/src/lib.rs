@@ -67,6 +67,8 @@ pub mod names_cells;
 pub mod names_record;
 pub mod package_path;
 pub mod prepares;
+pub mod public_api;
+pub use public_api::PublicApiSlice;
 mod read;
 pub mod refused;
 pub mod resolve;
