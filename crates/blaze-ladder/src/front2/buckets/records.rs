@@ -786,7 +786,7 @@ fn checker_shape(shape: SelfShape) -> Result<Option<Shape>, ()> {
 /// writes.
 pub fn row_answers(shape: SelfShape, asked: Shape) -> bool {
     match checker_shape(shape) {
-        Ok(filed) => negative_fits(filed, asked),
+        Ok(filed) => fits(filed, asked),
         Err(()) => false,
     }
 }

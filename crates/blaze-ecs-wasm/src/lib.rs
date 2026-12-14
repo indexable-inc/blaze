@@ -15,10 +15,6 @@
     unsafe,
     reason = "wasm32 C-ABI boundary and freestanding linear-memory allocator over wasm32::memory_grow"
 )]
-#![allow(
-    unsafe_code,
-    reason = "C-ABI raw pointer exports and freestanding wasm32 linear-memory allocator"
-)]
 
 pub mod shaders;
 
@@ -26,7 +22,9 @@ use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::{self, NonNull};
 
 use blaze_ecs::ui::ExplorerApp;
-use blaze_own::{Box as OwnBox, String as OwnString};
+#[cfg(target_arch = "wasm32")]
+use blaze_own::Erased;
+use blaze_own::{Alloc, Box as OwnBox, String as OwnString};
 
 #[cfg(all(target_arch = "wasm32", not(test)))]
 #[panic_handler]
@@ -41,6 +39,7 @@ fn wasm_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 const HEADER_BYTES: usize = 16;
 const NUM_CLASSES: usize = 20; // 16B .. 8MiB power-of-two size classes
 const MIN_CLASS_SHIFT: u32 = 4; // 16 bytes
+#[cfg(target_arch = "wasm32")]
 const WASM_PAGE_BYTES: usize = 65_536;
 
 #[repr(C)]
@@ -58,6 +57,13 @@ struct ArenaState {
 /// Copy-able handle to a per-instance freestanding WASM linear-memory arena (`zero statics`).
 #[derive(Clone, Copy)]
 pub struct WasmAlloc(*mut ArenaState);
+
+#[cfg(target_arch = "wasm32")]
+#[repr(C)]
+struct ArenaRoot {
+    state: ArenaState,
+    erased: Erased<WasmAlloc>,
+}
 
 fn size_to_class(total: usize) -> Option<(usize, usize)> {
     let mut cls = 0usize;
@@ -81,7 +87,7 @@ fn grow_arena(st: &mut ArenaState, need: usize) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         let pages = need.div_ceil(WASM_PAGE_BYTES).max(4);
-        let prev = core::arch::wasm32::memory_grow(0, pages);
+        let prev = core::arch::wasm32::memory_grow::<0>(pages);
         if prev == usize::MAX {
             return false;
         }
@@ -98,34 +104,43 @@ fn grow_arena(st: &mut ArenaState, need: usize) -> bool {
     }
 }
 
-fn new_arena_ptr() -> *mut ArenaState {
+fn new_arena() -> Option<(WasmAlloc, Alloc<'static>)> {
     #[cfg(target_arch = "wasm32")]
     {
         let pages = 8usize;
-        let prev = core::arch::wasm32::memory_grow(0, pages);
-        if prev == usize::MAX {
-            return ptr::null_mut();
+        let prev = core::arch::wasm32::memory_grow::<0>(pages);
+        let base = prev.checked_mul(WASM_PAGE_BYTES)?;
+        if base == 0 || base % core::mem::align_of::<ArenaRoot>() != 0 {
+            return None;
         }
-        let base = prev.saturating_mul(WASM_PAGE_BYTES);
         let end = base.saturating_add(pages.saturating_mul(WASM_PAGE_BYTES));
-        let st_ptr: *mut ArenaState = ptr::with_exposed_provenance_mut(base);
-        let first_free = match align_up(base.saturating_add(core::mem::size_of::<ArenaState>()), HEADER_BYTES) {
-            Some(v) => v,
-            None => return ptr::null_mut(),
-        };
-        // SAFETY: freshly grown wasm32 linear memory region `[base, end)`.
+        let root_end = base.checked_add(core::mem::size_of::<ArenaRoot>())?;
+        let first_free = align_up(root_end, HEADER_BYTES)?;
+        if first_free > end {
+            return None;
+        }
+        let root: *mut ArenaRoot = ptr::with_exposed_provenance_mut(base);
+        // SAFETY: the aligned root fits in freshly grown memory. WASM growth preserves
+        // linear addresses, and the bump allocator skips the root permanently. Only the
+        // whole initialized Erased field is shared for the instance lifetime. Its pointer
+        // targets the disjoint state field, mutated only by the single-threaded allocator.
         unsafe {
-            st_ptr.write(ArenaState {
+            let state = &raw mut (*root).state;
+            let erased = &raw mut (*root).erased;
+            state.write(ArenaState {
                 free_lists: [ptr::null_mut(); NUM_CLASSES],
                 bump_ptr: first_free,
                 bump_end: end,
             });
+            let alloc = WasmAlloc(state);
+            erased.write(Erased::new(alloc));
+            let provider: &'static Erased<WasmAlloc> = &*erased;
+            Some((alloc, provider.handle()))
         }
-        st_ptr
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        ptr::null_mut()
+        None
     }
 }
 
@@ -198,6 +213,7 @@ unsafe impl Allocator for WasmAlloc {
         let st = unsafe { &mut *self.0 };
         let Some(head_slot) = st.free_lists.get_mut(cls) else { return };
         let node: *mut FreeNode = ptr::with_exposed_provenance_mut(base_addr);
+        // SAFETY: the caller relinquished this aligned block, large enough for a FreeNode.
         unsafe {
             (*node).next = *head_slot;
         }
@@ -212,10 +228,25 @@ unsafe impl Allocator for WasmAlloc {
 /// Opaque WASM Explorer handle owning its arena and client-side relational [`blaze_ecs::World`].
 pub struct Handle {
     alloc: WasmAlloc,
-    app: ExplorerApp<WasmAlloc>,
+    capability: Alloc<'static>,
+    app: ExplorerApp<'static>,
     wgsl_buf: OwnString<WasmAlloc>,
     out_ptr: *const u8,
-    out_len: usize,
+}
+
+impl Handle {
+    // A null check needs only a shared pointer. Passing *mut Handle to a generic
+    // *mut T receiver would expose the linear app to an unmarked mutable input.
+    fn is_null(h: *const Self) -> bool {
+        h.is_null()
+    }
+
+    #[blaze::consumes]
+    fn free(self) {
+        with alloc = self.capability {
+            self.app.free();
+        }
+    }
 }
 
 unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
@@ -230,27 +261,28 @@ unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 /// Create a new Explorer handle backed by a fresh per-handle WASM arena and relational `World`.
 #[unsafe(no_mangle)]
 pub extern "C" fn explorer_new() -> *mut Handle {
-    let arena = new_arena_ptr();
-    if arena.is_null() {
+    let Some((alloc, capability)) = new_arena() else {
         return ptr::null_mut();
-    }
-    let alloc = WasmAlloc(arena);
-    let Ok(app) = ExplorerApp::new_in(alloc) else {
+    };
+    let Ok(app) = (with alloc = capability { ExplorerApp::new() }) else {
         return ptr::null_mut();
     };
     let boxed = OwnBox::try_new_in(
         Handle {
             alloc,
+            capability,
             app,
             wgsl_buf: OwnString::new_in(alloc),
             out_ptr: ptr::null(),
-            out_len: 0,
         },
         alloc,
     );
     match boxed {
         Ok(b) => OwnBox::into_raw_with_allocator(b).0,
-        Err(_) => ptr::null_mut(),
+        Err(refused) => {
+            refused.value.free();
+            ptr::null_mut()
+        }
     }
 }
 
@@ -260,9 +292,10 @@ pub extern "C" fn explorer_new() -> *mut Handle {
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_alloc(h: *mut Handle, len: usize) -> *mut u8 {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return ptr::null_mut();
     }
+    // SAFETY: the caller supplied a live handle and its allocator is Copy.
     let alloc = unsafe { (*h).alloc };
     let Ok(layout) = Layout::from_size_align(len.max(1), 8) else {
         return ptr::null_mut();
@@ -279,10 +312,11 @@ pub unsafe extern "C" fn explorer_alloc(h: *mut Handle, len: usize) -> *mut u8 {
 /// `h` from `explorer_new`; `ptr` and `len` must match a single prior `explorer_alloc(h, len)` call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_free(h: *mut Handle, ptr: *mut u8, len: usize) {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return;
     }
     let Some(nn) = NonNull::new(ptr) else { return };
+    // SAFETY: the caller supplied a live handle and its allocator is Copy.
     let alloc = unsafe { (*h).alloc };
     if let Ok(layout) = Layout::from_size_align(len.max(1), 8) {
         // SAFETY: matches `explorer_alloc`.
@@ -296,40 +330,52 @@ pub unsafe extern "C" fn explorer_free(h: *mut Handle, ptr: *mut u8, len: usize)
 /// `h` must be from `explorer_new` and dropped at most once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_drop(h: *mut Handle) {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return;
     }
+    // SAFETY: the caller supplied a live handle and its allocator is Copy.
     let alloc = unsafe { (*h).alloc };
     // SAFETY: `h` was created by `OwnBox::into_raw_with_allocator` with `alloc`.
-    drop(unsafe { OwnBox::from_raw_in(h, alloc) });
+    let boxed = unsafe { OwnBox::from_raw_in(h, alloc) };
+    OwnBox::into_inner(boxed).free();
 }
 
 /// Load a `/api/world` JSON snapshot into the client-side relational ECS. Returns `1` on success.
 ///
 /// # Safety
-/// `h` from `explorer_new`; `ptr..ptr+len` readable.
+/// `h` from `explorer_new`. For nonempty input, `ptr..ptr+len` must be a live, readable
+/// `explorer_alloc` buffer disjoint from the handle and app state.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_load_world(h: *mut Handle, ptr: *const u8, len: usize) -> i32 {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return 0;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
+    // SAFETY: the input contract keeps this buffer readable and separate from the app.
     let bytes = unsafe { slice_from_raw(ptr, len) };
-    if handle.app.load_world_json(bytes) { 1 } else { 0 }
+    with alloc = handle.capability {
+        i32::from(handle.app.load_world_json(bytes))
+    }
 }
 
 /// Apply a JSON UI action to the client-side relational ECS. Returns `1` if handled.
 ///
 /// # Safety
-/// `h` from `explorer_new`; `ptr..ptr+len` readable.
+/// `h` from `explorer_new`. For nonempty input, `ptr..ptr+len` must be a live, readable
+/// `explorer_alloc` buffer disjoint from the handle and app state.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_action(h: *mut Handle, ptr: *const u8, len: usize) -> i32 {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return 0;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
+    // SAFETY: the input contract keeps this buffer readable and separate from the app.
     let bytes = unsafe { slice_from_raw(ptr, len) };
-    if handle.app.apply_action_json(bytes) { 1 } else { 0 }
+    with alloc = handle.capability {
+        i32::from(handle.app.apply_action_json(bytes))
+    }
 }
 
 /// Render sidebar HTML into the handle's output buffer, returning its byte length.
@@ -338,16 +384,16 @@ pub unsafe extern "C" fn explorer_action(h: *mut Handle, ptr: *const u8, len: us
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_render_sidebar(h: *mut Handle) -> usize {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return 0;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
-    let ptr_len = {
+    let ptr_len = with alloc = handle.capability {
         let s = handle.app.render_sidebar();
         (s.as_ptr(), s.len())
     };
     handle.out_ptr = ptr_len.0;
-    handle.out_len = ptr_len.1;
     ptr_len.1
 }
 
@@ -357,16 +403,16 @@ pub unsafe extern "C" fn explorer_render_sidebar(h: *mut Handle) -> usize {
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_render_main(h: *mut Handle) -> usize {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return 0;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
-    let ptr_len = {
+    let ptr_len = with alloc = handle.capability {
         let s = handle.app.render_main();
         (s.as_ptr(), s.len())
     };
     handle.out_ptr = ptr_len.0;
-    handle.out_len = ptr_len.1;
     ptr_len.1
 }
 
@@ -376,16 +422,16 @@ pub unsafe extern "C" fn explorer_render_main(h: *mut Handle) -> usize {
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_render_status(h: *mut Handle) -> usize {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return 0;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
-    let ptr_len = {
+    let ptr_len = with alloc = handle.capability {
         let s = handle.app.render_status_json();
         (s.as_ptr(), s.len())
     };
     handle.out_ptr = ptr_len.0;
-    handle.out_len = ptr_len.1;
     ptr_len.1
 }
 
@@ -395,16 +441,16 @@ pub unsafe extern "C" fn explorer_render_status(h: *mut Handle) -> usize {
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_fit_graph(h: *mut Handle) -> usize {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return 0;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
-    let ptr_len = {
+    let ptr_len = with alloc = handle.capability {
         let s = handle.app.fit_graph_json();
         (s.as_ptr(), s.len())
     };
     handle.out_ptr = ptr_len.0;
-    handle.out_len = ptr_len.1;
     ptr_len.1
 }
 
@@ -414,15 +460,15 @@ pub unsafe extern "C" fn explorer_fit_graph(h: *mut Handle) -> usize {
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_wgsl_edge(h: *mut Handle) -> usize {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return 0;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
     handle.wgsl_buf.clear();
     let _ = shaders::emit_edge_wgsl(&mut handle.wgsl_buf);
     handle.out_ptr = handle.wgsl_buf.as_ptr();
-    handle.out_len = handle.wgsl_buf.len();
-    handle.out_len
+    handle.wgsl_buf.len()
 }
 
 /// Emit WebGPU SDF node WGSL directly from Rust via `gpu::emit::emit_wgsl`.
@@ -431,15 +477,15 @@ pub unsafe extern "C" fn explorer_wgsl_edge(h: *mut Handle) -> usize {
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_wgsl_node(h: *mut Handle) -> usize {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return 0;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
     handle.wgsl_buf.clear();
     let _ = shaders::emit_node_wgsl(&mut handle.wgsl_buf);
     handle.out_ptr = handle.wgsl_buf.as_ptr();
-    handle.out_len = handle.wgsl_buf.len();
-    handle.out_len
+    handle.wgsl_buf.len()
 }
 
 /// Pointer to the latest rendered UTF-8 output buffer.
@@ -451,6 +497,7 @@ pub unsafe extern "C" fn explorer_out_ptr(h: *const Handle) -> *const u8 {
     if h.is_null() {
         ptr::null()
     } else {
+        // SAFETY: the caller keeps the handle live for this shared read.
         unsafe { (*h).out_ptr }
     }
 }
@@ -461,11 +508,14 @@ pub unsafe extern "C" fn explorer_out_ptr(h: *const Handle) -> *const u8 {
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_graph_step(h: *mut Handle, dt: f32) {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     let handle = unsafe { &mut *h };
-    handle.app.step_graph(dt);
+    with alloc = handle.capability {
+        handle.app.step_graph(dt);
+    }
 }
 
 /// Pointer to packed `f32` WebGPU node instances (`8` floats per node).
@@ -477,6 +527,7 @@ pub unsafe extern "C" fn explorer_graph_nodes_ptr(h: *const Handle) -> *const f3
     if h.is_null() {
         ptr::null()
     } else {
+        // SAFETY: the caller keeps the handle live for this shared read.
         unsafe { (*h).app.gpu.nodes.as_ptr() }
     }
 }
@@ -490,6 +541,7 @@ pub unsafe extern "C" fn explorer_graph_nodes_len(h: *const Handle) -> usize {
     if h.is_null() {
         0
     } else {
+        // SAFETY: the caller keeps the handle live for this shared read.
         unsafe { (*h).app.gpu.nodes.len() }
     }
 }
@@ -503,6 +555,7 @@ pub unsafe extern "C" fn explorer_graph_edges_ptr(h: *const Handle) -> *const f3
     if h.is_null() {
         ptr::null()
     } else {
+        // SAFETY: the caller keeps the handle live for this shared read.
         unsafe { (*h).app.gpu.edges.as_ptr() }
     }
 }
@@ -516,6 +569,7 @@ pub unsafe extern "C" fn explorer_graph_edges_len(h: *const Handle) -> usize {
     if h.is_null() {
         0
     } else {
+        // SAFETY: the caller keeps the handle live for this shared read.
         unsafe { (*h).app.gpu.edges.len() }
     }
 }
@@ -529,6 +583,7 @@ pub unsafe extern "C" fn explorer_graph_labels_ptr(h: *const Handle) -> *const u
     if h.is_null() {
         ptr::null()
     } else {
+        // SAFETY: the caller keeps the handle live for this shared read.
         unsafe { (*h).app.gpu.labels.as_ptr() }
     }
 }
@@ -542,6 +597,7 @@ pub unsafe extern "C" fn explorer_graph_labels_len(h: *const Handle) -> usize {
     if h.is_null() {
         0
     } else {
+        // SAFETY: the caller keeps the handle live for this shared read.
         unsafe { (*h).app.gpu.labels.len() }
     }
 }
@@ -555,6 +611,7 @@ pub unsafe extern "C" fn explorer_graph_pick(h: *const Handle, wx: f32, wy: f32,
     if h.is_null() {
         return -1;
     }
+    // SAFETY: the caller keeps the handle live for this shared query.
     unsafe { (*h).app.pick_graph(wx, wy, pad) }
 }
 
@@ -570,9 +627,10 @@ pub unsafe extern "C" fn explorer_graph_drag(
     wy: f32,
     active: i32,
 ) {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     unsafe { (*h).app.drag_graph(slot, wx, wy, active != 0) };
 }
 
@@ -582,8 +640,9 @@ pub unsafe extern "C" fn explorer_graph_drag(
 /// `h` from `explorer_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn explorer_graph_hover(h: *mut Handle, slot: i32) {
-    if h.is_null() {
+    if Handle::is_null(h) {
         return;
     }
+    // SAFETY: this synchronous call has exclusive access to the live guest handle.
     unsafe { (*h).app.hover_graph(slot) };
 }
