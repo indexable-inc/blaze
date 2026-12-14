@@ -416,3 +416,202 @@ fn demand_driven_multifile_edit_discovers_newly_reachable_lib_fn() {
     assert!(edit_errs > 0, "newly reachable app::later_used type error must be caught on edit");
     assert_eq!(edited.bodies_skipped_unreachable, 20, "remaining 20 unused functions must stay skipped");
 }
+
+const BIN: CheckScope<'static> = CheckScope::Bin { package: "app", root: "src/main.rs" };
+
+#[test]
+fn scope_demand_matrix_is_exhaustive() {
+    let test = CheckScope::Test { packages: &["app"], bin: Some("app"), bin_roots: &["src/main.rs"] };
+    let export = CheckScope::Export { package: "app", root: "src/main.rs" };
+    let entry = CheckDemand::ReachableFromEntry {
+        entry_crate: "app",
+        entry_root: "src/main.rs",
+        entry_items: &["main"],
+    };
+    for scope in [CheckScope::Whole, test, BIN, export] {
+        for lints in [CheckLints::Run, CheckLints::Skip] {
+            let expected = match (scope, lints) {
+                (CheckScope::Whole | CheckScope::Test { .. }, CheckLints::Run | CheckLints::Skip)
+                | (CheckScope::Bin { .. } | CheckScope::Export { .. }, CheckLints::Run) => CheckDemand::AllWorkspaceBodies,
+                (CheckScope::Bin { .. } | CheckScope::Export { .. }, CheckLints::Skip) => entry,
+            };
+            assert_eq!(CheckDemand::from_scope(scope, lints), expected, "{scope:?} with {lints:?}");
+        }
+    }
+}
+
+fn single_bin(source: &str) -> (Io, blaze_toolchain::ToolchainId) {
+    let io = Io::simulated(SimWorld::new(141, Limits::USUAL));
+    let toolchain = install_test_shelf(&io);
+    write_file(
+        &io,
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"app\"\npath = \"src/main.rs\"\ntest = false\n",
+    );
+    write_file(&io, "Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    write_file(&io, "src/main.rs", source);
+    (io, toolchain)
+}
+
+const CHAIN: &str = "\
+fn main() { helper(); }
+fn helper() { leaf(); }
+fn leaf() {}
+fn unused() { other(); }
+fn other() {}
+";
+
+// Observe the production planner and scheduler on the simulated check's coordinator thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Observe {
+    Plan,
+    Schedule,
+}
+
+std::thread_local! {
+    static OBSERVE: core::cell::Cell<Option<Observe>> = const { core::cell::Cell::new(None) };
+}
+
+fn check_chain(observe: Observe) {
+    let (io, toolchain) = single_bin(CHAIN);
+    OBSERVE.set(Some(observe));
+    let (errors, checked) = run_check_opts(&io, toolchain, BIN, true, None);
+    assert!(OBSERVE.take().is_none(), "check did not visit the requested planning step");
+    assert_eq!((errors, checked.failures), (0, 0));
+    assert_eq!((checked.bodies_checked, checked.bodies_skipped_unreachable), (3, 2));
+}
+
+fn chain_names(planned: &[blaze_engine::Planned]) -> [(blaze_drive::Name, blaze_drive::Name); 5] {
+    let file = planned.iter().find(|p| p.name.kind == blaze_drive::Kind::BodyCheck).expect("chain body").file;
+    let signatures = crate::signature::SignatureFile::new(b"src/main.rs");
+    let frame = Frame::new(bstd::mem::Tag::Query).expect("outline frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let outline = blaze_zir::file_items::outline(CHAIN, blaze_surface::Edition::E2024, erased.handle());
+    ["main", "helper", "leaf", "unused", "other"].map(|name| {
+        let item = outline.items().iter().find(|item| {
+            item.kind() == blaze_surface::ItemKind::Function
+                && item.name.is_some_and(|range| item.text(CHAIN, range) == name)
+                && crate::work::checked_body(&outline, item).is_some()
+        }).expect("named function with a body task");
+        (
+            crate::work::body_name(file, &outline, item, CHAIN),
+            signatures.entry(&outline, item, CHAIN),
+        )
+    })
+}
+
+pub(in crate::engine_check) fn observe_schedule(
+    schedule: &super::super::schedule::Schedule,
+    planned: &[blaze_engine::Planned],
+) {
+    if OBSERVE.get() != Some(Observe::Schedule) || !planned.iter().any(|p| p.name.kind == blaze_drive::Kind::BodyCheck) {
+        return;
+    }
+    OBSERVE.set(None);
+    for (at, (body, signature)) in chain_names(planned).into_iter().enumerate() {
+        assert_eq!(schedule.reachable(body), at < 3, "body {at}");
+        assert_eq!(schedule.reachable(signature), at < 3, "signature {at}");
+    }
+    for kind in [blaze_drive::Kind::CrateScope, blaze_drive::Kind::ImplBucket] {
+        assert!(planned.iter().any(|p| p.name.kind == kind && schedule.reachable(p.name)), "missing {kind:?}");
+    }
+}
+
+#[test]
+fn reachable_marks_transitive_body_tasks_and_prerequisites() {
+    check_chain(Observe::Schedule);
+}
+
+pub(in crate::engine_check) fn observe_plan(
+    plan: &super::super::demand::DemandPlan<'_>,
+    planned: &[blaze_engine::Planned],
+) {
+    if OBSERVE.get() != Some(Observe::Plan) || !planned.iter().any(|p| p.name.kind == blaze_drive::Kind::BodyCheck) {
+        return;
+    }
+    OBSERVE.set(None);
+    let chain = chain_names(planned);
+    assert_eq!(plan.roots.as_slice(), &[chain[0].0]);
+    assert_eq!(plan.reachable.len(), 3);
+    assert_eq!(plan.deferred.len(), 2);
+    assert!(plan.reachable.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(plan.deferred.windows(2).all(|pair| pair[0].name < pair[1].name));
+    assert_eq!(planned.iter().filter(|p| p.name.kind == blaze_drive::Kind::BodyCheck).count(), chain.len());
+    for (at, (body, _)) in chain.into_iter().enumerate() {
+        assert!(planned.iter().any(|p| p.name == body));
+        assert_eq!(plan.reachable.contains(&body), at < 3);
+        assert_eq!(plan.deferred.iter().any(|d| d.name == body), at >= 3);
+    }
+    for deferred in &plan.deferred {
+        assert_eq!(deferred.reason, super::super::demand::DeferredReason::ColdTarget);
+        let original = planned.iter().find(|p| p.name == deferred.name).expect("deferred task");
+        assert_eq!((deferred.file, deferred.source), (original.file, original.source));
+    }
+}
+
+#[test]
+fn reachable_deferred_set_is_disjoint_and_complete() {
+    check_chain(Observe::Plan);
+}
+
+const DEAD_ERROR: &str = "fn broken() -> u32 { true }\nfn main() {}\n";
+
+#[test]
+fn reachable_skips_dead_type_error_all_reports_it() {
+    let (io, toolchain) = single_bin(DEAD_ERROR);
+    let (errors, start) = run_check_opts(&io, toolchain, BIN, true, None);
+    assert_eq!((errors, start.failures, start.bodies_skipped_unreachable), (0, 0, 1));
+    let (errors, all) = run_check_opts(&io, toolchain, CheckScope::Whole, false, None);
+    assert!(errors > 0, "whole check must diagnose broken's return type");
+    assert_eq!(all.bodies_skipped_unreachable, 0);
+}
+
+#[test]
+fn reachable_reports_newly_live_error_after_edit() {
+    let (io, toolchain) = single_bin(DEAD_ERROR);
+    let (errors, start) = run_check_opts(&io, toolchain, BIN, true, None);
+    assert_eq!((errors, start.failures, start.bodies_skipped_unreachable), (0, 0, 1));
+    io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+    write_file(&io, "src/main.rs", &DEAD_ERROR.replace("main() {}", "main() { let _ = broken(); }"));
+    let (errors, edited) = run_check_opts(&io, toolchain, BIN, true, None);
+    assert!(!edited.certified);
+    assert!(errors > 0, "adding only the call must expose broken's return type");
+    assert_eq!(edited.bodies_skipped_unreachable, 0);
+}
+
+#[test]
+fn all_never_reuses_incomplete_reachable_certificate() {
+    let (io, toolchain) = single_bin(CHAIN);
+    let (errors, start) = run_check_opts(&io, toolchain, BIN, true, None);
+    assert_eq!((errors, start.failures, start.bodies_skipped_unreachable), (0, 0, 2));
+    let (errors, repeat) = run_check_opts(&io, toolchain, BIN, true, None);
+    assert_eq!((errors, repeat.failures, repeat.certified), (0, 0, true));
+    // Keep the exact same target and source. Running lints switches demand to all bodies.
+    let (errors, all) = run_check_opts(&io, toolchain, BIN, false, None);
+    assert_eq!((errors, all.failures), (0, 0));
+    assert!(!all.certified);
+    assert_eq!((all.bodies_checked, all.bodies_skipped_unreachable), (2, 0));
+}
+
+#[test]
+fn all_checks_deferred_bodies_in_unchanged_files_when_entry_is_edited() {
+    let (io, toolchain) = single_bin("fn main() { let _ = app::used(); }\n");
+    let library = "pub fn used() -> u32 { 1 }\npub fn broken() -> u32 { true }\n";
+    write_file(&io, "src/lib.rs", library);
+    let (errors, start) = run_check_opts(&io, toolchain, BIN, true, None);
+    assert_eq!((errors, start.failures), (0, 0));
+    assert_eq!((start.bodies_checked, start.bodies_skipped_unreachable), (2, 1));
+
+    // The entry edit leaves the call graph intact. Only widening the demand can expose broken.
+    io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+    write_file(&io, "src/main.rs", "fn main() { let _ = app::used() + 1; }\n");
+    let (errors, all) = run_check_opts(&io, toolchain, BIN, false, None);
+    assert!(!all.certified);
+    assert_eq!(all.bodies_skipped_unreachable, 0);
+    assert!(errors > 0, "the prior reachable answer omitted broken in the unedited library");
+
+    io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+    write_file(&io, "src/lib.rs", &library.replace("true", "2"));
+    let (errors, repaired) = run_check_opts(&io, toolchain, BIN, false, None);
+    assert_eq!((errors, repaired.failures), (0, 0), "repairing only broken must clear the error");
+}

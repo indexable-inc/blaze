@@ -890,7 +890,6 @@ const SOLVE_FRAME: usize = SCOPE_FRAME / 4;
 /// the peak is now the larger of the two solves. Each half under its own `unwinding`, so a
 /// panic or a frame it outgrows is this crate's verdict line, never the crate's job (rule 20).
 /// The span is the proof it ran (rule 61).
-#[allow(clippy::too_many_arguments, reason = "the crate job's parts the differential reads, each named")]
 fn blocks_differential(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -1026,12 +1025,9 @@ fn resolve_metered(
         SinglePass::Done(resolution) => resolution,
         SinglePass::NeedModulesSections { d189 } => {
             debug_assert!(job.block_scopes == blaze_scope::surface::BlockScopes::Bodies);
-            // The crate has held bodies (`!done.names.bodies.is_empty()`): we already encoded its
-            // D189 sidecar (`BZHB` v2, `BZMT` v5, and `ItemsRecord` v21 with `MacroEffect`s) from
-            // the `BlockScopes::Bodies` pass. Emit Sections 2/3 under `BlockScopes::Modules` in a
-            // dedicated frame until `blaze-ladder` wires `BodyFrame::body_scopes` into
-            // `Locals::read_body_scopes` (so `front2::scope_table::direct_name_in` never hits
-            // `LocalGap` on block-local items).
+            // blaze_scope::resolve::blocks_of either holds a body (D189) or enters its items
+            // into the crate's scopes (Sections 2/3). BodyFrame can read the held scopes, but
+            // omitting those items from the primary records would change their bytes and cells.
             let mod_frame = match Frame::with_reserve(SCOPE_FRAME, Tag::Nameres) {
                 Ok(f) => f,
                 Err(error) => {
@@ -1067,7 +1063,6 @@ enum SinglePass {
     NeedModulesSections { d189: Option<crate::engine_names::D189Sidecar> },
 }
 
-#[expect(clippy::too_many_arguments, reason = "single crate-scope resolve pass inputs, each named")]
 fn resolve_single_pass(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -1145,6 +1140,8 @@ fn resolve_single_pass(
             block_scopes,
             outlines: shared_prepares.and_then(SharedPrepares::outlines),
         };
+        #[cfg(test)]
+        tests::SOLVES.with(|count| count.set(count.get() + 1));
         let solved = crate::work::unwinding(|| match shared_prepares {
             Some(shared) => resolve_crate_verified_with(&job.input, job.deps, job.sysroot, &par_texts, job.at, &par, shared.prepares(), resolve_opts, bump),
             None => {
@@ -1526,6 +1523,80 @@ pub(crate) fn hand_payload(resolved: &mut Resolved, made: &mut Made<'_>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::sysroot_given;
+
+    std::thread_local! {
+        pub(super) static SOLVES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn bodies_keeps_module_payload_and_only_resolves_again_for_held_items() {
+        use blaze_scope::surface::BlockScopes;
+        use bstd::fs::{Content, Durable};
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::path::Path;
+
+        for (src, held) in [
+            ("#![no_core]\npub fn outer() { let _ = 1; }\n", false),
+            ("#![no_core]\npub fn outer() { struct Local; let _ = Local; }\n", true),
+        ] {
+            let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
+            let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("context");
+            let root = io.fs().expect("fs").root();
+            root.publish(&cx, &Path::new("lib.rs").expect("path"), Content::bytes(src.as_bytes()), Durable::No).expect("source");
+            let clock = io.clock().expect("clock");
+            let run = |block_scopes, expected: usize| {
+                let job = super::ScopeJob {
+                    workers: core::num::NonZeroU32::MIN,
+                    kept: blaze_own::testing::heap().shared(),
+                    at: 0,
+                    member: true,
+                    input: super::CrateInput {
+                        key: super::CrateItemKey(blaze_ids::ContentId::of("d189-test-crate", b"demo")),
+                        name: "demo",
+                        root: "/0/lib.rs",
+                        shown_from: "/0/",
+                        edition: blaze_surface::Edition::E2021,
+                        features: &[], deps: &[], cfg: &[],
+                        implicit: blaze_unit_graph::Implicit {
+                            std: blaze_unit_graph::StdIs::Rust,
+                            prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
+                            proc_macro: false,
+                            entry: false,
+                        },
+                        script: None,
+                    },
+                    deps: &[],
+                    sysroot: super::Sysroot::default(),
+                    packs: crate::job_texts::Packs::Open(&[]),
+                    corrected: &[],
+                    env: None,
+                    procs: None,
+                    oracle: super::NamesOracle::Off,
+                    clock: &clock,
+                    board: None,
+                    block_scopes,
+                };
+                let frame = super::Frame::with_reserve(super::SCOPE_FRAME, super::Tag::Nameres).expect("scope frame");
+                SOLVES.with(|count| count.set(0));
+                let (answer, _) = super::resolve(&cx, &root, &job, &frame);
+                SOLVES.with(|count| assert_eq!(count.get(), expected, "{block_scopes:?}: {src}"));
+                match answer {
+                    super::Resolution::Made { resolved, ok, d189, .. } => {
+                        assert!(ok, "{:?}", resolved.failed);
+                        (resolved, d189)
+                    }
+                    super::Resolution::Need(keys) => panic!("unexpected dependency count {}", keys.len()),
+                    super::Resolution::Panicked { words, .. } => panic!("{words}"),
+                }
+            };
+            let (baseline, none) = run(BlockScopes::Modules, 1);
+            assert!(none.is_none());
+            let (actual, sidecar) = run(BlockScopes::Bodies, if held { 2 } else { 1 });
+            assert_eq!(sidecar.expect("D189").held_count, u32::from(held));
+            assert_eq!(actual.payload.as_slice(), baseline.payload.as_slice());
+            assert_eq!(actual.out, baseline.out);
+        }
+    }
 
     /// The real shelf's rows as the cutter writes them (blaze_toolchain::implied
     /// `crate_facts`): `core` (`#![no_core]`) names nothing; `alloc` (`#![no_std]`) core; `std`
