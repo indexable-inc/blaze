@@ -24,8 +24,9 @@ use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Range, UintTy}
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
 use crate::rules::args_inline::{PodAttrKind, TypedFinding};
+use crate::rules::{AdtMarker, HeaderPolicy, has_adt_marker};
 use crate::ty::{TyView, TypeCtx};
-use crate::world::{AdtKind, DiscrRepr, Field, ImplPolarity, Reads, Shape, TypeAttrs, World};
+use crate::world::{AdtKind, DiscrRepr, Field, Reads, TypeAttrs, World};
 
 /// Maximum ADT/compound nesting depth during layout traversal (Rule 18).
 pub const MAX_WALK_DEPTH: usize = 32;
@@ -726,8 +727,14 @@ fn open_adt_node<'a, 'w, W: World>(
         return Ok(Err(PodCheckError::MissingWorldData { adt: Some(adt) }));
     };
 
-    let has_drop = adt_has_drop_in(reads, adt)?;
-    let has_interior_mut = attrs.is_interior_mut() || adt_has_negative_freeze_in(reads, adt)?;
+    let has_drop = match reads.lang_item(LangItem::Drop)? {
+        Some(tr) => has_adt_marker(reads, adt, AdtMarker::Drop(tr), HeaderPolicy::Pod)?,
+        None => false,
+    };
+    let has_interior_mut = attrs.is_interior_mut() || match reads.lang_item(LangItem::Freeze)? {
+        Some(tr) => has_adt_marker(reads, adt, AdtMarker::NegativeFreeze(tr), HeaderPolicy::Pod)?,
+        None => false,
+    };
     let packed_max_align = attrs.repr_packed_max_align();
     let min_align = attrs.repr_min_align();
     let invalid_repr = !attrs.has_pod_repr();
@@ -1058,55 +1065,6 @@ fn apply_pat_ranges<'a>(
     }
     LayoutByteMap::restricted_scalar(sz, base_map.align(), false, blaze_ty::Ty::ERROR, alloc)
         .map_err(PodCheckError::Pod)
-}
-
-fn adt_has_drop_in<'a, 'w, W: World>(
-    reads: &mut Reads<'w, 'a, W>,
-    adt: ItemKey,
-) -> Result<bool, Stop> {
-    let Some(drop_trait) = reads.lang_item(LangItem::Drop)? else {
-        return Ok(false);
-    };
-    let impls = reads.impls_of(drop_trait, Shape::Adt(adt))?;
-    for &imp in impls {
-        let Some(h) = reads.impl_header(imp)? else {
-            continue;
-        };
-        if h.trait_ != Some(drop_trait) || h.polarity != ImplPolarity::Positive {
-            continue;
-        }
-        if let Ok(PNode::Adt(k, _)) = h.types.node(h.self_ty)
-            && k == adt
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Checks whether `adt` has a negative `impl !Freeze` (e.g. `core::cell::UnsafeCell<T>`).
-fn adt_has_negative_freeze_in<'a, 'w, W: World>(
-    reads: &mut Reads<'w, 'a, W>,
-    adt: ItemKey,
-) -> Result<bool, Stop> {
-    let Some(freeze_trait) = reads.lang_item(LangItem::Freeze)? else {
-        return Ok(false);
-    };
-    let impls = reads.impls_of(freeze_trait, Shape::Adt(adt))?;
-    for &imp in impls {
-        let Some(h) = reads.impl_header(imp)? else {
-            continue;
-        };
-        if h.trait_ != Some(freeze_trait) || h.polarity == ImplPolarity::Positive {
-            continue;
-        }
-        if let Ok(PNode::Adt(k, _)) = h.types.node(h.self_ty)
-            && k == adt
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {

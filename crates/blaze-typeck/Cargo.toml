@@ -13,8 +13,7 @@ repository.workspace = true
 [lib]
 doctest = false
 
-# Zero third-party crates. The traits it needs from `crates/blaze-ty` are defined in `src/ty.rs`
-# until that crate exists.
+# Zero third-party crates.
 [dependencies]
 # Path dep with `default-features = false` (Cargo edition 2024 disallows disabling defaults on a
 # workspace-inherited dep whose root entry enables them) so `blaze-typeck` only pulls `blaze_air::borrow`

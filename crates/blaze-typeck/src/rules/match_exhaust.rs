@@ -526,6 +526,71 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         false
     }
 
+    /// A decisive product/union bit can hide an earlier cold ADT, e.g. `(Cold, !)`.
+    /// Only bypass the walk for a flat root whose visited prefix needs no reads.
+    /// Inside the walk shortcut leaves only, so each field still costs one step.
+    fn known_uninhabited(&self, t: Ty, at_root: bool) -> Option<bool> {
+        use blaze_ty::{Prop, PropState};
+        let known = |ty| match self.ty.prop_state(ty, Prop::IS_UNINHABITED) {
+            PropState::True => Some(true),
+            PropState::False => Some(false),
+            PropState::Unknown => None,
+        };
+        let answer = known(t)?;
+        let leaf = |view| {
+            matches!(
+                view,
+                TyView::Never
+                    | TyView::Bool
+                    | TyView::Char
+                    | TyView::Int(_)
+                    | TyView::Uint(_)
+                    | TyView::Float(_)
+                    | TyView::Str
+                    | TyView::OutRef(_)
+                    | TyView::Ptr(_, _)
+                    | TyView::Slice(_)
+                    | TyView::FnDef(_, _)
+                    | TyView::FnPtr(_, _)
+            )
+        };
+        let view = self.ty.view(t);
+        if leaf(view) {
+            return Some(answer);
+        }
+        if !at_root {
+            return None;
+        }
+        let field = |ty| known(ty).filter(|_| leaf(self.ty.view(ty)));
+        match view {
+            TyView::Tuple(list) | TyView::Record(_, list) | TyView::Union(list) => {
+                let decisive = !matches!(view, TyView::Union(_));
+                let len = self.ty.list_len(list);
+                if len as usize >= MAX_UNINHAB_STEPS {
+                    return None;
+                }
+                for i in 0..len {
+                    if field(self.ty.list_get(list, i))? == decisive {
+                        break;
+                    }
+                }
+            }
+            TyView::Pat(base, _) => {
+                field(base)?;
+            }
+            // The arena accepts u128 lengths. The walker requires a positive u64.
+            TyView::Array(elem, len) => match self.ty.view(len) {
+                TyView::ConstValue { bits: 0, .. } => {}
+                TyView::ConstValue { bits, .. } if u64::try_from(bits).is_ok() => {
+                    field(elem)?;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+        Some(answer)
+    }
+
     /// Conservatively checks whether `ty` is proven uninhabited (`!`, 0-variant enum, or a
     /// tuple/record/struct/non-empty array with an uninhabited field — e.g. `Result<T, Infallible>`'s
     /// `Err` payload).
@@ -533,6 +598,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// budget (zero direct recursion, bounded time & memory per Rule 18).
     fn is_uninhabited(&mut self, ty: Ty, cache: &mut Inhabitation<'a>) -> Result<bool, Stop> {
         let root = self.peel_refs_resolved(ty);
+        if let Some(answer) = self.known_uninhabited(root, true) {
+            return Ok(answer);
+        }
         if let Some(&answer) = cache.roots.get(&root) {
             return Ok(answer);
         }
@@ -554,6 +622,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut empty = if stack.len() >= MAX_UNINHAB_DEPTH {
                 depth_truncated = true;
                 false
+            } else if !stack.is_empty() && let Some(answer) = self.known_uninhabited(t, false) {
+                answer
             } else if let Some(&cached) = nodes.get(&t) {
                 // A back edge is conservatively inhabited, never a proof of emptiness.
                 cached.unwrap_or(false)

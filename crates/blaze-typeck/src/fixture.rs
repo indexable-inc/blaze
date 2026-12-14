@@ -12,6 +12,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_own::Alloc;
+use blaze_ty::{ImplId, SelfShapeKey, TraitId, TraitImplIndex, TraitImplIndexBuilder};
 
 use crate::body::{
     Arm, BindAnn, BodyPath, BodyView, CoroutineKind, Expr, FmtTrait, FmtUse, IntSuffix, Lit, Pat, Segment, Stmt,
@@ -120,8 +121,8 @@ pub struct Fx {
     lang: Vec<(LangItem, ItemKey)>,
     lang_paths: Vec<(LangItem, Def)>,
     in_scope: Vec<ItemKey>,
+    /// Stable world slices. The Param entry holds just the blanket suffix for absent heads.
     buckets: HashMap<(ItemKey, Shape), Vec<ItemKey>>,
-    blankets: HashMap<ItemKey, Vec<ItemKey>>,
     inherent: HashMap<(Shape, Name), Vec<AssocItem>>,
     /// An item's row in its kind's vector (keys are unique across kinds), and a container's
     /// fns by name: built by `finish`, so a question costs a lookup, not a scan.
@@ -185,7 +186,7 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         PNode::Record(s, l) => Shape::Record(s.0, l.len),
         PNode::Union(l) => Shape::Union(l.len),
         PNode::Ref(m, _) => Shape::Ref(m),
-        PNode::OutRef(_) => Shape::Ref(Mutbl::Mut),
+        PNode::OutRef(_) => Shape::OutRef,
         PNode::Ptr(m, _) => Shape::Ptr(m),
         PNode::Array(..) => Shape::Array,
         PNode::Slice(_) => Shape::Slice,
@@ -207,6 +208,93 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         }),
         PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) => return None,
     })
+}
+
+/// The index deliberately coarsens some heads. Keep the original Shape for verification.
+fn index_key(shape: Shape) -> SelfShapeKey {
+    use blaze_ty::{FloatTy as F, IntTy as I, SelfShapeKey as K, SubByteInt, UintTy as U};
+    match shape {
+        Shape::Bool => K::BOOL,
+        Shape::Char => K::CHAR,
+        Shape::Int(i) => K::int(match i {
+            IntTy::Isize => I::Isize,
+            IntTy::I8 => I::I8,
+            IntTy::I16 => I::I16,
+            IntTy::I32 => I::I32,
+            IntTy::I64 => I::I64,
+            IntTy::I128 => I::I128,
+            IntTy::Bits(w) => return K::sub_byte_int(SubByteInt::signed(w.get()).expect("signed impl width")),
+        }),
+        Shape::Uint(u) => K::uint(match u {
+            UintTy::Usize => U::Usize,
+            UintTy::U8 => U::U8,
+            UintTy::U16 => U::U16,
+            UintTy::U32 => U::U32,
+            UintTy::U64 => U::U64,
+            UintTy::U128 => U::U128,
+            UintTy::Bits(w) => return K::sub_byte_int(SubByteInt::unsigned(w.get()).expect("unsigned impl width")),
+        }),
+        Shape::Float(f) => K::float(match f {
+            FloatTy::F16 => F::F16,
+            FloatTy::F32 => F::F32,
+            FloatTy::F64 => F::F64,
+            FloatTy::F128 => F::F128,
+        }),
+        Shape::Str => K::STR,
+        Shape::Never => K::NEVER,
+        Shape::Tuple(n) => K::tuple(n),
+        Shape::Record(schema, n) => K::record(schema, n),
+        Shape::Union(n) => K::union(n),
+        Shape::Ref(Mutbl::Not) => K::REF,
+        Shape::Ref(Mutbl::Mut) => K::MUT_REF,
+        Shape::OutRef => K::OUT_REF,
+        Shape::Ptr(Mutbl::Not) => K::PTR,
+        Shape::Ptr(Mutbl::Mut) => K::MUT_PTR,
+        Shape::Array => K::ARRAY,
+        Shape::Slice => K::SLICE,
+        Shape::Pat => K::PAT,
+        Shape::Adt(k) | Shape::Foreign(k) | Shape::FnDef(k) | Shape::Opaque(k) => K::nominal(crate::infer::item_key(k.0)),
+        Shape::FnPtr(n) => K::fn_ptr(n),
+        // The fixture erases closure identity, so all closures share one nominal bucket.
+        Shape::Closure => K::nominal(crate::infer::item_key(0)),
+        Shape::Dynamic(_) => K::DYN_TRAIT,
+        Shape::Param => K::BLANKET,
+        Shape::AnyInt => K::ANY_INT,
+        Shape::AnyFloat => K::ANY_FLOAT,
+    }
+}
+
+#[test]
+fn impl_index_keeps_exact_heads_and_numeric_families_before_blankets() {
+    let mut fx = Fx::new();
+    let tr = fx.tr("Trait", 1, Vec::new(), &[]);
+    let param = fx.param(0);
+    let blanket = fx.imp("all", 1, param, Some((tr, &[])), &[], Vec::new());
+    let unit = fx.unit();
+    let mut add = |label, node| {
+        let ty = fx.ty(node);
+        fx.imp(label, 0, ty, Some((tr, &[])), &[], Vec::new())
+    };
+    let signed = add("i32", PNode::Int(IntTy::I32));
+    let float = add("f32", PNode::Float(FloatTy::F32));
+    let byte = add("u8", PNode::Uint(UintTy::U8));
+    let double = add("f64", PNode::Float(FloatTy::F64));
+    // Same nominal index key, distinct world shapes.
+    let owner = ItemKey(42);
+    let adt = add("adt", PNode::Adt(owner, List::EMPTY));
+    let opaque = add("opaque", PNode::Opaque(owner, List::EMPTY));
+    let out = add("out", PNode::OutRef(unit));
+    fx.finish();
+    let mut reads = crate::world::Reads::new_in(&fx, blaze_own::testing::heap().alloc());
+    let mut lookup = |s| reads.impls_of(tr, s).expect("complete fixture");
+    assert_eq!(lookup(Shape::Param), &[blanket]);
+    assert_eq!(lookup(Shape::Int(IntTy::I32)), &[signed, blanket]);
+    assert_eq!(lookup(Shape::AnyInt), &[signed, byte, blanket]);
+    assert_eq!(lookup(Shape::AnyFloat), &[float, double, blanket]);
+    assert_eq!(lookup(Shape::Adt(owner)), &[adt, blanket]);
+    assert_eq!(lookup(Shape::Opaque(owner)), &[opaque, blanket]);
+    assert_eq!(lookup(Shape::OutRef), &[out, blanket]);
+    assert_eq!(lookup(Shape::Ref(Mutbl::Mut)), &[blanket]);
 }
 
 impl Fx {
@@ -234,7 +322,6 @@ impl Fx {
             lang_paths: Vec::new(),
             in_scope: Vec::new(),
             buckets: HashMap::new(),
-            blankets: HashMap::new(),
             inherent: HashMap::new(),
             ix: HashMap::new(),
             members: HashMap::new(),
@@ -1148,7 +1235,6 @@ impl Fx {
     /// Builds the impl buckets and the inherent index; call after the last item.
     pub fn finish(&mut self) {
         self.buckets.clear();
-        self.blankets.clear();
         self.inherent.clear();
         self.ix.clear();
         self.members.clear();
@@ -1177,18 +1263,20 @@ impl Fx {
             rows.push((i.key, i.trait_, shape_of(view, i.self_ty)));
         }
         rows.sort_by_key(|r| r.0);
-        for &(k, tr, shape) in &rows {
+        // Sorted row ordinals make each index slice follow item-key order.
+        let mut builder = TraitImplIndexBuilder::new_in(blaze_own::testing::heap().alloc());
+        let mut traits = HashMap::new();
+        for (i, &(k, tr, shape)) in rows.iter().enumerate() {
             match (tr, shape) {
-                (Some(tr), None) => self.blankets.entry(tr).or_default().push(k),
-                (Some(tr), Some(s)) => {
-                    self.buckets.entry((tr, s)).or_default().push(k);
-                    let any = match s {
-                        Shape::Int(_) | Shape::Uint(_) => Some(Shape::AnyInt),
-                        Shape::Float(_) => Some(Shape::AnyFloat),
-                        _ => None,
-                    };
-                    if let Some(a) = any {
-                        self.buckets.entry((tr, a)).or_default().push(k);
+                (Some(tr), head) => {
+                    let next = TraitId(u32::try_from(traits.len()).expect("fixture trait count"));
+                    let id = *traits.entry(tr).or_insert(next);
+                    let imp = ImplId(u32::try_from(i).expect("fixture impl ordinal"));
+                    if let Some(s) = head {
+                        builder.insert(id, index_key(s), imp);
+                        self.buckets.entry((tr, s)).or_default();
+                    } else {
+                        builder.insert_blanket(id, imp);
                     }
                 }
                 (None, Some(s)) => {
@@ -1200,10 +1288,21 @@ impl Fx {
                 (None, None) => panic!("an inherent impl on a parameter"),
             }
         }
-        let blankets = self.blankets.clone();
-        for ((tr, _), v) in self.buckets.iter_mut() {
-            if let Some(b) = blankets.get(tr) {
-                v.extend_from_slice(b);
+        // World borrows a single ItemKey slice. Materialize it once, including query-only
+        // families supplied by the index, and discard the temporary ordinal index.
+        let index: TraitImplIndex<'_> = builder.build();
+        let key = |id: &ImplId| rows[id.0 as usize].0;
+        for (&(tr, s), keys) in &mut self.buckets {
+            let hits = index.lookup(traits[&tr], index_key(s));
+            keys.extend(hits.exact.iter().filter(|id| rows[id.0 as usize].2 == Some(s)).map(key));
+            keys.extend(hits.blanket.iter().map(key));
+        }
+        for (tr, id) in traits {
+            for s in [Shape::Param, Shape::AnyInt, Shape::AnyFloat] {
+                let hits = index.lookup(id, index_key(s));
+                if !hits.exact.is_empty() || (s == Shape::Param && !hits.blanket.is_empty()) {
+                    self.buckets.insert((tr, s), hits.exact.iter().chain(hits.blanket).map(key).collect());
+                }
             }
         }
     }
@@ -1284,7 +1383,7 @@ impl World for Fx {
         if let Some(v) = self.buckets.get(&(trait_, shape)) {
             return Ok(v);
         }
-        Ok(self.blankets.get(&trait_).map_or(&[] as &[ItemKey], |v| v.as_slice()))
+        Ok(self.buckets.get(&(trait_, Shape::Param)).map_or(&[], Vec::as_slice))
     }
 
     fn impl_header(&self, _: Seal, item: ItemKey) -> Fetch<Option<ImplHeader<'_>>> {

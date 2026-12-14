@@ -1447,14 +1447,21 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
 
     /// Whether a type of `args`, resolved, holds a generic parameter.
     fn has_param(&mut self, args: TyList) -> bool {
+        // A variable can resolve to a parameter even if its interned node has none.
+        self.list_flags(args).has(TyFlags::HAS_PARAM | TyFlags::HAS_INFER)
+            && self.resolved_list_has(args, blaze_solve::term::Flags::HAS_PARAM, false)
+    }
+
+    /// Keep const arguments as solver terms. On a failed resolution, record the body
+    /// error and use the query's conservative answer until `take_malformed`.
+    fn resolved_list_has(&mut self, args: TyList, solver_flag: u16, on_error: bool) -> bool {
         let l = self.slist(args);
         let mut scratch = blaze_solve::fold::Scratch::new_in(self.alloc);
         for i in 0..l.len {
             let t = self.terms.list_get(l, i);
             let has = match blaze_solve::fold::resolve(&mut self.terms, &mut scratch, t) {
-                Ok(t) => self.terms.flags(t).has(blaze_solve::term::Flags::HAS_PARAM),
-                // Fails the body by name (lib.rs `take_malformed`); `false` is the stand-in.
-                Err(e) => self.unreadable(args.0, crate::error::Unreadable::Resolve(e), false),
+                Ok(t) => self.terms.flags(t).has(solver_flag),
+                Err(e) => self.unreadable(args.0, crate::error::Unreadable::Resolve(e), on_error),
             };
             if has {
                 return true;
@@ -2222,6 +2229,18 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     }
 
     #[inline]
+    fn prop_state(&self, t: Ty, prop: blaze_ty::Prop) -> blaze_ty::PropState {
+        let Some(node) = self.terms.cx.tys.node_at(t.0) else {
+            return self.unreadable(t.0, crate::error::Unreadable::NotInArena, blaze_ty::PropState::Unknown);
+        };
+        match node.as_ty() {
+            Some(bty) => self.terms.cx.tys.props().prop_state(bty, prop),
+            None if node.as_const().is_some() => blaze_ty::PropState::Unknown,
+            None => self.unreadable(t.0, crate::error::Unreadable::NotAType, blaze_ty::PropState::Unknown),
+        }
+    }
+
+    #[inline]
     fn list_flags(&self, l: TyList) -> TyFlags {
         TyFlags::from_interned(self.terms.cx.tys.node_flags(self.blist(l).node()))
     }
@@ -2275,21 +2294,8 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     }
 
     fn list_has_infer(&mut self, args: TyList) -> bool {
-        let l = self.slist(args);
-        let mut scratch = blaze_solve::fold::Scratch::new_in(self.alloc);
-        for i in 0..l.len {
-            let t = self.terms.list_get(l, i);
-            let has = match blaze_solve::fold::resolve(&mut self.terms, &mut scratch, t) {
-                Ok(t) => self.terms.flags(t).has(blaze_solve::term::Flags::HAS_INFER),
-                // The failure fails the body by name (lib.rs `take_malformed`); `true` is only
-                // the stand-in the read gives until then.
-                Err(e) => self.unreadable(args.0, crate::error::Unreadable::Resolve(e), true),
-            };
-            if has {
-                return true;
-            }
-        }
-        false
+        self.list_flags(args).has(TyFlags::HAS_INFER)
+            && self.resolved_list_has(args, blaze_solve::term::Flags::HAS_INFER, true)
     }
 
     fn var_mark(&self) -> crate::ty::VarMark {
@@ -2999,5 +3005,65 @@ fn typeck_float(f: blaze_ty::FloatTy) -> crate::ids::FloatTy {
         blaze_ty::FloatTy::F32 => T::F32,
         blaze_ty::FloatTy::F64 => T::F64,
         blaze_ty::FloatTy::F128 => T::F128,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_queries_follow_bindings_and_keep_const_arguments() {
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let var = cx.fresh(VarKind::Ty).unwrap();
+        let args = cx.mk_list(&[var]).unwrap();
+        assert!(cx.list_has_infer(args));
+        assert!(!cx.has_param(args));
+        let param = cx.mk(TyView::Param(0)).unwrap();
+        assert!(cx.unify(var, param).unwrap());
+        assert!(!cx.list_has_infer(args));
+        assert!(cx.has_param(args));
+
+        let constant = cx.mk(TyView::ConstParam(1)).unwrap();
+        let args = cx.mk_list(&[constant]).unwrap();
+        assert!(cx.list_flags(args).has(TyFlags::HAS_PARAM));
+        assert!(cx.has_param(args));
+        assert!(!cx.list_has_infer(args));
+        assert_eq!(cx.prop_state(constant, blaze_ty::Prop::IS_COPY), blaze_ty::PropState::Unknown);
+        assert_eq!(cx.take_malformed(), None);
+    }
+
+    #[test]
+    fn region_inference_alone_does_not_require_list_resolution() {
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let region = cx.terms.cx.next_region_var();
+        let reference = cx.terms.cx.tys.reference(region, blaze_ty::Ty::BOOL, blaze_ty::Mutability::Not);
+        assert!(cx.terms.cx.tys.props().has_infer(reference));
+        let args = cx.mk_list(&[Ty(reference.node().bits())]).unwrap();
+        assert!(!cx.list_flags(args).has(TyFlags::HAS_INFER));
+        assert!(!cx.list_has_infer(args));
+        assert!(!cx.has_param(args));
+        assert_eq!(cx.take_malformed(), None);
+    }
+
+    #[test]
+    fn property_query_records_a_list_passed_as_a_type() {
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let bad = Ty(cx.mk_list(&[]).unwrap().0);
+        assert_eq!(cx.prop_state(bad, blaze_ty::Prop::IS_COPY), blaze_ty::PropState::Unknown);
+        assert_eq!(cx.take_malformed(), Some(crate::error::Malformed::Unreadable {
+            node: bad.0, what: crate::error::Unreadable::NotAType,
+        }));
+    }
+
+    #[test]
+    fn list_flag_rejection_still_records_a_bad_handle() {
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let bad = TyList(cx.mk(TyView::Bool).unwrap().0);
+        let error = crate::error::Malformed::Unreadable { node: bad.0, what: crate::error::Unreadable::NotAList };
+        assert!(!cx.list_has_infer(bad));
+        assert_eq!(cx.take_malformed(), Some(error));
+        assert!(!cx.has_param(bad));
+        assert_eq!(cx.take_malformed(), Some(error));
     }
 }
