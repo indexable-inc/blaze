@@ -153,6 +153,17 @@ fn a_symbol_is_declared_once_and_an_unknown_one_refused() {
     println!("run_parent: declared once, slot 0 published twice, unknown symbol Unresolved");
 }
 
+#[test]
+fn child_status_preserves_success_and_windows_failures() {
+    assert_eq!(status_of(Exit::Exited(0)), 0);
+    assert_eq!(status_of(Exit::Exited(255)), 255);
+    assert_eq!(status_of(Exit::Exited(259)), 3);
+    let zero_low_byte = if cfg!(windows) { 1 } else { 0 };
+    assert_eq!(status_of(Exit::Exited(256)), zero_low_byte);
+    assert_eq!(status_of(Exit::Exited(0xc000_0100u32.cast_signed())), zero_low_byte);
+    assert_eq!(status_of(Exit::Exited(0xc000_0005u32.cast_signed())), 5);
+}
+
 /// A `Resolve` over a fixed table that counts each symbol's asks: symbol 1's record
 /// declares symbols 2 and 3; symbol 2's declares 1 (a cycle); symbol 9 is unknown.
 struct Counting<'a> {
