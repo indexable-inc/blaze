@@ -34,6 +34,10 @@ blaze-hex.workspace = true
 # Home shelf entry names (`blaze_paths::home::names`).
 blaze-paths.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Bounded child processes and the Windows kernel's memory/CPU counters.
+blaze-sys.workspace = true
+
 [dev-dependencies]
 # The property test of `regex` against a backtracking reference.
 blaze-sim.workspace = true

@@ -189,6 +189,7 @@ pub const DIR_EXCEPTION: usize = 3;
 pub const DIR_BASERELOC: usize = 5;
 pub const DIR_TLS: usize = 9;
 pub const DIR_IAT: usize = 12;
+pub const DIR_DELAY_IMPORT: usize = 13;
 pub const NUM_DATA_DIRECTORIES: usize = 16;
 const NUM_DATA_DIRECTORIES_U32: u32 = 16;
 
@@ -884,6 +885,7 @@ pub struct VerifiedPeFacts {
     pub section_count: u16,
     pub import_dll_count: u32,
     pub import_symbol_count: u32,
+    pub has_delay_imports: bool,
     pub export_count: u32,
     pub unwind_count: u32,
     pub reloc_block_count: u32,
@@ -2104,8 +2106,19 @@ impl VerifiedSection {
 
 /// Independently validates a PE32+ executable or DLL image without allocating.
 pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
-    let file_len_u32 = u32::try_from(file.len())
-        .map_err(|cause| PeVerifyError::Integer { what: "file", at: 0, cause })?;
+    verify_pe32plus_with_imports(file, &mut |_, _| {})
+}
+
+/// As [`verify_pe32plus`], visiting each ordinary import's ASCII DLL and symbol
+/// (None for ordinals). Discard observations on error. Delay imports are only
+/// reported by [`VerifiedPeFacts::has_delay_imports`], never visited.
+pub fn verify_pe32plus_with_imports(
+    file: &[u8],
+    visit: &mut dyn FnMut(&[u8], Option<&[u8]>),
+) -> Result<VerifiedPeFacts, PeVerifyError> {
+    if u32::try_from(file.len()).is_err() {
+        return Err(PeVerifyError::Field { what: "file_size_exceeds_4gib", value: 0 });
+    }
 
     // 1. DOS Header
     let dos_magic = read_u16(file, 0, "dos.e_magic")?;
@@ -2385,6 +2398,7 @@ pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
         section_count,
         import_dll_count,
         import_symbol_count,
+        has_delay_imports: dirs[DIR_DELAY_IMPORT].1 != 0,
         export_count,
         unwind_count,
         reloc_block_count,
@@ -2444,6 +2458,7 @@ fn verify_imports(
     import_dir: (u32, u32),
     iat_dir: (u32, u32),
     arm64: &Arm64Tables,
+    visit: &mut dyn FnMut(&[u8], Option<&[u8]>),
 ) -> Result<(u32, u32), PeVerifyError> {
     let (idt_rva, idt_size) = import_dir;
     if idt_rva == 0 {
@@ -2535,6 +2550,7 @@ fn verify_imports(
                 if low > u64::from(u16::MAX) {
                     return Err(PeVerifyError::InvalidImport { what: "ordinal_out_of_u16_range", at: cur_ilt_rva });
                 }
+                visit(dll_name, None);
             } else {
                 let hn_rva = u32::try_from(ilt_val)
                     .map_err(|cause| PeVerifyError::Integer { what: "hint_name_rva_exceeds_u32", at: cur_ilt_rva, cause })?;
@@ -2548,6 +2564,7 @@ fn verify_imports(
                 if sym_name.is_empty() {
                     return Err(PeVerifyError::InvalidImport { what: "empty_import_name", at: sym_name_rva });
                 }
+                visit(dll_name, Some(sym_name));
             }
             slot = slot
                 .checked_add(1)
@@ -4691,7 +4708,10 @@ mod tests {
         bytes::set64(&mut file, 56, ORDINAL_IMPORT_FLAG_64 | 1);
         file[72] = b'x';
         let verify = |tables: &Arm64Tables| {
-            verify_imports(&file, &sections, (0x5000, 40), (0x5038, 16), tables)
+            verify_imports(&file, &sections, (0x5000, 40), (0x5038, 16), tables, &mut |dll, name| {
+                assert_eq!(dll, b"x");
+                assert!(name.is_none());
+            })
         };
         assert_eq!(verify(&Arm64Tables::default()), Ok((1, 1)));
         let overlap = Arm64Tables { pdata: (0, 0), xdata: (0x503c, 0x5040) };

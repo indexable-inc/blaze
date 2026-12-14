@@ -294,11 +294,12 @@ mod tests {
         for file in ["x.rs", "a/y.rs", "a/.hidden/z.rs", "a-b/w.rs", "real/v.rs", "a/not.txt"] {
             std::fs::write(at(file), "").unwrap();
         }
+        #[cfg(unix)]
         std::os::unix::fs::symlink(at("real"), at("a/linked")).unwrap();
         let mut found = rglob(top.path(), |name| name.ends_with(".rs"));
         found.sort();
         let rel: Vec<String> =
-            found.iter().map(|it| it.strip_prefix(top.path()).unwrap().display().to_string()).collect();
+            found.iter().map(|it| it.strip_prefix(top.path()).unwrap().display().to_string().replace(std::path::MAIN_SEPARATOR, "/")).collect();
         // Part by part, as Python sorts paths: `a/..` before `a-b/..`, where text puts `-` first.
         assert_eq!(rel, ["a/.hidden/z.rs", "a/y.rs", "a-b/w.rs", "real/v.rs", "x.rs"]);
     }

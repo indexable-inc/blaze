@@ -81,7 +81,12 @@ use blaze_script::{
     read_text_lossy, run_within,
 };
 use blaze_sha256::Sha256;
-use blaze_toolchain::{ToolchainId, ToolchainView};
+#[cfg(test)]
+use blaze_toolchain::ToolchainView;
+
+#[path = "shared/pinned_toolchain.rs"]
+mod pinned_toolchain;
+use pinned_toolchain::seed_pinned_toolchain_shelf;
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;

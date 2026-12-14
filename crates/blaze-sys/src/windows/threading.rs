@@ -22,6 +22,9 @@ pub type STARTUPINFOW_FLAGS = u32;
 ///
 /// replaces windows_sys::Win32::System::Threading::WORKER_THREAD_FLAGS
 pub type WORKER_THREAD_FLAGS = u32;
+/// WinBase.h: ProcThreadAttributeValue(ProcThreadAttributeJobList, FALSE, TRUE, FALSE).
+pub const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000d;
+
 /// `LPPROC_THREAD_ATTRIBUTE_LIST`: an opaque attribute list the caller allocates (a pointer to
 /// memory, not a kernel handle).
 ///
@@ -308,10 +311,20 @@ const _: () = {
     assert!(core::mem::offset_of!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, PeakJobMemoryUsed) == 136);
 };
 
+/// Psapi.h PROCESS_MEMORY_COUNTERS. Only the peak working set is read.
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_faults: u32,
+    peak_working_set: usize,
+    remaining: [usize; 7],
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 // SAFETY: kernel32 uses WINAPI, DWORD/BOOL are 32 bits, and SIZE_T and handles are
 // pointer-sized. Callers supply live records, locks and callback contexts as required.
 unsafe extern "system" {
+    fn K32GetProcessMemoryInfo(process: Handle, counters: *mut ProcessMemoryCounters, bytes: u32) -> Bool;
     /// `CreateProcessW` (processthreadsapi.h).
     ///
     /// replaces windows_sys::Win32::System::Threading::CreateProcessW
@@ -1032,6 +1045,19 @@ pub fn numa_highest_node() -> Result<u32, WinError> {
     // SAFETY: `highest` is a live `u32` the call writes; it keeps no pointer.
     unsafe { GetNumaHighestNodeNumber(core::ptr::addr_of_mut!(highest)) }.ok()?;
     Ok(highest)
+}
+
+/// Peak resident memory in bytes for a process with query access.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn peak_working_set(process: Handle) -> Result<usize, WinError> {
+    const BYTES: u32 = 72;
+    const _: () = assert!(size_of::<ProcessMemoryCounters>() == 72);
+    let mut counters = ProcessMemoryCounters { cb: BYTES, page_faults: 0, peak_working_set: 0, remaining: [0; 7] };
+    // SAFETY: the live output has the 64-bit PROCESS_MEMORY_COUNTERS layout and
+    // capacity checked above. The kernel checks the handle and retains no pointer.
+    unsafe { K32GetProcessMemoryInfo(process, &raw mut counters, BYTES) }.ok()?;
+    Ok(counters.peak_working_set)
 }
 
 /// Cumulative CPU times of a process in 100-nanosecond ticks (`GetProcessTimes`).
