@@ -1699,10 +1699,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.set_staged_owner_check(check);
     }
 
-    /// Sets the earliest active external session timestamp (`min(oldest_session_opened_ns,
-    /// now_ns - ACTIVE_SESSION_GRACE_NS)`) so GC never unlinks segments while live readers exist.
-    pub fn set_external_reader_since(&self, since_ns: Option<u64>) {
-        self.inner.borrow_mut().store.set_external_reader_since(since_ns);
+    /// See [`super::core::Plain::set_external_reader_since`] for the GC scan contract.
+    pub fn set_external_reader_since(&self, since_ns: Option<u64>, scanned_ns: u64) {
+        self.inner.borrow_mut().store.set_external_reader_since(since_ns, scanned_ns);
     }
 
     /// Marks whether this process holds an active on-disk session lease acquired before open.

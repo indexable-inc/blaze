@@ -433,7 +433,9 @@ impl Drop for GuestCloseGuard<'_> {
 
 /// Builds process-lifetime `(argc, argv)` from explicit guest arguments (avoiding host `blaze`
 /// CLI `argv` leakage into `Handed::CMain` guest programs).
-fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *const c_char), RunModeError> {
+pub(super) fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *const c_char), RunModeError> {
+    let argc = c_int::try_from(guest_args.len())
+        .map_err(|_| RunModeError::BootImage { why: "guest argument count exceeds C int" })?;
     let mut args: std::vec::Vec<*const c_char, _> = std::vec::Vec::new_in(blaze_launch::KEPT);
     for arg in guest_args {
         let cstr = CString::new(arg.as_bytes())
@@ -441,8 +443,7 @@ fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *const c_char)
         args.push(cstr.into_raw().cast_const());
     }
     args.push(core::ptr::null());
-    let argc = c_int::try_from(args.len().saturating_sub(1)).unwrap_or(c_int::MAX);
-    let argv = args.leak().as_ptr();
+    let argv = args.leak().as_mut_ptr().cast_const();
     Ok((argc, argv))
 }
 
@@ -485,13 +486,17 @@ where
     let (argc, argv) = match &handed {
         InProcessHanded::CMain => build_guest_args(guest_args)?,
         InProcessHanded::Unit | InProcessHanded::Hosted(_) => {
-            if cfg!(target_os = "linux") {
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
                 build_guest_args(guest_args)?
             } else {
                 (0, core::ptr::null())
             }
         }
     };
+
+    // The control thread installs the same process-lifetime argv for Darwin's accessors.
+    #[cfg(target_os = "macos")]
+    let darwin_args = (argc, argv.expose_provenance());
 
     crate::table::register_exit_quiesce();
 
@@ -513,6 +518,8 @@ where
                     native,
                     boot_image,
                     bind,
+                    #[cfg(target_os = "macos")]
+                    darwin_args,
                     alloc,
                     open_bridge,
                     &ready,
@@ -681,6 +688,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     native: Option<NativeStart>,
     boot_image: Option<(&[u8], Option<&[u8]>)>,
     bind: B,
+    #[cfg(target_os = "macos")] darwin_args: (c_int, usize),
     alloc: blaze_own::SharedAlloc<'static>,
     open_bridge: Option<(
         &crate::sys::Handoff<Option<RecordId>>,
@@ -698,10 +706,16 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
     };
     let queue = alloc;
     let alloc = alloc.local();
+    #[cfg(target_os = "macos")]
+    let bind = super::DarwinArgs { inner: bind, getters: None };
     let mut memory = match NativeMemory::new(bind, alloc, queue, unwind) {
         Ok(memory) => memory,
         Err(why) => return ready.send(Err(why)),
     };
+    #[cfg(target_os = "macos")]
+    if let Err(why) = memory.install_arg_getters(darwin_args.0, core::ptr::with_exposed_provenance(darwin_args.1)) {
+        return ready.send(Err(why));
+    }
     let shared = Arc::clone(&memory.shared);
     _exit_guard = Some(shared.enter_control_thread());
     bridge.attach_guest_shared(Arc::clone(&shared));

@@ -2989,6 +2989,8 @@ pub struct Plain<A: Allocator + Clone> {
     /// Prevents GC from unlinking retired segments or staged temp files whose grace window
     /// overlaps a live reader that has not yet committed a manifest lease.
     external_reader_since: Option<u64>,
+    /// Start of the authoritative session scan. Without a scan, GC cannot unlink retired files.
+    session_scan_ns: Option<u64>,
     /// True when this process published an active on-disk session lease before opening the store
     /// (guaranteeing concurrent GC will not unlink segments named by our open generation past
     /// `GRACE_NS`).
@@ -3487,6 +3489,7 @@ impl<A: Allocator + Clone> Plain<A> {
             pid: 0,
             staged_owner_check: &NoPidCheck,
             external_reader_since: None,
+            session_scan_ns: None,
             session_pinned: false,
             reclaimed_leases: blaze_own::Vec::new_in(a()),
             folding: None,
@@ -3537,12 +3540,11 @@ impl<A: Allocator + Clone> Plain<A> {
         self.staged_owner_check = check;
     }
 
-    /// Sets the external live-reader floor (`min(oldest_active_session_opened_ns,
-    /// now_ns - ACTIVE_SESSION_GRACE_NS)`) discovered from `<HOME>/.blaze/store/locks/`.
-    /// When `Some(floor_ns)`, retired files whose `retired_at + GRACE_NS > floor_ns` are never
-    /// unlinked, protecting live readers and freshly written records mid-warmup.
-    pub fn set_external_reader_since(&mut self, since_ns: Option<u64>) {
+    /// Authorizes one GC flip. Capture `scanned_ns` before listing the locks.
+    /// `None` means a complete scan found no readers. Pass `Some(0)` for an incomplete scan.
+    pub fn set_external_reader_since(&mut self, since_ns: Option<u64>, scanned_ns: u64) {
         self.external_reader_since = since_ns;
+        self.session_scan_ns = Some(scanned_ns);
     }
 
     /// Marks whether this process holds an active on-disk session lease acquired before open.
@@ -3550,14 +3552,20 @@ impl<A: Allocator + Clone> Plain<A> {
         self.session_pinned = pinned;
     }
 
-    /// Earliest open timestamp across live manifest leases and any active external session lease.
-    fn oldest_reader_open_ns(&self, leases: &[Lease], now_ns: u64) -> Option<u64> {
-        leases
-            .iter()
-            .filter(|lease| self.lease_live(lease, now_ns))
-            .map(|lease| lease.opened_ns)
-            .chain(self.external_reader_since)
-            .min()
+    /// Latest retirement whose grace elapsed before any reader could have opened, including
+    /// readers that started during the scan and may be absent from its results.
+    fn retired_through(&self, opens: impl Iterator<Item = u64>, now_ns: u64, scanned_ns: u64) -> Option<u64> {
+        opens.chain(self.external_reader_since)
+            .fold(now_ns.min(scanned_ns), u64::min)
+            .checked_sub(GRACE_NS)
+    }
+
+    fn planned_retirements(&self, now_ns: u64, scan_ns: Option<u64>) -> impl Iterator<Item = &Retired> {
+        let opens = self.manifest.leases.iter().filter(|lease| self.lease_live(lease, now_ns)).map(|lease| lease.opened_ns);
+        let through = scan_ns.and_then(|scanned_ns| self.retired_through(opens, now_ns, scanned_ns));
+        through.into_iter().flat_map(move |limit| {
+            self.manifest.retired.iter().filter(move |it| it.lost.is_none() && it.since_ns <= limit)
+        })
     }
 
     /// This process's recorded OS PID (`0` when unknown/simulated).
@@ -5437,11 +5445,7 @@ impl<A: Allocator + Clone> Plain<A> {
     /// lease or external session opened before its grace window elapsed (matching the unlink rule
     /// in [`Plain::build`]).
     fn has_unlinkable_retired(&self, now_ns: u64) -> bool {
-        let oldest_open = self.oldest_reader_open_ns(&self.manifest.leases, now_ns);
-        self.manifest.retired.iter().any(|it| {
-            let deadline = it.since_ns.saturating_add(GRACE_NS);
-            it.lost.is_none() && deadline <= now_ns && oldest_open.is_none_or(|opened| opened >= deadline)
-        })
+        self.planned_retirements(now_ns, self.session_scan_ns).next().is_some()
     }
 
     /// Background GC unsealed-segment batching thresholds: detached `blaze gc --background`
@@ -5495,7 +5499,8 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.manifest.roots.iter().any(|it| it.expires_ns != NEVER && it.expires_ns <= now_ns) {
             return true;
         }
-        if self.has_unlinkable_retired(now_ns) {
+        // Foreground scheduling must still launch GC to perform the authoritative scan.
+        if self.planned_retirements(now_ns, Some(now_ns)).next().is_some() {
             return true;
         }
         if self.needs_auto_tier_merge_bg() {
@@ -8502,17 +8507,7 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         let expired_roots = self.manifest.roots.iter().filter(|it| it.expires_ns != NEVER && it.expires_ns <= now_ns).count().saturate::<u32>();
         let evict_roots = evict.as_ref().map_or(0, |it| it.len().saturate::<u32>());
-        let oldest_open = self.oldest_reader_open_ns(&self.manifest.leases, now_ns);
-        let retired_ready = self.manifest
-            .retired
-            .iter()
-            .filter(|it| {
-                let deadline = it.since_ns.saturating_add(GRACE_NS);
-                it.lost.is_none()
-                    && deadline <= now_ns
-                    && oldest_open.is_none_or(|opened| opened >= deadline)
-            })
-            .count().saturate::<u32>();
+        let retired_ready = self.planned_retirements(now_ns, self.session_scan_ns).count().saturate::<u32>();
         let reclaimable_bytes = total_bytes.saturating_sub(surviving_live);
         Ok(GcPlan {
             total_bytes,
@@ -11196,7 +11191,6 @@ impl<A: Allocator + Clone> Plain<A> {
         // kernel drops the pages only with the last reference), so a reader that mapped a
         // segment is never hurt by the unlink, and one that has not is held off by the rule.
         let mut removals = Vec::new_in(self.alloc.clone());
-        let oldest_open = m.leases.iter().map(|it| it.opened_ns).chain(self.external_reader_since).min();
         if let Some(slice) = folded.as_ref()
             && slice.stats.aborted
             && let Some((_, file)) = slice.seg.as_ref()
@@ -11204,18 +11198,18 @@ impl<A: Allocator + Clone> Plain<A> {
             // The slice did not land: its copy, named by no generation, is this process's own.
             removals.push(file.share());
         }
-        m.retired.retain(|it| {
-            if payloads_only {
-                return true;
-            }
-            let deadline = it.since_ns.saturating_add(GRACE_NS);
-            let held = oldest_open.is_some_and(|opened| opened < deadline);
-            let keep = it.lost.is_some() || deadline > now_ns || held;
-            if !keep {
+        if let Some(scanned_ns) = self.session_scan_ns.take()
+            && !payloads_only
+            && let Some(through) = self.retired_through(m.leases.iter().map(|it| it.opened_ns), now_ns, scanned_ns)
+        {
+            m.retired.retain(|it| {
+                if it.lost.is_some() || it.since_ns > through {
+                    return true;
+                }
                 removals.push(if it.log { self.log_file(it.id) } else { self.segment_file(it.id) });
-            }
-            keep
-        });
+                false
+            });
+        }
         // The log: a new one past its bound, the old one retired.
         //
         // Every segment row goes through `format::Row::new`, the check every later open reads

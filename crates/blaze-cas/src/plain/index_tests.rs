@@ -268,9 +268,13 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
     if !kept.is_empty() {
         problems.push(format!("{} dead records were not swept", kept.len()));
     }
-    // The unlink of what the slices retired, a grace later: a folding command's flip unlinks.
+    // A scanned fold unlinks what the earlier slices retired, a grace later.
     w.sim.advance(Duration::from_nanos(GRACE_NS) + MINUTE);
-    w.command(&[], |_| Ok(()), true)?;
+    let scanned_ns = w.sim.wall_ns();
+    w.command(&[], |store| {
+        store.set_external_reader_since(None, scanned_ns);
+        Ok(())
+    }, true)?;
     if problems.is_empty() {
         let live = live_bytes(&mut w, program().chain(plain()), &[index])?;
         let (disk, segments) = w.disk();

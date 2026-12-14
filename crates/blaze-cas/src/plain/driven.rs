@@ -1186,8 +1186,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     }
 
     /// [`Plain::set_external_reader_since`].
-    pub fn set_external_reader_since(&mut self, since_ns: Option<u64>) {
-        self.core.set_external_reader_since(since_ns);
+    pub fn set_external_reader_since(&mut self, since_ns: Option<u64>, scanned_ns: u64) {
+        self.core.set_external_reader_since(since_ns, scanned_ns);
     }
 
     /// [`Plain::set_session_pinned`].

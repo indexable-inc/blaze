@@ -22,6 +22,7 @@
 // Names owns borrowed world columns across a scoped pool join. Its lifetime
 // extensions are checked at the construction and dispatch boundaries.
 #![deny(unsafe_code)]
+#![cfg_attr(all(target_os = "macos", not(test)), no_main)]
 
 mod bin_shelf;
 mod body_types;
@@ -1556,7 +1557,28 @@ fn set_versioned_process_name() {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn main() -> bstd::entry::Exit {
+    cli_main(|| bstd::entry::run_with_heap_at(bstd::entry::Os::process(), telemetry_level, run))
+}
+
+// Darwin's Rust entry discards argc/argv and re-reads the host's command line from libSystem.
+// Take the vector at the C boundary, before that distinction is lost.
+#[cfg(all(target_os = "macos", not(test)))]
+#[expect(unsafe_code, reason = "the sole C entry receives the loader's program-lifetime argument vector")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
+    let result = std::panic::catch_unwind(|| {
+        // SAFETY: both dyld and the JIT pass argc pointers to C strings kept until program exit.
+        cli_main(|| unsafe { bstd::entry::run_with_argv(bstd::entry::Os::process(), argc, argv, telemetry_level, run) })
+    });
+    match result {
+        Ok(bstd::entry::Exit(Status(code))) => i32::from(code),
+        Err(_) => 101,
+    }
+}
+
+fn cli_main(start: impl FnOnce() -> bstd::entry::Exit) -> bstd::entry::Exit {
     blaze_proc_macro::host::maybe_run_worker_and_exit();
     #[cfg(unix)]
     if let Err(err) = blaze_launch_rt::overlay::maybe_apply_env_overlay() {
@@ -1578,7 +1600,7 @@ fn main() -> bstd::entry::Exit {
     }
     // The process's heap is a grant bstd's entry hands `main` (D102, D120), never reached for
     // here or below: every allocator under the command is its handle, a frame, or an arena.
-    bstd::entry::run_with_heap_at(bstd::entry::Os::process(), telemetry_level, |cx, io, heap| run(cx, io, heap))
+    start()
 }
 
 #[cfg(test)]

@@ -555,11 +555,11 @@ impl<'r> Cursor<'r> {
         Ok(out)
     }
 
-    fn u8(&mut self, what: &'static str) -> Result<u8, ListingRefused> {
+    fn read_u8(&mut self, what: &'static str) -> Result<u8, ListingRefused> {
         Ok(self.take(1, what)?[0])
     }
 
-    fn u32(&mut self, what: &'static str) -> Result<u32, ListingRefused> {
+    fn read_u32(&mut self, what: &'static str) -> Result<u32, ListingRefused> {
         let b = self.take(4, what)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
@@ -578,13 +578,13 @@ impl<'r> Cursor<'r> {
 
     fn name(&mut self, what: &'static str) -> Result<Name, ListingRefused> {
         let at = self.at;
-        let byte = self.u8(what)?;
+        let byte = self.read_u8(what)?;
         let kind = Kind::from_u8(byte).ok_or(ListingRefused::Tag { at, what, found: byte })?;
         Ok(Name::new(kind, self.id(what)?))
     }
 
     fn text(&mut self, what: &'static str) -> Result<&'r str, ListingRefused> {
-        let len = self.u32(what)?;
+        let len = self.read_u32(what)?;
         let at = self.at;
         let bytes = self.take(usize::try_from(len).unwrap_or(usize::MAX), what)?;
         core::str::from_utf8(bytes).map_err(|_| ListingRefused::Utf8 { at })
@@ -593,7 +593,7 @@ impl<'r> Cursor<'r> {
     /// A count of entries each at least `least` bytes long, checked against what is left.
     fn count(&mut self, least: usize, what: &'static str) -> Result<usize, ListingRefused> {
         let at = self.at;
-        let count = self.u32(what)?;
+        let count = self.read_u32(what)?;
         let n = usize::try_from(count).unwrap_or(usize::MAX);
         if n.saturating_mul(least) > self.bytes.len() - self.at {
             return Err(ListingRefused::Count { at, what, count });
@@ -610,7 +610,7 @@ impl<'r> Cursor<'r> {
         let want = want_of(self.take(WANT_BYTES, "head's want")?, at)?;
         let item = self.cell("head's item")?;
         let at = self.at;
-        let body_holds_items = match self.u8("head's body flag")? {
+        let body_holds_items = match self.read_u8("head's body flag")? {
             0 => false,
             1 => true,
             found => return Err(ListingRefused::Tag { at, what: "a head's body flag", found }),
@@ -618,13 +618,13 @@ impl<'r> Cursor<'r> {
         let name = self.text("head's item name")?;
         let entry_name = self.text("head's entry name")?;
         let at = self.at;
-        let member = match self.u8("head's member tag")? {
+        let member = match self.read_u8("head's member tag")? {
             0 => None,
             1 => Some(self.text("head's member name")?),
             found => return Err(ListingRefused::Tag { at, what: "a head's member", found }),
         };
         let at = self.at;
-        let by = match self.u8("head's macro tag")? {
+        let by = match self.read_u8("head's macro tag")? {
             0 => None,
             1 => Some(None),
             2 => Some(Some(self.text("head's macro")?)),
@@ -658,7 +658,7 @@ impl<'r> Cursor<'r> {
         if self.take(magic.len(), "magic").map_err(|_| ListingRefused::Magic { what })? != &magic[..] {
             return Err(ListingRefused::Magic { what });
         }
-        let found = self.u32("version")?;
+        let found = self.read_u32("version")?;
         if found != VERSION {
             return Err(ListingRefused::Version { found });
         }
@@ -703,7 +703,7 @@ pub(crate) fn open_join<'r, 'a>(bytes: &'r [u8], check: Check, alloc: Alloc<'a>)
     let n = c.count(4, "head-name index rows")?;
     let mut by_sig = AVec::with_capacity_in(n, alloc);
     for _ in 0..n {
-        by_sig.push(c.u32("head-name index row")?);
+        by_sig.push(c.read_u32("head-name index row")?);
     }
     let digest = c.id("digest")?;
     c.end()?;

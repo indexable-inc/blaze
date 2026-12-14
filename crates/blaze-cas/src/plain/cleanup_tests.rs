@@ -116,6 +116,8 @@ enum Job {
     Answer { root: String, records: Vec<u32>, life_ns: u64, fold: bool },
     /// Commits `records` (taking a lease) and dies before any answer.
     Dies { records: Vec<u32> },
+    /// Reclaims retired files after scanning the simulated store with no external sessions.
+    Reclaim,
 }
 
 enum Step {
@@ -215,6 +217,10 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
             let (records, root) = match &p.job {
                 Job::Answer { root, records, life_ns, fold } => (records.clone(), Some((root.clone(), *life_ns, *fold))),
                 Job::Dies { records } => (records.clone(), None),
+                Job::Reclaim => {
+                    p.store.set_external_reader_since(None, w.sim.wall_ns());
+                    (Vec::new_in(Global), Some(("unlink".to_owned(), ROOT_LIFE_NS, false)))
+                }
             };
             let mut named = Vec::new_in(w.root);
             for n in records {
@@ -498,7 +504,7 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
         w.sim.advance(Duration::from_secs(1));
     }
     w.sim.advance(Duration::from_nanos(GRACE_NS) + Duration::from_secs(1));
-    wave(&mut w, vec![Job::Answer { root: "unlink".to_owned(), records: Vec::new_in(Global), life_ns: ROOT_LIFE_NS, fold: false }], None);
+    wave(&mut w, vec![Job::Reclaim], None);
     problems.extend(unreadable(&mut w));
     let r = reader(&mut w).expect("the reader opens");
     let dead = w.dead.expect("a command died holding its lease");

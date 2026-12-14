@@ -571,7 +571,9 @@ pub(crate) fn preparse_world_outlines(
             let checkout = crate::source_tree::CheckoutBinding::capture();
             for _ in 0..helpers {
                 let worker_checkout = checkout.clone();
-                jobs.push(scope.may_overlap("names: wave-0 preparse outline", 1 << 20, move |worker_cx: &Cx| {
+                // The lazy checkout cache reads a whole file into worker_cx.frame(), separate
+                // from parser scratch. A short frame caches the read failure for later stages.
+                jobs.push(scope.may_overlap("names: wave-0 preparse outline", bstd::mem::TASK_FRAME, move |worker_cx: &Cx| {
                     let _checkout = worker_checkout.enter();
                     let mut scratch = Frame::new(Tag::Nameres).ok();
                     loop {

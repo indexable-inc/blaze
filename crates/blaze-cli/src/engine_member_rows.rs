@@ -482,11 +482,11 @@ impl<'r> Cursor<'r> {
         Ok(out)
     }
 
-    fn u8(&mut self, what: &'static str) -> Result<u8, RowRefused> {
+    fn read_u8(&mut self, what: &'static str) -> Result<u8, RowRefused> {
         Ok(self.take(1, what)?[0])
     }
 
-    fn u32(&mut self, what: &'static str) -> Result<u32, RowRefused> {
+    fn read_u32(&mut self, what: &'static str) -> Result<u32, RowRefused> {
         let b = self.take(4, what)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
@@ -499,7 +499,7 @@ impl<'r> Cursor<'r> {
     }
 
     fn text(&mut self, what: &'static str) -> Result<&'r str, RowRefused> {
-        let len = self.u32(what)?;
+        let len = self.read_u32(what)?;
         let at = self.at;
         let bytes = self.take(usize::try_from(len).unwrap_or(usize::MAX), what)?;
         core::str::from_utf8(bytes).map_err(|_| RowRefused::Utf8 { at })
@@ -508,7 +508,7 @@ impl<'r> Cursor<'r> {
     /// A count of entries each at least `least` bytes long, checked against what is left.
     fn count(&mut self, least: usize, what: &'static str) -> Result<usize, RowRefused> {
         let at = self.at;
-        let count = self.u32(what)?;
+        let count = self.read_u32(what)?;
         let n = usize::try_from(count).unwrap_or(usize::MAX);
         if n.saturating_mul(least) > self.bytes.len() - self.at {
             return Err(RowRefused::Count { at, what, count });
@@ -524,11 +524,11 @@ pub(crate) fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRo
     if c.take(MAGIC.len(), "magic").map_err(|_| RowRefused::Magic)? != &MAGIC[..] {
         return Err(RowRefused::Magic);
     }
-    let version = c.u32("version")?;
+    let version = c.read_u32("version")?;
     if version != VERSION {
         return Err(RowRefused::Version { found: version });
     }
-    let uncovered = c.u32("uncovered count")?;
+    let uncovered = c.read_u32("uncovered count")?;
     let n = c.count(4, "named bodies")?;
     if n > MOST_UNCOVERED_NAMED || u32::try_from(n).map_or(true, |n| n > uncovered) {
         return Err(RowRefused::Named { named: u32::try_from(n).unwrap_or(u32::MAX), uncovered });
@@ -541,10 +541,10 @@ pub(crate) fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRo
     let n = c.count(17, "written bodies")?;
     let mut written: AVec<'a, Written<'r>> = AVec::with_capacity_in(n, alloc);
     for _ in 0..n {
-        let file = c.u32("written body's file")?;
-        let entry = c.u32("written body's entry")?;
+        let file = c.read_u32("written body's file")?;
+        let entry = c.read_u32("written body's entry")?;
         let at = c.at;
-        let key = match c.u8("written body's key")? {
+        let key = match c.read_u8("written body's key")? {
             0 => None,
             1 => Some(c.key("written body's key")?),
             found => return Err(RowRefused::Tag { at, what: "written body's key", found }),
@@ -554,7 +554,7 @@ pub(crate) fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRo
         written.push(Written { top: (file, ItemIndex(entry)), key, by, label });
     }
     let at = c.at;
-    let blocks = match c.u8("blocks")? {
+    let blocks = match c.read_u8("blocks")? {
         0 => {
             // owner 32, key 32, a text's length 4.
             let n = c.count(68, "bodies of blocks")?;
@@ -569,7 +569,7 @@ pub(crate) fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRo
         }
         1 => {
             let at = c.at;
-            let code = c.u8("blocks' cause")?;
+            let code = c.read_u8("blocks' cause")?;
             Err(InBlocksError::of_code(code).ok_or(RowRefused::Tag { at, what: "blocks' cause", found: code })?)
         }
         found => return Err(RowRefused::Tag { at, what: "blocks", found }),

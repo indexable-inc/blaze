@@ -498,19 +498,19 @@ impl<'r> Cursor<'r> {
         Ok(out)
     }
 
-    fn u8(&mut self, what: &'static str) -> Result<u8, MembersRefused> {
+    fn read_u8(&mut self, what: &'static str) -> Result<u8, MembersRefused> {
         let b = self.take(1, what)?;
         b.first().copied().ok_or(MembersRefused::Short { at: self.pos(), what, need: 1 })
     }
 
-    fn u32(&mut self, what: &'static str) -> Result<u32, MembersRefused> {
+    fn read_u32(&mut self, what: &'static str) -> Result<u32, MembersRefused> {
         let b = self.take(4, what)?;
         let mut arr = [0u8; 4];
         arr.copy_from_slice(b);
         Ok(u32::from_le_bytes(arr))
     }
 
-    fn u64(&mut self, what: &'static str) -> Result<u64, MembersRefused> {
+    fn read_u64(&mut self, what: &'static str) -> Result<u64, MembersRefused> {
         let mut b = [0u8; 8];
         b.copy_from_slice(self.take(8, what)?);
         Ok(u64::from_le_bytes(b))
@@ -524,20 +524,20 @@ impl<'r> Cursor<'r> {
 
     fn name(&mut self, what: &'static str) -> Result<Name, MembersRefused> {
         let at = self.pos();
-        let byte = self.u8(what)?;
+        let byte = self.read_u8(what)?;
         let kind = blaze_drive::Kind::from_u8(byte).ok_or(MembersRefused::Kind { at, byte })?;
         Ok(Name::new(kind, self.id(what)?))
     }
 
     fn bytes(&mut self, what: &'static str) -> Result<&'r [u8], MembersRefused> {
-        let len = self.u32(what)?;
+        let len = self.read_u32(what)?;
         self.take(usize::try_from(len).unwrap_or(usize::MAX), what)
     }
 
     /// A count of entries each at least `least` bytes long, checked against what is left.
     fn count(&mut self, least: usize, what: &'static str) -> Result<usize, MembersRefused> {
         let at = self.pos();
-        let count = self.u32(what)?;
+        let count = self.read_u32(what)?;
         let n = usize::try_from(count).unwrap_or(usize::MAX);
         if n.saturating_mul(least) > self.bytes.len().saturating_sub(self.at) {
             return Err(MembersRefused::Count { at, what, count });
@@ -619,18 +619,18 @@ fn lower_bound_index(index_bytes: &[u8], count: usize, needle: &[u8; NAME_LEN]) 
 
 /// Decodes one member from `c` (shared by [`View::open`] and [`IndexedView`] selective decode).
 fn decode_one_member<'r>(c: &mut Cursor<'r>, alloc: Alloc<'r>) -> Result<Member<'r>, MembersRefused> {
-    let at = c.u32("a member's place")?;
+    let at = c.read_u32("a member's place")?;
     let unit_name = c.name("a member's unit")?;
     let mut prefix = [0u8; 8];
     prefix.copy_from_slice(c.take(8, "a member's crate prefix")?);
-    let test = c.u8("a member's test mark")? != 0;
+    let test = c.read_u8("a member's test mark")? != 0;
     let state_at = c.pos();
-    let state = match c.u8("a member's state tag")? {
+    let state = match c.read_u8("a member's state tag")? {
         0 => {
             let names = c.name("a member's names input")?;
             let names_out = c.id("a member's names record digest")?;
             let row = Key(c.id("a member's row key")?);
-            let uncovered = c.u32("a member's uncovered count")?;
+            let uncovered = c.read_u32("a member's uncovered count")?;
             let labels = c.count(4, "a member's named labels")?;
             let mut named = AVec::with_capacity_in(labels, alloc);
             for _ in 0..labels {
@@ -641,7 +641,7 @@ fn decode_one_member<'r>(c: &mut Cursor<'r>, alloc: Alloc<'r>) -> Result<Member<
             let held_n = c.count(HELD_LEAST, "a member's held files")?;
             let mut held = AVec::with_capacity_in(held_n, alloc);
             for _ in 0..held_n {
-                let file = c.u32("a held file's index")?;
+                let file = c.read_u32("a held file's index")?;
                 let slot = c.name("a held file's outline")?;
                 let path = c.bytes("a held file's path")?;
                 let entries = c.id("a held file's entries")?;
@@ -656,11 +656,11 @@ fn decode_one_member<'r>(c: &mut Cursor<'r>, alloc: Alloc<'r>) -> Result<Member<
             let names = c.name("a cut-scope member's names input")?;
             let names_out = c.id("a cut-scope member's names record digest")?;
             let missing = c.name("a cut-scope member's missing dependency")?;
-            let missing_failed = c.u8("a cut-scope member's missing-failed flag")? != 0;
+            let missing_failed = c.read_u8("a cut-scope member's missing-failed flag")? != 0;
             let held_n = c.count(HELD_LEAST, "a cut-scope member's held files")?;
             let mut held = AVec::with_capacity_in(held_n, alloc);
             for _ in 0..held_n {
-                let file = c.u32("a held file's index")?;
+                let file = c.read_u32("a held file's index")?;
                 let slot = c.name("a held file's outline")?;
                 let path = c.bytes("a held file's path")?;
                 let entries = c.id("a held file's entries")?;
@@ -701,11 +701,11 @@ impl<'r> IndexedView<'r> {
         }
         let graph_out = c.id("the graph's out")?;
         let tool = Tool(c.id("the tool")?);
-        let made_at = c.u64("the serial it was made at")?;
+        let made_at = c.read_u64("the serial it was made at")?;
         let member_count = c.count(MEMBER_DIR_ENTRY + MEMBER_LEAST, "members")?;
         let index_count = c.count(MEMBER_OFFSET_ENTRY, "member offset index entries")?;
         let payload_start_at = c.pos();
-        let payload_start_u32 = c.u32("the member payload start offset")?;
+        let payload_start_u32 = c.read_u32("the member payload start offset")?;
         let payload_start = usize::try_from(payload_start_u32).unwrap_or(usize::MAX);
 
         let dir_bytes = member_count

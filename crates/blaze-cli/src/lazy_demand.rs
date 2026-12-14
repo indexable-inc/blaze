@@ -2323,8 +2323,10 @@ fn path_matches_mod_ident(child_path: &str, mod_ident: &str) -> bool {
     module_stem_from_path(child_path).is_some_and(|stem| stem == mod_ident)
 }
 
+/// Primitive type names are legal item names. Keep them in the reachability
+/// graph because a token like `u32` can refer to a method in `reader.u32()`.
 #[inline]
-fn is_rust_keyword_or_prim(ident: &str) -> bool {
+pub(crate) fn is_rust_keyword(ident: &str) -> bool {
     matches!(
         ident,
         "fn" | "let" | "mut" | "if" | "else" | "match" | "for" | "while" | "loop"
@@ -2332,9 +2334,6 @@ fn is_rust_keyword_or_prim(ident: &str) -> bool {
             | "struct" | "enum" | "union" | "impl" | "trait" | "const" | "static"
             | "type" | "mod" | "use" | "move" | "ref" | "true" | "false" | "unsafe"
             | "async" | "await" | "break" | "continue" | "extern" | "dyn"
-            | "bool" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
-            | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64"
-            | "char" | "str"
     )
 }
 
@@ -2750,7 +2749,7 @@ fn parse_use_paths<'a, 'f>(
             if matches!(seg, "crate" | "self" | "super") {
                 continue;
             }
-            if !is_rust_keyword_or_prim(seg) {
+            if !is_rust_keyword(seg) {
                 if first_non_kw_mod.is_none() {
                     first_non_kw_mod = Some(seg);
                 }
@@ -2773,7 +2772,7 @@ fn parse_use_paths<'a, 'f>(
             TokenKind::Ident | TokenKind::RawIdent => {
                 let ident = strip_raw_prefix(word);
                 if saw_as {
-                    if ident != "_" && !is_rust_keyword_or_prim(ident) {
+                    if ident != "_" && !is_rust_keyword(ident) {
                         alias = Some(ident);
                     }
                     saw_as = false;
@@ -2849,7 +2848,7 @@ fn scan_idents_and_macros_in_slice<'a, 'f>(
             }
             TokenKind::Ident => {
                 if let Some(word) = slice.get(start..pos)
-                    && !is_rust_keyword_or_prim(word)
+                    && !is_rust_keyword(word)
                 {
                     idents_out.push(word);
                     last_ident = Some(word);

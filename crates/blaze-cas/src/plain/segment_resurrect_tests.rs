@@ -217,6 +217,7 @@ fn compact_all_r(sim: &mut Sim, d: &str, next_id: &mut u64, boot: u64, durable: 
     let mut gc = open_r(sim, d, next_id, boot, durable, liveness, Plant::None, root)?;
     for _ in 0..8u32 {
         let mut effects = Vec::new_in(Global);
+        gc.set_external_reader_since(None, sim.wall_ns());
         if !gc.compact(&mut effects) {
             break;
         }
@@ -592,6 +593,7 @@ fn resurrect_history(tape: &Tape, rplant: ResurrectPlant) -> ResurrectResult<()>
             d4_sim.advance(Duration::from_nanos(GRACE_NS + 2_000_000_000));
             {
                 let mut b = open_r(&mut d4_sim, d4, &mut n4, boot, durable, liveness, Plant::None, &root)?;
+                b.set_external_reader_since(None, d4_sim.wall_ns());
                 let mut b_fx = Vec::new_in(Global);
                 if b.compact(&mut b_fx) {
                     settle_r(&mut d4_sim, &mut b, &mut b_fx, "b unlink seg_same4")?;

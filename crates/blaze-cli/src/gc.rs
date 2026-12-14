@@ -203,6 +203,11 @@ pub(crate) struct ActiveSessions {
 }
 
 impl ActiveSessions {
+    /// A partial listing or an unverifiable lease cannot rule out even the oldest reader.
+    fn incomplete(self) -> Self {
+        Self { oldest_opened_ns: Some(0), ..self }
+    }
+
     /// Effective protection floor for GC unlinking and aux LRU eviction: when any live session
     /// exists, protects every record/segment modified or retired at or after
     /// `min(oldest_active_session_opened_ns, now_ns - ACTIVE_SESSION_GRACE_NS)`.
@@ -212,77 +217,59 @@ impl ActiveSessions {
 }
 
 /// Scans `<HOME>/.blaze/store/locks/` for live session leases, reaping dead-PID stale files
-/// (unless `dry_run`) and conservatively preserving unreadable or unknown-liveness leases within
-/// [`blaze_cas::plain::LEASE_NS`].
+/// (unless `dry_run`). Only a complete scan may authorize reclamation.
 pub(crate) fn scan_session_leases(
     cx: &Cx,
     blaze_dir: &Dir<ReadWrite>,
-    now_ns: u64,
     self_pid: Option<u32>,
     probe: &impl PidProbe,
     dry_run: bool,
 ) -> ActiveSessions {
     let mut out = ActiveSessions::default();
     let Ok(locks_root) = Path::new(STORE_LOCKS_DIR) else {
-        return out;
+        return out.incomplete();
     };
     let entries = match blaze_dir.entries(cx, &locks_root) {
         Ok(Some(entries)) => entries,
         Ok(None) => return out,
-        Err(_) => {
-            // Unreadable locks directory: conservatively pin the recent grace window.
-            out.live_count = 1;
-            out.oldest_opened_ns = Some(now_ns.saturating_sub(ACTIVE_SESSION_GRACE_NS));
-            return out;
-        }
+        Err(_) => return out.incomplete(),
     };
+    if entries.len() > AUX_SWEEP_MOST {
+        return out.incomplete();
+    }
     let frame = cx.frame();
     let mut buf = bstd::mem::Bytes::new_in(frame, "gc session lease read");
-    let limit = entries.len().min(AUX_SWEEP_MOST);
-    for i in 0..limit {
-        if entries.kind(i) != EntryKind::File {
+    for i in 0..entries.len() {
+        let name = entries.name(i);
+        if !name.starts_with("session-") || !name.ends_with(".lease") {
             continue;
         }
-        let name = entries.name(i);
-        if name.ends_with(".bstd-new") || !name.starts_with("session-") || !name.ends_with(".lease") {
-            continue;
+        if entries.kind(i) != EntryKind::File || entries.len_of(i) > SESSION_LEASE_READ_MOST {
+            return out.incomplete();
         }
         let Ok(path) = entries.path(i) else {
-            continue;
+            return out.incomplete();
         };
-        let look = entries.look(i);
-        let mtime_ns = match look.kind {
-            EntryKind::File | EntryKind::Dir | EntryKind::Link | EntryKind::Other => look.modified_ns,
-            EntryKind::Gone => continue,
-            EntryKind::Unknown => match blaze_dir.stat(cx, &path) {
-                Ok(Some(st)) => st.stamp.modified_ns,
-                Ok(None) => continue,
-                Err(_) => now_ns,
-            },
+        buf.clear();
+        let Ok(_) = blaze_dir.read_all(cx, &path, &mut buf) else {
+            return out.incomplete();
         };
-        let parsed = if entries.len_of(i) <= SESSION_LEASE_READ_MOST {
-            buf.clear();
-            match blaze_dir.read_all(cx, &path, &mut buf) {
-                Ok(_) => parse_session_lease(buf.as_slice()),
-                Err(_) => None,
-            }
-        } else {
-            None
+        let Some((pid, opened)) = parse_session_lease(buf.as_slice()) else {
+            return out.incomplete();
         };
-        let (pid_opt, opened_ns) = match parsed {
-            Some((pid, opened)) => (Some(pid), opened.min(mtime_ns)),
-            None => (parse_session_lease_name_pid(name), mtime_ns),
-        };
-        if pid_opt.is_some() && pid_opt == self_pid {
+        if parse_session_lease_name_pid(name) != Some(pid) {
+            return out.incomplete();
+        }
+        if Some(pid) == self_pid {
             continue;
         }
-        let state = pid_opt.map(|pid| probe.probe(pid));
-        match state {
-            Some(PidState::Alive) => {
+        match probe.probe(pid) {
+            PidState::Alive => {
+                let opened_ns = opened.min(entries.look(i).modified_ns);
                 out.live_count = out.live_count.saturating_add(1);
                 out.oldest_opened_ns = Some(out.oldest_opened_ns.map_or(opened_ns, |cur| cur.min(opened_ns)));
             }
-            Some(PidState::Dead) => {
+            PidState::Dead => {
                 if !dry_run
                     && let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No)
                 {
@@ -290,19 +277,7 @@ pub(crate) fn scan_session_leases(
                 }
                 out.stale_reaped = out.stale_reaped.saturating_add(1);
             }
-            Some(PidState::Unknown) | None => {
-                if now_ns.saturating_sub(mtime_ns) < blaze_cas::plain::LEASE_NS {
-                    out.live_count = out.live_count.saturating_add(1);
-                    out.oldest_opened_ns = Some(out.oldest_opened_ns.map_or(opened_ns, |cur| cur.min(opened_ns)));
-                } else {
-                    if !dry_run
-                        && let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No)
-                    {
-                        bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
-                    }
-                    out.stale_reaped = out.stale_reaped.saturating_add(1);
-                }
-            }
+            PidState::Unknown => return out.incomplete(),
         }
     }
     out
@@ -689,7 +664,7 @@ pub(crate) fn run_with_probe(
         if let Some(store_root_abs) = home.host_store_root() {
             crate::store::plain_place::exclude_store_from_backup(store_root_abs)?;
         }
-        let mut remaining_slices = GC_SLICES_MOST;
+        let mut retries = 0;
         let mut totals = Sliced::default();
         // Open the store ONCE: on a compaction conflict (`slice.aborted`), `Plain` refreshes its
         // manifest in-place and maps only delta segments from the concurrent writer so all
@@ -704,43 +679,46 @@ pub(crate) fn run_with_probe(
         let pid_check: &dyn PidCheck = if cx.is_simulated() { &NoPidCheck } else { &OsPidCheck };
         let _reclaimed = lent.reclaim_dead_leases(pid_check);
         summary.bytes_before = lent.total_bytes();
-        for attempt in 0..=GC_CONFLICT_RETRIES_MOST {
+        // A lease published during a scan may be absent from its listing. Bound reclamation
+        // by the start of that scan and refresh it before every slice, including retries.
+        let refresh_sessions = || {
+            let scanned_ns = clock.wall().as_ns();
+            let sessions = scan_session_leases(cx, home.dir(), self_pid, probe, false);
+            lent.set_external_reader_since(sessions.pin_cutoff_ns(scanned_ns), scanned_ns);
+        };
+        while summary.slices < GC_SLICES_MOST {
             crate::check_cancelled()?;
-            let cur_now_ns = clock.wall().as_ns();
-            let active_sessions = scan_session_leases(cx, home.dir(), cur_now_ns, self_pid, probe, false);
-            lent.set_external_reader_since(active_sessions.pin_cutoff_ns(cur_now_ns));
+            refresh_sessions();
             let par = crate::store::CxPar::new(cx);
             let ran = if opts.background {
-                lent.compact_par(remaining_slices, &par)
+                lent.compact_par(1, &par)
             } else {
-                lent.compact_foreground_par(remaining_slices, &par)
+                lent.compact_foreground_par(1, &par)
             }
             .map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
-            let mut aborted = false;
-            for slice in &ran {
-                if slice.aborted {
-                    aborted = true;
-                } else {
-                    totals = totals.and(*slice);
-                    if slice.segments > 0 || slice.evicted_roots > 0 || slice.removed > 0 || slice.orphans > 0 {
-                        summary.slices += 1;
-                        remaining_slices = remaining_slices.saturating_sub(1);
-                    }
+            let slice = ran[0];
+            if slice.aborted {
+                if retries == GC_CONFLICT_RETRIES_MOST {
+                    break;
                 }
-            }
-            if aborted && remaining_slices > 0 && attempt < GC_CONFLICT_RETRIES_MOST {
+                retries += 1;
                 // `Plain` already adopted the newer manifest and mapped delta segments in-place;
                 // re-probe any newly discovered same-boot leases and retry compaction directly.
                 let _ = lent.reclaim_dead_leases(pid_check);
                 continue;
             }
-            break;
+            totals = totals.and(slice);
+            if slice.segments == 0 && slice.evicted_roots == 0 && slice.removed == 0 && slice.orphans == 0 {
+                break;
+            }
+            summary.slices += 1;
+            if !slice.more {
+                break;
+            }
         }
         // Refresh live session leases before the final metadata-only unlink slice so any newly
         // started `blaze` / `blaze jit-exec` process pins its open generation and recent writes.
-        let cur_now_ns = clock.wall().as_ns();
-        let active_sessions = scan_session_leases(cx, home.dir(), cur_now_ns, self_pid, probe, false);
-        lent.set_external_reader_since(active_sessions.pin_cutoff_ns(cur_now_ns));
+        refresh_sessions();
         // Ensure any older retired files whose `GRACE_NS` elapsed before or during compaction
         // are unlinked via a zero-conflict metadata-only slice before exiting.
         if lent
@@ -893,8 +871,8 @@ fn run_dry(
 
     if store_exists {
         let lent = home.open_store_with_liveness(settings, facts, Liveness::Reached, heap.alloc())?;
-        let active_sessions = scan_session_leases(cx, home.dir(), now_ns, self_pid, probe, true);
-        lent.set_external_reader_since(active_sessions.pin_cutoff_ns(now_ns));
+        let active_sessions = scan_session_leases(cx, home.dir(), self_pid, probe, true);
+        lent.set_external_reader_since(active_sessions.pin_cutoff_ns(now_ns), now_ns);
         let pid_check: &dyn PidCheck = if cx.is_simulated() { &NoPidCheck } else { &OsPidCheck };
         let _reclaimed = lent.reclaim_dead_leases(pid_check);
         let plan = lent.plan_gc().map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
@@ -1717,7 +1695,7 @@ fn sweep_aux_inner_in_home(
     plant: AuxSweepPlant,
 ) -> AuxSummary {
     let active_pin_since_ns =
-        scan_session_leases(cx, blaze_dir, now_ns, None, probe, dry_run).pin_cutoff_ns(now_ns);
+        scan_session_leases(cx, blaze_dir, None, probe, dry_run).pin_cutoff_ns(now_ns);
     let mut ctx = AuxSweepCtx::new(
         now_ns,
         limits,

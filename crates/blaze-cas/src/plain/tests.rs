@@ -1531,6 +1531,7 @@ fn lost_after_the_slot(place: Place, plant: Plant) -> (Result<(), String>, bool)
             wait(&mut sim, Duration::from_nanos(super::GRACE_NS + 1_000_000_000));
             rot_segment(&mut sim, second);
             let mut r = [Actor::injecting(cfg(2, 3, false, &root), &root, plant, Some(place))];
+            r[0].store.set_external_reader_since(None, sim.wall_ns());
             settle(&mut sim, &mut r);
             let [r] = r;
             assert!(r.store.broken().is_some_and(injected), "{place:?}: {:?}", r.store.broken());
@@ -1997,6 +1998,7 @@ fn compaction_keeps_roots_and_the_grace_period() {
     }
     // Past it, the next slice unlinks what was retired.
     wait(&mut sim, Duration::from_nanos(super::GRACE_NS + 1_000_000_000));
+    w[0].store.set_external_reader_since(None, sim.wall_ns());
     assert!(w[0].store.compact(&mut w[0].effects));
     settle(&mut sim, &mut w);
     let sliced = w[0].store.take_sliced().unwrap();
