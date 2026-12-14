@@ -4066,6 +4066,24 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         }
     }
 
+    /// The outside word is visible immediately, even in a batch of cold records.
+    /// Finish this leaf's executable writes before publishing its address.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_builtin(&mut self, name: &str) -> Result<Option<u64>, RunModeError> {
+        let alloc = self.code.pending_words.get().1;
+        let mut bytes = guard(cap::Vec::new(), alloc);
+        let emitted = with alloc = alloc { blaze_export::pe::arm64_builtin(name, &mut bytes) };
+        if !emitted {
+            return Ok(None);
+        }
+        let at = self.reserve(bytes.len(), 4)?;
+        let offset = self.offset(at);
+        let mut batch = self.code.begin_patch_batch();
+        batch.write_exec(offset, &bytes).map_err(RunModeError::Sys)?;
+        let _ = batch.finish().map_err(RunModeError::Sys)?;
+        Ok(Some(at))
+    }
+
     fn at(&self, offset: usize) -> u64 {
         self.base + wide(offset)
     }

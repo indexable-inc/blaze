@@ -267,12 +267,14 @@ enum MiselBranchPgo<'p> {
     Bpg2(Bpg2View<'p>, Bpg2BodyKey),
 }
 
-/// Default OSR back-edge poll policy: enabled automatically in JIT fast-tier mode
-/// (`fast_mode && CallMode::GotSlot && sfi.is_none()`) so hot loops can OSR mid-loop
-/// into compiled `Opt` loop-entry variants without altering non-OSR/AOT/SFI output.
+/// Only Unix launchers provide the protected poll page and its fault handler.
+/// Windows fast-tier loops must remain runnable without an OSR runtime.
 #[inline]
 const fn default_emit_osr_polls(opts: MIseOpts<'_>) -> bool {
-    opts.fast_mode && matches!(opts.call_mode, CallMode::GotSlot) && opts.sfi.is_none()
+    matches!(opts.machine.os, Os::Linux | Os::MacOs)
+        && opts.fast_mode
+        && matches!(opts.call_mode, CallMode::GotSlot)
+        && opts.sfi.is_none()
 }
 
 /// Compiles verified LIR through the full V3 pure-SSA `MFunc` pipeline into native AArch64 code:
@@ -21871,6 +21873,15 @@ mod tests {
         let mut jit_fast = default_opts();
         jit_fast.fast_mode = true;
         jit_fast.call_mode = CallMode::GotSlot;
+        let mut windows = jit_fast;
+        windows.machine.os = Os::Windows;
+        let (win, _, stats) =
+            emit_mfunc_ssa_a64(verified, &NoNames, windows, alloc).expect("Windows fast JIT loop");
+        assert!(stats.fast_path_hit);
+        assert!(win.polls.is_empty() && win.loops.is_empty());
+        assert!(!win.targets.iter().any(|target| target.symbol == Symbol::of_name(super::OSR_POLL_SYMBOL)));
+        blaze_tier::record::seal(win).expect("Windows fast record must seal without OSR");
+
         let (emitted, _, stats) =
             must_ok_msg(emit_mfunc_ssa_a64(verified, &NoNames, jit_fast, alloc), "jit fast osr emit");
         assert!(stats.fast_path_hit);

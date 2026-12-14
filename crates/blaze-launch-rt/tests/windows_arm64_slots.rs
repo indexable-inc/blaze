@@ -31,6 +31,38 @@ impl RecordSource for InlineOnly {
 }
 
 #[test]
+fn windows_arm64_binds_and_runs_wide_builtins() {
+    use blaze_launch_rt::run_mode::{Dlsym, LauncherOwn};
+
+    let heap = blaze_own::testing::heap();
+    let shared = heap.shared();
+    let registry = Box::leak_static(Box::new_in(Registry::new_in(4, shared).expect("registry"), shared));
+    let writer = registry.writer().expect("unwind writer");
+    let bind = LauncherOwn::new(Dlsym);
+    let mut memory = NativeMemory::new(bind, heap.alloc(), shared, writer).expect("dual-view code");
+    let record = RecordId([0x12; 32]);
+    memory.begin_code_batch();
+    for name in [
+        "__udivti3", "__umodti3", "__divti3", "__modti3",
+        "__floatuntisf", "__floatuntidf", "__floattisf", "__floattidf",
+        "__fixunssfti", "__fixunsdfti", "__fixsfti", "__fixdfti",
+    ] {
+        let symbol = Symbol::of_name(name);
+        let at = memory.reserve(0, 4).expect("next run address");
+        let bound = memory.outside(record, symbol, name, false).expect("bind compiler leaf");
+        assert_eq!(bound.value, at);
+        assert_eq!(memory.outside(record, symbol, name, true).expect("cached word"), bound);
+        if name == "__umodti3" {
+            // SAFETY: the published leaf accepts x1:x0 and x3:x2, returns x1:x0,
+            // and stays executable throughout this call. Only read the low word.
+            let rem: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { core::mem::transmute(bound.value) };
+            assert_eq!(rem(9, 1, 10, 0), 5); // (2^64 + 9) % 10
+        }
+    }
+    memory.finish_code_batch().expect("finish batch");
+}
+
+#[test]
 fn arm64_promotes_the_live_entry_thunk() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();

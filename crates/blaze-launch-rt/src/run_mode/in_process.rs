@@ -609,6 +609,14 @@ where
                 }
             };
 
+            // Guest std may release its Windows FLS key here and run TLS
+            // destructors synchronously. Keep adoption, the host table and
+            // lazy dispatch live through the last callback.
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            let exit = super::thread_locals::windows::with_exit_callbacks(|| {
+                call_entry_with(thunk, resolved_handed, argc, entry_args.argv)
+            });
+            #[cfg(not(all(windows, target_arch = "aarch64")))]
             let exit = call_entry_with(thunk, resolved_handed, argc, entry_args.argv);
             drop(host_table);
             drop(host_owner);

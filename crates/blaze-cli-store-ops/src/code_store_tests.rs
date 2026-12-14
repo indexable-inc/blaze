@@ -154,7 +154,11 @@ fn windows_hosted_tls_separates_cached_code_from_pe_images() {
     assert_ne!(lazy(&pe), lazy(&hosted));
     let mut unwind = pe;
     unwind.settings.panic = PanicStrategy::Unwind;
-    assert!(unwind.for_windows_hosted().is_none());
+    let seh = unwind.for_windows_hosted().expect("scoped ARM64 guest with SEH");
+    assert_ne!(code_key(&parts, &unwind), code_key(&parts, &seh));
+    assert_ne!(code_key(&parts, &hosted), code_key(&parts, &seh));
+    assert_ne!(lazy(&unwind), lazy(&seh));
+    assert_ne!(lazy(&hosted), lazy(&seh));
     let opt = Builder { tier: TierName::Optimizer, ..pe };
     assert!(opt.for_windows_hosted().is_none());
 }

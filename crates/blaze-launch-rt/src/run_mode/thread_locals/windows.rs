@@ -1,7 +1,8 @@
 //! Hosted Windows ARM64 TLS. The host PE owns ROOT. Only a scoped guest entry
 //! thread can use it, and its parent owns the copies until the OS join has
-//! finished running guest TLS destructors. There is no process-wide FLS key
-//! or callback into executable memory that may later be unmapped.
+//! finished running guest TLS destructors. Guest std uses a process-wide
+//! FLS key. Its unload hook must run while the entry can still call guest
+//! code, before the code holding the FLS destructor disappears.
 
 use core::cell::Cell;
 use core::ptr;
@@ -28,7 +29,7 @@ pub(in super::super) fn run<R: Send>(
     stack_bytes: usize,
     entry: impl FnOnce() -> R + Send,
 ) -> Result<R, &'static str> {
-    let owner = Mutex::new(Copies { descriptor: 0, slots: Vec::new() });
+    let owner = Mutex::new(Copies { descriptor: 0, slots: Vec::new(), callbacks: None });
     entry_thread::run(stack_bytes, || {
         ROOT.set(&owner);
         entry()
@@ -38,6 +39,60 @@ pub(in super::super) fn run<R: Send>(
 struct Copies {
     descriptor: usize,
     slots: Vec<Option<Slot>>,
+    // Closed before guest entry and during the OS thread's final TLS cleanup.
+    callbacks: Option<Vec<unsafe extern "C" fn()>>,
+}
+
+/// Guest std's Windows TLS guard registers free_fls_key_at_exit here. Never
+/// hand a pointer to a guest thunk to the process CRT. A successful caller
+/// must keep the non-unwinding callback valid until this entry finishes.
+pub(in super::super) unsafe extern "C" fn atexit(callback: Option<unsafe extern "C" fn()>) -> i32 {
+    let Some(callback) = callback else { return 1 };
+    // SAFETY: only run installs ROOT, and its owner outlives the OS thread.
+    let Some(owner) = (unsafe { ROOT.get().as_ref() }) else { return 1 };
+    let Ok(mut copies) = owner.try_lock() else { return 1 };
+    let Some(callbacks) = &mut copies.callbacks else { return 1 };
+    if callbacks.try_reserve(1).is_err() {
+        return 1;
+    }
+    callbacks.push(callback);
+    0
+}
+
+/// Only the single adopted entry thread may register or invoke callbacks.
+/// Keep the queue open during draining so a callback can register another
+/// one. Close it before the host drops its table or starts thread teardown.
+pub(in super::super) fn with_exit_callbacks<R>(entry: impl FnOnce() -> R) -> R {
+    struct Drain<'a>(&'a Mutex<Copies>);
+    impl Drop for Drain<'_> {
+        fn drop(&mut self) {
+            loop {
+                let callback = {
+                    let Ok(mut copies) = self.0.try_lock() else { std::process::abort() };
+                    let Some(callback) = copies.callbacks.as_mut().and_then(Vec::pop) else {
+                        copies.callbacks = None;
+                        return;
+                    };
+                    callback
+                };
+                // SAFETY: atexit requires callbacks valid for this entry.
+                // The lock is released before any TLS lookup, lazy call,
+                // FLS destructor or nested atexit registration.
+                unsafe { callback() };
+            }
+        }
+    }
+    // SAFETY: run joins this thread before dropping the owner.
+    let Some(owner) = (unsafe { ROOT.get().as_ref() }) else { std::process::abort() };
+    {
+        let Ok(mut copies) = owner.try_lock() else { std::process::abort() };
+        if copies.callbacks.is_some() {
+            std::process::abort();
+        }
+        copies.callbacks = Some(Vec::new());
+    }
+    let _drain = Drain(owner);
+    entry()
 }
 
 struct Slot {
@@ -131,6 +186,48 @@ unsafe extern "C" fn get(desc: *const u8, index: usize) -> *mut u8 {
 mod tests {
     use super::*;
     use blaze_code::tls::{DESC_BYTES, descriptor, var_row};
+
+    #[test]
+    fn windows_atexit_is_entry_scoped_and_drains_nested_callbacks_first() {
+        use crate::run_mode::{Bind, Dlsym, LauncherOwn};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static ORDER: AtomicU32 = AtomicU32::new(0);
+
+        fn record(digit: u32) {
+            // Only the guest thread writes, and the test reads after join.
+            ORDER.store(10 * ORDER.load(Ordering::Relaxed) + digit, Ordering::Relaxed);
+        }
+        extern "C" fn first() { record(1); }
+        extern "C" fn nested() { record(3); }
+        extern "C" fn second() {
+            record(2);
+            // SAFETY: nested is a permanent, non-unwinding function.
+            if unsafe { atexit(Some(nested)) } != 0 {
+                record(9);
+            }
+        }
+
+        let mut bind = LauncherOwn::new(Dlsym);
+        assert_eq!(bind.intercept("atexit"), Some(atexit as *const () as u64));
+        // SAFETY: first is a permanent, non-unwinding function.
+        assert_ne!(unsafe { atexit(Some(first)) }, 0);
+        run(2 << 20, || {
+            // SAFETY: all callbacks have static lifetime. Null is refused.
+            assert_ne!(unsafe { atexit(Some(first)) }, 0);
+            with_exit_callbacks(|| unsafe {
+                assert_ne!(atexit(None), 0);
+                assert_eq!(atexit(Some(first)), 0);
+                assert_eq!(atexit(Some(second)), 0);
+                assert_eq!(ORDER.load(Ordering::Relaxed), 0);
+            });
+            // SAFETY: first outlives the thread. ROOT is still live but the
+            // closed queue must not retain any late callback.
+            assert_ne!(unsafe { atexit(Some(first)) }, 0);
+        }).expect("guest joined");
+        assert_eq!(ORDER.load(Ordering::Relaxed), 231);
+        run(2 << 20, || with_exit_callbacks(|| {})).expect("next guest joined");
+        assert_eq!(ORDER.load(Ordering::Relaxed), 231);
+    }
 
     #[test]
     fn windows_hosted_tls_first_access_from_destructor() {

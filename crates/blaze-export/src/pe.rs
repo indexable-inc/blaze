@@ -34,6 +34,29 @@ use crate::par::{
     OffsetSink, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
 
+/// Append a Windows ARM64 compiler builtin shared by PE and hosted code.
+/// These leaves use only volatile registers, with no stack, calls or relocations.
+/// Other names leave `code` unchanged, including UCRT wrappers that need an IAT.
+pub fn arm64_builtin(name: &str, code: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
+    let mut emit = |word| bytes::u32(code, word);
+    match name {
+        "__udivti3" => wide_div::div_rem(false, false, &mut emit),
+        "__umodti3" => wide_div::div_rem(false, true, &mut emit),
+        "__divti3" => wide_div::div_rem(true, false, &mut emit),
+        "__modti3" => wide_div::div_rem(true, true, &mut emit),
+        "__floatuntisf" => wide_to_float::to_float(false, false, &mut emit),
+        "__floatuntidf" => wide_to_float::to_float(false, true, &mut emit),
+        "__floattisf" => wide_to_float::to_float(true, false, &mut emit),
+        "__floattidf" => wide_to_float::to_float(true, true, &mut emit),
+        "__fixunssfti" => float_to_wide::from_float(false, false, &mut emit),
+        "__fixunsdfti" => float_to_wide::from_float(false, true, &mut emit),
+        "__fixsfti" => float_to_wide::from_float(true, false, &mut emit),
+        "__fixdfti" => float_to_wide::from_float(true, true, &mut emit),
+        _ => return false,
+    }
+    true
+}
+
 /// Statically linked compiler builtins and UCRT inline functions. The caller
 /// uses the same rebased GOT slot for direct calls and function pointers.
 pub(crate) struct Arm64Runtime {
@@ -71,30 +94,15 @@ impl Arm64Runtime {
         if platform == Platform::WindowsArm64 {
             for (index, import) in imports.iter().enumerate() {
                 let at = start + usize_to_u64(code.len());
-                let mut emit = |word| bytes::u32(&mut code, word);
-                match import.name {
-                    "__udivti3" => wide_div::div_rem(false, false, &mut emit),
-                    "__umodti3" => wide_div::div_rem(false, true, &mut emit),
-                    "__divti3" => wide_div::div_rem(true, false, &mut emit),
-                    "__modti3" => wide_div::div_rem(true, true, &mut emit),
-                    "__floatuntisf" => wide_to_float::to_float(false, false, &mut emit),
-                    "__floatuntidf" => wide_to_float::to_float(false, true, &mut emit),
-                    "__floattisf" => wide_to_float::to_float(true, false, &mut emit),
-                    "__floattidf" => wide_to_float::to_float(true, true, &mut emit),
-                    "__fixunssfti" => float_to_wide::from_float(false, false, &mut emit),
-                    "__fixunsdfti" => float_to_wide::from_float(false, true, &mut emit),
-                    "__fixsfti" => float_to_wide::from_float(true, false, &mut emit),
-                    "__fixdfti" => float_to_wide::from_float(true, true, &mut emit),
-                    name => {
-                        let Some(shim) = ucrt::Shim::named(name) else { continue };
-                        shim.emit(&mut |inst| match inst {
-                            ucrt::Inst::Word(word) => bytes::u32(&mut code, word),
-                            ucrt::Inst::Call(target) => {
-                                calls.push((code.len(), target));
-                                code.extend_from_slice(&[0; 12]); // adrp / ldr / blr
-                            }
-                        });
-                    }
+                if !arm64_builtin(import.name, &mut code) {
+                    let Some(shim) = ucrt::Shim::named(import.name) else { continue };
+                    shim.emit(&mut |inst| match inst {
+                        ucrt::Inst::Word(word) => bytes::u32(&mut code, word),
+                        ucrt::Inst::Call(target) => {
+                            calls.push((code.len(), target));
+                            code.extend_from_slice(&[0; 12]); // adrp / ldr / blr
+                        }
+                    });
                 }
                 entries.push((index, at));
             }
