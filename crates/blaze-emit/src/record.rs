@@ -214,7 +214,7 @@ pub(crate) fn emit_record_sourced<'a>(
         let target = match row.to {
             WordTo::OwnCode => OWN_CODE,
             WordTo::OwnRelro => OWN_RELRO,
-            WordTo::Import(to) => target_of(&mut record, names, to, row.addend)?,
+            WordTo::Import(to) => target_of(&mut record, names, isa.os, to, row.addend)?,
         };
         record.words.push(Word { at: row.at, target, addend: row.addend });
     }
@@ -236,8 +236,17 @@ pub(crate) fn emit_record_sourced<'a>(
 
 /// The index of `to` among `record`'s targets (added again each time: `seal` merges equal
 /// targets), for a site (`addend` 0) or a word holding its address plus `addend`.
-fn target_of(record: &mut Emitted<'_>, names: &dyn Names, to: RelocTo, addend: i64) -> Result<u32, RecordEmitError> {
+fn target_of(
+    record: &mut Emitted<'_>,
+    names: &dyn Names,
+    os: crate::Os,
+    to: RelocTo,
+    addend: i64,
+) -> Result<u32, RecordEmitError> {
     let (of, space) = match to {
+        RelocTo::Routine(crate::Routine::UnwindResume) if os == crate::Os::Windows => {
+            return Ok(record.outside(crate::WINDOWS_RAISE));
+        }
         // The C library's or the compiler runtime's: the record keeps the name for `dlsym`.
         RelocTo::Routine(routine) => return Ok(record.outside(routine.symbol())),
         // A function's address is its body's: its import word holds it, and the image rewrites

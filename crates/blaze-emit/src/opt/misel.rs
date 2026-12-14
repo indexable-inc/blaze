@@ -2726,9 +2726,6 @@ pub(crate) fn check_misel_subset(
         match view.block_kind(blk) {
             BlockKind::Normal | BlockKind::Cold => {}
             BlockKind::Cleanup | BlockKind::Catch | BlockKind::Terminate => {
-                if machine.os == Os::Windows {
-                    return Err(refuse(None, crate::WINDOWS_EH));
-                }
                 has_landing_blocks = true;
                 let params = view.params(blk);
                 if params.len() != 1 || ty_at(view, params.start) != Ty::PTR {
@@ -2753,9 +2750,6 @@ pub(crate) fn check_misel_subset(
         let op = view.op(inst);
         let res_ty = ty_at(view, inst);
         let flags = view.flags(inst);
-        if machine.os == Os::Windows && matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume) {
-            return Err(refuse(Some(inst), crate::WINDOWS_EH));
-        }
         let honoured = match op {
             Op::Load | Op::Store => Flags::VOLATILE.0,
             Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence => 0xff,
@@ -9956,10 +9950,26 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             Op::Resume => {
                 let exc = o.value();
                 let exc_r = self.get_val(exc, true);
-                self.mfunc.push_parallel_copy(&[(MReg::gpr(0), exc_r)], MInstFlags::NONE);
-                let target_id = self.targets.intern_c_name("_Unwind_Resume")?;
+                let name = if self.opts.machine.os == Os::Windows {
+                    // Preserve the landing argument even if allocated in x0..x2.
+                    let code = MReg::V(self.materialize_int_const(crate::WINDOWS_RUST_PANIC, true));
+                    let flags = MReg::V(self.materialize_int_const(1, true));
+                    let count = MReg::V(self.materialize_int_const(2, true));
+                    let pairs = [
+                        (MReg::gpr(0), code),
+                        (MReg::gpr(1), flags),
+                        (MReg::gpr(2), count),
+                        (MReg::gpr(3), exc_r),
+                    ];
+                    self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+                    crate::WINDOWS_RAISE
+                } else {
+                    self.mfunc.push_parallel_copy(&[(MReg::gpr(0), exc_r)], MInstFlags::NONE);
+                    "_Unwind_Resume"
+                };
+                let target_id = self.targets.intern_c_name(name)?;
                 let call_mi = self.emit_direct_call_site(target_id, CallClobbers::C_ABI_ARM64);
-                // `_Unwind_Resume` ALWAYS gets a `Continue` row (libunwind phase 2 queries this site!).
+                // Both libunwind phase 2 and a re-raised Windows panic query this cleanup site.
                 self.attach_unwind_row(call_mi, None)?;
                 let imm = u16_of(BRK_UNREACHABLE).ok_or_else(|| refuse(Some(inst), "trap code exceeds BRK immediate"))?;
                 self.push_op(

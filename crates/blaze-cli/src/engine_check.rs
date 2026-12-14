@@ -1508,12 +1508,12 @@ fn tools_with_request_policy(
             }
         }
     }
-    // Keep previously sealed graphs with the generic unwind default out of
-    // Windows ARM64 requests, including when that target is the host.
-    if crate::engine_start::abort_only(target) {
+    // Keep older Windows graphs without an explicit SEH profile out of the
+    // cache lookup, including when Windows ARM64 is the host.
+    if crate::engine_start::defaults_to_abort(target) {
         for kind in [Kind::Units, Kind::UnitGraph] {
             if let Some(slot) = tools.0.get_mut(kind.index()) {
-                fold(slot, 0x42, &[target.as_str(), "panic=abort"]);
+                fold(slot, 0x42, &[target.as_str(), "default-abort+seh-v1"]);
             }
         }
     }
@@ -4933,7 +4933,7 @@ fn check_and_open<R>(
         let Edge { root, opts, mut shown, err, caps, shown_root, frame, mut place, lazy_sdk, workers, producers, member, is_remote, unsafe_policy, .. } = edge;
         // Validate the active profile before any cached graph can bypass the
         // manifest read. Keep these exact settings for both cfg and emission.
-        if crate::engine_start::abort_only(place.target)
+        if crate::engine_start::defaults_to_abort(place.target)
             && let OpenMode::Start { scope, .. } = mode
             && let Some(profile) = scope.program_profile()
         {
@@ -7927,7 +7927,7 @@ fn checking<'f, 's: 'f>(
                             if let (Some(lockfile), Some(parts)) = (laid_here.lock.as_ref(), laid_here.parts.take()) {
                                 let program = if let Some((panic, _)) = place.program_profile {
                                     panic
-                                } else if crate::engine_start::abort_only(place.target) {
+                                } else if crate::engine_start::defaults_to_abort(place.target) {
                                     let manifest = crate::units::active_root_manifest(frame);
                                     let dev = blaze_manifest::layout::profile::BuiltinProfile::Dev;
                                     crate::engine_start::profile_settings(cx, root, manifest, dev, Some(place.target), frame)?.0

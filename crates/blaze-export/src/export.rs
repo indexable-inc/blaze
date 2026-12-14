@@ -689,9 +689,13 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     let mut times = ExportLinkTimes::default();
     let capture_slots = capture_slots && !platform.is_windows();
     let incremental = if platform.is_windows() { IncrementalLayoutConfig::COMPACT } else { incremental };
-    if platform == Platform::WindowsArm64 && program.panic == Panic::Unwind {
-        return Err(ExportError::PeEmit(pe::PeEmitError::UnsupportedArm64PanicUnwind).into());
-    }
+    // Only the executable containing its own Rust SEH personality can dispatch
+    // this private panic protocol. Aborting exports must still reject landing pads.
+    let arm64_personality = if platform == Platform::WindowsArm64 && program.panic == Panic::Unwind {
+        Some(program.personality.ok_or(ExportError::PeEmit(pe::PeEmitError::UnsupportedArm64PanicUnwind))?)
+    } else {
+        None
+    };
     if link_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
         return Err(ExportError::StaticPieUnsupportedPlatform { platform }.into());
     }
@@ -1003,6 +1007,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             };
             let (unwind_fns, identity) = pe::write_laid_par_into_sink(
                 arch,
+                arm64_personality,
                 &laid,
                 &members,
                 &text_plan,

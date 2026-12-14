@@ -542,7 +542,10 @@ impl Os {
     }
 }
 
-const WINDOWS_EH: &str = "Windows ARM64 exception handling";
+// Keep the exception code and the two payload words in sync with panic_unwind.
+// RaiseException(code, EXCEPTION_NONCONTINUABLE, 2, &[cookie, exception]).
+const WINDOWS_RUST_PANIC: u64 = 0xe042_4c5a;
+const WINDOWS_RAISE: &str = "kernel32.dll!RaiseException";
 
 /// A routine of the system's C library or its compiler runtime the code calls (C convention,
 /// AAPCS64: a 128-bit integer in an `x` register pair, low word first, starting at `x0` or
@@ -586,8 +589,8 @@ pub enum Routine {
     Fixsfti,
     /// `__fixunssfti(f32) -> u128`.
     Fixunssfti,
-    /// `_Unwind_Resume(exception)`: a landing block's `resume` (pass/unwind.rs); it does not
-    /// return. macOS: libSystem (its libunwind); Linux: libgcc_s.
+    /// A landing block's non-returning `resume` (pass/unwind.rs). The Windows ARM64
+    /// record binds it to `RaiseException`. Other targets call `_Unwind_Resume`.
     UnwindResume,
 }
 
