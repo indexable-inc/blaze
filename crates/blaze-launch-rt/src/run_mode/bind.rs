@@ -84,7 +84,7 @@ impl core::error::Error for BindError {}
 
 /// How a run binds a C name no record of the program defines.
 pub trait Bind {
-    /// Permit the run to supply PE compiler leaves and the scoped CreateThread shim.
+    /// Permit the run to supply PE compiler leaves, UCRT inline functions and scoped CreateThread.
     /// A restricted binder must retain authority over every name it refuses.
     #[cfg(all(windows, target_arch = "aarch64"))]
     fn arm64_runtime(&self) -> bool {

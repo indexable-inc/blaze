@@ -4002,6 +4002,8 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             unwind,
             #[cfg(all(windows, target_arch = "aarch64"))]
             arm64_handler: None,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            arm64_ucrt: [0; blaze_export::pe::ucrt::Shim::COUNT],
             data_base,
             data_next: 0,
             #[cfg(windows)]
@@ -4082,6 +4084,103 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         batch.write_exec(offset, &bytes).map_err(RunModeError::Sys)?;
         let _ = batch.finish().map_err(RunModeError::Sys)?;
         Ok(Some(at))
+    }
+
+    /// The SDK's inline functions have no UCRT exports of their own. Keep
+    /// each dependency qualified and subject to the same binder as the guest.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_crt_call(&mut self, target: &str) -> Result<u64, BindError> {
+        use core::fmt::Write as _;
+        let mut name = blaze_own::fixed::FixedString::<64>::new();
+        write!(name, "ucrtbase.dll!{target}\0").map_err(|_| BindError::UnsupportedDllImport)?;
+        let name = name.as_str();
+        let cname = core::ffi::CStr::from_bytes_with_nul(name.as_bytes()).map_err(|_| BindError::UnsupportedDllImport)?;
+        self.bind.address(&name[..name.len() - 1], cname)
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_crt(
+        &mut self,
+        record: RecordId,
+        symbol: CodeSymbol,
+        name: &str,
+        shim: blaze_export::pe::ucrt::Shim,
+        weak: bool,
+    ) -> Result<u64, RunModeError> {
+        use blaze_code::a64::{BLR_X16, Reg, mov_u64_fixed};
+        use blaze_export::pe::{PeEmitError, ucrt::Inst};
+
+        let index = shim as usize;
+        if self.arm64_ucrt[index] != 0 {
+            return Ok(self.arm64_ucrt[index]);
+        }
+        let alloc = self.code.pending_words.get().1;
+        let mut code = guard(cap::Vec::new(), alloc);
+        let mut failure = None;
+        with alloc = alloc {
+            shim.emit(&mut |inst| match inst {
+                Inst::Word(word) => code.extend_from_slice(&word.to_le_bytes()),
+                // printf has two dependencies. A later miss must never
+                // turn a binder's refusal into a weak null result.
+                Inst::Call(_) if failure.is_some() => {}
+                Inst::Call(target) => match self.arm64_crt_call(target) {
+                    Ok(address) if address != 0 => {
+                        for word in mov_u64_fixed(Reg::new(16), address) {
+                            code.extend_from_slice(&word.to_le_bytes());
+                        }
+                        code.extend_from_slice(&BLR_X16.to_le_bytes());
+                    }
+                    Ok(_) => failure = Some(BindError::NotFound),
+                    Err(why) => failure = Some(why),
+                },
+            });
+        }
+        if let Some(why) = failure {
+            if weak && why == BindError::NotFound {
+                return Ok(0);
+            }
+            return Err(RunModeError::Outside { record, symbol, name: CName::new(name), why: why.reason() });
+        }
+        let error = |why| RunModeError::Arm64Unwind { record, why };
+        let rva = |offset| u32::try_from(offset).map_err(|_| error(PeEmitError::UnwindOutOfBounds));
+        let at = self.reserve(code.len(), 4)?;
+        let table_at = self.reserve(0, 8)?;
+        let offset = self.offset(at);
+        let table_offset = self.offset(table_at);
+        let mut bytes = guard(cap::Vec::new(), alloc);
+        let code_rva = rva(offset)?;
+        let table_rva = rva(table_offset)?;
+        let count = with alloc = alloc {
+            shim.jit_unwind(symbol, &code, code_rva, table_rva, &mut bytes)
+        }.map_err(error)?;
+        if count == 0 || self.reserve(bytes.len(), 8)? != table_at {
+            return Err(error(PeEmitError::UnwindOutOfBounds));
+        }
+        // Flush only this wrapper. Publishing pending words from the enclosing
+        // batch here could expose bodies before their own Register step.
+        self.code.copy_data(table_offset, &bytes).map_err(RunModeError::Sys)?;
+        let mut batch = self.code.begin_patch_batch();
+        batch.write_exec(offset, &code).map_err(RunModeError::Sys)?;
+        let _ = batch.finish().map_err(RunModeError::Sys)?;
+        let table = Arm64Table { at: table_at, count, bytes: &bytes };
+        self.register_arm64(at, code.len(), table, u64::from(MOST_SLOTS) + index as u64)?;
+        self.arm64_ucrt[index] = at;
+        Ok(at)
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn register_arm64(&mut self, at: u64, len: usize, table: Arm64Table<'_>, id: u64) -> Result<(), RunModeError> {
+        let span = crate::unwind_reg::Span {
+            code_lo: at,
+            code_hi: at + len as u64,
+            eh_at: table.at,
+            eh_len: table.bytes.len() as u64,
+            id,
+        };
+        // SAFETY: prepare_placing and arm64_crt encode RVAs against this run
+        // view, copy and flush before registration. The append-only mapping
+        // pins each table and body even after the control thread returns.
+        unsafe { self.unwind.add_arm64(span, table.count, self.base as usize) }.map_err(RunModeError::Unwinder)
     }
 
     fn at(&self, offset: usize) -> u64 {
@@ -4363,18 +4462,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             Step::Register => {
                 #[cfg(all(windows, target_arch = "aarch64"))]
                 if let Some(table) = placing.arm64 {
-                    let span = crate::unwind_reg::Span {
-                        code_lo: placing.code_at,
-                        code_hi: placing.code_at + placing.code.len() as u64,
-                        eh_at: table.at,
-                        eh_len: table.bytes.len() as u64,
-                        id: u64::from(placing.slot.0),
-                    };
-                    // SAFETY: prepare_placing encoded both RVAs against this run view.
-                    // Copy and Flush completed before Register. The append-only mapping
-                    // pins every generation, even after the control thread returns.
-                    unsafe { self.unwind.add_arm64(span, table.count, self.base as usize) }
-                        .map_err(RunModeError::Unwinder)?;
+                    self.register_arm64(placing.code_at, placing.code.len(), table, u64::from(placing.slot.0))?;
                 }
                 if let Some(span) = personality::span_of(placing) {
                     // SAFETY: only the run's placement paths build Placing, with eh.rs
