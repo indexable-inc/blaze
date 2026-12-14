@@ -20,7 +20,7 @@ const CANNOT_UNWIND: ItemKey = ItemKey(140);
 
 /// `[extern "C"] fn main() { [let a = G { x: 1 };] f(); }` built under `panic`, checked and
 /// verified (not emitted): its LIR text and the build.
-fn one_call(panic: crate::Panic, c_abi: bool, local: bool) -> (String, Built<Global>) {
+fn one_call(panic: crate::Panic, c_abi: bool, local: bool, result: PNode) -> (String, Built<Global>) {
     let mut w = TestWorld::new();
     w.panic = panic;
     w.func(1, "main", &[], UNIT);
@@ -32,7 +32,7 @@ fn one_call(panic: crate::Panic, c_abi: bool, local: bool) -> (String, Built<Glo
     g_world(&mut w);
     w.func(140, "panic_cannot_unwind", &[], PNode::Never);
     w.cannot_unwind = Some(CANNOT_UNWIND);
-    w.func(33, "f", &[], UNIT);
+    w.func(33, "f", &[], result);
     let mut b = BodyBuf::new();
     let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
     if local {
@@ -60,6 +60,14 @@ fn words(line: &str) -> impl Iterator<Item = &str> + '_ {
     line.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
 }
 
+/// A panic call diverges. Its absent return edge must not erase the unwind edge.
+#[test]
+fn a_diverging_call_in_a_nounwind_body_terminates() {
+    let (text, built) = one_call(crate::Panic::Unwind, true, false, PNode::Never);
+    assert!(text.contains("invoke") && text.contains(" terminate:"), "{text}");
+    assert!(built.refs.iter().any(|r| r.item == CANNOT_UNWIND), "{text}");
+}
+
 /// Under `Unwind`, `extern "C" fn main() { f(); }` (and the same with a live `G` local) has
 /// one `invoke` for `f()`, and with the local one for its drop, whose unwind block is the one `terminate` block; that
 /// block makes one call, of `panic_cannot_unwind`, and ends in `unreachable`; no `cleanup`
@@ -71,7 +79,7 @@ fn words(line: &str) -> impl Iterator<Item = &str> + '_ {
 #[test]
 fn an_extern_c_bodys_call_lands_on_terminate() {
     for local in [false, true] {
-        let (text, built) = one_call(crate::Panic::Unwind, true, local);
+        let (text, built) = one_call(crate::Panic::Unwind, true, local, UNIT);
         let header = text.lines().next().unwrap_or("");
         assert!(words(header).any(|w| w == "nounwind"), "the extern \"C\" body is nounwind (local {local}):\n{text}");
         let invokes: Vec<&str, Global> = {
@@ -110,9 +118,9 @@ fn an_extern_c_bodys_call_lands_on_terminate() {
         assert!(words(calls[0]).any(|w| w == reference), "it calls panic_cannot_unwind, {reference} (local {local}):\n{text}");
         assert!(body.last().is_some_and(|l| l.contains("unreachable")), "the terminate block ends in unreachable (local {local}):\n{text}");
     }
-    let (abort, _) = one_call(crate::Panic::Abort, true, false);
+    let (abort, _) = one_call(crate::Panic::Abort, true, false, UNIT);
     assert!(!abort.contains("invoke") && !abort.contains(" terminate:"), "a plain call under abort:\n{abort}");
-    let (rust, _) = one_call(crate::Panic::Unwind, false, false);
+    let (rust, _) = one_call(crate::Panic::Unwind, false, false, UNIT);
     assert!(!rust.contains("invoke") && !rust.contains(" terminate:"), "a Rust fn's call with nothing live is plain:\n{rust}");
     assert!(!words(rust.lines().next().unwrap_or("")).any(|w| w == "nounwind"), "a Rust fn is not nounwind:\n{rust}");
     println!("nounwind: an extern \"C\" body's call lands on terminate");
