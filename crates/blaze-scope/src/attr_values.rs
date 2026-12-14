@@ -718,19 +718,20 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 return Err(self.refused(ValueWhy::NotFound { mac, why }));
             };
             // The source, from the crate's tables or the dependency that defines it (asked).
-            let (src, krate, runner, edition) = match own.tables.macros.get(&def.key) {
-                Some(src) => (Some(*src), own.key, own.proc_key, own.edition),
+            let (src, krate, runner, edition, digest) = match own.tables.macros.get(&def.key) {
+                Some(src) => (Some(*src), own.key, own.proc_key, own.edition, None),
                 None => match self.world.built.of(def.key) {
                     Some(dep) => {
                         let src = dep.macro_of(def.key);
-                        self.world.built.ask(|| Question::macro_src(def.key, src, alloc));
-                        (src, dep.key(), dep.proc_key(), dep.edition())
+                        let digest = self.world.built.asked.map(|asked| asked.ask_macro(def.key, src));
+                        (src, dep.key(), dep.proc_key(), dep.edition(), digest)
                     }
-                    None => (None, own.key, None, own.edition),
+                    None => (None, own.key, None, own.edition, None),
                 },
             };
             let Some(src) = src else { return Err(self.refused(ValueWhy::NoSource { mac })) };
-            self.read(ValueRead::Macro { def: def.key, digest: crate::asked::macro_digest(Some(src)) });
+            let digest = digest.unwrap_or_else(|| crate::asked::macro_digest(Some(src)));
+            self.read(ValueRead::Macro { def: def.key, digest });
             let definition = match definition_of(src, krate, runner, edition, CallShape::FnLike, alloc) {
                 Ok(definition) => definition,
                 Err(note) => {
@@ -895,6 +896,7 @@ mod tests {
             seen: SeenRoot::Package,
             read_folder: "/ring/",
             build_script: false,
+            #[cfg(feature = "build-script")]
             script: None,
             test_or_bench: false,
             bin_exes: crate::crate_env::BinNames::NONE,
@@ -911,6 +913,7 @@ mod tests {
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let names = resolve_crates(&[input], Sysroot::default(), &sources, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
@@ -1104,6 +1107,7 @@ mod tests {
 
     /// The items record of `c`, written and opened in place: the bytes its `CrateScope` record
     /// files, and the record a reader over records opens of them.
+    #[cfg(feature = "records")]
     fn items_record_of(c: &'static CrateNames<'static>) -> (&'static [u8], crate::items_record::ItemsRecord<'static>) {
         let bump = crate::tests::SyncFrame::leaked();
         let alloc: Alloc<'static> = bump.alloc();
@@ -1114,6 +1118,7 @@ mod tests {
     }
 
     /// The header field `i` of an items record's bytes.
+    #[cfg(feature = "records")]
     fn header_field(bytes: &[u8], i: usize) -> u32 {
         let at = 8 + 4 * i;
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
@@ -1125,6 +1130,7 @@ mod tests {
     /// a refused row is its refusal's words; an item or an attribute with no row has none.
     ///
     /// Prints `attr_values: the record reads back ring_core_0_17_14__LIMBS_are_zero and a refusal's words`.
+    #[cfg(feature = "records")]
     #[test]
     fn a_value_row_reads_back_from_the_items_record() {
         let ring = solved(RING, "0.17.14");
@@ -1154,6 +1160,7 @@ mod tests {
     /// 21): ring at 0.17.14 and at 1.17.14 is one text, so `LIMBS_are_zero` has one key and one
     /// text in both, and only its `link_name` value moved (`CARGO_PKG_VERSION_MAJOR`): its cell
     /// moves. CONTROL: `plain`, an item with no row, holds the same cell in both.
+    #[cfg(feature = "records")]
     #[test]
     fn an_item_cell_moves_with_its_value_alone() {
         fn item_cell(c: &'static CrateNames<'static>, key: ItemKey) -> Option<ContentId> {
@@ -1183,6 +1190,7 @@ mod tests {
     /// (i) A crate with no value written as a call writes no value section: both header fields
     /// stay 0 (the record is the one it was before the table existed) and every read is "no
     /// row".
+    #[cfg(feature = "records")]
     #[test]
     fn a_crate_with_no_rows_writes_no_section() {
         let c = solved("#![no_core]\npub fn f() {}\nextern \"C\" { #[link_name = \"plain\"] fn g(); }\n", "0.17.14");

@@ -63,6 +63,7 @@ fn a_name_behind_a_refused_include_names_the_missing_out_dir() {
         seen: SeenRoot::Package,
         read_folder: "/sys/",
         build_script: true,
+        #[cfg(feature = "build-script")]
         script: None,
         test_or_bench: false,
         bin_exes: crate::crate_env::BinNames::NONE,

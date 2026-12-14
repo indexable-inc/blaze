@@ -4,17 +4,14 @@
 //! - A `macro_rules!` that does not compile is kept with its error once, by its defining item's
 //!   key ([`Prepares::keep`]), never kept "as written" and compiled again at every call.
 //! - An expansion whose origin column could not be made is refused by the call when its
-//!   records are written ([`stored_parts`]), never stored with no column, which reads back as a
+//!   records are written (`stored_parts`), never stored with no column, which reads back as a
 //!   text that keeps none.
 
 use std::format;
 
-use blaze_expand::origin_column::ColumnError;
 use blaze_expand::{DefAt, DefSite, Edition, ExpandError, Export, LocalInner, MacroDefinition, RulesLimit, lex};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 
-use crate::expansion_origins::OriginsError;
-use crate::expansion_records::{ExpansionRecordsError, stored_parts};
 use crate::prepares::{Kept, Prepares};
 
 /// A definition past the rules engine's nesting bound does not compile ([`RulesLimit::Depth`]).
@@ -49,8 +46,13 @@ fn a_definition_that_does_not_compile_is_kept_with_its_error() {
 
 /// A column error refuses the write; the two kinds of text that keep no origins store none.
 /// It fails with `prepare`'s old `Err(_) => (&[][..], &[][..])` arm back in `stored_parts`.
+#[cfg(feature = "records")]
 #[test]
 fn a_column_that_could_not_be_made_is_refused_not_stored_empty() {
+    use blaze_expand::origin_column::ColumnError;
+    use crate::expansion_origins::OriginsError;
+    use crate::expansion_records::{ExpansionRecordsError, stored_parts};
+
     let call = ItemKey(ContentId([7; 32]));
     let error = OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: 1 } };
     match stored_parts(call, Err(error)) {

@@ -321,15 +321,23 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// Module `m`'s `RestrictedNotAncestor` errors, ordered by the call each was written by
     /// (`call_of`: each fragment's, `None` for a module's text) and then by their place in its
     /// declarations: the same on every schedule.
-    pub(super) fn vis_errors<'o>(&self, m: ModId, call_of: &[Option<ItemKey>], alloc: Alloc<'o>, out: &mut AVec<'o, ScopeError<N, Path<'o, N>>>) {
+    pub(super) fn vis_errors<'o>(
+        &self,
+        m: ModId,
+        bad_vis: &[usize],
+        vis_paths: &[(Namespace, N)],
+        call_of: &[Option<ItemKey>],
+        alloc: Alloc<'o>,
+        out: &mut AVec<'o, ScopeError<N, Path<'o, N>>>,
+    ) {
         let mut found: AVec<'o, (Option<ItemKey>, (u8, u32), PathKind, &[N])> = AVec::new_in(alloc);
-        for b in self.bad_vis.iter() {
-            if b.at.module == m {
-                found.push((call_of[b.at.frag as usize], b.at.ord, b.kind, &b.segments[..]));
-            }
+        for &i in bad_vis {
+            let b = &self.bad_vis[i];
+            found.push((call_of[b.at.frag as usize], b.at.ord, b.kind, &b.segments[..]));
         }
-        for (&(pm, _, _), p) in self.vis_paths.iter() {
-            if pm == m && self.vis_final(p) == VisEnd::NoAncestor {
+        for &(ns, name) in vis_paths {
+            let p = &self.vis_paths[&(m, ns, name)];
+            if self.vis_final(p) == VisEnd::NoAncestor {
                 found.push((call_of[p.at.frag as usize], p.at.ord, p.kind, &p.segments[..]));
             }
         }

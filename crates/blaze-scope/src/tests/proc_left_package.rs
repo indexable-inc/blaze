@@ -165,6 +165,7 @@ fn a_member_macro_s_read_outside_its_dir_is_a_finding_the_same_from_a_kept_answe
         seen: SeenRoot::member("crates/m").unwrap_or_else(|e| panic!("{e}")),
         read_folder: "/0/crates/m/",
         build_script: false,
+        #[cfg(feature = "build-script")]
         script: None,
         test_or_bench: false,
         bin_exes: crate::crate_env::BinNames::NONE,

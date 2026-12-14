@@ -14,9 +14,9 @@
 //!   u32 and length u32 into the strings), then for each of the eight sections below its count
 //!   u32 (bytes, for the strings and the blob) and its offset u32; zeros to 192;
 //! - reaches: crate keys, strictly increasing;
-//! - module rows, 48 bytes, strictly increasing by key: key, scope at u32 into the blob (each
+//! - module rows, 64 bytes, strictly increasing by key: key, scope at u32 into the blob (each
 //!   scope where the one before ends, rounded up to 16) and length u32, first chain key u32
-//!   (`u32::MAX`: no chain) and chain length u32;
+//!   (`u32::MAX`: no chain), chain length u32 and export Bloom mask u128;
 //! - chain keys, 32 bytes each: each module's run right after the one before it;
 //! - enum rows, 40 bytes, strictly increasing by owner: owner, first variant u32, count u32;
 //! - variant rows, 48 bytes, the names record's form (one reader for both,
@@ -41,7 +41,7 @@
 //! [`Verified::check`] is the one maker of the proof every reader takes, O(the record) with no
 //! allocation, made once where the bytes enter the process; [`DepRecord::open`] of a proof is
 //! O(1). An exports record's scopes carry no textual scope and no marks (another crate reads a
-//! module's names, never its `macro_rules!` order: crate_scope.rs `write_records`), and the check
+//! module's names, never its `macro_rules!` order: crate_scope.rs `write_records_in`), and the check
 //! refuses one that does, so [`ExportsScope`] answers those reads empty exactly as the scope does.
 
 #![blaze::sans_io]
@@ -50,14 +50,17 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
-use blaze_surface::{Binding, BuildError, CallShape, Edition, Globs, Namespace, ProcKind, RecordBytes, ScopeBuilder, ScopeView, TextualDef};
+use blaze_own::{AVec, Alloc, Arena, Bump};
+use blaze_surface::{
+    Binding, BuildError, CallShape, Edition, GlobEdge, Globs, Namespace, ProcKind, RecordBytes, ScopeBuilder, ScopeEntry, ScopeError, ScopeView, TextualDef,
+};
 
 use crate::crate_scope::RecordRead;
 use crate::facts::Name;
 use crate::names::{VariantHit, variant_in};
 use crate::names_record::{VARIANT_ROW_WIDTH, Variants, find_row, key_at, le32};
-use crate::task::{MacroBody, MacroSrc, Variant};
+use crate::resolve::ResolveOpts;
+use crate::task::{MacroBody, MacroSrc, Par, Scratch, Variant};
 
 pub const MAGIC: [u8; 4] = *b"BZCS";
 // 2: a body block holding a statement-position macro call is a block module
@@ -135,6 +138,71 @@ const fn field_of(section: usize) -> usize {
 
 // ---------------------------------------------------------------------------------------------
 // Writing.
+
+pub(crate) struct Encoded<'b> {
+    pub(crate) bytes: RecordBytes<'b>,
+    pub(crate) bloom: u128,
+}
+
+type Halves<'b> = (Option<Encoded<'b>>, Option<Encoded<'b>>);
+type Builder<'s> = &'s ScopeBuilder<'s, &'s str>;
+
+pub(crate) fn parallel_encoding<'b>(opts: &ResolveOpts<'b>, modules: usize) -> Option<Bump<'b>> {
+    opts.parallel_bump.filter(|_| cfg!(feature = "parallel") && opts.par_workers > 1 && modules >= 16)
+}
+
+/// Sorting bindings and globs changes neither membership nor their bitwise OR. The three
+/// refused tags read by ScopeView::refused are precisely the encodings of ScopeError::Refused.
+fn encoded<'b>(key: ItemKey, scope: Builder<'_>, bytes: RecordBytes<'b>) -> Encoded<'b> {
+    let bloom = export_bloom(
+        key,
+        scope.errors.iter().any(|e| matches!(e, ScopeError::Refused { .. })),
+        scope.globs.iter().copied(),
+        scope.bindings.iter().copied(),
+        scope.macro_exports.iter().copied(),
+    );
+    Encoded { bytes, bloom }
+}
+
+/// Inputs and results are in module-key order, exports first in each pair. As in the serial
+/// writer, report an inner error before an exports error from the same module.
+pub(crate) fn encode_modules<'b, P: Par>(
+    inputs: &[(ItemKey, Option<Builder<'_>>, Option<Builder<'_>>)],
+    par: &P,
+    opts: &ResolveOpts<'b>,
+    alloc: Alloc<'b>,
+) -> Result<AVec<'b, Halves<'b>>, BuildError> {
+    let mut out = AVec::with_capacity_in(inputs.len(), alloc);
+    if let Some(shared) = parallel_encoding(opts, inputs.len()) {
+        // Capture only the frozen input slice, par and the shared capability. write_into reads
+        // the builders' slices without using their backing allocators. The coordinator alone
+        // grows the result vectors, and only finished bytes survive each worker's scratch.
+        let mut results = AVec::with_capacity_in(inputs.len(), alloc);
+        par.map(inputs.len(), |i| {
+            let (key, exports, inner) = inputs[i];
+            Scratch::run(&|work| par.call_scratch(work), Arena::of(shared), |arena| {
+                let mut buf = RecordBytes::new_in(arena.alloc());
+                let mut encode = |scope: Builder<'_>| -> Result<_, BuildError> {
+                    let mut bytes = RecordBytes::new_in(shared.alloc());
+                    scope.write_into(&mut buf, &mut bytes, arena.alloc())?;
+                    Ok(encoded(key, scope, bytes))
+                };
+                let inner = inner.map(&mut encode).transpose()?;
+                Ok::<_, BuildError>((exports.map(encode).transpose()?, inner))
+            })
+        }, &mut results);
+        for result in results {
+            out.push(result?);
+        }
+    } else {
+        for &(key, exports, inner) in inputs {
+            let encode = |scope: Builder<'_>| scope.write(alloc).map(|bytes| encoded(key, scope, bytes));
+            let inner = inner.map(encode).transpose()?;
+            out.push((exports.map(encode).transpose()?, inner));
+        }
+    }
+    Ok(out)
+}
 
 /// One module of a record: its key, its `ModuleScope` record's bytes, and its chain up to the
 /// crate's root (itself first) when it has one.
@@ -220,10 +288,30 @@ fn order<'b>(n: usize, key: impl Fn(usize) -> ItemKey, table: &'static str, allo
 
 /// The record of `parts`, its working buffers and its bytes in `alloc`.
 pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
+    let mut scratch = AVec::new_in(alloc);
+    assemble(parts, |i| {
+        let m = &parts.modules[i];
+        scope_export_bloom(m.key, m.scope, &mut scratch)
+    }, alloc)
+}
+
+/// Each mask belongs to the module at the same input index, before any reordering.
+pub(crate) fn write_with_blooms<'b>(parts: &Parts<'_>, blooms: &[u128], alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
+    assert_eq!(parts.modules.len(), blooms.len());
+    assemble(parts, |i| blooms[i], alloc)
+}
+
+fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
     let mut reaches = AVec::from_slice_in(parts.reaches, alloc);
     reaches.sort_unstable();
     reaches.dedup();
-    let modules = order(parts.modules.len(), |i| parts.modules[i].key, "CrateScope modules", alloc)?;
+    let modules = parts.modules;
+    let permutation = if modules.windows(2).all(|w| w[0].key < w[1].key) {
+        None
+    } else {
+        Some(order(modules.len(), |i| modules[i].key, "CrateScope modules", alloc)?)
+    };
+    let module_at = |i: usize| permutation.as_ref().map_or(i, |p| p[i]);
     let enums = order(parts.enums.len(), |i| parts.enums[i].0, "CrateScope enums", alloc)?;
     let macros = order(parts.macros.len(), |i| parts.macros[i].0, "CrateScope macros", alloc)?;
 
@@ -237,16 +325,16 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
 
     let mut module_rows = RecordBytes::with_capacity_in(modules.len() * MODULE_ROW, alloc);
     let mut chain_keys = RecordBytes::new_in(alloc);
-    let mut blob = RecordBytes::new_in(alloc);
-    let mut align_scratch: AVec<'b, u128> = AVec::new_in(alloc);
+    let mut blob_len = 0usize;
     let mut chains = 0usize;
-    for &i in modules.iter() {
-        let m = &parts.modules[i];
+    for ordinal in 0..modules.len() {
+        let i = module_at(ordinal);
+        let m = &modules[i];
         module_rows.extend_from_slice(&m.key.0.0);
-        word(&mut module_rows, blob.len(), "CrateScope blob")?;
+        word(&mut module_rows, blob_len, "CrateScope blob")?;
         word(&mut module_rows, m.scope.len(), "a module scope")?;
-        blob.extend_from_slice(m.scope);
-        pad(&mut blob);
+        blob_len = blob_len.checked_add(m.scope.len()).and_then(|end| end.checked_next_multiple_of(ALIGN))
+            .ok_or(BuildError::TooLarge { table: "CrateScope blob" })?;
         match m.chain {
             Some(chain) => {
                 word(&mut module_rows, chains, "CrateScope chain keys")?;
@@ -261,8 +349,7 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
                 module_rows.extend_from_slice(&0u32.to_le_bytes());
             }
         }
-        let export_bloom = scope_export_bloom(m.key, m.scope, &mut align_scratch);
-        module_rows.extend_from_slice(&export_bloom.to_le_bytes());
+        module_rows.extend_from_slice(&bloom(i).to_le_bytes());
     }
 
     let mut enum_rows = RecordBytes::with_capacity_in(enums.len() * ENUM_ROW, alloc);
@@ -325,7 +412,8 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
         macro_rows.extend_from_slice(&m.dollar_crate.map_or([0; KEY], |k| k.0.0));
     }
 
-    let sections: [(&[u8], usize); 8] = [
+    // The last section goes straight into the final buffer at the prefix offsets above.
+    let sections: [(&[u8], usize); 7] = [
         (&reach_keys, reaches.len()),
         (&module_rows, modules.len()),
         (&chain_keys, chains),
@@ -333,7 +421,6 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
         (&variant_rows, variants),
         (&macro_rows, macros.len()),
         (&strings, strings.len()),
-        (&blob, blob.len()),
     ];
     let mut at = [0usize; 8];
     let mut end = HEADER;
@@ -341,6 +428,9 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
         at[i] = end.next_multiple_of(ALIGN);
         end = at[i] + bytes.len();
     }
+    at[BLOB] = end.next_multiple_of(ALIGN);
+    let blob_count = u32_of(blob_len, SECTIONS[BLOB].0)?;
+    end = at[BLOB].checked_add(blob_len).ok_or(BuildError::TooLarge { table: "CrateScope offsets" })?;
     let mut out = RecordBytes::with_capacity_in(end, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -354,10 +444,17 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
         word(&mut out, *count, SECTIONS[i].0)?;
         word(&mut out, at[i], "CrateScope offsets")?;
     }
+    out.extend_from_slice(&blob_count.to_le_bytes());
+    word(&mut out, at[BLOB], "CrateScope offsets")?;
     out.resize(HEADER, 0);
     for (i, (bytes, _)) in sections.iter().enumerate() {
         out.resize(at[i], 0);
         out.extend_from_slice(bytes);
+    }
+    out.resize(at[BLOB], 0);
+    for ordinal in 0..modules.len() {
+        out.extend_from_slice(modules[module_at(ordinal)].scope);
+        pad(&mut out);
     }
     debug_assert_eq!(out.len(), end);
     Ok(out)
@@ -1237,6 +1334,31 @@ mod bzcs_v12_export_bloom_tests {
     }
 
     #[test]
+    fn builder_bloom_matches_encoded_macros_globs_and_refusals() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let root = key("root");
+        let mut scope = ScopeBuilder::new_in(root, alloc);
+        let check = |scope: Builder<'_>, expected: u128| {
+            let record = encoded(root, scope, scope.write(alloc).expect("encode scope"));
+            let mut scratch = AVec::new_in(alloc);
+            assert_eq!(record.bloom, scope_export_bloom(root, &record.bytes, &mut scratch));
+            assert_eq!(record.bloom, expected);
+        };
+        scope.globs.push(GlobEdge { source: Def::module(key("sub")), vis: Visibility::Restricted(root), expansion: 0 });
+        scope.macro_exports.push(TextualDef { name: "made", def: key("made"), expansion: 1, shapes: crate::MacroShapes::FN_LIKE });
+        check(&scope, name_bloom_bits(Namespace::Macros, "made"));
+        scope.globs[0].vis = Visibility::Restricted(key("ancestor"));
+        check(&scope, u128::MAX);
+        scope.globs.clear();
+        for why in [blaze_surface::RefusedWhy::BuildScriptOutputs, blaze_surface::RefusedWhy::UnknownEnv, blaze_surface::RefusedWhy::Expansion] {
+            scope.errors.clear();
+            scope.errors.push(ScopeError::Refused { call: key("call"), name: "made", why });
+            check(&scope, u128::MAX);
+        }
+    }
+
+    #[test]
     fn export_bloom_zero_false_negatives_and_checked_canonical() {
         const NAMES: [&str; 12] = ["alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"];
         const NSS: [Namespace; 3] = [Namespace::Types, Namespace::Values, Namespace::Macros];
@@ -1276,9 +1398,10 @@ mod bzcs_v12_export_bloom_tests {
                 sb_root.globs.push(GlobEdge { source: Def::module(sub), vis: Visibility::Public, expansion: 0 });
             }
             let root_scope = sb_root.write(alloc).map_err(|e| Broke::Oracle(std::format!("write scope: {e:?}")))?;
+            let root_scope = encoded(root, &sb_root, root_scope);
             let sub_scope = ScopeBuilder::<&str>::new_in(sub, alloc).write(alloc).map_err(|e| Broke::Oracle(std::format!("write sub: {e:?}")))?;
             let mods = [
-                Module { key: root, scope: &root_scope, chain: None },
+                Module { key: root, scope: &root_scope.bytes, chain: None },
                 Module { key: sub, scope: &sub_scope, chain: Some(&[sub, root]) },
             ];
             let parts = Parts {
@@ -1295,6 +1418,9 @@ mod bzcs_v12_export_bloom_tests {
                 macro_effects: None,
             };
             let raw = write(&parts, alloc).map_err(|e| Broke::Oracle(std::format!("write bzcs: {e:?}")))?;
+            let direct = write_with_blooms(&parts, &[root_scope.bloom, 0], alloc)
+                .map_err(|e| Broke::Oracle(std::format!("write with builder masks: {e:?}")))?;
+            assert_eq!(direct.as_slice(), raw.as_slice());
             let aligned_bytes = crate::resolve::aligned(&raw, bump);
             let verified = Verified::check(aligned_bytes).map_err(|e| Broke::Oracle(std::format!("check: {e:?}")))?;
             let dep = DepRecord::open(verified);
@@ -1398,21 +1524,31 @@ pub(crate) fn is_exported_vis(module: ItemKey, vis: blaze_surface::Visibility) -
 /// `may_export` has zero false negatives); otherwise the bitwise OR of [`name_bloom_bits`] over
 /// every exported binding and every `#[macro_export]` definition in `view`.
 pub fn mod_export_bloom(view: &ScopeView<'_>, module: ItemKey) -> u128 {
-    if ScopeView::refused(view).is_some() {
+    export_bloom(module, view.refused().is_some(), view.globs(), view.bindings(), view.macro_exports())
+}
+
+fn export_bloom<'a>(
+    module: ItemKey,
+    refused: bool,
+    globs: impl Iterator<Item = GlobEdge>,
+    bindings: impl Iterator<Item = ScopeEntry<&'a str>>,
+    macros: impl Iterator<Item = TextualDef<&'a str>>,
+) -> u128 {
+    if refused {
         return u128::MAX;
     }
-    for edge in ScopeView::globs(view) {
+    for edge in globs {
         if is_exported_vis(module, edge.vis) {
             return u128::MAX;
         }
     }
     let mut bits = 0u128;
-    for entry in view.bindings() {
+    for entry in bindings {
         if is_exported_vis(module, entry.binding.vis) {
             bits |= name_bloom_bits(entry.ns, entry.name);
         }
     }
-    for def in view.macro_exports() {
+    for def in macros {
         bits |= name_bloom_bits(Namespace::Macros, def.name);
     }
     bits

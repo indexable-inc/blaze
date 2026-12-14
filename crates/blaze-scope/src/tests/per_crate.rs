@@ -13,66 +13,36 @@ use blaze_surface::{Edition, ScopeError, Unresolved};
 
 use super::entry::{Texts, input};
 use crate::crate_scope::{CrateScope, CrateScopeError, Ready, read_record, resolve_by_records, resolve_by_records_with, resolve_crate, why_reported};
-use crate::graph::{CrateId, Sysroot};
+use crate::graph::Sysroot;
 use crate::prepares::Prepares;
+#[cfg(all(feature = "parallel", feature = "records"))]
+use crate::resolve::parallel_determinism_tests::ThreadPar;
 use crate::resolve::{CrateInput, Names, aligned, resolve_crates};
 use crate::task::{Par, Serial};
 
 /// The longest a test's free worker waits for a crate to become ready.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// A value that crosses threads although its type is not `Send` or `Sync` only because it holds
-/// `Alloc` handles: every handle in these tests is `Alloc::global()`, the process's heap, which
-/// any thread may use at once (blaze-world's examples/names.rs, `OnGlobal`).
-struct OnGlobal<T>(T);
-
-// SAFETY: see `OnGlobal`.
-unsafe impl<T> Send for OnGlobal<T> {}
-// SAFETY: see `OnGlobal`.
-unsafe impl<T> Sync for OnGlobal<T> {}
-
-/// `n` indices on `self.0` real threads, each taking the next index; results in index order.
-struct Threads(usize);
-
-impl Par for Threads {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let f = OnGlobal(f);
-        let (f, next) = (&f, &next);
-        let mut all: Vec<Option<T>> = (0..n).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..self.0.min(n))
-                .map(|_| {
-                    scope.spawn(move || {
-                        let mut mine = Vec::new();
-                        loop {
-                            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if at >= n {
-                                break OnGlobal(mine);
-                            }
-                            mine.push((at, (f.0)(at)));
-                        }
-                    })
-                })
-                .collect();
-            for h in handles {
-                for (at, v) in h.join().unwrap_or_else(|_| panic!("a test worker thread panicked")).0 {
-                    all[at] = Some(v);
-                }
-            }
-        });
-        out.extend(all.into_iter().map(|v| v.unwrap_or_else(|| panic!("an index was not run"))));
-    }
+/// The fill's waves, each in reverse: another completion order than [`Serial`]'s.
+#[derive(Default)]
+struct Reversed {
+    writing: core::cell::Cell<bool>,
+    mapped_write: core::cell::Cell<bool>,
 }
 
-/// The fill's waves, each in reverse: another completion order than [`Serial`]'s.
-struct Reversed;
-
 impl Par for Reversed {
+    fn stage(&self, stage: crate::task::Stage) {
+        self.writing.set(stage == crate::task::Stage::Write);
+    }
+
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
-        let mut done: Vec<(usize, T)> = (0..n).rev().map(|i| (i, f(i))).collect();
-        done.sort_by_key(|it| it.0);
-        out.extend(done.into_iter().map(|it| it.1));
+        if self.writing.get() {
+            assert!(n >= 16, "small writes must stay serial");
+            self.mapped_write.set(true);
+        }
+        let start = out.len();
+        out.extend((0..n).rev().map(f));
+        out[start..].reverse();
     }
 }
 
@@ -164,7 +134,7 @@ fn crate_by_crate_through_records_answers_as_the_whole_set_and_writes_equal_byte
     let crates = crates();
     let whole = resolve_crates(&crates, Sysroot::default(), &TEXTS, &Serial, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     let (one, _) = resolve_by_records(&crates, Sysroot::default(), &TEXTS, &Serial, &Ready::serial(WAIT), bump).unwrap_or_else(|e| panic!("by records: {e:?}"));
-    let (two, _) = resolve_by_records(&crates, Sysroot::default(), &TEXTS, &Reversed, &Ready::serial(WAIT), bump).unwrap_or_else(|e| panic!("by records: {e:?}"));
+    let (two, _) = resolve_by_records(&crates, Sysroot::default(), &TEXTS, &Reversed::default(), &Ready::serial(WAIT), bump).unwrap_or_else(|e| panic!("by records: {e:?}"));
     same_as_whole(&whole, &one).unwrap_or_else(|e| panic!("{e}"));
     for (x, y) in one.iter().zip(two.iter()) {
         assert!(x.record[..] == y.record[..], "crate `{}`: its record's bytes differ by fill order", x.names.name);
@@ -178,13 +148,65 @@ fn crate_by_crate_through_records_answers_as_the_whole_set_and_writes_equal_byte
     assert!(!text.contains("name: \"ungated\", binding"), "the script's cfg did not reach b:\n{text}");
 }
 
+#[test]
+fn reversed_module_encoding_keeps_both_records_and_checks_the_worker_gate() {
+    use crate::crate_scope::resolve_crate_verified_with;
+    use crate::resolve::ResolveOpts;
+    use crate::scope_record::{Verified, inner_binds};
+
+    const SRC: &str = "#![no_core]
+mod private { pub struct Local; }
+pub mod a { pub struct Visible; fn hidden() {} }
+pub mod b { pub use crate::a::*; }
+pub mod c {} pub mod d {} pub mod e {} pub mod f {}
+pub mod g {} pub mod h {} pub mod i {} pub mod j {}
+pub mod k {} pub mod l {} pub mod m {} pub mod n {}
+pub mod o {} pub mod p {}
+";
+    let texts = Texts(&[&[("/many/lib.rs", SRC)]]);
+    let input = input("many", "/many/lib.rs", &[]);
+    let frame = super::SyncFrame::new();
+    let bump = frame.bump();
+    let prepares = Prepares::new_in(bump);
+    let serial = resolve_crate(&input, &[], Sysroot::default(), &texts, 0, &Serial, prepares, bump).expect("serial solve");
+    for (parallel_bump, par_workers, write_inner, mapped) in [
+        (None, 4, true, false), (Some(bump), 1, true, false),
+        (Some(bump), 4, true, true), (Some(bump), 4, false, true),
+    ] {
+        let par = Reversed::default();
+        let opts = ResolveOpts { parallel_bump, par_workers, write_inner };
+        let got = resolve_crate_verified_with(&input, &[], Sysroot::default(), &texts, 0, &par, prepares, opts, bump).expect("reverse solve");
+        assert_eq!(par.mapped_write.get(), mapped && cfg!(feature = "parallel"));
+        assert_eq!(got.record[..], serial.record[..]);
+        Verified::check(aligned(&got.record, bump)).expect("exports and module blooms");
+        if write_inner {
+            assert_eq!(got.inner[..], serial.inner[..]);
+            assert!(inner_binds(aligned(&got.inner, bump), got.names.root, "private").expect("inner and module blooms"));
+        } else {
+            assert!(got.inner.is_empty());
+        }
+    }
+    #[cfg(all(feature = "parallel", feature = "records"))]
+    {
+        let local = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("crate frame");
+        let erased = blaze_own::Erased::new(&local);
+        let par = ThreadPar::new(4);
+        let opts = ResolveOpts { parallel_bump: Some(bump), par_workers: 4, write_inner: true };
+        let got = resolve_crate_verified_with(&input, &[], Sysroot::default(), &texts, 0, &par, prepares, opts, erased.bump()).expect("threaded solve");
+        assert_eq!(got.record[..], serial.record[..]);
+        assert_eq!(got.inner[..], serial.inner[..]);
+    }
+}
+
 /// The ready queue changes when a crate is resolved, never what its records hold: every
 /// crate's two records are byte-equal between one worker in the graph's order, four workers on
 /// real threads, and four workers taking ready crates in shuffled orders; with no sysroot and
 /// with `c` as core (which every other crate then waits on, as the serial walk had it finished
 /// before them). Whatever ran before a crate, it is given the same records in the same order.
+#[cfg(all(feature = "parallel", feature = "records"))]
 #[test]
 fn records_equal_across_workers_and_orders() {
+    use crate::graph::CrateId;
     let crates = crates();
     let frame = super::SyncFrame::new();
     let bump = frame.bump();
@@ -207,7 +229,7 @@ fn records_equal_across_workers_and_orders() {
         let ranks: [[u32; 4]; 4] = [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1], [1, 3, 0, 2]];
         for rank in &ranks {
             let ready = Ready { workers: 4, rank: Some(rank), wait: WAIT, hooks: &crate::crate_scope::NoHooks };
-            let (many, _) = resolve_by_records(&crates, sysroot, &TEXTS, &Threads(4), &ready, bump).unwrap_or_else(|e| panic!("four workers, ranks {rank:?}: {e:?}"));
+            let (many, _) = resolve_by_records(&crates, sysroot, &TEXTS, &ThreadPar::new(4), &ready, bump).unwrap_or_else(|e| panic!("four workers, ranks {rank:?}: {e:?}"));
             let other = bytes(&many);
             for (i, (a, b)) in first.iter().zip(other.iter()).enumerate() {
                 assert!(a.0 == b.0, "crate `{}`: exports differ, 1 worker vs 4 with ranks {rank:?} (core {:?})", crates[i].name, sysroot.core);

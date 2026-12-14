@@ -16,6 +16,7 @@
 
 use core::fmt;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::{AVec, Alloc};
 use blaze_surface::{
@@ -389,7 +390,7 @@ pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, all
 
 fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
     let mut out: AVec<'a, ItemKey> = AVec::new_in(alloc);
-    let mut seen: AVec<'a, ItemKey> = AVec::new_in(alloc);
+    let mut seen = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut stack: AVec<'a, ItemKey> = AVec::new_in(alloc);
     stack.push(module);
     if include_prelude && !world.no_implicit_prelude(module) {
@@ -398,10 +399,9 @@ fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_pre
         }
     }
     while let Some(m) = stack.pop() {
-        if seen.contains(&m) {
+        if !seen.insert(m) {
             continue;
         }
-        seen.push(m);
         let Some(scope) = world.scope(m) else {
             if m == module {
                 return Err(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } });

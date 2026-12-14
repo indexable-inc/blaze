@@ -1328,6 +1328,58 @@ fn a_call_at_the_recursion_limit_is_an_error() {
     compare(&w, root, &c).expect("the reference solver agrees with raised recursion_limit");
 }
 
+#[test]
+fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    w.rules(root, "make");
+    let call = w.call(root, "make", crate::CallShape::FnLike);
+    w.rules(call, "expanded");
+    let child = w.module_with(root, "child", V::Priv, true, false);
+    w.rules(child, "carried");
+    w.rules(root, "last");
+    let mut c = cells_of(&w, root, CellPlant::None);
+    let places = [(root, 0), (root, 1), (root, 2), (root, 3), (root, 4), (call, 0), (call, 1), (child, 0), (child, 1)];
+    let mut cuts = blaze_own::AVec::new_in(Alloc::global());
+    c.textual_cuts(&places, &mut cuts);
+    // Expansions inherit the enclosing prefix, carried modules start their own.
+    assert_eq!(
+        &cuts[..],
+        &[((root, 0), 0), ((root, 1), 1), ((root, 2), 2), ((root, 3), 3), ((root, 4), 4),
+          ((call, 0), 1), ((call, 1), 2), ((child, 0), 0), ((child, 1), 1)]
+    );
+
+    let m = c.by_key[&child];
+    c.modules[m as usize].text = super::FragId::MAX;
+    cuts.clear();
+    c.textual_cuts(&places, &mut cuts);
+    assert_eq!(&cuts[..], &[((root, 0), 0), ((root, 1), 1), ((root, 2), 2), ((call, 0), 1), ((call, 1), 2)]);
+}
+
+#[test]
+fn growth_skips_are_local_and_appended_calls_still_run() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    w.rules(root, "m");
+    let first = w.call(root, "m", crate::CallShape::FnLike);
+    let second = w.call(root, "m", crate::CallShape::FnLike);
+    let nested = w.call(first, "m", crate::CallShape::FnLike);
+    let alloc = Alloc::global();
+    let mut c = Cells::load(&w, root, alloc).expect("load");
+    let (a, b) = (c.call_ids[&first], c.call_ids[&second]);
+    let mut guess = super::Guess::new_in(alloc);
+    guess.items.insert(a, None);
+    assert_eq!(c.growing(c.root, a, None), Some(b));
+    assert_eq!(c.growing_root_for(c.root, b, Some(&guess)), None);
+    assert_eq!(c.growing_root_for(c.root, b, None), Some(a));
+    let expand = |call, _| {
+        w.expanded.borrow_mut().insert(call);
+    };
+    c.run(&w, &expand, &[]).expect("run");
+    assert!(w.expanded.borrow().contains(&nested));
+    assert!(c.modules[c.root as usize].growth_candidates().is_empty());
+}
+
 /// Expansion depth is tracked as `u32` (never saturating at `u16::MAX` = 65,535), so limits
 /// `>= 65_536` are enforced by `Cells`.
 #[test]
@@ -1342,11 +1394,12 @@ fn u32_depth_does_not_saturate_at_u16_max() {
     // 65,536 `deep = true` under limit 65,536 and `deep = false` under limit 65,537.
     let mut c = Cells::load_planted(&w, root, None, CellPlant::None, alloc).expect("load");
     let mut parent = c.modules[c.root as usize].text;
-    assert_eq!(c.depth(parent), 0);
-    for _ in 0..65_535u32 {
+    assert_eq!(c.frags[parent as usize].depth, 0);
+    for depth in 1..=65_535u32 {
         let fid = c.frags.len() as super::FragId;
         c.frags.push(super::Frag {
             module: c.root,
+            depth,
             up: Some((parent, 0)),
             slots: blaze_own::AVec::new_in(alloc),
             prev_live: blaze_own::AVec::new_in(alloc),
@@ -1356,7 +1409,7 @@ fn u32_depth_does_not_saturate_at_u16_max() {
         });
         parent = fid;
     }
-    assert_eq!(c.depth(parent), 65_535);
+    assert_eq!(c.frags[parent as usize].depth, 65_535);
 
     let mut decls = crate::DeclsBuilder::new_in(alloc);
     let call_key = ItemKey(blaze_id::ContentId([9; 32]));
@@ -1371,13 +1424,13 @@ fn u32_depth_does_not_saturate_at_u16_max() {
 
     // At parent depth 65_535, the new fragment's depth is 65_536 -> deep under limit 65_536.
     let deep_frag = c.read_fragment(c.root, &decls, Some((parent, 0))).expect("read_fragment at 65536");
-    assert_eq!(c.depth(deep_frag), 65_536);
+    assert_eq!(c.frags[deep_frag as usize].depth, 65_536);
     assert!(c.items.last().expect("call pushed").deep, "depth 65_536 must be TooDeep under limit 65_536");
 
     // Under limit 65_537, the exact same depth 65_536 is allowed (`deep == false`).
     c.recursion_limit = 65_537;
     let ok_frag = c.read_fragment(c.root, &decls, Some((parent, 0))).expect("read_fragment allowed at 65536");
-    assert_eq!(c.depth(ok_frag), 65_536);
+    assert_eq!(c.frags[ok_frag as usize].depth, 65_536);
     assert!(!c.items.last().expect("call pushed").deep, "depth 65_536 must be allowed under limit 65_537");
 }
 

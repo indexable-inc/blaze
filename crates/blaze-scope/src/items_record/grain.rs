@@ -156,10 +156,10 @@ impl<'a, L: super::LoadItems<'a>> super::RecordItems<'a, L> {
         };
         let (was, previous) = before.file_entry(old_file, old.outline)?;
         let (now, current) = record.file_entry(file, row.outline)?;
-        if was.surface != now.surface {
-            return Err(ItemsRecordError::Stale { krate: record.key(), file: Some(file), call: None, saw: was.surface, found: now.surface });
+        if was.surface() != now.surface() {
+            return Err(ItemsRecordError::Stale { krate: record.key(), file: Some(file), call: None, saw: was.surface(), found: now.surface() });
         }
-        if was.view.file() == now.view.file() {
+        if was.id() == now.id() {
             return Ok(Some(ItemNow::Same(row)));
         }
         Ok(Some(ItemNow::Fresh { row, text, body_changed: previous.hash != current.hash }))

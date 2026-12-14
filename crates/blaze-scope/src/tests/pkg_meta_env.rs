@@ -38,6 +38,7 @@ fn facts(seen: SeenRoot<'static>, meta: Option<PackageMetaVars<'static>>) -> Env
         seen,
         read_folder: "/0/node/",
         build_script: false,
+        #[cfg(feature = "build-script")]
         script: None,
         test_or_bench: false,
         bin_exes: crate::crate_env::BinNames::NONE,

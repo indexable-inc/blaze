@@ -55,10 +55,10 @@ use crate::cell_key::{BindingKey, BindingKeys, cell_key};
 use crate::expansion_records::{Directory, ExpansionRecordsError};
 use crate::facts::Name;
 use crate::guarded::guard;
-use crate::items_record::{ItemsRecord, ItemsRecordError, TextOf, TextSpan};
+use crate::items_record::{ExpansionRow, ItemRow, ItemsRecord, ItemsRecordError, Members, ModuleRow, TextOf, TextSpan};
 use crate::names::{RootRead, ScopeRead, VariantHit, World};
 use crate::names_record::{NamesRecord, NamesRecordError, Verified};
-use crate::resolve::{CrateNames, aligned};
+use crate::resolve::{CrateNames, aligned_ref};
 
 pub use crate::cell_key::{KEY_DOMAIN, NameCell, Section};
 use crate::cell_key::KEYS;
@@ -117,7 +117,10 @@ fn span_text<'a>(h: &mut Hasher, items: &ItemsRecord<'a>, span: Option<TextSpan>
 /// file and its outline index left out) and its module row, `None` when both are absent. A
 /// row that does not read is the record's error.
 fn item_digest<'a>(items: &ItemsRecord<'a>, key: ItemKey, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
-    let (item, module) = (items.item(key)?, items.module(key)?);
+    item_rows_digest(items, items.item(key)?, items.module(key)?, read)
+}
+
+fn item_rows_digest<'a>(items: &ItemsRecord<'a>, item: Option<ItemRow<'a>>, module: Option<ModuleRow<'a>>, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
     if item.is_none() && module.is_none() {
         return Ok(None);
     }
@@ -145,7 +148,7 @@ fn item_digest<'a>(items: &ItemsRecord<'a>, key: ItemKey, read: ReadText<'_, 'a>
             // macro defined elsewhere is edited) moves it (rule 21). An item with no such row
             // hashes nothing here: its digest is the one it had before the table existed.
             for (byte, attr) in crate::attr_values::ATTRS.iter().enumerate() {
-                if let Some(answer) = items.attr_value(key, attr)? {
+                if let Some(answer) = items.attr_value(row.key, attr)? {
                     let (state, text) = match answer {
                         Ok(value) => (0u8, value),
                         Err(crate::attr_values::RowRefusal::Recorded(words)) => (1u8, words),
@@ -252,9 +255,8 @@ pub fn module_head(text: &str) -> &str {
     text
 }
 
-/// What `Members(owner)` holds, `None` for no owner: each member's meaning and text, in order.
-fn members_digest<'a>(items: &ItemsRecord<'a>, owner: ItemKey, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
-    let Some(members) = items.members(owner)? else { return Ok(None) };
+/// What `Members(owner)` holds: each member's meaning and text, in order.
+fn members_digest<'a>(items: &ItemsRecord<'a>, members: Members<'_, 'a>, read: ReadText<'_, 'a>) -> Result<ContentId, ItemsRecordError> {
     let mut h = Hasher::of(&DIGESTS);
     h.update(&[6]).update(&(members.len() as u64).to_le_bytes());
     for member in members.iter() {
@@ -266,16 +268,16 @@ fn members_digest<'a>(items: &ItemsRecord<'a>, owner: ItemKey, read: ReadText<'_
             span_text(&mut h, items, member.text, read)?;
         }
     }
-    Ok(Some(h.finish()))
+    Ok(h.finish())
 }
 
 /// What `Expansion(call)` holds, `None` for no expansion row: the items row, then the record key
 /// `directory`'s row for the call names (a 0 byte when no directory is given or it has no row
 /// for the call, a 1 and the key when it has).
-fn expansion_digest(items: &ItemsRecord<'_>, directory: Option<&Directory<'_>>, call: ItemKey) -> Result<Option<ContentId>, CellsError> {
-    let Some(row) = items.expansion(call) else { return Ok(None) };
+fn expansion_digest(row: Option<ExpansionRow>, directory: Option<&Directory<'_>>) -> Result<Option<ContentId>, CellsError> {
+    let Some(row) = row else { return Ok(None) };
     let record = match directory {
-        Some(directory) => directory.entry(call).map_err(CellsError::Expansions)?.map(|entry| entry.record),
+        Some(directory) => directory.entry(row.call).map_err(CellsError::Expansions)?.map(|entry| entry.record),
         None => None,
     };
     let mut h = Hasher::of(&DIGESTS);
@@ -547,10 +549,10 @@ pub fn first_16(key: ItemKey) -> [u8; 16] {
     first
 }
 
-/// What `MemberOf(member)` holds, `None` for no named member of that key: the answer of
+/// What `MemberOf(member)` holds: the answer of
 /// [`ItemsRecord::member_owner`] (the owner's key and the member's name), whole.
-fn member_of_digest(items: &ItemsRecord<'_>, member: ItemKey) -> Result<Option<ContentId>, ItemsRecordError> {
-    Ok(items.member_owner(member)?.map(|(owner, name)| Hasher::of(&DIGESTS).update(&[9]).id(&owner.0).std(name).finish()))
+fn member_of_digest((owner, name): (ItemKey, &str)) -> ContentId {
+    Hasher::of(&DIGESTS).update(&[9]).id(&owner.0).std(name).finish()
 }
 
 /// What `VariantOf(variant)` holds for the variant table's rows of one key: `None` for none,
@@ -597,12 +599,23 @@ fn variant_rows_of(items: &ItemsRecord<'_>, variant: ItemKey) -> Result<([(ItemK
 /// crate's item, module and variant rows' keys, each sorted (as the record holds them, and
 /// as `key_beginning` searches them: one key, none, or two refused, a function of these runs).
 pub fn beginning_digest(first: [u8; 16], lists: [&[ItemKey]; 3]) -> Option<ContentId> {
+    let mut lists = lists;
+    for list in &mut lists {
+        let from = list.partition_point(|key| first_16(*key) < first);
+        *list = &(*list)[from..];
+    }
+    take_beginning(first, &mut lists)
+}
+
+/// Consume just the leading run in each list, including zero lengths and duplicate keys.
+fn take_beginning(first: [u8; 16], lists: &mut [&[ItemKey]; 3]) -> Option<ContentId> {
     let mut h = Hasher::of(&DIGESTS);
     h.update(&[11]);
     let mut any = false;
     for list in lists {
-        let from = list.partition_point(|key| first_16(*key) < first);
-        let run = &list[from..from + list[from..].iter().take_while(|key| first_16(**key) == first).count()];
+        let len = list.iter().take_while(|key| first_16(**key) == first).count();
+        let (run, rest) = (*list).split_at(len);
+        *list = rest;
         any |= !run.is_empty();
         h.update(&(run.len() as u64).to_le_bytes());
         for key in run {
@@ -612,31 +625,13 @@ pub fn beginning_digest(first: [u8; 16], lists: [&[ItemKey]; 3]) -> Option<Conte
     any.then(|| norm_digest(h.finish()))
 }
 
-/// The keys of the crate's item rows, module rows and variant rows, each in the record's order,
-/// refused unless sorted (every search of them, `key_beginning`'s among them, assumes it).
-fn beginning_lists<'b>(items: &ItemsRecord<'_>, alloc: Alloc<'b>) -> Result<[AVec<'b, ItemKey>; 3], CellsError> {
-    let mut lists = [AVec::with_capacity_in(items.items(), alloc), AVec::with_capacity_in(items.modules(), alloc), AVec::with_capacity_in(items.variant_rows(), alloc)];
-    for i in 0..items.items() {
-        if let Some(row) = items.item_at(i).map_err(CellsError::Items)? {
-            lists[0].push(row.key);
-        }
+/// Consume the next key's ordinals for the item/module merge.
+fn take_ordinals(list: &[ItemKey], cursor: &mut usize, key: ItemKey) -> core::ops::Range<usize> {
+    let start = *cursor;
+    while list.get(*cursor) == Some(&key) {
+        *cursor += 1;
     }
-    for i in 0..items.modules() {
-        if let Some(row) = items.module_at(i).map_err(CellsError::Items)? {
-            lists[1].push(row.key);
-        }
-    }
-    for i in 0..items.variant_rows() {
-        if let Some(row) = items.variant_at(i).map_err(CellsError::Items)? {
-            lists[2].push(row.0);
-        }
-    }
-    for (list, what) in lists.iter().zip(["the item rows", "the module rows", "the variant rows"]) {
-        if list.windows(2).any(|pair| pair[0] > pair[1]) {
-            return Err(CellsError::Unsorted { what });
-        }
-    }
-    Ok(lists)
+    start..*cursor
 }
 
 /// What `Whole(section)` holds: the digest of the section's bytes as the record holds them.
@@ -709,9 +704,8 @@ fn variants_digest(record: &NamesRecord<'_>, owner: ItemKey) -> Option<ContentId
 }
 
 /// What `Module(module)` holds, `None` for a module the record has no row of.
-fn module_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
+fn module_digest(record: &NamesRecord<'_>, module: ItemKey, scope: Option<ScopeView<'_>>) -> Option<ContentId> {
     let chain = record.chain(module);
-    let scope = record.scope(module);
     if chain.is_none() && scope.is_none() {
         return None;
     }
@@ -757,11 +751,10 @@ fn module_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId>
     Some(h.finish())
 }
 
-/// What `Textual(module)` holds, `None` for a module the record holds no scope of: its
+/// What `Textual(module)` holds for a module with a scope: its
 /// `macro_rules!` sequence in order and each `mod` line's mark in it, what
 /// [`ScopeRead::textual`] and [`ScopeRead::marked`] answer from.
-fn textual_cell_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    let view: ScopeView<'_> = record.scope(module)?;
+fn textual_cell_digest(view: ScopeView<'_>) -> ContentId {
     let mut h = Hasher::of(&DIGESTS);
     h.update(&[14]);
     // The inherent reads, named, as in [`module_digest`].
@@ -775,7 +768,7 @@ fn textual_cell_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<Cont
     for mark in marks {
         h.std(&mark);
     }
-    Some(h.finish())
+    h.finish()
 }
 
 /// Why a cell table was not written or a lookup refused.
@@ -812,16 +805,16 @@ where
     'n: 'b,
 {
     let alloc = bump.alloc();
-    let record = NamesRecord::open(Verified::check(aligned(names_record, bump)).map_err(CellsError::Names)?);
-    let mut items = ItemsRecord::open(aligned(items_record, bump), alloc).map_err(CellsError::Items)?;
+    let record = NamesRecord::open(Verified::check(aligned_ref(names_record, bump)).map_err(CellsError::Names)?);
+    let mut items = ItemsRecord::open(aligned_ref(items_record, bump), alloc).map_err(CellsError::Items)?;
     items.use_solved_texts(names, bump);
-    let read = |of: TextOf<'_>| -> Option<&'b str> {
+    let read: ReadText<'_, '_> = &|of| {
         match of {
             TextOf::File { index, .. } => names.files.get(index as usize).map(|file| file.text),
             TextOf::Expansion { call } => names.expansions.get(&call).and_then(|expansion| expansion.made).map(|made| made.text),
         }
     };
-    table(&record, Some((&items, &read)), wholes, alloc)
+    table(&record, Some((&items, read)), wholes, alloc)
 }
 
 /// The cell table of `record`'s crate: every cell with something in it, sorted by key, as
@@ -840,75 +833,95 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
         rows.push((NameCell::Whole { krate, section: *section }.key(), cell_digest(whole_digest(*section, bytes))));
     }
     if let Some((items, read)) = items {
-        let mut keys: AVec<'_, ItemKey> = AVec::with_capacity_in(items.items() + items.modules(), alloc);
+        // Keep each table's keys once, in order, for both the item join and Beginning.
+        let mut item_keys = AVec::with_capacity_in(items.items(), alloc);
+        let mut module_keys = AVec::with_capacity_in(items.modules(), alloc);
+        let mut variant_keys = AVec::with_capacity_in(items.variant_rows(), alloc);
+        let mut owner = 0;
         for i in 0..items.items() {
             if let Some(row) = items.item_at(i).map_err(CellsError::Items)? {
-                keys.push(row.key);
-                if let Some(digest) = members_digest(items, row.key, read).map_err(CellsError::Items)? {
+                item_keys.push(row.key);
+                if let Some(members) = items.members_for_item(&mut owner, row.key).map_err(CellsError::Items)? {
+                    let digest = members_digest(items, members, read).map_err(CellsError::Items)?;
                     rows.push((NameCell::Members { owner: row.key }.key(), cell_digest(digest)));
                 }
             }
         }
         for i in 0..items.modules() {
             if let Some(row) = items.module_at(i).map_err(CellsError::Items)? {
-                keys.push(row.key);
+                module_keys.push(row.key);
             }
         }
-        keys.sort_unstable();
-        keys.dedup();
-        for key in keys.iter() {
-            if let Some(digest) = item_digest(items, *key, read).map_err(CellsError::Items)? {
-                rows.push((NameCell::Item { key: *key }.key(), cell_digest(digest)));
+        // Exactly one Item for each key in the union. On duplicate rows preserve the
+        // record reader's choice of ordinal, while Beginning still sees every copy.
+        let (mut i, mut m) = (0, 0);
+        while let Some(&key) = item_keys.get(i).into_iter().chain(module_keys.get(m)).min() {
+            let ii = take_ordinals(&item_keys, &mut i, key);
+            let mm = take_ordinals(&module_keys, &mut m, key);
+            let item = match ii.len() {
+                0 => None,
+                1 => items.item_at(ii.start).map_err(CellsError::Items)?,
+                _ => items.item(key).map_err(CellsError::Items)?,
+            };
+            let module = match mm.len() {
+                0 => None,
+                1 => items.module_at(mm.start).map_err(CellsError::Items)?,
+                _ => items.module(key).map_err(CellsError::Items)?,
+            };
+            if let Some(digest) = item_rows_digest(items, item, module, read).map_err(CellsError::Items)? {
+                rows.push((NameCell::Item { key }.key(), cell_digest(digest)));
             }
         }
         let directory = directory_of(wholes)?;
         for i in 0..items.expansions() {
             if let Some(row) = items.expansion_at(i) {
-                if let Some(digest) = expansion_digest(items, directory.as_ref(), row.call)? {
+                if let Some(digest) = expansion_digest(Some(row), directory.as_ref())? {
                     rows.push((NameCell::Expansion { call: row.call }.key(), cell_digest(digest)));
                 }
             }
         }
-        // One `MemberOf` a named member (the owners section is sorted by member key; a key
-        // under two owners is one cell, its answer `member_owner`'s).
-        let mut last: Option<ItemKey> = None;
-        for i in 0..items.owned_members() {
-            let Some(member) = items.owned_key_at(i).map_err(CellsError::Items)? else { break };
-            if last == Some(member) {
-                continue;
+        // MemberOf takes the last row of each run, exactly as member_owner does.
+        let mut i = 0;
+        let mut next = if items.owned_members() == 0 { None } else { items.owned_key_at(0).map_err(CellsError::Items)? };
+        while let Some(member) = next {
+            while next == Some(member) {
+                i += 1;
+                next = items.owned_key_at(i).map_err(CellsError::Items)?;
             }
-            last = Some(member);
-            if let Some(digest) = member_of_digest(items, member).map_err(CellsError::Items)? {
-                rows.push((NameCell::MemberOf { member }.key(), cell_digest(digest)));
+            if let Some(answer) = items.member_owner_at(i - 1, member).map_err(CellsError::Items)? {
+                rows.push((NameCell::MemberOf { member }.key(), cell_digest(member_of_digest(answer))));
             }
         }
-        // One `VariantOf` a variant key, over its run of the (sorted) variant table.
-        let mut i = 0;
-        while i < items.variant_rows() {
-            let Some((variant, ..)) = items.variant_at(i).map_err(CellsError::Items)? else { break };
-            let (run, n) = variant_rows_of(items, variant).map_err(CellsError::Items)?;
+        // VariantOf needs only the first two homes (two means refused). Beginning
+        // includes the entire run, even when more than two homes were present.
+        let mut next = items.variant_at(0).map_err(CellsError::Items)?;
+        while let Some((variant, owner, index)) = next {
+            let mut run = [(owner, index); 2];
+            let mut n = 0;
+            while let Some((key, owner, index)) = next {
+                if key != variant {
+                    break;
+                }
+                variant_keys.push(key);
+                if n < 2 {
+                    run[n] = (owner, index);
+                    n += 1;
+                }
+                next = items.variant_at(variant_keys.len()).map_err(CellsError::Items)?;
+            }
             if let Some(digest) = variant_of_digest(&run[..n]) {
                 rows.push((NameCell::VariantOf { variant }.key(), cell_digest(digest)));
             }
-            // Past the whole run (a refused key may have more than the two rows read).
-            i += 1;
-            while i < items.variant_rows() && items.variant_at(i).map_err(CellsError::Items)?.is_some_and(|row| row.0 == variant) {
-                i += 1;
+        }
+        let mut lists = [&item_keys[..], &module_keys[..], &variant_keys[..]];
+        for (list, what) in lists.iter().zip(["the item rows", "the module rows", "the variant rows"]) {
+            if list.windows(2).any(|pair| pair[0] > pair[1]) {
+                return Err(CellsError::Unsorted { what });
             }
         }
-        // One `Beginning` a 16-byte prefix any item, module or variant key has.
-        let lists = beginning_lists(items, alloc)?;
-        let mut firsts: AVec<'_, [u8; 16]> = AVec::with_capacity_in(lists.iter().map(|list| list.len()).sum(), alloc);
-        for list in lists.iter() {
-            for key in list.iter() {
-                firsts.push(first_16(*key));
-            }
-        }
-        firsts.sort_unstable();
-        firsts.dedup();
-        for first in firsts.iter() {
-            if let Some(digest) = beginning_digest(*first, [&lists[0][..], &lists[1][..], &lists[2][..]]) {
-                rows.push((NameCell::Beginning { first: *first }.key(), cell_digest(digest)));
+        while let Some(first) = lists.iter().filter_map(|list| list.first()).min().copied().map(first_16) {
+            if let Some(digest) = take_beginning(first, &mut lists) {
+                rows.push((NameCell::Beginning { first }.key(), cell_digest(digest)));
             }
         }
         if let Some(digest) = lang_digest(items).map_err(CellsError::Items)? {
@@ -938,13 +951,12 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
         }
     }
     for module in record.modules() {
-        if let Some(digest) = module_digest(record, module) {
+        let scope = record.scope(module);
+        if let Some(digest) = module_digest(record, module, scope) {
             rows.push((NameCell::Module { module }.key(), cell_digest(digest)));
         }
-        if let Some(digest) = textual_cell_digest(record, module) {
-            rows.push((NameCell::Textual { module }.key(), cell_digest(digest)));
-        }
-        if let Some(view) = record.scope(module) {
+        if let Some(view) = scope {
+            rows.push((NameCell::Textual { module }.key(), cell_digest(textual_cell_digest(view))));
             for entry in view.bindings() {
                 let cell = NameCell::Binding { module, name: cell_key(entry.ns, entry.name) };
                 rows.push((cell.key(), cell_digest(binding_digest(entry.binding))));
@@ -1220,15 +1232,22 @@ pub fn seen_by_record<'a>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<
             let view: ScopeView<'_> = view;
             view.bindings().find(|entry| cell_key(entry.ns, entry.name) == name).map(|entry| binding_digest(entry.binding))
         }
-        NameCell::Module { module } => module_digest(record, module),
-        NameCell::Textual { module } => textual_cell_digest(record, module),
+        NameCell::Module { module } => module_digest(record, module, record.scope(module)),
+        NameCell::Textual { module } => record.scope(module).map(textual_cell_digest),
         NameCell::Root { krate } => (krate == record.key().prefix()).then(|| root_digest(record)),
         NameCell::Variants { owner } => variants_digest(record, owner),
         NameCell::Item { key } => item_digest(items_of()?, key, read_of()?).map_err(CellsError::Items)?,
-        NameCell::Members { owner } => members_digest(items_of()?, owner, read_of()?).map_err(CellsError::Items)?,
-        NameCell::Expansion { call } => expansion_digest(items_of()?, directory_of(wholes)?.as_ref(), call)?,
+        NameCell::Members { owner } => {
+            let items = items_of()?;
+            let read = read_of()?;
+            match items.members(owner).map_err(CellsError::Items)? {
+                Some(members) => Some(members_digest(items, members, read).map_err(CellsError::Items)?),
+                None => None,
+            }
+        }
+        NameCell::Expansion { call } => expansion_digest(items_of()?.expansion(call), directory_of(wholes)?.as_ref())?,
         NameCell::Whole { section, .. } => wholes.iter().find(|(s, _)| *s == section).map(|(s, bytes)| whole_digest(*s, bytes)),
-        NameCell::MemberOf { member } => member_of_digest(items_of()?, member).map_err(CellsError::Items)?,
+        NameCell::MemberOf { member } => items_of()?.member_owner(member).map_err(CellsError::Items)?.map(member_of_digest),
         NameCell::VariantOf { variant } => {
             let items = items_of()?;
             let (run, n) = variant_rows_of(items, variant).map_err(CellsError::Items)?;
@@ -1350,14 +1369,15 @@ impl InterfaceCell {
 /// Digest of [`InterfaceCell::ModNames`] for `module`, or `None` when `record` holds neither a
 /// chain nor a scope for `module`.
 pub fn mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    let mod_part = module_digest(record, module)?;
+    let scope = record.scope(module);
+    let mod_part = module_digest(record, module, scope)?;
     let mut h = Hasher::of(&DIGESTS);
     h.update(&[22]).id(&mod_part);
-    match textual_cell_digest(record, module) {
+    match scope.map(textual_cell_digest) {
         Some(t) => h.update(&[1]).id(&t),
         None => h.update(&[0]),
     };
-    match record.scope(module) {
+    match scope {
         None => {
             h.update(&[0]);
         }
@@ -1810,6 +1830,7 @@ pub fn diff_crate_exports<'b>(
 #[cfg(test)]
 mod interface_tests {
     use super::*;
+    use crate::resolve::aligned;
     use blaze_own::testing::{TestArena, TestArenaOpts};
     use blaze_surface::{BindingState, Def, Origin, ScopeBuilder, ScopeEntry, Visibility};
 

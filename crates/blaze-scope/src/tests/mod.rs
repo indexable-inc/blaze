@@ -49,6 +49,7 @@ mod include_macros;
 mod include_nested_mods;
 mod include_roots;
 mod expansions;
+#[cfg(feature = "records")]
 mod expansion_records;
 mod exports;
 mod fixtures;
@@ -58,15 +59,22 @@ mod helper_in_taker_output;
 mod nested_input_tokens;
 mod items;
 mod items_attr_text;
+#[cfg(feature = "records")]
 mod items_record;
+#[cfg(feature = "records")]
 mod items_record_once;
+#[cfg(feature = "records")]
 mod items_grain;
+#[cfg(feature = "records")]
 mod items_head_free;
+#[cfg(feature = "records")]
 mod items_owners;
+#[cfg(feature = "records")]
 mod items_buckets;
 mod kept_item_marks;
 mod kept_item_origins;
 mod kept_item_shared_places;
+#[cfg(feature = "records")]
 mod impl_roots;
 mod more;
 mod builtin_attrs_reach_cells;
@@ -75,8 +83,11 @@ mod names_attr_4;
 mod names_record;
 mod no_spelled_dollar_crate;
 mod names_inplace;
+#[cfg(feature = "records")]
 mod names_cells;
+#[cfg(feature = "records")]
 mod names_cells_keys;
+#[cfg(feature = "records")]
 mod names_scratch;
 mod names_macro_use;
 mod names_groups;
@@ -110,7 +121,7 @@ mod waits_on;
 pub(crate) type N = &'static str;
 
 /// A thread-safe bump arena backed by a `blaze_mem::Frame`, for tests (including multi-threaded
-/// tests like `per_crate::Threads`). Reclaimed in bulk when dropped.
+/// tests like `per_crate::records_equal_across_workers_and_orders`). Reclaimed in bulk when dropped.
 pub(crate) struct SyncFrame(std::sync::Mutex<blaze_mem::Frame>);
 
 impl SyncFrame {

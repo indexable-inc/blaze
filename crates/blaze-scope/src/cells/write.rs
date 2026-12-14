@@ -17,11 +17,12 @@
 //! see `add_explicit`). R6's errors (cells/early.rs) are written at their use or call, R8's at
 //! the expansion that wrote the `extern crate`, as `Ambiguous`.
 
+use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::{ABTreeMap, AVec, Alloc};
 use blaze_surface::{AnonImport, Binding, GlobEdge, Path, ScopeBuilder, ScopeEntry, ScopeError, Site, TextualDef, TextualMark, Unresolved, UseSite};
 
-use super::{CellPlant, Cells, FragId, ItemId, NAMESPACES, Outcome, Slot, ns_at};
+use super::{CellPlant, Cells, FragId, ItemId, ModId, NAMESPACES, Outcome, Slot, ns_at};
 use crate::{AmbiguityKind, BindingState, Def, DefKind, Namespace, Origin};
 
 /// One module's bindings and glob edges as the cell core decided them.
@@ -42,30 +43,28 @@ pub(crate) struct WriteIndex<'a, N> {
     /// Each fragment's explicit entries (no `#[macro_export]`): the non-glob bindings a later
     /// import of the same name is a `Duplicate` of.
     explicit: AVec<'a, AVec<'a, (Namespace, N, Def)>>,
+    /// Sparse diagnostic rows, preserving the order within each source list.
+    diagnostics: HashMap<ModId, ModuleDiagnostics<'a, N>, Alloc<'a>>,
+    r8: HashMap<FragId, AVec<'a, usize>, Alloc<'a>>,
+}
+
+struct ModuleDiagnostics<'a, N> {
+    bad_extern: AVec<'a, N>,
+    bad_vis: AVec<'a, usize>,
+    vis_paths: AVec<'a, (Namespace, N)>,
 }
 
 impl<'a, N: crate::Name> Cells<'a, N> {
-    /// How deep in macro expansions fragment `f` is written: 0 for a module's own text.
-    pub(super) fn depth(&self, f: FragId) -> u32 {
-        let mut depth = 0u32;
-        let mut at = self.frags[f as usize].up;
-        while let Some((up, _)) = at {
-            depth = depth.saturating_add(1);
-            at = self.frags[up as usize].up;
-        }
-        depth
-    }
-
-    /// [`Cells::depth`] narrowed to the `u16` expansion depth stored in scope records.
+    /// Fragment depth narrowed to the `u16` expansion depth stored in scope records.
     pub(super) fn depth_u16(&self, f: FragId) -> u16 {
-        u16::try_from(self.depth(f)).unwrap_or(u16::MAX)
+        u16::try_from(self.frags[f as usize].depth).unwrap_or(u16::MAX)
     }
 
     /// A `#[macro_export]` macro of the root that the record writer publishes after the solve
     /// (task/exports.rs): one an expansion wrote, or one in the text of a module an expansion
     /// or a block made. The root's own scope is written without it, as the old core's is.
     pub(super) fn published_later(&self, origin: Origin, frag: FragId) -> bool {
-        origin == Origin::MacroExport && (self.depth(frag) > 0 || self.frags[frag as usize].module >= self.walked)
+        origin == Origin::MacroExport && (self.frags[frag as usize].depth > 0 || self.frags[frag as usize].module >= self.walked)
     }
 
     /// The bindings and glob edges of `module` after the run; `None` for a key that is no
@@ -123,6 +122,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         bindings.sort_unstable_by(|a, b| (a.ns, a.name).cmp(&(b.ns, b.name)));
         let mut globs: AVec<'o, GlobEdge> = AVec::with_capacity_in(md.edges.len(), alloc);
+        let mut by_source: HashMap<ItemKey, usize, Alloc<'_>> = HashMap::with_capacity_in(md.edges.len(), self.alloc);
         for &j in md.glob_items.iter() {
             let it = &self.items[j as usize];
             let Some(&(source, vis)) = md.edges.get(&it.index) else {
@@ -135,12 +135,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let kind = if self.modules[source as usize].is_enum { DefKind::Enum } else { DefKind::Module };
             let source = self.modules[source as usize].key;
             let expansion = self.depth_u16(it.at);
-            match globs.iter_mut().find(|e| e.source.key == source) {
-                Some(e) => {
-                    e.vis = self.wider(e.vis, vis, m);
-                    e.expansion = e.expansion.min(expansion);
-                }
-                None => globs.push(GlobEdge { source: Def { key: source, kind }, vis, expansion }),
+            let i = *by_source.entry(source).or_insert(globs.len());
+            if i == globs.len() {
+                globs.push(GlobEdge { source: Def { key: source, kind }, vis, expansion });
+            } else {
+                let e = &mut globs[i];
+                e.vis = self.wider(e.vis, vis, m);
+                e.expansion = e.expansion.min(expansion);
             }
         }
         globs.sort_unstable_by_key(|e| e.source.key);
@@ -150,7 +151,26 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// The writer's index over the fragments read so far (made after the run, once).
     pub(crate) fn write_index(&self, alloc: Alloc<'a>) -> WriteIndex<'a, N> {
         let n = self.frags.len();
-        let mut ix = WriteIndex { uses: AVec::with_capacity_in(n, alloc), call: AVec::with_capacity_in(n, alloc), explicit: AVec::with_capacity_in(n, alloc) };
+        let mut ix = WriteIndex {
+            uses: AVec::with_capacity_in(n, alloc),
+            call: AVec::with_capacity_in(n, alloc),
+            explicit: AVec::with_capacity_in(n, alloc),
+            diagnostics: HashMap::new_in(alloc),
+            r8: HashMap::new_in(alloc),
+        };
+        let empty = || ModuleDiagnostics { bad_extern: AVec::new_in(alloc), bad_vis: AVec::new_in(alloc), vis_paths: AVec::new_in(alloc) };
+        for &(key, name) in self.bad_extern.iter() {
+            ix.diagnostics.entry(self.by_key[&key]).or_insert_with(empty).bad_extern.push(name);
+        }
+        for (i, row) in self.bad_vis.iter().enumerate() {
+            ix.diagnostics.entry(row.at.module).or_insert_with(empty).bad_vis.push(i);
+        }
+        for &(m, ns, name) in self.vis_paths.keys() {
+            ix.diagnostics.entry(m).or_insert_with(empty).vis_paths.push((ns, name));
+        }
+        for (i, &(f, _)) in self.r8.iter().enumerate() {
+            ix.r8.entry(f).or_insert_with(|| AVec::new_in(alloc)).push(i);
+        }
         for _ in 0..n {
             ix.uses.push(AVec::new_in(alloc));
             ix.call.push(None);
@@ -196,12 +216,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let it = &self.items[i as usize];
             Path { kind: it.kind, segments: AVec::from_slice_in(&it.segments, alloc) }
         };
-        for &(k, name) in self.bad_extern.iter() {
-            if k == module {
+        if let Some(rows) = ix.diagnostics.get(&m) {
+            for &name in rows.bad_extern.iter() {
                 out.errors.push(ScopeError::ExternCrate { name });
             }
+            self.vis_errors(m, &rows.bad_vis, &rows.vis_paths, &ix.call, alloc, &mut out.errors);
         }
-        self.vis_errors(m, &ix.call, alloc, &mut out.errors);
         // The walk: (fragment, next slot, next import, the module's own fragment or a
         // `#[macro_use]` child's carried out). Slots and imports merge by text position.
         let mut stack: AVec<'_, (FragId, usize, usize, bool)> = AVec::new_in(self.alloc);
@@ -349,9 +369,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                             }
                             // R8: a root `extern crate .. as n;` this expansion wrote beside a
                             // dependency's `n`, at the call that wrote it.
-                            if let Some(at) = it.call {
-                                for &(_, r8) in self.r8.iter().filter(|r| r.0 == e) {
-                                    out.errors.push(r8.error(Site::Call(at.key), path(c)));
+                            if let (Some(at), Some(rows)) = (it.call, ix.r8.get(&e)) {
+                                for &i in rows.iter() {
+                                    out.errors.push(self.r8[i].1.error(Site::Call(at.key), path(c)));
                                 }
                             }
                         }

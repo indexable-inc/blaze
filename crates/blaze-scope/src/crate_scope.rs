@@ -19,7 +19,7 @@ use core::time::Duration;
 
 use crate::sync_shim::{Lock, LockGuard, Signal};
 use blaze_format::FormatError;
-use blaze_hash::HashMap;
+use blaze_hash::{HashMap, HashSet};
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::producer::{Expander, ProducerId};
@@ -32,7 +32,7 @@ use crate::graph::{CrateGraph, CrateId, GraphCrate, GraphDep, Sysroot};
 use crate::guarded::guard;
 use crate::prepares::Prepares;
 use crate::resolve::{Built, CrateInput, CrateNames, NamesError, ResolveOpts, SourceTexts, resolve_one_with};
-use crate::scope_record::{DepRecord, Module, Parts, Reaches, ScopeOf, VariantsOf, Verified};
+use crate::scope_record::{DepRecord, Encoded, Module, Parts, Reaches, ScopeOf, VariantsOf, Verified};
 use crate::task::{MacroBody, MacroSrc, Par, Variant};
 
 /// A dependency as the resolution reads it: finished in this process, read from its record in
@@ -452,18 +452,40 @@ impl Outside<'_> {
     }
 }
 
+/// Only local enums are cached. A dependency lookup can itself record a lazy read.
+type VariantNames<'a, 'b> = HashMap<ItemKey, HashSet<&'a str, Alloc<'b>>, Alloc<'b>>;
+
 /// Whether a binding `name` in `ns` of a module whose visible globs are `globs` may shadow a
 /// name one of them brings: the glob's source binds the name, or has globs of its own (not
 /// walked: the binding is kept).
-fn may_shadow<'a>(names: &CrateNames<'_>, built: &Built<'_, 'a>, globs: &[GlobEdge], outside: &Outside<'_>, ns: Namespace, name: &'a str) -> bool {
+fn may_shadow<'a>(
+    names: &CrateNames<'a>,
+    built: &Built<'_, 'a>,
+    globs: &[GlobEdge],
+    variants: &mut VariantNames<'a, '_>,
+    ns: Namespace,
+    name: &'a str,
+) -> bool {
     let own = names.key.prefix();
-    globs.iter().filter(|g| outside.sees(g.vis)).any(|g| {
+    globs.iter().any(|g| {
         let key = g.source.key;
         if key.0.0[..8] == own {
             if let Some(r) = names.done.get(&key) {
                 return !r.scope.globs.is_empty() || r.scope.get(ns, name).is_some();
             }
-            return names.tables.enums.get(&key).is_none_or(|v| v.iter().any(|v| v.name == name));
+            let Some(rows) = names.tables.enums.get(&key) else { return true };
+            if rows.len() < 16 {
+                return rows.iter().any(|v| v.name == name);
+            }
+            let alloc = *variants.allocator();
+            let index = variants.entry(key).or_insert_with(|| {
+                let mut index = HashSet::with_capacity_in(rows.len(), alloc);
+                for row in rows.iter() {
+                    index.insert(row.name);
+                }
+                index
+            });
+            return index.contains(&name);
         }
         let may = dep_may_shadow(built, key, ns, name);
         built.ask(|| crate::asked::Question::shadow(key, ns, name, may));
@@ -478,7 +500,7 @@ pub(crate) fn dep_may_shadow(built: &Built<'_, '_>, key: ItemKey, ns: Namespace,
     if let Some(s) = dep.scope(key) {
         return !s.globs().is_empty() || s.get(ns, name).is_some();
     }
-    dep.enum_of(key).is_none_or(|v| v.iter().any(|v| v.name == name))
+    dep.enum_of(key).is_none_or(|v| v.find(name).is_some())
 }
 
 /// A crate's two `CrateScope` records: `exports`, what its dependents read and key on (the rule
@@ -495,24 +517,27 @@ pub struct Records<'b> {
 /// written `pub`. When `write_inner` is `false`, `inner` is returned empty without serializing
 /// unwalked modules or private module halves (used by the driver, which discards `inner` and
 /// persists Section 2 `names_record` directly); `exports` is byte-identical either way.
-pub(crate) fn write_records_opt<'a, 'b>(
+fn write_records_opt<'a: 'b, 'b, P: Par>(
     names: &CrateNames<'a>,
     built: &Built<'_, 'a>,
     leak_private: bool,
-    write_inner: bool,
+    par: &P,
+    opts: &ResolveOpts<'a>,
     alloc: Alloc<'b>,
 ) -> Result<Records<'b>, BuildError> {
     with alloc = alloc {
-        write_records_in(names, built, leak_private, write_inner)
+        write_records_in(names, built, leak_private, par, opts)
     }
 }
 
-fn write_records_in<'a, 'b>(
+fn write_records_in<'a: 'b, 'b, P: Par>(
     names: &CrateNames<'a>,
     built: &Built<'_, 'a>,
     leak_private: bool,
-    write_inner: bool,
+    par: &P,
+    opts: &ResolveOpts<'a>,
 ) -> Result<Records<'b>, BuildError> using alloc: Alloc<'b> {
+    let write_inner = opts.write_inner;
     let own = names.key.prefix();
     let mut def_site = AVec::new_in(alloc);
     for m in names.tables.macros.values() {
@@ -529,6 +554,7 @@ fn write_records_in<'a, 'b>(
     // Split ONLY the modules a dependent can actually walk into (BFS from `names.root` and
     // `outside.def_site`), allocating in `alloc` (the scratch frame). When `write_inner` is
     // `false`, private halves and unwalked modules are skipped completely.
+    let mut variants = HashMap::new_in(alloc);
     let mut split = guard(Map::new(), alloc);
     let mut named = guard(Set::new(), alloc);
     let mut work = guard(Vec::new(), alloc);
@@ -542,24 +568,25 @@ fn write_records_in<'a, 'b>(
         let src = &done.scope;
         let mut exports = ScopeBuilder::new_in(m, alloc);
         let mut inner = if write_inner { Some(ScopeBuilder::new_in(m, alloc)) } else { None };
-        for &entry in src.bindings.iter() {
-            let mut entry = entry;
-            if leak_private {
-                entry.binding.vis = Visibility::Public;
-            }
-            let keep = outside.sees(entry.binding.vis)
-                || may_shadow(names, built, &src.globs, &outside, entry.ns, entry.name);
-            if keep {
-                exports.bindings.push(entry);
-            } else if let Some(inner) = inner.as_mut() {
-                inner.bindings.push(entry);
-            }
-        }
+        // Filter once, in source order. Shadow checks must ask exactly the same prefix of
+        // visible dependencies for each private binding, including every negative answer.
         for &g in src.globs.iter() {
             if outside.sees(g.vis) {
                 exports.globs.push(g);
             } else if let Some(inner) = inner.as_mut() {
                 inner.globs.push(g);
+            }
+        }
+        for &entry in src.bindings.iter() {
+            let mut entry = entry;
+            if leak_private {
+                entry.binding.vis = Visibility::Public;
+            }
+            let keep = outside.sees(entry.binding.vis) || may_shadow(names, built, &exports.globs, &mut variants, entry.ns, entry.name);
+            if keep {
+                exports.bindings.push(entry);
+            } else if let Some(inner) = inner.as_mut() {
+                inner.bindings.push(entry);
             }
         }
         for &t in src.traits.iter() {
@@ -600,99 +627,79 @@ fn write_records_in<'a, 'b>(
             named.0.insert(*def);
         }
     }
-    let add_reach = |key: ItemKey, out: &mut AVec<'b, CrateItemKey>| {
-        if key.0.0[..8] == own {
-            return;
-        }
-        if let Some(dep) = built.of(key) {
-            out.push(dep.key());
-            out.extend(dep.reaches().iter());
-        }
+    let mut modules = if write_inner {
+        AVec::from_iter_in(names.done.keys().copied(), alloc)
+    } else {
+        AVec::from_iter_in(split.0.keys().copied(), alloc)
     };
-    if !write_inner {
-        let mut modules = AVec::from_iter_in(split.0.keys().copied(), alloc);
-        modules.sort_unstable();
-        let mut exports_reach = AVec::new_in(alloc);
-        let mut exports_scopes = AVec::with_capacity_in(modules.len(), alloc);
-        for m in modules.iter() {
-            let Some((exports, _)) = split.0.get(m) else { continue };
-            for e in exports.bindings.iter() {
-                add_reach(e.binding.def.key, &mut exports_reach);
-            }
-            for g in exports.globs.iter() {
-                add_reach(g.source.key, &mut exports_reach);
-            }
-            exports_scopes.push(Some(exports.write(alloc)?));
-        }
-        for (def, m) in names.tables.macros.iter() {
-            if let Some(dc) = m.dollar_crate
-                && named.0.contains(def)
-            {
-                add_reach(ItemKey(dc.0), &mut exports_reach);
-            }
-        }
-        let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
-        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.0.contains(k), &macro_effects, alloc)?;
-        return Ok(Records { exports, inner: RecordBytes::new_in(alloc) });
-    }
-    let mut modules = AVec::from_iter_in(names.done.keys().copied(), alloc);
     modules.sort_unstable();
-    // Every other crate a part's scopes name an item of, and what that crate reaches.
-    let mut exports_reach = AVec::new_in(alloc);
-    let mut inner_reach = AVec::new_in(alloc);
-    let mut exports_scopes = AVec::with_capacity_in(modules.len(), alloc);
-    let mut inner_scopes = AVec::with_capacity_in(modules.len(), alloc);
-    for m in modules.iter() {
-        if let Some((exports, inner)) = split.0.get(m) {
-            for e in exports.bindings.iter() {
-                add_reach(e.binding.def.key, &mut exports_reach);
+    let mut inputs = AVec::with_capacity_in(modules.len(), alloc);
+    let mut exports_reach = ReachList::new(alloc);
+    let mut inner_reach = ReachList::new(alloc);
+    for &m in modules.iter() {
+        if let Some((exports, inner)) = split.0.get(&m) {
+            exports_reach.add_scope(exports, own, built);
+            if let Some(scope) = inner {
+                inner_reach.add_scope(scope, own, built);
             }
-            for g in exports.globs.iter() {
-                add_reach(g.source.key, &mut exports_reach);
-            }
-            if let Some(inner) = inner.as_ref() {
-                for e in inner.bindings.iter() {
-                    add_reach(e.binding.def.key, &mut inner_reach);
-                }
-                for g in inner.globs.iter() {
-                    add_reach(g.source.key, &mut inner_reach);
-                }
-                inner_scopes.push(Some(inner.write(alloc)?));
-            } else {
-                inner_scopes.push(None);
-            }
-            exports_scopes.push(Some(exports.write(alloc)?));
-        } else if let Some(done) = names.done.get(m) {
-            // An unwalked module's whole scope is the crate's own.
-            let scope = &done.scope;
-            for e in scope.bindings.iter() {
-                add_reach(e.binding.def.key, &mut inner_reach);
-            }
-            for g in scope.globs.iter() {
-                add_reach(g.source.key, &mut inner_reach);
-            }
-            exports_scopes.push(None);
-            inner_scopes.push(Some(scope.write(alloc)?));
+            inputs.push((m, Some(exports), inner.as_ref()));
+        } else {
+            // Only the full walk includes unvisited modules, wholly in the inner record.
+            let scope = &names.done.get(&m).expect("module from names.done").scope;
+            inner_reach.add_scope(scope, own, built);
+            inputs.push((m, None, Some(scope)));
         }
     }
     for (def, m) in names.tables.macros.iter() {
         if let Some(dc) = m.dollar_crate {
             if named.0.contains(def) {
-                add_reach(ItemKey(dc.0), &mut exports_reach);
-            } else {
-                add_reach(ItemKey(dc.0), &mut inner_reach);
+                exports_reach.add(ItemKey(dc.0), own, built);
+            } else if write_inner {
+                inner_reach.add(ItemKey(dc.0), own, built);
             }
         }
     }
+    let encoded = crate::scope_record::encode_modules(&inputs, par, opts, alloc)?;
     let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
-    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.0.contains(k), &macro_effects, alloc)?;
-    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.0.contains(k), &macro_effects, alloc)?;
+    let write = |exported: bool, reaches: &[CrateItemKey]| {
+        let scopes = encoded.iter().map(|(export, inner)| if exported { export.as_ref() } else { inner.as_ref() });
+        write_part(names, &modules, scopes, reaches, &|k| named.0.contains(k) == exported, &macro_effects, alloc)
+    };
+    let exports = write(true, &exports_reach.keys)?;
+    let inner = if write_inner { write(false, &inner_reach.keys)? } else { RecordBytes::new_in(alloc) };
     Ok(Records { exports, inner })
 }
 
-#[cfg(test)]
-pub(crate) fn write_records<'a, 'b>(names: &CrateNames<'a>, built: &Built<'_, 'a>, leak_private: bool, alloc: Alloc<'b>) -> Result<Records<'b>, BuildError> {
-    write_records_opt(names, built, leak_private, true, alloc)
+/// Direct dependencies expanded once per half. A transitive key alone must not prevent
+/// expansion if that crate is also named directly. The writer sorts and deduplicates the union.
+struct ReachList<'b> {
+    expanded: HashSet<CrateItemKey, Alloc<'b>>,
+    keys: AVec<'b, CrateItemKey>,
+}
+
+impl<'b> ReachList<'b> {
+    fn new(alloc: Alloc<'b>) -> Self {
+        Self { expanded: HashSet::new_in(alloc), keys: AVec::new_in(alloc) }
+    }
+
+    fn add(&mut self, key: ItemKey, own: [u8; 8], built: &Built<'_, '_>) {
+        if key.0.0[..8] != own
+            && let Some(dep) = built.of(key)
+            && self.expanded.insert(dep.key())
+        {
+            self.keys.push(dep.key());
+            self.keys.extend(dep.reaches().iter());
+        }
+    }
+
+    fn add_scope(&mut self, scope: &ScopeBuilder<'_, &str>, own: [u8; 8], built: &Built<'_, '_>) {
+        for entry in scope.bindings.iter() {
+            self.add(entry.binding.def.key, own, built);
+        }
+        for glob in scope.globs.iter() {
+            self.add(glob.source.key, own, built);
+        }
+    }
 }
 
 fn clone_path_in<'b, N: Copy>(p: &blaze_surface::Path<'_, N>, alloc: Alloc<'b>) -> blaze_surface::Path<'b, N> {
@@ -720,19 +727,21 @@ fn clone_scope_error_in<'b, N: Copy>(
 
 /// One record: each of `modules` that has a scope's bytes in `scopes`, the crates it `reaches`,
 /// and the enums and macros `keeps`, in crate::scope_record's form.
-fn write_part<'b>(
+fn write_part<'b, 's, 'e: 's>(
     names: &CrateNames<'_>,
     modules: &[ItemKey],
-    scopes: &[Option<RecordBytes<'b>>],
+    scopes: impl Iterator<Item = Option<&'s Encoded<'e>>>,
     reaches: &[CrateItemKey],
     keeps: &dyn Fn(&ItemKey) -> bool,
     macro_effects: &[(ItemKey, blaze_zir::nested::MacroEffect)],
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, BuildError> {
     let mut rows = AVec::with_capacity_in(modules.len(), alloc);
-    for (m, bytes) in modules.iter().zip(scopes.iter()) {
-        let Some(bytes) = bytes else { continue };
-        rows.push(Module { key: *m, scope: bytes, chain: names.chains.get(m).map(|c| c.as_slice()) });
+    let mut blooms = AVec::with_capacity_in(modules.len(), alloc);
+    for (m, scope) in modules.iter().zip(scopes) {
+        let Some(encoded) = scope else { continue };
+        blooms.push(encoded.bloom);
+        rows.push(Module { key: *m, scope: &encoded.bytes, chain: names.chains.get(m).map(|c| c.as_slice()) });
     }
     let enums = AVec::from_iter_in(names.tables.enums.iter().filter(|(k, _)| keeps(k)).map(|(k, v)| (*k, v.as_slice())), alloc);
     let macros = AVec::from_iter_in(names.tables.macros.iter().filter(|(k, _)| keeps(k)).map(|(k, m)| (*k, *m)), alloc);
@@ -749,7 +758,7 @@ fn write_part<'b>(
         macros: &macros,
         macro_effects: Some(macro_effects),
     };
-    crate::scope_record::write(&parts, alloc)
+    crate::scope_record::write_with_blooms(&parts, &blooms, alloc)
 }
 
 /// One crate's names against its dependencies' `CrateScope` records, and its own record.
@@ -1387,12 +1396,12 @@ fn resolve_crate_decoded<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let write_inner = opts.write_inner;
     let write = |names: CrateNames<'a>, built: &Built<'_, 'a>| -> Result<_, CrateScopeError<'a>> {
         par.stage(crate::task::Stage::Write);
-        // Run `write_records_opt`'s ScopeBuilder splits and per-module scratch inside the idle
-        // `call_scratch` frame, copying ONLY the final record bytes into the crate frame
+        // Run `write_records_opt`'s ScopeBuilder splits and per-module scratch inside a resettable
+        // frame, copying ONLY the final record bytes into the crate frame
         // (~110 MB saved on `core`, rule 11). When `!write_inner`, `inner` is skipped completely.
         let mut written = None;
-        let mode = par.call_scratch(&mut |scratch| {
-            written = Some(write_records_opt(&names, built, leak_private, write_inner, scratch.alloc()).map(|Records { exports, inner }| {
+        let mut encode = |scratch: Alloc<'_>| {
+            written = Some(write_records_opt(&names, built, leak_private, par, &opts, scratch).map(|Records { exports, inner }| {
                 let mut out_exports = RecordBytes::with_capacity_in(exports.len(), alloc);
                 out_exports.extend_from_slice(&exports);
                 let out_inner = if write_inner {
@@ -1404,10 +1413,17 @@ fn resolve_crate_decoded<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
                 };
                 Records { exports: out_exports, inner: out_inner }
             }));
-        });
+        };
+        // Workers may use call_scratch even on the dispatching thread. Keep the outer
+        // frame separate because Par need not support nested calls on the same frame.
+        let mode = if crate::scope_record::parallel_encoding(&opts, names.done.len()).is_some() {
+            par.solve_scratch(&mut encode)
+        } else {
+            par.call_scratch(&mut |scratch| encode(scratch.alloc()))
+        };
         let Records { exports, inner } = match (mode, written) {
             (crate::task::Scratch::Reset, Some(res)) => res,
-            _ => write_records_opt(&names, built, leak_private, write_inner, alloc),
+            _ => write_records_opt(&names, built, leak_private, par, &opts, alloc),
         }
         .map_err(|error| CrateScopeError::Write { krate: input.name, error })?;
         Ok((names, exports, inner))
@@ -1817,6 +1833,7 @@ mod skip_inner_tests {
             features: &[],
             cfg: &[],
             deps: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let frame_full = Frame::new(Tag::Nameres).expect("full frame");
@@ -1878,6 +1895,7 @@ mod skip_inner_tests {
                 features: &[],
                 cfg: &[],
                 deps: &[],
+                #[cfg(feature = "build-script")]
                 script: None,
             };
             let prepares = Prepares::new_in(bump);
@@ -1929,6 +1947,7 @@ mod skip_inner_tests {
             features: &[],
             cfg: &[],
             deps: &app_deps,
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let prepares = Prepares::new_in(bump);

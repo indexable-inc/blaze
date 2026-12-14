@@ -29,6 +29,7 @@ fn crate_with_key(
         features: &[],
         deps,
         cfg: &[],
+        #[cfg(feature = "build-script")]
         script: None,
     }
 }

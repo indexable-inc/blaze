@@ -31,6 +31,7 @@ use crate::guarded::{dedup_sorted, guard};
 use crate::scope_record::Reaches;
 use crate::read::{NameAnswer, Read};
 use crate::resolve::Built;
+use crate::sync_shim::ReadLock;
 use crate::task::{Held, Lack, MacroBody, MacroSrc, Own, Records, answer};
 
 const MAGIC: [u8; 4] = *b"BZRL";
@@ -76,10 +77,6 @@ pub(crate) struct Question<'a> {
 }
 
 impl<'a> Question<'a> {
-    pub(crate) fn macro_src(key: ItemKey, src: Option<MacroSrc<'_>>, _alloc: Alloc<'_>) -> Question<'a> {
-        Question { kind: Kind::Macro, module: key, ns: 0, name: "", answer: macro_digest(src) }
-    }
-
     /// Direct own-binding hit in `module`'s binding table (no glob edge walked): recorded as
     /// [`Kind::Name`] so both `BZRL` replay and per-symbol dependency summaries depend ONLY on
     /// `(module, ns, name)` and never widen to a module-wide/glob read.
@@ -133,22 +130,33 @@ struct AskedNode<'a> {
 /// head; nothing is ever removed while workers push, so the head can only grow (no ABA). The
 /// order of the list is the order of the exchanges, which is a worker's: the record boundary
 /// ([`encode`]) sorts and dedups it, so the bytes are a function of the questions alone.
+/// Keep the arena's auto traits. Only the solver's parallel capability permits worker use.
 pub(crate) struct Asked<'a> {
     head: AtomicPtr<AskedNode<'a>>,
     alloc: Bump<'a>,
+    macros: ReadLock<HashMap<ItemKey, ContentId, Alloc<'a>>>,
 }
-
-// SAFETY: a node is reached only through `head`; it is written once by the pushing worker before
-// the `Release` exchange publishes it and only read after, in `take`, which owns the list (every
-// pushing borrow has ended; the fill joined its workers). A `Question` is plain keys and arena
-// `&str`, safe to read from another thread.
-unsafe impl Sync for Asked<'_> {}
-// SAFETY: as for `Sync`: the nodes are arena memory of `'a`, owned by no thread.
-unsafe impl Send for Asked<'_> {}
 
 impl<'a> Asked<'a> {
     pub(crate) fn new_in(alloc: Bump<'a>) -> Asked<'a> {
-        Asked { head: AtomicPtr::new(ptr::null_mut()), alloc }
+        Asked {
+            head: AtomicPtr::new(ptr::null_mut()),
+            alloc,
+            macros: ReadLock::new("names.asked.macros", HashMap::new_in(alloc.alloc())),
+        }
+    }
+
+    /// Dependency records are immutable for this solve, including absent definitions.
+    /// Publish one question per key, just as `encode` would after sorting and deduplication.
+    pub(crate) fn ask_macro(&self, key: ItemKey, src: Option<MacroSrc<'_>>) -> ContentId {
+        if let Some(&digest) = self.macros.read().get(&key) {
+            return digest;
+        }
+        *self.macros.write().entry(key).or_insert_with(|| {
+            let answer = macro_digest(src);
+            self.push(Question { kind: Kind::Macro, module: key, ns: 0, name: "", answer });
+            answer
+        })
     }
 
     pub(crate) fn push(&self, question: Question<'a>) {
@@ -506,7 +514,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
             Kind::Globs => Some(own_digest(check.answer(kind, Read::Globs { module }, here)?)),
             Kind::TextualEntry => Some(own_digest(check.answer(kind, Read::TextualEntry { module }, here)?)),
             Kind::TextualOut => Some(own_digest(check.answer(kind, Read::TextualOut { module }, here)?)),
-            Kind::Macro => Some(Question::macro_src(module, built.of(module).and_then(|d| d.macro_of(module)), alloc).answer),
+            Kind::Macro => Some(macro_digest(built.of(module).and_then(|d| d.macro_of(module)))),
             Kind::Lookup => Some(Question::lookup(module, ns()?, name, built.lookup(module, ns()?, name, alloc), alloc).answer),
             Kind::Shadow => Some(Question::shadow(module, ns()?, name, crate::crate_scope::dep_may_shadow(&built, module, ns()?, name)).answer),
             Kind::Crate => built.of(module).map(|d| crate_digest(d, alloc)),

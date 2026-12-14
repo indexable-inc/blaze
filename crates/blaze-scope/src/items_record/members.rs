@@ -2,15 +2,12 @@
 //! binary search of the owners table, and its members are a run of the members table, each row
 //! read from the bytes when asked. Nothing is decoded ahead or kept; [`Members`] is a `Copy` of
 //! a reference and two numbers.
-//!
-//! NEVER COMPILED (lane d114a-inplace, 2026-11-16): inert until `pub mod members;` is added to
-//! items_record.rs by the wiring, which also deletes the old `ItemsRecord::members`.
 
 use blaze_id::ItemKey;
 use blaze_surface::{ItemIndex, ItemKind};
 
 use super::{
-    BODY_HOLDS_ITEMS, CTOR_OR_WRITTEN_BY, ItemsRecord, ItemsRecordError, MemberRow, NAMED, T_MEMBERS, T_OWNERS, TextSpan, le32,
+    BODY_HOLDS_ITEMS, CTOR_OR_WRITTEN_BY, ItemsRecord, ItemsRecordError, MemberRow, NAMED, T_MEMBERS, T_OWNERS, TextSpan, key_at, le32,
 };
 use crate::resolve::At;
 
@@ -51,12 +48,31 @@ impl<'a> ItemsRecord<'a> {
     /// `Ok(None)` when `owner` is no trait or impl the crate holds members of.
     pub fn members(&self, owner: ItemKey) -> Result<Option<Members<'_, 'a>>, ItemsRecordError> {
         let Some(i) = self.find(T_OWNERS, owner) else { return Ok(None) };
+        self.members_at(i).map(Some)
+    }
+
+    /// Merge the sorted owner table with a nondecreasing stream of item keys.
+    pub(crate) fn members_for_item(&self, cursor: &mut usize, item: ItemKey) -> Result<Option<Members<'_, 'a>>, ItemsRecordError> {
+        while *cursor < self.counts[T_OWNERS] {
+            let owner = key_at(self.bytes, self.row(T_OWNERS, *cursor));
+            if owner == item {
+                return self.members_at(*cursor).map(Some);
+            }
+            if owner > item {
+                break;
+            }
+            *cursor += 1;
+        }
+        Ok(None)
+    }
+
+    fn members_at(&self, i: usize) -> Result<Members<'_, 'a>, ItemsRecordError> {
         let r = self.row(T_OWNERS, i);
         let (first, count) = (le32(self.bytes, r + 32) as usize, le32(self.bytes, r + 36) as usize);
         if first.checked_add(count).is_none_or(|end| end > self.counts[T_MEMBERS]) {
             return Err(ItemsRecordError::Short { what: "an owner's member rows", at: first });
         }
-        Ok(Some(Members { record: self, first, count }))
+        Ok(Members { record: self, first, count })
     }
 
     /// Member row `k` of the members table, below its count.

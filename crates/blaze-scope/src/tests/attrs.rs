@@ -343,7 +343,11 @@ impl ParquetMetaDataPushDecoder {
         )
         .unwrap_or_else(|e| panic!("ParquetMetaDataPushDecoder re-export must resolve: {e}"));
     assert_eq!(struct_def.def.key, reexport_def.def.key);
+}
 
+#[cfg(feature = "records")]
+#[test]
+fn sans_io_after_raw_doc_is_in_the_items_record() {
     // `#![blaze::sans_io]` after `#![doc = r##" ... "a]b" ... "##]` (`scan_attr_bracket`).
     static SANS_IO_LIB: &str = r###"#![no_core]
 #![doc = r##"

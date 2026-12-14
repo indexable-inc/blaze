@@ -109,7 +109,12 @@ impl Side {
             side.items.push(items_bytes);
             let wholes = [(Section::Items, items_bytes)];
             let read = move |of: TextOf<'_>| -> Option<&'static str> { matches!(of, TextOf::File { index: 0, .. }).then_some(text) };
-            side.with_items.push(table(&record, Some((&items, &read)), &wholes, g).unwrap_or_else(|e| panic!("crate {i}'s items cells: {e:?}")).to_vec());
+            let cells = table(&record, Some((&items, &read)), &wholes, g).unwrap_or_else(|e| panic!("crate {i}'s items cells: {e:?}"));
+            if texts.0[i].len() == 1 {
+                let direct = crate::names_cells::crate_table(s.names, bytes, items_bytes, &wholes, bump).expect("solved cells");
+                assert_eq!(direct[..], cells[..], "crate {i}'s solved outline and FileItems yield different cells");
+            }
+            side.with_items.push(cells.to_vec());
             side.keys.push(s.names.key);
             side.bytes.push(bytes);
         }
@@ -370,7 +375,7 @@ impl Tr for a::S {
 
 static MEMBERS: Texts = Texts(&[&[("/k0/lib.rs", K0_MEMBERS)], &[("/k1/lib.rs", K1)]]);
 
-/// Every `MemberOf`, `VariantOf` and `Beginning` a key of the crates' records can name, found
+/// Every `Item`, `Members`, `MemberOf`, `VariantOf` and `Beginning` the records can name, found
 /// and absent, holds the same digest in the table as read from the record by its own search
 /// (`seen_by_record`, the cell's second home).
 #[test]
@@ -388,15 +393,17 @@ fn the_items_search_cells_agree_with_the_record() {
         let mut fake = [0xeeu8; 32];
         fake[..8].copy_from_slice(&side.keys[krate].prefix());
         let fake = ItemKey(ContentId(fake));
+        cells.extend([NameCell::Item { key: fake }, NameCell::Members { owner: fake }]);
         cells.extend([NameCell::MemberOf { member: fake }, NameCell::VariantOf { variant: fake }, NameCell::Beginning { first: first_16(fake) }]);
         for i in 0..items.items() {
             if let Ok(Some(row)) = items.item_at(i) {
+                cells.extend([NameCell::Item { key: row.key }, NameCell::Members { owner: row.key }]);
                 cells.extend([NameCell::MemberOf { member: row.key }, NameCell::VariantOf { variant: row.key }, NameCell::Beginning { first: first_16(row.key) }]);
             }
         }
         for i in 0..items.modules() {
             if let Ok(Some(row)) = items.module_at(i) {
-                cells.push(NameCell::Beginning { first: first_16(row.key) });
+                cells.extend([NameCell::Item { key: row.key }, NameCell::Beginning { first: first_16(row.key) }]);
             }
         }
         for i in 0..items.variant_rows() {

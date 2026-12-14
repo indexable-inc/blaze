@@ -58,7 +58,7 @@ use blaze_surface::{CallShape, Edition, FileItemsView, ImplFlags, ItemDetail, It
 
 use crate::guarded::{Guarded, dedup_sorted, guard};
 use crate::package_path::{NotPackagePath, PackagePath};
-use crate::resolve::{At, CrateNames};
+use crate::resolve::{At, CrateNames, SourceFile};
 use crate::task::{MacroBody, MacroSrc};
 
 const MAGIC: [u8; 4] = *b"BZIT";
@@ -1096,7 +1096,7 @@ fn encode_with_effects_par<'b, H: buckets::HeadNames>(
 struct ItemWork<'n> {
     it: &'n crate::task::ItemText<'n>,
     at: At,
-    file: Option<&'n str>,
+    whole: &'n str,
     detail: ItemDetail,
     module: u32,
     foreign: Option<ForeignBlock<'n>>,
@@ -1113,10 +1113,11 @@ impl ItemWork<'_> {
         _rescan: bool,
     ) {
         if self.flags & SANS_IO == 0
-            && let (Some(text), At::File(file)) = (self.file, self.at)
+            && let At::File(file) = self.at
             && let Some(index) = files.get(file as usize)
             && index.mentions_sans_io()
         {
+            let text = self.whole;
             let enclosing = || {
                 let Some((offset, _)) = span_in(text, self.it.text) else { return false };
                 #[cfg(test)]
@@ -1510,7 +1511,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
                 work.0.push(ItemWork {
                     it,
                     at: *at,
-                    file: matches!(at, At::File(_)).then_some(whole),
+                    whole,
                     detail: entry.detail,
                     module,
                     foreign,
@@ -1568,7 +1569,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             // The header's place in the same text; `NONE` for no impl (or a header out of it).
             let header = match (it.impl_header, at) {
                 (Some(_), At::File(_)) => (0, 0),
-                (Some(h), _) if code != NONE => text_of(at).and_then(|(_, base)| span_in(base, h)).unwrap_or((NONE, 0)),
+                (Some(h), _) if code != NONE => span_in(row.whole, h).unwrap_or((NONE, 0)),
                 _ => (NONE, 0),
             };
             let name_len = u16::try_from(name.1).map_err(|_| ItemsRecordError::TooBig { what: "an item's name" })?;
@@ -2117,6 +2118,89 @@ const FILE_ITEMS_DOMAIN: &str = blaze_zir::FILE_ITEMS_DOMAIN;
 /// reach `CurrentFile::from_digested`.
 #[derive(Clone, Copy)]
 struct FileItemsId(ContentId);
+
+/// The solve already owns the decoded columns. Only an explicit request for the
+/// public CurrentFile view needs wire bytes for such a snapshot.
+#[derive(Clone, Copy)]
+enum Snapshot<'a> {
+    Record(CurrentFile<'a>),
+    Solved { source: &'a SourceFile<'a>, digest: FileItemsId, surface: ContentId, bump: Bump<'a> },
+}
+
+impl<'a> Snapshot<'a> {
+    fn id(&self) -> ContentId {
+        match self {
+            Self::Record(file) => file.view.file(),
+            Self::Solved { digest, .. } => digest.0,
+        }
+    }
+
+    fn surface(&self) -> ContentId {
+        match self {
+            Self::Record(file) => file.surface,
+            Self::Solved { surface, .. } => *surface,
+        }
+    }
+
+    fn text(&self) -> &'a str {
+        match self {
+            Self::Record(file) => file.text,
+            Self::Solved { source, .. } => source.text,
+        }
+    }
+
+    fn outer_end(&self, item: &blaze_surface::Item) -> u32 {
+        match self {
+            Self::Record(file) => file.view.outer_attrs(item).end,
+            Self::Solved { source, .. } => source.outline.attrs(item).iter()
+                .take_while(|attr| !attr.inner).last().map_or(0, |attr| attr.range.end),
+        }
+    }
+}
+
+/// Outline owns its topology, spans and messages privately. Check the cuts into
+/// the paired text that FileItems::write would make, in names-then-cfg order.
+fn check_solved_text(source: &SourceFile<'_>) -> Result<(), blaze_surface::BuildError> {
+    use blaze_surface::{AttrKind, BuildError};
+
+    let outline = &source.outline;
+    let mut bytes = 0u32;
+    let mut count = |len: u32| {
+        bytes = bytes.checked_add(len).ok_or(BuildError::TooLarge { table: "FileItems names" })?;
+        Ok::<(), BuildError>(())
+    };
+    let mut item_attrs = false;
+    for (at, item) in outline.items().iter().enumerate() {
+        item_attrs |= item.attrs.start != item.attrs.end;
+        if let Some(name) = item.name {
+            if item.checked_in_file(name).and_then(|range| range.get(source.text)).is_none() {
+                return Err(BuildError::PastItem { index: at as u32 });
+            }
+            count(name.len())?;
+        }
+    }
+    let mut check_attrs = |attrs: &[blaze_surface::Attr], start: u32, base: u32| {
+        for (at, attr) in attrs.iter().enumerate() {
+            if matches!(attr.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
+                if attr.range.checked_shifted(base).and_then(|range| range.get(source.text)).is_none() {
+                    return Err(BuildError::BadIndex { table: "FileItems attrs", index: start + at as u32 });
+                }
+                count(attr.range.len())?;
+            }
+        }
+        Ok(())
+    };
+    check_attrs(outline.file_attrs(), 0, 0)?;
+    if !item_attrs {
+        return Ok(());
+    }
+    for item in outline.items() {
+        if item.attrs.start != item.attrs.end {
+            check_attrs(outline.attrs(item), item.attrs.start, item.range.start)?;
+        }
+    }
+    Ok(())
+}
 
 impl FileItemsId {
     fn of(text: &str) -> FileItemsId {
@@ -2741,7 +2825,7 @@ pub struct ItemsRecord<'a> {
     /// the first text is asked.
     seen: RefCell<HashMap<At, Seen<'a>, Alloc<'a>>>,
     source: Option<ABox<'a, FileSource<'a>>>,
-    current: RefCell<HashMap<u32, Result<CurrentFile<'a>, ItemsRecordError>, Alloc<'a>>>,
+    current: RefCell<HashMap<u32, Result<Snapshot<'a>, ItemsRecordError>, Alloc<'a>>>,
     decoded: Cell<ItemsDecoded>,
     alloc: Alloc<'a>,
 }
@@ -3070,12 +3154,23 @@ impl<'a> ItemsRecord<'a> {
 
     pub fn file(&self, index: u32) -> Result<Option<FileRow<'a>>, ItemsRecordError> {
         let Some(row) = self.file_surface(index)? else { return Ok(None) };
-        let file = self.current_file(index)?;
-        Ok(Some(FileRow { path: row.path, shown: row.shown, id: file.view.file(), len: u32_of(file.text.len(), "a file's length")? }))
+        let file = self.snapshot(index)?;
+        Ok(Some(FileRow { path: row.path, shown: row.shown, id: file.id(), len: u32_of(file.text().len(), "a file's length")? }))
     }
 
     /// Returns the checked file snapshot without consulting the expansion memo.
     pub fn current_file(&self, index: u32) -> Result<CurrentFile<'a>, ItemsRecordError> {
+        match self.snapshot(index)? {
+            Snapshot::Record(file) => Ok(file),
+            Snapshot::Solved { source, digest, bump, .. } => {
+                let file = CurrentFile::from_digested(index, source.text, digest, &source.outline, bump)?;
+                self.current.borrow_mut().insert(index, Ok(Snapshot::Record(file)));
+                Ok(file)
+            }
+        }
+    }
+
+    fn snapshot(&self, index: u32) -> Result<Snapshot<'a>, ItemsRecordError> {
         if let Some(file) = self.current.borrow().get(&index) {
             return file.clone();
         }
@@ -3088,25 +3183,29 @@ impl<'a> ItemsRecord<'a> {
             decoded.texts += 1;
             decoded.text_bytes += current.text.len();
             self.decoded.set(decoded);
-            self.check_file(index, row.surface, current)
+            self.check_file(index, row.surface, current.surface)?;
+            Ok(Snapshot::Record(current))
         })();
         self.current.borrow_mut().insert(index, answer.clone());
         answer
     }
 
-    fn check_file(&self, index: u32, saw: ContentId, file: CurrentFile<'a>) -> Result<CurrentFile<'a>, ItemsRecordError> {
+    fn check_file(&self, index: u32, saw: ContentId, found: ContentId) -> Result<(), ItemsRecordError> {
         #[cfg(test)]
-        if plant::is(plant::Plant::SkipDigest) { return Ok(file); }
-        if saw != file.surface {
-            return Err(ItemsRecordError::Stale { krate: self.key, file: Some(index), call: None, saw, found: file.surface });
+        if plant::is(plant::Plant::SkipDigest) { return Ok(()); }
+        if saw != found {
+            return Err(ItemsRecordError::Stale { krate: self.key, file: Some(index), call: None, saw, found });
         }
-        Ok(file)
+        Ok(())
     }
 
-    fn file_entry(&self, file: u32, index: ItemIndex) -> Result<(CurrentFile<'a>, blaze_surface::Item), ItemsRecordError> {
-        let current = self.current_file(file)?;
-        let entry = current.view.item(index).ok_or(ItemsRecordError::Short { what: "an entry of the current FileItems record", at: index.0 as usize })?;
-        Ok((current, entry.item))
+    fn file_entry(&self, file: u32, index: ItemIndex) -> Result<(Snapshot<'a>, blaze_surface::Item), ItemsRecordError> {
+        let current = self.snapshot(file)?;
+        let entry = match current {
+            Snapshot::Record(file) => file.view.item(index).map(|entry| entry.item),
+            Snapshot::Solved { source, .. } => source.outline.items().get(index.at()).copied(),
+        }.ok_or(ItemsRecordError::Short { what: "an entry of the current FileItems record", at: index.at() })?;
+        Ok((current, entry))
     }
 
     fn item_span(&self, at: Option<At>, index: ItemIndex, start: u32, len: u32) -> Result<Option<TextSpan>, ItemsRecordError> {
@@ -3149,11 +3248,16 @@ impl<'a> ItemsRecord<'a> {
         let mut texts: AVec<'_, &[u8]> = AVec::with_capacity_in(files.len(), self.alloc);
         texts.extend(files.iter().map(|file| file.text.as_bytes()));
         let digests = FileItemsId::of_each(&texts, self.alloc);
-        for (index, (file, &digest)) in files.iter().zip(digests.iter()).enumerate() {
+        for (index, (&source, &digest)) in files.iter().zip(digests.iter()).enumerate() {
             let saw = id_at(self.bytes, self.row(T_FILES, index));
             let index = index as u32;
-            let result = CurrentFile::from_digested(index, file.text, digest, &file.outline, bump)
-                .and_then(|current| self.check_file(index, saw, current));
+            let result = check_solved_text(source)
+                .map_err(|why| ItemsRecordError::FileItemsBuild { file: index, why })
+                .and_then(|()| {
+                    let surface = source.outline.surface();
+                    self.check_file(index, saw, surface)?;
+                    Ok(Snapshot::Solved { source, digest, surface, bump })
+                });
             self.current.get_mut().insert(index, result);
         }
         for index in 0..self.expansions() {
@@ -3171,7 +3275,7 @@ impl<'a> ItemsRecord<'a> {
     /// ([`ItemsRecordError::Stale`]) every time it is asked.
     pub fn whole(&self, at: At, read: &dyn Fn(TextOf<'_>) -> Option<&'a str>) -> Result<&'a str, ItemsRecordError> {
         let call_key = match at {
-            At::File(file) => return Ok(self.current_file(file)?.text),
+            At::File(file) => return Ok(self.snapshot(file)?.text()),
             At::Expansion(call) => call,
         };
         let row = self.expansion(call_key).ok_or(ItemsRecordError::Gone { krate: self.key, file: None, call: Some(call_key) })?;
@@ -3313,9 +3417,9 @@ impl<'a> ItemsRecord<'a> {
             Some(at @ At::File(file)) => {
                 let (current, entry) = self.file_entry(file, identity.outline)?;
                 let header = if header_start == NONE { None } else {
-                    let start = current.view.outer_attrs(&entry).end.min(entry.signature.end);
-                    let header = entry.text(current.text, blaze_surface::Range::new(start, entry.signature.end)).trim();
-                    let (start, len) = span_in(current.text, header).ok_or(ItemsRecordError::NoPlace { key: identity.key })?;
+                    let start = current.outer_end(&entry).min(entry.signature.end);
+                    let header = entry.text(current.text(), blaze_surface::Range::new(start, entry.signature.end)).trim();
+                    let (start, len) = span_in(current.text(), header).ok_or(ItemsRecordError::NoPlace { key: identity.key })?;
                     Some(TextSpan { at, start, len })
                 };
                 (Some(TextSpan { at, start: entry.range.start, len: entry.range.len() }), header)
@@ -3445,13 +3549,13 @@ impl<'a> ItemsRecord<'a> {
                 let missing = || ItemsRecordError::NoPlace { key: def };
                 let range = item.body.ok_or_else(missing)?;
                 let span = |part: &str| {
-                    let (start, len) = span_in(current.text, part).ok_or_else(missing)?;
+                    let (start, len) = span_in(current.text(), part).ok_or_else(missing)?;
                     Ok::<_, ItemsRecordError>(TextSpan { at, start, len })
                 };
-                let body = span(crate::task::inside(item.text(current.text, range)))?;
+                let body = span(crate::task::inside(item.text(current.text(), range)))?;
                 let params = if flags & HAS_PARAMS != 0 {
                     let start = item.name.ok_or_else(missing)?.end;
-                    let between = item.text(current.text, blaze_surface::Range::new(start, range.start)).trim();
+                    let between = item.text(current.text(), blaze_surface::Range::new(start, range.start)).trim();
                     Some(span(crate::task::inside(between))?)
                 } else { None };
                 (Some(body), params)
@@ -3857,6 +3961,7 @@ extern "system" { pub fn host_call(); }
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
@@ -3879,10 +3984,25 @@ extern "system" { pub fn host_call(); }
             assert!(schedule.0.get(), "the fixture must run more than one task");
             assert_eq!(serial.as_slice(), shuffled.as_slice(), "grain={grain}");
 
-            let record = ItemsRecord::open(aligned(&serial, bump), alloc).expect("read items");
+            let mut record = ItemsRecord::open(aligned(&serial, bump), alloc).expect("read items");
             assert_eq!(record.files(), 3);
             assert_eq!(record.impls(), 1);
             assert_eq!(record.owned_members(), 1);
+            record.use_solved_texts(names, bump);
+            for file in 0..record.files() as u32 {
+                let direct = record.snapshot(file).expect("solved file");
+                let wire = record.current_file(file).expect("materialized FileItems");
+                assert_eq!(direct.id(), FileItemsId::of(direct.text()).0);
+                assert_eq!(direct.id(), wire.view.file());
+                assert_eq!(direct.surface(), wire.surface);
+                assert_eq!(direct.text(), wire.text);
+                let super::Snapshot::Solved { source, .. } = direct else { panic!("expected a solved outline") };
+                assert_eq!(source.outline.items().len(), wire.view.len());
+                for (item, entry) in source.outline.items().iter().zip(wire.view.items()) {
+                    assert_eq!(*item, entry.item);
+                    assert_eq!(direct.outer_end(item), wire.view.outer_attrs(&entry.item).end);
+                }
+            }
             let mut pure = 0;
             let mut foreign = 0;
             let mut ordinary = 0;
@@ -4124,6 +4244,7 @@ extern "system" { pub fn host_call(); }
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
@@ -4236,6 +4357,7 @@ extern "system" { pub fn host_call(); }
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
@@ -4378,6 +4500,7 @@ extern "system" { pub fn host_call(); }
             features: &[],
             deps: &[],
             cfg: &cfg_pairs,
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
@@ -4481,6 +4604,7 @@ extern "system" { pub fn host_call(); }
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");

@@ -72,6 +72,7 @@ pub mod refused;
 pub mod resolve;
 mod scope;
 pub mod scope_record;
+mod shards;
 pub(crate) mod sync_shim;
 pub mod task;
 pub mod tests_record;

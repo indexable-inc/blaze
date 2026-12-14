@@ -69,7 +69,7 @@ pub(crate) struct Solved<'a> {
     pub groups: AVec<'a, super::GroupShape<'a>>,
     /// D189 step 4: for each body place the caller held (`BodySrc::place`: the fragment's
     /// owner and the place in it), the length of its module's textual sequence there
-    /// ([`Cells::textual_len_at`]), sorted by place; a place not read here is left out.
+    /// ([`Cells::textual_cuts`]), sorted by place; a place not read here is left out.
     pub cuts: AVec<'a, ((ItemKey, u32), u32)>,
     /// Sorted, deduplicated foreign crate prefixes (`[u8; 8]`) semantically resolved during this
     /// crate's name resolution and macro expansion (`extern crate` incl. `as _`, `use` incl.
@@ -79,8 +79,8 @@ pub(crate) struct Solved<'a> {
 
 /// Solves the crate under `root` with the cell core and writes each of its modules' scopes.
 /// `expand_batch(batch)` expands a deterministic wave of resolved calls (in ascending `ItemId`
-/// order), which `facts.expansion` then hands back; `made` lists every module made so far
-/// (expansions' modules, blocks); `places` says where a block's body is written; `held` lists the
+/// order), which `facts.expansion` then hands back; `made` appends modules since the buffer's
+/// current length (expansions' modules, blocks); `places` says where a block's body is written; `held` lists the
 /// places of the bodies whose blocks are left to their own solve (D189 step 4,
 /// `BlockScopes::Bodies`), each counted into [`Solved::cuts`]. When `par_workers > 1` and
 /// `par_alloc` is `Some` (a thread-safe allocator living for `'a`), `NamesPart::Scopes` builds
@@ -145,10 +145,11 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         // The modules no `mod` line names (a block's module) and those made after the walk: solved
         // after the rest, round by round, until a run makes none.
         let mut rounds = 0u32;
+        let mut discovered = AVec::new_in(solver_alloc);
         loop {
-            let mut extra: AVec<'_, ItemKey> = AVec::new_in(solver_alloc);
-            made(&mut extra);
-            extra.retain(|k| !c.by_key.contains_key(k));
+            let seen = discovered.len();
+            made(&mut discovered);
+            let extra = c.unloaded(&mut discovered[seen..]);
             if extra.is_empty() {
                 break;
             }
@@ -156,12 +157,10 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
             if rounds > MOST_ROUNDS {
                 return Err(Unwritten::Rounds);
             }
-            extra.sort_unstable();
-            extra.dedup();
             // A made module outside the members (a block of a body outside, a module an expansion
             // outside wrote) is answered from its group's record, as a walked one is.
             part(NamesPart::Load);
-            let (_, outside) = c.load_more_reading(facts, &extra, places, &read).map_err(Unwritten::Load)?;
+            let (_, outside) = c.load_more_reading(facts, extra, places, &read).map_err(Unwritten::Load)?;
             if only.is_some() {
                 part(NamesPart::Outside);
                 c.pend(outside.iter().copied());
@@ -181,7 +180,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         at.sort_unstable();
         at.dedup();
         let mut cuts: AVec<'a, ((ItemKey, u32), u32)> = AVec::with_capacity_in(at.len(), out_alloc);
-        cuts.extend(at.iter().filter_map(|&(owner, pos)| c.textual_len_at(owner, pos).map(|len| ((owner, pos), len))));
+        c.textual_cuts(&at, &mut cuts);
         part(NamesPart::Scopes);
         // A member that read a module the solve holds neither the text nor a record of saw it as
         // unknown: the refusal names the cause, before any scope's unknowns (E13's on-demand
@@ -286,6 +285,31 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     match (mode, result) {
         (crate::task::Scratch::Reset, Some(res)) => res,
         _ => solve_in(out_alloc),
+    }
+}
+
+impl<N: crate::Name> Cells<'_, N> {
+    /// Compact just this round's suffix. Keep the buffer length intact as the discovery
+    /// cursor, even for keys already reached through a `mod` line or published twice.
+    pub(super) fn unloaded<'k>(&self, fresh: &'k mut [ItemKey]) -> &'k [ItemKey] {
+        let mut count = 0;
+        for i in 0..fresh.len() {
+            let key = fresh[i];
+            if !self.by_key.contains_key(&key) {
+                fresh[count] = key;
+                count += 1;
+            }
+        }
+        let keys = &mut fresh[..count];
+        keys.sort_unstable();
+        let mut unique = 0;
+        for i in 0..keys.len() {
+            if unique == 0 || keys[i] != keys[unique - 1] {
+                keys[unique] = keys[i];
+                unique += 1;
+            }
+        }
+        &keys[..unique]
     }
 }
 

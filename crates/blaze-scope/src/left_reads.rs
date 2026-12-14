@@ -128,6 +128,7 @@ mod tests {
             seen: SeenRoot::member("crates/m").unwrap_or_else(|e| panic!("{e}")),
             read_folder: "/0/crates/m/",
             build_script: false,
+            #[cfg(feature = "build-script")]
             script: None,
             test_or_bench: false,
             bin_exes: crate::crate_env::BinNames::NONE,
