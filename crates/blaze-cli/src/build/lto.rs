@@ -6,14 +6,17 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_tier::record::read as read_record;
 use blaze_ladder::body_ids::{BodyIds as _, LIR_STUB_MAGIC, LirStubView, RowKind, Scratch, Walk};
 use blaze_ladder::code_records::{entry_of, statics};
+use blaze_ladder::front2::builtins_shim;
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::front2::source::NamesSource as _;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
+#[cfg(test)]
+use blaze_ladder::run::make_one::export_lto::built_lir_cache_key;
 use blaze_ladder::run::make_one::export_lto::{
     ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoMachine, ExportLtoMode,
     ExportLtoSyncReader, ExportLtoTimes, LtoProducerId, LtoProgressSink, LtoRowResult,
-    built_lir_cache_key, decode_lto_scc_header, export_lto_run_dag_sequential,
+    decode_lto_scc_header, export_lto_run_dag_sequential,
     extract_direct_calls, optimize_export_all_par_with_calls,
 };
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
@@ -1065,11 +1068,12 @@ impl LtoProgressSink for CliLtoProgress<'_> {
     }
 }
 
-/// Lock-free `Send + Sync` read-only snapshot view over the plain store for parallel export LTO
-/// workers (`BLZOLT01` SCC probes, zero-copy `BLZLIR02` parallel decode, and `InlineBody`
-/// frontier reloads; Rule 16, Rule 51).
+/// Parallel snapshot probes stay lock-free on hits and misses. Only faults take the lock.
 struct HomeLtoSyncReader {
     snapshot: blaze_cas::plain::Snapshot<blaze_own::SharedAlloc<'static>>,
+    // ErrorText owns a thread-local Alloc. Keep the store error intact until the coordinator
+    // can format it after the workers join.
+    fault: blaze_core::lock::Lock<Option<([u8; 32], blaze_cas::plain::SnapshotError)>>,
     clock: bstd::clock::Clock,
     began: bstd::clock::Instant,
 }
@@ -1083,6 +1087,7 @@ impl ExportLtoSyncReader for HomeLtoSyncReader {
 
     fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> bool {
         let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
+        // Snapshot::get rejects pointers. The snapshot's tagged probe is private.
         match self.snapshot.get(&cas_key) {
             Ok(Some(bytes)) => {
                 on_hit(bytes);
@@ -1090,17 +1095,23 @@ impl ExportLtoSyncReader for HomeLtoSyncReader {
             }
             Ok(None) => false,
             Err(why) => {
-                bstd::error::ignored(why, Ignore::SnapshotProbe);
+                let mut fault = self.fault.lock();
+                if fault.is_none() {
+                    *fault = Some((key, why));
+                } else {
+                    bstd::error::ignored(why, Ignore::SnapshotProbe);
+                }
                 false
             }
         }
     }
 }
 
-/// Content-addressed local LTO cache over the command's plain store (`Namespace::LOCAL`,
-/// `ReservedTag::Code`), keeping pre-LTO [`BuiltLir`] and post-LTO emitted host-ISA bodies
-/// across incremental `blaze build` invocations, exposing a lock-free `Sync` [`HomeLtoSyncReader`]
-/// snapshot for parallel worker reads, batching writes via `Lent::put_batch_with_crc` + coarse
+/// Content-addressed LTO cache over the command's plain store. Trusted builders publish
+/// toolchain records to `Namespace::PUBLIC`. All other writes use `Namespace::LOCAL`.
+/// Stores pre-LTO [`blaze_ladder::run::make_one::BuiltLir`] and emitted host-ISA bodies
+/// under `ReservedTag::Code`, exposing a [`HomeLtoSyncReader`] snapshot for parallel
+/// worker reads, batching writes via `Lent::put_batch_with_crc` + coarse
 /// parallel commits (`EXPORT_LTO_COMMIT_BYTES`), and tracking every read/written key so
 /// `checkpoint_export_roots` roots them against GC (Rule 16, Rule 21, Rule 51).
 pub(super) struct HomeLtoCache<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver> {
@@ -1150,6 +1161,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
             Ok(()) => match lent.snapshot_in(heap.shared()) {
                 Ok(snapshot) => Some(HomeLtoSyncReader {
                     snapshot,
+                    fault: blaze_core::lock::Lock::new("export LTO snapshot fault", None),
                     clock: phases.clock().clone(),
                     began,
                 }),
@@ -1190,6 +1202,12 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
     }
 
     pub(super) fn take_error(&self) -> Option<LtoCacheFault> {
+        // A failed probe can lead to a second error writing the same key.
+        if let Some((key, why)) = self.sync_reader.as_ref().and_then(|r| r.fault.lock().take()) {
+            let shown = Self::format_display_in(&why, self.frame, self.heap);
+            bstd::error::ignored(why, Ignore::KeptAsWords);
+            return Some(LtoCacheFault::Read { key, why: shown });
+        }
         self.io_error.borrow_mut().take()
     }
 
@@ -1207,9 +1225,8 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         shown
     }
 
-    /// Keeps `fault` as the cache's fault unless one is already kept: the first fault is the one
-    /// the export returns ([`HomeLtoCache::take_error`]).
-    /// Every caller tests `io_error` first, so a second fault means two faults raced in one call.
+    /// Keep the first coordinator fault. [`HomeLtoCache::take_error`] gives a worker's
+    /// snapshot fault priority over a subsequent coordinator failure.
     fn keep_fault(&self, fault: LtoCacheFault) {
         let mut slot = self.io_error.borrow_mut();
         if slot.is_none() {
@@ -1251,14 +1268,8 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
         if body.reads.is_empty() {
             return None;
         }
-        Some(built_lir_cache_key(
-            self.producer,
-            machine,
-            self.walk.symbol(row),
-            content_key.0.0,
-            body.key.0,
-            body.reads,
-        ))
+        let ctx = crate::code_pool::LirKeyCtx::from_body(self.producer, machine, self.walk.symbol(row), body);
+        Some(ctx.key_for(content_key))
     }
 
     fn unkeyed_lir(&self, row: usize) -> Option<&[u8]> {
@@ -1280,36 +1291,15 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
     }
 
     fn get(&self, key: [u8; 32], alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
-        if self.io_error.borrow().is_some() {
-            return None;
-        }
-        let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-        let mut out: Option<Vec<u8, SharedAlloc<'static>>> = None;
-        let mut bad_tag: Option<blaze_keyed::kind::Tag> = None;
-        match self.lent.with_bytes(&cas_key, |tag, _ns, bytes| {
-            if !blaze_keyed::kind::ReservedTag::Code.is(tag) {
-                bad_tag = Some(tag);
-                return;
-            }
-            let mut copy: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(bytes.len(), alloc);
+        let mut out = None;
+        if self.get_slice_with(key, &mut |bytes| {
+            let mut copy = Vec::with_capacity_in(bytes.len(), alloc);
             copy.extend_from_slice(bytes);
             out = Some(copy);
-        }) {
-            Ok(Some(())) => {
-                if let Some(tag) = bad_tag {
-                    self.keep_fault(LtoCacheFault::Tag { key, tag });
-                    return None;
-                }
-                self.touched_program.borrow_mut().push(cas_key);
-                out
-            }
-            Ok(None) => None,
-            Err(why) => {
-                let why = self.format_lent(why);
-                self.keep_fault(LtoCacheFault::Read { key, why });
-                None
-            }
+        })? {
+            self.touch_with_class(false, key);
         }
+        out
     }
 
     fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> Option<bool> {
@@ -1348,41 +1338,14 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
     }
 
     fn put_with_class(&self, is_toolchain: bool, key: [u8; 32], bytes: &[u8]) {
-        if self.io_error.borrow().is_some() {
-            return;
-        }
-        let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
-        if self.lent.uncommitted_bytes() > EXPORT_LTO_COMMIT_BYTES {
-            let par = crate::store::CxPar::with_workers(self.cx, self.workers);
-            if let Err(why) = self.lent.commit_par(&par) {
-                let why = self.format_lent(why);
-                self.keep_fault(LtoCacheFault::Commit { why });
-                return;
-            }
-        }
-        let ns = if is_toolchain && crate::store::TRUSTED_BUILDER {
-            blaze_cas::plain::Namespace::PUBLIC
-        } else {
-            blaze_cas::plain::Namespace::LOCAL
-        };
-        match self.lent.put(
-            &cas_key,
-            ns,
-            blaze_keyed::kind::ReservedTag::Code.tag(),
-            bytes,
-        ) {
-            Ok(_) => {
-                self.record_touched(is_toolchain, cas_key);
-            }
-            Err(why) => {
-                let why = self.format_lent(why);
-                self.keep_fault(LtoCacheFault::Write { key, why });
-            }
-        }
+        self.put_batch(&[(is_toolchain, key, bytes)]);
     }
 
     fn put_batch(&self, items: &[(bool, [u8; 32], &[u8])]) {
-        if items.is_empty() || self.io_error.borrow().is_some() {
+        if items.is_empty()
+            || self.io_error.borrow().is_some()
+            || self.sync_reader.as_ref().is_some_and(|r| r.fault.lock().is_some())
+        {
             return;
         }
         let par = crate::store::CxPar::with_workers(self.cx, self.workers);
@@ -1470,16 +1433,29 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
     }
 }
 
-/// Zero-fallback [`ExportLirBuilder`] for `blaze build --release` / `--standalone` (Rule 3):
-/// `export_walk` persists every keyed `BLZLIR02` atomically before its `BLZLRS01` stub and
-/// carries every unkeyed `BLZLIR02` in `RowOutcome::LirStub::lir`, so export LTO must never
-/// silently re-lower on a cache miss.
-pub(super) struct NoFallbackLirBuilder<'w, 'm, 'n> {
-    pub(super) walk: &'w Walk<'w>,
-    pub(super) maker: &'m SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
+/// Every emitted-code key hashes this table. Use the same export roots as
+/// `LazyProgram::from_records` even when the walk never constructed a serial program.
+fn resolve_export_bound_routines<'n>(
+    records: &'n blaze_ladder::front2::source::Records<'n>,
+    alloc: Alloc<'_>,
+    shared_alloc: Alloc<'static>,
+) -> Result<builtins_shim::Bound, blaze_ladder::symbols::SymbolError> {
+    let roots = if records.crate_count() > 0 { &[0usize][..] } else { &[][..] };
+    let found = builtins_shim::find(records, roots, alloc);
+    let ground = blaze_typeck::PortableTys::new_in(alloc);
+    builtins_shim::Bound::new(found, &ground, shared_alloc)
 }
 
-impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
+/// Zero-fallback [`ExportLirBuilder`] for `blaze build --release` / `--standalone` (Rule 3):
+/// `export_walk` persists every keyed `BLZLIR03` atomically before its `BLZLRS01` stub and
+/// carries every unkeyed `BLZLIR03` in `RowOutcome::LirStub::lir`, so export LTO must never
+/// silently re-lower on a cache miss.
+struct NoFallbackLirBuilder<'w> {
+    walk: &'w Walk<'w>,
+    bound_routines: builtins_shim::Bound,
+}
+
+impl ExportLirBuilder for NoFallbackLirBuilder<'_> {
     fn build_lir_batch(
         &mut self,
         rows: &[usize],
@@ -1503,7 +1479,7 @@ impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
     fn prepare_routines(
         &self,
     ) -> Result<Option<blaze_ladder::front2::builtins_shim::BoundRef<'_>>, blaze_ladder::code_records::CodeRecordError> {
-        self.maker.as_maker().prepare_routines()
+        Ok(Some(self.bound_routines.as_ref()))
     }
 }
 
@@ -1667,13 +1643,72 @@ pub(super) struct ExportLtoPhaseOut {
     pub(super) extra_walked: bool,
 }
 
+enum ToolchainOpt<'r> {
+    Cached(blaze_cas::Key),
+    Inline(&'r [u8]),
+}
+
 enum DirectCallSource<'r> {
     Record(&'r [u8]),
-    LirStub(&'r [u8]),
+    LirStub(LirStubView<'r>),
+}
+
+/// Both graph callbacks are infallible. Validate their common input before admitting
+/// an instance, so a malformed entry cannot change its LIR-only status or erase edges.
+fn direct_call_source<'r>(
+    codes: &'r dyn blaze_ladder::code_records::CodeStore,
+    outcome: &'r RowOutcome,
+    symbol: [u8; 32],
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<Option<DirectCallSource<'r>>, CliError> {
+    let decode = |what, why: &dyn core::fmt::Display| {
+        let shown = owned_fmt(format_args!("{why}"), frame, heap.alloc());
+        box_err(ExportCliError::Decode { symbol, what, shown }, heap)
+    };
+    let stub = |bytes: &'r [u8]| {
+        LirStubView::read(bytes)
+            .map(DirectCallSource::LirStub)
+            .map_err(|why| decode("LIR stub", &why))
+    };
+    let unexpected = |state: &str| {
+        let shown = owned_fmt(
+            format_args!("unexpected {state} outcome for LTO instance {symbol:02x?}"),
+            frame,
+            heap.alloc(),
+        );
+        box_err(ExportCliError::Lto { shown }, heap)
+    };
+    let record = match outcome {
+        RowOutcome::Keyed(key) | RowOutcome::LirStubKeyed(key) => {
+            let entry = entry_of(codes, *key)
+                .map_err(|why| {
+                    let shown = owned_fmt(format_args!("{why}"), frame, heap.alloc());
+                    box_err(ExportCliError::Store { symbol, shown }, heap)
+                })?
+                .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol }, heap))?;
+            if matches!(outcome, RowOutcome::LirStubKeyed(_)) || entry.starts_with(LIR_STUB_MAGIC) {
+                return stub(entry).map(Some);
+            }
+            statics::entry_record(entry).map_err(|why| decode("code entry", &why))?
+        }
+        RowOutcome::Unkeyed(bytes) => {
+            statics::entry_record(bytes.as_slice()).map_err(|why| decode("code entry", &why))?
+        }
+        RowOutcome::LirStub { stub: bytes, .. } => return stub(bytes.as_slice()).map(Some),
+        RowOutcome::Lto { record, .. } => record.as_slice(),
+        RowOutcome::UnbuiltStub(_) => return Ok(None),
+        RowOutcome::LtoCached(_) => return Err(unexpected("LtoCached")),
+        RowOutcome::DeadStripped => return Err(unexpected("DeadStripped")),
+        RowOutcome::SkippedColdLazy => return Err(unexpected("SkippedColdLazy")),
+        RowOutcome::Failed => return Err(unexpected("Failed")),
+    };
+    read_record(record).map_err(|why| decode("code record", &why))?;
+    Ok(Some(DirectCallSource::Record(record)))
 }
 
 /// Phase 2 of `export_program`: runs whole-program all-crate ThinLTO + host-ISA opt emission,
-/// persists walk-built `BLZLIR02` payloads, walks any post-LTO newly discovered symbols, flushes
+/// persists walk-built `BLZLIR03` payloads, walks any post-LTO newly discovered symbols, flushes
 /// pending dep/toolchain records, and releases walk-only buffers before assembly/linking.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "export LTO phase borrows command-scoped build tables and consumes walk-only state before assembly")]
@@ -1760,37 +1795,14 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     let mut eligible_rows = with alloc = alloc { crate::guarded::Scratch::with_capacity(outcomes.len()) };
     let mut row_call_sources = with alloc = alloc { crate::guarded::Scratch::with_capacity(outcomes.len()) };
     for (row, outcome) in outcomes.iter().enumerate() {
-        let call_src = if walk.kind(row) == RowKind::Instance && !matches!(outcome, RowOutcome::UnbuiltStub(_)) {
-            with alloc = alloc { eligible_rows.push(row); }
-            match outcome {
-                RowOutcome::Keyed(key) => entry_of(&*codes, *key)
-                    .ok()
-                    .flatten()
-                    .and_then(|e| {
-                        if e.starts_with(LIR_STUB_MAGIC) {
-                            Some(DirectCallSource::LirStub(e))
-                        } else {
-                            statics::entry_record(e).ok().map(DirectCallSource::Record)
-                        }
-                    }),
-                RowOutcome::Unkeyed(bytes) => statics::entry_record(bytes.as_slice())
-                    .ok()
-                    .map(DirectCallSource::Record),
-                RowOutcome::LirStub { stub, .. } => Some(DirectCallSource::LirStub(stub.as_slice())),
-                RowOutcome::LirStubKeyed(key) => entry_of(&*codes, *key)
-                    .ok()
-                    .flatten()
-                    .map(DirectCallSource::LirStub),
-                RowOutcome::Lto { record, .. } => Some(DirectCallSource::Record(record.as_slice())),
-                RowOutcome::LtoCached(_)
-                | RowOutcome::UnbuiltStub(_)
-                | RowOutcome::DeadStripped
-                | RowOutcome::SkippedColdLazy
-                | RowOutcome::Failed => None,
-            }
+        let call_src = if walk.kind(row) == RowKind::Instance {
+            direct_call_source(&*codes, outcome, walk.symbol(row).0, frame, heap)?
         } else {
             None
         };
+        if call_src.is_some() {
+            with alloc = alloc { eligible_rows.push(row); }
+        }
         with alloc = alloc { row_call_sources.push(call_src); }
     }
     let mut current_pgo_identities = with alloc = alloc {
@@ -1864,10 +1876,15 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     );
     let lto_out = {
         let _lto_span = cx.span("export: all-crate LTO");
-        let mut lir_builder = NoFallbackLirBuilder { walk: &*walk, maker: &*maker };
+        let bound_routines = resolve_export_bound_routines(records, alloc, heap.alloc())
+            .map_err(|why| {
+                let shown = owned_fmt(format_args!("binding export routines: {why}"), frame, heap.alloc());
+                box_err(ExportCliError::Lto { shown }, heap)
+            })?;
+        let mut lir_builder = NoFallbackLirBuilder { walk: &*walk, bound_routines };
         let row_sources_slice = row_call_sources.as_slice();
         let arch = lto_opts.machine.arch;
-        optimize_export_all_par_with_calls(
+        let result = optimize_export_all_par_with_calls(
             &*walk,
             eligible_rows.as_slice(),
             |row| ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Workspace),
@@ -1877,17 +1894,15 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                 Some(DirectCallSource::Record(rec_bytes)) => {
                     extract_direct_calls(rec_bytes, arch, node_by_sym, out);
                 }
-                Some(DirectCallSource::LirStub(stub_bytes)) => {
+                Some(DirectCallSource::LirStub(view)) => {
                     out.clear();
-                    if let Ok(view) = LirStubView::read(stub_bytes) {
-                        view.each_direct_call(|sym| {
-                            if let Some(&node_idx) = node_by_sym.get(&sym)
-                                && let Ok(node_u32) = u32::try_from(node_idx)
-                            {
-                                out.push(node_u32);
-                            }
-                        });
-                    }
+                    view.each_direct_call(|sym| {
+                        if let Some(&node_idx) = node_by_sym.get(&sym)
+                            && let Ok(node_u32) = u32::try_from(node_idx)
+                        {
+                            out.push(node_u32);
+                        }
+                    });
                 }
                 None => out.clear(),
             },
@@ -1897,13 +1912,13 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
             heap.alloc(),
             &lto_runner,
             &lto_cache,
-        )
-        .map_err(|why| {
+        );
+        if let Some(cache_err) = lto_cache.take_error() {
+            return Err(box_err(ExportCliError::LtoCache(cache_err), heap));
+        }
+        result.map_err(|why| {
             if let Some(by) = bstd::procs::CancelToken::active().reason() {
                 return box_err(ExportCliError::Interrupted(by), heap);
-            }
-            if let Some(cache_err) = lto_cache.take_error() {
-                return box_err(ExportCliError::LtoCache(cache_err), heap);
             }
             let shown = if let blaze_ladder::run::make_one::export_lto::ExportLtoError::Record { symbol, .. } = &why {
                 if let Some(lib) = (0..walk.len())
@@ -1926,9 +1941,6 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     drop(row_call_sources);
     drop(eligible_rows);
     drop(prepared_pgo);
-    if let Some(cache_err) = lto_cache.take_error() {
-        return Err(box_err(ExportCliError::LtoCache(cache_err), heap));
-    }
     let (lto_touched_keys, lto_touched_toolchain) = lto_cache.into_touched_keys();
     drop(lto_progress);
     drop(row_lir_keys);
@@ -1941,69 +1953,56 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     let lto_profile_digest = lto_out.profile_digest;
     let mut extra_roots: Vec<(Option<usize>, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
         Vec::new_in(heap.shared());
-    let code_tag = blaze_keyed::kind::ReservedTag::Code.tag();
+    let mut publish_toolchain = |row, source: ToolchainOpt<'_>| -> Result<(), CliError> {
+        if !crate::store::TRUSTED_BUILDER
+            || ids.grain(walk.tabled(row)) != Some(crate::run_ids::Grain::Toolchain)
+        {
+            return Ok(());
+        }
+        let Some(base_key) = walk.key(row) else { return Ok(()) };
+        let symbol = walk.symbol(row).0;
+        let opt_key = crate::own_process::opt_ptr_key(symbol, base_key.0.0, isa, lto_machine_features);
+        let record = match source {
+            ToolchainOpt::Inline(record) => record,
+            ToolchainOpt::Cached(cas_key) => {
+                let tag = lent.tag_of(&opt_key).map_err(|why| {
+                    box_err(ExportCliError::KeepStore { class: "public toolchain opt probe", why }, heap)
+                })?;
+                if tag == Some(blaze_keyed::kind::ReservedTag::Code.tag()) {
+                    with alloc = heap.alloc() { dep_typed_toolchain.push(opt_key); }
+                    return Ok(());
+                }
+                let held = lent.get(&cas_key)
+                    .map_err(|why| {
+                        box_err(ExportCliError::KeepStore { class: "public toolchain opt code read", why }, heap)
+                    })?
+                    .ok_or_else(|| box_err(ExportCliError::MissingEntry { symbol }, heap))?;
+                if !blaze_keyed::kind::ReservedTag::Code.is(held.tag) {
+                    let fault = LtoCacheFault::Tag { key: cas_key.0.0, tag: held.tag };
+                    return Err(box_err(ExportCliError::LtoCache(fault), heap));
+                }
+                decode_lto_scc_header(held.bytes)
+                    .ok_or_else(|| {
+                        let shown = owned_str("corrupt BLZOLT01 record", heap.alloc());
+                        box_err(ExportCliError::Decode { symbol, what: "BLZOLT01 header", shown }, heap)
+                    })?
+                    .record
+            }
+        };
+        persist_public_toolchain_opt_record(lent, opt_key, record, dep_typed_toolchain, heap)?;
+        Ok(())
+    };
     for row_res in lto_out.rows {
         match row_res {
             LtoRowResult::Cached { row, cache_key, .. } => {
                 let cas_key = blaze_cas::Key(blaze_ids::ContentId(cache_key));
-                if crate::store::TRUSTED_BUILDER
-                    && ids.grain(walk.tabled(row)) == Some(crate::run_ids::Grain::Toolchain)
-                    && let Some(base_key) = walk.key(row)
-                {
-                    let opt_key = crate::own_process::opt_ptr_key(
-                        walk.symbol(row).0,
-                        base_key.0.0,
-                        isa,
-                        lto_machine_features,
-                    );
-                    let already_saved = lent
-                        .tag_of(&opt_key)
-                        .map_err(|why| {
-                            box_err(ExportCliError::KeepStore { class: "public toolchain opt probe", why }, heap)
-                        })?
-                        == Some(code_tag);
-                    if already_saved {
-                        with alloc = heap.alloc() { dep_typed_toolchain.push(opt_key); }
-                    } else {
-                        let held = lent.get(&cas_key).map_err(|why| {
-                            box_err(ExportCliError::KeepStore { class: "public toolchain opt code read", why }, heap)
-                        })?;
-                        if let Some(held) = held
-                            && let Some(hdr) = decode_lto_scc_header(held.bytes)
-                        {
-                            let _ = persist_public_toolchain_opt_record(
-                                lent,
-                                opt_key,
-                                hdr.record,
-                                dep_typed_toolchain,
-                                heap,
-                            )?;
-                        }
-                    }
-                }
+                publish_toolchain(row, ToolchainOpt::Cached(cas_key))?;
                 if let Some(slot) = outcomes.get_mut(row) {
                     *slot = RowOutcome::LtoCached(cas_key);
                 }
             }
             LtoRowResult::Inline(body) => {
-                if crate::store::TRUSTED_BUILDER
-                    && ids.grain(walk.tabled(body.row)) == Some(crate::run_ids::Grain::Toolchain)
-                    && let Some(base_key) = walk.key(body.row)
-                {
-                    let opt_key = crate::own_process::opt_ptr_key(
-                        walk.symbol(body.row).0,
-                        base_key.0.0,
-                        isa,
-                        lto_machine_features,
-                    );
-                    let _ = persist_public_toolchain_opt_record(
-                        lent,
-                        opt_key,
-                        body.record.as_slice(),
-                        dep_typed_toolchain,
-                        heap,
-                    )?;
-                }
+                publish_toolchain(body.row, ToolchainOpt::Inline(body.record.as_slice()))?;
                 if let Some(slot) = outcomes.get_mut(body.row) {
                     *slot = RowOutcome::Lto {
                         record: body.record,
@@ -2204,6 +2203,205 @@ mod tests {
     use crate::store::plain_place::{Facts, config, open};
 
     use super::*;
+
+    fn empty_bound() -> builtins_shim::Bound {
+        use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
+
+        struct Empty;
+        impl<'n> Load<'n> for Empty {
+            fn names(&self, _: usize) -> Option<&'n [u8]> { None }
+            fn items(&self, _: usize) -> Option<&'n [u8]> { None }
+            fn file(&self, _: usize, _: blaze_scope::package_path::PackagePath<'_>) -> Option<&'n str> {
+                None
+            }
+            fn expansion(&self, _: usize, _: blaze_id::ItemKey) -> Option<LoadedExpansion<'n>> {
+                None
+            }
+        }
+
+        let frame = Frame::with_reserve(8 << 20, bstd::mem::Tag::Other).expect("records frame");
+        let alloc = frame.alloc(Erased::new(&frame)).handle();
+        let log = frame.alloc(Log::new(&[], alloc));
+        let records = frame.alloc(Records::new(&[], &Empty, log, &frame, alloc));
+        resolve_export_bound_routines(records, alloc, blaze_own::testing::heap().alloc())
+            .expect("resolve empty export roots")
+    }
+
+    #[test]
+    fn fresh_export_routine_bindings_hash_identically() {
+        let digest = |bound: &builtins_shim::Bound| {
+            let mut hash = blaze_ids::Hasher::new("blaze test export bound routines");
+            bound.as_ref().hash_into(&mut hash);
+            hash.finish()
+        };
+        let first = empty_bound();
+        let second = empty_bound();
+        assert_eq!(digest(&first), digest(&second));
+    }
+
+    fn lto_store() -> blaze_cas::plain::Lent<Sim, crate::store::plain_place::StoreAlloc> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = config(
+            FileName::new("store").expect("store directory"),
+            &StoreSettings::default(),
+            Facts { boot: Some(1), nonce: 7 },
+            alloc,
+        );
+        open(Sim::new(79, Faults::default()), cfg, alloc).expect("open simulated LTO store")
+    }
+
+    #[test]
+    fn snapshot_pointer_fault_reaches_home_cache_but_absence_is_a_miss() {
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let lent = lto_store();
+        let tag = ReservedTag::Code.tag();
+        let target = blaze_cas::Key(ContentId([1; 32]));
+        let first = blaze_cas::Key(ContentId([2; 32]));
+        let second = blaze_cas::Key(ContentId([3; 32]));
+        lent.put(&target, Namespace::LOCAL, tag, b"target").expect("put pointer target");
+        lent.point(tag, &first, &target).expect("plant first pointer");
+        lent.point(tag, &second, &target).expect("plant second pointer");
+        lent.commit().expect("commit pointers");
+
+        let heap = blaze_own::testing::heap();
+        let io = Io::simulated(SimWorld::new(80, Limits::USUAL));
+        let phases = Phases::new(io.clock().expect("sim clock"));
+        let workers = core::num::NonZeroU32::MIN;
+        io.with_test_workers(workers, |cx| {
+            let walk = Walk::new_in(heap.alloc());
+            let ids = crate::run_ids::RunIds::empty_for_tests();
+            let machine = export_lto_machine(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64, os: blaze_emit::Os::MacOs, lse: true,
+            });
+            let cache = HomeLtoCache::new(
+                cx, workers, &lent, &walk, &[], &ids, LtoProducerId::for_tests(b"pointer"),
+                &phases, phases.now(), cx.frame(), heap, machine, &[], None,
+            );
+            let reader = cache.sync_reader().expect("snapshot reader");
+            assert!(!reader.get_slice_with([4; 32], &mut |_| panic!("absent key hit")));
+            assert!(cache.take_error().is_none());
+            for pointer in [first, second] {
+                assert!(!reader.get_slice_with(pointer.0.0, &mut |_| panic!("pointer hit")));
+            }
+            assert!(matches!(
+                cache.take_error(),
+                Some(LtoCacheFault::Read { key, .. }) if key == first.0.0
+            ));
+            assert!(cache.take_error().is_none(), "first fault must drain exactly once");
+        });
+    }
+
+    fn encoded_leaf(addend: u128, shared: SharedAlloc<'static>) -> Vec<u8, SharedAlloc<'static>> {
+        use blaze_ladder::run::make_one::{BuiltLir, export_lto::encode_built_lir};
+        use blaze_lir::{BlockKind, Builder, Flags, Full, Op, Ty, builder::{Param, Variadic}, func::Conv};
+
+        let mut b: Builder<_, Full> = Builder::new_in(64, shared);
+        let params = [Param::of(Ty::I64)];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &params);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let k = b.iconst(Ty::I64, addend);
+        let y = b.binary(Op::Add, Flags::NONE, x, k);
+        b.ret(&[y]);
+        let leaf = BuiltLir {
+            func: b.finish_checked().expect("valid leaf"),
+            funcs: Vec::new_in(shared),
+            statics: Vec::new_in(shared),
+            c_statics: Vec::new_in(shared),
+            vtables: Vec::new_in(shared),
+            vtable_data: Vec::new_in(shared),
+            tls: Vec::new_in(shared),
+            traps: Vec::new_in(shared),
+            c_text: Vec::new_in(shared),
+        };
+        encode_built_lir(&leaf, &[], shared).expect("encode leaf")
+    }
+
+    #[test]
+    fn fresh_home_snapshot_hits_every_emitted_body_in_full_and_thin_lto() {
+        use blaze_ladder::run::make_one::export_lto::{AotTierPolicy, ExportLtoOpts};
+        use bstd::io::{Io, Limits, SimWorld};
+
+        // Both SCC and Thin summary probes switch to the parallel snapshot at 16 nodes.
+        // Distinct constants keep Full LTO from folding the leaves together.
+        const N: usize = 16;
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let mut walk = Walk::new_in(heap.alloc());
+        let mut rows = [0usize; N];
+        let mut keys = [None; N];
+        let mut outcomes = Vec::with_capacity_in(N, heap.alloc());
+        let mut payloads = Vec::with_capacity_in(N, heap.alloc());
+        for (i, row) in rows.iter_mut().enumerate() {
+            let n = u8::try_from(i + 1).expect("leaf index");
+            *row = walk.root::<()>((ItemKey(u128::from(n)), &[b'f', b'A' + n]), N).expect("root");
+            assert_eq!(*row, i);
+            let payload = encoded_leaf(u128::from(n), shared);
+            let key = ContentId::of("blaze test leaf LIR", payload.as_slice());
+            keys[i] = Some(key.0);
+            payloads.push((blaze_cas::Key(key), payload));
+            outcomes.push(RowOutcome::LirStubKeyed(blaze_ladder::code_records::CodeKey(
+                ContentId::of("blaze test leaf stub", &[n]),
+            )));
+        }
+        let ids = crate::run_ids::RunIds::empty_for_tests();
+        let producer = LtoProducerId::for_tests(b"home LTO repeat");
+        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, os: blaze_emit::Os::MacOs, lse: true };
+        let io = Io::simulated(SimWorld::new(81, Limits::USUAL));
+        let phases = Phases::new(io.clock().expect("sim clock"));
+        let workers = core::num::NonZeroU32::new(2).expect("two workers");
+        io.with_test_workers(workers, |cx| {
+            let runner = CliLtoRunner { cx, clock: phases.clock(), workers };
+            for mode in [ExportLtoMode::Full, ExportLtoMode::Thin] {
+                let lent = lto_store();
+                for (key, bytes) in payloads.iter() {
+                    lent.put(key, Namespace::LOCAL, ReservedTag::Code.tag(), bytes.as_slice())
+                        .expect("seed built LIR");
+                }
+                lent.commit().expect("commit built LIR");
+                let mut opts = ExportLtoOpts::for_export(isa);
+                opts.lto_mode = mode;
+                opts.tier_policy = AotTierPolicy::OptAll;
+                let run = || {
+                    let cache = HomeLtoCache::new(
+                        cx, workers, &lent, &walk, outcomes.as_slice(), &ids, producer,
+                        &phases, phases.now(), cx.frame(), heap, opts.machine, &keys, None,
+                    );
+                    assert!(cache.sync_reader().is_some());
+                    let mut builder = NoFallbackLirBuilder { walk: &walk, bound_routines: empty_bound() };
+                    let out = optimize_export_all_par_with_calls(
+                        &walk, &rows, |_| true, |_| false, |_| true, |_, _, calls| calls.clear(),
+                        &mut builder, opts, shared, heap.alloc(), &runner, &cache,
+                    ).expect("optimize LIR-only leaves");
+                    assert!(cache.take_error().is_none());
+                    assert_eq!(out.rows.len(), N);
+                    out
+                };
+                let cold = run();
+                assert_eq!(cold.times.emit_hits, 0);
+                assert_eq!(cold.times.emit_misses, N);
+                lent.commit().expect("commit emitted code");
+                for row in cold.rows.iter() {
+                    let LtoRowResult::Cached { cache_key, .. } = row else {
+                        panic!("leaf must have an emitted-code cache key");
+                    };
+                    let key = blaze_cas::Key(ContentId(*cache_key));
+                    let bytes = lent.get(&key).expect("read emitted code").expect("stored BLZOLT01");
+                    assert!(decode_lto_scc_header(bytes.bytes).is_some());
+                }
+                let before = lent.counts().gets;
+                let warm = run();
+                assert_eq!(warm.times.emit_hits, N);
+                assert_eq!(warm.times.emit_misses, 0);
+                assert_eq!(warm.times.lir_hits, 0);
+                assert_eq!(warm.times.lir_misses, 0);
+                assert_eq!(lent.counts().gets, before, "all warm probes must use the snapshot");
+            }
+        });
+    }
 
     #[derive(Clone, Copy)]
     struct CorruptPgoRefused;

@@ -6,6 +6,7 @@
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_ladder::body_ids::{RowKind, Scratch, Stepped};
+use blaze_ladder::front2::program::WorldImage;
 use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::MOST_WALKED;
@@ -15,7 +16,6 @@ use bstd::Cx;
 use bstd::fs::Fs;
 use bstd::mem::Frame;
 use bstd::out::Out;
-use bstd::path::Path;
 
 use crate::body_types::{SyncPackDirs, TreesSeen};
 use crate::code_pool::{CodePool, DepBodyIrPool, DepBodyIrWriteback, MAX_WORKERS};
@@ -35,8 +35,8 @@ use super::walk::{
     seed_export_walk_roots,
 };
 use super::walk_cache::{
-    EXPORT_VERIFIED_DOMAIN, JIT_BUILD_SHAPE, LazyVerifyMaker,
-    RowOutcome, WALK_ROW_SCRATCH_FRAME, WalkEdgeRecorder, checkpoint_export_roots,
+    EXPORT_VERIFIED_DOMAIN, JIT_BUILD_SHAPE, LazyVerifyMaker, WALK_ROW_SCRATCH_FRAME,
+    WalkEdgeRecorder, checkpoint_export_roots,
     record_verified_made, step_row_serial_with_edges,
 };
 use super::{build_program_shape, report_build_activity};
@@ -171,6 +171,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     list: &blaze_world::crate_list::CrateList<'static>,
     native_send: Option<crate::engine_native::NativeSend<'_>>,
     ids: crate::run_ids::ReadableRunIds<'i>,
+    world: Option<WorldImage<'_>>,
     facts: &mut crate::work::Facts<'f, crate::sweep::FromMeta>,
     read: &mut EngineRecords<'m>,
     seen: &TreesSeen,
@@ -233,10 +234,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         )
     })?;
 
-    let maker_entry = match roots.shim() {
-        Some(shim) => Some(shim.main.tabled),
-        None => (!roots.is_empty()).then(|| roots.root(0).tabled),
-    };
+    let maker_entry = crate::run_parent::Start::maker_entry(&roots);
     let backing_heads = standing.frozen_heads_for(list)?;
     let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
@@ -249,7 +247,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         .unwrap_or(0)
         .min(MAX_WORKERS);
 
-    let maker = CodePool::serial_maker_of_roots::<crate::run_ids::Runnable, _>(
+    let maker = CodePool::serial_maker_of_roots_with_world::<crate::run_ids::Runnable, _>(
         names,
         maker_entry,
         &roots,
@@ -260,6 +258,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         None,
         None,
         heap.alloc(),
+        world,
     );
     let codes = HomeCodeStore::new(lent).with_flight_home(cx, standing.place.home_root());
 
@@ -446,6 +445,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     list: &blaze_world::crate_list::CrateList<'static>,
     native_export_items: &[blaze_id::ItemKey],
     ids: crate::run_ids::ReadableRunIds<'i>,
+    world: Option<WorldImage<'_>>,
     facts: &mut crate::work::Facts<'f, crate::sweep::FromMeta>,
     read: &mut EngineRecords<'m>,
     seen: &TreesSeen,
@@ -509,10 +509,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         )
     })?;
 
-    let maker_entry = match roots.shim() {
-        Some(shim) => Some(shim.main.tabled),
-        None => (!roots.is_empty()).then(|| roots.root(0).tabled),
-    };
+    let maker_entry = crate::run_parent::Start::maker_entry(&roots);
     let backing_heads = standing.frozen_heads_for(list)?;
     let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
@@ -521,7 +518,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
             .with_backing_poly_code(backing_poly_code),
         heap.shared(),
     );
-    let mut maker = CodePool::serial_maker_of_roots::<crate::run_ids::Runnable, _>(
+    let mut maker = CodePool::serial_maker_of_roots_with_world::<crate::run_ids::Runnable, _>(
         names,
         maker_entry,
         &roots,
@@ -532,6 +529,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         None,
         None,
         heap.alloc(),
+        world,
     );
     let mut codes = HomeCodeStore::new(lent).with_flight_home(cx, standing.place.home_root());
 
@@ -1190,6 +1188,7 @@ pub(super) fn build_jit_program<'f>(
                 list,
                 native.send,
                 ids,
+                None,
                 &mut facts,
                 &mut read,
                 &seen,
@@ -1240,6 +1239,7 @@ pub(super) fn build_jit_program<'f>(
                 list,
                 native_export_items,
                 ids,
+                None,
                 &mut facts,
                 &mut read,
                 &seen,

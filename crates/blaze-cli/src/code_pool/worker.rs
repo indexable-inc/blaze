@@ -8,7 +8,7 @@
 //! - [`WorkerSource`] + [`RunCratesSource`]: shared source abstraction for `build/walk`,
 //!   `own_process`, and `native_module_compile`.
 //! - [`run_walk_worker_loop`]: Tier-0 batch-walk / JIT compile worker with `WorkerEpochBudget`,
-//!   `SharedTyping` + `reader_persisting`, `BZAIR01` writeback, `BLZLIR02` side-car capture,
+//!   `SharedTyping` + `reader_persisting`, `BZAIR01` writeback, `BLZLIR03` side-car capture,
 //!   deferred `Maker::verify`, worker-side BLAKE3 hashing, `ActiveWorkerSlots`, and warm-epoch
 //!   panic isolation (Rule 20).
 //! - [`run_tier_up_worker_loop`]: persistent per-epoch Tier-1 opt worker reusing one `Frame` +
@@ -34,12 +34,13 @@ use blaze_ladder::body_ids::{
 use blaze_ladder::code_records::reads::Verdict;
 use blaze_ladder::code_records::{Builder, CodeKey, PolyCanonicalArtifact, content_key};
 use blaze_ladder::front2::buckets::ShelfSource;
+use blaze_ladder::front2::program::WorldImage;
 use blaze_ladder::front2::program::lazy::{
     BackingHeadsHandle, BackingPolyCodeHandle, SharedLazyFront, SharedLazyFrontHandle,
 };
 use blaze_ladder::front2::source::Records;
 use blaze_ladder::run::closure::{EpochReset, SharedTyping, WorkerEpochBudget};
-use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, built_lir_cache_key};
+use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId};
 use blaze_ladder::run::make_one::{
     EmitMode, InstanceShown, LoweringCounts, MakeSizes, MakeWatch, Maker, NamesRecords,
     RecordsProgram, Typing,
@@ -70,7 +71,7 @@ use crate::test_loop::SuiteId;
 use super::permit::PoolGrant;
 use super::procs::{PROCS_WAIT, PoolClock, ProcsSide, WorkerProcsClient, WorkerProcsRelay};
 use super::body_cache::{
-    BlzlirBodyCache, DepBodyIrPool, DepBodyIrRecord, DepBodyIrWriteback, MAX_DEP_AIR_ATTEMPTED,
+    BlzlirBodyCache, DepBodyIrPool, DepBodyIrRecord, DepBodyIrWriteback, LirKeyCtx, MAX_DEP_AIR_ATTEMPTED,
     capture_built_lir_in, compile_blzlir_to_opt_with_cache_in, reset_and_trim_scratch,
 };
 
@@ -119,11 +120,20 @@ pub(in crate::code_pool) fn construct_maker_of_start<'n, G, T>(
     lto_lir: Option<(ExportLtoMachine, EmitMode, SharedAlloc<'static>)>,
     export_override_crates: Option<&[usize]>,
     tables: Alloc<'static>,
+    world: Option<WorldImage<'n>>,
 ) -> Maker<'n, PoolGrant<G>, T>
 where
     T: Typing<RecordsProgram<'n>>,
 {
-    let mut maker = Maker::of_start(names, entry, start, typing, builder, watch, tables);
+    let mut maker = match world {
+        Some(WorldImage::Framed(view)) => {
+            Maker::of_start_with_world(names, entry, start, typing, builder, watch, tables, view)
+        }
+        Some(WorldImage::Live(view)) => {
+            Maker::of_start_with_world(names, entry, start, typing, builder, watch, tables, view)
+        }
+        None => Maker::of_start(names, entry, start, typing, builder, watch, tables),
+    };
     if let Some(sf) = shared_front {
         maker.share_front(SharedLazyFrontHandle::clone(sf));
     }
@@ -166,25 +176,6 @@ where
     #[inline]
     pub(crate) fn prepare_local(&mut self, locals: &[ItemKey], enclosers: &[ItemKey]) {
         self.inner.prepare_local(locals, enclosers);
-    }
-
-    #[inline]
-    pub(crate) fn share_front(&mut self, shared: SharedLazyFrontHandle) {
-        self.inner.share_front(shared);
-    }
-
-    #[inline]
-    pub(crate) fn set_export_override_crates(&mut self, crates: &[usize]) {
-        self.inner.set_export_override_crates(crates);
-    }
-
-    #[inline]
-    pub(crate) fn enable_lto_lir_capture(
-        &mut self,
-        machine: ExportLtoMachine,
-        shared: SharedAlloc<'static>,
-    ) {
-        self.inner.enable_lto_lir_capture(machine, shared);
     }
 
     #[inline]
@@ -556,6 +547,10 @@ pub(crate) trait WorkerSource: Sync {
     fn maker_entry(&self) -> Option<ItemKey>;
     fn maker_start(&self) -> MakerStart;
 
+    fn world_image(&self) -> Option<WorldImage<'_>> {
+        None
+    }
+
     fn make_watch(&self) -> Option<MakeWatch<'static>> {
         Some(MakeWatch::silent())
     }
@@ -600,6 +595,18 @@ pub(crate) struct LirKeySpec {
     pub symbol: [u8; 32],
     pub body_key: [u8; 32],
     pub reads: Vec<blaze_ladder::body_ids::Read, SharedAlloc<'static>>,
+}
+
+impl LirKeySpec {
+    fn as_ctx(&self) -> LirKeyCtx<'_> {
+        LirKeyCtx {
+            producer_digest: self.producer_digest,
+            machine: self.machine,
+            symbol: CodeSymbol(self.symbol),
+            body_key: self.body_key,
+            reads: self.reads.as_slice(),
+        }
+    }
 }
 
 /// Cached store entry whose read-list verification (`Maker::verify`) was deferred onto a
@@ -679,7 +686,7 @@ pub(in crate::code_pool) struct WorkerDone<B> {
 
 /// Tier-1 opt optimization work item dispatched to a persistent per-epoch Tier-1 worker.
 pub(crate) enum TierUpWork<'t, G> {
-    /// Fast path: compile a pre-cached `BLZLIR02` byte slice directly to opt machine code
+    /// Fast path: compile a pre-cached `BLZLIR03` byte slice directly to opt machine code
     /// without touching `NamesRecords` or `Maker`.
     FromCachedLir {
         slot: Slot,
@@ -687,7 +694,7 @@ pub(crate) enum TierUpWork<'t, G> {
         base_key: [u8; 32],
         blzlir_bytes: &'t [u8],
     },
-    /// Lower `(tabled, name)` through the worker's persistent per-epoch `Maker` to `BLZLIR02`,
+    /// Lower `(tabled, name)` through the worker's persistent per-epoch `Maker` to `BLZLIR03`,
     /// then compile to opt machine code.
     LowerAndOptimize {
         slot: Slot,
@@ -722,7 +729,7 @@ pub(crate) struct TierUpOutcome<'t> {
     /// this opt record by `inline_guided_with_cache` (Rule 21 cache-key inputs).
     pub inlined_callees: &'t [([u8; 32], [u8; 32])],
     /// `true` when cooperative shutdown interrupted opt codegen after `built_lir` was captured:
-    /// coordinator persists `built_lir` to CAS (`BLZLIR02`) without falsely marking `no_tierup`.
+    /// coordinator persists `built_lir` to CAS (`BLZLIR03`) without falsely marking `no_tierup`.
     pub cancelled: bool,
 }
 
@@ -854,11 +861,12 @@ impl HitProgramAirLog {
 
 /// Standard [`WorkerSource`] over post-check [`RunCrates`] + [`SyncTypedFrom`], using
 /// [`SharedTyping<SnapshotTyped>`] (with optional `reader_persisting` for dependency/toolchain
-/// typed-record writeback), optional BZAIR01 writeback, and optional BLZLIR02
+/// typed-record writeback), optional BZAIR01 writeback, and optional BLZLIR03
 /// side-car capture.
 pub(crate) struct RunCratesSource<'c, 'f, 't, 'b> {
     root: &'c Dir<ReadWrite>,
     crates: RunCrates<'f>,
+    world: Option<WorldImage<'f>>,
     sync_typed: SyncTypedFrom<'t>,
     dep_air_pool: Option<&'c DepBodyIrPool>,
     impl_shelf: Option<&'c dyn ShelfSource>,
@@ -895,6 +903,7 @@ impl<'c, 'f, 't, 'b> RunCratesSource<'c, 'f, 't, 'b> {
         Self {
             root,
             crates,
+            world: None,
             sync_typed,
             dep_air_pool,
             impl_shelf,
@@ -908,6 +917,12 @@ impl<'c, 'f, 't, 'b> RunCratesSource<'c, 'f, 't, 'b> {
             heap,
             hit_program_air: HitProgramAirLog::new_in(shared),
         }
+    }
+
+    #[inline]
+    pub(crate) fn with_world_image(mut self, world: Option<WorldImage<'f>>) -> Self {
+        self.world = world;
+        self
     }
 
     #[inline]
@@ -962,6 +977,11 @@ impl<'c, 'f, 't, 'b> WorkerSource for RunCratesSource<'c, 'f, 't, 'b> {
         };
         let typing = SharedTyping::new(reader, shared_front, self.heap.alloc());
         Ok(WorkerEpochParts { names, typing })
+    }
+
+    #[inline]
+    fn world_image(&self) -> Option<WorldImage<'_>> {
+        self.world
     }
 
     #[inline]
@@ -1131,6 +1151,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         lto_lir,
         source.export_override_crates(),
         heap.alloc(),
+        source.world_image(),
     );
 
     let mut scratch: AVec<'_, u8> = Vec::new_in(heap.alloc());
@@ -1346,17 +1367,10 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         let (content_key_val, built_lir_key) = match &result {
             Ok(CompileSuccess::Made(entry_bytes)) => {
                 let ck = content_key(entry_bytes.as_slice());
-                let blk = match (lir_bytes.as_ref(), job.lir_key_spec.as_ref()) {
-                    (Some(_), Some(spec)) if !spec.reads.is_empty() => Some(built_lir_cache_key(
-                        spec.producer_digest,
-                        spec.machine,
-                        CodeSymbol(spec.symbol),
-                        ck.0.0,
-                        spec.body_key,
-                        spec.reads.as_slice(),
-                    )),
-                    _ => None,
-                };
+                let blk = lir_bytes.as_ref()
+                    .and(job.lir_key_spec.as_ref())
+                    .filter(|spec| !spec.reads.is_empty())
+                    .map(|spec| spec.as_ctx().key_for(ck));
                 (Some(ck), blk)
             }
             Ok(CompileSuccess::VerifiedHit { .. }) | Err(_) => (None, None),
@@ -1632,6 +1646,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                 None,
                                 source.export_override_crates(),
                                 tables,
+                                source.world_image(),
                             );
                             maker_opt = Some(maker);
                         }
@@ -1697,7 +1712,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                         }
                         let built_lir = lir_cas_key.map(|k| (k, lir_bytes));
                         // If the child already exited while `capture_built_lir_in` was running,
-                        // skip opt codegen immediately and still deliver `built_lir` (`BLZLIR02`)
+                        // skip opt codegen immediately and still deliver `built_lir` (`BLZLIR03`)
                         // with `cancelled: true` so the next run promotes via fast `FromCachedLir`.
                         if is_stopped() {
                             return (None, built_lir, &[][..], true);
@@ -1874,9 +1889,9 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     }
 }
 
-/// Zero-frontend Tier-1 opt worker loop for `BLZLIR02` CAS hits (`CachedLirTierPool`).
+/// Zero-frontend Tier-1 opt worker loop for `BLZLIR03` CAS hits (`CachedLirTierPool`).
 ///
-/// Compiles cached `BLZLIR02` payloads to opt machine code without touching `WorkerSource`,
+/// Compiles cached `BLZLIR03` payloads to opt machine code without touching `WorkerSource`,
 /// `SharedLazyFrontHandle`, `NamesRecords`, or `Maker`, keeping warm `Held::Today` runs 100% cold.
 #[expect(
     clippy::too_many_arguments,
@@ -2290,6 +2305,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
                             None,
                             None,
                             tables,
+                            None,
                         ))
                     },
                     Maker::made_for,

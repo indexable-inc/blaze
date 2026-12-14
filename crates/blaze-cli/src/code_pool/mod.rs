@@ -25,8 +25,8 @@ pub(crate) mod telemetry;
 pub(crate) mod worker;
 
 pub(crate) use body_cache::{
-    BLZLIR02_MAGIC, BlzlirBodyCache, DepBodyIrPool, DepBodyIrRecord, DepBodyIrWriteback,
-    LIR_SCRATCH_FRAME_RESERVE, decode_built_lir_in, scan_blzlir_direct_callees,
+    BUILT_LIR_CACHE_MAGIC, BlzlirBodyCache, DepBodyIrPool, DepBodyIrRecord, DepBodyIrWriteback,
+    LIR_SCRATCH_FRAME_RESERVE, LirKeyCtx, decode_built_lir_in, scan_blzlir_direct_callees,
 };
 #[cfg(test)]
 pub(crate) use body_cache::{compile_blzlir_to_opt_in, encode_built_lir_in};
@@ -62,6 +62,7 @@ pub(crate) use worker::{
 
 use blaze_ladder::body_ids::{BodyIds, Form, Make, One, Scratch, Walk, WalkError};
 use blaze_ladder::code_records::{Builder, CodeStore};
+use blaze_ladder::front2::program::WorldImage;
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::make_one::export_lto::ExportLtoMachine;
 use blaze_ladder::run::make_one::{EmitMode, MakeWatch, NamesRecords, RecordsProgram, Typing};
@@ -164,7 +165,7 @@ impl CodePool {
     }
 
     /// Spawns a zero-frontend Tier-1 opt pool (`FromCachedLir` only) over [`CachedLirTierDriver`]
-    /// so warm `Held::Today` runs with cached `BLZLIR02` never wake a cold front end.
+    /// so warm `Held::Today` runs with cached `BLZLIR03` never wake a cold front end.
     #[expect(
         clippy::too_many_arguments,
         reason = "entry point for zero-frontend cached-LIR Tier-1 pool forwarding directly to CachedLirTierDriver::start"
@@ -252,6 +253,7 @@ impl CodePool {
             lto_lir,
             export_override_crates,
             tables,
+            None,
         ))
     }
 
@@ -314,6 +316,42 @@ impl CodePool {
             export_override_crates,
             tables,
         )
+    }
+
+    /// Constructs the roots maker with the same optional world as the worker pool.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "world-aware roots constructor forwarding to worker::construct_maker_of_start"
+    )]
+    pub(crate) fn serial_maker_of_roots_with_world<'n, G, T>(
+        names: NamesRecords<'n>,
+        entry: Option<ItemKey>,
+        roots: &Roots<'_>,
+        typing: T,
+        builder: &Builder,
+        watch: Option<MakeWatch<'n>>,
+        shared_front: Option<&SharedLazyFrontHandle>,
+        lto_lir: Option<(ExportLtoMachine, EmitMode, SharedAlloc<'static>)>,
+        export_override_crates: Option<&[usize]>,
+        tables: Alloc<'static>,
+        world: Option<WorldImage<'n>>,
+    ) -> SerialMaker<'n, G, T>
+    where
+        T: Typing<RecordsProgram<'n>>,
+    {
+        SerialMaker::new(worker::construct_maker_of_start(
+            names,
+            entry,
+            roots.maker_start,
+            typing,
+            builder,
+            watch,
+            shared_front,
+            lto_lir,
+            export_override_crates,
+            tables,
+            world,
+        ))
     }
 }
 
