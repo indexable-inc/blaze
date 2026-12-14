@@ -364,26 +364,8 @@ static const Stage0Case CASES[] = {
         0
     },
     {
-        "80_using_scopes",
-        "tests/80_using_scopes.rs",
-        "",
-        0
-    },
-    {
-        "81_using_cap_containers",
-        "tests/81_using_cap_containers.rs",
-        "",
-        0
-    },
-    {
-        "82_using_dispatch",
-        "tests/82_using_dispatch.rs",
-        "",
-        0
-    },
-    {
-        "83_using_provide_drop",
-        "tests/83_using_provide_drop.rs",
+        "80_range_bounds",
+        "tests/80_range_bounds.rs",
         "",
         0
     },

@@ -382,6 +382,11 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
     out->resolved_enum_idx = -1;
     out->resolved_variant_idx = -1;
     out->resolved_struct_idx = -1;
+    out->resolved_bind_tys = NULL;
+    out->resolved_ident_ty = NULL;
+    out->resolved_pat_ty = NULL;
+    out->range_start_path = mb_clone_expr_subst(arena, pat->range_start_path, s);
+    out->range_end_path = mb_clone_expr_subst(arena, pat->range_end_path, s);
 
     if (pat->inner != NULL) {
         out->inner = mb_clone_pat_subst(arena, pat->inner, s);
