@@ -35,6 +35,8 @@ permissions: {}
 
 env:
   BLAZE_CORES: all
+  # The expected inventory follows the trigger, regardless of which artifacts arrive.
+  RELEASE_WINDOWS_ARM64: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
 
 jobs:
   build:
@@ -187,7 +189,7 @@ jobs:
     permissions:
       contents: read
     runs-on: windows-11-arm
-    timeout-minutes: 30
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,6 +235,24 @@ jobs:
             --manifest-path crates/blaze-bootstrap/tests/windows-store/Cargo.toml --out-dir target
           output=$(cd target && ./windows-store.exe)
           [[ "$output" == "synced 42" ]] || { echo "::error::unexpected output '$output'" >&2; exit 1; }
+      - name: Build the native CLI and compile the storage fixture offline with Stage 2
+        shell: bash
+        env:
+          BLAZE_RELEASE: ${{ needs.build.outputs.version }}
+        run: bash .github/scripts/windows-arm64-stage2.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blaze-${{ needs.build.outputs.tag }}-aarch64-pc-windows-msvc
+          path: |
+            dist/blaze-${{ needs.build.outputs.tag }}-aarch64-pc-windows-msvc.exe.gz*
+            dist/blaze-${{ needs.build.outputs.tag }}-aarch64-pc-windows-msvc.exe.sha256
+            dist/blaze-launcher-${{ needs.build.outputs.tag }}-aarch64-pc-windows-msvc.exe.gz*
+            dist/blaze-launcher-${{ needs.build.outputs.tag }}-aarch64-pc-windows-msvc.exe.sha256
+            dist/blaze-fact-shim-${{ needs.build.outputs.tag }}-aarch64-pc-windows-msvc.exe.gz*
+            dist/blaze-fact-shim-${{ needs.build.outputs.tag }}-aarch64-pc-windows-msvc.exe.sha256
+            dist/sysroot-${{ needs.build.outputs.tag }}-aarch64-pc-windows-msvc.bzex01*
+          if-no-files-found: error
+          compression-level: 0
 
   smoke-x86_64:
     needs: [build]
@@ -308,7 +328,14 @@ jobs:
   attest:
     outputs:
       sums: ${{ steps.verify.outputs.sums }}
-    needs: [build, smoke-x86_64, wasm]
+    needs: [build, smoke-x86_64, wasm, smoke-windows-arm64]
+    # The Windows bootstrap is intentionally skipped on main push canaries.
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' &&
+          needs.smoke-x86_64.result == 'success' && needs.wasm.result == 'success' &&
+          (needs.smoke-windows-arm64.result == 'success' ||
+           (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+            needs.smoke-windows-arm64.result == 'skipped')) }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 25
     permissions:
@@ -350,6 +377,7 @@ jobs:
 
   publish:
     needs: [build, attest]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.attest.result == 'success' }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 35
     permissions:

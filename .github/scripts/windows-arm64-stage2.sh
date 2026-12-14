@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Run on Windows ARM64 using Git Bash with the release sysroot already staged.
+set -euo pipefail
+
+# The bootstrap compiler reads the release fallback from the source tree.
+[[ "$BLAZE_RELEASE" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
+root=$PWD
+compiler=target/bootstrap/stage1/blaze-bootstrap.exe
+"$compiler" build -p blaze-cli --bin blaze --sysroot target/sysroot --out target/blaze.exe
+cli="$PWD/target/blaze.exe"
+bash .github/scripts/windows-arm64-helpers.sh
+
+# The runner's shared temporary directory can grant read access to other
+# principals. Set the private store ACL before the CLI creates any secrets.
+new_private_home() {
+  home=$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/blaze.XXXXXXXX")
+  BLAZE_HOME=$(cygpath -w "$home")
+  export BLAZE_HOME BLAZE_CORES=1
+  owner=$(whoami.exe | tr -d '\r')
+  MSYS2_ARG_CONV_EXCL='*' icacls.exe "$BLAZE_HOME" /inheritance:r /grant:r "$owner:(OI)(CI)F"
+}
+new_private_home
+cp -R target/sysroot "$home/toolchain"
+
+version=$("$cli" --version)
+[[ "$version" == "blaze $BLAZE_RELEASE ("* ]] || { echo "::error::unexpected CLI version '$version'" >&2; exit 1; }
+"$cli" --help
+cd crates/blaze-bootstrap/tests/windows-store
+"$cli" build --offline --workers 1 --emit=standalone -o store.exe
+output=$(./store.exe)
+[[ "$output" == "synced 42" ]] || { echo "::error::unexpected Stage 2 output '$output'" >&2; exit 1; }
+
+# Pack the toolchain populated by the first offline build. Exercise the
+# installation from a clean home with only the published BZEX01 bundle.
+cd "$root"
+bash .github/scripts/release-build.sh windows-arm64
+target=aarch64-pc-windows-msvc
+sysroot="dist/sysroot-v$BLAZE_RELEASE-$target.bzex01"
+new_private_home
+"$cli" sysroot fetch --target "$target" --file "$sysroot" \
+  --sha256 "$(awk '{print $1}' "$sysroot.sha256")"
+test -s "$home/toolchain/$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)"
+
+cd crates/blaze-bootstrap/tests/windows-unwind
+"$cli" build --offline --workers 1 --emit=standalone -o unwind.exe
+output=$(./unwind.exe)
+[[ "$output" == "windows unwind ok" ]] || { echo "::error::unexpected unwind output '$output'" >&2; exit 1; }
+
+# MSYS may map a Windows exception to a shell signal. Check that the program
+# reached the intended boundary and did not return to its catch_unwind caller.
+expect_abort() {
+  local output status=0
+  output=$(./unwind.exe "$1" 2>&1) || status=$?
+  if [[ "$status" == 0 || "$output" != *"windows unwind entering $2 panic"* || "$output" == *"windows unwind failed"* ]]; then
+    echo "::error::unexpected $1 result ($status) '$output'" >&2
+    exit 1
+  fi
+}
+expect_abort --abort second
+expect_abort --abort-ffi nounwind

@@ -40,10 +40,13 @@ for file in release/blaze-*.gz; do gzip -dc "$file" > "${file%.gz}"; done
 check_closure release
 ```
 
-The release requires four native targets and `wasm32-unknown-unknown`. Match the
-compiler, launcher and fact shim to the same release and native triple. Use the
-matching BZEX01 sysroot with its embedded BZWC01 segments. The loader must
-accept its target and toolchain pin. A signature alone cannot prove ABI compatibility.
+Each release requires four native targets and `wasm32-unknown-unknown`. Version
+tags and manual releases also require `aarch64-pc-windows-msvc`, built and
+tested on Windows ARM64. Main-branch push canaries omit Windows ARM64, so
+use a tagged release on that platform. Match the compiler, launcher and fact shim to the
+same release and native triple. Use the matching BZEX01 sysroot with its
+embedded BZWC01 segments. The loader must accept its target and toolchain
+pin. A signature alone cannot prove ABI compatibility.
 
 ## Native Zig compiler (`compiler/`)
 
