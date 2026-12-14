@@ -79,6 +79,57 @@ fn code_written_through_one_view_runs_through_the_other_and_is_rewritten() {
     assert_eq!(word, 0x5eed);
 }
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+#[test]
+fn arm64_run_views_commit_only_written_chunks_and_keep_their_permissions() {
+    use blaze_sys::windows::Handle;
+    use blaze_sys::windows::memory::{
+        MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualQueryEx,
+    };
+    use super::RUN_CHUNK;
+
+    let mut code = Code::map_run(6 * RUN_CHUNK, 8).expect("reserved JIT mapping");
+    let run = code.base();
+    let write = code.write.addr().get();
+    assert_ne!(run, write);
+    let check = |offset: usize, committed: bool| {
+        for (base, protect) in [(run, PAGE_EXECUTE_READ), (write, PAGE_READWRITE)] {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            let size = core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+            // SAFETY: query this process's own mapped address into a full result buffer.
+            let got = unsafe {
+                VirtualQueryEx(Handle::INVALID, (base + offset) as *const core::ffi::c_void, &mut info, size)
+            };
+            assert_eq!(got, size);
+            assert_eq!(info.AllocationBase as usize, base);
+            assert_eq!(info.State, if committed { MEM_COMMIT } else { MEM_RESERVE });
+            if committed {
+                assert_eq!(info.Protect, protect);
+            }
+        }
+    };
+    check(0, true);
+    check(RUN_CHUNK, false);
+    check(2 * RUN_CHUNK, false);
+    let at = 2 * RUN_CHUNK - 4;
+    code.write(at, &returns(42)).expect("function crossing the chunk boundary");
+    check(at, true);
+    check(at + 4, true);
+    assert_eq!(call(run + at), 42);
+    // Step::Copy uses copy_raw for read-only .pdata/.xdata before Register.
+    code.copy_raw(3 * RUN_CHUNK, &7u64.to_le_bytes()).expect("metadata");
+    code.store(5 * RUN_CHUNK, 11).expect("distant slot");
+    check(3 * RUN_CHUNK, true);
+    check(4 * RUN_CHUNK, false);
+    check(5 * RUN_CHUNK, true);
+    // SAFETY: the two aligned words are committed and no writer is active.
+    unsafe {
+        assert_eq!(((run + 3 * RUN_CHUNK) as *const u64).read(), 7);
+        assert_eq!(((run + 5 * RUN_CHUNK) as *const u64).read(), 11);
+        code.release();
+    }
+}
+
 /// No `mprotect` makes the run view writable or the write view executable: their maximum
 /// protection was lowered when they were made.
 #[cfg(target_os = "macos")]
