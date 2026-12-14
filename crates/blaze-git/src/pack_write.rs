@@ -9,7 +9,7 @@
 
 use blaze_deflate::{Crc32, Level as DeflateLevel, ZlibEncoder};
 use blaze_git_fetch::{
-    Kind as ObjectKind, Oid, PackLimits,
+    Kind as ObjectKind, Oid, PackLimits, oid_of,
     store::{self, Base},
 };
 use blaze_hash::BuildKeyHasher;
@@ -768,7 +768,7 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
                     });
                 }
                 let oid = store.write_object(kind, &inflated)?;
-                if !plant.has(GitEnginePlant::SkipPackOidVerify) && Oid::of(kind, &inflated) != oid {
+                if !plant.has(GitEnginePlant::SkipPackOidVerify) && oid_of(kind, &inflated) != oid {
                     return Err(GitError {
                         file: GitFile::PackWrite,
                         at: entry_offset,
@@ -968,12 +968,16 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
     };
     let mut pending_non_blobs = with alloc = alloc { Scratch::new() };
     let mut pending_by_oid = with alloc = alloc {
-        guard(Map::with_hasher(BuildKeyHasher::default()), alloc)
+        guard(Map::<Oid, usize, _>::with_hasher(BuildKeyHasher::default()), alloc)
     };
 
     // Local cache of `(b3, subtree_files, subtree_bytes)` for blobs and already-closed trees.
     let mut child_meta = with alloc = alloc {
-        guard(Map::with_capacity_and_hasher(count as usize, BuildKeyHasher::default()), alloc)
+        let map = Map::<Oid, (B3Id, u32, u64), _>::with_capacity_and_hasher(
+            count as usize,
+            BuildKeyHasher::default(),
+        );
+        guard(map, alloc)
     };
 
     let mut pos = 12usize;
@@ -1036,7 +1040,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                         kind: ErrorKind::BudgetExceeded,
                     });
                 }
-                let oid = Oid::of(kind, &inflated);
+                let oid = oid_of(kind, &inflated);
                 stats.objects_unpacked += 1;
                 if kind == ObjectKind::Blob {
                     let dual = blob_dual_id(&inflated);
@@ -1169,7 +1173,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
                     kind: ErrorKind::BudgetExceeded,
                 });
             }
-            let oid = Oid::of(kind, &result_buf);
+            let oid = oid_of(kind, &result_buf);
             if kind == ObjectKind::Blob {
                 let dual = blob_dual_id(&result_buf);
                 let blen = result_buf.len() as u64;

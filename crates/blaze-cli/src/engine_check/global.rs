@@ -66,7 +66,7 @@ mod pinned {
     impl Stored {
         pub(super) fn open(owner: Arc<Snapshot<Shared>, Shared>, key: Key) -> Result<Self, CliError> {
             let bytes = owner.get(&blaze_cas::Key(key.0)).map_err(PlaceError::Snapshot)?
-                .ok_or(CliError::Text { what: "a global dependency root names a missing shard" })?;
+                .ok_or_else(|| CliError::Text { what: "a global dependency root names a missing shard" })?;
             let bytes = core::ptr::from_ref(bytes);
             Ok(Self { _owner: owner, bytes })
         }
@@ -243,7 +243,7 @@ impl Globals {
         }
         for (names, batch) in batches {
             let unit = Arc::make_mut(&mut self.units).get_mut(&names)
-                .ok_or(CliError::Text { what: "a dependency head was frozen before probing its closed crate" })?;
+                .ok_or_else(|| CliError::Text { what: "a dependency head was frozen before probing its closed crate" })?;
             let mut items = Vec::new_in(scratch);
             if let Some(previous) = &unit.mounted {
                 let bytes = previous.bytes();

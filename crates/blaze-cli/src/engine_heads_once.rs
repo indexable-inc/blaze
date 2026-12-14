@@ -3185,10 +3185,18 @@ mod slab_tests {
         assert_eq!(table.found_by_key(cell), None);
         let mut collision = key;
         collision.0.0[31] ^= 1;
-        assert!(globals.seal(&[(collision, names_at, payload)]).is_err());
+        match globals.seal(&[(collision, names_at, payload)]) {
+            Err(CliError::Text { what }) => assert_eq!(what, "a sealed dependency head has the wrong full record key"),
+            Err(error) => panic!("unexpected collision error: {error}"),
+            Ok(()) => panic!("sealed a head under a different full key"),
+        }
         globals.seal(&[(key, names_at, payload)]).expect("seal new generation");
         assert!(globals.get(names_at, collision).is_none(), "same fingerprint, different full key");
-        assert!(globals.seal(&[(key, names_at, b"conflicting")]).is_err());
+        match globals.seal(&[(key, names_at, b"conflicting")]) {
+            Err(CliError::Text { what }) => assert_eq!(what, "two dependency heads with the same key have unequal bytes"),
+            Err(error) => panic!("unexpected conflict error: {error}"),
+            Ok(()) => panic!("sealed conflicting bytes under one key"),
+        }
         assert_eq!(table.found_by_key(cell), None, "old view is immutable");
         table.with_globals(&globals);
         assert_eq!(table.found_by_key(cell), Some(payload));

@@ -2023,8 +2023,9 @@ pub(crate) fn find_and_materialize<D: Driver>(
         return Ok(None);
     };
     publish_record(cx, records_dir, &path, bytes)?;
-    let mapping = mapped_record(cx, records_dir, &path, extent.len)?
-        .ok_or(BootImageError::BadSection { what: "missing or invalid boot extent after publication" })?;
+    let Some(mapping) = mapped_record(cx, records_dir, &path, extent.len)? else {
+        return Err(BootImageError::BadSection { what: "missing or invalid boot extent after publication" });
+    };
     Ok(Some((keys, mapping)))
 }
 
@@ -2581,9 +2582,9 @@ mod tests {
         corrupt[0] ^= 1;
         records.publish(&cx, &path, Content::bytes(&corrupt), Durable::No).expect("corrupt copy");
         records.set_mode(&cx, &path, READ_ONLY, Durable::No).expect("seal corrupt copy");
-        assert!(materialize_record(&cx, &records, selected.record, &new_image).is_err(), "reject corrupt headers");
+        bstd::test::assert_err(materialize_record(&cx, &records, selected.record, &new_image));
         let (_, bad) = find_and_materialize(&cx, &records, &lent, key).expect("lookup").expect("mapped file");
-        assert!(ImageView::read(bad.bytes()).is_err(), "never mask a corrupt header with CAS");
+        bstd::test::assert_err(ImageView::read(bad.bytes()));
         drop(bad);
         records.set_mode(&cx, &path, FileMode::FILE, Durable::No).expect("legacy writable mode");
         materialize_record(&cx, &records, selected.record, &new_image).expect("replace writable inode");
@@ -2614,7 +2615,10 @@ mod tests {
         assert_eq!(selected.record, shared.record);
         assert_ne!(selected.manifest, shared.manifest);
         lent.point(ReservedTag::Image.tag(), &shared.pointer, &selected.manifest).expect("swap manifest");
-        assert!(matches!(load_cas(&lent, other), Err(BootImageError::DigestMismatch)));
+        match bstd::test::expect_err(load_cas(&lent, other)) {
+            BootImageError::DigestMismatch => {}
+            other => panic!("swapped manifest must fail authentication, got {other:?}"),
+        }
         for (name, image) in [(old_name, old_image), (new_name, new_image)] {
             let path = Path::new(core::str::from_utf8(&name).expect("ASCII filename")).expect("image path");
             assert_eq!(records.look(&cx, &path).expect("image mode").mode & 0o7777, 0o444);

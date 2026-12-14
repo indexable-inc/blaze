@@ -4330,7 +4330,11 @@ mod tests {
         assert!(parsed.refresh_github && !parsed.offline);
         assert_eq!(parsed.program.as_slice(), &["ends up underfull", "--offline", "--", ""]);
         let conflict = args_of(&["blaze", "run", "--refresh", "--offline", "github:owner/repo"]);
-        assert!(crate::flags_in(&conflict, &frame).is_err());
+        match crate::flags_in(&conflict, &frame) {
+            Err(crate::CliError::Usage(why)) => assert_eq!(why, "--refresh requires an online GitHub run"),
+            Err(error) => panic!("unexpected refresh error: {error}"),
+            Ok(_) => panic!("accepted --refresh with --offline"),
+        }
 
         let a_short = args_of(&["blaze", "run", "-q", "-p", "scripts", "--bin", "rules"]);
         let quiet_short = crate::flags_in(&a_short, &frame).expect("short -q");

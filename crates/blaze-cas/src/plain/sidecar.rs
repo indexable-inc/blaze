@@ -8,14 +8,15 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
-use blaze_core::{Mapping, lock::Lock};
+use blaze_core::Mapping;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
 use blaze_keyed::store::ENTRY;
 use blaze_mem::{Kept, Tag as MemTag};
 use blaze_own::{Arc, Share, Vec};
+use blaze_queue::SegQueue;
 
 use crate::Key;
 use crate::ptrhash::{PtrHash, PtrHashRef};
@@ -336,9 +337,7 @@ impl SidecarRef {
                     // Only the winner of STATE_VERIFYING reports this slot. Keep the
                     // notification on the mapping so old snapshots cannot taint a reload.
                     let digest = ContentId(*record[8..].first_chunk::<32>().expect("parsed header"));
-                    let mut pending = shared.0.corrupt_slots.lock();
-                    pending.push((self.slot, digest));
-                    shared.0.has_corrupt_slots.store(true, Ordering::Release);
+                    shared.0.corrupt_slots.push((self.slot, digest));
                 }
                 valid.then_some(record)
             }
@@ -368,9 +367,8 @@ impl SidecarRef {
 struct MappedRecords {
     map: Mapping,
     states: Vec<AtomicU8, Kept>,
-    // Allocate and lock only when a verifier discovers a bad record.
-    corrupt_slots: Lock<Vec<(usize, ContentId), Kept>>,
-    has_corrupt_slots: AtomicBool,
+    // Verifiers publish once per bad slot. The first failure allocates the first block.
+    corrupt_slots: SegQueue<(usize, ContentId), Kept>,
 }
 
 pub(crate) struct SidecarMapped(Arc<MappedRecords, Kept>);
@@ -656,12 +654,7 @@ impl SidecarIndex {
             at += layout.record_len;
         }
         self.torn_tail = at != map.bytes().len();
-        let records = MappedRecords {
-            map,
-            states,
-            corrupt_slots: Lock::new("store.plain.corrupt_slots", Vec::new_in(SIDECAR_ALLOC)),
-            has_corrupt_slots: AtomicBool::new(false),
-        };
+        let records = MappedRecords { map, states, corrupt_slots: SegQueue::new_in(SIDECAR_ALLOC) };
         self.shared = Some(SidecarMapped(Arc::new_in(records, SIDECAR_ALLOC)));
         self.live_bytes = self.entries.values().map(Self::record_len).sum();
     }
@@ -779,20 +772,14 @@ impl SidecarIndex {
     }
 
     fn take_corrupt_digest(&self) -> Option<ContentId> {
-        let records = &self.shared.as_ref()?.0;
-        if !records.has_corrupt_slots.load(Ordering::Acquire) {
-            return None;
-        }
-        let mut pending = records.corrupt_slots.lock();
+        let pending = &self.shared.as_ref()?.0.corrupt_slots;
         while let Some((slot, digest)) = pending.pop() {
             if let Some(SnapshotSidecar::Mapped(layout)) = self.entries.get(&digest.0)
                 && layout.slot == slot
             {
-                records.has_corrupt_slots.store(!pending.is_empty(), Ordering::Release);
                 return Some(digest);
             }
         }
-        records.has_corrupt_slots.store(false, Ordering::Release);
         None
     }
 
@@ -1003,10 +990,16 @@ mod tests {
         assert_eq!(index.live_bytes(), 0);
         assert!(!index.has_sealed(&seg));
 
-        // A snapshot can discover corruption in the old mapping after a repair.
+        // A stale snapshot's report after a repair must neither discard the repair
+        // nor hide a second, still-live report in the same drain.
+        let other_digest = ContentId::of("other sidecar test run", &run);
+        let other = Segment { digest: other_digest, id: format::segment_id(&other_digest), ..seg };
+        let mut bad = SidecarBuilder::build_sealed_from_run(&run, &other_digest);
+        bad[CRC_AT] ^= 1;
+        bytes.extend_from_slice(&bad);
         let mut index = SidecarIndex::new();
         index.set_mapping(Mapping::copy(&bytes));
-        index.index_manifest(&[seg], &[]);
+        index.index_manifest(&[seg, other], &[]);
         let stale = index.snapshot_ref(&seg, false).unwrap();
         let shared = index.shared_mapped();
         let repaired_len = sealed.len() as u64;
@@ -1015,7 +1008,9 @@ mod tests {
             stale.probe_segment(shared.as_ref(), &run, &key),
             IndexProbe::Sorted(Some(64))
         ));
-        index.drain_corrupt(|_| true);
+        assert!(index.raw_record(&other).is_none());
+        assert_eq!(index.corrupt(), 2);
+        index.drain_corrupt(|id| id == seg.id);
         assert!(!index.has_missing());
         assert_eq!(index.live_bytes(), repaired_len);
         assert!(index.has_sealed(&seg));

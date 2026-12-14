@@ -25,6 +25,7 @@ blaze-keyed.workspace = true
 blaze-machine.workspace = true
 blaze-mem.workspace = true
 blaze-own.workspace = true
+blaze-queue.workspace = true
 blaze-sys.workspace = true
 # `store.json`, read as JSON into its typed value.
 blaze-data.workspace = true

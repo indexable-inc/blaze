@@ -4169,7 +4169,11 @@ mod tests {
 
         for origin in ["http://example.org", "https://example.org", "HTTPS://example.org"] {
             let offline = args_of(&["blaze", "run", "--origin", origin, "--offline"]);
-            assert!(matches!(flags(&offline), Err(CliError::Usage("--offline requires a local folder for --origin"))));
+            match flags(&offline) {
+                Err(CliError::Usage(why)) => assert_eq!(why, "--offline requires a local folder for --origin"),
+                Err(error) => panic!("unexpected error for {origin}: {error}"),
+                Ok(_) => panic!("accepted remote origin {origin} offline"),
+            }
         }
         let local = args_of(&["blaze", "run", "--offline", "--origin", "./cache"]);
         assert_eq!(flags(&local).expect("local origin").origin, Some("./cache"));

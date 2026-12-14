@@ -4,7 +4,7 @@
 //! 2. `MerkleVfs::diff_trees` vs naive full-tree flatten oracle (+ 3-way merge & ustar tar export)
 //! 3. `BGWL` v1 WAL + `BGOB` v2 / `BGIX` v2 compaction + `BGWS` v1 crash-recovery tearing unsynced bytes
 
-use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, oid_of};
 use blaze_hash::{BuildKeyHasher, cap::{Map, Set}};
 use blaze_own::{
     AVec, Alloc, String, Vec,
@@ -204,7 +204,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         )
         .expect("put_file_planted");
 
-        // Verify edited_root's SHA-1 actually equals Oid::of(Tree, encoded_git_tree)!
+        // Verify edited_root's SHA-1 actually equals oid_of(Tree, encoded_git_tree)!
         let mut edited_git_tree = Vec::new_in(alloc);
         {
             let mut tree_buf = Vec::new_in(alloc);
@@ -229,7 +229,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
         }
         assert_eq!(
             edited_root.sha1,
-            Oid::of(ObjectKind::Tree, &edited_git_tree),
+            oid_of(ObjectKind::Tree, &edited_git_tree),
             "edited tree SHA-1 must match canonical Git tree hash"
         );
 
@@ -296,7 +296,7 @@ fn run_bijective_dag_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
             let k2 = git_dst.read_object(&oid, &mut body_check).expect("dst").expect("present");
             assert_eq!(k1, k2);
             assert_eq!(orig_check.as_slice(), body_check.as_slice());
-            assert_eq!(Oid::of(k2, &body_check), oid);
+            assert_eq!(oid_of(k2, &body_check), oid);
         }
         assert!(git_dst.has_object(&committed.commit.sha1));
     });

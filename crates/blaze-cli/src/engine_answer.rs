@@ -7163,27 +7163,30 @@ mod reach_shard_tests {
     /// content page and find both the `Kind::Signature` row and its `Kind::CrateScope` reads.
     #[test]
     fn stored_row_and_row_reads_any_of_cover_signature_under_current_headers() {
+        use blaze_drive::{Kind, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
-        let io = bstd::io::Io::simulated(bstd::sim::World::new(77, bstd::sim::Limits::USUAL));
+        let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let fs = io.fs();
-        let err = io.err();
-        let clock = io.clock();
+        let fs = io.need_fs().expect("fs");
+        let err = io.need_err().expect("err");
+        let clock = io.need_clock().expect("clock");
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);
-        let home = crate::home::Home::open_in(&cx, &fs, None, "home", frame).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 1 }, heap.alloc()).expect("open");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("store");
 
-        let tools = blaze_engine::Tools::for_tests(1);
+        let tools = Tools([Tool(ContentId([1; 32])); blaze_drive::key::KINDS]);
         let toolchain = blaze_toolchain::PINNED;
         let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
         let file = Name::new(Kind::FileItems, ContentId::of("sig-row-file", b"dep/src/lib.rs"));
         let sig = Name::new(Kind::Signature, ContentId::of("sig-row-task", b"dep/src/lib.rs"));
         let scope = Name::new(Kind::CrateScope, ContentId::of("sig-row-scope", b"dep_test"));
         let other_scope = Name::new(Kind::CrateScope, ContentId::of("sig-row-other", b"other"));
-        let read_cell = blaze_engine::CellId { of: scope, cell: blaze_drive::cells::WHOLE };
+        let read_cell = blaze_engine::CellId { of: scope, cell: crate::engine_tasks::WHOLE };
         let sig_src = ContentId::of("sig-row-src", b"s");
         let sig_rec = blaze_drive::key::content_key(b"sig-payload");
         store.put(&cx, sig_rec, b"sig-payload").expect("put sig");
@@ -7193,6 +7196,9 @@ mod reach_shard_tests {
         kept.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(sig);
         let mut reads = blaze_own::Vec::new_in(alloc);
         reads.push((read_cell, blaze_drive::key::ABSENT));
+        kept.answer.readers.insert(read_cell, sig);
+        let mut by_cell = blaze_own::Vec::new_in(alloc);
+        by_cell.push(0);
         kept.answer.rows.insert(sig, Row {
             key: tools.key(sig, &sig_src),
             phase: Phase::new(Stage::Heads, 0),
@@ -7202,7 +7208,7 @@ mod reach_shard_tests {
             serial: Gen(1),
             defines: blaze_own::Vec::new_in(alloc),
             reads,
-            by_cell: blaze_own::Vec::new_in(alloc),
+            by_cell,
             findings: 0,
             inline: false,
             failed: false,

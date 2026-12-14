@@ -120,12 +120,14 @@ impl fmt::Display for WorldFormatError {
 
 impl core::error::Error for WorldFormatError {}
 
+type WorldResult<T> = core::result::Result<T, WorldFormatError>;
+
 // One versioned eight-byte contract and one inline read-only extent. The manifest root
 // authenticates the contract and descriptor. The extent ID covers every payload byte.
 const ENTRY_OFF: usize = MANIFEST_HEADER_LEN + 8;
 const FRAME_LEN: usize = ENTRY_OFF + EXTENT_ENTRY_LEN;
 
-fn seal_frame(bytes: &mut [u8], tag: [u8; 8]) -> Result<(), WorldFormatError> {
+fn seal_frame(bytes: &mut [u8], tag: [u8; 8]) -> WorldResult<()> {
     let payload = bytes.get(FRAME_LEN..).ok_or(WorldFormatError::Invalid("frame length"))?;
     let entry = ExtentEntry {
         extent: ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, payload),
@@ -145,7 +147,7 @@ fn seal_frame(bytes: &mut [u8], tag: [u8; 8]) -> Result<(), WorldFormatError> {
     Ok(())
 }
 
-fn open_frame(bytes: &[u8], tag: [u8; 8]) -> Result<&[u8], WorldFormatError> {
+fn open_frame(bytes: &[u8], tag: [u8; 8]) -> WorldResult<&[u8]> {
     let manifest = UnifiedExtentManifest::decode(bytes).map_err(WorldFormatError::Manifest)?;
     let header = manifest.header;
     if header.mode != ExtentManifestMode::InlineStream

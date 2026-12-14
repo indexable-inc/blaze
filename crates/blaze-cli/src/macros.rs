@@ -994,22 +994,24 @@ version = "1.0.219"
         consumer.deps.push(UnitDep { name: String::from_str_in("bridge", alloc), unit: UnitId(1) });
         graph.units.push(consumer);
 
-        let covered = |at, _: &Unit<'_>, check: &mut dyn FnMut(&str, Edition) -> bool| {
-            check(if at == 1 { "pub use serde_derive::Serialize;" } else { "#[derive(bridge::Serialize)] struct S(u8);" }, Edition::E2024)
+        let covered = "#[derive(bridge::Serialize)] struct S(u8);";
+        let unsupported = "#[derive(bridge::Serialize)] #[serde(tag = \"kind\")] enum E { A }";
+        let scan = |graph: &UnitGraph<'_>, consumer: &str| {
+            compute_elided_proc_macros(ComptimePatch::On, graph, &lock, |at, _, check| {
+                let source = match at {
+                    1 => "pub use serde_derive::Serialize;",
+                    2 => consumer,
+                    _ => panic!("unexpected consumer unit {at}"),
+                };
+                check(source, Edition::E2024)
+            }, alloc)
         };
-        let unsupported = |at, unit: &Unit<'_>, check: &mut dyn FnMut(&str, Edition) -> bool| {
-            if at == 2 {
-                check("#[derive(bridge::Serialize)] #[serde(tag = \"kind\")] enum E { A }", Edition::E2024)
-            } else {
-                covered(at, unit, check)
-            }
-        };
-        assert_eq!(compute_elided_proc_macros(ComptimePatch::On, &graph, &lock, covered, alloc), [super::subject(&graph.units[0])]);
-        assert!(compute_elided_proc_macros(ComptimePatch::On, &graph, &lock, unsupported, alloc).is_empty());
+        assert_eq!(scan(&graph, covered), [super::subject(&graph.units[0])]);
+        assert!(scan(&graph, unsupported).is_empty());
         assert!(compute_elided_proc_macros(ComptimePatch::Off, &graph, &lock, |_, _, _| panic!("disabled plan read sources"), alloc).is_empty());
 
         graph.units.push(unit(1, "serde_derive", UnitKind::ProcMacro, alloc));
-        assert!(compute_elided_proc_macros(ComptimePatch::On, &graph, &lock, covered, alloc).is_empty());
+        assert!(scan(&graph, covered).is_empty());
     }
 
     #[test]

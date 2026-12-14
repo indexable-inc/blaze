@@ -125,9 +125,20 @@ struct Planes {
 impl<'a> DropWith<Alloc<'a>> for Planes {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        for plane in self.bits {
-            plane.drop_with(alloc);
-        }
+        // Move each linear column directly to its consumer in snapshot order.
+        let [params, infer, primitive, copy, noncopy, sized, unsized_ty,
+            empty, inhabited, needs_drop, no_drop] = self.bits;
+        params.drop_with(alloc);
+        infer.drop_with(alloc);
+        primitive.drop_with(alloc);
+        copy.drop_with(alloc);
+        noncopy.drop_with(alloc);
+        sized.drop_with(alloc);
+        unsized_ty.drop_with(alloc);
+        empty.drop_with(alloc);
+        inhabited.drop_with(alloc);
+        needs_drop.drop_with(alloc);
+        no_drop.drop_with(alloc);
     }
 }
 
@@ -148,7 +159,7 @@ impl<'a> TyProperties<'a> {
         let mut list_heads = GuardedVec::new_in(alloc);
         list_heads.push(END);
         Self {
-            planes: guard(Planes { bits: [const { BitCol::new() }; PLANES] }, alloc),
+            planes: guard(Planes { bits: core::array::from_fn(|_| BitCol::new()) }, alloc),
             summaries,
             list_heads,
             type_heads: GuardedVec::new_in(alloc),
@@ -394,7 +405,7 @@ impl Tys<'_> {
         changes: &mut GuardedVec<'_, (TyId, usize)>,
         summaries: &mut GuardedVec<'_, (List, Summary)>,
     ) -> Result<bool, PropConflict> {
-        let mut queue = GuardedVec::new_in(self.allocator());
+        let mut queue = GuardedVec::<Node>::new_in(self.allocator());
         let mut next = Some(ty.node());
         let mut cursor = 0;
         while let Some(node) = next {

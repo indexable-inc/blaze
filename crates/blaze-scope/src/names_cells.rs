@@ -802,21 +802,22 @@ pub const MAX_ROWS: usize = 1 << 24;
 /// The cell table of a crate just solved, from the two records written of it: what the crate's
 /// `CrateScope` record files beside them (blaze-cli names.rs). Item texts are read from the
 /// solve's own files and expansions; each of `wholes` is a [`NameCell::Whole`].
-pub fn crate_table<'n, 'b>(names: &CrateNames<'n>, names_record: &[u8], items_record: &[u8], wholes: &[(Section, &[u8])], bump: Bump<'b>) -> Result<AVec<'b, u8>, CellsError>
+pub fn crate_table<'n, 'i, 'b>(names: &CrateNames<'n>, names_record: &[u8], items_record: &'i [u8], wholes: &[(Section, &[u8])], bump: Bump<'b>) -> Result<AVec<'b, u8>, CellsError>
 where
-    'n: 'b,
+    'n: 'i,
+    'b: 'i,
 {
     let alloc = bump.alloc();
     let record = NamesRecord::open(Verified::check(aligned_ref(names_record, bump)).map_err(CellsError::Names)?);
     let mut items = ItemsRecord::open(aligned_ref(items_record, bump), alloc).map_err(CellsError::Items)?;
     items.use_solved_texts(names, bump);
-    let read: ReadText<'_, '_> = &|of| {
+    let read = |of: TextOf<'_>| -> Option<&'i str> {
         match of {
             TextOf::File { index, .. } => names.files.get(index as usize).map(|file| file.text),
             TextOf::Expansion { call } => names.expansions.get(&call).and_then(|expansion| expansion.made).map(|made| made.text),
         }
     };
-    table(&record, Some((&items, read)), wholes, alloc)
+    table(&record, Some((&items, &read)), wholes, alloc)
 }
 
 /// The cell table of `record`'s crate: every cell with something in it, sorted by key, as

@@ -2034,6 +2034,7 @@ mod checkout_tests {
             &cx,
             &fs,
             Some(home.path_str()),
+            Some(crate::store::HomeRoot::UserHome(home.path_str())),
             crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),
             sdk,
             ShelfMode::Offline,

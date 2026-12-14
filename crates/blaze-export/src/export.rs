@@ -1440,23 +1440,33 @@ fn summarize_exported(
 }
 
 // Limit both metadata readers to the declared command area and each command's own bytes.
-fn macho_commands(bytes: &[u8]) -> Option<impl Iterator<Item = (u32, &[u8])>> {
-    if rd_u32(bytes, 0)? != macho::MH_MAGIC_64 {
-        return None;
+struct MachoCommands<'a> {
+    count: u32,
+    rest: &'a [u8],
+}
+
+impl<'a> MachoCommands<'a> {
+    fn new(bytes: &'a [u8]) -> Option<Self> {
+        if rd_u32(bytes, 0)? != macho::MH_MAGIC_64 {
+            return None;
+        }
+        let count = rd_u32(bytes, 16)?;
+        let size = usize::try_from(rd_u32(bytes, 20)?).ok()?;
+        let rest = bytes.get(32..)?.get(..size)?;
+        Some(Self { count, rest })
     }
-    let count = rd_u32(bytes, 16)?;
-    let size = usize::try_from(rd_u32(bytes, 20)?).ok()?;
-    let commands = bytes.get(32..)?.get(..size)?;
-    Some((0..count).scan(commands, |rest, _| {
-        let kind = rd_u32(rest, 0)?;
-        let len = usize::try_from(rd_u32(rest, 4)?).ok()?;
+
+    fn next(&mut self) -> Option<(u32, &'a [u8])> {
+        self.count = self.count.checked_sub(1)?;
+        let kind = rd_u32(self.rest, 0)?;
+        let len = usize::try_from(rd_u32(self.rest, 4)?).ok()?;
         if len < 8 || !len.is_multiple_of(8) {
             return None;
         }
-        let (command, tail) = (*rest).split_at_checked(len)?;
-        *rest = tail;
+        let command = self.rest.get(..len)?;
+        self.rest = self.rest.get(len..)?;
         Some((kind, command))
-    }))
+    }
 }
 
 fn producer_at(bytes: &[u8], offset: usize, len: usize) -> Option<&str> {
@@ -1468,8 +1478,8 @@ fn producer_at(bytes: &[u8], offset: usize, len: usize) -> Option<&str> {
 /// (`__TEXT,__blaze_ver`, executable or dylib) or ELF (`.comment`, executable or shared object)
 /// image. Returns `None` if `bytes` is not a recognized image or carries no valid UTF-8 stamp.
 pub fn read_producer(bytes: &[u8]) -> Option<&str> {
-    if let Some(commands) = macho_commands(bytes) {
-        for (kind, command) in commands {
+    if let Some(mut commands) = MachoCommands::new(bytes) {
+        while let Some((kind, command)) = commands.next() {
             if kind != macho::LC_SEGMENT_64 || command.len() < 72 || !eq_name16(command.get(8..24)?, b"__TEXT") {
                 continue;
             }
@@ -1519,7 +1529,8 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
 /// Reads the 16-byte `LC_UUID` from a 64-bit Mach-O binary (`MH_MAGIC_64`), returning `None` if
 /// `bytes` is malformed or lacks a valid `LC_UUID` load command.
 pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
-    for (kind, command) in macho_commands(bytes)? {
+    let mut commands = MachoCommands::new(bytes)?;
+    while let Some((kind, command)) = commands.next() {
         if kind == macho::LC_UUID && command.len() == 24 {
             return command.get(8..)?.try_into().ok();
         }

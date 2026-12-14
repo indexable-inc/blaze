@@ -16,7 +16,7 @@
 #![blaze::sans_io]
 
 use blaze_deflate::crc32;
-use blaze_git_fetch::{Kind as ObjectKind, Oid};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_own::{
     AVec, Alloc, String, Vec,
@@ -248,7 +248,7 @@ impl<'a> SlabWriter<'a> {
 
     /// Appends `(kind, body)` to the slab and returns its [`SlabIndexEntry`].
     pub fn append(&mut self, kind: ObjectKind, body: &[u8]) -> Result<SlabIndexEntry, GitError> {
-        let oid = Oid::of(kind, body);
+        let oid = oid_of(kind, body);
         self.append_with_oid(oid, kind, body)
     }
 

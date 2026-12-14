@@ -20,7 +20,7 @@
 
 use core::cmp::Ordering;
 
-use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of, store::Commit};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
 
@@ -619,7 +619,7 @@ where
         return Ok(());
     };
     let path = String::from_str_in(path, alloc);
-    if Oid::of(ObjectKind::Blob, &disk.bytes) == b.oid {
+    if oid_of(ObjectKind::Blob, &disk.bytes) == b.oid {
         plan.actions.push(FsAction::DeleteFile { path });
     } else {
         plan.conflicts.push(FsConflict {
@@ -706,7 +706,7 @@ where
         return Ok(());
     };
 
-    let disk_oid = Oid::of(ObjectKind::Blob, &disk.bytes);
+    let disk_oid = oid_of(ObjectKind::Blob, &disk.bytes);
     // Already matches target bytes & mode -> no-op.
     if disk_oid == t.oid && normalize_mode(disk.mode) == normalize_mode(t.mode) {
         return Ok(());

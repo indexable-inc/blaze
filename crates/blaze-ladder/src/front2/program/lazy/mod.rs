@@ -867,10 +867,7 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// Each internal-symbol declaration bound to its definition once (front_end.rs
     /// `InternalBindings`; the rule is seam_rules.rs's, shared with the whole program).
     internal_bindings: RefCell<front_end::InternalBindings<'n>>,
-    /// Root crate indices defining this program's link closure for same-program export binding
-    /// (`front.index.scope()` over solved names; `{0}` over per-program records so unlinked
-    /// sysroot slots in `lang_crates` — such as toolchain `bstd` on a Rust-edition program in a
-    /// mixed-edition workspace — never leak into the program's link closure).
+    /// The program owner and any explicitly injected runtime shims, in crate order.
     export_roots: Covariant<'n, CapVec<usize>>,
     /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
     /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
@@ -995,6 +992,20 @@ impl<'n> LazyProgram<'n, &'n crate::front2::source::Records<'n>> {
     }
 }
 
+/// Both lazy constructors place the program owner at crate zero. The lang-item index
+/// can also see unlinked sysroot crates, including bstd for a `#![no_std]` dependency.
+/// Only the owner and the sorted, unique explicit shims seed the link walk.
+fn export_roots<'a>(crate_count: usize, shims: &[usize], alloc: Alloc<'a>) -> Covariant<'a, CapVec<usize>> {
+    with alloc = alloc {
+        let mut roots = Covariant::new(CapVec::with_capacity(1 + shims.len()), alloc);
+        if crate_count != 0 && shims.first() != Some(&0) {
+            roots.push(0);
+        }
+        roots.extend_from_slice(shims);
+        roots
+    }
+}
+
 impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn over(front: Front2<'n, S>, entry: Option<ItemKey>, alloc: Alloc<'static>, seeded_heads: bool) -> Result<LazyProgram<'n, S>, Front2Refusal> {
         let sized = front.index.lang("sized");
@@ -1044,28 +1055,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let found = super::super::langs::find(&front.index, front.resolver, item).map_err(|why| Front2Refusal::Lang { item, why })?;
             *slot = (item, found.map(checker_of));
         }
-        let mut export_roots = with alloc = alloc {
-            if seeded_heads {
-                // Over per-program records, crate 0 is the program's owner crate (`start.rs:166`),
-                // while `front.index.scope()` is `lang_crates` (which includes every loaded sysroot
-                // slot, e.g. toolchain `bstd` even when crate 0 is Rust-edition and never links it).
-                // Walking from `{0}` follows the program's actual extern prelude and `extern crate`
-                // edges without pulling in unlinked sysroot crates (preventing duplicate `blaze-sys`
-                // `#[no_mangle]` exports in workspaces that build both workspace `blaze-sys` and
-                // `#![no_std]` `edition = "blaze-2026.11"` crates).
-                let mut roots = Covariant::new(CapVec::with_capacity(1), alloc);
-                if front.names.crate_count() > 0 {
-                    roots.push(0);
-                }
-                roots
-            } else {
-                let mut roots = Covariant::new(CapVec::with_capacity(front.index.scope().len()), alloc);
-                roots.extend_from_slice(front.index.scope());
-                roots
-            }
-        };
-        export_roots.sort_unstable();
-        dedup_sorted(&mut export_roots);
+        let export_roots = export_roots(front.names.crate_count(), &[], alloc);
         Ok(LazyProgram {
             front,
             store,
@@ -1114,20 +1104,14 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// Registers explicitly injected host runtime shim crates whose strong `#[no_mangle]` /
     /// `#[export_name]` exports take precedence over non-override crates during same-program
-    /// export binding (and extends `export_roots` so their link closure is included).
+    /// export binding. Replaces the previous shims and their link roots.
     /// Must be called before any body is checked; resets cached export bindings.
     pub fn set_export_override_crates(&mut self, crates: &[usize]) {
         self.export_override_crates.clear();
         with alloc = self.alloc { self.export_override_crates.extend_from_slice(crates); }
         self.export_override_crates.sort_unstable();
         dedup_sorted(&mut self.export_override_crates);
-        for &krate in self.export_override_crates.iter() {
-            if !self.export_roots.contains(&krate) {
-                with alloc = self.alloc { self.export_roots.push(krate); }
-            }
-        }
-        self.export_roots.sort_unstable();
-        dedup_sorted(&mut self.export_roots);
+        self.export_roots = export_roots(self.front.names.crate_count(), self.export_override_crates.as_slice(), self.alloc);
         self.export_bindings.get_mut().clear_cache();
     }
 

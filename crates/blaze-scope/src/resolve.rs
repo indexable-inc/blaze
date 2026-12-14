@@ -3791,6 +3791,10 @@ fn body_writes(text: &str, scratch: Alloc<'_>) -> bool {
     nested.end == blaze_zir::nested::NestedEnd::Whole && nested.writes()
 }
 
+fn render_tokens<'a>(render: &dyn Fn() -> crate::nested_input::ExpansionTokens<'a>) -> crate::nested_input::ExpansionTokens<'a> {
+    render()
+}
+
 /// The blocks of `bodies` (written by `writer`, an expansion, or by a file: `None`) as the
 /// solve's [`BlocksAt`] says: made, or held. A body is held only when its blocks can write an
 /// item ([`blaze_zir::nested::Nested::writes`], the scan [`make_blocks`] reads first):
@@ -3810,7 +3814,7 @@ fn blocks_of<'a, S: SourceTexts<'a>, P: Par>(
         BlocksAt::Held => {
             let hold = |mut b: crate::task::BodySrc<'a>| {
                 if b.tokens.is_none() {
-                    b.tokens = deferred_tokens.map(|f| f());
+                    b.tokens = deferred_tokens.map(render_tokens);
                 }
                 run.held.push(shard_of_item_key(b.key), (b, writer));
             };
@@ -6830,7 +6834,7 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             }
             // The deferred renderer belongs to the call. Only seal it when a
             // body can consume tokens, and never send it to another thread.
-            let kept = tokens.filter(|_| bodies.iter().any(|b| body_writes(b.text, arena.alloc()))).map(|get| get());
+            let kept = tokens.filter(|_| bodies.iter().any(|b| body_writes(b.text, arena.alloc()))).map(render_tokens);
             pending = Some((AVec::from_slice_in(bodies, base.alloc), writer, kept));
         };
         expand_call(arena, base, run, call, def, part, seen, refused_env, last, &mut discover)
@@ -7897,7 +7901,7 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
             let moved_tokens: core::cell::OnceCell<Option<crate::nested_input::ExpansionTokens<'a>>> = core::cell::OnceCell::new();
             let make_moved_tokens = || {
                 *moved_tokens.get_or_init(|| {
-                    let of = body.tokens.or_else(|| deferred_tokens.map(|f| f()))?;
+                    let of = body.tokens.or_else(|| deferred_tokens.map(render_tokens))?;
                     let at = crate::expansion_origins::offset_in(of.text, body.text)?;
                     let mut shifted: AVec<'_, crate::crate_roots::Copied> = AVec::with_capacity_in(copies.len(), scratch);
                     shifted.extend(copies.iter().map(|c| crate::crate_roots::Copied { from: c.from + at, ..*c }));

@@ -10,14 +10,12 @@ use blaze_typeck::ItemKey;
 
 use super::{
     FRAME_LEN, WorldAdtId, WorldConstId, WorldFnId, WorldFormatError, WorldItemId, WorldOpaqueId,
-    key_hash, open_frame, seal_frame,
+    WorldResult, key_hash, open_frame, seal_frame,
 };
 use WorldFormatError::{Invalid, Overflow};
 
 const TAG: [u8; 8] = *b"BZWRLD01";
 const EMPTY: u32 = u32::MAX;
-
-type Result<T> = core::result::Result<T, WorldFormatError>;
 
 /// A borrowed fixed-stride column. Only the requested row is decoded.
 #[derive(Clone, Copy, Debug)]
@@ -205,11 +203,11 @@ impl<T: Wire, A: Allocator + Copy> Column<T, A> {
         TableView::new(&self.bytes)
     }
 
-    fn next(&self, len: usize) -> Result<(u32, u32)> {
+    fn next(&self, len: usize) -> WorldResult<(u32, u32)> {
         span(self.view().len() as usize, len, T::NAME)
     }
 
-    fn push(&mut self, row: T) -> Result<u32> {
+    fn push(&mut self, row: T) -> WorldResult<u32> {
         let (id, _) = self.next(1)?;
         row.write(&mut self.bytes);
         Ok(id)
@@ -222,22 +220,22 @@ impl<T: Wire, A: Allocator + Copy> Column<T, A> {
     }
 }
 
-fn span(start: usize, len: usize, section: &'static str) -> Result<(u32, u32)> {
+fn span(start: usize, len: usize, section: &'static str) -> WorldResult<(u32, u32)> {
     let start = u32::try_from(start).map_err(|_| Overflow(section))?;
     let len = u32::try_from(len).map_err(|_| Overflow(section))?;
     start.checked_add(len).ok_or(Overflow(section))?;
     Ok((start, len))
 }
 
-fn index_len(items: u32) -> Result<u32> {
+fn index_len(items: u32) -> WorldResult<u32> {
     items.checked_mul(2).and_then(u32::checked_next_power_of_two).ok_or(Overflow("item index"))
 }
 
-fn index_byte_len(slots: u32) -> Result<usize> {
+fn index_byte_len(slots: u32) -> WorldResult<usize> {
     (slots as usize).checked_mul(WorldItemId::WIDTH).ok_or(Overflow("item index"))
 }
 
-fn write_index(out: &mut [u8], slots: u32, outlines: TableView<'_, OutlineRow>) -> Result<()> {
+fn write_index(out: &mut [u8], slots: u32, outlines: TableView<'_, OutlineRow>) -> WorldResult<()> {
     let mask = slots - 1;
     for id in 0..outlines.len() {
         let key = ItemKey(outlines.at(id).item_key);
@@ -281,7 +279,7 @@ struct Directory<'a> {
 }
 
 impl<'a> Directory<'a> {
-    fn take(&mut self, width: usize, name: &'static str) -> Result<&'a [u8]> {
+    fn take(&mut self, width: usize, name: &'static str) -> WorldResult<&'a [u8]> {
         let (count, rest) = self.counts.split_at_checked(4).ok_or(Invalid("world directory"))?;
         self.counts = rest;
         let rows = u32::from_le_bytes(count.try_into().expect("count width"));
@@ -315,7 +313,7 @@ macro_rules! columns {
 
             /// Borrow the current stage's columns directly. Only appending outlines
             /// invalidates the lookup index. No frame is packed or hashed here.
-            pub fn view(&mut self) -> Result<CompiledWorldView<'_, ()>> {
+            pub fn view(&mut self) -> WorldResult<CompiledWorldView<'_, ()>> {
                 if self.index.is_empty() {
                     let outlines = self.outlines.view();
                     let slots = index_len(outlines.len())?;
@@ -335,7 +333,7 @@ macro_rules! columns {
                 Ok(view)
             }
 
-            pub fn finish_in(self, alloc: A) -> Result<CompiledWorldBuf<A>> {
+            pub fn finish_in(self, alloc: A) -> WorldResult<CompiledWorldBuf<A>> {
                 let slots = index_len(self.outlines.view().len())?;
                 let index_bytes = index_byte_len(slots)?;
                 let mut total = FRAME_LEN + DIRECTORY_LEN;
@@ -374,7 +372,7 @@ macro_rules! columns {
         }
 
         impl<'a> CompiledWorldView<'a> {
-            fn directory(bytes: &'a [u8], contents: &'a [u8]) -> Result<Self> {
+            fn directory(bytes: &'a [u8], contents: &'a [u8]) -> WorldResult<Self> {
                 let (counts, data) = contents.split_at_checked(DIRECTORY_LEN)
                     .ok_or(Invalid("world directory"))?;
                 let mut dir = Directory { counts, data };
@@ -417,28 +415,28 @@ columns! {
 }
 
 impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
-    pub fn push_outline(&mut self, row: OutlineRow) -> Result<WorldItemId> {
+    pub fn push_outline(&mut self, row: OutlineRow) -> WorldResult<WorldItemId> {
         let id = self.outlines.push(row)?;
         self.index.clear();
         Ok(WorldItemId(id))
     }
 
-    pub fn push_name(&mut self, row: NameRow) -> Result<WorldItemId> {
+    pub fn push_name(&mut self, row: NameRow) -> WorldResult<WorldItemId> {
         Ok(WorldItemId(self.names.push(row)?))
     }
 
-    pub fn push_head(&mut self, mut row: HeadRow, bytes: &[u8]) -> Result<WorldItemId> {
+    pub fn push_head(&mut self, mut row: HeadRow, bytes: &[u8]) -> WorldResult<WorldItemId> {
         (row.payload_off, row.payload_len) = span(self.payload.len(), bytes.len(), "head")?;
         let id = self.heads.push(row)?;
         self.payload.extend_from_slice(bytes);
         Ok(WorldItemId(id))
     }
 
-    pub fn push_adt(&mut self, row: AdtRow) -> Result<WorldAdtId> {
+    pub fn push_adt(&mut self, row: AdtRow) -> WorldResult<WorldAdtId> {
         Ok(WorldAdtId(self.adts.push(row)?))
     }
 
-    pub fn push_opaque(&mut self, mut row: OpaqueRow, bytes: &[u8]) -> Result<WorldOpaqueId> {
+    pub fn push_opaque(&mut self, mut row: OpaqueRow, bytes: &[u8]) -> WorldResult<WorldOpaqueId> {
         (row.hidden_ty_off, row.hidden_ty_len) =
             span(self.payload.len(), bytes.len(), "hidden type")?;
         let id = self.opaques.push(row)?;
@@ -446,7 +444,7 @@ impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
         Ok(WorldOpaqueId(id))
     }
 
-    pub fn push_const(&mut self, mut row: ConstRow, bytes: &[u8]) -> Result<WorldConstId> {
+    pub fn push_const(&mut self, mut row: ConstRow, bytes: &[u8]) -> WorldResult<WorldConstId> {
         (row.value_off, row.value_len) = span(self.payload.len(), bytes.len(), "const value")?;
         let id = self.consts.push(row)?;
         self.payload.extend_from_slice(bytes);
@@ -462,7 +460,7 @@ impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
         callees: &[CalleeRefRow],
         opaques: &[WorldOpaqueId],
         consts: &[WorldConstId],
-    ) -> Result<WorldFnId> {
+    ) -> WorldResult<WorldFnId> {
         (row.body_off, row.body_len) = span(self.payload.len(), bytes.len(), "checked body")?;
         (row.adt_start, row.adt_len) = self.fn_adt_refs.next(adts.len())?;
         (row.callee_start, row.callee_len) = self.fn_callee_refs.next(callees.len())?;
@@ -482,7 +480,7 @@ impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
         mut row: AirRow,
         bytes: &[u8],
         deps: &[WorldFnId],
-    ) -> Result<WorldFnId> {
+    ) -> WorldResult<WorldFnId> {
         (row.air_off, row.air_len) = span(self.payload.len(), bytes.len(), "AIR")?;
         (row.dep_start, row.dep_len) = self.air_dep_refs.next(deps.len())?;
         let id = self.air_bodies.push(row)?;
@@ -506,11 +504,11 @@ pub struct FnEmitView<'a> {
 }
 
 impl<'a> CompiledWorldView<'a> {
-    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
+    pub fn from_bytes(bytes: &'a [u8]) -> WorldResult<Self> {
         let view = Self::directory(bytes, open_frame(bytes, TAG)?)?;
         view.validate_rows()?;
         // Count plus reachability proves a bijection without allocating a visited set.
-        let mut occupied = 0;
+        let mut occupied = 0u32;
         for i in 0..view.index.len() {
             if view.index.at(i).0 != EMPTY {
                 occupied += 1;
@@ -620,7 +618,7 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
         })
     }
 
-    fn validate_rows(&self) -> Result<()> {
+    fn validate_rows(&self) -> WorldResult<()> {
         let items = self.outlines.len();
         let funcs = self.checked_bodies.len();
         let bytes = self.payload.len() as u32;
@@ -666,10 +664,10 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
             check_range(row.value_off, row.value_len, bytes, "const value")?;
             check_range(row.reloc_start, row.reloc_len, u32::MAX, "const relocations")?;
         }
-        let mut adts = 0;
-        let mut calls = 0;
-        let mut opaques = 0;
-        let mut consts = 0;
+        let mut adts = 0u32;
+        let mut calls = 0u32;
+        let mut opaques = 0u32;
+        let mut consts = 0u32;
         for i in 0..funcs {
             let row = self.checked_bodies.at(i);
             if row.fn_item >= items {
@@ -681,7 +679,7 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
             advance(&mut opaques, row.opaque_start, row.opaque_len, "opaque references")?;
             advance(&mut consts, row.const_start, row.const_len, "const references")?;
         }
-        let mut deps = 0;
+        let mut deps = 0u32;
         for i in 0..self.air_bodies.len() {
             let row = self.air_bodies.at(i);
             if i >= funcs || row.fn_id != i {
@@ -727,14 +725,14 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
     }
 }
 
-fn check_range(start: u32, len: u32, limit: u32, field: &'static str) -> Result<()> {
+fn check_range(start: u32, len: u32, limit: u32, field: &'static str) -> WorldResult<()> {
     if start > limit || len > limit - start {
         return Err(Invalid(field));
     }
     Ok(())
 }
 
-fn advance(next: &mut u32, start: u32, len: u32, field: &'static str) -> Result<()> {
+fn advance(next: &mut u32, start: u32, len: u32, field: &'static str) -> WorldResult<()> {
     if start != *next {
         return Err(Invalid(field));
     }

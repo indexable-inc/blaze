@@ -11401,7 +11401,10 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, '_, '_, 'n, '_> {
         self.freeze_depth.set(self.freeze_depth.get().saturating_add(1));
         let reset_guard = FreezeResetGuard { depth: &self.freeze_depth, reset: self.freeze_reset, exhausted: self.freeze_exhausted };
         let froze_res = {
-            let mut consts = crate::engine_head_consts::HeadConsts::new(self.tables.reading_into(self.evaluated), lazy.index, self.fb);
+            // The freezer has its own store. Expand constants there through the asking
+            // body's sources so its read log also covers includes in dependency heads.
+            let mut consts = crate::engine_head_consts::HeadConsts::new(self.tables.reading_into(self.evaluated), lazy.index, self.fb)
+                .with_sources(store.sources);
             let known = BodiesFlightKnown { names: self.names, heads: self.heads, flights: self.dep_flights };
             let mut freezer = SeededHeads::new(SeededHeadsOpts {
                 names: self.names,

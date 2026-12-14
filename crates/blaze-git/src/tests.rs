@@ -6,7 +6,7 @@ use std::format;
 use std::string::String as StdString;
 use std::vec::Vec as StdVec;
 
-use blaze_git_fetch::{Kind as ObjectKind, Oid};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
 use blaze_own::{
     Alloc, Vec,
     planted::{NoPlant, Planted},
@@ -89,7 +89,7 @@ impl MemRepo {
     }
 
     fn put_loose_object(&mut self, kind: ObjectKind, body: &[u8]) -> Oid {
-        let oid = Oid::of(kind, body);
+        let oid = oid_of(kind, body);
         let mut raw = StdVec::new();
         raw.extend_from_slice(kind.name().as_bytes());
         raw.push(b' ');
@@ -532,10 +532,10 @@ fn clean_repo_with_commit_graph_and_cache_tree_does_zero_lstats_and_zero_object_
     let alloc = test_alloc();
 
     let mut repo = MemRepo::new();
-    let blob_a = Oid::of(ObjectKind::Blob, b"hello\n");
-    let blob_b = Oid::of(ObjectKind::Blob, b"world\n");
-    let tree_oid = Oid::of(ObjectKind::Tree, &make_tree_body(&[(0o100644, "a.txt", blob_a), (0o100644, "b.txt", blob_b)]));
-    let commit_oid = Oid::of(ObjectKind::Commit, &make_commit_body(tree_oid, &[], 1_700_000_000));
+    let blob_a = oid_of(ObjectKind::Blob, b"hello\n");
+    let blob_b = oid_of(ObjectKind::Blob, b"world\n");
+    let tree_oid = oid_of(ObjectKind::Tree, &make_tree_body(&[(0o100644, "a.txt", blob_a), (0o100644, "b.txt", blob_b)]));
+    let commit_oid = oid_of(ObjectKind::Commit, &make_commit_body(tree_oid, &[], 1_700_000_000));
 
     repo.put_git("HEAD", b"ref: refs/heads/main\n", 100);
     repo.put_common("refs/heads/main", format!("{commit_oid}\n").as_bytes());
@@ -578,13 +578,13 @@ fn index_v4_conflicts_staged_modified_deleted_untracked_stashed_and_format() {
     let alloc = test_alloc();
 
     let mut repo = MemRepo::new();
-    let blob_keep = Oid::of(ObjectKind::Blob, b"keep");
-    let blob_mod_old = Oid::of(ObjectKind::Blob, b"old");
-    let blob_mod_new = Oid::of(ObjectKind::Blob, b"new_staged");
-    let blob_del_head = Oid::of(ObjectKind::Blob, b"gone_in_index");
-    let blob_add_idx = Oid::of(ObjectKind::Blob, b"added_in_index");
-    let blob_wt_mod = Oid::of(ObjectKind::Blob, b"before_wt_edit");
-    let blob_wt_del = Oid::of(ObjectKind::Blob, b"deleted_on_disk");
+    let blob_keep = oid_of(ObjectKind::Blob, b"keep");
+    let blob_mod_old = oid_of(ObjectKind::Blob, b"old");
+    let blob_mod_new = oid_of(ObjectKind::Blob, b"new_staged");
+    let blob_del_head = oid_of(ObjectKind::Blob, b"gone_in_index");
+    let blob_add_idx = oid_of(ObjectKind::Blob, b"added_in_index");
+    let blob_wt_mod = oid_of(ObjectKind::Blob, b"before_wt_edit");
+    let blob_wt_del = oid_of(ObjectKind::Blob, b"deleted_on_disk");
 
     let head_tree_body = make_tree_body(&[
         (0o100644, "dir/keep.txt", blob_keep),
@@ -702,17 +702,17 @@ fn ahead_behind_via_commit_graph_and_detached_peeled_tag() {
     let alloc = test_alloc();
 
     let mut repo = MemRepo::new();
-    let t = Oid::of(ObjectKind::Tree, &[]);
+    let t = oid_of(ObjectKind::Tree, &[]);
     // DAG:
     //   c0 <- c1 <- c2 (upstream)
     //          \<- c3 <- c4 <- c5 (head)
     // Expect: ahead = 3 (c3, c4, c5), behind = 1 (c2).
-    let c0 = Oid::of(ObjectKind::Commit, &make_commit_body(t, &[], 100));
-    let c1 = Oid::of(ObjectKind::Commit, &make_commit_body(t, &[c0], 200));
-    let c2 = Oid::of(ObjectKind::Commit, &make_commit_body(t, &[c1], 300));
-    let c3 = Oid::of(ObjectKind::Commit, &make_commit_body(t, &[c1], 350));
-    let c4 = Oid::of(ObjectKind::Commit, &make_commit_body(t, &[c3], 400));
-    let c5 = Oid::of(ObjectKind::Commit, &make_commit_body(t, &[c4], 500));
+    let c0 = oid_of(ObjectKind::Commit, &make_commit_body(t, &[], 100));
+    let c1 = oid_of(ObjectKind::Commit, &make_commit_body(t, &[c0], 200));
+    let c2 = oid_of(ObjectKind::Commit, &make_commit_body(t, &[c1], 300));
+    let c3 = oid_of(ObjectKind::Commit, &make_commit_body(t, &[c1], 350));
+    let c4 = oid_of(ObjectKind::Commit, &make_commit_body(t, &[c3], 400));
+    let c5 = oid_of(ObjectKind::Commit, &make_commit_body(t, &[c4], 500));
 
     let cg = build_commit_graph(&[
         (c0, t, StdVec::new(), 1, 100),
@@ -743,7 +743,7 @@ fn ahead_behind_via_commit_graph_and_detached_peeled_tag() {
 
     // Now test detached HEAD with peeled annotated tag in packed-refs!
     let mut repo2 = MemRepo::new();
-    let tag_obj = Oid::of(ObjectKind::Tag, b"tag body");
+    let tag_obj = oid_of(ObjectKind::Tag, b"tag body");
     repo2.put_git("HEAD", format!("{c5}\n").as_bytes(), 100);
     repo2.put_common("packed-refs", format!("# pack-refs with: peeled\n{tag_obj} refs/tags/v2.0.0\n^{c5}\n").as_bytes());
     repo2.put_common("objects/info/commit-graph", &cg);
@@ -759,9 +759,9 @@ fn rebase_progress_and_symlinks_and_bare_repo() {
     let alloc = test_alloc();
 
     let mut repo = MemRepo::new();
-    let link_oid = Oid::of(ObjectKind::Blob, b"../target");
-    let tree_oid = Oid::of(ObjectKind::Tree, &make_tree_body(&[(0o120000, "sym", link_oid)]));
-    let c0 = Oid::of(ObjectKind::Commit, &make_commit_body(tree_oid, &[], 100));
+    let link_oid = oid_of(ObjectKind::Blob, b"../target");
+    let tree_oid = oid_of(ObjectKind::Tree, &make_tree_body(&[(0o120000, "sym", link_oid)]));
+    let c0 = oid_of(ObjectKind::Commit, &make_commit_body(tree_oid, &[], 100));
     repo.put_common("objects/info/commit-graph", &build_commit_graph(&[(c0, tree_oid, StdVec::new(), 1, 100)]));
     repo.put_git("HEAD", format!("{c0}\n").as_bytes(), 100);
     repo.put_git("rebase-merge/msgnum", b"3\n", 100);
@@ -834,7 +834,7 @@ fn check_dag_refinement(tape: &Tape, plant: impl Planted<GitStatusPlant>) {
 
     let n = tape.int_in(2..=24, "commits") as usize;
     let use_graph = tape.coin("use commit-graph");
-    let t = Oid::of(ObjectKind::Tree, &[]);
+    let t = oid_of(ObjectKind::Tree, &[]);
 
     let mut repo = MemRepo::new();
     let mut oids = StdVec::with_capacity(n);
@@ -862,7 +862,7 @@ fn check_dag_refinement(tape: &Tape, plant: impl Planted<GitStatusPlant>) {
         let ts = 1_700_000_000 + (i as i64) * 10;
         let body = make_commit_body(t, &ps, ts);
         let oid = if use_graph {
-            Oid::of(ObjectKind::Commit, &body)
+            oid_of(ObjectKind::Commit, &body)
         } else {
             repo.put_loose_object(ObjectKind::Commit, &body)
         };
@@ -933,7 +933,7 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
 
     for (i, name) in names.iter().enumerate() {
         let base_bytes = format!("base_{i}_len");
-        let base_oid = Oid::of(ObjectKind::Blob, base_bytes.as_bytes());
+        let base_oid = oid_of(ObjectKind::Blob, base_bytes.as_bytes());
         tree_entries.push((0o100644, name.as_str(), base_oid));
 
         let kind = tape.below(5, "file state");
@@ -985,7 +985,7 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
                 // Staged modification (index differs from HEAD, worktree matches index).
                 tape.reached("staged edit");
                 let staged_bytes = format!("staged_content_{i}");
-                let staged_oid = Oid::of(ObjectKind::Blob, staged_bytes.as_bytes());
+                let staged_oid = oid_of(ObjectKind::Blob, staged_bytes.as_bytes());
                 idx_entries.push(RawIdxEntry {
                     path: name,
                     oid: staged_oid,
@@ -1001,7 +1001,7 @@ fn check_racy_and_status_oracle(tape: &Tape, plant: impl Planted<GitStatusPlant>
             _ => {
                 // Unmerged conflict (stages 2 & 3).
                 tape.reached("conflict");
-                let other_oid = Oid::of(ObjectKind::Blob, b"theirs");
+                let other_oid = oid_of(ObjectKind::Blob, b"theirs");
                 idx_entries.push(RawIdxEntry {
                     path: name,
                     oid: base_oid,
