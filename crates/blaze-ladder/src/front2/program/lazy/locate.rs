@@ -79,14 +79,7 @@ pub(super) struct LocalIndex<'n> {
 /// (`MemberWant::NameOnly`), directly testable with a counting spy.
 trait MemberCatalog<'n>: Copy {
     fn catalog_each_lang(self, krate: usize, each: &mut dyn FnMut(&'n str, LibKey));
-    fn catalog_each_item(self, krate: usize, each: &mut dyn FnMut(LibKey, LibKey)) -> bool;
-    fn catalog_each_item_kind(self, krate: usize, each: &mut dyn FnMut(LibKey, ItemKind, bool)) -> bool {
-        self.catalog_each_item(krate, &mut |lib, _module| {
-            if let Some(kind) = self.catalog_kind_of_item(lib) {
-                each(lib, kind, self.catalog_is_ctor(lib));
-            }
-        })
-    }
+    fn catalog_each_item_kind(self, krate: usize, each: &mut dyn FnMut(LibKey, ItemKind, bool)) -> bool;
     fn catalog_kind_of_item(self, key: LibKey) -> Option<ItemKind>;
     fn catalog_is_ctor(self, key: LibKey) -> bool;
     fn catalog_each_member_matching(
@@ -100,9 +93,6 @@ trait MemberCatalog<'n>: Copy {
 impl<'n, S: NamesSource<'n>> MemberCatalog<'n> for S {
     fn catalog_each_lang(self, krate: usize, each: &mut dyn FnMut(&'n str, LibKey)) {
         self.each_lang(krate, each);
-    }
-    fn catalog_each_item(self, krate: usize, each: &mut dyn FnMut(LibKey, LibKey)) -> bool {
-        self.each_item(krate, each)
     }
     fn catalog_each_item_kind(self, krate: usize, each: &mut dyn FnMut(LibKey, ItemKind, bool)) -> bool {
         self.each_item_kind(krate, each)
@@ -123,203 +113,106 @@ impl<'n, S: NamesSource<'n>> MemberCatalog<'n> for S {
     }
 }
 
-fn put_member_row<'n>(
-    rows: &mut Map<ItemKey, Option<MemberRow<'n>>, Alloc<'n>>,
-    key: ItemKey,
-    row: MemberRow<'n>,
-) {
-    match rows.get(&key) {
-        Some(Some(first)) if *first != row => {
-            rows.insert(key, None);
-        }
-        Some(_) => {}
-        None => {
-            rows.insert(key, Some(row));
-        }
-    }
-}
-
-/// Indexes one trait, impl, or constructor struct's member keys using `MemberWant::NameOnly`
-/// so pack `.rs` source files are never opened or outlined during member lookup.
-fn index_container_members<'n, C: MemberCatalog<'n>>(
+/// Deliver only keyed names. Neither a single probe nor an index build opens source files.
+fn each_member_key<'n, C: MemberCatalog<'n>>(
     catalog: C,
     container: LibKey,
-    kind: ItemKind,
-    rows: &mut Map<ItemKey, Option<MemberRow<'n>>, Alloc<'n>>,
+    mut put: impl FnMut(ItemKey, MemberRow<'n>),
 ) {
+    use crate::front2::source::MemberWant;
     let ck = checker_of(container);
-    if kind == ItemKind::Struct {
-        put_member_row(rows, member_key_of(ck, MemberKind::Ctor, ""), MemberRow { container, kind: MemberKind::Ctor, name: "" });
-        return;
-    }
     catalog.catalog_each_member_matching(
         container,
-        &mut |mkind, mname| {
-            if mname.is_some() && member_kind(mkind).is_some() {
-                crate::front2::source::MemberWant::NameOnly
+        &mut |kind, name| {
+            if name.is_some() && member_kind(kind).is_some() {
+                MemberWant::NameOnly
             } else {
-                crate::front2::source::MemberWant::Skip
+                MemberWant::Skip
             }
         },
         &mut |m| {
-            let (Some(name), Some(mk)) = (m.name, member_kind(m.kind)) else { return };
-            put_member_row(rows, member_key_of(ck, mk, name), MemberRow { container, kind: mk, name });
+            let (Some(name), Some(kind)) = (m.name, member_kind(m.kind)) else { return };
+            put(member_key_of(ck, kind, name), MemberRow { container, kind, name });
         },
     );
 }
 
-/// Builds a targeted [`MemberIndex`] over `krate`'s `#[lang]` containers alone (traits, impls,
-/// and constructor structs) using `MemberWant::NameOnly`, avoiding a full `each_item` scan of
-/// large crates like `core` when resolving lang trait methods such as `PartialEq::eq`.
-fn build_lang_member_index<'n, C: MemberCatalog<'n>>(
-    catalog: C,
-    krate: usize,
-    alloc: Alloc<'n>,
-) -> MemberIndex<'n> {
-    let mut containers = Covariant::new(CapVec::new(), alloc);
-    catalog.catalog_each_lang(krate, &mut |_name, lib| match catalog.catalog_kind_of_item(lib) {
-        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => with alloc = alloc { containers.push((lib, kind)) },
-        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => with alloc = alloc { containers.push((lib, ItemKind::Struct)) },
-        _ => {}
-    });
-    let mut rows = Map::new_in(alloc);
-    for &(container, kind) in containers.iter() {
-        index_container_members(catalog, container, kind, &mut rows);
-    }
-    MemberIndex { rows, containers: u32::try_from(containers.len()).unwrap_or(u32::MAX) }
-}
-
-/// Builds the full crate-wide [`MemberIndex`] for `krate` using `MemberWant::NameOnly` (zero
-/// file text reads / zero pack file outlines) in `alloc`.
-fn build_crate_member_index<'n, C: MemberCatalog<'n>>(
-    catalog: C,
-    krate: usize,
-    alloc: Alloc<'n>,
-) -> Option<MemberIndex<'n>> {
-    let mut containers = Covariant::new(CapVec::new(), alloc);
-    let listed = catalog.catalog_each_item_kind(krate, &mut |lib, kind, is_ctor| match kind {
-        ItemKind::Trait | ItemKind::Impl => with alloc = alloc { containers.push((lib, kind)) },
-        ItemKind::Struct if is_ctor => with alloc = alloc { containers.push((lib, ItemKind::Struct)) },
-        _ => {}
-    });
-    if !listed {
-        return None;
-    }
-    let mut rows = Map::new_in(alloc);
-    for &(container, kind) in containers.iter() {
-        index_container_members(catalog, container, kind, &mut rows);
-    }
-    Some(MemberIndex { rows, containers: u32::try_from(containers.len()).unwrap_or(u32::MAX) })
-}
-
-/// Builds a shared [`super::shared::SharedMemberIndex`] over `krate`'s `#[lang]` containers alone.
-fn build_shared_lang_member_index<'n, C: MemberCatalog<'n>>(
-    catalog: C,
-    krate: usize,
-    scratch: Alloc<'n>,
-    shared: blaze_own::SharedAlloc<'static>,
-) -> super::shared::SharedMemberIndex {
-    let mut containers = Covariant::new(CapVec::new(), scratch);
-    catalog.catalog_each_lang(krate, &mut |_name, lib| match catalog.catalog_kind_of_item(lib) {
-        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => with alloc = scratch { containers.push((lib, kind)) },
-        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => with alloc = scratch { containers.push((lib, ItemKind::Struct)) },
-        _ => {}
-    });
-    let mut ix = super::shared::SharedMemberIndex::new_in(u32::try_from(containers.len()).unwrap_or(u32::MAX), shared);
-    for &(container, kind) in containers.iter() {
-        let ck = checker_of(container);
-        if kind == ItemKind::Struct {
-            ix.put(member_key_of(ck, MemberKind::Ctor, ""), container, MemberKind::Ctor, "");
-            continue;
-        }
-        catalog.catalog_each_member_matching(
-            container,
-            &mut |mkind, mname| {
-                if mname.is_some() && member_kind(mkind).is_some() {
-                    crate::front2::source::MemberWant::NameOnly
-                } else {
-                    crate::front2::source::MemberWant::Skip
-                }
-            },
-            &mut |m| {
-                let (Some(name), Some(mk)) = (m.name, member_kind(m.kind)) else { return };
-                ix.put(member_key_of(ck, mk, name), container, mk, name);
-            },
-        );
-    }
-    ix
-}
-
-/// Builds the full crate-wide shared [`super::shared::SharedMemberIndex`] for `krate` using
-/// `MemberWant::NameOnly` (zero source file opens / zero outlines).
-fn build_shared_crate_member_index<'n, C: MemberCatalog<'n>>(
-    catalog: C,
-    krate: usize,
-    scratch: Alloc<'n>,
-    shared: blaze_own::SharedAlloc<'static>,
-) -> Option<super::shared::SharedMemberIndex> {
-    let mut containers = Covariant::new(CapVec::new(), scratch);
-    let listed = catalog.catalog_each_item_kind(krate, &mut |lib, kind, is_ctor| match kind {
-        ItemKind::Trait | ItemKind::Impl => with alloc = scratch { containers.push((lib, kind)) },
-        ItemKind::Struct if is_ctor => with alloc = scratch { containers.push((lib, ItemKind::Struct)) },
-        _ => {}
-    });
-    if !listed {
-        return None;
-    }
-    let mut ix = super::shared::SharedMemberIndex::new_in(u32::try_from(containers.len()).unwrap_or(u32::MAX), shared);
-    for &(container, kind) in containers.iter() {
-        let ck = checker_of(container);
-        if kind == ItemKind::Struct {
-            ix.put(member_key_of(ck, MemberKind::Ctor, ""), container, MemberKind::Ctor, "");
-            continue;
-        }
-        catalog.catalog_each_member_matching(
-            container,
-            &mut |mkind, mname| {
-                if mname.is_some() && member_kind(mkind).is_some() {
-                    crate::front2::source::MemberWant::NameOnly
-                } else {
-                    crate::front2::source::MemberWant::Skip
-                }
-            },
-            &mut |m| {
-                let (Some(name), Some(mk)) = (m.name, member_kind(m.kind)) else { return };
-                ix.put(member_key_of(ck, mk, name), container, mk, name);
-            },
-        );
-    }
-    Some(ix)
-}
-
-/// Probes a single trait/impl container for `target` using `MemberWant::NameOnly`.
 fn probe_container_member<'n, C: MemberCatalog<'n>>(
     catalog: C,
     container: LibKey,
     target: ItemKey,
 ) -> Option<MemberRow<'n>> {
-    let ck = checker_of(container);
     let mut found = None;
-    catalog.catalog_each_member_matching(
-        container,
-        &mut |mkind, mname| {
-            if mname.is_some() && member_kind(mkind).is_some() {
-                crate::front2::source::MemberWant::NameOnly
-            } else {
-                crate::front2::source::MemberWant::Skip
-            }
-        },
-        &mut |m| {
-            if found.is_some() {
-                return;
-            }
-            let (Some(name), Some(mk)) = (m.name, member_kind(m.kind)) else { return };
-            if member_key_of(ck, mk, name) == target {
-                found = Some(MemberRow { container, kind: mk, name });
-            }
-        },
-    );
+    each_member_key(catalog, container, |key, row| {
+        if key == target && found.is_none() {
+            found = Some(row);
+        }
+    });
     found
+}
+
+// Collect before reading members so the source never has to reenter its item iterator.
+type Containers<'n> = Covariant<'n, CapVec<(LibKey, ItemKind)>>;
+
+fn lang_containers<'n, C: MemberCatalog<'n>>(catalog: C, krate: usize, alloc: Alloc<'n>) -> Containers<'n> {
+    let mut containers = Covariant::new(CapVec::new(), alloc);
+    catalog.catalog_each_lang(krate, &mut |_, lib| match catalog.catalog_kind_of_item(lib) {
+        Some(kind @ (ItemKind::Trait | ItemKind::Impl)) => with alloc = alloc { containers.push((lib, kind)) },
+        Some(ItemKind::Struct) if catalog.catalog_is_ctor(lib) => with alloc = alloc { containers.push((lib, ItemKind::Struct)) },
+        _ => {}
+    });
+    containers
+}
+
+fn crate_containers<'n, C: MemberCatalog<'n>>(catalog: C, krate: usize, alloc: Alloc<'n>) -> Option<Containers<'n>> {
+    let mut containers = Covariant::new(CapVec::new(), alloc);
+    let listed = catalog.catalog_each_item_kind(krate, &mut |lib, kind, ctor| {
+        if matches!(kind, ItemKind::Trait | ItemKind::Impl) || (kind == ItemKind::Struct && ctor) {
+            with alloc = alloc { containers.push((lib, kind)) }
+        }
+    });
+    listed.then_some(containers)
+}
+
+fn index_members<'n, C: MemberCatalog<'n>>(
+    catalog: C,
+    containers: Containers<'n>,
+    mut put: impl FnMut(ItemKey, MemberRow<'n>),
+) {
+    for &(container, kind) in containers.iter() {
+        if kind == ItemKind::Struct {
+            let key = member_key_of(checker_of(container), MemberKind::Ctor, "");
+            put(key, MemberRow { container, kind: MemberKind::Ctor, name: "" });
+        } else {
+            each_member_key(catalog, container, &mut put);
+        }
+    }
+}
+
+fn member_index<'n, C: MemberCatalog<'n>>(
+    catalog: C,
+    containers: Containers<'n>,
+    alloc: Alloc<'n>,
+) -> MemberIndex<'n> {
+    let count = u32::try_from(containers.len()).unwrap_or(u32::MAX);
+    let mut rows = Map::new_in(alloc);
+    index_members(catalog, containers, |key, row| match rows.get(&key) {
+        Some(Some(first)) if *first != row => { rows.insert(key, None); }
+        Some(_) => {}
+        None => { rows.insert(key, Some(row)); }
+    });
+    MemberIndex { rows, containers: count }
+}
+
+fn shared_member_index<'n, C: MemberCatalog<'n>>(
+    catalog: C,
+    containers: Containers<'n>,
+    alloc: blaze_own::SharedAlloc<'static>,
+) -> super::shared::SharedMemberIndex {
+    let count = u32::try_from(containers.len()).unwrap_or(u32::MAX);
+    let mut ix = super::shared::SharedMemberIndex::new_in(count, alloc);
+    index_members(catalog, containers, |key, row| ix.put(key, row.container, row.kind, row.name));
+    ix
 }
 
 /// A body the search lowers: a free fn's (its library key), a member fn's (its checker key),
@@ -336,7 +229,36 @@ struct Searched<'n> {
     name: &'n str,
 }
 
+type SharedIndex = std::sync::Arc<super::shared::SharedMemberIndex, blaze_own::SharedAlloc<'static>>;
+
+// A shared row borrows its index's name buffer. Keep the index alive through filing.
+enum SharedSearch<'n> {
+    Loaded(MemberRow<'n>),
+    Indexed(SharedIndex),
+}
+
+impl SharedSearch<'_> {
+    fn get(&self, key: ItemKey) -> Option<Option<MemberRow<'_>>> {
+        match self {
+            Self::Loaded(row) => Some(Some(*row)),
+            Self::Indexed(ix) => ix.get(key).map(|hit| {
+                hit.map(|(container, kind, name)| MemberRow { container, kind, name })
+            }),
+        }
+    }
+}
+
+pub(super) fn key_crate<'n, S: NamesSource<'n>>(names: S, key: ItemKey) -> Option<usize> {
+    let mut whole = [0; 32];
+    whole.get_mut(..16)?.copy_from_slice(&key.0.to_be_bytes());
+    names.crate_of(LibKey(blaze_ids::ContentId(whole)))
+}
+
 impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
+    fn known_key(&self, key: ItemKey) -> bool {
+        self.front.keys.origin(key).is_some() || self.front.keys.library_in(self.front.names, key).is_some()
+    }
+
     /// Hints the cold lookup of a body-local item `key` (`LibKey::INNER` set) by lowering each
     /// hinted enclosing body in `enclosers` (outermost first) until `key` is filed in
     /// `self.front.keys`. Used by parallel `CodePool` workers (and partial-warm serial runs)
@@ -350,11 +272,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if key.0.to_be_bytes()[8] & LibKey::INNER == 0 {
             return;
         }
-        if self.front.keys.origin(key).is_some() || self.front.keys.library_in(self.front.names, key).is_some() {
-            return;
-        }
         for &encloser in enclosers {
-            if self.front.keys.origin(key).is_some() || self.front.keys.library_in(self.front.names, key).is_some() {
+            if self.known_key(key) {
                 return;
             }
             if self.store.locals.body(encloser).is_some() {
@@ -385,233 +304,143 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// method key (where `BodyWorld::assoc_parent_once` would return `Ok(None)` and silently
     /// resolve a trait method with a default body—such as `core::ops::Drop::drop`—to itself
     /// instead of selecting the ADT's `impl Drop`).
-    pub(super) fn ensure_member_origin(&self, key: ItemKey) {
-        if self.front.keys.origin(key).is_some() || self.front.keys.library_in(self.front.names, key).is_some() {
-            return;
+    pub(super) fn ensure_member_origin(&self, key: ItemKey) -> Result<(), LazyRefusal> {
+        if self.known_key(key) {
+            return Ok(());
         }
         let names = self.front.names;
-        let mut whole = [0u8; 32];
-        if let Some(head) = whole.get_mut(..16) {
-            head.copy_from_slice(&key.0.to_be_bytes());
-        }
-        let Some(krate) = names.crate_of(LibKey(blaze_ids::ContentId(whole))) else {
-            return;
+        let Some(krate) = key_crate(names, key) else {
+            return Ok(());
         };
-        let file_parts = |container_lib: LibKey, kind: MemberKind, name: &str| {
-            if let Ok(container) = self.front.keys.item(container_lib)
-                && self.front.keys.member(container, kind, name).is_ok()
-            {}
-        };
-        if let Some(shared) = self.shared()
-            && let Some(crate_key) = names.crate_key(krate)
-        {
-            if let Some(shared_ix) = shared.get_crate_members(crate_key) {
-                if let Some(Some((container, kind, name))) = shared_ix.get(key) {
-                    file_parts(container, kind, name);
-                }
-                return;
+        if let Some(search) = self.shared_search(key, krate) {
+            let hit = search?;
+            if let Some(found) = hit.get(key) {
+                return self.file_indexed_member(key, krate, found);
             }
-            let lang_ix = match shared.get_lang_members(crate_key) {
-                Some(ix) => ix,
-                None => {
-                    let built = build_shared_lang_member_index(names, krate, self.alloc, shared.alloc());
-                    shared.put_lang_members(crate_key, built)
-                }
-            };
-            if let Some(found) = lang_ix.get(key) {
-                if let Some((container, kind, name)) = found {
-                    file_parts(container, kind, name);
-                }
-                return;
-            }
-            if let Some(row) = self.probe_loaded_containers(key) {
-                file_parts(row.container, row.kind, row.name);
-                return;
-            }
-            if let Ok(shared_ix) = shared.get_or_build_crate_members(crate_key, || {
-                build_shared_crate_member_index(names, krate, self.alloc, shared.alloc()).ok_or(())
-            }) && let Some(Some((container, kind, name))) = shared_ix.get(key)
-            {
-                file_parts(container, kind, name);
-            }
-            return;
+            return Ok(());
         }
-        if let Some(found) = self.member_rows.get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
-            if let Some(row) = found {
-                file_parts(row.container, row.kind, row.name);
+        for cache in [&self.member_rows, &self.lang_member_rows] {
+            if let Some(found) = cache.get(&krate).and_then(|ix| ix.rows.get(&key)) {
+                return self.file_indexed_member(key, krate, *found);
             }
-            return;
-        }
-        if let Some(found) = self.lang_member_rows.get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
-            if let Some(row) = found {
-                file_parts(row.container, row.kind, row.name);
-            }
-            return;
         }
         if let Some(row) = self.probe_loaded_containers(key) {
-            file_parts(row.container, row.kind, row.name);
-            return;
+            return self.file_member(key, row);
         }
-        let mut lang_hit: Option<MemberRow<'n>> = None;
-        names.each_lang(krate, &mut |_name, lib| {
-            if lang_hit.is_some() {
-                return;
+        let probe = |lib, kind, ctor| match kind {
+            ItemKind::Trait | ItemKind::Impl => probe_container_member(names, lib, key),
+            ItemKind::Struct if ctor && member_key_of(checker_of(lib), MemberKind::Ctor, "") == key => {
+                Some(MemberRow { container: lib, kind: MemberKind::Ctor, name: "" })
             }
-            match names.kind_of_item(lib) {
-                Some(ItemKind::Trait | ItemKind::Impl) => {
-                    lang_hit = probe_container_member(names, lib, key);
-                }
-                Some(ItemKind::Struct) if names.is_ctor(lib) && member_key_of(checker_of(lib), MemberKind::Ctor, "") == key => {
-                    lang_hit = Some(MemberRow { container: lib, kind: MemberKind::Ctor, name: "" });
-                }
-                _ => {}
+            _ => None,
+        };
+        let mut hit = None;
+        names.each_lang(krate, &mut |_, lib| {
+            if hit.is_none() && let Some(kind) = names.kind_of_item(lib) {
+                hit = probe(lib, kind, kind == ItemKind::Struct && names.is_ctor(lib));
             }
         });
-        if let Some(row) = lang_hit {
-            file_parts(row.container, row.kind, row.name);
-            return;
-        }
-        let mut crate_hit: Option<MemberRow<'n>> = None;
-        if names.each_item_kind(krate, &mut |lib, kind, is_ctor| {
-            if crate_hit.is_some() {
-                return;
+        if hit.is_none() && !names.each_item_kind(krate, &mut |lib, kind, ctor| {
+            if hit.is_none() {
+                hit = probe(lib, kind, ctor);
             }
-            match kind {
-                ItemKind::Trait | ItemKind::Impl => {
-                    crate_hit = probe_container_member(names, lib, key);
-                }
-                ItemKind::Struct if is_ctor && member_key_of(checker_of(lib), MemberKind::Ctor, "") == key => {
-                    crate_hit = Some(MemberRow { container: lib, kind: MemberKind::Ctor, name: "" });
-                }
-                _ => {}
-            }
-        }) && let Some(row) = crate_hit
-        {
-            file_parts(row.container, row.kind, row.name);
+        }) {
+            return Err(self.unlisted_crate(krate));
         }
+        if let Some(row) = hit {
+            self.file_member(key, row)?;
+        }
+        Ok(())
+    }
+
+    fn file_indexed_member(&self, key: ItemKey, krate: usize, found: Option<MemberRow<'_>>) -> Result<(), LazyRefusal> {
+        let row = found.ok_or_else(|| LazyRefusal::NotFound {
+            key, krate: self.crate_shown(krate), searched: Box::from("two members of its crate are keyed alike (rule 21)"),
+        })?;
+        self.file_member(key, row)
     }
 
     /// Files `key` in the key map from the records (module docs), or refuses naming what was
     /// searched. `Ok` when the key map already knows it or the names source finds its row.
     pub(super) fn locate(&mut self, key: ItemKey) -> Result<(), LazyRefusal> {
-        if self.front.keys.origin(key).is_some() || self.front.keys.library_in(self.front.names, key).is_some() {
+        if self.known_key(key) {
             return Ok(());
         }
         let names = self.front.names;
-        let mut whole = [0u8; 32];
-        if let Some(head) = whole.get_mut(..16) {
-            head.copy_from_slice(&key.0.to_be_bytes());
-        }
-        let Some(krate) = names.crate_of(LibKey(blaze_ids::ContentId(whole))) else {
+        let Some(krate) = key_crate(names, key) else {
             return Err(LazyRefusal::NotFound { key, krate: Box::from("no crate of the program"), searched: Box::from("its key's crate prefix is no crate's of the program") });
         };
-        // Fast path: when a command-wide `SharedLazyFront` is attached, consult its crate-wide
-        // and lang-container member indexes shared across all workers (built at most once per
-        // crate across all 128 workers and worker epochs).
-        if let Some(shared) = self.shared()
-            && let Some(crate_key) = names.crate_key(krate)
-        {
-            if let Some(shared_ix) = shared.get_crate_members(crate_key) {
-                if let Some(found) = shared_ix.get(key) {
-                    let Some((container, kind, name)) = found else {
-                        return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: Box::from("two members of its crate are keyed alike (rule 21)") });
-                    };
-                    return self.file_member_parts(key, container, kind, name);
+        let (members, containers) = if let Some(search) = self.shared_search(key, krate) {
+            let search = search?;
+            match search {
+                SharedSearch::Loaded(row) => return self.file_member(key, row),
+                SharedSearch::Indexed(ref ix) => {
+                    if let Some(found) = search.get(key) {
+                        return self.file_indexed_member(key, krate, found);
+                    }
+                    (ix.len(), ix.containers)
                 }
-                let rows = format!("its item, module and variant rows; the {} members' keys of its {} traits, impls and tuple or unit structs", shared_ix.len(), shared_ix.containers);
-                let inner = key.0.to_be_bytes()[8] & LibKey::INNER != 0;
-                if !inner {
-                    return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: format!("{rows}; not an item declared in a body (its key's inner bit is clear)").into_boxed_str() });
-                }
-                return self.locate_local(key, krate, &rows);
             }
-            let lang_ix = match shared.get_lang_members(crate_key) {
-                Some(ix) => ix,
-                None => {
-                    let built = build_shared_lang_member_index(names, krate, self.alloc, shared.alloc());
-                    shared.put_lang_members(crate_key, built)
-                }
-            };
-            if let Some(found) = lang_ix.get(key) {
-                let Some((container, kind, name)) = found else {
-                    return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: Box::from("two members of its crate are keyed alike (rule 21)") });
-                };
-                return self.file_member_parts(key, container, kind, name);
+        } else {
+            if !self.member_rows.contains_key(&krate)
+                && let Some(found) = self.probe_fast_member(key, krate)
+            {
+                return self.file_indexed_member(key, krate, found);
             }
-            if let Some(row) = self.probe_loaded_containers(key) {
-                return self.file_member(key, row);
+            let containers = self.member_index(krate)?;
+            let ix = self.member_rows.get(&krate).ok_or_else(|| self.unlisted_crate(krate))?;
+            if let Some(found) = ix.rows.get(&key) {
+                return self.file_indexed_member(key, krate, *found);
             }
-            let Some(shared_ix) = self.shared_crate_member_index(krate)? else {
-                return Err(LazyRefusal::Unanswered { question: "each_item", item: self.crate_shown(krate) });
-            };
-            if let Some(found) = shared_ix.get(key) {
-                let Some((container, kind, name)) = found else {
-                    return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: Box::from("two members of its crate are keyed alike (rule 21)") });
-                };
-                return self.file_member_parts(key, container, kind, name);
-            }
-            let rows = format!("its item, module and variant rows; the {} members' keys of its {} traits, impls and tuple or unit structs", shared_ix.len(), shared_ix.containers);
-            let inner = key.0.to_be_bytes()[8] & LibKey::INNER != 0;
-            if !inner {
-                return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: format!("{rows}; not an item declared in a body (its key's inner bit is clear)").into_boxed_str() });
-            }
-            return self.locate_local(key, krate, &rows);
-        }
-        // Fast path: if the full crate index is already cached, check it; otherwise probe `#[lang]`
-        // containers and already-loaded store containers (with `MemberWant::NameOnly`, zero file
-        // text reads and zero `each_item` scan) before falling back to a crate-wide member index.
-        if let Some(found) = self.member_rows.get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
-            let Some(row) = found else {
-                return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: Box::from("two members of its crate are keyed alike (rule 21)") });
-            };
-            return self.file_member(key, row);
-        }
-        if !self.member_rows.contains_key(&krate)
-            && let Some(found) = self.probe_fast_member(key, krate)
-        {
-            let Some(row) = found else {
-                return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: Box::from("two members of its crate are keyed alike (rule 21)") });
-            };
-            return self.file_member(key, row);
-        }
-        // A member (its key's eighth byte is a hash byte, so its inner bit says nothing).
-        let containers = self.member_index(krate)?;
-        if let Some(found) = self.member_rows.get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
-            let Some(row) = found else {
-                return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: Box::from("two members of its crate are keyed alike (rule 21)") });
-            };
-            return self.file_member(key, row);
-        }
-        let rows = format!("its item, module and variant rows; the {} members' keys of its {containers} traits, impls and tuple or unit structs", self.member_rows.get(&krate).map_or(0, |ix| ix.rows.len()));
-        let inner = key.0.to_be_bytes()[8] & LibKey::INNER != 0;
-        if !inner {
+            (ix.rows.len(), containers)
+        };
+        // A member's eighth byte is a hash byte. Only check the inner bit after ruling it out.
+        let rows = format!("its item, module and variant rows; the {members} members' keys of its {containers} traits, impls and tuple or unit structs");
+        if key.0.to_be_bytes()[8] & LibKey::INNER == 0 {
             return Err(LazyRefusal::NotFound { key, krate: self.crate_shown(krate), searched: format!("{rows}; not an item declared in a body (its key's inner bit is clear)").into_boxed_str() });
         }
         self.locate_local(key, krate, &rows)
     }
 
-    /// Returns the shared crate-wide [`super::shared::SharedMemberIndex`] for `krate` when a
-    /// [`super::shared::SharedLazyFront`] is attached, building and publishing it once on miss
-    /// under singleflight protection so parallel workers never thundering-herd `core`.
-    pub(super) fn shared_crate_member_index(
-        &mut self,
-        krate: usize,
-    ) -> Result<Option<std::sync::Arc<super::shared::SharedMemberIndex, blaze_own::SharedAlloc<'static>>>, LazyRefusal> {
-        let Some(shared) = self.shared() else {
-            return Ok(None);
-        };
-        let Some(crate_key) = self.front.names.crate_key(krate) else {
-            return Ok(None);
-        };
+    fn unlisted_crate(&self, krate: usize) -> LazyRefusal {
+        LazyRefusal::Unanswered { question: "each_item", item: self.crate_shown(krate) }
+    }
+
+    /// An existing complete index is decisive. Otherwise try lang and loaded containers
+    /// before asking a single worker to enumerate the crate.
+    fn shared_search(&self, key: ItemKey, krate: usize) -> Option<Result<SharedSearch<'n>, LazyRefusal>> {
+        let shared = self.shared()?;
         let names = self.front.names;
-        let scratch = self.alloc;
-        let shared_alloc = shared.alloc();
-        let ix = shared
-            .get_or_build_crate_members(crate_key, || {
-                build_shared_crate_member_index(names, krate, scratch, shared_alloc).ok_or(())
-            })
-            .map_err(|()| LazyRefusal::Unanswered { question: "each_item", item: self.crate_shown(krate) })?;
-        Ok(Some(ix))
+        let crate_key = names.crate_key(krate)?;
+        if let Some(ix) = shared.get_crate_members(crate_key) {
+            return Some(Ok(SharedSearch::Indexed(ix)));
+        }
+        let lang = shared.get_lang_members(crate_key).unwrap_or_else(|| {
+            let containers = lang_containers(names, krate, self.alloc);
+            shared.put_lang_members(crate_key, shared_member_index(names, containers, shared.alloc()))
+        });
+        if lang.get(key).is_some() {
+            return Some(Ok(SharedSearch::Indexed(lang)));
+        }
+        if let Some(row) = self.probe_loaded_containers(key) {
+            return Some(Ok(SharedSearch::Loaded(row)));
+        }
+        Some(self.full_index(&shared, krate, crate_key).map(SharedSearch::Indexed))
+    }
+
+    fn full_index(&self, shared: &SharedLazyFront, krate: usize, crate_key: blaze_id::CrateItemKey) -> Result<SharedIndex, LazyRefusal> {
+        let names = self.front.names;
+        let alloc = self.alloc;
+        shared.get_or_build_crate_members(crate_key, || {
+            let containers = crate_containers(names, krate, alloc).ok_or(())?;
+            Ok(shared_member_index(names, containers, shared.alloc()))
+        }).map_err(|()| self.unlisted_crate(krate))
+    }
+
+    pub(super) fn shared_crate_member_index(&self, krate: usize) -> Result<Option<SharedIndex>, LazyRefusal> {
+        let Some(shared) = self.shared() else { return Ok(None) };
+        let Some(crate_key) = self.front.names.crate_key(krate) else { return Ok(None) };
+        self.full_index(&shared, krate, crate_key).map(Some)
     }
 
     /// Probes already-loaded `store.maps.traits` / `store.impls` matching `key`'s crate prefix.
@@ -645,7 +474,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn probe_fast_member(&mut self, key: ItemKey, krate: usize) -> Option<Option<MemberRow<'n>>> {
         let names = self.front.names;
         if !self.lang_member_rows.contains_key(&krate) {
-            let ix = build_lang_member_index(names, krate, self.alloc);
+            let ix = member_index(names, lang_containers(names, krate, self.alloc), self.alloc);
             self.lang_member_rows.insert(krate, ix);
         }
         if let Some(found) = self.lang_member_rows.get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
@@ -671,20 +500,19 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if let Some(ix) = self.member_rows.get(&krate) {
             return Ok(ix.containers);
         }
-        let Some(ix) = build_crate_member_index(self.front.names, krate, self.alloc) else {
-            return Err(LazyRefusal::Unanswered { question: "each_item", item: self.crate_shown(krate) });
+        let names = self.front.names;
+        let Some(containers) = crate_containers(names, krate, self.alloc) else {
+            return Err(self.unlisted_crate(krate));
         };
+        let ix = member_index(names, containers, self.alloc);
         let n = ix.containers;
         self.member_rows.insert(krate, ix);
         Ok(n)
     }
 
     /// Files the member `row` asked for as `key`: its container as an item, then the member.
-    fn file_member(&mut self, key: ItemKey, row: MemberRow<'n>) -> Result<(), LazyRefusal> {
-        self.file_member_parts(key, row.container, row.kind, row.name)
-    }
-
-    fn file_member_parts(&mut self, key: ItemKey, container_lib: LibKey, kind: MemberKind, name: &str) -> Result<(), LazyRefusal> {
+    fn file_member(&self, key: ItemKey, row: MemberRow<'_>) -> Result<(), LazyRefusal> {
+        let MemberRow { container: container_lib, kind, name } = row;
         let clash = |c: crate::front2::keys::KeyClash| LazyRefusal::Head { item: format!("{container_lib:x}").into_boxed_str(), why: format!("{c}").into_boxed_str() };
         let container = self.front.keys.item(container_lib).map_err(clash)?;
         let filed = self.front.keys.member(container, kind, name).map_err(clash)?;
@@ -731,7 +559,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             _ => {}
         });
         if !listed {
-            return Err(LazyRefusal::Unanswered { question: "each_item", item: self.crate_shown(krate) });
+            return Err(self.unlisted_crate(krate));
         }
         let mut matching_names = Covariant::new(CapVec::new(), alloc);
         for &container in containers.iter() {
@@ -1028,10 +856,10 @@ mod locate_tests {
             }
         }
 
-        fn catalog_each_item(self, _krate: usize, each: &mut dyn FnMut(LibKey, LibKey)) -> bool {
+        fn catalog_each_item_kind(self, _krate: usize, each: &mut dyn FnMut(LibKey, ItemKind, bool)) -> bool {
             self.each_item_calls.set(self.each_item_calls.get() + 1);
             for c in self.containers {
-                each(c.lib, LibKey(blaze_ids::ContentId([0; 32])));
+                each(c.lib, c.kind, c.ctor);
             }
             true
         }
@@ -1091,14 +919,7 @@ mod locate_tests {
     }
 
     #[test]
-    fn member_lookup_uses_name_only_and_lang_fast_path_skips_each_item() {
-        let partial_eq = LibKey(blaze_ids::ContentId([0x11; 32]));
-        let other_impl = LibKey(blaze_ids::ContentId([0x22; 32]));
-        let tuple_struct = LibKey(blaze_ids::ContentId([0x33; 32]));
-        let eq_member = LibKey(blaze_ids::ContentId([0x41; 32]));
-        let mac_member = LibKey(blaze_ids::ContentId([0x42; 32]));
-        let push_member = LibKey(blaze_ids::ContentId([0x43; 32]));
-
+    fn member_lookup_uses_name_only_and_lang_fast_path_skips_each_item() -> Result<(), &'static str> {
         const EQ_MEMBERS: [SpyMember; 2] = [
             SpyMember { key: LibKey(blaze_ids::ContentId([0x41; 32])), kind: ItemKind::Function, name: Some("eq") },
             SpyMember { key: LibKey(blaze_ids::ContentId([0x42; 32])), kind: ItemKind::MacroCall, name: None },
@@ -1106,7 +927,9 @@ mod locate_tests {
         const IMPL_MEMBERS: [SpyMember; 1] = [
             SpyMember { key: LibKey(blaze_ids::ContentId([0x43; 32])), kind: ItemKind::Function, name: Some("push") },
         ];
-        let _ = (eq_member, mac_member, push_member);
+        let partial_eq = LibKey(blaze_ids::ContentId([0x11; 32]));
+        let other_impl = LibKey(blaze_ids::ContentId([0x22; 32]));
+        let tuple_struct = LibKey(blaze_ids::ContentId([0x33; 32]));
         let containers = [
             SpyContainer { lib: partial_eq, kind: ItemKind::Trait, lang: Some("eq"), ctor: false, members: &EQ_MEMBERS },
             SpyContainer { lib: other_impl, kind: ItemKind::Impl, lang: None, ctor: false, members: &IMPL_MEMBERS },
@@ -1116,7 +939,7 @@ mod locate_tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         // 1. Targeted lang fast path resolves `PartialEq::eq` with 0 `each_item` calls and 0 `WithText` calls!
-        let lang_ix = build_lang_member_index(&spy, 0, alloc);
+        let lang_ix = member_index(&spy, lang_containers(&spy, 0, alloc), alloc);
         let eq_key = member_key_of(checker_of(partial_eq), MemberKind::Fn, "eq");
         assert_eq!(
             lang_ix.rows.get(&eq_key).copied().flatten(),
@@ -1137,7 +960,7 @@ mod locate_tests {
         assert_eq!(spy.with_text_calls.get(), 0);
 
         // 3. Full crate fallback also uses NameOnly (0 WithText) and indexes tuple struct ctors.
-        let full_ix = build_crate_member_index(&spy, 0, alloc).expect("full member index");
+        let full_ix = member_index(&spy, crate_containers(&spy, 0, alloc).ok_or("missing crate containers")?, alloc);
         assert_eq!(spy.each_item_calls.get(), 1);
         assert_eq!(spy.with_text_calls.get(), 0, "full crate member_index must never read source text");
         let ctor_key = member_key_of(checker_of(tuple_struct), MemberKind::Ctor, "");
@@ -1149,6 +972,7 @@ mod locate_tests {
             full_ix.rows.get(&push_key).copied().flatten(),
             Some(MemberRow { container: other_impl, kind: MemberKind::Fn, name: "push" }),
         );
+        Ok(())
     }
 }
 

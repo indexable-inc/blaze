@@ -35,7 +35,7 @@ use core::time::Duration;
 use std::alloc::Global;
 use std::sync::Arc;
 
-use blaze_build::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
+use blaze_build::data::{DataAlloc, DataRecord, DataTarget};
 use blaze_build::StaticItem;
 use blaze_core::lock::{Lock, ReadLock, Signal};
 use blaze_core::wait::{Clock as _, Monotonic};
@@ -155,236 +155,79 @@ pub struct SharedPolyCodeEntry {
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
-impl<T> CachePadded<T> {
-    const fn new(value: T) -> Self {
-        Self(value)
-    }
-}
-
-/// Snapshot of [`SharedLazyFront`] cache telemetry for `blaze build --stats` and tests.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct SharedLazyFrontStats {
-    pub head_hits: u64,
-    pub head_backing_hits: u64,
-    pub head_misses: u64,
-    pub head_puts: u64,
-    pub head_singleflight_waits: u64,
-    pub head_singleflight_hits: u64,
-    pub const_bit_hits: u64,
-    pub const_bit_misses: u64,
-    pub pure_const_hits: u64,
-    pub pure_const_misses: u64,
-    pub pure_static_hits: u64,
-    pub pure_static_misses: u64,
-    pub member_index_hits: u64,
-    pub member_index_misses: u64,
-    pub typed_hits: u64,
-    pub typed_misses: u64,
-    pub typed_puts: u64,
-    pub typed_singleflight_waits: u64,
-    pub typed_singleflight_hits: u64,
-    pub poly_usage_hits: u64,
-    pub poly_usage_misses: u64,
-    pub poly_usage_puts: u64,
-    pub poly_witness_hits: u64,
-    pub poly_witness_misses: u64,
-    pub poly_witness_puts: u64,
-    pub adt_param_use_hits: u64,
-    pub adt_param_use_misses: u64,
-    pub adt_param_use_puts: u64,
-    pub poly_generic_calls: u64,
-    pub poly_canonicalized_calls: u64,
-    pub poly_dedup_hits: u64,
-    pub poly_dedup_saved_items: u64,
-    pub verified_text_hits: u64,
-    pub verified_text_misses: u64,
-    pub verified_text_puts: u64,
-    pub fn_row_facts_hits: u64,
-    pub fn_row_facts_misses: u64,
-    pub fn_row_facts_puts: u64,
-    pub resolve_hits: u64,
-    pub resolve_misses: u64,
-    pub resolve_puts: u64,
-    pub drop_impl_hits: u64,
-    pub drop_impl_misses: u64,
-    pub drop_impl_puts: u64,
-    pub track_caller_hits: u64,
-    pub track_caller_misses: u64,
-    pub track_caller_puts: u64,
-}
-
-struct ShardCounterRow {
-    head_hits: AtomicU64,
-    head_backing_hits: AtomicU64,
-    head_misses: AtomicU64,
-    head_puts: AtomicU64,
-    head_singleflight_waits: AtomicU64,
-    head_singleflight_hits: AtomicU64,
-    const_bit_hits: AtomicU64,
-    const_bit_misses: AtomicU64,
-    pure_const_hits: AtomicU64,
-    pure_const_misses: AtomicU64,
-    pure_static_hits: AtomicU64,
-    pure_static_misses: AtomicU64,
-    member_index_hits: AtomicU64,
-    member_index_misses: AtomicU64,
-    typed_hits: AtomicU64,
-    typed_misses: AtomicU64,
-    typed_puts: AtomicU64,
-    typed_singleflight_waits: AtomicU64,
-    typed_singleflight_hits: AtomicU64,
-    poly_usage_hits: AtomicU64,
-    poly_usage_misses: AtomicU64,
-    poly_usage_puts: AtomicU64,
-    poly_witness_hits: AtomicU64,
-    poly_witness_misses: AtomicU64,
-    poly_witness_puts: AtomicU64,
-    adt_param_use_hits: AtomicU64,
-    adt_param_use_misses: AtomicU64,
-    adt_param_use_puts: AtomicU64,
-    poly_generic_calls: AtomicU64,
-    poly_canonicalized_calls: AtomicU64,
-    poly_dedup_hits: AtomicU64,
-    poly_dedup_saved_items: AtomicU64,
-    verified_text_hits: AtomicU64,
-    verified_text_misses: AtomicU64,
-    verified_text_puts: AtomicU64,
-    fn_row_facts_hits: AtomicU64,
-    fn_row_facts_misses: AtomicU64,
-    fn_row_facts_puts: AtomicU64,
-    resolve_hits: AtomicU64,
-    resolve_misses: AtomicU64,
-    resolve_puts: AtomicU64,
-    drop_impl_hits: AtomicU64,
-    drop_impl_misses: AtomicU64,
-    drop_impl_puts: AtomicU64,
-    track_caller_hits: AtomicU64,
-    track_caller_misses: AtomicU64,
-    track_caller_puts: AtomicU64,
-}
-
-impl ShardCounterRow {
-    const fn new() -> Self {
-        Self {
-            head_hits: AtomicU64::new(0),
-            head_backing_hits: AtomicU64::new(0),
-            head_misses: AtomicU64::new(0),
-            head_puts: AtomicU64::new(0),
-            head_singleflight_waits: AtomicU64::new(0),
-            head_singleflight_hits: AtomicU64::new(0),
-            const_bit_hits: AtomicU64::new(0),
-            const_bit_misses: AtomicU64::new(0),
-            pure_const_hits: AtomicU64::new(0),
-            pure_const_misses: AtomicU64::new(0),
-            pure_static_hits: AtomicU64::new(0),
-            pure_static_misses: AtomicU64::new(0),
-            member_index_hits: AtomicU64::new(0),
-            member_index_misses: AtomicU64::new(0),
-            typed_hits: AtomicU64::new(0),
-            typed_misses: AtomicU64::new(0),
-            typed_puts: AtomicU64::new(0),
-            typed_singleflight_waits: AtomicU64::new(0),
-            typed_singleflight_hits: AtomicU64::new(0),
-            poly_usage_hits: AtomicU64::new(0),
-            poly_usage_misses: AtomicU64::new(0),
-            poly_usage_puts: AtomicU64::new(0),
-            poly_witness_hits: AtomicU64::new(0),
-            poly_witness_misses: AtomicU64::new(0),
-            poly_witness_puts: AtomicU64::new(0),
-            adt_param_use_hits: AtomicU64::new(0),
-            adt_param_use_misses: AtomicU64::new(0),
-            adt_param_use_puts: AtomicU64::new(0),
-            poly_generic_calls: AtomicU64::new(0),
-            poly_canonicalized_calls: AtomicU64::new(0),
-            poly_dedup_hits: AtomicU64::new(0),
-            poly_dedup_saved_items: AtomicU64::new(0),
-            verified_text_hits: AtomicU64::new(0),
-            verified_text_misses: AtomicU64::new(0),
-            verified_text_puts: AtomicU64::new(0),
-            fn_row_facts_hits: AtomicU64::new(0),
-            fn_row_facts_misses: AtomicU64::new(0),
-            fn_row_facts_puts: AtomicU64::new(0),
-            resolve_hits: AtomicU64::new(0),
-            resolve_misses: AtomicU64::new(0),
-            resolve_puts: AtomicU64::new(0),
-            drop_impl_hits: AtomicU64::new(0),
-            drop_impl_misses: AtomicU64::new(0),
-            drop_impl_puts: AtomicU64::new(0),
-            track_caller_hits: AtomicU64::new(0),
-            track_caller_misses: AtomicU64::new(0),
-            track_caller_puts: AtomicU64::new(0),
+// Keep the public snapshot and its atomic source in lockstep. Adding a counter
+// here also initializes and aggregates it for every shard.
+macro_rules! front_counters {
+    ($($field:ident),+ $(,)?) => {
+        /// Snapshot of [`SharedLazyFront`] cache telemetry for `blaze build --stats` and tests.
+        #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+        pub struct SharedLazyFrontStats {
+            $(pub $field: u64,)+
         }
-    }
-}
 
-struct ShardCounters {
-    rows: [CachePadded<ShardCounterRow>; SHARDS],
-}
-
-impl ShardCounters {
-    const fn new() -> Self {
-        Self { rows: [const { CachePadded::new(ShardCounterRow::new()) }; SHARDS] }
-    }
-
-    #[inline]
-    fn row(&self, shard: usize) -> &ShardCounterRow {
-        &self.rows[shard & (SHARDS - 1)].0
-    }
-
-    fn snapshot(&self) -> SharedLazyFrontStats {
-        let mut out = SharedLazyFrontStats::default();
-        for padded in self.rows.iter() {
-            let r = &padded.0;
-            out.head_hits += r.head_hits.load(Ordering::Relaxed);
-            out.head_backing_hits += r.head_backing_hits.load(Ordering::Relaxed);
-            out.head_misses += r.head_misses.load(Ordering::Relaxed);
-            out.head_puts += r.head_puts.load(Ordering::Relaxed);
-            out.head_singleflight_waits += r.head_singleflight_waits.load(Ordering::Relaxed);
-            out.head_singleflight_hits += r.head_singleflight_hits.load(Ordering::Relaxed);
-            out.const_bit_hits += r.const_bit_hits.load(Ordering::Relaxed);
-            out.const_bit_misses += r.const_bit_misses.load(Ordering::Relaxed);
-            out.pure_const_hits += r.pure_const_hits.load(Ordering::Relaxed);
-            out.pure_const_misses += r.pure_const_misses.load(Ordering::Relaxed);
-            out.pure_static_hits += r.pure_static_hits.load(Ordering::Relaxed);
-            out.pure_static_misses += r.pure_static_misses.load(Ordering::Relaxed);
-            out.member_index_hits += r.member_index_hits.load(Ordering::Relaxed);
-            out.member_index_misses += r.member_index_misses.load(Ordering::Relaxed);
-            out.typed_hits += r.typed_hits.load(Ordering::Relaxed);
-            out.typed_misses += r.typed_misses.load(Ordering::Relaxed);
-            out.typed_puts += r.typed_puts.load(Ordering::Relaxed);
-            out.typed_singleflight_waits += r.typed_singleflight_waits.load(Ordering::Relaxed);
-            out.typed_singleflight_hits += r.typed_singleflight_hits.load(Ordering::Relaxed);
-            out.poly_usage_hits += r.poly_usage_hits.load(Ordering::Relaxed);
-            out.poly_usage_misses += r.poly_usage_misses.load(Ordering::Relaxed);
-            out.poly_usage_puts += r.poly_usage_puts.load(Ordering::Relaxed);
-            out.poly_witness_hits += r.poly_witness_hits.load(Ordering::Relaxed);
-            out.poly_witness_misses += r.poly_witness_misses.load(Ordering::Relaxed);
-            out.poly_witness_puts += r.poly_witness_puts.load(Ordering::Relaxed);
-            out.adt_param_use_hits += r.adt_param_use_hits.load(Ordering::Relaxed);
-            out.adt_param_use_misses += r.adt_param_use_misses.load(Ordering::Relaxed);
-            out.adt_param_use_puts += r.adt_param_use_puts.load(Ordering::Relaxed);
-            out.poly_generic_calls += r.poly_generic_calls.load(Ordering::Relaxed);
-            out.poly_canonicalized_calls += r.poly_canonicalized_calls.load(Ordering::Relaxed);
-            out.poly_dedup_hits += r.poly_dedup_hits.load(Ordering::Relaxed);
-            out.poly_dedup_saved_items += r.poly_dedup_saved_items.load(Ordering::Relaxed);
-            out.verified_text_hits += r.verified_text_hits.load(Ordering::Relaxed);
-            out.verified_text_misses += r.verified_text_misses.load(Ordering::Relaxed);
-            out.verified_text_puts += r.verified_text_puts.load(Ordering::Relaxed);
-            out.fn_row_facts_hits += r.fn_row_facts_hits.load(Ordering::Relaxed);
-            out.fn_row_facts_misses += r.fn_row_facts_misses.load(Ordering::Relaxed);
-            out.fn_row_facts_puts += r.fn_row_facts_puts.load(Ordering::Relaxed);
-            out.resolve_hits += r.resolve_hits.load(Ordering::Relaxed);
-            out.resolve_misses += r.resolve_misses.load(Ordering::Relaxed);
-            out.resolve_puts += r.resolve_puts.load(Ordering::Relaxed);
-            out.drop_impl_hits += r.drop_impl_hits.load(Ordering::Relaxed);
-            out.drop_impl_misses += r.drop_impl_misses.load(Ordering::Relaxed);
-            out.drop_impl_puts += r.drop_impl_puts.load(Ordering::Relaxed);
-            out.track_caller_hits += r.track_caller_hits.load(Ordering::Relaxed);
-            out.track_caller_misses += r.track_caller_misses.load(Ordering::Relaxed);
-            out.track_caller_puts += r.track_caller_puts.load(Ordering::Relaxed);
+        #[repr(align(128))]
+        struct ShardCounterRow {
+            $($field: AtomicU64,)+
         }
-        out
+
+        struct ShardCounters {
+            rows: [ShardCounterRow; SHARDS],
+        }
+
+        impl ShardCounters {
+            const fn new() -> Self {
+                Self { rows: [const { ShardCounterRow { $($field: AtomicU64::new(0),)+ } }; SHARDS] }
+            }
+
+            #[inline]
+            fn row(&self, shard: usize) -> &ShardCounterRow {
+                &self.rows[shard & (SHARDS - 1)]
+            }
+
+            fn snapshot(&self) -> SharedLazyFrontStats {
+                let mut out = SharedLazyFrontStats::default();
+                for row in &self.rows {
+                    $(out.$field += row.$field.load(Ordering::Relaxed);)+
+                }
+                out
+            }
+        }
+    };
+}
+
+front_counters! {
+    head_hits, head_backing_hits, head_misses, head_puts,
+    head_singleflight_waits, head_singleflight_hits,
+    const_bit_hits, const_bit_misses,
+    pure_const_hits, pure_const_misses,
+    pure_static_hits, pure_static_misses,
+    member_index_hits, member_index_misses,
+    typed_hits, typed_misses, typed_puts,
+    typed_singleflight_waits, typed_singleflight_hits,
+    poly_usage_hits, poly_usage_misses, poly_usage_puts,
+    poly_witness_hits, poly_witness_misses, poly_witness_puts,
+    adt_param_use_hits, adt_param_use_misses, adt_param_use_puts,
+    poly_generic_calls, poly_canonicalized_calls, poly_dedup_hits, poly_dedup_saved_items,
+    verified_text_hits, verified_text_misses, verified_text_puts,
+    fn_row_facts_hits, fn_row_facts_misses, fn_row_facts_puts,
+    resolve_hits, resolve_misses, resolve_puts,
+    drop_impl_hits, drop_impl_misses, drop_impl_puts,
+    track_caller_hits, track_caller_misses, track_caller_puts,
+}
+
+#[inline]
+fn counted<T>(value: Option<T>, hits: &AtomicU64, misses: &AtomicU64) -> Option<T> {
+    let counter = if value.is_some() { hits } else { misses };
+    counter.fetch_add(1, Ordering::Relaxed);
+    value
+}
+
+#[inline]
+fn count_put(inserted: bool, puts: &AtomicU64) -> bool {
+    if inserted {
+        puts.fetch_add(1, Ordering::Relaxed);
     }
+    inserted
 }
 
 struct MapShard<K, V> {
@@ -396,59 +239,43 @@ struct MapShard<K, V> {
 /// [`SharedAlloc`] (Rules 11, 12, 18).
 struct ShardedMap<K, V> {
     shards: OwnVec<CachePadded<MapShard<K, V>>, SharedAlloc<'static>>,
-    cap: usize,
+    shard_mask: usize,
     per_shard_cap: usize,
 }
 
 impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
     fn new_in(lock_name: &'static str, cap: usize, alloc: SharedAlloc<'static>) -> Self {
-        let mut shards = OwnVec::with_capacity_in(SHARDS, alloc);
-        for _ in 0..SHARDS {
+        // Tiny tables need a single write lock for the capacity check and insert.
+        // Summing counts under independent locks lets two writers take the last slot.
+        let shard_count = if cap < SHARDS { 1 } else { SHARDS };
+        let mut shards = OwnVec::with_capacity_in(shard_count, alloc);
+        for _ in 0..shard_count {
             let map = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-            shards.push(CachePadded::new(MapShard {
+            shards.push(CachePadded(MapShard {
                 map: ReadLock::new(lock_name, map),
                 count: AtomicUsize::new(0),
             }));
         }
-        Self { shards, cap, per_shard_cap: cap / SHARDS }
+        Self { shards, shard_mask: shard_count - 1, per_shard_cap: cap / shard_count }
     }
 
     #[inline]
-    fn get_cloned(&self, shard: usize, key: &K) -> Option<V>
+    fn get_cloned<Q: ?Sized + Eq + core::hash::Hash>(&self, shard: usize, key: &Q) -> Option<V>
     where
+        K: core::borrow::Borrow<Q>,
         V: Clone,
     {
-        let bucket = self.shards.get(shard & (SHARDS - 1))?;
+        let bucket = self.shards.get(shard & self.shard_mask)?;
         let guard = bucket.0.map.read();
         guard.get(key).cloned()
     }
 
     #[inline]
-    fn get_cloned_ref<Q: ?Sized + Eq + core::hash::Hash>(&self, shard: usize, key: &Q) -> Option<V>
-    where
-        K: core::borrow::Borrow<Q>,
-        V: Clone,
-    {
-        let bucket = self.shards.get(shard & (SHARDS - 1))?;
-        let guard = bucket.0.map.read();
-        guard.get(key).cloned()
-    }
-
-    #[inline]
-    fn contains(&self, shard: usize, key: &K) -> bool {
-        let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
-            return false;
-        };
-        let guard = bucket.0.map.read();
-        guard.contains_key(key)
-    }
-
-    #[inline]
-    fn contains_ref<Q: ?Sized + Eq + core::hash::Hash>(&self, shard: usize, key: &Q) -> bool
+    fn contains<Q: ?Sized + Eq + core::hash::Hash>(&self, shard: usize, key: &Q) -> bool
     where
         K: core::borrow::Borrow<Q>,
     {
-        let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
+        let Some(bucket) = self.shards.get(shard & self.shard_mask) else {
             return false;
         };
         let guard = bucket.0.map.read();
@@ -457,16 +284,12 @@ impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
 
     #[inline]
     fn at_cap(&self, shard_entry: &MapShard<K, V>) -> bool {
-        if self.per_shard_cap > 0 {
-            shard_entry.count.load(Ordering::Relaxed) >= self.per_shard_cap
-        } else {
-            self.len() >= self.cap
-        }
+        shard_entry.count.load(Ordering::Relaxed) >= self.per_shard_cap
     }
 
-    /// Inserts `(key, value)` if absent and under [`Self::cap`]. Returns `true` iff newly inserted.
+    /// Inserts `(key, value)` if absent and under the shard cap. Returns `true` iff newly inserted.
     fn insert_if_absent(&self, shard: usize, key: K, make_val: impl FnOnce() -> V) -> bool {
-        let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
+        let Some(bucket) = self.shards.get(shard & self.shard_mask) else {
             return false;
         };
         let entry = &bucket.0;
@@ -494,9 +317,9 @@ impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
     }
 
     /// Returns a shared handle to the existing value for `key`, or constructs `make_val()` outside
-    /// the shard write lock, caches it if under [`Self::cap`], and returns the canonical value.
+    /// the shard write lock, caches it if under the shard cap, and returns the canonical value.
     fn get_or_insert(&self, shard: usize, key: K, make_val: impl FnOnce() -> V, share: impl Fn(&V) -> V) -> V {
-        let Some(bucket) = self.shards.get(shard & (SHARDS - 1)) else {
+        let Some(bucket) = self.shards.get(shard & self.shard_mask) else {
             return make_val();
         };
         let entry = &bucket.0;
@@ -573,6 +396,45 @@ enum ProbeResult<V> {
     TimedOut,
 }
 
+impl<V> ProbeResult<V> {
+    /// A timeout never starts a backing read. Only a genuine miss may do so.
+    fn resolve(self, waits: &AtomicU64, waited_hits: &AtomicU64, on_miss: impl FnOnce() -> Option<V>) -> Option<V> {
+        match self {
+            Self::Hit(value) => Some(value),
+            Self::WaitedHit(value) => {
+                waits.fetch_add(1, Ordering::Relaxed);
+                waited_hits.fetch_add(1, Ordering::Relaxed);
+                Some(value)
+            }
+            Self::TimedOut => {
+                waits.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            Self::Miss => on_miss(),
+        }
+    }
+}
+
+impl SingleflightClaim {
+    fn counted(self, hits: &AtomicU64, misses: &AtomicU64, waits: &AtomicU64, waited_hits: &AtomicU64) -> Self {
+        let counter = match &self {
+            Self::Hit(_) => hits,
+            Self::WaitedHit(_) => {
+                waits.fetch_add(1, Ordering::Relaxed);
+                waited_hits.fetch_add(1, Ordering::Relaxed);
+                hits
+            }
+            Self::Claimed => misses,
+            Self::TimedOut => {
+                waits.fetch_add(1, Ordering::Relaxed);
+                misses
+            }
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+}
+
 #[inline]
 fn current_thread_id() -> u64 {
     blaze_sys::host::current_thread_id()
@@ -583,7 +445,7 @@ impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
         let mut shards = OwnVec::with_capacity_in(SHARDS, alloc);
         for _ in 0..SHARDS {
             let map = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-            shards.push(CachePadded::new(SingleflightShard {
+            shards.push(CachePadded(SingleflightShard {
                 state: Lock::new(lock_name, map),
                 active: AtomicUsize::new(0),
                 waiters: AtomicUsize::new(0),
@@ -747,66 +609,43 @@ impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
     }
 }
 
-/// Self-contained [`DataRecord`] allocation stored in [`SharedAlloc`] (only relocations targeting
-/// `DataTarget::Local` or `DataTarget::Static`, never evaluator-local `Fn`/`Vtable` indices).
-struct SharedDataAlloc {
-    bytes: OwnVec<u8, SharedAlloc<'static>>,
-    align: u8,
-    mutable: bool,
-    relocs: OwnVec<DataReloc, SharedAlloc<'static>>,
-}
-
 /// Immutable self-contained constant or static [`DataRecord`] shared across all workers.
-pub struct SharedDataRecord {
-    allocs: OwnVec<SharedDataAlloc, SharedAlloc<'static>>,
-}
+pub struct SharedDataRecord(DataRecord<SharedAlloc<'static>>);
 
 /// Returns `true` iff `record` has zero evaluator-local relocations (`DataTarget::Fn` or
 /// `DataTarget::Vtable`) and zero body-local static relocations (`DataTarget::Static` with
 /// `is_body_local`), so its bytes + relocations can be reused safely on any worker without
 /// consulting the producing worker's `Consts` table or body-local `Keys` entries.
 pub fn is_self_contained_data_record<A: core::alloc::Allocator>(record: &DataRecord<A>) -> bool {
-    for alloc in record.allocs.iter() {
-        for reloc in alloc.relocs.iter() {
-            match reloc.target {
-                DataTarget::Local(_) => {}
-                DataTarget::Static(k) => {
-                    if is_body_local(k) {
-                        return false;
-                    }
-                }
-                DataTarget::Fn(_) | DataTarget::Vtable(_) => return false,
-            }
-        }
+    record.allocs.iter().all(|alloc| {
+        alloc.relocs.iter().all(|reloc| match reloc.target {
+            DataTarget::Local(_) => true,
+            DataTarget::Static(k) => !is_body_local(k),
+            DataTarget::Fn(_) | DataTarget::Vtable(_) => false,
+        })
+    })
+}
+
+fn copy_record<A: core::alloc::Allocator, B: core::alloc::Allocator + Copy>(
+    record: &DataRecord<A>,
+    alloc: B,
+) -> DataRecord<B> {
+    let mut allocs = std::vec::Vec::with_capacity_in(record.allocs.len(), alloc);
+    for a in &record.allocs {
+        allocs.push(DataAlloc {
+            bytes: a.bytes.to_vec_in(alloc),
+            align: a.align,
+            mutable: a.mutable,
+            relocs: a.relocs.to_vec_in(alloc),
+        });
     }
-    true
+    DataRecord { allocs }
 }
 
 impl SharedDataRecord {
-    fn from_record(record: &DataRecord<Global>, shared: SharedAlloc<'static>) -> Self {
-        let mut allocs = OwnVec::with_capacity_in(record.allocs.len(), shared);
-        for a in record.allocs.iter() {
-            let mut bytes = OwnVec::with_capacity_in(a.bytes.len(), shared);
-            bytes.extend_from_slice(a.bytes.as_slice());
-            let mut relocs = OwnVec::with_capacity_in(a.relocs.len(), shared);
-            relocs.extend_from_slice(a.relocs.as_slice());
-            allocs.push(SharedDataAlloc { bytes, align: a.align, mutable: a.mutable, relocs });
-        }
-        Self { allocs }
-    }
-
-    /// Materializes a local `DataRecord<Global>` copy for a worker's `LazyProgram::const_values` /
-    /// `statics` table.
+    /// Materializes a local copy for a worker's `LazyProgram` const or static table.
     pub fn to_global_record(&self) -> DataRecord<Global> {
-        let mut allocs = std::vec::Vec::with_capacity_in(self.allocs.len(), Global);
-        for a in self.allocs.iter() {
-            let mut bytes = std::vec::Vec::with_capacity_in(a.bytes.len(), Global);
-            bytes.extend_from_slice(a.bytes.as_slice());
-            let mut relocs = std::vec::Vec::with_capacity_in(a.relocs.len(), Global);
-            relocs.extend_from_slice(a.relocs.as_slice());
-            allocs.push(DataAlloc { bytes, align: a.align, mutable: a.mutable, relocs });
-        }
-        DataRecord { allocs }
+        copy_record(&self.0, Global)
     }
 }
 
@@ -1059,9 +898,7 @@ pub enum SharedKeyOrigin {
 impl SharedKeyOrigin {
     /// Constructs a [`SharedKeyOrigin::Member`] with `name` allocated in `alloc`.
     pub fn member_in(container: LibKey, kind: MemberKind, name: &str, alloc: SharedAlloc<'static>) -> Self {
-        let mut owned = OwnString::with_capacity_in(name.len(), alloc);
-        owned.push_str(name);
-        Self::Member { container, kind, name: owned }
+        Self::Member { container, kind, name: OwnString::from_str_in(name, alloc) }
     }
 
     /// Returns `true` iff this origin's backing `LibKey` has the body-local `INNER` bit set.
@@ -1344,74 +1181,39 @@ impl SharedLazyFront {
     /// Looks up a previously frozen `BZFZ` head cell by `want_bytes(cell)`, waiting if a sibling
     /// worker holds an active singleflight claim, without leaving a stuck claim on miss/error.
     pub fn get_head(&self, key: &[u8; WANT_BYTES]) -> Option<SharedBytes> {
-        let shard = shard_of_want(key);
-        let row = self.counters.row(shard);
-        match self.heads_flight.probe_or_wait(shard, key, HEAD_SINGLEFLIGHT_WAIT, || {
-            self.heads.get_cloned(shard, key)
-        }) {
-            ProbeResult::Hit(bytes) => {
-                row.head_hits.fetch_add(1, Ordering::Relaxed);
-                Some(bytes)
-            }
-            ProbeResult::WaitedHit(bytes) => {
-                row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.head_singleflight_hits.fetch_add(1, Ordering::Relaxed);
-                row.head_hits.fetch_add(1, Ordering::Relaxed);
-                Some(bytes)
-            }
-            ProbeResult::TimedOut => {
-                row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.head_misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            ProbeResult::Miss => {
-                row.head_misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
+        self.probe_head(key, None)
     }
 
     /// Looks up a previously frozen `BZFZ` head cell by [`crate::front2::heads::Want`], checking
     /// the in-memory sharded table first and consulting [`Self::backing_heads`] on miss (caching
     /// any backing hit in memory so subsequent lookups never re-probe CAS).
     pub fn get_head_want(&self, cell: crate::front2::heads::Want) -> Option<SharedBytes> {
-        let key = crate::front2::tables::head::want_bytes(cell);
-        let shard = shard_of_want(&key);
+        self.probe_head(&crate::front2::tables::head::want_bytes(cell), Some(cell))
+    }
+
+    fn probe_head(&self, key: &[u8; WANT_BYTES], cell: Option<crate::front2::heads::Want>) -> Option<SharedBytes> {
+        let shard = shard_of_want(key);
         let row = self.counters.row(shard);
-        match self.heads_flight.probe_or_wait(shard, &key, HEAD_SINGLEFLIGHT_WAIT, || {
-            self.heads.get_cloned(shard, &key)
-        }) {
-            ProbeResult::Hit(bytes) => {
-                row.head_hits.fetch_add(1, Ordering::Relaxed);
-                Some(bytes)
-            }
-            ProbeResult::WaitedHit(bytes) => {
-                row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.head_singleflight_hits.fetch_add(1, Ordering::Relaxed);
-                row.head_hits.fetch_add(1, Ordering::Relaxed);
-                Some(bytes)
-            }
-            ProbeResult::TimedOut => {
-                row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.head_misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            ProbeResult::Miss => {
-                if let Some(ref backing) = self.backing_heads
-                    && let Some(bytes) = backing.load_head(cell, self.alloc)
-                {
-                    let inserted = self.heads.insert_if_absent(shard, key, || Arc::clone(&bytes));
-                    if inserted {
-                        row.head_puts.fetch_add(1, Ordering::Relaxed);
-                    }
-                    row.head_backing_hits.fetch_add(1, Ordering::Relaxed);
-                    row.head_hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(bytes);
-                }
-                row.head_misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
+        let probe = self.heads_flight.probe_or_wait(shard, key, HEAD_SINGLEFLIGHT_WAIT, || {
+            self.heads.get_cloned(shard, key)
+        });
+        let bytes = probe.resolve(&row.head_singleflight_waits, &row.head_singleflight_hits, || {
+            self.load_backing_head(shard, key, cell?)
+        });
+        counted(bytes, &row.head_hits, &row.head_misses)
+    }
+
+    fn load_backing_head(
+        &self,
+        shard: usize,
+        key: &[u8; WANT_BYTES],
+        cell: crate::front2::heads::Want,
+    ) -> Option<SharedBytes> {
+        let bytes = self.backing_heads.as_ref()?.load_head(cell, self.alloc)?;
+        let row = self.counters.row(shard);
+        count_put(self.heads.insert_if_absent(shard, *key, || Arc::clone(&bytes)), &row.head_puts);
+        row.head_backing_hits.fetch_add(1, Ordering::Relaxed);
+        Some(bytes)
     }
 
     /// Acquires a RAII singleflight guard for frozen head `(cell, key)`, consulting
@@ -1439,15 +1241,8 @@ impl SharedLazyFront {
             }
             SingleflightClaim::Claimed => {
                 let guard = HeadClaimGuard { shared: self, key: *key };
-                if let Some(ref backing) = self.backing_heads
-                    && let Some(bytes) = backing.load_head(cell, self.alloc)
-                {
-                    let inserted = self.heads.insert_if_absent(shard, *key, || Arc::clone(&bytes));
+                if let Some(bytes) = self.load_backing_head(shard, key, cell) {
                     self.heads_flight.finish(shard, key);
-                    if inserted {
-                        row.head_puts.fetch_add(1, Ordering::Relaxed);
-                    }
-                    row.head_backing_hits.fetch_add(1, Ordering::Relaxed);
                     row.head_hits.fetch_add(1, Ordering::Relaxed);
                     drop(guard);
                     return HeadGuardOutcome::Hit(bytes);
@@ -1467,27 +1262,9 @@ impl SharedLazyFront {
     pub fn claim_or_wait_head(&self, key: &[u8; WANT_BYTES], max_wait: Duration) -> SingleflightClaim {
         let shard = shard_of_want(key);
         let row = self.counters.row(shard);
-        let outcome = self.heads_flight.claim_or_wait(shard, *key, max_wait, || {
+        self.heads_flight.claim_or_wait(shard, *key, max_wait, || {
             self.heads.get_cloned(shard, key)
-        });
-        match &outcome {
-            SingleflightClaim::Hit(_) => {
-                row.head_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            SingleflightClaim::WaitedHit(_) => {
-                row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.head_singleflight_hits.fetch_add(1, Ordering::Relaxed);
-                row.head_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            SingleflightClaim::Claimed => {
-                row.head_misses.fetch_add(1, Ordering::Relaxed);
-            }
-            SingleflightClaim::TimedOut => {
-                row.head_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.head_misses.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        outcome
+        }).counted(&row.head_hits, &row.head_misses, &row.head_singleflight_waits, &row.head_singleflight_hits)
     }
 
     /// Releases an in-flight head singleflight claim without publishing (e.g. on error).
@@ -1505,15 +1282,11 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_want(&key);
         let inserted = self.heads.insert_if_absent(shard, key, || {
-            let mut buf = OwnVec::with_capacity_in(bytes.len(), alloc);
-            buf.extend_from_slice(bytes);
+            let buf = OwnVec::from_slice_in(bytes, alloc);
             Arc::new_in(buf, alloc)
         });
         self.heads_flight.finish(shard, &key);
-        if inserted {
-            self.counters.row(shard).head_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).head_puts)
     }
 
     // ---- Evaluated const-generic / array-length bit patterns ----
@@ -1522,12 +1295,7 @@ impl SharedLazyFront {
         let shard = shard_of_lib_key(key);
         let found = self.const_bits.get_cloned(shard, &key);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.const_bit_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.const_bit_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.const_bit_hits, &row.const_bit_misses)
     }
 
     pub fn put_const_bit(&self, key: LibKey, bits: u128, ty: Option<blaze_typeck::PNode>) -> bool {
@@ -1543,13 +1311,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(key);
         let found = self.pure_consts.get_cloned(shard, &key);
         let row = self.counters.row(shard);
-        if let Some(rec) = found {
-            row.pure_const_hits.fetch_add(1, Ordering::Relaxed);
-            Some(rec.to_global_record())
-        } else {
-            row.pure_const_misses.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+        counted(found, &row.pure_const_hits, &row.pure_const_misses).map(|rec| rec.to_global_record())
     }
 
     pub fn put_pure_const(&self, key: ItemKey, record: &DataRecord<Global>) -> bool {
@@ -1558,7 +1320,7 @@ impl SharedLazyFront {
         }
         let alloc = self.alloc;
         self.pure_consts.insert_if_absent(shard_of_item_key(key), key, || {
-            Arc::new_in(SharedDataRecord::from_record(record, alloc), alloc)
+            Arc::new_in(SharedDataRecord(copy_record(record, alloc)), alloc)
         })
     }
 
@@ -1571,13 +1333,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(key);
         let found = self.pure_statics.get_cloned(shard, &key);
         let row = self.counters.row(shard);
-        if let Some((rec, kind)) = found {
-            row.pure_static_hits.fetch_add(1, Ordering::Relaxed);
-            Some((rec.to_global_record(), kind))
-        } else {
-            row.pure_static_misses.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+        counted(found, &row.pure_static_hits, &row.pure_static_misses).map(|(rec, kind)| (rec.to_global_record(), kind))
     }
 
     pub fn put_pure_static(&self, key: ItemKey, record: &DataRecord<Global>, kind: StaticItem) -> bool {
@@ -1586,7 +1342,7 @@ impl SharedLazyFront {
         }
         let alloc = self.alloc;
         self.pure_statics.insert_if_absent(shard_of_item_key(key), key, || {
-            (Arc::new_in(SharedDataRecord::from_record(record, alloc), alloc), kind)
+            (Arc::new_in(SharedDataRecord(copy_record(record, alloc)), alloc), kind)
         })
     }
 
@@ -1596,12 +1352,7 @@ impl SharedLazyFront {
         let shard = shard_of_crate_key(krate);
         let found = self.crate_members.get_cloned(shard, &krate);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.member_index_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.member_index_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.member_index_hits, &row.member_index_misses)
     }
 
     pub(super) fn put_crate_members(
@@ -1616,9 +1367,8 @@ impl SharedLazyFront {
         out
     }
 
-    /// Singleflight-protected lookup/build for per-crate member indexes so 16–128 parallel workers
-    /// never thundering-herd `build_shared_crate_member_index(core)`. Guarantees the singleflight
-    /// claim is released on any error or unwind path via a RAII guard.
+    /// Coalesces per-crate member index builds until the bounded wait expires.
+    /// A guard releases the claim on errors and unwinding.
     pub(super) fn get_or_build_crate_members<E>(
         &self,
         krate: CrateItemKey,
@@ -1665,12 +1415,7 @@ impl SharedLazyFront {
         let shard = shard_of_crate_key(krate);
         let found = self.lang_members.get_cloned(shard, &krate);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.member_index_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.member_index_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.member_index_hits, &row.member_index_misses)
     }
 
     pub(super) fn put_lang_members(
@@ -1693,29 +1438,11 @@ impl SharedLazyFront {
         }
         let shard = shard_of_item_key(key);
         let row = self.counters.row(shard);
-        match self.typed_flight.probe_or_wait(shard, &key, TYPED_SINGLEFLIGHT_WAIT, || {
+        let probe = self.typed_flight.probe_or_wait(shard, &key, TYPED_SINGLEFLIGHT_WAIT, || {
             self.typed.get_cloned(shard, &key)
-        }) {
-            ProbeResult::Hit(bytes) => {
-                row.typed_hits.fetch_add(1, Ordering::Relaxed);
-                Some(bytes)
-            }
-            ProbeResult::WaitedHit(bytes) => {
-                row.typed_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.typed_singleflight_hits.fetch_add(1, Ordering::Relaxed);
-                row.typed_hits.fetch_add(1, Ordering::Relaxed);
-                Some(bytes)
-            }
-            ProbeResult::TimedOut => {
-                row.typed_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.typed_misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-            ProbeResult::Miss => {
-                row.typed_misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
+        });
+        let bytes = probe.resolve(&row.typed_singleflight_waits, &row.typed_singleflight_hits, || None);
+        counted(bytes, &row.typed_hits, &row.typed_misses)
     }
 
     /// Explicit key-sharded bounded singleflight probe for non-local `Typed` record `key` (Rule 18).
@@ -1725,27 +1452,9 @@ impl SharedLazyFront {
         }
         let shard = shard_of_item_key(key);
         let row = self.counters.row(shard);
-        let outcome = self.typed_flight.claim_or_wait(shard, key, max_wait, || {
+        self.typed_flight.claim_or_wait(shard, key, max_wait, || {
             self.typed.get_cloned(shard, &key)
-        });
-        match &outcome {
-            SingleflightClaim::Hit(_) => {
-                row.typed_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            SingleflightClaim::WaitedHit(_) => {
-                row.typed_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.typed_singleflight_hits.fetch_add(1, Ordering::Relaxed);
-                row.typed_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            SingleflightClaim::Claimed => {
-                row.typed_misses.fetch_add(1, Ordering::Relaxed);
-            }
-            SingleflightClaim::TimedOut => {
-                row.typed_singleflight_waits.fetch_add(1, Ordering::Relaxed);
-                row.typed_misses.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        outcome
+        }).counted(&row.typed_hits, &row.typed_misses, &row.typed_singleflight_waits, &row.typed_singleflight_hits)
     }
 
     /// Releases an in-flight `Typed` singleflight claim without publishing (e.g. on error).
@@ -1764,15 +1473,11 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_item_key(key);
         let inserted = self.typed.insert_if_absent(shard, key, || {
-            let mut buf = OwnVec::with_capacity_in(bytes.len(), alloc);
-            buf.extend_from_slice(bytes);
+            let buf = OwnVec::from_slice_in(bytes, alloc);
             Arc::new_in(buf, alloc)
         });
         self.typed_flight.finish(shard, &key);
-        if inserted {
-            self.counters.row(shard).typed_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).typed_puts)
     }
 
     // ---- Shared converged polymorphization parameter-usage summaries ----
@@ -1787,12 +1492,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(key);
         let found = self.poly_usage.get_cloned(shard, &key);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.poly_usage_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.poly_usage_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.poly_usage_hits, &row.poly_usage_misses)
     }
 
     /// Publishes the converged polymorphization summary for non-local generic function `key`.
@@ -1830,14 +1530,10 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_item_key(key);
         let inserted = self.poly_usage.insert_if_absent(shard, key, || {
-            let mut u = OwnVec::with_capacity_in(usage.len(), alloc);
-            u.extend_from_slice(usage);
+            let u = OwnVec::from_slice_in(usage, alloc);
             Arc::new_in(SharedPolyUsage { usage: u, deps, adt_deps, can_canon }, alloc)
         });
-        if inserted {
-            self.counters.row(shard).poly_usage_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).poly_usage_puts)
     }
 
     /// Looks up the witness-free polymorphization summary for non-local generic function `key`.
@@ -1852,12 +1548,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(key);
         let found = self.poly_witness_free.get_cloned(shard, &key);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.poly_witness_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.poly_witness_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.poly_witness_hits, &row.poly_witness_misses)
     }
 
     /// Publishes a witness-free polymorphization summary (covering all 4 lattice levels:
@@ -1878,16 +1569,11 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_item_key(key);
         let inserted = self.poly_witness_free.insert_if_absent(shard, key, || {
-            let mut u = OwnVec::with_capacity_in(usage.len(), alloc);
-            u.extend_from_slice(usage);
-            let mut deps = OwnVec::with_capacity_in(adt_deps.len(), alloc);
-            deps.extend_from_slice(adt_deps);
+            let u = OwnVec::from_slice_in(usage, alloc);
+            let deps = OwnVec::from_slice_in(adt_deps, alloc);
             Arc::new_in(SharedWitnessFreeUsage { usage: u, adt_deps: deps, can_canon }, alloc)
         });
-        if inserted {
-            self.counters.row(shard).poly_witness_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).poly_witness_puts)
     }
 
     /// Looks up the cached per-ADT [`crate::front2::poly_canon::AdtParamUse`] summary for
@@ -1899,12 +1585,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(key);
         let found = self.adt_param_use.get_cloned(shard, &key);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.adt_param_use_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.adt_param_use_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.adt_param_use_hits, &row.adt_param_use_misses)
     }
 
     /// Publishes the converged [`crate::front2::poly_canon::AdtParamUse`] summary for non-local
@@ -1925,16 +1606,11 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_item_key(key);
         let inserted = self.adt_param_use.insert_if_absent(shard, key, || {
-            let mut u = OwnVec::with_capacity_in(uses.len(), alloc);
-            u.extend_from_slice(uses);
-            let mut deps = OwnVec::with_capacity_in(adt_deps.len(), alloc);
-            deps.extend_from_slice(adt_deps);
+            let u = OwnVec::from_slice_in(uses, alloc);
+            let deps = OwnVec::from_slice_in(adt_deps, alloc);
             Arc::new_in(SharedAdtParamUse { uses: u, has_drop_impl, adt_deps: deps }, alloc)
         });
-        if inserted {
-            self.counters.row(shard).adt_param_use_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).adt_param_use_puts)
     }
 
     /// Records one generic call-site canonicalization attempt across parallel workers.
@@ -1954,18 +1630,17 @@ impl SharedLazyFront {
     #[inline]
     pub fn get_verify_answer(&self, question: &[u8]) -> Option<ContentId> {
         let shard = shard_of_bytes(question);
-        self.verify_answers.get_cloned_ref(shard, question)
+        self.verify_answers.get_cloned(shard, question)
     }
 
     /// Publishes a verified pure read-list answer digest for `question` into the bounded shared
     /// table. Returns `true` iff newly inserted.
     pub fn put_verify_answer(&self, question: &[u8], answer: ContentId) -> bool {
         let shard = shard_of_bytes(question);
-        if self.verify_answers.contains_ref(shard, question) {
+        if self.verify_answers.contains(shard, question) {
             return false;
         }
-        let mut owned = OwnVec::with_capacity_in(question.len(), self.alloc);
-        owned.extend_from_slice(question);
+        let owned = OwnVec::from_slice_in(question, self.alloc);
         self.verify_answers.insert_if_absent(shard, owned, || answer)
     }
 
@@ -2000,12 +1675,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(key);
         let found = self.fn_row_facts.get_cloned(shard, &(key, of_trait));
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.fn_row_facts_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.fn_row_facts_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.fn_row_facts_hits, &row.fn_row_facts_misses)
     }
 
     /// Publishes immutable head facts for non-local `(key, of_trait)`. Returns `true` iff newly
@@ -2028,15 +1698,9 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_item_key(key);
         let inserted = self.fn_row_facts.insert_if_absent(shard, (key, of_trait), || {
-            let mut owned_path = OwnString::with_capacity_in(path.len(), alloc);
-            owned_path.push_str(path);
-            let mut owned_symbol = OwnString::with_capacity_in(symbol.len(), alloc);
-            owned_symbol.push_str(symbol);
-            let owned_export = export.map(|e| {
-                let mut s = OwnString::with_capacity_in(e.len(), alloc);
-                s.push_str(e);
-                s
-            });
+            let owned_path = OwnString::from_str_in(path, alloc);
+            let owned_symbol = OwnString::from_str_in(symbol, alloc);
+            let owned_export = export.map(|e| OwnString::from_str_in(e, alloc));
             Arc::new_in(
                 SharedFnRowFacts {
                     kind,
@@ -2053,10 +1717,7 @@ impl SharedLazyFront {
                 alloc,
             )
         });
-        if inserted {
-            self.counters.row(shard).fn_row_facts_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).fn_row_facts_puts)
     }
 
     // ---- Shared canonical front-end query caches (`resolve`, `drop_impl`, `track_caller`) ----
@@ -2071,14 +1732,9 @@ impl SharedLazyFront {
     #[inline]
     pub fn get_resolve(&self, key_bytes: &[u8]) -> Option<SharedBytes> {
         let shard = shard_of_resolve_key(key_bytes);
-        let found = self.resolve_cache.get_cloned_ref(shard, key_bytes);
+        let found = self.resolve_cache.get_cloned(shard, key_bytes);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.resolve_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.resolve_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.resolve_hits, &row.resolve_misses)
     }
 
     /// Publishes canonical encoded resolved instance bytes (`encode_instance(resolved_item,
@@ -2086,21 +1742,16 @@ impl SharedLazyFront {
     /// newly inserted.
     pub fn put_resolve(&self, key_bytes: &[u8], val_bytes: &[u8]) -> bool {
         let shard = shard_of_resolve_key(key_bytes);
-        if self.resolve_cache.contains_ref(shard, key_bytes) {
+        if self.resolve_cache.contains(shard, key_bytes) {
             return false;
         }
         let alloc = self.alloc;
-        let mut owned_key = OwnVec::with_capacity_in(key_bytes.len(), alloc);
-        owned_key.extend_from_slice(key_bytes);
+        let owned_key = OwnVec::from_slice_in(key_bytes, alloc);
         let inserted = self.resolve_cache.insert_if_absent(shard, owned_key, || {
-            let mut owned_val = OwnVec::with_capacity_in(val_bytes.len(), alloc);
-            owned_val.extend_from_slice(val_bytes);
+            let owned_val = OwnVec::from_slice_in(val_bytes, alloc);
             Arc::new_in(owned_val, alloc)
         });
-        if inserted {
-            self.counters.row(shard).resolve_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).resolve_puts)
     }
 
     /// Number of `adt_drop_impl` entries currently retained.
@@ -2118,12 +1769,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(adt);
         let found = self.drop_impl_cache.get_cloned(shard, &adt);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.drop_impl_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.drop_impl_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.drop_impl_hits, &row.drop_impl_misses)
     }
 
     /// Publishes the `Drop` impl resolution for non-body-local ADT `adt`. Rejects body-local ADTs
@@ -2134,10 +1780,7 @@ impl SharedLazyFront {
         }
         let shard = shard_of_item_key(adt);
         let inserted = self.drop_impl_cache.insert_if_absent(shard, adt, || impl_key);
-        if inserted {
-            self.counters.row(shard).drop_impl_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).drop_impl_puts)
     }
 
     /// Number of `track_caller` entries currently retained.
@@ -2151,12 +1794,7 @@ impl SharedLazyFront {
         let shard = shard_of_item_key(key);
         let found = self.track_caller_cache.get_cloned(shard, &key);
         let row = self.counters.row(shard);
-        if found.is_some() {
-            row.track_caller_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            row.track_caller_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        found
+        counted(found, &row.track_caller_hits, &row.track_caller_misses)
     }
 
     /// Publishes the `#[track_caller]` answer for function item `key`. Returns `true` iff newly
@@ -2164,10 +1802,7 @@ impl SharedLazyFront {
     pub fn put_track_caller(&self, key: ItemKey, track_caller: bool) -> bool {
         let shard = shard_of_item_key(key);
         let inserted = self.track_caller_cache.insert_if_absent(shard, key, || track_caller);
-        if inserted {
-            self.counters.row(shard).track_caller_puts.fetch_add(1, Ordering::Relaxed);
-        }
-        inserted
+        count_put(inserted, &self.counters.row(shard).track_caller_puts)
     }
 }
 
@@ -2198,6 +1833,7 @@ impl VerifiedTextCache for SharedLazyFront {
 mod tests {
     use std::thread;
     use super::*;
+    use blaze_build::data::DataReloc;
     use blaze_build::InstanceKey;
 
     fn make_pure_record(val: u8) -> DataRecord<Global> {
@@ -2617,7 +2253,7 @@ mod tests {
         let swapped = run_const_bit_dst_schedule(42, 24, 96, 2000, PlantedConstBitBug::SwapPrimTy);
         assert!(swapped.is_err(), "planted SwapPrimTy bug must be caught by the DST oracle");
 
-        // Concurrent multi-worker storm across shards under bounded capacity.
+        // Concurrent workers compete for the same bounded capacity.
         let alloc = blaze_own::testing::heap().shared();
         let cap = 32usize;
         let universe = 96usize;

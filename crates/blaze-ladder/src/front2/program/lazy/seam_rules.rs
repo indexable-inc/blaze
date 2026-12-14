@@ -443,134 +443,44 @@ fn caller_site_base<'n, S: PositionSource<'n>>(
     owner: ItemKey,
     cache: Option<&mut SiteCache<'n>>,
 ) -> Result<CallerSiteBase<'n>, SiteGap> {
-    let asked = owner;
-    let mut cur = owner;
-    let mut base_add = 0u32;
-    let mut uses_offset = true;
-    let mut overflow_local = None;
-    let mut leaf: Option<(ItemKey, u32)> = None;
-    let anchor = 'anchor: {
-        for _ in 0..=store.locals.kept() {
-            if let Some(local) = store.locals.head(cur) {
-                let enclosing = store
-                    .fns
-                    .get(&local.enclosing)
-                    .ok_or(SiteGap::NoEnclosingRow { local: cur, enclosing: local.enclosing })?
-                    .text;
-                let range = local.range;
-                let outside = SiteGap::LocalOutsideEnclosing { local: cur };
-                let start = usize::try_from(range.start).map_err(|_| outside)?;
-                let end = usize::try_from(range.end).map_err(|_| outside)?;
-                let written = enclosing.get(start..end).ok_or(outside)?;
-                if written == local.text {
-                    leaf.get_or_insert((cur, base_add));
-                    base_add = range.start.checked_add(base_add).ok_or(outside)?;
-                    overflow_local = Some(cur);
-                } else {
-                    leaf = None;
-                    base_add = range.start;
-                    uses_offset = false;
-                    overflow_local = None;
-                }
-                cur = local.enclosing;
-                continue;
-            }
-            let anchor = match keys.origin(cur) {
-                Some(crate::front2::keys::Origin::Member { .. }) => {
-                    let text = store.fns.get(&cur).ok_or(SiteGap::NoRow { item: cur })?.text;
-                    let (container, row) = keys
-                        .source_member(names, cur, text)
-                        .ok_or(SiteGap::NoMemberRow { owner: cur })?;
-                    Anchor::Member { container, row }
-                }
-                _ => {
-                    let lib =
-                        keys.library_in(names, cur).ok_or(SiteGap::NoLibrary { owner: cur })?;
-                    Anchor::from_lib(names, lib).ok_or(SiteGap::NoAnchor { item: cur })?
-                }
-            };
-            break 'anchor anchor;
-        }
-        return Err(SiteGap::TooDeep { owner: asked, kept: store.locals.kept() });
-    };
+    let BodySite { anchor, offset: base_add, local, uses_offset, overflow_local } =
+        body_anchor(names, keys, store, owner, 0)?;
     let (krate, file, first) = anchor
         .placement_cached(names, store.tys.alloc(), cache)
-        .map_err(|gap| SiteGap::Placement { item: asked, gap })?;
-    let clash = |_| SiteGap::KeyClash { item: asked };
-    let base = match (first.is_invocation(), leaf) {
-        (true, _) => {
-            let item = keys.item(anchor.lib()).map_err(clash)?;
-            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile {
-                item: asked,
-                krate,
-                file,
-            })?;
-            CallerSiteBase::Fixed {
-                site: blaze_build::CallerSite { file, item, offset: 0 },
-                check_add: if uses_offset { base_add } else { 0 },
-                local: overflow_local,
-            }
-        }
-        (false, Some((live, rel_base))) => {
-            let declaration = base_add.checked_sub(rel_base).ok_or(SiteGap::BeforeDeclaration {
-                item: asked,
-                offset: base_add,
-                first: rel_base,
-            })?;
-            // The site counts from the declaration's first token (local_position.rs
-            // `first_token`: past a doc comment), as `source_position` and the cold reading
-            // read it.
-            let (source, first_tok) =
-                local_position::key_at(names, krate, anchor, declaration, store.tys.alloc())
-                    .map_err(|gap| SiteGap::Placement { item: asked, gap })?;
-            let local = keys
-                .file_source_local(source, live)
-                .map_err(|_| SiteGap::LocalKey { item: asked, declaration })?;
-            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile {
-                item: asked,
-                krate,
-                file,
-            })?;
-            if uses_offset {
-                CallerSiteBase::Linear {
-                    file,
-                    item: local,
-                    base_add,
-                    sub: first_tok,
-                    local: overflow_local,
-                }
-            } else {
-                let off = base_add.checked_sub(first_tok).ok_or(SiteGap::BeforeDeclaration {
-                    item: asked,
-                    offset: base_add,
-                    first: first_tok,
-                })?;
-                CallerSiteBase::Fixed {
-                    site: blaze_build::CallerSite { file, item: local, offset: off },
-                    check_add: 0,
-                    local: None,
-                }
-            }
-        }
-        (false, None) => {
-            let item = keys.item(anchor.lib()).map_err(clash)?;
-            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile {
-                item: asked,
-                krate,
-                file,
-            })?;
-            if uses_offset {
-                CallerSiteBase::Linear { file, item, base_add, sub: 0, local: overflow_local }
-            } else {
-                CallerSiteBase::Fixed {
-                    site: blaze_build::CallerSite { file, item, offset: base_add },
-                    check_add: 0,
-                    local: None,
-                }
-            }
-        }
+        .map_err(|gap| SiteGap::Placement { item: owner, gap })?;
+    let (item, sub) = if !first.is_invocation() && let Some((live, relative)) = local {
+        let declaration = base_add.checked_sub(relative).ok_or(SiteGap::BeforeDeclaration {
+            item: owner, offset: base_add, first: relative,
+        })?;
+        // Count from the declaration's first token, past any doc comment, as on cold reads.
+        let (source, token) =
+            local_position::key_at(names, krate, anchor, declaration, store.tys.alloc())
+                .map_err(|gap| SiteGap::Placement { item: owner, gap })?;
+        let item = keys.file_source_local(source, live)
+            .map_err(|_| SiteGap::LocalKey { item: owner, declaration })?;
+        (item, token)
+    } else {
+        (keys.item(anchor.lib()).map_err(|_| SiteGap::KeyClash { item: owner })?, 0)
     };
-    Ok(base)
+    let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile { item: owner, krate, file })?;
+    if first.is_invocation() {
+        return Ok(CallerSiteBase::Fixed {
+            site: blaze_build::CallerSite { file, item, offset: 0 },
+            check_add: if uses_offset { base_add } else { 0 },
+            local: overflow_local,
+        });
+    }
+    if uses_offset {
+        return Ok(CallerSiteBase::Linear { file, item, base_add, sub, local: overflow_local });
+    }
+    let offset = base_add.checked_sub(sub).ok_or(SiteGap::BeforeDeclaration {
+        item: owner, offset: base_add, first: sub,
+    })?;
+    Ok(CallerSiteBase::Fixed {
+        site: blaze_build::CallerSite { file, item, offset },
+        check_add: 0,
+        local: None,
+    })
 }
 
 /// Keep the stable identity of the declaration that supplies the expression's
@@ -873,6 +783,16 @@ impl<'n> Anchor<'n> {
                 };
                 Ok(cfg.eval(pred) == Some(true))
             };
+            // Find the next separator without splitting a nested token group.
+            let comma = |mut i: usize, end: usize| -> Result<usize, PositionGap> {
+                while i < end && !punct(i, ',') {
+                    i = match kind(i) {
+                        Some(TokenKind::Open(_)) => tokens.close_of(i).ok_or(PositionGap::NoItem)? + 1,
+                        _ => i + 1,
+                    };
+                }
+                Ok(i)
+            };
             // Iterative meta-item stack: `(meta_start, meta_end, direct_hash)`.
             // `Some(hash)` for a top-level `#[meta]` (rustc starts at `#`); `None` for an inner
             // meta unwrapped from `cfg_attr(..)` (rustc starts at the meta item's first token).
@@ -917,29 +837,12 @@ impl<'n> Anchor<'n> {
                                 {
                                     return first_byte(k);
                                 }
-                                // The list's next path: past this one's `,`, a group skipped whole.
-                                while k < group && !punct(k, ',') {
-                                    k = match kind(k) {
-                                        Some(TokenKind::Open(_)) => {
-                                            tokens.close_of(k).ok_or(PositionGap::NoItem)? + 1
-                                        }
-                                        _ => k + 1,
-                                    };
-                                }
-                                k += 1;
+                                k = comma(k, group)? + 1;
                             }
                         }
                         "cfg_attr" => {
                             let pred_start = p_end + 1;
-                            let mut k = pred_start;
-                            while k < group && !punct(k, ',') {
-                                k = match kind(k) {
-                                    Some(TokenKind::Open(_)) => {
-                                        tokens.close_of(k).ok_or(PositionGap::NoItem)? + 1
-                                    }
-                                    _ => k + 1,
-                                };
-                            }
+                            let k = comma(pred_start, group)?;
                             if k >= group || k == pred_start {
                                 continue;
                             }
@@ -952,16 +855,7 @@ impl<'n> Anchor<'n> {
                             let stack_base = metas.len();
                             let mut item_start = k + 1;
                             while item_start < group {
-                                let mut item_end = item_start;
-                                while item_end < group && !punct(item_end, ',') {
-                                    item_end = match kind(item_end) {
-                                        Some(TokenKind::Open(_)) => {
-                                            tokens.close_of(item_end).ok_or(PositionGap::NoItem)?
-                                                + 1
-                                        }
-                                        _ => item_end + 1,
-                                    };
-                                }
+                                let item_end = comma(item_start, group)?;
                                 if item_end > item_start {
                                     metas.push((item_start, item_end, None));
                                 }
@@ -1212,6 +1106,10 @@ struct BodySite<'n> {
     /// The innermost declaration actually written in the top item's text,
     /// and the expression (or generating macro invocation) relative to it.
     local: Option<(ItemKey, u32)>,
+    /// A generated declaration discards the expression offset. For written ones retain
+    /// the outermost addition's owner so cached sites report overflow at the same local.
+    uses_offset: bool,
+    overflow_local: Option<ItemKey>,
 }
 
 /// Each step that finds no fact is its own [`SiteGap`] (rule 19). The enclosing heads are the
@@ -1227,6 +1125,8 @@ fn body_anchor<'n, S: NamesSource<'n>>(
 ) -> Result<BodySite<'n>, SiteGap> {
     let asked = owner;
     let mut leaf = None;
+    let mut uses_offset = true;
+    let mut overflow_local = None;
     for _ in 0..=store.locals.kept() {
         if let Some(local) = store.locals.head(owner) {
             let enclosing = store
@@ -1236,11 +1136,16 @@ fn body_anchor<'n, S: NamesSource<'n>>(
                 .text;
             let range = local.range;
             let outside = SiteGap::LocalOutsideEnclosing { local: owner };
-            let written = enclosing.get(range.start as usize..range.end as usize).ok_or(outside)?;
+            let start = usize::try_from(range.start).map_err(|_| outside)?;
+            let end = usize::try_from(range.end).map_err(|_| outside)?;
+            let written = enclosing.get(start..end).ok_or(outside)?;
             if written == local.text {
                 leaf.get_or_insert((owner, offset));
                 offset = range.start.checked_add(offset).ok_or(outside)?;
+                overflow_local = Some(owner);
             } else {
+                uses_offset = false;
+                overflow_local = None;
                 leaf = None;
                 offset = range.start;
             }
@@ -1259,7 +1164,7 @@ fn body_anchor<'n, S: NamesSource<'n>>(
                 Anchor::from_lib(names, lib).ok_or(SiteGap::NoAnchor { item: owner })?
             }
         };
-        return Ok(BodySite { anchor, offset, local: leaf });
+        return Ok(BodySite { anchor, offset, local: leaf, uses_offset, overflow_local });
     }
     Err(SiteGap::TooDeep { owner: asked, kept: store.locals.kept() })
 }
@@ -1302,7 +1207,7 @@ pub(in crate::front2::program) fn source_position<'n, S: PositionSource<'n>>(
         let declaration = point.offset.checked_sub(relative).ok_or(PositionGap::NoItem)?;
         let text = point.anchor.text(names).ok_or(PositionGap::NoItem)?;
         let first = local_position::first_token(text, declaration).ok_or(PositionGap::PastText)?;
-        return position_in_file_cached(
+        return position_in_file(
             names,
             point.anchor,
             first.checked_add(site).ok_or(PositionGap::PastText)?,
@@ -1311,7 +1216,7 @@ pub(in crate::front2::program) fn source_position<'n, S: PositionSource<'n>>(
         );
     }
     let point = body_anchor(names, keys, store, item, site).map_err(|_| PositionGap::NoItem)?;
-    position_in_file_cached(names, point.anchor, point.offset, store.tys.alloc(), cache)
+    position_in_file(names, point.anchor, point.offset, store.tys.alloc(), cache)
 }
 
 impl<'n> crate::front2::source::Records<'n> {
@@ -1416,24 +1321,16 @@ fn position_of_source_key<'n, S: PositionSource<'n>>(
     alloc: Alloc<'_>,
 ) -> Result<(u32, u32), PositionGap> {
     let first = item.0.to_be_bytes();
+    let position = |lib| {
+        let anchor = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?;
+        position_in_file(names, anchor, site, alloc, None)
+    };
     if let Some(lib) = names.key_beginning(first) {
-        return position_in_file(
-            names,
-            Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?,
-            site,
-            alloc,
-        );
+        return position(lib);
     }
-    let mut whole = [0; 32];
-    whole[..16].copy_from_slice(&first);
-    let krate = names.crate_of(LibKey(ContentId(whole))).ok_or(PositionGap::NoItem)?;
+    let krate = super::locate::key_crate(names, item).ok_or(PositionGap::NoItem)?;
     if let Some(lib) = names.member_beginning(krate, item)? {
-        return position_in_file(
-            names,
-            Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?,
-            site,
-            alloc,
-        );
+        return position(lib);
     }
     if first[8] & LibKey::INNER == 0 {
         return Err(PositionGap::NoItem);
@@ -1449,21 +1346,15 @@ impl<'n> Start<'n> {
         text: &str,
         alloc: Alloc<'_>,
     ) -> Result<u32, PositionGap> {
+        let invocation = |at: u32, body: &str| {
+            let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
+            let past = past_outer_attributes(body, 0, edition, alloc).ok_or(PositionGap::NoItem)?;
+            at.checked_add(past).ok_or(PositionGap::PastText)
+        };
         match self {
             Start::Byte(at) | Start::Copied(at, _) | Start::Invocation(at) => Ok(at),
-            Start::CallItem(at, lib) => {
-                let item = names.text_of(lib).ok_or(PositionGap::NoItem)?.text;
-                let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-                let past =
-                    past_outer_attributes(item, 0, edition, alloc).ok_or(PositionGap::NoItem)?;
-                at.checked_add(past).ok_or(PositionGap::PastText)
-            }
-            Start::CopiedCall(at, body) => {
-                let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-                let past =
-                    past_outer_attributes(body, 0, edition, alloc).ok_or(PositionGap::NoItem)?;
-                at.checked_add(past).ok_or(PositionGap::PastText)
-            }
+            Start::CallItem(at, lib) => invocation(at, names.text_of(lib).ok_or(PositionGap::NoItem)?.text),
+            Start::CopiedCall(at, body) => invocation(at, body),
             Start::Entry(index, part) | Start::MemberInvocation(index, part) => {
                 // The member row already has today's outline index. A loader may hand
                 // back independent buffers for the file and the member's text.
@@ -1486,10 +1377,7 @@ impl<'n> Start<'n> {
                     range.start
                 };
                 if matches!(self, Start::MemberInvocation(..)) {
-                    let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-                    let past = past_outer_attributes(part, 0, edition, alloc)
-                        .ok_or(PositionGap::NoItem)?;
-                    start.checked_add(past).ok_or(PositionGap::PastText)
+                    invocation(start, part)
                 } else {
                     Ok(start)
                 }
@@ -1521,15 +1409,6 @@ pub fn body_place<'n, S: PositionSource<'n>>(
 }
 
 fn position_in_file<'n, S: PositionSource<'n>>(
-    names: S,
-    anchor: Anchor<'n>,
-    site: u32,
-    alloc: Alloc<'_>,
-) -> Result<(u32, u32), PositionGap> {
-    position_in_file_cached(names, anchor, site, alloc, None)
-}
-
-fn position_in_file_cached<'n, S: PositionSource<'n>>(
     names: S,
     anchor: Anchor<'n>,
     site: u32,

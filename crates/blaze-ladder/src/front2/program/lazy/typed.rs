@@ -27,7 +27,7 @@
 //!   `owners_named`), so it asks [`TypedRecords::typed`] for the owner, never for the local;
 //!   there is no local key to ask with. WHEN THE OWNER'S RECORD IS READ, the reader files its
 //!   coroutines and closures in the store exactly as a clean check of the owner files them
-//!   (fill.rs `file_read_check`: opaque_auto.rs `file` into `Store::hidden`, the answer to
+//!   (fill.rs `check_one_key_by`: opaque_auto.rs `file` into `Store::hidden`, the answer to
 //!   `Question::Coroutine(owner, n)`; foreign_closures.rs `ClosureRows::file` into
 //!   `Store::closures`, the answer to `Question::Closure(owner, n)`), from the record's
 //!   columns and the run's lowering. A make that asks about a coroutine type (its `Drop`

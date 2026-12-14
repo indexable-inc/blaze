@@ -87,17 +87,19 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     bodies: impl Iterator<Item = &'c Checked<'static>>,
 ) -> (Statics, Vec<(ItemKey, Box<str>), Alloc<'static>>) {
-    // The work list, the done set and the refusals live across `ensure_want`, which may check
-    // bodies and so reset the per-body scratch (`work_alloc`), and the refusals are returned:
-    // they take the store's own allocator.
+    static_values_by_key(r, bodies.flat_map(|c| c.expr_defs.column::<1>().iter().filter_map(|d| {
+        if let tc::Def::Static(k, _) = *d { Some(k) } else { None }
+    })))
+}
+
+pub(crate) fn static_values_by_key<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    keys: impl IntoIterator<Item = ItemKey>,
+) -> (Statics, Vec<(ItemKey, Box<str>), Alloc<'static>>) {
+    // Head creation may reset per-body scratch while walking relocations.
     let lists = r.store.tys.alloc();
-    let mut todo: Vec<ItemKey, Alloc<'static>> = Vec::new_in(lists);
-    for c in bodies {
-        todo.extend(c.expr_defs.column::<1>().iter().filter_map(|d| match d {
-            tc::Def::Static(k, _) => Some(*k),
-            _ => None,
-        }));
-    }
+    let mut todo = Vec::new_in(lists);
+    todo.extend(keys);
     // Popped from the end: sorted descending, so the smallest key is evaluated first.
     todo.sort_unstable_by(|a, b| b.cmp(a));
     todo.dedup();

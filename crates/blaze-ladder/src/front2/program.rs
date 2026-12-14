@@ -63,6 +63,7 @@ mod ring_in_body_tests;
 mod linkage_tests;
 pub use left_out::{LeftAt, LeftOut};
 pub mod lazy;
+pub use lazy::{IntoWorldBridge, WorldBridge, WorldImage};
 pub mod walk_report;
 
 /// What the new front end refuses of a program, by name: each a stage it stopped at or a
@@ -515,16 +516,14 @@ const MOST_OBJECT_TRAITS: usize = 1024;
 /// (e.g. `nix::errno::consts::Errno` has >100 `= libc::E*` variants).
 const MOST_ADT_LENS: u32 = 1024;
 
-/// Every static `bodies` name, evaluated once ([`super::statics::static_values`]); one
-/// refused is named: in a survey filed in `left_out` and left out (each reader's build then
-/// names it: the builder's `NoStatic`), in a run the program's refusal.
-fn made_statics<'c>(
+/// File static refusals in survey mode. A run stops on the first.
+fn made_statics(
     r: &mut Records<'_, '_>,
-    bodies: impl Iterator<Item = &'c Checked<'static>>,
+    keys: impl IntoIterator<Item = ItemKey>,
     mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
     left: &mut HashMap<ItemKey, Box<str>, Global>,
 ) -> Result<super::statics::Statics, Front2Refusal> {
-    let (statics, refused) = super::statics::static_values(r, bodies);
+    let (statics, refused) = super::statics::static_values_by_key(r, keys);
     for (k, why) in refused {
         // A static declared in a body (bstd `main!`'s `MANIFEST`) has no path: its written
         // head and the item declaring it name it (front2/static_shown.rs). The class carries
@@ -542,53 +541,58 @@ fn made_statics<'c>(
     Ok(statics)
 }
 
-/// Each constant item `bodies` read by value, evaluated once by front2's evaluator (consts.rs
-/// `Consts::value`, the one that fills array lengths), in key order: a constant an EXPRESSION
-/// names (`Def::Const` in a checked body's `expr_defs`: what the builder's `Adts::const_value`
-/// asks for a path) and one a PATTERN names (`Def::Const` in `pat_defs`: what the builder's
-/// `const_bits` asks to compare a scrutinee with; the Reference, "Patterns", "Constant
-/// patterns": the value is compared, so it must exist before the body is built). One list,
-/// one evaluator, one refusal for both. Returns the records, sorted by key, and each constant
-/// the evaluator refused with its words (a nested evaluation included: `ConstFail` names the
-/// constant it stopped on). A path the check recorded generic arguments for
-/// (`Checked::const_args`: a trait's constant, an inherent impl's over its generics) is not
-/// asked here: it has a value only at an instance's ground arguments, pulled by the build
-/// before it walks that instance (const_at.rs, the seam's `const_at`). Its body is checked
-/// then, by this same evaluator, which the program keeps. A pattern's constant alike: one
-/// with recorded arguments (`Checked::pat_const_args`: an inherent impl's, `U256::ZERO`) is
-/// pulled at them by const_at.rs; one without is asked here.
-fn const_values<'c, 'n, S: super::source::NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bodies: impl Iterator<Item = &'c Checked<'static>>) -> (Vec<(ItemKey, DataRecord<Global>), Global>, Vec<(ItemKey, Box<str>), Global>) {
-    let mut asked: Vec<ItemKey, Global> = Vec::new_in(Global);
+/// Discover value references for both eager and lazy bodies without world edges.
+fn body_references(
+    checked: &Checked<'static>,
+    mut function: impl FnMut(ItemKey),
+    consts: &mut Vec<ItemKey, Alloc<'_>>,
+    statics: &mut Vec<ItemKey, Alloc<'_>>,
+) {
+    let args = checked.const_args.column::<0>();
+    for (e, &def) in checked.expr_defs.column::<0>().iter().zip(checked.expr_defs.column::<1>()) {
+        match def {
+            tc::Def::Fn(k) => function(k),
+            tc::Def::Const(k) if args.binary_search(e).is_err() => consts.push(k),
+            tc::Def::Static(k, _) => statics.push(k),
+            tc::Def::Const(_) | tc::Def::Ctor { .. } | tc::Def::Adt(_) | tc::Def::Trait(_)
+            | tc::Def::TyParam(_) | tc::Def::Prim(_) | tc::Def::SelfTy | tc::Def::Alias(_) => {}
+        }
+    }
+    let pat_args = checked.pat_const_args.column::<0>();
+    for (p, &def) in checked.pat_defs.column::<0>().iter().zip(checked.pat_defs.column::<1>()) {
+        if let tc::Def::Const(k) = def && pat_args.binary_search(p).is_err() {
+            consts.push(k);
+        }
+    }
+}
+
+fn eval_const<'n, S: super::source::NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: ItemKey) -> Result<DataRecord<Global>, Box<str>> {
+    let Some((consts, prepared)) = r.consts.take() else {
+        return Err(Box::from("no evaluator: the program's records hold none"));
+    };
+    let result = consts.value(r, prepared, key).map(super::const_at::data_record);
+    r.consts = Some((consts, prepared));
+    result.map_err(|error| format!("{error}").replace('\n', " ").into_boxed_str())
+}
+
+/// Generic constants (including patterns) wait for ground arguments in `const_at`.
+fn const_values<'c, 'n, S: super::source::NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    bodies: impl Iterator<Item = &'c Checked<'static>>,
+    statics: &mut Vec<ItemKey, Alloc<'static>>,
+) -> (Vec<(ItemKey, DataRecord<Global>), Global>, Vec<(ItemKey, Box<str>), Global>) {
+    let mut asked = Vec::new_in(r.store.tys.alloc());
     for c in bodies {
-        let at_args = c.const_args.column::<0>();
-        asked.extend(c.expr_defs.column::<0>().iter().zip(c.expr_defs.column::<1>().iter()).filter_map(|(e, d)| match d {
-            tc::Def::Const(k) if at_args.binary_search(e).is_err() => Some(*k),
-            _ => None,
-        }));
-        let pat_at_args = c.pat_const_args.column::<0>();
-        asked.extend(c.pat_defs.column::<0>().iter().zip(c.pat_defs.column::<1>().iter()).filter_map(|(p, d)| match d {
-            tc::Def::Const(k) if pat_at_args.binary_search(p).is_err() => Some(*k),
-            _ => None,
-        }));
+        body_references(c, |_| {}, &mut asked, statics);
     }
     asked.sort_unstable();
     asked.dedup();
     let mut values = Vec::with_capacity_in(asked.len(), Global);
     let mut refused = Vec::new_in(Global);
     for k in asked {
-        let Some((consts, prepared)) = r.consts.take() else {
-            refused.push((k, Box::from("no evaluator: the program's records hold none")));
-            continue;
-        };
-        let made = consts.value(r, prepared, k).map(super::const_at::data_record);
-        r.consts = Some((consts, prepared));
-        match made {
+        match eval_const(r, k) {
             Ok(record) => values.push((k, record)),
-            Err(e) => {
-                // Whole, on one line (rule 19; see statics.rs `one_static`).
-                let said = format!("{e}");
-                refused.push((k, said.chars().map(|c| if c == '\n' { ' ' } else { c }).collect::<Box<str>>()));
-            }
+            Err(why) => refused.push((k, why)),
         }
     }
     (values, refused)
@@ -616,7 +620,6 @@ fn dyn_principals<'v>(views: impl Iterator<Item = PTys<'v>>) -> Vec<ItemKey, Glo
     asked
 }
 
-/// Each trait of `asked` not yet in `tables`, with every supertrait under it, made into
 /// Why ensuring a head [`super::heads::Want`] failed.
 pub(super) enum WantError {
     Const { key: LibKey, error: super::consts::ConstFail },
@@ -654,6 +657,7 @@ pub(super) fn ensure_want<'n, S: super::source::NamesSource<'n>>(
     }
 }
 
+/// Add each missing trait in `asked` and its supertraits to
 /// `tables` (the whole program passes an empty map once; the lazy program its own map, per
 /// body, so a trait is made once per command). `asked` and `tables` are in their owner's
 /// allocator (`A`, `M`); the tables' rows in `store.tys.alloc()`, the walk's scratch in
@@ -1184,25 +1188,11 @@ impl<'a, 'n> MakeState<'a, 'n> {
             for &k in missing.iter() {
                 let why: Option<Box<str>> = match records.keys.library_in(records.names, k) {
                     None => Some("no library key".into()),
-                    // A constant a head names (a pattern type's range end, `UsizeNoHighBit`'s
-                    // `HALF_USIZE`) is evaluated as met and the head made again, at most
-                    // `MOST_ADT_LENS` times, as a body's lowering does.
-                    Some(lib) => {
-                        let mut lens = 0;
-                        loop {
-                            match records.store.ensure(records.names, records.keys, super::heads::Want::Adt(lib)) {
-                                Err(super::heads::HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_ADT_LENS => {
-                                    lens += 1;
-                                    if let Err(e) = super::check::eval_len(records, c) {
-                                        break Some(format!("the constant {c:x} its head names: {e:?}").into_boxed_str());
-                                    }
-                                }
-                                Err(e) => break Some(format!("{e:?}").into_boxed_str()),
-                                Ok(()) if !records.store.adts.contains_key(&k) => break Some("made, but no row filed under its key".into()),
-                                Ok(()) => break None,
-                            }
-                        }
-                    }
+                    Some(lib) => match ensure_want(records, super::heads::Want::Adt(lib)) {
+                        Err(e) => Some(format!("{e}").into_boxed_str()),
+                        Ok(()) if !records.store.adts.contains_key(&k) => Some("made, but no row filed under its key".into()),
+                        Ok(()) => None,
+                    },
                 };
                 let Some(why) = why else { continue };
                 let adt = fn_shown(records, k).into_boxed_str();
@@ -1227,13 +1217,11 @@ impl<'a, 'n> MakeState<'a, 'n> {
         records: &mut Records<'_, 'n>,
         census_bodies: &[(Body<'n>, Checked<'static>)],
     ) -> Result<ProgramAssets, Front2Refusal> {
-        // Every constant a checked body reads by value, evaluated once now (the builder's
-        // `const_value` reads the record); one the evaluator refuses is named: in a survey filed
-        // and left out (each reader's build then names it), in a run the program's refusal.
-        let (values, refused) = const_values(
-            records,
-            self.checked.iter().flatten().chain(census_bodies.iter().map(|(_, c)| c)).chain(self.inline_specs.iter().map(|s| &s.checked)),
-        );
+        let bodies = self.checked.iter().flatten()
+            .chain(census_bodies.iter().map(|(_, c)| c))
+            .chain(self.inline_specs.iter().map(|s| &s.checked));
+        let mut static_keys = Vec::new_in(self.alloc);
+        let (values, refused) = const_values(records, bodies.clone(), &mut static_keys);
         for (k, why) in refused {
             let constant = fn_shown(records, k).into_boxed_str();
             match self.left_out.as_deref_mut() {
@@ -1245,16 +1233,8 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 None => return Err(Front2Refusal::Const { constant: super::item_shown::refused(records, k), why }),
             }
         }
-        let statics = made_statics(
-            records,
-            self.checked.iter().flatten().chain(census_bodies.iter().map(|(_, c)| c)).chain(self.inline_specs.iter().map(|s| &s.checked)),
-            self.left_out.as_deref_mut(),
-            &mut self.left,
-        )?;
-        let views = core::iter::once(records.store.tys.view())
-            .chain(self.checked.iter().flatten().map(|c| c.types.view()))
-            .chain(census_bodies.iter().map(|(_, c)| c.types.view()))
-            .chain(self.inline_specs.iter().map(|s| s.checked.types.view()));
+        let statics = made_statics(records, static_keys, self.left_out.as_deref_mut(), &mut self.left)?;
+        let views = core::iter::once(records.store.tys.view()).chain(bodies.map(|c| c.types.view()));
         let asked = dyn_principals(views);
         let mut objects: HashMap<ItemKey, ObjectTable, Global> = HashMap::new_in(Global);
         object_tables(records, asked, &mut objects, self.left_out.as_deref_mut())?;
@@ -1349,52 +1329,29 @@ impl<'a, 'n> MakeState<'a, 'n> {
         let mut fns = Vec::with_capacity_in(main.len() + bodies.len() + bodiless.len(), g);
         let mut by_key = HashMap::new_in(g);
         let all = main.into_iter().chain(bodies);
-        let bodied = all.map(|(body, checked, path)| (body.owner, Some((body, checked)), Ok::<_, super::row_path::NoRowPath>(path), false));
-        let bodiless = bodiless.into_iter().map(|(k, path)| (k, None, path, false));
-        let declared = declared.into_iter().map(|(k, path)| (k, None, path, true));
-        // Each fn's row is made with a verdict (program/tabled.rs): nothing that goes wrong
-        // for ONE fn can return from here except through `left_out_or_stop`, the one place
-        // that says what a fn's refusal means: a survey files it and goes on (a call of the
-        // fn is then a refused callee), a run stops with it.
-        let mut first = true;
-        for (key, body, path, of_trait) in bodied.chain(bodiless).chain(declared) {
-            let of_main = core::mem::replace(&mut first, false) && entry.is_some();
-            let path = match path {
-                Ok(path) => path,
-                Err(no) => {
-                    tabled::left_out_or_stop(key, no.item.boxed(), Front2Refusal::NoRowPath(no), &mut self.left, self.left_out.as_deref_mut())?;
-                    if of_main {
-                        entry = None;
-                    }
-                    continue;
-                }
-            };
+        let mut inline_for_specs = blaze_own::Vec::with_capacity_in(spec_lowered.len(), alloc);
+        let bodied = all.map(|(body, checked, path)| (body.owner, Some((body, checked)), Ok(path), false, None));
+        let bodiless = bodiless.into_iter().map(|(k, path)| (k, None, path, false, None));
+        let declared = declared.into_iter().map(|(k, path)| (k, None, path, true, None));
+        let specs = spec_lowered.into_iter().map(|(orig, args, body, checked, path)| {
+            (body.owner, Some((body, checked)), Ok(path), false, Some((orig, args)))
+        });
+        let rows = bodied.chain(bodiless).chain(declared).chain(specs);
+        for (index, (key, body, path, of_trait, spec)) in rows.enumerate() {
             match tabled::table_one(names, &front.keys, store, front.index.scope(), key, body, path, of_trait) {
                 tabled::Verdict::Tabled(row) => {
+                    if let Some((orig, args)) = spec {
+                        inline_for_specs.push(super::inline_for::SpecRow { orig, args, row: fns.len() });
+                    }
                     by_key.insert(key, fns.len());
                     fns.push(row);
                 }
                 tabled::Verdict::LeftOut { path, refusal } => {
                     tabled::left_out_or_stop(key, path, refusal, &mut self.left, self.left_out.as_deref_mut())?;
-                    // A survey whose `main` is left out has no entry (index 0 is another fn).
-                    if of_main {
+                    // If the survey left out main, row zero belongs to some other function.
+                    if index == 0 {
                         entry = None;
                     }
-                }
-            }
-        }
-        let mut inline_for_specs = blaze_own::Vec::with_capacity_in(spec_lowered.len(), alloc);
-        for (orig, args, body, checked, path) in spec_lowered {
-            let key = body.owner;
-            match tabled::table_one(names, &front.keys, store, front.index.scope(), key, Some((body, checked)), path, false) {
-                tabled::Verdict::Tabled(row) => {
-                    let row_idx = fns.len();
-                    by_key.insert(key, row_idx);
-                    fns.push(row);
-                    inline_for_specs.push(super::inline_for::SpecRow { orig, args, row: row_idx });
-                }
-                tabled::Verdict::LeftOut { path, refusal } => {
-                    tabled::left_out_or_stop(key, path, refusal, &mut self.left, self.left_out.as_deref_mut())?;
                 }
             }
         }
