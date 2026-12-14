@@ -49,6 +49,9 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     if argc < 1 || argv.is_null() || unsafe { (*argv).is_null() || !(*argv.add(argc as usize)).is_null() } {
         return 4;
     }
+    if !inline_crt() {
+        return 11;
+    }
     if !wide_arithmetic(argc as u128) {
         return 9;
     }
@@ -90,4 +93,43 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         return 1;
     }
     std::mem::size_of::<usize>() as i32
+}
+
+// The SDK implements these inline. Importing the names directly prevents
+// the loader from starting the executable.
+unsafe extern "C" {
+    fn printf(fmt: *const u8, ...) -> i32;
+    fn fprintf(stream: *mut u8, fmt: *const u8, ...) -> i32;
+    fn snprintf(buf: *mut u8, len: usize, fmt: *const u8, ...) -> i32;
+    fn vsnprintf(buf: *mut u8, len: usize, fmt: *const u8, args: *const u64) -> i32;
+    fn __acrt_iob_func(stream: u32) -> *mut u8;
+    fn ldexpf(f: f32, power: i32) -> f32;
+    fn frexpf(f: f32, power: *mut i32) -> f32;
+}
+
+fn inline_crt() -> bool {
+    let mut buffer = [0u8; 10];
+    let mut power = 0;
+    // SAFETY: all formats are terminated and match the argument types. Each
+    // length fits the writable buffer. On Windows ARM64 a va_list is a pointer
+    // to successive eight-byte argument slots, including promoted integers.
+    unsafe {
+        let written = snprintf(
+            buffer.as_mut_ptr(), buffer.len(), b"%d%d%d%d%d%d%.1f\0".as_ptr(),
+            1, 2, 3, 4, 5, 6, 7.5f64,
+        );
+        if written != 9 || buffer != *b"1234567.5\0" {
+            return false;
+        }
+        let args = [12345u64];
+        if vsnprintf(buffer.as_mut_ptr(), 4, b"%d\0".as_ptr(), args.as_ptr()) != 5
+            || buffer[3] != 0 || buffer[4] != b'5'
+        {
+            return false;
+        }
+        let stream = __acrt_iob_func(1);
+        !stream.is_null() && fprintf(stream, b"%s\0".as_ptr(), b"\0".as_ptr()) == 0
+            && printf(b"%s\0".as_ptr(), b"\0".as_ptr()) == 0
+            && frexpf(12.0f32, &mut power) == 0.75f32 && power == 4 && ldexpf(0.75f32, power) == 12.0f32
+    }
 }

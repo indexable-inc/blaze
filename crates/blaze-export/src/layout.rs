@@ -2893,7 +2893,7 @@ pub(crate) struct TextEmitPlan<'id> {
     text_at: u64,
     fns_text_len: usize,
     total_text_len: usize,
-    pub(crate) wide_runtime: crate::pe::WideRuntime,
+    pub(crate) arm64_runtime: crate::pe::Arm64Runtime,
     is_x86_64: bool,
     incremental: IncrementalLayoutConfig,
     pub(crate) overflow_at: u64,
@@ -2916,7 +2916,7 @@ impl<'id> TextEmitPlan<'id> {
         self.tls_targets.free();
         self.stub_at.free();
         self.veneers.free();
-        self.wide_runtime.free();
+        self.arm64_runtime.free();
         self.indices.free();
     }
 
@@ -3211,7 +3211,7 @@ impl<'id> TextEmitPlan<'id> {
             write32(text, x + 12, NOP);
         }
 
-        let runtime = self.wide_runtime.code.as_slice();
+        let runtime = self.arm64_runtime.code.as_slice();
         text[self.total_text_len - runtime.len()..].copy_from_slice(runtime);
         // Write direct-branch PLT stubs in the tail of `text`.
         for (k, (imp, &at)) in imports.iter().zip(self.stub_at.as_slice().iter()).enumerate() {
@@ -3781,6 +3781,9 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             }
         }
     }
+    if init_plan.platform == Platform::WindowsArm64 {
+        crate::pe::Arm64Runtime::add_dependencies(&mut imports);
+    }
     dedup_imports(&mut imports);
     u32::try_from(imports.len()).map_err(|cause| ExportError::Integer {
         cause, what: "import count", len: usize_to_u64(imports.len()),
@@ -3916,11 +3919,11 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     };
     let veneer_count = u32::try_from(veneers.len())
         .map_err(|_| ExportError::TooLarge { what: "AArch64 range-extension veneers", len: u64::MAX })?;
-    let wide_runtime = LinearGuard::new(
-        crate::pe::WideRuntime::plan(init_plan.platform, &imports, plan.text_at + text_cursor),
+    let arm64_runtime = LinearGuard::new(
+        crate::pe::Arm64Runtime::plan(init_plan.platform, &imports, plan.text_at + text_cursor),
         move |runtime| { with alloc = alloc { runtime.free(); } },
     );
-    text_cursor += usize_to_u64(wide_runtime.code.len());
+    text_cursor += usize_to_u64(arm64_runtime.code.len());
     let total_text_len = usize::try_from(text_cursor)
         .map_err(|cause| ExportError::Integer { cause, what: "the code region", len: text_cursor })?;
     let text_end = plan.text_at + text_cursor;
@@ -3947,7 +3950,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     for k in 0..imports.len() {
         let k_u64 = u64::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: u64::MAX })?;
         let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: k_u64 })?;
-        let to = match wide_runtime.address(k) {
+        let to = match arm64_runtime.address(k) {
             Some(target) => FixTo::Rebase { target },
             None => FixTo::Bind { import: k_u32 },
         };
@@ -4060,7 +4063,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         text_at: plan.text_at,
         fns_text_len,
         total_text_len,
-        wide_runtime: LinearGuard::dismiss(wide_runtime),
+        arm64_runtime: LinearGuard::dismiss(arm64_runtime),
         is_x86_64,
         incremental,
         overflow_at,

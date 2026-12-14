@@ -26,6 +26,7 @@ use crate::input::Platform;
 use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
 
 mod float_to_wide;
+mod ucrt;
 mod wide_div;
 mod wide_to_float;
 use crate::par::{
@@ -33,17 +34,32 @@ use crate::par::{
     OffsetSink, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
 
-/// The emitter calls these compiler runtime functions by C name. They are
-/// statically linked on Windows and have no corresponding system DLL exports.
-/// Each leaf lives at the end of .text. An ordinary rebased GOT slot serves
-/// indirect calls and the existing branch stubs serve direct calls.
-pub(crate) struct WideRuntime {
+/// Statically linked compiler builtins and UCRT inline functions. The caller
+/// uses the same rebased GOT slot for direct calls and function pointers.
+pub(crate) struct Arm64Runtime {
     pub(crate) code: Vec<u8>,
     /// Import index and RVA in the same order as the deduplicated imports.
     entries: Vec<(usize, u64)>,
+    /// Calls in these functions need the final IAT slot RVA.
+    calls: Vec<(usize, &'static str)>,
 }
 
-impl WideRuntime {
+impl Arm64Runtime {
+    /// Derive dependencies from the exact instructions to be emitted. Only
+    /// direct requests for inline wrappers pull in their backing UCRT exports.
+    pub(crate) fn add_dependencies(imports: &mut Vec<crate::layout::Import<'_>>) using alloc: Alloc<'_> {
+        use blaze_code::record::Symbol;
+        for i in 0..imports.len() {
+            if let Some(shim) = ucrt::Shim::named(imports[i].name) {
+                shim.emit(&mut |inst| {
+                    if let ucrt::Inst::Call(name) = inst {
+                        imports.push(crate::layout::Import { symbol: Symbol::of_name(name), name, weak: false });
+                    }
+                });
+            }
+        }
+    }
+
     pub(crate) fn plan(
         platform: Platform,
         imports: &[crate::layout::Import<'_>],
@@ -51,6 +67,7 @@ impl WideRuntime {
     ) -> Self using alloc: Alloc<'_> {
         let mut code = Vec::new();
         let mut entries = Vec::new();
+        let mut calls = Vec::new();
         if platform == Platform::WindowsArm64 {
             for (index, import) in imports.iter().enumerate() {
                 let at = start + usize_to_u64(code.len());
@@ -68,12 +85,37 @@ impl WideRuntime {
                     "__fixunsdfti" => float_to_wide::from_float(false, true, &mut emit),
                     "__fixsfti" => float_to_wide::from_float(true, false, &mut emit),
                     "__fixdfti" => float_to_wide::from_float(true, true, &mut emit),
-                    _ => continue,
+                    name => {
+                        let Some(shim) = ucrt::Shim::named(name) else { continue };
+                        shim.emit(&mut |inst| match inst {
+                            ucrt::Inst::Word(word) => bytes::u32(&mut code, word),
+                            ucrt::Inst::Call(target) => {
+                                calls.push((code.len(), target));
+                                code.extend_from_slice(&[0; 12]); // adrp / ldr / blr
+                            }
+                        });
+                    }
                 }
                 entries.push((index, at));
             }
         }
-        Self { code, entries }
+        Self { code, entries, calls }
+    }
+
+    fn bind_calls(
+        &self, text: &mut [u8], text_at: u64, imports: &[crate::layout::Import<'_>], iat: &[u64],
+    ) -> Result<(), ExportError> {
+        let start = text.len() - self.code.len();
+        for &(offset, name) in self.calls.as_slice() {
+            let slot = imports.iter().position(|item| item.name == name)
+                .and_then(|i| iat.get(i))
+                .ok_or(ExportError::PeEmit(PeEmitError::RelocOutOfBounds))?;
+            let at = start + offset;
+            let pc = text_at + usize_to_u64(at);
+            crate::layout::emit_got_stub(text, usize_to_u64(at), pc, *slot, blaze_code::record::Symbol::of_name(name), false)?;
+            bytes::set32(text, at + 8, blaze_code::a64::BLR_X16);
+        }
+        Ok(())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -86,6 +128,7 @@ impl WideRuntime {
 
     #[blaze::consumes]
     pub(crate) fn free(self) using alloc: Alloc<'_> {
+        self.calls.free();
         self.entries.free();
         self.code.free();
     }
@@ -2904,6 +2947,9 @@ fn default_windows_dll(raw: &str) -> &'static str {
             | "_exit"
             | "puts"
             | "putchar"
+            | "__acrt_iob_func"
+            | "__stdio_common_vfprintf"
+            | "__stdio_common_vsprintf"
             | "printf"
             | "fprintf"
             | "snprintf"
@@ -3196,13 +3242,25 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         move |v| v.drop_with(alloc),
     );
     let mut arm64_scopes = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
-    for (i, &(_, start)) in text_plan.wide_runtime.entries.iter().enumerate() {
-        let end = text_plan.wide_runtime.entries.get(i + 1)
+    let runtime = &text_plan.arm64_runtime;
+    for (i, &(k, start)) in runtime.entries.iter().enumerate() {
+        let end = runtime.entries.get(i + 1)
             .map_or(laid.text_at + usize_to_u64(text_len_usize), |&(_, at)| at);
         let offset = |rva: u64| u32::try_from(rva - laid.text_at)
             .map_err(|_| ExportError::PeEmit(PeEmitError::ImageTooLarge));
         let range = PeUnwindEntry { begin_offset: offset(start)?, end_offset: offset(end)?, prolog_size: 0 };
-        Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries);
+        if let Some(shim) = ucrt::Shim::named(laid.imports[k].name) {
+            let base = text_len_usize - runtime.code.len();
+            let code = &runtime.code[u32_to_usize(range.begin_offset) - base..u32_to_usize(range.end_offset) - base];
+            let saves = shim.saves();
+            if !Arm64Unwind::canonical(code, saves) {
+                return Err(ExportError::PeEmit(PeEmitError::InvalidArm64Frame { symbol: laid.imports[k].symbol }));
+            }
+            Arm64Unwind::plan_frame(code, saves, range.begin_offset, &mut unwind_entries, &mut arm64_scopes)
+                .map_err(ExportError::PeEmit)?;
+        } else {
+            Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries);
+        }
     }
     for (i, p) in laid.placed.iter().enumerate() {
         if p.folded || p.len == 0 {
@@ -3699,6 +3757,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         text_buf.as_mut_slice(),
         runner,
     )?;
+    runtime.bind_calls(text_buf.as_mut_slice(), laid.text_at, &laid.imports, &got_overrides)?;
     let direct_reloc_ns = runner.now_ns().saturating_sub(t_reloc_emit);
     times.reloc_ns = times.reloc_ns.saturating_add(direct_reloc_ns);
     times.aot_parallel_mmap_atoms = usize_to_u64(text_plan.unique_atom_count());
