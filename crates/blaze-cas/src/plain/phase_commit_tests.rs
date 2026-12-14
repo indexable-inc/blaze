@@ -851,6 +851,8 @@ fn live_lease_protects_retired_segments_and_expired_lease_unlinks_immediately() 
         sim.advance(Duration::from_nanos(GRACE_NS + 1_000_000_000));
         let (ready_during_lease, removed_during_lease, mut sim) = {
             let mut gc = Driven::planted(sim, Path::new("/sim"), reached_cfg(4, &root), &root, plant).expect("gc2 open");
+            let scanned_ns = gc.driver().wall_ns();
+            gc.set_external_reader_since(None, scanned_ns);
             let plan = gc.plan_gc().expect("plan during lease");
             let ran = gc.compact_foreground(2).expect("compact during lease");
             let removed: u32 = ran.iter().map(|s| s.removed).sum();
@@ -861,6 +863,8 @@ fn live_lease_protects_retired_segments_and_expired_lease_unlinks_immediately() 
         sim.advance(Duration::from_nanos(LEASE_NS + 1_000_000_000));
         let (ready_after_expiry, removed_after_expiry, bytes_out_unlink, sim) = {
             let mut gc = Driven::planted(sim, Path::new("/sim"), reached_cfg(5, &root), &root, plant).expect("gc3 open");
+            let scanned_ns = gc.driver().wall_ns();
+            gc.set_external_reader_since(None, scanned_ns);
             let plan = gc.plan_gc().expect("plan after expiry");
             // Reuse `plan_gc` cached reachability on a second immediate call.
             let plan2 = gc.plan_gc().expect("plan2 after expiry");
@@ -1278,6 +1282,8 @@ fn dead_pid_same_boot_lease_reclamation_dst() {
             let mut gc = Driven::planted(sim, Path::new("/sim"), boot_reached(8, gc_boot), &root, plant).expect("gc open");
             gc.set_pid(20_008);
             let reclaimed_count = gc.reclaim_dead_leases(&check);
+            let scanned_ns = gc.driver().wall_ns();
+            gc.set_external_reader_since(None, scanned_ns);
             let plan = gc.plan_gc().expect("plan_gc after dead-PID reclaim");
             let ran = gc.compact_foreground(4).expect("gc compact after dead-PID reclaim");
             let removed: u32 = ran.iter().map(|s| s.removed).sum();
@@ -1299,6 +1305,8 @@ fn dead_pid_same_boot_lease_reclamation_dst() {
         sim.advance(Duration::from_nanos(LEASE_NS + 1_000_000_000));
         let all_expired_after_lease_ns = {
             let mut gc2 = Driven::with(sim, Path::new("/sim"), boot_reached(9, gc_boot), &root).expect("gc2 open");
+            let scanned_ns = gc2.driver().wall_ns();
+            gc2.set_external_reader_since(None, scanned_ns);
             let _ = gc2.compact_foreground(4).expect("post-expiry compact");
             // Live rooted record MUST still read back byte-for-byte intact.
             let got = gc2.get(&rooted_k).expect("get rooted").expect("rooted record must survive");
@@ -1572,6 +1580,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
             let mut gc2 = open_plain(&mut sim, 3, Plant::None, &root, &settle);
             gc2.put(record(800_103), Namespace::LOCAL, TAG, &value(800_103)).expect("gc2 put");
             let mut ge = EffectList::new();
+            gc2.set_external_reader_since(None, sim.wall_ns());
             gc2.commit(&[], sim.wall_ns(), &mut ge).expect("gc2 commit");
             settle(&mut sim, &mut gc2, &mut ge);
             gc2.take_committed().expect("gc2 c").expect("gc2 c ok");
@@ -1657,6 +1666,7 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         {
             let mut gc2 = open_plain(&mut sim, 3, Plant::None, &root, &settle);
             let mut ge = EffectList::new();
+            gc2.set_external_reader_since(None, sim.wall_ns());
             assert!(gc2.compact(&mut ge), "gc2 starts");
             settle(&mut sim, &mut gc2, &mut ge);
             let sliced = gc2.take_sliced().expect("gc2 sliced");
@@ -1763,12 +1773,12 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
     );
 }
 
-/// External session leases (`set_external_reader_since`) protect retired segments past `GRACE_NS`
+/// An unscanned commit and GC with a live external session must both preserve retired segments past `GRACE_NS`
 /// even when a live reader opened lazily without committing a manifest lease, and `set_session_pinned`
 /// lets that live reader map those segments past `GRACE_NS` without false `StoreError::Lost`.
 /// Once the session lease clears, GC immediately unlinks the retired segments.
 #[test]
-fn external_session_lease_pins_retired_segments_and_late_reads_until_released() {
+fn unscanned_commit_and_gc_with_live_session_preserve_lazy_snapshot_until_release() {
     use core::time::Duration;
     use blaze_core::{Driver, wait::Deadline};
     use super::core::{EffectList, GRACE_NS, Plain, Probe, ROOT_LIFE_NS};
@@ -1857,8 +1867,21 @@ fn external_session_lease_pins_retired_segments_and_late_reads_until_released() 
         assert!(retired_any, "tier-0 merge must retire originals");
     }
 
-    // 4. Advance past `GRACE_NS` (90s): with the live session floor set, GC MUST NOT unlink.
+    // 4. A normal writer has no knowledge of the lazy reader. Even past grace, the
+    // absence of a manifest lease must not let its commit unlink the reader's files.
     sim.advance(Duration::from_nanos(GRACE_NS + 30_000_000_000));
+    let mut sim = {
+        let mut writer = Driven::with(sim, Path::new("/sim"), reached_cfg(6, &root), &root).expect("writer open");
+        writer.put(record(457_200), Namespace::LOCAL, TAG, &value(457_200)).expect("writer put");
+        writer.release_lease();
+        writer.commit_with(&[]).expect("unscanned commit");
+        writer.into_driver()
+    };
+    for (id, _) in reader.segments() {
+        assert!(sim.exists(&reader.segment_file_for_snapshot(id)), "unscanned commit unlinked reader segment {id:016x}");
+    }
+
+    // A scan that missed the reader predates the retirement. A fresh scan sees the reader.
     {
         let mut gc = Plain::new(reached_cfg(4, &root), &root);
         let mut ge = EffectList::new();
@@ -1866,7 +1889,10 @@ fn external_session_lease_pins_retired_segments_and_late_reads_until_released() 
         settle(&mut sim, &mut gc, &mut ge);
         gc.map_all_for_maintenance(sim.wall_ns(), &mut ge).expect("gc2 map_all");
         settle(&mut sim, &mut gc, &mut ge);
-        gc.set_external_reader_since(Some(reader_opened_ns));
+        gc.set_external_reader_since(None, reader_opened_ns);
+        let stale = gc.plan_gc(sim.wall_ns()).expect("plan with stale scan");
+        assert_eq!(stale.retired_ready, 0, "a scan must never authorize later retirements");
+        gc.set_external_reader_since(Some(reader_opened_ns), sim.wall_ns());
         let plan = gc.plan_gc(sim.wall_ns()).expect("plan while pinned");
         assert_eq!(plan.retired_ready, 0, "external session lease must keep retired_ready == 0 past GRACE_NS");
         let mut removed_pinned = 0u32;
@@ -1903,7 +1929,7 @@ fn external_session_lease_pins_retired_segments_and_late_reads_until_released() 
         settle(&mut sim, &mut gc, &mut ge);
         gc.map_all_for_maintenance(sim.wall_ns(), &mut ge).expect("gc3 map_all");
         settle(&mut sim, &mut gc, &mut ge);
-        gc.set_external_reader_since(None);
+        gc.set_external_reader_since(None, sim.wall_ns());
         let plan = gc.plan_gc(sim.wall_ns()).expect("plan after release");
         assert!(plan.retired_ready >= 5, "dropping external session lease must expose retired segments (got {})", plan.retired_ready);
         let mut removed_after = 0u32;

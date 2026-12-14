@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | [`RootPath`] | `NativeWorld::root`, which blaze-core's drivers take as a `std::path::Path` | a `Dir` handle from the start block, when the drivers open beneath a handle |
 //! | [`panicking`] | the debug check that a one-thread value and a started task end on the thread they began on (`sync::home`, `Cx`; the thread's mark itself is `blaze_sys`'s `thread_id`) | its unwinder's flag |
-//! | [`exit`], `exit_now`, [`fatal`] | `Host::exit` on a native `Io`, the end of `main` | `blaze_sys`'s `exit_group`: `std::process::exit` also flushes Rust std's stdout buffer (`std::rt::cleanup`), which a linked Rust-edition crate's `println!` may still fill, so it moves with `lang_start` |
+//! | [`exit`], [`fatal`] | `Host::exit` on a native `Io`, fatal startup errors | `blaze_sys`'s `exit_group`: `std::process::exit` also flushes Rust std's stdout buffer (`std::rt::cleanup`), which a linked Rust-edition crate's `println!` may still fill, so it moves with `lang_start` |
 //! | [`catch_unwind`], [`resume_unwind`] | a task's panic failing only its task; the simulated exit's unwind | bstd's own unwinder entry (on `library/unwind`) |
 //! | [`LazyLock`], [`OnceLock`] | `bstd::sync`'s `Lazy` and `Once` | the same two on bstd's one wait |
 //! | [`run`], [`Exit`] | the entry of a program of the blaze edition (`bstd::entry`): the native world made from the process's arguments, environment and start directory, and the status handed to Rust std's `lang_start` | bstd's own entry on `blaze-sys`: the start block read directly, no `lang_start` |
@@ -77,7 +77,7 @@ impl std::process::Termination for Exit {
 /// The process's entry for a `main` that takes its world: the native [`Io`] over the
 /// directory the process was started in, with its command line, its environment and
 /// [`Limits::USUAL`]; then [`run_in`]. What a failure says goes to standard error as one line,
-/// `error: <what>`, and the process exits with the status (0, or 1 for a failure).
+/// `error: <what>`, and the caller receives the status in [`Exit`].
 ///
 /// What the world is made from, each read here once and nowhere else:
 /// - the command line: an argument that is not UTF-8 stops the program before `main`, naming
@@ -91,9 +91,9 @@ impl std::process::Termination for Exit {
 /// `main`'s context is the root of the process's `Threads` pool (task/threads.rs): one worker
 /// per core of the machine's [`topology`], read when a scope first asks about the workers,
 /// each worker's thread started by the first wake that reaches it ([`pool::lazy`]). A program
-/// that spawns nothing starts no thread, and one that runs k tasks at once starts about k. When `main` returns, the effects it left in flight are drained (within
-/// [`POOL_STOP`], else the process fails naming them) and the process exits at once: the
-/// kernel frees the threads and tables, with no teardown.
+/// that spawns nothing starts no thread, and one that runs k tasks at once starts about k.
+/// When `main` returns, the runtime drains outstanding effects and stops the pool. Each
+/// step has [`POOL_STOP`] to finish before the run fails naming what remains.
 pub fn run<R: Outcome>(main: impl FnOnce(&Cx, Io) -> R) -> Exit {
     run_with(blaze_core::Os::process(), main)
 }
@@ -128,10 +128,19 @@ pub fn run_with_heap_at<R: Outcome>(
     level: fn(&crate::args::Args) -> crate::telemetry::Level,
     main: impl FnOnce(&Cx, Io, Heap) -> R,
 ) -> Exit {
+    run_from_start(os, process_start, level, main)
+}
+
+fn run_from_start<R: Outcome>(
+    os: &'static blaze_core::Os,
+    start: impl FnOnce() -> Result<&'static block::Block, String>,
+    level: fn(&crate::args::Args) -> crate::telemetry::Level,
+    main: impl FnOnce(&Cx, Io, Heap) -> R,
+) -> Exit {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _fault_report = blaze_core::interrupt::FaultReport::install();
     let heap = crate::entry::process_heap();
-    let world = process_start().and_then(|block| {
+    let world = start().and_then(|block| {
         let args = ArgList::process(block);
         // clone: the arguments' list (a borrow of the start block), read once by `level`.
         let chosen = level(&crate::args::Args::new(args.clone()));
@@ -285,24 +294,26 @@ pub(crate) fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option
             // clone: the world kept past `main`, to drain what it left in flight.
             let kept = io.clone();
             let mut reporting = at_exit.map(|at| Reporting::new(at, &kept));
-            let status = run_on(io, running.pool().clone(), &mut said, main);
-            // A command answers and exits (rule 70): every scope of `main` has ended, so no
-            // task runs; what the driver still holds is drained, and then the process exits
-            // with no teardown of what the kernel frees (the pool's threads, their stacks, the
-            // driver's threads and tables, the frames' reservations).
+            let mut status = run_on(io, running.pool().clone(), &mut said, main);
+            // An in-process JIT host still has work to commit after the guest returns.
+            // Finish this run's work here and leave process termination to the caller.
             let until = blaze_core::wait::Deadline::after(kept.now(), POOL_STOP);
-            let status = match kept.drain(until) {
-                Ok(()) => status,
-                Err(stopped) => {
-                    if !said.is_empty() {
-                        said.push_str("; ");
-                    }
-                    let _ = write!(said, "{stopped}");
-                    Status::FAILED
+            if let Err(stopped) = kept.drain(until) {
+                if !said.is_empty() {
+                    said.push_str("; ");
                 }
-            };
+                let _ = write!(said, "{stopped}");
+                status = Status::FAILED;
+            }
+            if let Err(hung) = running.stop(POOL_STOP) {
+                if !said.is_empty() {
+                    said.push_str("; ");
+                }
+                let _ = write!(said, "{hung}");
+                status = Status::FAILED;
+            }
             let exit = if status.0 == Status::OK.0 { crate::telemetry::Exit::Returned } else { crate::telemetry::Exit::Failed };
-            let status = match reporting.as_mut().map(|reporting| reporting.end(exit)) {
+            match reporting.as_mut().map(|reporting| reporting.end(exit)) {
                 Some(Err(why)) => {
                     if !said.is_empty() {
                         said.push_str("; ");
@@ -311,11 +322,7 @@ pub(crate) fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option
                     Status::FAILED
                 }
                 Some(Ok(())) | None => status,
-            };
-            if !said.is_empty() {
-                error_line(&said);
             }
-            exit_now(status, running)
         }
         Err(why) => {
             said.push_str(&why);
@@ -328,19 +335,8 @@ pub(crate) fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option
     Exit(status)
 }
 
-/// The process ends with `status` at once: the world's stream buffers were written when
-/// `main` ended (`entry::run_on`), and `error_line` writes through, so nothing waits in a
-/// buffer here, and nothing is torn
-/// down that the kernel frees: the pool `running` is not stopped or joined, and no destructor
-/// runs. `std::process::exit` is libc's `exit`: the C library's atexit handlers and stdio
-/// flush, nothing of Rust's.
-fn exit_now(status: Status, running: pool::Running) -> ! {
-    core::mem::forget(running);
-    std::process::exit(i32::from(status.0))
-}
-
 /// The process cannot go on (a worker's thread the system refused, from any thread): `said`
-/// on standard error, and the process exits failed at once, as at the end of `main`.
+/// on standard error, and the process exits failed at once.
 pub(crate) fn fatal(said: &str) -> ! {
     error_line(said);
     std::process::exit(i32::from(Status::FAILED.0))
@@ -518,8 +514,7 @@ pub(crate) mod pool {
 
         /// Stops every worker once it finds nothing to run, and waits until the last has left
         /// its loop (it wakes this wait) or `within` passes; the rest are named, with the task
-        /// each still runs. A pool whose threads never began stops at once. A program's end
-        /// does not call this: it exits ([`super::exit_now`]).
+        /// each still runs. A pool whose threads never began stops at once.
         pub(crate) fn stop(self, within: Duration) -> Result<(), Hung> {
             self.pool.stop();
             let until = Deadline::after(self.pool.clock().now(), within);

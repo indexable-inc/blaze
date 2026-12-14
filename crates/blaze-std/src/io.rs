@@ -2020,9 +2020,9 @@ impl Io {
         Err(stopped)
     }
 
-    /// Every effect handed to the driver ended, waited for until `until`: what a command does
-    /// before it exits without a teardown, so a write-back or a name sync begun and not waited
-    /// for (`Unsynced::Started`) has reached the kernel, not died with a thread. Past `until`,
+    /// Waits until `until` for every effect handed to the driver to end. The runtime drains
+    /// before stopping the pool so a write-back or a name sync begun and not waited for
+    /// (`Unsynced::Started`) reaches the kernel. Past `until`,
     /// or after [`Limits::poll_fuel`] polls in a row that bring nothing, the stop says how
     /// many were left.
     pub(crate) fn drain(&self, until: Deadline) -> Result<(), Stopped> {

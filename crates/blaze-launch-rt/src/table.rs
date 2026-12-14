@@ -14,11 +14,15 @@
 //! of its driver (`blaze_launch::launch`, "The driver's part").
 
 use core::cell::Cell;
+#[cfg(target_os = "macos")]
+use core::ffi::c_char;
 #[cfg(unix)]
 use core::ffi::c_int;
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::ops::Range;
+#[cfg(target_os = "macos")]
+use core::sync::atomic::{AtomicI32, AtomicPtr};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -104,6 +108,11 @@ pub struct Shared {
     /// The process the launcher was made in: a forked child of it has these words and no
     /// control thread.
     pid: u32,
+    /// Darwin argument cells shared by the guest's accessors and lazy initializers.
+    #[cfg(target_os = "macos")]
+    guest_argc: AtomicI32,
+    #[cfg(target_os = "macos")]
+    guest_argv: AtomicPtr<*const c_char>,
     /// Pending lazy native library initializers published by the control thread and run once
     /// by the waking mutator thread in [`resolve`] before entering the newly bound foreign code.
     native_inits_base: AtomicU64,
@@ -168,6 +177,10 @@ impl Shared {
             pid: blaze_sys::posix::thread::getpid().cast_unsigned(),
             #[cfg(windows)]
             pid: blaze_sys::windows::threading::get_current_process_id(),
+            #[cfg(target_os = "macos")]
+            guest_argc: AtomicI32::new(0),
+            #[cfg(target_os = "macos")]
+            guest_argv: AtomicPtr::new(core::ptr::null_mut()),
             native_inits_base: AtomicU64::new(0),
             native_inits_at: AtomicU64::new(0),
             native_inits_count: AtomicU32::new(0),
@@ -198,6 +211,15 @@ impl Shared {
         let cold = self.bundle_cold.as_ref()?;
         let index = cold.binary_search_by_key(&slot.0, |(slot, _)| slot.0).ok()?;
         cold.get(index).map(|(_, symbol)| symbol)
+    }
+
+    /// Called once after placing `Shared` in its Arc and before starting the guest.
+    /// The returned addresses stay valid for the same lifetime as the resolver context.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_guest_args(&self, argc: i32, argv: *const *const c_char) -> [usize; 2] {
+        self.guest_argc.store(argc, Ordering::Relaxed);
+        self.guest_argv.store(argv.cast_mut(), Ordering::Release);
+        [self.guest_argc.as_ptr().expose_provenance(), self.guest_argv.as_ptr().expose_provenance()]
     }
 
     /// Publishes a lazily loaded native library's initializer list so the waking mutator thread
@@ -240,6 +262,20 @@ impl Shared {
     /// The address of `slot`'s stub.
     pub(crate) fn stub(&self, slot: Slot) -> usize {
         self.stubs + arch::STUB_HEAD + slot.0 as usize * arch::STUB
+    }
+
+    /// Only exact stub entry addresses identify slots. `word` checks the table bound.
+    fn stub_word(&self, stub: usize) -> Result<(Slot, usize), &'static str> {
+        let offset = stub
+            .checked_sub(self.stubs)
+            .and_then(|delta| delta.checked_sub(arch::STUB_HEAD))
+            .ok_or("before the first stub")?;
+        if !offset.is_multiple_of(arch::STUB) {
+            return Err("not aligned to a stub entry");
+        }
+        let slot = Slot(u32::try_from(offset / arch::STUB).map_err(|_| "slot index exceeds u32")?);
+        let word = self.word(slot).ok_or("slot index outside the table")?;
+        Ok((slot, word))
     }
 
     /// The epoch last published.
@@ -807,16 +843,19 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // SAFETY: the stub region's head holds a pointer to a Sync Shared. The parent-driven
     // launcher retains an Arc count for the process. A bundle owns its Arc until process exit.
     let shared = unsafe { &*context.cast::<Shared>() };
-    let slot = (stub - shared.stubs - arch::STUB_HEAD) / arch::STUB;
-    let Ok(slot_id) = u32::try_from(slot) else {
-        stop(slot, "its stub is not one of the launcher's");
-    };
-    let Some(word) = shared.word(Slot(slot_id)) else {
-        stop(slot, "its stub is not one of the launcher's");
+    let (slot, word) = match shared.stub_word(stub) {
+        Ok(pair) => pair,
+        Err(why) => stub_wait::Line::new()
+            .text("blaze: invalid resolver stub address ")
+            .number(stub as u64)
+            .text(": ")
+            .text(why)
+            .text("\n")
+            .stop(),
     };
     #[cfg(unix)]
     if shared.bundle_cold.is_some() {
-        let Some(symbol) = shared.bundle_cold_symbol(Slot(slot_id)) else {
+        let Some(symbol) = shared.bundle_cold_symbol(slot) else {
             stop(slot, "its stub is missing from the bundle's cold-slot table");
         };
         let mut hex = [0; 64];
@@ -850,7 +889,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // or takes a lock but the safepoint's report: a stub can fire inside a signal handler
     // (THREADS.md D6, stub_wait.rs).
     let thread = Thread(CURRENT.get());
-    let row = match shared.waiters.claim(slot_id, thread.0) {
+    let row = match shared.waiters.claim(slot.0, thread.0) {
         Ok(row) => row,
         Err(full) => full.stop(),
     };
@@ -880,7 +919,14 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
                         inits_at: shared.native_inits_at.load(Ordering::Relaxed),
                         inits,
                     };
-                    if crate::native_lib::run_inits(loaded).is_err() {
+                    #[cfg(target_os = "macos")]
+                    let result = {
+                        let argv = shared.guest_argv.load(Ordering::Acquire);
+                        crate::native_lib::run_inits_with(loaded, shared.guest_argc.load(Ordering::Relaxed), argv)
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let result = crate::native_lib::run_inits(loaded);
+                    if result.is_err() {
                         stop(slot, "a lazily loaded native library initializer failed");
                     }
                 }
@@ -903,10 +949,10 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
 
 /// Stops the process: slot `slot` was called and has no code, for `why`. One `write` and
 /// `_exit`, as a stub in a signal handler may (`stub_wait::Line`).
-fn stop(slot: usize, why: &str) -> ! {
+fn stop(slot: Slot, why: &str) -> ! {
     stub_wait::Line::new()
         .text("blaze: the function of slot ")
-        .number(slot as u64)
+        .number(u64::from(slot.0))
         .text(" was called and has no code: ")
         .text(why)
         .text("\n")
@@ -928,7 +974,7 @@ fn stop_control(why: &stub_wait::WordWaitError) -> ! {
 }
 
 #[cfg(test)]
-mod quiesce_tests {
+mod tests {
     use super::*;
     use core::time::Duration;
 
@@ -937,6 +983,22 @@ mod quiesce_tests {
         crate::stub_wait::tests::direct();
         let waiters = Waiters::reserve(core::num::NonZeroU32::new(8).expect("non-zero")).expect("reserve waiters");
         Shared::new(0, 0, 0, 0, 0..0, waiters, alloc)
+    }
+
+    #[test]
+    fn resolver_accepts_only_exact_in_range_stub_entries() {
+        let heap = blaze_own::testing::heap();
+        let mut shared = test_shared(heap.shared());
+        shared.stubs = 0x1000;
+        shared.slots = 2;
+        let first = shared.stub(Slot(0));
+        assert_eq!(shared.stub_word(first), Ok((Slot(0), shared.table)));
+        assert_eq!(shared.stub_word(shared.stub(Slot(1))), Ok((Slot(1), shared.table + 8)));
+        assert!(shared.stub_word(shared.stubs - 1).is_err());
+        assert!(shared.stub_word(first - 1).is_err());
+        assert!(shared.stub_word(first + 1).is_err());
+        assert!(shared.stub_word(shared.stub(Slot(2))).is_err());
+        assert!(shared.stub_word(first + (1_usize << 32) * arch::STUB).is_err());
     }
 
     #[test]

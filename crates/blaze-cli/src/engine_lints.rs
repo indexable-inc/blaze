@@ -238,15 +238,15 @@ impl<'b> Fields<'b> {
         self.take(32)?.try_into().map_err(|_| UNREAD)
     }
 
-    fn u8(&mut self) -> Result<u8, &'static str> {
+    fn read_u8(&mut self) -> Result<u8, &'static str> {
         Ok(self.take(1)?[0])
     }
 
-    fn u32(&mut self) -> Result<u32, &'static str> {
+    fn read_u32(&mut self) -> Result<u32, &'static str> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| UNREAD)?))
     }
 
-    fn u64(&mut self) -> Result<u64, &'static str> {
+    fn read_u64(&mut self) -> Result<u64, &'static str> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| UNREAD)?))
     }
 }
@@ -278,15 +278,15 @@ impl Prior {
         if at.take(4).map_err(|_| UNFORMED)? != FILE_FORM {
             return Err(UNFORMED);
         }
-        let under = Under { tool: ContentId(at.id()?), rules: at.id()?, edition: at.u8()? };
-        let count = usize::try_from(at.u32()?).map_err(|_| UNREAD)?;
+        let under = Under { tool: ContentId(at.id()?), rules: at.id()?, edition: at.read_u8()? };
+        let count = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
         let units_at = payload.len().saturating_sub(at.bytes.len());
         let units_bytes = count.checked_mul(64).ok_or(UNREAD)?;
         let _ = at.take(units_bytes)?;
-        let with = usize::try_from(at.u32()?).map_err(|_| UNREAD)?;
+        let with = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
         let mut found = blaze_own::Vec::with_capacity_in(with.min(at.bytes.len()), Global);
         for _ in 0..with {
-            let unit = usize::try_from(at.u32()?).map_err(|_| UNREAD)?;
+            let unit = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
             if unit >= count {
                 return Err(UNREAD);
             }
@@ -294,23 +294,23 @@ impl Prior {
             let subject: [u8; 32] = payload.get(unit_off..unit_off + 32).ok_or(UNREAD)?.try_into().map_err(|_| UNREAD)?;
             let name = Name::new(Kind::Lint, ContentId(subject));
             let body_start = payload.len().saturating_sub(at.bytes.len());
-            let chain = match at.u8()? {
+            let chain = match at.read_u8()? {
                 0 => {
-                    at.u64()?;
+                    at.read_u64()?;
                     None
                 }
-                1 => Some(at.u64()?),
+                1 => Some(at.read_u64()?),
                 _ => return Err(UNREAD),
             };
-            let findings = usize::try_from(at.u32()?).map_err(|_| UNREAD)?;
+            let findings = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
             for _ in 0..findings {
                 let _ = at.take(2)?;
-                let _ = at.u32()?;
-                let _ = at.u32()?;
-                let words = usize::try_from(at.u32()?).map_err(|_| UNREAD)?;
+                let _ = at.read_u32()?;
+                let _ = at.read_u32()?;
+                let words = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
                 let _ = at.take(words)?;
             }
-            let fixes = usize::try_from(at.u32()?).map_err(|_| UNREAD)?;
+            let fixes = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
             let _ = at.take(fixes)?;
             let body_end = payload.len().saturating_sub(at.bytes.len());
             found.push(PriorFound { name, chain, body_start, body_end });
@@ -377,9 +377,9 @@ fn file_record_merged(
             MergedFound::Kept { name: kept_name, chain, body } => {
                 payload.extend_from_slice(body);
                 let mut at = Fields { bytes: body };
-                let chain_flag = at.u8()?;
-                let chain_val = at.u64()?;
-                let findings_count = at.u32()?;
+                let chain_flag = at.read_u8()?;
+                let chain_val = at.read_u64()?;
+                let findings_count = at.read_u32()?;
                 out.update(&kept_name.subject.0)
                     .update(&[chain_flag])
                     .update(&chain_val.to_le_bytes())
@@ -388,9 +388,9 @@ fn file_record_merged(
                 for _ in 0..findings_count {
                     let rule_bytes = at.take(2)?;
                     let rule = u16::from_le_bytes([rule_bytes[0], rule_bytes[1]]);
-                    let start = at.u32()?;
-                    let end = at.u32()?;
-                    let words_len = at.u32()?;
+                    let start = at.read_u32()?;
+                    let end = at.read_u32()?;
+                    let words_len = at.read_u32()?;
                     let words = at.take(usize::try_from(words_len).map_err(|_| UNREAD)?)?;
                     out.update(rule_bytes)
                         .update(&start.to_le_bytes())
@@ -401,7 +401,7 @@ fn file_record_merged(
                     made.messages.extend_from_slice(words);
                     made.findings.push((rule, start, end, msg_at, made.messages.len()));
                 }
-                let fixes_len = at.u32()?;
+                let fixes_len = at.read_u32()?;
                 let fixes = at.take(usize::try_from(fixes_len).map_err(|_| UNREAD)?)?;
                 out.update(&fixes_len.to_le_bytes()).update(fixes);
                 placed.push((*chain, from, made.findings.len()));

@@ -567,7 +567,7 @@ impl<'a> Lines<'a> {
     /// lines record byte-for-byte, without allocating or hashing.
     fn blocks_equal_encoded(&self, encoded_blocks: &[u8]) -> bool {
         let mut reader = Reader { bytes: encoded_blocks, at: 0 };
-        let Ok(count) = reader.u32("the block count") else { return false };
+        let Ok(count) = reader.read_u32("the block count") else { return false };
         if usize::try_from(count).ok() != Some(self.blocks.len()) {
             return false;
         }
@@ -674,24 +674,24 @@ impl<'m> Reader<'m> {
         Ok(self.take(1, what)?[0])
     }
 
-    fn u16(&mut self, what: &'static str) -> Result<u16, LinesError> {
+    fn read_u16(&mut self, what: &'static str) -> Result<u16, LinesError> {
         let b = self.take(2, what)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn u32(&mut self, what: &'static str) -> Result<u32, LinesError> {
+    fn read_u32(&mut self, what: &'static str) -> Result<u32, LinesError> {
         let b = self.take(4, what)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn u64(&mut self, what: &'static str) -> Result<u64, LinesError> {
+    fn read_u64(&mut self, what: &'static str) -> Result<u64, LinesError> {
         let mut b = [0u8; 8];
         b.copy_from_slice(self.take(8, what)?);
         Ok(u64::from_le_bytes(b))
     }
 
     fn sized(&mut self, what: &'static str) -> Result<&'m [u8], LinesError> {
-        let len = self.u32(what)?;
+        let len = self.read_u32(what)?;
         self.take(len as usize, what)
     }
 }
@@ -715,10 +715,10 @@ enum Entry<'m> {
 fn entry<'m>(reader: &mut Reader<'m>) -> Result<Entry<'m>, LinesError> {
     match reader.byte("an entry's tag")? {
         FINDING => {
-            let rule = reader.u16("a finding's rule")?;
-            let start = reader.u32("a finding's start")?;
-            let end = reader.u32("a finding's end")?;
-            let path = match reader.u32("a finding's path length")? {
+            let rule = reader.read_u16("a finding's rule")?;
+            let start = reader.read_u32("a finding's start")?;
+            let end = reader.read_u32("a finding's end")?;
+            let path = match reader.read_u32("a finding's path length")? {
                 NO_PATH => None,
                 len => Some(reader.take(len as usize, "a finding's path")?),
             };
@@ -744,25 +744,25 @@ fn entry<'m>(reader: &mut Reader<'m>) -> Result<Entry<'m>, LinesError> {
             Ok(Entry::Noted { finding })
         }
         PLACED => {
-            let rule = reader.u16("a placed finding's rule")?;
-            let start = reader.u32("a placed finding's start")?;
-            let end = reader.u32("a placed finding's end")?;
+            let rule = reader.read_u16("a placed finding's rule")?;
+            let start = reader.read_u32("a placed finding's start")?;
+            let end = reader.read_u32("a placed finding's end")?;
             let at = reader.at;
             let path = core::str::from_utf8(reader.sized("a placed finding's path")?).map_err(|_| LinesError::at(at, "a placed finding's path is not UTF-8"))?;
-            let chain = reader.u64("a placed finding's item chain")?;
+            let chain = reader.read_u64("a placed finding's item chain")?;
             let at = reader.at;
             let edition = blaze_surface::Edition::from_byte(reader.byte("a placed finding's edition")?).ok_or(LinesError::at(at, "a placed finding's edition byte is no edition"))?;
             let words = reader.sized("a placed finding's words")?;
             Ok(Entry::Placed { rule, start, end, path, chain, edition, words })
         }
         PLACED_TOKENS => {
-            let rule = reader.u16("a token-placed finding's rule")?;
-            let first = reader.u32("a token-placed finding's first token")?;
-            let last = reader.u32("a token-placed finding's last token")?;
+            let rule = reader.read_u16("a token-placed finding's rule")?;
+            let first = reader.read_u32("a token-placed finding's first token")?;
+            let last = reader.read_u32("a token-placed finding's last token")?;
             let at = reader.at;
             let inside = reader.byte("a token-placed finding's inside flag")?;
-            let from = reader.u32("a token-placed finding's inside start")?;
-            let to = reader.u32("a token-placed finding's inside end")?;
+            let from = reader.read_u32("a token-placed finding's inside start")?;
+            let to = reader.read_u32("a token-placed finding's inside end")?;
             let inside = match inside {
                 0 if (from, to) == (0, 0) => None,
                 1 => Some((from, to)),
@@ -770,21 +770,21 @@ fn entry<'m>(reader: &mut Reader<'m>) -> Result<Entry<'m>, LinesError> {
             };
             let at_path = reader.at;
             let path = core::str::from_utf8(reader.sized("a token-placed finding's path")?).map_err(|_| LinesError::at(at_path, "a token-placed finding's path is not UTF-8"))?;
-            let chain = reader.u64("a token-placed finding's item chain")?;
+            let chain = reader.read_u64("a token-placed finding's item chain")?;
             let at_edition = reader.at;
             let edition = blaze_surface::Edition::from_byte(reader.byte("a token-placed finding's edition")?).ok_or(LinesError::at(at_edition, "a token-placed finding's edition byte is no edition"))?;
             let words = reader.sized("a token-placed finding's words")?;
             Ok(Entry::PlacedTokens { rule, at: parser::token_key::TokenPlace { first, last, inside }, path, chain, edition, words })
         }
         PLACED_OWN => {
-            let rule = reader.u16("a lint unit's finding's rule")?;
-            let start = reader.u32("a lint unit's finding's start")?;
-            let end = reader.u32("a lint unit's finding's end")?;
+            let rule = reader.read_u16("a lint unit's finding's rule")?;
+            let start = reader.read_u32("a lint unit's finding's start")?;
+            let end = reader.read_u32("a lint unit's finding's end")?;
             let at = reader.at;
             let path = core::str::from_utf8(reader.sized("a lint unit's finding's path")?).map_err(|_| LinesError::at(at, "a lint unit's finding's path is not UTF-8"))?;
             let at = reader.at;
             let in_item = reader.byte("a lint unit's finding's item flag")?;
-            let chain = reader.u64("a lint unit's finding's item chain")?;
+            let chain = reader.read_u64("a lint unit's finding's item chain")?;
             let chain = match (in_item, chain) {
                 (0, 0) => None,
                 (1, chain) => Some(chain),
@@ -800,8 +800,8 @@ fn entry<'m>(reader: &mut Reader<'m>) -> Result<Entry<'m>, LinesError> {
             let kind = Kind::from_u8(reader.byte("a view's base kind")?).ok_or(LinesError::at(at_kind, "a view's base kind is no task kind"))?;
             let base = Name::new(kind, reader.digest("a view's base subject")?);
             let at_place = reader.at;
-            let at = reader.u32("a view's place")?;
-            let units = reader.u32("a view's unit count")?;
+            let at = reader.read_u32("a view's place")?;
+            let units = reader.read_u32("a view's unit count")?;
             if units < 2 || at >= units {
                 return Err(LinesError::at(at_place, "a view's place is not below its unit count, or the count is under two"));
             }
@@ -869,7 +869,7 @@ fn decode_raw<'m, 'a>(bytes: &'m [u8], alloc: SharedAlloc<'a>) -> Result<Last<'m
         form if PRE_OWN_FORMS.iter().any(|old| form == *old) => return Err(LinesError::at(0, "the form is BEF9 or BEFA, older than BEFB and BEFC (a lint unit's finding held its children's lengths)")),
         _ => return Err(LinesError::at(0, "the form is neither BEFB nor BEFC")),
     };
-    let count = reader.u32("the block count")?;
+    let count = reader.read_u32("the block count")?;
     let mut blocks: SVec<'a, (Name, &'m [u8])> = SVec::new_in(alloc);
     for _ in 0..count {
         let at = reader.at;
@@ -1903,7 +1903,7 @@ impl<'m> Rendered<'m> {
         }
         let lines = Key(r.digest("the semantic lines and placement key")?);
         let presentation = r.digest("the rendered presentation key")?;
-        let mut n = || r.u32("the rendered answer's tally");
+        let mut n = || r.read_u32("the rendered answer's tally");
         // Tail is this request's scratch usage. A bulk transfer uses no printer scratch.
         let tally = Tally {
             failures: n()?,
@@ -1953,7 +1953,7 @@ impl<'m> Rendered<'m> {
             let at = index.at;
             let tag = index.byte("a rendered row's tag")?;
             let key = index.digest("a rendered row's key")?;
-            let len = index.u32("a rendered row's length")? as usize;
+            let len = index.read_u32("a rendered row's length")? as usize;
             match tag {
                 ROW_BLOCK => {
                     let block = stream.take(len, "a block outside the rendered stream")?;
@@ -1969,9 +1969,9 @@ impl<'m> Rendered<'m> {
                     };
                     let gap = flag(index.byte("a file section's gap")?, index.at, "a file section's gap is neither 0 nor 1")?;
                     let drew = flag(index.byte("a file section's file mark")?, index.at, "a file section's file mark is neither 0 nor 1")?;
-                    let mut n = || index.u32("a file section's counts");
+                    let mut n = || index.read_u32("a file section's counts");
                     let deltas = Deltas { failures: n()?, errors: n()?, warnings: n()?, notes: n()?, fixable: n()?, types: n()?, borrows: n()? };
-                    let count = index.u32("a file section's id count")? as usize;
+                    let count = index.read_u32("a file section's id count")? as usize;
                     if count > MOST_BLOCKS || previous.ids.len() + count > MOST_BLOCKS {
                         return Err(LinesError::at(index.at, "too many ids in the rendered answer's sections"));
                     }
@@ -2188,8 +2188,8 @@ fn next_entry_path<'m>(reader: &mut Reader<'m>) -> Result<Option<&'m str>, Lines
             Kind::from_u8(reader.byte("a view's base kind")?).ok_or(LinesError::at(at_kind, "a view's base kind is no task kind"))?;
             let _ = reader.take(32, "a view's base subject")?;
             let at_place = reader.at;
-            let at = reader.u32("a view's place")?;
-            let units = reader.u32("a view's unit count")?;
+            let at = reader.read_u32("a view's place")?;
+            let units = reader.read_u32("a view's unit count")?;
             if units < 2 || at >= units {
                 return Err(LinesError::at(at_place, "a view's place is not below its unit count, or the count is under two"));
             }

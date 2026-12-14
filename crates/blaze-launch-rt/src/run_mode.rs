@@ -3336,8 +3336,64 @@ struct Layout {
     whole: usize,
 }
 
-/// The hot region's length: promoted code only, a small part of a run's code (D100 point 13).
+/// The hot region holds promoted code and per-run veneers outside any boot image.
 const HOT_BYTES: usize = 256 << 20;
+
+/// Darwin's argument accessors take no context. Bind them to this mapping so even
+/// nested guests and guest-created threads see the same private, writable cells.
+#[cfg(target_os = "macos")]
+struct DarwinArgs<B> {
+    inner: B,
+    getters: Option<u64>,
+}
+
+#[cfg(target_os = "macos")]
+impl<B: Bind> Bind for DarwinArgs<B> {
+    fn intercept(&mut self, name: &str) -> Option<u64> {
+        let base = self.getters.expect("install Darwin argument getters before binding guest code");
+        match name {
+            "_NSGetArgc" => Some(base),
+            "_NSGetArgv" => Some(base + 16),
+            _ => self.inner.intercept(name),
+        }
+    }
+
+    fn address(&mut self, name: &str, cname: &core::ffi::CStr) -> Result<u64, BindError> {
+        self.inner.address(name, cname)
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const ARG_GETTER_BYTES: usize = 32;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl<B> DarwinArgs<B> {
+    fn install(&mut self, mapping: &mut BatchedCode<'_>, offset: usize, cells: [usize; 2]) -> Result<(), RunModeError> {
+        let mut code = [0u8; ARG_GETTER_BYTES];
+        for (getter, cell) in code.chunks_exact_mut(16).zip(cells) {
+            getter[..4].copy_from_slice(&0x5800_0040u32.to_le_bytes()); // ldr x0, .+8
+            getter[4..8].copy_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
+            getter[8..].copy_from_slice(&cell.to_le_bytes());
+        }
+        mapping.stage_exec(offset, &code).map_err(RunModeError::Sys)?;
+        self.getters = Some((mapping.code.base() + offset) as u64);
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl<B: Bind> NativeMemory<'_, DarwinArgs<B>> {
+    fn install_arg_getters(
+        &mut self,
+        argc: i32,
+        argv: *const *const core::ffi::c_char,
+    ) -> Result<(), RunModeError> {
+        let cells = self.shared.install_guest_args(argc, argv);
+        let base = self.reserve_hot(ARG_GETTER_BYTES, 8)?;
+        let offset = self.offset(base);
+        self.bind.install(&mut self.code, offset, cells)
+    }
+}
 
 impl Layout {
     fn of(page: usize) -> Result<Layout, RunModeError> {
@@ -5899,6 +5955,43 @@ mod weak_outside_tests {
             match name {
                 "present_sym" => Ok(PRESENT_ADDR),
                 _ => Err(BindError::NotFound),
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn darwin_getters_return_their_own_guest_cells() {
+        let heap = blaze_own::testing::heap();
+        let page = crate::sys::page().expect("page size");
+        let mut code = super::BatchedCode::new(crate::sys::Code::map(page).expect("map code"), heap.alloc());
+        let mut getters = [[0u64; 2]; 2];
+        let guests = [
+            super::in_process::build_guest_args(&["first"]).expect("one argument"),
+            super::in_process::build_guest_args(&[]).expect("empty argv"),
+        ];
+        let shared = guests.map(|_| {
+            let waiters = crate::stub_wait::Waiters::reserve(core::num::NonZeroU32::MIN).expect("waiters");
+            crate::table::Shared::new(0, 0, 0, 0, 0..0, waiters, heap.shared())
+        });
+        for (i, (pair, (argc, argv))) in getters.iter_mut().zip(guests).enumerate() {
+            let cells = shared[i].install_guest_args(argc, argv);
+            let mut bind = super::DarwinArgs { inner: FakeBind, getters: None };
+            bind.install(&mut code, i * super::ARG_GETTER_BYTES, cells).expect("argument getters");
+            for (addr, name) in pair.iter_mut().zip(["_NSGetArgc", "_NSGetArgv"]) {
+                *addr = bind.intercept(name).expect("intercepted accessor");
+            }
+        }
+        for ([count, vector], (argc, argv)) in getters.into_iter().zip(guests) {
+            // SAFETY: both getters are executable C leaf functions returning cell pointers.
+            let get_count: extern "C" fn() -> *mut i32 = unsafe { core::mem::transmute(count) };
+            // SAFETY: same as above, with argv's cell type.
+            let get_vector: extern "C" fn() -> *mut *const *const core::ffi::c_char =
+                unsafe { core::mem::transmute(vector) };
+            // SAFETY: both Shared values remain in place above, and only this thread accesses them.
+            unsafe {
+                assert_eq!(*get_count(), argc);
+                assert_eq!(*get_vector(), argv);
             }
         }
     }

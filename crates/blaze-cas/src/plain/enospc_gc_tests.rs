@@ -730,6 +730,7 @@ fn run_concurrent_and_cross_version_gc_case(
         let slices = if gc_past_grace { 6u32 } else { 2u32 };
         for slice_i in 0..slices {
             let mut effects = Vec::new_in(Global);
+            gc.set_external_reader_since(None, sim.wall_ns());
             if !gc.compact(&mut effects) {
                 break;
             }
@@ -822,6 +823,7 @@ fn run_concurrent_and_cross_version_gc_case(
         let mut gc2 = open_proc(&mut sim, &mut next_id, boot, false, u64::MAX, true, gc_plant, root)?;
         for _ in 0..4u32 {
             let mut effects = Vec::new_in(Global);
+            gc2.set_external_reader_since(None, sim.wall_ns());
             if !gc2.compact(&mut effects) {
                 break;
             }

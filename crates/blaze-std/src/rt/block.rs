@@ -5,10 +5,9 @@
 //! asked ([`crate::env::Env`]).
 //!
 //! Where each comes from:
-//! - macOS: `_NSGetArgc`, `_NSGetArgv` and `_NSGetEnviron`, libSystem's `crt_externs.h` (rule 45:
-//!   Darwin-only calls, public but undocumented outside that header; Rust std reads its own
-//!   arguments the same way). They are the values `start` handed `main`, on the stack the kernel
-//!   built at exec.
+//! - macOS: a C entry supplies its own arguments, which can differ from the host's in a JIT.
+//!   A Rust entry uses libSystem's `_NSGetArgc` and `_NSGetArgv`. Both use `_NSGetEnviron`
+//!   (Darwin's `crt_externs.h`).
 //! - Linux (glibc): glibc calls each `.init_array` function with `(argc, argv, envp)`, as it
 //!   calls `main`; [`capture`] keeps them (Rust std does the same for its own `args`). Another
 //!   C library is refused by name at start: no other source is guessed at.
@@ -21,7 +20,9 @@
 //! Rust's `set_var`, which is `unsafe` for this reason and which bstd never calls).
 
 use alloc::{boxed::Box, format, string::String, vec::Vec};
-use core::ffi::{CStr, c_char, c_int};
+use core::ffi::CStr;
+#[cfg(not(windows))]
+use core::ffi::{c_char, c_int};
 
 /// The command line and environment the process was started with, for its whole life.
 pub(crate) struct Block {
@@ -227,21 +228,49 @@ fn parse_windows_env_block(mut rest: &[u16], mut on_entry: impl FnMut(&[u16])) {
     }
 }
 
-/// The start block, read once: an argument that is not UTF-8 is refused, naming its place
-/// (`Args` holds text).
+/// Read the platform's process start block.
 pub(crate) fn read() -> Result<&'static Block, String> {
+    #[cfg(not(windows))]
+    {
+        let (argc, argv, envp) = raw()?;
+        // SAFETY: the platform start block lives until exit (see module doc).
+        unsafe { decode(argc, argv, envp) }
+    }
+    #[cfg(windows)]
+    decode()
+}
+
+/// Like [`crate::entry::run_with_heap_at`], using the C entry's arguments even when
+/// libSystem belongs to a different program hosting this one.
+///
+/// # Safety
+/// `argc` must be nonnegative and `argv` must contain that many pointers to immutable
+/// NUL-terminated strings that remain valid for the lifetime of this program.
+#[cfg(target_os = "macos")]
+pub unsafe fn run_with_argv<R: crate::entry::Outcome>(
+    os: &'static blaze_core::Os,
+    argc: c_int,
+    argv: *const *const c_char,
+    level: fn(&crate::args::Args) -> crate::telemetry::Level,
+    main: impl FnOnce(&crate::cx::Cx, crate::io::Io, crate::mem::Heap) -> R,
+) -> super::Exit {
+    // SAFETY: the caller supplies main's vector. libSystem owns the environment as in raw().
+    let start = || unsafe { decode(argc, argv, (*darwin::_NSGetEnviron()).cast_const().cast()) };
+    super::run_from_start(os, start, level, main)
+}
+
+/// The vectors must be readable during this call and their strings must live until exit.
+#[cfg(not(windows))]
+unsafe fn decode(argc: c_int, argv: *const *const c_char, envp: *const *const c_char) -> Result<&'static Block, String> {
     // alloc: once per process, one pointer and length per argument.
     let mut args = Vec::new();
     let mut env = Vec::new();
     let mut bad_arg: Option<(usize, Option<(&'static CStr, usize)>)> = None;
 
-    #[cfg(not(windows))]
     {
-        let (argc, argv, envp) = raw()?;
         let mut at = 0usize;
         for _ in 0..argc {
-            // SAFETY: `argv` holds `argc` pointers, each to a NUL-terminated string on the initial
-            // stack, alive until exit (the module's doc).
+            // SAFETY: the caller guarantees `argc` pointers to program-lifetime C strings.
             let arg: &'static CStr = unsafe { CStr::from_ptr(*argv.add(at)) };
             match arg.to_str() {
                 Ok(text) => args.push(text),
@@ -268,7 +297,14 @@ pub(crate) fn read() -> Result<&'static Block, String> {
         }
     }
 
-    #[cfg(windows)]
+    finish(args, env, bad_arg)
+}
+
+#[cfg(windows)]
+fn decode() -> Result<&'static Block, String> {
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    let mut bad_arg = None;
     {
         let shared = crate::entry::process_heap().shared();
         let mut slab = blaze_own::Vec::<u8, _>::new_in(shared);
@@ -387,6 +423,14 @@ pub(crate) fn read() -> Result<&'static Block, String> {
         }
     }
 
+    finish(args, env, bad_arg)
+}
+
+fn finish(
+    args: Vec<&'static str>,
+    env: Vec<&'static CStr>,
+    bad_arg: Option<(usize, Option<(&'static CStr, usize)>)>,
+) -> Result<&'static Block, String> {
     if let Some((at, bad)) = bad_arg {
         let (shown, offset) = match bad {
             Some((arg, valid_up_to)) => (arg, valid_up_to),
@@ -404,6 +448,20 @@ pub(crate) fn read() -> Result<&'static Block, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn c_entry_uses_the_guest_vector_and_checks_utf8() {
+        let argv = [c"nested-blaze".as_ptr(), c"".as_ptr(), c"check".as_ptr(), core::ptr::null()];
+        // SAFETY: the vector holds three static C strings and there is no environment.
+        let block = unsafe { super::decode(3, argv.as_ptr(), core::ptr::null()) }.expect("guest arguments");
+        assert_eq!(&*block.args, &["nested-blaze", "", "check"]);
+
+        let bad = [c"nested-blaze".as_ptr(), c"x\xff".as_ptr(), core::ptr::null()];
+        // SAFETY: both C strings are static, even though the second is invalid UTF-8.
+        let err = unsafe { super::decode(2, bad.as_ptr(), core::ptr::null()) }.err().expect("invalid UTF-8");
+        assert!(err.contains("argument 1 of the command line is not UTF-8 at byte 1"));
+    }
+
     /// The block a test process was started with: its first argument is its own path, and
     /// its environment holds what Rust std sees.
     #[test]

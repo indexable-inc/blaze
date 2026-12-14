@@ -1007,6 +1007,8 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
 
     // Advance past GRACE_NS and run one more foreground pass to unlink retired segments.
     gc.driver().advance(Duration::from_nanos(GRACE_NS + 1_000_000));
+    let scanned_ns = gc.driver().wall_ns();
+    gc.set_external_reader_since(None, scanned_ns);
     let unlink_ran = gc.compact_foreground(16).expect("post-grace unlink compact succeeds");
     let unlinked: u32 = unlink_ran.iter().map(|s| s.removed).sum();
     assert!(unlinked > 0, "post-grace pass must unlink retired segment files");
@@ -1158,12 +1160,14 @@ fn retired_files_unlink_first_before_copy_and_plant_is_caught() {
         // Advance past GRACE_NS: now Seg 1 is ready to unlink AND Seg 0 is sparse (needs copy).
         sim.advance(Duration::from_nanos(GRACE_NS) + MINUTE);
         let mut gc2 = open_whole(&mut sim, 4, 1, CAP, false, plant, &root);
+        gc2.set_external_reader_since(None, sim.wall_ns());
         let before_plan = gc2.plan_gc(sim.wall_ns()).expect("plan before");
         assert!(before_plan.retired_ready >= 1, "retired segment must be ready to unlink");
         let mut effects = core::default::Default::default();
         assert!(gc2.compact(&mut effects));
         settle!(&mut sim, &mut gc2, &mut effects);
         let s2 = gc2.take_sliced().expect("second slice completes");
+        gc2.set_external_reader_since(None, sim.wall_ns());
         let after_plan = gc2.plan_gc(sim.wall_ns()).expect("plan after");
         (s2, after_plan.retired_ready)
     };

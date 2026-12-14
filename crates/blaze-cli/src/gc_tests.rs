@@ -822,7 +822,7 @@ fn gc_session_lease_pins_live_store_and_aux_records_and_reclaims_after_release()
     //    GC MUST NOT unlink retired store segments and MUST NOT LRU-evict freshly written aux records!
     clock.sleep(&cx, Duration::from_nanos(GRACE_NS + 30_000_000_000)).expect("sleep past grace");
     let now_live = clock.wall().as_ns();
-    let sessions = scan_session_leases(&cx, home.dir(), now_live, None, &probe, true);
+    let sessions = scan_session_leases(&cx, home.dir(), None, &probe, true);
     assert_eq!(sessions.live_count, 1, "live session 1001 must be detected");
     assert!(sessions.pin_cutoff_ns(now_live).is_some_and(|c| c <= live_opened_ns));
 
@@ -858,6 +858,12 @@ fn gc_session_lease_pins_live_store_and_aux_records_and_reclaims_after_release()
 
     // 7. Release live PID 1001's session lease -> GC immediately unlinks retired segments & over-cap aux files!
     live_lease.release(&cx, home.dir());
+    // A partial lease must pin even ancient files, regardless of its apparent PID or mtime.
+    let malformed = "store/locks/session-2002-cc.lease";
+    put(malformed, b"pid=2002\n");
+    let incomplete = scan_session_leases(&cx, home.dir(), None, &probe, false);
+    assert_eq!(incomplete.pin_cutoff_ns(now_live), Some(0));
+    home.dir().remove(&cx, &Path::new(malformed).expect("lease path"), Durable::No).expect("remove partial lease");
     let pass3 = run_with_probe(
         &cx,
         &fs,
