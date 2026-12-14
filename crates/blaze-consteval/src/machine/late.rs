@@ -9,11 +9,11 @@
 //! - PENDING ([`Wait`]): it names something a later step can supply (a record, a body, an ADT's
 //!   row or the impls that answer a projection, not made yet: the "need" the caller is told
 //!   about, or the refusal the front end reads to make it). The code holding it is NOT
-//!   complete, and its `lates` list is the list of what it waited for ([`waited`]).
+//!   complete, and its `lates` list records what it waited for.
 //!
 //! Incomplete code is compiled again (that body only, in place: callers' links stay valid) by
 //! the first later evaluation that asks for it, before that evaluation runs it; within one
-//! evaluation it is compiled at most once (`Code::compiled_in` against `Codes::evaluation`),
+//! evaluation it is compiled at most once (`Code::compiled_in` against `CodeTable::evaluation`),
 //! since the world does not change while an evaluation runs. So nothing outside the evaluator
 //! ever throws compiled code away, and code compiled against complete answers is never
 //! compiled again.
@@ -27,6 +27,7 @@ use core::alloc::Allocator;
 
 use blaze_typeck::{ItemKey, Name, Range};
 
+#[cfg(test)]
 use super::code::Codes;
 use super::{Machine, Need, Plant, R, Stop};
 use crate::error::{At, Refusal};
@@ -161,6 +162,7 @@ impl Late {
 }
 
 /// What a body's code waited for when it was compiled: empty for complete code.
+#[cfg(test)]
 pub(super) fn waited(lates: &[Late]) -> impl Iterator<Item = Wait> + '_ {
     lates.iter().filter_map(|l| match l {
         Late::Pending(w) => Some(*w),
@@ -168,6 +170,7 @@ pub(super) fn waited(lates: &[Late]) -> impl Iterator<Item = Wait> + '_ {
     })
 }
 
+#[cfg(test)]
 impl<A: Allocator + Copy> Codes<A> {
     /// How many times the body of `item` was compiled, over every instance of it in the table:
     /// the tests' counter of recompiles.

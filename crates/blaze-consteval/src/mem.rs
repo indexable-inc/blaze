@@ -74,6 +74,8 @@ pub struct Allocation {
     /// A `static mut`: its address may be taken (`&raw const` / `&raw mut`), while reading or
     /// writing it in a constant is refused with `Refusal::MutableStatic`.
     pub(crate) mut_static: bool,
+    /// A borrow of a constant's root gets a fresh copy. Its children retain identity.
+    pub(crate) decoded_root: bool,
 }
 
 impl Allocation {
@@ -270,7 +272,7 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let id = AllocId(self.allocs.len() as u32);
         let start = self.region(size)?;
-        self.allocs.push(Allocation { start, len: size, align_log2, mutable, live: true, origin, loaded: true, mut_static: false });
+        self.allocs.push(Allocation { start, len: size, align_log2, mutable, live: true, origin, loaded: true, mut_static: false, decoded_root: false });
         if self.relocs.len() < self.allocs.len() {
             self.relocs.push(Vec::new_in(self.alloc.clone()));
         }
@@ -556,6 +558,19 @@ impl<A: Allocator + Clone> Memory<A> {
             splice_relocs_shifted(d, lo, hi, &self.scratch, dst.offset);
         }
         Ok(())
+    }
+
+    /// Each literal site has its own provenance. Unpack directly into its final
+    /// allocation after checking the evaluation's byte limit.
+    pub(crate) fn literal(&mut self, bytes: blaze_ty::unified::BytesRef<'_>) -> Result<AllocId, Refusal<'static>> {
+        let len = bytes.len() as u64;
+        let id = self.allocate(len, 0, false, Origin::Data)?;
+        let start = self.get(id)?.start;
+        for (i, out) in self.heap[start as usize..(start + len) as usize].iter_mut().enumerate() {
+            *out = bytes.get(i).ok_or(Refusal::Malformed { what: "a string past its code's bytes" })?;
+        }
+        self.set_init(start, start + len, true);
+        Ok(id)
     }
 
     /// Fills an allocation's bytes from a record: every byte written, the pointer slots given.

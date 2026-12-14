@@ -98,7 +98,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         cc.tasks.push(C::Eval(x, Mode::Value));
                     }
                     None => {
-                        self.emit(code, cc, Op::ImmZst { dst });
+                        self.emit_unit(code, cc, dst)?;
                         self.patch_one(code, end);
                         cc.rs.push(dst);
                     }
@@ -112,12 +112,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
 #[cfg(test)]
 mod tests {
-    use std::string::String;
+    use alloc::string::String;
 
     use crate::fixture::{World, int_of};
 
     fn eval_int(w: &mut World, name: &str) -> Result<u128, String> {
-        w.eval(name).map(int_of).map_err(|e| std::format!("{:?}", e.refusal))
+        w.eval(name).map(int_of).map_err(|e| alloc::format!("{:?}", e.refusal))
     }
 
     /// The Reference, "If expressions", "if let": "If the value of the scrutinee matches the

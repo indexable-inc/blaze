@@ -15,13 +15,9 @@
 //! final, so `mk`'s code stays "complete"); the second evaluation then raises the OLD refusal,
 //! `Missing { what: "ADT definition", item: P }`, and `mk` is compiled once. To see the main
 //! test fail that way, pass `Plant::KeepPendingCode` in its `retry` call.
-//!
-//! Run: `cargo test -p blaze-consteval --lib late_tests`; each test prints
-//! `test machine::late_tests::<name> ... ok`, and with `--nocapture` the main one prints
-//! `late: second evaluation 35; compiles mk 2, C 1, one 1`.
 
-use std::format;
-use std::string::String;
+use alloc::format;
+use alloc::string::String;
 
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
@@ -101,7 +97,7 @@ fn answer(out: Result<super::Outcome<'_>, ConstError<'_>>) -> Result<u128, Strin
 }
 
 /// `C` evaluated twice on one `Codes`: first without `P`'s definition, then with it.
-fn retry(plant: Plant) -> Retried {
+fn retry(plant: Plant, rollover: bool) -> Retried {
     let mut w = World::new();
     w.strukt("P", &[("x", "i32"), ("y", "i32")]);
     w.const_fn("mk", &[], "i32", "{ let p = P { x: 3, y: 4 }; p.x * 10 + p.y }");
@@ -116,12 +112,117 @@ fn retry(plant: Plant) -> Retried {
     let withheld = Withheld { w: &w, adt: p };
     let first = answer(value_of_planted(&withheld, &mut layout, &mut codes, c, &mut ground, plant, alloc));
     let waits_after_first = codes.waits(mk);
-    // No reset of `codes`, `layout` or `ground` here: the evaluator alone decides what to
-    // compile again.
+    let (&key, &slot) = codes.table.by.iter()
+        .find(|&(_, &i)| codes.table.list[i as usize].item == mk)
+        .expect("mk was compiled before its missing ADT was reached");
+    if rollover {
+        // Age the pending slot without revisiting it. The next evaluation will
+        // reuse its original generation number and must still recompile it.
+        assert_eq!(codes.table.list[slot as usize].compiled_in, 1);
+        codes.table.evaluation = u64::MAX;
+    }
     let second = answer(value_of_planted(&w, &mut layout, &mut codes, c, &mut ground, plant, alloc));
+    assert_eq!(codes.table.evaluation, if rollover { 1 } else { 2 });
+    assert_eq!(codes.table.by.get(&key), Some(&slot), "call links keep the original mono key and code slot");
+    assert_eq!(codes.table.list[slot as usize].item, mk);
+    assert_eq!(codes.table.list.iter().filter(|code| code.item == mk).count(), 1);
     let waits_after_second = codes.waits(mk);
     let compiles = (codes.compiles(mk), codes.compiles(c), codes.compiles(one));
     Retried { first, waits_after_first, second, waits_after_second, compiles, p }
+}
+
+#[test]
+fn repeated_evaluations_rebuild_literal_provenance_and_reads() {
+    let mut world = World::new();
+    let text = world.konst("TEXT", "&str", "\"abcde\"");
+    let number = world.konst("N", "i32", "37");
+    world.build();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ground = PortableTys::new_in(alloc);
+    let mut layout = Layouts::new_in(alloc);
+    let mut codes = Codes::new_in(alloc);
+    for item in [text, number, text, text] {
+        let out = super::value_of(&world, &mut layout, &mut codes, item, super::List::EMPTY, &mut ground, super::Limits::DEFAULT, alloc);
+        let Answer::Done(record) = out.unwrap() else { panic!("missing fixture body") };
+        let body = world.body(item).unwrap().unwrap();
+        assert_eq!(record.reads.as_slice(), &[body.hash]);
+        if item == text {
+            assert_eq!(record.data.allocs.len(), 2);
+            assert_eq!(record.data.allocs[1].bytes.as_slice(), b"abcde");
+        } else {
+            assert_eq!(record.data.allocs.len(), 1);
+            assert_eq!(int_of(&record), 37);
+        }
+    }
+    assert_eq!(codes.compiles(text), 1);
+}
+
+#[test]
+fn named_fields_share_a_value_in_declaration_order() {
+    let mut world = World::new();
+    world.strukt("P", &[("x", "i32"), ("y", "i32")]);
+    let a = world.konst("A", "i32", "{ let p = P { x: 3, y: 4 }; p.x * 10 + p.y }");
+    let b = world.konst("B", "i32", "{ let p = P { y: 4, x: 3 }; p.x * 10 + p.y }");
+    world.build();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ground = PortableTys::new_in(alloc);
+    let mut layout = Layouts::new_in(alloc);
+    let mut codes = Codes::new_in(alloc);
+    for item in [a, b] {
+        let out = super::value_of(&world, &mut layout, &mut codes, item, super::List::EMPTY, &mut ground, super::Limits::DEFAULT, alloc);
+        assert_eq!(answer(out), Ok(34));
+    }
+    let first = codes.table.list[0].builds[0].value.expect("pooled P");
+    assert_eq!(codes.table.list[1].builds[0].value, Some(first));
+}
+
+#[test]
+fn mixed_instances_keep_their_order_and_wide_bits_in_the_live_pool() {
+    use blaze_ty::unified::{ConstValId, ConstValRef, InternPool, InternPoolView, MonoKeyId};
+    use blaze_typeck::{PNode, UintTy};
+
+    let mut world = World::new();
+    // The body ignores its arguments so only instance identity can distinguish the slots.
+    let item = world.konst("C", "i32", "37");
+    world.build();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ground = PortableTys::new_in(alloc);
+    let mut layout = Layouts::new_in(alloc);
+    let mut codes = Codes::new_in(alloc);
+    let t = ground.intern(PNode::Bool).unwrap();
+    let ty = ground.intern(PNode::Uint(UintTy::U128)).unwrap();
+    let wide = (1_u128 << 127) | 9;
+    let n = ground.intern(PNode::ConstValue { ty, bits: wide }).unwrap();
+    let low = ground.intern(PNode::ConstValue { ty, bits: 9 }).unwrap();
+    let tn = ground.intern_list(&[t, n]).unwrap();
+    let nt = ground.intern_list(&[n, t]).unwrap();
+    let tl = ground.intern_list(&[t, low]).unwrap();
+    for (args, expected) in [(tn, 1), (nt, 2), (tl, 3), (nt, 3), (tn, 3)] {
+        let out = super::value_of(&world, &mut layout, &mut codes, item, args, &mut ground, super::Limits::DEFAULT, alloc);
+        assert_eq!(answer(out), Ok(37));
+        assert_eq!(codes.len(), expected);
+        assert_eq!(codes.table.by.len(), expected);
+    }
+    assert_eq!(codes.compiles(item), 3);
+
+    let pool = &codes.table.pool;
+    let (bytes, remap) = pool.encode_snapshot_with_remap(alloc);
+    let view = InternPoolView::from_bytes(&bytes).unwrap();
+    assert_eq!(view.len(), pool.len());
+    for (&key, &slot) in codes.table.by.iter() {
+        let mono = view.mono_key(MonoKeyId::from_raw(remap[key.index()].raw()));
+        assert_eq!(mono.item, pool.mono_key(key).item);
+        assert_eq!(mono.arg_order_bits.get(0), if slot == 1 { Some(1) } else { None });
+        assert_eq!(view.ty_list(mono.ty_list).len(), 1);
+        let args = view.const_list(mono.const_list);
+        assert_eq!(args.len(), 1);
+        let ConstValRef::Int { bits, .. } = view.const_val(ConstValId::from_raw(args.get(0).unwrap())) else {
+            panic!("expected a pooled u128 argument");
+        };
+        assert_eq!(bits, if slot == 2 { 9 } else { wide });
+    }
+    let restored = InternPool::from_snapshot(view, alloc);
+    assert_eq!(restored.encode_snapshot(alloc).as_slice(), bytes.as_slice());
 }
 
 fn missing_p(p: ItemKey) -> String {
@@ -130,20 +231,28 @@ fn missing_p(p: ItemKey) -> String {
 
 #[test]
 fn pending_refusal_is_compiled_again_without_a_reset() {
-    let r = retry(Plant::None);
+    let r = retry(Plant::None, false);
     assert_eq!(r.first, Err(missing_p(r.p)), "the first evaluation reaches the refusal compiled into `mk`");
     assert!(r.waits_after_first >= 1, "`mk`'s code lists what it waited for");
     assert_eq!(r.second, Ok(35), "the second evaluation compiles `mk` again against the world that holds `P`");
     assert_eq!(r.waits_after_second, 0, "`mk`'s new code waits for nothing: it is complete");
     assert_eq!(r.compiles, (2, 1, 1), "(mk, C, one): only the body that waited is compiled twice");
-    std::eprintln!("late: second evaluation 35; compiles mk {}, C {}, one {}", r.compiles.0, r.compiles.1, r.compiles.2);
+}
+
+#[test]
+fn generation_rollover_retries_pending_code_in_place() {
+    let r = retry(Plant::None, true);
+    assert_eq!(r.first, Err(missing_p(r.p)));
+    assert_eq!(r.second, Ok(35));
+    assert_eq!(r.waits_after_second, 0);
+    assert_eq!(r.compiles, (2, 1, 1));
 }
 
 /// The old behaviour (a pending refusal kept as final) is caught: the second evaluation
 /// raises the first one's refusal from the kept code, and `mk` is compiled only once.
 #[test]
 fn control_pending_refusal_kept_as_final_is_caught() {
-    let r = retry(Plant::KeepPendingCode);
+    let r = retry(Plant::KeepPendingCode, false);
     assert_eq!(r.first, Err(missing_p(r.p)));
     assert_eq!(r.second, Err(missing_p(r.p)), "the planted bug re-raises the old refusal");
     assert_eq!(r.compiles, (1, 1, 0), "(mk, C, one): the kept code is never compiled again");

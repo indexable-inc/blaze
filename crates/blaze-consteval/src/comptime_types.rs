@@ -1,29 +1,34 @@
 //! Comptime structural type evaluation (`comptime fn(T: Type) -> Type`) integrated with
 //! `blaze-consteval`'s content-addressed [`RecordKey`] cache (Rule 21, Rule 65).
 //!
-//! Keys are computed from `(comptime_fn_key, arg_type_keys)` BEFORE evaluation runs so repeated
-//! calls hit the memoized record table in O(1) without re-synthesizing descriptors.
+//! Built-ins probe the record index before synthesis. Explicit descriptors also
+//! require the arena's validated struct key. Both record lookups are O(1) on average.
 
 use blaze_comptime::{
-    ComptimeType, ComptimeTypeArena, StructDesc, SynthesizedStructKey, TypeKey, TypeSynthesisError,
-    diff_fn_key, partial_fn_key, soa_columns_fn_key, synthesize_diff, synthesize_partial,
-    synthesize_soa_columns,
+    ComptimeType, ComptimeTypeArena, StructDesc, SynthesizedStructKey, TypeExprKind, TypeKey,
+    TypeSynthesisError, diff_fn_key, partial_fn_key, soa_columns_fn_key, synthesize_diff,
+    synthesize_partial, synthesize_soa_columns,
 };
+use blaze_hash::cap::Map;
 use blaze_ids::Hasher;
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith};
 
 use crate::record::RecordKey;
 
 /// Domain separator for [`comptime_type_record_key`].
 pub const COMPTIME_TYPE_RECORD_DOMAIN: &str = "blaze-consteval comptime-type 1";
 
+fn record_prefix(fn_key: TypeKey, arg_count: usize) -> Hasher {
+    let mut h = Hasher::new(COMPTIME_TYPE_RECORD_DOMAIN);
+    h.update(&fn_key.0);
+    h.update(&(arg_count as u64).to_le_bytes());
+    h
+}
+
 /// Computes the deterministic [`RecordKey`] for a `comptime fn(T: Type) -> Type` invocation from
 /// its function key and argument type keys before evaluation runs (Rule 65).
 pub fn comptime_type_record_key(fn_key: TypeKey, arg_keys: &[TypeKey]) -> RecordKey {
-    let mut h = Hasher::new(COMPTIME_TYPE_RECORD_DOMAIN);
-    h.update(&fn_key.0);
-    h.update(&(arg_keys.len() as u64).to_le_bytes());
+    let mut h = record_prefix(fn_key, arg_keys.len());
     for arg in arg_keys {
         h.update(&arg.0);
     }
@@ -47,11 +52,33 @@ pub struct ConstTypeEvalResult {
     pub cache_hit: bool,
 }
 
+// Keep only the interned arena identity and descriptor metadata. The record key
+// lives in the index, the fingerprint follows from the struct key, and hits are per call.
+#[derive(Clone, Copy)]
+struct CachedStruct {
+    key: SynthesizedStructKey,
+    ty: ComptimeType,
+    fields: u32,
+}
+
+impl CachedStruct {
+    fn result(self, record_key: RecordKey) -> ConstTypeEvalResult {
+        ConstTypeEvalResult {
+            record_key,
+            struct_key: self.key,
+            ty: self.ty,
+            type_id_bits: self.key.type_id_u128(),
+            field_count: self.fields as usize,
+            cache_hit: false,
+        }
+    }
+}
+
 /// Sans-IO, zero-stored-allocator comptime type evaluator over [`ComptimeTypeArena`] with
 /// [`RecordKey`]-level memoization.
 pub struct ComptimeTypeEvaluator {
     pub arena: ComptimeTypeArena,
-    records: CapVec<ConstTypeEvalResult>,
+    records: Map<RecordKey, CachedStruct>,
     record_cache_hits: u64,
 }
 
@@ -61,7 +88,7 @@ impl ComptimeTypeEvaluator {
     pub const fn new() -> Self {
         Self {
             arena: ComptimeTypeArena::new(),
-            records: CapVec::new(),
+            records: Map::new(),
             record_cache_hits: 0,
         }
     }
@@ -81,7 +108,16 @@ impl ComptimeTypeEvaluator {
     /// Looks up a previously evaluated result by its pre-computed [`RecordKey`].
     #[inline]
     pub fn get_record(&self, key: RecordKey) -> Option<ConstTypeEvalResult> {
-        self.records.as_slice().iter().copied().find(|r| r.record_key == key)
+        self.records.get(&key).map(|record| record.result(key))
+    }
+
+    fn cached(&mut self, key: RecordKey, cache_hit: bool) -> Option<ConstTypeEvalResult> {
+        let mut hit = self.get_record(key)?;
+        if cache_hit {
+            self.record_cache_hits = self.record_cache_hits.saturating_add(1);
+        }
+        hit.cache_hit = cache_hit;
+        Some(hit)
     }
 
     /// Evaluates `Partial(target)` with pre-evaluation [`RecordKey`] caching.
@@ -94,9 +130,7 @@ impl ComptimeTypeEvaluator {
             .key_of(target)
             .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: 0, handle: target })?;
         let rec_key = comptime_type_record_key(partial_fn_key(), &[arg_key]);
-        if let Some(mut hit) = self.get_record(rec_key) {
-            self.record_cache_hits = self.record_cache_hits.saturating_add(1);
-            hit.cache_hit = true;
+        if let Some(hit) = self.cached(rec_key, true) {
             return Ok(hit);
         }
         let synth_ty = synthesize_partial(&mut self.arena, target)?;
@@ -113,9 +147,7 @@ impl ComptimeTypeEvaluator {
             .key_of(target)
             .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: 0, handle: target })?;
         let rec_key = comptime_type_record_key(diff_fn_key(), &[arg_key]);
-        if let Some(mut hit) = self.get_record(rec_key) {
-            self.record_cache_hits = self.record_cache_hits.saturating_add(1);
-            hit.cache_hit = true;
+        if let Some(hit) = self.cached(rec_key, true) {
             return Ok(hit);
         }
         let synth_ty = synthesize_diff(&mut self.arena, target)?;
@@ -132,9 +164,7 @@ impl ComptimeTypeEvaluator {
             .key_of(target)
             .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: 0, handle: target })?;
         let rec_key = comptime_type_record_key(soa_columns_fn_key(), &[arg_key]);
-        if let Some(mut hit) = self.get_record(rec_key) {
-            self.record_cache_hits = self.record_cache_hits.saturating_add(1);
-            hit.cache_hit = true;
+        if let Some(hit) = self.cached(rec_key, true) {
             return Ok(hit);
         }
         let synth_ty = synthesize_soa_columns(&mut self.arena, target)?;
@@ -151,39 +181,24 @@ impl ComptimeTypeEvaluator {
         arg_types: &[ComptimeType],
         desc: StructDesc<'_>,
     ) -> Result<ConstTypeEvalResult, TypeSynthesisError> using alloc: Alloc<'_> {
-        let mut arg_keys = LinearGuard::new(
-            CapVec::<TypeKey>::new(),
-            move |v: CapVec<TypeKey>| with alloc = alloc { v.free() },
-        );
+        let mut h = record_prefix(fn_key, arg_types.len());
         for (i, &arg) in arg_types.iter().enumerate() {
             let k = self
                 .arena
                 .key_of(arg)
                 .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: i, handle: arg })?;
-            arg_keys.try_push(k).map_err(|_| TypeSynthesisError::AllocFailed)?;
+            h.update(&k.0);
         }
         let hits_before = self.arena.cache_hits();
         let synth_ty = self.arena.struct_from(fn_key, arg_types, desc)?;
         let cache_hit = self.arena.cache_hits() > hits_before;
 
-        let entry = self
-            .arena
-            .get_synthesized_by_ty(synth_ty)
-            .ok_or(TypeSynthesisError::NotAStruct { ty: synth_ty })?;
-        let mut h = Hasher::new(COMPTIME_TYPE_RECORD_DOMAIN);
-        h.update(&fn_key.0);
-        h.update(&(arg_keys.len() as u64).to_le_bytes());
-        for arg in arg_keys.as_slice() {
-            h.update(&arg.0);
-        }
-        h.update(&entry.key.0);
-
+        let Some(TypeExprKind::Synthesized(key)) = self.arena.kind_of(synth_ty) else {
+            return Err(TypeSynthesisError::NotAStruct { ty: synth_ty });
+        };
+        h.update(&key.0);
         let rec_key = RecordKey(h.finish());
-        if let Some(mut hit) = self.get_record(rec_key) {
-            if cache_hit {
-                self.record_cache_hits = self.record_cache_hits.saturating_add(1);
-            }
-            hit.cache_hit = cache_hit;
+        if let Some(hit) = self.cached(rec_key, cache_hit) {
             return Ok(hit);
         }
         self.record_synthesized(rec_key, synth_ty)
@@ -198,18 +213,13 @@ impl ComptimeTypeEvaluator {
             .arena
             .get_synthesized_by_ty(synth_ty)
             .ok_or(TypeSynthesisError::NotAStruct { ty: synth_ty })?;
-        let res = ConstTypeEvalResult {
-            record_key,
-            struct_key: entry.key,
-            ty: synth_ty,
-            type_id_bits: entry.key.type_id_u128(),
-            field_count: entry.fields_len as usize,
-            cache_hit: false,
-        };
-        if self.get_record(record_key).is_none() {
-            self.records.try_push(res).map_err(|_| TypeSynthesisError::AllocFailed)?;
-        }
-        Ok(res)
+        let record = CachedStruct { key: entry.key, ty: synth_ty, fields: entry.fields_len };
+        let previous = self
+            .records
+            .try_insert(record_key, record)
+            .map_err(|_| TypeSynthesisError::AllocFailed)?;
+        assert!(previous.is_none(), "comptime type record already present after a cache miss");
+        Ok(record.result(record_key))
     }
 }
 
@@ -232,6 +242,58 @@ mod tests {
     use blaze_comptime::{FieldDesc, PrimType, StructRepr};
 
     use super::*;
+
+    #[test]
+    fn indexed_records_preserve_key_bytes_and_hit_accounting_across_growth() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut eval = ComptimeTypeEvaluator::new();
+            let a = eval.arena.prim(PrimType::U64).unwrap();
+            let b = eval.arena.prim(PrimType::F32).unwrap();
+            let keys = [eval.arena.key_of(a).unwrap(), eval.arena.key_of(b).unwrap()];
+            let fields = [FieldDesc::pub_field("value", a)];
+            let desc = StructDesc::rust(&fields);
+            // An arena hit alone (e.g. after a failed record allocation) is a record miss.
+            let seeded = eval.arena.struct_from(TypeKey([0; 32]), &[a, b], desc).unwrap();
+            for i in 0..32_u8 {
+                let f = TypeKey([i; 32]);
+                let mut expected = Hasher::new("blaze-consteval comptime-type 1");
+                expected.update(&f.0);
+                expected.update(&2_u64.to_le_bytes());
+                expected.update(&keys[0].0);
+                expected.update(&keys[1].0);
+                assert_eq!(comptime_type_record_key(f, &keys), RecordKey(expected.finish()));
+                let first = eval.eval_struct_from(f, &[a, b], desc).unwrap();
+                expected.update(&first.struct_key.0);
+                assert_eq!(first.record_key, RecordKey(expected.finish()));
+                assert!(!first.cache_hit);
+                if i == 0 {
+                    assert_eq!(first.ty, seeded);
+                }
+            }
+            assert_eq!(eval.record_cache_hits(), 0);
+            assert_eq!(eval.arena.cache_hits(), 1);
+            assert_eq!(eval.arena.cache_misses(), 32);
+            for i in 0..32_u8 {
+                let hit = eval.eval_struct_from(TypeKey([i; 32]), &[a, b], desc).unwrap();
+                assert!(hit.cache_hit);
+                assert_eq!(
+                    eval.get_record(hit.record_key),
+                    Some(ConstTypeEvalResult { cache_hit: false, ..hit }),
+                );
+            }
+            let bad = ComptimeType(u32::MAX);
+            assert_eq!(
+                eval.eval_struct_from(TypeKey([0; 32]), &[a, bad], desc),
+                Err(TypeSynthesisError::UnknownTypeHandle { field_index: 1, handle: bad }),
+            );
+            assert_eq!(eval.record_count(), 32);
+            assert_eq!(eval.record_cache_hits(), 32);
+            assert_eq!(eval.arena.cache_hits(), 33);
+            assert_eq!(eval.arena.cache_misses(), 32);
+            eval.drop_with(alloc);
+        }
+    }
 
     #[test]
     fn consteval_caches_partial_and_soa_columns_by_record_key() {
