@@ -1150,7 +1150,10 @@ pub(crate) fn image_for_mode<'r>(
 /// discard a library, initializer or deferred build-script input that needs an
 /// object linker. Ordinary build-script cfg and environment outputs are fine.
 fn pe_native_input<'a>(krate: &ProgramCrate<'a>) -> Option<(&'static str, &'a str)> {
-    if let Some(decl) = krate.links.decls.first() {
+    // core::ffi selects the dynamic CRT with a /defaultlib directive. The PE
+    // writer already binds its CRT calls to ucrtbase.dll. Keep checking the
+    // rest of the table, including the static CRT and any import libraries.
+    if let Some(decl) = krate.links.decls.iter().find(|decl| !decl.is_msvc_dynamic_crt()) {
         return Some(("native library", decl.name));
     }
     if let Some(init) = krate.links.inits.first() {
@@ -1953,6 +1956,25 @@ mod tests {
             Ok(Table::Links(links)) => assert_eq!(links.decls.iter().map(|d| d.name).collect::<std::vec::Vec<_>>(), ["z"]),
             Ok(Table::Refused(why)) => panic!("the fixture's links were refused: {why}"),
             Err(error) => panic!("cannot open the fixture's table: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn pe_satisfies_only_the_verbatim_dynamic_crt_directive() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a frame");
+        let erased = blaze_own::Erased::new(&frame);
+        const CRT: &str = "/defaultlib:msvcrt";
+        for (names, verbatim, refused) in [
+            (&[CRT][..], true, None),
+            (&[CRT][..], false, Some(CRT)),
+            (&["/defaultlib:libcmt"][..], true, Some("/defaultlib:libcmt")),
+            (&[CRT, "z"][..], true, Some("z")),
+        ] {
+            let bytes = table(names);
+            let Table::Links(mut links) = native_links::open_table(&bytes, erased.handle()).unwrap() else { panic!("link table") };
+            links.decls[0].modifiers.verbatim = verbatim;
+            let krate = ProgramCrate { package: "core", outputs: None, links: &links };
+            assert_eq!(pe_native_input(&krate), refused.map(|name| ("native library", name)));
         }
     }
 
