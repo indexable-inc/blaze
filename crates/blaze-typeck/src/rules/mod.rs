@@ -7,10 +7,11 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::Expr;
 use crate::error::Stop;
-use crate::ids::ExprId;
+use crate::ids::{ExprId, ItemKey};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
+use crate::portable::PNode;
 use crate::ty::{Ty, TyList, TyView, TypeCtx};
-use crate::world::World;
+use crate::world::{ImplPolarity, Reads, Shape, World};
 
 pub(crate) mod adt;
 pub(crate) mod alias_path;
@@ -95,6 +96,51 @@ pub mod verified_by;
 pub mod view_types;
 pub(crate) mod writeback;
 
+#[derive(Clone, Copy)]
+enum AdtMarker {
+    Drop(ItemKey),
+    NegativeFreeze(ItemKey),
+}
+
+#[derive(Clone, Copy)]
+enum HeaderPolicy {
+    Promotion,
+    Pod,
+}
+
+/// Explicit impls only. Drop glue in a field says nothing about the ADT's own destructor.
+/// Promotion rejects missing headers and blanket candidates, and propagates malformed
+/// self types. Pod counts only readable, exact nominal matches. Both propagate cold reads.
+fn has_adt_marker<W: World>(
+    reads: &mut Reads<'_, '_, W>,
+    adt: ItemKey,
+    marker: AdtMarker,
+    policy: HeaderPolicy,
+) -> Result<bool, Stop> {
+    let (tr, positive) = match marker {
+        AdtMarker::Drop(tr) => (tr, true),
+        AdtMarker::NegativeFreeze(tr) => (tr, false),
+    };
+    for &imp in reads.impls_of(tr, Shape::Adt(adt))? {
+        let Some(h) = reads.impl_header(imp)? else {
+            if matches!(policy, HeaderPolicy::Promotion) {
+                return Ok(true);
+            }
+            continue;
+        };
+        if h.trait_ != Some(tr) || (h.polarity == ImplPolarity::Positive) != positive {
+            continue;
+        }
+        match h.types.node(h.self_ty) {
+            Ok(PNode::Adt(k, _)) if k == adt => return Ok(true),
+            Ok(PNode::Param(_)) if matches!(policy, HeaderPolicy::Promotion) => return Ok(true),
+            Err(e) if matches!(policy, HeaderPolicy::Promotion) => return Err(e.into()),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(false)
+}
+
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// One step of `e`'s rule (`check_expr_kind`).
     pub(crate) fn expr_rule(&mut self, f: Frame, e: ExprId, expr: Expr) -> Result<Flow, Stop> {
@@ -150,8 +196,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Whether `t`'s struct tail is an unsized built-in (`str`, `[T]`, `dyn ..`, or `extern type`).
     pub(crate) fn is_unsized_tail(&mut self, t: Ty) -> Result<bool, Stop> {
+        // Follow the actual tail first: a non-tail field can make the product
+        // unsized, and even a sized tuple must respect the tail depth limit.
         let tail = self.struct_tail(t)?;
-        Ok(matches!(self.view(tail), TyView::Str | TyView::Slice(_) | TyView::Dynamic(_) | TyView::Foreign(_)))
+        if self.ty.prop_state(tail, blaze_ty::Prop::IS_SIZED) == blaze_ty::PropState::True {
+            return Ok(false);
+        }
+        // A pattern or structural union can inherit a negative fact without
+        // itself being one of the built-ins that produce an unsized hint.
+        Ok(matches!(self.ty.view(tail), TyView::Str | TyView::Slice(_) | TyView::Dynamic(_) | TyView::Foreign(_)))
     }
 
     /// `Expectation::rvalue_hint`: an unsized expected type is only a hint. rustc
@@ -172,9 +225,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// no fields and every other type is its own tail. Bounded: a tail deeper than
     /// [`Self::TAIL_DEPTH`] structs is refused by name (rustc's recursion limit, E0275's class).
     pub(crate) fn struct_tail(&mut self, t: Ty) -> Result<Ty, Stop> {
-        let mut t = t;
+        let mut t = self.ty.shallow_resolve(t);
         for _ in 0..Self::TAIL_DEPTH {
-            let next = match self.view(t) {
+            let next = match self.ty.view(t) {
                 TyView::Tuple(l) | TyView::Record(_, l) => match self.ty.list_len(l) {
                     0 => return Ok(t),
                     n => self.ty.list_get(l, n - 1),

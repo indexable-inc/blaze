@@ -802,7 +802,7 @@ pub(crate) fn export_list_as(
 }
 
 /// The principal trait of a trait object's rows `l` (its first row, if an `ExTrait`).
-pub(crate) fn principal(cx: &InferCtxIn<'_, '_>, l: crate::ty::TyList) -> Option<crate::ids::ItemKey> {
+fn principal(cx: &impl TypeCtx, l: crate::ty::TyList) -> Option<ItemKey> {
     if cx.list_len(l) == 0 {
         return None;
     }
@@ -812,7 +812,8 @@ pub(crate) fn principal(cx: &InferCtxIn<'_, '_>, l: crate::ty::TyList) -> Option
     }
 }
 
-pub(crate) fn shape_of(v: TyView, cx: &InferCtxIn<'_, '_>) -> Option<Shape> {
+/// A concrete self bucket. Callers decide whether a parameter can use blanket impls.
+pub(crate) fn shape_of(v: TyView, cx: &impl TypeCtx) -> Option<Shape> {
     Some(match v {
         TyView::Bool => Shape::Bool,
         TyView::Char => Shape::Char,
@@ -833,6 +834,7 @@ pub(crate) fn shape_of(v: TyView, cx: &InferCtxIn<'_, '_>) -> Option<Shape> {
         TyView::Adt(k, _) => Shape::Adt(k),
         TyView::FnDef(k, _) => Shape::FnDef(k),
         TyView::FnPtr(l, _) => Shape::FnPtr(cx.list_len(l).saturating_sub(1)),
+        // Neither futures nor closures can be named in impl headers.
         TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::Future(..) | TyView::CoroutineOf { .. } => Shape::Closure,
         TyView::Opaque(k, _) => Shape::Opaque(k),
         TyView::Foreign(k) => Shape::Foreign(k),
@@ -840,6 +842,34 @@ pub(crate) fn shape_of(v: TyView, cx: &InferCtxIn<'_, '_>) -> Option<Shape> {
         TyView::Param(_) | TyView::Alias { .. } | TyView::Infer(_) | TyView::Error => return None,
         TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_) => return None,
         TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(_) => return None,
+    })
+}
+
+pub(crate) fn impl_buckets(shape: Shape) -> impl Iterator<Item = Shape> {
+    core::iter::once(shape).chain((shape != Shape::Param).then_some(Shape::Param))
+}
+
+/// First occurrences in selection order. Await probes the exact bucket before asking
+/// for the blanket bucket, so its second pass also excludes the earlier slice.
+pub(crate) fn unique_impls<'a>(
+    items: &'a [ItemKey],
+    earlier: &'a [ItemKey],
+    alloc: Alloc<'a>,
+) -> impl Iterator<Item = ItemKey> + 'a {
+    let len = earlier.len() + items.len();
+    let mut seen = (!items.is_empty() && len > crate::machine::NAME_HASH_THRESHOLD).then(|| {
+        let mut set = Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(len) });
+        for &imp in earlier {
+            set.insert(imp);
+        }
+        set
+    });
+    items.iter().enumerate().filter_map(move |(i, &imp)| {
+        let first = match &mut seen {
+            Some(set) => set.insert(imp),
+            None => !earlier.contains(&imp) && !items[..i].contains(&imp),
+        };
+        first.then_some(imp)
     })
 }
 
@@ -1061,7 +1091,7 @@ struct Holding<'x> {
 }
 
 /// [`Holding`] at `args` (self first, in `ground`); `None` when no impl holds. When
-/// `allow_param` is true, a `TyView::Param` self type searches blanket impls (`Shape::Param`).
+/// `allow_param` is true, parameters and unresolved aliases search only blanket impls.
 fn holding_owning<'x, W: World>(
     cx: &mut InferCtxIn<'x, '_>,
     reads: &mut Reads<'_, '_, W>,
@@ -1083,13 +1113,10 @@ fn holding_owning<'x, W: World>(
     }
     let goal_args = cx.mk_list(&tys)?;
     let self_ty = cx.list_get(goal_args, 0);
-    let shape = match shape_of(cx.view(self_ty), cx) {
-        Some(s) => Some(s),
-        None if allow_param
-            && matches!(cx.view(self_ty), TyView::Param(_) | TyView::Opaque(..) | TyView::Alias { .. } | TyView::Dynamic(_)) =>
-        {
-            None
-        }
+    let view = cx.view(self_ty);
+    let shape = match shape_of(view, cx) {
+        Some(s) => s,
+        None if allow_param && matches!(view, TyView::Param(_) | TyView::Alias { .. }) => Shape::Param,
         None => return Err(ResolveError::NotGround { item: trait_ }),
     };
     // Every holding impl, in selection order, with its arguments in `cx` (walk AJ P9: the
@@ -1097,37 +1124,15 @@ fn holding_owning<'x, W: World>(
     // beside `impl ToString for str`, both hold at `str`).
     let mut holding: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
     let mut holding_args: Vec<crate::ty::TyList, Alloc<'_>> = Vec::new_in(cx.alloc());
-    let buckets: &[Shape] = match shape {
-        Some(s) => &[s, Shape::Param],
-        None => &[Shape::Param],
-    };
     let mut candidates: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
-    for &b in buckets {
+    for b in impl_buckets(shape) {
         let bucket = reads.impls_of(trait_, b)?;
         cx.prefilter_impls(trait_, b, bucket, goal_args, reads, &mut candidates)?;
     }
-    if candidates.len() <= crate::machine::NAME_HASH_THRESHOLD {
-        let mut seen: Vec<ItemKey, Alloc<'_>> = Vec::with_capacity_in(candidates.len(), cx.alloc());
-        for &imp in candidates.iter() {
-            if seen.scan_for(&imp).is_some() {
-                continue;
-            }
-            seen.push(imp);
-            if let Some(impl_args) = try_impl(cx, reads, imp, trait_, goal_args)? {
-                holding.push(imp);
-                holding_args.push(impl_args);
-            }
-        }
-    } else {
-        let mut seen = Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc(), capacity: Some(candidates.len()) });
-        for &imp in candidates.iter() {
-            if !seen.insert(imp) {
-                continue;
-            }
-            if let Some(impl_args) = try_impl(cx, reads, imp, trait_, goal_args)? {
-                holding.push(imp);
-                holding_args.push(impl_args);
-            }
+    for imp in unique_impls(&candidates, &[], cx.alloc()) {
+        if let Some(impl_args) = try_impl(cx, reads, imp, trait_, goal_args)? {
+            holding.push(imp);
+            holding_args.push(impl_args);
         }
     }
     if holding.is_empty() {

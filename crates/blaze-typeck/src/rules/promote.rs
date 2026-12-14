@@ -50,9 +50,9 @@ use crate::diag::At;
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId};
 use crate::machine::{Lower, Machine};
-use crate::portable::PNode;
+use crate::rules::{AdtMarker, HeaderPolicy, has_adt_marker};
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx};
-use crate::world::{AdtKind, CtorKind, Def, ImplPolarity, Shape, TypeAttrs, World};
+use crate::world::{AdtKind, CtorKind, Def, TypeAttrs, World};
 
 /// What a promotable call expression calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,29 +576,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let ans = if manually_drop == Some(k) {
             false
         } else if let Some(d) = drop_trait {
-            let impls = self.reads.impls_of(d, Shape::Adt(k))?;
-            let mut found = false;
-            for &imp in impls {
-                let Some(h) = self.reads.impl_header(imp)? else {
-                    found = true;
-                    break;
-                };
-                if h.trait_ != Some(d) || h.polarity != ImplPolarity::Positive {
-                    continue;
-                }
-                match h.types.node(h.self_ty)? {
-                    PNode::Adt(hk, _) if hk == k => {
-                        found = true;
-                        break;
-                    }
-                    PNode::Param(_) => {
-                        found = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            found
+            has_adt_marker(&mut self.reads, k, AdtMarker::Drop(d), HeaderPolicy::Promotion)?
         } else {
             false
         };
@@ -617,28 +595,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some(&cached) = ctx.adt_neg_freeze.get(&k) {
             return Ok(cached);
         }
-        let impls = self.reads.impls_of(freeze, Shape::Adt(k))?;
-        let mut found = false;
-        for &imp in impls {
-            let Some(h) = self.reads.impl_header(imp)? else {
-                found = true;
-                break;
-            };
-            if h.trait_ != Some(freeze) || h.polarity == ImplPolarity::Positive {
-                continue;
-            }
-            match h.types.node(h.self_ty)? {
-                PNode::Adt(hk, _) if hk == k => {
-                    found = true;
-                    break;
-                }
-                PNode::Param(_) => {
-                    found = true;
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let found = has_adt_marker(&mut self.reads, k, AdtMarker::NegativeFreeze(freeze), HeaderPolicy::Promotion)?;
         ctx.adt_neg_freeze.insert(k, found);
         Ok(found)
     }

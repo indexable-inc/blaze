@@ -147,16 +147,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// (self first), each tried in a probe rolled back.
     fn holding_into_future(&mut self, tr: ItemKey, shape: Shape, args: TyList) -> Result<Holding, Stop> {
         let mut h = Holding { first: None, n: 0 };
-        let buckets = [shape, Shape::Param];
-        for (bi, &b) in buckets.iter().enumerate() {
-            if bi == 1 && b == shape {
-                break;
-            }
+        let mut earlier: &[ItemKey] = &[];
+        for b in crate::instance::impl_buckets(shape) {
             let impls = self.reads.impls_of(tr, b)?;
-            for &imp in impls {
-                if bi == 1 && h.first == Some(imp) {
-                    continue;
-                }
+            for imp in crate::instance::unique_impls(impls, earlier, self.alloc) {
                 let s = self.snapshot();
                 let holds = self.impl_holds_at(imp, tr, args)?;
                 self.rollback_to(s);
@@ -167,6 +161,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     h.n += 1;
                 }
             }
+            earlier = impls;
         }
         Ok(h)
     }

@@ -178,8 +178,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             let elem_ty = self.ty.shallow_resolve(elem_ty);
-            if language_copy(self.view(elem_ty)) || self.is_err(elem_ty) {
-                continue;
+            // A negative fact always needs the obligation. A positive aggregate or
+            // pattern still needs the Copy lang item and its constituent impls.
+            if self.ty.prop_state(elem_ty, blaze_ty::Prop::IS_COPY) != blaze_ty::PropState::False {
+                let view = self.ty.view(elem_ty);
+                if language_copy(view) || matches!(view, TyView::Error) {
+                    continue;
+                }
             }
             let tr = match copy {
                 Some(known) => known,

@@ -234,6 +234,53 @@ fn adversarial_non_exhaustive_matches_must_be_rejected() {
     }
 }
 
+#[test]
+fn empty_match_agrees_with_structural_and_generic_inhabitation() {
+    let mut fx = Fx::new();
+    let never = fx.never();
+    let byte = fx.u8();
+    let shared = fx.r(Mutbl::Not, never);
+    let out = fx.ty(PNode::OutRef(never));
+    let zero = fx.array(never, 0);
+    let one = fx.array(never, 1);
+    let usize_ty = fx.usize();
+    // The match walker only proves a positive length when it fits in u64.
+    let wide = fx.ty(PNode::ConstValue { ty: usize_ty, bits: 1u128 << 64 });
+    let oversized = fx.ty(PNode::Array(never, wide));
+    let empty_members = fx.list(&[never, one]);
+    let live_members = fx.list(&[never, zero]);
+    let (void, _) = fx.enum_full("Void", 0, &[]);
+    let t = fx.param(0);
+    let wrap = fx.tuple_strukt("Wrap", 1, &[t]);
+    let cases = [
+        ("never", never, true),
+        ("shared", shared, true),
+        ("mutable", fx.r(Mutbl::Mut, never), true),
+        ("out", out, false),
+        ("zero", zero, false),
+        ("one", one, true),
+        ("oversized", oversized, false),
+        ("nested", fx.tuple(&[byte, oversized]), false),
+        ("tuple", fx.tuple(&[byte, shared]), true),
+        ("record", fx.record(&[("x", byte), ("y", never)]), true),
+        ("empty_union", fx.ty(PNode::Union(empty_members)), true),
+        ("live_union", fx.ty(PNode::Union(live_members)), false),
+        ("void", fx.adt(void, &[]), true),
+        ("empty_wrap", fx.adt(wrap, &[one]), true),
+        ("live_wrap", fx.adt(wrap, &[zero]), false),
+    ].map(|(name, ty, empty)| (name, fx.func(name, 0, &[ty], byte, Vec::new()), empty));
+    fx.finish();
+
+    for (name, owner, empty) in cases {
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let scr = b.local(x);
+        let m = b.match_(scr, &[]);
+        let diags = run_diags(&fx, &b, owner, m);
+        assert_eq!(has_code(&diags, DiagCode::NonExhaustiveMatch), !empty, "{name}: {diags:?}");
+    }
+}
+
 /// Regression & causal proof (Rule 23) for the `match_exhaust::is_uninhabited` cold-ADT hole
 /// infinite loop: when `World::stops_at_holes()` is `false` (batch-hole mode, matching `front2`)
 /// and `World::adt(inner)` returns `Err(Missing)` (so `Reads::adt` records a `Hole` and yields
@@ -260,6 +307,9 @@ fn match_exhaust_is_uninhabited_cold_adt_hole_terminates_and_records_need() {
     );
     let wrap_void_ty = fx.ty(PNode::Adt(wrap_void, empty));
     let f_void = fx.func("m_wrap_void", 0, &[wrap_void_ty], u32_t, Default::default());
+    let never = fx.never();
+    let pair = fx.tuple(&[inner_void_ty, never]);
+    let f_pair = fx.func("m_pair", 0, &[pair], u32_t, Vec::new());
 
     // Case B: withheld `Inner` is inhabited (`struct InnerLive { x: u32 }`).
     let inner_live = fx.strukt("InnerLive", 0, &[("x", u32_t)]);
@@ -305,6 +355,15 @@ fn match_exhaust_is_uninhabited_cold_adt_hole_terminates_and_records_need() {
             }
             Outcome::Done(c) => panic!("expected Outcome::Need on withheld ADT, got Done({:?})", c.diags),
         }
+        // The second field proves the product empty, but the first still reads the cold ADT.
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let scr = b.local(x);
+        let m = b.match_(scr, &[]);
+        let mut tc = InferCtx::new_in(a);
+        let result = check_with(&b.view(f_pair, m), &fx, &mut tc, &Needs::new_in(a), Plant::None, a)
+            .expect("cold tuple");
+        assert!(matches!(result, Outcome::Need(n) if n.questions.contains(&Question::Adt(inner_void))));
         fx.clear_withheld();
     }
 

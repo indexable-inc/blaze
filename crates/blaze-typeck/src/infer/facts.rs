@@ -167,9 +167,19 @@ struct AssocRow {
 
 struct ImplsRow {
     span: Span,
+    /// Start and row stride of this bucket's fingerprints in `impl_columns`.
+    at: u32,
+    stride: u32,
     digest: u64,
     reads: Span,
     touched_gen: Cell<u32>,
+}
+
+fn bucket_columns(storage: &[u8], at: u32, stride: u32, count: usize) -> Option<Columns<'_>> {
+    let start = usize::try_from(at).ok()?;
+    let size = prefilter::WIDTH.checked_mul(usize::try_from(stride).ok()?)?;
+    let bytes = storage.get(start..start.checked_add(size)?)?;
+    Some(Columns { bytes, stride, len: u32::try_from(count).ok()? })
 }
 
 struct LangRow {
@@ -281,9 +291,6 @@ pub struct FactCache<'a> {
     impl_defs: Vec<SDef, Alloc<'a>>,
     traits: HashMap<u128, TraitRow, Alloc<'a>>,
     impls: HashMap<(u128, SShape), ImplsRow, Alloc<'a>>,
-    /// Each `impls` entry's fingerprint columns (blaze-solve prefilter.rs): their start in
-    /// `impl_columns` and their stride; `WIDTH * stride` bytes.
-    impl_cols: HashMap<(u128, SShape), (u32, u32), Alloc<'a>>,
     impl_columns: Vec<u8, Alloc<'a>>,
     /// Header-only fingerprint columns for `instance::holding_owning` when a bucket has `> 16`
     /// impls and was not already filled via `fill_one(SQ::Impls)` (reads headers only, never
@@ -875,7 +882,6 @@ impl<'a> FactCache<'a> {
             impl_defs: Vec::new_in(alloc),
             traits: HashMap::new_in(alloc),
             impls: HashMap::new_in(alloc),
-            impl_cols: HashMap::new_in(alloc),
             impl_columns: Vec::new_in(alloc),
             header_cols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             header_impl_defs: Vec::new_in(alloc),
@@ -1027,7 +1033,6 @@ impl<'a> FactCache<'a> {
             }
             AddedKey::Impls(d, s) => {
                 self.impls.remove(&(d, s));
-                self.impl_cols.remove(&(d, s));
             }
             AddedKey::Inherent(s, n) => {
                 self.inherent.remove(&(s, n));
@@ -1285,10 +1290,9 @@ impl<'a> FactCache<'a> {
                 } else {
                     Span::default()
                 };
-                self.impl_cols.insert((d.0, s), (at, stride));
                 self.impls.insert(
                     (d.0, s),
-                    ImplsRow { span, digest: h.finish(), reads: row_reads, touched_gen: Cell::new(self.body_gen) },
+                    ImplsRow { span, at, stride, digest: h.finish(), reads: row_reads, touched_gen: Cell::new(self.body_gen) },
                 );
                 if self.reuse_mode {
                     self.round_added.push((AddedKey::Impls(d.0, s), reusable));
@@ -2890,7 +2894,7 @@ impl<'a> FactCache<'a> {
     /// SIMD fingerprint columns (`blaze_solve::prefilter`), appending surviving impl keys in
     /// bucket order into `out`.
     ///
-    /// - Reuses solver-filled `impl_cols` when already cached (zero extra reads).
+    /// - Reuses solver-filled fingerprint columns when already cached (zero extra reads).
     /// - Keeps direct scan for small buckets (`<= 16` impls).
     /// - For larger uncached buckets (`> 16`), builds and caches header-only fingerprint columns
     ///   via `reads.impl_header` (never touching `reads.predicates`).
@@ -2922,17 +2926,14 @@ impl<'a> FactCache<'a> {
         if !first_only
             && let Some(ss) = sshape(shape)
             && let Some(r) = self.impls.get(&(trait_.0, ss))
-            && let Some(&(at, stride)) = self.impl_cols.get(&(trait_.0, ss))
-            && r.span.get(&self.impl_defs).iter().map(|d| d.0).eq(bucket.iter().map(|k| k.0))
         {
             let impls = r.span.get(&self.impl_defs);
-            let at_usize = usize::try_from(at).unwrap_or(usize::MAX);
-            let col_len = prefilter::WIDTH.saturating_mul(usize::try_from(stride).unwrap_or(usize::MAX));
-            if let Some(bytes) = self.impl_columns.get(at_usize..at_usize.saturating_add(col_len)) {
+            if impls.iter().map(|d| d.0).eq(bucket.iter().map(|k| k.0))
+                && let Some(columns) = bucket_columns(&self.impl_columns, r.at, r.stride, impls.len())
+            {
                 self.touch_row(&r.touched_gen, r.reads);
-                let len = u32::try_from(impls.len()).unwrap_or(u32::MAX);
                 self.survivor_scratch.clear();
-                prefilter::filter(&goal_fp, Columns { bytes, stride, len }, &mut self.survivor_scratch);
+                prefilter::filter(&goal_fp, columns, &mut self.survivor_scratch);
                 for &idx in self.survivor_scratch.iter() {
                     if let Some(&d) = impls.get(idx as usize) {
                         out.push(ItemKey(d.0));
@@ -2968,12 +2969,9 @@ impl<'a> FactCache<'a> {
         }
         if let Some(&(span, at, stride)) = self.header_cols.get(&(trait_, shape)) {
             let impls = span.get(&self.header_impl_defs);
-            let at_usize = usize::try_from(at).unwrap_or(usize::MAX);
-            let col_len = prefilter::WIDTH.saturating_mul(usize::try_from(stride).unwrap_or(usize::MAX));
-            if let Some(bytes) = self.header_columns.get(at_usize..at_usize.saturating_add(col_len)) {
-                let len = u32::try_from(impls.len()).unwrap_or(u32::MAX);
+            if let Some(columns) = bucket_columns(&self.header_columns, at, stride, impls.len()) {
                 self.survivor_scratch.clear();
-                prefilter::filter(&goal_fp, Columns { bytes, stride, len }, &mut self.survivor_scratch);
+                prefilter::filter(&goal_fp, columns, &mut self.survivor_scratch);
                 for &idx in self.survivor_scratch.iter() {
                     if let Some(&imp) = impls.get(idx as usize) {
                         out.push(imp);
@@ -3069,15 +3067,10 @@ impl Facts for FactCache<'_> {
 
     fn impls(&self, _: Seal, t: SDef, shape: SShape) -> Fetch<ImplSet<'_>> {
         let r = self.impls.get(&(t.0, shape)).ok_or(Missing)?;
-        let &(at, stride) = self.impl_cols.get(&(t.0, shape)).ok_or(Missing)?;
         let impls = r.span.get(&self.impl_defs);
         self.touch_row(&r.touched_gen, r.reads);
-        // `fill_one` writes both entries together, the columns `WIDTH * stride` bytes at `at`.
-        let at_usize = usize::try_from(at).unwrap_or(usize::MAX);
-        let col_len = prefilter::WIDTH.saturating_mul(usize::try_from(stride).unwrap_or(usize::MAX));
-        let bytes = self.impl_columns.get(at_usize..at_usize.saturating_add(col_len)).ok_or(Missing)?;
-        let len = u32::try_from(impls.len()).unwrap_or(u32::MAX);
-        Ok(ImplSet { impls, columns: Columns { bytes, stride, len }, digest: r.digest })
+        let columns = bucket_columns(&self.impl_columns, r.at, r.stride, impls.len()).ok_or(Missing)?;
+        Ok(ImplSet { impls, columns, digest: r.digest })
     }
 
     fn impl_header(&self, _: Seal, i: SDef) -> Fetch<ImplHeader<'_>> {
@@ -3172,6 +3165,50 @@ mod fingerprint_tests {
     use crate::ids::{FnPtrHeader, IntTy, ItemKey, List, Mutbl, Name, RecordSchema, UintTy};
     use crate::portable::{PNode, PTy, PortableTys};
     use crate::world::Question;
+
+    #[test]
+    fn impl_bucket_replays_once_and_rolls_back_with_its_columns() {
+        use super::{Reads, SDef, SQ, SShape, Shape};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = crate::fixture::Fx::new();
+        let tr = world.tr("Marker", 1, Default::default(), &[]);
+        let boolean = world.ty(PNode::Bool);
+        let character = world.ty(PNode::Char);
+        let imp = world.imp("for bool", 0, boolean, Some((tr, &[])), &[], Default::default());
+        world.imp("for char", 0, character, Some((tr, &[])), &[], Default::default());
+        world.finish();
+        let mut reads = Reads::new_in(&world, alloc);
+        let mut cache = FactCache::new_in(alloc);
+        let bucket = |s| SQ::Impls(SDef(tr.0), s);
+        let local = bucket(SShape::Adt(SDef(1 << 63)));
+        cache.begin_body_reuse(ItemKey(100));
+        cache.fill(bucket(SShape::Bool), &mut reads).expect("bool bucket");
+        cache.fill(local, &mut reads).expect("body-local bucket");
+        cache.end_body_reuse(true);
+        assert!(!cache.has(local));
+        let size = cache.impl_columns.len();
+        assert_eq!(size, prefilter::WIDTH * 32);
+
+        cache.begin_body_reuse(ItemKey(101));
+        let terms = crate::infer::Terms::new_in(alloc);
+        let mut out = blaze_own::Vec::new_in(alloc);
+        for _ in 0..2 {
+            out.clear();
+            cache.prefilter_impls(tr, Shape::Bool, &[imp], &terms, SList::EMPTY, &mut reads, &mut out).expect("reuse");
+            assert_eq!(&out[..], &[imp]);
+        }
+        let mut hits = 0;
+        cache.for_each_replayed_read(|q, _| hits += usize::from(q == Question::ImplHeader(imp)));
+        assert_eq!(hits, 1);
+        cache.fill(bucket(SShape::Char), &mut reads).expect("char bucket");
+        assert!(cache.impl_columns.len() > size);
+        cache.end_body_reuse(false);
+        assert!(cache.has(bucket(SShape::Bool)));
+        assert!(!cache.has(bucket(SShape::Char)));
+        assert_eq!(cache.impl_columns.len(), size);
+        assert_eq!(&cache.impl_defs[..], &[SDef(imp.0)]);
+    }
 
     #[test]
     fn fingerprint_portable_impl_matches_converted_portable() {

@@ -1,40 +1,39 @@
-//! What the driver asks of the type tables and the trait solver (typeck.md, "`TypeCtx`"). These
-//! are the minimal traits until `crates/blaze-ty` exists; each item names what it becomes there.
-//! The tests implement them over a toy type language (`crate::toy`).
+//! The driver's view of the type tables and solver. [`crate::InferCtx`] implements
+//! [`TypeCtx`] over the blaze-ty arena and blaze-solve.
 
 use crate::error::{CheckError, Stop};
 use crate::ids::{ExprId, FloatTy, FnPtrHeader, IntTy, ItemKey, Mutbl, Name, PatId, RecordSchema, UintTy};
 use crate::world::{Reads, World};
 
-/// A type: a 4-byte handle into the context's tables. Becomes blaze-ty's `Ty`.
+/// A type or const argument. InferCtx stores the tagged blaze-ty node bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ty(pub u32);
 
-/// An interned list of types (generic arguments, tuple elements, fn inputs). Becomes blaze-ty's
-/// `GenericArgs`; regions are erased in typeck as rustc's typeck sees them, and const arguments
-/// are not yet carried (array lengths are values in `TyView::Array`).
+/// An interned list of generic arguments, tuple elements or function inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TyList(pub u32);
 
-/// The interned flags relevant to projection normalization, before inference bindings.
+/// Interned flags before inference bindings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TyFlags(u16);
 
 impl TyFlags {
     pub const HAS_ALIAS: u16 = blaze_ty::Flags::ALIAS;
+    pub const HAS_PARAM: u16 = blaze_ty::Flags::PARAM;
     /// Type, integer, float and const variables. Typeck erases regions.
     pub const HAS_INFER: u16 = blaze_ty::Flags::TY_INFER | blaze_ty::Flags::CT_INFER;
 
     pub(crate) const fn from_interned(flags: blaze_ty::Flags) -> Self {
-        Self(flags.bits() & (Self::HAS_ALIAS | Self::HAS_INFER))
+        Self(flags.bits() & (Self::HAS_ALIAS | Self::HAS_INFER | Self::HAS_PARAM))
     }
 
     pub const fn has(self, mask: u16) -> bool {
         self.0 & mask != 0
     }
 
+    /// No work for projection normalization. A bare parameter needs no resolution.
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        !self.has(Self::HAS_ALIAS | Self::HAS_INFER)
     }
 }
 
@@ -58,8 +57,7 @@ pub struct Var {
     pub index: u32,
 }
 
-/// One level of a type, its children by handle. Becomes `rustc_type_ir::TyKind` through
-/// blaze-ty's interner.
+/// One level of a type, its children by handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TyView {
     Bool,
@@ -216,9 +214,7 @@ pub struct FulfillError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VarMark(pub [u32; 4]);
 
-/// The type tables, the inference table and the solver, as the driver uses them. Becomes the
-/// type context of blaze-ty over `rustc_type_ir::Interner` and the next solver's
-/// `FulfillmentCtxt`.
+/// The type tables, the inference table and the solver, as the driver uses them.
 pub trait TypeCtx {
     /// A snapshot of the inference table and the pending obligations
     /// (`InferCtxt::start_snapshot`).
@@ -228,6 +224,10 @@ pub trait TypeCtx {
     fn mk(&mut self, v: TyView) -> Result<Ty, CheckError>;
     /// The flags of the interned node, including every child's flags.
     fn ty_flags(&self, t: Ty) -> TyFlags;
+    /// A cached property of the interned type. Unknown leaves the decision to the caller.
+    fn prop_state(&self, _t: Ty, _prop: blaze_ty::Prop) -> blaze_ty::PropState {
+        blaze_ty::PropState::Unknown
+    }
     /// One level of `t`, unresolved: a variable is `Infer` even when bound (see
     /// `shallow_resolve`). A handle the context cannot view is `Error`, noted for
     /// [`TypeCtx::take_malformed`].
@@ -451,7 +451,6 @@ pub enum ClosureKind {
 mod tests {
     use super::*;
     use crate::InferCtx;
-    use blaze_own::Alloc;
 
     #[test]
     fn deep_concrete_type_has_empty_flags() {
@@ -471,6 +470,8 @@ mod tests {
         let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
         let param = cx.mk(TyView::Param(0)).unwrap();
         let args = cx.mk_list(&[param]).unwrap();
+        assert!(cx.list_flags(args).has(TyFlags::HAS_PARAM));
+        assert!(cx.list_flags(args).is_empty()); // No projection normalization work.
         let projection = cx.mk(TyView::Alias { trait_: ItemKey(1), name: Name::of("Output"), args }).unwrap();
         let slice = cx.mk(TyView::Slice(projection)).unwrap();
         let reference = cx.mk(TyView::Ref(Mutbl::Not, slice)).unwrap();
@@ -489,6 +490,7 @@ mod tests {
             let args = cx.mk_list(&[var]).unwrap();
             let root = cx.mk(TyView::Adt(ItemKey(1), args)).unwrap();
             assert!(cx.list_flags(args).has(TyFlags::HAS_INFER));
+            assert!(cx.list_has_infer(args));
             assert!(cx.ty_flags(root).has(TyFlags::HAS_INFER));
             assert!(!cx.ty_flags(root).has(TyFlags::HAS_ALIAS));
         }

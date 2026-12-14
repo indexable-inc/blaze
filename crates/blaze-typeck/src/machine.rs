@@ -3416,7 +3416,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(())
     }
 
-    /// The impl-lookup shape of `t`, or `None` for a variable or the error type.
     /// A trait object's principal trait and its arguments after `Self`, from its rows `l`.
     pub(crate) fn principal_args(&mut self, l: TyList) -> Option<(ItemKey, TyList)> {
         if self.ty.list_len(l) == 0 {
@@ -3429,43 +3428,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
     }
 
-    fn principal(&mut self, l: TyList) -> Option<ItemKey> {
-        self.principal_args(l).map(|(k, _)| k)
-    }
-
+    /// The impl-lookup shape of `t`, resolving both the head and a trait object's first row.
     pub(crate) fn shape(&mut self, t: Ty) -> Option<Shape> {
-        Some(match self.view(t) {
-            TyView::Bool => Shape::Bool,
-            TyView::Char => Shape::Char,
-            TyView::Int(i) => Shape::Int(i),
-            TyView::Uint(u) => Shape::Uint(u),
-            TyView::Float(f) => Shape::Float(f),
-            TyView::Str => Shape::Str,
-            TyView::Never => Shape::Never,
-            TyView::Tuple(l) => Shape::Tuple(self.ty.list_len(l)),
-            TyView::Record(s, l) => Shape::Record(s.0, self.ty.list_len(l)),
-            TyView::Union(l) => Shape::Union(self.ty.list_len(l)),
-            TyView::Ref(m, _) => Shape::Ref(m),
-            TyView::OutRef(_) => Shape::OutRef,
-            TyView::Ptr(m, _) => Shape::Ptr(m),
-            TyView::Array(..) => Shape::Array,
-            TyView::Slice(_) => Shape::Slice,
-            TyView::Pat(..) => Shape::Pat,
-            TyView::Adt(k, _) => Shape::Adt(k),
-            TyView::FnDef(k, _) => Shape::FnDef(k),
-            TyView::FnPtr(l, _) => Shape::FnPtr(self.ty.list_len(l).saturating_sub(1)),
-            // A future buckets with closures: neither can be named in an impl header, so only
-            // blanket impls apply to either.
-            TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::Future(..) | TyView::CoroutineOf { .. } => Shape::Closure,
-            TyView::Param(_) => Shape::Param,
-            TyView::Opaque(k, _) => Shape::Opaque(k),
-            TyView::Foreign(k) => Shape::Foreign(k),
-            TyView::Dynamic(l) => Shape::Dynamic(self.principal(l)),
-            TyView::Alias { .. } | TyView::Infer(_) | TyView::Error => return None,
-            // A const term or an object's row is no self type.
-            TyView::ConstValue { .. } | TyView::ConstParam(_) | TyView::ConstInfer(_) => return None,
-            TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(_) => return None,
-        })
+        match self.view(t) {
+            TyView::Param(_) => Some(Shape::Param),
+            TyView::Dynamic(l) => Some(Shape::Dynamic(self.principal_args(l).map(|(k, _)| k))),
+            v => crate::instance::shape_of(v, self.ty),
+        }
     }
 
     /// The autoderef steps of `base` (rustc's `Autoderef`): `base` first, then each builtin or
