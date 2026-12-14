@@ -2136,8 +2136,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(home), |scratch| {
             let bytes = d.write(module, &info, scratch.alloc()).map_err(RecordError::Refused)?;
             let view = ModuleDeclsView::read(aligned_ref(&bytes, scratch.bump())).map_err(RecordError::NotRead)?;
-            let checked: ModuleInfo<&'a str> = ModuleInfo { parent: view.info().parent, ..info };
-            Ok(checked)
+            Ok(ModuleInfo::<&str> { parent: view.info().parent, ..info })
         })
     };
     // Preserve every refusal in module order, including the first one, as in serial.
@@ -2864,7 +2863,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
                     macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(*src))));
                 }
             }
-            cx.expand_call(call, def, None::<(&crate::task::Serial, _)>);
+            cx.expand_call(call, def, None::<(&crate::task::Serial, Bump<'_>)>);
         };
         let enums = crate::cells::LoggedEnums::new(&cx.facts, alloc);
         let placed = match sources.reach_plant() {
@@ -3393,7 +3392,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
                     macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(src))));
                 }
             }
-            cx.expand_call(call, def, None::<(&crate::task::Serial, _)>);
+            cx.expand_call(call, def, None::<(&crate::task::Serial, Bump<'_>)>);
         };
         let record_enums = RecordEnumNames { names: host.names, run: &run };
         let enums = crate::cells::LoggedEnums::new(&record_enums, alloc);
