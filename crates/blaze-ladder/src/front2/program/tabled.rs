@@ -23,22 +23,6 @@ pub(super) enum Verdict<'n> {
     LeftOut { path: Box<str>, refusal: Front2Refusal },
 }
 
-/// A row's parts beyond its key and path.
-struct Row<'n> {
-    body: Option<Body<'n>>,
-    checked: Option<Checked<'static>>,
-    kind: FnKind,
-    at: At,
-    abi: Abi,
-    nounwind: bool,
-    track_caller: bool,
-    fn_attrs: blaze_lir::func::FnAttrs,
-    symbol: Box<str>,
-    export: Option<Box<str>>,
-    lits: Literals,
-    intrinsic: Option<Intrinsic>,
-}
-
 /// The row of fn `key` (shown as `path`): `body` is its lowered and checked body, `None` for
 /// a fn with none (a foreign fn, a trait's declaration when `of_trait`, an intrinsic).
 pub(super) fn table_one<'n>(
@@ -48,26 +32,15 @@ pub(super) fn table_one<'n>(
     roots: &[usize],
     key: ItemKey,
     body: Option<(Body<'n>, Checked<'static>)>,
-    path: crate::front2::row_path::RowPath,
+    path: Result<crate::front2::row_path::RowPath, crate::front2::row_path::NoRowPath>,
     of_trait: bool,
 ) -> Verdict<'n> {
+    let path = match path {
+        Ok(path) => path,
+        Err(no) => return Verdict::LeftOut { path: no.item.boxed(), refusal: Front2Refusal::NoRowPath(no) },
+    };
     match row(names, keys, store, roots, key, body, &path, of_trait) {
-        Ok(r) => Verdict::Tabled(Tabled {
-            key,
-            body: r.body,
-            checked: r.checked,
-            kind: r.kind,
-            path: path.into_text(),
-            at: r.at,
-            abi: r.abi,
-            nounwind: r.nounwind,
-            track_caller: r.track_caller,
-            fn_attrs: r.fn_attrs,
-            symbol: r.symbol,
-            export: r.export,
-            lits: r.lits,
-            intrinsic: r.intrinsic,
-        }),
+        Ok(finish) => Verdict::Tabled(finish(path.into_text())),
         Err(refusal) => Verdict::LeftOut { path: path.into_text(), refusal },
     }
 }
@@ -82,7 +55,7 @@ fn row<'n>(
     body: Option<(Body<'n>, Checked<'static>)>,
     row_path: &crate::front2::row_path::RowPath,
     of_trait: bool,
-) -> Result<Row<'n>, Front2Refusal> {
+) -> Result<impl FnOnce(Box<str>) -> Tabled<'n> + use<'n>, Front2Refusal> {
     // `path` is for messages; the item's identifier, data, is `row_path.ident()` (rule 30).
     let path = row_path.text();
     let function = || Box::<str>::from(path);
@@ -102,21 +75,16 @@ fn row<'n>(
     // store's (front2/panic_entry.rs `local_abi`, `local_name`).
     let local = |why: crate::front2::panic_entry::Refused| Front2Refusal::Attrs { function: function(), why: why.form().into() };
     let foreign = foreign.or_else(|| crate::front2::panic_entry::local_abi(store, key));
+    // Consume the path only after all fallible work, so a refusal can take it instead.
+    let finish = move |body, checked, kind, build: head_abi::BuildAbi, track_caller, symbol, lits, intrinsic| {
+        move |path| Tabled {
+            key, path, body, checked, kind, at, abi: build.abi, nounwind: build.nounwind,
+            track_caller, fn_attrs: symbols.fn_attrs, symbol, export: symbols.export, lits, intrinsic,
+        }
+    };
     if let Some(llvm) = lazy::seam_rules::llvm_row(foreign, symbols.link_name.as_deref(), path)? {
-        return Ok(Row {
-            body: None,
-            checked: None,
-            kind: llvm.kind,
-            at,
-            abi: llvm.build.abi,
-            nounwind: llvm.build.nounwind,
-            track_caller: llvm.track_caller,
-            fn_attrs: symbols.fn_attrs,
-            symbol: llvm.symbol.into(),
-            export: symbols.export,
-            lits: Literals::new(store.tys.alloc()),
-            intrinsic: Some(llvm.intrinsic),
-        });
+        return Ok(finish(None, None, llvm.kind, llvm.build, llvm.track_caller, llvm.symbol.into(),
+            Literals::new(store.tys.alloc()), Some(llvm.intrinsic)));
     }
     // The head's ABI, a foreign block's overriding it (head_abi.rs: one rule for the table's
     // rows and for the builder's question of a fn left out): the calling convention AND the
@@ -188,8 +156,8 @@ fn row<'n>(
             .flatten()
     });
     // `#[rustc_nounwind]` makes any fn nounwind (core/src/panicking.rs:88-92).
-    let nounwind = own.nounwind || symbols.nounwind;
-    Ok(Row { body, checked, kind, at, abi: own.abi, nounwind, track_caller: symbols.track_caller, fn_attrs: symbols.fn_attrs, symbol, export: symbols.export, lits, intrinsic })
+    let build = head_abi::BuildAbi { nounwind: own.nounwind || symbols.nounwind, ..own };
+    Ok(finish(body, checked, kind, build, symbols.track_caller, symbol, lits, intrinsic))
 }
 
 /// The cause a survey files a left-out fn under: the refusal without the fn's own name or

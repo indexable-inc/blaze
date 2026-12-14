@@ -49,6 +49,7 @@
 //! `BuiltParts` coroutine stash, `Needs`) outlive a single function.
 
 use super::*;
+use blaze_build::compiled_world::FnEmitView;
 use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_own::cap::{CompactVec, String as CapString, Vec as CapVec};
@@ -69,7 +70,7 @@ use crate::code_records::{CodeKey, PolyCanonicalArtifact, PolyKeyParts, poly_cod
 use crate::code_records::{Builder, Callee, CodeBody, CodeRecordError, Declared, DirectIselCounters, EntryError, EntryView, InstanceNames, ReadRows, VtableDatum, make_body_entry_with_vtables, make_entry_with_vtables_tracked};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
-use crate::front2::program::lazy::{LazyRefusal, StaticMade};
+use crate::front2::program::lazy::{IntoWorldBridge, LazyRefusal, StaticMade, WorldBridge};
 use super::lay_states::{LaidOnly, Lay, forget_laid_in, lay_and_build_one, lay_only, roots_of_instance, unchecked_owner};
 use crate::symbols::{append_witness_context, decode_instance, encode_instance, fn_symbol_of_name, vtable_symbol, witness_specialization_context};
 pub use crate::symbols::CallContextKey;
@@ -644,25 +645,27 @@ impl<K> ByKind<K> {
 impl<'n, S: crate::front2::program::lazy::PositionSource<'n>, K: crate::front2::program::lazy::typed::KeptBodies> Typing<crate::front2::program::lazy::LazyProgram<'n, S>> for ByKind<K> {
     fn check_one(&mut self, program: &mut crate::front2::program::lazy::LazyProgram<'n, S>, key: ItemKey) -> Result<Option<(usize, Checked<'static>)>, RunError> {
         use crate::front2::program::lazy::typed::{BodySource, Given};
-        match self.kept.source(key) {
-            Ok(BodySource::Run(kind)) => {
-                let made = program.check_one(key)?;
-                if let Some((_, ref checked)) = made {
-                    self.counts.checked[kind.index()] += 1;
-                    self.kept.keep_checked(key, kind, checked);
+        // A world record is already resident. Do not fetch or publish it again.
+        let made = if program.world().and_then(|world| world.checked_row(key)).is_some_and(|row| row.body_len != 0) {
+            program.check_one(key)?
+        } else {
+            match self.kept.source(key) {
+                Ok(BodySource::Run(kind)) => {
+                    let made = program.check_one(key)?;
+                    if let Some((_, ref checked)) = made {
+                        self.counts.checked[kind.index()] += 1;
+                        self.kept.keep_checked(key, kind, checked);
+                    }
+                    return Ok(made);
                 }
-                Ok(made)
+                Ok(BodySource::Read(checked)) => program.check_one_typed(key, &mut Given { key, got: Some(Ok(checked)) })?,
+                Err(gap) => return program.check_one_typed(key, &mut Given { key, got: Some(Err(gap)) }),
             }
-            Ok(BodySource::Read(checked)) => {
-                let made = program.check_one_typed(key, &mut Given { key, got: Some(Ok(checked)) })?;
-                if made.is_some() {
-                    self.counts.read += 1;
-                }
-                Ok(made)
-            }
-            // Refused by the program, which names the body as for any gap of its record.
-            Err(gap) => program.check_one_typed(key, &mut Given { key, got: Some(Err(gap)) }),
+        };
+        if made.is_some() {
+            self.counts.read += 1;
         }
+        Ok(made)
     }
 
     fn counts(&self) -> Option<TypingCounts> {
@@ -6123,7 +6126,7 @@ fn finish_poly_summary<P: FrontEnd>(
 
     // 4. Analyze each checked body in the BFS closure and run fixed-point propagation.
     let mut analyses: AVec<'_, FnAnalysis<'_>> = AVec::with_capacity_in(analyzed_rows.len(), fn_alloc);
-    let mut kept_rows: AVec<'_, usize> = AVec::with_capacity_in(analyzed_rows.len(), fn_alloc);
+    let mut kept_bodies = AVec::with_capacity_in(analyzed_rows.len(), fn_alloc);
     for &(key, row) in analyzed_rows.iter() {
         let f = program.function(row);
         let Some((body, _)) = f.body else { continue };
@@ -6133,19 +6136,16 @@ fn finish_poly_summary<P: FrontEnd>(
         let has_inline_for = program.has_inline_for(row);
         let a = analyze_checked_body(key, &sig, f.abi, &view, done, has_inline_for, &facts, fn_alloc).map_err(|e| poly_refused(&*program, row, e))?;
         analyses.push(a);
-        kept_rows.push(row);
+        kept_bodies.push(done);
     }
-    let checked_slice = &core.checked[..];
     let propagated = propagate_call_graph(
         analyses.as_slice(),
-        &|idx| {
-            let row = kept_rows[idx];
-            checked_slice[row].as_ref().expect("kept_rows checked entry exists").types.view()
-        },
+        &|idx| kept_bodies[idx].types.view(),
         &facts,
         fn_alloc,
     )
     .map_err(|e| poly_refused(&*program, root_row, e))?;
+    drop(kept_bodies);
 
     let Some(root_usage) = propagated.get(root_key) else {
         store_poly_concrete(core, root_key, true, publish && !had_ensure_err && !unresolved_adts, &*program);
@@ -8098,10 +8098,8 @@ macro_rules! define_maker_struct {
             /// Where its program starts: the front's roots' say (run/special.rs `MakerStart`).
             start: crate::run::special::MakerStart,
             made: Option<(RecordsProgram<'n>, MakerState)>,
-            isa: Isa,
-            overflow: OverflowChecks,
-            ub: blaze_build::UbChecks,
-            panic: blaze_build::Panic,
+            /// Moved into the program when the first miss constructs it.
+            pending_world: Option<WorldBridge<'n>>,
             alloc: Alloc<'static>,
             checks: CheckCount,
             /// Where a large or slow make is reported (passed at construction); `None`: nowhere, untimed.
@@ -8189,7 +8187,21 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         watch: Option<MakeWatch<'n>>,
         alloc: Alloc<'static>,
     ) -> Maker<'n, G, T> {
-        Self::starting(names, entry, roots.maker_start, typing, builder, watch, false, alloc)
+        Self::of_start(names, entry, roots.maker_start, typing, builder, watch, alloc)
+    }
+
+    /// Like [`Self::of_roots`], with a live or framed compiled world.
+    pub fn of_roots_with_world(
+        names: NamesRecords<'n>,
+        entry: Option<ItemKey>,
+        roots: &crate::run::special::Roots<'_>,
+        typing: T,
+        builder: &Builder,
+        watch: Option<MakeWatch<'n>>,
+        alloc: Alloc<'static>,
+        world: impl IntoWorldBridge<'n>,
+    ) -> Self {
+        Self::of_start_with_world(names, entry, roots.maker_start, typing, builder, watch, alloc, world)
     }
 
     /// [`Maker::of_roots`] for the `entry` and `start` read off those roots beforehand
@@ -8207,6 +8219,39 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         alloc: Alloc<'static>,
     ) -> Maker<'n, G, T> {
         Self::starting(names, entry, start, typing, builder, watch, false, alloc)
+    }
+
+    /// Like [`Self::of_start`], indexing the world without constructing a program.
+    pub fn of_start_with_world(
+        names: NamesRecords<'n>,
+        entry: Option<ItemKey>,
+        start: crate::run::special::MakerStart,
+        typing: T,
+        builder: &Builder,
+        watch: Option<MakeWatch<'n>>,
+        alloc: Alloc<'static>,
+        world: impl IntoWorldBridge<'n>,
+    ) -> Self {
+        let mut maker = Self::of_start(names, entry, start, typing, builder, watch, alloc);
+        maker.attach_world(world.into_world_bridge(alloc));
+        maker
+    }
+
+    /// Supply the world for subsequent body requests, including the first miss.
+    pub fn attach_world(&mut self, world: WorldBridge<'n>) {
+        if let Some((program, _)) = &mut self.made {
+            program.attach_world(world);
+        } else {
+            self.pending_world = Some(world);
+        }
+    }
+
+    /// Borrow emission data even on walks with no misses.
+    pub fn world_fn_emit_view(&self, key: ItemKey) -> Option<FnEmitView<'n>> {
+        match self.program() {
+            Some(program) => program.world_fn_emit_view(key),
+            None => self.pending_world.as_ref()?.fn_emit_view(key),
+        }
     }
 
     /// Which start class this maker was made for (`MakerKind::ByRule(entry)` or
@@ -8271,12 +8316,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             entry,
             start,
             made: None,
-            isa: builder.isa,
-            overflow: builder.settings.overflow_checks,
-            // `ub_checks()` follows the key's debug assertions, as rustc's `ub_checks` cfg
-            // follows `-C debug-assertions`: in the key, so never stale (rule 21).
-            ub: blaze_build::UbChecks::of_debug_assertions(builder.settings.debug_assertions),
-            panic: crate::panic_strategy::of_strategy(builder.settings.panic),
+            pending_world: None,
             alloc,
             checks: CheckCount::default(),
             watch,
@@ -8945,7 +8985,17 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             self.checks.constructed += 1;
             // A lazy program holds no checked body when made: 0, counted as the claim reads it.
             self.checks.by_construction += (0..program.fn_count()).filter(|&c| program.function(c).body.is_some()).count();
-            let mut state = MakerState::new(&program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?;
+            let settings = self.builder_meta.settings;
+            let mut state = MakerState::new(
+                &program, tabled, self.builder_meta.isa, settings.overflow_checks,
+                blaze_build::UbChecks::of_debug_assertions(settings.debug_assertions),
+                crate::panic_strategy::of_strategy(settings.panic), self.alloc,
+            )?;
+            // Start and state setup only read heads. Keep the world available on
+            // failure, then transfer it before the first body request.
+            if let Some(world) = self.pending_world.take() {
+                program.attach_world(world);
+            }
             state.set_builder_meta(self.builder_meta);
             if let Some(watch) = self.watch {
                 state.time_on(watch.clock);

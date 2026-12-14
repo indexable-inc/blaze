@@ -52,20 +52,32 @@ impl<'n> InternalBindings<'n> {
     }
 
     fn read<S: NamesSource<'n>>(&mut self, owner: ItemKey, names: S) -> Result<(), Front2Refusal> {
-        if self.reads.is_empty() {
-            for krate in 0..names.crate_count() {
-                let Some(key) = names.crate_key(krate) else {
-                    self.reads.clear();
-                    return Err(Front2Refusal::Unlisted { krate });
-                };
-                with alloc = self.reads.get().1 { self.reads.push(crate::front2::internal_symbol::search_read(key)); }
-            }
-            self.reads.sort_unstable();
-            dedup_sorted(&mut self.reads);
-        }
-        with alloc = self.callers.get().1 { self.callers.insert(owner); }
-        Ok(())
+        binding_reads(&mut self.reads, &mut self.callers, Some(owner), names, crate::front2::internal_symbol::search_read)
     }
+}
+
+fn binding_reads<'n, S: NamesSource<'n>>(
+    reads: &mut Covariant<'n, CapVec<TableRead>>,
+    callers: &mut Covariant<'n, CapSet<ItemKey>>,
+    owner: Option<ItemKey>,
+    names: S,
+    search: fn(blaze_id::CrateItemKey) -> TableRead,
+) -> Result<(), Front2Refusal> {
+    if reads.is_empty() {
+        for krate in 0..names.crate_count() {
+            let Some(key) = names.crate_key(krate) else {
+                reads.clear();
+                return Err(Front2Refusal::Unlisted { krate });
+            };
+            with alloc = reads.get().1 { reads.push(search(key)); }
+        }
+        reads.sort_unstable();
+        dedup_sorted(reads);
+    }
+    if let Some(owner) = owner {
+        with alloc = callers.get().1 { callers.insert(owner); }
+    }
+    Ok(())
 }
 
 type ArgsToRow<'n> = Map<AVec<'n, tc::PNode>, usize, Alloc<'n>>;
@@ -211,21 +223,7 @@ impl<'n> ExportBindings<'n> {
     }
 
     fn read<S: NamesSource<'n>>(&mut self, owner: Option<ItemKey>, names: S) -> Result<(), Front2Refusal> {
-        if self.reads.is_empty() {
-            for krate in 0..names.crate_count() {
-                let Some(key) = names.crate_key(krate) else {
-                    self.reads.clear();
-                    return Err(Front2Refusal::Unlisted { krate });
-                };
-                with alloc = self.reads.get().1 { self.reads.push(crate::front2::export_shim::search_read(key)); }
-            }
-            self.reads.sort_unstable();
-            dedup_sorted(&mut self.reads);
-        }
-        if let Some(owner) = owner {
-            with alloc = self.callers.get().1 { self.callers.insert(owner); }
-        }
-        Ok(())
+        binding_reads(&mut self.reads, &mut self.callers, owner, names, export_shim::search_read)
     }
 }
 
@@ -436,20 +434,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         use crate::run::RunError;
         let body = self.with_inline_for_spellings(|program| program.check_one_key_by(key, typer))
             .map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
-        if let Some((_, checked)) = &body {
-            let values = checked.expr_defs.column::<1>().iter().filter_map(|d| match *d {
-                tc::Def::Fn(k) => Some(k),
-                _ => None,
-            });
-            for callee in checked.callees.column::<1>().iter().copied().chain(values) {
-                self.bind_internal(key, callee).map_err(RunError::Front2)?;
-                self.bind_export(Some(key), callee).map_err(RunError::Front2)?;
-            }
-        } else {
-            self.bind_internal(key, key).map_err(RunError::Front2)?;
-            self.bind_export(Some(key), key).map_err(RunError::Front2)?;
+        let callees = body.as_ref().map_or(core::slice::from_ref(&key), |(_, _, keys)| keys.as_slice());
+        for &callee in callees {
+            self.bind_internal(key, callee).map_err(RunError::Front2)?;
+            self.bind_export(Some(key), callee).map_err(RunError::Front2)?;
         }
-        Ok(body)
+        Ok(body.map(|(i, checked, _)| (i, checked)))
     }
 }
 
@@ -556,10 +546,9 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // calling `resolve_instance`, because `BodyWorld::assoc_parent_once` reads `keys.origin`
         // and would otherwise return `Ok(None)` and silently resolve a defaulted trait method
         // (such as `core::ops::Drop::drop`) to its default body instead of the ADT's `impl`.
-        if self.front.keys.origin(item).is_none()
-            && self.front.keys.library_in(self.front.names, item).is_none()
-        {
-            self.ensure_member_origin(item);
+        if let Err(why) = self.ensure_member_origin(item) {
+            self.internal_bindings.borrow_mut().refused = Some(Front2Refusal::Lazy(why));
+            return Err(ResolveError::Missing(tc::Question::AssocParent(item)));
         }
         match self.front.keys.origin(item) {
             Some(crate::front2::keys::Origin::Member { container, kind, .. }) => match kind {
@@ -789,21 +778,18 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         if let Some(existing) = self.specialized_row(i, args, ground) {
             return Ok(Some((existing, None)));
         }
-        let Some((spec_row, orig_key, checked)) = self
+        let Some((spec, checked, callees)) = self
             .with_inline_for_spellings(|program| program.specialize_inline_for_row(i, args, ground))
             .map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))?
         else {
             return Ok(None);
         };
-        let spec = self.inline_for_specs.last().expect("specialize_inline_for_row appends its specialization");
+        let (orig_key, spec_row) = (spec.orig, spec.row);
         self.internal_bindings.get_mut().inline_for_rows.insert(
             orig_key, &spec.args, self.store.tys.view(), spec_row, self.store.work_alloc(),
         );
-        let values = checked.expr_defs.column::<1>().iter().filter_map(|d| match *d {
-            tc::Def::Fn(k) => Some(k),
-            _ => None,
-        });
-        for callee in checked.callees.column::<1>().iter().copied().chain(values) {
+        with alloc = self.alloc { self.inline_for_specs.push(spec); }
+        for callee in callees {
             self.bind_internal(orig_key, callee).map_err(crate::run::RunError::Front2)?;
         }
         Ok(Some((spec_row, Some(checked))))
