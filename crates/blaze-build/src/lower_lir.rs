@@ -880,6 +880,11 @@ pub trait StageBLowerCx {
         FnAttrs::default()
     }
 
+    /// Optional zero-argument `panic_cannot_unwind` lang item for a non-unwinding ABI boundary.
+    fn cannot_unwind_target(&mut self) -> Option<u32> {
+        None
+    }
+
     fn callee_abi(&mut self, _callee: CalleeId, conv: Conv) -> Result<CallAbi, StageBError> {
         Ok(CallAbi::rust(conv))
     }
@@ -2731,7 +2736,13 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if let Some(block) = self.terminate {
             self.builder.begin(block);
             self.builder.param(Ty::PTR);
-            self.builder.trap(0xfe12);
+            if abi.nounwind && let Some(target) = self.cx.cannot_unwind_target() {
+                let callee = self.builder.reference(RefKind::Func, target);
+                self.call_target(Target::Direct(callee), Conv::C, &[], &[], None);
+                self.builder.unreachable();
+            } else {
+                self.builder.trap(0xfe12);
+            }
         }
         Ok(())
     }

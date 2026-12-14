@@ -2187,6 +2187,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         })
     }
 
+    fn cannot_unwind_target(&mut self) -> Option<u32> {
+        let item = self.adts.lang_fn("panic_cannot_unwind")?;
+        Some(self.reference(Instance { item, args: List::EMPTY }))
+    }
+
     fn entry_tracks_caller(&self) -> bool {
         self.entry_caps.tracks_caller()
     }
