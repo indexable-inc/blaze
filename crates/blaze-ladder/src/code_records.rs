@@ -167,6 +167,8 @@ pub struct Settings {
     pub overflow_checks: blaze_build::OverflowChecks,
     pub debug_assertions: bool,
     pub panic: PanicStrategy,
+    // Only Builder::for_windows_hosted opts into a scoped in-process guest.
+    windows_hosted_tls: bool,
 }
 
 impl Settings {
@@ -177,7 +179,7 @@ impl Settings {
     /// core's `intrinsics::ub_checks()` is in the code built (blaze-build `UbChecks`), so they
     /// are in the key for that.
     pub const fn baseline(overflow_checks: blaze_build::OverflowChecks, panic: blaze_build::Panic) -> Settings {
-        Settings { overflow_checks, debug_assertions: false, panic: crate::panic_strategy::strategy(panic) }
+        Settings { overflow_checks, debug_assertions: false, panic: crate::panic_strategy::strategy(panic), windows_hosted_tls: false }
     }
 }
 
@@ -219,6 +221,30 @@ impl fmt::Display for NotEmitting {
 }
 
 impl Builder {
+    /// A baseline, single-threaded Windows ARM64 guest with an entry lifetime
+    /// bounded by the in-process runner. The caller must exclude escaping code,
+    /// callbacks and threads, and disable tier-up, OSR and boot images.
+    pub fn for_windows_hosted(mut self) -> Option<Self> {
+        self.settings.windows_hosted_tls = true;
+        self.windows_hosted_tls().then_some(self)
+    }
+
+    pub(crate) fn windows_hosted_tls(&self) -> bool {
+        self.settings.windows_hosted_tls
+            && self.isa.os == Os::Windows
+            && self.isa.arch == Arch::Arm64
+            && self.settings.panic == PanicStrategy::Abort
+            && matches!(self.tier, TierName::Fast | TierName::Reference)
+    }
+
+    /// The hosted getter and the PE loader use different descriptor layouts.
+    /// Keep all existing native keys unchanged.
+    pub fn hash_tls(&self, h: &mut Hasher) {
+        if self.windows_hosted_tls() {
+            h.part(&blaze_code::tls::windows_hosted_descriptor().0);
+        }
+    }
+
     /// Whether an exported executable needs the indexed TLS getter and ender.
     pub fn needs_indexed_tls(&self) -> bool {
         TlsAbi::for_machine(blaze_emit::opt::portable_machine(self.isa)) == TlsAbi::Indexed
@@ -350,6 +376,7 @@ pub(crate) fn hash_builder_with_producer(
 ) {
     h.part(triple(builder.isa).as_bytes());
     h.part(&[u8::from(builder.isa.lse)]);
+    builder.hash_tls(h);
     if plant != KeyPlant::WithoutTier {
         h.part(&[match builder.tier {
             TierName::Reference => 0,
@@ -1071,8 +1098,8 @@ pub fn make_entry_with_vtables_tracked<'a, 'd>(
     traps: &[TrapSource],
     isa: Isa,
     alloc: Alloc<'a>,
-) -> Result<(EncodedRecord<'a>, DirectIselAttempt), CodeRecordError> {
-    make_body_entry_with_vtables(CodeBody::Lir(func), names, vtables, routines, declared, reads, traps, isa, alloc)
+) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
+    make_body_entry_with_vtables(CodeBody::Lir(func), names, vtables, routines, declared, reads, traps, isa, false, alloc)
 }
 
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
@@ -1085,6 +1112,7 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     reads: &ReadList<'_>,
     traps: &[TrapSource],
     isa: Isa,
+    windows_hosted_tls: bool,
     alloc: Alloc<'a>,
 ) -> Result<(EncodedRecord<'a>, DirectIselAttempt), CodeRecordError> {
     // The entry key records the target ISA and LSE setting. Use the same baseline

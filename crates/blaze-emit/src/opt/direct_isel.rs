@@ -4066,8 +4066,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let Some(res_v) = self.alloc_res_vreg(val, Ty::PTR) else {
                     return;
                 };
-                self.has_calls |= self.opts.machine.os != Os::Windows;
-                if let Err(e) = emit_tls_addr_raw(
+                match emit_tls_addr_raw(
                     &mut self.mfunc,
                     &mut self.cur_mblk,
                     &mut self.next_vflag,
@@ -4079,7 +4078,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     ref_rec.place,
                     res_v,
                 ) {
-                    self.fail(DirectIselError::Tier(e));
+                    Ok(calls) => self.has_calls |= calls,
+                    Err(e) => self.fail(DirectIselError::Tier(e)),
                 }
             }
 

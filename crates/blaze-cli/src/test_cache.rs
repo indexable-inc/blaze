@@ -1119,6 +1119,7 @@ pub(crate) fn test_id(
 }
 
 fn hash_builder(h: &mut Hasher, builder: &Builder) {
+    builder.hash_tls(h);
     let panic: u8 = match builder.settings.panic {
         PanicStrategy::Unwind => 0,
         PanicStrategy::Abort => 1,

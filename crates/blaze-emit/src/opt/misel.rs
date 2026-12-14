@@ -7037,7 +7037,26 @@ fn emit_windows_tls_addr(mfunc: &mut MFunc<'_>, desc: VReg, idx_t: u32, result: 
     );
 }
 
-/// Shared `Op::TlsAddr` lowering for the optimizing and direct selectors.
+/// Hosted code has no loader template. The host getter owns the current thread's copies.
+fn emit_hosted_windows_tls_addr(mfunc: &mut MFunc<'_>, desc: VReg, idx_t: u32, result: VReg) {
+    let index = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, index, idx_t);
+    mfunc.push_parallel_copy(
+        &[(MReg::gpr(0), MReg::V(desc)), (MReg::gpr(1), MReg::V(index))],
+        MInstFlags::NONE,
+    );
+    let target = MReg::p(PReg::X16);
+    let addr = AddrMode::BaseOff { base: MReg::gpr(0), off: blaze_code::tls::DESC_ROOT };
+    mfunc.push_inst(
+        MOp::Ldr { dst: target, addr, size: MemSize::X64, signed: false },
+        MInstFlags::MEM_READ.union(MInstFlags::PINNED),
+    );
+    let call = mfunc.push_inst(MOp::Blr { target }, MInstFlags::CALL.union(MInstFlags::PINNED));
+    mfunc.attach_note(call, MNoteKind::CallClobbers { mask: CallClobbers::C_ABI_ARM64.clobbered.0 });
+    mfunc.push_parallel_copy(&[(MReg::V(result), MReg::gpr(0))], MInstFlags::NONE);
+}
+
+/// Shared `Op::TlsAddr` lowering. Returns whether the sequence can call a getter.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat stateless AArch64 TLS emitter shared by misel::Selector and DirectFastIselSink"
@@ -7066,8 +7085,12 @@ pub(super) fn emit_tls_addr_raw(
     let desc_v = mfunc.alloc_vreg(VRegClass::Gpr64);
     emit_got_load_addr_raw(mfunc, desc_v, desc_t);
     if os == Os::Windows {
+        if targets.targets.get(to_idx(desc_t)).is_some_and(|t| t.symbol == blaze_code::tls::windows_hosted_descriptor()) {
+            emit_hosted_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
+            return Ok(true);
+        }
         emit_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
-        return Ok(());
+        return Ok(false);
     }
     let getter_t = targets.intern_outside(Outside::TlsGetter, Space::Func, false, names, inst)?;
 
@@ -7135,8 +7158,12 @@ pub(super) fn emit_tls_addr_raw(
     );
     let _ = emit_direct_call_site_raw(mfunc, CallMode::GotSlot, getter_t, CallClobbers::C_ABI_ARM64);
     mfunc.push_parallel_copy(&[(MReg::V(res_v), MReg::gpr(0))], MInstFlags::NONE);
-    finish_and_begin(mfunc, cur_blk, join_blk, join_blk);
-    Ok(())
+    mfunc.push_inst(MOp::B { target: join_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(slow_blk);
+
+    mfunc.begin_block(join_blk);
+    *cur_blk = join_blk;
+    Ok(true)
 }
 
 fn tls_load_word(mfunc: &mut MFunc<'_>, addr: AddrMode) -> MReg {
@@ -10725,9 +10752,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let res_v = self.alloc_res_vreg(inst, Ty::PTR);
         let cur_weight = self.cur_weight;
         let block_weights = &mut self.block_weights;
-        self.has_calls |= self.opts.machine.os != Os::Windows;
         self.live_cmp = None;
-        emit_tls_addr_raw(
+        let calls = emit_tls_addr_raw(
             &mut self.mfunc,
             &mut self.cur_blk,
             &mut self.next_vflag,
@@ -10738,7 +10764,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             inst,
             rec.place,
             res_v,
-        )
+        )?;
+        self.has_calls |= calls;
+        Ok(())
     }
 
     fn bind_single_i128_lane(&mut self, inst: usize, res_ty: Ty, value: Value) {

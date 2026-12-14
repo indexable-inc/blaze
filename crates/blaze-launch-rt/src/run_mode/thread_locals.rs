@@ -103,6 +103,9 @@ impl TlsWrites {
     }
 }
 
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub(super) mod windows;
+
 /// The run's thread-locals: not told yet, told (the two symbols), or made.
 pub(super) enum ThreadLocals<'a> {
     Untold,

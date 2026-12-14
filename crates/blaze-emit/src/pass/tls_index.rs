@@ -67,6 +67,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         self.ld_word(X9, RelocTo::TlsDesc);
         let read_thread_pointer = match self.isa.os {
+            Os::Windows if self.record.as_deref().is_some_and(|form| form.windows_hosted_tls) => {
+                self.ld_word(X1, RelocTo::TlsIndex(rec.place));
+                self.put(enc::mov(X0, X9));
+                self.put(enc::ldr(Size::X, X16, X9, DESC_ROOT_WORDS));
+                self.put(enc::blr(X16));
+                self.st(X0, inst);
+                return Ok(());
+            }
             Os::Windows => {
                 // The loader writes a 32-bit module index to the descriptor. The second
                 // word points to the image's array of byte offsets within its TLS template.

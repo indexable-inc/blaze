@@ -77,6 +77,7 @@ pub(crate) struct WordRow {
 /// before the pass in the allocator it named.
 #[blaze::linear]
 pub(crate) struct Form<A: Allocator> {
+    pub(crate) windows_hosted_tls: bool,
     /// In the order emitted, so by offset.
     pub(crate) sites: Vec<SiteRow>,
     /// The data rows holding addresses, each at its alignment (8 at least, a 4 KiB page at
