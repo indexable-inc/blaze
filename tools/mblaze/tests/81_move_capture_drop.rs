@@ -1,0 +1,111 @@
+// A returned iterator owns its closure captures. The defining function must
+// neither drop them on return nor leave them behind when the iterator ends.
+use core::cell::Cell;
+
+struct Tracker<'a> {
+    drops: &'a Cell<u32>,
+    last: u32,
+}
+
+impl Drop for Tracker<'_> {
+    fn drop(&mut self) {
+        assert_eq!(self.drops.get(), 0u32);
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+impl Tracker<'_> {
+    fn changed(&mut self, value: u32) -> bool {
+        assert_eq!(self.drops.get(), 0u32);
+        let fresh = self.last != value;
+        self.last = value;
+        fresh
+    }
+}
+
+fn distinct<'a>(items: &'a [u32], drops: &'a Cell<u32>) -> impl Iterator<Item = u32> + 'a {
+    let mut seen = Some(Tracker { drops, last: 0 });
+    items.iter().enumerate().filter_map(move |(_, &value)| {
+        let fresh = match &mut seen {
+            Some(state) => state.changed(value),
+            None => false,
+        };
+        fresh.then_some(value)
+    })
+}
+
+fn consume(stop_early: bool) {
+    let drops = Cell::new(0u32);
+    let items = [1u32, 1, 2, 2, 3];
+    let mut total = 0u32;
+    for value in distinct(&items, &drops) {
+        assert_eq!(drops.get(), 0u32);
+        total += value;
+        if stop_early {
+            break;
+        }
+    }
+    assert_eq!(drops.get(), 1u32);
+    assert_eq!(total, if stop_early { 1u32 } else { 6u32 });
+}
+
+// A continue keeps the iterator alive. A return must clean it up even
+// though control never reaches the statement after the loop.
+fn second(drops: &Cell<u32>) -> u32 {
+    let items = [1u32, 2, 3];
+    for value in distinct(&items, drops) {
+        if value == 1 {
+            continue;
+        }
+        return value;
+    }
+    0
+}
+
+fn temporaries() {
+    let items = [1u32, 1, 2];
+    let exhausted = Cell::new(0u32);
+    assert_eq!(distinct(&items, &exhausted).count(), 2usize);
+    assert_eq!(exhausted.get(), 1u32);
+
+    let partial = Cell::new(0u32);
+    assert_eq!(distinct(&items, &partial).next(), Some(1u32));
+    assert_eq!(partial.get(), 1u32);
+
+    // The same next() on a named iterator borrows its state.
+    let borrowed = Cell::new(0u32);
+    {
+        let mut iter = distinct(&items, &borrowed);
+        assert_eq!(iter.next(), Some(1u32));
+        assert_eq!(borrowed.get(), 0u32);
+        assert_eq!(iter.next(), Some(2u32));
+    }
+    assert_eq!(borrowed.get(), 1u32);
+}
+
+fn direct() {
+    let drops = Cell::new(0u32);
+    // The source's scope outlives the closure. Only the closure can drop
+    // this tracker before the final assertion, even after repeated calls.
+    let mut state = Some(Tracker { drops: &drops, last: 0 });
+    {
+        let mut changed = move |value: u32| match &mut state {
+            Some(tracker) => tracker.changed(value),
+            None => false,
+        };
+        assert!(changed(3));
+        assert!(!changed(3));
+        assert_eq!(drops.get(), 0u32);
+    }
+    assert_eq!(drops.get(), 1u32);
+}
+
+fn main() {
+    consume(false);
+    consume(true);
+    let drops = Cell::new(0u32);
+    assert_eq!(second(&drops), 2u32);
+    assert_eq!(drops.get(), 1u32);
+    temporaries();
+    direct();
+}

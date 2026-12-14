@@ -5191,7 +5191,27 @@ static MbStr iter_state_value(MbEmitter *em, const MbExpr *recv, bool borrow, Mb
 }
 
 static MbStr iter_state(MbEmitter *em, const MbExpr *recv, bool borrow) {
-    return iter_state_value(em, recv, borrow, emit_expr(em, recv));
+    MbStr value = borrow && expr_is_c99_lvalue(recv) ? emit_place(em, recv) : emit_expr(em, recv);
+    return iter_state_value(em, recv, borrow, value);
+}
+
+/* A consuming adapter owns its callbacks until the walk ends. Walk just the
+ * adapter spine: a yielded item (e.g. OnceIter.value) has its own owner now. */
+static void register_iter_callbacks(MbEmitter *em, const MbType *ty, MbStr state) {
+    if (!type_needs_drop(em, ty)) { return; }
+    if (ty->closure_id >= 0) {
+        emit_drop_register(em, ty, state, true);
+        return;
+    }
+    const MbItem *item = drop_type_item(em, ty);
+    if (item == NULL || item->drop_method != NULL) { return; }
+    for (size_t i = 0u; i < item->field_count; ++i) {
+        MbStr field = item->fields[i].name;
+        if (mb_str_eq_cstr(field, "iter") || mb_str_eq_cstr(field, "func") || mb_str_eq_cstr(field, "other")) {
+            register_iter_callbacks(em, item->fields[i].ty,
+                iter_format(em, "(%.*s).%.*s", (int)state.len, state.ptr, (int)field.len, field.ptr));
+        }
+    }
 }
 
 static void iter_grow_vec(MbEmitter *em, MbStr vec, MbSpan span) {
@@ -5561,11 +5581,16 @@ static MbStr emit_iter_consumer(MbEmitter *em, const MbExpr *e) {
     bool collect = mb_str_eq_cstr(method, "collect");
     bool collect_box = collect && emit_iter_is(e->resolved_ty->name, "Box");
     MbStr box_cap = mb_str_empty();
-    const char *it = iter_state(em, e->lhs,
-                                once || peek || next_if_eq || by_ref || try_fold || try_each || any || all ||
-                                next_if || find || find_map || position || nth).ptr;
+    bool borrow = once || peek || next_if_eq || by_ref || try_fold || try_each || any || all ||
+                  next_if || find || find_map || position || nth || mb_str_eq_cstr(method, "len") ||
+                  mb_str_eq_cstr(method, "size_hint");
+    MbStr state = iter_state(em, e->lhs, borrow);
+    const char *it = state.ptr;
     if (mb_str_eq_cstr(method, "into_iter")) { return mb_str_from_cstr(it); }
     if (by_ref) { return iter_format(em, "&(%s)", it); }
+    if (!borrow || (!peek && !expr_is_c99_lvalue(e->lhs))) {
+        register_iter_callbacks(em, e->lhs->resolved_ty, state);
+    }
     if (mb_str_eq_cstr(method, "len")) {
         MbStr len = iter_exact_len(em, plan, it);
         if (len.len == 0u) {
@@ -5645,6 +5670,7 @@ static MbStr emit_iter_consumer(MbEmitter *em, const MbExpr *e) {
         const char *first = (fold || try_fold) ? acc.ptr : NULL;
         if (min_by) { first = iter_format(em, "&%s.data.Some._0", result.ptr).ptr; }
         iter_decl(em, arg->resolved_ty, env, value.ptr);
+        register_iter_callbacks(em, arg->resolved_ty, env);
         if (e->resolved_fn_idx >= 0) {
             const MbType *callback_ty = arg->resolved_ty;
             while (callback_ty->kind == MB_TY_REF && callback_ty->inner != NULL) {
@@ -5662,7 +5688,9 @@ static MbStr emit_iter_consumer(MbEmitter *em, const MbExpr *e) {
             callback = iter_format(em, "((void)%s, (void)%s, 0)", env.ptr, item);
         }
     } else if (eq || compare) {
-        other = iter_state(em, e->args[0], false).ptr;
+        MbStr rhs = iter_state(em, e->args[0], false);
+        register_iter_callbacks(em, e->args[0]->resolved_ty, rhs);
+        other = rhs.ptr;
     }
     if (next_if) {
         /* Consume one step, restoring only a rejected Some to the peek cache. */
@@ -5861,6 +5889,7 @@ static void emit_iter_loop(MbEmitter *em, const MbExpr *e) {
     if (label->used_brk) {
         iter_line(em, iter_format(em, "_mb_brk_%u:;", (unsigned)label->id));
     }
+    emit_drop_scope_end(em, base);
     em->label_depth -= 1u;
 }
 
@@ -7838,6 +7867,12 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                         mb_strbuf_push_str(em->out, src_c);
                         if (take_addr) { mb_strbuf_push_char(em->out, ')'); }
                         mb_strbuf_push_cstr(em->out, ";\n");
+                    }
+                    /* The environment now owns this local, including all of
+                     * its independently tracked fields. Borrowed captures
+                     * keep their original owner. */
+                    if (e->closure_is_move && !take_addr && !from_outer_self) {
+                        emit_drop_flag(em, emit_drop_find(em, src_c), false);
                     }
                 }
             }
@@ -10282,7 +10317,11 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
             /* Closure call */
             if (e->resolved_closure_call_id >= 0) {
                 const MbItem *fn = em->prog->fns[e->resolved_fn_idx];
-                MbStr cval = emit_place(em, e->callee);
+                bool is_sret = (fn->ret_ty != NULL && fn->ret_ty->kind == MB_TY_ARRAY);
+                MbStr sret_tmp = mb_str_empty();
+                /* The closure ABI passes the environment by reference. */
+                MbStr cval = expr_is_c99_lvalue(e->callee)
+                    ? emit_place(em, e->callee) : emit_expr(em, e->callee);
                 if (e->callee->resolved_ty->kind != MB_TY_REF &&
                     e->callee->kind != MB_EXPR_IDENT && e->callee->kind != MB_EXPR_FIELD &&
                     e->callee->kind != MB_EXPR_TUPLE_INDEX && e->callee->kind != MB_EXPR_INDEX &&
@@ -10410,7 +10449,12 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                 return mb_str_empty();
             }
             if (e->rt_method == MB_RT_ITER_ADAPTER) { return emit_iter_adapter(em, e); }
-            if (e->rt_method == MB_RT_ITER_CONSUMER) { return emit_iter_consumer(em, e); }
+            if (e->rt_method == MB_RT_ITER_CONSUMER) {
+                const MbDropLocal *base = em->drop_locals;
+                MbStr result = emit_iter_consumer(em, e);
+                emit_drop_scope_end(em, base);
+                return result;
+            }
             if (e->rt_method == MB_RT_ARRAY_INTO_ITER) {
                 MbStr items = emit_expr(em, e->lhs);
                 MbStr state = em_fresh_tmp(em, "_mb_arr_it");
