@@ -2756,7 +2756,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             self.builder.param(Ty::PTR);
             if abi.nounwind && let Some(target) = self.cx.cannot_unwind_target() {
                 let callee = self.builder.reference(RefKind::Func, target);
-                self.call_target(Target::Direct(callee), Conv::C, &[], &[], None);
+                self.call_args.clear();
+                self.call_target(Target::Direct(callee), Conv::C, None);
                 self.builder.unreachable();
             } else {
                 self.builder.trap(0xfe12);
