@@ -56,14 +56,19 @@ impl<'a> ItemsRecord<'a> {
         self.field(F_OWNED_COUNT) as usize
     }
 
-    /// The member key of row `i` of the section (rows sorted by member key; one key under two
-    /// owners is two rows): what a reader's `MemberOf` cells are written from (names_cells.rs).
-    /// `Ok(None)` past the section's end.
-    pub fn owned_key_at(&self, i: usize) -> Result<Option<ItemKey>, ItemsRecordError> {
+    fn owned_section(&self) -> Result<(usize, usize), ItemsRecordError> {
         let (base, count) = (self.field(F_OWNED_AT) as usize, self.owned_members());
         if count.checked_mul(OWNED_ROW).and_then(|len| base.checked_add(len)).is_none_or(|end| end > self.bytes.len()) {
             return Err(ItemsRecordError::Short { what: "the member owners section", at: base });
         }
+        Ok((base, count))
+    }
+
+    /// The member key of row `i` of the section (rows sorted by member key; one key under two
+    /// owners is two rows): what a reader's `MemberOf` cells are written from (names_cells.rs).
+    /// `Ok(None)` past the section's end.
+    pub fn owned_key_at(&self, i: usize) -> Result<Option<ItemKey>, ItemsRecordError> {
+        let (base, count) = self.owned_section()?;
         if i >= count {
             return Ok(None);
         }
@@ -82,10 +87,7 @@ impl<'a> ItemsRecord<'a> {
         if member.0.0[..8] != self.key.prefix() {
             return Ok(None);
         }
-        let (base, count) = (self.field(F_OWNED_AT) as usize, self.owned_members());
-        if count.checked_mul(OWNED_ROW).and_then(|len| base.checked_add(len)).is_none_or(|end| end > self.bytes.len()) {
-            return Err(ItemsRecordError::Short { what: "the member owners section", at: base });
-        }
+        let (base, count) = self.owned_section()?;
         let tail = &member.0.0[8..];
         // The first row whose key is greater than `member`: the row before it is the last
         // row of `member`'s run, if it has one.
@@ -103,6 +105,19 @@ impl<'a> ItemsRecord<'a> {
             }
         }
         let Some(last) = lo.checked_sub(1) else { return Ok(None) };
+        self.owner_row(base, last, tail)
+    }
+
+    /// The cell writer already knows the last ordinal of this member's run.
+    pub(crate) fn member_owner_at(&self, last: usize, member: ItemKey) -> Result<Option<(ItemKey, &'a str)>, ItemsRecordError> {
+        let (base, count) = self.owned_section()?;
+        if last >= count || member.0.0[..8] != self.key.prefix() {
+            return Ok(None);
+        }
+        self.owner_row(base, last, &member.0.0[8..])
+    }
+
+    fn owner_row(&self, base: usize, last: usize, tail: &[u8]) -> Result<Option<(ItemKey, &'a str)>, ItemsRecordError> {
         let r = base + last * OWNED_ROW;
         let owner = usize::try_from(le32(self.bytes, r)).unwrap_or(usize::MAX);
         let row = usize::try_from(le32(self.bytes, r + 4)).unwrap_or(usize::MAX);

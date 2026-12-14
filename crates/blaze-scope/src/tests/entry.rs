@@ -35,6 +35,7 @@ pub(super) fn input(name: &'static str, root: &'static str, deps: &'static [(&'s
         features: &[],
         deps,
         cfg: &[],
+        #[cfg(feature = "build-script")]
         script: None,
     }
 }

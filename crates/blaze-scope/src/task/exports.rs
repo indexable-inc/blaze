@@ -42,9 +42,20 @@ pub fn publish_expanded_exports<'a>(
     // Deterministic whatever the map's order: by name, then key.
     written.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
     let Some(scope) = done.get_mut(&root).map(|r| &mut r.scope) else { return twice };
+    // Merge both sorted lists in one pass. An existing binding wins over every expansion,
+    // otherwise only the first expansion for the name wins.
+    let mut bindings = AVec::with_capacity_in(scope.bindings.len() + written.len(), alloc);
+    let mut exports = AVec::with_capacity_in(crate_root.macro_exports.len() + written.len(), alloc);
+    let mut b = 0;
+    let mut e = 0;
     let mut last: Option<&'a str> = None;
     for &(name, def, shapes, expansion) in written.iter() {
-        let again = last == Some(name) || scope.get(Namespace::Macros, name).is_some();
+        let key = (Namespace::Macros, name);
+        while b < scope.bindings.len() && (scope.bindings[b].ns, scope.bindings[b].name) < key {
+            bindings.push(scope.bindings[b]);
+            b += 1;
+        }
+        let again = last == Some(name) || (b < scope.bindings.len() && (scope.bindings[b].ns, scope.bindings[b].name) == key);
         last = Some(name);
         if again {
             twice.push(name);
@@ -57,10 +68,17 @@ pub fn publish_expanded_exports<'a>(
             expansion,
             state: BindingState::Determined,
         };
-        let at = scope.bindings.partition_point(|e| (e.ns, e.name) < (Namespace::Macros, name));
-        scope.bindings.insert_shift(at, ScopeEntry { ns: Namespace::Macros, name, binding });
-        let at = crate_root.macro_exports.partition_point(|(n, _, _)| *n < name);
-        crate_root.macro_exports.insert_shift(at, (name, def, shapes));
+        bindings.push(ScopeEntry { ns: Namespace::Macros, name, binding });
+        // Preserve lower-bound insertion even if an export has no matching root binding.
+        while e < crate_root.macro_exports.len() && crate_root.macro_exports[e].0 < name {
+            exports.push(crate_root.macro_exports[e]);
+            e += 1;
+        }
+        exports.push((name, def, shapes));
     }
+    bindings.extend_from_slice(&scope.bindings[b..]);
+    exports.extend_from_slice(&crate_root.macro_exports[e..]);
+    scope.bindings = bindings;
+    crate_root.macro_exports = exports;
     twice
 }

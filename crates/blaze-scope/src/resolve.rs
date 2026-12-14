@@ -26,8 +26,9 @@
 
 use core::convert::Infallible;
 use core::fmt::{self, Write as _};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::shards::{CachePadded, SHARDS, ShardedReadMap, shard_of_item_key};
 use crate::sync_shim::{Lock, ReadLock};
 
 use blaze_expand::{
@@ -37,7 +38,7 @@ use blaze_expand::{
     TokenStream, expand, lex, CallKind, Inside, NestedCall, NestedKind, call_key,
 };
 use blaze_format::FormatError;
-use blaze_hash::HashMap;
+use blaze_hash::{HashMap, HashSet};
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
@@ -232,12 +233,18 @@ pub struct ResolveOpts<'a> {
     /// Whether to build the crate's `inner` `CrateScope` record (`false` on the engine path,
     /// where Section 1 is omitted on disk and `out` digests `names_record` + `items_record`).
     pub write_inner: bool,
-    /// Thread-safe bump arena (same lifetime `'a` as the crate's frame) used by parallel workers
-    /// during `lower_modules`, `Cells::scope`, and wave-batched macro expansion. `None` runs
-    /// purely serially on the crate's single-threaded frame.
+    /// Thread-safe arena for worker outputs during module lowering, declaration validation,
+    /// body discovery, scope construction and macro expansion. With `None` these phases
+    /// run serially on the crate's frame.
     pub parallel_bump: Option<Bump<'a>>,
     /// Number of parallel workers available to `Par::map` (`<= 1`: serial).
     pub par_workers: usize,
+}
+
+impl<'a> ResolveOpts<'a> {
+    fn body_workers<'p, P: Par>(&self, par: &'p P) -> Option<(&'p P, Bump<'a>)> {
+        self.parallel_bump.filter(|_| self.par_workers > 1).map(|bump| (par, bump))
+    }
 }
 
 impl<'a> Default for ResolveOpts<'a> {
@@ -929,7 +936,7 @@ pub struct HeldBody<'a> {
     /// The expansion that wrote the body (its origins), `None` for a file's.
     pub writer: Option<HeldBodyWriter<'a>>,
     /// The length of the body's module's textual sequence at the body's place (cells/body.rs
-    /// `textual_len_at`): what a `macro_rules!` walk out of its blocks reads of the module.
+    /// `textual_cuts`): what a `macro_rules!` walk out of its blocks reads of the module.
     /// `None`: the crate solve did not read that place (a walk out of the body is refused).
     pub cut: Option<u32>,
 }
@@ -1732,24 +1739,43 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let Prepared { set, tree, mut low, listed, root_attrs, root_bytes, record, cfg_version } = prepared;
     let cfg = cfg.with_cfg_version(cfg_version);
 
-    // The records, written and read back: what the fill and later crates read.
+    // DeclsBuilder::from is the identity on a successful write/read, except that it
+    // borrows all names from the record. Keep the original long-lived builders from
+    // lower_modules instead (allocated on parallel_bump for a parallel lowering).
+    // Only the decoded parent (zero denotes None) needs to cross the scratch boundary.
     par.stage(crate::task::Stage::Decls);
+    let at = low.at.as_slice();
+    let krate = input.key;
+    let validate = |i: usize, d: &DeclsBuilder<'a, &'a str>, home: Bump<'a>| {
+        let info = module_info(krate, &tree, i);
+        crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(home), |scratch| {
+            let bytes = d.write(tree.modules[i].key, &info, scratch.alloc()).map_err(RecordError::Refused)?;
+            let view = ModuleDeclsView::read(aligned_ref(&bytes, scratch.bump())).map_err(RecordError::NotRead)?;
+            Ok(ModuleInfo { parent: view.info().parent, ..info })
+        })
+    };
+    // Preserve every refusal in module order, including the first one, as in serial.
     let mut decls = HashMap::new_in(alloc);
-    for (&i, d) in low.at.iter().zip(low.decls.iter()) {
-        let m = &tree.modules[i];
-        let info = module_info(input.key, &tree, i);
-        let bytes = match d.write(m.key, &info, alloc) {
-            Ok(bytes) => aligned(&bytes, bump),
-            Err(error) => {
-                notes.push(NamesNote::DeclsRecord { module: m.key, error: RecordError::Refused(error) });
-                continue;
+    let mut commit = |i: usize, d, result| {
+        let module = tree.modules[i].key;
+        match result {
+            Ok(info) => {
+                decls.insert(module, (info, d));
             }
-        };
-        match ModuleDeclsView::read(bytes) {
-            Ok(view) => {
-                decls.insert(m.key, (view.info(), DeclsBuilder::from(&view, alloc)));
-            }
-            Err(error) => notes.push(NamesNote::DeclsRecord { module: m.key, error: RecordError::NotRead(error) }),
+            Err(error) => notes.push(NamesNote::DeclsRecord { module, error }),
+        }
+    };
+    if let Some(shared) = opts.parallel_bump.filter(|_| opts.par_workers > 1 && at.len() >= 8) {
+        let builders = low.decls.as_slice();
+        let mut checked = AVec::with_capacity_in(at.len(), alloc);
+        par.map(at.len(), |j| validate(at[j], &builders[j], shared), &mut checked);
+        for ((&i, d), result) in at.iter().zip(low.decls).zip(checked) {
+            commit(i, d, result);
+        }
+    } else {
+        for (&i, d) in at.iter().zip(low.decls) {
+            let result = validate(i, &d, bump);
+            commit(i, d, result);
         }
     }
     let root_record = |error| NamesError::RootRecord { krate: input.name, error };
@@ -1837,20 +1863,21 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         // after each call, or (`Scratch::Kept`) the crate's allocator.
         let scratch = |work: &mut dyn FnMut(Arena<'_>)| par.call_scratch(work);
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
-        // The cell core solves and writes the scopes. The files' blocks that hold impls are
-        // modules before it starts: it is told of them as of any made module. Run `blocks_of`
-        // inside `par.call_scratch` so nested scans and block lowering scratch never leak into
-        // the crate's frame.
+        // Finish the files' blocks before solving. Keep the coordinator's DFS
+        // stack in solve scratch so workers may borrow call scratch independently.
         par.stage(crate::task::Stage::Solve);
         par.names_part(crate::task::NamesPart::Blocks);
-        crate::task::Scratch::run(&scratch, Arena::of(bump), |block_scratch| {
-            blocks_of(&base, &run, &low.bodies, None, block_scratch.alloc(), None);
-        });
+        let mut discover = |scratch: Alloc<'_>| blocks_of(&base, &run, &low.bodies, None, scratch, None, opts.body_workers(par));
+        if opts.body_workers(par).is_none() {
+            crate::task::Scratch::run(&scratch, Arena::of(bump), |s| discover(s.alloc()));
+        } else if par.solve_scratch(&mut discover) == crate::task::Scratch::Kept {
+            discover(alloc);
+        }
         let places = |m: ItemKey| run.block_places.get_copied(shard_of_item_key(m), &m);
         let expand_batch = |batch: &[(ItemKey, Def)]| {
             cx.expand_batch(batch, par, &opts);
         };
-        let made = |out: &mut AVec<'_, ItemKey>| run.made.for_each_key(|k| out.push(k));
+        let made = |out: &mut AVec<'_, ItemKey>| run.append_made(&[], out);
         let names_part = |p: crate::task::NamesPart| par.names_part(p);
         // The places counted: each held body's, and each attribute value's written as a call
         // (crate::attr_values: its macros are looked up at its item's place).
@@ -1988,6 +2015,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         tables,
         expansions,
         made,
+        made_keys: _,
         notes: run_notes,
         block_places: _,
         prepares: _,
@@ -2362,7 +2390,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         let seen = |_: ItemKey, _: &str| {};
         let scratch = |_: &mut dyn FnMut(Arena<'_>)| crate::task::Scratch::Kept;
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
-        make_blocks(&base, &run, core::slice::from_ref(&body.src), body.writer.and_then(|writer| writer.made.call_part()), alloc, None);
+        make_blocks(&base, &run, core::slice::from_ref(&body.src), body.writer.and_then(|writer| writer.made.call_part()), alloc, None, None::<(&crate::task::Serial, _)>);
         let mut outermost: AVec<'a, ItemKey> = AVec::new_in(alloc);
         run.block_places.for_each_entry(|&k, &p| {
             if p == body.src.place {
@@ -2382,10 +2410,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         if let Some(chain) = c.chains.get(&body.src.module) {
             chain_made.extend(chain.iter().copied().filter(|k| c.made.contains_key(k)));
         }
-        let made = |out: &mut AVec<'a, ItemKey>| {
-            out.extend_from_slice(&chain_made);
-            run.made.for_each_key(|k| out.push(k));
-        };
+        let made = |out: &mut AVec<'a, ItemKey>| run.append_made(&chain_made, out);
         let own = |k: ItemKey| run.made.contains_key(shard_of_item_key(k), &k);
         let places = |m: ItemKey| run.block_places.get_copied(shard_of_item_key(m), &m);
         let expand = |call: ItemKey, def: Def| {
@@ -2394,7 +2419,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
             {
                 macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(*src))));
             }
-            cx.expand_call(call, def);
+            cx.expand_call(call, def, None::<(&crate::task::Serial, _)>);
         };
         let enums = crate::cells::LoggedEnums::new(&cx.facts, alloc);
         let placed = match sources.reach_plant() {
@@ -2430,6 +2455,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         tables,
         expansions,
         made,
+        made_keys: _,
         notes,
         block_places: _,
         held: _,
@@ -2865,7 +2891,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         let seen = |_: ItemKey, _: &str| {};
         let scratch = |_: &mut dyn FnMut(Arena<'_>)| crate::task::Scratch::Kept;
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
-        make_blocks(&base, &run, core::slice::from_ref(&body_src), call_part, alloc, None);
+        make_blocks(&base, &run, core::slice::from_ref(&body_src), call_part, alloc, None, None::<(&crate::task::Serial, _)>);
         let mut outermost: AVec<'a, ItemKey> = AVec::new_in(alloc);
         run.block_places.for_each_entry(|&k, &p| {
             if p == body_src.place {
@@ -2877,10 +2903,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         if let Some(len) = row.cut {
             cuts.extend(outermost.iter().map(|&k| (k, len)));
         }
-        let made = |out: &mut AVec<'a, ItemKey>| {
-            out.extend_from_slice(&chain_made);
-            run.made.for_each_key(|k| out.push(k));
-        };
+        let made = |out: &mut AVec<'a, ItemKey>| run.append_made(&chain_made, out);
         let own = |k: ItemKey| run.made.contains_key(shard_of_item_key(k), &k);
         let places = |m: ItemKey| run.block_places.get_copied(shard_of_item_key(m), &m);
         let expand = |call: ItemKey, def: Def| {
@@ -2890,7 +2913,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
             {
                 macros_read.borrow_mut().push((def.key, crate::asked::macro_digest(Some(src))));
             }
-            cx.expand_call(call, def);
+            cx.expand_call(call, def, None::<(&crate::task::Serial, _)>);
         };
         let record_enums = RecordEnumNames { names: host.names, run: &run };
         let enums = crate::cells::LoggedEnums::new(&record_enums, alloc);
@@ -2920,6 +2943,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         tables,
         expansions,
         made,
+        made_keys: _,
         notes,
         block_places: _,
         held: _,
@@ -3496,9 +3520,12 @@ fn lower_modules<'a, P: Par>(
     // The modules lowered, ascending: every one, or a one-group solve's members.
     let at: AVec<'a, usize> = only.unwrap_or_else(|| AVec::from_iter_in(0..tree.modules.len(), alloc));
     let mut run_in = |s_alloc: Alloc<'_>| -> Lowering<'a> {
-        let par_run = opts.par_workers > 1 && at.len() >= 8 && opts.parallel_bump.is_some();
-        let work_bump = if par_run { opts.parallel_bump.unwrap_or(bump) } else { bump };
-        let work_out: Alloc<'_> = if par_run { work_bump.alloc() } else { s_alloc };
+        let at = at.as_slice();
+        let parallel = opts.parallel_bump.filter(|_| opts.par_workers > 1 && at.len() >= 8);
+        let (work_bump, work_out) = match parallel {
+            Some(shared) => (shared, shared.alloc()),
+            None => (bump, s_alloc),
+        };
         let mut parts = AVec::with_capacity_in(at.len(), s_alloc);
         let lower_one = |j: usize| {
             let i = at[j];
@@ -3537,12 +3564,12 @@ fn lower_modules<'a, P: Par>(
             });
             lowered.unwrap_or_else(|| crate::task::lower_in_out(LowerCx { krate, tools, edition, cfg, walked: tree, procs, entry: entry && i == 0, harness: harness && i == 0, order }, fragment, work_out, work_out, work_bump))
         };
-        if !par_run && opts.parallel_bump.is_some() {
+        if parallel.is_some() {
+            par.map(at.len(), lower_one, &mut parts);
+        } else {
             for j in 0..at.len() {
                 parts.push(lower_one(j));
             }
-        } else {
-            par.map(at.len(), lower_one, &mut parts);
         }
         let mut tables = Tables::with_by_place_in(alloc, par.track_by_place());
         let (mut n_macros, mut n_calls, mut n_enums, mut n_impls, mut n_langs, mut n_use_locs, mut n_texts, mut n_members, mut n_ctors, mut n_values, mut n_bodies) = (0usize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -3759,33 +3786,53 @@ enum BlocksAt {
     Body,
 }
 
+fn body_writes(text: &str, scratch: Alloc<'_>) -> bool {
+    let nested = blaze_zir::nested::scan(text, scratch);
+    nested.end == blaze_zir::nested::NestedEnd::Whole && nested.writes()
+}
+
 /// The blocks of `bodies` (written by `writer`, an expansion, or by a file: `None`) as the
 /// solve's [`BlocksAt`] says: made, or held. A body is held only when its blocks can write an
 /// item ([`blaze_zir::nested::Nested::writes`], the scan [`make_blocks`] reads first):
 /// any other body's blocks declare nothing a name or an impl table reads, and its own lowering
 /// answers its block-local names.
-fn blocks_of<'a, S: SourceTexts<'a>>(
+fn blocks_of<'a, S: SourceTexts<'a>, P: Par>(
     base: &Base<'_, 'a, S>,
     run: &Run<'a, '_, '_>,
     bodies: &[crate::task::BodySrc<'a>],
     writer: Option<HeldBodyWriter<'a>>,
     scratch: Alloc<'_>,
     deferred_tokens: Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>,
+    parallel: Option<(&P, Bump<'a>)>,
 ) {
     match base.blocks {
-        BlocksAt::Crate | BlocksAt::Body => make_blocks(base, run, bodies, writer.and_then(|writer| writer.made.call_part()), scratch, deferred_tokens),
+        BlocksAt::Crate | BlocksAt::Body => make_blocks(base, run, bodies, writer.and_then(|writer| writer.made.call_part()), scratch, deferred_tokens, parallel),
         BlocksAt::Held => {
-            let writes = |b: &crate::task::BodySrc<'a>| {
-                let nested = blaze_zir::nested::scan(b.text, scratch);
-                nested.end == blaze_zir::nested::NestedEnd::Whole && nested.writes()
+            let hold = |mut b: crate::task::BodySrc<'a>| {
+                if b.tokens.is_none() {
+                    b.tokens = deferred_tokens.map(|f| f());
+                }
+                run.held.push(shard_of_item_key(b.key), (b, writer));
             };
-            for &b in bodies.iter() {
-                if writes(&b) {
-                    let mut b = b;
-                    if b.tokens.is_none() {
-                        b.tokens = deferred_tokens.map(|f| f());
+            if let Some((par, bump)) = parallel.filter(|_| bodies.len() >= 8) {
+                // Send only texts, never the token streams' allocators. Only flags leave
+                // worker scratch, so tokens and held entries are published in body order.
+                let texts = AVec::from_iter_in(bodies.iter().map(|b| b.text), scratch);
+                let texts = texts.as_slice();
+                let mut flags = AVec::with_capacity_in(texts.len(), scratch);
+                par.map(texts.len(), |i| {
+                    crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(bump), |work| body_writes(texts[i], work.alloc()))
+                }, &mut flags);
+                for (&b, keep) in bodies.iter().zip(flags) {
+                    if keep {
+                        hold(b);
                     }
-                    run.held.push(shard_of_item_key(b.key), (b, writer));
+                }
+            } else {
+                for &b in bodies {
+                    if body_writes(b.text, scratch) {
+                        hold(b);
+                    }
                 }
             }
         }
@@ -3834,7 +3881,9 @@ impl<'a, S> Base<'_, 'a, S> {
             return Some(src);
         }
         let src = self.built.of(def).and_then(|d| d.macro_of(def));
-        self.built.ask(|| crate::asked::Question::macro_src(def, src, self.alloc));
+        if let Some(asked) = self.built.asked {
+            asked.ask_macro(def, src);
+        }
         src
     }
 }
@@ -3860,27 +3909,6 @@ impl<'a> ShadowedMacros<'a> {
     }
 }
 
-/// Number of 128-byte cache-line-padded shards for [`Run`]'s concurrent resolution tables and
-/// append-only staging logs (power of two so shard selection is a single bitmask with zero false
-/// sharing across 18–128 cores; Rules 12, 86).
-const RUN_SHARDS: usize = 64;
-
-#[repr(align(128))]
-struct CachePadded<T>(T);
-
-impl<T> CachePadded<T> {
-    const fn new(value: T) -> Self {
-        Self(value)
-    }
-}
-
-#[inline]
-fn shard_of_item_key(key: ItemKey) -> usize {
-    // Bytes 0..8 are crate prefix; bytes 8..32 are item hash.
-    (usize::from(key.0.0[8]) ^ (usize::from(key.0.0[9]) << 1) ^ (usize::from(key.0.0[10]) << 2))
-        & (RUN_SHARDS - 1)
-}
-
 #[inline]
 fn shard_of_str(s: &str) -> usize {
     let b = s.as_bytes();
@@ -3890,7 +3918,7 @@ fn shard_of_str(s: &str) -> usize {
     let z = b.last().copied().unwrap_or(0);
     let p = b.get(n.saturating_sub(2)).copied().unwrap_or(0);
     (usize::from(a) ^ (usize::from(m) << 1) ^ (usize::from(z) << 2) ^ (usize::from(p) << 3) ^ n)
-        & (RUN_SHARDS - 1)
+        & (SHARDS - 1)
 }
 
 #[inline]
@@ -3921,165 +3949,7 @@ fn u32_to_usize(v: u32) -> usize {
 fn shard_of_note(note: &NamesNote<'_>) -> usize {
     let key = note_sort_key(note);
     let item_mix = key.1.map_or(0, shard_of_item_key);
-    (usize::from(key.0) ^ item_mix ^ u32_to_usize(key.2) ^ (u32_to_usize(key.3) >> 3)) & (RUN_SHARDS - 1)
-}
-
-struct ReadMapShard<'a, K, V> {
-    map: ReadLock<HashMap<K, V, Alloc<'a>>>,
-    count: AtomicUsize,
-}
-
-/// 64-way cache-line-padded `ReadLock`-sharded lookup map allocated in `Alloc<'a>` (Rules 11, 12, 86).
-struct ShardedReadMap<'a, K, V> {
-    shards: AVec<'a, CachePadded<ReadMapShard<'a, K, V>>>,
-}
-
-impl<'a, K: Eq + core::hash::Hash, V> ShardedReadMap<'a, K, V> {
-    fn new_in(lock_name: &'static str, alloc: Alloc<'a>) -> Self {
-        let mut shards = AVec::with_capacity_in(RUN_SHARDS, alloc);
-        for _ in 0..RUN_SHARDS {
-            shards.push(CachePadded::new(ReadMapShard {
-                map: ReadLock::new(lock_name, HashMap::new_in(alloc)),
-                count: AtomicUsize::new(0),
-            }));
-        }
-        Self { shards }
-    }
-
-    #[inline]
-    fn get_with<Q: ?Sized + Eq + core::hash::Hash, R>(&self, shard: usize, key: &Q, f: impl FnOnce(&V) -> R) -> Option<R>
-    where
-        K: core::borrow::Borrow<Q>,
-    {
-        let guard = self.shards.get(shard & (RUN_SHARDS - 1))?.0.map.read();
-        guard.get(key).map(f)
-    }
-
-    #[inline]
-    fn with_opt<Q: ?Sized + Eq + core::hash::Hash, R>(&self, shard: usize, key: &Q, f: impl FnOnce(Option<&V>) -> R) -> R
-    where
-        K: core::borrow::Borrow<Q>,
-    {
-        match self.shards.get(shard & (RUN_SHARDS - 1)) {
-            Some(entry) => {
-                let guard = entry.0.map.read();
-                f(guard.get(key))
-            }
-            None => f(None),
-        }
-    }
-
-    #[inline]
-    fn get_copied<Q: ?Sized + Eq + core::hash::Hash>(&self, shard: usize, key: &Q) -> Option<V>
-    where
-        K: core::borrow::Borrow<Q>,
-        V: Copy,
-    {
-        let guard = self.shards.get(shard & (RUN_SHARDS - 1))?.0.map.read();
-        guard.get(key).copied()
-    }
-
-    #[inline]
-    fn contains_key<Q: ?Sized + Eq + core::hash::Hash>(&self, shard: usize, key: &Q) -> bool
-    where
-        K: core::borrow::Borrow<Q>,
-    {
-        let Some(entry) = self.shards.get(shard & (RUN_SHARDS - 1)) else {
-            return false;
-        };
-        let guard = entry.0.map.read();
-        guard.contains_key(key)
-    }
-
-    #[inline]
-    fn insert(&self, shard: usize, key: K, value: V) {
-        let Some(padded) = self.shards.get(shard & (RUN_SHARDS - 1)) else {
-            return;
-        };
-        let entry = &padded.0;
-        let mut guard = entry.map.write();
-        if guard.insert(key, value).is_none() {
-            entry.count.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.0.count.load(Ordering::Relaxed)).sum()
-    }
-
-    fn for_each_key(&self, mut f: impl FnMut(K))
-    where
-        K: Copy,
-    {
-        for s in self.shards.iter() {
-            if s.0.count.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let guard = s.0.map.read();
-            for &k in guard.keys() {
-                f(k);
-            }
-        }
-    }
-
-    fn for_each_value(&self, mut f: impl FnMut(&V)) {
-        for s in self.shards.iter() {
-            if s.0.count.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let guard = s.0.map.read();
-            for v in guard.values() {
-                f(v);
-            }
-        }
-    }
-
-    fn for_each_entry(&self, mut f: impl FnMut(&K, &V)) {
-        for s in self.shards.iter() {
-            if s.0.count.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let guard = s.0.map.read();
-            for (k, v) in guard.iter() {
-                f(k, v);
-            }
-        }
-    }
-
-    fn any_value(&self, mut f: impl FnMut(&V) -> bool) -> bool {
-        for s in self.shards.iter() {
-            if s.0.count.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            let guard = s.0.map.read();
-            if guard.values().any(&mut f) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn drain_into(self, dst: &mut HashMap<K, V, Alloc<'a>>) {
-        let extra = self.len();
-        if extra > 0 {
-            dst.reserve(extra);
-        }
-        for s in self.shards {
-            if s.0.count.load(Ordering::Relaxed) == 0 {
-                continue;
-            }
-            for (k, v) in s.0.map.into_inner() {
-                dst.insert(k, v);
-            }
-        }
-    }
-
-    fn into_map(self, alloc: Alloc<'a>) -> HashMap<K, V, Alloc<'a>> {
-        let total = self.len();
-        let mut out = HashMap::with_capacity_in(total, alloc);
-        self.drain_into(&mut out);
-        out
-    }
+    (usize::from(key.0) ^ item_mix ^ u32_to_usize(key.2) ^ (u32_to_usize(key.3) >> 3)) & (SHARDS - 1)
 }
 
 /// 64-way cache-line-padded sharded append-only staging log merged deterministically in sorted
@@ -4090,8 +3960,8 @@ struct ShardedLog<'a, T> {
 
 impl<'a, T> ShardedLog<'a, T> {
     fn new_in(lock_name: &'static str, alloc: Alloc<'a>) -> Self {
-        let mut shards = AVec::with_capacity_in(RUN_SHARDS, alloc);
-        for _ in 0..RUN_SHARDS {
+        let mut shards = AVec::with_capacity_in(SHARDS, alloc);
+        for _ in 0..SHARDS {
             shards.push(CachePadded::new(Lock::new(lock_name, AVec::new_in(alloc))));
         }
         Self { shards }
@@ -4099,7 +3969,7 @@ impl<'a, T> ShardedLog<'a, T> {
 
     #[inline]
     fn push(&self, shard: usize, item: T) {
-        if let Some(entry) = self.shards.get(shard & (RUN_SHARDS - 1)) {
+        if let Some(entry) = self.shards.get(shard & (SHARDS - 1)) {
             entry.0.lock().push(item);
         }
     }
@@ -4114,7 +3984,7 @@ impl<'a, T> ShardedLog<'a, T> {
     }
 
     fn into_vec(self, alloc: Alloc<'a>) -> AVec<'a, T> {
-        let mut owned: AVec<'a, AVec<'a, T>> = AVec::with_capacity_in(RUN_SHARDS, alloc);
+        let mut owned: AVec<'a, AVec<'a, T>> = AVec::with_capacity_in(SHARDS, alloc);
         let mut total = 0usize;
         for s in self.shards {
             let v = s.0.into_inner();
@@ -4362,6 +4232,8 @@ struct Run<'a, 'r, 'p> {
     tables: RunTables<'a>,
     expansions: ShardedReadMap<'a, ItemKey, Expansion<'a>>,
     made: ShardedReadMap<'a, ItemKey, MadeModule<'a>>,
+    // Appended as modules are published. Only the sorted new keys of each round reach the solver.
+    made_keys: Lock<AVec<'a, ItemKey>>,
     notes: ShardedLog<'a, NamesNote<'a>>,
     /// Each body's outermost block module: where the body is written (`BodySrc::place`), which
     /// its textual scope goes on from. Lookups only.
@@ -4391,12 +4263,23 @@ impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
             tables: RunTables::new_in(tables, alloc),
             expansions: ShardedReadMap::new_in("names.run.expansions", alloc),
             made: ShardedReadMap::new_in("names.run.made", alloc),
+            made_keys: Lock::new("names.run.made_keys", AVec::new_in(alloc)),
             notes: ShardedLog::new_in("names.run.notes", alloc),
             block_places: ShardedReadMap::new_in("names.run.block_places", alloc),
             held: ShardedLog::new_in("names.run.held", alloc),
             shadowed_init: CachePadded::new(AtomicBool::new(false)),
             shadowed_macros: CachePadded::new(ReadLock::new("names.run.shadowed_macros", ShadowedMacros::new_in(alloc))),
         }
+    }
+
+    /// The solver's buffer length counts the fixed chain followed by all made keys it has
+    /// seen. A fresh solve (including a fresh scratch frame) starts at zero.
+    fn append_made(&self, chain: &[ItemKey], out: &mut AVec<'_, ItemKey>) {
+        if out.is_empty() {
+            out.extend_from_slice(chain);
+        }
+        let seen = out.len() - chain.len();
+        out.extend_from_slice(&self.made_keys.lock()[seen..]);
     }
 
     #[inline]
@@ -4632,7 +4515,7 @@ type PartMark<'r> = &'r dyn Fn(ExpandPart, &str, usize);
 type CallScratch<'r> = &'r dyn Fn(&mut dyn FnMut(Arena<'_>)) -> crate::task::Scratch;
 
 impl<'a, 'p: 'a, S: SourceTexts<'a>> FillCx<'_, 'a, '_, 'p, S> {
-    fn expand_call(&self, call: ItemKey, def: Def) {
+    fn expand_call<P: Par>(&self, call: ItemKey, def: Def, parallel: Option<(&P, Bump<'a>)>) {
         (self.mark)(crate::task::Stage::Expand);
         (self.part)(ExpandPart::Find, "", 0);
         // A refused call is stored REFUSED, never as an empty expansion (rules 3 and 19): its
@@ -4642,7 +4525,7 @@ impl<'a, 'p: 'a, S: SourceTexts<'a>> FillCx<'_, 'a, '_, 'p, S> {
         // The note that refuses the call: the last the driver notes for it before it returns
         // nothing (every way it does notes why first), kept for the names record's row.
         let last = core::cell::Cell::new(None);
-        let expansion = match expand_decls(self.base, self.run, call, def, self.part, self.seen, self.scratch, &env, &last) {
+        let expansion = match expand_decls(self.base, self.run, call, def, self.part, self.seen, self.scratch, &env, &last, parallel) {
             Some((decls, made)) => Expansion::from_decls(decls, made, self.base.bump),
             None => {
                 let src = self.base.tables.calls.get(&call).copied().or_else(|| self.run.tables.get_call(call));
@@ -4665,10 +4548,19 @@ impl<'a, 'p: 'a, S: SourceTexts<'a>> FillCx<'_, 'a, '_, 'p, S> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WaveDefinition<'a> {
+    Skipped,
+    Declarative(Kept<'a>),
+    Failed(&'a ExpandNote<'a>),
+    Written,
+}
+
 /// Read-only inputs snapshotted on the main thread before a parallel macro expansion wave.
 struct ParCallInput<'r, 'a> {
     call: ItemKey,
     def_key: ItemKey,
+    definition: WaveDefinition<'a>,
     src: CallSrc<'a>,
     mac: MacroSrc<'a>,
     from_dep: bool,
@@ -4824,11 +4716,12 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
     /// expansion/rendering/outlining/lowering phase concurrently across workers via `par.map`,
     /// then commits all results into `Run` sequentially in exact `requests` order (rule 25).
     fn expand_batch<P: Par>(&self, requests: &[(ItemKey, Def)], par: &P, opts: &ResolveOpts<'a>) {
+        let parallel = opts.body_workers(par);
         let par_bump = match opts.parallel_bump {
             Some(pb) if opts.par_workers > 1 && requests.len() >= 2 => pb,
             _ => {
                 for &(call, def) in requests {
-                    self.expand_call(call, def);
+                    self.expand_call(call, def, parallel);
                 }
                 return;
             }
@@ -4865,6 +4758,9 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                 }
             }
             let mut proc_warmed = false;
+            // Prepares retains both successes and compile failures. Lex failures precede
+            // that cache, so share those within this wave and report them per call at commit.
+            let mut lex_failures: HashMap<ItemKey, &'a ExpandNote<'a>, _> = HashMap::new_in(home);
             for &(call, def) in requests {
                 if def == crate::cells::KEEP_ITEM || def == crate::cells::PROC_MACRO_HARNESS {
                     prepared.push(PrepCall::Serial);
@@ -4917,9 +4813,31 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                         proc_warmed = true;
                     }
                 }
+                let definition = if matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. }) {
+                    let cache = self.run.prepares;
+                    if in_block && src.kind == CallShape::FnLike && skip_block_call(cache, def_key, mac.body, src.input) {
+                        WaveDefinition::Skipped
+                    } else if let Some(kept) = cache.get(def_key) {
+                        WaveDefinition::Declarative(kept)
+                    } else if let Some(&why) = lex_failures.get(&def_key) {
+                        WaveDefinition::Failed(why)
+                    } else {
+                        match definition_of_in(mac, def_krate, runner, def_edition, src.kind, cache.alloc()) {
+                            Ok(def) => WaveDefinition::Declarative(cache.keep(def_key, def)),
+                            Err(why) => {
+                                let why: &'a ExpandNote<'a> = self.base.bump.alloc_val(why);
+                                lex_failures.insert(def_key, why);
+                                WaveDefinition::Failed(why)
+                            }
+                        }
+                    }
+                } else {
+                    WaveDefinition::Written
+                };
                 prepared.push(PrepCall::Parallel(ParCallInput {
                     call,
                     def_key,
+                    definition,
                     src,
                     mac,
                     from_dep,
@@ -4937,42 +4855,34 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
         // Phase 2: expand, render, outline, and lower all parallelizable calls concurrently.
         let mut results: AVec<'a, ParCallResult<'a>> = AVec::with_capacity_in(prepared.len(), home);
         {
+            let prepared = prepared.as_slice();
             let shadowed_r = self.run.shadowed_macros.0.read();
             let base_shadowed_slice = shadowed_r.names.as_slice();
-            let base = self.base;
-            let run = self.run;
+            let base = ParExpansionCx {
+                index: self.base.index,
+                key: self.base.key,
+                edition: self.base.edition,
+                shown_from: self.base.shown_from,
+                #[cfg(feature = "build-script")]
+                script: self.base.script,
+                cfg: self.base.cfg,
+                tree: self.base.tree,
+                tools: self.base.root.tools.as_slice(),
+                procs: self.base.expansion_procs(),
+                proc_macro: self.base.proc_macro,
+                sources: self.base.sources,
+                kept: self.base.kept,
+                attr_plant,
+                attr_order,
+            };
             par.map(
                 prepared.len(),
                 |idx| {
                     let Some(PrepCall::Parallel(input)) = prepared.get(idx) else {
                         return ParCallResult::Serial;
                     };
-                    let mut res = None;
-                    let _ = par.call_scratch(&mut |scratch| {
-                        res = Some(expand_one_par(
-                            base,
-                            run,
-                            input,
-                            crate_env,
-                            base_shadowed_slice,
-                            attr_plant,
-                            attr_order,
-                            scratch,
-                            par_bump,
-                        ));
-                    });
-                    res.unwrap_or_else(|| {
-                        expand_one_par(
-                            base,
-                            run,
-                            input,
-                            crate_env,
-                            base_shadowed_slice,
-                            attr_plant,
-                            attr_order,
-                            Arena::of(par_bump),
-                            par_bump,
-                        )
+                    crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(par_bump), |scratch| {
+                        expand_one_par(&base, input, crate_env, base_shadowed_slice, scratch, par_bump)
                     })
                 },
                 &mut results,
@@ -4988,7 +4898,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
         let script_missing = true;
         let out_dir_unknown = script_missing
             && crate_env.is_some_and(|e| e.get("OUT_DIR") == Err(crate::crate_env::EnvUnknown));
-        let mut new_macros: AVec<'a, &'a str> = AVec::new_in(home);
+        let mut new_macros: HashSet<&'a str, _> = HashSet::new_in(home);
         let mut any_extra_macro = false;
         for ((&(call, def), prep), res) in requests.iter().zip(prepared.iter()).zip(results) {
             let shadowed_conflict = match &res {
@@ -4998,20 +4908,20 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                 | ParCallResult::Ready { eager_checked, .. } => {
                     !eager_checked.is_empty()
                         && (any_extra_macro
-                            || eager_checked.iter().any(|name| new_macros.iter().any(|added| added == name)))
+                            || eager_checked.iter().any(|name| new_macros.contains(name)))
                 }
             };
             if shadowed_conflict {
                 let before_macros = self.run.tables.macros_len();
-                self.expand_call(call, def);
+                self.expand_call(call, def, parallel);
                 if self.run.tables.macros_len() > before_macros {
                     any_extra_macro = true;
                 }
                 continue;
             }
             if let PrepCall::Parallel(in_call) = prep {
-                if in_call.from_dep {
-                    self.base.built.ask(|| crate::asked::Question::macro_src(in_call.def_key, Some(in_call.mac), home));
+                if in_call.from_dep && let Some(asked) = self.base.built.asked {
+                    asked.ask_macro(in_call.def_key, Some(in_call.mac));
                 }
                 let call_seen = match &res {
                     ParCallResult::Empty { called_seen, .. } => *called_seen,
@@ -5049,7 +4959,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     }
                     for (_, m) in out.macros.iter() {
                         if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
-                            new_macros.push(m.name);
+                            new_macros.insert(m.name);
                         }
                     }
                     let before_macros = self.run.tables.macros_len();
@@ -5077,18 +4987,15 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                         }
                     }
                     add_lowered(self.run, call, At::Expansion(call), out);
-                    if !bodies.is_empty() {
+                    if let Some(tok) = tokens.filter(|_| !bodies.is_empty()) {
                         let writer = Some(HeldBodyWriter { call, made });
-                        let mut work = |s: Arena<'_>| {
-                            if let Some(tok) = tokens {
-                                let deferred = || tok;
-                                blocks_of(self.base, self.run, &bodies, writer, s.alloc(), Some(&deferred));
-                            } else {
-                                blocks_of(self.base, self.run, &bodies, writer, s.alloc(), None);
-                            }
-                        };
-                        if (self.scratch)(&mut work) == crate::task::Scratch::Kept {
-                            work(Arena::of(self.base.bump));
+                        let deferred = || tok;
+                        if self.base.blocks == BlocksAt::Held && bodies.len() < 8 {
+                            crate::task::Scratch::run(self.scratch, Arena::of(self.base.bump), |s| {
+                                blocks_of(self.base, self.run, &bodies, writer, s.alloc(), Some(&deferred), parallel);
+                            });
+                        } else {
+                            blocks_of(self.base, self.run, &bodies, writer, home, Some(&deferred), parallel);
                         }
                     }
                     if (!mods.is_empty() || !bodies.is_empty())
@@ -5129,16 +5036,69 @@ fn kept_call_key(
     }
 }
 
+fn is_format_args(body: MacroBody<'_>) -> bool {
+    matches!(body, MacroBody::BuiltinFn(name) if matches!(
+        BuiltinFn::of_library(name),
+        Some(BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs)
+    ))
+}
+
+// Only the definition text and call input count here. Following dependency callees instead
+// can lose written block ordinals (see tests/blocks.rs for format! and assert_eq!).
+fn skip_block_call(cache: &Prepares<'_>, key: ItemKey, body: MacroBody<'_>, input: &str) -> bool {
+    let may_declare = match body {
+        MacroBody::Rules(rules) => cache.may_declare(key, &[rules]),
+        MacroBody::Macro2 { params, body } => cache.may_declare(key, &[params.unwrap_or(""), body]),
+        MacroBody::BuiltinFn(name) => return skip_block_builtin(name, input),
+        MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) | MacroBody::Proc { .. } => return false,
+    };
+    !may_declare && !blaze_zir::nested::may_declare(input)
+}
+
+fn skip_block_builtin(name: &str, input: &str) -> bool {
+    // Literal builtins never transcribe their input. Leave even eager file reads to body lowering.
+    if LITERAL_BUILTINS.contains(&name) {
+        return true;
+    }
+    let may_declare = match BuiltinFn::of_library(name) {
+        Some(BuiltinFn::Include | BuiltinFn::GlobalAsm) => true,
+        // A supplied message writes a nested panic! or const_format_args! in a block.
+        Some(BuiltinFn::Assert) => input.contains(','),
+        Some(BuiltinFn::Panic | BuiltinFn::Unreachable) => !input.trim().is_empty(),
+        Some(BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs) => {
+            return !blaze_zir::nested::may_declare_format_args(input);
+        }
+        _ => false,
+    };
+    !may_declare && !blaze_zir::nested::may_declare(input)
+}
+
+/// Read-only wave inputs. Keep the crate-local allocator handles in Base on the
+/// publishing thread, and pass only the shared bump to workers.
+struct ParExpansionCx<'r, 'a, S> {
+    index: usize,
+    key: CrateItemKey,
+    edition: Edition,
+    shown_from: &'a str,
+    #[cfg(feature = "build-script")]
+    script: Option<OutputsRef<'a>>,
+    cfg: &'r Cfg<'a, 'a>,
+    tree: &'r Tree<'a, 'a>,
+    tools: &'r [&'a str],
+    procs: ProcDecls<'a>,
+    proc_macro: bool,
+    sources: &'r S,
+    kept: &'r crate::expansions::KeptExpansions<'r, 'a>,
+    attr_plant: AttrPlant,
+    attr_order: AttrOrder,
+}
+
 /// Working temporaries live in per-worker scratch. Outputs live in the shared bump.
-#[expect(clippy::too_many_arguments, reason = "parallel macro expansion inputs, each named")]
-fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
-    base: &Base<'_, 'a, S>,
-    run: &Run<'a, '_, 'p>,
+fn expand_one_par<'a, S: SourceTexts<'a>>(
+    base: &ParExpansionCx<'_, 'a, S>,
     in_call: &ParCallInput<'_, 'a>,
     crate_env: Option<&crate::crate_env::CrateEnv<'a>>,
     base_shadowed: &[&'a str],
-    attr_plant: AttrPlant,
-    attr_order: AttrOrder,
     scratch: Arena<'_>,
     par_bump: Bump<'a>,
 ) -> ParCallResult<'a> {
@@ -5149,46 +5109,15 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     let call = in_call.call;
     let src = in_call.src;
     let mac = in_call.mac;
-    let def_key = in_call.def_key;
     let edition = base.edition;
+    let attr_plant = base.attr_plant;
     let mut notes: AVec<'a, NamesNote<'a>> = AVec::new_in(par_alloc);
     let mut last: Option<ExpandNote<'a>> = None;
     let eager_checked_cell: core::cell::RefCell<AVec<'a, &'a str>> = core::cell::RefCell::new(AVec::new_in(par_alloc));
     let refused_env = crate::refused::EnvRefusal::new_in(par_bump);
     let pending = core::cell::Cell::new(KeptPar::None);
 
-    let format_args_builtin = matches!(
-        mac.body,
-        MacroBody::BuiltinFn(name)
-            if matches!(
-                BuiltinFn::of_library(name),
-                Some(BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs)
-            )
-    );
-    if src.kind == CallShape::FnLike && in_call.in_block {
-        if matches!(mac.body, MacroBody::BuiltinFn(name) if LITERAL_BUILTINS.iter().any(|b| *b == name)) {
-            return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
-        }
-        let def_may = match mac.body {
-            MacroBody::Rules(rules) => Some(run.prepares.may_declare(def_key, &[rules])),
-            MacroBody::Macro2 { params, body } => Some(run.prepares.may_declare(def_key, &[params.unwrap_or(""), body])),
-            MacroBody::BuiltinFn(name) => Some(match BuiltinFn::of_library(name) {
-                Some(BuiltinFn::Include | BuiltinFn::GlobalAsm) => true,
-                Some(BuiltinFn::Assert) => src.input.contains(','),
-                Some(BuiltinFn::Panic | BuiltinFn::Unreachable) => !src.input.trim().is_empty(),
-                _ => false,
-            }),
-            MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) | MacroBody::Proc { .. } => None,
-        };
-        let input_may = if format_args_builtin {
-            blaze_zir::nested::may_declare_format_args(src.input)
-        } else {
-            blaze_zir::nested::may_declare(src.input)
-        };
-        if def_may == Some(false) && !input_may {
-            return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
-        }
-    }
+    let format_args_builtin = is_format_args(mac.body);
 
     let fail_with = |note_val: ExpandNote<'a>, notes: &mut AVec<'a, NamesNote<'a>>, last: &mut Option<ExpandNote<'a>>, eager_checked: AVec<'a, &'a str>| {
         *last = Some(note_val);
@@ -5196,15 +5125,19 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         ParCallResult::Failed { kept: pending.get(), notes: core::mem::replace(notes, AVec::new_in(par_alloc)), last: *last, env_first: refused_env.first(), eager_checked }
     };
 
-    let declarative = matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. });
     let written;
-    let def: Kept<'_> = match run.prepares.get(def_key).filter(|_| declarative) {
-        Some(kept) => kept,
-        None if declarative => match definition_of_in(mac, in_call.def_krate, in_call.runner, in_call.def_edition, src.kind, run.prepares.alloc()) {
-            Ok(def) => run.prepares.keep(def_key, def),
-            Err(why) => return fail_with(why, &mut notes, &mut last, eager_checked_cell.into_inner()),
-        },
-        None => match definition_of_in(mac, in_call.def_krate, in_call.runner, in_call.def_edition, src.kind, par_alloc) {
+    let def: Kept<'_> = match in_call.definition {
+        WaveDefinition::Skipped => {
+            return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
+        }
+        WaveDefinition::Declarative(kept) => kept,
+        WaveDefinition::Failed(why) => return fail_with(*why, &mut notes, &mut last, eager_checked_cell.into_inner()),
+        WaveDefinition::Written if src.kind == CallShape::FnLike && in_call.in_block
+            && matches!(mac.body, MacroBody::BuiltinFn(name) if skip_block_builtin(name, src.input)) =>
+        {
+            return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
+        }
+        WaveDefinition::Written => match definition_of_in(mac, in_call.def_krate, in_call.runner, in_call.def_edition, src.kind, par_alloc) {
             Ok(def) => {
                 written = def;
                 Kept::Written(&written)
@@ -5359,7 +5292,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
             #[cfg(not(feature = "build-script"))]
             let held = expansion.reads.hold(&par_host(), edition, alloc);
             held.ok().map(|held| held == blaze_expand::Held::Holds)
-        }, par_alloc) {
+        }, alloc) {
             Lookup::Missing => {}
             Lookup::Moved => pending.set(KeptPar::Moved),
             Lookup::Found { earlier_idx, expansion } => {
@@ -5625,14 +5558,14 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     let mut out = crate::task::lower_in_out(
         LowerCx {
             krate: base.key,
-            tools: &base.root.tools,
+            tools: base.tools,
             edition,
             cfg: base.cfg,
             walked: base.tree,
-            procs: base.expansion_procs(),
+            procs: base.procs,
             entry: false,
             harness: base.proc_macro && src.module == base.tree.modules[0].key,
-            order: attr_order,
+            order: base.attr_order,
         },
         fragment,
         par_alloc,
@@ -5641,7 +5574,18 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     );
     let mods = core::mem::replace(&mut out.mods_made, AVec::new_in(par_alloc));
     let bodies = core::mem::replace(&mut out.bodies, AVec::new_in(par_alloc));
-    let tokens = if !mods.is_empty() || !bodies.is_empty() { Some(get_tokens()) } else { cached_tokens.get().copied() };
+    // A nested call already forced the cache. File modules and nonempty inline
+    // modules can add consumers after scratch is gone. Otherwise only a whole,
+    // writing body needs tokens. Keep the candidates for the conflict check.
+    let tokens = if let Some(&tokens) = cached_tokens.get() {
+        Some(tokens)
+    } else if mods.iter().any(|m| !m.inline || m.item.at() + 1 < made.outline.item(m.item).end.at())
+        || bodies.iter().any(|body| body_writes(body.text, alloc))
+    {
+        Some(get_tokens())
+    } else {
+        None
+    };
     let decls = core::mem::replace(&mut out.decls, DeclsBuilder::new_in(par_alloc));
     ParCallResult::Ready {
         kept: pending.get(),
@@ -6860,7 +6804,7 @@ fn roots_written_for(roots: &[(u32, CrateItemKey)], expansion: &blaze_expand::Ex
 /// itself (`base.alloc`), each piece at its exact size: so the frame's peak is what is kept
 /// plus one call's scratch, and the two answers write equal bytes.
 #[allow(clippy::too_many_arguments, reason = "the call's context, each named")]
-fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>>(
+fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     base: &Base<'_, 'a, S>,
     run: &Run<'a, '_, 'p>,
     call: ItemKey,
@@ -6870,14 +6814,42 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>>(
     scratch: CallScratch<'_>,
     refused_env: &crate::refused::EnvRefusal<'a>,
     last: &core::cell::Cell<Option<ExpandNote<'a>>>,
+    parallel: Option<(&P, Bump<'a>)>,
 ) -> Option<(DeclsBuilder<'a, &'a str>, Option<&'a ExpansionText<'a>>)> {
-    let mut out = None;
-    let mut work = |s: Arena<'_>| out = expand_call(s, base, run, call, def, part, seen, refused_env, last);
-    if scratch(&mut work) == crate::task::Scratch::Kept {
-        work(Arena::of(base.bump));
+    // A single call or a serial replay can itself produce a whole body wave.
+    // End the call's scratch loan before workers acquire their own scratch.
+    let mut pending = None;
+    let out = crate::task::Scratch::run(scratch, Arena::of(base.bump), |arena| {
+        let mut discover = |bodies: &[crate::task::BodySrc<'a>], writer: HeldBodyWriter<'a>, tokens: Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>| {
+            if bodies.is_empty() {
+                return;
+            }
+            if parallel.is_none() || (base.blocks == BlocksAt::Held && bodies.len() < 8) {
+                blocks_of(base, run, bodies, Some(writer), arena.alloc(), tokens, None::<(&crate::task::Serial, _)>);
+                return;
+            }
+            // The deferred renderer belongs to the call. Only seal it when a
+            // body can consume tokens, and never send it to another thread.
+            let kept = tokens.filter(|_| bodies.iter().any(|b| body_writes(b.text, arena.alloc()))).map(|get| get());
+            pending = Some((AVec::from_slice_in(bodies, base.alloc), writer, kept));
+        };
+        expand_call(arena, base, run, call, def, part, seen, refused_env, last, &mut discover)
+    });
+    if let Some((bodies, writer, kept)) = pending {
+        if let Some(tokens) = kept {
+            blocks_of(base, run, &bodies, Some(writer), base.alloc, Some(&|| tokens), parallel);
+        } else {
+            blocks_of(base, run, &bodies, Some(writer), base.alloc, None, parallel);
+        }
     }
     out
 }
+
+type DiscoverBodies<'r, 'a> = &'r mut dyn FnMut(
+    &[crate::task::BodySrc<'a>],
+    HeldBodyWriter<'a>,
+    Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>,
+);
 
 /// [`expand_decls`]'s one call, its work in `arena` (a scratch or the crate's own bump), what
 /// it keeps in `base.alloc` (`home`).
@@ -6892,6 +6864,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     seen: &dyn Fn(ItemKey, &str),
     refused_env: &crate::refused::EnvRefusal<'a>,
     last: &core::cell::Cell<Option<ExpandNote<'a>>>,
+    discover: DiscoverBodies<'_, 'a>,
 ) -> Option<(DeclsBuilder<'a, &'a str>, Option<&'a ExpansionText<'a>>)> {
     // `home` keeps what outlives the call; `arena` is the call's work. The kept entry's bytes
     // are the one arena-lived output (`kept::write_entry`); every other callee is still
@@ -6914,11 +6887,11 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     };
     // A derived item's keep call: no macro, its expansion the item itself (attr-bang-kind-2).
     if def == crate::cells::KEEP_ITEM {
-        return keep_item(base, run, call, src, part, KeepAs::Item, &note);
+        return keep_item(base, run, call, src, part, KeepAs::Item, &note, discover);
     }
     // A proc-macro crate's harness: no macro, its expansion the `_DECLS` static (D175).
     if def == crate::cells::PROC_MACRO_HARNESS {
-        return keep_item(base, run, call, src, part, KeepAs::Harness, &note);
+        return keep_item(base, run, call, src, part, KeepAs::Harness, &note, discover);
     }
     let def_key = def.key;
     let mac = run.tables.get_macro(def_key).or_else(|| base.own_macro(def_key));
@@ -6928,7 +6901,9 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         None => match base.built.of(def_key) {
             Some(other) => {
                 let mac = other.macro_of(def_key);
-                base.built.ask(|| crate::asked::Question::macro_src(def_key, mac, home));
+                if let Some(asked) = base.built.asked {
+                    asked.ask_macro(def_key, mac);
+                }
                 (mac, other.key(), other.edition(), other.proc_key())
             }
             None => (None, base.key, base.edition, None),
@@ -6948,63 +6923,14 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // such a block no ordinal). The body's lowering expands it alone, as before it was listed.
     // A builtin writes no item but `include!`'s file and `global_asm!`; a proc macro's output
     // is not known before it runs, so a proc macro is always expanded.
-    let format_args_builtin = matches!(
-        mac.body,
-        MacroBody::BuiltinFn(name)
-            if matches!(
-                BuiltinFn::of_library(name),
-                Some(BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs)
-            )
-    );
+    let format_args_builtin = is_format_args(mac.body);
     let in_block_module = run.made
         .get_with(shard_of_item_key(src.module), &src.module, |m| {
             m.info.name.is_some_and(crate::blocks::is_block_module)
         })
         .unwrap_or(false);
-    if src.kind == CallShape::FnLike && in_block_module {
-        // A builtin whose output holds no token of its input is a literal, a path to `Option`
-        // or nothing (core `macros/mod.rs`: `include_str!` "expands to an expression of type
-        // `&'static str`", `concat!` "yields an expression of type `&'static str`", `env!`,
-        // `cfg!` "evaluates to true or false", ..): it declares nothing whatever its input
-        // writes, so its input is not asked either. The names library never expands one in a
-        // block: its eager input (`include_str!(concat!(env!("CARGO_MANIFEST_DIR"), ..))`,
-        // tempo zones/l1 tests.rs) would read a data file no outline lists (blaze-cli
-        // data_include.rs lists literal paths), and the body's lowering reads it instead.
-        if matches!(mac.body, MacroBody::BuiltinFn(name) if LITERAL_BUILTINS.iter().any(|b| *b == name)) {
-            return Some((DeclsBuilder::new_in(home), None));
-        }
-        // The definition's TEXT alone answers, every call in it taken to write an item: a
-        // call skipped here must leave no block of its expansion written (an item or a call in
-        // it), because the body numbers its expansion's written blocks and reads each as the
-        // module this step files (front2 scope_table.rs `build`). Reading a dependency's
-        // `$crate` callees instead (alloc's `format!` writes no item) skipped `format!` and
-        // `assert_eq!`, whose expansions hold `format_args!` in a block: 161 tempo bodies then
-        // asked for a block module never filed (tests/blocks.rs
-        // `a_dependency_s_call_whose_expansion_writes_a_block_is_expanded`). D189 moves the
-        // `$crate` walk to the surface pass (macro_effect.rs), where no block module exists.
-        let def_may = match mac.body {
-            MacroBody::Rules(rules) => Some(run.prepares.may_declare(def_key, &[rules])),
-            MacroBody::Macro2 { params, body } => Some(run.prepares.may_declare(def_key, &[params.unwrap_or(""), body])),
-            MacroBody::BuiltinFn(name) => Some(match BuiltinFn::of_library(name) {
-                Some(BuiltinFn::Include | BuiltinFn::GlobalAsm) => true,
-                // `assert!(cond, msg..)` expands to `if !(cond) { $crate::panic::panic_2021!(msg..) }`,
-                // whose block holds a macro call; `assert!(cond)` without `,` writes no call in its block.
-                Some(BuiltinFn::Assert) => src.input.contains(','),
-                // Non-empty `panic!(..)` / `unreachable!(..)` expand via `panic_2021!` /
-                // `unreachable_2021!` to a block holding `const_format_args!` / `format_args!`.
-                Some(BuiltinFn::Panic | BuiltinFn::Unreachable) => !src.input.trim().is_empty(),
-                _ => false,
-            }),
-            MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) | MacroBody::Proc { .. } => None,
-        };
-        let input_may = if format_args_builtin {
-            blaze_zir::nested::may_declare_format_args(src.input)
-        } else {
-            blaze_zir::nested::may_declare(src.input)
-        };
-        if def_may == Some(false) && !input_may {
-            return Some((DeclsBuilder::new_in(home), None));
-        }
+    if src.kind == CallShape::FnLike && in_block_module && skip_block_call(run.prepares, def_key, mac.body, src.input) {
+        return Some((DeclsBuilder::new_in(home), None));
     }
     let edition = base.edition;
     let lexed = |text: &str, what: Lexed| match lex(text, edition, alloc) {
@@ -7640,7 +7566,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     part(ExpandPart::Tables, mac.name, 0);
     add_lowered(run, call, At::Expansion(call), out);
     part(ExpandPart::Blocks, mac.name, bodies.len());
-    blocks_of(base, run, &bodies, Some(HeldBodyWriter { call, made }), alloc, Some(&get_tokens));
+    discover(&bodies, HeldBodyWriter { call, made }, Some(&get_tokens));
     Some((decls, Some(made)))
 }
 
@@ -7685,6 +7611,7 @@ fn keep_item<'a, S: SourceTexts<'a>>(
     part: PartMark<'_>,
     keep: KeepAs,
     note: &dyn Fn(ExpandNote<'a>),
+    discover: DiscoverBodies<'_, 'a>,
 ) -> Option<(DeclsBuilder<'a, &'a str>, Option<&'a ExpansionText<'a>>)> {
     let alloc = base.alloc;
     let bump = base.bump;
@@ -7782,7 +7709,7 @@ fn keep_item<'a, S: SourceTexts<'a>>(
     part(ExpandPart::Tables, name, 0);
     add_lowered(run, call, At::Expansion(call), out);
     part(ExpandPart::Blocks, name, bodies.len());
-    blocks_of(base, run, &bodies, Some(HeldBodyWriter { call, made }), alloc, None);
+    discover(&bodies, HeldBodyWriter { call, made }, None);
     Some((decls, Some(made)))
 }
 
@@ -7801,6 +7728,94 @@ const HARNESS_NAME: &str = "proc-macro harness";
 /// starting body, kept independent of macro expansion depth (rule 18).
 const MAX_BLOCK_DEPTH: u32 = 192;
 
+struct PreparedBlock<'a, 'o> {
+    call: ItemKey,
+    made: &'a ExpansionText<'a>,
+    marks: Option<crate::crate_roots::TextMarks<'a>>,
+    copies: AVec<'o, crate::crate_roots::Copied>,
+    synthetic_blocks: AVec<'o, u32>,
+    out: Lowered<'a, 'a, 'o>,
+}
+
+/// Only the wrapper is independent of the run. Module limits, file reads and
+/// diagnostics depend on the exact prefix already published by the DFS.
+fn prepare_block<'a, 'o>(
+    cx: LowerCx<'_, 'a, Tree<'a, 'a>>,
+    (body, block_depth): (&crate::task::BodySrc<'a>, u32),
+    call_part: Option<&'a [u8]>,
+    with_tokens: bool,
+    output: Alloc<'o>,
+    scratch: Alloc<'_>,
+    bump: Bump<'a>,
+) -> Option<Result<PreparedBlock<'a, 'o>, NamesNote<'a>>> {
+    use crate::expansion_origins::OriginsError;
+
+    let nested = blaze_zir::nested::scan(body.text, scratch);
+    // An unbalanced body is the parser's error to report; nothing is read from it.
+    // A block is a module when it holds an item that makes one (its head is made in the
+    // block's module by the ordinary code; front2's `Locals::keep` derives the same module
+    // key with `blocks::block_modules`) or a statement call (what it declares is known
+    // once it is expanded: crate::expanded_blocks), or a local fn, const or static whose
+    // own body writes a block (`NestedItem::body_writes`: the item is then the block
+    // module's, and its body comes back to this loop with the module's items' bodies).
+    if nested.end != blaze_zir::nested::NestedEnd::Whole || !nested.writes() {
+        return None;
+    }
+    if block_depth >= MAX_BLOCK_DEPTH {
+        return Some(Err(NamesNote::Made { name: crate::blocks::BLOCK_MODULE, at: body.loc, note: MadeNote::TooMany }));
+    }
+    let mut copies: AVec<'_, crate::crate_roots::Copied> = AVec::new_in(scratch);
+    let mut synthetic_blocks: AVec<'_, u32> = AVec::new_in(output);
+    let rendered = crate::blocks::module_text_with_blocks(body.text, &nested, &mut |c| copies.push(c), &mut synthetic_blocks, scratch);
+    let text: &'a str = bump.alloc_str(&rendered);
+    let call = crate::task::key_of(cx.krate, body.key, "blocks", "", 0);
+    // Copied tokens keep their indexes in the writing call's input, even when this
+    // body came from another block module on the work list. Remap only their places.
+    let origins = (|| {
+        let of = body.marks.ok_or(OriginsError::Rewritten { what: "a block's module text" })?;
+        let call_part = call_part.ok_or(OriginsError::Unplaced { call })?;
+        let at = crate::expansion_origins::offset_in(of.text, body.text).ok_or(OriginsError::InputNotInText { call })?;
+        let shifted = AVec::from_iter_in(copies.iter().map(|c| crate::crate_roots::Copied { from: at + c.from, ..*c }), scratch);
+        let column_error = |error| OriginsError::Column { call: Some(call), error };
+        let column = crate::crate_roots::remap(of.column, &shifted, scratch).map_err(column_error)?;
+        let mut bytes = AVec::from_slice_in(call_part, scratch);
+        column.write(&mut bytes).map_err(column_error)?;
+        Ok(&*bump.alloc_slice_copy(&bytes))
+    })();
+    let made: &'a ExpansionText<'a> = bump.alloc_val(ExpansionText::new(text, outline(text, cx.edition, bump.alloc()), origins));
+    let marks = match (body.marks, made.column) {
+        (None, _) => None,
+        (Some(_), Ok(column)) => Some(crate::crate_roots::TextMarks { text, column }),
+        (Some(_), Err(lost)) => {
+            return Some(Err(NamesNote::Expand {
+                call,
+                at: Some(body.loc),
+                note: ExpandNote::RootsLost { macro_name: crate::blocks::BLOCK_MODULE, lost },
+            }));
+        }
+    };
+    let fragment = Fragment {
+        module: body.module,
+        owner: call,
+        text,
+        outline: &made.outline,
+        items: None,
+        at: Where::Expansion(body.loc),
+        depth: body.depth,
+        made: false,
+        members_of: None,
+        written: body.written,
+        kept: None,
+        marks,
+        // Outer::Module emits only synthetic mod headers with cfg gates here.
+        // All copied calls and item bodies are INSIDE them, lowered during commit.
+        tokens: FragmentTokens::None,
+    };
+    let out = crate::task::lower_in_out(cx, fragment, output, scratch, bump);
+    let copies = if with_tokens { AVec::from_slice_in(&copies, output) } else { AVec::new_in(output) };
+    Some(Ok(PreparedBlock { call, made, marks, copies, synthetic_blocks, out }))
+}
+
 /// Makes the modules of the blocks of `bodies` that hold an `impl` ([`crate::blocks`]): each
 /// body's text is scanned once by syntax; one that writes an impl in a block gets a fragment
 /// under the key `(body, "blocks")`, lowered like an expansion's, whose modules are made
@@ -7808,117 +7823,111 @@ const MAX_BLOCK_DEPTH: u32 = 192;
 /// impl, their members' bodies are bodies. The fragment's own declarations (its outermost
 /// block's module) are given to no module: no name reaches a block from outside it. A body
 /// lowered inside a block's module is scanned in turn: a work list, no recursion.
-fn make_blocks<'a, S: SourceTexts<'a>>(
+fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
     base: &Base<'_, 'a, S>,
     run: &Run<'a, '_, '_>,
     bodies: &[crate::task::BodySrc<'a>],
     call_part: Option<&'a [u8]>,
     scratch: Alloc<'_>,
     deferred_tokens: Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>,
+    parallel: Option<(&P, Bump<'a>)>,
 ) {
-    use crate::expansion_origins::OriginsError;
-
     let alloc = base.alloc;
     let bump = base.bump;
     let mut work: AVec<'_, (crate::task::BodySrc<'a>, u32)> = AVec::with_capacity_in(bodies.len(), scratch);
     work.extend(bodies.iter().map(|&b| (b, 0u32)));
-    while let Some((body, block_depth)) = work.pop() {
-        let nested = blaze_zir::nested::scan(body.text, scratch);
-        // An unbalanced body is the parser's error to report; nothing is read from it.
-        // A block is a module when it holds an item that makes one (its head is made in the
-        // block's module by the ordinary code; front2's `Locals::keep` derives the same module
-        // key with `blocks::block_modules`) or a statement call (what it declares is known
-        // once it is expanded: crate::expanded_blocks), or a local fn, const or static whose
-        // own body writes a block (`NestedItem::body_writes`: the item is then the block
-        // module's, and its body comes back to this loop with the module's items' bodies).
-        if nested.end != blaze_zir::nested::NestedEnd::Whole || !nested.writes() {
-            continue;
+    // The prepared prefix mirrors the bottom of the original LIFO stack. New
+    // children go above it and must all commit before the next prepared sibling.
+    let mut ready = AVec::new_in(scratch);
+    let mut parts = AVec::new_in(scratch);
+    let mut inputs = AVec::new_in(scratch);
+    let (krate, edition, tools, cfg, walked, procs) = (base.key, base.edition, base.root.tools.as_slice(), base.cfg, base.tree, base.expansion_procs());
+    let order = base.sources.attr_order();
+    let context = || LowerCx { krate, tools, edition, cfg, walked, procs, entry: false, harness: false, order };
+    let deferred = deferred_tokens.is_some();
+    while !work.is_empty() {
+        if let Some((par, shared)) = parallel.filter(|_| work.len() - ready.len() >= 4) {
+            // The token streams may refer to the serial allocator. Strip them
+            // before dispatch and retain the original body for lazy token moves.
+            inputs.clear();
+            inputs.extend(work[ready.len()..].iter().map(|&(mut body, depth)| {
+                let with_tokens = deferred || body.tokens.is_some();
+                body.tokens = None;
+                (body, depth, with_tokens)
+            }));
+            let wave = inputs.as_slice();
+            par.map(wave.len(), |i| {
+                let (body, depth, with_tokens) = &wave[i];
+                crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(shared), |arena| {
+                    prepare_block(context(), (body, *depth), call_part, *with_tokens, shared.alloc(), arena.alloc(), shared)
+                        .map(|result| blaze_own::FrameBox::new_in(&Arena::of(shared), result))
+                })
+            }, &mut parts);
+            ready.append(&mut parts);
         }
-        if block_depth >= MAX_BLOCK_DEPTH {
-            run.note(NamesNote::Made { name: crate::blocks::BLOCK_MODULE, at: body.loc, note: MadeNote::TooMany });
-            continue;
-        }
-        let mut copies: AVec<'_, crate::crate_roots::Copied> = AVec::new_in(scratch);
-        let mut synthetic_blocks: AVec<'_, u32> = AVec::new_in(scratch);
-        let rendered = crate::blocks::module_text_with_blocks(body.text, &nested, &mut |c| copies.push(c), &mut synthetic_blocks, scratch);
-        let text: &'a str = bump.alloc_str(&rendered);
-        let call = crate::task::key_of(base.key, body.key, "blocks", "", 0);
-        // Copied tokens keep their indexes in the writing call's input, even when this
-        // body came from another block module on the work list. Remap only their places.
-        let origins = (|| {
-            let of = body.marks.ok_or(OriginsError::Rewritten { what: "a block's module text" })?;
-            let call_part = call_part.ok_or(OriginsError::Unplaced { call })?;
-            let at = crate::expansion_origins::offset_in(of.text, body.text).ok_or(OriginsError::InputNotInText { call })?;
-            let shifted = AVec::from_iter_in(copies.iter().map(|c| crate::crate_roots::Copied { from: at + c.from, ..*c }), scratch);
-            let column_error = |error| OriginsError::Column { call: Some(call), error };
-            let column = crate::crate_roots::remap(of.column, &shifted, scratch).map_err(column_error)?;
-            let mut bytes = AVec::from_slice_in(call_part, scratch);
-            column.write(&mut bytes).map_err(column_error)?;
-            Ok(&*bump.alloc_slice_copy(&bytes))
-        })();
-        let made: &'a ExpansionText<'a> = bump.alloc_val(ExpansionText::new(text, outline(text, base.edition, alloc), origins));
-        let marks = match (body.marks, made.column) {
-            (None, _) => None,
-            (Some(_), Ok(column)) => Some(crate::crate_roots::TextMarks { text, column }),
-            (Some(_), Err(lost)) => {
-                run.note(NamesNote::Expand {
-                    call,
-                    at: Some(body.loc),
-                    note: ExpandNote::RootsLost { macro_name: crate::blocks::BLOCK_MODULE, lost },
-                });
-                continue;
-            }
-        };
-        // A body a macro wrote: the tokens that placed its text move with the same slices, so a
-        // call in the block's module takes its input as the expansion's tokens (bitflags'
-        // `fn all() { .. $crate::__bitflags_expr_safe_attrs!(..) .. }`, written through
-        // `__impl_bitflags!`'s argument). A body outside the text they place is no
-        // expansion's: none. Materialized lazily on first nested call or inner body inside the
-        // block so blocks with only items/impls allocate zero token streams in `home_bump` (rule 11).
-        let moved_tokens: core::cell::OnceCell<Option<crate::nested_input::ExpansionTokens<'a>>> = core::cell::OnceCell::new();
-        let make_moved_tokens = || {
-            *moved_tokens.get_or_init(|| {
-                let of = body.tokens.or_else(|| deferred_tokens.map(|f| f()))?;
-                let at = crate::expansion_origins::offset_in(of.text, body.text)?;
-                let mut shifted: AVec<'_, crate::crate_roots::Copied> = AVec::with_capacity_in(copies.len(), scratch);
-                shifted.extend(copies.iter().map(|c| crate::crate_roots::Copied { from: c.from + at, ..*c }));
-                Some(of.moved(text, &shifted, bump))
-            })
-        };
-        let frag_tokens = if body.tokens.is_some() || deferred_tokens.is_some() {
-            FragmentTokens::LazyOpt(&make_moved_tokens)
+        let (body, block_depth) = work.pop().expect("nonempty DFS stack");
+        let mut prepared = if work.len() < ready.len() {
+            let Some(slot) = ready.pop().expect("prepared DFS prefix") else { continue };
+            Some(blaze_own::FrameBox::into_inner(slot))
         } else {
-            FragmentTokens::None
+            None
         };
-        let fragment = Fragment {
-            module: body.module,
-            owner: call,
-            text,
-            outline: &made.outline,
-            items: None,
-            at: Where::Expansion(body.loc),
-            depth: body.depth,
-            made: false,
-            members_of: None,
-            written: body.written,
-            kept: None,
-            marks,
-            tokens: frag_tokens,
+        // No worker runs while the coordinator commits. Scratch for a small
+        // serial scan and for making child modules can reset after this body.
+        let mut commit = |scratch: Alloc<'_>| {
+            let result = match prepared.take() {
+                Some(result) => Some(result),
+                None => prepare_block(context(), (&body, block_depth), call_part, deferred || body.tokens.is_some(), scratch, scratch, bump),
+            };
+            let PreparedBlock { call, made, marks, copies, synthetic_blocks, mut out } = match result {
+                None => return,
+                Some(Err(note)) => {
+                    run.note(note);
+                    return;
+                }
+                Some(Ok(block)) => block,
+            };
+            let text = made.text;
+            // A body a macro wrote: the tokens that placed its text move with the same slices, so a
+            // call in the block's module takes its input as the expansion's tokens (bitflags'
+            // `fn all() { .. $crate::__bitflags_expr_safe_attrs!(..) .. }`, written through
+            // `__impl_bitflags!`'s argument). A body outside the text they place is no
+            // expansion's: none. Materialized lazily on first nested call or inner body inside the
+            // block so blocks with only items/impls allocate zero token streams in `home_bump` (rule 11).
+            let moved_tokens: core::cell::OnceCell<Option<crate::nested_input::ExpansionTokens<'a>>> = core::cell::OnceCell::new();
+            let make_moved_tokens = || {
+                *moved_tokens.get_or_init(|| {
+                    let of = body.tokens.or_else(|| deferred_tokens.map(|f| f()))?;
+                    let at = crate::expansion_origins::offset_in(of.text, body.text)?;
+                    let mut shifted: AVec<'_, crate::crate_roots::Copied> = AVec::with_capacity_in(copies.len(), scratch);
+                    shifted.extend(copies.iter().map(|c| crate::crate_roots::Copied { from: c.from + at, ..*c }));
+                    Some(of.moved(text, &shifted, bump))
+                })
+            };
+            let frag_tokens = if body.tokens.is_some() || deferred_tokens.is_some() {
+                FragmentTokens::LazyOpt(&make_moved_tokens)
+            } else {
+                FragmentTokens::None
+            };
+            let mods = out.mods_made.as_slice();
+            let place = Made { text, outline: &made.outline, at: Where::Expansion(body.loc), place: At::Expansion(call), dir: body.included_dir, written: body.written, marks, tokens: frag_tokens, synthetic_blocks: &synthetic_blocks };
+            for m in mods.iter() {
+                run.block_places.insert(shard_of_item_key(m.key), m.key, body.place);
+            }
+            let mut child_bodies: AVec<'_, crate::task::BodySrc<'a>> = AVec::new_in(scratch);
+            make_modules(base, run, body.module, mods, place, body.depth, &mut child_bodies, scratch);
+            let next_block_depth = block_depth.saturating_add(1);
+            work.extend(child_bodies.into_iter().map(|b| (b, next_block_depth)));
+            // The outermost block's `mod` declaration: dropped, so the body's module binds nothing.
+            out.decls = DeclsBuilder::new_in(alloc);
+            add_lowered(run, call, At::Expansion(call), out);
+            run.expansions.insert(shard_of_item_key(call), call, Expansion::empty_with(Some(made)));
         };
-        let mut out = lower_in(LowerCx { krate: base.key, tools: &base.root.tools, edition: base.edition, cfg: base.cfg, walked: base.tree, procs: base.expansion_procs(), entry: false, harness: false, order: base.sources.attr_order() }, fragment, scratch, bump);
-        let mods = core::mem::replace(&mut out.mods_made, AVec::new_in(scratch));
-        let place = Made { text, outline: &made.outline, at: Where::Expansion(body.loc), place: At::Expansion(call), dir: body.included_dir, written: body.written, marks, tokens: frag_tokens, synthetic_blocks: &synthetic_blocks };
-        for m in mods.iter() {
-            run.block_places.insert(shard_of_item_key(m.key), m.key, body.place);
+        if let Some((par, _)) = parallel {
+            crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(bump), |s| commit(s.alloc()));
+        } else {
+            commit(scratch);
         }
-        let mut child_bodies: AVec<'_, crate::task::BodySrc<'a>> = AVec::new_in(scratch);
-        make_modules(base, run, body.module, &mods, place, body.depth, &mut child_bodies, scratch);
-        let next_block_depth = block_depth.saturating_add(1);
-        work.extend(child_bodies.into_iter().map(|b| (b, next_block_depth)));
-        // The outermost block's `mod` declaration: dropped, so the body's module binds nothing.
-        out.decls = DeclsBuilder::new_in(alloc);
-        add_lowered(run, call, At::Expansion(call), out);
-        run.expansions.insert(shard_of_item_key(call), call, Expansion::empty_with(Some(made)));
     }
 }
 
@@ -8420,6 +8429,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
         };
         let m_shard = shard_of_item_key(m.key);
         run.made.insert(m_shard, m.key, module);
+        run.made_keys.lock().push(m.key);
         for inner in out.mods_made.iter() {
             work.push((m.key, *inner, fragment_of));
         }
@@ -8514,8 +8524,8 @@ impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Shared
     }
 }
 
-/// Work-stealing cursor for parallel `Par::map` implementations over `blaze-scope`'s three
-/// audited thread-safe parallel sites (`lower_modules`, `expand_batch`, `NamesPart::Scopes`).
+/// Work-stealing cursor for `Par::map` over the audited phases enabled by
+/// [`ResolveOpts::parallel_bump`]. Workers publish each result into its input's slot.
 #[cfg(feature = "parallel")]
 pub struct ParMapWork<'a, F, T> {
     f: *const F,
@@ -8584,11 +8594,12 @@ impl<'a, F: Fn(usize) -> T, T> ParMapWork<'a, F, T> {
     }
 }
 
-#[cfg(all(test, feature = "parallel", feature = "records", feature = "build-script"))]
+#[cfg(all(test, feature = "parallel", feature = "records"))]
 pub(crate) mod parallel_determinism_tests {
     use super::*;
     use crate::crate_scope::resolve_crate_verified_with;
-    use crate::task::Serial;
+    use crate::surface::BlockScopes;
+    use crate::task::{NamesPart, Serial, Stage};
     use blaze_mem::{Frame, LiveAtDrop, Root, RootOpts, Tag};
     use blaze_own::{BumpAlloc, Erased, Headed, Header};
     use blaze_unit_graph::{Implicit, Prelude, StdIs};
@@ -8644,9 +8655,14 @@ pub(crate) mod parallel_determinism_tests {
 
     pub(crate) struct ThreadPar {
         workers: usize,
+        scopes: BlockScopes,
+        reverse: bool,
         in_map: AtomicUsize,
         map_calls: AtomicUsize,
         stage: AtomicUsize,
+        part: AtomicUsize,
+        mapped_stages: AtomicUsize,
+        mapped_parts: AtomicUsize,
         par_waves: AtomicUsize,
         two_call_waves: AtomicUsize,
     }
@@ -8655,36 +8671,29 @@ pub(crate) mod parallel_determinism_tests {
         pub(crate) fn new(workers: usize) -> Self {
             Self {
                 workers,
+                scopes: BlockScopes::Modules,
+                reverse: false,
                 in_map: AtomicUsize::new(0),
                 map_calls: AtomicUsize::new(0),
                 stage: AtomicUsize::new(crate::task::Stage::Try as usize),
+                part: AtomicUsize::new(NamesPart::Walk as usize),
+                mapped_stages: AtomicUsize::new(0),
+                mapped_parts: AtomicUsize::new(0),
                 par_waves: AtomicUsize::new(0),
                 two_call_waves: AtomicUsize::new(0),
             }
         }
     }
 
-    struct RawMap<F, T> {
-        f: *const F,
-        slots: *const UnsafeCell<Option<T>>,
-        len: usize,
-        next: *const AtomicUsize,
-    }
-
-    impl<F, T> Copy for RawMap<F, T> {}
-    impl<F, T> Clone for RawMap<F, T> {
-        fn clone(&self) -> Self {
-            *self
-        }
-    }
-
-    // SAFETY: test-only `ThreadPar` used exclusively with `resolve_crate_verified_with` and a
-    // `TestSharedBump` (`Root`) parallel bump arena; every `par.map` site is thread-safe and each
-    // index `0..len` is claimed exclusively by one thread via `next`.
-    unsafe impl<F, T> Send for RawMap<F, T> {}
-    unsafe impl<F, T> Sync for RawMap<F, T> {}
-
     impl Par for ThreadPar {
+        fn block_scopes(&self) -> BlockScopes {
+            self.scopes
+        }
+
+        fn names_part(&self, part: NamesPart) {
+            self.part.store(part as usize, Ordering::Relaxed);
+        }
+
         fn stage(&self, stage: crate::task::Stage) {
             self.stage.store(stage as usize, Ordering::Relaxed);
         }
@@ -8697,43 +8706,38 @@ pub(crate) mod parallel_determinism_tests {
                 return;
             }
             self.map_calls.fetch_add(1, Ordering::Relaxed);
-            if self.stage.load(Ordering::Relaxed) == crate::task::Stage::Expand as usize {
+            let stage = self.stage.load(Ordering::Relaxed);
+            self.mapped_stages.fetch_or(1 << stage, Ordering::Relaxed);
+            if stage == Stage::Solve as usize {
+                self.mapped_parts.fetch_or(1 << self.part.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            if stage == Stage::Expand as usize {
                 self.par_waves.fetch_add(1, Ordering::Relaxed);
                 if n == 2 {
                     self.two_call_waves.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            if self.reverse {
+                let start = out.len();
+                out.extend((0..n).rev().map(f));
+                out[start..].reverse();
+                return;
+            }
             let slot_root = Root::new(RootOpts::TEST_ARENA).expect("slot root");
             let mut slots: blaze_own::Vec<UnsafeCell<Option<T>>, _> = blaze_own::Vec::with_capacity_in(n, slot_root.shared());
             slots.resize_with(n, || UnsafeCell::new(None));
             let next = AtomicUsize::new(0);
-            let raw = RawMap { f: core::ptr::from_ref(&f), slots: slots.as_ptr(), len: n, next: core::ptr::from_ref(&next) };
-            let raw_ref = &raw;
+            let work = ParMapWork::new(&f, &slots, &next, 1);
             self.in_map.fetch_add(1, Ordering::AcqRel);
             std::thread::scope(|s| {
                 for _ in 0..self.workers {
-                    s.spawn(move || {
-                        let f_ref = unsafe { &*raw_ref.f };
-                        let next_ref = unsafe { &*raw_ref.next };
-                        loop {
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= raw_ref.len {
-                                break;
-                            }
-                            let val = f_ref(idx);
-                            unsafe {
-                                *(*raw_ref.slots.add(idx)).get() = Some(val);
-                            }
-                        }
-                    });
+                    s.spawn(move || work.drain());
                 }
             });
             self.in_map.fetch_sub(1, Ordering::Release);
             out.reserve(n);
             for slot in slots {
-                if let Some(v) = slot.into_inner() {
-                    out.push(v);
-                }
+                out.push(slot.into_inner().expect("worker did not publish its result"));
             }
         }
 
@@ -8866,13 +8870,18 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
         let fixture_erased = Erased::new(&fixture_frame);
         let fixture_bump = fixture_erased.bump();
 
-        // Build a 20-module crate (hits `lower_modules >= 8` and `Cells::scope >= 16`) with
-        // wave-batched declarative macro calls (`>= 4` per wave), nested macro-made modules,
-        // an `include!` inside a batch, and a macro defining `macro_rules! concat` in the same
-        // wave as an eager `concat!` consumer (testing both soundness guards).
+        // Twenty files cross every parallel threshold. A single expansion also
+        // yields enough nested bodies for a wave with deferred token streams.
         let mut file_entries: blaze_own::Vec<(&str, &str), _> = blaze_own::Vec::new_in(h_alloc);
         let mut root_src = blaze_own::String::from_str_in(
             "#![no_core]\n\
+            #[rustc_builtin_macro] macro_rules! include { () => {} }\n\
+            pub mod shared { pub struct Visible; pub(crate) struct Restricted; }\n\
+            macro_rules! write_bodies {\n\
+                ($($name:ident),*) => { $(fn $name() { fn nested() { struct Local($crate::shared::Visible); } })* };\n\
+            }\n\
+            write_bodies!(w0, w1, w2, w3, w4, w5, w6, w7, w8);\n\
+            #[macro_export]\n\
             macro_rules! gen_pair {\n\
                 ($a:ident, $b:ident) => {\n\
                     pub struct $a;\n\
@@ -8912,11 +8921,16 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
             let path: &str = fixture_bump.alloc_str(&path_s);
             let body_s = blaze_own::format_in!(
                 h_alloc,
-                "macro_rules! local_m{i} {{ ($t:ident) => {{ pub struct $t; }}; }}\n\
+                "pub use crate::shared::*;\n\
+                fn hidden() {{}}\n\
+                macro_rules! local_m{i} {{ ($t:ident) => {{ pub struct $t; }}; }}\n\
                 local_m{i}!(Item{i}A);\n\
                 local_m{i}!(Item{i}B);\n\
                 pub enum E{i} {{ V0, V1 }}\n\
-                pub fn f{i}() -> E{i} {{ E{i}::V0 }}\n"
+                pub fn f{i}() -> E{i} {{\n\
+                    fn nested() {{ struct Local; impl Local {{ fn inner() {{}} }} }}\n\
+                    E{i}::V0\n\
+                }}\n"
             );
             let body: &str = fixture_bump.alloc_str(&body_s);
             file_entries.push((path, body));
@@ -8936,60 +8950,87 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
             script: None,
         };
 
-        // Serial baseline (workers = 1).
-        let serial_frame = Frame::new(Tag::Nameres).expect("serial frame");
-        let serial_erased = Erased::new(&serial_frame);
-        let serial_bump = serial_erased.bump();
-        let serial_prepares = Prepares::new_in(serial_bump);
-        let serial = resolve_crate_verified_with(
-            &input,
-            &[],
-            Sysroot::default(),
-            &sources,
-            0,
-            &Serial,
-            serial_prepares,
-            ResolveOpts { write_inner: false, parallel_bump: None, par_workers: 1 },
-            serial_bump,
-        )
-        .expect("serial resolve");
-        let serial_names = crate::names_record::encode(blaze_own::Arena::of(serial_bump), serial.names).expect("serial names record");
-        let serial_items = crate::items_record::encode(serial.names, serial_bump.alloc()).expect("serial items record");
+        fn records<'n: 'b, 'b>(names: &CrateNames<'n>, bump: Bump<'b>) -> (
+            blaze_surface::RecordBytes<'b>, blaze_surface::RecordBytes<'b>,
+            blaze_surface::RecordBytes<'b>, AVec<'b, u8>,
+        ) {
+            use crate::names_cells::{Section, crate_table};
+            let record = crate::names_record::encode(Arena::of(bump), names).expect("names record");
+            let items = crate::items_record::encode(names, bump.alloc()).expect("items record");
+            let held = crate::held_bodies_record::write(names, bump.alloc()).expect("held bodies");
+            let wholes = [(Section::Names, record.as_slice()), (Section::Items, items.as_slice())];
+            let cells = crate_table(names, &record, &items, &wholes, bump).expect("solved cell table");
+            (record, items, held, cells)
+        }
 
-        // Parallel run (4 real OS threads, shared Root-backed Prepares + parallel_bump).
-        let shared_prepares_box = blaze_own::Box::new_in(TestSharedBump::new(512 << 20), h_alloc);
-        let shared_prepares = Prepares::new_in(Bump::of(&*shared_prepares_box));
-        let par_bump_box = blaze_own::Box::new_in(TestSharedBump::new(512 << 20), h_alloc);
-        let par_bump = Bump::of(&*par_bump_box);
-        let par_frame = Frame::new(Tag::Nameres).expect("par frame");
-        let par_erased = Erased::new(&par_frame);
-        let par_bump_local = par_erased.bump();
-        let par = ThreadPar::new(4);
-        let parallel = resolve_crate_verified_with(
-            &input,
-            &[],
-            Sysroot::default(),
-            &sources,
-            0,
-            &par,
-            shared_prepares,
-            ResolveOpts { write_inner: false, parallel_bump: Some(par_bump), par_workers: 4 },
-            par_bump_local,
-        )
-        .expect("parallel resolve");
-        let par_names = crate::names_record::encode(blaze_own::Arena::of(par_bump_local), parallel.names).expect("par names record");
-        let par_items = crate::items_record::encode(parallel.names, par_bump_local.alloc()).expect("par items record");
+        for scopes in [BlockScopes::Modules, BlockScopes::Bodies] {
+            let serial_frame = Frame::new(Tag::Nameres).expect("serial frame");
+            let serial_erased = Erased::new(&serial_frame);
+            let bump = serial_erased.bump();
+            let prepares = Prepares::new_in(bump);
+            // The held-body baseline also checks that four workers without an arena
+            // never receive a map. Reverse locally if that gate ever breaks.
+            let serial = match scopes {
+                BlockScopes::Modules => resolve_crate_verified_with(
+                    &input, &[], Sysroot::default(), &sources, 0, &Serial, prepares,
+                    ResolveOpts::default(), bump,
+                ),
+                BlockScopes::Bodies => {
+                    let driver = ThreadPar { scopes, reverse: true, ..ThreadPar::new(4) };
+                    let result = resolve_crate_verified_with(
+                        &input, &[], Sysroot::default(), &sources, 0, &driver, prepares,
+                        ResolveOpts { write_inner: true, parallel_bump: None, par_workers: 4 }, bump,
+                    );
+                    assert_eq!(driver.map_calls.load(Ordering::Relaxed), 0, "map without a parallel arena");
+                    result
+                }
+            }.expect("serial resolve");
+            assert!(!serial.inner.is_empty());
+            if scopes == BlockScopes::Bodies {
+                assert!(serial.names.bodies.iter().filter(|b| b.writer.is_none()).count() >= 20);
+                assert!(serial.names.bodies.iter().filter(|b| b.writer.is_some()).count() >= 9);
+            }
+            let expected = records(serial.names, bump);
 
-        // Verify all 3 parallel stages (lower_modules, macro wave, Cells::scope) actually ran.
-        assert!(par.map_calls.load(Ordering::Relaxed) >= 3, "expected >= 3 parallel map calls, got {}", par.map_calls.load(Ordering::Relaxed));
-        assert_eq!(&*parallel.record, &*serial.record, "exports record must be byte-identical");
-        assert_eq!(&*par_names, &*serial_names, "names_record must be byte-identical");
-        assert_eq!(&*par_items, &*serial_items, "items_record must be byte-identical");
-        assert_eq!(parallel.names.expansions.len(), serial.names.expansions.len(), "expansion count must match");
-        for (call, s_exp) in serial.names.expansions.iter() {
-            let p_exp = parallel.names.expansions.get(call).expect("missing expansion in parallel run");
-            assert_eq!(p_exp.made.map(|m| m.text), s_exp.made.map(|m| m.text), "expansion text for {call:?} must match");
-            assert_eq!(p_exp.made.and_then(|m| m.origins.ok()), s_exp.made.and_then(|m| m.origins.ok()), "expansion origins for {call:?} must match");
+            for write_inner in [true, false] {
+                for reverse in [true, false] {
+                    // Cold caches and a separate coordinator frame for every schedule.
+                    let shared = blaze_own::Box::new_in(TestSharedBump::new(512 << 20), h_alloc);
+                    let parallel_bump = Bump::of(&*shared);
+                    let frame = Frame::new(Tag::Nameres).expect("parallel frame");
+                    let erased = Erased::new(&frame);
+                    let local = erased.bump();
+                    let par = ThreadPar { scopes, reverse, ..ThreadPar::new(4) };
+                    let got = resolve_crate_verified_with(
+                        &input, &[], Sysroot::default(), &sources, 0, &par, Prepares::new_in(parallel_bump),
+                        ResolveOpts { write_inner, parallel_bump: Some(parallel_bump), par_workers: 4 }, local,
+                    ).expect("parallel resolve");
+                    // A second expansion wave must never mask a missing parallel phase.
+                    for stage in [Stage::Lower, Stage::Decls, Stage::Expand, Stage::Write] {
+                        assert_ne!(par.mapped_stages.load(Ordering::Relaxed) & (1 << stage as usize), 0, "{scopes:?} missed {stage:?}");
+                    }
+                    for part in [NamesPart::Blocks, NamesPart::Scopes] {
+                        assert_ne!(par.mapped_parts.load(Ordering::Relaxed) & (1 << part as usize), 0, "{scopes:?} missed {part:?}");
+                    }
+                    assert_eq!(got.record[..], serial.record[..], "exports");
+                    if write_inner {
+                        assert_eq!(got.inner[..], serial.inner[..], "inner");
+                    } else {
+                        assert!(got.inner.is_empty());
+                    }
+                    let actual = records(got.names, local);
+                    assert_eq!(actual.0[..], expected.0[..], "names");
+                    assert_eq!(actual.1[..], expected.1[..], "items");
+                    assert_eq!(actual.2[..], expected.2[..], "held bodies");
+                    assert_eq!(actual.3[..], expected.3[..], "cell table");
+                    assert_eq!(got.names.expansions.len(), serial.names.expansions.len());
+                    for (call, s_exp) in serial.names.expansions.iter() {
+                        let p_exp = got.names.expansions.get(call).expect("missing expansion");
+                        assert_eq!(p_exp.made.map(|m| m.text), s_exp.made.map(|m| m.text), "expansion text for {call:?}");
+                        assert_eq!(p_exp.made.and_then(|m| m.origins.ok()), s_exp.made.and_then(|m| m.origins.ok()), "origins for {call:?}");
+                    }
+                }
+            }
         }
     }
 

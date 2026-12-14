@@ -12,7 +12,6 @@ use blaze_surface::{Namespace, PathKind};
 use super::entry::input;
 use crate::crate_scope::{Form, Ready, resolve_by_records_in};
 use crate::graph::Sysroot;
-use crate::items_record::{self, ItemsRecord};
 use crate::names::Written;
 use crate::names_record::{self, NamesRecord};
 use crate::resolve::{ExpandNote, NamesNote, SourceTexts, aligned, resolve_crates};
@@ -157,7 +156,6 @@ fn cfg_aliases_pattern_preserves_dollar_crate_and_block_modules() {
         input("app", "/app/src/main.rs", &[("core", 0), ("cfg_aliases", 1)]),
     ];
     let bump = super::SyncFrame::leaked();
-    let g = blaze_own::testing::heap().alloc();
     let names = resolve_crates(&crates, Sysroot::default(), &FILES, &Serial, bump)
         .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
 
@@ -168,7 +166,7 @@ fn cfg_aliases_pattern_preserves_dollar_crate_and_block_modules() {
     let app = names.krate(2);
 
     // `__cfg_aliases_matcher__` must be lowered with `dollar_crate == Some(cfg_aliases_key)`.
-    let (matcher_key, matcher_src) = app
+    let matcher = app
         .tables
         .macros
         .iter()
@@ -176,7 +174,7 @@ fn cfg_aliases_pattern_preserves_dollar_crate_and_block_modules() {
         .map(|(&k, &m)| (k, m))
         .expect("__cfg_aliases_matcher__ must be lowered in app");
     assert_eq!(
-        matcher_src.dollar_crate,
+        matcher.1.dollar_crate,
         Some(cfg_aliases_key),
         "__cfg_aliases_matcher__ must carry dollar_crate = Some(cfg_aliases)"
     );
@@ -195,18 +193,25 @@ fn cfg_aliases_pattern_preserves_dollar_crate_and_block_modules() {
     }
 
     // `items_record` round-trips `dollar_crate`.
-    let items_bytes = aligned(&items_record::encode_with(app, &names, g).expect("encode items_record"), bump);
-    let irec = ItemsRecord::open(items_bytes, g).expect("open items_record");
-    let row = irec.macro_row(matcher_key).expect("macro_row").expect("matcher row present");
-    assert_eq!(row.dollar_crate, Some(cfg_aliases_key), "items_record must round-trip dollar_crate");
-    let round_src = irec
-        .macro_src(matcher_key, &|what| match what {
-            items_record::TextOf::Expansion { call } => app.expansions.get(&call).and_then(|e| e.made.map(|m| m.text)),
-            items_record::TextOf::File { index, .. } => app.files.get(usize::try_from(index).ok()?).map(|f| f.text),
-        })
-        .expect("macro_src")
-        .expect("matcher macro_src present");
-    assert_eq!(round_src.dollar_crate, Some(cfg_aliases_key), "items_record::macro_src must round-trip dollar_crate");
+    #[cfg(feature = "records")]
+    {
+        use crate::items_record::{self, ItemsRecord};
+
+        let g = blaze_own::testing::heap().alloc();
+        let matcher_key = matcher.0;
+        let items_bytes = aligned(&items_record::encode_with(app, &names, g).expect("encode items_record"), bump);
+        let irec = ItemsRecord::open(items_bytes, g).expect("open items_record");
+        let row = irec.macro_row(matcher_key).expect("macro_row").expect("matcher row present");
+        assert_eq!(row.dollar_crate, Some(cfg_aliases_key), "items_record must round-trip dollar_crate");
+        let round_src = irec
+            .macro_src(matcher_key, &|what| match what {
+                items_record::TextOf::Expansion { call } => app.expansions.get(&call).and_then(|e| e.made.map(|m| m.text)),
+                items_record::TextOf::File { index, .. } => app.files.get(usize::try_from(index).ok()?).map(|f| f.text),
+            })
+            .expect("macro_src")
+            .expect("matcher macro_src present");
+        assert_eq!(round_src.dollar_crate, Some(cfg_aliases_key), "items_record::macro_src must round-trip dollar_crate");
+    }
 }
 
 #[test]

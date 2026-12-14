@@ -430,6 +430,8 @@ enum Slot<N> {
 /// A module's own text or one call's expansion: its textual-scope slots in text order.
 struct Frag<'a, N> {
     module: ModId,
+    /// Expansion depth, zero for a module's own text.
+    depth: u32,
     /// The fragment and position of the call it is the expansion of; `None` for a module's text.
     up: Option<(FragId, u32)>,
     slots: AVec<'a, (u32, Slot<N>)>,
@@ -587,6 +589,8 @@ struct Module<'a, N> {
     glob_cells: AVec<'a, CellId>,
     /// Its macro calls (its text's and its expansions'), by item id.
     calls: AVec<'a, ItemId>,
+    /// All earlier calls have grown permanently. New calls only append.
+    first_ungrown: usize,
     /// Its calls whose expansion is not in yet: its growth.
     growth: u32,
     /// Its own text.
@@ -617,6 +621,13 @@ struct Module<'a, N> {
     /// `#[macro_use]` (the module tree; what a `macro_rules!` walk out of a child enters).
     /// `None` when the facts hold no declarations of it.
     lines: Option<AVec<'a, (ItemKey, bool)>>,
+}
+
+impl<N> Module<'_, N> {
+    /// Calls can grow out of order, so this suffix may still contain grown calls.
+    fn growth_candidates(&self) -> &[ItemId] {
+        &self.calls[self.first_ungrown..]
+    }
 }
 
 /// Where a module of the crate is answered from (edit.rs, the one-group solve).
@@ -1611,6 +1622,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 edges: ABTreeMap::new_in(alloc),
                 glob_cells: AVec::new_in(alloc),
                 calls: AVec::new_in(alloc),
+                first_ungrown: 0,
                 growth: 0,
                 text: FragId::MAX,
                 mod_line: None,
@@ -1672,6 +1684,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             edges: ABTreeMap::new_in(alloc),
             glob_cells: AVec::new_in(alloc),
             calls: AVec::new_in(alloc),
+            first_ungrown: 0,
             growth: 0,
             text: FragId::MAX,
             mod_line: None,
@@ -2046,7 +2059,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // The fragment's expansion depth: a call written at the crate's effective
         // `recursion_limit` or deeper is an error, not a call (the old core's `CallState::TooDeep`).
         let depth: u32 = match up {
-            Some((u, _)) => self.depth(u).saturating_add(1),
+            Some((u, _)) => self.frags[u as usize].depth.saturating_add(1),
             None => 0,
         };
         let deep = depth >= self.recursion_limit && self.plant != CellPlant::NoRecursionLimit;
@@ -2139,6 +2152,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let textual_empty = !slots.iter().any(|(_, s)| !matches!(s, Slot::Mod(_, false)));
         self.frags.push(Frag {
             module: m,
+            depth,
             up,
             slots,
             prev_live: AVec::new_in(self.alloc),
@@ -2490,7 +2504,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let m = it.module;
         let waiters = core::mem::replace(&mut it.waiters, AVec::new_in(self.alloc));
         let textual_waiters = core::mem::replace(&mut it.textual_waiters, AVec::new_in(self.alloc));
-        self.modules[m as usize].growth -= 1;
+        let module = &mut self.modules[m as usize];
+        module.growth -= 1;
+        while module.first_ungrown < module.calls.len() && self.items[module.calls[module.first_ungrown] as usize].grown {
+            module.first_ungrown += 1;
+        }
         for &w in waiters.iter() {
             self.wake(w);
         }
@@ -2694,6 +2712,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             edges: ABTreeMap::new_in(alloc),
             glob_cells: AVec::new_in(alloc),
             calls: AVec::new_in(alloc),
+            first_ungrown: 0,
             growth: 0,
             text: FragId::MAX,
             mod_line: None,
@@ -3082,8 +3101,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 // reference's wait relation). Under a guess a call of the group adds nothing.
                 let brought = matches!(acc, Some(Value::Found(..) | Value::Ambiguous(..)));
                 if self.plant != CellPlant::CallsNoGrowth && !(ns == Namespace::Macros && brought) {
-                    for k in 0..self.modules[m as usize].calls.len() {
-                        let j = self.modules[m as usize].calls[k];
+                    for &j in self.modules[m as usize].growth_candidates() {
                         if skip == Skip::Call(j) || matches!(skip, Skip::Growth | Skip::Weak) || self.items[j as usize].grown || guess.is_some_and(|g| g.items.contains_key(&j)) {
                             continue;
                         }
@@ -3707,17 +3725,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// The first call of `m` not grown yet that may still write (not `me`, not one of a group
     /// under a guess, where a call adds nothing).
     fn growing(&self, m: ModId, me: ItemId, guess: Option<&Guess<'a>>) -> Option<ItemId> {
-        self.modules[m as usize].calls.iter().copied().find(|&j| j != me && !self.items[j as usize].grown && !guess.is_some_and(|g| g.items.contains_key(&j)))
-    }
-
-    /// Expansion depth of fragment `f` (0 for a module's own text).
-    fn frag_depth(&self, mut f: FragId) -> u32 {
-        let mut d = 0u32;
-        while let Some((up, _)) = usize::try_from(f).ok().and_then(|i| self.frags.get(i)).and_then(|fr| fr.up) {
-            d = d.saturating_add(1);
-            f = up;
-        }
-        d
+        self.modules[m as usize].growth_candidates().iter().copied().find(|&j| {
+            j != me && !self.items[j as usize].grown && !guess.is_some_and(|g| g.items.contains_key(&j))
+        })
     }
 
     /// Compares two `(frag, pos)` locations within one module in canonical expanded source order
@@ -3726,8 +3736,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         if a.0 == b.0 {
             return a.1.cmp(&b.1);
         }
-        let da = self.frag_depth(a.0);
-        let db = self.frag_depth(b.0);
+        let da = self.frags[a.0 as usize].depth;
+        let db = self.frags[b.0 as usize].depth;
         let mut ca = da;
         let mut cb = db;
         while ca > cb {
@@ -3765,7 +3775,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         let me_pos = usize::try_from(me).ok().and_then(|i| self.items.get(i)).map(|it| (it.at, it.pos))?;
         let root_mod = usize::try_from(self.root).ok().and_then(|i| self.modules.get(i))?;
-        root_mod.calls.iter().copied().find(|&j| {
+        root_mod.growth_candidates().iter().copied().find(|&j| {
             if j == me || guess.is_some_and(|g| g.items.contains_key(&j)) {
                 return false;
             }
@@ -4979,11 +4989,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         expand_batch: &dyn Fn(&[(ItemKey, Def)]),
         order: &[u32],
     ) -> Result<(), CellError> {
+        // read_fragment queues every import and non-deep call as it is created.
+        // Waiters re-enter through wake. Explicit test seeds share the same ordered
+        // sets, so pop_next_item still breaks ties by item id in either direction.
         for &i in order {
-            self.enqueue_item(i);
-        }
-        for i in 0..u32::try_from(self.items.len()).unwrap_or(u32::MAX) {
-            self.enqueue_item(i);
+            if self.is_undecided_node(Node::Item(i), self.cells.len(), self.items.len()) {
+                self.enqueue_item(i);
+            }
         }
         let transparent = |call: ItemKey, def: ItemKey| facts.call_textual_transparent(call, def);
         self.turn(&transparent, &mut |c: &mut Cells<'a, N>, batch: &[ItemId]| c.expand_calls(facts, expand_batch, batch))
@@ -5260,7 +5272,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     && let Ok(mi) = usize::try_from(m)
                     && let Some(module) = self.modules.get(mi)
                 {
-                    let has_call = module.calls.iter().any(|&j| {
+                    let has_call = module.growth_candidates().iter().any(|&j| {
                         usize::try_from(j).ok().is_some_and(|ix| {
                             ix < items_len && !self.items[ix].grown && self.items[ix].outcome.is_none() && !self.items[ix].deep
                         })
@@ -5274,7 +5286,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 if let Ok(mi) = usize::try_from(m)
                     && let Some(module) = self.modules.get(mi)
                 {
-                    for &j in module.calls.iter() {
+                    for &j in module.growth_candidates() {
                         if let Ok(ix) = usize::try_from(j)
                             && ix < items_len
                             && !self.items[ix].grown

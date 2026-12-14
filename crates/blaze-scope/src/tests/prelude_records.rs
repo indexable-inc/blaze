@@ -70,6 +70,7 @@ fn input(name: &'static str, root: &'static str, implicit: Implicit) -> CrateInp
         features: &[],
         deps: &[],
         cfg: &[],
+        #[cfg(feature = "build-script")]
         script: None,
     }
 }

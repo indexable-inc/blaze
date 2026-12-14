@@ -251,6 +251,7 @@ fn prim_input(name: &'static str, root: &'static str, deps: &'static [(&'static 
         features: &[],
         deps,
         cfg: &[],
+        #[cfg(feature = "build-script")]
         script: None,
     }
 }

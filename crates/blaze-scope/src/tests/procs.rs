@@ -264,6 +264,7 @@ fn a_proc_macro_without_a_runner_resolves_and_is_not_run() {
 /// to a foreign fn rewrites it into a top-level `#[link_name = "..."] fn ...;` without wrapping
 /// it in another `extern` block. Both `items_record::foreign_abi`, `items_record::call_foreign_abi`,
 /// and the encoded `ItemsRecord` must record `Some("C")`.
+#[cfg(feature = "records")]
 #[test]
 fn attr_proc_macro_inside_extern_block_keeps_foreign_abi() {
     const PM: &str = "\

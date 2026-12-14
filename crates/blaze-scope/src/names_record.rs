@@ -1360,6 +1360,7 @@ mod sizing_tests {
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
@@ -1424,6 +1425,7 @@ mod sizing_tests {
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
@@ -1484,6 +1486,7 @@ mod sizing_tests {
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");

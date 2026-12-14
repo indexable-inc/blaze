@@ -10,7 +10,7 @@
 //!
 //! A block's textual scope goes out of the body at the body's place in its module's sequence
 //! (Reference `macro.decl.scope.textual`): the crate solve counts that place once
-//! ([`Cells::textual_len_at`], kept beside the body: `crate::resolve::HeldBody::cut`), and the
+//! ([`Cells::textual_cuts`], kept beside the body: `crate::resolve::HeldBody::cut`), and the
 //! body solve reads the module's finished sequence cut there ([`Cells::body_cuts`]), as it reads
 //! a `mod` child's cut by its mark.
 
@@ -180,7 +180,7 @@ impl<'a> EnumNames<&'a str> for LoggedEnums<'_, 'a> {
 /// members), where each outermost block's body is written, and each outermost block's cut of
 /// its module's textual sequence.
 pub(crate) struct BodyTree<'r, 'a> {
-    /// Every module the body's blocks made so far (and the expansions in them), for the rounds.
+    /// Append the body's made ancestors and blocks, then expansions since the buffer's length.
     pub(crate) made: &'r dyn Fn(&mut AVec<'a, ItemKey>),
     /// Whether a module is one the body's blocks made: read from its text.
     pub(crate) members: &'r dyn Fn(ItemKey) -> bool,
@@ -247,10 +247,11 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     c.run(facts, expand, &[]).map_err(Unwritten::Run)?;
     // The body's blocks, then the modules their expansions make, round by round.
     let mut rounds = 0u32;
+    let mut discovered = AVec::new_in(alloc);
     loop {
-        let mut extra: AVec<'a, ItemKey> = AVec::new_in(alloc);
-        (tree.made)(&mut extra);
-        extra.retain(|k| !c.by_key.contains_key(k));
+        let seen = discovered.len();
+        (tree.made)(&mut discovered);
+        let extra = c.unloaded(&mut discovered[seen..]);
         if extra.is_empty() {
             break;
         }
@@ -258,9 +259,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
         if rounds > MOST_ROUNDS {
             return Err(Unwritten::Rounds);
         }
-        extra.sort_unstable();
-        extra.dedup();
-        let (_, outside) = c.load_more_reading(facts, &extra, tree.places, tree.members).map_err(Unwritten::Load)?;
+        let (_, outside) = c.load_more_reading(facts, extra, tree.places, tree.members).map_err(Unwritten::Load)?;
         c.pend(outside.iter().copied());
         c.fill_macro_use_children();
         c.run(facts, expand, &[]).map_err(Unwritten::Run)?;
@@ -294,70 +293,116 @@ pub(crate) struct BodyCells<'a> {
     pub(crate) made_outside: usize,
 }
 
+/// One open fragment and its next slot and cut in the grouped walk.
+struct CutFrame {
+    frag: FragId,
+    slot: usize,
+    query: usize,
+    count: u32,
+}
+
 impl<N: crate::Name> Cells<'_, N> {
-    /// The length of a module's textual sequence (its scope's `textual`, as write.rs `scope`
-    /// flattens it) before the place `pos` of the fragment `owner` (the module's own text, or a
-    /// call's expansion in it, by the call's key): what a body written there sees of the
-    /// module's `macro_rules!` (`BodySrc::place`, read as [`Cells::line_of`] reads a block's:
-    /// every entry at or before `pos` is before the body). `None` when the fragment is not read
-    /// here, or a `#[macro_use]` child before the place has no sequence here.
-    pub(crate) fn textual_len_at(&self, owner: ItemKey, pos: u32) -> Option<u32> {
-        let target = match self.by_key.get(&owner) {
-            Some(&m) => self.modules.get(m as usize)?.text,
-            None => {
-                let &j = self.call_ids.get(&owner)?;
-                self.items.get(j as usize)?.expansion?
-            }
-        };
-        if target == FragId::MAX {
-            return None;
+    /// Count the flattened textual sequence through each requested position (including
+    /// equal slots). Walk a module once, even when another module carries its definitions
+    /// out through `#[macro_use]`. Only expansions inherit the enclosing prefix.
+    pub(super) fn textual_cuts(&self, at: &[(ItemKey, u32)], cuts: &mut AVec<'_, ((ItemKey, u32), u32)>) {
+        if at.is_empty() {
+            return;
         }
-        let module = self.frags.get(target as usize)?.module;
-        let start = self.modules.get(module as usize)?.text;
-        if start == FragId::MAX {
-            return None;
-        }
-        let mut count: u32 = 0;
-        let mut stack: AVec<'_, (FragId, usize)> = AVec::new_in(self.alloc);
-        stack.push((start, 0));
-        while let Some(&(f, si)) = stack.last() {
-            let next = self.frags.get(f as usize)?.slots.get(si).copied();
-            if f == target && next.is_none_or(|(at, _)| at > pos) {
-                return Some(count);
-            }
-            let Some((_, slot)) = next else {
-                stack.pop();
-                continue;
+        let mut queries: AVec<'_, (FragId, u32, usize)> = AVec::with_capacity_in(at.len(), self.alloc);
+        for (i, &(owner, pos)) in at.iter().enumerate() {
+            let f = match self.by_key.get(&owner) {
+                Some(&m) => self.modules[m as usize].text,
+                None => {
+                    let Some(&j) = self.call_ids.get(&owner) else { continue };
+                    let Some(expansion) = self.items[j as usize].expansion else { continue };
+                    expansion
+                }
             };
-            if let Some(top) = stack.last_mut() {
-                top.1 += 1;
+            if f != FragId::MAX {
+                queries.push((f, pos, i));
             }
-            match slot {
-                Slot::Rules(_, def, _) => {
-                    if matches!(def.kind, DefKind::Macro(_)) {
-                        count += 1;
+        }
+        queries.sort_unstable();
+        let mut lengths: AVec<'_, Option<u32>> = AVec::new_in(self.alloc);
+        lengths.resize(at.len(), None);
+
+        let enter = |frag: FragId, count: u32| CutFrame { frag, slot: 0, query: queries.partition_point(|q| q.0 < frag), count };
+        let mut stack: AVec<'_, CutFrame> = AVec::new_in(self.alloc);
+        // Enter with an unknown total and publish it only on normal exit. A missing
+        // record invalidates the rest of every active module, but earlier cuts stand.
+        let mut totals: HashMap<ModId, Option<u32>, Alloc<'_>> = HashMap::new_in(self.alloc);
+        for &(target, _, _) in queries.iter() {
+            let module = self.frags[target as usize].module;
+            let root = self.modules[module as usize].text;
+            if root == FragId::MAX || totals.contains_key(&module) {
+                continue;
+            }
+            totals.insert(module, None);
+            stack.clear();
+            stack.push(enter(root, 0));
+            while let Some(frame) = stack.last_mut() {
+                let frag = &self.frags[frame.frag as usize];
+                let next = frag.slots.get(frame.slot).copied();
+                while let Some(&(f, pos, i)) = queries.get(frame.query) {
+                    if f != frame.frag || next.is_some_and(|(p, _)| p <= pos) {
+                        break;
                     }
+                    lengths[i] = Some(frame.count);
+                    frame.query += 1;
                 }
-                Slot::Mod(_, false) => {}
-                Slot::Mod(child, true) => {
-                    let c = self.modules.get(child as usize)?;
-                    if c.foreign || c.unread {
-                        continue;
+                let Some((_, slot)) = next else {
+                    let count = frame.count;
+                    stack.pop();
+                    if frag.up.is_none() {
+                        totals.insert(frag.module, Some(count));
+                        if let Some(parent) = stack.last_mut() {
+                            parent.count += count;
+                        }
+                    } else if let Some(parent) = stack.last_mut() {
+                        parent.count = count;
                     }
-                    if c.text != FragId::MAX {
-                        stack.push((c.text, 0));
-                    } else {
-                        let r = self.recorded_textual.get(&child)?;
-                        count += u32::try_from(r.defs.len()).ok()?;
+                    continue;
+                };
+                frame.slot += 1;
+                match slot {
+                    Slot::Rules(_, def, _) => {
+                        if matches!(def.kind, DefKind::Macro(_)) {
+                            frame.count += 1;
+                        }
                     }
-                }
-                Slot::Call(j) => {
-                    if let Some(e) = self.items.get(j as usize).and_then(|it| it.expansion) {
-                        stack.push((e, 0));
+                    Slot::Mod(_, false) => {}
+                    Slot::Mod(child, true) => {
+                        let c = &self.modules[child as usize];
+                        if c.foreign || c.unread {
+                            continue;
+                        }
+                        if c.text == FragId::MAX {
+                            let Some(r) = self.recorded_textual.get(&child) else { break };
+                            let Ok(len) = u32::try_from(r.defs.len()) else { break };
+                            frame.count += len;
+                        } else if let Some(&total) = totals.get(&child) {
+                            let Some(len) = total else { break };
+                            frame.count += len;
+                        } else {
+                            totals.insert(child, None);
+                            stack.push(enter(c.text, 0));
+                        }
+                    }
+                    Slot::Call(j) => {
+                        if let Some(e) = self.items.get(j as usize).and_then(|it| it.expansion) {
+                            let count = frame.count;
+                            stack.push(enter(e, count));
+                        }
                     }
                 }
             }
         }
-        None
+        // Recover the caller's canonical place order, omitting unread and unknown cuts.
+        for (&place, &len) in at.iter().zip(lengths.iter()) {
+            if let Some(len) = len {
+                cuts.push((place, len));
+            }
+        }
     }
 }

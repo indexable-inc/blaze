@@ -243,6 +243,7 @@ macro_rules! declare { ($name:ident) => { const $name: u8 = 1; }; }
 
 /// The Reference, "Macros by example", "Hygiene": `$crate` names the crate defining the macro.
 /// Both roots bind `T`, so a lost mark gives a successful lookup of the wrong definition.
+#[cfg(feature = "records")]
 #[test]
 fn dollar_crate_in_a_copied_field_names_the_defining_crate() {
     use crate::crate_roots::{RootsLost, TextMarks, column_in};
