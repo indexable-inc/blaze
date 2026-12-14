@@ -37,7 +37,8 @@ blaze-hex.workspace = true
 # Item-layer keys (`blaze_id::ItemKey`, `CrateItemKey`).
 blaze-id.workspace = true
 # Domain-separated BLAKE3 `Hasher` and `ContentId` (without `data`/`roots`/`radix`/`rng`/`meter`).
-blaze-ids = { path = "../blaze-ids", default-features = false }
+# The standalone bootstrap graph also compiles blaze-ids' fuse and many modules.
+blaze-ids = { path = "../blaze-ids", default-features = false, features = ["radix", "rng"] }
 # Impl bucket shapes and trait marks (`SelfShape`, `trait_mark`).
 blaze-impls.workspace = true
 # Verified LIR function views and errors.
