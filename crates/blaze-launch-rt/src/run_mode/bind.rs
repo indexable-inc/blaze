@@ -12,7 +12,8 @@
 //!    - [`LauncherOwn<B>`] intercepts `__dso_handle`, `pthread_create` (so every user thread
 //!      announces its birth to `threads.rs` and the sampler), `_Unwind_RaiseException` (Unix,
 //!      restores `span_exit` shadow frames before libunwind walks the stack), and Linux
-//!      `dl_iterate_phdr` (backtraces).
+//!      `dl_iterate_phdr` (backtraces). On Windows ARM64 it owns `atexit` for the
+//!      lifetime of the guest entry, including guest std's FLS unload hook.
 //!    - [`ObservedBind<B>`] layers zero-touch telemetry wrappers (`malloc`, `calloc`, `realloc`,
 //!      `free`, `read`, `write`, `close`, `connect`, `getenv`, `pthread_mutex_lock`) on top of
 //!      `B`, emitting lock-free 64-byte events into `crate::telemetry` with zero overhead when
@@ -83,6 +84,13 @@ impl core::error::Error for BindError {}
 
 /// How a run binds a C name no record of the program defines.
 pub trait Bind {
+    /// Permit the run to place PE compiler leaves before process lookup.
+    /// A restricted binder must retain authority over every name it refuses.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_builtins(&self) -> bool {
+        false
+    }
+
     /// Optional runtime-owned interception checked BEFORE `native_lib` and [`Bind::address`].
     fn intercept(&mut self, _name: &str) -> Option<u64> {
         None
@@ -99,6 +107,11 @@ pub trait Bind {
 pub struct Dlsym;
 
 impl Bind for Dlsym {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_builtins(&self) -> bool {
+        true
+    }
+
     fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
         // On pure-JIT Linux GNU runs (no guest native `.so`), bind glibc `libc_nonshared.a`
         // wrappers against `GUEST_DSO_HANDLE` BEFORE `dlsym(RTLD_DEFAULT, ...)` so an exported
@@ -414,6 +427,11 @@ impl<B: Bind> Bind for LauncherOwn<B> {
             }
         }
         self.inner.intercept(name)
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_builtins(&self) -> bool {
+        self.inner.arm64_builtins()
     }
 
     fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {

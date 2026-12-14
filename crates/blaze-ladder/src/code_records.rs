@@ -222,8 +222,9 @@ impl fmt::Display for NotEmitting {
 
 impl Builder {
     /// A baseline, single-threaded Windows ARM64 guest with an entry lifetime
-    /// bounded by the in-process runner. The caller must exclude escaping code,
-    /// callbacks and threads, and disable tier-up, OSR and boot images.
+    /// bounded by the in-process runner. Unwinding guests require the checked
+    /// Rust ARM64 SEH personality and must catch panics before returning to the
+    /// host. Exclude escaping code, callbacks and threads, tier-up and boot images.
     pub fn for_windows_hosted(mut self) -> Option<Self> {
         self.settings.windows_hosted_tls = true;
         self.windows_hosted_tls().then_some(self)
@@ -233,7 +234,6 @@ impl Builder {
         self.settings.windows_hosted_tls
             && self.isa.os == Os::Windows
             && self.isa.arch == Arch::Arm64
-            && self.settings.panic == PanicStrategy::Abort
             && matches!(self.tier, TierName::Fast | TierName::Reference)
     }
 
