@@ -28,7 +28,7 @@ use blaze_native::image::{Image, Region};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{String, Vec};
 
-use crate::bytes;
+use crate::bytes::{self, u64_of, up, usize_of};
 use crate::eh_out::EhSections;
 use crate::error::ExportError;
 use crate::input::{DEFAULT_PRODUCER, ElfLinkMode, Platform};
@@ -147,7 +147,7 @@ impl ElfArch {
 
 pub(crate) const EHDR: u64 = 64;
 pub(crate) const PHDR: u64 = 56;
-const ELF_IDENT: [u8; 16] = *b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0";
+pub(crate) const ELF_IDENT: [u8; 16] = *b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0";
 /// Every program header at the most: PHDR, INTERP, NOTE, up to six LOADs (text, const, data,
 /// native text, native data, meta), DYNAMIC, TLS, GNU_RELRO, GNU_EH_FRAME, GNU_STACK.
 const MAX_PHDRS: u64 = 14;
@@ -195,7 +195,7 @@ pub(crate) const DT_RELASZ: u64 = 8;
 pub(crate) const DT_RELAENT: u64 = 9;
 pub(crate) const DT_STRSZ: u64 = 10;
 pub(crate) const DT_SYMENT: u64 = 11;
-const DT_SONAME: u64 = 14;
+pub(crate) const DT_SONAME: u64 = 14;
 const DT_DEBUG: u64 = 21;
 const DT_INIT_ARRAY: u64 = 25;
 const DT_INIT_ARRAYSZ: u64 = 27;
@@ -203,8 +203,8 @@ pub(crate) const DT_FLAGS: u64 = 30;
 pub(crate) const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 pub(crate) const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
 pub(crate) const DF_BIND_NOW: u64 = 0x8;
-const DF_STATIC_TLS: u64 = 0x10;
-const DF_1_NOW: u64 = 0x1;
+pub(crate) const DF_STATIC_TLS: u64 = 0x10;
+pub(crate) const DF_1_NOW: u64 = 0x1;
 /// `DF_1_NOW | DF_1_PIE`.
 const DF_1: u64 = DF_1_NOW | 0x0800_0000;
 /// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
@@ -229,20 +229,23 @@ pub const R_X86_64_RELATIVE: u64 = 8;
 pub const R_X86_64_GOTPCREL: u64 = 9;
 pub const R_X86_64_TPOFF64: u64 = 18;
 pub const R_X86_64_TLSDESC: u64 = 36;
-/// `STB_GLOBAL << 4 | STT_FUNC`.
-const GLOBAL_FUNC: u8 = 0x12;
-const STB_GLOBAL: u8 = 1;
-const STB_WEAK: u8 = 2;
-const STT_NOTYPE: u8 = 0;
-const STT_OBJECT: u8 = 1;
-const STT_FUNC: u8 = 2;
 
-const SHDR: u64 = 64;
+pub(crate) const STB_GLOBAL: u8 = 1;
+pub(crate) const STB_WEAK: u8 = 2;
+pub(crate) const STT_NOTYPE: u8 = 0;
+pub(crate) const STT_OBJECT: u8 = 1;
+pub(crate) const STT_FUNC: u8 = 2;
+const GLOBAL_FUNC: u8 = (STB_GLOBAL << 4) | STT_FUNC;
+
+pub(crate) const SHDR: u64 = 64;
+pub(crate) const SYM: u64 = 24;
+pub(crate) const RELA: u64 = 24;
+const RELA_BYTES: usize = RELA as usize;
 const SHN_LORESERVE: u64 = 0xff00;
-const SHT_PROGBITS: u32 = 1;
-const SHT_STRTAB: u32 = 3;
-const SHF_WRITE: u64 = 0x1;
-const SHF_ALLOC: u64 = 0x2;
+pub(crate) const SHT_PROGBITS: u32 = 1;
+pub(crate) const SHT_STRTAB: u32 = 3;
+pub(crate) const SHF_WRITE: u64 = 0x1;
+pub(crate) const SHF_ALLOC: u64 = 0x2;
 const SHF_MERGE: u64 = 0x10;
 const SHF_STRINGS: u64 = 0x20;
 const SHSTRTAB: &[u8] = b"\0.comment\0.shstrtab\0";
@@ -279,17 +282,51 @@ fn elf_sysv_hash(name: &[u8]) -> u32 {
     h
 }
 
-fn shdr(out: &mut Vec<u8>, name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64, align: u64, entsize: u64) using alloc: Alloc<'_> {
+pub(crate) fn sym(out: &mut Vec<u8>, name: u32, info: u8, shndx: u16, value: u64) using alloc: Alloc<'_> {
     bytes::u32(out, name);
-    bytes::u32(out, kind);
-    bytes::u64(out, flags);
-    bytes::u64(out, addr);
-    bytes::u64(out, offset);
-    bytes::u64(out, size);
-    bytes::u32(out, 0); // sh_link
-    bytes::u32(out, 0); // sh_info
-    bytes::u64(out, align);
-    bytes::u64(out, entsize);
+    bytes::u8(out, info);
+    bytes::u8(out, 0); // STV_DEFAULT
+    bytes::u16(out, shndx);
+    bytes::u64(out, value);
+    bytes::u64(out, 0); // st_size unknown
+}
+
+/// One Elf64_Rela. Preserve the addend's bits for both signed offsets and addresses.
+pub(crate) fn rela(at: u64, info: u64, addend: u64) -> [u8; RELA_BYTES] {
+    let mut row = [0; RELA_BYTES];
+    bytes::set64(&mut row, 0, at);
+    bytes::set64(&mut row, 8, info);
+    bytes::set64(&mut row, 16, addend);
+    row
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shdr {
+    pub name: u32,
+    pub kind: u32,
+    pub flags: u64,
+    pub addr: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub link: u32,
+    pub info: u32,
+    pub align: u64,
+    pub entsize: u64,
+}
+
+impl Shdr {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) using alloc: Alloc<'_> {
+        bytes::u32(out, self.name);
+        bytes::u32(out, self.kind);
+        bytes::u64(out, self.flags);
+        bytes::u64(out, self.addr);
+        bytes::u64(out, self.offset);
+        bytes::u64(out, self.size);
+        bytes::u32(out, self.link);
+        bytes::u32(out, self.info);
+        bytes::u64(out, self.align);
+        bytes::u64(out, self.entsize);
+    }
 }
 
 pub(crate) const LIBC: &str = "libc.so.6";
@@ -388,20 +425,8 @@ fn tls_root_offset_for_template(arch: ElfArch, c_memsz: u64, align: u64) -> u64 
     }
 }
 
-fn up(n: u64, to: u64) -> u64 {
-    (n + to - 1) & !(to - 1)
-}
-
-fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
-    u64::try_from(n).map_err(|_| ExportError::TooLarge { what, len: u64::MAX })
-}
-
 fn u32_of(n: usize, what: &'static str) -> Result<u32, ExportError> {
     u32::try_from(n).map_err(|_| ExportError::TooLarge { what, len: u64::try_from(n).unwrap_or(u64::MAX) })
-}
-
-fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
-    usize::try_from(n).map_err(|_| ExportError::TooLarge { what, len: n })
 }
 
 pub(crate) fn phdr(out: &mut Vec<u8>, kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64) using alloc: Alloc<'_> {
@@ -831,7 +856,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let native_sym_base = 1u64 + u64_of(kept.len(), "ELF symbol count")?;
     if !is_static_pie {
         dynsym_at = 0;
-        meta.extend_from_slice(&[0u8; 24]);
+        meta.extend_from_slice(&[0u8; SYM as usize]);
         let mut dynstr = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         dynstr.push(0);
         needed_libc = u32_of(dynstr.len(), "DT_STRTAB offset")?;
@@ -867,12 +892,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             };
             // `Elf64_Sym`: st_name, st_info, st_other, st_shndx (SHN_UNDEF), st_value, st_size.
             let info = if import.weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
-            bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
-            bytes::u8(&mut meta, info);
-            bytes::u8(&mut meta, 0);
-            bytes::u16(&mut meta, 0);
-            bytes::u64(&mut meta, 0);
-            bytes::u64(&mut meta, 0);
+            sym(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?, info, 0, 0);
             dynstr.extend_from_slice(import.name.as_bytes());
             dynstr.push(0);
         }
@@ -880,12 +900,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         if let Some(m) = native {
             for imp in m.imports.iter() {
                 let bind = if imp.weak { STB_WEAK } else { STB_GLOBAL };
-                bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
-                bytes::u8(&mut meta, (bind << 4) | STT_NOTYPE);
-                bytes::u8(&mut meta, 0);
-                bytes::u16(&mut meta, 0);
-                bytes::u64(&mut meta, 0);
-                bytes::u64(&mut meta, 0);
+                sym(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?, (bind << 4) | STT_NOTYPE, 0, 0);
                 dynstr.extend_from_slice(imp.name);
                 dynstr.push(0);
             }
@@ -896,12 +911,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let export_sym_base = 1usize + kept.len();
         for exp in exports {
             let sym_kind = if exp.is_func { STT_FUNC } else { STT_OBJECT };
-            bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
-            bytes::u8(&mut meta, (STB_GLOBAL << 4) | sym_kind);
-            bytes::u8(&mut meta, 0); // STV_DEFAULT
-            bytes::u16(&mut meta, 1); // non-zero defined section index (relocated by DSO load base)
-            bytes::u64(&mut meta, exp.at);
-            bytes::u64(&mut meta, 0);
+            sym(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?, (STB_GLOBAL << 4) | sym_kind, 1, exp.at);
             dynstr.extend_from_slice(exp.name.as_bytes());
             dynstr.push(0);
         }
@@ -958,7 +968,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // once, then write 24-byte `Elf64_Rela` entries into disjoint slices in parallel via `runner`.
     const RELA_BLOCK: usize = 512;
     let num_fblocks = prog_fixups.len().div_ceil(RELA_BLOCK);
-    let mut block_counts = LinearGuard::new(Vec::<Result<(usize, usize), ExportError>>::from_elem(Ok((0, 0)), num_fblocks), move |v| v.drop_with(alloc));
+    let mut block_counts = LinearGuard::new(Vec::<Result<(usize, usize), ExportError>>::from_elem(
+        Err(ExportError::IncompleteWorker { what: "ELF relocation count" }), num_fblocks,
+    ), move |v| v.drop_with(alloc));
     runner.for_each_chunk_mut(block_counts.as_mut_slice(), 1, |start_b, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let b = start_b + k;
@@ -989,6 +1001,15 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             })();
         }
     });
+    // Every program fixup produces exactly one relative or bind row. Bound both
+    // prefix sums and the native rows before multiplying any count by the stride.
+    let rela_start_usize = meta.len();
+    let rela_end = prog_fixups.len().checked_add(native_rel_len)
+        .and_then(|n| n.checked_add(native_other_len))
+        .and_then(|n| n.checked_mul(RELA_BYTES))
+        .and_then(|n| n.checked_add(rela_start_usize))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or(ExportError::TooLarge { what: "ELF relocation table", len: u64::MAX })?;
     let mut rel_splits = LinearGuard::new(Vec::<usize>::with_capacity(num_fblocks + 1), move |v| v.drop_with(alloc));
     let mut bind_splits = LinearGuard::new(Vec::<usize>::with_capacity(num_fblocks + 1), move |v| v.drop_with(alloc));
     rel_splits.push(0);
@@ -999,18 +1020,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let (rc, bc) = res?;
         prog_rel_total += rc;
         prog_bind_total += bc;
-        rel_splits.push(prog_rel_total * 24);
-        bind_splits.push(prog_bind_total * 24);
+        rel_splits.push(prog_rel_total * RELA_BYTES);
+        bind_splits.push(prog_bind_total * RELA_BYTES);
     }
     drop(block_counts);
     let relative = u64_of(prog_rel_total + native_rel_len, "DT_RELACOUNT")?;
-    let total_rela_entries = prog_rel_total + native_rel_len + prog_bind_total + native_other_len;
-    let rela_start_usize = meta.len();
-    resize_zero(&mut meta, rela_start_usize + total_rela_entries * 24);
+    resize_zero(&mut meta, rela_end);
 
     if prog_rel_total > 0 {
         let mut done = LinearGuard::new(Vec::<Option<Result<(), ExportError>>>::from_elem(None, num_fblocks), move |v| v.drop_with(alloc));
-        let rel_bytes = prog_rel_total * 24;
+        let rel_bytes = prog_rel_total * RELA_BYTES;
         if let Some(rel_region) = meta.get_mut(rela_start_usize..rela_start_usize + rel_bytes) {
             runner.map_splits_mut(rel_region, rel_splits.as_slice(), done.as_mut_slice(), |b, slice| {
                 let lo = b * RELA_BLOCK;
@@ -1029,20 +1048,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                             }
                         };
                         if let Some(target) = target_opt {
-                            if let Some(cell) = slice.get_mut(pos..pos + 24) {
-                                cell[0..8].copy_from_slice(&f.at.to_le_bytes());
-                                cell[8..16].copy_from_slice(&rel_relative.to_le_bytes());
-                                cell[16..24].copy_from_slice(&target.to_le_bytes());
-                            }
-                            pos += 24;
+                            slice[pos..pos + RELA_BYTES].copy_from_slice(&rela(f.at, rel_relative, target));
+                            pos += RELA_BYTES;
                         }
                     }
                 }
                 Ok(())
             });
         }
-        for res in done.iter().copied().flatten() {
-            res?;
+        for &res in done.iter() {
+            res.ok_or(ExportError::IncompleteWorker { what: "ELF relative relocations" })??;
         }
     }
     let fn_got_rela_at = if laid.fn_got_count == 0 {
@@ -1060,11 +1075,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             FixTo::Bind { import } => usize::try_from(import).ok()
                 .and_then(|idx| direct_of_slice.get(idx).copied().flatten()).is_some(),
         }).count();
-        let first_rela = rel_splits[block] + before * 24;
-        let rel_cells = &meta[rela_start_usize..rela_start_usize + prog_rel_total * 24];
+        let first_rela = rel_splits[block] + before * RELA_BYTES;
+        let rel_cells = &meta[rela_start_usize..rela_start_usize + prog_rel_total * RELA_BYTES];
         for k in 0..laid.fn_got_count {
-            let at = first_rela + k * 24;
-            let cell = rel_cells.get(at..at + 24).ok_or(invalid)?;
+            let at = first_rela + k * RELA_BYTES;
+            let cell = rel_cells.get(at..at + RELA_BYTES).ok_or(invalid)?;
             let got = laid.fn_got_at + 8 * usize_to_u64(k);
             if bytes::get64(cell, 0) != got || bytes::get64(cell, 8) != rel_relative {
                 return Err(ExportError::Remeasured {
@@ -1074,18 +1089,14 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         }
         meta_off + rela_at + usize_to_u64(first_rela)
     };
-    let cur_rela = rela_start_usize + prog_rel_total * 24;
+    let cur_rela = rela_start_usize + prog_rel_total * RELA_BYTES;
     #[cfg(feature = "native")]
     let mut cur_rela = cur_rela;
     #[cfg(feature = "native")]
     if let Some(m) = native {
         for &(at, target) in m.relative.iter() {
-            if let Some(cell) = meta.get_mut(cur_rela..cur_rela + 24) {
-                cell[0..8].copy_from_slice(&at.to_le_bytes());
-                cell[8..16].copy_from_slice(&rel_relative.to_le_bytes());
-                cell[16..24].copy_from_slice(&target.to_le_bytes());
-            }
-            cur_rela += 24;
+            meta[cur_rela..cur_rela + RELA_BYTES].copy_from_slice(&rela(at, rel_relative, target));
+            cur_rela += RELA_BYTES;
         }
     }
     if relative != 0 && plant::on(Plant::CorruptRelocAddend) {
@@ -1095,7 +1106,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     }
     if prog_bind_total > 0 {
         let mut done = LinearGuard::new(Vec::<Option<Result<(), ExportError>>>::from_elem(None, num_fblocks), move |v| v.drop_with(alloc));
-        let bind_bytes = prog_bind_total * 24;
+        let bind_bytes = prog_bind_total * RELA_BYTES;
         if let Some(bind_region) = meta.get_mut(cur_rela..cur_rela + bind_bytes) {
             runner.map_splits_mut(bind_region, bind_splits.as_slice(), done.as_mut_slice(), |b, slice| {
                 let lo = b * RELA_BLOCK;
@@ -1114,20 +1125,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(import) });
                             };
                             let sym = u64::from(row) + 1;
-                            if let Some(cell) = slice.get_mut(pos..pos + 24) {
-                                cell[0..8].copy_from_slice(&f.at.to_le_bytes());
-                                cell[8..16].copy_from_slice(&((sym << 32) | kind).to_le_bytes());
-                                cell[16..24].copy_from_slice(&0u64.to_le_bytes());
-                            }
-                            pos += 24;
+                            slice[pos..pos + RELA_BYTES].copy_from_slice(&rela(f.at, (sym << 32) | kind, 0));
+                            pos += RELA_BYTES;
                         }
                     }
                 }
                 Ok(())
             });
         }
-        for res in done.iter().copied().flatten() {
-            res?;
+        for &res in done.iter() {
+            res.ok_or(ExportError::IncompleteWorker { what: "ELF bind relocations" })??;
         }
         #[cfg(feature = "native")]
         { cur_rela += bind_bytes; }
@@ -1135,26 +1142,17 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     #[cfg(feature = "native")]
     if let Some(m) = native {
         for r in m.other.iter() {
-            if let Some(cell) = meta.get_mut(cur_rela..cur_rela + 24) {
-                cell[0..8].copy_from_slice(&r.at.to_le_bytes());
-                match r.kind {
-                    ElfRelaKind::Import { import, addend, got } => {
-                        let kind = if got && addend == 0 { rel_glob_dat } else { rel_abs64 };
-                        let sym = native_sym_base + u64::from(import);
-                        cell[8..16].copy_from_slice(&((sym << 32) | kind).to_le_bytes());
-                        cell[16..24].copy_from_slice(&addend.to_le_bytes());
-                    }
-                    ElfRelaKind::TlsDesc { offset } => {
-                        cell[8..16].copy_from_slice(&rel_tlsdesc.to_le_bytes());
-                        cell[16..24].copy_from_slice(&offset.to_le_bytes());
-                    }
-                    ElfRelaKind::TlsTpRel { offset } => {
-                        cell[8..16].copy_from_slice(&rel_tls_tprel.to_le_bytes());
-                        cell[16..24].copy_from_slice(&offset.to_le_bytes());
-                    }
+            let (info, addend) = match r.kind {
+                ElfRelaKind::Import { import, addend, got } => {
+                    let kind = if got && addend == 0 { rel_glob_dat } else { rel_abs64 };
+                    let sym = native_sym_base + u64::from(import);
+                    ((sym << 32) | kind, addend.cast_unsigned())
                 }
-            }
-            cur_rela += 24;
+                ElfRelaKind::TlsDesc { offset } => (rel_tlsdesc, offset),
+                ElfRelaKind::TlsTpRel { offset } => (rel_tls_tprel, offset),
+            };
+            meta[cur_rela..cur_rela + RELA_BYTES].copy_from_slice(&rela(r.at, info, addend));
+            cur_rela += RELA_BYTES;
         }
     }
     let rela_len = u64_of(meta.len(), "meta offset")? - rela_at;
@@ -1268,7 +1266,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             dyn_entries.extend_from_slice(&[
                 (DT_RELA, meta_at + rela_at),
                 (DT_RELASZ, rela_len),
-                (DT_RELAENT, 24),
+                (DT_RELAENT, RELA),
                 (DT_RELACOUNT, relative),
             ]);
         }
@@ -1296,10 +1294,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             (DT_STRTAB, meta_at + dynstr_at),
             (DT_SYMTAB, meta_at + dynsym_at),
             (DT_STRSZ, dynstr_len),
-            (DT_SYMENT, 24),
+            (DT_SYMENT, SYM),
             (DT_RELA, meta_at + rela_at),
             (DT_RELASZ, rela_len),
-            (DT_RELAENT, 24),
+            (DT_RELAENT, RELA),
             (DT_RELACOUNT, relative),
             (DT_FLAGS, dt_flags),
             (DT_FLAGS_1, dt_flags_1),
@@ -1405,15 +1403,24 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let final_len = usize_of(total_file_len, "ELF final length")?;
 
     let mut section_headers = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
-    shdr(&mut section_headers, 0, 0, 0, 0, 0, 0, 0, 0);
-    shdr(&mut section_headers, SHSTR_COMMENT_OFF, SHT_PROGBITS, SHF_MERGE | SHF_STRINGS, 0, comment_off, comment_len, 1, 1);
-    shdr(&mut section_headers, SHSTR_SHSTRTAB_OFF, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_len, 1, 0);
-    if let Some(name_off) = debug_line_shname {
-        shdr(&mut section_headers, name_off, SHT_PROGBITS, 0, 0, debug_line_off, debug_line_len, 1, 0);
+    let mut section = |s: Shdr| s.write(&mut section_headers);
+    section(Shdr::default());
+    section(Shdr {
+        name: SHSTR_COMMENT_OFF, kind: SHT_PROGBITS, flags: SHF_MERGE | SHF_STRINGS,
+        offset: comment_off, size: comment_len, align: 1, entsize: 1, ..Shdr::default()
+    });
+    section(Shdr {
+        name: SHSTR_SHSTRTAB_OFF, kind: SHT_STRTAB, offset: shstrtab_off, size: shstrtab_len, align: 1, ..Shdr::default()
+    });
+    if let Some(name) = debug_line_shname {
+        section(Shdr { name, kind: SHT_PROGBITS, offset: debug_line_off, size: debug_line_len, align: 1, ..Shdr::default() });
     }
-    for (sec, &name_off) in laid.placed_sections.iter().zip(custom_shname.iter()) {
+    for (sec, &name) in laid.placed_sections.iter().zip(custom_shname.iter()) {
         let flags = SHF_ALLOC | if sec.writable { SHF_WRITE } else { 0 };
-        shdr(&mut section_headers, name_off, SHT_PROGBITS, flags, sec.at, sec.at, sec.len, u64::from(sec.align), 0);
+        section(Shdr {
+            name, kind: SHT_PROGBITS, flags, addr: sec.at, offset: sec.at, size: sec.len,
+            align: u64::from(sec.align), ..Shdr::default()
+        });
     }
     let written_total = shoff + u64_of(section_headers.len(), "ELF section headers")?;
     if written_total != total_file_len {
@@ -1544,4 +1551,52 @@ pub(crate) fn matches_patch_image(image: &[u8], arch: ElfArch, expected_build_id
         && bytes::get32(note, 8) == NT_GNU_BUILD_ID
         && note[12..16] == *b"GNU\0"
         && note[16..32] == expected_build_id
+}
+
+/// Confirm that file offsets are also virtual addresses for every fixed text slot.
+/// Both PIE modes use the same zero-based RX load and mapped GNU build-ID note.
+pub(crate) fn patch_text_matches(image: &[u8], text_at: u64, text_len: u64) -> bool {
+    let Some(end) = text_at.checked_add(text_len) else { return false };
+    let page = match bytes::rd_u16(image, 18) {
+        Some(EM_AARCH64) => PAGE,
+        Some(EM_X86_64) => PAGE_X86_64,
+        _ => return false,
+    };
+    let Some(mapped_end) = end.checked_next_multiple_of(page) else { return false };
+    let Some(count) = bytes::rd_u16(image, 56) else { return false };
+    if text_at != TEXT_AT || u64::from(count) > MAX_PHDRS {
+        return false;
+    }
+    let start = EHDR as usize;
+    let Some(table) = image.get(start..start + usize::from(count) * PHDR as usize) else { return false };
+    let mut note = false;
+    let mut text = false;
+    for row in table.chunks_exact(PHDR as usize) {
+        let offset = bytes::get64(row, 8);
+        let addr = bytes::get64(row, 16);
+        let filesz = bytes::get64(row, 32);
+        let memsz = bytes::get64(row, 40);
+        match bytes::get32(row, 0) {
+            PT_NOTE => {
+                if note || offset != NOTE_AT || addr != NOTE_AT || filesz != NOTE_LEN || memsz != NOTE_LEN
+                    || bytes::get32(row, 4) != PF_R || bytes::get64(row, 48) != 4
+                {
+                    return false;
+                }
+                note = true;
+            }
+            PT_LOAD if offset == 0 => {
+                if text || addr != 0 || bytes::get32(row, 4) != (PF_R | PF_X)
+                    || end > filesz || filesz != memsz || filesz > usize_to_u64(image.len())
+                    || bytes::get64(row, 48) != page
+                {
+                    return false;
+                }
+                text = true;
+            }
+            PT_LOAD if !text || offset < mapped_end || addr < mapped_end => return false,
+            _ => {}
+        }
+    }
+    note && text
 }

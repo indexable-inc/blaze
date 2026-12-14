@@ -29,7 +29,7 @@
 //! header, ELF's first load), which the loader slides as a whole. The layout's bytes depend on
 //! nothing but its input: no map order, no machine.
 
-use blaze_code::a64::{self, ADRP, B_OR_BL, BLR, BR_X16, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, up, write32};
+use blaze_code::a64::{self, ADRP, B_OR_BL, BLR, BR_X16, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, write32};
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
@@ -40,6 +40,7 @@ use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, Vec, with_bran
 use blaze_tier::record::stencil::{StencilDigest, stencil_digest};
 use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
+use crate::bytes::up;
 use crate::error::ExportError;
 use crate::icf::{self, DataDedupPlan, IcfStats};
 use crate::input::{Data, DataPlace, InitStatic, Platform, Profile, SectionStatic, Tier};
@@ -192,20 +193,87 @@ pub(crate) fn dedup_imports(imports: &mut CapVec<Import<'_>>) {
     dedup_by(imports, |later, kept| later.symbol == kept.symbol);
 }
 
+/// Headroom within each function's own slot, independent of any overflow arena.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SlotPadding {
+    None,
+    Pow2 { min_bytes: u32 },
+    HeadroomPercent { percent: u16, min_bytes: u32 },
+}
+
+impl SlotPadding {
+    /// Capacity in bytes before applying any stronger record alignment. Compact
+    /// slots expose only the code itself. Unrepresentable sizes return `None`.
+    pub fn capacity(self, len: u64) -> Option<u64> {
+        match self {
+            Self::None => Some(len),
+            Self::Pow2 { min_bytes } => pow2_capacity(len, u64::from(min_bytes)),
+            Self::HeadroomPercent { percent, min_bytes } => {
+                // Widen before multiplying so that only the final size can overflow.
+                let extra = (u128::from(len) * u128::from(percent)).div_ceil(100);
+                let need = len.checked_add(u64::try_from(extra).ok()?)?;
+                need.max(u64::from(min_bytes)).checked_next_multiple_of(CODE_ALIGN_BYTES)
+            }
+        }
+    }
+}
+
 /// Space reserved in a full image for subsequent code-only patches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct IncrementalLayoutConfig {
+    /// Reserve an overflow arena and one redirectable GOT entry per function.
     pub enabled: bool,
     pub min_slot_cap: u64,
     pub overflow_pool_bytes: u64,
+    /// Explicit home slot sizes. Without this policy, arena builds use
+    /// `min_slot_cap` and compact builds can fold identical functions.
+    pub fixed_padding: Option<SlotPadding>,
 }
 
 impl IncrementalLayoutConfig {
-    pub const COMPACT: Self = Self { enabled: false, min_slot_cap: 0, overflow_pool_bytes: 0 };
-    pub const PADDED: Self = Self { enabled: true, min_slot_cap: 64, overflow_pool_bytes: 0 };
+    pub const COMPACT: Self = Self {
+        enabled: false, min_slot_cap: 0, overflow_pool_bytes: 0, fixed_padding: None,
+    };
+    pub const PADDED: Self = Self { enabled: true, min_slot_cap: 64, ..Self::COMPACT };
 
-    fn slot_capacity(self, len: u64) -> u64 {
-        if self.enabled { padded_slot_capacity(len, self.min_slot_cap) } else { len }
+    /// One independently replaceable slot per function, without a pool or local GOT.
+    pub const fn padded_fixed(padding: SlotPadding) -> Self {
+        Self { fixed_padding: Some(padding), ..Self::COMPACT }
+    }
+
+    fn independent_slots(self) -> bool {
+        self.enabled || self.fixed_padding.is_some()
+    }
+
+    fn slot_alignment(self, record: RecordView<'_>) -> u64 {
+        if self.independent_slots() {
+            CODE_ALIGN_BYTES.max(1u64 << record.code_align())
+        } else {
+            CODE_ALIGN_BYTES
+        }
+    }
+
+    // The saturating parallel prefix sum rejects oversized capacities before
+    // emission. Arena homes must also fit a redirect stub.
+    fn slot_capacity(self, record: RecordView<'_>) -> u64 {
+        let len = usize_to_u64(record.code().len());
+        let capacity = match self.fixed_padding {
+            Some(SlotPadding::None) if !self.enabled => return len,
+            Some(padding) => padding.capacity(len),
+            None if self.enabled => pow2_capacity(len, self.min_slot_cap),
+            None => return len,
+        };
+        capacity.and_then(|n| {
+            let need = if self.enabled { n.max(STUB_LEN) } else { n };
+            need.checked_next_multiple_of(self.slot_alignment(record))
+        }).unwrap_or(u64::MAX)
+    }
+
+    // An empty independent body still needs a distinct address. Keep the gap
+    // outside the advertised capacity of an unpadded slot.
+    fn placement_bytes(self, record: RecordView<'_>) -> u64 {
+        let cap = self.slot_capacity(record);
+        if cap == 0 && self.independent_slots() { CODE_ALIGN_BYTES } else { cap }
     }
 }
 
@@ -1998,13 +2066,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     }
 }
 
-#[inline]
-fn align_up_u64(offset: u64, align: u64) -> u64 {
-    let a = align.max(1);
-    let rem = offset % a;
-    if rem == 0 { offset } else { offset.saturating_add(a - rem) }
-}
-
 /// Returns `true` when `m` contains a trap (`traps() > 0` or an AArch64 `brk` instruction) and has
 /// no normal return (`ret`/`retaa`/`retab`) or tail-call branch (`b`/`br`), identifying noreturn
 /// panic/trap stubs that belong in the cold tail.
@@ -2805,7 +2866,7 @@ fn bolt_order_members<R: ExportRunner>(
                     continue;
                 };
                 let code_len = usize_to_u64(m.code().len());
-                let bytes = align_up_u64(code_len, CODE_ALIGN_BYTES).max(CODE_ALIGN_BYTES);
+                let bytes = up(code_len, CODE_ALIGN_BYTES).max(CODE_ALIGN_BYTES);
                 let mut f = MemberFlags::EMPTY;
                 let start_flag = m.is_made_start();
                 if start_flag {
@@ -3367,9 +3428,8 @@ pub(crate) fn reloc_kind_tag(kind: RelocKind) -> u64 {
     }
 }
 
-/// Oversized capacities saturate so layout and overflow allocation can refuse them.
-pub(crate) fn padded_slot_capacity(len: u64, min_slot_cap: u64) -> u64 {
-    len.saturating_mul(2).max(min_slot_cap.max(16)).checked_next_power_of_two().unwrap_or(u64::MAX)
+fn pow2_capacity(len: u64, min_slot_cap: u64) -> Option<u64> {
+    len.checked_mul(2)?.max(min_slot_cap).max(CODE_ALIGN_BYTES).checked_next_power_of_two()
 }
 
 pub(crate) fn fill_traps(bytes: &mut [u8], is_x86_64: bool) {
@@ -3749,8 +3809,8 @@ impl<'id> TextEmitPlan<'id> {
         self.unique_placed.len()
     }
 
-    pub(crate) fn slot_capacity(&self, len: u64) -> u64 {
-        self.incremental.slot_capacity(len)
+    pub(crate) fn slot_capacity(&self, record: RecordView<'_>) -> u64 {
+        self.incremental.slot_capacity(record)
     }
 
     pub(crate) fn tls_indices_at(&self) -> u64 {
@@ -3782,11 +3842,14 @@ impl<'id> TextEmitPlan<'id> {
             what: "partition code member", len: u64::from(index),
         })?;
         let len = m.record.code().len();
-        let capacity = self.slot_capacity(usize_to_u64(len));
+        let capacity = self.slot_capacity(m.record);
         let capacity = usize::try_from(capacity)
             .map_err(|_| ExportError::TooLarge { what: "partition code slot", len: capacity })?;
-        let slot = dst.get_mut(start..start + capacity).ok_or(ExportError::TooLarge {
-            what: "partition code slot", len: usize_to_u64(start + capacity),
+        let end = start.checked_add(capacity).ok_or(ExportError::TooLarge {
+            what: "partition code slot", len: u64::MAX,
+        })?;
+        let slot = dst.get_mut(start..end).ok_or(ExportError::TooLarge {
+            what: "partition code slot", len: usize_to_u64(end),
         })?;
         let (code, padding) = slot.split_at_mut(len);
         let indices = self.indices.view();
@@ -3829,7 +3892,7 @@ impl<'id> TextEmitPlan<'id> {
             let mut room = SLAB;
             for &(idx, _) in &functions[first..end] {
                 let member = &members[to_idx(idx)];
-                let cap = self.slot_capacity(usize_to_u64(member.record.code().len()));
+                let cap = self.slot_capacity(member.record);
                 let cap = usize::try_from(cap)
                     .map_err(|_| ExportError::TooLarge { what: "text worker buffer", len: cap })?;
                 room = room.max(cap);
@@ -3853,8 +3916,9 @@ impl<'id> TextEmitPlan<'id> {
             let mut base = 0;
             let mut filled = 0;
             for &(index, at) in &functions[ranges[part].clone()] {
-                let len = members[to_idx(index)].record.code().len();
-                let cap = self.slot_capacity(usize_to_u64(len)) as usize;
+                let cap = self.slot_capacity(members[to_idx(index)].record);
+                let cap = usize::try_from(cap)
+                    .map_err(|_| ExportError::TooLarge { what: "text worker buffer", len: cap })?;
                 if filled != 0 && at - base + cap > slab.len() {
                     writer.write_slice_at(text_at + usize_to_u64(base), &slab[..filled])
                         .map_err(EmitError::Storage)?;
@@ -4110,8 +4174,8 @@ fn plan_a64_veneers(
     let mut chunk_bytes = 0u64;
     for u_idx in 0..u_len {
         let member_idx = to_idx(unique_placed[u_idx].0);
-        let code_len = u64::try_from(members[member_idx].record.code().len()).unwrap_or(u64::MAX);
-        let aligned_len = up(incremental.slot_capacity(code_len), CODE_ALIGN_BYTES);
+        let record = members[member_idx].record;
+        let aligned_len = up(incremental.placement_bytes(record), incremental.slot_alignment(record));
         if chunk_bytes > 0 && chunk_bytes.saturating_add(aligned_len) > A64_VENEER_CHUNK_BYTES {
             chunk_ranges.push((chunk_start, u_idx));
             chunk_start = u_idx;
@@ -4149,14 +4213,14 @@ fn plan_a64_veneers(
         for (c, &(u_start, u_end)) in chunk_ranges.iter().enumerate() {
             for item in &mut unique_placed[u_start..u_end] {
                 let member_idx = item.0;
-                let code_len = u64::try_from(members[to_idx(member_idx)].record.code().len()).unwrap_or(u64::MAX);
-                let aligned = up(text_at + cursor, CODE_ALIGN_BYTES) - text_at;
+                let record = members[to_idx(member_idx)].record;
+                let aligned = up(text_at + cursor, incremental.slot_alignment(record)) - text_at;
                 let at = text_at + aligned;
                 let aligned_usize = usize::try_from(aligned)
                     .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
                 *item = (member_idx, aligned_usize);
                 home[to_idx(member_idx)] = at;
-                cursor = aligned + incremental.slot_capacity(code_len);
+                cursor = aligned + incremental.placement_bytes(record);
             }
             let isl = c + 1;
             if island_count[isl] > 0 {
@@ -4327,8 +4391,21 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     let t_order = runner.now_ns();
     let n = members.len();
     let page = plan.page;
+    let mut stronger_alignment = false;
     let mut by_symbol = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
     for (i, member) in members.iter().enumerate() {
+        if incremental.fixed_padding.is_some() {
+            let record = member.record;
+            if member.tier.is_some() && record.is_x86_64() != is_x86_64 {
+                return Err(ExportError::UnsupportedPlatform);
+            }
+            if !is_x86_64 && !record.code().len().is_multiple_of(4) {
+                return Err(ExportError::TooLarge {
+                    what: "unaligned AArch64 code slot", len: usize_to_u64(record.code().len()),
+                });
+            }
+        }
+        stronger_alignment |= incremental.slot_alignment(member.record) > CODE_ALIGN_BYTES;
         if member.record.position_slots() != 0 {
             return Err(ImageError::UnresolvedPosition { symbol: member.symbol, row: member.record.position_slot(0) }.into());
         }
@@ -4356,7 +4433,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         plan_datum_sections(data, by_target.as_slice(), init_plan)?,
         move |v| { with alloc = alloc { v.free(); } },
     );
-    let data_dedup_plan = (!incremental.enabled).then(|| {
+    let data_dedup_plan = (!incremental.independent_slots()).then(|| {
         LinearGuard::new(
             icf::dedup_readonly_data(
                 data,
@@ -4369,7 +4446,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         )
     });
     let data_dedup = data_dedup_plan.as_deref();
-    let (rep, icf_stats) = if incremental.enabled {
+    let (rep, icf_stats) = if incremental.independent_slots() {
         let mut ids = CapVec::with_capacity(n);
         for i in 0..n {
             ids.push(to_u32(i));
@@ -4397,18 +4474,34 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos)
                 && let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx)))
             {
-                let code_len = usize_to_u64(m.record.code().len());
-                *slot = if incremental.enabled { incremental.slot_capacity(code_len) } else { up(code_len, 16) };
+                *slot = incremental.placement_bytes(m.record)
+                    .checked_next_multiple_of(CODE_ALIGN_BYTES).unwrap_or(u64::MAX);
             }
         }
     });
     let mut aligned_offsets = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
-    let total_aligned = parallel_prefix_sum_u64(aligned_sizes.as_slice(), aligned_offsets.as_mut_slice(), runner);
+    let first_at = plan.text_at.checked_next_multiple_of(CODE_ALIGN_BYTES)
+        .filter(|&at| at <= IMAGE_LIMIT)
+        .ok_or(ExportError::TooLarge { what: "text start", len: plan.text_at })?;
+    let total_aligned = if stronger_alignment {
+        // Only over-aligned records require an address-dependent prefix. This
+        // path has no folded aliases. Keep the gap outside each slot's capacity.
+        let mut cursor = first_at;
+        for (pos, &idx) in order_slice.iter().enumerate() {
+            let align = incremental.slot_alignment(members[to_idx(idx)].record);
+            cursor = cursor.checked_next_multiple_of(align).unwrap_or(u64::MAX);
+            aligned_offsets[pos] = cursor - first_at;
+            cursor = cursor.saturating_add(aligned_sizes[pos]);
+        }
+        cursor - first_at
+    } else {
+        parallel_prefix_sum_u64(aligned_sizes.as_slice(), aligned_offsets.as_mut_slice(), runner)
+    };
     LinearGuard::dismiss(aligned_sizes).free();
-    if total_aligned > IMAGE_LIMIT.saturating_sub(up(plan.text_at, 16)) {
+    if total_aligned > IMAGE_LIMIT.saturating_sub(first_at) {
         return Err(ExportError::TooLarge { what: "the function slots", len: total_aligned });
     }
-    let first_pad = up(plan.text_at, 16) - plan.text_at;
+    let first_pad = first_at - plan.text_at;
 
     // Parallel `pos_home` for every unique position, then parallel `Placed` for every position.
     let mut pos_home = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
@@ -4448,7 +4541,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
 
     let mut home = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
     let mut unique_placed = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
-    let mut text_cursor = if incremental.enabled { first_pad + total_aligned } else { 0 };
+    let mut text_cursor = if incremental.independent_slots() { first_pad + total_aligned } else { 0 };
     for (pos, (&i, &r_u32)) in order.iter().zip(rep.iter()).enumerate() {
         let r = to_idx(r_u32);
         let at = pos_home.get(r).copied().unwrap_or(0);
@@ -4460,7 +4553,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             let aligned_usize = usize::try_from(aligned)
                 .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
             unique_placed.push((i, aligned_usize));
-            if !incremental.enabled {
+            if !incremental.independent_slots() {
                 text_cursor = aligned + placed[pos].len;
             }
         }
@@ -4630,7 +4723,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             &mut veneers,
         )?;
         if let Some(&(i, rel_off)) = unique_placed.last() {
-            let len = incremental.slot_capacity(usize_to_u64(members[to_idx(i)].record.code().len()));
+            let len = incremental.slot_capacity(members[to_idx(i)].record);
             let end = usize_to_u64(rel_off).saturating_add(len);
             fns_text_len = usize::try_from(end)
                 .map_err(|_| ExportError::TooLarge { what: "the code region", len: end })?;
@@ -4840,13 +4933,13 @@ const SLOT_TABLE_CHECKSUM_DOMAIN: &str = "blaze-export slot table blzslt01";
 
 /// Canonical magic header for serialized [`SlotTable`] binaries (`BLZSLT01`).
 pub const SLOT_TABLE_MAGIC: &[u8; 8] = b"BLZSLT01";
-const SLOT_TABLE_VERSION: u32 = 4;
+const SLOT_TABLE_VERSION: u32 = 5;
 const SLOT_TABLE_FLAG_HAS_META: u32 = 1;
 const SLOT_TABLE_FLAG_INCREMENTAL_PADDED: u32 = 2;
 const SLOT_TABLE_HEADER_LEN: usize = 364;
 const SLOT_TABLE_CHECKSUM_LEN: usize = 32;
 const SLOT_ENTRY_WIRE_LEN: usize = 162;
-const SLOT_META_WIRE_LEN: usize = 106;
+const SLOT_META_WIRE_LEN: usize = 110;
 const GOT_SLOT_WIRE_LEN: usize = 33;
 const DATA_HOME_WIRE_LEN: usize = 41;
 const TLS_SYM_WIRE_LEN: usize = 32;
@@ -5006,9 +5099,9 @@ pub struct SlotEntry {
     pub symbol: Symbol,
     /// Image/file offset inside `__TEXT,__text`.
     pub at: u64,
-    /// Original code byte length of this function in the baseline image.
+    /// Current active code length, excluding trap padding.
     pub code_len: u64,
-    /// Total aligned slot capacity in bytes (distance to next unique placed slot or end of `__text`).
+    /// Replaceable bytes starting at `at`, excluding gaps reserved for alignment.
     pub slot_cap: u64,
     /// Entry point used by callers and data relocations for the full lifetime of the image.
     pub home_at: u64,
@@ -5042,6 +5135,8 @@ pub struct GotSlot {
 /// from a full export (enables `O(|changed|)` diffing and unwind/LSDA safety checks).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SlotMeta {
+    /// Number of relocation rows in the current function record.
+    pub reloc_count: u32,
     /// BLAKE3 digest of the raw `CodeView::bytes()` before relocation.
     pub record_digest: [u8; 32],
     /// BLAKE3 digest of `CodeView::frame()` and `CodeView::pad(..)` unwind metadata.
@@ -5151,6 +5246,9 @@ pub struct SlotTable<'a> {
 struct SlotRows {
     slots: CapVec<SlotEntry>,
     slot_meta: CapVec<SlotMeta>,
+    // Fenwick tree over symbol-ordered relocation counts. Derived at capture/decode,
+    // never serialized. A changed row shifts later spans without rewriting them.
+    reloc_sums: CapVec<u64>,
     got_imports: CapVec<GotSlot>,
     data_homes: CapVec<PlacedData>,
     tls_symbols: CapVec<Symbol>,
@@ -5158,7 +5256,9 @@ struct SlotRows {
     stub_homes: CapVec<(Symbol, u64)>,
 }
 
-type SlotRowsGuard<'a> = LinearGuard<(SlotRows, Alloc<'a>), fn((SlotRows, Alloc<'a>))>;
+// Teardown accepts any allocator lifetime so a directory can shorten the table borrow.
+type ReleaseSlotRows = for<'a> fn((SlotRows, Alloc<'a>));
+type SlotRowsGuard<'a> = LinearGuard<(SlotRows, Alloc<'a>), ReleaseSlotRows>;
 
 impl SlotRows {
     fn guarded<'a>(
@@ -5171,28 +5271,44 @@ impl SlotRows {
         let rows = Self {
             slots: CapVec::new(),
             slot_meta: CapVec::new(),
+            reloc_sums: CapVec::new(),
             got_imports: CapVec::new(),
             data_homes: CapVec::new(),
             tls_symbols: CapVec::new(),
             free_holes: CapVec::new(),
             stub_homes: CapVec::new(),
         };
-        let release: fn((Self, Alloc<'a>)) = Self::release;
+        let release: ReleaseSlotRows = Self::release;
         let mut guarded = LinearGuard::new((rows, alloc), release);
         guarded.0.slots.reserve_exact(slots);
         guarded.0.slot_meta.reserve_exact(meta);
+        guarded.0.reloc_sums.reserve_exact(meta);
         guarded.0.got_imports.reserve_exact(got);
         guarded.0.data_homes.reserve_exact(data);
         guarded.0.tls_symbols.reserve_exact(tls);
         guarded
     }
 
+    fn index_relocs(&mut self) using alloc: Alloc<'_> {
+        // Both dimensions are u32 on wire, so all intermediate sums fit in u64.
+        for meta in self.slot_meta.iter() {
+            self.reloc_sums.push(u64::from(meta.reloc_count));
+        }
+        for i in 0..self.reloc_sums.len() {
+            let subtotal = self.reloc_sums[i];
+            if let Some(parent) = self.reloc_sums.get_mut(i | (i + 1)) {
+                *parent += subtotal;
+            }
+        }
+    }
+
     fn release(#[blaze::consumes] owned: (Self, Alloc<'_>)) {
         let (rows, alloc) = owned;
-        let Self { slots, slot_meta, got_imports, data_homes, tls_symbols, free_holes, stub_homes } = rows;
+        let Self { slots, slot_meta, reloc_sums, got_imports, data_homes, tls_symbols, free_holes, stub_homes } = rows;
         with alloc = alloc {
             slots.free();
             slot_meta.free();
+            reloc_sums.free();
             got_imports.free();
             data_homes.free();
             tls_symbols.free();
@@ -5507,11 +5623,22 @@ fn slot_address_counts(placed: &[Placed]) -> CapVec<(u64, u32)> using alloc: All
 }
 
 fn mark_interior_incoming(laid: &Laid<'_, '_>, members: &[Member<'_>], paired: &mut [(SlotEntry, SlotMeta)]) {
-    let mut mark = |symbol| {
-        if let Ok(i) = paired.binary_search_by_key(&symbol, |(entry, _)| entry.symbol) {
-            paired[i].1.has_interior_incoming = true;
+    // Compact layouts can interleave folded aliases with distinct homes. Only a unique
+    // slot can be patched, so marking one alias is sufficient for a shared address.
+    if !paired.is_sorted_by_key(|(entry, _)| entry.at) {
+        paired.sort_unstable_by_key(|(entry, _)| entry.at);
+    }
+    for fixup in laid.fixups.iter() {
+        if let FixTo::Rebase { target } = fixup.to {
+            let end = paired.partition_point(|(entry, _)| entry.at < target);
+            if let Some((entry, meta)) = end.checked_sub(1).and_then(|i| paired.get_mut(i))
+                && target < entry.at + entry.code_len
+            {
+                meta.has_interior_incoming = true;
+            }
         }
-    };
+    }
+    paired.sort_unstable_by_key(|(entry, _)| entry.symbol);
     for member in members {
         let record = member.record;
         for i in 0..record.relocs() {
@@ -5520,19 +5647,9 @@ fn mark_interior_incoming(laid: &Laid<'_, '_>, members: &[Member<'_>], paired: &
             if reloc.addend != entry_addend
                 && let Some(target) = named(&record, reloc.target)
                 && target.space == Space::Func
+                && let Ok(i) = paired.binary_search_by_key(&target.symbol, |(entry, _)| entry.symbol)
             {
-                mark(target.symbol);
-            }
-        }
-    }
-    // Padded layouts have unique homes in strictly increasing placement order.
-    for fixup in laid.fixups.iter() {
-        if let FixTo::Rebase { target } = fixup.to {
-            let end = laid.placed.partition_point(|p| p.at < target);
-            if let Some(p) = end.checked_sub(1).and_then(|i| laid.placed.get(i))
-                && target < p.at + p.len
-            {
-                mark(p.symbol);
+                paired[i].1.has_interior_incoming = true;
             }
         }
     }
@@ -5647,7 +5764,7 @@ impl<'a> SlotTable<'a> {
             .min()
             .unwrap_or(text_end);
         let mut veneer_ats = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-        if laid.overflow_len == 0 {
+        if !text_plan.incremental.independent_slots() {
             for veneer in text_plan.veneers.iter() {
                 veneer_ats.push(veneer.at);
             }
@@ -5682,8 +5799,8 @@ impl<'a> SlotTable<'a> {
                 .binary_search_by_key(&p.at, |&(at, _)| at)
                 .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
             let count = unique_ats.get(idx).map_or(1, |&(_, c)| c);
-            let slot_cap = if laid.overflow_len != 0 {
-                text_plan.slot_capacity(p.len)
+            let slot_cap = if text_plan.incremental.independent_slots() {
+                text_plan.slot_capacity(member.record)
             } else {
                 // In compact images, the body may end at an island or an import stub before
                 // the next function. Never count that executable island as spare capacity.
@@ -5693,6 +5810,12 @@ impl<'a> SlotTable<'a> {
                 next_at.min(next_veneer).min(functions_end).saturating_sub(p.at)
             };
 
+            if p.len > slot_cap || p.at.checked_add(slot_cap).is_none_or(|end| end > text_end) {
+                return Err(ExportError::WordOutside { from: p.symbol, at: p.at }.into());
+            }
+            if slot_cap > u64::from(u32::MAX) {
+                return Err(ExportError::TooLarge { what: "function slot", len: slot_cap }.into());
+            }
             let is_user_fn = member.tier.is_some();
             if is_user_fn {
                 user_fn_count = user_fn_count.saturating_add(1);
@@ -5717,6 +5840,9 @@ impl<'a> SlotTable<'a> {
                 .and_then(|digests| digests.get(member_idx).copied())
                 .unwrap_or_else(|| hash_raw_record(member.record.bytes()));
             let meta = SlotMeta {
+                reloc_count: u32::try_from(member.record.relocs()).map_err(|_| ExportError::TooLarge {
+                    what: "slot relocation count", len: usize_to_u64(member.record.relocs()),
+                })?,
                 record_digest,
                 unwind_digest: hash_record_unwind(member.record),
                 relro_digest: hash_record_relro(member.record),
@@ -5728,10 +5854,7 @@ impl<'a> SlotTable<'a> {
             };
             paired.push((entry, meta));
         }
-        paired.sort_unstable_by(|a, b| a.0.symbol.cmp(&b.0.symbol));
-        if laid.overflow_len != 0 {
-            mark_interior_incoming(laid, members, &mut paired);
-        }
+        mark_interior_incoming(laid, members, &mut paired);
 
         let mut rows = SlotRows::guarded(
             paired.len(), paired.len(), laid.imports.len(), laid.placed_data.len(), ctx.tls_symbols.len(),
@@ -5744,6 +5867,7 @@ impl<'a> SlotTable<'a> {
             rows.0.slots.push(entry);
             rows.0.slot_meta.push(*meta);
         }
+        rows.0.index_relocs();
         for imp in laid.imports.iter() {
             rows.0.got_imports.push(GotSlot { symbol: imp.symbol, weak: imp.weak });
         }
@@ -5910,6 +6034,7 @@ impl<'a> SlotTable<'a> {
                 out.extend_from_slice(&meta.unwind_digest);
                 out.extend_from_slice(&meta.relro_digest);
                 out.extend_from_slice(&meta.baseline_code_len.to_le_bytes());
+                out.extend_from_slice(&meta.reloc_count.to_le_bytes());
                 out.push(meta_flags);
                 out.push(0);
             }
@@ -6043,6 +6168,12 @@ impl<'a> SlotTable<'a> {
         let holes_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "free holes count" })?;
         let stubs_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "stub homes count" })?;
         let text_end = text_at.checked_add(text_len).ok_or(SlotTableCodecError::InvalidRange { what: "text" })?;
+        if text_end > IMAGE_LIMIT || (has_meta && !platform.is_windows() && text_end > incremental.image_len) {
+            return Err(SlotTableCodecError::InvalidRange { what: "text" });
+        }
+        if (has_meta && slots_len == 0) || (incremental.incremental_padded && !has_meta) {
+            return Err(SlotTableCodecError::InvalidFlags { what: "slot metadata", value: flags });
+        }
         if incremental.incremental_padded {
             if incremental.overflow_at < text_at
                 || incremental.overflow_at > incremental.overflow_cursor
@@ -6113,7 +6244,10 @@ impl<'a> SlotTable<'a> {
             let valid_slot = |at: u64, cap: u64, start: u64, end: u64| {
                 at >= start && at.checked_add(cap).is_some_and(|after| after <= end)
             };
-            if code_len > slot_cap || !valid_slot(home_at, home_cap, text_at, text_end)
+            if code_len > slot_cap || (has_meta && slot_cap.max(home_cap) > u64::from(u32::MAX))
+                || (at | home_at) % CODE_ALIGN_BYTES != 0
+                || (has_meta && !platform.is_x86_64() && (code_len | slot_cap | home_cap) % 4 != 0)
+                || !valid_slot(home_at, home_cap, text_at, text_end)
                 || !valid_slot(at, slot_cap, text_at, text_end)
             {
                 return Err(SlotTableCodecError::InvalidRange { what: "function slot" });
@@ -6125,7 +6259,8 @@ impl<'a> SlotTable<'a> {
                 } else {
                     incremental.fn_got_rela_at.checked_add(24 * usize_to_u64(i))
                 };
-                if got_at == 0 || Some(got_at) != expected_got || Some(rela_at) != expected_rela
+                if slot_cap < STUB_LEN || home_cap < STUB_LEN
+                    || got_at == 0 || Some(got_at) != expected_got || Some(rela_at) != expected_rela
                     || got_at < const_at || got_at % 8 != 0
                     || got_at.checked_add(8).is_none_or(|end| end > incremental.image_len)
                     || (platform.is_linux() && (rela_at == 0 || rela_at.checked_add(24).is_none_or(|end| end > incremental.image_len)))
@@ -6142,7 +6277,7 @@ impl<'a> SlotTable<'a> {
             }
             let entry_flags = r.u8()?;
             let reserved = r.u8()?;
-            if (entry_flags & !0b11) != 0 || reserved != 0 {
+            if (entry_flags & !0b11) != 0 || entry_flags == 0b01 || reserved != 0 {
                 return Err(SlotTableCodecError::InvalidFlags {
                     what: "slot entry",
                     value: u32::from(entry_flags) | (u32::from(reserved) << 8),
@@ -6170,11 +6305,18 @@ impl<'a> SlotTable<'a> {
         }
 
         if has_meta {
-            for _ in 0..slots_len {
+            let mut users = 0u32;
+            for i in 0..slots_len {
                 let record_digest = r.bytes32()?;
                 let unwind_digest = r.bytes32()?;
                 let relro_digest = r.bytes32()?;
                 let baseline_code_len = r.u64()?;
+                if baseline_code_len > rows.0.slots[i].home_cap
+                    || (!platform.is_x86_64() && baseline_code_len % 4 != 0)
+                {
+                    return Err(SlotTableCodecError::InvalidRange { what: "baseline code length" });
+                }
+                let reloc_count = r.u32()?;
                 let meta_flags = r.u8()?;
                 let reserved = r.u8()?;
                 if (meta_flags & !0b1111) != 0 || reserved != 0 {
@@ -6183,8 +6325,10 @@ impl<'a> SlotTable<'a> {
                         value: u32::from(meta_flags) | (u32::from(reserved) << 8),
                     });
                 }
+                users += u32::from(meta_flags & 0b10 != 0);
                 with alloc = alloc {
                     rows.0.slot_meta.push(SlotMeta {
+                        reloc_count,
                         record_digest,
                         unwind_digest,
                         relro_digest,
@@ -6196,7 +6340,12 @@ impl<'a> SlotTable<'a> {
                     });
                 }
             }
+            if users != user_fn_count {
+                return Err(SlotTableCodecError::InvalidRange { what: "user function count" });
+            }
         }
+
+        with alloc = alloc { rows.0.index_relocs(); }
 
         let mut prev_got: Option<Symbol> = None;
         for _ in 0..got_len {
@@ -6268,38 +6417,40 @@ impl<'a> SlotTable<'a> {
             if previous_stub.is_some_and(|previous| symbol <= previous) {
                 return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "stub homes" });
             }
-            if at < text_at || !at.checked_add(STUB_LEN).is_some_and(|end| end <= text_end) {
+            if at < text_at || at % STUB_LEN != 0 || !at.checked_add(STUB_LEN).is_some_and(|end| end <= text_end)
+                || rows.0.got_imports.binary_search_by_key(&symbol, |got| got.symbol).is_err()
+            {
                 return Err(SlotTableCodecError::InvalidRange { what: "stub home" });
             }
             previous_stub = Some(symbol);
             with alloc = alloc { rows.0.stub_homes.push((symbol, at)); }
         }
 
-        if incremental.incremental_padded {
-            with alloc = alloc {
-                let mut ranges = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-                for slot in rows.0.slots.iter() {
-                    if slot.home_cap < 16 || slot.folded || slot.shared_slot {
-                        return Err(SlotTableCodecError::InvalidRange { what: "incremental function home" });
-                    }
-                    ranges.push((slot.home_at, slot.home_at + slot.home_cap));
-                    if slot.at != slot.home_at {
-                        ranges.push((slot.at, slot.at + slot.slot_cap));
-                    }
+        // Validate once at decode, never by scanning the table on the sparse patch path.
+        // Only matching, explicitly shared homes may overlap (compact folding).
+        with alloc = alloc {
+            let mut ranges = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+            for slot in rows.0.slots.iter() {
+                if incremental.incremental_padded && (slot.folded || slot.shared_slot) {
+                    return Err(SlotTableCodecError::InvalidRange { what: "incremental function home" });
                 }
-                for hole in rows.0.free_holes.iter() {
-                    ranges.push((hole.at, hole.at + hole.cap));
+                ranges.push((slot.home_at, slot.home_at + slot.home_cap, slot.shared_slot));
+                if slot.at != slot.home_at {
+                    ranges.push((slot.at, slot.at + slot.slot_cap, false));
                 }
-                for &(_, at) in rows.0.stub_homes.iter() {
-                    if at + STUB_LEN > incremental.overflow_at {
-                        return Err(SlotTableCodecError::InvalidRange { what: "incremental stub home" });
-                    }
-                    ranges.push((at, at + STUB_LEN));
+            }
+            for hole in rows.0.free_holes.iter() {
+                ranges.push((hole.at, hole.at + hole.cap, false));
+            }
+            for &(_, at) in rows.0.stub_homes.iter() {
+                if incremental.incremental_padded && at + STUB_LEN > incremental.overflow_at {
+                    return Err(SlotTableCodecError::InvalidRange { what: "incremental stub home" });
                 }
-                ranges.sort_unstable();
-                if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-                    return Err(SlotTableCodecError::InvalidRange { what: "overlapping incremental ranges" });
-                }
+                ranges.push((at, at + STUB_LEN, false));
+            }
+            ranges.sort_unstable();
+            if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0 && !(pair[0].2 && pair[0] == pair[1])) {
+                return Err(SlotTableCodecError::InvalidRange { what: "overlapping incremental ranges" });
             }
         }
 
@@ -6335,6 +6486,7 @@ impl<'a> SlotTable<'a> {
         with alloc = alloc {
             rows.0.slots.extend_from_slice(source.slots.as_slice());
             rows.0.slot_meta.extend_from_slice(source.slot_meta.as_slice());
+            rows.0.reloc_sums.extend_from_slice(source.reloc_sums.as_slice());
             rows.0.got_imports.extend_from_slice(source.got_imports.as_slice());
             rows.0.data_homes.extend_from_slice(source.data_homes.as_slice());
             rows.0.tls_symbols.extend_from_slice(source.tls_symbols.as_slice());
@@ -6476,7 +6628,10 @@ impl<'a> SlotTable<'a> {
 
     /// Allocates a 16-byte aligned slot from the first fitting hole or the unallocated arena tail.
     pub fn alloc_overflow_or_hole(&mut self, need: u64, min_cap: u64) -> Option<(u64, u64)> {
-        let cap = padded_slot_capacity(need, min_cap);
+        let cap = pow2_capacity(need, min_cap)?;
+        if cap > u64::from(u32::MAX) {
+            return None;
+        }
         let holes = &mut self.rows.0.free_holes;
         if let Some(i) = holes.iter().position(|hole| hole.cap >= cap) {
             let hole = holes[i];
@@ -6592,29 +6747,30 @@ impl<'a> SlotTable<'a> {
         self.rows.0.slot_meta.get(idx)
     }
 
+    /// Prefix of the logical, symbol-ordered relocation stream. The one-past-last
+    /// index gives the total count. No span is truncated to the directory's u32.
+    pub(crate) fn reloc_first(&self, mut idx: usize) -> Option<u32> {
+        let mut total = 0u64;
+        while idx != 0 {
+            total += *self.rows.0.reloc_sums.get(idx - 1)?;
+            idx &= idx - 1;
+        }
+        u32::try_from(total).ok()
+    }
+
     /// Looks up a GOT cell's `(image_offset, weak)` for an outside C symbol in `O(log N)`.
     pub fn got_of(&self, symbol: Symbol) -> Option<(u64, bool)> {
-        let idx = self.rows.0.got_imports.binary_search_by_key(&symbol, |g| g.symbol).ok()?;
-        let got = self.rows.0.got_imports.get(idx)?;
-        let idx_u64 = u64::try_from(idx).ok()?;
-        let off = self.got_at.checked_add(idx_u64.checked_mul(8)?)?;
-        Some((off, got.weak))
+        self.view().got_of(symbol)
     }
 
     /// Looks up a placed static or vtable datum's image offset by `target` in `O(log N)`.
     pub fn data_home(&self, target: Target) -> Option<u64> {
-        let idx = self.rows.0.data_homes.binary_search_by_key(&target, |p| p.target).ok()?;
-        self.rows.0.data_homes.get(idx).map(|p| p.at)
+        self.view().data_home(target)
     }
 
     /// Looks up a thread-local variable's index word image offset in `O(log N)`.
     pub fn tls_index_word_of(&self, symbol: Symbol) -> Option<u64> {
-        if self.rows.0.tls_symbols.is_empty() {
-            return None;
-        }
-        let idx = self.rows.0.tls_symbols.binary_search(&symbol).ok()?;
-        let idx_u64 = u64::try_from(idx).ok()?;
-        self.tls_indices_at.checked_add(idx_u64.checked_mul(8)?)
+        self.view().tls_index_word_of(symbol)
     }
 
     /// Digest of all non-function-body `ProgramIn` inputs captured at full export.
@@ -6661,13 +6817,28 @@ impl<'a> SlotTable<'a> {
     }
 
     /// Updates one patched slot's active length and digests after a successful delta patch.
-    pub(crate) fn update_slot(&mut self, idx: usize, new_code_len: u64, new_code_digest: [u8; 32], new_record_digest: [u8; 32]) {
+    pub(crate) fn update_slot(
+        &mut self,
+        idx: usize,
+        new_code_len: u64,
+        new_code_digest: [u8; 32],
+        new_record_digest: [u8; 32],
+        reloc_count: u32,
+    ) {
         if let Some(entry) = self.rows.0.slots.get_mut(idx) {
             entry.code_len = new_code_len;
             entry.code_digest = new_code_digest;
         }
         if let Some(meta) = self.rows.0.slot_meta.get_mut(idx) {
             meta.record_digest = new_record_digest;
+            let old = core::mem::replace(&mut meta.reloc_count, reloc_count);
+            if old != reloc_count {
+                let mut i = idx;
+                while let Some(sum) = self.rows.0.reloc_sums.get_mut(i) {
+                    *sum = *sum - u64::from(old) + u64::from(reloc_count);
+                    i |= i + 1;
+                }
+            }
         }
     }
 
@@ -6717,7 +6888,7 @@ impl PatchBuffers {
 
 /// Disjoint image replacements and the slot table describing the image after applying them.
 pub struct PatchBatch<'a> {
-    buffers: PatchBuffersGuard<'a>,
+    pub(crate) writes: PatchWrites<'a>,
     pub patched_atoms: usize,
     pub relocated_atoms: usize,
     pub rehashed_pages: usize,
@@ -6725,17 +6896,26 @@ pub struct PatchBatch<'a> {
     pub link_times: ExportLinkTimes,
 }
 
-impl<'a> PatchBatch<'a> {
-    pub(crate) fn new(updated_slots: SlotTable<'a>, alloc: Alloc<'a>) -> Self {
+impl PatchBatch<'_> {
+    pub fn spans(&self) -> &[PatchSpan] {
+        self.writes.spans()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.writes.bytes()
+    }
+}
+
+pub(crate) struct PatchWrites<'a> {
+    buffers: PatchBuffersGuard<'a>,
+}
+
+impl<'a> PatchWrites<'a> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
         let buffers = PatchBuffers { spans: CapVec::new(), bytes: CapVec::new() };
         let release: fn((PatchBuffers, Alloc<'a>)) = PatchBuffers::release;
         Self {
             buffers: LinearGuard::new((buffers, alloc), release),
-            patched_atoms: 0,
-            relocated_atoms: 0,
-            rehashed_pages: 0,
-            updated_slots,
-            link_times: ExportLinkTimes::default(),
         }
     }
 
@@ -6760,11 +6940,15 @@ pub enum IncrementalPatchResult<'a> {
 
 /// Applies a planned patch only after validating every destination and source span.
 pub fn apply_patch_batch_to_slice(image: &mut [u8], batch: &PatchBatch<'_>) -> Result<(), ExportError> {
+    apply_patch_writes(image, &batch.writes, batch.updated_slots.image_len())
+}
+
+pub(crate) fn apply_patch_writes(image: &mut [u8], batch: &PatchWrites<'_>, expected_len: u64) -> Result<(), ExportError> {
     let image_len = usize_to_u64(image.len());
-    if image_len != batch.updated_slots.image_len() {
+    if image_len != expected_len {
         return Err(ExportError::Remeasured {
             what: "incremental patch image",
-            measured: batch.updated_slots.image_len(),
+            measured: expected_len,
             written: image_len,
         });
     }
@@ -7625,7 +7809,7 @@ mod bolt_tests {
         visited.free();
         let mut pages = super::CapVec::new();
         for &i in order.iter() {
-            cur = super::align_up_u64(cur, 16);
+            cur = super::up(cur, 16);
             let start = cur;
             let len = u64::try_from(members[i].record.code().len()).unwrap();
             let end = start + len.saturating_sub(1);

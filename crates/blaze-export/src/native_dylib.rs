@@ -64,7 +64,7 @@ use blaze_native::image::{FixTo, Image, Placed, Region};
 use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 
-use crate::bytes;
+use crate::bytes::{self, end_of, up};
 use crate::commands::{Command, Commands, CommandsError, Header, Section, Segment};
 use crate::macho::{self, Chain, ChainImport, ChainSeg, ImportRows, PAGE};
 use crate::sign;
@@ -113,16 +113,8 @@ const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
 const S_THREAD_LOCAL_VARIABLES: u32 = 0x13;
 const UUID_DOMAIN: &str = "blaze-export native dylib uuid 1";
 
-fn up(n: u64, to: u64) -> u64 {
-    n.next_multiple_of(to)
-}
-
 fn shape<'a>(what: &'static str, at: u64) -> DylibError<'a> {
     DylibError::Shape { what, at }
-}
-
-fn end_of(p: &Placed) -> u64 {
-    p.at + p.len
 }
 
 /// A section as its load command and the symbol table see it.

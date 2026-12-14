@@ -1,5 +1,5 @@
 //! Unit and deterministic simulation tests (DST) for:
-//! - Strict `abi_hash` verification in `BLZSLT01` v4 and incremental AOT patching.
+//! - Strict `abi_hash` verification in `BLZSLT01` and incremental AOT patching.
 //! - On-demand GOT trampoline stub activation (`plan_records_par_activate_got_stubs`).
 //! - Startup `CodeRecord` GOT-Overlay (`BZOV01`) codec, integrity checks, ABI enforcement,
 //!   64-bit veneer synthesis for far W^X slabs, and compact `--release` refusal.
@@ -171,8 +171,8 @@ fn abi_hash_round_trip_and_strict_in_place_refusal() {
 
         let explicit_abi = [0xA5; 32];
         assert!(slots.set_slot_abi_hash(helper, explicit_abi));
-        let encoded = slots.encode(alloc()).expect("encode BLZSLT01 v4");
-        let decoded = SlotTable::decode(encoded.as_slice(), alloc()).expect("decode BLZSLT01 v4");
+        let encoded = slots.encode(alloc()).expect("encode BLZSLT01");
+        let decoded = SlotTable::decode(encoded.as_slice(), alloc()).expect("decode BLZSLT01");
         assert_eq!(decoded.slot_of(helper).unwrap().abi_hash, explicit_abi);
 
         let edited = make_tail_call(platform, leaf, 42, 1);

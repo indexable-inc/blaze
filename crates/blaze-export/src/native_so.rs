@@ -70,15 +70,18 @@
 //! but the sonames, every table in a fixed order, no time, no build id of the machine.
 
 use blaze_native::Platform;
-use blaze_native::image::{FixTo, Image, Placed, Region, TlsReloc};
+use blaze_native::image::{FixTo, Image, Region, TlsReloc};
 use blaze_native::layout::Layout;
 use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 
-use crate::bytes;
+use crate::bytes::{self, end_of, up};
 use crate::elf::{
-    self, DF_BIND_NOW, DT_FLAGS, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RELA, DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, EHDR, PF_R,
-    PF_W, PF_X, PHDR, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK, PT_LOAD,
+    self, DF_1_NOW, DF_BIND_NOW, DF_STATIC_TLS, DT_FLAGS, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RELA,
+    DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_SONAME, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB,
+    EHDR, ELF_IDENT, PF_R, PF_W, PF_X, PHDR, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_GNU_RELRO,
+    PT_GNU_STACK, PT_LOAD, PT_TLS, RELA, SHDR, SHF_ALLOC, SHF_WRITE, SHT_PROGBITS, SHT_STRTAB,
+    STB_GLOBAL, STB_WEAK, STT_FUNC, STT_NOTYPE, STT_OBJECT, SYM, Shdr, sym,
 };
 
 /// Why the image could not be written as a shared object; each names the thing and the rule.
@@ -103,42 +106,21 @@ pub enum SoError<'a> {
     Remeasured { what: &'static str, measured: u64, written: u64 },
 }
 
-const SHDR: u64 = 64;
-const SYM: u64 = 24;
-const RELA: u64 = 24;
 const DYN: u64 = 16;
 
 const ET_DYN: u16 = 3;
 const EV_CURRENT: u32 = 1;
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
 
-const PT_TLS: u32 = 7;
-
-const DT_SONAME: u64 = 14;
 const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
-/// The image holds initial-exec TLS: glibc serves it from its static surplus, or fails the load
-/// naming the library (NATIVE.md 3.6).
-const DF_STATIC_TLS: u64 = 0x10;
-const DF_1_NOW: u64 = 0x1;
 
-const SHT_PROGBITS: u32 = 1;
-const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 const SHT_DYNAMIC: u32 = 6;
 const SHT_NOBITS: u32 = 8;
 const SHT_DYNSYM: u32 = 11;
 const SHT_GNU_HASH: u32 = 0x6FFF_FFF6;
-const SHF_WRITE: u64 = 0x1;
-const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
 const SHF_TLS: u64 = 0x400;
 
-const STB_GLOBAL: u8 = 1;
-const STB_WEAK: u8 = 2;
-const STT_NOTYPE: u8 = 0;
-const STT_OBJECT: u8 = 1;
-const STT_FUNC: u8 = 2;
 const STT_TLS: u8 = 6;
 
 /// `.gnu.hash`'s second bloom shift, lld's for ELF64.
@@ -159,16 +141,8 @@ const REGION_SECTIONS: [(Region, &str, u32, u64, bool); 11] = [
     (Region::Zero, ".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, false),
 ];
 
-fn up(n: u64, to: u64) -> u64 {
-    n.next_multiple_of(to)
-}
-
 fn shape<'a>(what: &'static str, at: u64) -> SoError<'a> {
     SoError::Shape { what, at }
-}
-
-fn end_of(p: &Placed) -> u64 {
-    p.at + p.len
 }
 
 /// One `Elf64_Rela`: `info` is `sym << 32 | type`.
@@ -177,22 +151,6 @@ struct Rela {
     at: u64,
     info: u64,
     addend: i64,
-}
-
-/// One `Elf64_Shdr`; `region` is the image region it covers (none for the tables).
-#[derive(Clone, Copy)]
-struct Shdr {
-    region: Option<Region>,
-    name: u32,
-    kind: u32,
-    flags: u64,
-    addr: u64,
-    offset: u64,
-    size: u64,
-    link: u32,
-    info: u32,
-    align: u64,
-    entsize: u64,
 }
 
 /// Appends `name` and its NUL to a string table; its offset there.
@@ -213,31 +171,9 @@ fn gnu_hash(name: &[u8]) -> u32 {
     h
 }
 
-fn sym(out: &mut Vec<u8>, name: u32, info: u8, shndx: u16, value: u64) using alloc: Alloc<'_> {
-    bytes::u32(out, name);
-    bytes::u8(out, info);
-    bytes::u8(out, 0); // st_other: STV_DEFAULT
-    bytes::u16(out, shndx);
-    bytes::u64(out, value);
-    bytes::u64(out, 0); // st_size: not known per name; no loader reads it
-}
-
 fn dynamic(out: &mut Vec<u8>, tag: u64, value: u64) using alloc: Alloc<'_> {
     bytes::u64(out, tag);
     bytes::u64(out, value);
-}
-
-fn shdr(out: &mut Vec<u8>, s: &Shdr) using alloc: Alloc<'_> {
-    bytes::u32(out, s.name);
-    bytes::u32(out, s.kind);
-    bytes::u64(out, s.flags);
-    bytes::u64(out, s.addr);
-    bytes::u64(out, s.offset);
-    bytes::u64(out, s.size);
-    bytes::u32(out, s.link);
-    bytes::u32(out, s.info);
-    bytes::u64(out, s.align);
-    bytes::u64(out, s.entsize);
 }
 
 /// Writes `image` as an ELF shared object for arm64 Linux whose `DT_SONAME` is `soname` (the
@@ -380,8 +316,8 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         // The image's regions as sections (index 0 is the null section).
         let mut shstr = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         shstr.push(0);
-        let mut sections = LinearGuard::new(Vec::<Shdr>::new(), move |v| v.drop_with(alloc));
-        sections.push(Shdr { region: None, name: 0, kind: 0, flags: 0, addr: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 });
+        let mut sections = LinearGuard::new(Vec::<(Option<Region>, Shdr)>::new(), move |v| v.drop_with(alloc));
+        sections.push((None, Shdr::default()));
         for &(r, name, kind, flags, keep_empty) in REGION_SECTIONS.iter() {
             let p = region(r)?;
             if p.len == 0 && !keep_empty {
@@ -389,7 +325,9 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
             }
             let offset = if kind == SHT_NOBITS { init_end } else { p.at };
             let name = intern(&mut shstr, name.as_bytes())?;
-            sections.push(Shdr { region: Some(r), name, kind, flags, addr: p.at, offset, size: p.len, link: 0, info: 0, align: 1 << p.align_log2, entsize: 0 });
+            sections.push((Some(r), Shdr {
+                name, kind, flags, addr: p.at, offset, size: p.len, align: 1 << p.align_log2, ..Shdr::default()
+            }));
         }
         // The tables' indices: `.rela.dyn`, `.gnu.hash`, `.dynsym`, `.dynstr`, `.dynamic` follow.
         let dynsym_index = sections.len() as u32 + 2;
@@ -427,11 +365,11 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         order.sort_unstable();
         for &(_, k, _) in order.iter() {
             let (name, at) = image.exports[k as usize];
-            let found = sections.iter().position(|s| s.region.is_some() && at >= s.addr && at < s.addr + s.size);
-            let found = found.or_else(|| sections.iter().position(|s| s.region.is_some() && at == s.addr + s.size));
+            let found = sections.iter().position(|(region, s)| region.is_some() && at >= s.addr && at < s.addr + s.size);
+            let found = found.or_else(|| sections.iter().position(|(region, s)| region.is_some() && at == s.addr + s.size));
             let index = found.ok_or(shape("an export outside every region", at))?;
             let shndx = u16::try_from(index).map_err(|_| shape("an export in a section past 16-bit st_shndx", at))?;
-            let (kind, value) = match sections[index].region {
+            let (kind, value) = match sections[index].0 {
                 Some(Region::Text) => (STT_FUNC, at),
                 Some(Region::ThreadData | Region::ThreadZero) => (STT_TLS, at - tls_at),
                 _ => (STT_OBJECT, at),
@@ -479,9 +417,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         let n_rela = relative.len() + other.len();
         let mut meta = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
         for r in relative.iter().chain(other.iter()) {
-            bytes::u64(&mut meta, r.at);
-            bytes::u64(&mut meta, r.info);
-            bytes::u64(&mut meta, r.addend as u64);
+            meta.extend_from_slice(&elf::rela(r.at, r.info, r.addend.cast_unsigned()));
         }
         let rela_len = meta.len() as u64;
         bytes::pad(&mut meta, 8);
@@ -533,7 +469,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         ];
         for &(name, kind, flags, addr, offset, size, link, info, align, entsize) in tables.iter() {
             let name = intern(&mut shstr, name.as_bytes())?;
-            sections.push(Shdr { region: None, name, kind, flags, addr, offset, size, link, info, align, entsize });
+            sections.push((None, Shdr { name, kind, flags, addr, offset, size, link, info, align, entsize }));
         }
         // `.dynstr`'s index was named (in `.dynsym`'s and `.dynamic`'s `sh_link`) before it was pushed.
         if sections.len() as u64 != u64::from(dynstr_index) + 2 {
@@ -542,7 +478,9 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         let shstr_index = sections.len();
         let shstr_name = intern(&mut shstr, b".shstrtab")?;
         let shstr_off = dyn_off + dyn_len;
-        sections.push(Shdr { region: None, name: shstr_name, kind: SHT_STRTAB, flags: 0, addr: 0, offset: shstr_off, size: shstr.len() as u64, link: 0, info: 0, align: 1, entsize: 0 });
+        sections.push((None, Shdr {
+            name: shstr_name, kind: SHT_STRTAB, offset: shstr_off, size: shstr.len() as u64, align: 1, ..Shdr::default()
+        }));
         let shoff = up(shstr_off + shstr.len() as u64, 8);
         let shnum = u16::try_from(sections.len()).map_err(|_| SoError::TooLarge { what: "e_shnum's 16 bits", len: sections.len() as u64 })?;
         let shstrndx = u16::try_from(shstr_index).map_err(|_| SoError::TooLarge { what: "e_shstrndx's 16 bits", len: shstr_index as u64 })?;
@@ -579,7 +517,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         out.clear();
         out.try_reserve(total as usize).map_err(|_| SoError::Alloc)?;
         let mut header = Vec::with_capacity(SHDR.max(EHDR) as usize);
-        header.extend_from_slice(&[0x7F, b'E', b'L', b'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        header.extend_from_slice(&ELF_IDENT);
         bytes::u16(&mut header, ET_DYN);
         bytes::u16(&mut header, arch.machine());
         bytes::u32(&mut header, EV_CURRENT);
@@ -614,9 +552,9 @@ pub fn write<'a, 'b>(image: &Image<'a>, soname: &str, out: &mut AVec<'_, u8>, al
         out.extend_from_slice(&dyn_bytes);
         out.extend_from_slice(&shstr);
         out.resize(shoff as usize, 0);
-        for s in sections.iter() {
+        for (_, s) in sections.iter() {
             header.clear();
-            shdr(&mut header, s);
+            s.write(&mut header);
             out.extend_from_slice(&header);
         }
         header.free();
