@@ -898,21 +898,35 @@ pub fn inline_hot_calls<'a, C: CalleeProvider>(
     config: PgoInlineOutlineConfig,
     alloc: Alloc<'a>,
 ) -> Result<InlineHotOutput<'a>, StageBOptError> {
+    let (output, hot_inlines) = inline_changes::<C>(view, profile, callees, config, alloc)?;
+    Ok(InlineHotOutput {
+        changed: output.is_some(),
+        func: output.unwrap_or_else(|| view.to_func_in(alloc)),
+        hot_inlines,
+    })
+}
+
+pub(super) fn inline_changes<'a, C: CalleeProvider>(
+    view: View<'_>,
+    profile: PgoProfileView<'_>,
+    callees: &C,
+    config: PgoInlineOutlineConfig,
+    alloc: Alloc<'a>,
+) -> super::PassResult<'a, u32> {
     verify_in(view, alloc).map_err(|error| StageBOptError::Verify {
         pass: "pgo_inline_entry",
         error,
     })?;
 
-    let mut current = view.to_func_in(alloc);
+    let mut current: Option<Func<Alloc<'a>>> = None;
     let mut hot_inlines = 0u32;
     let mut total_growth = 0u32;
-    let mut changed = false;
 
     for _ in 0..config.max_inlines_per_func {
         // Profile IDs correspond to the original `view`; once an inline rewrites indices,
         // fall back cleanly to static loop-depth heuristics until provenance remapping lands.
-        let active_profile = if changed { PgoProfileView::default() } else { profile };
-        let cur_view = current.view();
+        let active_profile = if current.is_some() { PgoProfileView::default() } else { profile };
+        let cur_view = current.as_ref().map_or(view, Func::view);
         let cfg = CfgAnalysis::build(&cur_view, alloc);
         let loops = cfg.loops(alloc);
         let cold_blocks = guard_vec(
@@ -1050,13 +1064,14 @@ pub fn inline_hot_calls<'a, C: CalleeProvider>(
         let Some(chosen) = best else {
             break;
         };
-        current = splice_one_call(cur_view, chosen.call_block, chosen.call_inst, chosen.callee, alloc)?;
+        current = Some(splice_one_call(
+            cur_view, chosen.call_block, chosen.call_inst, chosen.callee, alloc,
+        )?);
         hot_inlines = hot_inlines.saturating_add(1);
         total_growth = total_growth.saturating_add(chosen.growth_delta);
-        changed = true;
     }
 
-    Ok(InlineHotOutput { func: current, hot_inlines, changed })
+    Ok((current, hot_inlines))
 }
 
 // ---------------------------------------------------------------------------
@@ -1870,6 +1885,36 @@ pub fn outline_cold_blocks<'a, C: CalleeProvider>(
     config: PgoInlineOutlineConfig,
     alloc: Alloc<'a>,
 ) -> Result<ColdOutlineOutput<'a>, StageBOptError> {
+    let out = outline_changes(view, profile, callees, config, true, alloc)?;
+    Ok(ColdOutlineOutput {
+        func: out.func.unwrap_or_else(|| view.to_func_in(alloc)),
+        cold_blocks_outlined: out.cold_blocks_outlined,
+        cold_tail_start: out.cold_tail_start,
+        fastpath_splits: out.fastpath_splits,
+        sese_cold_outlined: out.sese_cold_outlined,
+        outlined_helpers: out.outlined_helpers,
+        changed: out.changed,
+    })
+}
+
+pub(super) struct ColdChanges<'a> {
+    pub(super) func: Option<Func<Alloc<'a>>>,
+    pub(super) cold_blocks_outlined: u32,
+    pub(super) fastpath_splits: u32,
+    pub(super) sese_cold_outlined: u32,
+    pub(super) outlined_helpers: Vec<OutlinedHelper<'a>>,
+    pub(super) cold_tail_start: Option<u32>,
+    changed: bool,
+}
+
+pub(super) fn outline_changes<'a, C: CalleeProvider>(
+    view: View<'_>,
+    profile: PgoProfileView<'_>,
+    callees: &C,
+    config: PgoInlineOutlineConfig,
+    pack_identity: bool,
+    alloc: Alloc<'a>,
+) -> Result<ColdChanges<'a>, StageBOptError> {
     verify_in(view, alloc).map_err(|error| StageBOptError::Verify {
         pass: "pgo_outline_entry",
         error,
@@ -1912,28 +1957,17 @@ pub fn outline_cold_blocks<'a, C: CalleeProvider>(
 
     let active = current.as_ref().map_or(view, |func| func.view());
     let new_cfg = current.as_ref().map(|_| CfgAnalysis::build(&active, alloc));
-    let Some((packed, cold_tail_start, cold_blocks_outlined, layout_changed)) =
-        pack_cold_tail(active, new_cfg.as_ref().unwrap_or(&cfg), &is_cold, alloc)?
-    else {
-        let changed = current.is_some();
-        return Ok(ColdOutlineOutput {
-            func: current.unwrap_or_else(|| view.to_func_in(alloc)),
-            cold_blocks_outlined: 0,
-            cold_tail_start: None,
-            fastpath_splits,
-            sese_cold_outlined,
-            outlined_helpers: LinearGuard::dismiss(helpers),
-            changed,
-        });
-    };
-    Ok(ColdOutlineOutput {
-        func: packed,
+    let (packed, cold_tail_start, cold_blocks_outlined, layout_changed) = pack_cold_tail(
+        active, new_cfg.as_ref().unwrap_or(&cfg), &is_cold, pack_identity || current.is_some(), alloc,
+    )?;
+    Ok(ColdChanges {
+        changed: layout_changed || current.is_some(),
+        func: packed.or(current),
         cold_blocks_outlined,
-        cold_tail_start: Some(cold_tail_start),
+        cold_tail_start,
         fastpath_splits,
         sese_cold_outlined,
         outlined_helpers: LinearGuard::dismiss(helpers),
-        changed: layout_changed || current.is_some(),
     })
 }
 
@@ -1941,12 +1975,13 @@ fn pack_cold_tail<'a>(
     view: View<'_>,
     cfg: &CfgAnalysis<Alloc<'_>>,
     is_cold: &[bool],
+    pack_identity: bool,
     alloc: Alloc<'a>,
-) -> Result<Option<(Func<Alloc<'a>>, u32, u32, bool)>, StageBOptError> {
+) -> Result<(Option<Func<Alloc<'a>>>, Option<u32>, u32, bool), StageBOptError> {
     let n_blocks = view.blocks();
     let n_insts = view.len();
     if n_blocks <= 1 || n_insts == 0 {
-        return Ok(None);
+        return Ok((None, None, 0, false));
     }
 
     let mut hot_order = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks) }, alloc);
@@ -1964,20 +1999,48 @@ fn pack_cold_tail<'a>(
     }
 
     if cold_order.is_empty() {
-        return Ok(None);
+        return Ok((None, None, 0, false));
     }
 
     let cold_tail_start = hot_order.len() as u32;
     let cold_count = cold_order.len() as u32;
 
-    // Combine into final layout order: `[hot RPO..., cold RPO...]`.
-    let mut new_order = guard_vec(
-        with alloc = alloc { Vec::with_capacity(hot_order.len() + cold_order.len()) },
-        alloc,
-    );
-    with alloc = alloc {
-        new_order.extend_from_slice(hot_order.as_slice());
-        new_order.extend_from_slice(cold_order.as_slice());
+    let order = || hot_order.as_slice().iter().chain(cold_order.as_slice());
+    let kind = |index: usize, block: Block| {
+        let original = view.block_kind(block);
+        if index >= hot_order.len() && !original.is_landing() {
+            BlockKind::Cold
+        } else {
+            original
+        }
+    };
+    let branch_hint = |block: Block| {
+        let inst = view.terminator(block);
+        if is_cold[block.0 as usize] || view.op(inst) != Op::Br
+            || view.flags(inst).contains(Flags::UNPREDICTABLE)
+        {
+            return None;
+        }
+        let mut operands = view.operands(inst);
+        let _ = operands.value();
+        let then_cold = is_cold[operands.target().block.0 as usize];
+        let else_cold = is_cold[operands.target().block.0 as usize];
+        let desired = match (then_cold, else_cold) {
+            (false, true) => Flags::EXPECT_TRUE,
+            (true, false) => Flags::EXPECT_FALSE,
+            _ => return None,
+        };
+        (view.flags(inst) != desired).then_some(desired)
+    };
+    // The standalone pass returns a repacked body even for identity layouts.
+    // The pipeline keeps its input in that case but still needs the cold tail counters.
+    let any_change = hot_order.len() + cold_order.len() != n_blocks
+        || order().enumerate().any(|(idx, &old)| {
+            idx != old as usize || kind(idx, Block(old)) != view.block_kind(Block(old))
+                || branch_hint(Block(old)).is_some()
+        });
+    if !any_change && !pack_identity {
+        return Ok((None, Some(cold_tail_start), cold_count, false));
     }
 
     let mut writer = FuncWriter::from_tables(view, alloc);
@@ -1992,52 +2055,15 @@ fn pack_cold_tail<'a>(
     let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_insts / 4 + 8) }, alloc);
     let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks + 8) }, alloc);
 
-    let mut any_change = new_order.len() != n_blocks;
-    for (new_idx, &old_b) in new_order.as_slice().iter().enumerate() {
-        let orig_kind = view.block_kind(Block(old_b));
-        let final_kind = if (new_idx as u32) >= cold_tail_start && !orig_kind.is_landing() {
-            BlockKind::Cold
-        } else {
-            orig_kind
-        };
-        if new_idx != old_b as usize || final_kind != orig_kind {
-            any_change = true;
-        }
-        let new_b = writer.begin_block(final_kind);
+    for (new_idx, &old_b) in order().enumerate() {
+        let block = Block(old_b);
+        let new_b = writer.begin_block(kind(new_idx, block));
         block_map[old_b as usize] = new_b.0;
 
-        let range = view.block(Block(old_b));
+        let range = view.block(block);
+        let hint = branch_hint(block);
         for inst in range.start..range.end {
-            // Attach branch expectation hints on hot -> cold guards (preserving `UNPREDICTABLE`)
-            // so straight-line hot paths avoid taken branches across panic/error checks.
-            let mut flags_override = None;
-            if inst == range.end - 1 && view.op(inst) == Op::Br && !is_cold[old_b as usize] {
-                let orig_flags = view.flags(inst);
-                if !orig_flags.contains(Flags::UNPREDICTABLE) {
-                    let mut o = view.operands(inst);
-                    let _ = o.value();
-                    let then_b = o.target().block.0;
-                    let else_b = o.target().block.0;
-                    if then_b != else_b {
-                        let then_cold = is_cold[then_b as usize];
-                        let else_cold = is_cold[else_b as usize];
-                        let desired = if !then_cold && else_cold {
-                            Some(Flags::EXPECT_TRUE)
-                        } else if then_cold && !else_cold {
-                            Some(Flags::EXPECT_FALSE)
-                        } else {
-                            None
-                        };
-                        if let Some(d) = desired {
-                            if orig_flags != d {
-                                flags_override = Some(d);
-                                any_change = true;
-                            }
-                        }
-                    }
-                }
-            }
-
+            let flags_override = if inst == range.end - 1 { hint } else { None };
             let v = writer.copy_inst_remapped(
                 view,
                 inst,
@@ -2063,5 +2089,5 @@ fn pack_cold_tail<'a>(
     }
 
     let func = writer.finish_verified("pgo_outline")?;
-    Ok(Some((func, cold_tail_start, cold_count, any_change)))
+    Ok((Some(func), Some(cold_tail_start), cold_count, any_change))
 }

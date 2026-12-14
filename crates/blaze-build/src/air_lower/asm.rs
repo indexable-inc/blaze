@@ -46,7 +46,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             text.get(first..first + len as usize).ok_or(malformed("AIR assembly text range"))
         };
         let options = u32::from(options);
-        let mut args = Vec::new_in(self.backing);
+        let mark = self.expr_scratch.operands.len();
         let mut registers = Vec::new_in(self.backing);
         let mut outputs = Vec::new_in(self.backing);
         let mut template_operands = Vec::new_in(self.backing);
@@ -69,7 +69,8 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             let input = operand.expr;
             if kind.takes() && (!kind.gives() || operand.out_expr.is_some()) {
                 let value = self.operand(input)?;
-                args.push(self.freeze(value, input)?);
+                let arg = self.freeze(value, input)?;
+                self.expr_scratch.operands.push(arg);
             }
             if kind.gives() {
                 let output = operand.out_expr.unwrap_or(input);
@@ -81,7 +82,8 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                 };
                 if kind.takes() && operand.out_expr.is_none() {
                     let place = place.ok_or(malformed("an AIR inout operand without a place"))?;
-                    args.push(self.freeze(Operand::Copy(place), input)?);
+                    let arg = self.freeze(Operand::Copy(place), input)?;
+                    self.expr_scratch.operands.push(arg);
                 }
                 outputs.push(place);
             }
@@ -152,7 +154,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             clobbers_first,
             clobbers_len,
         });
-        let operands = self.ops(&args)?;
+        let operands = self.commit_operands(mark)?;
         let next = if options & AsmRec::NORETURN == 0 {
             Some(self.block(BlockKind::Normal)?)
         } else {
@@ -201,7 +203,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         };
         let projection = match projection {
             Proj::Index(index) => {
-                let source = self.roots[index.index()];
+                let source = self.root_place(index)?;
                 let saved = snapshot(self, source)?;
                 Proj::Index(self.air.0.places[saved.index()].local)
             }

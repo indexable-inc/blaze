@@ -556,7 +556,7 @@ using alloc: Alloc<'a> {
     }
 
     pub(super) fn has_jump(&self, block: Block) -> bool {
-        self.statements.iter().any(|row| matches!(row.row.kind, StmtKind::Goto(b) if b == block))
+        self.blocks[block.index()].incoming_goto
     }
 
     pub(super) fn lower_break(

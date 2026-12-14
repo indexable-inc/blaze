@@ -1701,7 +1701,7 @@ fn slp_vectorize_func<'a>(
     width: TargetSimdWidth,
     fuel: AutovecFuel,
     alloc: Alloc<'a>,
-) -> Result<(Func<Alloc<'a>>, u32), StageBOptError> {
+) -> Result<Option<(Func<Alloc<'a>>, u32)>, StageBOptError> {
     let n_insts = view.len();
     let n_blocks = view.blocks();
     let mut packs = guard_vec(with alloc = alloc { Vec::new() }, alloc);
@@ -1871,7 +1871,7 @@ fn slp_vectorize_func<'a>(
     }
 
     if packs.is_empty() {
-        return Ok((view.to_func_in(alloc), 0));
+        return Ok(None);
     }
 
     // Map the last store of each pack to its pack index so we emit the packed SIMD ops there
@@ -1989,7 +1989,7 @@ fn slp_vectorize_func<'a>(
 
     let count = packs.len() as u32;
     let func = writer.finish_verified("cpu_autovec_slp")?;
-    Ok((func, count))
+    Ok(Some((func, count)))
 }
 
 /// Runs the Stage B inner-loop + straight-line SLP CPU auto-vectorizer (production policy).
@@ -2012,19 +2012,33 @@ pub(crate) fn vectorize_stage_b_with_policy<'a, D: LoopDependenceOracle, P: Auto
     fuel: AutovecFuel,
     alloc: Alloc<'a>,
 ) -> Result<AutovecOutput<'a>, StageBOptError> {
+    let (output, stats) = vectorize_changes::<D, P>(view, width, oracle, fuel, alloc)?;
+    Ok(AutovecOutput {
+        changed: output.is_some(),
+        func: output.unwrap_or_else(|| view.to_func_in(alloc)),
+        stats,
+    })
+}
+
+pub(super) fn vectorize_changes<'a, D: LoopDependenceOracle, P: AutovecPlantPolicy>(
+    view: View<'_>,
+    width: TargetSimdWidth,
+    oracle: &D,
+    fuel: AutovecFuel,
+    alloc: Alloc<'a>,
+) -> super::PassResult<'a, AutovecStats> {
     verify_in(view, alloc).map_err(|error| StageBOptError::Verify {
         pass: "cpu_autovec_entry",
         error,
     })?;
 
-    let mut current = view.to_func_in(alloc);
+    let mut current: Option<Func<Alloc<'a>>> = None;
     let mut stats = AutovecStats::default();
-    let mut changed = false;
 
     // 1. Inner-loop auto-vectorization (up to `max_loops_per_func` countable loops).
     let mut vectorized_headers = guard_vec(with alloc = alloc { Vec::new() }, alloc);
     for _ in 0..fuel.max_loops_per_func {
-        let cur_view = current.view();
+        let cur_view = current.as_ref().map_or(view, Func::view);
         let cfg = CfgAnalysis::build(&cur_view, alloc);
         let loops = cfg.loops(alloc);
 
@@ -2048,7 +2062,7 @@ pub(crate) fn vectorize_stage_b_with_policy<'a, D: LoopDependenceOracle, P: Auto
         };
         let (next_func, scalar_header_new, new_vec_header) =
             apply_loop_vectorization(cur_view, &plan, &mut vectorized_headers, alloc)?;
-        current = next_func;
+        current = Some(next_func);
         // Mark both the original scalar tail header and the newly appended vector header so
         // neither is re-vectorized on subsequent iterations.
         with alloc = alloc {
@@ -2056,16 +2070,14 @@ pub(crate) fn vectorize_stage_b_with_policy<'a, D: LoopDependenceOracle, P: Auto
             vectorized_headers.push(new_vec_header);
         }
         stats.autovec_loops_vectorized = stats.autovec_loops_vectorized.saturating_add(1);
-        changed = true;
     }
 
     // 2. Straight-line SLP packing on straight-line basic blocks.
-    let (after_slp, slp_packs) = slp_vectorize_func(current.view(), width, fuel, alloc)?;
-    if slp_packs > 0 {
-        current = after_slp;
+    let active = current.as_ref().map_or(view, Func::view);
+    if let Some((after_slp, slp_packs)) = slp_vectorize_func(active, width, fuel, alloc)? {
+        current = Some(after_slp);
         stats.autovec_slp_packs = slp_packs;
-        changed = true;
     }
 
-    Ok(AutovecOutput { func: current, stats, changed })
+    Ok((current, stats))
 }

@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 use blaze_air::tys::{
     AggregateKind, AirBody, AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId,
     ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalKind, Operand,
-    Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Unwind, Value,
+    Place, PlaceId, PortableTys, Range, Span, Statement, StmtKind, Unwind, Value,
 };
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
 use blaze_typeck::borrow_air::identity::{Identity, Role};
@@ -66,6 +66,121 @@ impl<A: Allocator> DropWith<Alloc<'_>> for LoweredAir<A> {
         core::mem::drop(self.ground_types);
         core::mem::drop(self.refs);
         core::mem::drop(self.callees);
+    }
+}
+
+pub(crate) struct LowerFacts<A: Allocator> {
+    pub(crate) has_drop: bool,
+    pub(crate) has_landing: bool,
+    pub(crate) has_suspend: bool,
+    pub(crate) first_suspend_span: Option<Span>,
+    pub(crate) first_do_span: Option<Span>,
+    root_places: Vec<Option<PlaceId>, A>,
+}
+
+impl<A: Allocator> LowerFacts<A> {
+    pub(crate) fn hints(&self) -> blaze_air::LoweringHints<'_> {
+        blaze_air::LoweringHints {
+            has_drop: Some(self.has_drop),
+            has_landing: Some(self.has_landing),
+            has_suspend: Some(self.has_suspend),
+            first_suspend_span: self.first_suspend_span,
+            root_places: Some(&self.root_places),
+        }
+    }
+}
+
+/// Builder columns remain in emission order. Only the owned API needs to
+/// move statements into logical block order.
+pub(crate) struct DirectAirLowering<A: Allocator> {
+    builder: AirBodyBuilder,
+    stmt_order: Option<Vec<u32, A>>,
+    pub(crate) facts: LowerFacts<A>,
+    pub(crate) air_types: crate::instance::PtyMap<AirTy, A>,
+    pub(crate) drop_answers: crate::instance::PtyMap<bool, A>,
+    pub(crate) array_tys: Vec<u64, A>,
+    pub(crate) owner: ItemKey,
+    pub(crate) entry: Option<Instance>,
+    pub(crate) using_caps: crate::UsingCapList,
+    pub(crate) ground_types: Vec<PTy, A>,
+    pub(crate) refs: Vec<ItemKey, A>,
+    pub(crate) callees: Vec<CalleeTarget, A>,
+}
+
+impl<A: Allocator> DropWith<Alloc<'_>> for DirectAirLowering<A> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        // As for LoweredAir, keep the allocator and owned columns visible to bootstrap.
+        let _ = core::any::type_name::<A>();
+        self.builder.drop_with(alloc);
+        core::mem::drop(self.stmt_order);
+        core::mem::drop(self.facts.root_places);
+        core::mem::drop(self.air_types);
+        core::mem::drop(self.drop_answers);
+        core::mem::drop(self.array_tys);
+        core::mem::drop(self.ground_types);
+        core::mem::drop(self.refs);
+        core::mem::drop(self.callees);
+    }
+}
+
+impl<A: Allocator> DirectAirLowering<A> {
+    pub(crate) fn view(&self) -> blaze_air::LoweringView<'_> {
+        let b = &self.builder;
+        blaze_air::LoweringView {
+            tys: b.tys.view(),
+            lir: b.lir.view(),
+            metadata: b.metadata,
+            flags: b.flags,
+            origins: b.origins,
+            refs: &b.refs,
+            local_items: &b.local_items,
+            data: &b.data,
+            stmt_order: self.stmt_order.as_deref(),
+            locals: &b.locals,
+            places: &b.places,
+            consts: &b.consts,
+            callees: &b.callees,
+            blocks: &b.blocks,
+            statements: &b.statements,
+            operands: &b.operands,
+            asm_outputs: &b.asm_outputs,
+            cases: &b.cases,
+            loans: &b.loans,
+            subsets: &b.subsets,
+        }
+    }
+
+    fn into_owned(mut self, alloc: Alloc<'_>) -> Result<LoweredAir<A>, BuildError> {
+        #[cfg(test)]
+        crate::lowering_counts::materialize();
+        if let Some(mut order) = self.stmt_order {
+            // For each permutation cycle, move the next physical row into
+            // the current logical position and mark that position complete.
+            for start in 0..order.len() {
+                let mut at = start;
+                while order[at] as usize != start {
+                    let next = order[at] as usize;
+                    self.builder.statements.swap(at, next);
+                    #[cfg(test)]
+                    crate::lowering_counts::copy_rows(2);
+                    order[at] = at as u32;
+                    at = next;
+                }
+                order[at] = at as u32;
+            }
+        }
+        let mut air = guard(self.builder.finish(), alloc);
+        air.0.check().map_err(BuildError::AirBody)?;
+        let (body, _) = LinearGuard::dismiss(air);
+        Ok(LoweredAir {
+            body,
+            owner: self.owner,
+            entry: self.entry,
+            using_caps: self.using_caps,
+            ground_types: self.ground_types,
+            refs: self.refs,
+            callees: self.callees,
+        })
     }
 }
 
@@ -175,15 +290,53 @@ fn lower_function_to_air_with_contracts<A: Allocator + Copy>(
     contract_assume_mode: ContractAssumeMode,
     verified_contracts: bool,
 ) -> Result<LoweredAir<A>, BuildError> {
+    let erased = Erased::new(&alloc);
+    lower_checked_direct(
+        body, checked, sig, subst, adts, alloc, LowerEntry::Owned { source_entry },
+        contract_assume_mode, verified_contracts,
+    )?.into_owned(erased.handle())
+}
+
+/// The ordinary build entry rejects bad instance arguments before querying the ABI.
+/// Owned AIR has historically reported those together with parameter count errors.
+pub(crate) enum LowerEntry {
+    Build,
+    Owned { source_entry: bool },
+}
+
+pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+    entry: LowerEntry,
+    contract_assume_mode: ContractAssumeMode,
+    verified_contracts: bool,
+) -> Result<DirectAirLowering<A>, BuildError> {
     if !checked.diags.is_empty() {
         return Err(BuildError::Diagnostics {
             count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
         });
     }
-    let generics = sig.parent_count.checked_add(sig.own_count).ok_or(malformed("generic count"))?;
+    let generics = sig.parent_count.checked_add(sig.own_count);
+    let (source_entry, wrong_args) = match entry {
+        LowerEntry::Build => {
+            let count = generics.ok_or(malformed("a generic count past u32"))?;
+            if subst.args.len() != count as usize {
+                return Err(malformed("an instance whose argument count is not its fn's generic count"));
+            }
+            (true, false)
+        }
+        LowerEntry::Owned { source_entry } => {
+            let count = generics.ok_or(malformed("generic count"))?;
+            (source_entry, subst.args.len() != count as usize)
+        }
+    };
     let variadic = adts.c_variadic(body.owner);
     let input_count = sig.call_inputs().count();
-    if subst.args.len() != generics as usize
+    if wrong_args
         || sig.c_variadic != variadic.is_some()
         || input_count + usize::from(variadic.is_some()) != body.params.len()
         || variadic.is_some_and(|fixed| fixed as usize != input_count)
@@ -198,8 +351,10 @@ fn lower_function_to_air_with_contracts<A: Allocator + Copy>(
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
         cx.contract_assume_mode = contract_assume_mode;
         cx.verified_contracts = verified_contracts;
+        #[cfg(test)]
+        crate::lowering_counts::visit();
         cx.function(sig)?;
-        cx.finish(source_entry)
+        cx.finish_direct(source_entry)
     }
 }
 
@@ -270,6 +425,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
         cx.is_closure = true;
+        cx.track_identities = true;
         let entry = cx.block(BlockKind::Normal)?;
         cx.begin(entry)?;
         let unit = cx.new_type(PNode::Tuple(List::EMPTY))?;
@@ -427,7 +583,7 @@ mod local_gate {
 
     fn push<A: Allocator>(
         air: &mut AirBodyBuilder,
-        roots: &mut Vec<PlaceId, A>,
+        roots: &mut Vec<Option<PlaceId>, A>,
         ty: AirTy,
         kind: LocalKind,
         mutable: bool,
@@ -442,13 +598,13 @@ mod local_gate {
             region_alloc: false,
         });
         air.places.push(Place { local, parent: None, projection: None, ty });
-        roots.push(place);
+        roots.push(Some(place));
         Ok(place)
     }
 
     pub(super) fn param<A: Allocator>(
         air: &mut AirBodyBuilder,
-        roots: &mut Vec<PlaceId, A>,
+        roots: &mut Vec<Option<PlaceId>, A>,
         ty: AbiParamTy,
         index: u32,
         mutable: bool,
@@ -458,7 +614,7 @@ mod local_gate {
 
     pub(super) fn non_param<A: Allocator>(
         air: &mut AirBodyBuilder,
-        roots: &mut Vec<PlaceId, A>,
+        roots: &mut Vec<Option<PlaceId>, A>,
         ty: AirTy,
         kind: NonParamLocalKind,
         mutable: bool,
@@ -504,13 +660,11 @@ struct PendingBlock {
     kind: BlockKind,
     first: Option<u32>,
     last: Option<u32>,
+    incoming: bool,
+    incoming_goto: bool,
 }
 
-#[derive(Clone, Copy)]
-struct PendingStmt {
-    row: Statement,
-    next: Option<u32>,
-}
+const NO_STMT: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
 struct Live {
@@ -562,9 +716,16 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     adts: &'b dyn Adts,
     air: Guarded<'a, AirBodyBuilder>,
     blocks: Vec<PendingBlock, A>,
-    statements: Vec<PendingStmt, A>,
+    stmt_next: Vec<u32, A>,
     current: Option<Block>,
-    roots: Vec<PlaceId, A>,
+    facts: LowerFacts<A>,
+    first_suspend_block: u32,
+    first_do_block: u32,
+    drop_answers: crate::instance::PtyMap<bool, A>,
+    array_tys: Vec<u64, A>,
+    expr_scratch: expr::ExprScratch<A>,
+    type_children: Vec<AirTy, A>,
+    pending_types: Vec<types::PendingType, A>,
     ground_types: Vec<PTy, A>,
     air_types: crate::instance::PtyMap<AirTy, A>,
     refs: Vec<ItemKey, A>,
@@ -591,6 +752,7 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     ret: Option<PlaceId>,
     ready: Option<(PlaceId, AirTy, u32)>,
     coro: Option<CoroLower>,
+    track_identities: bool,
     local_identities: Vec<Option<Identity>, A>,
     local_exprs: Vec<Option<ExprId>, A>,
     upvar_identities: Vec<(PlaceId, Identity), A>,
@@ -658,9 +820,23 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             adts,
             air: guard(AirBodyBuilder::new(PortableTys::new()), arena),
             blocks: Vec::new_in(backing),
-            statements: Vec::new_in(backing),
+            stmt_next: Vec::new_in(backing),
             current: None,
-            roots: Vec::new_in(backing),
+            first_suspend_block: u32::MAX,
+            first_do_block: u32::MAX,
+            facts: LowerFacts {
+                has_drop: false,
+                has_landing: false,
+                has_suspend: false,
+                first_suspend_span: None,
+                first_do_span: None,
+                root_places: Vec::new_in(backing),
+            },
+            drop_answers: crate::instance::PtyMap::new_in(backing),
+            array_tys: Vec::new_in(backing),
+            expr_scratch: expr::ExprScratch::new(backing),
+            type_children: Vec::new_in(backing),
+            pending_types: Vec::new_in(backing),
             ground_types: Vec::new_in(backing),
             air_types: crate::instance::PtyMap::new_in(backing),
             refs: Vec::new_in(backing),
@@ -686,6 +862,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             ret: None,
             ready: None,
             coro: None,
+            track_identities: false,
             local_identities: Vec::new_in(backing),
             local_exprs: Vec::new_in(backing),
             upvar_identities: Vec::new_in(backing),
@@ -750,20 +927,21 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 let PNode::Tuple(fields) = self.node(ty)? else {
                     return Err(malformed("a rust-call entry with a non-tuple final argument"));
                 };
-                let mut field_types = Vec::new_in(self.backing);
-                field_types.extend_from_slice(self.subst.ground.view().list(fields)
-                    .map_err(|_| malformed("a rust-call entry tuple outside the ground table"))?);
-                let mut values = Vec::with_capacity_in(field_types.len(), self.backing);
-                for field in field_types {
+                let mark = self.expr_scratch.operands.len();
+                let bad_tuple = |_| malformed("a rust-call entry tuple outside the ground table");
+                let count = self.subst.ground.view().list(fields).map_err(bad_tuple)?.len();
+                for index in 0..count {
+                    let field = self.subst.ground.view().list(fields).map_err(bad_tuple)?[index];
                     let field_ty = AbiParamTy::from_sig(self.air_type(field)?);
                     let place = self.declare_param(field_ty, param, false)?;
                     param += 1;
                     if !naked {
-                        values.push(self.consume(place)?);
+                        let value = self.consume(place)?;
+                        self.expr_scratch.operands.push(value);
                     }
                 }
                 if !naked {
-                    tuple = Some((i, ty, self.ops(&values)?));
+                    tuple = Some((i, ty, self.commit_operands(mark)?));
                 }
                 parameters.push(None);
             } else {
@@ -810,7 +988,11 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         Ok(())
     }
 
-    fn finish(mut self, source_entry: bool) -> Result<LoweredAir<A>, BuildError> using alloc: Alloc<'a>
+    fn finish(self, source_entry: bool) -> Result<LoweredAir<A>, BuildError> using alloc: Alloc<'a> {
+        self.finish_direct(source_entry)?.into_owned(alloc)
+    }
+
+    fn finish_direct(mut self, source_entry: bool) -> Result<DirectAirLowering<A>, BuildError> using alloc: Alloc<'a>
     {
         self.finish_refs()?;
         let entry = if source_entry {
@@ -823,41 +1005,57 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         } else {
             None
         };
+        let mut stmt_order = None;
+        let mut end = 0u32;
         for (index, block) in self.blocks.iter().copied().enumerate() {
-            let start = ix(self.air.0.statements.len())?;
-            let mut next = block.first;
-            while let Some(at) = next {
-                let pending = self.statements[at as usize];
-                if let StmtKind::BorrowPlace { loan, .. } = pending.row.kind {
-                    self.air.0.loans[loan as usize].statement = ix(self.air.0.statements.len())?;
-                }
-                self.air.0.statements.push(pending.row);
-                next = pending.next;
-            }
-            if block.first.is_none() {
-                let block = Block(ix(index)?);
-                if index == 0
-                    || self.statements.iter().any(|stmt| self.reaches(stmt.row.kind, block))
-                {
+            let start = end;
+            let mut at = if let Some(first) = block.first {
+                first
+            } else {
+                if index == 0 || block.incoming {
                     return Err(malformed(
                         "an AIR control-flow edge targeting an unfinished block",
                     ));
                 }
-                self.air
-                    .0
-                    .statements
-                    .push(Statement { kind: StmtKind::Unreachable, span: Span::default() });
+                let at = ix(self.air.0.statements.len())?;
+                if at == NO_STMT {
+                    return Err(malformed("an AIR statement column past u32"));
+                }
+                self.air.0.statements.push(Statement { kind: StmtKind::Unreachable, span: Span::default() });
+                self.stmt_next.push(NO_STMT);
+                at
+            };
+            while at != NO_STMT {
+                if at != end && stmt_order.is_none() {
+                    let mut order = Vec::with_capacity_in(self.stmt_next.len(), self.backing);
+                    for previous in 0..end {
+                        order.push(previous);
+                    }
+                    stmt_order = Some(order);
+                }
+                if let Some(order) = &mut stmt_order {
+                    order.push(at);
+                }
+                // Loan declarations refer to the logical statement position.
+                if !self.air.0.loans.is_empty()
+                    && let StmtKind::BorrowPlace { loan, .. } = self.air.0.statements[at as usize].kind
+                {
+                    self.air.0.loans[loan as usize].statement = end;
+                }
+                end += 1;
+                at = self.stmt_next[at as usize];
             }
-            let end = ix(self.air.0.statements.len())?;
             self.air.0.blocks.push(BlockDecl { stmts: Range { start, end }, kind: block.kind });
         }
         self.air.0.origins = ix(self.air.0.loans.len())?;
-        let (builder, backing) = LinearGuard::dismiss(self.air);
-        let mut air = guard(builder.finish(), backing);
-        air.0.check().map_err(BuildError::AirBody)?;
-        let (body, _) = LinearGuard::dismiss(air);
-        Ok(LoweredAir {
-            body,
+        let (builder, _) = LinearGuard::dismiss(self.air);
+        Ok(DirectAirLowering {
+            builder,
+            stmt_order,
+            facts: self.facts,
+            array_tys: self.array_tys,
+            drop_answers: self.drop_answers,
+            air_types: self.air_types,
             owner: self.body.owner,
             entry,
             using_caps: self.using_caps,
@@ -867,28 +1065,63 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         })
     }
 
-    fn reaches(&self, stmt: StmtKind, target: Block) -> bool {
-        let unwinds_to_target = |unwind| unwind == Unwind::Cleanup(target);
+    fn record_statement(&mut self, block: Block, stmt: StmtKind, span: Span) {
+        let blocks = &mut self.blocks;
         match stmt {
-            StmtKind::Goto(next) | StmtKind::Defer(next) => next == target,
-            StmtKind::SwitchInt { cases, otherwise, .. } => {
-                otherwise == target
-                    || self.air.0.cases[cases.range()].iter().any(|case| case.target == target)
+            StmtKind::Goto(next) => {
+                blocks[next.index()].incoming = true;
+                blocks[next.index()].incoming_goto = true;
             }
-            StmtKind::Suspend { resume, drop, .. } => resume == target || drop == target,
+            StmtKind::Defer(next) => blocks[next.index()].incoming = true,
+            StmtKind::SwitchInt { cases, otherwise, .. } => {
+                blocks[otherwise.index()].incoming = true;
+                for case in &self.air.0.cases[cases.range()] {
+                    blocks[case.target.index()].incoming = true;
+                }
+            }
+            StmtKind::Suspend { .. } | StmtKind::Cancelled => {
+                // Each suspension terminates its block, so the lowest block
+                // number wins even if we emit a later block first.
+                self.facts.has_suspend = true;
+                if block.0 < self.first_suspend_block {
+                    self.first_suspend_block = block.0;
+                    self.facts.first_suspend_span = Some(span);
+                }
+                if let StmtKind::Suspend { kind, resume, drop } = stmt {
+                    blocks[resume.index()].incoming = true;
+                    blocks[drop.index()].incoming = true;
+                    if matches!(kind, blaze_air::tys::SuspendKind::Do { .. }) && block.0 < self.first_do_block {
+                        self.first_do_block = block.0;
+                        self.facts.first_do_span = Some(span);
+                    }
+                }
+            }
             StmtKind::DropPlace { next, unwind, .. }
             | StmtKind::DropWith { next, unwind, .. }
             | StmtKind::Assert { next, unwind, .. }
             | StmtKind::RefineCheck { next, unwind, .. } => {
-                next == target || unwinds_to_target(unwind)
+                self.facts.has_drop |= matches!(stmt, StmtKind::DropPlace { .. } | StmtKind::DropWith { .. });
+                blocks[next.index()].incoming = true;
+                if let Unwind::Cleanup(target) = unwind {
+                    blocks[target.index()].incoming = true;
+                }
             }
             StmtKind::CallPoly { next, unwind, .. }
             | StmtKind::Intrinsic { next, unwind, .. }
             | StmtKind::InlineAsm { next, unwind, .. } => {
-                next == Some(target) || unwinds_to_target(unwind)
+                if let Some(target) = next {
+                    blocks[target.index()].incoming = true;
+                }
+                if let Unwind::Cleanup(target) = unwind {
+                    blocks[target.index()].incoming = true;
+                }
+            }
+            StmtKind::Assign { value, .. } => {
+                if let Value::Aggregate { kind: AggregateKind::Array, ty, .. } = value {
+                    crate::air_stage_b::mark_array_ty(&mut self.array_tys, ty);
+                }
             }
             StmtKind::Nop
-            | StmtKind::Assign { .. }
             | StmtKind::BorrowPlace { .. }
             | StmtKind::TwoPhaseActivate(_)
             | StmtKind::LoadPlace { .. }
@@ -902,11 +1135,10 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             | StmtKind::Unreachable
             | StmtKind::Assume(_)
             | StmtKind::SetDiscriminant { .. }
-            | StmtKind::Cancelled
             | StmtKind::Terminate
             | StmtKind::FakeRead(_)
             | StmtKind::Deinit(_)
-            | StmtKind::TailCall { .. } => false,
+            | StmtKind::TailCall { .. } => {}
         }
     }
 
@@ -1012,10 +1244,17 @@ using alloc: Alloc<'a> {
         index: u32,
         mutable: bool,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
-        let place = local_gate::param(&mut self.air.0, &mut self.roots, ty, index, mutable)?;
-        self.local_identities.push(None);
-        self.local_exprs.push(None);
+        let place = local_gate::param(&mut self.air.0, &mut self.facts.root_places, ty, index, mutable)?;
+        if self.track_identities {
+            self.local_identities.push(None);
+            self.local_exprs.push(None);
+        }
         Ok(place)
+    }
+
+    fn root_place(&self, local: Local) -> Result<PlaceId, BuildError> {
+        self.facts.root_places.get(local.index()).copied().flatten()
+            .ok_or(malformed("an AIR local without a root place"))
     }
 
     pub(super) fn declare_var(
@@ -1051,9 +1290,11 @@ using alloc: Alloc<'a> {
         identity: Option<Identity>,
         expr_id: Option<ExprId>,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
-        let place = local_gate::non_param(&mut self.air.0, &mut self.roots, ty, kind, mutable)?;
-        self.local_identities.push(identity);
-        self.local_exprs.push(expr_id);
+        let place = local_gate::non_param(&mut self.air.0, &mut self.facts.root_places, ty, kind, mutable)?;
+        if self.track_identities {
+            self.local_identities.push(identity);
+            self.local_exprs.push(expr_id);
+        }
         Ok(place)
     }
 
@@ -1165,17 +1406,24 @@ using alloc: Alloc<'a> {
                 self.backing,
             )
         } else {
-            let ty = self.ground_types[air_ty.index()];
+            self.concrete_needs_drop(self.ground_types[air_ty.index()])
+        }
+    }
+
+    fn concrete_needs_drop(&mut self, ty: PTy) -> Result<bool, BuildError> {
+        let adts = self.adts;
+        let subst = &mut *self.subst;
+        crate::air_stage_b::cached_drop_answer(&mut self.drop_answers, ty, || {
             crate::drop_facts::needs_drop(
                 ty,
-                self.subst.ground,
-                self.adts.facts(),
-                self.adts.lang_adt(blaze_typeck::LangItem::ManuallyDrop),
-                &mut |ty, ground| self.adts.drop_impl(ty, ground),
-                self.subst.scratch,
+                subst.ground,
+                adts.facts(),
+                adts.lang_adt(blaze_typeck::LangItem::ManuallyDrop),
+                &mut |ty, ground| adts.drop_impl(ty, ground),
+                subst.scratch,
             )
             .map_err(crate::shims::needs_drop_error)
-        }
+        })
     }
 
     fn schedule(&mut self, place: PlaceId, storage: bool, span: Span) -> Result<(), BuildError> {
@@ -1228,7 +1476,10 @@ using alloc: Alloc<'a> {
 
     fn block(&mut self, kind: BlockKind) -> Result<Block, BuildError> {
         let id = Block(ix(self.blocks.len())?);
-        self.blocks.push(PendingBlock { kind, first: None, last: None });
+        self.facts.has_landing |= kind != BlockKind::Normal;
+        self.blocks.push(PendingBlock {
+            kind, first: None, last: None, incoming: false, incoming_goto: false,
+        });
         Ok(id)
     }
 
@@ -1242,11 +1493,19 @@ using alloc: Alloc<'a> {
 
     fn emit(&mut self, kind: StmtKind, span: Span) -> Result<(), BuildError> {
         let block = self.current.ok_or(malformed("an AIR statement outside a block"))?;
-        let at = ix(self.statements.len())?;
-        self.statements.push(PendingStmt { row: Statement { kind, span }, next: None });
+        let at = ix(self.air.0.statements.len())?;
+        if at == NO_STMT {
+            return Err(malformed("an AIR statement column past u32"));
+        }
+        self.record_statement(block, kind, span);
+        let arena = self.air.1;
+        with alloc = arena {
+            self.air.0.statements.push(Statement { kind, span });
+        }
+        self.stmt_next.push(NO_STMT);
         let pending = &mut self.blocks[block.index()];
         if let Some(last) = pending.last {
-            self.statements[last as usize].next = Some(at);
+            self.stmt_next[last as usize] = at;
         } else {
             pending.first = Some(at);
         }

@@ -42,6 +42,7 @@ mod verifier;
 pub use compiler::compile;
 pub use record::AirRecordError;
 pub use sink::{AirInstruction, AirLayout, AirToSink, SsaSink};
+pub use tys::{LoweringHints, LoweringView, VerifiedLowering, verify_lowering, verify_lowering_in};
 
 /// High-level ownership operations are legal in this stage.
 #[derive(Debug)]

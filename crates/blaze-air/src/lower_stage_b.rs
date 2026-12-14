@@ -4,9 +4,9 @@
 use core::alloc::Allocator;
 
 use crate::tys::{
-    AggregateKind, AirBodyView, AirTy, AsmArch, BinOp, Block as AirBlock, BlockKind as AirBlockKind, Callee, CalleeId,
+    AggregateKind, AirTy, AsmArch, BinOp, Block as AirBlock, BlockKind as AirBlockKind, Callee, CalleeId,
     CastKind, ConstId, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, PortableTys, Proj, Range,
-    Span, StmtKind, SuspendKind, UnOp, Unwind, Value, VerifiedAirBody,
+    LoweringHints, LoweringView, Span, StmtKind, SuspendKind, UnOp, Unwind, Value, VerifiedAirBody, VerifiedLowering,
 };
 use blaze_format::SpanRef;
 use blaze_lir::builder::{FuncSink, LirSink, MemAttrs, Param, Sink, To, Variadic};
@@ -668,6 +668,22 @@ impl CallPass {
         }
     }
 
+    // Compact non-empty result registers in ABI order, keeping sret separate.
+    fn result_registers(self) -> ([Param; 4], usize, Option<Param>) {
+        let mut regs = self.registers(true);
+        if self.indirect() {
+            return (regs, 0, Some(regs[0]));
+        }
+        let mut len = 0;
+        for i in 0..regs.len() {
+            if !regs[i].ty.is_none() {
+                regs[len] = regs[i];
+                len += 1;
+            }
+        }
+        (regs, len, None)
+    }
+
     fn fields(self, pointer_bytes: u8) -> [(u8, Option<u8>); 4] {
         core::array::from_fn(|i| match self {
             Self::Wide(_) => (i as u8 * pointer_bytes, None),
@@ -994,6 +1010,7 @@ pub struct StageBOpts {
 struct LocalState {
     slot: Option<SlotId>,
     value: Option<Ssa>,
+    value_gen: u32,
     param: Option<Ssa>,
     ty: Option<Ty>,
     root_place: Option<PlaceId>,
@@ -1011,19 +1028,6 @@ impl BlockLiveness<'_> {
     #[inline]
     fn has_params(self) -> bool {
         self.words != 0
-    }
-
-    #[inline]
-    fn live_in_count(self, block: usize) -> usize {
-        if self.words == 0 {
-            return 0;
-        }
-        let base = block * self.words;
-        let mut count = 0usize;
-        for &word in &self.live_in[base..base + self.words] {
-            count += word.count_ones() as usize;
-        }
-        count
     }
 
     #[inline]
@@ -1050,7 +1054,7 @@ impl BlockLiveness<'_> {
 }
 
 fn for_each_air_block_succ(
-    view: AirBodyView<'_>,
+    view: LoweringView<'_>,
     block: usize,
     mut visit: impl FnMut(usize, bool),
 ) {
@@ -1058,7 +1062,7 @@ fn for_each_air_block_succ(
     if stmts.start >= stmts.end {
         return;
     }
-    let last = view.statements[(stmts.end - 1) as usize].kind;
+    let last = view.statement_at((stmts.end - 1) as usize).kind;
     match last {
         StmtKind::Goto(target) => visit(target.0 as usize, false),
         StmtKind::SwitchInt { cases, otherwise, .. } => {
@@ -1117,7 +1121,7 @@ fn for_each_air_block_succ(
 /// Backward bitset liveness over SSA-promoted block-param candidates (`O(B * words)` storage,
 /// worklist fixpoint). Returns a flat `num_blocks * words` `live_in` bitset.
 fn compute_block_liveness(
-    view: AirBodyView<'_>,
+    view: LoweringView<'_>,
     ssa_locals: &[u32],
     return_local: Option<u32>,
 ) -> Vec<u64> using alloc: Alloc<'_> {
@@ -1210,7 +1214,7 @@ fn compute_block_liveness(
         };
 
         for stmt_idx in index_range(block.stmts).rev() {
-            match view.statements[stmt_idx].kind {
+            match view.statement_at(stmt_idx).kind {
                 StmtKind::Assign { dest, value } => {
                     mark_dest_write(dest, use_bits.as_mut_slice(), def_bits.as_mut_slice());
                     mark_use_value(value, use_bits.as_mut_slice());
@@ -1488,10 +1492,23 @@ pub fn lower_stage_a_to_b_with_allocator<A: Allocator + Copy>(
     output: A,
     scratch_alloc: Alloc<'_>,
 ) -> Result<VerifiedStageB<A>, StageBError> {
+    lower_lowering_to_b_with_allocator(body.as_lowering(), LoweringHints::default(), cx, opts, output, scratch_alloc)
+}
+
+/// Materialize verified LIR from borrowed AIR in logical statement order.
+pub fn lower_lowering_to_b_with_allocator<A: Allocator + Copy>(
+    body: VerifiedLowering<'_>,
+    hints: LoweringHints<'_>,
+    cx: &mut impl StageBLowerCx,
+    opts: StageBOpts,
+    output: A,
+    scratch_alloc: Alloc<'_>,
+) -> Result<VerifiedStageB<A>, StageBError> {
     let mut slot_names = scratch(Vec::new(), scratch_alloc);
     let PreparedStageB { builder, coroutine, mut stats } = with alloc = scratch_alloc {
         emit_stage_a(
             body,
+            hints,
             cx,
             opts,
             Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)),
@@ -1557,7 +1574,21 @@ struct PreparedStageB<A: Allocator + Clone, S: Sink<A>> {
 }
 
 fn emit_stage_a<A: Allocator + Clone, S: Sink<A>>(
-    body: &VerifiedAirBody<'_>,
+    body: VerifiedLowering<'_>,
+    hints: LoweringHints<'_>,
+    cx: &mut impl StageBLowerCx,
+    opts: StageBOpts,
+    builder: Builder<A, S>,
+    slot_names: Option<&mut Vec<SlotName>>,
+) -> Result<PreparedStageB<A, S>, StageBError>
+using alloc: Alloc<'_> {
+    body.with_tys(alloc, |tys| emit_lowering(body.view(), tys, hints, cx, opts, builder, slot_names))
+}
+
+fn emit_lowering<A: Allocator + Clone, S: Sink<A>>(
+    view: LoweringView<'_>,
+    tys: &PortableTys,
+    hints: LoweringHints<'_>,
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
     mut builder: Builder<A, S>,
@@ -1567,17 +1598,23 @@ using alloc: Alloc<'_> {
     if !matches!(opts.ptr_bits, 32 | 64) {
         return Err(StageBError::Unsupported { statement: 0, operation: "pointer width" });
     }
-    let view = body.view();
-    let tys = body.tys();
     let mut locals = scratch(Vec::from_elem(LocalState::default(), view.locals.len()), alloc);
-    for (index, place) in view.places.iter().enumerate() {
-        if place.parent.is_none() && locals[place.local.index()].root_place.is_none() {
-            locals[place.local.index()].root_place = Some(PlaceId(index as u32));
+    if let Some(roots) = hints.root_places {
+        if roots.len() != locals.len() {
+            return Err(StageBError::Unsupported { statement: 0, operation: "root place count" });
+        }
+    } else {
+        for (index, place) in view.places.iter().enumerate() {
+            if place.parent.is_none() && locals[place.local.index()].root_place.is_none() {
+                locals[place.local.index()].root_place = Some(PlaceId(index as u32));
+            }
         }
     }
     let return_local = view.locals.iter().position(|row| row.kind == LocalKind::Return)
         .map(|index| Local(index as u32));
-    for row in view.statements {
+    let mut drop_cleanup = false;
+    for index in 0..view.stmt_len() {
+        let row = view.statement_at(index);
         let address = match row.kind {
             StmtKind::BorrowPlace { place, .. } => Some(place),
             StmtKind::Assign { value, .. } => match value {
@@ -1597,10 +1634,12 @@ using alloc: Alloc<'_> {
                 | Value::OffsetOf { .. }
                 | Value::FormatArgs { .. } => None,
             },
-            StmtKind::DropPlace { place, .. } => {
+            StmtKind::DropPlace { place, unwind, .. } => {
+                drop_cleanup |= matches!(unwind, Unwind::Cleanup(_));
                 (cx.needs_drop(view.places[place.0 as usize].ty, tys) != NeedsDrop::No).then_some(place)
             }
-            StmtKind::DropWith { place, is_bump_alloc, needs_drop, .. } => {
+            StmtKind::DropWith { place, is_bump_alloc, needs_drop, unwind, .. } => {
+                drop_cleanup |= matches!(unwind, Unwind::Cleanup(_));
                 let needs = cx.needs_drop(view.places[place.0 as usize].ty, tys);
                 (!is_bump_alloc || needs_drop || !matches!(needs, NeedsDrop::No | NeedsDrop::DropWithBumpElidable))
                     .then_some(place)
@@ -1667,7 +1706,9 @@ using alloc: Alloc<'_> {
         }
         drop_slots.push((slot, initialized));
     }
-    let has_landing = view.blocks.iter().any(|block| block.kind != AirBlockKind::Normal);
+    let has_landing = hints.has_landing.unwrap_or_else(|| {
+        view.blocks.iter().any(|block| block.kind != AirBlockKind::Normal)
+    });
     let mut blocks = scratch(Vec::with_capacity(view.blocks.len()), alloc);
     for block in view.blocks {
         let kind = match block.kind {
@@ -1680,11 +1721,20 @@ using alloc: Alloc<'_> {
         let body = if kind.is_landing() { builder.create_block(BlockKind::Normal) } else { entry };
         blocks.push(Blocks { entry, body });
     }
+    let mut call_params = scratch(Vec::new(), alloc);
+    let mut call_args = scratch(Vec::new(), alloc);
+    let mut edge_args = scratch(Vec::new(), alloc);
+    let mut case_ranges = scratch(Vec::new(), alloc);
+    let mut intrinsic_inputs = scratch(Vec::new(), alloc);
+    let mut asm_outputs = scratch(Vec::new(), alloc);
+    let mut saved_flags = scratch(Vec::new(), alloc);
     let mut lower = Lower {
         view,
         tys,
         cx,
         builder,
+        current_gen: 1,
+        root_places: hints.root_places,
         locals: locals.as_mut_slice(),
         blocks: blocks.as_slice(),
         drop_slots: drop_slots.as_slice(),
@@ -1701,10 +1751,17 @@ using alloc: Alloc<'_> {
         panic_returned_lir: None,
         panic_panicked_lir: None,
         slot_names,
+        call_params: &mut *call_params,
+        call_args: &mut *call_args,
+        edge_args: &mut *edge_args,
+        case_ranges: &mut *case_ranges,
+        intrinsic_inputs: &mut *intrinsic_inputs,
+        asm_outputs: &mut *asm_outputs,
+        saved_flags: &mut *saved_flags,
         stmt_temps: blaze_own::Vec::new_in(alloc),
         statement: 0,
     };
-    lower.emit(has_landing)?;
+    lower.emit(has_landing || drop_cleanup)?;
     let mut stats = lower.stats;
     stats.func_sink_op_block_allocs = lower.builder.sink().allocated_op_block_columns();
     let coroutine_shape = match plan {
@@ -1742,13 +1799,28 @@ pub fn lower_stage_a_to_sink_in<'a, O, S: LirSink<Alloc<'a>, Out = O> + Sink<All
     sink: S,
     alloc: Alloc<'a>,
 ) -> Result<(O, StageBStats), StageBError> {
-    if opts.coroutine_ty.is_some() || body.view().statements.iter().any(|row| {
-        matches!(row.kind, StmtKind::Suspend { .. } | StmtKind::Cancelled)
+    lower_lowering_to_sink_in(body.as_lowering(), LoweringHints::default(), cx, opts, sink, alloc)
+}
+
+/// Drive a sink from borrowed AIR without materializing a columnar LIR function.
+pub fn lower_lowering_to_sink_in<'a, O, S: LirSink<Alloc<'a>, Out = O> + Sink<Alloc<'a>, State = S>>(
+    body: VerifiedLowering<'_>,
+    hints: LoweringHints<'_>,
+    cx: &mut impl StageBLowerCx,
+    opts: StageBOpts,
+    sink: S,
+    alloc: Alloc<'a>,
+) -> Result<(O, StageBStats), StageBError> {
+    let view = body.view();
+    if opts.coroutine_ty.is_some() || hints.has_suspend.unwrap_or_else(|| {
+        (0..view.stmt_len()).any(|index| matches!(
+            view.statement_at(index).kind, StmtKind::Suspend { .. } | StmtKind::Cancelled
+        ))
     }) {
         return Err(StageBError::CoroutineLayout);
     }
     let PreparedStageB { builder, stats, .. } = with alloc = alloc {
-        emit_stage_a(body, cx, opts, Builder::with_sink(opts.ptr_bits, alloc, sink), None)
+        emit_stage_a(body, hints, cx, opts, Builder::with_sink(opts.ptr_bits, alloc, sink), None)
     }?;
     Ok((builder.finish_sink().map_err(StageBError::Build)?, stats))
 }
@@ -1773,7 +1845,8 @@ pub fn lower_do_machine_to_lir_with_allocator<A: Allocator + Copy>(
 ) -> Result<(VerifiedFunc<A>, MachineShape), StageBError> {
     with alloc = scratch {
         let PreparedStageB { builder, coroutine, .. } = emit_stage_a(
-            body,
+            body.as_lowering(),
+            LoweringHints::default(),
             cx,
             opts,
             Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)),
@@ -1825,11 +1898,13 @@ fn normalize_const_bits(bits: u128, storage_bits: u32, signed: bool, width: u8) 
 }
 
 struct Lower<'a, 'b, 's, A: Allocator + Clone, C, S: Sink<A>> {
-    view: AirBodyView<'b>,
+    view: LoweringView<'b>,
     tys: &'b PortableTys,
     cx: &'a mut C,
     builder: Builder<A, S>,
     locals: &'a mut [LocalState],
+    current_gen: u32,
+    root_places: Option<&'a [Option<PlaceId>]>,
     blocks: &'a [Blocks],
     drop_slots: &'a [(SlotId, bool)],
     drop_affected: &'a [Range],
@@ -1845,6 +1920,13 @@ struct Lower<'a, 'b, 's, A: Allocator + Clone, C, S: Sink<A>> {
     panic_returned_lir: Option<Block>,
     panic_panicked_lir: Option<Block>,
     slot_names: Option<&'a mut Vec<SlotName>>,
+    call_params: &'a mut Vec<Param>,
+    call_args: &'a mut Vec<Ssa>,
+    edge_args: &'a mut Vec<Ssa>,
+    case_ranges: &'a mut Vec<(u128, Block, core::ops::Range<usize>)>,
+    intrinsic_inputs: &'a mut Vec<(AirTy, IntrinsicValue)>,
+    asm_outputs: &'a mut Vec<Option<Ty>>,
+    saved_flags: &'a mut Vec<Ssa>,
     stmt_temps: blaze_own::Vec<SlotId, Alloc<'s>>,
     statement: u32,
 }
@@ -1862,6 +1944,19 @@ const DO_STATUS_ASK: u128 = 0;
 const DO_STATUS_DONE: u128 = 1;
 
 impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C, S> {
+    // Block-local definitions expire together. Coroutine parameters remain
+    // available on every poll until shadowed by a definition in this block.
+    fn local_value(&self, index: usize) -> Option<Ssa> {
+        let state = &self.locals[index];
+        if state.value_gen == self.current_gen {
+            state.value
+        } else if self.plan.is_some() {
+            state.param
+        } else {
+            None
+        }
+    }
+
     fn unsupported(&self, operation: &'static str) -> StageBError {
         StageBError::Unsupported { statement: self.statement, operation }
     }
@@ -1916,7 +2011,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         Ok(LocalLayout { size: layout.size, align: layout.align, ty: lir })
     }
 
-    fn emit(&mut self, has_landing: bool) -> Result<(), StageBError> using alloc: Alloc<'_> {
+    fn emit(&mut self, throw_storage: bool) -> Result<(), StageBError> using alloc: Alloc<'_> {
         let abi = self.cx.entry_abi(self.opts.conv)?;
         let mut attrs = self.cx.entry_attrs();
         if abi.nounwind {
@@ -1928,7 +2023,6 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             .count();
         let mut params = scratch(Vec::with_capacity(param_locals.saturating_mul(4).saturating_add(2)), alloc);
         let mut arguments = scratch(Vec::with_capacity(param_locals), alloc);
-        let mut returns = scratch(Vec::with_capacity(4), alloc);
         let mut ssa_candidates = scratch(Vec::with_capacity(self.view.locals.len()), alloc);
         let mut float_registers = 0;
         let mut va_list = None;
@@ -1941,20 +2035,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         } else {
             CallPass::Ignore
         };
-        for param in return_pass.registers(true).into_iter().filter(|param| !param.ty.is_none()) {
-            if return_pass.indirect() {
-                params.push(param);
-            } else {
-                returns.push(param);
-            }
-        }
-        let mut throw_storage = has_landing;
-        if self.view.statements.iter().any(|row| matches!(
-            row.kind,
-            StmtKind::DropPlace { unwind: Unwind::Cleanup(_), .. }
-                | StmtKind::DropWith { unwind: Unwind::Cleanup(_), .. }
-        )) {
-            throw_storage = true;
+        let (mut result_regs, mut result_count, hidden) = return_pass.result_registers();
+        if let Some(param) = hidden {
+            params.push(param);
         }
         if throw_storage {
             let size = self.opts.ptr_bits / 8;
@@ -2100,8 +2183,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             {
                 return Err(StageBError::CoroutineLayout);
             }
-            returns.extend_from_slice(&[Param::of(Ty::I64), Param::of(Ty::I64)]);
+            result_regs[..2].fill(Param::of(Ty::I64));
+            result_count = 2;
         }
+        let returns = &result_regs[..result_count];
         let caller_location_at = if tracks_caller {
             let witnesses = self.cx.entry_witnesses() as usize;
             let param = params.len().checked_sub(witnesses)
@@ -2113,7 +2198,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         } else {
             None
         };
-        let sig = self.builder.sig(abi.conv, abi.variadic(), &params, &returns);
+        let sig = self.builder.sig(abi.conv, abi.variadic(), &params, returns);
         self.builder.set_signature(sig);
         self.builder.set_attrs(attrs);
         for (i, row) in self.view.blocks.iter().copied().enumerate() {
@@ -2192,22 +2277,24 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                     if let Some(ty) = state.ty {
                         if !ty.is_none() && state.slot.is_none() && state.value.is_none() {
                             state.value = Some(self.builder.uninit(ty));
+                            state.value_gen = self.current_gen;
                         }
                     }
                 }
             } else {
-                for state in self.locals.iter_mut() {
-                    state.value = if self.plan.is_some() && state.param.is_some() {
-                        state.param
-                    } else {
-                        None
-                    };
+                self.current_gen = self.current_gen.wrapping_add(1);
+                if self.current_gen == 0 {
+                    for state in self.locals.iter_mut() {
+                        state.value_gen = 0;
+                    }
+                    self.current_gen = 1;
                 }
                 if liveness.has_params() {
                     liveness.try_for_each_live_in::<StageBError>(i, |local_idx| {
                         let state = &mut self.locals[local_idx];
                         if let Some(ty) = state.ty {
                             state.value = Some(self.builder.param(ty));
+                            state.value_gen = self.current_gen;
                         }
                         Ok(())
                     })?;
@@ -2215,7 +2302,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             }
             for index in index_range(row.stmts) {
                 self.statement = index as u32;
-                let row = self.view.statements[index];
+                let row = *self.view.statement_at(index);
                 self.builder.set_loc(self.cx.span_ref(row.span));
                 let constructor = match row.kind {
                     StmtKind::Assign { value: Value::Aggregate { kind: AggregateKind::Adt(variant), ty, .. }, .. } => {
@@ -2268,7 +2355,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                     self.builder.unreachable();
                     break;
                 }
-                self.emit_statement(row.kind, &returns, return_pass, liveness)?;
+                self.emit_statement(row.kind, returns, return_pass, liveness)?;
             }
         }
         if let Some(block) = self.terminate {
@@ -2531,6 +2618,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     }
 
     fn root(&self, local: Local) -> Result<PlaceId, StageBError> {
+        if let Some(roots) = self.root_places {
+            let place = roots.get(local.index()).copied().flatten()
+                .ok_or_else(|| self.unsupported("local root place"))?;
+            if !self.view.places.get(place.index()).is_some_and(|row| row.parent.is_none() && row.local == local) {
+                return Err(StageBError::Place { place });
+            }
+            return Ok(place);
+        }
         self.locals.get(local.index())
             .and_then(|state| state.root_place)
             .ok_or_else(|| self.unsupported("local root place"))
@@ -2950,7 +3045,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             Some(ty) => {
                 let state = self.locals[row.local.0 as usize];
                 if row.parent.is_none() && state.slot.is_none() {
-                    return state.value.ok_or(StageBError::Place { place });
+                    return self.local_value(row.local.index()).ok_or(StageBError::Place { place });
                 }
                 let addr = self.address(place)?;
                 Ok(self.load_mem(ty, addr, 0))
@@ -2975,6 +3070,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         let state = &mut self.locals[row.local.0 as usize];
         if row.parent.is_none() && state.slot.is_none() && layout.ty.is_some() {
             state.value = Some(value);
+            state.value_gen = self.current_gen;
             return Ok(());
         }
         let addr = self.address(place)?;
@@ -2984,13 +3080,6 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             self.copy_aggregate(addr, value, layout.size);
         }
         Ok(())
-    }
-
-    fn operand_ty(&self, operand: Operand) -> AirTy {
-        match operand {
-            Operand::Copy(place) | Operand::Move(place) => self.view.places[place.0 as usize].ty,
-            Operand::Const(id) => self.view.consts[id.0 as usize].ty,
-        }
     }
 
     fn operand(&mut self, operand: Operand) -> Result<Ssa, StageBError> {
@@ -3139,28 +3228,27 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     }
 
     fn append_edge_args(
-        &self,
+        &mut self,
         target: AirBlock,
         liveness: BlockLiveness<'_>,
-        args: &mut Vec<Ssa>,
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
         if !liveness.has_params() {
             return Ok(());
         }
         liveness.try_for_each_live_in(target.0 as usize, |local_idx| {
-            let value = self.locals[local_idx].value
+            let value = self.local_value(local_idx)
                 .ok_or_else(|| self.unsupported("missing live-in SSA local value"))?;
-            args.push(value);
+            self.edge_args.push(value);
             Ok(())
         })
     }
 
     fn jump(&mut self, target: AirBlock, liveness: BlockLiveness<'_>) -> Result<(), StageBError> using alloc: Alloc<'_> {
         let body = self.block(target)?.body;
-        let mut args = scratch(Vec::with_capacity(liveness.live_in_count(target.0 as usize)), alloc);
-        self.append_edge_args(target, liveness, &mut args)?;
+        self.edge_args.clear();
+        self.append_edge_args(target, liveness)?;
         self.end_stmt_temps();
-        self.builder.jump((body, &args));
+        self.builder.jump((body, self.edge_args.as_slice()));
         Ok(())
     }
 
@@ -3229,7 +3317,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     }
 
     fn binary(&mut self, op: BinOp, lhs: Operand, rhs: Operand) -> Result<Ssa, StageBError> {
-        let operand_ty = self.operand_ty(lhs);
+        let operand_ty = self.view.operand_ty(&lhs);
         let signed = self.signed(operand_ty);
         let lhs = self.operand(lhs)?;
         let rhs = self.operand(rhs)?;
@@ -3343,7 +3431,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     fn checked_binary(
         &mut self, dest: PlaceId, op: BinOp, lhs: Operand, rhs: Operand,
     ) -> Result<(), StageBError> {
-        let lhs_ty = self.operand_ty(lhs);
+        let lhs_ty = self.view.operand_ty(&lhs);
         let signed = self.signed(lhs_ty);
         let op = match (op, signed) {
             (BinOp::Add, false) => Op::UaddOverflow,
@@ -3563,7 +3651,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     }
 
     fn capture_value(&mut self, operand: Operand) -> Result<Ssa, StageBError> {
-        let ty = self.operand_ty(operand);
+        let ty = self.view.operand_ty(&operand);
         let value = self.operand(operand)?;
         let layout = self.local_layout(ty)?;
         if layout.ty.is_some() {
@@ -3581,7 +3669,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     }
 
     fn unsize(&mut self, operand: Operand, dest: PlaceId) -> Result<(), StageBError> using alloc: Alloc<'_> {
-        let from = self.operand_ty(operand);
+        let from = self.view.operand_ty(&operand);
         let to = self.view.places[dest.index()].ty;
         if from == to {
             let value = self.operand(operand)?;
@@ -3723,7 +3811,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             Value::Repeat { operand, count } => return self.repeat(dest, operand, count),
             Value::ThreadLocalAddr(id) => self.cx.constant_address(&mut self.builder, id)?,
             Value::Unary { op: UnOp::PtrMetadata, operand } => {
-                let source_ty = self.operand_ty(operand);
+                let source_ty = self.view.operand_ty(&operand);
                 let metadata = match self.cx.storage_layout(source_ty, self.tys)?.kind {
                     LayoutKind::WidePointer(metadata) => metadata,
                     LayoutKind::Scalar(Ty::PTR) => {
@@ -3755,7 +3843,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 value
             }
             Value::Unary { op, operand } => {
-                let operand_ty = self.operand_ty(operand);
+                let operand_ty = self.view.operand_ty(&operand);
                 let value = self.operand(operand)?;
                 if value == ZST {
                     return Err(self.unsupported("zero-sized unary operand"));
@@ -3776,7 +3864,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 }
             }
             Value::Cast { kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, operand, .. } => {
-                let ty = self.operand_ty(operand);
+                let ty = self.view.operand_ty(&operand);
                 self.operand(operand)?;
                 let place = self.cx.reify_function(ty)?;
                 let reference = self.builder.reference(RefKind::Func, place);
@@ -3786,7 +3874,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 return self.unsize(operand, dest);
             }
             Value::Cast { kind: CastKind::PtrToPtr | CastKind::MutToConstPointer | CastKind::ArrayToPointer, operand, ty } => {
-                let source_ty = self.operand_ty(operand);
+                let source_ty = self.view.operand_ty(&operand);
                 let source = match self.cx.storage_layout(source_ty, self.tys)?.kind {
                     LayoutKind::Scalar(Ty::PTR) => None,
                     LayoutKind::WidePointer(metadata) => Some(metadata),
@@ -3821,7 +3909,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 }
             }
             Value::Cast { kind, operand, ty } => {
-                let from_air = self.operand_ty(operand);
+                let from_air = self.view.operand_ty(&operand);
                 let operand = self.operand(operand)?;
                 if operand == ZST {
                     return Err(self.unsupported("zero-sized cast"));
@@ -3931,21 +4019,17 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         Ok(())
     }
 
-    fn call_target(
-        &mut self,
-        target: Target,
-        conv: Conv,
-        args: &[Ssa],
-        returns: &[Param],
-        unwind: Option<Block>,
-    ) -> Ssa using alloc: Alloc<'_> {
-        let mut params = scratch(Vec::with_capacity(args.len()), alloc);
-        params.extend_from_iter(args.iter().map(|&value| Param::of(self.builder.ty(value))));
-        let sig = self.builder.sig(conv, Variadic::No, &params, returns);
-        self.call_with_sig(target, sig, args, unwind)
+    fn call_target(&mut self, target: Target, conv: Conv, unwind: Option<Block>) using alloc: Alloc<'_> {
+        self.call_params.clear();
+        for &value in self.call_args.iter() {
+            self.call_params.push(Param::of(self.builder.ty(value)));
+        }
+        let sig = self.builder.sig(conv, Variadic::No, self.call_params.as_slice(), &[]);
+        self.call_with_sig(target, sig, unwind);
     }
 
-    fn call_with_sig(&mut self, target: Target, sig: SigId, args: &[Ssa], unwind: Option<Block>) -> Ssa {
+    fn call_with_sig(&mut self, target: Target, sig: SigId, unwind: Option<Block>) -> Ssa {
+        let args = self.call_args.as_slice();
         if let Some(unwind) = unwind {
             let next = self.builder.create_block(BlockKind::Normal);
             let value = match target {
@@ -3969,12 +4053,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         let total_inputs = index_range(witness_args).len()
             + index_range(using_args).len()
             + index_range(args).len();
-        let mut inputs = scratch(Vec::with_capacity(total_inputs), alloc);
+        self.intrinsic_inputs.clear();
+        self.intrinsic_inputs.reserve(total_inputs);
         for &arg in self.view.operands[index_range(witness_args)].iter()
             .chain(&self.view.operands[index_range(using_args)])
             .chain(&self.view.operands[index_range(args)])
         {
-            let ty = self.operand_ty(arg);
+            let ty = self.view.operand_ty(&arg);
             let kind = self.local_layout(ty)?.ty;
             let value = self.operand(arg)?;
             let value = match kind {
@@ -3982,12 +4067,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 Some(_) => IntrinsicValue::Scalar(value),
                 None => IntrinsicValue::At(value),
             };
-            inputs.push((ty, value));
+            self.intrinsic_inputs.push((ty, value));
         }
         let result = dest.map(|place| self.view.places[place.index()].ty);
         let out = self.cx.intrinsic(&mut self.builder, StageBIntrinsic {
             callee,
-            inputs: &inputs,
+            inputs: self.intrinsic_inputs.as_slice(),
             result,
             diverges: next.is_none(),
             statement: self.statement,
@@ -4056,7 +4141,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             self.set_drop_flags(place, false);
             [address.data, address.metadata.ok_or_else(|| self.unsupported("a trait receiver without vtable metadata"))?]
         } else {
-            let ty = self.operand_ty(receiver);
+            let ty = self.view.operand_ty(&receiver);
             let value = self.operand(receiver)?;
             let size = self.local_layout(ty)?.size;
             if value == ZST || !self.builder.ty(value).is_ptr() {
@@ -4179,13 +4264,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         {
             return Err(self.unsupported("variadic call signature"));
         }
-        let arg_cap = regular.len()
-            .saturating_add(using.len())
-            .saturating_add(witnesses.len())
-            .saturating_mul(4)
-            .saturating_add(4);
-        let mut params = scratch(Vec::with_capacity(arg_cap), alloc);
-        let mut arguments = scratch(Vec::with_capacity(arg_cap), alloc);
+        self.call_params.clear();
+        self.call_args.clear();
         let mut float_registers = 0;
         let ty = if tail.is_some() {
             self.return_local.map(|local| self.view.locals[local.index()].ty)
@@ -4199,44 +4279,41 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         if tail.is_some_and(|caller_pass| caller_pass != pass) {
             return Err(self.unsupported("tail-call result ABI mismatch"));
         }
-        let mut returns = scratch(Vec::with_capacity(4), alloc);
+        let (result_regs, result_count, hidden) = pass.result_registers();
+        let returns = &result_regs[..result_count];
         let mut indirect = None;
-        for param in pass.registers(true).into_iter().filter(|param| !param.ty.is_none()) {
-            if pass.indirect() {
-                let address = if tail.is_some() {
-                    self.return_address.ok_or_else(|| self.unsupported("missing result pointer"))?
-                } else {
-                    let ty = ty.ok_or_else(|| self.unsupported("missing indirect result type"))?;
-                    let layout = self.local_layout(ty)?;
-                    let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
-                    let slot = self.temp_slot(size, layout.align.trailing_zeros() as u8);
-                    let address = self.builder.slot_addr(slot);
-                    indirect = Some(address);
-                    address
-                };
-                params.push(param);
-                arguments.push(address);
+        if let Some(param) = hidden {
+            let address = if tail.is_some() {
+                self.return_address.ok_or_else(|| self.unsupported("missing result pointer"))?
             } else {
-                returns.push(param);
-            }
+                let ty = ty.ok_or_else(|| self.unsupported("missing indirect result type"))?;
+                let layout = self.local_layout(ty)?;
+                let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
+                let slot = self.temp_slot(size, layout.align.trailing_zeros() as u8);
+                let address = self.builder.slot_addr(slot);
+                indirect = Some(address);
+                address
+            };
+            self.call_params.push(param);
+            self.call_args.push(address);
         }
         for (index, &arg) in regular.iter().chain(using.iter()).enumerate() {
             if index == 0 && let Some(data) = dynamic_receiver {
-                params.push(Param::of(Ty::PTR));
-                arguments.push(data);
+                self.call_params.push(Param::of(Ty::PTR));
+                self.call_args.push(data);
                 continue;
             }
             if index >= fixed && abi.variadic.is_some() {
                 let value = self.operand(arg)?;
                 if value == ZST || !matches!(self.builder.ty(value), Ty::PTR | Ty::I32 | Ty::I64 | Ty::F64)
-                    || self.local_layout(self.operand_ty(arg))?.ty.is_none()
+                    || self.local_layout(self.view.operand_ty(&arg))?.ty.is_none()
                 {
                     return Err(self.unsupported("C variadic argument without default promotion"));
                 }
-                arguments.push(value);
+                self.call_args.push(value);
                 continue;
             }
-            let pass = self.cx.call_pass(self.operand_ty(arg), self.tys, abi)?;
+            let pass = self.cx.call_pass(self.view.operand_ty(&arg), self.tys, abi)?;
             if tail.is_some() && pass.indirect() {
                 return Err(self.unsupported("indirect tail-call argument requires caller storage"));
             }
@@ -4250,16 +4327,17 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 continue;
             }
             let value = if pass.indirect() { self.capture_value(arg)? } else { self.operand(arg)? };
-            params.extend_from_iter(pass.registers(false).into_iter().filter(|param| !param.ty.is_none()));
-            arguments.extend_from_iter(self.read_passed(value, pass)?.into_iter().filter(|&value| value != ZST));
+            self.call_params.extend_from_iter(pass.registers(false).into_iter().filter(|param| !param.ty.is_none()));
+            let words = self.read_passed(value, pass)?;
+            self.call_args.extend_from_iter(words.into_iter().filter(|&value| value != ZST));
         }
         if tracked {
             if dynamic_receiver.is_some() {
                 return Err(self.unsupported("tracked dynamic method"));
             }
             let location = self.caller_location_argument()?;
-            params.push(Param::of(Ty::PTR));
-            arguments.push(location);
+            self.call_params.push(Param::of(Ty::PTR));
+            self.call_args.push(location);
         }
         if pass_witnesses {
             for &arg in witnesses {
@@ -4267,8 +4345,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 if value == ZST || !self.builder.ty(value).is_ptr() {
                     return Err(StageBError::Witness { callee });
                 }
-                params.push(Param::of(Ty::PTR));
-                arguments.push(value);
+                self.call_params.push(Param::of(Ty::PTR));
+                self.call_args.push(value);
             }
         } else {
             for &arg in witnesses {
@@ -4278,16 +4356,16 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             }
         }
         let unwind = if tail.is_some() || abi.nounwind { None } else { self.unwind_block(unwind)? };
-        let sig = self.builder.sig(abi.conv, abi.variadic(), &params, &returns);
+        let sig = self.builder.sig(abi.conv, abi.variadic(), self.call_params.as_slice(), returns);
         if tail.is_some() {
             self.stmt_temps.clear();
             match target {
-                Target::Direct(callee) => self.builder.tail_call(Flags::NONE, callee, sig, &arguments),
-                Target::Indirect(callee) => self.builder.tail_call_indirect(Flags::NONE, callee, sig, &arguments),
+                Target::Direct(callee) => self.builder.tail_call(Flags::NONE, callee, sig, self.call_args.as_slice()),
+                Target::Indirect(callee) => self.builder.tail_call_indirect(Flags::NONE, callee, sig, self.call_args.as_slice()),
             }
             return Ok(());
         }
-        let value = self.call_with_sig(target, sig, &arguments, unwind);
+        let value = self.call_with_sig(target, sig, unwind);
         if let Some(dest) = dest {
             let values = core::array::from_fn(|i| match returns.len() {
                 0 if i == 0 => indirect.unwrap_or(ZST),
@@ -4385,14 +4463,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
         let data = self.add_offset(base, call.offset);
         let reference = self.builder.reference(RefKind::Func, call.target.reference);
-        let mut args = [data; 2];
-        let count = if call.target.tracks_caller {
-            args[1] = self.cx.caller_location_at(&mut self.builder, self.statement)?;
-            2
-        } else {
-            1
-        };
-        self.call_target(Target::Direct(reference), call.target.conv, &args[..count], &[], unwind);
+        self.call_args.clear();
+        self.call_args.push(data);
+        if call.target.tracks_caller {
+            let location = self.cx.caller_location_at(&mut self.builder, self.statement)?;
+            self.call_args.push(location);
+        }
+        self.call_target(Target::Direct(reference), call.target.conv, unwind);
         Ok(())
     }
 
@@ -4406,8 +4483,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         let context_ty = context.map(|local| self.view.locals[local.0 as usize].ty);
         let target = self.cx.drop_target(ty, context_ty, self.tys)?;
         let reference = self.builder.reference(RefKind::Func, target.reference);
-        let mut args = scratch(Vec::with_capacity(9), alloc);
-        let mut params = scratch(Vec::with_capacity(9), alloc);
+        self.call_args.clear();
+        self.call_params.clear();
         if let Some(context) = context {
             let context = self.root(context)?;
             let abi = CallAbi::rust(target.conv);
@@ -4416,23 +4493,25 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 let pass = self.cx.call_pass(ty, self.tys, abi)?;
                 if pass != CallPass::Ignore {
                     let value = self.read(place)?;
-                    args.extend_from_iter(self.read_passed(value, pass)?.into_iter().filter(|&value| value != ZST));
-                    params.extend_from_iter(pass.registers(false).into_iter().filter(|param| !param.ty.is_none()));
+                    let words = self.read_passed(value, pass)?;
+                    self.call_args.extend_from_iter(words.into_iter().filter(|&value| value != ZST));
+                    self.call_params.extend_from_iter(pass.registers(false).into_iter().filter(|param| !param.ty.is_none()));
                 }
             }
         } else {
             let PlaceAddress { data, metadata } = self.place_address(place)?;
             for value in [Some(data), metadata].into_iter().flatten() {
-                args.push(value);
-                params.push(Param::of(self.builder.ty(value)));
+                self.call_args.push(value);
+                self.call_params.push(Param::of(self.builder.ty(value)));
             }
         }
         if target.tracks_caller {
-            args.push(self.caller_location_argument()?);
-            params.push(Param::of(Ty::PTR));
+            let location = self.caller_location_argument()?;
+            self.call_args.push(location);
+            self.call_params.push(Param::of(Ty::PTR));
         }
-        let sig = self.builder.sig(target.conv, Variadic::No, &params, &[]);
-        self.call_with_sig(Target::Direct(reference), sig, &args, unwind);
+        let sig = self.builder.sig(target.conv, Variadic::No, self.call_params.as_slice(), &[]);
+        self.call_with_sig(Target::Direct(reference), sig, unwind);
         Ok(())
     }
 
@@ -4570,27 +4649,28 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         let condition = self.operand(cond)?;
         let next_body = self.block(next)?.body;
         let fail = self.builder.create_block(BlockKind::Cold);
-        let mut values = scratch(Vec::with_capacity(liveness.live_in_count(next.0 as usize)), alloc);
-        self.append_edge_args(next, liveness, &mut values)?;
-        let passed = (next_body, values.as_slice());
+        self.edge_args.clear();
+        self.append_edge_args(next, liveness)?;
+        self.end_stmt_temps();
+        let passed = (next_body, self.edge_args.as_slice());
         let failed = (fail, &[][..]);
         let (yes, no) = if expected { (passed, failed) } else { (failed, passed) };
-        self.end_stmt_temps();
         self.builder.br(Flags::NONE, condition, yes, no);
         self.builder.begin(fail);
         let msg_operands = &self.view.operands[index_range(args)];
-        let mut inputs = scratch(Vec::with_capacity(msg_operands.len() + 1), alloc);
+        self.call_args.clear();
         for &operand in msg_operands {
             let value = self.operand(operand)?;
-            if value != ZST { inputs.push(value); }
+            if value != ZST { self.call_args.push(value); }
         }
         let target = self.cx.assert_target(self.statement)?;
         if target.tracks_caller {
-            inputs.push(self.caller_location_argument()?);
+            let location = self.caller_location_argument()?;
+            self.call_args.push(location);
         }
         let reference = self.builder.reference(RefKind::Func, target.reference);
         let unwind = self.unwind_block(unwind)?;
-        self.call_target(Target::Direct(reference), target.conv, &inputs, &[], unwind);
+        self.call_target(Target::Direct(reference), target.conv, unwind);
         self.end_stmt_temps();
         self.builder.unreachable();
         Ok(())
@@ -4609,34 +4689,36 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         next: Option<AirBlock>, unwind: Unwind, liveness: BlockLiveness<'_>,
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
         let arguments = &self.view.operands[index_range(operands)];
-        let mut inputs = scratch(Vec::with_capacity(arguments.len()), alloc);
+        self.call_args.clear();
         for &arg in arguments {
-            let ty = self.asm_register_type(self.operand_ty(arg))?;
+            let ty = self.asm_register_type(self.view.operand_ty(&arg))?;
             let value = self.operand(arg)?;
             let value = if ty.is_vector() {
                 self.load_mem(ty, value, 0)
             } else { value };
-            inputs.push(value);
+            self.call_args.push(value);
         }
         let destinations = &self.view.asm_outputs[index_range(outputs)];
-        let mut output_types = scratch(Vec::with_capacity(destinations.len()), alloc);
+        self.asm_outputs.clear();
         for &dest in destinations {
-            output_types.push(dest.map(|place| {
+            let output = dest.map(|place| {
                 self.asm_register_type(self.view.places[place.index()].ty)
-            }).transpose()?);
+            }).transpose()?;
+            self.asm_outputs.push(output);
         }
         let result = self.cx.inline_asm(&mut self.builder, StageBAsm {
             tables: self.view.lir,
             descriptor: asm,
             arch,
-            inputs: &inputs,
-            outputs: &output_types,
+            inputs: self.call_args.as_slice(),
+            outputs: self.asm_outputs.as_slice(),
             statement: self.statement,
             has_next: next.is_some(),
             unwind,
         })?;
         if let Some(next) = next {
-            for (index, (&dest, &ty)) in destinations.iter().zip(output_types.iter()).enumerate() {
+            for (index, &dest) in destinations.iter().enumerate() {
+                let ty = self.asm_outputs[index];
                 if let Some((dest, ty)) = dest.zip(ty) {
                     let value = if destinations.len() == 1 { result }
                         else { self.builder.project(result, index as u32) };
@@ -4655,6 +4737,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             self.builder.unreachable();
         }
         Ok(())
+    }
+
+    fn restore_drop_flags(&mut self) {
+        for (index, &(slot, _)) in self.drop_slots.iter().enumerate() {
+            let value = self.saved_flags[index];
+            self.store_drop_flag_value(slot, value);
+        }
     }
 
     fn emit_statement(
@@ -4737,29 +4826,35 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 let on = self.operand(on)?;
                 let otherwise_body = self.block(otherwise)?.body;
                 let cases_slice = &self.view.cases[index_range(cases)];
-                let mut total_args = liveness.live_in_count(otherwise.0 as usize);
+                self.edge_args.clear();
+                self.case_ranges.clear();
+                self.case_ranges.reserve(cases_slice.len());
+                self.append_edge_args(otherwise, liveness)?;
+                let default_end = self.edge_args.len();
                 for case in cases_slice {
-                    self.block(case.target)?;
-                    total_args += liveness.live_in_count(case.target.0 as usize);
-                }
-                let mut arg_pool = scratch(Vec::with_capacity(total_args), alloc);
-                self.append_edge_args(otherwise, liveness, &mut arg_pool)?;
-                let default_end = arg_pool.len();
-                let mut case_ranges = scratch(Vec::with_capacity(cases_slice.len()), alloc);
-                for case in cases_slice {
-                    let start = arg_pool.len();
-                    self.append_edge_args(case.target, liveness, &mut arg_pool)?;
-                    let end = arg_pool.len();
-                    case_ranges.push((case.value, self.block(case.target)?.body, start..end));
-                }
-                let arg_slice = arg_pool.as_slice();
-                let mut choices: LinearGuard<Vec<(u128, To<'_>)>, _> =
-                    scratch(Vec::with_capacity(cases_slice.len()), alloc);
-                for (value, body, range) in case_ranges.iter() {
-                    choices.push((*value, (*body, &arg_slice[range.clone()])));
+                    let body = self.block(case.target)?.body;
+                    let start = self.edge_args.len();
+                    self.append_edge_args(case.target, liveness)?;
+                    self.case_ranges.push((case.value, body, start..self.edge_args.len()));
                 }
                 self.end_stmt_temps();
-                self.builder.switch(on, (otherwise_body, &arg_slice[..default_end]), &choices);
+                // To borrows the completed pool only for this switch. Keep the
+                // common case inline, without retaining references across clears.
+                let pool = self.edge_args.as_slice();
+                let mut inline: [(u128, To<'_>); 8] = [(0, (otherwise_body, &[])); 8];
+                let mut large: LinearGuard<Vec<(u128, To<'_>)>, _> = scratch(Vec::new(), alloc);
+                let choices: &[(u128, To<'_>)] = if cases_slice.len() <= inline.len() {
+                    for (slot, (value, body, range)) in inline.iter_mut().zip(self.case_ranges.iter()) {
+                        *slot = (*value, (*body, &pool[range.clone()]));
+                    }
+                    &inline[..cases_slice.len()]
+                } else {
+                    large.extend_from_iter(self.case_ranges.iter().map(|(value, body, range)| {
+                        (*value, (*body, &pool[range.clone()]))
+                    }));
+                    large.as_slice()
+                };
+                self.builder.switch(on, (otherwise_body, &pool[..default_end]), choices);
             }
             StmtKind::Return => {
                 if self.plan.is_some_and(|plan| plan.do_machine.is_some()) {
@@ -4815,7 +4910,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                     }
                     SuspendKind::Do { operand, dest } if plan.do_machine.is_some() => {
                         let value = self.operand(operand)?;
-                        self.write_machine_out(value, self.operand_ty(operand))?;
+                        self.write_machine_out(value, self.view.operand_ty(&operand))?;
                         pending[0] = self.builder.iconst(Ty::I64, DO_STATUS_ASK);
                         pending[1] = self.builder.iconst(Ty::I64, u128::from(point));
                         // LIR suspend edges are parameterless. Their single
@@ -4826,22 +4921,20 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                         let drop_bridge = self.builder.create_block(BlockKind::Normal);
                         // The machine state can carry the flag bytes as SSA values.
                         // End their stack slots before suspension to keep the state relocatable.
-                        let mut saved_flags = scratch(Vec::with_capacity(self.drop_slots.len()), alloc);
+                        self.saved_flags.clear();
+                        self.saved_flags.reserve(self.drop_slots.len());
                         for &(slot, _) in self.drop_slots {
-                            saved_flags.push((slot, self.load_drop_flag(slot)));
+                            let value = self.load_drop_flag(slot);
+                            self.saved_flags.push(value);
                             self.builder.slot_dead(slot);
                         }
                         self.end_stmt_temps();
                         self.builder.suspend(point, resume_bridge, drop_bridge, &pending);
                         self.builder.begin(drop_bridge);
-                        for &(slot, value) in saved_flags.iter() {
-                            self.store_drop_flag_value(slot, value);
-                        }
+                        self.restore_drop_flags();
                         self.jump(drop, liveness)?;
                         self.builder.begin(resume_bridge);
-                        for &(slot, value) in saved_flags.iter() {
-                            self.store_drop_flag_value(slot, value);
-                        }
+                        self.restore_drop_flags();
                         let address = self.machine_pointer(1)?;
                         let ty = self.view.places[dest.0 as usize].ty;
                         let answer = match self.local_layout(ty)?.ty {
@@ -6521,6 +6614,31 @@ mod tests {
             assert_eq!(non_entry_params, 5);
             assert!(non_entry_params < (view.blocks() - 1) * ssa_locals);
 
+            // Reorder the entire loop, including each terminator. Compare every
+            // LIR column, including switch edges with different live-in sets.
+            let mut direct = checked.as_lowering().view();
+            let mut physical = scratch(Vec::with_capacity(direct.stmt_len()), alloc);
+            let mut order = scratch(Vec::with_capacity(direct.stmt_len()), alloc);
+            for i in (0..direct.stmt_len()).rev() {
+                physical.push(*direct.statement_at(i));
+                order.push(i as u32);
+            }
+            let mut roots = scratch(Vec::with_capacity(direct.locals.len()), alloc);
+            for i in 0..direct.locals.len() {
+                roots.push(Some(PlaceId(i as u32)));
+            }
+            direct.statements = physical.as_slice();
+            direct.stmt_order = Some(order.as_slice());
+            let hints = LoweringHints {
+                has_landing: Some(false),
+                root_places: Some(roots.as_slice()),
+                ..LoweringHints::default()
+            };
+            let reordered = lower_lowering_to_b_with_allocator(
+                crate::tys::verify_lowering(direct).unwrap(), hints, &mut facts, OPTS, alloc, alloc,
+            ).unwrap();
+            assert_eq!(reordered.view(), view);
+
             for (n, expected) in [(0u32, 0u128), (1, 1), (5, 15), (10, 55)] {
                 let result = run_in(view, &[Val::Int(u128::from(n))], 1024, alloc).unwrap();
                 assert!(matches!(result, Outcome::Returned(values)
@@ -6730,7 +6848,7 @@ mod tests {
             let body = LinearGuard::new(body.finish(), |b| b.drop_with(alloc));
             let checked = body.verify().unwrap();
             let ssa_locals = [1u32]; // local 1 == `x`
-            let live_in = scratch(compute_block_liveness(checked.view(), &ssa_locals, Some(0)), alloc);
+            let live_in = scratch(compute_block_liveness(checked.as_lowering().view(), &ssa_locals, Some(0)), alloc);
             // `x` (bit 0) MUST remain live-in to Block 1 because Block 3 reads the pre-call `x`.
             assert_eq!(live_in[1] & 1, 1, "unwinding CallPoly must not kill dest along Unwind::Cleanup edge");
             assert_eq!(live_in[2] & 1, 1);

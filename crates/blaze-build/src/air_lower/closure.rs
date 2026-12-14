@@ -1,6 +1,6 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{AirTy, BlockKind, CalleeId, Operand, PlaceId, Proj};
+use blaze_air::tys::{AirTy, BlockKind, CalleeId, Local, Operand, PlaceId, Proj};
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::env_fields::{Cover, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};
@@ -110,7 +110,7 @@ using alloc: Alloc<'a> {
             self.captures.push(CapturePlace { field, referent });
         }
         for (i, &pat) in pats.iter().enumerate() {
-            let src = self.roots[i + 2];
+            let src = self.root_place(Local(ix(i + 2)?))?;
             self.schedule(src, false, self.pat_span(pat))?;
             self.bind_pattern(pat, src)?;
         }

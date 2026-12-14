@@ -6,6 +6,7 @@ use blaze_typeck::{
     AdjustKind, AdtKind, BodyView, Checked, Expr, ExprId, ItemKey, List, PNode, PTy,
 };
 
+use crate::checked_lookup::adjustments;
 use crate::layout::{LayoutCx, Layouts};
 use crate::vtable::{ObjectRead, Shape, Upcast, VtableError, Word};
 use crate::{Adts, BuildError, Subst, ground, ground_own};
@@ -47,14 +48,11 @@ pub(crate) fn read<A: Allocator + Copy>(
         {
             out.push(row);
         }
-        let types = checked.adjusts.column::<2>();
-        for at in reads.adjustments(expression) {
-            let before = if at == reads.adjustments(expression).start {
-                reads.expr_ty(expression)?
-            } else {
-                types[at - 1]
-            };
-            match checked.adjusts.column::<1>()[at] {
+        let mut previous = None;
+        for (kind, target) in adjustments(checked, expression).iter() {
+            let before = previous.map_or_else(|| reads.expr_ty(expression), Ok)?;
+            previous = Some(target);
+            match kind {
                 AdjustKind::Deref { overloaded: Some(m) } => {
                     let self_ty = reads.ground(before)?;
                     if let Some(method) = adts.deref_fn(m)
@@ -65,7 +63,7 @@ pub(crate) fn read<A: Allocator + Copy>(
                 }
                 AdjustKind::Unsize => {
                     let from = reads.ground(before)?;
-                    let to = reads.ground(types[at])?;
+                    let to = reads.ground(target)?;
                     if let Some(row) = reads.upcast(expression, from, to)? {
                         out.push(row);
                     }
@@ -100,11 +98,6 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
             .ok_or(malformed("an expression without a checked type"))
     }
 
-    fn adjustments(&self, expr: ExprId) -> core::ops::Range<usize> {
-        let rows = self.checked.adjusts.column::<0>();
-        rows.partition_point(|&row| row < expr)..rows.partition_point(|&row| row <= expr)
-    }
-
     fn ground(&mut self, ty: PTy) -> Result<PTy, BuildError> {
         ground_own(
             self.checked.types.view(),
@@ -119,11 +112,9 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
 
     fn call(&mut self, expr: Expr, id: ExprId) -> Result<Option<(ItemKey, PTy)>, BuildError> {
         if let Expr::Call { callee, .. } = expr {
-            let adjusted = self.adjustments(callee);
-            let ty = self.checked.adjusts.column::<2>()[adjusted]
+            let ty = adjustments(self.checked, callee)
                 .last()
-                .copied()
-                .map_or_else(|| self.expr_ty(callee), Ok)?;
+                .map_or_else(|| self.expr_ty(callee), |(_, ty)| Ok(ty))?;
             if let PNode::FnDef(item, args) = self
                 .checked
                 .types

@@ -1,7 +1,7 @@
 //! Checked Rust bodies and synthetic instances to verified target LIR.
 //!
-//! Source bodies lower to portable AIR, then resolve ground layout, move and initialization
-//! facts, and call references before streaming into a LIR sink. Synthetic entries use the
+//! Source bodies stream verified AIR columns into a LIR sink, resolving ground layout,
+//! move and initialization facts, and call references along the way. Synthetic entries use the
 //! same ABI, layout, and drop facts directly.
 
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
@@ -14,6 +14,7 @@ mod air_machine;
 mod air_stage_b;
 pub mod asm_discard;
 pub mod cabi;
+mod checked_lookup;
 mod closure;
 pub mod compiled_world;
 mod coroutine;
@@ -47,6 +48,58 @@ pub mod vtable;
 #[cfg(test)]
 mod tests;
 
+/// Keep counts per test thread so other bodies lowered in parallel cannot affect an assertion.
+#[cfg(test)]
+mod lowering_counts {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Counts<T> {
+        pub checked_body_lowering_visits: T,
+        pub owned_air_materializations: T,
+        pub copied_statement_rows: T,
+        pub direct_stage_b_runs: T,
+    }
+
+    std::thread_local! {
+        static COUNTS: Counts<AtomicUsize> = Counts::default();
+    }
+
+    pub(crate) fn visit() {
+        COUNTS.with(|c| c.checked_body_lowering_visits.fetch_add(1, Ordering::Relaxed));
+    }
+
+    pub(crate) fn materialize() {
+        COUNTS.with(|c| c.owned_air_materializations.fetch_add(1, Ordering::Relaxed));
+    }
+
+    pub(crate) fn copy_rows(count: usize) {
+        COUNTS.with(|c| c.copied_statement_rows.fetch_add(count, Ordering::Relaxed));
+    }
+
+    pub(crate) fn direct_run() {
+        COUNTS.with(|c| c.direct_stage_b_runs.fetch_add(1, Ordering::Relaxed));
+    }
+
+    pub(crate) fn snapshot() -> Counts<usize> {
+        COUNTS.with(|c| Counts {
+            checked_body_lowering_visits: c.checked_body_lowering_visits.load(Ordering::Relaxed),
+            owned_air_materializations: c.owned_air_materializations.load(Ordering::Relaxed),
+            copied_statement_rows: c.copied_statement_rows.load(Ordering::Relaxed),
+            direct_stage_b_runs: c.direct_stage_b_runs.load(Ordering::Relaxed),
+        })
+    }
+
+    pub(crate) fn reset() {
+        COUNTS.with(|c| {
+            c.checked_body_lowering_visits.store(0, Ordering::Relaxed);
+            c.owned_air_materializations.store(0, Ordering::Relaxed);
+            c.copied_statement_rows.store(0, Ordering::Relaxed);
+            c.direct_stage_b_runs.store(0, Ordering::Relaxed);
+        });
+    }
+}
+
 use core::alloc::Allocator;
 use core::fmt;
 use std::alloc::Global;
@@ -64,7 +117,8 @@ pub use air_lower::{
 pub use air_machine::build_do_machine_body;
 pub use air_stage_b::{
     AirCoroutine, AirStageB, ColdAirStageB, PreparedAirStageB, build_air_stage_b,
-    prepare_air_stage_b_cold,
+    build_checked_stage_b, build_checked_stage_b_with_contracts, prepare_air_stage_b_cold,
+    prepare_checked_stage_b_cold,
 };
 pub use using_cap::{UsingCap, UsingCapList, UsingCapQuery};
 pub use coroutine::{
@@ -1699,22 +1753,21 @@ pub fn build<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics {
-            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
-        });
-    }
-    let generics = sig
-        .parent_count
-        .checked_add(sig.own_count)
-        .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
-    if subst.args.len() != generics as usize {
-        return Err(BuildError::Malformed {
-            what: "an instance whose argument count is not its fn's generic count",
-        });
-    }
-    let air = lower_checked_to_air(body, checked, sig, subst, adts, alloc)?;
-    build_function_air(air, body, subst, adts, alloc)
+    let lowered = build_checked_stage_b(body, checked, sig, subst, adts, alloc)?;
+    Ok(finish_build(lowered, alloc))
+}
+
+fn do_suspend_error(body: &BodyView<'_>, span: blaze_air::tys::Span) -> BuildError {
+    let Some(expr) = body.exprs.iter().enumerate().find_map(|(index, expr)| {
+        let range = body.expr_ranges.get(index).copied().unwrap_or_default();
+        (matches!(expr, blaze_typeck::Expr::Do(_)) && range.start == span.lo && range.end == span.hi)
+            .then_some(ExprId(index as u32))
+    }) else {
+        return BuildError::Malformed {
+            what: "a .do suspension without its source expression",
+        };
+    };
+    BuildError::Unsupported { expr, what: "a .do suspension outside the machine ABI" }
 }
 
 fn build_function_air<A: Allocator + Copy>(
@@ -1734,24 +1787,7 @@ fn build_function_air<A: Allocator + Copy>(
             blaze_air::tys::StmtKind::Suspend { kind: blaze_air::tys::SuspendKind::Do { .. }, .. },
         )
     }) {
-        let expr = body
-            .exprs
-            .iter()
-            .enumerate()
-            .find_map(|(index, expr)| {
-                let range = body.expr_ranges.get(index).copied().unwrap_or_default();
-                (matches!(expr, blaze_typeck::Expr::Do(_))
-                    && range.start == row.span.lo
-                    && range.end == row.span.hi)
-                    .then_some(ExprId(index as u32))
-            })
-            .ok_or(BuildError::Malformed {
-                what: "a .do suspension without its source expression",
-            })?;
-        return Err(BuildError::Unsupported {
-            expr,
-            what: "a .do suspension outside the machine ABI",
-        });
+        return Err(do_suspend_error(body, row.span));
     }
     let air = blaze_own::LinearGuard::dismiss(air);
     build_lowered_air(air, subst, adts, alloc)
@@ -1767,8 +1803,12 @@ fn build_lowered_air<A: Allocator + Copy>(
     let scratch = erased.handle();
     let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, scratch));
     let lowered = build_air_stage_b(&air, subst, adts, None, scratch, alloc)?;
+    Ok(finish_build(lowered, alloc))
+}
+
+fn finish_build<A: Allocator + Copy>(lowered: AirStageB<A>, alloc: A) -> Built<A> {
     let (func, _) = lowered.lir.into_parts();
-    Ok(air_stage_b::build_from_stage_b(func, lowered.refs, lowered.statics, lowered.vtables, alloc))
+    air_stage_b::build_from_stage_b(func, lowered.refs, lowered.statics, lowered.vtables, alloc)
 }
 
 /// Builds the 1× compiled witness-parameterized generic body (`WITNESS_BODY_ITEM`) for `body`,

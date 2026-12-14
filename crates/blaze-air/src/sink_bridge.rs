@@ -25,10 +25,11 @@ pub use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces};
 use blaze_tier::{Arch, CallClobbers, Machine, TierError};
 
 use crate::lower_stage_b::{
-    StageBError, StageBLowerCx, StageBOpts, StageBStats, VerifiedStageB, lower_stage_a_to_sink_in,
+    StageBError, StageBLowerCx, StageBOpts, StageBStats, VerifiedStageB,
+    lower_lowering_to_b_with_allocator, lower_lowering_to_sink_in,
 };
 use crate::native::{LirAdapter, NativeEmitError};
-use crate::tys::{Callee, StmtKind, VerifiedAirBody};
+use crate::tys::{Callee, LoweringHints, StmtKind, VerifiedAirBody, VerifiedLowering};
 use crate::{AirToSink, StageB, VerifiedAir};
 
 #[derive(Debug)]
@@ -845,13 +846,31 @@ pub fn select_stage_a_cold_direct_isel<'a>(
     selection: DirectIselOpts<'a>,
     alloc: Alloc<'a>,
 ) -> Result<ColdSelection<'a>, SinkBridgeError> {
+    select_lowering_cold_direct_isel(
+        body.as_lowering(), LoweringHints::default(), cx, opts, names, selection, alloc,
+    )
+}
+
+/// Select from verified logical statement order, including the materialized path.
+pub fn select_lowering_cold_direct_isel<'a>(
+    body: VerifiedLowering<'_>,
+    mut hints: LoweringHints<'_>,
+    cx: &mut impl StageBLowerCx,
+    opts: StageBOpts,
+    names: &'a dyn Names,
+    selection: DirectIselOpts<'a>,
+    alloc: Alloc<'a>,
+) -> Result<ColdSelection<'a>, SinkBridgeError> {
     if selection.machine.arch != Arch::Arm64 {
         return Err(SinkBridgeError::UnsupportedMachine(selection.machine));
     }
     let view = body.view();
     if opts.ptr_bits != 64 || opts.conv != Conv::C || opts.coroutine_ty.is_some()
-        || view.blocks.iter().any(|block| block.kind != crate::tys::BlockKind::Normal)
-        || view.statements.iter().any(|row| match row.kind {
+        || *hints.has_landing.get_or_insert_with(|| {
+            view.blocks.iter().any(|block| block.kind != crate::tys::BlockKind::Normal)
+        })
+        || hints.has_suspend == Some(true)
+        || (0..view.stmt_len()).any(|i| match view.statement_at(i).kind {
             StmtKind::InlineAsm { .. } | StmtKind::Intrinsic { .. }
             | StmtKind::Suspend { .. } | StmtKind::Cancelled => true,
             StmtKind::CallPoly { callee, .. } => matches!(view.callees[callee.index()], Callee::Intrinsic { .. }),
@@ -865,13 +884,15 @@ pub fn select_stage_a_cold_direct_isel<'a>(
             | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_) | StmtKind::TailCall { .. } => false,
         })
     {
-        return crate::lower_stage_b::lower_stage_a_to_b_in(body, cx, opts, alloc)
+        return lower_lowering_to_b_with_allocator(body, hints, cx, opts, alloc, alloc)
             .and_then(PlainLir::from_stage_b)
             .map(ColdSelection::Materialized)
             .map_err(SinkBridgeError::StageB);
     }
     let sink = ColdAirSink::new(names, selection, alloc);
-    let (selected, stats) = lower_stage_a_to_sink_in(body, cx, opts, sink, alloc)
+    // Eligibility already excluded both Suspend and Cancelled.
+    hints.has_suspend = Some(false);
+    let (selected, stats) = lower_lowering_to_sink_in(body, hints, cx, opts, sink, alloc)
         .map_err(SinkBridgeError::StageB)?;
     match selected {
         ColdSelection::Direct(plan, out) => Ok(ColdSelection::Direct(plan, finish_stage_a_selection(out, stats)?)),
@@ -1442,6 +1463,21 @@ mod tests {
         ));
         encode(&seal(replayed.emitted).expect("seal replayed record"), &mut replayed_bytes);
         assert_eq!(streamed_bytes.as_slice(), replayed_bytes.as_slice());
+
+        // A non-self-inverse permutation catches both direct indexing and reversed mapping.
+        let rows = body.view().statements;
+        let physical = [rows[2], rows[0], rows[3], rows[1]];
+        let mut view = body.as_lowering().view();
+        view.statements = &physical;
+        view.stmt_order = Some(&[1, 3, 0, 2]);
+        let reordered = crate::verify_lowering(view).expect("verify reordered XOR fixture");
+        let ColdSelection::Direct(_, selected) = select_lowering_cold_direct_isel(
+            reordered, LoweringHints::default(), &mut ScalarFacts::default(), LOWER,
+            &FixtureNames, opts, alloc,
+        ).expect("stream reordered XOR fixture") else { panic!("expected eligible XOR"); };
+        let mut reordered_bytes = AVec::new_in(alloc);
+        encode(&seal(selected.emitted).expect("seal reordered record"), &mut reordered_bytes);
+        assert_eq!(streamed_bytes.as_slice(), reordered_bytes.as_slice());
     }
 
     #[derive(Debug)]

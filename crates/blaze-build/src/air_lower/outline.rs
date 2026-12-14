@@ -4,7 +4,7 @@ use blaze_air::tys::{Range, StmtKind};
 use blaze_typeck::{ExprId, PNode, PTy, PTys};
 
 use super::{
-    Alloc, Allocator, BuildError, FnSig, Instance, Lower, Operand, PlaceId, Vec, malformed,
+    Alloc, Allocator, BuildError, FnSig, Instance, Lower, Operand, PlaceId, malformed,
 };
 use crate::mono_outline::{MonoRegionKind, OutlineOpts, outline_available, plan_mono_outlines};
 use crate::{MonoOutlineTarget, UsingCapList, UsingCapQuery, mono_outline_instance};
@@ -83,17 +83,17 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             region_key: region.key,
             caps: self.using_caps,
         };
-        let mut args = Vec::with_capacity_in(region.live_ins.len(), self.backing);
+        let mark = self.expr_scratch.operands.len();
         for live in &region.live_ins {
             let place = self.binding(live.pat)?;
-            args.push(if live.is_copy { Operand::Copy(place) } else { Operand::Move(place) });
+            self.expr_scratch.operands.push(if live.is_copy { Operand::Copy(place) } else { Operand::Move(place) });
         }
         let instance = mono_outline_instance(target, self.subst.ground)?;
         let callee = self.direct_callee(instance.item, instance.args, false)?;
+        let args = self.commit_operands(mark)?;
         if dest.is_some() {
-            return self.emit_call(callee, &args, &[], dest, expr);
+            return self.emit_call_ranges(callee, args, Range { start: args.end, end: args.end }, dest, expr);
         }
-        let args = self.ops(&args)?;
         let span = self.span(expr);
         let unwind = self.unwind(self.live.len(), span)?;
         self.emit(

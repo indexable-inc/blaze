@@ -7,26 +7,28 @@ use blaze_air::lower_stage_b::{DynamicReceiverPlan, IndirectReceiver, UnsizeCopy
 use blaze_air::lower_stage_b::{
     BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState, DropTarget, EnumTag, FieldLayout, LayoutKind, NeedsDrop, StageBAsm,
     StageBError, StageBLowerCx, StageBOpts, TypeLayout, VerifiedStageB, WitnessPlan,
-    lower_do_machine_to_lir_with_allocator, lower_stage_a_to_b_with_allocator,
+    lower_do_machine_to_lir_with_allocator, lower_lowering_to_b_with_allocator,
 };
 use blaze_air::sink_bridge::{
     AirDirectPlan, ColdSelection, DirectIselOpts, DirectIselOut, Emitted, Named, Names, Outside, PlainLir, RoutinePlaces,
-    SinkBridgeError, select_stage_a_cold_direct_isel,
+    SinkBridgeError, select_lowering_cold_direct_isel,
 };
 use blaze_air::tys::{
-    ASM_CONST_PIECE, AirBodyView, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId, ConstKind, Local, Operand, PlaceId, PortableTy,
+    ASM_CONST_PIECE, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId, ConstKind, Local, Operand, PlaceId, PortableTy,
     PortableTys, StmtKind, Unwind, VerifiedAirBody,
 };
+use blaze_air::{LoweringHints, VerifiedLowering, verify_lowering_in};
 use blaze_code::record::{Space, Symbol, Target as RecordTarget};
 use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Sink, Variadic};
 use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, FnAttrs, RefKind, SlotId};
 use blaze_lir::{Builder, Flags, Ty, Value as Ssa, VerifiedFunc};
 use blaze_own::Alloc;
-use blaze_typeck::{AdtKind, ItemKey, LangItem, PNode, PTy};
+use blaze_typeck::{AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
 
 use crate::air_drop::{self, DropAnalysis};
-use crate::air_lower::{CalleeTarget, LoweredAir};
+use crate::air_lower::{CalleeTarget, ContractAssumeMode, LowerEntry, LoweredAir, lower_checked_direct};
 use crate::guarded::guard;
+use crate::instance::PtyMap;
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListKind, Which};
 use crate::layout::{DynChain, Fields, LayoutCx, LayoutId, Layouts, TagEncoding, Tail, Variants};
@@ -86,6 +88,81 @@ impl<A: Allocator> core::ops::Deref for StageBStatics<A> {
     }
 }
 
+/// Lower a checked ordinary function directly to verified LIR.
+pub fn build_checked_stage_b<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<AirStageB<A>, BuildError> {
+    build_checked_stage_b_with_contracts(
+        body, checked, sig, subst, adts, alloc, ContractAssumeMode::VerifiedOnly, false,
+    )
+}
+
+/// Lower directly with the same contract proof policy as `lower_checked_to_air_with_contracts`.
+pub fn build_checked_stage_b_with_contracts<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+    contract_assume_mode: ContractAssumeMode,
+    verified_contracts: bool,
+) -> Result<AirStageB<A>, BuildError> {
+    with_checked_stage_b(
+        body, checked, sig, subst, adts, alloc, contract_assume_mode, verified_contracts,
+        |cx, scratch| materialize_air_stage_b(cx, None, alloc, scratch),
+    )
+}
+
+/// Keep all builder columns alive until the verified consumer finishes, including on errors.
+fn with_checked_stage_b<A: Allocator + Copy, R>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+    contract_assume_mode: ContractAssumeMode,
+    verified_contracts: bool,
+    emit: impl FnOnce(LowerCx<'_, '_, '_, A>, Alloc<'_>) -> Result<R, BuildError>,
+) -> Result<R, BuildError> {
+    let erased = blaze_own::Erased::new(alloc);
+    let scratch = erased.handle();
+    let mut lowering = guard(lower_checked_direct(
+        body, checked, sig, subst, adts, alloc, LowerEntry::Build, contract_assume_mode, verified_contracts,
+    )?, scratch);
+    let air = &mut lowering.0;
+    // Move the caches before borrowing the builder. The guard still owns every source column.
+    let direct = DirectHints {
+        ground_to_air: core::mem::replace(&mut air.air_types, PtyMap::new_in(alloc)),
+        drop_answers: core::mem::replace(&mut air.drop_answers, PtyMap::new_in(alloc)),
+        array_literal_tys: core::mem::replace(&mut air.array_tys, blaze_own::Vec::new_in(alloc)),
+        hints: air.facts.hints(),
+    };
+    let verified = verify_lowering_in(air.view(), scratch).map_err(BuildError::AirBody)?;
+    if let Some(span) = air.facts.first_do_span {
+        return Err(crate::do_suspend_error(body, span));
+    }
+    #[cfg(test)]
+    crate::lowering_counts::direct_run();
+    let input = StageInput {
+        body: verified,
+        owner: air.owner,
+        entry: air.entry,
+        using_caps: air.using_caps,
+        ground_types: &air.ground_types,
+        refs: &air.refs,
+        callees: &air.callees,
+    };
+    let cx = LowerCx::new(&input, Some(direct), subst, adts, None, None, alloc)?;
+    emit(cx, scratch)
+}
+
 /// Resolve layout, moves and references for checked AIR, then write one verified
 /// function into the destination allocator. Reference places index the returned directory.
 pub fn build_air_stage_b<A: Allocator + Copy>(
@@ -97,8 +174,8 @@ pub fn build_air_stage_b<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
     let _ = core::any::type_name::<A>();
-    let cx = LowerCx::new(air, subst, adts, coroutine, None, alloc)?;
-    materialize_air_stage_b(cx, alloc, scratch)
+    let (cx, _) = LowerCx::owned(air, subst, adts, coroutine, None, alloc)?;
+    materialize_air_stage_b(cx, None, alloc, scratch)
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit coroutine slot map and allocator avoid ambient state")]
@@ -113,26 +190,22 @@ pub(crate) fn build_air_stage_b_coroutine<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
     let _ = core::any::type_name::<A>();
-    let mut cx = LowerCx::new(air, subst, adts, Some(coroutine), slots, alloc)?;
-    let body = cx.body;
-    let opts = cx.stage_opts();
-    let result = lower_stage_a_to_b_with_allocator(&body, &mut cx, opts, alloc, scratch);
-    slot_locals_out.extend_from_slice(&cx.local_slots);
-    if let Some(error) = cx.failure {
-        return Err(error);
-    }
-    let lir = result.map_err(BuildError::AirStageB)?;
-    finish_stage_b(cx, lir, VerifiedStageB::view)
+    let (cx, _) = LowerCx::owned(air, subst, adts, Some(coroutine), slots, alloc)?;
+    materialize_air_stage_b(cx, Some(slot_locals_out), alloc, scratch)
 }
 
 fn materialize_air_stage_b<A: Allocator + Copy>(
     mut cx: LowerCx<'_, '_, '_, A>,
+    slot_locals_out: Option<&mut Vec<(u32, Local), A>>,
     alloc: A,
     scratch: Alloc<'_>,
 ) -> Result<AirStageB<A>, BuildError> {
     let body = cx.body;
     let opts = cx.stage_opts();
-    let result = lower_stage_a_to_b_with_allocator(&body, &mut cx, opts, alloc, scratch);
+    let result = lower_lowering_to_b_with_allocator(body, cx.hints, &mut cx, opts, alloc, scratch);
+    if let Some(out) = slot_locals_out {
+        out.extend_from_slice(&cx.local_slots);
+    }
     if let Some(error) = cx.failure {
         return Err(error);
     }
@@ -321,6 +394,22 @@ fn symbolic_binding_preserves_target_indices_across_spaces() {
     assert_eq!(emitted.text.as_slice(), b"weak");
 }
 
+/// Select cold code directly from a checked function's verified builder columns.
+pub fn prepare_checked_stage_b_cold<'a>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    selection: DirectIselOpts<'a>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: Alloc<'a>,
+) -> Result<ColdAirStageB<'a>, BuildError> {
+    with_checked_stage_b(
+        body, checked, sig, subst, adts, alloc, ContractAssumeMode::VerifiedOnly, false,
+        |cx, _| prepare_cold(cx, selection, alloc),
+    )
+}
+
 /// Select against symbolic directory indices while live lowering resolves
 /// generated callees, layouts, caller locations and drop facts.
 pub fn prepare_air_stage_b_cold<'a>(
@@ -331,13 +420,21 @@ pub fn prepare_air_stage_b_cold<'a>(
     alloc: Alloc<'a>,
 ) -> Result<ColdAirStageB<'a>, BuildError> {
     let air = guard(air, alloc);
-    let mut cx = LowerCx::new(&air.0, subst, adts, None, None, alloc)?;
+    let (cx, _) = LowerCx::owned(&air.0, subst, adts, None, None, alloc)?;
+    prepare_cold(cx, selection, alloc)
+}
+
+fn prepare_cold<'a>(
+    mut cx: LowerCx<'_, '_, '_, Alloc<'a>>,
+    selection: DirectIselOpts<'a>,
+    alloc: Alloc<'a>,
+) -> Result<ColdAirStageB<'a>, BuildError> {
     if cx.needs_const_data()? {
-        return materialize_air_stage_b(cx, alloc, alloc)?.into_plain().map(ColdAirStageB::Materialized);
+        return materialize_air_stage_b(cx, None, alloc, alloc)?.into_plain().map(ColdAirStageB::Materialized);
     }
     let body = cx.body;
     let opts = cx.stage_opts();
-    let result = select_stage_a_cold_direct_isel(&body, &mut cx, opts, &DirectoryNames, selection, alloc);
+    let result = select_lowering_cold_direct_isel(body, cx.hints, &mut cx, opts, &DirectoryNames, selection, alloc);
     if let Some(error) = cx.failure.take() {
         return Err(error);
     }
@@ -364,8 +461,7 @@ pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
 ) -> Result<(blaze_lir::Func<A>, blaze_lir::coroutine_machine::MachineShape), BuildError> {
     let erased = blaze_own::Erased::new(alloc);
     let scratch = erased.handle();
-    let mut cx = LowerCx::new(air, subst, adts, Some(coroutine), None, alloc)?;
-    let body = cx.body;
+    let (mut cx, body) = LowerCx::owned(air, subst, adts, Some(coroutine), None, alloc)?;
     let opts = cx.stage_opts();
     let result = lower_do_machine_to_lir_with_allocator(&body, &mut cx, opts, alloc, scratch);
     if let Some(error) = cx.failure {
@@ -398,23 +494,77 @@ pub(crate) fn build_from_stage_b<A: Allocator + Copy>(
     }
 }
 
+struct StageInput<'b> {
+    body: VerifiedLowering<'b>,
+    owner: ItemKey,
+    entry: Option<Instance>,
+    using_caps: crate::UsingCapList,
+    ground_types: &'b [PTy],
+    refs: &'b [ItemKey],
+    callees: &'b [CalleeTarget],
+}
+
+struct DirectHints<'b, A: Allocator> {
+    hints: LoweringHints<'b>,
+    ground_to_air: PtyMap<AirTy, A>,
+    array_literal_tys: blaze_own::Vec<u64, A>,
+    drop_answers: PtyMap<bool, A>,
+}
+
+pub(super) fn mark_array_ty<A: Allocator>(bits: &mut blaze_own::Vec<u64, A>, ty: AirTy) {
+    let word = ty.index() / 64;
+    if word >= bits.len() {
+        bits.resize(word + 1, 0);
+    }
+    bits[word] |= 1u64 << (ty.0 % 64);
+}
+
+impl<A: Allocator + Copy> DirectHints<'_, A> {
+    fn collect(air: &StageInput<'_>, alloc: A) -> Self {
+        let mut ground_to_air = PtyMap::new_in(alloc);
+        // Insert in reverse so the first AIR index wins for duplicate ground types.
+        for (idx, &ty) in air.ground_types.iter().enumerate().rev() {
+            ground_to_air.set(ty, AirTy(idx as u32));
+        }
+        let mut array_literal_tys = blaze_own::Vec::new_in(alloc);
+        let view = air.body.view();
+        for index in 0..view.stmt_len() {
+            if let StmtKind::Assign {
+                value: blaze_air::tys::Value::Aggregate {
+                    kind: blaze_air::tys::AggregateKind::Array, ty, ..
+                },
+                ..
+            } = view.statement_at(index).kind {
+                mark_array_ty(&mut array_literal_tys, ty);
+            }
+        }
+        Self {
+            hints: LoweringHints::default(),
+            ground_to_air,
+            array_literal_tys,
+            drop_answers: PtyMap::new_in(alloc),
+        }
+    }
+}
+
 struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
-    body: VerifiedAirBody<'b>,
+    body: VerifiedLowering<'b>,
+    hints: LoweringHints<'b>,
     entry: Option<Instance>,
     owner: ItemKey,
     args: &'g [PTy],
     entry_caps: UsingCapQuery,
     witness_params: u32,
     ground_types: &'b [PTy],
-    ground_to_air: crate::instance::PtyMap<AirTy, A>,
-    array_literal_tys: Vec<AirTy, A>,
+    ground_to_air: PtyMap<AirTy, A>,
+    array_literal_tys: blaze_own::Vec<u64, A>,
     air_refs: &'b [ItemKey],
     callees: &'b [CalleeTarget],
     layout_cx: LayoutCx<'g, 't>,
     layouts: Layouts<A>,
     // This lowering owns one append-only ground table and borrows one set of
     // layout and impl facts. A PTy is a stable key only within that scope.
-    drop_answers: crate::instance::PtyMap<bool, Alloc<'g>>,
+    drop_answers: PtyMap<bool, A>,
     drops: DropAnalysis<A>,
     adts: &'g dyn Adts,
     coroutine: Option<AirCoroutine>,
@@ -440,15 +590,39 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
 }
 
 impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
-    fn new(
+    // Pre-split machines still take the owning proof. Derive both proofs from one verification.
+    fn owned(
         air: &'b LoweredAir<A>,
         subst: &'g mut Subst<'_, 't>,
         adts: &'g dyn Adts,
         coroutine: Option<AirCoroutine>,
         coroutine_slots: Option<CoroutineSlotMap<'b>>,
         alloc: A,
-    ) -> Result<Self, BuildError> {
+    ) -> Result<(Self, VerifiedAirBody<'b>), BuildError> {
         let body = air.body.verify().map_err(BuildError::AirBody)?;
+        let input = StageInput {
+            body: body.as_lowering(),
+            owner: air.owner,
+            entry: air.entry,
+            using_caps: air.using_caps,
+            ground_types: &air.ground_types,
+            refs: &air.refs,
+            callees: &air.callees,
+        };
+        let cx = Self::new(&input, None, subst, adts, coroutine, coroutine_slots, alloc)?;
+        Ok((cx, body))
+    }
+
+    fn new(
+        air: &StageInput<'b>,
+        direct: Option<DirectHints<'b, A>>,
+        subst: &'g mut Subst<'_, 't>,
+        adts: &'g dyn Adts,
+        coroutine: Option<AirCoroutine>,
+        coroutine_slots: Option<CoroutineSlotMap<'b>>,
+        alloc: A,
+    ) -> Result<Self, BuildError> {
+        let body = air.body;
         let scratch = subst.scratch;
         let entry_caps = match air.entry {
             Some(entry) if !air.using_caps.tracks_caller() => {
@@ -467,53 +641,35 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let coroutine_state = coroutine
             .filter(|c| c.plan.do_machine.is_none())
             .map(|c| Local(c.plan.state_param + 1));
+        let DirectHints { hints, ground_to_air, array_literal_tys, drop_answers } =
+            direct.unwrap_or_else(|| DirectHints::collect(air, alloc));
         let drops = air_drop::analyze_with_coroutine(
             body,
-            &air.ground_types,
+            air.ground_types,
             &mut layouts,
             &mut layout_cx,
             adts,
             &[],
             coroutine_state,
+            hints.has_drop,
             alloc,
         )?;
-        let mut ground_to_air = crate::instance::PtyMap::new_in(alloc);
-        // Populate in reverse so duplicate `PTy` entries preserve first-occurrence index
-        // semantics (identical to `ground_types.iter().position(...)`).
-        for (idx, &ty) in air.ground_types.iter().enumerate().rev() {
-            ground_to_air.set(ty, AirTy(idx as u32));
-        }
-        let mut array_literal_tys = Vec::new_in(alloc);
-        for stmt in body.view().statements {
-            if let StmtKind::Assign {
-                value: blaze_air::tys::Value::Aggregate {
-                    kind: blaze_air::tys::AggregateKind::Array,
-                    ty: array,
-                    ..
-                },
-                ..
-            } = stmt.kind
-            {
-                array_literal_tys.push(array);
-            }
-        }
-        array_literal_tys.sort_unstable_by_key(|ty| ty.0);
-        array_literal_tys.dedup();
         Ok(Self {
             body,
+            hints,
             entry: air.entry,
             owner: air.owner,
             args: subst.args,
             entry_caps,
             witness_params: air.using_caps.witness_count(),
-            ground_types: &air.ground_types,
+            ground_types: air.ground_types,
             ground_to_air,
             array_literal_tys,
-            air_refs: &air.refs,
-            callees: &air.callees,
+            air_refs: air.refs,
+            callees: air.callees,
             layout_cx,
             layouts,
-            drop_answers: crate::instance::PtyMap::new_in(scratch),
+            drop_answers,
             drops,
             adts,
             coroutine,
@@ -564,7 +720,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 });
             }
             let adts = self.adts;
-            let row = self.body.view().statements[statement as usize];
+            let view = self.body.view();
+            let row = view.statement_at(statement as usize);
             let site = match row.kind {
                 StmtKind::DropPlace { .. } => {
                     let glue = adts.lang_fn("drop_in_place").ok_or(BuildError::NoLangFn {
@@ -705,7 +862,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn pointer_abi(&self, value: Operand) -> Result<CallAbi, BuildError> {
-        let ty = self.ground_ty(operand_ty(self.body.view(), value))
+        let ty = self.ground_ty(self.body.view().operand_ty(&value))
             .ok_or(BuildError::Malformed { what: "an AIR callee without a ground type" })?;
         let PNode::FnPtr(sig, header) = self.ground_node(ty)? else {
             return Err(BuildError::Malformed { what: "an indirect AIR callee without a function pointer type" });
@@ -1033,6 +1190,21 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         Ok(DropTarget { reference: self.reference(instance), conv: Conv::C, tracks_caller })
     }
 
+    fn air_needs_drop(&mut self, ty: AirTy) -> NeedsDrop {
+        let Some(ground) = self.ground_ty(ty) else {
+            self.failure = Some(BuildError::Malformed { what: "a drop without an AIR ground type" });
+            return NeedsDrop::MaybePoly;
+        };
+        match self.ground_needs_drop(ground) {
+            Ok(true) => NeedsDrop::Yes,
+            Ok(false) => NeedsDrop::No,
+            Err(error) => {
+                self.failure = Some(error);
+                NeedsDrop::MaybePoly
+            }
+        }
+    }
+
     fn ground_needs_drop(&mut self, ty: PTy) -> Result<bool, BuildError> {
         let cx = &mut self.layout_cx;
         // Primitive scalars own no fields. Keep invalid handles on the checked
@@ -1319,13 +1491,6 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
         let (addr, align) = self.target_temp(builder, ty, size)?;
         builder.store(Flags::NONE, value, addr, 0, MemAttrs::aligned(align));
         Ok(IntrinsicValue::At(addr))
-    }
-}
-
-fn operand_ty(body: AirBodyView<'_>, operand: Operand) -> AirTy {
-    match operand {
-        Operand::Copy(place) | Operand::Move(place) => body.places[place.index()].ty,
-        Operand::Const(value) => body.consts[value.index()].ty,
     }
 }
 
@@ -1712,7 +1877,8 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             }
             let result = request.result
                 .ok_or_else(|| refuse("catch_unwind without a result type"))?;
-            let result = match self.storage_layout(result, body.tys())?.kind {
+            let id = self.layout_id(result)?;
+            let result = match self.storage(id, result)?.kind {
                 LayoutKind::Scalar(result @ (Ty::I1 | Ty::I32)) => result,
                 LayoutKind::Scalar(_) | LayoutKind::WidePointer(_) | LayoutKind::Unsized { .. }
                 | LayoutKind::Aggregate | LayoutKind::Array { .. } | LayoutKind::Enum(_)
@@ -1722,7 +1888,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             return request.catch_unwind(builder, unwind, result);
         }
 
-        let mut type_args = body.tys().view().list(args)
+        let mut type_args = body.tys().list(args)
             .ok_or_else(|| refuse("an AIR intrinsic's generic arguments past the type table"))?;
         let scratch = self.layout_cx.scratch;
         let mut generics = Vec::with_capacity_in(type_args.len(), scratch);
@@ -1848,7 +2014,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         };
         let call = Call { which, generics: &generics, args: &args, ret, site: None };
         let answer = match (which, first) {
-            (Which::NeedsDrop, Some(ty)) => match self.needs_drop(ty, body.tys()) {
+            (Which::NeedsDrop, Some(ty)) => match self.air_needs_drop(ty) {
                 NeedsDrop::Yes | NeedsDrop::DropWithBumpElidable => true,
                 NeedsDrop::No => false,
                 NeedsDrop::MaybePoly => return Err(refuse("needs_drop requires a concrete type")),
@@ -2003,7 +2169,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     Fields::Primitive => {}
                     Fields::Array { elem, stride, count } => {
                         // Only array literals need one field row per element.
-                        if self.array_literal_tys.binary_search_by_key(&ty.0, |t| t.0).is_ok() {
+                        if self.array_literal_tys.get(ty.index() / 64)
+                            .is_some_and(|bits| bits & (1u64 << (ty.0 % 64)) != 0)
+                        {
                             let elem = self.layouts.get(elem).ty;
                             let field = self.ground_to_air.get(elem);
                             if let Ok(reserve) = usize::try_from(count) {
@@ -2051,19 +2219,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn needs_drop(&mut self, ty: AirTy, _: &PortableTys) -> NeedsDrop {
-        let Some(ground) = self.ground_ty(ty) else {
-            self.failure =
-                Some(BuildError::Malformed { what: "a drop without an AIR ground type" });
-            return NeedsDrop::MaybePoly;
-        };
-        match self.ground_needs_drop(ground) {
-            Ok(true) => NeedsDrop::Yes,
-            Ok(false) => NeedsDrop::No,
-            Err(error) => {
-                self.failure = Some(error);
-                NeedsDrop::MaybePoly
-            }
-        }
+        self.air_needs_drop(ty)
     }
 
     fn witness_for(&mut self, callee: CalleeId, _: &PortableTys) -> WitnessPlan {
@@ -2164,7 +2320,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn note_local_slot(&mut self, local: Local, slot: SlotId) {
-        self.local_slots.push((slot.0, local));
+        if self.coroutine.is_some() {
+            self.local_slots.push((slot.0, local));
+        }
     }
 
     fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
@@ -2276,7 +2434,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
 
     fn assert_target(&mut self, statement: u32) -> Result<DropTarget, StageBError> {
         let bad = StageBError::Unsupported { statement, operation: "AIR assertion panic target" };
-        let StmtKind::Assert { kind, .. } = self.body.view().statements[statement as usize].kind
+        let StmtKind::Assert { kind, .. } = self.body.view().statement_at(statement as usize).kind
         else {
             return Err(bad);
         };
@@ -2315,8 +2473,8 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
 
 // Cache only complete root answers. A visited field may belong to an unfinished
 // walk, and an error (e.g. a missing projection) must remain retryable.
-fn cached_drop_answer(
-    answers: &mut crate::instance::PtyMap<bool, Alloc<'_>>,
+pub(super) fn cached_drop_answer<A: Allocator + Copy>(
+    answers: &mut PtyMap<bool, A>,
     ty: PTy,
     query: impl FnOnce() -> Result<bool, BuildError>,
 ) -> Result<bool, BuildError> {
