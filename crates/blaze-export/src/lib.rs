@@ -17,6 +17,7 @@
 //! | [`check`] | readers that check a written file against the formats' structures (bounds, alignment, fixups, page hashes) |
 //! | [`linker_diff`] | structural inspection and comparison of Mach-O and ELF binaries |
 //! | [`export`] | the one entry ([`export::export_records`]) and the command's report ([`export::Exported::report`]) |
+//! | [`flat_pic`] | headerless flat position-independent image exporter with a 16-byte entry stub and 4 KiB-aligned `rodata` |
 //!
 //! Sans-IO: records in, bytes out into a vector the caller passes; the command writes the file
 //! and marks it executable.
@@ -37,6 +38,8 @@ pub mod eh_out;
 pub mod elf;
 pub mod error;
 pub mod export;
+/// Headerless flat position-independent image exporter with caller-supplied function layout order.
+pub mod flat_pic;
 pub mod icf;
 pub mod input;
 pub mod layout;
@@ -67,6 +70,7 @@ pub use blaze_tier::record::{
     read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
 };
 pub use error::ExportError;
+pub use flat_pic::{ENTRY_STUB_LEN, FLAT_PIC_PAGE, FlatPicArch, FlatPicError, FlatPicExported, export_flat_pic};
 pub use dwarf::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow};
 pub use export::{
     DeltaRefusal, DeltaResult, Exported, MaterializeRecordError, MaterializedRecord, Panics,
