@@ -98,7 +98,7 @@ impl SelfShapeKey {
 
     /// Stable across workers even when their local Def ordinals differ.
     pub fn nominal(key: ItemKey) -> Self {
-        let h = hash::words(key.0.0.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+        let h = hash::words(key.0.0.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)));
         Self(0x8000_0000 | h.truncate_to::<u32>())
     }
 
