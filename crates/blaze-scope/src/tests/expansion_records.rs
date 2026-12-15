@@ -192,6 +192,81 @@ fn the_directory_and_its_records_answer_as_the_texts_did() {
     }
 }
 
+#[test]
+fn bodies_share_the_digest_of_equal_expansions_but_check_changed_bytes() {
+    use crate::items_record::{ItemsRecordError, VerifiedItems};
+    use crate::resolve::At;
+
+    let bump = super::SyncFrame::leaked();
+    // Keep the first-hash count independent of other tests using the shared fixture.
+    let names = solve(leak(source(None).replace("Thing", "ProofRow")), bump);
+    let bytes = crate::items_record::encode(names, bump.alloc()).expect("items");
+    let proof = VerifiedItems::check_header(aligned(&bytes, bump)).expect("open items");
+    #[cfg(feature = "parallel")]
+    let _request = crate::expansions::verification::Request::new(blaze_own::testing::heap().shared());
+    let items = ItemsRecord::from_verified(proof, bump.alloc());
+    let text = names.expansions.iter().find_map(|(_, e)| e.made.map(|made| made.text)).expect("expansion");
+    let expected = expansion_id(text);
+    for i in 0..MODULES {
+        let row = items.expansion_at(i).expect("call");
+        assert_eq!(row.id, expected);
+        let at = At::Expansion(row.call);
+        assert_eq!(items.whole(at, &|_| Some(text)).expect("first body"), text);
+        assert_eq!(items.whole(at, &|_| panic!("reloaded")).expect("next body"), text);
+    }
+    assert_eq!(items.decoded().texts, 1);
+    let at = At::Expansion(items.expansion_at(0).expect("first call").call);
+    let copy = leak(String::from(text));
+    let changed = leak(text.replacen("ProofRow", "ProofRoy", 1));
+    assert_ne!(changed, text);
+    assert_eq!(changed.len(), text.len());
+    let stale = ItemsRecord::from_verified(proof, bump.alloc());
+    let other = At::Expansion(items.expansion_at(1).expect("second call").call);
+    assert_eq!(stale.whole(other, &|_| Some(copy)).expect("same digest"), text);
+    let before = stale.decoded().texts;
+    for _ in 0..2 {
+        let fresh = ItemsRecord::from_verified(proof, bump.alloc());
+        assert_eq!(fresh.whole(at, &|_| Some(copy)).expect("new stretch"), text);
+        #[cfg(feature = "parallel")]
+        assert_eq!(fresh.decoded().texts, 0);
+        #[cfg(not(feature = "parallel"))]
+        assert_eq!(fresh.decoded().texts, 1);
+        assert!(matches!(stale.whole(at, &|_| Some(changed)),
+            Err(ItemsRecordError::Stale { saw, found, .. }) if saw == expected && found == expansion_id(changed)));
+    }
+    assert_eq!(stale.decoded().texts, before + 1);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn concurrent_readers_publish_only_a_matching_expansion() {
+    use crate::expansions::verification::{Request, check};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let heap = blaze_own::testing::heap().shared();
+    let first = Request::new(heap);
+    let text = "fn shared_expansion() {}";
+    let expected = expansion_id(text);
+    let bad = "fn shared_expansioN() {}";
+    assert_eq!(check(expected, bad, || {}), expansion_id(bad));
+    let hashes = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                assert_eq!(check(expected, text, || {
+                    hashes.fetch_add(1, Ordering::Relaxed);
+                }), expected);
+            });
+        }
+    });
+    assert_eq!(hashes.load(Ordering::Relaxed), 1);
+    let _overlap = Request::new(heap);
+    drop(first);
+    assert_eq!(check(expected, text, || panic!("lost the overlapping request's proof")), expected);
+    assert_eq!(check(expected, bad, || {}), expansion_id(bad));
+    assert_eq!(check(expected, text, || panic!("stale bytes displaced the proof")), expected);
+}
+
 /// Each call's (call key, record key), sorted by call.
 fn rows(directory: &Directory<'_>) -> BTreeMap<ItemKey, ContentId> {
     (0..directory.len()).map(|i| directory.entry_at(i).unwrap_or_else(|e| panic!("row {i}: {e}"))).map(|e| (e.call, e.record)).collect()

@@ -1293,6 +1293,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
         names: N,
         cell: Want,
         owner: Option<Want>,
+        imports: Option<&FrozenImportPlans>,
         f: impl FnOnce(&[MemberText<'n>]) -> R,
     ) -> R {
         if !has_member_list(names, cell) {
@@ -1306,7 +1307,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
             }
             return f(list.as_slice());
         }
-        let mut list = container_members(names, cell, self.alloc);
+        let mut list = container_members(names, cell, self.alloc, imports);
         list.sort_unstable_by_key(|m| (m.key, m.kind != MemberKind::Type));
         let result = f(list.as_slice());
         self.members.borrow_mut().insert(key, list);
@@ -1425,7 +1426,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
         || heads.iter().any(|(_, h)| matches!(&**h, Head::Trait { .. } | Head::Impl { .. }));
     let plan = ImportPlan::new(cell, &heads, None, scratch, scratch).map_err(|error| error.at(cell))?;
     if needs_members {
-        cache.0.with_members(names, cell, None, |members| plan.file_keys(cell, members, dst_keys))?;
+        cache.0.with_members(names, cell, None, None, |members| plan.file_keys(cell, members, dst_keys))?;
     } else {
         plan.file_keys(cell, &[], dst_keys)?;
     }
@@ -1444,7 +1445,7 @@ pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenH
     if frozen.want() != cell {
         return Err(FreezeError::Read { want: cell, error: FrozenError::WrongCell { found: frozen.want() } });
     }
-    let members = if has_member_list(names, cell) { container_members(names, cell, scratch) } else { blaze_own::Vec::new_in(scratch) };
+    let members = if has_member_list(names, cell) { container_members(names, cell, scratch, frozen.imports) } else { blaze_own::Vec::new_in(scratch) };
     let mut text_of = |at: HeadAt| fn_text(names, cell, &members, at);
     // Where the store's type table stands before the import: the nodes past it are this
     // record's ([`file_named_items`]).
@@ -1492,7 +1493,7 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
     if frozen.want() != cell {
         return Err(FreezeError::Read { want: cell, error: FrozenError::WrongCell { found: frozen.want() } });
     }
-    cache.with_members(names, cell, owner, |members| {
+    cache.with_members(names, cell, owner, frozen.imports, |members| {
         let mut text_of = |at: HeadAt| fn_text_sorted(names, cell, members, at);
         let mut verify = |key, want_len, text_prefix, want, text| cache.verify_text(key, want_len, text_prefix, want, text);
         let tys_before = store.tys.view().len_now();
@@ -1586,18 +1587,21 @@ fn has_member_list<'n, N: NamesSource<'n>>(names: N, cell: Want) -> bool {
 
 /// The members of a trait or impl identified by [`has_member_list`], filtered to
 /// only the members and texts needed by [`fn_text`] and [`ImportPlan::file_keys`].
-fn container_members<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>) -> blaze_own::Vec<MemberText<'n>, Alloc<'a>> {
+fn container_members<'n, 'a, N: NamesSource<'n>>(
+    names: N, cell: Want, alloc: Alloc<'a>, imports: Option<&FrozenImportPlans>,
+) -> blaze_own::Vec<MemberText<'n>, Alloc<'a>> {
     let mut out = blaze_own::Vec::new_in(alloc);
     let container = checker_of(cell.key());
+    let key_of = |kind, name: &str| match imports {
+        Some(plans) => plans.member_key(container, kind, name),
+        None => member_key_of(container, kind, name),
+    };
     match cell {
         Want::MemberFn(_, target_fn) => {
             names.each_member_matching(
                 cell.key(),
                 &mut |kind, name| {
-                    if kind == ItemKind::Function
-                        && let Some(n) = name
-                        && member_key_of(container, MemberKind::Fn, n) == target_fn
-                    {
+                    if kind == ItemKind::Function && name.is_some_and(|n| key_of(MemberKind::Fn, n) == target_fn) {
                         MemberWant::WithText
                     } else {
                         MemberWant::Skip
@@ -1624,7 +1628,7 @@ fn container_members<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Al
                         _ => return,
                     };
                     let Some(name) = m.name else { return };
-                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
+                    out.push(MemberText { key: key_of(kind, name), kind, name, text: m.text });
                 },
             );
         }
@@ -1643,7 +1647,7 @@ fn container_members<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Al
                         _ => return,
                     };
                     let Some(name) = m.name else { return };
-                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
+                    out.push(MemberText { key: key_of(kind, name), kind, name, text: m.text });
                 },
             );
         }
@@ -1663,7 +1667,7 @@ fn container_members<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Al
                         _ => return,
                     };
                     let Some(name) = m.name else { return };
-                    out.push(MemberText { key: member_key_of(container, kind, name), kind, name, text: m.text });
+                    out.push(MemberText { key: key_of(kind, name), kind, name, text: m.text });
                 },
             );
         }
@@ -1710,9 +1714,24 @@ pub(crate) fn member_definition<'n, N: NamesSource<'n>>(names: N, keys: &Keys, i
     head.text
 }
 
+// Share only the pure key derivation. Each names view still chooses its own
+// members and text, including cfg alternatives and recorded reads.
+#[derive(PartialEq, Eq, Hash)]
+struct MemberIdentity<S>(ItemKey, MemberKind, S);
+
+type OwnedMember = MemberIdentity<blaze_own::String<SharedAlloc<'static>>>;
+
+impl blaze_hash::Equivalent<OwnedMember> for MemberIdentity<&str> {
+    fn equivalent(&self, other: &OwnedMember) -> bool {
+        self.0 == other.0 && self.1 == other.1 && self.2 == other.2.as_str()
+    }
+}
+
 /// One table per immutable request. A Want identifies a frozen cell, not a source
 /// file. No plan borrows a worker's records, arena, type table or read recorder.
 pub struct FrozenImportPlans {
+    _expansions: blaze_scope::expansions::verification::Request,
+    member_keys: blaze_core::SharedMap<OwnedMember, std::sync::OnceLock<ItemKey>, SharedAlloc<'static>>,
     entries: blaze_core::SharedMap<Want, std::sync::OnceLock<Result<ImportPlan<SharedAlloc<'static>>, PlanError>>, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
     #[cfg(test)]
@@ -1720,8 +1739,18 @@ pub struct FrozenImportPlans {
 }
 
 impl FrozenImportPlans {
+    fn member_key(&self, container: ItemKey, kind: MemberKind, name: &str) -> ItemKey {
+        let keys = self.member_keys.pin();
+        let slot = keys.get_or_insert_with(&MemberIdentity(container, kind, name), |id| {
+            (MemberIdentity(id.0, id.1, blaze_own::String::from_str_in(id.2, self.alloc)), std::sync::OnceLock::new())
+        });
+        *slot.get_or_init(|| member_key_of(container, kind, name))
+    }
+
     pub fn new(alloc: SharedAlloc<'static>) -> Self {
         Self {
+            _expansions: blaze_scope::expansions::verification::Request::new(alloc),
+            member_keys: blaze_core::SharedMap::new_in("ladder.frozen member keys", alloc),
             entries: blaze_core::SharedMap::new_in("ladder.frozen import plans", alloc),
             alloc,
             #[cfg(test)]
@@ -1753,8 +1782,8 @@ impl PlanError {
 struct ImportPlan<A: core::alloc::Allocator> {
     members: blaze_own::Vec<(MemberKind, ItemKey), A>,
     items: blaze_own::Vec<NamedItem, A>,
-    ctor: bool,
-    defaults: blaze_own::Vec<blaze_own::String<A>, A>,
+    ctor: Option<ItemKey>,
+    defaults: blaze_own::Vec<(ItemKey, blaze_own::String<A>), A>,
     refused: blaze_own::Vec<(ItemKey, head_record::Unlaid), A>,
 }
 
@@ -1769,7 +1798,7 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
         let mut plan = Self {
             members: blaze_own::Vec::new_in(alloc),
             items: blaze_own::Vec::new_in(alloc),
-            ctor: false,
+            ctor: None,
             defaults: blaze_own::Vec::new_in(alloc),
             refused: blaze_own::Vec::new_in(alloc),
         };
@@ -1822,7 +1851,7 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
                     if row.kind == blaze_typeck::AdtKind::Enum {
                         plan.items.extend(row.variants.iter().map(|v| NamedItem::Beginning(v.key)));
                     } else {
-                        plan.ctor = true;
+                        plan.ctor = Some(member_key_of(checker_of(cell.key()), MemberKind::Ctor, ""));
                     }
                     field_defaults_for_plan(*at, checker_of(cell.key()), row, field_defaults, heads, scratch, &mut plan.defaults, alloc)?;
                     if let Some(p) = preds {
@@ -1864,16 +1893,18 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
         let container = checker_of(cell.key());
         let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
         keys.item(cell.key()).map_err(clash)?;
-        if self.ctor {
-            keys.member(container, MemberKind::Ctor, "").map_err(clash)?;
+        // Replay derived keys into every destination. Keys still checks the full
+        // origin, including when the destination already holds the checker key.
+        if let Some(ctor) = self.ctor {
+            keys.file_member(ctor, container, MemberKind::Ctor, "").map_err(clash)?;
         }
-        for name in self.defaults.iter() {
-            keys.member(container, MemberKind::Anon, name.as_str()).map_err(clash)?;
+        for (key, name) in self.defaults.iter() {
+            keys.file_member(*key, container, MemberKind::Anon, name.as_str()).map_err(clash)?;
         }
         // Retain the importing scope's order and names (including cfg selection).
         for m in members {
             if self.members.binary_search(&(m.kind, m.key)).is_ok() {
-                keys.member(container, m.kind, m.name).map_err(clash)?;
+                keys.file_member(m.key, container, m.kind, m.name).map_err(clash)?;
             }
         }
         Ok(())
@@ -1961,7 +1992,7 @@ fn field_defaults_for_plan<A: core::alloc::Allocator + Copy>(
     field_defaults: &[Option<ItemKey>],
     heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
     scratch: Alloc<'static>,
-    defaults: &mut blaze_own::Vec<blaze_own::String<A>, A>,
+    defaults: &mut blaze_own::Vec<(ItemKey, blaze_own::String<A>), A>,
     alloc: A,
 ) -> Result<(), PlanError> {
     if field_defaults.is_empty() {
@@ -1983,7 +2014,7 @@ fn field_defaults_for_plan<A: core::alloc::Allocator + Copy>(
             if member_key_of(container, MemberKind::Anon, name.as_str()) != dk {
                 return Err(shape("an ADT's field default's key is not the one its place and text name (heads.rs `field_default_name`)"));
             }
-            defaults.push(blaze_own::String::from_str_in(name.as_str(), alloc));
+            defaults.push((dk, blaze_own::String::from_str_in(name.as_str(), alloc)));
         }
     }
     Ok(())
@@ -3444,7 +3475,7 @@ fn cached_imports_replay_each_distinct_read_once_per_owner() {
             for cell in wants.iter().copied().filter(|w| matches!(w, Want::Impl(_))) {
                 let first = checker_of(cell.key()).0.to_be_bytes();
                 assert_eq!(cache.key_beginning(names, Some(owner), first), Some(cell.key()));
-                cache.with_members(names, cell, Some(owner), |members| assert_eq!(members.len(), 1));
+                cache.with_members(names, cell, Some(owner), None, |members| assert_eq!(members.len(), 1));
             }
         }
         reads.leave();
@@ -3476,13 +3507,65 @@ fn cached_imports_replay_absence_and_empty_members_into_each_sink() {
         let reads = Recorder::new(RecorderOpts { alloc: a() });
         let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &reads });
         assert_eq!(cache.key_beginning(names, None, first), None);
-        cache.with_members(names, Want::Head(owner), None, |members| assert!(members.is_empty()));
+        cache.with_members(names, Want::Head(owner), None, None, |members| assert!(members.is_empty()));
         let kept = reads.finish().expect("import reads");
         assert_eq!(kept.len(), 3);
         assert!(kept.contains(&TableRead::Names(NameCell::Beginning { first })));
         assert!(kept.contains(&TableRead::Names(NameCell::Item { key: owner })));
         assert!(kept.contains(&TableRead::Names(NameCell::Members { owner })));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_member_keys_are_derived_once_across_body_caches() {
+    use super::head_tests::{a, cells, world_of};
+    use crate::front2::keys::MEMBER_HASHES;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let (records, sized, frame) = world_of("#![no_std]
+        pub struct Row;
+        impl Row { pub fn read() {} }");
+    let cell = cells(records).iter().copied().find(|w| matches!(w, Want::Impl(_))).expect("Row impl");
+    let container = checker_of(cell.key());
+    let expected = member_key_of(container, MemberKind::Fn, "read");
+    let plans = FrozenImportPlans::new(blaze_own::testing::heap().shared());
+    let plans = &plans;
+    let hashes = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let before = MEMBER_HASHES.with(|n| n.get());
+                for _ in 0..3 {
+                    assert_eq!(plans.member_key(container, MemberKind::Fn, "read"), expected);
+                }
+                hashes.fetch_add(MEMBER_HASHES.with(|n| n.get()) - before, Ordering::Relaxed);
+            });
+        }
+    });
+    assert_eq!(hashes.load(Ordering::Relaxed), 1);
+    let frozen = freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()).expect("freeze impl");
+    let head = FrozenHead::read(&frozen.bytes).expect("read impl").with_imports(plans);
+    let before = MEMBER_HASHES.with(|n| n.get());
+    for _ in 0..3 {
+        let keys = Keys::new_in(a());
+        let store = Store::new(sized, frame, a());
+        file_frozen_cached(records, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()).expect("import impl");
+        assert_eq!(keys.origin(expected), Some(&Origin::Member { container, kind: MemberKind::Fn, name: Box::from("read") }));
+    }
+    // An unrelated library item can share the member's truncated checker key.
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(&expected.0.to_be_bytes());
+    let other = LibKey(ContentId(bytes));
+    let keys = Keys::new_in(a());
+    keys.item(other).expect("prefile colliding item");
+    let store = Store::new(sized, frame, a());
+    let result = file_frozen_cached(records, cell, head, &store, &keys, &FrozenImportCache::new(a()), a());
+    assert!(matches!(result, Err(FreezeError::Head { error: HeadError::Key(c), .. })
+        if c.key == expected && c.first == Origin::Item(other)));
+    assert_eq!(keys.origin(expected), Some(&Origin::Item(other)));
+    assert_eq!(plans.builds.load(Ordering::Relaxed), 1);
+    assert_eq!(MEMBER_HASHES.with(|n| n.get()), before);
 }
 
 #[cfg(test)]

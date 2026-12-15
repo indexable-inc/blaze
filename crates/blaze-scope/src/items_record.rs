@@ -2414,7 +2414,7 @@ pub struct ItemsDecoded {
     pub crates: usize,
     /// Records' bytes, opened.
     pub bytes: usize,
-    /// Texts asked of the loader and checked against their digest.
+    /// File checks and expansion hashes performed by this reader, excluding proof hits.
     pub texts: usize,
     /// Their bytes (hashed once each).
     pub text_bytes: usize,
@@ -2427,7 +2427,7 @@ pub struct ItemsDecoded {
 #[derive(Clone, Copy)]
 enum Seen<'a> {
     Fresh(&'a str),
-    Stale(ContentId),
+    Stale { saw: ContentId, found: ContentId },
     Gone,
 }
 
@@ -2798,7 +2798,10 @@ pub struct ItemsRecord<'a> {
     atoms: OnceCell<GuardedVec<'a, (&'a str, Option<&'a str>)>>,
     /// Each text asked, by where it is, as its one check saw it: empty, and unallocated, until
     /// the first text is asked.
-    seen: RefCell<HashMap<At, Seen<'a>, Alloc<'a>>>,
+    seen: RefCell<HashMap<ItemKey, Seen<'a>, Alloc<'a>>>,
+    // Different calls can share one expansion record. Retain the verified bytes
+    // so a loader serving different text for the same expected id is still checked.
+    verified_expansions: RefCell<Guarded<'a, Map<ContentId, &'a str>>>,
     source: Option<ABox<'a, FileSource<'a>>>,
     current: RefCell<HashMap<u32, Result<Snapshot<'a>, ItemsRecordError>, Alloc<'a>>>,
     decoded: Cell<ItemsDecoded>,
@@ -2837,6 +2840,7 @@ impl<'a> ItemsRecord<'a> {
             strings: proof.strings,
             atoms: OnceCell::new(),
             seen: RefCell::new(HashMap::new_in(alloc)),
+            verified_expansions: RefCell::new(guard(Map::new(), alloc)),
             source: None,
             current: RefCell::new(HashMap::new_in(alloc)),
             decoded: Cell::new(ItemsDecoded { crates: 1, bytes: proof.bytes.len(), string_checks, ..ItemsDecoded::default() }),
@@ -3218,7 +3222,7 @@ impl<'a> ItemsRecord<'a> {
     where
         'n: 'a,
     {
-        let checked = |saw, found, text| if saw == found { Seen::Fresh(text) } else { Seen::Stale(found) };
+        let checked = |saw, found, text| if saw == found { Seen::Fresh(text) } else { Seen::Stale { saw, found } };
         let files = &names.files[..names.files.len().min(self.files())];
         let mut texts = GuardedVec::with_capacity_in(files.len(), self.alloc);
         texts.extend(files.iter().map(|file| file.text.as_bytes()));
@@ -3240,7 +3244,7 @@ impl<'a> ItemsRecord<'a> {
             let call = key_at(self.bytes, row);
             if let Some(made) = names.expansions.get(&call).and_then(|expansion| expansion.made) {
                 let saw = id_at(self.bytes, row + 32);
-                self.seen.get_mut().insert(At::Expansion(call), checked(saw, made.id, made.text));
+                self.seen.get_mut().insert(call, checked(saw, made.id, made.text));
             }
         }
     }
@@ -3253,39 +3257,53 @@ impl<'a> ItemsRecord<'a> {
             At::File(file) => return Ok(self.snapshot(file)?.text()),
             At::Expansion(call) => call,
         };
-        let row = self.expansion(call_key).ok_or(ItemsRecordError::Gone { krate: self.key, file: None, call: Some(call_key) })?;
-        let (saw, ask, file, call) = (row.id, TextOf::Expansion { call: call_key }, None, Some(call_key));
-        // The one check of the text, the first time it is asked. No borrow of the memo is held
-        // across `read`.
-        let known = self.seen.borrow().get(&at).copied();
+        let call = Some(call_key);
+        let file = None;
+        // Hit before the expansion table's binary search. Release the borrow before read.
+        let known = self.seen.borrow().get(&call_key).copied();
         let seen = match known {
             Some(seen) => seen,
             None => {
-                let seen = self.check(read(ask), saw, expansion_id);
-                self.seen.borrow_mut().insert(at, seen);
+                let row = self.expansion(call_key).ok_or(ItemsRecordError::Gone { krate: self.key, file, call })?;
+                let seen = self.check_expansion(read(TextOf::Expansion { call: call_key }), row.id);
+                self.seen.borrow_mut().insert(call_key, seen);
                 seen
             }
         };
         match seen {
             Seen::Fresh(text) => Ok(text),
-            Seen::Stale(found) => Err(ItemsRecordError::Stale { krate: self.key, file, call, saw, found }),
+            Seen::Stale { saw, found } => Err(ItemsRecordError::Stale { krate: self.key, file, call, saw, found }),
             Seen::Gone => Err(ItemsRecordError::Gone { krate: self.key, file, call }),
         }
     }
 
-    /// The one check of a text: its digest, by the row's domain, against the row's.
-    fn check(&self, text: Option<&'a str>, saw: ContentId, id_of: fn(&str) -> ContentId) -> Seen<'a> {
+    fn check_expansion(&self, text: Option<&'a str>, saw: ContentId) -> Seen<'a> {
         let Some(text) = text else { return Seen::Gone };
-        let mut d = self.decoded.get();
-        d.texts += 1;
-        d.text_bytes += text.len();
-        self.decoded.set(d);
+        if self.verified_expansions.borrow().0.get(&saw).is_some_and(|&held| held == text) {
+            return Seen::Fresh(text);
+        }
         #[cfg(test)]
         if plant::is(plant::Plant::SkipDigest) {
             return Seen::Fresh(text);
         }
-        let found = id_of(text);
-        if found == saw { Seen::Fresh(text) } else { Seen::Stale(found) }
+        let on_hash = || {
+            let mut d = self.decoded.get();
+            d.texts += 1;
+            d.text_bytes += text.len();
+            self.decoded.set(d);
+        };
+        #[cfg(feature = "parallel")]
+        let found = crate::expansions::verification::check(saw, text, on_hash);
+        #[cfg(not(feature = "parallel"))]
+        let found = {
+            on_hash();
+            expansion_id(text)
+        };
+        if found != saw {
+            return Seen::Stale { saw, found };
+        }
+        with alloc = self.alloc { self.verified_expansions.borrow_mut().0.insert(found, text); }
+        Seen::Fresh(text)
     }
 
     /// The stretch `span` of its text, the text checked as [`ItemsRecord::whole`] checks it.
