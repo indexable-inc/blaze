@@ -12,7 +12,8 @@ use blaze_ladder::front2::body::CrateBodyScopes;
 use blaze_ladder::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet, impl_tables_out, write_impl_tables};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
 use blaze_mem::{Frame, SharedBump, Tag};
-use blaze_own::{Alloc, Arena, Erased};
+use blaze_own::{Arena, Erased};
+use blaze_scope::GuardedVec;
 use blaze_scope::body_scope::{body_scope_key, body_scope_key_from_parts};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::held_bodies_record::{self, HeldBodiesRecord, HeldBodySource, VerifiedHeldBodies};
@@ -38,7 +39,7 @@ impl<'a> SourceTexts<'a> for Modules<'a> {
 
 impl Par for Modules<'_> {
     // The caller owns this buffer. Use the exact output type required by blaze_scope::task::Par.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 

@@ -4129,6 +4129,29 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn drain_tasks(&mut self, root: ExprId) -> Result<(), Refusal> {
+        // exit_drops pops vars in reverse order, emitting StorageDead even for Copy
+        // parameters. Keep handles, references and proven providers without
+        // drop glue available through the last argument drop. Preserve the
+        // relative order of destructors and the ABI slots.
+        if self.lin.is_some() && self.nargs > 1 {
+            let mut end = self.nargs as usize;
+            for i in (0..end).rev() {
+                let local = self.vars[i];
+                let ty = self.local_ty[local.index()];
+                if ty.wrap.is_some() || matches!(self.tys.node(ty.ty), Ok(PNode::Ref(..)))
+                    || matches!(self.is_copy_pty_ans(ty.ty, root)?, CopyAns::Copy)
+                {
+                    continue;
+                }
+                if self.ck.call_using_args.iter().any(|arg| {
+                    matches!(arg.pass, UsingPassMode::Convert { .. }) && self.get_pat_local(arg.binding) == Some(local.0)
+                }) && !self.needs_drop(ty, root)? {
+                    continue;
+                }
+                end -= 1;
+                self.vars.as_mut_slice().swap(i, end);
+            }
+        }
         let body = self.body;
         let fuel = 32 * (body.exprs.len() + body.pats.len() + body.stmts.len()) as u64 + 256;
         let mut steps = 0u64;
