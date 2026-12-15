@@ -39,7 +39,7 @@ use blaze_ladder::crates::ShelfFile;
 use blaze_ladder::front2::body_host::Sourced;
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
-use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
+use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records, SharedLocalStarts};
 use blaze_ladder::run::{OverflowChecks, RunError};
 use blaze_ladder::run::closure::{AlwaysCheck, SharedTyping, WorkerEpochBudget};
 use blaze_ladder::run::make_one::NamesRecords;
@@ -2677,12 +2677,19 @@ fn toolchain_env_facts<'a>(crate_name: &'a str, read_folder: &'a str) -> EnvFact
 /// (pre-verified `NamesRecord`/`ItemsRecord` proofs per Rule 74, zero-copy `mmap` expansion tables
 /// per Rule 51).
 struct FrozenKeptRecords<'a> {
+    /// One immutable file identity per (crate, file) throughout the walk and assembly,
+    /// including across worker frame resets.
+    outlines: &'a crate::front_load::SharedPackOutlines,
+    starts: &'a [SharedLocalStarts],
     names: &'a [&'a [u8]],
-    names_proofs: &'a [Option<blaze_scope::names_record::Verified<'a>>],
+    names_proofs: &'a [names_record::Verified<'a>],
     items: &'a [&'a [u8]],
-    items_proofs: &'a [Option<blaze_scope::items_record::VerifiedItems<'a>>],
+    items_proofs: &'a [items_record::VerifiedItems<'a>],
     proc_macros: &'a [bool],
     files: &'a [&'a [(&'a str, &'a str)]],
+    /// In ItemsRecord file order. Fresh solves already parsed these files
+    /// before the resolver's scratch frame was released.
+    solved_files: &'a [&'a [items_record::CurrentFile<'a>]],
     tc_packs: &'a [Option<PackView<'a>>],
     expansions: &'a [&'a [(LibKey, &'a str)]],
     origins: &'a [&'a [(LibKey, &'a [u8])]],
@@ -2709,7 +2716,7 @@ where
     }
 
     fn names_verified(&self, krate: usize) -> Option<blaze_scope::names_record::Verified<'w>> {
-        self.shared.names_proofs.get(krate).copied().flatten()
+        self.shared.names_proofs.get(krate).copied()
     }
 
     fn items(&self, krate: usize) -> Option<&'w [u8]> {
@@ -2717,7 +2724,7 @@ where
     }
 
     fn items_verified(&self, krate: usize) -> Option<blaze_scope::items_record::VerifiedItems<'w>> {
-        self.shared.items_proofs.get(krate).copied().flatten()
+        self.shared.items_proofs.get(krate).copied()
     }
 
     fn proc_macro(&self, krate: usize) -> Option<bool> {
@@ -2737,6 +2744,36 @@ where
         }
         let pack = self.shared.tc_packs.get(krate).copied().flatten()?;
         core::str::from_utf8(read_pack_file(&pack, path.as_str(), self.frame)?).ok()
+    }
+
+    fn shared_local_starts(&self, krate: usize) -> Option<&SharedLocalStarts> {
+        self.shared.starts.get(krate)
+    }
+
+    fn file_items(
+        &self,
+        krate: usize,
+        index: u32,
+        path: blaze_scope::package_path::PackagePath<'_>,
+        surface: ContentId,
+        syntax: Edition,
+        blaze: Option<edition::BlazeEdition>,
+        bump: Bump<'w>,
+    ) -> Result<Option<items_record::CurrentFile<'w>>, items_record::ItemsRecordError> {
+        if let Some(files) = self.shared.solved_files.get(krate).filter(|files| !files.is_empty()) {
+            // ItemsRecord::snapshot checks the returned surface against this row.
+            let at = usize::try_from(index).map_err(|_| items_record::ItemsRecordError::FileItemsUnavailable {
+                file: index,
+                what: "native file index exceeds usize",
+                why: items_record::OpenRefusal::Found,
+            })?;
+            return files.get(at).copied().map(Some).ok_or(
+                items_record::ItemsRecordError::Short { what: "a frozen native file", at },
+            );
+        }
+        let Some(text) = self.file(krate, path) else { return Ok(None) };
+        let edition = crate::work::FileEdition { syntax, blaze }.for_path(path.as_str());
+        self.shared.outlines.native_file_items(krate, index, surface, edition, text, bump).map(Some)
     }
 
     fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'w>> {
@@ -4087,6 +4124,8 @@ fn compile_unit_to_native(
     let erased = Erased::new(&frame);
     let bump = erased.bump();
 
+    let outlines = crate::front_load::SharedPackOutlines::new(heap);
+    let mut starts = OwnVec::new_in(heap.shared());
     let result = compile_unit_in(
         native,
         dep_probes,
@@ -4101,6 +4140,8 @@ fn compile_unit_to_native(
         tc_id,
         &tc,
         &resolved_sysroot,
+        &outlines,
+        &mut starts,
         &frame,
         &infer_frame,
         &arena,
@@ -4354,6 +4395,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
     tc_id: ToolchainId,
     tc: &'a blaze_world::Toolchain<'tc, ShelfFile>,
     resolved_sysroot: &'a crate::native_sysroot::ResolvedHostSysroot,
+    outlines: &'a crate::front_load::SharedPackOutlines,
+    starts: &'a mut OwnVec<SharedLocalStarts, SharedAlloc<'static>>,
     frame: &'a Frame,
     infer_frame: &'a Frame,
     arena: &'a Arena,
@@ -4727,13 +4770,15 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
     let mut exported_macros: std::vec::Vec<Exported> = std::vec::Vec::new();
     let mut kept_names: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
-    let mut kept_names_proofs: OwnVec<Option<blaze_scope::names_record::Verified<'a>>, Bump<'a>> =
+    let mut kept_names_proofs: OwnVec<names_record::Verified<'a>, Bump<'a>> =
         OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_items: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
-    let mut kept_items_proofs: OwnVec<Option<blaze_scope::items_record::VerifiedItems<'a>>, Bump<'a>> =
+    let mut kept_items_proofs: OwnVec<items_record::VerifiedItems<'a>, Bump<'a>> =
         OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_proc_macros: OwnVec<bool, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_files: OwnVec<&'a [(&'a str, &'a str)], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
+    let mut solved_files: OwnVec<&'a [items_record::CurrentFile<'a>], Bump<'a>> =
+        OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_tc_packs: OwnVec<Option<PackView<'a>>, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_expansions: OwnVec<&'a [(LibKey, &'a str)], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_origins: OwnVec<&'a [(LibKey, &'a [u8])], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
@@ -4816,11 +4861,20 @@ fn compile_unit_in<'a, 'tc: 'a>(
         // Freeze records into `frame` so `scope_frame` drops cleanly before native codegen.
         let _freeze_span = cx.span("native compile: freeze records");
         let shared_alloc = heap.shared();
-        let mut keep_records = |names: &'a [u8], items: &'a [u8]| {
+        let mut keep_records = |names: &'a [u8], items: &'a [u8]| -> Result<(), SelfCompileError> {
+            let krate = kept_names.len();
+            let names_proof = names_record::Verified::check_header(names)
+                .map_err(|why| std::format!("native crate {krate} names header: {why:?}"))?;
+            let items_proof = items_record::VerifiedItems::check_header(items)
+                .map_err(|why| std::format!("native crate {krate} items header: {why:?}"))?;
+            if !crates.get(krate).is_some_and(|c| c.key == names_proof.key() && c.key == items_proof.key()) {
+                return Err(std::format!("native record owner mismatch for crate {krate}").into());
+            }
             kept_names.push(names);
-            kept_names_proofs.push(names_record::Verified::check_header(names).ok().map(|v| v.bind_bump_cache(bump)));
+            kept_names_proofs.push(names_proof.bind_bump_cache(bump));
             kept_items.push(items);
-            kept_items_proofs.push(items_record::VerifiedItems::check_header(items).ok());
+            kept_items_proofs.push(items_proof);
+            Ok(())
         };
         for (krate, entry) in solved.iter().enumerate() {
             let tc_pack = (krate >= tc_base).then(|| tc_packs[krate - tc_base]);
@@ -4836,7 +4890,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                         .map_err(|e| std::format!("items_record encode for `{}`: {e:?}", c.name))?;
                     let (names_bytes, items_bytes): (&'a [u8], &'a [u8]) =
                         (aligned(&nr, bump), aligned(&ir, bump));
-                    keep_records(names_bytes, items_bytes);
+                    keep_records(names_bytes, items_bytes)?;
                     let link_table_slice: Option<&'a [u8]> = if krate < unit_order.len() {
                         let mut lt_buf: AVec<'_, u8> = OwnVec::new_in(scope_alloc);
                         blaze_ladder::native_links::scope_table(c, &mut lt_buf, scope_bump)
@@ -4848,13 +4902,20 @@ fn compile_unit_in<'a, 'tc: 'a>(
                         None
                     };
                     let files_slice: &'a [(&'a str, &'a str)] = if krate >= tc_base {
+                        solved_files.push(&[]);
                         &[]
                     } else {
                         let mut f_vec: OwnVec<(&'a str, &'a str), Bump<'a>> =
                             OwnVec::with_capacity_in(c.files.len(), bump);
-                        for f in c.files.iter() {
-                            f_vec.push((&*bump.alloc_str(f.package.as_str()), bump.alloc_str(f.text)));
+                        let mut current = OwnVec::with_capacity_in(c.files.len(), bump);
+                        for (index, f) in c.files.iter().enumerate() {
+                            let file = u32::try_from(index).map_err(|_| static_compile_err("native file index exceeds u32"))?;
+                            let text: &'a str = bump.alloc_str(f.text);
+                            current.push(items_record::CurrentFile::from_outline(file, text, &f.outline, bump)
+                                .map_err(|why| std::format!("freeze FileItems for {} in {}: {why:?}", f.path, c.name))?);
+                            f_vec.push((bump.alloc_str(f.package.as_str()), text));
                         }
+                        solved_files.push(current.into_bump_slice());
                         f_vec.sort_unstable_by_key(|(p, _)| *p);
                         f_vec.dedup_by_key(|(p, _)| *p);
                         f_vec.into_bump_slice()
@@ -4934,10 +4995,11 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     }
                 }
                 Solved::Found { .. } => {
+                    solved_files.push(&[]);
                     if krate < unit_order.len()
                         && let Some(cached) = wave_kept.hit(krate)
                     {
-                        keep_records(aligned(cached.names.as_ref(), bump), aligned(cached.items.as_ref(), bump));
+                        keep_records(aligned(cached.names.as_ref(), bump), aligned(cached.items.as_ref(), bump))?;
                         kept_link_tables.push(bump.alloc_slice_copy(cached.link_table.as_ref()));
                         let mut f_vec: OwnVec<(&'a str, &'a str), Bump<'a>> =
                             OwnVec::with_capacity_in(cached.files.len(), bump);
@@ -4977,7 +5039,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                             "sysroot crate `{name}` missing decoded expansions_v2 table"
                         )));
                     };
-                    keep_records(names_bytes, items_bytes);
+                    keep_records(names_bytes, items_bytes)?;
                     kept_files.push(&[]);
                     kept_expansions.push(&[]);
                     kept_origins.push(&[]);
@@ -5054,13 +5116,19 @@ fn compile_unit_in<'a, 'tc: 'a>(
     let is_verified_safe = safety_proof.is_verified_safe();
     let published_safety = PublishedSafety::from_proof(&safety_proof);
 
+    for _ in 0..crates.len() {
+        starts.push(SharedLocalStarts::new(heap.shared()));
+    }
     let frozen_kept: &'a FrozenKeptRecords<'a> = frame.alloc(FrozenKeptRecords {
+        outlines,
+        starts: starts.as_slice(),
         names: kept_names.into_bump_slice(),
         names_proofs: kept_names_proofs.into_bump_slice(),
         items: kept_items.into_bump_slice(),
         items_proofs: kept_items_proofs.into_bump_slice(),
         proc_macros: kept_proc_macros.into_bump_slice(),
         files: kept_files.into_bump_slice(),
+        solved_files: solved_files.into_bump_slice(),
         tc_packs: kept_tc_packs.into_bump_slice(),
         expansions: kept_expansions.into_bump_slice(),
         origins: kept_origins.into_bump_slice(),
@@ -6004,9 +6072,8 @@ fn code_touches_tls(view: &RecordView<'_>, getter: CodeSymbol, descriptor: CodeS
     false
 }
 
-/// Minimum row count to fan out native module row assembly/materialization across parallel workers.
-const NATIVE_ASSEMBLE_PAR_MIN_ROWS: usize = 64;
-/// Contiguous rows claimed per work-stealing chunk during parallel native module row assembly.
+/// Position-bearing rows come first in dispatch order. Claim them individually so a short
+/// expensive prefix cannot strand all the other workers. Batch the cheaper tail.
 const NATIVE_ASSEMBLE_CHUNK_SIZE: usize = 32;
 /// Virtual reservation for each parallel native-assemble worker's `Records` frame (untouched pages
 /// cost zero RSS; reset whenever used bytes pass [`NATIVE_ASSEMBLE_WORKER_RESET`]; Rule 18).
@@ -6065,18 +6132,40 @@ macro_rules! compile_err_display {
     };
 }
 
+type NativePosition = Result<(u32, u32), PositionError>;
+type NativePositionSlot = OwnArc<bstd::sync::Once<NativePosition>, SharedAlloc<'static>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PositionError {
+    Source(blaze_ladder::seam::PositionGap),
+    Records(std::string::String),
+    Wait(bstd::sync::OnceError<core::convert::Infallible>),
+}
+
+impl core::fmt::Display for PositionError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Source(gap) => core::fmt::Display::fmt(gap, f),
+            Self::Records(why) => f.write_str(why),
+            Self::Wait(why) => core::fmt::Display::fmt(why, f),
+        }
+    }
+}
+
 /// 16-way sharded cross-worker L2 cache of resolved `(ItemKey, site) -> (line, col)` source
 /// positions during parallel native module row assembly. Each worker checks its lock-free L1 map
 /// first and falls back here on miss before invoking `Records::source_position` (which is a pure
 /// function of immutable `FrozenKeptRecords`, keeping output 100% deterministic; Rule 25).
 struct SharedNativePosCache {
-    shards: [BlazeLock<Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>>>;
+    shared: SharedAlloc<'static>,
+    shards: [BlazeLock<Map<(ItemKey, u32), NativePositionSlot, FixedState, SharedAlloc<'static>>>;
         NATIVE_POS_CACHE_SHARDS],
 }
 
 impl SharedNativePosCache {
     fn new_in(shared: SharedAlloc<'static>) -> Self {
         Self {
+            shared,
             shards: core::array::from_fn(|_| {
                 BlazeLock::new(
                     "native_compile.assemble.pos_cache",
@@ -6095,16 +6184,22 @@ impl SharedNativePosCache {
     }
 
     #[inline]
-    fn get(&self, item: ItemKey, site: u32) -> Option<(u32, u32)> {
-        let shard = self.shards.get(Self::shard_index(item, site))?;
-        shard.lock().get(&(item, site)).copied()
-    }
-
-    #[inline]
-    fn insert(&self, item: ItemKey, site: u32, pos: (u32, u32)) {
-        if let Some(shard) = self.shards.get(Self::shard_index(item, site)) {
-            shard.lock().insert((item, site), pos);
-        }
+    fn resolve(
+        &self,
+        cx: &bstd::cx::Cx,
+        item: ItemKey,
+        site: u32,
+        resolve: impl FnOnce() -> NativePosition,
+    ) -> Result<(u32, u32), PositionError> {
+        // Never hold a shard while loading a file, building local starts or waiting.
+        let slot = {
+            let mut shard = self.shards[Self::shard_index(item, site)].lock();
+            OwnArc::clone(shard.entry((item, site)).or_insert_with(|| {
+                OwnArc::new_in(bstd::sync::Once::new("native_compile.assemble.position"), self.shared)
+            }))
+        };
+        let position = slot.get_or_make(cx, |_| Ok(resolve())).map_err(PositionError::Wait)?;
+        position.clone()
     }
 }
 
@@ -6153,7 +6248,7 @@ trait NativePosSource: Sync {
         item: ItemKey,
         site: u32,
         row_alloc: Alloc<'_>,
-    ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>;
+    ) -> NativePosition;
 }
 
 struct FrozenNativePosSource<'a> {
@@ -6183,8 +6278,12 @@ impl<'a> NativePosSource for FrozenNativePosSource<'a> {
         item: ItemKey,
         site: u32,
         row_alloc: Alloc<'_>,
-    ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
-        worker.source_position(item, site, row_alloc)
+    ) -> NativePosition {
+        let result = worker.source_position(item, site, row_alloc);
+        if let Some(why) = worker.first_failure() {
+            return Err(PositionError::Records(std::format!("{why}")));
+        }
+        result.map_err(PositionError::Source)
     }
 }
 
@@ -6225,9 +6324,9 @@ fn native_datum_to_export<'r>(
     Ok(NativeAssembledDatum { target, bytes: view.bytes(), align, words, outside, place })
 }
 
-fn materialize_native_record<'r>(
+fn materialize_native_record<'r, E: core::fmt::Display>(
     bytes: &'r [u8],
-    mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
+    mut source: impl FnMut(ItemKey, u32) -> Result<(u32, u32), E>,
     scratch: Alloc<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<NativeAssembledRecord<'r>, SelfCompileError> {
@@ -6281,7 +6380,7 @@ fn materialize_native_record<'r>(
 /// Deterministic locality + LPT dispatch order for parallel native module assembly:
 /// 1. Position-bearing rows launch first at `t = 0 ms` (eliminating tail stragglers),
 /// 2. Grouped by `(crate_prefix, tabled)` so monomorphizations of the same item share L1
-///    `pos_cache` hits and `Records::file_now` text inside each 32-row chunk,
+///    `pos_cache` hits and `Records::file_now` text across nearby claims,
 /// 3. Tie-broken by payload length descending, then ascending `row_idx` (Rule 25).
 fn native_assemble_dispatch_order(
     inputs: &[NativeAssembleInput<'_, '_>],
@@ -6309,12 +6408,12 @@ fn native_assemble_dispatch_order(
 
 /// Decodes, materializes, verifies Layer-3 safety, checks TLS references, and extracts static/TLS/
 /// vtable datums for one walked row. Shared verbatim by both serial and parallel assembly paths.
-fn assemble_one_native_row<'r>(
+fn assemble_one_native_row<'r, E: core::fmt::Display>(
     input: &NativeAssembleInput<'r, '_>,
     module_name: &str,
     tls_getter_sym: CodeSymbol,
     tls_desc_sym: CodeSymbol,
-    resolve_pos: impl FnMut(ItemKey, u32) -> Result<(u32, u32), blaze_ladder::seam::PositionGap>,
+    resolve_pos: impl FnMut(ItemKey, u32) -> Result<(u32, u32), E>,
     row_alloc: Alloc<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<NativeAssembledRow<'r>, SelfCompileError> {
@@ -6377,7 +6476,8 @@ struct NativeAssembly<'s, 'r, 'a, P> {
     tls_desc_sym: CodeSymbol,
     pos_source: &'s P,
     shared: SharedAlloc<'static>,
-    has_positions: bool,
+    position_rows: usize,
+    chunk_size: usize,
     parallel: Option<(&'s [usize], &'s SharedNativePosCache)>,
     next: bstd::sync::CachePadded<core::sync::atomic::AtomicUsize>,
 }
@@ -6389,7 +6489,7 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
         mut emit: impl FnMut(usize, NativeRowResult<'r>),
     ) -> Result<(), SelfCompileError> {
         let reserve = |size, message: &str| {
-            self.has_positions
+            (self.position_rows != 0)
                 .then(|| Frame::with_reserve(size, Tag::Other))
                 .transpose()
                 .map_err(|err| SelfCompileError::StoreError(std::format!("{message}{err}")))
@@ -6406,7 +6506,7 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
         loop {
             let done = with_worker_frame_batch(worker_frame.as_mut(), |wf| {
                 let mut worker = None;
-                while self.step_chunk(wf, &mut worker, row_frame.as_mut(), &mut local, &mut emit) {
+                while self.step_chunk(cx, wf, &mut worker, row_frame.as_mut(), &mut local, &mut emit) {
                     if cx.check().is_err() {
                         return Err(SelfCompileError::TimedOut(blaze_own::String::from_str_in(
                             "native assemble worker cancelled or timed out",
@@ -6427,17 +6527,21 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
 
     fn step_chunk<'w>(
         &'w self,
+        cx: &bstd::cx::Cx,
         worker_frame: Option<&'w Frame>,
         worker: &mut Option<P::Worker<'w>>,
         mut row_frame: Option<&mut Frame>,
         local: &mut Map<(ItemKey, u32), (u32, u32), FixedState, SharedAlloc<'static>>,
         mut emit: impl FnMut(usize, NativeRowResult<'r>),
     ) -> bool {
-        let start = self.next.fetch_add(
-            NATIVE_ASSEMBLE_CHUNK_SIZE,
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        let end = start.saturating_add(NATIVE_ASSEMBLE_CHUNK_SIZE).min(self.inputs.len());
+        let claim = self.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let (start, width) = if self.parallel.is_some() && claim < self.position_rows {
+            (claim, 1)
+        } else {
+            let prefix = if self.parallel.is_some() { self.position_rows } else { 0 };
+            (prefix + (claim - prefix) * self.chunk_size, self.chunk_size)
+        };
+        let end = start.saturating_add(width).min(self.inputs.len());
         for slot in start..end {
             let idx = self.parallel.map_or(slot, |(order, _)| order[slot]);
             let mut assemble = |scratch: Alloc<'_>| {
@@ -6446,21 +6550,24 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
                     self.module_name,
                     self.tls_getter_sym,
                     self.tls_desc_sym,
-                    |item, site| {
+                    |item, site| -> Result<_, PositionError> {
                         if let Some(&pos) = local.get(&(item, site)) {
                             return Ok(pos);
                         }
-                        let cached = self.parallel.and_then(|(_, l2)| l2.get(item, site));
-                        let pos = if let Some(pos) = cached {
-                            pos
-                        } else {
-                            let wf = worker_frame.ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
+                        let mut resolve = || {
+                            let wf = worker_frame.ok_or(PositionError::Source(blaze_ladder::seam::PositionGap::Unanswered))?;
                             let state = worker.get_or_insert_with(|| self.pos_source.open_worker(wf));
-                            let pos = self.pos_source.resolve_position(state, item, site, scratch)?;
-                            if let Some((_, l2)) = self.parallel {
-                                l2.insert(item, site, pos);
+                            let result = self.pos_source.resolve_position(state, item, site, scratch);
+                            // A reader's log invalidates all subsequent answers. Never let a
+                            // previous row's failure become another key's shared result.
+                            if matches!(&result, Err(PositionError::Records(_))) {
+                                *worker = None;
                             }
-                            pos
+                            result
+                        };
+                        let pos = match self.parallel {
+                            Some((_, l2)) => l2.resolve(cx, item, site, resolve)?,
+                            None => resolve()?,
                         };
                         local.insert((item, site), pos);
                         Ok(pos)
@@ -6530,13 +6637,13 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
     if row_count == 0 {
         return Ok(OwnVec::new_in(shared));
     }
-    let any_has_positions = inputs.iter().any(|i| i.has_positions);
+    let position_rows = inputs.iter().filter(|i| i.has_positions).count();
     let active = usize::try_from(workers.get().min(cx.workers()))
         .map_err(|_| static_compile_err("native assembly worker count exceeds usize"))?;
-    let num_chunks = row_count.div_ceil(NATIVE_ASSEMBLE_CHUNK_SIZE);
-    let worker_count = active.min(num_chunks).max(1);
+    let worker_count = active.min(row_count).max(1);
+    let chunk_size = (row_count / worker_count).clamp(1, NATIVE_ASSEMBLE_CHUNK_SIZE);
 
-    let parallel = worker_count > 1 && row_count >= NATIVE_ASSEMBLE_PAR_MIN_ROWS;
+    let parallel = worker_count > 1;
     let dispatch = parallel.then(|| (
         native_assemble_dispatch_order(inputs, shared),
         SharedNativePosCache::new_in(shared),
@@ -6548,7 +6655,8 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
         tls_desc_sym,
         pos_source,
         shared,
-        has_positions: any_has_positions,
+        position_rows,
+        chunk_size,
         parallel: dispatch.as_ref().map(|(order, cache)| (order.as_slice(), cache)),
         next: bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0)),
     };
@@ -6559,11 +6667,11 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
     }
 
     let assembly = &assembly;
-    let est_per_worker = (row_count / worker_count).saturating_add(NATIVE_ASSEMBLE_CHUNK_SIZE);
+    let est_per_worker = row_count.div_ceil(worker_count);
     let scope = cx.scope();
     scope.narrow_workers(workers, bstd::task::Class::Foreground);
-    let mut handles = OwnVec::with_capacity_in(worker_count, shared);
-    for _ in 0..worker_count {
+    let mut handles = OwnVec::with_capacity_in(worker_count - 1, shared);
+    for _ in 1..worker_count {
         handles.push(scope.may_overlap(
             "native compile: assemble worker",
             4 << 20,
@@ -6576,7 +6684,11 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
     }
 
     let mut parts = OwnVec::with_capacity_in(worker_count, shared);
-    let mut infra_err: Option<SelfCompileError> = None;
+    // The coordinator counts toward the cap. Do useful work while the children run,
+    // and always join them, including when the coordinator's own batch fails.
+    let mut part = OwnVec::with_capacity_in(est_per_worker, shared);
+    let mut infra_err = assembly.run_worker(cx, |idx, row| part.push((idx, row))).err();
+    parts.push(part);
     for handle in handles {
         match handle.join(cx) {
             Ok(Ok(part)) => parts.push(part),
@@ -7045,9 +7157,12 @@ fn emit_native_from_records<'a, 'p>(
     for (dep_key, path) in &dep_shard_paths {
         overlay.save_shard_to_disk_if_dirty(CodeShard::Dep(*dep_key), path)?;
     }
-    // Keep assembly + export fan-out within the reserved thread budget (1 outer thread +
-    // `reserved_threads - 1` child tasks = `reserved_threads`, at least 1).
-    let worker_budget = effective_worker_budget.saturating_sub(1).max(1);
+    // Reuse the walk's fan-out cap. A join may run another compile on this thread,
+    // so the walk's gate reservation must already be released. Assembly includes
+    // this coordinator. Export only counts its child tasks.
+    let assembly_workers = core::num::NonZeroU32::new(
+        u32::try_from(effective_worker_budget).map_err(|_| static_compile_err("native worker budget exceeds u32"))?,
+    ).ok_or_else(|| static_compile_err("native worker budget is zero"))?;
 
     let results = host.results;
     drop(coord_maker);
@@ -7057,8 +7172,8 @@ fn emit_native_from_records<'a, 'p>(
     slot.set_label(|dst| {
         let _ = write!(dst, "{module_name} · linking");
     });
-    let export_workers = u32::try_from(worker_budget).ok().and_then(core::num::NonZeroU32::new)
-        .ok_or_else(|| static_compile_err("invalid native export worker budget"))?;
+    let export_workers = core::num::NonZeroU32::new(assembly_workers.get() - 1)
+        .unwrap_or(core::num::NonZeroU32::MIN);
     let tls_getter_sym = tls_getter_symbol();
     let tls_desc_sym = tls_desc_symbol();
     let tls_ender_sym = tls_ender_symbol();
@@ -7122,7 +7237,7 @@ fn emit_native_from_records<'a, 'p>(
     let pos_source = FrozenNativePosSource { keys, crate_names, kept: frozen_kept };
     let assembled_rows = assemble_native_rows(
         cx,
-        export_workers,
+        assembly_workers,
         assemble_inputs.as_slice(),
         module_name,
         tls_getter_sym,
@@ -8295,6 +8410,89 @@ mod tests {
         assert_eq!(probe(&new), Some(new_sha));
     }
 
+    #[test]
+    fn native_local_positions_survive_a_worker_reset_per_item() {
+        use core::fmt::Write;
+        use super::{FrozenKeptRecords, FrozenNativePosSource, NativePosSource, SharedLocalStarts, aligned, checker_of};
+        use blaze_ladder::front2::source::NamesSource;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        struct Script<'t>(&'t str);
+        impl<'t: 'a, 'a> SourceTexts<'a> for Script<'t> {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                (krate == 0 && path == "/build.rs").then_some(self.0)
+            }
+        }
+        let mut text = std::string::String::from("#![no_core]\n");
+        for id in 0..100 {
+            writeln!(text, "fn f{id}() {{\n    fn local() {{}}\n}}").expect("write source");
+        }
+        let app = CrateInput {
+            name: "script", root: "/build.rs", shown_from: "/",
+            key: CrateItemKey(ContentId::of("native position test", text.as_bytes())),
+            edition: blaze_surface::Edition::E2021,
+            implicit: Implicit {
+                std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021),
+                proc_macro: false, entry: false,
+            },
+            features: &[], deps: &[], cfg: &[], script: None,
+        };
+        let heap = blaze_own::testing::heap();
+        let solve = Frame::new(Tag::Other).expect("scope frame");
+        let storage = Erased::new(&solve);
+        let bump = storage.bump();
+        let names = resolve_crates(
+            &[app], super::Sysroot::default(), &Script(&text), &super::Serial, bump,
+        ).expect("solve build script");
+        let krate = names.crates()[0];
+        let nr = blaze_scope::names_record::encode(storage.arena(), krate).expect("names");
+        let ir = blaze_scope::items_record::encode(krate, bump.alloc()).expect("items");
+        let names_bytes = aligned(&nr, bump);
+        let items_bytes = aligned(&ir, bump);
+        let names_proof = blaze_scope::names_record::Verified::check_header(names_bytes)
+            .expect("verified names").bind_bump_cache(bump);
+        let items_proof = blaze_scope::items_record::VerifiedItems::check_header(items_bytes)
+            .expect("verified items");
+        let file = krate.files.first().expect("script file");
+        let solved = [blaze_scope::items_record::CurrentFile::from_outline(
+            0, file.text, &file.outline, bump,
+        ).expect("freeze script")];
+        for (files, expected_outlines) in [(solved.as_slice(), 0), (&[][..], 1)] {
+            let outlines = crate::front_load::SharedPackOutlines::new(heap);
+            let frozen = FrozenKeptRecords {
+                outlines: &outlines, starts: &[SharedLocalStarts::new(heap.shared())],
+                names: &[names_bytes], items: &[items_bytes],
+                names_proofs: &[names_proof], items_proofs: &[items_proof], proc_macros: &[false],
+                files: &[&[("build.rs", text.as_str())]], solved_files: &[files], tc_packs: &[None],
+                expansions: &[&[]], origins: &[&[]], mapped_expansions: &[None],
+            };
+            let source = FrozenNativePosSource { keys: &[app.key], crate_names: &[app.name], kept: &frozen };
+            let mut frame = Frame::new(Tag::Other).expect("worker frame");
+            let mut seen = [false; 100];
+            let mut built = false;
+            assert!((&names).each_item(0, &mut |parent, _| {
+                let name = (&names).name_of(parent).expect("function");
+                let id = name.strip_prefix('f').expect("prefix").parse::<usize>().expect("index");
+                assert!(!core::mem::replace(&mut seen[id], true));
+                let mut local = blaze_scope::task::key_of(app.key, parent, "written local fn", "local", 0);
+                local.0.0[8] |= LibKey::INNER;
+                frame.with_reset(super::NATIVE_ASSEMBLE_WORKER_KEEP, |worker_frame| {
+                    let mut worker = source.open_worker(worker_frame);
+                    if built {
+                        assert_eq!(worker.cached_local_start(0, checker_of(local))
+                            .expect("shared index").expect("local").0, parent);
+                    }
+                    let line = 3 + 3 * u32::try_from(id).expect("line");
+                    assert_eq!(source.resolve_position(&mut worker, checker_of(local), 0, heap.alloc()), Ok((line, 5)));
+                    built = true;
+                });
+            }));
+            assert!(seen.into_iter().all(|v| v));
+            assert_eq!(outlines.outline_count(), expected_outlines);
+        }
+    }
+
     /// Causal unit test (Rule 23, Rule 25, Rule 100): verifies that parallel `assemble_native_rows`
     /// over `Cx::scope` workers produces bit-for-bit identical materialized code records, datums,
     /// TLS flags, and deterministic first-error ordering compared to serial (`workers = 1`),
@@ -8336,10 +8534,10 @@ mod tests {
                 item: ItemKey,
                 site: u32,
                 _row_alloc: Alloc<'_>,
-            ) -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+            ) -> super::NativePosition {
                 self.resolve_calls.fetch_add(1, Ordering::Relaxed);
                 if self.fail_item == Some(item) {
-                    return Err(blaze_ladder::seam::PositionGap::NoItem);
+                    return Err(super::PositionError::Source(blaze_ladder::seam::PositionGap::NoItem));
                 }
                 let line = u32::try_from((item.0 & 0xfff).saturating_add(1)).unwrap_or(1);
                 let col = site.saturating_add(1);
@@ -8380,7 +8578,9 @@ mod tests {
         let make_plain_entry = || wrap_as_code_entry(make_plain_code_record(alloc).as_slice(), alloc);
         let make_static_entry = |byte| static_entry(byte, None, alloc);
 
-        let row_count = 256usize;
+        // With 3 or 4 copies per key, adjacent claims exercise all four workers,
+        // including L2 hits in workers that have not opened their own reader.
+        let row_count = 100usize;
         let unique_keys = 32usize;
         let mut backing: OwnVec<AVec<'_, u8>, Alloc<'_>> =
             OwnVec::with_capacity_in(row_count, alloc);
@@ -8445,7 +8645,8 @@ mod tests {
                 tls_desc_sym: tls_desc,
                 pos_source: src,
                 shared,
-                has_positions: true,
+                position_rows: inputs.iter().filter(|i| i.has_positions).count(),
+                chunk_size: super::NATIVE_ASSEMBLE_CHUNK_SIZE,
                 parallel: Some((dispatch.as_slice(), &shared_pos)),
                 next: bstd::sync::CachePadded::new(AtomicUsize::new(0)),
             };
@@ -8474,6 +8675,7 @@ mod tests {
                 let mut progressed = false;
                 for w in 0..4usize {
                     let stepped = assembly.step_chunk(
+                        &cx,
                         Some(&worker_frames[w]),
                         &mut worker_states[w],
                         Some(&mut row_frames[w]),
@@ -8522,6 +8724,32 @@ mod tests {
         let total_pos_rows = inputs.iter().filter(|i| i.has_positions).count();
         let serial_calls = serial_src.resolve_calls.load(Ordering::Acquire);
         let par_calls = par_src.resolve_calls.load(Ordering::Acquire);
+        let workers = core::num::NonZeroU32::new(4).expect("4 workers");
+        let scoped_rows = io.with_test_workers(workers, |pool| {
+            for count in [0usize, 1, 2] {
+                let small = source(None);
+                let rows = assemble_native_rows(
+                    pool, workers, &inputs.as_slice()[..count], "pm_test", tls_getter, tls_desc, &small, shared,
+                ).expect("small assembly");
+                assert_eq!(rows.len(), count);
+                assert!(rows.iter().all(Result::is_ok));
+                assert_eq!(small.resolve_calls.load(Ordering::Acquire), count);
+            }
+            let failing = source(Some(metas[5].1));
+            let errors = assemble_native_rows(
+                pool, workers, inputs.as_slice(), "pm_test", tls_getter, tls_desc, &failing, shared,
+            ).expect("scoped row errors");
+            assert_eq!(errors.iter().position(Result::is_err), Some(5));
+            assert_eq!(failing.resolve_calls.load(Ordering::Acquire), serial_calls);
+            let concurrent = source(None);
+            let rows = assemble_native_rows(
+                pool, workers, inputs.as_slice(), "pm_test", tls_getter, tls_desc, &concurrent, shared,
+            ).expect("scoped assembly");
+            assert_eq!(rows.len(), row_count);
+            assert!(rows.iter().all(Result::is_ok));
+            assert_eq!(concurrent.resolve_calls.load(Ordering::Acquire), serial_calls);
+            rows
+        });
         assert!(
             serial_calls <= unique_keys,
             "serial L1 pos_cache must resolve at most {unique_keys} unique keys, got {serial_calls}"
@@ -8532,15 +8760,17 @@ mod tests {
         );
 
         // Determinism check: every row matches bit-for-bit in exact ascending 0..N order.
-        for idx in 0..row_count {
+        for (idx, parallel_row) in par_rows.iter().enumerate().chain(scoped_rows.iter().enumerate()) {
             let s_row = serial_rows[idx].as_ref().expect("serial row ok");
-            let p_row = par_rows[idx].as_ref().expect("par row ok");
+            let p_row = parallel_row.as_ref().expect("par row ok");
             bstd::test::assert_eq!(p_row.touches_tls, s_row.touches_tls);
             bstd::test::assert_eq!(p_row.datums.len(), s_row.datums.len());
             for (sd, pd) in s_row.datums.iter().zip(p_row.datums.iter()) {
                 bstd::test::assert_eq!(pd.target, sd.target);
                 bstd::test::assert_eq!(pd.bytes, sd.bytes);
                 bstd::test::assert_eq!(pd.align, sd.align);
+                bstd::test::assert_eq!(pd.words.as_slice(), sd.words.as_slice());
+                bstd::test::assert_eq!(pd.outside.as_slice(), sd.outside.as_slice());
                 bstd::test::assert_eq!(pd.place, sd.place);
             }
             match (&s_row.func, &p_row.func) {
@@ -8564,10 +8794,13 @@ mod tests {
                             let pv = read_record(pb.as_slice()).expect("read materialized");
                             bstd::test::assert_eq!(pv.position_slots(), 0);
                         }
-                        _ => panic!("row {idx}: serial/parallel record representation diverged"),
+                        (NativeAssembledRecord::Borrowed(_), NativeAssembledRecord::Materialized(_))
+                        | (NativeAssembledRecord::Materialized(_), NativeAssembledRecord::Borrowed(_)) => {
+                            panic!("row {idx}: serial/parallel record representation diverged")
+                        }
                     }
                 }
-                _ => panic!("row {idx}: serial/parallel function presence diverged"),
+                (Some(_), None) | (None, Some(_)) => panic!("row {idx}: serial/parallel function presence diverged"),
             }
         }
 

@@ -324,6 +324,11 @@ pub trait NamesSource<'n>: Copy {
     /// (item_grain.rs `file_now`). `None` with the reason in the log.
     fn file_text(self, krate: usize, file: u32) -> Option<&'n str>;
 
+    /// A frozen loader can rank a byte in the same file across worker resets.
+    fn indexed_position(self, _krate: usize, _file: u32, _byte: u32) -> Option<Result<(u32, u32), crate::seam::PositionGap>> {
+        None
+    }
+
     /// Question 10d: the origins of the expansion `call` of crate `krate` made, with the text the
     /// call is written in as it is now (front2 expansion_origin.rs): what a finding in the
     /// expansion's text is filed through. `Err` names why it cannot be.
@@ -346,19 +351,28 @@ pub trait NamesSource<'n>: Copy {
     /// (it was `PositionSource`'s own, which the view did not implement).
     fn member_beginning(self, krate: usize, item: blaze_typeck::ItemKey) -> Result<Option<ItemKey>, crate::seam::PositionGap>;
 
+    fn position_member(self, owner: ItemKey, key: ItemKey) -> Option<MemberOf<'n>> {
+        let mut row = None;
+        let listed = self.each_member(owner, &mut |member| {
+            if member.key == key {
+                row = Some(member);
+            }
+        });
+        listed.then_some(row).flatten()
+    }
+
     /// Question 10j: each item and member of crate `krate` whose body can declare an item (a
-    /// fn, const or static whose body holds items), visited by key. Reading these keys opens no
-    /// text of an unrelated body.
+    /// fn, const or static whose body holds items), visited by key. A visitor resolving a
+    /// member may also read the rest of that owner's member rows and their text.
     fn enclosing_keys(self, krate: usize, visit: impl FnMut(ItemKey) -> Result<(), crate::seam::PositionGap>) -> Result<(), crate::seam::PositionGap>;
 
-    /// Cached lookup of a written local item `wanted` inside crate `krate`, populating `krate`'s
-    /// per-crate index via `build` on the first miss. Returns `None` for sources that do not
+    /// Cached lookup of a written local item `wanted` inside crate `krate`, populating its
+    /// index on the first miss. Returns `None` for sources that do not
     /// maintain a per-crate written-local index (e.g. read-recording table views).
     fn cached_local_start(
         self,
         _krate: usize,
         _wanted: blaze_typeck::ItemKey,
-        _build: impl FnOnce(Alloc<'n>) -> Result<HashMap<blaze_typeck::ItemKey, Option<(ItemKey, u32)>, Alloc<'n>>, crate::seam::PositionGap>,
     ) -> Option<Result<(ItemKey, u32), crate::seam::PositionGap>> {
         None
     }
@@ -1027,6 +1041,8 @@ pub enum Which {
 /// Why the records did not answer a question. Filed in the [`Log`]; never an empty answer.
 #[derive(Debug)]
 pub enum SourceError<'n> {
+    /// A diagnostic from a different reader of this same frozen source generation.
+    LocalScan { message: &'n str },
     /// No record of this kind is kept for the crate.
     NoRecord { krate: usize, name: &'n str, which: Which },
     /// The crate's items record did not read, or a text it points into is gone or changed.
@@ -1056,7 +1072,7 @@ impl SourceError<'_> {
     fn stale_file(&self) -> Option<(usize, u32)> {
         match self {
             Self::Items { krate, error: ItemsRecordError::Stale { file: Some(file), .. }, .. } => Some((*krate, *file)),
-            Self::NoRecord { .. } | Self::Items { .. } | Self::Names { .. } | Self::NamesOwner { .. }
+            Self::LocalScan { .. } | Self::NoRecord { .. } | Self::Items { .. } | Self::Names { .. } | Self::NamesOwner { .. }
             | Self::ImplFrame { .. } | Self::Gap { .. } | Self::KeysBeginAlike { .. } | Self::ItemStale { .. } => None,
         }
     }
@@ -1065,6 +1081,7 @@ impl SourceError<'_> {
 impl core::fmt::Display for SourceError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            SourceError::LocalScan { message } => f.write_str(message),
             SourceError::NoRecord { krate, name, which: Which::Names } => write!(f, "no names record for crate `{name}` (crate {krate})"),
             SourceError::NoRecord { krate, name, which: Which::Items } => write!(f, "no items record for crate `{name}` (crate {krate})"),
             SourceError::Items { krate, name, error: ItemsRecordError::Stale { file: Some(file), saw, found, .. } } => {
@@ -1163,6 +1180,12 @@ pub trait Load<'n> {
     #[expect(clippy::too_many_arguments, reason = "a file snapshot's identity, syntax and allocator")]
     fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _surface: blaze_id::ContentId, edition: Edition, blaze: Option<edition::BlazeEdition>, bump: Bump<'n>) -> Result<Option<CurrentFile<'n>>, ItemsRecordError> {
         self.file(krate, path).map(|text| CurrentFile::from_text_with_edition(index, text, edition, blaze, bump)).transpose()
+    }
+    /// Only loaders with a frozen source generation can share lexical starts
+    /// between independent readers. Return one distinct cell per crate and generation.
+    /// File and expansion reads must never request positions while serving this scan.
+    fn shared_local_starts(&self, _krate: usize) -> Option<&SharedLocalStarts> {
+        None
     }
     /// An already-verified names record proof for crate `krate` (rule 74), avoiding redundant
     /// `Verified::check` per stretch when the caller verified the record once at load time.
@@ -1521,12 +1544,125 @@ pub struct Records<'n> {
     /// per crate on the first written-local source-position lookup so repeated publications do
     /// not rescan every enclosing body in the crate.
     local_starts: RefCell<Covariant<'n, Map<usize, Result<LocalStarts<'n>, crate::seam::PositionGap>>>>,
+    /// Each member's current text borrows this reader's checked file snapshot.
+    position_members: RefCell<HashMap<ItemKey, HashMap<ItemKey, MemberOf<'n>, Alloc<'n>>, Alloc<'n>>>,
+    position_lines: RefCell<HashMap<(usize, u32), PositionLines<Alloc<'n>>, Alloc<'n>>>,
     /// The allocator the records were opened with, the caller's: a walk's and a digest's
     /// scratch too.
     alloc: Alloc<'n>,
 }
 
 type LocalStarts<'n> = Covariant<'n, Map<blaze_typeck::ItemKey, Option<(ItemKey, u32)>>>;
+
+type FrozenStarts = HashMap<blaze_typeck::ItemKey, Option<(ItemKey, u32)>, blaze_own::SharedAlloc<'static>>;
+
+/// Store only line starts and the extra bytes of multi-byte characters.
+/// Even a single generated line with many positions needs just one scan.
+struct PositionLines<A: core::alloc::Allocator> {
+    lines: super::inspect::LineIndex<A>,
+    continuation: blaze_own::Vec<usize, A>,
+}
+
+impl<A: core::alloc::Allocator + Copy> PositionLines<A> {
+    fn new(text: &str, alloc: A) -> Self {
+        let lines = super::inspect::LineIndex::new(text, alloc);
+        let mut continuation = blaze_own::Vec::new_in(alloc);
+        if !text.is_ascii() {
+            for (i, byte) in text.bytes().enumerate() {
+                if byte & 0xc0 == 0x80 {
+                    continuation.push(i);
+                }
+            }
+        }
+        Self { lines, continuation }
+    }
+
+    fn at(&self, text: &str, byte: u32) -> Result<(u32, u32), crate::seam::PositionGap> {
+        use crate::seam::PositionGap::PastText;
+        let byte = usize::try_from(byte).map_err(|_| PastText)?;
+        if !text.is_char_boundary(byte) {
+            return Err(PastText);
+        }
+        let line = self.lines.starts.partition_point(|&start| start <= byte);
+        let start = self.lines.starts[line - 1];
+        let extra = |at| self.continuation.partition_point(|&i| i < at);
+        let column = byte - start - (extra(byte) - extra(start)) + 1;
+        Ok((u32::try_from(line).map_err(|_| PastText)?, u32::try_from(column).map_err(|_| PastText)?))
+    }
+}
+
+type FrozenLines = HashMap<u32, PositionLines<blaze_own::SharedAlloc<'static>>, blaze_own::SharedAlloc<'static>>;
+
+enum ScanCause {
+    Items(usize, ItemsRecordError),
+    Diagnostic(blaze_own::String<blaze_own::SharedAlloc<'static>>),
+}
+
+/// One crate in one immutable native compile. Only keys and offsets cross
+/// worker boundaries. Neither text nor a worker allocator escapes the scan.
+pub struct SharedLocalStarts {
+    alloc: blaze_own::SharedAlloc<'static>,
+    starts: std::sync::OnceLock<Result<FrozenStarts, (PositionGap, Option<ScanCause>)>>,
+    files: blaze_core::lock::ReadLock<FrozenLines>,
+}
+
+impl SharedLocalStarts {
+    pub fn new(alloc: blaze_own::SharedAlloc<'static>) -> Self {
+        Self {
+            alloc,
+            starts: std::sync::OnceLock::new(),
+            files: blaze_core::lock::ReadLock::new("native source lines", FrozenLines::new_in(alloc)),
+        }
+    }
+
+    fn lookup<'n>(
+        &self,
+        records: &'n Records<'n>,
+        krate: usize,
+        wanted: blaze_typeck::ItemKey,
+    ) -> Result<(ItemKey, u32), PositionGap> {
+        // Open the crate before initialization so a missing record is filed by
+        // this reader. The scanner only reads this crate's items and outlines,
+        // never positions. Keep the diagnostic independent of the worker's frame.
+        records.items_of(krate).ok_or(PositionGap::NoItem)?;
+        if !records.log.is_empty() {
+            return Err(PositionGap::NoItem);
+        }
+        let starts = self.starts.get_or_init(|| {
+            let scanned = records.scan_local_starts(krate, self.alloc.local()).map_err(|gap| {
+                let errors = records.errors();
+                // Match first_failure's preference for a stale file.
+                let first = errors.iter().find(|e| e.stale_file().is_some()).or_else(|| errors.first());
+                let cause = first.map(|e| match e {
+                    SourceError::Items { krate, error, .. } => ScanCause::Items(*krate, error.clone()),
+                    other => ScanCause::Diagnostic(blaze_own::format_in!(self.alloc, "{other}")),
+                });
+                (gap, cause)
+            })?;
+            let mut kept = FrozenStarts::with_capacity_in(scanned.len(), self.alloc);
+            for (key, start) in scanned {
+                kept.insert(key, start);
+            }
+            Ok(kept)
+        });
+        match starts {
+            Ok(map) => map.get(&wanted).copied().flatten().ok_or(PositionGap::NoItem),
+            Err((gap, cause)) => {
+                if let Some(cause) = cause && records.log.is_empty() {
+                    records.log.put(match cause {
+                        ScanCause::Items(index, error) => SourceError::Items {
+                            krate: *index, name: records.log.name(*index), error: error.clone(),
+                        },
+                        ScanCause::Diagnostic(message) => SourceError::LocalScan {
+                            message: records.bump.alloc_str(message.as_str()),
+                        },
+                    });
+                }
+                Err(*gap)
+            }
+        }
+    }
+}
 
 /// The most expansions whose marks one [`Records`] keeps (rule 18): past it a text's marks are
 /// refused by name (`MarksLost::TooManyTexts`), never re-opened per ask. tempo's whole
@@ -1660,6 +1796,8 @@ impl<'n> Records<'n> {
             scratch: RefCell::new(ThroughScratch::new_in(alloc)),
             extensions: BoundedMemo::new(keys.len(), alloc),
             local_starts: RefCell::new(Covariant::new(Map::new(), alloc)),
+            position_members: RefCell::new(HashMap::new_in(bump.alloc())),
+            position_lines: RefCell::new(HashMap::new_in(bump.alloc())),
             alloc,
         }
     }
@@ -2350,6 +2488,23 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         self.file_now(krate, file)
     }
 
+    fn indexed_position(self, krate: usize, file: u32, byte: u32) -> Option<Result<(u32, u32), crate::seam::PositionGap>> {
+        let Some(text) = self.file_now(krate, file) else {
+            return Some(Err(crate::seam::PositionGap::NoFile));
+        };
+        let Some(shared) = self.load.shared_local_starts(krate) else {
+            let mut files = self.position_lines.borrow_mut();
+            let index = files.entry((krate, file)).or_insert_with(|| PositionLines::new(text, self.bump.alloc()));
+            return Some(index.at(text, byte));
+        };
+        if let Some(index) = shared.files.read().get(&file) {
+            return Some(index.at(text, byte));
+        }
+        let mut files = shared.files.write();
+        let index = files.entry(file).or_insert_with(|| PositionLines::new(text, shared.alloc));
+        Some(index.at(text, byte))
+    }
+
     fn member_beginning(self, krate: usize, item: blaze_typeck::ItemKey) -> Result<Option<ItemKey>, crate::seam::PositionGap> {
         use crate::seam::PositionGap;
         // A failed item-prefix read invalidates the lookup, even when a
@@ -2358,7 +2513,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             return Err(PositionGap::NoItem);
         }
         let record = self.items_record(krate).ok_or(PositionGap::NoItem)?;
-        let get = |i| record.owned_key_at(i).map_err(|_| PositionGap::NoItem);
+        let get = |i| self.read(krate, record.owned_key_at(i)).ok_or(PositionGap::NoItem);
         let (mut lo, mut hi) = (0, record.owned_members());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -2375,24 +2530,30 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         Ok(first)
     }
 
+    fn position_member(self, owner: ItemKey, key: ItemKey) -> Option<MemberOf<'n>> {
+        if let Some(rows) = self.position_members.borrow().get(&owner) {
+            return rows.get(&key).copied();
+        }
+        // A wide impl may have a local in every member. Decode the owner's
+        // rows once, not once for each of those locals.
+        // Publish only complete runs. A missing macro key in a complete run
+        // is a cached miss, so looking up many invocations stays linear.
+        let mut rows = HashMap::new_in(self.bump.alloc());
+        if !self.each_member(owner, &mut |member| {
+            rows.insert(member.key, member);
+        }) || !self.log.is_empty() {
+            return None;
+        }
+        let found = rows.get(&key).copied();
+        self.position_members.borrow_mut().insert(owner, rows);
+        found
+    }
+
     fn enclosing_keys(self, krate: usize, mut visit: impl FnMut(ItemKey) -> Result<(), crate::seam::PositionGap>) -> Result<(), crate::seam::PositionGap> {
         use crate::seam::PositionGap;
         let record = self.items_record(krate).ok_or(PositionGap::NoItem)?;
-        for i in 0..record.items() {
-            let row = record.item_at(i).map_err(|_| PositionGap::NoItem)?.ok_or(PositionGap::NoItem)?;
-            if row.body_holds_items && matches!(row.kind, ItemKind::Function | ItemKind::Const | ItemKind::Static) {
-                visit(row.key)?;
-            }
-            if matches!(row.kind, ItemKind::Impl | ItemKind::Trait)
-                && let Some(members) = record.members(row.key).map_err(|_| PositionGap::NoItem)?
-            {
-                for member in members.iter() {
-                    let member = member.map_err(|_| PositionGap::NoItem)?;
-                    if member.body_holds_items && matches!(member.kind, ItemKind::Function | ItemKind::Const) {
-                        visit(member.key)?;
-                    }
-                }
-            }
+        for key in record.enclosing_keys() {
+            visit(self.read(krate, key).ok_or(PositionGap::NoItem)?)?;
         }
         Ok(())
     }
@@ -2401,11 +2562,13 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         self,
         krate: usize,
         wanted: blaze_typeck::ItemKey,
-        build: impl FnOnce(Alloc<'n>) -> Result<HashMap<blaze_typeck::ItemKey, Option<(ItemKey, u32)>, Alloc<'n>>, crate::seam::PositionGap>,
     ) -> Option<Result<(ItemKey, u32), crate::seam::PositionGap>> {
+        if let Some(shared) = self.load.shared_local_starts(krate) {
+            return Some(shared.lookup(self, krate, wanted));
+        }
         if !self.local_starts.borrow().contains_key(&krate) {
             let alloc = self.alloc;
-            let built = build(alloc).map(|starts| with alloc = alloc {
+            let built = self.scan_local_starts(krate, alloc).map(|starts| with alloc = alloc {
                 let mut kept = Covariant::new(Map::with_capacity(starts.len()), alloc);
                 for (key, start) in starts {
                     kept.insert(key, start);
@@ -2916,6 +3079,20 @@ mod tests {
 
     const LIB_SRC: &str = "#![no_core]\npub struct Alpha;\n";
     const PM_SRC: &str = "#![no_core]\npub struct Beta;\n";
+
+    #[test]
+    fn indexed_positions_count_scalars_and_refuse_interior_bytes() {
+        use crate::seam::PositionGap::PastText;
+        let text = "é\nλ🙂x\n";
+        let lines = PositionLines::new(text, blaze_own::testing::heap().shared());
+        assert_eq!(lines.at(text, 0), Ok((1, 1)));
+        assert_eq!(lines.at(text, 2), Ok((1, 2)));
+        assert_eq!(lines.at(text, 3), Ok((2, 1)));
+        assert_eq!(lines.at(text, 6), Err(PastText));
+        assert_eq!(lines.at(text, 9), Ok((2, 3)));
+        assert_eq!(lines.at(text, 11), Ok((3, 1)));
+        assert_eq!(lines.at(text, 12), Err(PastText));
+    }
 
     struct MemTexts;
     impl<'a> SourceTexts<'a> for MemTexts {

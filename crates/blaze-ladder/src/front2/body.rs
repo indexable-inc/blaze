@@ -57,8 +57,8 @@ struct ScopeFiles<'a>(&'a [&'a blaze_scope::resolve::SourceFile<'a>]);
 struct ScopeDeps<'a>(&'a blaze_scope::resolve::BodyDeps<'a, 'a>);
 
 // SAFETY: only the constructors below can publish these. All erased
-// allocators point into the borrowed thread-safe SharedBump. The outlines
-// are immutable columns, and paths and texts are copied out of worker scratch.
+// allocators point into the borrowed thread-safe SharedBump. The outlines and
+// path index are immutable, and paths and texts are copied out of worker scratch.
 unsafe impl Send for ScopeFiles<'_> {}
 // SAFETY: shared borrows only, with no interior mutation in SourceFile.
 unsafe impl Sync for ScopeFiles<'_> {}
@@ -78,21 +78,12 @@ impl<'a> CrateBodyScopes<'a> {
         count: usize,
         edition: blaze_surface::Edition,
         shown_from: &str,
-        mut read: impl FnMut(u32) -> Result<(&'s str, &'s str), &'static str>,
+        read: impl FnMut(u32) -> Result<(&'s str, &'s str), &'static str>,
     ) -> Result<&'a [&'a blaze_scope::resolve::SourceFile<'a>], &'static str> {
         let result = self.files.get_or_init(|| {
-            // The ItemsRecord file count is a u32. Refuse invalid input before
-            // reserving a potentially unrepresentable slice in the shared arena.
-            let end = u32::try_from(count).map_err(|_| "held scope file count exceeds u32")?;
-            let bump = blaze_own::Bump::of(arena);
-            let mut files = blaze_own::Vec::with_capacity_in(count, bump);
-            for index in 0..end {
-                let (path, text) = read(index)?;
-                files.push(blaze_scope::resolve::source_file_from_text(
-                    bump.alloc_str(path), bump.alloc_str(text), edition, shown_from, bump,
-                ));
-            }
-            Ok(ScopeFiles(files.into_bump_slice()))
+            blaze_scope::resolve::record_files_from_text(
+                count, edition, shown_from, blaze_own::Bump::of(arena), read,
+            ).map(ScopeFiles)
         });
         result.as_ref().map(|files| files.0).map_err(|why| *why)
     }

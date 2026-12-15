@@ -322,6 +322,9 @@ pub struct SourceFile<'a> {
     pub shown: &'a str,
     contents: DigestedText<'a>,
     pub outline: Outline<'a>,
+    /// Only the final file of a frozen record snapshot carries its path index.
+    #[cfg(feature = "records")]
+    record_paths: Option<&'a RecordPaths<'a>>,
 }
 
 /// The immutable source bytes paired with the digest computed for them by the solve.
@@ -1579,23 +1582,96 @@ fn keep<'a>(text: &str, alloc: Bump<'a>) -> &'a str {
 }
 
 /// A file read and outlined, kept as long as `alloc`.
-fn file_of<'a>(path: &'a str, text: &'a str, outlined: Outline<'a>, from: &str, alloc: Bump<'a>) -> &'a SourceFile<'a> {
+fn file_of<'a>(path: &'a str, text: &'a str, outlined: Outline<'a>, from: &str, alloc: Bump<'a>) -> &'a mut SourceFile<'a> {
     let package = crate::package_path::PackagePath::of(path, from, alloc);
     let contents = DigestedText { text, id: file_id(text) };
-    alloc.alloc_val(SourceFile { path, package, shown: shown(path, from), contents, outline: outlined })
+    alloc.alloc_val(SourceFile {
+        path, package, shown: shown(path, from), contents, outline: outlined,
+        #[cfg(feature = "records")]
+        record_paths: None,
+    })
 }
 
-/// Builds a [`SourceFile`] in `alloc` from a path and text (outlining lazily on demand),
-/// for record-backed `RecordHost` held-body solves (`D189`).
-pub fn source_file_from_text<'a>(
-    path: &'a str,
-    text: &'a str,
+#[cfg(feature = "records")]
+#[derive(Debug)]
+struct RecordPaths<'a> {
+    /// Identity only. Never dereferenced. The arena owns both this index and
+    /// the nonempty slice until 'a ends, so its storage cannot be reused.
+    files: *const [&'a SourceFile<'a>],
+    index: FileIndex<'a>,
+}
+
+/// Freeze a record snapshot and its reverse lookup together. The reader can
+/// lend temporary strings. Only copies in the snapshot arena are published.
+#[cfg(feature = "records")]
+pub fn record_files_from_text<'a, 's>(
+    count: usize,
     edition: Edition,
     from: &str,
     alloc: Bump<'a>,
-) -> &'a SourceFile<'a> {
-    let outlined = outline(text, edition, alloc.alloc());
-    file_of(path, text, outlined, from, alloc)
+    mut read: impl FnMut(u32) -> Result<(&'s str, &'s str), &'static str>,
+) -> Result<&'a [&'a SourceFile<'a>], &'static str> {
+    let end = u32::try_from(count).map_err(|_| "held scope file count exceeds u32")?;
+    let mut files: BVec<'a, &'a SourceFile<'a>> = BVec::with_capacity_in(count, alloc);
+    let mut index = FileIndex::with_capacity_in(count, alloc.alloc());
+    for i in 0..end {
+        let (path, text) = read(i)?;
+        let path: &'a str = alloc.alloc_str(path);
+        let text: &'a str = alloc.alloc_str(text);
+        let file = file_of(path, text, outline(text, edition, alloc.alloc()), from, alloc);
+        index.insert(path, i);
+        if i + 1 == end {
+            // Capacity was reserved for all count entries. The final push cannot
+            // move the buffer, and into_bump_slice gives up the only mutable view.
+            let snapshot = core::ptr::slice_from_raw_parts(files.as_ptr(), count);
+            file.record_paths = Some(alloc.alloc_val(RecordPaths { files: snapshot, index }));
+            files.push(file);
+            break;
+        }
+        files.push(file);
+    }
+    Ok(files.into_bump_slice())
+}
+
+#[cfg(feature = "records")]
+fn record_paths<'a>(files: &'a [&'a SourceFile<'a>], bump: Bump<'a>) -> &'a FileIndex<'a> {
+    // An arbitrary slice may reorder or subset the same files. Only reuse
+    // the index for the precise, immutable snapshot that owns it.
+    if let Some(paths) = files.last().and_then(|file| file.record_paths)
+        && core::ptr::eq(paths.files, files)
+    {
+        return &paths.index;
+    }
+    // Standalone hosts built from CrateNames have no shared snapshot.
+    let mut paths = FileIndex::with_capacity_in(files.len(), bump.alloc());
+    for (i, file) in files.iter().enumerate() {
+        paths.insert(file.path, u32::try_from(i).expect("a crate's files are counted in u32"));
+    }
+    bump.alloc_val(paths)
+}
+
+#[cfg(all(test, feature = "records"))]
+#[test]
+fn stretches_borrow_the_same_record_paths_only_for_the_original_slice() {
+    let arena = crate::tests::SyncFrame::new();
+    let bump = arena.bump();
+    let paths = ["/pkg/lib.rs", "/pkg/z.rs", "/pkg/a.rs"];
+    let files = record_files_from_text(paths.len(), Edition::E2021, "/pkg", bump, |i| {
+        Ok((paths[usize::try_from(i).expect("file index")], "fn f() {}"))
+    }).expect("build file snapshot");
+    let index = record_paths(files, bump);
+    for _ in 0..100 {
+        assert!(core::ptr::eq(index, record_paths(files, bump)));
+    }
+    assert_eq!(index.get("/pkg/z.rs"), Some(&1));
+    let reordered = [files[1], files[0], files[2]];
+    assert_eq!(record_paths(&reordered, bump).get("/pkg/z.rs"), Some(&0));
+    let suffix = record_paths(&files[1..], bump);
+    assert_eq!(suffix.get("/pkg/lib.rs"), None);
+    assert_eq!(suffix.get("/pkg/a.rs"), Some(&1));
+    let other = record_files_from_text(1, Edition::E2021, "/pkg", bump, |_| Ok(("/pkg/a.rs", "")))
+        .expect("independent snapshot");
+    assert_eq!(record_paths(other, bump).get("/pkg/a.rs"), Some(&0));
 }
 
 /// A record's bytes copied to blocks aligned as blaze-format reads them in place.
@@ -2553,14 +2629,14 @@ pub struct RecordHost<'a> {
     pub tree: TreeRecord<'a>,
     expansions: &'a dyn ExpansionSlices<'a>,
     expansion_reads: core::cell::RefCell<HashMap<ItemKey, Option<ExpansionSlice<'a>>, Alloc<'a>>>,
-    pub files: &'a [&'a SourceFile<'a>],
+    pub(crate) files: &'a [&'a SourceFile<'a>],
     file_index: &'a FileIndex<'a>,
 }
 
 #[cfg(feature = "records")]
 impl<'a> RecordHost<'a> {
-    /// Opens a [`RecordHost`] by decoding `tree_bytes` (`BZMT` v5) once and indexing `files` by
-    /// path once per crate. The owned items view gives macro reads a private expansion memo.
+    /// Opens a [`RecordHost`] borrowing the path index of [`record_files_from_text`].
+    /// The owned items view gives macro reads a private expansion memo.
     pub fn new(
         names: crate::names_record::NamesRecord<'a>,
         items: crate::items_record::ItemsRecord<'a>,
@@ -2571,13 +2647,7 @@ impl<'a> RecordHost<'a> {
     ) -> Result<RecordHost<'a>, crate::tree_record::TreeRecordError> {
         let alloc = bump.alloc();
         let record = TreeRecord::read(tree_bytes, alloc)?;
-        let mut file_index: FileIndex<'a> = HashMap::with_capacity_in(files.len(), alloc);
-        for (i, f) in files.iter().enumerate() {
-            if let Ok(idx) = u32::try_from(i) {
-                file_index.insert(f.path, idx);
-            }
-        }
-        let file_index: &'a FileIndex<'a> = bump.alloc_val(file_index);
+        let file_index = record_paths(files, bump);
         let expansion_reads = core::cell::RefCell::new(HashMap::new_in(alloc));
         Ok(RecordHost { names, items, tree: record, expansions, expansion_reads, files, file_index })
     }

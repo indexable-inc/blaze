@@ -3409,6 +3409,42 @@ impl<'a> ItemsRecord<'a> {
         Ok(None)
     }
 
+    /// Merge owners with items in key order, visiting members in declaration order.
+    /// Read even unflagged rows through the checked accessors. A stale file or
+    /// invalid outline must fail the walk before a partial index can be published.
+    pub fn enclosing_keys(&self) -> impl Iterator<Item = Result<ItemKey, ItemsRecordError>> + '_ {
+        let mut items = 0..self.items();
+        let mut owner = 0;
+        let mut members: Option<Members<'_, 'a>> = None;
+        let mut member = 0;
+        let mut next = move || -> Result<Option<ItemKey>, ItemsRecordError> {
+            loop {
+                if let Some(rows) = members {
+                    if member < rows.len() {
+                        let i = member;
+                        member += 1;
+                        let row = rows.get(i)?.ok_or(ItemsRecordError::Short { what: "a member row", at: i })?;
+                        if row.body_holds_items && matches!(row.kind, ItemKind::Function | ItemKind::Const) {
+                            return Ok(Some(row.key));
+                        }
+                        continue;
+                    }
+                    members = None;
+                }
+                let Some(i) = items.next() else { return Ok(None) };
+                let row = self.item_at(i)?.ok_or(ItemsRecordError::Short { what: "an item row", at: i })?;
+                if row.body_holds_items && matches!(row.kind, ItemKind::Function | ItemKind::Const | ItemKind::Static) {
+                    return Ok(Some(row.key));
+                }
+                if matches!(row.kind, ItemKind::Impl | ItemKind::Trait) {
+                    members = self.members_for_item(&mut owner, row.key)?;
+                    member = 0;
+                }
+            }
+        };
+        core::iter::from_fn(move || next().transpose())
+    }
+
     pub fn item_at(&self, i: usize) -> Result<Option<ItemRow<'a>>, ItemsRecordError> {
         let Some(identity) = self.identity_at(i)? else { return Ok(None) };
         let c = self.item_cols;
@@ -4223,8 +4259,8 @@ extern "system" { pub fn host_call(); }
         }
 
         const LIB: &str = "#![no_core]\npub mod a;\npub mod b;\npub mod empty;\nmacro_rules! mk { () => { pub fn expanded() {} } }\nmk!();\npub struct Root;\npub fn root_fn() {}\n";
-        const A: &str = "pub struct A1;\npub fn a_fn() -> u8 { 1 }\nimpl A1 { pub fn m(&self) {} }\n";
-        const B: &str = "pub const B_CONST: u8 = 2;\npub static B_STAT: u8 = 3;\npub fn b_fn() {}\n";
+        const A: &str = "pub struct A1;\npub fn a_fn() -> u8 { fn local() {} 1 }\nimpl A1 { pub fn m(&self) { fn local() {} } }\n";
+        const B: &str = "pub const B_CONST: u8 = { fn local() {} 2 };\npub static B_STAT: u8 = { fn local() {} 3 };\npub fn b_fn() {}\n";
         const EMPTY: &str = "// no items here\n";
         const FILES: &[(&str, &str)] = &[
             ("/k0/lib.rs", LIB),
@@ -4255,9 +4291,17 @@ extern "system" { pub fn host_call(); }
             .expect("solve multi-file crate");
         let bytes = super::encode(solved[0].names, g).expect("encode v16 items record");
         let aligned_bytes = aligned(&bytes, bump);
-        let record = super::ItemsRecord::open(aligned_bytes, g).expect("open v16 items record");
+        let mut record = super::ItemsRecord::open(aligned_bytes, g).expect("open v16 items record");
         assert_eq!(record.files(), 4, "4 files recorded");
         assert!(record.items() >= 8, "items recorded across files and expansion");
+        assert!(matches!(record.enclosing_keys().next(), Some(Err(super::ItemsRecordError::Gone { file: Some(_), .. }))));
+        record.use_solved_texts(solved[0].names, bump);
+        let enclosing = record.enclosing_keys().collect::<Result<StdVec<_>, _>>().expect("checked keys");
+        assert_eq!(enclosing.len(), 4, "function, method, const and static contain locals");
+        for file in 0..4 {
+            record.current_file(file).expect("materialize FileItems");
+        }
+        assert_eq!(record.enclosing_keys().collect::<Result<StdVec<_>, _>>().expect("wire keys"), enclosing);
 
         // Compare `file_item_indices(file)` against a full scan for every file + OOB file.
         for file in 0..=u32::try_from(record.files()).expect("fits") {

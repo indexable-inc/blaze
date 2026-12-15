@@ -5,6 +5,7 @@
 //! the ordinal of the declarations actually written in the enclosing text.
 
 use super::{Anchor, LibKey, NamesSource, PositionGap, PositionSource, Start, checker_of, position_at};
+use blaze_zir::file_items::OutlineScratch;
 use blaze_zir::nested::{NestedEnd, NestedKind};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_mem::{Frame, Tag};
@@ -18,6 +19,18 @@ enum Find {
     Key(ItemKey),
 }
 
+fn local_tag(kind: NestedKind) -> Option<&'static str> {
+    match kind {
+        NestedKind::Fn => Some("written local fn"),
+        NestedKind::Const => Some("written local const"),
+        NestedKind::Static => Some("written local static"),
+        NestedKind::Impl | NestedKind::Use | NestedKind::ExternCrate
+        | NestedKind::Struct | NestedKind::Enum | NestedKind::Union | NestedKind::Trait
+        | NestedKind::TypeAlias | NestedKind::Mod | NestedKind::MacroRules
+        | NestedKind::Macro | NestedKind::ExternBlock => None,
+    }
+}
+
 /// Walk only declarations nested in this one body. For a known source byte
 /// descend along its containing declarations only. For a key keep a second
 /// match as a refusal, as for a library key whose first 16 bytes collide.
@@ -27,6 +40,7 @@ fn find(
     let mut bodies = AVec::new_in(alloc);
     bodies.push((top, 0u32, text));
     let mut found = None;
+    let mut scratch = OutlineScratch::new_in(alloc);
     while let Some((parent, base, body)) = bodies.pop() {
         let nested = blaze_zir::nested::scan(body, alloc);
         if nested.end != NestedEnd::Whole {
@@ -34,18 +48,13 @@ fn find(
         }
         let mut ranks = blaze_hash::HashMap::new_in(alloc);
         for entry in nested.items.iter() {
-            let tag = match entry.kind {
-                NestedKind::Fn => "written local fn",
-                NestedKind::Const => "written local const",
-                NestedKind::Static => "written local static",
-                _ => continue,
-            };
+            let Some(tag) = local_tag(entry.kind) else { continue };
             let at = base.checked_add(entry.range.start).ok_or(PositionGap::PastText)?;
             if matches!(seek, Find::Declaration(byte) if byte < at) {
                 break;
             }
             let part = body.get(entry.range.start as usize..entry.range.end as usize).ok_or(PositionGap::PastText)?;
-            let declaration = blaze_zir::file_items::outline_item(part, edition, alloc);
+            let declaration = scratch.outline_item(part, edition, alloc);
             let item = declaration.items().first().ok_or(PositionGap::NoItem)?;
             let name = item.name.map(|r| item.text(part, r)).unwrap_or("_");
             let ordinal = ranks.entry((tag, name)).or_insert(0u32);
@@ -60,7 +69,7 @@ fn find(
                         return Err(PositionGap::NoItem);
                     }
                 }
-                _ => {}
+                Find::Declaration(_) | Find::Key(_) => {}
             }
             // A nested body is a strict subrange. The total work list cannot
             // exceed the number of declarations in the top item's text.
@@ -144,6 +153,7 @@ fn collect_all<'n>(
     edition: Edition,
     out: &mut blaze_hash::HashMap<ItemKey, Option<(LibKey, u32)>, Alloc<'n>>,
     alloc: Alloc<'_>,
+    scratch: &mut OutlineScratch<'_>,
     outline_frame: &mut Frame,
 ) -> Result<(), PositionGap> {
     let mut bodies = AVec::new_in(alloc);
@@ -155,19 +165,14 @@ fn collect_all<'n>(
         }
         let mut ranks = blaze_hash::HashMap::new_in(alloc);
         for entry in nested.items.iter() {
-            let tag = match entry.kind {
-                NestedKind::Fn => "written local fn",
-                NestedKind::Const => "written local const",
-                NestedKind::Static => "written local static",
-                _ => continue,
-            };
+            let Some(tag) = local_tag(entry.kind) else { continue };
             let at = base.checked_add(entry.range.start).ok_or(PositionGap::PastText)?;
             let start = usize::try_from(entry.range.start).map_err(|_| PositionGap::PastText)?;
             let end = usize::try_from(entry.range.end).map_err(|_| PositionGap::PastText)?;
             let part = body.get(start..end).ok_or(PositionGap::PastText)?;
             let name = {
                 let erased = Erased::new(&*outline_frame);
-                let declaration = blaze_zir::file_items::outline_item(part, edition, erased.handle());
+                let declaration = scratch.outline_item(part, edition, erased.handle());
                 let item = declaration.items().first().ok_or(PositionGap::NoItem)?;
                 item.name.map(|r| item.text(part, r)).unwrap_or("_")
             };
@@ -188,14 +193,17 @@ fn collect_all<'n>(
     Ok(())
 }
 
-/// A written local's key can arrive before its enclosing body is checked.
-pub(super) fn in_source<'n, S: PositionSource<'n>>(
-    names: S, krate: usize, wanted: ItemKey, site: u32, alloc: Alloc<'_>,
-) -> Result<(u32, u32), PositionGap> {
-    let key = names.crate_key(krate).ok_or(PositionGap::NoItem)?;
-    let edition = names.edition_of(krate).ok_or(PositionGap::NoItem)?;
-    let (top, old_start) = match names.cached_local_start(krate, wanted, |map_alloc| {
+impl<'n> crate::front2::source::Records<'n> {
+    pub(in crate::front2) fn scan_local_starts<'a>(
+        &'n self, krate: usize, map_alloc: Alloc<'a>,
+    ) -> Result<blaze_hash::HashMap<ItemKey, Option<(LibKey, u32)>, Alloc<'a>>, PositionGap> {
+        let names = self;
+        let key = names.crate_key(krate).ok_or(PositionGap::NoItem)?;
+        let edition = names.edition_of(krate).ok_or(PositionGap::NoItem)?;
         let mut out = blaze_hash::HashMap::new_in(map_alloc);
+        // Written locals have no FileItems rows. Reuse one parser's columns
+        // across all declaration fragments, independent of both reset frames.
+        let mut scratch = OutlineScratch::new_in(map_alloc);
         let mut scan_frame = Frame::new(Tag::Parse).map_err(|_| PositionGap::NoItem)?;
         let mut outline_frame = Frame::new(Tag::Parse).map_err(|_| PositionGap::NoItem)?;
         names.enclosing_keys(krate, |lib| {
@@ -203,13 +211,25 @@ pub(super) fn in_source<'n, S: PositionSource<'n>>(
             let text = anchor.text(names).ok_or(PositionGap::NoItem)?;
             {
                 let erased = Erased::new(&scan_frame);
-                collect_all(key, lib, text, edition, &mut out, erased.handle(), &mut outline_frame)?;
+                collect_all(key, lib, text, edition, &mut out, erased.handle(), &mut scratch, &mut outline_frame)?;
             }
             scan_frame.reset();
             Ok(())
         })?;
+        if !self.log().is_empty() {
+            return Err(PositionGap::NoItem);
+        }
         Ok(out)
-    }) {
+    }
+}
+
+/// A written local's key can arrive before its enclosing body is checked.
+pub(super) fn in_source<'n, S: PositionSource<'n>>(
+    names: S, krate: usize, wanted: ItemKey, site: u32, alloc: Alloc<'_>,
+) -> Result<(u32, u32), PositionGap> {
+    let key = names.crate_key(krate).ok_or(PositionGap::NoItem)?;
+    let edition = names.edition_of(krate).ok_or(PositionGap::NoItem)?;
+    let (top, old_start) = match names.cached_local_start(krate, wanted) {
         Some(hit) => {
             let (lib, start) = hit?;
             (Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?, start)
@@ -238,7 +258,8 @@ pub(super) fn in_source<'n, S: PositionSource<'n>>(
     let place = top.placement(names, alloc)?;
     let start = match place.2 {
         Start::Copied(_, body) => find(key, top.lib(), body, edition, Find::Key(wanted), alloc)?.ok_or(PositionGap::NoItem)?.1,
-        _ => old_start,
+        Start::Byte(_) | Start::Entry(..) | Start::Invocation(_) | Start::CallItem(..)
+        | Start::CopiedCall(..) | Start::MemberInvocation(..) => old_start,
     };
     position_at(names, place, start.checked_add(site).ok_or(PositionGap::PastText)?, alloc)
 }
