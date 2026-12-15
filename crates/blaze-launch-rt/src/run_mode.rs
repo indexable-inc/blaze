@@ -43,7 +43,7 @@
 //! ([`EhError::NoPersonality`]; run_mode/personality.rs); an outside name the run's binder
 //! does not bind, naming the record, the symbol and the name ([`RunModeError::Outside`]); an
 //! entry form none of `unit`, `c-main`, `hosted` and `comptime` ([`Start::parse`]); run
-//! mode on x86-64 (code records are AArch64). A parent's `Failed` stops the program with
+//! mode outside AArch64 and Linux x86-64. A parent's `Failed` stops the program with
 //! [`STOPPED`] (D86) naming the function.
 //!
 //! **C names** (THE BINDER SEAM, run_mode/bind.rs): a record's `Space::Outside` target, from a
@@ -2276,7 +2276,9 @@ impl<'a> RunMode<'a> {
                     HookKind::Alloc(ak) => ObserveKind::Alloc(ak),
                     HookKind::Plain => unreachable!(),
                 };
-                if self.observe.body(obs_slot).is_some() {
+                // A declared slot can precede its first publication. Observe::body
+                // indexes the published table directly, unlike Observe::plain.
+                if slot.0 < self.observe.len() && self.observe.body(obs_slot).is_some() {
                     let stub_addr = memory.ensure_observe_stub(slot, obs_kind)?;
                     self.observe.observe(&[obs_slot], obs_kind, |_| stub_addr, &mut writes);
                 }
@@ -3571,14 +3573,14 @@ pub struct NativeMemory<'a, B: Bind> {
     /// `atexit`, `at_quick_exit`) so pre-load JIT code and post-load `.so` stubs can never
     /// observe two different `__dso_handle` values.
     lazy_native_pending: bool,
-    /// Shared veneers for `observe::hook_entry`, `observe::span_entry`, and `observe::alloc_entry`
-    /// (reachable within ±128 MiB from every observe stub placed in the code area).
-    #[cfg(all(unix, target_arch = "aarch64"))]
-    hook_veneer: u64,
-    #[cfg(all(unix, target_arch = "aarch64"))]
-    span_veneer: u64,
-    #[cfg(all(unix, target_arch = "aarch64"))]
-    alloc_veneer: u64,
+    /// Observe stubs branch to shared veneers within ±128 MiB on AArch64 and jump
+    /// through absolute entry addresses on x86-64.
+    #[cfg(unix)]
+    hook_target: u64,
+    #[cfg(unix)]
+    span_target: u64,
+    #[cfg(unix)]
+    alloc_target: u64,
     /// Emitted non-Count observe stubs per `(slot, kind)` with their run-view address (each emitted
     /// once; its trailing `.quad body` is updated atomically by `store_body_word`).
     observe_stubs: Guarded<'a, cap::Vec<(SlotId, ObserveKind, u64)>>,
@@ -3667,7 +3669,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             ImageLoadMode::BundleHot => shared.for_bundle(queue),
         };
         let shared = std::sync::Arc::new(shared);
-        let mut next = layout.area;
+        let next = layout.area;
         let mut init_batch = code.begin_patch_batch();
         if image_mode == ImageLoadMode::ParentDriven {
             // Parent-driven guest code can outlive the control thread's NativeMemory.
@@ -3675,24 +3677,21 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             let entry = crate::arch::resolver as *const () as usize as u64;
             init_batch.write_exec(layout.stubs, &crate::arch::stub_head(context, entry)).map_err(RunModeError::Sys)?;
         }
+        #[cfg(unix)]
+        let (hook_target, span_target, alloc_target) = (
+            crate::observe::hook_entry as *const () as u64,
+            crate::observe::span_entry as *const () as u64,
+            crate::observe::alloc_entry as *const () as u64,
+        );
         #[cfg(all(unix, target_arch = "aarch64"))]
-        let (hook_veneer, span_veneer, alloc_veneer) = {
+        let (hook_target, span_target, alloc_target, next) = {
             let hv_off = next;
-            init_batch
-                .write_exec(hv_off, &crate::observe::veneer(crate::observe::hook_entry as *const () as usize as u64))
-                .map_err(RunModeError::Sys)?;
-            next += crate::observe::VENEER;
-            let sv_off = next;
-            init_batch
-                .write_exec(sv_off, &crate::observe::veneer(crate::observe::span_entry as *const () as usize as u64))
-                .map_err(RunModeError::Sys)?;
-            next += crate::observe::VENEER;
-            let av_off = next;
-            init_batch
-                .write_exec(av_off, &crate::observe::veneer(crate::observe::alloc_entry as *const () as usize as u64))
-                .map_err(RunModeError::Sys)?;
-            next += crate::observe::VENEER;
-            ((base + hv_off) as u64, (base + sv_off) as u64, (base + av_off) as u64)
+            let sv_off = hv_off + crate::observe::VENEER;
+            let av_off = sv_off + crate::observe::VENEER;
+            init_batch.write_exec(hv_off, &crate::observe::veneer(hook_target)).map_err(RunModeError::Sys)?;
+            init_batch.write_exec(sv_off, &crate::observe::veneer(span_target)).map_err(RunModeError::Sys)?;
+            init_batch.write_exec(av_off, &crate::observe::veneer(alloc_target)).map_err(RunModeError::Sys)?;
+            ((base + hv_off) as u64, (base + sv_off) as u64, (base + av_off) as u64, av_off + crate::observe::VENEER)
         };
         let _ = init_batch.finish().map_err(RunModeError::Sys)?;
         let hot_next = layout.hot;
@@ -3735,12 +3734,12 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             page_size: page,
             natives: None,
             lazy_native_pending: false,
-            #[cfg(all(unix, target_arch = "aarch64"))]
-            hook_veneer,
-            #[cfg(all(unix, target_arch = "aarch64"))]
-            span_veneer,
-            #[cfg(all(unix, target_arch = "aarch64"))]
-            alloc_veneer,
+            #[cfg(unix)]
+            hook_target,
+            #[cfg(unix)]
+            span_target,
+            #[cfg(unix)]
+            alloc_target,
             observe_stubs: guard(cap::Vec::new(), alloc),
             count_stub_at: guard(cap::Vec::new(), alloc),
             count_counters: guard(cap::Vec::new(), alloc),
@@ -4032,9 +4031,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
 
     fn ensure_observe_stub(&mut self, slot: SlotId, kind: ObserveKind) -> Result<u64, RunModeError> {
         if kind == ObserveKind::Count {
-            if let Some(&addr) = self.count_stub_at.get().0.get(slot.index())
-                && addr != 0
-            {
+            if let Some(addr) = self.count_stub_at.get().0.get(slot.index()).copied().filter(|&addr| addr != 0) {
                 return Ok(addr);
             }
         } else if let Some(&(_, _, addr)) = self.observe_stubs.get().0.iter().find(|&&(s, k, _)| s == slot && k == kind) {
@@ -4065,14 +4062,14 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     stub_at[slot.index()] = at;
                     Ok(at)
                 }
-                #[cfg(not(all(unix, target_arch = "aarch64")))]
+                #[cfg(not(unix))]
                 ObserveKind::Hook | ObserveKind::Span | ObserveKind::Alloc(_) | ObserveKind::Mark => {
                     Err(RunModeError::NotBuilt { what: "hook, span, alloc and mark observe stubs on this platform" })
                 }
-                #[cfg(all(unix, target_arch = "aarch64"))]
+                #[cfg(unix)]
                 ObserveKind::Hook => {
                     let at = self.reserve(crate::observe::HOOK_STUB, 8)?;
-                    let bytes = crate::observe::hook_stub_slot(at, self.hook_veneer, slot.0, 0)
+                    let bytes = crate::observe::hook_stub_slot(at, self.hook_target, slot.0, 0)
                         .map_err(RunModeError::Reach)?;
                     let off = self.offset(at);
                     self.code.stage_exec(off, &bytes).map_err(RunModeError::Sys)?;
@@ -4080,10 +4077,10 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(all(unix, target_arch = "aarch64"))]
+                #[cfg(unix)]
                 ObserveKind::Span => {
                     let at = self.reserve(crate::observe::SPAN_STUB, 8)?;
-                    let bytes = crate::observe::span_stub(at, self.span_veneer, slot.0, 0)
+                    let bytes = crate::observe::span_stub(at, self.span_target, slot.0, 0)
                         .map_err(RunModeError::Reach)?;
                     let off = self.offset(at);
                     self.code.stage_exec(off, &bytes).map_err(RunModeError::Sys)?;
@@ -4091,10 +4088,10 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(all(unix, target_arch = "aarch64"))]
+                #[cfg(unix)]
                 ObserveKind::Alloc(ak) => {
                     let at = self.reserve(crate::observe::ALLOC_STUB, 8)?;
-                    let bytes = crate::observe::alloc_stub(at, self.alloc_veneer, ak, 0)
+                    let bytes = crate::observe::alloc_stub(at, self.alloc_target, ak, 0)
                         .map_err(RunModeError::Reach)?;
                     let off = self.offset(at);
                     self.code.stage_exec(off, &bytes).map_err(RunModeError::Sys)?;
@@ -4102,7 +4099,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(all(unix, target_arch = "aarch64"))]
+                #[cfg(unix)]
                 ObserveKind::Mark => Err(RunModeError::NotBuilt {
                     what: "mark observe stubs in run_mode (use Count, Hook, Span, or Alloc)",
                 }),
@@ -6075,7 +6072,7 @@ mod weak_outside_tests {
         use blaze_native::libraries::{Library, LibraryKind, Source, source};
         use blaze_native::resolve::{Plan, Resolution};
         use blaze_native::synthetic::NonsharedStub;
-        use super::{Act, Dlsym, Event, LauncherOwn, cap, guard};
+        use super::{Dlsym, Event, LauncherOwn, cap, guard};
         use blaze_launch::wire::run::Down;
 
         unsafe extern "C" {
@@ -8116,6 +8113,11 @@ mod tier_up_tests {
                 .expect("publish");
         }
         mode.on(Event::Frame(&down), &mut acts).expect("frame");
+        // Slot zero is declared, but its first Place act has not run yet.
+        let stub_next = mem.stub_next;
+        mode.hook(SlotId(0), HookKind::Span, &mut mem).expect("hook before placement");
+        assert_eq!(mem.stub_next, stub_next);
+        assert!(mem.body_words.is_empty() && mem.slot_words.is_empty());
         let mut next = 0;
         while next < acts.len() {
             match acts[next] {

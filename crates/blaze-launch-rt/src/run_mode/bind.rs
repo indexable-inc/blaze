@@ -10,7 +10,7 @@
 //! 2. Next, [`Bind::intercept`] lets a strategy claim runtime-owned symbols (even when a
 //!    `native_lib` dylib is loaded!):
 //!    - [`LauncherOwn<B>`] intercepts `__dso_handle`, `pthread_create` (so every user thread
-//!      announces its birth to `threads.rs` and the sampler), `_Unwind_RaiseException` (AArch64:
+//!      announces its birth to `threads.rs` and the sampler), `_Unwind_RaiseException` (Unix,
 //!      restores `span_exit` shadow frames before libunwind walks the stack), and Linux
 //!      `dl_iterate_phdr` (backtraces).
 //!    - [`ObservedBind<B>`] layers zero-touch telemetry wrappers (`malloc`, `calloc`, `realloc`,
@@ -122,7 +122,7 @@ impl Bind for Dlsym {
 /// - `__dso_handle` (the placed program's synthetic DSO handle)
 /// - `pthread_create` → [`crate::threads::create`] (registers every user thread with the
 ///   mutator epoch table, CPU sampler, and telemetry ring)
-/// - `_Unwind_RaiseException` (AArch64) → [`crate::observe::unwind_raise_exception`] (restores
+/// - `_Unwind_RaiseException` (Unix) → [`crate::observe::unwind_raise_exception`] (restores
 ///   `span_exit` frames on the stack before libunwind walks it)
 /// - `dl_iterate_phdr` (Linux) → [`crate::symbols::iterate`] (in-process backtrace symbols)
 ///
@@ -172,7 +172,7 @@ impl<B: Bind> Bind for LauncherOwn<B> {
             "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
             #[cfg(unix)]
             "pthread_create" if !self.standalone => Some(crate::threads::create as *const () as u64),
-            #[cfg(all(unix, target_arch = "aarch64"))]
+            #[cfg(unix)]
             "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),
             #[cfg(target_os = "linux")]
             "dl_iterate_phdr" => Some(crate::symbols::iterate as *const () as u64),
@@ -241,10 +241,10 @@ impl<B: Bind> Bind for LauncherOwn<B> {
             }
         }
         #[cfg(unix)]
-        if self.observe_test_reads
-            && let Some(target) = crate::observe::test_reads::test_intercept(name)
-        {
-            return Some(target);
+        if self.observe_test_reads {
+            if let Some(target) = crate::observe::test_reads::test_intercept(name) {
+                return Some(target);
+            }
         }
         self.inner.intercept(name)
     }

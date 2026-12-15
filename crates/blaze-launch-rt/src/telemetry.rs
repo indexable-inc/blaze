@@ -737,44 +737,57 @@ pub fn should_sample_alloc(bytes: usize) -> bool {
     }
 }
 
-/// Captures up to 3 return-address frames by walking the AArch64 `x29` frame-pointer chain
-/// strictly within this thread's stack bounds (zero allocation, bounded to 3 frames).
+/// Captures up to three return addresses within this thread's stack bounds. Both AArch64
+/// (`x29`) and x86-64 (`rbp`) store the previous frame pointer followed by the return address.
 /// Skips `skip` immediate frames (e.g. wrapper + trampoline).
 #[inline(never)]
 pub fn capture_caller_frames(skip: usize) -> [u64; 3] {
     let mut out = [0u64; 3];
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let Ok((low, high)) = crate::sys::stack() else {
             return out;
         };
-        let mut fp: usize;
-        // SAFETY: reading the current frame pointer register `x29` is read-only.
-        unsafe { core::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags)) };
-        let mut idx = 0usize;
-        let mut skipped = 0usize;
-        for _ in 0..(skip + 4) {
-            if idx >= 3 || fp < low || fp + 16 > high || (fp & 7) != 0 {
+        const FP_MASK: usize = crate::symbolize::FrameArch::NATIVE.fp_align_mask();
+        // A reserved stack can extend below its mapped pages. Only follow live frames
+        // above the current stack pointer, and only on the reported stack.
+        let sp: usize;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: copy the stack pointer without touching memory, flags or the stack.
+        unsafe {
+            core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags))
+        };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: copy the stack pointer without touching memory, flags or the stack.
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags))
+        };
+        if sp < low || sp >= high {
+            return out;
+        }
+        let mut fp = crate::sys::frame_pointer();
+        for depth in 0..skip.saturating_add(out.len()) {
+            let Some(end) = fp.checked_add(16) else { break };
+            if fp == 0 || fp < sp || end > high || (fp & FP_MASK) != 0 {
                 break;
             }
-            // SAFETY: `fp` is 8-aligned and strictly inside `[low, high - 16]`.
-            let next_fp = unsafe { *(fp as *const usize) };
-            let lr = unsafe { *((fp + 8) as *const u64) };
-            if lr != 0 {
-                if skipped < skip {
-                    skipped += 1;
-                } else {
-                    out[idx] = lr;
-                    idx += 1;
-                }
+            let record = fp as *const usize;
+            // SAFETY: both aligned words of this thread's frame are within the checked
+            // stack bounds. Read volatile because the caller owns the frame.
+            let (next_fp, ret) = unsafe { (record.read_volatile(), record.add(1).read_volatile()) };
+            if ret == 0 {
+                break;
             }
-            if next_fp <= fp {
+            if depth >= skip {
+                out[depth - skip] = ret as u64;
+            }
+            if next_fp < end {
                 break;
             }
             fp = next_fp;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let _ = skip;
     }

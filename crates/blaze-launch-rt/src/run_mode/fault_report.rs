@@ -34,12 +34,10 @@
 //! writer, the control thread's `send`, holds [`hold_channel`] for each of its writes, so the
 //! fault's frame never lands inside one of its frames.
 //!
-//! The frame carries the faulting thread's callers too ([`walk_frames`], run schema 3): every
-//! function blaze emits keeps AArch64's frame record (blaze-emit lib.rs, "The frame": `stp x29,
-//! x30, [sp, #-16]!; mov x29, sp` in every prologue, pass/unwind.rs), so from the interrupted
-//! `x29` each `[fp]` is the caller's `fp` and `[fp + 8]` its return address. Each record is read
-//! only inside the thread's stack (`stack_bounds`) and strictly above the one before it, at
-//! most 32: the walk never reads a wild address and always ends.
+//! The frame carries the faulting thread's callers too ([`walk_frames`], run schema 3).
+//! Both AArch64 (`x29`) and x86-64 (`rbp`) save the previous frame pointer at `[fp]` and the
+//! return address at `[fp + 8]`. Frameless leaves contribute no record. The walk follows at
+//! most 32 strictly increasing records within `stack_bounds`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -421,7 +419,7 @@ fn write_symbolized_fallback(struck: Struck, state: Option<&Regs>) {
     let (arch, fp_u64, sp_u64, pc_u64) = match state {
         Some(Regs::Arm64(a)) => (FrameArch::Aarch64, a.x[29], Some(a.sp), Some(a.pc)),
         Some(Regs::X86_64(x)) => (FrameArch::X86_64, x.gpr[5], Some(x.gpr[4]), Some(x.rip)),
-        None => (FrameArch::Aarch64, 0, None, struck.pc),
+        None => (FrameArch::NATIVE, 0, None, struck.pc),
     };
 
     let fault_pc = pc_u64.or(struck.pc).and_then(|v| usize::try_from(v).ok());
@@ -600,17 +598,19 @@ pub fn fault_of(struck: Struck, rows: &[Row]) -> Option<Fault> {
     })
 }
 
-/// The frame-pointer walk from `fp` (AArch64's frame record: `[fp]` the caller's `fp`, `[fp +
+/// The frame-pointer walk from `fp` (AArch64 and SysV x86-64: `[fp]` the caller's `fp`, `[fp +
 /// 8]` the return address into the caller), innermost first, at most [`MOST_CALLERS`]: each
 /// record read through `read` only once it is known to lie inside `bounds` (the faulting
-/// thread's stack, `lo..hi`), 16-byte aligned and strictly above the record before it, so the
-/// walk never reads outside the stack and always ends. `None` bounds: nothing is read. Pure,
+/// thread's stack, `lo..hi`), aligned to 16 bytes on AArch64 or 8 on x86-64, and entirely
+/// above the record before it. The walk never reads outside the supplied bounds and always
+/// ends. With `None` bounds nothing is read. Pure,
 /// so it is tested over a planted stack without a signal.
 pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64) -> Option<u64>) -> (u8, [u64; MOST_CALLERS], WalkEnd) {
     let mut rets = [0u64; MOST_CALLERS];
     let Some((lo, hi)) = bounds else { return (0, rets, WalkEnd::NoBounds) };
     let mut fp = fp;
-    let mut last: Option<u64> = None;
+    let mut next_min = lo;
+    let mask = crate::symbolize::FrameArch::NATIVE.fp_align_mask();
     let mut n = 0usize;
     let end = loop {
         if fp == 0 {
@@ -619,14 +619,15 @@ pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64
         if n == MOST_CALLERS {
             break WalkEnd::Cap;
         }
-        if fp & 15 != 0 {
+        let Ok(addr) = usize::try_from(fp) else { break WalkEnd::OutOfStack };
+        if addr & mask != 0 {
             break WalkEnd::Unaligned;
         }
-        let inside = fp >= lo && fp.checked_add(16).is_some_and(|record_end| record_end <= hi);
-        if !inside {
+        let Some(record_end) = fp.checked_add(16) else { break WalkEnd::OutOfStack };
+        if fp < lo || record_end > hi {
             break WalkEnd::OutOfStack;
         }
-        if last.is_some_and(|before| fp <= before) {
+        if fp < next_min {
             break WalkEnd::NotAbove;
         }
         let (Some(next), Some(ret)) = (read(fp), read(fp + 8)) else { break WalkEnd::Unread };
@@ -635,7 +636,7 @@ pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64
         }
         rets[n] = ret;
         n += 1;
-        last = Some(fp);
+        next_min = record_end;
         fp = next;
     };
     (n as u8, rets, end)
@@ -659,16 +660,16 @@ pub fn callers_from(walked: (u8, [u64; MOST_CALLERS], WalkEnd), rows: &[Row]) ->
     callers
 }
 
-/// Walks the interrupted thread's callers from its `fp` (x29) and `sp` into `out` (`None` off
-/// AArch64). Marked `#[inline(never)]` so its stack frame does not overlap with `fault_frame`.
+/// Walks the interrupted thread's callers into `out` using the native frame alignment.
+/// Kept out of line so its stack frame does not overlap with `fault_frame`.
 #[inline(never)]
 fn fill_callers_into(out: &mut Option<Callers>, regs: &Regs, rows: &[Row]) {
-    let Regs::Arm64(a) = regs else {
-        *out = None;
-        return;
+    let fp = match regs {
+        Regs::Arm64(a) => a.x[29],
+        Regs::X86_64(x) => x.gpr[5],
     };
-    let bounds = stack_bounds(a.sp);
-    let (len, ret, end) = walk_frames(a.x[29], bounds, &mut |at| read_stack_word(at));
+    let bounds = stack_bounds(regs.sp());
+    let (len, ret, end) = walk_frames(fp, bounds, &mut read_stack_word);
     let dst = out.get_or_insert(Callers { len: 0, ret: [0; MOST_CALLERS], at: [None; NAMED_CALLERS], end: WalkEnd::Top });
     dst.len = len;
     dst.ret = ret;
@@ -715,15 +716,15 @@ fn stack_bounds(_sp: u64) -> Option<(u64, u64)> {
 #[cfg(target_os = "linux")]
 const LINUX_STACK_REACH: u64 = 64 << 20;
 
-/// One word of the stack at `at`, already inside [`stack_bounds`] and 16-byte aligned (or 8
-/// past such): macOS's bounds are the thread's mapped stack above its `sp`, so it is read in
+/// One word of the stack at `at`, already inside [`stack_bounds`] and 8-byte aligned.
+/// macOS's bounds are the thread's mapped stack above its `sp`, so it is read in
 /// place.
 #[cfg(target_os = "macos")]
 fn read_stack_word(at: u64) -> Option<u64> {
     // SAFETY: `walk_frames` reads only inside `stack_bounds`: from the faulting `sp` to the
     // thread's stack top, every page of which is mapped readable (the stack grows down to
     // `sp`, and pages above `sp` were touched by the frames there). The address is 8-byte
-    // aligned (a 16-byte aligned record, or 8 past it). A volatile read: the word may be
+    // aligned (either word of a frame record). A volatile read: the word may be
     // changed by nothing while this thread runs the handler, but it is not this program's
     // object.
     Some(unsafe { ptr::read_volatile(at as *const u64) })
@@ -802,9 +803,27 @@ unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
     Some(Regs::Arm64(Arm64 { x: mc.regs, sp: mc.sp, pc: mc.pc, pstate: mc.pstate }))
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+// SAFETY: the caller must supply the live Linux ucontext from this SA_SIGINFO delivery.
+unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
+    // SAFETY: the kernel saved the register array inline and it remains live during the handler.
+    let gregs = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext.gregs };
+    let greg = |idx: c_int| gregs.get(usize::try_from(idx).ok()?).copied().map(i64::cast_unsigned);
+    let mut gpr = [0u64; 16];
+    for (word, idx) in gpr.iter_mut().zip(os::GREGS_BY_ENCODING) {
+        *word = greg(idx)?;
+    }
+    Some(Regs::X86_64(blaze_launch::wire::fault::X86_64 {
+        gpr,
+        rip: greg(os::REG_RIP)?,
+        rflags: greg(os::REG_EFL)?,
+    }))
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
+// SAFETY: matches the signal handler interface without dereferencing the unsupported context.
 unsafe fn thread_state(_ctx: *mut c_void) -> Option<Regs> {
-    // Run mode is AArch64 only (`run_mode::run` refuses x86-64 before any code).
+    // Run mode is arm64 and x86-64 Linux only (`run_mode::run` refuses any other before code).
     None
 }
 
