@@ -57,55 +57,74 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![deny(unsafe_code)]
 
-// Expand the schedule before LIR inlining. A round's eight Gs and their
-// message indices stay constant even when the caller exhausts its growth budget.
-macro_rules! blake3_round {
-    ($mix:ident, $r:expr) => {{
-        const T: [usize; 16] = crate::MESSAGE[$r];
-        $mix!(0, 4, 8, 12, T[0], T[1]);
-        $mix!(1, 5, 9, 13, T[2], T[3]);
-        $mix!(2, 6, 10, 14, T[4], T[5]);
-        $mix!(3, 7, 11, 15, T[6], T[7]);
-        $mix!(0, 5, 10, 15, T[8], T[9]);
-        $mix!(1, 6, 11, 12, T[10], T[11]);
-        $mix!(2, 7, 8, 13, T[12], T[13]);
-        $mix!(3, 4, 9, 14, T[14], T[15]);
+// SCHEDULE consists of two disjoint cycles. Save one word per cycle so
+// the loop backedge carries scalar values without a permutation table.
+macro_rules! permute {
+    ($m0:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident, $m5:ident, $m6:ident, $m7:ident,
+     $m8:ident, $m9:ident, $m10:ident, $m11:ident, $m12:ident, $m13:ident, $m14:ident, $m15:ident) => {{
+        let first = $m0;
+        $m0 = $m2;
+        $m2 = $m3;
+        $m3 = $m10;
+        $m10 = $m12;
+        $m12 = $m9;
+        $m9 = $m11;
+        $m11 = $m5;
+        $m5 = first;
+
+        let second = $m1;
+        $m1 = $m6;
+        $m6 = $m4;
+        $m4 = $m7;
+        $m7 = $m13;
+        $m13 = $m14;
+        $m14 = $m15;
+        $m15 = $m8;
+        $m8 = second;
     }};
 }
 
-macro_rules! seven_rounds {
-    ($mix:ident) => {
-        blake3_round!($mix, 0);
-        blake3_round!($mix, 1);
-        blake3_round!($mix, 2);
-        blake3_round!($mix, 3);
-        blake3_round!($mix, 4);
-        blake3_round!($mix, 5);
-        blake3_round!($mix, 6);
-    };
+// Expand one round. Repetition is over independent states (two for
+// Pair::Interleaved), so each G can issue beside its twin.
+macro_rules! word_rounds {
+    ($mix:ident, $(
+        [$s0:ident, $s1:ident, $s2:ident, $s3:ident, $s4:ident, $s5:ident, $s6:ident, $s7:ident,
+         $s8:ident, $s9:ident, $s10:ident, $s11:ident, $s12:ident, $s13:ident, $s14:ident, $s15:ident],
+        [$m0:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident, $m5:ident, $m6:ident, $m7:ident,
+         $m8:ident, $m9:ident, $m10:ident, $m11:ident, $m12:ident, $m13:ident, $m14:ident, $m15:ident]
+    );+) => {{
+        let mut remaining = 7u32;
+        loop {
+            $($mix!($s0, $s4, $s8, $s12, $m0, $m1);)+
+            $($mix!($s1, $s5, $s9, $s13, $m2, $m3);)+
+            $($mix!($s2, $s6, $s10, $s14, $m4, $m5);)+
+            $($mix!($s3, $s7, $s11, $s15, $m6, $m7);)+
+            $($mix!($s0, $s5, $s10, $s15, $m8, $m9);)+
+            $($mix!($s1, $s6, $s11, $s12, $m10, $m11);)+
+            $($mix!($s2, $s7, $s8, $s13, $m12, $m13);)+
+            $($mix!($s3, $s4, $s9, $s14, $m14, $m15);)+
+
+            remaining = remaining.wrapping_sub(1);
+            if remaining == 0 {
+                break;
+            }
+            $(permute!($m0, $m1, $m2, $m3, $m4, $m5, $m6, $m7,
+                       $m8, $m9, $m10, $m11, $m12, $m13, $m14, $m15);)+
+        }
+    }};
 }
 
 macro_rules! scalar_g {
-    ($s:expr, $a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
-        $s[$a] = $s[$a].wrapping_add($s[$b]).wrapping_add($x);
-        $s[$d] = ($s[$d] ^ $s[$a]).rotate_right(16);
-        $s[$c] = $s[$c].wrapping_add($s[$d]);
-        $s[$b] = ($s[$b] ^ $s[$c]).rotate_right(12);
-        $s[$a] = $s[$a].wrapping_add($s[$b]).wrapping_add($y);
-        $s[$d] = ($s[$d] ^ $s[$a]).rotate_right(8);
-        $s[$c] = $s[$c].wrapping_add($s[$d]);
-        $s[$b] = ($s[$b] ^ $s[$c]).rotate_right(7);
-    };
-}
-
-// Use the original high half for both the chaining value and XOF output.
-macro_rules! feed_forward {
-    ($v:expr) => {
-        [
-            $v[0] ^ $v[8], $v[1] ^ $v[9], $v[2] ^ $v[10], $v[3] ^ $v[11],
-            $v[4] ^ $v[12], $v[5] ^ $v[13], $v[6] ^ $v[14], $v[7] ^ $v[15],
-        ]
-    };
+    ($a:ident, $b:ident, $c:ident, $d:ident, $x:ident, $y:ident) => {{
+        $a = $a.wrapping_add($b).wrapping_add($x);
+        $d = ($d ^ $a).rotate_right(16);
+        $c = $c.wrapping_add($d);
+        $b = ($b ^ $c).rotate_right(12);
+        $a = $a.wrapping_add($b).wrapping_add($y);
+        $d = ($d ^ $a).rotate_right(8);
+        $c = $c.wrapping_add($d);
+        $b = ($b ^ $c).rotate_right(7);
+    }};
 }
 
 pub mod cpu;
@@ -153,27 +172,6 @@ pub const IV: [u32; 8] = [
 /// The message permutation applied between rounds: word `i` of the next round's message is
 /// word `SCHEDULE[i]` of this round's.
 pub const SCHEDULE: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-
-/// Which word of the block each of a round's sixteen message slots reads: [`SCHEDULE`] composed
-/// with itself once a round, so no round moves the message.
-pub(crate) const MESSAGE: [[usize; 16]; 7] = {
-    let mut table = [[0; 16]; 7];
-    let mut word = 0;
-    while word < 16 {
-        table[0][word] = word;
-        word += 1;
-    }
-    let mut round = 1;
-    while round < 7 {
-        let mut word = 0;
-        while word < 16 {
-            table[round][word] = table[round - 1][SCHEDULE[word]];
-            word += 1;
-        }
-        round += 1;
-    }
-    table
-};
 
 /// The most chaining values a hasher's stack holds: one per level of a tree of 2^54 chunks,
 /// 2^64 bytes, and one more, the subtree's right child that lazy merging leaves on top.
@@ -309,7 +307,8 @@ pub fn broadcast<const N: usize>(key: &[u32; 8]) -> [[u32; N]; 8] {
 }
 
 pub(crate) fn first_8(w: &[u32; 16]) -> [u32; 8] {
-    [w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]
+    let [w0, w1, w2, w3, w4, w5, w6, w7, ..] = *w;
+    [w0, w1, w2, w3, w4, w5, w6, w7]
 }
 
 /// BLAKE3's compression function, all sixteen words of its output: the first eight are the
@@ -322,36 +321,35 @@ pub fn compress(
     block_len: u32,
     flags: u32,
 ) -> [u32; 16] {
-    let mut state = [
-        cv[0],
-        cv[1],
-        cv[2],
-        cv[3],
-        cv[4],
-        cv[5],
-        cv[6],
-        cv[7],
-        IV[0],
-        IV[1],
-        IV[2],
-        IV[3],
-        // The counter's low word, then its high word: dropping the other half is the point.
-        counter.truncate_to::<u32>(),
-        (counter >> 32).truncate_to::<u32>(),
-        block_len,
-        flags,
-    ];
-    macro_rules! scalar_mix {
-        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {
-            scalar_g!(state, $a, $b, $c, $d, block[$x], block[$y]);
-        };
-    }
-    seven_rounds!(scalar_mix);
-    let low = feed_forward!(state);
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = *cv;
+    let [i0, i1, i2, i3, ..] = IV;
+    let mut s0 = c0;
+    let mut s1 = c1;
+    let mut s2 = c2;
+    let mut s3 = c3;
+    let mut s4 = c4;
+    let mut s5 = c5;
+    let mut s6 = c6;
+    let mut s7 = c7;
+    let mut s8 = i0;
+    let mut s9 = i1;
+    let mut s10 = i2;
+    let mut s11 = i3;
+    let mut s12 = counter.truncate_to::<u32>();
+    let mut s13 = counter.wrapping_shr(32).truncate_to::<u32>();
+    let mut s14 = block_len;
+    let mut s15 = flags;
+    let [
+        mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7,
+        mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15,
+    ] = *block;
+    word_rounds!(scalar_g,
+        [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15],
+        [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15]
+    );
     [
-        low[0], low[1], low[2], low[3], low[4], low[5], low[6], low[7],
-        state[8] ^ cv[0], state[9] ^ cv[1], state[10] ^ cv[2], state[11] ^ cv[3],
-        state[12] ^ cv[4], state[13] ^ cv[5], state[14] ^ cv[6], state[15] ^ cv[7],
+        s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15,
+        s8 ^ c0, s9 ^ c1, s10 ^ c2, s11 ^ c3, s12 ^ c4, s13 ^ c5, s14 ^ c6, s15 ^ c7,
     ]
 }
 
@@ -1285,6 +1283,17 @@ mod tests {
         BLOCK_LEN, CHUNK_LEN, Hasher, SubtreeHasher, compress, compress_in_place, context_key, first_8,
         finalize_subtrees, finalize_subtrees_from_context_key, finalize_subtrees_keyed, lanes,
     };
+
+    /// The in-place moves must implement the public schedule in the same direction.
+    #[test]
+    fn permutation_matches_schedule() {
+        let [
+            mut m0, mut m1, mut m2, mut m3, mut m4, mut m5, mut m6, mut m7,
+            mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15,
+        ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        permute!(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+        assert_eq!([m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15], crate::SCHEDULE);
+    }
 
     /// Deterministic byte value at stream offset `pos`, avoiding any heap buffer for multi-MB tests.
     fn pattern_byte(pos: usize) -> u8 {
