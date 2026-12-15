@@ -378,3 +378,198 @@ impl Schedule {
         Some((u64::from(reachable) << 63) | u64::from(priority))
     }
 }
+
+/// A check name alone cannot identify the bytes a walk may reuse. Edits can
+/// preserve the verdict while changing the checked columns. Bind the program
+/// key to the full facts record (including the compressed typed key).
+#[derive(Clone, Copy)]
+struct ReadyBody {
+    item: blaze_typeck::ItemKey,
+    check: Name,
+    facts: blaze_drive::Key,
+}
+
+pub(crate) type ReadyBodies = blaze_own::Box<BodyReadyStream, blaze_own::SharedAlloc<'static>>;
+
+/// Private to one check attempt. Workers populate the same sharded cache that
+/// SharedTyping consults before CAS. Only the coordinator can release it after
+/// the join, once the answer and the program's cfg-specific IDs are available.
+pub(crate) struct BodyReadyStream {
+    front: blaze_ladder::front2::program::lazy::SharedLazyFront,
+    witnesses: blaze_core::lock::Lock<Vec<ReadyBody, blaze_own::SharedAlloc<'static>>>,
+    cancelled: core::sync::atomic::AtomicBool,
+}
+
+impl BodyReadyStream {
+    pub(super) fn new(alloc: blaze_own::SharedAlloc<'static>) -> ReadyBodies {
+        blaze_own::Box::new_in(Self {
+            front: blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(alloc),
+            witnesses: blaze_core::lock::Lock::new("engine.bodies.ready", Vec::new_in(alloc)),
+            cancelled: core::sync::atomic::AtomicBool::new(false),
+        }, alloc)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn stage(&self, item: blaze_typeck::ItemKey, check: Name, facts: blaze_drive::Key, bytes: &[u8]) {
+        if self.cancelled.load(core::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if !self.front.put_typed_bytes(item, bytes) {
+            // Local items are never shared. For any other key, a second
+            // producer would make the candidate depend on who won insertion.
+            if !blaze_ladder::front2::program::lazy::shared::is_body_local(item) {
+                self.cancel();
+            }
+            return;
+        }
+        self.witnesses.lock().push(ReadyBody { item, check, facts });
+    }
+
+    pub(super) fn finish(
+        self,
+        mut valid: impl FnMut(blaze_typeck::ItemKey, Name, blaze_drive::Key) -> Result<bool, CliError>,
+    ) -> Result<Option<blaze_ladder::front2::program::lazy::SharedLazyFront>, CliError> {
+        if self.cancelled.load(core::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut rows = self.witnesses.into_inner();
+        // Never release bytes if a worker stopped between insertion and witness.
+        if rows.len() != self.front.typed_len() {
+            return Ok(None);
+        }
+        rows.sort_unstable_by_key(|row| (row.item, row.check));
+        for row in rows.iter() {
+            // A ready edit may supersede a speculative check. Never expose
+            // even one stale hit through the item-only SharedTyping index.
+            if !valid(row.item, row.check, row.facts)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.front))
+    }
+}
+
+/// The walk discovers instances in canonical order. Within a bounded group
+/// of admitted rows, send work that can still need a body check first, then
+/// ready instances. The pool owns affinity and stealing. A row's position in
+/// the walk, never its dispatch rank, owns the result.
+pub(crate) struct BodyEmitScheduler<T> {
+    through: usize,
+    width: usize,
+    dirty: bool,
+    jobs: Vec<(bool, usize, core::cmp::Reverse<usize>, T), Heap>,
+}
+
+impl<T> BodyEmitScheduler<T> {
+    pub(crate) fn new(first: usize, workers: usize, alloc: Heap) -> Self {
+        Self { through: first, width: workers.clamp(1, 16), dirty: false, jobs: Vec::new_in(alloc) }
+    }
+
+    pub(crate) fn admit(&mut self, row: usize, limit: usize) -> core::ops::Range<usize> {
+        let start = self.through;
+        assert!(row <= start && start <= limit);
+        if row == start {
+            assert!(self.jobs.is_empty());
+            self.through = limit.min(start.saturating_add(self.width));
+        }
+        start..self.through
+    }
+
+    pub(crate) fn push(&mut self, row: usize, needs_body: bool, weight: usize, job: T) {
+        assert!(self.jobs.len() < self.width && row < self.through);
+        self.jobs.push((needs_body, weight, core::cmp::Reverse(row), job));
+        self.dirty = true;
+    }
+
+    pub(crate) fn dispatch(&mut self) -> Option<T> {
+        if self.dirty {
+            self.jobs.sort_unstable_by_key(|job| (job.0, job.1, job.2));
+            self.dirty = false;
+        }
+        self.jobs.pop().map(|job| job.3)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{BodyReadyStream, Kind, Name};
+    use blaze_drive::Key;
+    use blaze_ids::ContentId;
+    use blaze_typeck::ItemKey;
+    use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COLS, HEADER_LEN};
+
+    fn columns() -> [u8; HEADER_LEN] {
+        let mut raw = [0; HEADER_LEN];
+        let start = CHECKED_RECORD_MAGIC.len();
+        raw[..start].copy_from_slice(&CHECKED_RECORD_MAGIC);
+        raw[start..start + 4].copy_from_slice(&u32::try_from(COLS.len()).expect("column count").to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn cancellation_discards_prior_and_late_checked_columns() {
+        let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
+        let key = Key(ContentId([1; 32]));
+        let check = Name::new(Kind::BodyCheck, key.0);
+        stream.stage(ItemKey(1), check, key, &columns());
+        assert_eq!(stream.front.typed_len(), 1);
+        stream.cancel();
+        stream.stage(ItemKey(2), check, key, &columns());
+        assert_eq!(stream.front.typed_len(), 1);
+        let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("cancelled front escaped"));
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn duplicate_producers_discard_the_front_in_both_orders() {
+        let check = Name::new(Kind::BodyCheck, ContentId([3; 32]));
+        for order in [[1u8, 2], [2, 1]] {
+            let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
+            for id in order {
+                stream.stage(ItemKey(1), check, Key(ContentId([id; 32])), &columns());
+            }
+            let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("ambiguous item escaped"));
+            assert!(matches!(result, Ok(None)));
+        }
+    }
+
+    #[test]
+    fn insertion_without_a_witness_cannot_escape() {
+        let stream = BodyReadyStream::new(blaze_own::testing::heap().shared());
+        assert!(stream.front.put_typed_bytes(ItemKey(1), &columns()));
+        let result = blaze_own::Box::into_inner(stream).finish(|_, _, _| panic!("unwitnessed item escaped"));
+        assert!(matches!(result, Ok(None)));
+    }
+
+    #[test]
+    fn checked_columns_require_the_winning_facts_in_item_order() {
+        let heap = blaze_own::testing::heap();
+        for order in [[1u8, 2], [2, 1]] {
+            for superseded in [false, true] {
+                let stream = BodyReadyStream::new(heap.shared());
+                for id in order {
+                    let key = Key(ContentId([id; 32]));
+                    stream.stage(ItemKey(u128::from(id)), Name::new(Kind::BodyCheck, key.0), key, &columns());
+                }
+                let mut next = 0u8;
+                let front = blaze_own::Box::into_inner(stream).finish(|item, name, facts| {
+                    next += 1;
+                    assert_eq!(item, ItemKey(u128::from(next)));
+                    assert_eq!(name.subject, facts.0);
+                    Ok(facts == Key(ContentId([next; 32])) && !(superseded && next == 2))
+                }).expect("validate");
+                assert_eq!(next, 2);
+                assert_eq!(front.is_none(), superseded);
+                if let Some(front) = front {
+                    for id in order {
+                        let bytes = front.get_typed_bytes(ItemKey(u128::from(id))).expect("staged");
+                        blaze_typeck::checked_record::decode(bytes.as_slice(), heap.alloc()).expect("walk input");
+                    }
+                }
+            }
+        }
+    }
+}
