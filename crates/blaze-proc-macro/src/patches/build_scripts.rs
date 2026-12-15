@@ -23,6 +23,8 @@ pub struct BuildScriptPatchOutput {
     pub rerun_if_env_changed: Vec<&'static str>,
     pub cfgs: Vec<(String, Option<String>)>,
     pub check_cfgs: Vec<String>,
+    /// Whether the script uses the Cargo 1.77 double colon for check-cfg.
+    pub modern_check_cfg: bool,
     /// Generated files with paths relative to `OUT_DIR`.
     pub files: Vec<(&'static str, String)>,
 }
@@ -36,8 +38,9 @@ impl BuildScriptPatchOutput {
         for name in &self.rerun_if_env_changed {
             let _ = writeln!(instructions, "cargo:rerun-if-env-changed={name}");
         }
+        let prefix = if self.modern_check_cfg { "cargo::" } else { "cargo:" };
         for check in &self.check_cfgs {
-            let _ = writeln!(instructions, "cargo:rustc-check-cfg={check}");
+            let _ = writeln!(instructions, "{prefix}rustc-check-cfg={check}");
         }
         for (name, value) in &self.cfgs {
             let _ = write!(instructions, "cargo:rustc-cfg={name}");
@@ -85,11 +88,24 @@ pub fn parse_rustc_minor(release: &str) -> Option<u32> {
 
 /// Whether the lock names the published crate archive whose script was audited.
 pub fn matches_audited_archive(crate_name: &str, version: &str, sha256: &str) -> bool {
-    let expected = match (crate_name, version) {
+    audited_archive(crate_name, version) == Some(sha256)
+}
+
+/// Archive pin for checking a local pack before module lookup or restoration.
+pub fn audited_archive(crate_name: &str, version: &str) -> Option<&'static str> {
+    Some(match (crate_name, version) {
         ("anyhow", "1.0.104") =>
             "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470",
         ("anyhow", "1.0.105") =>
             "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902",
+        ("crossbeam-deque", "0.8.8") =>
+            "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a",
+        ("crossbeam-epoch", "0.9.21") =>
+            "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d",
+        ("zmij", "1.0.23") =>
+            "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b",
+        ("encoding_rs", "0.8.44") =>
+            "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5",
         ("crossbeam-utils", "0.8.21") =>
             "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28",
         ("crossbeam-utils", "0.8.23") =>
@@ -196,9 +212,16 @@ pub fn matches_audited_archive(crate_name: &str, version: &str, sha256: &str) ->
             "ec86235f5fcc2a73650310756d2ac5b138a5780bbbdfae3eeccec992c435ba4f",
         ("thiserror", "2.0.21") =>
             "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e",
-        (..) => return false,
-    };
-    sha256 == expected
+        (..) => return None,
+    })
+}
+
+/// These recipes require the complete published package and dependency checks.
+/// A source-only retry cannot prove that the manifest and file set are intact.
+pub fn requires_archive(name: &str) -> bool {
+    registry_entry(PatchKind::BuildScript, name).is_some_and(|entry| {
+        matches!(entry.crate_name, "crossbeam-deque" | "crossbeam-epoch" | "zmij" | "encoding_rs")
+    })
 }
 
 // The last column identifies the audited registry recipe, never a constraint on
@@ -422,7 +445,10 @@ fn emit(input: &BuildScriptPatchInput<'_>, entry: &PatchEntry) -> Option<BuildSc
         }
         "crossbeam-utils" => out.rerun_if_changed.push("no_atomic.rs"),
         "serde" | "serde_core" | "serde_json" | "proc-macro2" | "libc" | "quote"
-        | "parking_lot_core" | "semver" => out.rerun_if_changed.push("build.rs"),
+        | "crossbeam-deque" | "crossbeam-epoch" | "zmij" | "parking_lot_core" | "semver" => {
+            out.rerun_if_changed.push("build.rs");
+        }
+        "encoding_rs" => out.modern_check_cfg = true,
         _unknown => return None,
     }
     match name {
@@ -442,6 +468,21 @@ fn emit(input: &BuildScriptPatchInput<'_>, entry: &PatchEntry) -> Option<BuildSc
                 out.cfg("freebsd12", None);
             } else if target.os == "linux" && target.pointer_width == "64" {
                 out.cfg("linux_time_bits64", None);
+            }
+        }
+        // Sanitizer overrides are refused and Target::parse excludes gnutsan.
+        "crossbeam-deque" | "crossbeam-epoch" => {}
+        // blaze_build_script::env fixes OPT_LEVEL to "0", never "s" or "z".
+        "zmij" => {
+            if minor < 88 {
+                out.cfg("zmij_no_select_unpredictable", None);
+            }
+        }
+        // rustversion 1.0.23 compares release bounds by (minor, patch)
+        // regardless of channel. The caller checks the macro dependency.
+        "encoding_rs" => {
+            if (96..99).contains(&minor) {
+                out.cfg("slow_mm_packus_epi16", None);
             }
         }
         "serde" => out.cfg("if_docsrs_then_no_serde_core", None),
@@ -502,6 +543,7 @@ fn generated_private_rs(name: &str, patch: u32) -> String {
 
 fn check_cfg(crate_name: &str, patch: u32, name: &str) -> String {
     let values = match (crate_name, name, patch) {
+        ("zmij", "opt_level", _) => return r#"cfg(opt_level, values("s"))"#.to_owned(),
         ("serde", "feature", _) => return "cfg(feature, values(\"result\"))".to_owned(),
         ("serde_json", "fast_arithmetic", _) => return "cfg(fast_arithmetic, values(\"32\", \"64\"))".to_owned(),
         ("libc", "target_os", 177) => "switch,aix,ohos,hurd,rtems,visionos,nuttx,cygwin",

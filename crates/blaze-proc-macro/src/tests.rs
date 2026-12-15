@@ -714,6 +714,50 @@ fn a_missing_module_is_one_finding_per_crate() {
     );
 }
 
+#[test]
+fn multiversion_expands_through_synthetic_exports_without_a_module() {
+    let runtime = Runtime::new(blaze_own::testing::heap()).expect("runtime");
+    let dir = folder("multiversion-elided");
+    let records = records_at(&dir);
+    let mut procs = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
+    let key = crate::hook::crate_key("multiversion-elided");
+    assert!(procs.add_elided_crate(key, "multiversion_no_op", "1.0.0"));
+    assert_eq!(procs.crates().next(), Some((key, "multiversion_no_op 1.0.0", false)));
+    let exports = procs.exports(key).unwrap().unwrap();
+    assert_eq!(exports.len(), 1);
+    let export = &exports[0];
+    assert_eq!((export.index, export.name.as_str(), export.kind), (0, "multiversion", ProcKind::Attr));
+    assert!(export.helpers.is_empty());
+    let alloc = blaze_own::testing::heap().alloc();
+    let at = blaze_expand::DefAt {
+        site: blaze_expand::DefSite { krate: key, module: None },
+        edition: EDITION,
+        export: blaze_expand::Export::Exported,
+        local_inner: blaze_expand::LocalInner::No,
+        transparency: None,
+    };
+    let def = blaze_expand::MacroDefinition::proc_macro(key, export.kind, &export.name, &[], at, alloc).unwrap();
+    let input = lex("pub fn decode() { crate::inner::run() }", EDITION, alloc).unwrap();
+    let args = lex(r#"targets("x86_64+avx2")"#, EDITION, alloc).unwrap();
+    let call = ProcCall {
+        kind: ProcKind::Attr, input: &input, attr_args: Some(&args),
+        file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written,
+    };
+    let out = procs.run(&def, &call, EDITION, &package(&dir, &[]), alloc).unwrap();
+    assert_eq!(out.tokens, input);
+    let stats = procs.comptime_patch_stats();
+    assert_eq!((stats.elided_crates, stats.hits, stats.declined), (1, 1, 0));
+
+    // A local crate can use the same name, version and export with different behavior.
+    let mut local = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
+    local.add_crate(key, "multiversion_no_op", "1.0.0", Err(ModuleError::Missing {
+        name: "multiversion_no_op".to_owned(), version: "1.0.0".to_owned(), key: "local".to_owned(),
+    }));
+    assert!(local.exports(key).is_err());
+    assert!(local.run(&def, &call, EDITION, &package(&dir, &[]), alloc).is_err());
+    assert_eq!(local.comptime_patch_stats().hits, 0);
+}
+
 /// Default built-in comptime patch library: `serde_derive` expands `Serialize` and `Deserialize`
 /// in-process by default even with NO compiled proc-macro module; an input its predicate
 /// declines is the real macro's alone (counted as declined, never a patch attempt), and a hook

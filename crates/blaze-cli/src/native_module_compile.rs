@@ -386,9 +386,7 @@ impl SharedNativeCodeCache {
             .ok_or_else(|| cache_error(path, "native code shard exceeds format limits"))?;
         let tmp = atomic_stage_tmp_path(path, "native-code.bin");
         if let Err(err) = fs::write(&tmp, &blob).and_then(|()| fs::rename(&tmp, path)) {
-            if let Err(cleanup) = fs::remove_file(&tmp)
-                && cleanup.kind() != std::io::ErrorKind::NotFound
-            {
+            if let Some(cleanup) = fs::remove_file(&tmp).err().filter(|e| e.kind() != std::io::ErrorKind::NotFound) {
                 return Err(cache_error(path, std::format!("{err}, removing {}: {cleanup}", tmp.display())));
             }
             return Err(cache_error(path, err));
@@ -588,8 +586,7 @@ pub(crate) fn has_cached_toolchain_code_on_disk(store: &Path) -> [bool; 2] {
         };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else { continue };
-        if let Some(hex) = name_str.strip_suffix(".bin")
-            && Hex64::from_hex_bytes(hex.as_bytes()).is_some()
+        if name_str.strip_suffix(".bin").is_some_and(|hex| Hex64::from_hex_bytes(hex.as_bytes()).is_some())
             && entry.path().is_file()
         {
             return [true; 2];
@@ -1283,9 +1280,7 @@ fn save_cached_dep_scope_to_disk(
     let Some(blob) = encode_cached_dep_scope(scope, shared) else {
         return;
     };
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
+    if path.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_err()) {
         return;
     }
     let tmp = atomic_stage_tmp_path(path, "dep-scope.bin");
@@ -1363,9 +1358,7 @@ impl<'a, 's> WaveResolveKept<'a, 's> {
         let mut hits = OwnVec::with_capacity_in(unit_count, shared);
         let mut made_blobs = OwnVec::with_capacity_in(unit_count, shared);
         for krate in 0..unit_count {
-            let hit = if shareable_deps.get(krate).copied().unwrap_or(false)
-                && let Some(input) = crates.get(krate)
-            {
+            let hit = if let Some(input) = crates.get(krate).filter(|_| shareable_deps.get(krate) == Some(&true)) {
                 if let Some(mem_hit) = cache.get(input.key) {
                     Some(mem_hit)
                 } else {
@@ -1434,6 +1427,10 @@ impl Kept for WaveResolveKept<'_, '_> {
 /// memory is reclaimed immediately before `Stage::Names` begins.
 struct NativeWaveCache {
     toolchain: SharedNativeCodeCache,
+    /// Only host packs qualify. Toolchain::open folds the verified pack digest, root,
+    /// cfg, edition and dependency keys into each full CrateItemKey. Together with the
+    /// producer IDs in wave_cache_key this fixes the file and expansion for each item.
+    toolchain_positions: SharedNativePosCache,
     shared_front: [SharedLazyFrontHandle; 2],
     shared_code: [SharedNativeCodeCache; 2],
     /// Wave-shared resolved scope records for immutable crates.io host dependency crates (`syn`,
@@ -1482,6 +1479,7 @@ impl NativeWaveCache {
     fn new_in(shared: SharedAlloc<'static>) -> Self {
         Self {
             toolchain: SharedNativeCodeCache::new_in(shared),
+            toolchain_positions: SharedNativePosCache::new_in(shared),
             shared_front: core::array::from_fn(|_| Arc::new_in(SharedLazyFront::new_in(shared), shared)),
             shared_code: core::array::from_fn(|_| SharedNativeCodeCache::new_in(shared)),
             dep_scopes: WaveDepScopeCache::new_in(shared),
@@ -1526,9 +1524,7 @@ impl NativeWaveCache {
         fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
     ) -> Result<Arc<ScriptRuntime>, blaze_proc_macro::script::RuntimeError> {
         let mut guard = self.script_runtime.lock();
-        if let Some((cached_store, rt)) = guard.as_ref()
-            && cached_store == store
-        {
+        if let Some((_, rt)) = guard.as_ref().filter(|(cached_store, _)| cached_store == store) {
             return Ok(Arc::clone(rt));
         }
         let rt = Arc::new(ScriptRuntime::new(store, fs_root)?);
@@ -1699,9 +1695,9 @@ fn acquire_wave_cache(
     heap: &'static blaze_own::Heap,
 ) -> OwnArc<NativeWaveCache, SharedAlloc<'static>> {
     let mut guard = ACTIVE_WAVE.lock();
-    if let Some((active_key, weak)) = guard.active.as_ref()
-        && *active_key == key
-        && let Some(existing) = weak.upgrade()
+    if let Some(existing) = guard.active.as_ref()
+        .filter(|(active_key, _)| *active_key == key)
+        .and_then(|(_, weak)| weak.upgrade())
     {
         return existing;
     }
@@ -2534,15 +2530,13 @@ where
                         return None;
                     }
                     pkg_dir.join(rel)
-                } else if let Some(member) = workspace_member
-                    && let Some(ws_rel) = path.strip_prefix(member.ws_prefix)
-                {
+                } else {
+                    let member = workspace_member.as_ref()?;
+                    let ws_rel = path.strip_prefix(member.ws_prefix)?;
                     if !is_safe_checkout_rel(ws_rel) {
                         return None;
                     }
                     member.ws_dir.join(ws_rel)
-                } else {
-                    return None;
                 };
                 let bytes = std::fs::read(&full).ok()?;
                 Some(self.frame.alloc_slice_copy(&bytes))
@@ -2739,10 +2733,10 @@ where
         krate: usize,
         path: blaze_scope::package_path::PackagePath<'_>,
     ) -> Option<&'w str> {
-        if let Some(table) = self.shared.files.get(krate)
-            && let Ok(idx) = table.binary_search_by_key(&path.as_str(), |(p, _)| *p)
-            && let Some(&(_, text)) = table.get(idx)
-        {
+        if let Some(&(_, text)) = self.shared.files.get(krate).and_then(|table| {
+            let idx = table.binary_search_by_key(&path.as_str(), |(p, _)| *p).ok()?;
+            table.get(idx)
+        }) {
             return Some(text);
         }
         let pack = self.shared.tc_packs.get(krate).copied().flatten()?;
@@ -3119,12 +3113,12 @@ fn select_build_script_unit(
     want_sorted: &[&str],
     frame: &Frame,
 ) -> Result<UnitId, SelfCompileError> {
-    if let Some(u) = graph.units.get(script_id.index())
-        && u.kind == UnitKind::BuildScript
-        && u.name.as_str() == package
-        && u.version.as_str() == version
-        && sorted_features_match(u, want_sorted)
-    {
+    if graph.units.get(script_id.index()).is_some_and(|u| {
+        u.kind == UnitKind::BuildScript
+            && u.name.as_str() == package
+            && u.version.as_str() == version
+            && sorted_features_match(u, want_sorted)
+    }) {
         return Ok(script_id);
     }
     Err(SelfCompileError::Failed(
@@ -3601,9 +3595,10 @@ pub(crate) fn compile_proc_macro(
         }
         let built = compile_unit_to_native(native, probes, slot, pm_id, CompileMode::ProcMacro, 0)?;
         identity.with_id(|id| {
-            if let blaze_proc_macro::module::Source::Path { files_sha256 } = id.source
-                && path_pkg_files_digest(checkout, inputs.members, graph.units[unit_idx].package)? != files_sha256
-            {
+            let blaze_proc_macro::module::Source::Path { files_sha256 } = id.source else {
+                return Ok(());
+            };
+            if path_pkg_files_digest(checkout, inputs.members, graph.units[unit_idx].package)? != files_sha256 {
                 return Err(SelfCompileError::StoreError(std::format!(
                     "proc-macro files changed during compilation of {} {}", id.name, id.version
                 )));
@@ -3759,9 +3754,10 @@ fn order_dep_build_scripts(
     for i in 0..initial_len {
         let bs_id = dep_scripts[i].1;
         for (up_bs, _, _) in script_unit::links_closure(graph, bs_id) {
-            if seen_scripts.insert(up_bs)
-                && let Some(serves) = script_unit::served(graph, up_bs)
-            {
+            if !seen_scripts.insert(up_bs) {
+                continue;
+            }
+            if let Some(serves) = script_unit::served(graph, up_bs) {
                 dep_scripts.push((serves, up_bs));
             }
         }
@@ -3783,13 +3779,13 @@ fn order_dep_build_scripts(
 /// under `serde_derive` receive their exact `rustc-cfg` atoms, `OUT_DIR` files, and upstream
 /// `DEP_<LINKS>_*` metadata during compilation.
 #[expect(clippy::too_many_arguments, reason = "dependency build-script execution on host target")]
-fn run_dep_build_script(
+fn run_dep_build_script<'rows>(
     native: &NativeCompile<'_>,
     dep_probes: DepScriptProbes<'_>,
     bs_id: UnitId,
     tc_cfg: &[(std::string::String, Option<std::string::String>)],
     tc_names: &[std::string::String],
-    tc_feature_rows: &[blaze_build_script::probe::Row],
+    tc_feature_rows: impl Fn() -> Result<&'rows [blaze_build_script::probe::Row], SelfCompileError>,
     given: &[script_unit::GivenRun<'_>],
     depth: u8,
 ) -> Result<(std::vec::Vec<u8>, Tree, ScriptRoot), SelfCompileError> {
@@ -3853,20 +3849,6 @@ fn run_dep_build_script(
     let shared = dep_probes.shared.ok_or_else(|| SelfCompileError::HostToolUnavailable(
         "dep build-script lacks command fs capability".into(),
     ))?;
-    let fs_root = shared.fs_root(cx).map_err(|e| SelfCompileError::HostToolUnavailable(e.detail.as_str().into()))?;
-    let linux_fs_root = blaze_own::Share::share(&fs_root);
-    let rt = dep_probes.wave.script_runtime(store, fs_root).map_err(|e| {
-        let msg = blaze_text::text_in(&frame, |out| {
-            use blaze_text::{PutDisplay as _, Writes as _};
-            out.str("ScriptRuntime init: ").put_display(&e)
-        });
-        SelfCompileError::HostToolUnavailable(msg.as_str().into())
-    })?;
-    let shipped = tc_names.iter().map(std::string::String::as_str);
-    let rows = blaze_world::script_setting::pinned_table(host, shipped, alloc);
-    let mut table: std::vec::Vec<blaze_build_script::probe::Row> = rows.as_slice().to_vec();
-    table.extend_from_slice(tc_feature_rows);
-    table.sort_unstable_by_key(|r| r.key);
     let side_cfg = with alloc = alloc {
         let mut cfg = crate::guarded::Scratch::with_capacity(tc_cfg.len());
         for (k, v) in tc_cfg {
@@ -3889,15 +3871,13 @@ fn run_dep_build_script(
     let failure = |what: &str, e: crate::scripts::ProbeSetupError| {
         SelfCompileError::HostToolUnavailable(std::format!("dep build-script {what} for {}: {e}", unit.name.as_str()))
     };
-    let table = Arc::new(table);
-    // A cold dependency module can be answered by the same source tiers as a top-level
-    // script. A warm binary still goes through ensure's identity and integrity checks.
+    // Try source before consulting any native index, including on a warm store.
     let script_files = || member_script_files_digest(
         lock, checkout, members, unit.package, unit.root.as_str(), unit.name.as_str(),
     );
     let features: &[&str] = frame.alloc_slice_fill_with(unit.features.len(), |i| unit.features[i].as_str());
-    let mut source = None;
-    if dep_probes.reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
+    let spawn_setting = dep_script_spawn_setting(Some(shared.spawn_setting(cx).map_err(|e| failure("spawn pins", e))?));
+    let source = if dep_probes.reflect_patches == blaze_proc_macro::hook::ComptimePatch::On
         && depth < 8
         && given.is_empty()
         && unit.kind == UnitKind::BuildScript
@@ -3906,49 +3886,69 @@ fn run_dep_build_script(
         && unit.links.is_none()
     {
         let files = script_files()?;
-        let producer = crate::producers::proc_macro_compiler_id(producers.get::<blaze_ids::producer::Scripts>());
-        let module = script_unit::module_of_native_files(
-            store, unit.name.as_str(), unit.version.as_str(), features, host,
-            files.as_deref(), Some(producer.as_str()),
-        ).map_err(|e| SelfCompileError::StoreError(std::format!("lookup dep build script {}: {e}", unit.name.as_str())))?;
-        if module.is_none() {
-            source = Some((files, producer));
-        }
-    }
-    let (ran, wave_linux_native_run) = loop {
-        let probe = source.take();
-        let ensured;
-        let (files_digest, deps_digest, producer, can_skip_clang_shelf) = if let Some((files, producer)) = &probe {
-            (files.as_deref(), None, producer.as_str(), true)
-        } else {
-            ensured = ensure_build_script_unit(
-                native, dep_probes, crate::engine_status::SlotHandle::NONE, bs_id, None, None, depth + 1,
-            )?;
-            let wanted = crate::script_modules::Wanted {
-                script_unit: bs_id,
-                ran_as: crate::scripts::RanAs::Native,
-                package: unit.name.as_str(),
-                version: unit.version.as_str(),
-                features,
-                files: ensured.files_digest.as_deref(),
-                deps: ensured.deps_digest.as_deref(),
-                expected_probes: None,
-            };
-            let selected = crate::script_modules::lookup_digest(store, &wanted, &ensured.producer)
-                .map_err(SelfCompileError::StoreError)?;
-            if selected.as_deref() != Some(ensured.bin_sha256.as_str()) {
-                return Err(SelfCompileError::StoreError(std::format!(
-                    "selected dependency build script differs from admitted module for {}", unit.name.as_str(),
-                )));
-            }
-            let skip = blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
-                store, graph, bs_id, host, ensured.files_digest.as_deref(), Some(ensured.producer.as_str()), alloc,
-            );
-            (ensured.files_digest.as_deref(), ensured.deps_digest.as_deref(), ensured.producer.as_str(), skip)
+        let inputs = blaze_proc_macro::native_unit::SourceInputs {
+            host, target: host, c_mode: CMode::Deferred, spawn: &spawn_setting,
+            deadline: blaze_proc_macro::native_setting::NATIVE_RUN_DEADLINE,
         };
+        match blaze_proc_macro::native_unit::source_outputs(
+            inputs, graph, bs_id, Some(side_cfg.as_slice()), &tree, &root, alloc,
+        ) {
+            blaze_proc_macro::patches::inproc_eval::InprocOutcome::Done(run) => {
+                if files.is_some() && script_files()? != files {
+                    return Err(SelfCompileError::StoreError(std::format!(
+                        "build-script inputs changed during evaluation of {}", unit.name.as_str()
+                    )));
+                }
+                Some(run)
+            }
+            blaze_proc_macro::patches::inproc_eval::InprocOutcome::Bail(_) => None,
+        }
+    } else {
+        None
+    };
+    let (ran, wave_linux_native_run) = if let Some(run) = source {
+        (run, None)
+    } else {
+        let ensured = ensure_build_script_unit(
+            native, dep_probes, crate::engine_status::SlotHandle::NONE, bs_id, None, None, depth + 1,
+        )?;
+        let wanted = crate::script_modules::Wanted {
+            script_unit: bs_id,
+            ran_as: crate::scripts::RanAs::Native,
+            package: unit.name.as_str(),
+            version: unit.version.as_str(),
+            features,
+            files: ensured.files_digest.as_deref(),
+            deps: ensured.deps_digest.as_deref(),
+            expected_probes: None,
+        };
+        let selected = crate::script_modules::lookup_digest(store, &wanted, &ensured.producer)
+            .map_err(SelfCompileError::StoreError)?;
+        if selected.as_deref() != Some(ensured.bin_sha256.as_str()) {
+            return Err(SelfCompileError::StoreError(std::format!(
+                "selected dependency build script differs from admitted module for {}", unit.name.as_str(),
+            )));
+        }
+        let can_skip_clang_shelf = blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
+            store, graph, bs_id, host,
+            script_unit::NativeInputs {
+                files: ensured.files_digest.as_deref(),
+                build_deps: ensured.deps_digest.as_deref(),
+                producer: ensured.producer.as_str(),
+            },
+            alloc,
+        );
+        let fs_root = shared.fs_root(cx).map_err(|e| SelfCompileError::HostToolUnavailable(e.detail.as_str().into()))?;
+        let linux_fs_root = blaze_own::Share::share(&fs_root);
+        let rt = dep_probes.wave.script_runtime(store, fs_root).map_err(|e| {
+            let msg = blaze_text::text_in(&frame, |out| {
+                use blaze_text::{PutDisplay as _, Writes as _};
+                out.str("ScriptRuntime init: ").put_display(&e)
+            });
+            SelfCompileError::HostToolUnavailable(msg.as_str().into())
+        })?;
         let c_probes = shared.c_probes(cx).map_err(|e| failure("C probes", e))?;
         let rustc_probes = shared.rustc_probes(cx, Some(producers)).map_err(|e| failure("rustc probes", e))?;
-        let spawn_setting = dep_script_spawn_setting(Some(shared.spawn_setting(cx).map_err(|e| failure("spawn pins", e))?));
         let workers = cx.workers().max(1);
         let (shared_native_run, wave_linux_native_run) = match shared.native_run_for_script(cx, workers, can_skip_clang_shelf) {
             Ok(run) => (Some(run), None),
@@ -3960,18 +3960,18 @@ fn run_dep_build_script(
             }
             Err(e) => return Err(failure("native setting", e)),
         };
-        let source_root = if probe.is_some() {
-            Some(crate::scripts::source_lookup_root(store).map_err(|error| {
-                SelfCompileError::StoreError(std::format!("isolate dep build script {}: {error}", unit.name.as_str()))
-            })?)
-        } else {
-            None
-        };
         let setting = Setting {
-            store: source_root.as_deref().unwrap_or(store),
+            store,
             target: host,
             host,
-            table: Arc::clone(&table),
+            table: {
+                let shipped = tc_names.iter().map(std::string::String::as_str);
+                let rows = blaze_world::script_setting::pinned_table(host, shipped, alloc);
+                let mut table = rows.as_slice().to_vec();
+                table.extend_from_slice(tc_feature_rows()?);
+                table.sort_unstable_by_key(|row| row.key);
+                Arc::new(table)
+            },
             probes: rustc_probes,
             c_probes: c_probes.map(|cp| cp.with_cx(cx)),
             c_mode: CMode::Deferred,
@@ -3981,9 +3981,9 @@ fn run_dep_build_script(
                 .map(crate::scripts::SharedNativeRun::setting)
                 .or_else(|| wave_linux_native_run.as_deref().map(DepLinuxNativeRun::setting)),
             spawn_setting: Arc::new(spawn_setting),
-            files_digest,
-            deps_digest,
-            producer: Some(producer),
+            files_digest: ensured.files_digest.as_deref(),
+            deps_digest: ensured.deps_digest.as_deref(),
+            producer: Some(ensured.producer.as_str()),
         };
         // Run through the unified `script_unit::outputs_given` -> `native_unit::native_outputs` path
         // (exact same runner as normal `[dependencies]` build scripts in `scripts.rs`, Issue #2988)
@@ -4002,9 +4002,6 @@ fn run_dep_build_script(
             given,
             alloc,
         );
-        if probe.is_some() && result.as_ref().is_err_and(crate::script_modules::needs_native) {
-            continue;
-        }
         let ran = result.map_err(|e| {
             let msg = std::format!("run dep build script {}: {e}", unit.name.as_str());
             if e.is_host_environment_failure() {
@@ -4015,12 +4012,12 @@ fn run_dep_build_script(
         })?;
         // This caller folds outputs into a native module without publishing checkout
         // read cells. Preserve ensure's edit-during-compilation check for path scripts.
-        if files_digest.is_some() && script_files()?.as_deref() != files_digest {
+        if ensured.files_digest.is_some() && script_files()? != ensured.files_digest {
             return Err(SelfCompileError::StoreError(std::format!(
                 "build-script inputs changed during evaluation of {}", unit.name.as_str()
             )));
         }
-        break (ran, wave_linux_native_run);
+        (ran, wave_linux_native_run)
     };
     if let Some(error) = ran.outputs.errors.first() {
         return Err(SelfCompileError::Failed(std::format!(
@@ -4422,9 +4419,8 @@ fn compute_native_unit_keys<'a>(
                 visited[pos] = 1;
                 stack.push((pos, true));
                 for dep in u.deps.iter() {
-                    if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                        && visited.get(dep_pos) == Some(&0)
-                    {
+                    let Some(&dep_pos) = unit_to_pos.get(&dep.unit) else { continue };
+                    if visited.get(dep_pos) == Some(&0) {
                         stack.push((dep_pos, false));
                     }
                 }
@@ -4499,11 +4495,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             .collect();
 
     // 2. Run dependency build scripts on the host target.
-    let needs_dep_scripts = unit_order.iter().any(|&uid| {
-        !(uid == root_unit && mode == CompileMode::BuildScript)
-            && graph.units.get(uid.index()).and_then(|u| u.build_script).is_some()
-    });
-    let tc_feature_rows = if needs_dep_scripts {
+    let tc_feature_rows = || {
         let cfg_refs = with alloc = alloc {
             let mut cfg = crate::guarded::Scratch::with_capacity(tc_cfg_owned.len());
             cfg.extend_from_iter(tc_cfg_owned.iter().map(|(n, v)| (n.as_str(), v.as_deref())));
@@ -4518,9 +4510,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             arena,
             alloc,
             heap.shared(),
-        )?
-    } else {
-        &[]
+        )
     };
     let mut dep_script_bytes: HashMap<UnitId, &[u8]> = HashMap::new();
     let mut ran_by_script: HashMap<UnitId, (&[u8], Tree, ScriptRoot)> = HashMap::new();
@@ -4560,7 +4550,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             bs_id,
             &tc_cfg_owned,
             &tc_names,
-            tc_feature_rows,
+            &tc_feature_rows,
             &given,
             depth,
         )?;
@@ -4716,10 +4706,9 @@ fn compile_unit_in<'a, 'tc: 'a>(
             }
         }
         let unit_implicit = implicit(u.edition, &u.kind);
-        if unit_implicit.proc_macro
-            && !deps.iter().any(|(name, _)| *name == "proc_macro")
-            && let Some(pm_idx) = pm_tc_crate_idx
-        {
+        if let Some(pm_idx) = pm_tc_crate_idx.filter(|_| {
+            unit_implicit.proc_macro && !deps.iter().any(|(name, _)| *name == "proc_macro")
+        }) {
             deps.push(("proc_macro", pm_idx));
         }
 
@@ -4919,9 +4908,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             solved
         };
 
-        if let Some(Solved::Solved(root_scope)) = solved.first()
-            && mode == CompileMode::ProcMacro
-        {
+        if let (CompileMode::ProcMacro, Some(Solved::Solved(root_scope))) = (mode, solved.first()) {
             for (idx, entry) in root_scope.names.proc_exports.iter().enumerate() {
                 let helper_list: std::vec::Vec<std::string::String> = entry
                     .helpers
@@ -5030,12 +5017,12 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     kept_origins.push(orig_slice);
                     kept_mapped_expansions.push(None);
 
-                    if krate < unit_order.len()
-                        && shareable_deps.get(krate).copied().unwrap_or(false)
-                        && let Some(lt) = link_table_slice
-                        && let Some((exports, inner, read)) = wave_kept.take_made(krate)
-                        && let Some(input) = crates.get(krate)
-                    {
+                    // link_table_slice exists only for units below unit_order.len().
+                    let cacheable = link_table_slice
+                        .filter(|_| shareable_deps.get(krate) == Some(&true))
+                        .zip(crates.get(krate));
+                    if let Some((lt, input)) = cacheable {
+                        let Some((exports, inner, read)) = wave_kept.take_made(krate) else { continue };
                         let mut cached_files = OwnVec::with_capacity_in(files_slice.len(), shared_alloc);
                         for &(p, text) in files_slice {
                             cached_files.push((
@@ -5080,9 +5067,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                 }
                 Solved::Found { .. } => {
                     solved_files.push(&[]);
-                    if krate < unit_order.len()
-                        && let Some(cached) = wave_kept.hit(krate)
-                    {
+                    if let Some(cached) = wave_kept.hit(krate).filter(|_| krate < unit_order.len()) {
                         keep_records(aligned(cached.names.as_ref(), bump), aligned(cached.items.as_ref(), bump))?;
                         kept_link_tables.push(bump.alloc_slice_copy(cached.link_table.as_ref()));
                         let mut f_vec: OwnVec<(&'a str, &'a str), Bump<'a>> =
@@ -5292,9 +5277,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
         }
         if let Some(u) = graph.units.get(uid.index()) {
             for dep in u.deps.iter() {
-                if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                    && shareable_deps.get(dep_pos).copied().unwrap_or(false)
-                {
+                let Some(&dep_pos) = unit_to_pos.get(&dep.unit) else { continue };
+                if shareable_deps.get(dep_pos) == Some(&true) {
                     with alloc = alloc { shareable_dep_edges.push((pos, dep_pos)); }
                 }
             }
@@ -5363,13 +5347,10 @@ fn native_module_link_order<'a>(
                 *slot = true;
             }
             stack.push((pos, true));
-            if let Some(&uid) = unit_order.get(pos)
-                && let Some(u) = graph.units.get(uid.index())
-            {
+            if let Some(u) = unit_order.get(pos).and_then(|uid| graph.units.get(uid.index())) {
                 for dep in u.deps.iter() {
-                    if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                        && !seen.get(dep_pos).copied().unwrap_or(true)
-                    {
+                    let Some(&dep_pos) = unit_to_pos.get(&dep.unit) else { continue };
+                    if seen.get(dep_pos) == Some(&false) {
                         stack.push((dep_pos, false));
                     }
                 }
@@ -5393,12 +5374,14 @@ fn item_crate_prefix(item: ItemKey) -> [u8; 8] {
 
 const NO_SHAREABLE_SLOT: u16 = u16::MAX;
 
+type NativeCrateRow = ([u8; 8], CrateItemKey, bool, bool, u16);
+
 /// Pure host keys are identical in both modes. Mode-sensitive records use the
 /// requesting mode's overlay, including immutable registry dependencies.
 struct NativeToolchainBodyIds<'a> {
     /// Sorted by 8-byte crate prefix:
     /// `(prefix, crate_key, is_shareable, is_strict_toolchain, shareable_slot)`.
-    crates: crate::guarded::Scratch<'a, ([u8; 8], CrateItemKey, bool, bool, u16)>,
+    crates: crate::guarded::Scratch<'a, NativeCrateRow>,
     /// Shareable dep crate keys indexed by `shareable_slot` (`0..shareable_keys.len()`).
     shareable_keys: crate::guarded::Scratch<'a, CrateItemKey>,
     /// Transitive dependency reachability bitset over `0..shareable_keys.len()`:
@@ -5556,15 +5539,19 @@ impl<'a> NativeToolchainBodyIds<'a> {
 
     #[inline]
     fn crate_row(&self, item: ItemKey) -> Option<(CrateItemKey, bool, bool, u16)> {
+        Self::lookup_crate(self.crates.as_slice(), item)
+    }
+
+    fn lookup_crate(crates: &[NativeCrateRow], item: ItemKey) -> Option<(CrateItemKey, bool, bool, u16)> {
         let prefix = item_crate_prefix(item);
-        let idx = self.crates.binary_search_by_key(&prefix, |&(p, _, _, _, _)| p).ok()?;
+        let idx = crates.binary_search_by_key(&prefix, |&(p, _, _, _, _)| p).ok()?;
         // An ambiguous prefix cannot establish toolchain ownership.
-        if self.crates.get(idx + 1).is_some_and(|r| r.0 == prefix)
-            || (idx > 0 && self.crates[idx - 1].0 == prefix)
+        if crates.get(idx + 1).is_some_and(|r| r.0 == prefix)
+            || (idx > 0 && crates[idx - 1].0 == prefix)
         {
             return None;
         }
-        let &(_, key, is_shareable, is_tc, slot) = self.crates.get(idx)?;
+        let &(_, key, is_shareable, is_tc, slot) = crates.get(idx)?;
         Some((key, is_shareable, is_tc, slot))
     }
 
@@ -6006,7 +5993,7 @@ impl CodeStore for WaveCodeStore<'_, '_> {
             }
             Publication::Idle | Publication::Ordinary(_) | Publication::Pointer(..) => None,
         };
-        if class == CodeClass::Toolchain && let Some(shard) = shard {
+        if let Some(shard) = shard.filter(|_| class == CodeClass::Toolchain) {
             self.cache(shard).point_in_shard(key, content, shard);
             return Ok(());
         }
@@ -6243,6 +6230,7 @@ macro_rules! compile_err_display {
 
 type NativePosition = Result<(u32, u32), PositionError>;
 type NativePositionSlot = OwnArc<bstd::sync::Once<NativePosition>, SharedAlloc<'static>>;
+type NativePositionKey = (Option<CrateItemKey>, ItemKey, u32);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PositionError {
@@ -6267,7 +6255,7 @@ impl core::fmt::Display for PositionError {
 /// function of immutable `FrozenKeptRecords`, keeping output 100% deterministic; Rule 25).
 struct SharedNativePosCache {
     shared: SharedAlloc<'static>,
-    shards: [BlazeLock<Map<(ItemKey, u32), NativePositionSlot, FixedState, SharedAlloc<'static>>>;
+    shards: [BlazeLock<Map<NativePositionKey, NativePositionSlot, FixedState, SharedAlloc<'static>>>;
         NATIVE_POS_CACHE_SHARDS],
 }
 
@@ -6296,6 +6284,7 @@ impl SharedNativePosCache {
     fn resolve(
         &self,
         cx: &bstd::cx::Cx,
+        toolchain: Option<CrateItemKey>,
         item: ItemKey,
         site: u32,
         resolve: impl FnOnce() -> NativePosition,
@@ -6303,11 +6292,18 @@ impl SharedNativePosCache {
         // Never hold a shard while loading a file, building local starts or waiting.
         let slot = {
             let mut shard = self.shards[Self::shard_index(item, site)].lock();
-            OwnArc::clone(shard.entry((item, site)).or_insert_with(|| {
+            OwnArc::clone(shard.entry((toolchain, item, site)).or_insert_with(|| {
                 OwnArc::new_in(bstd::sync::Once::new("native_compile.assemble.position"), self.shared)
             }))
         };
-        let position = slot.get_or_make(cx, |_| Ok(resolve())).map_err(PositionError::Wait)?;
+        // Module-local errors deduplicate within a single assembly. A failed reader must
+        // leave the wave slot empty so a different module can retry with its own reader.
+        let position = slot.get_or_make(cx, |_| {
+            if toolchain.is_some() { resolve().map(Ok) } else { Ok(resolve()) }
+        }).map_err(|why| match why {
+            bstd::sync::OnceError::Stopped(stop) => PositionError::Wait(bstd::sync::OnceError::Stopped(stop)),
+            bstd::sync::OnceError::Failed { error, .. } => error,
+        })?;
         position.clone()
     }
 }
@@ -6351,6 +6347,8 @@ trait NativePosSource: Sync {
 
     fn open_worker<'w>(&'w self, frame: &'w Frame) -> Self::Worker<'w>;
 
+    fn toolchain_cache(&self, item: ItemKey) -> Option<(&SharedNativePosCache, CrateItemKey)>;
+
     fn resolve_position<'w>(
         &'w self,
         worker: &mut Self::Worker<'w>,
@@ -6361,6 +6359,8 @@ trait NativePosSource: Sync {
 }
 
 struct FrozenNativePosSource<'a> {
+    crates: &'a [NativeCrateRow],
+    toolchain_positions: &'a SharedNativePosCache,
     keys: &'a [CrateItemKey],
     crate_names: &'a [&'a str],
     kept: &'a FrozenKeptRecords<'a>,
@@ -6371,6 +6371,11 @@ impl<'a> NativePosSource for FrozenNativePosSource<'a> {
         = &'w Records<'w>
     where
         Self: 'w;
+
+    fn toolchain_cache(&self, item: ItemKey) -> Option<(&SharedNativePosCache, CrateItemKey)> {
+        let (key, _, strict_toolchain, _) = NativeToolchainBodyIds::lookup_crate(self.crates, item)?;
+        strict_toolchain.then_some((self.toolchain_positions, key))
+    }
 
     fn open_worker<'w>(&'w self, frame: &'w Frame) -> Self::Worker<'w> {
         let erased: &'w Erased<&'w Frame> = frame.alloc(Erased::new(frame));
@@ -6420,9 +6425,8 @@ fn native_datum_to_export<'r>(
             let idx = usize::try_from(word.target)
                 .map_err(|_| static_compile_err("word target index exceeds usize"))?;
             let t = view.target(idx);
-            if t.space.is_outside()
-                && let Some(name) = view.name(t.symbol)
-                && !outside.iter().any(|(s, _)| *s == t.symbol)
+            if let Some(name) = t.space.is_outside().then(|| view.name(t.symbol)).flatten()
+                .filter(|_| !outside.iter().any(|(s, _)| *s == t.symbol))
             {
                 outside.push((t.symbol, name));
             }
@@ -6671,9 +6675,10 @@ impl<'r, P: NativePosSource> NativeAssembly<'_, 'r, '_, P> {
                             }
                             result
                         };
-                        let pos = match self.parallel {
-                            Some((_, l2)) => l2.resolve(cx, item, site, resolve)?,
-                            None => resolve()?,
+                        let pos = match (self.pos_source.toolchain_cache(item), self.parallel) {
+                            (Some((cache, key)), _) => cache.resolve(cx, Some(key), item, site, resolve)?,
+                            (None, Some((_, l2))) => l2.resolve(cx, None, item, site, resolve)?,
+                            (None, None) => resolve()?,
                         };
                         local.insert((item, site), pos);
                         Ok(pos)
@@ -7346,7 +7351,10 @@ fn emit_native_from_records<'a, 'p>(
         });
     }
 
-    let pos_source = FrozenNativePosSource { keys, crate_names, kept: frozen_kept };
+    let pos_source = FrozenNativePosSource {
+        keys, crate_names, kept: frozen_kept,
+        crates: ids.crates.as_slice(), toolchain_positions: &wave.toolchain_positions,
+    };
     let assembled_rows = assemble_native_rows(
         cx,
         assembly_workers,
@@ -8562,6 +8570,30 @@ mod tests {
     }
 
     #[test]
+    fn wave_positions_reuse_only_successful_answers_for_the_same_host_owner() {
+        use super::{PositionError, SharedNativePosCache};
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(41, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("simulated cx");
+        let shared = blaze_own::testing::heap().shared();
+        let cache = SharedNativePosCache::new_in(shared);
+        let owner = CrateItemKey(ContentId::of("host position", b"core"));
+        let mut other = owner;
+        other.0.0[31] ^= 1; // Same prefix and item, distinct full crate identity.
+        let item = item_in_crate(owner, 9);
+        let failure = PositionError::Records("reader failed".into());
+        assert_eq!(cache.resolve(&cx, Some(owner), item, 7, || Err(failure.clone())), Err(failure));
+        assert_eq!(cache.resolve(&cx, Some(owner), item, 7, || Ok((2, 3))), Ok((2, 3)));
+        assert_eq!(cache.resolve(&cx, Some(owner), item, 7, || panic!("recomputed host site")), Ok((2, 3)));
+        assert_eq!(cache.resolve(&cx, Some(other), item, 7, || Ok((4, 5))), Ok((4, 5)));
+        assert_eq!(cache.resolve(&cx, Some(owner), item, 8, || Ok((6, 7))), Ok((6, 7)));
+        assert_eq!(cache.resolve(&cx, Some(owner), item_in_crate(owner, 10), 7, || Ok((8, 9))), Ok((8, 9)));
+        let next_wave = SharedNativePosCache::new_in(shared);
+        assert_eq!(next_wave.resolve(&cx, Some(owner), item, 7, || Ok((10, 11))), Ok((10, 11)));
+        let ambiguous = [owner, other].map(|key| (key.prefix(), key, true, true, super::NO_SHAREABLE_SLOT));
+        assert!(NativeToolchainBodyIds::lookup_crate(&ambiguous, item).is_none());
+    }
+
+    #[test]
     fn native_local_positions_survive_a_worker_reset_per_item() {
         use core::fmt::Write;
         use super::{FrozenKeptRecords, FrozenNativePosSource, NativePosSource, SharedLocalStarts, aligned, checker_of};
@@ -8618,7 +8650,10 @@ mod tests {
                 files: &[&[("build.rs", text.as_str())]], solved_files: &[files], tc_packs: &[None],
                 expansions: &[&[]], origins: &[&[]], mapped_expansions: &[None],
             };
-            let source = FrozenNativePosSource { keys: &[app.key], crate_names: &[app.name], kept: &frozen };
+            let source = FrozenNativePosSource {
+                keys: &[app.key], crate_names: &[app.name], kept: &frozen,
+                crates: &[], toolchain_positions: &super::SharedNativePosCache::new_in(heap.shared()),
+            };
             let mut frame = Frame::new(Tag::Other).expect("worker frame");
             let mut seen = [false; 100];
             let mut built = false;
@@ -8667,6 +8702,7 @@ mod tests {
             workers_opened: AtomicUsize,
             resolve_calls: AtomicUsize,
             fail_item: Option<ItemKey>,
+            host: Option<SharedNativePosCache>,
         }
 
         impl NativePosSource for SyntheticPosSource {
@@ -8674,6 +8710,13 @@ mod tests {
                 = usize
             where
                 Self: 'w;
+
+            fn toolchain_cache(&self, item: ItemKey) -> Option<(&SharedNativePosCache, CrateItemKey)> {
+                let cache = self.host.as_ref()?;
+                let mut id = [0; 32];
+                id[..8].copy_from_slice(&super::item_crate_prefix(item));
+                Some((cache, CrateItemKey(ContentId(id))))
+            }
 
             fn open_worker<'w>(&'w self, _frame: &'w Frame) -> Self::Worker<'w> {
                 self.workers_opened.fetch_add(1, Ordering::AcqRel)
@@ -8851,6 +8894,7 @@ mod tests {
             workers_opened: AtomicUsize::new(0),
             resolve_calls: AtomicUsize::new(0),
             fail_item,
+            host: None,
         };
         let run_serial = |src: &SyntheticPosSource| {
             assemble_native_rows(&cx, workers_1, inputs.as_slice(), "pm_test", tls_getter, tls_desc, src, shared)
@@ -8873,6 +8917,13 @@ mod tests {
         let total_pos_rows = inputs.iter().filter(|i| i.has_positions).count();
         let serial_calls = serial_src.resolve_calls.load(Ordering::Acquire);
         let par_calls = par_src.resolve_calls.load(Ordering::Acquire);
+        // A second module in the same wave must not even open a reader for known host sites.
+        let mut host = source(None);
+        host.host = Some(SharedNativePosCache::new_in(shared));
+        assert!(run_serial(&host).expect("first host assembly").iter().all(Result::is_ok));
+        assert!(run_interleaved_4(&host).iter().all(Result::is_ok));
+        assert_eq!(host.resolve_calls.load(Ordering::Acquire), serial_calls);
+        assert_eq!(host.workers_opened.load(Ordering::Acquire), 1);
         let workers = core::num::NonZeroU32::new(4).expect("4 workers");
         let scoped_rows = io.with_test_workers(workers, |pool| {
             for count in [0usize, 1, 2] {

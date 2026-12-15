@@ -18,12 +18,13 @@
 //! after it). The hook counts each call by its route ([`ComptimePatchStats`]).
 //!
 //! What each predicate accepts (anything else is declined, with the reason in brackets). All
-//! decline `$crate`, `crate::` and invisible groups [HygieneSensitive], items the parser does
+//! except the identity patch decline `$crate`, `crate::` and invisible groups [HygieneSensitive], items the parser does
 //! not read: unions, inner attributes, attributes on generic parameters [Unparsed], and
 //! `#[cfg]`/`#[cfg_attr]` on a variant or field [CfgOnMembers] (paste: only the first).
 //!
 //! | Macro | Accepts |
 //! |---|---|
+//! | `multiversion_no_op` `multiversion` | after package verification, copies every input token unchanged and ignores the arguments |
 //! | serde `Serialize` | structs and enums, including adjacent and untagged representations and internal tags on unit and named variants; renames, skips, custom serializers and explicit bounds |
 //! | serde `Deserialize` | structs and externally tagged enums; renames, aliases, defaults, supported borrowed fields, skips, field-level custom deserializers and explicit bounds |
 //! | bytemuck `Zeroable` | structs and fieldless enums with a primitive repr [Shape, Attribute]; enums assert a zero discriminant; container `#[bytemuck(crate = "...")]` |
@@ -72,7 +73,7 @@ use crate::patches::{
 };
 
 /// Versioned digest domain used when caching pure comptime-patch expansions.
-pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v7";
+pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v8";
 
 /// Cumulative telemetry counters for the built-in comptime patch library: each call of a
 /// patched macro is counted once, by the route [`route`] chose for it.
@@ -189,6 +190,9 @@ macro_rules! patch_catalog {
 
         fn catalog(normalized: &str) -> Option<&'static PatchCatalog> {
             let registered = registry_entry(PatchKind::ProcMacro, normalized)?;
+            if registered.crate_name == IDENTITY_CRATE && normalized != IDENTITY_CRATE {
+                return None;
+            }
             match registered.crate_name {
                 $($first $(| $alias)* => {
                     const ENTRY: PatchCatalog = PatchCatalog {
@@ -277,6 +281,7 @@ patch_catalog! {
         derive_export("IntoPrimitive", &["num_enum"]),
         derive_export("FromPrimitive", &["num_enum", "default"]),
     ], &["UnsafeFromPrimitive", "Default"]),
+    "multiversion_no_op" => (&[attr_export("multiversion", &[])], &[]),
     "tracing-attributes" | "tracing_attributes" => (&[attr_export("instrument", &[])], &[]),
     "async-trait" | "async_trait" => (&[attr_export("async_trait", &[])], &[]),
     "pin-project-internal" | "pin_project_internal" => (
@@ -288,6 +293,9 @@ patch_catalog! {
 /// Exports implemented by the canonical patch registry.
 pub fn patched_exports(crate_name: &str) -> Option<&'static [PatchedExport]> {
     let (name, version) = crate_label(crate_name);
+    if name == IDENTITY_CRATE && !version.is_some_and(|release| total_macro_release(name, release)) {
+        return None;
+    }
     let exports = catalog(name)?.exports;
     if let Some(version) = version {
         // A release can cover a prefix of the crate's exports. Their order is checked against
@@ -304,6 +312,27 @@ fn crate_label(label: &str) -> (&str, Option<&str>) {
         Some((name, version)) => (name, Some(version.trim())),
         None => (label, None),
     }
+}
+
+const IDENTITY_CRATE: &str = "multiversion_no_op";
+/// SHA-256 of the published multiversion_no_op 1.0.0 archive, including the manifest.
+pub const IDENTITY_ARCHIVE: &str = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d";
+
+pub(crate) fn is_identity_macro(label: &str) -> bool {
+    let name = crate_label(label).0;
+    name.len() == IDENTITY_CRATE.len()
+        && registry_entry(PatchKind::ProcMacro, name).is_some_and(|entry| entry.crate_name == IDENTITY_CRATE)
+}
+
+/// Whether every invocation in this release has a total expansion.
+pub fn total_macro_release(name: &str, version: &str) -> bool {
+    name == IDENTITY_CRATE && version == "1.0.0"
+}
+
+/// A complete export set with no input predicate, including generated calls.
+/// Only an exact archive can bypass inspection of the consumers.
+pub fn total_macro_archive(name: &str, version: &str, checksum: &str) -> bool {
+    total_macro_release(name, version) && checksum == IDENTITY_ARCHIVE
 }
 
 /// Synthetic module exports with indices in catalog order.
@@ -326,7 +355,8 @@ pub fn normalize_crate_name(label_or_name: &str) -> String {
 
 /// Return `true` if `crate_name` (or `"name version"` label) is in the default comptime patch catalog.
 pub fn is_patched_crate(crate_name: &str) -> bool {
-    patched_exports(crate_name).is_some()
+    // The CLI discovers candidate names before the lock and pack are available.
+    crate_name == IDENTITY_CRATE || patched_exports(crate_name).is_some()
 }
 
 /// Return `true` if `(crate_name, kind, macro_name)` has a built-in comptime patch handler.
@@ -375,6 +405,10 @@ pub fn check_sources_elision_with_plant(
     plant: ElisionPlant,
     alloc: Alloc<'_>,
 ) -> ElisionVerdict {
+    // Scanning consumers cannot establish which implementation defines the attribute.
+    if is_identity_macro(crate_name) {
+        return ElisionVerdict::Required { reason: ElisionDeclined::NotPatchedCrate };
+    }
     let normalized = normalize_crate_name(crate_name);
     let Some(catalog) = catalog(&normalized) else {
         return ElisionVerdict::Required { reason: ElisionDeclined::NotPatchedCrate };
@@ -782,6 +816,16 @@ pub fn route<'a>(
         Err(declined) => return Ok(Route::Real(declined)),
     };
     let bug = |step| PatchBug { krate: normalize_crate_name(crate_name), macro_name: macro_name.to_owned(), step };
+    if matches!(plan.what, Planned::Identity) {
+        // Rendering and lexing an identity expansion loses hygiene and joint spacing.
+        let mut out = with alloc = alloc {
+            crate::record::new_produced(call.input.clone_in(alloc), Reads::new_in(alloc))
+        };
+        for at in 0..out.tokens.len() {
+            out.origins.push(TokenOrigin::Input(u32::try_from(at).map_err(|_| bug(PatchStep::Emit))?));
+        }
+        return Ok(Route::Patch(out));
+    }
     let code = emit(&plan, call.input).ok_or_else(|| bug(PatchStep::Emit))?;
     let produced = lex_to_produced(&code, edition, alloc).ok_or_else(|| bug(PatchStep::Lex))?;
     Ok(Route::Patch(produced))
@@ -794,6 +838,7 @@ pub struct Plan {
 }
 
 enum Planned {
+    Identity,
     Serde(SerdePlan),
     Bytemuck(BytemuckPlan),
     Thiserror(ThiserrorPlan),
@@ -823,6 +868,9 @@ pub fn plan_with_attr(
 ) -> Result<Plan, Declined> {
     if !has_patch(crate_name, kind, macro_name) {
         return Err(Declined::NotPatched);
+    }
+    if is_identity_macro(crate_name) {
+        return Ok(Plan { what: Planned::Identity });
     }
     if has_hygiene_sensitive_tokens(input) || attr_args.is_some_and(has_hygiene_sensitive_tokens) {
         return Err(Declined::HygieneSensitive);
@@ -862,6 +910,7 @@ pub fn plan_with_attr(
 /// that the emitter cannot write), which [`route`] names.
 fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
     match &plan.what {
+        Planned::Identity => Some(render_tokens(input, 0, input.len())),
         Planned::Serde(p) => emit_serde(p),
         Planned::Bytemuck(p) => Some(emit_bytemuck(p)),
         Planned::Thiserror(p) => emit_thiserror(p, input),
@@ -1047,9 +1096,7 @@ impl ParsedAdt {
 fn write_literal(out: &mut String, kind: LitKind, text: &str, suffix_len: u32) {
     let split = text.len().saturating_sub(suffix_len as usize);
     let (inside, suffix) = text.split_at(split);
-    if let LitKind::StrRaw(h) | LitKind::DocStrRaw(h) = kind
-        && !blaze_expand::raw_str_fits(h, inside)
-    {
+    if matches!(kind, LitKind::StrRaw(h) | LitKind::DocStrRaw(h) if !blaze_expand::raw_str_fits(h, inside)) {
         out.push('"');
         for ch in inside.escape_debug() {
             out.push(ch);
@@ -3840,9 +3887,7 @@ fn thiserror_provide(plan: &ThiserrorPlan, stream: &TokenStream<'_>) -> String {
                     format!("&self.{i}")
                 }
             };
-            if let Some(source) = error.source
-                && (!is_enum || !explicit || source == backtrace)
-            {
+            if let Some(source) = error.source.filter(|&source| !is_enum || !explicit || source == backtrace) {
                 let f = &variant.fields[source];
                 let acc = access(source);
                 if option_inner_range(stream, f.ty_range.0, f.ty_range.1).is_some() {
@@ -4570,9 +4615,9 @@ mod tests {
     fn comptime_patch_previous_version_is_distinct() {
         assert_ne!(
             COMPTIME_PATCH_VERSION,
-            b"blaze-comptime-patch-v6",
+            b"blaze-comptime-patch-v7",
         );
-        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v7");
+        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v8");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The engine may answer a dependency-free module with its source identity. The Script
-//! worker then tries BS-FAST through outputs_given with the actual side's environment.
+//! worker then tries BS-FAST through source_outputs with the actual side's environment.
 //! A refusal resumes through this same native module lookup and compilation path.
 //!
 //! - **Hit**: returns a record whose `out` is the module's `bin-sha256` and whose payload is empty.
@@ -36,7 +36,8 @@ const SUBJECT_DOMAIN: &str = "blaze-cli build-script module subject 5";
 // `blaze build-script module native 1`), invalidating pre-native and pre-v7 cached `MacroModule`
 // task records (Rule 21).
 // "9": source-first admission and complete Cargo directives for audited patches.
-const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 9";
+// "10": audited build-dependency closures and isolated source attempts on warm modules.
+const SOURCE_DOMAIN: &str = "blaze-cli build-script module source 10";
 const OUT_DOMAIN: &str = "blaze-cli build-script module out 2";
 
 /// The rule a lookup's failure names.
@@ -154,14 +155,6 @@ pub(crate) struct ScriptModule<'w> {
     pub deps: Option<&'w str>,
 }
 
-/// Only the missing module after a source refusal, or a concurrently published
-/// module requiring the omitted shelf, can resume through native admission.
-pub(crate) fn needs_native(error: &blaze_proc_macro::script_unit::UnitScriptError) -> bool {
-    use blaze_proc_macro::{native_unit::NativeUnitError, script_unit::UnitScriptError};
-    matches!(error, UnitScriptError::Native(NativeUnitError::NoModule { .. }))
-        || matches!(error, UnitScriptError::Native(NativeUnitError::Shelf { shelf }) if shelf.is_empty())
-}
-
 /// What one lookup is for: the run's placement and the script unit's exact graph id, package,
 /// version, features, optional path-package `files` digest, and optional build-dependency `deps`
 /// digest.
@@ -197,52 +190,31 @@ impl ScriptModule<'_> {
 }
 
 impl Wanted<'_> {
-    /// The files index binds neither the build dependencies nor their probe answers.
+    /// Dependency-bearing units must revalidate live files and probes in the compiler.
     pub(crate) fn allows_files_lookup(&self) -> bool {
         self.deps.is_none() && self.expected_probes.is_none()
     }
 }
 
-/// The native files index ignores the compiler's `build-deps` line. Validate the
-/// selected record before publishing its digest, including when dependencies vanished.
+/// Select by exact inputs before checking the binary. Probe answers, when present,
+/// are folded into the build-dependency digest by the planner and native compiler.
 pub(crate) fn lookup_digest(
     store: &std::path::Path,
     wanted: &Wanted<'_>,
     producer: &str,
 ) -> Result<Option<std::string::String>, std::string::String> {
-    let Some(record) = blaze_proc_macro::script_unit::module_of_native_files(
+    let Some((record, identity)) = blaze_proc_macro::script_unit::module_of_native_inputs(
         store,
         wanted.package,
         wanted.version,
         wanted.features,
         crate::graph::TRIPLE,
-        wanted.files,
-        Some(producer),
+        blaze_proc_macro::script_unit::NativeInputs {
+            files: wanted.files, build_deps: wanted.deps, producer,
+        },
     ).map_err(|error| std::format!("{error}"))? else {
         return Ok(None);
     };
-    let read = |file: &str| {
-        let path = record.join(file);
-        std::fs::read_to_string(&path).map_err(|error| std::format!("reading {}: {error}", path.display()))
-    };
-    let identity = read("identity")?;
-    // The upstream index also admits untagged bootstrap modules on a files
-    // miss. Those cannot prove which checkout supplied this script.
-    let mut files = identity.lines().filter_map(|line| line.strip_prefix("files "));
-    if files.next() != wanted.files || files.next().is_some() {
-        return Err(std::format!("{}: wrong or duplicate build-script files identity", record.display()));
-    }
-    let mut deps = identity.lines().filter_map(|line| line.strip_prefix("build-deps "));
-    let actual = deps.next();
-    if deps.next().is_some() {
-        return Err(std::format!("{}: duplicate build-deps lines", record.display()));
-    }
-    if actual != wanted.deps {
-        return Err(std::format!(
-            "{}: expected build-deps {:?}, found {:?}",
-            record.display(), wanted.deps, actual,
-        ));
-    }
     crate::native_module_compile::probe_script(&record, &identity)
         .map_err(|error| std::format!("{error}"))
 }
@@ -298,8 +270,7 @@ pub(crate) fn run<'b>(
             let _compile_cx = cx.span("script module: self-compile build.rs to native binary");
             match crate::native_module_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps, expected_probes, slot) {
                 Ok(bin_sha256) => {
-                    // The compiler can return a files-index hit before entering its
-                    // exact-key singleflight. Check what the runner would select.
+                    // Check what the runner would select after publication.
                     match lookup() {
                         Ok(Some(digest)) if digest.trim() == bin_sha256.trim() => {}
                         Ok(_) => return Ok(unread(&"the selected module changed during compilation")),
@@ -637,21 +608,25 @@ mod tests {
             _ => panic!("expected Did::FailedSaying miss for upgraded prod_b"),
         }
 
-        // The index still returns dir_a regardless of its build-deps line.
+        // A stale record is a miss. Multiple revisions may coexist in the same store.
         let wanted = Wanted { deps: Some(digest.as_str()), ..make_wanted() };
         let store = home.join(blaze_paths::home::ROOT);
         let lookup = |wanted: &Wanted<'_>| super::lookup_digest(&store, wanted, hex_a.as_str());
-        assert!(lookup(&wanted).is_err(), "missing dependency identity");
+        assert_eq!(lookup(&wanted).expect("missing dependency identity"), None);
         let identity = std::fs::read_to_string(dir_a.join("identity")).expect("identity");
         let tagged = std::format!("{identity}build-deps {}\n", digest.as_str());
         std::fs::write(dir_a.join("identity"), &tagged).expect("tag dependencies");
         assert_eq!(lookup(&wanted).expect("exact identity").as_deref(), Some(sha.as_str()));
-        assert!(lookup(&Wanted { files: Some("other"), ..wanted }).is_err(), "untagged checkout");
+        assert_eq!(lookup(&Wanted { files: Some("other"), ..wanted }).expect("untagged checkout"), None);
         std::fs::write(dir_a.join("script.bin"), b"corrupt").expect("corrupt binary");
         assert!(lookup(&wanted).is_err(), "mismatched binary");
         std::fs::write(dir_a.join("script.bin"), binary).expect("restore binary");
-        assert!(lookup(&make_wanted()).is_err(), "removed dependencies");
-        assert!(lookup(&Wanted { deps: Some("different"), ..make_wanted() }).is_err(), "stale dependencies");
+        assert_eq!(lookup(&make_wanted()).expect("removed dependencies"), None);
+        assert_eq!(lookup(&Wanted { deps: Some("different"), ..make_wanted() }).expect("stale dependencies"), None);
+        let other = modules.join("other-revision");
+        std::fs::create_dir_all(&other).expect("other revision");
+        std::fs::write(other.join("identity"), &identity).expect("other identity");
+        assert_eq!(lookup(&wanted).expect("exact revision").as_deref(), Some(sha.as_str()));
         std::fs::write(dir_a.join("identity"), std::format!("{tagged}build-deps other\n")).expect("duplicate tag");
         assert!(lookup(&wanted).is_err(), "conflicting dependency identities");
 

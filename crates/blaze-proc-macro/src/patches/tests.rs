@@ -529,3 +529,100 @@ fn registry_range_orders_minor_and_patch_together() {
         assert!(!range.matches(version), "{version}");
     }
 }
+
+#[test]
+fn multiversion_is_total_and_preserves_input_origins() {
+    use crate::comptime_patch::{patched_module_exports, total_macro_archive};
+    let checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d";
+    assert!(total_macro_archive("multiversion_no_op", "1.0.0", checksum));
+    assert!(!total_macro_archive("multiversion_no_op", "1.0.1", checksum));
+    assert!(!total_macro_archive("multiversion_no_op", "1.0.0", "changed"));
+    let label = "multiversion_no_op 1.0.0";
+    assert!(!super::supports_proc_macro_version("multiversion_no_op", "1.0.0"));
+    assert!(patched_module_exports("multiversion_no_op").is_none());
+    let exports = patched_module_exports(label).expect("synthetic exports");
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].name, "multiversion");
+    assert_eq!(exports[0].kind, ProcKind::Attr);
+    assert!(patched_module_exports("multiversion_no_op 1.0.1").is_none());
+    let alloc = heap().alloc();
+    // Consumer spelling cannot prove which package implements the attribute.
+    for source in [
+        "#[multiversion] fn f() {}",
+        "#[multiversion_no_op::multiversion] fn f() {}",
+        "#[crate::multiversion] fn f() {}",
+    ] {
+        assert_eq!(
+            check_sources_elision(label, &[(source, Edition::E2021)], alloc),
+            ElisionVerdict::Required { reason: ElisionDeclined::NotPatchedCrate },
+            "{source}",
+        );
+    }
+    let input = lex("fn example<'a>(x: &'a u8) -> &'a u8 { macro_rules! id { ($e:expr) => { $e } } id!(x) }", Edition::E2021, alloc).unwrap();
+    let args = lex(r#"targets("x86_64+avx2")"#, Edition::E2021, alloc).unwrap();
+    let call = ProcCall {
+        kind: ProcKind::Attr, input: &input, attr_args: Some(&args),
+        file: Ok("/package/src/mem.rs"), call_path: CallPath::Written,
+    };
+    let Route::Patch(out) = route(label, call.kind, "multiversion", &call, Edition::E2021, alloc).unwrap() else {
+        panic!("identity attribute requested the native module");
+    };
+    assert_eq!(out.tokens, input);
+    assert_eq!(out.origins.len(), input.len());
+    for (at, origin) in out.origins.iter().enumerate() {
+        assert_eq!(*origin, blaze_expand::TokenOrigin::Input(u32::try_from(at).unwrap()));
+    }
+}
+
+#[test]
+fn ripgrep_recipes_require_complete_archives_and_match_version_boundaries() {
+    use super::build_scripts::{requires_archive, try_patch_digest};
+    for (name, version, hash) in [
+        ("crossbeam-deque", "0.8.8", "c8c35fc536a2e6481549bc13979293cb51244cd9c72d4ed9e35c22a1d70fa9ae"),
+        ("crossbeam-epoch", "0.9.21", "c8c35fc536a2e6481549bc13979293cb51244cd9c72d4ed9e35c22a1d70fa9ae"),
+        ("zmij", "1.0.23", "ad320bc635887879bdbbf1b9322da4a157ec2c5a4243bd7c2cf9b6884a3b2a41"),
+    ] {
+        let mut input = script_input(name, version);
+        let digest = blaze_hex::decode_array::<32>(hash.as_bytes()).unwrap();
+        assert!(requires_archive(name));
+        assert!(try_patch_digest(&input, &digest, |_| None).is_none());
+        let output = try_patch_build_script(&input).expect("audited archive");
+        assert_eq!(output.rerun_if_changed, ["build.rs"]);
+        assert!(output.rerun_if_env_changed.is_empty() && output.files.is_empty());
+        assert!(output.cfgs.is_empty());
+        if name == "zmij" {
+            assert_eq!(output.check_cfgs, ["cfg(exhaustive)", r#"cfg(opt_level, values("s"))"#, "cfg(zmij_no_select_unpredictable)"]);
+            input.rustc_minor = 87;
+            assert_eq!(try_patch_build_script(&input).unwrap().cfgs[0].0, "zmij_no_select_unpredictable");
+            input.rustc_minor = 88;
+            assert!(try_patch_build_script(&input).unwrap().cfgs.is_empty());
+        } else {
+            assert_eq!(output.check_cfgs, ["cfg(crossbeam_sanitize_thread)"]);
+            input.target = "x86_64-unknown-linux-gnutsan";
+            assert!(try_patch_build_script(&input).is_none());
+            input.target = TARGETS[0];
+        }
+        input.has_custom_env_override = true;
+        assert!(try_patch_build_script(&input).is_none());
+    }
+    let mut input = script_input("encoding_rs", "0.8.44");
+    assert!(requires_archive(input.crate_name));
+    for minor in [95, 96, 98, 99, 101] {
+        input.rustc_minor = minor;
+        for nightly in [false, true] {
+            input.is_nightly = nightly;
+            let output = try_patch_build_script(&input).unwrap();
+            let mut expected = "cargo::rustc-check-cfg=cfg(slow_mm_packus_epi16)\n".to_owned();
+            if (96..99).contains(&minor) {
+                expected.push_str("cargo:rustc-cfg=slow_mm_packus_epi16\n");
+            }
+            assert_eq!(output.to_cargo_instructions(), expected);
+            assert!(output.files.is_empty());
+        }
+    }
+    // Source alone cannot authenticate the rustversion dependency.
+    let hash = b"10340f257415e3adf390f894347b8bf7e0a992098200450b8e3ecd818e6550de";
+    assert!(try_patch_digest(&input, &blaze_hex::decode_array::<32>(hash).unwrap(), |_| None).is_none());
+    input.has_custom_env_override = true;
+    assert!(try_patch_build_script(&input).is_none());
+}

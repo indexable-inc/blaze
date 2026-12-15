@@ -168,8 +168,7 @@ pub(crate) const SCRIPT_FRAME: usize = 4 << 30;
 /// The native work folder's command name (`<home>/.blaze/native-work/<this>`).
 const NATIVE_WORK: &str = "blaze";
 
-/// The macro side's target (D89 (a), rule 10): a macro-side crate's script runs for it.
-/// (blaze-scope's `macro_side::MACRO_TARGET` is the same text, private to it.)
+#[cfg(test)]
 const MACRO_TARGET: &str = "wasm32-wasip1";
 
 /// The subject of the run of build-script unit `script` for `side`: the one function,
@@ -240,10 +239,11 @@ fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 
     };
     let erased = blaze_own::Erased::new(&scratch);
     let alloc: Alloc<'_> = erased.handle();
-    if env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
-        && let Some(home) = env.home
-        && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target).is_ok()
-        && let Err(err) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
+    if let Some(home) = env.home.filter(|home| {
+        env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
+            && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target).is_ok()
+    }) {
+        if let Err(err) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
             blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
                 home,
                 target,
@@ -255,9 +255,9 @@ fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 
                 heap: env.heap,
             },
             None,
-        )
-    {
-        bstd::error::ignored(err, Ignore::SaidInSetup);
+        ) {
+            bstd::error::ignored(err, Ignore::SaidInSetup);
+        }
     }
     match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
         target,
@@ -404,14 +404,7 @@ pub(crate) struct Shared<'f> {
     /// The checkout's root, resolved once at the command's edge (engine_script_reads.rs
     /// `Served::at_edge`); a simulated world's member script run is refused naming it.
     checkout: crate::engine_script_reads::Served<'f>,
-    /// The probe rows for the host triple (blaze-world `script_setting::probe_table`).
-    table: Arc<std::vec::Vec<Row>>,
     spawn: Arc<SpawnSetting>,
-    /// Hermetic pinned `clang-23` probe runner and CAS store, or retained refusal when the host
-    /// has no clang pin or unpacked shelf (fails only scripts that actually ask a C probe).
-    c_probes: blaze_proc_macro::probe_clang::CProbeSetting,
-    /// Blaze front-end `rustc` probe checker + CAS `<store>/probes/` record store (Issue #2909).
-    probes: Option<blaze_proc_macro::script_probes::ScriptProbes>,
     /// The command resolved no macOS SDK (sdk.rs). A native run's key then holds "no SDK"
     /// ([`sdk_bytes`]), so its refusal is a function of its key: filed as its record, standing
     /// until an SDK resolves, which moves the key. Never a hole, which left tempo's answer
@@ -433,6 +426,7 @@ pub(crate) struct Shared<'f> {
 /// The command's scripts: what the pool shares, and what only the main thread touches (the
 /// names world's graph, the fetched sources' records).
 pub(crate) struct Scripts<'f> {
+    native_table: Option<Result<&'f Arc<std::vec::Vec<Row>>, &'f str>>,
     /// What the pool shares, opened at the first job made ready to run ([`Scripts::shared`]):
     /// a command whose scripts all stand, or whose jobs only ask for inputs, opens none.
     shared: Option<Result<&'f Shared<'f>, &'f str>>,
@@ -465,9 +459,8 @@ pub(crate) struct Scripts<'f> {
 /// Why scripts.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
-    /// The shared setup's refusal (`ScriptSetupError`, which borrows the setup's inputs that end
-    /// here) is written into [`SetupError::Setting`]: words by design, handed to every `Script`
-    /// task, each of which fails with them.
+    /// Setup failures are reported as owned diagnostic text or by the
+    /// subsequent native setup when the preliminary check cannot resolve it.
     SaidInSetup,
     /// Conservative clang-shelf presence probe falls through to standard shelf setup.
     ClangShelfProbe,
@@ -490,8 +483,7 @@ pub(crate) enum SetupError<'f> {
     NoLock,
     NoMembers,
     Runtime(&'f str),
-    /// The shared setup (blaze-world `script_setting::ScriptSetupError`, rendered): a side's
-    /// probe table (a toolchain crate's library features not listed) or the spawn setting.
+    /// The graph, toolchain shelf or shared spawn setting could not be opened.
     Setting(&'f str),
     Sources(&'f str),
 }
@@ -533,6 +525,33 @@ impl<'f> Records<'f> for SourcesDir<'f> {
         let mapping: &'f blaze_core::Mapping = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(mapping, self.frame));
         Some(mapping.bytes())
     }
+}
+
+/// Bind the archive pin to the entire locally served BLZFPK05 record. The
+/// archive checksum in its header alone cannot detect a repacked or edited
+/// tree. A different packing also declines the optimization conservatively.
+pub(crate) fn audited_source_pack(env: &FetchEnv<'_>, name: &str, version: &str, checksum: &str) -> bool {
+    use blaze_fetch::pack::{FOOTER, PackView};
+
+    let pin = match (name, version) {
+        ("crossbeam-deque", "0.8.8") => "ba4de96bb6d56e0137d11457ae5cea333f89748f455e08a3d9b672b3ace9ea33",
+        ("crossbeam-epoch", "0.9.21") => "b003e24be89486da0851306ac7a11c920899e9f261ea655bb95e0719238a4659",
+        ("zmij", "1.0.23") => "ded3da35397eae5516c5c4361099599d10fc32597d5b7ad5341a58925ec86a54",
+        ("encoding_rs", "0.8.44") => "ffa05d1e4a3df0730c41f00ee7a36b48692a27ea54ba44591a19efe9a38b70e1",
+        ("rustversion", "1.0.23") => "da9d72d810fb174d98e32750c34d4c9775207cea4c643276b0ec93d002d897a0",
+        ("multiversion_no_op", "1.0.0") => "be0947238e2574f531a4fa726c6e75e7f1d3c3055b4ff816c75aa95815efd402",
+        _other => return false,
+    };
+    let Some(home) = env.home_root() else { return false };
+    let Ok(sha256) = blaze_hex::decode_array::<32>(checksum.as_bytes()) else { return false };
+    let source = blaze_fetch::SourceId::Crate { name, version, sha256 };
+    let key = crate::fetch::key_hex(&source.key());
+    let Ok(file) = core::str::from_utf8(&key) else { return false };
+    let path = home.store_dir().join(blaze_paths::home::names::SOURCES).join(file);
+    let Ok(mapping) = blaze_core::Mapping::map_file(&path) else { return false };
+    let bytes = mapping.bytes();
+    let Ok(digest) = blaze_hex::decode_array::<FOOTER>(pin.as_bytes()) else { return false };
+    bytes.ends_with(&digest) && PackView::open_source(&source, bytes).is_ok()
 }
 
 /// The library-features records (blaze-world lib_features_record.rs) in the command's store:
@@ -626,7 +645,7 @@ impl<'f> Scripts<'f> {
     }
 
     /// Lightweight scripts setup when no `Names` task has built the full world yet: decodes the
-    /// unit graph and opens only the toolchain shelf (for `ScriptSetup::open_recorded`) and
+    /// unit graph and opens only the toolchain shelf (for native probe answers) and
     /// script-reading crates' `cfg`s, without mapping or laying out any fetched package.
     #[expect(clippy::too_many_arguments, reason = "lightweight Scripts setup taking graph, lock, members, and frame")]
     pub(crate) fn open_light(
@@ -705,7 +724,7 @@ impl<'f> Scripts<'f> {
         let folder = crate::fetch::sources_native(env, frame).ok_or(SetupError::NoHome)?;
         let dir = SourcesDir { folder: crate::work::held_str(folder.as_str(), frame), frame };
         let sources = StoreSources::new(lock, dir, blaze_fetch::pack::PackView::open_source_put, alloc).map_err(|error| SetupError::Sources(said(frame, format_args!("{error}"))))?;
-        Ok(Scripts { shared: None, graph_record, graph, script_world, by_subject, sources, lock, members, files: std::vec::Vec::new_in(Global), dep_files: blaze_own::Vec::new_in(frame), setups_opened: 0 })
+        Ok(Scripts { native_table: None, shared: None, graph_record, graph, script_world, by_subject, sources, lock, members, files: std::vec::Vec::new_in(Global), dep_files: blaze_own::Vec::new_in(frame), setups_opened: 0 })
     }
 
     /// The shared setups opened this command: 1 once a job was made ready to run, else 0.
@@ -713,52 +732,65 @@ impl<'f> Scripts<'f> {
         self.setups_opened
     }
 
-    /// What every job of the command shares on the pool, opened once, at the first job made
-    /// ready to run: the runtime under the home, each side's probe answers, the spawn setting and
-    /// the native runner. `world` names each side's sysroot (blaze-world
-    /// `script_setting::shipped`); `workers` is the command's worker count, which its native
-    /// scripts' children share (the jobserver). `Err`: the setup's words, kept, so every later job
-    /// fails with them and none opens it again.
-    #[expect(clippy::too_many_arguments, reason = "a task's edge: each argument one handle or fact of it")]
+    /// Only native admission needs try-compile facts. Keep the result (including
+    /// a refusal) on the coordinator, which owns the mutable record store.
+    pub(crate) fn native_table(
+        &mut self, cx: &Cx, names: Option<&crate::names::Names<'f>>,
+        records: &mut dyn Store<'_>, tool: blaze_drive::Tool, alloc: Alloc<'_>, frame: &'f Frame,
+    ) -> Result<&'f Arc<std::vec::Vec<Row>>, &'f str> {
+        if let Some(table) = self.native_table {
+            return table;
+        }
+        let world = match names.and_then(|names| names.made()).filter(|made| made.has_open_packs()) {
+            Some(made) => made.world(),
+            None => &self.script_world.ok_or("missing script world for native probes")?.world,
+        };
+        let _span = cx.span("scripts: native probe answers (library features listed)");
+        let mut features = CommandFeatures { cx, store: records, held: bstd::mem::Bytes::new_in(cx.frame(), "a library-features record") };
+        // Both native placements used the host table. The old setup also
+        // scanned wasm32-wasip1 and immediately discarded that table.
+        let table = crate::work::unwinding(|| {
+            let rows = blaze_world::script_setting::probe_table(
+                world, Side::Target, crate::graph::TRIPLE, tool.0, &mut features, alloc,
+            ).map_err(|error| said(frame, format_args!("the probe table: {error}")))?;
+            let held: &'f Arc<std::vec::Vec<Row>> = blaze_own::Box::into_bump_ref(
+                blaze_own::Box::new_in(Arc::new(rows.to_vec()), frame),
+            );
+            Ok(held)
+        }).unwrap_or(Err("opening the native script probe table panicked"));
+        self.native_table = Some(table);
+        table
+    }
+
+    /// The runtime and spawn snapshot are shared across jobs. Native probes
+    /// open separately after the coordinator admits a binary.
     fn shared(
         &mut self,
         cx: &Cx,
         env: &FetchEnv<'_>,
         probes: CommandProbes<'_>,
-        store: &mut dyn Store<'_>,
-        tool: blaze_drive::Tool,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
-        world: &blaze_world::World<'_>,
         frame: &'f Frame,
     ) -> Result<&'f Shared<'f>, &'f str> {
         if let Some(opened) = self.shared {
             return opened;
         }
-        let _cx = cx.span("scripts: the shared setup opened (the runtime and each side's probe answers)");
+        let _cx = cx.span("scripts: shared runtime and spawn pins");
         self.setups_opened = self.setups_opened.saturating_add(1);
-        let opened = Scripts::open_shared(cx, env, probes, store, tool, scripts_producer, world, self.graph_record, frame).map_err(|error| said(frame, format_args!("{error}")));
+        let opened = Scripts::open_shared(cx, env, probes, scripts_producer, self.graph_record, frame).map_err(|error| said(frame, format_args!("{error}")));
         self.shared = Some(opened);
         opened
     }
 
-    /// [`Scripts::shared`]'s one opening. Each side's library-features listing is read from
-    /// `records` (the command's store) by its key, or walked once and put there ([`CommandFeatures`]); `tool` is the
-    /// `Script` kind's tool, so a change of the walk's code moves the key (rule 52).
-    #[expect(clippy::too_many_arguments, reason = "a task's edge: each argument one handle or fact of it")]
     fn open_shared(
         cx: &Cx,
         env: &FetchEnv<'_>,
         probes: CommandProbes<'_>,
-        records: &mut dyn Store<'_>,
-        tool: blaze_drive::Tool,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
-        world: &blaze_world::World<'_>,
         graph_record: &'f [u8],
         frame: &'f Frame,
     ) -> Result<&'f Shared<'f>, SetupError<'f>> {
         let home_root = env.home_root().ok_or(SetupError::NoHome)?;
-        // The heap, for the setting: it lives to the command's end ([`Scripts::open`]).
-        let alloc: Alloc<'f> = env.heap.alloc();
         let store = home_root.store_dir();
         let fs_root = probes
             .fs_root(cx)
@@ -770,7 +802,7 @@ impl<'f> Scripts<'f> {
             });
             SetupError::Runtime(crate::work::held_str(text.as_str(), frame))
         })?;
-        let host = crate::graph::TRIPLE;
+
         // Native runner setup (clang shelf download/verification, jobserver FIFO, fact shim) runs
         // lazily on the worker thread inside `scripts::run` (never synchronously on the coordinator
         // thread during `AdmitPipeline`), and skips the 1.83 GiB clang download for pure-Rust
@@ -779,23 +811,7 @@ impl<'f> Scripts<'f> {
             Ok(spawn) => spawn,
             Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
         };
-        let setup = {
-            let _cx = cx.span("scripts: each side's probe answers (library features listed)");
-            let mut features = CommandFeatures { cx, store: records, held: bstd::mem::Bytes::new_in(cx.frame(), "a library-features record") };
-            let native_handled: Result<blaze_proc_macro::native_setting::NativeRunOpts<'f, '_>, &'static str> =
-                Err("managed by SharedCommandProbes");
-            blaze_world::script_setting::ScriptSetup::open_recorded(
-                blaze_world::script_setting::ScriptSetupOpts { world, target: host, macro_target: MACRO_TARGET, native: native_handled, spawn: Some(spawn_snapshot), alloc: alloc.clone() },
-                tool.0,
-                &mut features,
-            )
-            .map_err(|error| {
-                let words = said(frame, format_args!("{error}"));
-                bstd::error::ignored(error, Ignore::SaidInSetup);
-                SetupError::Setting(words)
-            })?
-        };
-        let blaze_world::script_setting::ScriptSetup { table, macro_table: _, spawn, native: _ } = setup;
+        let spawn = Arc::new(spawn_snapshot);
         // The edge's resolved root, copied into the frame the shared state lives in: never
         // resolved again here.
         let checkout = env.served.within(frame);
@@ -805,18 +821,9 @@ impl<'f> Scripts<'f> {
             None
         };
         let no_sdk = sdk_identity(env).is_none();
-        let c_probes = match probes.c_probes(cx) {
-            Ok(Some(c_probes)) => c_probes,
-            Ok(None) => return Err(SetupError::NoHome),
-            Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
-        };
-        let rustc_probes = match probes.rustc_probes(cx, None) {
-            Ok(p) => p,
-            Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
-        };
         let producer_hex = crate::producers::proc_macro_compiler_id(scripts_producer);
         let producer_id = crate::work::held_str(producer_hex.as_str(), frame);
-        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, table, spawn, c_probes, probes: rustc_probes, no_sdk, linux_sysroot, producer_id, target: env.target, graph_record }, frame));
+        let shared: &'f Shared<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(Shared { result_alloc: env.heap.shared(), runtime, store, checkout, spawn, no_sdk, linux_sysroot, producer_id, target: env.target, graph_record }, frame));
         Ok(shared)
     }
 
@@ -827,9 +834,7 @@ impl<'f> Scripts<'f> {
         host: &str,
         alloc: Alloc<'a>,
     ) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
-        if let Some(Ok(shared)) = self.shared
-            && let Some(linux) = shared.linux_sysroot
-        {
+        if let Some(linux) = self.shared.and_then(Result::ok).and_then(|shared| shared.linux_sysroot) {
             linux.verify_unchanged(host, alloc)?;
         }
         Ok(())
@@ -1090,10 +1095,10 @@ impl CheckedHexSlot {
             if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
                 dst.store(u64::from_le_bytes(arr), Ordering::Relaxed);
             }
-            if idx == 1
-                && let Some(cb) = hook.take()
-            {
-                cb();
+            if idx == 1 {
+                if let Some(cb) = hook.take() {
+                    cb();
+                }
             }
         }
         self.present.store(true, Ordering::Relaxed);
@@ -1259,6 +1264,11 @@ pub(crate) struct CommandProbes<'a> {
 }
 
 impl<'a> CommandProbes<'a> {
+    /// Verify the planner's package against the same store used by script jobs.
+    pub(crate) fn audited_source_pack(&self, unit: &Unit<'_>, checksum: &str) -> bool {
+        audited_source_pack(self.env, unit.name.as_str(), unit.version.as_str(), checksum)
+    }
+
     /// Shared allocator handle carried by this command's resolved environment.
     pub(crate) fn shared(&self) -> blaze_own::SharedAlloc<'static> {
         self.env.heap.shared()
@@ -1572,10 +1582,10 @@ impl<'a> CommandProbes<'a> {
         &self,
         cx: &Cx,
     ) -> Result<crate::native_module_compile::Hex64, ProbeSetupError> {
-        if self.reuse_checked_dep_probes
-            && let Some(hex) = self.inner.checked_dep_probe_hex.load()
-        {
-            return Ok(hex);
+        if self.reuse_checked_dep_probes {
+            if let Some(hex) = self.inner.checked_dep_probe_hex.load() {
+                return Ok(hex);
+            }
         }
         let spawn = self.spawn_setting(cx)?;
         let c_probes = self.c_probes(cx)?;
@@ -1766,10 +1776,11 @@ fn open_native_run(
                 None
             };
             let cross_home = env.home;
-            if env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
-                && let Some(home) = cross_home
-                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, sysroot_target).is_ok()
-                && let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
+            if let Some(home) = cross_home.filter(|home| {
+                env.target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
+                    && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, sysroot_target).is_ok()
+            }) {
+                if let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
                     blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
                         home,
                         target: sysroot_target,
@@ -1781,12 +1792,12 @@ fn open_native_run(
                         heap: env.heap,
                     },
                     None,
-                )
-            {
-                let mut msg = blaze_own::String::from_str_in("the native runner's pinned sysroot: ", shared);
-                let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
-                msg.push_str(err_s.as_str());
-                return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+                ) {
+                    let mut msg = blaze_own::String::from_str_in("the native runner's pinned sysroot: ", shared);
+                    let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
+                    msg.push_str(err_s.as_str());
+                    return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
+                }
             }
             let (sysroot_path, observed_sha256, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
                 sysroot_target,
@@ -2019,13 +2030,47 @@ enum Files<'j> {
 pub(crate) enum Admission<'j> {
     Native,
     Source(crate::script_modules::Wanted<'j>),
+    /// A restored synthetic module no longer qualifies for the fast path.
+    NeedsNative(crate::script_modules::Wanted<'j>),
     Resumed(crate::script_modules::Wanted<'j>, ContentId),
+}
+
+impl<'j> Admission<'j> {
+    pub(crate) fn pending_module(self) -> Option<crate::script_modules::Wanted<'j>> {
+        match self {
+            Self::Source(wanted) | Self::NeedsNative(wanted) => Some(wanted),
+            Self::Native | Self::Resumed(..) => None,
+        }
+    }
+
+    pub(crate) fn native_probes<T>(self, open: impl FnOnce() -> T) -> Option<T> {
+        self.pending_module().is_none().then(open)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn source_jobs_never_open_native_feature_records() {
+    let wanted = crate::script_modules::Wanted {
+        script_unit: UnitId(0), ran_as: RanAs::Native, package: "ripgrep", version: "16.0.0",
+        features: &[], files: None, deps: None, expected_probes: None,
+    };
+    let mut opens = 0;
+    let mut open = || { opens += 1; opens };
+    assert_eq!(Admission::Source(wanted).native_probes(&mut open), None);
+    assert_eq!(Admission::NeedsNative(wanted).native_probes(&mut open), None);
+    assert_eq!(Admission::NeedsNative(wanted).pending_module().map(|w| w.script_unit), Some(wanted.script_unit));
+    let digest = ContentId::of("test script module", b"binary");
+    assert!(Admission::Resumed(wanted, digest).pending_module().is_none());
+    assert_eq!(Admission::Resumed(wanted, digest).native_probes(&mut open), Some(1));
+    assert_eq!(Admission::Native.native_probes(&mut open), Some(2));
 }
 
 /// One `Script` task's job: all of it `Sync`, so it runs on any worker.
 #[derive(Clone, Copy)]
 pub(crate) struct ScriptJob<'j> {
     pub(crate) admission: Admission<'j>,
+    pub(crate) native_table: Option<Result<&'j Arc<std::vec::Vec<Row>>, &'j str>>,
     name: Name,
     shared: &'j Shared<'j>,
     /// Command-level lazy probe/native-runner handle resolved on the worker thread so
@@ -2033,7 +2078,7 @@ pub(crate) struct ScriptJob<'j> {
     probes: CommandProbes<'j>,
     workers: u32,
     pub(crate) script: UnitId,
-    /// The side of the crates that read it: a macro-side run has TARGET [`MACRO_TARGET`].
+    /// The side of the crates that read it: a macro-side run has the host triple as TARGET.
     side: Side,
     /// The cfg of the crate of the list that reads this run (its world row's, sorted): a
     /// macro-side run's `CARGO_CFG_*` (wasm32-wasip1's atoms, the profile's, its features).
@@ -2178,7 +2223,6 @@ pub(crate) fn job<'f: 'j, 'j>(
     env: &FetchEnv<'_>,
     probes: CommandProbes<'j>,
     planned_script_probes: &[(ContentId, crate::engine_scripts::PlannedProbe)],
-    tool: blaze_drive::Tool,
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     workers: u32,
     lock: Option<&'f Lock<'static>>,
@@ -2289,9 +2333,11 @@ pub(crate) fn job<'f: 'j, 'j>(
         // A transitive `links_closure` producer run with no direct crate row on `side`
         // (Issue #2894): derive its `CARGO_CFG_*` from `side`'s base cfg (if macro side) plus
         // the served unit's features, or from the served unit's graph cfg on target side.
-        if side == Side::Macro
-            && let Some(base) = world.crates.iter().find(|krate| krate.side == Side::Macro)
-        {
+        let macro_base = match side {
+            Side::Macro => world.crates.iter().find(|krate| krate.side == Side::Macro),
+            Side::Target => None,
+        };
+        if let Some(base) = macro_base {
             for &(name, value) in base.input.cfg.iter() {
                 if name != "feature" {
                     cfg.push((crate::work::held_str(name, jobs), value.map(|v| crate::work::held_str(v, jobs))));
@@ -2361,7 +2407,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     };
     // The first job made ready opens what the pool shares; a job that only asked for inputs
     // (above) opened none.
-    let shared = match scripts.shared(&cx, env, probes, store, tool, scripts_producer, world, frame) {
+    let shared = match scripts.shared(&cx, env, probes, scripts_producer, frame) {
         Ok(shared) => shared,
         Err(words) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{words}")), hole: true }),
     };
@@ -2408,7 +2454,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(folded) => folded,
         Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
     };
-    Ok(Prepared::Ready(ScriptJob { name: task.name, shared, probes, workers, script, side, cfg, files, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest, admission: Admission::Native }))
+    Ok(Prepared::Ready(ScriptJob { name: task.name, native_table: None, shared, probes, workers, script, side, cfg, files, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest, admission: Admission::Native }))
 }
 
 /// Folds the dependency build-script probe identity digest into `deps_digest` when `script`'s
@@ -2455,8 +2501,18 @@ fn fold_script_dep_probes<'j>(
 pub(crate) enum Ran {
     /// No transcript was committed. Resume this same job after module admission.
     NeedsModule,
+    FastPath(Record<Global>),
     Made(Record<Global>),
     Failed { what: &'static str, words: blaze_own::Vec<u8, Global>, hole: bool },
+}
+
+impl Ran {
+    pub(crate) fn fast_path(self) -> Self {
+        match self {
+            Self::Made(record) => Self::FastPath(record),
+            Self::NeedsModule | Self::Failed { .. } | Self::FastPath(_) => self,
+        }
+    }
 }
 
 /// What the pool hands back.
@@ -2485,10 +2541,10 @@ pub(crate) fn pooled(cx: &Cx, job: &ScriptJob<'_>, clock: &bstd::clock::Clock) -
     let did = ran.map_err(|crate::work::Panicked| blaze_drive::Why::Panicked { used: used as u64, limit: limit as u64 });
     // Only a kept record stands on its reads: a failure's, a panic's or an unkept record's are
     // not handed on.
-    if !matches!(did, Ok(Ran::Made(_))) || unkept.is_some() {
+    if !matches!(did, Ok(Ran::Made(_) | Ran::FastPath(_))) || unkept.is_some() {
         checkout.clear();
     }
-    if !matches!(did, Ok(Ran::Made(_))) {
+    if !matches!(did, Ok(Ran::Made(_) | Ran::FastPath(_))) {
         unkept = None;
     }
     PooledScript { did, used, ns: clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)), checkout, unkept }
@@ -2505,21 +2561,6 @@ fn failed_text(what: &'static str, text: &str, hole: bool) -> Ran {
     let mut held = blaze_own::Vec::new_in(Global);
     held.extend_from_slice(text.as_bytes());
     Ran::Failed { what, words: held, hole }
-}
-
-/// outputs_given consults setting.store after a source refusal. Keep that lookup
-/// disjoint from concurrent native publishers until the scheduler admits a
-/// binary. This reserved name must stay absent, even as a dangling symlink.
-pub(crate) fn source_lookup_root(store: &Path) -> std::io::Result<PathBuf> {
-    let path = store.join(".source-only");
-    match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
-        Err(error) => Err(std::io::Error::new(error.kind(), std::format!("inspect {}: {error}", path.display()))),
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            std::format!("reserved source lookup path {} must be absent", path.display()),
-        )),
-    }
 }
 
 /// The run on the worker; a kept member run's reads of the checkout onto `checkout`, or why its
@@ -2584,94 +2625,37 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     // archive altogether for statically verified pure-Rust build scripts (Rule 3, Rule 30).
     let runner = blaze_proc_macro::native_unit::placed_in_store(&shared.store, graph, job.script, MODE, crate::graph::TRIPLE, alloc);
     let ran_as = RanAs::of(&runner);
-    let source_miss = if let Admission::Source(wanted) | Admission::Resumed(wanted, _) = job.admission {
+    let try_source = if let Admission::Source(wanted) | Admission::NeedsNative(wanted) | Admission::Resumed(wanted, _) = job.admission {
         if wanted.files != files_digest.as_deref() || wanted.deps != job.deps_digest
-            || wanted.script_unit != job.script || !given.is_empty() || !unit.deps.is_empty()
-            || unit.links.is_some() || unit.root.as_str() != "build.rs"
+            || wanted.script_unit != job.script || wanted.ran_as != ran_as
             || unit.kind != blaze_unit_graph::UnitKind::BuildScript
             || wanted.package != unit.name.as_str() || wanted.version != unit.version.as_str()
             || !unit.features.iter().map(|feature| feature.as_str()).eq(wanted.features.iter().copied())
         {
             return failed("build script inputs changed after planning", format_args!("the source inputs of {package} changed before execution"), true);
         }
-        // A prior command may have needed a binary. Never let a source refusal
-        // execute an unchecked files-index hit (it does not bind build-deps).
+        // Revalidate the exact binary selected before resuming this job.
         if let Admission::Resumed(_, expected) = job.admission {
             match crate::script_modules::lookup_digest(&shared.store, &wanted, shared.producer_id) {
                 Ok(Some(digest)) if crate::script_modules::module_out(&digest) == expected => false,
                 Ok(Some(_)) | Ok(None) => return failed("build script changed after admission", format_args!("the admitted module of {package} changed before execution"), true),
                 Err(error) => return failed("cannot validate admitted build script", format_args!("the build script of {package}: {error}"), true),
             }
-        } else if wanted.allows_files_lookup() {
-            match crate::script_modules::lookup_digest(&shared.store, &wanted, shared.producer_id) {
-                Ok(Some(_)) => false,
-                Ok(None) => true,
-                Err(error) => return failed("cannot validate build script", format_args!("the build script of {package}: {error}"), true),
-            }
+        } else if matches!(job.admission, Admission::NeedsNative(_))
+            || !given.is_empty() || !unit.deps.is_empty() || unit.links.is_some() || unit.root.as_str() != "build.rs"
+        {
+            return Ran::NeedsModule;
         } else {
-            match script_unit::module_of_native_files(
-                &shared.store, wanted.package, wanted.version, wanted.features, crate::graph::TRIPLE,
-                wanted.files, Some(shared.producer_id),
-            ) {
-                Ok(Some(_)) => return Ran::NeedsModule,
-                Ok(None) => true,
-                Err(error) => return failed("cannot look up build script", format_args!("the build script of {package}: {error}"), true),
-            }
+            // Always isolate the attempt, even if a previous command published
+            // a binary. Only Resumed can execute it with verified inputs.
+            true
         }
     } else {
         false
     };
-    let can_skip_clang_shelf = source_miss || blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
-        &shared.store,
-        graph,
-        job.script,
-        crate::graph::TRIPLE,
-        files_digest.as_deref(),
-        Some(shared.producer_id),
-        alloc,
-    );
-    drop(placement);
-    let native_run = match runner {
-        Runner::Native { .. } => match job.probes.native_run_for_script(&cx.span("script: initialize shared runner"), job.workers, can_skip_clang_shelf) {
-            // No SDK: a function of the run's key, which holds "no SDK" ([`Shared::no_sdk`]), so
-            // filed. An SDK and the setting still refused (its shelf, its fact shim): a fact of the
-            // machine no key holds yet, so a hole, asked again next command.
-            Err(why) => return failed("a native build script with no native setting", format_args!("the build script of {package} runs native (D112): {why}"), !shared.no_sdk),
-            Ok(native) => Some(native),
-        },
-    };
-    let native = native_run.as_deref().map(SharedNativeRun::setting);
     let script_target = match job.side {
         Side::Target => shared.target.as_str(),
         Side::Macro => crate::graph::TRIPLE,
-    };
-    let source_root = if source_miss {
-        match source_lookup_root(&shared.store) {
-            Ok(path) => Some(path),
-            Err(error) => return failed("cannot isolate source build script", format_args!("the build script of {package}: {error}"), true),
-        }
-    } else {
-        None
-    };
-    let setting = Setting {
-        store: source_root.as_deref().unwrap_or(shared.store.as_path()),
-        // Target-side build scripts see the requested `--target` triple in `TARGET` and
-        // `CARGO_CFG_TARGET_*`, while host/macro-side build scripts keep the host triple.
-        target: script_target,
-        host: crate::graph::TRIPLE,
-        table: Arc::clone(&shared.table),
-        // Blaze's own front-end probe checker + CAS `<store>/probes/` record store (Issue #2909):
-        // fast pinned table answers first, any other `autocfg` / `build.rs` probe is checked by
-        // Blaze's front end (ZERO `rustc`).
-        probes: shared.probes.as_ref().map(blaze_own::Share::share),
-        c_probes: Some(shared.c_probes.with_cx(&cx)),
-        c_mode: C_MODE,
-        mode: MODE,
-        native,
-        spawn_setting: Arc::clone(&shared.spawn),
-        files_digest: files_digest.as_deref(),
-        deps_digest: job.deps_digest,
-        producer: Some(shared.producer_id),
     };
     // A macro-side run is made with its row's cfg; a target-side run with the graph's, which its
     // row copies.
@@ -2688,16 +2672,89 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     // its error (`ScriptError`), so no read list makes it stand, and standing on its drive inputs
     // alone would keep it failed past the edit that fixes it (rule 21).
     let failed_hole = is_checkout && matches!(job.checkout, CheckoutReads::Kept { .. });
-    let outputs = {
-        let _span = cx.span("script: outputs_given");
-        script_unit::outputs_given(&shared.runtime, &setting, graph, job.script, side_cfg.as_ref().map(|atoms| atoms.as_slice()), tree, root, &given, alloc)
-    };
-    let ran = match outputs {
-        Ok(ran) => ran,
-        Err(error) if matches!(job.admission, Admission::Source(_)) && crate::script_modules::needs_native(&error) => return Ran::NeedsModule,
-        Err(error) => {
-            let hole = failed_hole || error.is_host_environment_failure();
-            return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), hole);
+    let mut c_probes = None;
+    let ran = if try_source {
+        drop(placement);
+        let inputs = blaze_proc_macro::native_unit::SourceInputs {
+            target: script_target, host: crate::graph::TRIPLE, c_mode: C_MODE,
+            spawn: &shared.spawn, deadline: blaze_proc_macro::native_setting::NATIVE_RUN_DEADLINE,
+        };
+        match blaze_proc_macro::native_unit::source_outputs(
+            inputs, graph, job.script, side_cfg.as_ref().map(|atoms| atoms.as_slice()), &tree, &root, alloc,
+        ) {
+            blaze_proc_macro::patches::inproc_eval::InprocOutcome::Done(run) => run,
+            blaze_proc_macro::patches::inproc_eval::InprocOutcome::Bail(_) => return Ran::NeedsModule,
+        }
+    } else {
+        let table = match job.native_table {
+            Some(Ok(table)) => Arc::clone(table),
+            Some(Err(words)) => return failed_text("cannot open native script probes", words, true),
+            None => return failed_text("invalid script admission", "missing native probe table", true),
+        };
+        // Only a native job can issue compiler probes. Keep its C answerer
+        // through read validation, including after a source refusal.
+        let answerer = match job.probes.c_probes(&cx) {
+            Ok(Some(answerer)) => answerer,
+            Ok(None) => return failed_text("cannot open native script probes", "missing home for C probes", true),
+            Err(why) => return failed("cannot open native script probes", format_args!("{why}"), true),
+        };
+        let probes = match job.probes.rustc_probes(&cx, None) {
+            Ok(Some(probes)) => Some(probes),
+            Ok(None) => return failed_text("cannot open native script probes", "missing home for rustc probes", true),
+            Err(why) => return failed("cannot open native script probes", format_args!("{why}"), true),
+        };
+        let can_skip_clang_shelf = blaze_proc_macro::native_unit::script_can_skip_clang_shelf(
+            &shared.store,
+            graph,
+            job.script,
+            crate::graph::TRIPLE,
+            blaze_proc_macro::script_unit::NativeInputs {
+                files: files_digest.as_deref(), build_deps: job.deps_digest, producer: shared.producer_id,
+            },
+            alloc,
+        );
+        drop(placement);
+        let native_run = match runner {
+            Runner::Native { .. } => match job.probes.native_run_for_script(&cx.span("script: initialize shared runner"), job.workers, can_skip_clang_shelf) {
+                // No SDK: a function of the run's key, which holds "no SDK" ([`Shared::no_sdk`]), so
+                // filed. An SDK and the setting still refused (its shelf, its fact shim): a fact of the
+                // machine no key holds yet, so a hole, asked again next command.
+                Err(why) => return failed("a native build script with no native setting", format_args!("the build script of {package} runs native (D112): {why}"), !shared.no_sdk),
+                Ok(native) => Some(native),
+            },
+        };
+        let native = native_run.as_deref().map(SharedNativeRun::setting);
+        let setting = Setting {
+            store: &shared.store,
+            // Target-side build scripts see the requested `--target` triple in `TARGET` and
+            // `CARGO_CFG_TARGET_*`, while host/macro-side build scripts keep the host triple.
+            target: script_target,
+            host: crate::graph::TRIPLE,
+            table,
+            // Blaze's own front-end probe checker + CAS `<store>/probes/` record store (Issue #2909):
+            // fast pinned table answers first, any other `autocfg` / `build.rs` probe is checked by
+            // Blaze's front end (ZERO `rustc`).
+            probes,
+            c_probes: Some(answerer.with_cx(&cx)),
+            c_mode: C_MODE,
+            mode: MODE,
+            native,
+            spawn_setting: Arc::clone(&shared.spawn),
+            files_digest: files_digest.as_deref(),
+            deps_digest: job.deps_digest,
+            producer: Some(shared.producer_id),
+        };
+        c_probes = Some(answerer);
+        let outputs = {
+            let _span = cx.span("script: outputs_given");
+            script_unit::outputs_given(&shared.runtime, &setting, graph, job.script, side_cfg.as_ref().map(|atoms| atoms.as_slice()), tree, root, &given, alloc)
+        };
+        match outputs {
+            Ok(ran) => ran,
+            Err(error) => {
+                let hole = failed_hole || error.is_host_environment_failure();
+                return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), hole);
+            }
         }
     };
     if let Some(Err(why)) = shared.linux_sysroot.map(|linux| linux.verify_unchanged(crate::graph::TRIPLE, alloc)) {
@@ -2731,7 +2788,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     // dependent. Under [`CheckoutReads::Hole`] every read of the checkout is a hole: its outputs
     // serve nothing and it runs again next command.
     match job.checkout {
-        CheckoutReads::Kept { plant, status } => match admit_reads_with_probes(&ran.reads, ran_as, &shared.spawn, shared.c_probes.ready(), checkout_prefix, plant, status, checkout, alloc) {
+        CheckoutReads::Kept { plant, status } => match admit_reads_with_probes(&ran.reads, ran_as, &shared.spawn, c_probes.as_ref().and_then(|answerer| answerer.ready()), checkout_prefix, plant, status, checkout, alloc) {
             Ok(()) => {
                 for read in checkout.iter() {
                     reads.push((read.name(), read.answer));
@@ -2748,7 +2805,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         },
         // No cells planned: a hole.
         CheckoutReads::Hole => {
-            if is_checkout && let Some(read) = ran.reads.first() {
+            if let Some(read) = ran.reads.first().filter(|_| is_checkout) {
                 return failed(
                     "a member's build script read a checkout file the drive cannot name yet",
                     format_args!("the build script of {package} read `{}` of the checkout: a read of a checkout file is not a drive read on this path (engine_script_reads.rs keeps them on the engine's), so its outputs are not kept; it runs again next command", read.subject),
@@ -2762,7 +2819,8 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     for producer in job.producers.iter() {
         reads.push((producer.name, producer.out));
     }
-    outputs_record(job.name, &reads[..], ran_as, &ran.outputs, &package)
+    let record = outputs_record(job.name, &reads[..], ran_as, &ran.outputs, &package);
+    if try_source { record.fast_path() } else { record }
 }
 
 /// Package files in a fetched tree stand on the lock. A checkout read needs a cell.

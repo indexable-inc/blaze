@@ -73,9 +73,8 @@ pub struct Setting<'s> {
     pub deps_digest: Option<&'s str>,
     /// Canonical 64-hex `ProducerId<Scripts>` digest of the `blaze` compiler for matching
     /// self-compiled native build-script binaries (`builder blaze-native`, Issue #3075, Rule 21).
-    /// `Some(hex)` requires `builder blaze-native` records to carry `producer <hex>` (refusing
-    /// stale untagged or older-producer self-compiled modules) while still accepting untagged
-    /// bootstrap/test fixtures; `None` matches only untagged records.
+    /// `Some(hex)` binds native execution to that producer and its exact files and
+    /// build-dependency digests. `None` matches only untagged records.
     pub producer: Option<&'s str>,
 }
 
@@ -228,6 +227,42 @@ pub fn module_of_native_files(
     Ok(None)
 }
 
+/// The inputs fixed by the native module compiler. Absence of a digest is
+/// significant, including for a script that lost its last build dependency.
+#[derive(Clone, Copy)]
+pub struct NativeInputs<'s> {
+    pub files: Option<&'s str>,
+    pub build_deps: Option<&'s str>,
+    pub producer: &'s str,
+}
+
+/// Select by the full native identity before checking for ambiguity. Return
+/// the matched text so the binary reader can detect a concurrent replacement.
+pub fn module_of_native_inputs(
+    store: &Path,
+    name: &str,
+    version: &str,
+    features: &[&str],
+    host: &str,
+    inputs: NativeInputs<'_>,
+) -> Result<Option<(PathBuf, String)>, ModuleLookupError> {
+    select_module(store, name, version, features, Some(host), ModuleFilter::Native(inputs))
+}
+
+pub(crate) fn module_for_setting(
+    setting: &Setting<'_>,
+    name: &str,
+    version: &str,
+    features: &[&str],
+) -> Result<Option<PathBuf>, ModuleLookupError> {
+    let Some(producer) = setting.producer else {
+        return module_of_native_files(setting.store, name, version, features, setting.host, setting.files_digest, None);
+    };
+    let inputs = NativeInputs { files: setting.files_digest, build_deps: setting.deps_digest, producer };
+    let found = module_of_native_inputs(setting.store, name, version, features, setting.host, inputs)?;
+    Ok(found.map(|(dir, _)| dir))
+}
+
 /// Dependency keys require a digest for every checkout package in the build closure.
 #[derive(Debug)]
 pub enum DepsDigestError<E = &'static str> {
@@ -302,13 +337,14 @@ impl<'g, 'u> ScriptClosureSource<'g, 'u> {
 fn push_unit_deps(active_graph: &UnitGraph<'_>, u: &Unit<'_>, visited: &mut [bool], stack: &mut CapVec<UnitId>) using alloc: Alloc<'_> {
     for dep in u.deps.iter() {
         let idx = dep.unit.index();
-        if active_graph
+        if !active_graph
             .units
             .get(idx)
             .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
-            && let Some(slot) = visited.get_mut(idx)
-            && !*slot
         {
+            continue;
+        }
+        if let Some(slot) = visited.get_mut(idx).filter(|slot| !**slot) {
             *slot = true;
             stack.push(dep.unit);
         }
@@ -415,14 +451,9 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
                         }
                     }
                 }
-                if exact_count == 1
-                    && let Some(uid) = exact_uid
-                {
+                if let Some(uid) = exact_uid.filter(|_| exact_count == 1) {
                     ScriptClosureSource::WasmExact { graph: wg, root: uid }
-                } else if exact_count == 0
-                    && superset_count == 1
-                    && let Some(uid) = superset_uid
-                {
+                } else if let Some(uid) = superset_uid.filter(|_| exact_count == 0 && superset_count == 1) {
                     ScriptClosureSource::WasmSuperset { graph: wg, root: uid }
                 } else {
                     ScriptClosureSource::HostFallback { graph, root: script }
@@ -471,9 +502,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
         }
 
         let mut lines = Scratch::new();
-        if source.has_extra_wasm_root_feats()
-            && let Some(active_root_unit) = active_root_unit
-        {
+        if let Some(active_root_unit) = active_root_unit.filter(|_| source.has_extra_wasm_root_feats()) {
             let root_feats = sorted_unit_features(active_root_unit);
             let mut row = guard(CapString::from_str("root-wasm-features "), scratch_alloc);
             for (i, f) in root_feats.iter().enumerate() {
@@ -488,13 +517,12 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
             let Some(u) = active_graph.units.get(uid.index()) else { continue };
             let pkg = package(u.package)?;
             push_unit_deps(active_graph, u, &mut visited, &mut stack);
-            if let Some(dep_bs) = u.build_script
-                && let Some(slot) = visited.get_mut(dep_bs.index())
-                && !*slot
-            {
-                *slot = true;
-                if let Some(bs_unit) = active_graph.units.get(dep_bs.index()) {
-                    push_unit_deps(active_graph, bs_unit, &mut visited, &mut stack);
+            if let Some(dep_bs) = u.build_script {
+                if let Some(slot) = visited.get_mut(dep_bs.index()).filter(|slot| !**slot) {
+                    *slot = true;
+                    if let Some(bs_unit) = active_graph.units.get(dep_bs.index()) {
+                        push_unit_deps(active_graph, bs_unit, &mut visited, &mut stack);
+                    }
                 }
             }
             if !source.is_wasm() {
@@ -603,19 +631,15 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
     for entry in std::fs::read_dir(pkg_dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if let Some(s) = name.to_str()
-            && (s.ends_with(".rs") || s.ends_with(".bl"))
-            && entry.file_type()?.is_file()
-        {
+        let Some(s) = name.to_str() else { continue };
+        if (s.ends_with(".rs") || s.ends_with(".bl")) && entry.file_type()?.is_file() {
             add_path(s);
         }
     }
     let script_rel = script_root.trim_start_matches("./");
-    if let Some((parent, _)) = script_rel.rsplit_once('/')
-        && !parent.is_empty()
-        && parent != "src"
-        && !parent.starts_with("src/")
-    {
+    if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|&(parent, _)| {
+        !parent.is_empty() && parent != "src" && !parent.starts_with("src/")
+    }) {
         let mut stack = vec![parent.to_owned()];
         while let Some(dir_rel) = stack.pop() {
             let full_dir = pkg_dir.join(&dir_rel);
@@ -764,12 +788,34 @@ fn module_where(
     deps: Option<&str>,
     producer: Option<&str>,
 ) -> Result<Option<PathBuf>, ModuleLookupError> {
+    let filter = ModuleFilter::Index { files, deps, producer };
+    Ok(select_module(store, name, version, features, host, filter)?.map(|(dir, _)| dir))
+}
+
+#[derive(Clone, Copy)]
+enum ModuleFilter<'s> {
+    Index { files: Option<&'s str>, deps: Option<&'s str>, producer: Option<&'s str> },
+    Native(NativeInputs<'s>),
+}
+
+fn select_module(
+    store: &Path,
+    name: &str,
+    version: &str,
+    features: &[&str],
+    host: Option<&str>,
+    filter: ModuleFilter<'_>,
+) -> Result<Option<(PathBuf, String)>, ModuleLookupError> {
+    let (files, deps, producer) = match filter {
+        ModuleFilter::Index { files, deps, producer } => (files, deps, producer),
+        ModuleFilter::Native(inputs) => (inputs.files, None, Some(inputs.producer)),
+    };
     let mut sorted = features.to_vec();
     sorted.sort_unstable();
     let lines = [format!("name {name}"), format!("version {version}"), format!("features {}", sorted.join(","))];
 
-    let mut exact_matches: Vec<PathBuf> = Vec::new();
-    let mut fallback_matches: Vec<PathBuf> = Vec::new();
+    let mut exact_matches = Vec::new();
+    let mut fallback_matches = Vec::new();
 
     for (dir, identity) in records(store)? {
         let first_line = identity.lines().next();
@@ -784,17 +830,30 @@ fn module_where(
         {
             continue;
         }
+        if let ModuleFilter::Native(inputs) = filter {
+            for prefix in ["name ", "version ", "features ", "target ", "files ", "build-deps ", PRODUCED_ID_PREFIX] {
+                if identity.lines().filter(|line| line.starts_with(prefix)).nth(1).is_some() {
+                    return Err(ModuleLookupError::Identity {
+                        path: dir.join("identity"),
+                        error: std::io::Error::new(std::io::ErrorKind::InvalidData, format!("duplicate {prefix}line")),
+                    });
+                }
+            }
+            if !fits("build-deps ", inputs.build_deps) || !fits(PRODUCED_ID_PREFIX, Some(inputs.producer)) {
+                continue;
+            }
+        }
         let record_producer = identity.lines().find_map(|l| l.strip_prefix(PRODUCED_ID_PREFIX));
         let is_self_compiled = identity.lines().any(|l| l == NATIVE_SELF_LINE);
         match (producer, record_producer) {
-            (Some(want), Some(got)) if got == want => exact_matches.push(dir),
+            (Some(want), Some(got)) if got == want => exact_matches.push((dir, identity)),
             (Some(_), Some(_)) => {}
             (Some(_), None) if is_self_compiled => {
                 // Reject legacy pre-fix self-compiled `builder blaze-native` records lacking a
                 // `producer <hex>` line so upgraded `blaze` binaries always recompile cleanly.
             }
-            (Some(_), None) => fallback_matches.push(dir),
-            (None, None) => exact_matches.push(dir),
+            (Some(_), None) => fallback_matches.push((dir, identity)),
+            (None, None) => exact_matches.push((dir, identity)),
             (None, Some(_)) => {}
         }
     }
@@ -803,7 +862,7 @@ fn module_where(
     let mut iter = chosen.into_iter();
     let Some(first) = iter.next() else { return Ok(None) };
     match iter.next() {
-        Some(second) => Err(ModuleLookupError::Ambiguous { first, second }),
+        Some(second) => Err(ModuleLookupError::Ambiguous { first: first.0, second: second.0 }),
         None => Ok(Some(first)),
     }
 }
@@ -895,21 +954,13 @@ pub fn prepare_viewing_on<'a>(
     let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package.clone() })?;
     let serves = &graph.units[serves.index()];
     let features: Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
-    let module = module_of_native_files(
-        setting.store,
-        unit.name.as_str(),
-        unit.version.as_str(),
-        &features,
-        setting.host,
-        setting.files_digest,
-        setting.producer,
-    )
-    .map_err(UnitScriptError::Lookup)?
-    .ok_or_else(|| UnitScriptError::NoModule {
-        package: package.clone(),
-        features: features.iter().map(|f| (*f).to_owned()).collect(),
-        store: setting.store.to_owned(),
-    })?;
+    let module = module_for_setting(setting, unit.name.as_str(), unit.version.as_str(), &features)
+        .map_err(UnitScriptError::Lookup)?
+        .ok_or_else(|| UnitScriptError::NoModule {
+            package: package.clone(),
+            features: features.iter().map(|f| (*f).to_owned()).collect(),
+            store: setting.store.to_owned(),
+        })?;
     let path = module.join("script.bin");
     let loaded = runtime.load_path(&package, &path).map_err(UnitScriptError::Script)?;
     let facts = PackageFacts {
@@ -1486,7 +1537,7 @@ mod tests {
         assert_eq!(
             super::module_of_native_files(&store, "local-pkg", "0.1.0", &[], host, Some(files_hex), Some(prod_a))
                 .expect("lookup path prod_a"),
-            Some(path_a)
+            Some(path_a.clone())
         );
         assert_eq!(
             super::module_of_native_files(&store, "local-pkg", "0.1.0", &[], host, Some(files_hex), Some(prod_b))
@@ -1494,6 +1545,19 @@ mod tests {
             None,
             "path-package build script under prod_a must not be reused by prod_b"
         );
+
+        // Exact admission resolves distinct build closures before ambiguity.
+        let other = store.join("build-script/modules/path-prod-a-other-deps");
+        fs::create_dir_all(&other).expect("create second closure");
+        let identity = fs::read_to_string(path_a.join("identity")).expect("read path identity");
+        fs::write(other.join("identity"), format!("{identity}build-deps {prod_b}\n")).expect("write second closure");
+        let exact = |build_deps: Option<&str>| super::module_of_native_inputs(
+            &store, "local-pkg", "0.1.0", &[], host,
+            super::NativeInputs { files: Some(files_hex), build_deps, producer: prod_a },
+        ).expect("lookup closure").map(|(dir, _)| dir);
+        assert_eq!(exact(None), Some(path_a));
+        assert_eq!(exact(Some(prod_b)), Some(other));
+        assert_eq!(exact(Some(prod_c)), None);
 
         // 4. Untagged bootstrap fixture (`builder bootstrap`) is accepted by `prod_c` when no
         //    exact `prod_c` record exists, yet yields to exact `prod_a` without `Ambiguous`.
@@ -1507,6 +1571,10 @@ mod tests {
             ),
         )
         .expect("write boot_dir");
+        assert!(super::module_of_native_inputs(
+            &store, "serde", "1.0.219", &["default", "std"], host,
+            super::NativeInputs { files: None, build_deps: None, producer: prod_c },
+        ).expect("lookup exact producer").is_none());
         assert_eq!(
             super::module_of_native(&store, "serde", "1.0.219", &["default", "std"], host, Some(prod_c))
                 .expect("prod_c falls back to bootstrap fixture"),

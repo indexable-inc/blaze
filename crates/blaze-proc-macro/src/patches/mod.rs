@@ -89,6 +89,7 @@ const fn entry(
 
 // Rows give a major version and inclusive (minor, patch) bounds in SemverRange::matches order.
 pub const PATCH_REGISTRY: &[PatchEntry] = &[
+    entry(PatchKind::ProcMacro, "multiversion_no_op", &[], 1, (0, 0), (0, Some(0)), &["multiversion"]),
     entry(PatchKind::ProcMacro, "serde_derive", &[], 1, (0, 100), (0, Some(299)), &["Serialize", "Deserialize"]),
     entry(PatchKind::ProcMacro, "thiserror-impl", &[], 1, (0, 0), (0, Some(99)), &["Error"]),
     entry(PatchKind::ProcMacro, "thiserror-impl", &[], 2, (0, 0), (0, Some(99)), &["Error"]),
@@ -105,6 +106,10 @@ pub const PATCH_REGISTRY: &[PatchEntry] = &[
     entry(PatchKind::ProcMacro, "tracing-attributes", &[], 0, (1, 20), (1, Some(99)), &["instrument"]),
     entry(PatchKind::ProcMacro, "async-trait", &[], 0, (1, 50), (1, Some(99)), &["async_trait"]),
     entry(PatchKind::ProcMacro, "pin-project-internal", &[], 1, (1, 0), (1, Some(13)), &["pin_project"]),
+    entry(PatchKind::BuildScript, "crossbeam-deque", &[], 0, (8, 8), (8, Some(8)), &["crossbeam_sanitize_thread"]),
+    entry(PatchKind::BuildScript, "crossbeam-epoch", &[], 0, (9, 21), (9, Some(21)), &["crossbeam_sanitize_thread"]),
+    entry(PatchKind::BuildScript, "zmij", &[], 1, (0, 23), (0, Some(23)), &["exhaustive", "opt_level", "zmij_no_select_unpredictable"]),
+    entry(PatchKind::BuildScript, "encoding_rs", &[], 0, (8, 44), (8, Some(44)), &["slow_mm_packus_epi16"]),
     entry(PatchKind::BuildScript, "libc", &[], 0, (2, 177), (2, Some(177)), build_scripts::LIBC_177_CFGS),
     entry(PatchKind::BuildScript, "libc", &[], 0, (2, 189), (2, Some(189)), build_scripts::LIBC_189_CFGS),
     entry(PatchKind::BuildScript, "libc", &[], 0, (2, 190), (2, Some(190)), build_scripts::LIBC_190_CFGS),
@@ -143,8 +148,11 @@ pub fn registry_entry(kind: PatchKind, crate_name: &str) -> Option<&'static Patc
     PATCH_REGISTRY.iter().find(|entry| entry.kind == kind && entry.matches_name(crate_name))
 }
 
+/// Eligibility for generic consumer scans. Identity expansion also needs
+/// proof of the macro package itself, which a consumer scan cannot provide.
 pub fn supports_proc_macro_version(crate_name: &str, version: &str) -> bool {
-    proc_macro_version_entry(crate_name, version).is_some()
+    !crate::comptime_patch::is_identity_macro(crate_name)
+        && proc_macro_version_entry(crate_name, version).is_some()
 }
 
 pub(crate) fn proc_macro_version_entry(crate_name: &str, version: &str) -> Option<&'static PatchEntry> {

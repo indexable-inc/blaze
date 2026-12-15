@@ -165,12 +165,12 @@ impl MacroCrate {
                 if let Some(module) = self.published.get() {
                     return Ok(module);
                 }
-                if let (Some(store), ModuleError::Missing { name, version, key }) = (&self.module_store, error)
-                    && let Ok(record) = crate::module::read_module_by_key(store, key.clone(), name, version)
-                {
-                    drop(self.published.set(record));
-                    if let Some(module) = self.published.get() {
-                        return Ok(module);
+                if let (Some(store), ModuleError::Missing { name, version, key }) = (&self.module_store, error) {
+                    if let Ok(record) = crate::module::read_module_by_key(store, key.clone(), name, version) {
+                        drop(self.published.set(record));
+                        if let Some(module) = self.published.get() {
+                            return Ok(module);
+                        }
                     }
                 }
                 Err(error)
@@ -486,7 +486,11 @@ impl<'r> ProcMacros<'r> {
 
     /// Whether the patch is on and holds a patch for `kind` `name` of `macro_crate`.
     fn patched(&self, macro_crate: &MacroCrate, kind: ProcKind, name: &str) -> bool {
-        self.comptime_patch == ComptimePatch::On && crate::comptime_patch::has_patch(&macro_crate.label, kind, name)
+        // A path or git crate can reuse the published name. Its attribute
+        // is not necessarily an identity, so only use the admitted export.
+        self.comptime_patch == ComptimePatch::On
+            && (macro_crate.elided_exports.is_some() || !crate::comptime_patch::is_identity_macro(&macro_crate.label))
+            && crate::comptime_patch::has_patch(&macro_crate.label, kind, name)
     }
 
     /// Calls of patched macros by the route the patch's predicate chose.
@@ -560,11 +564,10 @@ impl<'r> ProcMacros<'r> {
         self.add_crate_in(None, key, name, version, module, None);
     }
 
-    /// Registers synthetic exports after the caller has checked source coverage for this crate.
+    /// Registers synthetic exports after the caller has checked consumer coverage or,
+    /// for the identity attribute, verified the complete package against the audited archive.
     pub fn add_elided_crate(&mut self, key: CrateItemKey, name: &str, version: &str) -> bool {
-        if self.comptime_patch != ComptimePatch::On
-            || !crate::patches::supports_proc_macro_version(name, version)
-        {
+        if self.comptime_patch != ComptimePatch::On || crate::patches::proc_macro_version_entry(name, version).is_none() {
             return false;
         }
         let label = format!("{name} {version}");
@@ -639,10 +642,8 @@ impl<'r> ProcMacros<'r> {
         };
         match krate.resolve_module() {
             Ok(module) => Ok(Some(module.macros.as_slice())),
-            Err(ModuleError::Missing { .. }) if self.comptime_patch == ComptimePatch::On
-                && let Some(exports) = &krate.elided_exports =>
-            {
-                Ok(Some(exports.as_slice()))
+            Err(error @ ModuleError::Missing { .. }) if self.comptime_patch == ComptimePatch::On => {
+                krate.elided_exports.as_deref().map(Some).ok_or(error)
             }
             Err(error) => Err(error),
         }
@@ -674,10 +675,10 @@ impl<'r> ProcMacros<'r> {
         let before = self.runtime.compiles();
         let with = self.crates.iter().filter(|it| it.module.is_ok());
         for (macro_crate, loaded) in with.zip(self.runtime.load_all(&modules, workers)?) {
-            if let Err(error) = loaded
-                && !macro_crate.reported.swap(true, Ordering::Relaxed)
-            {
-                self.report(Finding::Unloadable { krate: macro_crate.label.clone(), error });
+            if let Err(error) = loaded {
+                if !macro_crate.reported.swap(true, Ordering::Relaxed) {
+                    self.report(Finding::Unloadable { krate: macro_crate.label.clone(), error });
+                }
             }
         }
         Ok(self.runtime.compiles() - before)
