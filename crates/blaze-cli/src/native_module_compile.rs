@@ -4864,6 +4864,11 @@ fn compile_unit_in<'a, 'tc: 'a>(
     let mut kept_origins: OwnVec<&'a [(LibKey, &'a [u8])], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_mapped_expansions: OwnVec<Option<&'a [u8]>, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_link_tables: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(unit_order.len(), bump);
+    // The host prefix always identifies the shared toolchain shard. A no_core
+    // root omits it from lookup without reclassifying any crate for caching.
+    let mut providers = OwnVec::with_capacity_in(crates.len(), bump);
+    providers.extend(tc_base..crates.len());
+    let host_count = providers.len();
 
     {
         let scope_frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
@@ -5126,21 +5131,43 @@ fn compile_unit_in<'a, 'tc: 'a>(
                 }
             }
         }
+
+        // unit_order includes helpers used only by dependency proc macros. Stop
+        // at those macros so their private lang items cannot clash with ours.
+        let linked = blaze_ladder::front2::linked::Linked::closure(
+            unit_order.len(), &[0], scope_alloc,
+            |at, link| {
+                for &(_, dep) in crates[at].deps {
+                    if dep < unit_order.len() {
+                        link(dep);
+                    }
+                }
+                Ok::<(), core::convert::Infallible>(())
+            },
+            |at| Ok(kept_proc_macros[at]),
+        )
+        .unwrap_or_else(|never| match never {})
+        .map_err(|why| std::format!("native lang providers: {why}"))?;
+        for at in linked.crates() {
+            let items = items_record::ItemsRecord::from_verified(kept_items_proofs[at], alloc);
+            if items.langs() != 0 || items.may_write_incoherent() {
+                providers.push(at);
+            }
+        }
     }
+    let providers: &'a [usize] = providers.into_bump_slice();
+    let toolchain_crates = &providers[..host_count];
+    let no_core = names_record::NamesRecord::open(kept_names_proofs[0]).crate_root().head().no_core;
+    let lang_crates = if no_core { &providers[host_count..] } else { providers };
 
     let mut keys: OwnVec<CrateItemKey, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut crate_names: OwnVec<&'a str, Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
-    let mut lang_crates: OwnVec<usize, Bump<'a>> = OwnVec::new_in(bump);
-    for (idx, c) in crates.iter().enumerate() {
+    for c in crates.iter() {
         keys.push(c.key);
         crate_names.push(bump.alloc_str(c.name));
-        if idx >= tc_base {
-            lang_crates.push(idx);
-        }
     }
     let keys_slice: &'a [CrateItemKey] = keys.into_bump_slice();
     let crate_names_slice: &'a [&'a str] = crate_names.into_bump_slice();
-    let lang_crates_slice: &'a [usize] = lang_crates.into_bump_slice();
 
     // 4b. Static safety tier classification across all untrusted crates `0..unit_order.len()`
     //     (Rules 9, 73, 74): selects `VerifiedSafe` (in-process fast path), `MemUnsafeOnly`
@@ -5281,7 +5308,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
         records,
         keys_slice,
         crate_names_slice,
-        lang_crates_slice,
+        toolchain_crates,
+        lang_crates,
         shareable_deps.as_slice(),
         shareable_dep_edges.as_slice(),
         unit_order.len(),
@@ -5386,7 +5414,7 @@ struct NativeToolchainBodyIds<'a> {
 
 struct NativeBodyIdsConfig<'c> {
     keys: &'c [CrateItemKey],
-    lang_crates: &'c [usize],
+    toolchain_crates: &'c [usize],
     shareable_deps: &'c [bool],
     /// Direct `(dependent_crate_idx, dependency_crate_idx)` edges among `shareable_deps`.
     shareable_dep_edges: &'c [(usize, usize)],
@@ -5410,7 +5438,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
         Self::new_with_config(
             &NativeBodyIdsConfig {
                 keys,
-                lang_crates,
+                toolchain_crates: lang_crates,
                 shareable_deps: &[],
                 shareable_dep_edges: &[],
                 tc_id,
@@ -5425,7 +5453,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
     fn new_with_config(cfg: &NativeBodyIdsConfig<'_>, alloc: Alloc<'a>) -> Self {
         let NativeBodyIdsConfig {
             keys,
-            lang_crates,
+            toolchain_crates,
             shareable_deps,
             shareable_dep_edges,
             tc_id,
@@ -5438,7 +5466,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
             let mut shareable_keys = crate::guarded::Scratch::new();
             let mut crates = crate::guarded::Scratch::with_capacity(keys.len());
             for (idx, &key) in keys.iter().enumerate() {
-                let is_tc = lang_crates.contains(&idx);
+                let is_tc = toolchain_crates.contains(&idx);
                 let is_dep = !is_tc && shareable_deps.get(idx).copied().unwrap_or(false);
                 let slot = if is_dep {
                     let s = u16::try_from(shareable_keys.len()).unwrap_or(NO_SHAREABLE_SLOT);
@@ -6996,6 +7024,7 @@ fn emit_native_from_records<'a, 'p>(
     records: &'a Records<'a>,
     keys: &'a [CrateItemKey],
     crate_names: &'a [&'a str],
+    toolchain_crates: &'a [usize],
     lang_crates: &'a [usize],
     shareable_deps: &'a [bool],
     shareable_dep_edges: &'a [(usize, usize)],
@@ -7034,7 +7063,7 @@ fn emit_native_from_records<'a, 'p>(
     let ids = NativeToolchainBodyIds::new_with_config(
         &NativeBodyIdsConfig {
             keys,
-            lang_crates,
+            toolchain_crates,
             shareable_deps,
             shareable_dep_edges,
             tc_id,
@@ -7187,7 +7216,7 @@ fn emit_native_from_records<'a, 'p>(
         heap,
     };
 
-    let cache_path = native_code_cache_path(store, &ids.producers_digest, keys, lang_crates);
+    let cache_path = native_code_cache_path(store, &ids.producers_digest, keys, toolchain_crates);
     if wave.toolchain.load_shard_from_disk_once(CodeShard::Toolchain, &cache_path)? {
         wave.compile_gate().mark_warmed();
     }
@@ -7196,7 +7225,7 @@ fn emit_native_from_records<'a, 'p>(
         crate::guarded::Scratch::with_capacity(ids.shareable_keys.len())
     };
     for &dep_key in ids.shareable_keys.iter() {
-        let path = native_dep_code_cache_path(store, &ids.producers_digest, mode, keys, lang_crates, dep_key);
+        let path = native_dep_code_cache_path(store, &ids.producers_digest, mode, keys, toolchain_crates, dep_key);
         overlay.load_shard_from_disk_once(CodeShard::Dep(dep_key), &path)?;
         with alloc = alloc { dep_shard_paths.push((dep_key, path)); }
     }
@@ -9434,7 +9463,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         let ids_for = |keys: &[CrateItemKey]| NativeToolchainBodyIds::new_with_config(
             &super::NativeBodyIdsConfig {
                 keys,
-                lang_crates: &lang_crates,
+                toolchain_crates: &lang_crates,
                 shareable_deps: &shareable_flags,
                 shareable_dep_edges: &dep_edges,
                 tc_id: blaze_toolchain::PINNED,

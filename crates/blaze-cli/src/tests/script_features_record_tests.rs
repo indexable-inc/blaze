@@ -24,9 +24,9 @@ use std::vec::Vec as StdVec;
 use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::testing::{TestArena, TestArenaOpts};
-use blaze_own::{Alloc, CollectIn as _};
+use blaze_own::Alloc;
 use blaze_toolchain::{Shelf, ToolchainId};
-use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitGraph, UnitKind};
+use blaze_unit_graph::{CfgAtom, Resolver, Scratch, Text, Unit, UnitGraph, UnitKind};
 use blaze_world::lib_features_record::FeatureRecords;
 use blaze_world::{Packages, Place, Side, Tree, World, WorldError};
 use edition::{Edition as Syntax, PackageEdition};
@@ -85,10 +85,10 @@ fn hello<'a>() -> (Lock<'a>, UnitGraph<'a>) using alloc: Alloc<'a> {
     let text = "version = 4\n\n[[package]]\nname = \"hello\"\nversion = \"0.1.0\"\n";
     let lock = Lock::read(text.as_bytes(), alloc).expect("the lock reads");
     let s = |text: &str| Text::from_str_in(text, alloc);
-    let cfg = [
+    let cfg = Scratch::from_iter([
         CfgAtom::pair("target_os", "macos", alloc),
         CfgAtom::flag("unix", alloc),
-    ].into_iter().collect_in(alloc);
+    ]);
     let member = Unit {
         package: lock.named("hello").next().expect("in the lock"),
         name: s("hello"),
@@ -99,17 +99,17 @@ fn hello<'a>() -> (Lock<'a>, UnitGraph<'a>) using alloc: Alloc<'a> {
         edition: PackageEdition { syntax: Syntax::Edition2021, blaze: None },
         crate_name: s("hello"),
         root: s("src/lib.rs"),
-        features: core::iter::empty().collect_in(alloc),
+        features: Scratch::from_iter([]),
         cfg,
-        deps: core::iter::empty().collect_in(alloc),
+        deps: Scratch::from_iter([]),
         build_script: None,
         links: None,
     };
     let graph = UnitGraph {
-        units: core::iter::once(member).collect_in(alloc),
+        units: Scratch::from_iter([member]),
         resolver: Resolver::V2,
-        meta: core::iter::empty().collect_in(alloc),
-        left_out: core::iter::empty().collect_in(alloc),
+        meta: Scratch::from_iter([]),
+        left_out: Scratch::from_iter([]),
     };
     (lock, graph)
 }
@@ -163,7 +163,7 @@ fn the_second_command_reads_the_library_features_record_and_never_walks() {
     let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
     write(&io, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     write(&io, "src/lib.rs", "pub fn f() -> u8 {\n    1\n}\n");
-    let arena = TestArena::new(TestArenaOpts { .. });
+    let arena = TestArena::new(TestArenaOpts { chunk: 16 << 10 });
     let (lock, graph) = with alloc = arena.arena().alloc() { hello() };
     let (toolchain, files) = blaze_world::fixture::shelf(TRIPLE, STAGED_STD, TARGET_CFG, a());
     let mut shelf = Memory(files.into_iter().collect());

@@ -11,12 +11,11 @@
 //! The waits bounded by time read the caller's clock, handed in as `now` (rule 75): a
 //! monotonic reading as a length since any fixed start, the shape of blaze-core's
 //! `wait::Clock::now`. [`SpinWait::within`] and [`busy`] read the system's monotonic clock
-//! themselves (blaze-sys's `clock_gettime`) and are deprecated for [`SpinWait::within_on`] and
-//! [`busy_on`].
+//! themselves through blaze-sys and are deprecated for [`SpinWait::within_on`] and [`busy_on`].
 //!
-//! Yielding the thread is blaze-sys's `sched_yield` on unix, `SwitchToThread` on Windows (or
-//! blaze-check's schedule point). Any other non-wasm target is refused at compile time, naming
-//! what is missing (no fallback to a spin that never yields).
+//! A yield uses blaze-sys's `sched_yield` on Unix, `SwitchToThread` on Windows, or blaze-check's
+//! schedule point. On native macOS, [`SpinWait::until`] backs off with a short sleep after spinning.
+//! Other non-wasm targets are refused at compile time, naming what is missing.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -96,7 +95,12 @@ const YIELDS: u32 = 10;
 
 /// Rounds of [`SpinWait::until`] before it gives up: seconds of yields, far past any step it
 /// is for.
+#[cfg(any(blaze_check, mblaze, not(target_os = "macos")))]
 const LIMIT: u32 = 1 << 24;
+
+/// Over two seconds of requested sleeps alone, before scheduling delays.
+#[cfg(all(not(blaze_check), not(mblaze), target_os = "macos"))]
+const LIMIT: u32 = 1 << 21;
 
 /// A bounded back-off for one wait.
 #[derive(Default)]
@@ -111,10 +115,6 @@ impl SpinWait {
 
     /// One more round: `false` once the wait has spun and yielded its bound, when the caller
     /// should park on something that wakes it.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the one bounded spin, which the ban points every other spin to"
-    )]
     pub fn spin(&mut self) -> bool {
         if self.round >= SPINS + YIELDS {
             return false;
@@ -139,10 +139,6 @@ impl SpinWait {
     /// One more round of spinning, never yielding, the rounds doubling to the longest: for a
     /// spin its caller caps by the clock (a window after a wake, in which what it waits for is
     /// likely), which then parks on something that wakes it.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the one bounded spin, which the ban points every other spin to"
-    )]
     pub fn relax(&mut self) {
         let round = self.round.min(SPINS - 1);
         for _ in 0..1u32 << round {
@@ -163,7 +159,17 @@ impl SpinWait {
                 rounds < LIMIT,
                 "a wait for {what} spun and yielded {LIMIT} rounds: the step it waits for is stuck"
             );
-            if !spin.spin() {
+            if !spin.pause() {
+                // blaze-sys's Darwin cold table validates the sched_yield name on every call.
+                // Use the direct sleep binding here only. The C99 bridge has sched_yield
+                // alone, and blaze-check needs its schedule point on every round.
+                #[cfg(all(not(blaze_check), not(mblaze), target_os = "macos"))]
+                match blaze_sys::posix::io::nanosleep(blaze_sys::Timespec { sec: 0, nsec: 1_000 }) {
+                    // A signal ends this round early. Recheck the predicate.
+                    Ok(()) | Err(blaze_sys::Errno::Intr) => {}
+                    Err(errno) => panic!("blaze-spin: nanosleep failed while waiting for {what} ({errno:?})"),
+                }
+                #[cfg(any(blaze_check, mblaze, not(target_os = "macos")))]
                 yield_thread();
             }
         }
@@ -217,4 +223,16 @@ pub fn busy_on(until: Duration, mut now: impl FnMut() -> Duration) {
 pub fn busy(long: Duration) {
     let start = monotonic();
     busy_on(long, || monotonic().saturating_sub(start));
+}
+
+#[cfg(test)]
+#[test]
+fn ready_waits_stop_at_the_first_success() {
+    let mut probes = 0;
+    SpinWait::until("ready", || {
+        probes += 1;
+        true
+    });
+    assert_eq!(probes, 1);
+    SpinWait::within_on("ready", Duration::ZERO, || panic!("ready wait read the clock"), || true);
 }

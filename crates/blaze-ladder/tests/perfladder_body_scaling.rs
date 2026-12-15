@@ -12,7 +12,7 @@ use blaze_ladder::front2::body::CrateBodyScopes;
 use blaze_ladder::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet, impl_tables_out, write_impl_tables};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
 use blaze_mem::{Frame, SharedBump, Tag};
-use blaze_own::{Arena, Erased};
+use blaze_own::{Arena, Box as ArenaBox, DropWith, Erased};
 use blaze_scope::GuardedVec;
 use blaze_scope::body_scope::{body_scope_key, body_scope_key_from_parts};
 use blaze_scope::graph::Sysroot;
@@ -106,7 +106,8 @@ fn hashed_bytes(n: usize) -> u64 {
     let erased = Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let names = &*bump.alloc_val(resolve_crates(&[input], Sysroot::default(), &modules, &modules, bump).expect("resolve"));
+    let solved = resolve_crates(&[input], Sysroot::default(), &modules, &modules, bump).expect("resolve");
+    let names = &*ArenaBox::into_bump_ref(ArenaBox::new_in(solved, bump));
     let krate = names.krate(0);
     let bytes = held_bodies_record::write(krate, alloc).expect("held bodies");
     let held = HeldBodiesRecord::open(VerifiedHeldBodies::check(aligned(&bytes, bump)).expect("verify held bodies"));
@@ -125,12 +126,13 @@ fn hashed_bytes(n: usize) -> u64 {
     let tables = write_impl_tables(names, 0, &[row], alloc).expect("file impl");
     let mut shelf = ImplShelf::new(ImplShelfOpts {});
     shelf.put(input.key, &tables.records).expect("shared shelf");
+    let table_id = impl_tables_out(&tables.records);
+    tables.records.drop_with(alloc);
 
     let arena = Box::new(SharedBump::new(16 << 20, Tag::Nameres).expect("group"));
     let scopes = CrateBodyScopes::default();
     let mut reads = vec![0usize; krate.files.len()];
     let snapshot = OnceLock::new();
-    let table_id = impl_tables_out(&tables.records);
     let keys = [input.key];
     let cx = Io::sim(1).cx(Duration::MAX, 1 << 20).expect("meter");
     // Freeze the worker contribution so only the calling thread's byte count advances.
@@ -155,7 +157,8 @@ fn hashed_bytes(n: usize) -> u64 {
         let g = storage.handle();
         let view = &*reader.alloc(TableSet::lent(&shelf, g));
         let log = reader.alloc(Log::new(&["demo"], g));
-        let records = reader.alloc(Records::new(&keys, &load, log, &reader, g));
+        let records = Records::new(&keys, &load, log, &reader, g);
+        let records = ArenaBox::into_bump_ref(ArenaBox::new_in(records, &reader));
         records.share_solver_snapshot(view, &snapshot);
         let before = meter();
         let id = records.solver_snapshot(Some(view)).expect("solver snapshot");
