@@ -1456,6 +1456,63 @@ impl fmt::Display for Named<'_> {
     }
 }
 
+/// References retained in the checked columns, including uses as values,
+/// constant patterns and the enclosing bodies of closures and coroutines.
+/// Walk the interned nodes once, even if many expressions share a type.
+pub(crate) fn checked_references(checked: &blaze_typeck::Checked<'_>, mut emit: impl FnMut(blaze_typeck::ItemKey)) {
+    use blaze_typeck::{Def, PNode, Question, UsingPassMode};
+
+    for &key in checked.callees.column::<1>().iter().chain(checked.default_fields.column::<2>()) {
+        emit(key);
+    }
+    for arg in &checked.call_using_args {
+        match arg.pass {
+            UsingPassMode::Convert { fn_key, .. } => emit(fn_key),
+            UsingPassMode::CopyLocal | UsingPassMode::Borrow { .. } | UsingPassMode::Reborrow { .. }
+            | UsingPassMode::CanonicalDefault { .. } | UsingPassMode::Unsize { .. } => {}
+        }
+    }
+    for &def in checked.expr_defs.column::<1>().iter().chain(checked.pat_defs.column::<1>()) {
+        match def {
+            Def::Fn(key) | Def::Const(key) | Def::Static(key, _) => emit(key),
+            Def::Ctor { .. } | Def::Adt(_) | Def::Trait(_) | Def::TyParam(_)
+            | Def::Prim(_) | Def::SelfTy | Def::Alias(_) => {}
+        }
+    }
+    // A successful check can consume another body's facts without retaining a
+    // path or type for it, e.g. a ground `where const` condition. Only follow
+    // questions that carry body keys. A candidate's signature is not a call,
+    // and an opaque key names a projection whose owner lives in front2.
+    for &question in &checked.needs.questions {
+        match question {
+            Question::Const(key) | Question::ConstHolds(key, _)
+            | Question::Closure(key, _) | Question::Coroutine(key, _) => emit(key),
+            Question::FnSig(_) | Question::Predicates(_) | Question::Adt(_)
+            | Question::ImplsOf(..) | Question::ImplHeader(_) | Question::Inherent(..)
+            | Question::AssocItem(..) | Question::TraitsInScope(_) | Question::Path(..)
+            | Question::Lang(_) | Question::LangPath(_) | Question::Opaque(_)
+            | Question::Attrs(_) | Question::TraitDef(_) | Question::AssocParent(_)
+            | Question::ConstParams(_) | Question::AssocGenerics(..) | Question::TypeAlias(_)
+            | Question::FieldDefaults(_) | Question::MemberVisible(..) | Question::MemberUnstable(..)
+            | Question::AdtHeader(_) | Question::ConstCall(_) => {}
+        }
+    }
+    for &node in checked.types.view().nodes() {
+        match node {
+            PNode::FnDef(key, _) | PNode::Closure { owner: key, .. }
+            | PNode::Coroutine { owner: key, .. } => emit(key),
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+            | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+            | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnPtr(..)
+            | PNode::Future(..) | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+            | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+            | PNode::ExAuto(_) | PNode::Foreign(_) => {}
+        }
+    }
+}
+
 /// D189 CAS sidecar keys carried on a `CrateScope` drive record's `WholeView::parts()`:
 /// `HeldBodiesRecord` (`BZHB` v2), `TreeRecord` (`BZMT` v5), and optional `MacroEffect`-enriched
 /// `ItemsRecord` v21.
@@ -1623,6 +1680,31 @@ mod tests {
     use super::*;
     use blaze_engine::pages::FilePlace;
     use crate::engine_members_record as rec;
+
+    #[test]
+    fn body_fact_reads_survive_encoding_without_promoting_candidate_signatures() {
+        use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COLS, HEADER_LEN, decode, encode};
+        use blaze_typeck::{ItemKey, Question};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut empty = [0u8; HEADER_LEN];
+        let offset = CHECKED_RECORD_MAGIC.len();
+        empty[..offset].copy_from_slice(&CHECKED_RECORD_MAGIC);
+        empty[offset..offset + 4].copy_from_slice(&u32::try_from(COLS.len()).expect("column count").to_le_bytes());
+        let mut checked = decode(&empty, alloc).expect("empty checked record");
+        checked.needs.questions.extend_from_slice(&[
+            Question::FnSig(ItemKey(1)),
+            Question::Const(ItemKey(2)),
+            Question::ConstHolds(ItemKey(3), 0),
+            Question::Closure(ItemKey(4), 0),
+            Question::Coroutine(ItemKey(5), 0),
+        ]);
+        let raw = encode(&checked, alloc).expect("encode body facts");
+        let reopened = decode(&raw, alloc).expect("decode body facts");
+        let mut found = AVec::new_in(alloc);
+        checked_references(&reopened, |key| found.push(key));
+        assert_eq!(found.as_slice(), &[ItemKey(2), ItemKey(3), ItemKey(4), ItemKey(5)]);
+    }
 
     #[test]
     fn found_edges_fans_out_to_all_units_sharing_root_and_kind() {

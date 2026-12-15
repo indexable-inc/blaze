@@ -132,6 +132,8 @@ pub enum EngineCheckError {
     Unplaced { body: Name, what: &'static str },
     /// A body's run facts record could not be made at the Bodies put (engine_body_facts.rs).
     BodyFacts { body: Name, why: crate::engine_body_facts::MakeError },
+    BodyColumns { body: Name, why: blaze_typeck::checked_record::CheckedRecordError },
+    BodyEncoding { body: Name, what: &'static str },
     /// An entry whose bodies were checked in slices could not be made one result again
     /// (engine_bodies.rs `join_slices`): the stage's own inconsistency, named.
     Sliced { body: Name, what: &'static str },
@@ -350,6 +352,8 @@ impl fmt::Display for EngineCheckError {
             }
             EngineCheckError::Unplaced { body, what } => write!(f, "{body:?}: its findings cannot be placed for printing: {what} (engine_bodies.rs `lines`)"),
             EngineCheckError::BodyFacts { body, why } => write!(f, "{body:?}: its run facts record cannot be made: {why}"),
+            EngineCheckError::BodyColumns { body, why } => write!(f, "{body:?}: cannot read checked body references: {why}"),
+            EngineCheckError::BodyEncoding { body, what } => write!(f, "{body:?}: cannot encode checked body: {what}"),
             EngineCheckError::Sliced { body, what } => write!(f, "{body:?}: its bodies were checked in slices and cannot be made its one result again: {what} (engine_bodies.rs `join_slices`)"),
             EngineCheckError::Stopped { by, stage, at_ms } => match stage {
                 Some(stage) => write!(f, "stopped by {} at {at_ms} ms in stage {stage:?}; where it stood is in {} (engine_status.rs)", by.name(), print::PROFILE),
@@ -1999,8 +2003,7 @@ pub(crate) enum CheckDemand<'f> {
     },
 }
 
-/// Whether this check invocation runs lints (`Run` for `blaze check` / `blaze ci`, `Skip` for
-/// `blaze build` / `blaze run` / `blaze test`).
+/// Exhaustive program builds and checks run lints. Tests and lazy starts skip them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckLints {
     Run,
@@ -3306,6 +3309,36 @@ fn open_abs_dir(cx: &Cx, fs: &bstd::fs::Fs, abs: &str) -> Result<Dir<ReadWrite>,
     })
 }
 
+/// Only v2 partial answers certify the selected bodies through
+/// replayability while leaving whole-body coverage clear. Tag the scope
+/// before the optional target suffix so scoped bases can still share rows.
+fn partial_root<'a>(checkout: &str, scope: CheckScope<'_>, program: bool, frame: &'a Frame) -> blaze_own::String<&'a Frame> {
+    let mut name = crate::engine_answer::scoped_root_name(checkout, scope, frame);
+    if matches!(scope, CheckScope::Bin { .. } | CheckScope::Export { .. }) {
+        name.push_str(if program { "-reachable-v2" } else { "-target-v2" });
+    }
+    name
+}
+
+fn check_root<'a>(
+    checkout: &str,
+    scope: CheckScope<'_>,
+    target: crate::graph::TargetTriple,
+    partial: bool,
+    program: bool,
+    frame: &'a Frame,
+) -> blaze_own::String<&'a Frame> {
+    if !partial {
+        return crate::engine_answer::scoped_root_name_for_target(checkout, scope, target, frame);
+    }
+    let mut name = partial_root(checkout, scope, program, frame);
+    if !target.is_host() {
+        name.push_str(".t.");
+        name.push_str(target.as_str());
+    }
+    name
+}
+
 /// Seeds `probes` with the dependency-probe identity tag that produced a pinned JIT certificate
 /// (`cert`), checking the checkout pointer's `LeafKind::DepProbes` leaf first (when the pointer
 /// still names `cert`) and falling back to any `Kind::MacroModule` record's 64-byte probe payload
@@ -3324,7 +3357,7 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
     probes: &crate::scripts::SharedCommandProbes,
     frame: &Frame,
 ) -> Result<Option<crate::native_module_compile::Hex64>, CliError> {
-    let scoped_root = crate::engine_answer::scoped_root_name(checkout, scope, frame);
+    let scoped_root = partial_root(checkout, scope, true, frame);
     let whole_root = crate::engine_answer::root_name(checkout, frame);
     let roots: [&str; 2] = [scoped_root.as_str(), whole_root.as_str()];
     for (idx, root_name) in roots.iter().enumerate() {
@@ -4693,7 +4726,11 @@ fn check_and_open<R>(
                     None => crate::run_package::pick(cx, root, select, frame)?,
                 };
                 phases.mark_cx(cx, "package selected", frame);
-                let scope = if matches!(mode, OpenMode::Start { scope: StartScope::Export(_), .. }) {
+                // The selected program still owns startup. Exhaustive builds use the
+                // whole answer namespace, including its lint and coverage proofs.
+                let scope = if flags.compile_all || flags.bundle.is_some() || flags.aot_experimental {
+                    CheckScope::Whole
+                } else if matches!(mode, OpenMode::Start { scope: StartScope::Export(_), .. }) {
                     CheckScope::Export { package: picked.package, root: picked.root }
                 } else {
                     CheckScope::Bin { package: picked.package, root: picked.root }
@@ -4799,7 +4836,8 @@ fn check_and_open<R>(
             }
         };
         let starting = matches!(mode, OpenMode::Start { .. });
-        let skip_lints = starting;
+        let program = matches!(mode, OpenMode::Start { scope: StartScope::Bin(_) | StartScope::Export(_), .. });
+        let skip_lints = starting && !(program && check_scope.is_whole());
         let command_probes = crate::scripts::SharedCommandProbes::new();
         #[cfg(test)]
         let allow_stale_fallback = crate::engine_answer::base_plant() != crate::engine_answer::BasePlant::NoStaleFallback;
@@ -4841,8 +4879,7 @@ fn check_and_open<R>(
                 // A later target can take the shared store and fail before returning it.
                 // Commit shared toolchain roots with this check while we still own them.
                 (starting && !keep_store).then_some(&mut deferred_base),
-                flags.subcommand == "build" && matches!(check_scope, CheckScope::Bin { .. })
-                    && (flags.compile_all || flags.bundle.is_some()),
+                program,
             )?;
             crate::check_cancelled()?;
             if start_recoveries > 0 {
@@ -4867,7 +4904,7 @@ fn check_and_open<R>(
             let answer_root = if checked.used_whole_root {
                 crate::engine_answer::root_name_for_target(place.checkout, place.target, frame)
             } else {
-                crate::engine_answer::scoped_root_name_for_target(place.checkout, check_scope, place.target, frame)
+                check_root(place.checkout, check_scope, place.target, is_lazy_dep_bodies(check_scope, skip_lints), program, frame)
             };
             let mut start_err: Option<(CliError, Option<blaze_drive::Key>)> = None;
             let pointer = match crate::engine_answer::load_pointer(cx, &mut store, &answer_root)? {
@@ -5785,7 +5822,7 @@ fn check_live_from<'f, 's: 'f>(
     initial_recovery: StoredRecovery,
     initial_unreadable: Option<crate::engine_answer::Unreadable>,
     mut deferred_base: Option<&mut Option<crate::engine_answer::DeferredToolchainBase>>,
-    stage_for_walk: bool,
+    program: bool,
 ) -> Result<Checked, CliError> {
     #[cfg(test)]
     stack_probe::at("check");
@@ -5855,7 +5892,7 @@ fn check_live_from<'f, 's: 'f>(
                             &request_mem_slot,
                             teardown,
                             deferred,
-                            stage_for_walk,
+                            program,
                         )
                     }).map_err(EngineCheckError::Watcher)?
                 } else {
@@ -5886,7 +5923,7 @@ fn check_live_from<'f, 's: 'f>(
                         &request_mem_slot,
                         teardown,
                         deferred,
-                        stage_for_walk,
+                        program,
                     )
                 }
             })
@@ -6206,7 +6243,7 @@ fn checking<'f, 's: 'f>(
     request_mem_slot: &core::cell::OnceCell<crate::engine_phase_mem::RequestMem>,
     teardown: crate::store::StoreTeardown,
     deferred_base: Option<&mut Option<crate::engine_answer::DeferredToolchainBase>>,
-    stage_for_walk: bool,
+    program: bool,
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
@@ -6236,7 +6273,8 @@ fn checking<'f, 's: 'f>(
     // 0. The stored answer (engine_answer.rs): its pointer, then the sweep of what it read.
     // Nothing moved, nothing owed and no findings kept: the certificate, from the pointer alone.
     let whole_root = crate::engine_answer::root_name_for_target(place.checkout, place.target, frame);
-    let answer_root = crate::engine_answer::scoped_root_name_for_target(place.checkout, check_scope, place.target, frame);
+    let partial = is_lazy_dep_bodies(check_scope, skip_lints);
+    let answer_root = check_root(place.checkout, check_scope, place.target, partial, program, frame);
     let view_slot = crate::engine_lines::ViewSlot::load(&opened.lent, answer_root.as_str(), fresh, shown, &tools, frame)?;
     #[cfg(test)]
     let allow_stale_fallback = crate::engine_answer::base_plant() != crate::engine_answer::BasePlant::NoStaleFallback;
@@ -6617,7 +6655,10 @@ fn checking<'f, 's: 'f>(
             && pointer.certifies_under(&tools)
             && preopened_root.is_some();
         let lints_satisfied = skip_lints || !facts.printed.lints_skipped;
-        if !moved && facts.printed.replayable && lints_satisfied && facts.owed == 0 && (own_certifies || other_certifies) {
+        // Crate filtering cannot prove a diagnostic belongs to a reachable body.
+        // Narrow a non-clean whole answer through the item plan before reporting it.
+        let coverage_matches = !own_scoped && (!is_lazy_dep_bodies(check_scope, skip_lints) || whole_clean_cert);
+        if !moved && coverage_matches && facts.printed.replayable && lints_satisfied && facts.owed == 0 && (own_certifies || other_certifies) {
             let scoped_filtered = if whole_clean_cert {
                 None
             } else {
@@ -6672,7 +6713,11 @@ fn checking<'f, 's: 'f>(
                 *printed_out = true;
                 #[cfg(test)]
                 let store_segments = opened.lent.mapped_of_named();
-                let stood = certified(cx, root, active_view_slot, pointer, lines, filtered_arg, cert_root, adopted.is_some(), journal, &mut store, (&tools, toolchain), shown, phases, (request_mem_slot, heap), frame, out)?;
+                // Only this exact partial root guarantees that replayable implies
+                // every selected body finished. A fallback must supply its own proof.
+                let selected_complete = partial && own_certifies && !used_whole && !own_scoped
+                    && facts.printed.lints_skipped && facts.printed.names;
+                let stood = certified(cx, root, active_view_slot, pointer, lines, filtered_arg, cert_root, adopted.is_some(), selected_complete, journal, &mut store, (&tools, toolchain), shown, phases, (request_mem_slot, heap), frame, out)?;
                 drop(scoped_filtered);
                 drop(cert_view_slot);
                 drop(view_slot);
@@ -6729,7 +6774,7 @@ fn checking<'f, 's: 'f>(
                 && whole_facts.printed.names
                 && whole_facts.printed.bodies_whole
                 && whole_lines.blocks().next().is_none();
-            let scoped_filtered = if whole_clean_cert {
+            let scoped_filtered = if whole_clean_cert || is_lazy_dep_bodies(check_scope, skip_lints) {
                 None
             } else {
                 match filter_whole_lines_for_scope(cx, &mut store, &whole_ptr, &whole_followed.now, &whole_lines, check_scope, request_mem_of(request_mem_slot)?.shared(), heap.alloc())? {
@@ -6755,7 +6800,7 @@ fn checking<'f, 's: 'f>(
                 *printed_out = true;
                 #[cfg(test)]
                 let store_segments = opened.lent.mapped_of_named();
-                let stood = certified(cx, root, whole_view_slot.as_ref(), &whole_ptr, &whole_lines, filtered_arg, whole_root.as_str(), false, journal_arg, &mut store, (&tools, toolchain), shown, phases, (request_mem_slot, heap), frame, out)?;
+                let stood = certified(cx, root, whole_view_slot.as_ref(), &whole_ptr, &whole_lines, filtered_arg, whole_root.as_str(), false, false, journal_arg, &mut store, (&tools, toolchain), shown, phases, (request_mem_slot, heap), frame, out)?;
                 drop(scoped_filtered);
                 drop(whole_view_slot);
                 drop(view_slot);
@@ -6998,7 +7043,9 @@ fn checking<'f, 's: 'f>(
         heap.shared(),
     );
     let mut bodies = made_boxed(heap, || crate::engine_bodies::BodiesStage::new(scope_reads));
-    bodies.ready = stage_for_walk.then(|| BodyReadyStream::new(heap.shared()));
+    // Only AOT and exhaustive JIT walks consume the attempt's checked columns.
+    bodies.ready = (program && matches!(check_scope, CheckScope::Whole))
+        .then(|| BodyReadyStream::new(heap.shared()));
     bodies.set_unsafe_policy(unsafe_policy);
     bodies.set_pack_outlines(blaze_own::Share::share(&pack_outlines));
     bodies.set_expansion_cache(blaze_own::Share::share(&expansion_cache));
@@ -7142,6 +7189,7 @@ fn checking<'f, 's: 'f>(
                     cx,
                     root,
                     demand,
+                    program,
                     list: plan_list,
                     scoped: scoped.as_ref(),
                     outlined: &outlined,
@@ -7149,7 +7197,7 @@ fn checking<'f, 's: 'f>(
                     external_files: &skipped.external,
                 },
                 &mut planned, check_scope, unsafe_policy, reach, eager_bodies.as_ref(), frame, heap,
-            );
+            )?;
             if scoped.is_some() && !skipped.files.is_empty() {
                 planned.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped.files.binary_search(&one.file).is_ok()));
             }
@@ -7674,6 +7722,7 @@ fn checking<'f, 's: 'f>(
                     cx,
                     root,
                     demand,
+                    program,
                     list: plan_list,
                     scoped: scoped.as_ref(),
                     outlined: &outlined,
@@ -7681,7 +7730,7 @@ fn checking<'f, 's: 'f>(
                     external_files: &skipped.external,
                 },
                 &mut planned, check_scope, unsafe_policy, reach, eager_bodies.as_ref(), frame, heap,
-            );
+            )?;
             if scoped.is_some() && !skipped.files.is_empty() {
                 planned.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped.files.binary_search(&one.file).is_ok()));
             }
@@ -8200,7 +8249,7 @@ fn checking<'f, 's: 'f>(
     let scope = cx.scope();
     let mut pipeline = crate::engine_scripts::Pipeline::new(&scope, job_frame, job_alloc.handle(), &handles);
     // What the names say of the found files, set once by the drive ([`serve_found`]).
-    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, scope: check_scope, demand, eager_bodies, body_plan, lazy_demand: core::cell::Cell::new(None), served: core::cell::OnceCell::new() };
+    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, scope: check_scope, demand, program, eager_bodies, body_plan, lazy_demand: core::cell::Cell::new(None), served: core::cell::OnceCell::new() };
     // The drive's state, made once and placed in the request's frame: every stage from here is
     // a call taking it by `&mut`, so this frame holds its pointer and each stage's temporaries
     // die with its call (rule 54; [`Drive`]).
@@ -8567,8 +8616,15 @@ fn checking<'f, 's: 'f>(
         }
         // Whether every line printed beyond the closing one and its coverage is in the lines record,
         // or the next certificate cannot stand (it prints that record alone).
-        let replayable = unprinted == 0 && bodies.ownerless == 0;
-        let printed = crate::engine_answer::Printed { names: names.is_some(), bodies_whole, replayable, lints_skipped: skip_lints };
+        // A partial answer can replay its selected rows only when all of them finished.
+        // Even then the stored answer cannot attest to whole-crate coverage.
+        let replayable = unprinted == 0 && bodies.ownerless == 0 && (!partial || bodies_whole);
+        let printed = crate::engine_answer::Printed {
+            names: names.is_some(),
+            bodies_whole: bodies_whole && !partial,
+            replayable,
+            lints_skipped: skip_lints,
+        };
         // Carry forward the standing `.grains` / `.members` keys when this request did not enter a
         // Bodies phase (e.g. scoped `blaze test -p` narrowing `own_whole` with zero entered bodies
         // or a Lint/FileItems-only edit) so the next request stays on `Ready` with zero
@@ -9494,6 +9550,7 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     scoped_filtered: Option<(&crate::engine_lines::Lines<'_>, bool)>,
     answer_root: &str,
     adopted: bool,
+    selected_complete: bool,
     journal: (&crate::journal_checkpoint::Chosen<'_>, &crate::journal_checkpoint::Places<'_>, &mut crate::journal_checkpoint::Counts),
     store: &mut crate::store::CommandStore<'m, '_, D, S>,
     (tools, toolchain): (&blaze_engine::Tools, blaze_toolchain::ToolchainId),
@@ -9541,7 +9598,8 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
             )
         }
     };
-    let (ran_stages, not_stages) = crate::check_coverage(facts.printed.names, whole, whole && tally.borrows == 0, frame);
+    let covered = whole || selected_complete;
+    let (ran_stages, not_stages) = crate::check_coverage(facts.printed.names, covered, covered && tally.borrows == 0, frame);
     let coverage = (!not_stages.is_empty()).then_some(blaze_report::frame::Coverage { ran: &ran_stages, not: &not_stages });
     let silent_clean = shown.quiet_when_clean
         && shown.counts.failures == 0
@@ -9788,6 +9846,7 @@ struct ServeFound<'d, 'r> {
     /// demand-driven body pruning as initial setup.
     scope: CheckScope<'d>,
     demand: CheckDemand<'d>,
+    program: bool,
     /// Target-package subset of `scoped` when demand-driven dependency body checking is active
     /// (`is_lazy_dep_bodies`), so dynamically discovered dependency files also skip eager `Stage::Bodies`.
     eager_bodies: Option<&'d ScopedUnits>,
@@ -9826,7 +9885,7 @@ fn eager_rank_mask<'f>(
     let mut eager_rank = blaze_own::Vec::from_elem_in(false, rank_count, frame);
     let mut any_eager = false;
     for at in 0..list.len() {
-        if eager_bodies.allows(at) {
+        if list.member(at) && eager_bodies.allows(at) {
             let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
             if let Some(rank) = reach.rank_of(scope_name)
                 && let Ok(idx) = usize::try_from(rank)
@@ -9896,14 +9955,21 @@ fn plan_demand<'a>(
     eager_bodies: Option<&ScopedUnits>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> (Option<DemandPlan<'a>>, crate::lazy_demand::LazyDemandCounts) {
+) -> Result<(Option<DemandPlan<'a>>, crate::lazy_demand::LazyDemandCounts), CliError> {
     if unsafe_policy.forbids_non_blessed() {
         for task in planned.iter_mut().filter(|task| task.name.kind == Kind::BodyCheck) {
             task.source = crate::engine_bodies::source_with_unsafe_policy(task.source, unsafe_policy);
         }
     }
-    let plan = plan_start_bodies(ctx, planned, scope, reach, eager_bodies, frame, heap);
-    (plan, prune_lazy_demand_heads(ctx, planned))
+    let plan = plan_start_bodies(ctx, planned, scope, reach, eager_bodies, frame, heap)?;
+    // Method selection and vtables can need signatures in modules whose
+    // names never occur in the entry file. Keep the program's heads intact.
+    let counts = if ctx.program && matches!(scope, CheckScope::Bin { .. }) {
+        crate::lazy_demand::LazyDemandCounts::default()
+    } else {
+        prune_lazy_demand_heads(ctx, planned)
+    };
+    Ok((plan, counts))
 }
 
 /// Partition the complete production task set before removing any task. A missing plan means
@@ -9916,9 +9982,9 @@ fn plan_start_bodies<'a>(
     eager_bodies: Option<&ScopedUnits>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Option<DemandPlan<'a>> {
+) -> Result<Option<DemandPlan<'a>>, CliError> {
     let CheckDemand::ReachableFromEntry { entry_root, entry_items, .. } = ctx.demand else {
-        return None;
+        return Ok(None);
     };
     let export = matches!(scope, CheckScope::Export { .. });
     let target = if let CheckScope::Export { package, root } = scope {
@@ -9928,16 +9994,31 @@ fn plan_start_bodies<'a>(
     } else {
         None
     };
-    let ranks = eager_rank_mask(ctx.list, reach, target.as_ref().or(eager_bodies), frame);
+    let units = if ctx.program && !export { ctx.scoped } else { target.as_ref().or(eager_bodies) };
+    let ranks = eager_rank_mask(ctx.list, reach, units, frame);
+    // A file can supply many bodies and views. Scan its ranks once by stable
+    // file name. Unranked files are neither dependencies nor entry sources.
+    let mut eager_files = blaze_own::BTreeMap::new_in(frame);
+    if let (Some(reach), Some(ranks)) = (reach, ranks.as_deref()) {
+        let body_files = planned.iter().filter(|task| task.name.kind == Kind::BodyCheck).map(|task| task.file);
+        let sources = ctx.outlined.iter().filter(|one| !export && !crate::data_include::is_data(one.edition));
+        for file in sources.map(|one| one.name).chain(body_files) {
+            eager_files.entry(file).or_insert_with(|| {
+                (!reach.ranks(file).is_empty()).then(|| file_in_eager_ranks(reach, ranks, file))
+            });
+        }
+    }
     let entry = match (export, reach, ranks.as_deref()) {
-        (false, Some(reach), Some(ranks)) => entry_tasks(ctx.cx, ctx.root, reach, ranks, ctx.outlined, entry_root, entry_items, frame, heap),
+        (false, Some(reach), Some(_)) => entry_tasks(ctx.cx, ctx.root, reach, &eager_files, ctx.outlined, entry_root, entry_items, frame, heap),
         _ => None,
     };
+    if ctx.program && !export && entry.is_none() && planned.iter().any(|task| task.name.kind == Kind::BodyCheck) {
+        return Err(CliError::Text {
+            what: "cannot establish binary body demand from the selected crate, entry roots and verified source outlines (engine_check.rs entry_tasks)",
+        });
+    }
     let plan = DemandPlan::from_tasks(planned, *planned.allocator(), |task| {
-        if let (Some(reach), Some(ranks)) = (reach, ranks.as_deref())
-            && !reach.ranks(task.file).is_empty()
-            && !file_in_eager_ranks(reach, ranks, task.file)
-        {
+        if eager_files.get(&task.file) == Some(&Some(false)) {
             return (false, Some(DeferredReason::Dependency));
         }
         if export {
@@ -9952,7 +10033,7 @@ fn plan_start_bodies<'a>(
     #[cfg(test)]
     r4_tests::reachability::observe_plan(&plan, planned);
     planned.retain(|task| task.name.kind != Kind::BodyCheck || plan.reachable.binary_search(&task.name).is_ok());
-    Some(plan)
+    Ok(Some(plan))
 }
 
 /// Shared inputs for body and head demand.
@@ -9960,6 +10041,7 @@ struct DemandContext<'a> {
     cx: &'a Cx,
     root: &'a Dir<ReadWrite>,
     demand: CheckDemand<'a>,
+    program: bool,
     list: Option<&'a blaze_world::crate_list::CrateList<'a>>,
     scoped: Option<&'a ScopedUnits>,
     outlined: &'a [Outlined<'a>],
@@ -10209,7 +10291,7 @@ fn entry_tasks<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     reach_ref: &crate::engine_body_plan::Reach,
-    eager_rank: &[bool],
+    eager_by_file: &blaze_own::BTreeMap<Name, Option<bool>, &Frame>,
     outlined: &[Outlined<'_>],
     entry_root: &str,
     entry_items: &[&str],
@@ -10227,7 +10309,7 @@ fn entry_tasks<'f>(
     let mut source_files = Vec::new_in(&scratch);
     let mut parts = Vec::new_in(&scratch);
     for one in outlined {
-        if crate::data_include::is_data(one.edition) || !file_in_eager_ranks(reach_ref, eager_rank, one.name) {
+        if crate::data_include::is_data(one.edition) || eager_by_file.get(&one.name) != Some(&Some(true)) {
             continue;
         }
         let Ok(record) = &one.made else { return None };
@@ -11924,6 +12006,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
             cx,
             root: rq.root,
             demand: serve.demand,
+            program: serve.program,
             list: Some(list),
             scoped: rq.scoped,
             outlined: &merged,
@@ -11931,7 +12014,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
             external_files: &external_now,
         },
         &mut plan_now, serve.scope, serve.unsafe_policy, reach, serve.eager_bodies, &scratch, rq.heap,
-    );
+    )?;
     serve.lazy_demand.set(Some(served_lazy_demand));
     if rq.scoped.is_some() && !skipped_now.is_empty() {
         plan_now.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped_now.binary_search(&one.file).is_ok()));
@@ -12559,7 +12642,8 @@ fn bodies_phase<'r, 'm, 'p>(
     let listings = rq.heads.listings(heap, listing_snapshot.as_ref(), handles.tool);
     let paged_source = stored_shelf.as_ref().map(|shelf| shelf as &dyn blaze_ladder::front2::buckets::ShelfSource);
     rq.bodies.set_pipelined_partial(pipelined_partial);
-    let facts = rq.bodies.run_phase(cx, &mut *store, &mut *read, &handles, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, frame, request_heads.as_ref(), listings, paged_source, at_phase);
+    let roots = rq.serve.current_plan().map(|plan| plan.roots.as_slice());
+    let facts = rq.bodies.run_phase(cx, &mut *store, &mut *read, &handles, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, frame, request_heads.as_ref(), listings, paged_source, roots, at_phase);
     rq.bodies.set_pipelined_partial(false);
     let facts = facts?;
     if let Some(stored) = lazy_stored {
@@ -18032,6 +18116,19 @@ mod r4_tests {
         driver: Option<crate::engine_ready_edit::Driver>,
         workers: core::num::NonZeroU32,
     ) -> (u32, super::Checked) {
+        run_check_mode(io, checkout, toolchain, scope, skip_lints, driver, workers, false)
+    }
+
+    fn run_check_mode(
+        io: &Io,
+        checkout: &'static str,
+        toolchain: blaze_toolchain::ToolchainId,
+        scope: CheckScope<'static>,
+        skip_lints: bool,
+        driver: Option<crate::engine_ready_edit::Driver>,
+        workers: core::num::NonZeroU32,
+        program: bool,
+    ) -> (u32, super::Checked) {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
         let root = fs.open_dir(&cx, &Path::new(checkout).expect("checkout")).expect("open checkout");
@@ -18098,8 +18195,15 @@ mod r4_tests {
                 "/ws",
                 cx.frame(),
             );
-            let checked = check(cx, &fs, &host, &mut rng, None, None, &root, opts, &mut shown, &mut phases, &out, &err)
-                .expect("check succeeds");
+            let checked = if program {
+                super::check_live_from(
+                    cx, &fs, &host, &mut rng, None, None, &root, opts, crate::names::UnsafePolicy::Allow,
+                    &mut shown, &mut phases, &out, &err, None, None, None, None,
+                    crate::store::StoreTeardown::Drop, super::StoredRecovery::Normal, None, None, true,
+                )
+            } else {
+                check(cx, &fs, &host, &mut rng, None, None, &root, opts, &mut shown, &mut phases, &out, &err)
+            }.expect("check succeeds");
             (shown.counts.errors, checked)
         })
     }
@@ -18646,6 +18750,73 @@ mod r4_tests {
         );
     }
 
+    fn seed_binary_dependency(io: &Io, dir: &str, library: &str) {
+        write_file_in(io, dir, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n");
+        write_file_in(
+            io, dir, "Cargo.lock",
+            "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n",
+        );
+        write_file_in(io, dir, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        write_file_in(io, dir, "dep/src/lib.rs", library);
+        write_file_in(
+            io, dir, "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        );
+        write_file_in(io, dir, "app/src/main.rs", "fn main() { dep::value(); }\n");
+    }
+
+    #[test]
+    fn program_demand_crosses_workspace_crates_and_skips_dead_siblings() {
+        let check = |workers| {
+            let io = Io::simulated(SimWorld::new(248, Limits::USUAL));
+            let toolchain = install_test_shelf(&io);
+            seed_binary_dependency(&io, "ws", "\
+pub fn value() -> u32 { leaf() }
+fn leaf() -> u32 { 7 }
+pub fn later() -> u32 { broken() }
+fn broken() -> u32 { true }
+fn unused() -> u32 { false }
+");
+            let scope = CheckScope::Bin { package: "app", root: "app/src/main.rs" };
+            let (errors, checked) = run_check_mode(&io, "ws", toolchain, scope, true, None, workers, true);
+            assert_eq!((errors, checked.failures), (0, 0));
+            assert_eq!((checked.bodies_checked, checked.bodies_skipped_unreachable), (3, 3));
+
+            // Only the caller changes. The previously skipped dependency and its
+            // private callee must now be checked, leaving the second error cold.
+            io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+            write_file(&io, "app/src/main.rs", "fn main() { dep::value(); dep::later(); }\n");
+            let (errors, edited) = run_check_mode(&io, "ws", toolchain, scope, true, None, workers, true);
+            assert!(errors > 0, "the transitive callee in the untouched dependency returns bool");
+            assert_eq!(edited.bodies_skipped_unreachable, 1);
+            assert!(!edited.certified);
+            (errors, edited.records.digest(), edited.stored.expect("edited publication").root)
+        };
+        assert_eq!(check(core::num::NonZeroU32::MIN), check(core::num::NonZeroU32::new(4).expect("four workers")));
+    }
+
+    #[test]
+    fn program_demand_reports_a_newly_reachable_borrow_error_in_an_unchanged_module() {
+        let check = |workers| {
+            let (io, toolchain) = seed_demand_bin("mod helper;\nfn main() {}\n");
+            write_file(&io, "src/helper.rs", "\
+pub fn live() -> u32 { conflict() }
+fn conflict() -> u32 { let mut x = 1u32; let r1 = &mut x; let r2 = &mut x; *r1 = 2; *r2 = 3; x }
+fn unused() -> u32 { true }
+");
+            let (errors, cold) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
+            assert_eq!((errors, cold.failures, cold.bodies_checked, cold.bodies_skipped_unreachable), (0, 0, 1, 3));
+            io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+            write_file(&io, "src/main.rs", "mod helper;\nfn main() { helper::live(); }\n");
+            let (errors, edited) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
+            assert!(errors > 0, "overlapping mutable loans in helper::conflict must fail");
+            assert_eq!(edited.bodies_skipped_unreachable, 1);
+            assert!(!edited.certified);
+            (errors, edited.records.digest(), edited.stored.expect("edited publication").root)
+        };
+        assert_eq!(check(core::num::NonZeroU32::MIN), check(core::num::NonZeroU32::new(4).expect("four workers")));
+    }
+
     /// Rule 23 causal proof of cross-worktree shared-store cache reuse (`wt_a` -> `wt_b` / `wt_c`):
     /// - `wt_a` runs a cold `CheckScope::Whole` build (`entered > 0`).
     /// - Fresh `wt_b` (identical files, distinct checkout directory) running scoped `CheckScope::Test`
@@ -18662,24 +18833,7 @@ mod r4_tests {
         let io = Io::simulated(SimWorld::new(99, Limits::USUAL));
         let toolchain = install_test_shelf(&io);
 
-        let seed_ws = |dir: &str| {
-            write_file_in(&io, dir, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n");
-            write_file_in(
-                &io,
-                dir,
-                "Cargo.lock",
-                "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n",
-            );
-            write_file_in(&io, dir, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
-            write_file_in(&io, dir, "dep/src/lib.rs", "pub fn value() -> u32 { 7 }\n");
-            write_file_in(
-                &io,
-                dir,
-                "app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
-            );
-            write_file_in(&io, dir, "app/src/main.rs", "fn main() { let _ = dep::value(); }\n");
-        };
+        let seed_ws = |dir: &str| seed_binary_dependency(&io, dir, "pub fn value() -> u32 { 7 }\n");
 
         seed_ws("wt_a");
         seed_ws("wt_b");
@@ -18890,6 +19044,92 @@ dependencies = [\"dep_a\"]
         assert_eq!((bin_b_errs, bin_b_checked.failures), (0, 0), "build -p app --bin app must exclude app's own dev-dep build.rs");
         assert_eq!(scripts_planned(&bin_b_checked), 0, "build -p app --bin app must plan 0 Stage::Scripts tasks even when app_dev has build.rs");
         assert_eq!(bin_b_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
+    }
+
+    const DEMAND_BIN: CheckScope<'static> = CheckScope::Bin { package: "app", root: "src/main.rs" };
+
+    fn seed_demand_bin(source: &str) -> (Io, blaze_toolchain::ToolchainId) {
+        let io = Io::simulated(SimWorld::new(247, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+        write_file(&io, "Cargo.toml", "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2024\"
+[[bin]]
+name = \"app\"
+path = \"src/main.rs\"
+test = false
+");
+        write_file(&io, "Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+        write_file(&io, "src/main.rs", source);
+        (io, toolchain)
+    }
+
+    fn check_cold_binary(source: &str, workers: core::num::NonZeroU32) -> (Io, blaze_toolchain::ToolchainId, Checked) {
+        let (io, toolchain) = seed_demand_bin(source);
+        let (errors, checked) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
+        assert_eq!((errors, checked.failures), (0, 0));
+        (io, toolchain, checked)
+    }
+
+    #[test]
+    fn exhaustive_program_stages_the_checked_main_with_its_facts() {
+        let (io, toolchain) = seed_demand_bin("fn main() {}\n");
+        let workers = core::num::NonZeroU32::new(4).expect("four workers");
+        let (errors, checked) = run_check_mode(&io, "ws", toolchain, CheckScope::Whole, false, None, workers, true);
+        assert_eq!((errors, checked.failures, checked.bodies_checked), (0, 0, 1));
+        let stream = checked.ready_bodies.expect("successful exhaustive check");
+        let mut main = None;
+        let front = blaze_own::Box::into_inner(stream).finish(|item, name, facts| {
+            assert_eq!(name.kind, blaze_drive::Kind::BodyCheck);
+            assert_ne!(facts.0, blaze_ids::ContentId([0; 32]));
+            assert!(main.replace(item).is_none(), "only main has a body");
+            Ok(true)
+        }).expect("validate witnesses").expect("every staged body has a witness");
+        assert_eq!(front.typed_len(), 1);
+        let bytes = front.get_typed_bytes(main.expect("main witness")).expect("checked main");
+        blaze_typeck::checked_record::decode(bytes.as_slice(), blaze_own::testing::heap().alloc()).expect("walk input");
+    }
+
+    #[test]
+    fn partial_binary_answer_cannot_hide_a_type_error_in_one_of_a_hundred_cold_bodies() {
+        use core::fmt::Write as _;
+
+        let mut source = std::string::String::from("fn main() {}\nfn broken() -> u32 { true }\n");
+        for i in 1..100 {
+            writeln!(source, "fn unused_{i}() {{}}").expect("write fixture");
+        }
+        let (io, toolchain, partial) = check_cold_binary(&source, core::num::NonZeroU32::MIN);
+        assert_eq!((partial.bodies_checked, partial.bodies_skipped_unreachable), (1, 100));
+
+        // Hit the partial certificate before widening coverage, without changing a source byte.
+        let (errors, warm) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, core::num::NonZeroU32::MIN, true);
+        assert_eq!((errors, warm.failures, warm.certified), (0, 0, true));
+        let (errors, all) = run_check_mode(&io, "ws", toolchain, CheckScope::Whole, false, None, core::num::NonZeroU32::MIN, true);
+        assert!(!all.certified);
+        assert_eq!(all.bodies_skipped_unreachable, 0);
+        assert!(errors > 0, "whole check must diagnose the bool returned from broken");
+        assert!(all.ready_bodies.is_none(), "a failed exhaustive build must discard its staged front");
+    }
+
+    #[test]
+    fn binary_demand_follows_calls_through_trait_method_static_and_const() {
+        let source = "\
+fn main() { a(); }
+fn a() -> u32 { b() }
+fn b() -> u32 { Reader.read() }
+struct Reader;
+trait Read { fn read(&self) -> u32; }
+impl Read for Reader { fn read(&self) -> u32 { VALUE } }
+static VALUE: u32 = INITIAL;
+const INITIAL: u32 = 7;
+fn unused() -> u32 { true }
+";
+        for workers in [core::num::NonZeroU32::MIN, core::num::NonZeroU32::new(4).expect("four workers")] {
+            let (_, _, checked) = check_cold_binary(source, workers);
+            assert_eq!((checked.bodies_checked, checked.bodies_skipped_unreachable), (6, 1));
+        }
     }
 }
 

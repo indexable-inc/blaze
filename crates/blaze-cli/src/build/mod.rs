@@ -45,7 +45,7 @@ use core::fmt;
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_export::{ExportLinkTimes, Exported, Panic, Profile, RecordsProgramIn};
 use blaze_ladder::body_ids::Scratch;
-use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle, SharedLazyFrontStats};
+use blaze_ladder::front2::program::lazy::{SharedLazyFrontHandle, SharedLazyFrontStats};
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
@@ -1096,6 +1096,7 @@ fn export_program_core<'f>(
     let builder = crate::run_parent::builder_for(picked.edition, overflow, panic_ladder, producer, isa)
         .map_err(|why| box_err(ExportCliError::Builder(why), heap))?;
 
+    let walk_front = standing.take_walk_front(&ids)?;
     let lent = standing.lent;
     let typed = crate::engine_body_record::TypedFrom { cx, lent, records: standing.records(), alloc: heap.alloc() };
     let env = &facts.fetch_env;
@@ -1128,7 +1129,7 @@ fn export_program_core<'f>(
     let backing_heads = standing.frozen_heads_for(list)?;
     let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
-        SharedLazyFront::new_in(heap.shared())
+        walk_front
             .with_backing_heads(backing_heads)
             .with_backing_poly_code(backing_poly_code),
         heap.shared(),
