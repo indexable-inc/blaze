@@ -5,6 +5,7 @@ use blaze_ids::extent::MANIFEST_MAGIC;
 use blaze_typeck::ItemKey;
 
 use crate::compiled_world::ShardVisibility::{PrivateImpl, PublicApi};
+use crate::compiled_world::reloc_image::tests::{fixture as reloc_fixture, writer};
 use crate::compiled_world::shards::{HEADER, SEALED_TAG, STRIDE, TAG, checksum};
 use crate::compiled_world::*;
 
@@ -106,11 +107,170 @@ fn unaligned_shards_resolve_imports_without_relocating_tables_or_payloads() {
 }
 
 fn visible(key: u128, payload: &[u8], visibility: ShardVisibility) -> VisibleShardItem<'_> {
-    VisibleShardItem { item: ShardItem { key: ItemKey(key), content_hash: key, payload }, visibility }
+    VisibleShardItem {
+        item: ShardItem { key: ItemKey(key), content_hash: key, payload },
+        visibility,
+    }
 }
 
 fn dependency(source: ContentId, key: u128) -> ShardImportEntry {
     ShardImportEntry { source_shard: source.0, item_key: key, local_slot: 7, kind: 1, flags: 0 }
+}
+
+#[test]
+fn sealed_import_resolves_a_relocatable_world_without_copying_its_head() {
+    let bytes = reloc_fixture();
+    let world = VerifiedRelocWorld::mount_verified(&bytes).unwrap();
+    let id = world.content_id();
+    let other = global_key(b"registry").store_id();
+    // The same key has different contents in the importing shard.
+    let local = ShardItem { key: ItemKey(42), content_hash: 17, payload: b"local" };
+    let sealed = SealedShardBuf::new_in(&[local], &[dependency(id, 42)], Global).unwrap();
+    let view = SealedShardView::from_bytes(sealed.as_bytes()).unwrap();
+    let entry = view.imports().get(0).unwrap();
+    let alloc = blaze_own::testing::FailAt::never(Global);
+    let mut mounts = ShardMountSet::with_capacity_in(2, &alloc);
+    let reserved = alloc.seen();
+    assert_eq!(reserved, 2);
+    assert_eq!(
+        mounts.mount_reloc(other, world),
+        Err(ShardError::DigestMismatch { expected: other, actual: id })
+    );
+    let importer = mounts.mount(other, view).unwrap();
+    assert_eq!(importer, MountId(0));
+    assert!(mounts.reloc(importer).is_none());
+    assert_eq!(mounts.resolve(&entry), Err(ShardError::MissingShard(id)));
+
+    let remounted = VerifiedRelocWorld::mount_preverified(world.preverified()).unwrap();
+    let source = mounts.mount_reloc(id, remounted).unwrap();
+    assert_eq!(mounts.mount_reloc(id, world), Err(ShardError::DuplicateShard(id)));
+    assert_eq!(mounts.api_mount_count(), 0);
+    assert_eq!(mounts.mount_visibility(source), None);
+    let resolved = mounts.resolve(&entry).unwrap();
+    assert_eq!(resolved, MountedItemRef { mount: source, local: LocalShardId(0) });
+    let item = mounts.item(resolved).unwrap();
+    assert_eq!(item, ShardItem { key: ItemKey(42), content_hash: 99, payload: b"head" });
+    assert!(bytes.as_ptr_range().contains(&item.payload.as_ptr()));
+    let direct = mounts.reloc(source).unwrap().item(WorldItemId(0)).unwrap();
+    assert!(core::ptr::eq(item.payload, direct.payload));
+    assert_eq!(mounts.item(mounts.resolve(&dependency(other, 42)).unwrap()), Some(local));
+    assert_eq!(mounts.resolve(&dependency(id, 43)), Err(ShardError::MissingItem(ItemKey(43))));
+    assert_eq!(mounts.item(MountedItemRef { local: LocalShardId(u32::MAX), ..resolved }), None);
+    assert_eq!(alloc.seen(), reserved, "mounts and probes must not grow the directories");
+}
+
+#[test]
+fn bad_reloc_bytes_never_publish_a_mount() {
+    let bytes = reloc_fixture();
+    let actual = VerifiedRelocWorld::mount_verified(&bytes).unwrap().content_id();
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let signed = writer().encode_signed(Global, |_| [1; 64]).unwrap();
+    let mut mounts = ShardMountSet::new_in(Global);
+    assert_eq!(
+        mounts.mount_reloc_bytes(actual, &damaged),
+        Err(RelocMountError::Image(RelocError::ContentDigest))
+    );
+    assert_eq!(
+        mounts.mount_reloc_bytes(actual, &signed),
+        Err(RelocMountError::Image(RelocError::SignatureRequired))
+    );
+    let expected = global_key(b"other").store_id();
+    assert_eq!(
+        mounts.mount_reloc_bytes(expected, &bytes),
+        Err(RelocMountError::Mount(ShardError::DigestMismatch { expected, actual }))
+    );
+    assert_eq!(mounts.resolve(&dependency(actual, 42)), Err(ShardError::MissingShard(actual)));
+    assert_eq!(mounts.mount_reloc_bytes(actual, &bytes), Ok(MountId(0)));
+    assert!(core::ptr::eq(mounts.reloc(MountId(0)).unwrap().as_bytes(), bytes.as_slice()));
+}
+
+#[test]
+fn mixed_mounts_keep_world_ordinals_and_api_visibility_separate() {
+    let base = writer();
+    let empty = RelocWorldWriter {
+        crates: &[],
+        items: &[],
+        symbols: &[],
+        impls: &[],
+        code: &[],
+        ..writer()
+    }
+    .encode(Global)
+    .unwrap();
+    let empty_view = VerifiedRelocWorld::mount_verified(&empty).unwrap();
+    let bytes = reloc_fixture();
+    let first = VerifiedRelocWorld::mount_verified(&bytes).unwrap();
+    // Key 42 sorts first but lives at ordinal one in the second mapping.
+    let items = [
+        RelocItem { head: visible(43, b"other", PublicApi).item, ..base.items[0] },
+        RelocItem { head: visible(42, b"new", PublicApi).item, ..base.items[0] },
+    ];
+    let changed = RelocWorldWriter {
+        crates: &[RelocCrate { item_count: 2, ..base.crates[0] }],
+        items: &items,
+        symbols: &[],
+        impls: &[],
+        code: &[],
+        ..base
+    }
+    .encode(Global)
+    .unwrap();
+    let second = VerifiedRelocWorld::mount_verified(&changed).unwrap();
+    let api = CrateShardSplit::build_in(
+        &[visible(42, b"api", PublicApi)],
+        &[dependency(second.content_id(), 42)],
+        Global,
+    )
+    .unwrap();
+    let mut mounts = ShardMountSet::new_in(Global);
+    let missing = MountedItemRef { mount: MountId(0), local: LocalShardId(0) };
+    assert_eq!(mounts.item(missing), None);
+    assert!(mounts.reloc(missing.mount).is_none());
+    assert_eq!(mounts.mount_reloc(empty_view.content_id(), empty_view), Ok(missing.mount));
+    assert_eq!(mounts.item(missing), None);
+    assert_eq!(
+        mounts.resolve(&dependency(empty_view.content_id(), 42)),
+        Err(ShardError::MissingItem(ItemKey(42)))
+    );
+    let original = mounts.mount_reloc(first.content_id(), first).unwrap();
+    let old = mounts.resolve(&dependency(first.content_id(), 42)).unwrap();
+    let public = mounts.mount_api(api.summary.api_digest, api.api.view()).unwrap();
+    let import = api.api.view().imports().get(0).unwrap();
+    assert_eq!(mounts.resolve(&import), Err(ShardError::MissingShard(second.content_id())));
+    let updated = mounts.mount_reloc(second.content_id(), second).unwrap();
+    assert_eq!(mounts.api_mount_count(), 1);
+    assert!(mounts.reloc(public).is_none());
+    assert_eq!(mounts.mount_visibility(public), Some(PublicApi));
+    let new = mounts.resolve(&import).unwrap();
+    assert_eq!(old, MountedItemRef { mount: original, local: LocalShardId(0) });
+    assert_eq!(new, MountedItemRef { mount: updated, local: LocalShardId(1) });
+    let local = mounts.resolve(&dependency(api.summary.api_digest, 42)).unwrap();
+    assert_eq!(mounts.item(local).unwrap().payload, b"api");
+    assert_eq!(mounts.item(old).unwrap().payload, b"head");
+    let head = mounts.item(new).unwrap().payload;
+    assert_eq!(head, b"new");
+    assert!(changed.as_ptr_range().contains(&head.as_ptr()));
+}
+
+#[test]
+fn mount_ids_never_wrap_or_replace_an_earlier_export() {
+    let sealed = SealedShardBuf::new_in(&[], &[], Global).unwrap();
+    let bytes = reloc_fixture();
+    let world = VerifiedRelocWorld::mount_verified(&bytes).unwrap();
+    let mut mounts = ShardMountSet::with_capacity_in(usize::MAX, Global);
+    // Ascending IDs keep directory insertion at the tail.
+    for index in 0..=u16::MAX {
+        let mut id = ContentId([0; 32]);
+        id.0[..2].copy_from_slice(&index.to_be_bytes());
+        assert_eq!(mounts.mount(id, sealed.view()), Ok(MountId(index)));
+    }
+    assert_eq!(mounts.mount_reloc(world.content_id(), world), Err(ShardError::TooManyMounts));
+    assert!(mounts.reloc(MountId(0)).is_none());
+    assert_eq!(
+        mounts.resolve(&dependency(world.content_id(), 42)),
+        Err(ShardError::MissingShard(world.content_id()))
+    );
 }
 
 #[test]
@@ -461,7 +621,8 @@ fn mixed_delta_matches_a_fresh_build_and_only_queues_dirty_frames() {
         (start..start + 513).map(ItemKey).find(|&key| shard_index_for_key(key, 4) == id).unwrap()
     };
     let removed = key_in(0, ShardId(0));
-    let edit = ShardItem { key: key_in(0, ShardId(1)), content_hash: NEW_HASH, payload: REPLACEMENT };
+    let edit =
+        ShardItem { key: key_in(0, ShardId(1)), content_hash: NEW_HASH, payload: REPLACEMENT };
     let add = ShardItem { key: key_in(513, ShardId(0)), content_hash: 77, payload: b"new" };
     for n in 0..513 {
         let key = ItemKey(n);
@@ -488,7 +649,10 @@ fn mixed_delta_matches_a_fresh_build_and_only_queues_dirty_frames() {
     assert_eq!(plan.changed_items.as_slice(), &[edit.key]);
     assert_eq!(plan.added_items.as_slice(), &[add.key]);
     for (provided, missing) in [(add, edit), (edit, add)] {
-        assert_eq!(set.apply_delta(&plan, &[provided]), Err(ShardError::MissingUpsert(missing.key)));
+        assert_eq!(
+            set.apply_delta(&plan, &[provided]),
+            Err(ShardError::MissingUpsert(missing.key))
+        );
         for (shard, original) in set.shards().iter().zip(&frames) {
             assert_eq!(shard.as_bytes(), *original);
         }
@@ -498,12 +662,9 @@ fn mixed_delta_matches_a_fresh_build_and_only_queues_dirty_frames() {
         assert_eq!(retry.added_items, plan.added_items);
     }
     assert_eq!(plan.dirty_shards.pop(), Some(ShardId(1)));
-    assert!(set.apply_delta(&plan, &[add, edit]).is_err());
+    assert_eq!(set.apply_delta(&plan, &[add, edit]), Err(ShardError::InvalidDelta));
     plan.dirty_shards.push(ShardId(1));
-    assert_eq!(
-        set.apply_delta(&plan, &[add, edit, add]),
-        Err(ShardError::DuplicateItem(add.key))
-    );
+    assert_eq!(set.apply_delta(&plan, &[add, edit, add]), Err(ShardError::DuplicateItem(add.key)));
     let clean = [2, 3].map(|i| set.shards()[i].as_bytes().as_ptr());
     set.apply_delta(&plan, &[add, edit]).unwrap();
     assert_eq!(clean, [2, 3].map(|i| set.shards()[i].as_bytes().as_ptr()));
@@ -583,6 +744,7 @@ fn shard_rejects_torn_bytes_bad_digests_and_authenticated_out_of_order_keys() {
 
     // Re-sign both layers so each structural check has to catch its own fault.
     for (offset, value, error) in [
+        (0, 0, ShardError::Magic),
         (4, 2_u32, ShardError::Version(2)),
         (16, u32::MAX, ShardError::HeaderBounds),
         (HEADER, 3, ShardError::UnsortedKeys),
@@ -596,6 +758,26 @@ fn shard_rejects_torn_bytes_bad_digests_and_authenticated_out_of_order_keys() {
         seal_frame(&mut bad, TAG).unwrap();
         assert_eq!(ItemShardView::from_bytes(&bad).unwrap_err(), error);
     }
+    bad.copy_from_slice(bytes);
+    let body = &mut bad[FRAME_LEN..];
+    let wrong = shard_index_for_key(ItemKey(1), 2).0 ^ 1;
+    body[8..12].copy_from_slice(&wrong.to_le_bytes());
+    body[12..16].copy_from_slice(&2_u32.to_le_bytes());
+    let hash = checksum(body);
+    body[32..HEADER].copy_from_slice(&hash);
+    seal_frame(&mut bad, TAG).unwrap();
+    assert_eq!(ItemShardView::from_bytes(&bad).unwrap_err(), ShardError::WrongShard(ItemKey(1)));
+}
+
+#[test]
+fn sealed_length_overflow_is_rejected_before_copying_payloads() {
+    // Repeated borrows represent four GiB without allocating a large image.
+    const PAYLOAD: &[u8] = &[0; 65_536];
+    let mut items = Vec::with_capacity_in(65_536, Global);
+    for i in 0..65_536 {
+        items.push(ShardItem { key: ItemKey(i), content_hash: i, payload: PAYLOAD });
+    }
+    assert_eq!(SealedShardBuf::new_in(&items, &[], Global).unwrap_err(), ShardError::Overflow);
 }
 
 #[test]
@@ -660,7 +842,9 @@ fn registry_feature_sets_targets_and_compilers_use_disjoint_addresses() {
             for features in ["default", "default,simd", "simd"] {
                 let key = GlobalShardKey {
                     target_triple_hash: target_triple_hash(triple),
-                    cfg_hash: ContentId::of("test registry features", features.as_bytes()).fingerprint().0,
+                    cfg_hash: ContentId::of("test registry features", features.as_bytes())
+                        .fingerprint()
+                        .0,
                     semantic_producer_id: compiler,
                     ..global_key(b"registry/regex-1")
                 };
