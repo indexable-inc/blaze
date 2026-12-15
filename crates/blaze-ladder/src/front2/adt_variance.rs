@@ -24,7 +24,7 @@
 //! borrow check, which knows no bivariance (sound: invariance asks more).
 
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use crate::guarded::guard;
 use blaze_typeck as tc;
 use tc::regions::{Arity, NotKnown, Region, region_arity};
@@ -175,54 +175,11 @@ pub fn children<'t>(tys: tc::PTys<'t>, t: tc::PTy, node: tc::PNode) -> Result<(&
     })
 }
 
-// The public entry points accept allocator-owning vectors. Internal callers supply the
-// allocation capability and write directly into their output, with the same traversal.
-pub(super) enum Scratch<'b, 'a, T> {
-    Stored(&'b mut AVec<'a, T>),
-    Capability(&'b mut Vec<T>),
-}
-
-impl<T> Scratch<'_, '_, T> {
-    fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Stored(values) => values.as_slice(),
-            Self::Capability(values) => values.as_slice(),
-        }
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [T] {
-        match self {
-            Self::Stored(values) => values.as_mut_slice(),
-            Self::Capability(values) => values.as_mut_slice(),
-        }
-    }
-
-    fn push(&mut self, value: T) using alloc: Alloc<'_> {
-        match self {
-            Self::Stored(values) => values.push(value),
-            Self::Capability(values) => values.push(value),
-        }
-    }
-
-    fn clear(&mut self) {
-        match self {
-            Self::Stored(values) => values.clear(),
-            Self::Capability(values) => values.clear(),
-        }
-    }
-}
-
 /// Lays `ty` out over a column of `col_len` slots, appending its nodes to `out` in pre-order
 /// (indices and parents relative to the first appended). The slot cursor must end at
 /// `col_len`, or the column is not this type's.
-pub fn lay_out<F: Arity + ?Sized>(tys: tc::PTys<'_>, ty: tc::PTy, arity: &F, col_len: u32, out: &mut AVec<'_, LaidNode>, alloc: Alloc<'_>) -> Result<(), LaidError> {
-    with alloc = alloc {
-        lay_out_into(tys, ty, arity, col_len, Scratch::Stored(out))
-    }
-}
-
-pub(super) fn lay_out_into<F: Arity + ?Sized>(tys: tc::PTys<'_>, ty: tc::PTy, arity: &F, col_len: u32, mut out: Scratch<'_, '_, LaidNode>) -> Result<(), LaidError> using alloc: Alloc<'_> {
-    let base = out.as_slice().len();
+pub fn lay_out<F: Arity + ?Sized>(tys: tc::PTys<'_>, ty: tc::PTy, arity: &F, col_len: u32, out: &mut Vec<LaidNode>) -> Result<(), LaidError> using alloc: Alloc<'_> {
+    let base = out.len();
     let mut stack = guard(Vec::<Step>::new(), alloc);
     stack.0.push(Step::Enter { ty, parent: NO_PARENT, nth: 0 });
     let mut cursor = 0u32;
@@ -230,7 +187,7 @@ pub(super) fn lay_out_into<F: Arity + ?Sized>(tys: tc::PTys<'_>, ty: tc::PTy, ar
     while let Some(step) = stack.0.pop() {
         match step {
             Step::Exit(at) => {
-                let after = u32::try_from(out.as_slice().len() - base).map_err(|_| LaidError::Bound { ty })?;
+                let after = u32::try_from(out.len() - base).map_err(|_| LaidError::Bound { ty })?;
                 if let Some(n) = out.as_mut_slice().get_mut(at) {
                     n.end = cursor;
                     n.after = after;
@@ -245,7 +202,7 @@ pub(super) fn lay_out_into<F: Arity + ?Sized>(tys: tc::PTys<'_>, ty: tc::PTy, ar
                 let own = region_arity(t, node, arity).map_err(LaidError::Count)?;
                 let (list, last) = children(tys, t, node)?;
                 let kids = u32::try_from(list.len() + usize::from(last.is_some())).map_err(|_| LaidError::Bound { ty })?;
-                let at = out.as_slice().len();
+                let at = out.len();
                 let me = u32::try_from(at - base).map_err(|_| LaidError::Bound { ty })?;
                 out.push(LaidNode { ty: t, node, start: cursor, own, end: cursor, parent, nth, kids, after: me + 1 });
                 cursor = cursor.checked_add(own).ok_or(LaidError::Bound { ty })?;
@@ -297,22 +254,7 @@ pub fn constrain_field(
     lifetimes: u32,
     generics: u32,
     of: &dyn VarianceOf,
-    ctx: &mut AVec<'_, Solving>,
-    out: &mut [Solving],
-) -> Result<(), VarianceRefusal> {
-    let alloc = *ctx.allocator();
-    with alloc = alloc {
-        constrain_field_into(laid, col, lifetimes, generics, of, Scratch::Stored(ctx), out)
-    }
-}
-
-pub(super) fn constrain_field_into(
-    laid: &[LaidNode],
-    col: &[Region],
-    lifetimes: u32,
-    generics: u32,
-    of: &dyn VarianceOf,
-    mut ctx: Scratch<'_, '_, Solving>,
+    ctx: &mut Vec<Solving>,
     out: &mut [Solving],
 ) -> Result<(), VarianceRefusal> using alloc: Alloc<'_> {
     use tc::PNode as N;

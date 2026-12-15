@@ -29,7 +29,7 @@ use tc::regions::{Arity, Region};
 use crate::guarded::{Covariant, guard};
 
 use super::adt_outlives::{Mode, OutlivesBuf, OutlivesRefusal, Required, Requirements, declared, requirements_of};
-use super::adt_variance::{AdtLang, LaidError, LaidNode, Scratch, Solving, VarianceOf, VarianceRefusal, constrain_field_into, lang_variances, lay_out_into};
+use super::adt_variance::{AdtLang, LaidError, LaidNode, Solving, VarianceOf, VarianceRefusal, constrain_field, lang_variances, lay_out};
 use super::borrows_unmade::AdtUnmade;
 
 /// The version of the facts' form and rules: in every domain below, so a change of either
@@ -164,7 +164,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         let lo = self.laid.len();
         let len = u32::try_from(col.len()).unwrap_or(u32::MAX);
         let laid = with alloc = self.alloc {
-            lay_out_into(tys, ty, arity, len, Scratch::Capability(&mut self.laid))
+            lay_out(tys, ty, arity, len, &mut self.laid)
         };
         if let Err(e) = laid {
             self.laid.truncate(lo);
@@ -416,7 +416,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
                     let look = Look { rows: &self.rows, table: &*table };
                     for f in self.fields.as_slice().get(row.fields.0 as usize..row.fields.1 as usize).unwrap_or(&[]) {
                         let laid = self.laid.as_slice().get(f.laid.0 as usize..f.laid.1 as usize).unwrap_or(&[]);
-                        if let Err(why) = constrain_field_into(laid, f.col, row.lifetimes, row.generics, &look, Scratch::Capability(&mut *ctx), &mut next[from..]) {
+                        if let Err(why) = constrain_field(laid, f.col, row.lifetimes, row.generics, &look, ctx, &mut next[from..]) {
                             failed = Some((m, why));
                             break;
                         }
@@ -832,7 +832,7 @@ impl<'a> ImpliedInput<'a> {
         let lo = self.laid.len();
         let len = u32::try_from(col.len()).unwrap_or(u32::MAX);
         let laid = with alloc = self.alloc {
-            lay_out_into(tys, ty, arity, len, Scratch::Capability(&mut self.laid))
+            lay_out(tys, ty, arity, len, &mut self.laid)
         };
         if let Err(e) = laid {
             self.laid.truncate(lo);

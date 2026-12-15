@@ -39,8 +39,8 @@ use blaze_ladder::code_records::{
 };
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, OverflowChecks, build_records_new};
-use blaze_ladder::symbols::{decode_instance, encode_instance, fn_symbol_of_name};
-use blaze_own::{AVec, Alloc, Vec as OwnVec};
+use blaze_ladder::symbols::{decode_instance, encode_instance_into, fn_symbol_of_name};
+use blaze_own::Alloc;
 use blaze_ladder::code_records::TierName;
 use blaze_ladder::code_records::reads::ReadPlant;
 use blaze_toolchain::ToolchainId;
@@ -156,7 +156,7 @@ struct Targets {
     c_names: Vec<String>,
 }
 
-/// An instance's canonical name (symbols.rs `encode_instance`) as hex, its first 48 bytes.
+/// An instance's canonical name (symbols.rs `encode_instance_into`) as hex, its first 48 bytes.
 fn canonical(name: &[u8]) -> String {
     let shown = blaze_hex::Hex(&name[..name.len().min(48)]).to_string();
     match name.len() > 48 {
@@ -195,8 +195,11 @@ fn check_entry(rung: &str, store: &dyn CodeStore, met: &Met, all: &[Met]) -> Res
         .each_declared(
             |d| {
                 let (item, args) = decode_instance(d.name, &mut ground, Alloc::global()).map_err(|e| format!("instance {}: {e}", canonical(d.name)))?;
-                let mut again: AVec<'_, u8> = OwnVec::new_in(Alloc::global());
-                encode_instance(item, args, ground.view(), Alloc::global(), &mut again).map_err(|e| format!("instance {}: {e}", canonical(d.name)))?;
+                let a = Alloc::global();
+                let mut again = blaze_ladder::body_ids::EntryBuffer::new(blaze_own::cap::Vec::new(), a);
+                with alloc = a {
+                    encode_instance_into(item, args, ground.view(), &mut again).map_err(|e| format!("instance {}: {e}", canonical(d.name)))?;
+                }
                 if &again[..] != d.name {
                     return Err(format!("instance {} encodes back as {}: not equal bytes", canonical(d.name), canonical(&again)));
                 }

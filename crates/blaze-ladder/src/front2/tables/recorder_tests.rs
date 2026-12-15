@@ -261,7 +261,7 @@ fn coarse_masks_and_semantic_dependencies_commute_with_structural_reads() {
                 _ => r.binding_coarse(module, Namespace::Values, "f", SCOPE),
             }
         }
-        let mut deps = blaze_own::Vec::new_in(a());
+        let mut deps = Covariant::new(Vec::new(), a());
         r.collect_semantic_deps([1; 8], &mut deps);
         assert_eq!(deps.as_slice(), &[module.crate_prefix()]);
         assert!(r.placed_keys().iter().eq([Some(SCOPE.placed)]));
@@ -382,7 +382,7 @@ fn an_incomplete_entry_leaves_no_state_in_the_next_worker_recorder() {
     assert!(!r.has_plant_drop());
     assert!(r.keys().expect("fresh proof").is_empty());
     assert!(r.mod_blooms().is_empty());
-    let mut deps = blaze_own::Vec::new_in(a());
+    let mut deps = Covariant::new(Vec::new(), a());
     r.collect_semantic_deps([1; 8], &mut deps);
     assert!(deps.is_empty());
     r.asking(Some(blaze_typeck::Asking { kind: 0, repeat: true }));
@@ -418,7 +418,7 @@ fn reusing_a_batch_address_preserves_every_aliased_read_and_its_metadata() {
         assert_eq!(&*r.recorded_prefix(), &[root, batch[1].0]);
         assert!(r.placed_keys().iter().eq([Some(SCOPE.placed), None]));
         assert_eq!(&*r.mod_blooms(), &[(module, u128::MAX)]);
-        let mut deps = blaze_own::Vec::new_in(a());
+        let mut deps = Covariant::new(Vec::new(), a());
         r.collect_semantic_deps([1; 8], &mut deps);
         assert_eq!(deps.as_slice(), &[key(1).crate_prefix(), module.crate_prefix()]);
     }

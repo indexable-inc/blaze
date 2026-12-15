@@ -16,7 +16,7 @@
 //! as one recorder a head task kept) breaks (a) on the same fixture.
 
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use crate::guarded::{Covariant, dedup_sorted};
 
 use super::head::{ConstValues, SeededHeads, SeededHeadsOpts, StoreConsts, head_task, want_bytes};
@@ -98,11 +98,13 @@ impl<S: crate::front2::source::NamesSource<'static>> ConstValues<'static> for Co
     }
 }
 
+type Reads = Covariant<'static, Vec<TableRead>>;
+
 /// What one run froze: each cell's own names reads and evaluation reads (sorted, each once), by
 /// want; the source's lowerings, own wants and re-entries; every constant asked.
 struct Run {
-    reads: AVec<'static, (Want, AVec<'static, TableRead>, AVec<'static, TableRead>)>,
-    bytes: AVec<'static, (Want, AVec<'static, u8>)>,
+    reads: Covariant<'static, Vec<(Want, Reads, Reads)>>,
+    bytes: Covariant<'static, Vec<(Want, Covariant<'static, Vec<u8>>)>>,
     lowered: u32,
     own: u32,
     reentered: u32,
@@ -111,6 +113,14 @@ struct Run {
     /// Each cell lowered past its own wants: (cell, lowered, own), the source's per-cell count.
     past_own: Covariant<'static, Vec<(Want, u32, u32)>>,
     asked: Covariant<'static, Vec<LibKey>>,
+}
+
+impl Run {
+    fn reads_of(&self, w: Want) -> Option<(&[TableRead], &[TableRead])> {
+        let i = self.reads.binary_search_by_key(&want_bytes(w), |(cell, _, _)| want_bytes(*cell)).ok()?;
+        let (_, names, evals) = &self.reads[i];
+        Some((names.as_slice(), evals.as_slice()))
+    }
 }
 
 /// `order`'s cells frozen through ONE source and one owned recorder pair (each task entering
@@ -148,17 +158,19 @@ fn shared(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, o
         made.extend_from_iter(source.cells());
         (past_own, made)
     };
-    let mut bytes = AVec::new_in(g);
-    for (w, record) in source.frozen_from(0) {
-        let mut copy = AVec::with_capacity_in(record.len(), g);
-        copy.extend_from_slice(record);
-        bytes.push((w, copy));
+    let mut bytes = Covariant::new(Vec::new(), g);
+    with alloc = g {
+        for (w, record) in source.frozen_from(0) {
+            bytes.push((w, Covariant::new(Vec::from_slice(record), alloc)));
+        }
     }
     bytes.sort_unstable_by_key(|(w, _)| want_bytes(*w));
     drop(source);
-    let mut reads = AVec::new_in(g);
-    for w in made.iter().copied() {
-        reads.push((w, owned(&freeze, w), owned(&evals, w)));
+    let mut reads = Covariant::new(Vec::new(), g);
+    with alloc = g {
+        for w in made.iter().copied() {
+            reads.push((w, owned(&freeze, w), owned(&evals, w)));
+        }
     }
     reads.sort_unstable_by_key(|(w, _, _)| want_bytes(*w));
     assert!(freeze.broken().is_none() && evals.broken().is_none(), "the recorders refused: {:?} {:?}", freeze.broken(), evals.broken());
@@ -167,22 +179,16 @@ fn shared(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, o
 }
 
 /// `w`'s reads in `recorder`, sorted, each once.
-fn owned(recorder: &OwnedRecorder<'static>, w: Want) -> AVec<'static, TableRead> {
-    let mut out = AVec::new_in(a());
-    recorder.reads_of(w, &mut |one| out.push(one)).unwrap_or_else(|e| panic!("the reads of {w:?}: {e}"));
-    out
-}
-
-/// The cells of `run` that are the app's (`cells`), with their reads.
-fn of_app<'r>(run: &'r Run, app: &[Want]) -> AVec<'static, &'r (Want, AVec<'static, TableRead>, AVec<'static, TableRead>)> {
-    let mut out = AVec::new_in(a());
-    out.extend(run.reads.iter().filter(|(w, _, _)| app.contains(w)));
+fn owned(recorder: &OwnedRecorder<'static>, w: Want) -> Reads {
+    let alloc = a();
+    let mut out = Covariant::new(Vec::new(), alloc);
+    recorder.reads_of(w, &mut |one| with alloc = alloc { out.push(one) }).unwrap_or_else(|e| panic!("the reads of {w:?}: {e}"));
     out
 }
 
 /// The names reads a PLAIN recorder took from freezing `w` alone: the set every owner's list
 /// of that run must add up to.
-fn plain(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, w: Want) -> AVec<'static, TableRead> {
+fn plain(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, w: Want) -> Reads {
     let g = a();
     let rec = Recorder::new(RecorderOpts { alloc: g });
     let evals = Recorder::new(RecorderOpts { alloc: g });
@@ -195,10 +201,7 @@ fn plain(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, w:
     let made = head_task(view, &mut source, w, tool(), g);
     assert!(made.failed.is_none(), "{w:?} alone failed");
     drop(source);
-    let mut out = rec.finish().unwrap_or_else(|e| panic!("the plain reads of {w:?}: {e}"));
-    out.sort_unstable();
-    out.dedup();
-    out
+    rec.finish().unwrap_or_else(|e| panic!("the plain reads of {w:?}: {e}"))
 }
 
 /// Each cell's own reads, equal whoever asked first; a run alone adds up to the plain set; the
@@ -218,10 +221,9 @@ fn a_cells_reads_are_its_own_from_a_shared_source() {
     let (mut names_reads, mut eval_reads) = (0usize, 0usize);
     for w in app.iter().copied() {
         let alone = shared(names, sized, frame, &[w], Owning::Each);
-        let mine = |run: &Run| run.reads.iter().find(|(x, _, _)| *x == w).map(|(_, n, e)| (n.clone(), e.clone())).unwrap_or_else(|| panic!("{w:?} not frozen"));
-        let (n, e) = mine(&alone);
-        assert!(mine(&forward) == (n.clone(), e.clone()), "ORACLE: {w:?}'s reads from the source shared in key order differ from its reads alone");
-        assert!(mine(&backward) == (n.clone(), e.clone()), "ORACLE: {w:?}'s reads from the source shared in reversed order differ from its reads alone");
+        let (n, e) = alone.reads_of(w).unwrap_or_else(|| panic!("{w:?} not frozen"));
+        assert!(forward.reads_of(w) == Some((n, e)), "ORACLE: {w:?}'s reads from the source shared in key order differ from its reads alone");
+        assert!(backward.reads_of(w) == Some((n, e)), "ORACLE: {w:?}'s reads from the source shared in reversed order differ from its reads alone");
         // No read dropped or invented: alone, every owner's list adds up to the plain set.
         let mut union = with alloc = a() {
             let mut union = Covariant::new(Vec::new(), alloc);
@@ -238,14 +240,13 @@ fn a_cells_reads_are_its_own_from_a_shared_source() {
     }
     // The nested read: `Third`'s alias chain is frozen inside `aliased`'s freeze, and keeps its
     // own reads there, not `aliased`'s.
-    assert!(of_app(&forward, &app).iter().all(|(_, n, _)| !n.is_empty()), "ORACLE: an app cell owns no read in the shared run");
+    assert!(app.iter().all(|&w| forward.reads_of(w).is_some_and(|(n, _)| !n.is_empty())), "ORACLE: an app cell owns no read in the shared run");
     // The control: every read to the outermost owner (one recorder a head task, as before).
     let planted = shared(names, sized, frame, &app, Owning::Outermost);
     let mut differ = 0usize;
     for w in app.iter().copied() {
         let alone = shared(names, sized, frame, &[w], Owning::Outermost);
-        let mine = |run: &Run| run.reads.iter().find(|(x, _, _)| *x == w).map(|(_, n, e)| (n.clone(), e.clone()));
-        if mine(&planted) != mine(&alone) {
+        if planted.reads_of(w) != alone.reads_of(w) {
             differ += 1;
         }
     }
@@ -276,11 +277,17 @@ fn recursive_head_bytes_and_reads_are_independent_of_the_first_root() {
     let reversed = shared(names, sized, frame, &order, Owning::Each);
     for run in [&forward, &reversed] {
         assert!(run.reentered > 0, "the recursive fixture never reached an open head");
-        assert_eq!(of_app(run, &order).len(), order.len());
-        assert!(order.iter().all(|w| run.bytes.iter().any(|(cell, _)| cell == w)));
+        assert!(order.iter().all(|&w| run.reads_of(w).is_some()));
+        assert!(order.iter().all(|&w| run.bytes.binary_search_by_key(&want_bytes(w), |(cell, _)| want_bytes(*cell)).is_ok()));
     }
-    assert_eq!(forward.bytes.as_slice(), reversed.bytes.as_slice());
-    assert_eq!(forward.reads.as_slice(), reversed.reads.as_slice());
+    assert_eq!(forward.bytes.len(), reversed.bytes.len());
+    for ((w, left), (v, right)) in forward.bytes.iter().zip(reversed.bytes.iter()) {
+        assert_eq!((w, left.as_slice()), (v, right.as_slice()));
+    }
+    assert_eq!(forward.reads.len(), reversed.reads.len());
+    for ((w, n, e), (v, names, evals)) in forward.reads.iter().zip(reversed.reads.iter()) {
+        assert_eq!((w, n.as_slice(), e.as_slice()), (v, names.as_slice(), evals.as_slice()));
+    }
 }
 
 /// Work once: the shared source lowers each item's own wants once and evaluates each constant

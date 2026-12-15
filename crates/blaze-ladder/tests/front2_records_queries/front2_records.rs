@@ -236,7 +236,8 @@ fn answers<'n, S: NamesSource<'n>>(names: S, item: ItemKey) -> String {
             Kind::Variant { adt, .. } => {
                 out.push_str(&format!("  variant of {:?} (its enum by path: {adt:?}), index {:?}\n", names.variant_of(target.key), paths.variant_index(adt, target.key)));
             }
-            _ => {}
+            Kind::Module | Kind::Fn | Kind::Const | Kind::Static | Kind::Struct | Kind::Union | Kind::TraitAlias
+            | Kind::TypeAlias | Kind::Macro | Kind::Builtin(_) | Kind::WideInt { .. } | Kind::Other(_) => {}
         }
     }
     for name in ["println", "vec", "no_such_macro_anywhere"] {

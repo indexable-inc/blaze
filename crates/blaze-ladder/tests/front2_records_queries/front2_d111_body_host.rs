@@ -31,7 +31,7 @@ use blaze_expand::{ReadAnswer, ReadKind, Reads};
 use blaze_ladder::front2::body_host::{BodySources, Sourced};
 use blaze_ladder::front2::body_left::{BodyPlace, file_body_left_reads};
 use blaze_zir::body::call_reads::CallReads;
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::crate_env::{CrateEnv, EnvFacts};
 use blaze_scope::include_place::LeftPackage;
 use blaze_scope::left_reads::{CallAt, file_left_reads};
@@ -66,12 +66,6 @@ impl Member {
     }
 }
 
-fn written(text: &str, alloc: Alloc<'static>) -> AString<'static> {
-    let mut out = AString::new_in(alloc);
-    out.push_str(text);
-    out
-}
-
 #[test]
 fn a_body_call_s_read_outside_the_member_is_one_finding_the_item_host_s() {
     let alloc: Alloc<'static> = blaze_own::testing::heap().alloc();
@@ -97,8 +91,9 @@ fn a_body_call_s_read_outside_the_member_is_one_finding_the_item_host_s() {
         reads.push(ReadKind::ProcMacro, subject, ReadAnswer::Absent).unwrap_or_else(|e| panic!("push: {e:?}"));
     }
     let body = Some(BodyPlace { from: "/0/crates/m/src/lib.rs", start: 100, len: 60 });
-    let sol = CallReads { at: Some(Range { start: 16, end: 30 }), path: written("macros::sol", alloc), shape: CallShape::FnLike, reads: 0..4 };
-    let own = CallReads { at: Some(Range { start: 33, end: 45 }), path: written("macros::own", alloc), shape: CallShape::FnLike, reads: 4..5 };
+    // CallReads owns its path in blaze-zir's string type.
+    let sol = CallReads { at: Some(Range { start: 16, end: 30 }), path: blaze_own::String::from_str_in("macros::sol", alloc), shape: CallShape::FnLike, reads: 0..4 };
+    let own = CallReads { at: Some(Range { start: 33, end: 45 }), path: blaze_own::String::from_str_in("macros::own", alloc), shape: CallShape::FnLike, reads: 4..5 };
 
     // The body host: one finding, at the call, naming it.
     assert_eq!(file_body_left_reads(sources, 0, body, core::slice::from_ref(&sol), &reads, alloc), 1);

@@ -23,8 +23,12 @@
 
 use core::fmt::{self, Write as _};
 
+use blaze_hash::cap::OrderSet;
+use blaze_own::cap::String;
 use blaze_own::fixed::FixedString;
-use blaze_own::{AString, AVec, Alloc, String as OwnString};
+use blaze_own::{Alloc, DropWith};
+
+use crate::guarded::{Guarded, guard};
 
 /// Shared capability-grants wire grammar included verbatim from `library/std` so encoder
 /// (`blaze-cli`) and startup decoder (`library/std`) can never disagree.
@@ -83,25 +87,25 @@ pub struct GrantSpec<'a> {
     /// Write any filesystem path (`--grant fs-write`).
     pub fs_all_wo: bool,
     /// Read-only filesystem path roots (`"fs": { "ro": [...] }` / `--grant fs=ro:<path>` / `--grant fs-read=<path>`).
-    pub fs_ro: AVec<'a, AString<'a>>,
+    pub fs_ro: GrantList<'a>,
     /// Read-write filesystem path roots (`"fs": { "rw": [...] }` / `--grant fs=rw:<path>` / `--grant fs=<path>`).
-    pub fs_rw: AVec<'a, AString<'a>>,
+    pub fs_rw: GrantList<'a>,
     /// Write-only filesystem path roots (`--grant fs-write=<path>`).
-    pub fs_wo: AVec<'a, AString<'a>>,
+    pub fs_wo: GrantList<'a>,
     /// Unrestricted network access (`"net": true` / `--grant net`).
     pub net_all: bool,
     /// Allowed network targets (`host`, `host:port`, `[ipv6]:port`, or IPv6 literal).
-    pub net: AVec<'a, AString<'a>>,
+    pub net: GrantList<'a>,
     /// Unrestricted environment variable reads (`"env": true` / `--grant env`).
     pub env_all: bool,
     /// Allowed environment variable keys (`KEY`) or prefix patterns (`PREFIX*`).
-    pub env: AVec<'a, AString<'a>>,
+    pub env: GrantList<'a>,
     /// Permission to mutate environment variables (`"env_write": true` / `--grant env-write`).
     pub env_write: bool,
     /// Unrestricted subprocess execution (`"proc": true` / `--grant proc`).
     pub proc_all: bool,
     /// Allowed subprocess program names or paths.
-    pub proc: AVec<'a, AString<'a>>,
+    pub proc: GrantList<'a>,
     /// Clock capability (`None` = denied, `Live` = host clock, `Fixed(secs)` = fixed epoch seconds).
     pub time: Option<TimeGrant>,
 }
@@ -301,18 +305,18 @@ pub fn load_grants_spec_with<'a, FFile, FStdin, E>(
     read_stdin: FStdin,
 ) -> Result<GrantSpec<'a>, LoadGrantsError<E>>
 where
-    FFile: FnOnce(&str, Alloc<'a>) -> Result<AString<'a>, E>,
-    FStdin: FnOnce(Alloc<'a>) -> Result<AString<'a>, E>,
+    FFile: FnOnce(&str, Alloc<'a>) -> Result<Guarded<'a, String>, E>,
+    FStdin: FnOnce(Alloc<'a>) -> Result<Guarded<'a, String>, E>,
 {
     match classify_grants_input(raw)? {
         GrantsInput::InlineJson(json) => Ok(parse_grants_json(json, alloc)?),
         GrantsInput::FilePath(path) => {
             let text = read_file(path, alloc).map_err(LoadGrantsError::Read)?;
-            Ok(parse_grants_json(text.as_str(), alloc)?)
+            Ok(parse_grants_json(text.0.as_str(), alloc)?)
         }
         GrantsInput::Stdin => {
             let text = read_stdin(alloc).map_err(LoadGrantsError::Read)?;
-            Ok(parse_grants_json(text.as_str(), alloc)?)
+            Ok(parse_grants_json(text.0.as_str(), alloc)?)
         }
     }
 }
@@ -344,24 +348,18 @@ impl<'a> GrantSpec<'a> {
             fs_all_ro: false,
             fs_all_rw: false,
             fs_all_wo: false,
-            fs_ro: AVec::new_in(alloc),
-            fs_rw: AVec::new_in(alloc),
-            fs_wo: AVec::new_in(alloc),
+            fs_ro: GrantList::new_in(alloc),
+            fs_rw: GrantList::new_in(alloc),
+            fs_wo: GrantList::new_in(alloc),
             net_all: false,
-            net: AVec::new_in(alloc),
+            net: GrantList::new_in(alloc),
             env_all: false,
-            env: AVec::new_in(alloc),
+            env: GrantList::new_in(alloc),
             env_write: false,
             proc_all: false,
-            proc: AVec::new_in(alloc),
+            proc: GrantList::new_in(alloc),
             time: None,
         }
-    }
-
-    /// Returns the allocator handle backing this specification's collections.
-    #[inline]
-    pub const fn allocator(&self) -> Alloc<'a> {
-        *self.fs_ro.allocator()
     }
 
     /// Parses one `--grant <shorthand>` value and merges it additively into `self`.
@@ -380,7 +378,6 @@ impl<'a> GrantSpec<'a> {
                 got: FixedString::new(),
             });
         }
-        let alloc = self.allocator();
         match raw.split_once('=') {
             None => match raw {
                 "all" => self.all = true,
@@ -420,32 +417,32 @@ impl<'a> GrantSpec<'a> {
                         self.fs_all_ro = true;
                     } else if let Some(path) = arg.strip_prefix("ro:") {
                         validate_fs_path("fs.ro", path)?;
-                        push_unique(&mut self.fs_ro, path, alloc)?;
+                        self.fs_ro.push_unique(path, MAX_ARRAY_ITEMS)?;
                     } else {
                         let path = arg.strip_prefix("rw:").unwrap_or(arg);
                         validate_fs_path("fs.rw", path)?;
-                        push_unique(&mut self.fs_rw, path, alloc)?;
+                        self.fs_rw.push_unique(path, MAX_ARRAY_ITEMS)?;
                     }
                 }
                 "fs-read" => {
                     validate_fs_path("fs.ro", arg)?;
-                    push_unique(&mut self.fs_ro, arg, alloc)?;
+                    self.fs_ro.push_unique(arg, MAX_ARRAY_ITEMS)?;
                 }
                 "fs-write" => {
                     validate_fs_path("fs.wo", arg)?;
-                    push_unique(&mut self.fs_wo, arg, alloc)?;
+                    self.fs_wo.push_unique(arg, MAX_ARRAY_ITEMS)?;
                 }
                 "net" => {
                     let _ = parse_net_target_strict(arg)?;
-                    push_unique(&mut self.net, arg, alloc)?;
+                    self.net.push_unique(arg, MAX_ARRAY_ITEMS)?;
                 }
                 "env" => {
                     validate_env_pattern(arg)?;
-                    push_unique(&mut self.env, arg, alloc)?;
+                    self.env.push_unique(arg, MAX_ARRAY_ITEMS)?;
                 }
                 "proc" => {
                     validate_proc_target(arg)?;
-                    push_unique(&mut self.proc, arg, alloc)?;
+                    self.proc.push_unique(arg, MAX_ARRAY_ITEMS)?;
                 }
                 "time" => {
                     let secs = parse_time_u64(arg)?;
@@ -480,26 +477,24 @@ impl<'a> GrantSpec<'a> {
         self.proc_all |= other.proc_all;
         merge_time(&mut self.time, other.time);
 
-        let alloc = self.allocator();
-        extend_unique_infallible(&mut self.fs_ro, &other.fs_ro, alloc);
-        extend_unique_infallible(&mut self.fs_rw, &other.fs_rw, alloc);
-        extend_unique_infallible(&mut self.fs_wo, &other.fs_wo, alloc);
-        extend_unique_infallible(&mut self.net, &other.net, alloc);
-        extend_unique_infallible(&mut self.env, &other.env, alloc);
-        extend_unique_infallible(&mut self.proc, &other.proc, alloc);
+        self.fs_ro.extend_unique(&other.fs_ro, usize::MAX).expect("grant merge allocation failed");
+        self.fs_rw.extend_unique(&other.fs_rw, usize::MAX).expect("grant merge allocation failed");
+        self.fs_wo.extend_unique(&other.fs_wo, usize::MAX).expect("grant merge allocation failed");
+        self.net.extend_unique(&other.net, usize::MAX).expect("grant merge allocation failed");
+        self.env.extend_unique(&other.env, usize::MAX).expect("grant merge allocation failed");
+        self.proc.extend_unique(&other.proc, usize::MAX).expect("grant merge allocation failed");
     }
 
     /// Fallible form of [`GrantSpec::merge`] that returns [`GrantSpecError::Alloc`] instead of
     /// panicking if the allocator refuses memory, or [`GrantSpecError::LimitExceeded`] if a list
     /// exceeds [`MAX_ARRAY_ITEMS`].
     pub fn try_merge(&mut self, other: &GrantSpec<'_>) -> Result<(), GrantSpecError> {
-        let alloc = self.allocator();
-        extend_unique(&mut self.fs_ro, &other.fs_ro, alloc)?;
-        extend_unique(&mut self.fs_rw, &other.fs_rw, alloc)?;
-        extend_unique(&mut self.fs_wo, &other.fs_wo, alloc)?;
-        extend_unique(&mut self.net, &other.net, alloc)?;
-        extend_unique(&mut self.env, &other.env, alloc)?;
-        extend_unique(&mut self.proc, &other.proc, alloc)?;
+        self.fs_ro.extend_unique(&other.fs_ro, MAX_ARRAY_ITEMS)?;
+        self.fs_rw.extend_unique(&other.fs_rw, MAX_ARRAY_ITEMS)?;
+        self.fs_wo.extend_unique(&other.fs_wo, MAX_ARRAY_ITEMS)?;
+        self.net.extend_unique(&other.net, MAX_ARRAY_ITEMS)?;
+        self.env.extend_unique(&other.env, MAX_ARRAY_ITEMS)?;
+        self.proc.extend_unique(&other.proc, MAX_ARRAY_ITEMS)?;
 
         self.all |= other.all;
         self.allow_unsafe |= other.allow_unsafe;
@@ -525,25 +520,25 @@ impl<'a> GrantSpec<'a> {
     ///   `env` (`env` / `env=<KEY|PREFIX*>` / `env-write`),
     ///   `proc` (`proc` / `proc=<prog>`),
     ///   `time` (`time` / `time=<secs>`).
-    pub fn encode_wire<'b>(&self, alloc: Alloc<'b>) -> Result<AString<'b>, GrantSpecError> {
+    pub fn encode_wire<'b>(&self, alloc: Alloc<'b>) -> Result<Guarded<'b, String>, GrantSpecError> {
         // Validate every entry up front — even when a broader flag like `all` or `fs_all_rw`
         // subsumes it — so direct struct mutations can never smuggle wire-injection bytes.
-        for path in &self.fs_ro {
+        for path in self.fs_ro.iter() {
             validate_fs_path("fs.ro", path.as_str())?;
         }
-        for path in &self.fs_rw {
+        for path in self.fs_rw.iter() {
             validate_fs_path("fs.rw", path.as_str())?;
         }
-        for path in &self.fs_wo {
+        for path in self.fs_wo.iter() {
             validate_fs_path("fs.wo", path.as_str())?;
         }
-        for target in &self.net {
+        for target in self.net.iter() {
             let _ = parse_net_target_strict(target.as_str())?;
         }
-        for entry in &self.env {
+        for entry in self.env.iter() {
             validate_env_pattern(entry.as_str())?;
         }
-        for prog in &self.proc {
+        for prog in self.proc.iter() {
             validate_proc_target(prog.as_str())?;
         }
         let encoded_time = match self.time {
@@ -562,7 +557,8 @@ impl<'a> GrantSpec<'a> {
         };
 
         if self.all {
-            return OwnString::try_from_str_in("1:all", alloc).map_err(|_| GrantSpecError::Alloc);
+            let all = with alloc = alloc { String::try_from_str("1:all").map_err(|_| GrantSpecError::Alloc)? };
+            return Ok(guard(all, alloc));
         }
 
         let tokens = with alloc = alloc {
@@ -579,13 +575,13 @@ impl<'a> GrantSpec<'a> {
                         .try_push(GrantToken::FsReadAll)
                         .map_err(|_| GrantSpecError::Alloc)?;
                 } else {
-                    for path in &self.fs_ro {
+                    for path in self.fs_ro.iter() {
                         tokens
                             .try_push(GrantToken::FsRead(path.as_str()))
                             .map_err(|_| GrantSpecError::Alloc)?;
                     }
                 }
-                for path in &self.fs_rw {
+                for path in self.fs_rw.iter() {
                     tokens
                         .try_push(GrantToken::Fs(path.as_str()))
                         .map_err(|_| GrantSpecError::Alloc)?;
@@ -595,7 +591,7 @@ impl<'a> GrantSpec<'a> {
                         .try_push(GrantToken::FsWriteAll)
                         .map_err(|_| GrantSpecError::Alloc)?;
                 } else {
-                    for path in &self.fs_wo {
+                    for path in self.fs_wo.iter() {
                         tokens
                             .try_push(GrantToken::FsWrite(path.as_str()))
                             .map_err(|_| GrantSpecError::Alloc)?;
@@ -609,7 +605,7 @@ impl<'a> GrantSpec<'a> {
                     .try_push(GrantToken::NetAll)
                     .map_err(|_| GrantSpecError::Alloc)?;
             } else {
-                for target in &self.net {
+                for target in self.net.iter() {
                     let (host, port) = parse_net_target_strict(target.as_str())?;
                     tokens
                         .try_push(GrantToken::NetHost { host, port })
@@ -623,7 +619,7 @@ impl<'a> GrantSpec<'a> {
                     .try_push(GrantToken::EnvAll)
                     .map_err(|_| GrantSpecError::Alloc)?;
             } else {
-                for entry in &self.env {
+                for entry in self.env.iter() {
                     let token = match entry.as_str().strip_suffix('*') {
                         Some(prefix) => GrantToken::EnvPrefix(prefix),
                         None => GrantToken::EnvKey(entry.as_str()),
@@ -645,7 +641,7 @@ impl<'a> GrantSpec<'a> {
                     .try_push(GrantToken::ProcAll)
                     .map_err(|_| GrantSpecError::Alloc)?;
             } else {
-                for prog in &self.proc {
+                for prog in self.proc.iter() {
                     tokens
                         .try_push(GrantToken::Proc(prog.as_str()))
                         .map_err(|_| GrantSpecError::Alloc)?;
@@ -661,11 +657,8 @@ impl<'a> GrantSpec<'a> {
             tokens
         };
 
-        let mut out = OwnString::new_in(alloc);
-        let mut writer = TryStringWriter {
-            out: &mut out,
-            oom: false,
-        };
+        let mut out = guard(String::new(), alloc);
+        let mut writer = TryStringWriter::new(&mut out);
         if wire::encode_header(&mut writer, tokens.iter().copied()).is_err() || writer.oom {
             return Err(GrantSpecError::Alloc);
         }
@@ -935,44 +928,86 @@ fn merge_time(dst: &mut Option<TimeGrant>, src: Option<TimeGrant>) {
     }
 }
 
-fn push_unique<'a>(
-    list: &mut AVec<'a, AString<'a>>,
-    value: &str,
-    alloc: Alloc<'a>,
-) -> Result<(), GrantSpecError> {
-    if list.iter().any(|existing| existing.as_str() == value) {
-        return Ok(());
-    }
-    if list.len() >= MAX_ARRAY_ITEMS {
-        return Err(GrantSpecError::LimitExceeded {
-            what: "grant array items",
-            limit: MAX_ARRAY_ITEMS,
-        });
-    }
-    let owned = OwnString::try_from_str_in(value, alloc).map_err(|_| GrantSpecError::Alloc)?;
-    list.try_push(owned).map_err(|_| GrantSpecError::Alloc)
+/// Keep the first occurrence of each grant in wire order. Indexing the strings avoids
+/// rescanning the whole prefix for every JSON entry, shorthand or merged grant.
+#[derive(PartialEq, Eq)]
+pub struct GrantList<'a>(Guarded<'a, GrantEntries>);
+
+#[blaze::linear]
+#[derive(PartialEq, Eq)]
+struct GrantEntries {
+    values: OrderSet<String>,
 }
 
-fn extend_unique<'a>(
-    dst: &mut AVec<'a, AString<'a>>,
-    src: &AVec<'_, AString<'_>>,
-    alloc: Alloc<'a>,
-) -> Result<(), GrantSpecError> {
-    for item in src {
-        push_unique(dst, item.as_str(), alloc)?;
-    }
-    Ok(())
-}
-
-fn extend_unique_infallible<'a>(
-    dst: &mut AVec<'a, AString<'a>>,
-    src: &AVec<'_, AString<'_>>,
-    alloc: Alloc<'a>,
-) {
-    for item in src {
-        if !dst.iter().any(|existing| existing.as_str() == item.as_str()) {
-            dst.push(OwnString::from_str_in(item.as_str(), alloc));
+impl<'a> DropWith<Alloc<'a>> for GrantEntries {
+    #[blaze::consumes]
+    fn drop_with(mut self, alloc: Alloc<'a>) {
+        while let Some(value) = self.values.pop() {
+            value.drop_with(alloc);
         }
+        self.values.drop_with(alloc);
+    }
+}
+
+impl fmt::Debug for GrantList<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter().map(String::as_str)).finish()
+    }
+}
+
+impl core::ops::Index<usize> for GrantList<'_> {
+    type Output = String;
+
+    fn index(&self, index: usize) -> &String {
+        self.0.0.values.get_index(index).expect("grant index out of bounds")
+    }
+}
+
+impl<'a> GrantList<'a> {
+    fn new_in(alloc: Alloc<'a>) -> Self {
+        Self(guard(GrantEntries { values: OrderSet::new() }, alloc))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.0.values.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        self.0.0.values.iter()
+    }
+
+    fn push_unique(&mut self, value: &str, limit: usize) -> Result<(), GrantSpecError> {
+        if self.0.0.values.contains(value) {
+            return Ok(());
+        }
+        if self.len() >= limit {
+            return Err(GrantSpecError::LimitExceeded {
+                what: "grant array items",
+                limit,
+            });
+        }
+        let owned = with alloc = self.0.1 { String::try_from_str(value).map_err(|_| GrantSpecError::Alloc)? };
+        self.insert_new(owned)
+    }
+
+    // Callers check membership before transferring ownership. OrderSet keeps the
+    // original key on duplicates and cannot release a linear replacement itself.
+    fn insert_new(&mut self, #[blaze::consumes] owned: String) -> Result<(), GrantSpecError> {
+        let alloc = self.0.1;
+        with alloc = alloc {
+            if let Err(refused) = self.0.0.values.try_insert(owned) {
+                refused.value.drop_with(alloc);
+                return Err(GrantSpecError::Alloc);
+            }
+        }
+        Ok(())
+    }
+
+    fn extend_unique(&mut self, src: &GrantList<'_>, limit: usize) -> Result<(), GrantSpecError> {
+        for item in src.iter() {
+            self.push_unique(item.as_str(), limit)?;
+        }
+        Ok(())
     }
 }
 
@@ -1070,7 +1105,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
             self.expect_byte(b':', "expected `:` after object key")?;
             self.skip_ws();
 
-            match key.as_str() {
+            match key.0.as_str() {
                 "all" => {
                     mark_seen(&mut seen_mask, 1 << 0, "grants", "all")?;
                     spec.all = self.parse_bool_for("all")?;
@@ -1152,7 +1187,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
             }
             Some(b'"') => {
                 let s = self.parse_string()?;
-                match s.as_str() {
+                match s.0.as_str() {
                     "ro" => {
                         spec.fs_all_ro = true;
                         Ok(())
@@ -1198,7 +1233,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
             self.expect_byte(b':', "expected `:` after `fs` key")?;
             self.skip_ws();
 
-            match key.as_str() {
+            match key.0.as_str() {
                 "ro" => {
                     mark_seen(&mut seen_mask, 1 << 0, "fs", "ro")?;
                     self.parse_string_array("fs.ro", &mut spec.fs_ro, |s| {
@@ -1237,7 +1272,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
         &mut self,
         field: &'static str,
         all_flag: &mut bool,
-        list: &mut AVec<'a, AString<'a>>,
+        list: &mut GrantList<'a>,
         validate: F,
     ) -> Result<(), GrantSpecError>
     where
@@ -1264,7 +1299,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
     fn parse_string_array<F>(
         &mut self,
         field: &'static str,
-        list: &mut AVec<'a, AString<'a>>,
+        list: &mut GrantList<'a>,
         validate: F,
     ) -> Result<(), GrantSpecError>
     where
@@ -1310,8 +1345,12 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                 });
             }
             let item = self.parse_string()?;
-            validate(item.as_str())?;
-            push_unique(list, item.as_str(), self.alloc)?;
+            validate(item.0.as_str())?;
+            // The raw count already bounds this fresh list. The parser and the list
+            // share the spec allocator, so keep the decoded buffer without copying it.
+            if !list.0.0.values.contains(item.0.as_str()) {
+                list.insert_new(item.dismiss().0)?;
+            }
 
             self.skip_ws();
             match self.peek() {
@@ -1403,43 +1442,49 @@ impl<'src, 'a> JsonParser<'src, 'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<AString<'a>, GrantSpecError> {
+    fn parse_string(&mut self) -> Result<Guarded<'a, String>, GrantSpecError> {
         self.expect_byte(b'"', "expected `\"` to start JSON string")?;
-        let mut out = OwnString::new_in(self.alloc);
+        let mut out = guard(String::new(), self.alloc);
         let mut chunk_start = self.pos;
 
         while let Some(b) = self.peek() {
             match b {
                 b'"' => {
                     let tail = &self.src[chunk_start..self.pos];
-                    if out.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
+                    if out.0.len().saturating_add(tail.len()) > MAX_STRING_BYTES {
                         return Err(GrantSpecError::LimitExceeded {
                             what: "JSON string length",
                             limit: MAX_STRING_BYTES,
                         });
                     }
-                    out.try_push_str(tail).map_err(|_| GrantSpecError::Alloc)?;
+                    with alloc = self.alloc {
+                        out.0.try_push_str(tail).map_err(|_| GrantSpecError::Alloc)?;
+                    }
                     self.pos += 1;
                     return Ok(out);
                 }
                 b'\\' => {
                     let prefix = &self.src[chunk_start..self.pos];
-                    if out.len().saturating_add(prefix.len()) > MAX_STRING_BYTES {
+                    if out.0.len().saturating_add(prefix.len()) > MAX_STRING_BYTES {
                         return Err(GrantSpecError::LimitExceeded {
                             what: "JSON string length",
                             limit: MAX_STRING_BYTES,
                         });
                     }
-                    out.try_push_str(prefix).map_err(|_| GrantSpecError::Alloc)?;
+                    with alloc = self.alloc {
+                        out.0.try_push_str(prefix).map_err(|_| GrantSpecError::Alloc)?;
+                    }
                     self.pos += 1;
                     let ch = self.parse_escape()?;
-                    if out.len().saturating_add(ch.len_utf8()) > MAX_STRING_BYTES {
+                    if out.0.len().saturating_add(ch.len_utf8()) > MAX_STRING_BYTES {
                         return Err(GrantSpecError::LimitExceeded {
                             what: "JSON string length",
                             limit: MAX_STRING_BYTES,
                         });
                     }
-                    out.try_push(ch).map_err(|_| GrantSpecError::Alloc)?;
+                    with alloc = self.alloc {
+                        out.0.try_push(ch).map_err(|_| GrantSpecError::Alloc)?;
+                    }
                     chunk_start = self.pos;
                 }
                 0x00..=0x1f => {
@@ -1725,22 +1770,21 @@ fn line_col(src: &str, offset: usize) -> (usize, usize) {
 // Bounded helpers (zero std::String / std::Vec allocation)
 // ---------------------------------------------------------------------------
 
-struct TryStringWriter<'w, 'a> {
-    out: &'w mut AString<'a>,
+pub(crate) struct TryStringWriter<'w, 'a> {
+    out: &'w mut Guarded<'a, String>,
     oom: bool,
+}
+
+impl<'w, 'a> TryStringWriter<'w, 'a> {
+    pub(crate) fn new(out: &'w mut Guarded<'a, String>) -> Self {
+        Self { out, oom: false }
+    }
 }
 
 impl fmt::Write for TryStringWriter<'_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.out.try_push_str(s).is_err() {
-            self.oom = true;
-            return Err(fmt::Error);
-        }
-        Ok(())
-    }
-
-    fn write_char(&mut self, c: char) -> fmt::Result {
-        if self.out.try_push(c).is_err() {
+        let pushed = with alloc = self.out.1 { self.out.0.try_push_str(s) };
+        if pushed.is_err() {
             self.oom = true;
             return Err(fmt::Error);
         }
@@ -1816,7 +1860,9 @@ fn parse_grants_reader<'a>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{AString, Alloc, String as OwnString};
+    use blaze_own::Alloc;
+    use blaze_own::cap::String;
+    use crate::guarded::{Guarded, guard};
 
     use super::{
         GrantSpec, GrantSpecError, GrantToken, GrantsInput, LoadGrantsError, TimeGrant,
@@ -1827,8 +1873,8 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
-    fn str_slices<'a>(items: &'a [AString<'_>]) -> std::vec::Vec<&'a str> {
-        items.iter().map(OwnString::as_str).collect()
+    fn str_slices<'a>(items: &'a super::GrantList<'_>) -> std::vec::Vec<&'a str> {
+        items.iter().map(String::as_str).collect()
     }
 
     #[test]
@@ -1865,11 +1911,11 @@ mod tests {
 
         let encoded = spec.encode_wire(alloc()).expect("encodes wire");
         assert_eq!(
-            encoded.as_str(),
+            encoded.0.as_str(),
             "1:fs-read=.,fs-read=/etc/ssl:certs,fs=./out,fs=dir/a=b\"quoted\",net=api.github.com,net=127.0.0.1:8080,net=[::1]:9000,env=CI,env=GITHUB_*,env-write,proc=git,proc=/usr/bin/env,time=1700000000"
         );
 
-        let decoded: std::vec::Vec<GrantToken<'_>> = wire::decode_tokens(encoded.as_bytes())
+        let decoded: std::vec::Vec<GrantToken<'_>> = wire::decode_tokens(encoded.0.as_bytes())
             .expect("wire header decodes cleanly in grants_wire")
             .collect();
         assert_eq!(
@@ -1904,17 +1950,17 @@ mod tests {
     #[test]
     fn parse_json_boolean_and_string_variants() {
         let deny = parse_grants_json("{}", alloc()).expect("empty object");
-        assert_eq!(deny.encode_wire(alloc()).expect("encode").as_str(), "1:");
+        assert_eq!(deny.encode_wire(alloc()).expect("encode").0.as_str(), "1:");
 
         let all = parse_grants_json(r#"{"all": true}"#, alloc()).expect("all true");
         assert!(all.all);
-        assert_eq!(all.encode_wire(alloc()).expect("encode").as_str(), "1:all");
+        assert_eq!(all.encode_wire(alloc()).expect("encode").0.as_str(), "1:all");
 
         let fs_true = parse_grants_json(r#"{"fs": true, "time": true}"#, alloc()).expect("fs true");
         assert!(fs_true.fs_all_rw);
         assert_eq!(fs_true.time, Some(TimeGrant::Live));
         assert_eq!(
-            fs_true.encode_wire(alloc()).expect("encode").as_str(),
+            fs_true.encode_wire(alloc()).expect("encode").0.as_str(),
             "1:fs,time"
         );
 
@@ -1929,13 +1975,13 @@ mod tests {
         assert!(fs_ro.proc_all);
         assert_eq!(fs_ro.time, None);
         assert_eq!(
-            fs_ro.encode_wire(alloc()).expect("encode").as_str(),
+            fs_ro.encode_wire(alloc()).expect("encode").0.as_str(),
             "1:fs-read,net,env,proc"
         );
 
         let fs_rw = parse_grants_json(r#"{"fs": "rw"}"#, alloc()).expect("fs rw");
         assert!(fs_rw.fs_all_rw);
-        assert_eq!(fs_rw.encode_wire(alloc()).expect("encode").as_str(), "1:fs");
+        assert_eq!(fs_rw.encode_wire(alloc()).expect("encode").0.as_str(), "1:fs");
 
         let unicode = parse_grants_json(
             r#"{"fs": {"ro": ["caf\u00e9", "\uD83D\uDE80/launch"]}}"#,
@@ -2079,22 +2125,22 @@ mod tests {
 
         let encoded = spec.encode_wire(alloc()).expect("encode");
         assert_eq!(
-            encoded.as_str(),
+            encoded.0.as_str(),
             "1:fs-read=.,fs-read=/usr/share,fs=./out,fs=./extra,fs-write=/tmp/logs,net=api.github.com:443,net=[::1]:8080,env=GITHUB_*,env=CI,env-write,proc=git,time=1700000000"
         );
-        assert!(wire::decode_tokens(encoded.as_bytes()).is_some());
+        assert!(wire::decode_tokens(encoded.0.as_bytes()).is_some());
 
         // Unrestricted shorthands
         let mut all = GrantSpec::new_in(alloc());
         all.parse_shorthand("all").expect("all");
-        assert_eq!(all.encode_wire(alloc()).expect("encode").as_str(), "1:all");
+        assert_eq!(all.encode_wire(alloc()).expect("encode").0.as_str(), "1:all");
 
         let mut broad = GrantSpec::new_in(alloc());
         for arg in ["fs=ro", "net", "env", "proc", "time"] {
             broad.parse_shorthand(arg).expect(arg);
         }
         assert_eq!(
-            broad.encode_wire(alloc()).expect("encode").as_str(),
+            broad.encode_wire(alloc()).expect("encode").0.as_str(),
             "1:fs-read,net,env,proc,time"
         );
 
@@ -2175,13 +2221,27 @@ mod tests {
         // Even direct mutation of pub fields is caught by encode_wire!
         let mut forged = GrantSpec::new_in(alloc());
         forged.all = true;
-        forged
-            .fs_ro
-            .push(OwnString::from_str_in(".,all", alloc()));
+        forged.fs_ro.push_unique(".,all", super::MAX_ARRAY_ITEMS).expect("forge path");
         assert!(matches!(
             forged.encode_wire(alloc()),
             Err(GrantSpecError::InvalidValue { field: "fs.ro", .. })
         ));
+    }
+
+    #[test]
+    fn repeated_grants_keep_first_wire_position() {
+        let mut spec = parse_grants_json(
+            r#"{"env":["B","A","\u0042","C","A"]}"#,
+            alloc(),
+        ).expect("repeated JSON entries");
+        spec.parse_shorthand("env=B").expect("repeated shorthand");
+        let extra = parse_grants_json(r#"{"env":["C","D","B"]}"#, alloc()).expect("extra");
+        spec.try_merge(&extra).expect("merge");
+        assert_eq!(str_slices(&spec.env), vec!["B", "A", "C", "D"]);
+        assert_eq!(
+            spec.encode_wire(alloc()).expect("encode").0.as_str(),
+            "1:env=B,env=A,env=C,env=D"
+        );
     }
 
     #[test]
@@ -2209,10 +2269,10 @@ mod tests {
         base.merge(&cli);
         let wire_out = base.encode_wire(alloc()).expect("encode merged");
         assert_eq!(
-            wire_out.as_str(),
+            wire_out.0.as_str(),
             "1:fs-read=.,fs=./out,fs=./cache,net=api.github.com,net=127.0.0.1:8080,env=CI,env=GITHUB_*,env-write,proc=git,time"
         );
-        assert!(wire::decode_tokens(wire_out.as_bytes()).is_some());
+        assert!(wire::decode_tokens(wire_out.0.as_bytes()).is_some());
     }
 
     #[test]
@@ -2220,12 +2280,12 @@ mod tests {
         let inline = load_grants_spec_with(
             r#"{"env": ["HOME"]}"#,
             alloc(),
-            |_, _| Err::<AString<'static>, &'static str>("file should not be read"),
-            |_| Err::<AString<'static>, &'static str>("stdin should not be read"),
+            |_, _| Err::<Guarded<'static, String>, &'static str>("file should not be read"),
+            |_| Err::<Guarded<'static, String>, &'static str>("stdin should not be read"),
         )
         .expect("inline load");
         assert_eq!(
-            inline.encode_wire(alloc()).expect("encode").as_str(),
+            inline.encode_wire(alloc()).expect("encode").0.as_str(),
             "1:env=HOME"
         );
 
@@ -2234,35 +2294,36 @@ mod tests {
             alloc(),
             |path, a| {
                 assert_eq!(path, "policy.json");
-                Ok::<AString<'static>, &'static str>(OwnString::from_str_in(
-                    r#"{"proc": ["git"]}"#,
-                    a,
-                ))
+                let text = with alloc = a { String::from_str(r#"{"proc": ["git"]}"#) };
+                Ok::<_, &'static str>(guard(text, a))
             },
             |_| Err("stdin should not be read"),
         )
         .expect("file load");
         assert_eq!(
-            from_file.encode_wire(alloc()).expect("encode").as_str(),
+            from_file.encode_wire(alloc()).expect("encode").0.as_str(),
             "1:proc=git"
         );
 
         let from_stdin = load_grants_spec_with(
             "@-",
             alloc(),
-            |_, _| Err::<AString<'static>, &'static str>("file should not be read"),
-            |a| Ok(OwnString::from_str_in(r#"{"time": true}"#, a)),
+            |_, _| Err::<Guarded<'static, String>, &'static str>("file should not be read"),
+            |a| {
+                let text = with alloc = a { String::from_str(r#"{"time": true}"#) };
+                Ok(guard(text, a))
+            },
         )
         .expect("stdin load");
         assert_eq!(
-            from_stdin.encode_wire(alloc()).expect("encode").as_str(),
+            from_stdin.encode_wire(alloc()).expect("encode").0.as_str(),
             "1:time"
         );
 
         let err = load_grants_spec_with(
             "@missing.json",
             alloc(),
-            |_, _| Err::<AString<'static>, &'static str>("ENOENT"),
+            |_, _| Err::<Guarded<'static, String>, &'static str>("ENOENT"),
             |_| Err("unused"),
         )
         .expect_err("io error");

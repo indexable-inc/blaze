@@ -32,7 +32,7 @@ use blaze_hash::HashMap;
 use blaze_hash::cap::Map;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
-use blaze_own::{ARc, AVec, Alloc, Bump, Erased, LocalShare};
+use blaze_own::{ARc, Alloc, Bump, Erased, LocalShare};
 use blaze_scope::attr_values::RowValue;
 use blaze_scope::crate_roots::RootsLost;
 use blaze_scope::expansion_origins::OriginsView;
@@ -276,10 +276,10 @@ pub trait NamesSource<'n>: Copy {
     fn written_module(self, module: ItemKey, n: u8) -> Result<ItemKey, PathError>;
 
     /// Question 2: the traits method resolution may use in `module`, sorted.
-    fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError>;
+    fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError>;
     /// The traits exported by `module` for a block's glob import `use module::*;` (without
     /// `module`'s crate's implicit standard prelude).
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError>;
+    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError>;
 
     /// Question 3: an enum's variants, in declaration order, as the source holds them: read in
     /// place, never copied per question ([`VariantRows`]).
@@ -709,11 +709,11 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         names::written_module::<&'n str, _>(self, module, n)
     }
 
-    fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+    fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         Names::traits_in_scope(self, module, alloc)
     }
 
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         Names::traits_exported(self, module, alloc)
     }
 
@@ -1116,13 +1116,14 @@ pub const MOST_ERRORS: usize = 64;
 pub struct Log<'n> {
     /// Each crate's name, by index: what an error names.
     crate_names: &'n [&'n str],
-    errors: RefCell<AVec<'n, SourceError<'n>>>,
+    errors: RefCell<Covariant<'n, Vec<SourceError<'n>>>>,
     dropped: Cell<u32>,
 }
 
 impl<'n> Log<'n> {
     pub fn new(crate_names: &'n [&'n str], alloc: Alloc<'n>) -> Log<'n> {
-        Log { crate_names, errors: RefCell::new(AVec::with_capacity_in(8, alloc)), dropped: Cell::new(0) }
+        let errors = with alloc = alloc { Covariant::new(Vec::with_capacity(8), alloc) };
+        Log { crate_names, errors: RefCell::new(errors), dropped: Cell::new(0) }
     }
 
     fn name(&self, krate: usize) -> &'n str {
@@ -1132,7 +1133,9 @@ impl<'n> Log<'n> {
     fn put(&self, error: SourceError<'n>) {
         let mut errors = self.errors.borrow_mut();
         if errors.len() < MOST_ERRORS {
-            errors.push(error);
+            with alloc = errors.get().1 {
+                errors.push(error);
+            }
         } else {
             // Keep the first changed file even if secondary errors filled the log.
             if error.stale_file().is_some() && !errors.iter().any(|e| e.stale_file().is_some()) {
@@ -1143,8 +1146,8 @@ impl<'n> Log<'n> {
     }
 
     /// The errors kept, in the order met.
-    pub fn errors(&self) -> Ref<'_, AVec<'n, SourceError<'n>>> {
-        self.errors.borrow()
+    pub fn errors(&self) -> Ref<'_, Vec<SourceError<'n>>> {
+        Ref::map(self.errors.borrow(), |errors| &**errors)
     }
 
     /// How many errors past [`MOST_ERRORS`] were met and not kept.
@@ -1911,7 +1914,7 @@ impl<'n> Records<'n> {
 
     /// What could not be answered so far. Not empty: the result of whatever was checked over
     /// these records since the log was last read is void (module docs).
-    pub fn errors(&self) -> Ref<'_, AVec<'n, SourceError<'n>>> {
+    pub fn errors(&self) -> Ref<'_, Vec<SourceError<'n>>> {
         self.log.errors()
     }
 
@@ -2038,13 +2041,13 @@ impl<'n> Records<'n> {
     }
 
     /// [`NamesSource::traits_in_scope`] with every cell consulted put in `sink`.
-    pub fn traits_in_scope_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+    pub fn traits_in_scope_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]> + use<'b>, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
         names::traits_in_scope::<&'n str, _>(&logged, module, alloc)
     }
 
     /// [`NamesSource::traits_exported`] with every cell consulted put in `sink`.
-    pub fn traits_exported_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+    pub fn traits_exported_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]> + use<'b>, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
         names::traits_exported::<&'n str, _>(&logged, module, alloc)
     }
@@ -2457,11 +2460,11 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         names::written_module::<&'n str, _>(self, module, n)
     }
 
-    fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+    fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         names::traits_in_scope::<&'n str, _>(self, module, alloc)
     }
 
-    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<AVec<'b, ItemKey>, PathError> {
+    fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         names::traits_exported::<&'n str, _>(self, module, alloc)
     }
 

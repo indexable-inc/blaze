@@ -39,9 +39,9 @@
 
 use blaze_ids::ContentId;
 use blaze_hash::cap::Set;
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 
-use crate::guarded::guard;
+use crate::guarded::{Covariant, guard};
 use blaze_typeck as tc;
 use blaze_typeck::{BodyPath, Question, Segment, StableHasher};
 
@@ -219,14 +219,14 @@ impl core::fmt::Display for ReadsError {
 #[derive(Debug)]
 pub struct BodyReads<'a> {
     /// Sorted by fact, one row per fact.
-    pub rows: AVec<'a, Read>,
+    pub rows: Covariant<'a, Vec<Read>>,
     pub reach: Reach,
 }
 
 impl<'a> BodyReads<'a> {
     /// The list of a body whose check did not run.
     pub fn not_checked(alloc: Alloc<'a>) -> BodyReads<'a> {
-        BodyReads { rows: AVec::new_in(alloc), reach: Reach::NotChecked }
+        BodyReads { rows: Covariant::new(Vec::new(), alloc), reach: Reach::NotChecked }
     }
 
     /// What the list does not hold, for every body alike.
@@ -273,12 +273,12 @@ pub struct Asked<'a> {
     /// gap answered as missing): a finished clean check hands its list back in its `Checked`.
     pub finished: Option<tc::ReadList<'static>>,
     /// Every question the last round that ended in a need asked, sorted, without duplicates.
-    pub questions: AVec<'a, Question>,
+    pub questions: Covariant<'a, Vec<Question>>,
 }
 
 impl<'a> Asked<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Asked<'a> {
-        Asked { finished: None, questions: AVec::new_in(alloc) }
+        Asked { finished: None, questions: Covariant::new(Vec::new(), alloc) }
     }
 }
 
@@ -397,7 +397,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
 /// The rows of `questions` (each with its answer's digest in `answers`, or none of them with
 /// one), sorted by fact, one row per fact. Two questions that are one fact must have one
 /// answer.
-pub fn facts_of<'a>(questions: &[Question], answers: Option<&[u64]>, module: tc::ItemKey, paths: &[BodyPath], segments: &[Segment], alloc: Alloc<'a>) -> Result<AVec<'a, Read>, ReadsError> {
+pub fn facts_of<'a>(questions: &[Question], answers: Option<&[u64]>, module: tc::ItemKey, paths: &[BodyPath], segments: &[Segment], alloc: Alloc<'a>) -> Result<Covariant<'a, Vec<Read>>, ReadsError> {
     facts_with_buckets(questions, answers, module, paths, segments, None, alloc)
 }
 
@@ -420,15 +420,16 @@ pub fn facts_with_buckets<'a>(
     segments: &[Segment],
     buckets: Option<(&super::buckets::Buckets, super::buckets::Seen)>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, Read>, ReadsError> {
-    let mut rows: AVec<'a, Read> = AVec::new_in(alloc);
+) -> Result<Covariant<'a, Vec<Read>>, ReadsError> {
+    let mut rows = with alloc = alloc { Covariant::new(Vec::with_capacity(questions.len()), alloc) };
     let mut bucket_facts = super::buckets::BucketReadUnion::new(alloc);
     let mut cached_sight: Option<super::buckets::Sight<'_>> = None;
     let mut unread_added = false;
     let mut traits_added = guard(Set::new(), alloc);
     for (i, &q) in questions.iter().enumerate() {
         let answer = answers.and_then(|all| all.get(i).copied());
-        rows.push(Read { fact: fact_of(q, module, paths, segments)?, answer });
+        let fact = fact_of(q, module, paths, segments)?;
+        with alloc = alloc { rows.push(Read { fact, answer }); }
         let Some((b, seen)) = buckets else { continue };
         let bucket_row = |bucket: &super::buckets::BucketRead| Read { fact: Fact { kind: FactKind::CrateBucket, key: bucket.krate, detail: bucket.bucket }, answer: Some(bucket.answer) };
         match q {
@@ -452,15 +453,16 @@ pub fn facts_with_buckets<'a>(
                             }
                         },
                     };
-                    rows.extend(own.iter().filter(|bucket| sight.sees_read(bucket) && bucket_facts.keep_fact(bucket)).map(bucket_row));
-                    if let Some((unread, trait_filter)) = shared {
-                        if !unread_added {
-                            unread_added = true;
-                            rows.extend(unread.iter().filter(|bucket| sight.sees_read(bucket) && bucket_facts.keep_fact(bucket)).map(bucket_row));
-                        }
-                        let new_trait = with alloc = alloc { traits_added.0.insert(trait_) };
-                        if new_trait {
-                            rows.extend(trait_filter.iter().filter(|bucket| sight.sees_read(bucket) && bucket_facts.keep_fact(bucket)).map(bucket_row));
+                    with alloc = alloc {
+                        rows.extend_from_iter(own.iter().filter(|bucket| sight.sees_read(bucket) && bucket_facts.keep_fact(bucket)).map(bucket_row));
+                        if let Some((unread, trait_filter)) = shared {
+                            if !unread_added {
+                                unread_added = true;
+                                rows.extend_from_iter(unread.iter().filter(|bucket| sight.sees_read(bucket) && bucket_facts.keep_fact(bucket)).map(bucket_row));
+                            }
+                            if traits_added.0.insert(trait_) {
+                                rows.extend_from_iter(trait_filter.iter().filter(|bucket| sight.sees_read(bucket) && bucket_facts.keep_fact(bucket)).map(bucket_row));
+                            }
                         }
                     }
                 });
@@ -468,8 +470,16 @@ pub fn facts_with_buckets<'a>(
                     return Err(err);
                 }
             }
-            Question::Inherent(shape, _) => rows.extend(b.inherent_reads(shape).iter().filter(|bucket| bucket_facts.keep_fact(bucket)).map(bucket_row)),
-            _ => {}
+            Question::Inherent(shape, _) => with alloc = alloc {
+                rows.extend_from_iter(b.inherent_reads(shape).iter().filter(|bucket| bucket_facts.keep_fact(bucket)).map(bucket_row));
+            },
+            Question::FnSig(_) | Question::Predicates(_) | Question::Adt(_) | Question::ImplHeader(_)
+            | Question::AssocItem(..) | Question::TraitsInScope(_) | Question::Path(..) | Question::Lang(_)
+            | Question::LangPath(_) | Question::Const(_) | Question::Opaque(_) | Question::Attrs(_)
+            | Question::TraitDef(_) | Question::AssocParent(_) | Question::ConstHolds(..) | Question::ConstParams(_)
+            | Question::Closure(..) | Question::Coroutine(..) | Question::AssocGenerics(..) | Question::TypeAlias(_)
+            | Question::FieldDefaults(_) | Question::MemberVisible(..) | Question::MemberUnstable(..)
+            | Question::AdtHeader(_) | Question::ConstCall(_) => {}
         }
     }
     rows.sort_unstable();

@@ -31,7 +31,8 @@ use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_core::Driver;
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::{Kind as _, TestIndex};
-use blaze_own::{AVec, Alloc, Bump, Vec};
+use blaze_own::{Alloc, Bump};
+use crate::guarded::{Scratch, dedup_sorted};
 use blaze_run::TestId;
 use blaze_run::plan::{Basis, Outcome};
 use blaze_run::postings::{self, Ask, Postings, PostingsError};
@@ -50,6 +51,14 @@ pub(crate) const CONE_VERSION: u32 = 1;
 const MAX_CONE_NODES: usize = 1 << 20;
 const MAX_CONE_EDGES: usize = 1 << 22;
 const MAX_CONE_TESTS: usize = 1 << 19;
+
+// Every node has a key, digest and CSR offset. The final offset follows the nodes.
+fn cone_payload_len(nodes: usize, edges: usize, tests: usize) -> usize {
+    nodes.saturating_mul(16 + 32 + 4)
+        .saturating_add(4)
+        .saturating_add(edges.saturating_mul(4))
+        .saturating_add(tests.saturating_mul(16 + 32 + 4 + 4 + 1 + 32))
+}
 
 const CONE_PTR_KEY_DOMAIN: &str = "blaze test affected cone ptr 1";
 const CONE_RECORD_KEY_DOMAIN: &str = "blaze test affected cone record 1";
@@ -117,9 +126,9 @@ pub(crate) struct TestConeEntry {
 /// Compact Compressed Sparse Row (CSR) reverse adjacency graph: `callee_node -> sorted callers`.
 pub(crate) struct ReverseEdgeCsr<'a> {
     /// Length `node_count + 1`; callers of node `u` live at `callers[offsets[u]..offsets[u + 1]]`.
-    pub offsets: AVec<'a, u32>,
+    pub offsets: Scratch<'a, u32>,
     /// Sorted, deduplicated caller dense node indices for each callee node.
-    pub callers: AVec<'a, u32>,
+    pub callers: Scratch<'a, u32>,
 }
 
 impl ReverseEdgeCsr<'_> {
@@ -138,26 +147,26 @@ impl ReverseEdgeCsr<'_> {
 pub(crate) struct TestReachabilityMap<'a> {
     pub config_digest: ConfigDigest,
     /// Strictly sorted, deduplicated item keys; dense node index `i` identifies `node_items[i]`.
-    pub node_items: AVec<'a, ItemKey>,
+    pub node_items: Scratch<'a, ItemKey>,
     /// Parallel to `node_items`: last verified digest of each node.
-    pub node_digests: AVec<'a, ItemDigest>,
+    pub node_digests: Scratch<'a, ItemDigest>,
     /// Reverse CSR (`callee_node -> caller_nodes`) for $O(|Affected|)$ reverse transitive closure.
     pub reverse_csr: ReverseEdgeCsr<'a>,
     /// Canonically sorted by `(suite_idx, row_idx, test_item)`.
-    pub tests: AVec<'a, TestConeEntry>,
+    pub tests: Scratch<'a, TestConeEntry>,
 }
 
 #[cfg(test)]
 impl<'a> TestReachabilityMap<'a> {
     pub(crate) fn empty(config_digest: ConfigDigest, alloc: Alloc<'a>) -> Self {
-        let mut offsets = Vec::with_capacity_in(1, alloc);
-        offsets.push(0);
+        let mut offsets = with alloc = alloc { Scratch::with_capacity(1) };
+        with alloc = alloc { offsets.push(0); }
         Self {
             config_digest,
-            node_items: Vec::new_in(alloc),
-            node_digests: Vec::new_in(alloc),
-            reverse_csr: ReverseEdgeCsr { offsets, callers: Vec::new_in(alloc) },
-            tests: Vec::new_in(alloc),
+            node_items: with alloc = alloc { Scratch::new() },
+            node_digests: with alloc = alloc { Scratch::new() },
+            reverse_csr: ReverseEdgeCsr { offsets, callers: with alloc = alloc { Scratch::new() } },
+            tests: with alloc = alloc { Scratch::new() },
         }
     }
 }
@@ -176,16 +185,12 @@ impl<'a> TestReachabilityMap<'a> {
     }
 
     /// Encodes this map into canonical deterministic `BZAC` v1 bytes.
-    pub(crate) fn encode<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, u8> {
+    pub(crate) fn encode<'b>(&self) -> Scratch<'b, u8> using alloc: Alloc<'b> {
         let node_count = u32::try_from(self.node_items.len()).unwrap_or(u32::MAX);
         let edge_count = u32::try_from(self.reverse_csr.callers.len()).unwrap_or(u32::MAX);
         let test_count = u32::try_from(self.tests.len()).unwrap_or(u32::MAX);
-        let estimated = 52usize
-            .saturating_add(self.node_items.len().saturating_mul(48))
-            .saturating_add(self.reverse_csr.offsets.len().saturating_mul(4))
-            .saturating_add(self.reverse_csr.callers.len().saturating_mul(4))
-            .saturating_add(self.tests.len().saturating_mul(92));
-        let mut out = Vec::with_capacity_in(estimated, alloc);
+        let payload = cone_payload_len(self.node_items.len(), self.reverse_csr.callers.len(), self.tests.len());
+        let mut out = Scratch::with_capacity(52usize.saturating_add(payload));
         out.extend_from_slice(&CONE_MAGIC);
         out.extend_from_slice(&CONE_VERSION.to_le_bytes());
         out.extend_from_slice(&self.config_digest.0);
@@ -231,7 +236,7 @@ impl<'a> TestReachabilityMap<'a> {
     }
 
     /// Decodes canonical `BZAC` v1 bytes with strict bounds, monotonicity, and invariant checks.
-    pub(crate) fn decode(bytes: &[u8], alloc: Alloc<'a>) -> Result<Self, ConeCodecError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, ConeCodecError> using alloc: Alloc<'a> {
         let mut cursor = ByteCursor::new(bytes);
         let magic = cursor.take_array::<4>()?;
         if magic != CONE_MAGIC {
@@ -254,9 +259,12 @@ impl<'a> TestReachabilityMap<'a> {
         if test_count > MAX_CONE_TESTS {
             return Err(ConeCodecError::LimitExceeded { what: "tests" });
         }
+        if cursor.remaining() < cone_payload_len(node_count, edge_count, test_count) {
+            return Err(ConeCodecError::Truncated);
+        }
 
-        let mut node_items = Vec::with_capacity_in(node_count, alloc);
-        let mut node_digests = Vec::with_capacity_in(node_count, alloc);
+        let mut node_items = Scratch::with_capacity(node_count);
+        let mut node_digests = Scratch::with_capacity(node_count);
         let mut prev_item: Option<u128> = None;
         for _ in 0..node_count {
             let raw = u128::from_le_bytes(cursor.take_array::<16>()?);
@@ -271,7 +279,7 @@ impl<'a> TestReachabilityMap<'a> {
             node_digests.push(digest);
         }
 
-        let mut offsets = Vec::with_capacity_in(node_count + 1, alloc);
+        let mut offsets = Scratch::with_capacity(node_count + 1);
         let mut prev_off = 0u32;
         for idx in 0..=node_count {
             let off = cursor.take_u32()?;
@@ -288,7 +296,7 @@ impl<'a> TestReachabilityMap<'a> {
             return Err(ConeCodecError::CorruptCsr);
         }
 
-        let mut callers = Vec::with_capacity_in(edge_count, alloc);
+        let mut callers = Scratch::with_capacity(edge_count);
         let node_count_u32 = u32::try_from(node_count).map_err(|_| ConeCodecError::LimitExceeded { what: "nodes" })?;
         for _ in 0..edge_count {
             let caller = cursor.take_u32()?;
@@ -298,7 +306,7 @@ impl<'a> TestReachabilityMap<'a> {
             callers.push(caller);
         }
 
-        let mut tests = Vec::with_capacity_in(test_count, alloc);
+        let mut tests = Scratch::with_capacity(test_count);
         for _ in 0..test_count {
             let test_item = ItemKey(u128::from_le_bytes(cursor.take_array::<16>()?));
             let test_id = TestId(cursor.take_array::<32>()?);
@@ -403,50 +411,52 @@ impl<'a> ByteCursor<'a> {
 
 /// Deterministic builder for [`TestReachabilityMap`].
 pub(crate) struct TestConeBuilder<'a> {
-    items: AVec<'a, (ItemKey, ItemDigest)>,
-    edges: AVec<'a, (ItemKey, ItemKey)>,
-    tests: AVec<'a, TestConeEntry>,
+    alloc: Alloc<'a>,
+    items: Scratch<'a, (ItemKey, ItemDigest)>,
+    edges: Scratch<'a, (ItemKey, ItemKey)>,
+    tests: Scratch<'a, TestConeEntry>,
 }
 
 impl<'a> TestConeBuilder<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> Self {
         Self {
-            items: Vec::new_in(alloc),
-            edges: Vec::new_in(alloc),
-            tests: Vec::new_in(alloc),
+            alloc,
+            items: with alloc = alloc { Scratch::new() },
+            edges: with alloc = alloc { Scratch::new() },
+            tests: with alloc = alloc { Scratch::new() },
         }
     }
 
     pub(crate) fn add_item(&mut self, item: ItemKey, digest: ItemDigest) {
-        self.items.push((item, digest));
+        with alloc = self.alloc { self.items.push((item, digest)); }
     }
 
     /// Records a directed dependency edge `caller -> callee`.
     pub(crate) fn add_edge(&mut self, caller: ItemKey, callee: ItemKey) {
         if caller != callee {
-            self.edges.push((caller, callee));
+            with alloc = self.alloc { self.edges.push((caller, callee)); }
         }
     }
 
     pub(crate) fn add_test(&mut self, entry: TestConeEntry) {
-        self.tests.push(entry);
+        with alloc = self.alloc { self.tests.push(entry); }
     }
 
     /// Builds a canonically sorted, deduplicated [`TestReachabilityMap`] with dense reverse CSR.
     pub(crate) fn build(mut self, config_digest: ConfigDigest, alloc: Alloc<'a>) -> TestReachabilityMap<'a> {
         // Ensure every item referenced in edges or tests has a node slot even if not explicitly added.
         let extra_len = self.edges.len().saturating_mul(2).saturating_add(self.tests.len());
-        let mut all_items: AVec<'a, (ItemKey, ItemDigest, bool)> =
-            Vec::with_capacity_in(self.items.len().saturating_add(extra_len), alloc);
+        let mut all_items: Scratch<'a, (ItemKey, ItemDigest, bool)> =
+            with alloc = alloc { Scratch::with_capacity(self.items.len().saturating_add(extra_len)) };
         for &(item, digest) in self.items.iter() {
-            all_items.push((item, digest, true));
+            with alloc = alloc { all_items.push((item, digest, true)); }
         }
         for &(caller, callee) in self.edges.iter() {
-            all_items.push((caller, ItemDigest::default(), false));
-            all_items.push((callee, ItemDigest::default(), false));
+            with alloc = alloc { all_items.push((caller, ItemDigest::default(), false)); }
+            with alloc = alloc { all_items.push((callee, ItemDigest::default(), false)); }
         }
         for entry in self.tests.iter() {
-            all_items.push((entry.test_item, ItemDigest::default(), false));
+            with alloc = alloc { all_items.push((entry.test_item, ItemDigest::default(), false)); }
         }
         // Explicit digests sort before synthetic placeholders (`true > false` -> descending bool),
         // with digest tie-breaking for total-order determinism regardless of insertion order.
@@ -457,34 +467,34 @@ impl<'a> TestConeBuilder<'a> {
                 .then_with(|| a.1.0.cmp(&b.1.0))
         });
 
-        let mut node_items = Vec::new_in(alloc);
-        let mut node_digests = Vec::new_in(alloc);
+        let mut node_items = with alloc = alloc { Scratch::new() };
+        let mut node_digests = with alloc = alloc { Scratch::new() };
         for &(item, digest, _) in all_items.iter() {
             if node_items.last().copied() == Some(item) {
                 continue;
             }
-            node_items.push(item);
-            node_digests.push(digest);
+            with alloc = alloc { node_items.push(item); }
+            with alloc = alloc { node_digests.push(digest); }
         }
 
         let node_count = node_items.len();
         // Reverse pairs: (callee_node, caller_node).
-        let mut rev_pairs: AVec<'a, (u32, u32)> = Vec::with_capacity_in(self.edges.len(), alloc);
+        let mut rev_pairs: Scratch<'a, (u32, u32)> = with alloc = alloc { Scratch::with_capacity(self.edges.len()) };
         for &(caller, callee) in self.edges.iter() {
             if let (Ok(c_idx), Ok(t_idx)) = (
                 node_items.binary_search_by_key(&caller.0, |k| k.0),
                 node_items.binary_search_by_key(&callee.0, |k| k.0),
             ) && let (Ok(c_u32), Ok(t_u32)) = (u32::try_from(c_idx), u32::try_from(t_idx))
             {
-                rev_pairs.push((t_u32, c_u32));
+                with alloc = alloc { rev_pairs.push((t_u32, c_u32)); }
             }
         }
         rev_pairs.sort_unstable();
-        rev_pairs.dedup();
+        dedup_sorted(&mut rev_pairs);
 
-        let mut offsets = Vec::with_capacity_in(node_count + 1, alloc);
-        let mut callers = Vec::with_capacity_in(rev_pairs.len(), alloc);
-        offsets.push(0u32);
+        let mut offsets = with alloc = alloc { Scratch::with_capacity(node_count + 1) };
+        let mut callers = with alloc = alloc { Scratch::with_capacity(rev_pairs.len()) };
+        with alloc = alloc { offsets.push(0u32); }
         let mut cursor = 0usize;
         for callee in 0..node_count {
             let callee_u32 = u32::try_from(callee).unwrap_or(u32::MAX);
@@ -492,10 +502,10 @@ impl<'a> TestConeBuilder<'a> {
                 if t != callee_u32 {
                     break;
                 }
-                callers.push(c);
+                with alloc = alloc { callers.push(c); }
                 cursor += 1;
             }
-            offsets.push(u32::try_from(callers.len()).unwrap_or(u32::MAX));
+            with alloc = alloc { offsets.push(u32::try_from(callers.len()).unwrap_or(u32::MAX)); }
         }
 
         let pass_state_ord = |state: TestPassState| -> (u8, [u8; 32]) {
@@ -514,7 +524,21 @@ impl<'a> TestConeBuilder<'a> {
                 .then_with(|| a.test_id.0.cmp(&b.test_id.0))
                 .then_with(|| pass_state_ord(a.last_state).cmp(&pass_state_ord(b.last_state)))
         });
-        self.tests.dedup_by(|a, b| a.suite_idx == b.suite_idx && a.row_idx == b.row_idx && a.test_item == b.test_item);
+        // Keep the first (canonical) state for each test identity.
+        let mut kept = 0;
+        let mut previous = None;
+        for read in 0..self.tests.len() {
+            let entry = &self.tests[read];
+            let identity = (entry.suite_idx, entry.row_idx, entry.test_item);
+            if previous != Some(identity) {
+                if kept != read {
+                    self.tests[kept] = self.tests[read];
+                }
+                kept += 1;
+                previous = Some(identity);
+            }
+        }
+        self.tests.truncate(kept);
 
         TestReachabilityMap {
             config_digest,
@@ -556,7 +580,7 @@ pub(crate) struct AffectedDecision {
 /// Complete affected-test execution plan returned by [`compute_affected_tests`].
 #[must_use]
 pub(crate) struct AffectedPlan<'a> {
-    pub decisions: AVec<'a, AffectedDecision>,
+    pub decisions: Scratch<'a, AffectedDecision>,
     pub tests_executed_planned: u64,
     pub tests_skipped_unaffected: u64,
     pub visited_nodes: u64,
@@ -626,19 +650,21 @@ pub(crate) fn compute_affected_tests<'a>(
     #[cfg(test)] plant: AffectedPlant,
     alloc: Alloc<'a>,
 ) -> AffectedPlan<'a> {
-    let mut decisions = Vec::with_capacity_in(map.tests.len(), alloc);
+    let mut decisions = with alloc = alloc { Scratch::with_capacity(map.tests.len()) };
 
     if mode == TestSelectionMode::ForceAll {
         let mut executed = 0u64;
         for entry in map.tests.iter() {
-            decisions.push(AffectedDecision {
-                test_item: entry.test_item,
-                test_id: entry.test_id,
-                suite_idx: entry.suite_idx,
-                row_idx: entry.row_idx,
-                run: true,
-                reason: AffectReason::ForceAll,
-            });
+            with alloc = alloc {
+                decisions.push(AffectedDecision {
+                    test_item: entry.test_item,
+                    test_id: entry.test_id,
+                    suite_idx: entry.suite_idx,
+                    row_idx: entry.row_idx,
+                    run: true,
+                    reason: AffectReason::ForceAll,
+                });
+            }
             executed = executed.saturating_add(1);
         }
         return AffectedPlan {
@@ -658,14 +684,16 @@ pub(crate) fn compute_affected_tests<'a>(
     if config_changed {
         let mut executed = 0u64;
         for entry in map.tests.iter() {
-            decisions.push(AffectedDecision {
-                test_item: entry.test_item,
-                test_id: entry.test_id,
-                suite_idx: entry.suite_idx,
-                row_idx: entry.row_idx,
-                run: true,
-                reason: AffectReason::ConfigChanged,
-            });
+            with alloc = alloc {
+                decisions.push(AffectedDecision {
+                    test_item: entry.test_item,
+                    test_id: entry.test_id,
+                    suite_idx: entry.suite_idx,
+                    row_idx: entry.row_idx,
+                    run: true,
+                    reason: AffectReason::ConfigChanged,
+                });
+            }
             executed = executed.saturating_add(1);
         }
         return AffectedPlan {
@@ -679,13 +707,13 @@ pub(crate) fn compute_affected_tests<'a>(
 
     let node_count = map.node_items.len();
     let word_count = node_count.div_ceil(64).max(1);
-    let mut direct_bits: AVec<'a, u64> = Vec::with_capacity_in(word_count, alloc);
-    direct_bits.resize(word_count, 0);
-    let mut visited_bits: AVec<'a, u64> = Vec::with_capacity_in(word_count, alloc);
-    visited_bits.resize(word_count, 0);
+    let mut direct_bits: Scratch<'a, u64> = with alloc = alloc { Scratch::with_capacity(word_count) };
+    with alloc = alloc { direct_bits.resize(word_count, 0); }
+    let mut visited_bits: Scratch<'a, u64> = with alloc = alloc { Scratch::with_capacity(word_count) };
+    with alloc = alloc { visited_bits.resize(word_count, 0); }
 
     // Queue entries: (dense_node_idx, hop_depth).
-    let mut queue: AVec<'a, (u32, u32)> = Vec::new_in(alloc);
+    let mut queue: Scratch<'a, (u32, u32)> = with alloc = alloc { Scratch::new() };
     let mut unknown_changed = false;
 
     for &item in changed_items {
@@ -693,7 +721,7 @@ pub(crate) fn compute_affected_tests<'a>(
             let idx = usize::try_from(node).unwrap_or(usize::MAX);
             bit_set(direct_bits.as_mut_slice(), idx);
             if bit_set(visited_bits.as_mut_slice(), idx) {
-                queue.push((node, 0));
+                with alloc = alloc { queue.push((node, 0)); }
             }
         } else {
             unknown_changed = true;
@@ -706,7 +734,7 @@ pub(crate) fn compute_affected_tests<'a>(
             let idx = usize::try_from(node).unwrap_or(usize::MAX);
             bit_set(direct_bits.as_mut_slice(), idx);
             if bit_set(visited_bits.as_mut_slice(), idx) {
-                queue.push((node, 0));
+                with alloc = alloc { queue.push((node, 0)); }
             }
         }
     }
@@ -726,7 +754,7 @@ pub(crate) fn compute_affected_tests<'a>(
             let idx = usize::try_from(caller).unwrap_or(usize::MAX);
             if bit_set(visited_bits.as_mut_slice(), idx) {
                 visited_nodes = visited_nodes.saturating_add(1);
-                queue.push((caller, next_depth));
+                with alloc = alloc { queue.push((caller, next_depth)); }
             }
         }
     }
@@ -769,14 +797,16 @@ pub(crate) fn compute_affected_tests<'a>(
         } else {
             skipped = skipped.saturating_add(1);
         }
-        decisions.push(AffectedDecision {
-            test_item: entry.test_item,
-            test_id: entry.test_id,
-            suite_idx: entry.suite_idx,
-            row_idx: entry.row_idx,
-            run,
-            reason,
-        });
+        with alloc = alloc {
+            decisions.push(AffectedDecision {
+                test_item: entry.test_item,
+                test_id: entry.test_id,
+                suite_idx: entry.suite_idx,
+                row_idx: entry.row_idx,
+                run,
+                reason,
+            });
+        }
     }
 
     AffectedPlan {
@@ -832,7 +862,7 @@ pub(crate) fn load_suite_cone<'a, D: Driver>(
     if record.tag != TestIndex::TAG {
         return Ok(None);
     }
-    Ok(TestReachabilityMap::decode(record.bytes, alloc).ok())
+    with alloc = alloc { Ok(TestReachabilityMap::decode(record.bytes).ok()) }
 }
 
 /// Persists a `BZAC` reachability map for `(suite_id, checkout)` into `Lent` (`Namespace::LOCAL`)
@@ -845,7 +875,7 @@ pub(crate) fn save_suite_cone<D: Driver>(
     map: &TestReachabilityMap<'_>,
     alloc: Alloc<'_>,
 ) -> Result<CasKey, CacheError> {
-    let encoded = map.encode(alloc);
+    let encoded = with alloc = alloc { map.encode() };
     let record_key = cone_record_key(encoded.as_slice());
     let ptr_key = cone_ptr_key(suite_id, checkout);
     lent.put(&record_key, Namespace::LOCAL, TestIndex::TAG, encoded.as_slice()).map_err(CacheError::Store)?;
@@ -873,22 +903,23 @@ pub(crate) fn moved_postings<'a>(
         _ => {}
     }
     let alloc = bump.alloc();
-    let mut pairs: AVec<'a, (Ask, TestId)> = Vec::new_in(alloc);
-    let mut named: AVec<'a, TestId> = Vec::new_in(alloc);
+    let mut pairs: Scratch<'a, (Ask, TestId)> = with alloc = alloc { Scratch::new() };
+    // Postings::tests_of writes to its allocator-parameterized output buffer.
+    let mut named = blaze_own::Vec::new_in(alloc);
     for &ask in moved {
         for postings in suites {
             named.clear();
             postings.tests_of(ask, &mut named);
-            pairs.extend(named.iter().map(|&test| (ask, test)));
+            with alloc = alloc {
+                pairs.extend_from_iter(named.iter().map(|&test| (ask, test)));
+            }
         }
     }
     if pairs.is_empty() {
         return Ok(Postings::EMPTY);
     }
     let encoded = postings::encode(pairs.as_slice(), alloc)?;
-    let mut held = Vec::with_capacity_in(encoded.len(), bump);
-    held.extend_from_slice(encoded.as_slice());
-    Postings::open(held.into_bump_slice())
+    Postings::open(bump.alloc_slice_copy(encoded.as_slice()))
 }
 
 /// A kept pass whose recorded reads stayed unchanged. A pass at a previously seen address
@@ -982,25 +1013,34 @@ mod tests {
             last_state: TestPassState::Passed { pass_digest: pass },
         });
         let map = builder.build(cfg, alloc);
-        let bytes1 = map.encode(alloc);
-        let decoded = TestReachabilityMap::decode(bytes1.as_slice(), alloc).expect("valid BZAC decode");
-        let bytes2 = decoded.encode(alloc);
+        let bytes1 = with alloc = alloc { map.encode() };
+        let decoded = with alloc = alloc {
+            TestReachabilityMap::decode(bytes1.as_slice()).expect("valid BZAC decode")
+        };
+        let bytes2 = with alloc = alloc { decoded.encode() };
         assert_eq!(bytes1.as_slice(), bytes2.as_slice(), "BZAC codec must round-trip byte-for-byte");
 
-        assert_eq!(TestReachabilityMap::decode(&[], alloc).err(), Some(ConeCodecError::Truncated));
+        let decode_error = |bytes: &[u8]| with alloc = alloc { TestReachabilityMap::decode(bytes).err() };
+        assert_eq!(decode_error(&[]), Some(ConeCodecError::Truncated));
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
+        let erased = blaze_own::Erased::new(&counting);
+        let short = &bytes1[..bytes1.len() - 1];
+        let error = with alloc = erased.handle() { TestReachabilityMap::decode(short).err() };
+        assert_eq!(error, Some(ConeCodecError::Truncated));
+        assert_eq!(counting.allocations(), 0, "check the whole payload before reserving graph columns");
         let mut bad_magic = bytes1.as_slice().to_vec();
         bad_magic[0] = b'X';
-        assert_eq!(TestReachabilityMap::decode(&bad_magic, alloc).err(), Some(ConeCodecError::BadMagic));
+        assert_eq!(decode_error(&bad_magic), Some(ConeCodecError::BadMagic));
         let mut bad_ver = bytes1.as_slice().to_vec();
         bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
         assert_eq!(
-            TestReachabilityMap::decode(&bad_ver, alloc).err(),
+            decode_error(&bad_ver),
             Some(ConeCodecError::UnsupportedVersion { found: 99 })
         );
         let mut trailing = bytes1.as_slice().to_vec();
         trailing.push(0xAB);
         assert_eq!(
-            TestReachabilityMap::decode(&trailing, alloc).err(),
+            decode_error(&trailing),
             Some(ConeCodecError::TrailingBytes { count: 1 })
         );
     }
@@ -1292,7 +1332,9 @@ mod tests {
         let loaded_v1 = load_suite_cone(&lent2, suite_id, checkout, alloc)
             .expect("load v1")
             .expect("v1 cone must hit after commit");
-        assert_eq!(loaded_v1.encode(alloc).as_slice(), cone_v1.encode(alloc).as_slice());
+        with alloc = alloc {
+            assert_eq!(loaded_v1.encode().as_slice(), cone_v1.encode().as_slice());
+        }
 
         let cone_v2 = build_cone(2, 200, false, false);
         let key_v2 = save_suite_cone(&lent2, suite_id, checkout, &cone_v2, alloc)
@@ -1309,7 +1351,7 @@ mod tests {
         // Unrooted control (Rule 23): write an identical-shape cone WITHOUT `roots::keep_test_suite`
         // so we prove GC compaction actually sweeps unrooted cones while keeping the rooted one alive.
         let unrooted_cone = build_cone(9, 900, true, false);
-        let unrooted_bytes = unrooted_cone.encode(alloc);
+        let unrooted_bytes = with alloc = alloc { unrooted_cone.encode() };
         let unrooted_rec_key = cone_record_key(unrooted_bytes.as_slice());
         let unrooted_ptr_key = cone_ptr_key(unrooted_suite_id, checkout);
         lent2
@@ -1337,7 +1379,9 @@ mod tests {
         let loaded_v2 = load_suite_cone(&lent3, suite_id, checkout, alloc)
             .expect("load v2 after GC")
             .expect("latest rooted suite cone must survive Liveness::Reached GC compaction");
-        assert_eq!(loaded_v2.encode(alloc).as_slice(), cone_v2.encode(alloc).as_slice());
+        with alloc = alloc {
+            assert_eq!(loaded_v2.encode().as_slice(), cone_v2.encode().as_slice());
+        }
         assert!(
             load_suite_cone(&lent3, unrooted_suite_id, checkout, alloc)
                 .expect("load unrooted control after GC")
@@ -1349,8 +1393,8 @@ mod tests {
         //    directly under a static `(suite_id, checkout)` key (pre-fix design) MUST fail with
         //    Rule-21 `TwoValues` on `TestIndex::TAG` (kind 20).
         let direct_key = CasKey(Hasher::new("planted direct cone key").id(&suite_id).id(&checkout.0).finish());
-        let bytes_v1 = cone_v1.encode(alloc);
-        let bytes_v2 = cone_v2.encode(alloc);
+        let bytes_v1 = with alloc = alloc { cone_v1.encode() };
+        let bytes_v2 = with alloc = alloc { cone_v2.encode() };
         lent3
             .put(&direct_key, Namespace::LOCAL, TestIndex::TAG, bytes_v1.as_slice())
             .expect("initial direct put");

@@ -5,7 +5,7 @@
 
 use blaze_drive::condition::OVER_CAP_RULE;
 use blaze_drive::Print;
-use blaze_own::{AString, Vec};
+use blaze_own::{Alloc, String, Vec};
 use blaze_report::Severity;
 use blaze_report::frame::plain::{self, Plain, PlainClosing, View};
 use blaze_report::frame::words::{self, Area, HelpKind, WordsError};
@@ -23,7 +23,7 @@ use crate::CliError;
 /// One complete diagnostic or group. The input key is evaluated only when making a
 /// stored presentation. It is scoped to that presentation (view, renderer and checkout).
 pub(crate) trait RenderOutput {
-    fn block<'a>(&self, cx: &Cx, key: impl FnOnce() -> blaze_ids::ContentId, draw: impl FnOnce() -> Result<AString<'a>, CliError>) -> Result<(), CliError>;
+    fn block<T: AsRef<str>>(&self, cx: &Cx, key: impl FnOnce() -> blaze_ids::ContentId, draw: impl FnOnce() -> Result<T, CliError>) -> Result<(), CliError>;
 
     /// Observe the actual bytes used for placement, even when the item no longer resolves.
     fn source(&self, _path: &str, _bytes: &[u8]) -> Result<(), CliError> {
@@ -32,8 +32,8 @@ pub(crate) trait RenderOutput {
 }
 
 impl RenderOutput for Out {
-    fn block<'a>(&self, cx: &Cx, _key: impl FnOnce() -> blaze_ids::ContentId, draw: impl FnOnce() -> Result<AString<'a>, CliError>) -> Result<(), CliError> {
-        self.write_all(cx, draw()?.as_bytes())?;
+    fn block<T: AsRef<str>>(&self, cx: &Cx, _key: impl FnOnce() -> blaze_ids::ContentId, draw: impl FnOnce() -> Result<T, CliError>) -> Result<(), CliError> {
+        self.write_all(cx, draw()?.as_ref().as_bytes())?;
         Ok(())
     }
 }
@@ -884,7 +884,7 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
                 Some(file) => format_in!(frame, "{file}"),
                 None => format_in!(frame, "{}", l.about),
             };
-            let mut line = AString::new_in(erased.handle());
+            let mut line = String::new_in(erased.handle());
             if shown.view == View::Person {
                 use core::fmt::Write as _;
                 let label = severity.label();
@@ -935,7 +935,7 @@ fn count(shown: &mut Shown<'_>, severity: Severity, root: bool, fixable: bool) {
 }
 
 /// One plain finding into `line` in `view`.
-fn written(line: &mut AString<'_>, plain: &Plain<'_>, view: View) -> Result<(), CliError> {
+fn written(line: &mut String<Alloc<'_>>, plain: &Plain<'_>, view: View) -> Result<(), CliError> {
     let done = match view {
         View::Json => plain::json(line, plain),
         View::Agent | View::Person => plain::agent(line, plain),
@@ -963,8 +963,8 @@ fn drawing<'a>(
     secondary: Option<(u32, u32)>,
     fix: Option<(Edit<'_>, Change<'_>)>,
     id: &str,
-    alloc: blaze_own::Alloc<'a>,
-) -> Result<AString<'a>, CliError> {
+    alloc: Alloc<'a>,
+) -> Result<String<Alloc<'a>>, CliError> {
     let mut args: [&str; 8] = [""; 8];
     let mut count = 0;
     for piece in message.split('\x1f') {
@@ -974,27 +974,28 @@ fn drawing<'a>(
         args[count] = piece;
         count += 1;
     }
-    let mut headline = AString::new_in(alloc);
-    let mut label = AString::new_in(alloc);
+    // blaze-report writes directly to its allocator-bound text sinks.
+    let mut headline = String::new_in(alloc);
+    let mut label = String::new_in(alloc);
     // A lint's message is whole, in blaze-lint's words (lints.rs `record`): its headline as it is.
-    let name = match crate::lints::rule_of(rule) {
-        Some(lint) => {
-            headline.push_str(message);
-            lint.name()
+    let (name, message) = match crate::lints::rule_of(rule) {
+        Some(lint) => (lint.name(), message),
+        None => {
+            let name = words::say(area, rule, &args[..count], &mut headline, &mut label).map_err(|error| match error {
+                WordsError::NoWording { .. } => CliError::Text { what: "a finding's rule has no words in blaze_report::frame::words::WORDINGS" },
+                WordsError::Arguments { .. } => CliError::Text { what: "a finding's arguments do not match its rule's words" },
+            })?;
+            (name, headline.as_str())
         }
-        None => words::say(area, rule, &args[..count], &mut headline, &mut label).map_err(|error| match error {
-            WordsError::NoWording { .. } => CliError::Text { what: "a finding's rule has no words in blaze_report::frame::words::WORDINGS" },
-            WordsError::Arguments { .. } => CliError::Text { what: "a finding's arguments do not match its rule's words" },
-        })?,
     };
     // Why the fix is the fix: a help's words (blaze-report `HELPS`).
-    let mut reason = AString::new_in(alloc);
+    let mut reason = String::new_in(alloc);
     if let Some((_, change)) = fix {
         words::help_words(&mut reason, change.reason, change.args()).map_err(|_| CliError::Text { what: "a fix's arguments do not match its help's words" })?;
     }
     if shown.view != View::Person {
-        let plain = Plain { id, severity, code: name, path, text: Some(text), start, end, message: headline.as_str(), fix: fix.map(|(edit, _)| (edit, reason.as_str())) };
-        let mut line = AString::new_in(alloc);
+        let plain = Plain { id, severity, code: name, path, text: Some(text), start, end, message, fix: fix.map(|(edit, _)| (edit, reason.as_str())) };
+        let mut line = String::new_in(alloc);
         written(&mut line, &plain, shown.view)?;
         return Ok(line);
     }
@@ -1005,7 +1006,7 @@ fn drawing<'a>(
     let finding = Finding {
         severity,
         rule: name,
-        message: headline.as_str(),
+        message,
         file: 0,
         item,
         primary: Mark { start, end, label: label.as_str() },
@@ -1015,7 +1016,7 @@ fn drawing<'a>(
     let sources = [Source { shown: path, absolute: absolute.0.as_str(), text, first_line: 0 }];
     let ids = [id];
     let input = Input { findings: core::slice::from_ref(&finding), sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &ids };
-    let mut drawn = AString::new_in(alloc);
+    let mut drawn = String::new_in(alloc);
     // A blank line between frames.
     if frame_gap(shown) {
         drawn.push_str("\n");
@@ -1062,7 +1063,7 @@ pub(crate) fn note_from<W: AsRef<str>>(
     let erased = blaze_own::Erased::new(frame);
     out.block(cx, key, || {
         let words = words()?;
-        let mut line = AString::new_in(erased.handle());
+        let mut line = String::new_in(erased.handle());
         match shown.view {
             View::Json => plain::json_note(&mut line, words.as_ref()),
             View::Person | View::Agent => blaze_report::frame::note(&mut line, words.as_ref(), shown.caps),
@@ -1106,7 +1107,7 @@ pub(crate) fn stage_notes(cx: &Cx, not: &[&'static str], shown: &Shown<'_>, fram
 /// `--fix` refused (fix.rs `Refusal`): one line, `refused: <words>` (JSON: `{"refused": ..}`).
 pub fn refused(cx: &Cx, words: &str, shown: &Shown<'_>, frame: &Frame, out: &Out) -> Result<(), CliError> {
     let erased = blaze_own::Erased::new(frame);
-    let mut line = AString::new_in(erased.handle());
+    let mut line = String::new_in(erased.handle());
     match shown.view {
         View::Json => plain::json_refused(&mut line, words),
         View::Person | View::Agent => {
@@ -1139,14 +1140,23 @@ pub fn closing(
         return Ok(());
     }
     let erased = blaze_own::Erased::new(frame);
-    let mut line = AString::new_in(erased.handle());
+    let alloc = erased.handle();
+    let mut line = String::new_in(alloc);
     // The fixes' ids, each once, in the order printed: `--fix` applies the one, or `all`.
-    let mut ids: Vec<&str, &Frame> = Vec::with_capacity_in(shown.fixes.len(), frame);
-    for id in shown.fixes.iter() {
-        if !ids.contains(&id.as_str()) {
-            ids.push(id.as_str());
+    let ids = with alloc = alloc {
+        let mut ids = crate::guarded::Scratch::new();
+        if shown.replay_fixes.is_empty() {
+            ids.reserve(shown.fixes.len());
+            let mut seen = crate::guarded::guard(blaze_hash::cap::Set::with_capacity(shown.fixes.len()), alloc);
+            for id in shown.fixes.iter() {
+                let name = id.as_str();
+                if seen.0.insert(name) {
+                    ids.push(name);
+                }
+            }
         }
-    }
+        ids
+    };
     let ids = if shown.replay_fixes.is_empty() { ids.as_slice() } else { shown.replay_fixes.as_slice() };
     let fix_with = match ids {
         [] => "",

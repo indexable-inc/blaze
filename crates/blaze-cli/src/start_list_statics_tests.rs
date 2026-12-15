@@ -8,7 +8,7 @@ use blaze_ids::ContentId;
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
-use blaze_own::{AVec, Vec};
+use crate::guarded::Scratch;
 
 use super::*;
 
@@ -44,10 +44,8 @@ fn model() -> std::vec::Vec<Line> {
 /// `lines` as a list under [`TODAY`], row by row (the planted writer, `encode_lines`): it
 /// writes malformed groups too, for the reader's refusals.
 fn bytes_of(lines: &[Line], alloc: Alloc<'_>) -> std::vec::Vec<u8> {
-    let mut bytes = with alloc = alloc { crate::guarded::Scratch::new() };
-    encode_lines_to(&TODAY, HEAD_OF, lines, |chunk| {
-        with alloc = alloc { bytes.extend_from_slice(chunk); }
-    }).expect("the model fits");
+    let mut bytes = with alloc = alloc { Scratch::new() };
+    with alloc = alloc { encode_lines(&TODAY, HEAD_OF, lines, &mut bytes) }.expect("the model fits");
     bytes.as_slice().to_vec()
 }
 
@@ -62,8 +60,8 @@ fn groups_bytes(alloc: Alloc<'_>) -> std::vec::Vec<u8> {
         Group { data: &three_data, named: &three_named, values: &[], code: code(3) },
         Group::code(code(4)),
     ];
-    let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
-    encode(&TODAY, HEAD_OF, &groups, &mut bytes).expect("the model fits");
+    let mut bytes = with alloc = alloc { Scratch::new() };
+    with alloc = alloc { encode(&TODAY, HEAD_OF, &groups, &mut bytes) }.expect("the model fits");
     bytes.as_slice().to_vec()
 }
 

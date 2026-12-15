@@ -35,7 +35,7 @@ fn check(source: &str, cases: &[(&str, &[&str])]) {
     for &(name, expected) in cases {
         let body = bodies.iter().find_map(|&(body, _)| match body {
             BodyRef::Free(key) if names.item_text(key)?.name == Some(name) => Some(body),
-            _ => None,
+            BodyRef::Free(_) | BodyRef::Member { .. } => None,
         }).unwrap_or_else(|| panic!("missing fixture function `{name}`"));
         let verdict = world.check(body, alloc);
         assert!(verdict.reads.is_some() && verdict.gaps.is_empty() && verdict.refused.is_none() && verdict.undecided.is_empty(), "{name}: {verdict:?}");

@@ -1278,7 +1278,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         r: Range,
         ty: Option<PNode>,
         carried_owner: Option<(super::anon::HeadOwner, Option<&str>, Option<super::anon::HeadSite<'n>>)>,
-        carried_edits: Option<blaze_own::AVec<'static, super::anon::TextEdit>>,
+        carried_edits: Option<Covariant<'static, CapVec<super::anon::TextEdit>>>,
     ) -> Result<(u128, Option<PNode>), Why> {
         let text = text.trim();
         let orig_source = orig_source.trim();
@@ -1314,7 +1314,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let need_edits = owner_site.is_some() || active_marks.is_some();
         blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
         let scratch = blaze_own::Erased::new(frame);
-        let mut qpath_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(blaze_own::AVec::new_in);
+        let mut qpath_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(|alloc| Covariant::new(CapVec::new(), alloc));
         let with_values = match super::const_qpath::substitute_mapped(self.heads, &resolve_ty, None, text, scratch.handle(), qpath_edits.as_mut()) {
             Ok(done) => done,
             Err(super::const_qpath::Stop::Need(need)) => return Err(Why::NeedConst(need, r)),
@@ -1357,20 +1357,19 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     if first_edits.is_empty() {
                         Some(second_edits)
                     } else {
-                        let mut merged = blaze_own::AVec::with_capacity_in(first_edits.len() + second_edits.len(), alloc);
-                        super::anon::compose_edits(&first_edits, &second_edits, &mut merged).map(|()| merged)
+                        super::anon::compose_edits(&first_edits, &second_edits, alloc)
                     }
                 }
                 (None, Some(second_edits)) if with_values.is_some() => Some(second_edits),
                 (Some(first_edits), _) => Some(first_edits),
-                (None, _) => Some(blaze_own::AVec::new_in(alloc)),
+                (None, _) => Some(Covariant::new(CapVec::new(), alloc)),
             };
             // A macro-written head's expression is lowered with its tokens' marks (anon.rs
             // `head_marks_with_edits`), and keyed by them (`Ask::carry_marks`): zerocopy's
             // `{ $crate::cryptocorrosion_derive_traits!(..) }` in an impl it writes in ppv-lite86,
             // including after inherent-constant and/or qualified-constant substitution.
             let carried_marks = if let Some(marks) = active_marks {
-                let mark_edits = final_edits.as_deref().unwrap_or(&[]);
+                let mark_edits = final_edits.as_ref().map_or(&[][..], |edits| edits.as_slice());
                 match super::anon::head_marks_with_edits(marks, orig_source, text, mark_edits, alloc, r)? {
                     Some(rows) => Some(rows),
                     // Not the item's text: its marks are not read here. Only a `crate` would be
@@ -1460,7 +1459,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let orig_owner = self.head_owner_of(orig_text);
         let active_marks = self.marks_for_slice(orig_text);
         let need_edits = orig_owner.is_some() || active_marks.is_some();
-        let mut inherent_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(blaze_own::AVec::new_in);
+        let mut inherent_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(|alloc| Covariant::new(CapVec::new(), alloc));
         // The substituted text is kept in the allocator of the type table this call holds.
         let substituted = match super::const_inherent::substitute_mapped(self.heads, &inherent_resolve, self_adt, env.module, impl_trait, text, tys.alloc(), inherent_edits.as_mut()) {
             Ok(done) => done,
@@ -1492,7 +1491,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // `ground_self` hands the expression to an anonymous constant (so `<Self as Port>::LEN`
         // in a struct field is selected and evaluated directly without cycling on the struct).
         let self_qself = super::const_qpath::ground_self(tys.view(), env);
-        let mut qpath_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(blaze_own::AVec::new_in);
+        let mut qpath_edits = need_edits.then(|| self.heads.mark_alloc()).flatten().map(|alloc| Covariant::new(CapVec::new(), alloc));
         let qpath_substituted = match super::const_qpath::substitute_mapped(self.heads, &inherent_resolve, self_qself, text, tys.alloc(), qpath_edits.as_mut()) {
             Ok(done) => done,
             Err(super::const_qpath::Stop::Need(need)) => return Err(Why::NeedConst(need, r)),
@@ -1509,8 +1508,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         if first_edits.is_empty() {
                             Some(second_edits)
                         } else {
-                            let mut merged = blaze_own::AVec::with_capacity_in(first_edits.len() + second_edits.len(), alloc);
-                            super::anon::compose_edits(&first_edits, &second_edits, &mut merged).map(|()| merged)
+                            super::anon::compose_edits(&first_edits, &second_edits, alloc)
                         }
                     }
                     (None, Some(second_edits)) => Some(second_edits),
@@ -7808,7 +7806,6 @@ fn arg_slots<'p>(
 mod ptr_width_tests {
     use super::*;
     use blaze_ids::ContentId;
-    use blaze_own::AVec;
 
     #[derive(Clone, Copy)]
     struct CfgOnlySource<'n> {
@@ -7839,11 +7836,11 @@ mod ptr_width_tests {
         fn written_module(self, module: LibKey, _n: u8) -> Result<LibKey, blaze_scope::names::PathError> {
             Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
         }
-        fn traits_in_scope<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<AVec<'b, LibKey>, blaze_scope::names::PathError> {
-            Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+        fn traits_in_scope<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [LibKey]>, blaze_scope::names::PathError> {
+            Err::<&'static [LibKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
         }
-        fn traits_exported<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<AVec<'b, LibKey>, blaze_scope::names::PathError> {
-            Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+        fn traits_exported<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [LibKey]>, blaze_scope::names::PathError> {
+            Err::<&'static [LibKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
         }
         fn variants(self, _owner: LibKey) -> Option<super::super::source::VariantRows<'n>> { None }
         fn variant_of(self, _variant: LibKey) -> Option<(LibKey, u32)> { None }

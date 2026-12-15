@@ -479,23 +479,24 @@ fn render_missing_toolchain_fix_box(
     alloc: Alloc<'_>,
 ) -> String {
     let fetch_label = format!("Install pinned toolchain {expected_id}");
-    let mut options: Vec<FixOption<'_>> = Vec::with_capacity(2);
-    options.push(FixOption {
-        label: fetch_label.as_str(),
-        file_hint: "",
-        command: "blaze sysroot fetch",
-        code_lines: &[],
-    });
-    if include_unset_env {
-        options.push(FixOption {
+    let options = [
+        FixOption {
+            label: fetch_label.as_str(),
+            file_hint: "",
+            command: "blaze sysroot fetch",
+            code_lines: &[],
+        },
+        FixOption {
             label: "Or allow automatic local cutting from workspace sources",
             file_hint: "crates/blaze-toolchain/PINNED",
             command: "unset BLAZE_NO_AUTO_TOOLCHAIN_CUT",
             code_lines: &[],
-        });
-    }
-    let mut rendered = blaze_own::AString::new_in(alloc);
-    fix_box(&mut rendered, &FixBox { title: "fix", options: options.as_slice() }, caps);
+        },
+    ];
+    let options = if include_unset_env { &options[..] } else { &options[..1] };
+    // The report renderer writes directly into its allocator-backed string.
+    let mut rendered = blaze_own::String::new_in(alloc);
+    fix_box(&mut rendered, &FixBox { title: "fix", options }, caps);
     String::from(rendered.as_str().trim_end_matches('\n'))
 }
 

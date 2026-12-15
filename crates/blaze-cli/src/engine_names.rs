@@ -1862,15 +1862,13 @@ pub(crate) fn effect_items_part_name(crate_scope: Name) -> Name {
 
 /// Minimal `Par` strategy that selects `BlockScopes::Bodies` (D189) for unit tests.
 #[cfg(test)]
-struct D189BodiesPar;
+pub(crate) struct BodiesPar;
 
 #[cfg(test)]
-impl blaze_scope::task::Par for D189BodiesPar {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+impl blaze_scope::task::Par for BodiesPar {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
         out.reserve(n);
-        for i in 0..n {
-            out.push(f(i));
-        }
+        blaze_scope::task::Par::map(&blaze_scope::task::Serial, n, f, out);
     }
 
     fn block_scopes(&self) -> blaze_scope::surface::BlockScopes {
@@ -3656,7 +3654,7 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
     let mut shadowed = if non_stdlib {
         shadowed_in_names(pool, parts.names, dep_exports, bump).map_err(WorkerError::Pool)?
     } else {
-        ShadowedNames { test: false, expr_all: false, expr_modules: blaze_own::AVec::new_in(bump.alloc()) }
+        ShadowedNames { test: false, expr_all: false, expr_modules: with alloc = bump.alloc() { crate::guarded::Scratch::new() } }
     };
     if record.findings.iter().any(|(rule, ..)| *rule == crate::names::failed_call::FAILED_CALL) {
         shadowed.expr_all = true;
@@ -3670,7 +3668,7 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
         if !shadowed.expr_all && !shadowed.expr_modules.is_empty() && items_map.is_none() {
             shadowed.expr_all = true;
         }
-        let mut expr_outlines: blaze_own::AVec<'_, blaze_surface::ItemIndex> = blaze_own::AVec::new_in(bump.alloc());
+        let mut expr_outlines = with alloc = bump.alloc() { crate::guarded::Scratch::new() };
         for path in files {
             let file = Name::file(path.as_bytes());
             if let Some((file_outlined, file_record)) =
@@ -3679,7 +3677,10 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
                 let (file_expr, expr_filter): (bool, Option<&[blaze_surface::ItemIndex]>) = if shadowed.expr_all {
                     (true, None)
                 } else if let Some(map) = items_map.as_ref() {
-                    match map.shadowed_outlines_for_path(&file_outlined.path, &shadowed, &mut expr_outlines) {
+                    let matched = with alloc = bump.alloc() {
+                        map.shadowed_outlines_for_path(&file_outlined.path, &shadowed, &mut expr_outlines)
+                    };
+                    match matched {
                         Some(true) => (true, Some(expr_outlines.as_slice())),
                         Some(false) => (false, None),
                         None => (true, None),
@@ -3887,7 +3888,7 @@ fn diff_names_cell_masks(
 struct ShadowedNames<'a> {
     test: bool,
     expr_all: bool,
-    expr_modules: blaze_own::AVec<'a, blaze_id::ItemKey>,
+    expr_modules: crate::guarded::Scratch<'a, blaze_id::ItemKey>,
 }
 
 impl ShadowedNames<'_> {
@@ -3909,7 +3910,7 @@ impl ShadowedNames<'_> {
 struct ShadowedItemsMap<'a> {
     items: blaze_scope::items_record::ItemsRecord<'a>,
     /// Sorted `(checkout_relative_path, file_index)` rows for `0..items.files()`.
-    files: blaze_own::AVec<'a, (&'a str, u32)>,
+    files: crate::guarded::Scratch<'a, (&'a str, u32)>,
 }
 
 impl<'a> ShadowedItemsMap<'a> {
@@ -3920,7 +3921,7 @@ impl<'a> ShadowedItemsMap<'a> {
         let aligned: &'a [u8] = blaze_scope::resolve::aligned(items_bytes, bump);
         let proof = blaze_scope::items_record::VerifiedItems::check_header(aligned).ok()?;
         let items = blaze_scope::items_record::ItemsRecord::from_verified(proof, bump.alloc());
-        let mut files: blaze_own::AVec<'a, (&'a str, u32)> = blaze_own::AVec::with_capacity_in(items.files(), bump.alloc());
+        let mut files = with alloc = bump.alloc() { crate::guarded::Scratch::with_capacity(items.files()) };
         for idx in 0..items.files() {
             let Ok(file_idx) = u32::try_from(idx) else { return None };
             let row = items.file_surface(file_idx).ok()??;
@@ -3929,7 +3930,9 @@ impl<'a> ShadowedItemsMap<'a> {
                 .strip_prefix("/0/")
                 .or_else(|| in_pkg.strip_prefix('/'))
                 .unwrap_or(in_pkg.as_str());
-            files.push((&*bump.alloc_str(rel), file_idx));
+            with alloc = bump.alloc() {
+                files.push((&*bump.alloc_str(rel), file_idx));
+            }
         }
         files.sort_unstable();
         Some(ShadowedItemsMap { items, files })
@@ -3946,8 +3949,8 @@ impl<'a> ShadowedItemsMap<'a> {
         &self,
         file_path: &[u8],
         shadowed: &ShadowedNames<'_>,
-        out: &mut blaze_own::AVec<'_, blaze_surface::ItemIndex>,
-    ) -> Option<bool> {
+        out: &mut blaze_own::cap::Vec<blaze_surface::ItemIndex>,
+    ) -> Option<bool> using alloc: blaze_own::Alloc<'_> {
         out.clear();
         let path_str = core::str::from_utf8(file_path).ok()?;
         let path_str = path_str.strip_prefix("/0/").or_else(|| path_str.strip_prefix('/')).unwrap_or(path_str);
@@ -3976,7 +3979,7 @@ impl<'a> ShadowedItemsMap<'a> {
             return Some(false);
         }
         out.sort_unstable();
-        out.dedup();
+        crate::guarded::dedup_sorted(out);
         Some(true)
     }
 }
@@ -3992,7 +3995,7 @@ impl<'a> ShadowedItemsMap<'a> {
 /// `definition_cell` reads.
 fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &[Verified<'_>], bump: blaze_own::Bump<'b>) -> Result<ShadowedNames<'b>, bstd::task::TaskError> {
     let alloc = bump.alloc();
-    let empty = || ShadowedNames { test: false, expr_all: false, expr_modules: blaze_own::AVec::new_in(alloc) };
+    let empty = || ShadowedNames { test: false, expr_all: false, expr_modules: with alloc = alloc { crate::guarded::Scratch::new() } };
     if names_bytes.is_empty() {
         return Ok(empty());
     }
@@ -4139,10 +4142,10 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
     // shadow only skips probes whose result is already true. Union chunk answers
     // before propagating them down the module tree, including across chunks.
     if shadowed_test && expr_all {
-        return Ok(ShadowedNames { test: true, expr_all: true, expr_modules: blaze_own::AVec::new_in(alloc) });
+        return Ok(ShadowedNames { test: true, expr_all: true, ..empty() });
     }
     let initial = (shadowed_test, expr_all);
-    let mut direct_expr: blaze_own::AVec<'b, blaze_id::ItemKey> = blaze_own::AVec::new_in(alloc);
+    let mut direct_expr = with alloc = alloc { crate::guarded::Scratch::new() };
     pool.map(
         names.modules().len(),
         || Vec::from_iter_in(names.modules().zip(0u32..).map(|(module, item_id)| {
@@ -4395,14 +4398,16 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
         |(test, all, local)| {
             shadowed_test |= test;
             expr_all |= all;
-            direct_expr.extend_from_slice(&local);
+            with alloc = alloc {
+                direct_expr.extend_from_slice(&local);
+            }
         },
     )?;
 
-    let mut expr_modules: blaze_own::AVec<'b, blaze_id::ItemKey> = blaze_own::AVec::new_in(alloc);
+    let mut expr_modules = with alloc = alloc { crate::guarded::Scratch::new() };
     if !expr_all && !direct_expr.is_empty() {
         direct_expr.sort_unstable();
-        direct_expr.dedup();
+        crate::guarded::dedup_sorted(&mut direct_expr);
         // Propagate shadowing to every descendant module in the module tree (textual `macro_rules!`
         // in a parent module is visible to child `mod`s declared after it, and block modules
         // inherit their enclosing module's scope).
@@ -4410,11 +4415,13 @@ fn shadowed_in_names<'b>(pool: NamesPool<'_>, names_bytes: &[u8], dep_exports: &
             if direct_expr.binary_search(&module).is_ok()
                 || names.chain(module).is_some_and(|chain| chain.iter().any(|anc| direct_expr.binary_search(anc).is_ok()))
             {
-                expr_modules.push(module);
+                with alloc = alloc {
+                    expr_modules.push(module);
+                }
             }
         }
         expr_modules.sort_unstable();
-        expr_modules.dedup();
+        crate::guarded::dedup_sorted(&mut expr_modules);
     }
     Ok(ShadowedNames { test: shadowed_test, expr_all, expr_modules })
 }
@@ -5064,12 +5071,14 @@ pub(crate) mod schedule_test {
         assert!(shadowed.module_expr_shadowed(child_mod), "child module of defining module must be expr-shadowed");
 
         let items_map = ShadowedItemsMap::open(&rg_items, "/", bump).expect("open rg items map");
-        let mut outlines: blaze_own::AVec<'_, blaze_surface::ItemIndex> = blaze_own::AVec::new_in(alloc);
-        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/main.rs", &shadowed, &mut outlines), Some(false), "main.rs must have zero shadowed outlines");
-        assert!(outlines.is_empty());
-        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/mod.rs", &shadowed, &mut outlines), Some(false), "doc/mod.rs must have zero shadowed outlines");
-        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/sibling.rs", &shadowed, &mut outlines), Some(false), "sibling.rs must have zero shadowed outlines");
-        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/help.rs", &shadowed, &mut outlines), Some(true), "doc/help.rs must have shadowed outlines");
+        let mut outlines = with alloc = alloc { crate::guarded::Scratch::new() };
+        with alloc = alloc {
+            assert_eq!(items_map.shadowed_outlines_for_path(b"rg/main.rs", &shadowed, &mut outlines), Some(false), "main.rs must have zero shadowed outlines");
+            assert!(outlines.is_empty());
+            assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/mod.rs", &shadowed, &mut outlines), Some(false), "doc/mod.rs must have zero shadowed outlines");
+            assert_eq!(items_map.shadowed_outlines_for_path(b"rg/sibling.rs", &shadowed, &mut outlines), Some(false), "sibling.rs must have zero shadowed outlines");
+            assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/help.rs", &shadowed, &mut outlines), Some(true), "doc/help.rs must have shadowed outlines");
+        }
 
         let heap = blaze_own::testing::heap();
         let help_outline = blaze_zir::file_items::outline(help_src, Edition::E2021, alloc);
@@ -5080,7 +5089,9 @@ pub(crate) mod schedule_test {
         record_shadowed_definition_reads(NamesPool(None), Name::file(b"rg/doc/help.rs"), b"rg/doc/help.rs", help_view, false, true, Some(outlines.as_slice()), &mut record_reads, &mut reads).expect("Names analysis");
         assert_eq!(reads.len(), 1, "only help_fn (body_holds_items=true) in doc/help.rs must record definition_cell");
 
-        assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/help/child.rs", &shadowed, &mut outlines), Some(true), "child.rs must have shadowed outlines");
+        with alloc = alloc {
+            assert_eq!(items_map.shadowed_outlines_for_path(b"rg/doc/help/child.rs", &shadowed, &mut outlines), Some(true), "child.rs must have shadowed outlines");
+        }
         let child_outline = blaze_zir::file_items::outline(child_src, Edition::E2021, alloc);
         let child_bytes = child_outline.to_file_items(child_src, ContentId::of(crate::sweep::FILE_DOMAIN, child_src.as_bytes()), alloc).expect("child file_items");
         let child_view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&child_bytes, bump)).expect("child view");
@@ -5102,7 +5113,9 @@ pub(crate) mod schedule_test {
         assert!(inline_shadowed.module_expr_shadowed(inline_sub));
 
         let inline_map = ShadowedItemsMap::open(&inline_items, "/", bump).expect("open inline items map");
-        assert_eq!(inline_map.shadowed_outlines_for_path(b"inline/lib.rs", &inline_shadowed, &mut outlines), Some(true));
+        with alloc = alloc {
+            assert_eq!(inline_map.shadowed_outlines_for_path(b"inline/lib.rs", &inline_shadowed, &mut outlines), Some(true));
+        }
         let inline_outline = blaze_zir::file_items::outline(inline_src, Edition::E2021, alloc);
         let inline_bytes = inline_outline.to_file_items(inline_src, ContentId::of(crate::sweep::FILE_DOMAIN, inline_src.as_bytes()), alloc).expect("inline file_items");
         let inline_view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&inline_bytes, bump)).expect("inline view");
@@ -5520,7 +5533,7 @@ mod proc_macro_reads_tests {
             Sysroot::default(),
             &MemTexts(src),
             0,
-            &D189BodiesPar,
+            &BodiesPar,
             prepares,
             bump,
         )

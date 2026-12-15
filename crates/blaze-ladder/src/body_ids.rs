@@ -75,7 +75,7 @@ use blaze_tier::record::{FormError, MAGIC};
 use blaze_hash::cap::Map;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 pub use blaze_code::Read;
 use blaze_typeck::ItemKey;
@@ -85,7 +85,7 @@ use crate::code_records::reads::{ReadList, Verdict};
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};
 pub use crate::code_records::PolyCanonicalArtifact;
 use crate::code_records::{Builder, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, ENTRY_FORM, EntryError, EntryView, PanicStrategy, ReadRows, StoreError, VtableDatum, triple};
-use crate::guarded::{Covariant, dedup_sorted};
+use crate::guarded::{Covariant, dedup_sorted, unique_prefix_by};
 use crate::symbols::{fn_symbol_of_name, static_symbol, tls_symbol};
 
 /// Magic + format version for lightweight LIR-only walk entries (`BLZLRS01`): carries all
@@ -110,60 +110,61 @@ pub const LIR_STUB_MAGIC: &[u8; 8] = b"BLZLRS01";
 /// - `reads`: count (u32), then each `(question_len: u32, question: [u8], answer: 32B)`, ascending & unique
 #[expect(clippy::too_many_arguments, reason = "encodes every canonical section of a BLZLRS01 LIR-only walk stub")]
 pub fn make_lir_stub_entry<'a, 'd>(
-    declared: &mut AVec<'_, Declared<'d>>,
+    declared: &mut [Declared<'d>],
     statics: &[ItemKey],
     tls: &[ItemKey],
-    direct_calls: &mut AVec<'_, [u8; 32]>,
-    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    direct_calls: &mut [[u8; 32]],
+    vtables: &mut [VtableDatum<'_>],
     reads: &ReadList<'_>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, CodeRecordError> {
+) -> Result<EntryBuffer<'a>, CodeRecordError> {
     declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
-    declared.dedup();
+    let declarations = unique_prefix_by(declared, |a, b| a == b);
     direct_calls.sort_unstable();
-    direct_calls.dedup();
-    vtables.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
-    vtables.dedup_by(|a, b| a.symbol == b.symbol);
+    let calls = unique_prefix_by(direct_calls, |a, b| a == b);
+    let vtables = crate::code_records::canonical_vtables(vtables);
 
     let len32 = |n: usize, what: &'static str| {
         u32::try_from(n).map_err(|_| CodeRecordError::Seal(FormError::TooLarge { what }))
     };
 
-    let mut out: AVec<'a, u8> = Vec::new_in(alloc);
-    out.extend_from_slice(LIR_STUB_MAGIC);
-    out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+    with alloc = alloc {
+        let mut out = EntryBuffer::new(CapVec::new(), alloc);
+        out.extend_from_slice(LIR_STUB_MAGIC);
+        out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
 
-    out.extend_from_slice(&len32(declared.len(), "LIR stub's declared instances")?.to_le_bytes());
-    for d in declared.iter() {
-        out.extend_from_slice(&d.tabled.0.to_le_bytes());
-        out.extend_from_slice(&len32(d.name.len(), "LIR stub's declared instance name")?.to_le_bytes());
-        out.extend_from_slice(d.name);
+        out.extend_from_slice(&len32(declarations.len(), "LIR stub's declared instances")?.to_le_bytes());
+        for d in declarations {
+            out.extend_from_slice(&d.tabled.0.to_le_bytes());
+            out.extend_from_slice(&len32(d.name.len(), "LIR stub's declared instance name")?.to_le_bytes());
+            out.extend_from_slice(d.name);
+        }
+
+        crate::code_records::put_statics(statics, |bytes| out.extend_from_slice(bytes), alloc)
+            .map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
+        crate::code_records::put_statics(tls, |bytes| out.extend_from_slice(bytes), alloc)
+            .map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
+
+        out.extend_from_slice(&len32(calls.len(), "LIR stub's direct calls")?.to_le_bytes());
+        for call in calls {
+            out.extend_from_slice(call);
+        }
+
+        out.extend_from_slice(&len32(vtables.len(), "LIR stub's vtables")?.to_le_bytes());
+        for v in vtables.iter() {
+            out.extend_from_slice(&v.symbol.0);
+            out.extend_from_slice(&len32(v.datum.len(), "LIR stub's vtable datum")?.to_le_bytes());
+            out.extend_from_slice(v.datum);
+        }
+
+        out.extend_from_slice(&len32(reads.len(), "LIR stub's read list")?.to_le_bytes());
+        for (question, answer) in reads.rows() {
+            out.extend_from_slice(&len32(question.len(), "LIR stub's read-list question")?.to_le_bytes());
+            out.extend_from_slice(question);
+            out.extend_from_slice(&answer.0);
+        }
+        Ok(out)
     }
-
-    crate::code_records::put_statics(statics, &mut out, alloc)
-        .map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
-    crate::code_records::put_statics(tls, &mut out, alloc)
-        .map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
-
-    out.extend_from_slice(&len32(direct_calls.len(), "LIR stub's direct calls")?.to_le_bytes());
-    for sym in direct_calls.iter() {
-        out.extend_from_slice(sym);
-    }
-
-    out.extend_from_slice(&len32(vtables.len(), "LIR stub's vtables")?.to_le_bytes());
-    for v in vtables.iter() {
-        out.extend_from_slice(&v.symbol.0);
-        out.extend_from_slice(&len32(v.datum.len(), "LIR stub's vtable datum")?.to_le_bytes());
-        out.extend_from_slice(v.datum);
-    }
-
-    out.extend_from_slice(&len32(reads.len(), "LIR stub's read list")?.to_le_bytes());
-    for (question, answer) in reads.rows() {
-        out.extend_from_slice(&len32(question.len(), "LIR stub's read-list question")?.to_le_bytes());
-        out.extend_from_slice(question);
-        out.extend_from_slice(&answer.0);
-    }
-    Ok(out)
 }
 
 /// Zero-copy validated view over a `BLZLRS01` LIR-only walk stub.
@@ -666,7 +667,7 @@ impl<'a> WalkEdgeCache<'a> {
 
     /// Encodes the entire edge cache into a deterministic `BLZCEG01` byte image (entries sorted
     /// ascending by `(symbol, content_digest)`, Rule 25).
-    pub fn encode<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, u8>, EntryError> {
+    pub fn encode<'b>(&self, alloc: Alloc<'b>) -> Result<Covariant<'b, CapVec<u8>>, EntryError> {
         let mut order = with alloc = alloc {
             let mut order = Covariant::new(CapVec::with_capacity(self.entries.len()), alloc);
             order.extend_from_iter(0..self.entries.len());
@@ -685,70 +686,72 @@ impl<'a> WalkEdgeCache<'a> {
             }
         });
 
-        let mut out: AVec<'b, u8> = Vec::new_in(alloc);
-        out.extend_from_slice(CALL_EDGES_MAGIC);
-        out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
-        let entry_count = u32::try_from(order.len())
-            .map_err(|_| EntryError::Truncated { what: "BLZCEG01 entry count" })?;
-        out.extend_from_slice(&entry_count.to_le_bytes());
+        with alloc = alloc {
+            let mut out = Covariant::new(CapVec::new(), alloc);
+            out.extend_from_slice(CALL_EDGES_MAGIC);
+            out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+            let entry_count = u32::try_from(order.len())
+                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 entry count" })?;
+            out.extend_from_slice(&entry_count.to_le_bytes());
 
-        for &idx in order.iter() {
-            let Some(entry) = self.entries.as_slice().get(idx) else {
-                continue;
-            };
-            out.extend_from_slice(&entry.symbol.0);
-            out.extend_from_slice(&entry.content_digest);
+            for &idx in order.iter() {
+                let Some(entry) = self.entries.as_slice().get(idx) else {
+                    continue;
+                };
+                out.extend_from_slice(&entry.symbol.0);
+                out.extend_from_slice(&entry.content_digest);
 
-            let callees = slice_range(self.callee_rows.as_slice(), entry.callees)
-                .ok_or(EntryError::Truncated { what: "BLZCEG01 callees" })?;
-            let callee_count = u32::try_from(callees.len())
-                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee count" })?;
-            out.extend_from_slice(&callee_count.to_le_bytes());
-            for &(tabled, at, len) in callees {
-                let start = usize::try_from(at)
-                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee name offset" })?;
-                let n = usize::try_from(len)
-                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee name length" })?;
-                let end = start
-                    .checked_add(n)
-                    .ok_or(EntryError::Truncated { what: "BLZCEG01 callee name end" })?;
-                let name = self
-                    .name_arena
-                    .as_slice().get(start..end)
-                    .ok_or(EntryError::Truncated { what: "BLZCEG01 callee name" })?;
-                out.extend_from_slice(&tabled.0.to_le_bytes());
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(name);
+                let callees = slice_range(self.callee_rows.as_slice(), entry.callees)
+                    .ok_or(EntryError::Truncated { what: "BLZCEG01 callees" })?;
+                let callee_count = u32::try_from(callees.len())
+                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee count" })?;
+                out.extend_from_slice(&callee_count.to_le_bytes());
+                for &(tabled, at, len) in callees {
+                    let start = usize::try_from(at)
+                        .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee name offset" })?;
+                    let n = usize::try_from(len)
+                        .map_err(|_| EntryError::Truncated { what: "BLZCEG01 callee name length" })?;
+                    let end = start
+                        .checked_add(n)
+                        .ok_or(EntryError::Truncated { what: "BLZCEG01 callee name end" })?;
+                    let name = self
+                        .name_arena
+                        .as_slice().get(start..end)
+                        .ok_or(EntryError::Truncated { what: "BLZCEG01 callee name" })?;
+                    out.extend_from_slice(&tabled.0.to_le_bytes());
+                    out.extend_from_slice(&len.to_le_bytes());
+                    out.extend_from_slice(name);
+                }
+
+                let statics = slice_range(self.statics.as_slice(), entry.statics)
+                    .ok_or(EntryError::Truncated { what: "BLZCEG01 statics" })?;
+                let statics_count = u32::try_from(statics.len())
+                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 statics count" })?;
+                out.extend_from_slice(&statics_count.to_le_bytes());
+                for &item in statics {
+                    out.extend_from_slice(&item.0.to_le_bytes());
+                }
+
+                let vtables = slice_range(self.vtables.as_slice(), entry.vtables)
+                    .ok_or(EntryError::Truncated { what: "BLZCEG01 vtables" })?;
+                let vtables_count = u32::try_from(vtables.len())
+                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 vtables count" })?;
+                out.extend_from_slice(&vtables_count.to_le_bytes());
+                for &vsym in vtables {
+                    out.extend_from_slice(&vsym.0);
+                }
+
+                let tls = slice_range(self.thread_locals.as_slice(), entry.thread_locals)
+                    .ok_or(EntryError::Truncated { what: "BLZCEG01 thread-locals" })?;
+                let tls_count = u32::try_from(tls.len())
+                    .map_err(|_| EntryError::Truncated { what: "BLZCEG01 thread-locals count" })?;
+                out.extend_from_slice(&tls_count.to_le_bytes());
+                for &item in tls {
+                    out.extend_from_slice(&item.0.to_le_bytes());
+                }
             }
-
-            let statics = slice_range(self.statics.as_slice(), entry.statics)
-                .ok_or(EntryError::Truncated { what: "BLZCEG01 statics" })?;
-            let statics_count = u32::try_from(statics.len())
-                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 statics count" })?;
-            out.extend_from_slice(&statics_count.to_le_bytes());
-            for &item in statics {
-                out.extend_from_slice(&item.0.to_le_bytes());
-            }
-
-            let vtables = slice_range(self.vtables.as_slice(), entry.vtables)
-                .ok_or(EntryError::Truncated { what: "BLZCEG01 vtables" })?;
-            let vtables_count = u32::try_from(vtables.len())
-                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 vtables count" })?;
-            out.extend_from_slice(&vtables_count.to_le_bytes());
-            for &vsym in vtables {
-                out.extend_from_slice(&vsym.0);
-            }
-
-            let tls = slice_range(self.thread_locals.as_slice(), entry.thread_locals)
-                .ok_or(EntryError::Truncated { what: "BLZCEG01 thread-locals" })?;
-            let tls_count = u32::try_from(tls.len())
-                .map_err(|_| EntryError::Truncated { what: "BLZCEG01 thread-locals count" })?;
-            out.extend_from_slice(&tls_count.to_le_bytes());
-            for &item in tls {
-                out.extend_from_slice(&item.0.to_le_bytes());
-            }
+            Ok(out)
         }
-        Ok(out)
     }
 
     /// Validates and decodes a canonical `BLZCEG01` byte image into a [`WalkEdgeCache`],
@@ -989,7 +992,7 @@ pub enum NameError {
 
 impl fmt::Display for NameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rule = "an instance name is its item's key, a count, the distinct nodes of its arguments and a reference per argument (blaze-ladder symbols.rs `encode_instance`)";
+        let rule = "an instance name is its item's key, a count, the distinct nodes of its arguments and a reference per argument (blaze-ladder symbols.rs `encode_instance_into`)";
         match *self {
             NameError::Truncated { at } => write!(f, "an instance name ends inside a part at byte {at}: {rule}"),
             NameError::Tag { tag, at } => write!(f, "an instance name holds the tag {tag} at byte {at}, which the form never writes: {rule}"),
@@ -1245,13 +1248,13 @@ pub trait Make {
     fn set_checked_body_digest(&mut self, _digest: Option<ContentId>) {}
     /// Appends to `entry` the entry of the instance `name`, tabled as the fn `tabled`, under
     /// `grant`, its fn's proof.
-    fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error>;
+    fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error>;
     /// Appends to `entry` the entry of static `item` (code_records.rs `statics`): its
     /// initializer evaluated, its value made a datum.
-    fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error>;
+    fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error>;
     /// Appends to `entry` the TEMPLATE entry of thread-local `item` (code_records.rs
     /// `statics::make_template_entry`): its initial value made a read-only datum.
-    fn make_thread_local(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error>;
+    fn make_thread_local(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error>;
     /// Takes the canonical poly entry to publish or retain when the walk finishes the last make.
     fn take_poly_artifact(&mut self) -> Option<PolyCanonicalArtifact> {
         None
@@ -1382,7 +1385,7 @@ impl Order {
     /// The entry of this order's row appended to `entry` by `make`, under `grant` (the row's
     /// proof, unread here). `name` is the row's instance name (ignored for a static or a
     /// thread-local, whose item is `tabled`).
-    pub fn make<M: Make>(self, make: &mut M, grant: &M::Grant, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), WalkError<M::Error>> {
+    pub fn make<M: Make>(self, make: &mut M, grant: &M::Grant, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), WalkError<M::Error>> {
         match self.kind {
             RowKind::Instance => {
                 make.set_checked_body_digest(self.checked_body_digest);
@@ -1664,13 +1667,16 @@ pub const DEFAULT_RECURSION_LIMIT: u32 = 128;
 /// and argument references, the arguments bounded by the cap's nodes.
 pub const WALK_MOST_NAME: usize = crate::symbols::NAME_MOST_BYTES + 24 + 4 * crate::symbols::NAME_MOST_NODES as usize;
 
+/// Reusable output for a make. Grow it with the allocator returned by `entry.get().1`.
+pub type EntryBuffer<'a> = Covariant<'a, CapVec<u8>>;
+
 /// The buffers one step of the walk ([`Walk::one`]) fills, made once by the caller and reused
 /// by every step, so a step allocates nothing once they have grown.
 pub struct Scratch<'a> {
     /// The instance name of the row being done (copied out of the walk's arena).
     name: Covariant<'a, CapVec<u8>>,
     /// The entry the maker made in the last step; empty when that step made nothing.
-    made: AVec<'a, u8>,
+    made: EntryBuffer<'a>,
     facts: Covariant<'a, CapVec<Read>>,
     items: Covariant<'a, CapVec<ItemKey>>,
     declared: DeclaredList<'a>,
@@ -1680,7 +1686,7 @@ impl<'a> Scratch<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Scratch<'a> {
         Scratch {
             name: Covariant::new(CapVec::new(), alloc),
-            made: Vec::new_in(alloc),
+            made: EntryBuffer::new(CapVec::new(), alloc),
             facts: Covariant::new(CapVec::new(), alloc),
             items: Covariant::new(CapVec::new(), alloc),
             declared: DeclaredList::new_in(alloc),
@@ -2928,23 +2934,25 @@ mod tests {
     impl Make for Model<'_> {
         type Error = NameError;
         type Grant = Fixture;
-        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, _name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, _name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             self.calls += 1;
             let (_, callees) = CALLS.iter().find(|(f, _)| *f == tabled.0).ok_or(NameError::Tag { tag: 255, at: 0 })?;
             for &(callee, arg) in callees.iter() {
                 let name = name_of(callee, arg, self.alloc);
-                entry.extend_from_slice(&callee.to_le_bytes());
-                entry.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                entry.extend_from_slice(&name);
+                with alloc = entry.get().1 {
+                    entry.extend_from_slice(&callee.to_le_bytes());
+                    entry.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    entry.extend_from_slice(&name);
+                }
             }
             Ok(())
         }
 
-        fn make_static(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make_static(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             panic!("the five-instance model declares no static");
         }
 
-        fn make_thread_local(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make_thread_local(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             panic!("the five-instance model declares no thread-local");
         }
     }
@@ -2962,26 +2970,30 @@ mod tests {
     impl Make for StaticModel<'_> {
         type Error = NameError;
         type Grant = Fixture;
-        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, _name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, _name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             assert_eq!(tabled.0, MAIN, "the statics model has one fn");
             self.fns += 1;
-            entry.extend_from_slice(&S.to_le_bytes());
-            entry.extend_from_slice(&u32::MAX.to_le_bytes());
-            Ok(())
-        }
-
-        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
-            with alloc = self.statics.get().1 {
-                self.statics.push(item);
-            }
-            if item.0 == S {
-                entry.extend_from_slice(&T.to_le_bytes());
+            with alloc = entry.get().1 {
+                entry.extend_from_slice(&S.to_le_bytes());
                 entry.extend_from_slice(&u32::MAX.to_le_bytes());
             }
             Ok(())
         }
 
-        fn make_thread_local(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
+            with alloc = self.statics.get().1 {
+                self.statics.push(item);
+            }
+            if item.0 == S {
+                with alloc = entry.get().1 {
+                    entry.extend_from_slice(&T.to_le_bytes());
+                    entry.extend_from_slice(&u32::MAX.to_le_bytes());
+                }
+            }
+            Ok(())
+        }
+
+        fn make_thread_local(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             panic!("the statics model declares no thread-local");
         }
     }
@@ -3308,8 +3320,10 @@ mod tests {
             args: blaze_typeck::List::EMPTY,
         };
         let witness = blaze_build::instance::witness_body_instance(tabled, erased_args, &[bound], &mut ground).unwrap();
-        let mut encoded = AVec::new_in(alloc);
-        crate::symbols::encode_instance(witness.item, witness.args, ground.view(), alloc, &mut encoded).unwrap();
+        let mut encoded = Covariant::new(CapVec::new(), alloc);
+        with alloc = alloc {
+            crate::symbols::encode_instance_into(witness.item, witness.args, ground.view(), &mut encoded).unwrap();
+        }
         assert!(key(encoded.as_slice()).is_some(), "could not key a layout-only witness body");
         let mut walk = Walk::new_in(alloc);
         let mut store = MemoryStore::new_in(alloc);
@@ -3349,7 +3363,7 @@ mod tests {
     impl Make for RecModel<'_> {
         type Error = NameError;
         type Grant = Fixture;
-        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             assert_eq!(tabled.0, R, "the recursion model has one fn");
             let depth = u32::from_le_bytes([name[20], name[21], name[22], name[23]]) - 1;
             if depth + 1 < self.stop {
@@ -3357,18 +3371,20 @@ mod tests {
                 with alloc = self.alloc {
                     r_name(depth + 1, &mut callee);
                 }
-                entry.extend_from_slice(&R.to_le_bytes());
-                entry.extend_from_slice(&(callee.len() as u32).to_le_bytes());
-                entry.extend_from_slice(&callee);
+                with alloc = entry.get().1 {
+                    entry.extend_from_slice(&R.to_le_bytes());
+                    entry.extend_from_slice(&(callee.len() as u32).to_le_bytes());
+                    entry.extend_from_slice(&callee);
+                }
             }
             Ok(())
         }
 
-        fn make_static(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make_static(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             panic!("the recursion model declares no static");
         }
 
-        fn make_thread_local(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make_thread_local(&mut self, _grant: &Fixture, _item: ItemKey, _entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             panic!("the recursion model declares no thread-local");
         }
     }
@@ -3506,7 +3522,7 @@ mod tests {
                         Begun::Make(pending) => pending,
                     };
                     assert_eq!(split.how(row), How::Making);
-                    let mut made: AVec<'_, u8> = Vec::new_in(alloc);
+                    let mut made = EntryBuffer::new(CapVec::new(), alloc);
                     pending.order().make(&mut split_model, &GRANT, split.name(row), &mut made).expect("made apart from the walk");
                     with alloc = alloc {
                         wave.push((pending, made));
@@ -3584,7 +3600,7 @@ mod tests {
                 panic!("a failed canonical publication must not expose an instance cache hit");
             };
             let instance_key = pending.key().expect("a keyed row");
-            let mut made = AVec::new_in(alloc);
+            let mut made = EntryBuffer::new(CapVec::new(), alloc);
             pending.order().make(&mut model, &GRANT, walk.name(row), &mut made).expect("make the row");
             let artifact = PolyCanonicalArtifact::Publish {
                 key: poly_key,
@@ -3732,7 +3748,7 @@ mod tests {
         let builder = builder();
         let producer = model_producer();
         let entry = name_of(MAIN, None, alloc);
-        let mut expected: AVec<'_, u8> = Vec::new_in(alloc);
+        let mut expected = EntryBuffer::new(CapVec::new(), alloc);
         Model { alloc, calls: 0 }.make(&Fixture(()), ItemKey(MAIN), &entry, &mut expected).expect("main's entry");
         assert!(!expected.is_empty(), "main's entry declares its callees");
 
@@ -3850,7 +3866,7 @@ mod tests {
         else {
             panic!("empty store found plain");
         };
-        let mut made: AVec<'_, u8> = Vec::new_in(alloc);
+        let mut made = EntryBuffer::new(CapVec::new(), alloc);
         pending.order().make(&mut model, &GRANT, &plain_name, &mut made).expect("plain made");
         walk_tool
             .finish::<NameError>(pending, &made, &ids_tool, &mut tool_store, &Toy, 64, &mut scratch)
@@ -3868,11 +3884,8 @@ mod tests {
         let alloc = erased.handle();
 
         // 1. Empty stub round-trips cleanly and dispatches via `EntryForm`.
-        let mut empty_decl: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
-        let mut empty_calls: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
-        let mut empty_vts: AVec<'_, VtableDatum<'_>> = Vec::new_in(alloc);
         let empty_reads = ReadList::empty(alloc);
-        let empty_bytes = make_lir_stub_entry(&mut empty_decl, &[], &[], &mut empty_calls, &mut empty_vts, &empty_reads, alloc)
+        let empty_bytes = make_lir_stub_entry(&mut [], &[], &[], &mut [], &mut [], &empty_reads, alloc)
             .expect("encode empty BLZLRS01");
         assert!(empty_bytes.starts_with(LIR_STUB_MAGIC));
         let empty_view = LirStubView::read(empty_bytes.as_slice()).expect("decode empty BLZLRS01");
@@ -3893,35 +3906,39 @@ mod tests {
         // 2. Populated stub with unsorted/duplicate inputs canonicalizes and round-trips losslessly.
         let mut vt_datum_a = Datum::new_in(Place::ReadOnly, 8, alloc);
         vt_datum_a.bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        let mut vt_bytes_a: AVec<'_, u8> = Vec::new_in(alloc);
+        // blaze_code::datum::SealedDatum::encode requires a stored-allocator byte vector.
+        let mut vt_bytes_a = blaze_own::Vec::new_in(alloc);
         vt_datum_a.seal().expect("seal vt_a").encode(&mut vt_bytes_a);
 
         let mut vt_datum_b = Datum::new_in(Place::ReadOnly, 8, alloc);
         vt_datum_b.bytes.extend_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
-        let mut vt_bytes_b: AVec<'_, u8> = Vec::new_in(alloc);
+        let mut vt_bytes_b = blaze_own::Vec::new_in(alloc);
         vt_datum_b.seal().expect("seal vt_b").encode(&mut vt_bytes_b);
 
-        let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
-        declared.push(Declared { tabled: ItemKey(0x20), name: b"beta" });
-        declared.push(Declared { tabled: ItemKey(0x10), name: b"alpha" });
-        declared.push(Declared { tabled: ItemKey(0x10), name: b"alpha" });
+        let mut declared = [
+            Declared { tabled: ItemKey(0x20), name: b"beta" },
+            Declared { tabled: ItemKey(0x10), name: b"alpha" },
+            Declared { tabled: ItemKey(0x10), name: b"alpha" },
+        ];
 
         let statics = [ItemKey(0x300), ItemKey(0x100), ItemKey(0x300)];
         let tls = [ItemKey(0x400), ItemKey(0x200), ItemKey(0x200)];
 
         let sym_b = [0xBB; 32];
         let sym_a = [0xAA; 32];
-        let mut direct_calls: AVec<'_, [u8; 32]> = Vec::new_in(alloc);
-        direct_calls.push(sym_b);
-        direct_calls.push(sym_a);
-        direct_calls.push(sym_b);
+        let mut direct_calls = [
+            sym_b,
+            sym_a,
+            sym_b,
+        ];
 
         let vt_sym_b = Symbol([0x22; 32]);
         let vt_sym_a = Symbol([0x11; 32]);
-        let mut vtables: AVec<'_, VtableDatum<'_>> = Vec::new_in(alloc);
-        vtables.push(VtableDatum { symbol: vt_sym_b, datum: vt_bytes_b.as_slice() });
-        vtables.push(VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() });
-        vtables.push(VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() });
+        let mut vtables = [
+            VtableDatum { symbol: vt_sym_b, datum: vt_bytes_b.as_slice() },
+            VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() },
+            VtableDatum { symbol: vt_sym_a, datum: vt_bytes_a.as_slice() },
+        ];
 
         let log = ReadLog::new(ReadPlant::None, alloc);
         log.ask_foreign_fn(ItemKey(0x99), Some("puts"));
@@ -4041,13 +4058,13 @@ mod tests {
         fn set_checked_body_digest(&mut self, digest: Option<ContentId>) {
             self.inner.set_checked_body_digest(digest);
         }
-        fn make(&mut self, grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make(&mut self, grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             self.inner.make(grant, tabled, name, entry)
         }
-        fn make_static(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make_static(&mut self, grant: &Fixture, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             self.inner.make_static(grant, item, entry)
         }
-        fn make_thread_local(&mut self, grant: &Fixture, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
+        fn make_thread_local(&mut self, grant: &Fixture, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), NameError> {
             self.inner.make_thread_local(grant, item, entry)
         }
         fn verify(&mut self, _tabled: ItemKey, _name: &[u8], _entry: &[u8]) -> Result<Option<Verdict>, NameError> {
@@ -4128,7 +4145,7 @@ mod tests {
             let mut model = VerifyingModel { inner: Model { alloc, calls: 0 }, verify_calls: 0 };
             let form = VerifyingToy { declared_calls: Cell::new(0) };
             let mut scratch = Scratch::new_in(alloc);
-            let mut made: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut made = EntryBuffer::new(CapVec::new(), alloc);
             let mut at = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("root");
             while at < walk.len() {
                 if walk.how(at) == How::Waiting {
@@ -4191,7 +4208,7 @@ mod tests {
             let mut model = VerifyingModel { inner: Model { alloc, calls: 0 }, verify_calls: 0 };
             let form = VerifyingToy { declared_calls: Cell::new(0) };
             let mut scratch = Scratch::new_in(alloc);
-            let mut made: AVec<'_, u8> = Vec::new_in(alloc);
+            let mut made = EntryBuffer::new(CapVec::new(), alloc);
             let mut at = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("root");
             while at < walk.len() {
                 if walk.how(at) == How::Waiting {

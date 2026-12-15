@@ -25,7 +25,7 @@ use core::fmt::{self, Write as _};
 
 use blaze_id::ItemKey as LibKey;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::resolve::{At, CrateNames, ExpandNote, Names, NamesNote};
 use blaze_scope::task::item_attrs;
 use blaze_surface::{AttrKind, CallShape, ItemDetail, Namespace, PathKind, ScopeError};
@@ -56,7 +56,7 @@ const LINKS: [&str; 3] = [": a body it needs: ", " an array length names: ", ": 
 
 /// One row's evidence: at most [`MOST_LINES`] lines, and how many more were found.
 pub struct WhyBlock<'a> {
-    lines: Covariant<'a, Vec<AString<'a>>>,
+    lines: Covariant<'a, Vec<Covariant<'a, String>>>,
     more: usize,
     alloc: Alloc<'a>,
 }
@@ -86,7 +86,7 @@ impl<'a> WhyBlock<'a> {
         }
     }
 
-    pub fn lines(&self) -> &[AString<'a>] {
+    pub fn lines(&self) -> &[Covariant<'a, String>] {
         self.lines.as_slice()
     }
 
@@ -121,27 +121,29 @@ impl fmt::Write for TextWriter<'_, '_> {
 }
 
 /// `text` on one line (each newline a space), cut at `most` characters with `...` after.
-pub fn flat_cut<'a>(text: &str, most: usize, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(text.len().min(most + 3), alloc);
-    for (n, c) in text.chars().enumerate() {
-        if n == most {
-            out.push_str("...");
-            break;
+pub fn flat_cut<'a>(text: &str, most: usize, alloc: Alloc<'a>) -> Covariant<'a, String> {
+    with alloc = alloc {
+        let mut out = Covariant::new(String::with_capacity(text.len().min(most.saturating_add(3))), alloc);
+        for (n, c) in text.chars().enumerate() {
+            if n == most {
+                out.push_str("...");
+                break;
+            }
+            out.push(if c == '\n' { ' ' } else { c });
         }
-        out.push(if c == '\n' { ' ' } else { c });
+        out
     }
-    out
 }
 
 /// The links of a refusal's chain (`text` cut at each of [`LINKS`]), INNERMOST FIRST: the
 /// last thing needed leads. A text with no marker is one link.
-pub fn chain_links<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'t str> {
-    let mut links: AVec<'a, &'t str> = AVec::with_capacity_in(4, alloc);
-    for link in chain_parts(text) {
-        links.push(link);
+pub fn chain_links<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Covariant<'a, Vec<&'t str>> {
+    with alloc = alloc {
+        let mut links = Covariant::new(Vec::with_capacity(4), alloc);
+        links.extend_from_iter(chain_parts(text));
+        links.reverse();
+        links
     }
-    links.as_mut_slice().reverse();
-    links
 }
 
 fn chain_parts(text: &str) -> impl Iterator<Item = &str> {
@@ -160,13 +162,15 @@ fn chain_parts(text: &str) -> impl Iterator<Item = &str> {
 /// The line of `text` that holds `start`, the bytes `start..end` (cut at the line's end)
 /// between `[[` and `]]`, and that line's number (1-based); `None` when the range is not in
 /// `text` on character boundaries.
-pub fn marked_line<'a>(text: &str, start: usize, end: usize, alloc: Alloc<'a>) -> Option<(usize, AString<'a>)> {
+pub fn marked_line<'a>(text: &str, start: usize, end: usize, alloc: Alloc<'a>) -> Option<(usize, Covariant<'a, String>)> {
     let (number, parts) = marked_parts(text, start, end)?;
-    let mut out = AString::with_capacity_in(parts.iter().map(|part| part.len()).sum(), alloc);
-    for part in parts {
-        out.push_str(part);
+    with alloc = alloc {
+        let mut out = Covariant::new(String::with_capacity(parts.iter().map(|part| part.len()).sum()), alloc);
+        for part in parts {
+            out.push_str(part);
+        }
+        Some((number, out))
     }
-    Some((number, out))
 }
 
 fn marked_parts(text: &str, start: usize, end: usize) -> Option<(usize, [&str; 5])> {
@@ -198,10 +202,8 @@ pub fn failed_segment(why: &str) -> Option<usize> {
 }
 
 /// The segments of a written path, each without its generic arguments (`a::B<T>` is `a`, `B`).
-pub fn plain_segments<'t, 'a>(written: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'t str> {
-    let mut out: AVec<'a, &'t str> = AVec::with_capacity_in(4, alloc);
-    each_plain_segment(written, |segment| out.push(segment));
-    out
+pub fn plain_segments<'t, 'a>(written: &'t str, alloc: Alloc<'a>) -> Covariant<'a, Vec<&'t str>> {
+    with alloc = alloc { segment_scratch(written) }
 }
 
 fn each_plain_segment<'t>(written: &'t str, mut each: impl FnMut(&'t str)) {
@@ -250,14 +252,17 @@ fn segment_scratch<'t, 'a>(written: &'t str) -> Covariant<'a, Vec<&'t str>> usin
 }
 
 /// Each `ItemKey(..)` token of `text`, in order, each once.
-pub fn key_tokens<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> AVec<'a, &'t str> {
-    let mut out: AVec<'a, &'t str> = AVec::with_capacity_in(4, alloc);
-    for token in key_parts(text) {
-        if !out.contains(&token) {
-            out.push(token);
+pub fn key_tokens<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Covariant<'a, Vec<&'t str>> {
+    with alloc = alloc {
+        let mut out = Covariant::new(Vec::with_capacity(4), alloc);
+        let mut seen = Covariant::new(blaze_hash::cap::Set::new(), alloc);
+        for token in key_parts(text) {
+            if seen.insert(token) {
+                out.push(token);
+            }
         }
+        out
     }
-    out
 }
 
 fn key_parts(text: &str) -> impl Iterator<Item = &str> {
@@ -898,7 +903,7 @@ mod tests {
         block.write_to(&mut TextWriter(&mut out, alloc), "    ").expect("a string takes every line");
         assert!(out.as_str().starts_with("    WHY\n      link 0 second half\n"));
         assert!(out.as_str().ends_with("      ... 3 more\n"));
-        let long: AString<'_> = flat_cut(&"x".repeat(MOST_CHARS + 10), MOST_CHARS, alloc);
+        let long = flat_cut(&"x".repeat(MOST_CHARS + 10), MOST_CHARS, alloc);
         assert_eq!(long.len(), MOST_CHARS + 3);
     }
 

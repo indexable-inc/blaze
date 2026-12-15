@@ -30,7 +30,7 @@ use blaze_ladder::front2::program::{StartOf, start_of};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
 use blaze_ladder::front2::start::linked_lang_start;
 use blaze_ladder::run::special::{EntryForm, EntryLine, RootRow, Roots, Shim, Special, make_special, roots, shim_symbol, special_of};
-use blaze_ladder::symbols::{encode_instance, fn_symbol_of_name};
+use blaze_ladder::symbols::{encode_instance_into, fn_symbol_of_name};
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_scope::resolve::{Names, aligned};
@@ -123,9 +123,12 @@ fn a_std_hello_starts_at_the_shim() {
 /// A root row of a non-generic fn `key`, as `roots` makes one.
 fn row_of(key: u128, name: &mut Vec<u8>) -> (ItemKey, Symbol) {
     let tys = PortableTys::new_in(alloc());
-    let mut out: blaze_own::AVec<'_, u8> = blaze_own::Vec::new_in(alloc());
+    let a = alloc();
+    let mut out = blaze_ladder::body_ids::EntryBuffer::new(blaze_own::cap::Vec::new(), a);
     let item = ItemKey(key);
-    encode_instance(item, List::EMPTY, tys.view(), alloc(), &mut out).unwrap_or_else(|e| panic!("the name: {e}"));
+    with alloc = a {
+        encode_instance_into(item, List::EMPTY, tys.view(), &mut out).unwrap_or_else(|e| panic!("the name: {e}"));
+    }
     name.extend_from_slice(&out);
     (item, fn_symbol_of_name(&out))
 }

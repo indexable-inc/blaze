@@ -56,7 +56,8 @@ use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Reco
 use blaze_ladder::run::OverflowChecks;
 use blaze_ladder::run::make_one::{Maker, NamesRecords, walk_records};
 use blaze_mem::Frame;
-use blaze_own::{AString, Alloc, Erased};
+use blaze_ladder::format_covariant;
+use blaze_own::{Alloc, Erased};
 use blaze_scope::resolve::aligned;
 use blaze_scope::{items_record, names_record};
 use blaze_surface::ItemKind;
@@ -428,10 +429,7 @@ fn written_types_through_block_imports_check_over_records() {
     let b = builder();
     let mut failed = 0usize;
     for row in ROWS {
-        let mut text = AString::new_in(a);
-        text.push_str(HEAD);
-        text.push_str(row.items);
-        text.push_str(MAIN);
+        let text = format_covariant(a, format_args!("{HEAD}{}{MAIN}", row.items));
         let f = fixture(frame, a, text.as_str());
         let main = fn_named(reader(frame, a, &f).records, "main");
         let names = reader(frame, a, &f);
@@ -505,10 +503,7 @@ fn a_local_fn_signature_naming_an_unimported_type_is_refused() {
     let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
     let a = erased.handle();
     let b = builder();
-    let mut text = AString::new_in(a);
-    text.push_str(HEAD);
-    text.push_str(NOT_IMPORTED);
-    text.push_str(MAIN);
+    let text = format_covariant(a, format_args!("{HEAD}{}{MAIN}", NOT_IMPORTED));
     let f = fixture(frame, a, text.as_str());
     let main = fn_named(reader(frame, a, &f).records, "main");
     let names = reader(frame, a, &f);

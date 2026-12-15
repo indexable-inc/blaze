@@ -12,7 +12,7 @@ use blaze_launch::wire::RecordId;
 use blaze_launch::wire::fault::{Arm64, Fault, Placed, Regs, Signal, Spot};
 use blaze_launch::wire::run::Symbol;
 use blaze_own::{Erased, Inline, Vec};
-use blaze_tier::record::{Emitted, encode, seal};
+use blaze_tier::record::{Emitted, Sealed, encode, seal};
 use blaze_typeck::ItemKey;
 
 use super::{Named, Places, SiteShown, report};
@@ -71,7 +71,7 @@ fn alignment_enum() -> Subject {
 
 /// `brk #0xff02` at 4, 8 and 12: AlignmentEnum's copy (held in x9, sited), a two-variant enum's
 /// (held in x9, no site), a `match` whose value is not known.
-fn record_bytes(alloc: blaze_own::Alloc<'_>) -> blaze_own::AVec<'_, u8> {
+fn trap_record(alloc: blaze_own::Alloc<'_>) -> Sealed<'_> {
     let mut record = Emitted::new_in(alloc);
     let brk = 0xd420_0000 | (trap::UNREACHABLE << 5);
     for word in [0xd503_201fu32, brk, brk, brk] {
@@ -81,10 +81,7 @@ fn record_bytes(alloc: blaze_own::Alloc<'_>) -> blaze_own::AVec<'_, u8> {
     record.traps.push(TrapRow { at: 4, kind: TrapKind::Discriminant, site: Some((OWNER, 40)), held: Held::Reg(9), subject: Some(alignment_enum()) });
     record.traps.push(TrapRow { at: 8, kind: TrapKind::Discriminant, site: None, held: Held::Reg(9), subject: Some(two) });
     record.traps.push(TrapRow { at: 12, kind: TrapKind::MatchNoArm, site: None, held: Held::Unknown, subject: None });
-    let sealed = seal(record).expect("the record seals");
-    let mut bytes = Vec::new_in(alloc);
-    encode(&sealed, &mut bytes);
-    bytes
+    seal(record).expect("the record seals")
 }
 
 fn regs(x9: u64) -> Regs {
@@ -104,7 +101,8 @@ fn said(line: &mut Line, offset: u64, regs: Option<Regs>, bytes: &[u8]) {
 fn a_discriminant_trap_says_the_value_it_read_and_the_enum() {
     let inline = Inline::<8192>::new();
     let erased = Erased::new(&inline);
-    let bytes = record_bytes(erased.handle());
+    let mut bytes = Vec::new_in(erased.handle());
+    encode(&trap_record(erased.handle()), &mut bytes);
     let mut line = Line { bytes: [0; 2048], len: 0 };
 
     said(&mut line, 4, Some(regs(0x3)), &bytes);

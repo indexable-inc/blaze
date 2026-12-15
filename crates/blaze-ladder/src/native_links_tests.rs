@@ -11,9 +11,9 @@ use blaze_hash::FixedState;
 use blaze_ids::producer::{Native, Producers};
 use blaze_native::Platform;
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 
-use super::{ProgramCrate, Source, Table, TableError, open_table, program_image, program_key, program_libraries, table_digest, write_table, write_table_to};
+use super::{ProgramCrate, Source, Table, open_table, program_image, program_key, program_libraries, table_digest, write_table};
 use crate::front2::links::{CrateLinks, LinkKind, text_links};
 use crate::guarded::Covariant;
 
@@ -21,12 +21,8 @@ fn table_of<'a>(text: &'a str, bump: Bump<'a>) -> Covariant<'a, Vec<u8>> {
     let links = text_links("app", text, &[], bump).unwrap_or_else(|e| panic!("the text's links: {e:?}"));
     let alloc = bump.alloc();
     let mut out = Covariant::new(Vec::new(), alloc);
-    write_table_to(&links, |bytes| {
-        with alloc = alloc {
-            out.try_extend_from_slice(bytes).map_err(|_| TableError::Alloc)
-        }
-    })
-    .unwrap_or_else(|e| panic!("the table writes: {e:?}"));
+    with alloc = alloc { write_table(&links, &mut out) }
+        .unwrap_or_else(|e| panic!("the table writes: {e:?}"));
     out
 }
 
@@ -59,8 +55,8 @@ fn a_links_table_holds_link_z_and_a_no_mangle_export() {
     assert_eq!(links.foreign.as_slice(), &["deflate"][..]);
     assert_eq!(links.exports.len(), 1);
     assert_eq!(links.exports[0].name, "rust_cb");
-    let mut again = AVec::new_in(alloc);
-    write_table(&links, &mut again).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut again = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc { write_table(&links, &mut again) }.unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(table.as_slice(), again.as_slice(), "a table read back writes the same bytes");
     println!("native_links: table of one crate: link {} ({:?}), foreign [{}], exports [{}]", links.decls[0].name, links.decls[0].kind, links.foreign[0], links.exports[0].name);
 }
@@ -121,12 +117,12 @@ fn a_program_with_no_c_input_gets_a_system_only_image() {
     let crates = [ProgramCrate { package: "app", outputs: None, links: &links }];
     // The one library asked, `c`, resolved as the SDK's `usr/lib/libc.tbd` (libSystem's) states it.
     let asked = program_libraries(&crates, Platform::MacosArm64, &producer, alloc).unwrap_or_else(|e| panic!("the libraries: {e:?}"));
-    let [one] = asked.as_slice() else { panic!("a program with no C input asks for `c` alone: {asked:?}") };
+    let [one] = asked.as_slice() else { panic!("a program with no C input asks for `c` alone: {:?}", asked.as_slice()) };
     let Source::Stub(at) = one.source else { panic!("macOS names `c` by its stub") };
     let stub: &[u8] = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
     let installs = [at.linked(stub).unwrap_or_else(|e| panic!("the stub: {e}"))];
     let key = program_key(&crates, &installs, Platform::MacosArm64, &producer, alloc).unwrap_or_else(|e| panic!("the key: {e:?}"));
-    let mut bytes = AVec::new_in(alloc);
+    let mut bytes = blaze_own::Vec::new_in(alloc);
     let summary = program_image(&crates, &installs, Platform::MacosArm64, &producer, FixedState, &mut bytes, bump)
         .unwrap_or_else(|e| panic!("a program with no C input is refused: {e:?}"));
     assert_eq!(summary.inputs, 0, "no archive or object on the link line");
@@ -150,9 +146,9 @@ fn linux_arm64_no_c_input_writes_elf_so() {
     let links = links_of(&table, alloc);
     let crates = [ProgramCrate { package: "app", outputs: None, links: &links }];
     let asked = program_libraries(&crates, Platform::LinuxArm64, &producer, alloc).unwrap_or_else(|e| panic!("linux libraries: {e:?}"));
-    let [one] = asked.as_slice() else { panic!("a program with no C input asks for c alone: {asked:?}") };
+    let [one] = asked.as_slice() else { panic!("a program with no C input asks for c alone: {:?}", asked.as_slice()) };
     assert!(matches!(one.source, Source::Linked(_)), "Linux resolves c directly without SDK stubs");
-    let mut bytes = AVec::new_in(alloc);
+    let mut bytes = blaze_own::Vec::new_in(alloc);
     let summary = program_image(&crates, &[], Platform::LinuxArm64, &producer, FixedState, &mut bytes, bump)
         .unwrap_or_else(|e| panic!("linux arm64 image refused: {e:?}"));
     assert_eq!(summary.inputs, 0);

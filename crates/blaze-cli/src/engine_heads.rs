@@ -380,7 +380,7 @@ fn scope_by_need_heads<'r, 'p>(
     let own = Crate { records: own_records, name: CrateGraph::name(list, at), package: list.shown_from(at), world_at: at };
     let mut rest: SVec<'p, crate::front_load::Unopened> = SVec::with_capacity_in(checked.readers().len().saturating_sub(1), at_phase);
     let mut lang: SVec<'p, usize> = SVec::new_in(at_phase);
-    crate::engine_bodies::lang_places_of(&checked, list, &mut lang);
+    crate::front_load::lang_places_of(&checked, list, |place| lang.push(place));
     let mut scope: SVec<'p, Name> = SVec::with_capacity_in(checked.readers().len(), at_phase);
     let mut whole = true;
     let mut cut = None;
@@ -596,7 +596,7 @@ impl<'p> OutlinedByPath<'p> {
         outlined: &[Outlined<'_>],
         chain: (u32, u32),
         member_root: Name,
-        cached_reach: &mut Option<Vec<Name, Alloc<'static>>>,
+        cached_reach: &mut Option<crate::guarded::Scratch<'static, Name>>,
         preferred: &[Name],
         g: Alloc<'static>,
     ) -> usize {
@@ -605,7 +605,7 @@ impl<'p> OutlinedByPath<'p> {
             return head as usize;
         }
         let reach = cached_reach
-            .get_or_insert_with(|| crate::engine_body_plan::reached(outlined, member_root, g).unwrap_or_else(|_| Vec::new_in(g)));
+            .get_or_insert_with(|| crate::engine_body_plan::reached(outlined, member_root, g).unwrap_or_else(|_| with alloc = g { crate::guarded::Scratch::new() }));
         self.find_in_chain(outlined, chain, reach.as_slice(), preferred)
     }
 }
@@ -2804,7 +2804,7 @@ impl<'s> Owners<'s> {
 
     /// The physical path of a placed member's covering file. A stored file's path is
     /// package-relative, so a diagnostic must resolve it in the defining crate.
-    pub(crate) fn file_path<'n, 'a>(&self, records: &'n Records<'n>, want: Want, slot: Name, alloc: Alloc<'a>) -> Option<blaze_own::AString<'a>> {
+    pub(crate) fn file_path<'n, 'a>(&self, records: &'n Records<'n>, want: Want, slot: Name, alloc: Alloc<'a>) -> Option<impl core::ops::Deref<Target = str> + use<'a>> {
         let krate = records.crate_of(want.key())?;
         let prefix = records.crate_key(krate)?.prefix();
         let from = self.subjects.partition_point(|row| row.prefix < prefix);
@@ -3067,11 +3067,11 @@ pub(crate) struct Listing {
     heads: &'static [ListedHead],
     /// Indexes into `heads` sorted by (head name, entry, file, cell), one a head name: the
     /// least row of each, as `Owners` placed before.
-    by_sig: &'static [u32],
+    by_sig: blaze_own::cap::Vec<u32>,
     /// (head name, why no head task holds it), sorted, one a head name.
     unlisted: &'static [(Name, &'static str)],
     /// (entry, a call whose walk ends under it), sorted: the expansion records its task reads.
-    calls: &'static [(Name, blaze_id::ItemKey)],
+    calls: blaze_own::cap::Vec<(Name, blaze_id::ItemKey)>,
     /// Of every row, in order: two makes under one key are compared by it.
     digest: ContentId,
 }
@@ -3104,8 +3104,8 @@ impl Listing {
     }
 
     /// The calls whose walk ends under entry `entry` (`CrateRow::Call`).
-    fn calls_of(&self, entry: Name) -> &'static [(Name, blaze_id::ItemKey)] {
-        let calls = self.calls;
+    fn calls_of(&self, entry: Name) -> &[(Name, blaze_id::ItemKey)] {
+        let calls = self.calls.as_slice();
         let from = calls.partition_point(|(one, _)| *one < entry);
         let len = calls[from..].iter().take_while(|(one, _)| *one == entry).count();
         &calls[from..from + len]
@@ -3117,7 +3117,8 @@ impl Listing {
 /// The numeric columns already belong to the request heap.
 fn listing_of(joined: crate::engine_listing_record::Joined<'_, 'static>, g: Alloc<'static>) -> &'static Listing {
     let crate::engine_listing_record::Joined { rows, by_sig, digest } = joined;
-    let keep = |text: &str| &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(text, g).into_boxed_str());
+    // Each label leaves the record in one exact-size allocation on the request heap.
+    let keep = |text: &str| &*blaze_own::Box::leak_static(blaze_own::CloneIn::clone_in(text, g).into_boxed_str());
     let mut heads: Vec<ListedHead, Alloc<'static>> = Vec::with_capacity_in(rows.heads.len(), g);
     heads.extend(rows.heads.iter().map(|one| ListedHead {
         entry: one.entry,
@@ -3129,11 +3130,12 @@ fn listing_of(joined: crate::engine_listing_record::Joined<'_, 'static>, g: Allo
         body_holds_items: one.body_holds_items,
         label: HeadLabel { want: Some(one.want), name: keep(one.name), member: one.member.map(keep), entry_name: keep(one.entry_name), by: one.by.map(|by| by.map(keep)) },
     }));
-    // These two columns already live on the request heap and borrow no record text.
-    let by_sig = by_sig.leak_static();
     let unlisted = Vec::from_iter_in(rows.unlisted.iter().map(|&(name, why)| (name, keep(why))), g).leak_static();
-    let calls = rows.calls.leak_static();
     let mut one: Vec<Listing, Alloc<'static>> = Vec::with_capacity_in(1, g);
+    // The permanent listing takes the two request-heap columns in place. Neither
+    // borrows record text. Keep both guarded until the last allocation succeeds.
+    let (by_sig, _) = by_sig.into_inner().dismiss();
+    let (calls, _) = rows.calls.into_inner().dismiss();
     one.push(Listing { heads: heads.leak_static(), by_sig, unlisted, calls, digest });
     let one: &'static [Listing] = one.leak_static();
     &one[0]
@@ -3654,7 +3656,7 @@ impl Listings {
         let before = Self::filed(records);
         let walked = walk_crate(records, &over.expansions, k, g);
         let mut all = listing_record::Rows::new(g);
-        all.unlisted.extend_from_slice(&walked.unlisted);
+        with alloc = g { all.unlisted.extend_from_slice(&walked.unlisted); }
         if cx.is_some() && walked.files.len() >= 8 {
             struct PendingPart<'n, 's> {
                 slot: usize,
@@ -3822,7 +3824,7 @@ impl Listings {
                 }
             }
             for rows in file_slots.into_iter().flatten() {
-                all.append(&rows);
+                with alloc = g { all.append(&rows); }
             }
         } else {
             for file in walked.files.iter().copied() {
@@ -3859,7 +3861,7 @@ impl Listings {
                     }
                     None => self.make_part(records, k, subject, edition, heads, calls, None)?,
                 };
-                all.append(&rows);
+                with alloc = g { all.append(&rows); }
             }
         }
         let joined = listing_record::join(all, g);
@@ -3895,22 +3897,8 @@ impl Listings {
         let g = self.heap.alloc();
         let before = Self::filed(records);
         let mut rows: listing_record::Rows<'n, 'static> = listing_record::Rows::new(g);
-        file_rows(records, k, subject, edition, heads, calls, self.plant, g, &mut |row| match row {
-            CrateRow::Head(one) => rows.heads.push(listing_record::Head {
-                entry: one.entry,
-                cell: one.cell,
-                sig: one.sig,
-                file: one.file,
-                want: one.want,
-                item: one.item,
-                body_holds_items: one.body_holds_items,
-                name: one.name,
-                member: one.member,
-                entry_name: one.entry_name,
-                by: one.by,
-            }),
-            CrateRow::Unlisted { sig, why } => rows.unlisted.push((sig, why)),
-            CrateRow::Call { entry, call } => rows.calls.push((entry, call)),
+        file_rows(records, k, subject, edition, heads, calls, self.plant, g, &mut |row| {
+            with alloc = g { row.append_to(&mut rows); }
         });
         let mut bytes = Vec::new_in(self.heap.shared());
         listing_record::encode_part(&rows, &mut bytes);
@@ -4101,6 +4089,28 @@ enum CrateRow<'n> {
     /// an edit of what it expands to (a `macro_rules!` body, a derive's output) reruns exactly
     /// the head tasks whose entries hold its calls.
     Call { entry: Name, call: blaze_id::ItemKey },
+}
+
+impl<'n> CrateRow<'n> {
+    fn append_to(self, rows: &mut listing_record::Rows<'n, '_>) using alloc: Alloc<'_> {
+        match self {
+            CrateRow::Head(one) => rows.heads.push(listing_record::Head {
+                entry: one.entry,
+                cell: one.cell,
+                sig: one.sig,
+                file: one.file,
+                want: one.want,
+                item: one.item,
+                body_holds_items: one.body_holds_items,
+                name: one.name,
+                member: one.member,
+                entry_name: one.entry_name,
+                by: one.by,
+            }),
+            CrateRow::Unlisted { sig, why } => rows.unlisted.push((sig, why)),
+            CrateRow::Call { entry, call } => rows.calls.push((entry, call)),
+        }
+    }
 }
 
 /// What a head's want is, in words, for a refusal that names it ([`heads_of`]).
@@ -4338,22 +4348,8 @@ fn encode_part_pure<'n>(
     shared: SharedAlloc<'static>,
 ) -> Vec<u8, SharedAlloc<'static>> {
     let mut rows: listing_record::Rows<'n, 'static> = listing_record::Rows::new(g);
-    file_rows_over(text, edition, subject, heads, module_paths, at_calls, plant, g, &mut |row| match row {
-        CrateRow::Head(one) => rows.heads.push(listing_record::Head {
-            entry: one.entry,
-            cell: one.cell,
-            sig: one.sig,
-            file: one.file,
-            want: one.want,
-            item: one.item,
-            body_holds_items: one.body_holds_items,
-            name: one.name,
-            member: one.member,
-            entry_name: one.entry_name,
-            by: one.by,
-        }),
-        CrateRow::Unlisted { sig, why } => rows.unlisted.push((sig, why)),
-        CrateRow::Call { entry, call } => rows.calls.push((entry, call)),
+    file_rows_over(text, edition, subject, heads, module_paths, at_calls, plant, g, &mut |row| {
+        with alloc = g { row.append_to(&mut rows); }
     });
     let mut bytes = Vec::new_in(shared);
     listing_record::encode_part(&rows, &mut bytes);
@@ -4521,7 +4517,7 @@ fn member_subjects<'r, 'p, 'h>(
         let prefix = list.key(member).prefix();
         let root = list.root(member);
         let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
-        let mut cached_reach: Option<Vec<Name, Alloc<'static>>> = None;
+        let mut cached_reach: Option<crate::guarded::Scratch<'static, Name>> = None;
         loaded_prefixes.push(prefix);
         for &MemberOutline { file, chain } in member_outlines.for_items(member, input.at, &items, list.shown_from(member), by_path, fa) {
             let idx = by_path.find_for_member(outlined, chain, root_name, &mut cached_reach, &[], g);
@@ -5171,7 +5167,7 @@ impl HeadsStage {
                 let cut_words = scope.cut_cause(&list).map(|cause| crate::engine_head_notes::leak(g, format_args!("its crate's {cause}")));
                 let root = list.root(member);
                 let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
-                let mut cached_reach: Option<Vec<Name, Alloc<'static>>> = None;
+                let mut cached_reach: Option<crate::guarded::Scratch<'static, Name>> = None;
                 for &MemberOutline { file, chain } in member_rows {
                     let idx = by_path.find_for_member(handles.outlined, chain, root_name, &mut cached_reach, task_files.as_slice(), g);
                     pending_subjects.push((prefix, file, idx));
@@ -5383,7 +5379,7 @@ impl HeadsStage {
                     let prefix = list.key(member).prefix();
                     let root = list.root(member);
                     let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
-                    let mut cached_reach: Option<Vec<Name, Alloc<'static>>> = None;
+                    let mut cached_reach: Option<crate::guarded::Scratch<'static, Name>> = None;
                     for &MemberOutline { file, chain } in member_outlines.for_items(member, input.at, &items, list.shown_from(member), by_path, fa) {
                         let idx = by_path.find_for_member(handles.outlined, chain, root_name, &mut cached_reach, &[], g);
                         pending_deps.push((prefix, file, idx));
@@ -6458,7 +6454,7 @@ fn owner_head_scope<'n>(
     let checked = blaze_world::check_scope::check_scope_in(env.list, at, no_core, erased.handle())
         .map_err(|error| crate::engine_head_notes::leak(env.heap.alloc(), format_args!("checking head owner {}: {error}", owner.name)))?;
     let mut lang = Vec::new_in(frame);
-    crate::engine_bodies::lang_places_of(&checked, env.list, &mut lang);
+    crate::front_load::lang_places_of(&checked, env.list, |place| lang.push(place));
     let mut rest = Vec::with_capacity_in(checked.readers().len().saturating_sub(1), frame);
     // Both lists put the owner first and sort the remaining readers by
     // world index. In a cycle the original owner can be one of these readers.

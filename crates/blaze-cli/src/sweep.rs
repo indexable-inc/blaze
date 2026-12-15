@@ -2616,8 +2616,7 @@ mod tests {
         use crate::source_tree::{ActiveSourceTreeGuard, SourceTree};
         use blaze_git::ObjectKind;
         use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
-        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree};
-        use blaze_own::AVec;
+        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into};
         let io = Io::simulated(SimWorld::new(8, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
         let frame = cx.frame();
@@ -2630,14 +2629,14 @@ mod tests {
         let path = "main.rs";
         let original = b"fn main() {}";
         let blob = store.write_object(ObjectKind::Blob, original).expect("blob");
-        let mut scratch = AVec::new_in(alloc);
+        let mut scratch = with alloc = alloc { crate::guarded::Scratch::new() };
         let entries = [TreeBuildEntry { mode: 0o100644, name: path.as_bytes(), oid: blob }];
-        encode_tree(&entries, alloc, &mut scratch).expect("tree");
+        with alloc = alloc { encode_tree_into(&entries, &mut scratch) }.expect("tree");
         let oid = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("root");
         let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
-        encode_commit(oid, &[], author, author, "demo", &mut scratch);
+        with alloc = alloc { encode_commit_into(oid, &[], author, author, "demo", &mut scratch); }
         let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
-        let mut pack = AVec::new_in(alloc);
+        let mut pack = blaze_own::Vec::new_in(alloc);
         write_pack_from_store(&store, &[sha, oid, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
         let imported = SourceTree::open_or_import_remote_pack(sha, pack.as_slice(), heap).expect("import");
         let record = imported.encode_verified();
@@ -3138,7 +3137,7 @@ mod tests {
     fn sweep_c_probe_reply_validates_selectively_through_home_dir() {
         use blaze_build_script::c_tasks_probe::{ProbeAnswer, ProbeKey, canonical_reply_digest, encode_answer};
         use blaze_build_script::facts::cc_probe_subject;
-        use blaze_own::{AVec, String as OwnString};
+        use blaze_own::String as OwnString;
 
         let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -3154,9 +3153,9 @@ mod tests {
         let key_b = ProbeKey(ContentId([0x22; 32]));
         let ans_a = ProbeAnswer { code: 0, stdout: OwnString::new_in(alloc), stderr: OwnString::new_in(alloc) };
         let ans_b = ProbeAnswer { code: 0, stdout: OwnString::from_str_in("ok", alloc), stderr: OwnString::new_in(alloc) };
-        let mut enc_a = AVec::new_in(alloc);
+        let mut enc_a = blaze_own::Vec::new_in(alloc);
         encode_answer(&ans_a, &mut enc_a);
-        let mut enc_b = AVec::new_in(alloc);
+        let mut enc_b = blaze_own::Vec::new_in(alloc);
         encode_answer(&ans_b, &mut enc_b);
         blaze_proc_macro::probe_clang::CProbeStore::put(&dir_store, &key_a, enc_a.as_slice()).expect("put A");
         blaze_proc_macro::probe_clang::CProbeStore::put(&dir_store, &key_b, enc_b.as_slice()).expect("put B");
@@ -3225,7 +3224,7 @@ mod tests {
 
         // Replace ONLY probe A's sealed file with a different answer; probe B stays valid.
         let ans_a2 = ProbeAnswer { code: 1, stdout: OwnString::new_in(alloc), stderr: OwnString::from_str_in("bad flag", alloc) };
-        let mut enc_a2 = AVec::new_in(alloc);
+        let mut enc_a2 = blaze_own::Vec::new_in(alloc);
         encode_answer(&ans_a2, &mut enc_a2);
         let mut sealed = std::vec::Vec::with_capacity(enc_a2.len() + 32);
         sealed.extend_from_slice(enc_a2.as_slice());

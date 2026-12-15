@@ -19,7 +19,7 @@ use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId, prepare_built_lir_in_place};
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED, Maker, RecordsProgram, Typing};
 use blaze_ladder::run::special::{EntryForm, Roots};
-use blaze_own::{AString, AVec, Alloc, Erased, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, Erased, SharedAlloc, String, Vec};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, seal};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
@@ -101,7 +101,7 @@ where
             symbol: [0; 32],
             shown: owned_fmt(format_args!("cannot reserve walk scratch frame: {why}"), cx.frame(), heap.alloc()),
         }, heap))?;
-    let mut sym_name_buf: AString<'_> = String::new_in(heap.alloc());
+    let mut sym_name_buf = String::new_in(heap.alloc());
     let mut item_paths: Map<ItemKey, Option<&str>, FixedState, Alloc<'_>> =
         Map::new(MapOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(16) });
     let alloc = heap.alloc();
@@ -148,11 +148,15 @@ pub(super) fn make_unbuilt_stub_record(
     let formatted = bstd::mem::format_in!(scratch_ref, "{message}");
     let scratch_erased = Erased::new(scratch_ref);
     let scratch_alloc = scratch_erased.handle();
-    let mut tmp = Vec::new_in(scratch_alloc);
-    crate::unbuilt_stub::encode(arch, formatted.as_str(), scratch_alloc, &mut tmp).map_err(|why| ExportCliError::Materialize {
+    let sealed = with alloc = scratch_alloc {
+        crate::unbuilt_stub::record(arch, formatted.as_str())
+    }.map_err(|why| ExportCliError::Materialize {
         symbol: symbol.0,
         shown: owned_fmt(format_args!("unbuilt stub seal: {why}"), scratch_ref, heap.alloc()),
     })?;
+    // The tier encoder writes into its allocator-bearing buffer in row scratch.
+    let mut tmp = Vec::new_in(scratch_alloc);
+    blaze_tier::record::encode(&sealed, &mut tmp);
     let mut out = Vec::with_capacity_in(tmp.len(), heap.shared());
     out.extend_from_slice(tmp.as_slice());
     Ok(out)
@@ -609,7 +613,7 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     verified: &'h mut crate::test_cache::VerifiedCache,
     edge_recorder: &'h mut WalkEdgeRecorder<'a>,
     scratch: &'h mut Scratch<'a>,
-    made_buf: AVec<'static, u8>,
+    made_buf: body_ids::EntryBuffer<'static>,
     outcomes: &'h mut crate::guarded::Scratch<'a, RowOutcome>,
     par_outcomes: crate::guarded::Scratch<'static, Option<RowOutcome>>,
     window: WalkWindow<body_ids::Pending, WalkCompletion>,
@@ -1867,7 +1871,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         verified,
         edge_recorder,
         scratch,
-        made_buf: Vec::new_in(heap.alloc()),
+        made_buf: body_ids::EntryBuffer::new(blaze_own::cap::Vec::new(), heap.alloc()),
         outcomes,
         par_outcomes: with alloc = heap.alloc() { crate::guarded::Scratch::new() },
         window: WalkWindow::new(start_row, heap.alloc()),
@@ -1949,12 +1953,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         }
     }
 
-    let alloc = heap.alloc();
-    with alloc = alloc {
-        let mut worker_hits = Vec::new_in(alloc);
-        source.drain_hit_program_air(&mut worker_hits);
-        host.dep_typed_program.extend_from_slice(worker_hits.as_slice());
-    }
+    with alloc = heap.alloc() { source.drain_hit_program_air(host.dep_typed_program); }
 
     if host.used_parallel {
         let need_len = host.walk.len().saturating_sub(start_row);
@@ -2085,7 +2084,7 @@ pub(super) fn stage_export_walk<D: blaze_core::Driver>(
     mut early: Option<crate::engine_check::EmittedEntry>,
 ) -> Result<u64, CliError> {
     let ids: &crate::run_ids::RunIds<'_> = &**inputs.ids;
-    let mut serial_made_buf: AVec<'_, u8> = Vec::new_in(inputs.heap.alloc());
+    let mut serial_made_buf = body_ids::EntryBuffer::new(blaze_own::cap::Vec::new(), inputs.heap.alloc());
     let mut row_profiles = RowProfiles::new_in(inputs.heap.shared());
     let mut row_depths: Vec<u32, SharedAlloc<'static>> = Vec::new_in(inputs.heap.shared());
     if inputs.hot_filter.is_some() {
@@ -2677,20 +2676,18 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
         let verified = blaze_lir::verify::verify_in(built.func.view(), alloc)
             .map_err(|why| error(format_args!("verify LIR: {why:?}")))?;
 
-        let mut funcs = Vec::with_capacity_in(built.funcs.len(), alloc);
+        let mut funcs = with alloc = alloc { crate::guarded::Scratch::with_capacity(built.funcs.len()) };
         for i in 0..built.funcs.len() {
             let place = u32::try_from(i).map_err(|why| error(format_args!("callee index overflow at {i}: {why}")))?;
-            funcs.push(built.callee_at(place).ok_or_else(|| error(format_args!("invalid callee {i}")))?);
+            let callee = built.callee_at(place).ok_or_else(|| error(format_args!("invalid callee {i}")))?;
+            with alloc = alloc { funcs.push(callee); }
         }
         let mut c_statics = Vec::with_capacity_in(built.c_statics.len(), alloc);
         for cs in built.c_statics.iter() {
             let name = built.c_str(cs.start, cs.len).ok_or_else(|| error(format_args!("invalid foreign static name")))?;
             c_statics.push(ForeignStatic { item: cs.item, name, weak: cs.weak });
         }
-        let routines = state
-            .maker
-            .as_maker()
-            .bind_routines(&mut funcs)
+        let routines = with alloc = alloc { state.maker.as_maker().bind_routines(&mut funcs) }
             .map_err(|why| error(format_args!("bind routines: {why}")))?;
         let names = InstanceNames {
             funcs: &funcs,

@@ -40,7 +40,7 @@ fn check_project(text: &str) -> Vec<(String, bool, Vec<String>, Option<String>, 
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     let mut out = Vec::new();
-    for (body, _) in bodies {
+    for &(body, _) in bodies.iter() {
         let name = match body {
             BodyRef::Free(k) => names.item_text(k).and_then(|t| t.name).unwrap_or("?").to_string(),
             BodyRef::Member { name, .. } => name.to_string(),

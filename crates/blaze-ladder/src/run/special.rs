@@ -43,13 +43,13 @@ use blaze_code::record::Symbol;
 use blaze_emit::Isa;
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::RefKind;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{ItemKey, List, PTys};
 
 use crate::body_ids::DeclaredList;
 use crate::code_records::{
-    Builder, Callee, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, GETTER_NAME, InstanceNames, KeyParts, code_key, getter_parts, make_entry, make_getter_entry,
+    Builder, Callee, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, EncodedRecord, GETTER_NAME, InstanceNames, KeyParts, code_key, getter_parts, make_entry, make_getter_entry,
 };
 use crate::front2::heads::Store;
 use crate::front2::keys::{Keys, checker_of};
@@ -158,7 +158,7 @@ pub enum RootsError {
     Start(Front2Refusal),
     /// The root's `fn main` was not found in crate 0's rows (run_entry.rs `root_main`).
     Entry(EntryRefusal),
-    /// A root's instance name did not encode (symbols.rs `encode_instance`): `what` says which.
+    /// A root's instance name did not encode (symbols.rs `encode_instance_into`): `what` says which.
     Symbol { what: &'static str, error: SymbolError },
     /// `lang_start`'s argument list `[T]` did not intern in the head store's table.
     Types(blaze_typeck::CheckError),
@@ -185,7 +185,7 @@ impl fmt::Display for RootsError {
 impl core::error::Error for RootsError {}
 
 /// One root instance: its tabled fn (the checker key whose body or signature builds it), its
-/// instance name (symbols.rs `encode_instance`) and its symbol (the name's hash).
+/// instance name (symbols.rs `encode_instance_into`) and its symbol (the name's hash).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RootRow<'r> {
     pub tabled: ItemKey,
@@ -488,7 +488,8 @@ impl Special<'_> {
     }
 
     /// Its entry, made for `isa` in `alloc`.
-    fn make<'a>(&self, isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
+    // All three constructors forward the buffer required by blaze_tier::record::encode.
+    fn make<'a>(&self, isa: Isa, alloc: Alloc<'a>) -> Result<EncodedRecord<'a>, CodeRecordError> {
         match self {
             Special::Shim(shim) => make_shim_entry(shim, isa, alloc),
             Special::Getter => make_getter_entry(isa, alloc),
@@ -556,7 +557,7 @@ fn shim_parts(shim: &Shim<'_>) -> KeyParts {
 
 /// The shim's entry: blaze-build's `start::c_main_shim` built at [`PTR_BITS`], its two calls
 /// named by the callees' symbols, declaring both callees (so the walk reaches them from it).
-fn make_shim_entry<'a>(shim: &Shim<'_>, isa: Isa, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, CodeRecordError> {
+fn make_shim_entry<'a>(shim: &Shim<'_>, isa: Isa, alloc: Alloc<'a>) -> Result<EncodedRecord<'a>, CodeRecordError> {
     let mut b = blaze_lir::Builder::<Alloc<'a>, blaze_lir::Full>::new_in(PTR_BITS, alloc);
     let lang_start = b.reference(RefKind::Func, LANG_START_PLACE);
     let main = b.reference(RefKind::Func, MAIN_PLACE);
@@ -565,8 +566,11 @@ fn make_shim_entry<'a>(shim: &Shim<'_>, isa: Isa, alloc: Alloc<'a>) -> Result<AV
     // By place: `lang_start::<T>` at 0, `main` at 1.
     let funcs = [Callee::Symbol(shim.lang_start.symbol), Callee::Symbol(shim.main.symbol)];
     let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
-    let mut declared: AVec<'_, Declared<'_>> = Vec::new_in(alloc);
-    declared.push(Declared { tabled: shim.lang_start.tabled, name: shim.lang_start.name });
-    declared.push(Declared { tabled: shim.main.tabled, name: shim.main.name });
+    let mut declared = with alloc = alloc {
+        Covariant::new(CapVec::from_slice(&[
+            Declared { tabled: shim.lang_start.tabled, name: shim.lang_start.name },
+            Declared { tabled: shim.main.tabled, name: shim.main.name },
+        ]), alloc)
+    };
     make_entry(func.verified(), &names, crate::front2::builtins_shim::Routines::NONE, &mut declared, isa, alloc)
 }

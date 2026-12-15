@@ -1066,7 +1066,7 @@ mod tests {
         use super::{ItemShown, LibKey};
         use super::super::source::NamesSource;
         use blaze_id::ContentId;
-        use blaze_own::{AVec, Alloc};
+        use blaze_own::Alloc;
 
         #[derive(Clone, Copy)]
         struct ModuleOnlySource {
@@ -1099,11 +1099,11 @@ mod tests {
             fn written_module(self, module: LibKey, _n: u8) -> Result<LibKey, blaze_scope::names::PathError> {
                 Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
             }
-            fn traits_in_scope<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<AVec<'b, LibKey>, blaze_scope::names::PathError> {
-                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            fn traits_in_scope<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [LibKey]>, blaze_scope::names::PathError> {
+                Err::<&'static [LibKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
             }
-            fn traits_exported<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<AVec<'b, LibKey>, blaze_scope::names::PathError> {
-                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            fn traits_exported<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [LibKey]>, blaze_scope::names::PathError> {
+                Err::<&'static [LibKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
             }
             fn variants(self, _owner: LibKey) -> Option<super::super::source::VariantRows<'n>> { None }
             fn variant_of(self, _variant: LibKey) -> Option<(LibKey, u32)> { None }

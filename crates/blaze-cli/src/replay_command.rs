@@ -5,7 +5,8 @@
 //! `blaze-tab` formatters: all filesystem reads and stdout writes flow exclusively through `bstd`.
 
 use blaze_cli_spec::blaze_app::BLAZE_APP;
-use blaze_own::{AString, AVec, Alloc, Heap};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, Heap};
 use blaze_replay::{EventSeq, ReplayReader, format_events_tab, format_log_summary_tab};
 use bstd::Cx;
 use bstd::args::Args;
@@ -17,6 +18,7 @@ use bstd::out::Out;
 use bstd::path::Path;
 
 use crate::CliError;
+use crate::guarded::{Scratch, guard};
 
 const DEFAULT_INSPECT_LIMIT: usize = 64;
 
@@ -31,18 +33,21 @@ fn trace_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<
         return Err(CliError::Usage("blaze replay: use a workspace-relative or drive-absolute path"));
     }
     let relative = absolute.unwrap_or(raw);
-    let mut normalized = AString::with_capacity_in(relative.len(), alloc);
-    for part in relative.split(is_separator) {
-        if part.is_empty() || part == "." {
-            continue;
+    let mut normalized = with alloc = alloc { guard(String::with_capacity(relative.len()), alloc) };
+    with alloc = alloc {
+        for part in relative.split(is_separator) {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if !normalized.0.is_empty() {
+                normalized.0.push('/');
+            }
+            normalized.0.push_str(part);
         }
-        if !normalized.is_empty() {
-            normalized.push('/');
-        }
-        normalized.push_str(part);
     }
+    let normalized = normalized.0.as_str();
     let Some(relative) = absolute else {
-        return Ok((fs.root(), Path::new(normalized.as_str())?));
+        return Ok((fs.root(), Path::new(normalized)?));
     };
     let root = &raw[..raw.len() - relative.len()];
     let Some((folder, leaf)) = normalized.rsplit_once('/') else {
@@ -91,9 +96,12 @@ fn parse_usize_opt(raw: &str, flag_name: &'static str) -> Result<usize, CliError
 
 pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let mut argv = AVec::with_capacity_in(args.len().saturating_sub(1), alloc);
-    argv.extend(args.each().skip(1));
-    let ParseOutcome::Matched(parsed) = parse_in(&BLAZE_APP, &argv, alloc).map_err(crate::parse_error_to_cli)? else {
+    let argv = with alloc = alloc {
+        let mut argv = Scratch::with_capacity(args.len().saturating_sub(1));
+        argv.extend_from_iter(args.each().skip(1));
+        argv
+    };
+    let ParseOutcome::Matched(parsed) = parse_in(&BLAZE_APP, argv.as_slice(), alloc).map_err(crate::parse_error_to_cli)? else {
         return crate::print_help(cx, Some("replay"), out);
     };
     let &[trace_arg] = parsed.positionals() else {
@@ -124,7 +132,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
     };
 
     let (dir, path) = trace_location(cx, fs, trace_arg, alloc)?;
-    let rendered = read_trace(cx, &dir, &path, |bytes| {
+    read_trace(cx, &dir, &path, |bytes| {
         let verified = ReplayReader::verify_all(bytes)
             .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
         if let Some(pubkey) = &expected_pubkey {
@@ -132,7 +140,13 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
                 .verify_with_key(pubkey)
                 .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
         }
-        let mut text = AString::new_in(alloc);
+        let write_tab = |text: &str| -> Result<Status, CliError> {
+            out.write_all(cx, text.as_bytes())?;
+            if !text.ends_with('\n') {
+                out.write_all(cx, b"\n")?;
+            }
+            Ok(Status::OK)
+        };
         if inspect {
             let tab = format_events_tab::<16384>(&verified, from_seq, to_seq, limit)
                 .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
@@ -141,7 +155,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
                     what: "blaze replay: inspect output exceeded 16 KiB buffer; pass a narrower `--from`/`--to`/`--limit`",
                 });
             }
-            text.push_str(tab.as_str());
+            write_tab(tab.as_str())
         } else {
             let tab = format_log_summary_tab::<4096>(&verified);
             if tab.is_truncated() {
@@ -149,16 +163,9 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
                     what: "blaze replay: summary output exceeded 4 KiB buffer",
                 });
             }
-            text.push_str(tab.as_str());
+            write_tab(tab.as_str())
         }
-        Ok(text)
-    })?;
-
-    out.write_all(cx, rendered.as_bytes())?;
-    if !rendered.ends_with('\n') {
-        out.write_all(cx, b"\n")?;
-    }
-    Ok(Status::OK)
+    })
 }
 
 #[cfg(test)]

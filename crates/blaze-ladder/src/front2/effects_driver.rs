@@ -24,8 +24,8 @@ use blaze_effects::marks::{ItemRow, MarkError};
 use blaze_effects::scan::{Cause, Op, ScanError, scan};
 use blaze_effects::solve::{Known, SolveError, Solver, Source, Summary};
 use blaze_effects::{EffectError, EffectSet};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec as CapVec};
 
 use crate::guarded::{Covariant, guard};
 use blaze_typeck::{BodyView, Checked, FnPtrHeader, ItemKey, List, Mutbl, PNode, PTy, PTys};
@@ -445,7 +445,7 @@ pub(crate) trait EffectProvider {
     }
 
     /// Formats a human-readable name for body instance `inst` into `out`.
-    fn format_inst(&self, inst: EffectInst, out: &mut AString<'_>) {
+    fn format_inst(&self, inst: EffectInst, out: &mut dyn Write) {
         match inst {
             EffectInst::Item { key: k, .. } => {
                 let _ = write!(out, "item#{:x}", k.0);
@@ -457,7 +457,7 @@ pub(crate) trait EffectProvider {
     }
 
     /// Formats a human-readable name for item `key` (such as a `static`) into `out`.
-    fn format_item(&self, key: ItemKey, out: &mut AString<'_>) {
+    fn format_item(&self, key: ItemKey, out: &mut dyn Write) {
         let _ = write!(out, "item#{:x}", key.0);
     }
 
@@ -476,8 +476,8 @@ pub(crate) enum EffectCallee {
 pub(crate) struct EffectAir<'a> {
     pub air: crate::guarded::Covariant<'a, blaze_build::LoweredAir<Alloc<'a>>>,
     pub ground: blaze_typeck::PortableTys<'a>,
-    pub calls: AVec<'a, (Range, List)>,
-    pub drops: AVec<'a, ((AirTy, AirTy), List)>,
+    pub calls: Covariant<'a, CapVec<(Range, List)>>,
+    pub drops: Covariant<'a, CapVec<((AirTy, AirTy), List)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1337,10 +1337,10 @@ pub(crate) struct EffectFinding<'a> {
     pub(crate) span: Span,
     /// First offending effect word (`EffectSet::STATE`, `EffectSet::ALLOC`, ...).
     pub(crate) word: EffectSet,
-    /// Witness steps from the violating body down to the primitive effect site.
-    pub(crate) chain: AVec<'a, Step<EffectInst>>,
+    /// Keep the solver's witness buffer directly when a chain exists.
+    pub(crate) chain: Option<blaze_own::AVec<'a, Step<EffectInst>>>,
     /// Human-readable diagnostic message naming the violation, site span, and full witness chain.
-    pub(crate) message: AString<'a>,
+    pub(crate) message: Covariant<'a, String>,
 }
 
 /// Verdict of [`check_body_effects_with_solver`] for one checked body.
@@ -1352,7 +1352,7 @@ pub(crate) enum EffectCheckOutcome<'a> {
     /// An effect attribute on the owner function or one of its type parameters is malformed.
     Malformed(MarkError),
     /// One or more effect violations with structured and formatted witness chains.
-    Violations(AVec<'a, EffectFinding<'a>>),
+    Violations(Covariant<'a, CapVec<EffectFinding<'a>>>),
     /// A dependency is not materialized yet; build it and retry.
     Need(EffectNeed),
     /// Terminal driver, scanner, or solver error.
@@ -1477,14 +1477,17 @@ where
         return EffectCheckOutcome::Clean;
     }
 
-    let mut findings: AVec<'a, EffectFinding<'a>> = Vec::new_in(alloc);
-    if let Some((declared, violation)) = declared_violation {
-        findings.push(format_declared_finding(root, declared, violation, solver, provider, alloc));
+    with alloc = alloc {
+        let count = arg_violations.len() + usize::from(declared_violation.is_some());
+        let mut findings = Covariant::new(CapVec::with_capacity(count), alloc);
+        if let Some((declared, violation)) = declared_violation {
+            findings.push(format_declared_finding(root, declared, violation, solver, provider));
+        }
+        for v in arg_violations.iter() {
+            findings.push(format_arg_finding(root, *v, solver, provider));
+        }
+        EffectCheckOutcome::Violations(findings)
     }
-    for v in arg_violations.iter() {
-        findings.push(format_arg_finding(root, *v, solver, provider, alloc));
-    }
-    EffectCheckOutcome::Violations(findings)
 }
 
 /// Peels `PNode::Ref` and `PNode::Pat` wrappers (bounded by [`MAX_TYPE_UNWRAP_DEPTH`]) to check
@@ -1570,14 +1573,11 @@ fn format_declared_finding<'a, P: EffectProvider>(
     violation: Violation<EffectInst>,
     solver: &Solver<'a, EffectInst>,
     provider: &P,
-    alloc: Alloc<'a>,
-) -> EffectFinding<'a> {
-    let steps = match (violation.witness, violation.word.first()) {
-        (Some(first), Some(word_ix)) => chain(root, first, word_ix, |i| solver.summary(i), alloc),
-        _ => Vec::new_in(alloc),
-    };
+) -> EffectFinding<'a> using alloc: Alloc<'a> {
+    let steps = violation.witness.zip(violation.word.first())
+        .map(|(first, word_ix)| chain(root, first, word_ix, |i| solver.summary(i), alloc));
     let span = violation.witness.map_or(Span::default(), |w| w.at);
-    let mut msg = String::new_in(alloc);
+    let mut msg = Covariant::new(String::new(), alloc);
     msg.push('`');
     provider.format_inst(root, &mut msg);
     msg.push_str("` violates ");
@@ -1598,9 +1598,9 @@ fn format_declared_finding<'a, P: EffectProvider>(
             let _ = write!(msg, "{other}");
         }
     }
-    if !steps.is_empty() {
+    if let Some(steps) = steps.as_deref() {
         msg.push_str("; chain: ");
-        format_chain(&steps, provider, &mut msg);
+        format_chain(steps, provider, &mut msg);
     }
     EffectFinding { span, word: violation.word, chain: steps, message: msg }
 }
@@ -1610,16 +1610,15 @@ fn format_arg_finding<'a, P: EffectProvider>(
     violation: ArgViolation<EffectInst>,
     solver: &Solver<'a, EffectInst>,
     provider: &P,
-    alloc: Alloc<'a>,
-) -> EffectFinding<'a> {
-    let steps = match (violation.arg.value, violation.witness, violation.extra.first()) {
-        (Target::Body(callee_inst) | Target::Allocator(callee_inst), Some(first), Some(word_ix)) => {
-            chain(callee_inst, first, word_ix, |i| solver.summary(i), alloc)
+) -> EffectFinding<'a> using alloc: Alloc<'a> {
+    let steps = match (violation.arg.value, violation.witness.zip(violation.extra.first())) {
+        (Target::Body(callee_inst) | Target::Allocator(callee_inst), Some((first, word_ix))) => {
+            Some(chain(callee_inst, first, word_ix, |i| solver.summary(i), alloc))
         }
-        _ => Vec::new_in(alloc),
+        (Target::Body(_) | Target::Allocator(_), None) | (Target::Row { .. } | Target::Unseen(_), _) => None,
     };
     let word = violation.extra.first().and_then(EffectSet::bit).unwrap_or(EffectSet::PURE);
-    let mut msg = String::new_in(alloc);
+    let mut msg = Covariant::new(String::new(), alloc);
     msg.push('`');
     provider.format_inst(owner, &mut msg);
     let _ = write!(
@@ -1648,14 +1647,14 @@ fn format_arg_finding<'a, P: EffectProvider>(
             let _ = write!(msg, " ({why})");
         }
     }
-    if !steps.is_empty() {
+    if let Some(steps) = steps.as_deref() {
         msg.push_str("; chain: ");
-        format_chain(&steps, provider, &mut msg);
+        format_chain(steps, provider, &mut msg);
     }
     EffectFinding { span: violation.arg.at, word, chain: steps, message: msg }
 }
 
-fn format_declared(declared: Declared, out: &mut AString<'_>) {
+fn format_declared(declared: Declared, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
     match declared {
         Declared::Exact(row) => {
             out.push_str("`#[blaze::");
@@ -1674,7 +1673,7 @@ fn format_declared(declared: Declared, out: &mut AString<'_>) {
     }
 }
 
-fn format_effect_words(set: EffectSet, out: &mut AString<'_>) {
+fn format_effect_words(set: EffectSet, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
     if set.is_pure() {
         out.push_str("pure");
         return;
@@ -1691,7 +1690,7 @@ fn format_effect_words(set: EffectSet, out: &mut AString<'_>) {
     }
 }
 
-fn format_chain<P: EffectProvider>(steps: &[Step<EffectInst>], provider: &P, out: &mut AString<'_>) {
+fn format_chain<P: EffectProvider>(steps: &[Step<EffectInst>], provider: &P, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
     for (idx, step) in steps.iter().enumerate() {
         if idx > 0 {
             out.push_str(" -> ");
@@ -1708,7 +1707,7 @@ fn format_chain<P: EffectProvider>(steps: &[Step<EffectInst>], provider: &P, out
     }
 }
 
-fn format_cause<P: EffectProvider>(cause: Cause<EffectInst>, provider: &P, out: &mut AString<'_>) {
+fn format_cause<P: EffectProvider>(cause: Cause<EffectInst>, provider: &P, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
     match cause {
         Cause::Op(op) => format_op(op, provider, out),
         Cause::Call { callee, via } => {
@@ -1731,7 +1730,7 @@ fn format_cause<P: EffectProvider>(cause: Cause<EffectInst>, provider: &P, out: 
     }
 }
 
-fn format_op<P: EffectProvider>(op: Op, provider: &P, out: &mut AString<'_>) {
+fn format_op<P: EffectProvider>(op: Op, provider: &P, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
     match op {
         Op::SharedToMut => out.push_str("shared-to-mutable pointer cast (`*const T as *mut T` / `UnsafeCell::get`)"),
         Op::MutableStatic(key) => {
@@ -1754,7 +1753,7 @@ fn format_op<P: EffectProvider>(op: Op, provider: &P, out: &mut AString<'_>) {
     }
 }
 
-fn format_row_from(from: RowFrom, out: &mut AString<'_>) {
+fn format_row_from(from: RowFrom, out: &mut Covariant<'_, String>) using alloc: Alloc<'_> {
     out.push_str(match from {
         RowFrom::Foreign => "foreign function call",
         RowFrom::Intrinsic => "compiler intrinsic",

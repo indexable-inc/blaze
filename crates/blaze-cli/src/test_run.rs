@@ -67,7 +67,7 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, Scratch, guard};
 use blaze_run::head::ReadDigest;
@@ -252,8 +252,8 @@ pub(crate) trait Answers {
         test: TestId,
         entered: &[FnName],
         reads: &[ReadName],
-        digests: &mut AVec<'_, (ReadName, ReadDigest)>,
-    ) -> Result<(Address, AtAddress<'s>), RunError>;
+        digests: &mut CapVec<(ReadName, ReadDigest)>,
+    ) -> Result<(Address, AtAddress<'s>), RunError> using alloc: Alloc<'_>;
 }
 
 /// This build's zygotes: none can be started, because the code builder cannot build test
@@ -554,7 +554,7 @@ pub(crate) struct Runner<'b, Z: Zygotes> {
     /// Runs to answer "cannot be run", in the order the plan started them.
     owed: Scratch<'b, (TestId, CannotRun)>,
     asks: Scratch<'b, Ask>,
-    digests: AVec<'b, (ReadName, ReadDigest)>,
+    digests: Scratch<'b, (ReadName, ReadDigest)>,
     /// One wake's batch: (rank, plan deadline, row, index heard).
     order: Scratch<'b, (u8, u64, u32, usize)>,
     answered: u32,
@@ -577,7 +577,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
             timeouts: with alloc = alloc { Scratch::new() },
             owed: with alloc = alloc { Scratch::new() },
             asks: with alloc = alloc { Scratch::new() },
-            digests: Vec::new_in(alloc),
+            digests: with alloc = alloc { Scratch::new() },
             order: with alloc = alloc { Scratch::new() },
             answered: 0,
             plant: RunPlant::None,
@@ -741,7 +741,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
 
     /// Answers what is owed, or waits (bounded) on the zygote and steps the loop with what it
     /// heard. The loop's new effects go to `out`, in order, for the driver.
-    pub(crate) fn step<'a, 'r>(&mut self, machine: &mut TestLoop<'a, 'r>, answers: &mut dyn Answers, out: &mut AVec<'_, Effect<'a>>) -> Result<(), RunError> {
+    pub(crate) fn step<'a, 'r>(&mut self, machine: &mut TestLoop<'a, 'r>, answers: &mut dyn Answers, out: &mut Scratch<'a, Effect<'a>>) -> Result<(), RunError> {
         if !self.owed.is_empty() {
             let now = self.zygotes.now();
             let empty = with alloc = self.alloc { Scratch::new() };
@@ -799,7 +799,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
 
     /// One wake's batch: ready first, then the results by row (a timed-out one after the
     /// others, by its plan deadline), then the channel's end, then the exit.
-    fn take<'a, 'r>(&mut self, suite: SuiteId, machine: &mut TestLoop<'a, 'r>, answers: &mut dyn Answers, out: &mut AVec<'_, Effect<'a>>, now: Nanos) -> Result<(), RunError> {
+    fn take<'a, 'r>(&mut self, suite: SuiteId, machine: &mut TestLoop<'a, 'r>, answers: &mut dyn Answers, out: &mut Scratch<'a, Effect<'a>>, now: Nanos) -> Result<(), RunError> {
         self.order.clear();
         for at in 0..self.zygotes.heard_len() {
             let Some(heard) = self.zygotes.heard(at) else { return Err(RunError::HeardPast { at }) };
@@ -881,7 +881,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
     /// have that same deadline even when their real forks are apart. Apply the tick only
     /// once every such flight has either returned or reported its own timeout. After EOF
     /// there can be no more child reports; drain the last receipts before reporting a death.
-    fn flush_timeouts<'a, 'r>(&mut self, suite: SuiteId, machine: &mut TestLoop<'a, 'r>, answers: &mut dyn Answers, out: &mut AVec<'_, Effect<'a>>, now: Nanos) -> Result<(), RunError> {
+    fn flush_timeouts<'a, 'r>(&mut self, suite: SuiteId, machine: &mut TestLoop<'a, 'r>, answers: &mut dyn Answers, out: &mut Scratch<'a, Effect<'a>>, now: Nanos) -> Result<(), RunError> {
         while let Some((at, due)) = self.timeouts.iter().enumerate().min_by_key(|(_, due)| (due.deadline, due.row)) {
             if !self.closed && self.plant != RunPlant::TickBeforeSibling && self.flights.iter().any(|flight| !flight.expired && flight.deadline <= due.deadline) {
                 break;
@@ -1003,11 +1003,11 @@ fn ended<'a, 'r>(
     end: &ChildEnd<'_>,
     flights: &mut CapVec<Flight>,
     asks: &mut CapVec<Ask>,
-    digests: &mut AVec<'_, (ReadName, ReadDigest)>,
+    digests: &mut CapVec<(ReadName, ReadDigest)>,
     suite: SuiteId,
     machine: &mut TestLoop<'a, 'r>,
     answers: &mut dyn Answers,
-    out: &mut AVec<'_, Effect<'a>>,
+    out: &mut Scratch<'a, Effect<'a>>,
     now: Nanos,
     alloc: Alloc<'_>,
 ) -> Result<(), RunError> {
@@ -1015,7 +1015,7 @@ fn ended<'a, 'r>(
     let mut killed = flight.killed;
     if !killed && matches!(end.how, How::TimedOut { .. }) {
         // The pool kept the allowance from the fork; the plan kills at its own deadline.
-        let mut kills: AVec<'_, Effect<'a>> = Vec::new_in(alloc);
+        let mut kills = with alloc = machine.alloc() { Scratch::new() };
         machine.step(Event::Tick, flight.deadline, &mut kills)?;
         kills.reverse();
         while let Some(effect) = kills.pop() {
@@ -1025,7 +1025,7 @@ fn ended<'a, 'r>(
                     Some(other) => other.killed = true,
                     None => return Err(RunError::KillUnasked { suite, test }),
                 },
-                other => out.push(other),
+                other => with alloc = machine.alloc() { out.push(other); },
             }
         }
         if !killed {
@@ -1041,7 +1041,9 @@ fn ended<'a, 'r>(
             asks.extend_from_iter(end.entered.iter().copied().map(Ask::Fn));
             asks.extend_from_iter(end.reads.iter().copied().map(Ask::Read));
         }
-        let (address, held) = answers.answer(suite, end.test, end.entered, end.reads, digests)?;
+        let (address, held) = with alloc = alloc {
+            answers.answer(suite, end.test, end.entered, end.reads, digests)?
+        };
         let ended = TestEnded {
             test: end.test,
             ran,

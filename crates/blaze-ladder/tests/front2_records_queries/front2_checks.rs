@@ -28,7 +28,8 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
 use blaze_scope::body_macros::Prepares;
-use blaze_own::Alloc;
+use blaze_ladder::Covariant;
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
@@ -257,20 +258,24 @@ fn deref_and_try_through_front2() {
     let mut buckets = None;
     let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
     let test_alloc = blaze_own::testing::heap().alloc();
-    let mut failed = blaze_own::AVec::new_in(test_alloc);
-    let mut report = blaze_own::AVec::new_in(test_alloc);
+    let mut failed = Covariant::new(CapVec::new(), test_alloc);
+    let mut report = Covariant::new(CapVec::new(), test_alloc);
     let cases = CLEAN.iter().map(|&(n, p)| (n, p, None)).chain(REFUSED.iter().map(|&(n, w)| (n, "must be refused", Some(w))));
     for (name, proves, want) in cases {
         if let Err(e) = store.ensure(&names, &mut front.keys, Want::Fn(lib(name))) {
-            report.push(format!("{name}: no head: {e:?}"));
-            failed.push(name);
+            with alloc = test_alloc {
+                report.push(format!("{name}: no head: {e:?}"));
+                failed.push(name);
+            }
             continue;
         }
         let body = match lower_fn(&names, prepared, &mut front.keys, &mut store, lib(name)) {
             Ok(b) => b,
             Err(e) => {
-                report.push(format!("{name}: does not lower: {e}"));
-                failed.push(name);
+                with alloc = test_alloc {
+                    report.push(format!("{name}: does not lower: {e}"));
+                    failed.push(name);
+                }
                 continue;
             }
         };
@@ -278,22 +283,19 @@ fn deref_and_try_through_front2() {
         let spell = Spelling::of(&view).expect("spelling");
         let scope = body.scope(&spell);
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
-        match (check_body(&mut records, &body, &scope), want) {
-            (Ok(_), None) => report.push(format!("{name}: clean")),
-            (Err(CheckFail::Diags { diags, .. }), Some(w)) if format!("{diags:?}").starts_with(&format!("[({w},")) => {
+        let error = match (check_body(&mut records, &body, &scope), want) {
+            (Ok(_), None) => None,
+            (Err(CheckFail::Diags { diags, .. }), Some(w)) if format!("{diags:?}").starts_with(&format!("[({w},")) => None,
+            (Ok(_), Some(w)) => Some(format!("{name}: checked clean, but must be refused with {w}")),
+            (Err(CheckFail::Diags { diags, .. }), _) => Some(format!("{name}: diagnostics {diags:?} ({proves})")),
+            (Err(other), _) => Some(format!("{name}: {other:?} ({proves})")),
+        };
+        with alloc = test_alloc {
+            if let Some(message) = error {
+                report.push(message);
+                failed.push(name);
+            } else {
                 report.push(format!("{name}: clean"));
-            }
-            (Ok(_), Some(w)) => {
-                report.push(format!("{name}: checked clean, but must be refused with {w}"));
-                failed.push(name);
-            }
-            (Err(CheckFail::Diags { diags, .. }), _) => {
-                report.push(format!("{name}: diagnostics {diags:?} ({proves})"));
-                failed.push(name);
-            }
-            (Err(other), _) => {
-                report.push(format!("{name}: {other:?} ({proves})"));
-                failed.push(name);
             }
         }
     }

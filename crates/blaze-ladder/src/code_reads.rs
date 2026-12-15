@@ -55,7 +55,7 @@
 //!
 //! A QUESTION'S BYTES outlive the run: the kind's byte, an 8-byte scalar (a variant, a name,
 //! an expression), then the item and its arguments as an instance name (symbols.rs
-//! `encode_instance`), made after the build when the ground table is free
+//! `encode_instance_into`), made after the build when the ground table is free
 //! ([`ReadLog::seal`]). An answer is digested when it is given, holding no table handle.
 
 use core::cell::{Cell, RefCell};
@@ -442,7 +442,7 @@ impl<'a> ReadLog<'a> {
     }
 
     /// The build's read list: each question named for good (its arguments interned in
-    /// `ground` and named by `encode_instance`), sorted by its bytes, each once. A question
+    /// `ground` and named by `encode_instance_into`), sorted by its bytes, each once. A question
     /// asked twice with two answers is refused, as is a log that stopped.
     /// `'s` is the list's allocator's, apart from the log's own `'a`.
     pub fn seal<'s>(&self, ground: &mut PortableTys<'_>, scratch: Alloc<'s>) -> Result<ReadList<'s>, ReadsError> {
@@ -1858,12 +1858,8 @@ mod tests {
         log.ask_foreign_fn(ItemKey(1), Some("malloc"));
         log.ask_foreign_fn(ItemKey(2), Some("free"));
         let reads = log.seal(&mut ground, alloc).expect("seal reads");
-        let stub = crate::body_ids::make_lir_stub_entry(
-            &mut blaze_own::Vec::new_in(alloc), &[], &[],
-            &mut blaze_own::Vec::new_in(alloc), &mut blaze_own::Vec::new_in(alloc),
-            &reads, alloc,
-        )
-        .expect("encode stub");
+        let stub = crate::body_ids::make_lir_stub_entry(&mut [], &[], &[], &mut [], &mut [], &reads, alloc)
+            .expect("encode stub");
         let view = crate::body_ids::LirStubView::read(stub.as_slice()).expect("read stub");
         let mut rows = view.reads();
         let (warm_question, warm_answer) = rows.next().expect("warm row").expect("valid row");

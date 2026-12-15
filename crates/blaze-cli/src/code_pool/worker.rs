@@ -29,7 +29,7 @@ use core::time::Duration;
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_engine::code_pool::Worker;
 use blaze_ladder::body_ids::{
-    LocalEnclosers, Make, Order, RowKind, WalkError,
+    EntryBuffer, LocalEnclosers, Make, Order, RowKind, WalkError,
 };
 use blaze_ladder::code_records::reads::Verdict;
 use blaze_ladder::code_records::{Builder, CodeKey, PolyCanonicalArtifact, content_key};
@@ -49,7 +49,7 @@ use blaze_ladder::run::special::{MakerKind, MakerStart};
 use blaze_ladder::run::RunError;
 use blaze_launch::Slot;
 use blaze_mem::Arena;
-use blaze_own::{AVec, Alloc, CachePadded, Heap, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, CachePadded, Heap, SharedAlloc, String, Vec};
 use blaze_run::jit_sched::TierUpWorkerId;
 use blaze_typeck::ItemKey;
 use bstd::cx::Cx;
@@ -253,7 +253,7 @@ where
         order: Order,
         grant: &G,
         name: &[u8],
-        entry: &mut AVec<'_, u8>,
+        entry: &mut EntryBuffer<'_>,
     ) -> Result<(), WalkError<RunError>>
     where
         G: Copy,
@@ -263,14 +263,14 @@ where
     }
 
     #[inline]
-    pub(crate) fn capture_blzlir_in(
+    pub(crate) fn capture_blzlir_in<B: Allocator>(
         &mut self,
         grant: &G,
         tabled: ItemKey,
         name: &[u8],
         machine: ExportLtoMachine,
         scratch_frame: &mut Frame,
-        out: &mut AVec<'_, u8>,
+        out: &mut Vec<u8, B>,
     ) -> bool
     where
         G: Copy,
@@ -293,7 +293,7 @@ where
         grant: &Self::Grant,
         tabled: ItemKey,
         name: &[u8],
-        entry: &mut AVec<'_, u8>,
+        entry: &mut EntryBuffer<'_>,
     ) -> Result<(), Self::Error> {
         self.inner.make(grant, tabled, name, entry)
     }
@@ -302,7 +302,7 @@ where
         &mut self,
         grant: &Self::Grant,
         item: ItemKey,
-        entry: &mut AVec<'_, u8>,
+        entry: &mut EntryBuffer<'_>,
     ) -> Result<(), Self::Error> {
         self.inner.make_static(grant, item, entry)
     }
@@ -311,7 +311,7 @@ where
         &mut self,
         grant: &Self::Grant,
         item: ItemKey,
-        entry: &mut AVec<'_, u8>,
+        entry: &mut EntryBuffer<'_>,
     ) -> Result<(), Self::Error> {
         self.inner.make_thread_local(grant, item, entry)
     }
@@ -800,7 +800,7 @@ impl HitProgramAirLane {
         }
     }
 
-    fn drain(&self, out: &mut AVec<'_, blaze_cas::Key>) {
+    fn drain(&self, out: &mut blaze_own::cap::Vec<blaze_cas::Key>) using alloc: Alloc<'_> {
         let end = self.written.load(Ordering::Acquire);
         let mut cur = self.drained.load(Ordering::Acquire);
         while cur < end {
@@ -860,7 +860,7 @@ impl HitProgramAirLog {
         }
     }
 
-    fn drain(&self, out: &mut AVec<'_, blaze_cas::Key>) {
+    fn drain(&self, out: &mut blaze_own::cap::Vec<blaze_cas::Key>) using alloc: Alloc<'_> {
         for lane in self.lanes.iter() {
             lane.drain(out);
         }
@@ -949,7 +949,7 @@ impl<'c, 'f, 't, 'b> RunCratesSource<'c, 'f, 't, 'b> {
         self
     }
 
-    pub(crate) fn drain_hit_program_air<'a>(&self, out: &mut AVec<'a, blaze_cas::Key>) {
+    pub(crate) fn drain_hit_program_air(&self, out: &mut blaze_own::cap::Vec<blaze_cas::Key>) using alloc: Alloc<'_> {
         self.hit_program_air.drain(out);
     }
 
@@ -1324,7 +1324,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         source.world_image(),
     );
 
-    let mut scratch: AVec<'_, u8> = Vec::new_in(heap.alloc());
+    let mut scratch = EntryBuffer::new(blaze_own::cap::Vec::new(), heap.alloc());
     let mut makes = 0usize;
 
     enum ExecOk {
@@ -1445,7 +1445,9 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                         }),
                     })?;
                     if let Some(handoff) = handed_off {
-                        scratch.extend_from_slice(&handoff.entry);
+                        with alloc = scratch.get().1 {
+                            scratch.extend_from_slice(&handoff.entry);
+                        }
                         lir_bytes = handoff.lir.map(|lir| {
                             let mut bytes = Vec::with_capacity_in(lir.len(), shared);
                             bytes.extend_from_slice(&lir);
@@ -1724,7 +1726,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     // the 58× per-job `Maker` rebuild regression in `own_process.rs`).
     let mut maker_opt: Option<Maker<'w, PoolGrant<S::Grant>, S::Typing<'w>>> = None;
     let mut lowers = 0usize;
-    let mut encoded_buf: AVec<'static, u8> = Vec::new_in(tables);
+    let mut encoded_buf = Vec::new_in(tables);
 
     loop {
         if is_stopped() {
@@ -2330,7 +2332,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
     };
     let mut makers: SuiteMakersCache<SuiteWorkerMaker<'w>> =
         SuiteMakersCache::new(tables, SUITE_WORKER_MOST_MAKERS);
-    let mut scratch: AVec<'static, u8> = Vec::new_in(tables);
+    let mut scratch = EntryBuffer::new(blaze_own::cap::Vec::new(), tables);
     let mut makes = 0usize;
     let mut reset_needed = false;
     let mut reset_at = SUITE_FRAME_RESET_AT;
@@ -2841,12 +2843,12 @@ mod tests {
         // Pause writer two between reserving its index and publishing its key.
         assert_eq!(lane.written.fetch_add(1, Ordering::Relaxed), 1);
         lane.push(key(3), heap.shared());
-        let mut out = Vec::new_in(heap.alloc());
-        lane.drain(&mut out);
+        let mut out = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+        with alloc = heap.alloc() { lane.drain(&mut out); }
         assert_eq!(out.as_slice(), &[key(1)]);
         let chunk = lane.chunks.first().and_then(PublishOnce::get).expect("first chunk");
         assert!(chunk.get(1).expect("reserved slot").set(key(2)).is_ok());
-        lane.drain(&mut out);
+        with alloc = heap.alloc() { lane.drain(&mut out); }
         assert_eq!(out.as_slice(), &[key(1), key(2), key(3)]);
     }
 
@@ -2867,22 +2869,22 @@ mod tests {
         for i in 0..300 {
             log.record(key_of(i));
         }
-        let mut drained: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
-        log.drain(&mut drained);
+        let mut drained = with alloc = alloc { crate::guarded::Scratch::new() };
+        with alloc = alloc { log.drain(&mut drained); }
         assert_eq!(drained.len(), 300);
 
         // Second drain with no new records yields 0 keys.
-        let mut empty: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
-        log.drain(&mut empty);
+        let mut empty = with alloc = alloc { crate::guarded::Scratch::new() };
+        with alloc = alloc { log.drain(&mut empty); }
         assert!(empty.is_empty());
 
         // Incremental wave after drain yields only newly recorded keys across chunk rollovers.
         for i in 300..500 {
             log.record(key_of(i));
         }
-        log.drain(&mut empty);
+        with alloc = alloc { log.drain(&mut empty); }
         assert_eq!(empty.len(), 200);
-        drained.extend_from_slice(&empty);
+        with alloc = alloc { drained.extend_from_slice(&empty); }
         drained.sort_unstable_by_key(|k| k.0.0);
         for i in 0..500u32 {
             assert!(drained.binary_search_by_key(&key_of(i).0.0, |k| k.0.0).is_ok());

@@ -60,7 +60,7 @@ fn macro_generated_slots_bytes_are_values_in_front2() {
     let find = |name: &str| {
         bodies.iter().find_map(|&(body, _)| match body {
             BodyRef::Free(key) if names.item_text(key)?.name == Some(name) => Some(body),
-            _ => None,
+            BodyRef::Free(_) | BodyRef::Member { .. } => None,
         }).unwrap_or_else(|| panic!("missing fixture body `{name}`"))
     };
 

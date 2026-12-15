@@ -531,30 +531,17 @@ pub(crate) fn command(
     let ix_registry_url = crate::env_var(env, crate::prebuilt_run::BLAZE_IX_REGISTRY_URL_VAR)?;
     let prebuilt_home = crate::user_home(env)?;
     let prebuilt_home_root = crate::store::HomeRoot::from_env(env)?;
-    let mut configured_peers: blaze_own::Vec<crate::prebuilt_run::ConfiguredSwarmPeer, &bstd::mem::Frame> =
-        blaze_own::Vec::new_in(cx.frame());
-    if command == Command::Run {
-        // Parse & retain configured P2P chunk swarm peers (`--peer` / `BLAZE_PEERS`) up front
-        // (Rule 3) so they feed directly into `BootStreamSession` / `StreamExecDriver`.
-        let env_peers = crate::env_var(env, crate::prebuilt_run::BLAZE_PEERS_VAR)?;
-        if !flags.swarm_peers.is_empty() || env_peers.is_some() {
-            let erased_peers = blaze_own::Erased::new(cx.frame());
-            let peers_alloc = erased_peers.handle();
-            blaze_own::with_brand(|brand| -> Result<(), CliError> {
-                let ba = blaze_own::BrandedAlloc::new(peers_alloc, brand);
-                let parsed = crate::prebuilt_run::collect_configured_peers(
-                    flags.swarm_peers.as_slice(),
-                    env_peers,
-                    &ba,
-                )
-                .map_err(|e| crate::prebuilt_run::stream_error_to_cli(&e))?;
-                for &peer in parsed.as_slice() {
-                    configured_peers.push(peer);
-                }
-                parsed.free(&ba);
-                Ok(())
-            })?;
+    let erased_peers = blaze_own::Erased::new(cx.frame());
+    let configured_peers = with alloc = erased_peers.handle() {
+        if command == Command::Run {
+            let env_peers = crate::env_var(env, crate::prebuilt_run::BLAZE_PEERS_VAR)?;
+            crate::prebuilt_run::collect_configured_peers(flags.swarm_peers.as_slice(), env_peers)
+                .map_err(|e| crate::prebuilt_run::stream_error_to_cli(&e))?
+        } else {
+            crate::guarded::Scratch::new()
         }
+    };
+    if command == Command::Run {
         if let Some(source) = store_bundle {
             use blaze_fetch::attested::PrebuiltPolicy;
 
@@ -1129,8 +1116,8 @@ fn load_last_body_ids<'m, D: blaze_core::Driver>(
 /// immutable CAS record bytes (rules 21, 25, 26).
 struct PageReuseOracle<'a> {
     bits: u8,
-    changed_pages: blaze_own::AVec<'a, u64>,
-    skipped_changed: blaze_own::AVec<'a, blaze_drive::Name>,
+    changed_pages: crate::guarded::Scratch<'a, u64>,
+    skipped_changed: crate::guarded::Scratch<'a, blaze_drive::Name>,
     ug_unchanged: bool,
 }
 
@@ -1149,23 +1136,23 @@ impl PageReuseOracle<'_> {
         prev: &blaze_engine::pages::Root<'_>,
         curr: &blaze_engine::pages::Root<'_>,
         alloc: Alloc<'a>,
-    ) -> blaze_own::AVec<'a, blaze_drive::Name> {
+    ) -> crate::guarded::Scratch<'a, blaze_drive::Name> {
         let skipped = |place: Option<&blaze_engine::pages::FilePlace>| {
             place.is_some_and(|p| (p.flags & crate::engine_check::PLACE_SKIPPED) != 0)
         };
-        let mut diff = blaze_own::Vec::new_in(alloc);
+        let mut diff = with alloc = alloc { crate::guarded::Scratch::new() };
         for (&file, place) in curr.places.iter() {
             if skipped(Some(place)) != skipped(prev.places.get(&file)) {
-                diff.push(file);
+                with alloc = alloc { diff.push(file); }
             }
         }
         for (&file, place) in prev.places.iter() {
             if skipped(Some(place)) && !curr.places.contains_key(&file) {
-                diff.push(file);
+                with alloc = alloc { diff.push(file); }
             }
         }
         diff.sort_unstable();
-        diff.dedup();
+        crate::guarded::dedup_sorted(&mut diff);
         diff
     }
 
@@ -1178,7 +1165,7 @@ impl PageReuseOracle<'_> {
         prev_pages: &[Key],
         curr_pages: &[Key],
         ug_row_unchanged: bool,
-        skipped_changed: blaze_own::AVec<'a, blaze_drive::Name>,
+        skipped_changed: crate::guarded::Scratch<'a, blaze_drive::Name>,
         alloc: Alloc<'a>,
     ) -> Option<PageReuseOracle<'a>> {
         if prev_pages.len() != curr_pages.len() {
@@ -1189,8 +1176,11 @@ impl PageReuseOracle<'_> {
             return None;
         }
         let words = page_count.div_ceil(64).max(1);
-        let mut changed_pages = blaze_own::Vec::with_capacity_in(words, alloc);
-        changed_pages.resize(words, 0u64);
+        let mut changed_pages = with alloc = alloc {
+            let mut changed_pages = crate::guarded::Scratch::with_capacity(words);
+            changed_pages.resize(words, 0u64);
+            changed_pages
+        };
         for (idx, (pk, ck)) in prev_pages.iter().zip(curr_pages.iter()).enumerate() {
             if pk != ck {
                 Self::mark_changed(changed_pages.as_mut_slice(), idx);
@@ -1206,7 +1196,7 @@ impl PageReuseOracle<'_> {
         bits: u8,
         prev_pages: &[Key],
         curr_pages: &[Key],
-        skipped_changed: blaze_own::AVec<'a, blaze_drive::Name>,
+        skipped_changed: crate::guarded::Scratch<'a, blaze_drive::Name>,
         alloc: Alloc<'a>,
     ) -> Option<PageReuseOracle<'a>> {
         Self::from_flat_pages_with_ug(bits, prev_pages, curr_pages, false, skipped_changed, alloc)
@@ -1438,8 +1428,11 @@ fn build_page_reuse_oracle<'a, 'm>(
         return Ok((None, Some(curr)));
     }
     let words = curr.page_count().div_ceil(64).max(1);
-    let mut changed_pages = blaze_own::Vec::with_capacity_in(words, alloc);
-    changed_pages.resize(words, 0u64);
+    let mut changed_pages = with alloc = alloc {
+        let mut changed_pages = crate::guarded::Scratch::with_capacity(words);
+        changed_pages.resize(words, 0u64);
+        changed_pages
+    };
     let ug_shard = ug_page / blaze_engine::pages::RADIX_LEAF_PAGES;
     let ug_slot = ug_page % blaze_engine::pages::RADIX_LEAF_PAGES;
     let mut prev_ug_key = Key::default();
@@ -1839,7 +1832,7 @@ fn suite_item_delta<'a, 'r: 'a, 'm: 'a>(
     snapshot: Option<&'a crate::store::StoreSnapshot>,
     prior: ContentId,
     bump: blaze_own::Bump<'a>,
-) -> Result<Option<blaze_own::AVec<'a, blaze_typeck::ItemKey>>, CliError> {
+) -> Result<Option<crate::guarded::Scratch<'a, blaze_typeck::ItemKey>>, CliError> {
     let alloc = bump.alloc();
     let frame = standing.frame;
     let refused = |error: RunIdsError<'_>| {
@@ -2990,7 +2983,7 @@ fn run_program_with(
                 let checked = front.ids().map_err(parent)?;
                 let mut lower = front.maker(&roots, &checked).map_err(parent)?;
                 let machine = crate::own_process::portable_opt_machine(isa);
-                let mut bytes = blaze_own::AVec::new_in(heap.alloc());
+                let mut bytes = blaze_own::Vec::new_in(heap.alloc());
                 crate::fast_run::StageBProgram::collect(
                     roots.root(0), &mut fast_facts, heap.shared(), alloc, |item, name| {
                         let Ok(grant) = Gate::runnable(&checked, item) else {
@@ -3350,7 +3343,7 @@ fn prefetch_test_startup(
     let profile_settings = dev_profile_settings(cx, root, root_manifest, frame).map_err(StartupPrefetchError::from_cli);
     let erased = blaze_own::Erased::new(frame);
     let grants_wire = crate::program::encode_launch_grants_wire_for(cx, root, is_remote, launch, erased.handle())
-        .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())))
+        .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.0.as_str(), heap.shared())))
         .map_err(StartupPrefetchError::from_cli);
     let tools_digest = crate::test_cache::tools_digest(tools);
     TestStartupPrefetch { profile_settings, grants_wire, tools_digest }
@@ -3548,10 +3541,10 @@ pub(crate) fn run_tests_status(
             Some(Ok(v)) => v,
             Some(Err(err)) => err.into_cli_or(|| {
                 crate::program::encode_launch_grants_wire_for(cx, root, is_remote, launch, alloc)
-                    .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())))
+                    .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.0.as_str(), heap.shared())))
             })?,
             None => crate::program::encode_launch_grants_wire_for(cx, root, is_remote, launch, alloc)?
-                .map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())),
+                .map(|wire| blaze_own::String::from_str_in(wire.0.as_str(), heap.shared())),
         };
         let tools_digest = prefetched_tools_digest.unwrap_or_else(|| crate::test_cache::tools_digest(&standing.tools));
         let grants_digest = crate::test_cache::grants_digest(test_grants_wire.as_deref());
@@ -3562,7 +3555,7 @@ pub(crate) fn run_tests_status(
         };
         let digest_ctx = crate::test_cache::SuiteDigestContext::new(curr_root.as_ref(), standing.errors, alloc);
         let mut specs = blaze_own::Vec::with_capacity_in(inventory.suites.len(), frame);
-        for (_, unit) in &inventory.suites {
+        for (_, unit) in inventory.suites.iter() {
             let builder = crate::run_parent::builder_for(unit.edition.name(), overflow, panic, producer, isa).map_err(parent)?;
             let digests = crate::test_cache::compute_suite_digests_with_ctx(
                 *unit,
@@ -3589,7 +3582,7 @@ pub(crate) fn run_tests_status(
         let mut bin_digests = with alloc = alloc {
             crate::guarded::Scratch::with_capacity(inventory.bins.len())
         };
-        for (_, bin_unit) in &inventory.bins {
+        for (_, bin_unit) in inventory.bins.iter() {
             let bin_builder = crate::run_parent::builder_for(bin_unit.edition.name(), overflow, bin_panic, producer, isa).map_err(parent)?;
             let bin_digest = crate::test_cache::compute_unit_closure_digest(
                 bin_unit.at,
@@ -3612,7 +3605,7 @@ pub(crate) fn run_tests_status(
         let checkout_hash = crate::test_cache::CheckoutHash::of_path(checkout_id);
         // A suite's BZSR certificate is the baseline. Check/build may have advanced either
         // RunIds anchor, and separate test invocations may have advanced different suites.
-        let mut suite_changes = blaze_own::Vec::new_in(alloc);
+        let mut suite_changes = crate::guarded::guard(blaze_hash::cap::Map::new(), alloc);
         for spec in &specs {
             let prior = crate::test_cache::prior_suite_certificate(lent, checkout_hash, spec, standing.root.0, tools_digest)
                 .map_err(|why| CliError::Test(blaze_own::Box::new_in(crate::test_drive::DriveError::CacheStore {
@@ -3620,14 +3613,14 @@ pub(crate) fn run_tests_status(
                     why: crate::test_cache::CacheError::Store(why),
                 }, heap.alloc())))?;
             let Some(prior) = prior else { continue };
-            if suite_changes.iter().any(|(root, _)| *root == prior) {
+            if suite_changes.0.contains_key(&prior) {
                 continue;
             }
             let changed = suite_item_delta(cx, &mut standing, &ids, ids_snap.as_deref(), ContentId(prior), ids_bump)?;
-            suite_changes.push((prior, changed));
+            with alloc = alloc { suite_changes.0.insert(prior, changed); }
         }
         let changed_items = |prior| {
-            suite_changes.iter().find(|(root, _)| *root == prior).and_then(|(_, items)| items.as_deref())
+            suite_changes.0.get(&prior).and_then(|items| items.as_ref().map(|v| v.as_slice()))
         };
         let env_secret = standing.env_secret;
         let read_source = crate::test_cache::FsEnvReadSource {
@@ -3746,7 +3739,7 @@ pub(crate) fn run_tests_status(
                 }
                 let mut bin_suites = blaze_own::Vec::new_in(frame);
                 let mut bin_native_errors: blaze_own::Vec<(&str, &str), _> = blaze_own::Vec::new_in(frame);
-                for (found, bin_unit) in &inventory.bins {
+                for (found, bin_unit) in inventory.bins.iter() {
                     if !needed_bins.iter().any(|&(p, b)| p == bin_unit.package && b == bin_unit.bin_name) {
                         continue;
                     }
@@ -3962,8 +3955,8 @@ mod tests {
             *slot = blaze_drive::Key(blaze_ids::ContentId([0x20; 32]));
         }
 
-        let mut skipped = blaze_own::Vec::new_in(alloc);
-        skipped.push(skipped_file);
+        let mut skipped = with alloc = alloc { crate::guarded::Scratch::new() };
+        with alloc = alloc { skipped.push(skipped_file); }
         let oracle = super::PageReuseOracle::from_flat_pages(bits, &prev, &curr, skipped, alloc);
         assert!(oracle.is_some(), "oracle must construct when UnitGraph page is unchanged");
         if let Some(oracle) = oracle {
@@ -3989,7 +3982,7 @@ mod tests {
         if let Some(slot) = curr.get_mut(ug_page) {
             *slot = blaze_drive::Key(blaze_ids::ContentId([0x30; 32]));
         }
-        let ug_moved = super::PageReuseOracle::from_flat_pages(bits, &prev, &curr, blaze_own::Vec::new_in(alloc), alloc);
+        let ug_moved = super::PageReuseOracle::from_flat_pages(bits, &prev, &curr, with alloc = alloc { crate::guarded::Scratch::new() }, alloc);
         assert!(ug_moved.is_some(), "changed UnitGraph page with moved UnitGraph row must still construct decoupled oracle");
         if let Some(oracle) = ug_moved {
             assert!(!oracle.unit_graph_unchanged(), "moved UnitGraph row must report unit_graph_unchanged=false");
@@ -4002,7 +3995,7 @@ mod tests {
         // Hash-bucket collision on `ug_page` when `Name::unit_graph()` row is unchanged:
         // oracle succeeds, marks `ug_page` changed (so colliding tasks re-read fresh), reports
         // `unit_graph_unchanged() == true`, and keeps all untouched pages reusable!
-        let colliding = super::PageReuseOracle::from_flat_pages_with_ug(bits, &prev, &curr, true, blaze_own::Vec::new_in(alloc), alloc);
+        let colliding = super::PageReuseOracle::from_flat_pages_with_ug(bits, &prev, &curr, true, with alloc = alloc { crate::guarded::Scratch::new() }, alloc);
         assert!(colliding.is_some(), "ug_page hash-bucket collision with unchanged UnitGraph row must allow delta reuse");
         if let Some(oracle) = colliding {
             assert!(oracle.unit_graph_unchanged(), "ug_page collision with unchanged row must report unit_graph_unchanged=true");
@@ -4013,7 +4006,7 @@ mod tests {
             }
         }
         // Control: mismatched slice length returns None.
-        assert!(super::PageReuseOracle::from_flat_pages(bits, &prev[..8], &curr, blaze_own::Vec::new_in(alloc), alloc).is_none());
+        assert!(super::PageReuseOracle::from_flat_pages(bits, &prev[..8], &curr, with alloc = alloc { crate::guarded::Scratch::new() }, alloc).is_none());
     }
 
     #[test]
@@ -4400,12 +4393,11 @@ mod tests {
             let Ok(bytes_raw) = encode_blzpgo(&pgo, &ba) else {
                 panic!("encode BLZPGO");
             };
-            let bytes = blaze_own::LinearGuard::new(bytes_raw, |v: blaze_own::UnmanagedVec<'_, u8>| {
-                v.free(&ba)
-            });
-            let mut owned = blaze_own::Vec::with_capacity_in(bytes.len(), heap.alloc());
-            owned.extend_from_slice(bytes.as_slice());
-            owned
+            let bytes = blaze_own::LinearGuard::new(bytes_raw, |v| v.free(&ba));
+            let alloc = heap.alloc();
+            with alloc = alloc {
+                blaze_ladder::Covariant::new(blaze_own::cap::Vec::from_slice(bytes.as_slice()), alloc)
+            }
         });
         let ext_bpg1_slice = ext_blzpgo.as_slice();
 

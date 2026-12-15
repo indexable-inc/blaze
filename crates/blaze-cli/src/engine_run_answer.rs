@@ -271,7 +271,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             Class::Typed { rule } => Checked::Typed { rule },
             Class::Untyped { rule } => Checked::Incomplete { rule },
         };
-        out.covers.extend(facts.covered());
+        out.extend_covers(facts.covered());
         // Its reads are not copied here: its check's proof is read by need at the call
         // (`BodyReads` below, run_ids.rs `RunIds::runnable`).
         Ok(Some(BodyFacts { checked, ..held }))

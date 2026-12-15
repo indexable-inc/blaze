@@ -785,30 +785,32 @@ fn hrtb_free_arg<'x>(_x: &for<'a> GenTr<&'x u8>) -> &u8 { loop {} }
 fn supertrait_self_static_walk_inspects_all_64_queued_and_refuses_overflow() {
     use core::fmt::Write as _;
     let alloc = blaze_own::testing::heap().alloc();
-    let mut src = blaze_own::AString::new_in(alloc);
-    src.push_str("#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] trait Sized {}\n");
-    for i in 0..64 {
-        let _ = writeln!(src, "trait S{i} {{}}");
-    }
-    src.push_str("trait StaticTail: 'static {}\n");
-    // Wide64 has 62 non-static supertraits + StaticTail = 64 distinct traits total (Wide64 + 63).
-    // `work.len()` hits 64 before `StaticTail` is popped, so inspecting all queued items must find `'static`.
-    src.push_str("trait Wide64: ");
-    for i in 0..62 {
-        let _ = write!(src, "S{i} + ");
-    }
-    src.push_str("StaticTail {}\n");
-    // Wide65 has 64 non-static supertraits = 65 distinct traits total (exceeds cap 64 -> must refuse).
-    src.push_str("trait Wide65: ");
-    for i in 0..64 {
-        if i > 0 {
-            src.push_str(" + ");
+    let mut src = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), alloc);
+    with alloc = alloc {
+        src.push_str("#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] trait Sized {}\n");
+        for i in 0..64 {
+            writeln!(src, "trait S{i} {{}}").expect("writing source to a string");
         }
-        let _ = write!(src, "S{i}");
+        src.push_str("trait StaticTail: 'static {}\n");
+        // Wide64 has 62 non-static supertraits + StaticTail = 64 distinct traits total (Wide64 + 63).
+        // `work.len()` hits 64 before `StaticTail` is popped, so inspecting all queued items must find `'static`.
+        src.push_str("trait Wide64: ");
+        for i in 0..62 {
+            write!(src, "S{i} + ").expect("writing source to a string");
+        }
+        src.push_str("StaticTail {}\n");
+        // Wide65 has 64 non-static supertraits = 65 distinct traits total (exceeds cap 64 -> must refuse).
+        src.push_str("trait Wide65: ");
+        for i in 0..64 {
+            if i > 0 {
+                src.push_str(" + ");
+            }
+            write!(src, "S{i}").expect("writing source to a string");
+        }
+        src.push_str(" {}\n");
+        src.push_str("fn takes_wide64<'a>(_x: &'a Wide64) {}\n");
+        src.push_str("fn takes_wide65<'a>(_x: &'a Wide65) {}\n");
     }
-    src.push_str(" {}\n");
-    src.push_str("fn takes_wide64<'a>(_x: &'a Wide64) {}\n");
-    src.push_str("fn takes_wide65<'a>(_x: &'a Wide65) {}\n");
 
     let files = [SourceFile { path: "src/main.rs", text: src.as_str() }];
     let tc = Toolchain::none(blaze_own::testing::heap().alloc());

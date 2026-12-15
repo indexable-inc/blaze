@@ -8,15 +8,17 @@ use blaze_emit::{Isa, Os};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_ids::Hasher;
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
-use blaze_ladder::body_ids::{BodyId, BodyIds, Fixture as Grant, Make, Read};
+use blaze_ladder::Covariant;
+use blaze_ladder::body_ids::{BodyId, BodyIds, EntryBuffer, Fixture as Grant, Make, Read};
 use blaze_ladder::code_records::{Builder, MemoryStore, Settings, TierName};
 use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::keys::checker_of;
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::run::make_one::{Maker, NamesRecords, walk_records};
 use blaze_ladder::run::{OverflowChecks, RunError};
-use blaze_ladder::symbols::encode_instance;
-use blaze_own::{AVec, Alloc};
+use blaze_ladder::symbols::encode_instance_into;
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, Arena};
 use blaze_scope::resolve::aligned;
 use blaze_scope::{items_record, names_record};
 use blaze_surface::ItemKind;
@@ -147,33 +149,28 @@ pub extern "C-unwind" fn main() -> i32 {
 }
 "#;
 
-#[derive(Clone, Default)]
-struct Kept {
-    names: Vec<&'static [u8]>,
-    items: Vec<&'static [u8]>,
-    files: Vec<HashMap<String, &'static str>>,
-    expansions: Vec<HashMap<LibKey, &'static str>>,
-    origins: Vec<HashMap<LibKey, &'static [u8]>>,
+#[derive(Default)]
+struct Kept<'a> {
+    names: Vec<&'a [u8]>,
+    items: Vec<&'a [u8]>,
+    files: Vec<HashMap<String, &'a str>>,
+    expansions: Vec<HashMap<LibKey, &'a str>>,
 }
 
-impl Load<'static> for Kept {
-    fn names(&self, krate: usize) -> Option<&'static [u8]> {
+impl<'a> Load<'a> for Kept<'a> {
+    fn names(&self, krate: usize) -> Option<&'a [u8]> {
         self.names.get(krate).copied()
     }
-    fn items(&self, krate: usize) -> Option<&'static [u8]> {
+    fn items(&self, krate: usize) -> Option<&'a [u8]> {
         self.items.get(krate).copied()
     }
-    fn file(&self, krate: usize, path: blaze_scope::package_path::PackagePath<'_>) -> Option<&'static str> {
+    fn file(&self, krate: usize, path: blaze_scope::package_path::PackagePath<'_>) -> Option<&'a str> {
         self.files.get(krate)?.get(path.as_str()).copied()
     }
-    fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'static>> {
+    fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'a>> {
         let text = self.expansions.get(krate)?.get(&call).copied()?;
         Some(LoadedExpansion { text, origins: None })
     }
-}
-
-fn leak(s: &str) -> &'static str {
-    Box::leak(s.to_owned().into_boxed_str())
 }
 
 fn alloc() -> Alloc<'static> {
@@ -191,13 +188,13 @@ fn builder() -> Builder {
     }
 }
 
-struct Fixture {
-    kept: Kept,
-    keys: &'static [CrateItemKey],
-    crate_names: &'static [&'static str],
+struct Fixture<'a> {
+    kept: Kept<'a>,
+    keys: Vec<CrateItemKey>,
+    crate_names: Vec<&'a str>,
 }
 
-fn make_fixture() -> Fixture {
+fn make_fixture(arena: Arena<'_>) -> Fixture<'_> {
     let files = [(String::from(ROOT), String::from(PROGRAM))];
     let a = alloc();
     let edition = edition::PackageEdition::of_manifest("2024").expect("2024");
@@ -205,26 +202,23 @@ fn make_fixture() -> Fixture {
     let tc = Toolchain::none(a);
     let inputs = Inputs::new(&user, &tc).expect("inputs");
     let crates = inputs.crates();
-    let keys: &'static [CrateItemKey] = Vec::leak(crates.iter().map(|c| c.key).collect());
-    let crate_names: &'static [&'static str] = Vec::leak(crates.iter().map(|c| leak(c.name)).collect());
-    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve");
+    let keys = crates.iter().map(|c| c.key).collect();
+    let crate_names = crates.iter().map(|c| &*arena.bump().alloc_str(c.name)).collect();
+    let names = inputs.resolve(&crates, arena.bump()).expect("resolve");
     let mut kept = Kept::default();
     for c in names.crates().iter() {
-        kept.names.push(aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names"), blaze_own::testing::bump()));
-        kept.items.push(aligned(&items_record::encode_with(c, &names, a).expect("items"), blaze_own::testing::bump()));
-        kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), leak(f.text))).collect());
+        kept.names.push(aligned(&names_record::encode(arena, c).expect("names"), arena.bump()));
+        kept.items.push(aligned(&items_record::encode_with(c, &names, a).expect("items"), arena.bump()));
+        kept.files.push(c.files.iter().map(|f| (f.package.as_str().to_string(), &*arena.bump().alloc_str(f.text))).collect());
         kept.expansions.push(HashMap::new());
-        kept.origins.push(HashMap::new());
     }
     Fixture { kept, keys, crate_names }
 }
 
-fn reader(f: &Fixture) -> NamesRecords<'static> {
-    let a = alloc();
-    let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame")));
-    let log: &'static Log<'static> = Box::leak(Box::new(Log::new(f.crate_names, a)));
-    let load: &'static Kept = Box::leak(Box::new(f.kept.clone()));
-    let records: &'static Records<'static> = Box::leak(Box::new(Records::new(f.keys, load, log, frame, a)));
+fn reader<'a>(f: &'a Fixture<'a>, frame: &'a blaze_mem::Frame) -> NamesRecords<'a> {
+    let a = frame.arena().alloc();
+    let log = frame.alloc(Log::new(&f.crate_names, a));
+    let records = frame.alloc(Records::new(&f.keys, &f.kept, log, frame, a));
     NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None }
 }
 
@@ -268,15 +262,15 @@ impl Make for CaptureGrant<'_> {
     fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
         self.inner.set_checked_body_digest(digest);
     }
-    fn make(&mut self, grant: &Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make(&mut self, grant: &Grant, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         self.grant = Some(*grant);
         self.inner.make(grant, tabled, name, entry)
     }
-    fn make_static(&mut self, grant: &Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make_static(&mut self, grant: &Grant, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         self.grant = Some(*grant);
         self.inner.make_static(grant, item, entry)
     }
-    fn make_thread_local(&mut self, grant: &Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+    fn make_thread_local(&mut self, grant: &Grant, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), RunError> {
         self.grant = Some(*grant);
         self.inner.make_thread_local(grant, item, entry)
     }
@@ -291,8 +285,9 @@ fn producer() -> ProducerId<CodeBuilder> {
 
 #[test]
 fn per_fn_make_uses_bump_frame_not_global_heap() {
-    let f = make_fixture();
-    let names = reader(&f);
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let f = make_fixture(frame.arena());
+    let names = reader(&f, &frame);
     let main_key = item_named(names.records, ItemKind::Function, "main");
     let mix_key = item_named(names.records, ItemKind::Function, "mix_loop");
     let tag_names = ["Tag0", "Tag1", "Tag2", "Tag3", "Tag4", "Tag5", "Tag6", "Tag7", "Tag8", "Tag9", "Tag10", "Tag11"];
@@ -309,37 +304,43 @@ fn per_fn_make_uses_bump_frame_not_global_heap() {
 
     // Pre-encode instance names for `mix_loop::<Tag0..Tag11>` + `u8/u16/u32/u64` outside measurement.
     let mut ground = PortableTys::new_in(a);
-    let mut encoded_names: Vec<Vec<u8>> = Vec::new();
+    let mut encoded_names = Covariant::new(CapVec::new(), a);
     for &tag in &tag_keys {
         let ty = ground.intern(PNode::Adt(tag, List::EMPTY)).expect("intern tag");
         let list = ground.intern_list(&[ty]).expect("intern list");
-        let mut buf: AVec<'_, u8> = blaze_own::Vec::new_in(a);
-        encode_instance(mix_key, list, ground.view(), a, &mut buf).expect("encode");
-        encoded_names.push(buf.as_slice().to_vec());
+        with alloc = a {
+            let mut buf = EntryBuffer::new(CapVec::new(), a);
+            encode_instance_into(mix_key, list, ground.view(), &mut buf).expect("encode");
+            encoded_names.push(buf);
+        }
     }
     for uint in [UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64] {
         let ty = ground.intern(PNode::Uint(uint)).expect("intern uint");
         let list = ground.intern_list(&[ty]).expect("intern list");
-        let mut buf: AVec<'_, u8> = blaze_own::Vec::new_in(a);
-        encode_instance(mix_key, list, ground.view(), a, &mut buf).expect("encode");
-        encoded_names.push(buf.as_slice().to_vec());
+        with alloc = a {
+            let mut buf = EntryBuffer::new(CapVec::new(), a);
+            encode_instance_into(mix_key, list, ground.view(), &mut buf).expect("encode");
+            encoded_names.push(buf);
+        }
     }
 
-    let mut out: AVec<'_, u8> = blaze_own::Vec::with_capacity_in(64 << 10, a);
+    let mut out = with alloc = a { EntryBuffer::new(CapVec::with_capacity(64 << 10), a) };
     // Warm up one more call so reusable per-worker buffers are at steady-state capacity.
     maker.make(&grant, mix_key, &encoded_names[0], &mut out).expect("warmup make");
     assert!(!out.is_empty());
 
     // Measure 15 subsequent `maker.make` calls (pure per-fn build + LIR opt + opt emit + record seal).
     let measured_fns = encoded_names.len() - 1;
-    let mut first_entry: Vec<u8> = Vec::new();
+    // Keep the first output by swapping buffers. A snapshot allocation inside
+    // measure would charge the test's copy to the compiler.
+    let mut first_entry = with alloc = a { EntryBuffer::new(CapVec::with_capacity(out.capacity()), a) };
     let (_, used) = blaze_alloc_count::measure(|| {
         for (idx, inst_name) in encoded_names[1..].iter().enumerate() {
             out.clear();
             maker.make(&grant, mix_key, inst_name, &mut out).expect("measured make");
             assert!(!out.is_empty());
             if idx == 0 {
-                first_entry = out.as_slice().to_vec();
+                core::mem::swap(&mut first_entry, &mut out);
             }
         }
     });

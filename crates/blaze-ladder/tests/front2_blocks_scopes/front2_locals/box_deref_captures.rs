@@ -26,7 +26,8 @@ use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::NewFront;
-use blaze_own::{AString, AVec};
+use blaze_ladder::{Covariant, format_covariant};
+use blaze_own::cap::{String, Vec};
 
 const BORROW_SOURCE: &str = r#"
 pub struct Channel {
@@ -137,11 +138,11 @@ fn main() {}
 struct Verdict {
     name: &'static str,
     types_clean: bool,
-    borrow_codes: AVec<'static, &'static str>,
+    borrow_codes: Covariant<'static, Vec<&'static str>>,
     stopped: bool,
 }
 
-fn check_borrow_cases(wanted: &[&'static str]) -> AVec<'static, Verdict> {
+fn check_borrow_cases(wanted: &[&'static str]) -> Covariant<'static, Vec<Verdict>> {
     let alloc = blaze_own::testing::heap().alloc();
     let home = std::env::var("HOME").expect("HOME");
     let tc = Toolchain::open(&mut DirShelf::new(format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
@@ -161,15 +162,17 @@ fn check_borrow_cases(wanted: &[&'static str]) -> AVec<'static, Verdict> {
     let sources = [SourceFile { path: "src/main.rs", text: BORROW_SOURCE }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("body checker");
-    let mut out = AVec::new_in(alloc);
+    let mut out = Covariant::new(Vec::new(), alloc);
     for &name in wanted {
         let key = names
             .items(0)
             .find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key))
             .expect(name);
         let (v, b) = world.check_borrows(BodyRef::Free(key), alloc);
-        let mut borrow_codes = AVec::new_in(alloc);
-        borrow_codes.extend(b.findings.iter().map(|d| d.code));
+        let mut borrow_codes = Covariant::new(Vec::new(), alloc);
+        with alloc = alloc {
+            borrow_codes.extend_from_iter(b.findings.iter().map(|d| d.code));
+        }
         let verdict = Verdict {
             name,
             types_clean: v.is_clean() && v.reads.is_some(),
@@ -183,7 +186,9 @@ fn check_borrow_cases(wanted: &[&'static str]) -> AVec<'static, Verdict> {
         if verdict.stopped {
             println!("  stopped by: gaps={:?} undecided={:?} refused={:?} borrow_refused={:?}", v.gaps, v.undecided, v.refused, b.refused);
         }
-        out.push(verdict);
+        with alloc = alloc {
+            out.push(verdict);
+        }
     }
     out
 }
@@ -323,16 +328,16 @@ fn poll_once<F: future::Future>(mut f: F) -> F::Output {
 }
 "#;
 
-fn run(body: &str) -> Result<u8, AString<'static>> {
+fn run(body: &str) -> Result<u8, Covariant<'static, String>> {
     let alloc = blaze_own::testing::heap().alloc();
-    let text = blaze_own::format_in!(alloc, "{RUN_HEAD}{body}");
+    let text = format_covariant(alloc, format_args!("{RUN_HEAD}{body}"));
     let files = [
         SourceFile { path: "src/main.rs", text: &text },
         SourceFile { path: "src/prelude.rs", text: PRELUDE },
         SourceFile { path: "src/future.rs", text: FUTURE },
     ];
     blaze_ladder::run::run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
-        .map_err(|e| blaze_own::format_in!(alloc, "{e}"))
+        .map_err(|e| format_covariant(alloc, format_args!("{e}")))
 }
 
 /// Codegen + run: closure and async block capture `&(*p).a` and `&mut (*p).a` through `Box` deref

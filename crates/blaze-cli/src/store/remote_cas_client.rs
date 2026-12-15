@@ -33,12 +33,13 @@ use blaze_fetch::remote_cas::{
     decode_push_batch_resp, encode_pull_batch_req, encode_pull_batch_resp, encode_push_batch_req,
     format_oidc_authorization_header, verify_fetched_record,
 };
+use blaze_hash::cap::{Map, OrderMap, OrderSet};
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
 use blaze_own::cap::Vec;
-use blaze_own::{Brand, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::{Brand, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, with_brand};
 
-use crate::guarded::guard;
+use crate::guarded::{Scratch, guard};
 use blaze_text::{Put, Show, Writes};
 
 use crate::CliError;
@@ -547,17 +548,16 @@ pub(crate) fn acquire_github_oidc_jwt_over<'id, T: RemoteCasTransport, A: Alloca
     if bearer.is_refused() {
         return Err(RemoteCasClientError::OidcTokenMalformed);
     }
-    let mut body = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
-    let found = transport.get_bytes(
-        req_url.as_str(),
-        Some(bearer.as_str()),
-        MAX_OIDC_RESPONSE_BYTES,
-        &mut body,
-        alloc,
-    )?;
+    let erased = Erased::new(alloc.alloc());
+    let mut body = with alloc = erased.handle() { Scratch::new() };
+    let found = with alloc = erased.handle() {
+        transport.get_bytes(
+            req_url.as_str(),
+            Some(bearer.as_str()),
+            MAX_OIDC_RESPONSE_BYTES,
+            &mut body,
+        )?
+    };
     if !found {
         return Err(RemoteCasClientError::HttpStatus { status: 404 });
     }
@@ -574,26 +574,24 @@ fn bearer_value_of(header_line: &str) -> &str {
 pub(crate) trait RemoteCasTransport {
     /// Performs a single-try HTTP `GET` for `url` (with optional `Authorization` value).
     /// Returns `Ok(true)` on HTTP 200 (appending body into `out_buf`), `Ok(false)` on clean 404.
-    fn get_bytes<'id, A: Allocator>(
+    fn get_bytes(
         &mut self,
         url: &str,
         auth_header: Option<&str>,
         max_bytes: u64,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<bool, RemoteCasClientError>;
+        out_buf: &mut Vec<u8>,
+    ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_>;
 
     /// Performs a single-try HTTP `POST` of a `BLZBAT01` binary batch body, appending the
     /// `BLZBAT01` binary response into `out_buf`.
-    fn post_batch<'id, A: Allocator>(
+    fn post_batch(
         &mut self,
         url: &str,
         auth_header: Option<&str>,
         req_body: &[u8],
         max_resp_bytes: u64,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasClientError>;
+        out_buf: &mut Vec<u8>,
+    ) -> Result<(), RemoteCasClientError> using alloc: blaze_own::Alloc<'_>;
 
     fn post_pull_window<'id, A: Allocator>(
         &mut self,
@@ -601,14 +599,17 @@ pub(crate) trait RemoteCasTransport {
         alloc: &BrandedAlloc<'id, A>,
         mut receive: impl FnMut(&PullBatchRequest, &[u8]) -> Result<(), RemoteCasClientError>,
     ) -> Result<(), RemoteCasClientError> {
+        let erased = Erased::new(alloc.alloc());
         for request in requests {
-            let wire = request.encode(alloc)?;
+            let wire = encode_pull_batch_req(request.keys.as_slice(), alloc).map_err(RemoteCasClientError::Cas)?;
             let wire = LinearGuard::new(wire, |v| v.free(alloc));
-            let mut answer = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
-            self.post_batch(
-                request.url.as_str(), request.auth(), wire.as_slice(),
-                u64::try_from(MAX_PULL_WIRE_BYTES).unwrap_or(u64::MAX), &mut answer, alloc,
-            )?;
+            let mut answer = with alloc = erased.handle() { Scratch::new() };
+            with alloc = erased.handle() {
+                self.post_batch(
+                    request.url.as_str(), request.auth(), wire.as_slice(),
+                    u64::try_from(MAX_PULL_WIRE_BYTES).unwrap_or(u64::MAX), &mut answer,
+                )?;
+            }
             receive(request, answer.as_slice())?;
         }
         Ok(())
@@ -626,12 +627,6 @@ pub(crate) struct PullBatchRequest {
 impl PullBatchRequest {
     fn auth(&self) -> Option<&str> {
         self.auth_header.as_ref().map(FixedString::as_str)
-    }
-
-    fn encode<'id, A: Allocator>(
-        &self, alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<UnmanagedVec<'id, u8>, RemoteCasClientError> {
-        encode_pull_batch_req(self.keys.as_slice(), alloc).map_err(RemoteCasClientError::Cas)
     }
 }
 
@@ -697,14 +692,13 @@ impl HttpRemoteCasTransport {
 }
 
 impl RemoteCasTransport for HttpRemoteCasTransport {
-    fn get_bytes<'id, A: Allocator>(
+    fn get_bytes(
         &mut self,
         url: &str,
         auth_header: Option<&str>,
         max_bytes: u64,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<bool, RemoteCasClientError> {
+        out_buf: &mut Vec<u8>,
+    ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
         #[cfg(feature = "fetch")]
         {
             use blaze_http::driver::Fetched;
@@ -741,7 +735,7 @@ impl RemoteCasTransport for HttpRemoteCasTransport {
                 Ok(Some((got_key, fetched))) if got_key == key => match fetched {
                     Fetched::Answered { status: 200, body, .. } => {
                         out_buf
-                            .try_extend_from_slice(alloc, body.as_slice())
+                            .try_extend_from_slice(body.as_slice())
                             .map_err(|_| RemoteCasClientError::AllocFailure)?;
                         Ok(true)
                     }
@@ -763,22 +757,21 @@ impl RemoteCasTransport for HttpRemoteCasTransport {
         }
     }
 
-    fn post_batch<'id, A: Allocator>(
+    fn post_batch(
         &mut self,
         url: &str,
         auth_header: Option<&str>,
         req_body: &[u8],
         max_resp_bytes: u64,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasClientError> {
+        out_buf: &mut Vec<u8>,
+    ) -> Result<(), RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
         #[cfg(feature = "fetch")]
         {
             let (tx, rx) = blaze_core::chan::unbounded();
             self.submit_post(url, auth_header, req_body, max_resp_bytes, 0, &tx)?;
             drop(tx);
             let (_, body) = receive_post(&rx)?;
-            out_buf.try_extend_from_slice(alloc, body.as_slice())
+            out_buf.try_extend_from_slice(body.as_slice())
                 .map_err(|_| RemoteCasClientError::AllocFailure)
         }
         #[cfg(not(feature = "fetch"))]
@@ -798,7 +791,10 @@ impl RemoteCasTransport for HttpRemoteCasTransport {
         {
             let (tx, rx) = blaze_core::chan::unbounded();
             for (index, request) in requests.iter().enumerate() {
-                let wire = LinearGuard::new(request.encode(alloc)?, |v| v.free(alloc));
+                let wire = LinearGuard::new(
+                    encode_pull_batch_req(request.keys.as_slice(), alloc).map_err(RemoteCasClientError::Cas)?,
+                    |v| v.free(alloc),
+                );
                 let key = u64::try_from(index).map_err(|_| RemoteCasClientError::TransportFailed)?;
                 self.submit_post(
                     request.url.as_str(), request.auth(), wire.as_slice(),
@@ -891,30 +887,11 @@ pub(crate) trait LocalCasRecordSink {
     ) -> Result<(), RemoteCasClientError>;
 
     /// Reads an existing local record payload for delta push into `out`.
-    fn read_record<'id, A: Allocator>(
+    fn read_record(
         &self,
         key: &[u8; 32],
-        out: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<bool, RemoteCasClientError>;
-}
-
-/// A peer catalog and its record payloads, independent of filesystem access.
-trait PeerLocalCasSource {
-    fn peer_keys<'id, A: Allocator>(
-        &self,
-        out: &mut UnmanagedVec<'id, [u8; 32]>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasClientError>;
-
-    fn shared_backing_keys(&self) -> &[[u8; 32]];
-
-    fn read_peer_record<'id, A: Allocator>(
-        &self,
-        key: &[u8; 32],
-        out: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<bool, RemoteCasClientError>;
+        out: &mut Vec<u8>,
+    ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_>;
 }
 
 #[derive(Default)]
@@ -926,32 +903,62 @@ struct CrossWorktreeSyncSummary {
     rejected_untrusted: u32,
 }
 
-#[expect(clippy::too_many_arguments, reason = "explicit peer reconciliation inputs and capabilities")]
-fn sync_from_peer_worktree_store<'id, A: Allocator>(
-    source: &impl PeerLocalCasSource,
-    local_keys: &[[u8; 32]],
+fn sync_peer_seed_pack<'id, A: Allocator>(
+    wire: &[u8],
     namespace: RecordNamespace,
-    trust: RecordTrust,
+    local_keys: &[[u8; 32]],
     sink: &mut impl LocalCasRecordSink,
-    seed: u32,
-    limits: DeltaSyncLimits,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<CrossWorktreeSyncSummary, RemoteCasClientError> {
-    let mut peer_keys = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
-    source.peer_keys(&mut peer_keys, alloc)?;
+    let decoded = LinearGuard::new(
+        decode_pull_batch_resp(wire, MAX_BATCH_PAYLOAD_BYTES, alloc)
+            .map_err(RemoteCasClientError::Cas)?,
+        |d| d.free(alloc),
+    );
+    // Index the first found payload for each key. Borrow the frame throughout reconciliation.
     let erased = Erased::new(alloc.alloc());
-    let plan = with alloc = erased.handle() {
-        LinearGuard::new(
-            CrossWorktreeSync::reconcile_worktree_stores(
-                local_keys, peer_keys.as_slice(), source.shared_backing_keys(), seed, limits,
-            )
-            .map_err(|why| RemoteCasClientError::Cas(why.into()))?,
-            move |plan| plan.drop_with(alloc),
+    let mut payloads = with alloc = erased.handle() {
+        guard(
+            Map::try_with_capacity(decoded.items().len())
+                .map_err(|_| RemoteCasClientError::AllocFailure)?,
+            erased.handle(),
         )
     };
-    let hits: &[WorktreeSyncHit] = plan.hits();
+    let mut peer_keys = with alloc = erased.handle() {
+        guard(
+            Vec::try_with_capacity(decoded.items().len())
+                .map_err(|_| RemoteCasClientError::AllocFailure)?,
+            erased.handle(),
+        )
+    };
+    let mut shared_keys = FixedVec::<[u8; 32], MAX_BATCH_KEYS>::new();
+    for item in decoded.items() {
+        if item.status != BatchItemStatus::Found || payloads.0.contains_key(&item.key) {
+            continue;
+        }
+        with alloc = erased.handle() {
+            let _ = payloads.0.try_insert(item.key, item.payload)
+                .map_err(|_| RemoteCasClientError::AllocFailure)?;
+            peer_keys.0.try_push(item.key).map_err(|_| RemoteCasClientError::AllocFailure)?;
+        }
+        if sink.contains(&item.key)? {
+            shared_keys.try_push(item.key).map_err(|_| RemoteCasClientError::AllocFailure)?;
+        }
+    }
+    // The pack's signature flag is wire data. A local file cannot attest to public trust.
+    let trust = RecordTrust::Unsigned;
+    let limits = DeltaSyncLimits::SHIPPED;
+    let plan = with alloc = erased.handle() {
+        guard(
+            CrossWorktreeSync::reconcile_worktree_stores(
+                local_keys, peer_keys.0.as_slice(), shared_keys.as_slice(), 0, limits,
+            )
+            .map_err(|why| RemoteCasClientError::Cas(why.into()))?,
+            erased.handle(),
+        )
+    };
+    let hits: &[WorktreeSyncHit] = plan.0.hits();
     let mut summary = CrossWorktreeSyncSummary::default();
-    let mut payload = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
     for hit in hits {
         summary.reconciled_deltas += 1;
         match hit.kind {
@@ -960,11 +967,9 @@ fn sync_from_peer_worktree_store<'id, A: Allocator>(
                 if sink.contains(&hit.key)? {
                     continue;
                 }
-                payload.truncate(0);
-                if !source.read_peer_record(&hit.key, &mut payload, alloc)? {
-                    return Err(RemoteCasClientError::MissingBatchRecord);
-                }
-                let checked = hit.verify_for_link(namespace, payload.as_slice(), trust, &[], false, limits)
+                let payload = payloads.0.get(&hit.key).copied()
+                    .ok_or(RemoteCasClientError::MissingBatchRecord)?;
+                let checked = hit.verify_for_link(namespace, payload, trust, &[], false, limits)
                     .map_err(|why| {
                         summary.rejected_untrusted += 1;
                         RemoteCasClientError::PeerRecordRejected {
@@ -983,73 +988,6 @@ fn sync_from_peer_worktree_store<'id, A: Allocator>(
         }
     }
     Ok(summary)
-}
-
-struct SeedPackPeerSource<'a> {
-    items: &'a [BatchRespItem<'a>],
-    shared_keys: &'a [[u8; 32]],
-}
-
-fn sync_peer_seed_pack<'id, A: Allocator>(
-    wire: &[u8],
-    namespace: RecordNamespace,
-    local_keys: &[[u8; 32]],
-    sink: &mut impl LocalCasRecordSink,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<CrossWorktreeSyncSummary, RemoteCasClientError> {
-    let decoded = LinearGuard::new(
-        decode_pull_batch_resp(wire, MAX_BATCH_PAYLOAD_BYTES, alloc)
-            .map_err(RemoteCasClientError::Cas)?,
-        |d| d.free(alloc),
-    );
-    let mut shared_keys = FixedVec::<[u8; 32], MAX_BATCH_KEYS>::new();
-    for item in decoded.items() {
-        if item.status == BatchItemStatus::Found && sink.contains(&item.key)? {
-            shared_keys.try_push(item.key).map_err(|_| RemoteCasClientError::AllocFailure)?;
-        }
-    }
-    let source = SeedPackPeerSource { items: decoded.items(), shared_keys: shared_keys.as_slice() };
-    // The pack's signature flag is wire data. A local file cannot attest to public trust.
-    sync_from_peer_worktree_store(
-        &source, local_keys, namespace, RecordTrust::Unsigned, sink, 0,
-        DeltaSyncLimits::SHIPPED, alloc,
-    )
-}
-
-impl PeerLocalCasSource for SeedPackPeerSource<'_> {
-    fn peer_keys<'id, A: Allocator>(
-        &self,
-        out: &mut UnmanagedVec<'id, [u8; 32]>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasClientError> {
-        for item in self.items {
-            if item.status == BatchItemStatus::Found && !out.as_slice().contains(&item.key) {
-                out.try_extend_from_slice(alloc, core::slice::from_ref(&item.key))
-                    .map_err(|_| RemoteCasClientError::AllocFailure)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn shared_backing_keys(&self) -> &[[u8; 32]] {
-        self.shared_keys
-    }
-
-    fn read_peer_record<'id, A: Allocator>(
-        &self,
-        key: &[u8; 32],
-        out: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<bool, RemoteCasClientError> {
-        let Some(item) = self.items.iter().find(|item| {
-            &item.key == key && item.status == BatchItemStatus::Found
-        }) else {
-            return Ok(false);
-        };
-        out.try_extend_from_slice(alloc, item.payload)
-            .map_err(|_| RemoteCasClientError::AllocFailure)?;
-        Ok(true)
-    }
 }
 
 /// Local `~/.blaze/store` adapter implementing [`LocalCasRecordSink`] over [`Lent`].
@@ -1107,12 +1045,11 @@ impl<D: Driver> LocalCasRecordSink for LentCasRecordSink<'_, D> {
         }
     }
 
-    fn read_record<'id, A: Allocator>(
+    fn read_record(
         &self,
         key: &[u8; 32],
-        out: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<bool, RemoteCasClientError> {
+        out: &mut Vec<u8>,
+    ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
         let cas_key = CasKey(blaze_ids::ContentId(*key));
         let opt = match self.lent.get(&cas_key) {
             Ok(opt) => opt,
@@ -1123,7 +1060,7 @@ impl<D: Driver> LocalCasRecordSink for LentCasRecordSink<'_, D> {
         };
         match opt {
             Some(held) => {
-                out.try_extend_from_slice(alloc, held.bytes)
+                out.try_extend_from_slice(held.bytes)
                     .map_err(|_| RemoteCasClientError::AllocFailure)?;
                 Ok(true)
             }
@@ -1254,11 +1191,10 @@ impl BootRibbonPrefetch {
 
     /// Joins the in-flight boot Ribbon filter prefetch and copies the verified bytes into `out_buf`
     /// (`Ok(true)` if 200 OK, `Ok(false)` if 404 or offline).
-    pub(crate) fn collect_into<'id, A: Allocator>(
+    pub(crate) fn collect_into(
         self,
-        out_buf: &mut UnmanagedVec<'id, u8>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<bool, RemoteCasClientError> {
+        out_buf: &mut Vec<u8>,
+    ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
         #[cfg(feature = "fetch")]
         {
             let Some(rx) = self.rx else {
@@ -1268,7 +1204,7 @@ impl BootRibbonPrefetch {
             match blaze_http::mailbox::answer("remote CAS boot BLZRIB01 prefetch", &rx, wait) {
                 Ok(Some((_, blaze_http::driver::Fetched::Answered { status: 200, body, .. }))) => {
                     out_buf
-                        .try_extend_from_slice(alloc, body.as_slice())
+                        .try_extend_from_slice(body.as_slice())
                         .map_err(|_| RemoteCasClientError::AllocFailure)?;
                     Ok(true)
                 }
@@ -1542,17 +1478,10 @@ impl RemoteCasClient {
             if let RemoteCasAction::PrefetchBootIndex { ribbon_url, requires_oidc, .. } = action {
                 let resolved_url = self.endpoint.resolve_action_url(ribbon_url.as_str())?;
                 let auth = if *requires_oidc { auth_header } else { None };
-                let mut raw = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-                );
-                let found = transport.get_bytes(
-                    resolved_url.as_str(),
-                    auth,
-                    MAX_RIBBON_WIRE_BYTES,
-                    &mut raw,
-                    alloc,
-                )?;
+                let mut raw = with alloc = erased.handle() { Scratch::new() };
+                let found = with alloc = erased.handle() {
+                    transport.get_bytes(resolved_url.as_str(), auth, MAX_RIBBON_WIRE_BYTES, &mut raw)?
+                };
                 if found {
                     with alloc = erased.handle() {
                         self.sync.on_boot_ribbon_received(raw.as_slice())
@@ -1636,13 +1565,15 @@ impl RemoteCasClient {
             if !self.sync.take_reconcile_action(frame_id) {
                 return Err(RemoteCasClientError::ReconciliationUnavailable);
             }
-            let mut answer = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
+            let mut answer = with alloc = erased.handle() { Scratch::new() };
             let request = self.sync.reconcile_req_bytes(frame_id)
                 .ok_or(RemoteCasClientError::ReconciliationUnavailable)?;
-            transport.post_batch(
-                url.as_str(), auth, request,
-                u64::try_from(limits.max_frame_bytes).unwrap_or(u64::MAX), &mut answer, alloc,
-            )?;
+            with alloc = erased.handle() {
+                transport.post_batch(
+                    url.as_str(), auth, request,
+                    u64::try_from(limits.max_frame_bytes).unwrap_or(u64::MAX), &mut answer,
+                )?;
+            }
             let step = with alloc = erased.handle() {
                 self.sync.on_iblt_reconcile_response(answer.as_slice(), local_keys, namespace, now_ms)
                     .map_err(RemoteCasClientError::Cas)?
@@ -1673,8 +1604,8 @@ impl RemoteCasClient {
         let erased = Erased::new(alloc.alloc());
         let actions = with alloc = erased.handle() {
             self.sync.on_tick(flush_now_ms).map_err(RemoteCasClientError::Cas)?;
-            self.sync.drain_compile_now().drop_with(alloc);
-            guard(self.sync.drain_actions().map_err(RemoteCasClientError::Cas)?, alloc)
+            self.sync.drain_compile_now().drop_with(erased.handle());
+            guard(self.sync.drain_actions().map_err(RemoteCasClientError::Cas)?, erased.handle())
         };
         let mut summary = PullRoundSummary {
             private_batch_requests: 0,
@@ -1851,18 +1782,14 @@ impl RemoteCasClient {
 
             // Materialize all payload bytes into one flat contiguous scratch buffer + span table
             // so `BatchPushItem<'_>` slices stay zero-stored-allocator and borrow cleanly.
-            let mut flat_payloads = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-            );
-            let erased = Erased::new(alloc.alloc());
+            let mut flat_payloads = with alloc = erased.handle() { Scratch::new() };
             let scratch = erased.handle();
             let mut spans = with alloc = scratch {
                 guard(Vec::try_with_capacity(recs.len()).map_err(|_| RemoteCasClientError::AllocFailure)?, scratch)
             };
             for rec in recs {
                 let start = flat_payloads.len();
-                let found = sink.read_record(&rec.key, &mut flat_payloads, alloc)?;
+                let found = with alloc = scratch { sink.read_record(&rec.key, &mut flat_payloads)? };
                 if !found {
                     return Err(RemoteCasClientError::MissingBatchRecord);
                 }
@@ -1888,24 +1815,22 @@ impl RemoteCasClient {
                 LinearGuard::new(
                     encode_push_batch_req(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
                         .map_err(RemoteCasClientError::Cas)?,
-                    move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+                    move |v| v.free(alloc),
                 )
             };
 
             let resolved_url = self.endpoint.resolve_action_url(endpoint_url.as_str())?;
             let batch_auth = if requires_oidc { auth_str } else { None };
-            let mut resp_wire = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-            );
-            transport.post_batch(
-                resolved_url.as_str(),
-                batch_auth,
-                req_wire.as_slice(),
-                1024,
-                &mut resp_wire,
-                alloc,
-            )?;
+            let mut resp_wire = with alloc = erased.handle() { Scratch::new() };
+            with alloc = erased.handle() {
+                transport.post_batch(
+                    resolved_url.as_str(),
+                    batch_auth,
+                    req_wire.as_slice(),
+                    1024,
+                    &mut resp_wire,
+                )?;
+            }
             self.sync.record_batch_rtt();
             let ack: PushBatchAck =
                 decode_push_batch_resp(resp_wire.as_slice()).map_err(RemoteCasClientError::Cas)?;
@@ -1943,32 +1868,27 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for RemoteCasClie
 /// Any key absent from `sink`, exceeding [`MAX_BATCH_PAYLOAD_BYTES`], or whose stored bytes do not
 /// match `blake3(payload) == key` is skipped so the emitted seed pack is guaranteed to pass
 /// [`ingest_seed_pack`] without `RecordDigestMismatch`.
-pub(crate) fn encode_branch_seed_pack<'id, S: LocalCasRecordSink, A: Allocator>(
+fn encode_branch_seed_pack<'id, S: LocalCasRecordSink, A: Allocator, R>(
     sink: &S,
-    keys: &[[u8; 32]],
+    keys: &OrderSet<[u8; 32]>,
     signature_verified: bool,
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, RemoteCasClientError> {
+    consume: impl FnOnce(&[u8]) -> R,
+) -> Result<R, RemoteCasClientError> {
     let cap = keys.len().min(MAX_BATCH_KEYS);
-    let mut flat_payloads = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
     let erased = Erased::new(alloc.alloc());
+    let mut flat_payloads = with alloc = erased.handle() { Scratch::new() };
     let scratch = erased.handle();
     let mut spans = with alloc = scratch {
         guard(Vec::try_with_capacity(cap).map_err(|_| RemoteCasClientError::AllocFailure)?, scratch)
     };
 
-    for &key in keys {
+    for &key in keys.iter() {
         if spans.0.len() >= MAX_BATCH_KEYS {
             break;
         }
-        if spans.0.as_slice().iter().any(|&(seen, _, _)| seen == key) {
-            continue;
-        }
         let start = flat_payloads.len();
-        let found = sink.read_record(&key, &mut flat_payloads, alloc)?;
+        let found = with alloc = scratch { sink.read_record(&key, &mut flat_payloads)? };
         if !found {
             continue;
         }
@@ -1977,7 +1897,8 @@ pub(crate) fn encode_branch_seed_pack<'id, S: LocalCasRecordSink, A: Allocator>(
             flat_payloads.truncate(start);
             break;
         }
-        let payload = flat_payloads.as_slice().get(start..end).unwrap_or(&[]);
+        let payload = flat_payloads.as_slice().get(start..end)
+            .ok_or(RemoteCasClientError::MissingBatchRecord)?;
         if blaze_ids::b3::hash(payload) != key {
             flat_payloads.truncate(start);
             continue;
@@ -2006,8 +1927,13 @@ pub(crate) fn encode_branch_seed_pack<'id, S: LocalCasRecordSink, A: Allocator>(
             ).map_err(|_| RemoteCasClientError::AllocFailure)?;
         }
     }
-    encode_pull_batch_resp(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
-        .map_err(RemoteCasClientError::Cas)
+    // Keep the fetch codec's branded output local and lend its bytes without a second copy.
+    let wire = LinearGuard::new(
+        encode_pull_batch_resp(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
+            .map_err(RemoteCasClientError::Cas)?,
+        |v| v.free(alloc),
+    );
+    Ok(consume(wire.as_slice()))
 }
 
 /// Optional repository coordinates (`owner`, `repo`, `branch`) for direct `BootSeedPrefetch`.
@@ -2131,8 +2057,10 @@ pub(crate) struct RemoteCasSession {
     seed_ingested: bool,
     transport: HttpRemoteCasTransport,
     client: RemoteCasClient,
-    produced: Vec<ProducedRecord>,
-    branch_seed_keys: Vec<[u8; 32]>,
+    produced: OrderMap<[u8; 32], u64>,
+    branch_seed_keys: OrderSet<[u8; 32]>,
+    // The record notification hook cannot return errors. Report failed tracking at finish.
+    tracking_failed: bool,
 }
 
 impl RemoteCasSession {
@@ -2199,8 +2127,9 @@ impl RemoteCasSession {
             seed_ingested: false,
             transport,
             client,
-            produced: Vec::new(),
-            branch_seed_keys: Vec::new(),
+            produced: OrderMap::new(),
+            branch_seed_keys: OrderSet::new(),
+            tracking_failed: false,
         })
     }
 
@@ -2214,11 +2143,9 @@ impl RemoteCasSession {
         }
         self.ribbon_joined = true;
         if let Some(boot_ribbon) = self.boot_ribbon.take() {
-            let mut raw = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-            );
-            let found = boot_ribbon.collect_into(&mut raw, alloc)?;
+            let erased = Erased::new(alloc.alloc());
+            let mut raw = with alloc = erased.handle() { Scratch::new() };
+            let found = with alloc = erased.handle() { boot_ribbon.collect_into(&mut raw)? };
             self.client.on_boot_ribbon_bytes(
                 found.then_some(raw.as_slice()),
                 now_ms,
@@ -2229,15 +2156,12 @@ impl RemoteCasSession {
     }
 
     fn track_seed_key<'id, A: Allocator>(&mut self, key: [u8; 32], alloc: &BrandedAlloc<'id, A>) {
-        if !self.emit_branch_seed || self.branch_seed_keys.len() >= MAX_BATCH_KEYS {
-            return;
-        }
-        if self.branch_seed_keys.as_slice().iter().any(|&k| k == key) {
+        if !self.emit_branch_seed || self.tracking_failed || self.branch_seed_keys.len() >= MAX_BATCH_KEYS {
             return;
         }
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
-            let _ = self.branch_seed_keys.try_push(key);
+            self.tracking_failed = self.branch_seed_keys.try_insert(key).is_err();
         }
     }
 
@@ -2264,10 +2188,20 @@ impl RemoteCasSession {
                     )))?;
                 let mut wire = bstd::mem::Bytes::new_in(frame, "peer worktree CAS seed pack");
                 if read_seed_pack_file(cx, fs, path.as_str(), &mut wire)? {
+                    let erased = Erased::new(alloc.alloc());
+                    let local_keys = with alloc = erased.handle() {
+                        let mut local_keys = Scratch::new();
+                        local_keys.try_reserve(self.branch_seed_keys.len())
+                            .map_err(|_| to_cli_error(&RemoteCasClientError::AllocFailure))?;
+                        for &key in self.branch_seed_keys.iter() {
+                            local_keys.push(key);
+                        }
+                        local_keys
+                    };
                     let _ = sync_peer_seed_pack(
                         wire.as_slice(),
                         self.endpoint.mode.namespace(),
-                        self.branch_seed_keys.as_slice(),
+                        local_keys.as_slice(),
                         &mut sink,
                         alloc,
                     )
@@ -2387,16 +2321,15 @@ impl RemoteCasSession {
         alloc: &BrandedAlloc<'id, A>,
     ) {
         self.track_seed_key(key, alloc);
-        if self.produced.len() >= MAX_TRACKED_SESSION_KEYS {
+        if self.tracking_failed || self.produced.len() >= MAX_TRACKED_SESSION_KEYS {
             return;
         }
-        if self.produced.as_slice().iter().any(|r| r.key == key) {
+        if self.produced.contains_key(&key) {
             return;
         }
-        let rec = ProducedRecord { key, namespace: self.endpoint.mode.namespace(), byte_len };
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
-            let _ = self.produced.try_push(rec);
+            self.tracking_failed = self.produced.try_insert(key, byte_len).is_err();
         }
     }
 
@@ -2413,6 +2346,9 @@ impl RemoteCasSession {
         now_ms: u64,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CliError> {
+        if self.tracking_failed {
+            return Err(to_cli_error(&RemoteCasClientError::AllocFailure));
+        }
         let sink = LentCasRecordSink::new(lent);
         if !self.offline {
             self.ensure_ribbon_joined(now_ms, alloc)
@@ -2421,7 +2357,8 @@ impl RemoteCasSession {
                 (self.endpoint.mode, self.auth_header.as_ref())
             {
                 let auth = PushAuth::OrgBearer { org_id, header: header.as_str() };
-                for &rec in self.produced.as_slice() {
+                for (&key, &byte_len) in self.produced.iter() {
+                    let rec = ProducedRecord { key, namespace: self.endpoint.mode.namespace(), byte_len };
                     let _ = self
                         .client
                         .on_record_produced(rec, auth, now_ms, alloc)
@@ -2436,23 +2373,11 @@ impl RemoteCasSession {
         if self.emit_branch_seed {
             let sig_ok =
                 matches!(self.endpoint.mode, CasMode::OrgPrivate { .. }) || crate::store::TRUSTED_BUILDER;
-            let seed_wire = LinearGuard::new(
-                encode_branch_seed_pack(
-                    &sink,
-                    self.branch_seed_keys.as_slice(),
-                    sig_ok,
-                    alloc,
-                )
-                .map_err(|err| to_cli_error(&err))?,
-                move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-            );
             let rel = bstd::path::Path::new(BRANCH_SEED_REL_PATH)?;
-            home_dir.publish(
-                cx,
-                &rel,
-                bstd::fs::Content::bytes(seed_wire.as_slice()),
-                bstd::fs::Durable::No,
-            )?;
+            encode_branch_seed_pack(&sink, &self.branch_seed_keys, sig_ok, alloc, |wire| {
+                home_dir.publish(cx, &rel, bstd::fs::Content::bytes(wire), bstd::fs::Durable::No)
+            })
+            .map_err(|err| to_cli_error(&err))??;
         }
         self.produced.clear();
         self.branch_seed_keys.clear();
@@ -2512,12 +2437,12 @@ impl LocalCasRecordSink for DynSinkAdapter<'_> {
         self.0.put_verified(verified)
     }
 
-    fn read_record<'id, A: Allocator>(
+    fn read_record(
         &self,
         _key: &[u8; 32],
-        _out: &mut UnmanagedVec<'id, u8>,
-        _alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<bool, RemoteCasClientError> {
+        _out: &mut Vec<u8>,
+    ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
+        let _ = alloc;
         Ok(false)
     }
 }
@@ -2854,15 +2779,14 @@ pub(crate) mod tests {
                 .map_err(|_| RemoteCasClientError::AllocFailure)
         }
 
-        fn read_record<'id, A: Allocator>(
+        fn read_record(
             &self,
             key: &[u8; 32],
-            out: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
-        ) -> Result<bool, RemoteCasClientError> {
+            out: &mut Vec<u8>,
+        ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
             for e in self.entries.as_slice() {
                 if &e.key == key {
-                    out.try_extend_from_slice(alloc, e.as_slice())
+                    out.try_extend_from_slice(e.as_slice())
                         .map_err(|_| RemoteCasClientError::AllocFailure)?;
                     return Ok(true);
                 }
@@ -2871,26 +2795,9 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn encode_test_ribbon<'id, A: Allocator>(
-        keys: &[[u8; 32]],
-        branded_alloc: &BrandedAlloc<'id, A>,
-    ) -> UnmanagedVec<'id, u8> {
-        let erased = Erased::new(branded_alloc.alloc());
-        let cap_alloc = erased.handle();
-        with alloc = cap_alloc {
-            let ribbon = LinearGuard::new(
-                must_ok(RibbonFilter::from_keys(keys), "build Ribbon"),
-                |filter: RibbonFilter| filter.drop_with(cap_alloc),
-            );
-            let wire = LinearGuard::new(
-                must_ok(ribbon.encode(), "encode Ribbon"),
-                |bytes: Vec<u8>| bytes.drop_with(cap_alloc),
-            );
-            must_ok(
-                UnmanagedVec::try_from_slice_in(branded_alloc, wire.as_slice()),
-                "copy Ribbon wire",
-            )
-        }
+    fn encode_test_ribbon(keys: &[[u8; 32]]) -> Vec<u8> using alloc: blaze_own::Alloc<'_> {
+        let ribbon = guard(must_ok(RibbonFilter::from_keys(keys), "build Ribbon"), alloc);
+        must_ok(ribbon.0.encode(), "encode Ribbon")
     }
 
     pub(crate) struct MockCasServer<'b> {
@@ -2940,14 +2847,13 @@ pub(crate) mod tests {
     }
 
     impl RemoteCasTransport for MockCasServer<'_> {
-        fn get_bytes<'id, A: Allocator>(
+        fn get_bytes(
             &mut self,
             url: &str,
             auth_header: Option<&str>,
             _max_bytes: u64,
-            out_buf: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
-        ) -> Result<bool, RemoteCasClientError> {
+            out_buf: &mut Vec<u8>,
+        ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
             self.get_calls += 1;
             self.last_get_url.clear();
             let _ = self.last_get_url.try_push_str(url);
@@ -2957,13 +2863,13 @@ pub(crate) mod tests {
             }
             if !self.oidc_json.is_empty() && url.contains("audience=") {
                 out_buf
-                    .try_extend_from_slice(alloc, self.oidc_json)
+                    .try_extend_from_slice(self.oidc_json)
                     .map_err(|_| RemoteCasClientError::AllocFailure)?;
                 return Ok(true);
             }
             if url.ends_with(RIBBON_PATH_SUFFIX) {
                 out_buf
-                    .try_extend_from_slice(alloc, self.ribbon_wire)
+                    .try_extend_from_slice(self.ribbon_wire)
                     .map_err(|_| RemoteCasClientError::AllocFailure)?;
                 return Ok(true);
             }
@@ -2978,7 +2884,7 @@ pub(crate) mod tests {
                 if rhex == hex {
                     let start = out_buf.len();
                     out_buf
-                        .try_extend_from_slice(alloc, rec.as_slice())
+                        .try_extend_from_slice(rec.as_slice())
                         .map_err(|_| RemoteCasClientError::AllocFailure)?;
                     if self.tamper_key == Some(rec.key)
                         && let Some(first) = out_buf.as_mut_slice().get_mut(start)
@@ -2991,15 +2897,14 @@ pub(crate) mod tests {
             Ok(false)
         }
 
-        fn post_batch<'id, A: Allocator>(
+        fn post_batch(
             &mut self,
             url: &str,
             auth_header: Option<&str>,
             req_body: &[u8],
             _max_resp_bytes: u64,
-            out_buf: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
-        ) -> Result<(), RemoteCasClientError> {
+            out_buf: &mut Vec<u8>,
+        ) -> Result<(), RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
             if let Some(auth) = auth_header {
                 self.last_auth_seen.clear();
                 let _ = self.last_auth_seen.try_push_str(auth);
@@ -3008,54 +2913,49 @@ pub(crate) mod tests {
                 self.post_reconcile_calls += 1;
                 self.last_reconcile_url.clear();
                 let _ = self.last_reconcile_url.try_push_str(url);
-                let out_alloc = alloc;
-                let erased = Erased::new(out_alloc.alloc());
-                let cap_alloc = erased.handle();
-                return with alloc = cap_alloc {
-                    let delta_error = |error| {
-                        RemoteCasClientError::Cas(RemoteCasError::DeltaSync(error))
-                    };
-                    let request = LinearGuard::new(
-                        decode_iblt_message(req_body, DeltaSyncLimits::SHIPPED)
-                            .map_err(delta_error)?,
-                        |message: IbltMessage| message.drop_with(cap_alloc),
-                    );
-                    let IbltMessage::ReconcileReq(client) = &*request else {
-                        return Err(delta_error(DeltaSyncError::UnexpectedResponse));
-                    };
-                    let mut keys = FixedVec::<[u8; 32], 64>::new();
-                    for record in self.remote_records.as_slice() {
-                        keys.try_push(record.key)
-                            .map_err(|_| RemoteCasClientError::AllocFailure)?;
-                    }
-                    let server = LinearGuard::new(
-                        RatelessSketch::from_keys(
-                            keys.as_slice(),
-                            client.start_index(),
-                            u32::try_from(client.symbols().len())
-                                .map_err(|_| RemoteCasClientError::AllocFailure)?,
-                            client.seed(),
-                        ).map_err(delta_error)?,
-                        |sketch: RatelessSketch| sketch.drop_with(cap_alloc),
-                    );
-                    let difference = LinearGuard::new(
-                        server.subtract(client).map_err(delta_error)?,
-                        |sketch: RatelessSketch| sketch.drop_with(cap_alloc),
-                    );
-                    let response = LinearGuard::new(
-                        IbltMessage::ReconcileResp {
-                            seed: client.seed(),
-                            outcome: difference.peel().map_err(delta_error)?,
-                        },
-                        |message: IbltMessage| message.drop_with(cap_alloc),
-                    );
-                    let wire = LinearGuard::new(
-                        encode_iblt_message(&response).map_err(delta_error)?,
-                        |bytes: Vec<u8>| bytes.drop_with(cap_alloc),
-                    );
-                    out_buf.try_extend_from_slice(out_alloc, wire.as_slice())
-                        .map_err(|_| RemoteCasClientError::AllocFailure)
+                let delta_error = |error| {
+                    RemoteCasClientError::Cas(RemoteCasError::DeltaSync(error))
                 };
+                let request = LinearGuard::new(
+                    decode_iblt_message(req_body, DeltaSyncLimits::SHIPPED)
+                        .map_err(delta_error)?,
+                    |message: IbltMessage| message.drop_with(alloc),
+                );
+                let IbltMessage::ReconcileReq(client) = &*request else {
+                    return Err(delta_error(DeltaSyncError::UnexpectedResponse));
+                };
+                let mut keys = FixedVec::<[u8; 32], 64>::new();
+                for record in self.remote_records.as_slice() {
+                    keys.try_push(record.key)
+                        .map_err(|_| RemoteCasClientError::AllocFailure)?;
+                }
+                let server = LinearGuard::new(
+                    RatelessSketch::from_keys(
+                        keys.as_slice(),
+                        client.start_index(),
+                        u32::try_from(client.symbols().len())
+                            .map_err(|_| RemoteCasClientError::AllocFailure)?,
+                        client.seed(),
+                    ).map_err(delta_error)?,
+                    |sketch: RatelessSketch| sketch.drop_with(alloc),
+                );
+                let difference = LinearGuard::new(
+                    server.subtract(client).map_err(delta_error)?,
+                    |sketch: RatelessSketch| sketch.drop_with(alloc),
+                );
+                let response = LinearGuard::new(
+                    IbltMessage::ReconcileResp {
+                        seed: client.seed(),
+                        outcome: difference.peel().map_err(delta_error)?,
+                    },
+                    |message: IbltMessage| message.drop_with(alloc),
+                );
+                let wire = LinearGuard::new(
+                    encode_iblt_message(&response).map_err(delta_error)?,
+                    |bytes: Vec<u8>| bytes.drop_with(alloc),
+                );
+                return out_buf.try_extend_from_slice(wire.as_slice())
+                    .map_err(|_| RemoteCasClientError::AllocFailure);
             }
             if let Ok(pull_req) = decode_pull_batch_req(req_body) {
                 self.post_pull_calls += 1;
@@ -3098,37 +2998,39 @@ pub(crate) mod tests {
                         });
                     }
                 }
-                let encoded = LinearGuard::new(
-                    encode_pull_batch_resp(resp_items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
-                        .map_err(RemoteCasClientError::Cas)?,
-                    move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-                );
-                out_buf
-                    .try_extend_from_slice(alloc, encoded.as_slice())
-                    .map_err(|_| RemoteCasClientError::AllocFailure)?;
-                return Ok(());
+                return with_brand(|brand| {
+                    let codec = BrandedAlloc::new(alloc, brand);
+                    let encoded = LinearGuard::new(
+                        encode_pull_batch_resp(resp_items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &codec)
+                            .map_err(RemoteCasClientError::Cas)?,
+                        |v| v.free(&codec),
+                    );
+                    with alloc = alloc { out_buf.try_extend_from_slice(encoded.as_slice()) }
+                        .map_err(|_| RemoteCasClientError::AllocFailure)
+                });
             }
 
-            let push_req = LinearGuard::new(
-                decode_push_batch_req(req_body, MAX_BATCH_PAYLOAD_BYTES, alloc)
-                    .map_err(RemoteCasClientError::Cas)?,
-                move |d| d.free(alloc),
-            );
-            self.post_push_calls += 1;
-            let mut accepted = 0u32;
-            for item in push_req.items() {
-                let _ = self.pushed_keys.try_push(item.key);
-                accepted += 1;
-            }
-            let ack = encode_push_batch_resp(PushBatchAck {
-                accepted_count: accepted,
-                deduplicated_count: 0,
-                rejected_count: 0,
-            });
-            out_buf
-                .try_extend_from_slice(alloc, &ack)
-                .map_err(|_| RemoteCasClientError::AllocFailure)?;
-            Ok(())
+            with_brand(|brand| {
+                let codec = BrandedAlloc::new(alloc, brand);
+                let push_req = LinearGuard::new(
+                    decode_push_batch_req(req_body, MAX_BATCH_PAYLOAD_BYTES, &codec)
+                        .map_err(RemoteCasClientError::Cas)?,
+                    |d| d.free(&codec),
+                );
+                self.post_push_calls += 1;
+                let mut accepted = 0u32;
+                for item in push_req.items() {
+                    let _ = self.pushed_keys.try_push(item.key);
+                    accepted += 1;
+                }
+                let ack = encode_push_batch_resp(PushBatchAck {
+                    accepted_count: accepted,
+                    deduplicated_count: 0,
+                    rejected_count: 0,
+                });
+                with alloc = alloc { out_buf.try_extend_from_slice(&ack) }
+                    .map_err(|_| RemoteCasClientError::AllocFailure)
+            })
         }
     }
 
@@ -3163,10 +3065,13 @@ pub(crate) mod tests {
             let miss_rec = StoredBytes::new(4, 24);
 
             // Build a Ribbon filter containing only the two remote records.
-            let ribbon_wire = LinearGuard::new(
-                encode_test_ribbon(&[remote_a.key, remote_b.key], &alloc),
-                |v| v.free(&alloc),
-            );
+            let erased = Erased::new(alloc.alloc());
+            let ribbon_wire = with alloc = erased.handle() {
+                LinearGuard::new(
+                    encode_test_ribbon(&[remote_a.key, remote_b.key]),
+                    |v| v.drop_with(erased.handle()),
+                )
+            };
 
             let mut server = MockCasServer::new(ribbon_wire.as_slice());
             server.insert_remote(remote_a);
@@ -3241,10 +3146,13 @@ pub(crate) mod tests {
             let local = StoredBytes::new(1, 32);
             let remote_a = StoredBytes::new(2, 40);
             let remote_b = StoredBytes::new(3, 48);
-            let ribbon_wire = LinearGuard::new(
-                encode_test_ribbon(&[local.key, remote_a.key, remote_b.key], &alloc),
-                |v| v.free(&alloc),
-            );
+            let erased = Erased::new(alloc.alloc());
+            let ribbon_wire = with alloc = erased.handle() {
+                LinearGuard::new(
+                    encode_test_ribbon(&[local.key, remote_a.key, remote_b.key]),
+                    |v| v.drop_with(erased.handle()),
+                )
+            };
             let mut server = MockCasServer::new(ribbon_wire.as_slice());
             server.insert_remote(local);
             server.insert_remote(remote_a);
@@ -3315,10 +3223,13 @@ pub(crate) mod tests {
 
             // 1. Unsigned PublicOss batch responses are refused even with honest payloads.
             let pub_ep = must_ok(RemoteCasEndpoint::parse("https://cdn.pkg.ix.dev/pub/v1"), "pub ep");
-            let ribbon_wire = LinearGuard::new(
-                encode_test_ribbon(&[rec.key], &alloc),
-                |v| v.free(&alloc),
-            );
+            let erased = Erased::new(alloc.alloc());
+            let ribbon_wire = with alloc = erased.handle() {
+                LinearGuard::new(
+                    encode_test_ribbon(&[rec.key]),
+                    |v| v.drop_with(erased.handle()),
+                )
+            };
 
             let mut server = MockCasServer::new(ribbon_wire.as_slice());
             server.insert_remote(rec);
@@ -3386,10 +3297,12 @@ pub(crate) mod tests {
             assert_eq!(sink.len(), 0);
 
             // 3. Tampered BLZRIB01 trailer refusal.
-            let mut bad_ribbon = LinearGuard::new(
-                must_ok(UnmanagedVec::try_from_slice_in(&alloc, ribbon_wire.as_slice()), "copy ribbon"),
-                |v| v.free(&alloc),
-            );
+            let mut bad_ribbon = with alloc = erased.handle() {
+                LinearGuard::new(
+                    must_ok(Vec::try_from_slice(ribbon_wire.as_slice()), "copy ribbon"),
+                    |v| v.drop_with(erased.handle()),
+                )
+            };
             let last = bad_ribbon.len() - 1;
             bad_ribbon.as_mut_slice()[last] ^= 0x01;
             let mut bad_client = LinearGuard::new(
@@ -3435,10 +3348,13 @@ pub(crate) mod tests {
                 sink.seed(rec);
                 let _ = cached.try_push(rec);
             }
-            let ribbon_wire = LinearGuard::new(
-                encode_test_ribbon(cached_keys.as_slice(), &alloc),
-                |v| v.free(&alloc),
-            );
+            let erased = Erased::new(alloc.alloc());
+            let ribbon_wire = with alloc = erased.handle() {
+                LinearGuard::new(
+                    encode_test_ribbon(cached_keys.as_slice()),
+                    |v| v.drop_with(erased.handle()),
+                )
+            };
             let ribbon = must_ok(
                 decode_ribbon(ribbon_wire.as_slice(), ribbon_wire.len()),
                 "decode Ribbon",
@@ -3676,10 +3592,13 @@ pub(crate) mod tests {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
-            let ribbon_wire = LinearGuard::new(
-                encode_test_ribbon(&[], &alloc),
-                |v| v.free(&alloc),
-            );
+            let erased = Erased::new(alloc.alloc());
+            let ribbon_wire = with alloc = erased.handle() {
+                LinearGuard::new(
+                    encode_test_ribbon(&[]),
+                    |v| v.drop_with(erased.handle()),
+                )
+            };
             let auth_hdr = must_ok(format_oidc_authorization_header(SAMPLE_JWT), "auth hdr");
 
             // 1. OrgPrivate MUST forward Authorization: Bearer <jwt> on BootRibbonPrefetch & client prefetch.
@@ -3867,16 +3786,22 @@ pub(crate) mod tests {
             src_sink.seed(r1);
             src_sink.seed(bad_rec);
 
-            let seed_wire = LinearGuard::new(
-                must_ok(
-                    encode_branch_seed_pack(&src_sink, &[r0.key, non_b3_key, r1.key, r0.key], true, &alloc),
-                    "encode branch seed",
-                ),
-                |v| v.free(&alloc),
-            );
+            let erased = Erased::new(alloc.alloc());
+            let keys = with alloc = erased.handle() {
+                let mut keys = guard(OrderSet::new(), erased.handle());
+                for key in [r0.key, non_b3_key, r1.key, r0.key] {
+                    keys.0.insert(key);
+                }
+                keys
+            };
             let mut dst_sink = InMemoryCasSink::new();
             let ingested = must_ok(
-                ingest_seed_pack(seed_wire.as_slice(), RecordNamespace::PublicOss, &mut dst_sink, &alloc),
+                must_ok(
+                    encode_branch_seed_pack(&src_sink, &keys.0, true, &alloc, |wire| {
+                        ingest_seed_pack(wire, RecordNamespace::PublicOss, &mut dst_sink, &alloc)
+                    }),
+                    "encode branch seed",
+                ),
                 "ingest emitted seed",
             );
             assert_eq!(ingested.ingested_records, 2);

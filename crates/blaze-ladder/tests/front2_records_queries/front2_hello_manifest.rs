@@ -168,11 +168,12 @@ fn manifest_statics_evaluate() {
     let root = &manifest[0];
     assert_eq!(root.bytes.len(), 32, "MANIFEST is a `Manifest`: two `&'static [_]` fields (params, defaults), four words");
     // The `params` half: the relocation whose target is the one-`Param` array (PARAM's bytes).
-    let params_reloc = root.relocs.iter().copied().find(|(_, t)| match t {
-        DataTarget::Local(n) => manifest.get(*n as usize).is_some_and(|a| a.bytes == param[0].bytes),
-        _ => false,
+    let params_reloc = root.relocs.iter().copied().find_map(|(at, target)| {
+        let DataTarget::Local(n) = target else { return None };
+        let array = manifest.get(n as usize)?;
+        (array.bytes == param[0].bytes).then_some((at, array))
     });
-    let (at, target) = params_reloc.unwrap_or_else(|| panic!("MANIFEST's root points at an array holding PARAM's bytes; relocs at {:?}", offsets(root)));
+    let (at, array) = params_reloc.unwrap_or_else(|| panic!("MANIFEST's root points at an array holding PARAM's bytes; relocs at {:?}", offsets(root)));
     let half = at - at % 16;
     let len_at = half + if at % 16 == 0 { 8 } else { 0 };
     assert_eq!(le8(&root.bytes, len_at as usize), 1, "MANIFEST's `params` slice holds one `Param`");
@@ -183,12 +184,10 @@ fn manifest_statics_evaluate() {
         "MANIFEST's `defaults` is the empty slice: one of its words, the length, is 0: {:?}",
         &root.bytes[other..other + 16]
     );
-    let DataTarget::Local(array) = target else { panic!("MANIFEST's array is an allocation of its own record, not {target:?}") };
-    let array = &manifest[array as usize];
     assert_eq!(array.bytes, param[0].bytes, "MANIFEST's one `Param` is PARAM");
-    let name = array.relocs.iter().find_map(|(_, t)| match t {
-        DataTarget::Local(n) => Some(&manifest[*n as usize]),
-        _ => None,
+    let name = array.relocs.iter().find_map(|(_, t)| {
+        let DataTarget::Local(n) = t else { return None };
+        Some(&manifest[*n as usize])
     });
     let name = name.unwrap_or_else(|| panic!("the `Param`'s name points into MANIFEST's record"));
     assert_eq!(&name.bytes[..], b"out", "`stringify!(out)` is \"out\"");

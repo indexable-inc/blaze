@@ -1,5 +1,8 @@
 //! Consolidated blocks, scopes, locals, modules, visibility, and path integration tests.
 
+#[path = "../proc_macro_fixture/mod.rs"]
+mod proc_macro_fixture;
+
 mod front2_args_inline;
 mod front2_block_extern_crate;
 mod front2_block_fn_heads;

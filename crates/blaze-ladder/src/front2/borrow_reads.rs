@@ -776,7 +776,7 @@ pub fn file_borrow_reads<'a>(verdict: &mut BodyVerdict<'a>, rows: &[Read], alloc
         return;
     }
     let Ok(list) = &mut verdict.facts else { return };
-    list.rows.extend_from_slice(rows);
+    with alloc = list.rows.get().1 { list.rows.extend_from_slice(rows); }
     list.rows.sort_unstable();
     let mut kept = 0;
     let mut two: Option<ReadsError> = None;

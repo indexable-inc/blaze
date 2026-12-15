@@ -33,7 +33,7 @@ use blaze_lir::{
     lto::{ModuleBody, lto_optimize_module, lto_optimize_module_par},
     verify,
 };
-use blaze_own::{AVec, Alloc, Erased, SharedAlloc, String, Vec};
+use blaze_own::{Alloc, Erased, SharedAlloc, String, Vec};
 use blaze_typeck::ItemKey;
 use bstd::fs::{Content, Durable};
 use bstd::io::Io;
@@ -1481,11 +1481,8 @@ fn deferred_verify_uses_shared_answers_before_dispatch() {
     log.ask_foreign_fn(item, Some("puts"));
     let mut ground = blaze_typeck::PortableTys::new_in(alloc);
     let reads = log.seal(&mut ground, alloc).expect("seal reads");
-    let stub = make_lir_stub_entry(
-        &mut Vec::new_in(alloc), &[], &[], &mut Vec::new_in(alloc), &mut Vec::new_in(alloc),
-        &reads, alloc,
-    )
-    .expect("encode stub");
+    let stub = make_lir_stub_entry(&mut [], &[], &[], &mut [], &mut [], &reads, alloc)
+        .expect("encode stub");
     let (question, answer) = reads.rows().next().expect("one read");
     let key = CodeKey(ContentId([1; 32]));
     let under = CodeKey(ContentId([2; 32]));
@@ -1979,7 +1976,7 @@ fn cli_export_runner_parallel_matches_sequential_macho_and_elf() {
             }
         })
         .collect();
-    let mut encoded: std::vec::Vec<AVec<'static, u8>> = std::vec::Vec::with_capacity(num_fns);
+    let mut encoded = with alloc = alloc { crate::guarded::Scratch::with_capacity(num_fns) };
     for i in 0..num_fns {
         let mut r = TierEmitted::new_in(alloc);
         r.code.extend_from_slice(&stp.to_le_bytes());
@@ -2014,7 +2011,7 @@ fn cli_export_runner_parallel_matches_sequential_macho_and_elf() {
         declare_record(&mut r, &TestBuildDeclares).expect("declare");
         let mut buf = Vec::new_in(alloc);
         encode_record(&seal_record(r).expect("seal"), &mut buf);
-        encoded.push(buf);
+        with alloc = alloc { encoded.push(buf); }
     }
     let funcs: std::vec::Vec<RecordFunction<'_>> = syms
         .iter()
@@ -3412,7 +3409,7 @@ fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
         }
         record.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
         declare_record(&mut record, &TestBuildDeclares).expect("declare function");
-        let mut bytes = AVec::new_in(alloc);
+        let mut bytes = Vec::new_in(alloc);
         encode_record(&seal_record(record).expect("seal function"), &mut bytes);
         bytes
     };

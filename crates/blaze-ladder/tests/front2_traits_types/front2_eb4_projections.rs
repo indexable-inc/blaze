@@ -31,7 +31,8 @@ fn arrays() {
 "#;
 
 fn check_clean(world: &mut ProjectWorld<'_>, names: &blaze_scope::resolve::Names<'_>, name: &str) {
-    let mut bodies = world.bodies(Alloc::global()).into_iter().filter_map(|(body, _)| {
+    let listed = world.bodies(Alloc::global());
+    let mut bodies = listed.iter().filter_map(|&(body, _)| {
         let matches = match body {
             BodyRef::Free(key) => names.item_text(key)?.name? == name,
             BodyRef::Member { .. } => false,

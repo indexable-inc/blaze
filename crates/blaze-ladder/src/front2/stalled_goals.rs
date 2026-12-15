@@ -43,11 +43,12 @@
 //!   with two answers refuses the list by name).
 
 use std::alloc::Global;
+use std::string::String;
 use std::vec::Vec;
 
 use blaze_borrow::lower::{AsyncWitness, lower_async_witness};
-use blaze_own::{AString, AVec, Alloc};
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::Alloc;
+use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_typeck as tc;
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 
@@ -261,7 +262,7 @@ pub enum Decision<'a> {
     /// Every stalled goal holds on its exact interior: nothing to file.
     Proved,
     /// The goals that fail there: an E0277 each, as the check files a diagnostic.
-    Findings(AVec<'a, BodyDiagnostic<'a>>),
+    Findings(Covariant<'a, CapVec<BodyDiagnostic<'a>>>),
     /// The decision asked questions the world cannot answer yet (as a check's gaps).
     Gaps(Vec<Gap, Global>),
     /// Not decided: `INTERIOR_GAP` for a future whose body was not lowered, or why.
@@ -277,14 +278,14 @@ impl<'a> Decision<'a> {
         match self {
             Decision::Nothing | Decision::Proved => {}
             Decision::Findings(found) => {
-                for d in found {
-                    verdict.diagnostics.push(d);
+                with alloc = verdict.diagnostics.get().1 {
+                    verdict.diagnostics.extend_from_iter(found.into_items());
                 }
                 verdict.diagnostics.sort_by_key(|d| (d.start, d.end, d.code));
             }
             Decision::Gaps(gaps) => {
-                for g in gaps {
-                    verdict.gaps.push(g);
+                with alloc = verdict.gaps.get().1 {
+                    verdict.gaps.extend_from_iter(gaps);
                 }
                 verdict.reads = None;
             }
@@ -310,7 +311,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     body: &Body<'_>,
     done: &tc::Checked<'_>,
     interiors: &AsyncInteriors<'a>,
-    reads: &mut AVec<'a, Read>,
+    reads: &mut impl Extend<Read>,
     alloc: Alloc<'a>,
 ) -> Decision<'a> {
     if done.stalled.is_empty() {
@@ -475,7 +476,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             None => None,
         };
         match facts_with_buckets(list.questions(), Some(list.rows.column::<1>()), module, written.paths, written.segments, buckets, alloc) {
-            Ok(rows) => reads.extend_from_slice(&rows),
+            Ok(rows) => reads.extend(rows.iter().copied()),
             Err(why) => return Decision::Reads(why),
         }
         if found.is_empty() {
@@ -492,27 +493,33 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             Ok(h) => h,
             Err(why) => return check(why),
         };
-        let mut diagnostics: AVec<'a, BodyDiagnostic<'a>> = AVec::new_in(alloc);
+        let mut diagnostics = with alloc = alloc { Covariant::new(CapVec::with_capacity(found.len()), alloc) };
         for d in found.iter() {
             let about = super::check::diag_about_held(r, scope.spell, tys, &written, d, why, &held);
-            let mut text = AString::from_str_in(&about, alloc);
-            let mut notes = AVec::new_in(alloc);
+            let mut text = with alloc = alloc { Covariant::new(CapString::from_str(&about), alloc) };
+            let mut notes = Covariant::new(CapVec::new(), alloc);
             // The places the chain's held values name, as data (rule 19: which value, where).
             let steps = d.why.and_then(|w| why.get(w.start as usize..(w.start as usize).saturating_add(w.len as usize))).unwrap_or(&[]);
             for step in steps {
                 let tc::WhyReached::CoroutineSlot { coroutine, slot } = step.reached else { continue };
                 let Some(h) = held.iter().find(|h| h.coroutine == coroutine && h.slot == slot) else { continue };
-                notes.extend(h.declared.iter().map(|at| DiagNote { what: NoteKind::HeldValue, start: at.start, end: at.end }));
-                notes.extend(h.awaits.iter().map(|at| DiagNote { what: NoteKind::HeldAcross, start: at.start, end: at.end }));
+                with alloc = alloc {
+                    notes.extend_from_iter(h.declared.iter().map(|at| DiagNote { what: NoteKind::HeldValue, start: at.start, end: at.end }));
+                    notes.extend_from_iter(h.awaits.iter().map(|at| DiagNote { what: NoteKind::HeldAcross, start: at.start, end: at.end }));
+                }
             }
             // With no chain, the failed field's storage as the decision named it.
             if steps.is_empty()
                 && let Some(&(_, block, field)) = failed_fields.0.iter().find(|(finding, _, _)| finding == d)
-                && let Err(why) = interiors.describe_storage(block, field, &written, lowered_view.item(), &mut text)
+                && let Err(why) = (with alloc = alloc {
+                    interiors.describe_storage(block, field, &written, lowered_view.item(), &mut text)
+                })
             {
                 return check(why);
             }
-            diagnostics.push(BodyDiagnostic { code: d.code.code(), text, start: d.at.start, end: d.at.end, notes });
+            with alloc = alloc {
+                diagnostics.push(BodyDiagnostic { code: d.code.code(), text, start: d.at.start, end: d.at.end, notes });
+            }
         }
         return Decision::Findings(diagnostics);
     }
@@ -602,8 +609,8 @@ impl AsyncInteriors<'_> {
     /// The flow gives the union of saved locals over its suspension points. When
     /// there are several points, list the alternatives rather than guessing one.
     fn describe_storage(
-        &self, block: tc::ExprId, field: tc::PTy, body: &tc::BodyView<'_>, item: &str, text: &mut AString<'_>,
-    ) -> Result<(), tc::CheckError> {
+        &self, block: tc::ExprId, field: tc::PTy, body: &tc::BodyView<'_>, item: &str, text: &mut CapString,
+    ) -> Result<(), tc::CheckError> using alloc: Alloc<'_> {
         let snippet = |at: Option<&tc::Range>, bad| {
             at.and_then(|r| item.get(r.start as usize..r.end as usize)).ok_or(tc::CheckError::Malformed(bad))
         };
@@ -640,10 +647,10 @@ impl AsyncInteriors<'_> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use blaze_own::AVec;
     use blaze_typeck as tc;
 
-    use super::{AsyncInteriors, Decision, Stalls, decide_stalled_goals};
+    use super::{AsyncInteriors, CapVec, Decision, Stalls, decide_stalled_goals};
+    use crate::guarded::{ExtendScratch, guard};
     use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
     use crate::front2::project::{BodyRef, ProjectWorld};
     use crate::refusal::SourceFile;
@@ -701,7 +708,7 @@ fn main() {}
             _ => None,
         }).expect("missing fixture function `local_send`");
 
-        let mut reads = AVec::new_in(alloc);
+        let mut reads = guard(CapVec::new(), alloc);
         let mut decision: Option<Decision<'_>> = None;
         let mut stalled = 0;
         let mut verdict = world.check_then(local, Stalls::Decide, alloc, |r, lowered, done| {
@@ -720,7 +727,7 @@ fn main() {}
                     }
                 }
             }
-            decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut reads, alloc));
+            decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut ExtendScratch(&mut reads.0, alloc), alloc));
         });
         // The check stalled the block's `Send` on its superset interior: the `Stalls::Gap`
         // entry gave `INTERIOR_GAP` for this body before the witness decided it.

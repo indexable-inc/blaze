@@ -18,8 +18,30 @@
 //!   defaults at each instance's arguments, 4 + 8 = 12.
 
 
+use blaze_hash::cap::Map;
+use blaze_ladder::Covariant;
+use blaze_ladder::body_ids::EntryBuffer;
+use blaze_ladder::front2::program::lazy::typed::{TypedGap, TypedRecords};
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, run};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_typeck::ItemKey;
+
+// Keep the encoder's original buffers and look up each requested body by key.
+struct RefTyped<'r, B> {
+    records: &'r Map<ItemKey, B>,
+    alloc: blaze_own::Alloc<'static>,
+}
+
+impl<B: AsRef<[u8]>> TypedRecords for RefTyped<'_, B> {
+    fn typed(&mut self, key: ItemKey) -> Result<blaze_typeck::Checked<'static>, TypedGap> {
+        let Some(bytes) = self.records.get(&key) else {
+            return Err(TypedGap::NoRecord { key });
+        };
+        blaze_typeck::checked_record::decode(bytes.as_ref(), self.alloc)
+            .map_err(|why| TypedGap::Record { key, why })
+    }
+}
 
 /// The blaze edition: field defaults are on unasked. Overflow wraps (the `release` profile's):
 /// a `no_core` program declares no `panic_const_add_overflow`, and no sum here overflows.
@@ -1848,7 +1870,6 @@ fn lazy_program_generic_inline_for_second_check_and_from_record_run() {
     use blaze_ladder::front2::keys::checker_of;
     use blaze_ladder::front2::program::Front2Program;
     use blaze_ladder::front2::program::lazy::LazyProgram;
-    use blaze_ladder::front2::program::lazy::typed::{TypedGap, TypedRecords};
     use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
     use blaze_ladder::front2::source::NamesSource as _;
     use blaze_ladder::program_texts::ProgramTexts;
@@ -1856,9 +1877,7 @@ fn lazy_program_generic_inline_for_second_check_and_from_record_run() {
     use blaze_ladder::run::make_one::{CheckCount, FromRecord, MakerState, SecondCheck, Typing, make_instance, walk_records};
     use blaze_ladder::seam::FrontEnd;
     use blaze_mem::Frame;
-    use blaze_own::AVec;
     use blaze_toolchain::ToolchainId;
-    use blaze_typeck::ItemKey;
 
     let body = "
 impl Copy for usize {}
@@ -2039,18 +2058,17 @@ pub extern \"C\" fn main() -> i32 {
 
     // Pre-check every free fn with `ProjectWorld::check_borrows` (the exact path `blaze check`
     // uses to write typed records for `blaze run`).
-    let mut encoded_records: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, blaze_own::Alloc<'static>>), blaze_own::Alloc<'static>> =
-        blaze_own::Vec::new_in(alloc);
+    let mut encoded_records = Covariant::new(Map::new(), alloc);
     {
         let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
         let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).expect("project world");
-        let mut fn_items = blaze_own::Vec::new_in(alloc);
+        let mut fn_items = Covariant::new(CapVec::new(), alloc);
         (&names).each_item(0, &mut |item, _| {
             if (&names).kind_of_item(item) == Some(blaze_surface::ItemKind::Function) {
-                fn_items.push(item);
+                with alloc = alloc { fn_items.push(item) };
             }
         });
-        for item in fn_items {
+        for &item in &fn_items {
             let fn_name = (&names).name_of(item).unwrap_or("");
             let (verdict, borrows) = world.check_borrows(BodyRef::Free(item), alloc);
             assert!(verdict.diagnostics.is_empty(), "{fn_name}: check diagnostics: {:?}", verdict.diagnostics);
@@ -2060,9 +2078,9 @@ pub extern \"C\" fn main() -> i32 {
                 assert!(borrows.refused.is_none(), "{fn_name}: borrow refused: {:?}", borrows.refused);
             }
             let bytes = verdict.typed.expect("typed record encoded").expect("clean typed record");
-            let mut copy = blaze_own::Vec::with_capacity_in(bytes.len(), alloc);
-            copy.extend_from_slice(bytes.as_slice());
-            encoded_records.push((checker_of(item), copy));
+            with alloc = alloc {
+                encoded_records.entry(checker_of(item)).or_insert(bytes);
+            }
         }
     }
 
@@ -2080,19 +2098,6 @@ pub extern \"C\" fn main() -> i32 {
         }
     }
 
-    struct MapTyped {
-        records: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, blaze_own::Alloc<'static>>), blaze_own::Alloc<'static>>,
-        alloc: blaze_own::Alloc<'static>,
-    }
-    impl TypedRecords for MapTyped {
-        fn typed(&mut self, key: ItemKey) -> Result<blaze_typeck::Checked<'static>, TypedGap> {
-            let Some((_, bytes)) = self.records.iter().find(|(k, _)| *k == key) else {
-                return Err(TypedGap::NoRecord { key });
-            };
-            blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc).map_err(|why| TypedGap::Record { key, why })
-        }
-    }
-
     struct LazyWalkMaker<'p, P, T> {
         program: &'p mut P,
         typing: T,
@@ -2107,7 +2112,7 @@ pub extern \"C\" fn main() -> i32 {
     impl<P: FrontEnd, T: Typing<P>> Make for LazyWalkMaker<'_, P, T> {
         type Error = RunError;
         type Grant = Fixture;
-        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             if self.state.is_none() {
                 self.state = Some(MakerState::new(self.program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?);
             }
@@ -2116,10 +2121,10 @@ pub extern \"C\" fn main() -> i32 {
             };
             make_instance(self.program, &mut self.typing, state, &mut self.checks, tabled, name, entry)
         }
-        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, _: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             Err(RunError::OneBody { key: item, why: "unexpected static" })
         }
-        fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, _: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             Err(RunError::OneBody { key: item, why: "unexpected tls" })
         }
     }
@@ -2144,7 +2149,7 @@ pub extern \"C\" fn main() -> i32 {
         let walk: Walk<'_> = if use_records {
             let mut maker = LazyWalkMaker {
                 program: &mut lazy,
-                typing: FromRecord(MapTyped { records: encoded_records.clone(), alloc }),
+                typing: FromRecord(RefTyped { records: &encoded_records, alloc }),
                 state: None,
                 checks: CheckCount::default(),
                 isa,
@@ -2204,7 +2209,6 @@ fn exec_bzcode10_walk(
     use blaze_ladder::body_ids::RowKind;
     use blaze_ladder::code_records::{CodeStore, EntryView};
     use blaze_launch_rt::sys::{Code, page};
-    use blaze_typeck::ItemKey;
 
     struct Table {
         homes: HashMap<Target, u64>,
@@ -2359,16 +2363,13 @@ fn for_fields_bounded_generic_inline_for_and_recursive_blanket_impl() {
     use blaze_ladder::front2::keys::{checker_of, member_key_of};
     use blaze_ladder::front2::program::Front2Program;
     use blaze_ladder::front2::program::lazy::LazyProgram;
-    use blaze_ladder::front2::program::lazy::typed::{TypedGap, TypedRecords};
     use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
     use blaze_ladder::program_texts::ProgramTexts;
     use blaze_ladder::run::RunError;
     use blaze_ladder::run::make_one::{CheckCount, FromRecord, MakerState, SecondCheck, Typing, make_instance, walk_records};
     use blaze_ladder::seam::FrontEnd;
     use blaze_mem::Frame;
-    use blaze_own::{AString, AVec};
     use blaze_toolchain::ToolchainId;
-    use blaze_typeck::ItemKey;
 
     let body = "
 impl Copy for usize {}
@@ -2546,9 +2547,12 @@ pub extern \"C\" fn main() -> i32 {
     // 2. Build `Names` once for `ProjectWorld` and `LazyProgram`.
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let mut text = AString::with_capacity_in(RECORDS_HEAD.len() + body.len(), alloc);
-    text.push_str(RECORDS_HEAD);
-    text.push_str(body);
+    let text = with alloc = alloc {
+        let mut text = Covariant::new(CapString::with_capacity(RECORDS_HEAD.len() + body.len()), alloc);
+        text.push_str(RECORDS_HEAD);
+        text.push_str(body);
+        text
+    };
     let files = [SourceFile { path: "src/main.rs", text: text.as_str() }];
     let Ok(frame) = Frame::new(blaze_mem::tag::Tag::Infer) else {
         assert!(false, "frame");
@@ -2571,7 +2575,7 @@ pub extern \"C\" fn main() -> i32 {
     };
 
     // Pre-check every body (both free fns and impl methods) with `ProjectWorld::check_borrows`.
-    let mut encoded_records: AVec<'static, (ItemKey, AVec<'static, u8>)> = AVec::new_in(alloc);
+    let mut encoded_records = Covariant::new(Map::new(), alloc);
     {
         let Ok(check_frame) = Frame::new(blaze_mem::tag::Tag::Infer) else {
             assert!(false, "check frame");
@@ -2595,9 +2599,9 @@ pub extern \"C\" fn main() -> i32 {
                 assert!(false, "{body_ref:?}: missing clean typed record");
                 return;
             };
-            let mut copy = AVec::with_capacity_in(bytes.len(), alloc);
-            copy.extend_from_slice(bytes.as_slice());
-            encoded_records.push((key, copy));
+            with alloc = alloc {
+                encoded_records.entry(key).or_insert(bytes);
+            }
         }
     }
 
@@ -2615,19 +2619,6 @@ pub extern \"C\" fn main() -> i32 {
         }
     }
 
-    struct RefTyped<'r> {
-        records: &'r [(ItemKey, AVec<'static, u8>)],
-        alloc: blaze_own::Alloc<'static>,
-    }
-    impl TypedRecords for RefTyped<'_> {
-        fn typed(&mut self, key: ItemKey) -> Result<blaze_typeck::Checked<'static>, TypedGap> {
-            let Some((_, bytes)) = self.records.iter().find(|(k, _)| *k == key) else {
-                return Err(TypedGap::NoRecord { key });
-            };
-            blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc).map_err(|why| TypedGap::Record { key, why })
-        }
-    }
-
     struct LazyWalkMaker<'p, P, T> {
         program: &'p mut P,
         typing: T,
@@ -2642,7 +2633,7 @@ pub extern \"C\" fn main() -> i32 {
     impl<P: FrontEnd, T: Typing<P>> Make for LazyWalkMaker<'_, P, T> {
         type Error = RunError;
         type Grant = Fixture;
-        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             if self.state.is_none() {
                 self.state = Some(MakerState::new(self.program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?);
             }
@@ -2651,10 +2642,10 @@ pub extern \"C\" fn main() -> i32 {
             };
             make_instance(self.program, &mut self.typing, state, &mut self.checks, tabled, name, entry)
         }
-        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, _: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             Err(RunError::OneBody { key: item, why: "unexpected static" })
         }
-        fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, _: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             Err(RunError::OneBody { key: item, why: "unexpected tls" })
         }
     }
@@ -2696,7 +2687,7 @@ pub extern \"C\" fn main() -> i32 {
         let walked = if use_records {
             let mut maker = LazyWalkMaker {
                 program: &mut lazy,
-                typing: FromRecord(RefTyped { records: encoded_records.as_slice(), alloc }),
+                typing: FromRecord(RefTyped { records: &encoded_records, alloc }),
                 state: None,
                 checks: CheckCount::default(),
                 isa,
@@ -2754,14 +2745,16 @@ fn for_fields_rejects_bad_call_site_and_unbounded_body_at_definition_time() {
     use blaze_ladder::front2::source::NamesSource as _;
     use blaze_ladder::program_texts::ProgramTexts;
     use blaze_mem::Frame;
-    use blaze_own::AString;
 
     let check_fn_fails = |label: &str, body_src: &str, target_fn: &str| {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut src = AString::with_capacity_in(RECORDS_HEAD.len() + body_src.len(), alloc);
-        src.push_str(RECORDS_HEAD);
-        src.push_str(body_src);
+        let src = with alloc = alloc {
+            let mut src = Covariant::new(CapString::with_capacity(RECORDS_HEAD.len() + body_src.len()), alloc);
+            src.push_str(RECORDS_HEAD);
+            src.push_str(body_src);
+            src
+        };
         let files = [SourceFile { path: "src/main.rs", text: src.as_str() }];
         let Ok(frame) = Frame::new(blaze_mem::tag::Tag::Infer) else {
             assert!(false, "{label}: frame");
@@ -2887,7 +2880,6 @@ fn lazy_program_comptime_enum_reflection_run() {
     use blaze_ladder::front2::keys::checker_of;
     use blaze_ladder::front2::program::Front2Program;
     use blaze_ladder::front2::program::lazy::LazyProgram;
-    use blaze_ladder::front2::program::lazy::typed::{TypedGap, TypedRecords};
     use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
     use blaze_ladder::front2::source::NamesSource as _;
     use blaze_ladder::program_texts::ProgramTexts;
@@ -2895,9 +2887,7 @@ fn lazy_program_comptime_enum_reflection_run() {
     use blaze_ladder::run::make_one::{CheckCount, FromRecord, MakerState, SecondCheck, Typing, make_instance, walk_records};
     use blaze_ladder::seam::FrontEnd;
     use blaze_mem::Frame;
-    use blaze_own::AVec;
     use blaze_toolchain::ToolchainId;
-    use blaze_typeck::ItemKey;
 
     let body = "
 impl Copy for usize {}
@@ -3019,18 +3009,17 @@ pub extern \"C\" fn main() -> i32 {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
 
-    let mut encoded_records: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, blaze_own::Alloc<'static>>), blaze_own::Alloc<'static>> =
-        blaze_own::Vec::new_in(alloc);
+    let mut encoded_records = Covariant::new(Map::new(), alloc);
     {
         let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
         let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).expect("project world");
-        let mut fn_items = blaze_own::Vec::new_in(alloc);
+        let mut fn_items = Covariant::new(CapVec::new(), alloc);
         (&names).each_item(0, &mut |item, _| {
             if (&names).kind_of_item(item) == Some(blaze_surface::ItemKind::Function) {
-                fn_items.push(item);
+                with alloc = alloc { fn_items.push(item) };
             }
         });
-        for item in fn_items {
+        for &item in &fn_items {
             let fn_name = (&names).name_of(item).unwrap_or("");
             let (verdict, borrows) = world.check_borrows(BodyRef::Free(item), alloc);
             assert!(verdict.diagnostics.is_empty(), "{fn_name}: check diagnostics: {:?}", verdict.diagnostics);
@@ -3040,9 +3029,9 @@ pub extern \"C\" fn main() -> i32 {
                 assert!(borrows.refused.is_none(), "{fn_name}: borrow refused: {:?}", borrows.refused);
             }
             let bytes = verdict.typed.expect("typed record encoded").expect("clean typed record");
-            let mut copy = blaze_own::Vec::with_capacity_in(bytes.len(), alloc);
-            copy.extend_from_slice(bytes.as_slice());
-            encoded_records.push((checker_of(item), copy));
+            with alloc = alloc {
+                encoded_records.entry(checker_of(item)).or_insert(bytes);
+            }
         }
     }
 
@@ -3060,20 +3049,6 @@ pub extern \"C\" fn main() -> i32 {
         }
     }
 
-    struct MapTyped {
-        records: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, blaze_own::Alloc<'static>>), blaze_own::Alloc<'static>>,
-        alloc: blaze_own::Alloc<'static>,
-    }
-    impl TypedRecords for MapTyped {
-        fn typed(&mut self, key: ItemKey) -> Result<blaze_typeck::Checked<'static>, TypedGap> {
-            let Some((_, bytes)) = self.records.iter().find(|(k, _)| *k == key) else {
-                return Err(TypedGap::NoRecord { key });
-            };
-            blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc)
-                .map_err(|why| TypedGap::Record { key, why })
-        }
-    }
-
     struct LazyWalkMaker<'p, P, T> {
         program: &'p mut P,
         typing: T,
@@ -3088,7 +3063,7 @@ pub extern \"C\" fn main() -> i32 {
     impl<P: FrontEnd, T: Typing<P>> Make for LazyWalkMaker<'_, P, T> {
         type Error = RunError;
         type Grant = Fixture;
-        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             if self.state.is_none() {
                 self.state = Some(MakerState::new(self.program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?);
             }
@@ -3097,10 +3072,10 @@ pub extern \"C\" fn main() -> i32 {
             };
             make_instance(self.program, &mut self.typing, state, &mut self.checks, tabled, name, entry)
         }
-        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, _: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             Err(RunError::OneBody { key: item, why: "unexpected static" })
         }
-        fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, _: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             Err(RunError::OneBody { key: item, why: "unexpected tls" })
         }
     }
@@ -3125,7 +3100,7 @@ pub extern \"C\" fn main() -> i32 {
         let walk: Walk<'_> = if use_records {
             let mut maker = LazyWalkMaker {
                 program: &mut lazy,
-                typing: FromRecord(MapTyped { records: encoded_records.clone(), alloc }),
+                typing: FromRecord(RefTyped { records: &encoded_records, alloc }),
                 state: None,
                 checks: CheckCount::default(),
                 isa,
@@ -3572,7 +3547,6 @@ pub extern "C" fn main() -> i32 {
     use blaze_ladder::front2::keys::checker_of;
     use blaze_ladder::front2::program::Front2Program;
     use blaze_ladder::front2::program::lazy::LazyProgram;
-    use blaze_ladder::front2::program::lazy::typed::{TypedGap, TypedRecords};
     use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
     use blaze_ladder::front2::source::NamesSource as _;
     use blaze_ladder::program_texts::ProgramTexts;
@@ -3580,9 +3554,7 @@ pub extern "C" fn main() -> i32 {
     use blaze_ladder::run::make_one::{CheckCount, FromRecord, MakerState, SecondCheck, Typing, make_instance, walk_records};
     use blaze_ladder::seam::FrontEnd;
     use blaze_mem::Frame;
-    use blaze_own::AVec;
     use blaze_toolchain::ToolchainId;
-    use blaze_typeck::ItemKey;
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
@@ -3594,21 +3566,21 @@ pub extern "C" fn main() -> i32 {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("names");
 
-    let mut encoded_records: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, blaze_own::Alloc<'static>>), blaze_own::Alloc<'static>> =
-        blaze_own::Vec::new_in(alloc);
+    let mut encoded_records = Covariant::new(Map::new(), alloc);
     {
         let check_frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("check frame");
         let mut world = ProjectWorld::new(&names, &check_frame, &files, alloc).expect("project world");
-        let mut fn_items = blaze_own::Vec::new_in(alloc);
-        let mut impl_items = blaze_own::Vec::new_in(alloc);
+        let mut fn_items = Covariant::new(CapVec::new(), alloc);
+        let mut impl_items = Covariant::new(CapVec::new(), alloc);
         (&names).each_item(0, &mut |item, _| {
-            match (&names).kind_of_item(item) {
-                Some(blaze_surface::ItemKind::Function) => fn_items.push(item),
-                Some(blaze_surface::ItemKind::Impl) => impl_items.push(item),
-                _ => {}
+            let kind = (&names).kind_of_item(item);
+            if kind == Some(blaze_surface::ItemKind::Function) {
+                with alloc = alloc { fn_items.push(item) };
+            } else if kind == Some(blaze_surface::ItemKind::Impl) {
+                with alloc = alloc { impl_items.push(item) };
             }
         });
-        for item in fn_items {
+        for &item in &fn_items {
             let fn_name = (&names).name_of(item).unwrap_or("");
             if fn_name.starts_with("blaze_") {
                 continue;
@@ -3618,20 +3590,20 @@ pub extern "C" fn main() -> i32 {
             assert!(verdict.gaps.is_empty(), "{fn_name}: check gaps: {:?}", verdict.gaps);
             assert!(verdict.refused.is_none(), "{fn_name}: check refused: {:?}", verdict.refused);
             let bytes = verdict.typed.expect("typed record encoded").expect("clean typed record");
-            let mut copy = blaze_own::Vec::with_capacity_in(bytes.len(), alloc);
-            copy.extend_from_slice(bytes.as_slice());
-            encoded_records.push((checker_of(item), copy));
+            with alloc = alloc {
+                encoded_records.entry(checker_of(item)).or_insert(bytes);
+            }
         }
-        for imp in impl_items {
-            let mut member_names: blaze_own::Vec<&str, _> = blaze_own::Vec::new_in(alloc);
+        for &imp in &impl_items {
+            let mut member_names = Covariant::new(CapVec::new(), alloc);
             (&names).each_member(imp, &mut |m| {
                 if m.kind == blaze_surface::ItemKind::Function
                     && let Some(n) = m.name
                 {
-                    member_names.push(n);
+                    with alloc = alloc { member_names.push(n) };
                 }
             });
-            for mname in member_names {
+            for &mname in &member_names {
                 let (verdict, _borrows) = world.check_borrows(
                     BodyRef::Member { container: imp, is_trait: false, kind: blaze_ladder::front2::keys::MemberKind::Fn, name: mname },
                     alloc,
@@ -3640,10 +3612,10 @@ pub extern "C" fn main() -> i32 {
                 assert!(verdict.gaps.is_empty(), "impl member {mname}: check gaps: {:?}", verdict.gaps);
                 assert!(verdict.refused.is_none(), "impl member {mname}: check refused: {:?}", verdict.refused);
                 let bytes = verdict.typed.expect("typed record encoded").expect("clean typed record");
-                let mut copy = blaze_own::Vec::with_capacity_in(bytes.len(), alloc);
-                copy.extend_from_slice(bytes.as_slice());
                 let mk = blaze_ladder::front2::keys::member_key_of(checker_of(imp), blaze_ladder::front2::keys::MemberKind::Fn, mname);
-                encoded_records.push((mk, copy));
+                with alloc = alloc {
+                    encoded_records.entry(mk).or_insert(bytes);
+                }
             }
         }
     }
@@ -3662,20 +3634,6 @@ pub extern "C" fn main() -> i32 {
         }
     }
 
-    struct MapTyped {
-        records: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, blaze_own::Alloc<'static>>), blaze_own::Alloc<'static>>,
-        alloc: blaze_own::Alloc<'static>,
-    }
-    impl TypedRecords for MapTyped {
-        fn typed(&mut self, key: ItemKey) -> Result<blaze_typeck::Checked<'static>, TypedGap> {
-            let Some((_, bytes)) = self.records.iter().find(|(k, _)| *k == key) else {
-                return Err(TypedGap::NoRecord { key });
-            };
-            blaze_typeck::checked_record::decode(bytes.as_slice(), self.alloc)
-                .map_err(|why| TypedGap::Record { key, why })
-        }
-    }
-
     struct LazyWalkMaker<'p, P, T> {
         program: &'p mut P,
         typing: T,
@@ -3690,7 +3648,7 @@ pub extern "C" fn main() -> i32 {
     impl<P: FrontEnd, T: Typing<P>> Make for LazyWalkMaker<'_, P, T> {
         type Error = RunError;
         type Grant = Fixture;
-        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make(&mut self, _grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             if self.state.is_none() {
                 self.state = Some(MakerState::new(self.program, tabled, self.isa, self.overflow, self.ub, self.panic, self.alloc)?);
             }
@@ -3699,10 +3657,10 @@ pub extern "C" fn main() -> i32 {
             };
             make_instance(self.program, &mut self.typing, state, &mut self.checks, tabled, name, entry)
         }
-        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make_static(&mut self, _grant: &Fixture, item: ItemKey, _: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             Err(RunError::OneBody { key: item, why: "unexpected static" })
         }
-        fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+        fn make_thread_local(&mut self, _grant: &Fixture, item: ItemKey, _: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             Err(RunError::OneBody { key: item, why: "unexpected tls" })
         }
     }
@@ -3727,7 +3685,7 @@ pub extern "C" fn main() -> i32 {
         let walk: Walk<'_> = if use_records {
             let mut maker = LazyWalkMaker {
                 program: &mut lazy,
-                typing: FromRecord(MapTyped { records: encoded_records.clone(), alloc }),
+                typing: FromRecord(RefTyped { records: &encoded_records, alloc }),
                 state: None,
                 checks: CheckCount::default(),
                 isa,

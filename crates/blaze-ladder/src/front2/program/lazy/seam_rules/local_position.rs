@@ -9,7 +9,8 @@ use blaze_zir::file_items::OutlineScratch;
 use blaze_zir::nested::{NestedEnd, NestedKind};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_mem::{Frame, Tag};
-use blaze_own::{AVec, Alloc, Erased};
+use blaze_own::{Alloc, Erased, cap::Vec};
+use crate::guarded::Covariant;
 use blaze_surface::{Edition, ItemKind, Range};
 use blaze_typeck::ItemKey;
 
@@ -37,8 +38,8 @@ fn local_tag(kind: NestedKind) -> Option<&'static str> {
 fn find(
     krate: CrateItemKey, top: LibKey, text: &str, edition: Edition, seek: Find, alloc: Alloc<'_>,
 ) -> Result<Option<(LibKey, u32)>, PositionGap> {
-    let mut bodies = AVec::new_in(alloc);
-    bodies.push((top, 0u32, text));
+    let mut bodies = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc { bodies.push((top, 0u32, text)); }
     let mut found = None;
     let mut scratch = OutlineScratch::new_in(alloc);
     while let Some((parent, base, body)) = bodies.pop() {
@@ -76,7 +77,7 @@ fn find(
             if part.len() >= body.len() {
                 return Err(PositionGap::PastText);
             }
-            bodies.push((key, at, part));
+            with alloc = alloc { bodies.push((key, at, part)); }
         }
     }
     Ok(found)
@@ -156,8 +157,8 @@ fn collect_all<'n>(
     scratch: &mut OutlineScratch<'_>,
     outline_frame: &mut Frame,
 ) -> Result<(), PositionGap> {
-    let mut bodies = AVec::new_in(alloc);
-    bodies.push((top, 0u32, text));
+    let mut bodies = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc { bodies.push((top, 0u32, text)); }
     while let Some((parent, base, body)) = bodies.pop() {
         let nested = blaze_zir::nested::scan(body, alloc);
         if nested.end != NestedEnd::Whole {
@@ -187,7 +188,7 @@ fn collect_all<'n>(
             if part.len() >= body.len() {
                 return Err(PositionGap::PastText);
             }
-            bodies.push((key, at, part));
+            with alloc = alloc { bodies.push((key, at, part)); }
         }
     }
     Ok(())
@@ -321,12 +322,12 @@ fn copied_from(body: &str, rendered: &str, at: u32, alloc: Alloc<'_>) -> Result<
     if nested.end != NestedEnd::Whole {
         return Err(PositionGap::NoItem);
     }
-    let mut copies = AVec::new_in(alloc);
-    let today = blaze_scope::blocks::module_text(body, &nested, &mut |c| copies.push(c), alloc);
+    let mut copies = Covariant::new(Vec::new(), alloc);
+    let today = blaze_scope::blocks::module_text(body, &nested, &mut |c| with alloc = alloc { copies.push(c); }, alloc);
     if today.as_str() != rendered {
         return Err(PositionGap::NoItem);
     }
-    for copy in copies {
+    for copy in copies.iter().copied() {
         let end = copy.to.checked_add(copy.len).ok_or(PositionGap::PastText)?;
         if copy.to <= at && at < end {
             return copy.from.checked_add(at - copy.to).ok_or(PositionGap::PastText);
@@ -363,8 +364,8 @@ pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, allo
     if nested.end != NestedEnd::Whole {
         return Err(PositionGap::NoItem);
     }
-    let mut copies = AVec::new_in(alloc);
-    let rendered = blaze_scope::blocks::module_text(body, &nested, &mut |c| copies.push(c), alloc);
+    let mut copies = Covariant::new(Vec::new(), alloc);
+    let rendered = blaze_scope::blocks::module_text(body, &nested, &mut |c| with alloc = alloc { copies.push(c); }, alloc);
     // The one item of this chain in the block module's text as rendered now: an outline of
     // this small text alone (not a lookup in a record; the items record no longer finds an item
     // by chain, lane A4). Two items of one chain is no answer.
@@ -390,7 +391,7 @@ pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, allo
         // `\n`: the statement's attributes, then the call itself (plus optional synthetic `;`).
         // Rust places a function-like call at the call's own path (past outer attributes), so
         // return the call copy's written range in `body`.
-        if let Some(next) = copies.get(idx + 1).copied()
+        if let Some(next) = copies.as_slice().get(idx + 1).copied()
             && rendered.get(end as usize..next.to as usize) == Some("\n")
         {
             let next_end = next.to.checked_add(next.len).ok_or(PositionGap::PastText)?;

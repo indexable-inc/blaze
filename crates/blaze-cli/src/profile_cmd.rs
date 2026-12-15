@@ -10,7 +10,7 @@ use blaze_core::Driver;
 use blaze_ids::ContentId;
 use blaze_ids::extent::{ExtentId, MANIFEST_MAGIC};
 use blaze_keyed::kind::{ReservedTag, Tag};
-use blaze_own::{BrandedAlloc, Heap, LinearGuard, UnmanagedVec, Vec, with_brand};
+use blaze_own::{BrandedAlloc, Heap, LinearGuard, Vec, with_brand};
 use blaze_profile::{
     AUXILIARY_CHIP, SEGMENT_CHIP, AppHash, CodeRecordContext, CodeRecordIdentity, CodeRecordInput, DefHash, GenerationId,
     GcPolicy, MAX_CODE_RECORD_BYTES,
@@ -741,14 +741,11 @@ pub(crate) fn read_http_range(
 ) -> Result<OwnedBytes, ProfileCliError> {
     let len = range.end.checked_sub(range.start).filter(|len| *len != 0)
         .ok_or_else(|| ProfileCliError::Input("invalid HTTP byte range"))?;
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap, brand);
-        let mut bytes = LinearGuard::new(UnmanagedVec::new(), |bytes| bytes.free(&alloc));
-        transport.fetch_chunk_timed(
-            ChunkSource::OriginCdn, url, ByteRange { offset: range.start, len }, &[0; 32], &mut bytes, &alloc,
-        ).map_err(ProfileCliError::Transport)?;
-        Ok(Vec::from_slice_in(bytes.as_slice(), heap))
-    })
+    let mut bytes = with alloc = heap { crate::guarded::Scratch::new() };
+    transport.fetch_chunk_timed(
+        ChunkSource::OriginCdn, url, ByteRange { offset: range.start, len }, &[0; 32], &mut bytes, heap,
+    ).map_err(ProfileCliError::Transport)?;
+    Ok(Vec::from_slice_in(bytes.as_slice(), heap))
 }
 
 pub(crate) fn try_resolve_installed_command(

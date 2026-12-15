@@ -27,7 +27,6 @@ use blaze_scope::resolve::{BodyDeps, CrateInput, Names, resolve_crates};
 use blaze_scope::surface::BlockScopes;
 use blaze_scope::task::{Par, Serial};
 use blaze_id::ContentId;
-use blaze_own::AVec;
 
 const BASE: &str = "pub trait Tr { type A; fn get(&self) -> u8; }
 pub struct X;
@@ -44,7 +43,8 @@ pub fn main() {}
 struct Bodies;
 
 impl Par for Bodies {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // The external scope driver owns this allocator-typed output buffer.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 

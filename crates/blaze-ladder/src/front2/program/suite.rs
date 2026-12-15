@@ -19,7 +19,7 @@
 
 use super::*;
 
-use blaze_own::{AVec, cap::Vec as CapVec};
+use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Covariant, dedup_sorted};
 use blaze_scope::tests_record::{ShouldPanic, TestsRecord, TestsRecordError};
 use blaze_typeck::PTy;
@@ -91,7 +91,7 @@ impl core::fmt::Display for SuiteError {
 pub struct Reach<'a> {
     /// Every fn the entry reaches (the test, its `report` fn, and all they reach, with the
     /// builder's own), sorted by key, once each.
-    pub fns: AVec<'a, ItemKey>,
+    pub fns: Covariant<'a, CapVec<ItemKey>>,
     /// Over each fn, in that order: its key and its code identity.
     pub digest: ContentId,
 }
@@ -99,7 +99,7 @@ pub struct Reach<'a> {
 /// A suite: the program from all its tests, and each test's row.
 pub struct Suite<'n, 'r, 'a> {
     pub program: Front2Program<'n>,
-    pub rows: AVec<'a, SuiteRow<'r>>,
+    pub rows: Covariant<'a, CapVec<SuiteRow<'r>>>,
     /// Every key of the walk's steps and [`AMBIENT`], sorted, once each: a key's index here is
     /// its bit in a reach's visited set.
     nodes: Covariant<'a, CapVec<ItemKey>>,
@@ -155,7 +155,7 @@ impl<'n> Front2Program<'n> {
         // A suite of given files: no package and no proc-macro runner, so no body sources.
         let made = Self::make_from(names, frame, user, left_out, Starts::Tests(&roots), None, alloc).map_err(SuiteError::Program)?;
         let program = made.program;
-        let mut rows: AVec<'a, SuiteRow<'r>> = AVec::with_capacity_in(listed.len(), alloc);
+        let mut rows = with alloc = alloc { Covariant::new(CapVec::with_capacity(listed.len()), alloc) };
         let mut root = 0usize;
         for &(i, bench) in listed.iter() {
             let row = tests.row(i).map_err(SuiteError::Record)?.ok_or(SuiteError::Record(TestsRecordError::Row { row: i, what: "a row inside the count" }))?;
@@ -176,7 +176,9 @@ impl<'n> Front2Program<'n> {
                     },
                 }
             };
-            rows.push(SuiteRow { path: row.path, test, ignore: row.ignore, should_panic: row.should_panic, entry });
+            with alloc = alloc {
+                rows.push(SuiteRow { path: row.path, test, ignore: row.ignore, should_panic: row.should_panic, entry });
+            }
         }
         let mut nodes = with alloc = alloc {
             let mut nodes = Covariant::new(CapVec::with_capacity(program.edges.len() * 2 + 1), alloc);
@@ -203,7 +205,7 @@ impl<'n> Front2Program<'n> {
 impl<'n, 'r, 'a> Suite<'n, 'r, 'a> {
     /// The roots of row `row`'s entry: the test fn, and the `report` fn for a report shim.
     fn roots_of(&self, row: usize) -> Option<(ItemKey, Option<ItemKey>)> {
-        let r = self.rows.get(row)?;
+        let r = self.rows.as_slice().get(row)?;
         Some(match r.entry {
             Ok(SuiteEntry::Report { report, .. }) => (r.test, Some(self.program.fns[report].key)),
             _ => (r.test, None),
@@ -247,13 +249,13 @@ impl<'n, 'r, 'a> Suite<'n, 'r, 'a> {
                 }
             }
         }
-        let mut fns: AVec<'b, ItemKey> = AVec::new_in(alloc);
+        let mut fns = Covariant::new(CapVec::new(), alloc);
         let mut h = blaze_ids::Hasher::new(REACH_DOMAIN);
         for (i, &k) in self.nodes.iter().enumerate() {
             if k == AMBIENT || seen[i / 64] & (1u64 << (i % 64)) == 0 {
                 continue;
             }
-            fns.push(k);
+            with alloc = alloc { fns.push(k); }
             h.part(&k.0.to_be_bytes());
             match self.codes.binary_search_by(|(c, _)| c.cmp(&k)) {
                 Ok(at) => h.part(&self.codes[at].1.0),

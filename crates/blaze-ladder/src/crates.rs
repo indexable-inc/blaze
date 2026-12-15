@@ -16,7 +16,7 @@ use core::fmt;
 use blaze_fetch::{FileBytes, PackView};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_mem::{Arena, Frame, Tag};
-use blaze_own::{AVec, Alloc, Bump, Erased};
+use blaze_own::{Alloc, Bump, Erased};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, Names, NamesError, SourceTexts, resolve_crates};
 use blaze_scope::task::{Par, Scratch, Serial};
@@ -493,7 +493,8 @@ impl ScratchSerial {
 }
 
 impl Par for ScratchSerial {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // blaze_scope::task::Par fixes the caller-owned output type, including its allocator.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 

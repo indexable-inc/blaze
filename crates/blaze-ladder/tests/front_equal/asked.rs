@@ -28,7 +28,9 @@ use blaze_ladder::front2::const_at::{ConstAtWhy, ConstNeed};
 use blaze_ladder::front2::start::RustStart;
 use blaze_ladder::run::{ClosureTable, RunError};
 use blaze_ladder::seam::{CheckedBodies, FnFacts, FrontEnd, LangRefusal, PositionGap, SeamData, SeamRecipe};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_ladder::Covariant;
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 use blaze_typeck::{Adt, Checked, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Name, PTy, PTys, PatId, PortableTys, ResolveError};
 
 use super::shown;
@@ -37,28 +39,27 @@ const WRITES: &str = "an answer writes into the test's frame";
 
 /// One question and the answer it was given.
 pub struct Entry<'a> {
-    pub question: AString<'a>,
-    pub answer: AString<'a>,
+    pub question: Covariant<'a, String>,
+    pub answer: Covariant<'a, String>,
 }
 
 /// `inner` answering, every answer logged.
 pub struct Asked<'a, P> {
     pub inner: P,
-    log: RefCell<AVec<'a, Entry<'a>>>,
+    log: RefCell<Covariant<'a, Vec<Entry<'a>>>>,
     plant: Option<ItemKey>,
     /// The first fn `fn_abi` answered `Some` for: the control's key.
     first_abi: Cell<Option<ItemKey>>,
-    a: Alloc<'a>,
 }
 
 impl<'a, P: FrontEnd> Asked<'a, P> {
     pub fn new(inner: P, plant: Option<ItemKey>, a: Alloc<'a>) -> Asked<'a, P> {
-        Asked { inner, log: RefCell::new(AVec::new_in(a)), plant, first_abi: Cell::new(None), a }
+        Asked { inner, log: RefCell::new(Covariant::new(Vec::new(), a)), plant, first_abi: Cell::new(None) }
     }
 
     /// Every question asked, in the order asked.
-    pub fn log(&self) -> Ref<'_, AVec<'a, Entry<'a>>> {
-        self.log.borrow()
+    pub fn log(&self) -> Ref<'_, [Entry<'a>]> {
+        Ref::map(self.log.borrow(), |entries| entries.as_slice())
     }
 
     pub fn first_abi(&self) -> Option<ItemKey> {
@@ -66,20 +67,24 @@ impl<'a, P: FrontEnd> Asked<'a, P> {
     }
 
     /// A question the walk's maker asks outside the seam (front_equal/over.rs: a static's value).
-    pub fn note(&self, question: Arguments<'_>, answer: impl FnOnce(&mut AString<'a>) -> core::fmt::Result) {
-        let mut q = AString::new_in(self.a);
+    pub fn note(&self, question: Arguments<'_>, answer: impl FnOnce(&mut Covariant<'a, String>) -> core::fmt::Result) {
+        let mut q = self.text();
         q.write_fmt(question).expect(WRITES);
-        let mut o = AString::new_in(self.a);
+        let mut o = self.text();
         answer(&mut o).expect(WRITES);
-        self.log.borrow_mut().push(Entry { question: q, answer: o });
+        self.push(q, o);
     }
 
-    fn text(&self) -> AString<'a> {
-        AString::new_in(self.a)
+    fn text(&self) -> Covariant<'a, String> {
+        Covariant::new(String::new(), self.log.borrow().get().1)
     }
 
-    fn push(&self, question: AString<'a>, answer: AString<'a>) {
-        self.log.borrow_mut().push(Entry { question, answer });
+    fn push(&self, question: Covariant<'a, String>, answer: Covariant<'a, String>) {
+        let mut log = self.log.borrow_mut();
+        let alloc = log.get().1;
+        with alloc = alloc {
+            log.push(Entry { question, answer });
+        }
     }
 
     fn key_of(&self, i: usize) -> ItemKey {
@@ -88,7 +93,7 @@ impl<'a, P: FrontEnd> Asked<'a, P> {
 }
 
 /// A ground list's answer: the item and its arguments as trees.
-fn instance(o: &mut AString<'_>, ground: &PortableTys<'_>, item: ItemKey, args: List) -> core::fmt::Result {
+fn instance(o: &mut impl core::fmt::Write, ground: &PortableTys<'_>, item: ItemKey, args: List) -> core::fmt::Result {
     write!(o, "{item:?}<")?;
     shown::args(o, ground.view(), args)?;
     o.write_str(">")
@@ -483,7 +488,7 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         let mut q = self.text();
         write!(q, "const_at {need:?} <").expect(WRITES);
         shown::types(&mut q, from, args).expect(WRITES);
-        q.push_str(">");
+        q.write_str(">").expect(WRITES);
         let r = self.inner.const_at(need, from, args, build);
         let mut o = self.text();
         match &r {
@@ -591,7 +596,7 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         let mut q = self.text();
         write!(q, "normalize <{trait_:?}>::{name:?} <").expect(WRITES);
         shown::types(&mut q, ground.view(), args).expect(WRITES);
-        q.push_str(">");
+        q.write_str(">").expect(WRITES);
         let r = self.inner.normalize(trait_, name, args, ground);
         let mut o = self.text();
         match &r {

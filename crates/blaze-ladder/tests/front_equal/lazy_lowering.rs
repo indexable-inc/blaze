@@ -1,12 +1,13 @@
 //! Included by make_one's library tests so the old lowering strategy stays test-only.
 
+use crate::body_ids::EntryBuffer;
 use core::fmt::Write;
 use std::collections::HashSet;
 
 use blaze_build::{OverflowChecks, Panic, UbChecks};
 use blaze_emit::{Isa, Os};
 use blaze_mem::{Frame, tag::Tag};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_scope::resolve::Names;
 use blaze_typeck::{ItemKey, LangItem, List, PNode, PTy, PTys, PortableTys, Stmt, UintTy};
 
@@ -19,7 +20,7 @@ use crate::refusal::SourceFile;
 use crate::run::NewFront;
 use crate::run::make_one::{CheckCount, LoweringCounts, MakerState, SecondCheck, make_instance};
 use crate::seam::FrontEnd;
-use crate::symbols::{decode_instance, encode_instance};
+use crate::symbols::{decode_instance, encode_instance_into};
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
@@ -70,8 +71,8 @@ impl<'n> Side<'n> {
         Self { program, state, checks: CheckCount::default() }
     }
 
-    fn make(&mut self, item: ItemKey, name: &[u8], alloc: Alloc<'static>) -> AVec<'static, u8> {
-        let mut bytes = AVec::new_in(alloc);
+    fn make(&mut self, item: ItemKey, name: &[u8], alloc: Alloc<'static>) -> EntryBuffer<'static> {
+        let mut bytes = EntryBuffer::new(blaze_own::cap::Vec::new(), alloc);
         make_instance(&mut self.program, &mut SecondCheck, &mut self.state, &mut self.checks, item, name, &mut bytes)
             .unwrap_or_else(|e| panic!("make instance {item:?}: {e}"));
         bytes
@@ -98,8 +99,10 @@ fn with_programs(files: &[SourceFile<'_>], compare: impl for<'n> FnOnce(&'n Name
 }
 
 fn walk_equal(new: &mut Side<'_>, old: &mut Side<'_>, entry: ItemKey, limit: usize, alloc: Alloc<'static>) -> HashSet<(ItemKey, Vec<u8>)> {
-    let mut main_name = AVec::new_in(alloc);
-    encode_instance(entry, List::EMPTY, PTys::EMPTY, alloc, &mut main_name).unwrap();
+    let mut main_name = EntryBuffer::new(blaze_own::cap::Vec::new(), alloc);
+    with alloc = alloc {
+        encode_instance_into(entry, List::EMPTY, PTys::EMPTY, &mut main_name).unwrap();
+    }
     let mut todo = vec![(entry, main_name.to_vec())];
     let mut seen = HashSet::new();
     while let Some((item, name)) = todo.pop() {
@@ -134,7 +137,7 @@ fn compare_call_graph(shape: Shape, n: usize, entry: ItemKey, new: &mut Side<'_>
     let i = new.program.entry().unwrap();
     let (body, _) = new.program.function(i).body.unwrap();
     let tys = new.program.body_types(i);
-    let pair = body.stmts.iter().find_map(|s| match s { Stmt::Let { ty, .. } => *ty, _ => None }).unwrap();
+    let pair = body.stmts.iter().find_map(|s| match s { Stmt::Let { ty, .. } => *ty, Stmt::Expr { .. } | Stmt::Item => None }).unwrap();
     let PNode::Tuple(fields) = tys.node(pair).unwrap() else { panic!("main's annotated local is a tuple") };
     let [a, b] = tys.list(fields).unwrap() else { panic!("the tuple has two fields") };
     assert_eq!(tys.node(*a).unwrap(), PNode::Uint(UintTy::U8));
@@ -259,7 +262,7 @@ pub extern "C" fn main() -> u32 {
             let (body, _) = new.program.function(i).body.unwrap();
             let ty = body.stmts.iter().find_map(|stmt| match *stmt {
                 Stmt::Let { ty: Some(t), .. } if pair_fields(types, t) == Some(fields) => Some(t),
-                _ => None,
+                Stmt::Let { .. } | Stmt::Expr { .. } | Stmt::Item => None,
             }).expect("the written pair in its owner's table");
             let heads = new.program.types();
             assert!(ty.0 as usize >= types.base_len() && (ty.0 as usize) < heads.len(), "a later head must occupy {owner:?}'s tuple index");

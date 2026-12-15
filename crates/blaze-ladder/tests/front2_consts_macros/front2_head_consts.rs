@@ -30,6 +30,8 @@
 //! tests/front2_const_open.rs does. NOT RUN by the writer (a write-only lane, uncompiled).
 
 
+use blaze_ladder::Covariant;
+use blaze_own::cap::Vec as CapVec;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::Front2;
 use blaze_ladder::front2::body::{BodyError, lower_fn};
@@ -119,9 +121,10 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
 /// a diagnostic of the program (`false`); a gap or a refusal ("not checked", "not lowered")
 /// fails both. No outcome may name the lost marks (the refusal of class (1)).
 fn expect(what: &str, got: &[(String, String)], clean: &[bool]) {
-    let mut lines = blaze_own::AVec::new_in(test_alloc());
+    let alloc = test_alloc();
+    let mut lines = Covariant::new(CapVec::new(), alloc);
     for (n, o) in got {
-        lines.push(format!("{what}: {n}: {o}"));
+        with alloc = alloc { lines.push(format!("{what}: {n}: {o}")); }
     }
     for l in &lines {
         println!("{l}");
@@ -831,8 +834,8 @@ fn moving_module_across_path_files_invalidates_file_macro_head_const_key() {
         fn read_data(&self, _: usize, _: &str, _: &str) -> Option<&[u8]> { None }
         fn env(&self, _: usize, _: &str) -> Result<Option<&str>, blaze_expand::HostError> { Ok(None) }
         fn folder(&self, _: usize) -> Option<&str> { None }
-        fn shown_file<'b>(&self, _: usize, path: &str, alloc: Alloc<'b>) -> Option<blaze_own::AString<'b>> {
-            Some(blaze_own::AString::from_str_in(path, alloc))
+        fn shown_file<'b>(&self, _: usize, path: &str, alloc: Alloc<'b>) -> Option<blaze_ladder::Covariant<'b, blaze_own::cap::String>> {
+            Some(with alloc = alloc { blaze_ladder::Covariant::new(blaze_own::cap::String::from_str(path), alloc) })
         }
         fn script_file(&self, _: usize, _: &str) -> Option<Result<Option<&[u8]>, blaze_expand::HostError>> { None }
         fn run_proc_macro<'b>(&self, _: usize, _: &blaze_expand::MacroDefinition<'_>, _: blaze_expand::ProcCall<'_>, _: Alloc<'b>) -> Result<blaze_expand::Produced<'b>, blaze_expand::HostError> {
@@ -1351,9 +1354,9 @@ fn main() {}
             .expect("seeded impl preds")
             .clauses
             .iter()
-            .find_map(|c| match *c {
-                PClause::Const { cond, .. } => Some(cond),
-                _ => None,
+            .find_map(|c| {
+                let PClause::Const { cond, .. } = *c else { return None };
+                Some(cond)
             })
             .expect("PClause::Const");
         let prepared = Prepares::new_in(blaze_own::testing::bump());
@@ -1442,9 +1445,7 @@ fn main() {}
     seeded
         .file_heads(Want::Head(cfg), [(HeadAt::Fn(dk), blaze_own::Box::into_inner(decoded))])
         .unwrap_or_else(|e| panic!("file_heads dk: {e}"));
-    let mut seeded_defaults = blaze_own::AVec::new_in(alloc);
-    seeded_defaults.push(Some(dk));
-    seeded.field_defaults.insert(rk, seeded_defaults);
+    seeded.field_defaults.insert(rk, blaze_own::Vec::from_array_in([Some(dk)], alloc));
     let (mut buckets, mut consts) = (None, Consts::default());
     let mut r = Records { names: &names, index: &front.index, store: &mut seeded, keys: &mut seeded_keys, buckets: &mut buckets, consts: None, order: BuildOrder::AsAsked };
     let val = consts.value(&mut r, prepared, dk).unwrap_or_else(|e| panic!("eval seeded structural record default: {e}"));
@@ -1559,7 +1560,7 @@ fn main() {}
     let sized = front.index.lang("sized");
     let mut store = Store::new(sized, &frame, alloc);
     let (mut buckets, mut consts) = (None, Consts::default());
-    let mut got = blaze_own::AVec::new_in(alloc);
+    let mut got = Covariant::new(CapVec::new(), alloc);
     for &n in &["ok_all", "bad_len"] {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, alloc).unwrap_or_else(|e| panic!("`{n}`: {e}"));
         let k = found.whole(1).unwrap_or_else(|| panic!("`{n}` not named")).key;
@@ -1588,7 +1589,7 @@ fn main() {}
                 }
             }
         };
-        got.push((n.to_string(), outcome));
+        with alloc = alloc { got.push((n.to_string(), outcome)); }
     }
     expect("exported macro $crate field default + where const", &got, &[true, false]);
 
@@ -1624,9 +1625,9 @@ fn main() {}
         .expect("MacroS impl preds")
         .clauses
         .iter()
-        .find_map(|c| match *c {
-            PClause::Const { cond, .. } => Some(cond),
-            _ => None,
+        .find_map(|c| {
+            let PClause::Const { cond, .. } = *c else { return None };
+            Some(cond)
         })
         .expect("MacroS where const");
     let (mut buckets, mut consts) = (None, Consts::default());
@@ -1731,7 +1732,7 @@ fn main() {}
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
     let (mut buckets, mut consts) = (None, Consts::default());
-    let mut got = blaze_own::AVec::new_in(alloc);
+    let mut got = Covariant::new(CapVec::new(), alloc);
     for &n in &["self_ok", "self_bad", "tag_ok", "tag_bad"] {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, alloc).unwrap_or_else(|e| panic!("`{n}`: {e}"));
         let k = found.whole(1).unwrap_or_else(|| panic!("`{n}` not named")).key;
@@ -1760,7 +1761,7 @@ fn main() {}
                 }
             }
         };
-        got.push((n.to_string(), outcome));
+        with alloc = alloc { got.push((n.to_string(), outcome)); }
     }
     expect("inherent const + $crate hygiene", &got, &[true, false, true, false]);
 }
@@ -1888,28 +1889,26 @@ fn main() {}
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
     let user: &'static UserCrate<'static> = leak(UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files, edition, panic: blaze_build::Panic::Unwind }, alloc);
     let inputs: &'static Inputs<'static> = leak(Inputs::new(user, tc).unwrap_or_else(|e| panic!("the crates: {e}")), alloc);
-    let mut crates = blaze_own::AVec::new_in(alloc);
-    for c in inputs.crates() {
-        crates.push(c);
-    }
-    let crates: &'static [blaze_scope::resolve::CrateInput<'static>] = crates.leak_static();
+    let crates = bump.alloc_slice_copy(&inputs.crates());
     let solved: &'static blaze_scope::resolve::Names<'static> = leak(inputs.resolve(crates, bump).unwrap_or_else(|e| panic!("resolve_crates: {e}")), alloc);
 
-    let mut loaded = blaze_own::AVec::new_in(alloc);
-    let mut crate_keys = blaze_own::AVec::new_in(alloc);
-    let mut crate_names = blaze_own::AVec::new_in(alloc);
+    let mut loaded = Covariant::new(CapVec::new(), alloc);
+    let mut crate_keys = Covariant::new(CapVec::new(), alloc);
+    let mut crate_names = Covariant::new(CapVec::new(), alloc);
     for i in 0..solved.crates().len() {
         let k = solved.krate(i);
         let nb = aligned(&encode_names(blaze_own::Arena::of(bump), k).expect("encode names"), bump);
         let ib = aligned(&encode_items(k, alloc).expect("encode items"), bump);
-        loaded.push((nb, ib));
-        crate_keys.push(k.key);
-        crate_names.push(k.name);
+        with alloc = alloc {
+            loaded.push((nb, ib));
+            crate_keys.push(k.key);
+            crate_names.push(k.name);
+        }
     }
-    let load: &'static SolvedLoad<'static> = leak(SolvedLoad { solved, records: loaded.leak_static() }, alloc);
+    let load: &'static SolvedLoad<'static> = leak(SolvedLoad { solved, records: bump.alloc_slice_copy(&loaded) }, alloc);
     let rec_frame: &'static blaze_mem::Frame = leak(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("rec frame"), alloc);
-    let log: &'static Log<'static> = leak(Log::new(crate_names.leak_static(), alloc), alloc);
-    let records: &'static SourceRecords<'static> = leak(SourceRecords::new(crate_keys.leak_static(), load, log, rec_frame, alloc), alloc);
+    let log: &'static Log<'static> = leak(Log::new(bump.alloc_slice_copy(&crate_names), alloc), alloc);
+    let records: &'static SourceRecords<'static> = leak(SourceRecords::new(bump.alloc_slice_copy(&crate_keys), load, log, rec_frame, alloc), alloc);
 
     let line_impl = solved.krate(0).tables.impls.iter().find(|i| i.header.contains("LineEnum")).expect("line impl").key;
     let plain_impl = solved.krate(0).tables.impls.iter().find(|i| i.header.contains("PlainTr")).expect("plain impl").key;
@@ -1925,7 +1924,7 @@ fn main() {}
     let front = Front2::new(solved, frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let sized = front.index.lang("sized");
 
-    let mut results = blaze_own::AVec::new_in(alloc);
+    let mut results = Covariant::new(CapVec::new(), alloc);
     for want in [Want::Impl(line_impl), Want::Adt(line_opts), Want::Impl(plain_impl)] {
         let rec = Recorder::new(RecorderOpts { alloc });
         {
@@ -1945,17 +1944,17 @@ fn main() {}
             });
             let _ = source.cell(want).unwrap_or_else(|e| panic!("freeze {want:?}: {e}"));
         }
-        results.push(rec.finish().expect("recorder finish"));
+        with alloc = alloc { results.push(rec.finish().expect("recorder finish")); }
     }
 
     let line_impl_reads = &results[0];
     assert!(
-        line_impl_reads.scan_for(&TableRead::File { krate: prefix, file: 0 }).is_some(),
+        line_impl_reads.contains(&TableRead::File { krate: prefix, file: 0 }),
         "impl with `where const {{ line!() }}` must record TableRead::File for invalidation: {line_impl_reads:?}"
     );
     let line_opts_reads = &results[1];
     assert!(
-        line_opts_reads.scan_for(&TableRead::File { krate: prefix, file: 0 }).is_some(),
+        line_opts_reads.contains(&TableRead::File { krate: prefix, file: 0 }),
         "ADT with `line!()` field default must record TableRead::File for invalidation: {line_opts_reads:?}"
     );
     let plain_impl_reads = &results[2];
@@ -2042,7 +2041,7 @@ fn main() {}
     let impl_bad_k = front.keys.member(blaze_ladder::front2::keys::checker_of(impl_key), blaze_ladder::front2::keys::MemberKind::Fn, "impl_bad").expect("impl_bad key");
     let trait_ok_k = front.keys.member(blaze_ladder::front2::keys::checker_of(trait_key), blaze_ladder::front2::keys::MemberKind::Fn, "trait_ok").expect("trait_ok key");
 
-    let mut got = blaze_own::AVec::new_in(alloc);
+    let mut got = Covariant::new(CapVec::new(), alloc);
     for &(name, k) in &[("S::impl_ok", impl_ok_k), ("S::impl_bad", impl_bad_k), ("Tr::trait_ok", trait_ok_k)] {
         let body = blaze_ladder::front2::body::lower_member(&names, prepared, &mut front.keys, &mut store, k).unwrap_or_else(|e| panic!("lower {name}: {e}"));
         let view = body.lowered.view();
@@ -2055,16 +2054,16 @@ fn main() {}
             Err(CheckFail::Diags { diags, .. }) => format!("diags {diags:?}"),
             Err(e) => format!("not checked: {e}"),
         };
-        got.push((name.to_string(), outcome));
+        with alloc = alloc { got.push((name.to_string(), outcome)); }
     }
     expect("record defaults in impl/trait method bodies", &got, &[true, false, true]);
 
     // Also evaluate the registered default constants directly to confirm `size_of::<Enum>() == 2`
     // (not just type-checked without running the constant evaluator).
-    let mut default_keys = blaze_own::AVec::new_in(alloc);
+    let mut default_keys = Covariant::new(CapVec::new(), alloc);
     for (_, ds) in store.field_defaults.iter() {
         if let Some(Some(dk)) = ds.first() {
-            default_keys.push(*dk);
+            with alloc = alloc { default_keys.push(*dk); }
         }
     }
     assert!(default_keys.len() >= 2, "expected distinct scoped record field_defaults for impl and trait method bodies");
@@ -2287,7 +2286,7 @@ fn main() {}
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
     let (mut buckets, mut consts) = (None, Consts::default());
-    let mut got = blaze_own::AVec::new_in(alloc);
+    let mut got = Covariant::new(CapVec::new(), alloc);
     for &n in &["ok_len", "bad_len"] {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, alloc).unwrap_or_else(|e| panic!("`{n}`: {e}"));
         let k = found.whole(1).unwrap_or_else(|| panic!("`{n}` not named")).key;
@@ -2316,7 +2315,7 @@ fn main() {}
                 }
             }
         };
-        got.push((n.to_string(), outcome));
+        with alloc = alloc { got.push((n.to_string(), outcome)); }
     }
     expect("nested inherent const inside qpath const", &got, &[true, false]);
 }
@@ -2775,13 +2774,11 @@ fn main() {}
         let view = body.lowered.view();
         let spell = Spelling::of(&view).unwrap_or_else(|e| panic!("spell {segs:?}: {e:?}"));
         let scope = body.scope(&spell);
-        let picked: blaze_own::AVec<'_, blaze_typeck::ItemKey> = {
+        let picked = {
             let mut r = Records { names: &names, index: &front.index, store: &mut store, keys: &mut keys, buckets: &mut buckets, consts: Some((&mut consts, prepared)), order: BuildOrder::AsAsked };
             let done = check_body(&mut r, &body, &scope).unwrap_or_else(|e| panic!("check {segs:?}: {e}"));
             assert!(done.diags.is_empty(), "{segs:?} diags: {:?}", done.diags);
-            let mut out = blaze_own::AVec::new_in(alloc);
-            out.extend_from_slice(done.default_fields.column::<2>());
-            out
+            with alloc = alloc { Covariant::new(CapVec::from_slice(done.default_fields.column::<2>()), alloc) }
         };
         assert_eq!(picked.len(), 2, "{segs:?} must record 2 distinct default_fields entries");
         assert_ne!(picked[0], picked[1], "{segs:?} must not collapse a::Rec and b::Rec onto one default key");
@@ -2800,13 +2797,11 @@ fn main() {}
         let view = body.lowered.view();
         let spell = Spelling::of(&view).unwrap_or_else(|e| panic!("spell {segs:?}: {e:?}"));
         let scope = body.scope(&spell);
-        let picked: blaze_own::AVec<'_, blaze_typeck::ItemKey> = {
+        let picked = {
             let mut r = Records { names: &names, index: &front.index, store: &mut store, keys: &mut keys, buckets: &mut buckets, consts: Some((&mut consts, prepared)), order: BuildOrder::AsAsked };
             let done = check_body(&mut r, &body, &scope).unwrap_or_else(|e| panic!("check {segs:?}: {e}"));
             assert!(done.diags.is_empty(), "{segs:?} diags: {:?}", done.diags);
-            let mut out = blaze_own::AVec::new_in(alloc);
-            out.extend_from_slice(done.default_fields.column::<2>());
-            out
+            with alloc = alloc { Covariant::new(CapVec::from_slice(done.default_fields.column::<2>()), alloc) }
         };
         assert_eq!(picked.len(), 80, "both 40-arm matches must record all 80 default_fields entries");
         let mut r2 = Records { names: &names, index: &front.index, store: &mut store, keys: &mut keys, buckets: &mut buckets, consts: None, order: BuildOrder::AsAsked };
@@ -2948,9 +2943,7 @@ fn main() {}
     direct
         .file_heads(Want::Adt(opts_after), [(HeadAt::Fn(dk_before), blaze_own::Box::into_inner(decoded))])
         .unwrap_or_else(|e| panic!("file_heads: {e}"));
-    let mut stale_defaults = blaze_own::AVec::new_in(alloc);
-    stale_defaults.push(Some(dk_before));
-    direct.field_defaults.insert(checker_of(opts_after), stale_defaults);
+    direct.field_defaults.insert(checker_of(opts_after), blaze_own::Vec::from_array_in([Some(dk_before)], alloc));
     assert!(
         blaze_ladder::front2::body::lower_member(&names_after, prepared, &mut direct_keys, &mut direct, dk_before).is_err(),
         "lower_member must refuse stale field default key after blank-line shift"
@@ -3069,7 +3062,7 @@ fn main() {}
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
     let (mut buckets, mut consts) = (None, Consts::default());
-    let mut got = blaze_own::AVec::new_in(alloc);
+    let mut got = Covariant::new(CapVec::new(), alloc);
     for &n in &["alias_ok", "alias_bad", "ret_ok", "ret_bad", "gen_ret_ok", "gen_ret_bad"] {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, alloc).unwrap_or_else(|e| panic!("`{n}`: {e}"));
         let k = found.whole(1).unwrap_or_else(|| panic!("`{n}` not named")).key;
@@ -3098,7 +3091,7 @@ fn main() {}
                 }
             }
         };
-        got.push((n.to_string(), outcome));
+        with alloc = alloc { got.push((n.to_string(), outcome)); }
     }
     expect("cross-crate type macro with $crate hygiene and local enum", &got, &[true, false, true, false, true, false]);
 }
@@ -3281,8 +3274,8 @@ fn main() {}
         ("gen_both_ok", true),
         ("gen_both_bad", false),
     ];
-    let mut got = blaze_own::AVec::new_in(alloc);
-    let mut wants = blaze_own::AVec::new_in(alloc);
+    let mut got = Covariant::new(CapVec::new(), alloc);
+    let mut wants = Covariant::new(CapVec::new(), alloc);
     for &(n, want) in &cases {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, alloc).unwrap_or_else(|e| panic!("`{n}`: {e}"));
         let k = found.whole(1).unwrap_or_else(|| panic!("`{n}` not named")).key;
@@ -3311,8 +3304,10 @@ fn main() {}
                 }
             }
         };
-        got.push((n.to_string(), outcome));
-        wants.push(want);
+        with alloc = alloc {
+            got.push((n.to_string(), outcome));
+            wants.push(want);
+        }
     }
     expect("outer path wrapping type macro with $crate marks", &got, &wants);
 }

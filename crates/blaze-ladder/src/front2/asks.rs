@@ -29,12 +29,13 @@ use core::fmt::Write as _;
 use blaze_ask::{AskError, After, Asked, Asker, AskerOpts, Board, Counts, Detail, Fact, GateSet, Given, Maker, Need, Plant, Step, Subject};
 use blaze_core::claim_table::{ClaimError, TaskId};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
 
 use super::heads::{Seeded, Store, Want};
 use super::keys::Keys;
 use super::tables::seeds::HeadSeed;
+use crate::guarded::Covariant;
 
 /// How a seeded store's world meets a head it lacks: THE seam of D161 step 3 (rule 78).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,15 +287,15 @@ fn refused_why(error: &AskError<Alloc<'static>>) -> &'static str {
 /// materialized as its [`GateSet`].
 pub enum Gate {
     Off,
-    Collecting(AVec<'static, tc::Question>),
-    Deferred(AVec<'static, tc::Question>),
+    Collecting(Covariant<'static, Vec<tc::Question>>),
+    Deferred(Covariant<'static, Vec<tc::Question>>),
     Set(GateSet<Alloc<'static>>),
 }
 
 impl Gate {
     /// A body's check starts: its gate collects the prefetch (round 0, before the walk).
     pub fn start(&mut self, alloc: Alloc<'static>) {
-        *self = Gate::Collecting(AVec::new_in(alloc));
+        *self = Gate::Collecting(Covariant::new(Vec::new(), alloc));
     }
 
     /// The prefetch's questions, while collecting (a later round's prefetch of its hints is
@@ -302,7 +303,7 @@ impl Gate {
     /// and hashed into [`Need`]s if a round actually ends in `Outcome::Need` ([`Self::materialize`]).
     pub fn note(&mut self, questions: &[tc::Question]) {
         if let Gate::Collecting(qs) = self {
-            qs.extend_from_slice(questions);
+            with alloc = qs.get().1 { qs.extend_from_slice(questions); }
         }
     }
 

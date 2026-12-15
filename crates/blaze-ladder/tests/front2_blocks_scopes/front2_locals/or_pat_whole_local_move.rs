@@ -79,18 +79,12 @@ fn consume_probe(p: Probe) -> u8 {
 }
 "#;
 
-fn run(rest: &str) -> Result<u8, blaze_own::String<blaze_own::SharedAlloc<'static>>> {
-    let alloc = blaze_own::testing::heap().shared();
-    let mut text = blaze_own::String::new_in(alloc);
-    text.push_str(HEAD);
-    text.push_str(rest);
+fn run(rest: &str) -> Result<u8, blaze_ladder::Covariant<'static, blaze_own::cap::String>> {
+    let heap = blaze_own::testing::heap();
+    let text = blaze_ladder::format_covariant(heap.alloc(), format_args!("{HEAD}{rest}"));
     let files = [SourceFile { path: "src/main.rs", text: text.as_str() }, SourceFile { path: "src/prelude.rs", text: PRELUDE }];
-    blaze_ladder::run::run(&files, "src/main.rs", None, NEW, alloc).map_err(|e| {
-        use core::fmt::Write as _;
-        let mut out = blaze_own::String::new_in(alloc);
-        let _ = write!(&mut out, "{e}");
-        out
-    })
+    blaze_ladder::run::run(&files, "src/main.rs", None, NEW, heap.shared())
+        .map_err(|e| blaze_ladder::format_covariant(heap.alloc(), format_args!("{e}")))
 }
 
 /// `match item { item @ Item::A(_) | item @ Item::B(_) => ..., Item::C(y, _) => ... }`

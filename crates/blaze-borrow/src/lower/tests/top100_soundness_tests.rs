@@ -11,7 +11,7 @@
 //!    `ExProj` equalities and transitive supertrait `'static` on associated items, with strict
 //!    negative controls for unproven `'static` / unrelated lifetimes.
 
-use blaze_own::AVec;
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{ItemKey, LangItem, Mutbl, Name, PNode, PTy};
 
@@ -19,60 +19,83 @@ use crate::lower::{
     AdtFacts, CallBounds, CalleeFacts, Facts, FieldLead, FieldRegion, Form, InstCopy, MalformedWhy,
     NoRegions, OneRuleWhy, Plant, Refusal, Region, RegionFacts, Requirement, Shape, Ties, Variance,
 };
-use super::region_fixture::{self, Decls, FnHead, ImplHead, P0, P1, P2, Run, alloc};
+use super::region_fixture::{self, Decls, FnHead, ImplHead, P0, P1, P2, Run, alloc as test_alloc};
 
 const P3: Region = Region::Param(3);
 
 /// One shared `Facts` implementation across all four Wave 14B test suites so `Lower<Top100World, _>`
 /// monomorphizes once.
 struct Top100World {
-    adts: AVec<'static, (ItemKey, AdtFacts)>,
-    deref_impls: AVec<'static, (ItemKey, ItemKey)>,
-    copy_args_none: AVec<'static, ItemKey>,
+    adts: Vec<(ItemKey, AdtFacts)>,
+    deref_impls: Vec<(ItemKey, ItemKey)>,
+    copy_args_none: Vec<ItemKey>,
     inst_copy: Option<InstCopy<'static>>,
     inst_drop: Option<bool>,
-    field_counts: AVec<'static, (ItemKey, u32)>,
-    variant_field_counts: AVec<'static, (ItemKey, u32, u32)>,
-    assoc_items: AVec<'static, (ItemKey, Name, ItemKey)>,
-    implied_params: AVec<'static, (u32, Region)>,
-    implied_regions: AVec<'static, (Region, Region)>,
+    field_counts: Vec<(ItemKey, u32)>,
+    variant_field_counts: Vec<(ItemKey, u32, u32)>,
+    assoc_items: Vec<(ItemKey, Name, ItemKey)>,
+    implied_params: Vec<(u32, Region)>,
+    implied_regions: Vec<(Region, Region)>,
     give_implied: bool,
-    variances: AVec<'static, (ItemKey, &'static [Variance])>,
-    c_variadics: AVec<'static, ItemKey>,
+    variances: Vec<(ItemKey, &'static [Variance])>,
+    c_variadics: Vec<ItemKey>,
     oti: Option<crate::lower::OwnerTraitImpl>,
-    fn_traits: AVec<'static, ItemKey>,
-    owner_trait_impls: AVec<'static, crate::lower::OwnerTraitImpl>,
-    trait_lts: AVec<'static, (ItemKey, u32)>,
-    alias_lts: AVec<'static, (ItemKey, Name, u32)>,
-    drop_args: AVec<'static, (ItemKey, &'static [bool])>,
+    fn_traits: Vec<ItemKey>,
+    owner_trait_impls: Vec<crate::lower::OwnerTraitImpl>,
+    trait_lts: Vec<(ItemKey, u32)>,
+    alias_lts: Vec<(ItemKey, Name, u32)>,
+    drop_args: Vec<(ItemKey, &'static [bool])>,
     from_trait: Option<ItemKey>,
 }
 
-impl Default for Top100World {
-    fn default() -> Self {
-        let a = alloc();
-        Self {
-            adts: AVec::new_in(a),
-            deref_impls: AVec::new_in(a),
-            copy_args_none: AVec::new_in(a),
-            inst_copy: None,
-            inst_drop: None,
-            field_counts: AVec::new_in(a),
-            variant_field_counts: AVec::new_in(a),
-            assoc_items: AVec::new_in(a),
-            implied_params: AVec::new_in(a),
-            implied_regions: AVec::new_in(a),
-            give_implied: false,
-            variances: AVec::new_in(a),
-            c_variadics: AVec::new_in(a),
-            oti: None,
-            fn_traits: AVec::new_in(a),
-            owner_trait_impls: AVec::new_in(a),
-            trait_lts: AVec::new_in(a),
-            alias_lts: AVec::new_in(a),
-            drop_args: AVec::new_in(a),
-            from_trait: None,
-        }
+impl Top100World {
+    fn guarded() -> LinearGuard<Self, fn(Self)> {
+        LinearGuard::new(
+            Self {
+                adts: Vec::new(),
+                deref_impls: Vec::new(),
+                copy_args_none: Vec::new(),
+                inst_copy: None,
+                inst_drop: None,
+                field_counts: Vec::new(),
+                variant_field_counts: Vec::new(),
+                assoc_items: Vec::new(),
+                implied_params: Vec::new(),
+                implied_regions: Vec::new(),
+                give_implied: false,
+                variances: Vec::new(),
+                c_variadics: Vec::new(),
+                oti: None,
+                fn_traits: Vec::new(),
+                owner_trait_impls: Vec::new(),
+                trait_lts: Vec::new(),
+                alias_lts: Vec::new(),
+                drop_args: Vec::new(),
+                from_trait: None,
+            },
+            |world| {
+                with alloc = test_alloc() { world.free(); }
+            },
+        )
+    }
+
+    #[blaze::consumes]
+    fn free(self) using alloc: Alloc<'_> {
+        self.adts.free();
+        self.deref_impls.free();
+        self.copy_args_none.free();
+        self.field_counts.free();
+        self.variant_field_counts.free();
+        self.assoc_items.free();
+        self.implied_params.free();
+        self.implied_regions.free();
+        self.variances.free();
+        self.c_variadics.free();
+        self.fn_traits.free();
+        self.owner_trait_impls.free();
+        self.trait_lts.free();
+        self.alias_lts.free();
+        self.drop_args.free();
     }
 }
 
@@ -339,16 +362,18 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
             }
         }
 
-        let mut world = Top100World::default();
-        world.adts.push((frame_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
-        world.adts.push((pin_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.adts.push((box_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.variances.push((s_k, &[]));
-        world.variances.push((frame_k, &[Variance::Co]));
-        world.variances.push((pin_k, &[Variance::Co]));
-        world.variances.push((box_k, &[Variance::Co, Variance::Co]));
-        world.deref_impls.push((pin_k, pin_deref));
-        world.deref_impls.push((box_k, box_deref));
+        let mut world = Top100World::guarded();
+        with alloc = test_alloc() {
+            world.adts.push((frame_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.adts.push((pin_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.adts.push((box_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.variances.push((s_k, &[]));
+            world.variances.push((frame_k, &[Variance::Co]));
+            world.variances.push((pin_k, &[Variance::Co]));
+            world.variances.push((box_k, &[Variance::Co, Variance::Co]));
+            world.deref_impls.push((pin_k, pin_deref));
+            world.deref_impls.push((box_k, box_deref));
+        }
 
         let mut b = Bb::new();
         let pp = b.param("p");
@@ -446,9 +471,11 @@ fn inst_copy_unknown_single_move_passes_and_invalid_copy_or_move_refuses_bound()
             }
         }
 
-        let mut world = Top100World::default();
-        world.adts.push((arr_k, AdtFacts { copy: true, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.copy_args_none.push(arr_k);
+        let mut world = Top100World::guarded();
+        with alloc = test_alloc() {
+            world.adts.push((arr_k, AdtFacts { copy: true, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.copy_args_none.push(arr_k);
+        }
         world.inst_copy = Some(InstCopy::Unknown);
         world.inst_drop = Some(false);
 
@@ -579,7 +606,7 @@ fn legacy_const_generics_call_strips_zero_slot_const_args_soundly() {
             }
         }
 
-        let world = Top100World::default();
+        let world = Top100World::guarded();
         let mut b = Bb::new();
         let root = match case {
             Case::NeonVgetOk => {
@@ -630,7 +657,7 @@ fn legacy_const_generics_call_strips_zero_slot_const_args_soundly() {
     let pf = b.path(&["plain"]);
     let c = b.call(pf, &[lv, lane]);
     let root = b.block(&[], Some(c));
-    let err = run_world(&fx, &b, caller, root, &Top100World::default(), &decls);
+    let err = run_world(&fx, &b, caller, root, &Top100World::guarded(), &decls);
     assert!(
         matches!(err, Err(Refusal { form: Form::OneRule { why: OneRuleWhy::Malformed { why: MalformedWhy::ValueArgs, .. }, .. }, .. })),
         "NEGATIVE: non-legacy arity mismatch must still refuse ValueArgs, got {err:?}"
@@ -775,12 +802,14 @@ fn ex_proj_adt_implied_outlives_and_assoc_supertrait_static_soundness() {
         decls.clause(need_static_val, 0, 0, p0, &[]);
         decls.type_outlives(need_static_val, 0, Region::Static);
 
-        let mut world = Top100World::default();
-        world.adts.push((guard_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
-        world.variances.push((guard_k, &[Variance::Co, Variance::Co, Variance::In]));
-        world.field_counts.push((guard_k, 1));
-        world.assoc_items.push((out_user_tr, Name::of("OutputSize"), out_assoc_item));
-        world.assoc_items.push((plain_user_tr, Name::of("Out"), plain_assoc_item));
+        let mut world = Top100World::guarded();
+        with alloc = test_alloc() {
+            world.adts.push((guard_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.variances.push((guard_k, &[Variance::Co, Variance::Co, Variance::In]));
+            world.field_counts.push((guard_k, 1));
+            world.assoc_items.push((out_user_tr, Name::of("OutputSize"), out_assoc_item));
+            world.assoc_items.push((plain_user_tr, Name::of("Out"), plain_assoc_item));
+        }
 
         match case {
             Case::WaitWhileUntilOk => {
@@ -788,28 +817,36 @@ fn ex_proj_adt_implied_outlives_and_assoc_supertrait_static_soundness() {
                 // the unnormalized head wrote `C::RawMutex`), exercising `adt_implied_param_bounds`
                 // + owner `ExProj` resolution even when `implied_given == true`.
                 world.give_implied = true;
-                world.implied_params.push((2, P1));
-                world.implied_regions.push((P1, P0));
+                with alloc = test_alloc() {
+                    world.implied_params.push((2, P1));
+                    world.implied_regions.push((P1, P0));
+                }
                 decls.func(caller, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[rmut_guard_until], output: unit, slots: &[P0, P1] });
                 decls.clause(caller, 0, 0, ex_proj_raw_mutex, &[]);
             }
             Case::WaitWhileUntilBadStatic => {
                 world.give_implied = true;
-                world.implied_params.push((2, P1));
-                world.implied_regions.push((P1, P0));
+                with alloc = test_alloc() {
+                    world.implied_params.push((2, P1));
+                    world.implied_regions.push((P1, P0));
+                }
                 decls.func(caller, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[rmut_guard_until, p0], output: unit, slots: &[P0, P1] });
                 decls.clause(caller, 0, 0, ex_proj_raw_mutex, &[]);
             }
             Case::WaitWhileOk => {
                 world.give_implied = true;
-                world.implied_params.push((1, P1));
-                world.implied_regions.push((P1, P0));
+                with alloc = test_alloc() {
+                    world.implied_params.push((1, P1));
+                    world.implied_regions.push((P1, P0));
+                }
                 decls.func(caller, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[rmut_guard_while], output: unit, slots: &[P0, P1] });
             }
             Case::WaitWhileBadStatic => {
                 world.give_implied = true;
-                world.implied_params.push((1, P1));
-                world.implied_regions.push((P1, P0));
+                with alloc = test_alloc() {
+                    world.implied_params.push((1, P1));
+                    world.implied_regions.push((P1, P0));
+                }
                 decls.func(caller, FnHead { lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[rmut_guard_while, c_raw_mutex_p0], output: unit, slots: &[P0, P1] });
             }
             Case::DigestOutputSizeOk => {
@@ -900,9 +937,11 @@ fn c_variadic_call_accepts_lifetime_bearing_trailing_args_soundly() {
         decls.func(syscall, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[i64t], output: i64t, slots: &[] });
         decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: i64t, slots: &[] });
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         if !matches!(case, Case::NonVariadicRefuses) {
-            world.c_variadics.push(syscall);
+            with alloc = test_alloc() {
+                world.c_variadics.push(syscall);
+            }
         }
 
         let mut b = Bb::new();
@@ -1035,13 +1074,15 @@ fn slice_index_exproj_get_avoids_param_outlives_unread_end_to_end() {
             }
         }
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         const INV: [Variance; 1] = [Variance::In];
-        world.variances.push((slice_ref_k, &INV));
-        world.adts.push((
-            slice_ref_k,
-            AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false },
-        ));
+        with alloc = test_alloc() {
+            world.variances.push((slice_ref_k, &INV));
+            world.adts.push((
+                slice_ref_k,
+                AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false },
+            ));
+        }
 
         let mut b = Bb::new();
         let ps = b.param("s");
@@ -1133,10 +1174,12 @@ fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
             }
         }
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
         const CO: [Variance; 1] = [Variance::Co];
-        world.variances.push((tc_k, &CO));
+        with alloc = test_alloc() {
+            world.variances.push((tc_k, &CO));
+        }
         if matches!(case, Case::WithOtiOk | Case::WithOtiBadLifetime) {
             world.oti = Some(crate::lower::OwnerTraitImpl {
                 imp: imp_tc,
@@ -1174,7 +1217,7 @@ fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
             selected: Selected::Generic,
         });
         c.selected.sort_by_key(|r| (r.expr, r.name.is_none()));
-        region_fixture::lower(&fx, &view, &mut c, &world, &decls, Plant::None)
+        region_fixture::lower(&fx, &view, &mut c, &*world, &decls, Plant::None)
     }
 
     let ok = run_case(Case::WithOtiOk).expect("POSITIVE: loose Generic row on alias must not shadow owner_trait_impl");
@@ -1256,14 +1299,16 @@ fn param_env_exproj_lays_visitor_value_regions_for_serde() {
             }
         }
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
         const CO: [Variance; 1] = [Variance::Co];
-        world.variances.push((content_k, &CO));
-        world.adts.push((
-            content_k,
-            AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false },
-        ));
+        with alloc = test_alloc() {
+            world.variances.push((content_k, &CO));
+            world.adts.push((
+                content_k,
+                AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false },
+            ));
+        }
 
         let mut b = Bb::new();
         let pc = b.param("c");
@@ -1286,7 +1331,7 @@ fn param_env_exproj_lays_visitor_value_regions_for_serde() {
             selected: Selected::ParamEnv { clause: 0 },
         });
         c.selected.sort_by_key(|r| (r.expr, r.name.is_none()));
-        region_fixture::lower(&fx, &view, &mut c, &world, &decls, Plant::None)
+        region_fixture::lower(&fx, &view, &mut c, &*world, &decls, Plant::None)
     }
 
     let ok = run_case(Case::MatchingDeOk).expect("POSITIVE: ParamEnv ExProj Visitor<'de, Value = Content<'de>> must lay 'de cleanly");
@@ -1500,7 +1545,7 @@ fn mut_empty_slice_index_promotion_and_non_empty_negative() {
         let idx = b.index(arr, rf);
         let r = b.borrow(Mutbl::Mut, idx);
         let root = b.block(&[], Some(r));
-        let world = Top100World::default();
+        let world = Top100World::guarded();
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
@@ -1574,12 +1619,14 @@ fn winnow_direct_match_fndef_and_multi_arm_enum_callable_soundness() {
             }
         }
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
-        world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.adts.push((infix_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: true, is_box: false }));
-        world.variant_field_counts.push((infix_k, 0, 2));
-        world.variant_field_counts.push((infix_k, 1, 2));
+        with alloc = test_alloc() {
+            world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.adts.push((infix_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: true, is_box: false }));
+            world.variant_field_counts.push((infix_k, 0, 2));
+            world.variant_field_counts.push((infix_k, 1, 2));
+        }
 
         let mut b = Bb::new();
         let root = match case {
@@ -1691,9 +1738,11 @@ fn prettyplease_reassigned_mut_fndef_local_soundness() {
         decls.func(need_static, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[rms], output: unit, slots: &[Region::Static] });
         decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
-        world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        with alloc = test_alloc() {
+            world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        }
 
         let mut b = Bb::new();
         let pmk = b.path(&["mk"]);
@@ -1731,7 +1780,7 @@ fn prettyplease_reassigned_mut_fndef_local_soundness() {
         };
         let mut view = b.view(caller, root);
         view.types = fx.t.view();
-        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+        region_fixture::run(&fx, &view, &*world, &decls, Plant::None)
     }
 
     let ok = run_case(Case::Ok).expect("POSITIVE: directly reassigned mut FnDef local lowers cleanly");
@@ -1815,13 +1864,15 @@ fn written_callable_box_dyn_and_turbofish_cast_soundness() {
         decls.func(cast_fn, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ptr_t], output: p0, slots: &[] });
         decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ptr_t], output: unit, slots: &[] });
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
-        world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.adts.push((box_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: true }));
-        world.drop_args.push((box_k, &[false]));
-        world.deref_impls.push((box_k, box_deref));
-        world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once]);
+        with alloc = test_alloc() {
+            world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.adts.push((box_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: true }));
+            world.drop_args.push((box_k, &[false]));
+            world.deref_impls.push((box_k, box_deref));
+            world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once]);
+        }
 
         let mut b = Bb::new();
         let parg = b.param("arg");
@@ -1853,7 +1904,7 @@ fn written_callable_box_dyn_and_turbofish_cast_soundness() {
             Case::BoxDynNamedRefuses => &written_named,
             Case::BoxDynMissingRefuses => &[],
         };
-        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+        region_fixture::run(&fx, &view, &*world, &decls, Plant::None)
     }
 
     let ok = run_case(Case::BoxDynHrOk).expect("POSITIVE: WRITTEN_CALLABLE Late(0) on Box<dyn Fn(&mut S)> lowers cleanly");
@@ -1929,10 +1980,12 @@ fn opaque_fn_generic_type_args_and_primitive_self_shape_soundness() {
         decls.func(mut_s, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rms], output: unit, slots: &[P0] });
         decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
-        world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once]);
+        with alloc = test_alloc() {
+            world.adts.push((s_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once]);
+        }
 
         let mut b = Bb::new();
         let pmk = b.path(&["mk"]);
@@ -1965,7 +2018,7 @@ fn opaque_fn_generic_type_args_and_primitive_self_shape_soundness() {
         };
         let mut view = b.view(caller, root);
         view.types = fx.t.view();
-        region_fixture::run(&fx, &view, &world, &decls, Plant::None)
+        region_fixture::run(&fx, &view, &*world, &decls, Plant::None)
     };
 
     let op_ok = run_opaque(false).expect("POSITIVE 1: opaque impl Fn(I) -> I with I=&S lowers cleanly");
@@ -2005,17 +2058,19 @@ fn opaque_fn_generic_type_args_and_primitive_self_shape_soundness() {
     let ex_fn_once = fx.ty(PNode::ExTrait(fn_once_tr, fn_once_l));
     decls.clause(transform_mut, 0, 1, ex_fn_once, &[Region::Late { binder: 0, var: 0 }, P0]);
 
-    let mut world = Top100World::default();
-    world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once_tr]);
-    world.trait_lts.push((yoke_tr, 1));
-    world.alias_lts.push((yoke_tr, Name::of("Output"), 1));
-    world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
-        imp: yoke_imp,
-        trait_: yoke_tr,
-        generics: 0,
-        self_shape: crate::SelfShape::Uint(blaze_typeck::UintTy::U8),
-        is_enclosing: true,
-    });
+    let mut world = Top100World::guarded();
+    with alloc = test_alloc() {
+        world.fn_traits.extend_from_slice(&[fn_tr, fn_mut, fn_once_tr]);
+        world.trait_lts.push((yoke_tr, 1));
+        world.alias_lts.push((yoke_tr, Name::of("Output"), 1));
+        world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
+            imp: yoke_imp,
+            trait_: yoke_tr,
+            generics: 0,
+            self_shape: crate::SelfShape::Uint(blaze_typeck::UintTy::U8),
+            is_enclosing: true,
+        });
+    }
 
     let mut b = Bb::new();
     let pself = b.param("self_val");
@@ -2187,25 +2242,27 @@ fn wave24b_toml_dearray_index_resolved_alias_slot_match_soundness() {
             }
         }
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
         const CO: [Variance; 1] = [Variance::Co];
-        world.variances.push((deval_k, &CO));
-        world.variances.push((spanned_k, &CO));
-        world.variances.push((vec_k, &CO));
-        world.variances.push((dearray_k, &CO));
-        world.adts.push((deval_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
-        world.adts.push((spanned_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.adts.push((vec_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.adts.push((dearray_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
-        world.field_counts.push((dearray_k, 1));
-        world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
-            imp: imp_dearray_index,
-            trait_: index_tr,
-            generics: 1,
-            self_shape: crate::SelfShape::Adt(dearray_k),
-            is_enclosing: true,
-        });
+        with alloc = test_alloc() {
+            world.variances.push((deval_k, &CO));
+            world.variances.push((spanned_k, &CO));
+            world.variances.push((vec_k, &CO));
+            world.variances.push((dearray_k, &CO));
+            world.adts.push((deval_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.adts.push((spanned_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.adts.push((vec_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.adts.push((dearray_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.field_counts.push((dearray_k, 1));
+            world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
+                imp: imp_dearray_index,
+                trait_: index_tr,
+                generics: 1,
+                self_shape: crate::SelfShape::Adt(dearray_k),
+                is_enclosing: true,
+            });
+        }
 
         let mut b = Bb::new();
         let pself = b.param("self_val");
@@ -2325,15 +2382,17 @@ fn wave24b_syn_iter_mut_adt_return_implied_outlives_soundness() {
             }
         }
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
         const CO2: [Variance; 2] = [Variance::Co, Variance::Co];
-        world.adts.push((iter_mut_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
-        world.adts.push((iter_unbounded_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
-        world.variances.push((iter_mut_k, &CO2));
-        world.variances.push((iter_unbounded_k, &CO2));
-        world.drop_args.push((iter_mut_k, &[false]));
-        world.drop_args.push((iter_unbounded_k, &[false]));
+        with alloc = test_alloc() {
+            world.adts.push((iter_mut_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.adts.push((iter_unbounded_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.variances.push((iter_mut_k, &CO2));
+            world.variances.push((iter_unbounded_k, &CO2));
+            world.drop_args.push((iter_mut_k, &[false]));
+            world.drop_args.push((iter_unbounded_k, &[false]));
+        }
 
         let mut b = Bb::new();
         let b_p0 = b.ty(PNode::Param(0));
@@ -2575,24 +2634,26 @@ fn wave24b_supertrait_any_and_rfc1214_fn_ptr_dyn_transitive_adt_soundness() {
             }
         }
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
         const CO1: [Variance; 1] = [Variance::Co];
         const CO2: [Variance; 2] = [Variance::Co, Variance::Co];
-        world.adts.push((boxed_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.adts.push((inner_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
-        world.adts.push((outer_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
-        world.variances.push((boxed_k, &CO1));
-        world.variances.push((inner_k, &CO2));
-        world.variances.push((outer_k, &CO2));
-        world.drop_args.push((boxed_k, &[false]));
-        world.drop_args.push((inner_k, &[false]));
-        world.drop_args.push((outer_k, &[false]));
-        world.field_counts.push((inner_k, 1));
-        world.field_counts.push((outer_k, 1));
-        world.trait_lts.push((iter_tr, 0));
-        world.alias_lts.push((iter_tr, Name::of("Item"), 0));
-        world.trait_lts.push((plain_gen_tr, 0));
+        with alloc = test_alloc() {
+            world.adts.push((boxed_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.adts.push((inner_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.adts.push((outer_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+            world.variances.push((boxed_k, &CO1));
+            world.variances.push((inner_k, &CO2));
+            world.variances.push((outer_k, &CO2));
+            world.drop_args.push((boxed_k, &[false]));
+            world.drop_args.push((inner_k, &[false]));
+            world.drop_args.push((outer_k, &[false]));
+            world.field_counts.push((inner_k, 1));
+            world.field_counts.push((outer_k, 1));
+            world.trait_lts.push((iter_tr, 0));
+            world.alias_lts.push((iter_tr, Name::of("Item"), 0));
+            world.trait_lts.push((plain_gen_tr, 0));
+        }
 
         let mut b = Bb::new();
         let root = match case {
@@ -2710,7 +2771,7 @@ fn wave26c_combine_tuple_param_callable_and_soundness() {
             },
         );
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
 
         let mut b = Bb::new();
@@ -2821,26 +2882,28 @@ fn wave26c_equator_vtable_adt_param_callable_and_soundness() {
             },
         );
 
-        let mut world = Top100World::default();
+        let mut world = Top100World::guarded();
         world.inst_drop = Some(false);
         const CO2: [Variance; 2] = [Variance::Co, Variance::Co];
         const INV3: [Variance; 3] = [Variance::In, Variance::In, Variance::In];
-        world.adts.push((wrap_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 2, union: false, is_enum: false, is_box: false }));
-        world.adts.push((other_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 2, union: false, is_enum: false, is_box: false }));
-        world.adts.push((vtab_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
-        world.variances.push((wrap_k, &CO2));
-        world.variances.push((other_k, &CO2));
-        world.variances.push((vtab_k, &INV3));
-        world.field_counts.push((vtab_k, 3));
-        world.trait_lts.push((expr_tr, 0));
-        world.alias_lts.push((expr_tr, Name::of("VTable"), 0));
-        world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
-            imp: imp_expr,
-            trait_: expr_tr,
-            generics: 0,
-            self_shape: crate::SelfShape::Adt(wrap_k),
-            is_enclosing: true,
-        });
+        with alloc = test_alloc() {
+            world.adts.push((wrap_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 2, union: false, is_enum: false, is_box: false }));
+            world.adts.push((other_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 2, union: false, is_enum: false, is_box: false }));
+            world.adts.push((vtab_k, AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+            world.variances.push((wrap_k, &CO2));
+            world.variances.push((other_k, &CO2));
+            world.variances.push((vtab_k, &INV3));
+            world.field_counts.push((vtab_k, 3));
+            world.trait_lts.push((expr_tr, 0));
+            world.alias_lts.push((expr_tr, Name::of("VTable"), 0));
+            world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
+                imp: imp_expr,
+                trait_: expr_tr,
+                generics: 0,
+                self_shape: crate::SelfShape::Adt(wrap_k),
+                is_enclosing: true,
+            });
+        }
 
         let mut b = Bb::new();
         let p_vt = b.param("vtable");

@@ -195,8 +195,8 @@ fn token_mark_heads() {
 ///   `nonmax`), so its head fails with unresolved type misses.
 #[test]
 fn kept_item_head_preserves_dollar_crate_and_plain_crate_control() {
-    use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, TokenOrigin, Transparency, lex};
-    use blaze_own::{AVec, Alloc};
+    use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Transparency, lex};
+    use blaze_own::Alloc;
     use blaze_surface::Edition;
 
     const MACROS_PATH: &str = "/macros/src/lib.rs";
@@ -269,9 +269,7 @@ dep::define_plain_crate!(PlainId);
                 _ => return Err(refused),
             };
             let tokens = lex(text, Edition::E2024, alloc).map_err(|_| refused)?;
-            let mut origins = AVec::new_in(alloc);
-            origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-            Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+            Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
         }
     }
 

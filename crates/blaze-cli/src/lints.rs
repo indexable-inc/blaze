@@ -37,7 +37,7 @@
 use blaze_drive::{Kind, Locate, Name, Part, Why};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lint::{Findings, Geometry, Level, OwnHeads, OwnUnit, RootMarks, Rule, RuleSet, Scope, Span, Step, TestBits, UnitPlan, Units, Variants, VariantsView, is_fmt_impl_path, statics_of_path};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, Vec};
 use crate::guarded::{Scratch, dedup_sorted};
 use std::alloc::Global;
 
@@ -971,12 +971,27 @@ fn may_have_variant_count_site(
     segment_may_have_variant_count_site(rest, base + from, end, text.len(), toks)
 }
 
+/// Dense planning hands over the existing blaze-lint buffer without copying it.
+enum UnitHoles<'a> {
+    Sparse(Scratch<'a, Span>),
+    Dense(Vec<Span, Alloc<'a>>),
+}
+
+impl UnitHoles<'_> {
+    fn as_slice(&self) -> &[Span] {
+        match self {
+            Self::Sparse(holes) => holes.as_slice(),
+            Self::Dense(holes) => holes.as_slice(),
+        }
+    }
+}
+
 /// Prepared unit plans, ancestor-derived scopes, holes, and optional `variant-count` facts shared
 /// by [`lint_units_in`] and [`lint_units_sparse`].
 struct PreparedUnits<'a> {
     jobs: Scratch<'a, (usize, usize)>,
     lone: Scratch<'a, (usize, Lone)>,
-    holes: AVec<'a, Span>,
+    holes: UnitHoles<'a>,
     variants: Option<Variants<'a>>,
 }
 
@@ -1008,7 +1023,7 @@ fn prepare_units<'a>(
     let none = RuleSet::only(&[]);
     let sparse_plan = jobs.len().saturating_mul(8) < items.len().saturating_add(1);
     let (lone, holes) = if jobs.is_empty() {
-        (Scratch::new(), AVec::new_in(alloc))
+        (Scratch::new(), UnitHoles::Sparse(Scratch::new()))
     } else if sparse_plan {
         // Sparse path: plan and scope ONLY the asked units and their ancestor chain — avoiding
         // O(items.len()) planning and scope/walked table allocations on large files.
@@ -1087,7 +1102,7 @@ fn prepare_units<'a>(
             counts.units_walked += 1;
             counts.bytes_lexed += u64::try_from(own.text.len()).unwrap_or(u64::MAX);
         }
-        let mut holes: AVec<'a, Span> = AVec::new_in(alloc);
+        let mut holes = Scratch::new();
         let mut lone = Scratch::with_capacity(jobs.len());
         for &(unit, task) in jobs.iter() {
             let name = asked.get(task).ok_or(SparseLintError::Unplanned)?.0;
@@ -1113,7 +1128,7 @@ fn prepare_units<'a>(
             let is_top_level_use = is_top_level_use_unit(items, unit);
             lone.push((unit, Lone { name, plan, scope, is_top_level_use }));
         }
-        (lone, holes)
+        (lone, UnitHoles::Sparse(holes))
     } else {
         // Dense path (cold / whole-file lint): plan all units once into flat arrays.
         let units = Units::plan(items, text.len(), alloc).map_err(|_| SparseLintError::Unplanned)?;
@@ -1177,7 +1192,7 @@ fn prepare_units<'a>(
             let is_top_level_use = is_top_level_use_unit(items, unit);
             lone.push((unit, Lone { name, plan, scope, is_top_level_use }));
         }
-        (lone, units.holes)
+        (lone, UnitHoles::Dense(units.holes))
     };
     let variants = if rules.runs(Rule::VariantCount) {
         let need_gather = if lone.is_empty() {
@@ -1190,7 +1205,7 @@ fn prepare_units<'a>(
             if asked_bytes < text.len() / 2 {
                 let mut tok_buf = with alloc = alloc { crate::guarded::Scratch::new() };
                 lone.iter().any(|&(_, one)| {
-                    let unit_holes = blaze_lint::holes_in(one.plan, &holes);
+                    let unit_holes = blaze_lint::holes_in(one.plan, holes.as_slice());
                     with alloc = alloc {
                         may_have_variant_count_site(text, one.plan, unit_holes, &mut tok_buf)
                     }
@@ -1242,7 +1257,7 @@ pub(crate) fn lint_units_in<S: Split>(
     let prepared = with alloc = alloc {
         prepare_units(items, chain_of, text, path, file, asked, rules, marks, counts)
     }.map_err(SparseLintError::as_str)?;
-    let shared = Shared { text, holes: &prepared.holes, rules, variants: prepared.variants.as_ref().map(Variants::view) };
+    let shared = Shared { text, holes: prepared.holes.as_slice(), rules, variants: prepared.variants.as_ref().map(Variants::view) };
     // 4. The asked units linted, merged in unit order.
     let mut made: Vec<Record<Global>, Global> = Vec::with_capacity_in(prepared.lone.len(), Global);
     match S::BATCH {
@@ -1367,15 +1382,30 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
     alloc: Alloc<'_>,
     out_alloc: A,
     counts: &mut LintCounts,
-    did: &mut AVec<'_, Result<SparseUnit<A>, Why>>,
+    did: &mut blaze_own::cap::Vec<Result<SparseUnit<A>, Why>>,
 ) -> Result<(), SparseLintError> {
     let marked = effective_rules(marks, *rules, path);
     let rules = &marked;
     let prepared = with alloc = alloc {
         prepare_units(items, chain_of, text, path, file, asked, rules, marks, counts)
     }?;
-    let shared = Shared { text, holes: &prepared.holes, rules, variants: prepared.variants.as_ref().map(Variants::view) };
-    let mut made: AVec<'_, SparseUnit<A>> = AVec::with_capacity_in(prepared.lone.len(), alloc);
+    let shared = Shared { text, holes: prepared.holes.as_slice(), rules, variants: prepared.variants.as_ref().map(Variants::view) };
+    let mut answers = with alloc = alloc {
+        let mut answers = Scratch::with_capacity(asked.len());
+        for _ in asked {
+            answers.push(None);
+        }
+        answers
+    };
+    // Batches are joined in submission order, so each result goes straight to its task.
+    let mut jobs = prepared.jobs.iter();
+    let mut linted = 0usize;
+    let mut accept = |units: Vec<SparseUnit<A>, A>| {
+        linted += units.len();
+        for (unit, &(_, task)) in units.into_iter().zip(jobs.by_ref()) {
+            answers[task] = Some(unit);
+        }
+    };
     match S::BATCH {
         Some(batch) if prepared.lone.len() > batch => {
             let scope = cx.scope();
@@ -1394,31 +1424,21 @@ pub(crate) fn lint_units_sparse<S: Split, A: core::alloc::Allocator + Copy + Sen
             scope.join(cx).map_err(|_| SparseLintError::Unpooled)?;
             for one in ran.into_iter() {
                 let (units_out, bytes) = one.ok_or(SparseLintError::Unpooled)??;
-                made.extend(units_out);
+                accept(units_out);
                 counts.bytes_lexed += bytes;
             }
         }
         _ => {
             let (units_out, bytes) = lint_batch_sparse(shared, &prepared.lone, alloc, out_alloc)?;
-            made.extend(units_out);
+            accept(units_out);
             counts.bytes_lexed += bytes;
         }
     }
-    counts.units_linted += u64::try_from(made.len()).unwrap_or(u64::MAX);
-    let mut answers = with alloc = alloc {
-        let mut answers = Scratch::with_capacity(asked.len());
-        for _ in asked {
-            answers.push(None);
+    counts.units_linted += u64::try_from(linted).unwrap_or(u64::MAX);
+    with alloc = alloc {
+        for answer in answers.iter_mut() {
+            did.push(answer.take().ok_or(Why::Refused { what: "a `Lint` part whose file holds no unit of its name at its place", rule: "blaze-cli lints.rs, lint_units_sparse" }));
         }
-        answers
-    };
-    for (&(_, task), unit) in prepared.jobs.iter().zip(made) {
-        if let Some(slot) = answers.get_mut(task) {
-            *slot = Some(unit);
-        }
-    }
-    for answer in answers.iter_mut() {
-        did.push(answer.take().ok_or(Why::Refused { what: "a `Lint` part whose file holds no unit of its name at its place", rule: "blaze-cli lints.rs, lint_units_sparse" }));
     }
     Ok(())
 }
@@ -1434,7 +1454,7 @@ fn lint_batch_sparse<A: core::alloc::Allocator + Copy>(
     let mut findings = Findings::new_in(alloc);
     let mut scratch = blaze_lint::Scratch::new_in(alloc);
     let mut msg = blaze_own::String::new_in(alloc);
-    let mut fix_tmp = AVec::new_in(alloc);
+    let mut fix_tmp = with alloc = alloc { Scratch::new() };
     for &(unit, one) in lone {
         let holes = blaze_lint::holes_in(one.plan, shared.holes);
         let own = blaze_lint::own_text(one.plan, holes, shared.text, alloc).map_err(|_| SparseLintError::Unlinted)?;
@@ -1463,7 +1483,9 @@ fn lint_batch_sparse<A: core::alloc::Allocator + Copy>(
             unit_findings.push((LINT_BASE + finding.rule().id(), finding.range.start, finding.range.end, first, words.len()));
         }
         fix_tmp.clear();
-        payload(&findings, list, &mut fix_tmp);
+        payload(&findings, list, |bytes| {
+            with alloc = alloc { fix_tmp.extend_from_slice(bytes); }
+        });
         let mut fixes = Vec::with_capacity_in(fix_tmp.len(), out_alloc);
         fixes.extend_from_slice(&fix_tmp);
         out.push(SparseUnit {
@@ -1537,7 +1559,7 @@ fn record(name: Name, rules: &RuleSet, item: &str, findings: &Findings<'_>, lint
         blaze_lint::show_message(rules, item, findings, finding, &mut words);
         made.find(LINT_BASE + finding.rule().id(), (finding.range.start, finding.range.end), &[words.as_str()]);
     }
-    payload(findings, list, &mut made.payload);
+    payload(findings, list, |bytes| made.payload.extend_from_slice(bytes));
     let mut h = Hasher::new(UNIT_OUT_DOMAIN);
     h.update(&made.payload).update(&made.messages);
     made.out = h.finish();
@@ -1620,24 +1642,23 @@ pub(crate) fn fix_at<'f>(
 /// range one of the unit's OWN text (a reader places it as [`own_to_item`] does). What `--fix`
 /// is to read back to apply a fix (blaze-lint `apply`; nothing reads it yet); the drive's
 /// findings hold only the words.
-fn payload<A: core::alloc::Allocator>(findings: &Findings<'_>, list: &[blaze_lint::Finding], out: &mut Vec<u8, A>) {
-    let word = |out: &mut Vec<u8, A>, value: u32| out.extend_from_slice(&value.to_le_bytes());
-    word(out, list.len() as u32);
+fn payload(findings: &Findings<'_>, list: &[blaze_lint::Finding], mut append: impl FnMut(&[u8])) {
+    append(&(list.len() as u32).to_le_bytes());
     for finding in list {
-        out.extend_from_slice(&(finding.template as u16).to_le_bytes());
-        word(out, finding.range.start);
-        word(out, finding.range.end);
+        append(&(finding.template as u16).to_le_bytes());
+        append(&finding.range.start.to_le_bytes());
+        append(&finding.range.end.to_le_bytes());
         let fixes = findings.fixes_of(finding);
-        word(out, fixes.len() as u32);
+        append(&(fixes.len() as u32).to_le_bytes());
         for fix in fixes {
             let edits = findings.edits_of(fix);
-            word(out, edits.len() as u32);
+            append(&(edits.len() as u32).to_le_bytes());
             for edit in edits {
                 let text = findings.text_of(edit);
-                word(out, edit.range.start);
-                word(out, edit.range.end);
-                word(out, text.len() as u32);
-                out.extend_from_slice(text.as_bytes());
+                append(&edit.range.start.to_le_bytes());
+                append(&edit.range.end.to_le_bytes());
+                append(&(text.len() as u32).to_le_bytes());
+                append(text.as_bytes());
             }
         }
     }
@@ -1646,6 +1667,8 @@ fn payload<A: core::alloc::Allocator>(findings: &Findings<'_>, list: &[blaze_lin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_ladder::Covariant;
+    use blaze_own::cap::Vec as CapVec;
 
     /// Expected: "test lints::tests::the_step_is_read_and_a_bad_one_is_refused_by_name ... ok".
     #[test]
@@ -1824,10 +1847,10 @@ mod tests {
         let all_asked: std::vec::Vec<AskedUnit> = parts.iter().filter(|p| p.name != whole).map(|p| (p.name, p.place)).collect();
 
         let mut full_counts = LintCounts::default();
-        let mut full_did = AVec::with_capacity_in(all_asked.len(), alloc);
+        let mut full_did = with alloc = alloc { Covariant::new(CapVec::with_capacity(all_asked.len()), alloc) };
         lint_units_sparse::<Serial, Global>(&cx, items, &chain_of, &text, path, file, &all_asked, &rules, marks, alloc, Global, &mut full_counts, &mut full_did)
             .expect("full lint");
-        let full_snaps: std::vec::Vec<SparseSnap> = full_did.into_iter().map(snap).collect();
+        let full_snaps: std::vec::Vec<SparseSnap> = full_did.into_items().map(snap).collect();
         assert_eq!(full_counts.variants_gathered, 1, "full-file lint gathers variants once");
 
         let find_asked = |needle: &str| -> (AskedUnit, &SparseSnap) {
@@ -1844,7 +1867,7 @@ mod tests {
         //    byte-identical to full-file lint AND skips whole-file `Variants::gather`.
         let (asked_plain, full_plain) = find_asked("pub fn refuse_user");
         let mut counts = LintCounts::default();
-        let mut did = AVec::with_capacity_in(1, alloc);
+        let mut did = with alloc = alloc { Scratch::with_capacity(1) };
         lint_units_sparse::<Serial, Global>(&cx, items, &chain_of, &text, path, file, &[asked_plain], &rules, marks, alloc, Global, &mut counts, &mut did)
             .expect("sparse plain lint");
         let got_plain = snap(did.pop().expect("one answer"));
@@ -1855,7 +1878,7 @@ mod tests {
         // 2. Method with array counting site `[0u8; 5]`: gathers variants and matches full-file lint.
         let (asked_array, full_array) = find_asked("pub fn site_array");
         let mut counts = LintCounts::default();
-        let mut did = AVec::with_capacity_in(1, alloc);
+        let mut did = with alloc = alloc { Scratch::with_capacity(1) };
         lint_units_sparse::<Serial, Global>(&cx, items, &chain_of, &text, path, file, &[asked_array], &rules, marks, alloc, Global, &mut counts, &mut did)
             .expect("sparse array site lint");
         let got_array = snap(did.pop().expect("one answer"));
@@ -1869,7 +1892,7 @@ mod tests {
         // 3. Method with range counting site `0..7`: gathers variants and matches full-file lint.
         let (asked_range, full_range) = find_asked("pub fn site_range");
         let mut counts = LintCounts::default();
-        let mut did = AVec::with_capacity_in(1, alloc);
+        let mut did = with alloc = alloc { Scratch::with_capacity(1) };
         lint_units_sparse::<Serial, Global>(&cx, items, &chain_of, &text, path, file, &[asked_range], &rules, marks, alloc, Global, &mut counts, &mut did)
             .expect("sparse range site lint");
         let got_range = snap(did.pop().expect("one answer"));
@@ -1883,7 +1906,7 @@ mod tests {
         // 4. Top-level `const` counting site `const SITE_CONST: usize = 3;`: matches full-file lint.
         let (asked_const, full_const) = find_asked("pub const SITE_CONST");
         let mut counts = LintCounts::default();
-        let mut did = AVec::with_capacity_in(1, alloc);
+        let mut did = with alloc = alloc { Scratch::with_capacity(1) };
         lint_units_sparse::<Serial, Global>(&cx, items, &chain_of, &text, path, file, &[asked_const], &rules, marks, alloc, Global, &mut counts, &mut did)
             .expect("sparse const site lint");
         let got_const = snap(did.pop().expect("one answer"));
@@ -1897,7 +1920,7 @@ mod tests {
         // 5. Top-level unused `use` item: matches full-file lint and skips Variants::gather.
         let (asked_use, full_use) = find_asked("use core::fmt::Debug;");
         let mut counts = LintCounts::default();
-        let mut did = AVec::with_capacity_in(1, alloc);
+        let mut did = with alloc = alloc { Scratch::with_capacity(1) };
         lint_units_sparse::<Serial, Global>(&cx, items, &chain_of, &text, path, file, &[asked_use], &rules, marks, alloc, Global, &mut counts, &mut did)
             .expect("sparse use lint");
         let got_use = snap(did.pop().expect("one answer"));
@@ -1933,20 +1956,19 @@ mod tests {
             file: ContentId,
             marks: RootMarks,
             rules: &RuleSet,
-            alloc: Alloc<'a>,
-        ) -> AVec<'a, Part> {
+        ) -> Scratch<'a, Part> using alloc: Alloc<'a> {
             let units = Units::plan(outline.items(), text.len(), alloc).expect("plan");
             let marked = effective_rules(marks, *rules, path);
             let runs_unused_import = marked.runs(Rule::UnusedImport);
             let runs_battery = marked.runs(Rule::PreferBstdBattery);
             let none = RuleSet::only(&[]);
             let count = units.list.len();
-            let mut scopes: AVec<'_, Scope> = AVec::with_capacity_in(count, alloc);
+            let mut scopes = Scratch::with_capacity(count);
             scopes.resize(count, file_scope_in(marks, path, text));
             let variants = marked.runs(Rule::VariantCount).then(|| Variants::gather(text, alloc).expect("gather"));
             let mut findings = Findings::new_in(alloc);
             let mut scratch = blaze_lint::Scratch::new_in(alloc);
-            let mut out = AVec::with_capacity_in(count + 1, alloc);
+            let mut out = Scratch::with_capacity(count + 1);
             for at in 0..count {
                 let own = units.own(at, text, alloc).expect("own");
                 let scope = scope_with_module_bindings(scopes[at], outline.items(), at, text, runs_battery);
@@ -2020,7 +2042,7 @@ mod tests {
             let marks = marks_of(text, text);
             let mut got = Vec::new_in(alloc);
             parts_in(&outline, text, path, file, marks, &rules, alloc, &mut got).expect("parts_in");
-            let want = full_reference(&outline, text, path, file, marks, &rules, alloc);
+            let want = with alloc = alloc { full_reference(&outline, text, path, file, marks, &rules) };
             assert_eq!(got.as_slice(), want.as_slice(), "parts_with mismatch for {path}");
         }
     }
@@ -2058,7 +2080,7 @@ mod tests {
                 .copied()
                 .expect("fn f part");
             let mut counts = LintCounts::default();
-            let mut did = AVec::with_capacity_in(1, alloc);
+            let mut did = with alloc = alloc { Scratch::with_capacity(1) };
             lint_units_sparse::<Serial, Global>(
                 &cx,
                 items,

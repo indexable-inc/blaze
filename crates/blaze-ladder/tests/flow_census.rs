@@ -58,6 +58,8 @@ fn flow_census() {
     let krate = crates.iter().position(|c| c.name == cname).expect("bstd is a crate");
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let mut world = ProjectWorld::new(&names, frame, &sources, a).unwrap_or_else(|e| panic!("front2: {e}"));
-    let report = flow_census_shared::census(&names, &mut world, krate, cname, cap, frame, a, start);
+    let report = with alloc = a {
+        flow_census_shared::census(&names, &mut world, krate, cname, cap, frame, start)
+    };
     flow_census_shared::finish(&report, out_path.as_deref());
 }

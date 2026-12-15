@@ -263,7 +263,8 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
 
     /// The traits method resolution may use in `module`, sorted.
     /// They are held in `alloc`, the caller's.
-    pub fn traits_in_scope<'b>(&self, module: ItemKey, alloc: Alloc<'b>) -> Result<blaze_own::AVec<'b, ItemKey>, ResolveError> {
+    /// Forward the allocator-bearing result of NamesSource and blaze_scope without copying it.
+    pub fn traits_in_scope<'b>(&self, module: ItemKey, alloc: Alloc<'b>) -> Result<blaze_own::Vec<ItemKey, Alloc<'b>>, ResolveError> {
         self.names.traits_in_scope(module, alloc).map_err(ResolveError::Path)
     }
 

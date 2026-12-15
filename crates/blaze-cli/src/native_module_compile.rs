@@ -44,12 +44,12 @@ use blaze_ladder::run::{OverflowChecks, RunError};
 use blaze_ladder::run::closure::{AlwaysCheck, SharedTyping, WorkerEpochBudget};
 use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::{EntryForm as SpecialEntryForm, MakerStart, Roots, run_roots};
-use blaze_ladder::symbols::{encode_instance, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol};
+use blaze_ladder::symbols::{encode_instance_into, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol};
 use blaze_ladder::tls_index::{make_ender_entry, tls_ender_symbol};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
 use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::arc::Weak as OwnWeak;
-use blaze_own::{AVec, Alloc, Arc as OwnArc, Bump, Erased, SharedAlloc, Vec as OwnVec};
+use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, SharedAlloc, Vec as OwnVec};
 use blaze_proc_macro::module::{Exported, NATIVE_MODULE_FILE, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
 use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
@@ -63,7 +63,7 @@ use blaze_scope::task::{Par, Scratch, Serial, proc_macro_decls_key};
 use blaze_scope::{items_record, names_record};
 use blaze_surface::{Edition, ItemKind, ProcKind};
 use blaze_toolchain::ToolchainId;
-use blaze_typeck::{ItemKey, List, PortableTys};
+use blaze_typeck::{ItemKey, List, PTys};
 use blaze_ladder::body_ids::is_synthetic_item_key;
 use blaze_unit_graph::{
     CfgAtom, Records as SourceRecords, StoreSources, Unit, UnitGraph, UnitId, UnitKind, implicit,
@@ -894,10 +894,11 @@ impl DepLinuxNativeRun {
     }
 
     fn verify_unchanged(&self, host: &str, alloc: Alloc<'_>) -> Result<(), SelfCompileError> {
-        let mut rpaths: AVec<'_, &str> = OwnVec::with_capacity_in(self.raw_rpaths.len(), alloc);
-        for rpath in self.raw_rpaths.iter() {
-            rpaths.push(rpath.as_str());
-        }
+        let rpaths = with alloc = alloc {
+            let mut paths = crate::guarded::Scratch::with_capacity(self.raw_rpaths.len());
+            paths.extend_from_iter(self.raw_rpaths.iter().map(|path| path.as_str()));
+            paths
+        };
         let link = blaze_proc_macro::native_setting::LinuxLinkInputs {
             lib_dir: self.raw_lib_dir.as_deref(),
             dynamic_linker: self.raw_dynamic_linker.as_deref(),
@@ -1586,7 +1587,7 @@ impl NativeWaveCache {
     }
 
     /// Scans the host toolchain's `staged_api` feature rows at most once per active wave and
-    /// copies them into `alloc` for subsequent proc-macro / build-script compiles (Rule 77).
+    /// lends the cached rows to subsequent proc-macro / build-script compiles (Rule 77).
     #[expect(clippy::too_many_arguments, reason = "wave feature scan takes host toolchain inputs and separate scratch and shared allocators")]
     fn host_feature_rows_once<'a, 'tc>(
         &self,
@@ -1598,14 +1599,16 @@ impl NativeWaveCache {
         arena: &'a Arena,
         alloc: Alloc<'a>,
         shared: SharedAlloc<'static>,
-    ) -> Result<AVec<'a, blaze_build_script::probe::Row>, SelfCompileError> {
+    ) -> Result<&[blaze_build_script::probe::Row], SelfCompileError> {
         let slot = self
             .host_feature_rows
             .get_or_make(cx, |_init_cx| {
-                let scanned = scan_host_feature_rows(triple, tc, tc_packs, tc_cfg, arena, alloc);
+                let scanned = with alloc = alloc {
+                    scan_host_feature_rows(triple, tc, tc_packs, tc_cfg, arena)
+                };
                 Ok::<_, core::convert::Infallible>(match scanned {
                     Ok(rows) => Ok(OwnArc::from_slice_in(rows.as_slice(), shared)),
-                    Err(e) => Err(blaze_own::String::from_str_in(e.as_str(), shared)),
+                    Err(e) => Err(blaze_own::String::from_str_in(e.0.as_str(), shared)),
                 })
             })
             .map_err(|error| {
@@ -1616,7 +1619,7 @@ impl NativeWaveCache {
                 SelfCompileError::TimedOut(msg)
             })?;
         match slot {
-            Ok(rows) => Ok(OwnVec::from_slice_in(rows.as_ref(), alloc)),
+            Ok(rows) => Ok(rows.as_ref()),
             Err(err) => Err(SelfCompileError::Failed(err.as_str().into())),
         }
     }
@@ -2431,7 +2434,7 @@ impl CompilePar {
 }
 
 impl Par for CompilePar {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut OwnVec<T, Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 
@@ -3657,17 +3660,19 @@ fn scan_host_feature_rows<'a, 'tc>(
     tc_packs: &[PackView<'a>],
     tc_cfg: &[(&str, Option<&str>)],
     arena: &'a Arena,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, blaze_build_script::probe::Row>, blaze_own::AString<'a>> {
+) -> Result<
+    crate::guarded::Scratch<'a, blaze_build_script::probe::Row>,
+    crate::guarded::Guarded<'a, blaze_own::cap::String>,
+> using alloc: Alloc<'a> {
     use blaze_build_script::probe_ask::{Needs, feature_rows};
     use blaze_scope::lib_features::{LibFeatures, LibFeaturesOpts};
 
     let tc_crates = tc.crates();
     let texts = TcPackTexts { crates: tc_crates, packs: tc_packs, arena };
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
-    let mut seen: AVec<'a, bool> = OwnVec::new_in(alloc);
+    let mut seen = crate::guarded::Scratch::with_capacity(tc_crates.len());
     seen.resize(tc_crates.len(), false);
-    let mut rows: AVec<'a, blaze_build_script::probe::Row> = OwnVec::new_in(alloc);
+    let mut rows = crate::guarded::Scratch::new();
 
     for (needs, role_root) in [(Needs::Core, tc.core()), (Needs::Std, tc.std())] {
         let Some(root_idx) = role_root
@@ -3675,8 +3680,8 @@ fn scan_host_feature_rows<'a, 'tc>(
         else {
             continue;
         };
-        let mut stack: AVec<'a, usize> = OwnVec::new_in(alloc);
-        let mut phase_crates: AVec<'a, usize> = OwnVec::new_in(alloc);
+        let mut stack = crate::guarded::Scratch::new();
+        let mut phase_crates = crate::guarded::Scratch::new();
         stack.push(root_idx);
         while let Some(at) = stack.pop() {
             let Some(slot) = seen.get_mut(at) else {
@@ -3702,17 +3707,16 @@ fn scan_host_feature_rows<'a, 'tc>(
             if !staged {
                 continue;
             }
-            let mut atoms: AVec<'a, (&str, Option<&str>)> =
-                OwnVec::with_capacity_in(tc_cfg.len() + unit.features.len(), alloc);
+            let mut atoms = crate::guarded::Scratch::with_capacity(tc_cfg.len() + unit.features.len());
             atoms.extend_from_slice(tc_cfg);
             for &feat in unit.features {
                 atoms.push(("feature", Some(feat)));
             }
             let cfg = blaze_scope::task::Cfg::from_atoms(atoms.as_slice(), alloc);
             if let Err(why) = features.scan(&texts, at, unit.root, &cfg) {
-                let mut msg = blaze_own::String::new_in(alloc);
-                let _ = write!(msg, "scan library features of `{}` for {triple}: {why}", unit.name);
-                return Err(msg);
+                return Err(crate::guarded::format_scratch(
+                    alloc, format_args!("scan library features of `{}` for {triple}: {why}", unit.name),
+                ));
             }
         }
         let listed = features.listed(alloc);
@@ -3903,15 +3907,25 @@ fn run_dep_build_script(
         deps_digest: ensured.deps_digest.as_deref(),
         producer: Some(ensured.producer.as_str()),
     };
-    let mut side_cfg: AVec<'_, CfgAtom<'_>> = OwnVec::with_capacity_in(tc_cfg.len(), alloc);
-    for (k, v) in tc_cfg {
-        side_cfg.push(match v {
-            Some(val) => CfgAtom::pair(k.as_str(), val.as_str(), alloc),
-            None => CfgAtom::flag(k.as_str(), alloc),
-        });
-    }
-    side_cfg.sort();
-    side_cfg.dedup();
+    let side_cfg = with alloc = alloc {
+        let mut cfg = crate::guarded::Scratch::with_capacity(tc_cfg.len());
+        for (k, v) in tc_cfg {
+            cfg.push(match v {
+                Some(val) => CfgAtom::pair(k.as_str(), val.as_str(), alloc),
+                None => CfgAtom::flag(k.as_str(), alloc),
+            });
+        }
+        cfg.sort_unstable();
+        let mut kept = 0;
+        for read in 0..cfg.len() {
+            if kept == 0 || cfg[read] != cfg[kept - 1] {
+                cfg.swap(kept, read);
+                kept += 1;
+            }
+        }
+        cfg.truncate(kept);
+        cfg
+    };
     let kept_tree = blaze_own::Share::share(&tree);
     let kept_root = blaze_own::Share::share(&root);
     // Run through the unified `script_unit::outputs_given` -> `native_unit::native_outputs` path
@@ -3952,7 +3966,7 @@ fn run_dep_build_script(
     if let Some(ref lr) = wave_linux_native_run {
         lr.verify_unchanged(host, heap.alloc())?;
     }
-    let mut encoded: AVec<'_, u8> = OwnVec::new_in(alloc);
+    let mut encoded = OwnVec::new_in(alloc);
     ran.outputs.encode(&mut encoded);
     Ok((encoded.as_slice().to_vec(), kept_tree, kept_root))
 }
@@ -4017,23 +4031,14 @@ fn compile_unit_to_native(
     };
 
     // Ensure any dependency proc-macro crates are compiled and loaded into a per-compile `ProcMacros` runner.
-    let mut dep_pm_records: AVec<
-        '_,
-        (
-            UnitId,
-            CrateItemKey,
-            blaze_proc_macro::module::ModuleRecord,
-            std::string::String,
-            std::string::String,
-        ),
-    > = OwnVec::new_in(resolve_alloc);
+    let mut dep_pm_records = with alloc = resolve_alloc { crate::guarded::Scratch::new() };
     for &uid in unit_order.iter() {
         if uid == root_unit {
             continue;
         }
         if graph.units.get(uid.index()).is_some_and(|u| u.kind == UnitKind::ProcMacro) {
             let (pm_key, record, pkg, ver) = ensure_proc_macro_unit(native, dep_probes, uid, depth + 1)?;
-            dep_pm_records.push((uid, pm_key, record, pkg, ver));
+            with alloc = resolve_alloc { dep_pm_records.push((uid, pm_key, record, pkg, ver)); }
         }
     }
 
@@ -4078,7 +4083,8 @@ fn compile_unit_to_native(
     let mut dep_pm_keys_by_unit: blaze_own::BTreeMap<UnitId, CrateItemKey, Alloc<'_>> =
         blaze_own::BTreeMap::new_in(resolve_alloc);
     if let Some(hook) = pm_hook.as_mut() {
-        for (uid, pm_key, record, pkg, ver) in dep_pm_records {
+        dep_pm_records.as_mut_slice().reverse();
+        while let Some((uid, pm_key, record, pkg, ver)) = dep_pm_records.pop() {
             hook.add_crate_from_store(store, pm_key, &pkg, &ver, Ok(record));
             dep_pm_keys_by_unit.insert(uid, pm_key);
         }
@@ -4429,11 +4435,11 @@ fn compile_unit_in<'a, 'tc: 'a>(
             && graph.units.get(uid.index()).and_then(|u| u.build_script).is_some()
     });
     let tc_feature_rows = if needs_dep_scripts {
-        let mut cfg_refs: AVec<'_, (&str, Option<&str>)> =
-            OwnVec::with_capacity_in(tc_cfg_owned.len(), alloc);
-        for (n, v) in &tc_cfg_owned {
-            cfg_refs.push((n.as_str(), v.as_deref()));
-        }
+        let cfg_refs = with alloc = alloc {
+            let mut cfg = crate::guarded::Scratch::with_capacity(tc_cfg_owned.len());
+            cfg.extend_from_iter(tc_cfg_owned.iter().map(|(n, v)| (n.as_str(), v.as_deref())));
+            cfg
+        };
         dep_probes.wave.host_feature_rows_once(
             cx,
             host_triple,
@@ -4445,7 +4451,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             heap.shared(),
         )?
     } else {
-        OwnVec::new_in(alloc)
+        &[]
     };
     let mut dep_script_bytes: HashMap<UnitId, &[u8]> = HashMap::new();
     let mut ran_by_script: HashMap<UnitId, (&[u8], Tree, ScriptRoot)> = HashMap::new();
@@ -4485,7 +4491,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             bs_id,
             &tc_cfg_owned,
             &tc_names,
-            tc_feature_rows.as_slice(),
+            tc_feature_rows,
             &given,
             depth,
         )?;
@@ -4525,18 +4531,20 @@ fn compile_unit_in<'a, 'tc: 'a>(
     };
     let total_crates = tc_base + tc_crates.len();
 
-    let mut crates: AVec<'_, CrateInput<'_>> = OwnVec::with_capacity_in(total_crates, alloc);
+    let mut crates = with alloc = alloc { crate::guarded::Scratch::with_capacity(total_crates) };
     let mut origins: OwnVec<CrateOrigin<'a>, Bump<'a>> = OwnVec::with_capacity_in(total_crates, bump);
     let mut env_facts: OwnVec<Option<EnvFacts<'a>>, Bump<'a>> = OwnVec::with_capacity_in(total_crates, bump);
     let mut editions: OwnVec<Edition, Bump<'a>> = OwnVec::with_capacity_in(total_crates, bump);
     let mut proc_keys: OwnVec<(usize, CrateItemKey), Bump<'a>> = OwnVec::new_in(bump);
 
-    let mut base_cfg: AVec<'_, (&str, Option<&str>)> =
-        OwnVec::with_capacity_in(tc_cfg_owned.len() + 2, alloc);
-    for (n, v) in &tc_cfg_owned {
-        base_cfg.push((&*bump.alloc_str(n), v.as_deref().map(|s| &*bump.alloc_str(s))));
-    }
-    base_cfg.push(("debug_assertions", None));
+    let base_cfg = with alloc = alloc {
+        let mut cfg = crate::guarded::Scratch::with_capacity(tc_cfg_owned.len() + 2);
+        for (n, v) in &tc_cfg_owned {
+            cfg.push((&*bump.alloc_str(n), v.as_deref().map(|s| &*bump.alloc_str(s))));
+        }
+        cfg.push(("debug_assertions", None));
+        cfg
+    };
 
     let pm_tc_crate_idx = tc.proc_macro().map(|i| tc_base + i);
 
@@ -4660,7 +4668,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         };
 
         let unit_edition = syntax_edition(u.edition);
-        crates.push(CrateInput {
+        let input = CrateInput {
             name: bump.alloc_str(u.crate_name.as_str()),
             key: crate_key,
             edition: unit_edition,
@@ -4671,7 +4679,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
             deps: deps.into_bump_slice(),
             cfg: cfg.into_bump_slice(),
             script: script_ref,
-        });
+        };
+        with alloc = alloc { crates.push(input); }
         origins.push(origin);
         env_facts.push(Some(facts));
         editions.push(unit_edition);
@@ -4697,7 +4706,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         if let Some(pm_idx) = pm_tc_crate_idx {
             shim_deps.push(("proc_macro", pm_idx));
         }
-        crates.push(CrateInput {
+        let input = CrateInput {
             name: "blaze_native_pm_shim",
             key: shim_key,
             edition: Edition::E2024,
@@ -4708,7 +4717,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
             deps: shim_deps.into_bump_slice(),
             cfg: shim_cfg.into_bump_slice(),
             script: None,
-        });
+        };
+        with alloc = alloc { crates.push(input); }
         origins.push(CrateOrigin::Virtual { root: shim_root, text: NATIVE_PROC_MACRO_SHIM });
         env_facts.push(Some(toolchain_env_facts("blaze_native_pm_shim", "/virtual/shim/")));
         editions.push(Edition::E2024);
@@ -4721,7 +4731,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         for &(name, dep_idx) in u.deps {
             deps.push((name, tc_base + dep_idx));
         }
-        crates.push(CrateInput {
+        let input = CrateInput {
             name: u.name,
             key: u.key,
             edition: u.edition,
@@ -4732,7 +4742,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
             deps: deps.into_bump_slice(),
             cfg: u.cfg,
             script: None,
-        });
+        };
+        with alloc = alloc { crates.push(input); }
         origins.push(CrateOrigin::Toolchain { view: tc_packs[tc_idx], prefix: u.shown_from });
         env_facts.push(Some(toolchain_env_facts(u.name, u.shown_from)));
         editions.push(u.edition);
@@ -4792,8 +4803,8 @@ fn compile_unit_in<'a, 'tc: 'a>(
         let scope_bump = scope_erased.bump();
         let scope_alloc = scope_erased.handle();
 
-        let tc_keys: AVec<'_, CrateItemKey> = {
-            let mut ks = OwnVec::with_capacity_in(tc_crates.len(), scope_alloc);
+        let tc_keys = with alloc = scope_alloc {
+            let mut ks = crate::guarded::Scratch::with_capacity(tc_crates.len());
             for c in tc_crates {
                 ks.push(c.key);
             }
@@ -4892,8 +4903,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                         (aligned(&nr, bump), aligned(&ir, bump));
                     keep_records(names_bytes, items_bytes)?;
                     let link_table_slice: Option<&'a [u8]> = if krate < unit_order.len() {
-                        let mut lt_buf: AVec<'_, u8> = OwnVec::new_in(scope_alloc);
-                        blaze_ladder::native_links::scope_table(c, &mut lt_buf, scope_bump)
+                        let lt_buf = blaze_ladder::native_links::scope_table(c, scope_bump)
                             .map_err(|e| SelfCompileError::Failed(std::format!("native link table for `{}`: {e:?}", c.name)))?;
                         let lt = bump.alloc_slice_copy(lt_buf.as_slice());
                         kept_link_tables.push(lt);
@@ -5179,7 +5189,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             None
         };
 
-    let mut shareable_dep_edges: AVec<'_, (usize, usize)> = OwnVec::new_in(alloc);
+    let mut shareable_dep_edges = with alloc = alloc { crate::guarded::Scratch::new() };
     for (pos, &uid) in unit_order.iter().enumerate() {
         if !shareable_deps.get(pos).copied().unwrap_or(false) {
             continue;
@@ -5189,7 +5199,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                 if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
                     && shareable_deps.get(dep_pos).copied().unwrap_or(false)
                 {
-                    shareable_dep_edges.push((pos, dep_pos));
+                    with alloc = alloc { shareable_dep_edges.push((pos, dep_pos)); }
                 }
             }
         }
@@ -5797,7 +5807,7 @@ struct WaveCodeStore<'s, 'a> {
     pinned: RefCell<Map<CodeKey, &'a [u8], FixedState, Alloc<'a>>>,
     frame: &'a Frame,
     publication: Publication,
-    owner_name: AVec<'static, u8>,
+    owner_name: crate::guarded::Guarded<'static, blaze_own::cap::Vec<u8>>,
 }
 
 impl<'s, 'a> WaveCodeStore<'s, 'a> {
@@ -5816,7 +5826,7 @@ impl<'s, 'a> WaveCodeStore<'s, 'a> {
             pinned: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })),
             frame,
             publication: Publication::Idle,
-            owner_name: OwnVec::new_in(heap_alloc),
+            owner_name: crate::guarded::guard(blaze_own::cap::Vec::new(), heap_alloc),
         }
     }
 
@@ -5824,8 +5834,10 @@ impl<'s, 'a> WaveCodeStore<'s, 'a> {
     // Poly bytes have no independently proven owner. Keep that pair local.
     fn set_next_put_owner(&mut self, owner: ItemKey, name: &[u8], poly: Option<&PolyCanonicalArtifact>) {
         self.publication = if poly.is_some() { Publication::Poly(owner) } else { Publication::Ordinary(owner) };
-        self.owner_name.clear();
-        self.owner_name.extend_from_slice(name);
+        with alloc = self.owner_name.1 {
+            self.owner_name.0.clear();
+            self.owner_name.0.extend_from_slice(name);
+        }
     }
 
     fn cache(&self, shard: CodeShard) -> &SharedNativeCodeCache {
@@ -5863,7 +5875,7 @@ impl CodeStore for WaveCodeStore<'_, '_> {
                 return Ok(());
             }
             Publication::Ordinary(owner) if class == CodeClass::Toolchain => {
-                classify_entry_shard(owner, self.owner_name.as_slice(), bytes, self.ids)
+                classify_entry_shard(owner, self.owner_name.0.as_slice(), bytes, self.ids)
             }
             Publication::Ordinary(_) | Publication::Idle | Publication::Pointer(..) => None,
         };
@@ -6050,13 +6062,13 @@ fn entry_of_roots(roots: &Roots<'_>) -> Entry {
 fn encode_bare_instance<'a>(
     item: ItemKey,
     alloc: Alloc<'a>,
-) -> Result<(CodeSymbol, AVec<'a, u8>), SelfCompileError> {
-    let empty = PortableTys::new_in(alloc);
-    let mut name: AVec<'a, u8> = OwnVec::with_capacity_in(20, alloc);
-    encode_instance(item, List::EMPTY, empty.view(), alloc, &mut name)
-        .map_err(|e| SelfCompileError::Failed(std::format!("encode instance name: {e}")))?;
-    let sym = fn_symbol_of_name(name.as_slice());
-    Ok((sym, name))
+) -> Result<(CodeSymbol, crate::guarded::Scratch<'a, u8>), SelfCompileError> {
+    with alloc = alloc {
+        let mut name = crate::guarded::Scratch::with_capacity(20);
+        encode_instance_into(item, List::EMPTY, PTys::EMPTY, &mut name)
+            .map_err(|e| SelfCompileError::Failed(std::format!("encode instance name: {e}")))?;
+        Ok((fn_symbol_of_name(name.as_slice()), name))
+    }
 }
 
 fn code_touches_tls(view: &RecordView<'_>, getter: CodeSymbol, descriptor: CodeSymbol) -> bool {
@@ -6330,7 +6342,7 @@ fn materialize_native_record<'r, E: core::fmt::Display>(
     scratch: Alloc<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<NativeAssembledRecord<'r>, SelfCompileError> {
-    let mut encoded_tmp: AVec<'_, u8> = OwnVec::new_in(scratch);
+    let mut encoded_tmp = OwnVec::new_in(scratch);
     let out = materialize_record_bytes(
         bytes,
         |item, site| source(ItemKey(item), site),
@@ -6852,7 +6864,7 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
 
     fn run_serial_row(&mut self, row: usize) -> Result<(), SelfCompileError> {
         let Some((pending, _)) = self.begin(row)? else { return Ok(()) };
-        let mut entry = OwnVec::new_in(self.heap.alloc());
+        let mut entry = blaze_ladder::body_ids::EntryBuffer::new(blaze_own::cap::Vec::new(), self.heap.alloc());
         let result = self.maker.make_order(pending.order(), &SelfCompileGrant, self.walk.name(row), &mut entry)
             .map(|()| OwnVec::from_slice_in(entry.as_slice(), self.shared))
             .map_err(|why| SelfCompileError::Failed(std::format!("native compile row {row}: {why}")));
@@ -7046,13 +7058,15 @@ fn emit_native_from_records<'a, 'p>(
         }
     };
 
-    let mut rust_inits: AVec<'a, blaze_export::InitStatic> = OwnVec::new_in(alloc);
+    let mut rust_inits = with alloc = alloc { crate::guarded::Scratch::new() };
     if let Some(native) = native_export {
         for &(init_lib_item, priority) in native.inits.iter() {
             let init_item = checker_of(init_lib_item);
             walk.root_static::<RunError>(init_item, WALK_MOST)
                 .map_err(|e| SelfCompileError::Failed(std::format!("native module init static root: {e}")))?;
-            rust_inits.push(blaze_export::InitStatic { symbol: static_symbol(init_item), priority });
+            with alloc = alloc {
+                rust_inits.push(blaze_export::InitStatic { symbol: static_symbol(init_item), priority });
+            }
         }
     }
 
@@ -7112,11 +7126,13 @@ fn emit_native_from_records<'a, 'p>(
         wave.compile_gate().mark_warmed();
     }
     let overlay = wave.shared_code_for(mode);
-    let mut dep_shard_paths: AVec<'_, (CrateItemKey, PathBuf)> = OwnVec::new_in(alloc);
+    let mut dep_shard_paths = with alloc = alloc {
+        crate::guarded::Scratch::with_capacity(ids.shareable_keys.len())
+    };
     for &dep_key in ids.shareable_keys.iter() {
         let path = native_dep_code_cache_path(store, &ids.producers_digest, mode, keys, lang_crates, dep_key);
         overlay.load_shard_from_disk_once(CodeShard::Dep(dep_key), &path)?;
-        dep_shard_paths.push((dep_key, path));
+        with alloc = alloc { dep_shard_paths.push((dep_key, path)); }
     }
 
     let total_workers = usize::try_from(cx.workers())
@@ -7154,7 +7170,7 @@ fn emit_native_from_records<'a, 'p>(
         reserved_threads
     };
     wave.toolchain.save_shard_to_disk_if_dirty(CodeShard::Toolchain, &cache_path)?;
-    for (dep_key, path) in &dep_shard_paths {
+    for (dep_key, path) in dep_shard_paths.iter() {
         overlay.save_shard_to_disk_if_dirty(CodeShard::Dep(*dep_key), path)?;
     }
     // Reuse the walk's fan-out cap. A join may run another compile on this thread,
@@ -7179,11 +7195,12 @@ fn emit_native_from_records<'a, 'p>(
     let tls_ender_sym = tls_ender_symbol();
     let mut has_tls = false;
 
-    let mut untrusted_prefixes: AVec<'_, ([u8; 8], usize)> =
-        OwnVec::with_capacity_in(if is_verified_safe { untrusted_count } else { 0 }, alloc);
+    let mut untrusted_prefixes = with alloc = alloc {
+        crate::guarded::Scratch::with_capacity(if is_verified_safe { untrusted_count } else { 0 })
+    };
     if is_verified_safe {
         for (idx, key) in keys.iter().take(untrusted_count).enumerate() {
-            untrusted_prefixes.push((key.prefix(), idx));
+            with alloc = alloc { untrusted_prefixes.push((key.prefix(), idx)); }
         }
         untrusted_prefixes.sort_unstable_by_key(|&(prefix, _)| prefix);
     }
@@ -7323,7 +7340,7 @@ fn emit_native_from_records<'a, 'p>(
         shared: shared_alloc,
         join_failed: core::sync::atomic::AtomicBool::new(false),
     };
-    let mut out_bytes: AVec<'static, u8> = OwnVec::new_in(heap_alloc);
+    let mut out_bytes = OwnVec::new_in(heap_alloc);
     let exported = match dylib_exports {
         Some(exports) => {
             let _link_span = cx.span("native compile: blaze_export::export_records_dylib_par");
@@ -7576,7 +7593,8 @@ mod tests {
     use blaze_ladder::run::OverflowChecks;
     use blaze_manifest::lock::LockId;
     use blaze_mem::{Frame, Tag};
-    use blaze_own::{AVec, Alloc, Erased, Vec as OwnVec};
+    use blaze_own::{Alloc, Erased, Vec as OwnVec};
+    use crate::guarded::Scratch;
     use blaze_typeck::ItemKey;
     use blaze_unit_graph::{HostFeatureSide, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
@@ -7638,7 +7656,7 @@ mod tests {
         assert!(!script_deps_error("example", DepsDigestError::InvalidPackage(LockId(1))).is_hole());
     }
 
-    fn static_entry<'a>(byte: u8, outside: Option<&str>, alloc: Alloc<'a>) -> AVec<'a, u8> {
+    fn static_entry<'a>(byte: u8, outside: Option<&str>, alloc: Alloc<'a>) -> Scratch<'a, u8> {
         use blaze_ladder::code_records::statics;
         let mut datum = blaze_code::datum::Datum::new_in(super::DatumPlace::ReadOnly, 3, alloc);
         datum.bytes.extend_from_slice(&[byte; 8]);
@@ -7648,17 +7666,19 @@ mod tests {
         }
         let mut bytes = OwnVec::new_in(alloc);
         datum.seal().expect("seal static datum").encode(&mut bytes);
-        let mut out = OwnVec::new_in(alloc);
-        out.extend_from_slice(&statics::STATIC_ENTRY_MAGIC);
-        out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
-        out.extend_from_slice(&u32::try_from(bytes.len()).expect("datum length").to_le_bytes());
-        out.extend_from_slice(bytes.as_slice());
-        out.extend_from_slice(&[0; 12]); // no declared instances, statics or vtables
-        statics::StaticEntryView::read(out.as_slice()).expect("static entry");
-        out
+        with alloc = alloc {
+            let mut out = Scratch::with_capacity(bytes.len() + 28);
+            out.extend_from_slice(&statics::STATIC_ENTRY_MAGIC);
+            out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+            out.extend_from_slice(&u32::try_from(bytes.len()).expect("datum length").to_le_bytes());
+            out.extend_from_slice(bytes.as_slice());
+            out.extend_from_slice(&[0; 12]); // no declared instances, statics or vtables
+            statics::StaticEntryView::read(out.as_slice()).expect("static entry");
+            out
+        }
     }
 
-    fn make_plain_code_record<'a>(alloc: Alloc<'a>) -> AVec<'a, u8> {
+    fn make_plain_code_record<'a>(alloc: Alloc<'a>) -> OwnVec<u8, Alloc<'a>> {
         let mut rec = Emitted::new_in(alloc);
         for inst in [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD65F_03C0] {
             rec.code.extend_from_slice(&inst.to_le_bytes());
@@ -7668,7 +7688,7 @@ mod tests {
         bytes
     }
 
-    fn make_outside_code_record<'a>(sym: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
+    fn make_outside_code_record<'a>(sym: &str, alloc: Alloc<'a>) -> OwnVec<u8, Alloc<'a>> {
         let mut rec = Emitted::new_in(alloc);
         let insts: [u32; 4] = [
             0x9000_0010, // adrp x16, sym
@@ -7688,7 +7708,7 @@ mod tests {
         out
     }
 
-    fn wrap_as_code_entry<'a>(record_bytes: &[u8], alloc: Alloc<'a>) -> AVec<'a, u8> {
+    fn wrap_as_code_entry<'a>(record_bytes: &[u8], alloc: Alloc<'a>) -> Scratch<'a, u8> {
         wrap_as_code_entry_with_reads(record_bytes, &[], alloc)
     }
 
@@ -7696,7 +7716,7 @@ mod tests {
         record_bytes: &[u8],
         read_items: &[ItemKey],
         alloc: Alloc<'a>,
-    ) -> AVec<'a, u8> {
+    ) -> Scratch<'a, u8> {
         entry_with_reads(record_bytes, blaze_ladder::code_records::reads::ReadKind::Repr, read_items, alloc)
     }
 
@@ -7705,36 +7725,37 @@ mod tests {
         kind: blaze_ladder::code_records::reads::ReadKind,
         read_items: &[ItemKey],
         alloc: Alloc<'a>,
-    ) -> AVec<'a, u8> {
-        let mut out = OwnVec::new_in(alloc);
-        out.extend_from_slice(&ENTRY_MAGIC);
-        out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
-        out.extend_from_slice(&16u32.to_le_bytes()); // insts
-        let rec_len = u32::try_from(record_bytes.len()).expect("record fits u32");
-        out.extend_from_slice(&rec_len.to_le_bytes());
-        out.extend_from_slice(record_bytes);
-        out.extend_from_slice(&0u32.to_le_bytes()); // declared
-        out.extend_from_slice(&0u32.to_le_bytes()); // statics
-        out.extend_from_slice(&0u32.to_le_bytes()); // thread_locals
-        out.extend_from_slice(&0u32.to_le_bytes()); // vtables
-        let reads_count = u32::try_from(read_items.len()).expect("reads fit u32");
-        out.extend_from_slice(&reads_count.to_le_bytes());
-        // EntryView requires strict byte order, including the little-endian instance item.
-        let mut ordered = OwnVec::from_slice_in(read_items, alloc);
-        ordered.sort_unstable_by_key(|item| item.0.to_le_bytes());
-        for &item in &ordered {
-            let (_, encoded_name) = encode_bare_instance(item, alloc).expect("encode item name");
-            let mut question = OwnVec::with_capacity_in(9 + encoded_name.len(), alloc);
-            question.push(kind as u8);
-            question.extend_from_slice(&[0u8; 8]);
-            question.extend_from_slice(encoded_name.as_slice());
-            let q_len = u32::try_from(question.len()).expect("question fits u32");
-            out.extend_from_slice(&q_len.to_le_bytes());
-            out.extend_from_slice(question.as_slice());
-            out.extend_from_slice(&[0x55u8; 32]); // answer digest
+    ) -> Scratch<'a, u8> {
+        with alloc = alloc {
+            let mut out = Scratch::with_capacity(record_bytes.len() + 40);
+            out.extend_from_slice(&ENTRY_MAGIC);
+            out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
+            out.extend_from_slice(&16u32.to_le_bytes()); // insts
+            let rec_len = u32::try_from(record_bytes.len()).expect("record fits u32");
+            out.extend_from_slice(&rec_len.to_le_bytes());
+            out.extend_from_slice(record_bytes);
+            out.extend_from_slice(&0u32.to_le_bytes()); // declared
+            out.extend_from_slice(&0u32.to_le_bytes()); // statics
+            out.extend_from_slice(&0u32.to_le_bytes()); // thread_locals
+            out.extend_from_slice(&0u32.to_le_bytes()); // vtables
+            let reads_count = u32::try_from(read_items.len()).expect("reads fit u32");
+            out.extend_from_slice(&reads_count.to_le_bytes());
+            // EntryView requires strict byte order, including the little-endian instance item.
+            let mut ordered = Scratch::with_capacity(read_items.len());
+            ordered.extend_from_slice(read_items);
+            ordered.sort_unstable_by_key(|item| item.0.to_le_bytes());
+            for &item in ordered.iter() {
+                let (_, encoded_name) = encode_bare_instance(item, alloc).expect("encode item name");
+                let q_len = u32::try_from(9 + encoded_name.len()).expect("question fits u32");
+                out.extend_from_slice(&q_len.to_le_bytes());
+                out.push(kind as u8);
+                out.extend_from_slice(&[0u8; 8]);
+                out.extend_from_slice(encoded_name.as_slice());
+                out.extend_from_slice(&[0x55u8; 32]); // answer digest
+            }
+            EntryView::read(out.as_slice()).expect("wrapped entry decodes cleanly");
+            out
         }
-        EntryView::read(out.as_slice()).expect("wrapped entry decodes cleanly");
-        out
     }
 
     fn item_in_crate(crate_key: CrateItemKey, local_id: u64) -> ItemKey {
@@ -8081,7 +8102,7 @@ mod tests {
         }
     }
 
-    fn host_graph<'a>(units: AVec<'a, Unit<'a>>, alloc: Alloc<'a>) -> UnitGraph<'a> {
+    fn host_graph<'a>(units: OwnVec<Unit<'a>, Alloc<'a>>, alloc: Alloc<'a>) -> UnitGraph<'a> {
         UnitGraph {
             units,
             resolver: blaze_unit_graph::Resolver::V2,
@@ -8156,7 +8177,7 @@ mod tests {
 
         // Upstream `meta/build.rs` emits `cargo:version=1`.
         let meta_out = Outputs::read(b"cargo:version=1\n", "/out", OutputLimits::DEFAULT, alloc).expect("meta outputs");
-        let mut meta_bytes: AVec<'_, u8> = OwnVec::new_in(alloc);
+        let mut meta_bytes = OwnVec::new_in(alloc);
         meta_out.encode(&mut meta_bytes);
         let meta_ref = OutputsRef::open(meta_bytes.as_slice()).expect("open meta record");
 
@@ -8549,7 +8570,7 @@ mod tests {
         let alloc = heap.alloc();
         let shared = heap.shared();
 
-        let make_pos_entry = |item: ItemKey, site: u32| -> AVec<'_, u8> {
+        let make_pos_entry = |item: ItemKey, site: u32| {
             let mut rec = Emitted::new_in(alloc);
             for inst in [0xD503_201Fu32, 0xD503_201F, 0xD503_201F, 0xD65F_03C0] {
                 rec.code.extend_from_slice(&inst.to_le_bytes());
@@ -8582,10 +8603,8 @@ mod tests {
         // including L2 hits in workers that have not opened their own reader.
         let row_count = 100usize;
         let unique_keys = 32usize;
-        let mut backing: OwnVec<AVec<'_, u8>, Alloc<'_>> =
-            OwnVec::with_capacity_in(row_count, alloc);
-        let mut metas: OwnVec<(CodeSymbol, ItemKey, RowKind, bool), Alloc<'_>> =
-            OwnVec::with_capacity_in(row_count, alloc);
+        let mut backing = with alloc = alloc { Scratch::with_capacity(row_count) };
+        let mut metas = with alloc = alloc { Scratch::with_capacity(row_count) };
 
         for row in 0..row_count {
             let row_u64 = u64::try_from(row).expect("row fits u64");
@@ -8599,19 +8618,19 @@ mod tests {
             key_bytes[8..].copy_from_slice(&local_id.to_be_bytes());
             let item = ItemKey(u128::from_be_bytes(key_bytes));
 
-            if row % 32 == 30 {
-                backing.push(make_static_entry(u8::try_from(row & 0xff).unwrap_or(0)));
-                metas.push((sym, item, RowKind::Static, false));
+            let (entry, kind, has_positions) = if row % 32 == 30 {
+                (make_static_entry(u8::try_from(row & 0xff).unwrap_or(0)), RowKind::Static, false)
             } else if row % 32 == 31 {
-                backing.push(make_static_entry(u8::try_from(row & 0xff).unwrap_or(0)));
-                metas.push((sym, item, RowKind::ThreadLocal, false));
+                (make_static_entry(u8::try_from(row & 0xff).unwrap_or(0)), RowKind::ThreadLocal, false)
             } else if row % 8 == 7 {
-                backing.push(make_plain_entry());
-                metas.push((sym, item, RowKind::Instance, false));
+                (make_plain_entry(), RowKind::Instance, false)
             } else {
                 let site = u32::try_from((row % unique_keys) * 3 + 5).expect("site fits u32");
-                backing.push(make_pos_entry(item, site));
-                metas.push((sym, item, RowKind::Instance, true));
+                (make_pos_entry(item, site), RowKind::Instance, true)
+            };
+            with alloc = alloc {
+                backing.push(entry);
+                metas.push((sym, item, kind, has_positions));
             }
         }
 

@@ -822,7 +822,7 @@ impl Answer for Held {
         let Some((_, _, covered)) = self.0.iter().find(|(n, _, _)| *n == check) else { return Ok(None) };
         let none = BodyFacts { key: ABSENT, checked: Checked::Absent(Missing::NoRecord), text: ABSENT, file: check };
         let Some(covered) = covered else { return Ok(Some(none)) };
-        out.covers.extend(covered.keys.iter().copied());
+        out.extend_covers(covered.keys.iter().copied());
         Ok(Some(BodyFacts { text: covered.text, file: covered.file, ..none }))
     }
 }
@@ -1884,7 +1884,7 @@ impl Answer for BigCrateAnswer {
         let Some((i, &(_, it, key, checked))) = self.checks.iter().enumerate().find(|(_, (c, _, _, _))| *c == check) else {
             return Ok(None);
         };
-        out.covers.push(it);
+        out.extend_covers([it]);
         Ok(Some(BodyFacts {
             key,
             checked,

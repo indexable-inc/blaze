@@ -592,10 +592,7 @@ pub extern "C" fn main() -> i32 {
             ("CONST_INHERENT_LOCAL_STRUCT", "antithesis_trie_shapes::sub::Collider::const_spike_struct::InConstSpike"),
             ("CONST_INHERENT_METHOD", "antithesis_trie_shapes::sub::Collider::spike"),
         ];
-        let mut keys = blaze_own::Vec::new_in(alloc);
-        for (name, _) in cases {
-            keys.push(front.keys.item(lib(name)).unwrap_or_else(|_| panic!("{name}'s key")));
-        }
+        let keys = cases.map(|(name, _)| front.keys.item(lib(name)).unwrap_or_else(|_| panic!("{name}'s key")));
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
         let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         for ((name, want), &key) in cases.iter().zip(keys.iter()) {
@@ -619,10 +616,14 @@ pub extern "C" fn main() -> i32 {
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut program = Front2Program::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("Front2Program: {e}"));
         let tn = program.type_names().expect("Front2Program implements TypeNames");
-        let mut main_path = blaze_own::String::new_in(alloc);
+        let mut main_path = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), alloc);
         let entry = program.entry().expect("entry");
         let main_key = program.function(entry).key;
-        assert!(tn.item_path(main_key, &mut |s| main_path.push_str(s)));
+        assert!(tn.item_path(main_key, &mut |s| {
+            with alloc = alloc {
+                main_path.push_str(s);
+            }
+        }));
         assert_eq!(main_path.as_str(), "antithesis_trie_shapes::main");
 
         let built = blaze_ladder::run::build_with(&mut program, blaze_build::OverflowChecks::On, alloc)
@@ -737,10 +738,7 @@ pub extern "C" fn main() -> i32 {
             ("SUB", "dyn dyn_assoc_names::Sub<OwnAssoc = bool, SuperAssoc = i32> + core::marker::Send"),
             ("DYN_IMPL_LOCAL", "<dyn dyn_assoc_names::Sub<OwnAssoc = bool, SuperAssoc = i32>>::local_in_dyn_impl::_f"),
         ];
-        let mut keys = blaze_own::Vec::new_in(alloc);
-        for (name, _) in cases {
-            keys.push(front.keys.item(lib(name)).unwrap_or_else(|_| panic!("{name}'s key")));
-        }
+        let keys = cases.map(|(name, _)| front.keys.item(lib(name)).unwrap_or_else(|_| panic!("{name}'s key")));
         let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: None };
         let mut consts = Consts::new_in(blaze_own::testing::heap().alloc());
         for ((name, want), &key) in cases.iter().zip(keys.iter()) {

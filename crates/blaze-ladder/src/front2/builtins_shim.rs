@@ -34,7 +34,7 @@ use blaze_tier::record::FormError;
 use blaze_emit::{RecordEmitError, RoutinePlaces};
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_zir::body::head;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{ItemKey, List, PortableTys};
 
@@ -253,7 +253,7 @@ pub struct Bound {
 
 impl Bound {
     /// Each found routine's instance: its fn with no generic arguments (`List::EMPTY`), named
-    /// by symbols.rs `encode_instance` as every declared instance is.
+    /// by symbols.rs `encode_instance_into` as every declared instance is.
     pub fn new(found: Builtins, ground: &PortableTys<'_>, alloc: Alloc<'static>) -> Result<Bound, SymbolError> {
         let mut bound = Bound {
             found,
@@ -290,7 +290,7 @@ impl Bound {
     /// Appends one callee per found routine to an instance's function references `funcs` (in
     /// [`SoftFloat::ALL`]'s order, after the instance's own) and gives the emitter's table of
     /// their places.
-    pub fn bind<'b>(&'b self, funcs: &mut AVec<'_, Callee<'_>>) -> Result<Routines<'b>, CodeRecordError> {
+    pub fn bind<'b>(&'b self, funcs: &mut CapVec<Callee<'_>>) -> Result<Routines<'b>, CodeRecordError> using alloc: Alloc<'_> {
         self.as_ref().bind(funcs)
     }
 
@@ -312,16 +312,7 @@ pub struct BoundRef<'a> {
 
 impl<'a> BoundRef<'a> {
     /// Appends one callee per found routine to `funcs` and returns the emitter's routine table.
-    pub fn bind(self, funcs: &mut AVec<'_, Callee<'_>>) -> Result<Routines<'a>, CodeRecordError> {
-        self.bind_in(funcs)
-    }
-
-    /// Appends one callee per found routine to `funcs` (any explicit allocator) and returns the
-    /// emitter's routine table.
-    pub fn bind_in<A: core::alloc::Allocator>(
-        self,
-        funcs: &mut Vec<Callee<'_>, A>,
-    ) -> Result<Routines<'a>, CodeRecordError> {
+    pub fn bind(self, funcs: &mut CapVec<Callee<'_>>) -> Result<Routines<'a>, CodeRecordError> using alloc: Alloc<'_> {
         let mut places = RoutinePlaces::NONE;
         for r in SoftFloat::ALL {
             let Some(symbol) = self.symbols.get(r as usize).copied().flatten() else { continue };
@@ -446,11 +437,11 @@ mod tests {
     use blaze_lir::func::Conv;
     use blaze_lir::legalize::SoftFloat;
     use blaze_lir::{BlockKind, Builder, Flags, Full, Func, Op, Ty};
-    use blaze_own::{AVec, Alloc, FixedVec};
+    use blaze_own::{Alloc, FixedVec};
     use blaze_typeck::{ItemKey, PortableTys};
 
     use super::{Bound, Builtins, COUNT};
-    use crate::code_records::{Callee, Declared, EntryView, InstanceNames, make_entry};
+    use crate::code_records::{EntryView, InstanceNames, make_entry};
 
     /// `fn(a: f128, b: f128) -> f128 { a + b }`, calling nothing of its own.
     fn add_f128(alloc: Alloc<'static>) -> Func<Alloc<'static>> {
@@ -481,11 +472,11 @@ mod tests {
         let keys: [ItemKey; COUNT] = core::array::from_fn(|k| ItemKey(0xb0_0000 + k as u128));
         let ground = PortableTys::new_in(alloc);
         let bound = Bound::new(Builtins::of_keys(keys), &ground, alloc).expect("24 plain fns name their instances");
-        let mut funcs: AVec<'_, Callee<'_>> = AVec::new_in(alloc);
-        let routines = bound.bind(&mut funcs).expect("24 places fit");
+        let mut funcs = super::Covariant::new(super::CapVec::new(), alloc);
+        let routines = with alloc = alloc { bound.bind(&mut funcs) }.expect("24 places fit");
         assert_eq!(funcs.len(), COUNT, "one function reference per routine");
         let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
-        let mut declared: AVec<'_, Declared<'_>> = AVec::new_in(alloc);
+        let mut declared = super::Covariant::new(super::CapVec::new(), alloc);
         let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
         let func = add_f128(alloc);
         let entry = make_entry(blaze_lir::verify(func.view()).expect("the f128 add is valid LIR"), &names, routines, &mut declared, isa, alloc)

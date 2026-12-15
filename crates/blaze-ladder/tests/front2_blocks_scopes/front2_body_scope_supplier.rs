@@ -17,7 +17,6 @@ use blaze_own::Erased;
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::body_scopes::{NoSurface, Stored, StoredBodyScopes, Supplied};
 use blaze_ladder::front2::locals::{BodyScopes, NoBodyScope};
-use blaze_own::AVec;
 use blaze_scope::body_scope::body_scope;
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::prepares::Prepares;
@@ -35,7 +34,8 @@ pub fn main() {}
 struct Bodies;
 
 impl Par for Bodies {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    // The external scope driver owns this allocator-typed output buffer.
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
         Serial.map(n, f, out);
     }
 

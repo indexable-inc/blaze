@@ -85,7 +85,9 @@ fn print_trace<'n>(names: &'n Names<'n>, keys: &Keys, t: &Trace<'_>) {
         for c in t.cands().iter().filter(|c| c.input == g.input) {
             let what = match c.choice.source {
                 Source::Impl(d) => def_text(names, keys, d),
-                _ => format!("def {:x}", c.choice.def.0),
+                Source::Builtin(_) | Source::ParamEnv { .. } | Source::AliasBound { .. } | Source::CoherenceUnknowable => {
+                    format!("def {:x}", c.choice.def.0)
+                }
             };
             let fate = match c.fate {
                 Fate::Refused(why) => format!("refused ({why:?})"),

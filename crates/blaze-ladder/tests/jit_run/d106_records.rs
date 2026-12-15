@@ -30,7 +30,7 @@ use blaze_emit::{Isa, Os};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
 use blaze_ids::{ContentId, Hasher};
-use blaze_ladder::body_ids::{BodyId, BodyIds, Counts, Read};
+use blaze_ladder::body_ids::{BodyId, BodyIds, Counts, EntryBuffer, Read};
 use blaze_ladder::code_records::{Builder, CodeStore, MemoryStore, Settings, TierName};
 use blaze_ladder::crates::{Inputs, Toolchain, UserCrate};
 use blaze_ladder::front2::keys::checker_of;
@@ -1853,7 +1853,7 @@ pub extern \"C-unwind\" fn main() -> i32 {
                 static_target = Some(t.symbol);
                 static_count += 1;
             }
-            _ => {}
+            Space::Func | Space::Tls | Space::Outside | Space::WeakOutside => {}
         }
     }
     assert_eq!(vtable_count, 1, "META datum targets one vtable");
@@ -1971,15 +1971,15 @@ pub extern \"C-unwind\" fn main() -> i32 {
         fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
             self.fns.set_checked_body_digest(digest);
         }
-        fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut blaze_own::Vec<u8, Alloc<'_>>) -> Result<(), Self::Error> {
+        fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             self.fns.make(grant, tabled, name, entry)
         }
-        fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut blaze_own::Vec<u8, Alloc<'_>>) -> Result<(), Self::Error> {
+        fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             // Fresh pooled worker: `entry = None` -> `program.fn_count() == 0` and no ADTs loaded yet.
             let mut fresh = Maker::new(self.names, None, &self.b, alloc());
             fresh.make_static(grant, item, entry)
         }
-        fn make_thread_local(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut blaze_own::Vec<u8, Alloc<'_>>) -> Result<(), Self::Error> {
+        fn make_thread_local(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut EntryBuffer<'_>) -> Result<(), Self::Error> {
             self.fns.make_thread_local(grant, item, entry)
         }
         fn verify_keyed(&mut self, key: blaze_ladder::code_records::CodeKey, under: blaze_ladder::code_records::CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, Self::Error> {

@@ -21,7 +21,7 @@ use blaze_core::wait::Clock;
 use blaze_emit::Optimizer;
 use blaze_launch_rt::exec::Executable;
 use blaze_lir::{VerifyError, func::View, verify};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_tier::{
     Arch, Machine, Names, Os, Outside, RoutinePlaces, Tier, TierError,
     record::{FormError, encode, place, read, seal},
@@ -120,7 +120,8 @@ impl CompiledComptime {
         let emitted = Optimizer::standalone().emit(verified, &PureNoNames, machine, alloc).map_err(DirectExecError::Emit)?;
 
         let sealed = seal(emitted).map_err(DirectExecError::Seal)?;
-        let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
+        // blaze_tier::record::encode writes directly into an allocator-bearing byte buffer.
+        let mut bytes = crate::code_records::EncodedRecord::new_in(alloc);
         encode(&sealed, &mut bytes);
         let rec_view = read(&bytes).map_err(DirectExecError::Read)?;
         let code_bytes = rec_view.code().len();

@@ -97,7 +97,7 @@ fn check_future_imports(program: &str, cases: &[(&str, Option<&str>)]) {
     for &(name, error) in cases {
         let b = bodies.iter().find_map(|&(b, _)| match b {
             BodyRef::Free(k) if names.item_text(k)?.name == Some(name) => Some(b),
-            _ => None,
+            BodyRef::Free(_) | BodyRef::Member { .. } => None,
         }).unwrap_or_else(|| panic!("missing {name}"));
         let got = world.check(b, alloc);
         assert!(got.gaps.is_empty() && got.refused.is_none() && got.undecided.is_empty(), "{name}: {got:?}");

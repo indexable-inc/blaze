@@ -435,7 +435,6 @@ pub(crate) fn run_logout(
 
 #[cfg(test)]
 mod tests {
-    use core::alloc::Allocator;
     use core::time::Duration;
     use std::sync::Arc;
 
@@ -448,7 +447,7 @@ mod tests {
         decode_pull_batch_req, encode_pull_batch_resp,
     };
     use blaze_own::testing::{Counting, TestHeap, heap as test_heap};
-    use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec, with_brand};
+    use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, with_brand};
     use bstd::args::ArgList;
     use bstd::env::Vars;
     use bstd::io::{Io, Limits, NativeWorld, SimWorld};
@@ -534,14 +533,13 @@ mod tests {
     }
 
     impl RemoteCasTransport for RecordingAuthTransport {
-        fn get_bytes<'id, A: Allocator>(
+        fn get_bytes(
             &mut self,
             url: &str,
             auth_header: Option<&str>,
             _max_bytes: u64,
-            out_buf: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
-        ) -> Result<bool, RemoteCasClientError> {
+            out_buf: &mut blaze_own::cap::Vec<u8>,
+        ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
             self.get_calls = self.get_calls.saturating_add(1);
             self.last_get_url = FixedString::new();
             let _ = self.last_get_url.try_push_str(url);
@@ -550,20 +548,19 @@ mod tests {
                 let _ = self.last_get_auth.try_push_str(auth);
             }
             out_buf
-                .try_extend_from_slice(alloc, self.ribbon_wire.as_slice())
+                .try_extend_from_slice(self.ribbon_wire.as_slice())
                 .map_err(|_| RemoteCasClientError::AllocFailure)?;
             Ok(true)
         }
 
-        fn post_batch<'id, A: Allocator>(
+        fn post_batch(
             &mut self,
             url: &str,
             auth_header: Option<&str>,
             req_body: &[u8],
             _max_resp_bytes: u64,
-            out_buf: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
-        ) -> Result<(), RemoteCasClientError> {
+            out_buf: &mut blaze_own::cap::Vec<u8>,
+        ) -> Result<(), RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
             if url.ends_with("/reconcile") {
                 self.post_reconcile_calls = self.post_reconcile_calls.saturating_add(1);
                 self.last_reconcile_url = FixedString::new();
@@ -572,47 +569,41 @@ mod tests {
                 if let Some(auth) = auth_header {
                     let _ = self.last_reconcile_auth.try_push_str(auth);
                 }
-                let erased = Erased::new(alloc.alloc());
-                let resp_bytes = with alloc = erased.handle() {
-                    let req = LinearGuard::new(
-                        decode_iblt_message(req_body, DeltaSyncLimits::SHIPPED)
-                            .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?,
-                        move |m: IbltMessage| m.drop_with(alloc),
-                    );
-                    let IbltMessage::ReconcileReq(client) = &*req else {
-                        return Err(RemoteCasClientError::TransportFailed);
-                    };
-                    let seed = client.seed();
-                    let count = u32::try_from(client.symbols().len()).unwrap_or(0);
-                    let server = LinearGuard::new(
-                        RatelessSketch::from_keys(&[self.remote_key], 0, count, seed)
-                            .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?,
-                        move |s: RatelessSketch| s.drop_with(alloc),
-                    );
-                    let diff = LinearGuard::new(
-                        server
-                            .subtract(client)
-                            .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?,
-                        move |s: RatelessSketch| s.drop_with(alloc),
-                    );
-                    let outcome = diff
-                        .peel()
-                        .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?;
-                    let msg = LinearGuard::new(
-                        IbltMessage::ReconcileResp { seed, outcome },
-                        move |m: IbltMessage| m.drop_with(alloc),
-                    );
-                    let wire = LinearGuard::new(
-                        encode_iblt_message(&msg)
-                            .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?,
-                        move |v: blaze_own::cap::Vec<u8>| v.drop_with(alloc),
-                    );
-                    wire.as_slice().to_vec()
+                let req = LinearGuard::new(
+                    decode_iblt_message(req_body, DeltaSyncLimits::SHIPPED)
+                        .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?,
+                    move |m: IbltMessage| m.drop_with(alloc),
+                );
+                let IbltMessage::ReconcileReq(client) = &*req else {
+                    return Err(RemoteCasClientError::TransportFailed);
                 };
-                out_buf
-                    .try_extend_from_slice(alloc, resp_bytes.as_slice())
-                    .map_err(|_| RemoteCasClientError::AllocFailure)?;
-                return Ok(());
+                let seed = client.seed();
+                let count = u32::try_from(client.symbols().len()).unwrap_or(0);
+                let server = LinearGuard::new(
+                    RatelessSketch::from_keys(&[self.remote_key], 0, count, seed)
+                        .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?,
+                    move |s: RatelessSketch| s.drop_with(alloc),
+                );
+                let diff = LinearGuard::new(
+                    server
+                        .subtract(client)
+                        .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?,
+                    move |s: RatelessSketch| s.drop_with(alloc),
+                );
+                let outcome = diff
+                    .peel()
+                    .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?;
+                let msg = LinearGuard::new(
+                    IbltMessage::ReconcileResp { seed, outcome },
+                    move |m: IbltMessage| m.drop_with(alloc),
+                );
+                let wire = LinearGuard::new(
+                    encode_iblt_message(&msg)
+                        .map_err(|e| RemoteCasClientError::Cas(RemoteCasError::DeltaSync(e)))?,
+                    move |v: blaze_own::cap::Vec<u8>| v.drop_with(alloc),
+                );
+                return out_buf.try_extend_from_slice(wire.as_slice())
+                    .map_err(|_| RemoteCasClientError::AllocFailure);
             }
 
             self.post_batch_calls = self.post_batch_calls.saturating_add(1);
@@ -641,15 +632,16 @@ mod tests {
                     }
                 }
             }
-            let resp = LinearGuard::new(
-                encode_pull_batch_resp(items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
-                    .map_err(RemoteCasClientError::Cas)?,
-                |v| v.free(alloc),
-            );
-            out_buf
-                .try_extend_from_slice(alloc, resp.as_slice())
-                .map_err(|_| RemoteCasClientError::AllocFailure)?;
-            Ok(())
+            with_brand(|brand| {
+                let codec = BrandedAlloc::new(alloc, brand);
+                let resp = LinearGuard::new(
+                    encode_pull_batch_resp(items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &codec)
+                        .map_err(RemoteCasClientError::Cas)?,
+                    |v| v.free(&codec),
+                );
+                out_buf.try_extend_from_slice(resp.as_slice())
+                    .map_err(|_| RemoteCasClientError::AllocFailure)
+            })
         }
     }
 
@@ -670,16 +662,15 @@ mod tests {
             Ok(())
         }
 
-        fn read_record<'id, A: Allocator>(
+        fn read_record(
             &self,
             key: &[u8; 32],
-            out: &mut UnmanagedVec<'id, u8>,
-            alloc: &BrandedAlloc<'id, A>,
-        ) -> Result<bool, RemoteCasClientError> {
+            out: &mut blaze_own::cap::Vec<u8>,
+        ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
             if let Some((k, bytes)) = self.stored.as_ref()
                 && k == key
             {
-                out.try_extend_from_slice(alloc, bytes.as_slice())
+                out.try_extend_from_slice(bytes.as_slice())
                     .map_err(|_| RemoteCasClientError::AllocFailure)?;
                 return Ok(true);
             }

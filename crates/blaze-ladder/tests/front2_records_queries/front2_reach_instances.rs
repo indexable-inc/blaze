@@ -245,11 +245,11 @@ fn walk(krate: &'static str, src: &'static str, trait_name: Option<&'static str>
         if h.trait_ != trait_key || trait_key.is_none() {
             return None;
         }
-        let shown = match records.store.tys.view().get(h.self_ty) {
-            Some(PNode::Adt(a, _)) => type_name(*a).map_or_else(|| String::from("other"), String::from),
-            _ => String::from("other"),
-        };
-        Some((shown, name.to_string()))
+        let shown = records.store.tys.view().get(h.self_ty).and_then(|node| {
+            let PNode::Adt(a, _) = node else { return None };
+            type_name(*a)
+        });
+        Some((shown.unwrap_or("other").to_string(), name.to_string()))
     };
     let mut impl_fns: Vec<String> = census.fns.iter().filter_map(|(k, _)| of_impl(*k)).map(|(t, f)| format!("{t}::{f}")).collect();
     impl_fns.sort();
@@ -268,7 +268,10 @@ fn walk(krate: &'static str, src: &'static str, trait_name: Option<&'static str>
         let shown = match shape {
             Shape::Param => Some("Param"),
             Shape::Adt(a) => type_name(*a),
-            _ => None,
+            Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Uint(_) | Shape::Float(_) | Shape::Str | Shape::Never
+            | Shape::Tuple(_) | Shape::Record(..) | Shape::Union(_) | Shape::Ref(_) | Shape::OutRef | Shape::Ptr(_)
+            | Shape::Array | Shape::Slice | Shape::Pat | Shape::FnDef(_) | Shape::FnPtr(_) | Shape::Closure
+            | Shape::Opaque(_) | Shape::Foreign(_) | Shape::Dynamic(_) | Shape::AnyInt | Shape::AnyFloat => None,
         };
         if let Some(s) = shown {
             pairs.push(format!("{name}@{s}"));

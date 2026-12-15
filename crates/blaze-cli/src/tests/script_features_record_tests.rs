@@ -17,16 +17,16 @@
 //! miss and a put): the key holds the tool (rule 52).
 //! A child of main.rs's tests: its helpers are theirs.
 
-use std::boxed::Box as StdBox;
 use std::collections::BTreeMap as StdMap;
 use std::string::String as StdString;
 use std::vec::Vec as StdVec;
 
 use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::testing::{TestArena, TestArenaOpts};
+use blaze_own::{Alloc, CollectIn as _};
 use blaze_toolchain::{Shelf, ToolchainId};
-use blaze_unit_graph::{CfgAtom, Resolver, Unit, UnitGraph, UnitKind};
+use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitGraph, UnitKind};
 use blaze_world::lib_features_record::FeatureRecords;
 use blaze_world::{Packages, Place, Side, Tree, World, WorldError};
 use edition::{Edition as Syntax, PackageEdition};
@@ -66,8 +66,8 @@ impl Shelf for Memory {
 
 struct Member;
 
-impl Packages<'static> for Member {
-    fn place(&mut self, _package: LockId) -> Result<Place<'static>, WorldError<'static>> {
+impl<'w> Packages<'w> for Member {
+    fn place(&mut self, _package: LockId) -> Result<Place<'w>, WorldError<'w>> {
         Ok(Place::Checkout { dir: "hello" })
     }
 }
@@ -80,16 +80,15 @@ impl Tree for NoFiles {
     }
 }
 
-/// The world of `hello` (Rust 2021, so it opens std) over the fixture's shelf with
-/// [`STAGED_STD`], and the toolchain's id (blaze-world script_setting_tests.rs `hello`).
-fn hello() -> (World<'static>, ToolchainId) {
+/// The unit graph of `hello` (Rust 2021, so it opens std).
+fn hello<'a>() -> (Lock<'a>, UnitGraph<'a>) using alloc: Alloc<'a> {
     let text = "version = 4\n\n[[package]]\nname = \"hello\"\nversion = \"0.1.0\"\n";
-    let lock: &'static Lock<'static> = StdBox::leak(StdBox::new(Lock::read(text.as_bytes(), a()).expect("the lock reads")));
-    let s = |text: &str| AString::from_str_in(text, a());
-    let cfg = AVec::from_array_in([
-        CfgAtom::pair("target_os", "macos", a()),
-        CfgAtom::flag("unix", a()),
-    ], a());
+    let lock = Lock::read(text.as_bytes(), alloc).expect("the lock reads");
+    let s = |text: &str| Text::from_str_in(text, alloc);
+    let cfg = [
+        CfgAtom::pair("target_os", "macos", alloc),
+        CfgAtom::flag("unix", alloc),
+    ].into_iter().collect_in(alloc);
     let member = Unit {
         package: lock.named("hello").next().expect("in the lock"),
         name: s("hello"),
@@ -100,20 +99,19 @@ fn hello() -> (World<'static>, ToolchainId) {
         edition: PackageEdition { syntax: Syntax::Edition2021, blaze: None },
         crate_name: s("hello"),
         root: s("src/lib.rs"),
-        features: AVec::new_in(a()),
+        features: core::iter::empty().collect_in(alloc),
         cfg,
-        deps: AVec::new_in(a()),
+        deps: core::iter::empty().collect_in(alloc),
         build_script: None,
         links: None,
     };
-    let units = AVec::from_array_in([member], a());
-    let graph: &'static UnitGraph<'static> = StdBox::leak(StdBox::new(UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }));
-    let (id, files) = blaze_world::fixture::shelf(TRIPLE, STAGED_STD, TARGET_CFG, a());
-    let mut shelf = Memory(files.into_iter().collect());
-    let b = blaze_own::testing::bump();
-    let listed = blaze_world::open_list(&mut shelf, id, TRIPLE, graph, lock, &mut Member, b).unwrap_or_else(|e| panic!("{e}"));
-    let listed = StdBox::leak(StdBox::new(listed));
-    (blaze_world::world(graph, lock, listed, &mut Member, &NoFiles, b).unwrap_or_else(|e| panic!("{e}")), id)
+    let graph = UnitGraph {
+        units: core::iter::once(member).collect_in(alloc),
+        resolver: Resolver::V2,
+        meta: core::iter::empty().collect_in(alloc),
+        left_out: core::iter::empty().collect_in(alloc),
+    };
+    (lock, graph)
 }
 
 /// [`crate::scripts::CommandFeatures`] counted: its hits and its puts (a put is a walk), and
@@ -145,7 +143,7 @@ impl FeatureRecords for Counted<'_, '_, '_, '_> {
 
 /// One command's target-side table under `tool`: its rows (debug-printed), its hits, its puts
 /// and the key put; then the answer's save keeps the toolchain's records under its root.
-fn command(io: &Io, world: &World<'static>, toolchain: ToolchainId, tool: blaze_drive::Tool) -> (StdVec<StdString>, u32, u32, Option<ContentId>) {
+fn command(io: &Io, world: &World<'_>, toolchain: ToolchainId, tool: blaze_drive::Tool) -> (StdVec<StdString>, u32, u32, Option<ContentId>) {
     with_store(io, |cx, store, _, _| {
         let mut features = crate::scripts::CommandFeatures { cx, store: &mut *store, held: bstd::mem::Bytes::new_in(cx.frame(), "a library-features record") };
         let mut counted = Counted { inner: &mut features, hits: 0, puts: 0, put: None };
@@ -165,7 +163,13 @@ fn the_second_command_reads_the_library_features_record_and_never_walks() {
     let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
     write(&io, "Cargo.toml", "[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     write(&io, "src/lib.rs", "pub fn f() -> u8 {\n    1\n}\n");
-    let (world, toolchain) = hello();
+    let arena = TestArena::new(TestArenaOpts { .. });
+    let (lock, graph) = with alloc = arena.arena().alloc() { hello() };
+    let (toolchain, files) = blaze_world::fixture::shelf(TRIPLE, STAGED_STD, TARGET_CFG, a());
+    let mut shelf = Memory(files.into_iter().collect());
+    let b = arena.arena().bump();
+    let listed = blaze_world::open_list(&mut shelf, toolchain, TRIPLE, &graph, &lock, &mut Member, b).unwrap_or_else(|e| panic!("{e}"));
+    let world = blaze_world::world(&graph, &lock, &listed, &mut Member, &NoFiles, b).unwrap_or_else(|e| panic!("{e}"));
     let (first, first_hits, first_puts, key) = command(&io, &world, toolchain, TOOL);
     assert_eq!((first_hits, first_puts), (0, 1), "the first command walks once and puts the record");
     let key = key.expect("the record's key");

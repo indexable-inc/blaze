@@ -15,31 +15,38 @@
 //! of the body's `type_lists` and `OwnTys` overlay with the resulting `ConstValue`, and lets
 //! `check_body` re-check the body with the real constant value.
 
-use blaze_typeck::zir::{ConstGapWhy, ConstSite};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
+use blaze_typeck::zir::{ConstGapWhy, ConstSite};
 use blaze_typeck::{List, PNode, PTy, PTys};
 
-use super::body::Body;
+use super::body::{Body, trim_marks};
 use super::const_words::identifiers;
 use super::check::{CheckFail, Records, const_eval_fail, const_nested_fail, eval_len};
 use super::locals::LocalNs;
 use super::source::NamesSource;
 use super::types::Heads as _;
+use crate::guarded::Covariant;
 
 /// Local patched copies of `body.tys` and `body.typeck.type_lists` held across rounds of
 /// `check_body` when one or more deferred `BodyConst` gaps have been evaluated.
 pub(super) struct PatchedConsts {
     pub(super) tys: tc::OwnTys<'static>,
-    pub(super) type_lists: AVec<'static, PTy>,
-    pub(super) resolved: AVec<'static, bool>,
+    pub(super) type_lists: Covariant<'static, Vec<PTy>>,
+    resolved: Covariant<'static, Vec<bool>>,
+}
+
+impl PatchedConsts {
+    pub(super) fn is_resolved(&self, index: usize) -> bool {
+        self.resolved.as_slice().get(index).copied().unwrap_or(false)
+    }
 }
 
 /// Whether `body` still has at least one unresolved `ConstSite::Arg` gap whose parameter type
 /// can be supplied after `blaze-typeck` resolves the callee.
 pub(super) fn has_resolvable_gap(body: &Body<'_>, patched: Option<&PatchedConsts>) -> bool {
     body.typeck.const_gaps.iter().enumerate().any(|(idx, gap)| {
-        !patched.is_some_and(|p| p.resolved.get(idx).copied().unwrap_or(false))
+        !patched.is_some_and(|p| p.is_resolved(idx))
             && gap.site == ConstSite::Arg
             && matches!(gap.why, ConstGapWhy::AnonInBody(_) | ConstGapWhy::NegativeNoSuffix)
     })
@@ -62,7 +69,7 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
     let mut progress = false;
 
     for (gap_idx, &gap) in body.typeck.const_gaps.iter().enumerate() {
-        if patched.as_ref().is_some_and(|p| p.resolved.get(gap_idx).copied().unwrap_or(false)) {
+        if patched.as_ref().is_some_and(|p| p.is_resolved(gap_idx)) {
             continue;
         }
         if gap.site != ConstSite::Arg || !matches!(gap.why, ConstGapWhy::AnonInBody(_) | ConstGapWhy::NegativeNoSuffix) {
@@ -111,14 +118,8 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
             let Some(scope) = expr_scope else { continue };
             let Ok(leading) = u32::try_from(source.len().saturating_sub(source.trim_start().len())) else { continue };
             let Ok(text_len) = u32::try_from(text.len()) else { continue };
-            marks.retain_mut(|(start, _)| {
-                if *start < leading || *start - leading >= text_len {
-                    return false;
-                }
-                *start -= leading;
-                true
-            });
-            super::anon::Ask::in_body(types_at, ty_node, edition, text, body.owner, scope.0, self_).map(|a| a.carry_marks(marks))
+            let marks = trim_marks(&mut marks, leading, text_len);
+            super::anon::Ask::in_body(types_at, ty_node, edition, text, body.owner, scope.0, self_).map(|a| a.attach_marks(marks, alloc))
         } else if let Some((self_ty, self_node)) = self_ {
             super::anon::Ask::of_self(types_at, ty_node, edition, inner, self_ty, self_node)
         } else {
@@ -153,11 +154,9 @@ pub(super) fn resolve<'n, S: NamesSource<'n>>(
             }
         };
 
-        let p = patched.get_or_insert_with(|| {
-            let mut type_lists = AVec::with_capacity_in(body.typeck.type_lists.len(), alloc);
-            type_lists.extend_from_slice(&body.typeck.type_lists);
-            let mut resolved = AVec::with_capacity_in(body.typeck.const_gaps.len(), alloc);
-            resolved.resize(body.typeck.const_gaps.len(), false);
+        let p = patched.get_or_insert_with(|| with alloc = alloc {
+            let type_lists = Covariant::new(Vec::from_slice(&body.typeck.type_lists), alloc);
+            let resolved = Covariant::new(Vec::from_elem(false, body.typeck.const_gaps.len()), alloc);
             PatchedConsts { tys: body.tys.clone_in(alloc), type_lists, resolved }
         });
         let ty_pty = p.tys.push_node(&mut r.store.tys, ty_node).map_err(|error| CheckFail::Check { owner: body.owner, error })?;

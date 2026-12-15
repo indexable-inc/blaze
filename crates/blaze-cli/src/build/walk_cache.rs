@@ -12,7 +12,7 @@ use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::{ExportLtoMachine, LtoProducerId};
-use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
+use blaze_own::{Alloc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
 
@@ -1050,7 +1050,7 @@ impl<'m, 'n, 's, 'e, 'i, 'id, 'v, 'c> LazyVerifyMaker<'m, 'n, 's, 'e, 'i, 'id, '
         order: body_ids::Order,
         proof: &crate::run_ids::Runnable,
         name: &[u8],
-        entry: &mut AVec<'_, u8>,
+        entry: &mut body_ids::EntryBuffer<'_>,
     ) -> Result<(), body_ids::WalkError<RunError>> {
         self.ensure_prepared();
         self.maker.make_order(order, proof, name, entry)
@@ -1069,17 +1069,17 @@ impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_
         self.maker.set_checked_body_digest(digest);
     }
 
-    fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+    fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut body_ids::EntryBuffer<'_>) -> Result<(), Self::Error> {
         self.ensure_prepared();
         self.maker.make(grant, tabled, name, entry)
     }
 
-    fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+    fn make_static(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut body_ids::EntryBuffer<'_>) -> Result<(), Self::Error> {
         self.ensure_prepared();
         self.maker.make_static(grant, item, entry)
     }
 
-    fn make_thread_local(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+    fn make_thread_local(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut body_ids::EntryBuffer<'_>) -> Result<(), Self::Error> {
         self.ensure_prepared();
         self.maker.make_thread_local(grant, item, entry)
     }
@@ -1126,21 +1126,21 @@ impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
     type Error = RunError;
     type Grant = PoolGrant<crate::run_ids::Runnable>;
 
-    fn make(&mut self, _grant: &Self::Grant, tabled: ItemKey, _name: &[u8], _entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+    fn make(&mut self, _grant: &Self::Grant, tabled: ItemKey, _name: &[u8], _entry: &mut body_ids::EntryBuffer<'_>) -> Result<(), Self::Error> {
         Err(RunError::OneBody {
             key: tabled,
             why: "unexpected synchronous make on coordinator during Walk::begin (engine_export.rs)",
         })
     }
 
-    fn make_static(&mut self, _grant: &Self::Grant, item: ItemKey, _entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+    fn make_static(&mut self, _grant: &Self::Grant, item: ItemKey, _entry: &mut body_ids::EntryBuffer<'_>) -> Result<(), Self::Error> {
         Err(RunError::OneBody {
             key: item,
             why: "unexpected synchronous make_static on coordinator during Walk::begin (engine_export.rs)",
         })
     }
 
-    fn make_thread_local(&mut self, _grant: &Self::Grant, item: ItemKey, _entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
+    fn make_thread_local(&mut self, _grant: &Self::Grant, item: ItemKey, _entry: &mut body_ids::EntryBuffer<'_>) -> Result<(), Self::Error> {
         Err(RunError::OneBody {
             key: item,
             why: "unexpected synchronous make_thread_local on coordinator during Walk::begin (engine_export.rs)",
@@ -1254,7 +1254,7 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
     edge_cache: &WalkEdgeCache<'_>,
     most: usize,
     scratch: &mut Scratch<'a>,
-    made_buf: &mut AVec<'_, u8>,
+    made_buf: &mut body_ids::EntryBuffer<'_>,
     shared_alloc: SharedAlloc<'static>,
 ) -> Result<
     (Stepped, bool, Option<[u8; 32]>, Option<Vec<u8, SharedAlloc<'static>>>, bool),
@@ -1322,7 +1322,9 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
         );
         match verified {
             Ok(Some(handoff)) => {
-                made_buf.extend_from_slice(&handoff.entry);
+                with alloc = made_buf.get().1 {
+                    made_buf.extend_from_slice(&handoff.entry);
+                }
                 captured_lir = handoff.lir.map(|lir| {
                     let mut bytes = Vec::with_capacity_in(lir.len(), shared_alloc);
                     bytes.extend_from_slice(&lir);

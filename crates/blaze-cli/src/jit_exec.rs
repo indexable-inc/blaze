@@ -61,7 +61,7 @@ pub(crate) fn command(
         || crate::env_var(env, blaze_paths::env_vars::BLAZE_STATS)?
             .is_some_and(|v| !v.is_empty() && v != "0");
 
-    let manifest = JitBuildManifest::decode_hex(manifest_hex, erased.handle()).map_err(|why| {
+    let manifest = JitBuildManifest::decode_hex(manifest_hex, frame).map_err(|why| {
         CliError::Export(blaze_own::Box::new_in(
             crate::build::ExportCliError::JitManifest {
                 shown: crate::build::owned_fmt_err(format_args!("{why}"), frame, heap.alloc()),
@@ -71,11 +71,11 @@ pub(crate) fn command(
     })?;
 
     let picked = run_package::Program {
-        package: manifest.package.as_str(),
-        bin: manifest.bin.as_str(),
-        manifest: manifest.manifest.as_str(),
-        root: manifest.root.as_str(),
-        edition: manifest.edition.as_str(),
+        package: manifest.package,
+        bin: manifest.bin,
+        manifest: manifest.manifest,
+        root: manifest.root,
+        edition: manifest.edition,
     };
     let scope = match manifest.scope_kind {
         JitScopeKind::Whole => CheckScope::Whole,
@@ -107,7 +107,7 @@ pub(crate) fn command(
         arg0: Some(arg0),
         store_home: manifest.home_root(),
         pgo_key: Some(pgo_key),
-        workspace_root: Some(manifest.checkout.as_str()),
+        workspace_root: Some(manifest.checkout),
         ..OwnOverrides::default()
     };
 
@@ -120,11 +120,11 @@ pub(crate) fn command(
         err,
         phases,
         heap,
-        manifest.checkout.as_str(),
-        manifest.store_home.as_deref(),
-        manifest.blaze_home.as_deref(),
-        manifest.cargo_home.as_deref(),
-        manifest.sdk_root.as_deref(),
+        manifest.checkout,
+        manifest.store_home,
+        manifest.blaze_home,
+        manifest.cargo_home,
+        manifest.sdk_root,
         manifest.reflect_patches,
         cert,
         toolchain,
