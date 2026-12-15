@@ -1,5 +1,4 @@
-# The gate: every check the tree is held to without compiling the workspace, collapsed to 6
-# parallel rows (one multicall `blaze-scripts` binary; zero Python, zero redundant cold starts).
+# The gate runs 7 rows on up to 6 workers without compiling the workspace.
 # blaze.yaml's `ci` job runs this exact list via scripts/src/bin/gate.rs.
 #
 # A row:  name | seconds | base | command
@@ -8,14 +7,14 @@
 #   base     `base`: appends `"base": "<sha>"` to the trailing JSON object; `-`: takes none
 #   command  bash, run from the checkout's root; `$BLAZE_SCRIPTS` is the built scripts' directory
 
-# 1. All 16 active gate script selftests across 4 single-threaded LPT shards (zero intra-process
+# 1. Active gate script selftests across 4 single-threaded LPT shards (zero intra-process
 #    JIT stub-lock contention; isolates `lint_ratchet`+`dups` parser load to shard 0/4).
 selftests | 180 | - | rc=0; "$BLAZE_SCRIPTS/blaze_scripts" selftests --shard 0/4 & p0=$!; "$BLAZE_SCRIPTS/blaze_scripts" selftests --shard 1/4 & p1=$!; "$BLAZE_SCRIPTS/blaze_scripts" selftests --shard 2/4 & p2=$!; "$BLAZE_SCRIPTS/blaze_scripts" selftests --shard 3/4 & p3=$!; wait "$p0" || rc=1; wait "$p1" || rc=1; wait "$p2" || rc=1; wait "$p3" || rc=1; exit "$rc"
-# 2. All 8 docs, ledgers, invariants, Lean sources, lint table, hash domains, and shader
+# 2. Docs, ledgers, invariants, Lean sources, lint table, and hash domain
 #    checks across 4 single-threaded LPT shards (zero intra-process JIT stub-lock contention;
-#    isolates `invariants` alone on shard 0/4 and balances the remaining 7 across shards 1..3).
+#    isolates `invariants` alone on shard 0/4 and balances the rest across shards 1..3).
 docs & ledgers | 300 | - | rc=0; "$BLAZE_SCRIPTS/blaze_scripts" ledgers --shard 0/4 & p0=$!; "$BLAZE_SCRIPTS/blaze_scripts" ledgers --shard 1/4 & p1=$!; "$BLAZE_SCRIPTS/blaze_scripts" ledgers --shard 2/4 & p2=$!; "$BLAZE_SCRIPTS/blaze_scripts" ledgers --shard 3/4 & p3=$!; wait "$p0" || rc=1; wait "$p1" || rc=1; wait "$p2" || rc=1; wait "$p3" || rc=1; exit "$rc"
-# 3. Workspace structure & dependencies: homes (orphans + switches + homes), thirdparty (check +
+# 3. Workspace structure & dependencies: toolchain pin, homes (orphans + switches + homes), thirdparty (check +
 #    manifests-check), and persisted layouts.
 structure & deps | 300 | base | "$BLAZE_SCRIPTS/blaze_scripts" structure '{"command": "all"}'
 # 4. Code ratchets: global heap (allocs), untyped errors, and cross-crate vocab duplicates (dups).
@@ -25,3 +24,5 @@ ambient ratchets | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "check-all
 # 6. Single-pass parallel blaze-lint ratchets (discarded, spelling, casts, clones, stops, recursion,
 #    fmt, magic, rustcsites).
 lint ratchets | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "all"}'
+# 7. Exact and near-duplicate functions across the workspace (tools/ratchets/dups.txt).
+duplicate functions | 300 | base | "$BLAZE_SCRIPTS/dups" '{"command": "check"}'

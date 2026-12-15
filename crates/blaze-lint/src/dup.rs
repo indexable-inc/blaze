@@ -1,12 +1,14 @@
 //! Fast structural duplicate-function detection (`find_duplicates`) and code-health complexity
 //! analysis (`analyze_health`) in a single token pass over Rust source files.
 //!
-//! - **Alpha-normalized exact clones**: local identifier names are canonicalized in order of
-//!   first appearance (`v0`, `v1`, ...) while preserving Rust keywords, operators, and nesting
-//!   structure, then hashed with BLAKE3 (`blaze-blake3`) into a 128-bit fingerprint. Two
-//!   functions with identical logic and renamed variables match deterministically.
-//! - **Near-duplicate detection**: 5-gram token shingles sorted and compared by Jaccard
-//!   similarity (`>= 85%`) catch copy-pasted functions with minor tweaks.
+//! - **Exact clones** use a 128-bit BLAKE3 digest of body tokens. Simple parameter, let and
+//!   loop bindings get IDs in declaration order. This is lexical, without pattern resolution.
+//!   Literals, paths and member names keep their spelling.
+//! - **Near clones** use the eight smallest distinct hashes of five-token windows per exact
+//!   group representative. Two bands index the two smallest hashes in a shared bucket space.
+//!   A pair sharing at least seven of eight hashes can lose at most one minimum from either
+//!   side, so its smallest shared hash occurs in both prefixes. Only that bucket emits the
+//!   pair, and only when the larger body has at most 1.25 times the smaller body's token count.
 //! - **Code-health smells**: flags deep nesting (`>= 5` brace levels inside a function),
 //!   oversized/high-branch god functions, and redundant boolean `if cond { true } else { false }`
 //!   expressions.
@@ -105,80 +107,145 @@ pub struct HealthFinding {
     pub limit: u32,
 }
 
-#[inline]
-fn is_rust_keyword(w: &str) -> bool {
-    matches!(
-        w,
-        "as" | "async"
-            | "await"
-            | "break"
-            | "const"
-            | "continue"
-            | "crate"
-            | "dyn"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "fn"
-            | "for"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "pub"
-            | "ref"
-            | "return"
-            | "self"
-            | "Self"
-            | "static"
-            | "struct"
-            | "super"
-            | "trait"
-            | "true"
-            | "type"
-            | "unsafe"
-            | "use"
-            | "where"
-            | "while"
-            | "Ok"
-            | "Err"
-            | "Some"
-            | "None"
-    )
+#[derive(Clone, Copy)]
+struct Tok {
+    kind: TokenKind,
+    start: u32,
+    end: u32,
 }
 
-use core::hash::{Hash as _, Hasher as _};
-
-#[derive(Default)]
-struct MixHasher(u64);
-
-impl core::hash::Hasher for MixHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        mix64(self.0 ^ 0x9E37_79B9_7F4A_7C15)
+impl Tok {
+    fn spelling(self, text: &str) -> &str {
+        Span::new(self.start, self.end).of(text)
     }
 
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = h.wrapping_mul(0x0100_0000_01B3) ^ u64::from(b);
+    fn ident(self) -> bool {
+        matches!(self.kind, TokenKind::Ident | TokenKind::RawIdent)
+    }
+}
+
+fn lex(text: &str) -> Vec<Tok> using alloc: Alloc<'_> {
+    let mut toks = Vec::with_capacity(text.len() / 5 + 8);
+    let mut pos = 0;
+    for t in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let start = pos;
+        pos += t.len;
+        if !matches!(t.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            toks.push(Tok { kind: t.kind, start, end: pos });
         }
-        self.0 = h;
+    }
+    toks
+}
+
+struct Header {
+    params: core::ops::Range<usize>,
+    open: usize,
+}
+
+// Both scanners skip function pointers, declarations and parentheses in generic bounds.
+fn header(toks: &[Tok], text: &str, i: usize) -> Option<Header> {
+    if toks[i].kind != TokenKind::Ident || toks[i].spelling(text) != "fn" || !toks[i + 1].ident() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut start = None;
+    let mut params = None;
+    for j in i + 2..toks.len() {
+        match toks[j].kind {
+            TokenKind::OpenParen if depth == 0 && start.is_none() => {
+                start = Some(j + 1);
+                depth = 1;
+            }
+            TokenKind::OpenBrace if depth == 0 => return Some(Header { params: params?, open: j }),
+            TokenKind::Semi if depth == 0 => return None,
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace | TokenKind::Lt => depth += 1,
+            TokenKind::Gt if toks[j - 1].kind == TokenKind::Minus => {}
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace | TokenKind::Gt => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && params.is_none() && toks[j].kind == TokenKind::CloseParen {
+                    params = Some((start?)..j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+struct Binding<'a> {
+    word: &'a str,
+    depth: usize,
+    // A shadowing declaration still sees the previous binding in its initializer.
+    pending: Option<TokenKind>,
+}
+
+fn value_name(word: &str) -> bool {
+    !matches!(word, "self" | "mut" | "ref" | "_")
+        && !word.strip_prefix("r#").unwrap_or(word).as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+}
+
+fn seed_params<'a>(params: &[Tok], text: &'a str, locals: &mut Vec<Binding<'a>>) using alloc: Alloc<'_> {
+    let mut depth = 0usize;
+    let mut in_type = false;
+    for (i, tok) in params.iter().enumerate() {
+        match tok.kind {
+            TokenKind::Comma if depth == 0 => in_type = false,
+            TokenKind::Colon if depth == 0 && !in_type && i > 0 => {
+                let name = params[i - 1];
+                let word = name.spelling(text);
+                if name.ident() && value_name(word) {
+                    locals.push(Binding { word, depth: 0, pending: None });
+                }
+                in_type = true;
+            }
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace | TokenKind::Lt => depth += 1,
+            TokenKind::Gt if i > 0 && params[i - 1].kind == TokenKind::Minus => {}
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace | TokenKind::Gt => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
     }
 }
 
-#[inline]
-fn token_kind_code(kind: TokenKind) -> u64 {
-    let mut h = MixHasher(0xCBF2_9CE4_8422_2325);
-    core::mem::discriminant(&kind).hash(&mut h);
-    h.finish()
+// The enclosing braces provide one token of lookaround on either side.
+fn local_id<'a>(
+    toks: &[Tok],
+    text: &'a str,
+    i: usize,
+    depth: usize,
+    locals: &mut Vec<Binding<'a>>,
+) -> Option<usize> using alloc: Alloc<'_> {
+    let word = toks[i].spelling(text);
+    let prev = toks[i - 1].kind;
+    let next = toks[i + 1].kind;
+    if !value_name(word)
+        || (prev == TokenKind::Dot && toks[i - 2].kind != TokenKind::Dot)
+        || (prev == TokenKind::Colon && toks[i - 2].kind == TokenKind::Colon)
+        || next == TokenKind::OpenParen
+        || (next == TokenKind::Bang && toks[i + 2].kind != TokenKind::Eq)
+    {
+        return None;
+    }
+
+    let mut before = i - 1;
+    // Reference patterns such as `for &x in xs` bind x just like `for x in xs`.
+    while matches!(toks[before].spelling(text), "ref" | "mut" | "&") {
+        before -= 1;
+    }
+    let keyword = toks[before].spelling(text);
+    if matches!(keyword, "let" | "for") && !(next == TokenKind::Colon && toks[i + 2].kind == TokenKind::Colon) {
+        let block = keyword == "for" || matches!(toks[before - 1].spelling(text), "if" | "while");
+        let pending = Some(if block { TokenKind::OpenBrace } else { TokenKind::Semi });
+        let id = locals.len();
+        locals.push(Binding { word, depth, pending });
+        return Some(id);
+    }
+    // Both field labels and path qualifiers keep their spelling.
+    if next == TokenKind::Colon {
+        return None;
+    }
+    locals.iter().rposition(|b| b.pending.is_none() && b.word == word)
 }
 
 #[inline]
@@ -206,68 +273,18 @@ fn fingerprint_file_into(
     min_tokens: u32,
     out: &mut AVec<'_, FnFingerprint>,
 ) using alloc: Alloc<'_> {
-
-    // Collect compact non-trivia tokens in one pass.
-    #[derive(Clone, Copy)]
-    struct Tok {
-        kind: TokenKind,
-        start: u32,
-        end: u32,
-    }
-    let mut toks = Vec::<Tok>::new();
-    let mut pos = 0u32;
-    for t in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let end = pos + t.len;
-        pos = end;
-        if matches!(
-            t.kind,
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
-        ) {
-            continue;
-        }
-        toks.push(Tok { kind: t.kind, start, end });
-    }
-
-    // Reusable alpha-renaming dictionary (stores slice byte ranges of distinct local idents).
-    let mut locals = Vec::<&str>::new();
+    let toks = lex(text);
+    let mut locals = Vec::new();
     let mut norm_ids = Vec::<u64>::new();
 
     let mut i = 0usize;
     while i + 3 < toks.len() {
-        let t = toks[i];
-        if t.kind != TokenKind::Ident || &text[t.start as usize..t.end as usize] != "fn" {
+        let Some(Header { params, open }) = header(&toks, text, i) else {
             i += 1;
-            continue;
-        }
-        let name_tok = toks[i + 1];
-        if name_tok.kind != TokenKind::Ident {
-            i += 1;
-            continue;
-        }
-        // Scan forward for opening `{` of function body at paren/angle depth 0 (skip `;` decls).
-        let mut j = i + 2;
-        let mut pdepth = 0usize;
-        let mut body_open = None;
-        while j < toks.len() {
-            match toks[j].kind {
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::Lt => pdepth += 1,
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::Gt => {
-                    pdepth = pdepth.saturating_sub(1);
-                }
-                TokenKind::Semi if pdepth == 0 => break,
-                TokenKind::OpenBrace if pdepth == 0 => {
-                    body_open = Some(j);
-                    break;
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        let Some(open) = body_open else {
-            i = j + 1;
             continue;
         };
+        let t = toks[i];
+        let name_tok = toks[i + 1];
 
         // Find matching `}` for the function body.
         let mut bdepth = 1usize;
@@ -289,40 +306,56 @@ fn fingerprint_file_into(
         let body_tokens = (close.saturating_sub(open + 1)) as u32;
         if body_tokens >= min_tokens {
             locals.clear();
+            seed_params(&toks[params], text, &mut locals);
             norm_ids.clear();
-            let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint dup alpha 1");
-            for tok in &toks[open + 1..close] {
-                let code: u64 = if tok.kind == TokenKind::Ident {
-                    let word = &text[tok.start as usize..tok.end as usize];
-                    if is_rust_keyword(word) {
-                        hasher.update(&[1u8]);
-                        hasher.update(word.as_bytes());
-                        hasher.update(&[0u8]);
-                        let mut kh = 0x517C_C1B7_2722_0A95u64;
-                        for &b in word.as_bytes() {
-                            kh = mix64(kh ^ u64::from(b));
-                        }
-                        kh
-                    } else {
-                        let id = match locals.iter().position(|&w| w == word) {
-                            Some(pos) => pos as u32,
-                            None => {
-                                let pos = locals.len() as u32;
-                                locals.push(word);
-                                pos
+            let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint dup alpha 2");
+            let mut depth = 0usize;
+            for j in open + 1..close {
+                let tok = toks[j];
+                match tok.kind {
+                    TokenKind::OpenBrace | TokenKind::Semi => {
+                        if let Some(last) = locals.last_mut()
+                            && last.depth == depth && last.pending == Some(tok.kind)
+                        {
+                            last.pending = None;
+                            if tok.kind == TokenKind::OpenBrace {
+                                last.depth += 1;
                             }
-                        };
-                        hasher.update(&[2u8]);
-                        hasher.update(&id.to_le_bytes());
-                        mix64(0xCAFE_BABEu64 ^ u64::from(id))
+                        }
+                        if tok.kind == TokenKind::OpenBrace {
+                            depth += 1;
+                        }
                     }
-                } else {
-                    let kind_code = token_kind_code(tok.kind);
-                    hasher.update(&[3u8]);
-                    hasher.update(&kind_code.to_le_bytes());
-                    kind_code
+                    // A semicolon inside an array repeat or macro argument is not the
+                    // end of the surrounding let initializer.
+                    TokenKind::OpenBracket | TokenKind::OpenParen => depth += 1,
+                    TokenKind::CloseBrace | TokenKind::CloseBracket | TokenKind::CloseParen if depth > 0 => {
+                        while locals.last().is_some_and(|b| b.depth == depth) {
+                            locals.truncate(locals.len() - 1);
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+                if tok.ident() && let Some(id) = local_id(&toks, text, j, depth, &mut locals) {
+                    let id = id as u32;
+                    hasher.update(&[0]).update(&id.to_le_bytes());
+                    norm_ids.push(mix64(0xCAFE_BABE ^ u64::from(id)));
+                    continue;
+                }
+                // Length framing also handles embedded NULs in literal source.
+                let tag = match tok.kind {
+                    TokenKind::Literal { .. } => 1,
+                    TokenKind::Ident | TokenKind::RawIdent => 2,
+                    _ => 3,
                 };
-                norm_ids.push(code);
+                let bytes = tok.spelling(text).as_bytes();
+                hasher.update(&[tag]).update(&(tok.end - tok.start).to_le_bytes()).update(bytes);
+                let mut code = u64::from(tag);
+                for &byte in bytes {
+                    code = code.wrapping_mul(0x0100_0000_01B3) ^ u64::from(byte);
+                }
+                norm_ids.push(mix64(code));
             }
             let full = hasher.finalize();
             let mut exact_hash = [0u8; 16];
@@ -340,10 +373,11 @@ fn fingerprint_file_into(
                             ^ w[3].wrapping_mul(13131)
                             ^ w[4],
                     );
-                    if !minhash.contains(&sh) && sh < minhash[7] {
-                        minhash[7] = sh;
+                    let used = usize::from(shingle_count);
+                    if (used < 8 || sh < minhash[7]) && !minhash[..used].contains(&sh) {
+                        let mut idx = used.min(7);
+                        minhash[idx] = sh;
                         // Insertion-sort 8 elements (branch-light).
-                        let mut idx = 7;
                         while idx > 0 && minhash[idx] < minhash[idx - 1] {
                             minhash.swap(idx, idx - 1);
                             idx -= 1;
@@ -388,7 +422,8 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, Dupli
         return;
     }
 
-    // 1. Exact alpha-normalized clones in O(N log N) via sorted index table.
+    let site = |fp: &FnFingerprint| (fp.file_id, fp.range);
+    // 1. The earliest site represents each exact group in the near-clone index.
     let mut by_hash = Vec::<usize>::with_capacity(fingerprints.len());
     for idx in 0..fingerprints.len() {
         by_hash.push(idx);
@@ -397,27 +432,28 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, Dupli
         fingerprints[a]
             .exact_hash
             .cmp(&fingerprints[b].exact_hash)
-            .then_with(|| fingerprints[a].file_id.cmp(&fingerprints[b].file_id))
-            .then_with(|| fingerprints[a].range.start.cmp(&fingerprints[b].range.start))
+            .then_with(|| site(&fingerprints[a]).cmp(&site(&fingerprints[b])))
     });
 
-    let mut exact_matched = Vec::from_elem(false, fingerprints.len());
-
+    let mut by_sig = Vec::<(u64, usize)>::with_capacity(2 * fingerprints.len());
     let mut i = 0;
     while i < by_hash.len() {
         let head = by_hash[i];
+        let fp = &fingerprints[head];
+        if fp.shingle_count == 8 {
+            by_sig.push((fp.minhash[0], head));
+            by_sig.push((fp.minhash[1], head));
+        }
         let mut j = i + 1;
-        while j < by_hash.len() && fingerprints[by_hash[j]].exact_hash == fingerprints[head].exact_hash
-        {
-            let dup = by_hash[j];
-            exact_matched[dup] = true;
+        while j < by_hash.len() && fingerprints[by_hash[j]].exact_hash == fp.exact_hash {
+            let dup = &fingerprints[by_hash[j]];
             out.push(DuplicateFinding {
                 kind: CloneKind::ExactClone,
-                first_file: fingerprints[head].file_id,
-                first_range: fingerprints[head].range,
-                second_file: fingerprints[dup].file_id,
-                second_range: fingerprints[dup].range,
-                wasted_tokens: fingerprints[dup].token_count,
+                first_file: fp.file_id,
+                first_range: fp.range,
+                second_file: dup.file_id,
+                second_range: dup.range,
+                wasted_tokens: dup.token_count,
                 similarity_pct: 100,
             });
             j += 1;
@@ -426,51 +462,38 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, Dupli
     }
     by_hash.free();
 
-    // 2. Near-clones via MinHash bucket matching on the smallest shingle (`minhash[0]`), bounded
-    // to functions of similar size (`0.8x..1.25x` token count) for O(N log N) scaling.
-    let mut by_sig = Vec::<usize>::with_capacity(fingerprints.len());
-    for (idx, fp) in fingerprints.iter().enumerate() {
-        if !exact_matched[idx] && fp.shingle_count == 8 {
-            by_sig.push(idx);
-        }
-    }
-    exact_matched.free();
-    by_sig.sort_unstable_by(|&a, &b| {
-        fingerprints[a]
-            .minhash[0]
-            .cmp(&fingerprints[b].minhash[0])
+    // 2. Stop each bucket scan as soon as the size ratio exceeds 5:4.
+    by_sig.sort_unstable_by(|&(ha, a), &(hb, b)| {
+        ha.cmp(&hb)
             .then_with(|| fingerprints[a].token_count.cmp(&fingerprints[b].token_count))
+            .then_with(|| site(&fingerprints[a]).cmp(&site(&fingerprints[b])))
     });
 
-    let mut s = 0;
-    while s < by_sig.len() {
-        let a_idx = by_sig[s];
+    for (s, &(bucket, a_idx)) in by_sig.iter().enumerate() {
         let a = &fingerprints[a_idx];
-        let mut t = s + 1;
-        while t < by_sig.len() && fingerprints[by_sig[t]].minhash[0] == a.minhash[0] {
-            let b_idx = by_sig[t];
+        for &(hash, b_idx) in &by_sig[s + 1..] {
             let b = &fingerprints[b_idx];
-            if a.exact_hash != b.exact_hash
-                && b.token_count * 4 <= a.token_count * 5
-                && a.token_count * 4 <= b.token_count * 5
-            {
-                let shared = a.minhash.iter().filter(|&&h| b.minhash.contains(&h)).count();
-                if shared >= 7 {
-                    let pct = ((shared * 100) / 8) as u8;
-                    out.push(DuplicateFinding {
-                        kind: CloneKind::NearClone,
-                        first_file: a.file_id,
-                        first_range: a.range,
-                        second_file: b.file_id,
-                        second_range: b.range,
-                        wasted_tokens: a.token_count.min(b.token_count),
-                        similarity_pct: pct,
-                    });
-                }
+            if hash != bucket || u64::from(b.token_count) * 4 > u64::from(a.token_count) * 5 {
+                break;
             }
-            t += 1;
+            // A second shared bucket exists only when both two-hash prefixes match.
+            if bucket != a.minhash[0] && a.minhash[0] == b.minhash[0] {
+                continue;
+            }
+            let shared = a.minhash.iter().filter(|&&h| b.minhash.contains(&h)).count();
+            if shared >= 7 {
+                let (first, second) = if site(a) <= site(b) { (a, b) } else { (b, a) };
+                out.push(DuplicateFinding {
+                    kind: CloneKind::NearClone,
+                    first_file: first.file_id,
+                    first_range: first.range,
+                    second_file: second.file_id,
+                    second_range: second.range,
+                    wasted_tokens: a.token_count,
+                    similarity_pct: ((shared * 100) / 8) as u8,
+                });
+            }
         }
-        s += 1;
     }
     by_sig.free();
 
@@ -479,8 +502,44 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, Dupli
             .cmp(&a.wasted_tokens)
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.first_file.cmp(&b.first_file))
-            .then_with(|| a.first_range.start.cmp(&b.first_range.start))
+            .then_with(|| a.first_range.cmp(&b.first_range))
+            .then_with(|| a.second_file.cmp(&b.second_file))
+            .then_with(|| a.second_range.cmp(&b.second_range))
+            .then_with(|| a.similarity_pct.cmp(&b.similarity_pct))
     });
+}
+
+// At expression start, && borrows twice and || opens a closure.
+fn ends_operand(tok: Tok, text: &str) -> bool {
+    match tok.kind {
+        TokenKind::Ident => !matches!(
+            tok.spelling(text),
+            "move" | "async" | "return" | "break" | "yield" | "if" | "while" | "in" | "match"
+        ),
+        TokenKind::RawIdent | TokenKind::Literal { .. } | TokenKind::CloseBrace
+        | TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::Question => true,
+        _ => false,
+    }
+}
+
+// Walk back over the condition, skipping balanced calls, blocks and indexing.
+fn follows_if(prefix: &[Tok], text: &str) -> bool {
+    let mut depth = 0usize;
+    for tok in prefix.iter().rev() {
+        match tok.kind {
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => depth += 1,
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            TokenKind::Semi | TokenKind::Comma if depth == 0 => break,
+            TokenKind::Ident if depth == 0 && tok.spelling(text) == "if" => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Scans `text` in a single pass for maintainability smells: deep brace nesting, high-complexity
@@ -489,113 +548,68 @@ fn find_duplicates_into(fingerprints: &[FnFingerprint], out: &mut AVec<'_, Dupli
 pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> using alloc: Alloc<'_> {
     let mut out = Vec::new();
 
-    #[derive(Clone, Copy)]
-    struct Tok {
-        kind: TokenKind,
-        start: u32,
-        end: u32,
-    }
-    let mut toks = Vec::<Tok>::new();
-    let mut pos = 0u32;
-    for t in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let start = pos;
-        let end = pos + t.len;
-        pos = end;
-        if matches!(
-            t.kind,
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
-        ) {
-            continue;
-        }
-        toks.push(Tok { kind: t.kind, start, end });
-    }
+    let toks = lex(text);
 
     // 1. Scan functions for deep nesting and excessive complexity.
     let mut i = 0usize;
     while i + 3 < toks.len() {
-        let t = toks[i];
-        if t.kind == TokenKind::Ident && &text[t.start as usize..t.end as usize] == "fn" {
+        if let Some(Header { open: body_open, .. }) = header(&toks, text, i) {
+            let t = toks[i];
             let name_tok = toks[i + 1];
-            let mut j = i + 2;
-            let mut pdepth = 0usize;
-            let mut open = None;
-            while j < toks.len() {
-                match toks[j].kind {
-                    TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::Lt => pdepth += 1,
-                    TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::Gt => {
-                        pdepth = pdepth.saturating_sub(1);
+            let mut depth = 1u32;
+            let mut max_depth = 1u32;
+            let mut branches = 0u32;
+            let mut k = body_open + 1;
+            while k < toks.len() && depth > 0 {
+                match toks[k].kind {
+                    TokenKind::OpenBrace => {
+                        depth += 1;
+                        if depth > max_depth {
+                            max_depth = depth;
+                        }
                     }
-                    TokenKind::Semi if pdepth == 0 => break,
-                    TokenKind::OpenBrace if pdepth == 0 => {
-                        open = Some(j);
-                        break;
+                    TokenKind::CloseBrace => depth -= 1,
+                    TokenKind::Ident => {
+                        let w = toks[k].spelling(text);
+                        if matches!(w, "if" | "match" | "for" | "while" | "loop") {
+                            branches += 1;
+                        }
+                    }
+                    TokenKind::And | TokenKind::Or
+                        if k + 1 < toks.len()
+                            && ends_operand(toks[k - 1], text)
+                            && toks[k + 1].kind == toks[k].kind
+                            && toks[k].end == toks[k + 1].start =>
+                    {
+                        branches += 1;
                     }
                     _ => {}
                 }
-                j += 1;
-            }
-            if let Some(body_open) = open {
-                let mut depth = 1u32;
-                let mut max_depth = 1u32;
-                let mut branches = 0u32;
-                let mut k = body_open + 1;
-                while k < toks.len() && depth > 0 {
-                    match toks[k].kind {
-                        TokenKind::OpenBrace => {
-                            depth += 1;
-                            if depth > max_depth {
-                                max_depth = depth;
-                            }
-                        }
-                        TokenKind::CloseBrace => depth -= 1,
-                        TokenKind::Ident => {
-                            let w = &text[toks[k].start as usize..toks[k].end as usize];
-                            if matches!(w, "if" | "match" | "for" | "while" | "loop") {
-                                branches += 1;
-                            }
-                        }
-                        TokenKind::And
-                            if k + 1 < toks.len()
-                                && toks[k + 1].kind == TokenKind::And
-                                && toks[k].end == toks[k + 1].start =>
-                        {
-                            branches += 1;
-                        }
-                        TokenKind::Or
-                            if k + 1 < toks.len()
-                                && toks[k + 1].kind == TokenKind::Or
-                                && toks[k].end == toks[k + 1].start =>
-                        {
-                            branches += 1;
-                        }
-                        _ => {}
-                    }
-                    if depth > 0 {
-                        k += 1;
-                    }
+                if depth > 0 {
+                    k += 1;
                 }
-                if depth == 0 {
-                    let fn_span = Span::new(t.start, name_tok.end);
-                    let nesting = max_depth.saturating_sub(1);
-                    let body_tokens = k.saturating_sub(body_open + 1) as u32;
-                    if nesting >= limits.max_nesting {
-                        out.push(HealthFinding {
-                            kind: HealthKind::DeepNesting,
-                            range: fn_span,
-                            metric: nesting,
-                            limit: limits.max_nesting,
-                        });
-                    }
-                    if branches >= limits.max_branches || body_tokens >= limits.max_fn_tokens {
-                        let metric = if branches >= limits.max_branches { branches } else { body_tokens };
-                        let limit = if branches >= limits.max_branches { limits.max_branches } else { limits.max_fn_tokens };
-                        out.push(HealthFinding {
-                            kind: HealthKind::HighComplexity,
-                            range: fn_span,
-                            metric,
-                            limit,
-                        });
-                    }
+            }
+            if depth == 0 {
+                let fn_span = Span::new(t.start, name_tok.end);
+                let nesting = max_depth.saturating_sub(1);
+                let body_tokens = k.saturating_sub(body_open + 1) as u32;
+                if nesting >= limits.max_nesting {
+                    out.push(HealthFinding {
+                        kind: HealthKind::DeepNesting,
+                        range: fn_span,
+                        metric: nesting,
+                        limit: limits.max_nesting,
+                    });
+                }
+                if branches >= limits.max_branches || body_tokens >= limits.max_fn_tokens {
+                    let metric = if branches >= limits.max_branches { branches } else { body_tokens };
+                    let limit = if branches >= limits.max_branches { limits.max_branches } else { limits.max_fn_tokens };
+                    out.push(HealthFinding {
+                        kind: HealthKind::HighComplexity,
+                        range: fn_span,
+                        metric,
+                        limit,
+                    });
                 }
             }
         }
@@ -605,14 +619,14 @@ pub fn analyze_health(text: &str, limits: HealthLimits) -> Vec<HealthFinding> us
             && toks[i + 1].kind == TokenKind::Ident
             && toks[i + 2].kind == TokenKind::CloseBrace
             && toks[i + 3].kind == TokenKind::Ident
-            && &text[toks[i + 3].start as usize..toks[i + 3].end as usize] == "else"
+            && toks[i + 3].spelling(text) == "else"
             && toks[i + 4].kind == TokenKind::OpenBrace
             && toks[i + 5].kind == TokenKind::Ident
             && toks[i + 6].kind == TokenKind::CloseBrace
         {
-            let a = &text[toks[i + 1].start as usize..toks[i + 1].end as usize];
-            let b = &text[toks[i + 5].start as usize..toks[i + 5].end as usize];
-            if matches!((a, b), ("true", "false") | ("false", "true")) {
+            let a = toks[i + 1].spelling(text);
+            let b = toks[i + 5].spelling(text);
+            if matches!((a, b), ("true", "false") | ("false", "true")) && follows_if(&toks[..i], text) {
                 out.push(HealthFinding {
                     kind: HealthKind::RedundantBoolIf,
                     range: Span::new(toks[i].start, toks[i + 6].end),
