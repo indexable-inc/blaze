@@ -304,7 +304,7 @@ impl<'a> PTys<'a> {
     #[inline]
     pub fn get(&self, t: PTy) -> Option<&'a PNode> {
         let i = t.0 as usize;
-        self.nodes.at(i..i + 1)?.first()
+        self.nodes.at(i..i.checked_add(1)?)?.first()
     }
 
     /// The number of nodes in the snapshot (a live view may read later ones by id).
@@ -352,7 +352,7 @@ impl<'a> PTys<'a> {
     /// The list entry at `i` of the list column; `None` past it.
     #[inline]
     pub fn list_slot(&self, i: usize) -> Option<PTy> {
-        self.lists.at(i..i + 1)?.first().copied()
+        self.lists.at(i..i.checked_add(1)?)?.first().copied()
     }
 
     /// The list entries in `r`; `None` when `r` is not within one part of the column (a list
@@ -389,7 +389,7 @@ impl<'a> PTys<'a> {
 
     /// The children of a list.
     pub fn list(&self, l: List) -> Result<&'a [PTy], CheckError> {
-        match self.list_at(l.range()) {
+        match l.start.checked_add(l.len).and_then(|end| self.list_at(l.start as usize..end as usize)) {
             Some(s) => Ok(s),
             None => Err(CheckError::Malformed(Malformed::List {
                 column: "types.lists",

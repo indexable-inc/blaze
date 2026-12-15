@@ -48,6 +48,7 @@ pub mod infer;
 mod impl_kinds;
 mod instance;
 mod intern;
+mod obligation_cache;
 mod specialize;
 mod machine;
 /// Why a written path names nothing: the world's answer E0425 names the failing segment by.
@@ -89,6 +90,7 @@ mod toy;
 use blaze_own::{Alloc, Vec};
 
 pub use infer::{InferCtx, InferCtxIn, InferSnapshot};
+pub use obligation_cache::SharedObligationCache;
 pub use replay::{Replay, replay};
 pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
 pub use drop_impl::{adt_drop_impl, drop_with_impls};

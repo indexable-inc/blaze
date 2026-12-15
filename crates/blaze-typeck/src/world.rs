@@ -1375,6 +1375,20 @@ impl ContentHash for ConstCallStatus {
 /// The `Seal` argument means only `Reads` can call these; an implementation never calls its
 /// own methods for the driver.
 pub trait World {
+    /// Optional request-owned portable proof table. Sharing requires an
+    /// immutable snapshot identity from `impl_scope_fingerprint`.
+    fn obligation_cache(&self) -> Option<&crate::SharedObligationCache<'_>> {
+        None
+    }
+
+    /// Identity of an immutable solver snapshot within this cache. Equal
+    /// values MUST imply identical visibility, definitions, lang items and
+    /// target semantics, including provisional facts. Use a distinct generation
+    /// on changes. Leave unset if this cannot be guaranteed.
+    fn impl_scope_fingerprint(&self) -> Option<u128> {
+        None
+    }
+
     fn fn_sig(&self, seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>>;
     fn predicates(&self, seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>>;
     fn adt(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>>;
@@ -1707,6 +1721,11 @@ pub(crate) enum HolePlant {
 /// The recorder: owns the world's borrow and the read list. The only caller of `World`.
 pub struct Reads<'w, 'a, W: World> {
     world: &'w W,
+    /// Only the outer structural solve opens and takes this slot. Nested
+    /// solves and replays append through record_with. A disqualifying read
+    /// drops the whole witness, so the root cannot publish a partial proof.
+    pub(crate) structural_reads: Option<blaze_own::Box<crate::obligation_cache::Witness, Alloc<'a>>>,
+    pub(crate) structural_hit: Option<crate::obligation_cache::LocalProof<'a>>,
     pub(crate) deferred_const: Option<&'w dyn Fn(u32, PTy) -> Option<ItemKey>>,
     entries: Vec<(Question, u64), Alloc<'a>>,
     /// The holes this run met, in the order met (`Hole`).
@@ -2336,6 +2355,8 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     fn made(world: &'w W, log: Option<AskRecorder<'w, 'a>>, tally: Option<Tallying<'w>>, alloc: Alloc<'a>) -> Reads<'w, 'a, W> {
         Reads {
             world,
+            structural_reads: None,
+            structural_hit: None,
             deferred_const: None,
             entries: Vec::new_in(alloc),
             holes: Vec::new_in(alloc),
@@ -2495,6 +2516,11 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         let answered_at = self.stamp();
         // The answer is in ([`Reads::ask`] began it): the world's reads are its own again.
         self.world.asking(Self::seal(), None);
+        // Capture before deduplication: a fresh solver can ask for facts
+        // already recorded by unrelated parts of the same body.
+        if self.structural_reads.as_mut().is_some_and(|witness| !witness.push(q)) {
+            self.structural_reads = None;
+        }
         if got.is_ok() {
             self.heard.insert(q);
         }
@@ -2644,8 +2670,14 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
 
     pub fn impls_of(&mut self, trait_: ItemKey, shape: Shape) -> Result<&'w [ItemKey], Stop> {
         let asked_at = self.ask(Question::ImplsOf(trait_, shape));
-                let got = self.world.impls_of(Self::seal(), trait_, shape);
-        self.record(Question::ImplsOf(trait_, shape), got, asked_at)
+        let got = self.world.impls_of(Self::seal(), trait_, shape);
+        let bucket = self.record(Question::ImplsOf(trait_, shape), got, asked_at)?;
+        // Even a candidate filtered out before its header is requested
+        // makes this more than a structural proof.
+        if !bucket.is_empty() {
+            self.structural_reads = None;
+        }
+        Ok(bucket)
     }
 
     /// An impl's header, checked where it enters: a trait impl's arguments after `Self` must
@@ -2782,6 +2814,15 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     pub(crate) fn goal_share(&self) -> Option<&'w dyn blaze_solve::share::GoalShare> {
         self.world.goal_share()
     }
+
+    pub(crate) fn obligation_cache(&self) -> Option<&'w crate::SharedObligationCache<'w>> {
+        self.world.obligation_cache()
+    }
+
+    pub(crate) fn impl_scope_fingerprint(&self) -> Option<u128> {
+        self.world.impl_scope_fingerprint()
+    }
+
     pub fn attrs(&mut self, item: ItemKey) -> Result<TypeAttrs, Stop> {
         let asked_at = self.ask(Question::Attrs(item));
                 let got = self.world.attrs(Self::seal(), item);
