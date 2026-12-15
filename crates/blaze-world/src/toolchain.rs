@@ -392,8 +392,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             };
             let root = join(&base, pack_root);
             let strip_bt = !std_backtrace && krate.role == Role::Std;
-            let mut features: BVec<'w, &'w str> = BVec::new_in(bump);
-            features.extend(
+            features.clear();
+            features.extend_from_iter(
                 toolchain_features(triple, &krate, row)
                     .filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f))
                     .map(|f| &*bump.alloc_str(f)),

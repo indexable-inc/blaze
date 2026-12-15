@@ -138,7 +138,28 @@ fn slice_keys() {
     assert!(pair.0 == 0 && pair.1 == 1);
 }
 
+// Arena::put_iter reserves its destination using the mapped iterator's length.
+fn chunk_lengths<I: ExactSizeIterator<Item = usize> + DoubleEndedIterator>(mut items: I) {
+    assert_eq!(items.len(), 3usize);
+    assert_eq!(items.next(), Some(2usize));
+    assert_eq!(items.len(), 2usize);
+    assert_eq!(items.next_back(), Some(1usize));
+    assert_eq!(items.len(), 1usize);
+    assert_eq!(items.next(), Some(2usize));
+    assert_eq!(items.len(), 0usize);
+}
+
+fn mapped_slices() {
+    let mut bytes = [1u8, 2, 3, 4, 5];
+    chunk_lengths(bytes.chunks(2).map(|part| part.len()));
+    chunk_lengths(bytes[..].chunks_mut(2).map(|part| part.len()));
+    assert_eq!(bytes.chunks_exact(2).map(|part| part.len()).len(), 2usize);
+    assert_eq!(bytes[..].windows(3).map(|part| part.len()).len(), 3usize);
+    assert_eq!(bytes[..].windows(6).map(|part| part.len()).len(), 0usize);
+}
+
 fn main() {
+    mapped_slices();
     skipped_enumeration();
     slice_keys();
     ends();

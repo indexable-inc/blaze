@@ -1857,9 +1857,7 @@ impl<'r> ConstAndData<'r> {
             fixups.push(Fixup { at: tls.directory, to: FixTo::Rebase { target: tls.start } });
             fixups.push(Fixup { at: tls.directory + 8, to: FixTo::Rebase { target: tls.end } });
             fixups.push(Fixup { at: tls.directory + 16, to: FixTo::Rebase { target: desc_at } });
-        } else if let Some((_, desc_at)) = tls_desc
-            && !tls_targets.is_empty()
-        {
+        } else if let Some((_, desc_at)) = tls_desc.filter(|_| !tls_targets.is_empty()) {
             let desc_vars_off = u64::try_from(DESC_VARS).unwrap_or(0);
             fixups.push(Fixup { at: desc_at + desc_vars_off, to: FixTo::Rebase { target: tls_rows_at } });
             let row_init_off = u64::try_from(ROW_INIT).unwrap_or(0);
@@ -6970,7 +6968,7 @@ mod bolt_tests {
         use super::{FixTo, InitPlan, TlsPlan};
 
         let alloc = blaze_own::testing::heap().alloc();
-        let code = make_fn(1, &[], &[], &[], false, 0, alloc);
+        let code = with alloc = alloc { make_fn(1, &[], &[], &[], false, 0) };
         let entry = sym("entry");
         let members = [Member { symbol: entry, record: read_v2(&code).unwrap(), tier: Some(Tier::Fast) }];
         let descriptor = blaze_code::tls::windows_descriptor();
@@ -7050,9 +7048,9 @@ mod bolt_tests {
                 panic!("accepted Windows TLS alignment greater than 8192");
             }
         }
+        with alloc = alloc { code.free(); }
     }
 
-    #[blaze::linear]
     struct SynthGraph<'a> {
         names: Vec<&'static str>,
         records: Vec<Vec<u8>>,

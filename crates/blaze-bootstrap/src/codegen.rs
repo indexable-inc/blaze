@@ -16,8 +16,7 @@ use blaze_emit::opt::direct_isel::{DirectIselError, DirectIselOpts};
 use blaze_emit::{CallMode, EmitError, EmitProfile, RecordEmitError, RoutinePlaces};
 use blaze_export::{
     CExport, Data, DataPlace, Entry, Exported, ExportRunner, Panic, RecordFunction, RecordsProgramIn,
-    ElfLinkMode, SlotPadding, Tier, TlsRuntime, export_records_par_with_padding,
-    export_records_par_with_pinned_symbols,
+    ElfLinkMode, IncrementalLayoutConfig, SlotPadding, Tier, TlsRuntime, export_records_par_vec,
 };
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::{ContentId, Hasher};
@@ -262,8 +261,8 @@ impl BootstrapDeclares<'_, '_> {
     /// Finish the escape scan before interning even the first body. A later
     /// function, a promoted constant or a vtable can expose an earlier address.
     fn plan_shapes<'s>(
-        &mut self, target: TargetSpec, alloc: Alloc<'_>, output: Alloc<'s>,
-    ) -> Option<AVec<'s, Symbol>> {
+        &mut self, target: TargetSpec, output: Alloc<'s>,
+    ) -> Option<Buffer<'s, Symbol>> using alloc: Alloc<'_> {
         let abi = match target {
             TargetSpec::MacosArm64 => TargetAbi::AppleArm64,
             TargetSpec::LinuxArm64 => TargetAbi::Aapcs64,
@@ -316,7 +315,7 @@ impl BootstrapDeclares<'_, '_> {
         };
         // PE uses compact layout. Keep the escaped symbols past the lifetime of
         // declarations so that the linker's folding pass preserves them too.
-        let mut pinned = AVec::new_in(output);
+        let mut pinned: Buffer<'s, Symbol> = Buffer::new_in(output);
         let functions = &self.program.functions;
         for (i, &escaped) in taken.iter().enumerate() {
             let f = functions.get(i)?;
@@ -423,7 +422,7 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
     let program = EmitData {
         entry: Entry::LangStart { main: functions[7].symbol, lang_start: functions[9].symbol },
         functions,
-        statics, files: AVec::new_in(alloc),
+        statics, files: Buffer::new_in(alloc),
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
     };
@@ -886,7 +885,7 @@ pub fn tls_records<'a>(
 
 const EMIT_PROGRESS_INTERVAL: usize = 16_384;
 
-type Encoded<'a> = Result<(AVec<'a, u8>, Tier, usize), BootstrapError<'a>>;
+type Encoded<'a> = Result<(Buffer<'a, u8>, Tier, usize), BootstrapError<'a>>;
 
 /// One exclusive lane in a batch. The host joins every lane before returning.
 /// The shared declarations and all original bodies stay frozen for the batch.
@@ -1768,11 +1767,11 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     let indexed_runtime = target != TargetSpec::WindowsArm64
         && program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if indexed_runtime { 2 } else { 0 };
-    let mut encoded_records: AVec<'a, (Symbol, AVec<'a, u8>, Tier)> = AVec::with_capacity_in(fn_count, alloc);
+    let mut encoded_records: Buffer<'a, (Symbol, Buffer<'a, u8>, Tier)> = Buffer::with_capacity_in(fn_count, alloc);
     // Only Mach-O consumes the function name table. Names are interned in the build arena.
     let named = target == TargetSpec::MacosArm64;
-    let mut symbol_names: AVec<'a, (Symbol, &str)> = AVec::with_capacity_in(if named { fn_count } else { 0 }, alloc);
-    let mut exports: AVec<'a, CExport<'_>> = AVec::new_in(alloc);
+    let mut symbol_names: Buffer<'a, (Symbol, &str)> = Buffer::with_capacity_in(if named { fn_count } else { 0 }, alloc);
+    let mut exports: Buffer<'a, CExport<'_>> = Buffer::new_in(alloc);
 
     if crate::index(view.air_bodies().len()) != program.functions.len() {
         return Err(BootstrapError::Emit(fmt_msg(format_args!(
@@ -2031,12 +2030,6 @@ pub fn emit_and_link<'a, R: ExportRunner>(
             &program_in, &[], None, target.platform(), ElfLinkMode::DynamicGlibc,
             &mut out_bytes, slots, runner,
         )
-            .map(|(image, _)| image)
-    } else {
-        export_records_par_with_padding(
-            &program_in, target.platform(), ElfLinkMode::DynamicGlibc, SlotPadding::None,
-            &mut out_bytes, alloc, runner,
-        ).map(|(image, _, _)| image)
     }.map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
     if need_placements {
         let table = captured.as_ref().ok_or_else(|| BootstrapError::Export(fmt_msg(

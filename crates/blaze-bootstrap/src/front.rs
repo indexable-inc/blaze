@@ -29,7 +29,7 @@ use blaze_consteval::{
     Typed, value_of,
 };
 use blaze_export::{DataWord, Entry};
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as ScopeItemKey};
 use blaze_lir::func::FnAttrs;
 use blaze_own::{Alloc, Bump, DropWith, LinearGuard};
@@ -149,8 +149,8 @@ pub struct CompiledProgram<'a> {
 
 pub struct EmitData<'a> {
     pub entry: Entry,
-    pub functions: AVec<'a, CompiledFn<'a>>,
-    pub statics: AVec<'a, CompiledStatic<'a>>,
+    pub functions: Buffer<'a, CompiledFn<'a>>,
+    pub statics: Buffer<'a, CompiledStatic<'a>>,
     pub static_symbols: Map<ItemKey, Named<'a>, FixedState, Alloc<'a>>,
     pub vtable_symbols: Map<VtableRef, Symbol, FixedState, Alloc<'a>>,
     pub files: Buffer<'a, Result<&'a str, SiteGap>>,
@@ -618,8 +618,9 @@ struct BodyScopes<'s, 'n> {
     held: Option<crate::scope::OwnerScope<'n, 'n>>,
     krate: &'n blaze_scope::resolve::CrateNames<'n>,
     alloc: Alloc<'n>,
-    hand: Option<BlockText<'n>>,
-    expanded: core::cell::RefCell<AVec<'n, BlockText<'n>>>,
+    // Keep the block_modules result in its original allocation.
+    hand: Option<BlockText<'n, blaze_own::AVec<'n, Option<ScopeItemKey>>>>,
+    expanded: core::cell::RefCell<Buffer<'n, BlockText<'n>>>,
 }
 
 impl<'n> BodyScopes<'_, 'n> {
@@ -677,7 +678,7 @@ impl<'n> BodyScopes<'_, 'n> {
         Self {
             scope, krate, hand,
             alloc: world.alloc,
-            expanded: core::cell::RefCell::new(AVec::new_in(world.alloc)),
+            expanded: core::cell::RefCell::new(Buffer::new_in(world.alloc)),
         }
     }
 
@@ -730,8 +731,8 @@ impl<'n> BodyScopes<'_, 'n> {
         Ok(())
     }
 
-    fn modules(&self, view: &ZirBodyView<'_>) -> Result<AVec<'n, ScopeItemKey>, &'static str> {
-        let mut modules: AVec<'n, ScopeItemKey> = AVec::with_capacity_in(view.scopes.len(), self.alloc);
+    fn modules(&self, view: &ZirBodyView<'_>) -> Result<Buffer<'n, ScopeItemKey>, &'static str> {
+        let mut modules: Buffer<'n, ScopeItemKey> = Buffer::with_capacity_in(view.scopes.len(), self.alloc);
         for i in 0..view.scopes.len() {
             let id = ScopeId(u32::try_from(i).map_err(|_| "scope index exceeds u32")?);
             let own = match view.scope_origin(id).map_err(|_| "invalid scope origin")? {
@@ -1810,7 +1811,7 @@ fn crate_code_inputs<'n>(
     // Scope does not read every expression-level include until lowering.
     // Scan active items (including generated ones), never comments, disabled
     // test modules or unexpanded macro templates. Canonicalize by item key.
-    let mut reads: AVec<'_, (ContentId, ContentId)> = AVec::new_in(arena.alloc());
+    let mut reads: Buffer<'_, (ContentId, ContentId)> = Buffer::new_in(arena.alloc());
     let mut requests = |text: &str| {
         let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
         let tokens = || (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));

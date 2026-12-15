@@ -69,7 +69,42 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion 
 /tmp/verify_chain
 ```
 
-### Windows ARM64 host
+## Tracing a `using` argument
+
+1. In [parser.c](src/parser.c), `parse_using_clauses` records requirements in declaration
+   order. `parse_with_binding` lowers providers to scoped `let using` bindings and keeps
+   the body as the block's tail expression.
+2. In [clone.c](src/clone.c), `clone_usings` substitutes each requirement's type.
+   `mb_clone_expr_subst` discards resolved arguments so each specialization chooses its own.
+3. In [resolve.c](src/resolve.c), follow `resolve_using_signature`, then
+   `resolve_using_for_call` and `select_using`. Check `closure_ensure_using_capture`
+   for enclosing providers and `resolve_drop_with` for contextual cleanup.
+4. In [emit_c99.c](src/emit_c99.c), `finish_abi_call` emits array result storage
+   first when needed, then the receiver if present, ordinary arguments and finally
+   `using` arguments in declaration order. Bare function pointers include those
+   trailing arguments in their explicit parameter list. Check the same order in
+   `emit_fn_sig` for prototypes and definitions across shards and in
+   `push_vtable_sig` for vtable slots and wrappers, where `_data` replaces `self`.
+
+[test_shards.sh](tests/test_shards.sh) compares single-file and four-shard output for
+[scopes and closures](tests/80_using_scopes.rs),
+[cross-module containers](tests/81_using_cap_containers.rs),
+[generic and dynamic dispatch](tests/82_using_dispatch.rs), and
+[`Provide` and `DropWith`](tests/83_using_provide_drop.rs).
+
+Run these static checks from the repository root. They leave linking, generated C,
+fixture execution and Stage-1 compatibility unchecked.
+
+```sh
+cc -std=c99 -Wall -Wextra -fsyntax-only tools/mblaze/src/*.c
+cc -std=c99 -Wall -Wextra -Itools/mblaze/src -Itools/mblaze/runtime -fsyntax-only \
+  tools/mblaze/tests/test_abi_contract.c tools/mblaze/tests/test_drop_match.c \
+  tools/mblaze/tests/test_mono.c tools/mblaze/tests/verify_stage0.c
+bash -n tools/mblaze/tests/test_shards.sh
+git diff --check
+```
+
+## Windows ARM64 host
 
 Put LLVM-MinGW's `bin` directory on `PATH` and run these commands from the
 repository root in Command Prompt. With `CC` unset, `bootstrap.cmd` prefers

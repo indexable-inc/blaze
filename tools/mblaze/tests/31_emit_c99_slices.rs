@@ -101,6 +101,35 @@ fn check_index_once(values: &mut [u32]) {
     assert_eq!(cursor.at, 3);
 }
 
+struct Bytes([u8; 3]);
+
+impl core::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0[..]
+    }
+}
+
+fn borrowed_len(bytes: &Bytes) -> usize {
+    bytes.len()
+}
+
+fn nested_arrays() {
+    assert_eq!(borrowed_len(&Bytes([1u8, 2, 3])), 3usize);
+    let mut blocks = [[PREFIX, SUFFIX], [SUFFIX, PREFIX]];
+    for row in blocks.iter_mut() {
+        for &block in row.iter() {
+            assert!(block[0] == b'a' || block[0] == b'y');
+        }
+    }
+    let mut rows = [[1u8; 65], [2u8; 65]];
+    rows[..].swap(0, 1);
+    rows[..].swap(1, 1);
+    assert_eq!(rows[0][64], 2u8);
+    assert_eq!(rows[1][0], 1u8);
+}
+
 fn main() {
     let (low, high) = read_chunks(&[1u8, 2, 3, 4, 5, 6]).unwrap();
     assert_eq!(low, 0x0201u16);

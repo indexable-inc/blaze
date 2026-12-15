@@ -2817,7 +2817,7 @@ static int32_t instantiate_enum_inner(
                 cloned->variants[1].tuple_tys[0] = make_named_ty(r, mb_str_from_cstr("MbString"), mbs, false, false, use_span);
             }
         } else if (bt->kind == MB_TY_SLICE && bt->inner != NULL) {
-            int32_t vti = find_struct_tmpl_in(r, 0, mb_str_from_cstr("Vec"));
+            int32_t vti = find_prelude_struct_tmpl(r, mb_str_from_cstr("Vec"));
             /* Borrowed stores &[T]. Matching &mut Cow must borrow the
              * stored slice descriptor, so keep the outer reference. */
             cloned->variants[0].tuple_tys[0] = make_slice_ty(r, bt->inner, false, use_span);
@@ -13613,6 +13613,9 @@ static bool wrap_auto_deref(MbResolver *r, MbExpr *access, int32_t fi, bool rece
     call->is_auto_deref = true;
     if (!resolve_using_for_call(r, call, fn)) { return false; }
     access->lhs = call;
+    /* Retry lookup with the representation of the Deref result. A slice
+       is a value here even if the original receiver was a pointer. */
+    access->receiver_is_ptr = false;
     return true;
 }
 

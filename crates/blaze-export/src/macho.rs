@@ -2659,7 +2659,7 @@ mod par_tests {
 
         let mut seq_out = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         let (seq_exp, _, _) = export_records_par_vec(
-            &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut seq_out, None, &SequentialExportRunner,
+            &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut seq_out, None, &[], &SequentialExportRunner,
         ).expect("sequential Mach-O export");
         check::macho(&seq_out).expect("sequential Mach-O validates");
 
@@ -2667,7 +2667,7 @@ mod par_tests {
             let mut par_out = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
             let runner = ThreadExportRunner::new_forced(workers);
             let (par_exp, _, _) = export_records_par_vec(
-                &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut par_out, None, &runner,
+                &prog, &[], None, Platform::MacosArm64, ElfLinkMode::DynamicGlibc, &mut par_out, None, &[], &runner,
             ).expect("parallel Mach-O export");
             assert_eq!(par_exp, seq_exp, "Mach-O Exported metadata mismatch at {workers} workers");
             assert_eq!(

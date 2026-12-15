@@ -5596,22 +5596,30 @@ mod tests {
                 producer: None,
             };
 
-            let mut exe1 = AVec::new_in(alloc);
-            let mut exe2 = AVec::new_in(alloc);
+            let mut exe1 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut exe2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let write_exe = |input: &RecordsProgramIn<'_>, out: &mut Vec<u8>| {
+                with alloc = alloc {
+                    export_records_par_vec(
+                        input, &[], None, platform, ElfLinkMode::DynamicGlibc, out, None, &[], &SequentialExportRunner,
+                    )
+                }
+            };
             if platform == Platform::WindowsArm64 {
                 let unwind = RecordsProgramIn { panic: Panic::Unwind, ..prog };
                 assert!(matches!(
-                    export_records(&unwind, platform, &mut exe1, alloc),
+                    write_exe(&unwind, &mut exe1),
                     Err(ExportError::PeEmit(PeEmitError::UnsupportedArm64PanicUnwind))
                 ));
                 assert!(exe1.is_empty());
             }
-            let sum1 = ok(export_records(&prog, platform, &mut exe1, alloc), "export windows exe #1");
+            let (sum1, _, _) = ok(write_exe(&prog, &mut exe1), "export windows exe #1");
             let runner = crate::tests::ThreadExportRunner::new_forced(4);
-            let (sum2, _) = ok(
-                crate::export_records_par(&prog, platform, &mut exe2, alloc, &runner),
-                "parallel Windows export",
-            );
+            let (sum2, _, _) = with alloc = alloc {
+                ok(export_records_par_vec(
+                    &prog, &[], None, platform, ElfLinkMode::DynamicGlibc, &mut exe2, None, &[], &runner,
+                ), "parallel Windows export")
+            };
             assert!(sum1 == sum2);
             assert!(exe1.as_slice() == exe2.as_slice());
             assert!(sum1.platform == platform);
@@ -5638,11 +5646,8 @@ mod tests {
             let mut changed_data = data;
             changed_data[0].bytes = &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0];
             let changed = RecordsProgramIn { data: &changed_data, ..prog };
-            let mut changed_exe = AVec::new_in(alloc);
-            let changed_sum = ok(
-                export_records(&changed, platform, &mut changed_exe, alloc),
-                "export changed Windows data",
-            );
+            let mut changed_exe = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let (changed_sum, _, _) = ok(write_exe(&changed, &mut changed_exe), "export changed Windows data");
             assert_eq!(changed_exe.len(), exe1.len());
             assert_eq!(&changed_exe[..opt + 64], &exe1[..opt + 64]);
             assert_eq!(&changed_exe[opt + 68..raw], &exe1[opt + 68..raw]);
@@ -5679,8 +5684,8 @@ mod tests {
                     }));
                 }
                 let no_args = RecordsProgramIn { entry: Entry::RustMain { main: main_sym }, ..prog };
-                let mut minimal = AVec::new_in(alloc);
-                let summary = ok(export_records(&no_args, platform, &mut minimal, alloc), "export no-argument Rust entry");
+                let mut minimal = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+                let (summary, _, _) = ok(write_exe(&no_args, &mut minimal), "export no-argument Rust entry");
                 assert_eq!(summary.imports, 1);
                 assert_eq!(ok(verify_pe32plus(&minimal), "verify no-argument Rust entry").import_dll_count, 1);
                 #[cfg(all(windows, target_arch = "aarch64"))]
@@ -5710,8 +5715,8 @@ mod tests {
                     place: DataPlace::Writable,
                 }];
                 let with_tls = RecordsProgramIn { data: &locals, ..prog };
-                let mut image = AVec::new_in(alloc);
-                ok(export_records(&with_tls, platform, &mut image, alloc), "export Windows TLS");
+                let mut image = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+                ok(write_exe(&with_tls, &mut image), "export Windows TLS");
                 let verified = ok(verify_pe32plus(&image), "verify Windows TLS");
                 assert!(verified.reloc_dir64_count == 4);
                 let opt = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN;

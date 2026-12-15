@@ -193,7 +193,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             ix.diagnostics.entry(row.at.module).or_insert_with(empty).bad_vis.push(i);
         }
         for (i, &(f, _)) in self.r8.iter().enumerate() {
-            ix.r8.entry(f).or_insert_with(|| AVec::new_in(alloc)).push(i);
+            ix.r8.entry(f).or_insert_with(|| GuardedVec::new_in(alloc)).push(i);
         }
         for _ in 0..n {
             ix.uses.push(GuardedVec::new_in(alloc));
@@ -332,7 +332,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     out.textual.push(d);
                     if own && export && d.expansion > 0 {
                         if self.plant == CellPlant::ExportsByExpansionTime {
-                            by_frag.push((f, by_frag.len(), d));
+                            let order = by_frag.len();
+                            by_frag.push((f, order, d));
                         } else {
                             out.macro_exports.push(d);
                         }
