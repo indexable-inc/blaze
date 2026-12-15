@@ -769,6 +769,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         wrapper: ItemKey,
         sink: ItemKey,
         borrow_sink: ItemKey,
+        replace_sink: ItemKey,
     }
     impl LinearFacts for Heads {
         fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
@@ -793,7 +794,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
             Some(u32::from((k == self.option && variant == 1) || (k == self.wrapper && variant == 0)))
         }
         fn callee(&self, k: ItemKey) -> LinCallee {
-            if k == self.sink || k == self.borrow_sink {
+            if k == self.sink || k == self.borrow_sink || k == self.replace_sink {
                 LinCallee::Generic { unmarked_input_params: 1 }
             } else {
                 LinCallee::Plain
@@ -871,9 +872,15 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     let wrapper_ty = fx.adt(wrapper, &[t]);
     let wrap = fx.func("wrap", 1, &[t], wrapper_ty, [].into());
     let sink = fx.func("sink", 1, &[t], unit, [].into());
+    let nested = fx.func("nested", 0, &[alloc_ty], unit, [].into());
+    let siblings = fx.func("siblings", 0, &[alloc_ty, alloc_ty], unit, [].into());
+    let make_alloc = fx.func("make_alloc", 0, &[], alloc_ty, [].into());
+    let make_cap = fx.func("make_cap", 0, &[], vec_ty, [].into());
+    let make_guard = fx.func("make_guard", 0, &[], guard_ty, [].into());
     let mut_t = fx.r(Mutbl::Mut, t);
     let borrow_sink = fx.func("borrow_sink", 1, &[mut_t], unit, [].into());
-    let heads = Heads { cap, alloc, provider, guard, option, wrapper, sink, borrow_sink };
+    let replace_sink = fx.func("replace_sink", 1, &[mut_t, t], unit, [].into());
+    let heads = Heads { cap, alloc, provider, guard, option, wrapper, sink, borrow_sink, replace_sink };
     let mut decls = Decls::new();
     for k in [alloc, provider, cap, guard, option, wrapper] {
         decls.adt(k, 0);
@@ -883,15 +890,31 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     decls.func(wrap, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[t], output: wrapper_ty, slots: &[] });
     decls.func(sink, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[t], output: unit, slots: &[] });
     decls.func(borrow_sink, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_t], output: unit, slots: &[P0] });
+    decls.func(replace_sink, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_t, t], output: unit, slots: &[P0] });
     decls.func(use_alloc, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty], output: unit, slots: &[] });
+    decls.func(nested, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty], output: unit, slots: &[] });
+    decls.func(siblings, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty, alloc_ty], output: unit, slots: &[] });
+    for (maker, output) in [(make_cap, vec_ty), (make_guard, guard_ty), (make_alloc, alloc_ty)] {
+        decls.func(maker, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output, slots: &[] });
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Action { Exit, Return, Sink, BorrowSink, Capture, Convert, Ambiguous, Overwrite, WrappedCapture, WithAlias, RefContext }
-    use Action::{Ambiguous, BorrowSink, Capture, Convert, Exit, Overwrite, RefContext, Return, Sink, WithAlias, WrappedCapture};
+    enum Action {
+        Exit, Return, Sink, BorrowSink, Capture, Convert, Ambiguous, Overwrite, WrappedCapture,
+        WithAlias, WithCopies, ChainedCopies, CopiesAndSibling, RefContext, SharedSpan,
+    }
+    use Action::{
+        Ambiguous, BorrowSink, Capture, ChainedCopies, Convert, CopiesAndSibling, Exit, Overwrite, RefContext,
+        Return, SharedSpan, Sink, WithAlias, WithCopies, WrappedCapture,
+    };
     let cases = [
         ("early_return", vec_ty, true, Return, None),
         ("capture", vec_ty, true, Capture, None),
         ("wrapped_capture", vec_ty, true, WrappedCapture, None),
         ("copied_context", vec_ty, true, WithAlias, None),
+        ("two_copies", vec_ty, true, WithCopies, None),
+        ("chained_copies", vec_ty, true, ChainedCopies, None),
+        ("copies_and_sibling", vec_ty, true, CopiesAndSibling, Some(LinearKind::GenericSink)),
+        ("shared_call_span", vec_ty, false, SharedSpan, None),
         ("provide", vec_ty, true, Convert, None),
         ("ambiguous", vec_ty, true, Ambiguous, Some(LinearKind::DropWithAmbiguous)),
         ("overwrite", vec_ty, true, Overwrite, None),
@@ -913,10 +936,10 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     let owners = cases.map(|(name, ty, using_alloc, action, _)| {
         let cap_ty = if action == Convert { provider_ty } else if action == RefContext { alloc_ref } else { alloc_ty };
         let params = [ty, if action == Overwrite { ty } else { cap_ty }, cap_ty];
-        let n = if matches!(action, Ambiguous | Overwrite) { 3 } else if using_alloc { 2 } else { 1 };
+        let n = if matches!(action, Ambiguous | Overwrite | CopiesAndSibling) { 3 } else if using_alloc { 2 } else { 1 };
         let inputs = &params[..n];
         let owner = fx.func(name, 0, inputs, unit, [].into());
-        if using_alloc && !matches!(action, WithAlias | RefContext) {
+        if using_alloc && !matches!(action, WithAlias | WithCopies | ChainedCopies | CopiesAndSibling | RefContext) {
             fx.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), param_index: (n - 1) as u32, mutbl: Mutbl::Not }]);
         }
         if action == RefContext {
@@ -932,11 +955,25 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         let facts = AdvFacts { copy_adts: [alloc].into(), cell_adt: Some(generic), ..AdvFacts::default() };
         let mut b = Bb::new();
         let x = if matches!(action, Overwrite | BorrowSink) { b.param_mut("x") } else { b.param("x") };
-        let other = matches!(action, Ambiguous | Overwrite).then(|| b.param("other"));
-        let context = using_alloc.then(|| b.param(if action == WithAlias { "handle" } else { "alloc" }));
+        let other = matches!(action, Ambiguous | Overwrite | CopiesAndSibling).then(|| b.param("other"));
+        let aliases = matches!(action, WithAlias | WithCopies | ChainedCopies | CopiesAndSibling);
+        let context = using_alloc.then(|| b.param(if aliases { "handle" } else { "alloc" }));
+        let mut shared_span = None;
         let root = match action {
             Exit | Ambiguous | RefContext => b.block(&[], None),
             Return => b.ret(None),
+            SharedSpan => {
+                // The allocator is available at sink(x), but not at make_alloc().
+                let f = b.path(&["make_alloc"]);
+                let init = b.call(f, &[]);
+                let local = b.bind("alloc");
+                let binding = b.let_(local, None, init);
+                let arg = b.local(x);
+                let f = b.path(&["sink"]);
+                let call = b.call(f, &[arg]);
+                shared_span = Some((init, call));
+                b.block(&[binding], Some(call))
+            }
             Sink => {
                 let arg = b.local(x);
                 let f = b.path(&["sink"]);
@@ -948,7 +985,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
                 let f = b.path(&["borrow_sink"]);
                 b.call(f, &[arg])
             }
-            WithAlias => {
+            WithAlias | WithCopies | ChainedCopies | CopiesAndSibling => {
                 let alias = b.bind("alloc");
                 let init = b.local(context.expect("handle argument"));
                 let binding = b.let_(alias, None, init);
@@ -956,7 +993,17 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
                 let arg = b.local(x);
                 let f = b.path(&["sink"]);
                 let call = b.call(f, &[arg]);
-                b.block(&[binding], Some(call))
+                let tail = if action == WithAlias {
+                    call
+                } else {
+                    // Exercise both a chain and two copies of the original handle.
+                    let inner = b.bind("alloc");
+                    let init = b.local(if action == ChainedCopies { alias } else { context.expect("handle argument") });
+                    let second = b.let_(inner, None, init);
+                    b.mark_with(second);
+                    b.block(&[second], Some(call))
+                };
+                b.block(&[binding], Some(tail))
             }
             Convert => {
                 let f = b.path(&["use_alloc"]);
@@ -984,15 +1031,151 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
                 b.assign_expr(lhs, rhs)
             }
         };
-        let view = b.view(owner, root);
+        let heap = blaze_own::testing::heap().alloc();
+        let mut view = b.view(owner, root);
+        let mut ranges = blaze_own::Vec::new_in(heap);
+        if let Some((init, call)) = shared_span {
+            ranges.extend_from_slice(view.expr_ranges);
+            ranges[init.ix()] = view.expr_ranges[call.ix()];
+            view.expr_ranges = ranges.as_slice();
+        }
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let heap = blaze_own::testing::heap().alloc();
         let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &heads, None, heap).expect("check_linear") else {
             panic!("{name} skipped linear checking");
         };
         assert!(fs.iter().map(|f| f.kind).eq(expected), "{name}: expected {expected:?}, got {fs:?}");
+    }
+
+    // The borrowed place is pinned to its region even though the temporary
+    // holding &mut CapVec has no region annotation of its own.
+    // With two inputs, a pin on either one must not discharge the other.
+    for (pin_x, replacement) in [(true, None), (true, Some(true)), (false, Some(true)), (true, Some(false))] {
+        let mut b = Bb::new();
+        let _sibling = b.param("sibling");
+        let region = b.bind("storage");
+        let f = b.path(&["make_alloc"]);
+        let init = b.call(f, &[]);
+        let storage = b.let_(region, None, init);
+        b.mark_region(storage);
+        let x = b.bind_mut("x");
+        if pin_x {
+            b.pat_in_region(x, "storage");
+        }
+        let f = b.path(&["make_cap"]);
+        let init = b.call(f, &[]);
+        let binding = b.let_(x, None, init);
+        let arg = b.local(x);
+        let arg = b.borrow(Mutbl::Mut, arg);
+        let root = if let Some(pin_w) = replacement {
+            let w = b.bind("w");
+            if pin_w {
+                b.pat_in_region(w, "storage");
+            }
+            let f = b.path(&["make_cap"]);
+            let init = b.call(f, &[]);
+            let other = b.let_(w, None, init);
+            let value = b.local(w);
+            let f = b.path(&["replace_sink"]);
+            let call = b.call(f, &[arg, value]);
+            let stmt = b.semi(call);
+            b.block(&[storage, binding, other, stmt], None)
+        } else {
+            let f = b.path(&["borrow_sink"]);
+            let call = b.call(f, &[arg]);
+            let stmt = b.semi(call);
+            b.block(&[storage, binding, stmt], None)
+        };
+        let view = b.view(nested, root);
+        let mut ck = checked(&fx, &view);
+        assert_eq!(ck.local_region_owner_of(x), pin_x.then_some(region));
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let facts = AdvFacts { copy_adts: [alloc].into(), ..AdvFacts::default() };
+        let with = WithRegions { base: &facts, regions: &regions };
+        let heap = blaze_own::testing::heap().alloc();
+        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &heads, None, heap).expect("region flow") else {
+            panic!("skipped region flow");
+        };
+        if pin_x && replacement != Some(false) {
+            assert!(fs.is_empty(), "pinned generic borrow: {fs:?}");
+        } else {
+            assert!(fs.iter().any(|f| f.kind == LinearKind::GenericSink), "pin_x={pin_x} replacement={replacement:?}: {fs:?}");
+        }
+    }
+
+    // The owner always has an Alloc. Only an actual capture can supply it in the closure.
+    #[derive(Clone, Copy, Debug)]
+    enum Captures { Neither, One, Both, AliasFirst }
+    use Captures::{AliasFirst, Both, Neither, One};
+    for (maker, captures, pass, expected) in [
+        ("make_cap", One, false, None),
+        ("make_cap", One, true, None),
+        ("make_cap", Neither, false, Some(LinearKind::DropWithMissing)),
+        ("make_cap", Neither, true, Some(LinearKind::GenericSink)),
+        ("make_cap", Both, false, Some(LinearKind::DropWithAmbiguous)),
+        ("make_cap", Both, true, Some(LinearKind::GenericSink)),
+        ("make_cap", AliasFirst, true, None),
+        ("make_guard", One, false, Some(LinearKind::Dropped)),
+        ("make_guard", One, true, Some(LinearKind::GenericSink)),
+    ] {
+        let mut b = Bb::new();
+        let left = b.param("left");
+        let right = b.param("right");
+        let siblings_by_pat = [left, right];
+        let alias_first;
+        let (binding, handles) = match captures {
+            Neither => (None, &siblings_by_pat[..0]),
+            One => (None, &siblings_by_pat[..1]),
+            Both => (None, &siblings_by_pat[..]),
+            AliasFirst => {
+                // Capture order reverses the two bindings' declaration order.
+                let alias = b.bind("alloc");
+                let init = b.local(left);
+                let stmt = b.let_(alias, None, init);
+                b.mark_with(stmt);
+                alias_first = [alias, left];
+                (Some(stmt), &alias_first[..])
+            }
+        };
+        let heap = blaze_own::testing::heap().alloc();
+        let mut statements = blaze_own::Vec::new_in(heap);
+        for &handle in handles {
+            let local = b.local(handle);
+            let reference = b.borrow(Mutbl::Not, local);
+            statements.push(b.semi(reference));
+        }
+        let f = b.path(&[maker]);
+        let value = b.call(f, &[]);
+        let end = if pass {
+            let sink = b.path(&["sink"]);
+            b.call(sink, &[value])
+        } else {
+            value
+        };
+        statements.push(b.semi(end));
+        let body = b.block(statements.as_slice(), None);
+        let closure = b.closure(&[], body);
+        let stmt = b.semi(closure);
+        let root = match binding {
+            Some(first) => b.block(&[first, stmt], None),
+            None => b.block(&[stmt], None),
+        };
+        let mut view = b.view(siblings, root);
+        // Bb gives expressions disjoint one-byte ranges. The nested-flow gate checks containment.
+        let mut ranges = blaze_own::Vec::new_in(heap);
+        ranges.extend_from_slice(view.expr_ranges);
+        ranges[closure.ix()].start = 0;
+        view.expr_ranges = ranges.as_slice();
+        let mut ck = checked(&fx, &view);
+        assert!(ck.env_fields_by::<blaze_typeck::Places>(closure).map(|field| field.base).eq(handles.iter().copied()));
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let facts = AdvFacts { copy_adts: [alloc].into(), ..AdvFacts::default() };
+        let with = WithRegions { base: &facts, regions: &regions };
+        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &heads, None, heap).expect("closure flow") else {
+            panic!("skipped linear closure body");
+        };
+        assert!(fs.iter().map(|f| f.kind).eq(expected), "{maker} captures={captures:?} pass={pass}: expected {expected:?}, got {fs:?}");
     }
 }
 

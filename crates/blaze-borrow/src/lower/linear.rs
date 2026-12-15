@@ -79,7 +79,7 @@ use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Def, Expr, ExprI
 use core::alloc::Allocator;
 use core::fmt::Write;
 
-use crate::lower::identity::Identity;
+use crate::lower::identity::{Identity, Role};
 use crate::lower::{Facts, Form, Refusal};
 
 /// The two kinds of marked value, as bits.
@@ -1032,6 +1032,8 @@ pub(crate) struct DropWithFlowEnv<'p, A: Allocator> {
     /// Statement whose entry state is in `live_bits`.
     live_position: Option<(Block, Stmt)>,
     candidates: Vec<DropWithCandidate, A>,
+    /// (Local, parent index) in candidate order, empty when there are no copies.
+    aliases: Vec<(u32, usize), A>,
 }
 
 impl<'p, A: Allocator + Copy> DropWithFlowEnv<'p, A> {
@@ -1050,8 +1052,9 @@ impl<'p, A: Allocator + Copy> DropWithFlowEnv<'p, A> {
         let mut reached = Vec::with_capacity_in(nb, alloc);
         reached.resize(nb, false);
         let candidates = Vec::new_in(alloc);
+        let aliases = Vec::new_in(alloc);
         if nb == 0 {
-            return Some(Self { loan_facts, queries: None, brands, live_in, reached, live_bits: Vec::new_in(alloc), live_position: None, candidates });
+            return Some(Self { loan_facts, queries: None, brands, live_in, reached, live_bits: Vec::new_in(alloc), live_position: None, candidates, aliases });
         }
         // Entry block: all argument locals (`1..=flow.args`, including params renamed to
         // `Identity::Binding(p)` without an explicit `StorageLive`) are lexically in scope at entry.
@@ -1111,7 +1114,7 @@ impl<'p, A: Allocator + Copy> DropWithFlowEnv<'p, A> {
                 });
             }
         }
-        Some(Self { loan_facts, queries: None, brands, live_in, reached, live_bits: cur, live_position: None, candidates })
+        Some(Self { loan_facts, queries: None, brands, live_in, reached, live_bits: cur, live_position: None, candidates, aliases })
     }
 
     fn apply_storage(flow: &Flow<A>, range: core::ops::Range<u32>, out: &mut [u64]) {
@@ -1178,10 +1181,10 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     edges: Vec<(Stmt, u32, EdgeFact), A>,
     /// Per aggregate statement: its variant (an enum's) and each operand's field.
     aggs: Vec<(Stmt, Option<u32>, Vec<u32, A>), A>,
-    /// Per call range: what its callee does (`Forgets`, `Discriminates`).
-    calls: Vec<(u32, u32, Callee), A>,
+    /// Per lowered call statement, in flow order. Source ranges can be shared.
+    calls: Vec<(Stmt, Callee), A>,
     /// Keep each unmarked input substitution until its call's live contexts are known.
-    generic_sinks: Vec<(u32, u32, PTy, u8), A>,
+    generic_sinks: Vec<(Stmt, PTy, u8), A>,
     /// Per `&mut` borrow into a whole local (`l = &mut q`, two-phase included): `(l, q)`,
     /// sorted. A call given `l` may store into `q` anything `q`'s type holds
     /// (`first.get_or_insert(e)`, `v.push(e)` through an autoref), so `q` is filled after it.
@@ -1385,43 +1388,42 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             if pr.parent.is_some() {
                 continue;
             }
-            let Some(&crate::lower::identity::Identity::Temp(e, crate::lower::identity::Role::Result)) = lower.identity.get(pr.local.index()) else { continue };
+            let Some(&Identity::Temp(e, Role::Result)) = lower.identity.get(pr.local.index()) else { continue };
             if matches!(lower.body.exprs.get(e.ix()), Some(Expr::Await(_))) {
                 p.edges.push((Stmt(i as u32), 1, EdgeFact::Pending { at: on }));
             }
         }
         p.edges.sort_unstable_by_key(|&(s, k, _)| (s, k));
-        let body = lower.body;
-        for (i, x) in body.exprs.iter().enumerate() {
-            if !matches!(x, Expr::Call { .. } | Expr::MethodCall { .. }) {
+        // call_done writes the source call to its Value temporary. A synthesized
+        // Provide::provide call writes a Result at exactly the same expression
+        // and span, before the real operands (and their region pins) are used.
+        for (i, row) in flow.stmts.iter().enumerate() {
+            let StmtKind::Call { dest, .. } = row.kind else { continue };
+            let local = flow.places[dest.index()].local;
+            let Some(&Identity::Temp(e, Role::Value)) = lower.identity.get(local.index()) else { continue };
+            if !matches!(lower.body.exprs.get(e.ix()), Some(Expr::Call { .. } | Expr::MethodCall { .. })) {
                 continue;
             }
-            let Some((k, call_args)) = lower.callee_of(ExprId(i as u32)) else { continue };
+            let Some((k, call_args)) = lower.callee_of(e) else { continue };
+            let s = Stmt(i as u32);
             match p.types.lin.callee(k) {
                 Callee::Plain => {}
                 Callee::Generic { unmarked_input_params } => {
-                    let Some(r) = body.expr_ranges.get(i) else { continue };
                     let args = p.types.tys.list(call_args).unwrap_or(&[]);
-                    p.types.here = MetAt::Range { lo: r.start, hi: r.end };
+                    p.at_stmt(s);
                     for (idx, &ty) in args.iter().take(64).enumerate() {
                         if unmarked_input_params & (1u64 << idx) == 0 {
                             continue;
                         }
                         let bits = p.types.holds(ty);
                         if bits != 0 {
-                            p.generic_sinks.push((r.start, r.end, ty, bits));
+                            p.generic_sinks.push((s, ty, bits));
                         }
                     }
                 }
-                c => {
-                    if let Some(r) = body.expr_ranges.get(i) {
-                        p.calls.push((r.start, r.end, c));
-                    }
-                }
+                c @ (Callee::Forgets | Callee::Discriminates { .. }) => p.calls.push((s, c)),
             }
         }
-        p.calls.sort_stable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)), alloc);
-        p.generic_sinks.sort_stable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)), alloc);
         p.find_refs();
         p.find_reach();
         // Each `bool` switch on a variant test's result (`x.is_none()`, `!x.is_some()`: the
@@ -1431,8 +1433,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             let StmtKind::Switch { on, .. } = row.kind else { continue };
             let s = Stmt(i as u32);
             let Some((call, arg)) = p.tested(s, on) else { continue };
-            let span = flow.stmt(call).span;
-            let Some(Callee::Discriminates { on_true, on_false }) = p.callee_at(span.lo, span.hi) else { continue };
+            let Some(Callee::Discriminates { on_true, on_false }) = p.callee_at(call) else { continue };
             let Some(q) = p.referent(arg) else { continue };
             // Nothing between the test and the switch writes the receiver's local.
             let ql = flow.places[q.index()].local;
@@ -1620,42 +1621,72 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         self.field_refs.get(pos).filter(|&&(x, f, _)| (x, f) == key).map(|&(_, _, q)| q)
     }
 
-    fn callee_at(&self, lo: u32, hi: u32) -> Option<Callee> {
-        let pos = self.calls.partition_point(|&(l, h, _)| (l, h) < (lo, hi));
-        self.calls.get(pos).filter(|&&(l, h, _)| l == lo && h == hi).map(|&(_, _, c)| c)
+    fn callee_at(&self, s: Stmt) -> Option<Callee> {
+        let pos = self.calls.binary_search_by_key(&s, |&(stmt, _)| stmt).ok()?;
+        Some(self.calls[pos].1)
+    }
+
+    fn mutable_loans_into(&self, local: Local) -> &[(u32, Place)] {
+        let lo = self.lends.partition_point(|&(l, _)| l < local.0);
+        let hi = self.lends.partition_point(|&(l, _)| l <= local.0);
+        &self.lends[lo..hi]
     }
 
     fn generic_sink_at(&mut self, s: Stmt, args: blaze_flow::flow::Ops) -> u8 {
-        let span = self.flow.stmt(s).span;
-        let key = (span.lo, span.hi);
         let flow = self.flow;
-        let start = self.generic_sinks.partition_point(|&(l, h, ..)| (l, h) < key);
+        let start = self.generic_sinks.partition_point(|&(stmt, ..)| stmt < s);
         let mut bad = 0;
         for i in start..self.generic_sinks.len() {
-            let (lo, hi, ty, bits) = self.generic_sinks[i];
-            if (lo, hi) != key {
+            let (stmt, ty, bits) = self.generic_sinks[i];
+            if stmt != s {
                 break;
             }
             if bits & M != 0 {
                 bad |= bits;
                 continue;
             }
-            // Direct arguments carry region pins and brands. Nested substitutions (e.g.
-            // T in &mut Option<T>) have no standalone place in the caller.
+            // A fresh &mut T loan identifies T's place just like a move of T.
+            // A reference binding can be reassigned, so only follow a unique
+            // loan into a temporary. The generic mask doesn't say which inputs
+            // mention T, so a loan's pin cannot cover another argument.
             let mut direct = false;
+            let mut mutable_inputs = 0;
+            let mut loans = 0;
             for &op in flow.ops(args) {
                 let Operand::Move(p) = op else { continue };
-                if self.ty[p.index()] != Some(ty) {
-                    continue;
-                }
-                direct = true;
-                let local = self.flow.places[p.index()].local;
+                let source = if self.ty[p.index()] == Some(ty) {
+                    direct = true;
+                    p
+                } else {
+                    let Some(arg_ty) = self.ty[p.index()] else { continue };
+                    if !matches!(self.types.tys.node(arg_ty), Ok(PNode::Ref(Mutbl::Mut, inner)) if inner == ty) {
+                        continue;
+                    }
+                    mutable_inputs += 1;
+                    let row = flow.places[p.index()];
+                    if row.parent.is_some()
+                        || !matches!(self.lower.identity.get(row.local.index()), Some(Identity::Temp(..)))
+                    {
+                        continue;
+                    }
+                    let &[(_, q)] = self.mutable_loans_into(row.local) else { continue };
+                    if self.ty[q.index()] != Some(ty) || self.untracked(q) {
+                        continue;
+                    }
+                    loans += 1;
+                    q
+                };
+                let local = flow.places[source.index()].local;
                 if self.resolve_at(ty, Some(local), s) != Some(Ok(())) {
                     bad |= bits;
                     break;
                 }
             }
-            if !direct && self.resolve_at(ty, None, s) != Some(Ok(())) {
+            // replace(&mut v, w) must check both v and w. Even a direct w
+            // cannot discharge an unresolved &mut T. Loans alone suffice
+            // only when each input has its own proven source.
+            let ambient = loans != mutable_inputs || (!direct && (loans == 0 || loans != flow.ops(args).len()));
+            if ambient && self.resolve_at(ty, None, s) != Some(Ok(())) {
                 bad |= bits;
             }
         }
@@ -2392,22 +2423,26 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         let blk = *flow.stmt_block.get(s.index())?;
         env.live_at(flow, blk, s);
         env.candidates.clear();
+        env.aliases.clear();
 
-        let local_pat = |loc: Local| -> Option<PatId> {
-            match lower.identity.get(loc.index()).copied() {
-                Some(Identity::Binding(pat)) => Some(pat),
-                Some(Identity::Arg(idx)) if idx >= 1 => {
-                    lower.body.params.get((idx - 1) as usize).copied()
-                }
-                Some(Identity::Return | Identity::Arg(_) | Identity::Temp(..)) | None => None,
-            }
+        // Capture and closure parameter slots are not owner parameter indices.
+        // Resolve both ends of a pin in this flow, including borrowed upvars.
+        let binding_local = |pat| {
+            lower.upvar_place(pat).map(|(p, _)| flow.places[p.index()].local.0)
+                .or_else(|| lower.get_pat_local(pat))
         };
-        let pinned_region_pat = source.and_then(local_pat)
-            .and_then(|pat| lower.ck.local_region_owner_of(pat));
+        let pinned_region_pat = source.and_then(|src| match lower.identity.get(src.index())? {
+            Identity::Binding(pat) => lower.ck.local_region_owner_of(*pat),
+            Identity::Arg(_) => lower.ck.local_region_owners.iter().find_map(|&(pat, owner)| {
+                (binding_local(pat) == Some(src.0)).then_some(owner)
+            }),
+            Identity::Return | Identity::Temp(..) => None,
+        });
+        let pinned = pinned_region_pat.map(binding_local);
 
         for l_idx in 1..flow.locals {
             let l = Local(l_idx);
-            if source == Some(l) || pinned_region_pat.is_some_and(|pat| local_pat(l) != Some(pat)) {
+            if source == Some(l) || pinned.is_some_and(|owner| owner != Some(l_idx)) {
                 continue;
             }
             if l.0 > flow.args {
@@ -2424,13 +2459,33 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 continue;
             }
             let lp = flow.local_place(l);
-            let Some(l_ty) = self.ty.get(lp.index()).copied().flatten() else {
-                continue;
-            };
             if source.is_some_and(|src| !env.brands.compatible(src, l)) {
                 continue;
             }
-            let (base_ty, form) = binding_form(self.types.tys, l_ty);
+            // bind_upvar wraps a borrowed environment field in a synthetic
+            // reference. Slot::Ref deliberately hides it from ownership tracking.
+            // The captured place is still readable, but only Copy values can
+            // supply an owned context. Never peel a user-written &C into C.
+            let (base_ty, form, shared) = if let Some(ty) = self.ty[lp.index()] {
+                let (base, form) = binding_form(self.types.tys, ty);
+                (base, form, false)
+            } else {
+                let Some(field) = lower.env_now.get(l.index() - 1) else { continue };
+                let Some(ty) = field.place_ty(lower.ck) else { continue };
+                let Some(through) = lower.local_ty[l.index()].wrap else { continue };
+                let (base, form) = binding_form(self.types.tys, ty);
+                let shared = through == Mutbl::Not;
+                let form = if form != BindingForm::Owned {
+                    form
+                } else if matches!(lower.is_copy_pty_ans(ty, lower.body.root), Ok(crate::lower::CopyAns::Copy)) {
+                    BindingForm::Owned
+                } else if shared {
+                    BindingForm::SharedRef
+                } else {
+                    BindingForm::MutRef
+                };
+                (base, form, shared)
+            };
             let (init, uninit) = env.loan_facts.init.place_state_at(flow, blk, s, lp);
             let initialized = init && !uninit;
             let borrow = if flow.loans.is_empty() {
@@ -2443,6 +2498,12 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                     LocalBorrowState::MutablyBorrowed => BorrowState::MutablyBorrowed,
                 }
             };
+            // Copying through &env does not grant exclusive access to the field.
+            let borrow = if shared && borrow == BorrowState::Unborrowed {
+                BorrowState::SharedBorrowed
+            } else {
+                borrow
+            };
             env.candidates.push(DropWithCandidate {
                 local: l.0,
                 base_ty,
@@ -2452,8 +2513,18 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             });
         }
 
-        // A synthetic `with alloc = handle` copies one immutable capability.
-        // Count that handle once, without hiding independent same-typed locals.
+        // Captures are numbered by first use, so a copy may precede its source.
+        // Link roots only, even for repeated edges or a cycle.
+        let aliases = &mut env.aliases;
+        let root = |parents: &mut [(u32, usize)], mut i: usize| {
+            while parents[i].1 != i {
+                let parent = parents[i].1;
+                let grandparent = parents[parent].1;
+                parents[i].1 = grandparent;
+                i = grandparent;
+            }
+            i
+        };
         for &id in lower.body.with_stmts {
             let Some(&blaze_typeck::Stmt::Let { pat, init: Some(init), .. }) = lower.body.stmts.get(id.ix()) else { continue };
             let Some(&Expr::Local(src)) = lower.body.exprs.get(init.ix()) else { continue };
@@ -2462,17 +2533,47 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             {
                 continue;
             }
-            let (Some(from), Some(to)) = (lower.get_pat_local(src), lower.get_pat_local(pat)) else { continue };
+            let (Some(from), Some(to)) = (binding_local(src), binding_local(pat)) else { continue };
             let index = |l| env.candidates.binary_search_by_key(&l, |c| c.local);
             let (Ok(i), Ok(j)) = (index(from), index(to)) else { continue };
             let (a, b) = (env.candidates[i], env.candidates[j]);
-            if a.form == BindingForm::Owned && b.form == a.form && a.base_ty == b.base_ty
+            // Test the actual binding type: &C is Copy even if C isn't, and a
+            // synthetic reference to a non-Copy capture is not a copied &C.
+            let Some(&ty) = lower.ck.local_ty.get(src.ix()) else { continue };
+            if lower.ck.local_ty.get(pat.ix()) == Some(&ty)
+                && b.form == a.form && a.base_ty == b.base_ty
                 && a.initialized && b.initialized
                 && a.borrow != BorrowState::MutablyBorrowed && b.borrow != BorrowState::MutablyBorrowed
-                && matches!(lower.is_copy_pty_ans(a.base_ty, init), Ok(crate::lower::CopyAns::Copy))
+                && matches!(lower.is_copy_pty_ans(ty, init), Ok(crate::lower::CopyAns::Copy))
             {
-                env.candidates.remove_shift(i);
+                if aliases.is_empty() {
+                    for (k, c) in env.candidates.iter().enumerate() {
+                        aliases.push((c.local, k));
+                    }
+                }
+                let x = root(aliases, i);
+                let y = root(aliases, j);
+                // A shared loan blocks exclusive access only to that copy.
+                // Keep an actually unborrowed representative when available.
+                if env.candidates[x].borrow == BorrowState::SharedBorrowed
+                    && env.candidates[y].borrow == BorrowState::Unborrowed
+                {
+                    aliases[x].1 = y;
+                } else {
+                    aliases[y].1 = x;
+                }
             }
+        }
+        if !aliases.is_empty() {
+            for i in 0..aliases.len() {
+                let representative = root(aliases, i);
+                aliases[i].1 = representative;
+            }
+        }
+        let canonical = |local| aliases.binary_search_by_key(&local, |&(l, _)| l)
+            .map_or(local, |i| aliases[aliases[i].1].0);
+        if !aliases.is_empty() {
+            env.candidates.retain(|c| canonical(c.local) == c.local);
         }
 
         let lin = self.types.lin;
@@ -2490,7 +2591,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             if !matches!(arg.pass, blaze_typeck::UsingPassMode::Convert { .. }) {
                 continue;
             }
-            let Some(local) = lower.get_pat_local(arg.binding) else { continue };
+            let Some(local) = binding_local(arg.binding).map(canonical) else { continue };
             let Ok(i) = env.candidates[..original].binary_search_by_key(&local, |c| c.local) else { continue };
             let provider = env.candidates[i];
             if provider.borrow == BorrowState::MutablyBorrowed {
@@ -2576,7 +2677,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 }
             }
             StmtKind::Call { args, dest } => {
-                let kind = self.callee_at(row.span.lo, row.span.hi);
+                let kind = self.callee_at(s);
                 if let Some(out) = out.as_deref_mut() {
                     let bits = self.generic_sink_at(s, args);
                     if bits != 0 {
@@ -2606,11 +2707,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         if ar.parent.is_some() {
                             continue;
                         }
-                        let l = ar.local.index() as u32;
-                        let lo = self.lends.partition_point(|&(x, _)| x < l);
-                        let hi = self.lends.partition_point(|&(x, _)| x <= l);
-                        for i in lo..hi {
-                            let q = self.lends[i].1;
+                        for &(_, q) in self.mutable_loans_into(ar.local) {
                             if !self.untracked(q) {
                                 self.fill(st, origins, q);
                             }
