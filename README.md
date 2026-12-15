@@ -14,6 +14,15 @@
 <p>Change one function. Blaze tracks which checks and tests depend on it.</p>
 
 <p>
+  <a href="https://www.ycombinator.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-yc-dark.svg">
+      <img alt="Backed by Y Combinator" src="docs/assets/btn-yc-light.svg" width="214">
+    </picture>
+  </a>
+</p>
+
+<p>
   <a href="https://ix.dev/blaze/">Site</a> ·
   <a href="docs/paper/blaze.pdf">Paper</a> ·
   <a href="https://discord.gg/KWnzdyJpZ3">Discord</a> ·
@@ -129,5 +138,5 @@ In October 2026, we compared Blaze v1 and Cargo on a 16-core Linux ARM64 machine
 ---
 
 <p align="center">
-  Built by <a href="https://ix.dev">Indexable</a> · Backed by <a href="https://www.ycombinator.com">Y Combinator</a>
+  Built by <a href="https://ix.dev">Indexable</a>
 </p>
