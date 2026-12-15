@@ -1,4 +1,8 @@
-//! Function-level transitive code identity (`code_id(f)`) — sans-IO core.
+//! Transitive code identity (`code_id(f)`) — sans-IO core.
+//!
+//! During constant evaluation a linked crate can have no checked bodies yet. The
+//! production source path [`linked_code_id`] covers the linked units conservatively.
+//! The finer-grained [`compute_fn_code_id`] takes an already resolved call graph.
 //!
 //! Computes a deterministic, span-free, machine-free 32-byte BLAKE3 digest over the exact static
 //! call-graph closure reachable from a single canonical function/closure/static root under a
@@ -29,6 +33,7 @@
 use core::fmt;
 
 use blaze_hash::cap::Set;
+use blaze_consteval::code_id::DeferredReads;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::fixed::FixedString;
 use blaze_own::{Alloc, cap::Vec};
@@ -36,6 +41,262 @@ use blaze_own::{Alloc, cap::Vec};
 use crate::guarded::{dedup_sorted, guard};
 
 pub use crate::code_records::PanicStrategy;
+
+pub(super) type CodeInputs = blaze_hash::HashMap<usize, (ContentId, DeferredReads<'static>), Alloc<'static>>;
+
+/// A type argument may provide an impl outside the defining crate's links.
+/// The crate merely asking for the identity contributes no root.
+pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
+    names: S,
+    sources: Option<&'n dyn super::body_host::BodySources>,
+    keys: &super::keys::Keys,
+    item: blaze_typeck::ItemKey,
+    owner: blaze_id::ItemKey,
+    definition: &str,
+    dependencies: &[blaze_typeck::ItemKey],
+    inputs: &mut CodeInputs,
+    alloc: Alloc<'_>,
+) -> Option<ContentId> {
+    use blaze_scope::graph::{CrateId, ExternGone};
+
+    // Records expose neither the file count nor every extern edge through
+    // NamesSource. Probing past the last file logs a corrupt-record error.
+    // Inferring the count from item places drops trailing modules with no items.
+    let Some(solved) = names.solved() else {
+        names.gap("code_id_of needs the complete file and extern inventories", Some(owner));
+        return None;
+    };
+    let home = names.crate_of(owner)?;
+    let mut roots = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        roots.0.try_push(home).ok()?;
+        for &dependency in dependencies {
+            if dependency.0 == 0 {
+                return None;
+            }
+            let defining = match keys.origin(dependency) {
+                Some(super::keys::Origin::Member { container, .. }) => *container,
+                Some(super::keys::Origin::Item(_)) | None => dependency,
+            };
+            let lib = keys.library_in(names, defining)?;
+            roots.0.try_push(names.crate_of(lib)?).ok()?;
+        }
+    }
+    // Include the entire nameable dependency set, including proc macros and
+    // sysroot units accessible via an anonymous or macro-written extern crate.
+    let linked = super::linked::Linked::closure(
+        solved.crates().len(),
+        roots.0.as_slice(),
+        alloc,
+        |at, link| {
+            let c = solved.crates().get(at).ok_or(())?;
+            let id = CrateId(u32::try_from(at).map_err(|_| ())?);
+            let graph = solved.graph();
+            let unit = graph.crates().get(at).ok_or(())?;
+            if unit.name != c.name || unit.edition != c.edition || unit.implicit != c.implicit {
+                return Err(());
+            }
+            let externs = graph.externs(id, c.root_attrs);
+            for missing in externs.dropped.iter() {
+                if missing.why == ExternGone::NotInGraph
+                    && !externs.prelude.iter().any(|dep| dep.name == missing.name)
+                {
+                    return Err(());
+                }
+            }
+            for dep in externs.deps.iter() {
+                link(dep.krate.index());
+            }
+            if !inputs.contains_key(&at) {
+                let mut digest = blaze_consteval::code_id::CrateInputs::new(c.key.0, c.cfg.atoms()).ok_or(())?;
+                let mut deferred = DeferredReads::new(*inputs.allocator());
+                digest.edition(c.edition.byte());
+                digest.environment("crate", c.name);
+                digest.environment("prelude", c.implicit.prelude.module());
+                if let Some(runner) = c.proc_key {
+                    digest.external("proc-macro runner", runner.0);
+                }
+                // An explicit extern can refer to a missing sysroot slot.
+                // Check declarations, including ones that bind no name.
+                let declared = c.decls.values().map(|(_, decls)| decls)
+                    .chain(c.made.values().map(|module| &module.decls))
+                    .chain(c.expansions.values().filter_map(|expansion| expansion.decls()));
+                for decls in declared {
+                    for import in decls.uses.iter() {
+                        if let blaze_surface::UseForm::Named { rename: blaze_surface::Rename::To(alias), types_only: false } = import.leaf {
+                            deferred.alias(*import.path.segments.last().ok_or(())?, alias).ok_or(())?;
+                        }
+                    }
+                    for declaration in decls.extern_crates.iter() {
+                        if let blaze_surface::ExternTarget::Dep(name) = &declaration.target {
+                            externs.deps.binary_search_by(|dep| dep.name.cmp(*name)).map_err(|_| ())?;
+                        }
+                    }
+                }
+                for dep in externs.prelude.iter() {
+                    digest.external(dep.name, solved.crates().get(dep.krate.index()).ok_or(())?.key.0);
+                }
+                digest.environment("externs", "nameable");
+                for dep in externs.deps.iter() {
+                    digest.external(dep.name, solved.crates().get(dep.krate.index()).ok_or(())?.key.0);
+                }
+                let fresh = source_digest(solved, sources, at, digest, &mut deferred, alloc).ok_or(())?;
+                inputs.try_reserve(1).map_err(|_| ())?;
+                inputs.insert(at, (fresh, deferred));
+            }
+            Ok(())
+        },
+        |_| Ok(false),
+    ).ok()?.ok()?;
+    let mut crates = guard(Vec::new(), alloc);
+    let mut deferred = DeferredReads::new(*inputs.allocator());
+    with alloc = alloc {
+        for krate in linked.crates() {
+            let (digest, reads) = inputs.get(&krate)?;
+            deferred.merge(reads)?;
+            crates.0.try_push((names.crate_key(krate)?.0, *digest)).ok()?;
+        }
+    }
+    deferred.complete()?;
+    blaze_consteval::code_id::closure(item, definition, names.crate_key(home)?.0, crates.0.as_mut_slice(), alloc)
+}
+
+/// The module walker owns the inventory, including files with no item
+/// rows. File digests are paired with the immutable bytes by the solver.
+fn source_digest<'n>(
+    solved: &'n blaze_scope::resolve::Names<'n>,
+    sources: Option<&'n dyn super::body_host::BodySources>,
+    krate: usize,
+    mut inputs: blaze_consteval::code_id::CrateInputs,
+    deferred: &mut DeferredReads<'_>,
+    alloc: Alloc<'_>,
+) -> Option<ContentId> {
+    use blaze_scope::resolve::{ExpandNote, MadeNote, NamesNote};
+    let c = solved.crates().get(krate)?;
+    if !c.tree.notes.is_empty() || !c.bodies.is_empty() || c.tree.modules.first()?.key != c.root {
+        return None;
+    }
+    for module in c.tree.modules.iter() {
+        c.files.get(usize::try_from(module.file).ok()?)?;
+        c.decls.get(&module.key)?;
+        c.done.get(&module.key)?;
+    }
+    for module in c.made.values() {
+        c.outline_at(module.at)?;
+    }
+    for note in c.notes.iter() {
+        match note {
+            NamesNote::Made { note: MadeNote::CfgOff, .. }
+            | NamesNote::ExternDropped { why: blaze_scope::graph::ExternGone::BuiltInto { .. }, .. }
+            | NamesNote::Expand { note: ExpandNote::Diagnostic { .. }, .. } => {}
+            NamesNote::Made { .. } | NamesNote::ExternDropped { .. } | NamesNote::Expand { .. }
+            | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
+            | NamesNote::PreludeImportOutsideRoot { .. } => return None,
+        }
+    }
+    for file in c.files.iter() {
+        inputs.digested_file(file.package.as_str(), file.id);
+    }
+    for definition in c.tables.macros.values() {
+        use blaze_scope::task::MacroBody;
+        match definition.body {
+            MacroBody::Rules(body) | MacroBody::Macro2 { body, .. } => {
+                let lexed = parser::LexedStr::new(parser::Edition::Edition2024, body);
+                if lexed.errors().next().is_some() {
+                    return None;
+                }
+                deferred.template(definition.name, tokens(&lexed))?;
+            }
+            MacroBody::Proc { kind: blaze_surface::ProcKind::FnLike, .. } => deferred.opaque(definition.name)?,
+            MacroBody::Proc { kind: blaze_surface::ProcKind::Attr | blaze_surface::ProcKind::Derive, .. }
+            | MacroBody::BuiltinFn(_) | MacroBody::BuiltinOther(_) | MacroBody::BuiltinDerive { .. } => {}
+        }
+    }
+    let mut rows = guard(Vec::new(), alloc);
+    for (call, expansion) in c.expansions.iter() {
+        if expansion.refusal.is_some() {
+            return None;
+        }
+        if let Some(made) = expansion.made {
+            if made.id.0 == [0; 32] {
+                return None;
+            }
+            let mut output = Hasher::new("blaze code identity expanded source 1");
+            output.id(&made.id).part(made.origins.as_ref().ok()?);
+            with alloc = alloc {
+                rows.0.try_push((call.0, output.finish())).ok()?;
+            }
+        }
+    }
+    inputs.expansions(rows.0.as_mut_slice(), alloc)?;
+    rows.0.clear();
+    // Inspect active bodies, including expansion-written members. The host
+    // resolves paths relative to the actual call site and handles OUT_DIR.
+    for (item, at) in c.tables.texts.values() {
+        use blaze_surface::ItemKind;
+        let kind = c.outline_at(*at)?.1.items().get(item.item.at())?.detail.kind();
+        if matches!(kind, ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2) {
+            continue;
+        }
+        let mut reads = |key: blaze_id::ItemKey, text: &str| -> Option<()> {
+            use blaze_consteval::code_id::MacroInput;
+            use blaze_expand::{ExpandCx, IncludeAs, Included};
+            let requests = macro_inputs(text, deferred, alloc)?;
+            if requests.is_empty() {
+                return Some(());
+            }
+            let host = super::body_host::BodyHost::of(solved, sources, krate, item.key, item.module, solved.alloc());
+            let mut digest = Hasher::new("blaze code identity body host reads 1");
+            for request in requests.iter() {
+                match request {
+                    MacroInput::Env(name) => {
+                        digest.update(b"v").part(name.as_bytes()).opt_part(host.env(name).ok()?);
+                    }
+                    MacroInput::Source(path) | MacroInput::Include(path) => {
+                        let bytes = match host.include(path, IncludeAs::Bytes).ok()? {
+                            Included::Bytes(bytes) | Included::At { bytes, .. } => bytes,
+                            Included::Missing | Included::Outside | Included::MissingAt { .. } => return None,
+                        };
+                        if matches!(request, MacroInput::Source(_))
+                            && !macro_inputs(core::str::from_utf8(bytes).ok()?, deferred, alloc)?.is_empty()
+                        {
+                            return None;
+                        }
+                        digest.update(b"f").part(path.as_bytes()).part(bytes);
+                    }
+                }
+            }
+            with alloc = alloc {
+                rows.0.try_push((key.0, digest.finish())).ok()?;
+            }
+            Some(())
+        };
+        reads(item.key, item.text)?;
+        if let Some(members) = c.tables.members.get(&item.key) {
+            for member in members.iter().filter(|m| m.written_by.is_some()) {
+                reads(member.key, member.text)?;
+            }
+        }
+    }
+    inputs.expansions(rows.0.as_mut_slice(), alloc)?;
+    inputs.finish()
+}
+
+fn tokens<'t>(lexed: &'t parser::LexedStr<'t>) -> impl Iterator<Item = &'t str> {
+    (0..lexed.len()).filter(move |&i| !lexed.kind(i).is_trivia()).map(move |i| lexed.text(i))
+}
+
+fn macro_inputs<'a>(text: &str, deferred: &mut DeferredReads<'_>, alloc: Alloc<'a>) -> Option<blaze_own::AVec<'a, blaze_consteval::code_id::MacroInput<'a>>> {
+    if !text.contains('!') {
+        return Some(blaze_own::AVec::new_in(alloc));
+    }
+    let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
+    if lexed.errors().next().is_some() {
+        return None;
+    }
+    deferred.body(tokens(&lexed))?;
+    blaze_consteval::code_id::macro_inputs(tokens(&lexed), alloc)
+}
 
 /// BLAKE3 domain for a function's transitive code-identity closure digest.
 pub const CODE_ID_CLOSURE_DOMAIN: &str = "blaze-ladder fn code identity closure 1";
@@ -283,6 +544,9 @@ fn compute_closure_id<P: CodeGraphProvider>(
         let Some(node) = provider.node(sym)? else {
             return Err(CodeIdError::MissingNode { symbol: sym });
         };
+        if node.canonical_symbol != sym || node.local_digest == [0; 32] {
+            return Err(CodeIdError::MissingNode { symbol: sym });
+        }
         if node.has_opaque_indirect {
             return Err(CodeIdError::OpaqueIndirectCall { caller: node.canonical_symbol });
         }
@@ -298,7 +562,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
             }
         }
         for ffi in node.ffi_calls {
-            if ffi.c_unit_digest.is_none() {
+            if ffi.c_unit_digest.is_none_or(|digest| digest == [0; 32]) {
                 return Err(CodeIdError::UnpinnedFfi {
                     caller: node.canonical_symbol,
                     symbol: fixed_symbol_name(ffi.symbol_name),
@@ -402,6 +666,9 @@ fn enqueue_symbol(
     visited: &mut Set<[u8; 32]>,
     worklist: &mut Vec<[u8; 32]>,
 ) -> Result<(), CodeIdError> using alloc: Alloc<'_> {
+    if symbol == [0; 32] {
+        return Err(CodeIdError::MissingNode { symbol });
+    }
     if visited.contains(&symbol) {
         return Ok(());
     }
@@ -640,6 +907,140 @@ mod tests {
 
         assert_ne!(a_before, a_after, "3-hop transitive callee edit must move root_a code_id");
         assert_eq!(b_before, b_after, "independent root_b code_id must stay byte-identical");
+    }
+
+    #[test]
+    fn source_identity_requires_a_complete_inventory_and_covers_empty_modules() {
+        use blaze_id::{ContentId, CrateItemKey};
+        use blaze_scope::graph::Sysroot;
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+        use crate::front2::consts::item_code_id;
+        use crate::front2::keys::{Keys, checker_of};
+        use crate::front2::source::NamesSource;
+        use crate::front2::tables::head_tests::world_of;
+
+        const ROOT: &str = "#![no_core]\nfn root() -> u32 { helper() } fn helper() -> u32 { 1 } mod last;";
+        struct Files(&'static str);
+        impl SourceTexts<'static> for Files {
+            fn read(&self, krate: usize, path: &str) -> Option<&'static str> {
+                if krate != 0 {
+                    return None;
+                }
+                if path == "/app/lib.rs" {
+                    Some(ROOT)
+                } else {
+                    (path == "/app/last.rs").then_some(self.0)
+                }
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let ids = |last: &'static str| {
+            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+            let frame: &'static blaze_mem::Frame = blaze_own::Box::leak_static(blaze_own::Box::new_in(frame, alloc));
+            let bump = frame.alloc(Erased::new(frame)).bump();
+            let input = CrateInput {
+                name: "app",
+                key: CrateItemKey(ContentId::of("code id test", b"app")),
+                edition: blaze_surface::Edition::E2021,
+                implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+                root: "/app/lib.rs",
+                shown_from: "/app/",
+                features: &[],
+                deps: &[],
+                cfg: &[],
+                script: None,
+            };
+            let solved = resolve_crates(&[input], Sysroot::default(), &Files(last), &Serial, bump).unwrap();
+            let names: &'static blaze_scope::resolve::Names<'static> =
+                blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, alloc));
+            let root = names.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("root")).unwrap().0;
+            let item = checker_of(root.key);
+            let symbol = item_code_id(item, Some(root.text));
+            let keys = Keys::new_in(alloc);
+            let mut inputs = blaze_hash::HashMap::new_in(alloc);
+            let mut code = |deps: &[blaze_typeck::ItemKey]| {
+                super::linked_code_id(names, None, &keys, item, root.key, root.text, deps, &mut inputs, alloc)
+            };
+            let behavior = code(&[]).expect("resolved unit closure");
+            assert_eq!(code(&[item, item]), Some(behavior));
+            assert_eq!(code(&[blaze_typeck::ItemKey(0)]), None);
+            assert_eq!(code(&[blaze_typeck::ItemKey(u128::MAX)]), None);
+            (symbol, behavior)
+        };
+        let before = ids("// no item rows");
+        let after = ids("// changed");
+        assert_eq!(before.0, after.0);
+        assert_ne!(before.1, after.1);
+
+        let (records, sized, _) = world_of("#![no_std]\nfn root() {}");
+        let owner = sized.expect("core Sized");
+        let keys = Keys::new_in(alloc);
+        let mut inputs = blaze_hash::HashMap::new_in(alloc);
+        assert_eq!(super::linked_code_id(
+            records, None, &keys, checker_of(owner), owner, records.text_of(owner).unwrap().text,
+            &[], &mut inputs, alloc,
+        ), None);
+        assert!(!records.errors().is_empty());
+    }
+
+    #[test]
+    fn shared_dependency_below_recursive_helpers_moves_both_roots() {
+        use blaze_ids::producer::{Producers, Row, SubsystemCodeIds};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let env = default_env();
+        let [names, emit, a, b, ty, ids] = [sym(1), sym(2), sym(3), sym(4), sym(5), sym(6)];
+        let names_edges = [a];
+        let backend = sym(7);
+        let emit_edges = [b, backend];
+        let a_edges = [b, ty];
+        let b_edges = [a];
+        let ty_edges = [ids];
+        let mut g = MockGraph::new(alloc);
+        g.insert(CodeNode { direct_callees: &names_edges, ..leaf_node(names, b"names") });
+        g.insert(CodeNode { direct_callees: &emit_edges, ..leaf_node(emit, b"emit") });
+        g.insert(CodeNode { direct_callees: &a_edges, ..leaf_node(a, b"a") });
+        g.insert(CodeNode { direct_callees: &b_edges, ..leaf_node(b, b"b") });
+        g.insert(CodeNode { direct_callees: &ty_edges, ..leaf_node(ty, b"layout") });
+        g.insert(leaf_node(ids, b"first"));
+        g.insert(leaf_node(backend, b"emit v1"));
+        let table = |graph: &MockGraph<'_>| {
+            let mut roots = SubsystemCodeIds::new();
+            for row in Row::SUBSYSTEMS {
+                let root = if row == Row::CodeBuilder { emit } else { names };
+                roots = roots.with(row, compute_fn_code_id(graph, &env, root, alloc).unwrap());
+            }
+            Producers::of_subsystems(b"same image", b"same config", &roots).unwrap()
+        };
+        let baseline = table(&g);
+        g.insert(leaf_node(backend, b"emit v2"));
+        let emitted = table(&g);
+        for row in Row::ALL {
+            assert_eq!(
+                baseline.row(row) != emitted.row(row),
+                matches!(row, Row::CodeBuilder | Row::Native | Row::Scripts),
+                "backend change at {row:?}",
+            );
+        }
+        let before = [names, emit].map(|root| compute_fn_code_id(&g, &env, root, alloc).unwrap());
+        g.insert(leaf_node(ids, b"second"));
+        let shared = table(&g);
+        for row in Row::ALL {
+            assert_eq!(emitted.row(row) != shared.row(row), row != Row::Whole, "shared change at {row:?}");
+        }
+        for (root, old) in [names, emit].into_iter().zip(before) {
+            assert_ne!(old, compute_fn_code_id(&g, &env, root, alloc).unwrap());
+        }
+        g.insert(CodeNode { local_digest: [0; 32], ..leaf_node(ids, b"") });
+        for root in [names, emit] {
+            assert_eq!(
+                compute_fn_code_id(&g, &env, root, alloc),
+                Err(CodeIdError::MissingNode { symbol: ids }),
+            );
+        }
     }
 
     #[test]

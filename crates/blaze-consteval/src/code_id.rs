@@ -1,0 +1,485 @@
+//! Inputs to `blaze_code_id` before monomorphization. The two front ends
+//! expose different source stores. Both close over the defining crate's
+//! resolved links, including implementations and initializers which need
+//! not have been type checked when the intrinsic runs.
+
+use blaze_ids::{ContentId, Hasher};
+use blaze_own::{AString, AVec, Alloc};
+use blaze_typeck::ItemKey;
+
+/// Inputs of an active item's body before the compiler requests its lowering.
+pub enum MacroInput<'a> {
+    Include(AString<'a>),
+    Source(AString<'a>),
+    Env(AString<'a>),
+}
+
+/// Consume a documentation attribute after its leading `#`. Its Markdown
+/// includes are not code and need not be present in a source pack.
+fn skip_doc<'t, I: Iterator<Item = &'t str>>(tokens: &mut core::iter::Peekable<I>) -> Option<()> {
+    if tokens.peek() == Some(&"!") {
+        tokens.next()?;
+    }
+    if tokens.peek() == Some(&"[") {
+        tokens.next()?;
+        if tokens.peek() == Some(&"doc") {
+            let mut depth = 1usize;
+            while depth != 0 {
+                let token = tokens.next()?;
+                if token == "[" {
+                    depth += 1;
+                } else if token == "]" {
+                    depth -= 1;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Conservative name graph for host reads introduced by macros. Only a
+/// body call can demand a deferred expansion. References in a template or
+/// renamed import carry that demand transitively, including through cycles.
+/// Equal spellings in unrelated scopes can cause a refusal, never a hit.
+pub struct DeferredReads<'a> {
+    callers: blaze_hash::HashMap<ContentId, AVec<'a, ContentId>, Alloc<'a>>,
+    deferred: blaze_hash::HashSet<ContentId, Alloc<'a>>,
+    opaque: blaze_hash::HashSet<ContentId, Alloc<'a>>,
+    pending: AVec<'a, ContentId>,
+}
+
+impl<'a> DeferredReads<'a> {
+    pub fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            callers: blaze_hash::HashMap::new_in(alloc),
+            deferred: blaze_hash::HashSet::new_in(alloc),
+            opaque: blaze_hash::HashSet::new_in(alloc),
+            pending: AVec::new_in(alloc),
+        }
+    }
+
+    fn symbol(name: &str) -> ContentId {
+        ContentId::of("blaze code identity macro name 1", name.strip_prefix("r#").unwrap_or(name).as_bytes())
+    }
+
+    pub fn opaque(&mut self, name: &str) -> Option<()> {
+        self.opaque.try_reserve(1).ok()?;
+        let key = Self::symbol(name);
+        if self.opaque.insert(key) {
+            self.pending.try_push(key).ok()?;
+        }
+        Some(())
+    }
+
+    pub fn alias(&mut self, original: &str, alias: &str) -> Option<()> {
+        if matches!(original.strip_prefix("r#").unwrap_or(original), "include" | "include_str" | "include_bytes" | "env" | "option_env") {
+            return self.opaque(alias);
+        }
+        self.edge(Self::symbol(original), Self::symbol(alias))
+    }
+
+    fn edge(&mut self, original: ContentId, alias: ContentId) -> Option<()> {
+        self.callers.try_reserve(1).ok()?;
+        let alloc = *self.pending.allocator();
+        self.callers.entry(original).or_insert_with(|| AVec::new_in(alloc)).try_push(alias).ok()
+    }
+
+    /// Merge only units in the requested closure. Imported templates can
+    /// expand in another crate whose environment or include root differs.
+    pub fn merge(&mut self, other: &DeferredReads<'_>) -> Option<()> {
+        self.deferred.try_reserve(other.deferred.len()).ok()?;
+        for &name in other.deferred.iter() {
+            self.deferred.insert(name);
+        }
+        self.opaque.try_reserve(other.opaque.len()).ok()?;
+        for &name in other.opaque.iter() {
+            if self.opaque.insert(name) {
+                self.pending.try_push(name).ok()?;
+            }
+        }
+        for (&original, aliases) in other.callers.iter() {
+            for &alias in aliases.iter() {
+                self.edge(original, alias)?;
+            }
+        }
+        Some(())
+    }
+
+    pub fn template<'t>(&mut self, name: &str, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
+        self.calls(Some(name), tokens)
+    }
+
+    pub fn body<'t>(&mut self, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
+        self.calls(None, tokens)
+    }
+
+    fn calls<'t>(&mut self, template: Option<&str>, tokens: impl Iterator<Item = &'t str>) -> Option<()> {
+        let mut tokens = tokens.peekable();
+        let mut previous = "";
+        let mut arguments = 0usize;
+        while let Some(word) = tokens.next() {
+            if word == "#" {
+                skip_doc(&mut tokens)?;
+                continue;
+            }
+            let word = word.strip_prefix("r#").unwrap_or(word);
+            let before = previous;
+            previous = word;
+            if matches!(word, "(" | "[" | "{") && (before == "!" || arguments != 0) {
+                arguments += 1;
+            } else if matches!(word, ")" | "]" | "}") {
+                arguments = arguments.saturating_sub(1);
+            }
+            // An identifier passed to a macro can itself become a call in
+            // the expansion, including when the identifier is an alias.
+            if tokens.peek() != Some(&"!") {
+                if arguments == 0 || !matches!(before, "(" | "[" | "{" | "," | ":")
+                    || !matches!(tokens.peek().copied(), Some("," | ")" | "]" | "}"))
+                    || !word.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                {
+                    continue;
+                }
+                if matches!(word, "include" | "include_str" | "include_bytes" | "option_env" | "env") {
+                    self.opaque(template?)?;
+                    continue;
+                }
+            }
+            if let Some(caller) = template {
+                self.alias(word, caller)?;
+            } else {
+                self.deferred.try_reserve(1).ok()?;
+                self.deferred.insert(Self::symbol(word));
+            }
+        }
+        Some(())
+    }
+
+    pub fn complete(mut self) -> Option<()> {
+        while let Some(name) = self.pending.pop() {
+            if self.deferred.contains(&name) {
+                return None;
+            }
+            if let Some(callers) = self.callers.get(&name) {
+                for &caller in callers.iter() {
+                    self.opaque.try_reserve(1).ok()?;
+                    if self.opaque.insert(caller) {
+                        self.pending.try_push(caller).ok()?;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// The front end supplies significant tokens (including each literal as a
+/// single token) from a file item or expansion. A computed path that cannot
+/// be resolved here must not silently disappear from the reflection key.
+pub fn macro_inputs<'t, 'a>(
+    tokens: impl Iterator<Item = &'t str>,
+    alloc: Alloc<'a>,
+) -> Option<AVec<'a, MacroInput<'a>>> {
+    let mut tokens = tokens.peekable();
+    let mut reads = AVec::new_in(alloc);
+    while let Some(word) = tokens.next() {
+        if word == "#" {
+            skip_doc(&mut tokens)?;
+            continue;
+        }
+        let name = word.strip_prefix("r#").unwrap_or(word);
+        if !matches!(name, "include" | "include_str" | "include_bytes" | "env" | "option_env")
+            || tokens.peek() != Some(&"!")
+        {
+            continue;
+        }
+        tokens.next()?;
+        let open = tokens.next()?;
+        let close = if open == "(" {
+            ")"
+        } else if open == "[" {
+            "]"
+        } else if open == "{" {
+            "}"
+        } else {
+            return None;
+        };
+        let mut value = AString::new_in(alloc);
+        let mut part = tokens.next()?;
+        let concat = part == "concat";
+        if concat {
+            if tokens.next()? != "!" || tokens.next()? != "(" {
+                return None;
+            }
+            part = tokens.next()?;
+        }
+        loop {
+            if part.starts_with('b') {
+                return None;
+            }
+            let bytes = crate::lit::bytes(part, alloc).ok()?;
+            value.try_push_str(core::str::from_utf8(&bytes).ok()?).ok()?;
+            if !concat {
+                break;
+            }
+            let end = tokens.next()?;
+            if end == ")" {
+                break;
+            }
+            if end != "," {
+                return None;
+            }
+            part = tokens.next()?;
+            if part == ")" {
+                break;
+            }
+        }
+        let mut end = tokens.next()?;
+        if end == "," {
+            end = tokens.next()?;
+            // env! accepts a second literal as its diagnostic message.
+            if name == "env" && end != close {
+                if end.starts_with('b') {
+                    return None;
+                }
+                crate::lit::bytes(end, alloc).ok()?;
+                end = tokens.next()?;
+                if end == "," {
+                    end = tokens.next()?;
+                }
+            }
+        }
+        if end != close {
+            return None;
+        }
+        let input = if name == "include" {
+            MacroInput::Source(value)
+        } else if matches!(name, "include_str" | "include_bytes") {
+            MacroInput::Include(value)
+        } else {
+            MacroInput::Env(value)
+        };
+        reads.try_push(input).ok()?;
+    }
+    Some(reads)
+}
+
+/// One resolved unit. Keep the categories tagged so omitting a field or
+/// moving bytes between categories can never preserve the encoded stream.
+pub struct CrateInputs {
+    hash: Hasher,
+    has_file: bool,
+    valid: bool,
+}
+
+impl CrateInputs {
+    pub fn new(key: ContentId, cfg: &[(&str, Option<&str>)]) -> Option<Self> {
+        if key.0 == [0; 32] {
+            return None;
+        }
+        let mut hash = Hasher::new("blaze code identity resolved crate 1");
+        hash.id(&key);
+        for &(name, value) in cfg {
+            hash.update(b"c").part(name.as_bytes()).opt_part(value);
+        }
+        Some(Self { hash, has_file: false, valid: true })
+    }
+
+    pub fn edition(&mut self, edition: u8) {
+        self.hash.update(&[b'e', edition]);
+    }
+
+    pub fn environment(&mut self, name: &str, value: &str) {
+        self.hash.update(b"v").part(name.as_bytes()).part(value.as_bytes());
+    }
+
+    pub fn external(&mut self, alias: &str, key: ContentId) {
+        self.valid &= key.0 != [0; 32];
+        self.hash.update(b"d").part(alias.as_bytes()).id(&key);
+    }
+
+    /// The solver pairs each package-relative path with the digest of the bytes it read.
+    pub fn digested_file(&mut self, path: &str, digest: ContentId) {
+        self.has_file = true;
+        self.valid &= digest.0 != [0; 32];
+        self.hash.update(b"s").part(path.as_bytes()).id(&digest);
+    }
+
+    /// In-memory names expose complete expansion outputs by macro call.
+    pub fn expansions(&mut self, rows: &mut [(ContentId, ContentId)], alloc: Alloc<'_>) -> Option<()> {
+        self.hash.update(b"x");
+        let result = write_rows(&mut self.hash, rows, alloc);
+        self.valid &= result.is_some();
+        result
+    }
+
+    pub fn finish(self) -> Option<ContentId> {
+        if !self.has_file || !self.valid {
+            return None;
+        }
+        let id = self.hash.finish();
+        (id.0 != [0; 32]).then_some(id)
+    }
+}
+
+/// One row per visited crate, including the root itself. No arena index,
+/// traversal order or caller's workspace enters the identity.
+pub fn closure(
+    owner: ItemKey,
+    definition: &str,
+    home: ContentId,
+    crates: &mut [(ContentId, ContentId)],
+    alloc: Alloc<'_>,
+) -> Option<ContentId> {
+    if owner.0 == 0 || definition.is_empty() || !crates.iter().any(|&(key, _)| key == home) {
+        return None;
+    }
+    let mut hash = Hasher::new("blaze code identity resolved closure 1");
+    hash.update(&owner.0.to_le_bytes()).part(definition.as_bytes()).id(&home);
+    write_rows(&mut hash, crates, alloc)?;
+    let id = hash.finish();
+    (id.0 != [0; 32]).then_some(id)
+}
+
+/// Stable byte passes over fixed-width keys. This runs before the compiler
+/// can depend on the standard library or the parallel radix runtime.
+fn write_rows(
+    hash: &mut Hasher,
+    rows: &mut [(ContentId, ContentId)],
+    alloc: Alloc<'_>,
+) -> Option<()> {
+    if rows.len() > 1 {
+        let mut scratch = AVec::try_with_capacity_in(rows.len(), alloc).ok()?;
+        scratch.extend_from_slice(rows);
+        for byte in (0..32).rev() {
+            let mut next = [0usize; 256];
+            for &(key, _) in rows.iter() {
+                next[usize::from(key.0[byte])] += 1;
+            }
+            let mut start = 0;
+            for n in &mut next {
+                let count = *n;
+                *n = start;
+                start += count;
+            }
+            for &(key, value) in rows.iter() {
+                let at = &mut next[usize::from(key.0[byte])];
+                scratch[*at] = (key, value);
+                *at += 1;
+            }
+            rows.copy_from_slice(&scratch);
+        }
+    }
+    hash.update(&(rows.len() as u64).to_le_bytes());
+    let mut previous = None;
+    for &(key, id) in rows.iter() {
+        if key.0 == [0; 32] || id.0 == [0; 32] || previous == Some(key) {
+            return None;
+        }
+        hash.id(&key).id(&id);
+        previous = Some(key);
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_inputs_decode_literal_calls_and_refuse_unknown_paths() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let words = [
+            "#", "[", "doc", "=", "include_str", "!", "(", "$", "doc", ")", "]",
+            "env", "!", "(", "\"FEATURE\"", ")", "include_bytes", "!", "(",
+            "concat", "!", "(", "\"../\"", ",", "r#\"data.bin\"#", ")", ")",
+        ];
+        let reads = macro_inputs(words.into_iter(), alloc).unwrap();
+        let [MacroInput::Env(name), MacroInput::Include(path)] = reads.as_slice() else {
+            panic!("expected one environment and one data read");
+        };
+        assert_eq!(name.as_str(), "FEATURE");
+        assert_eq!(path.as_str(), "../data.bin");
+        assert!(macro_inputs(["include", "!", "(", "path", ")"].into_iter(), alloc).is_none());
+    }
+
+    #[test]
+    fn incomplete_reads_never_publish_a_prefix() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let call = ["include_str", "!", "[", "concat", "!", "(", "\"a\"", ",", "\"b\"", ",", ")", "]"];
+        for end in 2..call.len() {
+            assert!(macro_inputs(call[..end].iter().copied(), alloc).is_none());
+        }
+        let complete = macro_inputs(call.into_iter(), alloc).unwrap();
+        assert!(matches!(complete.as_slice(), [MacroInput::Include(path)] if path.as_str() == "ab"));
+        assert!(macro_inputs(["env", "!", "{", "\"A\"", ")"].into_iter(), alloc).is_none());
+        assert!(macro_inputs(["include", "!", "(", "\"a\"", "+", "suffix", ")"].into_iter(), alloc).is_none());
+        assert!(macro_inputs(["include", "!", "(", "b\"a\"", ")"].into_iter(), alloc).is_none());
+        assert!(macro_inputs(["option_env", "!", "(", "\"A\"", ",", "\"B\"", ")"].into_iter(), alloc).is_none());
+    }
+
+    #[test]
+    fn imported_template_forwarding_a_host_read_refuses_only_on_demand() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut lib = DeferredReads::new(alloc);
+        lib.template("read", ["include_str", "!", "(", "$", "path", ")"].into_iter()).unwrap();
+        lib.template("wrapper", ["read", "!", "(", "$", "path", ")"].into_iter()).unwrap();
+        let mut app = DeferredReads::new(alloc);
+        app.alias("wrapper", "load").unwrap();
+        app.alias("load", "wrapper").unwrap();
+        app.body(["load", "!", "(", "\"file\"", ")"].into_iter()).unwrap();
+        app.merge(&lib).unwrap();
+        assert!(app.complete().is_none());
+        assert!(lib.complete().is_some());
+        let mut calls = DeferredReads::new(alloc);
+        calls.body(["fn", "include", "(", "env", ":", "Env", ")", "{", "env", ".", "include", "(", ")", "}"].into_iter()).unwrap();
+        assert!(calls.body(["forward", "!", "(", "include_bytes", ",", "\"file\"", ")"].into_iter()).is_none());
+    }
+
+    #[test]
+    fn template_tokens_and_generated_items_keep_source_reads_distinct() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let doc = ["#", "!", "[", "doc", "=", "include_str", "!", "(", "\"readme\"", ")", "]"];
+        assert!(macro_inputs(doc.into_iter(), alloc).unwrap().is_empty());
+        assert!(macro_inputs(["\"include!\""].into_iter(), alloc).unwrap().is_empty());
+        let template = ["r#include_bytes", "!", "(", "$", "path", ")"];
+        assert!(macro_inputs(template.into_iter(), alloc).is_none());
+        let generated = [
+            "r#include", "!", "{", "\"generated.rs\"", ",", "}",
+            "env", "!", "(", "\"OUT_DIR\"", ",", "\"missing output\"", ",", ")",
+        ];
+        let reads = macro_inputs(generated.into_iter(), alloc).unwrap();
+        let [MacroInput::Source(path), MacroInput::Env(name)] = reads.as_slice() else {
+            panic!("expected a source read and an environment read");
+        };
+        assert_eq!(path.as_str(), "generated.rs");
+        assert_eq!(name.as_str(), "OUT_DIR");
+    }
+
+    #[test]
+    fn source_closure_is_order_independent_and_refuses_partial_inputs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let home = ContentId([1; 32]);
+        let dep = ContentId([2; 32]);
+        let root = |rows: &mut [(ContentId, ContentId)]| {
+            closure(ItemKey(1), "fn root() { dep::f() }", home, rows, alloc)
+        };
+        let unit = |key, text: &str| {
+            let mut inputs = CrateInputs::new(key, &[("target_arch", Some("aarch64"))]).unwrap();
+            inputs.digested_file("src/lib.rs", ContentId::of("test file", text.as_bytes()));
+            (key, inputs.finish().unwrap())
+        };
+        let a = unit(home, "fn root() { dep::f() }");
+        let b = unit(dep, "pub fn f() {}");
+        let before = root(&mut [a, b]).unwrap();
+        assert_eq!(root(&mut [b, a]), Some(before));
+        assert_ne!(root(&mut [a, unit(dep, "pub fn f() { g() }")]).unwrap(), before);
+        assert_eq!(root(&mut [b]), None);
+        assert_eq!(root(&mut [a, b, b]), None);
+        assert_eq!(root(&mut [a, (dep, ContentId([0; 32]))]), None);
+        assert_eq!(CrateInputs::new(home, &[]).unwrap().finish(), None);
+        let mut invalid = CrateInputs::new(home, &[]).unwrap();
+        invalid.digested_file("src/lib.rs", ContentId::of("test file", b"generate!()"));
+        assert!(invalid.expansions(&mut [a, a], alloc).is_none());
+        assert_eq!(invalid.finish(), None);
+    }
+}

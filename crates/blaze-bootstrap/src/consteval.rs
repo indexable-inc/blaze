@@ -19,7 +19,7 @@ use blaze_typeck::{
 };
 use blaze_zir::body::ZirBody;
 
-use crate::lower::code_id_of;
+use crate::lower::item_symbol_id;
 
 /// Upper bound on nested constant evaluation dependencies in `Settle`.
 pub const MAX_CONST_DEPTH: u32 = 128;
@@ -240,7 +240,7 @@ impl<'a> ConstStore<'a> {
         ground: &PortableTys<'_>,
         scratch: Alloc<'_>,
     ) -> Option<RecordKey> {
-        let ikey = instance_key(code_id_of(item), args, ground.view(), scratch).ok()?;
+        let ikey = instance_key(item_symbol_id(item), args, ground.view(), scratch).ok()?;
         Some(RecordKey::of(ikey))
     }
 

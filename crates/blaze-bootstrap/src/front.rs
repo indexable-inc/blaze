@@ -32,7 +32,7 @@ use blaze_consteval::{
 };
 use blaze_export::DataWord;
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_id::{CrateItemKey, ItemKey as ScopeItemKey};
+use blaze_id::{ContentId, CrateItemKey, ItemKey as ScopeItemKey};
 use blaze_lir::func::FnAttrs;
 use blaze_own::{AString, AVec, Alloc, Bump};
 use blaze_scope::body_macros::{Prepares, Scoped};
@@ -77,8 +77,8 @@ use crate::consteval::{
 };
 use crate::error::{BootstrapError, fmt_msg};
 use crate::lower::{
-    CORE_LANG_PATHS, ConstContext, IndexedItem, LowerContext, ParamScope, anon_const_key, code_id_of,
-    collect_generic_params, const_path, lang_item_attr_name,
+    CORE_LANG_PATHS, ConstContext, IndexedItem, LowerContext, ParamScope, anon_const_key,
+    collect_generic_params, const_path, item_symbol_id, lang_item_attr_name,
     lower_fn_output, lower_fn_params, lower_generic_defaults, lower_predicates, lower_supertraits, lower_type_ref,
     parse_adt_attrs, parse_float_bits, parse_fn_abi, parse_fn_meta, parse_int_literal, parse_prim,
     parse_scalar_literal, parse_trait_flags, path_prefix, path_site, resolve_trait_path_key, to_tc_key,
@@ -542,7 +542,7 @@ impl<'n> BodyScopes<'n> {
                     }).filter(|key| self.krate.chains.get(key).is_some())
                 }
                 (_, None, _) => call,
-                _ => None,
+                (None, Some(_), _) | (Some(_), Some(_), None) => None,
             };
             modules.push(module);
         }
@@ -906,10 +906,24 @@ enum AnonSource<'n> {
     },
 }
 
+fn adt_key(node: PNode) -> Option<ItemKey> {
+    match node {
+        PNode::Adt(key, _) => Some(key),
+        PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+        | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+        | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
+        | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+        | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+        | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..)
+        | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => None,
+    }
+}
+
 /// Complete offline Stage-1 front-end world over resolved `Names`, lowered item heads, trait &
 /// inherent impl buckets, cached checked bodies, and evaluated constants.
 struct BootstrapWorld<'s, 'n> {
     locations: crate::scope::BodyLocations<'n>,
+    code_crates: AVec<'n, CodeCrate<'n>>,
     crate_extensions: AVec<'n, edition::Extensions>,
     // Caller-site rendering must never call the coordinator's SourceTexts on a worker.
     crate_envs: AVec<'n, Option<&'s CrateEnv<'n>>>,
@@ -1256,53 +1270,401 @@ impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
     }
 }
 
+/// A missing digest poisons only roots that actually reach this crate.
+struct CodeCrate<'a> {
+    key: ContentId,
+    digest: Option<ContentId>,
+    links: AVec<'a, usize>,
+    // Local path fingerprints guard later body reads. They never enter a key.
+    data: Map<ContentId, ContentId, FixedState, Alloc<'a>>,
+    deferred: blaze_consteval::code_id::DeferredReads<'a>,
+    reflected: core::sync::atomic::AtomicBool,
+    unlisted: core::sync::atomic::AtomicBool,
+}
+
+impl<'a> CodeCrate<'a> {
+    fn new(key: ContentId, alloc: Alloc<'a>) -> Self {
+        Self {
+            key, digest: None, links: AVec::new_in(alloc),
+            data: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            deferred: blaze_consteval::code_id::DeferredReads::new(alloc),
+            reflected: core::sync::atomic::AtomicBool::new(false),
+            unlisted: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// The same file number and written path the body host receives. The file
+/// index is local to this compilation and never enters a persisted digest.
+fn include_site(file: u32, written: &str) -> ContentId {
+    let mut h = blaze_ids::Hasher::new("blaze-bootstrap include site 1");
+    h.update(&file.to_le_bytes()).part(written.as_bytes());
+    h.finish()
+}
+
+/// Each unit's source already covers mutually recursive items. Visit each
+/// unit once, including cycles through implicitly linked runtime crates.
+fn reachable_code<'a>(
+    units: &[CodeCrate<'_>],
+    mut pending: AVec<'a, usize>,
+    alloc: Alloc<'a>,
+) -> Option<AVec<'a, (ContentId, ContentId)>> {
+    let mut seen = AVec::from_elem_in(false, units.len(), alloc);
+    let mut rows = AVec::new_in(alloc);
+    let mut deferred = blaze_consteval::code_id::DeferredReads::new(alloc);
+    while let Some(k) = pending.pop() {
+        let unit = units.get(k)?;
+        if seen[k] {
+            continue;
+        }
+        seen[k] = true;
+        rows.push((unit.key, unit.digest?));
+        deferred.merge(&unit.deferred)?;
+        unit.reflected.store(true, core::sync::atomic::Ordering::SeqCst);
+        if unit.unlisted.load(core::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        pending.extend_from_slice(&unit.links);
+    }
+    deferred.complete()?;
+    Some(rows)
+}
+
+#[cfg(test)]
+#[test]
+fn reflected_closure_tracks_shared_cycles_but_symbols_stay_local() {
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let unit = |tag: u8, links: &[usize]| {
+        let mut unit = CodeCrate::new(ContentId([tag; 32]), alloc);
+        unit.digest = Some(ContentId([tag + 10; 32]));
+        unit.links.extend_from_slice(links);
+        unit
+    };
+    let mut units = [unit(1, &[2]), unit(2, &[2, 4]), unit(3, &[3]), unit(4, &[2]), unit(5, &[])];
+    let reflect = |graph: &[CodeCrate<'_>], root: usize| {
+        let mut rows = reachable_code(graph, AVec::from_array_in([root], alloc), alloc)?;
+        blaze_consteval::code_id::closure(ItemKey(7), "fn root() {}", graph[root].key, &mut rows, alloc)
+    };
+    let names = reflect(&units, 0).unwrap();
+    let emit = reflect(&units, 1).unwrap();
+    assert_ne!(names, item_symbol_id(ItemKey(7)));
+    units[4].digest = Some(ContentId([25; 32]));
+    assert_eq!(reflect(&units, 0), Some(names));
+    let changed = reflect(&units, 1).unwrap();
+    assert_ne!(changed, emit);
+    units[3].digest = Some(ContentId([30; 32]));
+    assert_ne!(reflect(&units, 0).unwrap(), names);
+    assert_ne!(reflect(&units, 1).unwrap(), changed);
+    units[3].digest = None;
+    assert_eq!(reflect(&units, 0), None);
+    assert_eq!(reflect(&units, 1), None);
+    units[3].digest = Some(ContentId([30; 32]));
+    units[4].unlisted.store(true, core::sync::atomic::Ordering::SeqCst);
+    assert!(reflect(&units, 0).is_some());
+    assert_eq!(reflect(&units, 1), None);
+    units[0].deferred.body(["load", "!", "(", ")"].into_iter()).unwrap();
+    units[2].deferred.alias("read_file", "load").unwrap();
+    units[3].deferred.template("read_file", ["include_bytes", "!", "(", "$", "path", ")"].into_iter()).unwrap();
+    assert_eq!(reflect(&units, 0), None);
+}
+
+/// The offline solver has already digested each complete file (including
+/// bodies, const and static initializers, impls and type definitions) and
+/// macro output. Keep those digests independent of the demand-driven
+/// checked-body cache. A partially filled cache cannot prove reachability.
+fn crate_code_inputs<'n>(
+    c: &blaze_scope::resolve::CrateNames<'n>,
+    env: &CrateEnv<'_>,
+    k: usize,
+    sources: &dyn SourceTexts<'n>,
+    code: &mut CodeCrate<'_>,
+) -> Option<blaze_consteval::code_id::CrateInputs> {
+    use blaze_consteval::code_id::MacroInput;
+    use blaze_scope::resolve::{Found, MadeNote, NamesNote};
+    use blaze_scope::task::MacroBody;
+    use blaze_surface::ProcKind;
+    if !c.tree.notes.is_empty() || !c.bodies.is_empty() || c.tree.modules.first()?.key != c.root {
+        return None;
+    }
+    for module in c.tree.modules.iter() {
+        c.files.get(module.file as usize)?;
+        c.decls.get(&module.key)?;
+        c.done.get(&module.key)?;
+    }
+    for module in c.made.values() {
+        c.outline_at(module.at)?;
+    }
+    for note in c.notes.iter() {
+        match note {
+            NamesNote::Made { note: MadeNote::CfgOff, .. }
+            // Missing implicit externs are checked against the actual prelude
+            // in linked_crates. A dependency may supply the name itself.
+            | NamesNote::ExternDropped { .. }
+            | NamesNote::Expand { note: blaze_scope::resolve::ExpandNote::Diagnostic { .. }, .. } => {}
+            NamesNote::Made { .. } | NamesNote::Expand { .. }
+            | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
+            | NamesNote::PreludeImportOutsideRoot { .. } => return None,
+        }
+    }
+    let mut inputs = blaze_consteval::code_id::CrateInputs::new(c.key.0, c.cfg.atoms())?;
+    inputs.edition(c.edition.byte());
+    inputs.environment("crate", c.name);
+    inputs.environment("prelude", c.implicit.prelude.module());
+    if let Some(runner) = c.proc_key {
+        inputs.external("proc-macro runner", runner.0);
+    }
+    for (name, value) in env.vars() {
+        inputs.environment(name, value);
+    }
+    for file in c.files.iter() {
+        inputs.digested_file(file.package.as_str(), file.id);
+    }
+    let arena = blaze_own::HeapArena::new();
+    let mut expansions = AVec::try_with_capacity_in(c.expansions.len(), arena.alloc()).ok()?;
+    for (&call, expansion) in c.expansions.iter() {
+        if expansion.refusal.is_some() {
+            return None;
+        }
+        if let Some(made) = expansion.made {
+            if made.id.0 == [0; 32] {
+                return None;
+            }
+            let mut output = blaze_ids::Hasher::new("blaze code identity expanded source 1");
+            output.id(&made.id).part(made.origins.as_ref().ok()?);
+            expansions.push((call.0, output.finish()));
+        }
+    }
+    inputs.expansions(&mut expansions, arena.alloc())?;
+    let deferred = &mut code.deferred;
+    for mac in c.tables.macros.values() {
+        match mac.body {
+            MacroBody::Rules(text) | MacroBody::Macro2 { body: text, .. } => {
+                let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
+                let tokens = (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));
+                deferred.template(mac.name, tokens)?;
+            }
+            MacroBody::Proc { kind: ProcKind::FnLike, .. } => deferred.opaque(mac.name)?,
+            MacroBody::Proc { kind: ProcKind::Attr | ProcKind::Derive, .. }
+            | MacroBody::BuiltinFn(_) | MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) => {}
+        }
+    }
+    for decls in c.decls.values().map(|(_, decls)| decls)
+        .chain(c.made.values().map(|module| &module.decls))
+        .chain(c.expansions.values().filter_map(|expansion| expansion.decls()))
+    {
+        for import in decls.uses.iter() {
+            if let UseForm::Named { rename: Rename::To(alias), types_only: false } = import.leaf {
+                deferred.alias(*import.path.segments.last()?, alias)?;
+            }
+        }
+    }
+    // Scope does not read every expression-level include until lowering.
+    // Scan active items (including generated ones), never comments, disabled
+    // test modules or unexpanded macro templates. Canonicalize by item key.
+    let mut reads = AVec::new_in(arena.alloc());
+    let mut requests = |text: &str| {
+        let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
+        let tokens = || (0..lexed.len()).filter(|&i| !lexed.kind(i).is_trivia()).map(|i| lexed.text(i));
+        deferred.body(tokens())?;
+        blaze_consteval::code_id::macro_inputs(tokens(), arena.alloc())
+    };
+    let mut checked_sources = Map::new(MapOpts { hasher: FixedState, alloc: arena.alloc(), capacity: None });
+    let mut scan = |key: ScopeItemKey, text: &str, at: At| -> Option<()> {
+        if !text.contains('!') && !text.contains("include") {
+            return Some(());
+        }
+        let mut hash = blaze_ids::Hasher::new("blaze-bootstrap body includes 1");
+        let mut any = false;
+        for read in requests(text)?.iter() {
+            let written = match read {
+                MacroInput::Env(_) => continue,
+                MacroInput::Source(path) | MacroInput::Include(path) => path.as_str(),
+            };
+            let file = match at {
+                At::File(index) => index,
+                At::Expansion(call) => c.tables.calls.get(&call)?.loc.file,
+            };
+            let from = c.files.get(file as usize)?;
+            let path = blaze_scope::included::included_file(
+                env.read_folder(), Some(env.seen()), from.path, written, arena.alloc(),
+            )?;
+            let local = include_site(file, written);
+            let source = matches!(read, MacroInput::Source(_));
+            let digest = if let Some(&digest) = code.data.get(&local)
+                && (!source || checked_sources.contains_key(&local))
+            {
+                digest
+            } else {
+                let Found::Known(bytes) = sources.source_data(k, from.path, path.as_str()) else {
+                    return None;
+                };
+                if source {
+                    if !requests(core::str::from_utf8(bytes).ok()?)?.is_empty() {
+                        return None;
+                    }
+                    checked_sources.insert(local, ());
+                }
+                // Recorder::include in blaze-expand records exactly this digest.
+                let digest = ContentId::of("blaze v2 expand included file 1", bytes);
+                if code.data.insert(local, digest).is_some_and(|old| old != digest) {
+                    return None;
+                }
+                digest
+            };
+            hash.part(from.package.as_str().as_bytes()).part(written.as_bytes()).id(&digest);
+            any = true;
+        }
+        if any {
+            reads.push((key.0, hash.finish()));
+        }
+        Some(())
+    };
+    for (item, at) in c.tables.texts.values() {
+        let detail = c.outline_at(*at)?.1.items().get(item.item.at())?.detail;
+        if matches!(detail, ItemDetail::Mod { .. } | ItemDetail::MacroRules { .. }
+            | ItemDetail::MacroDef | ItemDetail::MacroCall { .. } | ItemDetail::Use { .. })
+        {
+            continue;
+        }
+        scan(item.key, item.text, *at)?;
+        if let Some(members) = c.tables.members.get(&item.key) {
+            for member in members.iter() {
+                if let Some(call) = member.written_by {
+                    scan(member.key, member.text, At::Expansion(call))?;
+                }
+            }
+        }
+    }
+    inputs.expansions(&mut reads, arena.alloc())?;
+    Some(inputs)
+}
+
 /// Restrict lang items and impls to the selected binary's link graph. In particular
 /// a proc macro's target has its own copy of the sysroot.
 fn linked_crates<'a>(
-    names: &Names<'_>,
+    names: &Names<'a>,
     crates: &UnitCrates<'_>,
+    sources: &dyn SourceTexts<'a>,
     root: usize,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, bool>, BootstrapError<'a>> {
+) -> Result<(AVec<'a, bool>, AVec<'a, CodeCrate<'a>>), BootstrapError<'a>> {
     let mut linked = AVec::new_in(alloc);
     linked.resize(names.crates().len(), false);
+    let mut code = AVec::with_capacity_in(linked.len(), alloc);
+    for c in names.crates().iter() {
+        code.push(CodeCrate::new(c.key.0, alloc));
+    }
     if root >= linked.len() {
         return Err(BootstrapError::Front(fmt_msg(
             format_args!("no binary crate at index {root}"), alloc,
         )));
     }
+    let mut visited = AVec::from_elem_in(false, linked.len(), alloc);
+    // Each list starts with edges the binary really links. Only reflection
+    // follows the remaining nameable (possibly deferred) sysroot edges.
+    let mut runtime_edges = AVec::from_elem_in(0usize, linked.len(), alloc);
     let mut pending = AVec::new_in(alloc);
     pending.push(root);
     while let Some(k) = pending.pop() {
         let c = names.krate(k);
-        if linked[k] || c.implicit.proc_macro {
+        if visited[k] {
             continue;
         }
-        linked[k] = true;
+        visited[k] = true;
+        let mut inputs = sources.crate_env(k).and_then(|env| crate_code_inputs(c, env, k, sources, &mut code[k]));
         // std requests a panic runtime implicitly. Match Adts::panic and
         // include the selected runtime's own dependency closure as well.
         if crates.sysroot.std.is_some_and(|id| id.index() == k) {
             for (id, unit) in crates.crates[..crates.toolchain].iter().enumerate() {
                 if unit.name == "panic_abort" {
-                    pending.push(id);
+                    code[k].links.push(id);
+                    if let Some(h) = &mut inputs {
+                        h.external("panic_abort", names.krate(id).key.0);
+                    }
                 }
             }
         }
-        let externs = names.graph().externs(blaze_scope::graph::CrateId(k as u32), c.root_attrs);
+        let graph = names.graph();
+        let Some(unit) = graph.crates().get(k) else {
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("missing crate graph entry for {}", c.name), alloc,
+            )));
+        };
+        if unit.name != c.name || unit.edition != c.edition || unit.implicit != c.implicit {
+            inputs = None;
+        }
+        let id = u32::try_from(k).map_err(|_| BootstrapError::Front(fmt_msg(
+            format_args!("crate index exceeds u32 for {}", c.name), alloc,
+        )))?;
+        let externs = graph.externs(blaze_scope::graph::CrateId(id), c.root_attrs);
+        if let Some(pair) = externs.deps.windows(2).find(|pair| pair[0].name == pair[1].name) {
+            return Err(BootstrapError::Front(fmt_msg(
+                format_args!("duplicate extern name `{}` in {}", pair[0].name, c.name), alloc,
+            )));
+        }
+        let mut wanted = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         for dep in externs.prelude.iter() {
-            pending.push(dep.krate.index());
+            wanted.insert(dep.name, ());
+            if let Some(h) = &mut inputs {
+                h.external(dep.name, names.krate(dep.krate.index()).key.0);
+            }
         }
-        for (_, decls) in c.decls.values() {
+        for missing in externs.dropped.iter() {
+            if missing.why == blaze_scope::graph::ExternGone::NotInGraph
+                && !wanted.contains_key(&missing.name)
+            {
+                inputs = None;
+            }
+        }
+        if let Some(h) = &mut inputs {
+            h.environment("externs", "nameable");
+        }
+        for decls in c.decls.values().map(|(_, decls)| decls)
+            .chain(c.made.values().map(|module| &module.decls))
+            .chain(c.expansions.values().filter_map(|expansion| expansion.decls()))
+        {
             for decl in decls.extern_crates.iter() {
-                if let blaze_surface::ExternTarget::Dep(name) = &decl.target
-                    && let Some(dep) = externs.deps.iter().find(|d| d.name == *name)
-                {
-                    pending.push(dep.krate.index());
+                if let blaze_surface::ExternTarget::Dep(name) = &decl.target {
+                    wanted.insert(*name, ());
                 }
             }
         }
+        // Externs are sorted by the name visible in this crate. Rebinding
+        // an alias changes the input even if the reachable set is unchanged.
+        let mut unresolved = wanted.len();
+        for dep in externs.deps.iter() {
+            let target = names.krate(dep.krate.index());
+            if let Some(h) = &mut inputs {
+                h.external(dep.name, target.key.0);
+            }
+            if wanted.contains_key(&dep.name) {
+                unresolved -= 1;
+                code[k].links.push(dep.krate.index());
+            }
+        }
+        runtime_edges[k] = code[k].links.len();
+        for dep in externs.deps.iter() {
+            if !wanted.contains_key(&dep.name) {
+                code[k].links.push(dep.krate.index());
+            }
+        }
+        if unresolved == 0 {
+            code[k].digest = inputs.and_then(blaze_consteval::code_id::CrateInputs::finish);
+        }
+        pending.extend_from_slice(&code[k].links);
     }
-    Ok(linked)
+    // Proc-macro implementations and their dependencies affect reflection,
+    // but their host-side lang items must never enter the binary's tables.
+    pending.push(root);
+    while let Some(k) = pending.pop() {
+        if linked[k] || names.krate(k).implicit.proc_macro {
+            continue;
+        }
+        linked[k] = true;
+        pending.extend_from_slice(&code[k].links[..runtime_edges[k]]);
+    }
+    Ok((linked, code))
 }
 
 fn lookup_lang(
@@ -1318,6 +1680,40 @@ fn lookup_lang(
 }
 
 impl<'s, 'n> BootstrapWorld<'s, 'n> {
+    fn reflected_id(
+        &self,
+        item: ItemKey,
+        dependencies: &[ItemKey],
+        alloc: Alloc<'_>,
+    ) -> Option<ContentId> {
+        let info = self.items.get(&item)?;
+        if !self.fn_sigs.get(&item)?.has_body || info.foreign_abi.is_some() {
+            return None;
+        }
+        // Use the function's defining crate as the root, never the binary
+        // that asked for its identity. Every linked unit is expanded once.
+        let mut pending = AVec::new_in(alloc);
+        pending.push(info.krate);
+        // A concrete type can supply an impl in a crate downstream of
+        // the generic function. Synthetic owners point back at real items.
+        for &key in dependencies {
+            let owner = if let Some(&(owner, _)) = self.opaque_hidden.get(&key) {
+                owner
+            } else if let Some(&(adt, _)) = self.ctor_fns.get(&key) {
+                adt
+            } else if let Some(&(owner, _)) = self.anon_consts.get(&key) {
+                owner
+            } else {
+                key
+            };
+            pending.push(self.items.get(&owner)?.krate);
+        }
+        let mut rows = reachable_code(&self.code_crates, pending, alloc)?;
+        blaze_consteval::code_id::closure(
+            item, info.text, self.names.krate(info.krate).key.0, &mut rows, alloc,
+        )
+    }
+
     // Move the index, including its backing storage, out of the borrow cell for
     // selection queries. No declaration can settle during the scoped dispatch.
     fn freeze_heads(&mut self) {
@@ -1349,7 +1745,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut struct_ctors = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) });
 
         // Pass 1 includes file and expansion rows from the pinned libraries.
-        let linked = linked_crates(names, crates, bin_krate, alloc)?;
+        let (linked, code_crates) = linked_crates(names, crates, sources, bin_krate, alloc)?;
         let mut locations = crate::scope::BodyLocations::new(names, &linked);
         let mut crate_extensions = AVec::with_capacity_in(names.crates().len(), alloc);
         let mut crate_envs = AVec::with_capacity_in(names.crates().len(), alloc);
@@ -1557,6 +1953,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
         let mut world = Self {
             locations,
+            code_crates,
             crate_extensions,
             crate_envs,
             bump,
@@ -1835,7 +2232,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
     fn item_context(&self, info: IndexedItem<'n>) -> ItemContext {
         match info.container.and_then(|key| self.items.get(&key)) {
             Some(owner) if owner.detail == ItemDetail::Trait => ItemContext::Trait,
-            _ => ItemContext::TopLevel,
+            Some(_) | None => ItemContext::TopLevel,
         }
     }
 
@@ -2170,7 +2567,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     self.buckets.insert_assoc(tc_key, m_tc, m_name, AssocKind::Const, None);
                     member_facts.push(MemberFacts { name: m_name, shape: MemberShape::Const });
                 }
-                _ => {}
+                ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::Trait
+                | ItemDetail::TraitAlias | ItemDetail::Impl | ItemDetail::Static { .. } | ItemDetail::Mod { .. }
+                | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. }
+                | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef | ItemDetail::MacroCall { .. }
+                | ItemDetail::Variant { .. } | ItemDetail::Field { .. } | ItemDetail::Error
+                | ItemDetail::Unhandled { .. } => {}
             }
         }
 
@@ -2354,7 +2756,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         PathKind::SelfMod => ancestor(0)?,
                         PathKind::Super(up) => ancestor(up)?,
                         PathKind::DollarCrate(key) if key == krate.key => krate.root,
-                        _ => return Err(invalid()),
+                        PathKind::DollarCrate(_) | PathKind::Plain | PathKind::Abs => return Err(invalid()),
                     }
                 } else {
                     let written = Written { kind: path.kind, segments: &path.segments };
@@ -2403,7 +2805,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             ItemDetail::Struct => AdtKind::Struct,
             ItemDetail::Enum => AdtKind::Enum,
             ItemDetail::Union => AdtKind::Union,
-            _ => return Ok(()),
+            ItemDetail::Fn { .. } | ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::Impl
+            | ItemDetail::Const { .. } | ItemDetail::Static { .. } | ItemDetail::TypeAlias
+            | ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+            | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+            | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+            | ItemDetail::Error | ItemDetail::Unhandled { .. } => return Ok(()),
         };
 
         let mut preds = AVec::new_in(self.alloc);
@@ -2472,7 +2879,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 let ctor = match view.head[head::SHAPE] {
                     1 => CtorKind::Tuple,
                     2 => CtorKind::Unit,
-                    _ => CtorKind::Braces,
+                    0 => CtorKind::Braces,
+                    other => return Err(BootstrapError::Front(fmt_msg(
+                        format_args!("invalid ADT shape {other} for {tc_key:?}"), self.alloc,
+                    ))),
                 };
                 if ctor != CtorKind::Braces {
                     self.struct_ctors.insert(tc_key, ctor);
@@ -2898,7 +3308,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         inherent_shape,
                     );
                 }
-                _ => {}
+                ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::Trait
+                | ItemDetail::TraitAlias | ItemDetail::Impl | ItemDetail::Static { .. } | ItemDetail::Mod { .. }
+                | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. }
+                | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef | ItemDetail::MacroCall { .. }
+                | ItemDetail::Variant { .. } | ItemDetail::Field { .. } | ItemDetail::Error
+                | ItemDetail::Unhandled { .. } => {}
             }
         }
 
@@ -3518,12 +3933,17 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 self.alloc,
             ))
         })?;
+        use blaze_typeck::Abi;
         let entry_kind = match sig.header.abi {
-            blaze_typeck::Abi::C
-            | blaze_typeck::Abi::CUnwind
-            | blaze_typeck::Abi::System
-            | blaze_typeck::Abi::SystemUnwind => EntryKind::CMain,
-            _ => EntryKind::RustMain,
+            Abi::C | Abi::CUnwind | Abi::System | Abi::SystemUnwind => EntryKind::CMain,
+            Abi::Rust | Abi::RustCall | Abi::LlvmIntrinsic | Abi::Swift | Abi::Aapcs | Abi::AapcsUnwind
+            | Abi::AvrInterrupt | Abi::AvrNonBlockingInterrupt | Abi::Cdecl | Abi::CdeclUnwind
+            | Abi::CmseNonsecureCall | Abi::CmseNonsecureEntry | Abi::Custom | Abi::EfiApi | Abi::Fastcall
+            | Abi::FastcallUnwind | Abi::GpuKernel | Abi::Msp430Interrupt | Abi::PtxKernel | Abi::RiscvInterruptM
+            | Abi::RiscvInterruptS | Abi::RustCold | Abi::RustInvalid | Abi::RustPreserveNone | Abi::Stdcall
+            | Abi::StdcallUnwind | Abi::SysV64 | Abi::SysV64Unwind | Abi::RustTail | Abi::Thiscall
+            | Abi::ThiscallUnwind | Abi::Vectorcall | Abi::VectorcallUnwind | Abi::Win64 | Abi::Win64Unwind
+            | Abi::X86Interrupt => EntryKind::RustMain,
         };
         Ok((main_key, entry_kind))
     }
@@ -3826,7 +4246,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             Mutbl::Not
                         }),
                         ItemDetail::Const { .. } => Def::Const(key),
-                        _ => return Err(BootstrapError::Front(fmt_msg(
+                        ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::Trait
+                        | ItemDetail::TraitAlias | ItemDetail::Impl | ItemDetail::TypeAlias
+                        | ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+                        | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+                        | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+                        | ItemDetail::Error | ItemDetail::Unhandled { .. } => return Err(BootstrapError::Front(fmt_msg(
                             format_args!("invalid block value {key:?}"), self.alloc,
                         ))),
                     });
@@ -4259,6 +4684,32 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     self.alloc,
                 )));
             }
+            // Macro expansion can manufacture a read that was not a literal
+            // in the item. Refuse it on either side of the first reflection.
+            use blaze_expand::{ReadAnswer, ReadKind};
+            for read in expand.reads().list() {
+                match read.kind {
+                    ReadKind::IncludeBytes | ReadKind::IncludeStr => {
+                        if let Some((loc, _)) = location {
+                            let site = include_site(loc.file, expand.reads().subject(read));
+                            if self.code_crates[krate].data.get(&site).copied().map(ReadAnswer::Digest) == Some(read.answer) {
+                                continue;
+                            }
+                        }
+                    }
+                    ReadKind::ProcMacro => {}
+                    ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column
+                    | ReadKind::File | ReadKind::ModulePath | ReadKind::CrateFeature => continue,
+                }
+                let code = &self.code_crates[krate];
+                code.unlisted.store(true, core::sync::atomic::Ordering::SeqCst);
+                if code.reflected.load(core::sync::atomic::Ordering::SeqCst) {
+                    return Err(BootstrapError::Front(fmt_msg(
+                        format_args!("unrecorded macro input in reflected body `{display_name}`"),
+                        self.alloc,
+                    )));
+                }
+            }
             lowered.map_err(|need| {
                 BootstrapError::Front(fmt_msg(
                     format_args!(
@@ -4356,7 +4807,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         let output = self.const_output(owner, output)?;
                         let inherited = match source {
                             Some(AnonSource::Expanded { marks, call, .. }) => Some((marks, call)),
-                            _ => None,
+                            Some(AnonSource::Written(_)) | None => None,
                         };
                         let site = scope.map_or(module, |block| modules[block.0 as usize]);
                         let origin = if range.in_expansion() {
@@ -4530,7 +4981,16 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                             progressed = true;
                                         }
                                     }
-                                    _ => {}
+                                    Question::Predicates(..) | Question::Adt(..) | Question::ImplsOf(..)
+                                    | Question::ImplHeader(..) | Question::Inherent(..) | Question::AssocItem(..)
+                                    | Question::TraitsInScope(..) | Question::Path(..) | Question::Lang(..)
+                                    | Question::LangPath(..) | Question::Attrs(..) | Question::TraitDef(..)
+                                    | Question::AssocParent(..) | Question::ConstHolds(..)
+                                    | Question::ConstParams(..) | Question::Closure(..) | Question::Coroutine(..)
+                                    | Question::AssocGenerics(..) | Question::TypeAlias(..)
+                                    | Question::FieldDefaults(..) | Question::MemberVisible(..)
+                                    | Question::MemberUnstable(..) | Question::AdtHeader(..)
+                                    | Question::ConstCall(..) => {}
                                 }
                             }
                             if !progressed {
@@ -4595,10 +5055,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 if let Ok(values) = types.list(args) {
                     for &arg in values {
                         let node = types.node(arg);
-                        let name = match node {
-                            Ok(PNode::Adt(key, _)) => self.items.get(&key).and_then(|i| i.name),
-                            _ => None,
-                        };
+                        let name = node.as_ref().ok().copied().and_then(adt_key)
+                            .and_then(|key| self.items.get(&key)?.name);
                         write!(&mut message, "\n  goal argument {node:?} {name:?}")
                             .expect("formatting into AString cannot fail");
                     }
@@ -4619,10 +5077,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         for _ in 0..12 {
                             let Some(current) = work.pop() else { break };
                             let Ok(part) = types.node(current) else { break };
-                            let name = match part {
-                                PNode::Adt(key, _) => self.items.get(&key).and_then(|item| item.name),
-                                _ => None,
-                            };
+                            let name = adt_key(part).and_then(|key| self.items.get(&key)?.name);
                             write!(&mut message, "\n    {current:?} {part:?} {name:?}")
                                 .expect("formatting into AString cannot fail");
                             if types.children_of(part, &mut work).is_err() { break; }
@@ -4917,7 +5372,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let width = value.data.allocs[0].bytes.len() as u32 * 8;
         let tag = match self.adts[&adt].repr.int {
             Some(blaze_build::layout::IntRepr::Unsigned(_)) => i128::from(bits),
-            _ => blaze_build::layout::sign_extend(u128::from(bits), width),
+            Some(blaze_build::layout::IntRepr::Signed(_)) | None => blaze_build::layout::sign_extend(u128::from(bits), width),
         };
         self.const_store.discriminants.insert((adt, variant), tag);
         Ok(tag)
@@ -5114,7 +5569,10 @@ impl World for BootstrapWorld<'_, '_> {
             Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union) => Def::Adt(tc_key),
             Some(ItemDetail::Trait) => Def::Trait(tc_key),
             Some(ItemDetail::TypeAlias) => Def::Alias(tc_key),
-            _ => match resolved.def.kind {
+            Some(ItemDetail::TraitAlias | ItemDetail::Impl | ItemDetail::Mod { .. } | ItemDetail::Use { .. }
+                | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. }
+                | ItemDetail::Field { .. } | ItemDetail::Error | ItemDetail::Unhandled { .. }) | None => match resolved.def.kind {
                 DefKind::Enum => Def::Adt(tc_key),
                 DefKind::Trait => Def::Trait(tc_key),
                 DefKind::Module | DefKind::Macro(_) | DefKind::Other => {
@@ -5142,7 +5600,11 @@ impl World for BootstrapWorld<'_, '_> {
                 Ok(Some(Def::Adt(key)))
             }
             Some(ItemDetail::Trait) => Ok(Some(Def::Trait(key))),
-            _ => Ok(None),
+            Some(ItemDetail::TraitAlias | ItemDetail::Impl | ItemDetail::Const { .. } | ItemDetail::Static { .. }
+                | ItemDetail::TypeAlias | ItemDetail::Mod { .. } | ItemDetail::Use { .. }
+                | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. }
+                | ItemDetail::Field { .. } | ItemDetail::Error | ItemDetail::Unhandled { .. }) | None => Ok(None),
         }
     }
 
@@ -5470,7 +5932,20 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
                 form::Expr::Paren(inner) => leaf = inner,
                 form::Expr::Block { stmts, tail: Some(inner), kind: form::BlockKind::Plain, .. }
                     if stmts.len == 0 => leaf = inner,
-                _ => break,
+                form::Expr::Missing | form::Expr::Lit(..) | form::Expr::Local { .. } | form::Expr::Path(..)
+                | form::Expr::Block { .. } | form::Expr::If { .. } | form::Expr::Let { .. }
+                | form::Expr::Match { .. } | form::Expr::Loop { .. } | form::Expr::Break { .. }
+                | form::Expr::Continue { .. } | form::Expr::Return { .. } | form::Expr::Become { .. }
+                | form::Expr::Yield { .. } | form::Expr::Call { .. } | form::Expr::MethodCall { .. }
+                | form::Expr::Field { .. } | form::Expr::TupleField { .. } | form::Expr::Unary { .. }
+                | form::Expr::Binary { .. } | form::Expr::Assign { .. } | form::Expr::AssignOp { .. }
+                | form::Expr::Ref { .. } | form::Expr::OutRef { .. } | form::Expr::Cast { .. }
+                | form::Expr::Tuple { .. } | form::Expr::Array { .. } | form::Expr::Repeat { .. }
+                | form::Expr::Struct { .. } | form::Expr::Index { .. } | form::Expr::ReflectedField { .. }
+                | form::Expr::Closure { .. } | form::Expr::FormatArgs { .. } | form::Expr::MacroCall { .. }
+                | form::Expr::Asm { .. } | form::Expr::OffsetOf { .. } | form::Expr::Underscore
+                | form::Expr::Await(..) | form::Expr::Do(..) | form::Expr::Defer(..) | form::Expr::Record { .. }
+                | form::Expr::InlineFor { .. } | form::Expr::InferredVariant { .. } => break,
             }
         }
         if let form::Expr::Path(id) = view.expr(leaf)? {
@@ -5539,7 +6014,19 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
         let scope = match view.expr(len)? {
             form::Expr::Block { scope, .. } => view.scope(scope)?.parent,
             form::Expr::Path(path) => view.path(path)?.scope,
-            _ => {
+            form::Expr::Missing | form::Expr::Lit(..) | form::Expr::Local { .. } | form::Expr::Paren(..)
+            | form::Expr::If { .. } | form::Expr::Let { .. } | form::Expr::Match { .. } | form::Expr::Loop { .. }
+            | form::Expr::Break { .. } | form::Expr::Continue { .. } | form::Expr::Return { .. }
+            | form::Expr::Become { .. } | form::Expr::Yield { .. } | form::Expr::Call { .. }
+            | form::Expr::MethodCall { .. } | form::Expr::Field { .. } | form::Expr::TupleField { .. }
+            | form::Expr::Unary { .. } | form::Expr::Binary { .. } | form::Expr::Assign { .. }
+            | form::Expr::AssignOp { .. } | form::Expr::Ref { .. } | form::Expr::OutRef { .. }
+            | form::Expr::Cast { .. } | form::Expr::Tuple { .. } | form::Expr::Array { .. }
+            | form::Expr::Repeat { .. } | form::Expr::Struct { .. } | form::Expr::Index { .. }
+            | form::Expr::ReflectedField { .. } | form::Expr::Closure { .. } | form::Expr::FormatArgs { .. }
+            | form::Expr::MacroCall { .. } | form::Expr::Asm { .. } | form::Expr::OffsetOf { .. }
+            | form::Expr::Underscore | form::Expr::Await(..) | form::Expr::Do(..) | form::Expr::Defer(..)
+            | form::Expr::Record { .. } | form::Expr::InlineFor { .. } | form::Expr::InferredVariant { .. } => {
                 let mut enclosing = None;
                 for i in 0..view.paths.len() {
                     let path = PathIdx(i as u32);
@@ -5846,10 +6333,7 @@ impl<'n> BootstrapWorld<'_, 'n> {
         scratch: Alloc<'_>,
     ) -> Option<&'n str> {
         let written = view.text_at(view.type_range(id).ok()?).ok()?;
-        let adt = match self.tys.view().node(self_ty) {
-            Ok(PNode::Adt(key, _)) => Some(key),
-            _ => None,
-        };
+        let adt = self.tys.view().node(self_ty).ok().and_then(adt_key);
         let mut path = AString::new_in(scratch);
         let bracketed = trait_.is_some() || adt.is_none();
         if bracketed { path.push_str("<"); }
@@ -5961,8 +6445,12 @@ impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
         Some((item, args))
     }
 
-    fn code_id(&self, item: ItemKey) -> blaze_ids::ContentId {
-        code_id_of(item)
+    fn code_id(&self, item: ItemKey) -> ContentId {
+        item_symbol_id(item)
+    }
+
+    fn transitive_code_id(&self, item: ItemKey, dependencies: &[ItemKey]) -> ContentId {
+        self.world.reflected_id(item, dependencies, self.scratch).unwrap_or(ContentId([0; 32]))
     }
 
     fn is_static(&self, item: ItemKey) -> bool {
@@ -6348,7 +6836,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
 
     fn const_record(&self, item: ItemKey, args: &[PTy]) -> Option<&dyn DataRead> {
         if args.is_empty() {
-            let ikey = instance_key(code_id_of(item), List::EMPTY, PTys::EMPTY, self.facts.scratch).ok()?;
+            let ikey = instance_key(item_symbol_id(item), List::EMPTY, PTys::EMPTY, self.facts.scratch).ok()?;
             let rkey = RecordKey::of(ikey);
             return self
                 .world
@@ -6869,7 +7357,7 @@ impl<'s, 'a> Reachability<'s, 'a> {
         if let Some(&key) = self.keys.get(&instance) {
             return Ok(key);
         }
-        let key = instance_key(code_id_of(instance.item), instance.args, ground, self.scratch.alloc())
+        let key = instance_key(item_symbol_id(instance.item), instance.args, ground, self.scratch.alloc())
             .map_err(|err| BootstrapError::Build(fmt_msg(
                 format_args!("instance key failed for {instance:?}: {err:?}"), alloc,
             )))?;
@@ -7404,7 +7892,7 @@ pub fn compile_reachable<'a>(
     // Stay on AVec's doubling sequence to avoid a larger final allocation.
     let instance_capacity = world.fn_sigs.len().next_power_of_two();
     let mut seen = Reachability::new(work, instance_capacity);
-    let entry_key = instance_key(code_id_of(main_item), empty_args, ground_tys.view(), work)
+    let entry_key = instance_key(item_symbol_id(main_item), empty_args, ground_tys.view(), work)
         .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("entry key: {e:?}"), alloc)))?;
     let entry_symbol = Symbol(entry_key.0.0);
     seen.keys.insert(entry_instance, entry_key);
@@ -7670,7 +8158,15 @@ pub fn compile_reachable<'a>(
                             }
                             (Some(fn_item), fa)
                         }
-                        _ => (None, AVec::new_in(scratch)),
+                        Ok(PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+                            | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                            | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+                            | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnPtr(..)
+                            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                            | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                            | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+                            | PNode::Foreign(..)) | Err(_) => (None, AVec::new_in(scratch)),
                     };
                     let built = {
                         let sig_view = fn_sig_opt.and_then(|k| world.fn_sig_view(k));
@@ -7989,7 +8485,7 @@ pub fn compile_reachable<'a>(
                     format_args!("sub-allocation index overflow for static {st_item:?}"), alloc,
                 )))?;
                 let sub_key = anon_const_key(st_item, 4, index);
-                sub_symbols.push(Symbol(code_id_of(sub_key).0));
+                sub_symbols.push(Symbol(item_symbol_id(sub_key).0));
             }
         }
         for (alloc_idx, data_alloc) in rec.data.allocs.iter().enumerate() {
@@ -8188,7 +8684,7 @@ impl<'s, 'a> ReachedStatics<'s, 'a> {
                     format_args!("extern_weak requires a foreign static: {:?}", info.name), alloc,
                 )));
             }
-            let symbol = Symbol(code_id_of(item).0);
+            let symbol = Symbol(item_symbol_id(item).0);
             self.definitions.push((item, symbol));
             Named::Symbol(symbol)
         };
@@ -8353,7 +8849,7 @@ impl<'s, 'a> Tables<'s, 'a> {
             return Ok(symbol);
         }
         let shape = if table.principal == AUTO_ONLY_PRINCIPAL || table.principal == WITNESS_LAYOUT_PRINCIPAL {
-            code_id_of(table.principal)
+            item_symbol_id(table.principal)
         } else {
             world.object_trait(table.principal).ok_or_else(|| BootstrapError::Build(fmt_msg(
                 format_args!("no object trait for {table:?}"), alloc,
@@ -8480,7 +8976,13 @@ fn build_table_helper<'a, 's>(
                 list = params;
             }
             Some(PNode::Closure { .. } | PNode::FnPtr(_, _)) => signature = None,
-            _ => {}
+            Some(PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+                | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+                | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
+                | PNode::Adt(..) | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..)) | None => {}
         }
     }
     args.extend_from_slice(ground.view().list(list).map_err(|e| {

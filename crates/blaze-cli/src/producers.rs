@@ -1,14 +1,28 @@
 //! The producers' table, made once at the entry (decision D105; docs/plan/design/producer-id.md).
 //!
-//! Rule 21 permits reuse across builds only for rows with complete transitive code IDs.
-//! Until both compilers supply them, the running binary's linker ID and configuration
-//! determine every row. Auxiliary driver digests always track the binary image.
+//! Subsystem rows combine reflected implementations and configuration. Records
+//! assembled by this driver also depend on the running binary's identity.
 
 use blaze_ids::Hasher;
-use blaze_ids::producer::{Producers, SubsystemCodeIds};
+use blaze_ids::producer::{MissingSubsystem, Producers, Row, SubsystemCodeIds};
+use blaze_ladder::{front2, run::make_one};
+#[cfg(blaze)]
+use bstd::reflect::code_id_of;
+
+// The bootstrap target descriptions omit cfg(blaze). In that configuration
+// bstd's portability wrapper returns zero. Bind the same const-only intrinsic
+// directly so a compiler without it cannot manufacture a production table.
+#[cfg(not(blaze))]
+#[rustc_intrinsic]
+const fn blaze_code_id<F>() -> [u8; 32];
+
+#[cfg(not(blaze))]
+const fn code_id_of<F: Copy>(_: F) -> [u8; 32] {
+    blaze_code_id::<F>()
+}
 
 const BUILD_CFG_DOMAIN: &str = "blaze-cli build configuration 3";
-const BUILD_CFG_ONLY_DOMAIN: &str = "blaze-cli build cfg 1";
+const BUILD_CFG_ONLY_DOMAIN: &str = "blaze-cli build cfg 2";
 const IMAGE_IDENTITY_DOMAIN: &str = "blaze-cli image identity 1";
 const PACK_FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli pack-file-items cfg 2";
 const LTO_DRIVER_CFG_DOMAIN: &str = "blaze-cli lto-driver cfg 2";
@@ -23,18 +37,30 @@ fn build_cfg_digest() -> [u8; 32] {
         .part(PINNED_TOOLCHAIN.trim().as_bytes())
         .part(std::env::consts::ARCH.as_bytes())
         .part(std::env::consts::OS.as_bytes())
-        .part(&[u8::from(cfg!(debug_assertions))]);
+        // The reflected roots live in dependencies. They cannot see
+        // feature gates on the driver that calls them.
+        .part(&[
+            u8::from(cfg!(debug_assertions)),
+            u8::from(cfg!(panic = "abort")),
+            u8::from(cfg!(blaze)),
+            u8::from(cfg!(feature = "fetch")),
+            u8::from(cfg!(feature = "sandbox")),
+            u8::from(cfg!(feature = "publish")),
+        ]);
     hasher.finish().0
 }
 
-fn mix_build_cfg(domain: &'static str, build_id: &[u8], cfg_digest: &[u8; 32]) -> [u8; 32] {
+fn mix_build_cfg(domain: &'static str, build_id: &[u8], cfg_digest: &[u8; 32]) -> Option<[u8; 32]> {
+    if build_id.iter().all(|&byte| byte == 0) {
+        return None;
+    }
     let mut hasher = Hasher::new(domain);
     hasher.part(build_id).part(cfg_digest);
     // Only build-bound keys include the revision.
     if let Some(sha) = option_env!("BLAZE_GIT_SHA").filter(|s| !s.is_empty()) {
         hasher.part(sha.as_bytes());
     }
-    hasher.finish().0
+    Some(hasher.finish().0)
 }
 
 /// The CodeBuilder identity with the same target, ABI, edition, toolchain and
@@ -52,37 +78,15 @@ pub(crate) fn semantic_producer(builder: &blaze_ladder::code_records::Builder) -
 
 /// Deterministic 32-byte identity of the currently running `blaze` binary image (zero `build.rs`,
 /// O(1) in-place mapped header read via [`bstd::host::build_id_self`]).
-/// JIT/test images without a linker ID still mix in `build_cfg_digest()` and
-/// `BLAZE_GIT_SHA` when available.
-pub(crate) fn image_identity() -> [u8; 32] {
-    let cfg_digest = build_cfg_digest();
-    match bstd::host::build_id_self() {
-        Some(id) => mix_build_cfg(IMAGE_IDENTITY_DOMAIN, id.as_bytes(), &cfg_digest),
-        None => mix_build_cfg(IMAGE_IDENTITY_DOMAIN, b"no-image-build-id", &cfg_digest),
-    }
-}
-
-const TRANSITIVE_CODE_ID_READY: bool = false;
-
-/// Keep all rows build-bound until both Rule 21 prerequisites hold.
-/// 1. Wire `crates/blaze-ladder/src/front2/code_id.rs::compute_fn_code_id` into
-///    `ConstWorld::code_id`. Today `crates/blaze-ladder/src/front2/consts.rs::item_code_id`
-///    hashes only one item's key and available text, missing callee changes.
-/// 2. Make `crates/blaze-bootstrap/src/lower.rs::code_id_of` cover bodies and callees.
-///    Its current nonzero hash of `ItemKey` alone would pass the zero-digest guard.
-fn compiled_subsystem_code_ids() -> SubsystemCodeIds {
-    const { assert!(!TRANSITIVE_CODE_ID_READY, "wire the compiled subsystem roots before enabling reuse") };
-    SubsystemCodeIds::EMPTY
+/// An image without a linker ID cannot authorize reuse of a cached result.
+fn image_identity() -> Option<[u8; 32]> {
+    let id = bstd::host::build_id_self()?;
+    mix_build_cfg(IMAGE_IDENTITY_DOMAIN, id.as_bytes(), &build_cfg_digest())
 }
 
 /// Derive the default table from the code identities supported by the compiler.
 pub(crate) fn table(build_id: &[u8]) -> Producers {
-    table_from_code_ids(build_id, &compiled_subsystem_code_ids())
-}
-
-/// Supplied IDs must cover the entire call graph of each subsystem's entry points.
-fn table_from_code_ids(build_id: &[u8], code_ids: &SubsystemCodeIds) -> Producers {
-    table_from_code_ids_with_reflect_patches(build_id, code_ids, blaze_proc_macro::hook::ComptimePatch::On)
+    table_with_reflect_patches(build_id, blaze_proc_macro::hook::ComptimePatch::On)
 }
 
 /// Disabling reflect patches isolates every row, including rows keyed by subsystem code.
@@ -91,21 +95,119 @@ pub(crate) fn table_with_reflect_patches(
     build_id: &[u8],
     mode: blaze_proc_macro::hook::ComptimePatch,
 ) -> Producers {
-    table_from_code_ids_with_reflect_patches(build_id, &compiled_subsystem_code_ids(), mode)
+    let (build, cfg) = producer_seeds(build_id, mode);
+    Producers::of_subsystems(&build, &cfg, &compiled_subsystem_code_ids(build))
+        .unwrap_or_else(|MissingSubsystem(row)| panic!("missing compiled code identity for {}", row.name()))
 }
 
-fn table_from_code_ids_with_reflect_patches(
+/// A missing constituent must reach the table as zero, before any rehashing.
+fn roots(row: Row, entries: &[[u8; 32]]) -> [u8; 32] {
+    if entries.is_empty() || entries.contains(&[0; 32]) {
+        return [0; 32];
+    }
+    let mut h = Hasher::new("blaze-cli subsystem entry points 1");
+    h.part(row.name().as_bytes());
+    for entry in entries {
+        h.part(entry);
+    }
+    h.finish().0
+}
+
+type Records = &'static front2::source::Records<'static>;
+type Project = front2::project::ProjectWorld<'static, Records>;
+
+// The scope resolver drives eager and nested expansion with its private
+// ExpandCx. Keep this shared entry in the expander and names roots.
+const RESOLVE_CRATE: [u8; 32] = code_id_of(
+    blaze_scope::crate_scope::resolve_crate_verified_with::<blaze_world::Texts<'static>, blaze_scope::task::Serial>,
+);
+
+/// Keep function items uncoerced. The runtime intrinsic builder refuses reflection,
+/// so even the individual calls in a multi-entry row must be constant expressions.
+fn compiled_subsystem_code_ids(build: [u8; 32]) -> SubsystemCodeIds {
+    let mut ids = SubsystemCodeIds::new();
+    for row in Row::SUBSYSTEMS {
+        let digest = match row {
+            Row::Expander => roots(row, &const { [
+                code_id_of(blaze_expand::prepare),
+                RESOLVE_CRATE,
+            ] }),
+            Row::Lowering => roots(row, &const { [
+                code_id_of(blaze_zir::body::lower_body_expanding_marked_in_context_with_extensions),
+                code_id_of(blaze_zir::body::lower_signature_in_context_with_extensions_and_scratch),
+                code_id_of(blaze_zir::body::lower_anon_const_expanding_with_marks),
+            ] }),
+            Row::BodyChecker => roots(row, &const { [
+                code_id_of(front2::tables::task::check_body_item),
+                code_id_of(Project::check_borrows),
+                code_id_of(Project::check_borrows_from_checked),
+                code_id_of(front2::borrows::lower_and_encode_air),
+                code_id_of(blaze_typeck::checked_record::encode_decided),
+            ] }),
+            Row::Names => roots(row, &const { [
+                RESOLVE_CRATE,
+                code_id_of(blaze_scope::resolve::solve_held_body_from_records::<blaze_world::Texts<'static>>),
+                code_id_of(blaze_world::check_scope::check_scope),
+                // Section 6 of the stored CrateScope, in both encoding paths.
+                code_id_of(blaze_ladder::native_links::scope_table),
+            ] }),
+            Row::CodeBuilder => roots(row, &const { [
+                code_id_of(make_one::make_instance::<make_one::RecordsProgram<'static>, make_one::SecondCheck>),
+                code_id_of(blaze_emit::emit_record),
+                code_id_of(blaze_emit::opt::emit_opt_record_routed_with_bpg2),
+            ] }),
+            Row::FileItems => const { code_id_of(blaze_zir::file_items::outline_with_extensions) },
+            Row::Heads => roots(row, &const { [
+                code_id_of(front2::tables::head::freeze::<Records>),
+                code_id_of(front2::buckets::impl_tables_task),
+                code_id_of(front2::head_record::encode_with_digests_into),
+            ] }),
+            Row::Units => roots(row, &const { [
+                code_id_of(blaze_manifest::layout::Layout::pass),
+                code_id_of(blaze_unit_graph::Resolution::pass),
+                code_id_of(blaze_fetch::fetch::Machine::poll),
+                code_id_of(blaze_fetch::fetch::Machine::answered),
+                code_id_of(blaze_run::plan::Plan::decide),
+            ] }),
+            Row::Scripts => roots(row, &const { [
+                code_id_of(blaze_proc_macro::host::Runtime::expand),
+                code_id_of(blaze_proc_macro::script::ScriptRuntime::run),
+                code_id_of(blaze_proc_macro::native_unit::native_outputs),
+                code_id_of(blaze_proc_macro::native_script::run_script),
+            ] }),
+            Row::Lint => roots(row, &const { [
+                code_id_of(blaze_lint::lint_own_with),
+                code_id_of(blaze_lint::lint_file_imports),
+                code_id_of(blaze_lint::lint_in_with),
+            ] }),
+            Row::Native => roots(row, &const { [
+                code_id_of(blaze_native::resolve::plan),
+                code_id_of(blaze_native::layout::lay),
+            ] }),
+            Row::Whole => unreachable!("the whole producer belongs to the running image"),
+        };
+        // Every kind in home::row_of has a driver-side producer. A library
+        // root cannot cover changes to its caller (e.g. names.rs encodes the
+        // sections and their order). Lowering alone has no such kind, and
+        // its direct probe and native compilation keys also read Whole.
+        let code = if row == Row::Lowering { digest } else { roots(row, &[digest, build]) };
+        ids = ids.with(row, code);
+    }
+    ids
+}
+
+fn producer_seeds(
     build_id: &[u8],
-    code_ids: &SubsystemCodeIds,
     mode: blaze_proc_macro::hook::ComptimePatch,
-) -> Producers {
+) -> ([u8; 32], [u8; 32]) {
     let mut cfg_seed = build_cfg_digest();
-    let mut fallback_seed = mix_build_cfg(BUILD_CFG_DOMAIN, build_id, &cfg_seed);
+    let mut build_seed = mix_build_cfg(BUILD_CFG_DOMAIN, build_id, &cfg_seed)
+        .unwrap_or_else(|| panic!("producer table: {}", bstd::host::NoBuildId));
     if mode == blaze_proc_macro::hook::ComptimePatch::Off {
-        fallback_seed = without_reflect_patches(&fallback_seed);
+        build_seed = without_reflect_patches(&build_seed);
         cfg_seed = without_reflect_patches(&cfg_seed);
     }
-    Producers::of_subsystems(&fallback_seed, &cfg_seed, code_ids)
+    (build_seed, cfg_seed)
 }
 
 fn without_reflect_patches(seed: &[u8; 32]) -> [u8; 32] {
@@ -116,7 +218,8 @@ fn without_reflect_patches(seed: &[u8; 32]) -> [u8; 32] {
 
 fn derive_image_source(domain: &'static str) -> [u8; 32] {
     let mut hasher = Hasher::new(domain);
-    hasher.part(&image_identity());
+    let image = image_identity().unwrap_or_else(|| panic!("{domain}: {}", bstd::host::NoBuildId));
+    hasher.part(&image);
     hasher.finish().0
 }
 
@@ -162,10 +265,9 @@ pub(crate) fn lto_producer_id(
     )
 }
 
-/// Short 4-byte content tag folded from the running binary's linker build identity and build cfg
-/// so version banners distinguish exact compiler builds with zero `build.rs`.
+/// Display only. A zero tag marks an image without a linker ID in version banners.
 pub(crate) fn compiler_source_tag() -> [u8; 4] {
-    let id = image_identity();
+    let Some(id) = image_identity() else { return [0; 4] };
     [id[0], id[1], id[2], id[3]]
 }
 
@@ -173,13 +275,18 @@ pub(crate) fn compiler_source_tag() -> [u8; 4] {
 mod tests {
     use std::path::Path;
 
-    use blaze_ids::producer::{CodeBuilder, Producers, Row, SubsystemCodeIds, Whole};
+    use blaze_ids::producer::{CodeBuilder, MissingSubsystem, Producers, Row, SubsystemCodeIds, Whole};
     use blaze_proc_macro::hook::ComptimePatch;
 
     use super::{
-        lto_driver_source, pack_file_items_source, scripts_source, table, table_from_code_ids,
-        table_from_code_ids_with_reflect_patches, table_with_reflect_patches,
+        lto_driver_source, pack_file_items_source, producer_seeds, scripts_source, table,
+        table_with_reflect_patches,
     };
+
+    fn table_from_code_ids(build_id: &[u8], ids: &SubsystemCodeIds) -> Producers {
+        let (build, cfg) = producer_seeds(build_id, ComptimePatch::On);
+        Producers::of_subsystems(&build, &cfg, ids).unwrap()
+    }
 
     fn complete_ids() -> SubsystemCodeIds {
         let mut ids = SubsystemCodeIds::new();
@@ -190,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_driver_emitter_and_checker_edits_have_distinct_scopes() {
+    fn build_id_and_individual_root_changes_have_distinct_scopes() {
         let ids = complete_ids();
         let base = table_from_code_ids(b"build-a", &ids);
         let driver = table_from_code_ids(b"build-b", &ids);
@@ -198,11 +305,39 @@ mod tests {
         let checker = table_from_code_ids(b"build-a", &ids.with(Row::BodyChecker, [2; 32]));
         for row in Row::ALL {
             assert_eq!(base.row(row) != driver.row(row), row == Row::Whole, "driver edit at {row:?}");
-            assert_eq!(base.row(row) != emitter.row(row), row == Row::CodeBuilder, "emitter edit at {row:?}");
+            assert_eq!(
+                base.row(row) != emitter.row(row),
+                matches!(row, Row::CodeBuilder | Row::Native | Row::Scripts),
+                "CodeBuilder root change at {row:?}"
+            );
             assert_eq!(
                 base.row(row) != checker.row(row),
-                matches!(row, Row::BodyChecker | Row::CodeBuilder),
-                "checker edit at {row:?}"
+                matches!(row, Row::BodyChecker | Row::CodeBuilder | Row::Native | Row::Scripts),
+                "BodyChecker root change at {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_type_dependency_moves_heads_through_native_linking() {
+        // Model a shared type definition read by heads and by the checker.
+        // CodeBuilder and Native receive no direct change to their own roots.
+        let make = |ty: &[u8]| {
+            let mut ids = complete_ids();
+            for reader in [Row::Heads, Row::BodyChecker] {
+                let mut h = blaze_ids::Hasher::new("test shared type reader");
+                h.part(reader.name().as_bytes()).part(ty);
+                ids = ids.with(reader, h.finish().0);
+            }
+            table_from_code_ids(b"build", &ids)
+        };
+        let before = make(b"ty-a");
+        let after = make(b"ty-b");
+        for row in Row::ALL {
+            assert_eq!(
+                before.row(row) != after.row(row),
+                matches!(row, Row::Heads | Row::BodyChecker | Row::CodeBuilder | Row::Native | Row::Scripts),
+                "{row:?}"
             );
         }
     }
@@ -210,10 +345,11 @@ mod tests {
     #[test]
     fn disabling_reflect_patches_isolates_every_row_with_complete_ids() {
         let ids = complete_ids();
-        let on = table_from_code_ids_with_reflect_patches(b"build-a", &ids, ComptimePatch::On);
-        let off = table_from_code_ids_with_reflect_patches(b"build-a", &ids, ComptimePatch::Off);
-        let other = table_from_code_ids_with_reflect_patches(b"build-b", &ids, ComptimePatch::Off);
-        assert_eq!(on, table_from_code_ids(b"build-a", &ids));
+        let on = table_from_code_ids(b"build-a", &ids);
+        let (build, cfg) = producer_seeds(b"build-a", ComptimePatch::Off);
+        let off = Producers::of_subsystems(&build, &cfg, &ids).unwrap();
+        let (other_build, other_cfg) = producer_seeds(b"build-b", ComptimePatch::Off);
+        let other = Producers::of_subsystems(&other_build, &other_cfg, &ids).unwrap();
         for row in Row::ALL {
             assert_ne!(on.row(row), off.row(row), "patch mode must move {row:?}");
             assert_eq!(off.row(row) != other.row(row), row == Row::Whole, "unpatched {row:?}");
@@ -221,23 +357,34 @@ mod tests {
     }
 
     #[test]
-    fn missing_checker_uses_build_keys_for_its_dependents_in_both_patch_modes() {
+    fn missing_checker_refuses_both_patch_modes() {
         let ids = complete_ids();
         let partial = ids.with(Row::BodyChecker, [0; 32]);
         for mode in [ComptimePatch::On, ComptimePatch::Off] {
-            let complete = table_from_code_ids_with_reflect_patches(b"build", &ids, mode);
-            let empty = table_from_code_ids_with_reflect_patches(b"build", &SubsystemCodeIds::EMPTY, mode);
-            let mixed = table_from_code_ids_with_reflect_patches(b"build", &partial, mode);
-            for row in Row::ALL {
-                let build_bound = matches!(row, Row::Whole | Row::BodyChecker | Row::CodeBuilder);
-                let expected = if build_bound { empty.row(row) } else { complete.row(row) };
-                assert_eq!(mixed.row(row), expected, "{mode:?} at {row:?}");
+            let (build, cfg) = producer_seeds(b"build", mode);
+            assert_eq!(
+                Producers::of_subsystems(&build, &cfg, &partial),
+                Err(MissingSubsystem(Row::BodyChecker))
+            );
+        }
+    }
+
+    #[test]
+    fn one_missing_entry_refuses_an_entire_subsystem() {
+        for row in Row::SUBSYSTEMS {
+            for entries in [&[][..], &[[1; 32], [0; 32]][..]] {
+                let ids = complete_ids().with(row, super::roots(row, entries));
+                assert_eq!(ids.validate(), Err(MissingSubsystem(row)));
             }
         }
     }
 
     #[test]
-    fn all_twelve_producers_are_nonzero_deterministic_and_track_build_id() {
+    fn driver_owned_records_track_build_id_in_both_patch_modes() {
+        assert_eq!(super::mix_build_cfg(super::BUILD_CFG_DOMAIN, b"", &[1; 32]), None);
+        assert_eq!(super::mix_build_cfg(super::BUILD_CFG_DOMAIN, &[0; 32], &[1; 32]), None);
+        assert_eq!(super::compiled_subsystem_code_ids([1; 32]).validate(), Ok(()));
+        assert_eq!(super::compiled_subsystem_code_ids([0; 32]).validate(), Err(MissingSubsystem(Row::Expander)));
         let t1 = table(b"build-a");
         let t2 = table(b"build-b");
         let unpatched = table_with_reflect_patches(b"build-a", ComptimePatch::Off);
@@ -249,12 +396,8 @@ mod tests {
         for row in Row::ALL {
             assert_ne!(t1.row(row).0, [0u8; 32], "{row:?} must be non-zero");
             assert_ne!(t1.row(row), unpatched.row(row), "patch mode must move {row:?}");
-            assert_ne!(unpatched.row(row), unpatched_rebuild.row(row), "unpatched build must move {row:?}");
-            assert_ne!(
-                t1.row(row),
-                t2.row(row),
-                "Rule 21: different binary build_id must move {row:?}"
-            );
+            assert_eq!(unpatched.row(row) != unpatched_rebuild.row(row), row != Row::Lowering, "{row:?}");
+            assert_eq!(t1.row(row) != t2.row(row), row != Row::Lowering, "{row:?}");
         }
 
         let pfi = pack_file_items_source();
@@ -276,7 +419,7 @@ mod tests {
         assert_ne!(
             c1.get::<CodeBuilder>(),
             t1.get::<CodeBuilder>(),
-            "of_code is domain-separated from of_build"
+            "of_code is domain-separated from of_subsystems"
         );
         assert_ne!(c1.get::<Whole>(), c2.get::<Whole>());
     }

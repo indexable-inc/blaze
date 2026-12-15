@@ -9,8 +9,8 @@
 //!   [`BodyChecker`], [`Names`], [`CodeBuilder`]): a key that asks for the expander's id does not
 //!   take the lowering's (rule 76).
 //! - [`Producers`]: the table, made once at the entry and passed down by reference.
-//!   [`Producers::of_subsystems`] keeps a row tied to the build until every subsystem
-//!   it depends on has a behavior identity. Tests use [`Producers::for_tests`].
+//!   [`Producers::of_subsystems`] requires a complete set of behavior identities.
+//!   Tests use [`Producers::for_tests`].
 
 use core::{fmt, hash, marker::PhantomData};
 
@@ -95,40 +95,30 @@ impl Row {
             Row::Heads => &[Row::Names],
             Row::BodyChecker => &[Row::Heads],
             Row::CodeBuilder => &[Row::BodyChecker],
-            // Native module keys mix their compiler inputs separately.
-            Row::Scripts | Row::Native => &[Row::Units],
+            // Build scripts and proc macros look up their compiled native
+            // modules by the Scripts id before invoking the compiler.
+            Row::Scripts => &[Row::Units, Row::Native],
+            Row::Native => &[Row::Units, Row::CodeBuilder],
         }
     }
 
     /// This row and all its upstream producers, one bit per table index.
     pub const fn transitive_closure_mask(self) -> u16 {
-        const UNITS: u16 = 1 << (Row::Units as u8);
-        const LOWERING: u16 = 1 << (Row::Lowering as u8);
-        const WHOLE: u16 = 1 << (Row::Whole as u8);
-        const EXPANDER: u16 = (1 << (Row::Expander as u8)) | LOWERING;
-        const FILE_ITEMS: u16 = (1 << (Row::FileItems as u8)) | LOWERING;
-        const LINT: u16 = (1 << (Row::Lint as u8)) | UNITS | FILE_ITEMS;
-        const NAMES: u16 = (1 << (Row::Names as u8)) | FILE_ITEMS | EXPANDER;
-        const HEADS: u16 = (1 << (Row::Heads as u8)) | NAMES;
-        const BODY_CHECKER: u16 = (1 << (Row::BodyChecker as u8)) | HEADS;
-        const CODE_BUILDER: u16 = (1 << (Row::CodeBuilder as u8)) | BODY_CHECKER;
-        const SCRIPTS: u16 = (1 << (Row::Scripts as u8)) | UNITS;
-        const NATIVE: u16 = (1 << (Row::Native as u8)) | UNITS;
-
-        match self {
-            Row::Expander => EXPANDER,
-            Row::Lowering => LOWERING,
-            Row::BodyChecker => BODY_CHECKER,
-            Row::Names => NAMES,
-            Row::CodeBuilder => CODE_BUILDER,
-            Row::Whole => WHOLE,
-            Row::FileItems => FILE_ITEMS,
-            Row::Heads => HEADS,
-            Row::Units => UNITS,
-            Row::Scripts => SCRIPTS,
-            Row::Lint => LINT,
-            Row::Native => NATIVE,
-        }
+        const EDGES: [u16; Row::COUNT] = {
+            let mut edges = [0u16; Row::COUNT];
+            let mut i = 0;
+            while i < Row::COUNT {
+                let deps = Row::ALL[i].direct_deps();
+                let mut j = 0;
+                while j < deps.len() {
+                    edges[i] |= 1u16 << deps[j].index();
+                    j += 1;
+                }
+                i += 1;
+            }
+            edges
+        };
+        reachable_rows(self, &EDGES)
     }
 
     /// Whether a change to `upstream` can affect this row, including itself.
@@ -163,6 +153,18 @@ impl Row {
     pub const fn index(self) -> usize {
         self as usize
     }
+}
+
+/// Visit each reachable producer once, including when dependencies form a cycle.
+const fn reachable_rows(root: Row, edges: &[u16; Row::COUNT]) -> u16 {
+    let mut pending = 1u16 << root.index();
+    let mut seen = 0u16;
+    while pending != 0 {
+        let i = pending.trailing_zeros() as usize;
+        seen |= 1u16 << i;
+        pending = (pending | edges[i]) & !seen;
+    }
+    seen
 }
 
 /// A producer's marker: names its [`Row`]. Sealed: the rows are this file's.
@@ -265,7 +267,7 @@ pub struct SubsystemCodeIds {
 }
 
 impl SubsystemCodeIds {
-    /// No verified identities. Every producer follows the build.
+    /// No verified identities. This cannot be used to construct a table.
     pub const EMPTY: Self = Self { entries: [[0u8; 32]; 12], present_mask: 0 };
 
     /// Start with all subsystem identities absent.
@@ -297,20 +299,23 @@ impl SubsystemCodeIds {
         }
     }
 
-    /// Whether this row can safely be keyed independently of the build.
-    pub const fn has_complete_closure(&self, row: Row) -> bool {
-        self.complete_mask(row) != 0
-    }
-
-    // Every closure includes the row itself, so zero means the build must supply its key.
-    const fn complete_mask(&self, row: Row) -> u16 {
-        if row.index() == Row::Whole.index() || self.present_mask & (1u16 << row.index()) == 0 {
-            return 0;
+    /// Validate the entire set before hashing anything, including in const contexts.
+    pub const fn validate(&self) -> Result<(), MissingSubsystem> {
+        let mut i = 0;
+        while i < Row::SUBSYSTEMS.len() {
+            let row = Row::SUBSYSTEMS[i];
+            if self.present_mask & (1u16 << row.index()) == 0 {
+                return Err(MissingSubsystem(row));
+            }
+            i += 1;
         }
-        let mask = row.transitive_closure_mask();
-        if (self.present_mask & mask) == mask { mask } else { 0 }
+        Ok(())
     }
 }
+
+/// The first subsystem in table order with an absent or all-zero code identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissingSubsystem(pub Row);
 
 const fn is_zero_digest(digest: &[u8; 32]) -> bool {
     let mut i = 0;
@@ -338,23 +343,28 @@ impl Producers {
     }
 
     /// Hash each complete closure in table order under the shared configuration.
-    /// Incomplete closures and [`Row::Whole`] use exactly [`Self::of_build`]'s keys.
-    pub fn of_subsystems(build_id: &[u8], cfg_digest: &[u8], code_ids: &SubsystemCodeIds) -> Producers {
+    /// Only [`Row::Whole`] uses the build key. Never publish a partially keyed table.
+    pub fn of_subsystems(
+        build_id: &[u8],
+        cfg_digest: &[u8],
+        code_ids: &SubsystemCodeIds,
+    ) -> Result<Producers, MissingSubsystem> {
+        code_ids.validate()?;
         let rows = Row::ALL.map(|row| {
-            let mask = code_ids.complete_mask(row);
-            if mask == 0 {
+            if row == Row::Whole {
                 return row_digest(BUILD_DOMAIN, row, build_id);
             }
+            let mut mask = row.transitive_closure_mask();
             let mut hasher = Hasher::new(SUBSYSTEM_CODE_DOMAIN);
             hasher.part(row.name().as_bytes()).part(cfg_digest);
-            for dep in Row::ALL {
-                if mask & (1u16 << dep.index()) != 0 {
-                    hasher.part(dep.name().as_bytes()).part(&code_ids.entries[dep.index()]);
-                }
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                hasher.part(Row::ALL[i].name().as_bytes()).part(&code_ids.entries[i]);
+                mask &= mask - 1;
             }
             hasher.finish()
         });
-        Producers { rows }
+        Ok(Producers { rows })
     }
 
     /// Every row from `build_id`, overridden for each `(row, code_id)` entry under
@@ -414,7 +424,7 @@ fn row_digest(domain: &'static str, row: Row, bytes: &[u8]) -> ContentId {
 mod tests {
     use super::{
         BUILD_DOMAIN, BodyChecker, CODE_DOMAIN, CodeBuilder, Expander, Names, Producers, Row,
-        SUBSYSTEM_CODE_DOMAIN, SubsystemCodeIds, Whole,
+        MissingSubsystem, SUBSYSTEM_CODE_DOMAIN, SubsystemCodeIds, Whole,
     };
     use crate::Hasher;
 
@@ -488,8 +498,8 @@ mod tests {
             (Row::Heads, &[Row::Names]),
             (Row::BodyChecker, &[Row::Heads]),
             (Row::CodeBuilder, &[Row::BodyChecker]),
-            (Row::Scripts, &[Row::Units]),
-            (Row::Native, &[Row::Units]),
+            (Row::Native, &[Row::Units, Row::CodeBuilder]),
+            (Row::Scripts, &[Row::Units, Row::Native]),
             (Row::Whole, &[]),
         ];
         let mut closures = [0u16; 12];
@@ -513,6 +523,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recursive_rows_include_the_cycle_and_its_outgoing_dependencies() {
+        let mut edges = [0u16; Row::COUNT];
+        let bit = |row: Row| 1u16 << row.index();
+        edges[Row::BodyChecker.index()] = bit(Row::Heads);
+        edges[Row::Heads.index()] = bit(Row::BodyChecker) | bit(Row::Names);
+        edges[Row::Names.index()] = bit(Row::Lowering);
+        let cycle = bit(Row::BodyChecker) | bit(Row::Heads);
+        let upstream = bit(Row::Names) | bit(Row::Lowering);
+        assert_eq!(super::reachable_rows(Row::BodyChecker, &edges), cycle | upstream);
+        assert_eq!(super::reachable_rows(Row::Heads, &edges), cycle | upstream);
+        assert_eq!(super::reachable_rows(Row::Names, &edges), upstream);
+    }
+
     fn subsystem_ids_except(missing: Option<Row>) -> SubsystemCodeIds {
         let mut ids = SubsystemCodeIds::new();
         for row in Row::SUBSYSTEMS {
@@ -525,7 +549,7 @@ mod tests {
 
     #[test]
     fn lint_hashes_its_closure_in_table_order() {
-        let ids = SubsystemCodeIds::new()
+        let ids = subsystem_ids_except(None)
             .with(Row::Lint, [1; 32])
             .with(Row::Units, [2; 32])
             .with(Row::FileItems, [3; 32])
@@ -536,17 +560,17 @@ mod tests {
         expected.part(b"file-items").part(&[3; 32]);
         expected.part(b"units").part(&[2; 32]);
         expected.part(b"lint").part(&[1; 32]);
-        let table = Producers::of_subsystems(b"build", b"cfg", &ids);
+        let table = Producers::of_subsystems(b"build", b"cfg", &ids).unwrap();
         assert_eq!(table.row(Row::Lint), &expected.finish());
     }
 
     #[test]
     fn moving_each_subsystem_moves_exactly_its_dependents() {
         let ids = subsystem_ids_except(None);
-        let base = Producers::of_subsystems(b"build", b"cfg", &ids);
+        let base = Producers::of_subsystems(b"build", b"cfg", &ids).unwrap();
         for moved in Row::SUBSYSTEMS {
             assert_eq!(ids.get(moved), Some([1; 32]));
-            let changed = Producers::of_subsystems(b"build", b"cfg", &ids.with(moved, [2; 32]));
+            let changed = Producers::of_subsystems(b"build", b"cfg", &ids.with(moved, [2; 32])).unwrap();
             for row in Row::ALL {
                 assert_eq!(
                     changed.row(row) != base.row(row),
@@ -558,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_zero_code_ids_restore_build_keys_for_exactly_the_affected_rows() {
+    fn missing_or_zero_code_ids_refuse_the_entire_table() {
         assert_eq!(SubsystemCodeIds::default(), SubsystemCodeIds::EMPTY);
         let mut last_byte = [0u8; 32];
         last_byte[31] = 1;
@@ -567,23 +591,15 @@ mod tests {
         assert_eq!(single.with(Row::Lowering, [0; 32]), SubsystemCodeIds::EMPTY);
 
         let full = subsystem_ids_except(None);
-        let base = Producers::of_subsystems(b"build-a", b"cfg", &full);
-        let build = Producers::of_build(b"build-a");
-        assert_eq!(Producers::of_subsystems(b"build-a", b"cfg", &SubsystemCodeIds::EMPTY), build);
+        assert_eq!(full.validate(), Ok(()));
+        assert_eq!(SubsystemCodeIds::EMPTY.validate(), Err(MissingSubsystem(Row::Expander)));
         for missing in Row::SUBSYSTEMS {
             let partial = subsystem_ids_except(Some(missing));
             let cleared = full.with(missing, [0; 32]);
             assert_eq!(cleared, partial, "zero must revoke {missing:?}");
             assert_eq!(cleared.get(missing), None);
-            let a = Producers::of_subsystems(b"build-a", b"cfg", &partial);
-            let b = Producers::of_subsystems(b"build-b", b"cfg", &cleared);
-            for row in Row::ALL {
-                let fallback = row == Row::Whole || row.depends_on(missing);
-                assert_eq!(partial.has_complete_closure(row), !fallback, "{row:?} without {missing:?}");
-                assert_eq!(a.row(row) != b.row(row), fallback, "{row:?} without {missing:?}");
-                let expected = if fallback { build.row(row) } else { base.row(row) };
-                assert_eq!(a.row(row), expected, "{row:?} without {missing:?}");
-            }
+            assert_eq!(Producers::of_subsystems(b"build", b"cfg", &partial), Err(MissingSubsystem(missing)));
+            assert_eq!(Producers::of_subsystems(b"build", b"cfg", &cleared), Err(MissingSubsystem(missing)));
         }
     }
 
@@ -591,14 +607,14 @@ mod tests {
     fn subsystem_keys_have_their_own_domain_and_config_but_whole_always_tracks_build() {
         let ids = subsystem_ids_except(None).with(Row::Whole, [1; 32]);
         assert_eq!(ids.get(Row::Whole), None);
-        assert!(!ids.has_complete_closure(Row::Whole));
+        assert_eq!(ids.validate(), Ok(()));
         assert_ne!(SUBSYSTEM_CODE_DOMAIN, BUILD_DOMAIN);
         assert_ne!(SUBSYSTEM_CODE_DOMAIN, CODE_DOMAIN);
         let build = Producers::of_build(b"build");
         let code = Producers::of_code(b"build", &Row::SUBSYSTEMS.map(|row| (row, [1; 32])));
-        let base = Producers::of_subsystems(b"build", b"cfg", &ids);
-        let other = Producers::of_subsystems(b"build", b"other", &ids);
-        let rebuilt = Producers::of_subsystems(b"rebuilt", b"cfg", &ids);
+        let base = Producers::of_subsystems(b"build", b"cfg", &ids).unwrap();
+        let other = Producers::of_subsystems(b"build", b"other", &ids).unwrap();
+        let rebuilt = Producers::of_subsystems(b"rebuilt", b"cfg", &ids).unwrap();
         for row in Row::SUBSYSTEMS {
             assert_ne!(base.row(row), build.row(row), "{row:?}");
             assert_ne!(base.row(row), code.row(row), "{row:?}");

@@ -31,6 +31,7 @@ extern crate std;
 
 /// The integer and float rules for constant evaluation on bits.
 pub mod arith;
+pub mod code_id;
 pub mod comptime_types;
 mod drop_ask;
 mod error;
@@ -292,8 +293,14 @@ pub trait ConstWorld: LayoutFacts {
         let _ = (ground, scratch);
         Some((item, args))
     }
-    /// The code identity of an item (its text's id): part of every record key.
+    /// Local identity for record keys, function pointers and vtables.
     fn code_id(&self, item: ItemKey) -> ContentId;
+    /// Implementation and dependencies of the reflected item. Worlds without
+    /// dependency information must refuse reflection, even for a known symbol.
+    /// Include the defining units of nominal arguments supplied by the caller.
+    fn transitive_code_id(&self, _item: ItemKey, _dependencies: &[ItemKey]) -> ContentId {
+        ContentId([0; 32])
+    }
     /// Whether `item` is a `static` (or `static mut`): its record is then the static's own
     /// memory, and the allocations written through it are marked so (`DataAlloc::mutable`).
     fn is_static(&self, item: ItemKey) -> bool;

@@ -16,7 +16,7 @@ use blaze_build::{Instance, InstanceKey, instance_key};
 use blaze_hash::{HashMap, HashSet, IndexSet};
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, Vec};
-use blaze_ty::unified::{ConstValId, ConstValRef, InternPool};
+use blaze_ty::unified::{ConstValId, ConstValRef};
 use blaze_typeck::{AdtKind, BinOp, FloatTy, IntTy, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, PortableTys, UintTy, UnOp};
 
 pub use code::Codes;
@@ -94,6 +94,110 @@ const fn malformed<'a>(what: &'static str) -> Stop<'a> {
 #[inline(always)]
 const fn unsupported<'a>(what: &'static str) -> Stop<'a> {
     Stop::Refused(Refusal::Unsupported { what })
+}
+
+/// Ground argument keys alone do not cover a caller-defined type's layout
+/// or method implementations. Walk the portable type DAG once for their owners.
+fn reflected_arguments<'a>(args: List, ground: PTys<'_>, alloc: Alloc<'a>) -> R<'a, Vec<ItemKey, Alloc<'a>>> {
+    let bad_type = || malformed("`blaze_code_id` has invalid ground arguments");
+    let mut pending = Vec::new_in(alloc);
+    pending.extend_from_slice(ground.list(args).map_err(|_| bad_type())?);
+    let mut seen = HashSet::new_in(alloc);
+    let mut owners = Vec::new_in(alloc);
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let node = ground.node(ty).map_err(|_| bad_type())?;
+        match node {
+            PNode::Adt(key, _) | PNode::FnDef(key, _)
+            | PNode::Closure { owner: key, .. } | PNode::Coroutine { owner: key, .. }
+            | PNode::ExTrait(key, _) | PNode::ExAuto(key) => owners.push(key),
+            // instance::node_head packs the 64-bit name over the high half
+            // of the 128-bit trait key. Distinct bindings can alias.
+            PNode::ExProj { .. } => {
+                return Err(unsupported("`blaze_code_id` cannot uniquely encode a trait-object projection"));
+            }
+            PNode::Infer | PNode::Error | PNode::Param(_) | PNode::ConstParam(_)
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Foreign(_) | PNode::Future(..) => {
+                return Err(unsupported("`blaze_code_id` cannot resolve an argument's implementation"));
+            }
+            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+            | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+            | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+            | PNode::Slice(..) | PNode::Pat(..) | PNode::ConstValue { .. } | PNode::Dynamic(..)
+            | PNode::FnPtr(..) => {}
+        }
+        let start = pending.len();
+        ground.children_of(node, &mut pending).map_err(|_| bad_type())?;
+        // instance_key visits children before memoizing a parent. Enforce
+        // the portable table's order here so a corrupt cycle cannot loop.
+        if pending[start..].iter().any(|child| child.0 >= ty.0) {
+            return Err(bad_type());
+        }
+    }
+    Ok(owners)
+}
+
+// A missing identity must be rejected *before* mixing in a closure ordinal or
+// generic arguments. Even an empty argument list hashes zero to a nonzero key.
+fn reflected_instance<'a>(
+    code: ContentId,
+    ordinal: Option<u32>,
+    args: List,
+    ground: PTys<'_>,
+    alloc: Alloc<'_>,
+) -> R<'a, [u8; 32]> {
+    if code.0 == [0; 32] {
+        return Err(unsupported("`blaze_code_id` could not resolve the transitive implementation"));
+    }
+    let digest = blaze_build::intrinsics::fn_code_id(code, ordinal, args, ground, alloc)
+        .map_err(|_| malformed("`blaze_code_id` arguments past the ground table"))?;
+    if digest == [0; 32] {
+        return Err(malformed("`blaze_code_id` produced a zero instance identity"));
+    }
+    Ok(digest)
+}
+
+#[cfg(test)]
+#[test]
+fn reflection_visits_nested_nominal_arguments_once() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let nodes = [PNode::Adt(ItemKey(7), List::EMPTY), PNode::Ref(Mutbl::Not, PTy(0))];
+    let args = [PTy(1), PTy(1), PTy(0)];
+    let ground = PTys::flat(&nodes, &args);
+    let owners = reflected_arguments(List { start: 0, len: 3 }, ground, alloc).ok().unwrap();
+    assert_eq!(owners.as_slice(), &[ItemKey(7)]);
+    assert!(reflected_arguments(List { start: 0, len: 4 }, ground, alloc).is_err());
+    let cycle = [PNode::Slice(PTy(0))];
+    assert!(reflected_arguments(List { start: 2, len: 1 }, PTys::flat(&cycle, &args), alloc).is_err());
+    let projected = [
+        PNode::Bool,
+        PNode::ExProj { trait_: ItemKey(u128::MAX), name: Name(1), args: List::EMPTY, term: PTy(0) },
+    ];
+    assert!(reflected_arguments(List { start: 0, len: 1 }, PTys::flat(&projected, &args), alloc).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn a_symbol_alone_cannot_authorize_reflection() {
+    let world = crate::fixture::World::new();
+    let item = ItemKey(7);
+    assert_ne!(world.code_id(item), ContentId([0; 32]));
+    assert_eq!(world.transitive_code_id(item, &[]), ContentId([0; 32]));
+}
+
+#[cfg(test)]
+#[test]
+fn reflection_refuses_zero_before_specializing_functions_and_closures() {
+    let heap = blaze_own::testing::heap();
+    for ordinal in [None, Some(0)] {
+        assert!(matches!(
+            reflected_instance(ContentId([0; 32]), ordinal, List::EMPTY, PTys::EMPTY, heap.alloc()),
+            Err(Stop::Refused(Refusal::Unsupported { .. }))
+        ));
+        assert!(reflected_instance(ContentId([1; 32]), ordinal, List::EMPTY, PTys::EMPTY, heap.alloc()).is_ok());
+    }
 }
 
 /// The value of `item` (a const, a static, an inline const, an explicit discriminant) at
@@ -425,7 +529,7 @@ impl Val {
             Val::Int(v) => Some(Scalar::Int(u128::from(v))),
             Val::Int128([lo, hi]) => Some(Scalar::Int(u128::from(lo) | (u128::from(hi) << 64))),
             Val::Ptr(p) => Some(Scalar::Ptr(p)),
-            _ => None,
+            Val::Zst | Val::Pair(_) | Val::Mem(_) => None,
         }
     }
 
@@ -434,7 +538,7 @@ impl Val {
         match self {
             Val::Int(v) => Some(u128::from(v)),
             Val::Int128([lo, hi]) => Some(u128::from(lo) | (u128::from(hi) << 64)),
-            _ => None,
+            Val::Zst | Val::Ptr(_) | Val::Pair(_) | Val::Mem(_) => None,
         }
     }
 }
@@ -555,6 +659,30 @@ impl Out {
     }
 }
 
+/// The field shapes exposed by the type reflection intrinsics. Structural
+/// records share tuple indexing, but field names are only available for ADTs.
+enum ReflectedFields {
+    Adt(ItemKey),
+    Tuple(List),
+    Record(List),
+    None,
+}
+
+fn reflected_fields(node: PNode) -> ReflectedFields {
+    match node {
+        PNode::Adt(key, _) => ReflectedFields::Adt(key),
+        PNode::Tuple(fields) => ReflectedFields::Tuple(fields),
+        PNode::Record(_, fields) => ReflectedFields::Record(fields),
+        PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+        | PNode::Never | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+        | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+        | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+        | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+        | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+        | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => ReflectedFields::None,
+    }
+}
+
 /// How a type's value is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Repr {
@@ -616,6 +744,8 @@ pub(crate) struct Work<K: Allocator + Copy> {
     type_ids: HashMap<u128, TypeIdTarget, K>,
     reads: HashSet<ContentId, K>,
     entered: HashSet<u32, K>,
+    /// Count recursive frames by owner from the first reflection onward.
+    active: HashMap<ItemKey, u32, K>,
 }
 
 impl<K: Allocator + Copy> Work<K> {
@@ -636,6 +766,7 @@ impl<K: Allocator + Copy> Work<K> {
             type_ids: HashMap::new_in(alloc),
             reads: HashSet::new_in(alloc),
             entered: HashSet::new_in(alloc),
+            active: HashMap::new_in(alloc),
         }
     }
 
@@ -655,6 +786,7 @@ impl<K: Allocator + Copy> Work<K> {
         self.type_ids.clear();
         self.reads.clear();
         self.entered.clear();
+        self.active.clear();
     }
 }
 
@@ -840,6 +972,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         let locals = self.work.locals.len() as u32;
         self.work.locals.resize(self.work.locals.len() + c.slots as usize, None);
+        if !self.work.active.is_empty() {
+            *self.work.active.entry(c.item).or_insert(0) += 1;
+        }
         self.work.frames.push(Frame { code: ci, pc: 0, base, locals, dst });
         Ok(())
     }
@@ -870,7 +1005,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     }
                     continue 'frame;
                 }
-                match self.step(code, &codes.pool, f, op) {
+                match self.step(code, codes, f, op) {
                     Flow::Next => f.pc += 1,
                     Flow::Goto(to) => f.pc = to,
                     Flow::Moved => continue 'frame,
@@ -898,7 +1033,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn place(&self, base: u32, r: Reg) -> R<'a, Place> {
         match self.work.regs[(base + r) as usize] {
             Out::Place(p) => Ok(p),
-            _ => Err(malformed("a value where a place was asked")),
+            Out::Zst | Out::Int(_) | Out::Int128(_) | Out::Ptr(_) | Out::Pair(_) | Out::Mem(_) => Err(malformed("a value where a place was asked")),
         }
     }
 
@@ -909,7 +1044,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Out::Int(1) => Ok(true),
             Out::Int(v) => Err(Stop::Refused(Refusal::InvalidBool { value: u128::from(v) })),
             Out::Int128([lo, hi]) => Err(Stop::Refused(Refusal::InvalidBool { value: u128::from(lo) | (u128::from(hi) << 64) })),
-            _ => Err(malformed("a condition that is not a `bool`")),
+            Out::Zst | Out::Ptr(_) | Out::Pair(_) | Out::Mem(_) | Out::Place(_) => Err(malformed("a condition that is not a `bool`")),
         }
     }
 
@@ -927,7 +1062,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Num::I16 => (16, true),
             Num::I32 => (32, true),
             Num::I64 => (64, true),
-            _ => return None,
+            Num::I128 | Num::U128 | Num::F16 | Num::F32 | Num::F64 | Num::F128 | Num::Other => return None,
         };
         let m = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
         match op {
@@ -957,12 +1092,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     None
                 }
             }
-            _ => None,
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Add | BinOp::Sub
+            | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Shr | BinOp::And | BinOp::Or => None,
         }
     }
 
     /// Runs one operation of frame `f`, returning a register-sized `Flow`.
-    fn step<A: Allocator + Copy>(&mut self, code: &Code<A>, pool: &InternPool<A>, f: Frame, op: Op) -> Flow {
+    fn step<A: Allocator + Copy>(&mut self, code: &Code<A>, codes: &CodeTable<A>, f: Frame, op: Op) -> Flow {
+        let pool = &codes.pool;
         macro_rules! try_step {
             ($e:expr) => {
                 match $e {
@@ -1109,7 +1246,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 };
                 let old_key = match try_step!(self.work.mem.get(vp.alloc)).origin {
                     Origin::Vtable(key) => key,
-                    _ => return self.fail(malformed("a trait-object upcast whose metadata does not point to a vtable")),
+                    Origin::Data | Origin::Local | Origin::Static(_) | Origin::Fn(_) => return self.fail(malformed("a trait-object upcast whose metadata does not point to a vtable")),
                 };
                 let old = match self.work.vtables.get(&old_key) {
                     Some(&(named, _)) => named,
@@ -1302,13 +1439,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     for (slot, &(r, t)) in buf.iter_mut().zip(arg_slice.iter()) {
                         *slot = (try_step!(self.val(b, r)), t);
                     }
-                    try_step!(self.intrinsic(i, call.args, call.ret, &buf[..arg_slice.len()]))
+                    try_step!(self.intrinsic(codes, i, call.args, call.ret, &buf[..arg_slice.len()]))
                 } else {
                     let mut vals: Vec<(Val, PTy), Alloc<'a>> = Vec::with_capacity_in(arg_slice.len(), self.alloc);
                     for &(r, t) in arg_slice {
                         vals.push((try_step!(self.val(b, r)), t));
                     }
-                    try_step!(self.intrinsic(i, call.args, call.ret, &vals))
+                    try_step!(self.intrinsic(codes, i, call.args, call.ret, &vals))
                 };
                 self.set(b, dst, Out::val(v));
             }
@@ -1323,6 +1460,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Op::Ret { src } => {
                 let v = self.work.regs[(b + src) as usize];
+                if !self.work.active.is_empty() {
+                    let count = try_step!(self.work.active.get_mut(&code.item).ok_or(malformed("missing active frame")));
+                    *count -= 1;
+                    if *count == 0 {
+                        self.work.active.remove(&code.item);
+                    }
+                }
                 self.work.frames.pop();
                 while self.work.locals.len() > f.locals as usize {
                     if let Some(Some(id)) = self.work.locals.pop() {
@@ -1492,7 +1636,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             PNode::FnPtr(..) => Repr::Scalar(PTR),
             PNode::FnDef(..) | PNode::Never => Repr::Zst,
             PNode::Str | PNode::Slice(_) | PNode::Dynamic(_) => return Err(unsupported("a value of an unsized type")),
-            _ => match self.size_align(t)?.0 {
+            PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::OutRef(..) | PNode::Array(..)
+            | PNode::Pat(..) | PNode::Adt(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => match self.size_align(t)?.0 {
                 0 => Repr::Zst,
                 n => Repr::Mem(n),
             },
@@ -1512,7 +1660,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             PNode::Bool => Valid::Bool,
             PNode::Char => Valid::Char,
             PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) => Valid::Num,
-            _ => Valid::Any,
+            PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+            | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+            | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+            | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+            | PNode::Foreign(..) => Valid::Any,
         };
         Ok(TyInfo { repr, size, align, valid })
     }
@@ -1548,17 +1703,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 Ok(layout::field_ty(key, &adt, v.fields.start + field, args, self.ground, self.alloc, self.world)?)
             }
             PNode::Array(e, _) | PNode::Slice(e) => Ok(e),
-            _ => Err(malformed("a field of a type with none")),
+            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+            | PNode::Never | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Pat(..)
+            | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+            | PNode::Foreign(..) => Err(malformed("a field of a type with none")),
         }
     }
 
     fn variant_fields(&self, t: PTy, variant: u32) -> R<'a, u32> {
-        match self.node(t)? {
-            PNode::Adt(key, _) => {
+        match reflected_fields(self.node(t)?) {
+            ReflectedFields::Adt(key) => {
                 let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
                 Ok(adt.variants.get(variant as usize).ok_or(malformed("a variant past its ADT"))?.fields.len)
             }
-            _ => Err(malformed("a tuple-struct pattern of a type that is not an ADT")),
+            ReflectedFields::Tuple(_) | ReflectedFields::Record(_) | ReflectedFields::None => Err(malformed("a tuple-struct pattern of a type that is not an ADT")),
         }
     }
 
@@ -1653,7 +1814,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.ensure_loaded(src.alloc)?;
                 Ok(self.work.mem.copy(src, ptr, n)?)
             }
-            _ => Err(malformed("a value of another shape than its type")),
+            (Repr::Pair, Val::Zst | Val::Int(_) | Val::Int128(_) | Val::Ptr(_) | Val::Mem(_))
+            | (Repr::Mem(_), Val::Zst | Val::Int(_) | Val::Int128(_) | Val::Ptr(_) | Val::Pair(_)) => Err(malformed("a value of another shape than its type")),
         }
     }
 
@@ -1691,7 +1853,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
             }
             Val::Int128(_) => return Err(Stop::Refused(Refusal::IntAsPointer)),
-            _ => return Err(malformed("a dereference of a value that is not a pointer")),
+            Val::Zst | Val::Mem(_) => return Err(malformed("a dereference of a value that is not a pointer")),
         })
     }
 
@@ -1812,13 +1974,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         let mut ids: Vec<AllocId, Alloc<'a>> = Vec::new_in(self.alloc);
         for (i, a) in rec.allocs.iter().enumerate() {
-            let id = match (i, root) {
-                (0, Some(r)) => {
+            let id = match (i == 0, root) {
+                (true, Some(r)) => {
                     self.work.mem.resize_unloaded(r, a.bytes.len() as u64)?;
                     self.work.mem.get_mut(r)?.align_log2 = a.align;
                     r
                 }
-                _ => self.work.mem.allocate(a.bytes.len() as u64, a.align, false, Origin::Data)?,
+                (true, None) | (false, _) => self.work.mem.allocate(a.bytes.len() as u64, a.align, false, Origin::Data)?,
             };
             ids.push(id);
         }
@@ -1966,13 +2128,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn binary(&mut self, op: BinOp, num: Num, rnum: Num, l: Val, r: Val) -> R<'a, Val> {
         let (a, b) = match (l.as_int(), r.as_int()) {
             (Some(a), Some(b)) => (a, b),
-            _ => match (l, r) {
+            (None, _) | (Some(_), None) => match (l, r) {
                 (Val::Ptr(p), Val::Ptr(q)) if self.plant == Plant::ComparePointers => {
                     let eq = p == q;
                     return Ok(Val::Int(u64::from(match op {
                         BinOp::Eq => eq,
                         BinOp::Ne => !eq,
-                        _ => p.offset < q.offset,
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Add | BinOp::Sub
+                        | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr
+                        | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::And | BinOp::Or => p.offset < q.offset,
                     })));
                 }
                 (Val::Int(_) | Val::Int128(_) | Val::Ptr(_) | Val::Pair(_), Val::Int(_) | Val::Int128(_) | Val::Ptr(_) | Val::Pair(_))
@@ -1981,7 +2145,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     return Err(Stop::Refused(Refusal::PointerCompare));
                 }
                 (Val::Ptr(_), _) | (_, Val::Ptr(_)) => return Err(Stop::Refused(Refusal::PointerAsInt)),
-                _ => return Err(unsupported("an operator on a type that is not a scalar (a const trait)")),
+                (Val::Zst | Val::Int(_) | Val::Int128(_) | Val::Pair(_) | Val::Mem(_),
+                 Val::Zst | Val::Int(_) | Val::Int128(_) | Val::Pair(_) | Val::Mem(_)) => return Err(unsupported("an operator on a type that is not a scalar (a const trait)")),
             },
         };
         if let Some(f) = num.float() {
@@ -2019,7 +2184,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             // A fieldless enum to its discriminant is `Op::Discr`.
             (PNode::Adt(..), _) => return Err(malformed("an enum cast compiled as a scalar cast")),
-            _ => {}
+            (PNode::Ref(..) | PNode::Ptr(..) | PNode::FnPtr(..),
+             PNode::Bool | PNode::Char | PNode::Float(..) | PNode::Str | PNode::Never | PNode::Tuple(..)
+             | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+             | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..)
+             | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+             | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+             | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+             | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+             | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..))
+            | (PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+               | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+               | PNode::OutRef(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..)
+               | PNode::FnDef(..) | PNode::Closure { .. } | PNode::Future(..)
+               | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+               | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+               | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+               | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..), _) => {}
         }
         let Some(a) = v.as_int() else { return Err(Stop::Refused(Refusal::PointerAsInt)) };
         Ok(Val::int(crate::arith::num_cast(fnode, tnode, a)?))
@@ -2041,12 +2222,20 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             (PNode::Int(i), v) if v.as_int().is_some() => PanicPart::Int(sext(v.as_int().unwrap(), int_bits(i))),
             (PNode::Uint(_), v) if v.as_int().is_some() => PanicPart::Uint(v.as_int().unwrap()),
-            _ => PanicPart::Other,
+            (PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+             | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+             | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+             | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+             | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+             | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+             | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+             | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+             | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..), _) => PanicPart::Other,
         })
     }
 
     /// An intrinsic's result: `rt` the call's type, `args` its generic arguments.
-    fn intrinsic(&mut self, i: Intrinsic, args: List, rt: PTy, vals: &[(Val, PTy)]) -> R<'a, Val> {
+    fn intrinsic<A: Allocator + Copy>(&mut self, codes: &CodeTable<A>, i: Intrinsic, args: List, rt: PTy, vals: &[(Val, PTy)]) -> R<'a, Val> {
         let (t0, t1) = {
             let list = self.ground.view().list(args).map_err(|_| malformed("arguments past the ground table"))?;
             (list.first().copied(), list.get(1).copied())
@@ -2063,15 +2252,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         };
         let info = |m: &Self, t: PTy| -> R<'a, (u32, bool)> { int_info(m.node(t)?).ok_or(malformed("an intrinsic of a type that is not an integer")) };
         let s = |v: u128| Ok(Val::int(v));
-        let wrap = |op: BinOp, a: u128, b: u128, bits: u32| -> u128 {
-            mask(
-                match op {
-                    BinOp::Add => a.wrapping_add(b),
-                    BinOp::Sub => a.wrapping_sub(b),
-                    _ => a.wrapping_mul(b),
-                },
-                bits,
-            )
+        let wrapped = |a: u128, b: u128, bits: u32| {
+            let (op, result) = if matches!(i, Intrinsic::WrappingAdd | Intrinsic::AddWithOverflow) {
+                (BinOp::Add, a.wrapping_add(b))
+            } else if matches!(i, Intrinsic::WrappingSub | Intrinsic::SubWithOverflow) {
+                (BinOp::Sub, a.wrapping_sub(b))
+            } else {
+                (BinOp::Mul, a.wrapping_mul(b))
+            };
+            (op, mask(result, bits))
         };
         match i {
             Intrinsic::SizeOf | Intrinsic::AlignOf => {
@@ -2081,15 +2270,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Intrinsic::VariantCount => {
                 let t = t0.ok_or(malformed("`variant_count` with no type"))?;
-                let n = match self.ground.view().node(t).map_err(|_| malformed("`variant_count` type"))? {
-                    PNode::Adt(key, _) => {
+                let n = match reflected_fields(self.ground.view().node(t).map_err(|_| malformed("`variant_count` type"))?) {
+                    ReflectedFields::Adt(key) => {
                         let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
                         match adt.kind {
                             blaze_typeck::AdtKind::Enum => u128::try_from(adt.variants.len()).unwrap_or(0),
                             blaze_typeck::AdtKind::Struct | blaze_typeck::AdtKind::Union => 0,
                         }
                     }
-                    _ => 0,
+                    ReflectedFields::Tuple(_) | ReflectedFields::Record(_) | ReflectedFields::None => 0,
                 };
                 s(n)
             }
@@ -2108,24 +2297,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Intrinsic::WrappingAdd | Intrinsic::WrappingSub | Intrinsic::WrappingMul => {
                 let (bits, _) = info(self, rt)?;
-                let op = match i {
-                    Intrinsic::WrappingAdd => BinOp::Add,
-                    Intrinsic::WrappingSub => BinOp::Sub,
-                    _ => BinOp::Mul,
-                };
-                s(wrap(op, int(0)?, int(1)?, bits))
+                s(wrapped(int(0)?, int(1)?, bits).1)
             }
             Intrinsic::AddWithOverflow | Intrinsic::SubWithOverflow | Intrinsic::MulWithOverflow => {
                 let t = vals.first().ok_or(malformed("an overflow intrinsic's arguments"))?.1;
                 let (bits, signed) = info(self, t)?;
-                let op = match i {
-                    Intrinsic::AddWithOverflow => BinOp::Add,
-                    Intrinsic::SubWithOverflow => BinOp::Sub,
-                    _ => BinOp::Mul,
-                };
                 let (a, b) = (int(0)?, int(1)?);
+                let (op, r) = wrapped(a, b, bits);
                 let over = int_binop(op, a, b, bits, signed, (bits, signed), Plant::None).is_err();
-                let r = wrap(op, a, b, bits);
                 let bool_t = self.field_ty(rt, 0, 1)?;
                 self.build_tuple(rt, &[(Val::int(r), t), (Val::Int(u64::from(over)), bool_t)])
             }
@@ -2133,13 +2312,18 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let t = vals.first().ok_or(malformed("an unchecked intrinsic's arguments"))?.1;
                 let (bits, signed) = info(self, t)?;
                 let rhs = info(self, vals.get(1).ok_or(malformed("an unchecked intrinsic's arguments"))?.1)?;
-                let op = match i {
-                    Intrinsic::UncheckedAdd => BinOp::Add,
-                    Intrinsic::UncheckedSub => BinOp::Sub,
-                    Intrinsic::UncheckedMul => BinOp::Mul,
-                    Intrinsic::UncheckedShl => BinOp::Shl,
-                    Intrinsic::UncheckedShr => BinOp::Shr,
-                    _ => BinOp::Div,
+                let op = if i == Intrinsic::UncheckedAdd {
+                    BinOp::Add
+                } else if i == Intrinsic::UncheckedSub {
+                    BinOp::Sub
+                } else if i == Intrinsic::UncheckedMul {
+                    BinOp::Mul
+                } else if i == Intrinsic::UncheckedShl {
+                    BinOp::Shl
+                } else if i == Intrinsic::UncheckedShr {
+                    BinOp::Shr
+                } else {
+                    BinOp::Div
                 };
                 let (a, b) = (int(0)?, int(1)?);
                 if i == Intrinsic::ExactDiv && b != 0 && int_binop(BinOp::Rem, a, b, bits, signed, rhs, Plant::None).is_ok_and(|r| r != 0) {
@@ -2186,12 +2370,16 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     let name = if i == Intrinsic::CtlzNonzero { "ctlz_nonzero" } else { "cttz_nonzero" };
                     return Err(Stop::Refused(Refusal::NonzeroOnZero { name }));
                 }
-                s(match i {
-                    Intrinsic::Ctpop => u128::from(a.count_ones()),
-                    Intrinsic::Ctlz | Intrinsic::CtlzNonzero => u128::from(a.leading_zeros() - (128 - bits)),
-                    Intrinsic::Cttz | Intrinsic::CttzNonzero => u128::from(a.trailing_zeros().min(bits)),
-                    Intrinsic::Bswap => a.swap_bytes() >> (128 - bits),
-                    _ => a.reverse_bits() >> (128 - bits),
+                s(if i == Intrinsic::Ctpop {
+                    u128::from(a.count_ones())
+                } else if matches!(i, Intrinsic::Ctlz | Intrinsic::CtlzNonzero) {
+                    u128::from(a.leading_zeros() - (128 - bits))
+                } else if matches!(i, Intrinsic::Cttz | Intrinsic::CttzNonzero) {
+                    u128::from(a.trailing_zeros().min(bits))
+                } else if i == Intrinsic::Bswap {
+                    a.swap_bytes() >> (128 - bits)
+                } else {
+                    a.reverse_bits() >> (128 - bits)
                 })
             }
             Intrinsic::Offset => {
@@ -2244,7 +2432,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         (p.offset, q.offset)
                     }
                     (Val::Int(a), Val::Int(b)) => (a, b),
-                    _ => return Err(Stop::Refused(Refusal::PointerCompare)),
+                    (Val::Int(_), Val::Ptr(_)) | (Val::Ptr(_), Val::Int(_))
+                    | (Val::Int128(_) | Val::Zst | Val::Pair(_) | Val::Mem(_), _)
+                    | (Val::Int(_) | Val::Ptr(_), Val::Int128(_) | Val::Zst | Val::Pair(_) | Val::Mem(_)) => return Err(Stop::Refused(Refusal::PointerCompare)),
                 };
                 let (bits, _) = info(self, rt)?;
                 if i == Intrinsic::PtrOffsetFromUnsigned {
@@ -2294,7 +2484,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 match v {
                     Val::Pair(pair) => Ok(Val::scalar(pair.second())),
                     Val::Int(_) | Val::Int128(_) | Val::Ptr(_) => Ok(Val::Zst),
-                    _ => Err(malformed("`ptr_metadata` of a value that is not a pointer")),
+                    Val::Zst | Val::Mem(_) => Err(malformed("`ptr_metadata` of a value that is not a pointer")),
                 }
             }
             Intrinsic::AggregateRawPtr => {
@@ -2303,8 +2493,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let Some(d) = data.as_scalar() else { return Err(malformed("`aggregate_raw_ptr` of a data pointer that is not a scalar")) };
                 match meta {
                     Val::Zst => Ok(Val::scalar(d)),
-                    v if v.as_scalar().is_some() => Ok(Val::pair(d, v.as_scalar().unwrap())),
-                    _ => Err(malformed("`aggregate_raw_ptr` metadata that is neither `()` nor one scalar")),
+                    v @ (Val::Int(_) | Val::Int128(_) | Val::Ptr(_)) => Ok(Val::pair(d, v.as_scalar().unwrap())),
+                    Val::Pair(_) | Val::Mem(_) => Err(malformed("`aggregate_raw_ptr` metadata that is neither `()` nor one scalar")),
                 }
             }
             Intrinsic::PtrGuaranteedCmp => {
@@ -2389,8 +2579,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic::TypeIdVariants => {
                 let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_variants` argument"))?.0)?;
                 let ty = self.lookup_type_id_ty(tid)?;
-                let n: usize = match self.node(ty)? {
-                    PNode::Adt(k, _) => {
+                let n: usize = match reflected_fields(self.node(ty)?) {
+                    ReflectedFields::Adt(k) => {
                         let adt = self
                             .world
                             .adt(k)
@@ -2400,8 +2590,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             AdtKind::Struct | AdtKind::Union => 1,
                         }
                     }
-                    PNode::Tuple(_) | PNode::Record(..) => 1,
-                    _ => 0,
+                    ReflectedFields::Tuple(_) | ReflectedFields::Record(_) => 1,
+                    ReflectedFields::None => 0,
                 };
                 s(u128::try_from(n).unwrap_or(0))
             }
@@ -2409,8 +2599,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_fields` arguments"))?.0)?;
                 let ty = self.lookup_type_id_ty(tid)?;
                 let v_ix = usize::try_from(int(1)?).map_err(|_| malformed("`type_id_fields` variant index overflow"))?;
-                let n: u32 = match self.node(ty)? {
-                    PNode::Adt(k, _) => {
+                let n: u32 = match reflected_fields(self.node(ty)?) {
+                    ReflectedFields::Adt(k) => {
                         let adt = self
                             .world
                             .adt(k)
@@ -2422,13 +2612,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         }))?;
                         v.fields.len
                     }
-                    PNode::Tuple(l) | PNode::Record(_, l) => {
+                    ReflectedFields::Tuple(l) | ReflectedFields::Record(l) => {
                         if v_ix != 0 {
                             return Err(Stop::Refused(Refusal::OutOfBounds { offset: u64::try_from(v_ix).unwrap_or(u64::MAX), size: 1, len: 1 }));
                         }
                         l.len
                     }
-                    _ => {
+                    ReflectedFields::None => {
                         if v_ix != 0 {
                             return Err(Stop::Refused(Refusal::OutOfBounds { offset: u64::try_from(v_ix).unwrap_or(u64::MAX), size: 1, len: 1 }));
                         }
@@ -2442,8 +2632,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let base = self.lookup_type_id_ty(tid)?;
                 let variant = u32::try_from(int(1)?).map_err(|_| malformed("`type_id_field_representing_type` variant overflow"))?;
                 let field = u32::try_from(int(2)?).map_err(|_| malformed("`type_id_field_representing_type` field overflow"))?;
-                let field_count = match self.node(base)? {
-                    PNode::Adt(k, _) => {
+                let field_count = match reflected_fields(self.node(base)?) {
+                    ReflectedFields::Adt(k) => {
                         let adt = self
                             .world
                             .adt(k)
@@ -2456,13 +2646,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         }))?;
                         v.fields.len
                     }
-                    PNode::Tuple(l) | PNode::Record(_, l) => {
+                    ReflectedFields::Tuple(l) | ReflectedFields::Record(l) => {
                         if variant != 0 {
                             return Err(Stop::Refused(Refusal::OutOfBounds { offset: u64::from(variant), size: 1, len: 1 }));
                         }
                         l.len
                     }
-                    _ => return Err(Stop::Refused(Refusal::OutOfBounds { offset: u64::from(field), size: 1, len: 0 })),
+                    ReflectedFields::None => return Err(Stop::Refused(Refusal::OutOfBounds { offset: u64::from(field), size: 1, len: 0 })),
                 };
                 if field >= field_count {
                     return Err(Stop::Refused(Refusal::OutOfBounds {
@@ -2493,23 +2683,32 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let ty = self.lookup_type_id_ty(tid)?;
                 s(u128::from(matches!(self.node(ty)?, PNode::Int(_))))
             }
-            Intrinsic::TypeIdArrayLen => {
-                let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_array_len` argument"))?.0)?;
+            Intrinsic::TypeIdArrayLen | Intrinsic::TypeIdElementTy | Intrinsic::TypeIdPointsTo => {
+                let arg = vals.first().ok_or(malformed("missing type ID for an element, length or pointee query"))?;
+                let tid = self.read_type_id(arg.0)?;
                 let ty = self.lookup_type_id_ty(tid)?;
-                let len = match self.node(ty)? {
-                    PNode::Array(_, n) => u128::from(self.len(n)?),
-                    _ => 0,
+                let (len, elem, pointee) = match self.node(ty)? {
+                    PNode::Array(e, n) => (Some(n), Some(e), None),
+                    PNode::Slice(e) => (None, Some(e), None),
+                    PNode::Ref(_, p) | PNode::Ptr(_, p) => (None, None, Some(p)),
+                    PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+                    | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..)
+                    | PNode::Union(..) | PNode::OutRef(..) | PNode::Pat(..) | PNode::Adt(..)
+                    | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                    | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                    | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                    | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                    | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                    | PNode::ExAuto(..) | PNode::Foreign(..) => (None, None, None),
                 };
-                s(len)
-            }
-            Intrinsic::TypeIdElementTy => {
-                let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_element_ty` argument"))?.0)?;
-                let ty = self.lookup_type_id_ty(tid)?;
-                let elem = match self.node(ty)? {
-                    PNode::Array(elem, _) | PNode::Slice(elem) => Some(elem),
-                    _ => None,
-                };
-                self.build_option_type_id(rt, elem)
+                if i == Intrinsic::TypeIdArrayLen {
+                    s(match len {
+                        Some(n) => u128::from(self.len(n)?),
+                        None => 0,
+                    })
+                } else {
+                    self.build_option_type_id(rt, if i == Intrinsic::TypeIdElementTy { elem } else { pointee })
+                }
             }
             Intrinsic::TypeIdSizeOf => {
                 let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_size_of` argument"))?.0)?;
@@ -2520,15 +2719,6 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     let (sz, _) = self.size_align(ty)?;
                     self.build_option_val(rt, Some(Val::Int(sz)))
                 }
-            }
-            Intrinsic::TypeIdPointsTo => {
-                let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_points_to` argument"))?.0)?;
-                let ty = self.lookup_type_id_ty(tid)?;
-                let pointee = match self.node(ty)? {
-                    PNode::Ref(_, p) | PNode::Ptr(_, p) => Some(p),
-                    _ => None,
-                };
-                self.build_option_type_id(rt, pointee)
             }
             Intrinsic::TypeIdPointsMutably => {
                 let tid = self.read_type_id(vals.first().ok_or(malformed("`type_id_points_mutably` argument"))?.0)?;
@@ -2676,43 +2866,43 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Intrinsic::BlazeCodeId => {
                 let f = t0.ok_or(malformed("`blaze_code_id` with no type"))?;
-                let digest = match self.node(f)? {
+                let (owner, ordinal, args) = match self.node(f)? {
                     PNode::FnDef(item, args) => {
                         let (resolved_item, resolved_args) = self.resolve(item, args)?;
-                        let code_id = self.world.code_id(resolved_item);
-                        self.read_add(code_id);
-                        blaze_build::intrinsics::fn_code_id(
-                            code_id,
-                            None,
-                            resolved_args,
-                            self.ground.view(),
-                            self.alloc,
-                        )
-                        .map_err(|_| malformed("`blaze_code_id` arguments past the ground table"))?
+                        (resolved_item, None, resolved_args)
                     }
-                    PNode::Closure { owner, ordinal, args } => {
-                        let code_id = self.world.code_id(owner);
-                        self.read_add(code_id);
-                        blaze_build::intrinsics::fn_code_id(
-                            code_id,
-                            Some(ordinal),
-                            args,
-                            self.ground.view(),
-                            self.alloc,
-                        )
-                        .map_err(|_| malformed("`blaze_code_id` closure arguments past the ground table"))?
-                    }
+                    PNode::Closure { owner, ordinal, args } => (owner, Some(ordinal), args),
                     PNode::FnPtr(..) => {
                         return Err(unsupported(
                             "`blaze_code_id` requires a concrete function item or closure type, not a `fn` pointer",
                         ));
                     }
-                    _ => {
+                    PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+                    | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                    | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+                    | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::Future(..)
+                    | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+                    | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                    | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+                    | PNode::Foreign(..) => {
                         return Err(unsupported(
                             "`blaze_code_id` requires a concrete function item or closure type",
                         ));
                     }
                 };
+                if self.work.active.is_empty() {
+                    for frame in self.work.frames.iter() {
+                        let item = codes.list[frame.code as usize].item;
+                        *self.work.active.entry(item).or_insert(0) += 1;
+                    }
+                }
+                if self.work.active.contains_key(&owner) {
+                    return Err(unsupported("`blaze_code_id` requested the identity of an active constant"));
+                }
+                let dependencies = reflected_arguments(args, self.ground.view(), self.alloc)?;
+                let code = self.world.transitive_code_id(owner, &dependencies);
+                let digest = reflected_instance(code, ordinal, args, self.ground.view(), self.alloc)?;
+                self.read_add(code);
                 self.write_bytes32(digest, rt)
             }
             // `raw_eq::<T>(a, b)` ("Determines whether the raw bytes of the two values are
@@ -2721,9 +2911,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             // slice comparison with zero heap allocations.
             Intrinsic::RawEq | Intrinsic::CompareBytes => {
                 let (a, b) = (vals.first().ok_or(malformed("a byte comparison's arguments"))?.0, vals.get(1).ok_or(malformed("a byte comparison's arguments"))?.0);
-                let n = match i {
-                    Intrinsic::RawEq => self.size_align(t0.ok_or(malformed("`raw_eq` with no type"))?)?.0,
-                    _ => u64::try_from(int(2)?).map_err(|_| malformed("a `usize` past 64 bits"))?,
+                let n = if i == Intrinsic::RawEq {
+                    self.size_align(t0.ok_or(malformed("`raw_eq` with no type"))?)?.0
+                } else {
+                    u64::try_from(int(2)?).map_err(|_| malformed("a `usize` past 64 bits"))?
                 };
                 let (pa, pb) = (self.deref(a)?.ptr()?, self.deref(b)?.ptr()?);
                 self.ensure_loaded(pa.alloc)?;
@@ -2731,10 +2922,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let left = self.work.mem.read_bytes(pa, n)?;
                 let right = self.work.mem.read_bytes(pb, n)?;
                 let order = blaze_build::intrinsics::byte_order(left, right);
-                match i {
-                    Intrinsic::RawEq => s(u128::from(order == 0)),
-                    _ => s(u128::from(order as u32)),
-                }
+                if i == Intrinsic::RawEq { s(u128::from(order == 0)) } else { s(u128::from(order as u32)) }
             }
             // The pinned core (library/core/src/intrinsics/mod.rs): `read_via_copy::<T>(ptr)` is
             // the implementation detail of `core::ptr::read`, a bitwise copy of `*ptr` of type
@@ -2889,8 +3077,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn intrinsic_blaze_field_name(&mut self, t: PTy, raw_variant: u128, raw_field: u128) -> R<'a, Val> {
         let mut text = blaze_own::String::new_in(self.alloc);
         if let (Ok(v_idx), Ok(f_idx)) = (u32::try_from(raw_variant), u32::try_from(raw_field)) {
-            match self.ground.view().get(t).copied() {
-                Some(PNode::Adt(adt_key, _)) => {
+            match self.ground.view().get(t).copied().map(reflected_fields) {
+                Some(ReflectedFields::Adt(adt_key)) => {
                     self.read_add(self.world.code_id(adt_key));
                     let adt = self
                         .world
@@ -2910,12 +3098,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         }
                     }
                 }
-                Some(PNode::Tuple(l)) => {
+                Some(ReflectedFields::Tuple(l)) => {
                     if v_idx == 0 && f_idx < l.len {
                         push_decimal_u32(&mut text, f_idx);
                     }
                 }
-                _ => {}
+                None | Some(ReflectedFields::Record(_) | ReflectedFields::None) => {}
             }
         }
         self.static_str(text.as_bytes())
@@ -2927,7 +3115,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         };
 
         let mut work: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut seen_adts: Vec<PTy, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut seen = HashSet::new_in(self.alloc);
         let mut adts: Vec<ResolvedSchemaAdt, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut variants: Vec<ResolvedSchemaVariant, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut fields: Vec<FieldSchemaInfo, Alloc<'a>> = Vec::new_in(self.alloc);
@@ -2935,35 +3123,26 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
         work.push(root);
         while let Some(ty) = work.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
             steps = steps.saturating_add(1);
             if steps > MAX_TY_WALK {
-                break;
+                return Err(unsupported("type schema walk exceeded MAX_TY_WALK"));
             }
             let Some(node) = self.ground.view().get(ty).copied() else {
-                continue;
+                return Err(malformed("schema type past the ground table"));
             };
             match node {
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
-                    if let Ok(slice) = self.ground.view().list(l) {
-                        for &child in slice {
-                            work.push(child);
-                        }
-                    }
+                    work.extend_from_slice(self.ground.view().list(l).map_err(|_| malformed("schema fields past the ground table"))?);
                 }
                 PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) | PNode::ConstValue { ty: elem, .. } => {
                     work.push(elem);
                 }
                 PNode::Adt(adt_key, args_list) => {
-                    if seen_adts.contains(&ty) {
-                        continue;
-                    }
-                    seen_adts.push(ty);
                     self.read_add(self.world.code_id(adt_key));
-                    if let Ok(slice) = self.ground.view().list(args_list) {
-                        for &arg in slice {
-                            work.push(arg);
-                        }
-                    }
+                    work.extend_from_slice(self.ground.view().list(args_list).map_err(|_| malformed("schema arguments past the ground table"))?);
                     let (kind, variant_count, v_headers, f_names) = {
                         let adt = self
                             .world
@@ -3035,11 +3214,20 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         variants_len: variants.len() - variants_start,
                     });
                 }
-                _ => {}
+                PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+                | PNode::Never | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+                | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => {}
             }
         }
 
         let tys = self.ground.view();
+        // Every field and variant queries this table. Only move the headers,
+        // keeping their offsets into the two payload columns intact.
+        adts.sort_unstable_by_key(|entry| (entry.adt, tys.list(entry.args).ok()));
         let facts = ConstevalSchemaFacts {
             world: self.world,
             tys,
@@ -3180,9 +3368,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn field_name_str(&mut self, base: PTy, variant: u32, field: u32) -> R<'a, Val> {
         // The field's type first: a variant or field past `base`'s is refused by name.
         self.field_ty(base, variant, field)?;
-        let named = match self.node(base)? {
-            PNode::Tuple(_) => None,
-            PNode::Adt(key, _) => {
+        let named = match reflected_fields(self.node(base)?) {
+            ReflectedFields::Tuple(_) => None,
+            ReflectedFields::Adt(key) => {
                 let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
                 let v = adt.variants.get(variant as usize).ok_or(malformed("a variant past its ADT"))?;
                 match v.ctor {
@@ -3190,8 +3378,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     blaze_typeck::CtorKind::Braces | blaze_typeck::CtorKind::Unit => Some(key),
                 }
             }
-            PNode::Record(..) => return Err(unsupported("`field_representing_type_name` of a structural record's field")),
-            _ => return Err(malformed("a field name of a type with no fields")),
+            ReflectedFields::Record(_) => return Err(unsupported("`field_representing_type_name` of a structural record's field")),
+            ReflectedFields::None => return Err(malformed("a field name of a type with no fields")),
         };
         let Some(key) = named else {
             let mut digits = [0u8; 10];
@@ -3371,7 +3559,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             PNode::Ref(..) => Name::of("Reference"),
             PNode::Ptr(..) => Name::of("Pointer"),
             PNode::FnPtr(..) => Name::of("FnPtr"),
-            _ => Name::of("Other"),
+            PNode::Never | PNode::Record(..) | PNode::Union(..) | PNode::OutRef(..) | PNode::Pat(..)
+            | PNode::FnDef(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => Name::of("Other"),
         };
         let kind_ty = self.field_ty(rt, 0, 0)?;
         let kind_off = self.field_offset(rt, 0, 0)?;
@@ -3427,7 +3619,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 PNode::Float(FloatTy::F64) => f64::from_bits(x as u64) == f64::from_bits(y as u64),
                 PNode::Float(FloatTy::F32) => f32::from_bits(x as u32) == f32::from_bits(y as u32),
                 PNode::Float(f @ (FloatTy::F16 | FloatTy::F128)) => Format::of(f).compare(x, y) == Some(core::cmp::Ordering::Equal),
-                _ => x == y,
+                PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Str | PNode::Never
+                | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
+                | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..)
+                | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+                | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                | PNode::ExAuto(..) | PNode::Foreign(..) => x == y,
             });
         }
         Ok(match (a, b) {
@@ -3456,7 +3656,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             (Val::Mem(pa), Val::Mem(pb)) => self.same_byte_array(pa, pb, t)?,
             (Val::Zst, Val::Zst) => true,
-            _ => return Err(unsupported("a pattern compared with a value of this shape")),
+            (Val::Int(_) | Val::Int128(_), _)
+            | (Val::Pair(_), Val::Int(_) | Val::Int128(_) | Val::Ptr(_) | Val::Mem(_) | Val::Zst)
+            | (Val::Ptr(_), Val::Int(_) | Val::Int128(_) | Val::Pair(_) | Val::Mem(_) | Val::Zst)
+            | (Val::Mem(_), Val::Int(_) | Val::Int128(_) | Val::Pair(_) | Val::Ptr(_) | Val::Zst)
+            | (Val::Zst, Val::Int(_) | Val::Int128(_) | Val::Pair(_) | Val::Ptr(_) | Val::Mem(_)) => return Err(unsupported("a pattern compared with a value of this shape")),
         })
     }
 
@@ -3494,7 +3698,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let a = self.work.mem.get(p.alloc)?;
                 (a.live && a.origin == Origin::Data && a.len() == size && a.align_log2 >= align).then_some(p.alloc)
             }
-            _ => None,
+            Val::Mem(_) | Val::Int(_) | Val::Int128(_) | Val::Ptr(_) | Val::Pair(_) | Val::Zst => None,
         };
         let root = match whole {
             Some(id) => id,
@@ -3583,12 +3787,16 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             let a = allocs.get(i as usize).ok_or(malformed("a relocation to an allocation past the record"))?;
             let end = base.saturating_add(self.size_align(ty)?.0);
-            if !a.relocs.iter().any(|r| (base..end).contains(&u64::from(r.offset))) {
+            // intern preserves Memory::relocs' offset order. Locate the first slot
+            // once per part, even for arrays containing many pointer fields.
+            let first = a.relocs.partition_point(|r| u64::from(r.offset) < base);
+            let Some(r) = a.relocs.get(first) else { continue };
+            if u64::from(r.offset) >= end {
                 continue;
             }
             match self.node(ty)? {
                 PNode::Ref(m, p) | PNode::Ptr(m, p) => {
-                    let Some(r) = a.relocs.iter().find(|r| u64::from(r.offset) == base) else { continue };
+                    if u64::from(r.offset) != base { continue; }
                     let DataTarget::Local(j) = r.target else { continue };
                     let ju = j as usize;
                     let target = allocs.get(ju).ok_or(malformed("a relocation to an allocation past the record"))?;
@@ -3603,7 +3811,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             let len = word(&a.bytes, base + PTR)?;
                             let es = self.size_align(e)?.0;
                             let to = addend.saturating_add(len.saturating_mul(es));
-                            if es != 0 && target.relocs.iter().any(|r| (addend..to).contains(&u64::from(r.offset))) {
+                            let first = target.relocs.partition_point(|r| u64::from(r.offset) < addend);
+                            if es != 0 && target.relocs.get(first).is_some_and(|r| u64::from(r.offset) < to) {
                                 if len > MOST_PARTS as u64 {
                                     return Err(too_many());
                                 }
@@ -3613,8 +3822,22 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             }
                         }
                         PNode::Dynamic(_) => written[ju] = true,
-                        _ if layout::is_unsized(self.world, self.ground, p, self.alloc)? => written[ju] = true,
-                        _ => {
+                        PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+                        | PNode::Never | PNode::Tuple(..) | PNode::Record(..)
+                        | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+                        | PNode::Ptr(..) | PNode::Array(..) | PNode::Pat(..)
+                        | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+                        | PNode::Closure { .. } | PNode::Future(..)
+                        | PNode::Coroutine { .. } | PNode::Param(..)
+                        | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                        | PNode::Error | PNode::ConstValue { .. }
+                        | PNode::ConstParam(..) | PNode::ExTrait(..)
+                        | PNode::ExProj { .. } | PNode::ExAuto(..)
+                        | PNode::Foreign(..) => {
+                            if layout::is_unsized(self.world, self.ground, p, self.alloc)? {
+                                written[ju] = true;
+                                continue;
+                            }
                             written[ju] |= self.interior_mut(p)?;
                             todo.push((j, addend, p));
                         }
@@ -3679,7 +3902,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 PNode::Pat(e, _) => todo.push((i, base, e)),
                 // A closure's environment, a coroutine: the pointers they hold are typed by
                 // nothing here, so what they point to is written in place (below).
-                _ => {}
+                PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
+                | PNode::Never | PNode::OutRef(..) | PNode::Slice(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. }
+                | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+                | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => {}
             }
         }
         for (w, t) in written.iter_mut().zip(typed.iter()).skip(1) {
@@ -3740,9 +3969,9 @@ struct ConstevalSchemaFacts<'w, 'g, 's, W: ConstWorld> {
 impl<W: ConstWorld> ConstevalSchemaFacts<'_, '_, '_, W> {
     fn find_adt(&self, adt: ItemKey, args: &[PTy]) -> Result<&ResolvedSchemaAdt, blaze_build::schema_hash::SchemaHashError> {
         self.adts
-            .iter()
-            .find(|entry| entry.adt == adt && self.tys.list(entry.args).ok() == Some(args))
-            .ok_or(blaze_build::schema_hash::SchemaHashError::FactsFailed {
+            .binary_search_by_key(&(adt, Some(args)), |entry| (entry.adt, self.tys.list(entry.args).ok()))
+            .map(|i| &self.adts[i])
+            .map_err(|_| blaze_build::schema_hash::SchemaHashError::FactsFailed {
                 what: "ADT metadata not resolved for schema hash",
             })
     }
@@ -3843,7 +4072,7 @@ fn valid<'a>(s: Scalar, v: Valid) -> R<'a, ()> {
         (Scalar::Ptr(_), Valid::Num | Valid::Bool | Valid::Char) => Err(Stop::Refused(Refusal::PointerAsInt)),
         (Scalar::Int(x), Valid::Bool) if x > 1 => Err(Stop::Refused(Refusal::InvalidBool { value: x })),
         (Scalar::Int(x), Valid::Char) if u32::try_from(x).ok().and_then(char::from_u32).is_none() => Err(Stop::Refused(Refusal::InvalidChar { value: x })),
-        _ => Ok(()),
+        (Scalar::Int(_), Valid::Bool | Valid::Char | Valid::Num | Valid::Any) | (Scalar::Ptr(_), Valid::Any) => Ok(()),
     }
 }
 
