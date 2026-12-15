@@ -1672,11 +1672,14 @@ pub(crate) fn collect<'a>(
                     }
                     (code_targets.as_slice(), code_used.as_mut_slice(), &mut code_complete)
                 };
-                let Ok(tasks) = finished.answer.file_tasks(file_name, erased.handle()) else {
+                let task_alloc = erased.handle();
+                let result = with alloc = task_alloc { finished.answer.file_tasks(file_name) };
+                let Ok(tasks) = result else {
                     *complete = false;
                     continue;
                 };
-                for &task_name in tasks.iter() {
+                let tasks = crate::guarded::guard(tasks, task_alloc);
+                for &task_name in tasks.0.iter() {
                     if all_used(used) {
                         break;
                     }

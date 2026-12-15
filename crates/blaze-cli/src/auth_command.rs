@@ -632,16 +632,13 @@ mod tests {
                     }
                 }
             }
-            with_brand(|brand| {
-                let codec = BrandedAlloc::new(alloc, brand);
-                let resp = LinearGuard::new(
-                    encode_pull_batch_resp(items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, &codec)
-                        .map_err(RemoteCasClientError::Cas)?,
-                    |v| v.free(&codec),
-                );
-                out_buf.try_extend_from_slice(resp.as_slice())
-                    .map_err(|_| RemoteCasClientError::AllocFailure)
-            })
+            let resp = LinearGuard::new(
+                encode_pull_batch_resp(items.as_slice(), MAX_BATCH_PAYLOAD_BYTES)
+                    .map_err(RemoteCasClientError::Cas)?,
+                move |v: blaze_own::cap::Vec<u8>| v.drop_with(alloc),
+            );
+            out_buf.try_extend_from_slice(resp.as_slice())
+                .map_err(|_| RemoteCasClientError::AllocFailure)
         }
     }
 

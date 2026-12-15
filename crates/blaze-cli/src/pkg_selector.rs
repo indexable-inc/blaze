@@ -10,6 +10,7 @@
 use core::hash::BuildHasherDefault;
 
 use blaze_build_script::git::{self, FileKind, FileStat, GitFiles, LinkUnread, Question, Vcs};
+use blaze_build_script::guarded::GuardedString;
 use blaze_hash::FixedHasher;
 use blaze_hash::cap::Map;
 use blaze_ladder::Covariant;
@@ -862,10 +863,8 @@ impl<'a> CheckoutGitFiles<'a> {
     }
 }
 
-// The external GitFiles trait supplies allocator-parametric output buffers. Only this
-// adapter writes those buffers. The selector owns its results through capability guards.
 impl GitFiles for CheckoutGitFiles<'_> {
-    fn read(&mut self, rel: &str, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> bool {
+    fn read(&mut self, rel: &str, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Some(path) = Self::plain_path(rel) else {
             return false;
         };
@@ -895,7 +894,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
         }
     }
 
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> bool {
+    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Ok(count) = usize::try_from(len) else {
             return false;
         };
@@ -929,7 +928,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
         }
     }
 
-    fn read_link(&mut self, rel: &str, into: &mut blaze_own::Vec<u8, Alloc<'_>>) -> Result<(), LinkUnread> {
+    fn read_link(&mut self, rel: &str, into: &mut Vec<u8>) -> Result<(), LinkUnread> using alloc: Alloc<'_> {
         let Some(path) = Self::plain_path(rel) else {
             return Err(LinkUnread::NotALink);
         };
@@ -994,12 +993,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
         })
     }
 
-    fn list<'a>(
-        &mut self,
-        rel: &str,
-        alloc: Alloc<'a>,
-        into: &mut blaze_own::Vec<blaze_own::String<Alloc<'a>>, Alloc<'a>>,
-    ) {
+    fn list<'a>(&mut self, rel: &str, into: &mut Vec<GuardedString<'a>>) using alloc: Alloc<'a> {
         let trimmed = rel.trim_start_matches("./").trim_end_matches('/');
         let listed = if trimmed.is_empty() || trimmed == "." {
             match self.root.own_entries(self.cx) {
@@ -1025,7 +1019,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
         };
         let start = into.len();
         for i in 0..listed.len() {
-            into.push(blaze_own::String::from_str_in(listed.name(i), alloc));
+            into.push(GuardedString::from_str(listed.name(i)));
         }
         into[start..].sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     }
@@ -1047,13 +1041,9 @@ pub(crate) fn detect_changed_files<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Scratch<'a, Covariant<'a, String>>, CliError> {
     let mut files = CheckoutGitFiles::new(cx, root, frame);
-    let answer = git::answer(
-        Question::Status { untracked: true, all: true },
-        "",
-        Vcs::Served,
-        &mut files,
-        alloc,
-    );
+    let answer = with alloc = alloc {
+        git::answer(Question::Status { untracked: true, all: true }, "", Vcs::Served, &mut files)
+    };
     if let Some(io_err) = files.io_error {
         return Err(CliError::Fs(io_err));
     }

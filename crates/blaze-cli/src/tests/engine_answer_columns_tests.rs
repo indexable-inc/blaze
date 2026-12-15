@@ -91,22 +91,22 @@ fn each_column_costs_its_answer() {
     let file = answer.task(&small).expect("the small file is named");
 
     let before = answer.touched();
-    let plan = answer.file_tasks(file, alloc).expect("the plan reads");
+    let plan = crate::guarded::guard(with alloc = alloc { answer.file_tasks(file).expect("the plan reads") }, alloc);
     let plan_cost = cost(before, answer.touched());
     let before = answer.touched();
-    let owed = answer.owed(alloc).expect("the owed tasks read");
+    let owed = crate::guarded::guard(with alloc = alloc { answer.owed().expect("the owed tasks read") }, alloc);
     let owed_cost = cost(before, answer.touched());
     let before = answer.touched();
-    let owed_cells = answer.owed_cells(alloc).expect("the owed cells read");
+    let owed_cells = crate::guarded::guard(with alloc = alloc { answer.owed_cells().expect("the owed cells read") }, alloc);
     let cells_cost = cost(before, answer.touched());
     let before = answer.touched();
-    let findings = answer.with_findings(alloc).expect("the rows with findings read");
+    let findings = crate::guarded::guard(with alloc = alloc { answer.with_findings().expect("the rows with findings read") }, alloc);
     let findings_cost = cost(before, answer.touched());
     println!("2,000 rows, {total} B: plan of 25 {plan_cost:?}; 5 owed {owed_cost:?}; 3 owed cells {cells_cost:?}; 8 with findings {findings_cost:?}");
 
-    assert_eq!((plan.len(), owed.len(), owed_cells.len(), findings.len()), (25, 5, 3, 8), "each column holds what was put");
-    assert!(owed.iter().all(|planned| planned.file == small), "the owed tasks keep their plan");
-    assert!(findings.iter().all(|(_, n)| *n == 2), "each row with findings keeps its count");
+    assert_eq!((plan.0.len(), owed.0.len(), owed_cells.0.len(), findings.0.len()), (25, 5, 3, 8), "each column holds what was put");
+    assert!(owed.0.iter().all(|planned| planned.file == small), "the owed tasks keep their plan");
+    assert!(findings.0.iter().all(|(_, n)| *n == 2), "each row with findings keeps its count");
     assert_eq!((plan_cost.rows, cells_cost.rows), (0, 0), "a plan and the owed cells read no row");
     assert_eq!((owed_cost.rows, findings_cost.rows), (5, 8), "owed tasks and findings read one row each they answer");
     for (what, one) in [("plan", plan_cost), ("owed", owed_cost), ("owed cells", cells_cost), ("findings", findings_cost)] {
@@ -755,7 +755,7 @@ fn a_cut_commit_leaves_the_last_answer_whole() {
             assert_eq!(probe(&answer), asked_first, "cut {cut}: the first answer, whole");
         } else {
             assert!(serial > first, "cut {cut}: the first answer or the second, not {serial:?}");
-            owed_seen |= !answer.owed(alloc).expect("the owed tasks read").is_empty();
+            owed_seen |= !crate::guarded::guard(with alloc = alloc { answer.owed().expect("the owed tasks read") }, alloc).0.is_empty();
         }
         if cut == ops.len() {
             assert!(serial > first, "the whole write gives the second answer");

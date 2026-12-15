@@ -1739,7 +1739,7 @@ struct SysrootPar<'c> {
 }
 
 impl Par for SysrootPar<'_> {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut OwnVec<T, Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if par_workers <= 1 || n < 4 {
             out.reserve(n);
@@ -1802,7 +1802,7 @@ impl Par for SysrootPar<'_> {
         edition: blaze_surface::Edition,
         defaults: blaze_zir::Extensions,
         alloc: Alloc<'a>,
-        out: &mut OwnVec<blaze_zir::file_items::Outline<'a>, Alloc<'a>>,
+        out: &mut blaze_scope::GuardedVec<'a, blaze_zir::file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if files.len() < 2 || par_workers <= 1 {

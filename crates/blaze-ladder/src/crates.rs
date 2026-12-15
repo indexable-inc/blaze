@@ -494,7 +494,7 @@ impl ScratchSerial {
 
 impl Par for ScratchSerial {
     // blaze_scope::task::Par fixes the caller-owned output type, including its allocator.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 

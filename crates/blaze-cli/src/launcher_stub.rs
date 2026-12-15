@@ -307,10 +307,10 @@ pub(crate) fn inspect_macho_fast_resign(
 ///   and updates `LC_CODE_SIGNATURE.datasize`, `__LINKEDIT.filesize`, and `__LINKEDIT.vmsize`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn resign_macho_after_patch(
-    bytes: &mut blaze_own::Vec<u8, Alloc<'_>>,
+    bytes: &mut blaze_own::cap::Vec<u8>,
     slot_offset: usize,
     slot_len: usize,
-) -> Result<(), &'static str> {
+) -> Result<(), &'static str> using alloc: Alloc<'_> {
     const MH_MAGIC_64: u32 = 0xFEED_FACF;
     const LC_SEGMENT_64: u32 = 0x19;
     const LC_CODE_SIGNATURE: u32 = 0x1D;

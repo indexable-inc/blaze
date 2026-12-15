@@ -41,7 +41,7 @@
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{Alloc, cap::Vec};
 use blaze_scope::names::{Why as PathWhy, Written};
-use blaze_scope::task::to_path_marked;
+use blaze_scope::task::to_path_head;
 use blaze_surface::{DefKind, Namespace, PathKind};
 use blaze_typeck::ItemKey;
 
@@ -240,8 +240,8 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
         let krate_key = self.names.crate_key(krate).ok_or(Self::gap(row, UNRESOLVED))?;
         // A `$crate` (or an opaque `crate`) a macro wrote names the macro's crate, by its mark
         // (`Row::first_mark`): read as the names library reads a module's `use`.
-        let written = to_path_marked(abs, path.as_slice(), first_mark, krate_key, alloc);
-        let w = Written { kind: written.kind, segments: &written.segments };
+        let (kind, skip) = to_path_head(abs, path.as_slice(), first_mark, krate_key);
+        let w = Written { kind, segments: &path.as_slice()[skip..] };
         if row.name == GLOB {
             return self.glob(row, w, krate, at, out);
         }

@@ -899,7 +899,7 @@ fn written_trait<'n, S: NamesSource<'n>>(names: S, at: &super::index::ImplAt<'n>
     // A crate with no edition (over records: no items record, filed by the source) reads as a
     // header that does not read.
     let Some(edition) = names.edition_of(at.krate) else { return (None, false) };
-    let Ok(h) = blaze_zir::impl_header(at.header, edition, alloc) else { return (None, false) };
+    let Ok(h) = (with alloc = alloc { blaze_zir::impl_header(at.header, edition) }) else { return (None, false) };
     let blanket = h.trait_.is_some() && h.params.iter().any(|p| *p == h.self_ty);
     (h.trait_, blanket)
 }

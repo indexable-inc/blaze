@@ -464,7 +464,7 @@ impl<'a, 'c> Walker<'a, 'c> {
     fn body(&mut self, at: u32) -> Result<(), NestedRefusal<'a>> {
         let b = self.out.bodies[at as usize];
         let alloc = self.reading.alloc;
-        let nested = scan(b.text, alloc);
+        let nested = with alloc = alloc { scan(b.text) };
         if nested.end == NestedEnd::Unbalanced {
             return Err(self.unbalanced(at));
         }

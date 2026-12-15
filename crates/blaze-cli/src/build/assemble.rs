@@ -184,13 +184,10 @@ pub(super) fn materialize_positionless<'a, E: core::fmt::Display>(
     heap: &'static blaze_own::Heap,
 ) -> Result<RecordView<'a>, ExportCliError> {
     let scratch = heap.alloc();
-    let mut encoded = Vec::new_in(scratch);
-    let out = materialize_record_bytes(
-        bytes,
-        |item, site| source(ItemKey(item), site),
-        &mut encoded,
-        scratch,
-    )
+    let mut encoded = with alloc = scratch { crate::guarded::Scratch::new() };
+    let out = with alloc = scratch {
+        materialize_record_bytes(bytes, |item, site| source(ItemKey(item), site), &mut encoded)
+    }
     .map_err(|err| match err {
         MaterializeRecordError::Decode(why) => ExportCliError::Decode {
             symbol: symbol.0,
@@ -469,13 +466,10 @@ pub(super) fn materialize_positionless_shared<'a, E: core::fmt::Display>(
     scratch: Alloc<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<AssembledRecord<'a>, AssembleWorkerError> {
-    let mut encoded_tmp = Vec::new_in(scratch);
-    let out = materialize_record_bytes(
-        bytes,
-        |item, site| source(ItemKey(item), site),
-        &mut encoded_tmp,
-        scratch,
-    )
+    let mut encoded_tmp = with alloc = scratch { crate::guarded::Scratch::new() };
+    let out = with alloc = scratch {
+        materialize_record_bytes(bytes, |item, site| source(ItemKey(item), site), &mut encoded_tmp)
+    }
     .map_err(|err| match err {
         MaterializeRecordError::Decode(why) => AssembleWorkerError::Decode {
             symbol: symbol.0,

@@ -2855,8 +2855,8 @@ pub(crate) fn emit_stream_bundle_to_dir(
 
         // Also emit single-flight `BZBT01` framed boot stream (`<bin>-<target>.bzst01.boot`) for 0-RTT HTTP/3!
         let boot_wire = LinearGuard::new(
-            encode_boot_stream(&bundle, &[], &ba).map_err(StreamDriverError::Stream)?,
-            |v| v.free(&ba),
+            with alloc = alloc { encode_boot_stream(&bundle, &[]) }.map_err(StreamDriverError::Stream)?,
+            |v| v.drop_with(alloc),
         );
         out_dir
             .publish(cx, &boot_path, Content::bytes(boot_wire.as_slice()), Durable::No)
@@ -5567,16 +5567,11 @@ mod tests {
                 ),
                 |b| b.free(&alloc),
             );
+            let erased = blaze_own::Erased::new(&counting);
+            let att_json = br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#;
             let boot_wire = LinearGuard::new(
-                must_ok(
-                    encode_boot_stream(
-                        &bundle,
-                        br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#,
-                        &alloc,
-                    ),
-                    "encode bzbt01",
-                ),
-                |v| v.free(&alloc),
+                must_ok(with alloc = erased.handle() { encode_boot_stream(&bundle, att_json) }, "encode bzbt01"),
+                |v| v.drop_with(erased.handle()),
             );
 
             // 1. Feed 37 bytes at a time -> launches main() well BEFORE full stream EOF!
@@ -5622,7 +5617,6 @@ mod tests {
             assert_eq!(store.len(), 6);
 
             // 2. Flip 1 bit in the last payload byte -> MUST abort with SecurityRefusal!
-            let erased = blaze_own::Erased::new(&counting);
             let mut bad_wire = with alloc = erased.handle() { Scratch::new() };
             must_ok(with alloc = erased.handle() {
                 bad_wire.try_extend_from_slice(boot_wire.as_slice())

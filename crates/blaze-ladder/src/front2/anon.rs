@@ -550,9 +550,13 @@ impl Ask {
         self.head_owner.as_ref().map(|h| (h.owner, h.exp_text.as_ref().map(|text| text.as_str()), h.edits.as_slice()))
     }
 
-    pub(super) fn attach_marks(self, rows: &[(u32, TextMark)], alloc: Alloc<'static>) -> Self {
+    pub(super) fn attach_marks(self, rows: &[(u32, TextMark)], leading: u32, alloc: Alloc<'static>) -> Self {
         with alloc = alloc {
-            self.carry_marks(Covariant::new(CapVec::from_slice(rows), alloc))
+            let mut kept = Covariant::new(CapVec::from_slice(rows), alloc);
+            for (start, _) in kept.iter_mut() {
+                *start -= leading;
+            }
+            self.carry_marks(kept)
         }
     }
 
@@ -673,7 +677,7 @@ pub(super) fn file_parts_marks<'n>(
         return Ok(());
     }
     rows.0.sort_unstable_by_key(|&(at, _)| at);
-    let bytes = blaze_zir::body::mark_site::column_of_copy(decl, rows.0.as_slice(), alloc)?;
+    let bytes = with alloc = alloc { Covariant::new(blaze_zir::body::mark_site::column_of_copy(decl, rows.0.as_slice())?, alloc) };
     let frame = *columns.allocator();
     let (column, _) = OriginsRef::open(frame.alloc_slice_copy(&bytes))?;
     columns.insert(item, TextMarks { text: decl, column });
@@ -698,7 +702,7 @@ fn file_marks<'n>(
         }
         rows
     };
-    let bytes = blaze_zir::body::mark_site::column_of_copy(text, rows.0.as_slice(), alloc)?;
+    let bytes = with alloc = alloc { Covariant::new(blaze_zir::body::mark_site::column_of_copy(text, rows.0.as_slice())?, alloc) };
     let frame = *columns.allocator();
     let (column, _) = OriginsRef::open(frame.alloc_slice_copy(&bytes))?;
     columns.insert(item, TextMarks { text, column });
@@ -941,7 +945,7 @@ mod tests {
                     hygiene: 0,
                 },
             )];
-            ask.clone().attach_marks(&marks, blaze_own::testing::heap().alloc()).need
+            ask.clone().attach_marks(&marks, 0, blaze_own::testing::heap().alloc()).need
         };
         let left = key(0, 4);
         assert_eq!(left, key(0, 4), "identical semantic inputs share the value");
@@ -983,7 +987,7 @@ mod tests {
             hygiene: 0,
         };
         let marks = [(0, mark)];
-        assert_ne!(a_at_10.attach_marks(&marks, alloc).need, b_at_10.attach_marks(&marks, alloc).need, "marks preserve head owner distinction");
+        assert_ne!(a_at_10.attach_marks(&marks, 0, alloc).need, b_at_10.attach_marks(&marks, 0, alloc).need, "marks preserve head owner distinction");
         // Composed substitution edits map final offsets back to original offsets in either order.
         let first = [TextEdit { sub_start: 15, sub_end: 21, orig_start: 15, orig_end: 19 }];
         let second = [TextEdit { sub_start: 0, sub_end: 6, orig_start: 0, orig_end: 12 }];

@@ -1217,12 +1217,13 @@ mod tests {
             producer: None,
         };
 
-        let mut image = blaze_own::Vec::new_in(alloc);
-        let (_, maybe_slots) =
-            export_records_with_slots(&prog, Platform::MacosArm64, &mut image, alloc)
-                .expect("baseline Mach-O export with BLZSLT01 slots");
+        let mut image = with alloc = alloc { crate::guarded::Scratch::new() };
+        let (_, maybe_slots) = with alloc = alloc {
+            export_records_with_slots(&prog, Platform::MacosArm64, &mut image)
+        }.expect("baseline Mach-O export with BLZSLT01 slots");
         let baseline_slots = maybe_slots.expect("baseline SlotTable");
-        let encoded_slots = baseline_slots.encode(alloc).expect("encode BLZSLT01");
+        let encoded_slots = with alloc = alloc { baseline_slots.encode() }.expect("encode BLZSLT01");
+        let encoded_slots = blaze_ladder::Covariant::new(encoded_slots, alloc);
         let decoded_slots = SlotTable::decode(encoded_slots.as_slice(), alloc).expect("decode BLZSLT01");
 
         // Patch 1 dirty function (`helper_sym` v1 -> v2) while passing unchanged `main_sym` too.

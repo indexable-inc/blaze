@@ -430,19 +430,23 @@ pub fn each_static_named(entry: &[u8], mut each: impl FnMut(Symbol)) -> Result<(
                 |why| why,
             )?;
         }
-        _ => {
-            let view = super::EntryView::read(entry)?;
-            each_code_static_named(&view.record, &mut each);
-            view.each_vtable(
-                |_, datum| {
-                    each_datum_static_named(&datum, &mut each);
-                    Ok(())
-                },
-                |why| why,
-            )?;
-        }
+        Some(_) | None => super::EntryView::read(entry)?.each_static_named(each)?,
     }
     Ok(())
+}
+
+impl super::EntryView<'_> {
+    /// Include data targets contributed by the entry's vtables.
+    pub fn each_static_named(&self, mut each: impl FnMut(Symbol)) -> Result<(), EntryError> {
+        each_code_static_named(&self.record, &mut each);
+        self.each_vtable(
+            |_, datum| {
+                each_datum_static_named(&datum, &mut each);
+                Ok(())
+            },
+            |why| why,
+        )
+    }
 }
 
 /// Visits the data targets a sealed code record needs placed before publication.

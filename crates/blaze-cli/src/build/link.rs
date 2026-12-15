@@ -381,7 +381,7 @@ pub(super) struct LinkedExport {
     #[cfg(unix)]
     _output_lock: Option<OutputLock>,
     pub(super) slot_path: crate::guarded::Guarded<'static, blaze_own::cap::String>,
-    pub(super) next_slot_table_bytes: Option<Vec<u8, Alloc<'static>>>,
+    pub(super) next_slot_table_bytes: Option<blaze_ladder::Covariant<'static, blaze_own::cap::Vec<u8>>>,
     pub(super) exported: Exported,
     pub(super) link_times: ExportLinkTimes,
     pub(super) delta_report: DeltaLinkReport,
@@ -843,8 +843,9 @@ fn encode_slots(
     slots: &SlotTable<'_>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<Vec<u8, Alloc<'static>>, CliError> {
-    slots.encode(heap.alloc()).map_err(|why| {
+) -> Result<blaze_ladder::Covariant<'static, blaze_own::cap::Vec<u8>>, CliError> {
+    let alloc = heap.alloc();
+    with alloc = alloc { slots.encode() }.map(|bytes| blaze_ladder::Covariant::new(bytes, alloc)).map_err(|why| {
         box_err(
             ExportCliError::Decode {
                 symbol: [0; 32],
@@ -1228,7 +1229,7 @@ pub(super) enum IncrementalPatchAttempt<'a> {
         link_times: ExportLinkTimes,
         relocated_fns: usize,
         exported: Exported,
-        encoded_slots: Option<Vec<u8, Alloc<'a>>>,
+        encoded_slots: Option<blaze_ladder::Covariant<'a, blaze_own::cap::Vec<u8>>>,
         patched_fns: usize,
         total_fns: usize,
         touched_pages: usize,
@@ -2000,14 +2001,11 @@ pub(super) fn emit_bzov01_overlay_for_program(
         slots = batch.updated_slots;
     }
 
-    let overlay_bytes = blaze_export::encode_overlay(
-        platform,
-        slots.binary_uuid(),
-        slots.generation(),
-        overlay_entries.as_slice(),
-        alloc,
-    )
+    let overlay_bytes = with alloc = alloc {
+        blaze_export::encode_overlay(platform, slots.binary_uuid(), slots.generation(), overlay_entries.as_slice())
+    }
     .map_err(|err| decode_err("BZOV01 overlay encode", format_args!("{err}")))?;
+    let overlay_bytes = blaze_ladder::Covariant::new(overlay_bytes, alloc);
     ensure_output_parent_dir(cx, fs, overlay_out, heap)?;
     publish_slot_table(cx, fs, overlay_out, overlay_bytes.as_slice(), Durable::No, shared)
         .map_err(|e| e.into_cli_error(heap))?;

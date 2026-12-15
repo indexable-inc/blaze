@@ -115,7 +115,7 @@ pub struct FnFacts<'a> {
     pub export: Option<&'a str>,
     /// Its body in the checker's form, with its literals' texts. Read its type indices
     /// through [`FrontEnd::body_types`] at this function's row.
-    pub body: Option<(&'a TypeckBody<'static>, &'a LitTexts)>,
+    pub body: Option<(&'a TypeckBody, &'a LitTexts)>,
     pub const_fn: bool,
     /// A `where const` condition of its owner: evaluated at each selection, never on its own.
     pub condition: bool,

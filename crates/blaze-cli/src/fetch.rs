@@ -1327,7 +1327,7 @@ impl<'d, 'e, D: blaze_core::Driver> CoreCredentialProcess<'d, 'e, D> {
 }
 
 impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredentialProcess<'_, '_, D> {
-    fn run<'id>(
+    fn run(
         &mut self,
         program: &str,
         args: &[&str],
@@ -1335,8 +1335,7 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
         extra_env: &[(&str, &str)],
         timeout_ms: u64,
         max_output_bytes: usize,
-        alloc: &blaze_own::BrandedAlloc<'id, Alloc<'_>>,
-    ) -> Result<blaze_fetch::auth::ProcessOutput<'id>, blaze_fetch::auth::ProcessFailure> {
+    ) -> Result<blaze_fetch::auth::ProcessOutput, blaze_fetch::auth::ProcessFailure> using alloc: Alloc<'_> {
         use core::time::Duration;
 
         use blaze_core::wait::Deadline;
@@ -1418,10 +1417,10 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
                         match stderr.try_push_str(stderr_str) {
                             Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
                         }
-                        // The provider ABI owns and scrubs this branded buffer on teardown.
+                        // ProcessOutput scrubs stdout on teardown.
                         return Ok(ProcessOutput {
                             exit_code: code,
-                            stdout: blaze_own::UnmanagedVec::from_slice_in(alloc, exit.stdout.as_slice()),
+                            stdout: blaze_own::cap::Vec::from_slice(exit.stdout.as_slice()),
                             stderr,
                         });
                     }

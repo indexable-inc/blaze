@@ -3868,10 +3868,7 @@ fn verify_row_cached(
     if let Some(today) = answers.get(bytes) {
         return today == answer;
     }
-    if is_shared_verify_kind(kind)
-        && let Some(shared) = shared
-        && shared.get_verify_answer(bytes) == Some(answer)
-    {
+    if is_shared_verify_kind(kind) && shared.is_some_and(|front| front.get_verify_answer(bytes) == Some(answer)) {
         answers.keep(bytes, answer);
         return true;
     }
@@ -3886,15 +3883,12 @@ fn entry_read_rows(entry: &[u8]) -> Result<ReadRows<'_>, EntryError> {
     }
 }
 
-/// Checks a full entry or LIR stub against shared answers using borrowed question bytes.
-pub fn entry_or_stub_reads_all_in_shared(entry: &[u8], shared: &SharedLazyFront) -> bool {
-    entry_read_rows(entry).is_ok_and(|mut rows| {
-        rows.all(|row| {
-            row.is_ok_and(|(question, answer)| {
-                reads::valid_question_head(question).is_ok_and(is_shared_verify_kind)
-                    && shared.get_verify_answer(question) == Some(answer)
-            })
-        })
+/// Check already decoded rows without reopening the enclosing code record.
+pub fn reads_all_in_shared(mut rows: ReadRows<'_>, shared: &SharedLazyFront) -> bool {
+    rows.all(|row| {
+        let (question, answer) = row.expect("entry and LIR readers checked the complete read list");
+        reads::valid_question_head(question).is_ok_and(is_shared_verify_kind)
+            && shared.get_verify_answer(question) == Some(answer)
     })
 }
 
@@ -3910,10 +3904,21 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
     tabled: ItemKey,
     entry: &[u8],
 ) -> Result<Verdict, RunError> {
+    verify_instance_rows(program, typing, state, checks, tabled, entry_read_rows(entry))
+}
+
+fn verify_instance_rows<'n, T: Typing<RecordsProgram<'n>>>(
+    program: &mut RecordsProgram<'n>,
+    typing: &mut T,
+    state: &mut MakerState,
+    checks: &mut CheckCount,
+    tabled: ItemKey,
+    rows: Result<ReadRows<'_>, EntryError>,
+) -> Result<Verdict, RunError> {
     let MakerState { core, fn_frame } = state;
     let fn_guard = ResetOnDrop(fn_frame);
     let fn_erased = blaze_own::Erased::new(&*fn_guard.0);
-    verify_instance_in(program, typing, core, checks, tabled, entry, fn_erased.handle())
+    verify_instance_in(program, typing, core, checks, tabled, rows, fn_erased.handle())
 }
 
 fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
@@ -3922,11 +3927,10 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
     core: &mut MakerCore,
     checks: &mut CheckCount,
     tabled: ItemKey,
-    entry: &[u8],
+    mut parsed: Result<ReadRows<'_>, EntryError>,
     fn_alloc: Alloc<'_>,
 ) -> Result<Verdict, RunError> {
     let shared = program.shared_front();
-    let mut parsed = entry_read_rows(entry);
     if let Ok(rows) = &mut parsed {
         loop {
             let mut next = rows.clone();
@@ -3963,16 +3967,23 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
         // `const_eval_select!` -> `runtime`, `thread_local!`) are filed in O(1) from `tabled`'s
         // body instead of scanning the crate (`ensure_local_index`) or returning `NotFound` ->
         // false `Verdict::Stale`.
-        if let Some(q_name) = bytes.get(9..) {
-            let crate_prefix = tabled.0 >> 64;
-            let _ = crate::body_ids::each_item(q_name, |k| {
-                if crate::front2::program::lazy::typed::is_local(k) && (k.0 >> 64) == crate_prefix && k != tabled {
-                    program.prepare_local_read(k, &[tabled]);
-                }
-            });
-        }
-        // A row of no kind: `verify_today` refuses it by name below.
-        let Some(kind) = bytes.first().copied().and_then(ReadKind::of) else { continue };
+        let kind = reads::valid_question_head(bytes).map_err(|e| refused(&*program, CodeRecordError::Reads(e)))?;
+        let crate_prefix = tabled.0 >> 64;
+        crate::body_ids::each_item(&bytes[9..], |k| {
+            if crate::front2::program::lazy::typed::is_local(k) && (k.0 >> 64) == crate_prefix && k != tabled {
+                program.prepare_local_read(k, &[tabled]);
+            }
+        }).map_err(|error| {
+            use crate::body_ids::NameError;
+            use crate::symbols::SymbolError;
+            let why = match error {
+                NameError::Truncated { at } => SymbolError::Truncated { at },
+                NameError::Tag { tag, at } => SymbolError::UnknownTag { tag, at },
+                NameError::Ref { at } => SymbolError::Ref { at },
+                NameError::Trailing { at } => SymbolError::Trailing { at },
+            };
+            refused(&*program, CodeRecordError::Reads(ReadsError::Symbol { kind, item: tabled, why }))
+        })?;
         match kind {
             ReadKind::Laid | ReadKind::CoroutineState | ReadKind::CoroutineNiche
             | ReadKind::Abi
@@ -3993,7 +4004,7 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
             | ReadKind::Const
             | ReadKind::ConstBlock
             | ReadKind::Promoted => {}
-            _ => continue,
+            ReadKind::Adt | ReadKind::Repr | ReadKind::Discriminant | ReadKind::ValidRange => continue,
         }
         let (kind, extra, item, list) = reads::question(bytes, &mut core.work.ground, fn_alloc).map_err(|e| refused(&*program, CodeRecordError::Reads(e)))?;
         let stale = Verdict::Stale { kind, item };
@@ -4084,12 +4095,13 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
                 let Some(expr) = expr else {
                     return Err(refused(&*program, CodeRecordError::Reads(ReadsError::Question)));
                 };
-                match kind {
-                    ReadKind::ConstBlock => ConstNeed::Block { owner: item, block: expr },
-                    _ => ConstNeed::Promoted { owner: item, borrow: expr },
+                if kind == ReadKind::ConstBlock {
+                    ConstNeed::Block { owner: item, block: expr }
+                } else {
+                    ConstNeed::Promoted { owner: item, borrow: expr }
                 }
             }
-            _ => continue,
+            ReadKind::Adt | ReadKind::Repr | ReadKind::Discriminant | ReadKind::ValidRange => continue,
         };
         let args = core.work.ground.view().list(list).map_err(|_| refused(&*program, CodeRecordError::Reads(ReadsError::Question)))?;
         core.work.needs.push(need, args).map_err(|error| RunError::Build { function: program.function(i).named(), error, range: None })?;
@@ -5191,7 +5203,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
 
 /// build_from's mapping of a build error to the run's refusal, by the body's ranges (a ctor's
 /// fn has no body, so no range).
-fn build_refusal<P: FrontEnd>(program: &P, function: Named, body: Option<&blaze_typeck::zir::TypeckBody<'static>>, error: BuildError) -> RunError {
+fn build_refusal<P: FrontEnd>(program: &P, function: Named, body: Option<&blaze_typeck::zir::TypeckBody>, error: BuildError) -> RunError {
     let ranges = |all: &[blaze_typeck::Range], i: u32| all.get(i as usize).copied();
     let range = match error {
         BuildError::Unsupported { expr, .. }
@@ -7221,17 +7233,19 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
         }
     };
 
-    let raw_args = match core.work.ground.view().list(instance.args) {
-        Ok(list) => with alloc = fn_alloc { Covariant::new(CapVec::from_slice(list), fn_alloc) },
-        Err(_) => return Ok(PolyReusePlan::Direct { count_unique: true }),
-    };
+    let args = core.work.ground.view().list(instance.args).map_err(|_| RunError::Poly {
+        function: program.function(i).named(),
+        error: crate::front2::poly_canon::PolyError::TyList(instance.args),
+    })?;
+    let raw_args = with alloc = fn_alloc { Covariant::new(CapVec::from_slice(args), fn_alloc) };
     if raw_args.len() != usage.len() {
         return Ok(PolyReusePlan::Direct { count_unique: true });
     }
 
     for &dep in deps.iter() {
-        if program.fn_index(dep).is_none() {
-            let _ = program.head_row(dep)?;
+        if program.fn_index(dep).is_none() && program.head_row(dep)?.is_none() {
+            // A missing dependency cannot contribute its body digest to the read list.
+            return Ok(PolyReusePlan::Direct { count_unique: true });
         }
     }
 
@@ -7261,16 +7275,20 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
         let canon_inst = match round {
             Ok(Some(canonical)) => canonical,
             Ok(None) => return Ok(PolyReusePlan::Direct { count_unique: true }),
+            Err(err @ RunError::Poly { .. }) | Err(err @ RunError::Build { error: BuildError::Malformed { .. }, .. }) => {
+                return Err(err);
+            }
             Err(err) => {
-                if let Some((opaque, owner)) = unchecked_owner_of(&err)
-                    && owner_needs_check(&*program, core, opaque, owner)
-                {
-                    if let Some(o) = opaque
-                        && program.opaque_head(o)?
-                        && let Some(Ok(definer)) = program.opaque_definer(o)
-                    {
-                        core.ensure(program, typing, definer, checks, fn_alloc)?;
-                        continue;
+                let pending = unchecked_owner_of(&err)
+                    .filter(|&(opaque, owner)| owner_needs_check(&*program, core, opaque, owner));
+                if let Some((opaque, owner)) = pending {
+                    if let Some(o) = opaque {
+                        if program.opaque_head(o)? {
+                            if let Some(Ok(definer)) = program.opaque_definer(o) {
+                                core.ensure(program, typing, definer, checks, fn_alloc)?;
+                                continue;
+                            }
+                        }
                     }
                     if opaque != Some(owner) {
                         core.ensure(program, typing, owner, checks, fn_alloc)?;
@@ -7283,9 +7301,8 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
                 return Ok(PolyReusePlan::Direct { count_unique: true });
             }
         };
-        let Ok(extra_reads) = core.work.ref_reads.seal(&mut core.work.ground, fn_alloc) else {
-            return Ok(PolyReusePlan::Direct { count_unique: true });
-        };
+        let extra_reads = core.work.ref_reads.seal(&mut core.work.ground, fn_alloc)
+            .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error: CodeRecordError::Reads(error) })?;
         break (canon_inst, extra_reads);
     };
 
@@ -7315,17 +7332,19 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
             if core.work.poly_entries.get().0.get(&cache_key).is_some_and(|entry| entry.shape == shape) {
                 return Ok(PolyReusePlan::Hit { entry: PolyCodeHit::Local(cache_key), extra_reads });
             }
-            let mut shared_keys = None;
-            if let Some(shared) = program.shared_front()
-                && let Some(builder) = core.work.builder_meta
-                && let Some(check_digest) = core.work.checked_body_digest.or_else(|| {
+            let inputs = program.shared_front().zip(core.work.builder_meta).and_then(|(shared, builder)| {
+                let check_digest = core.work.checked_body_digest.or_else(|| {
                     core.checked.as_slice().get(i).and_then(Option::as_ref)
                         .and_then(|checked| program.body_reads(i, checked)).map(|reads| reads.0)
-                })
-                && let Ok(Some(text)) = cached_poly_body_text_digest(
+                })?;
+                Some((shared, builder, check_digest))
+            });
+            let shared_keys = if let Some((shared, builder, check_digest)) = inputs {
+                let Some(text) = cached_poly_body_text_digest(
                     program, &core.work.query_cache, tabled, i, fn_alloc,
-                )
-            {
+                ).map_err(|error| RunError::Poly { function: program.function(i).named(), error })? else {
+                    return Ok(PolyReusePlan::MissAndCache { cache_key, shape, shared_keys: None, rep_instance, extra_reads });
+                };
                 // Older entries could name an address-taken callee by its erased instance.
                 let mut body = blaze_ids::Hasher::new("blaze-ladder poly body 2");
                 body.id(&text).id(&check_digest);
@@ -7355,28 +7374,30 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
                 } else {
                     None
                 };
-                if let Some(loaded) = backing
-                    && matches!(verify_instance_in(program, typing, core, checks, tabled, loaded.bytes.as_slice(), fn_alloc)?, Verdict::Holds)
-                {
+                if let Some(loaded) = backing {
                     let bytes = loaded.bytes;
-                    let entry = {
-                        let view = EntryView::read(bytes.as_slice()).map_err(|error| RunError::CodeRecord {
-                            function: program.function(i).named(), error: CodeRecordError::Entry(error),
-                        })?;
+                    let view = EntryView::read(bytes.as_slice()).map_err(|error| RunError::CodeRecord {
+                        function: program.function(i).named(), error: CodeRecordError::Entry(error),
+                    })?;
+                    let verdict = verify_instance_in(program, typing, core, checks, tabled, Ok(view.reads()), fn_alloc)?;
+                    if matches!(verdict, Verdict::Holds) {
                         let prefix = &bytes.as_slice()[..bytes.len() - view.read_trailer_len()];
                         let artifact = PolyCanonicalArtifact::Retain {
                             key: code_key,
                             target: loaded.target,
                             bytes: bytes.clone(),
                         };
-                        build_shared_poly_entry(prefix, view.reads().flatten(), None, Some(artifact), shared.alloc())
-                    };
-                    let entry = std::sync::Arc::new_in(entry, shared.alloc());
-                    shared.put_poly_code_handle(shared_key, entry.clone());
-                    return Ok(PolyReusePlan::Hit { entry: PolyCodeHit::Shared(entry), extra_reads });
+                        let reads = view.reads().map(|row| row.expect("EntryView checked the complete read list"));
+                        let entry = build_shared_poly_entry(prefix, reads, None, Some(artifact), shared.alloc());
+                        let entry = std::sync::Arc::new_in(entry, shared.alloc());
+                        shared.put_poly_code_handle(shared_key, entry.clone());
+                        return Ok(PolyReusePlan::Hit { entry: PolyCodeHit::Shared(entry), extra_reads });
+                    }
                 }
-                shared_keys = Some((shared_key, code_key));
-            }
+                Some((shared_key, code_key))
+            } else {
+                None
+            };
             Ok(PolyReusePlan::MissAndCache { cache_key, shape, shared_keys, rep_instance, extra_reads })
         }
     }
@@ -9346,6 +9367,21 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Make for Maker<'n, G, T> {
     /// A found entry asked again ([`verify_instance`]) over the program, made here as on a
     /// first miss; as `make`, a verdict over an unanswered question is void.
     fn verify(&mut self, tabled: ItemKey, _name: &[u8], entry: &[u8]) -> Result<Option<Verdict>, RunError> {
+        self.verify_entry(tabled, entry, None)
+    }
+
+    fn verify_pinned(
+        &mut self, _key: CodeKey, _under: CodeKey, tabled: ItemKey, _name: &[u8], entry: &[u8],
+        proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
+    ) -> Result<Option<Verdict>, RunError> {
+        self.verify_entry(tabled, entry, proof)
+    }
+}
+
+impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
+    fn verify_entry(
+        &mut self, tabled: ItemKey, entry: &[u8], proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
+    ) -> Result<Option<Verdict>, RunError> {
         if let Some(void) = self.void(tabled) {
             return Err(void);
         }
@@ -9353,7 +9389,13 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Make for Maker<'n, G, T> {
         let Some((program, state)) = self.made.as_mut() else {
             return Err(RunError::OneBody { key: tabled, why: "the maker's program was not made (make_one.rs `Maker::verify`)" });
         };
-        let verdict = verify_instance(program, &mut self.typing, state, &mut self.checks, tabled, entry);
+        let verdict = match proof {
+            Some(proof) => {
+                let rows = EntryView::read_pinned(entry, Some(proof)).map(|view| view.reads());
+                verify_instance_rows(program, &mut self.typing, state, &mut self.checks, tabled, rows)
+            }
+            None => verify_instance(program, &mut self.typing, state, &mut self.checks, tabled, entry),
+        };
         if let Some(void) = self.void(tabled) {
             return Err(void);
         }

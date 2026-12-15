@@ -343,6 +343,13 @@ where
     ) -> Result<Option<Verdict>, Self::Error> {
         self.inner.verify_keyed(key, under, tabled, name, entry)
     }
+
+    fn verify_pinned(
+        &mut self, key: CodeKey, under: CodeKey, tabled: ItemKey, name: &[u8], entry: &[u8],
+        proof: Option<blaze_tier::record::VerifiedRecordBytes<'_>>,
+    ) -> Result<Option<Verdict>, Self::Error> {
+        self.inner.verify_pinned(key, under, tabled, name, entry, proof)
+    }
 }
 
 // ---------------------------------------------------------------------------

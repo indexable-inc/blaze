@@ -682,7 +682,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn has_feature(self, krate: usize, name: &str) -> Option<bool> {
-        self.crates().get(krate).map(|c| c.crate_root.features.binary_search(&name).is_ok())
+        self.crates().get(krate).map(|c| c.crate_root.as_ref().features.binary_search(&name).is_ok())
     }
 
     fn linked<'a>(self, roots: &[usize], alloc: Alloc<'a>) -> Option<Result<super::linked::Linked<'a>, super::linked::RootsError>> {
@@ -2041,13 +2041,13 @@ impl<'n> Records<'n> {
     }
 
     /// [`NamesSource::traits_in_scope`] with every cell consulted put in `sink`.
-    pub fn traits_in_scope_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]> + use<'b>, PathError> {
+    pub fn traits_in_scope_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<blaze_scope::GuardedVec<'b, ItemKey>, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
         names::traits_in_scope::<&'n str, _>(&logged, module, alloc)
     }
 
     /// [`NamesSource::traits_exported`] with every cell consulted put in `sink`.
-    pub fn traits_exported_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]> + use<'b>, PathError> {
+    pub fn traits_exported_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<blaze_scope::GuardedVec<'b, ItemKey>, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
         names::traits_exported::<&'n str, _>(&logged, module, alloc)
     }

@@ -351,6 +351,7 @@ impl BootImageOutcome {
 pub(crate) enum BootImagePublishOutcome {
     #[default]
     Skipped,
+    SkippedSmallDelta,
     Unchanged,
     Published,
     Declined,
@@ -360,6 +361,7 @@ impl BootImagePublishOutcome {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Skipped => "skipped",
+            Self::SkippedSmallDelta => "skipped_small_delta",
             Self::Unchanged => "unchanged",
             Self::Published => "published",
             Self::Declined => "declined",
@@ -446,6 +448,7 @@ pub(crate) enum BootImageError {
     Cas(LentError),
     Path(PathError),
     Fs(FsError),
+    StageCleanup { publish: Option<FsError>, cleanup: WalkError<core::convert::Infallible> },
 }
 
 impl fmt::Display for BootImageError {
@@ -479,6 +482,12 @@ impl fmt::Display for BootImageError {
             BootImageError::Cas(why) => write!(f, "BZEX01 CAS store: {why}"),
             BootImageError::Path(why) => write!(f, "BZEX01 path: {why}"),
             BootImageError::Fs(why) => write!(f, "BZEX01 fs: {why}"),
+            BootImageError::StageCleanup { publish, cleanup } => {
+                if let Some(why) = publish {
+                    write!(f, "BZEX01 publication failed ({why}). ")?;
+                }
+                write!(f, "BZEX01 staging cleanup failed ({cleanup})")
+            }
         }
     }
 }
@@ -529,9 +538,30 @@ pub(crate) struct OptOverride<'a> {
     /// Callees whose exact baseline keys the selected BZSI manifest proved
     /// in this list. A projection of the list must still contain them all.
     pub(crate) inlined: &'a [([u8; 32], [u8; 32])],
-    pub(crate) record_id: [u8; 32],
-    pub(crate) code_bytes: &'a [u8],
+    record_id: [u8; 32],
+    code_bytes: blaze_tier::record::VerifiedRecordBytes<'a>,
     pub(crate) values: &'a [u8],
+}
+
+impl<'a> OptOverride<'a> {
+    /// The wire ID covers the entire record and differs from its trailing digest.
+    /// Bind it to the proof once, before projecting the override into either image.
+    pub(crate) fn new(
+        baseline: Row,
+        inlined: &'a [([u8; 32], [u8; 32])],
+        code_bytes: blaze_tier::record::VerifiedRecordBytes<'a>,
+        values: &'a [u8],
+    ) -> Self {
+        Self { baseline, inlined, record_id: blaze_blake3::hash(code_bytes.bytes()), code_bytes, values }
+    }
+
+    pub(crate) fn record_id(&self) -> [u8; 32] {
+        self.record_id
+    }
+
+    pub(crate) fn code(&self) -> blaze_tier::record::VerifiedRecordBytes<'a> {
+        self.code_bytes
+    }
 }
 
 /// One pre-resolved function group input for sans-IO [`build_image`].
@@ -540,6 +570,7 @@ pub(crate) struct GroupInput<'a> {
     pub(crate) symbol: [u8; 32],
     pub(crate) record_id: [u8; 32],
     pub(crate) code_bytes: &'a [u8],
+    pub(crate) proof: Option<blaze_tier::record::VerifiedRecordBytes<'a>>,
     pub(crate) values: &'a [u8],
     pub(crate) datums: &'a [DatumInput<'a>],
     pub(crate) names_tls_desc: bool,
@@ -744,7 +775,12 @@ fn build_image_with_cx(
     // 1. Decode in parallel, retaining first occurrence order for shared datums.
     let decoded = image_rows(groups.len(), alloc, workers, |gi, _| {
         let g = &groups[gi];
-        Ok(read_record(g.code_bytes).map(|view| {
+        let record = match g.proof {
+            Some(proof) if core::ptr::eq(proof.bytes(), g.code_bytes) => blaze_tier::record::read_preverified(proof),
+            Some(_) => Err(FormError::Digest),
+            None => read_record(g.code_bytes),
+        };
+        Ok(record.map(|view| {
             let tls = g.names_tls_desc || (0..view.targets()).any(|i| {
                 let target = view.target(i);
                 target.space == Space::Tls || target.symbol.0 == tls_desc_sym
@@ -1821,6 +1857,7 @@ struct StagedGroup<'a, 's> {
     record_id: [u8; 32],
     code_bytes: &'s [u8],
     entry: &'s [u8],
+    proof: Option<blaze_tier::record::VerifiedRecordBytes<'s>>,
     values: Scratch<'a, u8>,
     datums: Scratch<'a, ([u8; 32], Scratch<'a, u8>)>,
     names_tls_desc: bool,
@@ -1894,7 +1931,7 @@ where
         let mut datums = with alloc = alloc { Scratch::with_capacity(data.len()) };
         let mut missing = if standing(|sym| available.contains_key(sym), data.clone(), named.clone(), alloc) {
             crate::run_bytes::admit_code(code, front, store, |bytes, _, entry| {
-                baseline = Some((bytes, entry));
+                baseline = Some((bytes, entry.bytes(), entry.proof()));
                 Ok(())
             }).map_err(BootImageError::admission)?
         } else {
@@ -1920,7 +1957,7 @@ where
             result.first_omission.get_or_insert(reason);
             continue;
         }
-        let (code_bytes, entry) = baseline.ok_or(BootImageError::BadSection { what: "admitted code without entry" })?;
+        let (code_bytes, entry, proof) = baseline.ok_or(BootImageError::BadSection { what: "admitted code without entry" })?;
         for (symbol, _) in datums.iter() {
             available.insert(*symbol, ());
         }
@@ -1942,6 +1979,7 @@ where
                 record_id: code.record.0,
                 code_bytes,
                 entry,
+                proof,
                 values,
                 datums,
                 names_tls_desc: named.any(|s| s.0 == descriptor),
@@ -1974,6 +2012,7 @@ where
             symbol: sg.symbol,
             record_id: sg.record_id,
             code_bytes: sg.code_bytes,
+            proof: sg.proof,
             values: sg.values.as_slice(),
             datums,
             names_tls_desc: sg.names_tls_desc,
@@ -1981,19 +2020,17 @@ where
         };
         // The next walk can reconstruct a cold edge from this exact baseline.
         // A declaration introduced by optimized code alone is insufficient.
-        if let Some(promoted) = opt.and_then(|map| map.get(&sg.symbol))
-            && symbols.get(&sg.symbol) == Some(&promoted.baseline)
-            && promoted.inlined.iter().all(|(s, key)| symbols.get(s).is_some_and(|r| r.key.0.0 == *key))
-        {
-            if blaze_blake3::hash(promoted.code_bytes) != promoted.record_id {
-                return Err(BootImageError::DigestMismatch);
-            }
-            let view = read_record(promoted.code_bytes)
+        let promoted = opt.and_then(|map| map.get(&sg.symbol)).filter(|promoted| {
+            symbols.get(&sg.symbol) == Some(&promoted.baseline)
+                && promoted.inlined.iter().all(|(s, key)| symbols.get(s).is_some_and(|r| r.key.0.0 == *key))
+        });
+        if let Some(promoted) = promoted {
+            let view = blaze_tier::record::read_preverified(promoted.code_bytes)
                 .map_err(|why| BootImageError::DecodeCode { symbol: sg.symbol, why })?;
             let cold = if crate::run_parent::opt_functions_known(&view, |target| symbols.contains_key(&target.0)) {
                 None
             } else {
-                Some(crate::run_bytes::baseline_functions(front, sg.symbol, sg.entry, alloc)
+                Some(crate::run_bytes::staged_functions(front, sg.symbol, sg.entry, sg.proof, alloc)
                     .map_err(BootImageError::admission)?)
             };
             if let Some(names_tls_desc) = admitted_opt(
@@ -2002,7 +2039,8 @@ where
                 &available,
             )? {
                 input.record_id = promoted.record_id;
-                input.code_bytes = promoted.code_bytes;
+                input.code_bytes = promoted.code_bytes.bytes();
+                input.proof = Some(promoted.code_bytes);
                 input.values = promoted.values;
                 input.slot_flags = SLOT_FLAG_OPT;
                 input.names_tls_desc |= names_tls_desc;
@@ -2028,7 +2066,7 @@ pub(crate) fn admitted_opt(
 ) -> Result<Option<bool>, BootImageError> {
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     let mut names_tls_desc = false;
-    let Some(view) = crate::run_parent::opt_publication(
+    let Some(view) = crate::run_parent::opt_publication_verified(
         promoted.code_bytes,
         function_known,
         |target| available.contains_key(&target.0),
@@ -2177,6 +2215,9 @@ pub(crate) fn save_record<D: Driver>(
     let manifest = CasKey(ContentId(ManifestHeader::parse(&header)
         .map_err(BootImageError::Manifest)?.root));
     let tag = ReservedTag::Image.tag();
+    // The command commits the image, its pointer and its roots together. Keep
+    // that commit durable even when this store opened for derived caches.
+    lent.set_commit_durability(blaze_cas::plain::CommitDurability::Full);
     lent.put(&backing, Namespace::LOCAL, tag, bytes).map_err(BootImageError::Cas)?;
     lent.put_parts(&manifest, Namespace::LOCAL, tag, &[&header, contract, &table]).map_err(BootImageError::Cas)?;
     lent.point(tag, &ptr, &manifest).map_err(BootImageError::Cas)?;
@@ -2226,6 +2267,9 @@ pub(crate) fn load_bin_frontier<'m, D: Driver>(
     let Some(held) = lent.get(&frec).map_err(BootImageError::Cas)? else {
         return Ok(None);
     };
+    if held.tag != tag || CasKey(ContentId::of(BIN_FRONTIER_REC_DOMAIN, held.bytes)) != frec {
+        return Err(BootImageError::DigestMismatch);
+    }
     Ok(Some((ptr, frec, held.bytes)))
 }
 
@@ -2288,24 +2332,28 @@ fn publish_record(
     })?;
     let staged = stage.path().join(path);
     let published = (|| {
-        // Windows needs a writable handle for its barrier. If a crash loses the
-        // mode change, mapped_record refuses the writable inode on the next run.
-        dir.publish(cx, &staged, Content::bytes(bytes), Durable::Barrier)?;
-        dir.set_mode(cx, &staged, READ_ONLY, Durable::No)?;
-        dir.rename_replacing(cx, &staged, path, Durable::No)
+        // Windows requires a writable flush handle and has no SyncDir effect.
+        // The full CAS commit owns recovery if the derived mapping disappears
+        // or loses its read-only bit. mapped_record rejects either state.
+        if cfg!(windows) && !cx.is_simulated() {
+            dir.publish_synced(cx, &staged, Content::bytes(bytes))?;
+            dir.set_mode(cx, &staged, READ_ONLY, Durable::No)?;
+            return dir.rename_replacing(cx, &staged, path, Durable::No);
+        }
+        // Sync bytes and read-only mode together, then the destination name.
+        dir.publish_unsynced(cx, &staged, Content::bytes(bytes), Unsynced::No)?;
+        dir.set_mode_synced(cx, &staged, READ_ONLY)?;
+        dir.rename_replacing(cx, &staged, path, Durable::No)?;
+        dir.sync_names(cx)
     })();
     let cleanup = stage.finish(cx, RemoveAllOpts {
         limits: WalkLimits { folders: 1, entries: 2, depth: 1 },
         frame: cx.frame(),
     });
-    published.map_err(BootImageError::Fs)?;
-    cleanup.map_err(|why| match why {
-        WalkError::Fs(why) => BootImageError::Fs(why),
-        WalkError::Name(why) => BootImageError::Path(why),
-        WalkError::Limit { .. } | WalkError::NotAFolder { .. } | WalkError::NoSuchEntry { .. }
-        | WalkError::Visit(_) => BootImageError::BadSection { what: "unexpected boot image staging contents" },
-    })?;
-    Ok(())
+    match cleanup {
+        Ok(_) => published.map_err(BootImageError::Fs),
+        Err(cleanup) => Err(BootImageError::StageCleanup { publish: published.err(), cleanup }),
+    }
 }
 
 /// `record` is the digest computed for these bytes by save_cas or verified by load_cas.
@@ -2317,7 +2365,11 @@ pub(crate) fn materialize_record(
 ) -> Result<(), BootImageError> {
     let path = record_path(record)?;
     if let Some(mapping) = mapped_record(cx, records_dir, &path, bytes.len() as u64)? {
-        blaze_launch_rt::bzex::image_header(mapping.bytes()).map_err(BootImageError::from_bzex)?;
+        // An intact header does not certify the code pages under this name.
+        if mapping.bytes() != bytes {
+            return Err(BootImageError::DigestMismatch);
+        }
+        blaze_launch_rt::bzex::image_header(bytes).map_err(BootImageError::from_bzex)?;
     } else {
         publish_record(cx, records_dir, &path, bytes)?;
     }
@@ -2476,6 +2528,7 @@ mod tests {
             symbol,
             record_id: blaze_blake3::hash(code_bytes),
             code_bytes,
+            proof: None,
             values: &[],
             datums,
             names_tls_desc: false,
@@ -2671,6 +2724,7 @@ mod tests {
             symbol: entry_sym,
             record_id: code_id,
             code_bytes: &code_bytes,
+            proof: None,
             values: &pos_values,
             datums: &datums,
             names_tls_desc: false,
@@ -2773,6 +2827,7 @@ mod tests {
             symbol: closed_fn,
             record_id: blaze_blake3::hash(&code_bytes),
             code_bytes: &code_bytes,
+            proof: None,
             values: &[],
             datums: &datums,
             names_tls_desc: false,
@@ -2829,6 +2884,7 @@ mod tests {
             symbol: entry_sym,
             record_id: blaze_blake3::hash(&code_bytes),
             code_bytes: &code_bytes,
+            proof: None,
             values: &[],
             datums: &datums,
             names_tls_desc: true,
@@ -2964,13 +3020,9 @@ mod tests {
         let mut opt_map: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
         opt_map.insert(
             hot_sym,
-            OptOverride {
-                baseline: groups[0].code,
-                inlined: &[],
-                record_id: opt_hot_id,
-                code_bytes: opt_hot_bytes.as_slice(),
-                values: &[],
-            },
+            OptOverride::new(
+                groups[0].code, &[], read_record(&opt_hot_bytes).expect("hot code").verified_bytes(), &[],
+            ),
         );
 
         let mut img = with alloc = alloc { Scratch::new() };
@@ -3061,11 +3113,9 @@ mod tests {
         ] {
             let promoted = make_test_code_record(alloc, callee, data, "getpid", lands, false);
             let mut overrides = ByHash::new_in(alloc);
-            overrides.insert(live.symbol.0, OptOverride {
-                baseline: live,
-                inlined: &[],
-                record_id: blaze_blake3::hash(&promoted), code_bytes: &promoted, values: &[],
-            });
+            overrides.insert(live.symbol.0, OptOverride::new(
+                live, &[], read_record(&promoted).expect("promoted code").verified_bytes(), &[],
+            ));
             let mut baseline = with alloc = alloc { Scratch::new() };
             let built = build_from_groups_with_opt(
                 head, [missing, good].into_iter(), &DummyFront, &store, Some(&overrides), None,
@@ -3185,6 +3235,7 @@ mod tests {
                 symbol: entry,
                 record_id: blaze_blake3::hash(&code),
                 code_bytes: &code,
+                proof: None,
                 values: &[],
                 datums: &datums,
                 names_tls_desc: false,
@@ -3240,8 +3291,7 @@ mod tests {
         materialize_record(&cx, &records, selected.record, &new_image).expect("replace writable inode");
         assert_eq!(mapping.bytes(), new_image.as_slice(), "previous mapping survives replacement");
 
-        // The final rename is unsynced. A power cut may lose the name, but
-        // whenever it survives, the barrier must have preserved all the bytes.
+        // Both the final name and all image bytes must survive publication.
         for seed in 1..=16 {
             let disk = Io::simulated(SimWorld::new(seed, Limits::USUAL));
             let dir = disk.need_fs().expect("files").root();
@@ -3251,11 +3301,9 @@ mod tests {
             assert!(disk.crash());
             let after = disk.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("reader");
             let seen = dir.look(&after, &path).expect("inspect after crash");
-            if seen.look.kind != EntryKind::Gone {
-                assert_eq!(seen.look.kind, EntryKind::File);
-                assert_eq!(seen.mode & 0o7777, READ_ONLY.bits());
-                assert_eq!(dir.map_read(&after, &path).expect("map after crash").bytes(), new_image.as_slice());
-            }
+            assert_eq!(seen.look.kind, EntryKind::File);
+            assert_eq!(seen.mode & 0o7777, READ_ONLY.bits());
+            assert_eq!(dir.map_read(&after, &path).expect("map after crash").bytes(), new_image.as_slice());
         }
 
         // Sharing the extent across two launch contracts is valid. Replaying one
@@ -3348,6 +3396,7 @@ mod tests {
             symbol: entry_sym,
             record_id: blaze_blake3::hash(&code_bytes),
             code_bytes: &code_bytes,
+            proof: None,
             values: &[],
             datums: &[],
             names_tls_desc: false,
