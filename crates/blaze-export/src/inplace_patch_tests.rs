@@ -470,6 +470,29 @@ fn invalid_edits_and_missing_imports_are_refused_by_name() {
 }
 
 #[test]
+fn x86_pc32_overflow_requires_a_longer_reach() {
+    let platform = Platform::LinuxX86_64;
+    let (image, table) = link(platform, DYNAMIC, SMALL);
+    let dir = SlotDirectory::new(&table).unwrap();
+    let [_, middle, _] = symbols();
+    let mut body = Emitted::new_in(alloc());
+    body.code.extend_from_slice(&[0xe9, 0, 0, 0, 0]);
+    body.relocs.push(Reloc {
+        at: 1,
+        kind: RelocKind::Pc32,
+        target: blaze_code::record::OWN_CODE,
+        in_relro: false,
+        // The field starts at byte 1, so its displacement is exactly 2^31.
+        addend: (1i64 << 31) + 1,
+    });
+    let bytes = finish(platform, body);
+    assert!(matches!(
+        plan_inplace_patch(&image, &dir, &[edit(middle, &bytes)], alloc()),
+        Err(RelinkRequired::RelocationOutOfRange)
+    ));
+}
+
+#[test]
 fn edits_cannot_change_unwind_relro_data_tls_or_interior_references() {
     let (image, table) = link(MAC, DYNAMIC, SMALL);
     let dir = SlotDirectory::new(&table).unwrap();
@@ -533,9 +556,9 @@ fn stale_last_slot_or_signature_rejects_all_writes_before_apply() {
         let edits = [edit(main, &replacement), edit(middle, &replacement)];
         let ops = plan_inplace_patch(&image, &dir, &edits, alloc()).unwrap();
         let last = dir.lookup(main).unwrap().file_offset.max(dir.lookup(middle).unwrap().file_offset);
-        let assert_atomic = |mut changed: Bytes| {
+        let assert_atomic = |mut changed: Bytes, reason: RelinkRequired| {
             let before = Bytes::from_slice_in(&changed, alloc());
-            assert_eq!(ops.apply_to_slice(&mut changed), Err(RelinkRequired::ImageMismatch));
+            assert_eq!(ops.apply_to_slice(&mut changed), Err(reason));
             assert_eq!(changed.as_slice(), before.as_slice());
         };
         let corrupt = |at: u64| {
@@ -543,17 +566,21 @@ fn stale_last_slot_or_signature_rejects_all_writes_before_apply() {
             changed[usize::try_from(at).unwrap()] ^= 1;
             changed
         };
-        assert_atomic(corrupt(last));
+        assert_atomic(corrupt(last), RelinkRequired::ImageMismatch);
         if let Some(sig) = dir.code_signature(&image).unwrap() {
+            assert_atomic(corrupt(0), RelinkRequired::PatchRefused(crate::DeltaRefusal::MachoPatchRefused(
+                crate::PatchSkipReason::HeaderOrLoadCommandMismatch,
+            )));
+            assert_atomic(corrupt(sig.signature_offset), RelinkRequired::InvalidCodeSignature);
             let hash = sig.hash_table_offset + (last >> sig.page_shift) * u64::from(sig.hash_size);
-            assert_atomic(corrupt(hash));
+            assert_atomic(corrupt(hash), RelinkRequired::ImageMismatch);
             // A competing patch can leave the page validly signed but stale.
             let other = function(platform, 3, None);
             let rival = plan_inplace_patch(&image, &dir, &[edit(middle, &other)], alloc()).unwrap();
             let mut changed = Bytes::from_slice_in(&image, alloc());
             rival.apply_to_slice(&mut changed).unwrap();
             check::macho(&changed).unwrap();
-            assert_atomic(changed);
+            assert_atomic(changed, RelinkRequired::ImageMismatch);
         }
     }
 }

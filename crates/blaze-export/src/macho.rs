@@ -408,6 +408,7 @@ pub(crate) struct ChainImport<'n> {
 /// A value too wide for the chained form's field `what`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ChainTooLarge {
+    pub cause: Option<core::num::TryFromIntError>,
     pub what: &'static str,
     pub len: u64,
     /// The slot's image offset, when the value is a slot's (a table's field has none).
@@ -442,7 +443,7 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     runner: &R,
 ) -> Result<(CapVec<u8>, CapVec<(u64, u64)>), ChainTooLarge> using alloc: Alloc<'_> {
     let slot_ref = &slot;
-    let imports_len = imports.len();
+    let imports_len = usize_to_u64(imports.len());
     let mut encoded = CapVec::from_elem(Ok((0, 0)), fixups.len());
     runner.for_each_chunk_mut(encoded.as_mut_slice(), 512, |start, chunk| {
         for (i, out_slot) in chunk.iter_mut().enumerate() {
@@ -460,9 +461,9 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
                 Chain::Rebase { target, high8 } => Ok((at, target.get() | (u64::from(high8) << 36) | (next << 51))),
                 Chain::Bind { import } => {
                     if import >= 1 << 24 {
-                        Err(ChainTooLarge { what: "a chained bind's 24-bit ordinal", len: u64::from(import), at: Some(at) })
-                    } else if usize::try_from(import).ok().is_none_or(|idx| idx >= imports_len) {
-                        Err(ChainTooLarge { what: "a chained bind's import index", len: u64::from(import), at: Some(at) })
+                        Err(ChainTooLarge { cause: None, what: "a chained bind's 24-bit ordinal", len: u64::from(import), at: Some(at) })
+                    } else if u64::from(import) >= imports_len {
+                        Err(ChainTooLarge { cause: None, what: "a chained bind's import index", len: u64::from(import), at: Some(at) })
                     } else {
                         Ok((at, u64::from(import) | (next << 51) | (1 << 63)))
                     }
@@ -490,7 +491,7 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     }
     bytes::pad(&mut blob, 8);
     let starts_at = blob.len();
-    let segs_len = u32::try_from(segs.len()).map_err(|_| ChainTooLarge { what: "chained segment count", len: u64::MAX, at: None })?;
+    let segs_len = u32::try_from(segs.len()).map_err(|cause| ChainTooLarge { cause: Some(cause), what: "chained segment count", len: usize_to_u64(segs.len()), at: None })?;
     bytes::u32(&mut blob, segs_len);
     let infos_at = blob.len();
     for _ in segs {
@@ -517,17 +518,17 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         let aligned = (cursor + 7) & !7;
         let pad_lead = aligned - cursor;
         let rel = u32::try_from(aligned - starts_at)
-            .map_err(|_| ChainTooLarge { what: "a chained segment info offset", len: u64::MAX, at: None })?;
+            .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a chained segment info offset", len: usize_to_u64(aligned - starts_at), at: None })?;
         bytes::set32(&mut blob, infos_at + 4 * s, rel);
         let pages = usize::try_from(seg.vm_size / PAGE)
-            .map_err(|_| ChainTooLarge { what: "a segment's 16-bit page count", len: seg.vm_size, at: None })?;
+            .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a segment's 16-bit page count", len: seg.vm_size, at: None })?;
         if pages > usize::from(u16::MAX) {
-            return Err(ChainTooLarge { what: "a segment's 16-bit page count", len: seg.vm_size, at: None });
+            return Err(ChainTooLarge { cause: None, what: "a segment's 16-bit page count", len: seg.vm_size, at: None });
         }
         let seg_bytes = 22usize
-            .checked_add(2usize.checked_mul(pages).ok_or(ChainTooLarge { what: "a segment's page table", len: seg.vm_size, at: None })?)
-            .ok_or(ChainTooLarge { what: "a segment's page table", len: seg.vm_size, at: None })?;
-        let seg_end = aligned.checked_add(seg_bytes).ok_or(ChainTooLarge { what: "a segment's page table", len: seg.vm_size, at: None })?;
+            .checked_add(2usize.checked_mul(pages).ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?)
+            .ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?;
+        let seg_end = aligned.checked_add(seg_bytes).ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?;
         let fixup_lo = slots.partition_point(|&(at, _)| at < seg.vm);
         let fixup_hi = slots.partition_point(|&(at, _)| at < seg.vm.saturating_add(seg.vm_size));
         seg_plans.push(SegPlan { seg_vm: seg.vm, pages, pad_lead, fixup_lo, fixup_hi });
@@ -594,22 +595,22 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         match rows {
             ImportRows::Plain => {
                 if name_at >= 1 << 23 {
-                    return Err(ChainTooLarge { what: "a chained import's 23-bit name offset", len: name_at, at: None });
+                    return Err(ChainTooLarge { cause: None, what: "a chained import's 23-bit name offset", len: name_at, at: None });
                 }
                 if row.ordinal > 0xFF {
-                    return Err(ChainTooLarge { what: "a DYLD_CHAINED_IMPORT row's 8-bit ordinal", len: u64::from(row.ordinal), at: None });
+                    return Err(ChainTooLarge { cause: None, what: "a DYLD_CHAINED_IMPORT row's 8-bit ordinal", len: u64::from(row.ordinal), at: None });
                 }
                 if row.addend != 0 {
-                    return Err(ChainTooLarge { what: "an addend in a DYLD_CHAINED_IMPORT row, which holds none", len: u64::from_le_bytes(row.addend.to_le_bytes()), at: None });
+                    return Err(ChainTooLarge { cause: None, what: "an addend in a DYLD_CHAINED_IMPORT row, which holds none", len: u64::from_le_bytes(row.addend.to_le_bytes()), at: None });
                 }
-                let name_u32 = u32::try_from(name_at).map_err(|_| ChainTooLarge { what: "a chained import's 23-bit name offset", len: name_at, at: None })?;
+                let name_u32 = u32::try_from(name_at).map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a chained import's 23-bit name offset", len: name_at, at: None })?;
                 // `dyld_chained_import`: lib_ordinal, weak_import, name_offset.
                 bytes::u32(&mut blob, u32::from(row.ordinal) | (u32::from(row.weak) << 8) | (name_u32 << 9));
             }
             #[cfg(feature = "native")]
             ImportRows::Addend64 => {
                 if name_at > u64::from(u32::MAX) {
-                    return Err(ChainTooLarge { what: "a chained import's 32-bit name offset", len: name_at, at: None });
+                    return Err(ChainTooLarge { cause: None, what: "a chained import's 32-bit name offset", len: name_at, at: None });
                 }
                 // `dyld_chained_import_addend64`: lib_ordinal, weak_import, reserved, name_offset; addend.
                 bytes::u64(&mut blob, u64::from(row.ordinal) | (u64::from(row.weak) << 16) | (name_at << 32));
@@ -626,10 +627,10 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     }
     bytes::pad(&mut blob, 8);
     let imports_count = u32::try_from(imports.len())
-        .map_err(|_| ChainTooLarge { what: "the chained import count", len: u64::try_from(imports.len()).unwrap_or(u64::MAX), at: None })?;
-    let starts_at_u32 = u32::try_from(starts_at).map_err(|_| ChainTooLarge { what: "chained fixups starts offset", len: u64::MAX, at: None })?;
-    let imports_at_u32 = u32::try_from(imports_at).map_err(|_| ChainTooLarge { what: "chained fixups imports offset", len: u64::MAX, at: None })?;
-    let symbols_at_u32 = u32::try_from(symbols_at).map_err(|_| ChainTooLarge { what: "chained fixups symbols offset", len: u64::MAX, at: None })?;
+        .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "the chained import count", len: usize_to_u64(imports.len()), at: None })?;
+    let starts_at_u32 = u32::try_from(starts_at).map_err(|cause| ChainTooLarge { cause: Some(cause), what: "chained fixups starts offset", len: usize_to_u64(starts_at), at: None })?;
+    let imports_at_u32 = u32::try_from(imports_at).map_err(|cause| ChainTooLarge { cause: Some(cause), what: "chained fixups imports offset", len: usize_to_u64(imports_at), at: None })?;
+    let symbols_at_u32 = u32::try_from(symbols_at).map_err(|cause| ChainTooLarge { cause: Some(cause), what: "chained fixups symbols offset", len: usize_to_u64(symbols_at), at: None })?;
     bytes::set32(&mut blob, 0, 0); // fixups_version
     bytes::set32(&mut blob, 4, starts_at_u32);
     bytes::set32(&mut blob, 8, imports_at_u32);
@@ -805,10 +806,10 @@ fn chained_par<'n, R: ExportRunner>(
     let mut row_of = LinearGuard::new(CapVec::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
     let mut direct_of = LinearGuard::new(CapVec::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
     for k in 0..laid.imports.len() {
-        let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::MAX })?;
+        let k_u32 = u32::try_from(k).map_err(|cause| ExportError::Integer { cause, what: "a program import index", len: usize_to_u64(k) })?;
         match resolve_direct_macho(laid, native, is_dylib, k_u32) {
             None => {
-                let next_row = u32::try_from(kept.len()).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::MAX })?;
+                let next_row = u32::try_from(kept.len()).map_err(|cause| ExportError::Integer { cause, what: "a program import index", len: usize_to_u64(kept.len()) })?;
                 row_of.push(Some(next_row));
                 direct_of.push(None);
                 kept.push(k_u32);
@@ -830,14 +831,14 @@ fn chained_par<'n, R: ExportRunner>(
             let Some(&f) = prog_fixups.get(start + i) else { continue };
             *slot = match f.to {
                 FixTo::Rebase { target } => rebase(target).map(|to| (f.at, to)),
-                FixTo::Bind { import } => match usize::try_from(import).ok().and_then(|idx| direct_of_slice.get(idx).copied().flatten()) {
-                    Some(target) => rebase(target).map(|to| (f.at, to)),
-                    None => usize::try_from(import)
-                        .ok()
-                        .and_then(|idx| row_of_slice.get(idx).copied().flatten())
-                        .ok_or(ExportError::TooLarge { what: "a program import index", len: u64::from(import) })
-                        .map(|row| (f.at, Chain::Bind { import: row })),
-                },
+                FixTo::Bind { import } => usize_of(u64::from(import), "a program import index").and_then(|idx| {
+                    match direct_of_slice.get(idx).copied().flatten() {
+                        Some(target) => rebase(target).map(|to| (f.at, to)),
+                        None => row_of_slice.get(idx).copied().flatten()
+                            .ok_or(ExportError::TooLarge { what: "a program import index", len: u64::from(import) })
+                            .map(|row| (f.at, Chain::Bind { import: row })),
+                    }
+                }),
             };
         }
     });
@@ -863,7 +864,7 @@ fn chained_par<'n, R: ExportRunner>(
         let native_base_orig = laid.imports.len().saturating_sub(m.direct.len());
         let native_base_actual = kept.len();
         let shift_ord = u32::try_from(native_base_orig.saturating_sub(native_base_actual))
-            .map_err(|_| ExportError::TooLarge { what: "a chained import base", len: u64::MAX })?;
+            .map_err(|cause| ExportError::Integer { cause, what: "a chained import base", len: usize_to_u64(native_base_orig.saturating_sub(native_base_actual)) })?;
         if shift_ord == 0 {
             all.extend_from_slice(&m.fixups);
         } else {
@@ -908,7 +909,10 @@ fn chained_par<'n, R: ExportRunner>(
         }
     }
     let (blob, slots) = chained_fixups_par(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, runner)
-        .map_err(|e| ExportError::TooLarge { what: e.what, len: e.len })?;
+        .map_err(|e| match e.cause {
+            Some(cause) => ExportError::Integer { what: e.what, len: e.len, cause },
+            None => ExportError::TooLarge { what: e.what, len: e.len },
+        })?;
     Ok((blob, slots, LinearGuard::dismiss(kept), LinearGuard::dismiss(row_of), LinearGuard::dismiss(active_libraries)))
 }
 
@@ -1375,7 +1379,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             let sect_idx = inside
                 .or_else(|| sect_ranges.iter().position(|&(s_addr, s_len)| exp.at == s_addr + s_len))
                 .ok_or(ExportError::TooLarge { what: "a dylib export outside every section", len: exp.at })?;
-            let n_sect = u8::try_from(sect_idx + 1).map_err(|_| ExportError::TooLarge {
+            let n_sect = u8::try_from(sect_idx + 1).map_err(|cause| ExportError::Integer { cause,
                 what: "a dylib export's section index past 255",
                 len: u64::try_from(sect_idx + 1).unwrap_or(u64::MAX),
             })?;
@@ -1411,7 +1415,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let trie = encode_export_trie(&trie_entries).map_err(|e| match e {
             TrieError::Shape { what, .. } => ExportError::InvalidExportName { what },
             TrieError::TooLarge { what, len } => ExportError::TooLarge { what, len },
-            TrieError::Alloc => ExportError::TooLarge { what: "LC_DYLD_EXPORTS_TRIE allocation", len: u64::MAX },
+            TrieError::Integer { what, len, cause } => ExportError::Integer { what, len, cause },
+            TrieError::Alloc(cause) => ExportError::Allocation { what: "LC_DYLD_EXPORTS_TRIE", cause },
         })?;
         let trie = LinearGuard::new(trie, move |v| v.drop_with(alloc));
         let at = u64_of(link.len(), "exports trie offset")?;
@@ -1525,7 +1530,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
     }
     let strtab_raw_len = usize::try_from(strx)
-        .map_err(|_| ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
+        .map_err(|cause| ExportError::Integer { cause, what: "the Mach-O string table", len: u64::from(strx) })?;
     let total_syms = n_local.saturating_add(n_extdef).saturating_add(n_undef);
     let link_tail_est = total_syms.saturating_mul(16) + n.saturating_mul(4) + strtab_est + 32;
     link.reserve(link_tail_est);
@@ -1804,6 +1809,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         Ok(written) => written.uuid_at,
         Err(CommandsError::Room { need, room }) => return Err(ExportError::HeaderRoom { what: what_header, need, room }),
         Err(CommandsError::Field { what, value }) => return Err(ExportError::TooLarge { what, len: value }),
+        Err(CommandsError::Integer { what, value, cause }) => return Err(ExportError::Integer { what, len: value, cause }),
     };
 
     // The sink owns the complete file, including the space for the code signature.
@@ -1956,7 +1962,7 @@ pub(crate) fn inspect_macho_for_patch(
         return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
     }
     let sizeofcmds = usize::try_from(sizeofcmds_u32)
-        .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+        .map_err(|cause| PatchSkipReason::Integer { what: "load command bytes", cause })?;
     let cmds_end = 32usize
         .checked_add(sizeofcmds)
         .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
@@ -1976,7 +1982,7 @@ pub(crate) fn inspect_macho_for_patch(
         let cmdsize_u32 = rd_u32(image, at.saturating_add(4))
             .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
         let cmdsize = usize::try_from(cmdsize_u32)
-            .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+            .map_err(|cause| PatchSkipReason::Integer { what: "load command size", cause })?;
         let next = at
             .checked_add(cmdsize)
             .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
@@ -2032,8 +2038,8 @@ pub(crate) fn inspect_macho_for_patch(
                 if cmdsize != 16 || sig_cmd.is_some() {
                     return Err(PatchSkipReason::SignatureMissing);
                 }
-                let dataoff = usize::try_from(bytes::get32(command, 8)).map_err(|_| PatchSkipReason::SignatureMissing)?;
-                let datasize = usize::try_from(bytes::get32(command, 12)).map_err(|_| PatchSkipReason::SignatureMissing)?;
+                let dataoff = usize::try_from(bytes::get32(command, 8)).map_err(|cause| PatchSkipReason::Integer { what: "signature offset", cause })?;
+                let datasize = usize::try_from(bytes::get32(command, 12)).map_err(|cause| PatchSkipReason::Integer { what: "signature size", cause })?;
                 sig_cmd = Some((dataoff, datasize));
             }
             _ => {}
@@ -2049,8 +2055,8 @@ pub(crate) fn inspect_macho_for_patch(
     if sect_off_u64 != text_at || sect_size_u64 != text_len {
         return Err(PatchSkipReason::TextOffsetMismatch);
     }
-    let text_sect_off = usize::try_from(sect_off_u64).map_err(|_| PatchSkipReason::TextOffsetMismatch)?;
-    let text_sect_size = usize::try_from(sect_size_u64).map_err(|_| PatchSkipReason::TextOffsetMismatch)?;
+    let text_sect_off = usize::try_from(sect_off_u64).map_err(|cause| PatchSkipReason::Integer { what: "text offset", cause })?;
+    let text_sect_size = usize::try_from(sect_size_u64).map_err(|cause| PatchSkipReason::Integer { what: "text size", cause })?;
     let text_sect_end = text_sect_off
         .checked_add(text_sect_size)
         .ok_or(PatchSkipReason::TextOffsetMismatch)?;

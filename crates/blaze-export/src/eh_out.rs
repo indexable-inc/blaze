@@ -208,7 +208,7 @@ impl Outside<'_, '_> {
             match p.width {
                 4 => {
                     let v = i32::try_from(value.cast_signed())
-                        .map_err(|_| ExportError::TooLarge { what: "a native eh_frame pointer past 32 bits once moved", len: value })?;
+                        .map_err(|cause| ExportError::Integer { cause, what: "a native eh_frame pointer past 32 bits once moved", len: value })?;
                     field.copy_from_slice(&v.to_le_bytes());
                 }
                 8 => field.copy_from_slice(&value.to_le_bytes()),
@@ -300,12 +300,12 @@ fn rel32(target: u64, field: u64, what: &'static str) -> Result<[u8; 4], ExportE
     let distance = i128::from(target) - i128::from(field);
     match i32::try_from(distance) {
         Ok(v) => Ok(v.to_le_bytes()),
-        Err(_) => Err(ExportError::TooLarge { what, len: target.abs_diff(field) }),
+        Err(cause) => Err(ExportError::Integer { cause, what, len: target.abs_diff(field) }),
     }
 }
 
 fn u32_of(value: u64, what: &'static str) -> Result<u32, ExportError> {
-    u32::try_from(value).map_err(|_| ExportError::TooLarge { what, len: value })
+    u32::try_from(value).map_err(|cause| ExportError::Integer { cause, what, len: value })
 }
 
 /// Ends the CIE or FDE that began at `start`: `DW_CFA_nop` to a multiple of 8 bytes, then its
@@ -900,7 +900,7 @@ fn tables_par<R: ExportRunner>(
     let native_bytes = match outside {
         Some(o) => {
             let (_, bytes) = o.eh_frame()?;
-            functions += u32::try_from(o.image.frames.len()).map_err(|_| ExportError::TooLarge { what: "native FDE count", len: u64::MAX })?;
+            functions += u32::try_from(o.image.frames.len()).map_err(|cause| ExportError::Integer { cause, what: "native FDE count", len: crate::par::usize_to_u64(o.image.frames.len()) })?;
             bytes
         }
         None => &[],
@@ -1025,9 +1025,9 @@ fn tables_par<R: ExportRunner>(
 /// Adapts the native image writer's stored-allocator output at its API boundary.
 fn append_unwind_info(rows: &[Row], out: &mut Vec<u8>) -> Result<(), ExportError> using alloc: Alloc<'_> {
     let len = native_unwind::unwind_info_len(rows).map_err(unwind_index_error)?;
-    out.try_reserve_exact(len).map_err(|_| ExportError::TooLarge { what: "__unwind_info's bytes (allocation)", len: u64::try_from(len).unwrap_or(u64::MAX) })?;
+    out.try_reserve_exact(len).map_err(|cause| ExportError::Allocation { what: "__unwind_info", cause })?;
     let mut bytes = blaze_own::Vec::new_in(alloc);
-    bytes.try_reserve_exact(len).map_err(|_| ExportError::TooLarge { what: "__unwind_info's bytes (allocation)", len: u64::try_from(len).unwrap_or(u64::MAX) })?;
+    bytes.try_reserve_exact(len).map_err(|cause| ExportError::Allocation { what: "__unwind_info", cause })?;
     native_unwind::unwind_info(rows, &mut bytes).map_err(unwind_index_error)?;
     out.extend_from_slice(&bytes);
     Ok(())
@@ -1387,7 +1387,7 @@ fn collect_unwind_rows(members: &[Member<'_>]) -> (Vec<UnwindRow>, Vec<usize>) u
 /// Validates and builds one member's [`MemberUnwind`] from its `bzcode10` frame and materialized rows.
 fn member_unwind<'r>(m: &Member<'_>, rows: &'r [UnwindRow], platform: Platform) -> Result<MemberUnwind<'r>, ExportError> {
     let code_len = u32::try_from(m.record.code().len())
-        .map_err(|_| ExportError::TooLarge { what: "a function's code length", len: u64::MAX })?;
+        .map_err(|cause| ExportError::Integer { cause, what: "a function's code length", len: crate::par::usize_to_u64(m.record.code().len()) })?;
     let frame = m.record.unwind_frame();
     if platform.is_x86_64() {
         let Some(fr) = frame else {
@@ -1623,7 +1623,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;
         eh_frame_len += bytes.len() as u64;
-        fn_count += u32::try_from(o.image.frames.len()).map_err(|_| ExportError::TooLarge { what: "native FDE count", len: u64::MAX })?;
+        fn_count += u32::try_from(o.image.frames.len()).map_err(|cause| ExportError::Integer { cause, what: "native FDE count", len: crate::par::usize_to_u64(o.image.frames.len()) })?;
     }
     eh_frame_len += 4;
 
@@ -1813,7 +1813,7 @@ pub fn eh_sections_with_par<R: ExportRunner>(
     } else {
         let mut by_symbol = LinearGuard::new(Vec::with_capacity(functions.len()), |v: Vec<u32>| v.free());
         for i in 0..functions.len() {
-            let idx = u32::try_from(i).map_err(|_| ExportError::TooLarge { what: "function member count", len: u64::MAX })?;
+            let idx = u32::try_from(i).map_err(|cause| ExportError::Integer { cause, what: "function member count", len: crate::par::usize_to_u64(i) })?;
             by_symbol.push(idx);
         }
         by_symbol.sort_unstable_by(|&a, &b| {

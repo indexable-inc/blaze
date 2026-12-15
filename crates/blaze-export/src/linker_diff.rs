@@ -20,6 +20,9 @@ pub enum BinaryFormat {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiffError {
+    Integer { field: &'static str, cause: core::num::TryFromIntError },
+    Encoding { field: &'static str, cause: core::str::Utf8Error },
+    ExportTrieLeb(blaze_leb128::LebError),
     UnknownFormat,
     Malformed(&'static str),
     Unsupported(&'static str),
@@ -28,6 +31,9 @@ pub enum DiffError {
 impl fmt::Display for DiffError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Integer { field, cause } => write!(out, "malformed {field}: {cause}"),
+            Self::Encoding { field, cause } => write!(out, "malformed {field}: {cause}"),
+            Self::ExportTrieLeb(cause) => write!(out, "malformed Mach-O export trie ULEB128: {cause}"),
             Self::UnknownFormat => out.write_str("unknown executable format"),
             Self::Malformed(field) => write!(out, "malformed {field}"),
             Self::Unsupported(field) => write!(out, "unsupported {field}"),
@@ -536,19 +542,21 @@ fn diff_relocs(left: &[RelocInfo], right: &[RelocInfo], items: &mut Vec<DiffItem
 }
 
 fn range<'a>(bytes: &'a [u8], offset: u64, len: u64, field: &'static str) -> Result<&'a [u8], DiffError> {
-    let start = usize::try_from(offset).map_err(|_| DiffError::Malformed(field))?;
-    let end = offset.checked_add(len).and_then(|end| usize::try_from(end).ok())
-        .ok_or(DiffError::Malformed(field))?;
+    let start = usize::try_from(offset).map_err(|cause| DiffError::Integer { field, cause })?;
+    let end = offset.checked_add(len).ok_or(DiffError::Malformed(field))?;
+    let end = usize::try_from(end).map_err(|cause| DiffError::Integer { field, cause })?;
     bytes.get(start..end).ok_or(DiffError::Malformed(field))
 }
 
 fn tail<'a>(bytes: &'a [u8], offset: u64, field: &'static str) -> Result<&'a [u8], DiffError> {
-    usize::try_from(offset).ok().and_then(|start| bytes.get(start..)).ok_or(DiffError::Malformed(field))
+    let start = usize::try_from(offset).map_err(|cause| DiffError::Integer { field, cause })?;
+    bytes.get(start..).ok_or(DiffError::Malformed(field))
 }
 
 fn zstr(bytes: &[u8]) -> Result<&str, DiffError> {
     let end = bytes.iter().position(|&b| b == 0).ok_or(DiffError::Malformed("string terminator"))?;
-    core::str::from_utf8(&bytes[..end]).map_err(|_| DiffError::Malformed("string encoding"))
+    core::str::from_utf8(&bytes[..end])
+        .map_err(|cause| DiffError::Encoding { field: "string encoding", cause })
 }
 
 #[cfg(test)]

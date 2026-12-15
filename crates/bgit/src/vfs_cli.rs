@@ -995,7 +995,7 @@ fn export_b3_tree_to_dir<'a>(
                 .entry(i)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{err}")))?;
             let name = core::str::from_utf8(e.name)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 entry name"))?;
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("non-utf8 entry name: {err}")))?;
             children.push((e.mode, name.to_owned(), e.child_b3));
         }
         drop(view);
@@ -1017,7 +1017,7 @@ fn export_b3_tree_to_dir<'a>(
                     SlabPayload::InOut => blob_buf.as_slice(),
                 };
                 let link_str = core::str::from_utf8(link_b)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 symlink"))?;
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("non-utf8 symlink: {err}")))?;
                 #[cfg(unix)]
                 {
                     let _ = fs::remove_file(&target);
@@ -1418,8 +1418,8 @@ fn resolve_vfs_commit_rev<'a>(
         return Ok(None);
     }
     if let Some(steps_str) = rev.strip_prefix("HEAD~") {
-        let steps: usize = steps_str.parse().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid revision `{rev}`"))
+        let steps: usize = steps_str.parse().map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid revision `{rev}`: {err}"))
         })?;
         let mut cur = store.superblock.head_commit;
         let mut buf = OwnVec::new_in(alloc);

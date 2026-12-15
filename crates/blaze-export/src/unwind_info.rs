@@ -18,7 +18,7 @@ const PAGE_ENTRIES: usize = 511;
 const PAGE_LEN: usize = 8 + 8 * PAGE_ENTRIES;
 
 fn off32(at: u64) -> Result<u32, ExportError> {
-    u32::try_from(at).map_err(|_| ExportError::UnwindIndex { what: "offset past 4 GiB", at })
+    u32::try_from(at).map_err(|cause| ExportError::Integer { what: "Mach-O unwind index offset past 4 GiB", len: at, cause })
 }
 
 fn shape(rows: &[Row]) -> Result<(usize, u32), ExportError> {

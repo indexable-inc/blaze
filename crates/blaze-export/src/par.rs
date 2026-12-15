@@ -62,16 +62,19 @@ pub trait SliceOutputSink {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SliceOutOfBounds;
+pub enum SliceOutOfBounds {
+    Offset(core::num::TryFromIntError),
+    Range,
+}
 
 #[derive(Clone, Copy)]
 pub struct MemSliceWriter<'a>(&'a [AtomicU8]);
 
 impl MemSliceWriter<'_> {
     fn range(&self, offset: u64, len: usize) -> Result<&[AtomicU8], SliceOutOfBounds> {
-        let start = usize::try_from(offset).map_err(|_| SliceOutOfBounds)?;
-        let end = start.checked_add(len).ok_or(SliceOutOfBounds)?;
-        self.0.get(start..end).ok_or(SliceOutOfBounds)
+        let start = usize::try_from(offset).map_err(SliceOutOfBounds::Offset)?;
+        let end = start.checked_add(len).ok_or(SliceOutOfBounds::Range)?;
+        self.0.get(start..end).ok_or(SliceOutOfBounds::Range)
     }
 }
 
@@ -422,7 +425,7 @@ fn bad_image_range(offset: u64) -> ExportError {
 }
 
 fn image_range(offset: u64, len: usize) -> Result<core::ops::Range<usize>, ExportError> {
-    let start = usize::try_from(offset).map_err(|_| bad_image_range(offset))?;
+    let start = usize::try_from(offset).map_err(|cause| ExportError::Integer { what: "output image range", len: offset, cause })?;
     let end = start.checked_add(len).ok_or_else(|| bad_image_range(offset))?;
     Ok(start..end)
 }

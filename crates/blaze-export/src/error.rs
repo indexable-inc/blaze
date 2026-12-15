@@ -18,6 +18,12 @@ use crate::native_merge::MergeError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportError {
+    Integer { what: &'static str, len: u64, cause: core::num::TryFromIntError },
+    Allocation { what: &'static str, cause: blaze_own::AllocFailure },
+    Displacement { symbol: Symbol, at: u64, what: &'static str, cause: core::num::TryFromIntError },
+    FunctionOffset { symbol: Symbol, at: u64, what: &'static str, cause: core::num::TryFromIntError },
+    /// A placed function has no entry in the sorted slot offsets.
+    MissingSlot { symbol: Symbol, at: u64, insertion: usize },
     /// A Rust Mach-O unwind index exceeds the format or has overlapping rows.
     #[cfg(not(feature = "native"))]
     UnwindIndex { what: &'static str, at: u64 },
@@ -268,6 +274,17 @@ const HOLE: &str = "rule: export never leaves a hole (run.md, \"Export\")";
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Integer { what, len, cause } => write!(f, "export: {what} ({len}): {cause}"),
+            Self::Allocation { what, cause } => write!(f, "export: {what}: {cause}"),
+            Self::Displacement { symbol, at, what, cause } => {
+                write!(f, "export: function {symbol} at {at:#x}: {what} out of reach: {cause}")
+            }
+            Self::FunctionOffset { symbol, at, what, cause } => {
+                write!(f, "export: function {symbol} at {at:#x}: {what}: {cause}")
+            }
+            Self::MissingSlot { symbol, at, insertion } => {
+                write!(f, "export: no slot for function {symbol} at {at:#x} (insertion index {insertion})")
+            }
             Self::DebugLine(error) => write!(f, "export: invalid DWARF line information: {error}"),
             ExportError::Patch(error) => write!(f, "export: {error}"),
             ExportError::TwoRecords { symbol } => write!(f, "export: function {symbol} is given twice"),

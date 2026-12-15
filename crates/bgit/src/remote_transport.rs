@@ -247,8 +247,8 @@ struct BlazeTlsStream {
 
 impl BlazeTlsStream {
     fn connect(cfg: Arc<BlazeTlsConfig>, host: &str, sock: TcpStream) -> io::Result<Self> {
-        let server_name = ServerName::try_from_str(host).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host `{host}`"))
+        let server_name = ServerName::try_from_str(host).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host `{host}`: {e}"))
         })?;
         let mut seed = [0u8; 64];
         blaze_sys::fill_os_random(&mut seed)
@@ -1100,13 +1100,14 @@ fn h1_exchange<S: Read + Write>(
     }
 
     let head = core::str::from_utf8(&hdr_buf[..hdr_buf.len() - 4])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 HTTP/1.1 headers"))?;
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("non-utf8 HTTP/1.1 headers: {e}")))?;
     let status_line = head.lines().next().unwrap_or("");
     let status = status_line
         .split_whitespace()
         .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("bad status line: {status_line}")))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("bad status line: {status_line}")))?
+        .parse::<u16>()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad status line: {status_line}: {e}")))?;
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
@@ -1170,9 +1171,9 @@ fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
             }
         }
         let len_s = core::str::from_utf8(&line[..line.len() - 2])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk len utf8"))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk len utf8: {e}")))?;
         let n = usize::from_str_radix(len_s.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk hex"))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk hex: {e}")))?;
         if n == 0 {
             // Drain trailing CRLF (and optional empty trailers).
             loop {
@@ -1243,9 +1244,9 @@ impl SshSession {
             self.stdout.read_exact(&mut hdr)?;
             out.extend_from_slice(&hdr);
             let hex = core::str::from_utf8(&hdr)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad ssh pkt header"))?;
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh pkt header: {e}")))?;
             let len = usize::from_str_radix(hex, 16)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh pkt len `{hex}`")))?;
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ssh pkt len `{hex}`: {e}")))?;
             if len == 0 {
                 return Ok(out);
             }

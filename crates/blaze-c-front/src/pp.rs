@@ -159,27 +159,32 @@ impl<'id> Interner<'id> {
         if let Some(existing) = self.lookup(text) {
             return Ok(existing);
         }
+        // Buckets store the symbol plus one, so NONE cannot be a symbol.
+        let symbols = self.spans.len();
+        if symbols >= NONE as usize {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "Interner symbols (one-based index exceeds u32)",
+                len: symbols,
+                additional: 1,
+            });
+        }
+        let offset = self.bytes.len();
+        if offset > u32::MAX as usize || text.len() > u32::MAX as usize {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "Interner bytes (offset or length exceeds u32)",
+                len: offset,
+                additional: text.len(),
+            });
+        }
+        let sym_id = symbols as u32;
+        let start = offset as u32;
+        let len = text.len() as u32;
         // Grow hash table at 70% load factor.
         let need_grow = self.buckets.is_empty() || (self.spans.len() + 1) * 10 >= self.buckets.len() * 7;
         if need_grow {
             let new_cap = if self.buckets.is_empty() { 64 } else { self.buckets.len() * 2 };
             self.rehash(alloc, new_cap)?;
         }
-        let sym_id = u32::try_from(self.spans.len()).map_err(|_| AllocFailure::CapacityOverflow {
-            what: "Interner symbols",
-            len: self.spans.len(),
-            additional: 1,
-        })?;
-        let start = u32::try_from(self.bytes.len()).map_err(|_| AllocFailure::CapacityOverflow {
-            what: "Interner bytes",
-            len: self.bytes.len(),
-            additional: text.len(),
-        })?;
-        let len = u32::try_from(text.len()).map_err(|_| AllocFailure::CapacityOverflow {
-            what: "Interner bytes",
-            len: self.bytes.len(),
-            additional: text.len(),
-        })?;
         self.bytes.try_extend_from_slice(alloc, text)?;
         self.spans.try_push(alloc, (start, len)).map_err(|r| r.why)?;
         let mask = self.buckets.len() - 1;
@@ -631,6 +636,7 @@ pub enum PpError {
     Alloc(AllocFailure),
     Source(SourceError),
     Path(PlaceError),
+    DirectoryOffset { offset: usize, cause: core::num::TryFromIntError },
     OutOfState { state: FrontState },
     IncludeNotFound { span: Span },
     IncludeDepthExceeded { span: Span },
@@ -683,6 +689,9 @@ impl fmt::Display for PpError {
             PpError::Alloc(e) => write!(f, "preprocessor allocation failed: {e}"),
             PpError::Source(e) => write!(f, "source error: {e}"),
             PpError::Path(e) => write!(f, "invalid include path: {e:?}"),
+            PpError::DirectoryOffset { offset, cause } => {
+                write!(f, "include directory offset {offset} does not fit u32: {cause}")
+            }
             PpError::OutOfState { state } => write!(f, "preprocessor stepped out of state ({state:?})"),
             PpError::IncludeNotFound { span } => write!(f, "included file not found at {:?}", span),
             PpError::IncludeDepthExceeded { span } => write!(f, "include depth limit exceeded at {:?}", span),
@@ -823,11 +832,14 @@ impl<'id> PendingInclude<'id> {
         alloc: &BrandedAlloc<'id, A>,
         dir: Dir<'_>,
     ) -> Result<(), PpError> {
-        let start = u32::try_from(self.dirs_text.len()).map_err(|_| PlaceError::TooLong)?;
+        let directory_offset = |offset: usize| {
+            u32::try_from(offset).map_err(|cause| PpError::DirectoryOffset { offset, cause })
+        };
+        let start = directory_offset(self.dirs_text.len())?;
         if let Some(p) = dir.path {
             self.dirs_text.try_push_str(alloc, p.as_str())?;
         }
-        let end = u32::try_from(self.dirs_text.len()).map_err(|_| PlaceError::TooLong)?;
+        let end = directory_offset(self.dirs_text.len())?;
         self.dirs.try_push(alloc, SearchDir { root: dir.root, start, end })?;
         Ok(())
     }

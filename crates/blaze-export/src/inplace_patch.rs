@@ -148,6 +148,8 @@ pub enum RelinkRequired {
     TlsLayoutChanged,
     IncompleteDirectory,
     InvalidPatchOp,
+    PatchRefused(DeltaRefusal),
+    PatchWrite(ExportError),
 }
 
 impl From<Refusal> for RelinkRequired {
@@ -162,7 +164,8 @@ impl From<Refusal> for RelinkRequired {
             Refusal::RelroNotSupported { symbol } => Self::RelroNotSupported { symbol },
             Refusal::UnresolvedPosition { .. } | Refusal::RelocLayoutChanged { .. } => Self::UnsupportedReloc,
             Refusal::MachoPatchRefused(PatchSkipReason::SignatureMissing) => Self::InvalidCodeSignature,
-            Refusal::ImageMismatch | Refusal::MachoPatchRefused(_) => Self::ImageMismatch,
+            Refusal::ImageMismatch => Self::ImageMismatch,
+            Refusal::MachoPatchRefused(_) | Refusal::Integer { .. } | Refusal::GotStub { .. } => Self::PatchRefused(reason),
             Refusal::PatchInProgress => Self::PatchInProgress,
             Refusal::DataLayoutChanged { .. } => Self::DataLayoutChanged,
             Refusal::TlsLayoutChanged { .. } => Self::TlsLayoutChanged,
@@ -195,6 +198,8 @@ impl core::fmt::Display for RelinkRequired {
             Self::TlsLayoutChanged => f.write_str("missing TLS index"),
             Self::IncompleteDirectory => f.write_str("incomplete or unrepresentable slot metadata"),
             Self::InvalidPatchOp => f.write_str("invalid patch range or generation"),
+            Self::PatchRefused(reason) => write!(f, "{reason}"),
+            Self::PatchWrite(error) => write!(f, "cannot apply patch writes: {error}"),
         }
     }
 }
@@ -270,13 +275,12 @@ impl InPlacePatchOps<'_> {
             return Err(RelinkRequired::InvalidPatchOp);
         }
         if !self.updates.is_empty() {
-            let signature = inspect_layout(image, self.platform, self.identity, self.text_at, self.text_len, true)
-                .map_err(|_| RelinkRequired::ImageMismatch)?;
+            let signature = inspect_layout(image, self.platform, self.identity, self.text_at, self.text_len, true)?;
             if signature != self.signature || self.baseline_digest(image) != Some(self.baseline) {
                 return Err(RelinkRequired::ImageMismatch);
             }
         }
-        apply_patch_writes(image, &self.writes, self.image_len).map_err(|_| RelinkRequired::InvalidPatchOp)
+        apply_patch_writes(image, &self.writes, self.image_len).map_err(RelinkRequired::PatchWrite)
     }
 
     // Hash only the destinations. On Mach-O each hash write also depends on
@@ -404,8 +408,10 @@ fn append_span<'b>(
     alloc: Alloc<'_>,
 ) -> Result<&'b mut [u8], Refusal> {
     let (spans, bytes) = batch.buffers_mut();
-    let data_offset = u32::try_from(bytes.len()).map_err(|_| Refusal::ImageMismatch)?;
-    let data_len = u32::try_from(len).map_err(|_| Refusal::ImageMismatch)?;
+    let data_offset = u32::try_from(bytes.len())
+        .map_err(|error| Refusal::Integer { what: "patch data offset", error })?;
+    let data_len = u32::try_from(len)
+        .map_err(|error| Refusal::Integer { what: "patch data length", error })?;
     let end = data_offset.checked_add(data_len).ok_or(Refusal::ImageMismatch)?;
     if len == 0 || at.checked_add(len).is_none_or(|end| end > limit as u64) {
         return Err(Refusal::ImageMismatch);
@@ -518,7 +524,8 @@ fn inspect_layout(
             signature_len: (image.len() - parsed.code_limit) as u64,
             code_limit: parsed.code_limit as u64,
             hash_table_offset: parsed.hash_table_off as u64,
-            code_slots: u32::try_from(parsed.n_code_slots).map_err(|_| Refusal::ImageMismatch)?,
+            code_slots: u32::try_from(parsed.n_code_slots)
+                .map_err(|error| Refusal::Integer { what: "code signature slot count", error })?,
             page_shift: sign::PAGE_SHIFT,
             hash_size: sign::HASH as u8,
         }))
@@ -716,7 +723,8 @@ fn plan<'a, R: ExportRunner>(
             .map_err(|error| {
                 use blaze_code::{image::ImageError, place::PlaceError};
                 let reason = match error {
-                    ExportError::Patch(ImageError::OutOfReach { .. })
+                    ExportError::Displacement { .. }
+                    | ExportError::Patch(ImageError::OutOfReach { .. })
                     | ExportError::Place(PlaceError::Site(ImageError::OutOfReach { .. })) => RelinkRequired::RelocationOutOfRange,
                     _ => RelinkRequired::UnsupportedReloc,
                 };
@@ -729,8 +737,10 @@ fn plan<'a, R: ExportRunner>(
     for ((&(idx, at, cap), edit), result) in placements.iter().zip(edits.iter()).zip(results.iter()) {
         let digest = result.ok_or(Refusal::ImageMismatch)??;
         let record_digest = hash_raw_record(edit.record.bytes());
-        let count = u32::try_from(edit.record.relocs()).map_err(|_| Refusal::ImageMismatch)?;
-        let len = u32::try_from(edit.record.code().len()).map_err(|_| Refusal::ImageMismatch)?;
+        let count = u32::try_from(edit.record.relocs())
+            .map_err(|error| Refusal::Integer { what: "patch relocation count", error })?;
+        let len = u32::try_from(edit.record.code().len())
+            .map_err(|error| Refusal::Integer { what: "patch code length", error })?;
         if let Some(table) = updated.as_mut() {
             let slot = table.slot_mut(idx).ok_or(Refusal::ImageMismatch)?;
             slot.at = at;
@@ -759,7 +769,7 @@ fn plan<'a, R: ExportRunner>(
             let out = append_span(batch, old.home_at, old.home_cap, limit, alloc)?;
             fill_traps(out, x86);
             emit_got_stub(out, 0, old.home_at, old.got_at, old.symbol, x86)
-                .map_err(|_| Refusal::RelocLayoutChanged { symbol: old.symbol })?;
+                .map_err(|error| Refusal::GotStub { symbol: old.symbol, error })?;
         } else {
             let old_end = old.at + old.slot_cap;
             let holes = updated.as_ref().ok_or(Refusal::ImageMismatch)?.free_holes();

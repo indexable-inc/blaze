@@ -90,7 +90,7 @@ pub fn run_logged<E: AsRef<OsStr>>(argv: &[String], cwd: &Path, env: &[(&str, E)
     }
     let began = Instant::now();
     let child = command.spawn().map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
-    let pid = i32::try_from(child.id()).map_err(|_| format!("pid {} is not a pid_t", child.id()))?;
+    let pid = i32::try_from(child.id()).map_err(|err| format!("pid {} is not a pid_t: {err}", child.id()))?;
     let deadline = began + limit;
     let mut status = 0i32;
     let mut usage = Rusage { utime: [0; 2], stime: [0; 2], maxrss: 0, rest: [0; 13] };

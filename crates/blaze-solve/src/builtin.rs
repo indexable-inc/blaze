@@ -33,6 +33,7 @@
 //!   the item requires `Self: Sized`, which `generics_require_sized_self` would drop); the check
 //!   `generics_require_sized_self` itself is not made: `AssocTy` does not carry where-clauses.
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::assembly::{BuiltinSource, Cand, Cx, Rule as CandRule, Source, Step};
@@ -1160,11 +1161,11 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
         if h.args.len < min_args {
             return Err(malformed());
         }
-        let start = usize::try_from(h.args.start).map_err(|_| malformed())?;
+        let start = portable_usize(h.args.start)?;
         let Some(&s) = h.portable.lists.get(start) else {
             return Err(malformed());
         };
-        let node = usize::try_from(s.0).map_err(|_| malformed())?;
+        let node = portable_usize(s.0)?;
         let Some(&sk) = h.portable.nodes.get(node) else {
             return Err(malformed());
         };
@@ -1175,7 +1176,7 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
                 }
             }
             TyKind::Adt(hd, hl) if hd == def => {
-                if rhs_ty.is_none() && portable_adt_all_distinct_params(h.portable, hl)? {
+                if rhs_ty.is_none() && portable_adt_all_distinct_params(h.portable, hl, cx.alloc)? {
                     return Ok(true);
                 }
             }
@@ -1207,32 +1208,36 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
     Ok(false)
 }
 
+fn portable_usize(value: u32) -> Result<usize, Stop> {
+    usize::try_from(value).map_err(|cause| Stop::Error(SolveError::Malformed(Malformed::PortableWidth { value, cause })))
+}
+
 /// Whether `hl` in `p` consists solely of distinct generic parameters (so `Adt<P0, P1, ..>`
 /// unconditionally matches every instantiation of that ADT without importing any term).
-fn portable_adt_all_distinct_params(p: Portable<'_>, hl: List) -> Result<bool, Stop> {
-    let start = usize::try_from(hl.start).map_err(|_| malformed())?;
-    let len = usize::try_from(hl.len).map_err(|_| malformed())?;
+fn portable_adt_all_distinct_params(p: Portable<'_>, hl: List, alloc: Alloc<'_>) -> Result<bool, Stop> {
+    let start = portable_usize(hl.start)?;
+    let len = portable_usize(hl.len)?;
     let end = start.checked_add(len).ok_or_else(malformed)?;
     let Some(items) = p.lists.get(start..end) else {
         return Err(malformed());
     };
-    for (i, &t) in items.iter().enumerate() {
-        let idx = usize::try_from(t.0).map_err(|_| malformed())?;
+    // Keep ordinary parameter lists allocation-free, even when checking for duplicates.
+    let mut low = 0u64;
+    let mut high: Set<u32, FixedState, Alloc<'_>> =
+        Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+    for &t in items {
+        let idx = portable_usize(t.0)?;
         let Some(&k) = p.nodes.get(idx) else {
             return Err(malformed());
         };
-        let param = match k {
-            TyKind::Param(x) | TyKind::ConstParam(x) => x,
-            _ => return Ok(false),
-        };
-        for &prev in items.iter().take(i) {
-            let pidx = usize::try_from(prev.0).map_err(|_| malformed())?;
-            let Some(&pk) = p.nodes.get(pidx) else {
-                return Err(malformed());
-            };
-            if matches!(pk, TyKind::Param(y) | TyKind::ConstParam(y) if y == param) {
+        let (TyKind::Param(param) | TyKind::ConstParam(param)) = k else { return Ok(false) };
+        if let Some(bit) = 1u64.checked_shl(param) {
+            if low & bit != 0 {
                 return Ok(false);
             }
+            low |= bit;
+        } else if !high.insert(param) {
+            return Ok(false);
         }
     }
     Ok(true)

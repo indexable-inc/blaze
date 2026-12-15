@@ -13,6 +13,8 @@ use crate::sign;
 /// What a checker found wrong, naming the structure and where.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CheckError {
+    /// The file offset cannot be represented as a slice index on this host.
+    Offset { what: &'static str, at: u64, cause: core::num::TryFromIntError },
     /// `what` at file offset `at` runs past the file (or past the structure holding it).
     Bounds { what: &'static str, at: u64 },
     /// `what` at `at` is not aligned as its format demands.
@@ -28,6 +30,7 @@ pub enum CheckError {
 impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            CheckError::Offset { what, at, cause } => write!(f, "check: {what} at {at:#x}: {cause}"),
             CheckError::Bounds { what, at } => write!(f, "check: {what} at {at:#x} runs past what holds it"),
             CheckError::Align { what, at } => write!(f, "check: {what} at {at:#x} is not aligned"),
             CheckError::Field { what, value } => write!(f, "check: {what} is {value:#x}, which the format does not allow"),
@@ -38,6 +41,10 @@ impl fmt::Display for CheckError {
 }
 
 impl core::error::Error for CheckError {}
+
+fn file_index(what: &'static str, at: u64) -> Result<usize, CheckError> {
+    usize::try_from(at).map_err(|cause| CheckError::Offset { what, at, cause })
+}
 
 fn within(file: &[u8], at: u64, len: u64, what: &'static str) -> Result<(), CheckError> {
     match at.checked_add(len) {
@@ -596,7 +603,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
         (None, None, None, None, None, false, None);
     for k in 0..phnum {
         let at = phoff + 56 * k;
-        let at_idx = usize::try_from(at).map_err(|_| CheckError::Bounds { what: "a program header", at })?;
+        let at_idx = file_index("a program header", at)?;
         let kind = get32(file, at_idx);
         let load = Load {
             flags: get32(file, at_idx + 4),
@@ -615,6 +622,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
                     return Err(CheckError::Align { what: "a load's offset against its address", at });
                 }
                 field(load.memsz > 0, "a load's memory size", load.memsz)?;
+                field(load.vaddr.checked_add(load.memsz).is_some(), "a load's address range", load.vaddr)?;
                 field(load.filesz <= load.memsz, "a load's file size past its size", load.filesz)?;
                 within(file, load.offset, load.filesz, "a load's bytes")?;
                 if nloads > 0 && load.vaddr < loads[nloads - 1].vaddr + loads[nloads - 1].memsz {
@@ -667,8 +675,8 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
             let Some(interp) = interp else { return Err(CheckError::Missing { what: "PT_INTERP" }) };
             field(interp.filesz > 0, "PT_INTERP's size", 0)?;
             let path = file_of(interp.vaddr, interp.filesz, false, "PT_INTERP")?;
-            let interp_start = usize::try_from(path).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
-            let interp_end = usize::try_from(path + interp.filesz).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
+            let interp_start = file_index("PT_INTERP", path)?;
+            let interp_end = file_index("PT_INTERP", path + interp.filesz)?;
             let interp_bytes = file.get(interp_start..interp_end).ok_or(CheckError::Bounds { what: "PT_INTERP", at: path })?;
             field(interp_bytes.last().copied() == Some(0), "PT_INTERP's terminator", 0)?;
             let expected_interp = if is_x86_64 { crate::elf::INTERP_X86_64 } else { crate::elf::INTERP_AARCH64 };
@@ -713,7 +721,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
         if 16 * (k + 1) > dynamic.filesz {
             return Err(CheckError::Missing { what: "DT_NULL" });
         }
-        let off = usize::try_from(dyn_at + 16 * k).map_err(|_| CheckError::Bounds { what: "PT_DYNAMIC", at: dyn_at })?;
+        let off = file_index("PT_DYNAMIC", dyn_at + 16 * k)?;
         let tag = get64(file, off);
         let value = get64(file, off + 8);
         match tag {
@@ -798,7 +806,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
                 field(relasz % 24 == 0, "DT_RELASZ", relasz)?;
                 let rela_at = file_of(rela, relasz, false, "DT_RELA")?;
                 for r in 0..relasz / 24 {
-                    let at = usize::try_from(rela_at + 24 * r).map_err(|_| CheckError::Bounds { what: "DT_RELA", at: rela_at })?;
+                    let at = file_index("DT_RELA", rela_at + 24 * r)?;
                     let offset = get64(file, at);
                     let info = get64(file, at + 8);
                     let addend = get64(file, at + 16);
@@ -832,30 +840,29 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
     let (Some(rela), Some(relasz), Some(strtab), Some(strsz), Some(hash)) = (rela, relasz, strtab, strsz, hash) else {
         return Err(CheckError::Missing { what: "a dynamic entry (DT_RELA, DT_RELASZ, DT_STRTAB, DT_STRSZ, DT_HASH, DT_NEEDED)" });
     };
+    field(strsz > 0, "DT_STRSZ", strsz)?;
     let strings = file_of(strtab, strsz, false, "DT_STRTAB")?;
-    let strings_end = usize::try_from(strings + strsz - 1).map_err(|_| CheckError::Bounds { what: "DT_STRTAB", at: strings })?;
+    let strings_end = file_index("DT_STRTAB", strings + strsz - 1)?;
     field(file.get(strings_end).copied() == Some(0), "the string table's terminator", 0)?;
-    // Verify every `DT_NEEDED` names a non-empty NUL-terminated string inside `DT_STRTAB`.
+    // The last byte terminates every in-range suffix, so only check its first byte per name.
     for i in 0..k {
-        let off = usize::try_from(dyn_at + 16 * i).map_err(|_| CheckError::Bounds { what: "PT_DYNAMIC", at: dyn_at })?;
+        let off = file_index("PT_DYNAMIC", dyn_at + 16 * i)?;
         if get64(file, off) == 1 {
             let name_off = get64(file, off + 8);
             field(name_off < strsz, "DT_NEEDED's name", name_off)?;
-            let start = usize::try_from(strings + name_off).map_err(|_| CheckError::Bounds { what: "DT_NEEDED", at: name_off })?;
-            let end = usize::try_from(strings + strsz).map_err(|_| CheckError::Bounds { what: "DT_STRTAB", at: strings })?;
-            let len = file.get(start..end).and_then(|slice| slice.iter().position(|&b| b == 0)).unwrap_or(0);
-            field(len > 0, "DT_NEEDED's name length", 0)?;
+            let start = file_index("DT_NEEDED", strings + name_off)?;
+            field(file.get(start).is_some_and(|&byte| byte != 0), "DT_NEEDED's name length", 0)?;
         }
     }
     let hash_at = file_of(hash, 8, false, "DT_HASH")?;
-    let hash_idx = usize::try_from(hash_at).map_err(|_| CheckError::Bounds { what: "DT_HASH", at: hash_at })?;
+    let hash_idx = file_index("DT_HASH", hash_at)?;
     let nsyms = u64::from(get32(file, hash_idx + 4));
     field(relasz % 24 == 0, "DT_RELASZ", relasz)?;
     let rela_at = file_of(rela, relasz, false, "DT_RELA")?;
     let (mut relative, mut binds, mut tls_relocs) = (0u32, 0u32, 0u32);
     let mut saw_non_relative = false;
     for r in 0..relasz / 24 {
-        let at = usize::try_from(rela_at + 24 * r).map_err(|_| CheckError::Bounds { what: "DT_RELA", at: rela_at })?;
+        let at = file_index("DT_RELA", rela_at + 24 * r)?;
         let offset = get64(file, at);
         let info = get64(file, at + 8);
         let addend = get64(file, at + 16);
@@ -901,7 +908,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
             field(jmp_sz.is_multiple_of(24), "DT_PLTRELSZ", jmp_sz)?;
             let jmp_at = file_of(jmp_vaddr, jmp_sz, false, "DT_JMPREL")?;
             for r in 0..jmp_sz / 24 {
-                let at = usize::try_from(jmp_at + 24 * r).map_err(|_| CheckError::Bounds { what: "DT_JMPREL", at: jmp_at })?;
+                let at = file_index("DT_JMPREL", jmp_at + 24 * r)?;
                 let offset = get64(file, at);
                 let info = get64(file, at + 8);
                 let rtype = info & 0xFFFF_FFFF;

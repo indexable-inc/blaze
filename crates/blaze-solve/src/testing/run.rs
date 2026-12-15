@@ -165,7 +165,10 @@ fn run_case<T: Tys>(case: &CaseA, decls: &[(u32, &DeclA)], tys: &mut T) -> Parse
                     let mut a = Arena { tys: &mut *tys, vars: &mut vars };
                     world.names.pred(&mut a, sc, line, p, &mut cl)?;
                 }
-                let [c]: [Clause; 1] = cl.try_into().map_err(|_| CaseError { line, what: "a goal is one predicate".to_string() })?;
+                let [c]: [Clause; 1] = cl.try_into().map_err(|clauses: Vec<Clause>| CaseError {
+                    line,
+                    what: format!("a goal is one predicate, got {}", clauses.len()),
+                })?;
                 let snap = tys.snapshot();
                 let r = solver.evaluate(tys, &world, mode, Goal { env, pred: c.pred, bound: c.bound }, &mut reads);
                 let res = match r {

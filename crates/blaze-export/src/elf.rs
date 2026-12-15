@@ -426,7 +426,7 @@ fn tls_root_offset_for_template(arch: ElfArch, c_memsz: u64, align: u64) -> u64 
 }
 
 fn u32_of(n: usize, what: &'static str) -> Result<u32, ExportError> {
-    u32::try_from(n).map_err(|_| ExportError::TooLarge { what, len: u64::try_from(n).unwrap_or(u64::MAX) })
+    u32::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: u64::try_from(n).unwrap_or(u64::MAX) })
 }
 
 pub(crate) fn phdr(out: &mut Vec<u8>, kind: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64) using alloc: Alloc<'_> {
@@ -780,7 +780,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if is_static_pie {
         if let Some(&idx) = kept.first() {
             let imp_idx = usize::try_from(idx)
-                .map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(idx) })?;
+                .map_err(|cause| ExportError::Integer { cause, what: "a program import index", len: u64::from(idx) })?;
             let Some(import) = laid.imports.get(imp_idx) else {
                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(idx) });
             };
@@ -886,7 +886,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             }
         }
         for &idx in kept.iter() {
-            let imp_idx = usize::try_from(idx).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(idx) })?;
+            let imp_idx = usize::try_from(idx).map_err(|cause| ExportError::Integer { cause, what: "a program import index", len: u64::from(idx) })?;
             let Some(import) = laid.imports.get(imp_idx) else {
                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(idx) });
             };
@@ -984,7 +984,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                         match f.to {
                             FixTo::Rebase { .. } => rel_c += 1,
                             FixTo::Bind { import } => {
-                                let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge {
+                                let idx = usize::try_from(import).map_err(|cause| ExportError::Integer { cause,
                                     what: "a program import index",
                                     len: u64::from(import),
                                 })?;
@@ -1040,7 +1040,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                         let target_opt = match f.to {
                             FixTo::Rebase { target } => Some(target),
                             FixTo::Bind { import } => {
-                                let idx = usize::try_from(import).map_err(|_| ExportError::TooLarge {
+                                let idx = usize::try_from(import).map_err(|cause| ExportError::Integer { cause,
                                     what: "a program import index",
                                     len: u64::from(import),
                                 })?;
@@ -1116,7 +1116,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                     for f in fslice {
                         if let FixTo::Bind { import } = f.to {
                             let idx = usize::try_from(import)
-                                .map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(import) })?;
+                                .map_err(|cause| ExportError::Integer { cause, what: "a program import index", len: u64::from(import) })?;
                             if direct_of_slice.get(idx).copied().flatten().is_some() {
                                 continue;
                             }
@@ -1228,7 +1228,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if shnum >= SHN_LORESERVE {
         return Err(ExportError::TooLarge { what: "e_shnum", len: shnum });
     }
-    let shnum16 = u16::try_from(shnum).map_err(|_| ExportError::TooLarge { what: "e_shnum", len: shnum })?;
+    let shnum16 = u16::try_from(shnum).map_err(|cause| ExportError::Integer { cause, what: "e_shnum", len: shnum })?;
     let comment_off = meta_off + meta_len;
     let comment_len = u64_of(producer.len().saturating_add(1), ".comment length")?;
     let debug_line_off = comment_off + comment_len;
@@ -1333,7 +1333,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         - u64::from(!has_meta)
         - u64::from(tls_phdr.is_none())
         - native_missing;
-    let phnum16 = u16::try_from(phnum).map_err(|_| ExportError::TooLarge { what: "e_phnum", len: phnum })?;
+    let phnum16 = u16::try_from(phnum).map_err(|cause| ExportError::Integer { cause, what: "e_phnum", len: phnum })?;
     let machine = if arch == ElfArch::X86_64 && plant::on(Plant::WrongElfMachine) {
         EM_AARCH64
     } else {

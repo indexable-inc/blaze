@@ -41,6 +41,10 @@ use crate::term::{Certainty, Def, Lang, Shape};
 /// Signed multiplicity weight in a DBSP Z-set.
 pub type ZWeight = i32;
 
+fn narrow_weight(value: i128) -> Result<ZWeight, TraitDbspError> {
+    ZWeight::try_from(value).map_err(|cause| TraitDbspError::WeightOutOfRange { value, cause })
+}
+
 /// Unique identifier of an `impl` item.
 pub type ImplId = Def;
 
@@ -52,6 +56,8 @@ pub type TraitId = Def;
 pub enum TraitDbspError {
     /// A weight addition, negation, or multiplication overflowed `i32` (or `i128` during merge).
     WeightOverflow,
+    /// A consolidated value cannot be represented by a signed 32-bit weight.
+    WeightOutOfRange { value: i128, cause: core::num::TryFromIntError },
     /// An impl row used a query-only numeric wildcard shape (`AnyInt` or `AnyFloat`).
     InvalidImplHead { impl_id: ImplId, head: SelfHeadKey },
     /// Integrating a delta would drive an impl row's multiplicity below zero.
@@ -212,7 +218,7 @@ impl<K: Copy + Ord> ZSet<K> {
                 }
                 Ordering::Greater => {
                     let sum = rhs_sign * i64::from(rw);
-                    let w = ZWeight::try_from(sum).map_err(|_| TraitDbspError::WeightOverflow)?;
+                    let w = narrow_weight(i128::from(sum))?;
                     if w != 0 {
                         out.push((rk, w));
                     }
@@ -220,7 +226,7 @@ impl<K: Copy + Ord> ZSet<K> {
                 }
                 Ordering::Equal => {
                     let sum = i64::from(lw) + rhs_sign * i64::from(rw);
-                    let w = ZWeight::try_from(sum).map_err(|_| TraitDbspError::WeightOverflow)?;
+                    let w = narrow_weight(i128::from(sum))?;
                     if w != 0 {
                         out.push((lk, w));
                     }
@@ -236,7 +242,7 @@ impl<K: Copy + Ord> ZSet<K> {
         while j < rhs.len() {
             let (rk, rw) = rhs[j];
             let sum = rhs_sign * i64::from(rw);
-            let w = ZWeight::try_from(sum).map_err(|_| TraitDbspError::WeightOverflow)?;
+            let w = narrow_weight(i128::from(sum))?;
             if w != 0 {
                 out.push((rk, w));
             }
@@ -272,7 +278,7 @@ impl<K: Copy + Ord> ZSet<K> {
                 acc = acc.checked_add(weight).ok_or(TraitDbspError::WeightOverflow)?;
             } else {
                 if acc != 0 {
-                    let w = ZWeight::try_from(acc).map_err(|_| TraitDbspError::WeightOverflow)?;
+                    let w = narrow_weight(acc)?;
                     out.push((cur_key, w));
                 }
                 cur_key = key;
@@ -280,7 +286,7 @@ impl<K: Copy + Ord> ZSet<K> {
             }
         }
         if acc != 0 {
-            let w = ZWeight::try_from(acc).map_err(|_| TraitDbspError::WeightOverflow)?;
+            let w = narrow_weight(acc)?;
             out.push((cur_key, w));
         }
         Ok(Self { entries: LinearGuard::dismiss(out) })

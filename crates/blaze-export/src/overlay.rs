@@ -46,6 +46,7 @@ const A64_BR_X16: u32 = 0xD61F_0200;
 /// Why encoding or decoding a `BZOV01` overlay failed (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OverlayCodecError {
+    Integer { what: &'static str, cause: core::num::TryFromIntError },
     Truncated { need: usize, have: usize },
     TrailingBytes { extra: usize },
     BadMagic,
@@ -98,6 +99,7 @@ impl fmt::Display for OverlayCodecError {
             OverlayCodecError::ArchMismatch { symbol } => {
                 write!(f, "BZOV01 overlay entry {symbol} ISA does not match overlay platform")
             }
+            OverlayCodecError::Integer { what, cause } => write!(f, "BZOV01 overlay {what}: {cause}"),
             OverlayCodecError::TooLarge { what } => {
                 write!(f, "BZOV01 overlay {what} exceeds representable size")
             }
@@ -110,6 +112,7 @@ impl core::error::Error for OverlayCodecError {}
 /// Why planning or verifying a `BZOV01` overlay against a baseline [`SlotTable`] failed (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OverlayApplyError {
+    Integer { what: &'static str, cause: core::num::TryFromIntError },
     PlatformMismatch { overlay: Platform, baseline: Platform },
     BinaryUuidMismatch { overlay: [u8; 16], baseline: [u8; 16] },
     BaselineNotPatchable,
@@ -123,7 +126,12 @@ pub enum OverlayApplyError {
     TargetNotInBaseline { from: Symbol, target: Target },
     ImportNotInBaseline { from: Symbol, symbol: Symbol },
     TlsNotInBaseline { from: Symbol, symbol: Symbol },
-    RelocationOutOfReach { symbol: Symbol, what: &'static str },
+    RelocationOutOfReach {
+        symbol: Symbol,
+        at: u64,
+        what: &'static str,
+        cause: Option<core::num::TryFromIntError>,
+    },
     RelocationFailed { symbol: Symbol, error: ExportError },
     AddressOverflow { what: &'static str },
 }
@@ -198,12 +206,17 @@ impl fmt::Display for OverlayApplyError {
                     "BZOV01 overlay symbol {from} references TLS variable {symbol} absent from baseline"
                 )
             }
-            OverlayApplyError::RelocationOutOfReach { symbol, what } => {
-                write!(f, "BZOV01 overlay symbol {symbol} relocation out of reach ({what})")
+            OverlayApplyError::RelocationOutOfReach { symbol, at, what, cause } => {
+                write!(f, "BZOV01 overlay symbol {symbol} relocation out of reach ({what}) at {at:#x}")?;
+                if let Some(cause) = cause {
+                    write!(f, ": {cause}")?;
+                }
+                Ok(())
             }
             OverlayApplyError::RelocationFailed { symbol, error } => {
                 write!(f, "BZOV01 overlay symbol {symbol} relocation failed: {error}")
             }
+            OverlayApplyError::Integer { what, cause } => write!(f, "BZOV01 overlay {what}: {cause}"),
             OverlayApplyError::AddressOverflow { what } => {
                 write!(f, "BZOV01 overlay address arithmetic overflowed ({what})")
             }
@@ -324,10 +337,10 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
         if flags != 0 {
             return Err(OverlayCodecError::InvalidFlags { value: flags });
         }
-        let base_binary_uuid = r.bytes16()?;
+        let base_binary_uuid = r.fixed::<16>()?;
         let base_generation = r.u64()?;
         let entry_count = usize::try_from(r.u32()?)
-            .map_err(|_| OverlayCodecError::TooLarge { what: "entry count" })?;
+            .map_err(|cause| OverlayCodecError::Integer { what: "entry count", cause })?;
         let reserved = r.u32()?;
         if reserved != 0 {
             return Err(OverlayCodecError::InvalidReserved { value: reserved });
@@ -347,20 +360,20 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
         let mut prev_sym: Option<Symbol> = None;
         let min_align = if platform.is_x86_64() { 1u32 } else { 4u32 };
         for _ in 0..entry_count {
-            let symbol = Symbol(r.bytes32()?);
+            let symbol = Symbol(r.fixed::<32>()?);
             if let Some(prev) = prev_sym
                 && symbol <= prev
             {
                 return Err(OverlayCodecError::UnsortedOrDuplicate { symbol });
             }
             prev_sym = Some(symbol);
-            let expected_abi_hash = r.bytes32()?;
+            let expected_abi_hash = r.fixed::<32>()?;
             let code_align = r.u32()?;
             if !code_align.is_power_of_two() || code_align < min_align || code_align > 4096 {
                 return Err(OverlayCodecError::InvalidAlign { symbol, align: code_align });
             }
             let record_len = usize::try_from(r.u32()?)
-                .map_err(|_| OverlayCodecError::TooLarge { what: "record length" })?;
+                .map_err(|cause| OverlayCodecError::Integer { what: "record length", cause })?;
             let record_bytes = r.take(record_len)?;
             let record = read_record(record_bytes)
                 .map_err(|error| OverlayCodecError::InvalidRecord { symbol, error })?;
@@ -411,7 +424,7 @@ pub fn encode_overlay<'a>(
         return Err(OverlayCodecError::UnsortedOrDuplicate { symbol: pair[0].symbol });
     }
     let entry_count = u32::try_from(sorted.len())
-        .map_err(|_| OverlayCodecError::TooLarge { what: "entry count" })?;
+        .map_err(|cause| OverlayCodecError::Integer { what: "entry count", cause })?;
     let min_align = if platform.is_x86_64() { 1u32 } else { 4u32 };
 
     let mut total = OVERLAY_HEADER_LEN
@@ -423,7 +436,7 @@ pub fn encode_overlay<'a>(
         }
         let rec_len = entry.record.bytes().len();
         let _ = u32::try_from(rec_len)
-            .map_err(|_| OverlayCodecError::TooLarge { what: "record byte length" })?;
+            .map_err(|cause| OverlayCodecError::Integer { what: "record byte length", cause })?;
         total = total
             .checked_add(OVERLAY_ENTRY_HEADER_LEN)
             .and_then(|n| n.checked_add(rec_len))
@@ -455,7 +468,7 @@ pub fn encode_overlay<'a>(
             .max(min_align);
         let rec_bytes = entry.record.bytes();
         let rec_len = u32::try_from(rec_bytes.len())
-            .map_err(|_| OverlayCodecError::TooLarge { what: "record byte length" })?;
+            .map_err(|cause| OverlayCodecError::Integer { what: "record byte length", cause })?;
         out.extend_from_slice(&entry.symbol.0);
         out.extend_from_slice(&entry.expected_abi_hash);
         out.extend_from_slice(&align.to_le_bytes());
@@ -702,9 +715,9 @@ pub fn measure_overlay_slab(
         .checked_add(veneer_bytes)
         .ok_or(OverlayApplyError::AddressOverflow { what: "overlay slab bytes" })?;
     let code_len = usize::try_from(code_end)
-        .map_err(|_| OverlayApplyError::AddressOverflow { what: "overlay code slab" })?;
+        .map_err(|cause| OverlayApplyError::Integer { what: "overlay code slab", cause })?;
     let slab_len = usize::try_from(total_u64)
-        .map_err(|_| OverlayApplyError::AddressOverflow { what: "overlay slab bytes" })?;
+        .map_err(|cause| OverlayApplyError::Integer { what: "overlay slab bytes", cause })?;
 
     Ok(OverlaySlabMeasure {
         code_len,
@@ -808,7 +821,7 @@ pub fn plan_overlay_application<'a>(
         .checked_add(usize_to_u64(veneer_count).saturating_mul(OVERLAY_VENEER_LEN))
         .ok_or(OverlayApplyError::AddressOverflow { what: "overlay slab total" })?;
     let total_slab_len = usize::try_from(total_slab_u64)
-        .map_err(|_| OverlayApplyError::AddressOverflow { what: "overlay slab total" })?;
+        .map_err(|cause| OverlayApplyError::Integer { what: "overlay slab total", cause })?;
     debug_assert!(total_slab_len <= measure.slab_len);
 
     let mut placed_veneers: AVec<'a, PlacedVeneer> = Vec::with_capacity_in(veneer_count, alloc);
@@ -844,7 +857,7 @@ pub fn plan_overlay_application<'a>(
 
     for (idx, entry) in entries.iter().enumerate() {
         let off = usize::try_from(entry_offsets[idx])
-            .map_err(|_| OverlayApplyError::AddressOverflow { what: "overlay entry offset" })?;
+            .map_err(|cause| OverlayApplyError::Integer { what: "overlay entry offset", cause })?;
         let end = off
             .checked_add(entry.record.code().len())
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay entry end" })?;
@@ -857,8 +870,11 @@ pub fn plan_overlay_application<'a>(
             .ok_or(OverlayApplyError::AddressOverflow { what: "overlay code slice" })?;
         emit_function(entry.symbol, entry.record, exec_addr, 0, dst, &sites).map_err(|error| {
             match error {
-                ExportError::Patch(blaze_code::image::ImageError::OutOfReach { what, .. }) => {
-                    OverlayApplyError::RelocationOutOfReach { symbol: entry.symbol, what }
+                ExportError::Patch(blaze_code::image::ImageError::OutOfReach { symbol, at, what }) => {
+                    OverlayApplyError::RelocationOutOfReach { symbol, at, what, cause: None }
+                }
+                ExportError::Displacement { symbol, at, what, cause } => {
+                    OverlayApplyError::RelocationOutOfReach { symbol, at, what, cause: Some(cause) }
                 }
                 other => OverlayApplyError::RelocationFailed { symbol: entry.symbol, error: other },
             }
@@ -883,7 +899,7 @@ pub fn plan_overlay_application<'a>(
     for veneer in placed_veneers.iter() {
         let rel = veneer.at.wrapping_sub(overlay_exec_base);
         let off = usize::try_from(rel)
-            .map_err(|_| OverlayApplyError::AddressOverflow { what: "veneer offset" })?;
+            .map_err(|cause| OverlayApplyError::Integer { what: "veneer offset", cause })?;
         let slice = buffers
             .0
             .code_bytes
@@ -937,41 +953,21 @@ impl<'a> Reader<'a> {
         Ok(slice)
     }
 
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], OverlayCodecError> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N)?);
+        Ok(bytes)
+    }
+
     fn u16(&mut self) -> Result<u16, OverlayCodecError> {
-        let b: [u8; 2] = self.take(2)?.try_into().map_err(|_| OverlayCodecError::Truncated {
-            need: self.pos + 2 + OVERLAY_CHECKSUM_LEN,
-            have: self.bytes.len() + OVERLAY_CHECKSUM_LEN,
-        })?;
-        Ok(u16::from_le_bytes(b))
+        Ok(u16::from_le_bytes(self.fixed()?))
     }
 
     fn u32(&mut self) -> Result<u32, OverlayCodecError> {
-        let b: [u8; 4] = self.take(4)?.try_into().map_err(|_| OverlayCodecError::Truncated {
-            need: self.pos + 4 + OVERLAY_CHECKSUM_LEN,
-            have: self.bytes.len() + OVERLAY_CHECKSUM_LEN,
-        })?;
-        Ok(u32::from_le_bytes(b))
+        Ok(u32::from_le_bytes(self.fixed()?))
     }
 
     fn u64(&mut self) -> Result<u64, OverlayCodecError> {
-        let b: [u8; 8] = self.take(8)?.try_into().map_err(|_| OverlayCodecError::Truncated {
-            need: self.pos + 8 + OVERLAY_CHECKSUM_LEN,
-            have: self.bytes.len() + OVERLAY_CHECKSUM_LEN,
-        })?;
-        Ok(u64::from_le_bytes(b))
-    }
-
-    fn bytes16(&mut self) -> Result<[u8; 16], OverlayCodecError> {
-        self.take(16)?.try_into().map_err(|_| OverlayCodecError::Truncated {
-            need: self.pos + 16 + OVERLAY_CHECKSUM_LEN,
-            have: self.bytes.len() + OVERLAY_CHECKSUM_LEN,
-        })
-    }
-
-    fn bytes32(&mut self) -> Result<[u8; 32], OverlayCodecError> {
-        self.take(32)?.try_into().map_err(|_| OverlayCodecError::Truncated {
-            need: self.pos + 32 + OVERLAY_CHECKSUM_LEN,
-            have: self.bytes.len() + OVERLAY_CHECKSUM_LEN,
-        })
+        Ok(u64::from_le_bytes(self.fixed()?))
     }
 }

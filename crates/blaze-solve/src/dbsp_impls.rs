@@ -121,6 +121,7 @@ pub struct ZEntry<K> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZSetError {
     WeightOverflow,
+    WeightOutOfRange { value: i128, cause: core::num::TryFromIntError },
     DeltaCountOverflow,
     InvalidImplHead { impl_def: Def, head: SelfHeadKey, shape: Shape },
     NegativeImplWeight { impl_def: Def },
@@ -182,7 +183,7 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
     fn accumulate(&mut self, delta: &Self, sign: i64) -> Result<(), ZSetError> using alloc: Alloc<'_> {
         for entry in delta.entries() {
             let sum = i64::from(self.weight(&entry.key)) + sign * i64::from(entry.weight);
-            ZWeight::try_from(sum).map_err(|_| ZSetError::WeightOverflow)?;
+            ZWeight::try_from(sum).map_err(|cause| ZSetError::WeightOutOfRange { value: i128::from(sum), cause })?;
         }
         for entry in delta.entries() {
             let sum = i64::from(self.weight(&entry.key)) + sign * i64::from(entry.weight);
@@ -219,7 +220,8 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
         }
         let mut result = LinearGuard::new(Self::new(), move |v: Self| v.drop_with(alloc));
         for (&key, &weight) in wide.iter() {
-            result.set_weight(key, ZWeight::try_from(weight).map_err(|_| ZSetError::WeightOverflow)?);
+            let narrow = ZWeight::try_from(weight).map_err(|cause| ZSetError::WeightOutOfRange { value: weight, cause })?;
+            result.set_weight(key, narrow);
         }
         Ok(LinearGuard::dismiss(result))
     }

@@ -49,6 +49,7 @@ pub struct Error {
     pattern: String,
     at: usize,
     kind: ErrorKind,
+    number_error: Option<core::num::ParseIntError>,
 }
 
 /// What is wrong with a pattern.
@@ -122,11 +123,19 @@ impl fmt::Display for ErrorKind {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "regex `{}` at byte {}: {}", self.pattern, self.at, self.kind)
+        write!(f, "regex `{}` at byte {}: {}", self.pattern, self.at, self.kind)?;
+        if let Some(err) = &self.number_error {
+            write!(f, ": {err}")?;
+        }
+        Ok(())
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.number_error.as_ref().map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// `c`'s case fold here: its uppercase, then that's lowercase, where each is one character;
 /// else `c`.
@@ -312,7 +321,7 @@ struct Parser<'p> {
 
 impl<'p> Parser<'p> {
     fn error(&self, at: usize, kind: ErrorKind) -> Error {
-        Error { pattern: self.pattern.to_owned(), at, kind }
+        Error { pattern: self.pattern.to_owned(), at, kind, number_error: None }
     }
 
     fn rest(&self) -> &'p str {
@@ -411,7 +420,10 @@ impl<'p> Parser<'p> {
         let digits = self.rest().bytes().take_while(u8::is_ascii_digit).count();
         let text = &self.rest()[..digits];
         self.at += digits;
-        text.parse::<u32>().map_err(|_| self.error(start, ErrorKind::BadRepetition))
+        text.parse::<u32>().map_err(|err| Error {
+            number_error: Some(err),
+            ..self.error(start, ErrorKind::BadRepetition)
+        })
     }
 
     fn repetition(&mut self, start: usize) -> Result<(u32, Option<u32>), Error> {
@@ -685,7 +697,12 @@ struct Compiler<'p> {
 impl Compiler<'_> {
     fn push(&mut self, inst: Inst) -> Result<usize, Error> {
         if self.insts.len() >= self.limit {
-            return Err(Error { pattern: self.pattern.to_owned(), at: 0, kind: ErrorKind::TooBig { limit: self.limit } });
+            return Err(Error {
+                pattern: self.pattern.to_owned(),
+                at: 0,
+                kind: ErrorKind::TooBig { limit: self.limit },
+                number_error: None,
+            });
         }
         self.insts.push(inst);
         Ok(self.insts.len() - 1)

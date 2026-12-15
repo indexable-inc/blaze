@@ -101,7 +101,7 @@ pub(super) fn parse(file: &[u8], image: &mut BinaryImage) -> Result<(), DiffErro
 
 fn fixed_name(field: &[u8]) -> Result<&str, DiffError> {
     let length = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    core::str::from_utf8(&field[..length]).map_err(|_| DiffError::Malformed("Mach-O name encoding"))
+    core::str::from_utf8(&field[..length]).map_err(|cause| DiffError::Encoding { field: "Mach-O name encoding", cause })
 }
 
 fn segment(file: &[u8], command: &[u8], image: &mut BinaryImage) -> Result<Segment, DiffError> using alloc: Alloc<'_> {
@@ -237,7 +237,7 @@ fn size_symbols(image: &mut BinaryImage) using alloc: Alloc<'_> {
 }
 
 fn uleb(bytes: &mut &[u8]) -> Result<u64, DiffError> {
-    let (value, len) = blaze_leb128::decode_u64(bytes).map_err(|_| DiffError::Malformed("Mach-O export trie ULEB128"))?;
+    let (value, len) = blaze_leb128::decode_u64(bytes).map_err(DiffError::ExportTrieLeb)?;
     *bytes = &bytes[len..];
     Ok(value)
 }

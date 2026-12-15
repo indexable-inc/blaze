@@ -7,8 +7,8 @@
 //! writer's bytes follow, so a command's bytes are its `cmdsize` by construction and every
 //! `cmdsize` is a multiple of 8 (names NUL-padded to 8). The room the layout kept for the header
 //! (where the first section starts) is checked against the list in every build: past it is
-//! [`CommandsError::Room`], never a debug assertion. A value a field cannot hold (a 32-bit
-//! offset, a 16-byte name) is [`CommandsError::Field`], naming the field.
+//! [`CommandsError::Room`], never a debug assertion. [`CommandsError::Integer`] and
+//! [`CommandsError::Field`] name the field that cannot hold a value.
 
 use blaze_own::{Alloc, cap::Vec};
 
@@ -141,10 +141,12 @@ pub(crate) enum CommandsError {
     Room { need: u64, room: u64 },
     /// `value` does not fit field `what`.
     Field { what: &'static str, value: u64 },
+    /// `value` cannot be encoded in the 32-bit field `what`.
+    Integer { what: &'static str, value: u64, cause: core::num::TryFromIntError },
 }
 
 fn field(what: &'static str, value: u64) -> Result<u32, CommandsError> {
-    u32::try_from(value).map_err(|_| CommandsError::Field { what, value })
+    u32::try_from(value).map_err(|cause| CommandsError::Integer { what, value, cause })
 }
 
 fn name16(out: &mut Vec<u8>, name: &str, what: &'static str) -> Result<(), CommandsError> using alloc: Alloc<'_> {

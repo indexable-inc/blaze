@@ -35,6 +35,8 @@ pub enum Limit {
 /// Input the solver cannot have been given by a correct world or arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
+    /// A portable offset or length cannot be represented on this host.
+    PortableWidth { value: u32, cause: core::num::TryFromIntError },
     /// A portable answer's handle past its nodes, or a child not before its parent.
     PortableIndex { node: u32, len: u32 },
     /// A generic parameter index past the arguments it is instantiated with. `at` is the line

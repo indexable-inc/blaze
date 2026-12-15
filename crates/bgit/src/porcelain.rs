@@ -2331,8 +2331,8 @@ fn parse_stash_index(raw: Option<&str>) -> io::Result<usize> {
         .strip_prefix("stash@{")
         .and_then(|r| r.strip_suffix('}'))
         .unwrap_or(s);
-    inner.parse::<usize>().map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid stash reference `{s}`"))
+    inner.parse::<usize>().map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid stash reference `{s}`: {e}"))
     })
 }
 

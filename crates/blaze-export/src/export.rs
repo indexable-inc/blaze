@@ -701,7 +701,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         Platform::MacosArm64 => {
             let (extra_const, extra_data) = count_macho_custom_sections(program.data, sections)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
-                .map_err(|_| ExportError::TooLarge { what: "__TEXT,__blaze_ver", len: u64::MAX })?;
+                .map_err(|cause| ExportError::Integer { cause, what: "__TEXT,__blaze_ver", len: u64::MAX })?;
             #[cfg(feature = "native")]
             let libraries = natives.as_ref().map(|(_, libraries)| &libraries[..]);
             #[cfg(not(feature = "native"))]
@@ -801,7 +801,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 uuid_seed: seed,
                 binary_uuid: [0; 16],
                 bound_imports: u32::try_from(bound)
-                    .map_err(|_| ExportError::TooLarge { what: "bound import count", len: usize_to_u64(bound) })?,
+                    .map_err(|cause| ExportError::Integer { cause, what: "bound import count", len: usize_to_u64(bound) })?,
                 eh_functions,
                 tls_indices_at: text_plan.tls_indices_at(),
                 tls_symbols: tls_symbols.as_slice(),
@@ -1100,7 +1100,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         Platform::MacosArm64 => {
             let (extra_const, extra_data) = count_macho_custom_sections(program.data, sections)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
-                .map_err(|_| ExportError::TooLarge { what: "__TEXT,__blaze_ver", len: u64::MAX })?;
+                .map_err(|cause| ExportError::Integer { cause, what: "__TEXT,__blaze_ver", len: u64::MAX })?;
             #[cfg(feature = "native")]
             let libraries = natives.as_ref().map(|(_, libraries)| &libraries[..]);
             #[cfg(not(feature = "native"))]
@@ -1419,8 +1419,8 @@ fn summarize_exported(
             }
         }
     }
-    let imports = u32::try_from(bound).map_err(|_| ExportError::TooLarge { what: "bound import count", len: u64::MAX })?;
-    let len = u64::try_from(out_len).map_err(|_| ExportError::TooLarge { what: "output length", len: u64::MAX })?;
+    let imports = u32::try_from(bound).map_err(|cause| ExportError::Integer { cause, what: "bound import count", len: usize_to_u64(bound) })?;
+    let len = u64::try_from(out_len).map_err(|cause| ExportError::Integer { cause, what: "output length", len: u64::MAX })?;
     Ok(Exported {
         platform,
         functions,
@@ -1882,6 +1882,8 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
 /// binary in place and the caller must run a full [`export_par`] (Rule 3: never silently corrupt).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeltaRefusal {
+    Integer { what: &'static str, error: core::num::TryFromIntError },
+    GotStub { symbol: Symbol, error: ExportError },
     /// The image length or format identity does not match the baseline.
     ImageMismatch,
     /// The slot table records an interrupted patch commit.
@@ -1920,6 +1922,8 @@ pub enum DeltaRefusal {
 impl fmt::Display for DeltaRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            DeltaRefusal::Integer { what, error } => write!(f, "{what}: {error}"),
+            DeltaRefusal::GotStub { symbol, error } => write!(f, "GOT stub for {symbol}: {error}"),
             DeltaRefusal::ImageMismatch => write!(f, "image length or identity does not match the baseline SlotTable"),
             DeltaRefusal::PatchInProgress => write!(f, "the baseline SlotTable records a patch commit in progress"),
             DeltaRefusal::FunctionNotInSlots { symbol } => {
@@ -2291,7 +2295,7 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
                 let Some(Ok(digest)) = *result else {
                     return Err(ExportError::IncompleteWorker { what: "delta relocation" });
                 };
-                let count = u32::try_from(item.record.relocs()).map_err(|_| ExportError::TooLarge {
+                let count = u32::try_from(item.record.relocs()).map_err(|cause| ExportError::Integer { cause,
                     what: "slot relocation count",
                     len: usize_to_u64(item.record.relocs()),
                 })?;
@@ -2321,7 +2325,7 @@ fn summarize_incremental(
     identity: [u8; 16],
 ) -> Result<Exported, ExportError> {
     let functions = u32::try_from(tiers.len())
-        .map_err(|_| ExportError::TooLarge { what: "function count", len: u64::MAX })?;
+        .map_err(|cause| ExportError::Integer { cause, what: "function count", len: usize_to_u64(tiers.len()) })?;
     let mut fast = 0u32;
     let mut optimized = 0u32;
     for tier in tiers {
@@ -2341,7 +2345,7 @@ fn summarize_incremental(
         }
     }
     let len = u64::try_from(image_len)
-        .map_err(|_| ExportError::TooLarge { what: "output length", len: u64::MAX })?;
+        .map_err(|cause| ExportError::Integer { cause, what: "output length", len: u64::MAX })?;
     Ok(Exported {
         platform: slots.platform(),
         functions,
