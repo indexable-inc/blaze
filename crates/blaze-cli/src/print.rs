@@ -14,7 +14,6 @@ use blaze_report::frame::words::{self, Area, HelpKind, WordsError};
 use blaze_report::frame::{Caps, Closing, Counts, Coverage, Edit, Finding, Fixes, Form, Input, LINK_FILE, Mark, Source, closing as closing_line, render};
 
 use crate::fix::{Change, Id, Listed};
-use crate::guarded::{Guarded, guard};
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, ReadWrite};
 use bstd::mem::{Bytes, Frame};
@@ -915,6 +914,7 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
             let alloc = erased.handle();
             let mut line = guard(String::new(), alloc);
             if shown.view == View::Person {
+                use core::fmt::Write as _;
                 let label = severity.label();
                 let mut writer = crate::grant_spec::TryStringWriter::new(&mut line);
                 writeln!(writer, "{about}: {label}[{}]: {message}", l.code())
@@ -923,9 +923,6 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
                 let plain = Plain { id: l.id.as_str(), severity, code: l.code(), path: about.as_str(), text: None, start: 0, end: 0, message, fix: None };
                 with alloc = alloc { written(&mut line.0, &plain, shown.view)?; }
             }
-            let mut line = guard(String::new(), erased.handle());
-            let plain = Plain { id: l.id.as_str(), severity, code: l.code(), path: about.as_str(), text: None, start: 0, end: 0, message, fix: None };
-            with alloc = erased.handle() { written(&mut line.0, &plain, shown.view)?; }
             Ok(line)
         });
     };

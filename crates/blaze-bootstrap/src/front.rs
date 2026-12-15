@@ -5978,7 +5978,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             names.expansions.get(&blaze_scope::task::key_of(names.key, body, "blocks", "", 0)).is_some()
         }) {
             let nested = with alloc = self.alloc { blaze_zir::nested::scan(text) };
-            hand_modules = blaze_scope::blocks::block_modules(names.key, body, &nested, self.alloc);
+            let modules = blaze_scope::blocks::block_modules(names.key, body, &nested, self.alloc);
             let head = blaze_scope::blocks::head_call_module(names.key, body);
             Some(BlockText { nested, modules, head: Some(head) })
         } else {

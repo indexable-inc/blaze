@@ -22,7 +22,7 @@ use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
 use blaze_toolchain::side::{CANONICAL_RELEASE_TARGETS, SideTriple, TargetSide, cut_triples};
 use blaze_toolchain::{ToolchainId, ToolchainView};
-use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, Scratch, TargetDesc, UnitGraph, UnitKind as GraphKind};
+use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
 
 /// Recorded rustc answers path relative to a Blaze repository root.
 pub(super) const ANSWERS_PATH: &str = "pins/answers/rustc.json";
