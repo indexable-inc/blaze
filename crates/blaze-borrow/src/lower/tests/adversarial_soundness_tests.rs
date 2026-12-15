@@ -34,6 +34,7 @@ use super::region_fixture::{Decls, FnHead, P0, P1, WithRegions, checked, finding
 #[derive(Default)]
 struct AdvFacts {
     copy_adts: vec::Vec<ItemKey>,
+    drop_adts: [Option<ItemKey>; 2],
     cell_adt: Option<ItemKey>,
     s_adt: Option<ItemKey>,
     pair_adt: Option<ItemKey>,
@@ -105,8 +106,8 @@ impl Facts for AdvFacts {
         let is_copy = self.copy_adts.contains(&k);
         Some(AdtFacts {
             copy: is_copy,
-            drop_impl: false,
-            needs_drop: false,
+            drop_impl: self.drop_adts.contains(&Some(k)),
+            needs_drop: self.drop_adts.contains(&Some(k)),
             lifetimes: 0,
             union: false,
             is_enum: self.solve_result == Some(k),
@@ -124,7 +125,9 @@ impl Facts for AdvFacts {
         Some(false)
     }
     fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
-        if self.cell_adt == Some(k) {
+        if self.cell_adt == Some(k) && self.drop_adts.contains(&Some(k)) {
+            Some(&[true])
+        } else if self.cell_adt == Some(k) {
             Some(&[false])
         } else {
             Some(&[])
@@ -144,6 +147,9 @@ impl Facts for AdvFacts {
         }
     }
     fn field(&self, k: ItemKey, v: u32, name: Name) -> Option<u32> {
+        if self.cell_adt == Some(k) && self.drop_adts.contains(&Some(k)) && name == Name::of_index(0) {
+            return Some(0);
+        }
         if self.solve_result == Some(k) {
             if v == 0 && name == Name::of("order") {
                 return Some(0);
@@ -162,6 +168,9 @@ impl Facts for AdvFacts {
         None
     }
     fn field_count(&self, k: ItemKey, v: u32) -> Option<u32> {
+        if self.cell_adt == Some(k) && self.drop_adts.contains(&Some(k)) {
+            return Some(1);
+        }
         if self.solve_result == Some(k) {
             return [2, 1].get(v as usize).copied();
         }
@@ -605,6 +614,7 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
             if adt == self.tok_k {
                 Some(LinearAdt {
                     mark: Mark::Linear,
+                    drop_boundary: false,
                     holds: Holds::default(),
                     is_enum: false,
                     variants: 1,
@@ -760,27 +770,41 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     use crate::lower::linear::DropWithCandidate;
 
     // Supply the head facts normally read by front2. The flow computes every candidate.
-    struct Heads {
+    struct Heads<'a> {
+        using_params: &'a [UsingParam],
         cap: ItemKey,
         alloc: ItemKey,
+        direct_allocators: [ItemKey; 2],
         provider: ItemKey,
         guard: ItemKey,
+        guarded: ItemKey,
         option: ItemKey,
         wrapper: ItemKey,
         sink: ItemKey,
         borrow_sink: ItemKey,
         replace_sink: ItemKey,
     }
-    impl LinearFacts for Heads {
+    impl LinearFacts for Heads<'_> {
+        fn owner_using_params(&self) -> &[UsingParam] {
+            self.using_params
+        }
         fn adt(&self, k: ItemKey) -> Option<LinearAdt> {
             let option = k == self.option;
             let marked = k == self.cap || k == self.guard;
-            if !marked && !option && k != self.wrapper && k != self.alloc && k != self.provider {
+            let wrapper = k == self.wrapper || k == self.guarded;
+            if !marked && !option && !wrapper && k != self.alloc && !self.direct_allocators.contains(&k) && k != self.provider {
                 return None;
             }
+            let mark = if marked { Mark::Linear } else { Mark::None };
+            let drop_boundary = LinearAdt::drop_boundary(mark, k == self.guard || k == self.guarded, k == self.cap);
             Some(LinearAdt {
-                mark: if marked { Mark::Linear } else { Mark::None },
-                holds: if option || k == self.wrapper { Holds { fixed: 0, args: 1, args_m: u64::from(option) } } else { Holds::default() },
+                mark,
+                drop_boundary,
+                holds: if (option || wrapper) && !drop_boundary {
+                    Holds { fixed: 0, args: 1, args_m: u64::from(option) }
+                } else {
+                    Holds::default()
+                },
                 is_enum: option,
                 variants: if option { 2 } else { 1 },
                 boxed: false,
@@ -791,7 +815,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
             (field < self.field_count(k, variant)?).then_some(self.adt(k)?.holds)
         }
         fn field_count(&self, k: ItemKey, variant: u32) -> Option<u32> {
-            Some(u32::from((k == self.option && variant == 1) || (k == self.wrapper && variant == 0)))
+            Some(u32::from((k == self.option && variant == 1) || ((k == self.wrapper || k == self.guarded) && variant == 0)))
         }
         fn callee(&self, k: ItemKey) -> LinCallee {
             if k == self.sink || k == self.borrow_sink || k == self.replace_sink {
@@ -810,7 +834,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
                     && matches!(tys.node(*text), Ok(PNode::Adt(k, _)) if k == self.cap);
             }
             let Ok(PNode::Adt(k, args)) = tys.node(ty) else { return false };
-            if k == self.option {
+            if k == self.option || k == self.wrapper {
                 let Ok([inner]) = tys.list(args) else { return false };
                 return matches!(tys.node(*inner), Ok(PNode::Adt(key, _)) if key == self.cap);
             }
@@ -822,19 +846,23 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
             if !self.may_have_drop_with(tys, ty) {
                 return None;
             }
-            let mut bindings = candidates.iter().filter(|c| {
-                c.form == BindingForm::Owned && matches!(tys.node(c.base_ty), Ok(PNode::Adt(k, _)) if k == self.alloc)
-            });
-            let Some(binding) = bindings.next() else { return Some(Err(LinearKind::DropWithMissing)) };
-            Some(if bindings.next().is_some() {
-                Err(LinearKind::DropWithAmbiguous)
-            } else if !binding.initialized {
-                Err(LinearKind::DropWithUninitialized)
-            } else if binding.borrow == BorrowState::MutablyBorrowed {
-                Err(LinearKind::DropWithBlockedByBorrow)
-            } else {
-                Ok(())
-            })
+            for tier in DropWithCandidate::tiers(candidates) {
+                let mut bindings = tier.iter().filter(|c| {
+                    c.form == BindingForm::Owned
+                        && matches!(tys.node(c.base_ty), Ok(PNode::Adt(k, _)) if k == self.alloc || self.direct_allocators.contains(&k))
+                });
+                let Some(binding) = bindings.next() else { continue };
+                return Some(if bindings.next().is_some() {
+                    Err(LinearKind::DropWithAmbiguous)
+                } else if !binding.initialized {
+                    Err(LinearKind::DropWithUninitialized)
+                } else if binding.borrow == BorrowState::MutablyBorrowed {
+                    Err(LinearKind::DropWithBlockedByBorrow)
+                } else {
+                    Ok(())
+                });
+            }
+            Some(Err(LinearKind::DropWithMissing))
         }
     }
 
@@ -846,7 +874,14 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     let alloc = fx.strukt("Alloc", 0, &[]);
     let alloc_ty = fx.adt(alloc, &[]);
     let alloc_ref = fx.r(Mutbl::Mut, alloc_ty);
+    let bump = fx.strukt("Bump", 0, &[]);
+    let bump_ty = fx.adt(bump, &[]);
+    let make_bump = fx.func("make_bump", 0, &[], bump_ty, [].into());
+    let arena = fx.strukt("Arena", 0, &[]);
+    let arena_ty = fx.adt(arena, &[]);
+    let make_arena = fx.func("make_arena", 0, &[], arena_ty, [].into());
     fx.imp("impl Copy for Alloc", 0, alloc_ty, Some((copy, &[])), &[], [].into());
+    // This provider needs a proven Provide conversion to supply Alloc.
     let provider = fx.strukt("Provider", 0, &[]);
     let provider_ty = fx.adt(provider, &[]);
     let provide = fx.tr("Provide", 2, [].into(), &[]);
@@ -861,7 +896,10 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     fx.set_using_params(use_alloc, &[UsingParam { name: Name::of("alloc"), param_index: 0, mutbl: Mutbl::Not }]);
     let cap = fx.strukt("CapVec", 0, &[]);
     let vec_ty = fx.adt(cap, &[]);
-    let guard = fx.strukt("LinearGuard", 0, &[]);
+    // Synthetic explicitly marked guard. Ordinary Drop cannot erase its own mark
+    // or take precedence over a directly implemented DropWith.
+    assert!(!LinearAdt::drop_boundary(Mark::None, true, true));
+    let guard = fx.strukt("MarkedGuard", 0, &[]);
     let guard_ty = fx.adt(guard, &[]);
     let mixed = fx.tuple(&[vec_ty, guard_ty]);
     let id = fx.ty(PNode::Uint(UintTy::U32));
@@ -870,22 +908,33 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     let wrapped = fx.adt(option, &[vec_ty]);
     let wrapper = fx.tuple_strukt("Wrapper", 1, &[t]);
     let wrapper_ty = fx.adt(wrapper, &[t]);
+    let plain_vec = fx.adt(wrapper, &[vec_ty]);
+    let guarded = fx.tuple_strukt("Guarded", 1, &[t]);
+    fx.use_path("Guarded", blaze_typeck::Def::Ctor { adt: guarded, variant: 0, kind: blaze_typeck::CtorKind::Tuple });
+    let guarded_vec = fx.adt(guarded, &[vec_ty]);
+    let guarded_option = fx.adt(option, &[guarded_vec]);
+    let guarded_row = fx.tuple(&[guarded_vec, id]);
     let wrap = fx.func("wrap", 1, &[t], wrapper_ty, [].into());
     let sink = fx.func("sink", 1, &[t], unit, [].into());
     let nested = fx.func("nested", 0, &[alloc_ty], unit, [].into());
     let siblings = fx.func("siblings", 0, &[alloc_ty, alloc_ty], unit, [].into());
     let make_alloc = fx.func("make_alloc", 0, &[], alloc_ty, [].into());
+    let make_provider = fx.func("make_provider", 0, &[], provider_ty, [].into());
     let make_cap = fx.func("make_cap", 0, &[], vec_ty, [].into());
     let make_guard = fx.func("make_guard", 0, &[], guard_ty, [].into());
     let mut_t = fx.r(Mutbl::Mut, t);
     let borrow_sink = fx.func("borrow_sink", 1, &[mut_t], unit, [].into());
     let replace_sink = fx.func("replace_sink", 1, &[mut_t, t], unit, [].into());
-    let heads = Heads { cap, alloc, provider, guard, option, wrapper, sink, borrow_sink, replace_sink };
+    let heads = Heads {
+        using_params: &[], cap, alloc, direct_allocators: [bump, arena], provider,
+        guard, guarded, option, wrapper, sink, borrow_sink, replace_sink,
+    };
     let mut decls = Decls::new();
-    for k in [alloc, provider, cap, guard, option, wrapper] {
+    for k in [alloc, bump, arena, provider, cap, guard, guarded, option, wrapper] {
         decls.adt(k, 0);
     }
     decls.field(wrapper, 0, 0, t, &[]);
+    decls.field(guarded, 0, 0, t, &[]);
     decls.field(option, 1, 0, t, &[]);
     decls.func(wrap, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[t], output: wrapper_ty, slots: &[] });
     decls.func(sink, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[t], output: unit, slots: &[] });
@@ -894,26 +943,41 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     decls.func(use_alloc, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty], output: unit, slots: &[] });
     decls.func(nested, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty], output: unit, slots: &[] });
     decls.func(siblings, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[alloc_ty, alloc_ty], output: unit, slots: &[] });
-    for (maker, output) in [(make_cap, vec_ty), (make_guard, guard_ty), (make_alloc, alloc_ty)] {
+    for (maker, output) in [
+        (make_cap, vec_ty), (make_guard, guard_ty), (make_alloc, alloc_ty),
+        (make_provider, provider_ty), (make_bump, bump_ty), (make_arena, arena_ty),
+    ] {
         decls.func(maker, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output, slots: &[] });
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Action {
         Exit, Return, Sink, BorrowSink, Capture, Convert, Ambiguous, Overwrite, WrappedCapture,
-        WithAlias, WithCopies, ChainedCopies, CopiesAndSibling, RefContext, SharedSpan,
+        UsingAndLocal, WithAndLocal, NestedWith, SiblingWith, SiblingDrop, InnerConvert,
+        ConstructGuarded, ConstructAndSink, ReplaceField,
+        LocalCopy, WithAlias, WithCopies, ChainedCopies, CopiesAndSibling, RefContext, SharedSpan,
     }
     use Action::{
         Ambiguous, BorrowSink, Capture, ChainedCopies, Convert, CopiesAndSibling, Exit, Overwrite, RefContext,
-        Return, SharedSpan, Sink, WithAlias, WithCopies, WrappedCapture,
+        ConstructAndSink, ConstructGuarded, InnerConvert, LocalCopy, NestedWith, ReplaceField, Return, SharedSpan,
+        SiblingDrop, SiblingWith, Sink, UsingAndLocal, WithAlias, WithAndLocal, WithCopies, WrappedCapture,
     };
     let cases = [
         ("early_return", vec_ty, true, Return, None),
         ("capture", vec_ty, true, Capture, None),
         ("wrapped_capture", vec_ty, true, WrappedCapture, None),
         ("copied_context", vec_ty, true, WithAlias, None),
+        ("incidental_copy", vec_ty, true, LocalCopy, None),
         ("two_copies", vec_ty, true, WithCopies, None),
         ("chained_copies", vec_ty, true, ChainedCopies, None),
-        ("copies_and_sibling", vec_ty, true, CopiesAndSibling, Some(LinearKind::GenericSink)),
+        ("copies_and_sibling", vec_ty, true, CopiesAndSibling, None),
+        ("using_and_incidental", vec_ty, true, UsingAndLocal, None),
+        ("with_and_incidental", vec_ty, false, WithAndLocal, None),
+        ("nested_with", vec_ty, true, NestedWith, None),
+        // A generic call reports the failed transfer. Dropping in the same
+        // lexical environment exposes the underlying resolution error.
+        ("sibling_with", vec_ty, true, SiblingWith, Some(LinearKind::GenericSink)),
+        ("sibling_drop", vec_ty, true, SiblingDrop, Some(LinearKind::DropWithAmbiguous)),
+        ("inner_convert", vec_ty, true, InnerConvert, None),
         ("shared_call_span", vec_ty, false, SharedSpan, None),
         ("provide", vec_ty, true, Convert, None),
         ("ambiguous", vec_ty, true, Ambiguous, Some(LinearKind::DropWithAmbiguous)),
@@ -921,7 +985,18 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         ("drop_vec", vec_ty, true, Exit, None),
         ("missing_alloc", vec_ty, false, Exit, Some(LinearKind::DropWithMissing)),
         ("ref_is_not_owned", vec_ty, true, RefContext, Some(LinearKind::DropWithMissing)),
-        ("drop_guard", guard_ty, true, Exit, Some(LinearKind::Dropped)),
+        ("linear_with_drop", guard_ty, true, Exit, Some(LinearKind::Dropped)),
+        ("guarded_vec", guarded_vec, false, Exit, None),
+        ("guarded_sink", guarded_vec, false, Sink, None),
+        ("construct_guarded", vec_ty, false, ConstructGuarded, None),
+        ("construct_then_sink", vec_ty, false, ConstructAndSink, None),
+        ("replace_guarded_field", guarded_vec, false, ReplaceField, Some(LinearKind::DropWithMissing)),
+        ("replace_guarded_field_using", guarded_vec, true, ReplaceField, None),
+        ("guarded_option", guarded_option, false, Exit, None),
+        ("guarded_row", guarded_row, false, Sink, None),
+        ("plain_vec", plain_vec, false, Exit, Some(LinearKind::DropWithMissing)),
+        ("plain_vec_sink", plain_vec, false, Sink, Some(LinearKind::GenericSink)),
+        ("missing_option", wrapped, false, Exit, Some(LinearKind::DropWithMissing)),
         ("drop_mixed", mixed, true, Exit, Some(LinearKind::Dropped)),
         ("drop_option", wrapped, true, Exit, None),
         ("pass_vec", vec_ty, true, Sink, None),
@@ -936,10 +1011,21 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     let owners = cases.map(|(name, ty, using_alloc, action, _)| {
         let cap_ty = if action == Convert { provider_ty } else if action == RefContext { alloc_ref } else { alloc_ty };
         let params = [ty, if action == Overwrite { ty } else { cap_ty }, cap_ty];
-        let n = if matches!(action, Ambiguous | Overwrite | CopiesAndSibling) { 3 } else if using_alloc { 2 } else { 1 };
+        let n = if matches!(action, Ambiguous | Overwrite | CopiesAndSibling | InnerConvert) {
+            3
+        } else if using_alloc {
+            2
+        } else {
+            1
+        };
         let inputs = &params[..n];
         let owner = fx.func(name, 0, inputs, unit, [].into());
-        if using_alloc && !matches!(action, WithAlias | WithCopies | ChainedCopies | CopiesAndSibling | RefContext) {
+        if matches!(action, Ambiguous | InnerConvert) {
+            fx.set_using_params(owner, &[
+                UsingParam { name: Name::of("other"), param_index: 1, mutbl: Mutbl::Not },
+                UsingParam { name: Name::of("alloc"), param_index: 2, mutbl: Mutbl::Not },
+            ]);
+        } else if using_alloc && !matches!(action, LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling | RefContext) {
             fx.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), param_index: (n - 1) as u32, mutbl: Mutbl::Not }]);
         }
         if action == RefContext {
@@ -950,17 +1036,51 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         owner
     });
     fx.finish();
-    for (owner, (name, _, using_alloc, action, expected)) in owners.into_iter().zip(cases) {
-        let generic = if action == WrappedCapture { wrapper } else { option };
-        let facts = AdvFacts { copy_adts: [alloc].into(), cell_adt: Some(generic), ..AdvFacts::default() };
+    for (owner, (name, ty, using_alloc, action, expected)) in owners.into_iter().zip(cases) {
+        let heads = Heads { using_params: fx.sig_of(owner).expect("owner signature").using_params, ..heads };
+        let generic = if action == WrappedCapture || ty == plain_vec {
+            wrapper
+        } else if matches!(action, ConstructGuarded | ConstructAndSink) || ty == guarded_vec || ty == guarded_row {
+            guarded
+        } else {
+            option
+        };
+        let facts = AdvFacts {
+            copy_adts: [alloc].into(),
+            drop_adts: [Some(guard), Some(guarded)],
+            cell_adt: Some(generic),
+            ..AdvFacts::default()
+        };
         let mut b = Bb::new();
-        let x = if matches!(action, Overwrite | BorrowSink) { b.param_mut("x") } else { b.param("x") };
-        let other = matches!(action, Ambiguous | Overwrite | CopiesAndSibling).then(|| b.param("other"));
-        let aliases = matches!(action, WithAlias | WithCopies | ChainedCopies | CopiesAndSibling);
+        let x = if matches!(action, Overwrite | BorrowSink | ReplaceField) { b.param_mut("x") } else { b.param("x") };
+        let other = matches!(action, Ambiguous | Overwrite | CopiesAndSibling | InnerConvert)
+            .then(|| b.param("other"));
+        let aliases = matches!(action, LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling);
         let context = using_alloc.then(|| b.param(if aliases { "handle" } else { "alloc" }));
         let mut shared_span = None;
         let root = match action {
             Exit | Ambiguous | RefContext => b.block(&[], None),
+            UsingAndLocal | WithAndLocal => {
+                let [bump, arena, provider] = ["make_bump", "make_arena", "make_provider"].map(|name| {
+                    let maker = b.path(&[name]);
+                    let init = b.call(maker, &[]);
+                    let scratch = b.bind(name);
+                    b.let_(scratch, None, init)
+                });
+                let arg = b.local(x);
+                let sink = b.path(&["sink"]);
+                let call = b.call(sink, &[arg]);
+                if action == WithAndLocal {
+                    let maker = b.path(&["make_alloc"]);
+                    let init = b.call(maker, &[]);
+                    let alloc = b.bind("alloc");
+                    let binding = b.let_(alloc, None, init);
+                    b.mark_with(binding);
+                    b.block(&[bump, arena, provider, binding], Some(call))
+                } else {
+                    b.block(&[bump, arena, provider], Some(call))
+                }
+            }
             Return => b.ret(None),
             SharedSpan => {
                 // The allocator is available at sink(x), but not at make_alloc().
@@ -979,21 +1099,45 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
                 let f = b.path(&["sink"]);
                 b.call(f, &[arg])
             }
+            ReplaceField => {
+                // Replacing a field bypasses the enclosing destructor for the old value.
+                let base = b.local(x);
+                let field = b.field_expr(base, "0");
+                b.exprs[field.ix()] = blaze_typeck::Expr::TupleField { base, index: 0 };
+                let maker = b.path(&["make_cap"]);
+                let value = b.call(maker, &[]);
+                b.assign_expr(field, value)
+            }
+            ConstructGuarded | ConstructAndSink => {
+                // Force the flow to transfer a live linear operand into the wrapper.
+                let value = b.local(x);
+                let ctor = b.path(&["Guarded"]);
+                let guarded = b.call(ctor, &[value]);
+                if action == ConstructAndSink {
+                    let sink = b.path(&["sink"]);
+                    b.call(sink, &[guarded])
+                } else {
+                    let stmt = b.semi(guarded);
+                    b.block(&[stmt], None)
+                }
+            }
             BorrowSink => {
                 let arg = b.local(x);
                 let arg = b.borrow(Mutbl::Mut, arg);
                 let f = b.path(&["borrow_sink"]);
                 b.call(f, &[arg])
             }
-            WithAlias | WithCopies | ChainedCopies | CopiesAndSibling => {
+            LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling => {
                 let alias = b.bind("alloc");
                 let init = b.local(context.expect("handle argument"));
                 let binding = b.let_(alias, None, init);
-                b.mark_with(binding);
+                if action != LocalCopy {
+                    b.mark_with(binding);
+                }
                 let arg = b.local(x);
                 let f = b.path(&["sink"]);
                 let call = b.call(f, &[arg]);
-                let tail = if action == WithAlias {
+                let tail = if matches!(action, LocalCopy | WithAlias) {
                     call
                 } else {
                     // Exercise both a chain and two copies of the original handle.
@@ -1008,6 +1152,44 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
             Convert => {
                 let f = b.path(&["use_alloc"]);
                 b.call(f, &[])
+            }
+            NestedWith | SiblingWith | SiblingDrop | InnerConvert => {
+                // Distinct providers. The inner conversion must beat both outer direct
+                // candidates or the generic sink is ambiguous.
+                let maker = b.path(&[if action == InnerConvert { "make_provider" } else { "make_alloc" }]);
+                let init = b.call(maker, &[]);
+                let inner = b.bind("alloc");
+                let binding = b.let_(inner, None, init);
+                b.mark_with(binding);
+                let arg = b.local(x);
+                let call = if action == SiblingDrop {
+                    None
+                } else {
+                    let sink = b.path(&["sink"]);
+                    Some(b.call(sink, &[arg]))
+                };
+                if action == InnerConvert {
+                    let f = b.path(&["use_alloc"]);
+                    let use_cap = b.call(f, &[]);
+                    let proof = b.semi(use_cap);
+                    b.block(&[binding, proof], call)
+                } else {
+                    let maker = b.path(&["make_alloc"]);
+                    let init = b.call(maker, &[]);
+                    let outer = b.bind(if action == NestedWith { "alloc" } else { "other" });
+                    let first = b.let_(outer, None, init);
+                    b.mark_with(first);
+                    if action == SiblingDrop {
+                        let value = b.bind("value");
+                        let last = b.let_(value, None, arg);
+                        b.block(&[first, binding, last], None)
+                    } else if action == SiblingWith {
+                        b.block(&[first, binding], call)
+                    } else {
+                        let block = b.block(&[binding], call);
+                        b.block(&[first], Some(block))
+                    }
+                }
             }
             Capture | WrappedCapture => {
                 let arg = b.local(x);
@@ -1042,10 +1224,13 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &heads, None, heap).expect("check_linear") else {
-            panic!("{name} skipped linear checking");
-        };
-        assert!(fs.iter().map(|f| f.kind).eq(expected), "{name}: expected {expected:?}, got {fs:?}");
+        let outcome = check_linear(&view, &ck, &with, &heads, None, heap).expect("check_linear");
+        if action != ReplaceField && (ty == guarded_vec || ty == guarded_option || ty == guarded_row) {
+            assert!(matches!(outcome, LinearOutcome::NoLinear), "{name} inherited its guarded field");
+        } else {
+            let LinearOutcome::Checked(fs) = outcome else { panic!("{name} skipped linear checking") };
+            assert!(fs.iter().map(|f| f.kind).eq(expected), "{name}: expected {expected:?}, got {fs:?}");
+        }
     }
 
     // The borrowed place is pinned to its region even though the temporary
@@ -1210,6 +1395,7 @@ fn linear_union_and_linear_type_param_drops_are_caught() {
             if adt == self.tok_k {
                 Some(LinearAdt {
                     mark: Mark::Linear,
+                    drop_boundary: false,
                     holds: Holds::default(),
                     is_enum: false,
                     variants: 1,
@@ -1294,6 +1480,7 @@ fn linear_enum_temporary_requires_full_by_value_destructuring() {
             let is_enum = k == self.result;
             (is_enum || k == self.order).then_some(LinearAdt {
                 mark: Mark::Linear,
+                drop_boundary: false,
                 holds: Holds { fixed: if is_enum { HOLDS_LINEAR } else { 0 }, ..Holds::default() },
                 is_enum,
                 variants: if is_enum { 2 } else { 1 },
