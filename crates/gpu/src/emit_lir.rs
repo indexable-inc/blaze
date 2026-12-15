@@ -1,4 +1,4 @@
-//! Real `BoundKernel -> blaze_air::gpu::AirGpuModule -> blaze_gpu_emit::verify_safe_gpu_air ->
+//! Real `BoundKernel -> blaze_gpu_emit::gpu::AirGpuModule -> blaze_gpu_emit::verify_safe_gpu_air ->
 //! MSL 4.1 / WGSL / SPIR-V 1.6 / NVIDIA PTX 8.7` structured RVSDG lowering bridge (zero Relooper).
 //!
 //! Strictly `#![no_std]`, zero implicit heap allocations (every temporary and output buffer lives
@@ -7,7 +7,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_air::gpu::{
+use blaze_gpu_emit::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteLayoutAnnotation,
     CuteSwizzleAnnotation, CuteTileAnnotation, EffectMask, GpuBuiltinKind, NodeId, NodeKind,
     NumericPolicy, RegionKind, ScalarTy, Uniformity, ValId,

@@ -7,7 +7,6 @@
 # `{"command": "reach-check"}`.
 # crate	clock	env	random	exit	world	test_root
 bgit	34	26	0	0	3	0
-blaze-air	0	2	0	0	0	0
 blaze-alloc-count	0	1	0	0	0	0
 blaze-blake3	3	0	0	0	0	0
 blaze-bstd-convert	0	1	0	0	0	0

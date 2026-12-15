@@ -5,7 +5,6 @@
 # Written by scripts/src/bin/lint_ratchet.rs (`{"command": "write", "suite": "stops"}`), checked in CI.
 # crate	stops
 bgit	204
-blaze-air	432
 blaze-alloc-count	2
 blaze-answer	95
 blaze-api	11
@@ -18,7 +17,7 @@ blaze-base64	35
 blaze-blake3	413
 blaze-borrow	23
 blaze-bstd-convert	112
-blaze-build	659
+blaze-build	864
 blaze-build-script	268
 blaze-bytes	3
 blaze-bzip2	53
@@ -57,13 +56,13 @@ blaze-drive	91
 blaze-dust	1
 blaze-ed25519	60
 blaze-effects	56
-blaze-emit	542
+blaze-emit	1579
 blaze-engine	218
 blaze-env	13
 blaze-expand	471
 blaze-export	253
 blaze-fetch	320
-blaze-flow	1106
+blaze-flow	1134
 blaze-fmt	392
 blaze-format	17
 blaze-format-core	101
@@ -71,7 +70,7 @@ blaze-git	827
 blaze-git-fetch	54
 blaze-git-meta	8
 blaze-glob	44
-blaze-gpu-emit	6
+blaze-gpu-emit	35
 blaze-h1	21
 blaze-h2	72
 blaze-hash	99
@@ -93,7 +92,7 @@ blaze-leb128	2
 blaze-lex	96
 blaze-lint	529
 blaze-lint-defs	137
-blaze-lir	1546
+blaze-lir	1589
 blaze-machine	278
 blaze-manifest	34
 blaze-math	42
@@ -158,7 +157,7 @@ blaze-toolchain	97
 blaze-trace	56
 blaze-tts	69
 blaze-ty	205
-blaze-typeck	824
+blaze-typeck	882
 blaze-unicode	7
 blaze-unit-graph	54
 blaze-units	7

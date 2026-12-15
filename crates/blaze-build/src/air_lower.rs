@@ -2,10 +2,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::tys::{
+use blaze_typeck::typed_body::{
     AggregateKind, AirBody, AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId,
-    ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalKind, Operand,
-    Place, PlaceId, PortableTys, Range, Span, Statement, StmtKind, Unwind, Value,
+    ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalKind, LoweringHints, LoweringView, Operand,
+    Place, PlaceId, PortableTys, Proj, Range, Span, Statement, StmtKind, SuspendKind, Unwind, Value,
 };
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
 use blaze_typeck::borrow_air::identity::{Identity, Role};
@@ -79,8 +79,8 @@ pub(crate) struct LowerFacts<A: Allocator> {
 }
 
 impl<A: Allocator> LowerFacts<A> {
-    pub(crate) fn hints(&self) -> blaze_air::LoweringHints<'_> {
-        blaze_air::LoweringHints {
+    pub(crate) fn hints(&self) -> LoweringHints<'_> {
+        LoweringHints {
             has_drop: Some(self.has_drop),
             has_landing: Some(self.has_landing),
             has_suspend: Some(self.has_suspend),
@@ -124,7 +124,7 @@ impl<A: Allocator> DropWith<Alloc<'_>> for DirectAirLowering<A> {
 }
 
 impl<A: Allocator> DirectAirLowering<A> {
-    pub(crate) fn view(&self) -> blaze_air::LoweringView<'_> {
+    pub(crate) fn view(&self) -> LoweringView<'_> {
         self.builder.as_lowering(self.stmt_order.as_deref())
     }
 
@@ -411,16 +411,16 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let result = cx.declare_param(AbiParamTy::from_synthetic(result_ptr), 0, false)?;
         let state = cx.declare_param(AbiParamTy::from_synthetic(state_pointer), 1, false)?;
         let cx_param = cx.declare_param(AbiParamTy::from_synthetic(cx_pointer), 2, false)?;
-        let dest = cx.project(result, blaze_air::tys::Proj::Deref, poll)?;
-        let env_place = cx.project(state, blaze_air::tys::Proj::Deref, env_ty)?;
+        let dest = cx.project(result, Proj::Deref, poll)?;
+        let env_place = cx.project(state, Proj::Deref, env_ty)?;
 
         let span = cx.span(expr);
         for (i, &(capture, field_ty, referent_ty)) in referents.iter().enumerate() {
-            let field = cx.project(env_place, blaze_air::tys::Proj::Field(ix(i)?), field_ty)?;
+            let field = cx.project(env_place, Proj::Field(ix(i)?), field_ty)?;
             let referent = if capture.how == CaptureKind::ByValue {
                 field
             } else {
-                cx.project(field, blaze_air::tys::Proj::Deref, referent_ty)?
+                cx.project(field, Proj::Deref, referent_ty)?
             };
             if capture.is_whole() {
                 cx.bind(capture.base, referent)?;
@@ -493,7 +493,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
 mod local_gate {
     use core::alloc::Allocator;
 
-    use blaze_air::tys::{AirBodyBuilder, AirTy, Local, LocalDecl, LocalKind, Place, PlaceId};
+    use blaze_typeck::typed_body::{AirBodyBuilder, AirTy, Local, LocalDecl, LocalKind, Place, PlaceId};
     use blaze_own::{Alloc, Vec};
 
     use super::{NonParamLocalKind, ix};
@@ -718,8 +718,7 @@ fn ix(len: usize) -> Result<u32, BuildError> {
 
 #[inline]
 #[blaze::max_complexity(O(1))]
-fn hash_proj_key(parent: PlaceId, projection: blaze_air::tys::Proj) -> u64 {
-    use blaze_air::tys::Proj;
+fn hash_proj_key(parent: PlaceId, projection: Proj) -> u64 {
     let p_hash = match projection {
         Proj::Field(index) => 1u64 ^ (u64::from(index) << 8),
         Proj::Fields(mask) => {
@@ -1034,7 +1033,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 if let StmtKind::Suspend { kind, resume, drop } = stmt {
                     blocks[resume.index()].incoming = true;
                     blocks[drop.index()].incoming = true;
-                    if matches!(kind, blaze_air::tys::SuspendKind::Do { .. }) && block.0 < self.first_do_block {
+                    if matches!(kind, SuspendKind::Do { .. }) && block.0 < self.first_do_block {
                         self.first_do_block = block.0;
                         self.facts.first_do_span = Some(span);
                     }
@@ -1245,10 +1244,9 @@ using alloc: Alloc<'a> {
     fn project(
         &mut self,
         base: PlaceId,
-        projection: blaze_air::tys::Proj,
+        projection: Proj,
         ty: AirTy,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
-        use blaze_air::tys::Proj;
         // Partial drops need all fields of the product or selected enum variant.
         if matches!(projection, Proj::Field(_)) && !self.has_field_child(base) {
             let base_row = self.air.0.places[base.index()];
@@ -1304,7 +1302,7 @@ using alloc: Alloc<'a> {
     fn intern_projection(
         &mut self,
         base: PlaceId,
-        projection: blaze_air::tys::Proj,
+        projection: Proj,
         ty: AirTy,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         let hash = hash_proj_key(base, projection);
@@ -1335,7 +1333,7 @@ using alloc: Alloc<'a> {
                 _ => 0,
             }
         });
-        if matches!(projection, blaze_air::tys::Proj::Field(_)) {
+        if matches!(projection, Proj::Field(_)) {
             self.mark_field_child(base);
         }
         Ok(place)
@@ -1635,7 +1633,7 @@ using alloc: Alloc<'a> {
             let operands = self.ops(&[Operand::Move(ret)])?;
             self.assign(
                 dest,
-                Value::Aggregate { kind: blaze_air::tys::AggregateKind::Adt(ready), ty, operands },
+                Value::Aggregate { kind: AggregateKind::Adt(ready), ty, operands },
                 span,
             )?;
         }
@@ -1655,7 +1653,7 @@ mod contract_assume_tests {
     use super::{
         ContractAssumeMode, lower_checked_to_air, lower_checked_to_air_with_contracts,
     };
-    use blaze_air::tys::StmtKind;
+    use blaze_typeck::typed_body::StmtKind;
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::{
         Adt, BinOp, InferCtx, ItemKey, Needs, Outcome, PortableTys,

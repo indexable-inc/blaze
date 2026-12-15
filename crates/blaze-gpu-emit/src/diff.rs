@@ -13,7 +13,7 @@
 
 use core::fmt;
 
-use blaze_air::gpu::{
+use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp,
     MonoidOp, NumericPolicy, ScalarTy, Shape, VerifiedGraph,
 };

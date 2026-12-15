@@ -10,7 +10,7 @@ use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 
-pub use blaze_air::borrow::FieldMask;
+pub use crate::flow::FieldMask;
 
 /// Mutability of a partial-borrow view loan.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

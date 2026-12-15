@@ -594,7 +594,7 @@ fn render_lean_obligations_module(
     out.push_str("Isolated bitvector proof leaf aligned with `lean/BlazeLir/BlazeAirRules.lean`.\n");
     out.push_str("Once `lake build` verifies each `bv_decide` (or LLM-proved `∀ w, BitVec w`) theorem,\n");
     out.push_str("promote the rule's proof tag to `proof=lean:BlazeLir.BlazeAirRules.<name>` in\n");
-    out.push_str("`crates/blaze-air/src/rules.blzrules` (zero SMT TCB).\n");
+    out.push_str("`crates/blaze-emit/src/stage_b/rules.blzrules` (zero SMT TCB).\n");
     out.push_str("-/\n\n");
     let _ = writeln!(out, "set_option maxHeartbeats {max_heartbeats}\n");
     out.push_str("namespace BlazeLir.BlazeAirRules.Candidates\n\n");

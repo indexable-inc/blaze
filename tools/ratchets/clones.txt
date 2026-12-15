@@ -5,14 +5,13 @@
 # Written by scripts/src/bin/lint_ratchet.rs (`{"command": "write", "suite": "clones"}`), checked in CI.
 # crate	calls
 bgit	57
-blaze-air	12
 blaze-api	60
 blaze-arrow-ipc	51
 blaze-ask	6
 blaze-audit	30
 blaze-blake3	1
 blaze-bstd-convert	44
-blaze-build	21
+blaze-build	24
 blaze-build-script	11
 blaze-bzip2	12
 blaze-c	2
@@ -28,7 +27,7 @@ blaze-core	108
 blaze-data	82
 blaze-deflate	5
 blaze-drive	11
-blaze-emit	10
+blaze-emit	36
 blaze-engine	3
 blaze-expand	29
 blaze-export	2

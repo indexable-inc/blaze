@@ -25,7 +25,7 @@ on:
       - "lean/BlazeSemantics/VerifiedRules.lean"
       - "lean/BlazeSemantics/RewriteVerify.lean"
       - "lean/BlazeLir/BlazeAirRules.lean"
-      - "crates/blaze-air/src/rules.blzrules"
+      - "crates/blaze-emit/src/stage_b/rules.blzrules"
       - ".github/workflows/verified-opt-automerge.yaml"
   workflow_dispatch:
 
@@ -95,7 +95,7 @@ jobs:
               lean/BlazeSemantics/VerifiedRules.lean|\
               lean/BlazeSemantics/RewriteVerify.lean|\
               lean/BlazeLir/BlazeAirRules.lean|\
-              crates/blaze-air/src/rules.blzrules)
+              crates/blaze-emit/src/stage_b/rules.blzrules)
                 return 0 ;;
               *)
                 return 1 ;;
@@ -108,7 +108,7 @@ jobs:
               echo "eligible=false"
               echo "status=MANUAL_AUDIT"
               echo "reason=workflow_dispatch run (non-PR)"
-              echo "touched_rules=lean/BlazeLir/BlazeAirRules.lean,crates/blaze-air/src/rules.blzrules"
+              echo "touched_rules=lean/BlazeLir/BlazeAirRules.lean,crates/blaze-emit/src/stage_b/rules.blzrules"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -436,14 +436,10 @@ jobs:
         run: |
           set -euo pipefail
 
-          rules_file="crates/blaze-air/src/rules.blzrules"
+          rules_file="crates/blaze-emit/src/stage_b/rules.blzrules"
           if [ ! -f "$rules_file" ]; then
-            echo "Gate 3: $rules_file absent; skipping .blzrules table check."
-            {
-              echo "status=PASS"
-              echo "rule_count=0"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error file=$rules_file::Gate 3 requires the shipped rewrite rules."
+            exit 1
           fi
 
           # Verify every committed declarative rule:
@@ -702,7 +698,7 @@ jobs:
                 (.filename == "lean/BlazeSemantics/VerifiedRules.lean" or
                  .filename == "lean/BlazeSemantics/RewriteVerify.lean" or
                  .filename == "lean/BlazeLir/BlazeAirRules.lean" or
-                 .filename == "crates/blaze-air/src/rules.blzrules"))
+                 .filename == "crates/blaze-emit/src/stage_b/rules.blzrules"))
             ' >/dev/null
 
           # Enable squash auto-merge pinned to the exact verified head commit SHA.

@@ -7,7 +7,7 @@
 //!    Pure or sandboxed 1-shot dev scripts and small binaries (no C FFI, no `#[link]` native
 //!    libraries, no custom `#[global_allocator]`, verified Stage-B AIR complete, and a bounded
 //!    reachable instruction count) execute directly in-process via
-//!    [`blaze_air::interp::eval_stage_b_with_config`], skipping native codegen, `clonefile`,
+//!    [`blaze_emit::stage_b::interp::eval_stage_b_with_config`], skipping native codegen, `clonefile`,
 //!    `execve`, and child JIT warmup.
 //!    If `OutOfFuel` or an unsupported Stage-B operation is encountered, execution hands off
 //!    deterministically to the native launcher with **zero committed host side effects** and
@@ -23,10 +23,10 @@
 
 use core::fmt;
 
-use blaze_air::interp::{
+use blaze_emit::stage_b::interp::{
     EvalMem, EvalOutcome, EvalReport, InterpConfig, SimVal, UbKind, eval_stage_b_with_config,
 };
-use blaze_air::opt::{CalleeInfo, CalleeProvider};
+use blaze_emit::stage_b::{CalleeInfo, CalleeProvider};
 use blaze_code::record::Symbol;
 use blaze_export::{
     DeltaRefusal, ExportError, IncrementalPatchResult, PatchCommitState, PatchEdit,
@@ -159,7 +159,7 @@ pub(crate) struct FastRunProgramFacts {
     pub(crate) has_link_native_libs: bool,
     /// True if the program defines a custom `#[global_allocator]`.
     pub(crate) has_custom_global_allocator: bool,
-    /// True iff entry + reachable callees are verified Stage-B AIR functions ready for `blaze_air::interp`.
+    /// True iff entry + reachable callees are verified Stage-B AIR functions ready for `blaze_emit::stage_b::interp`.
     pub(crate) stage_b_air_complete: bool,
     /// True if `--live` / `--hot` long-lived hot-reload mode is active.
     pub(crate) live_hot_reload: bool,
@@ -221,7 +221,7 @@ pub(crate) enum FastRunEligibility {
 }
 
 /// Sound classifier determining whether a 1-shot run may execute directly in-process on
-/// `blaze_air::interp` without native codegen, `clonefile`, or `execve`.
+/// `blaze_emit::stage_b::interp` without native codegen, `clonefile`, or `execve`.
 pub(crate) fn is_pure_or_sandboxed_inproc_eligible(
     facts: &FastRunProgramFacts,
     policy: &FastRunPolicy,
@@ -338,7 +338,7 @@ impl fmt::Display for FastRunError {
 /// Explicit causal counters recorded by [`FastRunGate`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct FastRunMetrics {
-    /// Runs completed directly in-process via `blaze_air::interp` (`clonefile` & `execve` skipped).
+    /// Runs completed directly in-process via `blaze_emit::stage_b::interp` (`clonefile` & `execve` skipped).
     pub(crate) inproc_hits: u64,
     /// Runs deterministically routed to the native launcher (ineligible, `OutOfFuel`, or unsupported op).
     pub(crate) native_handoffs: u64,
@@ -411,7 +411,7 @@ impl<'a> StageBProgram<'a> {
                 || !view.data_relocs.is_empty()
                 || view.slots.len() > 64
                 || view.slots.iter().fold(0usize, |n, s| n.saturating_add(s.size as usize)) > MAX_FRAME_BYTES
-                || !blaze_air::interp::supports_stage_b_body(view)
+                || !blaze_emit::stage_b::interp::supports_stage_b_body(view)
             {
                 return Ok(None);
             }
@@ -550,7 +550,7 @@ impl FastRunGate {
     }
 
     /// Evaluates eligibility and, when eligible with a verified `StageBEntry`, executes the entry
-    /// directly via `blaze_air::interp::eval_stage_b_with_config`.
+    /// directly via `blaze_emit::stage_b::interp::eval_stage_b_with_config`.
     pub(crate) fn run_or_handoff<C: CalleeProvider>(
         &mut self,
         facts: &FastRunProgramFacts,
@@ -587,7 +587,7 @@ impl FastRunGate {
         self.execute_stage_b_inproc(stage_b, alloc)
     }
 
-    /// Runs a verified Stage-B entry function directly on `blaze_air::interp` under `self.policy`.
+    /// Runs a verified Stage-B entry function directly on `blaze_emit::stage_b::interp` under `self.policy`.
     pub(crate) fn execute_stage_b_inproc<C: CalleeProvider>(
         &mut self,
         entry: &StageBEntry<'_, C>,
@@ -875,7 +875,7 @@ pub(crate) fn try_patch_dirty_code_records<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_air::opt::NoCallees;
+    use blaze_emit::stage_b::NoCallees;
     use blaze_export::{
         Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, TierEmitted,
         encode_record, export_records_with_slots, read_record, seal_record,

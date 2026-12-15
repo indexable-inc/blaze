@@ -2,8 +2,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::lower_stage_b::{CoroutinePlan, DoMachineAbi};
-use blaze_air::tys::{
+use crate::lower_stage_b::{CoroutinePlan, DoMachineAbi};
+use blaze_typeck::typed_body::{
     AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, Callee, Local, LocalDecl, LocalKind,
     Operand, Place, PlaceId, PortableTy, Proj, Range, Span, Statement, StmtKind, Unwind, Value,
 };
@@ -399,7 +399,7 @@ mod tests {
     use crate::layout::LayoutFacts;
     use crate::vtable::{MethodDispatch, ObjectMethod, ObjectTrait};
     use crate::{Abi, OverflowChecks, Panic, UbChecks};
-    use blaze_air::tys::{Block, CalleeId, ItemId, LocalDecl, Unwind};
+    use blaze_typeck::typed_body::{Block, CalleeId, ItemId, LocalDecl, Unwind};
     use blaze_ids::ContentId;
     use blaze_typeck::{Adt, ItemKey, List, PNode, PTy, PTys, PortableTys, ResolveError};
 
@@ -447,7 +447,7 @@ mod tests {
     fn test_air(
         unit: PTy, param: PTy, ty: PortableTy, alloc: Alloc<'_>,
     ) -> DirectAirLowering<Alloc<'_>> {
-        let mut body = AirBodyBuilder::new(blaze_air::tys::PortableTys::new());
+        let mut body = AirBodyBuilder::new(blaze_typeck::typed_body::PortableTys::new());
         let mut root_places = Vec::new_in(alloc);
         let mut ground_types = Vec::new_in(alloc);
         let mut air_types = crate::instance::PtyMap::new_in(alloc);
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn machine_prefix_preserves_physical_rows_and_shifts_logical_facts() {
-        use blaze_air::tys::{BorrowKind, LoanDecl, Subset};
+        use blaze_typeck::typed_body::{BorrowKind, LoanDecl, Subset};
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
@@ -564,7 +564,7 @@ mod tests {
             body.blocks.push(BlockDecl { kind: BlockKind::Normal, stmts: Range { start: 3, end: 4 } });
             prepare(&mut air, &mut subst, &adts, 0, alloc).unwrap();
         }
-        let view = blaze_air::verify_lowering(air.view()).unwrap().view();
+        let view = blaze_typeck::typed_body::verify_lowering(air.view()).unwrap().view();
         assert_eq!(view.stmt_order.unwrap(), &[4, 2, 0, 3, 1, 5, 6]);
         assert_eq!(view.blocks[1].stmts, Range { start: 4, end: 5 });
         assert!(matches!(view.statement_at(2).kind, StmtKind::StorageDead(Local(4))));

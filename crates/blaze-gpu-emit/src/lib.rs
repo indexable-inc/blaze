@@ -2,7 +2,7 @@
 //!
 //! All structured GPU emission (**Metal / MSL**, **WGSL**, **SPIR-V 1.6** + validator, and
 //! **NVIDIA PTX 8.4 / 8.7**) and GPU safety verification ([`verify_safe_gpu_air`],
-//! [`AirGpuSafetyCert`], [`VerifiedSafeGpuAir`]) consume Stage A [`blaze_air::gpu`] directly.
+//! [`AirGpuSafetyCert`], [`VerifiedSafeGpuAir`]) consume Stage A [`crate::gpu`] directly.
 //!
 //! Stage A compute graphs also drive fusion, placement, differentiation, reference evaluation,
 //! CPU LIR lowering, and FP16 MIL emission for Apple Neural Engine.
@@ -36,6 +36,7 @@ pub mod egraph;
 pub mod eval;
 pub mod frontend;
 pub mod fuse;
+pub mod gpu;
 pub mod hot_gpu;
 pub mod lower_ane;
 pub mod lower_gpu;
@@ -54,7 +55,7 @@ mod sim_dst;
 #[cfg(test)]
 mod tests;
 
-pub use blaze_air::gpu::{
+pub use crate::gpu::{
     AirGpuModule, BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId,
     ComputeOp, DeviceCap, ElemOp, IndexSpace, LoopletId, LoopletKind, LoopletNode, LoopletProgram,
     LoopletSimplifyStats, MonoidOp, NumericPolicy, ScalarTy, Shape, VerifiedGraph,
@@ -140,12 +141,12 @@ pub use verify::{
     is_combinator_region_kind, verify_module, verify_safe_gpu_air,
 };
 
-/// Lowers a verified RVSDG [`blaze_air::gpu::AirGpuModule`] function containing a 2-stage chained
+/// Lowers a verified RVSDG [`crate::gpu::AirGpuModule`] function containing a 2-stage chained
 /// `Tile` matmul-bridge-matmul pipeline directly through [`emit_msl41_coop_matmul_chain`] into
 /// Metal 4.1 (`-std=metal4.1`) register-resident `get_left_input_cooperative_tensor` MSL with
 /// zero `threadgroup` spills.
 pub fn lower_air_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
-    module: &blaze_air::gpu::AirGpuModule<'id>,
+    module: &crate::gpu::AirGpuModule<'id>,
     verified: &VerifiedGpuAir,
     func_idx: usize,
     entry_name: Option<&str>,
@@ -171,22 +172,22 @@ pub fn lower_air_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
             what: "emit_msl41_coop_matmul_chain requires a 2-stage chained GPU AIR Tile pipeline",
         });
     };
-    let map_elem = |ty: blaze_air::gpu::ScalarTy| -> Result<MslCoopElemTy, MslCoopError> {
+    let map_elem = |ty: crate::gpu::ScalarTy| -> Result<MslCoopElemTy, MslCoopError> {
         match ty {
-            blaze_air::gpu::ScalarTy::F16 => Ok(MslCoopElemTy::F16),
-            blaze_air::gpu::ScalarTy::Bf16 => Ok(MslCoopElemTy::BF16),
-            blaze_air::gpu::ScalarTy::F32 => Ok(MslCoopElemTy::F32),
-            blaze_air::gpu::ScalarTy::I8 => Ok(MslCoopElemTy::I8),
-            blaze_air::gpu::ScalarTy::I32 => Ok(MslCoopElemTy::I32),
-            blaze_air::gpu::ScalarTy::Bool
-            | blaze_air::gpu::ScalarTy::I16
-            | blaze_air::gpu::ScalarTy::I64
-            | blaze_air::gpu::ScalarTy::U8
-            | blaze_air::gpu::ScalarTy::U16
-            | blaze_air::gpu::ScalarTy::U32
-            | blaze_air::gpu::ScalarTy::U64
-            | blaze_air::gpu::ScalarTy::Fp8
-            | blaze_air::gpu::ScalarTy::F64 => Err(MslCoopError::InvalidSpec {
+            crate::gpu::ScalarTy::F16 => Ok(MslCoopElemTy::F16),
+            crate::gpu::ScalarTy::Bf16 => Ok(MslCoopElemTy::BF16),
+            crate::gpu::ScalarTy::F32 => Ok(MslCoopElemTy::F32),
+            crate::gpu::ScalarTy::I8 => Ok(MslCoopElemTy::I8),
+            crate::gpu::ScalarTy::I32 => Ok(MslCoopElemTy::I32),
+            crate::gpu::ScalarTy::Bool
+            | crate::gpu::ScalarTy::I16
+            | crate::gpu::ScalarTy::I64
+            | crate::gpu::ScalarTy::U8
+            | crate::gpu::ScalarTy::U16
+            | crate::gpu::ScalarTy::U32
+            | crate::gpu::ScalarTy::U64
+            | crate::gpu::ScalarTy::Fp8
+            | crate::gpu::ScalarTy::F64 => Err(MslCoopError::InvalidSpec {
                 what: "unsupported GPU AIR scalar type for Metal 4.1 cooperative_tensor matmul",
             }),
         }
@@ -224,7 +225,7 @@ pub fn lower_air_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
 
 #[cfg(test)]
 mod air_coop_bridge_tests {
-    use blaze_air::gpu::{
+    use crate::gpu::{
         AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy,
         RegionKind, ScalarTy, Uniformity,
     };

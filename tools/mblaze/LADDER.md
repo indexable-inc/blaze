@@ -32,7 +32,7 @@ and is then **frozen permanently** once that snapshot compiles cleanly.
 | **1–3 full crates (Waves E–K!)** | **39 COMPLETE unmodified real Blaze crates (+ `blaze_sys` PAL = 40 total; 29/72 = 40.3% of slimmed `blaze-bootstrap`!)**: Waves E–J (29 crates) + Wave K (+10 crates): **`blaze-machine`**, **`blaze-regex`**, **`blaze-reclaim`**, **`blaze-trace`**, **`blaze-roots`**, **`blaze-meter`**, **`blaze-text` (55.7K C99 lines + compile-time 128-bit Ryu `POW5`/`POW5_INV` tables!)**, **`blaze-units`**, **`blaze-tar` (66.6K C99 lines!)**, **`blaze-cond` (77.0K C99 lines BDD/cfg solver!)** | **39/39 FULL `.o` + 37 LIVE RUN** | All 39 compile unmodified via `mblaze --workspace` / `--lib` to strict ISO C99 `.o` with 0 warnings and **0 duplicate `--extern` / `mb_lib_keep_*` linker symbols**; Tests 18, 20, 22–27 execute **37 complete real crates live under ASan+UBSan**! |
 | **1b–3 next crates (Wave L)** | `blaze-mem`, `blaze-swiss`, `blaze-hash`, `blaze-ids`, `blaze-format-core`, `blaze-pins`, `blaze-kit`, `blaze-columns`, `blaze-toml`, `parser` | **29 / 72 SLIMMED BOOTSTRAP (40.3%)** | See exact empirical Top 5 Wave L blocker histogram below |
 | **4** | `crates/blaze-ty` | PLANNED | Type checking & trait solver |
-| **5** | `crates/blaze-air` + `crates/blaze-emit` | PLANNED | AIR lowering & codegen |
+| **5** | `crates/blaze-typeck` + `crates/blaze-build` + `crates/blaze-emit` | PLANNED | AIR lowering & codegen |
 | **6** | `crates/blaze-cas` + lean `blaze-cli` (`blaze-min`) | PLANNED | Exclude `prove`/`repl`/`mcp`/`codemod`/`deploy`; **freeze `mblaze` here** |
 | **7** | Stage-2 == Stage-3 fixpoint + 3-family DDC + `verify_chain` | **LIVE (82 TARGETS)** | `tools/mblaze/src/verify_chain.c` verified across 27 tests + 16 leaf `.o` + 39 full real crates |
 

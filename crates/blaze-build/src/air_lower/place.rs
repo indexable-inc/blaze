@@ -260,7 +260,7 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_air::tys::{ConstKind, Operand, Proj, StmtKind, Value};
+    use blaze_typeck::typed_body::{ConstKind, Operand, Proj, StmtKind, Value};
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::{
         Adt, AdjustKind, InferCtx, ItemKey, Name, Needs, Outcome, PatId, PathIdx,
@@ -417,7 +417,7 @@ mod tests {
         let air = LinearGuard::new(air, |air| air.drop_with(alloc));
         let view = air.body.verify().unwrap().view();
 
-        let from_static = |place: blaze_air::tys::PlaceId, item_key| {
+        let from_static = |place: blaze_typeck::typed_body::PlaceId, item_key| {
             let source = view.places[place.index()];
             if source.projection != Some(Proj::Deref) {
                 return false;

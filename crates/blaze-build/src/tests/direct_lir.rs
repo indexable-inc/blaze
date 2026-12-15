@@ -1,6 +1,8 @@
 //! Compare the same checked source with independent, identically seeded ground tables.
 //! Reusing an interned table could hide a change in type or reference ordering.
 
+use blaze_emit::opt::direct_isel::DirectIselOpts;
+
 use super::*;
 use crate::lowering_counts::{reset, snapshot};
 
@@ -244,10 +246,10 @@ fn integer_match_feeds_a_join_before_arithmetic() {
 }
 
 fn cold_pair(world: &TestWorld, body: &BodyBuf, root: ExprId) -> (
-    crate::ColdAirStageB<'static>, crate::ColdAirStageB<'static>, blaze_air::sink_bridge::DirectIselOpts<'static>,
+    crate::ColdAirStageB<'static>, crate::ColdAirStageB<'static>, DirectIselOpts<'static>,
 ) {
     use blaze_tier::{Arch, Machine, Os};
-    let opts = blaze_air::sink_bridge::DirectIselOpts::new(
+    let opts = DirectIselOpts::new(
         Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0 },
         blaze_emit::opt::CallMode::GotSlot,
     );

@@ -1,4 +1,4 @@
-//! Positive and negative Stage A BorrowAir soundness tests for Wave 14B Top-100 crates.io fixes:
+//! Positive and negative Stage A Flow soundness tests for Wave 14B Top-100 crates.io fixes:
 //! 1. `[Unified/DerefTarget]`: forwarding `Deref::Target` projections (`Pin<P>::Target = P::Target`)
 //!    over `&T` / `&mut T` and nested `Deref` ADTs (`Pin<Box<T, Alloc>>`), with exact variance.
 //! 2. `Form::Bound` (`InstCopy::Unknown`): single-move bodies (`block-buffer::set`, `digest::finalize`)

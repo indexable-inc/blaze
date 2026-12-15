@@ -12,7 +12,7 @@ use core::fmt::{self, Write};
 
 use crate::numeric::{u32_to_f32, u32_to_usize};
 
-use blaze_air::gpu::{
+use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace,
     LoopletId, LoopletKind, LoopletProgram, MonoidOp, NumericPolicy, ScalarTy,
 };

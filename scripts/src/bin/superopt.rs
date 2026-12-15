@@ -64,7 +64,7 @@ mod synth;
 mod verify;
 
 const SCRIPT: &str = "superopt";
-const DEFAULT_RULES_PATH: &str = "crates/blaze-air/src/rules.blzrules";
+const DEFAULT_RULES_PATH: &str = "crates/blaze-emit/src/stage_b/rules.blzrules";
 const DEFAULT_LEAN_PATH: &str = "lean/BlazeLir/BlazeAirRules.lean";
 const DEFAULT_FUEL: u64 = 2_000;
 const DEFAULT_SEED: u64 = 0xB1A2_E000_0000_0042;

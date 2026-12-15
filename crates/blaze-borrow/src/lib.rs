@@ -61,7 +61,7 @@ pub use self_ref::{
 };
 pub use types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 
-use blaze_air::borrow::Origin;
+use blaze_flow::flow::Origin;
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ItemKey, Name, PTy};
 

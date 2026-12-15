@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_air::tys::{self, AirBodyRecordError, AirRecordView, OpenAirBody};
+use blaze_typeck::typed_body::{self, AirBodyRecordError, AirRecordView, OpenAirBody};
 use blaze_drive::{Key, Name};
 use bstd::cx::Cx;
 
@@ -51,8 +51,8 @@ const BODY_IR_FORM: &str = "blaze-cli engine body air key 1";
 #[cfg(test)]
 pub(crate) fn body_ir_key(bytes: &[u8]) -> blaze_cas::Key {
     let mut h = blaze_ids::Hasher::new(BODY_IR_FORM);
-    h.update(&tys::BZAIR_MAGIC)
-        .update(&tys::BZAIR_VERSION.to_le_bytes())
+    h.update(&typed_body::BZAIR_MAGIC)
+        .update(&typed_body::BZAIR_VERSION.to_le_bytes())
         .update(&(bytes.len() as u64).to_le_bytes())
         .update(bytes);
     blaze_cas::Key(h.finish())
@@ -97,7 +97,7 @@ pub(crate) fn open_body_ir(body: Name, key: blaze_cas::Key, bytes: &[u8]) -> Res
 
 /// Open a Stage A record at a producer-keyed dependency or toolchain slot.
 pub(crate) fn open_stage_a(body: Name, key: blaze_cas::Key, bytes: &[u8]) -> Result<OpenAirBody<'_>, BodyIrError> {
-    match tys::open_air_record(bytes).map_err(|why| BodyIrError::Record { body, key, why })? {
+    match typed_body::open_air_record(bytes).map_err(|why| BodyIrError::Record { body, key, why })? {
         AirRecordView::StageA(opened) => Ok(opened),
         AirRecordView::StageB(_) => Err(BodyIrError::WrongStage { body, key }),
     }
@@ -105,8 +105,8 @@ pub(crate) fn open_stage_a(body: Name, key: blaze_cas::Key, bytes: &[u8]) -> Res
 
 #[cfg(test)]
 pub(crate) fn test_air_body(bits: u128, alloc: blaze_own::Alloc<'_>) -> blaze_own::Vec<u8, blaze_own::Alloc<'_>> {
-    use blaze_air::tys::{
-        AirBody, AirBodyBuilder, AirRecordInput, BlockDecl, BlockKind, ConstDecl, ConstId, ConstKind, Local, LocalDecl,
+    use blaze_typeck::typed_body::{
+        AirBody, AirBodyBuilder, BlockDecl, BlockKind, ConstDecl, ConstId, ConstKind, Local, LocalDecl,
         LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Value,
     };
     use blaze_own::{DropWith, LinearGuard};
@@ -127,7 +127,7 @@ pub(crate) fn test_air_body(bits: u128, alloc: blaze_own::Alloc<'_>) -> blaze_ow
         body.blocks.push(BlockDecl { stmts: Range { start: 0, end: 2 }, kind: BlockKind::Normal });
         let body = LinearGuard::new(body.finish(), |body: AirBody| body.drop_with(alloc));
         let proof = body.verify().expect("AIR body");
-        tys::encode_air_record(AirRecordInput::StageA(proof), blaze_format::Own(alloc))
+        typed_body::encode_air_record(&proof, blaze_format::Own(alloc))
     }
 }
 
@@ -1072,7 +1072,7 @@ mod tests {
         let k2 = super::body_ir_key(raw2.as_slice());
         assert_ne!(k1, k2);
         let opened = super::open_body_ir(a_body(), k1, raw1.as_slice()).expect("open_body_ir");
-        assert!(matches!(opened.consts().next().expect("constant").kind, blaze_air::tys::ConstKind::Scalar { bits: 1 }));
+        assert!(matches!(opened.consts().next().expect("constant").kind, blaze_typeck::typed_body::ConstKind::Scalar { bits: 1 }));
         match super::open_body_ir(a_body(), k1, raw2.as_slice()) {
             Err(super::BodyIrError::WrongBytes { found, .. }) => assert_eq!(found, k2),
             Err(error) => panic!("expected wrong bytes, got {error}"),

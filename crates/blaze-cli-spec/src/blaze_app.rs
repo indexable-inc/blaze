@@ -617,7 +617,7 @@ const BUILD_CMD: CommandSpec<'static> = CommandSpec {
     examples: &[
         "blaze build --emit=precompiled -p app",
         "blaze build '{\"packages\":[\"app\"],\"emit\":\"precompiled\",\"profile\":\"release\"}'",
-        "blaze eval 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'",
+        "blaze eval 'crates.rdeps(\"blaze-flow\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'",
     ],
     accepts_passthrough: false,
     ..
@@ -2019,8 +2019,8 @@ const REPL_CMD: CommandSpec<'static> = CommandSpec {
     opts: REPL_OPTS,
     examples: &[
         "blaze repl",
-        "blaze repl -e 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
-        "blaze repl -e 'fixpoint(crates.package(\"blaze-air\"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).inspect()'",
+        "blaze repl -e 'crates.rdeps(\"blaze-flow\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
+        "blaze repl -e 'fixpoint(crates.package(\"blaze-flow\"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).inspect()'",
     ],
     accepts_passthrough: false,
     ..
@@ -2040,7 +2040,7 @@ const EVAL_CMD: CommandSpec<'static> = CommandSpec {
     opts: REPL_OPTS,
     positionals: EVAL_POSITIONALS,
     examples: &[
-        "blaze eval --session dev 'let core = crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro)'",
+        "blaze eval --session dev 'let core = crates.rdeps(\"blaze-flow\").where(|c| !c.is_proc_macro)'",
         "blaze eval --session dev 'core.build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
         "blaze eval --sessions",
     ],
@@ -2971,7 +2971,7 @@ const EXAMPLES: &[&str] = &[
     "blaze check",
     "blaze build --emit=precompiled -p app -o ./app",
     "blaze build '{\"packages\":[\"app\"],\"emit\":\"precompiled\",\"profile\":\"release\"}'",
-    "blaze eval 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'",
+    "blaze eval 'crates.rdeps(\"blaze-flow\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'",
     "blaze repl",
     "blaze test",
 ];
@@ -4281,7 +4281,7 @@ mod tests {
 
         let Ok(ParseOutcome::Matched(ev)) = parse_in(
             &BLAZE_APP,
-            &["eval", "--session", "ci", "crates.rdeps(\"blaze-air\").build(.{ emit: Precompiled })"],
+            &["eval", "--session", "ci", "crates.rdeps(\"blaze-flow\").build(.{ emit: Precompiled })"],
             alloc,
         ) else {
             panic!("expected Matched for `blaze eval --session ci ...`");
@@ -4289,7 +4289,7 @@ mod tests {
         assert_eq!(ev.opt("session"), Some("ci"));
         assert_eq!(
             ev.positional(0),
-            Some("crates.rdeps(\"blaze-air\").build(.{ emit: Precompiled })")
+            Some("crates.rdeps(\"blaze-flow\").build(.{ emit: Precompiled })")
         );
 
         let Ok(ParseOutcome::Matched(sess)) = parse_in(&BLAZE_APP, &["eval", "--sessions"], alloc) else {

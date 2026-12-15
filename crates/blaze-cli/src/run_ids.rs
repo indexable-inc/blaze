@@ -3492,8 +3492,8 @@ impl IdsLookup<'_> {
             CrateGrain::Workspace(_) => return None,
         };
         let mut h = Hasher::new(DEP_BODY_IR_DOMAIN);
-        h.update(&blaze_air::tys::BZAIR_MAGIC)
-            .update(&blaze_air::tys::BZAIR_VERSION.to_le_bytes())
+        h.update(&blaze_typeck::typed_body::BZAIR_MAGIC)
+            .update(&blaze_typeck::typed_body::BZAIR_VERSION.to_le_bytes())
             .id(&self.producers)
             .update(&self.toolchain.0)
             .id(&row.key.0)

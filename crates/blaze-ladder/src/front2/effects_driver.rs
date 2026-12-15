@@ -15,7 +15,7 @@
 
 use core::fmt::{self, Write};
 
-use blaze_air::tys::{AirTy, Callee, ItemId, PlaceId, PortableTy, Range, Span, VerifiedAirBody};
+use blaze_typeck::typed_body::{AirTy, Callee, ItemId, PlaceId, PortableTy, Range, Span, VerifiedAirBody};
 use blaze_effects::check::{
     ArgViolation, Declared, Step, Violation, chain, check_bound_args, check_declared, judge,
 };
@@ -490,7 +490,7 @@ pub(crate) struct EffectAirView<'a> {
 }
 
 impl EffectAir<'_> {
-    pub fn view(&self) -> Result<EffectAirView<'_>, blaze_air::tys::BodyError> {
+    pub fn view(&self) -> Result<EffectAirView<'_>, blaze_typeck::typed_body::BodyError> {
         Ok(EffectAirView {
             body: self.air.body.verify()?,
             ground: self.ground.view(),

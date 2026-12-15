@@ -1,5 +1,5 @@
 //! Zero-TCB Lean 4 Translation-Validation certificate emitter (`BlazeSemantics.TransVal`)
-//! and verified contract-to-`Op::Assume` proof-hint lowering for `blaze-air`'s BCE/DCE passes.
+//! and verified contract-to-`Op::Assume` proof-hint lowering for `blaze_emit::stage_b`'s BCE/DCE passes.
 //!
 //! - `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` — zero heap allocations,
 //!   zero recursion, deterministic BLAKE3 certificate digests, and loud typed errors (Rule 3).
@@ -9,7 +9,7 @@
 //!   `BlazeSemantics.TransVal.validateLowering_raw_words_sound`.
 //! - [`lower_contract_to_assume_hints`] / [`verify_contract_and_lower_assumes`]: lowers
 //!   verified `requires`/`ensures` contracts gated by unforgeable [`AssumeWitness`] tokens
-//!   (Rule 74 `verify-once`) into canonical `Op::Assume` proof hints for `blaze-air`'s
+//!   (Rule 74 `verify-once`) into canonical `Op::Assume` proof hints for `blaze_emit::stage_b`'s
 //!   `egraph_bce` bounds-check and dead-branch elimination passes.
 
 #![blaze::sans_io]
@@ -834,7 +834,7 @@ pub enum AssumeScope {
 }
 
 /// Canonical atomic predicate ready to lower directly into `Op::Assume(Op::Icmp(..))`
-/// for `blaze-air`'s `egraph_bce` BCE/DCE passes.
+/// for `blaze_emit::stage_b`'s `egraph_bce` BCE/DCE passes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AssumeAtom {
     /// `Var(lhs) <cond> Var(rhs)` -> `Op::Assume(Op::Icmp(cond, lhs, rhs))`.
@@ -1162,7 +1162,7 @@ pub fn lower_pred_to_assume_hints(
 }
 
 /// Lowers both `contract.requires` ([`AssumeScope::EntryRequires`]) and `contract.ensures`
-/// ([`AssumeScope::PostCallEnsures`]) into `Op::Assume` proof hints for `blaze-air`.
+/// ([`AssumeScope::PostCallEnsures`]) into `Op::Assume` proof hints for `blaze_emit::stage_b`.
 pub fn lower_contract_to_assume_hints(
     ir: &VerifyIr<'_>,
     contract: &FnContract,
@@ -1192,7 +1192,7 @@ pub fn lower_contract_to_assume_hints(
 
 /// End-to-end live verifier + `Op::Assume` lowering pipeline: verifies `contract` with
 /// `blaze-verify`'s deductive solver and, if [`Verdict::Proved`], immediately lowers its
-/// `requires`/`ensures` clauses into proof-carrying [`AssumeHint`]s for `blaze-air` BCE/DCE.
+/// `requires`/`ensures` clauses into proof-carrying [`AssumeHint`]s for `blaze_emit::stage_b` BCE/DCE.
 pub fn verify_contract_and_lower_assumes<'id>(
     ir: &mut VerifyIr<'id>,
     contract: &FnContract,

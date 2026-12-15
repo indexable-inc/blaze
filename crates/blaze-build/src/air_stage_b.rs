@@ -2,27 +2,18 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::lower_stage_b::{IntrinsicResult, IntrinsicValue, StageBIntrinsic};
-use blaze_air::lower_stage_b::{DynamicReceiverPlan, IndirectReceiver, UnsizeCopy, UnsizeMetadata, UnsizePlan};
-use blaze_air::lower_stage_b::{
-    BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState, DropTarget, EnumTag, FieldLayout, LayoutKind, NeedsDrop, StageBAsm,
-    StageBError, StageBLowerCx, StageBOpts, TypeLayout, VerifiedStageB, WitnessPlan,
-    lower_do_machine_to_lir_with_allocator, lower_lowering_to_b_with_allocator,
-};
-use blaze_air::sink_bridge::{
-    AirDirectPlan, ColdSelection, DirectIselOpts, DirectIselOut, Emitted, Named, Names, Outside, PlainLir, RoutinePlaces,
-    SinkBridgeError, select_lowering_cold_direct_isel,
-};
-use blaze_air::tys::{
-    ASM_CONST_PIECE, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId, ConstKind, Local, Operand, PlaceId, PortableTy,
-    PortableTys, StmtKind, Unwind,
-};
-use blaze_air::{LoweringHints, VerifiedLowering, verify_lowering_in};
 use blaze_code::record::{Space, Symbol, Target as RecordTarget};
+use blaze_emit::opt::direct_isel::{DirectIselOpts, DirectIselOut};
 use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Sink, Variadic};
 use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, FnAttrs, RefKind, SlotId};
 use blaze_lir::{Builder, Flags, Ty, Value as Ssa, VerifiedFunc};
 use blaze_own::Alloc;
+use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces};
+use blaze_typeck::typed_body::{
+    ASM_CONST_PIECE, AggregateKind, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId,
+    ConstKind, Local, LoweringHints, Operand, PlaceId, PortableTy, PortableTys, StmtKind, Unwind,
+    Value, VerifiedLowering, ref_flags, verify_lowering_in,
+};
 use blaze_typeck::{AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
 
 use crate::air_drop::{self, DropAnalysis};
@@ -32,6 +23,16 @@ use crate::instance::PtyMap;
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListKind, Which};
 use crate::layout::{DynChain, Fields, LayoutCx, LayoutId, Layouts, TagEncoding, Tail, Variants};
+use crate::lower_stage_b::{
+    BitFieldLayout, BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState,
+    DropTarget, DynamicReceiverPlan, EnumTag, FieldLayout, IndirectReceiver, IntrinsicResult,
+    IntrinsicValue, LayoutKind, NeedsDrop, StageBAsm, StageBError, StageBIntrinsic, StageBLowerCx,
+    StageBOpts, TypeLayout, UnsizeCopy, UnsizeMetadata, UnsizePlan, VerifiedStageB, WitnessPlan,
+    lower_do_machine_to_lir_with_allocator, lower_lowering_to_b_with_allocator,
+};
+use crate::sink_bridge::{
+    AirDirectPlan, ColdSelection, PlainLir, SinkBridgeError, select_lowering_cold_direct_isel,
+};
 use crate::{Abi, Adts, BuildError, Built, Instance, List, PanicConst, Subst, UsingCapQuery};
 
 mod const_data;
@@ -603,9 +604,7 @@ impl<A: Allocator + Copy> DirectHints<'_, A> {
         let view = air.body.view();
         for index in 0..view.stmt_len() {
             if let StmtKind::Assign {
-                value: blaze_air::tys::Value::Aggregate {
-                    kind: blaze_air::tys::AggregateKind::Array, ty, ..
-                },
+                value: Value::Aggregate { kind: AggregateKind::Array, ty, .. },
                 ..
             } = view.statement_at(index).kind {
                 mark_array_ty(&mut array_literal_tys, ty);
@@ -1239,7 +1238,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 .field_offset(id, index as u32)
                 .ok_or(StageBError::Layout { ty: owner })?;
             let bit = self.layouts.field_bit_layout(id, index as u32).map(|span| {
-                blaze_air::lower_stage_b::BitFieldLayout {
+                BitFieldLayout {
                     bit_offset: span.bit_offset,
                     bit_width: span.bit_width,
                     signed: span.signed,
@@ -1730,7 +1729,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let row = *body.consts.get(constant.index()).ok_or_else(missing)?;
         if let ConstKind::StaticAddr(id) = row.kind
             && body.refs.get(id.index()).ok_or_else(missing)?.flags
-                & blaze_air::tys::ref_flags::IS_THREAD_LOCAL != 0
+                & ref_flags::IS_THREAD_LOCAL != 0
         {
             let item = *self.air_refs.get(id.index()).ok_or_else(missing)?;
             let hash = crate::instance::hash_item_key(item);

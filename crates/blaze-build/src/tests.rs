@@ -1325,8 +1325,8 @@ fn union_case(reversed_source: bool) -> (TestWorld, BodyBuf, ExprId) {
 
 #[test]
 fn union_widen_lowers_and_remaps_tags_via_air_interp() {
-    use blaze_air::interp::{EvalMem, EvalOutcome, SimVal, eval_stage_b};
-    use blaze_air::opt::NoCallees;
+    use blaze_emit::stage_b::interp::{EvalMem, EvalOutcome, SimVal, eval_stage_b};
+    use blaze_emit::stage_b::NoCallees;
     use blaze_typeck::AdjustKind;
 
     let run_case = |reversed_source: bool| {
@@ -1375,7 +1375,7 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
         let tag0 = layouts.tag_write(abc_lay, 0).expect("tag 0");
         let tag1 = layouts.tag_write(abc_lay, 1).expect("tag 1");
 
-        // Evaluate `cond = true` and `cond = false` via `blaze_air::interp::eval_stage_b`.
+        // Evaluate `cond = true` and `cond = false` via `blaze_emit::stage_b::interp::eval_stage_b`.
         for cond_val in [1u128, 0u128] {
             let mut mem = blaze_own::LinearGuard::new(EvalMem::new(), |m| {
                 blaze_own::DropWith::drop_with(m, alloc)
@@ -1415,7 +1415,8 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
 
 #[test]
 fn cold_air_binds_generated_references_and_streams_the_same_record() {
-    use blaze_air::sink_bridge::{DirectIselOpts, select_stage_b_cold_direct_isel};
+    use crate::sink_bridge::select_stage_b_cold_direct_isel;
+    use blaze_emit::opt::direct_isel::DirectIselOpts;
     use blaze_emit::opt::CallMode;
     use blaze_tier::record::{encode, seal};
     use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
@@ -1492,7 +1493,7 @@ fn cold_air_binds_generated_references_and_streams_the_same_record() {
     let stage = crate::build_air_stage_b(&materialized_air.0, &mut subst, &adts, None, alloc, alloc)
         .expect("materialize reference AIR");
     assert_eq!(prepared.refs(), stage.refs.as_slice());
-    let replayed = select_stage_b_cold_direct_isel(&stage.lir, &names, opts, alloc)
+    let replayed = select_stage_b_cold_direct_isel(&stage.lir.verified(), &names, opts, alloc)
         .expect("select verified LIR");
     let stage_stats = stage.lir.stats();
     let used_no_columns =

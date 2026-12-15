@@ -1,13 +1,13 @@
 ---
 status: current
-summary: "Structured GPU AIR in blaze-air, with verification, combinator fusion and direct LIR, MSL, WGSL, SPIR-V and PTX lowering in blaze-gpu-emit."
+summary: "Structured GPU AIR with verification, combinator fusion and direct LIR, MSL, WGSL, SPIR-V and PTX lowering in blaze-gpu-emit."
 date: 2026-12-06
 ---
 # Structured GPU AIR
 
 ## Today
 
-- `crates/blaze-air/src/gpu.rs` stores nested `If`, `Switch`, `For` and `While` regions and
+- `crates/blaze-gpu-emit/src/gpu.rs` stores nested `If`, `Switch`, `For` and `While` regions and
   combinators such as `Map`, `Filter`, `Scan` and `Reduce`. The struct-of-arrays tables keep
   values, nodes and regions separately.
 - `crates/blaze-gpu-emit/src/verify.rs` checks region structure, scopes, operand types, linear state

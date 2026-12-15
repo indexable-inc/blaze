@@ -1,6 +1,6 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{
+use blaze_typeck::typed_body::{
     AirTy, BinOp, Block, BlockKind, BorrowKind, CastKind, ConstKind, LocalKind, Operand, PlaceId, Proj,
     Range, Span, StmtKind, SwitchCase, Value, ref_kind,
 };

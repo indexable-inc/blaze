@@ -3,7 +3,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_air::gpu::{
+use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, ComputeGraph, ComputeGraphError, ComputeNodeId,
     ComputeOp, EffectMask, ElemOp, EventArray, EventOp, FusedSink, FusedStage, IndexSpace,
     MonoidOp, NodeId, NodeKind, NumericPolicy, ProcKind, RegionId, RegionKind, ScalarTy, UnaryOp,

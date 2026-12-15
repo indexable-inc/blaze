@@ -50,7 +50,7 @@
 //! (`PlaceMark::SliceElement`, its own row fact `PlaceRow::of_slice`, never the `Drop` field
 //! mark), so a move out of it is refused (E0508; blaze-flow moves.rs `move_out`).
 
-use blaze_air::borrow::{Block, BorrowKind, Local, Place, Proj, StmtKind};
+use blaze_flow::flow::{Block, BorrowKind, Local, Place, Proj, StmtKind};
 use blaze_own::Vec;
 use blaze_typeck::{ExprId, List, Mutbl, Name, PNode, Pat, PatId};
 use core::alloc::Allocator;
@@ -299,7 +299,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             let proj = if self.plant == Plant::SliceElementsOverlap { Proj::Index } else { proj };
             // An element of an unsized `[T]` is its own fact (blaze-flow `PlaceRow::of_slice`),
             // never the `Drop` field mark.
-            let mark = if unsized_ { blaze_air::borrow::PlaceMark::SliceElement } else { blaze_air::borrow::PlaceMark::None };
+            let mark = if unsized_ { blaze_flow::flow::PlaceMark::SliceElement } else { blaze_flow::flow::PlaceMark::None };
             let q = self.project_mark(place, ty, proj, t, mark, root)?;
             stack.push(BindItem::Pat(sp, q, t, mode));
         }

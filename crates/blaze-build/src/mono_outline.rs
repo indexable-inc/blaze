@@ -38,16 +38,15 @@ pub struct OutlineOpts<'a> {
 
 impl OutlineOpts<'static> {
     pub const fn for_generic(generic_param_count: u32) -> Self {
-        let defaults = blaze_air::tys::OutlineOpts::for_generic(generic_param_count);
         Self {
             generic_param_count,
-            min_stmts: defaults.min_stmts,
-            min_blocks: defaults.min_blocks,
-            min_cold_stmts: defaults.min_cold_stmts,
-            min_cold_blocks: defaults.min_cold_blocks,
-            max_live_ins: defaults.max_live_ins,
-            is_rust_abi: defaults.is_rust_abi,
-            has_inline_for: defaults.has_inline_for,
+            min_stmts: 12,
+            min_blocks: 3,
+            min_cold_stmts: 4,
+            min_cold_blocks: 2,
+            max_live_ins: 16,
+            is_rust_abi: true,
+            has_inline_for: false,
             reflection_items: &[],
         }
     }

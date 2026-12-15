@@ -12,7 +12,7 @@ use crate::{
 };
 use blaze_query::Answer;
 use crate::inst::{AskArgs, ImplWhere, Keyed, SelfHead, Unkeyed};
-use blaze_air::borrow::{BorrowAirBuilder, Origin, Place};
+use blaze_flow::flow::{FlowBuilder, Origin, Place};
 use blaze_own::{BTreeMap, BTreeSet, Vec};
 use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, RegionsUnread};
 use blaze_typeck::regions::{Arity, Count, Region, RegionCol};
@@ -60,7 +60,7 @@ pub(crate) trait CallRule: Sized {
 /// (the Reference, "Async blocks"; rustc's `mir_coroutine_witnesses`), so it must not wait on a
 /// region refusal. Never the borrow check's: its only public door is coroutine.rs
 /// [`crate::lower::coroutine::lower_async_witness`], whose [`crate::lower::coroutine::AsyncWitness`] gives no
-/// `BorrowAir` out (rule 76).
+/// `Flow` out (rule 76).
 pub(crate) struct Erased;
 
 impl CallRule for Erased {
@@ -1105,7 +1105,7 @@ impl RegionTypes for UnsizeTypes<'_> {
 /// Calls emit immediately. Predicate and field probes buffer edges until
 /// the entire proof succeeds, but allocate origins in the same builder.
 struct Sink<'s, A: Allocator + Copy> {
-    b: &'s mut BorrowAirBuilder<A>,
+    b: &'s mut FlowBuilder<A>,
     static_: Origin,
     dyn_ph: &'s mut Vec<Origin, A>,
     subsets: Option<&'s mut Vec<(Origin, Origin), A>>,

@@ -35,7 +35,7 @@
 //!   [`spmd::Varying`]) matching `blaze-typeck`'s 3-level join-semilattice.
 //! - [`diff`]: zero-allocation forward-mode JVP and reverse-mode AD (`bwd_diff`, [`Accum`],
 //!   [`PrimalTape`]) over [`emit::IrFn`] shaders.
-//! - [`emit_lir`]: real [`BoundKernel`] → structured RVSDG `blaze_air::gpu::AirGpuModule` →
+//! - [`emit_lir`]: real [`BoundKernel`] → structured RVSDG `blaze_gpu_emit::gpu::AirGpuModule` →
 //!   `blaze-gpu-emit` verified Metal 4 / MSL, WGSL, SPIR-V 1.6, and NVIDIA PTX 8.4/8.7 lowering
 //!   bridge carrying [`blaze_gpu_emit::AirGpuSafetyCert`] (zero Relooper).
 //! - [`worklist`]: algebraic [`Monoid`] tree reductions ([`reduce_tree`], [`reduce_seq`]), bounded

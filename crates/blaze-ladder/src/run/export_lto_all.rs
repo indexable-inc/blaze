@@ -22,7 +22,7 @@
 //!    borrowing lower-SCC `InlineBody`s and `CallClobbers` lock-free from `DagOutputs` and
 //!    consuming in-memory `BuiltLir`s with zero `BLZLIR03` encode/decode round-trip.
 
-use blaze_air::opt::{
+use blaze_emit::stage_b::{
     CallSiteWeight, CalleeInfo, CalleeProvider, OptLevel, PgoProfileView, StageBOptConfig,
     StageBOptError, TargetSimdWidth, optimize_stage_b_pipeline,
 };

@@ -2025,7 +2025,7 @@ fn unseen_no_body_summary<'a>(
     alloc: Alloc<'a>,
 ) -> blaze_effects::Summary<'a, super::effects_driver::EffectInst> {
     let wit = blaze_effects::Witness {
-        at: blaze_air::tys::Span::default(),
+        at: blaze_typeck::typed_body::Span::default(),
         cause: blaze_effects::Cause::Unseen(blaze_effects::Unseen::NoBody),
     };
     let mut witness = [None; blaze_effects::EFFECT_BITS];
@@ -2507,18 +2507,19 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         let air = Covariant::new(air, output);
         let verified = air.body.verify().map_err(blaze_build::BuildError::AirBody)?;
         let view = verified.view();
+        use blaze_typeck::typed_body::{Callee, StmtKind};
         let mut calls = AVec::new_in(output);
         for (&callee, target) in view.callees.iter().zip(&air.callees) {
-            match (callee, target) {
-                (blaze_air::tys::Callee::FnItem { args, .. } | blaze_air::tys::Callee::Method { args, .. } | blaze_air::tys::Callee::Intrinsic { args, .. }, blaze_build::CalleeTarget::Direct(instance)) => {
-                    calls.push((args, instance.args));
-                }
-                _ => {}
+            if let (
+                Callee::FnItem { args, .. } | Callee::Method { args, .. } | Callee::Intrinsic { args, .. },
+                blaze_build::CalleeTarget::Direct(instance),
+            ) = (callee, target) {
+                calls.push((args, instance.args));
             }
         }
         let mut drops = AVec::new_in(output);
         for row in view.statements {
-            if let blaze_air::tys::StmtKind::DropWith { place, ctx, .. } = row.kind {
+            if let StmtKind::DropWith { place, ctx, .. } = row.kind {
                 let place = view.places[place.index()].ty;
                 let context = view.locals[ctx.index()].ty;
                 let args = ground.intern_list(&[air.ground_types[place.index()], air.ground_types[context.index()]])

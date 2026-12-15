@@ -74,7 +74,7 @@
 //!
 //! No recursion: the walk is the lowering's task stack.
 
-use blaze_air::borrow::{BorrowAirBuilder, Local, Origin, Place};
+use blaze_flow::flow::{FlowBuilder, Local, Origin, Place};
 use blaze_own::{BTreeMap, BTreeSet, Vec};
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PatId, SigFrom};
 use core::alloc::Allocator;
@@ -130,7 +130,7 @@ enum SigEnv {
 pub struct ClosureFlow<A: Allocator + Copy> {
     pub lowered: Lowered<A>,
     /// `(placeholder, what it stands for)`, one row per placeholder the walk made.
-    pub externals: Vec<(blaze_air::borrow::Origin, External), A>,
+    pub externals: Vec<(blaze_flow::flow::Origin, External), A>,
 }
 
 /// Whether an outlives result `from: into` of a closure's flow is rustc's E0521, "borrowed data
@@ -140,7 +140,7 @@ pub struct ClosureFlow<A: Allocator + Copy> {
 /// binds, or `'static`. rustc (region_infer `try_propagate_universal_region_error`) moves such a
 /// result to the owner only through a non-local region the local one is known to outlive
 /// (`non_local_lower_bound`); with none, it is an error in the closure. `known` is the flow's
-/// stated relations (`BorrowAir::known`, `(a, b)` for `a: b`). A `from` known to outlive some owner
+/// stated relations (`Flow::known`, `(a, b)` for `a: b`). A `from` known to outlive some owner
 /// region is not this: that move is not made here, and the caller refuses it by name. The walk
 /// visits each origin of `known` at most once.
 ///
@@ -272,7 +272,7 @@ pub(crate) fn lower_closure_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     closure: ExprId,
     facts: &'b F,
     alloc: A,
-) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, Production>, A>, blaze_air::borrow::BorrowAir<A>), Refusal> {
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, Production>, A>, blaze_flow::flow::Flow<A>), Refusal> {
     let range = range_of(body, closure);
     let (mut l, _) = closure_walk(body, ck, closure, None, facts, None, true, alloc)?;
     let flow = l.take_flow(range)?;
@@ -365,7 +365,7 @@ pub fn lower_async_fn<A: Allocator + Copy, F: LowerFacts>(
     let stats = l.stats;
     let flow = l.take_flow(range)?;
     l.verify_copy_unknown(&flow)?;
-    let counted = flow.stmts.iter().filter(|s| matches!(s.kind, blaze_air::borrow::StmtKind::Suspend { .. })).count();
+    let counted = flow.stmts.iter().filter(|s| matches!(s.kind, blaze_flow::flow::StmtKind::Suspend { .. })).count();
     if counted != suspends {
         return Err(Refusal { form: Form::Malformed, range });
     }
@@ -399,7 +399,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         }
         let nu = to_u32(self.env_now.len());
         let np = to_u32(params.len());
-        self.b = BorrowAirBuilder::new_in(1 + nu + np, nu + np, self.alloc);
+        self.b = FlowBuilder::new_in(1 + nu + np, nu + np, self.alloc);
         self.nargs = nu + np;
         self.start_body();
         // The next position of the closure value (`External::Capture`).

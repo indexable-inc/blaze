@@ -1,6 +1,6 @@
 //! Direct structured GPU lowering from verified RVSDG [`AirGpuModule`] to **MSL** and **WGSL**.
 //!
-//! Because `blaze-air` preserves nested RVSDG [`NodeKind::If`], [`NodeKind::For`],
+//! Because [`AirGpuModule`] preserves nested RVSDG [`NodeKind::If`], [`NodeKind::For`],
 //! [`NodeKind::While`], [`NodeKind::Switch`], and [`NodeKind::FusedPipeline`] regions natively,
 //! both emitters produce clean structured shaders directly with **ZERO Relooper** and **ZERO
 //! `goto`/state-machine loops**.
@@ -13,7 +13,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
 use crate::numeric::{u32_to_usize, u64_low_u8};
 use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
-use blaze_air::gpu::{
+use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteTileAnnotation, FusedSink,
     FusedStage, GpuBuiltinKind, MonoidOp, NodeId, NodeKind, NumericPolicy, RangeU32, RegionId,
     ScalarTy, Shape, UnaryOp, ValDef, ValId,
@@ -3934,7 +3934,7 @@ mod tests {
         emit_msl, emit_msl41_coop_chain,
     };
     use crate::verify::verify_module;
-    use blaze_air::gpu::{
+    use crate::gpu::{
         AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy,
         RegionKind, ScalarTy, UnaryOp, Uniformity,
     };

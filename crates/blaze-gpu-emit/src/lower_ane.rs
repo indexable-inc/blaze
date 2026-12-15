@@ -7,7 +7,7 @@ use core::fmt::{self, Write};
 
 use blaze_ids::ContentId;
 
-use blaze_air::gpu::{
+use crate::gpu::{
     ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace, MonoidOp, ScalarTy,
     Shape,
 };

@@ -5,7 +5,7 @@
 //! `IOSurface` unified memory) and discrete PCIe GPUs (explicit host↔device transfer latency
 //! over `transfer_bw_gb_s`).
 
-use blaze_air::gpu::{ComputeGraph, ComputeOp, IndexSpace, ScalarTy};
+use crate::gpu::{ComputeGraph, ComputeOp, IndexSpace, ScalarTy};
 
 use crate::lower_ane::{NpuIneligibleReason, check_npu_eligible};
 

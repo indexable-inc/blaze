@@ -414,10 +414,10 @@ fn a_region_refusal_leaves_the_witness() {
 
     // The control: one `StorageDead` changed.
     let mut planted = lowered(&laid);
-    let at = planted.flow.stmts.iter().position(|s| matches!(s.kind, blaze_air::borrow::StmtKind::StorageDead(_)));
+    let at = planted.flow.stmts.iter().position(|s| matches!(s.kind, blaze_flow::flow::StmtKind::StorageDead(_)));
     let Some(at) = at else { panic!("the block's lowering ends some local's storage") };
-    if let blaze_air::borrow::StmtKind::StorageDead(l) = planted.flow.stmts[at].kind {
-        planted.flow.stmts[at].kind = blaze_air::borrow::StmtKind::StorageLive(l);
+    if let blaze_flow::flow::StmtKind::StorageDead(l) = planted.flow.stmts[at].kind {
+        planted.flow.stmts[at].kind = blaze_flow::flow::StmtKind::StorageLive(l);
     }
     assert!(
         witness_differs(&planted, w.lowered_for_oracle(), alloc()).is_some(),

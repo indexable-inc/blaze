@@ -7,7 +7,6 @@
 # counted as it stood at the base (docs/plan/design/bottom.md). Written by scripts/src/bin/ambient.rs (`{"command": "write"}`), checked in CI.
 # crate	std	is_std	alloc	vec_box
 bgit	55	1	0	384
-blaze-air	4	0	0	21
 blaze-alloc-count	5	1	0	6
 blaze-audit	0	0	30	173
 blaze-blake3	2	0	0	19

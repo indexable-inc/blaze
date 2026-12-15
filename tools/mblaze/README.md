@@ -276,7 +276,7 @@ generated C file and object beside the compiler. Use library names from
 `--workspace crates/blaze-bootstrap --print-graph` or `main` for the executable.
 
 ```sh
-make -C tools/mblaze -j2 test-stage1-units CC=clang OUT=/tmp/mblaze_stage1 STAGE1_UNITS="parser blaze_air main"
+make -C tools/mblaze -j2 test-stage1-units CC=clang OUT=/tmp/mblaze_stage1 STAGE1_UNITS="parser blaze_flow blaze_lir blaze_typeck blaze_emit blaze_build main"
 ```
 
 For a runtime probe after editing generated C, relink the self-contained main
@@ -433,7 +433,7 @@ They identify the evaluating body (when known) and the requested item by
 hex key, with names and source anchors when available. `unindexed` means
 the bootstrap item index has no entry for that key.
 
-Stage-0 lists the 50 bootstrap crates in `$OUT.stage1/graph.mk.raw`. Make
+Stage-0 lists the 49 bootstrap crates in `$OUT.stage1/graph.mk.raw`. Make
 refreshes the graph when Stage-0, a tracked manifest or the lockfile changes.
 It uses `fd` to track files and directories in those crates’ `src/` trees.
 Editing only the CLI or ECS reuses Stage-1. The two host shim objects

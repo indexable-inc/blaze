@@ -1,7 +1,7 @@
 ---
 status: plan
 phase: partial
-built: [crates/blaze-silicon, crates/blaze-air, crates/blaze-gpu-emit, crates/blaze-hw-probe, crates/gpu/examples/poc_2040_renderer.rs, crates/gpu/examples/silicon_bench.rs]
+built: [crates/blaze-silicon, crates/blaze-gpu-emit, crates/blaze-hw-probe, crates/gpu/examples/poc_2040_renderer.rs, crates/gpu/examples/silicon_bench.rs]
 summary: "Live Apple Silicon compute drivers (Metal 4 GPU + Apple Neural Engine via crates/blaze-silicon) and the zero-throwaway path from macOS MSL 2.4 + CoreML MIL 1.3 to bare-metal Blaze OS native Apple AGX GPU ISA and ANE descriptors, skipping undocumented Apple AIR."
 date: 2026-12-03
 ---
@@ -9,7 +9,7 @@ date: 2026-12-03
 
 ## Problem & Goal
 
-Run Blaze's 2040 compute stack (`crates/blaze-air` + `crates/blaze-gpu-emit` + `gpu::abi` + `crates/blaze-hw-probe`, see [unified-compute-pl.md](unified-compute-pl.md) / `docs/plan/design/unified-compute-pl.md`) live on real Apple Silicon hardware today — both the **macOS Metal 4 GPU** and the **Apple Neural Engine (ANE)** — while preserving a straight, zero-throwaway path to a bare-metal **Blaze OS running natively on Apple Silicon MacBooks**.
+Run Blaze's 2040 compute stack (`crates/blaze-gpu-emit` + `gpu::abi` + `crates/blaze-hw-probe`, see [unified-compute-pl.md](unified-compute-pl.md) / `docs/plan/design/unified-compute-pl.md`) live on real Apple Silicon hardware today — both the **macOS Metal 4 GPU** and the **Apple Neural Engine (ANE)** — while preserving a straight, zero-throwaway path to a bare-metal **Blaze OS running natively on Apple Silicon MacBooks**.
 
 ## Today
 
@@ -40,13 +40,13 @@ Apple AIR is an undocumented, macOS-proprietary LLVM-bitcode dialect consumed ex
 ### Two-Tier Execution Seam
 
 1. **Tier 1 — macOS (today):** Emit public, stable **MSL 2.4** (with optional content-addressed `MTLBinaryArchive` caching to eliminate repeat `MTLCompilerService` startup latency) for the GPU, and **CoreML MIL 1.3** for the ANE, submitted through `crates/blaze-silicon`.
-2. **Tier 2 — Bare-Metal Blaze OS on MacBooks (endgame):** Swap *only* the bottom emitter and driver beneath the exact same `crates/blaze-air` + `gpu::abi` seam:
-   - **GPU:** `crates/blaze-air` → `blaze-emit` native **Apple AGX GPU ISA** (following the Asahi Linux / Mesa AGX hardware ISA model: direct USC ALU/texture/memory/barrier codegen, without LLVM, Apple AIR or Metal) submitted to the ASC/AGX GPU coprocessor firmware ring over unified physical memory.
-   - **ANE:** `crates/blaze-air` → native ANE DMA + microcode command descriptors over unified memory.
-   - **CPU:** `crates/blaze-air` → `blaze-emit` ARM64 + Apple AMX/SME matrix coprocessor instructions.
+2. **Tier 2 — Bare-Metal Blaze OS on MacBooks (endgame):** Swap *only* the bottom emitter and driver beneath the exact same `blaze_gpu_emit::gpu` + `gpu::abi` seam:
+   - **GPU:** `blaze_gpu_emit::gpu` → `blaze-emit` native **Apple AGX GPU ISA** (following the Asahi Linux / Mesa AGX hardware ISA model: direct USC ALU/texture/memory/barrier codegen, without LLVM, Apple AIR or Metal) submitted to the ASC/AGX GPU coprocessor firmware ring over unified physical memory.
+   - **ANE:** `blaze_gpu_emit::gpu` → native ANE DMA + microcode command descriptors over unified memory.
+   - **CPU:** `blaze_gpu_emit::gpu` → `blaze-emit` ARM64 + Apple AMX/SME matrix coprocessor instructions.
 
 ## Invariants & Non-Negotiables
 
 - **No silent CPU fallback (`no-fallback`):** If Metal, ANE, or AGX device init, shader/MIL compilation, residency, or command submission fails, return a typed error naming the engine and failing step immediately; never silently fall back to CPU execution.
-- **Strict sans-IO / driver separation:** All compute IR lowering, e-graph fusion, placement, hardware modeling, and ABI layout stay in `#![blaze::sans_io]` cores (`crates/blaze-air`, `crates/blaze-gpu-emit`, `gpu::abi`, `crates/blaze-hw-probe`); OS framework calls and hardware ring submission live strictly inside thin `#![blaze::driver]` silicon crates (`crates/blaze-silicon` on macOS, native AGX/ANE drivers on bare-metal Blaze OS).
+- **Strict sans-IO / driver separation:** All compute IR lowering, e-graph fusion, placement, hardware modeling, and ABI layout stay in `#![blaze::sans_io]` cores (`crates/blaze-gpu-emit`, `gpu::abi`, `crates/blaze-hw-probe`); OS framework calls and hardware ring submission live strictly inside thin `#![blaze::driver]` silicon crates (`crates/blaze-silicon` on macOS, native AGX/ANE drivers on bare-metal Blaze OS).
 - **Single root-pointer ABI across tiers:** The Aaltonen single-root-pointer `[[buffer(0)]]` unified-memory ABI is identical across macOS Metal and bare-metal AGX so compiled kernels, descriptor heaps, and frame allocators require zero rewrite when switching from Tier 1 to Tier 2.

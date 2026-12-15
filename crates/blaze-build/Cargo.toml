@@ -17,9 +17,11 @@ doctest = false
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types.
 # `default-features = false` sheds `blaze-formal`, `blaze-machine`, and `blaze-lint-defs`.
 blaze-typeck = { path = "../blaze-typeck", default-features = false }
-# Portable AIR, verified target lowering, and the sink bridge (no `c-import` or `jit-runner`).
-blaze-air = { path = "../blaze-air", default-features = false, features = ["emit"] }
 blaze-flow.workspace = true
+# Target lowering uses SpanRef. Cold selection needs the direct selector and tier types.
+blaze-format = { path = "../blaze-format", default-features = false }
+blaze-emit = { path = "../blaze-emit", default-features = false }
+blaze-tier.workspace = true
 # The output: one function's columns, made with `Builder` and checked with `verify`.
 blaze-lir.workspace = true
 # `Alloc`: the allocator `Checked` is in.
@@ -35,14 +37,13 @@ blaze-format-core.workspace = true
 blaze-code.workspace = true
 # `testing`: `read_back`, a value's record read through emitted code (blaze-consteval's
 # layout-drift test).
-blaze-emit = { workspace = true, optional = true }
 blaze-launch-rt = { workspace = true, optional = true }
 
 [features]
 default = []
 borrow = ["dep:blaze-borrow"]
 regex = ["blaze-typeck/regex"]
-testing = ["dep:blaze-emit", "dep:blaze-launch-rt"]
+testing = ["blaze-emit/sfi", "dep:blaze-launch-rt"]
 
 [dev-dependencies]
 # `InferCtx`: the bodies of the tests are checked before they are built. `testing`: the
@@ -55,8 +56,6 @@ blaze-sim.workspace = true
 # Thread-locals' two-thread test: the getter emitted and run for real.
 blaze-emit.workspace = true
 blaze-launch-rt.workspace = true
-# `Tier`, `Arch`, `Os`, `TierError`: the x86-64 emit test's tier seam (src/tests/become_refusals.rs).
-blaze-tier.workspace = true
 
 [lints]
 workspace = true

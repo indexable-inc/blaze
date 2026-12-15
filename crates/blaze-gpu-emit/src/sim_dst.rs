@@ -1,6 +1,6 @@
 use core::{alloc::Allocator, fmt::Write};
 
-use blaze_air::gpu::{
+use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteLayoutAnnotation,
     CuteSwizzleAnnotation, CuteTileAnnotation, EffectMask, NodeId, NodeKind, RegionKind,
     Uniformity, ValId,

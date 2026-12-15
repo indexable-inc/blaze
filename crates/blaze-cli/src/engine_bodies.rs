@@ -14684,7 +14684,7 @@ mod worker_frame_caps_tests {
         store.index_beside(&cx, owner_key, &[drive_key]).expect("index AIR beside body");
         let held = store.get(&cx, drive_key).expect("read AIR key").expect("stored AIR");
         let opened = open_body_ir(body_name, cas_key, held.bytes).expect("open AIR");
-        assert!(matches!(opened.consts().next().expect("constant").kind, blaze_air::tys::ConstKind::Scalar { bits: 42 }));
+        assert!(matches!(opened.consts().next().expect("constant").kind, blaze_typeck::typed_body::ConstKind::Scalar { bits: 42 }));
 
         let mut facts_with = Vec::new_in(alloc);
         write_with_body_ir(FactsClass::Clean, &[], None, Some(cas_key), None, &mut facts_with).expect("write Form 5");

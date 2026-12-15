@@ -259,7 +259,6 @@ astlog = { path = "../tools/astlog/cli" }
 astlog-core = { path = "../tools/astlog/core" }
 astlog-engine = { path = "../tools/astlog/engine" }
 bgit = { path = "../crates/bgit" }
-blaze-air = { path = "../crates/blaze-air" }
 blaze-alloc-count = { path = "../crates/blaze-alloc-count" }
 blaze-base64 = { path = "../crates/blaze-base64" }
 blaze-blake3 = { path = "../crates/blaze-blake3" }

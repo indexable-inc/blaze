@@ -3,7 +3,7 @@ import BlazeSemantics.Air
 /-!
 # BlazeSemantics.RewriteVerify — Alive2-in-Lean Verified Optimizer Rewrites & Declarative Rule Table
 
-Machine-checked peephole and strength-reduction rewrite verifier for Blaze AIR (`crates/blaze-air`):
+Machine-checked peephole and strength-reduction rewrite verifier for Blaze AIR (`crates/blaze-emit/src/stage_b`):
 
 1. **Declarative Pattern Language (`Pat`, `Precond`, `RewriteRule`)**:
    Every rewrite rule is first-class inspectable data (`name`, `category`, `lhs`, `rhs`, `precond`,
@@ -805,17 +805,17 @@ def renderBlazeComptimeTable (rules : List VerifiedRewriteRule := verifiedRules)
     , "// DO NOT EDIT BY HAND — modify lean/BlazeSemantics/RewriteVerify.lean."
     , ""
     , "#[derive(Clone, Copy, Debug, PartialEq, Eq)]"
-    , "pub struct VerifiedRewriteSpec {"
-    , "    pub name: &'static str,"
-    , "    pub category: &'static str,"
-    , "    pub lhs: &'static str,"
-    , "    pub rhs: &'static str,"
-    , "    pub precond: &'static str,"
-    , "    pub cost_delta: u32,"
-    , "    pub lean_proof: &'static str,"
+    , "struct VerifiedRewriteSpec {"
+    , "    name: &'static str,"
+    , "    category: &'static str,"
+    , "    lhs: &'static str,"
+    , "    rhs: &'static str,"
+    , "    precond: &'static str,"
+    , "    cost_delta: u32,"
+    , "    lean_proof: &'static str,"
     , "}"
     , ""
-    , "pub const VERIFIED_AIR_REWRITE_RULES: &[VerifiedRewriteSpec] = &[" ]
+    , "const VERIFIED_AIR_REWRITE_RULES: &[VerifiedRewriteSpec] = &[" ]
   let entries := rules.map fun vr =>
     let r := vr.rule
     s!"    VerifiedRewriteSpec \{ name: \"{r.name}\", category: \"{r.category}\", lhs: \"{r.lhs.render}\", rhs: \"{r.rhs.render}\", precond: \"{r.precond.render}\", cost_delta: {r.costDelta}, lean_proof: \"BlazeSemantics.RewriteVerify.rule_{r.name}_sound\" },"

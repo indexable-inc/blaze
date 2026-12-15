@@ -30,7 +30,7 @@ Workspace crates are exposed as a first-class topologically ordered `CrateSet` (
 
 ```rust
 crates
-  .rdeps("blaze-air")
+  .rdeps("blaze-flow")
   .where(|c| !c.is_proc_macro)
   .build(.{ emit: Precompiled, profile: Release })
   .test(.{ filter: "dst" })
@@ -40,7 +40,7 @@ Full stratified Datalog expressive power composes directly into `.build(...)` / 
 
 ```rust
 // Conditional transitive closure (stops at proc-macro barriers):
-fixpoint(crates.package("blaze-air"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro))
+fixpoint(crates.package("blaze-flow"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro))
   .build(.{ emit: Precompiled, profile: Release })
 
 // Arbitrary edge-predicate reachability:
@@ -58,7 +58,7 @@ crates.sccs().where(|r| r.is_cycle).sort_by("scc_id")
 ## Stateful File-Backed Sessions (`.blzrepl` + Optional `0600` Socket)
 
 ```sh
-blaze eval --session dev 'let core = crates.rdeps("blaze-air").where(|c| !c.is_proc_macro)'
+blaze eval --session dev 'let core = crates.rdeps("blaze-flow").where(|c| !c.is_proc_macro)'
 blaze eval --session dev 'core.build(.{ emit: Precompiled, profile: Release }).test(.{ filter: "dst" })'
 blaze eval --sessions
 blaze eval --session dev --reset

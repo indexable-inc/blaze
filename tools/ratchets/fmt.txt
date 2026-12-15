@@ -6,7 +6,6 @@
 # (`{"command": "write", "suite": "fmt"}`), checked in CI.
 # crate	display	debug_impl	debug_derive	macros	fmt_paths
 bgit	3	0	24	742	11
-blaze-air	5	0	15	62	18
 blaze-algebra	3	3	21	49	23
 blaze-alloc-count	0	0	1	5	1
 blaze-answer	1	0	17	26	4
@@ -21,7 +20,7 @@ blaze-bitflags	0	1	0	2	9
 blaze-blake3	1	0	10	40	4
 blaze-borrow	1	0	42	7	3
 blaze-bstd-convert	2	0	49	609	12
-blaze-build	24	1	155	148	98
+blaze-build	26	1	181	150	105
 blaze-build-script	30	2	220	155	115
 blaze-bytes	1	2	0	2	11
 blaze-bzip2	1	0	12	0	5
@@ -60,7 +59,7 @@ blaze-ecs	3	4	19	121	32
 blaze-ecs-wasm	0	0	0	0	5
 blaze-ed25519	2	0	10	6	7
 blaze-effects	2	0	31	0	15
-blaze-emit	9	0	159	121	81
+blaze-emit	12	1	222	124	96
 blaze-engine	10	1	97	153	41
 blaze-env	0	0	47	0	0
 blaze-expand	27	5	176	171	141
@@ -68,7 +67,7 @@ blaze-export	8	1	70	108	34
 blaze-fact-shim	0	0	1	19	0
 blaze-fetch	14	4	115	116	78
 blaze-fixed	1	2	3	1	13
-blaze-flow	7	0	47	36	34
+blaze-flow	10	0	63	63	53
 blaze-fmt	49	10	307	492	248
 blaze-formal	0	0	54	0	0
 blaze-format	1	1	4	6	7
@@ -77,7 +76,7 @@ blaze-git	3	6	127	31	52
 blaze-git-fetch	3	2	19	28	19
 blaze-git-meta	0	0	8	1	1
 blaze-glob	4	0	8	6	16
-blaze-gpu-emit	2	4	21	4	20
+blaze-gpu-emit	3	4	43	14	24
 blaze-h1	1	0	22	13	4
 blaze-h2	9	1	33	45	35
 blaze-hash	0	28	13	15	138
@@ -102,7 +101,7 @@ blaze-leb128	1	0	1	2	4
 blaze-lex	2	0	21	9	6
 blaze-lint	1	0	76	18	6
 blaze-lint-defs	6	1	19	15	28
-blaze-lir	26	1	406	237	130
+blaze-lir	27	1	417	239	134
 blaze-machine	7	0	84	99	45
 blaze-manifest	11	3	26	45	55
 blaze-math	0	0	12	6	0
@@ -169,7 +168,7 @@ blaze-toolchain	10	0	27	30	35
 blaze-trace	5	5	28	17	47
 blaze-tts	0	0	29	0	0
 blaze-ty	61	3	228	161	216
-blaze-typeck	22	8	430	176	113
+blaze-typeck	25	11	450	182	134
 blaze-ui	0	0	50	30	22
 blaze-unit-graph	5	0	41	26	21
 blaze-units	0	0	9	0	1

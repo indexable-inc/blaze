@@ -1,6 +1,6 @@
 //! Calls from a generic entry body to its shared monomorphic regions.
 
-use blaze_air::tys::{Range, StmtKind};
+use blaze_typeck::typed_body::{Range, StmtKind};
 use blaze_typeck::{ExprId, PNode, PTy, PTys};
 
 use super::{

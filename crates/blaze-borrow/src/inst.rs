@@ -26,7 +26,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::borrow::Origin;
+use blaze_flow::flow::Origin;
 use blaze_own::{FixedVec, Vec};
 use blaze_query::Answer;
 use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView, RegionsUnread};

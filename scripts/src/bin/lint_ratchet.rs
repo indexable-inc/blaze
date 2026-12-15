@@ -87,7 +87,6 @@ const RECURSION_NEW_LAYER: [&str; 15] = [
 ];
 
 const COMPILER: &[&str] = &[
-    "blaze-air",
     "blaze-zir",
     "blaze-scope",
     "blaze-expand",
@@ -103,10 +102,6 @@ const COMPILER: &[&str] = &[
     "blaze-lint",
     "blaze-proc-macro",
 ];
-
-fn compiler(krate: &str) -> bool {
-    COMPILER.contains(&krate)
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suite {
@@ -453,7 +448,7 @@ fn manifest_on_bstd(root: &Path, dir: &str) -> bool {
     })
 }
 
-fn held_file(parts: &[String], engine: bool) -> bool {
+fn held_file(parts: &[String], engine: bool, compilers: &[&str]) -> bool {
     let crate_seg = parts
         .iter()
         .position(|p| matches!(p.as_str(), "src" | "tests" | "benches" | "examples" | "build.rs"))
@@ -461,7 +456,7 @@ fn held_file(parts: &[String], engine: bool) -> bool {
         .and_then(|idx| parts.get(idx))
         .map(String::as_str);
     if let Some(krate) = crate_seg {
-        if compiler(krate) {
+        if compilers.contains(&krate) {
             return true;
         }
         if engine
@@ -532,7 +527,7 @@ fn count(spec: &LintSpec, root: &Path, tests: &Tests, alloc: Alloc<'_>) -> Count
                 root,
                 CrateScope::Members,
                 tests,
-                |file| !held_file(file.parts, engine),
+                |file| !held_file(file.parts, engine, COMPILER),
                 |file, emit| {
                     for (line, what) in sites(spec.rule, file.text, spec.read_marks, alloc) {
                         emit(line, what);
@@ -547,7 +542,7 @@ fn count(spec: &LintSpec, root: &Path, tests: &Tests, alloc: Alloc<'_>) -> Count
         let engine = matches!(spec.held, Held::CompilerAndEngine);
         counts.retain(|krate, _| {
             let leaf = krate.rsplit('/').next().unwrap_or(krate);
-            compiler(leaf) || (engine && leaf == "blaze-cli")
+            COMPILER.contains(&leaf) || (engine && leaf == "blaze-cli")
         });
     }
     counts
@@ -1236,7 +1231,22 @@ fn is_harness_vendor(parts: &[String]) -> bool {
     parts.len() >= 3 && parts[0] == "crates" && parts[1] == "harness" && parts[2] == "vendor"
 }
 
-fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
+/// A deleted compiler crate is absent from COMPILER at the head. Recover its
+/// membership from the archived spelling rows so moved files are scanned on
+/// both sides. Only the source scan uses these names, never their counts.
+fn scan_base(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
+    let plan = ScanPlan { want_magic: false, want_rustcsites: false, ..plan };
+    let list = SPECS[1].policy.list;
+    if !plan.wants_spec(1) || !root.join(list).exists() {
+        return scan_tree(root, tests, plan, COMPILER);
+    }
+    let text = read_text(&root.join(list)).unwrap_or_else(|| fail(SCRIPT, &format!("cannot read archived {list}")));
+    let rows = ratchet::parse_rows(list, &text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let compilers: Vec<&str> = COMPILER.iter().copied().chain(rows.keys().map(String::as_str)).collect();
+    scan_tree(root, tests, plan, &compilers)
+}
+
+fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> TreeScan {
     let members = Workspaces::load(SCRIPT, root);
     let all_files = ratchet::rust_files(root);
     let n = all_files.len();
@@ -1329,11 +1339,11 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
                         if plan.wants_spec(0) && in_member {
                             rules = rules.with(SPECS[0].rule);
                         }
-                        if plan.wants_spec(1) && in_member && held_file(parts, false) {
+                        if plan.wants_spec(1) && in_member && held_file(parts, false, compilers) {
                             rules = rules.with(SPECS[1].rule);
                             any_marks = true;
                         }
-                        if plan.wants_spec(2) && in_member && held_file(parts, true) {
+                        if plan.wants_spec(2) && in_member && held_file(parts, true, compilers) {
                             rules = rules.with(SPECS[2].rule);
                             any_marks = true;
                         }
@@ -1469,10 +1479,10 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
                     init_comp.insert(path.clone());
                     init_comp_eng.insert(path.clone());
                 } else {
-                    if !held_file(parts, false) {
+                    if !held_file(parts, false, compilers) {
                         init_comp.insert(path.clone());
                     }
-                    if !held_file(parts, true) {
+                    if !held_file(parts, true, compilers) {
                         init_comp_eng.insert(path.clone());
                     }
                 }
@@ -1555,7 +1565,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
             let engine = matches!(spec.held, Held::CompilerAndEngine);
             specs[sidx].retain(|krate, _| {
                 let leaf = krate.rsplit('/').next().unwrap_or(krate);
-                compiler(leaf) || (engine && leaf == "blaze-cli")
+                compilers.contains(&leaf) || (engine && leaf == "blaze-cli")
             });
         }
     }
@@ -1612,9 +1622,7 @@ fn check_spec_counts(
             let base_rows = base_rows_only(root, b, spec.policy.list);
             let moves = match (&base_rows, since) {
                 (Some(_), Some(s)) => ratchet::moves_since(root, b, s, &ratchet::by_file(counts, |_| 0), |at| {
-                    let bs = base_scan.get_or_insert_with(|| {
-                        scan_tree(at, tests, ScanPlan { want_magic: false, want_rustcsites: false, ..plan })
-                    });
+                    let bs = base_scan.get_or_insert_with(|| scan_base(at, tests, plan));
                     ratchet::by_file(&bs.specs[spec_idx], |_| 0)
                 })
                 .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
@@ -1704,9 +1712,7 @@ fn check_fmt_counts(
             };
             let moves = match (&br, since) {
                 (Some(_), Some(s)) => ratchet::moves_since(root, b, s, &ratchet::by_file(counts, |it| it.column()), |at| {
-                    let bs = base_scan.get_or_insert_with(|| {
-                        scan_tree(at, tests, ScanPlan { want_magic: false, want_rustcsites: false, ..plan })
-                    });
+                    let bs = base_scan.get_or_insert_with(|| scan_base(at, tests, plan));
                     ratchet::by_file(&bs.fmt, |it| it.column())
                 })
                 .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
@@ -1768,7 +1774,7 @@ fn main_with(tests: &Tests, it: &Args, alloc: Alloc<'_>) {
     let write = it.command == "write";
     let base = it.base.as_deref();
     let plan = ScanPlan::for_suite(&it.suite);
-    let scan = scan_tree(&root, tests, plan);
+    let scan = scan_tree(&root, tests, plan, COMPILER);
 
     let need_since = !write && base.is_some() && (plan.spec_mask != 0 || plan.want_fmt);
     let since = if need_since {
@@ -1849,7 +1855,7 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     put("crates/blaze-cas/Cargo.toml", "[package]\nname = \"blaze-cas\"\n");
     put("crates/blaze-cas/src/lib.rs", "fn s() { let t = clock.now().ok(); }\n");
     let counts = count(disc, tmp.path(), tests, alloc);
-    let single = scan_tree(tmp.path(), tests, ScanPlan::for_suite("all"));
+    let single = scan_tree(tmp.path(), tests, ScanPlan::for_suite("all"), COMPILER);
     expect(single.specs[0] == counts, "single-pass scan_tree matches legacy single-suite count for discarded");
     let at = |krate: &str| counts.get(krate).map(|it| it.iter().map(|h| h.line).collect::<Vec<usize>>()).unwrap_or_default();
     expect(at("a") == DISCARDED_FIXTURE_LINES && at("blaze-cas") == [1], &format!("the tree's sites: {counts:?}"));
@@ -1869,13 +1875,20 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     let spelled = "fn a(name: &str) -> bool { name == \"format_args\" }\n";
     expect(sites(Rule::PathBySpelling, spelled, true, alloc).len() == 1, "path-by-spelling fires");
     expect(sites(Rule::PathBySpelling, &format!("#![blaze::spelling_table = \"names\"]\n{spelled}"), true, alloc).is_empty(), "spelling_table mark silences");
+    put("crates/a/src/lib.rs", spelled);
+    put(SPECS[1].policy.list, "a\t1\n");
+    let spelling = ScanPlan::for_suite("spelling");
+    let archived = scan_base(tmp.path(), tests, spelling);
+    let current = scan_tree(tmp.path(), tests, spelling, COMPILER);
+    expect(archived.specs[1].get("a").map(Vec::len) == Some(1), "retired compiler counted at base");
+    expect(!current.specs[1].contains_key("a"), "archived membership does not affect the current scan");
     let host = "fn b() -> bool { cfg!(target_os = \"macos\") }\n";
     expect(sites(Rule::HostTargetFact, host, true, alloc).len() == 1, "host-target-fact fires");
     expect(sites(Rule::HostTargetFact, &format!("#![blaze::host_glue]\n{host}"), true, alloc).is_empty(), "host_glue silences");
     expect(sites(Rule::CapabilityShadowed, "fn c(a: Alloc<'_>, ops: &[(u8, u8)]) { for &(a, b) in ops {} }\n", true, alloc).len() == 1, "capability-shadowed fires");
     expect(sites(Rule::CoreAssertEq, "#[test]\nfn d() { assert_eq!(1, 1); bstd::test::assert_eq!(1, 1); }\n", true, alloc).len() == 1, "core-assert-eq fires");
-    expect(held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "engine_export.rs".into()], true), "engine module held");
-    expect(!held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "main.rs".into()], true), "main.rs not held");
+    expect(held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "engine_export.rs".into()], true, COMPILER), "engine module held");
+    expect(!held_file(&["crates".into(), "blaze-cli".into(), "src".into(), "main.rs".into()], true, COMPILER), "main.rs not held");
 
     // 3. Casts, Clones, Stops, Recursion via blaze-lint.
     expect(sites(Rule::Casts, "use a::b as u8;\nfn f(x: u64) -> u32 { x as u32 }\n", false, alloc).len() == 1, "Rule::Casts fires on as u32, skips use");

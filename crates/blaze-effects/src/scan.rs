@@ -33,7 +33,7 @@
 //! (effect-check.md, "Not seen").
 #![blaze::sans_io]
 
-use blaze_air::tys::{
+use blaze_typeck::typed_body::{
     AirBodyView, AirTy, BinOp, Block, BlockKind, Callee, CalleeId, CastKind, ConstKind, Local,
     LocalKind, Operand, Place, PlaceId, PortableTy, Proj, Range, Span, StmtKind, SuspendKind, UnOp,
     Unwind, Value, VerifiedAirBody,
@@ -630,7 +630,7 @@ fn assignment(body: AirBodyView<'_>, stmt: StmtKind) -> Option<(PlaceId, Value)>
         StmtKind::MakeClosure { dest, captures, .. } => Some((
             dest,
             Value::Aggregate {
-                kind: blaze_air::tys::AggregateKind::Closure,
+                kind: blaze_typeck::typed_body::AggregateKind::Closure,
                 ty: body.places[dest.index()].ty,
                 operands: captures,
             },

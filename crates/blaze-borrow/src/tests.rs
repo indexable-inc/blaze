@@ -8,7 +8,7 @@
 //! reachability: a call is rejected when a local origin (a borrow of a local) reaches a
 //! universal or `'static`, or a universal reaches another universal or `'static`.
 
-use blaze_air::borrow::Origin;
+use blaze_flow::flow::Origin;
 use blaze_own::{Alloc, CollectIn as _};
 use blaze_typeck::region_facts::{Outlives, ParamsView};
 use blaze_typeck::regions::{self, Arity, Count, LifetimeParams, Region};
@@ -5529,11 +5529,11 @@ fn wave26c_cyclic_alias_normalization_probes_each_step_and_terminates() {
 /// The same graph without placeholders must accept every pair.
 #[test]
 fn drop_with_brands_match_placeholder_sets_on_a_loan_free_graph() {
-    use blaze_air::borrow::{BorrowAirBuilder, Local, Span};
+    use blaze_flow::flow::{FlowBuilder, Local, Span};
     use crate::lower::linear::Brands;
 
     for branded in [false, true] {
-        let mut b = BorrowAirBuilder::new_in(7, 0, alloc());
+        let mut b = FlowBuilder::new_in(7, 0, alloc());
         let entry = b.block();
         b.start(entry);
         b.ret(Span::default());
@@ -5576,10 +5576,10 @@ fn drop_with_brands_match_placeholder_sets_on_a_loan_free_graph() {
 /// DropWith sees the scope just before each statement, even on repeated and out-of-order queries.
 #[test]
 fn drop_with_scope_tracks_loan_free_storage_across_blocks() {
-    use blaze_air::borrow::{BorrowAirBuilder, Local, Span, StmtKind};
+    use blaze_flow::flow::{FlowBuilder, Local, Span, StmtKind};
     use crate::lower::linear::DropWithFlowEnv;
 
-    let mut b = BorrowAirBuilder::new_in(65, 1, alloc());
+    let mut b = FlowBuilder::new_in(65, 1, alloc());
     let entry = b.block();
     let next = b.block();
     let unreachable = b.block();

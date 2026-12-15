@@ -8,7 +8,6 @@
 # hand; checked by `{"command": "tests-check"}`.
 # crate	std	is_std	alloc	vec_box	fs	clock	threads	env	random	std_hash
 bgit	19	1	0	53	14	1	1	0	0	0
-blaze-air	22	3	0	37	3	0	1	2	0	0
 blaze-algebra	1	0	0	0	0	0	0	0	0	0
 blaze-alloc-count	5	0	0	13	0	0	0	0	0	0
 blaze-answer	10	0	0	11	0	0	0	0	0	0

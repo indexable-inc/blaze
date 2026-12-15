@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use blaze_air::polyhedral::{AffineBoundsProof, AffineIndependenceProof, PermutableBandProof};
+use blaze_lir::polyhedral::{AffineBoundsProof, AffineIndependenceProof, PermutableBandProof};
 
 use crate::layout::{BankConflict, ConflictFreeProof, CuteLayout, Swizzle};
 use crate::schedule::{
@@ -345,7 +345,7 @@ pub fn bind_proven_tile_nest(
 mod tests {
     use super::*;
     use crate::schedule::{LoopAxis, OptGoal};
-    use blaze_air::polyhedral::{
+    use blaze_lir::polyhedral::{
         AffineAccess, AffineExpr, LoopDomain, PolyhedralError, prove_bounds_in_range,
         prove_level_independence, prove_loop_independence, prove_permutable_band,
     };

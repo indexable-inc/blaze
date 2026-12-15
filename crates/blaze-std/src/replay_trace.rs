@@ -9,7 +9,7 @@
 //! - [`CapabilityReplayer`] verifies magic, BLAKE3 digest, framing, and monotonic sequence numbers
 //!   **once on open**, serves recorded answers zero-copy in strict sequence order, fails loudly on
 //!   any divergence (`KindMismatch`, `InputHashMismatch`, `UnexpectedEof`), and supports O(1)
-//!   `cursor()` / `rewind_to(seq)` for time-travel reverse-step debugging inside `blaze-air::interp`.
+//!   `cursor()` / `rewind_to(seq)` for time-travel reverse-step debugging.
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
 
@@ -618,7 +618,7 @@ impl<'a> CapabilityReplayer<'a> {
     }
 
     /// Rewinds (or seeks) the replay cursor to `seq` (`0..=event_count`) in O(1) for time-travel
-    /// reverse-step debugging inside `blaze-air::interp`.
+    /// reverse-step debugging.
     pub fn rewind_to(&mut self, seq: u64) -> Result<(), ReplayError> {
         if seq > self.header.event_count {
             return Err(ReplayError::RewindOutOfBounds {

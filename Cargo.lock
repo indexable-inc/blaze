@@ -34,24 +34,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-air"
-version = "0.0.0"
-dependencies = [
- "blaze-c",
- "blaze-c-front",
- "blaze-emit",
- "blaze-format",
- "blaze-ids",
- "blaze-launch-rt",
- "blaze-lir",
- "blaze-own",
- "blaze-sfi-verify",
- "blaze-sim",
- "blaze-tier",
- "blaze-zir",
-]
-
-[[package]]
 name = "blaze-algebra"
 version = "0.0.0"
 dependencies = [
@@ -210,7 +192,6 @@ dependencies = [
 name = "blaze-borrow"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-flow",
  "blaze-own",
  "blaze-query",
@@ -221,11 +202,11 @@ dependencies = [
 name = "blaze-build"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-borrow",
  "blaze-code",
  "blaze-emit",
  "blaze-flow",
+ "blaze-format",
  "blaze-format-core",
  "blaze-ids",
  "blaze-launch-rt",
@@ -482,7 +463,6 @@ dependencies = [
 name = "blaze-cli"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-answer",
  "blaze-api",
  "blaze-apple-sdk",
@@ -761,13 +741,13 @@ dependencies = [
 name = "blaze-effects"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-cap",
  "blaze-effects",
  "blaze-ids",
  "blaze-int",
  "blaze-own",
  "blaze-ty",
+ "blaze-typeck",
 ]
 
 [[package]]
@@ -777,6 +757,7 @@ dependencies = [
  "blaze-blake3",
  "blaze-code",
  "blaze-emit",
+ "blaze-ids",
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
@@ -907,7 +888,6 @@ version = "0.0.0"
 name = "blaze-flow"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-own",
  "blaze-sim",
 ]
@@ -995,7 +975,6 @@ dependencies = [
 name = "blaze-gpu-emit"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-blake3",
  "blaze-hw-probe",
  "blaze-ids",
@@ -1192,7 +1171,6 @@ dependencies = [
 name = "blaze-ladder"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-alloc-count",
  "blaze-ask",
  "blaze-borrow",
@@ -2283,7 +2261,6 @@ dependencies = [
 name = "blaze-tts"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-gpu-emit",
  "blaze-own",
  "blaze-std",
@@ -2303,15 +2280,17 @@ dependencies = [
 name = "blaze-typeck"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-comptime",
  "blaze-expand",
+ "blaze-flow",
  "blaze-formal",
+ "blaze-format",
  "blaze-format-core",
  "blaze-hash",
  "blaze-id",
  "blaze-ids",
  "blaze-lint-defs",
+ "blaze-lir",
  "blaze-machine",
  "blaze-own",
  "blaze-regex",

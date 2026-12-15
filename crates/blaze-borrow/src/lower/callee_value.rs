@@ -13,7 +13,7 @@
 //! The control `Plant::ClosureCallUnrelated` relates nothing: `let r = c(); drop(s); r` with
 //! `c = || &s` is then accepted (callee_value_tests.rs).
 
-use blaze_air::borrow::Place;
+use blaze_flow::flow::Place;
 use blaze_typeck::{ExprId, PNode};
 use core::alloc::Allocator;
 

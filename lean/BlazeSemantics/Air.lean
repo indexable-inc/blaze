@@ -4,7 +4,7 @@ import BlazeAarch64.Armv8Isa
 /-!
 # BlazeSemantics.Air — Formal Blaze AIR IR Operational Semantics
 
-Machine-checked operational semantics for Blaze's SSA-based AIR IR (`crates/blaze-air`),
+Machine-checked operational semantics for Blaze's SSA-based AIR model,
 unified directly over `BlazeLir.Outcome`, `BlazeLir.Refines`, `BlazeLir.IntCond`, and
 `BlazeAarch64.Mem` (little-endian byte-addressed 64-bit memory):
 

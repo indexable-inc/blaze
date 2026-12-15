@@ -4473,13 +4473,13 @@ pub fn lower_and_encode_air<'a>(
     adts: &dyn blaze_build::Adts,
     alloc: Alloc<'a>,
 ) -> Result<blaze_own::AVec<'a, u8>, blaze_build::BuildError> {
-    use blaze_air::tys::{AirRecordInput, encode_air_record};
+    use tc::typed_body::encode_air_record;
     use blaze_own::{DropWith, LinearGuard};
 
     let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)?;
     let air = LinearGuard::new(air, |air| air.drop_with(alloc));
     let body = air.body.verify().map_err(blaze_build::BuildError::AirBody)?;
-    Ok(encode_air_record(AirRecordInput::StageA(body), blaze_format::Own(alloc)))
+    Ok(encode_air_record(&body, blaze_format::Own(alloc)))
 }
 
 /// A fn's signature regions reach the borrow check from its head record (D148, piece L3), the

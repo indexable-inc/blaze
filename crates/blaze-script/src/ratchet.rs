@@ -837,6 +837,8 @@ pub enum BaseError {
     Quoted { text: String },
     /// A `rename to` line of git's diff with no `rename from` before it.
     Rename { text: String },
+    /// A potential rename source could not be checked in the working tree.
+    Source { path: String, why: String },
     /// The base's tree, archived, could not be written out: why.
     Archive { base: String, why: String },
 }
@@ -852,6 +854,7 @@ impl fmt::Display for BaseError {
                 write!(f, "git diff quoted the path {text}: a path under crates/ with a byte git does not print bare is not read; rename it")
             }
             BaseError::Rename { text } => write!(f, "git diff's {text:?} has no `rename from` line before it"),
+            BaseError::Source { path, why } => write!(f, "cannot check rename source {path}: {why}"),
             BaseError::Archive { base, why } => write!(f, "the tree of the base {base}, archived, is not written out: {why}"),
         }
     }
@@ -897,10 +900,10 @@ pub fn added_lines(diff: &str) -> Result<BTreeMap<String, BTreeSet<usize>>, Base
     since_of(diff).map(|it| it.added)
 }
 
-/// What the tree says of itself against a base, from one `git diff --find-renames
+/// What the tree says of itself against a base, from one `git diff --break-rewrites --find-renames
 /// --unified=0`: the lines each file has that the base did not (a renamed file's against the
 /// file it was renamed from, so a file moved unchanged adds none), and each file git finds
-/// renamed, by its rule (50% alike, the old path gone), as (its path at the base, its path now),
+/// renamed, by its rule (50% alike), as (its path at the base, its path now),
 /// both from the root.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Since {
@@ -971,11 +974,14 @@ pub fn since_of(diff: &str) -> Result<Since, BaseError> {
 }
 
 /// [`Since`] the commit `base`, for the files under crates/ (git's rename limit lifted, so a
-/// crate split into many files is still read as renames).
+/// crate split into many files is still read as renames). Break rewrites so a file
+/// moved over an existing re-export is eligible for the same similarity check.
 pub fn since(root: &Path, base: &str) -> Result<Since, BaseError> {
     let root_arg = root.to_string_lossy();
     let dir = root_arg.as_ref();
-    let diff = git(root, &["-C", dir, "diff", "--no-color", "--no-ext-diff", "--find-renames", "-l0", "--unified=0", base, "--", "crates"])
+    let diff = git(root, &[
+        "-C", dir, "diff", "--no-color", "--no-ext-diff", "--break-rewrites", "--find-renames", "-l0", "--unified=0", base, "--", "crates",
+    ])
         .map_err(|why| BaseError::Git { base: base.to_owned(), what: "diff the tree", why })?;
     since_of(&diff)
 }
@@ -1266,6 +1272,11 @@ pub fn moves_since<const N: usize>(
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
     let mut leaving: Vec<(String, String, String)> = Vec::new();
     for (from, to) in &since.renamed {
+        // Breaking rewrites also lets git pick a rewritten source. Only transfer
+        // a file's counts when its old path actually disappeared.
+        if root.join(from).try_exists().map_err(|e| BaseError::Source { path: from.to_owned(), why: e.to_string() })? {
+            continue;
+        }
         let to_parts = split(to);
         let to_crate = crate_of(root, &to_parts, &mut manifests);
         let to_dir = crate_dir_of(root, &to_parts, &mut manifests);
@@ -1709,6 +1720,12 @@ exclude = ["../crates/apps/harness/vendor"]
         put("crates/poc/blaze-cad/Cargo.toml", "[package]\nname = \"blaze-cad\"\n");
         put("crates/poc/blaze-cad/src/lib.rs", "");
         put("scripts/Cargo.toml", "[package]\nname = \"scripts\"\n");
+
+        // A rewritten source still present in the checkout earns no move credit.
+        let mut since = Since::default();
+        since.renamed.push(("crates/flat-one/src/lib.rs".to_owned(), "crates/poc/blaze-cad/src/lib.rs".to_owned()));
+        let moves = moves_since(tmp.path(), "unused", &since, &FileCounts::<1>::new(), |_| unreachable!()).unwrap();
+        assert!(moves.files.is_empty());
 
         let ws = Workspaces::of(w1, Some(w2));
         let expanded = ws.expand_dirs(tmp.path()).unwrap();

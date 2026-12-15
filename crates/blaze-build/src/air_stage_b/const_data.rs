@@ -2,8 +2,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::lower_stage_b::{LayoutKind, StageBError};
-use blaze_air::tys::{ConstDecl, ConstId, ConstKind};
+use crate::lower_stage_b::{LayoutKind, StageBError};
+use blaze_typeck::typed_body::{ConstDecl, ConstId, ConstKind};
 use blaze_lir::builder::{DataReloc, Sink};
 use blaze_lir::func::{RefId, RefKind};
 use blaze_lir::{Builder, Value};

@@ -539,7 +539,7 @@ static void test_blaze_ids_enum_dispatch_and_vec_in(void) {
         "}\n";
 
     const char *src =
-        /* Newtype IDs from crates/blaze-air/src/tys.rs */
+        /* Newtype IDs from crates/blaze-typeck/src/typed_body/mod.rs */
         "macro_rules! ids {\n"
         "    ($($name:ident),* $(,)?) => {\n"
         "        $(\n"
@@ -615,14 +615,27 @@ static void test_blaze_wire_enum_and_opcodes_3level_nested_reps(void) {
     MbMacroExpander me;
     MbTokStream out;
 
-    /* Real opcodes! (blaze-air/src/lib.rs) + wire_enum! (blaze-air/src/tys.rs) */
+    /* opcodes! and wire_enum! from blaze-typeck/src/typed_body/{record,mod}.rs */
     const char *src =
         "macro_rules! opcodes {\n"
-        "    ($($op:ident $(= $value:literal)?,)*) => {\n"
-        "        pub enum Op { $($op $(= $value)?,)* }\n"
+        "    ($($op:ident,)*) => {\n"
+        "        enum Op { $($op,)* }\n"
+        "        impl Op {\n"
+        "            fn from_byte(byte: u8) -> Option<Self> {\n"
+        "                $(if byte == Self::$op as u8 { return Some(Self::$op); })*\n"
+        "                None\n"
+        "            }\n"
+        "        }\n"
         "    };\n"
         "}\n"
-        "opcodes! { Nop, Const, LoadPlace = 0x80, StorePlace, }\n"
+        "opcodes! { Nop, Const, Param, }\n"
+        /* Also exercise an optional literal inside a repeated discriminant list. */
+        "macro_rules! tags {\n"
+        "    ($($op:ident $(= $value:literal)?,)*) => {\n"
+        "        pub enum Tag { $($op $(= $value)?,)* }\n"
+        "    };\n"
+        "}\n"
+        "tags! { Nop, Const, LoadPlace = 0x80, StorePlace, }\n"
         "macro_rules! wire_enum {\n"
         "    ($(#[$meta:meta])* pub enum $name:ident {\n"
         "        $($variant:ident $(($($arg:ident: $arg_ty:ty),+))?\n"
@@ -659,7 +672,9 @@ static void test_blaze_wire_enum_and_opcodes_3level_nested_reps(void) {
     CHECK(mb_me_expand_source(&me, src, strlen(src), &out));
     check_format_relex_roundtrip(&out);
 
-    CHECK_TOKS(&out, "pub enum Op { Nop, Const, LoadPlace = 0x80, StorePlace, }");
+    CHECK_TOKS(&out, "enum Op { Nop, Const, Param, }");
+    CHECK_TOKS(&out, "if byte == Self::Param as u8 { return Some(Self::Param); }");
+    CHECK_TOKS(&out, "pub enum Tag { Nop, Const, LoadPlace = 0x80, StorePlace, }");
     CHECK_TOKS(&out, "pub enum LocalKind { Return, Param(u32, AirTy), Span { start: u32, end: u32 }, }");
     CHECK_TOKS(&out, "Self::Return => { out.put(0); }");
     CHECK_TOKS(&out, "Self::Param(index, ty) => { out.put(1); index.write(out); ty.write(out); }");
@@ -840,8 +855,8 @@ static void test_builtin_cfg_env_include_location(void) {
         "let cl = column!();\n";
 
     mb_me_init(&me);
-    mb_me_set_file_name(&me, "crates/blaze-air/src/lib.rs");
-    mb_me_set_module_path(&me, "blaze_air::tys");
+    mb_me_set_file_name(&me, "crates/blaze-typeck/src/typed_body/mod.rs");
+    mb_me_set_module_path(&me, "blaze_typeck::typed_body");
     mb_me_set_cfg_callback(&me, custom_cfg_cb, &cfg_calls);
     mb_me_set_env_callback(&me, custom_env_cb, NULL);
     mb_me_set_include_callback(&me, custom_inc_cb, NULL);
@@ -863,8 +878,8 @@ static void test_builtin_cfg_env_include_location(void) {
     CHECK_TOKS(&out, "let s1 = \"hi\\nthere\";");
     CHECK_TOKS(&out, "let s2 = \"from_cb\";");
     CHECK_TOKS(&out, "let b1 = b\"A\\0\\x7f\\xffZ\";");
-    CHECK_TOKS(&out, "let f = \"crates/blaze-air/src/lib.rs\";");
-    CHECK_TOKS(&out, "let m = \"blaze_air::tys\";");
+    CHECK_TOKS(&out, "let f = \"crates/blaze-typeck/src/typed_body/mod.rs\";");
+    CHECK_TOKS(&out, "let m = \"blaze_typeck::typed_body\";");
     CHECK_TOKS(&out, "let ln = 13u32;");
     CHECK_TOKS(&out, "let cl = 10u32;");
     mb_tok_stream_free(&out);
