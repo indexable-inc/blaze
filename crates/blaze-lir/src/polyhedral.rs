@@ -717,9 +717,10 @@ impl Solver {
         let mut bounds = [Interval::default(); MAX_VARS];
         for row in rows {
             let mut nonzero = row.coeffs.iter().enumerate().filter(|(_, a)| **a != 0);
-            if let Some((column, &a)) = nonzero.next()
-                && nonzero.next().is_none()
-            {
+            if let Some((column, &a)) = nonzero.next() {
+                if nonzero.next().is_some() {
+                    continue;
+                }
                 let interval = &mut bounds[column];
                 if a > 0 {
                     let hi = row.rhs.div_euclid(a);
@@ -729,9 +730,7 @@ impl Solver {
                     let lo = row.rhs.checked_div_euclid(a)?;
                     interval.lower = Some(interval.lower.map_or(lo, |old| old.max(lo)));
                 }
-                if let (Some(lo), Some(hi)) = (interval.lower, interval.upper)
-                    && lo > hi
-                {
+                if matches!((interval.lower, interval.upper), (Some(lo), Some(hi)) if lo > hi) {
                     return Some(false);
                 }
             }
@@ -1157,6 +1156,75 @@ fn build_pair(
     Some(())
 }
 
+/// For nonnegative coefficients the last point maximizes both the product
+/// and the sum. Even u64::MAX² + u64::MAX fits u128. Check operands
+/// separately because a zero factor can mask an unrepresentable operand.
+pub(crate) fn affine_in_bounds(last: u64, scale: u64, offset: u64, len: u64, max: u64) -> bool {
+    let high = u128::from(scale) * u128::from(last) + u128::from(offset);
+    last <= max && scale <= max && len <= max && high < u128::from(len)
+}
+
+/// A contiguous byte interval starting at stride * iteration + offset.
+#[derive(Clone, Copy)]
+pub(crate) struct ByteAccess {
+    pub stride: i64,
+    pub offset: i64,
+    pub width: i64,
+}
+
+/// Fusion reverses precisely the pairs (first[i], second[j]) with j < i.
+/// Banerjee extrema occur at the three vertices of that integer triangle.
+/// For unequal strides, intersect the remaining byte band with the integer
+/// lattice using the same bounded solver as multidimensional subscripts.
+pub(crate) fn fusion_independent(
+    first: ByteAccess,
+    second: ByteAccess,
+    last: i64,
+) -> bool using alloc: Alloc<'_> {
+    if last < 0 || first.width <= 0 || second.width <= 0 {
+        return false;
+    }
+    if last == 0 {
+        return true;
+    }
+    let a = i128::from(first.stride);
+    let b = i128::from(second.stride);
+    let n = i128::from(last);
+    let delta = i128::from(second.offset) - i128::from(first.offset);
+    // Overlap iff delta - width1 < a*i - b*j < delta + width2.
+    // Both products have magnitude < 2^126 even for i64::MIN strides.
+    let end = a * n;
+    let corner = end - b * (n - 1);
+    let lo = (delta - i128::from(first.width) + 1).max(a.min(end).min(corner));
+    let hi = (delta + i128::from(second.width) - 1).min(a.max(end).max(corner));
+    if lo > hi {
+        return true;
+    }
+    // After intersection the byte band has magnitude < 2^65.
+    let divisor = gcd(a.abs(), b.abs());
+    if divisor != 0 && lo + (-lo).rem_euclid(divisor) > hi {
+        return true;
+    }
+    if a == b || a == 0 || b == 0 {
+        // The difference depends only on i-j, j, or i. Every multiple
+        // between the extrema occurs (only zero when both strides vanish).
+        return false;
+    }
+    // Keep the signed byte band in i128. Each row means x*i + y*j <= rhs.
+    let budget = SolverBudget { max_constraints: 16, max_splinters: 8, max_eq_steps: 16 };
+    let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
+    for (x, y, rhs) in [(0, -1, 0), (-1, 1, -1), (1, 0, n), (-a, b, -lo), (a, -b, hi)] {
+        let mut row = Row::ZERO;
+        row.coeffs[0] = x;
+        row.coeffs[1] = y;
+        row.rhs = rhs;
+        if push_row(&mut rows, &row, budget).is_none() {
+            return false;
+        }
+    }
+    Solver::new(budget, SolverPolicy::SOUND).run(&mut rows) == Feasibility::Unsat
+}
+
 pub fn prove_bounds_in_range(
     domain: &LoopDomain,
     idx: &AffineExpr,
@@ -1255,6 +1323,54 @@ mod tests {
                 AffineAccess::read_1d(0, even.checked_add(one).unwrap()),
             ];
             assert!(prove_loop_independence(&domain, &disjoint).unwrap().is_fully_independent());
+        }
+    }
+
+    #[test]
+    fn byte_dependence_matches_ordered_iteration_pairs() {
+        let alloc = heap().alloc();
+        with alloc = alloc {
+            for a in -5..=5 {
+                for b in -5..=5 {
+                    for offset in -12..=12 {
+                        for (wa, wb) in [(1, 1), (2, 1), (1, 4), (4, 2)] {
+                            let first = ByteAccess { stride: a, offset: 0, width: wa };
+                            let second = ByteAccess { stride: b, offset, width: wb };
+                            let conflict = (1..=5).any(|i| (0..i).any(|j| {
+                                let x = a * i;
+                                let y = b * j + offset;
+                                x < y + wb && y < x + wa
+                            }));
+                            assert_eq!(fusion_independent(first, second, 5), !conflict,
+                                "strides {a}, {b}, widths {wa}, {wb}, offset {offset}");
+                        }
+                    }
+                }
+            }
+            let up = ByteAccess { stride: i64::MAX, offset: i64::MAX, width: 8 };
+            let down = ByteAccess { stride: i64::MIN, offset: i64::MIN, width: 8 };
+            assert!(fusion_independent(up, down, i64::MAX));
+            assert!(fusion_independent(down, up, i64::MAX));
+            let fixed = ByteAccess { stride: 0, ..up };
+            assert!(fusion_independent(fixed, fixed, 0));
+            assert!(!fusion_independent(fixed, fixed, 1));
+            assert!(!fusion_independent(ByteAccess { width: 0, ..up }, down, 1));
+        }
+    }
+
+    #[test]
+    fn affine_bound_requires_representable_operands_and_strict_end() {
+        for max in [u64::from(u32::MAX >> 1), u64::from(u32::MAX), u64::MAX >> 1, u64::MAX] {
+            assert!(affine_in_bounds(0, max, max - 1, max, max));
+            assert!(affine_in_bounds(max, 0, 0, 1, max));
+            assert!(!affine_in_bounds(0, 0, 0, 0, max));
+            assert!(!affine_in_bounds(1, max - 1, 1, max, max));
+            assert!(!affine_in_bounds(max, max, max, max, max));
+            if let Some(too_big) = max.checked_add(1) {
+                assert!(!affine_in_bounds(too_big, 0, 0, 1, max));
+                assert!(!affine_in_bounds(0, too_big, 0, 1, max));
+                assert!(!affine_in_bounds(0, 0, 0, too_big, max));
+            }
         }
     }
 

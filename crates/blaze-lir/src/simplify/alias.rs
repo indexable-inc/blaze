@@ -83,15 +83,14 @@ pub fn ptr_root(view: &View<'_>, mut ptr: u32) -> u32 {
         if pi >= view.len() {
             break;
         }
-        match view.op(pi) {
-            Op::PtrAdd => {
-                let at = to_idx(at_u32(view.data, pi));
-                ptr = at_u32(view.extra, at);
-            }
-            Op::Freeze | Op::Bitcast => {
-                ptr = at_u32(view.data, pi);
-            }
-            _ => break,
+        let op = view.op(pi);
+        if op == Op::PtrAdd {
+            let at = to_idx(at_u32(view.data, pi));
+            ptr = at_u32(view.extra, at);
+        } else if matches!(op, Op::Freeze | Op::Bitcast) {
+            ptr = at_u32(view.data, pi);
+        } else {
+            break;
         }
     }
     ptr
@@ -104,39 +103,36 @@ pub fn base_obj_of_root(view: &View<'_>, root: u32) -> BaseObj {
     if ri >= view.len() {
         return BaseObj::Unknown;
     }
-    match view.op(ri) {
-        Op::SlotAddr => BaseObj::Slot(SlotId(at_u32(view.data, ri))),
-        Op::DataAddr => {
-            let r = at_u32(view.data, ri);
-            if let Some(rec) = view.refs.get(to_idx(r))
-                && matches!(
-                    RefKind::from_word(rec.kind),
-                    Some(RefKind::Data | RefKind::Vtable)
-                )
-            {
-                BaseObj::DataAddr(RefId(r))
-            } else {
-                BaseObj::Unknown
-            }
+    let op = view.op(ri);
+    if op == Op::SlotAddr {
+        BaseObj::Slot(SlotId(at_u32(view.data, ri)))
+    } else if op == Op::DataAddr {
+        let r = at_u32(view.data, ri);
+        if view.refs.get(to_idx(r)).is_some_and(|rec| {
+            matches!(RefKind::from_word(rec.kind), Some(RefKind::Data | RefKind::Vtable))
+        }) {
+            BaseObj::DataAddr(RefId(r))
+        } else {
+            BaseObj::Unknown
         }
-        Op::Param => {
-            if view.blocks() == 0 {
-                return BaseObj::Unknown;
-            }
-            let entry_params = view.params(Block(0));
-            if ri < entry_params.start || ri >= entry_params.end {
-                return BaseObj::Unknown;
-            }
-            let p_idx = ri - entry_params.start;
-            let sig = view.sig(SigId(view.head.sig));
-            let is_noalias = sig
-                .params
-                .get(p_idx)
-                .and_then(|p| view.facts(p))
-                .is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0);
-            BaseObj::Param { index: to_u32(p_idx), is_noalias }
+    } else if op == Op::Param {
+        if view.blocks() == 0 {
+            return BaseObj::Unknown;
         }
-        _ => BaseObj::Unknown,
+        let entry_params = view.params(Block(0));
+        if ri < entry_params.start || ri >= entry_params.end {
+            return BaseObj::Unknown;
+        }
+        let p_idx = ri - entry_params.start;
+        let sig = view.sig(SigId(view.head.sig));
+        let is_noalias = sig
+            .params
+            .get(p_idx)
+            .and_then(|p| view.facts(p))
+            .is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0);
+        BaseObj::Param { index: to_u32(p_idx), is_noalias }
+    } else {
+        BaseObj::Unknown
     }
 }
 
@@ -258,9 +254,9 @@ pub struct SlabPtr {
     /// `true` when every `PtrAdd` step along the chain was decomposed into `const_off + sym_coeff
     /// * sym_var` with no opaque dynamic offset or integer overflow.
     pub exact: bool,
-    /// `true` when every `PtrAdd` carrying a symbolic offset had `Flags::INBOUNDS | Flags::NUW`
-    /// and every scaling `Mul`/`Shl`/`Add` carried `Flags::NUW | Flags::NSW` (or was `<= 32`-bit
-    /// zero-extended), proving `sym_coeff * sym_var` cannot wrap 64-bit addresses.
+    /// Each symbolic step has an inbounds or unsigned no-wrap pointer promise
+    /// and unsigned scaling does not wrap. Separate steps may still overflow
+    /// when summed, and individual signed pointer deltas can be negative.
     pub sym_nowrap: bool,
 }
 
@@ -288,7 +284,7 @@ fn unwrap_zext(view: &View<'_>, v: u32) -> u32 {
 /// Returns `true` if `v` is provably in `0..=u32::MAX` (an `<= 32`-bit scalar integer or `Zext`
 /// from one).
 #[inline]
-fn is_narrow_u32(view: &View<'_>, v: u32) -> bool {
+pub(super) fn is_narrow_u32(view: &View<'_>, v: u32) -> bool {
     let vi = to_idx(v);
     if vi >= view.len() {
         return false;
@@ -321,7 +317,7 @@ fn same_sym_var(view: &View<'_>, a: u32, b: u32) -> bool {
     }
     match (Narrow.const_u64(view, to_idx(a)), Narrow.const_u64(view, to_idx(b))) {
         (Some(ca), Some(cb)) => ca == cb,
-        _ => false,
+        (None, _) | (_, None) => false,
     }
 }
 
@@ -338,6 +334,11 @@ fn decompose_offset_term(view: &View<'_>, val: u32, depth: usize) -> Option<Offs
             arith_nowrap: true,
         });
     }
+    // A narrow PtrAdd operand is sign-extended. A Zext, in contrast, takes the
+    // *result* of narrow arithmetic as unsigned, even when that arithmetic wrapped.
+    if Ty(at_u16(view.tys, vi)) != Ty::I64 {
+        return None;
+    }
     if depth >= MAX_OFFSET_DEPTH {
         return Some(OffsetTerm {
             const_off: 0,
@@ -347,130 +348,100 @@ fn decompose_offset_term(view: &View<'_>, val: u32, depth: usize) -> Option<Offs
         });
     }
     let flags = view.flags(vi);
-    match view.op(vi) {
-        Op::Zext => {
-            let src = at_u32(view.data, vi);
-            let inner = decompose_offset_term(view, src, depth + 1)?;
-            let narrow = is_narrow_u32(view, val);
-            Some(OffsetTerm {
-                const_off: inner.const_off,
-                sym_var: inner.sym_var,
-                sym_coeff: inner.sym_coeff,
-                arith_nowrap: inner.arith_nowrap || narrow,
-            })
+    let op = view.op(vi);
+    if op == Op::Zext {
+        let src = at_u32(view.data, vi);
+        Some(OffsetTerm {
+            const_off: 0,
+            sym_var: Some(src),
+            sym_coeff: 1,
+            arith_nowrap: true,
+        })
+    } else if matches!(op, Op::Shl | Op::Mul) {
+        let at = to_idx(at_u32(view.data, vi));
+        let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+        let (base_v, mult) = if op == Op::Shl {
+            let k = Narrow.const_u64(view, to_idx(rhs)).filter(|&k| k < 31)?;
+            (lhs, 1u64 << k)
+        } else if let Some(c) =
+            Narrow.const_u64(view, to_idx(rhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
+        {
+            (lhs, c)
+        } else if let Some(c) =
+            Narrow.const_u64(view, to_idx(lhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
+        {
+            (rhs, c)
+        } else {
+            return Some(OffsetTerm {
+                const_off: 0,
+                sym_var: Some(val),
+                sym_coeff: 1,
+                arith_nowrap: true,
+            });
+        };
+        let inner = decompose_offset_term(view, base_v, depth + 1)?;
+        let new_const = inner.const_off.checked_mul(i64::try_from(mult).ok()?)?;
+        let new_coeff = inner.sym_coeff.checked_mul(mult)?;
+        if new_coeff > MAX_SYM_COEFF {
+            return None;
         }
-        Op::Shl => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            let Some(k) = Narrow.const_u64(view, to_idx(rhs)).filter(|&k| k < 31) else {
-                return Some(OffsetTerm {
-                    const_off: 0,
-                    sym_var: Some(val),
-                    sym_coeff: 1,
-                    arith_nowrap: true,
-                });
-            };
-            let mult = 1u64 << k;
-            let inner = decompose_offset_term(view, lhs, depth + 1)?;
-            let new_const = inner.const_off.checked_mul(i64::try_from(mult).ok()?)?;
-            let new_coeff = inner.sym_coeff.checked_mul(mult)?;
-            if new_coeff > MAX_SYM_COEFF {
-                return None;
-            }
-            let op_nowrap = flags.contains(Flags::NUW)
-                || flags.contains(Flags::NSW)
-                || (inner.sym_var.is_some_and(|sv| is_narrow_u32(view, sv)) && inner.const_off == 0);
-            Some(OffsetTerm {
+        let op_nowrap = mult == 1
+            || flags.contains(Flags::NUW)
+            || (inner.sym_var.is_some_and(|sv| is_narrow_u32(view, sv)) && inner.const_off == 0);
+        Some(OffsetTerm {
+            const_off: new_const,
+            sym_var: inner.sym_var,
+            sym_coeff: new_coeff,
+            arith_nowrap: inner.arith_nowrap && op_nowrap,
+        })
+    } else if op == Op::Add {
+        let at = to_idx(at_u32(view.data, vi));
+        let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+        let t1 = decompose_offset_term(view, lhs, depth + 1)?;
+        let t2 = decompose_offset_term(view, rhs, depth + 1)?;
+        let new_const = t1.const_off.checked_add(t2.const_off)?;
+        let op_nowrap = flags.contains(Flags::NUW);
+        match (t1.sym_var, t2.sym_var) {
+            (None, None) => Some(OffsetTerm {
                 const_off: new_const,
-                sym_var: inner.sym_var,
-                sym_coeff: new_coeff,
-                arith_nowrap: inner.arith_nowrap && op_nowrap,
-            })
-        }
-        Op::Mul => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            let (base_v, mult) = if let Some(c) =
-                Narrow.const_u64(view, to_idx(rhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
-            {
-                (lhs, c)
-            } else if let Some(c) =
-                Narrow.const_u64(view, to_idx(lhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
-            {
-                (rhs, c)
-            } else {
-                return Some(OffsetTerm {
-                    const_off: 0,
-                    sym_var: Some(val),
-                    sym_coeff: 1,
-                    arith_nowrap: true,
-                });
-            };
-            let inner = decompose_offset_term(view, base_v, depth + 1)?;
-            let new_const = inner.const_off.checked_mul(i64::try_from(mult).ok()?)?;
-            let new_coeff = inner.sym_coeff.checked_mul(mult)?;
-            if new_coeff > MAX_SYM_COEFF {
-                return None;
-            }
-            let op_nowrap = mult == 1
-                || flags.contains(Flags::NUW)
-                || flags.contains(Flags::NSW)
-                || (inner.sym_var.is_some_and(|sv| is_narrow_u32(view, sv)) && inner.const_off == 0);
-            Some(OffsetTerm {
+                sym_var: None,
+                sym_coeff: 0,
+                arith_nowrap: true,
+            }),
+            (Some(v), None) => Some(OffsetTerm {
                 const_off: new_const,
-                sym_var: inner.sym_var,
-                sym_coeff: new_coeff,
-                arith_nowrap: inner.arith_nowrap && op_nowrap,
-            })
-        }
-        Op::Add => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            let t1 = decompose_offset_term(view, lhs, depth + 1)?;
-            let t2 = decompose_offset_term(view, rhs, depth + 1)?;
-            let new_const = t1.const_off.checked_add(t2.const_off)?;
-            let op_nowrap = flags.contains(Flags::NUW) || flags.contains(Flags::NSW);
-            match (t1.sym_var, t2.sym_var) {
-                (None, None) => Some(OffsetTerm {
-                    const_off: new_const,
-                    sym_var: None,
-                    sym_coeff: 0,
-                    arith_nowrap: true,
-                }),
-                (Some(v), None) => Some(OffsetTerm {
-                    const_off: new_const,
-                    sym_var: Some(v),
-                    sym_coeff: t1.sym_coeff,
-                    arith_nowrap: t1.arith_nowrap && (t2.const_off == 0 || op_nowrap),
-                }),
-                (None, Some(v)) => Some(OffsetTerm {
-                    const_off: new_const,
-                    sym_var: Some(v),
-                    sym_coeff: t2.sym_coeff,
-                    arith_nowrap: t2.arith_nowrap && (t1.const_off == 0 || op_nowrap),
-                }),
-                (Some(v1), Some(v2)) if same_sym_var(view, v1, v2) => {
-                    let new_coeff = t1.sym_coeff.checked_add(t2.sym_coeff)?;
-                    if new_coeff > MAX_SYM_COEFF {
-                        return None;
-                    }
-                    let narrow_ok = is_narrow_u32(view, v1) && new_const == 0;
-                    Some(OffsetTerm {
-                        const_off: new_const,
-                        sym_var: Some(v1),
-                        sym_coeff: new_coeff,
-                        arith_nowrap: t1.arith_nowrap && t2.arith_nowrap && (op_nowrap || narrow_ok),
-                    })
+                sym_var: Some(v),
+                sym_coeff: t1.sym_coeff,
+                arith_nowrap: t1.arith_nowrap && (t2.const_off == 0 || op_nowrap),
+            }),
+            (None, Some(v)) => Some(OffsetTerm {
+                const_off: new_const,
+                sym_var: Some(v),
+                sym_coeff: t2.sym_coeff,
+                arith_nowrap: t2.arith_nowrap && (t1.const_off == 0 || op_nowrap),
+            }),
+            (Some(v1), Some(v2)) if same_sym_var(view, v1, v2) => {
+                let new_coeff = t1.sym_coeff.checked_add(t2.sym_coeff)?;
+                if new_coeff > MAX_SYM_COEFF {
+                    return None;
                 }
-                (Some(_), Some(_)) => None,
+                let narrow_ok = is_narrow_u32(view, v1) && new_const == 0;
+                Some(OffsetTerm {
+                    const_off: new_const,
+                    sym_var: Some(v1),
+                    sym_coeff: new_coeff,
+                    arith_nowrap: t1.arith_nowrap && t2.arith_nowrap && (op_nowrap || narrow_ok),
+                })
             }
+            (Some(_), Some(_)) => None,
         }
-        _ => Some(OffsetTerm {
+    } else {
+        Some(OffsetTerm {
             const_off: 0,
             sym_var: Some(val),
             sym_coeff: 1,
             arith_nowrap: true,
-        }),
+        })
     }
 }
 
@@ -490,56 +461,55 @@ pub fn decompose_slab_ptr(view: &View<'_>, ptr: u32, extra_const_off: i64) -> Sl
         if pi >= view.len() {
             break;
         }
-        match view.op(pi) {
-            Op::Freeze | Op::Bitcast => {
-                cur = at_u32(view.data, pi);
-            }
-            Op::PtrAdd => {
-                let at = to_idx(at_u32(view.data, pi));
-                let base = at_u32(view.extra, at);
-                let by = at_u32(view.extra, at + 1);
-                let ptr_flags = view.flags(pi);
-                let step_ptr_nowrap =
-                    ptr_flags.contains(Flags::INBOUNDS) || ptr_flags.contains(Flags::NUW);
-                if exact {
-                    if let Some(term) = decompose_offset_term(view, by, 0) {
-                        if let Some(next_const) = const_off.checked_add(term.const_off) {
-                            match (sym_var, term.sym_var) {
-                                (_, None) => {
+        let op = view.op(pi);
+        if matches!(op, Op::Freeze | Op::Bitcast) {
+            cur = at_u32(view.data, pi);
+        } else if op == Op::PtrAdd {
+            let at = to_idx(at_u32(view.data, pi));
+            let base = at_u32(view.extra, at);
+            let by = at_u32(view.extra, at + 1);
+            let ptr_flags = view.flags(pi);
+            let step_ptr_nowrap =
+                ptr_flags.contains(Flags::INBOUNDS) || ptr_flags.contains(Flags::NUW);
+            if exact {
+                if let Some(term) = decompose_offset_term(view, by, 0) {
+                    if let Some(next_const) = const_off.checked_add(term.const_off) {
+                        match (sym_var, term.sym_var) {
+                            (_, None) => {
+                                const_off = next_const;
+                            }
+                            (None, Some(v)) => {
+                                const_off = next_const;
+                                sym_var = Some(v);
+                                sym_coeff = term.sym_coeff;
+                                sym_nowrap &= step_ptr_nowrap && term.arith_nowrap;
+                            }
+                            (Some(v1), Some(v2)) if same_sym_var(view, v1, v2) => {
+                                if let Some(next_coeff) = sym_coeff
+                                    .checked_add(term.sym_coeff)
+                                    .filter(|&c| c <= MAX_SYM_COEFF)
+                                {
                                     const_off = next_const;
-                                }
-                                (None, Some(v)) => {
-                                    const_off = next_const;
-                                    sym_var = Some(v);
-                                    sym_coeff = term.sym_coeff;
+                                    sym_coeff = next_coeff;
                                     sym_nowrap &= step_ptr_nowrap && term.arith_nowrap;
-                                }
-                                (Some(v1), Some(v2)) if same_sym_var(view, v1, v2) => {
-                                    if let Some(next_coeff) = sym_coeff
-                                        .checked_add(term.sym_coeff)
-                                        .filter(|&c| c <= MAX_SYM_COEFF)
-                                    {
-                                        const_off = next_const;
-                                        sym_coeff = next_coeff;
-                                        sym_nowrap &= step_ptr_nowrap && term.arith_nowrap;
-                                    } else {
-                                        exact = false;
-                                    }
-                                }
-                                (Some(_), Some(_)) => {
+                                } else {
                                     exact = false;
                                 }
                             }
-                        } else {
-                            exact = false;
+                            (Some(_), Some(_)) => {
+                                exact = false;
+                            }
                         }
                     } else {
                         exact = false;
                     }
+                } else {
+                    exact = false;
                 }
-                cur = base;
             }
-            _ => break,
+            cur = base;
+        } else {
+            break;
         }
     }
 
@@ -587,13 +557,13 @@ fn assumes_prove_nonneg_signed(view: &View<'_>, assumes: &[AssumeRel], val: u32)
     for &f in assumes {
         // `0 <=s val` or `0 <s val`
         if const_i64(view, to_idx(f.a)).is_some_and(|c| c >= 0)
-            && same_sym_var(view, f.b, val)
+            && f.b == val
             && matches!(f.cond, IntCond::Sle | IntCond::Slt | IntCond::Eq)
         {
             return true;
         }
         // `val >=s 0` or `val >s 0`
-        if same_sym_var(view, f.a, val)
+        if f.a == val
             && const_i64(view, to_idx(f.b)).is_some_and(|c| c >= 0)
             && matches!(f.cond, IntCond::Sge | IntCond::Sgt | IntCond::Eq)
         {
@@ -631,9 +601,9 @@ fn proves_ule(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> boo
         } else {
             None
         };
-        if let Some(mid) = mid_opt
-            && (same_sym_var(view, mid, rhs) || assumes_prove_ule_direct(view, assumes, mid, rhs))
-        {
+        if mid_opt.is_some_and(|mid| {
+            same_sym_var(view, mid, rhs) || assumes_prove_ule_direct(view, assumes, mid, rhs)
+        }) {
             return true;
         }
     }
@@ -655,7 +625,7 @@ fn assumes_prove_ule_direct(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rh
                 return true;
             }
             if matches!(f.cond, IntCond::Slt | IntCond::Sle)
-                && assumes_prove_nonneg_signed(view, assumes, lhs)
+                && assumes_prove_nonneg_signed(view, assumes, f.a)
             {
                 return true;
             }
@@ -665,7 +635,7 @@ fn assumes_prove_ule_direct(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rh
                 return true;
             }
             if matches!(f.cond, IntCond::Sgt | IntCond::Sge)
-                && assumes_prove_nonneg_signed(view, assumes, lhs)
+                && assumes_prove_nonneg_signed(view, assumes, f.b)
             {
                 return true;
             }
@@ -724,13 +694,14 @@ fn proven_u64_upper_bound(
                 match f.cond {
                     IntCond::Ule | IntCond::Eq => tighten(c),
                     IntCond::Ult if c > 0 => tighten(c - 1),
-                    IntCond::Sle if c.cast_signed() >= 0 && assumes_prove_nonneg_signed(view, assumes, val) => {
+                    IntCond::Sle if c.cast_signed() >= 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
                         tighten(c)
                     }
-                    IntCond::Slt if c.cast_signed() > 0 && assumes_prove_nonneg_signed(view, assumes, val) => {
+                    IntCond::Slt if c.cast_signed() > 0 && assumes_prove_nonneg_signed(view, assumes, f.a) => {
                         tighten(c - 1)
                     }
-                    _ => {}
+                    IntCond::Ne | IntCond::Ult | IntCond::Ugt | IntCond::Uge
+                    | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {}
                 }
             }
         } else if same_sym_var(view, f.b, val) {
@@ -738,13 +709,14 @@ fn proven_u64_upper_bound(
                 match f.cond {
                     IntCond::Uge | IntCond::Eq => tighten(c),
                     IntCond::Ugt if c > 0 => tighten(c - 1),
-                    IntCond::Sge if c.cast_signed() >= 0 && assumes_prove_nonneg_signed(view, assumes, val) => {
+                    IntCond::Sge if c.cast_signed() >= 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
                         tighten(c)
                     }
-                    IntCond::Sgt if c.cast_signed() > 0 && assumes_prove_nonneg_signed(view, assumes, val) => {
+                    IntCond::Sgt if c.cast_signed() > 0 && assumes_prove_nonneg_signed(view, assumes, f.b) => {
                         tighten(c - 1)
                     }
-                    _ => {}
+                    IntCond::Ne | IntCond::Ult | IntCond::Ule | IntCond::Ugt
+                    | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {}
                 }
             }
         }
@@ -762,7 +734,7 @@ fn proven_u64_upper_bound(
 ///    `extent.bound` has a proven upper bound (constant, `Op::Assume`, or `ValueInfo`).
 /// 3. Same-root `Soa` single-slab symbolic columns (`base + k1 * cap` vs `base + k2 * cap` with
 ///    `k1 + elem_1 <= k2`, `const_1 <= const_2`, `bound <=u cap` proven by equality or dominating
-///    `Op::Assume`, and wrap-freedom proven by `cap` upper bound or `INBOUNDS`+`NUW` flags).
+///    `Op::Assume`, and wrap-freedom proven by a `cap` upper bound).
 pub fn provably_noalias_loop_accesses(
     view: &View<'_>,
     a: LoopMemAccess,
@@ -807,7 +779,11 @@ pub fn provably_noalias_loop_accesses_with_escape(
     if a.row_idx_off.is_some() && a.elem_bytes != b.elem_bytes {
         return false;
     }
-    if a.elem_bytes == 0 || b.elem_bytes == 0 {
+    // Column arithmetic below assumes a 64-bit address space and scalar byte
+    // strides small enough that even u64::MAX iterations fit in i128.
+    if view.head.ptr_bits != 64 || !(1..=MAX_SYM_COEFF).contains(&a.elem_bytes)
+        || !(1..=MAX_SYM_COEFF).contains(&b.elem_bytes)
+    {
         return false;
     }
 
@@ -819,8 +795,7 @@ pub fn provably_noalias_loop_accesses_with_escape(
 
     // Ensure non-negative start for signed loops.
     if extent.is_signed
-        && extent.iv_init != NONE
-        && !assumes_prove_nonneg_signed(view, assumes, extent.iv_init)
+        && (extent.iv_init == NONE || !assumes_prove_nonneg_signed(view, assumes, extent.iv_init))
     {
         return false;
     }
@@ -863,7 +838,7 @@ pub fn provably_noalias_loop_accesses_with_escape(
         (Some(va), Some(vb)) if same_sym_var(view, va, vb) => va,
         (Some(va), None) => va,
         (None, Some(vb)) => vb,
-        _ => return false,
+        (Some(_), Some(_)) | (None, None) => return false,
     };
     if pa.sym_coeff == pb.sym_coeff {
         // Same symbolic column (`k1 == k2`): falls back to constant-offset disjointness only if
@@ -923,30 +898,18 @@ pub fn provably_noalias_loop_accesses_with_escape(
     }
 
     // Wrap-freedom proof (sound against 64-bit modular overflow of `coeff * cap`):
-    // (a) Proven upper bound on `cap` such that `(hi_coeff + hi_elem) * cap_max + const_span <= i64::MAX`.
+    // NUW allows cap*4 == 2^64-4. PtrAdd interprets that as -4, which can
+    // still be INBOUNDS at an interior pointer and overlap the first column.
     let Some(max_total_coeff) = hi_p.sym_coeff.checked_add(hi_acc.elem_bytes) else {
         return false;
     };
-    let bounded_cap_nowrap = proven_u64_upper_bound(view, cap, assumes, value_info, block)
+    proven_u64_upper_bound(view, cap, assumes, value_info, block)
         .is_some_and(|cap_max| {
             u128::from(max_total_coeff)
                 .checked_mul(u128::from(cap_max))
-                .and_then(|bytes| bytes.checked_add(u128::try_from(const_span).unwrap_or(u128::MAX)))
+                .and_then(|bytes| bytes.checked_add(const_span.cast_unsigned()))
                 .is_some_and(|total| total <= u128::from(i64::MAX.cast_unsigned()))
-        });
-    if bounded_cap_nowrap {
-        return true;
-    }
-
-    // (b) `INBOUNDS`/`NUW` flag proof:
-    // `hi_p.sym_nowrap` promises `hi_coeff * cap` does not overflow (`NUW`) and stays within
-    // `base`'s single allocation (`INBOUNDS`, size `<= isize::MAX`). If `hi_elem <= hi_coeff`
-    // (always true for `Soa` descending-alignment layout and equal-width columns) or the inner
-    // access `PtrAdd` also carries `INBOUNDS`, then `hi_coeff * cap + bound * hi_elem < 2^64`
-    // cannot wrap back around to collide with `lo`.
-    hi_p.sym_nowrap
-        && (lo_p.sym_coeff == 0 || lo_p.sym_nowrap)
-        && (hi_acc.elem_bytes <= hi_p.sym_coeff || hi_acc.inner_inbounds)
+        })
 }
 
 #[cfg(test)]
@@ -985,7 +948,7 @@ mod tests {
         fn callee(&self, _from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
             match reference {
                 RefId(0) => Some((BodyId([2; 32]), self.view)),
-                _ => None,
+                RefId(_) => None,
             }
         }
     }
@@ -997,9 +960,7 @@ mod tests {
         let heap = blaze_own::testing::heap().alloc();
         let mut f = func.view().to_func_in(heap);
         for inst in 0..f.ops.len() {
-            if let Some(op) = Op::from_byte(f.ops[inst])
-                && matches!(op, Op::Shl | Op::Mul | Op::Add)
-            {
+            if matches!(Op::from_byte(f.ops[inst]), Some(Op::Shl | Op::Mul | Op::Add)) {
                 f.flags[inst] = Flags::NONE.0;
             }
         }
@@ -1110,12 +1071,12 @@ mod tests {
         let base = d.slot_addr(slot);
         for idx in 0..total_elems {
             let init_v: i32 = if idx < col_b_elem_start {
-                i32::try_from(idx * 5 + 11).unwrap_or(0)
+                i32::try_from(idx * 5 + 11).expect("fixture value fits")
             } else {
                 -999
             };
             let v = d.iconst(Ty::I32, init_v.cast_unsigned().into());
-            let off = i32::try_from(idx * 4).unwrap_or(0);
+            let off = i32::try_from(idx * 4).expect("fixture value fits");
             d.store(Flags::NONE, v, base, off, MemAttrs::aligned(2));
         }
         let v_len = d.iconst(Ty::I64, u128::from(len));
@@ -1124,10 +1085,10 @@ mod tests {
 
         let mut acc = d.iconst(Ty::I64, 0);
         for idx in 0..total_elems {
-            let off = i32::try_from(idx * 4).unwrap_or(0);
+            let off = i32::try_from(idx * 4).expect("fixture value fits");
             let w = d.load(Ty::I32, Flags::NONE, base, off, MemAttrs::aligned(2));
             let w64 = d.convert(Op::Sext, Flags::NONE, Ty::I64, w);
-            let weight = d.iconst(Ty::I64, u128::try_from(idx + 1).unwrap_or(1));
+            let weight = d.iconst(Ty::I64, u128::try_from(idx + 1).expect("weight fits"));
             let term = d.binary(Op::Mul, Flags::NONE, w64, weight);
             acc = d.binary(Op::Add, Flags::NONE, acc, term);
         }
@@ -1146,7 +1107,7 @@ mod tests {
         .expect("eval driver runs");
         match outcome {
             Outcome::Returned(vals) => match vals.first().copied() {
-                Some(Val::Int(bits)) => bits.cast_signed().try_into().unwrap_or(0),
+                Some(Val::Int(bits)) => u64::try_from(bits).expect("i64 return bits").cast_signed(),
                 other => panic!("expected Int return, got {other:?}"),
             },
             other => panic!("expected Returned, got {other:?}"),
@@ -1156,7 +1117,7 @@ mod tests {
     #[test]
     fn soa_slab_symbolic_columns_vectorize_neon_zero_alias_guards_and_match_eval() {
         // 1. Shift-scaled column B (`slab + (cap << 2)` with `INBOUNDS` + `NUW` + `assume(len <= cap)`):
-        let scalar = build_soa_symbolic_loop(true, None, true, false, 4);
+        let scalar = build_soa_symbolic_loop(true, Some(1024), true, false, 4);
         let out = auto_vectorize_loops(scalar.view(), TestHeap).expect("vectorize succeeds");
         let v = out.func.view();
         verify(v).expect("vectorized SoA loop verifies");
@@ -1169,16 +1130,16 @@ mod tests {
 
         let has_vec_store = (0..v.len()).any(|i| {
             v.op(i) == Op::Store && {
-                let sv = v.extra[v.data[i] as usize];
-                Ty(v.tys[sv as usize]).is_vector()
+                let sv = v.extra[to_idx(v.data[i])];
+                Ty(v.tys[to_idx(sv)]).is_vector()
             }
         });
         assert!(has_vec_store, "vectorized SoA loop must contain NEON vector stores");
 
         // Differential bit-for-bit proof across scalar tail, exact vector multiples, and cap > len:
         for &(len, cap) in &[(0u64, 0u64), (3, 4), (4, 8), (8, 8), (17, 24), (32, 32)] {
-            let total = usize::try_from(cap * 2).unwrap_or(0).max(8);
-            let col_b_start = usize::try_from(cap).unwrap_or(0);
+            let total = usize::try_from(cap * 2).expect("fixture value fits").max(8);
+            let col_b_start = usize::try_from(cap).expect("fixture value fits");
             let s_res = run_soa_driver(&scalar, len, cap, total, col_b_start);
             let v_res = run_soa_driver(&out.func, len, cap, total, col_b_start);
             assert_eq!(
@@ -1188,7 +1149,7 @@ mod tests {
         }
 
         // 2. Non-power-of-two `Mul(NUW, cap, 12)` column prefix (e.g. `{i64, i32, i32}` SoA layout):
-        let scalar_mul = build_soa_symbolic_loop(true, None, true, true, 12);
+        let scalar_mul = build_soa_symbolic_loop(true, Some(1024), true, true, 12);
         let out_mul = auto_vectorize_loops(scalar_mul.view(), TestHeap).expect("vectorize mul SoA");
         let vm = out_mul.func.view();
         verify(vm).expect("mul SoA output verifies");
@@ -1221,7 +1182,7 @@ mod tests {
         );
 
         // 4. Negative control A: WITHOUT `Op::Assume(len <= cap)`, alias guard MUST still be emitted!
-        let scalar_no_assume = build_soa_symbolic_loop(false, None, true, false, 4);
+        let scalar_no_assume = build_soa_symbolic_loop(false, Some(1024), true, false, 4);
         let out_no_assume = auto_vectorize_loops(scalar_no_assume.view(), TestHeap).expect("vectorize no-assume SoA");
         let vn = out_no_assume.func.view();
         verify(vn).expect("no-assume SoA verifies");
@@ -1229,6 +1190,11 @@ mod tests {
             (0..vn.len()).filter(|&i| vn.op(i) == Op::Umin).count() >= 1,
             "WITHOUT assume(len <= cap), Umin alias guard MUST still be emitted"
         );
+
+        let negative_delta = build_soa_symbolic_loop(true, None, true, false, 4);
+        let guarded = auto_vectorize_loops(negative_delta.view(), TestHeap).expect("vectorize signed delta");
+        let vg = guarded.func.view();
+        assert!((0..vg.len()).any(|i| vg.op(i) == Op::Umin), "NUW permits a negative byte delta");
 
         // 5. Negative control B: WITHOUT `INBOUNDS`/`NUW` AND WITHOUT upper bound on `cap`,
         // `cap = 1 << 62` wraps `cap << 2` to `0`, so alias guard MUST still be emitted!
@@ -1493,6 +1459,10 @@ mod tests {
             let slab = b.param(Ty::PTR);
             let len = b.param(Ty::I64);
             let cap = b.param(Ty::I64);
+            // PtrAdd interprets the byte delta as signed. NUW alone still permits the sign bit.
+            let limit = b.iconst(Ty::I64, 1024);
+            let bounded = b.icmp(IntCond::Ule, cap, limit);
+            b.assume(bounded);
             if with_assume {
                 let le = b.icmp(IntCond::Ule, len, cap);
                 b.assume(le);
@@ -1577,7 +1547,7 @@ mod tests {
             let base = d.slot_addr(slot);
             for k in 0..10u64 {
                 let v = d.iconst(Ty::I64, u128::from(k * 3 + 2));
-                d.store(Flags::NONE, v, base, i32::try_from(k * 8).unwrap_or(0), MemAttrs::aligned(3));
+                d.store(Flags::NONE, v, base, i32::try_from(k * 8).expect("fixture value fits"), MemAttrs::aligned(3));
             }
             let vl = d.iconst(Ty::I64, u128::from(len));
             let vc = d.iconst(Ty::I64, u128::from(cap));
@@ -1596,7 +1566,7 @@ mod tests {
             .expect("eval runs")
             {
                 Outcome::Returned(vals) => match vals.first().copied() {
-                    Some(Val::Int(bits)) => bits.cast_signed().try_into().unwrap_or(0),
+                    Some(Val::Int(bits)) => u64::try_from(bits).expect("i64 return bits").cast_signed(),
                     other => panic!("unexpected return: {other:?}"),
                 },
                 other => panic!("unexpected outcome: {other:?}"),

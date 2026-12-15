@@ -1,4 +1,4 @@
-//! Natural-loop membership and edge decoding shared by bounds-check hoisting and GEMM.
+//! Loop budgets, natural-loop membership and edge decoding for counted-loop passes.
 
 use core::alloc::Allocator;
 
@@ -11,6 +11,12 @@ use super::{
     set_at, to_idx,
 };
 use crate::{Block, Op, View, cfg::CfgAnalysis};
+
+/// Bound CFG, instruction and variable-length operand scans before building
+/// analyses for bounds-check hoisting, fusion or interchange.
+pub(super) fn within_nest_budget(view: &View<'_>) -> bool {
+    (3..=128).contains(&view.blocks()) && view.len() <= 2048 && view.extra.len() <= 8192
+}
 
 /// A rotated loop executes once before testing its bound. Only a positive
 /// constant proves entry from zero without a guard. Decode signed bounds at
@@ -161,8 +167,10 @@ pub(super) fn read_pretested_back_edge_to_header<A: Allocator + Copy>(
         return None;
     }
     let (args, other) = read_header_edge(view, latch, header, expected_argc, alloc)?;
-    if let Some((_, _, target, _)) = other && !at(in_loop, to_idx(target)) {
-        return None;
+    if let Some((_, _, target, _)) = other {
+        if !at(in_loop, to_idx(target)) {
+            return None;
+        }
     }
     Some(args)
 }
