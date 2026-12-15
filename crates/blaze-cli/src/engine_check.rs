@@ -29,6 +29,7 @@ mod publish;
 mod demand;
 use demand::{DeferredReason, DemandPlan, ReachableSourceFile, compute_reachable_body_names};
 mod schedule;
+pub(crate) use schedule::{BodyEmitScheduler, BodyReadyStream, ReadyBodies};
 pub(crate) use publish::frame_key as world_frame_key;
 mod shard_delta;
 pub(crate) mod world;
@@ -1703,6 +1704,7 @@ pub(crate) const fn check_blocks_start(errors: u32, failures: u32, status: Statu
 /// gate is the call: nothing here refuses a body; the parent refuses a body that is not
 /// `Clean` when it is called (run_parent.rs `ParentError::NotChecked`).
 pub(crate) struct Standing<'r, 'm> {
+    ready_bodies: Option<ReadyBodies>,
     pub(crate) reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     /// The answer's root: the certificate of the start list and of the run tables.
     pub(crate) root: blaze_ids::ContentId,
@@ -1812,6 +1814,29 @@ impl<'r> RunSdk<'r> {
 pub(crate) struct StoreMapped(());
 
 impl<'r, 'm> Standing<'r, 'm> {
+    pub(crate) fn take_walk_front(
+        &mut self,
+        ids: &crate::run_ids::RunIds<'_>,
+    ) -> Result<blaze_ladder::front2::program::lazy::SharedLazyFront, CliError> {
+        if let Some(stream) = self.ready_bodies.take()
+            && let Some(front) = blaze_own::Box::into_inner(stream).finish(|item, name, key| {
+                if ids.grain(item) != Some(crate::run_ids::Grain::Workspace)
+                    || ids.check_of(item) != Some(name)
+                    || ids.checked(item) != Some(crate::run_ids::Checked::Clean)
+                {
+                    return Ok(false);
+                }
+                let stored = self.records.record(name).map_err(|why| EngineCheckError::StartPage {
+                    name, why: blaze_engine::last::LastError::Pages(why),
+                })?;
+                Ok(stored == Some(key))
+            })?
+        {
+            return Ok(front);
+        }
+        Ok(blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(self.heap.shared()))
+    }
+
     /// Maps all store segments for explicit maintenance/bulk-walk paths and returns the zero-cost
     /// [`StoreMapped`] proof token (Rules 73, 74).
     pub(crate) fn map_all_for_maintenance(&mut self, cx: &Cx) -> Result<StoreMapped, CliError> {
@@ -3671,6 +3696,7 @@ pub(crate) fn open_pinned_standing<R>(
         frame,
     )?;
     let standing = Standing {
+        ready_bodies: None,
         reflect_patches,
         root: cert,
         answer_root: None,
@@ -4791,7 +4817,7 @@ fn check_and_open<R>(
             let opts_fresh = attempt_opts.fresh;
             let opts_driver = attempt_opts.driver;
             let mut deferred_base = None;
-            let checked = check_live_from(
+            let mut checked = check_live_from(
                 cx,
                 fs,
                 host,
@@ -4815,6 +4841,8 @@ fn check_and_open<R>(
                 // A later target can take the shared store and fail before returning it.
                 // Commit shared toolchain roots with this check while we still own them.
                 (starting && !keep_store).then_some(&mut deferred_base),
+                flags.subcommand == "build" && matches!(check_scope, CheckScope::Bin { .. })
+                    && (flags.compile_all || flags.bundle.is_some()),
             )?;
             crate::check_cancelled()?;
             if start_recoveries > 0 {
@@ -4953,6 +4981,7 @@ fn check_and_open<R>(
                     let records: &dyn crate::engine_run_answer::Records = stored_ref;
                     let impl_shelf_dyn: &dyn blaze_ladder::front2::buckets::ShelfSource = impl_shelf_ref;
                     Some(Standing {
+                        ready_bodies: checked.ready_bodies.take(),
                         reflect_patches: flags.reflect_patches(),
                         root: pointer.root.0,
                         answer_root: Some(frame.alloc_str(answer_root.as_str())),
@@ -5260,6 +5289,7 @@ const fn outline_frame_reserve(base: usize) -> usize {
 
 /// What one [`check`] did: its exit status, and the engine's counts.
 pub(crate) struct Checked {
+    ready_bodies: Option<ReadyBodies>,
     pub(crate) status: Status,
     /// Task-level and printed failure count (`shown.counts.failures + tally.failures`), including
     /// `error[unsafe-blocked]` refusals and failed `MacroModule` / `Script` / `CrateScope` tasks.
@@ -5728,6 +5758,7 @@ fn check_live<'f, 's: 'f>(
         StoredRecovery::Normal,
         None,
         None,
+        false,
     )
 }
 
@@ -5754,6 +5785,7 @@ fn check_live_from<'f, 's: 'f>(
     initial_recovery: StoredRecovery,
     initial_unreadable: Option<crate::engine_answer::Unreadable>,
     mut deferred_base: Option<&mut Option<crate::engine_answer::DeferredToolchainBase>>,
+    stage_for_walk: bool,
 ) -> Result<Checked, CliError> {
     #[cfg(test)]
     stack_probe::at("check");
@@ -5823,6 +5855,7 @@ fn check_live_from<'f, 's: 'f>(
                             &request_mem_slot,
                             teardown,
                             deferred,
+                            stage_for_walk,
                         )
                     }).map_err(EngineCheckError::Watcher)?
                 } else {
@@ -5853,6 +5886,7 @@ fn check_live_from<'f, 's: 'f>(
                         &request_mem_slot,
                         teardown,
                         deferred,
+                        stage_for_walk,
                     )
                 }
             })
@@ -6172,6 +6206,7 @@ fn checking<'f, 's: 'f>(
     request_mem_slot: &core::cell::OnceCell<crate::engine_phase_mem::RequestMem>,
     teardown: crate::store::StoreTeardown,
     deferred_base: Option<&mut Option<crate::engine_answer::DeferredToolchainBase>>,
+    stage_for_walk: bool,
 ) -> Result<BoxedChecked, CliError> {
     #[cfg(test)]
     stack_probe::at("checking");
@@ -6963,6 +6998,7 @@ fn checking<'f, 's: 'f>(
         heap.shared(),
     );
     let mut bodies = made_boxed(heap, || crate::engine_bodies::BodiesStage::new(scope_reads));
+    bodies.ready = stage_for_walk.then(|| BodyReadyStream::new(heap.shared()));
     bodies.set_unsafe_policy(unsafe_policy);
     bodies.set_pack_outlines(blaze_own::Share::share(&pack_outlines));
     bodies.set_expansion_cache(blaze_own::Share::share(&expansion_cache));
@@ -8847,6 +8883,10 @@ fn checking<'f, 's: 'f>(
             final_dep_skipped.saturating_add(final_target_skipped)
         };
         Ok(blaze_own::Box::new_in(Checked {
+            ready_bodies: bodies.ready.take().filter(|_| {
+                status == Status::OK && shown.counts.errors == 0
+                    && shown.counts.failures == 0 && tally.failures == 0
+            }),
             status,
             failures: shown.counts.failures.saturating_add(tally.failures),
             tasks: u32::try_from(planned.len()).unwrap_or(u32::MAX),
@@ -9605,6 +9645,7 @@ fn certificate_checked(
     // PHASE-MEM-DEBT(CHECKED): `Checked` outlives the request (main.rs prints it, the tests read
     // it) and has no lifetime, so its lists are on the process heap; boxed there ([`BoxedChecked`]).
     Ok(blaze_own::Box::new_in(Checked {
+        ready_bodies: None,
         status,
         failures,
         tasks: 0,

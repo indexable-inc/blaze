@@ -235,10 +235,11 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     })?;
 
     let maker_entry = crate::run_parent::Start::maker_entry(&roots);
+    let front = standing.take_walk_front(&ids)?;
     let backing_heads = standing.frozen_heads_for(list)?;
     let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
-        SharedLazyFront::new_in(heap.shared())
+        front
             .with_backing_heads(backing_heads)
             .with_backing_poly_code(backing_poly_code),
         heap.shared(),

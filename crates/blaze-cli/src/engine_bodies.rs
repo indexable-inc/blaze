@@ -5123,6 +5123,7 @@ struct Found<'f, 'r> {
 
 /// The stage: the crates' records read once a command, and every body's result.
 pub(crate) struct BodiesStage<'f> {
+    pub(crate) ready: Option<crate::engine_check::ReadyBodies>,
     /// The records read so far, shared with the Heads stage (engine_heads.rs).
     pub(crate) kept: Kept,
     /// Every crate's impl tables, put by the Heads stage (engine_heads.rs) and read only from
@@ -6771,6 +6772,7 @@ const _: () = assert!(core::mem::size_of::<Result<(Buffer<'static>, SVec<'static
 /// coordinator's alone: the phase path's workers and the `Ready` driver's `BodyCheck` kind
 /// (engine_ready_check.rs) hold this view across threads (rule 30: one view, both drivers).
 pub(crate) struct StageReads<'v> {
+    ready: Option<&'v crate::engine_check::BodyReadyStream>,
     shelf: &'v ImplShelf,
     /// Where a crate the shelf lacks is read from on a body's first probe (the `Ready` driver's
     /// stored rows, engine_shelf_pages.rs); `None` on the phase path, whose shelf holds every
@@ -7067,7 +7069,7 @@ impl<'f> BodiesStage<'f> {
     /// What a body run reads of this stage ([`StageReads`]): borrowed by the runs, on any
     /// worker, while the stage is read only.
     pub(crate) fn reads_view(&self) -> StageReads<'_> {
-        StageReads { shelf: &self.shelf, source: None, heads_failed: &self.heads_failed, scope_reads: self.scope_reads, unsafe_policy: self.unsafe_policy }
+        StageReads { ready: self.ready.as_deref(), shelf: &self.shelf, source: None, heads_failed: &self.heads_failed, scope_reads: self.scope_reads, unsafe_policy: self.unsafe_policy }
     }
 
     /// [`Self::reads_view`] whose runs read a crate the shelf lacks from `source` on their
@@ -7078,6 +7080,7 @@ impl<'f> BodiesStage<'f> {
 
     pub(crate) fn new(scope_reads: crate::engine_scope_reads::ScopeReadsAs) -> BodiesStage<'f> {
         BodiesStage {
+            ready: None,
             kept: Kept::default(),
             shelf: ImplShelf::new(ImplShelfOpts {}),
             ran: Vec::new_in(Global),
@@ -10619,7 +10622,11 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             pending: None,
         };
         let _ = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
-            run_stretch_with(cx, shared, &mut driver, &stretch_cycle, &mut scratch, &mut worker_reads, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
+            if shared.stage.ready.is_some() {
+                run_stretch_with::<R, true>(cx, shared, &mut driver, &stretch_cycle, &mut scratch, &mut worker_reads, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
+            } else {
+                run_stretch_with::<R, false>(cx, shared, &mut driver, &stretch_cycle, &mut scratch, &mut worker_reads, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
+            }
         });
         worker.frames.stretch_committed_most = worker.frames.stretch_committed_most.max(stretch_cycle.committed() as u64);
         drop(stretch_cycle);
@@ -10682,7 +10689,11 @@ fn run_bodies<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
         let stretch_cycle = stretch.reset_guard(caps.stretch_keep.min(STRETCH_KEEP));
         let mut driver = StretchDriver::Fixed { run: rest, at: 0, out, ran, run_out };
         let took = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
-            run_stretch_with(cx, shared, &mut driver, &stretch_cycle, &mut scratch, &mut worker_reads, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
+            if shared.stage.ready.is_some() {
+                run_stretch_with::<R, true>(cx, shared, &mut driver, &stretch_cycle, &mut scratch, &mut worker_reads, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
+            } else {
+                run_stretch_with::<R, false>(cx, shared, &mut driver, &stretch_cycle, &mut scratch, &mut worker_reads, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
+            }
         });
         run_out.frames.stretch_committed_most = run_out.frames.stretch_committed_most.max(stretch_cycle.committed() as u64);
         drop(stretch_cycle);
@@ -11277,8 +11288,9 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, '_, '_, 'n, '_> {
 /// One stretch of bodies: its member's records opened once into `frame`, each body supplied by
 /// `driver` checked over one view until `driver` stops (group change, [`STRETCH_FULL`], stop
 /// signal, or unwind). Returns how many bodies it checked (or refused for a fixed slice).
+/// Select staging once per stretch so check-only workers skip both hooks in the body loop.
 #[expect(clippy::too_many_arguments, reason = "a stretch's edge: each argument one handle of it")]
-fn run_stretch_with<'n, 'd, 's, 'a, 'b, 'f, 'r, 'fr, 'm, R: ?Sized + CellDigests>(
+fn run_stretch_with<'n, 'd, 's, 'a, 'b, 'f, 'r, 'fr, 'm, R: ?Sized + CellDigests, const STAGE: bool>(
     cx: &'n Cx,
     shared: &'n Shared<'s, '_, 'f, 'r, R>,
     driver: &mut StretchDriver<'d, 'a, 'b, 'f>,
@@ -12472,6 +12484,12 @@ where
         opened.sources.0.data.borrow_mut().truncate(data_at);
         opened.sources.0.left.borrow_mut().truncate(left_at);
         let index = ran.len();
+        if STAGE && let Some(stream) = shared.stage.ready
+            && (result.done.failed || result.note.is_some()
+                || result.found.iter().any(|finding| crate::every_rule(finding.rule)))
+        {
+            stream.cancel();
+        }
         let entry_rule = note_rule(result.note.as_ref().map(|(said, _)| said), true);
         if let Some((said, head_failed)) = result.note {
             run_out.notes.push((index, said, head_failed));
@@ -12550,6 +12568,21 @@ where
             match crate::engine_body_facts::write_with_body_ir(class, &covers, entry_typed, None, entry_semantic_deps, &mut run_out.facts_bytes) {
                 Ok(()) => {
                     let end = run_out.facts_bytes.len();
+                    // Only an unsliced root with its own typed record has a
+                    // one-to-one correspondence with a program item. Keep
+                    // the raw columns before this worker resets its frame.
+                    if STAGE && let Some(stream) = shared.stage.ready
+                        && class == crate::engine_body_facts::Class::Clean
+                        && !result.done.failed && result.done.findings == 0 && entry_typed.is_some()
+                        && let [item] = one.asked
+                        && let [(check, bytes)] = result.typed.as_slice()
+                        && *check == name
+                    {
+                        let facts = crate::engine_store::record_key(
+                            one.task.key, result.done.out, &[], &run_out.facts_bytes[from..end],
+                        );
+                        stream.stage(*item, name, facts, bytes);
+                    }
                     if let (Ok(from), Ok(end)) = (u32::try_from(from), u32::try_from(end)) {
                         run_out.facts_index.push((index, from, end));
                         encoded_facts = true;
