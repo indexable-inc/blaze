@@ -64,13 +64,12 @@ const FAR_TMP: Reg = X16;
 /// Sentinel for "no register assigned".
 const NONE_REG: u8 = u8::MAX;
 
-/// Maximum local stack frame encodable with two 12-bit `sub sp, sp, #imm` words (16 MiB).
+/// Exclusive bound for a frame address built from shifted and unshifted imm12 fields.
 const FRAME_LIMIT: u32 = 1 << 24;
 
-/// Maximum LIR instruction count admitted by [`supports_tpde_stream`] so every single-pass
-/// `BCond`/`Cbz`/`Cbnz` (`Imm19`, ±1 MiB) and `Tbz`/`Tbnz` (`Imm14`, ±32 KiB) branch displacement
-/// stays in range without a multi-pass branch-relaxation step.
-const TPDE_MAX_INSTS: usize = 1500;
+/// Bound scratch space. LIR length cannot prove branch reach (one switch can have
+/// many edges). The final fixup pass checks each actual displacement before publication.
+const TPDE_MAX_INSTS: usize = 16_384;
 
 /// Returns `true` iff `ty` is a scalar integer or pointer (`<= 64` bits) handled natively by
 /// [`DirectEncodeSink`] without FP/SIMD registers or `I128` pairs.
@@ -80,7 +79,7 @@ const fn is_tpde_scalar_ty(ty: Ty) -> bool {
 }
 
 /// Validates a function or call signature for the zero-`MFunc` TPDE streaming subset:
-/// `Conv::C`, non-variadic, `<= 8` scalar int/ptr value parameters, `<= 1` scalar int/ptr return.
+/// X0..X7 carry values. A leading indirect result pointer occupies X8 independently.
 fn sig_supports_tpde(view: View<'_>, sig_id: SigId) -> bool {
     let Some(&sig_rec) = view.sigs.get(sig_id.index()) else {
         return false;
@@ -89,11 +88,16 @@ fn sig_supports_tpde(view: View<'_>, sig_id: SigId) -> bool {
         return false;
     }
     let sig = view.sig(sig_id);
-    if sig.params.len() > 8 || sig.rets.len() > 1 {
+    let sret = sig.params.first().is_some_and(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret));
+    if sig.params.len() > 8 + usize::from(sret) || sig.rets.len() > 1 || (sret && !sig.rets.is_empty()) {
         return false;
     }
-    for p in sig.params {
-        if ParamKind::from_byte(p.kind) != Some(ParamKind::Value) || !is_tpde_scalar_ty(Ty(p.ty)) {
+    for (i, p) in sig.params.iter().enumerate() {
+        if i == 0 && sret {
+            if Ty(p.ty) != Ty::PTR {
+                return false;
+            }
+        } else if ParamKind::from_byte(p.kind) != Some(ParamKind::Value) || !is_tpde_scalar_ty(Ty(p.ty)) {
             return false;
         }
     }
@@ -108,14 +112,12 @@ fn sig_supports_tpde(view: View<'_>, sig_id: SigId) -> bool {
 /// Explicit up-front eligibility predicate for the zero-`MFunc` TPDE stream-fused AArch64 path
 /// (`misel::emit_tpde_stream_a64` -> [`DirectEncodeSink`]).
 ///
-/// Admits verified 64-bit LIR functions within [`DirectEncodeSink`]'s scalar integer/pointer/
-/// branch/loop/stack-slot/call subset (zero floats/SIMD/`I128`/compounds, zero atomics/`Popcnt`/
-/// bulk memops, zero `Asm`/`Switch`/`Invoke`/`TailCall`/`TargetIntrinsic`/`DataAddr`/`FuncAddr`/
-/// `TlsAddr`/`Unreachable`, `<= 8` int/ptr value params, `<= 1` scalar int/ptr return, `Conv::C`,
-/// non-variadic, normal/cold blocks only, stack slot align `<= 16` bytes, `<= 1500` LIR insts).
-/// Non-eligible functions route cleanly through `Optimizer::fast()`.
+/// Verified scalar LIR only. Machine options, symbol resolution and final encoded
+/// displacements are checked separately by the caller and the sink.
 pub fn supports_tpde_stream(view: View<'_>) -> bool {
-    if view.head.ptr_bits != 64 || view.blocks() == 0 || view.len() > TPDE_MAX_INSTS {
+    if view.head.ptr_bits != 64 || view.blocks() == 0 || view.len() > TPDE_MAX_INSTS
+        || view.head.attrs & blaze_lir::func::FnAttrs::NAKED != 0
+    {
         return false;
     }
     let fn_sig_id = SigId(view.head.sig);
@@ -146,7 +148,7 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
         let Some(end) = aligned.checked_add(slot.size) else {
             return false;
         };
-        if end >= FRAME_LIMIT / 2 {
+        if end >= FRAME_LIMIT {
             return false;
         }
         stack_cursor = end;
@@ -155,14 +157,12 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
     for inst in 0..view.len() {
         let op = view.op(inst);
         let res_ty = Ty(view.tys[inst]);
-        if !res_ty.is_none() && !is_tpde_scalar_ty(res_ty) {
+        let pair = matches!(op, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow);
+        if !pair && !res_ty.is_none() && !is_tpde_scalar_ty(res_ty) {
             return false;
         }
         let flags = view.flags(inst);
-        let honoured = match op {
-            Op::Load | Op::Store => Flags::VOLATILE.0,
-            _ => 0,
-        };
+        let honoured = if matches!(op, Op::Load | Op::Store) { Flags::VOLATILE.0 } else { 0 };
         if op.info().flags.meanings_only(flags).0 & !honoured != 0 {
             return false;
         }
@@ -183,7 +183,41 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
             | Op::PtrWithAddr
             | Op::Jump
             | Op::Br
-            | Op::Trap => {}
+            | Op::Switch
+            | Op::Unreachable => {}
+
+            Op::Trap => {
+                if o.imm() >= crate::pass::BRK_DIV_ZERO {
+                    return false;
+                }
+            }
+            Op::FuncAddr | Op::DataAddr => {
+                let Some(reference) = view.refs.get(o.reference().index()) else {
+                    return false;
+                };
+                let kind = RefKind::from_word(reference.kind);
+                if op == Op::FuncAddr {
+                    if kind != Some(RefKind::Func) {
+                        return false;
+                    }
+                } else if kind == Some(RefKind::Data) {
+                    let Some(row) = view.datas.get(to_idx(reference.place)) else {
+                        return false;
+                    };
+                    if row.align > u32::from(blaze_code::record::MOST_PART_ALIGN) {
+                        return false;
+                    }
+                } else if !matches!(kind, Some(RefKind::Static | RefKind::Vtable)) {
+                    return false;
+                }
+            }
+            Op::Memcpy | Op::Memmove | Op::Memset => {
+                o.value();
+                o.value();
+                if crate::opt::misel::tpde_bulk_len(&view, o.value()).is_none() {
+                    return false;
+                }
+            }
 
             Op::Iconst => {
                 if !is_tpde_scalar_ty(res_ty) || res_ty == Ty::PTR {
@@ -192,6 +226,17 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
             }
             Op::IconstWide => {
                 if res_ty != Ty::I64 {
+                    return false;
+                }
+            }
+            Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow => {
+                if !matches!(view.ty(o.value()), Ty::I32 | Ty::I64) {
+                    return false;
+                }
+            }
+            Op::Project => {
+                let source = view.op(o.value().index());
+                if !matches!(source, Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow) {
                     return false;
                 }
             }
@@ -217,6 +262,7 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
             | Op::Rotr
             | Op::Clz
             | Op::Ctz
+            | Op::Popcnt
             | Op::Bswap
             | Op::Bitrev
             | Op::Umin
@@ -303,7 +349,25 @@ pub fn supports_tpde_stream(view: View<'_>) -> bool {
                     return false;
                 }
             }
-            _ => return false,
+            Op::AddrSpaceCast | Op::Asm | Op::AsmBr | Op::AtomicLoad | Op::AtomicRmw
+            | Op::AtomicStore | Op::Bitmask | Op::Cancelled | Op::Ceil | Op::Cmpxchg
+            | Op::DynAlloca | Op::Extract | Op::Fabs | Op::Fadd | Op::Fcmp
+            | Op::Fconst | Op::FconstWide | Op::Fcopysign | Op::Fdiv | Op::Fence
+            | Op::Floor | Op::Fma | Op::FmaxNum | Op::Fmaximum | Op::FminNum | Op::Fminimum
+            | Op::Fmul | Op::Fmuladd | Op::Fneg | Op::Fpext | Op::FptoSi | Op::FptoUi
+            | Op::Fptrunc | Op::FrameAddress | Op::Frem | Op::Fround | Op::Fsub
+            | Op::Ftrunc | Op::Gather | Op::GpuBarrier | Op::GpuBuiltin
+            | Op::GpuDeriv | Op::GpuDiscard | Op::Insert | Op::Invoke | Op::InvokeIndirect
+            | Op::MaskedLoad | Op::MaskedStore | Op::Memcmp | Op::Nearest
+            | Op::RayQuery | Op::ReduceAdd | Op::ReduceAnd | Op::ReduceFadd | Op::ReduceFmax
+            | Op::ReduceFmin | Op::ReduceFmul | Op::ReduceMul | Op::ReduceOr
+            | Op::ReduceSmax | Op::ReduceSmin | Op::ReduceUmax | Op::ReduceUmin
+            | Op::ReduceXor | Op::Resume | Op::ReturnAddress
+            | Op::Scatter | Op::Shuffle | Op::SitoFp | Op::SmulOverflow | Op::Splat
+            | Op::Sqrt | Op::StackPointer | Op::StackRestore
+            | Op::StackSave | Op::SubgroupOp | Op::Suspend | Op::Swizzle
+            | Op::TailCall | Op::TailCallIndirect | Op::TargetIntrinsic | Op::TexSample
+            | Op::TlsAddr | Op::UitoFp | Op::UmulOverflow | Op::Vconst => return false,
         }
     }
     true
@@ -723,26 +787,19 @@ impl<'a> TpdeLivenessPlan<'a> {
             let mut rpo_order = cap::Vec::with_capacity(cfg.rpo.len());
             let mut visited = cap::Vec::from_elem(0u8, blocks);
             let mut stack = cap::Vec::with_capacity(blocks);
-            let mut sorted_succs = cap::Vec::with_capacity(8);
             if blocks > 0 {
                 visited[0] = 1;
                 stack.push((0, 0));
                 while let Some((b, step)) = stack.pop() {
                     let succs = cfg.succs(b);
-                    let next_succ = if succs.len() <= 1 {
+                    // A switch may have thousands of successors. Walk its operand order
+                    // once, retaining the loop-depth preference only for binary branches.
+                    let next_succ = if succs.len() != 2 {
                         succs.get(step).copied()
-                    } else if succs.len() == 2 {
-                        let (s0, s1) = (succs[0], succs[1]);
-                        match step {
-                            0 => Some(if loops.depth(s0) > loops.depth(s1) { s1 } else { s0 }),
-                            1 => Some(if loops.depth(s0) > loops.depth(s1) { s0 } else { s1 }),
-                            _ => None,
-                        }
                     } else {
-                        sorted_succs.clear();
-                        sorted_succs.extend_from_slice(succs);
-                        sorted_succs.sort_unstable_by_key(|&s| loops.depth(s));
-                        sorted_succs.get(step).copied()
+                        let (s0, s1) = (succs[0], succs[1]);
+                        let swap = usize::from(loops.depth(s0) > loops.depth(s1));
+                        succs.get(step ^ swap).copied()
                     };
                     if let Some(s) = next_succ {
                         stack.push((b, step + 1));
@@ -756,7 +813,6 @@ impl<'a> TpdeLivenessPlan<'a> {
                     }
                 }
             }
-            sorted_succs.free();
             stack.free();
             visited.free();
             rpo_order
@@ -841,21 +897,19 @@ impl<'a> TpdeLivenessPlan<'a> {
                 }
             }
         }
-        for (hdr_rank_usize, &latch_r) in max_latch_rpo.iter().enumerate() {
-            if latch_r == NONE {
-                continue;
+        // Prefix maximum at rank r is the furthest latch of a loop entered by r.
+        // Conservatively extend cross-block values to that latch. This affects only
+        // pin priority: the sink uses exact source counts, never interval endpoints.
+        let mut furthest = 0;
+        for latch in max_latch_rpo.iter_mut() {
+            if *latch != NONE {
+                furthest = furthest.max(*latch);
             }
-            let hdr_r = u32::try_from(hdr_rank_usize).unwrap_or(0);
-            for v in 0..num_vals {
-                let fr = first_rpo[v];
-                if fr != NONE
-                    && fr <= hdr_r
-                    && last_rpo[v] >= hdr_r
-                    && last_rpo[v] < latch_r
-                    && (fr < hdr_r || is_loop_phi[v] != 0 || last_rpo[v] > hdr_r)
-                {
-                    last_rpo[v] = latch_r;
-                }
+            *latch = furthest;
+        }
+        for v in 0..num_vals {
+            if first_rpo[v] < last_rpo[v] || is_loop_phi[v] != 0 {
+                last_rpo[v] = last_rpo[v].max(max_latch_rpo[to_idx(last_rpo[v])]);
             }
         }
 
@@ -988,7 +1042,8 @@ fn select_pinned_regs(
     eligible: impl Fn(usize) -> bool,
     alloc: Alloc<'_>,
 ) -> (cap::Vec<u8>, u8, u32) {
-    let mut candidates = cap::Vec::new();
+    let mut candidates: cap::Vec<PinCandidate> =
+        with alloc = alloc { cap::Vec::with_capacity(PIN_POOL.len()) };
     for v in 0..num_vals {
         if use_count[v] == 0 || first_rpo[v] == NONE || !eligible(v) {
             continue;
@@ -1006,13 +1061,19 @@ fn select_pinned_regs(
         let uses = u64::from(use_count[v].min(1 << 20));
         let priority = tier_bonus | depth_score | (uses.saturating_mul(16).saturating_add(span));
         if let Ok(val) = u32::try_from(v) {
-            with alloc = alloc {
-                candidates.push(PinCandidate { val, is_loop_phi: phi, priority });
-            };
+            // A fixed eight-element leaderboard keeps ties in value order.
+            let pos = candidates.iter().position(|c| priority > c.priority).unwrap_or(candidates.len());
+            if pos < PIN_POOL.len() {
+                if candidates.len() == PIN_POOL.len() {
+                    let _ = candidates.pop();
+                }
+                with alloc = alloc {
+                    candidates.push(PinCandidate { val, is_loop_phi: phi, priority });
+                };
+                candidates.as_mut_slice()[pos..].rotate_right(1);
+            }
         }
     }
-
-    candidates.sort_unstable_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.val.cmp(&b.val)));
 
     let mut pinned_reg = with alloc = alloc { cap::Vec::from_elem(NONE_REG, num_vals) };
     let mut pinned_count: usize = 0;
@@ -1073,6 +1134,22 @@ enum GprRole {
 enum MoveLoc {
     Reg(Reg),
     Spill(u32),
+}
+
+impl MoveLoc {
+    fn index(self, spill_base: u32) -> usize {
+        match self {
+            Self::Reg(reg) => to_idx(reg),
+            Self::Spill(off) => 32 + to_idx((off - spill_base) / 8),
+        }
+    }
+}
+
+/// Each parallel destination has exactly one source, but may have many readers.
+#[derive(Clone, Copy, Default)]
+struct CopyLocation {
+    source: Option<MoveLoc>,
+    readers: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1146,8 +1223,10 @@ pub struct DirectEncodeSink<'a> {
     cur_block: Option<MBlock>,
     /// Linear list of branch fixups patched once on `finish`.
     fixups: ScratchVecGuard<'a, BranchFixup>,
-    /// Reusable scratch list for parallel copies.
-    moves: ScratchVecGuard<'a, (MoveLoc, MoveLoc)>,
+    /// Only touched destinations are visited. The dense register/spill table
+    /// grows monotonically and is empty again after every parallel copy.
+    moves: ScratchVecGuard<'a, MoveLoc>,
+    copy_locations: ScratchVecGuard<'a, CopyLocation>,
 }
 
 impl<'a> DirectEncodeSink<'a> {
@@ -1159,11 +1238,11 @@ impl<'a> DirectEncodeSink<'a> {
             opts.plan.free();
             return Err(TierError::Machine { tier: TierName::Fast, machine: opts.machine });
         }
-        let spill_base = opts.stack_bytes.next_multiple_of(8);
-        if spill_base >= FRAME_LIMIT {
+        if opts.stack_bytes >= FRAME_LIMIT {
             opts.plan.free();
             return Err(TierError::TooLarge { tier: TierName::Fast, what: "the frame (16 MiB)" });
         }
+        let spill_base = opts.stack_bytes.next_multiple_of(8);
         let TpdeLivenessPlan {
             rpo_order, block_preds, block_loop_depth, first_rpo, last_rpo,
             use_count, pinned_reg, saved_pairs, pinned_loop_phis, alloc: plan_alloc,
@@ -1196,11 +1275,17 @@ impl<'a> DirectEncodeSink<'a> {
             cur_block: None,
             fixups: guard_scratch(cap::Vec::with_capacity(32), alloc),
             moves: guard_scratch(cap::Vec::with_capacity(16), alloc),
+            copy_locations: guard_scratch(cap::Vec::new(), alloc),
         } };
         if sink.emit_frame {
             sink.emit_prologue();
         }
         Ok(sink)
+    }
+
+    /// Shared relro placement and trap recording use the same output as the encoder.
+    pub(crate) fn emitted_mut(&mut self) -> &mut Emitted<'a> {
+        &mut self.out
     }
 
     /// Registers an in-program [`Target`] in `out.targets` and returns its target index for
@@ -1222,7 +1307,7 @@ impl<'a> DirectEncodeSink<'a> {
         self.out.weak_outside(name)
     }
 
-    /// Binds an ABI entry parameter arriving in physical register `in_reg` (`X0..=X7`) to virtual
+    /// Binds a value in `X0..=X7` or the indirect result pointer in `X8` to virtual
     /// register `v` right after the prologue: moves directly into `v`'s pinned `X19..=X26` if
     /// pinned, spills if `force_spill` (e.g. looping entry block), else binds `v` in `in_reg`.
     pub fn bind_entry_vreg(
@@ -1291,21 +1376,50 @@ impl<'a> DirectEncodeSink<'a> {
         if self.emit_frame {
             let hi = frame_size >> 12;
             let lo = frame_size & 0xfff;
+            let total_drop = frame_size + 16 * (1 + u32::from(self.saved_pairs));
             if hi != 0 {
-                write_word(out.code.as_mut_slice(), self.frame_patch_at, enc::sub_imm(SP, SP, hi, true));
-            }
-            if lo != 0 {
+                // The spill count becomes known only now. Append a page probe loop
+                // out of line so no block offset, relocation or trap anchor moves.
+                // The frame record is already established. X17 is caller-saved.
+                let error = TierError::TooLarge { tier: TierName::Fast, what: "stack probe branch" };
+                let delta = i64::try_from(out.code.len()).map_err(|_| error)? - i64::from(self.frame_patch_at);
+                let jump = Field::Imm26.patch(enc::b(0), delta).ok_or(error)?;
+                write_word(out.code.as_mut_slice(), self.frame_patch_at, jump);
+                for word in [
+                    enc::movz(VAL_TMP, hi, 0),
+                    enc::sub_imm(SP, SP, 1, true),
+                    enc::str(Size::X, ZR, SP, 0),
+                    enc::sub_imm(VAL_TMP, VAL_TMP, 1, false),
+                    enc::cbnz(VAL_TMP, -3),
+                ] {
+                    out.code.extend_from_slice(&word.to_le_bytes());
+                }
+                if lo != 0 {
+                    out.code.extend_from_slice(&enc::sub_imm(SP, SP, lo, false).to_le_bytes());
+                    write_word(out.code.as_mut_slice(), self.frame_patch_at + 4, enc::str(Size::X, ZR, SP, 0));
+                }
+                let resume = i64::from(self.frame_patch_at) + 4 - i64::try_from(out.code.len()).map_err(|_| error)?;
+                let back = Field::Imm26.patch(enc::b(0), resume).ok_or(error)?;
+                out.code.extend_from_slice(&back.to_le_bytes());
+            } else if lo != 0 {
                 write_word(
                     out.code.as_mut_slice(),
-                    self.frame_patch_at + 4,
+                    self.frame_patch_at,
                     enc::sub_imm(SP, SP, lo, false),
                 );
+                if total_drop > crate::pass::probe::PROBE_STEP {
+                    write_word(out.code.as_mut_slice(), self.frame_patch_at + 4, enc::str(Size::X, ZR, SP, 0));
+                }
             }
             let x_pairs = if self.saved_pairs == 0 { 0u8 } else { (1u8 << self.saved_pairs) - 1 };
             out.frame = frame_size.saturating_add(16 * u32::from(self.saved_pairs));
             out.unwind_frame = Some(Frame { x_pairs, d_pairs: 0 });
         }
 
+        // No saturated byte offset from `here` can be trusted past this point.
+        if u32_of(out.code.len()).is_none() {
+            return Err(TierError::TooLarge { tier: TierName::Fast, what: "TPDE code bytes" });
+        }
         // One linear branch-fixup pass over every recorded block branch.
         for &fix in self.fixups.0.iter() {
             let target_at = self.block_at.0
@@ -1602,6 +1716,11 @@ impl<'a> DirectEncodeSink<'a> {
     fn use_vreg(&mut self, v: VReg, lock_mask: u32) -> Result<Reg, TierError> {
         self.ensure_vreg_slot(v);
         let vi = to_idx(v.0);
+        if self.rem_uses.0[vi] == 0 {
+            return Err(TierError::Refused {
+                tier: TierName::Fast, inst: None, what: "TPDE use after last use",
+            });
+        }
         let pinned = self.pinned_reg.0[vi];
         if pinned != NONE_REG {
             return Ok(u32::from(pinned));
@@ -1720,38 +1839,32 @@ impl<'a> DirectEncodeSink<'a> {
     }
 
     fn emit_parallel_moves(&mut self) {
-        let mut i = 0;
-        while i < self.moves.0.len() {
-            if self.moves.0[i].0 == self.moves.0[i].1 {
-                if let Some(last) = self.moves.0.pop()
-                    && i < self.moves.0.len()
-                {
-                    self.moves.0[i] = last;
+        // Drain chains starting at unread destinations, following each source
+        // just as its last reader disappears. What remains is disjoint cycles.
+        let base = self.spill_base;
+        for cycles in [false, true] {
+            for i in 0..self.moves.0.len() {
+                let start = self.moves.0[i];
+                let state = self.copy_locations.0[start.index(base)];
+                if state.source.is_none() || (!cycles && state.readers != 0) {
+                    continue;
                 }
-            } else {
-                i += 1;
-            }
-        }
-        while !self.moves.0.is_empty() {
-            let ready = (0..self.moves.0.len()).find(|&idx| {
-                let dst = self.moves.0[idx].0;
-                !self.moves.0.iter().any(|&(_, src)| src == dst)
-            });
-            if let Some(idx) = ready {
-                let (dst, src) = self.moves.0[idx];
-                if let Some(last) = self.moves.0.pop()
-                    && idx < self.moves.0.len()
-                {
-                    self.moves.0[idx] = last;
+                if cycles {
+                    self.emit_single_move(MoveLoc::Reg(CYCLE_TMP), start);
                 }
-                self.emit_single_move(dst, src);
-            } else {
-                let saved = self.moves.0[0].0;
-                self.emit_single_move(MoveLoc::Reg(CYCLE_TMP), saved);
-                for pair in self.moves.0.iter_mut() {
-                    if pair.1 == saved {
-                        pair.1 = MoveLoc::Reg(CYCLE_TMP);
+                let mut dst = start;
+                while let Some(src) = self.copy_locations.0[dst.index(base)].source.take() {
+                    let si = src.index(base);
+                    self.copy_locations.0[si].readers -= 1;
+                    if cycles && src == start {
+                        self.emit_single_move(dst, MoveLoc::Reg(CYCLE_TMP));
+                        break;
                     }
+                    self.emit_single_move(dst, src);
+                    if !cycles && self.copy_locations.0[si].readers != 0 {
+                        break;
+                    }
+                    dst = src;
                 }
             }
         }
@@ -1856,8 +1969,14 @@ impl<'a> DirectEncodeSink<'a> {
                 } else if (-256..=255).contains(&off) {
                     if is_load { enc::ldur(enc_sz, rt, rn, off) } else { enc::stur(enc_sz, rt, rn, off) }
                 } else {
+                    if rn == FAR_TMP || (!is_load && rt == FAR_TMP) {
+                        return Err(TierError::Refused {
+                            tier: TierName::Fast, inst: None, what: "far address aliases X16",
+                        });
+                    }
                     self.emit_mov_imm(FAR_TMP, i64::from(off).cast_unsigned(), true);
-                    self.put(enc::add(FAR_TMP, rn, FAR_TMP));
+                    // Extended ADD with UXTX reads SP for Rn=31; shifted ADD reads XZR.
+                    self.put(enc::add_uxtb(FAR_TMP, rn, FAR_TMP) | (0b011 << 13));
                     if is_load { enc::ldr(enc_sz, rt, FAR_TMP, 0) } else { enc::str(enc_sz, rt, FAR_TMP, 0) }
                 };
                 Ok(apply_signed(word))
@@ -1996,7 +2115,9 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
             if let MReg::V(v) = src {
                 let vi = to_idx(v.0);
                 if vi < self.vreg_count && self.rem_uses.0[vi] != u32::MAX {
-                    self.rem_uses.0[vi] = self.rem_uses.0[vi].saturating_sub(1);
+                    self.rem_uses.0[vi] = self.rem_uses.0[vi].checked_sub(1).ok_or(TierError::Refused {
+                        tier: TierName::Fast, inst: None, what: "TPDE parallel copy after last use",
+                    })?;
                 }
             }
         }
@@ -2018,9 +2139,29 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                     }
                 }
             };
+            if dst_loc == src_loc {
+                continue;
+            }
+            let di = dst_loc.index(self.spill_base);
+            let si = src_loc.index(self.spill_base);
+            if matches!(di, 15..=17 | 31) || matches!(si, 15..=17) {
+                return Err(TierError::Refused {
+                    tier: TierName::Fast, inst: None, what: "parallel copy uses reserved register",
+                });
+            }
             with alloc = *self.out.code.allocator() {
-                self.moves.0.push((dst_loc, src_loc));
+                while self.copy_locations.0.len() <= di.max(si) {
+                    self.copy_locations.0.push(CopyLocation::default());
+                }
+                self.moves.0.push(dst_loc);
             };
+            if self.copy_locations.0[di].source.is_some() {
+                return Err(TierError::Refused {
+                    tier: TierName::Fast, inst: None, what: "parallel copy repeats destination",
+                });
+            }
+            self.copy_locations.0[di].source = Some(src_loc);
+            self.copy_locations.0[si].readers += 1;
         }
         self.emit_parallel_moves();
 
@@ -2061,6 +2202,17 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
         notes: &[MNoteKind],
     ) -> Result<(), Self::Error> {
         let mut lock = 0u32;
+        for note in notes {
+            match note {
+                MNoteKind::Reloc { .. } | MNoteKind::Volatile | MNoteKind::CallClobbers { .. } => {}
+                MNoteKind::Trap { .. } | MNoteKind::Unwind { .. }
+                | MNoteKind::JumpTableAnchor { .. } | MNoteKind::LocalStub { .. } => {
+                    return Err(TierError::Refused {
+                        tier: TierName::Fast, inst: None, what: "unsupported TPDE instruction metadata",
+                    });
+                }
+            }
+        }
         match op {
             MOp::Mov { dst, src, wide } => {
                 let rm = self.gpr(src, GprRole::Use, Reg31::Zr, &mut lock)?;
@@ -2457,12 +2609,8 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let n = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let m = self.gpr(rm, GprRole::Use, Reg31::Zr, &mut lock)?;
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
-                let (unsigned, is_min) = match op {
-                    MOp::Umin { .. } => (true, true),
-                    MOp::Umax { .. } => (true, false),
-                    MOp::Smin { .. } => (false, true),
-                    _ => (false, false),
-                };
+                let unsigned = matches!(op, MOp::Umin { .. } | MOp::Umax { .. });
+                let is_min = matches!(op, MOp::Umin { .. } | MOp::Smin { .. });
                 let at = self.here();
                 self.put(enc::sf(wide, enc::cssc_minmax(unsigned, is_min, rd, n, m)));
                 self.record_notes(at, notes);
@@ -2538,11 +2686,14 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
                 let c = cond.to_enc();
                 let at = self.here();
-                let word = match op {
-                    MOp::Csel { .. } => enc::csel(rd, n, m, c),
-                    MOp::Csinc { .. } => enc::csinc(rd, n, m, c),
-                    MOp::Csinv { .. } => enc::csinv(rd, n, m, c),
-                    _ => enc::csneg(rd, n, m, c),
+                let word = if matches!(op, MOp::Csel { .. }) {
+                    enc::csel(rd, n, m, c)
+                } else if matches!(op, MOp::Csinc { .. }) {
+                    enc::csinc(rd, n, m, c)
+                } else if matches!(op, MOp::Csinv { .. }) {
+                    enc::csinv(rd, n, m, c)
+                } else {
+                    enc::csneg(rd, n, m, c)
                 };
                 self.put(enc::sf(wide, word));
                 self.record_notes(at, notes);
@@ -2589,7 +2740,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let word = match size {
                     MemSize::X64 => set_pair_mode(enc::ldp_off(r0, r1, rn, off32), post_idx, pre_idx),
                     MemSize::W32 => set_pair_mode(enc::ldp_w_off(r0, r1, rn, off32), post_idx, pre_idx),
-                    _ => {
+                    MemSize::B8 | MemSize::H16 | MemSize::S32 | MemSize::D64 | MemSize::Q128 => {
                         return Err(TierError::Refused {
                             tier: TierName::Fast,
                             inst: None,
@@ -2615,7 +2766,7 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 let word = match size {
                     MemSize::X64 => set_pair_mode(enc::stp_off(r0, r1, rn, off32), post_idx, pre_idx),
                     MemSize::W32 => set_pair_mode(enc::stp_w_off(r0, r1, rn, off32), post_idx, pre_idx),
-                    _ => {
+                    MemSize::B8 | MemSize::H16 | MemSize::S32 | MemSize::D64 | MemSize::Q128 => {
                         return Err(TierError::Refused {
                             tier: TierName::Fast,
                             inst: None,
@@ -2634,12 +2785,11 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 self.finish_use(base);
             }
             MOp::Adrp { dst } => {
-                // Flush dirty live locals BEFORE `GotPage21` so `adrp; ldr; blr` stays strictly
-                // contiguous (required by `blaze_tier::record::place`'s GOT call recognizer).
-                if notes
-                    .iter()
-                    .any(|n| matches!(n, MNoteKind::Reloc { kind: RelocKind::GotPage21, .. }))
-                {
+                // No spill may split a pinned ADRP pair or the GOT call recognizer's
+                // contiguous ADRP, LDR and BLR. A clean victim needs no store.
+                if notes.iter().any(|n| matches!(n, MNoteKind::Reloc {
+                    kind: RelocKind::GotPage21 | RelocKind::Page21, ..
+                })) {
                     self.flush_dirty_live_locals()?;
                 }
                 let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
@@ -2753,13 +2903,31 @@ impl<'a> MInstSink<'a> for DirectEncodeSink<'a> {
                 self.put(enc::nop());
                 self.record_notes(at, notes);
             }
-            MOp::RawWord { word, .. } => {
+            // Popcnt's sole SIMD temporary is fixed, caller-saved V30. It never
+            // reaches an allocator, spill, block boundary or call.
+            MOp::FpAlu {
+                op: crate::opt::mfunc::FpAluOp::MovFromGpr, dst, rn, rm: None, ra: None, double,
+            } if dst == MReg::vec(30) => {
+                let src = self.gpr(rn, GprRole::Use, Reg31::Zr, &mut lock)?;
+                // The S write clears the upper four bytes before CNT reads all eight.
+                self.put(if double { enc::fmov_to_d(30, src) } else { enc::fmov_to_s(30, src) });
+                self.finish_use(rn);
+            }
+            MOp::FpAlu {
+                op: crate::opt::mfunc::FpAluOp::MovToGpr, dst, rn, rm: None, ra: None, double: true,
+            } if rn == MReg::vec(30) => {
+                let rd = self.gpr(dst, GprRole::Def, Reg31::Zr, &mut lock)?;
+                self.put(enc::fmov_from_d(rd, 30));
+                self.finish_def(dst, rd);
+            }
+            MOp::RawWord { word, .. } if word == enc::cnt_8b(30, 30) || word == enc::addv_8b(30, 30) => {
                 let at = self.here();
                 self.put(word);
                 self.record_notes(at, notes);
             }
             // Explicit refusal for unsupported MOp families (Rule 3: zero silent fallbacks).
-            MOp::FpAlu { .. }
+            MOp::RawWord { .. }
+            | MOp::FpAlu { .. }
             | MOp::FpCmp { .. }
             | MOp::Fcsel { .. }
             | MOp::VecAlu { .. }
@@ -2998,6 +3166,104 @@ mod tests {
     }
 
     #[test]
+    fn direct_encode_probe_tail_preserves_frame_and_body_offsets() {
+        let alloc = Alloc::global();
+        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+            machine: arm64_machine(),
+            plan: TpdeLivenessPlan::empty(alloc),
+            stack_bytes: 8192 + 16,
+            emit_frame: true,
+            alloc,
+        }).unwrap();
+        let block = sink.new_block(false);
+        sink.begin_block(block, false).unwrap();
+        sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
+        let out = sink.finish().unwrap();
+        let record = out.sealed.record();
+        assert_eq!(record.frame, 8192 + 16);
+        assert_eq!(record.unwind_frame, Some(blaze_code::unwind::Frame::PLAIN));
+        let word = |i: usize| u32::from_le_bytes(record.code[i * 4..i * 4 + 4].try_into().unwrap());
+        // Two frame words, branch to tail, residual touch, three epilogue words.
+        assert_eq!(word(2), crate::enc::b(5));
+        assert_eq!(word(3), 0xf900_03ff);
+        assert_eq!(word(6), crate::enc::ret());
+        assert_eq!(word(7), crate::enc::movz(17, 2, 0));
+        assert_eq!(word(8), crate::enc::sub_imm(31, 31, 1, true));
+        assert_eq!(word(9), 0xf900_03ff);
+        assert_eq!(word(10), crate::enc::sub_imm(17, 17, 1, false));
+        assert_eq!(word(11), crate::enc::cbnz(17, -3));
+        assert_eq!(word(12), crate::enc::sub_imm(31, 31, 16, false));
+        assert_eq!(word(13), crate::enc::b(-10));
+    }
+
+    #[test]
+    fn conditional_fixups_refuse_the_first_out_of_range_word() {
+        let alloc = Alloc::global();
+        for reach in [1usize << 15, 1usize << 20] {
+            for distance in [reach - 4, reach] {
+                let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+                    machine: arm64_machine(),
+                    plan: TpdeLivenessPlan::empty(alloc),
+                    stack_bytes: 0,
+                    emit_frame: false,
+                    alloc,
+                }).unwrap();
+                let entry = sink.new_block(false);
+                let target = sink.new_block(false);
+                sink.begin_block(entry, false).unwrap();
+                let branch = if reach == 1 << 15 {
+                    MOp::Tbz { rt: MReg::gpr(0), bit: 0, target }
+                } else {
+                    MOp::BCond { cond: MCond::Eq, target }
+                };
+                sink.emit_inst(branch, MInstFlags::TERMINATOR, &[]).unwrap();
+                sink.emitted_mut().code.resize(distance, 0);
+                sink.begin_block(target, false).unwrap();
+                sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
+                let result = sink.finish_emitted();
+                if distance == reach {
+                    assert!(matches!(result, Err(blaze_tier::TierError::TooLarge {
+                        what: "DirectEncodeSink branch displacement", ..
+                    })));
+                } else {
+                    assert!(result.is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_copy_drains_fanout_before_rotating_cycle() {
+        let alloc = Alloc::global();
+        let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
+            machine: arm64_machine(),
+            plan: TpdeLivenessPlan::empty(alloc),
+            stack_bytes: 0,
+            emit_frame: false,
+            alloc,
+        }).unwrap();
+        let block = sink.new_block(false);
+        sink.begin_block(block, false).unwrap();
+        let pairs = [
+            (MReg::gpr(0), MReg::gpr(1)),
+            (MReg::gpr(1), MReg::gpr(0)),
+            (MReg::gpr(2), MReg::gpr(0)),
+        ];
+        for _ in 0..2 {
+            sink.emit_parallel_copy(&pairs, MInstFlags::NONE).unwrap();
+        }
+        sink.emit_inst(MOp::Ret, MInstFlags::TERMINATOR, &[]).unwrap();
+        let out = sink.finish().unwrap();
+        let code = &out.sealed.record().code;
+        assert_eq!(code.len(), 36);
+        for chunk in code[..32].chunks_exact(16) {
+            for (i, (dst, src)) in [(2, 0), (15, 0), (0, 1), (1, 15)].into_iter().enumerate() {
+                assert_eq!(&chunk[4 * i..4 * i + 4], &crate::enc::mov(dst, src).to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn direct_encode_sink_records_branch26_and_gotslot_relocs() {
         let alloc = Alloc::global();
         let mut sink = DirectEncodeSink::new(DirectEncodeOpts {
@@ -3050,7 +3316,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_tpde_stream_admits_scalar_subset_and_refuses_floats_popcnt_and_wide_sigs() {
+    fn supports_tpde_stream_admits_scalar_popcnt_and_refuses_floats_and_wide_sigs() {
         use blaze_lir::builder::{Builder, Full, Param, Variadic};
         use blaze_lir::func::{BlockKind, Conv};
         use blaze_lir::{Flags, Op, Ty};
@@ -3079,7 +3345,7 @@ mod tests {
         let f_func = bf.finish_checked().expect("float func builds");
         assert!(!supports_tpde_stream(f_func.view()), "floats must not take DirectEncodeSink");
 
-        // Popcnt (uses NEON `cnt.8b`) -> refused cleanly.
+        // Popcnt uses only the fixed caller-saved SIMD scratch register.
         let mut bp = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
         let sig_p = bp.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         bp.set_signature(sig_p);
@@ -3089,7 +3355,7 @@ mod tests {
         let pc = bp.unary(Op::Popcnt, Flags::NONE, px);
         bp.ret(&[pc]);
         let p_func = bp.finish_checked().expect("popcnt func builds");
-        assert!(!supports_tpde_stream(p_func.view()), "popcnt needs NEON and must be excluded");
+        assert!(supports_tpde_stream(p_func.view()));
 
         // >8 integer params -> refused cleanly.
         let mut bw = Builder::<Alloc<'static>, Full>::new_in(64, alloc);

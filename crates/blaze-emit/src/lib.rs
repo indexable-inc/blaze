@@ -238,7 +238,7 @@ pub use opt::{
     can_use_internal_fast_a64, emit_opt_record_for_machine,
     emit_opt_record_for_machine_with_abi, emit_opt_record_for_machine_with_profile_and_abi, emit_opt_record_measured,
     emit_opt_record_measured_routed, emit_opt_record_routed, emit_opt_record_with_profile, emit_sota_sfi_a64,
-    emit_with_opt_tier,
+    emit_with_opt_tier, tpde_stream_stats, TpdeStreamStats,
 };
 pub use asm::AsmToken;
 

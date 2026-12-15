@@ -242,7 +242,7 @@ pub(crate) fn for_each_edge(view: &View<'_>, inst: usize, mut f: impl FnMut(u32,
 }
 
 /// Resolves an external symbol reference into `out.targets` (and `out.text`/`out.names` for C names).
-fn resolve_outside_emitted<'a>(
+pub(super) fn resolve_outside_emitted<'a>(
     names: &dyn Names,
     of: Outside,
     space: Space,

@@ -394,6 +394,8 @@ pub(crate) mod session {
                 abi: OptRecordAbiOpts<'_>,
                 scratch: Alloc<'a>,
             ) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, CallClobbers, Option<DirectIselAttempt>), CodeRecordError> {
+                // AOT tracks actual DirectFastIselSink attempts. Its unsupported
+                // path enters the Fast record emitter, which checks TPDE eligibility.
                 if abi.machine.arch != Arch::X86_64 {
                     return emit_code_record_for_machine_with_profile_and_abi_tracked(
                         verified, declarations.names, routines, traps, profile, abi, scratch,
