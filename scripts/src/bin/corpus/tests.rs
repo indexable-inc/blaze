@@ -11,7 +11,9 @@ use std::{
 use blaze_sim::{Broken, Config, Point, Tape, check, controls, plants, points};
 
 use super::{
-    Args, Source, TempDir, input, json, parse_cli_flags,
+    Args, CrateResult, Kind, Mode, RankRange, ReportMeta, Source, Status, TempDir,
+    append_checkpoint, input, json, load_suite_specs, merge_report_files, parse_cli_flags,
+    parse_merge_reports_flags, render_json_report, resolve_seed_blaze_home, seed_shard_from_home,
     ledger::{
         AnomalyBudgets, CorpusLedger, FailKind, IterationMode, LedgerEntry, PassLayer, crate_id,
         evaluate_envelope, parse_fuel_metrics, parse_profile_metrics,
@@ -977,4 +979,256 @@ fn local_mirror_serves_cached_tarballs_without_network() {
     assert_eq!(mirror::find_tarball(mirror_dir, "serde", "1.0.219"), Some(tarball));
     assert_eq!(mirror::find_tarball(mirror_dir, "missing", "0.1.0"), None);
     assert_eq!(mirror::find_tarball(mirror_dir, "../escape", "1.0.0"), None);
+}
+
+// ---------------------------------------------------------------------------
+// 5. --rank-range Sharding, --seed-home Hardlink Isolation, and merge-reports
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rank_range_parses_slices_disjointly_and_sizes_effective_limit() {
+    let first_half = RankRange::parse("1..501").expect("valid 1..501");
+    let second_half = RankRange::parse("501..1001").expect("valid 501..1001");
+    assert_eq!(first_half.format(), "1..501");
+    assert_eq!(first_half.required_len(), 500);
+    assert_eq!(second_half.required_len(), 1000);
+
+    for bad in ["0..10", "10..10", "10..5", "1..=5", "1..", "..5", "abc", "1..2..3", "-1..5"] {
+        assert!(RankRange::parse(bad).is_err(), "expected {bad:?} to be rejected");
+    }
+
+    // Verify exact disjoint half-open partition via CLI + load_suite_specs on a ranked list.
+    let tmp = TempDir::new("blaze-corpus-rank-range-").expect("tempdir");
+    let list_path = tmp.path().join("top6.txt");
+    std::fs::write(
+        &list_path,
+        "alpha 1.0.0\nbeta 1.0.0\ngamma 1.0.0\ndelta 1.0.0\nepsilon 1.0.0\nzeta 1.0.0\n",
+    )
+    .expect("write list");
+
+    let args_a = parse_cli_flags(&[
+        "--list".to_owned(),
+        list_path.display().to_string(),
+        "--rank-range".to_owned(),
+        "1..4".to_owned(),
+    ])
+    .expect("parse shard A");
+    let args_b = parse_cli_flags(&[
+        "--list".to_owned(),
+        list_path.display().to_string(),
+        "--rank-range".to_owned(),
+        "4..7".to_owned(),
+    ])
+    .expect("parse shard B");
+
+    let specs_a = load_suite_specs(&args_a, tmp.path(), &[]).expect("load shard A");
+    let specs_b = load_suite_specs(&args_b, tmp.path(), &[]).expect("load shard B");
+    let names_a: Vec<&str> = specs_a.iter().map(|s| s.name.as_str()).collect();
+    let names_b: Vec<&str> = specs_b.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names_a, vec!["alpha", "beta", "gamma"]);
+    assert_eq!(names_b, vec!["delta", "epsilon", "zeta"]);
+
+    // Verify `--source top --rank-range 501..1001` automatically sizes effective_limit to 1000.
+    let top_args = parse_cli_flags(&[
+        "--source".to_owned(),
+        "top".to_owned(),
+        "--rank-range".to_owned(),
+        "501..1001".to_owned(),
+    ])
+    .expect("parse top rank-range");
+    assert_eq!(top_args.effective_limit(), Some(1000));
+
+    // Verify strict JSON parity for rank_range and seed_home.
+    let seed_str = tmp.path().join("prewarmed-seed").display().to_string();
+    let seed_json = json::to_string(&json::text(&seed_str));
+    let json_text = format!(
+        r#"{{
+            "source": "top",
+            "rank_range": "501..1001",
+            "seed_home": {seed_json},
+            "shared_store": false
+        }}"#
+    );
+    let json_val = json::parse(&json_text).expect("json parse");
+    let parsed = input::of::<Args>(&json_val, "").expect("Args parse");
+    assert_eq!(parsed.rank_range, Some(second_half));
+    assert_eq!(parsed.seed_home.as_deref(), Some(Path::new(&seed_str)));
+    assert_eq!(parsed.effective_limit(), Some(1000));
+
+    // --seed-home + --shared-store must fail loudly.
+    let bad_shared = parse_cli_flags(&[
+        "--shared-store".to_owned(),
+        "--seed-home".to_owned(),
+        seed_str,
+    ]);
+    assert!(bad_shared.is_err());
+}
+
+#[test]
+fn seed_home_hardlinks_shelves_with_per_shard_write_isolation() {
+    let tmp = TempDir::new("blaze-corpus-seed-home-").expect("tempdir");
+    let seed_home = tmp.path().join("seed-bhome");
+    let nc_v1 = seed_home.join("native-code-v1");
+    let nc_v2_deps = seed_home.join("native-code-v2").join("deps");
+    let sysroot = seed_home.join(blaze_paths::home::names::NATIVE_SYSROOT).join("k0");
+    let tc_bin = seed_home.join(blaze_paths::home::names::TOOLCHAIN).join("bin");
+    for d in [&nc_v1, &nc_v2_deps, &sysroot, &tc_bin] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    let seed_v1_file = nc_v1.join("std.bin");
+    let seed_v2_file = nc_v2_deps.join("syn.bin");
+    let seed_sysroot_file = sysroot.join("stage_names_exp.bin");
+    let seed_tc_file = tc_bin.join("clang-23");
+    std::fs::write(&seed_v1_file, b"prewarmed-std-v1").expect("write v1");
+    std::fs::write(&seed_v2_file, b"prewarmed-syn-v2").expect("write v2");
+    std::fs::write(&seed_sysroot_file, b"prewarmed-sysroot").expect("write sysroot");
+    std::fs::write(&seed_tc_file, b"clang-binary").expect("write clang");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("clang-23", tc_bin.join("clang")).expect("relative symlink");
+
+    // Also test resolve_seed_blaze_home on both direct BLAZE_HOME and parent-with-.blaze.
+    assert_eq!(resolve_seed_blaze_home(&seed_home).expect("direct"), seed_home);
+    let parent_home = tmp.path().join("parent-home");
+    std::fs::create_dir_all(parent_home.join(".blaze").join("native-code-v1")).expect("nested");
+    assert_eq!(
+        resolve_seed_blaze_home(&parent_home).expect("nested"),
+        parent_home.join(".blaze")
+    );
+
+    let shard0 = tmp.path().join("home-shard-0");
+    let shard1 = tmp.path().join("home-shard-1");
+    let n0 = seed_shard_from_home(&seed_home, &shard0).expect("seed shard 0");
+    let n1 = seed_shard_from_home(&seed_home, &shard1).expect("seed shard 1");
+    assert_eq!(n0, 4);
+    assert_eq!(n1, 4);
+
+    let s0_v1 = shard0.join(".blaze").join("native-code-v1").join("std.bin");
+    let s1_v1 = shard1.join(".blaze").join("native-code-v1").join("std.bin");
+    let s0_v2 = shard0.join(".blaze").join("native-code-v2").join("deps").join("syn.bin");
+    let s1_tc = shard1.join(".blaze").join("toolchain").join("bin").join("clang-23");
+    assert_eq!(std::fs::read(&s0_v1).expect("read s0"), b"prewarmed-std-v1");
+    assert_eq!(std::fs::read(&s0_v2).expect("read s0 v2"), b"prewarmed-syn-v2");
+    assert_eq!(std::fs::read(&s1_tc).expect("read s1 tc"), b"clang-binary");
+
+    // Verify true hardlinks (shared inode, link count == 3) on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m_seed = std::fs::metadata(&seed_v1_file).expect("meta seed");
+        let m_s0 = std::fs::metadata(&s0_v1).expect("meta s0");
+        let m_s1 = std::fs::metadata(&s1_v1).expect("meta s1");
+        assert_eq!(m_seed.ino(), m_s0.ino());
+        assert_eq!(m_seed.ino(), m_s1.ino());
+        assert_eq!(m_seed.nlink(), 3);
+        let link_target =
+            std::fs::read_link(shard0.join(".blaze").join("toolchain").join("bin").join("clang"))
+                .expect("read_link");
+        assert_eq!(link_target, Path::new("clang-23"));
+    }
+
+    // Per-shard write isolation:
+    // (a) A newly created file in shard 0 must not leak into seed_home or shard 1.
+    let s0_new = shard0.join(".blaze").join("native-code-v1").join("only-shard-0.bin");
+    std::fs::write(&s0_new, b"shard-0-only").expect("write new file in shard 0");
+    assert!(!seed_home.join("native-code-v1").join("only-shard-0.bin").exists());
+    assert!(!shard1.join(".blaze").join("native-code-v1").join("only-shard-0.bin").exists());
+
+    // (b) Atomic temp+rename replacement in shard 0 must leave seed_home and shard 1 untouched.
+    let s0_tmp = shard0.join(".blaze").join("native-code-v1").join("std.bin.tmp");
+    std::fs::write(&s0_tmp, b"shard-0-replaced").expect("write tmp");
+    std::fs::rename(&s0_tmp, &s0_v1).expect("atomic rename");
+    assert_eq!(std::fs::read(&s0_v1).expect("read replaced"), b"shard-0-replaced");
+    assert_eq!(std::fs::read(&seed_v1_file).expect("seed intact"), b"prewarmed-std-v1");
+    assert_eq!(std::fs::read(&s1_v1).expect("shard 1 intact"), b"prewarmed-std-v1");
+
+    // (c) Deleting a file in shard 0 leaves seed_home and shard 1 intact.
+    std::fs::remove_file(&s0_v2).expect("remove in shard 0");
+    assert!(seed_v2_file.is_file());
+    assert!(shard1.join(".blaze").join("native-code-v2").join("deps").join("syn.bin").is_file());
+}
+
+#[test]
+fn merge_reports_combines_disjoint_shards_and_rejects_duplicates() {
+    let tmp = TempDir::new("blaze-corpus-merge-").expect("tempdir");
+    let row_a = CrateResult {
+        name: "serde".to_owned(),
+        version: "1.0.219".to_owned(),
+        status: Status::Ok,
+        exit_code: 0,
+        wall_ms: 150,
+        warm_ms: None,
+        rss_bytes: 12_000_000,
+        first_error: String::new(),
+        signature: "ok".to_owned(),
+    };
+    let row_b = CrateResult {
+        name: "tokio".to_owned(),
+        version: "1.44.0".to_owned(),
+        status: Status::CompileErr,
+        exit_code: 1,
+        wall_ms: 420,
+        warm_ms: None,
+        rss_bytes: 40_000_000,
+        first_error: "error[E0277]: missing trait".to_owned(),
+        signature: "error[E0277]: missing trait".to_owned(),
+    };
+
+    let meta_a = ReportMeta {
+        blaze_version: "blaze 0.20261215".to_owned(),
+        source: Source::Top,
+        kind: Kind::Check,
+        mode: Mode::Auto,
+        jobs: 8,
+        blaze_workers: 2,
+        store_shards: 8,
+        timeout_secs: 60,
+        total_target: 1,
+        resumed_count: 0,
+        total_wall_ms: 12_000,
+        peak_tmpfs_bytes: 2_000_000,
+        gc_runs: 1,
+        halted_reason: None,
+    };
+    let meta_b = ReportMeta {
+        total_wall_ms: 15_500,
+        peak_tmpfs_bytes: 3_500_000,
+        gc_runs: 2,
+        ..meta_a.clone()
+    };
+    let render_args = Args::default();
+    let rep_a = tmp.path().join("shard-a.json");
+    let rep_b = tmp.path().join("shard-b.json");
+    std::fs::write(&rep_a, render_json_report(&[row_a.clone()], &meta_a, &render_args, None))
+        .expect("write rep_a");
+    std::fs::write(&rep_b, render_json_report(&[row_b.clone()], &meta_b, &render_args, None))
+        .expect("write rep_b");
+
+    let parsed_cli = parse_merge_reports_flags(&[
+        rep_a.display().to_string(),
+        rep_b.display().to_string(),
+        "--report".to_owned(),
+        tmp.path().join("merged.md").display().to_string(),
+        "--json-report".to_owned(),
+        tmp.path().join("merged.json").display().to_string(),
+    ])
+    .expect("parse merge-reports flags");
+    assert_eq!(parsed_cli.inputs.len(), 2);
+
+    let (merged, merged_meta) = merge_report_files(&parsed_cli.inputs).expect("merge JSON reports");
+    assert_eq!(merged, vec![row_a.clone(), row_b.clone()]);
+    assert_eq!(merged_meta.total_target, 2);
+    assert_eq!(merged_meta.total_wall_ms, 15_500);
+    assert_eq!(merged_meta.peak_tmpfs_bytes, 3_500_000);
+    assert_eq!(merged_meta.gc_runs, 3);
+
+    // Duplicate crate across overlapping shards must be refused loudly.
+    assert!(merge_report_files(&[rep_a.clone(), rep_a]).is_err());
+
+    // Pure JSONL checkpoint merge also works seamlessly.
+    let ckpt_a = tmp.path().join("a.jsonl");
+    let ckpt_b = tmp.path().join("b.jsonl");
+    append_checkpoint(&ckpt_a, &row_a).expect("ckpt a");
+    append_checkpoint(&ckpt_b, &row_b).expect("ckpt b");
+    let (merged_jsonl, _) = merge_report_files(&[ckpt_a, ckpt_b]).expect("merge JSONL");
+    assert_eq!(merged_jsonl, vec![row_a, row_b]);
 }
