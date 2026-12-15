@@ -529,6 +529,13 @@ pub(crate) fn record_dep_probes(rows: &mut Rows<'_>, id: ContentId) {
 }
 
 impl LeafKind {
+    /// Exactly the observations served by SourceTree::follow_leaf. Native scripts
+    /// read a separately projected, writable directory, even on GitHub runs.
+    pub(crate) fn in_snapshot(self, path: &str) -> bool {
+        matches!(self, Self::Slot | Self::Manifest | Self::MacroFile | Self::Listing)
+            && !path.starts_with('/') && split_above(path).is_none()
+    }
+
     /// A row a build script's read made: followed by engine_script_reads.rs `now`, read by a
     /// `Given` cell and never by the layout.
     pub fn by_script(self) -> bool {
@@ -563,7 +570,6 @@ pub const POST_GRAPH_MACRO: u8 = 32;
 pub const ROOT_MARKS: u8 = 64;
 /// The `mod x;` slot was found at a `.bl` file (`x.bl`, or `x/mod.bl` when combined with [`AT_MOD_RS`]).
 pub const AT_BL: u8 = 128;
-const FLAGS: u8 = MODULE | AT_MOD_RS | ABSENT | BOTH | DIRECT_PATH | POST_GRAPH_MACRO | ROOT_MARKS | AT_BL;
 
 /// One row: what was read (or probed) at a path, and how it was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1387,6 +1393,8 @@ fn home_listing_now(
     frame: &Frame,
 ) -> Result<(u8, Option<Stamp>, ContentId), CliError> {
     let Some(home) = home else { return Ok((ABSENT, None, ContentId([0; 32]))) };
+    // The virtual checkout cannot answer questions about the user's module store.
+    let _checkout = crate::source_tree::ActiveSourceTreeGuard::enter(None);
     Ok(match dir_stamp(cx, home, stamps, plant, dir)? {
         None => (ABSENT, None, ContentId([0; 32])),
         Some(Some(stamp)) if old.is_some_and(|old| old.stamp == Some(stamp) && !old.absent()) => (0, Some(stamp), old.expect("matched above").id),
@@ -1440,11 +1448,11 @@ pub trait Walk {
 pub enum LookPlant {
     None,
     /// A file's look proves it by its length alone: its times, inode and device unread.
-    #[cfg_attr(not(test), allow(dead_code, reason = "planted by the looks' test alone (`TimesIgnored`)"))]
+    #[cfg(test)]
     TimesIgnored,
     /// A look proves a row with its device unread: a file replaced by one on another mount
     /// with the same inode number, length and times is missed.
-    #[cfg_attr(not(test), allow(dead_code, reason = "planted by the looks' test alone (`DevIgnored`)"))]
+    #[cfg(test)]
     DevIgnored,
 }
 
@@ -1456,8 +1464,10 @@ impl Walk for Batched {
 }
 
 /// Each row statted one by one, as before 2026-11-21: the control.
+#[cfg(test)]
 pub enum Serial {}
 
+#[cfg(test)]
 impl Walk for Serial {
     const BATCHED: bool = false;
 }
@@ -1576,7 +1586,7 @@ impl<'f> Looked<'f> {
                         wanted.push((mod_bl, row, 3));
                     }
                 }
-                LeafKind::Manifest | LeafKind::MacroFile => wanted.push((path, row, 0)),
+                LeafKind::Manifest | LeafKind::MacroFile if split_above(path).is_none() => wanted.push((path, row, 0)),
                 // The checkout's root is listed again whatever its stamp (`dir_stamp`).
                 LeafKind::Listing | LeafKind::MacroFolder if !path.is_empty() => wanted.push((path, row, 0)),
                 LeafKind::ScriptFile
@@ -1775,8 +1785,13 @@ impl<'f> Looked<'f> {
         let proved = |which: usize, dir: bool| match (old.stamp, self.look(i, which)) {
             (Some(stamp), Some(look)) => match W::PLANT {
                 LookPlant::None => stamps.look_proves(stamp, look, dir),
-                LookPlant::TimesIgnored if !dir => look.kind == bstd::fs::EntryKind::File && look.len == stamp.len,
-                LookPlant::TimesIgnored => stamps.look_proves(stamp, look, dir),
+                #[cfg(test)]
+                LookPlant::TimesIgnored => if dir {
+                    stamps.look_proves(stamp, look, dir)
+                } else {
+                    look.kind == bstd::fs::EntryKind::File && look.len == stamp.len
+                },
+                #[cfg(test)]
                 LookPlant::DevIgnored => stamps.look_proves(stamp, &bstd::fs::Look { dev: stamp.dev, ..*look }, dir),
             },
             _ => false,
@@ -1853,7 +1868,7 @@ pub struct Followed<'f> {
     pub was: Vec<(u8, ContentId), &'f Frame>,
     /// A manifest or a listing moved: the layout is read again.
     pub layout_moved: bool,
-    /// What the batched looks did ([`Walk`]); all zero under [`Serial`].
+    /// What the batched looks did ([`Walk`]); all zero under the serial control.
     pub looks: LookCounts,
 }
 
@@ -1884,12 +1899,12 @@ impl<S: Stamps> Follow<S> {
     }
 
     /// [`Follow::follow_marked`] by the walk `W` ([`Batched`] or the control [`Serial`]).
-    #[cfg_attr(not(test), allow(dead_code, reason = "the walks' test (tests/sweep_looks_tests.rs) asks each walk by name"))]
+    #[cfg(test)]
     pub(crate) fn follow_marked_by<'f, W: Walk>(&self, cx: &Cx, root: &Dir<ReadWrite>, home: Option<&Dir<ReadWrite>>, last: &Leaves<'_>, marked: Option<&[bool]>, frame: &'f Frame) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by::<W>(cx, root, home, last, marked, None, frame)
+        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, None, None, None, None, frame)
     }
 
-    /// [`Follow::follow_served_by`] with the batched looks.
+    /// Follow the script's served tree with batched looks.
     pub(crate) fn follow_served<'f>(
         &self,
         cx: &Cx,
@@ -1949,20 +1964,6 @@ impl<S: Stamps> Follow<S> {
     /// here as any other. Each served row's ask is bracketed by two events in a span naming its
     /// kind, so the profile says what the served reads cost.
     #[expect(clippy::too_many_arguments, reason = "sweep follow: each input one capability or proof")]
-    pub(crate) fn follow_served_by<'f, W: Walk>(
-        &self,
-        cx: &Cx,
-        root: &Dir<ReadWrite>,
-        home: Option<&Dir<ReadWrite>>,
-        last: &Leaves<'_>,
-        marked: Option<&[bool]>,
-        served: Option<&mut crate::engine_script_reads::CheckoutSweep<'_, '_>>,
-        frame: &'f Frame,
-    ) -> Result<(Followed<'f>, u32), CliError> {
-        self.follow_served_by_with_sdk::<W>(cx, root, home, None, last, marked, served, None, None, None, frame)
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "sweep follow: each input one capability or proof")]
     fn follow_served_by_with_sdk<'f, W: Walk>(
         &self,
         cx: &Cx,
@@ -1997,23 +1998,51 @@ impl<S: Stamps> Follow<S> {
         // The `MacroFiles` rows, decided after the loop: their files' and folders' rows come
         // after them in the table's (kind, path) order.
         let mut crates: Vec<usize, &Frame> = Vec::new_in(frame);
-        let unmarked = |i: usize| marked.is_some_and(|marked| !marked.get(i).copied().unwrap_or(true));
+        if marked.is_some_and(|marks| marks.len() != last.len()) {
+            return Err(CliError::Text { what: "sweep journal marks do not match the leaf table length" });
+        }
+        let unmarked = |i: usize| marked.is_some_and(|marks| !marks[i]);
         let active_source_tree = crate::source_tree::active_source_tree();
-        // Remote Git packs and generated sources serve checkout paths in memory.
-        let skip_disk_looks = active_source_tree
-            .as_ref()
-            .is_some_and(|t| !t.has_disk_backing());
+        let snapshot = active_source_tree.as_deref().filter(|tree| !tree.has_disk_backing());
+        let initial_root = snapshot.map(crate::source_tree::SourceTree::workspace_lthash);
+        let same_tree = self.plant == Plant::None && initial_root.as_ref().is_some_and(|root| last.matches_root(root));
+        let from_virtual = last.has_snapshot();
+        // A clean journal needs no per-row look index. On a virtual checkout
+        // batch only native script paths, never the PACK-backed sources.
+        let needs_look = |i| !unmarked(i) && (snapshot.is_none()
+            || (served.is_some() && last.row(i).kind.by_script()));
         // The rows' paths in one batch a folder, first (the module's "batched looks").
-        let mut looked = match !skip_disk_looks && W::BATCHED && self.plant == Plant::None && self.stamps.proves_by_looks() {
-            true => Looked::of_with_workers(&cx, root, last, |i| !unmarked(i), workers, frame)?,
+        let mut looked = match W::BATCHED && self.plant == Plant::None && self.stamps.proves_by_looks()
+            && (0..last.len()).any(needs_look) {
+            true => Looked::of_with_workers(&cx, root, last, needs_look, workers, frame)?,
             false => Looked::none(frame),
         };
         for i in 0..last.len() {
-            let old = last.row(i);
+            let mut old = last.row(i);
             let path = last.path(i);
             let old_state = old.state();
             let fact_file = old.kind == LeafKind::ScriptFile && path.starts_with(FACT_MOUNT);
-            if unmarked(i) && !fact_file && !matches!(old.kind, LeafKind::MacroFiles | LeafKind::DepProbes) {
+            let covered = old.kind.in_snapshot(path);
+            let script_path = matches!(old.kind, LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat) && !fact_file;
+            let virtual_rows = snapshot.is_some() || from_virtual;
+            if virtual_rows && !same_tree && (covered || script_path) && unmarked(i) {
+                // dirty_rows only visits marked slots. Never report success
+                // for an edit it would omit after a concurrent root change.
+                return Err(CliError::Text { what: "source tree changed after journal marking, retry the sweep" });
+            }
+            if from_virtual && snapshot.is_none() && (covered || old.kind == LeafKind::MacroFolder) {
+                // A synthetic stamp (or a supplied overlay stamp) proves nothing on disk.
+                old.stamp = None;
+            }
+            if virtual_rows && !same_tree && script_path {
+                old.stamp = None;
+            }
+            let reuse = if virtual_rows && covered {
+                same_tree
+            } else {
+                unmarked(i) && !fact_file && !matches!(old.kind, LeafKind::MacroFiles | LeafKind::DepProbes)
+            };
+            if reuse {
                 now.push(old.kind, old.flags, path, old.stamp, old.id);
                 was.push(old_state);
                 continue;
@@ -2021,7 +2050,7 @@ impl<S: Stamps> Follow<S> {
             if old.kind != LeafKind::MacroFiles {
                 statted = statted.saturating_add(1);
             }
-            if let Some(tree) = active_source_tree.as_ref()
+            if let Some(tree) = snapshot
                 && self.plant == Plant::None
                 && let crate::source_tree::Lookup::Hit((flags, stamp, id)) =
                     tree.follow_leaf(old.kind, old.flags, path, frame)
@@ -2087,9 +2116,12 @@ impl<S: Stamps> Follow<S> {
                     // A crate's own folder is the one its `MacroFiles` row names: those rows
                     // come first in the table's (kind, path) order, so all are in `crates` here.
                     let post_graph = old.flags & POST_GRAPH_MACRO;
-                    let own = crates.iter().any(|&at| last.path(at) == path);
+                    let own = crates.binary_search_by(|&at| last.path(at).cmp(path)).is_ok();
                     let place = if own { blaze_build_script::served::InPackage::Root } else { blaze_build_script::served::InPackage::Beneath };
-                    let (flags, stamp, id) = crate::macro_files::folder_now(&cx, root, &self.stamps, self.plant, path, place, Some(&old), frame)?;
+                    // A virtual directory's synthetic inode hashes only its
+                    // path, so it cannot vouch for the package listing.
+                    let prior = snapshot.is_none().then_some(&old);
+                    let (flags, stamp, id) = crate::macro_files::folder_now(&cx, root, &self.stamps, self.plant, path, place, prior, frame)?;
                     (flags | post_graph, stamp, id)
                 }
                 LeafKind::DepProbes => {
@@ -2105,8 +2137,8 @@ impl<S: Stamps> Follow<S> {
                 }
                 LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => {
                     let kind = crate::engine_script_reads::ReadKind::of_leaf(old.kind).ok_or_else(|| CliError::Text { what: "a script read's leaf row has no read kind (sweep.rs `follow_served`)" })?;
-                    match served.as_deref_mut() {
-                        Some(checkout) => {
+                    match (served.as_deref_mut(), snapshot, kind) {
+                        (Some(checkout), _, _) => {
                             // The served tree's reads go around the effect layer (std paths,
                             // a git status's walk): timed by the two events, not by a wait.
                             let asked = cx.span(match old.kind {
@@ -2164,7 +2196,30 @@ impl<S: Stamps> Follow<S> {
                                 (flags, stamp, id)
                             }
                         }
-                        None => crate::engine_script_reads::now(&cx, root, &self.stamps, self.plant, kind, path, Some((old.stamp, old.id)), frame)?,
+                        (None, Some(tree), crate::engine_script_reads::ReadKind::Listing) if split_above(path).is_none() =>
+                        {
+                            // The simulated reader lists the disk directory,
+                            // which may be an empty anchor for this checkout.
+                            let id = match tree.list_dir(path) {
+                                crate::source_tree::Lookup::Hit(Some(entries)) =>
+                                    blaze_proc_macro::script_sandbox::listing_answer(entries.iter().map(|(name, dir)| (name.as_bytes(), *dir))),
+                                crate::source_tree::Lookup::Hit(None) => {
+                                    if stat_checkout_entry(&cx, root, path)?.is_some() {
+                                        crate::engine_script_reads::NOT_A_FOLDER
+                                    } else {
+                                        crate::engine_script_reads::NONE
+                                    }
+                                }
+                                crate::source_tree::Lookup::Miss => return Err(CliError::Text { what: "virtual checkout missed a script directory" }),
+                            };
+                            (0, None, id)
+                        }
+                        (None, _, _) => {
+                            // A simulated read may consult the live overlay. Its
+                            // directory inode is path-derived, not a listing proof.
+                            let prior = (snapshot.is_none() && !from_virtual).then_some((old.stamp, old.id));
+                            crate::engine_script_reads::now(&cx, root, &self.stamps, self.plant, kind, path, prior, frame)?
+                        }
                     }
                 }
             };
@@ -2180,9 +2235,35 @@ impl<S: Stamps> Follow<S> {
         // (zeros) until then. Post-graph macro closure rows (`POST_GRAPH_MACRO`) are excluded
         // from `units_source` and therefore do not set `layout_moved` so `Stood` graph read-back
         // still succeeds and only the affected `MacroModule` task updates.
+        // The singleton check is linear. With multiple (possibly nested)
+        // crates, index changed paths once instead of rescanning every row
+        // for each crate. The table orders folders by path within their kind.
+        let mut changed = Vec::new_in(frame);
+        let mut folders = Vec::new_in(frame);
+        if crates.len() > 1 {
+            for (i, leaf) in now.rows.iter().enumerate() {
+                if leaf.kind == LeafKind::MacroFolder {
+                    folders.push(last.path(i));
+                }
+                if matches!(leaf.kind, LeafKind::MacroFolder | LeafKind::MacroFile) && leaf.state() != was[i] {
+                    changed.push(last.path(i));
+                }
+            }
+            changed.sort_unstable();
+        }
         for &i in crates.iter() {
-            let Some(row) = now.rows.get(i) else { continue };
-            let stands = crate::macro_files::proven(&now, &was, now.path(row));
+            let dir = last.path(i);
+            let stands = if crates.len() == 1 {
+                crate::macro_files::proven(&now, &was, dir)
+            } else {
+                // Search for "dir/" separately: "dir-other" sorts between
+                // the directory itself and its first descendant.
+                let prefix = dir.bytes().chain(core::iter::once(b'/'));
+                let at = changed.partition_point(|path| path.bytes().lt(prefix.clone()));
+                let beneath = changed.get(at).is_some_and(|path| path.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/')));
+                let moved = if dir.is_empty() { !changed.is_empty() } else { changed.binary_search(&dir).is_ok() || beneath };
+                folders.binary_search(&dir).is_ok() && !moved
+            };
             if !stands && let Some(row) = now.rows.get_mut(i) {
                 let post_graph = row.flags & POST_GRAPH_MACRO;
                 row.flags = post_graph;
@@ -2191,6 +2272,11 @@ impl<S: Stamps> Follow<S> {
                     layout_moved = true;
                 }
             }
+        }
+        if let (Some(tree), Some(root)) = (snapshot, initial_root)
+            && tree.workspace_lthash() != root
+        {
+            return Err(CliError::Text { what: "source tree changed during the sweep, retry the sweep" });
         }
         Ok((Followed { now, was, layout_moved, looks: looked.counts }, statted))
     }
@@ -2230,12 +2316,14 @@ const LEAVES: &str = match core::str::from_utf8(LEAVES_BUF.split_at(LEAVES_LEN).
 /// What the last answer read, as rows read in place:
 ///
 /// ```text
-/// "BCL6" | rows u32 | name bytes u32 | 0 u32
+/// "BCL8" | rows u32 | name bytes u32 | snapshot u32 (0 disk, 1 proven, 2 unproven virtual)
 /// names: the paths' bytes, then rows x end u32
 /// rows:  rows x (kind u8, flags u8, 0 u16, stamp [40], digest [32])   sorted by (kind, path)
+/// snapshot: workspace LtHash checksum [32] if proven, zeros [32] if unproven, absent on disk
 /// ```
 ///
-/// A stamp of zeros is none (an inode of 0 proves nothing). BCL6 had no `ScriptFile`,
+/// A stamp of zeros is none (an inode of 0 proves nothing). BCL7 had no snapshot
+/// proof. BCL6 had no `ScriptFile`,
 /// `ScriptListing` and `ScriptStat` kinds (a member build script's reads of the checkout,
 /// engine_script_reads.rs). BCL5 had no `MacroFile` and
 /// `MacroFolder` kinds (member-macro-stamp-1: a member proc-macro crate's files and folders, each
@@ -2243,7 +2331,13 @@ const LEAVES: &str = match core::str::from_utf8(LEAVES_BUF.split_at(LEAVES_LEN).
 /// (member-macro-module-2: a member proc-macro crate's files, whole). BCL3 was the whole checkout's tree
 /// (directories and files), the walk this replaces; BCL2 a row a file with its whole path; BCL1
 /// had no stamp: each an older form, reported and rebuilt.
-pub(crate) const LEAVES_MAGIC: &[u8; 4] = b"BCL7";
+pub(crate) const LEAVES_MAGIC: &[u8; 4] = b"BCL8";
+
+// A sealed virtual table adds the checksum of the verified workspace root
+// after the rows. The trailer deliberately fails
+// engine_answer::encode_leaves_fast's fixed-length check:
+// a patched table must be certified again, never inherit the old root.
+const SNAPSHOT_BYTES: usize = 32;
 
 const HEADER: usize = 16;
 const ROW: usize = 4 + Stamp::BYTES + 32;
@@ -2284,13 +2378,23 @@ impl<'f> Leaves<'f> {
         }
         let (rows, name_bytes) = (word(bytes, 4), word(bytes, 8) as usize);
         let names = HEADER;
+        // Bound both columns before multiplying or adding untrusted counts,
+        // including on 32-bit readers.
+        if name_bytes > bytes.len() - names || rows as usize > (bytes.len() - names - name_bytes) / (4 + ROW) {
+            return Err(refuse(bytes.len(), WireWhy::Short));
+        }
         let ends = names + name_bytes;
         let row_at = ends + 4 * rows as usize;
         let end = row_at + ROW * rows as usize;
-        match bytes.len().cmp(&end) {
-            core::cmp::Ordering::Less => return Err(refuse(bytes.len(), WireWhy::Short)),
-            core::cmp::Ordering::Greater => return Err(refuse(end, WireWhy::Trailing)),
-            core::cmp::Ordering::Equal => {}
+        // A missing or torn optional proof is a full follow. The rows
+        // themselves must still be present and well formed.
+        let trailer = match word(bytes, 12) {
+            0 => 0,
+            1 | 2 => SNAPSHOT_BYTES,
+            bad => return Err(refuse(12, WireWhy::Count(bad))),
+        };
+        if bytes.len() - end > trailer {
+            return Err(refuse(end, WireWhy::Trailing));
         }
         let leaves = Leaves { bytes, rows, names, ends, row_at };
         let mut start = 0;
@@ -2307,18 +2411,47 @@ impl<'f> Leaves<'f> {
             if bytes[at] > LeafKind::DepProbes as u8 {
                 return Err(refuse(at, WireWhy::Tag(bytes[at])));
             }
-            if bytes[at + 1] & !FLAGS != 0 {
+            // All eight bits are in use across the table, but never on one
+            // kind. In particular a slot must not masquerade as a script read.
+            let allowed = match leaves.row(k).kind {
+                LeafKind::Slot => MODULE | AT_MOD_RS | AT_BL | ABSENT | BOTH,
+                LeafKind::Manifest => ABSENT | ROOT_MARKS,
+                LeafKind::Listing | LeafKind::HomeListing => ABSENT,
+                LeafKind::MacroFiles | LeafKind::MacroFile | LeafKind::MacroFolder => ABSENT | POST_GRAPH_MACRO,
+                LeafKind::ScriptFile | LeafKind::ScriptListing | LeafKind::ScriptStat | LeafKind::ScriptGit => DIRECT_PATH,
+                LeafKind::DepProbes => POST_GRAPH_MACRO,
+            };
+            if bytes[at + 1] & !allowed != 0 {
                 return Err(refuse(at + 1, WireWhy::Tag(bytes[at + 1])));
+            }
+            if bytes[at + 2..at + 4] != [0, 0] {
+                return Err(refuse(at + 2, WireWhy::Pad));
             }
             if k > 0 && (bytes[at - ROW], leaves.path_bytes(k - 1)) >= (bytes[at], leaves.path_bytes(k)) {
                 return Err(refuse(at, WireWhy::Unsorted));
             }
+        }
+        if start != name_bytes {
+            return Err(refuse(names + start, WireWhy::Trailing));
         }
         Ok(leaves)
     }
 
     pub fn len(&self) -> usize {
         self.rows as usize
+    }
+
+    pub(crate) fn has_snapshot(&self) -> bool {
+        !self.bytes.is_empty() && word(self.bytes, 12) != 0
+    }
+
+    pub(crate) fn matches_tree(&self, tree: &crate::source_tree::SourceTree) -> bool {
+        !tree.has_disk_backing() && self.matches_root(&tree.workspace_lthash())
+    }
+
+    fn matches_root(&self, root: &crate::source_tree::LtHash) -> bool {
+        !self.bytes.is_empty() && word(self.bytes, 12) == 1
+            && self.bytes[self.row_at + self.len() * ROW..] == root.checksum()
     }
 
     fn path_bytes(&self, k: usize) -> &'f [u8] {
@@ -2359,8 +2492,10 @@ impl<'f> Leaves<'f> {
 
     /// The table of `rows`: sorted by (kind, path), one row a path of a kind (the last pushed).
     pub fn bytes_in<'g>(rows: &Rows<'_>, frame: &'g Frame) -> Result<Vec<u8, &'g Frame>, CliError> {
+        let too_big = |_| CliError::Text { what: "a leaf table past 4 GiB" };
+        let count = u32::try_from(rows.rows.len()).map_err(too_big)?;
         let mut order: Vec<u32, &Frame> = Vec::with_capacity_in(rows.rows.len(), frame);
-        order.extend((0..rows.rows.len() as u32).rev());
+        order.extend((0..count).rev());
         // Stable, from the last pushed: the dedup below keeps a path's newest row.
         order.sort_by(|a, b| {
             let (a, b) = (&rows.rows[*a as usize], &rows.rows[*b as usize]);
@@ -2370,13 +2505,42 @@ impl<'f> Leaves<'f> {
             let (a, b) = (&rows.rows[*a as usize], &rows.rows[*b as usize]);
             (a.kind, rows.path(a)) == (b.kind, rows.path(b))
         });
-        let too_big = |_| CliError::Text { what: "a leaf table past 4 GiB" };
-        let name_bytes: usize = order.iter().map(|r| rows.path(&rows.rows[*r as usize]).len()).sum();
-        let mut bytes = Vec::with_capacity_in(HEADER + name_bytes + (4 + ROW) * order.len(), frame);
+        let name_bytes = order.iter().try_fold(0usize, |size, &index| {
+            size.checked_add(rows.path(&rows.rows[index as usize]).len())
+        }).ok_or(CliError::Text { what: "leaf name column size overflow" })?;
+        let name_count = u32::try_from(name_bytes).map_err(too_big)?;
+        // Rows may come from another answer or precede an overlay edit. Certify
+        // each covered observation at seal time, including absent alternatives.
+        // The root commits to paths and contents, never the anchor's spelling.
+        let snapshot = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
+        let marker = snapshot.as_ref().and_then(|tree| {
+            let root = tree.workspace_lthash();
+            for &index in order.iter() {
+                let leaf = &rows.rows[index as usize];
+                let path = rows.path(leaf);
+                if !leaf.kind.in_snapshot(path) {
+                    continue;
+                }
+                match tree.follow_leaf(leaf.kind, leaf.flags, path, frame) {
+                    crate::source_tree::Lookup::Hit((flags, _, id)) if flags == leaf.flags && id == leaf.id => {}
+                    crate::source_tree::Lookup::Hit(_) | crate::source_tree::Lookup::Miss => return None,
+                }
+            }
+            (root == tree.workspace_lthash()).then(|| root.checksum())
+        });
+        // An unproven virtual table still cannot be vouched for by a quiet
+        // disk journal after a checkout switch. Retain its provenance.
+        let tag = if marker.is_some() { 1u32 } else if snapshot.is_some() { 2 } else { 0 };
+        let trailer = if snapshot.is_some() { SNAPSHOT_BYTES } else { 0 };
+        let size = order.len().checked_mul(4 + ROW)
+            .and_then(|n| n.checked_add(HEADER + trailer))
+            .and_then(|n| n.checked_add(name_bytes))
+            .ok_or(CliError::Text { what: "leaf table size overflow" })?;
+        let mut bytes = Vec::with_capacity_in(size, frame);
         bytes.extend_from_slice(LEAVES_MAGIC);
         bytes.extend_from_slice(&u32::try_from(order.len()).map_err(too_big)?.to_le_bytes());
-        bytes.extend_from_slice(&u32::try_from(name_bytes).map_err(too_big)?.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&name_count.to_le_bytes());
+        bytes.extend_from_slice(&tag.to_le_bytes());
         for r in order.iter() {
             bytes.extend_from_slice(rows.path(&rows.rows[*r as usize]).as_bytes());
         }
@@ -2390,6 +2554,9 @@ impl<'f> Leaves<'f> {
             bytes.extend_from_slice(&[leaf.kind as u8, leaf.flags, 0, 0]);
             leaf.stamp.unwrap_or(Stamp { len: 0, mtime_ns: 0, ctime_ns: 0, ino: 0, dev: 0 }).put(&mut bytes);
             bytes.extend_from_slice(&leaf.id.0);
+        }
+        if snapshot.is_some() {
+            bytes.extend_from_slice(&marker.unwrap_or([0; SNAPSHOT_BYTES]));
         }
         Ok(bytes)
     }
@@ -2443,6 +2610,140 @@ mod tests {
     use super::*;
 
     const TICK: u64 = 1_000;
+
+    #[test]
+    fn only_a_matching_snapshot_skips_every_source_probe() {
+        use crate::source_tree::{ActiveSourceTreeGuard, SourceTree};
+        use blaze_git::ObjectKind;
+        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
+        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree};
+        use blaze_own::AVec;
+        let io = Io::simulated(SimWorld::new(8, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
+        let frame = cx.frame();
+        let root = io.need_fs().expect("fs").root();
+        let clock = io.need_clock().expect("clock");
+        let follow = Follow { stamps: FromMeta::now(&clock), plant: Plant::None };
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut store = MemStore::new(alloc);
+        let path = "main.rs";
+        let original = b"fn main() {}";
+        let blob = store.write_object(ObjectKind::Blob, original).expect("blob");
+        let mut scratch = AVec::new_in(alloc);
+        let entries = [TreeBuildEntry { mode: 0o100644, name: path.as_bytes(), oid: blob }];
+        encode_tree(&entries, alloc, &mut scratch).expect("tree");
+        let oid = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("root");
+        let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
+        encode_commit(oid, &[], author, author, "demo", &mut scratch);
+        let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
+        let mut pack = AVec::new_in(alloc);
+        write_pack_from_store(&store, &[sha, oid, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
+        let imported = SourceTree::open_or_import_remote_pack(sha, pack.as_slice(), heap).expect("import");
+        let record = imported.encode_verified();
+        let tree = std::sync::Arc::new(SourceTree::open_verified(sha, &record, heap).expect("verify"));
+        let guard = ActiveSourceTreeGuard::enter(Some(tree.clone()));
+        let mut rows = Rows::new_in(frame);
+        rows.push(LeafKind::Slot, 0, path, None, ContentId::of(FILE_DOMAIN, original));
+        rows.push(LeafKind::Slot, MODULE | ABSENT, "src/missing.rs", None, ContentId([0; 32]));
+        let bytes = Leaves::bytes_in(&rows, frame).expect("seal");
+        let (last, _) = Leaves::of(&bytes).expect("open");
+        let journal = crate::journal_sweep::Taken::direct_sweep(&clock, frame);
+        let marked = journal.marked(&last, frame).expect("marks");
+        assert_eq!(marked.as_slice(), &[false, false]);
+        assert!(matches!(follow.follow_marked(&cx, &root, None, &last, Some(&[false]), frame), Err(CliError::Text { .. })));
+        let before = tree.stats_snapshot();
+        let (warm, count) = follow.follow_marked(&cx, &root, None, &last, None, frame).expect("warm");
+        assert_eq!((count, warm.looks.asked), (0, 0));
+        assert_eq!(tree.stats_snapshot(), before, "even in-memory per-file probes were skipped");
+
+        let mut damaged = bytes.to_vec();
+        *damaged.last_mut().expect("marker") ^= 1;
+        for raw in [&bytes[..bytes.len() - SNAPSHOT_BYTES], &bytes[..bytes.len() - 1], damaged.as_slice()] {
+            let (unproved, _) = Leaves::of(raw).expect("intact rows");
+            let (_, count) = follow.follow_marked(&cx, &root, None, &unproved, None, frame).expect("verify");
+            assert_eq!(count, 2);
+        }
+        assert!(tree.stats_snapshot().stat_calls_avoided > before.stat_calls_avoided);
+        tree.apply_workspace_edit(path, b"fn main(){ }", None).expect("edit");
+        assert!(matches!(follow.follow_marked(&cx, &root, None, &last, Some(marked.as_slice()), frame), Err(CliError::Text { .. })));
+        let dirty = journal.marked(&last, frame).expect("updated marks");
+        assert_eq!(dirty.as_slice(), &[true, true]);
+        let (edited, count) = follow.follow_marked(&cx, &root, None, &last, Some(dirty.as_slice()), frame).expect("changed");
+        assert_eq!(count, 2);
+        assert!(edited.changed(0));
+        let stale = Leaves::bytes_in(&rows, frame).expect("reseal");
+        let (unproven, _) = Leaves::of(&stale).expect("stale rows");
+        assert!(unproven.has_snapshot());
+        assert!(!unproven.matches_tree(&tree));
+
+        drop(guard);
+        let (disk, count) = follow.follow_marked(&cx, &root, None, &last, None, frame).expect("disk");
+        assert_eq!(count, 2);
+        assert!(disk.changed(0), "an empty disk checkout cannot inherit a snapshot");
+    }
+
+    #[test]
+    fn macro_folder_changes_reach_nested_owners_but_not_similar_prefixes() {
+        use crate::source_tree::{ActiveSourceTreeGuard, SourceTree};
+        use blaze_build_script::served::InPackage;
+        let io = Io::simulated(SimWorld::new(10, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
+        let frame = cx.frame();
+        let root = io.need_fs().expect("fs").root();
+        let tree = std::sync::Arc::new(SourceTree::new_virtual(blaze_own::testing::heap()));
+        let _guard = ActiveSourceTreeGuard::enter(Some(tree.clone()));
+        for path in ["a/b/data", "a-other/data"] {
+            tree.apply_workspace_edit(path, b"old", None).expect("populate");
+        }
+        let follow = Follow { stamps: FromMeta { swept_at_ns: u64::MAX }, plant: Plant::None };
+        let mut rows = Rows::new_in(frame);
+        for dir in ["a", "a-other", "a/b"] {
+            rows.push(LeafKind::MacroFiles, 0, dir, None, ContentId([1; 32]));
+            let (flags, stamp, id) = crate::macro_files::folder_now(
+                &cx, &root, &follow.stamps, Plant::None, dir, InPackage::Root, None, frame,
+            ).expect("folder");
+            rows.push(LeafKind::MacroFolder, flags, dir, stamp, id);
+        }
+        let listing = blaze_proc_macro::script_sandbox::listing_answer([(b"data".as_slice(), false)]);
+        rows.push(LeafKind::ScriptListing, 0, "a/b", None, listing);
+        let bytes = Leaves::bytes_in(&rows, frame).expect("seal");
+        let (last, _) = Leaves::of(&bytes).expect("open");
+        let clean = follow.follow(&cx, &root, None, &last, frame).expect("virtual listing");
+        assert!(!clean.changed(last.len() - 1));
+        tree.apply_workspace_edit("a/b/new", b"new", None).expect("add");
+        let edited = follow.follow(&cx, &root, None, &last, frame).expect("follow");
+        assert!(edited.changed(last.len() - 1));
+        for i in 0..3 {
+            assert_eq!(edited.changed(i), last.path(i) != "a-other");
+            assert_eq!(!edited.changed(i), crate::macro_files::proven(&edited.now, &edited.was, last.path(i)));
+        }
+    }
+
+    #[test]
+    fn mutable_same_tick_edits_with_identical_stamps_are_rehashed() {
+        let io = Io::simulated(SimWorld::new(9, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
+        let root = io.need_fs().expect("fs").root();
+        let frame = cx.frame();
+        let path = "main.rs";
+        let model = Model { now: Cell::new(2 * TICK), mtimes: RefCell::new(StdMap::from([(path.to_string(), TICK)])) };
+        let stamp = Stamp { len: 1, mtime_ns: TICK, ctime_ns: TICK, ino: 7, dev: 1 };
+        let mut rows = Rows::new_in(frame);
+        rows.push(LeafKind::Slot, 0, path, Some(stamp), ContentId::of(FILE_DOMAIN, b"a"));
+        let follow = Follow { stamps: &model, plant: Plant::None };
+        for text in [b"b", b"c"] {
+            root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text), Durable::No).expect("write");
+            let bytes = Leaves::bytes_in(&rows, frame).expect("seal");
+            let (last, _) = Leaves::of(&bytes).expect("open");
+            let (edited, count) = follow.follow_marked(&cx, &root, None, &last, None, frame).expect("disk sweep");
+            assert_eq!(count, 1);
+            assert!(edited.changed(0));
+            assert_eq!(edited.now.rows[0].id, ContentId::of(FILE_DOMAIN, text));
+            assert_eq!(edited.now.rows[0].stamp, None);
+            rows = edited.now;
+        }
+    }
 
     /// Files the build reads, and files nothing reads (one inside the listed `src`).
     const READ: [&str; 3] = ["Cargo.toml", "src/main.rs", "src/a.rs"];
@@ -2657,8 +2958,19 @@ mod tests {
         rows.push(LeafKind::Manifest, ABSENT, "m/Cargo.toml", None, ContentId([0; 32]));
         rows.push(LeafKind::Slot, MODULE, "src/a.rs", Some(stamp), ContentId([2; 32]));
         let bytes = Leaves::bytes_in(&rows, frame).expect("written");
+        let mut prior = bytes.to_vec();
+        prior[..4].copy_from_slice(b"BCL7");
+        assert!(Leaves::of(&prior).expect("previous format").1.is_some());
+        let mut malformed = bytes.to_vec();
+        malformed[12..16].copy_from_slice(&257u32.to_le_bytes());
+        assert!(matches!(Leaves::of(&malformed), Err(CliError::Leaves(WireError { at: 12, .. }))));
         let (leaves, older) = Leaves::of(&bytes).expect("read back");
         assert!(older.is_none());
+        for (offset, value) in [(1, DIRECT_PATH), (2, 1), (3, 1)] {
+            let mut bad = bytes.to_vec();
+            bad[leaves.row_at + offset] = value;
+            assert!(matches!(Leaves::of(&bad), Err(CliError::Leaves(_))));
+        }
         let read: std::vec::Vec<(LeafKind, &str, u8, ContentId)> =
             (0..leaves.len()).map(|k| (leaves.row(k).kind, leaves.path(k), leaves.row(k).flags, leaves.row(k).id)).collect();
         assert_eq!(read, [
@@ -2777,6 +3089,8 @@ mod tests {
         let fs = io.need_fs().expect("files");
         let root = fs.open_dir(&cx, &Path::new("data").expect("a path")).expect("open");
         let home = fs.open_dir(&cx, &Path::new("home/.blaze").expect("a path")).expect("open");
+        let tree = std::sync::Arc::new(crate::source_tree::SourceTree::new_virtual(blaze_own::testing::heap()));
+        let _guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(tree));
         let put = |dir: &Dir<ReadWrite>, path: &str| {
             dir.publish(&cx, &Path::new(path).expect("a path"), Content::bytes(b"x"), Durable::No).expect("write");
         };

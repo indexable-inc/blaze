@@ -302,6 +302,8 @@ pub(crate) struct CachedBlzlirEntry {
 /// (`blaze_reclaim` epoch reads with borrowed payloads during Tier-1 decoding) for Tier-1 opt
 /// cross-function `inline_guided_with_cache` (Rules 11, 12, 18, 21, 25, 86).
 pub(crate) struct BlzlirBodyCache {
+    /// One cache per live run, shared by the cached-only and full JIT pools.
+    pub(super) admission: Arc<super::sched::TierBudget, SharedAlloc<'static>>,
     entries: SharedMap<[u8; 32], CachedBlzlirEntry, SharedAlloc<'static>>,
     entry_count: CachePadded<AtomicUsize>,
     total_bytes: CachePadded<AtomicUsize>,
@@ -321,6 +323,7 @@ impl BlzlirBodyCache {
         shared: SharedAlloc<'static>,
     ) -> Self {
         Self {
+            admission: Arc::new_in(super::sched::TierBudget::default(), shared),
             entries: SharedMap::new_in("blaze code_pool: tier1 blzlir body cache", shared),
             entry_count: CachePadded::new(AtomicUsize::new(0)),
             total_bytes: CachePadded::new(AtomicUsize::new(0)),

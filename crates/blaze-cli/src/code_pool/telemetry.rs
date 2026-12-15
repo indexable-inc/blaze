@@ -8,6 +8,7 @@ use core::time::Duration;
 use std::sync::{Arc, Weak};
 
 use blaze_core::lock::Lock;
+use blaze_emit::{TpdeStreamStats, tpde_stream_stats};
 use blaze_own::CachePadded;
 use bstd::clock::{Clock, Instant};
 
@@ -32,13 +33,13 @@ impl SpanLabel {
 
     pub(crate) fn of(text: &str) -> Self {
         let mut out = Self::EMPTY;
-        let _ = out.write_str(text);
+        out.write_str(text).expect("SpanLabel clips at a UTF-8 boundary");
         out
     }
 
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("SpanLabel stores UTF-8")
     }
 
     #[inline]
@@ -70,12 +71,8 @@ impl fmt::Write for SpanLabel {
         while take > 0 && !s.is_char_boundary(take) {
             take -= 1;
         }
-        if let Some(dst) = self.bytes.get_mut(start..start + take)
-            && let Some(src) = s.as_bytes().get(..take)
-        {
-            dst.copy_from_slice(src);
-            self.len = u8::try_from(start + take).unwrap_or(SPAN_LABEL_BYTES as u8);
-        }
+        self.bytes[start..start + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len = u8::try_from(start + take).expect("SpanLabel capacity fits u8");
         Ok(())
     }
 }
@@ -148,6 +145,10 @@ pub(crate) struct PhaseSnapshot {
     pub check_ns: u64,
     pub opt_ns: u64,
     pub codegen_ns: u64,
+    /// Process-wide Fast AArch64 attempts during this interval, including retries.
+    /// AIR/direct ISel successes bypass TPDE entirely and count in neither bucket.
+    pub tpde_stream_hits: usize,
+    pub tpde_stream_misses: usize,
     pub commit_ns: u64,
     pub link_ns: u64,
     pub check_workers: u32,
@@ -167,6 +168,16 @@ pub(crate) struct PhaseSnapshot {
 }
 
 impl PhaseSnapshot {
+    // make_body_entry_with_vtables delegates non-direct Fast LIR to
+    // emit_opt_record_routed. Both streaming and non-streaming records can report
+    // Misel. Read the emitter's counters once per snapshot, never once per worker
+    // (overlapping worker intervals would double-count the same attempts).
+    fn with_tpde_interval(mut self, start: TpdeStreamStats, end: TpdeStreamStats) -> Self {
+        self.tpde_stream_hits = end.hits.saturating_sub(start.hits);
+        self.tpde_stream_misses = end.fallbacks.saturating_sub(start.fallbacks);
+        self
+    }
+
     /// Returns `Some((phase, span, stall_ns))` when a single-core stall is detected:
     /// - Either the currently active phase has `active_workers <= 1` and its continuous duration
     ///   exceeds `1.0s` OR `> 25%` of total elapsed time;
@@ -206,6 +217,8 @@ impl PhaseSnapshot {
     /// Returns `true` iff any phase counter recorded non-zero time or progress.
     pub(crate) fn has_activity(&self) -> bool {
         (self.check_ns | self.opt_ns | self.codegen_ns | self.commit_ns | self.link_ns | self.total) != 0
+            || self.tpde_stream_hits != 0
+            || self.tpde_stream_misses != 0
     }
 }
 
@@ -214,6 +227,7 @@ impl PhaseSnapshot {
 pub(crate) struct BuildTelemetry {
     clock: Clock,
     began: Instant,
+    tpde_start: TpdeStreamStats,
     done: CachePadded<AtomicU64>,
     total: CachePadded<AtomicU64>,
     phase_ns: [CachePadded<AtomicU64>; BuildPhase::COUNT],
@@ -233,6 +247,7 @@ impl BuildTelemetry {
         Self {
             clock,
             began,
+            tpde_start: tpde_stream_stats(),
             done: CachePadded::new(AtomicU64::new(0)),
             total: CachePadded::new(AtomicU64::new(0)),
             phase_ns: core::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
@@ -265,7 +280,7 @@ impl BuildTelemetry {
             return;
         }
         let slot = &self.phase_workers[phase.index()];
-        let _ = slot.fetch_max(workers, Ordering::Relaxed);
+        slot.fetch_max(workers, Ordering::Relaxed);
     }
 
     /// Updates the currently active phase, worker count, and top-offender span name, folding any
@@ -378,7 +393,9 @@ impl BuildTelemetry {
             stall_ns,
             rss_bytes,
             elapsed_ns: now_ns,
+            ..PhaseSnapshot::default()
         }
+        .with_tpde_interval(self.tpde_start, tpde_stream_stats())
     }
 
     /// Captures a live snapshot using `self.clock` and the process resident memory meter.
@@ -643,6 +660,11 @@ pub(crate) fn format_profile_phase_line(
         .saturating_add(512 * 1024)
         / (1024 * 1024);
     write!(out, " rss_mb={}.{}", rss_mb_tenths / 10, rss_mb_tenths % 10)?;
+    write!(
+        out,
+        " tpde_stream_hits={} tpde_stream_misses={}",
+        snap.tpde_stream_hits, snap.tpde_stream_misses,
+    )?;
     if let Some((phase, span, stall_ns)) = snap.active_1c_stall() {
         write!(out, " 1c_stall={}/{}(", phase.as_str(), span.as_str())?;
         write_compact_secs(out, stall_ns)?;
@@ -655,6 +677,65 @@ pub(crate) fn format_profile_phase_line(
 mod tests {
     use super::*;
     use bstd::io::{Io, Limits, SimWorld};
+
+    #[test]
+    fn build_snapshot_observes_fast_record_stream_and_fallback() {
+        use blaze_emit::{Arch, Machine, OptRecordAbiOpts, RoutinePlaces, emit_opt_record_routed};
+        use blaze_ladder::code_records::InstanceNames;
+        use blaze_lir::builder::{Param, Variadic};
+        use blaze_lir::func::Conv;
+        use blaze_lir::{BlockKind, Builder, Flags, Full, Op, Ty};
+
+        let io = Io::simulated(SimWorld::new(72, Limits::USUAL));
+        let telemetry = BuildTelemetry::new(io.need_clock().expect("clock"));
+        let alloc = blaze_own::testing::heap().alloc();
+        let machine = Machine { arch: Arch::Arm64, os: blaze_tier::Os::MacOs, features: 0 };
+        let names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
+        let emit = |ty, op| {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(ty)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let lhs = b.param(ty);
+            let rhs = b.param(ty);
+            let result = b.binary(op, Flags::NONE, lhs, rhs);
+            b.ret(&[result]);
+            let func = b.finish_verified().expect("verified addition");
+            let made = emit_opt_record_routed(
+                func.verified(), &names, &RoutinePlaces::NONE,
+                OptRecordAbiOpts::for_machine_fast(machine), &[], alloc,
+            ).expect("Fast AArch64 record");
+            assert!(!made.record.code.is_empty());
+        };
+        // Other emitters may run concurrently. Each attempt must advance its bucket.
+        let before = telemetry.snapshot_at(0, 0);
+        emit(Ty::I64, Op::Add);
+        let integer = telemetry.snapshot_at(1, 0);
+        assert!(integer.tpde_stream_hits > before.tpde_stream_hits);
+        emit(Ty::F64, Op::Fadd);
+        assert!(telemetry.snapshot_at(2, 0).tpde_stream_misses > integer.tpde_stream_misses);
+    }
+
+    #[test]
+    fn tpde_attempts_exclude_prior_emissions_and_repeated_reads() {
+        let start = TpdeStreamStats { hits: 7, fallbacks: 4, refused: 4, ..TpdeStreamStats::default() };
+        let end = TpdeStreamStats {
+            hits: 9,
+            fallbacks: 7,
+            refused: 5,
+            encoding_limit: 1,
+            incompatible_options: 1,
+        };
+        let empty = PhaseSnapshot::default().with_tpde_interval(start, start);
+        assert!(!empty.has_activity());
+        let snap = empty.with_tpde_interval(start, end);
+        assert!(snap.has_activity());
+        assert_eq!(snap.with_tpde_interval(start, end), snap);
+        let mut line = std::string::String::new();
+        format_profile_phase_line(&snap, "phase ticks  ", &mut line).expect("format TPDE counters");
+        assert!(line.contains("tpde_stream_hits=2 tpde_stream_misses=3"), "{line}");
+    }
 
     #[test]
     fn heartbeat_formats_per_phase_buckets_and_omits_stall_for_parallel_phases() {
@@ -680,6 +761,7 @@ mod tests {
             stall_ns: 0,
             rss_bytes: (18u64 * 1024 * 1024 * 1024) / 10,
             elapsed_ns: 4_420_000_000,
+            ..PhaseSnapshot::default()
         };
         let mut line = std::string::String::new();
         format_heartbeat_line(&snap, &mut line).expect("format heartbeat");
@@ -715,6 +797,7 @@ mod tests {
             stall_ns: 0,
             rss_bytes: 512 * 1024 * 1024,
             elapsed_ns: 6_800_000_000,
+            ..PhaseSnapshot::default()
         };
         let mut line = std::string::String::new();
         format_heartbeat_line(&stalled, &mut line).expect("format stalled heartbeat");

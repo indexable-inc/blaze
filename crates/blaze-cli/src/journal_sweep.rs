@@ -34,8 +34,8 @@
 //! - a build script's read through its served tree (a file, a listing, a stat, a git fact) is
 //!   asked again when the checkout's journal named anything in it, or on every request when its
 //!   replay was refused ([`ServedReach`] says why);
-//! - the system keeps no journal across a restart (Linux): every row is statted, by the same
-//!   serial stats as before, and the profile says `none on this OS`.
+//! - the system keeps no journal across a restart (Linux): every disk row is checked and the
+//!   profile says `none on this OS`. Virtual source rows are proved by the snapshot alone.
 //!
 //! **The place is taken before the files are read.** A file written after the replay and
 //! before its read has an event after the saved place: the next replay names it. Taken after
@@ -1072,8 +1072,8 @@ impl<'t> Taken<'t> {
         }
     }
 
-    /// Which rows of `last` the sweep looks at: `None` for all (no journal); else one mark a
-    /// row, in its order ([`sweep::Follow::follow_marked`]).
+    /// Which rows of `last` the sweep looks at. With neither journal nor snapshot
+    /// proof, `None` means all rows. Otherwise one mark per row, in table order.
     pub(crate) fn marked<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<Vec<bool, &'f Frame>> {
         self.marked_why(last, frame).map(|(marks, _)| marks)
     }
@@ -1086,7 +1086,10 @@ impl<'t> Taken<'t> {
     /// [`Taken::marked`]: [`marks`] of each unit's names, then a build script's reads by
     /// [`ServedReach`]; and why each row is looked at.
     fn marked_why<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<(Vec<bool, &'f Frame>, SweepParts)> {
-        if self.journal == JournalUse::NoneOnThisOs {
+        let tree = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
+        let same_tree = tree.as_deref().is_some_and(|tree| last.matches_tree(tree));
+        let virtual_rows = tree.is_some() || last.has_snapshot();
+        if self.journal == JournalUse::NoneOnThisOs && !same_tree {
             return None;
         }
         // Each unit's names and lost subtrees, relative to it, as sorted columns.
@@ -1112,7 +1115,22 @@ impl<'t> Taken<'t> {
         for (i, mark) in marks.iter_mut().enumerate() {
             let row = last.row(i);
             let path = last.path(i);
-            let fact_file = row.kind == LeafKind::ScriptFile && path.starts_with(sweep::FACT_MOUNT);
+            // The journal watches the disk anchor, never the virtual tree.
+            // Keep the marks passed to dirty_rows consistent with Follow even
+            // if the journal says the anchor was quiet across an overlay edit.
+            if virtual_rows {
+                let covered = row.kind.in_snapshot(path);
+                // A ScriptFile can also be a computed include. Without a served
+                // checkout, script reads use the active tree (engine_script_reads::now).
+                let script_path = matches!(row.kind, LeafKind::ScriptFile | LeafKind::ScriptStat | LeafKind::ScriptListing);
+                if covered || row.kind == LeafKind::MacroFolder || (script_path && !same_tree) {
+                    *mark = !(covered && same_tree);
+                    if *mark {
+                        parts.unwatched = parts.unwatched.saturating_add(1);
+                    }
+                    continue;
+                }
+            }
             let script_asks = script_row_uses_asks(row.kind, row.flags, path, self.target_tagged);
             if script_asks {
                 let is_git_row = row.kind == LeafKind::ScriptGit || path == sweep::GIT || path.starts_with(".git/");
@@ -1126,7 +1144,7 @@ impl<'t> Taken<'t> {
                 // No stream replays the home (the module's rule): its listings, on every request.
                 LeafKind::HomeListing | LeafKind::DepProbes => &mut parts.home,
                 LeafKind::ScriptGit => &mut parts.git,
-                _ if script_asks && !fact_file => &mut parts.scripts,
+                _ if script_asks => &mut parts.scripts,
                 kind => match unit_of(&views, kind, path) {
                     None => &mut parts.unwatched,
                     Some((UnitView { index: None, .. }, _)) => &mut parts.refused,
@@ -1160,8 +1178,8 @@ impl<'t> Taken<'t> {
 /// checkout paths outside `.git`/`.blaze`/`target` can only move when the journal reaches them
 /// or an ancestor folder; symlinks, own-folder paths, and `ScriptGit` keep `reach.asks()`.
 pub(crate) fn script_row_uses_asks(kind: LeafKind, flags: u8, path: &str, target_tagged: bool) -> bool {
-    let fact_file = kind == LeafKind::ScriptFile && path.starts_with(sweep::FACT_MOUNT);
-    if !kind.by_script() || fact_file {
+    // Keep unit_of's unconditional mark for reads outside the checkout.
+    if !kind.by_script() || (kind == LeafKind::ScriptFile && (path.starts_with('/') || sweep::split_above(path).is_some())) {
         return false;
     }
     let direct_script = matches!(kind, LeafKind::ScriptFile | LeafKind::ScriptStat | LeafKind::ScriptListing)
@@ -1292,11 +1310,10 @@ pub(crate) struct OwnFolders {
 
 /// One unit's journal as sorted columns, relative to it.
 pub(crate) struct Index<'a> {
-    /// The names told, sorted.
+    /// The names told and lost subtree roots, sorted.
     files: Vec<&'a str, &'a Frame>,
     /// Each told name as (its folder, its last part), sorted.
     children: Vec<(&'a str, &'a str), &'a Frame>,
-    lost: Vec<&'a str, &'a Frame>,
 }
 
 impl<'a> Index<'a> {
@@ -1307,7 +1324,7 @@ impl<'a> Index<'a> {
     /// lost: every row of it is looked at ([`judge`] refuses such a unit first; this keeps the
     /// index sound alone).
     pub(crate) fn of(files: impl Iterator<Item = &'a str>, lost: impl Iterator<Item = (&'a str, Lost)>, skip_own: Option<OwnFolders>, plant: JournalPlant, frame: &'a Frame) -> Option<Index<'a>> {
-        let mut index = Index { files: Vec::new_in(frame), children: Vec::new_in(frame), lost: Vec::new_in(frame) };
+        let mut index = Index { files: Vec::new_in(frame), children: Vec::new_in(frame) };
         let kept = |path: &str| skip_own.is_none_or(|folders| !own(path, folders.target_tagged));
         for file in files.filter(|it| kept(it)) {
             index.files.push(file);
@@ -1321,7 +1338,9 @@ impl<'a> Index<'a> {
             if plant == JournalPlant::LostIgnored {
                 continue;
             }
-            index.lost.push(under);
+            // A named folder already reaches every descendant. Use the same
+            // index so each row probes ancestors instead of scanning all losses.
+            index.files.push(under);
             // A folder lost: the listing it is in is looked at too.
             let (folder, last) = under.rsplit_once('/').unwrap_or(("", under));
             index.children.push((folder, last));
@@ -1373,11 +1392,9 @@ impl<'a> Index<'a> {
 
     /// Whether `path`, or a folder above it, is named or lost.
     fn touched(&self, path: &str, plant: JournalPlant) -> bool {
-        if self.files.binary_search(&path).is_ok() {
-            return true;
-        }
-        let above = plant != JournalPlant::FolderNameIgnored && path.char_indices().filter(|(_, c)| *c == '/').any(|(at, _)| self.files.binary_search(&&path[..at]).is_ok());
-        above || self.lost.iter().any(|under| path == *under || path.strip_prefix(under).is_some_and(|rest| rest.starts_with('/')))
+        self.files.binary_search(&path).is_ok()
+            || (plant != JournalPlant::FolderNameIgnored
+                && path.match_indices('/').any(|(at, _)| self.files.binary_search(&&path[..at]).is_ok()))
     }
 
     /// The last parts of the names told directly in `folder`.
@@ -1742,6 +1759,20 @@ fn joined_cmp(a: &str, x: &str, y: &str) -> Ordering {
 #[cfg(test)]
 #[path = "tests/journal_sweep_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn outside_reads_and_lost_paths_survive_journal_filtering() {
+    let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+    let lost = [("z", Lost::Rescan), ("a/b", Lost::Rescan), ("a/x.bl", Lost::Rescan)];
+    let index = Index::of(core::iter::empty(), lost.into_iter(), None, JournalPlant::None, &frame)
+        .expect("no whole-root loss");
+    assert!(index.reaches(LeafKind::Slot, 0, "a/b/lib.rs", JournalPlant::None));
+    assert!(!index.reaches(LeafKind::Slot, 0, "a/b-other/lib.rs", JournalPlant::None));
+    assert!(index.reaches(LeafKind::Slot, MODULE, "a/x.rs", JournalPlant::None));
+    assert!(!script_row_uses_asks(LeafKind::ScriptFile, 0, "../data.txt", false));
+    assert!(script_row_uses_asks(LeafKind::ScriptFile, 0, "data.txt", false));
+}
 
 #[cfg(test)]
 mod worktree_git_tests {
