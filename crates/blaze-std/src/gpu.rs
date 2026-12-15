@@ -101,58 +101,47 @@ pub const MAX_ACCEL_BINDINGS: usize = 4;
 /// Maximum inline byte size of a kernel uniform block bound through [`DispatchEncoder::bind_uniform`].
 pub const MAX_UNIFORM_BYTES: usize = 256;
 
-/// Unique identifier for a live VRAM buffer allocated through a [`GpuBackend`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct GpuBufId(u64);
+macro_rules! backend_id {
+    (#[$doc:meta] $name:ident, #[$constructor:meta] from_raw) => {
+        #[$doc]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+        pub struct $name(u64);
 
-impl GpuBufId {
+        impl $name {
+            #[$constructor]
+            #[inline]
+            pub const fn from_raw(raw: u64) -> Self {
+                Self(raw)
+            }
+
+            /// Underlying backend identifier.
+            #[inline]
+            pub const fn raw(self) -> u64 {
+                self.0
+            }
+        }
+    };
+}
+
+backend_id! {
+    /// Unique identifier for a live VRAM buffer allocated through a [`GpuBackend`].
+    GpuBufId,
     /// Constructs a [`GpuBufId`] from a backend-assigned non-zero identifier.
-    #[inline]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    /// Underlying backend identifier.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
+    from_raw
 }
 
-/// Unique identifier for a live hardware BVH / acceleration structure ([`AccelStruct`]).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct AccelStructId(u64);
-
-impl AccelStructId {
+backend_id! {
+    /// Unique identifier for a live hardware BVH / acceleration structure ([`AccelStruct`]).
+    AccelStructId,
     /// Constructs an [`AccelStructId`] from a backend-assigned identifier.
-    #[inline]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    /// Underlying backend identifier.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
+    from_raw
 }
 
-/// Unique identifier for an in-flight GPU submission ([`GpuSubmission`]).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct SubmissionId(u64);
-
-impl SubmissionId {
+backend_id! {
+    /// Unique identifier for an in-flight GPU submission ([`GpuSubmission`]).
+    SubmissionId,
     /// Constructs a [`SubmissionId`] from a backend-assigned identifier.
-    #[inline]
-    pub const fn from_raw(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    /// Underlying backend identifier.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
+    from_raw
 }
 
 /// Device and tenant execution limits carried by a [`Gpu`] capability.
@@ -2203,44 +2192,50 @@ pub struct UnifiedSlice<'a, 'b, T: Pod, B: GpuBackend> {
     _proof: GpuUnifiedMemory,
 }
 
-impl<T: Pod, B: GpuBackend> UnifiedSlice<'_, '_, T, B> {
-    /// Returns the zero-copy read-only host slice bounded by the guard lifetime.
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        self.slice
-    }
+macro_rules! unified_slice_access {
+    ($guard:ident) => {
+        impl<T: Pod, B: GpuBackend> $guard<'_, '_, T, B> {
+            /// Returns the zero-copy read-only host slice bounded by the guard lifetime.
+            #[inline]
+            pub fn as_slice(&self) -> &[T] {
+                self.slice
+            }
 
-    /// Returns the [`GpuUnifiedMemory`] proof token that authorized this borrow.
-    #[inline]
-    pub const fn unified_proof(&self) -> GpuUnifiedMemory {
-        self._proof
-    }
+            /// Returns the [`GpuUnifiedMemory`] proof token that authorized this borrow.
+            #[inline]
+            pub const fn unified_proof(&self) -> GpuUnifiedMemory {
+                self._proof
+            }
+        }
+
+        impl<T: Pod, B: GpuBackend> Deref for $guard<'_, '_, T, B> {
+            type Target = [T];
+
+            #[inline]
+            fn deref(&self) -> &[T] {
+                self.slice
+            }
+        }
+
+        impl<T: Pod, B: GpuBackend> AsRef<[T]> for $guard<'_, '_, T, B> {
+            #[inline]
+            fn as_ref(&self) -> &[T] {
+                self.slice
+            }
+        }
+
+        impl<T: Pod + fmt::Debug, B: GpuBackend> fmt::Debug for $guard<'_, '_, T, B> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(core::stringify!($guard))
+                    .field("id", &self.id)
+                    .field("slice", &self.slice)
+                    .finish()
+            }
+        }
+    };
 }
 
-impl<T: Pod, B: GpuBackend> Deref for UnifiedSlice<'_, '_, T, B> {
-    type Target = [T];
-
-    #[inline]
-    fn deref(&self) -> &[T] {
-        self.slice
-    }
-}
-
-impl<T: Pod, B: GpuBackend> AsRef<[T]> for UnifiedSlice<'_, '_, T, B> {
-    #[inline]
-    fn as_ref(&self) -> &[T] {
-        self.slice
-    }
-}
-
-impl<T: Pod + fmt::Debug, B: GpuBackend> fmt::Debug for UnifiedSlice<'_, '_, T, B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnifiedSlice")
-            .field("id", &self.id)
-            .field("slice", &self.slice)
-            .finish()
-    }
-}
+unified_slice_access!(UnifiedSlice);
 
 impl<T: Pod, B: GpuBackend> Drop for UnifiedSlice<'_, '_, T, B> {
     fn drop(&mut self) {
@@ -2287,31 +2282,12 @@ pub struct UnifiedSliceMut<'a, 'b, T: Pod, B: GpuBackend> {
     _proof: GpuUnifiedMemory,
 }
 
-impl<T: Pod, B: GpuBackend> UnifiedSliceMut<'_, '_, T, B> {
-    /// Returns the zero-copy read-only host slice bounded by the guard lifetime.
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        self.slice
-    }
+unified_slice_access!(UnifiedSliceMut);
 
+impl<T: Pod, B: GpuBackend> UnifiedSliceMut<'_, '_, T, B> {
     /// Returns the zero-copy exclusive mutable host slice bounded by the guard lifetime.
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.slice
-    }
-
-    /// Returns the [`GpuUnifiedMemory`] proof token that authorized this borrow.
-    #[inline]
-    pub const fn unified_proof(&self) -> GpuUnifiedMemory {
-        self._proof
-    }
-}
-
-impl<T: Pod, B: GpuBackend> Deref for UnifiedSliceMut<'_, '_, T, B> {
-    type Target = [T];
-
-    #[inline]
-    fn deref(&self) -> &[T] {
         self.slice
     }
 }
@@ -2323,26 +2299,10 @@ impl<T: Pod, B: GpuBackend> DerefMut for UnifiedSliceMut<'_, '_, T, B> {
     }
 }
 
-impl<T: Pod, B: GpuBackend> AsRef<[T]> for UnifiedSliceMut<'_, '_, T, B> {
-    #[inline]
-    fn as_ref(&self) -> &[T] {
-        self.slice
-    }
-}
-
 impl<T: Pod, B: GpuBackend> AsMut<[T]> for UnifiedSliceMut<'_, '_, T, B> {
     #[inline]
     fn as_mut(&mut self) -> &mut [T] {
         self.slice
-    }
-}
-
-impl<T: Pod + fmt::Debug, B: GpuBackend> fmt::Debug for UnifiedSliceMut<'_, '_, T, B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnifiedSliceMut")
-            .field("id", &self.id)
-            .field("slice", &self.slice)
-            .finish()
     }
 }
 

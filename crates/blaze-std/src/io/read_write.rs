@@ -415,20 +415,12 @@ mod tests {
 
     use super::{BufError, BufReader, BufReaderOpts, FileAppend, FileCursor, ReadSome, Until, WriteAll};
     use crate::{
-        fs::{Content, Durable, Unsynced},
+        fs::{Content, Durable, Unsynced, test_path as path},
         io::Io,
         mem::{Bytes, TASK_FRAME},
-        path::Path,
     };
 
     const TEXT: &[u8] = b"first line\n\nthird, longer than any buffer here\nlast, no feed";
-
-    fn path(raw: &str) -> Path {
-        match Path::new(raw) {
-            Ok(path) => path,
-            Err(_) => panic!("a test's path is relative and plain"),
-        }
-    }
 
     #[test]
     fn a_buffered_file_reads_back_whole_and_by_line() {

@@ -14,6 +14,8 @@
 //! Overflow past `I::MAX` is always refused explicitly with [`AllocFailure::CapacityOverflow`],
 //! never silently truncated.
 
+#[cfg(target_pointer_width = "64")]
+use core::mem::size_of;
 use core::{
     alloc::{Allocator, Layout},
     any::type_name,
@@ -23,7 +25,7 @@ use core::{
     hash::{Hash, Hasher},
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{DropGuard, ManuallyDrop, MaybeUninit, size_of},
+    mem::{DropGuard, ManuallyDrop, MaybeUninit},
     ops::{Bound, Deref, DerefMut, Index, IndexMut, RangeBounds},
     ptr::{self, NonNull},
     slice::{self, SliceIndex},
@@ -32,6 +34,7 @@ use core::{
 use crate::{
     brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
     error::{AllocFailure, fail_in},
+    raw::{is_zst, min_non_zero_cap},
     spec::CloneSlice,
     vec::Refused,
 };
@@ -164,23 +167,6 @@ impl LenIdx for usize {
     #[inline(always)]
     fn from_usize(value: usize) -> Option<Self> {
         Some(value)
-    }
-}
-
-#[inline(always)]
-const fn is_zst<T>() -> bool {
-    size_of::<T>() == 0
-}
-
-/// Minimum non-zero initial capacity (matches [`RawBuf`](crate::RawBuf) / `std`).
-#[inline(always)]
-const fn min_non_zero_cap<T>() -> usize {
-    if size_of::<T>() == 1 {
-        8
-    } else if size_of::<T>() <= 1024 {
-        4
-    } else {
-        1
     }
 }
 
@@ -564,6 +550,85 @@ unsafe impl<T: Send, I: LenIdx> Send for FrameVecIdx<'_, T, I> {}
 // SAFETY: a shared `&FrameVec` exposes only `&[T]` (`T: Sync`).
 unsafe impl<T: Sync, I: LenIdx> Sync for FrameVecIdx<'_, T, I> {}
 
+// Only the linear vector marks element-preserving mutable receivers with #[blaze::consumes].
+macro_rules! branded_vec_methods {
+    ($($attr:tt)*) => {
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.raw.len()
+        }
+
+        /// Length in the native index width `I`.
+        #[inline]
+        pub fn len_idx(&self) -> I {
+            self.raw.len
+        }
+
+        #[inline]
+        pub fn is_empty(&self) -> bool {
+            self.raw.len == I::ZERO
+        }
+
+        /// Capacity in elements (`I::MAX` for zero-sized `T`).
+        #[inline]
+        pub fn capacity(&self) -> usize {
+            self.raw.capacity()
+        }
+
+        /// Capacity in the native index width `I`.
+        #[inline]
+        pub fn cap_idx(&self) -> I {
+            self.raw.cap
+        }
+
+        #[inline]
+        pub fn as_ptr(&self) -> *const T {
+            self.raw.as_ptr()
+        }
+
+        #[inline]
+        pub fn as_mut_ptr($($attr)* &mut self) -> *mut T {
+            self.raw.as_mut_ptr()
+        }
+
+        #[inline]
+        pub fn as_slice(&self) -> &[T] {
+            self.raw.as_slice()
+        }
+
+        #[inline]
+        pub fn as_mut_slice($($attr)* &mut self) -> &mut [T] {
+            self.raw.as_mut_slice()
+        }
+
+        /// Removes and returns the last element, or `None` if empty.
+        #[blaze::cost(O(1))]
+        #[inline]
+        pub fn pop($($attr)* &mut self) -> Option<T> {
+            self.raw.pop()
+        }
+
+        /// Drops all elements, resetting `len` to 0 while retaining capacity.
+        #[inline]
+        pub fn clear(&mut self) {
+            self.raw.truncate(0);
+        }
+
+        /// Shortens the vector to `len`, dropping excess elements in place.
+        #[inline]
+        pub fn truncate(&mut self, len: usize) {
+            self.raw.truncate(len);
+        }
+
+        /// Removes the element at `index` in O(1) by swapping in the last element.
+        #[inline]
+        #[track_caller]
+        pub fn remove_swap($($attr)* &mut self, index: usize) -> T {
+            self.raw.remove_swap(index)
+        }
+    };
+}
+
 impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     /// Creates an empty `FrameVec` with zero allocations (needs no arena handle).
     #[inline]
@@ -625,53 +690,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         }
     }
 
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.raw.len()
-    }
-
-    /// Length in the native index width `I`.
-    #[inline]
-    pub fn len_idx(&self) -> I {
-        self.raw.len
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.raw.len == I::ZERO
-    }
-
-    /// Capacity in elements (`I::MAX` for zero-sized `T`).
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.raw.capacity()
-    }
-
-    /// Capacity in the native index width `I`.
-    #[inline]
-    pub fn cap_idx(&self) -> I {
-        self.raw.cap
-    }
-
-    #[inline]
-    pub fn as_ptr(&self) -> *const T {
-        self.raw.as_ptr()
-    }
-
-    #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut T {
-        self.raw.as_mut_ptr()
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        self.raw.as_slice()
-    }
-
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.raw.as_mut_slice()
-    }
+    branded_vec_methods!();
 
     /// Reserves room for at least `additional` more elements in `arena` (amortized doubling).
     ///
@@ -827,32 +846,6 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
             fail_in(failure, arena.inner());
         }
     }
-
-    /// Removes and returns the last element, or `None` if empty.
-    #[blaze::cost(O(1))]
-    #[inline]
-    pub fn pop(&mut self) -> Option<T> {
-        self.raw.pop()
-    }
-
-    /// Drops all elements, resetting `len` to 0 while retaining arena capacity.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.raw.truncate(0);
-    }
-
-    /// Shortens the vector to `len`, dropping excess elements in place.
-    #[inline]
-    pub fn truncate(&mut self, len: usize) {
-        self.raw.truncate(len);
-    }
-
-    /// Removes the element at `index` in O(1) by swapping in the last element.
-    #[inline]
-    #[track_caller]
-    pub fn remove_swap(&mut self, index: usize) -> T {
-        self.raw.remove_swap(index)
-    }
 }
 
 impl<'id, T, I: LenIdx> Default for FrameVecIdx<'id, T, I> {
@@ -883,144 +876,9 @@ unsafe impl<'id, #[may_dangle] T, I: LenIdx> Drop for FrameVecIdx<'id, T, I> {
     }
 }
 
-impl<T, I: LenIdx> Deref for FrameVecIdx<'_, T, I> {
-    type Target = [T];
-
-    #[inline]
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> DerefMut for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx> AsRef<[T]> for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn as_ref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> AsMut<[T]> for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn as_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx> Borrow<[T]> for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn borrow(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> BorrowMut<[T]> for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn borrow_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for FrameVecIdx<'_, T, I> {
-    type Output = Idx::Output;
-
-    #[inline]
-    fn index(&self, index: Idx) -> &Self::Output {
-        Index::index(self.as_slice(), index)
-    }
-}
-
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
-        IndexMut::index_mut(self.as_mut_slice(), index)
-    }
-}
-
-impl<'a, T, I: LenIdx> IntoIterator for &'a FrameVecIdx<'_, T, I> {
-    type Item = &'a T;
-    type IntoIter = slice::Iter<'a, T>;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter()
-    }
-}
-
-impl<'a, T, I: LenIdx> IntoIterator for &'a mut FrameVecIdx<'_, T, I> {
-    type Item = &'a mut T;
-    type IntoIter = slice::IterMut<'a, T>;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_mut_slice().iter_mut()
-    }
-}
-
-impl<T: fmt::Debug, I: LenIdx> fmt::Debug for FrameVecIdx<'_, T, I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_slice(), f)
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx, J: LenIdx> PartialEq<FrameVecIdx<'_, U, J>>
-    for FrameVecIdx<'_, T, I>
-{
-    #[inline]
-    fn eq(&self, other: &FrameVecIdx<'_, U, J>) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<[U]> for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn eq(&self, other: &[U]) -> bool {
-        self.as_slice() == other
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<&[U]> for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn eq(&self, other: &&[U]) -> bool {
-        self.as_slice() == *other
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx, const N: usize> PartialEq<[U; N]> for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn eq(&self, other: &[U; N]) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: Eq, I: LenIdx> Eq for FrameVecIdx<'_, T, I> {}
-
-impl<T: PartialOrd, I: LenIdx> PartialOrd for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        PartialOrd::partial_cmp(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T: Ord, I: LenIdx> Ord for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        Ord::cmp(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T: Hash, I: LenIdx> Hash for FrameVecIdx<'_, T, I> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
+impl_vec_slice_traits!(LenIdx, FrameVecIdx<'_, T, I>, FrameVecIdx<'_, U, J>);
+impl_vec_index!(FrameVecIdx<'_, T, I>);
+impl_vec_ref_iter!(LenIdx, FrameVecIdx<'_, T, I>);
 
 /// Branded, linear, heap-backed unmanaged vector (`16` bytes default, `12` bytes for `I = u16`,
 /// `24` bytes for `I = usize`).
@@ -1195,53 +1053,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         Self::from_slice_in(alloc, self.as_slice())
     }
 
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.raw.len()
-    }
-
-    /// Length in the native index width `I`.
-    #[inline]
-    pub fn len_idx(&self) -> I {
-        self.raw.len
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.raw.len == I::ZERO
-    }
-
-    /// Capacity in elements (`I::MAX` for zero-sized `T`).
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.raw.capacity()
-    }
-
-    /// Capacity in the native index width `I`.
-    #[inline]
-    pub fn cap_idx(&self) -> I {
-        self.raw.cap
-    }
-
-    #[inline]
-    pub fn as_ptr(&self) -> *const T {
-        self.raw.as_ptr()
-    }
-
-    #[inline]
-    pub fn as_mut_ptr(#[blaze::consumes] &mut self) -> *mut T {
-        self.raw.as_mut_ptr()
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[T] {
-        self.raw.as_slice()
-    }
-
-    #[inline]
-    pub fn as_mut_slice(#[blaze::consumes] &mut self) -> &mut [T] {
-        self.raw.as_mut_slice()
-    }
+    branded_vec_methods!(#[blaze::consumes]);
 
     /// Mutable reference to the first element, or `None` if empty (preserves linear elements).
     #[inline]
@@ -1536,32 +1348,6 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         }
     }
 
-    /// Removes and returns the last element, or `None` if empty.
-    #[blaze::cost(O(1))]
-    #[inline]
-    pub fn pop(#[blaze::consumes] &mut self) -> Option<T> {
-        self.raw.pop()
-    }
-
-    /// Drops all elements, resetting `len` to 0 while keeping the allocated buffer.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.raw.truncate(0);
-    }
-
-    /// Shortens the vector to `len`, dropping excess elements in place.
-    #[inline]
-    pub fn truncate(&mut self, len: usize) {
-        self.raw.truncate(len);
-    }
-
-    /// Removes the element at `index` in O(1) by swapping in the last element.
-    #[inline]
-    #[track_caller]
-    pub fn remove_swap(#[blaze::consumes] &mut self, index: usize) -> T {
-        self.raw.remove_swap(index)
-    }
-
     /// Removes and returns the element at `index`, shifting all subsequent elements left (`O(n)`).
     ///
     /// # Panics
@@ -1735,146 +1521,9 @@ impl<'a, 'id, T, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
     }
 }
 
-impl<T, I: LenIdx> Deref for UnmanagedVecIdx<'_, T, I> {
-    type Target = [T];
-
-    #[inline]
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> DerefMut for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx> AsRef<[T]> for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn as_ref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> AsMut<[T]> for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn as_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx> Borrow<[T]> for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn borrow(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, I: LenIdx> BorrowMut<[T]> for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn borrow_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> Index<Idx> for UnmanagedVecIdx<'_, T, I> {
-    type Output = Idx::Output;
-
-    #[inline]
-    fn index(&self, index: Idx) -> &Self::Output {
-        Index::index(self.as_slice(), index)
-    }
-}
-
-impl<T, I: LenIdx, Idx: SliceIndex<[T]>> IndexMut<Idx> for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
-        IndexMut::index_mut(self.as_mut_slice(), index)
-    }
-}
-
-impl<'a, T, I: LenIdx> IntoIterator for &'a UnmanagedVecIdx<'_, T, I> {
-    type Item = &'a T;
-    type IntoIter = slice::Iter<'a, T>;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter()
-    }
-}
-
-impl<'a, T, I: LenIdx> IntoIterator for &'a mut UnmanagedVecIdx<'_, T, I> {
-    type Item = &'a mut T;
-    type IntoIter = slice::IterMut<'a, T>;
-
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_mut_slice().iter_mut()
-    }
-}
-
-impl<T: fmt::Debug, I: LenIdx> fmt::Debug for UnmanagedVecIdx<'_, T, I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_slice(), f)
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx, J: LenIdx> PartialEq<UnmanagedVecIdx<'_, U, J>>
-    for UnmanagedVecIdx<'_, T, I>
-{
-    #[inline]
-    fn eq(&self, other: &UnmanagedVecIdx<'_, U, J>) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<[U]> for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn eq(&self, other: &[U]) -> bool {
-        self.as_slice() == other
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx> PartialEq<&[U]> for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn eq(&self, other: &&[U]) -> bool {
-        self.as_slice() == *other
-    }
-}
-
-impl<T: PartialEq<U>, U, I: LenIdx, const N: usize> PartialEq<[U; N]>
-    for UnmanagedVecIdx<'_, T, I>
-{
-    #[inline]
-    fn eq(&self, other: &[U; N]) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: Eq, I: LenIdx> Eq for UnmanagedVecIdx<'_, T, I> {}
-
-impl<T: PartialOrd, I: LenIdx> PartialOrd for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        PartialOrd::partial_cmp(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T: Ord, I: LenIdx> Ord for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        Ord::cmp(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T: Hash, I: LenIdx> Hash for UnmanagedVecIdx<'_, T, I> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
+impl_vec_slice_traits!(LenIdx, UnmanagedVecIdx<'_, T, I>, UnmanagedVecIdx<'_, U, J>);
+impl_vec_index!(UnmanagedVecIdx<'_, T, I>);
+impl_vec_ref_iter!(LenIdx, UnmanagedVecIdx<'_, T, I>);
 
 /// The rest of `Vec`'s surface, arena-lived (`UNMANAGED-RULES.md` section 2): what moving the
 /// tree's `AVec`s over needs. A method that may grow takes the arena first after `self`
@@ -2482,49 +2131,56 @@ impl<'id, T, I: LenIdx> IntoIterator for FrameVecIdx<'id, T, I> {
     }
 }
 
-impl<T> IntoIter<'_, T> {
-    /// The elements not yet taken.
-    pub fn as_slice(&self) -> &[T] {
-        // SAFETY: slots `next..end` hold values not yet taken.
-        unsafe { slice::from_raw_parts(self.base.as_ptr().add(self.next), self.end - self.next) }
-    }
-}
-
-impl<T> Iterator for IntoIter<'_, T> {
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<T> {
-        if self.next == self.end {
-            return None;
+// Both iterators own the slots in next..end. Only Drain must restore a tail on drop.
+macro_rules! impl_frame_iter {
+    ($iter:ty, $($params:tt)+) => {
+        impl<$($params)+> $iter {
+            /// The elements not yet taken.
+            pub fn as_slice(&self) -> &[T] {
+                // SAFETY: slots `next..end` hold values not yet taken.
+                unsafe { slice::from_raw_parts(self.base.as_ptr().add(self.next), self.end - self.next) }
+            }
         }
-        // SAFETY: `next < end`: a value not yet taken, read once (`next` moves past it).
-        let value = unsafe { self.base.as_ptr().add(self.next).read() };
-        self.next += 1;
-        Some(value)
-    }
 
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.end - self.next;
-        (left, Some(left))
-    }
-}
+        impl<$($params)+> Iterator for $iter {
+            type Item = T;
 
-impl<T> DoubleEndedIterator for IntoIter<'_, T> {
-    #[inline]
-    fn next_back(&mut self) -> Option<T> {
-        if self.next == self.end {
-            return None;
+            #[inline]
+            fn next(&mut self) -> Option<T> {
+                if self.next == self.end {
+                    return None;
+                }
+                // SAFETY: `next < end`: a value not yet taken, read once (`next` moves past it).
+                let value = unsafe { self.base.as_ptr().add(self.next).read() };
+                self.next += 1;
+                Some(value)
+            }
+
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let left = self.end - self.next;
+                (left, Some(left))
+            }
         }
-        self.end -= 1;
-        // SAFETY: the old `end - 1` is a value not yet taken, read once (`end` moves below it).
-        Some(unsafe { self.base.as_ptr().add(self.end).read() })
-    }
+
+        impl<$($params)+> DoubleEndedIterator for $iter {
+            #[inline]
+            fn next_back(&mut self) -> Option<T> {
+                if self.next == self.end {
+                    return None;
+                }
+                self.end -= 1;
+                // SAFETY: the old `end - 1` is a value not yet taken, read once (`end` moves below it).
+                Some(unsafe { self.base.as_ptr().add(self.end).read() })
+            }
+        }
+
+        impl<$($params)+> ExactSizeIterator for $iter {}
+        impl<$($params)+> FusedIterator for $iter {}
+    };
 }
 
-impl<T> ExactSizeIterator for IntoIter<'_, T> {}
-impl<T> FusedIterator for IntoIter<'_, T> {}
+impl_frame_iter!(IntoIter<'_, T>, T);
 
 impl<T: fmt::Debug> fmt::Debug for IntoIter<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2627,49 +2283,7 @@ unsafe impl<T: Send, I: LenIdx> Send for Drain<'_, T, I> {}
 // SAFETY: `&Drain` reaches only `&[T]` (`as_slice`).
 unsafe impl<T: Sync, I: LenIdx> Sync for Drain<'_, T, I> {}
 
-impl<T, I: LenIdx> Drain<'_, T, I> {
-    /// The elements not yet taken.
-    pub fn as_slice(&self) -> &[T] {
-        // SAFETY: slots `next..end` hold values not yet taken.
-        unsafe { slice::from_raw_parts(self.base.as_ptr().add(self.next), self.end - self.next) }
-    }
-}
-
-impl<T, I: LenIdx> Iterator for Drain<'_, T, I> {
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<T> {
-        if self.next == self.end {
-            return None;
-        }
-        // SAFETY: `next < end`: a value not yet taken, read once (`next` moves past it).
-        let value = unsafe { self.base.as_ptr().add(self.next).read() };
-        self.next += 1;
-        Some(value)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.end - self.next;
-        (left, Some(left))
-    }
-}
-
-impl<T, I: LenIdx> DoubleEndedIterator for Drain<'_, T, I> {
-    #[inline]
-    fn next_back(&mut self) -> Option<T> {
-        if self.next == self.end {
-            return None;
-        }
-        self.end -= 1;
-        // SAFETY: the old `end - 1` is a value not yet taken, read once (`end` moves below it).
-        Some(unsafe { self.base.as_ptr().add(self.end).read() })
-    }
-}
-
-impl<T, I: LenIdx> ExactSizeIterator for Drain<'_, T, I> {}
-impl<T, I: LenIdx> FusedIterator for Drain<'_, T, I> {}
+impl_frame_iter!(Drain<'_, T, I>, T, I: LenIdx);
 
 impl<T: fmt::Debug, I: LenIdx> fmt::Debug for Drain<'_, T, I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2726,7 +2340,6 @@ mod tests {
     use core::{
         alloc::{AllocError, Allocator, Layout},
         cell::Cell,
-        mem::size_of,
         ptr::NonNull,
     };
 
@@ -2767,6 +2380,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn layout_sizes_and_niches() {
         assert_eq!(size_of::<Brand<'_>>(), 0);

@@ -1,5 +1,6 @@
 //! Positioned bulk file I/O on Windows.
 
+use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
     DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SealedRoMap, SliceWriter,
@@ -47,31 +48,6 @@ fn os_error(op: BulkOp, error: WinError) -> BulkError {
     BulkError::Os { op, errno: error.to_errno() }
 }
 
-enum Stats<'a> {
-    Local(BulkStats),
-    Borrowed(&'a mut BulkStats),
-}
-
-impl Stats<'_> {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    fn get(&self) -> BulkStats {
-        match self {
-            Self::Local(stats) => *stats,
-            Self::Borrowed(stats) => **stats,
-        }
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    fn get_mut(&mut self) -> &mut BulkStats {
-        match self {
-            Self::Local(stats) => stats,
-            Self::Borrowed(stats) => stats,
-        }
-    }
-}
-
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn retry(
@@ -99,7 +75,7 @@ impl WindowsBulkReader<'static> {
     /// Reads paths relative to the process working directory when they are not absolute.
     #[blaze::noalloc]
     pub fn new() -> Self {
-        Self { stats: Stats::Local(BulkStats::default()) }
+        Self { stats: Stats::Owned(BulkStats::default()) }
     }
 }
 
@@ -252,21 +228,21 @@ impl WindowsSliceWriter<'static> {
     #[blaze::noalloc]
     pub fn open(path: &[u8]) -> Result<Self, BulkError> {
         let file = open_output(path, OPEN_EXISTING)?;
-        Ok(Self { file, stats: Stats::Local(BulkStats::default()) })
+        Ok(Self { file, stats: Stats::Owned(BulkStats::default()) })
     }
 
     /// Creates a file, truncating an existing file at that path.
     #[blaze::noalloc]
     pub fn create(path: &[u8]) -> Result<Self, BulkError> {
         let file = open_output(path, CREATE_ALWAYS)?;
-        Ok(Self { file, stats: Stats::Local(BulkStats::default()) })
+        Ok(Self { file, stats: Stats::Owned(BulkStats::default()) })
     }
 
     /// Creates a new staging file, refusing to open an existing directory entry.
     #[blaze::noalloc]
     pub fn create_new(path: &[u8]) -> Result<Self, BulkError> {
         let file = open_output(path, CREATE_NEW)?;
-        Ok(Self { file, stats: Stats::Local(BulkStats::default()) })
+        Ok(Self { file, stats: Stats::Owned(BulkStats::default()) })
     }
 }
 
@@ -522,33 +498,7 @@ pub(super) fn read_host_file_chunked(
     .map_err(|error| os_error(BulkOp::Open, error))?;
     // SAFETY: `create_file` returned a new owned file handle.
     let file = unsafe { OwnedHandle::from_raw(raw) };
-    let slot = pool.slot_slice_mut(0)?;
-    let mut offset = 0u64;
-    let mut retries = 0usize;
-    loop {
-        let window = slot.len().min(u32::MAX as usize);
-        let Some(buf) = slot.get_mut(..window) else {
-            break;
-        };
-        match read_at(file.handle(), offset, buf).map_err(WinError::to_errno) {
-            Ok(0) => break,
-            Ok(n) => {
-                retries = 0;
-                stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-                if let Some(chunk) = buf.get(..n) {
-                    on_chunk(chunk);
-                }
-                offset = offset.saturating_add(n as u64);
-            }
-            Err(errno) if matches!(errno, Errno::Intr | Errno::Again) => {
-                if retries >= MAX_SHORT_IO_RETRIES {
-                    return Err(BulkError::Os { op: BulkOp::ReadFixed, errno });
-                }
-                retries = retries.saturating_add(1);
-                stats.short_io_retries = stats.short_io_retries.saturating_add(1);
-            }
-            Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
-        }
-    }
-    Ok(offset)
+    read_chunks(pool, stats, on_chunk, u32::MAX as usize, |buf, offset| {
+        read_at(file.handle(), offset, buf).map_err(WinError::to_errno)
+    })
 }

@@ -517,14 +517,8 @@ pub use crate::macos::cold::pthread_set_qos_class_self_np;
 // Typed wrappers.
 // ---------------------------------------------------------------------------------------------
 
-/// A pthread call's result: 0, or the error's number (pthreads return it; they set no
-/// `errno`).
 #[cfg(target_os = "macos")]
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn checked(code: c_int) -> Result<(), Errno> {
-    if code == 0 { Ok(()) } else { Err(Errno::from_raw(code as u16)) }
-}
+use crate::posix::returned;
 
 /// A new thread key with `destructor`: `pthread_key_create`. [`Errno::Again`] when the
 /// process has used all of its keys. Used by blaze-launch-rt's thread-local tables and
@@ -538,7 +532,7 @@ pub fn key_create(destructor: pthread_key_destructor) -> Result<pthread_key_t, E
     let mut key: pthread_key_t = 0;
     // SAFETY: `key` is a live local the call writes once; the destructor, if any, is a
     // function the caller gave for this key's values.
-    checked(unsafe { pthread_key_create(&raw mut key, destructor) })?;
+    returned(unsafe { pthread_key_create(&raw mut key, destructor) })?;
     Ok(key)
 }
 
@@ -551,7 +545,7 @@ pub fn key_create(destructor: pthread_key_destructor) -> Result<pthread_key_t, E
 #[blaze::nopanic]
 pub fn key_delete(key: pthread_key_t) -> Result<(), Errno> {
     // SAFETY: the call takes a number; an unknown key is refused with `EINVAL`.
-    checked(unsafe { pthread_key_delete(key) })
+    returned(unsafe { pthread_key_delete(key) })
 }
 
 /// `pthread_setspecific`: the calling thread's value under `key` set. [`Errno::NoMem`] where
@@ -568,7 +562,7 @@ pub fn key_delete(key: pthread_key_t) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub unsafe fn set_specific(key: pthread_key_t, value: *const c_void) -> Result<(), Errno> {
     // SAFETY: the caller's contract; the library keeps the pointer, never reads it.
-    checked(unsafe { pthread_setspecific(key, value) })
+    returned(unsafe { pthread_setspecific(key, value) })
 }
 
 /// The range of a thread's stack: `[low, high)`, the stack growing down from `high`. On Linux

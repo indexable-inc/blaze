@@ -1,16 +1,18 @@
 //! dups: workspace duplication & closed-vocabulary drift checker backed by `crates/blaze-lint::dup`.
 //!
-//! Thin driver over `blaze_lint::dup::{fingerprint_file, find_duplicates, scan_vocab_literals}`
+//! Driver over `blaze_lint::dup::{fingerprint_file, find_duplicates}`, `blaze_lint::scan::vocab`
 //! and `blaze_script::ratchet` (replaces the former 6.8K-LOC standalone AST/shingle engine):
 //! - `vocab-check` / `vocab-write`: cross-crate repeated `BLAZE_*`/`CARGO_*` env vars, target
 //!   triples, and `--flag-name` CLI flags (`tools/ratchets/vocab.txt`, run in `tools/gate.txt`).
 //! - `check` / `write` / `summary` / `findings`: alpha-normalized exact clones & MinHash near
 //!   clones across workspace crates (`tools/ratchets/dups.txt`, run in `dedup-audit.yaml`).
-//! - `selftest`: planted-bug controls for clones and vocab drift.
+//! - `jank`: duplicate clusters, orphan modules, giant files and repeated public type names.
+//! - `selftest`: planted controls for duplicates, vocab drift and jank.
 //!
 //!     blaze run -q -p scripts --bin dups -- '{"command": "vocab-check", "base": "origin/main"}'
 //!     blaze run -q -p scripts --bin dups -- '{"command": "check"}'
 //!     blaze run -q -p scripts --bin dups -- '{"command": "summary"}'
+//!     blaze run -q -p scripts --bin dups -- '{"command": "jank"}'
 //!     blaze run -q -p scripts --bin dups -- selftest
 
 const DOC: &str = r#"dups: workspace duplication & closed-vocabulary drift checker (`blaze-lint::dup`).
@@ -21,33 +23,41 @@ const DOC: &str = r#"dups: workspace duplication & closed-vocabulary drift check
     blaze run -q -p scripts --bin dups -- '{"command": "write"}'
     blaze run -q -p scripts --bin dups -- '{"command": "summary"}'
     blaze run -q -p scripts --bin dups -- '{"command": "findings"}'
+    blaze run -q -p scripts --bin dups -- '{"command": "jank"}'
     blaze run -q -p scripts --bin dups -- selftest
 
-    command   vocab-check | vocab-write | check | write | summary | findings
+    command   vocab-check | vocab-write | check | write | summary | findings | jank
+    jank      top 20 crates and top 20 clusters per kind by wasted tokens, unreachable src files,
+              files over 5,000 lines and public struct/enum names shared by crates
+              Follows literal paths and concat! with literals or CARGO_MANIFEST_DIR.
+              Macro-generated modules and dynamic paths may appear as orphans.
     root      the checkout (".")
     base      the commit the change is against, or null
 "#;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write,
     fs,
     path::{Path, PathBuf},
 };
 
+use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_lint::{
-    dup::{CloneKind, HealthLimits, find_duplicates, fingerprint_file},
+    dup::{CloneKind, DuplicateFinding, HealthLimits, find_duplicates, fingerprint_file},
     scan::vocab,
 };
-use blaze_own::Alloc;
+use blaze_own::{AVec, Alloc};
 use blaze_script::{
     TempDir, fail,
     finding::{self, Finding},
     input::{self, Fields, Input, InputError},
     ratchet::{self, Hit, Policy, Run, Tests, Workspaces},
-    universal_newlines,
+    toml, universal_newlines,
 };
 
 const SCRIPT: &str = "dups";
+const GIANT_FILE_LOC: usize = 5_000;
 const RATCHET_LIST: &str = "tools/ratchets/dups.txt";
 const VOCAB_RATCHET_LIST: &str = "tools/ratchets/vocab.txt";
 const TEST_DIRS: [&str; 4] = ["tests", "benches", "test_data", "fixtures"];
@@ -85,7 +95,7 @@ impl Input for Args {
         Ok(Args {
             command: f.one_of(
                 "command",
-                &["check", "write", "summary", "findings", "vocab-check", "vocab-write"],
+                &["check", "write", "summary", "findings", "jank", "vocab-check", "vocab-write"],
                 None,
             )?,
             root: f.str("root", Some("."))?,
@@ -281,19 +291,28 @@ fn vocab_hits(root: &Path, tests: &Tests, alloc: Alloc<'_>) -> (usize, BTreeMap<
 }
 
 /// Structural function duplicate hits via `blaze_lint::dup::{fingerprint_file, find_duplicates}`.
-fn dup_hits(root: &Path, tests: &Tests, alloc: Alloc<'_>) -> (usize, usize, BTreeMap<String, Vec<Hit<String>>>) {
-    let files = collect_sources(root, tests);
+fn duplicates<'a>(files: &[SourceFile], alloc: Alloc<'a>) -> AVec<'a, DuplicateFinding> {
     let mut fps = Vec::new();
     for (idx, sf) in files.iter().enumerate() {
         let file_fps = fingerprint_file(idx as u32, &sf.text, HealthLimits::DEFAULT.min_dup_tokens, alloc);
+        // Fingerprints are emitted in source order. Count each newline just once.
+        let mut counted = 0;
+        let mut line = 0usize;
         for &fp in file_fps.iter() {
-            let line = byte_to_line(&sf.text, fp.range.start as usize);
-            if !sf.test_lines.get(line.saturating_sub(1)).copied().unwrap_or(false) {
+            let start = fp.range.start as usize;
+            line += sf.text.as_bytes()[counted..start].iter().filter(|&&b| b == b'\n').count();
+            counted = start;
+            if !sf.test_lines.get(line).copied().unwrap_or(false) {
                 fps.push(fp);
             }
         }
     }
-    let findings = find_duplicates(&fps, alloc);
+    find_duplicates(&fps, alloc)
+}
+
+fn dup_hits(root: &Path, tests: &Tests, alloc: Alloc<'_>) -> (usize, usize, BTreeMap<String, Vec<Hit<String>>>) {
+    let files = collect_sources(root, tests);
+    let findings = duplicates(&files, alloc);
     let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut out: BTreeMap<String, Vec<Hit<String>>> = BTreeMap::new();
     let mut exact = 0usize;
@@ -323,9 +342,411 @@ fn dup_hits(root: &Path, tests: &Tests, alloc: Alloc<'_>) -> (usize, usize, BTre
     (exact, near, out)
 }
 
+/// Resolve workspace-relative edges lexically, including paths through a virtual inline module.
+fn normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            out.pop();
+        } else {
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// Register declared targets and return whether to discover binaries under src/bin.
+fn crate_roots(root: &Path, dir: &Path, roots: &mut BTreeSet<PathBuf>) -> bool {
+    let manifest = root.join(dir).join("Cargo.toml");
+    if !manifest.is_file() {
+        for name in ["src/lib.rs", "src/main.rs", "build.rs"] {
+            roots.insert(dir.join(name));
+        }
+        return true;
+    }
+    let text = fs::read_to_string(&manifest)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", manifest.display())));
+    let doc = toml::parse(&text)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {}", manifest.display(), e.display(&text))));
+    let package = |key: &str| doc.get("package").and_then(|p| p.get(key));
+    let enabled = |key: &str| package(key).and_then(toml::Value::as_bool) != Some(false);
+    if doc.get("lib").is_some() || enabled("autolib") {
+        let path = doc.get("lib").and_then(|lib| lib.get("path")).and_then(toml::Value::as_str);
+        roots.insert(normalized(&dir.join(path.unwrap_or("src/lib.rs"))));
+    }
+    if enabled("build") {
+        let path = package("build").and_then(toml::Value::as_str).unwrap_or("build.rs");
+        roots.insert(normalized(&dir.join(path)));
+    }
+    let autobins = enabled("autobins");
+    if autobins {
+        roots.insert(dir.join("src/main.rs"));
+    }
+    for target in doc.get("bin").and_then(toml::Value::as_list).into_iter().flatten() {
+        if let Some(path) = target.get("path").and_then(toml::Value::as_str) {
+            roots.insert(normalized(&dir.join(path)));
+        } else if let Some(name) = target.get("name").and_then(toml::Value::as_str) {
+            if package("name").and_then(toml::Value::as_str) == Some(name) {
+                roots.insert(dir.join("src/main.rs"));
+            }
+            roots.insert(dir.join(format!("src/bin/{name}.rs")));
+            roots.insert(dir.join("src/bin").join(name).join("main.rs"));
+        }
+    }
+    autobins
+}
+
+fn string_literal(token: &str) -> Option<&str> {
+    let quoted = token.strip_prefix('r').unwrap_or(token).trim_matches('#');
+    quoted.strip_prefix('"')?.strip_suffix('"')
+}
+
+/// Only resolve known inputs. In particular OUT_DIR is not a source directory.
+fn include_path(mut args: &[&str], parent: &Path, krate: &Path) -> Option<PathBuf> {
+    if let ["concat", "!", "(", inner @ .., ")"] = args {
+        args = inner;
+    }
+    let mut path = String::new();
+    let manifest_relative = if let ["env", "!", "(", key, ")", ",", rest @ ..] = args {
+        if string_literal(key)? != "CARGO_MANIFEST_DIR" {
+            return None;
+        }
+        args = rest;
+        true
+    } else {
+        false
+    };
+    for &part in args {
+        if part != "," {
+            path.push_str(string_literal(part)?);
+        }
+    }
+    let target = if manifest_relative {
+        krate.join(path.trim_start_matches('/'))
+    } else {
+        parent.join(path)
+    };
+    Some(normalized(&target))
+}
+
+fn group_end(tokens: &[&str], start: usize) -> usize {
+    let mut depth = 0usize;
+    for (i, &token) in tokens.iter().enumerate().skip(start) {
+        match token {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+#[derive(Default)]
+struct Items {
+    edges: Vec<(PathBuf, bool)>,
+    types: Vec<(String, usize)>,
+}
+
+fn scan_items(file: &SourceFile, krate: &Path, sibling_modules: bool, explicit: &mut BTreeSet<PathBuf>) -> Items {
+    let mut tokens = Vec::new();
+    let mut lines = Vec::new();
+    let mut at = 0;
+    let mut line = 1;
+    for token in tokenize(&file.text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let end = at + token.len as usize;
+        let piece = &file.text[at..end];
+        if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. }
+            | TokenKind::BlockComment { .. } | TokenKind::Frontmatter { .. })
+        {
+            tokens.push(piece);
+            lines.push(line);
+        }
+        line += piece.bytes().filter(|&b| b == b'\n').count();
+        at = end;
+    }
+
+    let path = Path::new(&file.rel_path);
+    let parent = path.parent().unwrap();
+    let mut dir = if sibling_modules || path.ends_with("mod.rs") {
+        parent.to_owned()
+    } else {
+        path.with_extension("")
+    };
+    let mut items = Items::default();
+    let mut modules = Vec::new();
+    let mut depth = 0usize;
+    let mut attr = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let line = lines[i];
+        let test = file.test_lines.get(line - 1).copied().unwrap_or(false);
+        let path_dir = if modules.is_empty() { parent } else { dir.as_path() };
+        match &tokens[i..] {
+            ["#", "[", ..] => {
+                let end = group_end(&tokens, i + 1);
+                if let ["path", "=", lit] = &tokens[i + 2..end] {
+                    attr = string_literal(lit).map(|name| normalized(&path_dir.join(name)));
+                }
+                i = end + 1;
+                continue;
+            }
+            ["mod", name, ";", ..] => {
+                if let Some(path) = attr.take() {
+                    explicit.insert(path.clone());
+                    items.edges.push((path, test));
+                } else {
+                    let name = name.trim_start_matches("r#");
+                    items.edges.push((dir.join(format!("{name}.rs")), test));
+                    items.edges.push((dir.join(name).join("mod.rs"), test));
+                }
+            }
+            ["mod", name, "{", ..] => {
+                let child = attr.take().unwrap_or_else(|| dir.join(name.trim_start_matches("r#")));
+                modules.push((depth, dir));
+                dir = child;
+            }
+            ["pub", "struct" | "enum", name, ..] if !test => {
+                items.types.push((name.trim_start_matches("r#").to_owned(), line));
+            }
+            ["include", "!", "(", ..] => {
+                let end = group_end(&tokens, i + 2);
+                if let Some(path) = include_path(&tokens[i + 3..end], parent, krate) {
+                    explicit.insert(path.clone());
+                    items.edges.push((path, test));
+                }
+                i = end + 1;
+                continue;
+            }
+            ["macro_rules", "!", _, "(" | "{" | "[", ..] => {
+                i = group_end(&tokens, i + 3) + 1;
+                continue;
+            }
+            ["macro", _, "(" | "{", ..] => {
+                let end = group_end(&tokens, i + 2);
+                i = if tokens[i + 2] == "(" && tokens.get(end + 1) == Some(&"{") {
+                    group_end(&tokens, end + 1) + 1
+                } else {
+                    end + 1
+                };
+                continue;
+            }
+            [_, "!", "(" | "{" | "[", ..] if tokens[i].starts_with(|c: char| c.is_alphabetic() || c == '_') => {
+                i = group_end(&tokens, i + 2) + 1;
+                continue;
+            }
+            ["{", ..] => depth += 1,
+            ["}", ..] => {
+                depth = depth.saturating_sub(1);
+                if modules.last().is_some_and(|m| m.0 == depth) {
+                    dir = modules.pop().unwrap().1;
+                }
+            }
+            [";", ..] => attr = None,
+            _ => {}
+        }
+        i += 1;
+    }
+    items
+}
+
+type Site = (u32, u32);
+
+#[derive(Default)]
+struct Cluster {
+    members: Vec<Site>,
+    wasted: u64,
+}
+
+/// Findings arrive heaviest first. Join components only once per edge that connects
+/// two previously separate groups, so a triangle of near matches costs two copies.
+fn report_duplicates(files: &[SourceFile], alloc: Alloc<'_>, out: &mut String) {
+    let findings = duplicates(files, alloc);
+    let mut by_crate = BTreeMap::<&str, u64>::new();
+    let mut sections = String::new();
+    for (kind, label) in [(CloneKind::ExactClone, "exact"), (CloneKind::NearClone, "near")] {
+        let mut ids = BTreeMap::new();
+        let mut groups = Vec::<Cluster>::new();
+        for f in findings.iter().filter(|f| f.kind == kind) {
+            let first = (f.first_file, f.first_range.start);
+            let second = (f.second_file, f.second_range.start);
+            for site in [first, second] {
+                ids.entry(site).or_insert_with(|| {
+                    groups.push(Cluster { members: vec![site], wasted: 0 });
+                    groups.len() - 1
+                });
+            }
+            let (mut a, mut b) = (ids[&first], ids[&second]);
+            if a == b {
+                continue;
+            }
+            if groups[a].members.len() < groups[b].members.len() {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let smaller = std::mem::take(&mut groups[b]);
+            // Charge the absorbed group's representative once, even when several
+            // near pairs share the same second endpoint.
+            let krate = files[smaller.members[0].0 as usize].krate.as_str();
+            for &site in &smaller.members {
+                ids.insert(site, a);
+            }
+            groups[a].members.extend(smaller.members);
+            groups[a].wasted += smaller.wasted + u64::from(f.wasted_tokens);
+            *by_crate.entry(krate).or_default() += u64::from(f.wasted_tokens);
+        }
+        groups.retain(|g| !g.members.is_empty());
+        groups.sort_by_key(|g| std::cmp::Reverse(g.wasted));
+        writeln!(sections, "{label} duplicate clusters ({})", groups.len()).unwrap();
+        for group in groups.iter().take(20) {
+            write!(sections, "  {} wasted tokens", group.wasted).unwrap();
+            for &(idx, byte) in &group.members {
+                let file = &files[idx as usize];
+                write!(sections, "  {}:{}", file.rel_path, byte_to_line(&file.text, byte as usize)).unwrap();
+            }
+            sections.push('\n');
+        }
+    }
+    let mut ranked: Vec<_> = by_crate.into_iter().collect();
+    ranked.sort_by_key(|&(_, wasted)| std::cmp::Reverse(wasted));
+    writeln!(out, "Top crates by wasted tokens").unwrap();
+    for (name, wasted) in ranked.iter().take(20) {
+        writeln!(out, "  {wasted:>8}  {name}").unwrap();
+    }
+    out.push_str(&sections);
+}
+
+fn reachable(graph: &BTreeMap<PathBuf, Items>, mut todo: Vec<PathBuf>) -> BTreeSet<PathBuf> {
+    let mut seen = BTreeSet::new();
+    while let Some(path) = todo.pop() {
+        if let Some(items) = graph.get(&path)
+            && seen.insert(path)
+        {
+            for (child, test) in &items.edges {
+                if !test {
+                    todo.push(child.clone());
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn giant_files(files: &[SourceFile], limit: usize) -> Vec<(usize, &str)> {
+    let mut giants = Vec::new();
+    for file in files {
+        let loc = file.text.lines().count();
+        if loc > limit {
+            giants.push((loc, file.rel_path.as_str()));
+        }
+    }
+    giants.sort_by_key(|&(loc, _)| std::cmp::Reverse(loc));
+    giants
+}
+
+fn jank(root: &Path, tests: &Tests, alloc: Alloc<'_>, limit: usize) -> String {
+    let mut files = collect_sources(root, tests);
+    files.retain(|file| {
+        !file.text.lines().take(5).any(|line| {
+            let line = line.trim_start();
+            (line.starts_with("//") || line.starts_with("/*"))
+                && (line.contains("@generated") || line.contains("automatically generated"))
+        })
+    });
+    let mut manifests = BTreeMap::new();
+    let mut dirs = BTreeMap::new();
+    let mut roots = BTreeSet::new();
+    let mut graph = BTreeMap::new();
+    let mut explicit = BTreeSet::new();
+    let mut sources = BTreeMap::new();
+    let mut candidates = BTreeSet::new();
+    for file in &files {
+        let parts: Vec<_> = file.rel_path.split('/').map(str::to_owned).collect();
+        let dir = Path::new("crates").join(ratchet::crate_of(root, &parts, &mut manifests));
+        let autobins = *dirs.entry(dir.clone()).or_insert_with(|| crate_roots(root, &dir, &mut roots));
+        let path = PathBuf::from(&file.rel_path);
+        if let Ok(src) = path.strip_prefix(dir.join("src")) {
+            candidates.insert(path.clone());
+            if autobins && let Ok(bin) = src.strip_prefix("bin")
+                && (bin.components().count() == 1 || (bin.components().count() == 2 && bin.ends_with("main.rs")))
+            {
+                roots.insert(path.clone());
+            }
+        }
+        let items = scan_items(file, &dir, roots.contains(&path), &mut explicit);
+        if !items.edges.is_empty() && !roots.contains(&path) && !path.ends_with("mod.rs") {
+            sources.insert(path.clone(), (file, dir));
+        }
+        graph.insert(path, items);
+    }
+    // A file loaded by #[path] or include! resolves children beside itself. Revisit
+    // only those targets with outgoing edges, independent of source traversal order.
+    while let Some(path) = explicit.pop_first() {
+        if let Some((file, dir)) = sources.remove(&path) {
+            graph.insert(path, scan_items(file, &dir, true, &mut explicit));
+        }
+    }
+    drop(sources);
+    let mut test_roots = Vec::new();
+    for items in graph.values() {
+        for (child, test) in &items.edges {
+            if *test {
+                test_roots.push(child.clone());
+            }
+        }
+    }
+    let live = reachable(&graph, roots.into_iter().collect());
+    let test_only = reachable(&graph, test_roots);
+    files.retain(|f| {
+        let path = Path::new(&f.rel_path);
+        live.contains(path) || !test_only.contains(path)
+    });
+
+    let mut out = String::new();
+    report_duplicates(&files, alloc, &mut out);
+    let mut orphans = Vec::new();
+    let mut names = BTreeMap::<&str, BTreeMap<&str, Vec<(&str, usize)>>>::new();
+    for file in &files {
+        let path = Path::new(&file.rel_path);
+        if candidates.contains(path) && !live.contains(path) {
+            orphans.push(&file.rel_path);
+        }
+        for (name, line) in &graph[path].types {
+            names.entry(name).or_default().entry(&file.krate).or_default().push((&file.rel_path, *line));
+        }
+    }
+    orphans.sort_unstable();
+    writeln!(out, "Orphaned source files ({})", orphans.len()).unwrap();
+    for path in orphans {
+        writeln!(out, "  {path}").unwrap();
+    }
+    let giants = giant_files(&files, limit);
+    writeln!(out, "Giant files over {limit} LOC ({})", giants.len()).unwrap();
+    for (loc, path) in giants {
+        writeln!(out, "  {loc} LOC  {path}").unwrap();
+    }
+    let mut collisions: Vec<_> = names.into_iter().filter(|(_, crates)| crates.len() >= 2).collect();
+    collisions.sort_by_key(|(_, crates)| std::cmp::Reverse(crates.len()));
+    writeln!(out, "Cross-crate public type collisions ({})", collisions.len()).unwrap();
+    for (name, crates) in collisions {
+        write!(out, "  {name} ({} crates)", crates.len()).unwrap();
+        for (krate, sites) in crates {
+            for (path, line) in sites {
+                write!(out, "  {krate} {path}:{line}").unwrap();
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn main_with(tests: &Tests, args: &Args, alloc: Alloc<'_>) {
     let root = PathBuf::from(&args.root);
     match args.command.as_str() {
+        "jank" => print!("{}", jank(&root, tests, alloc, GIANT_FILE_LOC)),
         "vocab-check" | "vocab-write" => {
             let (groups, hits) = vocab_hits(&root, tests, alloc);
             let total: usize = hits.values().map(Vec::len).sum();
@@ -408,7 +829,7 @@ fn main_with(tests: &Tests, args: &Args, alloc: Alloc<'_>) {
             let found = hits
                 .iter()
                 .flat_map(|(krate, list)| {
-                    list.iter().map(|h| Finding {
+                    list.iter().map(move |h| Finding {
                         krate: krate.clone(),
                         file: h.path.clone(),
                         line: h.line,
@@ -429,8 +850,16 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n").unwrap();
     fs::create_dir_all(root.join("crates/a/src")).unwrap();
     fs::create_dir_all(root.join("crates/b/src")).unwrap();
-    fs::write(root.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
-    fs::write(root.join("crates/b/Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
+    fs::write(
+        root.join("crates/a/Cargo.toml"),
+        "[package]\nname = 'a'\n[[bin]]\nname = 'custom'\npath = 'src/custom.rs'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/b/Cargo.toml"),
+        "[package]\nname = 'b'\nautobins = false\nbuild = 'src/bootstrap.rs'\n[lib]\npath = 'src/entry.rs'\n",
+    )
+    .unwrap();
 
     fs::write(
         root.join("crates/a/src/lib.rs"),
@@ -447,6 +876,18 @@ pub fn compute_a(xs: &[u64], cap: u64) -> u64 {
     sum
 }
 pub fn env_a() -> &'static str { "BLAZE_SHARED_ENV" }
+mod tree;
+#[path = "renamed.rs"]
+pub mod actual;
+include!("direct.rs");
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/", "joined.rs"));
+mod inline { mod child; }
+// mod orphan;
+/* include!("orphan.rs"); */
+const TEXT: &str = "mod orphan;";
+pub struct Shared;
+pub enum TestOnly {}
+pub struct Fake;
 "#,
     )
     .unwrap();
@@ -465,8 +906,14 @@ pub fn compute_b(vals: &[u64], limit: u64) -> u64 {
     total
 }
 pub fn env_b() -> &'static str { "BLAZE_SHARED_ENV" }
+pub enum Shared {}
+// pub struct Fake;
+const TEXT: &str = "pub struct Fake;";
+macro_rules! fake { () => { pub struct Fake; } }
+fake_input! { pub enum Fake {} }
 #[cfg(test)]
 mod tests {
+    pub struct TestOnly;
     pub fn test_env() -> &'static str { "BLAZE_ONLY_TEST" }
 }
 "#,
@@ -482,6 +929,51 @@ mod tests {
         groups == 1 && vhits.get("a").is_some_and(|v| v.len() == 1) && vhits.get("b").is_some_and(|v| v.len() == 1),
         &format!("vocab cross-crate duplicate detected: groups={groups}, hits={vhits:?}"),
     );
+    fs::write(root.join("crates/a/build.rs"), "include!(\"src/build_input.rs\");").unwrap();
+    fs::write(root.join("crates/b/src/entry.rs"), "mod lib;\n").unwrap();
+    fs::write(root.join("crates/b/src/bootstrap.rs"), "").unwrap();
+    fs::write(root.join("crates/b/src/main.rs"), "").unwrap();
+    let src = root.join("crates/a/src");
+    for (name, text) in [
+        ("tree.rs", "mod branch;"),
+        ("tree/branch/mod.rs", "mod leaf;"),
+        ("tree/branch/leaf.rs", ""),
+        ("inline/child.rs", ""),
+        ("renamed.rs", "mod sibling;"),
+        ("sibling.rs", ""),
+        ("direct.rs", "mod included_child;"),
+        ("included_child.rs", ""),
+        ("joined.rs", ""),
+        ("custom.rs", "mod helper;"),
+        ("helper.rs", ""),
+        ("bin/tool.rs", ""),
+        ("build_input.rs", ""),
+        ("tables.rs", "// @generated\npub enum Fake {}\n"),
+        ("orphan.rs", "mod detached;"),
+        ("orphan/detached.rs", ""),
+        ("generated/skip.rs", "pub struct TestOnly;"),
+        ("examples/skip.rs", ""),
+        ("huge_tests.rs", ""),
+    ] {
+        let path = src.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let report = jank(root, tests, alloc, 1);
+    for control in [
+        "Top crates by wasted tokens\n",
+        "exact duplicate clusters (1)\n  ",
+        "wasted tokens  crates/a/src/lib.rs:2  crates/b/src/lib.rs:2",
+        "Orphaned source files (3)\n  crates/a/src/orphan.rs\n  crates/a/src/orphan/detached.rs\n  crates/b/src/main.rs\n",
+        "Giant files over 1 LOC (2)",
+        "LOC  crates/a/src/lib.rs",
+        "LOC  crates/b/src/lib.rs",
+        "Cross-crate public type collisions (1)\n  Shared (2 crates)  a crates/a/src/lib.rs:",
+        "  b crates/b/src/lib.rs:",
+    ] {
+        blaze_script::expect(SCRIPT, report.contains(control), &format!("missing {control:?} in {report}"));
+    }
+    blaze_script::expect(SCRIPT, !report.contains("TestOnly") && !report.contains("Fake"), &report);
     println!("{SCRIPT} selftest: ok");
 }
 

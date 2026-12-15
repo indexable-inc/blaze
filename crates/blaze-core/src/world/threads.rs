@@ -1297,11 +1297,11 @@ pub mod scheduled {
 
     use super::{Access, Value, here, loads, stores};
 
-    macro_rules! scheduled_int {
-        ($(#[$doc:meta])* $name:ident, $int:ty) => {
+    macro_rules! scheduled_atomic {
+        ($(#[$doc:meta])* $vis:vis $name:ident, $int:ident) => {
             $(#[$doc])*
             #[repr(transparent)]
-            pub struct $name(pub(super) core::sync::atomic::$name);
+            pub struct $name($vis core::sync::atomic::$name);
 
             impl $name {
                 pub const fn new(value: $int) -> $name {
@@ -1422,19 +1422,16 @@ pub mod scheduled {
                     }
                 }
 
-                scheduled_int!(@fetch fetch_add, $int, |old, value| old.wrapping_add(value));
-                scheduled_int!(@fetch fetch_sub, $int, |old, value| old.wrapping_sub(value));
-                scheduled_int!(@fetch fetch_and, $int, |old, value| old & value);
-                scheduled_int!(@fetch fetch_or, $int, |old, value| old | value);
-                scheduled_int!(@fetch fetch_xor, $int, |old, value| old ^ value);
-                scheduled_int!(@fetch fetch_nand, $int, |old, value| !(old & value));
-                scheduled_int!(@fetch fetch_max, $int, |old, value| old.max(value));
-                scheduled_int!(@fetch fetch_min, $int, |old, value| old.min(value));
+                scheduled_atomic!(@fetch fetch_and, $int, |old, value| old & value);
+                scheduled_atomic!(@fetch fetch_or, $int, |old, value| old | value);
+                scheduled_atomic!(@fetch fetch_xor, $int, |old, value| old ^ value);
+                scheduled_atomic!(@fetch fetch_nand, $int, |old, value| !(old & value));
+                scheduled_atomic!(@extra $int);
             }
 
             impl Default for $name {
                 fn default() -> $name {
-                    $name::new(0)
+                    $name::new(<$int>::default())
                 }
             }
 
@@ -1449,6 +1446,13 @@ pub mod scheduled {
                     fmt::Debug::fmt(&self.0, f)
                 }
             }
+        };
+        (@extra bool) => {};
+        (@extra $int:ty) => {
+            scheduled_atomic!(@fetch fetch_add, $int, |old, value| old.wrapping_add(value));
+            scheduled_atomic!(@fetch fetch_sub, $int, |old, value| old.wrapping_sub(value));
+            scheduled_atomic!(@fetch fetch_max, $int, |old, value| old.max(value));
+            scheduled_atomic!(@fetch fetch_min, $int, |old, value| old.min(value));
         };
         (@fetch $op:ident, $int:ty, |$old:ident, $value:ident| $new:expr) => {
             pub fn $op(&self, value: $int, order: Ordering) -> $int {
@@ -1479,173 +1483,29 @@ pub mod scheduled {
         if got.flag { Ok(T::of_world(got.value)) } else { Err(T::of_world(got.value)) }
     }
 
-    scheduled_int!(
+    scheduled_atomic!(
         /// `AtomicU32`, scheduled.
-        AtomicU32,
+        pub(super) AtomicU32,
         u32
     );
-    scheduled_int!(
+    scheduled_atomic!(
         /// `AtomicU64`, scheduled.
-        AtomicU64,
+        pub(super) AtomicU64,
         u64
     );
-    scheduled_int!(
+    scheduled_atomic!(
         /// `AtomicUsize`, scheduled.
-        AtomicUsize,
+        pub(super) AtomicUsize,
         usize
     );
 
-    /// `AtomicBool`, scheduled.
-    #[repr(transparent)]
-    pub struct AtomicBool(core::sync::atomic::AtomicBool);
-
-    macro_rules! scheduled_bool_fetch {
-        ($($op:ident: |$old:ident, $value:ident| $new:expr),*) => {
-            $(
-                pub fn $op(&self, value: bool, order: Ordering) -> bool {
-                    match here() {
-                        Some(member) => member.op(
-                            &self.0,
-                            &[order],
-                            Access::Update {
-                                change: &|old| {
-                                    let ($old, $value) = (bool::of_world(old), value);
-                                    Some(($new).to_world())
-                                },
-                                weak: false,
-                                success: order,
-                                failure: order,
-                            },
-                            |_| self.0.$op(value, order),
-                            |got| bool::of_world(got.value),
-                        ),
-                        None => self.0.$op(value, order),
-                    }
-                }
-            )*
-        };
-    }
+    scheduled_atomic!(
+        /// `AtomicBool`, scheduled.
+        AtomicBool,
+        bool
+    );
 
     impl AtomicBool {
-        pub const fn new(value: bool) -> AtomicBool {
-            AtomicBool(core::sync::atomic::AtomicBool::new(value))
-        }
-
-        pub const fn as_ptr(&self) -> *mut bool {
-            self.0.as_ptr()
-        }
-
-        pub fn get_mut(&mut self) -> &mut bool {
-            self.0.get_mut()
-        }
-
-        pub fn into_inner(self) -> bool {
-            self.0.into_inner()
-        }
-
-        pub fn load(&self, order: Ordering) -> bool {
-            match here() {
-                Some(member) if loads(order) => member.op(
-                    &self.0,
-                    &[order],
-                    Access::Load(order),
-                    |_| self.0.load(order),
-                    |got| bool::of_world(got.value),
-                ),
-                _ => self.0.load(order),
-            }
-        }
-
-        pub fn store(&self, value: bool, order: Ordering) {
-            match here() {
-                Some(member) if stores(order) => member.op(
-                    &self.0,
-                    &[order],
-                    Access::Store(value.to_world(), order),
-                    |_| self.0.store(value, order),
-                    |_| (),
-                ),
-                _ => self.0.store(value, order),
-            }
-        }
-
-        pub fn swap(&self, value: bool, order: Ordering) -> bool {
-            match here() {
-                Some(member) => member.op(
-                    &self.0,
-                    &[order],
-                    Access::Update { change: &|_| Some(value.to_world()), weak: false, success: order, failure: order },
-                    |_| self.0.swap(value, order),
-                    |got| bool::of_world(got.value),
-                ),
-                None => self.0.swap(value, order),
-            }
-        }
-
-        pub fn compare_exchange(
-            &self,
-            current: bool,
-            new: bool,
-            success: Ordering,
-            failure: Ordering,
-        ) -> Result<bool, bool> {
-            match here() {
-                Some(member) if loads(failure) => member.op(
-                    &self.0,
-                    &[success, failure],
-                    Access::Update {
-                        change: &|old| (old == current.to_world()).then(|| new.to_world()),
-                        weak: false,
-                        success,
-                        failure,
-                    },
-                    |_| self.0.compare_exchange(current, new, success, failure),
-                    |got| compared(got),
-                ),
-                _ => self.0.compare_exchange(current, new, success, failure),
-            }
-        }
-
-        /// On a run's thread of [`super::two`]: pick 1 fails it without writing, `Err` of the
-        /// value it read; any other pick makes it a strong compare. Of [`super::two_weak`]:
-        /// pick 2k reads the message k back and pick 2k+1 fails for nothing having read it.
-        pub fn compare_exchange_weak(
-            &self,
-            current: bool,
-            new: bool,
-            success: Ordering,
-            failure: Ordering,
-        ) -> Result<bool, bool> {
-            match here() {
-                Some(member) if loads(failure) => member.op(
-                    &self.0,
-                    &[success, failure],
-                    Access::Update {
-                        change: &|old| (old == current.to_world()).then(|| new.to_world()),
-                        weak: true,
-                        success,
-                        failure,
-                    },
-                    |pick| {
-                        if pick == 1 {
-                            Err(self.0.load(failure))
-                        } else {
-                            self.0.compare_exchange(current, new, success, failure)
-                        }
-                    },
-                    |got| compared(got),
-                ),
-                _ => self.0.compare_exchange_weak(current, new, success, failure),
-            }
-        }
-
-        scheduled_bool_fetch!(
-            fetch_and: |old, value| old & value,
-            fetch_or: |old, value| old | value,
-            fetch_xor: |old, value| old ^ value,
-            fetch_nand: |old, value| !(old & value)
-        );
-
         pub fn fetch_not(&self, order: Ordering) -> bool {
             match here() {
                 Some(member) => member.op(
@@ -1657,24 +1517,6 @@ pub mod scheduled {
                 ),
                 None => self.0.fetch_not(order),
             }
-        }
-    }
-
-    impl Default for AtomicBool {
-        fn default() -> AtomicBool {
-            AtomicBool::new(false)
-        }
-    }
-
-    impl From<bool> for AtomicBool {
-        fn from(value: bool) -> AtomicBool {
-            AtomicBool::new(value)
-        }
-    }
-
-    impl fmt::Debug for AtomicBool {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            fmt::Debug::fmt(&self.0, f)
         }
     }
 }

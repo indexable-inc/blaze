@@ -12,20 +12,21 @@
 //!
 //! For bump/frame-arena strings see [`crate::FrameString`] (`frame_string.rs`).
 
+#[cfg(target_pointer_width = "64")]
+use core::mem::size_of;
 use core::{
     alloc::Allocator,
     borrow::{Borrow, BorrowMut},
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    mem::size_of,
     ops::{Deref, DerefMut},
     str,
 };
 
 use crate::{
     brand::{BrandedAlloc, DropWith},
-    error::{AllocFailure, fail_in},
+    error::AllocFailure,
     frame_vec::{LenIdx, UnmanagedVecIdx},
 };
 
@@ -60,51 +61,8 @@ pub type SmallUnmanagedString<'id> = UnmanagedStringIdx<'id, u16>;
 pub type LargeUnmanagedString<'id> = UnmanagedStringIdx<'id, usize>;
 
 impl<'id, I: LenIdx> UnmanagedStringIdx<'id, I> {
-    /// Creates an empty `UnmanagedString` with zero allocations (needs no allocator handle).
-    #[inline]
-    pub const fn new() -> Self {
-        Self { bytes: UnmanagedVecIdx::new() }
-    }
-
-    /// Creates an empty `UnmanagedString` with room for at least `capacity` bytes in `alloc`.
-    #[inline]
-    pub fn try_with_capacity_in<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-        capacity: usize,
-    ) -> Result<Self, AllocFailure> {
-        Ok(Self { bytes: UnmanagedVecIdx::try_with_capacity_in(alloc, capacity)? })
-    }
-
-    /// Creates an empty `UnmanagedString` with room for at least `capacity` bytes; panics with
-    /// [`AllocFailure`] on overflow or OOM.
-    #[inline]
-    #[track_caller]
-    pub fn with_capacity_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, capacity: usize) -> Self {
-        match Self::try_with_capacity_in(alloc, capacity) {
-            Ok(s) => s,
-            Err(failure) => fail_in(failure, alloc.alloc()),
-        }
-    }
-
-    /// Creates an `UnmanagedString` holding a copy of `text` in `alloc`.
-    #[inline]
-    pub fn try_from_str_in<A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
-        text: &str,
-    ) -> Result<Self, AllocFailure> {
-        Ok(Self { bytes: UnmanagedVecIdx::try_from_slice_in(alloc, text.as_bytes())? })
-    }
-
-    /// Creates an `UnmanagedString` holding a copy of `text` in `alloc`; panics with
-    /// [`AllocFailure`] on overflow or OOM.
-    #[inline]
-    #[track_caller]
-    pub fn from_str_in<A: Allocator>(alloc: &BrandedAlloc<'id, A>, text: &str) -> Self {
-        match Self::try_from_str_in(alloc, text) {
-            Ok(s) => s,
-            Err(failure) => fail_in(failure, alloc.alloc()),
-        }
-    }
+    utf8_buffer_methods!();
+    branded_string_methods!(UnmanagedVecIdx, alloc: BrandedAlloc<'id, A>);
 
     /// Clones `self` into a fresh `UnmanagedString` backed by `alloc`.
     #[inline]
@@ -121,40 +79,6 @@ impl<'id, I: LenIdx> UnmanagedStringIdx<'id, I> {
     #[track_caller]
     pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
         Self::from_str_in(alloc, self.as_str())
-    }
-
-    /// Reserves room for at least `additional` more bytes in `alloc` (amortized doubling).
-    #[inline]
-    pub fn try_reserve<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        additional: usize,
-    ) -> Result<(), AllocFailure> {
-        self.bytes.try_reserve(alloc, additional)
-    }
-
-    /// [`UnmanagedString::try_reserve`], panicking with [`AllocFailure`] on overflow or OOM.
-    #[inline]
-    #[track_caller]
-    pub fn reserve<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, additional: usize) {
-        self.bytes.reserve(alloc, additional);
-    }
-
-    /// Reserves room for at least `additional` more bytes without exponential over-allocation.
-    #[inline]
-    pub fn try_reserve_exact<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        additional: usize,
-    ) -> Result<(), AllocFailure> {
-        self.bytes.try_reserve_exact(alloc, additional)
-    }
-
-    /// [`UnmanagedString::try_reserve_exact`], panicking with [`AllocFailure`] on overflow or OOM.
-    #[inline]
-    #[track_caller]
-    pub fn reserve_exact<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, additional: usize) {
-        self.bytes.reserve_exact(alloc, additional);
     }
 
     /// Shrinks capacity down to `max(min_capacity, self.len())`; frees the block if `0`.
@@ -188,106 +112,6 @@ impl<'id, I: LenIdx> UnmanagedStringIdx<'id, I> {
     #[track_caller]
     pub fn shrink_to_fit<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>) {
         self.bytes.shrink_to_fit(alloc);
-    }
-
-    /// Appends `text` to `self`, leaving `self` unchanged if allocation fails.
-    #[inline]
-    pub fn try_push_str<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        text: &str,
-    ) -> Result<(), AllocFailure> {
-        self.bytes.try_extend_from_slice(alloc, text.as_bytes())
-    }
-
-    /// Appends `text` to `self`; panics with [`AllocFailure`] on overflow or OOM.
-    #[inline]
-    #[track_caller]
-    pub fn push_str<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, text: &str) {
-        self.bytes.extend_from_slice(alloc, text.as_bytes());
-    }
-
-    /// Appends a single Unicode scalar `ch` to `self`, leaving `self` unchanged on OOM.
-    #[inline]
-    pub fn try_push<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        ch: char,
-    ) -> Result<(), AllocFailure> {
-        let mut buf = [0u8; 4];
-        self.try_push_str(alloc, ch.encode_utf8(&mut buf))
-    }
-
-    /// Appends a single Unicode scalar `ch` to `self`; panics with [`AllocFailure`] on OOM.
-    #[inline]
-    #[track_caller]
-    pub fn push<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>, ch: char) {
-        let mut buf = [0u8; 4];
-        self.push_str(alloc, ch.encode_utf8(&mut buf));
-    }
-
-    /// Views the string contents as `&str`.
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        // SAFETY: `self.bytes` maintains the valid-UTF-8 invariant across all mutations.
-        unsafe { str::from_utf8_unchecked(self.bytes.as_slice()) }
-    }
-
-    /// Views the string contents as `&mut str`.
-    #[inline]
-    pub fn as_mut_str(&mut self) -> &mut str {
-        // SAFETY: `self.bytes` is valid UTF-8, and `&mut str` preserves UTF-8 validity.
-        unsafe { str::from_utf8_unchecked_mut(self.bytes.as_mut_slice()) }
-    }
-
-    /// Views the underlying UTF-8 bytes as `&[u8]`.
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.as_slice()
-    }
-
-    /// Length of the string in bytes.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Length in the native index width `I`.
-    #[inline]
-    pub fn len_idx(&self) -> I {
-        self.bytes.len_idx()
-    }
-
-    /// Returns `true` if the string has a byte length of `0`.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    /// Allocated capacity in bytes.
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.bytes.capacity()
-    }
-
-    /// Allocated capacity in the native index width `I`.
-    #[inline]
-    pub fn cap_idx(&self) -> I {
-        self.bytes.cap_idx()
-    }
-
-    /// Clears the string to length `0` while keeping its allocated buffer.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.bytes.clear();
-    }
-
-    /// Removes and returns the last character, or `None` if empty.
-    #[inline]
-    pub fn pop(&mut self) -> Option<char> {
-        let ch = self.as_str().chars().next_back()?;
-        self.bytes.truncate(self.len() - ch.len_utf8());
-        Some(ch)
     }
 
     /// Lends `self` paired with `alloc` for one formatted write (`write!(s.sink(&alloc), ...)` or
@@ -374,119 +198,9 @@ impl<'a, 'id, I: LenIdx, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
     }
 }
 
-impl<I: LenIdx> Deref for UnmanagedStringIdx<'_, I> {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<I: LenIdx> DerefMut for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut str {
-        self.as_mut_str()
-    }
-}
-
-impl<I: LenIdx> AsRef<str> for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<I: LenIdx> AsRef<[u8]> for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl<I: LenIdx> Borrow<str> for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<I: LenIdx> BorrowMut<str> for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn borrow_mut(&mut self) -> &mut str {
-        self.as_mut_str()
-    }
-}
-
-impl<I: LenIdx> fmt::Debug for UnmanagedStringIdx<'_, I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), f)
-    }
-}
-
-impl<I: LenIdx> fmt::Display for UnmanagedStringIdx<'_, I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.as_str(), f)
-    }
-}
-
-impl<I: LenIdx, J: LenIdx> PartialEq<UnmanagedStringIdx<'_, J>> for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn eq(&self, other: &UnmanagedStringIdx<'_, J>) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl<I: LenIdx> PartialEq<str> for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl<I: LenIdx> PartialEq<&str> for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl<I: LenIdx> PartialEq<UnmanagedStringIdx<'_, I>> for str {
-    #[inline]
-    fn eq(&self, other: &UnmanagedStringIdx<'_, I>) -> bool {
-        self == other.as_str()
-    }
-}
-
-impl<I: LenIdx> PartialEq<UnmanagedStringIdx<'_, I>> for &str {
-    #[inline]
-    fn eq(&self, other: &UnmanagedStringIdx<'_, I>) -> bool {
-        *self == other.as_str()
-    }
-}
-
-impl<I: LenIdx> Eq for UnmanagedStringIdx<'_, I> {}
-
-impl<I: LenIdx> PartialOrd for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<I: LenIdx> Ord for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
-    }
-}
-
-impl<I: LenIdx> Hash for UnmanagedStringIdx<'_, I> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
-    }
-}
+impl_str_traits!(I, J: LenIdx, UnmanagedStringIdx<'_, I>, UnmanagedStringIdx<'_, J>);
+impl_str_fmt!(I: LenIdx, UnmanagedStringIdx<'_, I>);
+impl_mut_string_traits!(I: LenIdx, UnmanagedStringIdx<'_, I>);
 
 // Compile-time hardware-floor layout proofs (64-bit targets).
 #[cfg(target_pointer_width = "64")]
@@ -505,11 +219,7 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use core::{
-        fmt::Write as _,
-        hash::{Hash, Hasher},
-        mem::size_of,
-    };
+    use core::fmt::Write as _;
 
     use super::*;
     use crate::{
@@ -517,28 +227,10 @@ mod tests {
         brand::{BrandedAlloc, DropWith, with_brand},
         frame_vec::UnmanagedVec,
         testing::{Counting, TestHeap, every_failure},
+        text::hash_of,
     };
 
-    struct SimpleHasher(u64);
-
-    impl Hasher for SimpleHasher {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-
-        fn write(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.0 = self.0.wrapping_mul(0x0100_0000_01B3) ^ u64::from(b);
-            }
-        }
-    }
-
-    fn hash_of<T: Hash + ?Sized>(val: &T) -> u64 {
-        let mut h = SimpleHasher(0xCBF2_9CE4_8422_2325);
-        val.hash(&mut h);
-        h.finish()
-    }
-
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn layout_sizes_and_niches() {
         assert_eq!(size_of::<UnmanagedString<'_>>(), 16);

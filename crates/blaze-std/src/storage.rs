@@ -2895,44 +2895,26 @@ fn decode_directory_verified(
     Ok(count)
 }
 
-#[inline]
-fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let &arr = bytes.get(off..)?.first_chunk::<2>()?;
-    Some(u16::from_le_bytes(arr))
+macro_rules! le_field {
+    ($ty:ident, $read:ident, $write:ident) => {
+        #[inline]
+        fn $read(bytes: &[u8], off: usize) -> Option<$ty> {
+            let &arr = bytes.get(off..)?.first_chunk::<{ size_of::<$ty>() }>()?;
+            Some($ty::from_le_bytes(arr))
+        }
+
+        #[inline]
+        fn $write(bytes: &mut [u8], off: usize, v: $ty) {
+            if let Some(dst) = bytes.get_mut(off..off + size_of::<$ty>()) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    };
 }
 
-#[inline]
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let &arr = bytes.get(off..)?.first_chunk::<4>()?;
-    Some(u32::from_le_bytes(arr))
-}
-
-#[inline]
-fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
-    let &arr = bytes.get(off..)?.first_chunk::<8>()?;
-    Some(u64::from_le_bytes(arr))
-}
-
-#[inline]
-fn write_u16_le(bytes: &mut [u8], off: usize, v: u16) {
-    if let Some(dst) = bytes.get_mut(off..off + 2) {
-        dst.copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-#[inline]
-fn write_u32_le(bytes: &mut [u8], off: usize, v: u32) {
-    if let Some(dst) = bytes.get_mut(off..off + 4) {
-        dst.copy_from_slice(&v.to_le_bytes());
-    }
-}
-
-#[inline]
-fn write_u64_le(bytes: &mut [u8], off: usize, v: u64) {
-    if let Some(dst) = bytes.get_mut(off..off + 8) {
-        dst.copy_from_slice(&v.to_le_bytes());
-    }
-}
+le_field!(u16, read_u16_le, write_u16_le);
+le_field!(u32, read_u32_le, write_u32_le);
+le_field!(u64, read_u64_le, write_u64_le);
 
 // ============================================================================
 // Part 5: Rule-43 Deterministic Simulation & Integrity Tests (Zero Heap)

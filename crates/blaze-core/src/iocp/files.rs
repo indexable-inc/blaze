@@ -12,15 +12,14 @@ use blaze_sys::windows::{
     Handle,
     foundation::{FILE_SUPPORTS_BLOCK_REFCOUNTING, FILETIME, GENERIC_READ, GENERIC_WRITE},
     fs::{
-        CREATE_NEW,CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+        CREATE_NEW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
         FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
         FILE_BASIC_INFO, FILE_END_OF_FILE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileEndOfFileInfo,
-        GetFileAttributesW, GetFileInformationByHandleEx, GetFileSizeEx,
-        GetVolumeInformationByHandleW, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile,
+        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+        FileEndOfFileInfo, GetFileAttributesW, GetFileInformationByHandleEx, GetFileSizeEx,
+        INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        OPEN_ALWAYS, OPEN_EXISTING, ReadFile,
         SetFileAttributesW, SetFileInformationByHandle, SetFileTime,
     },
     io::{
@@ -31,9 +30,6 @@ use blaze_sys::windows::{
 };
 
 use super::sys;
-
-/// Every other opener may read, write, rename and remove it meanwhile, as on Unix.
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 /// What a handle of the port's is opened for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,25 +45,17 @@ pub(super) enum Access {
 /// The file at `wide` (NUL-terminated, as [`sys::Paths`] makes it) opened for the port's
 /// overlapped requests. The error is the system's, unnamed: the caller names the file.
 pub(super) fn open(wide: &[u16], access: Access) -> io::Result<OwnedHandle> {
-    debug_assert_eq!(wide.last(), Some(&0));
     let (rights, disposition) = match access {
         Access::Read => (GENERIC_READ, OPEN_EXISTING),
         Access::Append => (FILE_APPEND_DATA, OPEN_ALWAYS),
         Access::WriteAt => (GENERIC_WRITE, OPEN_EXISTING),
     };
-    // SAFETY: a NUL-terminated path; no security attributes or template.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            rights,
-            SHARE_ALL,
-            core::ptr::null(),
-            disposition,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-            Handle::NULL,
-        )
-    };
-    sys::owned(handle)
+    sys::open_shared(
+        wide,
+        rights,
+        disposition,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+    )
 }
 
 /// The whole file at `wide` (NUL-terminated, as [`sys::Paths`] makes it), read on the calling
@@ -76,20 +64,11 @@ pub(super) fn open(wide: &[u16], access: Access) -> io::Result<OwnedHandle> {
 /// short is the end: open, length, one read and close for a file that does not grow meanwhile.
 /// The error is the system's, unnamed: the caller names the file.
 pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
-    debug_assert_eq!(wide.last(), Some(&0));
-    // SAFETY: a NUL-terminated path; no security attributes or template.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            SHARE_ALL,
-            core::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-            Handle::NULL,
-        )
-    };
-    let handle = sys::owned(handle)?;
+    let handle = sys::open_existing(
+        wide,
+        GENERIC_READ,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+    )?;
     let raw = sys::handle_of(&handle);
     let size = usize::try_from(size(raw)?).unwrap_or(usize::MAX);
     // alloc: the bytes read, `Done::Read`'s payload, which the reads write in place.
@@ -274,21 +253,11 @@ fn file_time(modified_ns: u64) -> FILETIME {
 /// attributes alone, `SetFileTime`, closed. The error is the system's, unnamed: the caller
 /// names the file.
 pub(super) fn set_times_of(wide: &[u16], modified_ns: u64) -> io::Result<()> {
-    debug_assert_eq!(wide.last(), Some(&0));
-    // SAFETY: a NUL-terminated path; no security attributes or template. Backup semantics
-    // opens a directory as well as a file.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_WRITE_ATTRIBUTES,
-            SHARE_ALL,
-            core::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            Handle::NULL,
-        )
-    };
-    let handle = sys::owned(handle)?;
+    let handle = sys::open_existing(
+        wide,
+        FILE_WRITE_ATTRIBUTES,
+        FILE_FLAG_BACKUP_SEMANTICS,
+    )?;
     let time = file_time(modified_ns);
     // SAFETY: an open handle with the right to write attributes, and a `FILETIME` alive across
     // the call for both the access and the write time; the null creation time is left as is.
@@ -308,20 +277,8 @@ pub(crate) fn set_times(path: &Path, modified_ns: u64) -> io::Result<()> {
 /// A handle of `path` for the blocking calls below, opened as `rights` asks.
 fn plain(path: &Path, rights: u32, disposition: u32) -> io::Result<OwnedHandle> {
     let wide = sys::path(path)?;
-    // SAFETY: a NUL-terminated path; no security attributes or template.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            rights,
-            SHARE_ALL,
-            core::ptr::null(),
-            disposition,
-            FILE_ATTRIBUTE_NORMAL,
-            Handle::NULL,
-        )
-    };
     // alloc: an error path.
-    sys::owned(handle)
+    sys::open_shared(&wide, rights, disposition, FILE_ATTRIBUTE_NORMAL)
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
@@ -332,21 +289,13 @@ fn plain(path: &Path, rights: u32, disposition: u32) -> io::Result<OwnedHandle> 
 /// [`crate::CLONE_OF_NO_FILE`], naming its tag.
 fn clone_source(from: &Path) -> io::Result<OwnedHandle> {
     let wide = sys::path(from)?;
-    // SAFETY: a NUL-terminated path; no security attributes or template.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            SHARE_ALL,
-            core::ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            Handle::NULL,
-        )
-    };
     // alloc: an error path.
-    let source = sys::owned(handle)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", from.display())))?;
+    let source = sys::open_existing(
+        &wide,
+        GENERIC_READ,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", from.display())))?;
     let info = attribute_tag(&source)
         // alloc: an error path.
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", from.display())))?;
@@ -403,23 +352,15 @@ const SETTABLE_ATTRIBUTES: u32 = 0x31a7;
 pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
     let read_only = read_only_of(path, mode)?;
     let wide = sys::path(path)?;
-    // SAFETY: a NUL-terminated path; no security attributes or template.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-            SHARE_ALL,
-            core::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            Handle::NULL,
-        )
-    };
     // alloc: an error path.
     let named = |error: io::Error| {
         io::Error::new(error.kind(), format!("{}: sealing it: {error}", path.display()))
     };
-    let handle = sys::owned(handle).map_err(named)?;
+    let handle = sys::open_existing(
+        &wide,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    ).map_err(named)?;
     let info = attribute_tag(&handle).map_err(named)?;
     let attributes = info.FileAttributes;
     let refused = match () {
@@ -474,29 +415,6 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
     .map_err(named)
 }
 
-/// The name of the file system `handle` is on, and whether it shares blocks between files.
-fn file_system(handle: &OwnedHandle) -> io::Result<(String, bool)> {
-    let mut name = [0u16; 64];
-    let mut flags = 0;
-    // SAFETY: an open handle, a buffer of the length given and a flags word to write; the
-    // rest is not asked for.
-    sys::check(unsafe {
-        GetVolumeInformationByHandleW(
-            sys::handle_of(handle),
-            core::ptr::null_mut(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            &mut flags,
-            name.as_mut_ptr(),
-            name.len() as u32,
-        )
-    })?;
-    let len = name.iter().position(|&it| it == 0).unwrap_or(name.len());
-    // alloc: a clone's check of its volume, once per clone, for its error.
-    Ok((String::from_utf16_lossy(&name[..len]), flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0))
-}
-
 fn control<T, U>(
     handle: &OwnedHandle,
     code: u32,
@@ -532,8 +450,8 @@ fn control<T, U>(
 pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
     crate::fs::make_parent_unsynced(to)?;
     let source = clone_source(from)?;
-    let (system, shares) = file_system(&source)?;
-    if !shares {
+    let (system, flags) = sys::volume_info(&source)?;
+    if flags & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             // alloc: an error path.

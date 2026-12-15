@@ -230,97 +230,37 @@ impl<A, B, C, D> CxBundle<A, B, C, D> {
     }
 }
 
-impl<A, B, C, D> HasContext<A, Slot0> for CxBundle<A, B, C, D> {
-    #[inline(always)]
-    fn get_context(&self) -> &A {
-        &self.first
-    }
+macro_rules! bundle_slot {
+    ($slot:ident, $ty:ident, $field:ident) => {
+        impl<A, B, C, D> HasContext<$ty, $slot> for CxBundle<A, B, C, D> {
+            #[inline(always)]
+            fn get_context(&self) -> &$ty {
+                &self.$field
+            }
+        }
+
+        impl<A, B, C, D> HasContextMut<$ty, $slot> for CxBundle<A, B, C, D> {
+            #[inline(always)]
+            fn get_context_mut(&mut self) -> &mut $ty {
+                &mut self.$field
+            }
+        }
+
+        impl<A, B, C, D> ReplaceContext<$ty, $slot> for CxBundle<A, B, C, D> {
+            type Replaced = CxBundle<A, B, C, D>;
+
+            #[inline(always)]
+            fn replace_context(self, value: $ty) -> Self::Replaced {
+                CxBundle { $field: value, ..self }
+            }
+        }
+    };
 }
 
-impl<A, B, C, D> HasContext<B, Slot1> for CxBundle<A, B, C, D> {
-    #[inline(always)]
-    fn get_context(&self) -> &B {
-        &self.second
-    }
-}
-
-impl<A, B, C, D> HasContext<C, Slot2> for CxBundle<A, B, C, D> {
-    #[inline(always)]
-    fn get_context(&self) -> &C {
-        &self.third
-    }
-}
-
-impl<A, B, C, D> HasContext<D, Slot3> for CxBundle<A, B, C, D> {
-    #[inline(always)]
-    fn get_context(&self) -> &D {
-        &self.fourth
-    }
-}
-
-impl<A, B, C, D> HasContextMut<A, Slot0> for CxBundle<A, B, C, D> {
-    #[inline(always)]
-    fn get_context_mut(&mut self) -> &mut A {
-        &mut self.first
-    }
-}
-
-impl<A, B, C, D> HasContextMut<B, Slot1> for CxBundle<A, B, C, D> {
-    #[inline(always)]
-    fn get_context_mut(&mut self) -> &mut B {
-        &mut self.second
-    }
-}
-
-impl<A, B, C, D> HasContextMut<C, Slot2> for CxBundle<A, B, C, D> {
-    #[inline(always)]
-    fn get_context_mut(&mut self) -> &mut C {
-        &mut self.third
-    }
-}
-
-impl<A, B, C, D> HasContextMut<D, Slot3> for CxBundle<A, B, C, D> {
-    #[inline(always)]
-    fn get_context_mut(&mut self) -> &mut D {
-        &mut self.fourth
-    }
-}
-
-impl<A, B, C, D> ReplaceContext<A, Slot0> for CxBundle<A, B, C, D> {
-    type Replaced = CxBundle<A, B, C, D>;
-
-    #[inline(always)]
-    fn replace_context(self, value: A) -> Self::Replaced {
-        CxBundle { first: value, second: self.second, third: self.third, fourth: self.fourth }
-    }
-}
-
-impl<A, B, C, D> ReplaceContext<B, Slot1> for CxBundle<A, B, C, D> {
-    type Replaced = CxBundle<A, B, C, D>;
-
-    #[inline(always)]
-    fn replace_context(self, value: B) -> Self::Replaced {
-        CxBundle { first: self.first, second: value, third: self.third, fourth: self.fourth }
-    }
-}
-
-impl<A, B, C, D> ReplaceContext<C, Slot2> for CxBundle<A, B, C, D> {
-    type Replaced = CxBundle<A, B, C, D>;
-
-    #[inline(always)]
-    fn replace_context(self, value: C) -> Self::Replaced {
-        CxBundle { first: self.first, second: self.second, third: value, fourth: self.fourth }
-    }
-}
-
-impl<A, B, C, D> ReplaceContext<D, Slot3> for CxBundle<A, B, C, D> {
-    type Replaced = CxBundle<A, B, C, D>;
-
-    #[inline(always)]
-    fn replace_context(self, value: D) -> Self::Replaced {
-        CxBundle { first: self.first, second: self.second, third: self.third, fourth: value }
-    }
-}
+bundle_slot!(Slot0, A, first);
+bundle_slot!(Slot1, B, second);
+bundle_slot!(Slot2, C, third);
+bundle_slot!(Slot3, D, fourth);
 
 impl<A, B> ExtendContext<B> for CxBundle<A, Empty1, Empty2, Empty3> {
     type Extended = CxBundle<A, B, Empty2, Empty3>;

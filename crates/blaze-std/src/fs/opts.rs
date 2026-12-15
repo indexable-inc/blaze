@@ -675,72 +675,48 @@ pub struct FsCaps {
     case_sensitivity: CaseSensitivity,
 }
 
+macro_rules! capability_queries {
+    ($($(#[$doc:meta])* $method:ident => $flag:ident;)+) => {
+        $(
+            $(#[$doc])*
+            #[inline]
+            #[must_use]
+            pub const fn $method(self) -> bool {
+                self.flags.contains(FsCapFlags::$flag)
+            }
+        )+
+    };
+}
+
 impl FsCaps {
     /// Canonical capability profile for `kind` with standard 4 KiB block and direct-I/O alignment.
     #[inline]
     #[must_use]
     pub const fn for_kind(kind: FsKind) -> Self {
+        let sparse = FsCapFlags::PUNCH_HOLE.with(FsCapFlags::BULK_DIR_SCAN);
+        let direct = sparse.with(FsCapFlags::DIRECT_IO);
+        let preallocated = direct.with(FsCapFlags::PREALLOCATE);
+        let swappable = preallocated.with(FsCapFlags::ATOMIC_SWAP);
         let (flags, case_sensitivity) = match kind {
             FsKind::Apfs => (
-                FsCapFlags::REFLINK_COW
-                    .with(FsCapFlags::PUNCH_HOLE)
-                    .with(FsCapFlags::PREALLOCATE)
-                    .with(FsCapFlags::BARRIER_SYNC)
-                    .with(FsCapFlags::ATOMIC_SWAP)
-                    .with(FsCapFlags::BULK_DIR_SCAN)
-                    .with(FsCapFlags::DIRECT_IO),
+                swappable.with(FsCapFlags::REFLINK_COW).with(FsCapFlags::BARRIER_SYNC),
                 CaseSensitivity::Insensitive,
             ),
-            FsKind::Ext4 => (
-                FsCapFlags::KERNEL_COPY_RANGE
-                    .with(FsCapFlags::PUNCH_HOLE)
-                    .with(FsCapFlags::PREALLOCATE)
-                    .with(FsCapFlags::ATOMIC_SWAP)
-                    .with(FsCapFlags::BULK_DIR_SCAN)
-                    .with(FsCapFlags::DIRECT_IO),
-                CaseSensitivity::Sensitive,
-            ),
+            FsKind::Ext4 => (swappable.with(FsCapFlags::KERNEL_COPY_RANGE), CaseSensitivity::Sensitive),
             FsKind::Xfs | FsKind::Btrfs => (
-                FsCapFlags::REFLINK_COW
-                    .with(FsCapFlags::KERNEL_COPY_RANGE)
-                    .with(FsCapFlags::PUNCH_HOLE)
-                    .with(FsCapFlags::PREALLOCATE)
-                    .with(FsCapFlags::ATOMIC_SWAP)
-                    .with(FsCapFlags::BULK_DIR_SCAN)
-                    .with(FsCapFlags::DIRECT_IO),
+                swappable.with(FsCapFlags::KERNEL_COPY_RANGE).with(FsCapFlags::REFLINK_COW),
                 CaseSensitivity::Sensitive,
             ),
             FsKind::Zfs => (
-                FsCapFlags::REFLINK_COW
-                    .with(FsCapFlags::KERNEL_COPY_RANGE)
-                    .with(FsCapFlags::PUNCH_HOLE)
-                    .with(FsCapFlags::BULK_DIR_SCAN)
-                    .with(FsCapFlags::DIRECT_IO),
+                direct.with(FsCapFlags::KERNEL_COPY_RANGE).with(FsCapFlags::REFLINK_COW),
                 CaseSensitivity::Sensitive,
             ),
             FsKind::Tmpfs => (
-                FsCapFlags::KERNEL_COPY_RANGE
-                    .with(FsCapFlags::PUNCH_HOLE)
-                    .with(FsCapFlags::PREALLOCATE)
-                    .with(FsCapFlags::ATOMIC_SWAP)
-                    .with(FsCapFlags::BULK_DIR_SCAN),
+                sparse.with(FsCapFlags::PREALLOCATE).with(FsCapFlags::ATOMIC_SWAP).with(FsCapFlags::KERNEL_COPY_RANGE),
                 CaseSensitivity::Sensitive,
             ),
-            FsKind::Ntfs => (
-                FsCapFlags::PUNCH_HOLE
-                    .with(FsCapFlags::PREALLOCATE)
-                    .with(FsCapFlags::BULK_DIR_SCAN)
-                    .with(FsCapFlags::DIRECT_IO),
-                CaseSensitivity::Insensitive,
-            ),
-            FsKind::Refs => (
-                FsCapFlags::REFLINK_COW
-                    .with(FsCapFlags::PUNCH_HOLE)
-                    .with(FsCapFlags::PREALLOCATE)
-                    .with(FsCapFlags::BULK_DIR_SCAN)
-                    .with(FsCapFlags::DIRECT_IO),
-                CaseSensitivity::Insensitive,
-            ),
+            FsKind::Ntfs => (preallocated, CaseSensitivity::Insensitive),
+            FsKind::Refs => (preallocated.with(FsCapFlags::REFLINK_COW), CaseSensitivity::Insensitive),
             FsKind::Unknown => (FsCapFlags::NONE, CaseSensitivity::Sensitive),
         };
         Self {
@@ -763,10 +739,7 @@ impl FsCaps {
     #[inline]
     #[must_use]
     pub const fn from_statfs_magic(magic: u64, block_size: u32) -> Self {
-        let base = Self::for_kind(FsKind::from_statfs_magic(magic));
-        let normalized = normalize_block_size(block_size);
-        let dio_align = dio_align_for_block_size(normalized);
-        Self { block_size: normalized, dio_align, ..base }
+        Self::for_kind(FsKind::from_statfs_magic(magic)).with_reported_block_size(block_size)
     }
 
     /// Constructs verified [`FsCaps`] from a NUL-terminated or exact ASCII filesystem name
@@ -775,10 +748,12 @@ impl FsCaps {
     #[inline]
     #[must_use]
     pub const fn from_fstype_name(name: &[u8], block_size: u32) -> Self {
-        let base = Self::for_kind(FsKind::from_fstype_name(name));
-        let normalized = normalize_block_size(block_size);
-        let dio_align = dio_align_for_block_size(normalized);
-        Self { block_size: normalized, dio_align, ..base }
+        Self::for_kind(FsKind::from_fstype_name(name)).with_reported_block_size(block_size)
+    }
+
+    const fn with_reported_block_size(self, raw: u32) -> Self {
+        let block_size = normalize_block_size(raw);
+        Self { block_size, dio_align: dio_align_for_block_size(block_size), ..self }
     }
 
     /// Explicit verified constructor validating all structural invariants once (Rules 74 & 83).
@@ -883,61 +858,24 @@ impl FsCaps {
         matches!(self.case_sensitivity, CaseSensitivity::Sensitive)
     }
 
-    /// Supports copy-on-write reflink (`clonefile` / `FICLONE` / `FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
-    #[inline]
-    #[must_use]
-    pub const fn supports_reflink_cow(self) -> bool {
-        self.flags.contains(FsCapFlags::REFLINK_COW)
-    }
-
-    /// Supports in-kernel `copy_file_range`.
-    #[inline]
-    #[must_use]
-    pub const fn supports_kernel_copy_range(self) -> bool {
-        self.flags.contains(FsCapFlags::KERNEL_COPY_RANGE)
-    }
-
-    /// Supports sparse hole punching (`F_PUNCHHOLE` / `FALLOC_FL_PUNCH_HOLE` / `FSCTL_SET_ZERO_DATA`).
-    #[inline]
-    #[must_use]
-    pub const fn supports_punch_hole(self) -> bool {
-        self.flags.contains(FsCapFlags::PUNCH_HOLE)
-    }
-
-    /// Supports extent preallocation (`F_PREALLOCATE` / `fallocate` / `FileAllocationInfo`).
-    #[inline]
-    #[must_use]
-    pub const fn supports_preallocate(self) -> bool {
-        self.flags.contains(FsCapFlags::PREALLOCATE)
-    }
-
-    /// Supports ordered barrier sync (`F_BARRIERFSYNC` on APFS).
-    #[inline]
-    #[must_use]
-    pub const fn supports_barrier_sync(self) -> bool {
-        self.flags.contains(FsCapFlags::BARRIER_SYNC)
-    }
-
-    /// Supports atomic directory-entry swap (`RENAME_SWAP` / `RENAME_EXCHANGE`).
-    #[inline]
-    #[must_use]
-    pub const fn supports_atomic_swap(self) -> bool {
-        self.flags.contains(FsCapFlags::ATOMIC_SWAP)
-    }
-
-    /// Supports bulk attribute or typed directory scanning (`getattrlistbulk` / `getdents64+d_type`
-    /// / `NtQueryDirectoryFile`).
-    #[inline]
-    #[must_use]
-    pub const fn supports_bulk_dir_scan(self) -> bool {
-        self.flags.contains(FsCapFlags::BULK_DIR_SCAN)
-    }
-
-    /// Supports uncached direct I/O (`F_NOCACHE` / `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`).
-    #[inline]
-    #[must_use]
-    pub const fn supports_direct_io(self) -> bool {
-        self.flags.contains(FsCapFlags::DIRECT_IO)
+    capability_queries! {
+        /// Supports copy-on-write reflink (`clonefile` / `FICLONE` / `FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
+        supports_reflink_cow => REFLINK_COW;
+        /// Supports in-kernel `copy_file_range`.
+        supports_kernel_copy_range => KERNEL_COPY_RANGE;
+        /// Supports sparse hole punching (`F_PUNCHHOLE` / `FALLOC_FL_PUNCH_HOLE` / `FSCTL_SET_ZERO_DATA`).
+        supports_punch_hole => PUNCH_HOLE;
+        /// Supports extent preallocation (`F_PREALLOCATE` / `fallocate` / `FileAllocationInfo`).
+        supports_preallocate => PREALLOCATE;
+        /// Supports ordered barrier sync (`F_BARRIERFSYNC` on APFS).
+        supports_barrier_sync => BARRIER_SYNC;
+        /// Supports atomic directory-entry swap (`RENAME_SWAP` / `RENAME_EXCHANGE`).
+        supports_atomic_swap => ATOMIC_SWAP;
+        /// Supports bulk attribute or typed directory scanning (`getattrlistbulk` / `getdents64+d_type`
+        /// / `NtQueryDirectoryFile`).
+        supports_bulk_dir_scan => BULK_DIR_SCAN;
+        /// Supports uncached direct I/O (`F_NOCACHE` / `O_DIRECT` / `FILE_FLAG_NO_BUFFERING`).
+        supports_direct_io => DIRECT_IO;
     }
 
     /// Canonical read-only `mmap` page granularity for this filesystem.

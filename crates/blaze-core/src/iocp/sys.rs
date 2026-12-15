@@ -19,7 +19,10 @@ use blaze_mem::{MemError, Region, Tag as MemTag};
 use blaze_sys::windows::{
     Bool, Handle, WinError,
     foundation::{ERROR_IO_PENDING, GetLastError},
-    fs::{GetFullPathNameW, SetFileCompletionNotificationModes},
+    fs::{
+        CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFullPathNameW,
+        GetVolumeInformationByHandleW, OPEN_EXISTING, SetFileCompletionNotificationModes,
+    },
     io::{
         CreateIoCompletionPort, OVERLAPPED, OVERLAPPED_0_0, OVERLAPPED_ENTRY,
         PostQueuedCompletionStatus,
@@ -262,6 +265,59 @@ fn full_path(wide: &[u16], into: &mut Vec<u16>) -> io::Result<()> {
         // alloc: grown once to the longest path.
         into.reserve(len - into.len() + 1);
     }
+}
+
+/// Every other opener may read, write, rename and remove it meanwhile, as on Unix.
+pub(super) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// Open a NUL-terminated path without restricting other openers.
+pub(super) fn open_shared(
+    wide: &[u16],
+    rights: u32,
+    disposition: u32,
+    flags: u32,
+) -> io::Result<OwnedHandle> {
+    assert_eq!(wide.last(), Some(&0));
+    // SAFETY: a NUL-terminated path; no security attributes or template. The returned
+    // handle is newly owned, or an invalid handle with the last error still set.
+    owned(unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            rights,
+            SHARE_ALL,
+            core::ptr::null(),
+            disposition,
+            flags,
+            Handle::NULL,
+        )
+    })
+}
+
+pub(super) fn open_existing(wide: &[u16], rights: u32, flags: u32) -> io::Result<OwnedHandle> {
+    open_shared(wide, rights, OPEN_EXISTING, flags)
+}
+
+/// The file system's name and flags of the volume `handle` is on.
+pub(super) fn volume_info(handle: &OwnedHandle) -> io::Result<(String, u32)> {
+    let mut name = [0u16; 64];
+    let mut flags = 0;
+    // SAFETY: an open handle, a buffer of the length given and a flags word to write; the rest
+    // is not asked for.
+    check(unsafe {
+        GetVolumeInformationByHandleW(
+            handle_of(handle),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &mut flags,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    })?;
+    let len = name.iter().position(|&it| it == 0).unwrap_or(name.len());
+    // alloc: once per watch or clone.
+    Ok((String::from_utf16_lossy(&name[..len]), flags))
 }
 
 /// The handle a call returned, or the error it set where it returned none.

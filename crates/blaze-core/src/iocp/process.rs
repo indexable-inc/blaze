@@ -356,18 +356,7 @@ pub(super) fn terminate(job: &OwnedHandle, code: u32) {
 /// limits and its memory kept: so a run handed to the warm launcher and killed before its
 /// program started can't start it after.
 pub(super) fn seal(job: &OwnedHandle) -> io::Result<()> {
-    // SAFETY: all zeros is a valid buffer for the call to fill.
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { core::mem::zeroed() };
-    // SAFETY: an open job and a buffer of the class named, of its size.
-    sys::check(unsafe {
-        QueryInformationJobObject(
-            handle_of(job),
-            JobObjectExtendedLimitInformation,
-            (&raw mut limits).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            core::ptr::null_mut(),
-        )
-    })?;
+    let mut limits = job_limits(job)?;
     limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
     limits.BasicLimitInformation.ActiveProcessLimit = 0;
     // SAFETY: the job, and information of the class named, of its size.
@@ -618,6 +607,10 @@ impl Finish {
 
 /// The most memory (commit) everything in the job held at once.
 fn peak(job: &OwnedHandle) -> io::Result<u64> {
+    Ok(job_limits(job)?.PeakJobMemoryUsed as u64)
+}
+
+fn job_limits(job: &OwnedHandle) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> {
     // SAFETY: all zeros is a valid buffer for the call to fill.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { core::mem::zeroed() };
     // SAFETY: an open job and a buffer of the class named, of its size.
@@ -630,5 +623,5 @@ fn peak(job: &OwnedHandle) -> io::Result<u64> {
             core::ptr::null_mut(),
         )
     })?;
-    Ok(limits.PeakJobMemoryUsed as u64)
+    Ok(limits)
 }

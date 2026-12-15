@@ -262,13 +262,19 @@ impl<'id> FrameError<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for FrameError<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
+macro_rules! frame_drop {
+    ($ty:ident) => {
+        impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for $ty<'id> {
+            #[inline]
+            #[blaze::consumes]
+            fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+                self.free(cx);
+            }
+        }
+    };
 }
+
+frame_drop!(FrameError);
 
 impl fmt::Debug for FrameError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -301,6 +307,19 @@ pub enum ColumnData<'id> {
     Null(usize),
 }
 
+fn gather_values<'id, T: Copy, A: Allocator>(
+    values: &[T],
+    indices: &[usize],
+    missing: T,
+    alloc: &BrandedAlloc<'id, A>,
+) -> UnmanagedVec<'id, T> {
+    let mut out = UnmanagedVec::with_capacity_in(alloc, indices.len());
+    for &idx in indices {
+        out.push(alloc, values.get(idx).copied().unwrap_or(missing));
+    }
+    out
+}
+
 impl<'id> ColumnData<'id> {
     #[must_use]
     pub fn len(&self) -> usize {
@@ -320,29 +339,17 @@ impl<'id> ColumnData<'id> {
 
     #[must_use]
     pub fn from_i64_slice<A: Allocator>(vals: &[i64], alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut out = UnmanagedVec::with_capacity_in(alloc, vals.len());
-        for &v in vals {
-            out.push(alloc, v);
-        }
-        Self::Int64(out)
+        Self::Int64(UnmanagedVec::from_slice_in(alloc, vals))
     }
 
     #[must_use]
     pub fn from_f64_slice<A: Allocator>(vals: &[f64], alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut out = UnmanagedVec::with_capacity_in(alloc, vals.len());
-        for &v in vals {
-            out.push(alloc, v);
-        }
-        Self::Float64(out)
+        Self::Float64(UnmanagedVec::from_slice_in(alloc, vals))
     }
 
     #[must_use]
     pub fn from_bool_slice<A: Allocator>(vals: &[bool], alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut out = UnmanagedVec::with_capacity_in(alloc, vals.len());
-        for &v in vals {
-            out.push(alloc, v);
-        }
-        Self::Bool(out)
+        Self::Bool(UnmanagedVec::from_slice_in(alloc, vals))
     }
 
     #[must_use]
@@ -385,15 +392,7 @@ impl<'id> ColumnData<'id> {
             Self::Float64(v) => Self::from_f64_slice(v.as_slice(), alloc),
             Self::Bool(v) => Self::from_bool_slice(v.as_slice(), alloc),
             Self::Str { offsets, data } => {
-                let mut o = UnmanagedVec::with_capacity_in(alloc, offsets.len());
-                for &x in offsets.iter() {
-                    o.push(alloc, x);
-                }
-                let mut d = UnmanagedVec::with_capacity_in(alloc, data.len());
-                for &b in data.iter() {
-                    d.push(alloc, b);
-                }
-                Self::Str { offsets: o, data: d }
+                Self::Str { offsets: offsets.clone_in(alloc), data: data.clone_in(alloc) }
             }
             Self::Null(n) => Self::Null(*n),
         }
@@ -403,30 +402,9 @@ impl<'id> ColumnData<'id> {
     #[must_use]
     pub fn gather_in<A: Allocator>(&self, indices: &[usize], alloc: &BrandedAlloc<'id, A>) -> Self {
         match self {
-            Self::Int64(v) => {
-                let slice = v.as_slice();
-                let mut out = UnmanagedVec::with_capacity_in(alloc, indices.len());
-                for &idx in indices {
-                    out.push(alloc, slice.get(idx).copied().unwrap_or(0));
-                }
-                Self::Int64(out)
-            }
-            Self::Float64(v) => {
-                let slice = v.as_slice();
-                let mut out = UnmanagedVec::with_capacity_in(alloc, indices.len());
-                for &idx in indices {
-                    out.push(alloc, slice.get(idx).copied().unwrap_or(0.0));
-                }
-                Self::Float64(out)
-            }
-            Self::Bool(v) => {
-                let slice = v.as_slice();
-                let mut out = UnmanagedVec::with_capacity_in(alloc, indices.len());
-                for &idx in indices {
-                    out.push(alloc, slice.get(idx).copied().unwrap_or(false));
-                }
-                Self::Bool(out)
-            }
+            Self::Int64(v) => Self::Int64(gather_values(v.as_slice(), indices, 0, alloc)),
+            Self::Float64(v) => Self::Float64(gather_values(v.as_slice(), indices, 0.0, alloc)),
+            Self::Bool(v) => Self::Bool(gather_values(v.as_slice(), indices, false, alloc)),
             Self::Str { offsets, data } => {
                 let offs = offsets.as_slice();
                 let bytes = data.as_slice();
@@ -465,15 +443,9 @@ impl<'id> ColumnData<'id> {
             Self::Float64(v) => Self::from_f64_slice(&v.as_slice()[..take], alloc),
             Self::Bool(v) => Self::from_bool_slice(&v.as_slice()[..take], alloc),
             Self::Str { offsets, data } => {
-                let mut out_offs = UnmanagedVec::with_capacity_in(alloc, take + 1);
-                for &x in &offsets.as_slice()[..=take] {
-                    out_offs.push(alloc, x);
-                }
+                let out_offs = UnmanagedVec::from_slice_in(alloc, &offsets.as_slice()[..=take]);
                 let byte_end = usize::try_from(offsets.as_slice()[take]).unwrap_or(0).min(data.len());
-                let mut out_data = UnmanagedVec::with_capacity_in(alloc, byte_end);
-                for &b in &data.as_slice()[..byte_end] {
-                    out_data.push(alloc, b);
-                }
+                let out_data = UnmanagedVec::from_slice_in(alloc, &data.as_slice()[..byte_end]);
                 Self::Str { offsets: out_offs, data: out_data }
             }
             Self::Null(_) => Self::Null(take),
@@ -495,13 +467,7 @@ impl<'id> ColumnData<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ColumnData<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(ColumnData);
 
 /// Named columnar series inside a [`DataFrame`].
 #[blaze::linear]
@@ -530,13 +496,7 @@ impl<'id> Column<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for Column<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(Column);
 
 /// Columnar SoA DataFrame with zero row-object heap allocations and zero stored allocators.
 #[blaze::linear]
@@ -733,13 +693,7 @@ impl<'id> DataFrame<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for DataFrame<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(DataFrame);
 
 // ---------------------------------------------------------------------------
 // Typed Expression & Relational LogicalPlan IR
@@ -823,13 +777,7 @@ impl<'id> ExprNode<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ExprNode<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(ExprNode);
 
 /// One aggregate column specification in [`PlanOp::GroupAgg`].
 #[blaze::linear]
@@ -859,13 +807,7 @@ impl<'id> AggSpec<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for AggSpec<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(AggSpec);
 
 /// Relational operator node in [`LogicalPlan`].
 /// Structurally linear through its [`UnmanagedVec`]/[`UnmanagedString`]/[`AggSpec`] payloads
@@ -920,20 +862,20 @@ impl<'id> PlanOp<'id> {
             Self::Scan { table, total_cols, projected_cols, est_rows, schema } => Self::Scan {
                 table: table.clone_in(alloc),
                 total_cols: *total_cols,
-                projected_cols: projected_cols.as_ref().map(|v| clone_usize_vec(v, alloc)),
+                projected_cols: projected_cols.as_ref().map(|v| v.clone_in(alloc)),
                 est_rows: *est_rows,
                 schema: clone_ustr_vec(schema, alloc),
             },
             Self::Filter { input, pred } => Self::Filter { input: *input, pred: *pred },
             Self::Project { input, cols } => {
-                Self::Project { input: *input, cols: clone_usize_vec(cols, alloc) }
+                Self::Project { input: *input, cols: cols.clone_in(alloc) }
             }
             Self::GroupAgg { input, keys, aggs } => {
                 let mut a = UnmanagedVec::with_capacity_in(alloc, aggs.len());
                 for spec in aggs.iter() {
                     a.push(alloc, spec.clone_in(alloc));
                 }
-                Self::GroupAgg { input: *input, keys: clone_usize_vec(keys, alloc), aggs: a }
+                Self::GroupAgg { input: *input, keys: keys.clone_in(alloc), aggs: a }
             }
             Self::HashJoin { left, right, left_key, right_key, build_side } => Self::HashJoin {
                 left: *left,
@@ -969,13 +911,7 @@ impl<'id> PlanOp<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for PlanOp<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(PlanOp);
 
 /// Arena-backed relational logical query plan (zero recursive heap pointers, zero stored allocator).
 #[blaze::linear]
@@ -1155,10 +1091,7 @@ impl<'id> LogicalPlan<'id> {
         cols: &[usize],
         alloc: &BrandedAlloc<'id, A>,
     ) -> PlanId {
-        let mut out = UnmanagedVec::with_capacity_in(alloc, cols.len());
-        for &c in cols {
-            out.push(alloc, c);
-        }
+        let out = UnmanagedVec::from_slice_in(alloc, cols);
         self.push_node(PlanOp::Project { input, cols: out }, alloc)
     }
 
@@ -1169,10 +1102,7 @@ impl<'id> LogicalPlan<'id> {
         aggs: &[(AggOp, usize, &str)],
         alloc: &BrandedAlloc<'id, A>,
     ) -> PlanId {
-        let mut k = UnmanagedVec::with_capacity_in(alloc, keys.len());
-        for &c in keys {
-            k.push(alloc, c);
-        }
+        let k = UnmanagedVec::from_slice_in(alloc, keys);
         let mut a = UnmanagedVec::with_capacity_in(alloc, aggs.len());
         for &(op, col, alias) in aggs {
             a.push(alloc, AggSpec::new_in(op, col, alias, alloc));
@@ -1545,13 +1475,7 @@ impl<'id> LogicalPlan<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for LogicalPlan<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(LogicalPlan);
 
 // ---------------------------------------------------------------------------
 // 4-Pass Relational Query Optimizer
@@ -1614,13 +1538,7 @@ impl<'id> OptimizedPlan<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for OptimizedPlan<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(OptimizedPlan);
 
 /// Optimize a [`LogicalPlan`] through all 4 relational passes:
 /// 1. Constant folding & pure filter fusion
@@ -2723,13 +2641,7 @@ impl<'id> ExecResult<'id> {
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ExecResult<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
+frame_drop!(ExecResult);
 
 /// Execute an [`OptimizedPlan`] over named source [`DataFrame`]s.
 pub fn execute<'id, A: Allocator>(
@@ -3295,17 +3207,6 @@ fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
 // ---------------------------------------------------------------------------
 // Internal Formatting & Clone Helpers
 // ---------------------------------------------------------------------------
-
-fn clone_usize_vec<'id, A: Allocator>(
-    src: &UnmanagedVec<'id, usize>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, usize> {
-    let mut out = UnmanagedVec::with_capacity_in(alloc, src.len());
-    for &x in src.iter() {
-        out.push(alloc, x);
-    }
-    out
-}
 
 fn clone_ustr_vec<'id, A: Allocator>(
     src: &UnmanagedVec<'id, UnmanagedString<'id>>,

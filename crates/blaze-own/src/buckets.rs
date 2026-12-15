@@ -16,12 +16,15 @@
 //!    [`BucketBuilder::finish_unmanaged`] / [`BucketBuilder::finish_frame`] to scatter all `N`
 //!    items in O(N) into **1 exact-size final allocation**, preserving per-bucket insertion order.
 
+#[cfg(target_pointer_width = "64")]
+use core::mem::size_of;
 use core::{
     alloc::Allocator,
     fmt,
     iter::FusedIterator,
-    mem::{MaybeUninit, size_of},
+    mem::{DropGuard, MaybeUninit},
     ops::Range,
+    ptr,
 };
 
 use crate::{
@@ -74,15 +77,24 @@ unsafe fn drop_partial_buckets<T, const K: usize>(
     starts: &[u32; K],
     write_at: &mut [u32; K],
 ) {
-    for k in 0..K {
+    let drop_bucket = |k: usize| {
         let start = starts[k] as usize;
         let written = write_at[k] as usize;
-        // Mark empty before dropping so an unwinding destructor cannot double-drop this bucket.
         write_at[k] = starts[k];
-        for slot in &mut slots[start..written] {
-            // SAFETY: `start..written` holds initialized `T`s owned exclusively by the writer.
-            unsafe { slot.assume_init_drop() };
+        let initialized = &mut slots[start..written];
+        // SAFETY: exactly this prefix holds live, exclusively owned Ts. Slice
+        // drop also visits the rest of the prefix if a destructor unwinds.
+        unsafe {
+            ptr::drop_in_place(ptr::slice_from_raw_parts_mut(
+                initialized.as_mut_ptr().cast::<T>(),
+                initialized.len(),
+            ));
         }
+    };
+    // Advancing first leaves only the later buckets for the unwind guard.
+    let mut pending = DropGuard::new((0..K, drop_bucket), |(rest, drop_bucket)| rest.for_each(drop_bucket));
+    while let Some(k) = pending.0.next() {
+        (pending.1)(k);
     }
 }
 
@@ -311,40 +323,49 @@ pub struct UnmanagedBucketWriter<'id, T, const K: usize> {
     ends: [u32; K],
 }
 
-impl<'id, T, const K: usize> UnmanagedBucketWriter<'id, T, K> {
-    /// Writes `item` into the next free slot of `bucket` in O(1).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `bucket >= K` or `bucket` has already received its promised count.
-    #[track_caller]
-    #[inline]
-    pub fn push(#[blaze::consumes] &mut self, bucket: usize, #[blaze::consumes] item: T) {
-        if bucket >= K {
-            out_of_bounds("UnmanagedBucketWriter::push", bucket, K);
+// Only the unmanaged writer consumes linear arguments. Both advance the cursor after writing.
+macro_rules! bucket_writer_methods {
+    ($operation:literal, $($attr:tt)*) => {
+        /// Writes `item` into the next free slot of `bucket` in O(1).
+        ///
+        /// # Panics
+        ///
+        /// Panics if `bucket >= K` or `bucket` has already received its promised count.
+        #[track_caller]
+        #[inline]
+        pub fn push($($attr)* &mut self, bucket: usize, $($attr)* item: T) {
+            if bucket >= K {
+                out_of_bounds($operation, bucket, K);
+            }
+            let pos = self.write_at[bucket];
+            assert!(
+                pos < self.ends[bucket],
+                "{}: bucket {} exceeded promised count {}",
+                $operation,
+                bucket,
+                self.ends[bucket] - self.starts[bucket]
+            );
+            self.slots[pos as usize].write(item);
+            self.write_at[bucket] = pos + 1;
         }
-        let pos = self.write_at[bucket];
-        assert!(
-            pos < self.ends[bucket],
-            "UnmanagedBucketWriter::push: bucket {bucket} exceeded promised count {}",
-            self.ends[bucket] - self.starts[bucket]
-        );
-        self.slots[pos as usize].write(item);
-        self.write_at[bucket] = pos + 1;
-    }
 
-    /// Returns `true` iff every bucket has received its exact promised count.
-    #[inline]
-    pub fn is_complete(&self) -> bool {
-        self.write_at == self.ends
-    }
+        /// Returns `true` iff every bucket has received its exact promised count.
+        #[inline]
+        pub fn is_complete(&self) -> bool {
+            self.write_at == self.ends
+        }
+    };
+}
+
+impl<'id, T, const K: usize> UnmanagedBucketWriter<'id, T, K> {
+    bucket_writer_methods!("UnmanagedBucketWriter::push", #[blaze::consumes]);
 
     /// Seals the writer into [`UnmanagedBuckets<'id, T, K>`] if every bucket received its exact
     /// promised count; otherwise returns `Err(self)` unchanged so the caller can keep writing or
     /// [`abort`](Self::abort) without leaking.
     #[blaze::consumes]
     pub fn try_finish(self) -> Result<UnmanagedBuckets<'id, T, K>, Self> {
-        if self.write_at != self.ends {
+        if !self.is_complete() {
             return Err(self);
         }
         let Self { slots, ends, .. } = self;
@@ -371,9 +392,9 @@ impl<'id, T, const K: usize> UnmanagedBucketWriter<'id, T, K> {
     /// Aborts writing, dropping every already-written item and freeing the single slab in `alloc`.
     #[blaze::consumes]
     pub fn abort<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
+        let mut slots = crate::brand::LinearGuard::new(self.slots, |slots| slots.free(alloc));
         // SAFETY: for every `k < K`, `starts[k]..write_at[k]` holds initialized `T`s.
-        unsafe { drop_partial_buckets(self.slots.as_mut_slice(), &self.starts, &mut self.write_at) };
-        self.slots.free(alloc);
+        unsafe { drop_partial_buckets(slots.as_mut_slice(), &self.starts, &mut self.write_at) };
     }
 }
 
@@ -399,36 +420,12 @@ pub struct FrameBucketWriter<'a, T, const K: usize> {
 }
 
 impl<'a, T, const K: usize> FrameBucketWriter<'a, T, K> {
-    /// Writes `item` into the next free slot of `bucket` in O(1).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `bucket >= K` or `bucket` has already received its promised count.
-    #[track_caller]
-    #[inline]
-    pub fn push(&mut self, bucket: usize, item: T) {
-        if bucket >= K {
-            out_of_bounds("FrameBucketWriter::push", bucket, K);
-        }
-        let pos = self.write_at[bucket];
-        assert!(
-            pos < self.ends[bucket],
-            "FrameBucketWriter::push: bucket {bucket} exceeded promised count {}",
-            self.ends[bucket] - self.starts[bucket]
-        );
-        self.slots[pos as usize].write(item);
-        self.write_at[bucket] = pos + 1;
-    }
-
-    #[inline]
-    pub fn is_complete(&self) -> bool {
-        self.write_at == self.ends
-    }
+    bucket_writer_methods!("FrameBucketWriter::push",);
 
     /// Seals the writer into [`FrameBuckets<'a, T, K>`] if every bucket received its promised
     /// count; otherwise returns `Err(self)`.
     pub fn try_finish(self) -> Result<FrameBuckets<'a, T, K>, Self> {
-        if self.write_at != self.ends {
+        if !self.is_complete() {
             return Err(self);
         }
         let this = core::mem::ManuallyDrop::new(self);
@@ -639,13 +636,152 @@ pub struct UnmanagedBuckets<'id, T, const K: usize> {
     ends: [u32; K],
 }
 
-impl<'id, T, const K: usize> UnmanagedBuckets<'id, T, K> {
-    /// Creates an empty `UnmanagedBuckets` with zero allocations.
-    #[inline]
-    pub const fn new() -> Self {
-        Self { items: UnmanagedVec::new(), ends: [0; K] }
-    }
+/// Single-allocation, zero-stored-allocator bump-arena container of `K` disjoint same-type buckets.
+pub struct FrameBuckets<'a, T, const K: usize> {
+    items: FrameVec<'a, T>,
+    ends: [u32; K],
+}
 
+// Bucket boundaries are independent of storage. Keep allocation and teardown in the
+// concrete impls and preserve the unmanaged receiver annotations on mutable views.
+macro_rules! bucket_views {
+    ($name:ident, $vec:ident, $lt:lifetime, $($attr:tt)*) => {
+        impl<$lt, T, const K: usize> $name<$lt, T, K> {
+            /// Creates empty buckets with zero allocations.
+            #[inline]
+            pub const fn new() -> Self {
+                Self { items: $vec::new(), ends: [0; K] }
+            }
+
+            /// Number of buckets (`K`).
+            #[inline]
+            pub const fn num_buckets(&self) -> usize {
+                K
+            }
+
+            /// Total number of items across all `K` buckets.
+            #[inline]
+            pub fn len(&self) -> usize {
+                self.items.len()
+            }
+
+            /// Returns `true` iff all `K` buckets are empty.
+            #[inline]
+            pub fn is_empty(&self) -> bool {
+                self.items.is_empty()
+            }
+
+            /// All items concatenated in bucket order `0..K`.
+            #[inline]
+            pub fn items(&self) -> &[T] {
+                self.items.as_slice()
+            }
+
+            /// Mutable view of all items concatenated in bucket order `0..K`.
+            #[inline]
+            pub fn items_mut($($attr)* &mut self) -> &mut [T] {
+                self.items.as_mut_slice()
+            }
+
+            /// Exclusive `u32` end offsets of each bucket in [`Self::items`].
+            #[inline]
+            pub const fn ends(&self) -> &[u32; K] {
+                &self.ends
+            }
+
+            /// Zero-copy slice view of bucket `k`, or `None` if `k >= K`.
+            #[inline]
+            pub fn get(&self, k: usize) -> Option<&[T]> {
+                if k >= K {
+                    return None;
+                }
+                Some(&self.items[bucket_range(&self.ends, k)])
+            }
+
+            /// Mutable zero-copy slice view of bucket `k`, or `None` if `k >= K`.
+            #[inline]
+            pub fn get_mut($($attr)* &mut self, k: usize) -> Option<&mut [T]> {
+                if k >= K {
+                    return None;
+                }
+                let range = bucket_range(&self.ends, k);
+                Some(&mut self.items[range])
+            }
+
+            /// Zero-copy O(1) slice view of bucket `k`.
+            ///
+            /// # Panics
+            ///
+            /// Panics if `k >= K`.
+            #[track_caller]
+            #[inline]
+            pub fn bucket(&self, k: usize) -> &[T] {
+                if k >= K {
+                    out_of_bounds(concat!(stringify!($name), "::bucket"), k, K);
+                }
+                &self.items[bucket_range(&self.ends, k)]
+            }
+
+            /// Mutable zero-copy O(1) slice view of bucket `k`.
+            ///
+            /// # Panics
+            ///
+            /// Panics if `k >= K`.
+            #[track_caller]
+            #[inline]
+            pub fn bucket_mut($($attr)* &mut self, k: usize) -> &mut [T] {
+                if k >= K {
+                    out_of_bounds(concat!(stringify!($name), "::bucket_mut"), k, K);
+                }
+                let range = bucket_range(&self.ends, k);
+                &mut self.items[range]
+            }
+
+            /// Number of items in bucket `k`.
+            #[track_caller]
+            #[inline]
+            pub fn bucket_len(&self, k: usize) -> usize {
+                if k >= K {
+                    out_of_bounds(concat!(stringify!($name), "::bucket_len"), k, K);
+                }
+                let range = bucket_range(&self.ends, k);
+                range.end - range.start
+            }
+
+            /// Iterates over all `K` bucket slices in order `0..K`.
+            #[inline]
+            pub fn iter_buckets(&self) -> BucketsIter<'_, T, K> {
+                BucketsIter { items: self.items.as_slice(), ends: &self.ends, front: 0, back: K }
+            }
+
+            /// Drops all items and zeroes all bucket ends while keeping the backing allocation.
+            pub fn clear(&mut self) {
+                self.ends = [0; K];
+                self.items.clear();
+            }
+        }
+
+        impl<T: fmt::Debug, const K: usize> fmt::Debug for $name<'_, T, K> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.iter_buckets()).finish()
+            }
+        }
+
+        impl<T: PartialEq, const K: usize> PartialEq<$name<'_, T, K>> for $name<'_, T, K> {
+            #[inline]
+            fn eq(&self, other: &$name<'_, T, K>) -> bool {
+                self.ends == other.ends && self.items.as_slice() == other.items.as_slice()
+            }
+        }
+
+        impl<T: Eq, const K: usize> Eq for $name<'_, T, K> {}
+    };
+}
+
+bucket_views!(UnmanagedBuckets, UnmanagedVec, 'id, #[blaze::consumes]);
+bucket_views!(FrameBuckets, FrameVec, 'a,);
+
+impl<'id, T, const K: usize> UnmanagedBuckets<'id, T, K> {
     /// Builds `UnmanagedBuckets` in **1 allocation** from a slice of `(bucket, item)` pairs
     /// (two passes: count then scatter, preserving per-bucket order).
     ///
@@ -690,113 +826,6 @@ impl<'id, T, const K: usize> UnmanagedBuckets<'id, T, K> {
         }
     }
 
-    /// Number of buckets (`K`).
-    #[inline]
-    pub const fn num_buckets(&self) -> usize {
-        K
-    }
-
-    /// Total number of items across all `K` buckets.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    /// Returns `true` iff all `K` buckets are empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    /// All items concatenated in bucket order `0..K`.
-    #[inline]
-    pub fn items(&self) -> &[T] {
-        self.items.as_slice()
-    }
-
-    /// Mutable view of all items concatenated in bucket order `0..K`.
-    #[inline]
-    pub fn items_mut(#[blaze::consumes] &mut self) -> &mut [T] {
-        self.items.as_mut_slice()
-    }
-
-    /// Exclusive `u32` end offsets of each bucket in [`UnmanagedBuckets::items`].
-    #[inline]
-    pub const fn ends(&self) -> &[u32; K] {
-        &self.ends
-    }
-
-    /// Zero-copy slice view of bucket `k`, or `None` if `k >= K`.
-    #[inline]
-    pub fn get(&self, k: usize) -> Option<&[T]> {
-        if k >= K {
-            return None;
-        }
-        Some(&self.items[bucket_range(&self.ends, k)])
-    }
-
-    /// Mutable zero-copy slice view of bucket `k`, or `None` if `k >= K`.
-    #[inline]
-    pub fn get_mut(#[blaze::consumes] &mut self, k: usize) -> Option<&mut [T]> {
-        if k >= K {
-            return None;
-        }
-        let range = bucket_range(&self.ends, k);
-        Some(&mut self.items[range])
-    }
-
-    /// Zero-copy O(1) slice view of bucket `k`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `k >= K`.
-    #[track_caller]
-    #[inline]
-    pub fn bucket(&self, k: usize) -> &[T] {
-        if k >= K {
-            out_of_bounds("UnmanagedBuckets::bucket", k, K);
-        }
-        &self.items[bucket_range(&self.ends, k)]
-    }
-
-    /// Mutable zero-copy O(1) slice view of bucket `k`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `k >= K`.
-    #[track_caller]
-    #[inline]
-    pub fn bucket_mut(#[blaze::consumes] &mut self, k: usize) -> &mut [T] {
-        if k >= K {
-            out_of_bounds("UnmanagedBuckets::bucket_mut", k, K);
-        }
-        let range = bucket_range(&self.ends, k);
-        &mut self.items[range]
-    }
-
-    /// Number of items in bucket `k`.
-    #[track_caller]
-    #[inline]
-    pub fn bucket_len(&self, k: usize) -> usize {
-        if k >= K {
-            out_of_bounds("UnmanagedBuckets::bucket_len", k, K);
-        }
-        let range = bucket_range(&self.ends, k);
-        range.end - range.start
-    }
-
-    /// Iterates over all `K` bucket slices in order `0..K`.
-    #[inline]
-    pub fn iter_buckets(&self) -> BucketsIter<'_, T, K> {
-        BucketsIter { items: self.items.as_slice(), ends: &self.ends, front: 0, back: K }
-    }
-
-    /// Drops all items and zeroes all bucket ends while keeping the backing allocation.
-    pub fn clear(&mut self) {
-        self.ends = [0; K];
-        self.items.clear();
-    }
-
     /// Tears down nested linear/unmanaged elements via `f(elem, alloc)` and zeroes all bucket
     /// ends while keeping the backing allocation.
     pub fn clear_elements_with<A: Allocator>(
@@ -837,36 +866,7 @@ impl<'a, 'id, T, const K: usize, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>
     }
 }
 
-impl<T: fmt::Debug, const K: usize> fmt::Debug for UnmanagedBuckets<'_, T, K> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter_buckets()).finish()
-    }
-}
-
-impl<T: PartialEq, const K: usize> PartialEq<UnmanagedBuckets<'_, T, K>>
-    for UnmanagedBuckets<'_, T, K>
-{
-    #[inline]
-    fn eq(&self, other: &UnmanagedBuckets<'_, T, K>) -> bool {
-        self.ends == other.ends && self.items.as_slice() == other.items.as_slice()
-    }
-}
-
-impl<T: Eq, const K: usize> Eq for UnmanagedBuckets<'_, T, K> {}
-
-/// Single-allocation, zero-stored-allocator bump-arena container of `K` disjoint same-type buckets.
-pub struct FrameBuckets<'a, T, const K: usize> {
-    items: FrameVec<'a, T>,
-    ends: [u32; K],
-}
-
 impl<'a, T, const K: usize> FrameBuckets<'a, T, K> {
-    /// Creates an empty `FrameBuckets` with zero allocations.
-    #[inline]
-    pub const fn new() -> Self {
-        Self { items: FrameVec::new(), ends: [0; K] }
-    }
-
     /// Builds `FrameBuckets` in **1 allocation** from a slice of `(bucket, item)` pairs.
     #[track_caller]
     pub fn try_from_tagged_slice_in<A: Allocator>(
@@ -901,92 +901,6 @@ impl<'a, T, const K: usize> FrameBuckets<'a, T, K> {
             Err(failure) => fail_in(failure, arena.inner()),
         }
     }
-
-    #[inline]
-    pub const fn num_buckets(&self) -> usize {
-        K
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    #[inline]
-    pub fn items(&self) -> &[T] {
-        self.items.as_slice()
-    }
-
-    #[inline]
-    pub fn items_mut(&mut self) -> &mut [T] {
-        self.items.as_mut_slice()
-    }
-
-    #[inline]
-    pub const fn ends(&self) -> &[u32; K] {
-        &self.ends
-    }
-
-    #[inline]
-    pub fn get(&self, k: usize) -> Option<&[T]> {
-        if k >= K {
-            return None;
-        }
-        Some(&self.items[bucket_range(&self.ends, k)])
-    }
-
-    #[inline]
-    pub fn get_mut(&mut self, k: usize) -> Option<&mut [T]> {
-        if k >= K {
-            return None;
-        }
-        let range = bucket_range(&self.ends, k);
-        Some(&mut self.items[range])
-    }
-
-    #[track_caller]
-    #[inline]
-    pub fn bucket(&self, k: usize) -> &[T] {
-        if k >= K {
-            out_of_bounds("FrameBuckets::bucket", k, K);
-        }
-        &self.items[bucket_range(&self.ends, k)]
-    }
-
-    #[track_caller]
-    #[inline]
-    pub fn bucket_mut(&mut self, k: usize) -> &mut [T] {
-        if k >= K {
-            out_of_bounds("FrameBuckets::bucket_mut", k, K);
-        }
-        let range = bucket_range(&self.ends, k);
-        &mut self.items[range]
-    }
-
-    #[track_caller]
-    #[inline]
-    pub fn bucket_len(&self, k: usize) -> usize {
-        if k >= K {
-            out_of_bounds("FrameBuckets::bucket_len", k, K);
-        }
-        let range = bucket_range(&self.ends, k);
-        range.end - range.start
-    }
-
-    #[inline]
-    pub fn iter_buckets(&self) -> BucketsIter<'_, T, K> {
-        BucketsIter { items: self.items.as_slice(), ends: &self.ends, front: 0, back: K }
-    }
-
-    pub fn clear(&mut self) {
-        self.ends = [0; K];
-        self.items.clear();
-    }
 }
 
 impl<T, const K: usize> Default for FrameBuckets<'_, T, K> {
@@ -995,21 +909,6 @@ impl<T, const K: usize> Default for FrameBuckets<'_, T, K> {
         Self::new()
     }
 }
-
-impl<T: fmt::Debug, const K: usize> fmt::Debug for FrameBuckets<'_, T, K> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter_buckets()).finish()
-    }
-}
-
-impl<T: PartialEq, const K: usize> PartialEq<FrameBuckets<'_, T, K>> for FrameBuckets<'_, T, K> {
-    #[inline]
-    fn eq(&self, other: &FrameBuckets<'_, T, K>) -> bool {
-        self.ends == other.ends && self.items.as_slice() == other.items.as_slice()
-    }
-}
-
-impl<T: Eq, const K: usize> Eq for FrameBuckets<'_, T, K> {}
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {

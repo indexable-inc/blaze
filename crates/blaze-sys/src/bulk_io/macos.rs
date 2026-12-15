@@ -7,36 +7,12 @@ use crate::posix::io::{
 use crate::posix::proc::stat_fd;
 use crate::{Errno, Fd};
 
+use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
     DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SealedRoMap, SliceWriter,
     UNIX_PATH_BYTES, unix_path, validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
-
-enum Stats<'a> {
-    Owned(BulkStats),
-    Borrowed(&'a mut BulkStats),
-}
-
-impl Stats<'_> {
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    fn get(&self) -> BulkStats {
-        match self {
-            Self::Owned(stats) => *stats,
-            Self::Borrowed(stats) => **stats,
-        }
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    fn get_mut(&mut self) -> &mut BulkStats {
-        match self {
-            Self::Owned(stats) => stats,
-            Self::Borrowed(stats) => stats,
-        }
-    }
-}
 
 struct IoProgress {
     op: BulkOp,
@@ -498,33 +474,7 @@ pub(super) fn read_host_file_chunked(
     let sys_path = unix_path(path, &mut path_buf, 0)?;
     let file = openat(CWD, sys_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
         .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
-    let slot = pool.slot_slice_mut(0)?;
-    let mut offset = 0u64;
-    let mut retries = 0usize;
-    loop {
-        let window = slot.len().min(i32::MAX as usize);
-        let Some(buf) = slot.get_mut(..window) else {
-            break;
-        };
-        match pread(file.fd(), buf, offset) {
-            Ok(0) => break,
-            Ok(n) => {
-                retries = 0;
-                stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-                if let Some(chunk) = buf.get(..n) {
-                    on_chunk(chunk);
-                }
-                offset = offset.saturating_add(n as u64);
-            }
-            Err(errno) if matches!(errno, Errno::Intr | Errno::Again) => {
-                if retries >= MAX_SHORT_IO_RETRIES {
-                    return Err(BulkError::Os { op: BulkOp::ReadFixed, errno });
-                }
-                retries = retries.saturating_add(1);
-                stats.short_io_retries = stats.short_io_retries.saturating_add(1);
-            }
-            Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
-        }
-    }
-    Ok(offset)
+    read_chunks(pool, stats, on_chunk, i32::MAX as usize, |buf, offset| {
+        pread(file.fd(), buf, offset)
+    })
 }

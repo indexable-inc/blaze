@@ -15,13 +15,6 @@
 //!   `Unflushed` and returns `File<'io, Flushed>` in its answer, and `RenameFlushed` requires a
 //!   `FlushedProof` minted only by `Flush`—making durability ordering checkable in types.
 
-mod direct;
-mod direct_net;
-mod handler;
-mod net;
-#[cfg(test)]
-mod tests;
-
 use core::fmt;
 use core::time::Duration;
 use std::{
@@ -33,7 +26,7 @@ use std::{
 };
 
 use blaze_machine::Request;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, Share, Vec};
 
 pub(crate) fn fmt_into<W: fmt::Write + Default>(args: fmt::Arguments<'_>) -> W {
     let mut out = W::default();
@@ -1058,3 +1051,211 @@ impl<'io, 'a> From<FsRequest<'io, 'a>> for IoRequest<'io, 'a> {
         }
     }
 }
+
+struct OpenFileEntry {
+    path: FileName,
+    writable: bool,
+}
+
+fn resolve_path(base: &DirName, path: &FileName) -> FileName {
+    match base {
+        DirName::Root => path.share(),
+        DirName::Named(prefix) => blaze_mem::scratch::with_string(|joined| {
+            joined.push_str(prefix.as_str());
+            joined.push('/');
+            joined.push_str(path.as_str());
+            FileName::new(joined).expect("two validated relative names join to a valid name")
+        }),
+    }
+}
+
+// Both filesystem handlers own the same file slots. Keep linked-request cleanup
+// here so neither backend can leak a moved file or buffer on short-circuit.
+macro_rules! fs_chain_methods {
+    ($io:lifetime, $error:ty) => {
+        #[inline(never)]
+        fn exec_close(&mut self, req: Close<$io>) -> Result<Result<(), FsError>, $error> {
+            let file = req.into_file();
+            Ok(self.files.remove(file, self.task).map(|_| ()).map_err(FsError::StaleHandle))
+        }
+
+        #[inline(never)]
+        fn exec_chain_write_flush<'a>(
+            &mut self,
+            req: Chain<WriteFrom<$io, 'a>, Flush<$io>>,
+        ) -> Result<
+            ChainOutcome<
+                Result<DmaBuf<'a>, BufError<'a, FsError>>,
+                Result<(File<$io, Flushed>, FlushedProof), (File<$io, Unflushed>, FsError)>,
+            >,
+            $error,
+        > {
+            let (first, second) = req.split();
+            let write_ans = match self.exec_write_from(first) {
+                Ok(ans) => ans,
+                Err(e) => {
+                    let Flush { file } = second;
+                    let _ = self.files.remove(file.into_id(), self.task);
+                    return Err(e);
+                }
+            };
+            match write_ans {
+                Ok(buf) => {
+                    let flushed = match self.exec_flush(second) {
+                        Ok(ans) => ans,
+                        Err(e) => {
+                            buf.release();
+                            return Err(e);
+                        }
+                    };
+                    Ok(ChainOutcome::Both(Ok(buf), flushed))
+                }
+                Err(buf_err) => {
+                    // Short-circuit without running `Effect::Sync`; release the moved `File` slot if
+                    // still live so the caller cannot leak a handle it no longer owns.
+                    let Flush { file } = second;
+                    let _ = self.files.remove(file.into_id(), self.task);
+                    Ok(ChainOutcome::FirstOnly(Err(buf_err)))
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn exec_chain_flush_sync_dir(
+            &mut self,
+            req: Chain<Flush<$io>, SyncDir<$io>>,
+        ) -> Result<
+            ChainOutcome<
+                Result<(File<$io, Flushed>, FlushedProof), (File<$io, Unflushed>, FsError)>,
+                Result<(), FsError>,
+            >,
+            $error,
+        > {
+            let (first, second) = req.split();
+            let flush_ans = match self.exec_flush(first) {
+                Ok(ans) => ans,
+                Err(e) => {
+                    let _ = second.into_dir();
+                    return Err(e);
+                }
+            };
+            match flush_ans {
+                Ok((flushed, proof)) => {
+                    let synced = match self.exec_sync_dir(second) {
+                        Ok(ans) => ans,
+                        Err(e) => {
+                            let _ = self.files.remove(flushed.into_id(), self.task);
+                            return Err(e);
+                        }
+                    };
+                    Ok(ChainOutcome::Both(Ok((flushed, proof)), synced))
+                }
+                Err(err) => {
+                    let _ = second.into_dir();
+                    Ok(ChainOutcome::FirstOnly(Err(err)))
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn exec_chain_rename_sync_dir(
+            &mut self,
+            req: Chain<RenameFlushed<$io>, SyncDir<$io>>,
+        ) -> Result<ChainOutcome<Result<(), FsError>, Result<(), FsError>>, $error> {
+            let (first, second) = req.split();
+            let rename_ans = match self.exec_rename_flushed(first) {
+                Ok(ans) => ans,
+                Err(e) => {
+                    let _ = second.into_dir();
+                    return Err(e);
+                }
+            };
+            match rename_ans {
+                Ok(()) => {
+                    let synced = self.exec_sync_dir(second)?;
+                    Ok(ChainOutcome::Both(Ok(()), synced))
+                }
+                Err(err) => {
+                    let _ = second.into_dir();
+                    Ok(ChainOutcome::FirstOnly(Err(err)))
+                }
+            }
+        }
+    };
+}
+
+// Keep one concrete Handler impl per request. Only delivery depends on the
+// caller's closure type. The exec_* methods stay out of that generic frame.
+macro_rules! impl_request_handlers {
+    ($handler:ident, $borrow:lifetime, $backend:ident: $bound:ident, $error:ty;
+        $([$($lt:lifetime),* $(const $cap:ident)?] $req:ty => $ans:ty, $method:ident;)*
+    ) => {
+        $(
+            impl<'io, $($lt,)* $borrow, $backend: $bound $(, const $cap: usize)?>
+                Handler<$req> for $handler<'io, $borrow, $backend>
+            {
+                type Error = $error;
+
+                fn perform<#[blaze::linear] Out>(
+                    &mut self,
+                    #[blaze::consumes] request: $req,
+                    #[blaze::consumes] deliver: impl FnOnce(Perform<$ans>) -> Out,
+                ) -> Result<Out, Self::Error> {
+                    let ans = self.$method(request)?;
+                    Ok(deliver(Perform::Answered(ans)))
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! impl_fs_handlers {
+    ($($handler:tt)*) => {
+        impl_request_handlers! {
+            $($handler)*;
+            [] OpenWrite<'io> => Result<File<'io, Unflushed>, FsError>, exec_open_write;
+            [] OpenRead<'io> => Result<File<'io, ReadOnly>, FsError>, exec_open_read;
+            [] Close<'io> => Result<(), FsError>, exec_close;
+            ['a] ReadInto<'io, 'a> => Result<FilledBuf<'a>, BufError<'a, FsError>>, exec_read_into;
+            ['a] WriteFrom<'io, 'a> => Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_write_from;
+            [] Flush<'io> => Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>, exec_flush;
+            [] RenameFlushed<'io> => Result<(), FsError>, exec_rename_flushed;
+            [] SyncDir<'io> => Result<(), FsError>, exec_sync_dir;
+            [] Stat<'io> => Result<Option<Meta>, FsError>, exec_stat;
+            ['a] Chain<WriteFrom<'io, 'a>, Flush<'io>> => ChainOutcome<
+                Result<DmaBuf<'a>, BufError<'a, FsError>>,
+                Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
+            >, exec_chain_write_flush;
+            [] Chain<Flush<'io>, SyncDir<'io>> => ChainOutcome<
+                Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
+                Result<(), FsError>,
+            >, exec_chain_flush_sync_dir;
+            [] Chain<RenameFlushed<'io>, SyncDir<'io>> =>
+                ChainOutcome<Result<(), FsError>, Result<(), FsError>>, exec_chain_rename_sync_dir;
+            [const CAP] Batch<Stat<'io>, CAP> =>
+                blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>, exec_batch_stat;
+        }
+    };
+}
+
+macro_rules! impl_net_handlers {
+    ($($handler:tt)*) => {
+        impl_request_handlers! {
+            $($handler)*;
+            [] Listen<'io> => Result<Listener<'io>, NetError>, exec_listen;
+            [] Accept<'io> => Result<ConnHandle<'io>, NetError>, exec_accept;
+            [] Connect<'io> => Result<ConnHandle<'io>, NetError>, exec_connect;
+            ['a] SendFrom<'io, 'a> => Result<DmaBuf<'a>, BufError<'a, NetError>>, exec_send_from;
+            ['a] RecvInto<'io, 'a> => Result<FilledBuf<'a>, BufError<'a, NetError>>, exec_recv_into;
+            [] CloseConn<'io> => Result<(), NetError>, exec_close_conn;
+            [] Unlisten<'io> => Result<(), NetError>, exec_unlisten;
+        }
+    };
+}
+
+mod direct;
+mod direct_net;
+mod handler;
+mod net;
+#[cfg(test)]
+mod tests;

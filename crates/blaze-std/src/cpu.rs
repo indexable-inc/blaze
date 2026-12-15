@@ -90,51 +90,118 @@ const _: () = {
     assert!(size_of::<F32x4>() == 16 && align_of::<F32x4>() == 16);
 };
 
-impl fmt::Debug for U8x16 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(neon) = Neon::detect() {
-            f.debug_tuple("U8x16").field(&neon.to_array_u8x16(*self)).finish()
-        } else {
-            f.write_str("U8x16(..)")
+macro_rules! vector_io {
+    ($vec:ident, [$lane:ident; $count:literal], $zero:literal,
+     $raw_splat:ident, $raw_load:ident, $raw_store:ident,
+     $splat:ident, $to_array:ident,
+     $load:ident, $load_aligned:ident, $load_slice:ident,
+     $store:ident, $store_aligned:ident, $store_slice:ident) => {
+        impl fmt::Debug for $vec {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                if let Some(neon) = Neon::detect() {
+                    f.debug_tuple(stringify!($vec)).field(&neon.$to_array(*self)).finish()
+                } else {
+                    f.write_str(concat!(stringify!($vec), "(..)"))
+                }
+            }
         }
-    }
+
+        impl Neon {
+            /// Broadcasts one value to every lane.
+            #[inline(always)]
+            pub fn $splat(self, v: $lane) -> $vec {
+                $vec(neon_core::$raw_splat(v))
+            }
+
+            /// Loads a full register without requiring vector alignment.
+            #[inline(always)]
+            pub fn $load(self, src: &[$lane; $count]) -> $vec {
+                $vec(neon_core::$raw_load(src))
+            }
+
+            /// Loads a full register from a 16-byte aligned array.
+            #[inline(always)]
+            pub fn $load_aligned(self, src: &Align16<[$lane; $count]>) -> $vec {
+                $vec(neon_core::$raw_load(&src.0))
+            }
+
+            /// Loads the first register of `src`, returning `None` if too few lanes are available.
+            #[inline(always)]
+            pub fn $load_slice(self, src: &[$lane]) -> Option<$vec> {
+                let arr: &[$lane; $count] = src.get(..$count)?.try_into().ok()?;
+                Some(self.$load(arr))
+            }
+
+            /// Stores a full register without requiring vector alignment.
+            #[inline(always)]
+            pub fn $store(self, dst: &mut [$lane; $count], v: $vec) {
+                neon_core::$raw_store(dst, v.0);
+            }
+
+            /// Stores a full register to a 16-byte aligned array.
+            #[inline(always)]
+            pub fn $store_aligned(self, dst: &mut Align16<[$lane; $count]>, v: $vec) {
+                neon_core::$raw_store(&mut dst.0, v.0);
+            }
+
+            /// Stores to the first register of `dst`, returning `false` if the slice is too short.
+            #[inline(always)]
+            pub fn $store_slice(self, dst: &mut [$lane], v: $vec) -> bool {
+                let Some(head) = dst.get_mut(..$count) else {
+                    return false;
+                };
+                let Ok(arr) = <&mut [$lane; $count]>::try_from(head) else {
+                    return false;
+                };
+                self.$store(arr, v);
+                true
+            }
+
+            /// Extracts all lanes in array order.
+            #[inline(always)]
+            pub fn $to_array(self, v: $vec) -> [$lane; $count] {
+                let mut out = [$zero; $count];
+                self.$store(&mut out, v);
+                out
+            }
+        }
+    };
 }
 
-impl fmt::Debug for I32x4 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(neon) = Neon::detect() {
-            f.debug_tuple("I32x4").field(&neon.to_array_i32x4(*self)).finish()
-        } else {
-            f.write_str("I32x4(..)")
-        }
-    }
-}
-
-impl fmt::Debug for U32x4 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(neon) = Neon::detect() {
-            f.debug_tuple("U32x4").field(&neon.to_array_u32x4(*self)).finish()
-        } else {
-            f.write_str("U32x4(..)")
-        }
-    }
-}
-
-impl fmt::Debug for F32x4 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(neon) = Neon::detect() {
-            f.debug_tuple("F32x4").field(&neon.to_array_f32x4(*self)).finish()
-        } else {
-            f.write_str("F32x4(..)")
-        }
-    }
-}
+vector_io!(
+    U8x16, [u8; 16], 0u8, splat_u8, load_u8, store_u8,
+    splat_u8x16, to_array_u8x16,
+    load_u8x16, load_u8x16_aligned, load_u8x16_slice,
+    store_u8x16, store_u8x16_aligned, store_u8x16_slice
+);
+vector_io!(
+    I32x4, [i32; 4], 0i32, splat_i32, load_i32, store_i32,
+    splat_i32x4, to_array_i32x4,
+    load_i32x4, load_i32x4_aligned, load_i32x4_slice,
+    store_i32x4, store_i32x4_aligned, store_i32x4_slice
+);
+vector_io!(
+    U32x4, [u32; 4], 0u32, splat_u32, load_u32, store_u32,
+    splat_u32x4, to_array_u32x4,
+    load_u32x4, load_u32x4_aligned, load_u32x4_slice,
+    store_u32x4, store_u32x4_aligned, store_u32x4_slice
+);
+vector_io!(
+    F32x4, [f32; 4], 0.0f32, splat_f32, load_f32, store_f32,
+    splat_f32x4, to_array_f32x4,
+    load_f32x4, load_f32x4_aligned, load_f32x4_slice,
+    store_f32x4, store_f32x4_aligned, store_f32x4_slice
+);
 
 // =================================================================================================
 // Audited AArch64 NEON Intrinsic Core (the ONLY `unsafe` in this module)
 // =================================================================================================
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[expect(
+    unsafe_code,
+    reason = "NEON intrinsics require the Neon proof token and fixed-size or bounds-checked array views"
+)]
 #[allow(
     unused_unsafe,
     reason = "blaze's type checker requires `unsafe` to call `#[target_feature(enable = \"neon\")]` intrinsics; rustc treats them as safe on +neon targets"
@@ -162,13 +229,20 @@ mod neon_core {
     // Every function in `neon_core` is private to `bstd::cpu` and invoked exclusively by methods
     // taking `self: Neon`, which statically proves ARM64 NEON ISA availability.
 
+    macro_rules! register_op {
+        ($name:ident($($arg:ident: $ty:ident),+) -> $out:ident = $intrinsic:ident) => {
+            #[inline(always)]
+            pub fn $name($($arg: $ty),+) -> $out {
+                // SAFETY: The caller holds Neon. These intrinsics operate only on registers
+                // of the specified lane types, with no memory or immediate operands.
+                unsafe { $intrinsic($($arg),+) }
+            }
+        };
+    }
+
     // --- U8x16 ---
 
-    #[inline(always)]
-    pub fn splat_u8(v: u8) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register splat.
-        unsafe { vdupq_n_u8(v) }
-    }
+    register_op!(splat_u8(v: u8) -> RawU8x16 = vdupq_n_u8);
 
     #[inline(always)]
     pub fn load_u8(src: &[u8; 16]) -> RawU8x16 {
@@ -184,71 +258,17 @@ mod neon_core {
         unsafe { vst1q_u8(dst.as_mut_ptr(), v) }
     }
 
-    #[inline(always)]
-    pub fn add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vaddq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vsubq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sat_add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vqaddq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sat_sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vqsubq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn min_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vminq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn max_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vmaxq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn cmpeq_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vceqq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn and_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vandq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn or_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vorrq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn xor_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { veorq_u8(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn tbl16(table: RawU8x16, indices: RawU8x16) -> RawU8x16 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register `TBL` lookup.
-        unsafe { vqtbl1q_u8(table, indices) }
-    }
+    register_op!(add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vaddq_u8);
+    register_op!(sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vsubq_u8);
+    register_op!(sat_add_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vqaddq_u8);
+    register_op!(sat_sub_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vqsubq_u8);
+    register_op!(min_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vminq_u8);
+    register_op!(max_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vmaxq_u8);
+    register_op!(cmpeq_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vceqq_u8);
+    register_op!(and_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vandq_u8);
+    register_op!(or_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = vorrq_u8);
+    register_op!(xor_u8(a: RawU8x16, b: RawU8x16) -> RawU8x16 = veorq_u8);
+    register_op!(tbl16(table: RawU8x16, indices: RawU8x16) -> RawU8x16 = vqtbl1q_u8);
 
     #[inline(always)]
     pub fn movemask_u8(v: RawU8x16) -> u16 {
@@ -268,31 +288,13 @@ mod neon_core {
         }
     }
 
-    #[inline(always)]
-    pub fn hadd_u8(v: RawU8x16) -> u8 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vaddvq_u8(v) }
-    }
-
-    #[inline(always)]
-    pub fn hmin_u8(v: RawU8x16) -> u8 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vminvq_u8(v) }
-    }
-
-    #[inline(always)]
-    pub fn hmax_u8(v: RawU8x16) -> u8 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vmaxvq_u8(v) }
-    }
+    register_op!(hadd_u8(v: RawU8x16) -> u8 = vaddvq_u8);
+    register_op!(hmin_u8(v: RawU8x16) -> u8 = vminvq_u8);
+    register_op!(hmax_u8(v: RawU8x16) -> u8 = vmaxvq_u8);
 
     // --- I32x4 ---
 
-    #[inline(always)]
-    pub fn splat_i32(v: i32) -> RawI32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register splat.
-        unsafe { vdupq_n_s32(v) }
-    }
+    register_op!(splat_i32(v: i32) -> RawI32x4 = vdupq_n_s32);
 
     #[inline(always)]
     pub fn load_i32(src: &[i32; 4]) -> RawI32x4 {
@@ -308,53 +310,14 @@ mod neon_core {
         unsafe { vst1q_s32(dst.as_mut_ptr(), v) }
     }
 
-    #[inline(always)]
-    pub fn add_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vaddq_s32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sub_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vsubq_s32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sat_add_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vqaddq_s32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sat_sub_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vqsubq_s32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn mul_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vmulq_s32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn min_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vminq_s32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn max_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vmaxq_s32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn cmpeq_i32(a: RawI32x4, b: RawI32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vceqq_s32(a, b) }
-    }
+    register_op!(add_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 = vaddq_s32);
+    register_op!(sub_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 = vsubq_s32);
+    register_op!(sat_add_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 = vqaddq_s32);
+    register_op!(sat_sub_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 = vqsubq_s32);
+    register_op!(mul_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 = vmulq_s32);
+    register_op!(min_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 = vminq_s32);
+    register_op!(max_i32(a: RawI32x4, b: RawI32x4) -> RawI32x4 = vmaxq_s32);
+    register_op!(cmpeq_i32(a: RawI32x4, b: RawI32x4) -> RawU32x4 = vceqq_s32);
 
     #[inline(always)]
     pub fn movemask_i32(v: RawI32x4) -> u8 {
@@ -367,31 +330,13 @@ mod neon_core {
         }
     }
 
-    #[inline(always)]
-    pub fn hadd_i32(v: RawI32x4) -> i32 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vaddvq_s32(v) }
-    }
-
-    #[inline(always)]
-    pub fn hmin_i32(v: RawI32x4) -> i32 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vminvq_s32(v) }
-    }
-
-    #[inline(always)]
-    pub fn hmax_i32(v: RawI32x4) -> i32 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vmaxvq_s32(v) }
-    }
+    register_op!(hadd_i32(v: RawI32x4) -> i32 = vaddvq_s32);
+    register_op!(hmin_i32(v: RawI32x4) -> i32 = vminvq_s32);
+    register_op!(hmax_i32(v: RawI32x4) -> i32 = vmaxvq_s32);
 
     // --- U32x4 ---
 
-    #[inline(always)]
-    pub fn splat_u32(v: u32) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register splat.
-        unsafe { vdupq_n_u32(v) }
-    }
+    register_op!(splat_u32(v: u32) -> RawU32x4 = vdupq_n_u32);
 
     #[inline(always)]
     pub fn load_u32(src: &[u32; 4]) -> RawU32x4 {
@@ -405,53 +350,14 @@ mod neon_core {
         unsafe { vst1q_u32(dst.as_mut_ptr(), v) }
     }
 
-    #[inline(always)]
-    pub fn add_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vaddq_u32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sub_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vsubq_u32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sat_add_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vqaddq_u32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sat_sub_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vqsubq_u32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn mul_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vmulq_u32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn min_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vminq_u32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn max_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vmaxq_u32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn cmpeq_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vceqq_u32(a, b) }
-    }
+    register_op!(add_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 = vaddq_u32);
+    register_op!(sub_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 = vsubq_u32);
+    register_op!(sat_add_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 = vqaddq_u32);
+    register_op!(sat_sub_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 = vqsubq_u32);
+    register_op!(mul_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 = vmulq_u32);
+    register_op!(min_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 = vminq_u32);
+    register_op!(max_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 = vmaxq_u32);
+    register_op!(cmpeq_u32(a: RawU32x4, b: RawU32x4) -> RawU32x4 = vceqq_u32);
 
     #[inline(always)]
     pub fn movemask_u32(v: RawU32x4) -> u8 {
@@ -459,31 +365,13 @@ mod neon_core {
         movemask_i32(unsafe { vreinterpretq_s32_u32(v) })
     }
 
-    #[inline(always)]
-    pub fn hadd_u32(v: RawU32x4) -> u32 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vaddvq_u32(v) }
-    }
-
-    #[inline(always)]
-    pub fn hmin_u32(v: RawU32x4) -> u32 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vminvq_u32(v) }
-    }
-
-    #[inline(always)]
-    pub fn hmax_u32(v: RawU32x4) -> u32 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register reduction.
-        unsafe { vmaxvq_u32(v) }
-    }
+    register_op!(hadd_u32(v: RawU32x4) -> u32 = vaddvq_u32);
+    register_op!(hmin_u32(v: RawU32x4) -> u32 = vminvq_u32);
+    register_op!(hmax_u32(v: RawU32x4) -> u32 = vmaxvq_u32);
 
     // --- F32x4 ---
 
-    #[inline(always)]
-    pub fn splat_f32(v: f32) -> RawF32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register splat.
-        unsafe { vdupq_n_f32(v) }
-    }
+    register_op!(splat_f32(v: f32) -> RawF32x4 = vdupq_n_f32);
 
     #[inline(always)]
     pub fn load_f32(src: &[f32; 4]) -> RawF32x4 {
@@ -497,23 +385,9 @@ mod neon_core {
         unsafe { vst1q_f32(dst.as_mut_ptr(), v) }
     }
 
-    #[inline(always)]
-    pub fn add_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vaddq_f32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn sub_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vsubq_f32(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn mul_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vmulq_f32(a, b) }
-    }
+    register_op!(add_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 = vaddq_f32);
+    register_op!(sub_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 = vsubq_f32);
+    register_op!(mul_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 = vmulq_f32);
 
     #[inline(always)]
     pub fn fma_f32(a: RawF32x4, b: RawF32x4, acc: RawF32x4) -> RawF32x4 {
@@ -522,23 +396,9 @@ mod neon_core {
         unsafe { vfmaq_f32(acc, a, b) }
     }
 
-    #[inline(always)]
-    pub fn min_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register `FMINNM` op.
-        unsafe { simd_minimum_number_nsz(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn max_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register `FMAXNM` op.
-        unsafe { simd_maximum_number_nsz(a, b) }
-    }
-
-    #[inline(always)]
-    pub fn cmpeq_f32(a: RawF32x4, b: RawF32x4) -> RawU32x4 {
-        // SAFETY: `Neon` capability guarantees NEON ISA support; pure register op.
-        unsafe { vceqq_f32(a, b) }
-    }
+    register_op!(min_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 = simd_minimum_number_nsz);
+    register_op!(max_f32(a: RawF32x4, b: RawF32x4) -> RawF32x4 = simd_maximum_number_nsz);
+    register_op!(cmpeq_f32(a: RawF32x4, b: RawF32x4) -> RawU32x4 = vceqq_f32);
 
     #[inline(always)]
     pub fn hadd_f32(v: RawF32x4) -> f32 {
@@ -665,66 +525,6 @@ mod neon_core {
 // =================================================================================================
 
 impl Neon {
-    // --- U8x16 loads, stores & splats ---
-
-    /// Broadcasts `v` into all 16 lanes of a [`U8x16`].
-    #[inline(always)]
-    pub fn splat_u8x16(self, v: u8) -> U8x16 {
-        U8x16(neon_core::splat_u8(v))
-    }
-
-    /// Unaligned load of 16 bytes into a [`U8x16`] register.
-    #[inline(always)]
-    pub fn load_u8x16(self, src: &[u8; 16]) -> U8x16 {
-        U8x16(neon_core::load_u8(src))
-    }
-
-    /// 16-byte aligned load of 16 bytes into a [`U8x16`] register.
-    #[inline(always)]
-    pub fn load_u8x16_aligned(self, src: &Align16<[u8; 16]>) -> U8x16 {
-        U8x16(neon_core::load_u8(&src.0))
-    }
-
-    /// Checked unaligned load of the first 16 bytes of `src`; returns `None` if `src.len() < 16`.
-    #[inline(always)]
-    pub fn load_u8x16_slice(self, src: &[u8]) -> Option<U8x16> {
-        let arr: &[u8; 16] = src.get(..16)?.try_into().ok()?;
-        Some(self.load_u8x16(arr))
-    }
-
-    /// Unaligned store of a [`U8x16`] register into 16 bytes.
-    #[inline(always)]
-    pub fn store_u8x16(self, dst: &mut [u8; 16], v: U8x16) {
-        neon_core::store_u8(dst, v.0);
-    }
-
-    /// 16-byte aligned store of a [`U8x16`] register.
-    #[inline(always)]
-    pub fn store_u8x16_aligned(self, dst: &mut Align16<[u8; 16]>, v: U8x16) {
-        neon_core::store_u8(&mut dst.0, v.0);
-    }
-
-    /// Checked unaligned store into the first 16 bytes of `dst`; returns `false` if `dst.len() < 16`.
-    #[inline(always)]
-    pub fn store_u8x16_slice(self, dst: &mut [u8], v: U8x16) -> bool {
-        let Some(head) = dst.get_mut(..16) else {
-            return false;
-        };
-        let Ok(arr) = <&mut [u8; 16]>::try_from(head) else {
-            return false;
-        };
-        self.store_u8x16(arr, v);
-        true
-    }
-
-    /// Extracts all 16 lanes of `v` into `[u8; 16]`.
-    #[inline(always)]
-    pub fn to_array_u8x16(self, v: U8x16) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        self.store_u8x16(&mut out, v);
-        out
-    }
-
     // --- U8x16 register ops ---
 
     /// Lane-wise wrapping addition (`a + b`).
@@ -822,66 +622,6 @@ impl Neon {
         neon_core::hmax_u8(v.0)
     }
 
-    // --- I32x4 loads, stores & register ops ---
-
-    /// Broadcasts `v` into all 4 lanes of an [`I32x4`].
-    #[inline(always)]
-    pub fn splat_i32x4(self, v: i32) -> I32x4 {
-        I32x4(neon_core::splat_i32(v))
-    }
-
-    /// Unaligned load of 4 `i32`s into an [`I32x4`] register.
-    #[inline(always)]
-    pub fn load_i32x4(self, src: &[i32; 4]) -> I32x4 {
-        I32x4(neon_core::load_i32(src))
-    }
-
-    /// 16-byte aligned load of 4 `i32`s into an [`I32x4`] register.
-    #[inline(always)]
-    pub fn load_i32x4_aligned(self, src: &Align16<[i32; 4]>) -> I32x4 {
-        I32x4(neon_core::load_i32(&src.0))
-    }
-
-    /// Checked load of the first 4 `i32`s of `src`; returns `None` if `src.len() < 4`.
-    #[inline(always)]
-    pub fn load_i32x4_slice(self, src: &[i32]) -> Option<I32x4> {
-        let arr: &[i32; 4] = src.get(..4)?.try_into().ok()?;
-        Some(self.load_i32x4(arr))
-    }
-
-    /// Unaligned store of an [`I32x4`] register into 4 `i32`s.
-    #[inline(always)]
-    pub fn store_i32x4(self, dst: &mut [i32; 4], v: I32x4) {
-        neon_core::store_i32(dst, v.0);
-    }
-
-    /// 16-byte aligned store of an [`I32x4`] register.
-    #[inline(always)]
-    pub fn store_i32x4_aligned(self, dst: &mut Align16<[i32; 4]>, v: I32x4) {
-        neon_core::store_i32(&mut dst.0, v.0);
-    }
-
-    /// Checked store into the first 4 `i32`s of `dst`; returns `false` if `dst.len() < 4`.
-    #[inline(always)]
-    pub fn store_i32x4_slice(self, dst: &mut [i32], v: I32x4) -> bool {
-        let Some(head) = dst.get_mut(..4) else {
-            return false;
-        };
-        let Ok(arr) = <&mut [i32; 4]>::try_from(head) else {
-            return false;
-        };
-        self.store_i32x4(arr, v);
-        true
-    }
-
-    /// Extracts all 4 lanes of `v` into `[i32; 4]`.
-    #[inline(always)]
-    pub fn to_array_i32x4(self, v: I32x4) -> [i32; 4] {
-        let mut out = [0i32; 4];
-        self.store_i32x4(&mut out, v);
-        out
-    }
-
     /// Lane-wise wrapping addition (`a + b`).
     #[inline(always)]
     pub fn add_i32x4(self, a: I32x4, b: I32x4) -> I32x4 {
@@ -960,66 +700,6 @@ impl Neon {
         self.hadd_i32x4(self.mul_i32x4(a, b))
     }
 
-    // --- U32x4 loads, stores & register ops ---
-
-    /// Broadcasts `v` into all 4 lanes of a [`U32x4`].
-    #[inline(always)]
-    pub fn splat_u32x4(self, v: u32) -> U32x4 {
-        U32x4(neon_core::splat_u32(v))
-    }
-
-    /// Unaligned load of 4 `u32`s into a [`U32x4`] register.
-    #[inline(always)]
-    pub fn load_u32x4(self, src: &[u32; 4]) -> U32x4 {
-        U32x4(neon_core::load_u32(src))
-    }
-
-    /// 16-byte aligned load of 4 `u32`s into a [`U32x4`] register.
-    #[inline(always)]
-    pub fn load_u32x4_aligned(self, src: &Align16<[u32; 4]>) -> U32x4 {
-        U32x4(neon_core::load_u32(&src.0))
-    }
-
-    /// Checked load of the first 4 `u32`s of `src`; returns `None` if `src.len() < 4`.
-    #[inline(always)]
-    pub fn load_u32x4_slice(self, src: &[u32]) -> Option<U32x4> {
-        let arr: &[u32; 4] = src.get(..4)?.try_into().ok()?;
-        Some(self.load_u32x4(arr))
-    }
-
-    /// Unaligned store of a [`U32x4`] register into 4 `u32`s.
-    #[inline(always)]
-    pub fn store_u32x4(self, dst: &mut [u32; 4], v: U32x4) {
-        neon_core::store_u32(dst, v.0);
-    }
-
-    /// 16-byte aligned store of a [`U32x4`] register.
-    #[inline(always)]
-    pub fn store_u32x4_aligned(self, dst: &mut Align16<[u32; 4]>, v: U32x4) {
-        neon_core::store_u32(&mut dst.0, v.0);
-    }
-
-    /// Checked store into the first 4 `u32`s of `dst`; returns `false` if `dst.len() < 4`.
-    #[inline(always)]
-    pub fn store_u32x4_slice(self, dst: &mut [u32], v: U32x4) -> bool {
-        let Some(head) = dst.get_mut(..4) else {
-            return false;
-        };
-        let Ok(arr) = <&mut [u32; 4]>::try_from(head) else {
-            return false;
-        };
-        self.store_u32x4(arr, v);
-        true
-    }
-
-    /// Extracts all 4 lanes of `v` into `[u32; 4]`.
-    #[inline(always)]
-    pub fn to_array_u32x4(self, v: U32x4) -> [u32; 4] {
-        let mut out = [0u32; 4];
-        self.store_u32x4(&mut out, v);
-        out
-    }
-
     /// Lane-wise wrapping unsigned addition (`a + b`).
     #[inline(always)]
     pub fn add_u32x4(self, a: U32x4, b: U32x4) -> U32x4 {
@@ -1091,66 +771,6 @@ impl Neon {
     #[inline(always)]
     pub fn hmax_u32(self, v: U32x4) -> u32 {
         neon_core::hmax_u32(v.0)
-    }
-
-    // --- F32x4 loads, stores & register ops ---
-
-    /// Broadcasts `v` into all 4 lanes of an [`F32x4`].
-    #[inline(always)]
-    pub fn splat_f32x4(self, v: f32) -> F32x4 {
-        F32x4(neon_core::splat_f32(v))
-    }
-
-    /// Unaligned load of 4 `f32`s into an [`F32x4`] register.
-    #[inline(always)]
-    pub fn load_f32x4(self, src: &[f32; 4]) -> F32x4 {
-        F32x4(neon_core::load_f32(src))
-    }
-
-    /// 16-byte aligned load of 4 `f32`s into an [`F32x4`] register.
-    #[inline(always)]
-    pub fn load_f32x4_aligned(self, src: &Align16<[f32; 4]>) -> F32x4 {
-        F32x4(neon_core::load_f32(&src.0))
-    }
-
-    /// Checked load of the first 4 `f32`s of `src`; returns `None` if `src.len() < 4`.
-    #[inline(always)]
-    pub fn load_f32x4_slice(self, src: &[f32]) -> Option<F32x4> {
-        let arr: &[f32; 4] = src.get(..4)?.try_into().ok()?;
-        Some(self.load_f32x4(arr))
-    }
-
-    /// Unaligned store of an [`F32x4`] register into 4 `f32`s.
-    #[inline(always)]
-    pub fn store_f32x4(self, dst: &mut [f32; 4], v: F32x4) {
-        neon_core::store_f32(dst, v.0);
-    }
-
-    /// 16-byte aligned store of an [`F32x4`] register.
-    #[inline(always)]
-    pub fn store_f32x4_aligned(self, dst: &mut Align16<[f32; 4]>, v: F32x4) {
-        neon_core::store_f32(&mut dst.0, v.0);
-    }
-
-    /// Checked store into the first 4 `f32`s of `dst`; returns `false` if `dst.len() < 4`.
-    #[inline(always)]
-    pub fn store_f32x4_slice(self, dst: &mut [f32], v: F32x4) -> bool {
-        let Some(head) = dst.get_mut(..4) else {
-            return false;
-        };
-        let Ok(arr) = <&mut [f32; 4]>::try_from(head) else {
-            return false;
-        };
-        self.store_f32x4(arr, v);
-        true
-    }
-
-    /// Extracts all 4 lanes of `v` into `[f32; 4]`.
-    #[inline(always)]
-    pub fn to_array_f32x4(self, v: F32x4) -> [f32; 4] {
-        let mut out = [0.0f32; 4];
-        self.store_f32x4(&mut out, v);
-        out
     }
 
     /// Lane-wise IEEE 754 `f32` addition (`a + b`).

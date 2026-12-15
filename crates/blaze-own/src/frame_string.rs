@@ -21,13 +21,14 @@
 //! is the one struct that holds an arena beside a collection (section 3's exception), and it
 //! lives for the call it was made for.
 
+#[cfg(target_pointer_width = "64")]
+use core::mem::size_of;
 use core::{
     alloc::Allocator,
     borrow::{Borrow, BorrowMut},
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
-    mem::size_of,
     ops::{Deref, DerefMut},
     str,
 };
@@ -61,177 +62,8 @@ pub type SmallFrameString<'a> = FrameStringIdx<'a, u16>;
 pub type LargeFrameString<'a> = FrameStringIdx<'a, usize>;
 
 impl<'a, I: LenIdx> FrameStringIdx<'a, I> {
-    /// An empty string: no allocation, no arena.
-    #[inline]
-    pub const fn new() -> Self {
-        Self { bytes: FrameVecIdx::new() }
-    }
-
-    /// An empty string with room for `capacity` bytes.
-    #[inline]
-    pub fn try_with_capacity_in<A: Allocator>(
-        arena: &BrandedBump<'a, A>,
-        capacity: usize,
-    ) -> Result<Self, AllocFailure> {
-        Ok(Self { bytes: FrameVecIdx::try_with_capacity_in(arena, capacity)? })
-    }
-
-    /// [`FrameStringIdx::try_with_capacity_in`], panicking with the refusal, naming the arena.
-    #[inline]
-    #[track_caller]
-    pub fn with_capacity_in<A: Allocator>(arena: &BrandedBump<'a, A>, capacity: usize) -> Self {
-        match Self::try_with_capacity_in(arena, capacity) {
-            Ok(string) => string,
-            Err(failure) => fail_in(failure, arena.inner()),
-        }
-    }
-
-    /// A copy of `text` in the arena, returning [`AllocFailure`] on overflow or refusal.
-    #[inline]
-    pub fn try_from_str_in<A: Allocator>(
-        arena: &BrandedBump<'a, A>,
-        text: &str,
-    ) -> Result<Self, AllocFailure> {
-        Ok(Self { bytes: FrameVecIdx::try_from_slice_in(arena, text.as_bytes())? })
-    }
-
-    /// A copy of `text` in the arena; panics with [`AllocFailure`], naming the arena, on overflow
-    /// or refusal.
-    #[inline]
-    #[track_caller]
-    pub fn from_str_in<A: Allocator>(arena: &BrandedBump<'a, A>, text: &str) -> Self {
-        match Self::try_from_str_in(arena, text) {
-            Ok(string) => string,
-            Err(failure) => fail_in(failure, arena.inner()),
-        }
-    }
-
-    /// The text.
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        // SAFETY: the bytes are UTF-8 (the field's invariant).
-        unsafe { str::from_utf8_unchecked(self.bytes.as_slice()) }
-    }
-
-    /// The text, to change in place (`make_ascii_lowercase`): a `&mut str` keeps it UTF-8.
-    #[inline]
-    pub fn as_mut_str(&mut self) -> &mut str {
-        // SAFETY: the bytes are UTF-8, and a `&mut str` lets no one break that.
-        unsafe { str::from_utf8_unchecked_mut(self.bytes.as_mut_slice()) }
-    }
-
-    /// The text's bytes.
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.as_slice()
-    }
-
-    /// The length in bytes.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Length in the native index width `I`.
-    #[inline]
-    pub fn len_idx(&self) -> I {
-        self.bytes.len_idx()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    /// The room in bytes.
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.bytes.capacity()
-    }
-
-    /// Allocated capacity in the native index width `I`.
-    #[inline]
-    pub fn cap_idx(&self) -> I {
-        self.bytes.cap_idx()
-    }
-
-    /// Room for `additional` more bytes; a refusal leaves the string as it was.
-    #[inline]
-    pub fn try_reserve<A: Allocator>(
-        &mut self,
-        arena: &BrandedBump<'a, A>,
-        additional: usize,
-    ) -> Result<(), AllocFailure> {
-        self.bytes.try_reserve(arena, additional)
-    }
-
-    /// [`FrameStringIdx::try_reserve`], panicking with the refusal, naming the arena.
-    #[inline]
-    #[track_caller]
-    pub fn reserve<A: Allocator>(&mut self, arena: &BrandedBump<'a, A>, additional: usize) {
-        if let Err(failure) = self.try_reserve(arena, additional) {
-            fail_in(failure, arena.inner());
-        }
-    }
-
-    /// Room for `additional` more bytes without exponential over-allocation.
-    #[inline]
-    pub fn try_reserve_exact<A: Allocator>(
-        &mut self,
-        arena: &BrandedBump<'a, A>,
-        additional: usize,
-    ) -> Result<(), AllocFailure> {
-        self.bytes.try_reserve_exact(arena, additional)
-    }
-
-    /// [`FrameStringIdx::try_reserve_exact`], panicking with the refusal, naming the arena.
-    #[inline]
-    #[track_caller]
-    pub fn reserve_exact<A: Allocator>(&mut self, arena: &BrandedBump<'a, A>, additional: usize) {
-        if let Err(failure) = self.try_reserve_exact(arena, additional) {
-            fail_in(failure, arena.inner());
-        }
-    }
-
-    /// `text` at the end; a refusal leaves the string as it was (no part of `text` written).
-    #[inline]
-    pub fn try_push_str<A: Allocator>(
-        &mut self,
-        arena: &BrandedBump<'a, A>,
-        text: &str,
-    ) -> Result<(), AllocFailure> {
-        // `try_extend_from_slice` reserves first: all of `text` or none of it.
-        self.bytes.try_extend_from_slice(arena, text.as_bytes())
-    }
-
-    /// [`FrameStringIdx::try_push_str`], panicking with the refusal, naming the arena.
-    #[inline]
-    #[track_caller]
-    pub fn push_str<A: Allocator>(&mut self, arena: &BrandedBump<'a, A>, text: &str) {
-        if let Err(failure) = self.try_push_str(arena, text) {
-            fail_in(failure, arena.inner());
-        }
-    }
-
-    /// `ch` at the end; a refusal leaves the string as it was.
-    #[inline]
-    pub fn try_push<A: Allocator>(
-        &mut self,
-        arena: &BrandedBump<'a, A>,
-        ch: char,
-    ) -> Result<(), AllocFailure> {
-        let mut utf8 = [0u8; 4];
-        self.try_push_str(arena, ch.encode_utf8(&mut utf8))
-    }
-
-    /// [`FrameStringIdx::try_push`], panicking with the refusal, naming the arena.
-    #[inline]
-    #[track_caller]
-    pub fn push<A: Allocator>(&mut self, arena: &BrandedBump<'a, A>, ch: char) {
-        if let Err(failure) = self.try_push(arena, ch) {
-            fail_in(failure, arena.inner());
-        }
-    }
+    utf8_buffer_methods!();
+    branded_string_methods!(FrameVecIdx, arena: BrandedBump<'a, A>);
 
     /// Every piece of `items` at the end, in order: `char`s, `&char`s or `&str`s (the stored
     /// `String`'s three `Extend`s). Room is reserved once first for the fewest bytes the size
@@ -291,21 +123,6 @@ impl<'a, I: LenIdx> FrameStringIdx<'a, I> {
             Ok(copy) => copy,
             Err(failure) => fail_in(failure, arena.inner()),
         }
-    }
-
-    /// Takes the last character off.
-    pub fn pop(&mut self) -> Option<char> {
-        let ch = self.as_str().chars().next_back()?;
-        let cut = self.len() - ch.len_utf8();
-        // A character's start is a boundary.
-        self.bytes.truncate(cut);
-        Some(ch)
-    }
-
-    /// Empties the string, keeping its room.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.bytes.clear();
     }
 
     /// Shortens the string to `len` bytes; nothing when it is no longer.
@@ -433,121 +250,9 @@ impl<I: LenIdx> Default for FrameStringIdx<'_, I> {
     }
 }
 
-impl<I: LenIdx> Deref for FrameStringIdx<'_, I> {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<I: LenIdx> DerefMut for FrameStringIdx<'_, I> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut str {
-        self.as_mut_str()
-    }
-}
-
-impl<I: LenIdx> AsRef<str> for FrameStringIdx<'_, I> {
-    #[inline]
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<I: LenIdx> AsRef<[u8]> for FrameStringIdx<'_, I> {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
-
-impl<I: LenIdx> Borrow<str> for FrameStringIdx<'_, I> {
-    #[inline]
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<I: LenIdx> BorrowMut<str> for FrameStringIdx<'_, I> {
-    #[inline]
-    fn borrow_mut(&mut self) -> &mut str {
-        self.as_mut_str()
-    }
-}
-
-impl<I: LenIdx> fmt::Debug for FrameStringIdx<'_, I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), f)
-    }
-}
-
-impl<I: LenIdx> fmt::Display for FrameStringIdx<'_, I> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.as_str(), f)
-    }
-}
-
-impl<I: LenIdx, J: LenIdx> PartialEq<FrameStringIdx<'_, J>> for FrameStringIdx<'_, I> {
-    #[inline]
-    fn eq(&self, other: &FrameStringIdx<'_, J>) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl<I: LenIdx> Eq for FrameStringIdx<'_, I> {}
-
-impl<I: LenIdx> PartialEq<str> for FrameStringIdx<'_, I> {
-    #[inline]
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl<I: LenIdx> PartialEq<&str> for FrameStringIdx<'_, I> {
-    #[inline]
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl<I: LenIdx> PartialEq<FrameStringIdx<'_, I>> for str {
-    #[inline]
-    fn eq(&self, other: &FrameStringIdx<'_, I>) -> bool {
-        self == other.as_str()
-    }
-}
-
-impl<I: LenIdx> PartialEq<FrameStringIdx<'_, I>> for &str {
-    #[inline]
-    fn eq(&self, other: &FrameStringIdx<'_, I>) -> bool {
-        *self == other.as_str()
-    }
-}
-
-impl<I: LenIdx> PartialOrd for FrameStringIdx<'_, I> {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<I: LenIdx> Ord for FrameStringIdx<'_, I> {
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
-    }
-}
-
-/// Hashes as its `str` does, so a map keyed by `FrameString` is looked up by `&str`
-/// (`Borrow<str>`).
-impl<I: LenIdx> Hash for FrameStringIdx<'_, I> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
-    }
-}
+impl_str_traits!(I, J: LenIdx, FrameStringIdx<'_, I>, FrameStringIdx<'_, J>);
+impl_str_fmt!(I: LenIdx, FrameStringIdx<'_, I>);
+impl_mut_string_traits!(I: LenIdx, FrameStringIdx<'_, I>);
 
 /// A [`FrameStringIdx`] lent with its arena for one write ([`FrameStringIdx::sink`]): blaze-text's
 /// `Put` for arena text. Two words; made for a call and dropped after it.
@@ -636,13 +341,11 @@ mod tests {
         alloc::{AllocError, Allocator, Layout},
         cell::Cell,
         fmt::Write as _,
-        hash::{Hash, Hasher},
-        mem::size_of,
         ptr::NonNull,
     };
 
     use super::*;
-    use crate::{BumpAlloc, Erased, FixedString, Inline, brand::Arena};
+    use crate::{BumpAlloc, Erased, FixedString, Inline, brand::Arena, text::hash_of};
 
     struct TrackDeallocBump<'a, const N: usize> {
         inline: &'a Inline<N>,
@@ -664,37 +367,8 @@ mod tests {
     // SAFETY: backed by `&Inline<N>`, which reclaims all allocations in bulk when dropped.
     unsafe impl<const N: usize> BumpAlloc for TrackDeallocBump<'_, N> {}
 
-    struct SimpleHasher(u64);
-
-    impl Hasher for SimpleHasher {
-        fn finish(&self) -> u64 {
-            self.0
-        }
-
-        fn write(&mut self, bytes: &[u8]) {
-            for &b in bytes {
-                self.0 = self.0.wrapping_mul(0x0100_0000_01B3) ^ u64::from(b);
-            }
-        }
-    }
-
-    fn hash_of<T: Hash + ?Sized>(val: &T) -> u64 {
-        let mut h = SimpleHasher(0xCBF2_9CE4_8422_2325);
-        val.hash(&mut h);
-        h.finish()
-    }
-
     #[test]
     fn frame_string_widths_ops_sink_and_zero_deallocs() {
-        assert_eq!(size_of::<FrameString<'_>>(), 16);
-        assert_eq!(size_of::<Option<FrameString<'_>>>(), 16);
-        assert_eq!(size_of::<SmallFrameString<'_>>(), 12);
-        assert_eq!(size_of::<Option<SmallFrameString<'_>>>(), 12);
-        assert_eq!(size_of::<(u32, SmallFrameString<'_>)>(), 16);
-        assert_eq!(size_of::<LargeFrameString<'_>>(), 24);
-        assert_eq!(size_of::<Option<LargeFrameString<'_>>>(), 24);
-        assert_eq!(size_of::<FrameSink<'_, '_>>(), 16);
-
         let inline = Inline::<4096>::new();
         let deallocs = Cell::new(0usize);
         {

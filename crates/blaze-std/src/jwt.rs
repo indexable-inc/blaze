@@ -108,77 +108,6 @@ pub struct VerifiedToken<A: Allocator> {
     pub claims: Value<A>,
 }
 
-impl<A: Allocator> fmt::Debug for VerifiedToken<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VerifiedToken")
-            .field("alg", &self.alg)
-            .field("kid", &self.kid.as_ref().map(String::as_str))
-            .field("header", &self.header)
-            .field("claims", &self.claims)
-            .finish()
-    }
-}
-
-impl<A: Allocator> PartialEq for VerifiedToken<A> {
-    fn eq(&self, other: &Self) -> bool {
-        let kid_eq = match (&self.kid, &other.kid) {
-            (Some(a), Some(b)) => a.as_str() == b.as_str(),
-            (None, None) => true,
-            (Some(_), None) | (None, Some(_)) => false,
-        };
-        self.alg == other.alg
-            && kid_eq
-            && self.header == other.header
-            && self.claims == other.claims
-    }
-}
-
-impl<A: Allocator> Eq for VerifiedToken<A> {}
-
-impl<A: Allocator> VerifiedToken<A> {
-    /// Subject (`"sub"`) claim if present as a JSON string.
-    #[inline]
-    #[must_use]
-    pub fn sub(&self) -> Option<&str> {
-        self.claims.get("sub").and_then(Value::as_str)
-    }
-
-    /// Issuer (`"iss"`) claim if present as a JSON string.
-    #[inline]
-    #[must_use]
-    pub fn iss(&self) -> Option<&str> {
-        self.claims.get("iss").and_then(Value::as_str)
-    }
-
-    /// JWT ID (`"jti"`) claim if present as a JSON string.
-    #[inline]
-    #[must_use]
-    pub fn jti(&self) -> Option<&str> {
-        self.claims.get("jti").and_then(Value::as_str)
-    }
-
-    /// Expiration time (`"exp"`) claim in Unix seconds if present as an `i64`.
-    #[inline]
-    #[must_use]
-    pub fn exp(&self) -> Option<i64> {
-        self.claims.get("exp").and_then(Value::as_i64)
-    }
-
-    /// Not-before time (`"nbf"`) claim in Unix seconds if present as an `i64`.
-    #[inline]
-    #[must_use]
-    pub fn nbf(&self) -> Option<i64> {
-        self.claims.get("nbf").and_then(Value::as_i64)
-    }
-
-    /// Issued-at time (`"iat"`) claim in Unix seconds if present as an `i64`.
-    #[inline]
-    #[must_use]
-    pub fn iat(&self) -> Option<i64> {
-        self.claims.get("iat").and_then(Value::as_i64)
-    }
-}
-
 /// A structurally decoded JWT whose signature has **not** been verified.
 ///
 /// Use this only to inspect routing metadata such as `"kid"` before looking up a verification
@@ -194,32 +123,78 @@ pub struct UnverifiedToken<A: Allocator> {
     pub claims: Value<A>,
 }
 
-impl<A: Allocator> fmt::Debug for UnverifiedToken<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnverifiedToken")
-            .field("alg", &self.alg)
-            .field("kid", &self.kid.as_ref().map(String::as_str))
-            .field("header", &self.header)
-            .field("claims", &self.claims)
-            .finish()
-    }
+macro_rules! impl_token {
+    ($token:ident) => {
+        impl<A: Allocator> fmt::Debug for $token<A> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($token))
+                    .field("alg", &self.alg)
+                    .field("kid", &self.kid.as_ref().map(String::as_str))
+                    .field("header", &self.header)
+                    .field("claims", &self.claims)
+                    .finish()
+            }
+        }
+
+        impl<A: Allocator> PartialEq for $token<A> {
+            fn eq(&self, other: &Self) -> bool {
+                self.alg == other.alg
+                    && self.kid.as_ref().map(String::as_str) == other.kid.as_ref().map(String::as_str)
+                    && self.header == other.header
+                    && self.claims == other.claims
+            }
+        }
+
+        impl<A: Allocator> Eq for $token<A> {}
+
+        impl<A: Allocator> $token<A> {
+            /// Subject (`"sub"`) claim if present as a JSON string.
+            #[inline]
+            #[must_use]
+            pub fn sub(&self) -> Option<&str> {
+                self.claims.get("sub").and_then(Value::as_str)
+            }
+
+            /// Issuer (`"iss"`) claim if present as a JSON string.
+            #[inline]
+            #[must_use]
+            pub fn iss(&self) -> Option<&str> {
+                self.claims.get("iss").and_then(Value::as_str)
+            }
+
+            /// JWT ID (`"jti"`) claim if present as a JSON string.
+            #[inline]
+            #[must_use]
+            pub fn jti(&self) -> Option<&str> {
+                self.claims.get("jti").and_then(Value::as_str)
+            }
+
+            /// Expiration time (`"exp"`) claim in Unix seconds if present as an `i64`.
+            #[inline]
+            #[must_use]
+            pub fn exp(&self) -> Option<i64> {
+                self.claims.get("exp").and_then(Value::as_i64)
+            }
+
+            /// Not-before time (`"nbf"`) claim in Unix seconds if present as an `i64`.
+            #[inline]
+            #[must_use]
+            pub fn nbf(&self) -> Option<i64> {
+                self.claims.get("nbf").and_then(Value::as_i64)
+            }
+
+            /// Issued-at time (`"iat"`) claim in Unix seconds if present as an `i64`.
+            #[inline]
+            #[must_use]
+            pub fn iat(&self) -> Option<i64> {
+                self.claims.get("iat").and_then(Value::as_i64)
+            }
+        }
+    };
 }
 
-impl<A: Allocator> PartialEq for UnverifiedToken<A> {
-    fn eq(&self, other: &Self) -> bool {
-        let kid_eq = match (&self.kid, &other.kid) {
-            (Some(a), Some(b)) => a.as_str() == b.as_str(),
-            (None, None) => true,
-            (Some(_), None) | (None, Some(_)) => false,
-        };
-        self.alg == other.alg
-            && kid_eq
-            && self.header == other.header
-            && self.claims == other.claims
-    }
-}
-
-impl<A: Allocator> Eq for UnverifiedToken<A> {}
+impl_token!(VerifiedToken);
+impl_token!(UnverifiedToken);
 
 impl<A: Allocator> UnverifiedToken<A> {
     /// Raw `"alg"` string from the JOSE header.
@@ -227,48 +202,6 @@ impl<A: Allocator> UnverifiedToken<A> {
     #[must_use]
     pub fn alg_str(&self) -> Option<&str> {
         self.header.get("alg").and_then(Value::as_str)
-    }
-
-    /// Subject (`"sub"`) claim if present as a JSON string.
-    #[inline]
-    #[must_use]
-    pub fn sub(&self) -> Option<&str> {
-        self.claims.get("sub").and_then(Value::as_str)
-    }
-
-    /// Issuer (`"iss"`) claim if present as a JSON string.
-    #[inline]
-    #[must_use]
-    pub fn iss(&self) -> Option<&str> {
-        self.claims.get("iss").and_then(Value::as_str)
-    }
-
-    /// JWT ID (`"jti"`) claim if present as a JSON string.
-    #[inline]
-    #[must_use]
-    pub fn jti(&self) -> Option<&str> {
-        self.claims.get("jti").and_then(Value::as_str)
-    }
-
-    /// Expiration time (`"exp"`) claim in Unix seconds if present as an `i64`.
-    #[inline]
-    #[must_use]
-    pub fn exp(&self) -> Option<i64> {
-        self.claims.get("exp").and_then(Value::as_i64)
-    }
-
-    /// Not-before time (`"nbf"`) claim in Unix seconds if present as an `i64`.
-    #[inline]
-    #[must_use]
-    pub fn nbf(&self) -> Option<i64> {
-        self.claims.get("nbf").and_then(Value::as_i64)
-    }
-
-    /// Issued-at time (`"iat"`) claim in Unix seconds if present as an `i64`.
-    #[inline]
-    #[must_use]
-    pub fn iat(&self) -> Option<i64> {
-        self.claims.get("iat").and_then(Value::as_i64)
     }
 }
 

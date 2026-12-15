@@ -87,8 +87,11 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> FlightGuard<'_, K, A, SHARDS> 
     /// Explicitly releases the claim and wakes any waiting siblings on this shard.
     #[inline]
     pub fn release(mut self) {
-        let tok = self.token;
-        self.token = 0;
+        self.release_claim();
+    }
+
+    fn release_claim(&mut self) {
+        let tok = core::mem::take(&mut self.token);
         if tok != 0 {
             self.flight.release_in_shard(self.shard_idx, tok);
         }
@@ -97,11 +100,7 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> FlightGuard<'_, K, A, SHARDS> 
 
 impl<K, A: Allocator + Copy, const SHARDS: usize> Drop for FlightGuard<'_, K, A, SHARDS> {
     fn drop(&mut self) {
-        let tok = self.token;
-        self.token = 0;
-        if tok != 0 {
-            self.flight.release_in_shard(self.shard_idx, tok);
-        }
+        self.release_claim();
     }
 }
 

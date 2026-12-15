@@ -14,26 +14,22 @@ use std::{
 };
 
 use blaze_sys::windows::{
-    Handle,
     foundation::{
         ERROR_BAD_PATHNAME, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
         ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND,
     },
     fs::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo, FileIdBothDirectoryInfo,
-        FileIdBothDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        OPEN_EXISTING,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     },
 };
 
 use super::sys;
 use crate::{FileName, Names, S_IFDIR, S_IFLNK, S_IFREG, Stamp};
-
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 /// How many names one thread of a sweep stamps.
 const CHUNK: usize = 2048;
@@ -95,22 +91,6 @@ fn trim(wide: &mut Vec<u16>) {
     if wide.last() == Some(&u16::from(b'\\')) {
         wide.pop();
     }
-}
-
-fn open(wide: &[u16], rights: u32, flags: u32) -> io::Result<OwnedHandle> {
-    debug_assert_eq!(wide.last(), Some(&0));
-    // SAFETY: a NUL-terminated path; no security attributes or template.
-    sys::owned(unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            rights,
-            SHARE_ALL,
-            core::ptr::null(),
-            OPEN_EXISTING,
-            flags,
-            Handle::NULL,
-        )
-    })
 }
 
 /// Whether a name has a character Windows keeps out of names, so nothing is there by it: a
@@ -191,7 +171,7 @@ fn stamp_name(prefix: &[u16], name: &str, path: &mut Vec<u16>) -> Stamp {
         name.encode_utf16().map(|it| if it == u16::from(b'/') { u16::from(b'\\') } else { it }),
     );
     path.push(0);
-    match open(
+    match sys::open_existing(
         path,
         FILE_READ_ATTRIBUTES,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -221,7 +201,7 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
     let named =
         |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", root.display()));
     let mut prefix = sys::path(root).map_err(named)?;
-    open(&prefix, 0, FILE_FLAG_BACKUP_SEMANTICS).map_err(named)?;
+    sys::open_existing(&prefix, 0, FILE_FLAG_BACKUP_SEMANTICS).map_err(named)?;
     trim(&mut prefix);
     // alloc: the stamps the sweep answers with, once per sweep.
     let mut out = vec![Stamp::GONE; names.len()];
@@ -302,7 +282,8 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
     let named =
         |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", dir.display()));
     let wide = sys::path(dir).map_err(named)?;
-    let handle = open(&wide, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS).map_err(named)?;
+    let handle = sys::open_existing(&wide, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS)
+        .map_err(named)?;
     let mut class = FileIdBothDirectoryRestartInfo;
     // clone: the listing's directory, a refcount.
     let mut found = crate::ListingBuilder::new(name.clone());

@@ -386,50 +386,7 @@ mod on_macos {
         said(unsafe { cold::ftruncate(fd.raw(), len) }).map(|_| ())
     }
 
-    /// `struct iovec` over bytes to write (sys/_types/_iovec_t.h). replaces libc::iovec.
-    #[derive(Clone, Copy)]
-    #[repr(C)]
-    pub struct IoSlice<'a> {
-        base: *const u8,
-        len: usize,
-        bytes: core::marker::PhantomData<&'a [u8]>,
-    }
-
-    impl<'a> IoSlice<'a> {
-        /// `bytes`, lent for a write.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn new(bytes: &'a [u8]) -> IoSlice<'a> {
-            IoSlice { base: bytes.as_ptr(), len: bytes.len(), bytes: core::marker::PhantomData }
-        }
-    }
-
-    /// `struct iovec` over room to read into. replaces libc::iovec.
-    #[repr(C)]
-    pub struct IoSliceMut<'a> {
-        base: *mut u8,
-        len: usize,
-        bytes: core::marker::PhantomData<&'a mut [u8]>,
-    }
-
-    impl<'a> IoSliceMut<'a> {
-        /// `into`, lent for a read.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn new(into: &'a mut [u8]) -> IoSliceMut<'a> {
-            IoSliceMut { base: into.as_mut_ptr(), len: into.len(), bytes: core::marker::PhantomData }
-        }
-
-        /// `room`, not yet initialized, lent for a read: the kernel only writes it, and the
-        /// count returned is how many bytes from its start it initialized. Linux's is
-        /// [`crate::linux::IoSliceMut::uninit`].
-        /// replaces libc::iovec (over uninitialized room, macOS)
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn uninit(room: &'a mut [core::mem::MaybeUninit<u8>]) -> IoSliceMut<'a> {
-            IoSliceMut { base: room.as_mut_ptr().cast::<u8>(), len: room.len(), bytes: core::marker::PhantomData }
-        }
-    }
+    include!("../../iovec.rs");
 
     // sys/_types/_iovec_t.h, macOS arm64: `void *iov_base; size_t iov_len;`.
     const _: () = {

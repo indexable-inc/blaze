@@ -915,40 +915,7 @@ impl<'io, 'b, B: DirectNetBackend> DirectNetHandler<'io, 'b, B> {
     }
 }
 
-macro_rules! impl_direct_net_handler {
-    ([$($lt:lifetime),*], $req:ty, $ans:ty, $method:ident) => {
-        impl<'io, $($lt,)* 'b, B: DirectNetBackend> Handler<$req> for DirectNetHandler<'io, 'b, B> {
-            type Error = DirectNetHandlerError;
-
-            fn perform<#[blaze::linear] Out>(
-                &mut self,
-                #[blaze::consumes] request: $req,
-                #[blaze::consumes] deliver: impl FnOnce(Perform<$ans>) -> Out,
-            ) -> Result<Out, Self::Error> {
-                let ans = self.$method(request)?;
-                Ok(deliver(Perform::Answered(ans)))
-            }
-        }
-    };
-}
-
-impl_direct_net_handler!([], Listen<'io>, Result<Listener<'io>, NetError>, exec_listen);
-impl_direct_net_handler!([], Accept<'io>, Result<ConnHandle<'io>, NetError>, exec_accept);
-impl_direct_net_handler!([], Connect<'io>, Result<ConnHandle<'io>, NetError>, exec_connect);
-impl_direct_net_handler!(
-    ['a],
-    SendFrom<'io, 'a>,
-    Result<DmaBuf<'a>, BufError<'a, NetError>>,
-    exec_send_from
-);
-impl_direct_net_handler!(
-    ['a],
-    RecvInto<'io, 'a>,
-    Result<FilledBuf<'a>, BufError<'a, NetError>>,
-    exec_recv_into
-);
-impl_direct_net_handler!([], CloseConn<'io>, Result<(), NetError>, exec_close_conn);
-impl_direct_net_handler!([], Unlisten<'io>, Result<(), NetError>, exec_unlisten);
+impl_net_handlers!(DirectNetHandler, 'b, B: DirectNetBackend, DirectNetHandlerError);
 
 #[cfg(test)]
 mod tests {

@@ -453,3 +453,75 @@ fn unix_path<'a>(
     }
     crate::Path::in_buffer(path, buffer).map_err(|_| BulkError::InvalidPath { index })
 }
+
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+mod host {
+    use super::{BulkError, BulkOp, BulkStats, Errno, FixedSlabPool, MAX_SHORT_IO_RETRIES};
+
+    pub(super) enum Stats<'a> {
+        Owned(BulkStats),
+        Borrowed(&'a mut BulkStats),
+    }
+
+    impl Stats<'_> {
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub(super) fn get(&self) -> BulkStats {
+            match self {
+                Self::Owned(stats) => *stats,
+                Self::Borrowed(stats) => **stats,
+            }
+        }
+
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub(super) fn get_mut(&mut self) -> &mut BulkStats {
+            match self {
+                Self::Owned(stats) => stats,
+                Self::Borrowed(stats) => stats,
+            }
+        }
+    }
+
+    pub(super) fn read_chunks(
+        pool: &mut FixedSlabPool,
+        stats: &mut BulkStats,
+        on_chunk: &mut impl FnMut(&[u8]),
+        max_bytes: usize,
+        mut read_at: impl FnMut(&mut [u8], u64) -> Result<usize, Errno>,
+    ) -> Result<u64, BulkError> {
+        let slot = pool.slot_slice_mut(0)?;
+        let mut offset = 0u64;
+        let mut retries = 0usize;
+        loop {
+            let window = slot.len().min(max_bytes);
+            let Some(buf) = slot.get_mut(..window) else {
+                break;
+            };
+            match read_at(buf, offset) {
+                Ok(0) => break,
+                Ok(n) => {
+                    retries = 0;
+                    stats.fixed_reads = stats.fixed_reads.saturating_add(1);
+                    if let Some(chunk) = buf.get(..n) {
+                        on_chunk(chunk);
+                    }
+                    offset = offset.saturating_add(n as u64);
+                }
+                Err(errno) if matches!(errno, Errno::Intr | Errno::Again) => {
+                    if retries >= MAX_SHORT_IO_RETRIES {
+                        return Err(BulkError::Os { op: BulkOp::ReadFixed, errno });
+                    }
+                    retries = retries.saturating_add(1);
+                    stats.short_io_retries = stats.short_io_retries.saturating_add(1);
+                }
+                Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
+            }
+        }
+        Ok(offset)
+    }
+}

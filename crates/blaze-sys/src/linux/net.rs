@@ -218,50 +218,7 @@ flag_set! {
     }
 }
 
-/// `struct iovec` over bytes to send.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct IoSlice<'a> {
-    base: *const u8,
-    len: usize,
-    bytes: core::marker::PhantomData<&'a [u8]>,
-}
-
-impl<'a> IoSlice<'a> {
-    /// `bytes`, lent for a send.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn new(bytes: &'a [u8]) -> IoSlice<'a> {
-        IoSlice { base: bytes.as_ptr(), len: bytes.len(), bytes: core::marker::PhantomData }
-    }
-}
-
-/// `struct iovec` over room to receive into.
-#[repr(C)]
-pub struct IoSliceMut<'a> {
-    base: *mut u8,
-    len: usize,
-    bytes: core::marker::PhantomData<&'a mut [u8]>,
-}
-
-impl<'a> IoSliceMut<'a> {
-    /// `into`, lent for a receive.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn new(into: &'a mut [u8]) -> IoSliceMut<'a> {
-        IoSliceMut { base: into.as_mut_ptr(), len: into.len(), bytes: core::marker::PhantomData }
-    }
-
-    /// `room`, not yet initialized, lent for a receive: the kernel only writes it, and the
-    /// count a receive returns is how many bytes from its start it initialized (a `Vec`'s
-    /// spare capacity, then `set_len`).
-    /// replaces libc::iovec (over uninitialized room: `iov_base` a `Vec`'s spare capacity, as blaze-core's net.rs `recv` and net/udp.rs's datagram slots)
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn uninit(room: &'a mut [core::mem::MaybeUninit<u8>]) -> IoSliceMut<'a> {
-        IoSliceMut { base: room.as_mut_ptr().cast::<u8>(), len: room.len(), bytes: core::marker::PhantomData }
-    }
-}
+include!("../iovec.rs");
 
 #[cfg(test)]
 mod uninit_tests {

@@ -113,20 +113,7 @@ const fn check_hv(ret: HvReturn) -> Result<(), HvMacosError> {
 
 // ---- SPTM-Safe `AnonymousPrivateGuestRam` Proof Type -----------------------------------------
 
-/// Fresh anonymous private host RAM (`mmap(MAP_PRIVATE | MAP_ANON, PROT_READ | PROT_WRITE)`),
-/// never executable on the host, never `MAP_JIT`, never file-backed, never shared.
-///
-/// Only a validated slice of an [`AnonymousPrivateGuestRam`] can reach `hv_vm_map`, making the
-/// macOS Apple Silicon SPTM `XNU_USER_EXEC` stage-2 kernel panic impossible by construction.
-pub struct AnonymousPrivateGuestRam {
-    base: NonNull<u8>,
-    len: usize,
-}
-
-// SAFETY: `AnonymousPrivateGuestRam` uniquely owns its private anonymous `mmap` region.
-unsafe impl Send for AnonymousPrivateGuestRam {}
-// SAFETY: shared immutable borrows (`as_slice`) are synchronized by Rust's borrow rules.
-unsafe impl Sync for AnonymousPrivateGuestRam {}
+include!("hv_guest_ram.rs");
 
 impl AnonymousPrivateGuestRam {
     /// Allocates `bytes` (must be non-zero and 16 KiB page-aligned on Apple Silicon) of fresh
@@ -138,60 +125,7 @@ impl AnonymousPrivateGuestRam {
         if bytes == 0 || (bytes & mask) != 0 {
             return Err(HvMacosError::Range(HvMapRangeError::Unaligned));
         }
-        // SAFETY: `hint = None`, `file = None`, `MAP_PRIVATE | MAP_ANONYMOUS`, `PROT_READ | PROT_WRITE`
-        // allocates brand-new non-executable private anonymous pages owned exclusively by this struct.
-        let base = unsafe {
-            mmap(
-                None,
-                bytes,
-                Prot::READ.with(Prot::WRITE),
-                MapFlags::PRIVATE.with(MapFlags::ANONYMOUS),
-                None,
-                0,
-            )
-        }
-        .map_err(HvMacosError::Os)?;
-        Ok(AnonymousPrivateGuestRam { base, len: bytes })
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.base` points to `self.len` valid RW bytes uniquely owned by `self`.
-        unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) }
-    }
-
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `self.base` points to `self.len` valid RW bytes uniquely owned by `self`.
-        unsafe { core::slice::from_raw_parts_mut(self.base.as_ptr(), self.len) }
-    }
-
-    /// Leaks the host allocation on VM teardown failure so the kernel never frees live stage-2 RAM.
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub fn leak_on_teardown_failure(self) {
-        core::mem::forget(self);
-    }
-}
-
-impl Drop for AnonymousPrivateGuestRam {
-    fn drop(&mut self) {
-        // SAFETY: `self.base` and `self.len` come directly from our private `mmap`, and no VM maps it.
-        if unsafe { munmap(self.base, self.len) }.is_err() {}
+        Self::map_pages(bytes).map_err(HvMacosError::Os)
     }
 }
 

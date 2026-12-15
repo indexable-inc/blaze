@@ -157,18 +157,10 @@ mod tests {
 
     use super::{FileMode, ModeError};
     use crate::{
-        fs::{Content, Durable, EntryKind, FsOp},
+        fs::{Content, Durable, EntryKind, FsOp, test_path as path},
         io::Io,
         mem::TASK_FRAME,
-        path::Path,
     };
-
-    fn path(raw: &str) -> Path {
-        match Path::new(raw) {
-            Ok(path) => path,
-            Err(_) => panic!("a test's path is relative and plain"),
-        }
-    }
 
     #[test]
     fn the_bits_set_are_the_bits_held() {

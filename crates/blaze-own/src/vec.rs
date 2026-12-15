@@ -930,21 +930,7 @@ unsafe impl<#[may_dangle] T, A: Allocator> Drop for Vec<T, A> {
     }
 }
 
-impl<T, A: Allocator> Deref for Vec<T, A> {
-    type Target = [T];
-
-    #[inline]
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, A: Allocator> DerefMut for Vec<T, A> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
+impl_vec_slice_traits!(Allocator, Vec<T, I>, Vec<U, J>);
 
 impl<T, I: SliceIndex<[T]>, A: Allocator> Index<I> for Vec<T, A> {
     type Output = I::Output;
@@ -1007,87 +993,6 @@ pub(crate) fn clone_slice_in<T: CloneIn<B>, B: Allocator + Clone>(values: &[T], 
     // from `values`. Its length counts each copy as it lands, so a refusal drops those.
     unsafe { T::try_clone_slice_in(values, base, &mut out.len, &alloc)? };
     Ok(out)
-}
-
-impl<T: fmt::Debug, A: Allocator> fmt::Debug for Vec<T, A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_slice(), f)
-    }
-}
-
-impl<T: Hash, A: Allocator> Hash for Vec<T, A> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        Hash::hash(self.as_slice(), state);
-    }
-}
-
-impl<T: PartialEq<U>, U, A: Allocator, B: Allocator> PartialEq<Vec<U, B>> for Vec<T, A> {
-    #[inline]
-    fn eq(&self, other: &Vec<U, B>) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: PartialEq<U>, U, A: Allocator> PartialEq<[U]> for Vec<T, A> {
-    #[inline]
-    fn eq(&self, other: &[U]) -> bool {
-        self.as_slice() == other
-    }
-}
-
-impl<T: PartialEq<U>, U, A: Allocator> PartialEq<&[U]> for Vec<T, A> {
-    #[inline]
-    fn eq(&self, other: &&[U]) -> bool {
-        self.as_slice() == *other
-    }
-}
-
-impl<T: PartialEq<U>, U, A: Allocator, const N: usize> PartialEq<[U; N]> for Vec<T, A> {
-    #[inline]
-    fn eq(&self, other: &[U; N]) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl<T: Eq, A: Allocator> Eq for Vec<T, A> {}
-
-impl<T: PartialOrd, A: Allocator> PartialOrd for Vec<T, A> {
-    #[inline]
-    fn partial_cmp(&self, other: &Vec<T, A>) -> Option<Ordering> {
-        PartialOrd::partial_cmp(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T: Ord, A: Allocator> Ord for Vec<T, A> {
-    #[inline]
-    fn cmp(&self, other: &Vec<T, A>) -> Ordering {
-        Ord::cmp(self.as_slice(), other.as_slice())
-    }
-}
-
-impl<T, A: Allocator> AsRef<[T]> for Vec<T, A> {
-    fn as_ref(&self) -> &[T] {
-        self
-    }
-}
-
-impl<T, A: Allocator> AsMut<[T]> for Vec<T, A> {
-    fn as_mut(&mut self) -> &mut [T] {
-        self
-    }
-}
-
-impl<T, A: Allocator> Borrow<[T]> for Vec<T, A> {
-    fn borrow(&self) -> &[T] {
-        self
-    }
-}
-
-impl<T, A: Allocator> BorrowMut<[T]> for Vec<T, A> {
-    fn borrow_mut(&mut self) -> &mut [T] {
-        self
-    }
 }
 
 impl<T, A: Allocator> From<Box<[T], A>> for Vec<T, A> {
@@ -1207,23 +1112,7 @@ impl<T, A: Allocator> IntoIterator for Vec<T, A> {
     }
 }
 
-impl<'a, T, A: Allocator> IntoIterator for &'a Vec<T, A> {
-    type Item = &'a T;
-    type IntoIter = slice::Iter<'a, T>;
-
-    fn into_iter(self) -> slice::Iter<'a, T> {
-        self.iter()
-    }
-}
-
-impl<'a, T, A: Allocator> IntoIterator for &'a mut Vec<T, A> {
-    type Item = &'a mut T;
-    type IntoIter = slice::IterMut<'a, T>;
-
-    fn into_iter(self) -> slice::IterMut<'a, T> {
-        self.iter_mut()
-    }
-}
+impl_vec_ref_iter!(Allocator, Vec<T, I>);
 
 /// A vector's values by value ([`Vec::into_iter`]).
 ///
@@ -1237,6 +1126,11 @@ pub struct IntoIter<T, A: Allocator> {
 }
 
 impl<T, A: Allocator> IntoIter<T, A> {
+    #[inline]
+    fn base(&self) -> *mut T {
+        self.buf.ptr()
+    }
+
     /// The values not yet given out.
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: slots `front..back` hold values (the invariant).
@@ -1255,45 +1149,52 @@ impl<T, A: Allocator> IntoIter<T, A> {
     }
 }
 
-impl<T, A: Allocator> Iterator for IntoIter<T, A> {
-    type Item = T;
+// Both iterators own the slots in front..back, but only IntoIter owns its buffer.
+macro_rules! impl_vec_iter {
+    ($iter:ty) => {
+        impl<T, A: Allocator> Iterator for $iter {
+            type Item = T;
 
-    #[inline]
-    fn next(&mut self) -> Option<T> {
-        if self.front == self.back {
-            return None;
+            #[inline]
+            fn next(&mut self) -> Option<T> {
+                if self.front == self.back {
+                    return None;
+                }
+                // SAFETY: slot `front < back` holds a value, read out once as `front` passes it.
+                let value = unsafe { ptr::read(self.base().add(self.front)) };
+                self.front += 1;
+                Some(value)
+            }
+
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                let left = self.back - self.front;
+                (left, Some(left))
+            }
         }
-        // SAFETY: slot `front < back` holds a value, read out once as `front` passes it.
-        let value = unsafe { ptr::read(self.buf.ptr().add(self.front)) };
-        self.front += 1;
-        Some(value)
-    }
 
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.back - self.front;
-        (left, Some(left))
-    }
+        impl<T, A: Allocator> DoubleEndedIterator for $iter {
+            #[inline]
+            fn next_back(&mut self) -> Option<T> {
+                if self.front == self.back {
+                    return None;
+                }
+                self.back -= 1;
+                // SAFETY: slot `back` held the last value not given out, read out once.
+                Some(unsafe { ptr::read(self.base().add(self.back)) })
+            }
+        }
+
+        impl<T, A: Allocator> ExactSizeIterator for $iter {}
+
+        // SAFETY: `size_hint` is `back - front`, exactly the values `next` and `next_back` give.
+        unsafe impl<T, A: Allocator> TrustedLen for $iter {}
+
+        impl<T, A: Allocator> FusedIterator for $iter {}
+    };
 }
 
-impl<T, A: Allocator> DoubleEndedIterator for IntoIter<T, A> {
-    #[inline]
-    fn next_back(&mut self) -> Option<T> {
-        if self.front == self.back {
-            return None;
-        }
-        self.back -= 1;
-        // SAFETY: slot `back` held the last value not given out, read out once.
-        Some(unsafe { ptr::read(self.buf.ptr().add(self.back)) })
-    }
-}
-
-impl<T, A: Allocator> ExactSizeIterator for IntoIter<T, A> {}
-
-// SAFETY: `size_hint` is `back - front`, exactly the values `next` and `next_back` give.
-unsafe impl<T, A: Allocator> TrustedLen for IntoIter<T, A> {}
-
-impl<T, A: Allocator> FusedIterator for IntoIter<T, A> {}
+impl_vec_iter!(IntoIter<T, A>);
 
 impl<T: fmt::Debug, A: Allocator> fmt::Debug for IntoIter<T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1362,45 +1263,7 @@ impl<T, A: Allocator> Drain<'_, T, A> {
     }
 }
 
-impl<T, A: Allocator> Iterator for Drain<'_, T, A> {
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<T> {
-        if self.front == self.back {
-            return None;
-        }
-        // SAFETY: slot `front < back` holds a value, read out once as `front` passes it.
-        let value = unsafe { ptr::read(self.base().add(self.front)) };
-        self.front += 1;
-        Some(value)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.back - self.front;
-        (left, Some(left))
-    }
-}
-
-impl<T, A: Allocator> DoubleEndedIterator for Drain<'_, T, A> {
-    #[inline]
-    fn next_back(&mut self) -> Option<T> {
-        if self.front == self.back {
-            return None;
-        }
-        self.back -= 1;
-        // SAFETY: slot `back` held the last value not given out, read out once.
-        Some(unsafe { ptr::read(self.base().add(self.back)) })
-    }
-}
-
-impl<T, A: Allocator> ExactSizeIterator for Drain<'_, T, A> {}
-
-// SAFETY: `size_hint` is `back - front`, exactly the values `next` and `next_back` give.
-unsafe impl<T, A: Allocator> TrustedLen for Drain<'_, T, A> {}
-
-impl<T, A: Allocator> FusedIterator for Drain<'_, T, A> {}
+impl_vec_iter!(Drain<'_, T, A>);
 
 impl<T, A: Allocator> Drop for Drain<'_, T, A> {
     fn drop(&mut self) {

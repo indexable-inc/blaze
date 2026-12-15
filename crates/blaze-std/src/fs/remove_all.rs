@@ -148,20 +148,12 @@ mod tests {
 
     use super::{RemoveAllOpts, RemovedAll};
     use crate::{
-        fs::{Content, Durable, WalkError, WalkLimit, WalkLimits},
+        fs::{Content, Durable, WalkError, WalkLimit, WalkLimits, test_path as path},
         io::Io,
         mem::TASK_FRAME,
-        path::Path,
     };
 
     const WIDE: WalkLimits = WalkLimits { folders: 64, entries: 1024, depth: 16 };
-
-    fn path(raw: &str) -> Path {
-        match Path::new(raw) {
-            Ok(path) => path,
-            Err(_) => panic!("a test's path is relative and plain"),
-        }
-    }
 
     #[test]
     fn a_tree_goes_whole_and_its_neighbour_stays() {

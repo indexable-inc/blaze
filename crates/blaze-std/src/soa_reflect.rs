@@ -210,26 +210,9 @@ pub struct Soa<T> {
 
 const _: () = assert!(size_of::<Soa<u64>>() == 3 * size_of::<usize>());
 
+crate::logical_table::row_storage!(Soa);
+
 impl<T> Soa<T> {
-    /// Deterministic 32-byte structural schema hash of row type `T`.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub const fn row_schema_hash() -> [u8; 32]
-    where
-        T: 'static,
-    {
-        type_schema_hash::<T>()
-    }
-
-    /// Creates an empty `Soa<T>` with zero allocation.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { rows: CapVec::new() }
-    }
-
     /// Creates an empty `Soa<T>` pre-reserved for at least `capacity` rows.
     #[inline]
     pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
@@ -241,30 +224,6 @@ impl<T> Soa<T> {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
         Self { rows: CapVec::with_capacity(capacity) }
-    }
-
-    /// Number of rows stored across all columns.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Returns `true` when zero rows are stored.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// Currently reserved row capacity.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.rows.capacity()
     }
 
     /// Ensures room for at least `additional` more rows, returning [`AllocFailure`] on OOM.
@@ -283,13 +242,7 @@ impl<T> Soa<T> {
     /// failure so linear values are never lost. Valid row indices span `0..u32::MAX`.
     #[inline]
     pub fn try_push(&mut self, row: T) -> Result<RowId<T>, SoaPushError<T>> using alloc: Alloc<'_> {
-        let Some(raw) = u32::try_from(self.rows.len()).ok().filter(|&r| r < u32::MAX) else {
-            return Err(TablePushError::IndexOverflow { value: row });
-        };
-        if let Err(refused) = self.rows.try_push(row) {
-            return Err(TablePushError::Alloc { value: refused.value, why: refused.why });
-        }
-        Ok(RowId::from_raw(raw))
+        crate::logical_table::try_push_row(&mut self.rows, row)
     }
 
     /// Appends `row` into all columns and returns its branded [`RowId<T>`].
@@ -364,41 +317,7 @@ impl<T> Soa<T> {
         }
     }
 
-    /// Drops all rows without freeing reserved backing storage.
-    #[blaze::max_complexity(O(N))]
-    #[inline]
-    pub fn clear(&mut self) {
-        self.rows.clear();
-    }
-
-    /// Iterates every valid [`RowId<T>`] in dense order `0..self.len()`.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn ids(&self) -> RowIdIter<T> {
-        RowIdIter::new(self.rows.len())
-    }
-
     // --- Column Projections (lowered directly to dense SoA column loops by Blaze) ---
-
-    /// Streams a single shared column via a field projection closure (`|r| &r.x`).
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn project<'a, F, V: 'a>(&'a self, field: F) -> FieldProj<'a, T, V, F>
-    where
-        F: Fn(&'a T) -> &'a V,
-    {
-        FieldProj::new(self.rows.as_slice(), field)
-    }
-
-    /// Streams a single mutable column via a field projection closure (`|r| &mut r.x`).
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn project_mut<'a, F, V: 'a>(&'a mut self, field: F) -> FieldProjMut<'a, T, V, F>
-    where
-        F: Fn(&'a mut T) -> &'a mut V,
-    {
-        FieldProjMut::new(self.rows.as_mut_slice(), field)
-    }
 
     /// Streams a single shared column via a typed [`FieldLens<T, V>`].
     #[blaze::max_complexity(O(1))]
@@ -462,48 +381,13 @@ impl<T> Soa<T> {
         &self,
         lens: FieldLens<T, V>,
     ) -> Result<CapVec<V>, AllocFailure> using alloc: Alloc<'_> {
-        let mut out = CapVec::try_with_capacity(self.rows.len())?;
-        for row in self.rows.as_slice() {
-            if let Err(refused) = out.try_push(*lens.get(row)) {
-                out.free();
-                return Err(refused.why);
-            }
-        }
-        Ok(out)
+        crate::logical_table::copy_column(self.rows.as_slice(), lens)
     }
 
     /// Drops every row and deallocates backing storage through `using alloc`.
     #[inline]
     pub fn free(self) using alloc: Alloc<'_> {
         self.rows.free();
-    }
-
-    /// Drops every row without deallocating in a bump arena (0-instruction elision for `!needs_drop`).
-    #[inline]
-    pub fn drop_in_bump(self) {
-        self.rows.drop_in_bump();
-    }
-}
-
-impl<T> Default for Soa<T> {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T: PartialEq> PartialEq for Soa<T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.rows.as_slice() == other.rows.as_slice()
-    }
-}
-
-impl<T: Eq> Eq for Soa<T> {}
-
-impl<T: fmt::Debug> fmt::Debug for Soa<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.rows.as_slice().iter()).finish()
     }
 }
 
@@ -520,43 +404,6 @@ impl<T> IndexMut<usize> for Soa<T> {
     #[inline]
     fn index_mut(&mut self, index: usize) -> &mut T {
         &mut self.rows.as_mut_slice()[index]
-    }
-}
-
-impl<T> Index<RowId<T>> for Soa<T> {
-    type Output = T;
-
-    #[inline]
-    fn index(&self, id: RowId<T>) -> &T {
-        &self.rows.as_slice()[id.index()]
-    }
-}
-
-impl<T> IndexMut<RowId<T>> for Soa<T> {
-    #[inline]
-    fn index_mut(&mut self, id: RowId<T>) -> &mut T {
-        &mut self.rows.as_mut_slice()[id.index()]
-    }
-}
-
-impl<'a, T> DropWith<Alloc<'a>> for Soa<T> {
-    #[inline]
-    fn drop_with(self, alloc: Alloc<'a>) {
-        self.rows.drop_with(alloc);
-    }
-}
-
-impl<'a, T> DropWith<Bump<'a>> for Soa<T> {
-    #[inline]
-    fn drop_with(self, bump: Bump<'a>) {
-        self.rows.drop_with(bump);
-    }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for Soa<T> {
-    #[inline]
-    fn drop_with(self, arena: Arena<'a>) {
-        self.rows.drop_with(arena);
     }
 }
 

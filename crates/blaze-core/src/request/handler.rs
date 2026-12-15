@@ -12,7 +12,7 @@ use core::fmt;
 use blaze_machine::{Batch, BatchReady, Chain, ChainOutcome, Handler, Perform};
 use blaze_own::{Alloc, Brand, FixedVec, Share, Vec};
 
-use super::{DriverVec, fmt_into};
+use super::{DriverVec, OpenFileEntry, fmt_into, resolve_path};
 use crate::handle::{
     Conn as ConnHandle, ConnKind, Dir, DirKind, ExitKind, File, FileKind, Flushed, HandleError,
     HandleTable, HandleTableOpts, LeakedHandles, Listener, ListenerKind, Lock as LockHandle,
@@ -60,11 +60,6 @@ impl fmt::Display for DriverHandlerError {
             }
         }
     }
-}
-
-struct OpenFileEntry {
-    path: FileName,
-    writable: bool,
 }
 
 struct OpenListenerEntry {
@@ -311,24 +306,12 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         }
     }
 
-    fn resolve_path(base: &DirName, path: &FileName) -> FileName {
-        match base {
-            DirName::Root => path.share(),
-            DirName::Named(prefix) => blaze_mem::scratch::with_string(|joined| {
-                use core::fmt::Write as _;
-                let _ = write!(joined, "{prefix}/{path}");
-                FileName::new(joined)
-            })
-            .unwrap_or_else(|| path.share()),
-        }
-    }
-
     fn resolve_dir(base: &DirName, target: &DirName) -> DirName {
         match (base, target) {
             (DirName::Root, _) => target.share(),
             (DirName::Named(_), DirName::Root) => base.share(),
             (DirName::Named(_), DirName::Named(sub)) => {
-                DirName::Named(Self::resolve_path(base, sub))
+                DirName::Named(resolve_path(base, sub))
             }
         }
     }
@@ -348,7 +331,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         if truncate {
             let tag = self.alloc_tag();
             match self.run_effect(Effect::Truncate { file: full_path.share(), len: 0, tag })? {
@@ -379,7 +362,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         let tag = self.alloc_tag();
         match self.run_effect(Effect::Stat { file: full_path.share(), tag })? {
             Done::Stat(Some(_)) => {}
@@ -397,12 +380,6 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             .insert(self.task, OpenFileEntry { path: full_path, writable: false })
             .map_err(DriverHandlerError::TableFull)?;
         Ok(Ok(File::from_id(id)))
-    }
-
-    #[inline(never)]
-    fn exec_close(&mut self, req: Close<'io>) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let file = req.into_file();
-        Ok(self.files.remove(file, self.task).map(|_| ()).map_err(FsError::StaleHandle))
     }
 
     #[inline(never)]
@@ -582,7 +559,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         // Explicitly check existence so absent is NEVER misread as empty!
         let stat_tag = self.alloc_tag();
         let stat_done = match self.run_effect(Effect::Stat { file: full_path.share(), tag: stat_tag }) {
@@ -662,7 +639,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let to_full = Self::resolve_path(&base, &to);
+        let to_full = resolve_path(&base, &to);
         let tag = self.alloc_tag();
         match self.run_effect(Effect::Rename { from: flushed.path, to: to_full.share(), tag })? {
             Done::Renamed => Ok(Ok(())),
@@ -684,8 +661,8 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let from_full = Self::resolve_path(&base, &from);
-        let to_full = Self::resolve_path(&base, &to);
+        let from_full = resolve_path(&base, &from);
+        let to_full = resolve_path(&base, &to);
         let tag = self.alloc_tag();
         match self.run_effect(Effect::RenameUnsynced {
             from: from_full,
@@ -732,7 +709,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         let tag = self.alloc_tag();
         match self.run_effect(Effect::Stat { file: full_path.share(), tag })? {
             Done::Stat(meta) => Ok(Ok(meta)),
@@ -770,7 +747,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         let tag = self.alloc_tag();
         match self.run_effect(Effect::Remove { file: full_path.share(), tag })? {
             Done::Removed => Ok(Ok(())),
@@ -792,7 +769,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         let tag = self.alloc_tag();
         match self.run_effect(Effect::MakeDir { dir: full_path.share(), tag })? {
             Done::MadeDir => Ok(Ok(())),
@@ -814,7 +791,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         let tag = self.alloc_tag();
         match self.run_effect(Effect::RemoveDir { dir: full_path.share(), tag })? {
             Done::RemovedDir => Ok(Ok(())),
@@ -863,7 +840,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         let lock_tag = self.alloc_tag();
         match self.run_effect(Effect::Lock { file: full_path.share(), mode, tag: lock_tag })? {
             Done::Locked => match self
@@ -915,8 +892,8 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
-        let from_full = Self::resolve_path(&base, &from);
-        let to_full = Self::resolve_path(&base, &to);
+        let from_full = resolve_path(&base, &from);
+        let to_full = resolve_path(&base, &to);
         let tag = self.alloc_tag();
         match self.run_effect(Effect::CopyData { from: from_full, to: to_full.share(), tag })? {
             Done::Copied { bytes } => Ok(Ok(ByteOffset(bytes))),
@@ -938,7 +915,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Ok(d) => d.share(),
             Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
         };
-        let full_path = Self::resolve_path(&base, &path);
+        let full_path = resolve_path(&base, &path);
         let tag = self.alloc_tag();
         let mut payload = DriverVec::default();
         payload.extend_from_slice(buf.as_slice());
@@ -1250,108 +1227,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         }
     }
 
-    #[inline(never)]
-    fn exec_chain_write_flush<'a>(
-        &mut self,
-        req: Chain<WriteFrom<'io, 'a>, Flush<'io>>,
-    ) -> Result<
-        ChainOutcome<
-            Result<DmaBuf<'a>, BufError<'a, FsError>>,
-            Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-        >,
-        DriverHandlerError,
-    > {
-        let (first, second) = req.split();
-        let write_ans = match self.exec_write_from(first) {
-            Ok(ans) => ans,
-            Err(e) => {
-                let Flush { file } = second;
-                let _ = self.files.remove(file.into_id(), self.task);
-                return Err(e);
-            }
-        };
-        match write_ans {
-            Ok(buf) => {
-                let flushed = match self.exec_flush(second) {
-                    Ok(ans) => ans,
-                    Err(e) => {
-                        buf.release();
-                        return Err(e);
-                    }
-                };
-                Ok(ChainOutcome::Both(Ok(buf), flushed))
-            }
-            Err(buf_err) => {
-                // Short-circuit without running `Effect::Sync`; release the moved `File` slot if
-                // still live so the caller cannot leak a handle it no longer owns.
-                let Flush { file } = second;
-                let _ = self.files.remove(file.into_id(), self.task);
-                Ok(ChainOutcome::FirstOnly(Err(buf_err)))
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn exec_chain_flush_sync_dir(
-        &mut self,
-        req: Chain<Flush<'io>, SyncDir<'io>>,
-    ) -> Result<
-        ChainOutcome<
-            Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-            Result<(), FsError>,
-        >,
-        DriverHandlerError,
-    > {
-        let (first, second) = req.split();
-        let flush_ans = match self.exec_flush(first) {
-            Ok(ans) => ans,
-            Err(e) => {
-                let _ = second.into_dir();
-                return Err(e);
-            }
-        };
-        match flush_ans {
-            Ok((flushed, proof)) => {
-                let synced = match self.exec_sync_dir(second) {
-                    Ok(ans) => ans,
-                    Err(e) => {
-                        let _ = self.files.remove(flushed.into_id(), self.task);
-                        return Err(e);
-                    }
-                };
-                Ok(ChainOutcome::Both(Ok((flushed, proof)), synced))
-            }
-            Err(err) => {
-                let _ = second.into_dir();
-                Ok(ChainOutcome::FirstOnly(Err(err)))
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn exec_chain_rename_sync(
-        &mut self,
-        req: Chain<RenameFlushed<'io>, SyncDir<'io>>,
-    ) -> Result<ChainOutcome<Result<(), FsError>, Result<(), FsError>>, DriverHandlerError> {
-        let (first, second) = req.split();
-        let rename_ans = match self.exec_rename_flushed(first) {
-            Ok(ans) => ans,
-            Err(e) => {
-                let _ = second.into_dir();
-                return Err(e);
-            }
-        };
-        match rename_ans {
-            Ok(()) => {
-                let synced = self.exec_sync_dir(second)?;
-                Ok(ChainOutcome::Both(Ok(()), synced))
-            }
-            Err(err) => {
-                let _ = second.into_dir();
-                Ok(ChainOutcome::FirstOnly(Err(err)))
-            }
-        }
-    }
+    fs_chain_methods!('io, DriverHandlerError);
 
     #[inline(never)]
     fn exec_batch_stat<const CAP: usize>(
@@ -1375,7 +1251,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                     continue;
                 }
             };
-            let full_path = Self::resolve_path(&base, &path);
+            let full_path = resolve_path(&base, &path);
             let tag = self.alloc_tag();
             self.submit_buf.push(Effect::Stat { file: full_path.share(), tag });
             let _ = pending.push((tag, index, full_path));
@@ -1504,138 +1380,25 @@ impl<'io, 'sim> DriverHandler<'io, 'sim, Sim> {
     }
 }
 
-macro_rules! impl_direct_handler {
-    ([$($lt:lifetime),*], $req:ty, $ans:ty, $method:ident) => {
-        impl<'io, $($lt,)* 'd, D: Driver> Handler<$req> for DriverHandler<'io, 'd, D> {
-            type Error = DriverHandlerError;
+impl_fs_handlers!(DriverHandler, 'd, D: Driver, DriverHandlerError);
+impl_net_handlers!(DriverHandler, 'd, D: Driver, DriverHandlerError);
 
-            fn perform<#[blaze::linear] Out>(
-                &mut self,
-                #[blaze::consumes] request: $req,
-                #[blaze::consumes] deliver: impl FnOnce(Perform<$ans>) -> Out,
-            ) -> Result<Out, Self::Error> {
-                let ans = self.$method(request)?;
-                Ok(deliver(Perform::Answered(ans)))
-            }
-        }
-    };
-}
-
-// Single-operation concrete handlers (no `FsRequest`/`IoRequest` boxing/unboxing).
-impl_direct_handler!([], OpenWrite<'io>, Result<File<'io, Unflushed>, FsError>, exec_open_write);
-impl_direct_handler!([], OpenRead<'io>, Result<File<'io, ReadOnly>, FsError>, exec_open_read);
-impl_direct_handler!([], Close<'io>, Result<(), FsError>, exec_close);
-impl<'io, 'd, D: Driver> Handler<Read<'io>> for DriverHandler<'io, 'd, D> {
-    type Error = DriverHandlerError;
-
-    fn perform<#[blaze::linear] Out>(
-        &mut self,
-        #[blaze::consumes] request: Read<'io>,
-        #[blaze::consumes] deliver: impl FnOnce(Perform<Result<&'_ [u8], FsError>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.exec_read(request)?;
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
-impl_direct_handler!(['a], ReadInto<'io, 'a>, Result<FilledBuf<'a>, BufError<'a, FsError>>, exec_read_into);
-impl_direct_handler!(['a], WriteFrom<'io, 'a>, Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_write_from);
-impl_direct_handler!(
-    [],
-    Flush<'io>,
-    Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-    exec_flush
-);
-impl_direct_handler!(['a], ReadAll<'io, 'a>, Result<FilledBuf<'a>, BufError<'a, FsError>>, exec_read_all);
-impl_direct_handler!([], RenameFlushed<'io>, Result<(), FsError>, exec_rename_flushed);
-impl_direct_handler!([], RenameUnsynced<'io>, Result<(), FsError>, exec_rename_unsynced);
-impl_direct_handler!([], SyncDir<'io>, Result<(), FsError>, exec_sync_dir);
-impl_direct_handler!([], Stat<'io>, Result<Option<Meta>, FsError>, exec_stat);
-impl_direct_handler!([], List<'io>, Result<Listing, FsError>, exec_list);
-impl_direct_handler!([], Remove<'io>, Result<(), FsError>, exec_remove);
-impl_direct_handler!([], MakeDir<'io>, Result<(), FsError>, exec_make_dir);
-impl_direct_handler!([], RemoveDir<'io>, Result<(), FsError>, exec_remove_dir);
-impl_direct_handler!([], Truncate<'io>, Result<(), FsError>, exec_truncate);
-impl_direct_handler!([], Lock<'io>, Result<LockOutcome<'io>, FsError>, exec_lock);
-impl_direct_handler!([], Unlock<'io>, Result<(), FsError>, exec_unlock);
-impl_direct_handler!([], CopyData<'io>, Result<ByteOffset, FsError>, exec_copy_data);
-impl_direct_handler!(['a], WriteDurable<'io, 'a>, Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_write_durable);
-impl_direct_handler!([], Listen<'io>, Result<Listener<'io>, NetError>, exec_listen);
-impl_direct_handler!([], Accept<'io>, Result<ConnHandle<'io>, NetError>, exec_accept);
-impl_direct_handler!([], Connect<'io>, Result<ConnHandle<'io>, NetError>, exec_connect);
-impl_direct_handler!(['a], SendFrom<'io, 'a>, Result<DmaBuf<'a>, BufError<'a, NetError>>, exec_send_from);
-impl_direct_handler!(['a], RecvInto<'io, 'a>, Result<FilledBuf<'a>, BufError<'a, NetError>>, exec_recv_into);
-impl_direct_handler!([], CloseConn<'io>, Result<(), NetError>, exec_close_conn);
-impl_direct_handler!([], Unlisten<'io>, Result<(), NetError>, exec_unlisten);
-impl_direct_handler!([], Sleep, (), exec_sleep);
-impl_direct_handler!(['a], FillRandom<'a>, Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_fill_random);
-
-// Linked sequential durability chains (`IOSQE_IO_LINK` semantics: short-circuit on first error).
-impl_direct_handler!(
-    ['a],
-    Chain<WriteFrom<'io, 'a>, Flush<'io>>,
-    ChainOutcome<
-        Result<DmaBuf<'a>, BufError<'a, FsError>>,
-        Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-    >,
-    exec_chain_write_flush
-);
-impl_direct_handler!(
-    [],
-    Chain<Flush<'io>, SyncDir<'io>>,
-    ChainOutcome<
-        Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-        Result<(), FsError>,
-    >,
-    exec_chain_flush_sync_dir
-);
-impl_direct_handler!(
-    [],
-    Chain<RenameFlushed<'io>, SyncDir<'io>>,
-    ChainOutcome<Result<(), FsError>, Result<(), FsError>>,
-    exec_chain_rename_sync
-);
-
-// Bounded-N batched `Stat` fan-out (one `Driver::submit` for the entire batch).
-impl<'io, 'd, D: Driver, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
-    for DriverHandler<'io, 'd, D>
-{
-    type Error = DriverHandlerError;
-
-    fn perform<#[blaze::linear] Out>(
-        &mut self,
-        #[blaze::consumes] request: Batch<Stat<'io>, CAP>,
-        #[blaze::consumes] deliver: impl FnOnce(
-            Perform<blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>>,
-        ) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.exec_batch_stat(request)?;
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
-
-// Unified request-union handlers delegating to the same small `exec_*` methods.
-impl<'io, 'a, 'd, D: Driver> Handler<FsRequest<'io, 'a>> for DriverHandler<'io, 'd, D> {
-    type Error = DriverHandlerError;
-
-    fn perform<#[blaze::linear] Out>(
-        &mut self,
-        #[blaze::consumes] request: FsRequest<'io, 'a>,
-        #[blaze::consumes] deliver: impl FnOnce(Perform<FsAnswer<'io, 'a, '_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.exec_fs(request)?;
-        Ok(deliver(Perform::Answered(ans)))
-    }
-}
-
-impl<'io, 'a, 'd, D: Driver> Handler<IoRequest<'io, 'a>> for DriverHandler<'io, 'd, D> {
-    type Error = DriverHandlerError;
-
-    fn perform<#[blaze::linear] Out>(
-        &mut self,
-        #[blaze::consumes] request: IoRequest<'io, 'a>,
-        #[blaze::consumes] deliver: impl FnOnce(Perform<IoAnswer<'io, 'a, '_>>) -> Out,
-    ) -> Result<Out, Self::Error> {
-        let ans = self.exec_io(request)?;
-        Ok(deliver(Perform::Answered(ans)))
-    }
+impl_request_handlers! {
+    DriverHandler, 'd, D: Driver, DriverHandlerError;
+    [] Read<'io> => Result<&'_ [u8], FsError>, exec_read;
+    ['a] ReadAll<'io, 'a> => Result<FilledBuf<'a>, BufError<'a, FsError>>, exec_read_all;
+    [] RenameUnsynced<'io> => Result<(), FsError>, exec_rename_unsynced;
+    [] List<'io> => Result<Listing, FsError>, exec_list;
+    [] Remove<'io> => Result<(), FsError>, exec_remove;
+    [] MakeDir<'io> => Result<(), FsError>, exec_make_dir;
+    [] RemoveDir<'io> => Result<(), FsError>, exec_remove_dir;
+    [] Truncate<'io> => Result<(), FsError>, exec_truncate;
+    [] Lock<'io> => Result<LockOutcome<'io>, FsError>, exec_lock;
+    [] Unlock<'io> => Result<(), FsError>, exec_unlock;
+    [] CopyData<'io> => Result<ByteOffset, FsError>, exec_copy_data;
+    ['a] WriteDurable<'io, 'a> => Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_write_durable;
+    [] Sleep => (), exec_sleep;
+    ['a] FillRandom<'a> => Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_fill_random;
+    ['a] FsRequest<'io, 'a> => FsAnswer<'io, 'a, '_>, exec_fs;
+    ['a] IoRequest<'io, 'a> => IoAnswer<'io, 'a, '_>, exec_io;
 }

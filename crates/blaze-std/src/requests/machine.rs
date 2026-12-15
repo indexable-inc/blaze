@@ -140,20 +140,19 @@ fn copy_recorded_bytes(bytes: &[u8]) -> blaze_bytes::Bytes {
     }
 }
 
+fn record_recv<B: AsRef<[u8]>>(outcome: &RaceOutcome<Result<B, TransportError>, ()>) -> HttpRecordedAns {
+    HttpRecordedAns::RecvOrTimeout(match outcome {
+        RaceOutcome::First(Ok(bytes)) => RaceOutcome::First(Ok(copy_recorded_bytes(bytes.as_ref()))),
+        RaceOutcome::First(Err(err)) => RaceOutcome::First(Err(*err)),
+        RaceOutcome::Second(()) => RaceOutcome::Second(()),
+    })
+}
+
 impl StepCopy for HttpRecordedAns {
     fn copy_step(&self) -> Self {
         match self {
             HttpRecordedAns::Sent(r) => HttpRecordedAns::Sent(*r),
-            HttpRecordedAns::RecvOrTimeout(r) => {
-                let copied = match r {
-                    RaceOutcome::First(Ok(bytes)) => {
-                        RaceOutcome::First(Ok(copy_recorded_bytes(bytes.as_ref())))
-                    }
-                    RaceOutcome::First(Err(err)) => RaceOutcome::First(Err(*err)),
-                    RaceOutcome::Second(()) => RaceOutcome::Second(()),
-                };
-                HttpRecordedAns::RecvOrTimeout(copied)
-            }
+            HttpRecordedAns::RecvOrTimeout(r) => record_recv(r),
             HttpRecordedAns::Closed(r) => HttpRecordedAns::Closed(*r),
         }
     }
@@ -165,26 +164,8 @@ impl RecordableRequest for HttpStepReq {
     fn record_answer(answer: &Self::Answer<'_>) -> Self::Recorded {
         match answer {
             HttpStepAns::Sent(r) => HttpRecordedAns::Sent(*r),
-            HttpStepAns::RecvOrTimeout(r) => {
-                let recorded = match r {
-                    RaceOutcome::First(Ok(bytes)) => {
-                        RaceOutcome::First(Ok(copy_recorded_bytes(bytes)))
-                    }
-                    RaceOutcome::First(Err(err)) => RaceOutcome::First(Err(*err)),
-                    RaceOutcome::Second(()) => RaceOutcome::Second(()),
-                };
-                HttpRecordedAns::RecvOrTimeout(recorded)
-            }
-            HttpStepAns::RecvOwned(r) => {
-                let recorded = match r {
-                    RaceOutcome::First(Ok(bytes)) => {
-                        RaceOutcome::First(Ok(copy_recorded_bytes(bytes.as_ref())))
-                    }
-                    RaceOutcome::First(Err(err)) => RaceOutcome::First(Err(*err)),
-                    RaceOutcome::Second(()) => RaceOutcome::Second(()),
-                };
-                HttpRecordedAns::RecvOrTimeout(recorded)
-            }
+            HttpStepAns::RecvOrTimeout(r) => record_recv(r),
+            HttpStepAns::RecvOwned(r) => record_recv(r),
             HttpStepAns::Closed(r) => HttpRecordedAns::Closed(*r),
         }
     }

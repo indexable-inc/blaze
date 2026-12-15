@@ -25,7 +25,7 @@ use core::any::type_name;
 
 /// Compile-time byte equality for `&str` (used by `const` type-set uniqueness checks).
 #[inline]
-const fn str_eq(a: &str, b: &str) -> bool {
+pub(crate) const fn str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     if ab.len() != bb.len() {
@@ -64,8 +64,13 @@ pub struct There<I>(core::marker::PhantomData<I>);
 pub trait TypeSetMeta {
     /// Number of member types in this set.
     const LEN: usize;
-    /// `true` iff every member type in this set is distinct.
+    /// Whether the members are distinct. Built-in nodes check the head against
+    /// the tail's exposed [`Self::MEMBER_NAMES`] and propagate the tail's result.
     const IS_UNIQUE: bool;
+    /// Canonical names available for compile-time membership checks. Custom
+    /// nonempty tails that keep the default are opaque, so a duplicate across
+    /// that boundary cannot be detected by [`Self::IS_UNIQUE`].
+    const MEMBER_NAMES: Option<&'static TypeNode> = None;
     /// `true` iff this set already contains a member with canonical type name `name`.
     fn contains_name(name: &str) -> bool;
 }
@@ -101,26 +106,6 @@ const fn slice_all_unique(names: &[&str]) -> bool {
         i += 1;
     }
     true
-}
-
-impl TypeSetMeta for Nil {
-    const LEN: usize = 0;
-    const IS_UNIQUE: bool = true;
-
-    #[inline]
-    fn contains_name(_name: &str) -> bool {
-        false
-    }
-}
-
-impl<H, T: TypeSetMeta> TypeSetMeta for Cons<H, T> {
-    const LEN: usize = 1 + T::LEN;
-    const IS_UNIQUE: bool = T::IS_UNIQUE;
-
-    #[inline]
-    fn contains_name(name: &str) -> bool {
-        str_eq(type_name::<H>(), name) || T::contains_name(name)
-    }
 }
 
 /// Static compile-time linked list of canonical member type names for a [`TypeSet`].
@@ -170,16 +155,59 @@ pub trait UniqueSet: TypeSetMeta {
     }
 }
 
-impl UniqueSet for Nil {
-    const NODE: Option<&'static TypeNode> = None;
-}
+// Products and sums share the same type-name list, independent of value layout.
+macro_rules! impl_type_metadata {
+    ($empty:ident, $node:ident) => {
+        impl TypeSetMeta for $empty {
+            const LEN: usize = 0;
+            const IS_UNIQUE: bool = true;
 
-impl<H, T: UniqueSet> UniqueSet for Cons<H, T> {
-    const NODE: Option<&'static TypeNode> = Some(&TypeNode {
-        name: type_name::<H>(),
-        tail: T::NODE,
-    });
+            #[inline]
+            fn contains_name(_name: &str) -> bool {
+                false
+            }
+        }
+
+        impl<H, T: TypeSetMeta> TypeSetMeta for $node<H, T> {
+            const LEN: usize = 1 + T::LEN;
+            const MEMBER_NAMES: Option<&'static TypeNode> = Some(&TypeNode {
+                name: core::any::type_name::<H>(),
+                tail: T::MEMBER_NAMES,
+            });
+            const IS_UNIQUE: bool = T::IS_UNIQUE
+                && !$crate::type_set::node_contains(T::MEMBER_NAMES, core::any::type_name::<H>());
+
+            #[inline]
+            fn contains_name(name: &str) -> bool {
+                $crate::type_set::str_eq(core::any::type_name::<H>(), name) || T::contains_name(name)
+            }
+        }
+
+        impl UniqueSet for $empty {
+            const NODE: Option<&'static TypeNode> = None;
+        }
+
+        // A custom tail can expose NODE while leaving MEMBER_NAMES opaque.
+        impl<H, T: UniqueSet> UniqueSet for $node<H, T> {
+            const NODE: Option<&'static TypeNode> = Some(&TypeNode {
+                name: core::any::type_name::<H>(),
+                tail: T::NODE,
+            });
+        }
+
+        #[cfg(test)]
+        const _: () = {
+            type Pair = $node<u8, $node<u16, $empty>>;
+            type Repeated = $node<u16, Pair>;
+            assert!(<Pair as TypeSetMeta>::IS_UNIQUE);
+            assert!(!<Repeated as TypeSetMeta>::IS_UNIQUE);
+            assert!(!<$node<u32, Repeated> as TypeSetMeta>::IS_UNIQUE);
+        };
+    };
 }
+pub(crate) use impl_type_metadata;
+
+impl_type_metadata!(Nil, Cons);
 
 /// Marker proving two types `A` and `B` are distinct for explicit generic `where R: Lacks<T>`
 /// bounds. Built-in macros and `declare_distinct!` implement it symmetrically; concrete calls can

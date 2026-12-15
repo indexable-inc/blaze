@@ -103,51 +103,12 @@ impl<A: Allocator> String<A> {
         self.bytes.try_reserve(additional)
     }
 
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        // SAFETY: `bytes` is UTF-8 (the field's invariant).
-        unsafe { str::from_utf8_unchecked(self.bytes.as_slice()) }
-    }
-
-    #[inline]
-    pub fn as_mut_str(&mut self) -> &mut str {
-        // SAFETY: `bytes` is UTF-8 (the field's invariant), and a `&mut str` can only be changed
-        // in ways that keep it so.
-        unsafe { str::from_utf8_unchecked_mut(self.bytes.as_mut_slice()) }
-    }
-
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.as_slice()
-    }
-
-    /// Its length in bytes.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    /// The bytes it holds without growing.
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.bytes.capacity()
-    }
+    utf8_buffer_methods!();
 
     /// Room for at least `additional` more bytes.
     #[inline]
     pub fn reserve(&mut self, additional: usize) {
         self.bytes.reserve(additional);
-    }
-
-    /// Empties it, keeping its capacity.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.bytes.clear();
     }
 
     /// Shortens it to `new_len` bytes; nothing when it is no longer.
@@ -278,33 +239,9 @@ impl<A: Allocator> fmt::Debug for FromUtf8Error<A> {
 
 impl<A: Allocator> core::error::Error for FromUtf8Error<A> {}
 
-impl<A: Allocator> Deref for String<A> {
-    type Target = str;
-
-    #[inline]
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<A: Allocator> DerefMut for String<A> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut str {
-        self.as_mut_str()
-    }
-}
-
-impl<A: Allocator> AsRef<str> for String<A> {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<A: Allocator> AsRef<[u8]> for String<A> {
-    fn as_ref(&self) -> &[u8] {
-        self.as_bytes()
-    }
-}
+impl_str_traits!(A, B: Allocator, String<A>, String<B>);
+impl_str_fmt!(A: Allocator, String<A>);
+impl_mut_string_traits!(A: Allocator, String<A>);
 
 // A bridge for callers still on std (the `std` feature; shipped crates turning it on:
 // blaze-mem, blaze-bstd-convert, blaze-ctx, blaze-zir, blaze-ladder, blaze-launcher,
@@ -335,18 +272,6 @@ mod std_paths {
     }
 }
 
-impl<A: Allocator> Borrow<str> for String<A> {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl<A: Allocator> BorrowMut<str> for String<A> {
-    fn borrow_mut(&mut self) -> &mut str {
-        self.as_mut_str()
-    }
-}
-
 impl<A: Allocator> fmt::Write for String<A> {
     #[inline]
     fn write_str(&mut self, text: &str) -> fmt::Result {
@@ -358,18 +283,6 @@ impl<A: Allocator> fmt::Write for String<A> {
     fn write_char(&mut self, ch: char) -> fmt::Result {
         self.push(ch);
         Ok(())
-    }
-}
-
-impl<A: Allocator> fmt::Display for String<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.as_str(), f)
-    }
-}
-
-impl<A: Allocator> fmt::Debug for String<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
@@ -393,62 +306,6 @@ impl<A: Allocator> String<A> {
     }
 }
 
-// Equality, order and hash are `str`'s, so `Borrow<str>` holds for maps and sets.
-
-impl<A: Allocator> Hash for String<A> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
-    }
-}
-
-impl<A: Allocator, B: Allocator> PartialEq<String<B>> for String<A> {
-    #[inline]
-    fn eq(&self, other: &String<B>) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl<A: Allocator> Eq for String<A> {}
-
-impl<A: Allocator> PartialOrd for String<A> {
-    #[inline]
-    fn partial_cmp(&self, other: &String<A>) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<A: Allocator> Ord for String<A> {
-    #[inline]
-    fn cmp(&self, other: &String<A>) -> Ordering {
-        self.as_str().cmp(other.as_str())
-    }
-}
-
-impl<A: Allocator> PartialEq<str> for String<A> {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl<A: Allocator> PartialEq<&str> for String<A> {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl<A: Allocator> PartialEq<String<A>> for str {
-    fn eq(&self, other: &String<A>) -> bool {
-        self == other.as_str()
-    }
-}
-
-impl<A: Allocator> PartialEq<String<A>> for &str {
-    fn eq(&self, other: &String<A>) -> bool {
-        *self == other.as_str()
-    }
-}
-
 impl<A: Allocator> Extend<char> for String<A> {
     fn extend<I: IntoIterator<Item = char>>(&mut self, iter: I) {
         let iter = iter.into_iter();
@@ -469,4 +326,25 @@ impl<'a, A: Allocator> Extend<&'a str> for String<A> {
     fn extend<I: IntoIterator<Item = &'a str>>(&mut self, iter: I) {
         iter.into_iter().for_each(|text| self.push_str(text));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn hash_of<T: Hash + ?Sized>(val: &T) -> u64 {
+    struct SimpleHasher(u64);
+
+    impl Hasher for SimpleHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(0x0100_0000_01B3) ^ u64::from(b);
+            }
+        }
+    }
+
+    let mut h = SimpleHasher(0xCBF2_9CE4_8422_2325);
+    val.hash(&mut h);
+    h.finish()
 }

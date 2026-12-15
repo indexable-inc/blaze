@@ -38,13 +38,15 @@ unsafe impl<T: Send, A: Allocator + Send> Send for RawBuf<T, A> {}
 // access (`T: Sync`) and `&A` (`A: Sync`).
 unsafe impl<T: Sync, A: Allocator + Sync> Sync for RawBuf<T, A> {}
 
-const fn is_zst<T>() -> bool {
+#[inline(always)]
+pub(crate) const fn is_zst<T>() -> bool {
     size_of::<T>() == 0
 }
 
 /// The least capacity a buffer grows to first: std's choice, few reallocations for small
 /// buffers without wasting memory on large elements.
-const fn min_non_zero_cap<T>() -> usize {
+#[inline(always)]
+pub(crate) const fn min_non_zero_cap<T>() -> usize {
     if size_of::<T>() == 1 {
         8
     } else if size_of::<T>() <= 1024 {
@@ -150,16 +152,25 @@ impl<T, A: Allocator> RawBuf<T, A> {
         if !self.needs_to_grow(len, additional) {
             return Ok(());
         }
-        self.try_reserve_cold(len, additional)
+        self.try_reserve_cold(len, additional, false)
     }
 
     #[cold]
     #[inline(never)]
-    fn try_reserve_cold(&mut self, len: usize, additional: usize) -> Result<(), AllocFailure> {
+    fn try_reserve_cold(
+        &mut self,
+        len: usize,
+        additional: usize,
+        exact: bool,
+    ) -> Result<(), AllocFailure> {
         let overflow =
             AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional };
         let Some(required) = len.checked_add(additional) else { return Err(overflow) };
-        let cap = required.max(self.cap.saturating_mul(2)).max(min_non_zero_cap::<T>());
+        let cap = if exact {
+            required
+        } else {
+            required.max(self.cap.saturating_mul(2)).max(min_non_zero_cap::<T>())
+        };
         self.grow_to(cap, overflow)
     }
 
@@ -174,7 +185,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
     #[cold]
     #[inline(never)]
     fn reserve_cold(&mut self, len: usize, additional: usize) {
-        if let Err(failure) = self.try_reserve_cold(len, additional) {
+        if let Err(failure) = self.try_reserve_cold(len, additional, false) {
             fail_in(failure, &self.alloc);
         }
     }
@@ -185,20 +196,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
         if !self.needs_to_grow(len, additional) {
             return Ok(());
         }
-        self.try_reserve_exact_cold(len, additional)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn try_reserve_exact_cold(
-        &mut self,
-        len: usize,
-        additional: usize,
-    ) -> Result<(), AllocFailure> {
-        let overflow =
-            AllocFailure::CapacityOverflow { what: type_name::<T>(), len, additional };
-        let Some(required) = len.checked_add(additional) else { return Err(overflow) };
-        self.grow_to(required, overflow)
+        self.try_reserve_cold(len, additional, true)
     }
 
     /// Moves the buffer to a block of `cap` values; `overflow` is the failure when that does
