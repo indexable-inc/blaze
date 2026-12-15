@@ -12,17 +12,11 @@
 //! | const | `plan.const_head` bytes the writer fills (ELF's dynamic section), the GOT, the records' relro parts, read-only data | read only |
 //! | data | writable statics, then zeroed ones (no file bytes) | read, write |
 //!
-//! The order of functions: 16 KB Apple Silicon page-aware 3-tier BOLT / Bounded CDSort
-//! (Cache-Directed Sort) layout ([`bolt_order_members`]):
-//! 1. **Hot tier** (profile-weighted functions when a [`Profile`] is supplied, or direct-call
-//!    reachable non-trap functions from `entry` when none is supplied), merged via bounded CDSort
-//!    (`MAX_CDSORT_CHAIN_LEN = 128`, `<= 16 KB` page budget, multi-level 64 B cache-line +
-//!    4 KB / 16 KB iTLB call-distance gain across both `A ++ B` and `B ++ A` orientations) and
-//!    ranked by execution density (`weight / bytes`).
-//! 2. **Warm tier** (remaining direct-call reachable non-trap functions when a profile is supplied,
-//!    or code-loaded non-trap callbacks when none is), merged by bounded CDSort call affinity.
-//! 3. **Cold tail** (noreturn trap/panic stubs, their exclusive callees, and relro/vtable/data-only
-//!    targets never reached by direct calls), packed after all hot and warm code.
+//! [ExtTSP](crate::exttsp) orders the hot and warm tiers independently.
+//! With a profile these are measured functions, then remaining direct callees.
+//! Without one they are direct callees of the entry, then address-taken callbacks
+//! and their callees. Flat-PIC supplies a complete explicit order.
+//! Cold code follows its first referring function in a depth-first traversal.
 //! Function records equivalent after relocation normalization are placed once.
 //!
 //! Every address here is an image offset: the distance from the image's first byte (Mach-O's
@@ -698,30 +692,6 @@ impl Member<'_> {
     fn is_made_start(&self) -> bool {
         self.tier.is_none()
     }
-    /// Invokes `f` once per direct call/tail-call site targeting an in-program `Space::Func`,
-    /// in code offset order (preserving callsite multiplicity).
-    fn for_each_direct_call(&self, mut f: impl FnMut(Symbol)) {
-        let r = self.record;
-        let code = r.code();
-        for k in 0..r.relocs() {
-            let reloc = r.reloc(k);
-            if reloc.in_relro || in_poll(&r, reloc.at) {
-                continue;
-            }
-            let is_call = match reloc.kind {
-                RelocKind::Branch26 => true,
-                RelocKind::GotPageOff12 => calls(code, reloc.at),
-                RelocKind::Pc32 => x64_is_pc32_branch(code, reloc.at),
-                RelocKind::GotPc32 => x64_is_got_branch(code, reloc.at),
-                RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64 => false,
-            };
-            if is_call {
-                if let Some(t) = named(&r, reloc.target).filter(|t| t.space == Space::Func) {
-                    f(t.symbol);
-                }
-            }
-        }
-    }
     /// Invokes `f` once per code-site address load targeting an in-program `Space::Func`,
     /// in code offset order.
     fn for_each_code_func_load(&self, mut f: impl FnMut(Symbol)) {
@@ -746,13 +716,12 @@ impl Member<'_> {
             }
         }
     }
-    /// Invokes `f` once per relro word or `Abs64` targeting an in-program `Space::Func`,
-    /// in deterministic record order.
+
+    /// Visit function pointers in relro in deterministic record order.
     fn for_each_relro_func_ref(&self, mut f: impl FnMut(Symbol)) {
         let r = self.record;
         for w in 0..r.words() {
-            let word = r.word(w);
-            if let Some(t) = named(&r, word.target).filter(|t| t.space == Space::Func) {
+            if let Some(t) = named(&r, r.word(w).target).filter(|t| t.space == Space::Func) {
                 f(t.symbol);
             }
         }
@@ -762,6 +731,31 @@ impl Member<'_> {
                 if let Some(t) = named(&r, reloc.target).filter(|t| t.space == Space::Func) {
                     f(t.symbol);
                 }
+            }
+        }
+    }
+}
+
+/// Visit each named call or tail call once, in relocation order. The boot
+/// binder may resolve outside symbols to local slots, while the native writer
+/// routes them through the GOT. The caller decides which targets are local.
+pub fn for_each_direct_call(r: RecordView<'_>, mut f: impl FnMut(Target)) {
+    let code = r.code();
+    for k in 0..r.relocs() {
+        let reloc = r.reloc(k);
+        if reloc.in_relro || in_poll(&r, reloc.at) {
+            continue;
+        }
+        let is_call = match reloc.kind {
+            RelocKind::Branch26 => true,
+            RelocKind::GotPageOff12 => calls(code, reloc.at),
+            RelocKind::Pc32 => x64_is_pc32_branch(code, reloc.at),
+            RelocKind::GotPc32 => x64_is_got_branch(code, reloc.at),
+            RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21 | RelocKind::Abs64 => false,
+        };
+        if is_call {
+            if let Some(t) = named(&r, reloc.target).filter(|t| t.space == Space::Func || t.space.is_outside()) {
+                f(t);
             }
         }
     }
@@ -1625,6 +1619,17 @@ impl FastIndicesView<'_> {
         Self::lookup_sym(self.sym_to_member, symbol)
     }
 
+    fn for_each_callee(self, members: &[Member<'_>], caller: usize, mut emit: impl FnMut(usize)) {
+        for_each_direct_call(members[caller].record, |target| {
+            if target.space != Space::Func {
+                return;
+            }
+            if let Some(v) = self.member_of(target.symbol).filter(|&v| v != caller) {
+                emit(v);
+            }
+        });
+    }
+
     #[inline]
     fn import_of(self, symbol: Symbol) -> Option<usize> {
         Self::lookup_sym(self.import_to_idx, symbol)
@@ -1835,17 +1840,19 @@ impl<'r> ConstAndData<'r> {
                     // immutable `'static` sub-allocation packed in the read-only template tail
                     // (`make_template_entry` already refuses self-pointers into the TLS slot).
                     None => rebase_target(datum.target.symbol, at, base as i64 + w.addend, end)?,
-                    Some(t) => match (t.space, import_of(t.symbol)) {
-                        (Space::Tls, _) => return Err(ExportError::DataTlsTarget { from: datum.target, target: t }),
-                        (Space::Outside | Space::WeakOutside, Some(import)) if w.addend == 0 => {
+                    Some(t) => match t.space {
+                        Space::Tls => return Err(ExportError::DataTlsTarget { from: datum.target, target: t }),
+                        Space::Outside | Space::WeakOutside => {
+                            let Some(import) = import_of(t.symbol).filter(|_| w.addend == 0) else {
+                                return Err(ExportError::DataOutOfReach { from: datum.target, target: t });
+                            };
                             let import = u32::try_from(import).map_err(|cause| ExportError::Integer { cause, what: "a datum bind import index", len: usize_to_u64(import) })?;
                             FixTo::Bind { import }
                         }
-                        (Space::Func | Space::Static | Space::Vtable, _) => match home_of(t) {
+                        Space::Func | Space::Static | Space::Vtable => match home_of(t) {
                             Some(to) => rebase_target(datum.target.symbol, at, to as i64 + w.addend, end)?,
                             None => return Err(ExportError::DataOutOfReach { from: datum.target, target: t }),
                         },
-                        _ => return Err(ExportError::DataOutOfReach { from: datum.target, target: t }),
                     },
                 };
                 fixups.push(Fixup { at, to });
@@ -1968,20 +1975,9 @@ pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64)
     Ok(LinearGuard::dismiss(by_target))
 }
 
-/// Apple Silicon virtual-memory / iTLB page size (`hw.pagesize == 16384`).
-const APPLE_PAGE_BYTES: u64 = 16_384;
-/// 4 KB small-page iTLB locality window (x86-64 / secondary page tier).
-const SMALL_PAGE_BYTES: u64 = 4_096;
-/// L1i cache-line locality window (64 bytes).
-const CACHE_LINE_BYTES: u64 = 64;
-/// Minimum cluster budget for page-aware CDSort chain merging.
-const MIN_CLUSTER_PAGE_BYTES: u64 = SMALL_PAGE_BYTES;
-/// Strict maximum number of functions permitted in a single CDSort chain, bounding per-merge
-/// neighbor evaluation to prevent quadratic blowup on huge call graphs.
-pub(crate) const MAX_CDSORT_CHAIN_LEN: usize = 128;
-/// Per-node incident edge cap for CDSort neighbor evaluation, retaining the heaviest incident
-/// edges deterministically on extreme hub functions.
-const MAX_NODE_INCIDENT_EDGES: usize = 512;
+#[cfg(test)]
+pub(crate) use crate::exttsp::MAX_CHAIN_LEN as MAX_CDSORT_CHAIN_LEN;
+
 /// Code alignment between placed functions in `__text` (16-byte AArch64 fetch-group alignment).
 const CODE_ALIGN_BYTES: u64 = 16;
 
@@ -1993,68 +1989,6 @@ fn to_idx(v: u32) -> usize {
 #[inline]
 fn to_u32(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-/// Packed per-member boolean flags for 16 KB BOLT / Ext-TSP function layout (5 per-member
-/// boolean columns packed into one `u8` column).
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct MemberFlags(u8);
-
-impl MemberFlags {
-    const EMPTY: Self = Self(0);
-    const TRAP_STUB: u8 = 1 << 0;
-    const IS_START: u8 = 1 << 1;
-    const DIRECT_REACH: u8 = 1 << 2;
-    const CODE_LOAD_REACH: u8 = 1 << 3;
-    const EMITTED: u8 = 1 << 4;
-
-    #[inline]
-    const fn has(self, bit: u8) -> bool {
-        (self.0 & bit) != 0
-    }
-
-    #[inline]
-    fn set(&mut self, bit: u8) {
-        self.0 |= bit;
-    }
-}
-
-/// Single-slab metadata with columns for code bytes, incoming calls, weight, rank, DFS
-/// preorder, and flags, in canonical symbol order.
-type BoltMembers = blaze_own::cap::Soa<(u64, u64, u64, u32, u32, MemberFlags)>;
-
-#[inline]
-fn has_flag(s: &[MemberFlags], i: usize, bit: u8) -> bool {
-    s.get(i).is_some_and(|f| f.has(bit))
-}
-
-#[inline]
-fn set_flag(s: &mut [MemberFlags], i: usize, bit: u8) {
-    if let Some(slot) = s.get_mut(i) {
-        slot.set(bit);
-    }
-}
-
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u64(s: &[u64], i: usize) -> u64 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_usize(s: &[usize], i: usize) -> usize {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
 }
 
 /// Returns `true` when `m` contains a trap (`traps() > 0` or an AArch64 `brk` instruction) and has
@@ -2090,1252 +2024,272 @@ fn is_trap_stub(m: &Member<'_>, is_x86_64: bool) -> bool {
     has_brk
 }
 
-#[derive(Clone, Copy)]
-struct RawCallEdge {
-    to: u32,
-    mult: u32,
-    first_site: u32,
+/// The cold tail includes traps and symbols reached only through relro or data.
+/// A measured hot root can override the static trap classification.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Trap,
+    Unseen,
+    Direct,
+    Callback,
 }
 
-const CHAIN_END: u32 = u32::MAX;
-
-#[derive(Clone, Copy)]
-struct BoltChain {
-    head: u32,
-    tail: u32,
-    len: u32,
-    version: u32,
-    total_bytes: u64,
-    total_weight: u64,
-    min_rank: u32,
-    alive: bool,
-}
-
-/// One directed tier call edge stored in a node's undirected incident CSR slice.
-#[derive(Clone, Copy)]
-struct IncidentEdge {
-    /// Other endpoint's slot index in `0..tier_nodes.len()`.
-    other: u32,
-    /// Directed call edge weight.
-    weight: u64,
-    /// `true` for `owner -> other`; `false` for `other -> owner`.
-    outgoing: bool,
-}
-
-/// Candidate chain concatenation (`dst ++ src`) ranked by size-normalized CDSort locality gain.
-#[derive(Clone, Copy)]
-struct MergeCand {
-    /// Size-normalized multi-level call-distance gain: `(raw_gain * 65536) / isqrt(bytes_dst + bytes_src)`.
-    norm_gain: u128,
-    /// Aggregate multi-level locality gain summed over all cross-edges between `dst` and `src`.
-    raw_gain: u128,
-    /// Leading chain index (`dst ++ src`).
-    dst: u32,
-    /// Trailing chain index (`dst ++ src`).
-    src: u32,
-    /// Version stamp of `dst` when this candidate was scored (rejects stale heap entries in O(1)).
-    dst_ver: u32,
-    /// Version stamp of `src` when this candidate was scored.
-    src_ver: u32,
-    /// Canonical deterministic tie-breakers (invariant to input slice permutation, Rule 25).
-    min_rank: u32,
-    dst_dfs: u32,
-    src_dfs: u32,
-    dst_sym: u32,
-    src_sym: u32,
-}
-
-impl MergeCand {
-    #[inline]
-    fn cmp_priority(&self, other: &Self) -> core::cmp::Ordering {
-        self.norm_gain
-            .cmp(&other.norm_gain)
-            .then_with(|| self.raw_gain.cmp(&other.raw_gain))
-            .then_with(|| other.min_rank.cmp(&self.min_rank))
-            .then_with(|| other.dst_dfs.cmp(&self.dst_dfs))
-            .then_with(|| other.src_dfs.cmp(&self.src_dfs))
-            .then_with(|| other.dst_sym.cmp(&self.dst_sym))
-            .then_with(|| other.src_sym.cmp(&self.src_sym))
-    }
-}
-
-/// Exact integer floor square root (`floor(sqrt(n))`), `#![no_std]` and deterministic.
-#[inline]
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
-    }
-    let shift = (64 - n.leading_zeros()).div_ceil(2);
-    let mut x = 1u64 << shift;
-    loop {
-        let next = (x + n / x) >> 1;
-        if next >= x {
-            return x;
-        }
-        x = next;
-    }
-}
-
-/// Multi-level hardware locality score for a call edge of byte distance `dist` across:
-/// - Level 1: 64 B L1i cache-line locality (`CACHE_LINE_BYTES`)
-/// - Level 2: 4 KB small-page iTLB window (`SMALL_PAGE_BYTES`)
-/// - Level 3: 16 KB Apple Silicon / target page iTLB window (`page_cap`)
-///
-/// Uses strictly monotone integer hyperbolic decay `W * L / (dist + L)` at each memory-hierarchy
-/// tier plus in-window bonuses and a +12.5% forward-branch spatial-prefetch bonus.
-#[inline]
-fn call_locality_score(dist: u64, forward: bool, page_cap: u64) -> u64 {
-    let page_win = page_cap.max(SMALL_PAGE_BYTES);
-    let cache_line = (4_096u64 * CACHE_LINE_BYTES) / dist.saturating_add(CACHE_LINE_BYTES);
-    let small_page = (2_048u64 * SMALL_PAGE_BYTES) / dist.saturating_add(SMALL_PAGE_BYTES);
-    let i_tlb_page = (2_048u64 * page_win) / dist.saturating_add(page_win);
-
-    let mut bonus = 0u64;
-    if dist < CACHE_LINE_BYTES {
-        bonus = bonus.saturating_add(512);
-    }
-    if dist < SMALL_PAGE_BYTES {
-        bonus = bonus.saturating_add(256);
-    }
-    if dist < page_win {
-        bonus = bonus.saturating_add(512);
-    }
-
-    let base = cache_line
-        .saturating_add(small_page)
-        .saturating_add(i_tlb_page)
-        .saturating_add(bonus);
-    if forward {
-        base.saturating_add(base >> 3)
-    } else {
-        base
-    }
-}
-
-fn heap_push(heap: &mut CapVec<MergeCand>, item: MergeCand) using alloc: Alloc<'_> {
-    let mut i = heap.len();
-    heap.push(item);
-    while i > 0 {
-        let p = (i - 1) >> 1;
-        if matches!((heap.get(i).copied(), heap.get(p).copied()),
-            (Some(child), Some(parent)) if child.cmp_priority(&parent) == core::cmp::Ordering::Greater) {
-            heap.swap(i, p);
-            i = p;
-        } else {
-            break;
-        }
-    }
-}
-
-fn heap_pop(heap: &mut CapVec<MergeCand>) -> Option<MergeCand> {
-    if heap.is_empty() {
-        return None;
-    }
-    let last = heap.len() - 1;
-    heap.swap(0, last);
-    let top = heap.pop();
-    let len = heap.len();
-    let mut i = 0usize;
-    loop {
-        let l = (i << 1) + 1;
-        if l >= len {
-            break;
-        }
-        let r = l + 1;
-        let mut best = l;
-        if r < len
-            && matches!((heap.get(r).copied(), heap.get(l).copied()),
-            (Some(rv), Some(lv)) if rv.cmp_priority(&lv) == core::cmp::Ordering::Greater)
-        {
-            best = r;
-        }
-        if matches!((heap.get(best).copied(), heap.get(i).copied()),
-            (Some(bv), Some(iv)) if bv.cmp_priority(&iv) == core::cmp::Ordering::Greater) {
-            heap.swap(i, best);
-            i = best;
-        } else {
-            break;
-        }
-    }
-    top
-}
-
-struct CdSortCtx<'b> {
-    tier_nodes: &'b [usize],
-    slot_bytes: &'b [u64],
-    slot_dfs: &'b [u32],
-    inc_head: &'b [usize],
-    inc_end: &'b [usize],
-    inc_edges: &'b [IncidentEdge],
-    chains: &'b [BoltChain],
-    next_node: &'b [u32],
-    chain_of: &'b [usize],
-    offset_in_chain: &'b [u64],
-    page_cap: u64,
-    cur_gen: &'b mut u32,
-    nbr_gen: &'b mut [u32],
-    nbr_gain_cd: &'b mut [u128],
-    nbr_gain_dc: &'b mut [u128],
-    touched_nbrs: &'b mut CapVec<usize>,
-    heap: &'b mut CapVec<MergeCand>,
-}
-
-/// Evaluates all eligible neighboring chains `d` adjacent to chain `c` in one pass over `c`'s
-/// bounded nodes (`<= MAX_CDSORT_CHAIN_LEN`), computing exact aggregate call-distance gain for
-/// BOTH concatenation orientations (`c ++ d` and `d ++ c`) and pushing the best orientation per
-/// neighbor onto the deterministic max-heap.
-fn push_chain_neighbors(ctx: &mut CdSortCtx<'_>, c: usize, only_greater: bool) using alloc: Alloc<'_> {
-    let Some(chain_c) = ctx.chains.get(c).copied() else {
-        return;
-    };
-    if !chain_c.alive || chain_c.head == CHAIN_END {
-        return;
-    }
-    let len_c = chain_c.total_bytes;
-    let count_c = usize::try_from(chain_c.len).unwrap_or(usize::MAX);
-    if count_c >= MAX_CDSORT_CHAIN_LEN {
-        return;
-    }
-
-    if *ctx.cur_gen == u32::MAX {
-        ctx.nbr_gen.fill(0);
-        *ctx.cur_gen = 1;
-    } else {
-        *ctx.cur_gen += 1;
-    }
-    let gen_id = *ctx.cur_gen;
-    ctx.touched_nbrs.clear();
-
-    let mut cur = chain_c.head;
-    while cur != CHAIN_END {
-        let u = to_idx(cur);
-        let off_u = at_u64(ctx.offset_in_chain, u);
-        let sz_u = at_u64(ctx.slot_bytes, u);
-        let half_u = sz_u >> 1;
-        let e_start = at_usize(ctx.inc_head, u);
-        let e_end = at_usize(ctx.inc_end, u);
-        if let Some(edges) = ctx.inc_edges.get(e_start..e_end) {
-            for edge in edges {
-                let v = to_idx(edge.other);
-                let d = at_usize(ctx.chain_of, v);
-                if d == c || (only_greater && d <= c) {
-                    continue;
-                }
-                let Some(chain_d) = ctx.chains.get(d) else {
-                    continue;
-                };
-                if !chain_d.alive {
-                    continue;
-                }
-                let count_d = usize::try_from(chain_d.len).unwrap_or(usize::MAX);
-                if count_c.saturating_add(count_d) > MAX_CDSORT_CHAIN_LEN {
-                    continue;
-                }
-                let len_d = chain_d.total_bytes;
-                if len_c.saturating_add(len_d) > ctx.page_cap {
-                    continue;
-                }
-
-                let off_v = at_u64(ctx.offset_in_chain, v);
-                let sz_v = at_u64(ctx.slot_bytes, v);
-                let half_v = sz_v >> 1;
-
-                // Evaluate call distance under BOTH `c ++ d` (forward) and `d ++ c` (reverse).
-                let (score_cd, score_dc) = if edge.outgoing {
-                    // Directed call `u -> v` (`u` in `c`, `v` in `d`).
-                    let dist_cd = len_c.saturating_sub(off_u.saturating_add(half_u)).saturating_add(off_v);
-                    let dist_dc = len_d.saturating_sub(off_v).saturating_add(off_u).saturating_add(half_u);
-                    (
-                        call_locality_score(dist_cd, true, ctx.page_cap),
-                        call_locality_score(dist_dc, false, ctx.page_cap),
-                    )
-                } else {
-                    // Directed call `v -> u` (`v` in `d`, `u` in `c`).
-                    let dist_cd = len_c.saturating_sub(off_u).saturating_add(off_v).saturating_add(half_v);
-                    let dist_dc = len_d.saturating_sub(off_v.saturating_add(half_v)).saturating_add(off_u);
-                    (
-                        call_locality_score(dist_cd, false, ctx.page_cap),
-                        call_locality_score(dist_dc, true, ctx.page_cap),
-                    )
-                };
-
-                let w = u128::from(edge.weight);
-                let add_cd = w.saturating_mul(u128::from(score_cd));
-                let add_dc = w.saturating_mul(u128::from(score_dc));
-
-                if at_u32(ctx.nbr_gen, d) != gen_id {
-                    set_at(ctx.nbr_gen, d, gen_id);
-                    set_at(ctx.nbr_gain_cd, d, add_cd);
-                    set_at(ctx.nbr_gain_dc, d, add_dc);
-                    ctx.touched_nbrs.push(d);
-                } else {
-                    if let Some(slot) = ctx.nbr_gain_cd.get_mut(d) {
-                        *slot = slot.saturating_add(add_cd);
-                    }
-                    if let Some(slot) = ctx.nbr_gain_dc.get_mut(d) {
-                        *slot = slot.saturating_add(add_dc);
-                    }
-                }
-            }
-        }
-        cur = at_u32(ctx.next_node, u);
-    }
-
-    let c_head = to_idx(chain_c.head);
-    let c_dfs = at_u32(ctx.slot_dfs, c_head);
-    let c_sym = to_u32(ctx.tier_nodes.get(c_head).copied().unwrap_or(usize::MAX));
-
-    for &d in ctx.touched_nbrs.iter() {
-        let Some(chain_d) = ctx.chains.get(d) else {
-            continue;
-        };
-        let gain_cd = ctx.nbr_gain_cd.get(d).copied().unwrap_or(0);
-        let gain_dc = ctx.nbr_gain_dc.get(d).copied().unwrap_or(0);
-        if gain_cd == 0 && gain_dc == 0 {
-            continue;
-        }
-        let d_head = to_idx(chain_d.head);
-        let d_dfs = at_u32(ctx.slot_dfs, d_head);
-        let d_sym = to_u32(ctx.tier_nodes.get(d_head).copied().unwrap_or(usize::MAX));
-
-        // Choose the higher-gain orientation (`c ++ d` vs `d ++ c`); break exact ties by
-        // canonical chain priority `(min_rank, head_dfs, head_sym)`.
-        let choose_cd = match gain_cd.cmp(&gain_dc) {
-            core::cmp::Ordering::Greater => true,
-            core::cmp::Ordering::Less => false,
-            core::cmp::Ordering::Equal => {
-                (chain_c.min_rank, c_dfs, c_sym) <= (chain_d.min_rank, d_dfs, d_sym)
-            }
-        };
-
-        let (dst, src, dst_ver, src_ver, dst_dfs, src_dfs, dst_sym, src_sym, raw_gain) = if choose_cd {
-            (c, d, chain_c.version, chain_d.version, c_dfs, d_dfs, c_sym, d_sym, gain_cd)
-        } else {
-            (d, c, chain_d.version, chain_c.version, d_dfs, c_dfs, d_sym, c_sym, gain_dc)
-        };
-
-        let combined_bytes = len_c.saturating_add(chain_d.total_bytes).max(1);
-        let denom = u128::from(isqrt_u64(combined_bytes).max(1));
-        let norm_gain = raw_gain.saturating_mul(65_536) / denom;
-        let min_rank = chain_c.min_rank.min(chain_d.min_rank);
-
-        heap_push(
-            ctx.heap,
-            MergeCand {
-                norm_gain,
-                raw_gain,
-                dst: to_u32(dst),
-                src: to_u32(src),
-                dst_ver,
-                src_ver,
-                min_rank,
-                dst_dfs,
-                src_dfs,
-                dst_sym,
-                src_sym,
-            },
-        );
-    }
-}
-
-/// Bounded Cache-Directed Sort (`CDSort`) over one tier (`tier_nodes`), optimizing multi-level
-/// 64 B cache-line + 4 KB / 16 KB page iTLB call-distance locality across both `A ++ B` and
-/// `B ++ A` merge orientations under strict `MAX_CDSORT_CHAIN_LEN` (`128`) and `page_cap`
-/// (`<= 16384` bytes) bounds. All tie-breakers use canonical symbol order (Rule 25).
+/// Induce a tier-local graph in canonical symbol order. One edge per relocation
+/// keeps call-site multiplicity intact until ExtTSP canonicalizes the graph.
 fn pack_tier_ext_tsp(
-    tier_nodes: &[usize],
-    members_meta: &BoltMembers,
-    call_head: &[usize],
-    call_edges: &[RawCallEdge],
-    use_profile_edge_weight: bool,
-    page_cap: u64,
-    out: &mut CapVec<usize>,
+    tier: &[u32],
+    members: &[Member<'_>],
+    offsets: &[usize],
+    callees: &[u32],
+    ranks: &[usize],
+    page: u64,
+    incremental: IncrementalLayoutConfig,
+    order: &mut CapVec<u32>,
 ) using alloc: Alloc<'_> {
-    let t_len = tier_nodes.len();
-    if t_len == 0 {
+    if tier.len() < 2 {
+        order.extend_from_slice(tier);
         return;
     }
-    if t_len == 1 {
-        if let Some(&sym_id) = tier_nodes.first() {
-            out.push(sym_id);
-        }
-        return;
+    let mut slot = CapVec::from_elem(usize::MAX, members.len());
+    let mut sizes = CapVec::with_capacity(tier.len());
+    let mut hotness = CapVec::with_capacity(tier.len());
+    for (i, &raw) in tier.iter().enumerate() {
+        let u = to_idx(raw);
+        slot[u] = i;
+        let bytes = incremental.placement_bytes(members[u].record)
+            .checked_next_multiple_of(CODE_ALIGN_BYTES).unwrap_or(u64::MAX);
+        // Oversized records cannot merge. The placement pass checks the actual u64 extent.
+        sizes.push(u32::try_from(bytes).unwrap_or(u32::MAX));
+        // Profile.hot supplies ranks, not counts. Retain the exporter's squared
+        // reverse-rank proxy. All zeros request the shared static graph proxy.
+        let rank = usize_to_u64(ranks[u]);
+        hotness.push(rank.saturating_mul(rank));
     }
-
-    let fn_bytes = members_meta.column::<0>();
-    let node_weight = members_meta.column::<2>();
-    let node_rank = members_meta.column::<3>();
-    let dfs_pre = members_meta.column::<4>();
-    let n = members_meta.len();
-    let mut slot_of: CapVec<usize> = CapVec::from_elem(usize::MAX, n);
-    let mut slot_bytes: CapVec<u64> = CapVec::with_capacity(t_len);
-    let mut slot_dfs: CapVec<u32> = CapVec::with_capacity(t_len);
-    let mut chains: CapVec<BoltChain> = CapVec::with_capacity(t_len);
-    let mut next_node: CapVec<u32> = CapVec::from_elem(CHAIN_END, t_len);
-    let mut chain_of: CapVec<usize> = CapVec::with_capacity(t_len);
-    let mut offset_in_chain: CapVec<u64> = CapVec::from_elem(0, t_len);
-    let mut min_fn_bytes = u64::MAX;
-
-    for (slot, &sym_id) in tier_nodes.iter().enumerate() {
-        set_at(&mut slot_of, sym_id, slot);
-        let bytes = at_u64(fn_bytes, sym_id).max(CODE_ALIGN_BYTES);
-        min_fn_bytes = min_fn_bytes.min(bytes);
-        let weight = at_u64(node_weight, sym_id).max(1);
-        let rank = at_u32(node_rank, sym_id);
-        let slot_u32 = to_u32(slot);
-        slot_bytes.push(bytes);
-        slot_dfs.push(at_u32(dfs_pre, sym_id));
-        chains.push(BoltChain {
-            head: slot_u32,
-            tail: slot_u32,
-            len: 1,
-            version: 0,
-            total_bytes: bytes,
-            total_weight: weight,
-            min_rank: rank,
-            alive: true,
-        });
-        chain_of.push(slot);
-    }
-
-    // Build flat incident CSR graph (both outgoing and incoming directed tier edges) so each
-    // chain's neighbor evaluation visits every cross-edge exactly once with zero hashing.
-    let mut inc_deg: CapVec<usize> = CapVec::from_elem(0, t_len);
-    let mut total_inc = 0usize;
-    for (u_slot, &u_sym) in tier_nodes.iter().enumerate() {
-        let start = at_usize(call_head, u_sym);
-        let end = at_usize(call_head, u_sym.saturating_add(1));
-        let Some(slice) = call_edges.get(start..end) else {
-            continue;
-        };
-        for edge in slice {
-            let v_sym = to_idx(edge.to);
-            if v_sym == u_sym {
-                continue;
-            }
-            let v_slot = at_usize(&slot_of, v_sym);
-            if v_slot >= t_len {
-                continue;
-            }
-            if let Some(d) = inc_deg.get_mut(u_slot) {
-                *d = d.saturating_add(1);
-            }
-            if let Some(d) = inc_deg.get_mut(v_slot) {
-                *d = d.saturating_add(1);
-            }
-            total_inc = total_inc.saturating_add(2);
-        }
-    }
-
-    let mut inc_head: CapVec<usize> = CapVec::with_capacity(t_len.saturating_add(1));
-    let mut acc = 0usize;
-    for &deg in inc_deg.iter() {
-        inc_head.push(acc);
-        acc = acc.saturating_add(deg);
-    }
-    inc_head.push(acc);
-    let mut inc_cursor: CapVec<usize> = CapVec::with_capacity(t_len);
-    for i in 0..t_len {
-        inc_cursor.push(at_usize(&inc_head, i));
-    }
-    let mut inc_edges: CapVec<IncidentEdge> = CapVec::from_elem(
-        IncidentEdge { other: 0, weight: 0, outgoing: false },
-        total_inc,
-    );
-
-    for (u_slot, &u_sym) in tier_nodes.iter().enumerate() {
-        let start = at_usize(call_head, u_sym);
-        let end = at_usize(call_head, u_sym.saturating_add(1));
-        let Some(slice) = call_edges.get(start..end) else {
-            continue;
-        };
-        let u_rank_w = u64::try_from(
-            t_len.saturating_sub(usize::try_from(at_u32(node_rank, u_sym)).unwrap_or(t_len)),
-        )
-        .unwrap_or(1)
-        .max(1);
-        for edge in slice {
-            let v_sym = to_idx(edge.to);
-            if v_sym == u_sym {
-                continue;
-            }
-            let v_slot = at_usize(&slot_of, v_sym);
-            if v_slot >= t_len {
-                continue;
-            }
-            let mult = u64::from(edge.mult).max(1);
-            let weight = if use_profile_edge_weight {
-                let v_rank_w = u64::try_from(
-                    t_len.saturating_sub(usize::try_from(at_u32(node_rank, v_sym)).unwrap_or(t_len)),
-                )
-                .unwrap_or(1)
-                .max(1);
-                u_rank_w.saturating_mul(mult).saturating_mul(64).saturating_add(v_rank_w)
-            } else {
-                let v_bonus = at_u64(node_weight, v_sym).min(63);
-                mult.saturating_mul(64).saturating_add(v_bonus)
-            };
-            if let Some(pos) = inc_cursor.get_mut(u_slot) {
-                let idx = *pos;
-                *pos = idx.saturating_add(1);
-                set_at(&mut inc_edges, idx, IncidentEdge { other: to_u32(v_slot), weight, outgoing: true });
-            }
-            if let Some(pos) = inc_cursor.get_mut(v_slot) {
-                let idx = *pos;
-                *pos = idx.saturating_add(1);
-                set_at(&mut inc_edges, idx, IncidentEdge { other: to_u32(u_slot), weight, outgoing: false });
+    let mut edges = CapVec::new();
+    for (i, &raw) in tier.iter().enumerate() {
+        let u = to_idx(raw);
+        let weight = usize_to_u64(ranks[u]).max(1);
+        for &target in &callees[offsets[u]..offsets[u + 1]] {
+            let j = slot[to_idx(target)];
+            if j != usize::MAX {
+                edges.push(crate::exttsp::CallEdge { caller: to_u32(i), callee: to_u32(j), weight });
             }
         }
     }
-
-    let mut inc_end: CapVec<usize> = CapVec::with_capacity(t_len);
-    for slot in 0..t_len {
-        let start = at_usize(&inc_head, slot);
-        let end = at_usize(&inc_head, slot.saturating_add(1));
-        let len = end.saturating_sub(start);
-        if len > 1 {
-            if let Some(slice) = inc_edges.get_mut(start..end) {
-                slice.sort_unstable_by(|a, b| {
-                    b.weight
-                        .cmp(&a.weight)
-                        .then_with(|| a.other.cmp(&b.other))
-                        .then_with(|| b.outgoing.cmp(&a.outgoing))
-                });
-            }
-        }
-        inc_end.push(start.saturating_add(len.min(MAX_NODE_INCIDENT_EDGES)));
+    slot.free();
+    let packed = crate::exttsp::order_functions_with_cap(&sizes, &hotness, &edges, page);
+    for &index in packed.iter() {
+        order.push(tier[to_idx(index)]);
     }
-
-    let mut nbr_gen: CapVec<u32> = CapVec::from_elem(0, t_len);
-    let mut nbr_gain_cd: CapVec<u128> = CapVec::from_elem(0, t_len);
-    let mut nbr_gain_dc: CapVec<u128> = CapVec::from_elem(0, t_len);
-    let mut touched_nbrs: CapVec<usize> = CapVec::new();
-    let mut heap: CapVec<MergeCand> = CapVec::with_capacity(total_inc / 2);
-    let mut cur_gen = 0u32;
-
-    // Seed candidate max-heap once over every unordered adjacent pair (c < d).
-    for c in 0..t_len {
-        let mut ctx = CdSortCtx {
-            tier_nodes,
-            slot_bytes: slot_bytes.as_slice(),
-            slot_dfs: slot_dfs.as_slice(),
-            inc_head: inc_head.as_slice(),
-            inc_end: inc_end.as_slice(),
-            inc_edges: inc_edges.as_slice(),
-            chains: chains.as_slice(),
-            next_node: next_node.as_slice(),
-            chain_of: chain_of.as_slice(),
-            offset_in_chain: offset_in_chain.as_slice(),
-            page_cap,
-            cur_gen: &mut cur_gen,
-            nbr_gen: nbr_gen.as_mut_slice(),
-            nbr_gain_cd: nbr_gain_cd.as_mut_slice(),
-            nbr_gain_dc: nbr_gain_dc.as_mut_slice(),
-            touched_nbrs: &mut touched_nbrs,
-            heap: &mut heap,
-        };
-        push_chain_neighbors(&mut ctx, c, true);
-    }
-
-    // Bounded CDSort greedy merge loop: repeatedly apply the highest-gain valid `(dst ++ src)`
-    // merge under `MAX_CDSORT_CHAIN_LEN` and `page_cap`, then rescore `dst`'s live neighbors.
-    let max_merges = t_len.saturating_sub(1);
-    let mut merges = 0usize;
-    while merges < max_merges {
-        let Some(cand) = heap_pop(&mut heap) else {
-            break;
-        };
-        let dst_c = to_idx(cand.dst);
-        let src_c = to_idx(cand.src);
-        if dst_c == src_c {
-            continue;
-        }
-        let (Some(dc), Some(sc)) = (chains.get(dst_c).copied(), chains.get(src_c).copied()) else {
-            continue;
-        };
-        if !dc.alive || !sc.alive || dc.version != cand.dst_ver || sc.version != cand.src_ver {
-            continue;
-        }
-        let combined_len = usize::try_from(dc.len)
-            .unwrap_or(usize::MAX)
-            .saturating_add(usize::try_from(sc.len).unwrap_or(usize::MAX));
-        if combined_len > MAX_CDSORT_CHAIN_LEN {
-            continue;
-        }
-        if dc.total_bytes.saturating_add(sc.total_bytes) > page_cap {
-            continue;
-        }
-
-        if let Some(src_chain) = chains.get_mut(src_c) {
-            src_chain.alive = false;
-        }
-        let base_off = dc.total_bytes;
-        let mut cur = sc.head;
-        while cur != CHAIN_END {
-            let node_slot = to_idx(cur);
-            set_at(&mut chain_of, node_slot, dst_c);
-            let prev_off = at_u64(&offset_in_chain, node_slot);
-            set_at(&mut offset_in_chain, node_slot, base_off.saturating_add(prev_off));
-            cur = at_u32(&next_node, node_slot);
-        }
-        set_at(&mut next_node, to_idx(dc.tail), sc.head);
-        let new_bytes = dc.total_bytes.saturating_add(sc.total_bytes);
-        let new_len = dc.len.saturating_add(sc.len);
-        if let Some(dst_chain) = chains.get_mut(dst_c) {
-            dst_chain.tail = sc.tail;
-            dst_chain.len = new_len;
-            dst_chain.version = dst_chain.version.saturating_add(1);
-            dst_chain.total_bytes = new_bytes;
-            dst_chain.total_weight = dst_chain.total_weight.saturating_add(sc.total_weight);
-            dst_chain.min_rank = dst_chain.min_rank.min(sc.min_rank);
-        }
-        merges = merges.saturating_add(1);
-
-        if usize::try_from(new_len).unwrap_or(usize::MAX) < MAX_CDSORT_CHAIN_LEN
-            && new_bytes.saturating_add(min_fn_bytes) <= page_cap
-        {
-            let mut ctx = CdSortCtx {
-                tier_nodes,
-                slot_bytes: slot_bytes.as_slice(),
-                slot_dfs: slot_dfs.as_slice(),
-                inc_head: inc_head.as_slice(),
-                inc_end: inc_end.as_slice(),
-                inc_edges: inc_edges.as_slice(),
-                chains: chains.as_slice(),
-                next_node: next_node.as_slice(),
-                chain_of: chain_of.as_slice(),
-                offset_in_chain: offset_in_chain.as_slice(),
-                page_cap,
-                cur_gen: &mut cur_gen,
-                nbr_gen: nbr_gen.as_mut_slice(),
-                nbr_gain_cd: nbr_gain_cd.as_mut_slice(),
-                nbr_gain_dc: nbr_gain_dc.as_mut_slice(),
-                touched_nbrs: &mut touched_nbrs,
-                heap: &mut heap,
-            };
-            push_chain_neighbors(&mut ctx, dst_c, false);
-        }
-    }
-
-    // Order surviving chains by descending execution density (`total_weight / total_bytes`, exact
-    // `u128` cross-multiplication), then descending `total_weight`, then ascending `min_rank`,
-    // then ascending first node's canonical symbol id (Rule 25).
-    let mut alive_chains: CapVec<usize> = CapVec::with_capacity(t_len);
-    for (ci, ch) in chains.iter().enumerate() {
-        if ch.alive && ch.head != CHAIN_END {
-            alive_chains.push(ci);
-        }
-    }
-    alive_chains.sort_unstable_by(|&a, &b| {
-        let (Some(ca), Some(cb)) = (chains.get(a), chains.get(b)) else {
-            return a.cmp(&b);
-        };
-        let lhs = u128::from(cb.total_weight).saturating_mul(u128::from(ca.total_bytes.max(1)));
-        let rhs = u128::from(ca.total_weight).saturating_mul(u128::from(cb.total_bytes.max(1)));
-        lhs.cmp(&rhs)
-            .then_with(|| cb.total_weight.cmp(&ca.total_weight))
-            .then_with(|| ca.min_rank.cmp(&cb.min_rank))
-            .then_with(|| {
-                let fa = tier_nodes.get(to_idx(ca.head)).copied().unwrap_or(usize::MAX);
-                let fb = tier_nodes.get(to_idx(cb.head)).copied().unwrap_or(usize::MAX);
-                fa.cmp(&fb)
-            })
-    });
-
-    for &ci in alive_chains.iter() {
-        let Some(ch) = chains.get(ci) else {
-            continue;
-        };
-        let mut cur = ch.head;
-        while cur != CHAIN_END {
-            let slot = to_idx(cur);
-            if let Some(&sym_id) = tier_nodes.get(slot) {
-                out.push(sym_id);
-            }
-            cur = at_u32(&next_node, slot);
-        }
-    }
-    alive_chains.free();
-    heap.free();
-    touched_nbrs.free();
-    nbr_gain_dc.free();
-    nbr_gain_cd.free();
-    nbr_gen.free();
-    inc_end.free();
-    inc_edges.free();
-    inc_cursor.free();
-    inc_head.free();
-    inc_deg.free();
-    offset_in_chain.free();
-    chain_of.free();
-    next_node.free();
-    chains.free();
-    slot_dfs.free();
-    slot_bytes.free();
-    slot_of.free();
+    packed.free();
+    edges.free();
+    hotness.free();
+    sizes.free();
 }
 
-/// 16 KB Apple Silicon BOLT / Bounded CDSort function ordering for unified `bzcode10` [`Member`]s.
-///
-/// Partitions functions into three tiers — **Hot**, **Warm**, and **Cold tail** — applies
-/// bounded Cache-Directed Sort (`MAX_CDSORT_CHAIN_LEN = 128`, multi-level 64 B cache-line +
-/// 4 KB / 16 KB page iTLB call-distance gain over both `A ++ B` and `B ++ A` orientations) inside
-/// Hot and Warm, and packs cold trap stubs and indirect/relro/vtable-only targets into the cold
-/// tail. Parallelizes per-member `is_trap_stub` + direct call-edge extraction & coalescing across
-/// `runner` using a flat `Sync` open-addressed symbol index and parallel prefix-sum CSR
-/// construction. Every internal index is in canonical symbol space (`0..by_symbol.len()`),
-/// guaranteeing identical placement regardless of input `members` permutation or worker count
-/// (Rule 25).
-fn bolt_order_members<R: ExportRunner>(
+/// Keep member indices throughout reachability and placement. Only the induced
+/// graphs use symbol-sorted local indices, so neither input nor worker order can
+/// affect ties. The loader's entry is resolved through its final home.
+fn order_members<R: ExportRunner>(
     members: &[Member<'_>],
     by_symbol: &[u32],
     entry: usize,
     profile: Option<Profile<'_>>,
-    page: u64,
+    plan: Plan,
+    incremental: IncrementalLayoutConfig,
     is_x86_64: bool,
     runner: &R,
 ) -> CapVec<u32> using alloc: Alloc<'_> {
+    const CHUNK: usize = 256;
     let n = members.len();
-    if n == 0 {
-        return CapVec::new();
-    }
-    let page_cap = page.clamp(MIN_CLUSTER_PAGE_BYTES, APPLE_PAGE_BYTES);
-    // Flat `Sync` O(1) lookup from `Symbol` to canonical symbol index `0..n` (matching `by_symbol`
-    // exactly, invariant under input `members` permutations — Rule 25).
-    let sym_cap = table_cap(n);
-    let mut sym_table: CapVec<SymSlot> = CapVec::from_elem(
-        SymSlot { symbol: Symbol([0; 32]), idx: EMPTY_SLOT },
-        sym_cap,
-    );
-    if sym_cap > 0 {
-        let mask = sym_cap - 1;
-        for (sym_id, &raw) in by_symbol.iter().enumerate() {
-            if let Some(m) = members.get(to_idx(raw)) {
-                let sym = m.symbol();
-                let mut pos = hash_symbol_bytes(&sym.0) & mask;
-                while sym_table.get(pos).is_some_and(|s| s.idx != EMPTY_SLOT) {
-                    pos = (pos + 1) & mask;
-                }
-                if let Some(slot) = sym_table.get_mut(pos) {
-                    *slot = SymSlot { symbol: sym, idx: to_u32(sym_id) };
-                }
+    let indices = FastIndices::build(members, &[], &[]);
+    let lookup = indices.view();
+    let mut queue = CapVec::with_capacity(n);
+    let mut ranks = CapVec::from_elem(0usize, n);
+    let mut order = CapVec::with_capacity(n);
+    if let Some(profile) = profile {
+        for &sym in profile.hot {
+            if let Some(u) = lookup.member_of(sym).filter(|&u| ranks[u] == 0) {
+                queue.push(u);
+                ranks[u] = queue.len();
             }
         }
-    }
-    let sym_table_slice = sym_table.as_slice();
-    let find_id = |symbol: Symbol| -> Option<usize> { FastIndicesView::lookup_sym(sym_table_slice, symbol) };
-    let entry_sym_id = members
-        .get(entry)
-        .and_then(|m| find_id(m.symbol()))
-        .unwrap_or(0);
-
-    // 1. Build per-function canonical metadata in ONE single-slab `BoltMembers` SoA and flat CSR
-    //    direct call graph in `0..n` symbol order in parallel via `runner` so nothing below ever
-    //    observes the raw input slice permutation.
-    let mut meta = BoltMembers::from_elem(
-        (CODE_ALIGN_BYTES, 0, 1, u32::MAX, u32::MAX, MemberFlags::EMPTY),
-        n,
-    );
-    let mut call_head: CapVec<usize> = CapVec::with_capacity(n.saturating_add(1));
-    let mut call_edges: CapVec<RawCallEdge> = CapVec::new();
-
-    {
-        // Pass 1 (parallel): scan per-member code size, start/trap-stub flags, and raw call count.
-        #[derive(Clone, Copy, Default)]
-        struct ScanMeta {
-            fn_bytes: u64,
-            flags: MemberFlags,
-            raw_calls: usize,
+        // export_flat_pic supplies an explicit permutation through Profile.
+        // Even a strong direct call must respect its requested entry offset.
+        if queue.len() == n && profile.digest == [0; 32]
+            && plan.page == crate::flat_pic::FLAT_PIC_PAGE
+            && plan.text_at == crate::flat_pic::ENTRY_STUB_LEN
+            && plan.const_head == 0
+        {
+            for &u in queue.iter() {
+                order.push(to_u32(u));
+            }
+            queue.free();
+            ranks.free();
+            indices.free();
+            return order;
         }
-        let mut scan: CapVec<ScanMeta> = CapVec::from_elem(ScanMeta::default(), n);
-        runner.for_each_chunk_mut(scan.as_mut_slice(), 256, |start, chunk| {
-            for (k, slot) in chunk.iter_mut().enumerate() {
-                let sym_id = start + k;
-                let Some(m) = members.get(to_idx(at_u32(by_symbol, sym_id))) else {
-                    continue;
-                };
-                let code_len = usize_to_u64(m.code().len());
-                let bytes = up(code_len, CODE_ALIGN_BYTES).max(CODE_ALIGN_BYTES);
-                let mut f = MemberFlags::EMPTY;
-                let start_flag = m.is_made_start();
-                if start_flag {
-                    f.set(MemberFlags::IS_START);
-                }
-                let stub_flag = sym_id != entry_sym_id && !start_flag && is_trap_stub(m, is_x86_64);
-                if stub_flag {
-                    f.set(MemberFlags::TRAP_STUB);
-                }
-                let mut raw_calls = 0usize;
-                m.for_each_direct_call(|target_sym| {
-                    if FastIndicesView::lookup_sym(sym_table_slice, target_sym).is_some_and(|to_id| to_id != sym_id) {
-                        raw_calls = raw_calls.saturating_add(1);
-                    }
+    }
+
+    // Parallel count and fill over disjoint CSR ranges. Keep only the target
+    // index here, since each range already identifies its caller.
+    let mut scan = CapVec::from_elem((0usize, Reach::Unseen), n);
+    runner.for_each_chunk_mut(scan.as_mut_slice(), CHUNK, |start, chunk| {
+        for (k, (count, state)) in chunk.iter_mut().enumerate() {
+            let u = start + k;
+            let m = &members[u];
+            if u != entry && !m.is_made_start() && is_trap_stub(m, is_x86_64) {
+                *state = Reach::Trap;
+            }
+            lookup.for_each_callee(members, u, |_| *count += 1);
+        }
+    });
+    let mut counts = CapVec::with_capacity(n);
+    let mut reach = CapVec::with_capacity(n);
+    for &(count, state) in scan.iter() {
+        counts.push(count);
+        reach.push(state);
+    }
+    scan.free();
+    let mut offsets = CapVec::from_elem(0usize, n + 1);
+    let total = parallel_prefix_sum_usize(&counts, &mut offsets, runner);
+    counts.free();
+    offsets[n] = total;
+    let mut callees = CapVec::from_elem(0u32, total);
+    if total != 0 {
+        let parts = n.div_ceil(CHUNK);
+        let mut splits = CapVec::with_capacity(parts + 1);
+        for part in 0..parts {
+            splits.push(offsets[part * CHUNK]);
+        }
+        splits.push(total);
+        let mut done = CapVec::<Option<()>>::from_elem(None, parts);
+        runner.map_splits_mut(callees.as_mut_slice(), &splits, &mut done, |part, slice| {
+            let start = part * CHUNK;
+            let mut cursor = 0;
+            for u in start..(start + CHUNK).min(n) {
+                lookup.for_each_callee(members, u, |v| {
+                    slice[cursor] = to_u32(v);
+                    cursor += 1;
                 });
-                *slot = ScanMeta { fn_bytes: bytes, flags: f, raw_calls };
             }
         });
-
-        let mut raw_counts: CapVec<usize> = CapVec::with_capacity(n);
-        let (fn_bytes, in_calls, _, _, _, flags) = meta.columns_mut();
-        for (sym_id, &s) in scan.iter().enumerate() {
-            set_at(fn_bytes, sym_id, s.fn_bytes);
-            set_at(flags, sym_id, s.flags);
-            raw_counts.push(s.raw_calls);
-        }
-        let mut raw_offsets: CapVec<usize> = CapVec::from_elem(0usize, n);
-        let total_raw = parallel_prefix_sum_usize(raw_counts.as_slice(), raw_offsets.as_mut_slice(), runner);
-
-        if total_raw == 0 {
-            call_head.resize(n.saturating_add(1), 0);
-        } else {
-            // Pass 2 (parallel): extract, coalesce, and restore code order of direct call edges
-            // per member in disjoint slices of `raw_buf`.
-            let mut raw_buf: CapVec<RawCallEdge> = CapVec::from_elem(
-                RawCallEdge { to: 0, mult: 0, first_site: 0 },
-                total_raw,
-            );
-            const EDGE_PART_SYMS: usize = 256;
-            let num_parts = n.div_ceil(EDGE_PART_SYMS);
-            let mut splits: CapVec<usize> = CapVec::with_capacity(num_parts + 1);
-            splits.push(0);
-            for p in 1..num_parts {
-                let sym_lo = p * EDGE_PART_SYMS;
-                let off = raw_offsets.get(sym_lo).copied().unwrap_or(total_raw);
-                splits.push(off);
-            }
-            splits.push(total_raw);
-            let mut part_done: CapVec<Option<()>> = CapVec::from_elem(None, num_parts);
-            let raw_offsets_slice = raw_offsets.as_slice();
-            let raw_counts_slice = raw_counts.as_slice();
-            let splits_slice = splits.as_slice();
-            // Write coalesced edges at the front of each member's `[off..off + count)` slot;
-            // mark unused trailing slots with `mult == 0` so no extra output slice is needed.
-            runner.map_splits_mut(raw_buf.as_mut_slice(), splits_slice, part_done.as_mut_slice(), |part_idx, slice| {
-                let base_off = splits_slice.get(part_idx).copied().unwrap_or(0);
-                let sym_lo = part_idx * EDGE_PART_SYMS;
-                let sym_hi = (sym_lo + EDGE_PART_SYMS).min(n);
-                for sym_id in sym_lo..sym_hi {
-                    let count = raw_counts_slice.get(sym_id).copied().unwrap_or(0);
-                    if count == 0 {
-                        continue;
-                    }
-                    let abs_off = raw_offsets_slice.get(sym_id).copied().unwrap_or(0);
-                    let local_off = abs_off.saturating_sub(base_off);
-                    let Some(edge_slice) = slice.get_mut(local_off..local_off + count) else {
-                        continue;
-                    };
-                    let Some(m) = members.get(to_idx(at_u32(by_symbol, sym_id))) else {
-                        continue;
-                    };
-                    let mut filled = 0usize;
-                    let mut site_ord = 0u32;
-                    m.for_each_direct_call(|target_sym| {
-                        if let Some(to_id) = FastIndicesView::lookup_sym(sym_table_slice, target_sym).filter(|&to_id| to_id != sym_id) {
-                            set_at(edge_slice, filled, RawCallEdge { to: to_u32(to_id), mult: 1, first_site: site_ord });
-                            filled = filled.saturating_add(1);
-                        }
-                        site_ord = site_ord.saturating_add(1);
-                    });
-                    if let Some(used) = edge_slice.get_mut(..filled) {
-                        used.sort_unstable_by(|a, b| a.to.cmp(&b.to).then_with(|| a.first_site.cmp(&b.first_site)));
-                        let mut w = 0usize;
-                        for r in 0..used.len() {
-                            let Some(cur) = used.get(r).copied() else {
-                                break;
-                            };
-                            let merged = if let Some(prev) = w.checked_sub(1)
-                                .and_then(|i| used.get_mut(i))
-                                .filter(|prev| prev.to == cur.to)
-                            {
-                                prev.mult = prev.mult.saturating_add(cur.mult);
-                                true
-                            } else {
-                                false
-                            };
-                            if !merged {
-                                set_at(used, w, cur);
-                                w = w.saturating_add(1);
-                            }
-                        }
-                        if let Some(dedup) = used.get_mut(..w) {
-                            dedup.sort_unstable_by(|a, b| a.first_site.cmp(&b.first_site).then_with(|| a.to.cmp(&b.to)));
-                        }
-                        for clear in used.get_mut(w..).into_iter().flatten() {
-                            clear.mult = 0;
-                        }
-                    }
-                }
-            });
-
-            // Compact coalesced edges into CSR `(call_head, call_edges)` and accumulate `in_calls`.
-            call_edges.reserve(total_raw);
-            for sym_id in 0..n {
-                call_head.push(call_edges.len());
-                let count = raw_counts_slice.get(sym_id).copied().unwrap_or(0);
-                if count == 0 {
-                    continue;
-                }
-                let abs_off = raw_offsets_slice.get(sym_id).copied().unwrap_or(0);
-                let stub_flag = has_flag(flags, sym_id, MemberFlags::TRAP_STUB);
-                if let Some(slot) = raw_buf.get(abs_off..abs_off + count) {
-                    let valid_len = slot.iter().take_while(|e| e.mult != 0).count();
-                    let valid = slot.get(..valid_len).unwrap_or(&[]);
-                    call_edges.extend_from_slice(valid);
-                    if !stub_flag {
-                        for edge in valid {
-                            let dst = to_idx(edge.to);
-                            let prev = at_u64(in_calls, dst);
-                            set_at(in_calls, dst, prev.saturating_add(u64::from(edge.mult)));
-                        }
-                    }
-                }
-            }
-            call_head.push(call_edges.len());
-            part_done.free();
-            splits.free();
-            raw_buf.free();
-        }
-        raw_offsets.free();
-        raw_counts.free();
-        scan.free();
+        done.free();
+        splits.free();
     }
 
-    // 2. Gather profile hot symbols (deduplicated, preserving hottest-first rank).
-    let hot = profile.map_or(&[][..], |p| p.hot);
-    let mut hot_rank: CapVec<u32> = CapVec::from_elem(u32::MAX, n);
-    let mut profile_hot_nodes: CapVec<usize> = CapVec::with_capacity(hot.len().min(n));
-    for (rank, &sym) in hot.iter().enumerate() {
-        if let Some(sym_id) = find_id(sym).filter(|&sym_id| at_u32(&hot_rank, sym_id) == u32::MAX) {
-            set_at(&mut hot_rank, sym_id, to_u32(rank));
-            profile_hot_nodes.push(sym_id);
+    let profiled = !queue.is_empty();
+    for (pos, &u) in queue.iter().enumerate() {
+        ranks[u] = queue.len() - pos;
+        reach[u] = Reach::Direct;
+    }
+    if reach[entry] != Reach::Direct {
+        reach[entry] = Reach::Direct;
+        queue.push(entry);
+    }
+
+    // A start wrapper can pass main by address. Other address-taken
+    // callbacks and their callees form a second tier only without a profile.
+    let enqueue_loads = |u: usize, kind: Reach, reach: &mut [Reach], queue: &mut CapVec<usize>| {
+        members[u].for_each_code_func_load(|sym| {
+            if let Some(v) = lookup.member_of(sym).filter(|&v| reach[v] == Reach::Unseen) {
+                reach[v] = kind;
+                with alloc = alloc { queue.push(v); }
+            }
+        });
+    };
+    let mut head = 0;
+    for kind in [Reach::Direct, Reach::Callback] {
+        if kind == Reach::Callback {
+            if profiled {
+                break;
+            }
+            for i in 0..head {
+                enqueue_loads(queue[i], kind, &mut reach, &mut queue);
+            }
+        }
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            for &target in &callees[offsets[u]..offsets[u + 1]] {
+                let v = to_idx(target);
+                if reach[v] == Reach::Unseen {
+                    reach[v] = kind;
+                    queue.push(v);
+                }
+            }
+            if kind == Reach::Direct && (u == entry || members[u].is_made_start()) {
+                enqueue_loads(u, kind, &mut reach, &mut queue);
+            }
         }
     }
-    let has_profile_hot = !profile_hot_nodes.is_empty();
+    queue.free();
+    let mut hot = CapVec::new();
+    let mut warm = CapVec::new();
+    let mut cold = CapVec::new();
+    for &raw in by_symbol {
+        let u = to_idx(raw);
+        match reach[u] {
+            Reach::Direct if profiled && ranks[u] == 0 => warm.push(raw),
+            Reach::Direct => hot.push(raw),
+            Reach::Callback => warm.push(raw),
+            Reach::Trap | Reach::Unseen => cold.push(raw),
+        }
+    }
+    reach.free();
+    for tier in [hot.as_slice(), warm.as_slice()] {
+        pack_tier_ext_tsp(tier, members, &offsets, &callees, &ranks, plan.page, incremental, &mut order);
+    }
+    warm.free();
+    hot.free();
+    ranks.free();
 
-    // 3. Direct-call reachability from `entry` (and profile hot roots when present), never
-    //    propagating through noreturn trap/panic stubs so panic formatting callees sink to Cold.
-    let mut bfs_queue: CapVec<usize> = CapVec::with_capacity(n);
-    {
-        let flags = meta.column_mut::<5>();
-        let enqueue_direct = |sym_id: usize, flags: &mut [MemberFlags], bfs_queue: &mut CapVec<usize>| {
-            if sym_id < n && !has_flag(flags, sym_id, MemberFlags::DIRECT_REACH) {
-                set_flag(flags, sym_id, MemberFlags::DIRECT_REACH);
-                bfs_queue.push(sym_id);
+    // Stack order preserves the original cold affinity walk. Roots follow
+    // hot/warm callers, then unreferenced symbols. Visit each body once.
+    if !cold.is_empty() {
+        let mut pending = CapVec::from_elem(false, n);
+        for &raw in cold.iter() {
+            pending[to_idx(raw)] = true;
+        }
+        cold.reverse();
+        let push_refs = |u: usize, root: bool, stack: &mut CapVec<u32>, pending: &[bool]| {
+            let base = stack.len();
+            for &raw in &callees[offsets[u]..offsets[u + 1]] {
+                if pending[to_idx(raw)] {
+                    with alloc = alloc { stack.push(raw); }
+                }
             }
+            let mut push = |sym| {
+                if let Some(v) = lookup.member_of(sym).filter(|&v| pending[v]) {
+                    with alloc = alloc { stack.push(to_u32(v)); }
+                }
+            };
+            if root {
+                members[u].for_each_code_func_load(&mut push);
+                members[u].for_each_relro_func_ref(&mut push);
+            } else {
+                members[u].for_each_relro_func_ref(&mut push);
+                members[u].for_each_code_func_load(&mut push);
+            }
+            stack[base..].reverse();
         };
-        enqueue_direct(entry_sym_id, flags, &mut bfs_queue);
-        for &u in profile_hot_nodes.iter() {
-            enqueue_direct(u, flags, &mut bfs_queue);
+        for &raw in order.iter().rev() {
+            push_refs(to_idx(raw), true, &mut cold, &pending);
         }
-        let mut head = 0usize;
-        while head < bfs_queue.len() {
-            let u = at_usize(&bfs_queue, head);
-            head = head.saturating_add(1);
-            let start = at_usize(&call_head, u);
-            let end = at_usize(&call_head, u.saturating_add(1));
-            if let Some(slice) = call_edges.get(start..end) {
-                for edge in slice {
-                    let v = to_idx(edge.to);
-                    if !has_flag(flags, v, MemberFlags::TRAP_STUB) || at_u32(&hot_rank, v) != u32::MAX {
-                        enqueue_direct(v, flags, &mut bfs_queue);
-                    }
-                }
-            }
-            // Start records (`_start` on Linux, `LangStart` wrapper) pass `main` via code-site `Load`.
-            if u == entry_sym_id || has_flag(flags, u, MemberFlags::IS_START) {
-                if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
-                    m.for_each_code_func_load(|target_sym| {
-                        if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::TRAP_STUB)) {
-                            enqueue_direct(v, flags, &mut bfs_queue);
-                        }
-                    });
-                }
+        while let Some(raw) = cold.pop() {
+            let u = to_idx(raw);
+            if pending[u] {
+                pending[u] = false;
+                order.push(raw);
+                push_refs(u, false, &mut cold, &pending);
             }
         }
+        pending.free();
     }
-
-    // 4. Secondary code-load reachability (non-trap callbacks taken by address in direct-reachable
-    //    code, plus their non-trap direct callees) for the Warm tier when no profile is present.
-    if !has_profile_hot {
-        let flags = meta.column_mut::<5>();
-        let mut warm_q: CapVec<usize> = CapVec::new();
-        for &u in bfs_queue.iter() {
-            if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
-                m.for_each_code_func_load(|target_sym| {
-                    if let Some(v) = find_id(target_sym) {
-                        if !has_flag(flags, v, MemberFlags::DIRECT_REACH)
-                            && !has_flag(flags, v, MemberFlags::TRAP_STUB)
-                            && !has_flag(flags, v, MemberFlags::CODE_LOAD_REACH)
-                        {
-                            set_flag(flags, v, MemberFlags::CODE_LOAD_REACH);
-                            warm_q.push(v);
-                        }
-                    }
-                });
-            }
-        }
-        let mut wh = 0usize;
-        while wh < warm_q.len() {
-            let u = at_usize(&warm_q, wh);
-            wh = wh.saturating_add(1);
-            let start = at_usize(&call_head, u);
-            let end = at_usize(&call_head, u.saturating_add(1));
-            if let Some(slice) = call_edges.get(start..end) {
-                for edge in slice {
-                    let v = to_idx(edge.to);
-                    if !has_flag(flags, v, MemberFlags::DIRECT_REACH)
-                        && !has_flag(flags, v, MemberFlags::TRAP_STUB)
-                        && !has_flag(flags, v, MemberFlags::CODE_LOAD_REACH)
-                    {
-                        set_flag(flags, v, MemberFlags::CODE_LOAD_REACH);
-                        warm_q.push(v);
-                    }
-                }
-            }
-        }
-        warm_q.free();
-    }
-
-    // 5. Canonical iterative DFS preorder (`dfs_pre`) over direct calls so equal-weight tie-breaks
-    //    in Ext-TSP preserve caller-before-first-callee locality on simple trees.
-    let mut dfs_stack: CapVec<usize> = CapVec::with_capacity(n);
-    let mut next_pre = 0u32;
-    let mut dfs_seeds: CapVec<usize> = CapVec::with_capacity(n.saturating_add(1));
-    dfs_seeds.push(entry_sym_id);
-    for &u in profile_hot_nodes.iter() {
-        dfs_seeds.push(u);
-    }
-    for u in 0..n {
-        dfs_seeds.push(u);
-    }
-    {
-        let (_, _, _, _, dfs_pre, flags) = meta.columns_mut();
-        for &seed in dfs_seeds.iter() {
-            if at_u32(dfs_pre, seed) != u32::MAX {
-                continue;
-            }
-            dfs_stack.push(seed);
-            while let Some(u) = dfs_stack.pop() {
-                if at_u32(dfs_pre, u) != u32::MAX {
-                    continue;
-                }
-                set_at(dfs_pre, u, next_pre);
-                next_pre = next_pre.saturating_add(1);
-                // Push start-wrapper loads first (so direct calls pop ahead of them), then direct calls
-                // in reverse code order so the first callee in code pops first.
-                if u == entry_sym_id || has_flag(flags, u, MemberFlags::IS_START) {
-                    if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
-                        let mut loaded: CapVec<usize> = CapVec::new();
-                        m.for_each_code_func_load(|target_sym| {
-                            if let Some(v) = find_id(target_sym).filter(|&v| at_u32(dfs_pre, v) == u32::MAX) {
-                                loaded.push(v);
-                            }
-                        });
-                        for &v in loaded.iter().rev() {
-                            dfs_stack.push(v);
-                        }
-                        loaded.free();
-                    }
-                }
-                let start = at_usize(&call_head, u);
-                let end = at_usize(&call_head, u.saturating_add(1));
-                if let Some(slice) = call_edges.get(start..end) {
-                    for edge in slice.iter().rev() {
-                        let v = to_idx(edge.to);
-                        if at_u32(dfs_pre, v) == u32::MAX {
-                            dfs_stack.push(v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 6. Partition every canonical node into Hot / Warm / Cold and assign per-node weights & ranks.
-    let mut hot_tier: CapVec<usize> = CapVec::new();
-    let mut warm_tier: CapVec<usize> = CapVec::new();
-    let mut cold_tier: CapVec<usize> = CapVec::new();
-
-    {
-        let (_, in_calls, node_weight, node_rank, dfs_pre, flags) = meta.columns_mut();
-        if has_profile_hot {
-            let h_len = profile_hot_nodes.len();
-            for (pos, &u) in profile_hot_nodes.iter().enumerate() {
-                hot_tier.push(u);
-                let w = u64::try_from(h_len.saturating_sub(pos)).unwrap_or(1).max(1);
-                set_at(node_weight, u, w.saturating_mul(w));
-                set_at(node_rank, u, to_u32(pos));
-            }
-            for u in 0..n {
-                if at_u32(&hot_rank, u) != u32::MAX {
-                    continue;
-                }
-                if has_flag(flags, u, MemberFlags::DIRECT_REACH)
-                    && !has_flag(flags, u, MemberFlags::TRAP_STUB)
-                {
-                    warm_tier.push(u);
-                    let w = 1u64.saturating_add(at_u64(in_calls, u).saturating_mul(4));
-                    set_at(node_weight, u, w);
-                    set_at(node_rank, u, at_u32(dfs_pre, u));
-                } else {
-                    cold_tier.push(u);
-                    set_at(node_rank, u, at_u32(dfs_pre, u));
-                }
-            }
-        } else {
-            for u in 0..n {
-                if has_flag(flags, u, MemberFlags::DIRECT_REACH)
-                    && !has_flag(flags, u, MemberFlags::TRAP_STUB)
-                {
-                    hot_tier.push(u);
-                    let w = 1u64.saturating_add(at_u64(in_calls, u).saturating_mul(4));
-                    set_at(node_weight, u, w);
-                    set_at(node_rank, u, at_u32(dfs_pre, u));
-                } else if has_flag(flags, u, MemberFlags::CODE_LOAD_REACH)
-                    && !has_flag(flags, u, MemberFlags::TRAP_STUB)
-                {
-                    warm_tier.push(u);
-                    let w = 1u64.saturating_add(at_u64(in_calls, u).saturating_mul(4));
-                    set_at(node_weight, u, w);
-                    set_at(node_rank, u, at_u32(dfs_pre, u));
-                } else {
-                    cold_tier.push(u);
-                    set_at(node_rank, u, at_u32(dfs_pre, u));
-                }
-            }
-            hot_tier.sort_unstable_by(|&a, &b| at_u32(dfs_pre, a).cmp(&at_u32(dfs_pre, b)).then_with(|| a.cmp(&b)));
-        }
-        warm_tier.sort_unstable_by(|&a, &b| at_u32(dfs_pre, a).cmp(&at_u32(dfs_pre, b)).then_with(|| a.cmp(&b)));
-    }
-
-    // 7. Pack Hot and Warm tiers via 16 KB-page-aware Ext-TSP / C³ greedy chain merging.
-    let mut canonical_order: CapVec<usize> = CapVec::with_capacity(n);
-    pack_tier_ext_tsp(
-        &hot_tier,
-        &meta,
-        &call_head,
-        &call_edges,
-        has_profile_hot,
-        page_cap,
-        &mut canonical_order,
-    );
-    pack_tier_ext_tsp(
-        &warm_tier,
-        &meta,
-        &call_head,
-        &call_edges,
-        false,
-        page_cap,
-        &mut canonical_order,
-    );
-
-    // 8. Emit Cold tail deterministically: first cold functions referenced by Hot/Warm (in
-    //    iterative DFS affinity order over calls/loads/relro refs), then any remaining cold
-    //    functions (e.g., data/vtable-only targets) in canonical symbol order.
-    if !cold_tier.is_empty() {
-        let flags = meta.column_mut::<5>();
-        for &u in canonical_order.iter() {
-            set_flag(flags, u, MemberFlags::EMITTED);
-        }
-        let mut cold_roots: CapVec<usize> = CapVec::with_capacity(cold_tier.len());
-        let placed_hot_warm = canonical_order.len();
-        for idx in 0..placed_hot_warm {
-            let u = at_usize(&canonical_order, idx);
-            let start = at_usize(&call_head, u);
-            let end = at_usize(&call_head, u.saturating_add(1));
-            if let Some(slice) = call_edges.get(start..end) {
-                for edge in slice {
-                    let v = to_idx(edge.to);
-                    if !has_flag(flags, v, MemberFlags::EMITTED) {
-                        cold_roots.push(v);
-                    }
-                }
-            }
-            if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
-                m.for_each_code_func_load(|target_sym| {
-                    if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::EMITTED)) {
-                        cold_roots.push(v);
-                    }
-                });
-                m.for_each_relro_func_ref(|target_sym| {
-                    if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::EMITTED)) {
-                        cold_roots.push(v);
-                    }
-                });
-            }
-        }
-        for &u in cold_tier.iter() {
-            cold_roots.push(u);
-        }
-
-        let mut cold_stack: CapVec<usize> = CapVec::with_capacity(cold_tier.len());
-        let mut scratch_refs: CapVec<usize> = CapVec::new();
-        for &root in cold_roots.iter() {
-            if has_flag(flags, root, MemberFlags::EMITTED) {
-                continue;
-            }
-            cold_stack.push(root);
-            while let Some(u) = cold_stack.pop() {
-                if has_flag(flags, u, MemberFlags::EMITTED) {
-                    continue;
-                }
-                set_flag(flags, u, MemberFlags::EMITTED);
-                canonical_order.push(u);
-                // Push relro refs and code loads first, then direct calls in reverse so direct
-                // callees pop first.
-                scratch_refs.clear();
-                if let Some(m) = members.get(to_idx(at_u32(by_symbol, u))) {
-                    m.for_each_relro_func_ref(|target_sym| {
-                        if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::EMITTED)) {
-                            scratch_refs.push(v);
-                        }
-                    });
-                    m.for_each_code_func_load(|target_sym| {
-                        if let Some(v) = find_id(target_sym).filter(|&v| !has_flag(flags, v, MemberFlags::EMITTED)) {
-                            scratch_refs.push(v);
-                        }
-                    });
-                }
-                for &v in scratch_refs.iter().rev() {
-                    cold_stack.push(v);
-                }
-                let start = at_usize(&call_head, u);
-                let end = at_usize(&call_head, u.saturating_add(1));
-                if let Some(slice) = call_edges.get(start..end) {
-                    for edge in slice.iter().rev() {
-                        let v = to_idx(edge.to);
-                        if !has_flag(flags, v, MemberFlags::EMITTED) {
-                            cold_stack.push(v);
-                        }
-                    }
-                }
-            }
-        }
-        scratch_refs.free();
-        cold_stack.free();
-        cold_roots.free();
-    }
-
-    // 9. Translate canonical symbol indices back into original `members` indices.
-    let mut order: CapVec<u32> = CapVec::with_capacity(n);
-    for &sym_id in canonical_order.iter() {
-        if let Some(&raw_idx) = by_symbol.get(sym_id) {
-            order.push(raw_idx);
-        }
-    }
-    canonical_order.free();
-    cold_tier.free();
-    warm_tier.free();
-    hot_tier.free();
-    dfs_seeds.free();
-    dfs_stack.free();
-    bfs_queue.free();
-    profile_hot_nodes.free();
-    hot_rank.free();
-    call_edges.free();
-    call_head.free();
-    meta.free();
-    sym_table.free();
+    indices.free();
+    cold.free();
+    callees.free();
+    offsets.free();
     order
 }
 
@@ -3584,8 +2538,8 @@ pub(crate) fn emit_function(
                         let Some(to) = (sites.target)(t) else {
                             return Err(ExportError::OutOfReach { from: symbol, target: t });
                         };
-                        match (call, t.space) {
-                            (true, Space::Func) => {
+                        match call {
+                            true if t.space == Space::Func => {
                                 expect(slice, x + 4, BLR, symbol, "blr")?;
                                 if let Ok(branch_word) = bl(pc + 4, to, symbol) {
                                     write32(slice, x, NOP);
@@ -3594,8 +2548,8 @@ pub(crate) fn emit_function(
                                     write32(slice, x, add_lo12(inst, to));
                                 }
                             }
-                            (true, _) => return Err(ExportError::CallOfData { from: symbol, at: reloc.at }),
-                            (false, _) => write32(slice, x, add_lo12(inst, to)),
+                            true => return Err(ExportError::CallOfData { from: symbol, at: reloc.at }),
+                            false => write32(slice, x, add_lo12(inst, to)),
                         }
                     }
                 }
@@ -3626,7 +2580,7 @@ pub(crate) fn emit_function(
                             },
                         }
                     }
-                    _ => {
+                    None | Some(_) => {
                         let is_branch = x64_is_pc32_branch(code, reloc.at);
                         if is_branch
                             && (reloc.target == OWN_RELRO
@@ -4340,7 +3294,7 @@ fn plan_a64_veneers(
     Ok(final_cursor)
 }
 
-/// `mold`-style parallel layout planner: runs parallel BOLT ordering, 256-way parallel radix ICF
+/// `mold`-style parallel layout planner: runs ExtTSP ordering, 256-way parallel radix ICF
 /// folding, 2-pass parallel prefix-sum offset assignment, const/data/fixup layout, and returns
 /// `(Laid, TextEmitPlan)` WITHOUT allocating or touching the `__text` byte buffer yet so Mach-O
 /// and ELF writers can direct-write machine code + relocations straight into the final output
@@ -4362,6 +3316,10 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
 ) -> Result<(Laid<'a, 'r>, TextEmitPlan<'id>), ExportError> using alloc: Alloc<'a> {
     let t_order = runner.now_ns();
     let n = members.len();
+    // u32::MAX is reserved for an empty lookup slot.
+    u32::try_from(n).map_err(|cause| ExportError::Integer {
+        cause, what: "function count", len: usize_to_u64(n),
+    })?;
     let page = plan.page;
     let mut stronger_alignment = false;
     let mut by_symbol = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
@@ -4395,7 +3353,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         return Err(ExportError::NoEntry { symbol: entry });
     };
     let order = LinearGuard::new(
-        bolt_order_members(members, &by_symbol, entry_member, profile, page, is_x86_64, runner),
+        order_members(members, &by_symbol, entry_member, profile, plan, incremental, is_x86_64, runner),
         move |v| v.drop_with(alloc),
     );
     times.order_ns = runner.now_ns().saturating_sub(t_order);
@@ -4610,9 +3568,10 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                     continue;
                 }
                 let needs_stub = match reloc.kind {
-                    RelocKind::Branch26 if !is_x86_64 => true,
-                    RelocKind::Pc32 if is_x86_64 && x64_is_pc32_branch(r.code(), reloc.at) => true,
-                    _ => false,
+                    RelocKind::Branch26 => !is_x86_64,
+                    RelocKind::Pc32 => is_x86_64 && x64_is_pc32_branch(r.code(), reloc.at),
+                    RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::GotPage21
+                    | RelocKind::GotPageOff12 | RelocKind::GotPc32 | RelocKind::Abs64 => false,
                 };
                 if !needs_stub {
                     continue;
@@ -4791,7 +3750,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                         };
                         fixups.push(Fixup { at, to: FixTo::Bind { import } });
                     }
-                    _ => {
+                    None | Some(_) => {
                         let base = match reloc.target {
                             OWN_CODE => at_home,
                             OWN_RELRO => own_relro,
@@ -7455,8 +6414,8 @@ fn relocate_a64_record_in_slot(
                     }
                     Space::Func | Space::Static | Space::Vtable => {
                         let to = resolve_in_image(t)?;
-                        match (is_call, t.space) {
-                            (true, Space::Func) => {
+                        match is_call {
+                            true if t.space == Space::Func => {
                                 if expect(dst, x.saturating_add(4), BLR, symbol, "blr").is_err() {
                                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                                 }
@@ -7467,8 +6426,8 @@ fn relocate_a64_record_in_slot(
                                     write32(dst, x, add_lo12(inst, to));
                                 }
                             }
-                            (true, _) => return Err(DeltaSlotRelocError::BadInstructionOrSite),
-                            (false, _) => write32(dst, x, add_lo12(inst, to)),
+                            true => return Err(DeltaSlotRelocError::BadInstructionOrSite),
+                            false => write32(dst, x, add_lo12(inst, to)),
                         }
                     }
                 }
@@ -7540,7 +6499,8 @@ mod bolt_tests {
         read as read_v2, seal,
     };
 
-    use super::{APPLE_PAGE_BYTES, Member, lay_out};
+    use super::{Member, lay_out};
+    use crate::macho::PAGE as APPLE_PAGE_BYTES;
     use crate::input::{Profile, Tier};
     use crate::{elf, macho};
 
@@ -7590,7 +6550,7 @@ mod bolt_tests {
     ) -> Vec<u8> using alloc: Alloc<'_> {
         let mut r = Emitted::new_in(alloc);
         let push_inst = |record: &mut Emitted<'_>, inst: u32| {
-            record.code.extend_from_slice(&inst.to_le_bytes());
+            with alloc = alloc { record.code.extend_from_slice(&inst.to_le_bytes()); }
         };
         push_inst(&mut r, STP_FP_LR);
         push_inst(&mut r, MOV_FP_SP);
@@ -7801,6 +6761,91 @@ mod bolt_tests {
         let count = pages.len();
         pages.free();
         count
+    }
+
+    #[test]
+    fn flat_pic_honors_a_complete_order_even_when_the_callee_is_first() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let graph = with alloc = alloc { synth_20_graph() };
+        let members = members_of(&graph, &core::array::from_fn(|i| i));
+        let hot: [Symbol; 20] = core::array::from_fn(|i| members[19 - i].symbol);
+        let profile = Profile { digest: [0; 32], hot: &hot };
+        let plan = super::Plan {
+            page: crate::flat_pic::FLAT_PIC_PAGE,
+            text_at: crate::flat_pic::ENTRY_STUB_LEN,
+            const_head: 0,
+        };
+        // Flat-PIC uses a 4 KiB page on both architectures. Pass the explicit
+        // AArch64 selection just as export_flat_pic does.
+        let mut times = crate::par::ExportLinkTimes::default();
+        let laid = with alloc = alloc {
+            super::lay_out_with_tls_par(
+                &members, &[], sym("entry"), Some(profile), plan, 0, None,
+                super::InitPlan::default(), false, &super::SequentialExportRunner, &mut times,
+            ).unwrap()
+        };
+        assert_eq!(laid.placed.len(), hot.len());
+        for (placed, &symbol) in laid.placed.iter().zip(hot.iter()) {
+            assert_eq!(placed.symbol, symbol);
+        }
+        assert_eq!(laid.entry, laid.placed[19].at);
+        with alloc = alloc { laid.free(); }
+    }
+
+    #[test]
+    fn exttsp_preserves_entry_member_indices_and_relaxed_calls() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let graph = with alloc = alloc { synth_20_graph() };
+        let members = members_of(&graph, &core::array::from_fn(|i| 19 - i));
+        let hot = [sym("hot_loop"), sym("hot_a"), sym("hot_loop"), sym("missing")];
+        let profile = Profile { digest: [0x37; 32], hot: &hot };
+        for plan in [macho::plan(), elf::plan()] {
+            let laid = lay_out(&members, &[], sym("entry"), Some(profile), plan, 0, alloc).unwrap();
+            let again = lay_out(&members, &[], sym("entry"), Some(profile), plan, 0, alloc).unwrap();
+            assert_eq!(laid.placed.as_slice(), again.placed.as_slice());
+            assert_eq!(laid.text.as_slice(), again.text.as_slice());
+            assert_eq!(laid.placed.len(), members.len());
+            assert_eq!(laid.placed_member.len(), members.len());
+            let home = |s| laid.placed.iter().find(|p| p.symbol == s).unwrap().at;
+            assert_eq!(laid.entry, home(sym("entry")));
+            assert_eq!(laid.placed[0].symbol, hot[0]);
+            assert_eq!(laid.placed[1].symbol, hot[1]);
+            // The first hot function calls a trap and has four relro references.
+            // Traverse the trap's exclusive callees before the relro targets.
+            let cold = ["cold_panic_1", "cold_err_0", "cold_err_1", "cold_vtable_0"];
+            for (i, &name) in cold.iter().enumerate() {
+                assert_eq!(laid.placed[7 + i].symbol, sym(name));
+            }
+            let end = home(hot[1]) + laid.placed[1].len;
+            assert_eq!(home(hot[0]) + laid.placed[0].len, home(hot[1]));
+            assert!(end < 2 * 1024 * 1024);
+            assert!(laid.placed.iter().skip(2).all(|p| p.at >= end));
+            let mut seen = [false; 20];
+            for (placed, &index) in laid.placed.iter().zip(laid.placed_member.iter()) {
+                let i = super::to_idx(index);
+                assert!(!seen[i]);
+                seen[i] = true;
+                assert_eq!(placed.symbol, members[i].symbol);
+                assert_eq!(placed.at % 16, 0);
+                // make_fn emits one GOT pair per call. Relaxation changes
+                // the BLR at the second relocation + 4 into a direct BL.
+                let record = members[i].record;
+                for k in 0..record.relocs() {
+                    let reloc = record.reloc(k);
+                    if reloc.kind == RelocKind::GotPageOff12 && super::calls(record.code(), reloc.at) {
+                        let pc = placed.at + u64::from(reloc.at) + 4;
+                        let target = record.target(super::to_idx(reloc.target));
+                        let word = a64::read32(&laid.text, pc - laid.text_at);
+                        assert_eq!(a64::bl_target(word, pc), Some(home(target.symbol)));
+                    }
+                }
+            }
+            assert!(seen.iter().all(|&present| present));
+            with alloc = alloc {
+                laid.free();
+                again.free();
+            }
+        }
     }
 
     #[test]

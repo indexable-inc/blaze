@@ -1,0 +1,620 @@
+//! Density-ordered C³ clustering with a byte-distance ExtTSP objective.
+//! Chain boundaries have zero affinity during clustering. Splitting a chain
+//! must pay for any locality lost inside it. All distances use caller end
+//! and callee entry, so a forward fallthrough has distance zero.
+
+use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
+use core::cmp::Ordering;
+
+const FORWARD_DIST: u64 = 4096;
+const BACKWARD_DIST: u64 = 2048;
+const PAGE_DIST: u64 = 16384;
+/// Keep a chain within one Apple Silicon page worth of code.
+pub const MAX_CHAIN_BYTES: u64 = PAGE_DIST;
+pub(crate) const MAX_CHAIN_LEN: usize = 128;
+const SPLIT_LIMIT: usize = 8;
+const END: usize = usize::MAX;
+
+/// A directed call count. Endpoints index the original function array.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallEdge {
+    pub caller: u32,
+    pub callee: u32,
+    pub weight: u64,
+}
+
+/// Fixed-point locality reward. The short-range term starts at four
+/// times the page term, with extra rewards for a cache line and adjacency.
+pub fn exttsp_edge_score(dist: u64, forward: bool, weight: u64) -> u128 {
+    let window = if forward { FORWARD_DIST } else { BACKWARD_DIST };
+    let near = window.saturating_sub(dist) * (4 * PAGE_DIST / window);
+    let line = 64u64.saturating_sub(dist) * (PAGE_DIST / 64);
+    let adjacent = if dist == 0 { 10 * PAGE_DIST } else { 0 };
+    u128::from(weight) * u128::from(adjacent + line + near + PAGE_DIST.saturating_sub(dist))
+}
+
+fn index(id: u32) -> usize {
+    usize::try_from(id).expect("function index fits usize")
+}
+
+// Stable counting passes keep even a multigraph with arbitrarily many
+// copies of a single call linear in input size. Counts saturate at u64::MAX.
+fn canonical(n: usize, edges: &[CallEdge]) -> CapVec<CallEdge> using alloc: Alloc<'_> {
+    let mut sorted = CapVec::with_capacity(edges.len());
+    for &e in edges {
+        if e.weight > 0 && e.caller != e.callee && index(e.caller) < n && index(e.callee) < n {
+            sorted.push(e);
+        }
+    }
+    if sorted.len() < 2 {
+        return sorted;
+    }
+    let mut tmp = CapVec::from_slice(&sorted);
+    let mut counts = CapVec::from_elem(0usize, n);
+    for by_caller in [false, true] {
+        let key = |e: CallEdge| index(if by_caller { e.caller } else { e.callee });
+        counts.fill(0);
+        for &e in sorted.iter() {
+            counts[key(e)] += 1;
+        }
+        let mut start = 0;
+        for count in counts.iter_mut() {
+            let len = *count;
+            *count = start;
+            start += len;
+        }
+        for &e in sorted.iter() {
+            let cursor = &mut counts[key(e)];
+            tmp[*cursor] = e;
+            *cursor += 1;
+        }
+        blaze_own::swap_linear(&mut sorted, &mut tmp);
+    }
+    counts.free();
+    tmp.free();
+    let mut len = 0usize;
+    for i in 0..sorted.len() {
+        let e = sorted[i];
+        if len > 0 && sorted[len - 1].caller == e.caller && sorted[len - 1].callee == e.callee {
+            let prev = &mut sorted[len - 1];
+            prev.weight = prev.weight.saturating_add(e.weight);
+        } else {
+            sorted[len] = e;
+            len += 1;
+        }
+    }
+    sorted.truncate(len);
+    sorted
+}
+
+fn reward(from: u64, to: u64, weight: u64) -> u128 {
+    exttsp_edge_score(from.abs_diff(to), from <= to, weight)
+}
+
+/// Score a permutation of the functions, including calls across chain boundaries.
+/// Include any alignment padding in the sizes.
+pub fn exttsp_score(sizes: &[u32], order: &[u32], edges: &[CallEdge]) -> u128 using alloc: Alloc<'_> {
+    assert_eq!(sizes.len(), order.len());
+    // At most u32::MAX bodies of u32::MAX bytes keep every end below
+    // u64::MAX, which remains available as the unvisited sentinel.
+    assert!(u32::try_from(sizes.len()).is_ok(), "function count exceeds u32");
+    let mut offsets = CapVec::from_elem(u64::MAX, sizes.len());
+    let mut cursor = 0u64;
+    for &id in order {
+        let i = index(id);
+        assert_eq!(offsets[i], u64::MAX, "duplicate function in layout");
+        offsets[i] = cursor;
+        cursor += u64::from(sizes[i]);
+    }
+    let calls = canonical(sizes.len(), edges);
+    let mut score = 0u128;
+    for e in calls.iter() {
+        let u = index(e.caller);
+        score = score.saturating_add(reward(offsets[u] + u64::from(sizes[u]), offsets[index(e.callee)], e.weight));
+    }
+    calls.free();
+    offsets.free();
+    score
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    owner: usize,
+    next: usize,
+    offset: u64,
+    rank: usize,
+    incident: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Chain {
+    head: usize,
+    len: usize,
+    bytes: u64,
+    weight: u128,
+}
+
+// The representative is always the lowest original index. At most 128
+// u64 weights and a u32 singleton or page-sized chain fit a u128 product.
+fn density(chains: &[Chain], a: usize, b: usize) -> Ordering {
+    let x = chains[a];
+    let y = chains[b];
+    (y.weight * u128::from(x.bytes.max(1)))
+        .cmp(&(x.weight * u128::from(y.bytes.max(1))))
+        .then_with(|| a.cmp(&b))
+}
+
+#[derive(Clone, Copy)]
+struct Links {
+    outgoing: usize,
+    incoming: usize,
+    cross: usize,
+}
+
+struct Graph<'a> {
+    sizes: &'a [u32],
+    edges: &'a [CallEdge],
+    nodes: &'a mut [Node],
+    chains: &'a mut [Chain],
+    links: &'a mut [Links],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Orientation {
+    Forward,
+    Reverse,
+    SplitA(usize),
+    SplitB(usize),
+}
+
+impl Graph<'_> {
+    // Bucket crossing edges by the other representative. Each crossing
+    // edge occurs exactly once in this walk, including calls into A.
+    fn neighbors(&mut self, a: usize, heads: &mut [usize], touched: &mut CapVec<usize>) using alloc: Alloc<'_> {
+        touched.clear();
+        let mut i = self.chains[a].head;
+        while i != END {
+            let mut k = self.nodes[i].incident;
+            while k != END {
+                let e = self.edges[k];
+                let (other, next) = if index(e.caller) == i {
+                    (index(e.callee), self.links[k].outgoing)
+                } else {
+                    (index(e.caller), self.links[k].incoming)
+                };
+                let b = self.nodes[other].owner;
+                if a != b && self.chains[b].weight > 0 {
+                    if heads[b] == END {
+                        touched.push(b);
+                    }
+                    self.links[k].cross = heads[b];
+                    heads[b] = k;
+                }
+                k = next;
+            }
+            i = self.nodes[i].next;
+        }
+    }
+
+    // Insert B before member rank in A. The two endpoint cuts preserve
+    // all internal distances. Rank disambiguates zero-sized members.
+    fn crossing(&self, b: usize, rank: usize, cut: u64, mut k: usize) -> u128 {
+        let position = |i: usize| {
+            let node = self.nodes[i];
+            if node.owner == b {
+                cut + node.offset
+            } else if node.rank >= rank {
+                node.offset + self.chains[b].bytes
+            } else {
+                node.offset
+            }
+        };
+        // A join spans at most 128 members with one canonical edge per
+        // directed pair. Each reward is at most 16 * PAGE_DIST * u64::MAX,
+        // so both the gain and the gain plus the split loss fit u128.
+        let mut gain = 0;
+        while k != END {
+            let e = self.edges[k];
+            let u = index(e.caller);
+            gain += reward(position(u) + u64::from(self.sizes[u]), position(index(e.callee)), e.weight);
+            k = self.links[k].cross;
+        }
+        gain
+    }
+
+    // Only internal edges straddling the cut can lose reward. Look them up
+    // directly rather than rescanning a potentially unbounded hub fan-in.
+    fn split_loss(&self, a: usize, rank: usize, inserted: u64) -> u128 {
+        let mut loss = 0;
+        let mut u = self.chains[a].head;
+        while u != END {
+            let from = self.nodes[u].offset + u64::from(self.sizes[u]);
+            let left = self.nodes[u].rank < rank;
+            let mut v = self.chains[a].head;
+            while v != END {
+                if left != (self.nodes[v].rank < rank) {
+                    let edge = self.edges.binary_search_by_key(&(u, v), |e| (index(e.caller), index(e.callee)));
+                    if let Ok(k) = edge {
+                        let weight = self.edges[k].weight;
+                        let to = self.nodes[v].offset;
+                        let (new_from, new_to) = if left { (from, to + inserted) } else { (from + inserted, to) };
+                        loss += reward(from, to, weight) - reward(new_from, new_to, weight);
+                    }
+                }
+                v = self.nodes[v].next;
+            }
+            u = self.nodes[u].next;
+        }
+        loss
+    }
+
+    fn best_join(&self, a: usize, b: usize, first: usize) -> (u128, Orientation) {
+        let mut gain = self.crossing(b, self.chains[a].len, self.chains[a].bytes, first);
+        let mut how = Orientation::Forward;
+        let reverse = self.crossing(a, self.chains[b].len, self.chains[b].bytes, first);
+        if reverse > gain {
+            gain = reverse;
+            how = Orientation::Reverse;
+        }
+        for (outer, inner) in [(a, b), (b, a)] {
+            let chain = self.chains[outer];
+            if chain.len > SPLIT_LIMIT {
+                continue;
+            }
+            let mut right = self.nodes[chain.head].next;
+            while right != END {
+                let node = self.nodes[right];
+                let cross = self.crossing(inner, node.rank, node.offset, first);
+                if cross > gain {
+                    let loss = self.split_loss(outer, node.rank, self.chains[inner].bytes);
+                    if cross > gain + loss {
+                        gain = cross - loss;
+                        how = if outer == a { Orientation::SplitA(node.rank) } else { Orientation::SplitB(node.rank) };
+                    }
+                }
+                right = node.next;
+            }
+        }
+        (gain, how)
+    }
+
+    // Splice two disjoint lists without copying any member. Retire exactly
+    // one root, then refresh ownership and offsets over the bounded result.
+    fn join(&mut self, a: usize, b: usize, how: Orientation) {
+        let (outer, inner, rank) = match how {
+            Orientation::Forward => (a, b, self.chains[a].len),
+            Orientation::Reverse => (b, a, self.chains[b].len),
+            Orientation::SplitA(r) => (a, b, r),
+            Orientation::SplitB(r) => (b, a, r),
+        };
+        let x = self.chains[outer];
+        let y = self.chains[inner];
+        let mut left = x.head;
+        for _ in 1..rank {
+            left = self.nodes[left].next;
+        }
+        let mut tail = y.head;
+        while self.nodes[tail].next != END {
+            tail = self.nodes[tail].next;
+        }
+        self.nodes[tail].next = self.nodes[left].next;
+        self.nodes[left].next = y.head;
+        let root = a.min(b);
+        self.chains[a.max(b)].len = 0;
+        self.chains[root] = Chain {
+            head: x.head,
+            len: x.len + y.len,
+            bytes: x.bytes + y.bytes,
+            weight: x.weight + y.weight,
+        };
+        let mut offset = 0;
+        let mut i = x.head;
+        for rank in 0..x.len + y.len {
+            let node = &mut self.nodes[i];
+            node.owner = root;
+            node.rank = rank;
+            node.offset = offset;
+            offset += u64::from(self.sizes[i]);
+            i = node.next;
+        }
+        debug_assert_eq!(i, END);
+    }
+}
+
+/// Return original indices in physical code order. Missing counts are zero.
+/// Function counts must fit u32. Duplicate edge counts saturate at u64::MAX.
+/// With no profile, weighted in-degree plus out-degree estimates frequency.
+/// Isolated unprofiled functions retain their original relative order.
+///
+/// Each hot function gets one turn in initial density order. At most 128
+/// such turns can visit any one member's incidence list, since chains only
+/// grow. Each split probes constant-many pairs in the sorted simple graph.
+/// Thus clustering costs O(E log V) plus O(V log V) for density ordering,
+/// with O(V + E) space. Cold functions never enter a merge.
+pub fn order_functions(sizes: &[u32], hotness: &[u64], edges: &[CallEdge]) -> CapVec<u32> using alloc: Alloc<'_> {
+    order_functions_with_cap(sizes, hotness, edges, MAX_CHAIN_BYTES)
+}
+
+/// The native writer supplies its target page size. Keep the same objective
+/// as `exttsp_score`, limiting which merges are legal on small-page targets.
+pub(crate) fn order_functions_with_cap(
+    sizes: &[u32],
+    hotness: &[u64],
+    edges: &[CallEdge],
+    page: u64,
+) -> CapVec<u32> using alloc: Alloc<'_> {
+    let page_cap = page.clamp(4096, MAX_CHAIN_BYTES);
+    let n = sizes.len();
+    let count = u32::try_from(n).expect("function count exceeds u32");
+    let calls = canonical(n, edges);
+    let profile = hotness.iter().take(n).any(|&w| w != 0);
+    let mut order = CapVec::with_capacity(n);
+    if !profile && calls.is_empty() {
+        for id in 0..count {
+            order.push(id);
+        }
+        calls.free();
+        return order;
+    }
+    let mut nodes = CapVec::with_capacity(n);
+    let mut chains = CapVec::with_capacity(n);
+    let mut links = CapVec::with_capacity(calls.len());
+    for (i, &bytes) in sizes.iter().enumerate() {
+        nodes.push(Node { owner: i, next: END, offset: 0, rank: 0, incident: END });
+        chains.push(Chain {
+            head: i,
+            len: 1,
+            bytes: u64::from(bytes),
+            weight: u128::from(hotness.get(i).copied().unwrap_or(0)),
+        });
+    }
+    for (k, e) in calls.iter().enumerate() {
+        let u = index(e.caller);
+        let v = index(e.callee);
+        links.push(Links { outgoing: nodes[u].incident, incoming: nodes[v].incident, cross: END });
+        nodes[u].incident = k;
+        nodes[v].incident = k;
+        if !profile {
+            for i in [u, v] {
+                chains[i].weight = (chains[i].weight + u128::from(e.weight)).min(u128::from(u64::MAX));
+            }
+        }
+    }
+    let mut hot = CapVec::with_capacity(n);
+    for i in 0..n {
+        if chains[i].weight > 0 {
+            hot.push(i);
+        }
+    }
+    hot.sort_unstable_by(|&a, &b| density(&chains, a, b));
+    let mut heads = CapVec::from_elem(END, n);
+    let mut touched = CapVec::new();
+    {
+        let mut graph = Graph { sizes, edges: &calls, nodes: &mut nodes, chains: &mut chains, links: &mut links };
+        for &i in hot.iter() {
+            let a = graph.nodes[i].owner;
+            let x = graph.chains[a];
+            if x.len == MAX_CHAIN_LEN || x.bytes > page_cap {
+                continue;
+            }
+            graph.neighbors(a, &mut heads, &mut touched);
+            let mut best = (0u128, END, Orientation::Forward);
+            for &b in touched.iter() {
+                let first = heads[b];
+                heads[b] = END;
+                let y = graph.chains[b];
+                if x.bytes + y.bytes > page_cap || x.len + y.len > MAX_CHAIN_LEN {
+                    continue;
+                }
+                let (gain, how) = graph.best_join(a, b, first);
+                if gain > best.0 || (gain == best.0 && (b, how) < (best.1, best.2)) {
+                    best = (gain, b, how);
+                }
+            }
+            if best.0 > 0 {
+                graph.join(a, best.1, best.2);
+            }
+        }
+    }
+    touched.free();
+    heads.free();
+    links.free();
+    calls.free();
+    hot.retain_mut(|i| chains[*i].len != 0);
+    hot.sort_unstable_by(|&a, &b| density(&chains, a, b));
+    for &root in hot.iter() {
+        let mut i = chains[root].head;
+        while i != END {
+            order.push(u32::try_from(i).expect("member in range"));
+            i = nodes[i].next;
+        }
+    }
+    for id in 0..count {
+        if chains[index(id)].weight == 0 {
+            order.push(id);
+        }
+    }
+    debug_assert_eq!(order.len(), n);
+    hot.free();
+    chains.free();
+    nodes.free();
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(caller: u32, callee: u32, weight: u64) -> CallEdge {
+        CallEdge { caller, callee, weight }
+    }
+
+    fn permutation(order: &[u32], n: usize) using alloc: Alloc<'_> {
+        assert_eq!(order.len(), n);
+        let mut sorted = CapVec::from_slice(order);
+        sorted.sort_unstable();
+        for (i, &id) in sorted.iter().enumerate() {
+            assert_eq!(index(id), i);
+        }
+        sorted.free();
+    }
+
+    #[test]
+    fn locality_rewards_adjacency_direction_and_page_reach() {
+        let score = |dist, forward| exttsp_edge_score(dist, forward, u64::MAX);
+        assert!(score(0, true) > 2 * score(1, true));
+        assert!(score(63, true) > score(64, true));
+        assert!(score(BACKWARD_DIST, true) > score(BACKWARD_DIST, false));
+        assert!(score(FORWARD_DIST, true) > score(PAGE_DIST - 1, true));
+        assert_eq!(score(PAGE_DIST - 1, false), u128::from(u64::MAX));
+        assert_eq!(score(PAGE_DIST, true), 0);
+        assert_eq!(score(u64::MAX, false), 0);
+    }
+
+    #[test]
+    fn score_uses_caller_end_and_callee_entry_in_both_directions() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // Physical ranges are 2: 0..32, 0: 32..32, 3: 32..96, 1: 96..112.
+            let sizes = [0, 16, 32, 64];
+            let order = [2, 0, 3, 1];
+            let calls = [
+                edge(2, 1, 3), edge(1, 2, 5), edge(2, 1, 4),
+                edge(2, 0, 1), edge(0, 3, u64::MAX), edge(0, 3, 1),
+                edge(0, 0, 8), edge(0, 4, 9),
+            ];
+            let expected = exttsp_edge_score(64, true, 7)
+                + exttsp_edge_score(112, false, 5)
+                + exttsp_edge_score(0, true, 1)
+                + exttsp_edge_score(0, true, u64::MAX);
+            assert_eq!(exttsp_score(&sizes, &order, &calls), expected);
+        }
+    }
+
+    #[test]
+    fn identity_dense_disconnected_and_extreme_inputs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let invalid = [edge(0, 0, 7), edge(0, 1, 0), edge(99, 2, 3), edge(1, u32::MAX, 1)];
+            for n in 0..=5 {
+                let order = order_functions(&[0; 5][..n], &[], &invalid);
+                permutation(&order, n);
+                assert_eq!(order.as_slice(), &[0, 1, 2, 3, 4][..n]);
+                order.free();
+            }
+            let mut dense = CapVec::from_slice(&invalid);
+            for u in 0..12 {
+                for v in 0..12 {
+                    dense.push(edge(u, v, u64::MAX));
+                    dense.push(edge(u, v, 1));
+                }
+            }
+            for sizes in [[0; 14], [u32::MAX; 14], [64; 14]] {
+                let order = order_functions(&sizes, &[], &dense);
+                permutation(&order, sizes.len());
+                assert_eq!(&order[12..], &[12, 13]);
+                order.free();
+            }
+            dense.free();
+            let order = order_functions(&[0, 32, 0, 32], &[1, 2, 1, 3], &[]);
+            assert_eq!(order.as_slice(), &[0, 2, 3, 1]);
+            order.free();
+        }
+    }
+
+    #[test]
+    fn static_and_profiled_paths_improve_score_and_pack_hot_code() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // A parser loop and a second independent call path interleaved
+            // with large, cold bodies. Only the profile marks node 7 cold
+            // when the rare error path is present.
+            let cold = 1024 * 1024;
+            let sizes = [256, cold, 512, cold, 128, cold, 256, cold, 256];
+            let naive = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+            let calls = [edge(0, 2, 90), edge(2, 4, 80), edge(4, 2, 15), edge(6, 8, 40), edge(2, 7, 1)];
+            for profiled in [false, true] {
+                let profile = [100, 0, 90, 0, 80, 0, 40, 0, 40];
+                let counts = if profiled { &profile[..] } else { &[] };
+                let edges = if profiled { &calls[..] } else { &calls[..4] };
+                let order = order_functions(&sizes, counts, edges);
+                permutation(&order, sizes.len());
+                assert_eq!(&order[5..], &[1, 3, 5, 7]);
+                let bytes: u64 = order[..5].iter().map(|&id| u64::from(sizes[index(id)])).sum();
+                assert!(bytes < 2 * 1024 * 1024);
+                assert!(order.windows(3).any(|w| w == [0, 2, 4]));
+                assert!(order.windows(2).any(|w| w == [6, 8]));
+                assert!(exttsp_score(&sizes, &order, edges) > exttsp_score(&sizes, &naive, edges));
+                order.free();
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_counts_and_ties_are_independent_of_input_order() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let sizes = [64; 6];
+            let mut raw = [
+                edge(2, 3, 4), edge(0, 2, 2), edge(0, 1, 5), edge(0, 2, 3),
+                edge(1, 3, 4), edge(1, 1, 90), edge(4, 77, 9), edge(5, 4, 0),
+            ];
+            let unique = [edge(0, 1, 5), edge(0, 2, 5), edge(1, 3, 4), edge(2, 3, 4)];
+            for weights in [[0; 6], [9, 8, 8, 7, 0, 0]] {
+                let expected = order_functions(&sizes, &weights, &unique);
+                let score = exttsp_score(&sizes, &expected, &unique);
+                for _ in 0..2 {
+                    for _ in 0..raw.len() {
+                        raw.rotate_left(1);
+                        let order = order_functions(&sizes, &weights, &raw);
+                        assert_eq!(order.as_slice(), expected.as_slice());
+                        assert_eq!(exttsp_score(&sizes, &order, &raw), score);
+                        order.free();
+                    }
+                    raw.reverse();
+                }
+                expected.free();
+            }
+        }
+    }
+
+    #[test]
+    fn cap_reverse_and_split_account_for_lost_adjacency() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // A colder caller moves first only if the target page can fit both.
+            for page in [4096, 8192] {
+                let order = order_functions_with_cap(&[4096, 4096], &[2, 1], &[edge(1, 0, 1)], page);
+                let expected = if page == 4096 { [0, 1] } else { [1, 0] };
+                assert_eq!(order.as_slice(), &expected);
+                order.free();
+            }
+            let half = u32::try_from(MAX_CHAIN_BYTES / 2).unwrap();
+            for extra in [0, 1] {
+                let sizes = [half, half, half + extra];
+                let order = order_functions(&sizes, &[100, 40, 1], &[edge(2, 0, 10)]);
+                // At the cap the colder caller moves in front of its callee.
+                // A single byte more leaves all three in density order.
+                let expected = if extra == 0 { [2, 0, 1] } else { [0, 1, 2] };
+                assert_eq!(order.as_slice(), &expected);
+                order.free();
+            }
+            let sizes = [64; 3];
+            for direct in [10, 100] {
+                let edges = [edge(0, 2, direct), edge(0, 1, 9), edge(1, 2, 9)];
+                let order = order_functions(&sizes, &[3, 2, 1], &edges);
+                // First merge is [0, 2]. Inserting 1 must beat both end joins.
+                if direct == 10 {
+                    assert_eq!(order.as_slice(), &[0, 1, 2]);
+                    for end_join in [[0, 2, 1], [1, 0, 2]] {
+                        assert!(exttsp_score(&sizes, &order, &edges) > exttsp_score(&sizes, &end_join, &edges));
+                    }
+                } else {
+                    assert!(order.windows(2).any(|w| w == [0, 2]));
+                }
+                order.free();
+            }
+        }
+    }
+}
