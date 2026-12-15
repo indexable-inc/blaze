@@ -25,7 +25,7 @@ use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::Hasher;
 use blaze_own::cap::Vec;
-use blaze_own::{AString, AVec, Alloc, BString, Bump};
+use blaze_own::{Alloc, Bump};
 use blaze_surface::{
     AttrKind, BuiltinAttr, BuiltinDerive, CallRole, CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem,
     DeclsBuilder, Def, DefKind, Dep, Edition, ExternCrateDecl, ExternTarget, Item, ItemDetail, ItemIndex, ItemKind,
@@ -36,7 +36,7 @@ use blaze_surface::{
 use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_toolchain};
 use blaze_surface::tool_attrs::TOOLS;
 
-use crate::guarded::{Guarded, GuardedString, GuardedVec, guard};
+use crate::guarded::{Guarded, GuardedString, GuardedVec, dedup_sorted, guard};
 
 use super::Variant;
 use super::attr_value::{AttrCall, AttrValueRefusal, attr_string, read_call};
@@ -269,26 +269,6 @@ pub const MOST_CFG_DEPTH: usize = 32;
 const WEAK_LANG_ITEMS: [&str; 3] = ["panic_impl", "eh_personality", "eh_catch_typeinfo"];
 
 const CFG_DOMAIN: &str = "blaze-scope cfg 2";
-
-// CLI callers bring their own scratch vector. Lowering uses the same walk with
-// capability-backed storage, preserving the caller's stack prefix in both cases.
-pub(crate) trait AttrStack<'t>: core::ops::DerefMut<Target = [&'t str]> {
-    fn push_attr(&mut self, attr: &'t str);
-    fn pop_attr(&mut self) -> Option<&'t str>;
-    fn rewind(&mut self, base: usize);
-}
-
-impl<'t> AttrStack<'t> for AVec<'_, &'t str> {
-    fn push_attr(&mut self, attr: &'t str) { self.push(attr) }
-    fn pop_attr(&mut self) -> Option<&'t str> { self.pop() }
-    fn rewind(&mut self, base: usize) { self.truncate(base) }
-}
-
-impl<'t> AttrStack<'t> for GuardedVec<'_, &'t str> {
-    fn push_attr(&mut self, attr: &'t str) { self.push(attr) }
-    fn pop_attr(&mut self) -> Option<&'t str> { self.pop() }
-    fn rewind(&mut self, base: usize) { self.truncate(base) }
-}
 
 impl<'s, 'a> Cfg<'s, 'a> {
     /// The configuration of `target` with `features` on.
@@ -530,17 +510,13 @@ impl<'s, 'a> Cfg<'s, 'a> {
 
     /// Reads one attribute's content (`cfg(..)`, `path = ".."`, `derive(..)`, ...) into
     /// `attrs`, a true `cfg_attr`'s attributes in its place, in order.
-    pub fn attr<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut AVec<'_, &'t str>) {
-        self.attr_with_stack(attrs, content, stack);
-    }
-
-    pub(crate) fn attr_with_stack<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut impl AttrStack<'t>) {
+    pub fn attr<'t>(&self, attrs: &mut Attrs<'t, '_>, content: &'t str, stack: &mut GuardedVec<'_, &'t str>) {
         let base = stack.len();
         let mut next = Some(content);
         loop {
             let content = match next.take() {
                 Some(it) => it,
-                None if stack.len() > base => stack.pop_attr().expect("the stack is longer than its base"),
+                None if stack.len() > base => stack.pop().expect("the stack is longer than its base"),
                 None => break,
             };
             let content = skip_attr_trivia(content);
@@ -556,20 +532,20 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     CfgEval::Val(true) => {}
                     CfgEval::Val(false) => {
                         attrs.cfg_ok = false;
-                        stack.rewind(base);
+                        stack.truncate(base);
                         break;
                     }
                     CfgEval::UnstableCfgVersion => {
                         attrs.cfg_ok = false;
                         attrs.cfg_unread += 1;
                         attrs.cfg_version_gated = true;
-                        stack.rewind(base);
+                        stack.truncate(base);
                         break;
                     }
                     CfgEval::Unread => {
                         attrs.cfg_ok = false;
                         attrs.cfg_unread += 1;
-                        stack.rewind(base);
+                        stack.truncate(base);
                         break;
                     }
                 },
@@ -594,7 +570,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                         for part in parts {
                             let part = part.trim();
                             if !part.is_empty() {
-                                stack.push_attr(part);
+                                stack.push(part);
                             }
                         }
                         stack[start..].reverse();
@@ -1553,7 +1529,7 @@ pub fn item_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, item: &Item,
         if attr.kind == AttrKind::Doc {
             continue;
         }
-        cfg.attr_with_stack(&mut attrs, strip_attr(item.text(text, attr.range)), &mut stack);
+        cfg.attr(&mut attrs, strip_attr(item.text(text, attr.range)), &mut stack);
         if !attrs.cfg_ok {
             break;
         }
@@ -1574,7 +1550,7 @@ pub fn file_attrs<'t, 'a>(cfg: &Cfg<'_, '_>, outline: &Outline<'_>, text: &'t st
         if attr.kind == AttrKind::Doc {
             continue;
         }
-        cfg.attr_with_stack(&mut attrs, strip_attr(attr.range.of(text)), &mut stack);
+        cfg.attr(&mut attrs, strip_attr(attr.range.of(text)), &mut stack);
         if !attrs.cfg_ok {
             break;
         }
@@ -1731,16 +1707,16 @@ fn path_tokens<'t, 'a>(text: &'t str) -> Option<Guarded<'a, Vec<PTok<'t>>>> usin
 
 /// The path of `segments` as written (`abs` for a leading `::`) in the crate `krate`, its first
 /// segment written by no expansion ([`to_path_marked`] with no mark).
-pub fn to_path<'t, 'a>(abs: bool, segments: &[&'t str], krate: CrateItemKey, alloc: Alloc<'a>) -> Path<'a, &'t str> {
+pub fn to_path<'t>(abs: bool, segments: &[&'t str], krate: CrateItemKey, alloc: Alloc<'_>) -> Path<&'t str> {
     to_path_marked(abs, segments, None, krate, alloc)
 }
 
 /// The path of `segments` as written in the crate `krate`; `first_mark` is the mark of its first
 /// segment's token in an expansion's text (token-mark-2): a `$crate` or `crate` root is read by it
 /// through the one resolver, [`crate::crate_roots::root_by_mark`].
-pub fn to_path_marked<'t, 'a>(abs: bool, segments: &[&'t str], first_mark: Option<blaze_expand::origin_column::TextMark>, krate: CrateItemKey, alloc: Alloc<'a>) -> Path<'a, &'t str> {
+pub fn to_path_marked<'t>(abs: bool, segments: &[&'t str], first_mark: Option<blaze_expand::origin_column::TextMark>, krate: CrateItemKey, alloc: Alloc<'_>) -> Path<&'t str> {
     let (kind, taken) = to_path_head(abs, segments, first_mark, krate);
-    Path { kind, segments: AVec::from_slice_in(&segments[taken..], alloc) }
+    Path { kind, segments: with alloc = alloc { Vec::from_slice(&segments[taken..]) } }
 }
 
 /// The kind of the path of `segments` as written in the crate `krate`, and how many of its
@@ -1790,43 +1766,43 @@ pub fn to_fn_macro_path_head(
 }
 
 /// A simple path (`a::b`, `crate::a`, `$crate::a`, `::a`); `None` for anything else.
-pub fn parse_path<'t, 'a>(text: &'t str, krate: CrateItemKey, alloc: Alloc<'a>) -> Option<Path<'a, &'t str>> {
+pub fn parse_path<'t>(text: &'t str, krate: CrateItemKey, alloc: Alloc<'_>) -> Option<Path<&'t str>> {
     parse_path_marked(text, krate, &|_| None, alloc)
 }
 
 /// [`parse_path`] in an expansion's text: `mark_of` gives a segment's token's mark, read for the
 /// first segment ([`to_path_marked`]).
-pub fn parse_path_marked<'t, 'a>(
+pub fn parse_path_marked<'t>(
     text: &'t str,
     krate: CrateItemKey,
     mark_of: &dyn Fn(&'t str) -> Option<blaze_expand::origin_column::TextMark>,
-    alloc: Alloc<'a>,
-) -> Option<Path<'a, &'t str>> {
+    alloc: Alloc<'_>,
+) -> Option<Path<&'t str>> {
     parse_path_marked_in(text, krate, mark_of, alloc, alloc)
 }
 
 /// [`parse_path_marked`] keeping the temporary segment buffer in `scratch` and only writing the
 /// final [`Path`] into `alloc`.
-fn parse_path_marked_in<'t, 'a>(
+fn parse_path_marked_in<'t>(
     text: &'t str,
     krate: CrateItemKey,
     mark_of: &dyn Fn(&'t str) -> Option<blaze_expand::origin_column::TextMark>,
     scratch: Alloc<'_>,
-    alloc: Alloc<'a>,
-) -> Option<Path<'a, &'t str>> {
+    alloc: Alloc<'_>,
+) -> Option<Path<&'t str>> {
     parse_path_marked_with(text, krate, mark_of, false, scratch, alloc)
 }
 
 /// Like [`parse_path_marked_in`], applying `#[macro_export(local_inner_macros)]` token hygiene
 /// when `fn_macro` is true (function-like macro calls only).
-fn parse_path_marked_with<'t, 'a>(
+fn parse_path_marked_with<'t>(
     text: &'t str,
     krate: CrateItemKey,
     mark_of: &dyn Fn(&'t str) -> Option<blaze_expand::origin_column::TextMark>,
     fn_macro: bool,
     scratch: Alloc<'_>,
-    alloc: Alloc<'a>,
-) -> Option<Path<'a, &'t str>> {
+    alloc: Alloc<'_>,
+) -> Option<Path<&'t str>> {
     let mut tokens = (PLex { text, at: 0 }).peekable();
     let mut abs = false;
     let mut segments = GuardedVec::new_in(scratch);
@@ -1848,7 +1824,8 @@ fn parse_path_marked_with<'t, 'a>(
         true => to_fn_macro_path_head(abs, &segments, first_mark, krate),
         false => to_path_head(abs, &segments, first_mark, krate),
     };
-    segments.get(taken..).map(|rest| Path { kind, segments: AVec::from_slice_in(rest, alloc) })
+    let rest = segments.get(taken..)?;
+    Some(Path { kind, segments: with alloc = alloc { Vec::from_slice(rest) } })
 }
 
 /// One leaf of a `use` tree.
@@ -1856,12 +1833,12 @@ fn parse_path_marked_with<'t, 'a>(
 pub struct UseLeaf<'t, 'a> {
     /// Written with a leading `::`.
     pub abs: bool,
-    pub segments: AVec<'a, &'t str>,
+    pub segments: GuardedVec<'a, &'t str>,
     pub form: UseForm<&'t str>,
 }
 
 /// The leaves of a `use` tree, in the order written; `None` when it does not read.
-pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<AVec<'a, UseLeaf<'t, 'a>>> {
+pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<GuardedVec<'a, UseLeaf<'t, 'a>>> {
     /// One open `{ .. }`: the length of the path before it and whether that path is absolute.
     #[derive(Clone, Copy)]
     struct Group {
@@ -1870,7 +1847,7 @@ pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<AVec<'a, Us
     }
     let tokens = with alloc = alloc { path_tokens(text) }?;
     let t = tokens.0.as_slice();
-    let mut out = AVec::new_in(alloc);
+    let mut out = GuardedVec::new_in(alloc);
     let mut segments: GuardedVec<'a, &'t str> = GuardedVec::new_in(alloc);
     let mut groups: GuardedVec<'a, Group> = GuardedVec::new_in(alloc);
     let mut at = 0;
@@ -1907,7 +1884,7 @@ pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<AVec<'a, Us
                 }
                 Some(PTok::Star) => {
                     at += 1;
-                    out.push(UseLeaf { abs, segments: AVec::from_slice_in(&segments, alloc), form: UseForm::Glob });
+                    out.push(UseLeaf { abs, segments: GuardedVec::from_slice_in(&segments, alloc), form: UseForm::Glob });
                     named = false;
                     break;
                 }
@@ -1925,7 +1902,7 @@ pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<AVec<'a, Us
                 };
                 at += 1;
             }
-            let mut written = AVec::from_slice_in(&segments, alloc);
+            let mut written = GuardedVec::from_slice_in(&segments, alloc);
             let mut types_only = false;
             if written.len() > 1 && written.last() == Some(&"self") {
                 written.pop();
@@ -2005,9 +1982,9 @@ pub struct Module<'t, 'a> {
     /// The inline `mod` item it is, in `file`; `None` for a file's own items.
     pub item: Option<ItemIndex>,
     /// Where its `mod x;` children's files are.
-    pub dir: AString<'a>,
+    pub dir: GuardedString<'a>,
     /// What its children's `#[path]` is relative to.
-    pub path_dir: AString<'a>,
+    pub path_dir: GuardedString<'a>,
     pub no_implicit_prelude: bool,
     /// Its outer `#[macro_use]` or inner `#![macro_use]` (for an out-of-line module file).
     pub macro_use: bool,
@@ -2022,12 +1999,12 @@ pub enum WalkNote<'t, 'a> {
     BothFiles { at: Loc },
     /// Multiple conflicting module files exist (e.g. both `x.bl` and `x.rs`, or `x/mod.bl` and
     /// `x/mod.rs`): explicit error naming both files, neither silently chosen.
-    AmbiguousFiles { at: Loc, name: &'t str, first: AString<'a>, second: AString<'a> },
+    AmbiguousFiles { at: Loc, name: &'t str, first: GuardedString<'a>, second: GuardedString<'a> },
     /// Neither `x.rs` nor `x/mod.rs` (nor `.bl` equivalents) exists: both places, as the walk
     /// looked for them (the finding names them: blaze-cli names/module_missing.rs, rustc's E0583).
-    NeitherFile { at: Loc, name: &'t str, rs: AString<'a>, mod_rs: AString<'a> },
+    NeitherFile { at: Loc, name: &'t str, rs: GuardedString<'a>, mod_rs: GuardedString<'a> },
     /// A `#[path]` names a file the crate does not have.
-    PathFileNotFound { at: Loc, path: AString<'a> },
+    PathFileNotFound { at: Loc, path: GuardedString<'a> },
     /// More than [`MOST_MODULES`] modules: the rest are not walked.
     TooManyModules { at: Loc },
     /// A `#[path = <macro call>]` that does not read to a string: the module is not walked.
@@ -2054,13 +2031,13 @@ impl fmt::Display for WalkNote<'_, '_> {
 /// The modules of a crate, root first, each after its parent.
 #[derive(Debug)]
 pub struct Tree<'t, 'a> {
-    pub modules: AVec<'a, Module<'t, 'a>>,
+    pub modules: GuardedVec<'a, Module<'t, 'a>>,
     /// Each module's index in `modules`.
     pub by_key: HashMap<ItemKey, usize, Alloc<'a>>,
-    pub notes: AVec<'a, WalkNote<'t, 'a>>,
+    pub notes: GuardedVec<'a, WalkNote<'t, 'a>>,
     /// Files a `mod x;` may be that the crate does not have: a caller that reads them and walks
     /// again finds the modules they are.
-    pub missing: GuardedVec<'a, AString<'a>>,
+    pub missing: GuardedVec<'a, GuardedString<'a>>,
 }
 
 impl Walked for Tree<'_, '_> {
@@ -2153,7 +2130,7 @@ pub const MOST_MODULES: usize = 1_000_000;
 
 /// `part` joined onto the path `out`, `.` and `..` taken out by text alone (a part starting
 /// with `/` starts again from the root).
-fn join_into(out: &mut AString<'_>, part: &str) {
+fn join_into(out: &mut GuardedString<'_>, part: &str) {
     if part.starts_with('/') {
         out.clear();
         out.push('/');
@@ -2173,7 +2150,7 @@ fn join_into(out: &mut AString<'_>, part: &str) {
 }
 
 /// `out` without its last component (the root stays).
-pub(crate) fn pop_dir(out: &mut AString<'_>) {
+pub(crate) fn pop_dir(out: &mut GuardedString<'_>) {
     match out.rfind('/') {
         Some(0) => out.truncate(1),
         Some(at) => out.truncate(at),
@@ -2181,8 +2158,8 @@ pub(crate) fn pop_dir(out: &mut AString<'_>) {
     }
 }
 
-pub(crate) fn joined<'a>(dir: &str, parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
+pub(crate) fn joined<'a>(dir: &str, parts: &[&str], alloc: Alloc<'a>) -> GuardedString<'a> {
+    let mut out = GuardedString::new_in(alloc);
     join_into(&mut out, dir);
     for part in parts {
         join_into(&mut out, part);
@@ -2204,9 +2181,9 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
 ) -> Tree<'t, 'a> {
     let alloc = bump.alloc();
     let mut tree = Tree {
-        modules: AVec::new_in(alloc),
+        modules: GuardedVec::new_in(alloc),
         by_key: HashMap::new_in(alloc),
-        notes: AVec::new_in(alloc),
+        notes: GuardedVec::new_in(alloc),
         missing: GuardedVec::new_in(alloc),
     };
     let root_attrs = file_attrs(cfg, files.outline(root), files.text(root), alloc);
@@ -2220,7 +2197,7 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
         name: None,
         file: root,
         item: None,
-        dir: root_dir.clone_in(alloc),
+        dir: root_dir.clone(),
         path_dir: root_dir,
         no_implicit_prelude: root_attrs.no_implicit_prelude,
         macro_use: root_attrs.macro_use,
@@ -2283,7 +2260,7 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                     name: Some(name),
                     file,
                     item: Some(idx),
-                    dir: d.clone_in(alloc),
+                    dir: d.clone(),
                     path_dir: d,
                     no_implicit_prelude: attrs.no_implicit_prelude,
                     macro_use: attrs.macro_use,
@@ -2293,9 +2270,9 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
             }
             let (target, cdir, cpdir) = if let Some(p) = attrs.path {
                 let target = joined(path_dir, &[p], alloc);
-                let mut parent = target.clone_in(alloc);
+                let mut parent = target.clone();
                 pop_dir(&mut parent);
-                (target, parent.clone_in(alloc), parent)
+                (target, parent.clone(), parent)
             } else {
                 let mut bl_name = GuardedString::with_capacity_in(name.len() + 3, alloc);
                 bl_name.push_str(name);
@@ -2340,34 +2317,34 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                         tree.notes.push(WalkNote::BothFiles { at: loc });
                         tree.missing.push(a_bl);
                         tree.missing.push(b_bl);
-                        (a_rs, sub, dir.clone_in(alloc))
+                        (a_rs, sub, dir.clone())
                     }
                     (true, false, false, false) => {
                         tree.missing.push(a_rs);
                         tree.missing.push(b_bl);
                         tree.missing.push(b_rs);
-                        (a_bl, sub, dir.clone_in(alloc))
+                        (a_bl, sub, dir.clone())
                     }
                     (false, true, false, false) => {
                         tree.missing.push(a_bl);
                         tree.missing.push(b_bl);
                         tree.missing.push(b_rs);
-                        (a_rs, sub, dir.clone_in(alloc))
+                        (a_rs, sub, dir.clone())
                     }
                     (false, false, true, false) => {
                         tree.missing.push(a_bl);
                         tree.missing.push(a_rs);
                         tree.missing.push(b_rs);
-                        (b_bl, sub.clone_in(alloc), sub)
+                        (b_bl, sub.clone(), sub)
                     }
                     (false, false, false, true) => {
                         tree.missing.push(a_bl);
                         tree.missing.push(a_rs);
                         tree.missing.push(b_bl);
-                        (b_rs, sub.clone_in(alloc), sub)
+                        (b_rs, sub.clone(), sub)
                     }
                     (false, false, false, false) => {
-                        tree.notes.push(WalkNote::NeitherFile { at: loc, name, rs: a_rs.clone_in(alloc), mod_rs: b_rs.clone_in(alloc) });
+                        tree.notes.push(WalkNote::NeitherFile { at: loc, name, rs: a_rs.clone(), mod_rs: b_rs.clone() });
                         tree.missing.push(a_bl);
                         tree.missing.push(a_rs);
                         tree.missing.push(b_bl);
@@ -2377,7 +2354,7 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 }
             };
             let Some(cfile) = files.find(&target) else {
-                tree.missing.push(target.clone_in(alloc));
+                tree.missing.push(target.clone());
                 tree.notes.push(WalkNote::PathFileNotFound { at: loc, path: target });
                 continue;
             };
@@ -2536,7 +2513,7 @@ pub fn proc_macro_harness_call(krate: CrateItemKey) -> ItemKey {
     key_of(krate, root_key(krate), HARNESS_TAG, HARNESS_PATH, 0)
 }
 
-fn push_harness_entries(text: &mut BString<'_>, entries: &[ProcHarnessEntry<'_>]) {
+fn push_harness_entries(text: &mut GuardedString<'_>, entries: &[ProcHarnessEntry<'_>]) {
     for entry in entries {
         text.push_str(HARNESS_CLIENT);
         text.push_str(match entry.kind {
@@ -2552,7 +2529,7 @@ fn push_harness_entries(text: &mut BString<'_>, entries: &[ProcHarnessEntry<'_>]
 /// the link-time C-ABI accessors `__blaze_pm_decls` and `__blaze_pm_decls_len` for `entries`
 /// in order.
 pub fn proc_macro_harness_text<'a>(entries: &[ProcHarnessEntry<'a>], bump: Bump<'a>) -> &'a str {
-    let mut text = BString::new_in(bump);
+    let mut text = GuardedString::new_in(bump.alloc());
     text.push_str(HARNESS_HEAD);
     push_harness_entries(&mut text, entries);
     text.push_str("];\n");
@@ -2574,7 +2551,7 @@ pub fn proc_macro_harness_text<'a>(entries: &[ProcHarnessEntry<'a>], bump: Bump<
          \x20   ",
     );
     let _ = core::fmt::Write::write_fmt(&mut text, format_args!("{}usize\n}}\n", entries.len()));
-    text.into_bump_str()
+    bump.alloc_str(text.as_str())
 }
 
 /// The key of crate `krate`'s `_DECLS` static (D175): the static's key in the harness call's
@@ -2888,14 +2865,14 @@ pub struct MacroUseImport<'t, 'a> {
 /// One fragment lowered: a module's own text, or one call's expansion.
 #[derive(Debug)]
 pub struct Lowered<'t, 'a, 's> {
-    pub decls: DeclsBuilder<'a, &'t str>,
+    pub decls: Guarded<'a, DeclsBuilder<&'t str>>,
     pub macros: GuardedVec<'s, (ItemKey, MacroSrc<'t>)>,
     pub calls: GuardedVec<'s, (ItemKey, CallSrc<'t>)>,
-    pub enums: GuardedVec<'s, (ItemKey, AVec<'a, Variant<&'t str>>)>,
+    pub enums: GuardedVec<'s, (ItemKey, GuardedVec<'a, Variant<&'t str>>)>,
     pub impls: GuardedVec<'s, ImplSrc<'t>>,
     pub langs: GuardedVec<'s, LangSrc<'t>>,
     /// Where each of `decls.uses` is written, by index.
-    pub use_locs: AVec<'a, Loc>,
+    pub use_locs: GuardedVec<'a, Loc>,
     pub prelude: Option<PreludeImport<'t, 'a>>,
     /// The crates of `#[macro_use] extern crate x;` items, by the name written and optional allowlist.
     pub macro_use: GuardedVec<'a, MacroUseImport<'t, 'a>>,
@@ -2907,7 +2884,7 @@ pub struct Lowered<'t, 'a, 's> {
     /// not see, for the driver to make.
     pub mods_made: GuardedVec<'s, ModMade<'t>>,
     /// Each trait's and impl's members on under the cfg, in declaration order, by its key.
-    pub members: GuardedVec<'s, (ItemKey, AVec<'a, Member<'t>>)>,
+    pub members: GuardedVec<'s, (ItemKey, GuardedVec<'a, Member<'t>>)>,
     /// The tuple and unit structs: each is its own constructor's key.
     pub ctors: GuardedVec<'s, ItemKey>,
     pub notes: GuardedVec<'s, LowerNote<'t>>,
@@ -2920,7 +2897,7 @@ pub struct Lowered<'t, 'a, 's> {
 impl Lowered<'_, '_, '_> {
     /// The declarations' entries.
     pub fn entries(&self) -> usize {
-        let d = &self.decls;
+        let d = &self.decls.0;
         d.items.len() + d.mods.len() + d.uses.len() + d.extern_crates.len() + d.macro_rules.len() + d.calls.len()
     }
 }
@@ -3115,13 +3092,13 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         checked: guard(Set::new(), scratch),
         checks_sent: 0,
         out: Lowered {
-            decls: DeclsBuilder::new_in(alloc),
+            decls: guard(DeclsBuilder::new(), alloc),
             macros: GuardedVec::new_in(out_alloc),
             calls: GuardedVec::new_in(out_alloc),
             enums: GuardedVec::new_in(out_alloc),
             impls: GuardedVec::new_in(out_alloc),
             langs: GuardedVec::new_in(out_alloc),
-            use_locs: AVec::new_in(alloc),
+            use_locs: GuardedVec::new_in(alloc),
             prelude: None,
             macro_use: GuardedVec::new_in(alloc),
             texts: GuardedVec::new_in(out_alloc),
@@ -3272,7 +3249,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// so a later check of the same path in the same span reads what the first read.
     fn attr_checks(&mut self, idx: ItemIndex, at: u32, checks: &[&'t str]) {
         for &path in checks {
-            let d = &self.out.decls;
+            let d = &self.out.decls.0;
             let span = d.macro_rules.len() + d.mods.len() + d.calls.len() - self.checks_sent;
             let first = with alloc = self.scratch {
                 self.checked.0.insert((path, span))
@@ -3286,7 +3263,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             };
             let call = self.key(self.owner, "attr check", path);
             let pos = self.next_pos();
-            self.out.decls.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call });
+            with alloc = self.alloc { self.out.decls.0.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call }); }
             // No input: a check is never `Called`, so never expanded; only its place is read
             // (an error's location, blaze-cli names.rs).
             let src = CallSrc { module: self.module, owner: None, name: path, input: "", kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit: false, place: None, tokens: crate::nested_input::CallTokens::Text, answered: 0, on: None };
@@ -3302,7 +3279,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             if attr.kind == AttrKind::Doc {
                 continue;
             }
-            self.cfg.attr_with_stack(&mut attrs, strip_attr(item.text(self.text, attr.range)), &mut self.stack);
+            self.cfg.attr(&mut attrs, strip_attr(item.text(self.text, attr.range)), &mut self.stack);
             if !attrs.cfg_ok {
                 break;
             }
@@ -3347,7 +3324,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         self.marks.and_then(|marks| marks.mark_of(segment).ok().flatten())
     }
 
-    fn vis(&self, item: &Item) -> WrittenVis<Path<'a, &'t str>> {
+    fn vis(&self, item: &Item) -> WrittenVis<Path<&'t str>> {
         let path = |r| {
             parse_path_marked_in(item.text(self.text, r), self.krate, &|s| self.mark_of(s), self.scratch, self.alloc)
                 .unwrap_or_else(|| to_path(false, &[item.text(self.text, r)], self.krate, self.alloc))
@@ -3363,8 +3340,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         }
     }
 
-    fn declare(&mut self, name: &'t str, ns: Namespace, key: ItemKey, kind: DefKind, vis: WrittenVis<Path<'a, &'t str>>) {
-        self.out.decls.items.push(DeclaredItem { name, ns, def: Def { key, kind }, vis });
+    fn declare(&mut self, name: &'t str, ns: Namespace, key: ItemKey, kind: DefKind, vis: WrittenVis<Path<&'t str>>) {
+        with alloc = self.alloc { self.out.decls.0.items.push(DeclaredItem { name, ns, def: Def { key, kind }, vis }); }
     }
 
     /// The macro the function `function` exports (the Reference, "Procedural Macros"): bound
@@ -3407,7 +3384,6 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         }
         let at = item.range.start;
         let name = item.name.map(|r| unraw(item.text(text, r)));
-        let vis = self.vis(item);
         let key = self.key(self.owner, kind_tag(item.detail.kind()), name.unwrap_or(""));
         let whole = &text[item.range.start as usize..item.range.end as usize];
         // A procedural macro's function under another attribute macro (alloy-sol-macro's
@@ -3452,7 +3428,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 return false;
             };
             let pos = self.next_pos();
-            self.out.decls.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call });
+            with alloc = self.alloc { self.out.decls.0.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call }); }
             let place = self.call_in_text(idx, item, whole);
             let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
         let src = CallSrc { module: self.module, owner: None, name: path, input: whole, kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit, place, tokens, answered: 0, on: None };
@@ -3551,7 +3527,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                             });
                         }
                     }
-                    self.declare(name, Namespace::Values, key, DefKind::Other, vis);
+                    self.declare(name, Namespace::Values, key, DefKind::Other, self.vis(item));
                 }
             }
             ItemDetail::Struct => {
@@ -3561,20 +3537,20 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 if value {
                     // The constructor of a tuple or unit struct is the struct's own key, bound
                     // in the value namespace.
-                    self.declare(name, Namespace::Values, key, DefKind::Other, vis.clone());
+                    self.declare(name, Namespace::Values, key, DefKind::Other, self.vis(item));
                     self.out.ctors.push(key);
                 }
-                self.declare(name, Namespace::Types, key, DefKind::Other, vis);
+                self.declare(name, Namespace::Types, key, DefKind::Other, self.vis(item));
             }
             ItemDetail::Union | ItemDetail::TypeAlias | ItemDetail::TraitAlias => {
                 if let Some(name) = name {
-                    self.declare(name, Namespace::Types, key, DefKind::Other, vis);
+                    self.declare(name, Namespace::Types, key, DefKind::Other, self.vis(item));
                 }
             }
             ItemDetail::Enum => {
                 let Some(name) = name else { return false };
-                self.declare(name, Namespace::Types, key, DefKind::Enum, vis);
-                let mut variants = AVec::new_in(self.alloc);
+                self.declare(name, Namespace::Types, key, DefKind::Enum, self.vis(item));
+                let mut variants = GuardedVec::new_in(self.alloc);
                 let outline = self.outline;
                 for (_, v) in outline.children(Some(idx)) {
                     if !matches!(v.detail, ItemDetail::Variant { .. }) {
@@ -3599,7 +3575,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             }
             ItemDetail::Trait => {
                 if let Some(name) = name {
-                    self.declare(name, Namespace::Types, key, DefKind::Trait, vis);
+                    self.declare(name, Namespace::Types, key, DefKind::Trait, self.vis(item));
                 }
                 self.assoc(Some(idx), key);
             }
@@ -3625,7 +3601,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                         no_implicit_prelude: attrs.no_implicit_prelude,
                         loc,
                     });
-                    self.out.decls.mods.push(ChildModDecl { name, module: key, vis, macro_use: attrs.macro_use, pos });
+                    let vis = self.vis(item);
+                    with alloc = self.alloc { self.out.decls.0.mods.push(ChildModDecl { name, module: key, vis, macro_use: attrs.macro_use, pos }); }
                     return false;
                 }
                 let module = key_of(self.krate, self.module, "mod", name, 0);
@@ -3634,13 +3611,11 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     return false;
                 }
                 let pos = self.next_pos();
-                self.out.decls.mods.push(ChildModDecl {
-                    name,
-                    module,
-                    vis,
-                    macro_use: attrs.macro_use || self.walked.macro_use(module),
-                    pos,
-                });
+                let vis = self.vis(item);
+                let macro_use = attrs.macro_use || self.walked.macro_use(module);
+                with alloc = self.alloc {
+                    self.out.decls.0.mods.push(ChildModDecl { name, module, vis, macro_use, pos });
+                }
             }
             ItemDetail::Use { tree } => {
                 let Some(tree) = tree else {
@@ -3666,7 +3641,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     let pos = self.next_pos();
                     let first_mark = leaf.segments.first().and_then(|s| self.mark_of(s));
                     let path = to_path_marked(leaf.abs, &leaf.segments, first_mark, self.krate, self.alloc);
-                    self.out.decls.uses.push(UseDecl { path, leaf: leaf.form, vis: vis.clone(), pos });
+                    let vis = self.vis(item);
+                    with alloc = self.alloc { self.out.decls.0.uses.push(UseDecl { path, leaf: leaf.form, vis, pos }); }
                     let loc = self.loc(at);
                     self.out.use_locs.push(loc);
                 }
@@ -3685,9 +3661,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 } else if attrs.macro_use_all {
                     MacroUse::All
                 } else {
-                    let mut names = AVec::from_slice_in(&attrs.macro_use_names, self.alloc);
+                    let mut names = with alloc = self.alloc { Vec::from_slice(&attrs.macro_use_names) };
                     names.sort_unstable();
-                    names.dedup();
+                    dedup_sorted(&mut names);
                     MacroUse::Only(names)
                 };
                 if let ExternTarget::Dep(written) = target {
@@ -3700,7 +3676,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                         }),
                     }
                 }
-                self.out.decls.extern_crates.push(ExternCrateDecl { target, rename, vis, macro_use, pos });
+                let vis = self.vis(item);
+                with alloc = self.alloc { self.out.decls.0.extern_crates.push(ExternCrateDecl { target, rename, vis, macro_use, pos }); }
             }
             ItemDetail::ExternBlock { .. } => return true,
             ItemDetail::MacroRules { exported } => {
@@ -3725,7 +3702,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 let pos = self.next_pos();
                 let export = exported || attrs.macro_export;
                 let shapes = if attrs.builtin { MacroShapes::FN_LIKE } else { rules_shapes(body, self.edition, self.scratch) };
-                self.out.decls.macro_rules.push(MacroRulesDecl { name, def: key, pos, export, shapes });
+                with alloc = self.alloc { self.out.decls.0.macro_rules.push(MacroRulesDecl { name, def: key, pos, export, shapes }); }
                 let body = if attrs.builtin { MacroBody::BuiltinFn(attrs.builtin_name.unwrap_or(name)) } else { MacroBody::Rules(body) };
                 let src = MacroSrc { name, body, module: self.module, export, local_inner: attrs.local_inner, dollar_crate };
                 self.out.macros.push((key, src));
@@ -3771,7 +3748,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     };
                     (shapes, MacroBody::Macro2 { params, body }, dollar_crate)
                 };
-                self.declare(name, Namespace::Macros, key, DefKind::Macro(shape.as_macro2()), vis);
+                self.declare(name, Namespace::Macros, key, DefKind::Macro(shape.as_macro2()), self.vis(item));
                 let src = MacroSrc { name, body, module: self.module, export: false, local_inner: false, dollar_crate };
                 self.out.macros.push((key, src));
             }
@@ -3832,7 +3809,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             return;
         };
         let pos = self.next_pos();
-        self.out.decls.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::FnLike, pos, item: None, role: CallRole::Call });
+        with alloc = self.alloc { self.out.decls.0.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::FnLike, pos, item: None, role: CallRole::Call }); }
         let tokens = self.call_tokens(inside(item.text(text, input)), crate::nested_input::InputCut::Inside);
         let src = CallSrc {
             tokens,
@@ -3871,7 +3848,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let outline = self.outline;
         let text = self.text;
         let written_by = parent.is_none().then_some(self.owner);
-        let mut members = AVec::new_in(self.alloc);
+        let mut members = GuardedVec::new_in(self.alloc);
         for (idx, item) in outline.children(parent) {
             let attrs = self.attrs(item);
             if attrs.cfg_version_gated {
@@ -3893,7 +3870,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     continue;
                 };
                 let pos = self.next_pos();
-                self.out.decls.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call });
+                with alloc = self.alloc { self.out.decls.0.calls.push(MacroCallDecl { call, path: parsed, kind: CallShape::Attr, pos, item: Some(idx.0), role: CallRole::Call }); }
                 let place = self.call_in_text(idx, item, whole);
                 let tokens = self.call_tokens(whole, crate::nested_input::InputCut::Whole);
                 let src = CallSrc { module: self.module, owner: Some(parent_key), name: path, input: whole, kind: CallShape::Attr, loc: self.loc(at), written: self.written, depth: self.depth, implicit: false, place, tokens, answered: 0, on: None };
@@ -4017,7 +3994,7 @@ pub struct RootInput<'r, 't, 'a> {
     /// The root's `#[prelude_import]`.
     pub prelude_import: Option<&'r PreludeImport<'t, 'a>>,
     /// The root's `extern crate` items (the injected one included).
-    pub extern_crates: &'r [ExternCrateDecl<&'t str, Path<'a, &'t str>, AVec<'a, &'t str>>],
+    pub extern_crates: &'r [ExternCrateDecl<&'t str, Path<&'t str>, Vec<&'t str>>],
     /// The root's `#[macro_use] extern crate` items, in order.
     pub macro_use: &'r [MacroUseImport<'t, 'a>],
     /// Every `#[macro_export]` `macro_rules!` of the crate's text, in module order.
@@ -4068,7 +4045,7 @@ pub fn crate_root<'t, 'a>(
     plan: &RootPlan<'t, '_>,
     notes: &mut GuardedVec<'_, RootNote<'t, 'a>>,
     alloc: Alloc<'a>,
-) -> CrateRootBuilder<'a, &'t str> {
+) -> CrateRootBuilder<&'t str> {
     let attrs = input.attrs;
     let tree = input.tree;
     let root = tree.modules[0].key;
@@ -4125,79 +4102,82 @@ pub fn crate_root<'t, 'a>(
         recursion_limit: attrs.recursion_limit.and_then(Result::ok).unwrap_or(u32::from(crate::RECURSION_LIMIT)),
         prelude,
     };
-    let mut cr = CrateRootBuilder::new_in(head, alloc);
-    // The root's language features plus any edition defaults (deduplicated; the record sorts them).
-    cr.features.extend_from_slice(&attrs.features);
-    for &feat in input.default_features {
-        if !cr.features.iter().any(|&existing| existing == feat) {
-            cr.features.push(feat);
+    with alloc = alloc {
+        let mut cr = CrateRootBuilder::new(head);
+        // The root's language features plus any edition defaults (deduplicated; the record sorts them).
+        cr.features.extend_from_slice(&attrs.features);
+        for &feat in input.default_features {
+            if !cr.features.iter().any(|&existing| existing == feat) {
+                cr.features.push(feat);
+            }
         }
-    }
-    // The extern prelude: the root's non-macro `extern crate` items shadow the graph's
-    // `--extern` prelude of the same name (Reference `names.preludes.extern`), and earlier root
-    // declarations win over later ones (including the injected `std`/`core` item appended last
-    // in 2015). Carry insertion order so an in-place sort needs no global scratch allocation.
-    let mut externs = GuardedVec::with_capacity_in(input.extern_crates.len() + plan.extern_prelude.len(), alloc);
-    for e in input.extern_crates {
-        let target = match e.target {
-            ExternTarget::SelfCrate => Some(root),
-            ExternTarget::Dep(name) => plan.deps.iter().find(|d| d.name == name).map(|d| d.root),
-        };
-        let bound = match (e.target, e.rename) {
-            (_, Rename::To(name)) => Some(name),
-            (ExternTarget::Dep(name), Rename::Same) => Some(name),
-            _ => None,
-        };
-        match (target, bound) {
-            (Some(target), Some(name)) => externs.push((name, externs.len(), target)),
-            (None, _) => {
-                if let ExternTarget::Dep(name) = e.target {
-                    notes.push(RootNote::ExternCrateNotInGraph { name });
+        // The extern prelude: the root's non-macro `extern crate` items shadow the graph's
+        // `--extern` prelude of the same name (Reference `names.preludes.extern`), and earlier root
+        // declarations win over later ones (including the injected `std`/`core` item appended last
+        // in 2015). Carry insertion order so an in-place sort needs no global scratch allocation.
+        let mut externs = GuardedVec::with_capacity_in(input.extern_crates.len() + plan.extern_prelude.len(), alloc);
+        for e in input.extern_crates {
+            let target = match e.target {
+                ExternTarget::SelfCrate => Some(root),
+                ExternTarget::Dep(name) => plan.deps.iter().find(|d| d.name == name).map(|d| d.root),
+            };
+            let bound = match e.rename {
+                Rename::To(name) => Some(name),
+                Rename::Same => match e.target {
+                    ExternTarget::Dep(name) => Some(name),
+                    ExternTarget::SelfCrate => None,
+                },
+                Rename::Underscore => None,
+            };
+            match (target, bound) {
+                (Some(target), Some(name)) => externs.push((name, externs.len(), target)),
+                (None, _) => {
+                    if let ExternTarget::Dep(name) = e.target {
+                        notes.push(RootNote::ExternCrateNotInGraph { name });
+                    }
+                }
+                (Some(_), None) => {}
+            }
+        }
+        for &(name, target) in &plan.extern_prelude {
+            externs.push((name, externs.len(), target));
+        }
+        externs.sort_unstable_by_key(|&(name, order, _)| (name, order));
+        externs.dedup_by_key(|it| it.0);
+        cr.extern_prelude.extend_from_iter(externs.iter().map(|&(name, _, target)| (name, target)));
+        cr.deps.extend_from_slice(&plan.deps);
+        // The `#[macro_use]` prelude: the injected crate's, then the root's `#[macro_use] extern
+        // crate` items in order.
+        if let Some(injected) = plan.macro_use {
+            cr.macro_use.push(MacroUseCrate::all(injected));
+        }
+        for entry in input.macro_use {
+            match plan.deps.iter().find(|d| d.name == entry.name) {
+                Some(d) => {
+                    let only = entry.only.as_ref().map(|names| Vec::from_slice(names));
+                    cr.macro_use.push(MacroUseCrate { root: d.root, only });
+                }
+                None => notes.push(RootNote::MacroUseNotInGraph { name: entry.name }),
+            }
+        }
+        {
+            let mut seen = guard(Set::new(), alloc);
+            for &(name, def, shapes) in input.macro_exports {
+                if seen.0.insert(name) {
+                    cr.macro_exports.push((name, def, shapes));
+                } else {
+                    notes.push(RootNote::MacroExportedTwice { name });
                 }
             }
-            _ => {}
+            cr.macro_exports.sort_unstable();
         }
+        // The tool namespaces (`blaze` among them): the lowering's own set, the same function.
+        cr.tools.extend_from_slice(&crate_tools(attrs, alloc));
+        // The built-in attribute scope: built-in attributes only (sorted in their one home); the
+        // prelude's attribute macros (`test`, `derive`) are macros an import may shadow.
+        cr.builtin_attrs.extend_from_slice(BUILTIN_ATTRS);
+        cr
     }
-    for &(name, target) in &plan.extern_prelude {
-        externs.push((name, externs.len(), target));
-    }
-    externs.sort_unstable_by_key(|&(name, order, _)| (name, order));
-    externs.dedup_by_key(|it| it.0);
-    cr.extern_prelude.extend(externs.iter().map(|&(name, _, target)| (name, target)));
-    cr.deps.extend_from_slice(&plan.deps);
-    // The `#[macro_use]` prelude: the injected crate's, then the root's `#[macro_use] extern
-    // crate` items in order.
-    if let Some(injected) = plan.macro_use {
-        cr.macro_use.push(MacroUseCrate::all(injected));
-    }
-    for entry in input.macro_use {
-        match plan.deps.iter().find(|d| d.name == entry.name) {
-            Some(d) => {
-                let only = entry.only.as_ref().map(|names| AVec::from_slice_in(names, alloc));
-                cr.macro_use.push(MacroUseCrate { root: d.root, only });
-            }
-            None => notes.push(RootNote::MacroUseNotInGraph { name: entry.name }),
-        }
-    }
-    with alloc = alloc {
-        let mut exports = guard(Vec::new(), alloc);
-        let mut seen = guard(Set::new(), alloc);
-        for &(name, def, shapes) in input.macro_exports {
-            if seen.0.insert(name) {
-                exports.0.push((name, def, shapes));
-            } else {
-                notes.push(RootNote::MacroExportedTwice { name });
-            }
-        }
-        exports.0.sort_unstable();
-        cr.macro_exports.extend_from_slice(exports.0.as_slice());
-    }
-    // The tool namespaces (`blaze` among them): the lowering's own set, the same function.
-    cr.tools.extend_from_slice(&crate_tools(attrs, alloc));
-    // The built-in attribute scope: built-in attributes only (sorted in their one home); the
-    // prelude's attribute macros (`test`, `derive`) are macros an import may shadow.
-    cr.builtin_attrs.extend_from_slice(BUILTIN_ATTRS);
-    cr
 }
 
 /// The crate's tool namespaces: `TOOLS` (`blaze` among them) and the root's

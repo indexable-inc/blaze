@@ -807,7 +807,7 @@ fn digests_are_the_definition(what: &str, text: &str) -> Result<(), String> {
             return Err(format!("{what}: entry {at}'s digests are not the definition's"));
         }
     }
-    let parts = split_top_level(text, blaze_own::testing::heap().alloc());
+    let parts = with alloc = blaze_own::testing::heap().alloc() { split_top_level(text) };
     let mut digests = vec![ContentId([0; 32]); parts.len()];
     blaze_zir::file_items::part_digests::<SideBySide>(bytes, &parts, &mut digests);
     if !parts.iter().zip(&digests).all(|(range, digest)| {
@@ -888,7 +888,7 @@ fn defined_tokens(
 /// the file's one outline), and the parts each outlined alone and put together by `Assembled`,
 /// equal the walk of the whole file, and the parts cover the file in order.
 fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
-    let parts = split_top_level(text, blaze_own::testing::heap().alloc());
+    let parts = with alloc = blaze_own::testing::heap().alloc() { split_top_level(text) };
     let mut from = 0;
     for part in parts.iter() {
         if part.start != from || part.end < part.start {
@@ -1233,18 +1233,18 @@ fn a_type_edit_keeps_the_surface_and_a_name_edit_moves_it() {
 
 /// `text` lexed and written as a token record, every token made (an expansion's form, with no
 /// source): what `outline_token_record` reads.
-fn token_record_of(text: &str) -> AlignedIn<blaze_own::Alloc<'static>> {
-    // The test arena: blaze-expand's token record is arena-lived.
-    let arena = blaze_own::testing::arena();
-    let stream = blaze_expand::lex(text, Edition::E2024, arena.alloc()).expect("the fixture lexes");
-    let origins = vec![
-        blaze_expand::TokenOrigin::Made(blaze_expand::Transparency::Transparent);
-        stream.len()
-    ];
-    let record =
-        blaze_expand::token_record(arena, &stream, &origins, &blaze_expand::OriginMaps::NONE)
+fn token_record_of<'a>(text: &str, arena: blaze_own::Arena<'a>) -> blaze_tokens::Tokens<'a> {
+    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+
+    let alloc = arena.alloc();
+    let stream = blaze_expand::lex(text, Edition::E2024, alloc).expect("the fixture lexes");
+    let made = blaze_expand::TokenOrigin::Made(blaze_expand::Transparency::Transparent);
+    with alloc = alloc {
+        let origins = LinearGuard::new(Vec::from_elem(made, stream.len()), |v: Vec<_>| v.drop_with(alloc));
+        let record = blaze_expand::token_record(arena, &stream, &origins, &blaze_expand::OriginMaps::NONE)
             .expect("a lexed fixture makes a token record");
-    AlignedIn::copy_from(record, blaze_own::testing::heap().alloc())
+        blaze_tokens::Tokens::open(record).expect("the record opens")
+    }
 }
 
 /// Each named entry as its name and its parent's name, in order; then, for every entry, its
@@ -1265,9 +1265,9 @@ fn text_shape(text: &str) -> (Shape, bool) {
 }
 
 fn token_shape(text: &str) -> Shape {
-    let bytes = token_record_of(text);
-    let tokens = blaze_tokens::Tokens::open(&bytes).expect("the record opens");
-    let outline = with alloc = blaze_own::testing::heap().alloc() {
+    let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
+    let tokens = token_record_of(text, arena.arena());
+    let outline = with alloc = arena.arena().alloc() {
         blaze_zir::file_items::outline_token_record(tokens).expect("a whole record has an outline")
     };
     let entries = outline.entries();
@@ -1317,9 +1317,9 @@ fn a_token_outline_names_the_items_of_the_text_outline() {
 
 /// Each entry's token digest in order.
 fn token_digests(text: &str) -> Vec<ContentId> {
-    let bytes = token_record_of(text);
-    let tokens = blaze_tokens::Tokens::open(&bytes).expect("the record opens");
-    let outline = with alloc = blaze_own::testing::heap().alloc() {
+    let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
+    let tokens = token_record_of(text, arena.arena());
+    let outline = with alloc = arena.arena().alloc() {
         blaze_zir::file_items::outline_token_record(tokens).expect("a whole record has an outline")
     };
     outline.entries().iter().map(|entry| entry.digest).collect()

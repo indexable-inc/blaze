@@ -1,27 +1,69 @@
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_own::{Alloc, DropWith, replace_linear, take_option};
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
-// The teardown callback accepts any allocator borrow so the guard stays covariant in 'a.
-pub(crate) type Guarded<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+/// Keeps a value and its teardown capability together. Calling DropWith directly
+/// keeps borrows inside T covariant, which a stored fn(T) would prevent.
+pub struct Guarded<'a, T: DropWith<Alloc<'a>>> {
+    pair: Option<GuardedPair<'a, T>>,
+}
 
-pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+/// Keep the fields private outside scope. A public mutable tuple would let callers
+/// replace the allocator independently of the storage it must release.
+pub struct GuardedPair<'a, T>(pub(crate) T, pub(crate) Alloc<'a>);
+
+impl<'a, T: DropWith<Alloc<'a>>> AsRef<T> for Guarded<'a, T> {
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
-    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
-        value.drop_with(alloc);
+    Guarded { pair: Some(GuardedPair(value, alloc)) }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Drop for Guarded<'a, T> {
+    fn drop(&mut self) {
+        if let Some(GuardedPair(value, alloc)) = take_option(&mut self.pair) {
+            value.drop_with(alloc);
+        }
     }
-    LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>)))
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Deref for Guarded<'a, T> {
+    type Target = GuardedPair<'a, T>;
+
+    fn deref(&self) -> &Self::Target {
+        self.pair.as_ref().expect("live scope guard")
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Guarded<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.pair.as_mut().expect("live scope guard")
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>> + fmt::Debug> fmt::Debug for Guarded<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
 }
 
 /// Keep the first of each equal run in an already sorted vector.
 pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
+    dedup_sorted_by_key(values, |value| *value);
+}
+
+pub(crate) fn dedup_sorted_by_key<T: Copy, K: PartialEq>(values: &mut Vec<T>, mut key: impl FnMut(&T) -> K) {
     let mut kept = 0;
     for read in 0..values.len() {
         let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
+        if kept == 0 || key(&values[kept - 1]) != key(&value) {
             values[kept] = value;
             kept += 1;
         }
@@ -44,6 +86,12 @@ impl<T> Drop for GuardedVec<'_, T> {
 
 impl<'a, T> GuardedVec<'a, T> {
     #[inline]
+    pub(crate) fn from_guard(mut value: Guarded<'a, Vec<T>>) -> Self {
+        let GuardedPair(vec, alloc) = take_option(&mut value.pair).expect("live scope guard");
+        Self(vec, alloc)
+    }
+
+    #[inline]
     pub(crate) fn from_slice_in(items: &[T], alloc: Alloc<'a>) -> Self
     where
         T: Clone,
@@ -60,7 +108,7 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn reserve(&mut self, additional: usize) {
+    pub fn reserve(&mut self, additional: usize) {
         with alloc = self.1 { self.0.reserve(additional) }
     }
 
@@ -134,7 +182,7 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     #[inline]
-    pub(crate) fn push(&mut self, value: T) {
+    pub fn push(&mut self, value: T) {
         with alloc = self.1 { self.0.push(value) }
     }
 
@@ -306,7 +354,7 @@ impl<'a> GuardedString<'a> {
     }
 
     #[inline]
-    pub(crate) fn from_str_in(s: &str, alloc: Alloc<'a>) -> Self {
+    pub fn from_str_in(s: &str, alloc: Alloc<'a>) -> Self {
         let text = with alloc = alloc { String::from_str(s) };
         Self(text, alloc)
     }
@@ -314,6 +362,16 @@ impl<'a> GuardedString<'a> {
     #[inline]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.truncate(0);
     }
 
     #[inline]

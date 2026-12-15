@@ -854,7 +854,6 @@ fn control_a_wrong_answer_is_caught() {
 
 /// The reference agrees with a fixture: `name` in `ns` at `m` names `want`, with `r6` R6
 /// errors and `r8` R8 errors (oracle.rs `reference_says`).
-#[allow(clippy::too_many_arguments)]
 fn reference(w: &World, root: ItemKey, m: ItemKey, ns: Namespace, name: &'static str, want: Option<ItemKey>, r6: usize, r8: usize) {
     let got = super::oracle::reference_says(w, root, m, ns, name);
     assert_eq!(got, (want, r6, r8), "the reference: `{name}` in {ns:?}, R6 errors, R8 errors");
@@ -1230,7 +1229,9 @@ fn x1_a_block_reads_the_textual_scope_around_it() {
     let b = w.module(root, "b", V::Pub);
     w.rules(b, "far");
     let blk = w.module(b, "blk", V::Priv);
-    w.decls.get_mut(&b).expect("b's text").mods.retain(|c| c.module != blk);
+    let removed = w.d(b).mods.pop().expect("the block was just added");
+    assert_eq!(removed.module, blk);
+    assert!(matches!(removed.vis, crate::WrittenVis::Private));
     let call = w.call(blk, "far", CallShape::FnLike);
     let x = w.fun(call, "x", V::Pub);
     rule("x1", &w, &|s| names(s, blk, Namespace::Values, "x", Some(x)));

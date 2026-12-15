@@ -25,7 +25,7 @@
 
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use super::{BodyScope, BodyWorld, ImplRow, LocalHead};
 use crate::guarded::GuardedVec;
@@ -42,9 +42,9 @@ const KEY_DOMAIN: &str = "blaze-scope merged impl table 1";
 
 /// The impl rows of one body: each impl its blocks write, filed through the body's own blocks
 /// on top of the crate's finished names ([`BodyWorld`]), sorted by impl key.
-pub fn body_rows<'o>(c: &CrateNames<'_>, body: &BodyScope<'_>, alloc: Alloc<'o>) -> Result<AVec<'o, ImplRow>, ItemsRecordError> {
+pub fn body_rows<'o>(c: &CrateNames<'_>, body: &BodyScope<'_>, alloc: Alloc<'o>) -> Result<GuardedVec<'o, ImplRow>, ItemsRecordError> {
     let world = BodyWorld { krate: c, body };
-    let mut rows: AVec<'o, ImplRow> = AVec::with_capacity_in(body.solved.tables.impls.len(), alloc);
+    let mut rows: GuardedVec<'o, ImplRow> = GuardedVec::with_capacity_in(body.solved.tables.impls.len(), alloc);
     for i in body.solved.tables.impls.iter() {
         rows.push(ImplRow { key: i.key, module: i.module, filing: impl_filing(&world, c.key, c.edition, i, alloc)? });
     }

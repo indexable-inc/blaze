@@ -435,7 +435,7 @@ pub struct BodyView<'b> {
     /// sorted ascending by `loop_expr` (rules/control.rs & rules/soa_bounds.rs).
     pub for_indices_loops: &'b [ForIndicesLoop],
     /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (sorted
-    /// ascending by `ExprId`) so `Soa`/`UnmanagedSoa` virtual mutable column accessors resolve.
+    /// ascending by `ExprId`) so `Soa` virtual mutable column accessors resolve.
     pub mut_method_bases: &'b [(ExprId, Name)],
     /// `requires(...)` precondition boolean expressions checked in parameter scope and lowered to
     /// `StmtKind::Assume` at function entry.

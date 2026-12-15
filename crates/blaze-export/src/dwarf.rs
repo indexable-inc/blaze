@@ -1,11 +1,11 @@
 //! DWARF 4 line tables for linked, little-endian executables.
 
 use blaze_code::record::Symbol;
-use blaze_leb128::{read_i64, read_u64, write_i64_in, write_u64_in, LebError};
-use blaze_own::{AVec, Alloc, Bump, DropWith, LinearGuard, Vec as ArenaVec, cap::Vec};
+use blaze_leb128::{read_i64, read_u64, LebError};
+use blaze_own::{Alloc, Bump, DropWith, LinearGuard, Vec as ArenaVec, cap::Vec};
 use core::fmt;
 
-use crate::{input::Platform, layout::Placed};
+use crate::{bytes::{sleb, uleb}, input::Platform, layout::Placed};
 
 const LINE_BASE: i64 = -5;
 const LINE_RANGE: u8 = 14;
@@ -95,7 +95,7 @@ impl From<LebError> for DwarfError {
 
 // Encode directly into the public return buffer. blaze_leb128 writes into that
 // storage too, so returning a section never needs a second allocation or copy.
-fn name(out: &mut AVec<'_, u8>, text: &str) -> Result<(), DwarfError> {
+fn name(out: &mut Vec<u8>, text: &str) -> Result<(), DwarfError> using alloc: Alloc<'_> {
     if text.is_empty() || text.as_bytes().contains(&0) {
         return Err(DwarfError::Invalid("invalid DWARF path component"));
     }
@@ -105,7 +105,7 @@ fn name(out: &mut AVec<'_, u8>, text: &str) -> Result<(), DwarfError> {
 }
 
 struct Encoder<'a> {
-    bytes: AVec<'a, u8>,
+    bytes: &'a mut Vec<u8>,
     min_inst_len: u8,
     file_count: usize,
 }
@@ -115,25 +115,24 @@ impl<'a> Encoder<'a> {
         directories: &[&str],
         files: &[DebugLineFile<'_>],
         min_inst_len: u8,
-        alloc: Alloc<'a>,
-    ) -> Result<Self, DwarfError> {
+        bytes: &'a mut Vec<u8>,
+    ) -> Result<Self, DwarfError> using alloc: Alloc<'_> {
         if min_inst_len == 0 {
             return Err(DwarfError::Invalid("zero DWARF minimum instruction length"));
         }
-        let mut bytes = AVec::new_in(alloc);
         bytes.extend_from_slice(&[0, 0, 0, 0, 4, 0, 0, 0, 0, 0]);
         bytes.extend_from_slice(&[min_inst_len, 1, 1, LINE_BASE as u8, LINE_RANGE, OPCODE_BASE]);
         bytes.extend_from_slice(&STANDARD_LENGTHS);
         for dir in directories {
-            name(&mut bytes, dir)?;
+            name(bytes, dir)?;
         }
         bytes.push(0);
         for file in files {
             if file.dir_index as usize > directories.len() {
                 return Err(DwarfError::Invalid("DWARF directory index out of bounds"));
             }
-            name(&mut bytes, file.name)?;
-            write_u64_in(&mut bytes, u64::from(file.dir_index));
+            name(bytes, file.name)?;
+            uleb(bytes, u64::from(file.dir_index));
             bytes.extend_from_slice(&[0, 0]); // Modification time and file size.
         }
         bytes.push(0);
@@ -189,15 +188,15 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    fn row(&mut self, previous: DebugLineRow, row: DebugLineRow) {
-        let out = &mut self.bytes;
+    fn row(&mut self, previous: DebugLineRow, row: DebugLineRow) using alloc: Alloc<'_> {
+        let out = &mut *self.bytes;
         if row.file_idx != previous.file_idx {
             out.push(4);
-            write_u64_in(out, u64::from(row.file_idx));
+            uleb(out, u64::from(row.file_idx));
         }
         if row.column != previous.column {
             out.push(5);
-            write_u64_in(out, u64::from(row.column));
+            uleb(out, u64::from(row.column));
         }
         if row.is_stmt != previous.is_stmt {
             out.push(6);
@@ -224,14 +223,14 @@ impl<'a> Encoder<'a> {
         }
         if line_delta != 0 {
             out.push(3);
-            write_i64_in(out, line_delta);
+            sleb(out, line_delta);
         }
         self.advance_pc(pc_delta);
         self.bytes.push(1);
     }
 
-    fn advance_pc(&mut self, delta: u64) {
-        let out = &mut self.bytes;
+    fn advance_pc(&mut self, delta: u64) using alloc: Alloc<'_> {
+        let out = &mut *self.bytes;
         let min_inst_len = u64::from(self.min_inst_len);
         let operations = delta / min_inst_len;
         let remainder = delta % min_inst_len;
@@ -240,7 +239,7 @@ impl<'a> Encoder<'a> {
             out.push(8);
         } else if operations != 0 {
             out.push(2);
-            write_u64_in(out, operations);
+            uleb(out, operations);
         }
         if remainder != 0 {
             // DW_LNS_fixed_advance_pc measures bytes even on fixed-width targets.
@@ -249,77 +248,75 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn finish(mut self) -> Result<AVec<'a, u8>, DwarfError> {
+    fn finish(self) -> Result<(), DwarfError> {
         // 0xfffffff0 through 0xffffffff are reserved DWARF initial lengths.
         let unit_len = self.bytes.len() - 4;
         if unit_len >= 0xffff_fff0 {
             return Err(DwarfError::Invalid("DWARF line unit too large"));
         }
         self.bytes[..4].copy_from_slice(&(unit_len as u32).to_le_bytes());
-        Ok(self.bytes)
+        Ok(())
     }
 }
 
-pub fn encode_debug_line<'a>(
+pub fn encode_debug_line(
     program: &DebugLineProgram<'_>,
     min_inst_len: u8,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, DwarfError> {
+) -> Result<Vec<u8>, DwarfError> using alloc: Alloc<'_> {
     if program.sequences.iter().all(|sequence| sequence.rows.is_empty()) {
-        return Ok(AVec::new_in(alloc));
+        return Ok(Vec::new());
     }
-    with alloc = alloc {
-        let mut encoder = Encoder::new(program.directories, program.files, min_inst_len, alloc)?;
-        let mut order = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
-        for sequence in program.sequences {
-            encoder.sequence(sequence.start, sequence.end, 0, sequence.rows, &mut order)?;
-        }
-        encoder.finish()
+    let mut bytes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut encoder = Encoder::new(program.directories, program.files, min_inst_len, &mut bytes)?;
+    let mut order = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
+    for sequence in program.sequences {
+        encoder.sequence(sequence.start, sequence.end, 0, sequence.rows, &mut order)?;
     }
+    encoder.finish()?;
+    Ok(LinearGuard::dismiss(bytes))
 }
 
 /// Resolve functions after final placement. Folded functions share bytes, so their address uses
 /// the canonical function's lines if present, or the lowest-symbol alias with lines otherwise.
-pub fn encode_debug_line_for_layout<'a>(
+pub fn encode_debug_line_for_layout(
     info: &DebugLineInfo<'_>,
     placed: &[Placed],
     platform: Platform,
     image_base: u64,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, DwarfError> {
+) -> Result<Vec<u8>, DwarfError> using alloc: Alloc<'_> {
     if info.functions.iter().all(|function| function.rows.is_empty()) {
-        return Ok(AVec::new_in(alloc));
+        return Ok(Vec::new());
     }
-    with alloc = alloc {
-        let mut by_symbol = LinearGuard::new(Vec::from_slice(placed), move |v| v.drop_with(alloc));
-        by_symbol.sort_unstable_by_key(|item| item.symbol);
-        let mut resolved = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
-        for function in info.functions.iter().filter(|function| !function.rows.is_empty()) {
-            let i = by_symbol.binary_search_by_key(&function.symbol, |item| item.symbol)
-                .map_err(|insertion| DwarfError::MissingFunction { symbol: function.symbol, insertion })?;
-            resolved.push((by_symbol[i], function.rows));
-        }
-        resolved.sort_unstable_by_key(|(item, _)| (item.at, item.folded, item.symbol));
-        for pair in resolved.windows(2) {
-            if pair[0].0.symbol == pair[1].0.symbol {
-                return Err(DwarfError::DuplicateFunction(pair[0].0.symbol));
-            }
-        }
-        let min_inst_len = if platform.is_x86_64() { 1 } else { 4 };
-        let mut encoder = Encoder::new(info.directories, info.files, min_inst_len, alloc)?;
-        let mut order = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
-        let mut previous = None;
-        for &(item, rows) in resolved.as_slice() {
-            if previous == Some(item.at) {
-                continue;
-            }
-            previous = Some(item.at);
-            let start = image_base.checked_add(item.at).ok_or(DwarfError::Invalid("DWARF function address overflow"))?;
-            let end = start.checked_add(item.len).ok_or(DwarfError::Invalid("DWARF function end overflow"))?;
-            encoder.sequence(start, end, start, rows, &mut order)?;
-        }
-        encoder.finish()
+    let mut by_symbol = LinearGuard::new(Vec::from_slice(placed), move |v| v.drop_with(alloc));
+    by_symbol.sort_unstable_by_key(|item| item.symbol);
+    let mut resolved = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    for function in info.functions.iter().filter(|function| !function.rows.is_empty()) {
+        let i = by_symbol.binary_search_by_key(&function.symbol, |item| item.symbol)
+            .map_err(|insertion| DwarfError::MissingFunction { symbol: function.symbol, insertion })?;
+        resolved.push((by_symbol[i], function.rows));
     }
+    resolved.sort_unstable_by_key(|(item, _)| (item.at, item.folded, item.symbol));
+    for pair in resolved.windows(2) {
+        if pair[0].0.symbol == pair[1].0.symbol {
+            return Err(DwarfError::DuplicateFunction(pair[0].0.symbol));
+        }
+    }
+    let min_inst_len = if platform.is_x86_64() { 1 } else { 4 };
+    let mut bytes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut encoder = Encoder::new(info.directories, info.files, min_inst_len, &mut bytes)?;
+    let mut order = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
+    let mut previous = None;
+    for &(item, rows) in resolved.as_slice() {
+        if previous == Some(item.at) {
+            continue;
+        }
+        previous = Some(item.at);
+        let start = image_base.checked_add(item.at).ok_or(DwarfError::Invalid("DWARF function address overflow"))?;
+        let end = start.checked_add(item.len).ok_or(DwarfError::Invalid("DWARF function end overflow"))?;
+        encoder.sequence(start, end, start, rows, &mut order)?;
+    }
+    encoder.finish()?;
+    Ok(LinearGuard::dismiss(bytes))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -734,7 +731,8 @@ mod tests {
                 DebugLineSequence { start: second_start, end: second_start + 4, rows: &second_rows },
             ];
             let program = DebugLineProgram { directories: &DIRS, files: &FILES, sequences: &sequences };
-            let bytes = encode_debug_line(&program, min_inst_len, alloc).unwrap();
+            let bytes = with alloc = alloc { encode_debug_line(&program, min_inst_len).unwrap() };
+            let bytes = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
             assert_eq!(bytes[10], min_inst_len);
             let start_of_code = 10 + crate::bytes::get32(&bytes, 6) as usize;
             // `set_address`, then `prologue_end` and two known special opcodes.
@@ -771,14 +769,16 @@ mod tests {
         let rows = [row(START, 17)];
         let sequences = [DebugLineSequence { start: START, end: START + 4, rows: &rows }];
         let program = DebugLineProgram { directories: &DIRS, files: &FILES, sequences: &sequences };
-        let mut bytes = encode_debug_line(&program, 4, alloc).unwrap();
+        let bytes = with alloc = alloc { encode_debug_line(&program, 4).unwrap() };
+        let mut bytes = LinearGuard::new(bytes, move |v| v.drop_with(alloc));
         let delta_opcode = 10 + crate::bytes::get32(&bytes, 6) as usize + 11;
         assert_eq!(&bytes[delta_opcode..delta_opcode + 2], &[3, 16]);
         assert_eq!(decode_debug_line(&bytes, bump).unwrap().lookup_address(START).unwrap().line, 17);
         bytes[delta_opcode + 1] = 15;
         assert_eq!(decode_debug_line(&bytes, bump).unwrap().lookup_address(START).unwrap().line, 16);
         assert_eq!(&bytes[bytes.len() - 3..], &[0, 1, 1]);
-        bytes.truncate(bytes.len() - 3);
+        let truncated = bytes.len() - 3;
+        bytes.truncate(truncated);
         let unit_len = (bytes.len() - 4) as u32;
         bytes[..4].copy_from_slice(&unit_len.to_le_bytes());
         assert!(matches!(
@@ -791,25 +791,29 @@ mod tests {
     fn decoder_handles_extended_and_operation_index_state() {
         let frame = Frame::new(Tag::Other).unwrap();
         let bump = frame.arena().bump();
-        let mut encoder = Encoder::new(&DIRS, &FILES[..1], 4, bump.alloc()).unwrap();
-        let bytes = &mut encoder.bytes;
-        bytes[11] = 2; // Two operations per instruction.
-        bytes.extend_from_slice(&[0, 9, 2]);
-        bytes.extend_from_slice(&START.to_le_bytes());
-        bytes.extend_from_slice(&[
-            0, 10, 3, b'd', b'y', b'n', b'.', b'c', 0, 1, 0, 0, // define_file
-            4, 2,    // set_file(dynamic)
-            12, 3,   // set_isa(3)
-            0, 2, 4, 7, // set_discriminator(7)
-            7,       // set_basic_block
-            2, 1,    // advance one operation, still at START
-            1,       // copy
-            2, 1,    // next operation advances one instruction
-            19,      // special opcode: no address change, line delta +1
-            8,       // const_add_pc: 17 operations, 8 instructions
-            0, 1, 1, // end_sequence
-        ]);
-        let bytes = encoder.finish().unwrap();
+        let alloc = bump.alloc();
+        let mut bytes = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+        with alloc = alloc {
+            let encoder = Encoder::new(&DIRS, &FILES[..1], 4, &mut bytes).unwrap();
+            let bytes = &mut *encoder.bytes;
+            bytes[11] = 2; // Two operations per instruction.
+            bytes.extend_from_slice(&[0, 9, 2]);
+            bytes.extend_from_slice(&START.to_le_bytes());
+            bytes.extend_from_slice(&[
+                0, 10, 3, b'd', b'y', b'n', b'.', b'c', 0, 1, 0, 0, // define_file
+                4, 2,    // set_file(dynamic)
+                12, 3,   // set_isa(3)
+                0, 2, 4, 7, // set_discriminator(7)
+                7,       // set_basic_block
+                2, 1,    // advance one operation, still at START
+                1,       // copy
+                2, 1,    // next operation advances one instruction
+                19,      // special opcode: no address change, line delta +1
+                8,       // const_add_pc: 17 operations, 8 instructions
+                0, 1, 1, // end_sequence
+            ]);
+            encoder.finish().unwrap();
+        }
         let table = decode_debug_line(&bytes, bump).unwrap();
         let first = table.lookup_address(START + 3).unwrap();
         assert_eq!((first.address, first.directory, first.file, first.line), (START, Some("src"), "dyn.c", 1));
@@ -824,7 +828,9 @@ mod tests {
         let frame = Frame::new(Tag::Other).unwrap();
         let bump = frame.arena().bump();
         let program = DebugLineProgram { directories: &[], files: &[], sequences: &[] };
-        assert!(encode_debug_line(&program, 4, bump.alloc()).unwrap().is_empty());
+        let bytes = with alloc = bump.alloc() { encode_debug_line(&program, 4).unwrap() };
+        assert!(bytes.is_empty());
+        bytes.drop_with(bump.alloc());
         assert!(decode_debug_line(&[], bump).unwrap().lookup_address(0).is_none());
     }
 
@@ -835,7 +841,8 @@ mod tests {
         let rows = [row(0, 1), row(1 << 63, 2)];
         let sequences = [DebugLineSequence { start: 0, end: u64::MAX, rows: &rows }];
         let program = DebugLineProgram { directories: &DIRS, files: &FILES, sequences: &sequences };
-        let bytes = encode_debug_line(&program, 1, bump.alloc()).unwrap();
+        let bytes = with alloc = bump.alloc() { encode_debug_line(&program, 1).unwrap() };
+        let bytes = LinearGuard::new(bytes, move |v| v.drop_with(bump.alloc()));
         let table = decode_debug_line(&bytes, bump).unwrap();
         assert_eq!(table.lookup_address((1 << 63) - 1).unwrap().line, 1);
         assert_eq!(table.lookup_address(u64::MAX - 1).unwrap().line, 2);
@@ -857,7 +864,8 @@ mod tests {
             DebugFunctionLines { symbol: canonical, rows: &[row(0, 200)] },
         ];
         let info = DebugLineInfo { directories: &DIRS, files: &FILES, functions: &functions };
-        let bytes = encode_debug_line_for_layout(&info, &placed, Platform::MacosArm64, START, bump.alloc()).unwrap();
+        let bytes = with alloc = bump.alloc() { encode_debug_line_for_layout(&info, &placed, Platform::MacosArm64, START).unwrap() };
+        let bytes = LinearGuard::new(bytes, move |v| v.drop_with(bump.alloc()));
         let table = decode_debug_line(&bytes, bump).unwrap();
         assert_eq!(table.lookup_address(START + 32).unwrap().line, 200);
         assert!(table.lookup_address(START + 40).is_none());

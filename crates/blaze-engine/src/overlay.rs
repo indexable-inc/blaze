@@ -91,7 +91,7 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched, guard_column};
 use crate::readers::{NameKey, ReaderEdits, canonicalize, merge_readers, name_order};
 
 /// 128-bit Bloom filter over looked-up `(namespace, ident)` hashes inside a `ModNames` or
@@ -901,11 +901,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// construction), nothing else read.
     pub fn new_in(last: L, serial: Gen, plant: Plant, alloc: SharedAlloc<'a>) -> Result<Overlay<'a, L>, EngineError> {
         let mut owed_tasks: SMap<'a, Name, Planned> = BTreeMap::new_in(alloc);
-        for planned in last.owed(Alloc::from(alloc))?.iter() {
+        let cap = Alloc::from(alloc);
+        for planned in guard_column(with alloc = cap { last.owed()? }, cap).iter() {
             owed_tasks.insert(planned.name, *planned);
         }
         let mut owed_cells: SMap<'a, CellId, Gen> = BTreeMap::new_in(alloc);
-        for (cell, at) in last.owed_cells(Alloc::from(alloc))?.iter() {
+        for (cell, at) in guard_column(with alloc = cap { last.owed_cells()? }, cap).iter() {
             let id = last.cell_id(*cell).ok_or(EngineError::LastUnnamed { what: "an owed cell", by: None })?;
             owed_cells.insert(id, Gen(at.0));
         }
@@ -1063,12 +1064,18 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             return Ok(Some((Taken { facts: RowFacts::of(&row), reads, defines, from_last: false }, true)));
         }
         let Some(task) = self.last.task(&name) else { return Ok(None) };
-        if self.stale.is_empty() && self.plant == Plant::None
-            && let Some(fast) = self.last.take_row_fast(task, Alloc::from(alloc))?
-        {
+        let cap = Alloc::from(alloc);
+        let fast = if self.stale.is_empty() && self.plant == Plant::None {
+            with alloc = cap { self.last.take_row_fast(task)? }
+        } else {
+            None
+        };
+        if let Some(fast) = fast {
             let Some((facts, fast_reads, fast_defines, last_has_grown)) = fast else {
                 return Ok(None);
             };
+            let fast_reads = guard_column(fast_reads, cap);
+            let fast_defines = guard_column(fast_defines, cap);
             let mut reads = Vec::with_capacity_in(fast_reads.len(), alloc);
             reads.extend_from_slice(fast_reads.as_slice());
             let mut defines = Vec::with_capacity_in(fast_defines.len(), alloc);
@@ -1487,7 +1494,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// (engine.rs `Engine::readers_into`).
     pub fn last_readers_into(&self, id: CellId, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
         if let Some(cell) = self.last.cell(&id) {
-            for task in self.last.readers(cell, Alloc::from(self.work.alloc))?.iter() {
+            let cap = Alloc::from(self.work.alloc);
+            for task in guard_column(with alloc = cap { self.last.readers(cell)? }, cap).iter() {
                 out.push(self.name_of(*task, id.of)?);
             }
         }
@@ -1591,7 +1599,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         readers.dedup();
         if let Some(edits) = self.work.readers.edits_of(effective.id) {
             let stale = self.plant == Plant::ReadersStale;
-            merge_readers(&mut readers, edits.iter().filter(|&(_, added)| !stale || added));
+            merge_readers(&mut readers, edits.iter().filter(|&(_, added)| !stale || added), Vec::resize);
         }
         self.wake_with_mask_from_readers(delta, &readers, out);
         Ok(())
@@ -1659,9 +1667,13 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             let names = slot.take().unwrap_or_else(|| Vec::new_in(alloc));
             return Ok(TakenFile { names, standing: None });
         }
-        if let Some(task) = self.last.task(&file)
-            && let Some(members) = self.last.file_member_keys(task, Alloc::from(alloc))?
-        {
+        let cap = Alloc::from(alloc);
+        let members = match self.last.task(&file) {
+            Some(task) => with alloc = cap { self.last.file_member_keys(task)? },
+            None => None,
+        };
+        if let Some(members) = members {
+            let members = guard_column(members, cap);
             let mut standing = Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
             let mut names = Vec::with_capacity_in(members.len(), alloc);
             for &(one, key) in members.iter() {
@@ -1687,7 +1699,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         }
         let mut out: SVec<'a, Name> = Vec::new_in(alloc);
         if let Some(task) = self.last.task(&file) {
-            for one in self.last.file_tasks(task, Alloc::from(alloc))?.iter() {
+            let cap = Alloc::from(alloc);
+            for one in guard_column(with alloc = cap { self.last.file_tasks(task)? }, cap).iter() {
                 out.push(self.name_of(*one, file)?);
             }
         }

@@ -109,7 +109,7 @@ impl<'a> TextualEntryView<'a> {
     }
 
     /// Every `macro_rules!` in scope, in textual order.
-    pub fn macros(&self) -> impl Iterator<Item = (&'a str, ItemKey)> + use<'a> {
+    pub fn macros(&self) -> impl Iterator<Item = (&'a str, ItemKey)> + 'a {
         let strings = self.strings;
         self.rows.iter().map(move |row| (text_of(strings, row.name), ItemKey(row.def)))
     }
@@ -242,7 +242,7 @@ impl<'a> ModuleFileView<'a> {
     }
 
     /// The candidate paths read and found absent, sorted.
-    pub fn absent(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+    pub fn absent(&self) -> impl Iterator<Item = &'a str> + 'a {
         let strings = self.strings;
         self.absent.iter().map(move |text| text_of(strings, *text))
     }

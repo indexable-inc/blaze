@@ -37,9 +37,9 @@
 //! different values are [`KeptError::TwoValues`] (rule 21).
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::{
     atoms::{ATOM, Atoms, AtomsBuilder, AtomsError},
@@ -611,14 +611,9 @@ fn put_leb(out: &mut CapVec<u8>, value: u64) -> Result<(), KeptError> using allo
 /// [`KeptError::OutOfMemory`]): sorted here by key, so the bytes do not depend on the order the
 /// entries were made in. Two entries of one key with one value are one; with different values,
 /// [`KeptError::TwoValues`].
-pub fn write_set<'b>(entries: &mut [(CallKey, SetSource<'_>)], alloc: Alloc<'b>) -> Result<AVec<'b, u8>, KeptError> {
+pub fn write_set<'b>(entries: &mut [(CallKey, SetSource<'_>)], alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, KeptError> {
     with alloc = alloc {
-        write_set_in(
-            entries,
-            SetPlant::None,
-            |total| AVec::<u8>::try_with_capacity_in(total, alloc).map_err(oom),
-            |out: &mut AVec<'b, u8>, bytes: &[u8]| out.try_extend_from_slice(bytes).map_err(oom),
-        )
+        write_set_planted(entries, SetPlant::None)
     }
 }
 
@@ -626,22 +621,7 @@ pub fn write_set<'b>(entries: &mut [(CallKey, SetSource<'_>)], alloc: Alloc<'b>)
 pub fn write_set_planted<'b>(
     entries: &mut [(CallKey, SetSource<'_>)],
     plant: SetPlant,
-) -> Result<crate::GuardedVec<'b, u8>, KeptError> using alloc: Alloc<'b> {
-    let bytes: Guarded<'b, CapVec<u8>> = write_set_in(
-        entries,
-        plant,
-        |total| Ok(guard(CapVec::<u8>::try_with_capacity(total).map_err(oom)?, alloc)),
-        |out: &mut Guarded<'b, CapVec<u8>>, bytes: &[u8]| out.0.try_extend_from_slice(bytes).map_err(oom),
-    )?;
-    Ok(crate::GuardedVec::new(bytes))
-}
-
-fn write_set_in<'b, T>(
-    entries: &mut [(CallKey, SetSource<'_>)],
-    plant: SetPlant,
-    make: impl FnOnce(usize) -> Result<T, KeptError>,
-    put: impl Fn(&mut T, &[u8]) -> Result<(), KeptError>,
-) -> Result<T, KeptError> using alloc: Alloc<'b> {
+) -> Result<GuardedVec<'b, u8>, KeptError> using alloc: Alloc<'b> {
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut key_storage = guard(CapVec::<CallKey>::try_with_capacity(entries.len()).map_err(oom)?, alloc);
     let keys = &mut key_storage.0;
@@ -734,25 +714,26 @@ fn write_set_in<'b, T>(
     for column in &columns {
         total += column.0.len();
     }
-    let mut out = make(total)?;
-    put(&mut out, &MAGIC)?;
+    let mut storage = guard(CapVec::<u8>::try_with_capacity(total).map_err(oom)?, alloc);
+    let out = &mut storage.0;
+    out.try_extend_from_slice(&MAGIC).map_err(oom)?;
     for count in [keys.len(), atom_table.len() / ATOM, text.len(), key_first.len()] {
-        put(&mut out, &narrow(count)?.to_le_bytes())?;
+        out.try_extend_from_slice(&narrow(count)?.to_le_bytes()).map_err(oom)?;
     }
     for column in &columns {
-        put(&mut out, &narrow(column.0.len())?.to_le_bytes())?;
+        out.try_extend_from_slice(&narrow(column.0.len())?.to_le_bytes()).map_err(oom)?;
     }
     for key in keys.iter() {
-        put(&mut out, &key.0.0)?;
+        out.try_extend_from_slice(&key.0.0).map_err(oom)?;
     }
-    put(&mut out, &rows.0)?;
-    put(&mut out, atom_table)?;
-    put(&mut out, text)?;
+    out.try_extend_from_slice(&rows.0).map_err(oom)?;
+    out.try_extend_from_slice(atom_table).map_err(oom)?;
+    out.try_extend_from_slice(text).map_err(oom)?;
     for &first in key_first.iter() {
-        put(&mut out, &id_uses.0[wide(first)])?;
+        out.try_extend_from_slice(&id_uses.0[wide(first)]).map_err(oom)?;
     }
     for column in &columns {
-        put(&mut out, &column.0)?;
+        out.try_extend_from_slice(&column.0).map_err(oom)?;
     }
-    Ok(out)
+    Ok(GuardedVec::new(storage))
 }

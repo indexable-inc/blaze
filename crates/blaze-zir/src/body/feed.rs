@@ -214,7 +214,7 @@ fn run_events<'s>(
             locals: &locals,
             expansions: m.expansions(),
         };
-        let expansion = expand.expand_body(call, &mut *cfg, &mut out);
+        let expansion = with alloc = alloc { expand.expand_body(call, &mut *cfg, &mut out) };
         // The locals read the machine's text, which the expansion is appended to next.
         drop(locals);
         m.return_cfg(cfg);

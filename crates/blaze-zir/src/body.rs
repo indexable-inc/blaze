@@ -181,7 +181,7 @@ pub fn cfg_outcome(predicate: &blaze_expand::TokenStream<'_>, cfg: &mut dyn Cfg,
 /// known yet: their ranges, item-relative. Nothing else of the pass is kept.
 #[derive(Debug)]
 pub struct Need<'a> {
-    pub atoms: blaze_own::AVec<'a, Range>,
+    pub atoms: crate::Guarded<'a, Vec<Range>>,
 }
 
 /// Lowers one item's signature from its text (from its first attribute to its last token).
@@ -337,13 +337,13 @@ pub fn lower_body_with_extensions<'a, 't>(
 
 /// Owns the parser words and ranges borrowed by the feed for a folded `$crate` item.
 struct SpelledWords<'a> {
-    parser: blaze_expand::ParserWords<'a>,
+    words: blaze_expand::GuardedVec<'a, u32>,
     ranges: Guarded<'a, Vec<Range>>,
 }
 
 impl SpelledWords<'_> {
     fn item_words(&self) -> ItemWords<'_> {
-        ItemWords { words: &self.parser.words, ranges: &self.ranges }
+        ItemWords { words: &self.words, ranges: &self.ranges }
     }
 }
 
@@ -371,53 +371,45 @@ fn spelled_words<'a>(text: &str, edition: Edition) -> Option<SpelledWords<'a>> u
         return None;
     }
     let lexed = blaze_expand::lex(text, edition, alloc).ok()?;
-    let places = blaze_expand::origin_column::input_places(text, blaze_expand::origin_column::InputShape::Whole, edition, alloc).ok()?;
+    let mut places = blaze_expand::origin_column::input_places(
+        text, blaze_expand::origin_column::InputShape::Whole, edition, alloc,
+    ).ok()?;
     let tokens = lexed.tokens();
     if places.len() != tokens.len() {
         return None;
     }
     let mut folded = blaze_expand::TokenStream::new_in(alloc);
-    // Each folded token's bytes in `text`.
-    let mut spans = guard(Vec::<(u32, u32)>::with_capacity(tokens.len()), alloc);
+    // Compact places in the same order. Folding only consumes tokens, so
+    // the next output slot never overtakes the unread input.
     let mut i = 0;
     while i < tokens.len() {
         let t = tokens[i];
         if let (blaze_expand::TokenKind::Punct { char: '$', .. }, Some(next)) = (t.kind, tokens.get(i + 1)) {
             if let blaze_expand::TokenKind::Ident { raw: blaze_expand::Raw::No, .. } = next.kind {
                 if lexed.text_of(next) == "crate" && places[i].1 == places[i + 1].0 {
+                    places[folded.len()] = (places[i].0, places[i + 1].1);
                     folded.push(next.kind, "$crate", t.ctx).ok()?;
-                    spans.push((places[i].0, places[i + 1].1));
                     i += 2;
                     continue;
                 }
             }
         }
+        if folded.len() != i {
+            places[folded.len()] = places[i];
+        }
         folded.push(t.kind, lexed.text_of(&t), t.ctx).ok()?;
-        spans.push(places[i]);
         i += 1;
     }
     let pw = blaze_expand::parser_words(&folded, alloc);
     let n = pw.words.len().saturating_sub(parser::Tokens::PAD);
-    // Word `w`'s range: from the first token that leads to it (a lifetime's `'` makes no word of
-    // its own: its name's word starts at the `'`) to the end of the token that made it.
     let mut ranges = guard(Vec::<Range>::with_capacity(n), alloc);
-    let mut pending: Option<u32> = None;
-    for (t, &(start, end)) in spans.iter().enumerate() {
-        let (at, next) = (pw.word_at[t], pw.word_at[t + 1]);
-        if next == at + 1 {
-            ranges.push(Range::new(pending.take().unwrap_or(start), end));
-        } else if next == at {
-            pending = pending.or(Some(start));
-        } else {
-            // A token of more than one word: none of a lexed text's tokens is (an invisible
-            // group's, a fragment's are an expansion's only).
-            return None;
-        }
+    for source in pw.source_tokens(&folded) {
+        ranges.push(Range::new(places[source.start].0, places[source.end - 1].1));
     }
     if ranges.len() != n {
         return None;
     }
-    Some(SpelledWords { parser: pw, ranges })
+    Some(SpelledWords { words: pw.words, ranges })
 }
 
 /// Lowers one item's body: a fn's block, or a const's or static's value. An item with none

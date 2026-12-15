@@ -49,7 +49,7 @@ use blaze_hash::HashMap;
 use blaze_id::{ContentId, ItemKey};
 use crate::guarded::{GuardedVec, guard};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 use super::decide::{Seen, digest};
 use super::{Cell, CellId, Cells, FragId, Hold, ItemId, Layer, ModId, NAMESPACES, Node, Skip, Slot, Step, Value};
@@ -113,17 +113,17 @@ pub enum GroupRead {
 #[derive(Clone, Debug)]
 pub struct NameGroup<'a> {
     /// Sorted.
-    pub members: AVec<'a, ItemKey>,
+    pub members: GuardedVec<'a, ItemKey>,
     /// Sorted, each once.
-    pub reads: AVec<'a, GroupRead>,
+    pub reads: GuardedVec<'a, GroupRead>,
     /// Each member's own-text digest, in member order ([`GroupShape::own`]).
     pub own: GuardedVec<'a, ContentId>,
     /// The engine's `Done::defines`: sorted `(cell, digest)`.
-    pub defines: AVec<'a, ([u8; 16], ContentId)>,
+    pub defines: GuardedVec<'a, ([u8; 16], ContentId)>,
     /// The engine's `Done::reads`: sorted `(table, cell, digest)`; the table is the `of` the
     /// engine names by the module's (or the call's) task.
     pub cells_read: GuardedVec<'a, (ItemKey, [u8; 16], ContentId)>,
-    pub bytes: AVec<'a, u8>,
+    pub bytes: GuardedVec<'a, u8>,
     /// The record's identity: the digest of `bytes`.
     pub id: ContentId,
 }
@@ -206,10 +206,10 @@ pub fn write_groups<'a, N: crate::Name>(
     done: &HashMap<ItemKey, Resolved<'a, N>, Alloc<'a>>,
     made: &dyn Fn(ItemKey) -> Option<&'a str>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, NameGroup<'a>>, GroupsError> {
-    let mut out: AVec<'a, NameGroup<'a>> = AVec::with_capacity_in(shapes.len(), alloc);
+) -> Result<GuardedVec<'a, NameGroup<'a>>, GroupsError> {
+    let mut out: GuardedVec<'a, NameGroup<'a>> = GuardedVec::with_capacity_in(shapes.len(), alloc);
     for shape in shapes.iter() {
-        let mut reads = AVec::from_slice_in(&shape.reads, alloc);
+        let mut reads = GuardedVec::from_slice_in(&shape.reads, alloc);
         reads.extend(shape.calls.iter().map(|&call| GroupRead::Expansion {
             call,
             seen: made(call).map_or(GroupSeen::Absent, |text| GroupSeen::Digest(ContentId::of(EXPANSION_DOMAIN, text.as_bytes()))),
@@ -223,10 +223,10 @@ pub fn write_groups<'a, N: crate::Name>(
         let bytes = record(&shape.members, &shape.own, &reads, done, alloc)?;
         let id = ContentId::of(GROUP_DOMAIN, &bytes);
         out.push(NameGroup {
-            members: AVec::from_slice_in(&shape.members, alloc),
+            members: GuardedVec::from_slice_in(&shape.members, alloc),
             reads,
             own: GuardedVec::from_slice_in(&shape.own, alloc),
-            defines: AVec::from_slice_in(&shape.defines, alloc),
+            defines: GuardedVec::from_slice_in(&shape.defines, alloc),
             cells_read,
             bytes,
             id,
@@ -897,7 +897,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     }
 }
 
-fn seen_bytes(b: &mut AVec<'_, u8>, seen: GroupSeen) {
+fn seen_bytes(b: &mut GuardedVec<'_, u8>, seen: GroupSeen) {
     match seen {
         GroupSeen::Absent => b.push(0),
         GroupSeen::Speculated => b.push(1),
@@ -909,8 +909,8 @@ fn seen_bytes(b: &mut AVec<'_, u8>, seen: GroupSeen) {
 }
 
 /// The record of one group: its members (sorted), its reads (sorted) and each member's scope.
-fn record<'a, N: crate::Name>(members: &[ItemKey], own: &[ContentId], rows: &[GroupRead], done: &HashMap<ItemKey, Resolved<'a, N>, Alloc<'a>>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, GroupsError> {
-    let mut b: AVec<'a, u8> = AVec::new_in(alloc);
+fn record<'a, N: crate::Name>(members: &[ItemKey], own: &[ContentId], rows: &[GroupRead], done: &HashMap<ItemKey, Resolved<'a, N>, Alloc<'a>>, alloc: Alloc<'a>) -> Result<GuardedVec<'a, u8>, GroupsError> {
+    let mut b: GuardedVec<'a, u8> = GuardedVec::new_in(alloc);
     b.extend_from_slice(&MAGIC);
     b.extend_from_slice(&FORM.to_le_bytes());
     b.extend_from_slice(&(members.len() as u32).to_le_bytes());
@@ -948,7 +948,7 @@ fn record<'a, N: crate::Name>(members: &[ItemKey], own: &[ContentId], rows: &[Gr
         // Every member is a key of `done` (the graph's nodes are); one missing would misalign
         // the scopes [`NameGroup::scope_of`] reads.
         let Some(resolved) = done.get(k) else { return Err(GroupsError::NoScope { module: *k }) };
-        let scope = resolved.scope.write(alloc).map_err(|error| GroupsError::Scope { module: *k, error })?;
+        let scope = resolved.scope.0.write(alloc).map_err(|error| GroupsError::Scope { module: *k, error })?;
         b.extend_from_slice(&(scope.len() as u64).to_le_bytes());
         // Each scope at a 16-byte offset: read in place from a record held aligned.
         b.resize(b.len().next_multiple_of(SCOPE_ALIGN), 0);

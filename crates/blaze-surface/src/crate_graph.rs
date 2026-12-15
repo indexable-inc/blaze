@@ -650,7 +650,7 @@ impl<'a> CrateGraphView<'a> {
     }
 
     /// Every crate, in index order: each after the crates it depends on.
-    pub fn crates(&self) -> impl Iterator<Item = CrateIndex> + use<> {
+    pub fn crates(&self) -> impl Iterator<Item = CrateIndex> + 'static {
         (0..self.crates.len() as u32).map(CrateIndex)
     }
 
@@ -670,7 +670,7 @@ impl<'a> CrateGraphView<'a> {
     }
 
     /// The crate's dependencies, sorted by extern name.
-    pub fn deps(&self, of: CrateIndex) -> impl Iterator<Item = DepEdge<'a>> + use<'a> {
+    pub fn deps(&self, of: CrateIndex) -> impl Iterator<Item = DepEdge<'a>> + 'a {
         let krate = self.crates[of.at()];
         let (names, edges): (&'a [u8], &'a [EdgeRow]) = (self.names, self.edges);
         edges[krate.edges_at as usize..][..krate.edges_len as usize].iter().map(move |edge| {

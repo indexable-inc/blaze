@@ -15,7 +15,7 @@ use blaze_own::cap::{BTreeMap, Vec};
 
 use crate::engine::{Cand, K, Pass, Plan, Tok};
 use crate::loop_tokens::{is_double_colon, is_ident, is_punct, match_delim, text_slice, tok_str};
-use crate::sequences::{W_AVEC, W_IF, W_LET, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC, W_WHILE};
+use crate::sequences::{W_IF, W_LET, W_MUT, W_PUB, W_ROOT, W_STD_VEC, W_USE, W_VEC, W_WHILE};
 use crate::{Arg, Rule, Run, Span, Template};
 
 /// Maximum entries in one single-level braced `use` group analyzed without heap allocation.
@@ -100,10 +100,10 @@ fn path_is_vec(toks: &[Tok], text: &str, mut at: usize) -> bool {
     }
     let mut is_vec = false;
     while let Some(&tok) = toks.get(at).filter(|t| t.k == K::Ident) {
-        is_vec = matches!(tok.word(), W_VEC | W_AVEC | W_STD_VEC);
+        is_vec = matches!(tok.word(), W_VEC | W_STD_VEC);
         at += 1;
         if !is_double_colon(toks, at)
-            || toks.get(at + 2).is_some_and(|t| {
+            || is_vec && toks.get(at + 2).is_some_and(|t| {
                 t.k == K::Ident && tok_str(text, *t).bytes().next().is_some_and(|b| b.is_ascii_lowercase())
             })
         {

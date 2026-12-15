@@ -30,7 +30,7 @@ fn attrs_of<'t>(contents: &[&'t str], alloc: blaze_own::Alloc<'t>) -> Attrs<'t, 
     let mut attrs = Attrs::new_in(alloc);
     let mut stack = GuardedVec::new_in(alloc);
     for &c in contents {
-        cfg.attr_with_stack(&mut attrs, c, &mut stack);
+        cfg.attr(&mut attrs, c, &mut stack);
     }
     attrs
 }

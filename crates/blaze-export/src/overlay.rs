@@ -16,7 +16,7 @@ use blaze_code::a64::up;
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target};
 use blaze_ids::Hasher;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_tier::record::{FormError, RecordView, RelocKind, read as read_record};
 
 use crate::error::ExportError;
@@ -408,14 +408,13 @@ impl<'a, 'b> OverlayManifest<'a, 'b> {
 /// Encodes `entries` into a canonical, deterministic, BLAKE3-checksummed `BZOV01` binary buffer.
 ///
 /// Entries are sorted ascending by [`Symbol`] and duplicate symbols are refused.
-pub fn encode_overlay<'a>(
+pub fn encode_overlay(
     platform: Platform,
     base_binary_uuid: [u8; 16],
     base_generation: u64,
     entries: &[OverlayEntryIn<'_>],
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, OverlayCodecError> {
-    let rows = with alloc = alloc { CapVec::from_slice(entries) };
+) -> Result<CapVec<u8>, OverlayCodecError> using alloc: Alloc<'_> {
+    let rows = CapVec::from_slice(entries);
     let mut sorted = LinearGuard::new(rows, move |v| v.drop_with(alloc));
     sorted.sort_unstable_by_key(|e| e.symbol);
     if let Some(pair) = sorted.windows(2).find(|p| p[0].symbol == p[1].symbol) {
@@ -441,7 +440,7 @@ pub fn encode_overlay<'a>(
             .ok_or(OverlayCodecError::TooLarge { what: "overlay byte length" })?;
     }
 
-    let mut out = AVec::with_capacity_in(total, alloc);
+    let mut out = LinearGuard::new(CapVec::with_capacity(total), move |v| v.drop_with(alloc));
     let platform_tag: u32 = match platform {
         Platform::MacosArm64 => 0,
         Platform::LinuxArm64 => 1,
@@ -476,7 +475,7 @@ pub fn encode_overlay<'a>(
 
     let checksum = Hasher::new(OVERLAY_CHECKSUM_DOMAIN).update(out.as_slice()).finish().0;
     out.extend_from_slice(&checksum);
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Required executable slab capacity computed before mapping W^X memory.

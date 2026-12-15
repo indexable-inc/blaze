@@ -20,7 +20,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::PointerChasingCollection,
     name: "pointer-chasing-collection",
     lint: "pointer_chasing_collection",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -42,12 +42,9 @@ pub(crate) const RULE: Module = Module {
 const LINKED_LIST: u8 = 0;
 const VEC_BOX_DYN: u8 = 1;
 
-const VEC_CONTAINERS: [&str; 8] = [
+const VEC_CONTAINERS: [&str; 5] = [
     "Vec",
-    "AVec",
     "StdVec",
-    "UnmanagedVec",
-    "FrameVec",
     "SVec",
     "VecDeque",
     "ADeque",
@@ -95,7 +92,7 @@ fn linked_list_span(view: &View<'_, '_>, i: usize) -> crate::Span {
 }
 
 /// When `Box` at `i` is `Box<dyn ...>` (or `Box<(dyn ...)>`) directly as an element type of a
-/// `Vec`/`AVec`/`VecDeque` (e.g. `Vec<Box<dyn Trait>>` or `AVec<'a, Box<dyn Trait>>`), returns
+/// `Vec`/`VecDeque` or another sequential buffer, returns
 /// the span of the enclosing `Vec<Box<dyn ...>>`.
 fn vec_box_dyn_span(view: &View<'_, '_>, i: usize) -> Option<crate::Span> {
     if !view.punct(i + 1, b'<') {
@@ -111,7 +108,7 @@ fn vec_box_dyn_span(view: &View<'_, '_>, i: usize) -> Option<crate::Span> {
     if cur >= 2 && view.colons(cur - 2) {
         cur -= 2;
     }
-    // Skip any leading lifetime generic arguments on the outer container (`AVec<'a, Box<dyn T>>`).
+    // Skip any leading lifetime generic arguments on the outer container (`SVec<'a, Box<dyn T>>`).
     // Bounded: `cur` strictly decreases by 2 each step.
     while cur >= 2 && view.punct(cur - 1, b',') && view.kind(cur - 2) == Some(K::Life) {
         cur -= 2;
@@ -186,8 +183,8 @@ mod tests {
                 == [("vec-box-dyn", "std::vec::Vec<std::boxed::Box<dyn Send + Sync + 'static>>")]
         );
         assert!(
-            found(R, "struct S<'a> { h: AVec<'a, Box<dyn Pass>> }", FILE)
-                == [("vec-box-dyn", "AVec<'a, Box<dyn Pass>>")]
+            found(R, "struct S<'a> { h: SVec<'a, Box<dyn Pass>> }", FILE)
+                == [("vec-box-dyn", "SVec<'a, Box<dyn Pass>>")]
         );
         assert!(
             found(R, "fn f() { let _ = Vec::<Box<dyn Fn()>>::new(); }", FILE)

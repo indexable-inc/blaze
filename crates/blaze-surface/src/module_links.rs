@@ -54,7 +54,8 @@ use core::fmt;
 
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith};
 
 use crate::scratch::{ScratchVec, scratch_map};
 
@@ -216,21 +217,30 @@ struct GlobRow {
 }
 
 /// One table of one module, as its writer fills it: [`LinksBuilder::write`] writes the
-/// `ModuleLinks` record. Names are borrowed for `'n`; rows are kept in `'a`.
-pub struct LinksBuilder<'n, 'a> {
+/// `ModuleLinks` record. Names are borrowed for `'n`.
+#[blaze::linear]
+pub struct LinksBuilder<'n> {
     module: ItemKey,
     table: Table,
     // These columns must stay covariant in 'n. The scope writer combines long-lived
     // module names with a locally borrowed textual table. ScratchVec's cleanup
     // function takes its element type as input and would make 'n invariant.
-    names: AVec<'a, NameRow<'n>>,
-    globs: ScratchVec<'a, GlobRow>,
-    segs: AVec<'a, &'n str>,
+    names: Vec<NameRow<'n>>,
+    globs: Vec<GlobRow>,
+    segs: Vec<&'n str>,
 }
 
-impl<'n, 'a> LinksBuilder<'n, 'a> {
-    pub fn new_in(module: ItemKey, table: Table, alloc: Alloc<'a>) -> LinksBuilder<'n, 'a> {
-        LinksBuilder { module, table, names: AVec::new_in(alloc), globs: ScratchVec::new_in(alloc), segs: AVec::new_in(alloc) }
+impl DropWith<Alloc<'_>> for LinksBuilder<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.names.drop_with(alloc);
+        self.globs.drop_with(alloc);
+        self.segs.drop_with(alloc);
+    }
+}
+
+impl<'n> LinksBuilder<'n> {
+    pub fn new(module: ItemKey, table: Table) -> LinksBuilder<'n> {
+        LinksBuilder { module, table, names: Vec::new(), globs: Vec::new(), segs: Vec::new() }
     }
 
     pub fn module(&self) -> ItemKey {
@@ -252,7 +262,7 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
 
     /// The cell `(ns, name)` (its key `cell`) is the definition `def`.
     #[expect(clippy::too_many_arguments, reason = "one row's fields, each named at the call")]
-    pub fn def(&mut self, cell: [u8; CELL], ns: Namespace, name: &'n str, def: Def, vis: Visibility, origin: Origin, expansion: u16) {
+    pub fn def(&mut self, cell: [u8; CELL], ns: Namespace, name: &'n str, def: Def, vis: Visibility, origin: Origin, expansion: u16) using alloc: Alloc<'_> {
         self.names.push(NameRow { cell, ns, name, to: To::Def(def), vis, origin, expansion, order: 0, first: 0, written: None });
     }
 
@@ -270,7 +280,7 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
         segments: I,
         origin: Origin,
         expansion: u16,
-    ) {
+    ) using alloc: Alloc<'_> {
         let written = Some(self.take_path(kind, segments));
         self.names.push(NameRow { cell, ns, name, to: To::Def(def), vis: Visibility::Public, origin, expansion, order: 0, first: 0, written });
     }
@@ -278,13 +288,13 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
     /// A `Textual` row: `name`'s last `macro_rules!` in the module's textual sequence, at place
     /// `order` there; `first` is the place of its first one (a child whose mark is at or before
     /// it sees none of them).
-    pub fn textual(&mut self, cell: [u8; CELL], name: &'n str, def: Def, expansion: u16, order: u32, first: u32) {
+    pub fn textual(&mut self, cell: [u8; CELL], name: &'n str, def: Def, expansion: u16, order: u32, first: u32) using alloc: Alloc<'_> {
         let row = NameRow { cell, ns: Namespace::Macros, name, to: To::Def(def), vis: Visibility::Public, origin: Origin::Declared, expansion, order, first, written: None };
         self.names.push(row);
     }
 
     /// A `Textual` mark row: `child`'s `mod` line falls after the first `len` entries.
-    pub fn mark(&mut self, child: ItemKey, len: u32) {
+    pub fn mark(&mut self, child: ItemKey, len: u32) using alloc: Alloc<'_> {
         let row = NameRow {
             cell: mark_cell(child),
             ns: Namespace::Types,
@@ -312,29 +322,25 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
         vis: Visibility,
         origin: Origin,
         expansion: u16,
-    ) {
+    ) using alloc: Alloc<'_> {
         let to = self.take_path(kind, segments);
         self.names.push(NameRow { cell, ns, name, to, vis, origin, expansion, order: 0, first: 0, written: None });
     }
 
     /// A glob link whose source the writer knows by identity (a module or an enum).
-    pub fn glob_def(&mut self, source: Def, vis: Visibility, expansion: u16) {
-        with alloc = self.globs.alloc() {
-            self.globs.push(GlobRow { to: To::Def(source), vis, expansion });
-        }
+    pub fn glob_def(&mut self, source: Def, vis: Visibility, expansion: u16) using alloc: Alloc<'_> {
+        self.globs.push(GlobRow { to: To::Def(source), vis, expansion });
     }
 
     /// A glob link as written: `use kind segments::*`.
-    pub fn glob_path<I: IntoIterator<Item = &'n str>>(&mut self, kind: PathKind, segments: I, vis: Visibility, expansion: u16) {
+    pub fn glob_path<I: IntoIterator<Item = &'n str>>(&mut self, kind: PathKind, segments: I, vis: Visibility, expansion: u16) using alloc: Alloc<'_> {
         let to = self.take_path(kind, segments);
-        with alloc = self.globs.alloc() {
-            self.globs.push(GlobRow { to, vis, expansion });
-        }
+        self.globs.push(GlobRow { to, vis, expansion });
     }
 
-    fn take_path<I: IntoIterator<Item = &'n str>>(&mut self, kind: PathKind, segments: I) -> To {
+    fn take_path<I: IntoIterator<Item = &'n str>>(&mut self, kind: PathKind, segments: I) -> To using alloc: Alloc<'_> {
         let at = self.segs.len();
-        self.segs.extend(segments);
+        self.segs.extend_from_iter(segments);
         To::Path { kind, at, len: self.segs.len() - at }
     }
 
@@ -1068,6 +1074,7 @@ pub fn imports_part(bytes: &[u8], cell: [u8; CELL]) -> Result<CellSeen, TableRef
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::LinearGuard;
 
     fn cell(n: u8) -> [u8; CELL] {
         let mut c = [0u8; CELL];
@@ -1085,42 +1092,44 @@ mod tests {
     #[test]
     fn a_cell_is_found_absent_or_refused_when_torn() {
         // As in the scope writer, shorten the module's name lifetime to a local borrow.
-        fn with_local_name<'n, 'a>(table: LinksBuilder<'static, 'a>, name: &'n str) -> LinksBuilder<'n, 'a> {
-            let mut table: LinksBuilder<'n, 'a> = table;
+        fn with_local_name<'n>(table: LinksBuilder<'static>, name: &'n str) -> LinksBuilder<'n> using alloc: Alloc<'_> {
+            let mut table: LinksBuilder<'n> = table;
             table.path(cell(1), Namespace::Values, name, PathKind::SelfMod, ["inner", name], Visibility::Public, Origin::Import, 0);
             table
         }
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut b = LinksBuilder::new_in(module(1), Table::Outline, alloc);
-        let def = Def { key: module(9), kind: DefKind::Other };
-        b.def(cell(3), Namespace::Types, "Three", def, Visibility::Public, Origin::Declared, 0);
-        let mut b = with_local_name(b, "one");
-        let bytes = b.write(alloc).expect("the record");
-        let view = LinksView::open(&bytes).expect("opens");
-        view.check().expect("sorted");
-        let row = view.get(cell(3)).expect("reads").expect("found");
-        assert_eq!(links_part(&bytes, cell(3)), Ok(CellSeen::Is(row.digest)));
-        assert!(matches!(row.to, TargetView::Def(d) if d == def));
-        let one = view.get(cell(1)).expect("reads").expect("found");
-        let TargetView::Path { kind, segments } = one.to else { panic!("a path link") };
-        assert_eq!((kind, segments.len(), segments.get(1)), (PathKind::SelfMod, 2, Ok("one")));
-        assert_eq!(links_part(&bytes, cell(2)), Ok(CellSeen::Absent));
-        // Torn: one byte short, one byte long, a cut head.
-        assert!(links_part(&bytes[..bytes.len() - 1], cell(3)).is_err());
-        let mut long = bytes.clone();
-        long.push(0);
-        assert!(links_part(&long, cell(3)).is_err());
-        assert_eq!(links_part(&bytes[..10], cell(3)), Err(refused("a record shorter than its head (torn)")));
-        // With a glob link, a missing cell is the glob links' digest.
-        b.glob_path(PathKind::Super(1), [], Visibility::Public, 0);
-        let with_glob = b.write(alloc).expect("the record");
-        let CellSeen::Is(globs) = links_part(&with_glob, cell(2)).expect("reads") else { panic!("the globs' digest") };
-        assert_ne!(globs, row.digest);
-        assert_eq!(links_part(&with_glob, cell(3)), Ok(CellSeen::Is(row.digest)), "a found cell is unmoved by a glob");
-        // Two rows of one cell are refused.
-        b.def(cell(3), Namespace::Types, "Three", def, Visibility::Public, Origin::Declared, 0);
-        assert!(matches!(b.write(alloc), Err(BuildError::Twice { .. })));
+        with alloc = alloc {
+            let mut b = LinearGuard::new(LinksBuilder::new(module(1), Table::Outline), |table| table.drop_with(alloc));
+            let def = Def { key: module(9), kind: DefKind::Other };
+            b.def(cell(3), Namespace::Types, "Three", def, Visibility::Public, Origin::Declared, 0);
+            let mut b = LinearGuard::new(with_local_name(LinearGuard::dismiss(b), "one"), |table| table.drop_with(alloc));
+            let bytes = b.write(alloc).expect("the record");
+            let view = LinksView::open(&bytes).expect("opens");
+            view.check().expect("sorted");
+            let row = view.get(cell(3)).expect("reads").expect("found");
+            assert_eq!(links_part(&bytes, cell(3)), Ok(CellSeen::Is(row.digest)));
+            assert!(matches!(row.to, TargetView::Def(d) if d == def));
+            let one = view.get(cell(1)).expect("reads").expect("found");
+            let TargetView::Path { kind, segments } = one.to else { panic!("a path link") };
+            assert_eq!((kind, segments.len(), segments.get(1)), (PathKind::SelfMod, 2, Ok("one")));
+            assert_eq!(links_part(&bytes, cell(2)), Ok(CellSeen::Absent));
+            // Torn: one byte short, one byte long, a cut head.
+            assert!(links_part(&bytes[..bytes.len() - 1], cell(3)).is_err());
+            let mut long = bytes.clone();
+            long.push(0);
+            assert!(links_part(&long, cell(3)).is_err());
+            assert_eq!(links_part(&bytes[..10], cell(3)), Err(refused("a record shorter than its head (torn)")));
+            // With a glob link, a missing cell is the glob links' digest.
+            b.glob_path(PathKind::Super(1), [], Visibility::Public, 0);
+            let with_glob = b.write(alloc).expect("the record");
+            let CellSeen::Is(globs) = links_part(&with_glob, cell(2)).expect("reads") else { panic!("the globs' digest") };
+            assert_ne!(globs, row.digest);
+            assert_eq!(links_part(&with_glob, cell(3)), Ok(CellSeen::Is(row.digest)), "a found cell is unmoved by a glob");
+            // Two rows of one cell are refused.
+            b.def(cell(3), Namespace::Types, "Three", def, Visibility::Public, Origin::Declared, 0);
+            assert!(matches!(b.write(alloc), Err(BuildError::Twice { .. })));
+        }
     }
 
     /// Expected line: `test module_links::tests::an_imports_cell_and_its_traits_column ... ok`.

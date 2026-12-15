@@ -22,7 +22,7 @@ fn join_equals_split_on_library() {
                 let text = std::fs::read_to_string(&path)
                     .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 let end = u32::try_from(text.len()).expect("source fits in a u32 byte range");
-                let want = split_top_level(&text, alloc);
+                let want = with alloc = alloc { split_top_level(&text) };
                 for count in [2, 7, 18] {
                     let starts = with alloc = alloc { chunk_starts(&text, count) };
                     let mut chunks = LinearGuard::new(

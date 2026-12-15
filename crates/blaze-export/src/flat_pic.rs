@@ -17,7 +17,7 @@
 
 use blaze_code::a64;
 use blaze_code::record::{Space, Symbol};
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_text::adapt::PutDisplay;
 use blaze_text::{Put, Show, Writes};
 
@@ -191,15 +191,14 @@ impl Show for FlatPicError {
 /// deterministic layout profile (unknown symbols are ignored and duplicates keep their first
 /// position; remaining functions follow in canonical sorted symbol order). When `None`, functions
 /// are prioritized in canonical sorted symbol order for byte-identical output.
-pub fn export_flat_pic<'a>(
+pub fn export_flat_pic(
     functions: &[RecordFunction<'_>],
     data: &[Data<'_>],
     entry: Symbol,
     arch: FlatPicArch,
     function_order: Option<&[Symbol]>,
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<FlatPicExported, FlatPicError> {
+    out: &mut Vec<u8>,
+) -> Result<FlatPicExported, FlatPicError> using alloc: Alloc<'_> {
     let mut found_entry = false;
     for f in functions {
         if f.record.is_x86_64() != arch.is_x86_64() {
@@ -221,145 +220,143 @@ pub fn export_flat_pic<'a>(
         }
     }
 
-    with alloc = alloc {
-        let mut members = LinearGuard::new(
-            Vec::<Member<'_>>::with_capacity(functions.len()),
-            move |v| v.drop_with(alloc),
-        );
-        let mut canonical = LinearGuard::new(
-            Vec::<Symbol>::with_capacity(functions.len()),
-            move |v| v.drop_with(alloc),
-        );
-        for f in functions {
-            members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
-            canonical.push(f.symbol);
-        }
-        canonical.sort_unstable();
+    let mut members = LinearGuard::new(
+        Vec::<Member<'_>>::with_capacity(functions.len()),
+        move |v| v.drop_with(alloc),
+    );
+    let mut canonical = LinearGuard::new(
+        Vec::<Symbol>::with_capacity(functions.len()),
+        move |v| v.drop_with(alloc),
+    );
+    for f in functions {
+        members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+        canonical.push(f.symbol);
+    }
+    canonical.sort_unstable();
 
-        let mut hot_order = LinearGuard::new(
-            Vec::<Symbol>::with_capacity(functions.len()),
+    let mut hot_order = LinearGuard::new(
+        Vec::<Symbol>::with_capacity(functions.len()),
+        move |v| v.drop_with(alloc),
+    );
+    if let Some(order) = function_order {
+        let mut seen = LinearGuard::new(
+            Vec::<bool>::from_elem(false, canonical.len()),
             move |v| v.drop_with(alloc),
         );
-        if let Some(order) = function_order {
-            let mut seen = LinearGuard::new(
-                Vec::<bool>::from_elem(false, canonical.len()),
-                move |v| v.drop_with(alloc),
-            );
-            for &sym in order {
-                if let Ok(idx) = canonical.as_slice().binary_search(&sym) {
-                    if !seen[idx] {
-                        seen[idx] = true;
-                        hot_order.push(sym);
-                    }
-                }
-            }
-            for (idx, &sym) in canonical.as_slice().iter().enumerate() {
-                if seen.get(idx).copied() == Some(false) {
+        for &sym in order {
+            if let Ok(idx) = canonical.as_slice().binary_search(&sym) {
+                if !seen[idx] {
+                    seen[idx] = true;
                     hot_order.push(sym);
                 }
             }
-        } else {
-            for &sym in canonical.as_slice() {
+        }
+        for (idx, &sym) in canonical.as_slice().iter().enumerate() {
+            if seen.get(idx).copied() == Some(false) {
                 hot_order.push(sym);
             }
         }
-
-        let profile = Profile { digest: [0u8; 32], hot: hot_order.as_slice() };
-        let plan = Plan { page: FLAT_PIC_PAGE, text_at: ENTRY_STUB_LEN, const_head: 0 };
-        let init_plan = InitPlan { platform: arch.platform(), ..InitPlan::default() };
-        let mut times = ExportLinkTimes::default();
-
-        let laid = lay_out_with_tls_par(
-            members.as_slice(),
-            data,
-            entry,
-            Some(profile),
-            plan,
-            0,
-            None,
-            init_plan,
-            arch.is_x86_64(),
-            &SequentialExportRunner,
-            &mut times,
-        )
-        .map_err(|e| match e {
-            ExportError::NoTlsRuntime { .. }
-            | ExportError::TlsAddress { .. }
-            | ExportError::DataTlsTarget { .. } => FlatPicError::TlsNotAllowed,
-            other => FlatPicError::Export(other),
-        })?;
-        let laid = LinearGuard::new(laid, move |l| with alloc = alloc { l.free() });
-
-        if !laid.imports.is_empty() {
-            return Err(FlatPicError::ExternalImports { count: laid.imports.len() });
+    } else {
+        for &sym in canonical.as_slice() {
+            hot_order.push(sym);
         }
-        if !laid.fixups.is_empty() {
-            return Err(FlatPicError::RuntimeFixups { count: laid.fixups.len() });
-        }
-        if !laid.data.is_empty() || laid.zero_len != 0 {
-            return Err(FlatPicError::WritableOrZeroData {
-                data_len: laid.data.len(),
-                zero_len: laid.zero_len,
-            });
-        }
-        if laid.text.is_empty() {
-            return Err(FlatPicError::EmptyImage);
-        }
-
-        let text_len = usize_to_u64(laid.text.len());
-        let code_len = ENTRY_STUB_LEN.checked_add(text_len).ok_or(FlatPicError::SizeOverflow)?;
-        if laid.text_at != ENTRY_STUB_LEN || laid.entry < ENTRY_STUB_LEN {
-            return Err(FlatPicError::EntryBeforeStub { actual: laid.entry });
-        }
-        if laid.entry >= code_len {
-            return Err(FlatPicError::SizeOverflow);
-        }
-
-        let rodata_len = usize_to_u64(laid.konst.len());
-        let (rodata_at, rodata_pad, total_len) = if rodata_len == 0 {
-            (code_len, 0usize, code_len)
-        } else {
-            if (laid.const_at % FLAT_PIC_PAGE) != 0 {
-                return Err(FlatPicError::SizeOverflow);
-            }
-            let pad_u64 = laid.const_at.checked_sub(code_len).ok_or(FlatPicError::SizeOverflow)?;
-            let pad = u64_to_usize_checked(pad_u64).ok_or(FlatPicError::SizeOverflow)?;
-            let total = laid.const_at.checked_add(rodata_len).ok_or(FlatPicError::SizeOverflow)?;
-            (laid.const_at, pad, total)
-        };
-        let total_usize = u64_to_usize_checked(total_len).ok_or(FlatPicError::SizeOverflow)?;
-        let fn_count = usize_to_u32_checked(laid.placed.len()).ok_or(FlatPicError::SizeOverflow)?;
-
-        let stub = encode_entry_stub(arch, laid.entry)?;
-        if stub.starts_with(b"\x7fELF") {
-            return Err(FlatPicError::ElfHeaderPrefix);
-        }
-
-        out.clear();
-        out.reserve_exact(total_usize);
-        out.extend_from_slice(&stub);
-        out.extend_from_slice(laid.text.as_slice());
-        if rodata_len > 0 {
-            let padded_len = out.len().checked_add(rodata_pad).ok_or(FlatPicError::SizeOverflow)?;
-            out.resize(padded_len, 0);
-            out.extend_from_slice(laid.konst.as_slice());
-        }
-
-        if out.len() != total_usize {
-            out.clear();
-            return Err(FlatPicError::SizeOverflow);
-        }
-
-        Ok(FlatPicExported {
-            arch,
-            functions: fn_count,
-            entry_off: laid.entry,
-            code_len,
-            rodata_at,
-            rodata_len,
-            total_len,
-        })
     }
+
+    let profile = Profile { digest: [0u8; 32], hot: hot_order.as_slice() };
+    let plan = Plan { page: FLAT_PIC_PAGE, text_at: ENTRY_STUB_LEN, const_head: 0 };
+    let init_plan = InitPlan { platform: arch.platform(), ..InitPlan::default() };
+    let mut times = ExportLinkTimes::default();
+
+    let laid = lay_out_with_tls_par(
+        members.as_slice(),
+        data,
+        entry,
+        Some(profile),
+        plan,
+        0,
+        None,
+        init_plan,
+        arch.is_x86_64(),
+        &SequentialExportRunner,
+        &mut times,
+    )
+    .map_err(|e| match e {
+        ExportError::NoTlsRuntime { .. }
+        | ExportError::TlsAddress { .. }
+        | ExportError::DataTlsTarget { .. } => FlatPicError::TlsNotAllowed,
+        other => FlatPicError::Export(other),
+    })?;
+    let laid = LinearGuard::new(laid, move |l| with alloc = alloc { l.free() });
+
+    if !laid.imports.is_empty() {
+        return Err(FlatPicError::ExternalImports { count: laid.imports.len() });
+    }
+    if !laid.fixups.is_empty() {
+        return Err(FlatPicError::RuntimeFixups { count: laid.fixups.len() });
+    }
+    if !laid.data.is_empty() || laid.zero_len != 0 {
+        return Err(FlatPicError::WritableOrZeroData {
+            data_len: laid.data.len(),
+            zero_len: laid.zero_len,
+        });
+    }
+    if laid.text.is_empty() {
+        return Err(FlatPicError::EmptyImage);
+    }
+
+    let text_len = usize_to_u64(laid.text.len());
+    let code_len = ENTRY_STUB_LEN.checked_add(text_len).ok_or(FlatPicError::SizeOverflow)?;
+    if laid.text_at != ENTRY_STUB_LEN || laid.entry < ENTRY_STUB_LEN {
+        return Err(FlatPicError::EntryBeforeStub { actual: laid.entry });
+    }
+    if laid.entry >= code_len {
+        return Err(FlatPicError::SizeOverflow);
+    }
+
+    let rodata_len = usize_to_u64(laid.konst.len());
+    let (rodata_at, rodata_pad, total_len) = if rodata_len == 0 {
+        (code_len, 0usize, code_len)
+    } else {
+        if (laid.const_at % FLAT_PIC_PAGE) != 0 {
+            return Err(FlatPicError::SizeOverflow);
+        }
+        let pad_u64 = laid.const_at.checked_sub(code_len).ok_or(FlatPicError::SizeOverflow)?;
+        let pad = u64_to_usize_checked(pad_u64).ok_or(FlatPicError::SizeOverflow)?;
+        let total = laid.const_at.checked_add(rodata_len).ok_or(FlatPicError::SizeOverflow)?;
+        (laid.const_at, pad, total)
+    };
+    let total_usize = u64_to_usize_checked(total_len).ok_or(FlatPicError::SizeOverflow)?;
+    let fn_count = usize_to_u32_checked(laid.placed.len()).ok_or(FlatPicError::SizeOverflow)?;
+
+    let stub = encode_entry_stub(arch, laid.entry)?;
+    if stub.starts_with(b"\x7fELF") {
+        return Err(FlatPicError::ElfHeaderPrefix);
+    }
+
+    out.clear();
+    out.reserve_exact(total_usize);
+    out.extend_from_slice(&stub);
+    out.extend_from_slice(laid.text.as_slice());
+    if rodata_len > 0 {
+        let padded_len = out.len().checked_add(rodata_pad).ok_or(FlatPicError::SizeOverflow)?;
+        out.resize(padded_len, 0);
+        out.extend_from_slice(laid.konst.as_slice());
+    }
+
+    if out.len() != total_usize {
+        out.clear();
+        return Err(FlatPicError::SizeOverflow);
+    }
+
+    Ok(FlatPicExported {
+        arch,
+        functions: fn_count,
+        entry_off: laid.entry,
+        code_len,
+        rodata_at,
+        rodata_len,
+        total_len,
+    })
 }
 
 fn u64_to_usize_checked(v: u64) -> Option<usize> {
@@ -561,13 +558,13 @@ mod tests {
 
             let order_a = [s_entry, s_h1, s_h2, s_h3];
             let order_b = [s_h3, s_h2, s_entry, s_h1];
-            let mut out_a1 = AVec::new_in(alloc);
-            let mut out_a2 = AVec::new_in(alloc);
-            let mut out_b = AVec::new_in(alloc);
+            let mut out_a1 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut out_a2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut out_b = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta_a1 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a1, alloc).ok().unwrap();
-            let meta_a2 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a2, alloc).ok().unwrap();
-            let meta_b = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_b), &mut out_b, alloc).ok().unwrap();
+            let meta_a1 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a1).ok().unwrap();
+            let meta_a2 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a2).ok().unwrap();
+            let meta_b = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_b), &mut out_b).ok().unwrap();
 
             assert_eq!(out_a1.as_slice(), out_a2.as_slice(), "same order must yield identical bytes");
             assert!(meta_a1 == meta_a2);
@@ -615,8 +612,8 @@ mod tests {
                 place: DataPlace::ReadOnly,
             }];
 
-            let mut out = AVec::new_in(alloc);
-            let meta = export_flat_pic(&fns, &rodata, s_entry, FlatPicArch::LinuxAarch64, None, &mut out, alloc).ok().unwrap();
+            let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let meta = export_flat_pic(&fns, &rodata, s_entry, FlatPicArch::LinuxAarch64, None, &mut out).ok().unwrap();
 
             assert_eq!(meta.rodata_at % FLAT_PIC_PAGE, 0);
             assert!(meta.rodata_at >= meta.code_len);
@@ -664,14 +661,14 @@ mod tests {
                 place: DataPlace::ReadOnly,
             }];
 
-            let mut out1 = AVec::new_in(alloc);
-            let mut out2 = AVec::new_in(alloc);
-            let mut out_reordered = AVec::new_in(alloc);
+            let mut out1 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut out2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut out_reordered = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta1 = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out1, alloc).ok().unwrap();
-            let meta2 = export_flat_pic(&fns_rev, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out2, alloc).ok().unwrap();
+            let meta1 = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out1).ok().unwrap();
+            let meta2 = export_flat_pic(&fns_rev, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out2).ok().unwrap();
             let order = [s_other, s_entry, s_callee];
-            let meta_reordered = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, Some(&order), &mut out_reordered, alloc).ok().unwrap();
+            let meta_reordered = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, Some(&order), &mut out_reordered).ok().unwrap();
 
             assert_eq!(out1.as_slice(), out2.as_slice(), "input slice order must not affect bytes");
             assert!(meta1 == meta2);
@@ -730,11 +727,11 @@ mod tests {
 
             let noisy_order = [s_unknown_a, s_h2, s_h2, s_unknown_b, s_entry, s_h2];
             let clean_order = [s_h2, s_entry, s_h1];
-            let mut out_noisy = AVec::new_in(alloc);
-            let mut out_clean = AVec::new_in(alloc);
+            let mut out_noisy = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+            let mut out_clean = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta_noisy = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&noisy_order), &mut out_noisy, alloc).ok().unwrap();
-            let meta_clean = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&clean_order), &mut out_clean, alloc).ok().unwrap();
+            let meta_noisy = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&noisy_order), &mut out_noisy).ok().unwrap();
+            let meta_clean = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&clean_order), &mut out_clean).ok().unwrap();
 
             assert!(meta_noisy == meta_clean);
             assert_eq!(out_noisy.as_slice(), out_clean.as_slice());
@@ -748,18 +745,18 @@ mod tests {
             let s_ext = test_sym(10);
             let b_ext = seal_a64_fn(0, None, Some("puts"), None);
             let fns_ext = [RecordFunction { symbol: s_ext, record: read_record(b_ext.as_slice()).unwrap(), tier: crate::input::Tier::Optimized }];
-            let mut out = AVec::new_in(alloc);
+            let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             out.extend_from_slice(b"sentinel");
 
-            let err_missing = export_flat_pic(&fns_ext, &[], test_sym(0x99), FlatPicArch::LinuxAarch64, None, &mut out, alloc).err().unwrap();
+            let err_missing = export_flat_pic(&fns_ext, &[], test_sym(0x99), FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
             assert!(matches!(err_missing, FlatPicError::MissingEntry { .. }));
             assert_eq!(out.as_slice(), b"sentinel");
 
-            let err_arch = export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxX86_64, None, &mut out, alloc).err().unwrap();
+            let err_arch = export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxX86_64, None, &mut out).err().unwrap();
             assert!(matches!(err_arch, FlatPicError::ArchMismatch { symbol } if symbol == s_ext));
             assert_eq!(out.as_slice(), b"sentinel");
 
-            let err_ext = export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxAarch64, None, &mut out, alloc).err().unwrap();
+            let err_ext = export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
             assert!(matches!(err_ext, FlatPicError::ExternalImports { count: 1 }));
             assert_eq!(out.as_slice(), b"sentinel");
 
@@ -776,7 +773,7 @@ mod tests {
                 outside: &[],
                 place: DataPlace::Writable,
             }];
-            let err_wr = export_flat_pic(&fns_ok, &wr_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out, alloc).err().unwrap();
+            let err_wr = export_flat_pic(&fns_ok, &wr_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
             assert!(matches!(err_wr, FlatPicError::UnsupportedDataPlace { place: DataPlace::Writable }));
 
             let zero_data = [Data {
@@ -787,7 +784,7 @@ mod tests {
                 outside: &[],
                 place: DataPlace::Zeroed { len: 64 },
             }];
-            let err_zero = export_flat_pic(&fns_ok, &zero_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out, alloc).err().unwrap();
+            let err_zero = export_flat_pic(&fns_ok, &zero_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
             assert!(matches!(err_zero, FlatPicError::UnsupportedDataPlace { place: DataPlace::Zeroed { len: 64 } }));
 
             let fixup_words = [crate::input::DataWord {
@@ -803,7 +800,7 @@ mod tests {
                 outside: &[],
                 place: DataPlace::ReadOnly,
             }];
-            let err_fixup = export_flat_pic(&fns_ok, &fixup_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out, alloc).err().unwrap();
+            let err_fixup = export_flat_pic(&fns_ok, &fixup_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
             assert!(matches!(err_fixup, FlatPicError::RuntimeFixups { count: 1 }));
 
             let tls_data = [Data {
@@ -814,12 +811,12 @@ mod tests {
                 outside: &[],
                 place: DataPlace::ReadOnly,
             }];
-            let err_tls = export_flat_pic(&fns_ok, &tls_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out, alloc).err().unwrap();
+            let err_tls = export_flat_pic(&fns_ok, &tls_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
             assert!(matches!(err_tls, FlatPicError::TlsNotAllowed));
 
             let b_x64 = seal_x64_fn(5, None, None);
             let fns_x64 = [RecordFunction { symbol: s_ok, record: read_record(b_x64.as_slice()).unwrap(), tier: crate::input::Tier::Optimized }];
-            let err_x64_on_a64 = export_flat_pic(&fns_x64, &[], s_ok, FlatPicArch::LinuxAarch64, None, &mut out, alloc).err().unwrap();
+            let err_x64_on_a64 = export_flat_pic(&fns_x64, &[], s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
             assert!(matches!(err_x64_on_a64, FlatPicError::ArchMismatch { symbol } if symbol == s_ok));
 
             assert_eq!(out.as_slice(), b"sentinel");

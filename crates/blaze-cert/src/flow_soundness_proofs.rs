@@ -39,8 +39,10 @@
 //! Everything here is `#![no_std]`, `#![forbid(unsafe_code)]`, sans-IO, and explicitly allocated
 //! via [`Alloc`].
 
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 
+use crate::guarded::{Guarded, format_scratch, guard};
 use crate::report::{
     and_all, failed_report, format_counterexample, lookup_bv, or_all, prove_invariant, seal_and_audit_bv_proof,
 };
@@ -68,13 +70,13 @@ pub enum FlowSoundnessKind {
 /// Outcome of verifying one `blaze-flow` soundness theorem or planted soundness-regression control.
 #[derive(Debug)]
 pub struct FlowSoundnessReport<'a> {
-    pub name: AString<'a>,
+    pub name: Guarded<'a, String>,
     pub kind: FlowSoundnessKind,
     pub passed: bool,
-    pub summary: AString<'a>,
+    pub summary: Guarded<'a, String>,
     pub verified: Option<VerifiedArtifact<'a>>,
-    pub pcc_wire: Option<AString<'a>>,
-    pub counterexample: Option<AString<'a>>,
+    pub pcc_wire: Option<Guarded<'a, String>>,
+    pub counterexample: Option<Guarded<'a, String>>,
 }
 
 // =================================================================================================
@@ -985,13 +987,23 @@ pub fn prove_two_phase_borrow_soundness<'a>() -> FlowSoundnessReport<'a> using a
     prove_invariant(
         &sys,
         FlowSoundnessKind::TwoPhaseBorrowSoundness,
-        |init, step, audited| format_in!(
+        |init, step, audited| format_scratch(
             alloc,
-            "proved coinductive two-phase borrow lifecycle soundness (init={} LRAT steps, step={} LRAT steps, {} audited steps)",
-            init, step, audited
+            format_args!(
+                "proved coinductive two-phase borrow lifecycle soundness (init={} LRAT steps, step={} LRAT steps, {} audited steps)",
+                init, step, audited
+            ),
         ),
-        |phase, ce| format_in!(alloc, "two-phase borrow {phase} violated invariant: {}", ce),
-        |phase, conflicts| format_in!(alloc, "two-phase borrow proof exceeded budget in `{phase}` ({conflicts} conflicts)"),
+        |phase, ce| format_scratch(
+            alloc,
+            format_args!(
+                "two-phase borrow {phase} violated invariant: {}", ce
+            ),
+        ),
+        |phase, conflicts| format_scratch(
+            alloc,
+            format_args!("two-phase borrow proof exceeded budget in `{phase}` ({conflicts} conflicts)"),
+        ),
     )
 }
 
@@ -1068,12 +1080,12 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
                     if lv >= 1 && cv < lv && ov < mv && mv <= lv && cv == ov && cv == iv =>
                 {
                     FlowSoundnessReport {
-                        name: AString::from_str_in(NAME, alloc),
+                        name: guard(String::from_str(NAME), alloc),
                         kind: FlowSoundnessKind::PlantedSoundnessRegressionControl,
                         passed: true,
-                        summary: format_in!(
+                        summary: format_scratch(
                             alloc,
-                            "refuted legacy is_prefix-only moves check and discovered concrete Dave Plummer UAF witness (len={lv}, cell={cv}, ConstantIndex(offset={ov}, min_len={mv}) vs Index(i={iv}))"
+                            format_args!("refuted legacy is_prefix-only moves check and discovered concrete Dave Plummer UAF witness (len={lv}, cell={cv}, ConstantIndex(offset={ov}, min_len={mv}) vs Index(i={iv}))"),
                         ),
                         verified: None,
                         pcc_wire: None,
@@ -1083,10 +1095,12 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
                 _ => failed_report(
                     NAME,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
-                    format_in!(
+                    format_scratch(
                         alloc,
-                        "planted moves_prefix_only counterexample failed UAF witness check: {}",
-                        ce_str.as_str()
+                        format_args!(
+                            "planted moves_prefix_only counterexample failed UAF witness check: {}",
+                            ce_str.as_str()
+                        ),
                     ),
                     Some(ce_str),
                 ),
@@ -1095,18 +1109,18 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
         BvVerdict::Proved(_) => failed_report(
             NAME,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
-            format_in!(
+            format_scratch(
                 alloc,
-                "SOUNDNESS ERROR: legacy is_prefix-only moves check was erroneously proved"
+                format_args!("SOUNDNESS ERROR: legacy is_prefix-only moves check was erroneously proved"),
             ),
             None,
         ),
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
             NAME,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
-            format_in!(
+            format_scratch(
                 alloc,
-                "planted moves_prefix_only control exceeded budget ({conflicts} conflicts)"
+                format_args!("planted moves_prefix_only control exceeded budget ({conflicts} conflicts)"),
             ),
             None,
         ),
@@ -1178,12 +1192,12 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
                     if lv >= 1 && cv < lv && cv == off && from <= cv && cv < to && off + 1 == to =>
                 {
                     FlowSoundnessReport {
-                        name: AString::from_str_in(NAME, alloc),
+                        name: guard(String::from_str(NAME), alloc),
                         kind: FlowSoundnessKind::PlantedSoundnessRegressionControl,
                         passed: true,
-                        summary: format_in!(
+                        summary: format_scratch(
                             alloc,
-                            "refuted planted Arm-3 off-by-one constant_disjoint bug with colliding concrete cell (len={lv}, cell={cv}, offset={off}, sub=[{from}..{to}))"
+                            format_args!("refuted planted Arm-3 off-by-one constant_disjoint bug with colliding concrete cell (len={lv}, cell={cv}, offset={off}, sub=[{from}..{to}))"),
                         ),
                         verified: None,
                         pcc_wire: None,
@@ -1193,10 +1207,12 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
                 _ => failed_report(
                     NAME,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
-                    format_in!(
+                    format_scratch(
                         alloc,
-                        "planted constant_disjoint off-by-one counterexample failed witness check: {}",
-                        ce_str.as_str()
+                        format_args!(
+                            "planted constant_disjoint off-by-one counterexample failed witness check: {}",
+                            ce_str.as_str()
+                        ),
                     ),
                     Some(ce_str),
                 ),
@@ -1205,18 +1221,18 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
         BvVerdict::Proved(_) => failed_report(
             NAME,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
-            format_in!(
+            format_scratch(
                 alloc,
-                "SOUNDNESS ERROR: planted Arm-3 off-by-one constant_disjoint bug was erroneously proved"
+                format_args!("SOUNDNESS ERROR: planted Arm-3 off-by-one constant_disjoint bug was erroneously proved"),
             ),
             None,
         ),
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
             NAME,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
-            format_in!(
+            format_scratch(
                 alloc,
-                "planted constant_disjoint off-by-one control exceeded budget ({conflicts} conflicts)"
+                format_args!("planted constant_disjoint off-by-one control exceeded budget ({conflicts} conflicts)"),
             ),
             None,
         ),
@@ -1249,12 +1265,12 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
                     if sh >= 1 =>
                 {
                     FlowSoundnessReport {
-                        name: AString::from_str_in(name, alloc),
+                        name: guard(String::from_str(name), alloc),
                         kind: FlowSoundnessKind::PlantedSoundnessRegressionControl,
                         passed: true,
-                        summary: format_in!(
+                        summary: format_scratch(
                             alloc,
-                            "caught planted write-while-reserved two-phase borrow bug via StepViolated (phase=Reserved, shared_count={sh}, op=WriteThroughTwoPhase -> ub_flag=1)"
+                            format_args!("caught planted write-while-reserved two-phase borrow bug via StepViolated (phase=Reserved, shared_count={sh}, op=WriteThroughTwoPhase -> ub_flag=1)"),
                         ),
                         verified: None,
                         pcc_wire: None,
@@ -1264,10 +1280,12 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
                 _ => failed_report(
                     name,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
-                    format_in!(
+                    format_scratch(
                         alloc,
-                        "planted two-phase StepViolated counterexample failed witness check: {}",
-                        ce_str.as_str()
+                        format_args!(
+                            "planted two-phase StepViolated counterexample failed witness check: {}",
+                            ce_str.as_str()
+                        ),
                     ),
                     Some(ce_str),
                 ),
@@ -1276,9 +1294,9 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
         other => failed_report(
             name,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
-            format_in!(
+            format_scratch(
                 alloc,
-                "planted two-phase control expected CoindVerdict::StepViolated, got {other:?}"
+                format_args!("planted two-phase control expected CoindVerdict::StepViolated, got {other:?}"),
             ),
             None,
         ),
@@ -1292,17 +1310,17 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
 /// Execute all 4 formal machine-checked `blaze-flow` soundness theorems (each sealed into a
 /// fresh-verified LRAT + `BLAZE-PCC-V1` [`VerifiedArtifact`]) plus all 3 causal planted
 /// soundness-regression controls (each refuted with a concrete counterexample).
-pub fn verify_flow_soundness_suite<'a>(alloc: Alloc<'a>) -> AVec<'a, FlowSoundnessReport<'a>> {
-    let mut reports = AVec::with_capacity_in(7, alloc);
-    with alloc = alloc {
-        reports.push(prove_constant_disjoint_soundness());
-        reports.push(prove_move_overlap_soundness());
-        reports.push(prove_nested_index_eval_order_soundness());
-        reports.push(prove_two_phase_borrow_soundness());
-        reports.push(verify_planted_moves_prefix_only_uaf());
-        reports.push(verify_planted_constant_disjoint_off_by_one());
-        reports.push(verify_planted_two_phase_write_while_reserved());
-    }
+pub fn verify_flow_soundness_suite<'a>() -> Guarded<'a, Vec<FlowSoundnessReport<'a>>>
+    using alloc: Alloc<'a>
+{
+    let mut reports = guard(Vec::with_capacity(7), alloc);
+    reports.0.push(prove_constant_disjoint_soundness());
+    reports.0.push(prove_move_overlap_soundness());
+    reports.0.push(prove_nested_index_eval_order_soundness());
+    reports.0.push(prove_two_phase_borrow_soundness());
+    reports.0.push(verify_planted_moves_prefix_only_uaf());
+    reports.0.push(verify_planted_constant_disjoint_off_by_one());
+    reports.0.push(verify_planted_two_phase_write_while_reserved());
     reports
 }
 
@@ -1324,7 +1342,7 @@ mod tests {
     #[test]
     fn flow_soundness_suite_proves_real_blaze_flow_rules_and_catches_dave_plummer_bug() {
         let alloc = test_alloc();
-        let reports = verify_flow_soundness_suite(alloc);
+        let reports = with alloc = alloc { verify_flow_soundness_suite() };
         assert_eq!(
             reports.len(),
             7,

@@ -23,10 +23,12 @@ fn outline_scratch_and_discarded_results_release_their_own_allocations() {
 
     // The first header fails after collecting parameters. The second is
     // discarded without ever borrowing the returned parameter list.
-    assert!(impl_header("impl<T,", blaze_surface::Edition::E2021, results.handle()).is_err());
-    output.assert_empty();
-    assert!(impl_header("impl<T> Trait for T", blaze_surface::Edition::E2021, results.handle()).is_ok());
-    output.assert_empty();
+    with alloc = results.handle() {
+        assert!(impl_header("impl<T,", blaze_surface::Edition::E2021).is_err());
+        output.assert_empty();
+        assert!(impl_header("impl<T> Trait for T", blaze_surface::Edition::E2021).is_ok());
+        output.assert_empty();
+    }
 }
 
 struct TestCfg;
@@ -44,9 +46,9 @@ fn expanding_begins_once_for_lexed_and_folded_paths() {
             self.0 += 1;
         }
 
-        fn expand_body(
-            &mut self, _: body::BodyCall<'_>, _: &mut dyn body::Cfg, _: &mut body::BodyOut<'_>,
-        ) -> body::Expansion {
+        fn expand_body<'out>(
+            &mut self, _: body::BodyCall<'_>, _: &mut dyn body::Cfg, _: &mut body::BodyOut<'out>,
+        ) -> body::Expansion using alloc: Alloc<'out> {
             panic!("a path is not a macro call")
         }
     }
@@ -462,9 +464,9 @@ fn item_body_feed_matches_eager_outlined_and_text_inputs() {
     #[derive(Default)]
     struct Calls(u32);
     impl body::Expand for Calls {
-        fn expand_body(
-            &mut self, call: body::BodyCall<'_>, _: &mut dyn body::Cfg, _: &mut body::BodyOut<'_>,
-        ) -> body::Expansion {
+        fn expand_body<'out>(
+            &mut self, call: body::BodyCall<'_>, _: &mut dyn body::Cfg, _: &mut body::BodyOut<'out>,
+        ) -> body::Expansion using alloc: Alloc<'out> {
             assert_eq!(call.path, "add::one");
             assert!(matches!(call.input, body::CallInput::Text("({a [b]})")));
             self.0 += 1;
@@ -1393,13 +1395,14 @@ fn impl_header_stops_at_the_outer_angle_only() {
     let alloc = blaze_own::testing::heap().alloc();
     let edition = blaze_surface::Edition::E2024;
     let text = "impl<'a, #[attr(x => y)] F: Fn(&'a T) -> A<B<T>>, T, const N: usize = { 4 >> 1 },> const Trait<F> for S<T, N> where T: Copy";
-    let header = impl_header(text, edition, alloc).unwrap();
+    let header = with alloc = alloc { impl_header(text, edition).unwrap() };
     assert_eq!(header.params.as_slice(), &["F", "T", "N"]);
     assert_eq!(header.flags, blaze_surface::ImplFlags::CONST);
     assert_eq!(header.trait_, Some("Trait<F>"));
     assert_eq!(header.self_ty, "S<T, N>");
     for bad in ["impl<T: Fn() -> A<T>", "impl<T)> S", "impl<#[a(>] T> S"] {
-        assert_eq!(impl_header(bad, edition, alloc).unwrap_err(), HeaderError::Unclosed);
+        let error = with alloc = alloc { impl_header(bad, edition).unwrap_err() };
+        assert_eq!(error, HeaderError::Unclosed);
     }
 }
 

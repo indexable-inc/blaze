@@ -175,8 +175,8 @@ fn resolve<'a>(
     let mark = |segment: &'a str| {
         marks?.mark_of(segment).expect("impl path token outside its expansion text")
     };
-    let parsed = parse_path_marked(path, names.key, &mark, alloc)?;
-    let written = Written { kind: parsed.kind, segments: &parsed.segments };
+    let parsed = guard(parse_path_marked(path, names.key, &mark, alloc)?, alloc);
+    let written = Written { kind: parsed.0.kind, segments: &parsed.0.segments };
     let resolved = crate::attr_values::type_path(names, built, module, written, alloc).ok()?;
     Some(resolved.whole(written.segments.len())?.key)
 }

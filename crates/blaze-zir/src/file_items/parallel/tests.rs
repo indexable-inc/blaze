@@ -104,7 +104,7 @@ fn assert_parity(
 fn check_case(text: &str, edition: Edition, bodies: Bodies, extensions: Extensions, chunks: &[usize]) {
     let alloc = heap().alloc();
     let serial = file_items::outline_with_extensions(text, edition, bodies, extensions, alloc);
-    let serial_ranges = crate::split_top_level(text, alloc);
+    let serial_ranges = with alloc = alloc { crate::split_top_level(text) };
     assert_ranges(text, &serial_ranges);
     for &chunks in chunks {
         let split_driver = Reverse::new();
@@ -113,9 +113,9 @@ fn check_case(text: &str, edition: Edition, bodies: Bodies, extensions: Extensio
         assert_ranges(text, &split);
 
         let driver = Reverse::new();
-        let (parallel, ranges) = super::outline_parallel_with_ranges(
-            text, edition, bodies, extensions, chunks, &driver, alloc,
-        );
+        let (parallel, ranges) = with alloc = alloc {
+            super::outline_parallel_with_ranges(text, edition, bodies, extensions, chunks, &driver)
+        };
         assert_eq!(&ranges[..], &serial_ranges[..], "outline returned the serial ranges");
         assert_ranges(text, &ranges);
         assert_parity(text, &serial, &parallel, alloc);

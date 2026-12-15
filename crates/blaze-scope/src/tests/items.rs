@@ -68,14 +68,14 @@ fn a_function_like_macro_used_as_an_attribute_is_a_finding() {
     let names = resolved(&crates, &FN_TEXTS);
     let user = names.krate(0);
     let root = names.root(0);
-    let errors = &user.done.get(&root).expect("the root is done").scope.errors;
+    let errors = &user.done.get(&root).expect("the root is done").scope.0.errors;
     let found = errors.iter().find_map(|e| match e {
         crate::ScopeError::Macro { call, path, why: crate::Unresolved::WrongMacroKind, .. } => Some((*call, path.segments.join("::"))),
         _ => None,
     });
     let (call, path) = found.unwrap_or_else(|| panic!("a wrong-kind finding: {errors:?}"));
     assert_eq!(path, "dep::plain", "the finding names the macro");
-    let decls = &user.decls.get(&root).expect("the root is lowered").1;
+    let decls = &user.decls.get(&root).expect("the root is lowered").1.0;
     let shape = decls.calls.iter().find(|c| c.call == call).map(|c| c.kind);
     assert_eq!(shape, Some(crate::CallShape::Attr), "the finding's call is the attribute");
     let value = names.item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["f"] }, Alloc::global());
@@ -111,7 +111,7 @@ fn attribute_macros_take_their_item() {
     let headers: std::vec::Vec<&str> = user.tables.impls.iter().map(|i| i.header).collect();
     let root = names.root(0);
     let value = |segments: &'static [&'static str]| names.item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments }, Alloc::global());
-    value(&["main"]).unwrap_or_else(|e| panic!("`main`, kept by `#[dep::wrap]`: {e}; notes {:?}; errors {:?}", names.notes(0), user.done.get(&root).map(|d| &d.scope.errors)));
+    value(&["main"]).unwrap_or_else(|e| panic!("`main`, kept by `#[dep::wrap]`: {e}; notes {:?}; errors {:?}", names.notes(0), user.done.get(&root).map(|d| &d.scope.0.errors)));
     value(&["wrapped"]).unwrap_or_else(|e| panic!("`wrapped`, written by `#[dep::wrap]`: {e}"));
     value(&["kept"]).unwrap_or_else(|e| panic!("`kept`, under a built-in attribute: {e}"));
     let texts: std::vec::Vec<Option<&str>> = user.tables.texts.values().map(|(t, _)| t.name).collect();

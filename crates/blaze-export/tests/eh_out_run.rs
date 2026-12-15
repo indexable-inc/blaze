@@ -21,6 +21,9 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod common;
+
+use common::guard_bytes;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
@@ -30,7 +33,7 @@ use blaze_export::{
     Data, DataPlace, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, TlsRuntime,
     export_records,
 };
-use blaze_own::{Alloc, FixedString, Vec};
+use blaze_own::{Alloc, FixedString, cap::Vec};
 use core::fmt::Write as _;
 use blaze_tier::record::{
     BasicDeclares, Declare, DeclaredKind, Declares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded,
@@ -190,8 +193,9 @@ fn eh_out_exported_program_lands_and_exits_42() {
         symbol_names: &[],
         producer: None,
     };
-    let mut file = Vec::new_in(blaze_own::testing::heap().alloc());
-    export_records(&program, Platform::MacosArm64, &mut file, blaze_own::testing::heap().alloc()).unwrap();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut file = guard_bytes(Vec::new());
+    with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut file) }.unwrap();
     let code = run_exported(&file[..], "eh-out-run");
     assert_eq!(code, Some(42), "the exported program ended with {code:?}, not by main's landing");
     println!("eh_out: the exported program unwound from thrower into main's landing and exited 42");
@@ -557,8 +561,8 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
         symbol_names: &[],
         producer: None,
     };
-    let mut file_v2 = Vec::new_in(alloc);
-    export_records(&prog_v2, Platform::MacosArm64, &mut file_v2, alloc).unwrap();
+    let mut file_v2 = guard_bytes(Vec::new());
+    with alloc = alloc { export_records(&prog_v2, Platform::MacosArm64, &mut file_v2) }.unwrap();
     let code_v2 = run_exported(&file_v2[..], "rust-tls-v2");
     assert_eq!(code_v2, Some(42), "bzcode10 exported TLS program ended with {code_v2:?}");
 }

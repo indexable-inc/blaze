@@ -15,11 +15,12 @@
 //! `a_crlf_text_file_whose_blob_is_lf_is_clean`.
 
 use blaze_git_fetch::{Kind, Oid, oid_of};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use crate::git::{FileKind, FileStat, GitFiles, Refused};
 use crate::git_attributes::{Attribute, AttributesFile, TextStats, sets_text_auto, text_stats};
 use crate::git_objects::status;
-use crate::guarded::Scratch;
+use crate::guarded::{GuardedString, Scratch};
 
 /// The tree HEAD names; the index's cache tree records the same, so no staged change is seen.
 const TREE: Oid = Oid([0x33; 20]);
@@ -101,7 +102,7 @@ fn is_loose_of(rel: &str, blob: &[u8]) -> bool {
 
 /// A loose object file: zlib (RFC 1950) of `blob <len>\0<body>` in one stored deflate block
 /// (RFC 1951 BTYPE 00: `01 LEN NLEN bytes`), then the Adler-32, big-endian.
-fn put_loose(body: &[u8], into: &mut AVec<'_, u8>) {
+fn put_loose(body: &[u8], into: &mut Vec<u8>) using alloc: Alloc<'_> {
     let mut whole = std::format!("blob {}\0", body.len()).into_bytes();
     whole.extend_from_slice(body);
     into.extend_from_slice(&[0x78, 0x01, 0x01]);
@@ -118,7 +119,7 @@ fn put_loose(body: &[u8], into: &mut AVec<'_, u8>) {
 }
 
 impl GitFiles for Served<'_> {
-    fn read(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> bool {
+    fn read(&mut self, rel: &str, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         if rel == ".git/index" {
             into.extend_from_slice(&self.index);
             return true;
@@ -132,7 +133,7 @@ impl GitFiles for Served<'_> {
         true
     }
 
-    fn read_range(&mut self, _rel: &str, _at: u64, _len: u64, _into: &mut AVec<'_, u8>) -> bool {
+    fn read_range(&mut self, _rel: &str, _at: u64, _len: u64, _into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         false
     }
 
@@ -145,7 +146,7 @@ impl GitFiles for Served<'_> {
         Some(stat(self.nodes[at].work.len() as u64, NODE_TIME, at as u64 + 101))
     }
 
-    fn list<'b>(&mut self, _rel: &str, _alloc: Alloc<'b>, _into: &mut AVec<'b, AString<'b>>) {}
+    fn list<'b>(&mut self, _rel: &str, _into: &mut Vec<GuardedString<'b>>) using alloc: Alloc<'b> {}
 
     fn within<'p>(&self, _path: &'p str) -> Option<&'p str> {
         None

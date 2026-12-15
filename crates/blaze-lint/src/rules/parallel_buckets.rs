@@ -1,7 +1,6 @@
 //! `parallel-buckets` (`blaze::parallel_buckets`): detects non-test structs holding `>= 3` vector
-//! fields (`Vec`, `AVec`, `UnmanagedVec`, `FrameVec`, `SVec`) with the exact same normalized
-//! element type `T` (e.g. `TypedSemanticDiff` originally holding 5 `UnmanagedVec<ItemKey>`
-//! fields).
+//! fields (`Vec`, `SVec`) with the same normalized element type, such as five `Vec<ItemKey>`
+//! fields in a semantic diff.
 //!
 //! Separate per-category vectors multiply heap allocations, capacities, and struct bloat. Pack
 //! variable-length category buckets into 1 `blaze_own::cap::Buckets<T, K>`
@@ -14,6 +13,7 @@ use crate::rules::parallel_maps::{
     for_each_struct_field_type, scan_struct_header,
 };
 use crate::rules::{Kind, Module, Sink, View};
+use crate::sequences::BUCKET_VEC_TYPES;
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -21,7 +21,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ParallelBuckets,
     name: "parallel-buckets",
     lint: "parallel_buckets",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "parallel-buckets",
@@ -31,15 +31,13 @@ pub(crate) const RULE: Module = Module {
 
 const PARALLEL_BUCKETS: u8 = 0;
 
-const VEC_TYPES: &[&str] = &["Vec", "AVec", "UnmanagedVec", "FrameVec", "SVec"];
-
 /// Fused single-pass entry point called on `struct` when `SAW_BUCKET_VEC` is set.
 #[inline]
 pub(crate) fn check_struct_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
     let (span, open, close, braced) = scan_struct_header(view, i)?;
     let mut collector = TypeGroupCollector::new();
     for_each_struct_field_type(view, open, close, braced, |ty_from, ty_to| {
-        if let Some(elem) = extract_container_first_type_arg(view, ty_from, ty_to, VEC_TYPES) {
+        if let Some(elem) = extract_container_first_type_arg(view, ty_from, ty_to, BUCKET_VEC_TYPES) {
             collector.push(view, elem.0, elem.1);
         }
     });
@@ -64,16 +62,16 @@ mod tests {
     }
 
     #[test]
-    fn flags_typed_semantic_diff_five_unmanaged_vecs_and_mixed_vec_flavors() {
-        // Exact original `TypedSemanticDiff` 5x `UnmanagedVec<ItemKey>` pattern (including non-adjacent fields).
+    fn flags_typed_semantic_diff_five_vecs_and_mixed_vec_flavors() {
+        // The scalar between the vectors must not split the group.
         let typed_semantic_diff = r#"
-pub struct TypedSemanticDiff<'id> {
-    pub added: UnmanagedVec<'id, ItemKey>,
-    pub removed: UnmanagedVec<'id, ItemKey>,
+pub struct TypedSemanticDiff {
+    pub added: Vec<ItemKey>,
+    pub removed: Vec<ItemKey>,
     pub changed_count: u32,
-    pub sig_changed: UnmanagedVec<'id, ItemKey>,
-    pub body_only_changed: UnmanagedVec<'id, ItemKey>,
-    pub unchanged: UnmanagedVec<'id, ItemKey>,
+    pub sig_changed: Vec<ItemKey>,
+    pub body_only_changed: Vec<ItemKey>,
+    pub unchanged: Vec<ItemKey>,
 }
 "#;
         assert_eq!(
@@ -81,11 +79,11 @@ pub struct TypedSemanticDiff<'id> {
             [("parallel-buckets", "struct TypedSemanticDiff")]
         );
 
-        // Mix of `Vec`, `AVec`, `FrameVec`, `SVec` and `Option<...>` wrapper with the same element type.
+        // Mix of `Vec`, qualified `Vec`, `SVec` and `Option<...>` wrapper with the same element type.
         let mixed = r#"
 struct Buckets<'a> {
-    hot: AVec<'a, u32>,
-    warm: FrameVec<'a, u32>,
+    hot: Vec<u32>,
+    warm: blaze_own::cap::Vec<u32>,
     cold: Option<SVec<'a, u32>>,
 }
 "#;
@@ -103,41 +101,41 @@ struct Buckets<'a> {
             &[
                 // Distinct element types: 3+ Vecs, none sharing an element type.
                 r#"
-struct SoaLike<'id, 'a> {
-    keys: UnmanagedVec<'id, ItemKey>,
-    offsets: FrameVec<'a, u32>,
-    names: AVec<'a, &'a str>,
+struct SoaLike<'a> {
+    keys: Vec<ItemKey>,
+    offsets: blaze_own::cap::Vec<u32>,
+    names: Vec<&'a str>,
     flags: Vec<u8>,
 }
 "#,
                 // Only 2 Vecs of the same element type (below threshold 3).
                 r#"
-struct Pair<'id> {
-    added: UnmanagedVec<'id, ItemKey>,
-    removed: UnmanagedVec<'id, ItemKey>,
+struct Pair {
+    added: Vec<ItemKey>,
+    removed: Vec<ItemKey>,
 }
 "#,
-                // Packed `UnmanagedBuckets` (not flagged).
+                // Packed `Buckets` (not flagged).
                 r#"
-pub struct TypedSemanticDiff<'id> {
-    pub items: UnmanagedBuckets<'id, ItemKey, 5>,
+pub struct TypedSemanticDiff {
+    pub items: Buckets<ItemKey, 5>,
 }
 "#,
                 // Test module is exempt (`TestBits::ANY`).
                 r#"
 #[cfg(test)]
 mod tests {
-    struct TestBuckets<'id> {
-        a: UnmanagedVec<'id, ItemKey>,
-        b: UnmanagedVec<'id, ItemKey>,
-        c: UnmanagedVec<'id, ItemKey>,
+    struct TestBuckets {
+        a: Vec<ItemKey>,
+        b: Vec<ItemKey>,
+        c: Vec<ItemKey>,
     }
 }
 "#,
             ],
         );
 
-        let bad = "struct S<'id> { a: UnmanagedVec<'id, u32>, b: UnmanagedVec<'id, u32>, c: UnmanagedVec<'id, u32> }";
+        let bad = "struct S { a: Vec<u32>, b: Vec<u32>, c: Vec<u32> }";
         assert!(found(R, bad, Scope::file(TestBits::CFG, false, false)).is_empty());
     }
 }

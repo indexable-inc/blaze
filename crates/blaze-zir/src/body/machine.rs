@@ -689,7 +689,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             skip_arm: false,
             root_depth: usize::MAX,
             barrier: 0,
-            needs: Need { atoms: blaze_own::AVec::new_in(alloc) },
+            needs: Need { atoms: crate::scratch::vector(alloc).freeze() },
             loop_target: NONE,
             alloc,
             scratch,
@@ -1057,7 +1057,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         for &(pat, name, scope, answer) in settled.iter() {
             let at = self.out.buffers.0.name_ranges[name as usize];
             if answer == ValueName::Need {
-                self.needs.atoms.push(at);
+                with alloc = self.alloc { self.needs.atoms.value_mut().push(at) };
                 continue;
             }
             if !answer.is_path() || scope == NONE {
@@ -2453,7 +2453,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         Some(SegKind::Crate) => 2,
                         Some(SegKind::SelfMod) => 3,
                         Some(SegKind::Super) => 4,
-                        _ => 5,
+                        Some(SegKind::Ident | SegKind::SelfTy | SegKind::DollarCrate | SegKind::Anchor) | None => 5,
                     },
                 };
                 self.done(f);
@@ -2563,7 +2563,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             {
                 match self.mode {
                     Mode::Signature => self.signature_root(f),
-                    _ => self.body_root(f, r),
+                    Mode::Body | Mode::AnonConst | Mode::Type => self.body_root(f, r),
                 }
             }
             // Statements and blocks.
@@ -3481,10 +3481,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         continue;
                     }
                     let node = self.out.buffers.0.pats[v.id as usize];
-                    let is_rest = match Pat::decode(node) {
-                        Ok(Pat::Rest) => true,
-                        Ok(Pat::Bind { sub: Some(s), .. }) => Pat::decode(self.out.buffers.0.pats[s.0 as usize]) == Ok(Pat::Rest),
-                        _ => false,
+                    let pat = Pat::decode(node);
+                    let is_rest = if let Ok(Pat::Bind { sub: Some(s), .. }) = pat {
+                        Pat::decode(self.out.buffers.0.pats[s.0 as usize]) == Ok(Pat::Rest)
+                    } else {
+                        pat == Ok(Pat::Rest)
                     };
                     if is_rest {
                         rest = Some(idx(self.out.buffers.0.ids.len()) - start);
@@ -3587,11 +3588,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn bound_name(&self, mut p: PatId) -> Option<NameIdx> {
         loop {
-            match Pat::decode(*self.out.buffers.0.pats.get(p.0 as usize)?).ok()? {
-                Pat::Bind { name, .. } => return Some(name),
-                Pat::Box(inner) => p = inner,
-                _ => return None,
+            let pat = Pat::decode(*self.out.buffers.0.pats.get(p.0 as usize)?).ok()?;
+            if let Pat::Bind { name, .. } = pat {
+                return Some(name);
             }
+            let Pat::Box(inner) = pat else { return None };
+            p = inner;
         }
     }
 
@@ -4051,22 +4053,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// `Expr::Loop` (or the `inner_loop` of a desugared `for` loop).
     fn apply_stmt_loop_cost(&mut self, e: ExprId, cost: LoopCost) {
         let Some(&node) = self.out.buffers.0.exprs.get(e.0 as usize) else { return };
-        match Expr::decode(node) {
-            Ok(Expr::Loop { body, source, cost: existing }) => {
-                let merged = if existing == LoopCost::Normal { cost } else { LoopCost::Invalid };
-                self.out.buffers.0.exprs[e.0 as usize] = Expr::Loop { body, source, cost: merged }.encode();
-            }
-            Ok(Expr::Match { arms, source: MatchSource::ForLoop, .. }) => {
-                let Some(&arm_node) = self.out.buffers.0.rows.get(arms.start as usize) else { return };
-                let Ok(arm) = Arm::decode(arm_node) else { return };
-                let Some(&lp_node) = self.out.buffers.0.exprs.get(arm.body.0 as usize) else { return };
-                if let Ok(Expr::Loop { body, source, cost: existing }) = Expr::decode(lp_node) {
-                    let merged = if existing == LoopCost::Normal { cost } else { LoopCost::Invalid };
-                    self.out.buffers.0.exprs[arm.body.0 as usize] = Expr::Loop { body, source, cost: merged }.encode();
-                }
-            }
-            _ => {}
-        }
+        let expr = Expr::decode(node);
+        let (target, expr) = if let Ok(Expr::Match { arms, source: MatchSource::ForLoop, .. }) = expr {
+            let Some(&arm_node) = self.out.buffers.0.rows.get(arms.start as usize) else { return };
+            let Ok(arm) = Arm::decode(arm_node) else { return };
+            let Some(&lp_node) = self.out.buffers.0.exprs.get(arm.body.0 as usize) else { return };
+            (arm.body, Expr::decode(lp_node))
+        } else {
+            (e, expr)
+        };
+        let Ok(Expr::Loop { body, source, cost: existing }) = expr else { return };
+        let merged = if existing == LoopCost::Normal { cost } else { LoopCost::Invalid };
+        self.out.buffers.0.exprs[target.0 as usize] = Expr::Loop { body, source, cost: merged }.encode();
     }
 
     fn first_pred(&self, f: &Frame) -> CfgAnswer {
@@ -4134,7 +4132,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     answer: answer == CfgAnswer::Yes,
                 };
                 match answer {
-                    CfgAnswer::Need => self.needs.atoms.push(r),
+                    CfgAnswer::Need => with alloc = self.alloc { self.needs.atoms.value_mut().push(r) },
                     CfgAnswer::Yes | CfgAnswer::No => with alloc = self.alloc { self.out.buffers.0.cfg.push(read.encode()) },
                 }
                 self.push(V::Pred(answer), NONE, r);
@@ -4173,12 +4171,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     all = match (all, a) {
                         (CfgAnswer::No, _) | (_, CfgAnswer::No) => CfgAnswer::No,
                         (CfgAnswer::Need, _) | (_, CfgAnswer::Need) => CfgAnswer::Need,
-                        _ => CfgAnswer::Yes,
+                        (CfgAnswer::Yes, CfgAnswer::Yes) => CfgAnswer::Yes,
                     };
                     any = match (any, a) {
                         (CfgAnswer::Yes, _) | (_, CfgAnswer::Yes) => CfgAnswer::Yes,
                         (CfgAnswer::Need, _) | (_, CfgAnswer::Need) => CfgAnswer::Need,
-                        _ => CfgAnswer::No,
+                        (CfgAnswer::No, CfgAnswer::No) => CfgAnswer::No,
                     };
                 }
                 V::CfgStr => {
@@ -4249,19 +4247,23 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             // or not) destructures; `..` alone and `_` alone stay one assignment.
             let mut place = lhs;
             for _ in 0..=self.out.buffers.0.exprs.len() {
-                match Expr::decode(self.out.buffers.0.exprs[place.0 as usize]) {
-                    Ok(Expr::Paren(inner)) => place = inner,
-                    Ok(Expr::Tuple { .. } | Expr::Array { .. } | Expr::Call { .. }) => return self.destructuring_assign(lhs, rhs),
-                    Ok(Expr::Struct { path, fields, .. }) => {
-                        let range_full = PathRef::decode(self.out.buffers.0.paths[path.0 as usize])
-                            .is_ok_and(|p| p.lang == Some(LangItem::RangeFull));
-                        if range_full && fields.len == 0 {
-                            break;
-                        }
-                        return self.destructuring_assign(lhs, rhs);
-                    }
-                    _ => break,
+                let expr = Expr::decode(self.out.buffers.0.exprs[place.0 as usize]);
+                if let Ok(Expr::Paren(inner)) = expr {
+                    place = inner;
+                    continue;
                 }
+                if let Ok(Expr::Struct { path, fields, .. }) = expr {
+                    let range_full = PathRef::decode(self.out.buffers.0.paths[path.0 as usize])
+                        .is_ok_and(|p| p.lang == Some(LangItem::RangeFull));
+                    if range_full && fields.len == 0 {
+                        break;
+                    }
+                    return self.destructuring_assign(lhs, rhs);
+                }
+                if matches!(expr, Ok(Expr::Tuple { .. } | Expr::Array { .. } | Expr::Call { .. })) {
+                    return self.destructuring_assign(lhs, rhs);
+                }
+                break;
             }
             return Expr::Assign { lhs, rhs };
         }
@@ -4506,8 +4508,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let fragment = match place {
             MacroPlace::Pat => blaze_expand::Fragment::Pat,
             MacroPlace::Type => blaze_expand::Fragment::Type,
-            _ if in_stmt => blaze_expand::Fragment::Stmts,
-            _ => blaze_expand::Fragment::Expr,
+            MacroPlace::Expr | MacroPlace::Stmt | MacroPlace::Item => {
+                if in_stmt { blaze_expand::Fragment::Stmts } else { blaze_expand::Fragment::Expr }
+            }
         };
         let path_range = self.path_range(path, r);
         let request = Request { range: r, path, path_range, input, place, fragment };
@@ -4800,9 +4803,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let existing_ret_pat = self.vals.0[fn_base..].iter().find_map(|v| (v.v == V::RetPat).then_some(v.id));
         let (pat_id, name_hash) = if let Some(pid) = existing_ret_pat {
             self.buffers.0.frames[fn_idx].aux = pid;
-            let key = match Pat::decode(self.out.buffers.0.pats[pid as usize]) {
-                Ok(Pat::Bind { name, .. }) => self.local_key(name),
-                _ => Name::of("result").0,
+            let key = if let Ok(Pat::Bind { name, .. }) = Pat::decode(self.out.buffers.0.pats[pid as usize]) {
+                self.local_key(name)
+            } else {
+                Name::of("result").0
             };
             (pid, key)
         } else if self.buffers.0.frames[fn_idx].aux != NONE {

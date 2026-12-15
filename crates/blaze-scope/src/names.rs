@@ -19,7 +19,7 @@ use core::fmt;
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::{
     BindingState, Def, DefKind, Edition, Namespace, Node, Passed, PathKind, RefusedWhy, Sources, Through, ThroughScratch,
     Visibility, through_in,
@@ -27,7 +27,7 @@ use blaze_surface::{
 
 use crate::builtin::builtin_type_in;
 use crate::facts::Name;
-use crate::guarded::guard;
+use crate::guarded::{GuardedVec, guard};
 
 mod seam;
 pub use seam::{RootRead, ScopeRead, VariantHit, variant_in};
@@ -379,19 +379,19 @@ pub fn macro_path<N: Name, W: World<N>>(world: &W, module: ItemKey, written: Wri
 /// The traits method resolution may use in `module`: its own trait bindings and `use .. as _`
 /// imports, the traits its globs reach (each glob source once), and the standard prelude's;
 /// sorted, without repeats.
-pub fn traits_in_scope<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
+pub fn traits_in_scope<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<GuardedVec<'a, ItemKey>, PathError> {
     with alloc = alloc { traits_from(world, module, true) }
 }
 
 /// The traits reachable from `module` through a glob import `use module::*;` in another scope:
 /// its own trait bindings, `use .. as _` imports, and the traits its globs reach, WITHOUT
 /// `module`'s crate's implicit standard prelude (which a glob import never re-exports).
-pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<AVec<'a, ItemKey>, PathError> {
+pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<GuardedVec<'a, ItemKey>, PathError> {
     with alloc = alloc { traits_from(world, module, false) }
 }
 
-fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool) -> Result<AVec<'a, ItemKey>, PathError> using alloc: Alloc<'a> {
-    let mut out: AVec<'a, ItemKey> = AVec::new_in(alloc);
+fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool) -> Result<GuardedVec<'a, ItemKey>, PathError> using alloc: Alloc<'a> {
+    let mut out: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
     let mut seen = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
     let mut stack = guard(Vec::new(), alloc);
     stack.0.push(module);

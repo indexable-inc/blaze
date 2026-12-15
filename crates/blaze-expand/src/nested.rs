@@ -6,7 +6,8 @@
 //! resolution, and their items' extents a parse, so the caller's parse of the expansion (the
 //! same one a file's items come from) finds them.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use crate::GuardedVec;
 
 use crate::{
     error::StreamError,
@@ -18,10 +19,12 @@ use crate::{
 pub fn find_calls<'a>(
     stream: &TokenStream<'_>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, NestedCall>, StreamError> {
-    let mut found = Vec::new_in(alloc);
-    visit_calls(stream, |call| found.push(call));
-    Ok(found)
+) -> Result<GuardedVec<'a, NestedCall>, StreamError> {
+    with alloc = alloc {
+        let mut found = GuardedVec::empty();
+        visit_calls(stream, |call| found.push(call));
+        Ok(found)
+    }
 }
 
 pub(crate) fn visit_calls(stream: &TokenStream<'_>, mut emit: impl FnMut(NestedCall)) {

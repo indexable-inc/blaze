@@ -39,7 +39,7 @@
 
 use blaze_id::{ContentId, ItemKey};
 use blaze_ids::{Domain, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use crate::guarded::{GuardedVec, guard};
 
@@ -345,41 +345,16 @@ pub struct ExpansionRecord<'s> {
     pub column: &'s [u8],
 }
 
-// Stored records leave through Split. Scratch records never leave the allocator scope.
-trait RecordBuffer: core::ops::Deref<Target = [u8]> {
-    fn append_parts(&mut self, size: usize, parts: &[&[u8]]) using alloc: Alloc<'_>;
-}
-
-impl RecordBuffer for Vec<u8> {
-    #[inline]
-    fn append_parts(&mut self, size: usize, parts: &[&[u8]]) using alloc: Alloc<'_> {
-        self.reserve(size);
-        for part in parts {
-            self.extend_from_slice(part);
-        }
-    }
-}
-
-impl RecordBuffer for AVec<'_, u8> {
-    #[inline]
-    fn append_parts(&mut self, size: usize, parts: &[&[u8]]) using alloc: Alloc<'_> {
-        self.reserve(size);
-        for part in parts {
-            self.extend_from_slice(part);
-        }
-    }
-}
-
 impl<'s> ExpansionRecord<'s> {
     /// Writes the raw (uncompressed, `FLAG_RAW`) record of `text` with `column` to `out`.
     pub fn write_raw(text: &str, column: &[u8], out: &mut Vec<u8>) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
-        Self::write_raw_to(text, column, out)
-    }
-
-    fn write_raw_to(text: &str, column: &[u8], out: &mut impl RecordBuffer) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
         let head = head_with_flags(text, column, FLAG_RAW)?;
         let padded = pad4(text.len());
-        out.append_parts(RECORD_HEAD + padded + column.len(), &[&head, text.as_bytes(), &ZEROS[..padded - text.len()], column]);
+        out.reserve(RECORD_HEAD + padded + column.len());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(&ZEROS[..padded - text.len()]);
+        out.extend_from_slice(column);
         Ok(())
     }
 
@@ -390,8 +365,8 @@ impl<'s> ExpansionRecord<'s> {
         column: &[u8],
         encoder: &mut blaze_zstd::ZstdEncoder<Alloc<'a>>,
         raw_buf: &mut Vec<u8>,
-        comp_buf: &mut AVec<'a, u8>,
-        out: &mut impl RecordBuffer,
+        comp_buf: &mut blaze_own::Vec<u8, Alloc<'a>>,
+        out: &mut Vec<u8>,
     ) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
         let pad = pad4(text.len()) - text.len();
         let raw_len = text.len() + pad + column.len();
@@ -413,18 +388,20 @@ impl<'s> ExpansionRecord<'s> {
             if comp_buf.len() < raw_len {
                 let flag = if col_transformed { FLAG_ZSTD_COL } else { FLAG_ZSTD };
                 let head = head_with_flags(text, column, flag)?;
-                out.append_parts(RECORD_HEAD + comp_buf.len(), &[&head, comp_buf.as_slice()]);
+                out.reserve(RECORD_HEAD + comp_buf.len());
+                out.extend_from_slice(&head);
+                out.extend_from_slice(comp_buf.as_slice());
                 return Ok(());
             }
         }
-        Self::write_raw_to(text, column, out)
+        Self::write_raw(text, column, out)
     }
 
     /// The record of `text` with `column`, appended to `out` (zstd-compressed when smaller).
     pub fn write(text: &str, column: &[u8], out: &mut Vec<u8>) -> Result<(), ExpansionRecordsError> using alloc: Alloc<'_> {
         let mut encoder = blaze_zstd::ZstdEncoder::try_new_in(alloc).map_err(ExpansionRecordsError::Zstd)?;
         let mut raw_buf = guard(Vec::new(), alloc);
-        let mut comp_buf = AVec::new_in(alloc);
+        let mut comp_buf = blaze_own::Vec::new_in(alloc);
         Self::write_with_encoder(text, column, &mut encoder, &mut raw_buf.0, &mut comp_buf, out)
     }
 
@@ -504,15 +481,15 @@ impl<'s> ExpansionRecord<'s> {
 #[derive(Debug)]
 pub struct Record<'a> {
     pub key: ContentId,
-    pub bytes: AVec<'a, u8>,
+    pub bytes: GuardedVec<'a, u8>,
 }
 
 /// A crate's expansions split: its directory (the section of its record) and each distinct
 /// record its calls name, sorted by key, each once.
 #[derive(Debug)]
 pub struct Split<'a> {
-    pub directory: AVec<'a, u8>,
-    pub records: AVec<'a, Record<'a>>,
+    pub directory: GuardedVec<'a, u8>,
+    pub records: GuardedVec<'a, Record<'a>>,
 }
 
 /// One call that made a text, as the writer takes it.
@@ -542,12 +519,12 @@ impl<'n, 'a> Prepared<'n, 'a> {
     /// Encodes the directory section (form 5) given `stored_keys` (one [`record_key`] per entry
     /// in [`Prepared::unique`], in the same order). Returns `(directory_bytes, unique_to_sorted_order)`
     /// where `unique_to_sorted_order` is the permutation of `0..unique.len()` sorted by `stored_keys`.
-    pub fn finish_directory(self, stored_keys: &[ContentId], alloc: Alloc<'a>) -> Result<(AVec<'a, u8>, AVec<'a, usize>), ExpansionRecordsError> {
+    pub fn finish_directory(self, stored_keys: &[ContentId], alloc: Alloc<'a>) -> Result<(GuardedVec<'a, u8>, GuardedVec<'a, usize>), ExpansionRecordsError> {
         let count = fits(self.calls.len(), "a crate's macro calls")?;
         let n_rec = stored_keys.len();
         let rec_count = fits(n_rec, "a crate's expansion records")?;
         // Deterministic record-key order (sorted by stored ContentId, rule 25).
-        let mut order: AVec<'a, usize> = AVec::from_iter_in(0..n_rec, alloc);
+        let mut order = GuardedVec::from_iter_in(0..n_rec, alloc);
         order.sort_unstable_by_key(|&u| stored_keys.get(u).copied().unwrap_or_default());
         let mut rank: GuardedVec<'_, u32> = GuardedVec::new_in(alloc);
         rank.resize(n_rec, 0);
@@ -559,7 +536,7 @@ impl<'n, 'a> Prepared<'n, 'a> {
         let blob: usize = self.calls.iter().map(|c| c.call_part.len()).sum();
         fits(blob, "a crate's call parts")?;
         let keys_bytes = n_rec.checked_mul(32).ok_or(ExpansionRecordsError::TooBig { what: "a crate's expansion record keys", bytes: usize::MAX })?;
-        let mut directory = AVec::with_capacity_in(DIRECTORY_HEAD + keys_bytes + self.calls.len() * DIRECTORY_ROW + blob, alloc);
+        let mut directory = GuardedVec::with_capacity_in(DIRECTORY_HEAD + keys_bytes + self.calls.len() * DIRECTORY_ROW + blob, alloc);
         directory.extend_from_slice(&count.to_le_bytes());
         directory.extend_from_slice(&DIRECTORY_FORM.to_le_bytes());
         directory.extend_from_slice(&rec_count.to_le_bytes());
@@ -596,8 +573,8 @@ fn compress_one<'a>(
     column: &[u8],
     encoder: &mut blaze_zstd::ZstdEncoder<Alloc<'a>>,
     raw_buf: &mut Vec<u8>,
-    comp_buf: &mut AVec<'a, u8>,
-    out: &mut impl RecordBuffer,
+    comp_buf: &mut blaze_own::Vec<u8, Alloc<'a>>,
+    out: &mut Vec<u8>,
 ) -> Result<ContentId, ExpansionRecordsError> using alloc: Alloc<'_> {
     ExpansionRecord::write_with_encoder(text, column, encoder, raw_buf, comp_buf, out)?;
     Ok(record_key(out))
@@ -612,7 +589,7 @@ pub fn compress_chunk<A: core::alloc::Allocator + Copy>(
 ) -> Result<blaze_own::Vec<(ContentId, blaze_own::Vec<u8, A>), A>, ExpansionRecordsError> {
     let mut encoder = blaze_zstd::ZstdEncoder::try_new_in(scratch).map_err(ExpansionRecordsError::Zstd)?;
     let mut raw_buf = guard(Vec::new(), scratch);
-    let mut comp_buf: AVec<'_, u8> = AVec::new_in(scratch);
+    let mut comp_buf = blaze_own::Vec::new_in(scratch);
     let mut tmp_out = guard(Vec::new(), scratch);
     let mut out = blaze_own::Vec::with_capacity_in(chunk.len(), out_alloc);
     for &(text, column) in chunk {
@@ -686,23 +663,23 @@ pub fn write<'a>(names: &CrateNames<'_>, alloc: Alloc<'a>) -> Result<Split<'a>, 
     let prepared = prepare(names, alloc)?;
     let n_rec = prepared.unique.len();
     let mut stored_keys: GuardedVec<'_, ContentId> = GuardedVec::with_capacity_in(n_rec, alloc);
-    let mut raw_records: GuardedVec<'_, AVec<'a, u8>> = GuardedVec::with_capacity_in(n_rec, alloc);
+    let mut raw_records = GuardedVec::with_capacity_in(n_rec, alloc);
     let mut encoder = blaze_zstd::ZstdEncoder::try_new_in(alloc).map_err(ExpansionRecordsError::Zstd)?;
     let mut raw_buf = guard(Vec::new(), alloc);
-    let mut comp_buf: AVec<'_, u8> = AVec::new_in(alloc);
+    let mut comp_buf = blaze_own::Vec::new_in(alloc);
     for &(text, column) in prepared.unique.iter() {
-        let mut bytes = AVec::new_in(alloc);
+        let mut bytes = guard(Vec::new(), alloc);
         let key = with alloc = alloc {
-            compress_one(text, column, &mut encoder, &mut raw_buf.0, &mut comp_buf, &mut bytes)
+            compress_one(text, column, &mut encoder, &mut raw_buf.0, &mut comp_buf, &mut bytes.0)
         }?;
         stored_keys.push(key);
-        raw_records.push(bytes);
+        raw_records.push(GuardedVec::from_guard(bytes));
     }
     let (directory, order) = prepared.finish_directory(&stored_keys, alloc)?;
-    let mut records: AVec<'a, Record<'a>> = AVec::with_capacity_in(n_rec, alloc);
+    let mut records = GuardedVec::with_capacity_in(n_rec, alloc);
     for &u in order.iter() {
         if let (Some(slot), Some(&key)) = (raw_records.get_mut(u), stored_keys.get(u)) {
-            let bytes = core::mem::replace(slot, AVec::new_in(alloc));
+            let bytes = core::mem::replace(slot, GuardedVec::new_in(alloc));
             records.push(Record { key, bytes });
         }
     }

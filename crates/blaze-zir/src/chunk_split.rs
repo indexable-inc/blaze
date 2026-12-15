@@ -22,7 +22,7 @@
 
 use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, TokenKind, skip_body, tokenize, validate};
 use blaze_own::{Alloc, cap::Vec};
-use crate::scratch::{Guarded, guard};
+use crate::scratch::guard;
 use blaze_surface::Range;
 
 /// Files strictly smaller than 64 KiB take the O(1) whole-file fast path with zero scanning.
@@ -73,7 +73,7 @@ pub enum ChunkSplitError {
 /// Result of splitting a source file into partition-invariant top-level chunks.
 pub struct ChunkPlan<'a> {
     /// Contiguous, non-overlapping byte ranges covering `0..len` in source order.
-    pub chunks: Guarded<'a, Vec<Range>>,
+    pub chunks: crate::Guarded<'a, Vec<Range>>,
     /// Whether the O(1) fast path or the mega-file boundary scanner ran.
     pub path: SplitPath,
     /// Number of input bytes scanned by the lexer/skipper (strictly `0` on the fast path).
@@ -167,7 +167,7 @@ using alloc: Alloc<'a> {
         alloc,
     );
     chunks.try_push(Range::new(0, end)).map_err(|_| ChunkSplitError::AllocFailed)?;
-    Ok(ChunkPlan { chunks, path: SplitPath::FastWholeFile, bytes_scanned: 0 })
+    Ok(ChunkPlan { chunks: chunks.freeze(), path: SplitPath::FastWholeFile, bytes_scanned: 0 })
 }
 
 /// Pending top-level cut decided once the next non-trivia token arrives.
@@ -307,7 +307,7 @@ using alloc: Alloc<'a> {
 
     chunks.try_push(Range::new(chunk_start, end)).map_err(|_| ChunkSplitError::AllocFailed)?;
 
-    Ok(ChunkPlan { chunks, path: SplitPath::MegaFileScanned, bytes_scanned: bytes.len() })
+    Ok(ChunkPlan { chunks: chunks.freeze(), path: SplitPath::MegaFileScanned, bytes_scanned: bytes.len() })
 }
 
 #[cfg(test)]
@@ -317,6 +317,7 @@ mod tests {
     use blaze_surface::Edition;
 
     use super::*;
+    use crate::scratch::Guarded;
     use crate::file_items::{Assembled, Outline, outline, outline_item};
 
     #[test]

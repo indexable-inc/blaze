@@ -42,7 +42,7 @@ fn a_struct_under_a_prelude_path_derive_is_declared() {
             .item_at(names.root(1), Namespace::Types, Written { kind: PathKind::Plain, segments }, g)
             .unwrap_or_else(|e| panic!("dep declares `{name}`: {e}; notes {:?}", names.notes(1)));
     }
-    let errors = &names.krate(0).done.get(&names.root(0)).expect("the root is done").scope.errors;
+    let errors = &names.krate(0).done.get(&names.root(0)).expect("the root is done").scope.0.errors;
     assert!(errors.is_empty(), "the imports resolve: {errors:?}");
 }
 
@@ -277,8 +277,8 @@ match decoder.try_decode() {
 ```
 "##
     )"###;
-    cfg.attr_with_stack(&mut attrs, parquet_attr, &mut stack);
-    cfg.attr_with_stack(&mut attrs, "derive(Debug)", &mut stack);
+    cfg.attr(&mut attrs, parquet_attr, &mut stack);
+    cfg.attr(&mut attrs, "derive(Debug)", &mut stack);
     assert!(attrs.cfg_ok, "active cfg_attr must keep item");
     assert_eq!(attrs.attr_macro, None, "raw doc string must not invent an attribute macro");
     assert!(attrs.others.is_empty(), "raw doc string must not leak unknown attributes: {:?}", attrs.others);

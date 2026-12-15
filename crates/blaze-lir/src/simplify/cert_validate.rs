@@ -19,20 +19,23 @@
 //!
 //! Pure sans-IO, `#![no_std]`, `#![forbid(unsafe_code)]`, deterministic, explicit allocator only.
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use blaze_cert::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert, PredId,
     prove_bv,
 };
 use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
-use blaze_cert::cic_solver::{ProveOpts, ProveVerdict, prove_refinement};
+use blaze_cert::cic_solver::{ProofCertificate, ProveOpts, ProveVerdict, prove_refinement};
 use blaze_cert::pcc::{
     EffectManifest, PccEnvelope, VerifiedArtifact, blake3_bytes, seal_bitvec_lrat,
     seal_coinductive_lrat, verify_pcc_envelope,
 };
-use blaze_own::{AString, AVec, Alloc, LinearGuard};
-use blaze_own::cap::Vec;
+use blaze_cert::Guarded;
+use blaze_own::{Alloc, LinearGuard};
+use blaze_own::cap::{String, Vec};
+
+use super::cert_text;
 
 use crate::{
     Block, IntCond, Op, Scalar, Ty, View,
@@ -158,13 +161,35 @@ impl Default for CertValidateOpts {
 /// Kernel-verified symbolic translation validation certificate for a LIR pass.
 #[derive(Debug)]
 pub struct LirProofCert<'a> {
-    pub pass_name: AString<'a>,
-    pub export_text: AString<'a>,
-    pub axioms: AVec<'a, AString<'a>>,
+    pub pass_name: Guarded<'a, String>,
+    pub export_text: Guarded<'a, String>,
+    pub(super) axioms: Option<Guarded<'a, Vec<Guarded<'a, String>>>>,
     pub proof_steps: u32,
     pub fuel_used: u32,
     pub round_trip_verified: bool,
     pub fingerprint: u64,
+}
+
+impl<'a> LirProofCert<'a> {
+    pub(super) fn from_kernel(cert: ProofCertificate<'a>) -> Self {
+        Self {
+            pass_name: cert.theorem_name,
+            export_text: cert.export_text,
+            axioms: Some(cert.axioms),
+            proof_steps: cert.proof_steps,
+            fuel_used: cert.fuel_used,
+            round_trip_verified: cert.round_trip_verified,
+            fingerprint: cert.fingerprint,
+        }
+    }
+
+    /// Exact bitvector proofs have no kernel axioms.
+    pub fn axioms(&self) -> &[Guarded<'a, String>] {
+        match &self.axioms {
+            Some(names) => names.as_slice(),
+            None => &[],
+        }
+    }
 }
 
 /// Result of [`certify_lir_equivalence`].
@@ -173,11 +198,11 @@ pub enum LirCertOutcome<'a> {
     /// Equivalence/refinement proved symbolically across all inputs inside `KernelEnv`.
     Certified(LirProofCert<'a>),
     /// Miscompilation caught by falsification, vacuity check, or signature mismatch.
-    Refuted { reason: AString<'a> },
+    Refuted { reason: Guarded<'a, String> },
     /// Falsification found no bug, but proof search exhausted `fuel` with open subgoals.
-    Open { remaining_goals: AString<'a>, fuel_used: u32 },
+    Open { remaining_goals: Guarded<'a, String>, fuel_used: u32 },
     /// One of the functions uses an operation/CFG outside the pure scalar DAG subset.
-    Unsupported { reason: AString<'a> },
+    Unsupported { reason: Guarded<'a, String> },
 }
 
 impl LirCertOutcome<'_> {
@@ -978,40 +1003,34 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
     let mut before_cic = match lower_lir_to_cic("before", before, alloc) {
         Ok(f) => f,
         Err(err) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "before: {err}");
+            let reason = cert_text(alloc, format_args!("before: {err}"));
             return LirCertOutcome::Unsupported { reason };
         }
     };
     let mut after_cic = match lower_lir_to_cic("after", after, alloc) {
         Ok(f) => f,
         Err(err) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "after: {err}");
+            let reason = cert_text(alloc, format_args!("after: {err}"));
             return LirCertOutcome::Unsupported { reason };
         }
     };
 
     if before_cic.params.len() != after_cic.params.len() || before_cic.ret_ty != after_cic.ret_ty {
-        let mut reason = AString::new_in(alloc);
-        let _ = write!(
-            &mut reason,
+        let reason = cert_text(alloc, format_args!(
             "signature mismatch in pass `{pass_name}`: before ({} params -> {:?}) vs after ({} params -> {:?})",
             before_cic.params.len(),
             before_cic.ret_ty,
             after_cic.params.len(),
             after_cic.ret_ty,
-        );
+        ));
         return LirCertOutcome::Refuted { reason };
     }
     for (idx, (bp, ap)) in before_cic.params.iter().zip(after_cic.params.iter()).enumerate() {
         if bp.ty != ap.ty {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
+            let reason = cert_text(alloc, format_args!(
                 "param {idx} type mismatch in pass `{pass_name}`: before {:?} vs after {:?}",
                 bp.ty, ap.ty
-            );
+            ));
             return LirCertOutcome::Refuted { reason };
         }
     }
@@ -1029,7 +1048,7 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
             alloc,
         ) {
             BvTranslationVerdict::Certified(bv_cert) => {
-                let pcc_wire = blaze_cert::pcc::serialize_envelope(&bv_cert.envelope, alloc);
+                let pcc_wire = with alloc = alloc { blaze_cert::pcc::serialize_envelope(&bv_cert.envelope) };
                 let digest = bv_cert.verified.envelope_blake3();
                 let raw_fp = u64::from_le_bytes([
                     digest[0], digest[1], digest[2], digest[3],
@@ -1037,9 +1056,9 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
                 ]);
                 let fp = cert_fingerprint(pass_name, pcc_wire.as_str(), raw_fp);
                 return LirCertOutcome::Certified(LirProofCert {
-                    pass_name: AString::from_str_in(pass_name, alloc),
+                    pass_name: bv_cert.pass_name,
                     export_text: pcc_wire,
-                    axioms: AVec::new_in(alloc),
+                    axioms: None,
                     proof_steps: bv_cert.verified.checked_steps(),
                     fuel_used: bv_cert.lrat_cert.conflicts.max(1),
                     round_trip_verified: bv_cert.lrat_cert.fresh_verified,
@@ -1047,12 +1066,10 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
                 });
             }
             BvTranslationVerdict::Miscompiled(ce) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(
-                    &mut reason,
+                let reason = cert_text(alloc, format_args!(
                     "pass `{pass_name}` refuted by exact bitvector solver: {:?}",
                     ce.bv_values.as_slice(),
-                );
+                ));
                 return LirCertOutcome::Refuted { reason };
             }
             BvTranslationVerdict::BudgetExceeded { .. }
@@ -1066,24 +1083,18 @@ pub(crate) fn certify_lir_equivalence_with_proofs<'a>(
         ProveVerdict::Proved(cert) => {
             let fp = cert_fingerprint(pass_name, cert.export_text.as_str(), cert.fingerprint);
             LirCertOutcome::Certified(LirProofCert {
-                pass_name: AString::from_str_in(pass_name, alloc),
-                export_text: cert.export_text,
-                axioms: cert.axioms,
-                proof_steps: cert.proof_steps,
-                fuel_used: cert.fuel_used,
-                round_trip_verified: cert.round_trip_verified,
+                pass_name: with alloc = alloc { Guarded::from_str(pass_name) },
                 fingerprint: fp,
+                ..LirProofCert::from_kernel(cert)
             })
         }
         ProveVerdict::Refuted(cex) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
+            let reason = cert_text(alloc, format_args!(
                 "pass `{pass_name}` refuted: {} (inputs={:?}, output={:?})",
-                cex.reason,
+                cex.reason.as_str(),
                 cex.inputs.as_slice(),
                 cex.output,
-            );
+            ));
             LirCertOutcome::Refuted { reason }
         }
         ProveVerdict::Vacuous { reason } => LirCertOutcome::Refuted { reason },
@@ -1117,7 +1128,7 @@ pub fn certify_lir_equivalence<'a>(
 /// certificate for a LIR optimization pass (`BLAZE-PCC-V1`).
 #[derive(Debug)]
 pub struct BvTranslationCert<'a> {
-    pub pass_name: AString<'a>,
+    pub pass_name: Guarded<'a, String>,
     pub before_blake3: [u8; 32],
     pub after_blake3: [u8; 32],
     /// For canonical single-backedge loop TV (`CertKind::CoinductiveLrat`), holds the base-case
@@ -1141,7 +1152,7 @@ pub enum BvTranslationVerdict<'a> {
     BudgetExceeded { conflicts: u32 },
     /// Input function or signature is outside the pure scalar bitvector DAG subset, or
     /// bit-blasting / PCC verification refused it with a named reason.
-    Refused { reason: AString<'a> },
+    Refused { reason: Guarded<'a, String> },
 }
 
 impl BvTranslationVerdict<'_> {
@@ -2674,7 +2685,7 @@ fn init_shared_entry_params<'a>(
     proofs: &[super::semproof::ParamProof],
     bv: &mut BvBuilder<'a>,
     shared_params: &mut Vec<BvVal>,
-) -> Result<(), AString<'a>> using alloc: Alloc<'a> {
+) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
     let before_params = before.params(Block(0));
     let after_params = after.params(Block(0));
     shared_params.reserve_exact(before_params.len());
@@ -2682,26 +2693,22 @@ fn init_shared_entry_params<'a>(
         let b_ty = match lower_bv_ty(Ty(before.tys[b_inst])) {
             Ok(t) => t,
             Err(err) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "before param {idx}: {err}");
+                let reason = cert_text(alloc, format_args!("before param {idx}: {err}"));
                 return Err(reason);
             }
         };
         let a_ty = match lower_bv_ty(Ty(after.tys[a_inst])) {
             Ok(t) => t,
             Err(err) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "after param {idx}: {err}");
+                let reason = cert_text(alloc, format_args!("after param {idx}: {err}"));
                 return Err(reason);
             }
         };
         if b_ty != a_ty {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
+            let reason = cert_text(alloc, format_args!(
                 "param {idx} type mismatch in pass `{pass_name}`: before {:?} vs after {:?}",
                 b_ty, a_ty
-            );
+            ));
             return Err(reason);
         }
         let pname = PARAM_NAMES[idx];
@@ -2712,8 +2719,9 @@ fn init_shared_entry_params<'a>(
                 BvVal::Bv { id, width: w, known_const: None }
             }
             BvScalarTy::Unit => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "param {idx} in pass `{pass_name}` cannot be unit");
+                let reason = cert_text(alloc, format_args!(
+                    "param {idx} in pass `{pass_name}` cannot be unit"
+                ));
                 return Err(reason);
             }
         };
@@ -2770,11 +2778,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let a_hdr_params = after.params(al.header);
     let k = b_hdr_params.len();
     if k > MAX_LOOP_PHIS {
-        let mut reason = AString::new_in(alloc);
-        let _ = write!(
-            &mut reason,
+        let reason = cert_text(alloc, format_args!(
             "canonical loop `{pass_name}` has {k} header phis (max {MAX_LOOP_PHIS})",
-        );
+        ));
         return BvTranslationVerdict::Refused { reason };
     }
 
@@ -2784,21 +2790,17 @@ fn validate_canonical_loop_bv_lrat<'a>(
         match detect_osr_aux(before, bl, after, al) {
             Some(spec) => Some(spec),
             None => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(
-                    &mut reason,
+                let reason = cert_text(alloc, format_args!(
                     "canonical loop `{pass_name}` extra header phi does not match linear OSR pattern"
-                );
+                ));
                 return BvTranslationVerdict::Refused { reason };
             }
         }
     } else {
-        let mut reason = AString::new_in(alloc);
-        let _ = write!(
-            &mut reason,
+        let reason = cert_text(alloc, format_args!(
             "canonical loop `{pass_name}` phi count mismatch: before {k} vs after {}",
             a_hdr_params.len()
-        );
+        ));
         return BvTranslationVerdict::Refused { reason };
     };
 
@@ -2813,26 +2815,22 @@ fn validate_canonical_loop_bv_lrat<'a>(
         let b_ty = match lower_bv_ty(Ty(before.tys[b_pi])) {
             Ok(t) => t,
             Err(err) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "before loop phi {idx}: {err}");
+                let reason = cert_text(alloc, format_args!("before loop phi {idx}: {err}"));
                 return BvTranslationVerdict::Refused { reason };
             }
         };
         let a_ty = match lower_bv_ty(Ty(after.tys[a_pi])) {
             Ok(t) => t,
             Err(err) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "after loop phi {idx}: {err}");
+                let reason = cert_text(alloc, format_args!("after loop phi {idx}: {err}"));
                 return BvTranslationVerdict::Refused { reason };
             }
         };
         if b_ty != a_ty || b_ty == BvScalarTy::Unit {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
+            let reason = cert_text(alloc, format_args!(
                 "canonical loop `{pass_name}` phi {idx} type mismatch: before {:?} vs after {:?}",
                 b_ty, a_ty
-            );
+            ));
             return BvTranslationVerdict::Refused { reason };
         }
         with alloc = alloc { phi_tys.push(b_ty) };
@@ -2856,8 +2854,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let b_pre = match pre {
         Ok(p) => p,
         Err(err) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "before preheader: {err}");
+            let reason = cert_text(alloc, format_args!("before preheader: {err}"));
             return BvTranslationVerdict::Refused { reason };
         }
     };
@@ -2868,8 +2865,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let a_pre = match pre {
         Ok(p) => p,
         Err(err) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "after preheader: {err}");
+            let reason = cert_text(alloc, format_args!("after preheader: {err}"));
             return BvTranslationVerdict::Refused { reason };
         }
     };
@@ -2883,11 +2879,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
     };
     for j in 0..k {
         let Some(eq) = bv_val_eq(&mut base_bv, b_base_init[j], a_base_init[j]) else {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
+            let reason = cert_text(alloc, format_args!(
                 "canonical loop `{pass_name}` initial phi {j} representation mismatch"
-            );
+            ));
             return BvTranslationVerdict::Refused { reason };
         };
         with alloc = alloc { init_eqs.push(eq) };
@@ -2934,7 +2928,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
     for (j, &ty) in phi_tys.as_slice().iter().enumerate() {
         let Some(phi_name) = phi_label(j) else {
             return BvTranslationVerdict::Refused {
-                reason: AString::from_str_in("canonical loop phi index exceeds max", alloc),
+                reason: with alloc = alloc { Guarded::from_str("canonical loop phi index exceeds max") },
             };
         };
         let pval = match ty {
@@ -2944,8 +2938,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
                 BvVal::Bv { id, width: w, known_const: None }
             }
             BvScalarTy::Unit => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "canonical loop `{pass_name}` phi {j} cannot be unit");
+                let reason = cert_text(alloc, format_args!(
+                    "canonical loop `{pass_name}` phi {j} cannot be unit"
+                ));
                 return BvTranslationVerdict::Refused { reason };
             }
         };
@@ -2989,8 +2984,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let b_step = match step {
         Ok(s) => s,
         Err(err) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "before loop step: {err}");
+            let reason = cert_text(alloc, format_args!("before loop step: {err}"));
             return BvTranslationVerdict::Refused { reason };
         }
     };
@@ -3012,8 +3006,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let a_step = match step {
         Ok(s) => s,
         Err(err) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "after loop step: {err}");
+            let reason = cert_text(alloc, format_args!("after loop step: {err}"));
             return BvTranslationVerdict::Refused { reason };
         }
     };
@@ -3036,11 +3029,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
     };
     for j in 0..k {
         let Some(eq) = bv_val_eq(&mut step_bv, b_next[j], a_next[j]) else {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
+            let reason = cert_text(alloc, format_args!(
                 "canonical loop `{pass_name}` next phi {j} representation mismatch"
-            );
+            ));
             return BvTranslationVerdict::Refused { reason };
         };
         with alloc = alloc { next_eqs.push(eq) };
@@ -3056,11 +3047,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
             delta_val,
             spec.iv_is_inc,
         ) else {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
+            let reason = cert_text(alloc, format_args!(
                 "canonical loop `{pass_name}` OSR invariant width mismatch"
-            );
+            ));
             return BvTranslationVerdict::Refused { reason };
         };
         step_bv.add_assume(inv_cur);
@@ -3074,11 +3063,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
             delta_val,
             spec.iv_is_inc,
         ) else {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(
-                &mut reason,
+            let reason = cert_text(alloc, format_args!(
                 "canonical loop `{pass_name}` OSR next-state invariant width mismatch"
-            );
+            ));
             return BvTranslationVerdict::Refused { reason };
         };
         with alloc = alloc { next_eqs.push(inv_next) };
@@ -3089,11 +3076,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
     let cont_ok = step_bv.pred_implies(b_step.back_cond, next_all);
     let Some(exit_refines) = build_bv_refinement_goal(&mut step_bv, b_step.exit_out, a_step.exit_out)
     else {
-        let mut reason = AString::new_in(alloc);
-        let _ = write!(
-            &mut reason,
+        let reason = cert_text(alloc, format_args!(
             "canonical loop `{pass_name}` exit return value representation mismatch"
-        );
+        ));
         return BvTranslationVerdict::Refused { reason };
     };
     let not_back = step_bv.pred_not(b_step.back_cond);
@@ -3131,7 +3116,7 @@ fn validate_canonical_loop_bv_lrat<'a>(
             );
             match verify_pcc_envelope(&envelope, &effects, alloc) {
                 Ok(verified) => BvTranslationVerdict::Certified(BvTranslationCert {
-                    pass_name: AString::from_str_in(pass_name, alloc),
+                    pass_name: with alloc = alloc { Guarded::from_str(pass_name) },
                     before_blake3,
                     after_blake3,
                     init_lrat_cert: Some(base_cert),
@@ -3140,8 +3125,9 @@ fn validate_canonical_loop_bv_lrat<'a>(
                     verified,
                 }),
                 Err(err) => {
-                    let mut reason = AString::new_in(alloc);
-                    let _ = write!(&mut reason, "pcc verification failed for `{pass_name}`: {err}");
+                    let reason = cert_text(alloc, format_args!(
+                        "pcc verification failed for `{pass_name}`: {}", err.as_str()
+                    ));
                     BvTranslationVerdict::Refused { reason }
                 }
             }
@@ -3183,16 +3169,14 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
     let before_ret_ty = match lower_bv_ret_ty(before) {
         Ok(ty) => ty,
         Err(err) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "before: {err}");
+            let reason = cert_text(alloc, format_args!("before: {err}"));
             return BvTranslationVerdict::Refused { reason };
         }
     };
     let after_ret_ty = match lower_bv_ret_ty(after) {
         Ok(ty) => ty,
         Err(err) => {
-            let mut reason = AString::new_in(alloc);
-            let _ = write!(&mut reason, "after: {err}");
+            let reason = cert_text(alloc, format_args!("after: {err}"));
             return BvTranslationVerdict::Refused { reason };
         }
     };
@@ -3200,24 +3184,20 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
     let before_params = before.params(Block(0));
     let after_params = after.params(Block(0));
     if before_params.len() != after_params.len() || before_ret_ty != after_ret_ty {
-        let mut reason = AString::new_in(alloc);
-        let _ = write!(
-            &mut reason,
+        let reason = cert_text(alloc, format_args!(
             "signature mismatch in pass `{pass_name}`: before ({} params -> {:?}) vs after ({} params -> {:?})",
             before_params.len(),
             before_ret_ty,
             after_params.len(),
             after_ret_ty,
-        );
+        ));
         return BvTranslationVerdict::Refused { reason };
     }
     if before_params.len() > PARAM_NAMES.len() {
-        let mut reason = AString::new_in(alloc);
-        let _ = write!(
-            &mut reason,
+        let reason = cert_text(alloc, format_args!(
             "pass `{pass_name}`: {}",
             CertLowerError::TooManyParams { count: before_params.len() }
-        );
+        ));
         return BvTranslationVerdict::Refused { reason };
     }
 
@@ -3251,8 +3231,7 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
         match lower_view_into_bv(before, before_ret_ty, shared_params.as_slice(), &mut bv, alloc) {
             Ok(o) => o,
             Err(err) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "before: {err}");
+                let reason = cert_text(alloc, format_args!("before: {err}"));
                 return BvTranslationVerdict::Refused { reason };
             }
         };
@@ -3260,18 +3239,15 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
         match lower_view_into_bv(after, after_ret_ty, shared_params.as_slice(), &mut bv, alloc) {
             Ok(o) => o,
             Err(err) => {
-                let mut reason = AString::new_in(alloc);
-                let _ = write!(&mut reason, "after: {err}");
+                let reason = cert_text(alloc, format_args!("after: {err}"));
                 return BvTranslationVerdict::Refused { reason };
             }
         };
 
     let Some(goal) = build_bv_refinement_goal(&mut bv, before_out, after_out) else {
-        let mut reason = AString::new_in(alloc);
-        let _ = write!(
-            &mut reason,
+        let reason = cert_text(alloc, format_args!(
             "pass `{pass_name}`: return value representation mismatch between before and after"
-        );
+        ));
         return BvTranslationVerdict::Refused { reason };
     };
     bv.set_goal(goal);
@@ -3296,7 +3272,7 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
             );
             match verify_pcc_envelope(&envelope, &effects, alloc) {
                 Ok(verified) => BvTranslationVerdict::Certified(BvTranslationCert {
-                    pass_name: AString::from_str_in(pass_name, alloc),
+                    pass_name: with alloc = alloc { Guarded::from_str(pass_name) },
                     before_blake3,
                     after_blake3,
                     init_lrat_cert: None,
@@ -3305,8 +3281,9 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
                     verified,
                 }),
                 Err(err) => {
-                    let mut reason = AString::new_in(alloc);
-                    let _ = write!(&mut reason, "pcc verification failed for `{pass_name}`: {err}");
+                    let reason = cert_text(alloc, format_args!(
+                        "pcc verification failed for `{pass_name}`: {}", err.as_str()
+                    ));
                     BvTranslationVerdict::Refused { reason }
                 }
             }
@@ -3367,10 +3344,10 @@ mod tests {
                     "{label}: .export certificate text must be non-empty"
                 );
                 assert_ne!(cert.fingerprint, 0, "{label}: BLAKE3 fingerprint must be non-zero");
-                for ax in cert.axioms.iter() {
+                for ax in cert.axioms().iter() {
                     assert!(
                         DEFAULT_ALLOWED_AXIOMS.contains(&ax.as_str()),
-                        "{label}: rogue axiom `{ax}` must not appear"
+                        "{label}: rogue axiom `{}` must not appear", ax.as_str()
                     );
                 }
             }
@@ -3723,7 +3700,7 @@ mod tests {
                     cert.verified.impl_blake3(),
                     "{label}: after_blake3 must bind verified.impl_blake3()"
                 );
-                let wire = blaze_cert::pcc::serialize_envelope(&cert.envelope, alloc);
+                let wire = with alloc = alloc { blaze_cert::pcc::serialize_envelope(&cert.envelope) };
                 let effects = EffectManifest::pure_total();
                 let round_tripped =
                     blaze_cert::pcc::verify_pcc_wire(wire.as_str(), &effects, alloc)
@@ -4067,7 +4044,7 @@ mod tests {
                 assert!(init_cert.fresh_verified);
                 assert!(cert.lrat_cert.fresh_verified);
                 assert!(cert.verified.checked_steps() >= 2);
-                let wire = blaze_cert::pcc::serialize_envelope(&cert.envelope, alloc);
+                let wire = with alloc = alloc { blaze_cert::pcc::serialize_envelope(&cert.envelope) };
                 let rt = blaze_cert::pcc::verify_pcc_wire(
                     wire.as_str(),
                     &EffectManifest::pure_total(),

@@ -20,14 +20,14 @@ use core::cell::RefCell;
 
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::ScopeBuilder;
 
 use super::edit::MemberRefusal;
 use super::switch::{MOST_ROUNDS, Unwritten};
 use super::{Answered, BuiltDeps, Cells, DepAnswer, EnumNames, Filled, FragId, ModId, Outside, Slot};
 use crate::facts::ScopeFacts;
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guarded, GuardedVec};
 use crate::resolve::Built;
 use crate::scope::Resolved;
 use crate::{Def, DefKind, Namespace};
@@ -45,14 +45,14 @@ pub(crate) struct FinishedScopes<'r, 'a> {
     /// Each module's chain up to the root, itself first (`CrateNames::chains`): how a module
     /// no text of the body solve names is reached ([`Outside::chain`]). `None` only under the
     /// planted bug ([`crate::resolve::ReachPlant::Unplaced`]).
-    chains: Option<&'r HashMap<ItemKey, AVec<'a, ItemKey>, Alloc<'a>>>,
+    chains: Option<&'r HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>>,
     read: RefCell<GuardedVec<'a, ItemKey>>,
 }
 
 impl<'r, 'a> FinishedScopes<'r, 'a> {
     pub(crate) fn new(
         done: &'r HashMap<ItemKey, Resolved<'a, &'a str>, Alloc<'a>>,
-        chains: Option<&'r HashMap<ItemKey, AVec<'a, ItemKey>, Alloc<'a>>>,
+        chains: Option<&'r HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>>,
         alloc: Alloc<'a>,
     ) -> FinishedScopes<'r, 'a> {
         FinishedScopes { done, chains, read: RefCell::new(GuardedVec::new_in(alloc)) }
@@ -71,7 +71,7 @@ impl<'a> Outside<&'a str> for FinishedScopes<'_, 'a> {
     fn fill(&self, key: ItemKey, into: &mut Filled<'_, &'a str>) -> Result<Option<ContentId>, MemberRefusal> {
         let Some(r) = self.done.get(&key) else { return Ok(None) };
         self.read.borrow_mut().push(key);
-        let s = &r.scope;
+        let s = &r.scope.0;
         into.bindings.extend(s.bindings.iter().copied());
         into.globs.extend(s.globs.iter().copied());
         into.defs.extend(s.textual.iter().copied());
@@ -272,9 +272,9 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     let mut keys: GuardedVec<'_, ItemKey> = GuardedVec::new_in(work);
     keys.extend(c.modules.iter().filter(|m| m.answered == Answered::Text && !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));
     keys.sort_unstable();
-    let mut out: GuardedVec<'a, (ItemKey, ScopeBuilder<'a, &'a str>)> = GuardedVec::with_capacity_in(keys.len(), alloc);
+    let mut out = GuardedVec::with_capacity_in(keys.len(), alloc);
     for &k in keys.iter() {
-        let Some((scope, unknown)) = c.scope(&ix, k, alloc) else { continue };
+        let Some((scope, unknown)) = (with alloc = alloc { c.scope(&ix, k) }) else { continue };
         if unknown > 0 {
             return Err(Unwritten::Unknown { module: k, count: unknown, why: c.first_unknown(&ix, k) });
         }
@@ -290,7 +290,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
 /// modules outside the body it made (the profile's "modules made for body solves": a body's
 /// chain and reads, never its crate's tree).
 pub(crate) struct BodyCells<'a> {
-    pub(crate) scopes: GuardedVec<'a, (ItemKey, ScopeBuilder<'a, &'a str>)>,
+    pub(crate) scopes: GuardedVec<'a, (ItemKey, Guarded<'a, ScopeBuilder<&'a str>>)>,
     pub(crate) made_outside: usize,
 }
 

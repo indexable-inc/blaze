@@ -1664,7 +1664,7 @@ impl Expr {
             E::Loop { body, source, cost } => {
                 let (b, c) = match source {
                     LoopSource::ForIndices { pat, col_root } => (pat.0, col_root.0),
-                    _ => (0, 0),
+                    LoopSource::Loop | LoopSource::While | LoopSource::ForLoop => (0, 0),
                 };
                 Node { a: body.0, b, c, ..n(9).with(loop_code(source) | ((cost as u16) << 2)) }
             }

@@ -19,11 +19,12 @@
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
-use blaze_own::{ABTreeMap, AVec, Alloc};
+use blaze_own::{ABTreeMap, Alloc};
+use blaze_own::cap::Vec;
 use blaze_surface::{AnonImport, Binding, GlobEdge, Path, ScopeBuilder, ScopeEntry, ScopeError, Site, TextualDef, TextualMark, Unresolved, UseSite};
 
 use super::{CellPlant, Cells, FragId, ItemId, ModId, NAMESPACES, Outcome, Slot, ns_at};
-use crate::guarded::GuardedVec;
+use crate::guarded::{Guarded, GuardedVec, guard};
 use crate::{AmbiguityKind, BindingState, Def, DefKind, Namespace, Origin};
 
 /// What the writer's walk needs of every fragment, made once per crate after the run.
@@ -61,7 +62,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// Write directly into a fresh surface builder. Return the module and count of unknown named
     /// imports and globs, or `None` for a missing, foreign or unread module.
-    pub(super) fn written(&self, out: &mut ScopeBuilder<'_, N>) -> Option<(ModId, u32)> {
+    pub(super) fn written(&self, out: &mut ScopeBuilder<N>) -> Option<(ModId, u32)> using alloc: Alloc<'_> {
         let &m = self.by_key.get(&out.module)?;
         let md = &self.modules[m as usize];
         if md.foreign || md.unread {
@@ -192,12 +193,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// The whole scope of `module` as the record holds it, and how many of its imports and
     /// calls the core left outside what it follows or undecided (with one, the scope is not
     /// the answer); `None` for a key that is no module of this crate.
-    pub(crate) fn scope<'o>(&self, ix: &WriteIndex<'_, N>, module: ItemKey, alloc: Alloc<'o>) -> Option<(ScopeBuilder<'o, N>, u32)> {
-        let mut out = ScopeBuilder::new_in(module, alloc);
-        let (m, mut unknown) = self.written(&mut out)?;
+    pub(crate) fn scope<'o>(&self, ix: &WriteIndex<'_, N>, module: ItemKey) -> Option<(Guarded<'o, ScopeBuilder<N>>, u32)> using alloc: Alloc<'o> {
+        let mut storage = guard(ScopeBuilder::new(module), alloc);
+        let out = &mut storage.0;
+        let (m, mut unknown) = self.written(out)?;
         // The non-glob bindings met so far in tree order: a second target is `Duplicate`.
         let mut seen: ABTreeMap<'_, (Namespace, N), Def> = ABTreeMap::new_in(self.alloc);
-        let mut bind = |ns: Namespace, name: N, def: Def, scope: &mut ScopeBuilder<'o, N>| {
+        let mut bind = |ns: Namespace, name: N, def: Def, scope: &mut ScopeBuilder<N>| {
             let first = *seen.entry((ns, name)).or_insert(def);
             if first != def {
                 scope.errors.push(ScopeError::Duplicate { ns, name, first, second: def });
@@ -205,13 +207,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         };
         let path = |i: ItemId| {
             let it = &self.items[i as usize];
-            Path { kind: it.kind, segments: AVec::from_slice_in(&it.segments, alloc) }
+            Path { kind: it.kind, segments: Vec::from_slice(&it.segments) }
         };
         if let Some(rows) = ix.diagnostics.get(&m) {
             for &name in rows.bad_extern.iter() {
                 out.errors.push(ScopeError::ExternCrate { name });
             }
-            with alloc = alloc { self.vis_errors(m, &rows.bad_vis, &rows.vis_paths, &ix.call, &mut out) }
+            self.vis_errors(m, &rows.bad_vis, &rows.vis_paths, &ix.call, out);
         }
         // The walk: (fragment, next slot, next import, the module's own fragment or a
         // `#[macro_use]` child's carried out). Slots and imports merge by text position.
@@ -221,7 +223,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let text = self.modules[m as usize].text;
         stack.push((text, 0, 0, true));
         for &(ns, name, def) in ix.explicit[text as usize].iter() {
-            bind(ns, name, def, &mut out);
+            bind(ns, name, def, out);
         }
         while let Some(&(f, si, ui, own)) = stack.last() {
             let frag = &self.frags[f as usize];
@@ -267,7 +269,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         for ns in NAMESPACES {
                             let Some((def, vis)) = b[ns_at(ns)] else { continue };
                             if let Some(name) = it.binds {
-                                bind(ns, name, def, &mut out);
+                                bind(ns, name, def, out);
                             }
                             if vis != it.vis && self.plant != CellPlant::NoWiderReexport {
                                 if let Some(name) = leaf {
@@ -319,7 +321,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         // A `#[macro_use]` child outside a one-group solve's members: its
                         // flattened sequence as its record holds it; none held is unknown here.
                         match self.recorded_textual.get(&child) {
-                            Some(r) => out.textual.extend(r.defs.iter().copied()),
+                            Some(r) => out.textual.extend_from_slice(&r.defs),
                             None => unknown += 1,
                         }
                     }
@@ -357,7 +359,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         stack.push((e, 0, 0, own));
                         if own {
                             for &(ns, name, def) in ix.explicit[e as usize].iter() {
-                                bind(ns, name, def, &mut out);
+                                bind(ns, name, def, out);
                             }
                             // R8: a root `extern crate .. as n;` this expansion wrote beside a
                             // dependency's `n`, at the call that wrote it.
@@ -378,9 +380,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // so the plant's order by fragment is the order the work happened to finish in.
         if self.plant == CellPlant::ExportsByExpansionTime {
             by_frag.sort_unstable_by_key(|&(f, order, _)| (f, order));
-            out.macro_exports.extend(by_frag.iter().map(|&(_, _, d)| d));
+            out.macro_exports.extend_from_iter(by_frag.iter().map(|&(_, _, d)| d));
         }
-        Some((out, unknown))
+        Some((storage, unknown))
     }
 
     /// Which kind of unresolved item caused `unknown > 0` for `module` (rule 19: name the cause).

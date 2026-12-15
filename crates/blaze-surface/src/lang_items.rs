@@ -254,7 +254,7 @@ impl<'a> LangItemsView<'a> {
     }
 
     /// Every lang item, by name.
-    pub fn iter(&self) -> impl Iterator<Item = (LangName<'a>, ItemKey)> + use<'a> {
+    pub fn iter(&self) -> impl Iterator<Item = (LangName<'a>, ItemKey)> + 'a {
         let view = *self;
         view.entries.iter().map(move |entry| (view.name_of(entry), ItemKey(entry.item)))
     }

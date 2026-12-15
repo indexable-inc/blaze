@@ -24,7 +24,7 @@ use crate::task::{Par, Serial};
 pub struct Grouped;
 
 impl Par for Grouped {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut crate::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 

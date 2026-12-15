@@ -6,59 +6,63 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, take_option};
 
-// Keep the guard covariant in the allocator borrow while hiding the higher-ranked fn pointer.
-type Cleanup<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
-
-pub(crate) struct Guarded<'a, T> {
-    inner: Cleanup<'a, T>,
+// A stored fn(T) would make T invariant, preventing a short borrow of
+// nested owners such as Env::vars. A typed destructor keeps it covariant.
+pub(crate) struct Guarded<'a, T: DropWith<Alloc<'a>>> {
+    inner: Option<(T, Alloc<'a>)>,
 }
 
-#[cfg(feature = "runner")]
-impl<'a, T> Guarded<'a, T> {
-    pub(crate) fn dismiss(#[blaze::consumes] self) -> (T, Alloc<'a>) {
-        LinearGuard::dismiss(self.inner)
-    }
-}
-
-impl<'a, T> Deref for Guarded<'a, T> {
-    type Target = (T, Alloc<'a>);
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl<'a, T> DerefMut for Guarded<'a, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl<T: fmt::Debug> fmt::Debug for Guarded<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.inner.0, f)
-    }
-}
-
-impl<T: PartialEq> PartialEq for Guarded<'_, T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.inner.0 == other.inner.0
-    }
-}
-
-impl<T: Eq> Eq for Guarded<'_, T> {}
-
-pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+pub(crate) fn guard<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, T> {
-    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
-        value.drop_with(alloc);
-    }
-    Guarded { inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))) }
+    Guarded { inner: Some((value, alloc)) }
 }
+
+#[cfg(feature = "runner")]
+impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
+    pub(crate) fn dismiss(#[blaze::consumes] mut self) -> (T, Alloc<'a>) {
+        take_option(&mut self.inner).expect("guard owns its value until dismissal")
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Drop for Guarded<'a, T> {
+    fn drop(&mut self) {
+        if let Some((value, alloc)) = take_option(&mut self.inner) {
+            value.drop_with(alloc);
+        }
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Deref for Guarded<'a, T> {
+    type Target = (T, Alloc<'a>);
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref().expect("guard owns its value until dismissal")
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Guarded<'a, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner.as_mut().expect("guard owns its value until dismissal")
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>> + fmt::Debug> fmt::Debug for Guarded<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>> + PartialEq> PartialEq for Guarded<'a, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>> + Eq> Eq for Guarded<'a, T> {}
 
 /// A scratch vector that releases its allocation on every exit path.
 #[cfg(feature = "runner")]
@@ -109,6 +113,12 @@ pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
 pub struct GuardedVec<'a, T>(Guarded<'a, Vec<T>>);
 
 impl<'a, T> GuardedVec<'a, T> {
+    pub(crate) fn from_iter(iter: impl IntoIterator<Item = T>) -> Self using alloc: Alloc<'a> {
+        let mut out = Self::new();
+        out.extend_from_iter(iter);
+        out
+    }
+
     pub fn new() -> Self using alloc: Alloc<'a> {
         Self(guard(Vec::new(), alloc))
     }
@@ -285,6 +295,11 @@ impl<T: Eq> Eq for GuardedVec<'_, T> {}
 pub struct GuardedString<'a>(Guarded<'a, String>);
 
 impl<'a> GuardedString<'a> {
+    #[cfg(feature = "runner")]
+    pub(crate) fn from_guarded(value: Guarded<'a, String>) -> Self {
+        Self(value)
+    }
+
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
         Self(guard(String::with_capacity(capacity), alloc))
     }

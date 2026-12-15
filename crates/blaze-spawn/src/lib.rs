@@ -66,7 +66,8 @@ pub use request::{
 use core::fmt;
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::Alloc;
 
 use guarded::GuardedVec;
 
@@ -129,9 +130,9 @@ impl RecordBytes for GuardedVec<'_, u8> {
 }
 
 // The proc-macro record cache supplies its own output buffer.
-impl RecordBytes for AVec<'_, u8> {
+impl RecordBytes for (&mut Vec<u8>, Alloc<'_>) {
     fn append_bytes(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
+        with alloc = self.1 { self.0.extend_from_slice(bytes) }
     }
 }
 
@@ -254,15 +255,15 @@ impl<'b> Take<'b> {
 
     /// Decode directly into the externally owned record field. Never reserve an
     /// untrusted count or copy the items through a second list.
-    fn record_list<'a, T>(
+    fn record_list<T>(
         &mut self,
+        items: &mut Vec<T>,
         mut item: impl FnMut(&mut Self) -> Result<T, Malformed>,
-    ) -> Result<AVec<'a, T>, Malformed> using alloc: Alloc<'a> {
-        let mut items = AVec::new_in(alloc);
+    ) -> Result<(), Malformed> using alloc: Alloc<'_> {
         for _ in 0..self.count()? {
             items.push(item(self)?);
         }
-        Ok(items)
+        Ok(())
     }
 
     pub(crate) fn bytes(&mut self) -> Result<&'b [u8], Malformed> {
@@ -274,14 +275,6 @@ impl<'b> Take<'b> {
     pub(crate) fn str(&mut self, field: &'static str) -> Result<&'b str, Malformed> {
         let bytes = self.bytes()?;
         core::str::from_utf8(bytes).map_err(|_| Malformed::NotUtf8 { field })
-    }
-
-    pub(crate) fn string<'a>(&mut self, field: &'static str, alloc: Alloc<'a>) -> Result<AString<'a>, Malformed> {
-        Ok(AString::from_str_in(self.str(field)?, alloc))
-    }
-
-    pub(crate) fn byte_vec<'a>(&mut self, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, Malformed> {
-        Ok(AVec::from_slice_in(self.bytes()?, alloc))
     }
 
     /// The end: anything after the last field is refused.

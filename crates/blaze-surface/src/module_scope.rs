@@ -21,7 +21,8 @@ use core::mem::{align_of, offset_of, size_of};
 
 use blaze_format::{ALIGN, FormatError, HEADER_LEN, Record, Slice, Writer};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
@@ -254,47 +255,62 @@ impl<N, P> ScopeError<N, P> {
 ///
 /// `bindings` is sorted by namespace then name, one entry per pair; `marks` by child. `errors`
 /// is in the order the module's text and expansions are written in.
-#[derive(Clone, Debug)]
-pub struct ScopeBuilder<'a, N> {
+#[blaze::linear]
+#[derive(PartialEq, Debug)]
+pub struct ScopeBuilder<N> {
     pub module: ItemKey,
     /// The module's own bindings: no name reached through a glob is here.
-    pub bindings: AVec<'a, ScopeEntry<N>>,
+    pub bindings: Vec<ScopeEntry<N>>,
     /// The module's glob edges, sorted by source, one per source.
-    pub globs: AVec<'a, GlobEdge>,
-    pub errors: AVec<'a, ScopeError<N, Path<'a, N>>>,
+    pub globs: Vec<GlobEdge>,
+    pub errors: Vec<ScopeError<N, Path<N>>>,
     /// The `macro_rules!` defined in this module and in its `#[macro_use]` children, in the
     /// order they are visible: what a `#[macro_use]` on this module carries out to the parent
     /// (its `TextualOut`), and, by [`ScopeBuilder::marks`], each child's textual entry.
-    pub textual: AVec<'a, TextualDef<N>>,
+    pub textual: Vec<TextualDef<N>>,
     /// For each `mod` child (sorted by child key), where its `mod` line falls in `textual`.
-    pub marks: AVec<'a, TextualMark>,
+    pub marks: Vec<TextualMark>,
     /// The `use .. as _` imports, in the module's tree order: the traits they bring into scope.
     /// (A glob does not carry them on yet.)
-    pub traits: AVec<'a, AnonImport>,
+    pub traits: Vec<AnonImport>,
     /// The `#[macro_export]` `macro_rules!` a macro expansion of this module wrote, in tree
     /// order. They are bindings of the crate root for other crates: the writer of the crate's
     /// records adds them to the root's answers once every module of the crate is done. In
     /// their own crate they are not reachable by path (rustc refuses that too).
-    pub macro_exports: AVec<'a, TextualDef<N>>,
+    pub macro_exports: Vec<TextualDef<N>>,
 }
 
-impl<'a, N> ScopeBuilder<'a, N> {
+impl<N> DropWith<Alloc<'_>> for ScopeBuilder<N> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.bindings.drop_with(alloc);
+        self.globs.drop_with(alloc);
+        self.errors.drop_with_fn(alloc, |error| {
+            error.map_path(|path| path.drop_with(alloc));
+        });
+        self.textual.drop_with(alloc);
+        self.marks.drop_with(alloc);
+        self.traits.drop_with(alloc);
+        self.macro_exports.drop_with(alloc);
+    }
+}
+
+impl<N> ScopeBuilder<N> {
     /// The empty scope of `module`.
-    pub fn new_in(module: ItemKey, alloc: Alloc<'a>) -> ScopeBuilder<'a, N> {
+    pub fn new(module: ItemKey) -> ScopeBuilder<N> {
         ScopeBuilder {
             module,
-            bindings: AVec::new_in(alloc),
-            errors: AVec::new_in(alloc),
-            textual: AVec::new_in(alloc),
-            marks: AVec::new_in(alloc),
-            globs: AVec::new_in(alloc),
-            traits: AVec::new_in(alloc),
-            macro_exports: AVec::new_in(alloc),
+            bindings: Vec::new(),
+            errors: Vec::new(),
+            textual: Vec::new(),
+            marks: Vec::new(),
+            globs: Vec::new(),
+            traits: Vec::new(),
+            macro_exports: Vec::new(),
         }
     }
 }
 
-impl<N: Ord + Copy> ScopeBuilder<'_, N> {
+impl<N: Ord + Copy> ScopeBuilder<N> {
     /// The binding of `name` in `ns`, by one binary search.
     pub fn get(&self, ns: Namespace, name: N) -> Option<&Binding> {
         self.bindings
@@ -314,22 +330,6 @@ impl<N: Ord + Copy> ScopeBuilder<'_, N> {
     }
 }
 
-impl<'b, N: PartialEq> PartialEq<ScopeBuilder<'b, N>> for ScopeBuilder<'_, N> {
-    fn eq(&self, other: &ScopeBuilder<'b, N>) -> bool {
-        self.module == other.module
-            && self.bindings[..] == other.bindings[..]
-            && self.globs[..] == other.globs[..]
-            && self.errors.len() == other.errors.len()
-            && self.errors.iter().zip(other.errors.iter()).all(|(a, b)| {
-                a.clone_shape() == b.clone_shape() && a.path().zip(b.path()).is_none_or(|(p, q)| p == q)
-            })
-            && self.textual[..] == other.textual[..]
-            && self.marks[..] == other.marks[..]
-            && self.traits[..] == other.traits[..]
-            && self.macro_exports[..] == other.macro_exports[..]
-    }
-}
-
 impl<N, P> ScopeError<N, P> {
     /// Its path, if it has one.
     pub fn path(&self) -> Option<&P> {
@@ -344,28 +344,6 @@ impl<N, P> ScopeError<N, P> {
             | ScopeError::Inconsistent { .. }
             | ScopeError::RecursionLimit { .. }
             | ScopeError::Refused { .. } => None,
-        }
-    }
-
-    /// The error with its path left out: what two errors of differently allocated paths are
-    /// compared by, beside their paths.
-    fn clone_shape(&self) -> ScopeError<&N, ()> {
-        use ScopeError as E;
-        match self {
-            E::Import { site, segment, why, .. } => E::Import { site: *site, path: (), segment: *segment, why: *why },
-            E::Macro { call, segment, why, .. } => E::Macro { call: *call, path: (), segment: *segment, why: *why },
-            E::ExternCrate { name } => E::ExternCrate { name },
-            E::RestrictedNotAncestor { .. } => E::RestrictedNotAncestor { path: () },
-            E::Duplicate { ns, name, first, second } => E::Duplicate { ns: *ns, name, first: *first, second: *second },
-            E::WiderReexport { site, ns, name, def } => E::WiderReexport { site: *site, ns: *ns, name, def: *def },
-            E::Ambiguous { site, ns, name, kind, first, second } => {
-                E::Ambiguous { site: *site, ns: *ns, name, kind: *kind, first: *first, second: *second }
-            }
-            E::Inconsistent { site, ns, name, early, last } => {
-                E::Inconsistent { site: *site, ns: *ns, name, early: *early, last: *last }
-            }
-            E::RecursionLimit { call } => E::RecursionLimit { call: *call },
-            E::Refused { call, name, why } => E::Refused { call: *call, name, why: *why },
         }
     }
 }
@@ -599,7 +577,7 @@ fn digest_textual<N: AsRef<str>>(defs: &[TextualDef<N>]) -> ContentId using allo
     ContentId::of(TEXTUAL_DOMAIN, &bytes)
 }
 
-impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
+impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
     /// Serialized byte length of [`Self::write`] with zero heap allocation (exact for up to 64
     /// distinct restricted visibility targets; a proven upper bound above 64).
     pub fn encoded_len(&self) -> usize {
@@ -876,7 +854,7 @@ fn textual_rows<'b, N: AsRef<str>>(
 }
 
 fn error_row<N: AsRef<str>>(
-    error: &ScopeError<N, Path<'_, N>>,
+    error: &ScopeError<N, Path<N>>,
     paths: &mut PathTable<'_>,
     strings: &mut Strings<'_>,
 ) -> Result<ErrorRow, BuildError> {
@@ -944,19 +922,19 @@ fn error_row<N: AsRef<str>>(
     })
 }
 
-impl<'a, 'b> ScopeBuilder<'b, &'a str> {
+impl<'a> ScopeBuilder<&'a str> {
     /// The working form of a [`ModuleScope`] record, its names borrowed from the record, in
     /// `alloc`: equal to the scope that wrote it.
-    pub fn from(view: &ScopeView<'a>, alloc: Alloc<'b>) -> ScopeBuilder<'b, &'a str> {
-        let mut out = ScopeBuilder::new_in(view.module(), alloc);
-        out.bindings.extend(view.bindings());
-        out.globs.extend(view.globs());
-        out.errors.extend(view.errors().map(|e| e.map_path(|p| with alloc = alloc { p.to_path() })));
-        out.textual.extend(view.textual());
-        out.marks.extend(view.marks());
-        out.traits.extend(view.traits());
-        out.macro_exports.extend(view.macro_exports());
-        out
+    pub fn from(view: &ScopeView<'a>) -> ScopeBuilder<&'a str> using alloc: Alloc<'_> {
+        let mut out = LinearGuard::new(ScopeBuilder::new(view.module()), |builder| builder.drop_with(alloc));
+        out.bindings.extend_from_iter(view.bindings());
+        out.globs.extend_from_iter(view.globs());
+        out.errors.extend_from_iter(view.errors().map(|e| e.map_path(|p| with alloc = alloc { p.to_path() })));
+        out.textual.extend_from_iter(view.textual());
+        out.marks.extend_from_iter(view.marks());
+        out.traits.extend_from_iter(view.traits());
+        out.macro_exports.extend_from_iter(view.macro_exports());
+        LinearGuard::dismiss(out)
     }
 }
 
@@ -1084,13 +1062,13 @@ impl<'a> ScopeView<'a> {
     }
 
     /// Every binding, by namespace and name.
-    pub fn bindings(&self) -> impl ExactSizeIterator<Item = ScopeEntry<&'a str>> + use<'a> {
+    pub fn bindings(&self) -> impl ExactSizeIterator<Item = ScopeEntry<&'a str>> + 'a {
         let view = *self;
         self.rows.iter().map(move |row| view.decode(row))
     }
 
     /// The glob edges, by source.
-    pub fn globs(&self) -> impl ExactSizeIterator<Item = GlobEdge> + use<'a> {
+    pub fn globs(&self) -> impl ExactSizeIterator<Item = GlobEdge> + 'a {
         let vis_keys = self.vis_keys;
         self.globs.iter().map(move |row| GlobEdge {
             source: def_of(row.source, row.def_kind, row.shape),
@@ -1101,7 +1079,7 @@ impl<'a> ScopeView<'a> {
 
 
     /// The errors of user code, in the order the module's text and expansions are written in.
-    pub fn errors(&self) -> impl ExactSizeIterator<Item = ScopeError<&'a str, PathView<'a>>> + use<'a> {
+    pub fn errors(&self) -> impl ExactSizeIterator<Item = ScopeError<&'a str, PathView<'a>>> + 'a {
         let (strings, paths) = (self.strings, self.paths);
         self.errors.iter().map(move |row| {
             use ScopeError as E;
@@ -1131,12 +1109,12 @@ impl<'a> ScopeView<'a> {
     }
 
     /// The module's `macro_rules!` sequence, in the order they are visible.
-    pub fn textual(&self) -> impl ExactSizeIterator<Item = TextualDef<&'a str>> + use<'a> {
+    pub fn textual(&self) -> impl ExactSizeIterator<Item = TextualDef<&'a str>> + 'a {
         textual_of(self.strings, self.textual)
     }
 
     /// Where each `mod` child's line falls in [`ScopeView::textual`], by child.
-    pub fn marks(&self) -> impl ExactSizeIterator<Item = TextualMark> + use<'a> {
+    pub fn marks(&self) -> impl ExactSizeIterator<Item = TextualMark> + 'a {
         self.marks.iter().map(|row| TextualMark { child: ItemKey(row.child), len: row.len })
     }
 
@@ -1147,7 +1125,7 @@ impl<'a> ScopeView<'a> {
     }
 
     /// The `use .. as _` imports, in the module's tree order.
-    pub fn traits(&self) -> impl ExactSizeIterator<Item = AnonImport> + use<'a> {
+    pub fn traits(&self) -> impl ExactSizeIterator<Item = AnonImport> + 'a {
         let vis_keys = self.vis_keys;
         self.traits.iter().map(move |row| AnonImport {
             site: UseSite { expansion: key_of_word(row.expansion), index: row.index },
@@ -1157,12 +1135,12 @@ impl<'a> ScopeView<'a> {
     }
 
     /// The `#[macro_export]` `macro_rules!` this module's expansions wrote, in tree order.
-    pub fn macro_exports(&self) -> impl ExactSizeIterator<Item = TextualDef<&'a str>> + use<'a> {
+    pub fn macro_exports(&self) -> impl ExactSizeIterator<Item = TextualDef<&'a str>> + 'a {
         textual_of(self.strings, self.macro_exports)
     }
 }
 
-fn textual_of<'a>(strings: &'a str, rows: &'a [TextualRow]) -> impl ExactSizeIterator<Item = TextualDef<&'a str>> + use<'a> {
+fn textual_of<'a>(strings: &'a str, rows: &'a [TextualRow]) -> impl ExactSizeIterator<Item = TextualDef<&'a str>> + 'a {
     rows.iter().map(move |row| TextualDef { name: text_of(strings, row.name), def: ItemKey(row.def), expansion: row.expansion, shapes: row.shapes })
 }
 
@@ -1170,6 +1148,7 @@ fn textual_of<'a>(strings: &'a str, rows: &'a [TextualRow]) -> impl ExactSizeIte
 #[cfg(test)]
 mod prefix_probe {
     use blaze_format::AlignedIn;
+    use blaze_own::{DropWith, LinearGuard};
     use blaze_id::{ContentId, ItemKey};
     use blaze_sim::{Broke, Config, Tape};
 
@@ -1196,19 +1175,17 @@ mod prefix_probe {
     #[test]
     fn get_answers_what_the_whole_name_probe_does() {
         let heap = blaze_own::testing::heap().alloc();
-        blaze_sim::check(Config::cases(400), |tape| {
+        blaze_sim::check(Config::cases(400), |tape| with alloc = heap {
             let names: Vec<String> = tape.vec(0..=40, "names", drawn_name);
             let spaces = [Namespace::Types, Namespace::Values, Namespace::Macros];
-            let mut builder = ScopeBuilder::<&str>::new_in(ItemKey(ContentId([9; 32])), heap);
+            let mut builder = LinearGuard::new(ScopeBuilder::<&str>::new(ItemKey(ContentId([9; 32]))), |scope| scope.drop_with(heap));
             let mut bound = crate::scratch::ScratchVec::new_in(heap);
             for (n, name) in names.iter().enumerate() {
                 let ns = spaces[tape.index(3, "ns")];
                 if bound.contains(&(ns, name.as_str())) {
                     continue;
                 }
-                with alloc = heap {
-                    bound.push((ns, name.as_str()));
-                }
+                bound.push((ns, name.as_str()));
                 let key = ItemKey(ContentId([u8::try_from(n).expect("at most 40 names"); 32]));
                 let binding = Binding { def: Def { key, kind: DefKind::Other }, vis: Visibility::Public, origin: Origin::Declared, expansion: 0, state: BindingState::Determined };
                 builder.bindings.push(ScopeEntry { ns, name: name.as_str(), binding });
@@ -1240,57 +1217,57 @@ mod prefix_probe {
             Unresolved, UseSite, Visibility,
         };
         let heap = blaze_own::testing::heap().alloc();
-        let mut builder = ScopeBuilder::<&str>::new_in(ItemKey(ContentId([3; 32])), heap);
-        let vis_mod = ItemKey(ContentId([7; 32]));
-        builder.bindings.push(ScopeEntry {
-            ns: Namespace::Types,
-            name: "VeryLongBindingNameForEncodedLenCheck",
-            binding: Binding {
-                def: Def { key: ItemKey(ContentId([1; 32])), kind: DefKind::Other },
-                vis: Visibility::Restricted(vis_mod),
-                origin: Origin::Declared,
+        with alloc = heap {
+            let mut builder = LinearGuard::new(ScopeBuilder::<&str>::new(ItemKey(ContentId([3; 32]))), |scope| scope.drop_with(heap));
+            let vis_mod = ItemKey(ContentId([7; 32]));
+            builder.bindings.push(ScopeEntry {
+                ns: Namespace::Types,
+                name: "VeryLongBindingNameForEncodedLenCheck",
+                binding: Binding {
+                    def: Def { key: ItemKey(ContentId([1; 32])), kind: DefKind::Other },
+                    vis: Visibility::Restricted(vis_mod),
+                    origin: Origin::Declared,
+                    expansion: 0,
+                    state: BindingState::Determined,
+                },
+            });
+            builder.macro_exports.push(TextualDef {
+                name: "exported_macro_with_long_identifier_name",
+                def: ItemKey(ContentId([2; 32])),
                 expansion: 0,
-                state: BindingState::Determined,
-            },
-        });
-        builder.macro_exports.push(TextualDef {
-            name: "exported_macro_with_long_identifier_name",
-            def: ItemKey(ContentId([2; 32])),
-            expansion: 0,
-            shapes: MacroShapes::FN_LIKE,
-        });
-        builder.textual.push(TextualDef {
-            name: "local_macro",
-            def: ItemKey(ContentId([4; 32])),
-            expansion: 0,
-            shapes: MacroShapes::FN_LIKE,
-        });
-        builder.globs.push(GlobEdge {
-            source: Def { key: ItemKey(ContentId([5; 32])), kind: DefKind::Module },
-            vis: Visibility::Restricted(vis_mod),
-            expansion: 0,
-        });
-        builder.errors.push(ScopeError::Import {
-            site: UseSite { expansion: None, index: 0 },
-            path: with alloc = heap {
-                Path::from_segments(crate::path::PathKind::Plain, ["missing_mod", "missing_item"])
-            },
-            segment: 1,
-            why: Unresolved::NotFound,
-        });
-        builder.errors.push(ScopeError::ExternCrate { name: "absent_extern_crate" });
+                shapes: MacroShapes::FN_LIKE,
+            });
+            builder.textual.push(TextualDef {
+                name: "local_macro",
+                def: ItemKey(ContentId([4; 32])),
+                expansion: 0,
+                shapes: MacroShapes::FN_LIKE,
+            });
+            builder.globs.push(GlobEdge {
+                source: Def { key: ItemKey(ContentId([5; 32])), kind: DefKind::Module },
+                vis: Visibility::Restricted(vis_mod),
+                expansion: 0,
+            });
+            builder.errors.push(ScopeError::Import {
+                site: UseSite { expansion: None, index: 0 },
+                path: Path::from_segments(crate::path::PathKind::Plain, ["missing_mod", "missing_item"]),
+                segment: 1,
+                why: Unresolved::NotFound,
+            });
+            builder.errors.push(ScopeError::ExternCrate { name: "absent_extern_crate" });
 
-        let expected = builder.write(heap).expect("write");
-        assert_eq!(builder.encoded_len(), expected.len(), "encoded_len must match exact serialized length");
+            let expected = builder.write(heap).expect("write");
+            assert_eq!(builder.encoded_len(), expected.len(), "encoded_len must match exact serialized length");
 
-        let mut scratch = RecordBytes::with_capacity_in(builder.encoded_len(), heap);
-        let scratch_ptr = scratch.as_ptr();
-        let mut dst = RecordBytes::with_capacity_in(builder.encoded_len(), heap);
-        let dst_ptr = dst.as_ptr();
-        let written = builder.write_into(&mut scratch, &mut dst, heap).expect("write_into");
-        assert_eq!(written, expected.len());
-        assert_eq!(dst.as_slice(), expected.as_slice(), "write_into must be byte-identical to write");
-        assert_eq!(scratch.as_ptr(), scratch_ptr, "scratch must not reallocate");
-        assert_eq!(dst.as_ptr(), dst_ptr, "pre-sized dst must not reallocate");
+            let mut scratch = RecordBytes::with_capacity_in(builder.encoded_len(), heap);
+            let scratch_ptr = scratch.as_ptr();
+            let mut dst = RecordBytes::with_capacity_in(builder.encoded_len(), heap);
+            let dst_ptr = dst.as_ptr();
+            let written = builder.write_into(&mut scratch, &mut dst, heap).expect("write_into");
+            assert_eq!(written, expected.len());
+            assert_eq!(dst.as_slice(), expected.as_slice(), "write_into must be byte-identical to write");
+            assert_eq!(scratch.as_ptr(), scratch_ptr, "scratch must not reallocate");
+            assert_eq!(dst.as_ptr(), dst_ptr, "pre-sized dst must not reallocate");
+        }
     }
 }

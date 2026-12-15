@@ -18,7 +18,8 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ReadAnswer, ReadKind, Reads};
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
+use crate::guarded::GuardedString;
 
 /// The absolute path of the file an `include!` written in the file `calling` (absolute, under
 /// the package folder `package`, the reader's path space) names by `written`: the calling
@@ -32,7 +33,7 @@ use blaze_own::{AString, Alloc};
 /// Decision D111 (amending D60): a workspace member's include may read under the workspace
 /// root, a dependency's only under its package: [`crate::include_place::include_place`], the
 /// one home of the rule; this is its path alone.
-pub fn included_file<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &str, written: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
+pub fn included_file<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &str, written: &str, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
     crate::include_place::include_place(package, seen, calling, written, alloc).map(|place| place.path)
 }
 
@@ -43,7 +44,7 @@ pub fn included_file<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
 /// is found. `None` when the call read no file that was there (its diagnostic says so), read
 /// more than one (not an `include!` of one path: nothing is guessed), or read a file that is
 /// not under the package (a build script's output: the calling file and module folder stay).
-pub(crate) fn included_read<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &str, reads: &Reads<'_>, alloc: Alloc<'a>) -> Option<AString<'a>> {
+pub(crate) fn included_read<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &str, reads: &Reads<'_>, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
     let mut found = reads.list().iter().filter(|read| read.kind == ReadKind::IncludeStr && matches!(read.answer, ReadAnswer::Digest(_)));
     let read = found.next()?;
     if found.next().is_some() {

@@ -10,11 +10,14 @@
 //! Without the piece: `read` returns `DescriptorError::ElfNotBuilt` and the test fails at "the
 //! Linux record's descriptor reads"; with the reader's `.data` lookup broken, at `NoData`.
 
+mod common;
+
+use common::guard_bytes;
 use blaze_export::native_so::write;
 use blaze_native::Platform;
 use blaze_native::descriptor::{self, Descriptor, DescriptorError, MAGIC};
 use blaze_native::image::{Image, Placed, Region};
-use blaze_own::{AVec, Alloc, Vec, cap};
+use blaze_own::{Alloc, cap};
 
 const SONAME: &str = "libdescriptor-round-trip.so";
 const START: u64 = 0x1_0000;
@@ -35,7 +38,7 @@ fn put32(bytes: &mut [u8], at: u64, value: u32) {
 /// "abcde"); the two word cells at 0x20048. No Got, so Data starts the page after the text.
 fn image(descriptor: &Descriptor) -> Image<'static> {
     let a = alloc();
-    let mut regions: AVec<'static, Placed> = Vec::new_in(a);
+    let mut regions = blaze_own::Vec::new_in(a);
     let rows: [(Region, u64, u64, u8); 12] = [
         (Region::Text, 0x1_0000, 4, 2),
         (Region::Const, 0x1_0004, 0, 0),
@@ -53,7 +56,7 @@ fn image(descriptor: &Descriptor) -> Image<'static> {
     for (region, at, len, align_log2) in rows {
         regions.push(Placed { region, at, len, align_log2 });
     }
-    let mut bytes: AVec<'static, u8> = Vec::new_in(a);
+    let mut bytes = blaze_own::Vec::new_in(a);
     bytes.resize((0x2_0058 - START) as usize, 0);
     put32(&mut bytes, 0x1_0000, RET);
     let d = (DATA - START) as usize;
@@ -64,28 +67,28 @@ fn image(descriptor: &Descriptor) -> Image<'static> {
     put32(&mut bytes, 0x2_003C, 3);
     let n = (0x2_0040 - START) as usize;
     bytes[n..n + 5].copy_from_slice(b"abcde");
-    let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(a);
-    exports.push((b"__blaze_native_v1", DATA));
-    let mut words: AVec<'static, &'static [u8]> = Vec::new_in(a);
-    words.push(b"ab");
-    words.push(b"cde");
+    let mut exports = blaze_own::Vec::new_in(a);
+    exports.push((b"__blaze_native_v1".as_slice(), DATA));
+    let mut words = blaze_own::Vec::new_in(a);
+    words.push(b"ab".as_slice());
+    words.push(b"cde".as_slice());
     Image {
         platform: Platform::LinuxArm64,
         regions,
         bytes,
         file_start: START,
         end: 0x2_0058,
-        fixups: Vec::new_in(a),
-        tls: Vec::new_in(a),
-        imports: Vec::new_in(a),
+        fixups: blaze_own::Vec::new_in(a),
+        tls: blaze_own::Vec::new_in(a),
+        imports: blaze_own::Vec::new_in(a),
         exports,
         words,
         inits: 0,
         descriptor_at: DATA,
-        libraries: Vec::new_in(a),
-        unwind: Vec::new_in(a),
-        frames: Vec::new_in(a),
-        eh_pointers: Vec::new_in(a),
+        libraries: blaze_own::Vec::new_in(a),
+        unwind: blaze_own::Vec::new_in(a),
+        frames: blaze_own::Vec::new_in(a),
+        eh_pointers: blaze_own::Vec::new_in(a),
     }
 }
 
@@ -118,8 +121,8 @@ fn descriptor_round_trips_through_w5() {
         name_at: 0x2_0030,
     };
     let img = image(&want);
-    let mut so: AVec<'static, u8> = Vec::new_in(alloc());
-    write(&img, SONAME, &mut so, alloc()).expect("W5 writes the image");
+    let mut so = guard_bytes(cap::Vec::new());
+    with alloc = alloc() { write(&img, SONAME, &mut so) }.expect("W5 writes the image");
 
     let (got, names) = descriptor::read(&so, Platform::LinuxArm64).expect("the Linux record's descriptor reads");
     assert_eq!(got, want);

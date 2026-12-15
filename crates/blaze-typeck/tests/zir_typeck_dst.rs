@@ -170,9 +170,9 @@ impl Expand for Expander<'_> {
         self.inner.begin_body();
     }
 
-    fn expand_body(
-        &mut self, mut call: BodyCall<'_>, cfg: &mut dyn Cfg, out: &mut BodyOut<'_>,
-    ) -> Expansion {
+    fn expand_body<'out>(
+        &mut self, mut call: BodyCall<'_>, cfg: &mut dyn Cfg, out: &mut BodyOut<'out>,
+    ) -> Expansion using alloc: Alloc<'out> {
         if self.wrong_arm && call.path == "value" {
             call.input = CallInput::Text("(wrong)");
         }
@@ -228,7 +228,7 @@ fn item(view: ZirView<'_>) -> Result<usize, Failure> {
 
 fn direct<'a>(
     source: &str, domain: Domain, owner: ItemKey, tys: &mut PortableTys<'_>, alloc: Alloc<'a>,
-) -> Result<TypeckBody<'a>, Failure> {
+) -> Result<zir::Guarded<'a, TypeckBody>, Failure> {
     let body = if domain == Domain::Macro {
         lower_body_expanding(
             source, Edition::E2024, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc), alloc,
@@ -236,21 +236,23 @@ fn direct<'a>(
     } else {
         lower_body(source, Edition::E2024, &mut TestCfg, &mut NoModule, alloc)
     }.map_err(|_| Failure::Lower("text"))?;
-    to_typeck(&body.view(), owner, tys, &mut WrittenTypes, alloc)
+    with alloc = alloc { to_typeck(&body.view(), owner, tys, &mut WrittenTypes) }
         .map_err(|error| Failure::Convert("text", error))
 }
 
 fn cursor<'a>(
     view: ZirView<'_>, index: usize, domain: Domain, owner: ItemKey,
     wrong_arm: bool, tys: &mut PortableTys<'_>, alloc: Alloc<'a>,
-) -> Result<TypeckBody<'a>, Failure> {
+) -> Result<zir::Guarded<'a, TypeckBody>, Failure> {
     let result = if domain == Domain::Macro {
-        lower_zir_item_to_typeck_expanding(
-            view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(wrong_arm, alloc),
-            tys, &mut WrittenTypes, alloc,
-        )
+        with alloc = alloc {
+            lower_zir_item_to_typeck_expanding(
+                view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(wrong_arm, alloc),
+                tys, &mut WrittenTypes,
+            )
+        }
     } else {
-        lower_zir_item_to_typeck(view, index, owner, &mut TestCfg, &mut NoModule, tys, &mut WrittenTypes, alloc)
+        with alloc = alloc { lower_zir_item_to_typeck(view, index, owner, &mut TestCfg, &mut NoModule, tys, &mut WrittenTypes) }
     };
     match result {
         Ok(body) => Ok(body),
@@ -356,25 +358,32 @@ fn exercise(source: &str, domain: Domain, plant: Plant) -> Result<(), Failure> {
     let direct_body = direct(source, domain, owner, &mut direct_types, alloc)?;
     let expected = direct_body.view(direct_types.view());
     let mut eager_types = PortableTys::new_in(alloc);
-    let mut converted = cursor(eager.view(), eager_index, domain, owner, plant.has(Plant::BreakMacro), &mut eager_types, alloc)?;
+    let converted = cursor(eager.view(), eager_index, domain, owner, plant.has(Plant::BreakMacro), &mut eager_types, alloc)?;
+    // Plant faults in the borrowed view, copying only the columns we overwrite.
+    let mut observed = converted.view(eager_types.view());
+    let mut pats;
+    let mut ranges;
     if plant.has(Plant::DropExpr) {
-        converted.exprs.pop().ok_or(Failure::Structure("plant expression"))?;
+        observed.exprs = observed.exprs.split_last().ok_or(Failure::Structure("plant expression"))?.1;
     }
     if plant.has(Plant::SwapBinding) && domain == Domain::Pattern {
-        let mut binds = converted.pats.iter_mut().filter_map(|pat| match pat {
+        pats = guarded(with alloc = alloc { blaze_own::cap::Vec::from_slice(observed.pats) }, alloc);
+        let mut binds = pats.iter_mut().filter_map(|pat| match pat {
             Pat::Bind { name, .. } => Some(name),
             _ => None,
         });
         let first = binds.next().ok_or(Failure::Structure("first planted binding"))?;
         let second = binds.find(|name| **name != *first).ok_or(Failure::Structure("distinct planted binding"))?;
         core::mem::swap(first, second);
+        observed.pats = &pats;
     }
     if plant.has(Plant::DropUsing) && domain == Domain::Using {
-        converted.params.pop().ok_or(Failure::Structure("plant using parameter"))?;
+        observed.params = observed.params.split_last().ok_or(Failure::Structure("plant using parameter"))?.1;
     }
     if plant.has(Plant::MoveSpan) {
-        let root = converted.root.0 as usize;
-        converted.expr_ranges[root].start += 1;
+        ranges = guarded(with alloc = alloc { blaze_own::cap::Vec::from_slice(observed.expr_ranges) }, alloc);
+        ranges[observed.root.0 as usize].start += 1;
+        observed.expr_ranges = &ranges;
     }
 
     let mut lazy_types = PortableTys::new_in(alloc);
@@ -417,12 +426,11 @@ fn exercise(source: &str, domain: Domain, plant: Plant) -> Result<(), Failure> {
     if matches!(domain, Domain::Arithmetic | Domain::Generics) && !expected_check.diags.is_empty() {
         return Err(Failure::Check("unexpected diagnostics"));
     }
-    for (body, types) in [
-        (&converted, eager_types.view()),
-        (&lazy_body, lazy_types.view()),
-        (&materialized, materialized_types.view()),
+    for (body, actual) in [
+        (&converted, observed),
+        (&lazy_body, lazy_body.view(lazy_types.view())),
+        (&materialized, materialized.view(materialized_types.view())),
     ] {
-        let actual = body.view(types);
         compare(expected, actual, domain, source)?;
         if body.path_marks != direct_body.path_marks || body.path_ns != direct_body.path_ns {
             return Err(Failure::Structure("path resolution context"));
@@ -514,11 +522,13 @@ fn both_bridges_refuse_recovered_syntax_at_the_item_offset() {
     assert!(body.view().body().is_some(), "recovery produced a body to type-check");
     let (_, owner) = world(Domain::Arithmetic);
     let mut types = PortableTys::new_in(alloc);
-    let plain = lower_zir_item_to_typeck(view, index, owner, &mut TestCfg, &mut NoModule, &mut types, &mut WrittenTypes, alloc);
-    let expanded = lower_zir_item_to_typeck_expanding(
-        view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc),
-        &mut types, &mut WrittenTypes, alloc,
-    );
+    let plain = with alloc = alloc { lower_zir_item_to_typeck(view, index, owner, &mut TestCfg, &mut NoModule, &mut types, &mut WrittenTypes) };
+    let expanded = with alloc = alloc {
+        lower_zir_item_to_typeck_expanding(
+            view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc),
+            &mut types, &mut WrittenTypes,
+        )
+    };
     let offset = (source.find("2u32").unwrap() + "2u32".len()) as u32;
     for result in [plain, expanded] {
         let Err(ZirTypeckError::LoweringDiag { kind: DiagKind::Syntax, range }) = result else {
@@ -539,10 +549,12 @@ fn expanding_bridge_preserves_macro_refusals() {
     let index = item(view).unwrap();
     let (_, owner) = world(Domain::Arithmetic);
     let mut types = PortableTys::new_in(alloc);
-    let result = lower_zir_item_to_typeck_expanding(
-        view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc),
-        &mut types, &mut WrittenTypes, alloc,
-    );
+    let result = with alloc = alloc {
+        lower_zir_item_to_typeck_expanding(
+            view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc),
+            &mut types, &mut WrittenTypes,
+        )
+    };
     let Err(ZirTypeckError::Unhandled { syntax: blaze_zir::SyntaxKind::MACRO_CALL, why: Why::NotExpanded, range }) = result else {
         panic!("a missing macro definition must refuse conversion");
     };

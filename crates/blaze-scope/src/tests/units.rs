@@ -4,7 +4,7 @@
 use std::vec::Vec;
 
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_toolchain::record::{CrateIn, TargetIn, UnitIn};
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind};
 use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
@@ -91,11 +91,11 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 "#;
 
 fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps: &[(&str, u32)]) -> Unit<'static> {
-    let mut d = AVec::new_in(a());
+    let mut d = blaze_own::Vec::new_in(a());
     for (n, u) in deps {
         d.push(UnitDep { name: t(n), unit: UnitId(*u) });
     }
-    let mut cfg = AVec::new_in(a());
+    let mut cfg = blaze_own::Vec::new_in(a());
     cfg.push(CfgAtom::flag("unix", a()));
     Unit {
         package: LockId(package),
@@ -107,7 +107,7 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
         edition: PackageEdition::of_manifest("2021").expect("an edition"),
         crate_name: t(name),
         root: t("src/lib.rs"),
-        features: AVec::new_in(a()),
+        features: blaze_own::Vec::new_in(a()),
         cfg,
         deps: d,
         build_script: None,
@@ -116,9 +116,9 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
 }
 
 fn graph(units: Vec<Unit<'static>>) -> UnitGraph<'static> {
-    let mut all = AVec::new_in(a());
+    let mut all = blaze_own::Vec::new_in(a());
     all.extend(units);
-    UnitGraph { units: all, resolver: Resolver::V3, meta: AVec::new_in(a()), left_out: AVec::new_in(a()) }
+    UnitGraph { units: all, resolver: Resolver::V3, meta: blaze_own::Vec::new_in(a()), left_out: blaze_own::Vec::new_in(a()) }
 }
 
 #[test]

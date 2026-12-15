@@ -301,8 +301,8 @@ impl<'a> BpTree<'a> {
     }
 
     /// Transfer ownership of the serialized bytes.
-    pub fn into_bytes(self) -> Guarded<'a, Vec<u8>> {
-        self.bytes
+    pub fn into_bytes(self) -> crate::Guarded<'a, Vec<u8>> {
+        self.bytes.freeze()
     }
 
     /// Borrow the builder's already validated topology.

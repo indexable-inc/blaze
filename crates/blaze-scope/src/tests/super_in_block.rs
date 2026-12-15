@@ -105,7 +105,7 @@ fn written_self_and_super_in_a_block_name_the_module_around_the_body() {
 
     // No import of the crate is unresolved.
     for r in c.done.values() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.0.errors.iter() {
             if let ScopeError::Import { path, .. } = error {
                 wrong.push(format!("unresolved import {:?} {:?}", path.kind, path.segments));
             }

@@ -13,9 +13,10 @@ use std::boxed::Box;
 use blaze_build_script::instr::OutputLimits;
 use blaze_build_script::{Outputs, OutputsRef};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use crate::{GuardedString, GuardedVec};
 use blaze_surface::{Edition, Namespace, PathKind};
-use blaze_unit_graph::{Implicit, Prelude, StdIs, Text, UnitId};
+use blaze_unit_graph::{Implicit, Prelude, StdIs, UnitId};
 
 use super::{Origin, UnitCrate, UnitCrates, UnitsError};
 use crate::graph::Sysroot;
@@ -62,14 +63,14 @@ const RUST: Implicit = Implicit { std: StdIs::Rust, prelude: Prelude::Rust(editi
 /// The outputs record of a build script that printed `printed`.
 fn record(printed: &str) -> OutputsRef<'static> {
     let out = Outputs::read(printed.as_bytes(), "/target/debug/build/dep-0123456789abcdef/out", OutputLimits::DEFAULT, a()).unwrap_or_else(|e| panic!("{e:?}"));
-    let mut bytes = AVec::new_in(a());
-    out.encode(&mut bytes);
-    let bytes: &'static [u8] = bytes.leak_static();
+    let mut bytes = crate::guarded::guard(blaze_own::cap::Vec::new(), a());
+    with alloc = a() { out.encode(&mut bytes.0); }
+    let bytes: &'static [u8] = Box::leak(bytes.0.as_slice().to_vec().into_boxed_slice());
     OutputsRef::open(bytes).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
 fn krate(name: &'static str, package: u32, deps: &[(&'static str, usize)], build_script: bool) -> UnitCrate<'static> {
-    let mut dep_list = AVec::new_in(a());
+    let mut dep_list = GuardedVec::new_in(a());
     dep_list.extend(deps.iter().copied());
     let base = std::format!("/package/{package}/");
     UnitCrate {
@@ -78,12 +79,12 @@ fn krate(name: &'static str, package: u32, deps: &[(&'static str, usize)], build
         key: CrateItemKey(ContentId::of("blaze-scope test crate", name.as_bytes())),
         edition: Edition::E2021,
         implicit: RUST,
-        root: Text::from_str_in(&std::format!("{base}src/lib.rs"), a()),
-        shown_from: Text::from_str_in(&base, a()),
+        root: GuardedString::from_str_in(&std::format!("{base}src/lib.rs"), a()),
+        shown_from: GuardedString::from_str_in(&base, a()),
         seen: blaze_expand::seen::SeenRoot::Package,
-        features: AVec::new_in(a()),
+        features: GuardedVec::new_in(a()),
         deps: dep_list,
-        cfg: AVec::new_in(a()),
+        cfg: GuardedVec::new_in(a()),
         build_script,
         script: None,
     }
@@ -91,10 +92,10 @@ fn krate(name: &'static str, package: u32, deps: &[(&'static str, usize)], build
 
 /// `user` (crate 0) depending on `dep` (crate 1), which has a build script.
 fn list() -> UnitCrates<'static> {
-    let mut crates = AVec::new_in(a());
+    let mut crates = GuardedVec::new_in(a());
     crates.push(krate("user", 0, &[("dep", 1)], false));
     crates.push(krate("dep", 1, &[], true));
-    UnitCrates { crates, sysroot: Sysroot::default(), toolchain: 0, build_scripts: 1, refused: AVec::new_in(a()), macro_from: 2, built_for_macro: AVec::new_in(a()), alloc: a() }
+    UnitCrates { crates, sysroot: Sysroot::default(), toolchain: 0, build_scripts: 1, refused: GuardedVec::new_in(a()), macro_from: 2, built_for_macro: GuardedVec::new_in(a()), alloc: a() }
 }
 
 fn resolved(crates: UnitCrates<'static>) -> Names<'static> {

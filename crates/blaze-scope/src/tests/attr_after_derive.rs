@@ -61,7 +61,7 @@ static TEXTS: Texts = Texts(&[&[("/user/lib.rs", USER)], &[("/macros/lib.rs", MA
 
 /// The root's macro errors, as (path, why), sorted.
 fn macro_errors(names: &CrateNames<'_>) -> Vec<(String, Unresolved)> {
-    let errors = &names.done.get(&names.root).expect("the root is done").scope.errors;
+    let errors = &names.done.get(&names.root).expect("the root is done").scope.0.errors;
     let mut out: Vec<(String, Unresolved)> = errors
         .iter()
         .filter_map(|e| match e {
@@ -92,7 +92,7 @@ fn an_attribute_macro_after_a_derive_takes_its_item() {
     let crates = [input("user", "/user/lib.rs", &[("macros", 1)]), CrateInput { implicit, ..input("macros", "/macros/lib.rs", &[]) }];
     let names = resolved(&crates, &TEXTS);
     let user = names.krate(0);
-    let decls = &user.decls.get(&user.root).expect("the root is lowered").1;
+    let decls = &user.decls.get(&user.root).expect("the root is lowered").1.0;
     let takers: Vec<_> = decls
         .calls
         .iter()
@@ -163,7 +163,7 @@ fn a_derive_after_an_attribute_macro_is_refused() {
     let crates = [input("user", "/user/lib.rs", &[("macros", 1)]), CrateInput { implicit, ..input("macros", "/macros/lib.rs", &[]) }];
     let names = resolved(&crates, &LATE_TEXTS);
     let user = names.krate(0);
-    let decls = &user.decls.get(&user.root).expect("the root is lowered").1;
+    let decls = &user.decls.get(&user.root).expect("the root is lowered").1.0;
     let roles: Vec<(String, CallRole)> = decls
         .calls
         .iter()

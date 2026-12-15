@@ -25,13 +25,13 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The attribute calls of `names`' root named `path`, by call.
 fn attr_calls(names: &CrateNames<'_>, path: &str) -> Vec<ItemKey> {
-    let decls = &names.decls.get(&names.root).expect("the root is lowered").1;
+    let decls = &names.decls.get(&names.root).expect("the root is lowered").1.0;
     decls.calls.iter().filter(|c| c.kind == CallShape::Attr && c.path.segments.join("::") == path).map(|c| c.call).collect()
 }
 
 /// The root's macro errors, as (path, why), sorted.
 fn macro_errors(names: &CrateNames<'_>) -> Vec<(String, Unresolved)> {
-    let errors = &names.done.get(&names.root).expect("the root is done").scope.errors;
+    let errors = &names.done.get(&names.root).expect("the root is done").scope.0.errors;
     let mut out: Vec<(String, Unresolved)> = errors
         .iter()
         .filter_map(|e| match e {

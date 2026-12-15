@@ -13,17 +13,15 @@ use blaze_typeck::typed_body::{
     RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind,
 };
 use blaze_ids::Fingerprint;
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, LinearGuard};
+
 use blaze_ty::effect_ty::{EffectError, EffectSet};
 
 use crate::check::{Declared, Judged, chain, check_bound_args, check_declared, judge};
 use crate::facts::{Answer, DropStyle, EffectFacts, RowFrom, Shape, StaticKind, Target, Unseen};
+use crate::guard;
 use crate::scan::{Cause, Op, ScanError, scan};
 use crate::solve::{Known, Solver, Source};
-
-fn alloc() -> Alloc<'static> {
-    blaze_own::testing::heap().alloc()
-}
 
 const UNIT: AirTy = AirTy(0);
 const WORD: AirTy = AirTy(1);
@@ -392,7 +390,20 @@ impl EffectFacts for Facts<'_> {
             PortableTy::MutRef(pointee) => Shape::Ref { mutable: true, pointee },
             PortableTy::RawConst(pointee) => Shape::Ptr { mutable: false, pointee },
             PortableTy::RawMut(pointee) => Shape::Ptr { mutable: true, pointee },
-            _ => Shape::Other,
+            PortableTy::Bool | PortableTy::Char | PortableTy::Never | PortableTy::I8
+            | PortableTy::I16 | PortableTy::I32 | PortableTy::I64 | PortableTy::I128
+            | PortableTy::Isize | PortableTy::U8 | PortableTy::U16 | PortableTy::U64
+            | PortableTy::U128 | PortableTy::Usize | PortableTy::BitInt { .. }
+            | PortableTy::F16 | PortableTy::F32 | PortableTy::F64 | PortableTy::F128
+            | PortableTy::Str | PortableTy::OutRef(_) | PortableTy::Slice(_)
+            | PortableTy::Array(..) | PortableTy::ArrayGeneric(..) | PortableTy::Tuple(_)
+            | PortableTy::Adt { .. } | PortableTy::FnDef { .. } | PortableTy::FnPtr { .. }
+            | PortableTy::Closure { .. } | PortableTy::Coroutine { .. } | PortableTy::Future { .. }
+            | PortableTy::DynTrait(_) | PortableTy::Param(_) | PortableTy::ConstParam(_)
+            | PortableTy::ConstValue { .. } | PortableTy::Opaque { .. } | PortableTy::Alias { .. }
+            | PortableTy::ExTrait { .. } | PortableTy::ExProjection { .. } | PortableTy::ExAuto(_)
+            | PortableTy::Foreign(_) | PortableTy::Record { .. } | PortableTy::Union(_)
+            | PortableTy::Pattern { .. } | PortableTy::Capability(_) | PortableTy::Secret(_) => Shape::Other,
         }))
     }
 
@@ -426,12 +437,13 @@ impl EffectFacts for Facts<'_> {
     }
 
     fn callable(&self, ty: AirTy) -> Result<Answer<Target<u128>, u128>, Infallible> {
-        Ok(Answer::Have(match self.body.tys.get(ty).expect("fixture type") {
-            PortableTy::Closure { item, .. } => {
-                Target::Body(self.body.refs[item.index()].fingerprint().0)
-            }
-            _ => Target::Unseen(Unseen::FnPtr),
-        }))
+        let ty = self.body.tys.get(ty).expect("fixture type");
+        let target = if let PortableTy::Closure { item, .. } = ty {
+            Target::Body(self.body.refs[item.index()].fingerprint().0)
+        } else {
+            Target::Unseen(Unseen::FnPtr)
+        };
+        Ok(Answer::Have(target))
     }
 
     fn drop_glue(
@@ -457,7 +469,7 @@ impl EffectFacts for Facts<'_> {
                 },
             )
             | (_, DropStyle::Ordinary) => None,
-            _ => panic!("unexpected fixture drop of {ty:?} with {style:?}"),
+            (_, DropStyle::Contextual { .. }) => panic!("unexpected fixture drop of {ty:?} with {style:?}"),
         };
         Ok(Answer::Have(target))
     }
@@ -473,7 +485,8 @@ impl EffectFacts for Facts<'_> {
             {
                 Some(EffectSet::PURE_BOUND)
             }
-            _ => None,
+            (Callee::FnItem { .. } | Callee::Value(_) | Callee::WitnessMethod { .. }
+            | Callee::Method { .. } | Callee::Intrinsic { .. }, _) => None,
         }))
     }
 }
@@ -483,7 +496,7 @@ struct Src<'w> {
     world: &'w World,
 }
 
-impl<'w> Source<'static> for Src<'w> {
+impl<'w> Source for Src<'w> {
     type Inst = u128;
     type Need = u128;
     type Error = ScanError<Infallible>;
@@ -491,26 +504,23 @@ impl<'w> Source<'static> for Src<'w> {
     fn ask(
         &mut self,
         inst: u128,
-    ) -> Result<Answer<Known<'static, u128>, u128>, ScanError<Infallible>> {
+    ) -> Result<Answer<Known<u128>, u128>, ScanError<Infallible>> using alloc: Alloc<'_> {
         if self.world.pending.contains(&inst) {
             return Ok(Answer::Need(inst));
         }
-        let a = alloc();
-        let body = with alloc = a { fixture(inst) };
+        let body = guard(fixture(inst), alloc);
         let verified =
             body.verify().unwrap_or_else(|e| panic!("k{inst:x} AIR verification failed: {e:?}"));
         let facts = Facts { body: verified.view() };
-        let scanned = scan(verified, &facts, a);
-        body.drop_with(a);
-        Ok(match scanned? {
+        Ok(match scan(verified, &facts)? {
             Answer::Have(s) => Answer::Have(Known::Scan(s)),
             Answer::Need(n) => Answer::Need(n),
         })
     }
 }
 
-fn solved(world: &World, roots: &[u128]) -> Solver<'static, u128> {
-    let mut solver = Solver::new(alloc());
+fn solved(world: &World, roots: &[u128]) -> Solver<u128> using alloc: Alloc<'_> {
+    let mut solver = guard(Solver::new(), alloc);
     let mut src = Src { world };
     for &root in roots {
         match solver.solve(root, &mut src) {
@@ -519,14 +529,17 @@ fn solved(world: &World, roots: &[u128]) -> Solver<'static, u128> {
             Err(e) => panic!("{e:?}"),
         }
     }
-    solver
+    LinearGuard::dismiss(solver)
 }
 
 fn judged(root: u128) -> Judged<u128> {
-    let solver = solved(&WORLD, &[root]);
-    match solver.summary(root) {
-        Some(s) => judge(s),
-        None => panic!("k{root:x} not settled"),
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[root]), alloc);
+        match solver.summary(root) {
+            Some(s) => judge(s),
+            None => panic!("k{root:x} not settled"),
+        }
     }
 }
 
@@ -541,13 +554,16 @@ fn assert_folding_keeps_the_definition_of_a_temp_dropped_at_scope_exit() {
 }
 
 /// The bodies a refusal's chain walks for `word` (index into `EffectSet::WORDS`).
-fn chain_bodies(root: u128, word: usize) -> alloc::vec::Vec<u128> {
-    let solver = solved(&WORLD, &[root]);
-    let Some(s) = solver.summary(root) else { panic!("not settled") };
-    let j = judge(s);
-    let Some(first) = j.witness[word] else { panic!("k{root:x} has no word {word}") };
-    let steps = chain(root, first, word, |i| solver.summary(i), alloc());
-    steps.iter().map(|s| s.body).collect()
+fn assert_chain(root: u128, word: usize, expected: &[u128]) {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[root]), alloc);
+        let Some(s) = solver.summary(root) else { panic!("not settled") };
+        let j = judge(s);
+        let Some(first) = j.witness[word] else { panic!("k{root:x} has no word {word}") };
+        let steps = guard(chain(root, first, word, |i| solver.summary(i)), alloc);
+        assert!(steps.iter().map(|s| s.body).eq(expected.iter().copied()));
+    }
 }
 
 const STATE: usize = 4;
@@ -588,13 +604,16 @@ fn a_frozen_static_is_not_state() {
 
 #[test]
 fn a_no_capture_closure_passes_a_pure_bound() {
-    let solver = solved(&WORLD, &[0x31, 0x33]);
-    let Some(caller) = solver.summary(0x33) else { panic!("not settled") };
-    assert_eq!(caller.row, EffectSet::ALLOC);
-    let scan = scan_of(0x33);
-    let bad = check_bound_args(&scan, |i| solver.summary(i), alloc())
-        .unwrap_or_else(|i| panic!("k{i:x} unsolved"));
-    assert!(bad.is_empty());
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[0x31, 0x33]), alloc);
+        let Some(caller) = solver.summary(0x33) else { panic!("not settled") };
+        assert_eq!(caller.row, EffectSet::ALLOC);
+        let bad = check_bound_args(solver.bound_args(0x33), |i| solver.summary(i))
+            .unwrap_or_else(|i| panic!("k{i:x} unsolved"));
+        let bad = guard(bad, alloc);
+        assert!(bad.is_empty());
+    }
 }
 
 // ---- rejected ----
@@ -604,17 +623,20 @@ fn a_pure_fn_writing_a_cell() {
     let v = pure(0x11).unwrap_err();
     assert_eq!(v.word, EffectSet::STATE);
     assert_eq!(v.witness.map(|w| w.cause), Some(Cause::Call { callee: 0x10, via: Some(0) }));
-    assert_eq!(chain_bodies(0x11, STATE), [0x11, 0x10]);
+    assert_chain(0x11, STATE, &[0x11, 0x10]);
 }
 
 #[test]
 fn a_pure_fn_writing_a_cell_two_levels_down() {
-    assert!(pure(0x12).is_err());
-    assert_eq!(chain_bodies(0x12, STATE), [0x12, 0x11, 0x10]);
-    let solver = solved(&WORLD, &[0x12]);
-    let Some(leaf) = solver.summary(0x10) else { panic!("not settled") };
-    let Some(via) = leaf.via.first() else { panic!("k10 has no via") };
-    assert_eq!(via.witness.cause, Cause::Op(Op::SharedToMut));
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        assert!(pure(0x12).is_err());
+        assert_chain(0x12, STATE, &[0x12, 0x11, 0x10]);
+        let solver = guard(solved(&WORLD, &[0x12]), alloc);
+        let Some(leaf) = solver.summary(0x10) else { panic!("not settled") };
+        let Some(via) = leaf.via.first() else { panic!("k10 has no via") };
+        assert_eq!(via.witness.cause, Cause::Op(Op::SharedToMut));
+    }
 }
 
 #[test]
@@ -625,14 +647,17 @@ fn a_pure_fn_reading_a_static_atomic() {
 
 #[test]
 fn a_closure_capturing_a_cell_fails_a_pure_bound() {
-    let solver = solved(&WORLD, &[0x30, 0x32]);
-    let scan = scan_of(0x32);
-    let bad = check_bound_args(&scan, |i| solver.summary(i), alloc())
-        .unwrap_or_else(|i| panic!("k{i:x} unsolved"));
-    assert_eq!(bad.len(), 1);
-    assert_eq!(bad[0].extra, EffectSet::STATE);
-    assert_eq!(bad[0].arg.value, Target::Body(0x30));
-    assert_eq!(bad[0].witness.map(|w| w.cause), Some(Cause::Call { callee: 0x10, via: Some(0) }));
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[0x30, 0x32]), alloc);
+        let bad = check_bound_args(solver.bound_args(0x32), |i| solver.summary(i))
+            .unwrap_or_else(|i| panic!("k{i:x} unsolved"));
+        let bad = guard(bad, alloc);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].extra, EffectSet::STATE);
+        assert_eq!(bad[0].arg.value, Target::Body(0x30));
+        assert_eq!(bad[0].witness.map(|w| w.cause), Some(Cause::Call { callee: 0x10, via: Some(0) }));
+    }
 }
 
 #[test]
@@ -647,24 +672,27 @@ fn mutual_recursion_one_impure_rejects_both() {
         let v = pure(k).unwrap_err();
         assert_eq!(v.word, EffectSet::STATE, "k{k:x}");
     }
-    assert_eq!(chain_bodies(0x1a, STATE), [0x1a, 0x1b]);
+    assert_chain(0x1a, STATE, &[0x1a, 0x1b]);
 }
 
 // ---- needs ----
 
 #[test]
 fn a_missing_callee_is_a_need_then_resumes() {
-    // The dependency can arrive after the initial solve.
-    let waiting = World { pending: &[0x11] };
-    let mut solver = Solver::new(alloc());
-    let got = solver.solve(0x12, &mut Src { world: &waiting });
-    assert!(matches!(got, Ok(Answer::Need(0x11))));
-    assert!(solver.summary(0x12).is_none());
-    // Made: the same solver resumes on top of what it kept.
-    let got = solver.solve(0x12, &mut Src { world: &WORLD });
-    assert!(matches!(got, Ok(Answer::Have(()))));
-    let Some(s) = solver.summary(0x12) else { panic!("not settled") };
-    assert!(judge(s).row.contains(EffectSet::STATE));
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        // The dependency can arrive after the initial solve.
+        let waiting = World { pending: &[0x11] };
+        let mut solver = guard(Solver::new(), alloc);
+        let got = solver.solve(0x12, &mut Src { world: &waiting });
+        assert!(matches!(got, Ok(Answer::Need(0x11))));
+        assert!(solver.summary(0x12).is_none());
+        // Made: the same solver resumes on top of what it kept.
+        let got = solver.solve(0x12, &mut Src { world: &WORLD });
+        assert!(matches!(got, Ok(Answer::Have(()))));
+        let Some(s) = solver.summary(0x12) else { panic!("not settled") };
+        assert!(judge(s).row.contains(EffectSet::STATE));
+    }
 }
 
 #[test]
@@ -672,7 +700,7 @@ fn contextual_drop_passes_the_contexts_reach_to_the_destructor() {
     let v = pure(0x71).unwrap_err();
     assert_eq!(v.word, EffectSet::STATE);
     assert_eq!(v.witness.map(|w| w.cause), Some(Cause::Call { callee: 0x72, via: Some(1) }));
-    assert_eq!(chain_bodies(0x71, STATE), [0x71, 0x72, 0x10]);
+    assert_chain(0x71, STATE, &[0x71, 0x72, 0x10]);
     assert_eq!(pure(0x73), Ok(()));
 }
 
@@ -702,7 +730,7 @@ fn convergent_propagates_up_call_graph_and_device_forbids_host_alloc() {
     // Caller declaring only `expect(device)` fails because `convergent` propagated up.
     let missing_conv = check_declared(&j_caller, Declared::Exact(EffectSet::DEVICE)).unwrap_err();
     assert_eq!(missing_conv.word, EffectSet::CONVERGENT);
-    assert_eq!(chain_bodies(0x62, 7), [0x62, 0x61]);
+    assert_chain(0x62, 7, &[0x62, 0x61]);
 
     // A device body calling host `alloc` is refused even if someone forged a bound allowing
     // `ALL_HOST_AND_DEVICE`.
@@ -719,50 +747,44 @@ fn convergent_propagates_up_call_graph_and_device_forbids_host_alloc() {
 
 #[test]
 fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
-    // Host bound marks (`noalloc`, `nopanic`, `nonblocking`) start from `HOST_ALL`, never `DEVICE`.
-    let noalloc_nopanic = Declared::from_marks(false, true, true, false).expect("bound");
-    assert_eq!(
-        noalloc_nopanic,
-        Declared::Bound(
-            EffectSet::HOST_ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC)
-        )
-    );
-    let Declared::Bound(b) = noalloc_nopanic else { unreachable!() };
-    assert!(!b.contains(EffectSet::DEVICE));
-    assert!(!b.contains(EffectSet::CONVERGENT));
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        // Host bound marks (`noalloc`, `nopanic`, `nonblocking`) start from `HOST_ALL`, never `DEVICE`.
+        let noalloc_nopanic = Declared::from_marks(false, true, true, false).expect("bound");
+        assert_eq!(
+            noalloc_nopanic,
+            Declared::Bound(
+                EffectSet::HOST_ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC)
+            )
+        );
+        let Declared::Bound(b) = noalloc_nopanic else { unreachable!() };
+        assert!(!b.contains(EffectSet::DEVICE));
+        assert!(!b.contains(EffectSet::CONVERGENT));
 
-    // A body calling an unseen foreign function acquires `HOST_ALL` (NOT `DEVICE`), so a host
-    // function declaring `nonblocking` fails ONLY on `block`, never on spurious `device_violations`.
-    let mut solver = Solver::new(alloc());
-    assert!(matches!(solver.solve(0x70, &mut Src { world: &WORLD }), Ok(Answer::Have(()))));
-    let j = judge(solver.summary(0x70).expect("settled"));
-    assert_eq!(j.row, EffectSet::HOST_ALL);
-    assert!(!j.row.contains(EffectSet::DEVICE));
+        // A body calling an unseen foreign function acquires `HOST_ALL` (NOT `DEVICE`), so a host
+        // function declaring `nonblocking` fails ONLY on `block`, never on spurious `device_violations`.
+        let mut solver = guard(Solver::new(), alloc);
+        assert!(matches!(solver.solve(0x70, &mut Src { world: &WORLD }), Ok(Answer::Have(()))));
+        let j = judge(solver.summary(0x70).expect("settled"));
+        assert_eq!(j.row, EffectSet::HOST_ALL);
+        assert!(!j.row.contains(EffectSet::DEVICE));
 
-    // Host `nonblocking` bound: only `block` is missing (NOT `alloc`/`suspend`).
-    let nonblocking = Declared::from_marks(false, false, false, true).expect("nonblocking");
-    let v_host = check_declared(&j, nonblocking).unwrap_err();
-    assert_eq!(v_host.error, EffectError::UndeclaredEffects { missing: EffectSet::BLOCK });
+        // Host `nonblocking` bound: only `block` is missing (NOT `alloc`/`suspend`).
+        let nonblocking = Declared::from_marks(false, false, false, true).expect("nonblocking");
+        let v_host = check_declared(&j, nonblocking).unwrap_err();
+        assert_eq!(v_host.error, EffectError::UndeclaredEffects { missing: EffectSet::BLOCK });
 
-    // Calling a trusted `noalloc`+`nopanic` host function (`bound = HOST_ALL - {ALLOC, PANIC}`)
-    // from another `noalloc`+`nopanic` host function passes cleanly.
-    let trusted_host: Judged<u128> = Judged { row: b, witness: [None; crate::EFFECT_BITS] };
-    assert_eq!(check_declared(&trusted_host, noalloc_nopanic), Ok(()));
+        // Calling a trusted `noalloc`+`nopanic` host function (`bound = HOST_ALL - {ALLOC, PANIC}`)
+        // from another `noalloc`+`nopanic` host function passes cleanly.
+        let trusted_host: Judged<u128> = Judged { row: b, witness: [None; crate::EFFECT_BITS] };
+        assert_eq!(check_declared(&trusted_host, noalloc_nopanic), Ok(()));
 
-    // Device code calling an unseen host function is STILL refused by `device_violations`.
-    let v_dev = check_declared(&j, Declared::Exact(EffectSet::DEVICE)).unwrap_err();
-    assert_eq!(
-        v_dev.error,
-        EffectError::UndeclaredEffects { missing: EffectSet::DEVICE_FORBIDDEN }
-    );
-}
-
-/// The bound arguments of `inst`'s scan.
-fn scan_of(inst: u128) -> alloc::vec::Vec<crate::scan::BoundArg<u128>> {
-    let mut src = Src { world: &WORLD };
-    match src.ask(inst) {
-        Ok(Answer::Have(Known::Scan(s))) => s.bound_args.iter().copied().collect(),
-        _ => panic!("k{inst:x} did not scan"),
+        // Device code calling an unseen host function is STILL refused by `device_violations`.
+        let v_dev = check_declared(&j, Declared::Exact(EffectSet::DEVICE)).unwrap_err();
+        assert_eq!(
+            v_dev.error,
+            EffectError::UndeclaredEffects { missing: EffectSet::DEVICE_FORBIDDEN }
+        );
     }
 }
 

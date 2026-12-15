@@ -12,7 +12,7 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, Alloc, String};
+use blaze_own::Alloc;
 
 use crate::guarded::{GuardedString, GuardedVec};
 
@@ -178,10 +178,7 @@ pub fn for_each_nix_sysroot_candidate<'a>(flags: &'a str, mut each: impl FnMut(&
     };
     let mut emit_dir = |raw: &'a str| {
         let trimmed = raw.trim_end_matches('/');
-        if trimmed.starts_with('/')
-            && let Some(root) = trimmed.strip_suffix("/include")
-            && !root.is_empty()
-        {
+        if let Some(root) = trimmed.strip_suffix("/include").filter(|root| root.starts_with('/')) {
             each(root);
         }
     };
@@ -195,9 +192,7 @@ pub fn for_each_nix_sysroot_candidate<'a>(flags: &'a str, mut each: impl FnMut(&
             expect_dir = true;
             continue;
         }
-        if let Some(dir) = token.strip_prefix("-isystem").or_else(|| token.strip_prefix("-idirafter"))
-            && !dir.is_empty()
-        {
+        if let Some(dir) = token.strip_prefix("-isystem").or_else(|| token.strip_prefix("-idirafter")).filter(|dir| !dir.is_empty()) {
             let unquoted = dir
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
@@ -268,9 +263,7 @@ pub fn for_each_nix_lib_candidate<'a>(flags: &'a str, mut each: impl FnMut(&'a s
             expect_dir = true;
             continue;
         }
-        if let Some(dir) = token.strip_prefix("-B").or_else(|| token.strip_prefix("-L"))
-            && !dir.is_empty()
-        {
+        if let Some(dir) = token.strip_prefix("-B").or_else(|| token.strip_prefix("-L")).filter(|dir| !dir.is_empty()) {
             let unquoted = dir
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
@@ -504,10 +497,9 @@ pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysr
 
 /// Computes the canonical environment variable name `BLAZE_SYSROOT_<TRIPLE>` for `target`
 /// (ASCII upper-cased with `-` mapped to `_`). Sans-IO.
-pub fn pinned_sysroot_env_var<'a>(target: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::with_capacity_in(
+pub fn pinned_sysroot_env_var<'a>(target: &str) -> GuardedString<'a> using alloc: Alloc<'a> {
+    let mut out = GuardedString::with_capacity(
         PINNED_SYSROOT_ENV_PREFIX.len().saturating_add(target.len()),
-        alloc,
     );
     out.extend(pinned_sysroot_env_chars(target));
     out
@@ -602,8 +594,8 @@ pub enum PinnedSysrootError<'a> {
 impl PinnedSysrootError<'_> {
     /// Formats an exact, actionable error message naming the missing/mismatched sysroot,
     /// `BLAZE_SYSROOT_<TRIPLE>`, and `~/.blaze/sysroots/<triple>` without `core::fmt` (Rule 3, Rule 19).
-    pub fn format_message<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
-        let mut out = String::new_in(alloc);
+    pub fn format_message<'a>(&self) -> GuardedString<'a> using alloc: Alloc<'a> {
+        let mut out = GuardedString::new();
         match *self {
             PinnedSysrootError::NoLocation { target } => {
                 out.push_str("missing pinned sysroot for `");

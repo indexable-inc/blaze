@@ -48,7 +48,7 @@ fn a_false_cfg_block_and_a_test_body_give_no_unresolved_path() {
     let c = names.krate(0);
     let mut firsts: Vec<&str> = Vec::new();
     for r in c.done.values() {
-        for error in r.scope.errors.iter() {
+        for error in r.scope.0.errors.iter() {
             match error {
                 ScopeError::Import { path, .. } | ScopeError::Macro { path, .. } => firsts.push(path.segments.first().copied().unwrap_or("")),
                 _ => {}

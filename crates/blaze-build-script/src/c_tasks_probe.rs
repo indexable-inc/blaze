@@ -33,7 +33,7 @@ use core::fmt;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_json::{Event, Limits, Reader, Str};
-use blaze_own::{AString, AVec, Alloc, String};
+use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec, Scratch};
 
 /// The table's path in a checkout (blaze-pins includes it).
@@ -231,11 +231,10 @@ fn is_header_search_flag(arg: &str) -> bool {
     // (other than safe string-rewriting prefix-map / compilation-dir metadata flags and `-D` macro
     // definitions) or whose name explicitly references an external file/list/dir/directory/path/
     // sysroot/plugin/overlay.
-    if !is_prefix_map_flag(arg)
-        && !is_metadata_dir_flag(arg)
-        && !arg.starts_with("-D")
-        && let Some((name, val)) = arg.split_once('=')
-    {
+    if is_prefix_map_flag(arg) || is_metadata_dir_flag(arg) || arg.starts_with("-D") {
+        return false;
+    }
+    if let Some((name, val)) = arg.split_once('=') {
         if val.contains('/') || val.contains('\\') {
             return true;
         }
@@ -620,8 +619,8 @@ pub struct ProbeKey(pub ContentId);
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProbeAnswer<'a> {
     pub code: i32,
-    pub stdout: AString<'a>,
-    pub stderr: AString<'a>,
+    pub stdout: GuardedString<'a>,
+    pub stderr: GuardedString<'a>,
 }
 
 /// Why an encoded probe cache record could not be decoded.
@@ -647,20 +646,16 @@ impl fmt::Display for ProbeDecodeError {
 }
 
 /// Encodes a canonical [`ProbeAnswer`] into binary `bzcp` v1 format for CAS storage.
-pub fn encode_answer(ans: &ProbeAnswer<'_>, out: &mut AVec<'_, u8>) {
-    answer_chunks(ans, |chunk| out.extend_from_slice(chunk));
-}
-
-pub(super) fn answer_chunks(ans: &ProbeAnswer<'_>, mut write: impl FnMut(&[u8])) {
-    write(&ANSWER_MAGIC);
-    write(&ANSWER_VERSION.to_le_bytes());
-    write(&ans.code.to_le_bytes());
+pub fn encode_answer(ans: &ProbeAnswer<'_>, out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
+    out.extend_from_slice(&ANSWER_MAGIC);
+    out.extend_from_slice(&ANSWER_VERSION.to_le_bytes());
+    out.extend_from_slice(&ans.code.to_le_bytes());
     let stdout = ans.stdout.as_bytes();
     let stderr = ans.stderr.as_bytes();
-    write(&u32::try_from(stdout.len()).unwrap_or(u32::MAX).to_le_bytes());
-    write(stdout);
-    write(&u32::try_from(stderr.len()).unwrap_or(u32::MAX).to_le_bytes());
-    write(stderr);
+    out.extend_from_slice(&u32::try_from(stdout.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(stdout);
+    out.extend_from_slice(&u32::try_from(stderr.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(stderr);
 }
 
 /// Decodes a binary `bzcp` v1 probe record into a canonical [`ProbeAnswer`].
@@ -698,8 +693,8 @@ pub fn decode_answer<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<ProbeAnswer<'
     }
     Ok(ProbeAnswer {
         code,
-        stdout: String::from_str_in(out_str, alloc),
-        stderr: String::from_str_in(err_str, alloc),
+        stdout: GuardedString::from_str_in(out_str, alloc),
+        stderr: GuardedString::from_str_in(err_str, alloc),
     })
 }
 
@@ -1128,7 +1123,7 @@ fn disallowed_probe_source(bytes: &[u8]) -> Option<ProbeWhy> using alloc: Alloc<
             // Allow only `#pragma message` (used by `cc`'s `detect_compiler_family.c`); refuse
             // every other `#pragma` (such as `#pragma GCC dependency` or `#pragma include_alias`).
             if let Some(rest) = dir.strip_prefix("pragma")
-                && rest.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_')
+                .filter(|rest| rest.bytes().next().is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_'))
             {
                 let after = rest.trim_start_matches([' ', '\t', '\r', '\x0b', '\x0c']);
                 let is_message = after
@@ -1220,9 +1215,7 @@ pub fn canonicalize<'b, 's>(
             }
             continue;
         }
-        if let Some(macro_def) = arg.strip_prefix("-D")
-            && !macro_def.is_empty()
-        {
+        if let Some(macro_def) = arg.strip_prefix("-D").filter(|s| !s.is_empty()) {
             let (clock, disallowed) = with alloc = alloc { macro_tokens(macro_def) };
             if clock {
                 has_host_dep_arg = true;
@@ -1329,14 +1322,14 @@ pub trait ProbeAnswerer {
     /// Stable identity of this answerer strategy and its confinement/format version (hashed into
     /// [`ProbeKey`]). Fallible because deriving a host runtime-closure digest can fail if a
     /// required library or link cannot be read within the probe deadline.
-    fn id<'a>(&self, alloc: Alloc<'a>) -> Result<ContentId, AString<'a>>;
+    fn id<'a>(&self, alloc: Alloc<'a>) -> Result<ContentId, GuardedString<'a>>;
     /// Produces the canonical placeholder-spelled [`ProbeAnswer`] for `probe`.
     fn answer<'a, 'b>(
         &self,
         probe: &CanonicalProbe<'_, '_>,
         input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
         alloc: Alloc<'a>,
-    ) -> Result<ProbeAnswer<'a>, AString<'a>>;
+    ) -> Result<ProbeAnswer<'a>, GuardedString<'a>>;
 }
 
 /// Content-addressed cache of encoded [`ProbeAnswer`] records keyed by [`ProbeKey`].
@@ -1371,19 +1364,17 @@ pub fn resolve<'a, 'b>(
     file_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
     alloc: Alloc<'a>,
 ) -> Result<ResolvedProbe<'a>, GuardedString<'a>> {
-    let error = |e: AString<'_>| GuardedString::from_str_in(e.as_str(), alloc);
     let message = |args: fmt::Arguments<'_>| {
         let mut msg = GuardedString::new_in(alloc);
         fmt::write(&mut msg, args).expect("writing to a string cannot fail");
         msg
     };
-    let answerer_id = answerer.id(alloc).map_err(error)?;
+    let answerer_id = answerer.id(alloc)?;
     let probe = canonicalize(answerer_id, clang, spawn, file_digest, alloc)
         .map_err(|r| message(format_args!("{r}")))?;
     for (_, rel) in probe.input_rels.iter() {
-        if let Some(bytes) = file_bytes(rel.as_str())
-            && let Some(why) = (with alloc = alloc { disallowed_probe_source(bytes) })
-        {
+        let Some(bytes) = file_bytes(rel.as_str()) else { continue };
+        if let Some(why) = (with alloc = alloc { disallowed_probe_source(bytes) }) {
             let refused = ProbeRefused { why, row: with alloc = alloc { row_json(&probe.row) } };
             return Err(message(format_args!("{refused}")));
         }
@@ -1392,7 +1383,7 @@ pub fn resolve<'a, 'b>(
         Some(bytes) => {
             // Revalidate the live answerer identity after the cache read so a runtime-closure
             // switch during cache lookup never serves a stale record under an obsolete identity.
-            let post_id = answerer.id(alloc).map_err(error)?;
+            let post_id = answerer.id(alloc)?;
             if post_id != answerer_id {
                 return Err(GuardedString::from_str_in(
                     "c-probe answerer runtime closure changed during cache lookup (rule 21)",
@@ -1402,10 +1393,10 @@ pub fn resolve<'a, 'b>(
             decode_answer(&bytes, alloc).map_err(|e| message(format_args!("cached c-probe record: {e}")))?
         }
         None => {
-            let ans = answerer.answer(&probe, file_bytes, alloc).map_err(error)?;
+            let ans = answerer.answer(&probe, file_bytes, alloc)?;
             let encoded = with alloc = alloc {
                 let mut encoded = Scratch::new();
-                answer_chunks(&ans, |chunk| with alloc = alloc { encoded.extend_from_slice(chunk) });
+                encode_answer(&ans, &mut encoded);
                 encoded
             };
             cache.put(&probe.key, encoded.as_slice(), alloc)?;
@@ -1903,10 +1894,7 @@ impl<'t, 'a> Parse<'t, 'a> {
         if let Some(plain) = text.as_plain() {
             return GuardedString::from_str(plain);
         }
-        // blaze_json decodes escaped text into an allocator-owned string.
-        let mut out = String::new_in(alloc);
-        text.decode_into(&mut out);
-        GuardedString::from_str(out.as_str())
+        GuardedString::from_str(text.to_string_in(alloc).as_str())
     }
 
     fn text(&mut self) -> Result<GuardedString<'a>, TableError> using alloc: Alloc<'a> {

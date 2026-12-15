@@ -48,7 +48,7 @@ use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc, Bump};
+use blaze_own::{Alloc, Bump};
 use blaze_surface::{Binding, CrateRootHead, CrateRootView, DefKind, Globs, ItemKind, MacroShapes, Namespace, RefusedWhy, ScopeView};
 
 use crate::cell_key::{BindingKey, BindingKeys, cell_key};
@@ -802,7 +802,7 @@ pub const MAX_ROWS: usize = 1 << 24;
 /// The cell table of a crate just solved, from the two records written of it: what the crate's
 /// `CrateScope` record files beside them (blaze-cli names.rs). Item texts are read from the
 /// solve's own files and expansions; each of `wholes` is a [`NameCell::Whole`].
-pub fn crate_table<'n, 'i, 'b>(names: &CrateNames<'n>, names_record: &[u8], items_record: &'i [u8], wholes: &[(Section, &[u8])], bump: Bump<'b>) -> Result<AVec<'b, u8>, CellsError>
+pub fn crate_table<'n, 'i, 'b>(names: &CrateNames<'n>, names_record: &[u8], items_record: &'i [u8], wholes: &[(Section, &[u8])], bump: Bump<'b>) -> Result<GuardedVec<'b, u8>, CellsError>
 where
     'n: 'i,
     'b: 'i,
@@ -824,7 +824,7 @@ where
 /// [`TABLE_ROW`]-byte rows. With `items`, its rows' cells too (every item and module key,
 /// every owner's members, every expansion); each of `wholes` is a [`NameCell::Whole`] over
 /// those bytes.
-pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>, wholes: &[(Section, &[u8])], alloc: Alloc<'b>) -> Result<AVec<'b, u8>, CellsError> {
+pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>, wholes: &[(Section, &[u8])], alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, CellsError> {
     let est = wholes.len()
         + record.modules().len() * 4
         + record.enums().len()
@@ -975,12 +975,12 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
     with alloc = alloc { encode_rows(&mut rows) }
 }
 
-fn encode_rows<'b>(rows: &mut [([u8; 16], [u8; 16])]) -> Result<AVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
+fn encode_rows<'b>(rows: &mut [([u8; 16], [u8; 16])]) -> Result<GuardedVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
     if rows.len() > MAX_ROWS {
         return Err(CellsError::TooManyRows { rows: rows.len() });
     }
     rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut bytes = AVec::with_capacity_in(rows.len() * TABLE_ROW, alloc);
+    let mut bytes = GuardedVec::with_capacity_in(rows.len() * TABLE_ROW, alloc);
     for (i, (key, digest)) in rows.iter().enumerate() {
         if i > 0 && rows[i - 1].0 == *key {
             return Err(CellsError::TwoUnderOneKey { key: *key });
@@ -1597,7 +1597,7 @@ pub fn interface_table<'a, 'b>(
     record: &NamesRecord<'_>,
     items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>,
     alloc: Alloc<'b>,
-) -> Result<AVec<'b, u8>, CellsError> {
+) -> Result<GuardedVec<'b, u8>, CellsError> {
     with alloc = alloc { interface_table_inner(record, items.map(|(it, r)| (it, Some(r))), None) }
 }
 
@@ -1610,7 +1610,7 @@ pub fn interface_table_with_cells<'a, 'b>(
     items: Option<&ItemsRecord<'a>>,
     cell_table: &[u8],
     alloc: Alloc<'b>,
-) -> Result<AVec<'b, u8>, CellsError> {
+) -> Result<GuardedVec<'b, u8>, CellsError> {
     with alloc = alloc { interface_table_inner(record, items.map(|it| (it, None)), Some(cell_table)) }
 }
 
@@ -1618,7 +1618,7 @@ fn interface_table_inner<'a, 'b>(
     record: &NamesRecord<'_>,
     items: Option<(&ItemsRecord<'a>, Option<ReadText<'_, 'a>>)>,
     cell_table: Option<&[u8]>,
-) -> Result<AVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
+) -> Result<GuardedVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
     let krate = record.key().prefix();
     let est = record.modules().len().saturating_mul(3).saturating_add(1);
     let mut rows = GuardedVec::with_capacity_in(est, alloc);
@@ -1776,7 +1776,7 @@ pub fn diff_module_bindings<'b>(
     old: &NamesRecord<'_>,
     new: &NamesRecord<'_>,
     alloc: Alloc<'b>,
-) -> AVec<'b, (ItemKey, bool, u128)> {
+) -> GuardedVec<'b, (ItemKey, bool, u128)> {
     diff_modules(old, new, alloc, |module| {
         let (traits, bits) = diff_module_scope(old.scope(module).as_ref(), new.scope(module).as_ref());
         let structural = traits
@@ -1795,7 +1795,7 @@ pub fn diff_crate_exports<'b>(
     old: &NamesRecord<'_>,
     new: &NamesRecord<'_>,
     alloc: Alloc<'b>,
-) -> AVec<'b, (ItemKey, bool, u128)> {
+) -> GuardedVec<'b, (ItemKey, bool, u128)> {
     diff_modules(old, new, alloc, |module| {
         diff_module_exports(module, old.chain(module), new.chain(module), old.scope(module).as_ref(), new.scope(module).as_ref())
     })
@@ -1806,8 +1806,8 @@ fn diff_modules<'b>(
     new: &NamesRecord<'_>,
     alloc: Alloc<'b>,
     diff: impl Fn(ItemKey) -> (bool, u128),
-) -> AVec<'b, (ItemKey, bool, u128)> {
-    let mut out = AVec::new_in(alloc);
+) -> GuardedVec<'b, (ItemKey, bool, u128)> {
+    let mut out = GuardedVec::new_in(alloc);
     merge_rows(old.modules().map(|k| (k, ())), new.modules().map(|k| (k, ())), |module, _, _| {
         let (structural, bits) = diff(module);
         if structural || bits != 0 {
@@ -1834,18 +1834,17 @@ mod interface_tests {
         globs: &[blaze_surface::GlobEdge],
         alloc: Alloc<'a>,
     ) -> blaze_surface::RecordBytes<'a> {
-        let mut sb = ScopeBuilder::new_in(module, alloc);
-        for &(ns, name, def, vis) in bindings {
-            sb.bindings.push(ScopeEntry {
+        let mut storage = guard(ScopeBuilder::new(module), alloc);
+        let sb = &mut storage.0;
+        with alloc = alloc {
+            sb.bindings.extend_from_iter(bindings.iter().map(|&(ns, name, def, vis)| ScopeEntry {
                 ns,
                 name,
                 binding: Binding { def, vis, origin: Origin::Declared, expansion: 0, state: BindingState::Determined },
-            });
+            }));
+            sb.globs.extend_from_slice(globs);
         }
         sb.bindings.sort_unstable_by(|a, b| (a.ns, a.name).cmp(&(b.ns, b.name)));
-        for &g in globs {
-            sb.globs.push(g);
-        }
         sb.globs.sort_unstable();
         sb.write(alloc).expect("write scope")
     }
@@ -1954,13 +1953,15 @@ mod interface_tests {
         assert_eq!(diff_module_exports(module, None, None, Some(&a), Some(&b)), (true, bits));
         assert_eq!(diff_module_exports(module, None, None, Some(&b), Some(&a)), (true, bits));
 
-        let mut anon = ScopeBuilder::<'_, &str>::new_in(module, alloc);
-        anon.traits.push(blaze_surface::AnonImport {
-            site: blaze_surface::UseSite { expansion: None, index: 0 },
-            def,
-            vis: parent,
-        });
-        let bytes = anon.write(alloc).expect("write anonymous import");
+        let mut anon = guard(ScopeBuilder::<&str>::new(module), alloc);
+        with alloc = alloc {
+            anon.0.traits.push(blaze_surface::AnonImport {
+                site: blaze_surface::UseSite { expansion: None, index: 0 },
+                def,
+                vis: parent,
+            });
+        }
+        let bytes = anon.0.write(alloc).expect("write anonymous import");
         let c = ScopeView::read(aligned(&bytes, bump)).expect("anonymous import");
         assert_eq!(diff_module_exports(module, None, None, Some(&a), Some(&c)), (true, 0));
     }
@@ -2003,18 +2004,20 @@ mod interface_tests {
             &[blaze_surface::GlobEdge { source: Def::module(src_g), vis: Visibility::Public, expansion: 0 }],
             alloc,
         );
-        let mut sb_refused = ScopeBuilder::new_in(m, alloc);
-        sb_refused.bindings.push(ScopeEntry {
-            ns: Namespace::Values,
-            name: "alpha",
-            binding: Binding { def: fn_a, vis: Visibility::Public, origin: Origin::Declared, expansion: 0, state: BindingState::Determined },
-        });
-        sb_refused.errors.push(blaze_surface::ScopeError::Refused {
-            call: key("mac_call"),
-            name: "my_mac",
-            why: RefusedWhy::Expansion,
-        });
-        let s_refused = sb_refused.write(alloc).expect("write refused scope");
+        let mut sb_refused = guard(ScopeBuilder::new(m), alloc);
+        with alloc = alloc {
+            sb_refused.0.bindings.push(ScopeEntry {
+                ns: Namespace::Values,
+                name: "alpha",
+                binding: Binding { def: fn_a, vis: Visibility::Public, origin: Origin::Declared, expansion: 0, state: BindingState::Determined },
+            });
+            sb_refused.0.errors.push(blaze_surface::ScopeError::Refused {
+                call: key("mac_call"),
+                name: "my_mac",
+                why: RefusedWhy::Expansion,
+            });
+        }
+        let s_refused = sb_refused.0.write(alloc).expect("write refused scope");
 
         let v_base = ScopeView::read(aligned(&s_base, bump)).expect("v_base");
         let v_priv = ScopeView::read(aligned(&s_priv, bump)).expect("v_priv");

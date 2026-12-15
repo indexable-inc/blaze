@@ -12,7 +12,7 @@ use crate::guarded::{Guarded, guard};
 use crate::tokens::LitKind;
 
 /// UTF-8 text built in an allocator the caller names.
-pub(crate) struct Buf<'a>(Guarded<'a, String>);
+pub struct Buf<'a>(Guarded<'a, String>);
 
 impl<'a> Buf<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Buf<'a> {
@@ -31,12 +31,26 @@ impl<'a> Buf<'a> {
         }
     }
 
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         self.0.0.as_str()
     }
 
     pub(crate) fn clear(&mut self) {
         self.0.0.clear();
+    }
+}
+
+impl core::ops::Deref for Buf<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for Buf<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 

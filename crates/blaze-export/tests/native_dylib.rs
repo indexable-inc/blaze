@@ -15,11 +15,14 @@
 //!
 //! Without the piece: "unresolved import `blaze_export::native_dylib`".
 
+mod common;
+
+use common::guard_bytes;
 use blaze_export::native_dylib::{DylibError, FLAT_LOOKUP, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
-use blaze_own::{AVec, Alloc, FixedString, Vec, cap};
+use blaze_own::{Alloc, FixedString, cap};
 use core::fmt::Write as _;
 
 const IDENT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -57,7 +60,7 @@ fn put64(bytes: &mut [u8], at: u64, value: u64) {
 /// one Rust word, one initializer (`_c_entry2`), 16 bytes of zero fill; libraries c, z, m.
 fn image<'a>(word_pointer: bool) -> Image<'a> {
     let a: Alloc<'a> = alloc();
-    let mut regions: AVec<'a, Placed> = Vec::new_in(a);
+    let mut regions = blaze_own::Vec::new_in(a);
     let rows: [(Region, u64, u64, u8); 12] = [
         (Region::Text, 0x4000, 8, 2),
         (Region::Const, 0x4008, 0, 0),
@@ -75,7 +78,7 @@ fn image<'a>(word_pointer: bool) -> Image<'a> {
     for (region, at, len, align_log2) in rows {
         regions.push(Placed { region, at, len, align_log2 });
     }
-    let mut bytes: AVec<'a, u8> = Vec::new_in(a);
+    let mut bytes = blaze_own::Vec::new_in(a);
     bytes.resize((0xC040 - START) as usize, 0);
     put32(&mut bytes, 0x4000, RET);
     put32(&mut bytes, 0x4004, RET);
@@ -85,22 +88,22 @@ fn image<'a>(word_pointer: bool) -> Image<'a> {
     put32(&mut bytes, 0xC008, 1);
     put64(&mut bytes, 0xC010, 0xC030);
     put64(&mut bytes, 0xC018, 0xC038);
-    let mut fixups: AVec<'a, Fixup> = Vec::new_in(a);
+    let mut fixups = blaze_own::Vec::new_in(a);
     fixups.push(Fixup { at: 0x8000, to: FixTo::Import { index: 0, addend: 0 } });
     let first = if word_pointer { FixTo::Word { index: 0 } } else { FixTo::rebase(0x4000) };
     fixups.push(Fixup { at: 0xC020, to: first });
     fixups.push(Fixup { at: 0xC028, to: FixTo::Import { index: 1, addend: 8 } });
     fixups.push(Fixup { at: 0xC038, to: FixTo::rebase(0x4004) });
-    let mut imports: AVec<'a, Import<'a>> = Vec::new_in(a);
+    let mut imports = blaze_own::Vec::new_in(a);
     imports.push(Import { name: b"_puts", weak: false });
     imports.push(Import { name: b"_weak_hook", weak: true });
-    let mut exports: AVec<'a, (&'a [u8], u64)> = Vec::new_in(a);
-    exports.push((b"___blaze_native_v1", 0xC000));
-    exports.push((b"_c_entry", 0x4000));
-    exports.push((b"_c_entry2", 0x4004));
-    let mut words: AVec<'a, &'a [u8]> = Vec::new_in(a);
-    words.push(b"_rust_six");
-    let mut libraries = Vec::new_in(a);
+    let mut exports = blaze_own::Vec::new_in(a);
+    exports.push((b"___blaze_native_v1".as_slice(), 0xC000));
+    exports.push((b"_c_entry".as_slice(), 0x4000));
+    exports.push((b"_c_entry2".as_slice(), 0x4004));
+    let mut words = blaze_own::Vec::new_in(a);
+    words.push(b"_rust_six".as_slice());
+    let mut libraries = blaze_own::Vec::new_in(a);
     libraries.push(mac_dylib("c", SYSTEM_STUB));
     libraries.push(mac_dylib("z", Z_STUB));
     libraries.push(mac_dylib("m", SYSTEM_STUB));
@@ -111,16 +114,16 @@ fn image<'a>(word_pointer: bool) -> Image<'a> {
         file_start: START,
         end: 0xC050,
         fixups,
-        tls: Vec::new_in(a),
+        tls: blaze_own::Vec::new_in(a),
         imports,
         exports,
         words,
         inits: 1,
         descriptor_at: 0xC000,
         libraries,
-        unwind: Vec::new_in(a),
-        frames: Vec::new_in(a),
-        eh_pointers: Vec::new_in(a),
+        unwind: blaze_own::Vec::new_in(a),
+        frames: blaze_own::Vec::new_in(a),
+        eh_pointers: blaze_own::Vec::new_in(a),
     }
 }
 
@@ -168,9 +171,10 @@ fn trie_lookup(trie: &[u8], name: &[u8]) -> Option<u64> {
     }
 }
 
-fn written(image: &Image<'_>) -> AVec<'static, u8> {
-    let mut out: AVec<'static, u8> = Vec::new_in(alloc());
-    match write(image, IDENT, &mut out, alloc()) {
+fn written(image: &Image<'_>) -> common::TestBytes {
+    let mut out = guard_bytes(cap::Vec::new());
+    let result = with alloc = alloc() { write(image, IDENT, &mut out) };
+    match result {
         Ok(()) => out,
         Err(e) => panic!("write refused: {e:?}"),
     }
@@ -326,8 +330,9 @@ fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type(
     assert!(signature.is_some(), "LC_CODE_SIGNATURE is among the counted commands");
     // Twin: ten more do not fit the room; refused by type, the need the list's own size.
     let too_many = TOO_MANY;
-    let mut out: AVec<'static, u8> = Vec::new_in(alloc);
-    match write(&with(too_many), IDENT, &mut out, alloc) {
+    let mut out = guard_bytes(cap::Vec::new());
+    let result = with alloc = alloc { write(&with(too_many), IDENT, &mut out) };
+    match result {
         Err(DylibError::HeaderRoom { need, room }) => {
             assert_eq!(room, 0x4000, "the room is where Text starts");
             assert_eq!(need as usize, 32 + sizeofcmds + 10 * (24 + 304), "the need is the list's size");
@@ -353,8 +358,9 @@ fn a_rebase_keeps_its_top_byte_and_refuses_bits_36_to_55_by_slot() {
     for target in [(1u64 << 55) | 0x4000, 1 << 40] {
         let mut far = image(false);
         far.fixups[1] = Fixup { at: 0xC020, to: FixTo::rebase(target) };
-        let mut out: AVec<'static, u8> = Vec::new_in(alloc());
-        match write(&far, IDENT, &mut out, alloc()) {
+        let mut out = guard_bytes(cap::Vec::new());
+        let result = with alloc = alloc() { write(&far, IDENT, &mut out) };
+        match result {
             Err(DylibError::Slot { at, value, .. }) => assert_eq!((at, value), (0xC020, target)),
             other => panic!("the rebase target {target:#x} was not refused by its slot: {other:?}"),
         }
@@ -377,12 +383,12 @@ fn same_bytes_twice() {
 /// Prints: `native_dylib: word pointer at 0xc020 left to the launcher (cell 0; the same cell as a rebase holds 0x...)`
 #[test]
 fn word_pointer_left_to_launcher() {
-    let mut out: AVec<'static, u8> = Vec::new_in(alloc());
-    write(&image(true), IDENT, &mut out, alloc()).expect("a word pointer is left to the launcher, not refused");
+    let mut out = guard_bytes(cap::Vec::new());
+    with alloc = alloc() { write(&image(true), IDENT, &mut out) }.expect("a word pointer is left to the launcher, not refused");
     let cell = u64::from_le_bytes(out[0xC020..0xC028].try_into().expect("8 bytes"));
     assert_eq!(cell, 0, "the launcher's cell is in no chain");
-    let mut rebased: AVec<'static, u8> = Vec::new_in(alloc());
-    write(&image(false), IDENT, &mut rebased, alloc()).expect("the same image with a rebase there");
+    let mut rebased = guard_bytes(cap::Vec::new());
+    with alloc = alloc() { write(&image(false), IDENT, &mut rebased) }.expect("the same image with a rebase there");
     let chained = u64::from_le_bytes(rebased[0xC020..0xC028].try_into().expect("8 bytes"));
     assert_ne!(chained, 0, "control: a rebase slot holds its chain entry");
     println!("native_dylib: word pointer at 0xc020 left to the launcher (cell 0; the same cell as a rebase holds {chained:#x})");

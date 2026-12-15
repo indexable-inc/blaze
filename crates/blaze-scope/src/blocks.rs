@@ -49,7 +49,7 @@ use core::fmt::Write as _;
 
 use blaze_zir::nested::Nested;
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec};
 
 /// The name of the module of a body's `ordinal`th written block.
@@ -92,10 +92,10 @@ fn written_blocks<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, b
 /// `(the fragment or the written block around it, "mod", its name, 0)`, its name
 /// [`BLOCK_MODULE`] and its ordinal among the written blocks in text order (the order of
 /// [`Nested::blocks`], which is the order their `{` is written).
-pub fn block_modules<'a>(krate: CrateItemKey, body: ItemKey, nested: &Nested<'_>, alloc: Alloc<'a>) -> AVec<'a, Option<ItemKey>> {
+pub fn block_modules<'a>(krate: CrateItemKey, body: ItemKey, nested: &Nested<'_>, alloc: Alloc<'a>) -> GuardedVec<'a, Option<ItemKey>> {
     let written = written_blocks(nested, alloc);
     let fragment = crate::task::key_of(krate, body, "blocks", "", 0);
-    let mut keys: AVec<'a, Option<ItemKey>> = AVec::new_in(alloc);
+    let mut keys: GuardedVec<'a, Option<ItemKey>> = GuardedVec::new_in(alloc);
     keys.resize(nested.blocks.len(), None);
     let mut ordinal = 0u32;
     for (b, block) in nested.blocks.iter().enumerate() {
@@ -123,9 +123,9 @@ pub fn block_modules<'a>(krate: CrateItemKey, body: ItemKey, nested: &Nested<'_>
 /// hand-written and expansion-written blocks. `copied` is told each slice of `text` the module
 /// text copies (offsets in `text`): a body a macro wrote moves its marks' column with them
 /// (crate_roots `remapped`); a file's body passes `&mut |_| {}`.
-pub fn module_text<'a>(text: &str, nested: &Nested<'_>, copied: &mut dyn FnMut(crate::crate_roots::Copied), alloc: Alloc<'a>) -> AString<'a> {
+pub fn module_text<'a>(text: &str, nested: &Nested<'_>, copied: &mut dyn FnMut(crate::crate_roots::Copied), alloc: Alloc<'a>) -> GuardedString<'a> {
     let mut synthetic_blocks = GuardedVec::new_in(alloc);
-    with alloc = alloc { module_text_into(text, nested, copied, &mut synthetic_blocks, AString::new_in(alloc)) }
+    module_text_with_blocks(text, nested, copied, &mut synthetic_blocks, alloc)
 }
 
 /// As [`module_text`], also recording the sorted byte offsets of every synthetic block module
@@ -138,18 +138,10 @@ pub(crate) fn module_text_with_blocks<'a>(
     synthetic_blocks: &mut GuardedVec<'_, u32>,
     alloc: Alloc<'a>,
 ) -> GuardedString<'a> {
-    with alloc = alloc { module_text_into(text, nested, copied, synthetic_blocks, GuardedString::new_in(alloc)) }
-}
-
-fn module_text_into<S: core::fmt::Write + core::ops::Deref<Target = str>>(
-    text: &str,
-    nested: &Nested<'_>,
-    copied: &mut dyn FnMut(crate::crate_roots::Copied),
-    synthetic_blocks: &mut GuardedVec<'_, u32>,
-    out: S,
-) -> S using alloc: Alloc<'_> {
     let written = written_blocks(nested, alloc);
-    let mut out = crate::expanded_blocks::render(text, nested, &written, crate::expanded_blocks::Outer::Module, copied, synthetic_blocks, out);
+    let mut out = with alloc = alloc {
+        crate::expanded_blocks::render(text, nested, &written, crate::expanded_blocks::Outer::Module, copied, synthetic_blocks)
+    };
     if !nested.head_calls.is_empty() {
         let name_start = u32::try_from(out.len() + "mod ".len()).unwrap_or(u32::MAX);
         synthetic_blocks.push(name_start);
@@ -186,7 +178,8 @@ mod tests {
 
     fn made(text: &str) -> GuardedString<'static> {
         let alloc = blaze_own::testing::heap().alloc();
-        module_text_with_blocks(text, &scan(text, alloc), &mut |_| {}, &mut GuardedVec::new_in(alloc), alloc)
+        let nested = with alloc = alloc { scan(text) };
+        module_text_with_blocks(text, &nested, &mut |_| {}, &mut GuardedVec::new_in(alloc), alloc)
     }
 
     #[test]
@@ -243,7 +236,8 @@ mod tests {
         let alloc = heap.alloc();
         let krate = blaze_id::CrateItemKey(blaze_id::ContentId::of("a test crate", b"a_block_with_a_type_is_a_module"));
         let body = crate::task::root_key(krate);
-        let keys = super::block_modules(krate, body, &scan(text, alloc), alloc);
+        let nested = with alloc = alloc { scan(text) };
+        let keys = super::block_modules(krate, body, &nested, alloc);
         let fragment = crate::task::key_of(krate, body, "blocks", "", 0);
         let outer = crate::task::key_of(krate, fragment, "mod", "__blaze_block_0", 0);
         let inner = crate::task::key_of(krate, outer, "mod", "__blaze_block_1", 0);

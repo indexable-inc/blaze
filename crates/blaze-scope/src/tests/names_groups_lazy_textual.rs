@@ -19,7 +19,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::AVec;
+use crate::GuardedVec;
 
 use super::entry::{Texts, input};
 use crate::GroupRead;
@@ -32,7 +32,7 @@ use crate::task::{Par, Serial};
 struct Grouped;
 
 impl Par for Grouped {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 

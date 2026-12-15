@@ -4,11 +4,15 @@
 //! signature's page hashes taken before the last fixup is written) caught; the refusals named.
 //! Each test prints the line its doc comment names.
 
+#[path = "../tests/common/mod.rs"]
+mod common;
+pub(super) use common::{TestBytes, guard_bytes};
+
 use core::fmt::Write as _;
 
 use blaze_code::a64::{adrp_add_target, adrp_ldr_target, bl_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_own::{AVec, Alloc, DropWith, FixedString, LinearGuard, Vec, cap::{String as CapString, Vec as CapVec}, replace_linear};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, cap::{String as CapString, Vec as CapVec}, replace_linear};
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, RecordBytes, RecordView, Reloc, RelocKind, declare, encoded,
     read as read_record, seal,
@@ -290,9 +294,9 @@ pub(super) fn functions<'r>(main: &'r [u8], second: &'r [u8]) -> [RecordFunction
     ]
 }
 
-pub(super) fn exported(program: &RecordsProgramIn<'_>, platform: Platform) -> AVec<'static, u8> {
-    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    export_records(program, platform, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+pub(super) fn exported(program: &RecordsProgramIn<'_>, platform: Platform) -> TestBytes {
+    let mut out = guard_bytes(CapVec::new());
+    with alloc = blaze_own::testing::heap().alloc() { export_records(program, platform, &mut out) }.unwrap();
     out
 }
 
@@ -355,8 +359,8 @@ fn macho_is_deterministic_and_valid() {
     let facts = check::macho(&one).unwrap();
     assert_eq!((facts.binds, facts.rebases), (1, 0));
     assert_eq!(facts.entry % 16, 0);
-    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    let summary = export_records(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+    let mut out = guard_bytes(CapVec::new());
+    let summary = with alloc = blaze_own::testing::heap().alloc() { export_records(&program(&fs, &[], None), Platform::MacosArm64, &mut out) }.unwrap();
     let mut report = FixedString::<1024>::new();
     summary.report(&mut report).unwrap();
     let first = report.lines().next().unwrap();
@@ -422,8 +426,8 @@ fn signing_before_the_last_fixup_is_caught() {
 fn a_call_out_of_reach_is_refused() {
     let (main, _) = tiny();
     let fs = [RecordFunction { symbol: sym("main"), record: read_v2(&main), tier: Tier::Fast }];
-    let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-    let Err(error) = export_records(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()) else {
+    let mut out = guard_bytes(CapVec::new());
+    let Err(error) = (with alloc = blaze_own::testing::heap().alloc() { export_records(&program(&fs, &[], None), Platform::MacosArm64, &mut out) }) else {
         panic!("a call of a function not given was exported");
     };
     assert_eq!(error, ExportError::OutOfReach { from: sym("main"), target: func("second") });
@@ -470,9 +474,9 @@ fn the_profile_orders_and_is_in_the_identity() {
         let profile = Profile { digest: [7; 32], hot: &hot };
         let laid = lay_out(&members, &[], sym("main"), Some(profile), elf::plan(), 0, blaze_own::testing::heap().alloc()).unwrap();
         assert_eq!(laid.placed[0].symbol, sym("second"));
-        let mut out = Vec::new_in(blaze_own::testing::heap().alloc());
-        let with = export_records(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
-        let without = export_records(&program(&fs, &[], None), Platform::MacosArm64, &mut out, blaze_own::testing::heap().alloc()).unwrap();
+        let mut out = guard_bytes(CapVec::new());
+        let with = export_records(&program(&fs, &[], Some(profile)), Platform::MacosArm64, &mut out).unwrap();
+        let without = export_records(&program(&fs, &[], None), Platform::MacosArm64, &mut out).unwrap();
         assert_ne!(with.identity, without.identity);
         assert_eq!(with.profile, Some([7; 32]));
         println!("profile: second placed first; the identity moves with the profile's digest");
@@ -635,10 +639,10 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
             producer: None,
         };
         let prog_b = RecordsProgramIn { functions: &fs_rev, data: &data_rev, ..prog_a };
-        let mut mac_a = Vec::new_in(alloc);
-        let mut mac_b = Vec::new_in(alloc);
-        export_records(&prog_a, Platform::MacosArm64, &mut mac_a, alloc).unwrap();
-        export_records(&prog_b, Platform::MacosArm64, &mut mac_b, alloc).unwrap();
+        let mut mac_a = guard_bytes(CapVec::new());
+        let mut mac_b = guard_bytes(CapVec::new());
+        export_records(&prog_a, Platform::MacosArm64, &mut mac_a).unwrap();
+        export_records(&prog_b, Platform::MacosArm64, &mut mac_b).unwrap();
         assert_eq!(&mac_a[..], &mac_b[..], "Mach-O TLS export must be deterministic");
         let mac_facts = check::macho(&mac_a).unwrap();
         assert!(matches!(mac_facts.mod_init, Some((_, 8))), "Mach-O TLS export must emit 8-byte __mod_init_func");
@@ -647,10 +651,10 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
         assert_eq!(mac_facts.rebases, 6);
 
         // Full export on Linux arm64: deterministic across reversed input order, valid ELF with PT_TLS.
-        let mut elf_a = Vec::new_in(alloc);
-        let mut elf_b = Vec::new_in(alloc);
-        export_records(&prog_a, Platform::LinuxArm64, &mut elf_a, alloc).unwrap();
-        export_records(&prog_b, Platform::LinuxArm64, &mut elf_b, alloc).unwrap();
+        let mut elf_a = guard_bytes(CapVec::new());
+        let mut elf_b = guard_bytes(CapVec::new());
+        export_records(&prog_a, Platform::LinuxArm64, &mut elf_a).unwrap();
+        export_records(&prog_b, Platform::LinuxArm64, &mut elf_b).unwrap();
         assert_eq!(&elf_a[..], &elf_b[..], "ELF TLS export must be deterministic");
         let elf_facts = check::elf(&elf_a).unwrap();
         assert_eq!(elf_facts.tls, Some((0, 16, 16)), "ELF TLS export must emit PT_TLS (filesz=0, memsz=16 for own+hosted slots, align=16)");
@@ -673,7 +677,7 @@ fn rust_tls_refusals_are_named() {
     let main_plain = rec(&[MOV_W0_42, RET], &[], &[]);
     let ender = rec(&[RET], &[], &[]);
     let tls_datum = [Data { target: tls_a, bytes: &val, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly }];
-    let mut out = Vec::new_in(alloc);
+    let mut out = guard_bytes(CapVec::new());
 
     // 1. Space::Tls datum without TlsRuntime -> NoTlsRuntime.
     let fs_plain = [RecordFunction { symbol: sym("main"), record: read_v2(&main_plain), tier: Tier::Fast }];
@@ -693,17 +697,17 @@ fn rust_tls_refusals_are_named() {
         symbol_names: &[],
         producer: None,
     };
-    assert_eq!(export_records(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::NoTlsRuntime { target: tls_a }));
+    assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::NoTlsRuntime { target: tls_a }));
 
     // 2. Space::Tls target in code without TlsRuntime -> NoTlsRuntime.
     let fs_tls = [RecordFunction { symbol: sym("main"), record: read_v2(&main_tls), tier: Tier::Fast }];
     let p = RecordsProgramIn { functions: &fs_tls, data: &[], tls: None, ..p };
-    assert_eq!(export_records(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::NoTlsRuntime { target: tls_a }));
+    assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::NoTlsRuntime { target: tls_a }));
 
     // 3. TlsRuntime whose ender is not placed -> TlsEnderNotPlaced.
     let rt = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
     let p = RecordsProgramIn { functions: &fs_tls, data: &tls_datum, tls: rt, ..p };
-    assert_eq!(export_records(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::TlsEnderNotPlaced { ender: ender_sym }));
+    assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::TlsEnderNotPlaced { ender: ender_sym }));
 
     // 4. Space::Tls target in code with no datum -> OutOfReach.
     let fs_both = [
@@ -711,7 +715,7 @@ fn rust_tls_refusals_are_named() {
         RecordFunction { symbol: ender_sym, record: read_v2(&ender), tier: Tier::Fast },
     ];
     let p = RecordsProgramIn { functions: &fs_both, data: &[], tls: rt, ..p };
-    assert_eq!(export_records(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::OutOfReach { from: sym("main"), target: tls_a }));
+    assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::OutOfReach { from: sym("main"), target: tls_a }));
 
     // 5. DataWord pointing at Space::Tls -> DataTlsTarget.
     let bad_words = [DataWord { at: 0, target: Some(tls_a), addend: 0 }];
@@ -721,7 +725,7 @@ fn rust_tls_refusals_are_named() {
         Data { target: bad_st, bytes: &val, align: 8, words: &bad_words, outside: &[], place: DataPlace::ReadOnly },
     ];
     let p = RecordsProgramIn { functions: &fs_both, data: &data_bad_word, tls: rt, ..p };
-    assert_eq!(export_records(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::DataTlsTarget { from: bad_st, target: tls_a }));
+    assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::DataTlsTarget { from: bad_st, target: tls_a }));
 
     // 6. Call triple on Space::Tls -> CallOfData.
     let main_call = rec(&[ADRP_X16, LDR_X16, BLR_X16, RET], &[(0, tls_a)], &[]);
@@ -730,7 +734,7 @@ fn rust_tls_refusals_are_named() {
         RecordFunction { symbol: ender_sym, record: read_v2(&ender), tier: Tier::Fast },
     ];
     let p = RecordsProgramIn { functions: &fs_call, data: &tls_datum, tls: rt, ..p };
-    assert_eq!(export_records(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::CallOfData { from: sym("main"), at: 0 }));
+    assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::CallOfData { from: sym("main"), at: 0 }));
 
     // 7. User static colliding with TlsRuntime::descriptor -> TwoData.
     let desc_target = Target { space: Space::Static, symbol: desc_sym };
@@ -740,7 +744,7 @@ fn rust_tls_refusals_are_named() {
         RecordFunction { symbol: ender_sym, record: read_v2(&ender), tier: Tier::Fast },
     ];
     let p = RecordsProgramIn { functions: &fs_plain_ender, data: &collide_data, tls: rt, ..p };
-    assert_eq!(export_records(&p, Platform::MacosArm64, &mut out, alloc), Err(ExportError::TwoData { target: desc_target }));
+    assert_eq!(with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }, Err(ExportError::TwoData { target: desc_target }));
 
     // 8. `OWN_DATUM` (`target: None`) in Space::Tls (an immutable `'static` sub-allocation
     //    appended inside the read-only TLS template by `make_template_entry`) rebases cleanly
@@ -750,7 +754,7 @@ fn rust_tls_refusals_are_named() {
     tls_with_tail[8..10].copy_from_slice(b"hi");
     let self_tls_data = [Data { target: tls_a, bytes: &tls_with_tail, align: 8, words: &self_words, outside: &[], place: DataPlace::ReadOnly }];
     let p = RecordsProgramIn { functions: &fs_both, data: &self_tls_data, tls: rt, ..p };
-    let exported = export_records(&p, Platform::MacosArm64, &mut out, alloc).expect("TLS template OWN_DATUM tail rebase");
+    let exported = with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }.expect("TLS template OWN_DATUM tail rebase");
     assert_eq!(exported.imports, 1, "pthread_key_create");
     check::macho(&out).expect("Mach-O valid with TLS OWN_DATUM tail rebase");
 
@@ -761,7 +765,7 @@ fn rust_tls_refusals_are_named() {
     let ext_outside = [(ext_sym, "puts")];
     let ext_tls_data = [Data { target: tls_a, bytes: &val, align: 8, words: &ext_words, outside: &ext_outside, place: DataPlace::ReadOnly }];
     let p = RecordsProgramIn { functions: &fs_both, data: &ext_tls_data, tls: rt, ..p };
-    let exported = export_records(&p, Platform::MacosArm64, &mut out, alloc).expect("TLS template outside import");
+    let exported = with alloc = alloc { export_records(&p, Platform::MacosArm64, &mut out) }.expect("TLS template outside import");
     assert_eq!(exported.imports, 2, "pthread_key_create + puts");
     check::macho(&out).expect("Mach-O valid with TLS outside import and 16B-aligned __const");
 }
@@ -828,7 +832,7 @@ fn linux_native_image(
 ) -> blaze_native::image::Image<'static> {
     use blaze_native::Platform as NativePlatform;
     use blaze_native::image::{EhPointer, FixTo as NativeFix, Fixup as NativeFixup, Frame as NativeFrame, Image, Import as NativeImport, Placed as NativePlaced, Region, TlsReloc};
-    use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
+    use blaze_native::libraries::{Library, LibraryKind, Source, source};
 
     const START: u64 = 0x1_0000;
     let put32 = |bytes: &mut [u8], at: u64, value: u32| {
@@ -846,7 +850,7 @@ fn linux_native_image(
         (0u64, 0x3_0078u64, 0u64, 0x3_0078u64, 0x3_0078u64)
     };
 
-    let mut regions: AVec<'static, NativePlaced> = Vec::new_in(alloc);
+    let mut regions = blaze_own::Vec::new_in(alloc);
     let rows: [(Region, u64, u64, u8); 12] = [
         (Region::Text, 0x1_0000, 8, 2),
         (Region::Const, 0x1_0008, 0, 0),
@@ -864,7 +868,7 @@ fn linux_native_image(
     for (region, at, len, align_log2) in rows {
         regions.push(NativePlaced { region, at, len, align_log2 });
     }
-    let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
+    let mut bytes = blaze_own::Vec::new_in(alloc);
     bytes.resize((init_end - START) as usize, 0);
     put32(&mut bytes, 0x1_0000, RET);
     put32(&mut bytes, 0x1_0004, RET);
@@ -898,32 +902,32 @@ fn linux_native_image(
         put64(&mut bytes, tdata_at, 0x1122_3344_5566_7788);
     }
 
-    let mut fixups: AVec<'static, NativeFixup> = Vec::new_in(alloc);
+    let mut fixups = blaze_own::Vec::new_in(alloc);
     fixups.push(NativeFixup { at: 0x2_0000, to: NativeFix::Import { index: 0, addend: 0 } });
     fixups.push(NativeFixup { at: 0x3_0050, to: NativeFix::rebase(0x1_0000) });
     fixups.push(NativeFixup { at: 0x3_0058, to: NativeFix::Import { index: 1, addend: 8 } });
     fixups.push(NativeFixup { at: 0x3_0060, to: NativeFix::Word { index: 0 } });
     fixups.push(NativeFixup { at: 0x3_0070, to: NativeFix::rebase(0x1_0004) });
 
-    let mut tls: AVec<'static, TlsReloc> = Vec::new_in(alloc);
+    let mut tls = blaze_own::Vec::new_in(alloc);
     if with_tls {
         tls.push(TlsReloc::TpRel { got_at: 0x2_0008, offset: 0 });
         tls.push(TlsReloc::Desc { got_at: 0x2_0010, offset: 8 });
     }
 
-    let mut imports: AVec<'static, NativeImport<'static>> = Vec::new_in(alloc);
+    let mut imports = blaze_own::Vec::new_in(alloc);
     imports.push(NativeImport { name: b"puts", weak: false });
     imports.push(NativeImport { name: b"weak_hook", weak: true });
 
-    let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
-    exports.push((b"__blaze_native_v1", 0x3_0000));
-    exports.push((b"c_entry", 0x1_0000));
-    exports.push((b"c_init", 0x1_0004));
+    let mut exports = blaze_own::Vec::new_in(alloc);
+    exports.push((b"__blaze_native_v1".as_slice(), 0x3_0000));
+    exports.push((b"c_entry".as_slice(), 0x1_0000));
+    exports.push((b"c_init".as_slice(), 0x1_0004));
 
-    let mut words: AVec<'static, &'static [u8]> = Vec::new_in(alloc);
-    words.push(b"rust_cb");
+    let mut words = blaze_own::Vec::new_in(alloc);
+    words.push(b"rust_cb".as_slice());
 
-    let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
+    let mut libraries = blaze_own::Vec::new_in(alloc);
     for name in ["c", "pthread", "m", "gcc_s"] {
         match source(NativePlatform::LinuxArm64, Library { kind: LibraryKind::Dylib, name }) {
             Ok(Source::Linked(linked)) => libraries.push(linked),
@@ -931,9 +935,9 @@ fn linux_native_image(
         }
     }
 
-    let mut frames: AVec<'static, NativeFrame> = Vec::new_in(alloc);
+    let mut frames = blaze_own::Vec::new_in(alloc);
     frames.push(NativeFrame { at: 0x1_0010, len: 24, start: 0x1_0004, range: 4 });
-    let mut eh_pointers: AVec<'static, EhPointer> = Vec::new_in(alloc);
+    let mut eh_pointers = blaze_own::Vec::new_in(alloc);
     eh_pointers.push(EhPointer { at: 0x1_0018, width: 4, to: 0x1_0004, minus: 0x1_0018 });
 
     Image {
@@ -950,7 +954,7 @@ fn linux_native_image(
         inits: 1,
         descriptor_at: 0x3_0000,
         libraries,
-        unwind: Vec::new_in(alloc),
+        unwind: blaze_own::Vec::new_in(alloc),
         frames,
         eh_pointers,
     }
@@ -998,10 +1002,10 @@ fn elf_native_merge_full_end_to_end() {
         };
         let prog_rev = RecordsProgramIn { functions: &fs_rev, ..prog };
 
-        let mut out1 = Vec::new_in(alloc);
-        let mut out2 = Vec::new_in(alloc);
-        let summary = export_records(&prog, Platform::LinuxArm64, &mut out1, alloc).unwrap();
-        export_records(&prog_rev, Platform::LinuxArm64, &mut out2, alloc).unwrap();
+        let mut out1 = guard_bytes(CapVec::new());
+        let mut out2 = guard_bytes(CapVec::new());
+        let summary = export_records(&prog, Platform::LinuxArm64, &mut out1).unwrap();
+        export_records(&prog_rev, Platform::LinuxArm64, &mut out2).unwrap();
         assert_eq!(&out1[..], &out2[..], "ELF native merge export must be deterministic across input orders");
 
         // 1. Validate with `check::elf`.
@@ -1251,8 +1255,8 @@ fn elf_native_merge_coexists_with_rust_tls() {
         symbol_names: &[],
         producer: None,
     };
-    let mut elf1 = Vec::new_in(alloc);
-    export_records(&prog1, Platform::LinuxArm64, &mut elf1, alloc).unwrap();
+    let mut elf1 = guard_bytes(CapVec::new());
+    with alloc = alloc { export_records(&prog1, Platform::LinuxArm64, &mut elf1) }.unwrap();
     let facts1 = check::elf(&elf1).unwrap();
     assert_eq!(facts1.tls, Some((8, 32, 16)), "PT_TLS: 8B .tdata, 16B C TLS + 16B Rust own+hosted slots = 32B, align 16");
     let (_, _, _, _, root1) = inspect_root(&elf1);
@@ -1262,8 +1266,8 @@ fn elf_native_merge_coexists_with_rust_tls() {
     // Case 2: 8B .tdata + 8B .tbss with 32-byte alignment (log2 = 5 -> p_align = 32, DESC.root = 32 + 16 = 48).
     let img_align32 = linux_native_image(alloc, true, 0x3_0080, 5);
     let prog2 = RecordsProgramIn { natives: Some(&img_align32), ..prog1 };
-    let mut elf2 = Vec::new_in(alloc);
-    export_records(&prog2, Platform::LinuxArm64, &mut elf2, alloc).unwrap();
+    let mut elf2 = guard_bytes(CapVec::new());
+    with alloc = alloc { export_records(&prog2, Platform::LinuxArm64, &mut elf2) }.unwrap();
     let facts2 = check::elf(&elf2).unwrap();
     assert_eq!(facts2.tls, Some((8, 32, 32)), "PT_TLS honors C's 32-byte alignment");
     let (_, _, _, _, root2) = inspect_root(&elf2);
@@ -1273,8 +1277,8 @@ fn elf_native_merge_coexists_with_rust_tls() {
     // Control: native image with NO C TLS + Rust Space::Tls stays (0, 16, 16) with DESC.root = 16 | ROOT_OWN.
     let img_no_tls = linux_native_image(alloc, false, 0x3_0078, 0);
     let prog3 = RecordsProgramIn { natives: Some(&img_no_tls), ..prog1 };
-    let mut elf3 = Vec::new_in(alloc);
-    export_records(&prog3, Platform::LinuxArm64, &mut elf3, alloc).unwrap();
+    let mut elf3 = guard_bytes(CapVec::new());
+    with alloc = alloc { export_records(&prog3, Platform::LinuxArm64, &mut elf3) }.unwrap();
     let facts3 = check::elf(&elf3).unwrap();
     assert_eq!(facts3.tls, Some((0, 16, 16)));
     let (_, _, _, _, root3) = inspect_root(&elf3);
@@ -1292,19 +1296,19 @@ fn elf_native_merge_refusals_are_named() {
     let alloc = blaze_own::testing::heap().alloc();
     let (main_rec, second_rec) = tiny();
     let fs = functions(&main_rec, &second_rec);
-    let mut out = Vec::new_in(alloc);
+    let mut out = guard_bytes(CapVec::new());
 
     // 1. Missing Rust word export (`rust_cb` not in `exports`).
     let img = linux_native_image(alloc, false, 0x3_0078, 0);
     let prog = RecordsProgramIn { natives: Some(&img), ..program(&fs, &[], None) };
     assert_eq!(
-        export_records(&prog, Platform::LinuxArm64, &mut out, alloc),
+        with alloc = alloc { export_records(&prog, Platform::LinuxArm64, &mut out) },
         Err(ExportError::Native(MergeError::RustWordMissing { word: 0 }))
     );
 
     // 2. Wrong platform: Linux image passed to macOS export -> Platform.
     assert_eq!(
-        export_records(&prog, Platform::MacosArm64, &mut out, alloc),
+        with alloc = alloc { export_records(&prog, Platform::MacosArm64, &mut out) },
         Err(ExportError::Native(MergeError::Platform))
     );
 
@@ -1318,7 +1322,7 @@ fn elf_native_merge_refusals_are_named() {
     let c_exports = [crate::input::CExport { name: b"rust_cb", symbol: sym("second") }];
     let prog_bad = RecordsProgramIn { natives: Some(&bad_tlv), exports: &c_exports, ..program(&fs, &[], None) };
     assert!(matches!(
-        export_records(&prog_bad, Platform::LinuxArm64, &mut out, alloc),
+        with alloc = alloc { export_records(&prog_bad, Platform::LinuxArm64, &mut out) },
         Err(ExportError::Native(MergeError::Shape { .. }))
     ));
 }
@@ -2042,8 +2046,8 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
         };
 
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
-            let mut seq_out = Vec::new_in(alloc);
-            let (seq_exp, _) = crate::export_records_par(&prog, platform, &mut seq_out, alloc, &crate::SequentialExportRunner)
+            let mut seq_out = guard_bytes(CapVec::new());
+            let (seq_exp, _) = crate::export_records_par(&prog, platform, &mut seq_out, &crate::SequentialExportRunner)
                 .expect("sequential export_records_par must succeed");
             match platform {
                 Platform::MacosArm64 => {
@@ -2058,8 +2062,8 @@ fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
             }
             for workers in [2usize, 4, 8] {
                 let runner = ThreadExportRunner::new(workers);
-                let mut par_out = Vec::new_in(alloc);
-                let (par_exp, times) = crate::export_records_par(&prog, platform, &mut par_out, alloc, &runner)
+                let mut par_out = guard_bytes(CapVec::new());
+                let (par_exp, times) = crate::export_records_par(&prog, platform, &mut par_out, &runner)
                     .expect("parallel export_records_par must succeed");
                 assert_eq!(
                     par_exp, seq_exp,
@@ -2125,19 +2129,19 @@ fn export_par_scaling_benchmark() {
 
         // Warm up JIT/caches across parallel code paths before measuring warm 1 vs 4 vs 8 vs 16 scaling.
         {
-            let mut warm = Vec::new_in(alloc);
+            let mut warm = guard_bytes(CapVec::new());
             let warm_runner = ThreadExportRunner::new(8);
-            let _ = crate::export_records_par(&prog, Platform::MacosArm64, &mut warm, alloc, &warm_runner)
+            let _ = crate::export_records_par(&prog, Platform::MacosArm64, &mut warm, &warm_runner)
                 .expect("warmup export_records_par succeeds");
         }
 
-        let mut baseline_bytes: Option<AVec<'static, u8>> = None;
+        let mut baseline_bytes: Option<TestBytes> = None;
         let mut seq_ms = 0.0f64;
         for workers in [1usize, 4, 8, 16] {
             let runner = ThreadExportRunner::new(workers);
-            let mut out = Vec::new_in(alloc);
+            let mut out = guard_bytes(CapVec::new());
             let t0 = std::time::Instant::now();
-            let (exp, times) = crate::export_records_par(&prog, Platform::MacosArm64, &mut out, alloc, &runner)
+            let (exp, times) = crate::export_records_par(&prog, Platform::MacosArm64, &mut out, &runner)
                 .expect("export_records_par succeeds");
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mb = (exp.len as f64) / (1024.0 * 1024.0);
@@ -2343,17 +2347,17 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
             &mut crate::VecImageSink::new(&mut image, alloc), alloc, &runner,
         ).expect("vector sink").expect("padded export");
         let slots = slots.expect("padded slot table");
-        let encoded = slots.encode(alloc).expect("encode BLZSLT01");
+        let encoded = guard_bytes(with alloc = alloc { slots.encode().expect("encode BLZSLT01") });
         let mut slice_bytes = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         let (slice_exported, slice_times, slice_slots) = crate::export_records_par_into_slices_with_slots(
             &input, &[], platform, crate::IncrementalLayoutConfig::PADDED,
             &mut crate::MemSliceSink::new(&mut slice_bytes, alloc), alloc, &runner,
         ).expect("slice sink").expect("padded slice export");
-        let slice_encoded = slice_slots.expect("padded slice slot table").encode(alloc).expect("encode slice slots");
+        let slice_encoded = guard_bytes(with alloc = alloc { slice_slots.expect("padded slice slot table").encode().expect("encode slice slots") });
         assert_eq!(slice_times.aot_io_backend, crate::BulkIoBackend::InMemory);
         assert_eq!(slice_exported, exported);
         assert_eq!(slice_bytes.as_slice(), image.as_slice(), "{platform:?}, {workers} workers, shuffled={shuffled}");
-        assert_eq!(slice_encoded, encoded, "{platform:?}, {workers} workers, shuffled={shuffled}");
+        assert_eq!(slice_encoded.as_slice(), encoded.as_slice(), "{platform:?}, {workers} workers, shuffled={shuffled}");
         drop(slice_bytes);
         assert_eq!(&encoded[..8], b"BLZSLT01");
         assert_eq!(&encoded[8..12], &5u32.to_le_bytes());
@@ -2370,7 +2374,7 @@ fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Plat
             None => baseline = Some((image, encoded)),
             Some((base_image, base_slots)) => {
                 assert_eq!(image.as_slice(), base_image.as_slice(), "{platform:?}, {workers} workers, shuffled={shuffled}");
-                assert_eq!(&encoded, base_slots, "{platform:?}, {workers} workers, shuffled={shuffled}");
+                assert_eq!(encoded.as_slice(), base_slots.as_slice(), "{platform:?}, {workers} workers, shuffled={shuffled}");
             }
         }
     }
@@ -2456,13 +2460,13 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
         };
 
         for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
-            let mut out_1 = Vec::new_in(alloc);
-            let mut out_4 = Vec::new_in(alloc);
+            let mut out_1 = guard_bytes(CapVec::new());
+            let mut out_4 = guard_bytes(CapVec::new());
             let r1 = ThreadExportRunner::new(1);
             let r4 = ThreadExportRunner::new_forced(4);
-            let (exp_1, _, slots_1) = crate::export_records_par_with_slots(&prog, platform, &mut out_1, alloc, &r1)
+            let (exp_1, _, slots_1) = crate::export_records_par_with_slots(&prog, platform, &mut out_1, &r1)
                 .expect("workers=1 export succeeds");
-            let (exp_4, _, slots_4) = crate::export_records_par_with_slots(&prog, platform, &mut out_4, alloc, &r4)
+            let (exp_4, _, slots_4) = crate::export_records_par_with_slots(&prog, platform, &mut out_4, &r4)
                 .expect("workers=4 export succeeds");
             assert!(exp_1.folded >= 100, "{platform:?} expected parallel radix ICF to fold >=100 exact duplicates, got {}", exp_1.folded);
             assert_eq!(exp_1, exp_4, "{platform:?} Exported metadata mismatch between 1 and 4 workers");
@@ -2506,11 +2510,11 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
             symbol_names: x64_sym_names.as_slice(),
             producer: None,
         };
-        let mut x64_out_1 = Vec::new_in(alloc);
-        let mut x64_out_4 = Vec::new_in(alloc);
-        let (x64_exp_1, _) = crate::export_records_par(&x64_prog, Platform::LinuxX86_64, &mut x64_out_1, alloc, &ThreadExportRunner::new(1))
+        let mut x64_out_1 = guard_bytes(CapVec::new());
+        let mut x64_out_4 = guard_bytes(CapVec::new());
+        let (x64_exp_1, _) = crate::export_records_par(&x64_prog, Platform::LinuxX86_64, &mut x64_out_1, &ThreadExportRunner::new(1))
             .expect("x86-64 workers=1 succeeds");
-        let (x64_exp_4, _) = crate::export_records_par(&x64_prog, Platform::LinuxX86_64, &mut x64_out_4, alloc, &ThreadExportRunner::new_forced(4))
+        let (x64_exp_4, _) = crate::export_records_par(&x64_prog, Platform::LinuxX86_64, &mut x64_out_4, &ThreadExportRunner::new_forced(4))
             .expect("x86-64 workers=4 succeeds");
         assert!(x64_exp_1.folded >= 190, "x86-64 parallel radix ICF must fold exact duplicates, got {}", x64_exp_1.folded);
         assert!(x64_exp_1.folded < 250, "x86-64 parallel radix ICF must NOT fold same-code/different-callee fns, got {}", x64_exp_1.folded);
@@ -2644,10 +2648,10 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
             producer: None,
         };
         let prog_pure_b = RecordsProgramIn { inits: &inits_b, ..prog_pure_a };
-        let mut pure_a = Vec::new_in(alloc);
-        let mut pure_b = Vec::new_in(alloc);
-        export_records(&prog_pure_a, Platform::LinuxArm64, &mut pure_a, alloc).expect("pure Rust ELF export");
-        export_records(&prog_pure_b, Platform::LinuxArm64, &mut pure_b, alloc).expect("pure Rust ELF export (reversed)");
+        let mut pure_a = guard_bytes(CapVec::new());
+        let mut pure_b = guard_bytes(CapVec::new());
+        export_records(&prog_pure_a, Platform::LinuxArm64, &mut pure_a).expect("pure Rust ELF export");
+        export_records(&prog_pure_b, Platform::LinuxArm64, &mut pure_b).expect("pure Rust ELF export (reversed)");
         assert_eq!(&pure_a[..], &pure_b[..], "ELF Rust init_array export must be deterministic across input orders");
         let pure_facts = check::elf(&pure_a).expect("check::elf pure Rust inits");
         let (pure_va, pure_sz, pure_slots) = read_elf_init_targets(&pure_a);
@@ -2668,8 +2672,8 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
             let img = linux_native_image(alloc, true, 0x3_0080, 3);
             let c_exports = [crate::input::CExport { name: b"rust_cb", symbol: sym("rust_cb") }];
             let prog_both = RecordsProgramIn { natives: Some(&img), exports: &c_exports, ..prog_pure_a };
-            let mut both = Vec::new_in(alloc);
-            export_records(&prog_both, Platform::LinuxArm64, &mut both, alloc).expect("ELF Rust + native C inits export");
+            let mut both = guard_bytes(CapVec::new());
+            export_records(&prog_both, Platform::LinuxArm64, &mut both).expect("ELF Rust + native C inits export");
             let both_facts = check::elf(&both).expect("check::elf Rust + native C inits");
             let (both_va, both_sz, both_slots) = read_elf_init_targets(&both);
             assert_eq!(both_facts.init_array, Some((both_va, 32)), "DT_INIT_ARRAYSZ must merge 24B Rust + 8B C = 32B");
@@ -2684,26 +2688,26 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         }
 
         // 3. Mach-O with Rust __mod_init_func statics emits 24-byte __DATA_CONST,__mod_init_func.
-        let mut mac_out = Vec::new_in(alloc);
-        export_records(&prog_pure_a, Platform::MacosArm64, &mut mac_out, alloc).expect("Mach-O Rust inits export");
+        let mut mac_out = guard_bytes(CapVec::new());
+        export_records(&prog_pure_a, Platform::MacosArm64, &mut mac_out).expect("Mach-O Rust inits export");
         let mac_facts = check::macho(&mac_out).expect("check::macho Rust inits");
         assert!(matches!(mac_facts.mod_init, Some((_, 24))), "Mach-O must emit 24-byte __DATA_CONST,__mod_init_func");
 
         // 4. Refusals: missing static datum and invalid (zeroed / non-8-byte) datum.
         let missing_init = [InitStatic { symbol: sym("NO_SUCH_INIT"), priority: Some(98) }];
-        let mut err_out = Vec::new_in(alloc);
+        let mut err_out = guard_bytes(CapVec::new());
         assert_eq!(
-            export_records(&RecordsProgramIn { inits: &missing_init, ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
+            export_records(&RecordsProgramIn { inits: &missing_init, ..prog_pure_a }, Platform::LinuxArm64, &mut err_out),
             Err(ExportError::InitNotPlaced { symbol: sym("NO_SUCH_INIT") })
         );
         let bad_zero = [Data { target: Target { space: Space::Static, symbol: sym("BAD_ZERO") }, bytes: &[], align: 8, words: &[], outside: &[], place: DataPlace::Zeroed { len: 8 } }];
         let bad_zero_init = [InitStatic { symbol: sym("BAD_ZERO"), priority: None }];
         assert!(matches!(
-            export_records(&RecordsProgramIn { data: &bad_zero, inits: &bad_zero_init, ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
+            export_records(&RecordsProgramIn { data: &bad_zero, inits: &bad_zero_init, ..prog_pure_a }, Platform::LinuxArm64, &mut err_out),
             Err(ExportError::InitBadDatum { symbol, .. }) if symbol == sym("BAD_ZERO")
         ));
         assert_eq!(
-            export_records(&RecordsProgramIn { bootstrap_init: Some(sym("NO_SUCH_BOOTSTRAP")), ..prog_pure_a }, Platform::LinuxArm64, &mut err_out, alloc),
+            export_records(&RecordsProgramIn { bootstrap_init: Some(sym("NO_SUCH_BOOTSTRAP")), ..prog_pure_a }, Platform::LinuxArm64, &mut err_out),
             Err(ExportError::BootstrapInitNotPlaced { symbol: sym("NO_SUCH_BOOTSTRAP") })
         );
         pure_slots.free();
@@ -2736,8 +2740,8 @@ fn elf_without_native_image_needs_libc_libm_and_libgcc_s() {
             symbol_names: &[],
             producer: None,
         };
-        let mut out = Vec::new_in(alloc);
-        export_records(&prog, Platform::LinuxArm64, &mut out, alloc).expect("export Linux ELF");
+        let mut out = guard_bytes(CapVec::new());
+        export_records(&prog, Platform::LinuxArm64, &mut out).expect("export Linux ELF");
         let facts = check::elf(&out).expect("check::elf");
         assert_eq!(facts.needed, 3, "DT_NEEDED: libc.so.6, libm.so.6, libgcc_s.so.1");
 
@@ -2945,11 +2949,11 @@ fn export_dylib_macos_and_linux_exports_func_and_static() {
 
         // --- macOS arm64 MH_DYLIB ---
         let install_name = "@rpath/blaze_pm.dylib";
-        let mut dylib_a = Vec::new_in(alloc);
-        let mut dylib_b = Vec::new_in(alloc);
-        let meta_a = export_records_dylib(&prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_a, alloc)
+        let mut dylib_a = guard_bytes(CapVec::new());
+        let mut dylib_b = guard_bytes(CapVec::new());
+        let meta_a = export_records_dylib(&prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_a)
             .expect("macOS export_records_dylib must succeed");
-        let meta_b = export_records_dylib(&prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_b, alloc)
+        let meta_b = export_records_dylib(&prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_b)
             .expect("macOS export_records_dylib repeat must succeed");
         assert_eq!(dylib_a.as_slice(), dylib_b.as_slice(), "macOS export_dylib must be byte-deterministic");
         assert_eq!(meta_a, meta_b);
@@ -3115,11 +3119,11 @@ fn export_dylib_macos_and_linux_exports_func_and_static() {
 
         // --- Linux arm64 ELF ET_DYN `.so` ---
         let soname = "libblaze_pm.so";
-        let mut so_a = Vec::new_in(alloc);
-        let mut so_b = Vec::new_in(alloc);
-        export_records_dylib(&prog, Platform::LinuxArm64, &exported_syms, soname, &mut so_a, alloc)
+        let mut so_a = guard_bytes(CapVec::new());
+        let mut so_b = guard_bytes(CapVec::new());
+        export_records_dylib(&prog, Platform::LinuxArm64, &exported_syms, soname, &mut so_a)
             .expect("Linux export_records_dylib must succeed");
-        export_records_dylib(&prog, Platform::LinuxArm64, &exported_syms, soname, &mut so_b, alloc)
+        export_records_dylib(&prog, Platform::LinuxArm64, &exported_syms, soname, &mut so_b)
             .expect("Linux export_records_dylib repeat must succeed");
         assert_eq!(so_a.as_slice(), so_b.as_slice(), "Linux export_dylib must be byte-deterministic");
         assert_eq!(read_producer(&so_a), Some(custom_producer), "ELF .so carries exact .comment stamp");
@@ -3198,18 +3202,18 @@ fn export_dylib_macos_and_linux_exports_func_and_static() {
         assert!(st_val > 0);
 
         // --- Error cases ---
-        let mut err_out = Vec::new_in(alloc);
+        let mut err_out = guard_bytes(CapVec::new());
         let missing_sym = sym("does_not_exist");
         assert_eq!(
-            export_records_dylib(&prog, Platform::MacosArm64, &[("missing", missing_sym)], install_name, &mut err_out, alloc),
+            export_records_dylib(&prog, Platform::MacosArm64, &[("missing", missing_sym)], install_name, &mut err_out),
             Err(ExportError::ExportNotPlaced { symbol: missing_sym })
         );
         assert_eq!(
-            export_records_dylib(&prog, Platform::MacosArm64, &[("dup", expand_sym), ("dup", decls_sym)], install_name, &mut err_out, alloc),
+            export_records_dylib(&prog, Platform::MacosArm64, &[("dup", expand_sym), ("dup", decls_sym)], install_name, &mut err_out),
             Err(ExportError::InvalidExportName { what: "duplicate dylib exported symbol name" })
         );
         assert_eq!(
-            export_records_dylib(&prog, Platform::MacosArm64, &exported_syms, "", &mut err_out, alloc),
+            export_records_dylib(&prog, Platform::MacosArm64, &exported_syms, "", &mut err_out),
             Err(ExportError::InvalidExportName { what: "dylib install_name" })
         );
         assert_eq!(
@@ -3219,14 +3223,13 @@ fn export_dylib_macos_and_linux_exports_func_and_static() {
                 &exported_syms,
                 install_name,
                 &mut err_out,
-                alloc
             ),
             Err(ExportError::InvalidExportName { what: "producer string" })
         );
 
         // Default producer when `producer: None` is `DEFAULT_PRODUCER`.
         let default_prog = RecordsProgramIn { producer: None, ..prog };
-        export_records_dylib(&default_prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_a, alloc).expect("default producer dylib");
+        export_records_dylib(&default_prog, Platform::MacosArm64, &exported_syms, install_name, &mut dylib_a).expect("default producer dylib");
         assert_eq!(read_producer(&dylib_a), Some(DEFAULT_PRODUCER));
         loads.free();
     }
@@ -3245,19 +3248,19 @@ fn producer_stamp_roundtrips_for_macho_and_elf_executables() {
     let custom = "blaze 0.0.0 (nightly-2026-10-27) tier=optimized";
 
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
-        let mut def1 = Vec::new_in(alloc);
-        let mut def2 = Vec::new_in(alloc);
+        let mut def1 = guard_bytes(CapVec::new());
+        let mut def2 = guard_bytes(CapVec::new());
         let prog_def = program(&fs, &[], None);
-        export_records(&prog_def, platform, &mut def1, alloc).expect("default producer export");
-        export_records(&prog_def, platform, &mut def2, alloc).expect("default producer export repeat");
+        with alloc = alloc { export_records(&prog_def, platform, &mut def1) }.expect("default producer export");
+        with alloc = alloc { export_records(&prog_def, platform, &mut def2) }.expect("default producer export repeat");
         assert_eq!(def1.as_slice(), def2.as_slice(), "default producer must be deterministic on {platform:?}");
         assert_eq!(read_producer(&def1), Some(DEFAULT_PRODUCER));
 
-        let mut cust1 = Vec::new_in(alloc);
-        let mut cust2 = Vec::new_in(alloc);
+        let mut cust1 = guard_bytes(CapVec::new());
+        let mut cust2 = guard_bytes(CapVec::new());
         let prog_cust = RecordsProgramIn { producer: Some(custom), ..prog_def };
-        export_records(&prog_cust, platform, &mut cust1, alloc).expect("custom producer export");
-        export_records(&prog_cust, platform, &mut cust2, alloc).expect("custom producer export repeat");
+        with alloc = alloc { export_records(&prog_cust, platform, &mut cust1) }.expect("custom producer export");
+        with alloc = alloc { export_records(&prog_cust, platform, &mut cust2) }.expect("custom producer export repeat");
         assert_eq!(cust1.as_slice(), cust2.as_slice(), "custom producer must be deterministic on {platform:?}");
         assert_eq!(read_producer(&cust1), Some(custom));
         match platform {
@@ -3324,17 +3327,17 @@ fn slot_table_encode_decode_roundtrip_and_corruption_rejection() {
         producer: None,
     };
 
-    let mut bin = Vec::new_in(alloc);
-    let (_, maybe_slots) = export_records_with_slots(&prog, Platform::MacosArm64, &mut bin, alloc).expect("Mach-O export_records_with_slots");
+    let mut bin = guard_bytes(CapVec::new());
+    let (_, maybe_slots) = with alloc = alloc { export_records_with_slots(&prog, Platform::MacosArm64, &mut bin) }.expect("Mach-O export_records_with_slots");
     let slots = maybe_slots.expect("macOS export must return SlotTable");
     assert!(slots.has_full_meta());
 
-    let encoded = slots.encode(alloc).expect("BLZSLT01 encode");
+    let encoded = guard_bytes(with alloc = alloc { slots.encode().expect("BLZSLT01 encode") });
     assert_eq!(encoded.get(..8), Some(SLOT_TABLE_MAGIC.as_slice()));
 
     let decoded = SlotTable::decode(encoded.as_slice(), alloc).expect("BLZSLT01 decode");
     assert_eq!(decoded, slots, "decoded SlotTable must equal original");
-    let reencoded = decoded.encode(alloc).expect("BLZSLT01 re-encode");
+    let reencoded = guard_bytes(with alloc = alloc { decoded.encode().expect("BLZSLT01 re-encode") });
     assert_eq!(reencoded.as_slice(), encoded.as_slice(), "BLZSLT01 encoding must be deterministic");
 
     // 1. Empty / short buffer -> Truncated.
@@ -3485,13 +3488,13 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             producer: None,
         };
 
-        let mut base_bin = Vec::new_in(alloc);
-        let (_, maybe_slots) = export_records_with_slots(&base_prog, Platform::MacosArm64, &mut base_bin, alloc).expect("full Mach-O export");
+        let mut base_bin = guard_bytes(CapVec::new());
+        let (_, maybe_slots) = export_records_with_slots(&base_prog, Platform::MacosArm64, &mut base_bin).expect("full Mach-O export");
         let base_facts = check::macho(&base_bin).expect("baseline Mach-O passes full verification");
         assert!(base_facts.pages >= 10, "expected >= 10 4 KiB pages, got {}", base_facts.pages);
 
         // Round-trip SlotTable through canonical BLZSLT01 bytes before delta patching.
-        let encoded_slots = maybe_slots.expect("macOS SlotTable").encode(alloc).expect("encode BLZSLT01");
+        let encoded_slots = guard_bytes(maybe_slots.expect("macOS SlotTable").encode().expect("encode BLZSLT01"));
         let decoded_slots = SlotTable::decode(encoded_slots.as_slice(), alloc).expect("decode BLZSLT01");
         let target_sym = syms[target_idx];
 
@@ -3503,7 +3506,6 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             base_bin.as_slice(),
             &decoded_slots,
             &[(target_sym, edited_view)],
-            alloc,
             &runner,
         )
         .expect("export_records_par_macho_delta should not error");
@@ -3515,7 +3517,7 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
                     "expected only touched text page(s) + UUID page re-signed, got {touched_pages} of {}",
                     base_facts.pages
                 );
-                (bytes, updated_slots)
+                (guard_bytes(bytes), updated_slots)
             }
             DeltaResult::RequiresFullLink(refusal) => panic!("unexpected RequiresFullLink on same-size edit: {refusal}"),
         };
@@ -3530,8 +3532,8 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
         }
         let edited_fns = build_funcs(syms.as_slice(), edited_recs.as_slice());
         let edited_prog = RecordsProgramIn { functions: edited_fns.as_slice(), ..base_prog };
-        let mut full_bin = Vec::new_in(alloc);
-        let full_exp = export_records(&edited_prog, Platform::MacosArm64, &mut full_bin, alloc).expect("full edited export");
+        let mut full_bin = guard_bytes(CapVec::new());
+        let full_exp = export_records(&edited_prog, Platform::MacosArm64, &mut full_bin).expect("full edited export");
         assert_eq!(
             patched_bytes.as_slice(),
             full_bin.as_slice(),
@@ -3543,19 +3545,18 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
         // 2. Chained second delta patch: shrink the same function body and verify NOP padding + re-signing.
         let shrunk_rec = make_delta_fn(0xCAFE, 20, Some(callee_sym), Some(ro_target), Some("puts"), Frame::PLAIN);
         let shrunk_view = read_v2(shrunk_rec.as_slice());
-        let updated_enc = updated_slots.encode(alloc).expect("encode updated BLZSLT01");
+        let updated_enc = guard_bytes(updated_slots.encode().expect("encode updated BLZSLT01"));
         let updated_dec = SlotTable::decode(updated_enc.as_slice(), alloc).expect("decode updated BLZSLT01");
         let shrunk_res = export_records_macho_delta(
             patched_bytes.as_slice(),
             &updated_dec,
             &[(target_sym, shrunk_view)],
-            alloc,
         )
         .expect("shrunk delta patch");
         let (shrunk_bytes, shrunk_slots) = match shrunk_res {
             DeltaResult::Patched { bytes, updated_slots, touched_pages } => {
                 assert!(touched_pages >= 1 && touched_pages <= 3);
-                (bytes, updated_slots)
+                (guard_bytes(bytes), updated_slots)
             }
             DeltaResult::RequiresFullLink(refusal) => panic!("unexpected RequiresFullLink on shrunk edit: {refusal}"),
         };
@@ -3574,6 +3575,13 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
         }
 
         // 3. Explicit `DeltaResult::RequiresFullLink` refusal tests (Rule 3).
+        let refusal = |result: DeltaResult<'_>| match result {
+            DeltaResult::RequiresFullLink(reason) => reason,
+            DeltaResult::Patched { bytes, .. } => {
+                bytes.drop_with(alloc);
+                panic!("unexpected successful delta patch");
+            }
+        };
         // 3a. Function outgrows its padded slot -> SlotOverflow.
         let overflow_rec = make_delta_fn(0xDEAD, 90, Some(callee_sym), Some(ro_target), Some("puts"), Frame::PLAIN);
         let overflow_view = read_v2(overflow_rec.as_slice());
@@ -3581,12 +3589,11 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             base_bin.as_slice(),
             &decoded_slots,
             &[(target_sym, overflow_view)],
-            alloc,
         )
         .expect("overflow check");
         assert!(matches!(
-            overflow_res,
-            DeltaResult::RequiresFullLink(DeltaRefusal::SlotOverflow { symbol, need, have })
+            refusal(overflow_res),
+            DeltaRefusal::SlotOverflow { symbol, need, have }
                 if symbol == target_sym && need > have
         ));
 
@@ -3596,12 +3603,11 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             base_bin.as_slice(),
             &decoded_slots,
             &[(brand_new, shrunk_view)],
-            alloc,
         )
         .expect("unknown fn check");
         assert!(matches!(
-            unknown_res,
-            DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }) if symbol == brand_new
+            refusal(unknown_res),
+            DeltaRefusal::FunctionNotInSlots { symbol } if symbol == brand_new
         ));
 
         // 3c. New C import not in baseline GOT -> ImportsChanged.
@@ -3611,12 +3617,11 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             base_bin.as_slice(),
             &decoded_slots,
             &[(target_sym, new_imp_view)],
-            alloc,
         )
         .expect("new import check");
         assert!(matches!(
-            new_imp_res,
-            DeltaResult::RequiresFullLink(DeltaRefusal::ImportsChanged { .. })
+            refusal(new_imp_res),
+            DeltaRefusal::ImportsChanged { .. }
         ));
 
         // 3d. Unknown static datum target -> DataLayoutChanged.
@@ -3627,12 +3632,11 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             base_bin.as_slice(),
             &decoded_slots,
             &[(target_sym, new_data_view)],
-            alloc,
         )
         .expect("new data check");
         assert!(matches!(
-            new_data_res,
-            DeltaResult::RequiresFullLink(DeltaRefusal::DataLayoutChanged { target }) if target == missing_ro
+            refusal(new_data_res),
+            DeltaRefusal::DataLayoutChanged { target } if target == missing_ro
         ));
 
         // 3e. Unwind frame changed -> UnwindChanged.
@@ -3649,12 +3653,11 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             base_bin.as_slice(),
             &decoded_slots,
             &[(target_sym, diff_unwind_view)],
-            alloc,
         )
         .expect("diff unwind check");
         assert!(matches!(
-            diff_unwind_res,
-            DeltaResult::RequiresFullLink(DeltaRefusal::UnwindChanged { symbol }) if symbol == target_sym
+            refusal(diff_unwind_res),
+            DeltaRefusal::UnwindChanged { symbol } if symbol == target_sym
         ));
 
         // 3f. Folded twin function edited -> FoldedSlotShared.
@@ -3664,12 +3667,11 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             base_bin.as_slice(),
             &decoded_slots,
             &[(folded_a, folded_view)],
-            alloc,
         )
         .expect("folded twin check");
         assert!(matches!(
-            folded_res,
-            DeltaResult::RequiresFullLink(DeltaRefusal::FoldedSlotShared { symbol }) if symbol == folded_a
+            refusal(folded_res),
+            DeltaRefusal::FoldedSlotShared { symbol } if symbol == folded_a
         ));
 
         // 3g. Mismatched Mach-O binary UUID (stale binary vs updated slots) -> MachoPatchRefused.
@@ -3677,12 +3679,11 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             base_bin.as_slice(),
             &updated_dec,
             &[(target_sym, shrunk_view)],
-            alloc,
         )
         .expect("stale binary check");
         assert!(matches!(
-            stale_res,
-            DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(_))
+            refusal(stale_res),
+            DeltaRefusal::MachoPatchRefused(_)
         ));
         edited_fns.free();
         edited_recs.drop_with_alloc_elems(alloc);
@@ -3711,12 +3712,12 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
         // and whose `.data` holds an `Abs64` relocation `text_sym - 0x10000`, which evaluates to
         // untagged image-relative `0` (`FixTo::Rebase { address: 0, high8: 0 }`) — distinct from
         // `Cell::DsoHandle`'s `FixTo::DsoHandle`!
-        let mut sections = Vec::new_in(alloc);
+        let mut sections = blaze_own::Vec::new_in(alloc);
         sections.push(Section { segment: b"", name: b".text", kind: SectionKind::Code, align_log2: 2, size: 4, bytes: &RET_BYTES, relocs: 0..0 });
         sections.push(Section { segment: b"", name: b".data", kind: SectionKind::Data, align_log2: 3, size: 8, bytes: &ZERO_BYTES, relocs: 0..1 });
-        let mut symbols = Vec::new_in(alloc);
+        let mut symbols = blaze_own::Vec::new_in(alloc);
         symbols.push(ObjSym { name: b"text_sym", def: Def::In { section: 0, offset: 0 }, bind: Bind::Global, hidden: false });
-        let mut relocs = Vec::new_in(alloc);
+        let mut relocs = blaze_own::Vec::new_in(alloc);
         relocs.push(ObjectReloc {
             section: 1,
             offset: 0,
@@ -3728,30 +3729,30 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
             sections,
             symbols,
             relocs,
-            groups: Vec::new_in(alloc),
-            unwind: Vec::new_in(alloc),
+            groups: blaze_own::Vec::new_in(alloc),
+            unwind: blaze_own::Vec::new_in(alloc),
         };
-        let mut objects = Vec::new_in(alloc);
+        let mut objects = blaze_own::Vec::new_in(alloc);
         objects.push(Pulled { input: 0, member: u32::MAX, name: b"zero_rebase.o", object: obj });
         let inputs = [Input { from: Origin { package: "t@0.1.0", file: "zero_rebase.o" }, bytes: &[], kind: InputKind::Object }];
 
-        let mut imports = Vec::new_in(alloc);
+        let mut imports = blaze_own::Vec::new_in(alloc);
         imports.push(b"__cxa_atexit".as_slice());
         imports.push(b"__register_atfork".as_slice());
-        let mut names = Vec::new_in(alloc);
+        let mut names = blaze_own::Vec::new_in(alloc);
         names.push((b"__cxa_atexit".as_slice(), Resolution::Import { index: 0, weak: false }));
         names.push((b"__register_atfork".as_slice(), Resolution::Import { index: 1, weak: false }));
         names.push((b"atexit".as_slice(), Resolution::Nonshared { stub: NonsharedStub::Atexit }));
         names.push((b"pthread_atfork".as_slice(), Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
         names.push((b"text_sym".as_slice(), Resolution::Defined { object: 0, symbol: 0 }));
-        let mut libraries = Vec::new_in(alloc);
+        let mut libraries = blaze_own::Vec::new_in(alloc);
         libraries.push(libc_so);
         let plan = Plan {
             objects,
             names,
-            words: Vec::new_in(alloc),
+            words: blaze_own::Vec::new_in(alloc),
             imports,
-            dropped: Vec::new_in(alloc),
+            dropped: blaze_own::Vec::new_in(alloc),
             libraries,
         };
         let img = lay(&plan, &inputs, NativeLayout::LINUX_ARM64, alloc).expect("lay nonshared stubs");
@@ -3839,8 +3840,8 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
         assert_eq!(img.region(Region::Text).expect("Text").len, 4 + 20 + 24);
 
         // 3. Full ELF export checks cleanly.
-        let mut out = Vec::new_in(alloc);
-        export_records(&prog, Platform::LinuxArm64, &mut out, alloc).expect("ELF export with nonshared stubs");
+        let mut out = guard_bytes(CapVec::new());
+        export_records(&prog, Platform::LinuxArm64, &mut out).expect("ELF export with nonshared stubs");
         check::elf(&out).expect("check::elf passes");
         merged.free();
         laid.free();
@@ -3993,10 +3994,10 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
             producer: None,
         };
         let elf_prog_b = RecordsProgramIn { data: &elf_data_b, ..elf_prog_a };
-        let mut elf_out_a = Vec::new_in(alloc);
-        let mut elf_out_b = Vec::new_in(alloc);
-        let exp_elf = export_records_with_sections(&elf_prog_a, &elf_secs_a, Platform::LinuxArm64, &mut elf_out_a, alloc).expect("ELF export_records_with_sections");
-        export_records_with_sections(&elf_prog_b, &elf_secs_b, Platform::LinuxArm64, &mut elf_out_b, alloc).expect("ELF export_records_with_sections shuffled");
+        let mut elf_out_a = guard_bytes(CapVec::new());
+        let mut elf_out_b = guard_bytes(CapVec::new());
+        let exp_elf = export_records_with_sections(&elf_prog_a, &elf_secs_a, Platform::LinuxArm64, &mut elf_out_a).expect("ELF export_records_with_sections");
+        export_records_with_sections(&elf_prog_b, &elf_secs_b, Platform::LinuxArm64, &mut elf_out_b).expect("ELF export_records_with_sections shuffled");
         assert_eq!(&elf_out_a[..], &elf_out_b[..], "ELF custom section output must be byte-deterministic across input order");
         assert_eq!(exp_elf.imports, 1, "ELF __start_/__stop_ must add zero external imports beyond __libc_start_main");
         let elf_facts = check::elf(&elf_out_a).expect("check::elf linkme");
@@ -4093,10 +4094,10 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         let mac_secs_b = [mac_secs_a[1], mac_secs_a[0]];
         let mac_prog_a = RecordsProgramIn { name: "linkme-macho", data: &mac_data_a, ..elf_prog_a };
         let mac_prog_b = RecordsProgramIn { data: &mac_data_b, ..mac_prog_a };
-        let mut mac_out_a = Vec::new_in(alloc);
-        let mut mac_out_b = Vec::new_in(alloc);
-        let exp_mac = export_records_with_sections(&mac_prog_a, &mac_secs_a, Platform::MacosArm64, &mut mac_out_a, alloc).expect("Mach-O export_records_with_sections");
-        export_records_with_sections(&mac_prog_b, &mac_secs_b, Platform::MacosArm64, &mut mac_out_b, alloc).expect("Mach-O export_records_with_sections shuffled");
+        let mut mac_out_a = guard_bytes(CapVec::new());
+        let mut mac_out_b = guard_bytes(CapVec::new());
+        let exp_mac = export_records_with_sections(&mac_prog_a, &mac_secs_a, Platform::MacosArm64, &mut mac_out_a).expect("Mach-O export_records_with_sections");
+        export_records_with_sections(&mac_prog_b, &mac_secs_b, Platform::MacosArm64, &mut mac_out_b).expect("Mach-O export_records_with_sections shuffled");
         assert_eq!(&mac_out_a[..], &mac_out_b[..], "Mach-O custom section output must be byte-deterministic across input order");
         assert_eq!(exp_mac.imports, 0, "Mach-O section$start$/section$end$ must leave zero external imports");
         let mac_facts = check::macho(&mac_out_a).expect("check::macho linkme");
@@ -4148,14 +4149,14 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
             outside: &mac_bounds_outside,
             place: DataPlace::ReadOnly,
         }];
-        let mut empty_elf = Vec::new_in(alloc);
-        let exp_empty_elf = export_records(&RecordsProgramIn { data: &empty_only_elf_data, ..elf_prog_a }, Platform::LinuxArm64, &mut empty_elf, alloc)
+        let mut empty_elf = guard_bytes(CapVec::new());
+        let exp_empty_elf = export_records(&RecordsProgramIn { data: &empty_only_elf_data, ..elf_prog_a }, Platform::LinuxArm64, &mut empty_elf)
             .expect("empty ELF distributed slice exports cleanly");
         assert_eq!(exp_empty_elf.imports, 1, "only __libc_start_main is imported");
         assert_eq!(check::elf(&empty_elf).expect("check::elf empty slice").binds, 1);
 
-        let mut empty_mac = Vec::new_in(alloc);
-        let exp_empty_mac = export_records(&RecordsProgramIn { data: &empty_only_mac_data, ..mac_prog_a }, Platform::MacosArm64, &mut empty_mac, alloc)
+        let mut empty_mac = guard_bytes(CapVec::new());
+        let exp_empty_mac = export_records(&RecordsProgramIn { data: &empty_only_mac_data, ..mac_prog_a }, Platform::MacosArm64, &mut empty_mac)
             .expect("empty Mach-O distributed slice exports cleanly");
         assert_eq!(exp_empty_mac.imports, 0);
         assert_eq!(check::macho(&empty_mac).expect("check::macho empty slice").binds, 0);
@@ -4166,13 +4167,13 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         }
 
         // ---- 4. Refusals ----
-        let mut err_out = Vec::new_in(alloc);
+        let mut err_out = guard_bytes(CapVec::new());
         assert_eq!(
-            export_records_with_sections(&elf_prog_a, &[SectionStatic { symbol: sym("MISSING"), section: "linkme_ITEMS" }], Platform::LinuxArm64, &mut err_out, alloc),
+            export_records_with_sections(&elf_prog_a, &[SectionStatic { symbol: sym("MISSING"), section: "linkme_ITEMS" }], Platform::LinuxArm64, &mut err_out),
             Err(ExportError::SectionNotPlaced { symbol: sym("MISSING") })
         );
         assert!(matches!(
-            export_records_with_sections(&mac_prog_a, &[SectionStatic { symbol: sym("ELEM_ONE"), section: "no_comma" }], Platform::MacosArm64, &mut err_out, alloc),
+            export_records_with_sections(&mac_prog_a, &[SectionStatic { symbol: sym("ELEM_ONE"), section: "no_comma" }], Platform::MacosArm64, &mut err_out),
             Err(ExportError::SectionBadDatum { symbol, .. }) if symbol == sym("ELEM_ONE")
         ));
         assert!(matches!(
@@ -4184,7 +4185,6 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
                 ],
                 Platform::LinuxArm64,
                 &mut err_out,
-                alloc,
             ),
             Err(ExportError::SectionBadDatum { symbol, .. }) if symbol == sym("ELEM_A")
         ));
@@ -4215,7 +4215,7 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
         // Build a pure-library macOS native image (0 bytes of C text, BNL2 descriptor in Data,
         // `libSystem`, `libobjc.A.dylib`, and `Metal.framework` — the exact shape `export_native_for`
         // produces for `blaze-silicon`).
-        let mut regions: AVec<'static, Placed> = Vec::new_in(alloc);
+        let mut regions = blaze_own::Vec::new_in(alloc);
         let rows: [(Region, u64, u64, u8); 12] = [
             (Region::Text, START, 0, 2),
             (Region::Const, START, 0, 0),
@@ -4233,11 +4233,11 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
         for (region, at, len, align_log2) in rows {
             regions.push(Placed { region, at, len, align_log2 });
         }
-        let mut img_bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        let mut img_bytes = blaze_own::Vec::new_in(alloc);
         img_bytes.resize(usize::try_from(DESC_LEN).unwrap(), 0);
-        let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
-        exports.push((b"___blaze_native_v1", START));
-        let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
+        let mut exports = blaze_own::Vec::new_in(alloc);
+        exports.push((b"___blaze_native_v1".as_slice(), START));
+        let mut libraries = blaze_own::Vec::new_in(alloc);
         libraries.push(linked_stub(LibraryKind::Dylib, "c", LIB_SYSTEM_TBD));
         libraries.push(linked_stub(LibraryKind::Dylib, "objc", LIB_OBJC_TBD));
         libraries.push(linked_stub(LibraryKind::Framework, "Metal", METAL_TBD));
@@ -4247,17 +4247,17 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
             bytes: img_bytes,
             file_start: START,
             end: START + DESC_LEN,
-            fixups: Vec::new_in(alloc),
-            tls: Vec::new_in(alloc),
-            imports: Vec::new_in(alloc),
+            fixups: blaze_own::Vec::new_in(alloc),
+            tls: blaze_own::Vec::new_in(alloc),
+            imports: blaze_own::Vec::new_in(alloc),
             exports,
-            words: Vec::new_in(alloc),
+            words: blaze_own::Vec::new_in(alloc),
             inits: 0,
             descriptor_at: START,
             libraries,
-            unwind: Vec::new_in(alloc),
-            frames: Vec::new_in(alloc),
-            eh_pointers: Vec::new_in(alloc),
+            unwind: blaze_own::Vec::new_in(alloc),
+            frames: blaze_own::Vec::new_in(alloc),
+            eh_pointers: blaze_own::Vec::new_in(alloc),
         };
 
         // Rust `main` imports `sel_registerName`, `objc_msgSend`, and `exit`.
@@ -4290,8 +4290,8 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
             producer: None,
         };
 
-        let mut out = Vec::new_in(alloc);
-        let summary = export_records(&prog, Platform::MacosArm64, &mut out, alloc).expect("Mach-O export with libobjc");
+        let mut out = guard_bytes(CapVec::new());
+        let summary = export_records(&prog, Platform::MacosArm64, &mut out).expect("Mach-O export with libobjc");
         assert_eq!(summary.imports, 3);
 
         // Walk load commands: verify `LC_LOAD_DYLIB`, `LC_DYLD_CHAINED_FIXUPS`, and `LC_SYMTAB`.
@@ -4398,7 +4398,7 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
         };
 
         let build_img = || {
-            let mut regions: AVec<'static, Placed> = Vec::new_in(alloc);
+            let mut regions = blaze_own::Vec::new_in(alloc);
             let rows: [(Region, u64, u64, u8); 12] = [
                 (Region::Text, START, 0, 2),
                 (Region::Const, START, 0, 0),
@@ -4416,11 +4416,11 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
             for (region, at, len, align_log2) in rows {
                 regions.push(Placed { region, at, len, align_log2 });
             }
-            let mut img_bytes: AVec<'static, u8> = Vec::new_in(alloc);
+            let mut img_bytes = blaze_own::Vec::new_in(alloc);
             img_bytes.resize(usize::try_from(DESC_LEN).unwrap(), 0);
-            let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
-            exports.push((b"___blaze_native_v1", START));
-            let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
+            let mut exports = blaze_own::Vec::new_in(alloc);
+            exports.push((b"___blaze_native_v1".as_slice(), START));
+            let mut libraries = blaze_own::Vec::new_in(alloc);
             libraries.push(linked_stub(LibraryKind::Dylib, "c", LIB_SYSTEM_TBD));
             libraries.push(linked_stub(LibraryKind::Dylib, "iconv", LIB_ICONV_TBD));
             Image {
@@ -4429,17 +4429,17 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
                 bytes: img_bytes,
                 file_start: START,
                 end: START + DESC_LEN,
-                fixups: Vec::new_in(alloc),
-                tls: Vec::new_in(alloc),
-                imports: Vec::new_in(alloc),
+                fixups: blaze_own::Vec::new_in(alloc),
+                tls: blaze_own::Vec::new_in(alloc),
+                imports: blaze_own::Vec::new_in(alloc),
                 exports,
-                words: Vec::new_in(alloc),
+                words: blaze_own::Vec::new_in(alloc),
                 inits: 0,
                 descriptor_at: START,
                 libraries,
-                unwind: Vec::new_in(alloc),
-                frames: Vec::new_in(alloc),
-                eh_pointers: Vec::new_in(alloc),
+                unwind: blaze_own::Vec::new_in(alloc),
+                frames: blaze_own::Vec::new_in(alloc),
+                eh_pointers: blaze_own::Vec::new_in(alloc),
             }
         };
 
@@ -4463,8 +4463,8 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
             symbol_names: &[],
             producer: None,
         };
-        let mut out_unused = Vec::new_in(alloc);
-        export_records(&prog_unused, Platform::MacosArm64, &mut out_unused, alloc).expect("export without iconv use");
+        let mut out_unused = guard_bytes(CapVec::new());
+        export_records(&prog_unused, Platform::MacosArm64, &mut out_unused).expect("export without iconv use");
         let (dylibs_unused, ords_unused) = parse_dylibs_and_ordinals(&out_unused);
         assert_eq!(dylibs_unused.as_slice(), &["/usr/lib/libSystem.B.dylib"]);
         assert_eq!(ords_unused.as_slice(), &[1u16]);
@@ -4493,8 +4493,8 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
             symbol_names: &[],
             producer: None,
         };
-        let mut out_used = Vec::new_in(alloc);
-        export_records(&prog_used, Platform::MacosArm64, &mut out_used, alloc).expect("export with iconv use");
+        let mut out_used = guard_bytes(CapVec::new());
+        export_records(&prog_used, Platform::MacosArm64, &mut out_used).expect("export with iconv use");
         let (dylibs_used, ords_used) = parse_dylibs_and_ordinals(&out_used);
         assert_eq!(dylibs_used.as_slice(), &["/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib"]);
         assert_eq!(ords_used.as_slice(), &[FLAT_LOOKUP, FLAT_LOOKUP]);
@@ -5163,13 +5163,15 @@ fn elf_static_pie_aarch64_self_relocates_and_executes_42() {
     let prog = program(&fs, &data, None);
     let prog_rev = program(&fs_rev, &data_rev, None);
 
-    let mut elf_a = Vec::new_in(alloc);
-    let mut elf_b = Vec::new_in(alloc);
-    let summary = match export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_a, alloc) {
+    let mut elf_a = guard_bytes(CapVec::new());
+    let mut elf_b = guard_bytes(CapVec::new());
+    let result = with alloc = alloc { export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_a) };
+    let summary = match result {
         Ok(s) => s,
         Err(err) => panic!("export StaticPie AArch64 failed: {err}"),
     };
-    if let Err(err) = export_records_with_link_mode(&prog_rev, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_b, alloc) {
+    let result = with alloc = alloc { export_records_with_link_mode(&prog_rev, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_b) };
+    if let Err(err) = result {
         panic!("repeat export StaticPie AArch64 failed: {err}");
     }
     assert_eq!(elf_a.as_slice(), elf_b.as_slice(), "StaticPie AArch64 ELF must be deterministic across input orders");
@@ -5237,8 +5239,9 @@ fn elf_static_pie_aarch64_init_array_and_argc_live() {
     let inits = [InitStatic { symbol: init_slot_sym, priority: None }];
     let prog = RecordsProgramIn { inits: &inits, ..program(&fs, &data, None) };
 
-    let mut elf_bytes = Vec::new_in(alloc);
-    if let Err(err) = export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_bytes, alloc) {
+    let mut elf_bytes = guard_bytes(CapVec::new());
+    let result = with alloc = alloc { export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_bytes) };
+    if let Err(err) = result {
         panic!("export StaticPie with .init_array failed: {err}");
     }
     let facts = match check::elf_static_pie(&elf_bytes) {
@@ -5265,8 +5268,9 @@ fn elf_static_pie_aarch64_zero_relocs_rust_main_live() {
     let fs = [RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast }];
     let prog = RecordsProgramIn { entry: Entry::RustMain { main: sym("main") }, ..program(&fs, &[], None) };
 
-    let mut elf_bytes = Vec::new_in(alloc);
-    if let Err(err) = export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_bytes, alloc) {
+    let mut elf_bytes = guard_bytes(CapVec::new());
+    let result = with alloc = alloc { export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_bytes) };
+    if let Err(err) = result {
         panic!("export zero-reloc StaticPie failed: {err}");
     }
     let facts = match check::elf_static_pie(&elf_bytes) {
@@ -5342,13 +5346,15 @@ fn elf_static_pie_x86_64_structural_and_encoding_verified() {
     let prog = program(&fs, &data, None);
     let prog_rev = program(&fs_rev, &data_rev, None);
 
-    let mut elf_a = Vec::new_in(alloc);
-    let mut elf_b = Vec::new_in(alloc);
-    let summary = match export_records_with_link_mode(&prog, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut elf_a, alloc) {
+    let mut elf_a = guard_bytes(CapVec::new());
+    let mut elf_b = guard_bytes(CapVec::new());
+    let result = with alloc = alloc { export_records_with_link_mode(&prog, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut elf_a) };
+    let summary = match result {
         Ok(s) => s,
         Err(err) => panic!("export StaticPie x86-64 failed: {err}"),
     };
-    if let Err(err) = export_records_with_link_mode(&prog_rev, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut elf_b, alloc) {
+    let result = with alloc = alloc { export_records_with_link_mode(&prog_rev, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut elf_b) };
+    if let Err(err) = result {
         panic!("repeat export StaticPie x86-64 failed: {err}");
     }
     assert_eq!(elf_a.as_slice(), elf_b.as_slice(), "StaticPie x86-64 ELF must be deterministic");
@@ -5403,10 +5409,11 @@ fn elf_static_pie_refusals_and_checker_controls() {
     let (main, second) = tiny();
     let fs = functions(&main, &second);
     let prog = program(&fs, &[], None);
-    let mut out = Vec::new_in(alloc);
+    let mut out = guard_bytes(CapVec::new());
 
     // 1. AArch64 StaticPie refuses external `exit` loudly by name.
-    let err_a64 = match export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut out, alloc) {
+    let result = with alloc = alloc { export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut out) };
+    let err_a64 = match result {
         Err(e) => e,
         Ok(_) => panic!("StaticPie AArch64 must refuse unresolved external symbol `exit`"),
     };
@@ -5434,7 +5441,8 @@ fn elf_static_pie_refusals_and_checker_controls() {
     };
     let x64_fs = [RecordFunction { symbol: sym("main"), record: read_v2(&x64_main), tier: Tier::Fast }];
     let x64_prog = program(&x64_fs, &[], None);
-    let err_x64 = match export_records_with_link_mode(&x64_prog, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut out, alloc) {
+    let result = with alloc = alloc { export_records_with_link_mode(&x64_prog, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut out) };
+    let err_x64 = match result {
         Err(e) => e,
         Ok(_) => panic!("StaticPie x86-64 must refuse unresolved external symbol `exit`"),
     };
@@ -5442,7 +5450,7 @@ fn elf_static_pie_refusals_and_checker_controls() {
 
     // 3. macOS refuses `ElfLinkMode::StaticPie` loudly.
     assert_eq!(
-        export_records_with_link_mode(&prog, Platform::MacosArm64, ElfLinkMode::StaticPie, &mut out, alloc),
+        with alloc = alloc { export_records_with_link_mode(&prog, Platform::MacosArm64, ElfLinkMode::StaticPie, &mut out) },
         Err(ExportError::StaticPieUnsupportedPlatform { platform: Platform::MacosArm64 }),
     );
 
@@ -5466,8 +5474,9 @@ fn elf_static_pie_refusals_and_checker_controls() {
         Data { target: ptr_target, bytes: &ZERO_BYTES, align: 8, words: &ptr_words, outside: &[], place: DataPlace::ReadOnly },
     ];
     let clean_prog = program(&clean_fs, &clean_data, None);
-    let mut corrupted = Vec::new_in(alloc);
-    if let Err(err) = export_records_with_link_mode(&clean_prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut corrupted, alloc) {
+    let mut corrupted = guard_bytes(CapVec::new());
+    let result = with alloc = alloc { export_records_with_link_mode(&clean_prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut corrupted) };
+    if let Err(err) = result {
         panic!("export clean StaticPie: {err}");
     }
     assert!(check::elf_static_pie(&corrupted).is_ok());

@@ -16,7 +16,7 @@
 use blaze_ids::{ContentId, Domain};
 use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, TokenKind, skip_body, tokenize};
 use blaze_memchr::simd::try_for_each_newline;
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
 
 pub use blaze_memchr::simd::{common_prefix_len as common_prefix, common_suffix_len as common_suffix};
@@ -120,10 +120,10 @@ pub fn part_digest(bytes: &[u8]) -> ContentId {
 /// outer attribute, an outer doc comment. Nowhere else: no expression or type at the top level
 /// has a `;` outside brackets, or a `}` followed by such a token, inside one item. A brace
 /// group with no end (an unclosed `{`) ends the cutting; the rest is one part.
-pub fn split_top_level<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, Range> {
-    let mut parts = AVec::new_in(alloc);
-    serial_ranges(text, |range| parts.push(range));
-    parts
+pub fn split_top_level<'a>(text: &str) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
+    let mut parts = vector::<Range>(alloc);
+    serial_ranges(text, |range| with alloc = alloc { parts.push(range) });
+    parts.freeze()
 }
 
 fn serial_ranges(text: &str, mut emit: impl FnMut(Range)) {
@@ -142,18 +142,16 @@ pub fn split_top_level_par<'a>(
     text: &str,
     chunks: usize,
     par: &impl OutlinePar,
-) -> Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
+) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
     if let Some(cuts) = parallel_cuts(text, chunks, par) {
         return collect_ranges(&cuts, text.len());
     }
-    let mut parts = vector::<Range>(alloc);
-    serial_ranges(text, |range| with alloc = alloc { parts.push(range) });
-    parts
+    split_top_level(text)
 }
 
 /// Reconcile speculative cuts in shared storage. A single chunk uses the
 /// serial scan, which can emit ranges directly into the caller's output.
-pub(crate) fn parallel_cuts<'a>(
+fn parallel_cuts<'a>(
     text: &str,
     chunks: usize,
     par: &'a impl OutlinePar,
@@ -194,7 +192,7 @@ pub(crate) fn parallel_cuts<'a>(
 }
 
 /// The parts covering the text, including its tail after the last cut.
-pub(crate) fn ranges(cuts: &[u32], len: usize) -> impl Iterator<Item = Range> + '_ {
+fn ranges(cuts: &[u32], len: usize) -> impl Iterator<Item = Range> + '_ {
     let mut start = 0;
     cuts.iter().copied().chain(core::iter::once(offset(len))).map(move |cut| {
         let range = Range::new(start, cut);
@@ -203,11 +201,11 @@ pub(crate) fn ranges(cuts: &[u32], len: usize) -> impl Iterator<Item = Range> + 
     })
 }
 
-fn collect_ranges<'a>(cuts: &[u32], len: usize) -> Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
+fn collect_ranges<'a>(cuts: &[u32], len: usize) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
     let mut parts = vector::<Range>(alloc);
     parts.reserve_exact(cuts.len() + 1);
     parts.extend_from_iter(ranges(cuts, len));
-    parts
+    parts.freeze()
 }
 
 fn offset(at: usize) -> u32 {
@@ -323,7 +321,7 @@ fn is_doc(kind: TokenKind, style: DocStyle) -> bool {
 
 /// What [`resplit`] gives: the parts of the new text, and how much of it was scanned again.
 pub struct Resplit<'a> {
-    pub parts: Guarded<'a, Vec<Part>>,
+    pub parts: crate::Guarded<'a, Vec<Part>>,
     /// The bytes of the new text scanned and digested again: from the start of the last old
     /// part wholly before the first changed byte, to the first cut the scan made in the common
     /// suffix at an old cut (moved by the edit's length), or to the end.
@@ -428,14 +426,14 @@ fn resplit_in<'a>(
             parts.push(Part { range, digest: part.digest });
         }
     }
-    Resplit { parts, rescanned: Range::new(from, rescanned_end), synced: synced.is_some() }
+    Resplit { parts: parts.freeze(), rescanned: Range::new(from, rescanned_end), synced: synced.is_some() }
 }
 
 /// Where each of `chunks` speculative scans of `text` starts ([`speculate`]): 0, then for each
 /// even share of the text, the first line after it that starts with a byte that is no
 /// whitespace and no closing bracket (where a top-level item starts in formatted code). A wrong
 /// guess costs time, never the answer: [`join`] checks each.
-pub fn chunk_starts<'a>(text: &str, chunks: usize) -> Guarded<'a, Vec<u32>> using alloc: Alloc<'a> {
+pub fn chunk_starts<'a>(text: &str, chunks: usize) -> crate::Guarded<'a, Vec<u32>> using alloc: Alloc<'a> {
     let bytes = text.as_bytes();
     let chunks = chunks.clamp(1, bytes.len().max(1));
     let mut starts = vector::<u32>(alloc);
@@ -462,7 +460,7 @@ pub fn chunk_starts<'a>(text: &str, chunks: usize) -> Guarded<'a, Vec<u32>> usin
             Ok(()) => break,
         }
     }
-    starts
+    starts.freeze()
 }
 
 /// One chunk's speculative scan: from its start, as if a cut were there, to its first cut at
@@ -494,7 +492,7 @@ pub fn speculate<'a>(text: &str, start: u32, until: u32) -> Speculated<'a> using
 pub fn join<'a>(
     text: &str,
     chunks: &[Speculated<'_>],
-) -> (Guarded<'a, Vec<Range>>, usize) using alloc: Alloc<'a> {
+) -> (crate::Guarded<'a, Vec<Range>>, usize) using alloc: Alloc<'a> {
     let (cuts, again) = join_cuts(text, chunks);
     (collect_ranges(&cuts, text.len()), again)
 }

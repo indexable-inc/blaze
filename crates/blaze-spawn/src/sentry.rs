@@ -25,8 +25,8 @@
 use core::cmp::Ordering;
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::answer::{Seen, Status, Written};
 use crate::digest::{dir_digest, env_digest, file_digest};
@@ -728,15 +728,33 @@ fn resolve_guest_path<'a>(
 }
 
 /// Rule-21 dependency read log built directly over [`Seen`] (Rule 30: zero duplicate types).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ReadLog<'a> {
-    entries: GuardedVec<'a, Seen<'a>>,
+    entries: Vec<Seen>,
     alloc: Alloc<'a>,
+}
+
+impl Clone for ReadLog<'_> {
+    fn clone(&self) -> Self {
+        with alloc = self.alloc {
+            let mut entries = Vec::with_capacity(self.entries.len());
+            for row in self.entries.iter() {
+                entries.push(row.clone_in());
+            }
+            Self { entries, alloc: self.alloc }
+        }
+    }
+}
+
+impl Drop for ReadLog<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.entries, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
 }
 
 impl<'a> ReadLog<'a> {
     pub fn new(alloc: Alloc<'a>) -> ReadLog<'a> {
-        ReadLog { entries: GuardedVec::new_in(alloc), alloc }
+        ReadLog { entries: Vec::new(), alloc }
     }
 
     pub fn len(&self) -> usize {
@@ -748,41 +766,47 @@ impl<'a> ReadLog<'a> {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        while let Some(row) = self.entries.pop() {
+            row.drop_with(self.alloc);
+        }
     }
 
     pub fn record_read(&mut self, path: &str, digest: ContentId) -> Result<(), SentryErrno> {
-        self.push_bounded(Seen::Read { path: AString::from_str_in(path, self.alloc), digest })
+        self.push_bounded(Seen::Read { path: with alloc = self.alloc { String::from_str(path) }, digest })
     }
 
     pub fn record_miss(&mut self, path: &str) -> Result<(), SentryErrno> {
-        self.push_bounded(Seen::Miss { path: AString::from_str_in(path, self.alloc) })
+        self.push_bounded(Seen::Miss { path: with alloc = self.alloc { String::from_str(path) } })
     }
 
     pub fn record_list(&mut self, path: &str, digest: ContentId) -> Result<(), SentryErrno> {
-        self.push_bounded(Seen::List { path: AString::from_str_in(path, self.alloc), digest })
+        self.push_bounded(Seen::List { path: with alloc = self.alloc { String::from_str(path) }, digest })
     }
 
     pub fn record_env_read(&mut self, name: &str, value: Option<&str>) -> Result<(), SentryErrno> {
-        let mut key = AString::from_str_in("env:", self.alloc);
-        key.push_str(name);
+        let key = with alloc = self.alloc {
+            let mut key = String::from_str("env:");
+            key.push_str(name);
+            key
+        };
         match value {
             Some(v) => self.push_bounded(Seen::Read { path: key, digest: env_digest(v.as_bytes()) }),
             None => self.push_bounded(Seen::Miss { path: key }),
         }
     }
 
-    fn push_bounded(&mut self, row: Seen<'a>) -> Result<(), SentryErrno> {
+    fn push_bounded(&mut self, #[blaze::consumes] row: Seen) -> Result<(), SentryErrno> {
         if self.entries.len() >= MAX_READ_LOG_ENTRIES {
+            row.drop_with(self.alloc);
             return Err(SentryErrno::ENOSPC);
         }
-        self.entries.push(row);
+        with alloc = self.alloc { self.entries.push(row) }
         Ok(())
     }
 
     // Sort references so digesting a log never clones its paths. Only the exported
     // SpawnAnswer needs to own a copy of each distinct row.
-    fn sorted_rows<'scratch>(&self) -> GuardedVec<'scratch, &Seen<'a>> using alloc: Alloc<'scratch> {
+    fn sorted_rows<'scratch>(&self) -> GuardedVec<'scratch, &Seen> using alloc: Alloc<'scratch> {
         let mut rows = GuardedVec::with_capacity(self.entries.len());
         for row in self.entries.iter() {
             rows.push(row);
@@ -794,20 +818,11 @@ impl<'a> ReadLog<'a> {
 
     /// Exports all recorded rows sorted strictly by `(path, kind)` and deduplicated, ready for
     /// [`crate::SpawnAnswer::new`].
-    pub fn canonical_entries(&self) -> AVec<'a, Seen<'a>> using alloc: Alloc<'a> {
+    pub fn canonical_entries(&self) -> Vec<Seen> using alloc: Alloc<'_> {
         let sorted = self.sorted_rows();
-        let mut out = AVec::with_capacity_in(sorted.len(), alloc);
+        let mut out = Vec::with_capacity(sorted.len());
         for &row in sorted.iter() {
-            let cloned = match row {
-                Seen::Read { path, digest } => {
-                    Seen::Read { path: AString::from_str_in(path.as_str(), alloc), digest: *digest }
-                }
-                Seen::Miss { path } => Seen::Miss { path: AString::from_str_in(path.as_str(), alloc) },
-                Seen::List { path, digest } => {
-                    Seen::List { path: AString::from_str_in(path.as_str(), alloc), digest: *digest }
-                }
-            };
-            out.push(cloned);
+            out.push(row.clone_in());
         }
         out
     }
@@ -832,7 +847,7 @@ impl<'a> ReadLog<'a> {
     }
 }
 
-fn seen_tag(row: &Seen<'_>) -> u8 {
+fn seen_tag(row: &Seen) -> u8 {
     match row {
         Seen::Read { .. } => 1,
         Seen::Miss { .. } => 2,
@@ -840,7 +855,7 @@ fn seen_tag(row: &Seen<'_>) -> u8 {
     }
 }
 
-fn compare_seen(a: &Seen<'_>, b: &Seen<'_>) -> Ordering {
+fn compare_seen(a: &Seen, b: &Seen) -> Ordering {
     a.path().cmp(b.path()).then_with(|| seen_tag(a).cmp(&seen_tag(b)))
 }
 
@@ -1530,12 +1545,12 @@ impl<'a> DeterministicSentry<'a> {
     /// Builds a [`DeterministicSentry`] directly from an existing canonical [`SpawnRequest`],
     /// inheriting its `step`, `personality`, `machine`, `cwd`, and `env` with zero duplication.
     pub fn from_request(
-        request: &SpawnRequest<'_>,
+        request: &SpawnRequest,
         host_mounts: &[HostMountEntry<'_>],
     ) -> Result<DeterministicSentry<'a>, SentryInitError> using alloc: Alloc<'a> {
         let grant = alloc;
         let mut env_pairs = LinearGuard::new(
-            CapVec::<(&str, &str)>::with_capacity(request.env.len()),
+            Vec::<(&str, &str)>::with_capacity(request.env.len()),
             |pairs| pairs.drop_with(grant),
         );
         for (k, v) in request.env.iter() {
@@ -1783,13 +1798,13 @@ impl<'a> DeterministicSentry<'a> {
 
     /// Collects all files currently written under `/out` in canonical path-sorted order for
     /// [`crate::SpawnAnswer::written`].
-    pub fn collect_written(&self) -> AVec<'a, Written<'a>> using alloc: Alloc<'a> {
-        let mut written = AVec::new_in(alloc);
+    pub fn collect_written(&self) -> Vec<Written> using alloc: Alloc<'_> {
+        let mut written = Vec::new();
         for node in self.out_nodes.iter() {
             if node.kind == VirtualNodeKind::File {
                 written.push(Written {
-                    path: AString::from_str_in(node.path.as_str(), alloc),
-                    bytes: Some(AVec::from_slice_in(node.bytes.as_slice(), alloc)),
+                    path: String::from_str(node.path.as_str()),
+                    bytes: Some(Vec::from_slice(node.bytes.as_slice())),
                 });
             }
         }

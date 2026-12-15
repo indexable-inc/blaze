@@ -27,7 +27,7 @@ use parser::SyntaxKind::USE;
 use crate::body::form::{BadRow, NameIdx, Node, RowIdx, ScopeId};
 use crate::body::view::{TextAt, ZirBodyView};
 use crate::body::{ValueName, ValueNames};
-use crate::scratch::{Guarded, vector};
+use crate::{Guarded, scratch::vector};
 
 /// A read-list row's flag: the name was asked through the `use`s of the blocks around the
 /// pattern; `b` is the pattern's block. A row with no flag is the module's answer.
@@ -86,7 +86,7 @@ pub fn in_scope<'a, 'b>(
     name: u64,
     own_item: bool,
 ) -> Result<InScope<'a, 'b>, TextAt> using alloc: Alloc<'a> {
-    let mut found = InScope { uses: vector(alloc), locals: vector(alloc) };
+    let mut found = InScope { uses: vector(alloc).freeze(), locals: vector(alloc).freeze() };
     let mut at = Some(scope);
     let mut depth = 0u32;
     // A chain is at most as long as the scopes column: a cycle is a malformed record.
@@ -98,7 +98,7 @@ pub fn in_scope<'a, 'b>(
         for i in block.items.start..block.items.start + block.items.len {
             let item = v.local_item(v.row(RowIdx(i))?)?;
             if item.syntax == USE as u16 {
-                found.uses.push(BlockUse {
+                found.uses.value_mut().push(BlockUse {
                     depth,
                     text: v.text_at(item.range)?,
                     scope: s,
@@ -107,12 +107,12 @@ pub fn in_scope<'a, 'b>(
                 });
             } else if let Some(n) = item.name {
                 declares |= v.name(n)? == name;
-                found.locals.push(v.name_text(n)?);
+                found.locals.value_mut().push(v.name_text(n)?);
             }
         }
         if own_item && declares {
             // The block's own item wins over the block's `use`s.
-            found.uses.truncate(uses_before);
+            found.uses.value_mut().truncate(uses_before);
             return Ok(found);
         }
         at = block.parent;

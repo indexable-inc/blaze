@@ -8,12 +8,12 @@
 use core::fmt;
 
 use blaze_int::{Int, idx};
-use blaze_own::cap::Vec;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::Alloc;
 
 use crate::opt_gate::splitmix64;
 use crate::bv_lrat::count32;
-use crate::guarded::{Guarded, guard};
+use crate::guarded::{Guarded, format_scratch, guard};
 
 use crate::cic_prelude::Prelude;
 use crate::lean_kernel::{DeclKind, Expr, ExprId, KernelEnv, KernelError, LevelId, NameId};
@@ -145,13 +145,13 @@ pub struct CicParam<'a> {
 /// postconditions (`ensures`).
 #[derive(Debug)]
 pub struct CicFn<'a> {
-    pub name: AString<'a>,
-    pub params: AVec<'a, CicParam<'a>>,
+    pub name: Guarded<'a, String>,
+    pub params: Guarded<'a, Vec<CicParam<'a>>>,
     pub ret_ty: CicTy,
-    pub exprs: AVec<'a, CicExpr>,
+    pub exprs: Guarded<'a, Vec<CicExpr>>,
     pub body: CicExprId,
-    pub requires: AVec<'a, CicExprId>,
-    pub ensures: AVec<'a, CicExprId>,
+    pub requires: Guarded<'a, Vec<CicExprId>>,
+    pub ensures: Guarded<'a, Vec<CicExprId>>,
     pub is_theorem: bool,
 }
 
@@ -159,13 +159,13 @@ impl<'a> CicFn<'a> {
     /// Create a new empty [`CicFn`] in `alloc`.
     pub fn new_in(name: &str, ret_ty: CicTy, alloc: Alloc<'a>) -> Self {
         Self {
-            name: AString::from_str_in(name, alloc),
-            params: AVec::new_in(alloc),
+            name: with alloc = alloc { Guarded::from_str(name) },
+            params: guard(Vec::new(), alloc),
             ret_ty,
-            exprs: AVec::new_in(alloc),
+            exprs: guard(Vec::new(), alloc),
             body: CicExprId(0),
-            requires: AVec::new_in(alloc),
-            ensures: AVec::new_in(alloc),
+            requires: guard(Vec::new(), alloc),
+            ensures: guard(Vec::new(), alloc),
             is_theorem: false,
         }
     }
@@ -173,14 +173,18 @@ impl<'a> CicFn<'a> {
     /// Append a typed parameter and return its 0-based parameter index.
     pub fn add_param(&mut self, name: &'a str, ty: CicTy) -> u32 {
         let id = count32(self.params.len());
-        self.params.push(CicParam { name, ty });
+        with alloc = self.params.1 {
+            self.params.0.push(CicParam { name, ty });
+        }
         id
     }
 
     /// Append an expression node and return its [`CicExprId`].
     pub fn push_expr(&mut self, expr: CicExpr) -> CicExprId {
         let id = count32(self.exprs.len());
-        self.exprs.push(expr);
+        with alloc = self.exprs.1 {
+            self.exprs.0.push(expr);
+        }
         CicExprId(id)
     }
 
@@ -193,13 +197,17 @@ impl<'a> CicFn<'a> {
     /// Append a precondition expression (must evaluate to `Bool`).
     #[inline]
     pub fn add_requires(&mut self, req: CicExprId) {
-        self.requires.push(req);
+        with alloc = self.requires.1 {
+            self.requires.0.push(req);
+        }
     }
 
     /// Append a postcondition expression (may reference [`CicExpr::Result`]).
     #[inline]
     pub fn add_ensures(&mut self, ens: CicExprId) {
-        self.ensures.push(ens);
+        with alloc = self.ensures.1 {
+            self.ensures.0.push(ens);
+        }
     }
 
     /// Mark whether this item is a boolean theorem (`body` must hold for all inputs
@@ -300,9 +308,9 @@ impl fmt::Display for EvalVal {
 /// Concrete counterexample witnessing that a theorem, contract, or refinement fails.
 #[derive(Debug)]
 pub struct Counterexample<'a> {
-    pub inputs: AVec<'a, EvalVal>,
+    pub inputs: Guarded<'a, Vec<EvalVal>>,
     pub output: EvalVal,
-    pub reason: AString<'a>,
+    pub reason: Guarded<'a, String>,
 }
 
 // =================================================================================================
@@ -406,7 +414,7 @@ fn eval_expr_rec(
                 EvalVal::Bool(true) => eval_expr_rec(func, then_val, args, ret_val, depth + 1),
                 EvalVal::Bool(false) => eval_expr_rec(func, else_val, args, ret_val, depth + 1),
                 EvalVal::Ub => EvalVal::Ub,
-                _ => EvalVal::Trap,
+                EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
             }
         }
         CicExpr::UnOp { op, arg } => {
@@ -422,7 +430,7 @@ fn eval_expr_rec(
                         EvalVal::Bool(false) => EvalVal::Bool(false),
                         EvalVal::Bool(true) => eval_expr_rec(func, rhs, args, ret_val, depth + 1),
                         EvalVal::Ub => EvalVal::Ub,
-                        _ => EvalVal::Trap,
+                        EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
                 }
                 CicBinOp::Or => {
@@ -430,7 +438,7 @@ fn eval_expr_rec(
                         EvalVal::Bool(true) => EvalVal::Bool(true),
                         EvalVal::Bool(false) => eval_expr_rec(func, rhs, args, ret_val, depth + 1),
                         EvalVal::Ub => EvalVal::Ub,
-                        _ => EvalVal::Trap,
+                        EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
                 }
                 CicBinOp::Implies => {
@@ -438,10 +446,12 @@ fn eval_expr_rec(
                         EvalVal::Bool(false) => EvalVal::Bool(true),
                         EvalVal::Bool(true) => eval_expr_rec(func, rhs, args, ret_val, depth + 1),
                         EvalVal::Ub => EvalVal::Ub,
-                        _ => EvalVal::Trap,
+                        EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
                 }
-                _ => {}
+                CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div | CicBinOp::Rem
+                | CicBinOp::BitAnd | CicBinOp::BitOr | CicBinOp::BitXor | CicBinOp::Shl | CicBinOp::Shr
+                | CicBinOp::Eq | CicBinOp::Ne | CicBinOp::Lt | CicBinOp::Le | CicBinOp::Gt | CicBinOp::Ge => {}
             }
 
             let lv = eval_expr_rec(func, lhs, args, ret_val, depth + 1);
@@ -465,7 +475,7 @@ fn eval_unop(op: CicUnOp, v: EvalVal, ty: CicTy) -> EvalVal {
     match op {
         CicUnOp::Not => match v {
             EvalVal::Bool(b) => EvalVal::Bool(!b),
-            _ => EvalVal::Trap,
+            EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap | EvalVal::Ub => EvalVal::Trap,
         },
         CicUnOp::Neg => match (ty, v) {
             (CicTy::Int(w), EvalVal::Int(n)) => EvalVal::Int(wrap_signed(n.wrapping_neg(), w)),
@@ -475,7 +485,7 @@ fn eval_unop(op: CicUnOp, v: EvalVal, ty: CicTy) -> EvalVal {
             (CicTy::Nat, EvalVal::Uint(_)) => EvalVal::Uint(0),
             (_, EvalVal::Int(n)) => EvalVal::Int(n.wrapping_neg()),
             (_, EvalVal::Uint(n)) => EvalVal::Uint(0u64.wrapping_sub(n)),
-            _ => EvalVal::Trap,
+            (_, EvalVal::Bool(_) | EvalVal::Unit | EvalVal::Trap | EvalVal::Ub) => EvalVal::Trap,
         },
         CicUnOp::BitNot => match (ty, v) {
             (CicTy::Bool, EvalVal::Bool(b)) => EvalVal::Bool(!b),
@@ -483,7 +493,7 @@ fn eval_unop(op: CicUnOp, v: EvalVal, ty: CicTy) -> EvalVal {
             (CicTy::Uint(w), EvalVal::Uint(n)) => EvalVal::Uint((!n) & mask_u64(w)),
             (_, EvalVal::Int(n)) => EvalVal::Int(!n),
             (_, EvalVal::Uint(n)) => EvalVal::Uint(!n),
-            _ => EvalVal::Trap,
+            (_, EvalVal::Bool(_) | EvalVal::Unit | EvalVal::Trap | EvalVal::Ub) => EvalVal::Trap,
         },
     }
 }
@@ -493,7 +503,7 @@ fn coerce_to_uint(v: EvalVal, width: u8) -> Option<u64> {
     match v {
         EvalVal::Uint(u) => Some(u & m),
         EvalVal::Int(i) => Some(low_u64_of_i128(i) & m),
-        _ => None,
+        EvalVal::Bool(_) | EvalVal::Unit | EvalVal::Trap | EvalVal::Ub => None,
     }
 }
 
@@ -507,7 +517,7 @@ fn coerce_to_nat(v: EvalVal) -> Option<u64> {
                 Some(u64::try_from(i).unwrap_or(u64::MAX))
             }
         }
-        _ => None,
+        EvalVal::Bool(_) | EvalVal::Unit | EvalVal::Trap | EvalVal::Ub => None,
     }
 }
 
@@ -515,7 +525,7 @@ fn coerce_to_int(v: EvalVal, width: u8) -> Option<i128> {
     match v {
         EvalVal::Int(i) => Some(wrap_signed(i, width)),
         EvalVal::Uint(u) => Some(wrap_signed(i128::from(u), width)),
-        _ => None,
+        EvalVal::Bool(_) | EvalVal::Unit | EvalVal::Trap | EvalVal::Ub => None,
     }
 }
 
@@ -533,7 +543,8 @@ fn eval_binop(op: CicBinOp, lv: EvalVal, rv: EvalVal, op_ty: CicTy) -> EvalVal {
             CicBinOp::BitOr | CicBinOp::Or => EvalVal::Bool(a || b),
             CicBinOp::BitXor => EvalVal::Bool(a ^ b),
             CicBinOp::Implies => EvalVal::Bool(!a || b),
-            _ => EvalVal::Trap,
+            CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div | CicBinOp::Rem
+            | CicBinOp::Shl | CicBinOp::Shr => EvalVal::Trap,
         };
     }
 
@@ -541,7 +552,9 @@ fn eval_binop(op: CicBinOp, lv: EvalVal, rv: EvalVal, op_ty: CicTy) -> EvalVal {
         return match op {
             CicBinOp::Eq | CicBinOp::Le | CicBinOp::Ge => EvalVal::Bool(true),
             CicBinOp::Ne | CicBinOp::Lt | CicBinOp::Gt => EvalVal::Bool(false),
-            _ => EvalVal::Trap,
+            CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div | CicBinOp::Rem
+            | CicBinOp::BitAnd | CicBinOp::BitOr | CicBinOp::BitXor | CicBinOp::Shl | CicBinOp::Shr
+            | CicBinOp::And | CicBinOp::Or | CicBinOp::Implies => EvalVal::Trap,
         };
     }
 
@@ -709,15 +722,13 @@ fn harvest_literals<'a>(funcs: &[&CicFn<'_>]) -> Guarded<'a, Vec<i128>> using al
     let mut out = guard(Vec::new(), alloc);
     for func in funcs {
         for &e in func.exprs.as_slice() {
-            let v = match e {
-                CicExpr::IntLit(n) => Some(n),
-                CicExpr::UintLit(n) => Some(i128::from(n)),
-                _ => None,
+            let n = match e {
+                CicExpr::IntLit(n) => n,
+                CicExpr::UintLit(n) => i128::from(n),
+                CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
+                | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::Trap | CicExpr::Ub => continue,
             };
-            if let Some(n) = v
-                && out.0.len() < 64
-                && !out.0.as_slice().contains(&n)
-            {
+            if out.0.len() < 64 && !out.0.as_slice().contains(&n) {
                 out.0.push(n);
             }
         }
@@ -736,7 +747,7 @@ fn small_domain_size(ty: CicTy) -> Option<u64> {
         CicTy::Unit => Some(1),
         CicTy::Bool => Some(2),
         CicTy::Uint(w) | CicTy::Int(w) if w <= 8 => Some(1u64 << w),
-        _ => None,
+        CicTy::Int(_) | CicTy::Uint(_) | CicTy::Nat | CicTy::Unit => None,
     }
 }
 
@@ -948,9 +959,7 @@ fn visit_test_inputs<T>(
             break;
         }
     }
-    if let Some(total_count) = total
-        && total_count <= MAX_EXHAUSTIVE_DOMAIN
-    {
+    if let Some(total_count) = total.filter(|&n| n <= MAX_EXHAUSTIVE_DOMAIN) {
         let mut tuple_storage = guard(Vec::from_elem(EvalVal::Unit, arity), alloc);
         let tuple = &mut tuple_storage.0;
         for combo in 0..total_count {
@@ -1057,9 +1066,9 @@ impl<'a> Counterexample<'a> {
     using alloc: Alloc<'a>
     {
         Self {
-            inputs: AVec::from_slice_in(args, alloc),
+            inputs: guard(Vec::from_slice(args), alloc),
             output,
-            reason: blaze_own::text::format(alloc, reason),
+            reason: format_scratch(alloc, reason),
         }
     }
 }
@@ -1445,7 +1454,9 @@ pub(crate) fn cic_ctor_ne_false<'a>(
                     matches!(env.expr(f), Expr::Const { name, .. } if name == prelude.nat_succ)
                 }
                 Expr::Lit(crate::lean_kernel::Literal::Nat(n)) => n > 0,
-                _ => false,
+                Expr::BVar(_) | Expr::FVar { .. } | Expr::Sort(_) | Expr::Const { .. }
+                | Expr::Lam { .. } | Expr::ForallE { .. } | Expr::LetE { .. } | Expr::Proj { .. }
+                | Expr::Lit(crate::lean_kernel::Literal::Str(_)) => false,
             }
         };
         let z_eq_s = is_zero(env, lw) && is_succ(env, rw);
@@ -1776,7 +1787,9 @@ fn lower_expr_with_expected_ty<'a>(
             CicTy::Bool => Ok(prelude.mk_bool(env, n != 0)),
             CicTy::Uint(_) | CicTy::Int(_) | CicTy::Unit => Ok(cic_word_lit(env, prelude, n)),
         },
-        _ => lower_expr_rec(env, prelude, func, expr_id, param_fvars, ret_expr, depth),
+        Some(CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
+            | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::Trap | CicExpr::Ub)
+        | None => lower_expr_rec(env, prelude, func, expr_id, param_fvars, ret_expr, depth),
     }
 }
 
@@ -1812,7 +1825,8 @@ fn lower_bool_binop<'a>(
             let not_r = env.mk_app(not_c, r);
             prelude.mk_app2(env, prelude.bool_or, l, not_r)
         }
-        _ => prelude.mk_app2(env, prelude.bool_beq, l, r),
+        CicBinOp::Add | CicBinOp::Sub | CicBinOp::Mul | CicBinOp::Div | CicBinOp::Rem
+        | CicBinOp::Shl | CicBinOp::Shr => prelude.mk_app2(env, prelude.bool_beq, l, r),
     }
 }
 
@@ -1837,7 +1851,8 @@ fn lower_nat_binop<'a>(
         CicBinOp::Lt => prelude.mk_app2(env, prelude.nat_blt, l, r),
         CicBinOp::Ge => prelude.mk_app2(env, prelude.nat_ble, r, l),
         CicBinOp::Gt => prelude.mk_app2(env, prelude.nat_blt, r, l),
-        _ => {
+        CicBinOp::Div | CicBinOp::Rem | CicBinOp::BitAnd | CicBinOp::BitOr | CicBinOp::BitXor
+        | CicBinOp::Shl | CicBinOp::Shr | CicBinOp::And | CicBinOp::Or | CicBinOp::Implies => {
             let mk_c = env.mk_const(prelude.word_mk, &[]);
             let wl = env.mk_app(mk_c, l);
             let wr = env.mk_app(mk_c, r);
@@ -1889,7 +1904,9 @@ pub fn lower_fn_to_outcome_cic<'a>(
     match func.expr(func.body) {
         Some(CicExpr::Trap) => adaptive_head(env, prelude.outcome_trap, val_ty),
         Some(CicExpr::Ub) => adaptive_head(env, prelude.outcome_ub, val_ty),
-        _ => {
+        Some(CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
+            | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::IntLit(_) | CicExpr::UintLit(_))
+        | None => {
             let val = lower_expr_to_cic(env, prelude, func, func.body, param_fvars, None)?;
             cic_outcome_ok(env, prelude, val_ty, val)
         }

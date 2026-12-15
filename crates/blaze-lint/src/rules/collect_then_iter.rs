@@ -38,7 +38,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::CollectThenIter,
     name: "collect-then-iter",
     lint: "collect_then_iter",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -86,11 +86,8 @@ const SEMANTIC_COLLECT_TYPES: [&str; 20] = [
 ];
 
 /// Explicit sequential buffer types safe to deforest on single-use `let` bindings.
-const VEC_LIKE_COLLECT_TYPES: [&str; 10] = [
+const VEC_LIKE_COLLECT_TYPES: [&str; 7] = [
     "Vec",
-    "AVec",
-    "FrameVec",
-    "UnmanagedVec",
     "SVec",
     "StdVec",
     "SmallVec",

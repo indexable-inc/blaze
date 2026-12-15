@@ -13,7 +13,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_id::ItemKey;
-use blaze_own::AVec;
+use crate::GuardedVec;
 
 use super::entry::{Texts, input};
 use super::names_groups::Groups;
@@ -32,7 +32,7 @@ struct Only<'r> {
 }
 
 impl Par for Only<'_> {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 
@@ -96,7 +96,7 @@ fn on_demand(texts: &'static Texts, order: &[&[ItemKey]]) -> Demanded<'static> {
         let g = bump.alloc();
         let inputs = [input("k0", "/k0/lib.rs", &[])];
         let (solved, _) = resolve_by_records(&inputs, Sysroot::default(), texts, &Only { members }, &Ready::serial(WAIT), bump).map_err(|(_, e)| e)?;
-        let mut out: AVec<'static, NameGroup<'static>> = AVec::new_in(g);
+        let mut out: GuardedVec<'static, NameGroup<'static>> = GuardedVec::new_in(g);
         out.extend(solved[0].names.groups.iter().cloned());
         Ok(Solved { groups: out, tree: solved[0].names.tree_record })
     };

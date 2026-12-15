@@ -89,11 +89,11 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
             return w;
         }
         // Each pass marks at least one more or ends; there are no more marks than errors.
-        let most = names.done.values().map(|r| r.scope.errors.len()).sum::<usize>() + 1;
+        let most = names.done.values().map(|r| r.scope.0.errors.len()).sum::<usize>() + 1;
         for _ in 0..most {
             let mut grew = false;
             for (&module, r) in names.done.iter() {
-                for error in r.scope.errors.iter() {
+                for error in r.scope.0.errors.iter() {
                     let ScopeError::Import { site, path, segment, why } = error else { continue };
                     let Some(krate) = w.cause(module, path, *segment as usize, *why) else { continue };
                     match w.form(module, *site) {
@@ -122,7 +122,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
         // waited derive is attributed to that failed dependency instead of a fake `not found`.
         let mut keep_calls: HashMap<(ItemKey, u32), ItemKey, Alloc<'c>> = HashMap::new_in(alloc);
         for (&module, (_, decls)) in names.decls.iter() {
-            for decl in decls.calls.iter() {
+            for decl in decls.0.calls.iter() {
                 if let Some(item) = decl.item {
                     w.call_items.insert(decl.call, (module, decl.kind, decl.role, item));
                     if decl.role == CallRole::Keep {
@@ -143,7 +143,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
             }
         }
         for (&module, r) in names.done.iter() {
-            for error in r.scope.errors.iter() {
+            for error in r.scope.0.errors.iter() {
                 let ScopeError::Macro { call, path, segment, why } = error else { continue };
                 let Some(&(fragment, CallShape::Derive, _, item)) = w.call_items.get(call) else { continue };
                 let Some(krate) = w.cause(module, path, *segment as usize, *why) else { continue };
@@ -174,7 +174,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
 
     /// The failed crate `error`, a scope error of `module`, waits on; `None`: the error stands
     /// as the resolver gave it.
-    pub fn waits_on(&self, module: ItemKey, error: &ScopeError<&'a str, Path<'a, &'a str>>) -> Option<&'c str> {
+    pub fn waits_on(&self, module: ItemKey, error: &ScopeError<&'a str, Path<&'a str>>) -> Option<&'c str> {
         match error {
             ScopeError::Import { path, segment, why, .. } => self.cause(module, path, *segment as usize, *why),
             ScopeError::Macro { call, path, segment, why } => {
@@ -194,13 +194,20 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
                 }
                 None
             }
-            _ => None,
+            ScopeError::ExternCrate { .. }
+            | ScopeError::RestrictedNotAncestor { .. }
+            | ScopeError::Duplicate { .. }
+            | ScopeError::WiderReexport { .. }
+            | ScopeError::Ambiguous { .. }
+            | ScopeError::Inconsistent { .. }
+            | ScopeError::RecursionLimit { .. }
+            | ScopeError::Refused { .. } => None,
         }
     }
 
     /// Why `path`, written in `module`, failing at `segment` for `why`, is unknown: the failed
     /// crate the scope it looked in waits on.
-    fn cause(&self, module: ItemKey, path: &Path<'a, &'a str>, segment: usize, why: Unresolved) -> Option<&'c str> {
+    fn cause(&self, module: ItemKey, path: &Path<&'a str>, segment: usize, why: Unresolved) -> Option<&'c str> {
         if why != Unresolved::NotFound {
             return None;
         }
@@ -217,7 +224,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
             match path.kind {
                 PathKind::Plain | PathKind::SelfMod => module,
                 PathKind::Crate => self.names.root,
-                _ => return None,
+                PathKind::Abs | PathKind::Super(_) | PathKind::DollarCrate(_) => return None,
             }
         } else {
             let prefix = Written { kind: path.kind, segments: &segments[..segment] };
@@ -263,7 +270,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
                 continue;
             }
             if let Some(r) = self.names.done.get(&m) {
-                stack.0.extend_from_iter(r.scope.globs.iter().map(|edge| edge.source.key));
+                stack.0.extend_from_iter(r.scope.0.globs.iter().map(|edge| edge.source.key));
             }
         }
         found
@@ -277,7 +284,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
     /// The form of the `use` at `site` of `module`: a glob or a named import.
     fn form(&self, module: ItemKey, site: UseSite) -> Option<UseForm<&'a str>> {
         let uses = match site.expansion {
-            None => &self.names.decls.get(&module)?.1.uses,
+            None => &self.names.decls.get(&module)?.1.0.uses,
             Some(call) => &self.names.expansions.get(&call)?.decls()?.uses,
         };
         uses.get(site.index as usize).map(|it| it.leaf)
@@ -307,28 +314,28 @@ impl OneCrate<'_, '_> {
 
 impl<'c, 'a: 'c> World<&'a str> for OneCrate<'c, 'a> {
     type Scope<'w>
-        = &'w ScopeBuilder<'w, &'a str>
+        = &'w ScopeBuilder<&'a str>
     where
         Self: 'w;
     type Root<'w>
-        = &'w CrateRootBuilder<'w, &'a str>
+        = &'w CrateRootBuilder<&'a str>
     where
         Self: 'w;
 
-    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'_, &'a str>> {
-        self.0.done.get(&module).map(|r| &r.scope)
+    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<&'a str>> {
+        self.0.done.get(&module).map(|r| &r.scope.0)
     }
 
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
         self.0.chains.get(&module).map(|c| c.as_slice())
     }
 
-    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<'_, &'a str>> {
-        self.own(key).then_some(&self.0.crate_root)
+    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+        self.own(key).then_some(&self.0.crate_root.0)
     }
 
-    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<'_, &'a str>> {
-        (krate.prefix() == self.0.key.prefix()).then_some(&self.0.crate_root)
+    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+        (krate.prefix() == self.0.key.prefix()).then_some(&self.0.crate_root.0)
     }
 
     /// Not asked of the enums: a prefix through an enum is not a module's scope.

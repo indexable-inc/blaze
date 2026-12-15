@@ -6,7 +6,9 @@
 use std::collections::BTreeMap;
 
 use blaze_git_fetch::{DeltaWhy, Kind, Oid, PackWhy, oid_of, store::StoreWhy};
-use blaze_own::{AString, AVec, Alloc, String as OString, Vec as OVec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
+use crate::guarded::GuardedString;
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::git::{FileKind, FileStat, GitFile, GitFiles, Refused, StoreFile, Vcs, answer, question};
@@ -36,10 +38,12 @@ impl Mem {
 }
 
 impl GitFiles for Mem {
-    fn read(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> bool {
-        self.files.get(rel).map(|(bytes, _)| into.extend_from_slice(bytes)).is_some()
+    fn read(&mut self, rel: &str, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
+        let Some((bytes, _)) = self.files.get(rel) else { return false };
+        into.extend_from_slice(bytes);
+        true
     }
-    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut AVec<'_, u8>) -> bool {
+    fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
         let Some((bytes, _)) = self.files.get(rel) else { return false };
         let Some(end) = at.checked_add(len).filter(|end| *end <= bytes.len() as u64) else { return false };
         into.extend_from_slice(&bytes[at as usize..end as usize]);
@@ -53,14 +57,14 @@ impl GitFiles for Mem {
         let prefix = format!("{rel}/");
         self.files.keys().any(|k| rel.is_empty() || k.starts_with(&prefix)).then(|| FileStat { kind: FileKind::Dir, ..file(0, 1000, 0) })
     }
-    fn list<'a>(&mut self, rel: &str, alloc: Alloc<'a>, into: &mut AVec<'a, AString<'a>>) {
+    fn list<'a>(&mut self, rel: &str, into: &mut Vec<GuardedString<'a>>) using alloc: Alloc<'a> {
         let prefix = if rel.is_empty() { std::string::String::new() } else { format!("{rel}/") };
         let mut last: Option<&str> = None;
         for key in self.files.keys() {
             let Some(rest) = key.strip_prefix(&prefix) else { continue };
             let name = rest.split('/').next().unwrap_or(rest);
             if last != Some(name) {
-                into.push(OString::from_str_in(name, alloc));
+                into.push(GuardedString::from_str(name));
                 last = Some(name);
             }
         }
@@ -256,15 +260,16 @@ fn install(mem: &mut Mem, pack: &[u8], idx: &[u8], sum: [u8; 20]) {
 }
 
 fn read(mem: &mut Mem, oid: &Oid) -> Result<(Kind, std::vec::Vec<u8>), Refused> {
-    let alloc = Alloc::global();
-    let store = Store::open(".git", mem, alloc)?;
-    let mut out = OVec::new_in(alloc);
-    let kind = store.read(oid, mem, alloc, &mut out)?;
-    Ok((kind, out.to_vec()))
+    with alloc = blaze_own::testing::heap().alloc() {
+        let store = Store::open(".git", mem)?;
+        store.read(oid, mem, |kind, body| (kind, body.to_vec()))
+    }
 }
 
 fn ask(mem: &mut Mem, folder: &str, args: &[&str]) -> Result<std::string::String, Refused> {
-    answer(question(args), folder, Vcs::Served, mem, Alloc::global()).map(|a| a.stdout.as_str().to_string())
+    with alloc = blaze_own::testing::heap().alloc() {
+        answer(question(args), folder, Vcs::Served, mem).map(|a| a.stdout.as_str().to_string())
+    }
 }
 
 /// A pack holding a whole commit, an `OFS_DELTA` and a `REF_DELTA` on it; the three ids.
@@ -874,7 +879,9 @@ mod after {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fmt;
 
-    use blaze_own::{AString, AVec, Alloc};
+    use blaze_own::Alloc;
+    use blaze_own::cap::Vec;
+    use crate::guarded::GuardedString;
     use blaze_sim::{Broken, Config, Tape};
 
     use super::{Mem, TREE, write_index};
@@ -906,11 +913,11 @@ mod after {
     }
 
     impl GitFiles for Counting<'_> {
-        fn read(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> bool {
+        fn read(&mut self, rel: &str, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
             self.asked.push((Fact::Read, rel.to_owned()));
             self.mem.read(rel, into)
         }
-        fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut AVec<'_, u8>) -> bool {
+        fn read_range(&mut self, rel: &str, at: u64, len: u64, into: &mut Vec<u8>) -> bool using alloc: Alloc<'_> {
             self.asked.push((Fact::Read, rel.to_owned()));
             self.mem.read_range(rel, at, len, into)
         }
@@ -918,9 +925,9 @@ mod after {
             self.asked.push((Fact::Stat, rel.to_owned()));
             self.mem.stat(rel)
         }
-        fn list<'a>(&mut self, rel: &str, alloc: Alloc<'a>, into: &mut AVec<'a, AString<'a>>) {
+        fn list<'a>(&mut self, rel: &str, into: &mut Vec<GuardedString<'a>>) using alloc: Alloc<'a> {
             self.asked.push((Fact::List, rel.to_owned()));
-            self.mem.list(rel, alloc, into);
+            self.mem.list(rel, into);
         }
         fn within<'p>(&self, path: &'p str) -> Option<&'p str> {
             self.mem.within(path)

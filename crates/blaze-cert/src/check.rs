@@ -479,7 +479,12 @@ impl<'a> Checker<'a> {
     ) -> Result<(), CheckError> {
         let (alias, term) = match goal {
             Pred::Projection { alias, term } | Pred::NormalizesTo { alias, term } => (alias, term),
-            _ => return Err(CheckError::NotProjection { step }),
+            Pred::Trait { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_) | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. }
+            | Pred::DynCompatible(_) | Pred::HostEffect { .. } | Pred::ConstHolds { .. }
+            | Pred::ForFields { .. } | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => {
+                return Err(CheckError::NotProjection { step });
+            }
         };
         let TyKind::Alias(_, AliasKind::Projection, item, aargs) = tys.kind(tys.shallow_resolve(alias)) else {
             return Err(CheckError::NotProjection { step });
@@ -644,11 +649,11 @@ impl<'a> Checker<'a> {
         }
         // `assemble_object`: no object candidate at all when the principal is not dyn
         // compatible.
-        if preds.len > 0
-            && let TyKind::ExTrait(pd, _) = tys.kind(tys.list_get(preds, 0))
-            && !ask.trait_def(reads, pd).map_err(|s| stop(step, s))?.flags.has(TraitFlags::DYN_COMPATIBLE)
-        {
-            return Err(refuse);
+        if let TyKind::ExTrait(pd, _) = tys.kind(tys.list_get(preds, 0)) {
+            let principal = ask.trait_def(reads, pd).map_err(|s| stop(step, s))?;
+            if !principal.flags.has(TraitFlags::DYN_COMPATIBLE) {
+                return Err(refuse);
+            }
         }
         let w = &mut self.work;
         w.list.0.clear();
@@ -670,7 +675,16 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            _ => return Err(refuse),
+            TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..)
+            | TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+            | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
+            | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
+            | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
+            | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
+            | TyKind::Dynamic(..) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::Placeholder(..)
+            | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::Infer(_) | TyKind::Error
+            | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
+            | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => return Err(refuse),
         }
         cost.headers += 1;
         // `step_object`: the trait's supertraits, then its non-generic associated types' bounds,
@@ -711,10 +725,12 @@ impl<'a> Checker<'a> {
         let (_, self_ty, _) = trait_self(tys, goal, step)?;
         let w = &mut self.work;
         w.list.0.clear();
-        let want = match tys.kind(self_ty) {
+        let TyKind::Alias(rigid, kind, def, args) = tys.kind(self_ty) else { return Err(refuse) };
+        let want = match (rigid, kind) {
             // Only a rigid projection has alias bounds: one that normalizes is proven through
             // its value.
-            TyKind::Alias(Rigid::Yes, AliasKind::Projection, item, aargs) => {
+            (Rigid::Yes, AliasKind::Projection) => {
+                let (item, aargs) = (def, args);
                 let ad = ask.assoc(reads, item).map_err(|s| stop(step, s))?;
                 let Some(tr) = ad.trait_ else { return Err(refuse) };
                 let td = ask.trait_def(reads, tr).map_err(|s| stop(step, s))?;
@@ -727,18 +743,19 @@ impl<'a> Checker<'a> {
                 cost.headers += 1;
                 with alloc = self.alloc { import_pred(tys, &mut w.scratch, td.portable, p, &w.list.0, &mut w.cons.0) }.map_err(solve(step))?
             }
-            TyKind::Alias(_, AliasKind::Opaque, d, oargs) => {
-                let op = ask.opaque(reads, d).map_err(|s| stop(step, s))?;
+            (_, AliasKind::Opaque) => {
+                let op = ask.opaque(reads, def).map_err(|s| stop(step, s))?;
                 // Where the hidden type is visible, the solver proves through it.
                 if op.hidden.is_some() {
                     return Err(refuse);
                 }
                 let Some(&p) = op.bounds.get(idx(bound)) else { return Err(refuse) };
-                with alloc = self.alloc { list_into(tys, oargs, &mut w.list.0) };
+                with alloc = self.alloc { list_into(tys, args, &mut w.list.0) };
                 cost.headers += 1;
                 with alloc = self.alloc { import_pred(tys, &mut w.scratch, op.portable, p, &w.list.0, &mut w.cons.0) }.map_err(solve(step))?
             }
-            _ => return Err(refuse),
+            (Rigid::No, AliasKind::Projection)
+            | (_, AliasKind::Inherent | AliasKind::Free | AliasKind::Const) => return Err(refuse),
         };
         if !(with alloc = self.alloc {
             same_pred(tys, want, goal, &mut w.pairs.0, cost)
@@ -769,7 +786,10 @@ fn class_of<F: Facts>(ask: &Ask<'_, F>, reads: &mut FactReads<'_>, goal: Pred) -
             if d.flags.has(TraitFlags::AUTO) || d.flags.has(TraitFlags::COINDUCTIVE) { COINDUCTIVE } else { FORCED }
         }
         Pred::Projection { .. } | Pred::NormalizesTo { .. } => PROJECTION,
-        _ => FORCED,
+        Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. } | Pred::WellFormed(_)
+        | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. } | Pred::DynCompatible(_)
+        | Pred::HostEffect { .. } | Pred::ConstHolds { .. } | Pred::ForFields { .. }
+        | Pred::ConstArgHasType { .. } | Pred::Eq { .. } => FORCED,
     })
 }
 
@@ -859,7 +879,12 @@ fn sizedness<T: Tys, F: Facts>(
             adt_parts(tys, ask, reads, w, d, args, true, cost)?;
             true
         }
-        _ => false,
+        TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Region | VarKind::Const, .. })
+        | TyKind::Foreign(_) | TyKind::Alias(..) | TyKind::Param(_) | TyKind::Placeholder(..)
+        | TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::ReStatic | TyKind::ReParam(_)
+        | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExAuto(_) | TyKind::ExTrait(..)
+        | TyKind::ExProj(..) => false,
     })
 }
 
@@ -882,7 +907,14 @@ fn copy_clone<T: Tys>(tys: &T, k: TyKind, out: &mut CapVec<Ty>) -> bool using al
             out.push(tys.list_get(args, args.len - 1));
             true
         }
-        _ => false,
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+        | TyKind::Str | TyKind::Never | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..)
+        | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Adt(..) | TyKind::Foreign(_)
+        | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Dynamic(..) | TyKind::Alias(..)
+        | TyKind::Param(_) | TyKind::Placeholder(..) | TyKind::Bound(..) | TyKind::Canonical(_)
+        | TyKind::Infer(_) | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased
+        | TyKind::ReBound(..) | TyKind::RePlaceholder(..) | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_) | TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => false,
     }
 }
 
@@ -947,7 +979,13 @@ fn auto_constituents<T: Tys, F: Facts>(
                 None => false,
             }
         }
-        _ => false,
+        TyKind::Alias(_, AliasKind::Projection | AliasKind::Inherent | AliasKind::Free | AliasKind::Const, ..)
+        | TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Region | VarKind::Const, .. })
+        | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Dynamic(..) | TyKind::Foreign(_)
+        | TyKind::Param(_) | TyKind::Placeholder(..) | TyKind::Bound(..) | TyKind::Canonical(_)
+        | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => false,
     })
 }
 
@@ -1084,7 +1122,7 @@ fn same<T: Tys>(tys: &T, a: Ty, b: Ty, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut 
                 push_list(tys, l, m, pairs);
                 pairs.push((p, q));
             }
-            _ => {
+            (Children::None | Children::One(_) | Children::Two(..) | Children::List(_) | Children::ListThen(..), _) => {
                 pairs.clear();
                 return Ok(false);
             }
@@ -1130,7 +1168,11 @@ fn same_pred<T: Tys>(tys: &T, a: Pred, b: Pred, pairs: &mut CapVec<(Ty, Ty)>, co
         | (Pred::Coerce { a: x1, b: y1 }, Pred::Coerce { a: x2, b: y2 })
         | (Pred::Eq { a: x1, b: y1 }, Pred::Eq { a: x2, b: y2 })
         | (Pred::ConstArgHasType { ct: x1, ty: y1 }, Pred::ConstArgHasType { ct: x2, ty: y2 }) => ((x1, x2), (y1, y2)),
-        _ => return Ok(false),
+        (Pred::Trait { .. } | Pred::Projection { .. } | Pred::NormalizesTo { .. }
+        | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. } | Pred::WellFormed(_)
+        | Pred::ConstEvaluatable(_) | Pred::Subtype { .. } | Pred::Coerce { .. } | Pred::DynCompatible(_)
+        | Pred::HostEffect { .. } | Pred::ConstHolds { .. } | Pred::ForFields { .. }
+        | Pred::ConstArgHasType { .. } | Pred::Eq { .. }, _) => return Ok(false),
     };
     Ok(same(tys, two.0.0, two.0.1, pairs, cost)? && same(tys, two.1.0, two.1.1, pairs, cost)?)
 }

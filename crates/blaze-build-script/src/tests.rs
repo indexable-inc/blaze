@@ -3,7 +3,7 @@
 //! (a planted missing input caught), and the compiler's answers.
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, String};
+use blaze_own::Alloc;
 use crate::guarded::{GuardedString, GuardedVec};
 use blaze_sim::Config;
 use blaze_unit_graph::CfgAtom;
@@ -167,9 +167,9 @@ fn round_trip(out: &Outputs<'_>) {
     let owned = read.to_owned(alloc);
     assert_eq!(&owned, out);
     // External consumers supply their own buffer. Both encoders must agree.
-    let mut again = blaze_own::Vec::new_in(alloc);
-    owned.encode(&mut again);
-    assert_eq!(&bytes[..], &again[..]);
+    let mut again = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+    with alloc = alloc { owned.encode(&mut again.0); }
+    assert_eq!(&bytes[..], &again.0[..]);
     // Every proper prefix is refused, never read past its end.
     for cut in [0, 7, 8, bytes.len() / 2, bytes.len() - 1] {
         if cut < bytes.len() {
@@ -421,7 +421,7 @@ fn a_native_input_s_variable_is_its_guest_path_and_never_overwrites() {
 #[test]
 fn the_environment_of_a_unit() {
     let alloc = Alloc::global();
-    let features = [String::from_str_in("legacy", alloc), String::from_str_in("zdict-builder", alloc)];
+    let features = [blaze_unit_graph::Text::from_str_in("legacy", alloc), blaze_unit_graph::Text::from_str_in("zdict-builder", alloc)];
     let mut cfg = [
         CfgAtom::pair("target_feature", "aes", alloc),
         CfgAtom::pair("target_feature", "neon", alloc),
@@ -474,7 +474,7 @@ fn the_environment_of_a_unit() {
     assert!(env.vars.windows(2).all(|w| w[0].0.as_str() < w[1].0.as_str()));
     assert_eq!(env, crate::env::env(&given, alloc));
     // Another feature set is another `OUT_DIR`.
-    let fewer = [String::from_str_in("legacy", alloc)];
+    let fewer = [blaze_unit_graph::Text::from_str_in("legacy", alloc)];
     let other = crate::env::env(&given_env(&fewer, &cfg, &deps), alloc);
     assert_ne!(other.get("OUT_DIR"), Some(out_dir));
 }
@@ -534,7 +534,7 @@ fn script_jobs_are_told_to_the_run_and_never_keyed() {
     assert_eq!(key(&keyed), key(&keyed.clone()));
     // Control: had the count been keyed (an `Env` holding the run's variables), the keys differ.
     fn as_keyed<'a>(run: &crate::env::RunEnv<'a>, alloc: Alloc<'a>) -> Env<'a> {
-        Env { vars: blaze_own::Vec::from_slice_in(run.vars.as_slice(), alloc) }
+        Env { vars: GuardedVec::from_slice_in(run.vars.as_slice(), alloc) }
     }
     assert_ne!(key(&as_keyed(&two, alloc)), key(&as_keyed(&many, alloc)));
     println!("jobs: wasm NUM_JOBS=1; native NUM_JOBS=12 and CARGO_MAKEFLAGS={}; one key for 2 and 64", makeflags(fifo, alloc).as_str());
@@ -545,7 +545,7 @@ const LIMITS: RunLimits = RunLimits { fuel: 1 << 30, memory: 1 << 28, out_dir_by
 /// Which input of the key `key` misses, if any: each input changed alone must change the key.
 fn missed(key: impl Fn(&KeyInputs<'_>) -> ContentId) -> Option<&'static str> {
     let alloc = Alloc::global();
-    let features = [String::from_str_in("std", alloc)];
+    let features = [blaze_unit_graph::Text::from_str_in("std", alloc)];
     let cfg = [CfgAtom::flag("unix", alloc)];
     let env_a = env(&given_env(&features, &cfg, &[]), alloc);
     let env_b = env(&given_env(&[], &cfg, &[]), alloc);
@@ -600,7 +600,7 @@ fn a_row_changed_only_in_runs_out_dir_changes_the_key() {
     let alloc = blaze_own::testing::heap().alloc();
     let yes = r#"{"host_tools": {"t": {"sh": {"path": "/bin/sh", "reads": "", "runs": "", "needed_by": "x", "runs_out_dir": "yes"}, "names": "sh"}}}"#;
     let no = r#"{"host_tools": {"t": {"sh": {"path": "/bin/sh", "reads": "", "runs": "", "needed_by": "x", "runs_out_dir": "no"}, "names": "sh"}}}"#;
-    let features = [String::from_str_in("std", alloc)];
+    let features = [blaze_unit_graph::Text::from_str_in("std", alloc)];
     let e = env(&given_env(&features, &[], &[]), alloc);
     let key_of = |text: &str| -> ContentId {
         let tools = crate::host_tools::host_tools(text, "t", alloc).expect("a whole row");
@@ -627,13 +627,13 @@ fn the_key_covers_every_input() {
     assert_eq!(missed(|inputs| base(inputs, &mut GuardedVec::new_in(Alloc::global()))), None);
     // A planted key that forgets the environment is caught by the same check.
     let planted = |inputs: &KeyInputs<'_>| {
-        let empty = crate::env::Env { vars: blaze_own::Vec::new_in(Alloc::global()) };
+        let empty = crate::env::Env { vars: GuardedVec::new_in(Alloc::global()) };
         base(&KeyInputs { env: &empty, ..*inputs }, &mut GuardedVec::new_in(Alloc::global()))
     };
     assert_eq!(missed(planted), Some("env"));
     // Equal inputs, equal keys, whatever the scratch held.
     scratch.extend_from_slice(b"junk");
-    let features = [String::from_str_in("std", alloc)];
+    let features = [blaze_unit_graph::Text::from_str_in("std", alloc)];
     let e = env(&given_env(&features, &[], &[]), alloc);
     let inputs = KeyInputs {
         module: [3; 32],

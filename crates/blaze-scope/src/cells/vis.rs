@@ -23,7 +23,7 @@
 //! the import settles, and reading it through the cells there is not built (rule 3).
 
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use blaze_surface::{ScopeBuilder, ScopeError};
 
@@ -91,7 +91,7 @@ pub(super) enum VisEnd {
 }
 
 /// The written path of a visibility, for its error: `super` alone for `pub(super)`.
-fn written_path<'v, N>(v: &'v WrittenVis<Path<'_, N>>) -> (PathKind, &'v [N]) {
+fn written_path<'v, N>(v: &'v WrittenVis<Path<N>>) -> (PathKind, &'v [N]) {
     match v {
         WrittenVis::In(p) | WrittenVis::WithoutIn(p) => (p.kind, &p.segments[..]),
         WrittenVis::Super => (PathKind::Super(1), &[]),
@@ -114,7 +114,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// The walk of `v` down module `m`'s own chain by the modules' names (Reference
     /// `vis.scoped.in`): it reads no entries.
-    fn walk_written(&self, m: ModId, v: &WrittenVis<Path<'_, N>>) -> VisOf {
+    fn walk_written(&self, m: ModId, v: &WrittenVis<Path<N>>) -> VisOf {
         let module = &self.modules[m as usize];
         let at = match v {
             WrittenVis::Pub => return VisOf::Known(Visibility::Public),
@@ -165,7 +165,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         VisOf::Known(self.vis_at(at))
     }
 
-    fn record_bad(&mut self, at: VisAt, v: &WrittenVis<Path<'_, N>>) {
+    fn record_bad(&mut self, at: VisAt, v: &WrittenVis<Path<N>>) {
         let (kind, segments) = written_path(v);
         let segments = GuardedVec::from_slice_in(segments, self.alloc);
         self.bad_vis.push(BadVisAt { at, kind, segments });
@@ -182,7 +182,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         ns: Namespace,
         name: N,
         def: Def,
-        v: &WrittenVis<Path<'_, N>>,
+        v: &WrittenVis<Path<N>>,
         fid: FragId,
         ord: (u8, u32),
     ) -> Result<(), CellError> {
@@ -216,7 +216,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// The visibility of a `use` or `extern crate` of module `m` written as `v`. One naming no
     /// ancestor is its error and the import is private to `m`; one that leaves the chain is
     /// refused by name (the module doc says why).
-    pub(super) fn import_vis(&mut self, m: ModId, v: &WrittenVis<Path<'_, N>>, at: VisAt) -> Result<Visibility, CellError> {
+    pub(super) fn import_vis(&mut self, m: ModId, v: &WrittenVis<Path<N>>, at: VisAt) -> Result<Visibility, CellError> {
         match self.walk_written(m, v) {
             VisOf::Known(vis) => Ok(vis),
             VisOf::Bad => {
@@ -328,7 +328,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         bad_vis: &[usize],
         vis_paths: &[(Namespace, N)],
         call_of: &[Option<ItemKey>],
-        out: &mut ScopeBuilder<'o, N>,
+        out: &mut ScopeBuilder<N>,
     ) using alloc: Alloc<'o> {
         let mut storage = guard(Vec::new(), alloc);
         let found = &mut storage.0;
@@ -345,7 +345,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // (call, place) is one declaration's own: no two rows share it.
         found.as_mut_slice().sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
         for &(_, _, kind, segments) in found.as_slice() {
-            out.errors.push(ScopeError::RestrictedNotAncestor { path: Path { kind, segments: AVec::from_slice_in(segments, alloc) } });
+            out.errors.push(ScopeError::RestrictedNotAncestor { path: Path { kind, segments: Vec::from_slice(segments) } });
         }
     }
 }

@@ -43,14 +43,14 @@ use blaze_expand::seen::{MemberDirError, SeenRoot};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::cap::Vec;
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::Edition;
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind};
-use blaze_unit_graph::{Implicit, StdIs, Text, Unit, UnitGraph, UnitId, UnitKind, implicit};
+use blaze_unit_graph::{Implicit, StdIs, Unit, UnitGraph, UnitId, UnitKind, implicit};
 use edition::PackageEdition;
 
 use crate::graph::{CrateId, Sysroot};
-use crate::guarded::guard;
+use crate::guarded::{GuardedString, GuardedVec, guard};
 use crate::resolve::CrateInput;
 
 mod macro_crate;
@@ -131,16 +131,16 @@ pub struct UnitCrate<'a> {
     pub key: CrateItemKey,
     pub edition: Edition,
     pub implicit: Implicit,
-    pub root: Text<'a>,
+    pub root: GuardedString<'a>,
     /// The folder its files are read under (`/package/<lock index>/`): the reader's path space.
-    pub shown_from: Text<'a>,
+    pub shown_from: GuardedString<'a>,
     /// The root the crate sees (D96): `/package` for a dependency or a toolchain crate,
     /// `/workspace/<dir>` for a member ([`Member`]).
     pub seen: SeenRoot<'a>,
-    pub features: AVec<'a, &'a str>,
+    pub features: GuardedVec<'a, &'a str>,
     /// The name it calls each dependency, and that crate's index in [`UnitCrates::crates`].
-    pub deps: AVec<'a, (&'a str, usize)>,
-    pub cfg: AVec<'a, (&'a str, Option<&'a str>)>,
+    pub deps: GuardedVec<'a, (&'a str, usize)>,
+    pub cfg: GuardedVec<'a, (&'a str, Option<&'a str>)>,
     /// A workspace unit with a build script. Its script's `rustc-cfg` atoms are in
     /// [`Self::cfg`] exactly when [`Self::script`] is `Some` ([`UnitCrates::join_scripts`]).
     pub build_script: bool,
@@ -152,7 +152,7 @@ pub struct UnitCrate<'a> {
 
 /// The crates of a workspace and its toolchain, by index (a [`CrateId`]).
 pub struct UnitCrates<'a> {
-    pub crates: AVec<'a, UnitCrate<'a>>,
+    pub crates: GuardedVec<'a, UnitCrate<'a>>,
     pub sysroot: Sysroot,
     /// How many toolchain crates lead [`Self::crates`]; the workspace's follow.
     pub toolchain: usize,
@@ -161,7 +161,7 @@ pub struct UnitCrates<'a> {
     /// The crates of [`Self::crates`] that cannot be made, each with why (rule 20: the list
     /// is still made; whoever asks for one of these crates' names is given its refusal, by
     /// [`Self::refusal`]). Sorted by index, each once.
-    pub refused: AVec<'a, RefusedCrate<'a>>,
+    pub refused: GuardedVec<'a, RefusedCrate<'a>>,
     /// The crates at this index and past it are the macro side's (`macro_side`: a member proc
     /// macro's dependency closure under `wasm32-wasip1`'s cfg, and that target's toolchain
     /// crates); [`Self::crates`]'s length when there are none. A loader gives such a crate
@@ -170,7 +170,7 @@ pub struct UnitCrates<'a> {
     /// The crates before [`Self::macro_from`] built for the macro side all the same: each member
     /// proc macro and its library test harness (`macro_side`), whose dependencies are that
     /// side's copies and whose cfg is that side's. Sorted, each once.
-    pub built_for_macro: AVec<'a, usize>,
+    pub built_for_macro: GuardedVec<'a, usize>,
     alloc: Alloc<'a>,
 }
 
@@ -188,8 +188,8 @@ impl<'a> UnitCrates<'a> {
         self.refused.iter().find(|r| r.krate == krate).map(|r| &r.why)
     }
     /// The inputs of one `resolve_crates` call, by the same index.
-    pub fn inputs(&self) -> AVec<'a, CrateInput<'_>> {
-        let mut out = AVec::with_capacity_in(self.crates.len(), self.alloc);
+    pub fn inputs(&self) -> GuardedVec<'a, CrateInput<'_>> {
+        let mut out = GuardedVec::with_capacity_in(self.crates.len(), self.alloc);
         for c in self.crates.iter() {
             out.push(CrateInput {
                 name: c.name,
@@ -255,8 +255,8 @@ pub fn script_joined<'a>(
     key: CrateItemKey,
     record: OutputsRef<'a>,
     alloc: Alloc<'a>,
-) -> (AVec<'a, (&'a str, Option<&'a str>)>, CrateItemKey) {
-    let mut joined = AVec::with_capacity_in(cfg.len(), alloc);
+) -> (GuardedVec<'a, (&'a str, Option<&'a str>)>, CrateItemKey) {
+    let mut joined = GuardedVec::with_capacity_in(cfg.len(), alloc);
     joined.extend(cfg.iter().copied());
     joined.extend(record.cfgs());
     joined.sort_unstable();
@@ -393,7 +393,7 @@ fn unit_crates_in<'a>(
             && matches!(u.kind, UnitKind::Bench(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_))
     });
 
-    let mut crates: AVec<'a, UnitCrate<'a>> = AVec::new_in(alloc);
+    let mut crates: GuardedVec<'a, UnitCrate<'a>> = GuardedVec::new_in(alloc);
     let (sysroot, test_crate) = toolchain_crates(toolchain, triple, rust_std, blaze, rust_test, &mut crates)?;
     let first = crates.len();
 
@@ -414,7 +414,7 @@ fn unit_crates_in<'a>(
         let name = u.crate_name.as_str();
         let base = numbered("/package/", u.package.0, alloc);
         let root = joined_root(&base, u.root.as_str()).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
-        let mut deps = AVec::new_in(alloc);
+        let mut deps = GuardedVec::new_in(alloc);
         // A proc macro's code's dependencies are the host's, not in this list (a member's are
         // pointed at the macro side's copies by `macro_side`).
         if !macro_code(at) {
@@ -441,9 +441,9 @@ fn unit_crates_in<'a>(
                 }
             }
         }
-        let mut features = AVec::with_capacity_in(u.features.len(), alloc);
+        let mut features = GuardedVec::with_capacity_in(u.features.len(), alloc);
         features.extend(u.features.iter().map(|f| f.as_str()));
-        let mut cfg = AVec::with_capacity_in(u.cfg.len(), alloc);
+        let mut cfg = GuardedVec::with_capacity_in(u.cfg.len(), alloc);
         cfg.extend(u.cfg.iter().map(|a| (a.name.as_str(), a.value.as_ref().map(|v| v.as_str()))));
         build_scripts += usize::from(u.build_script.is_some());
         crates.push(UnitCrate {
@@ -466,9 +466,9 @@ fn unit_crates_in<'a>(
         });
     }
     // A member's proc macro is built from the macro side's crates (D89 (a)), or refused alone.
-    let mut refused = AVec::new_in(alloc);
+    let mut refused = GuardedVec::new_in(alloc);
     let macro_from = crates.len();
-    let mut built_for_macro = AVec::new_in(alloc);
+    let mut built_for_macro = GuardedVec::new_in(alloc);
     macro_side::add_macro_side(graph, lock, members, toolchain, at_of, &mut crates, &mut build_scripts, &mut refused, &mut built_for_macro)?;
     built_for_macro.sort_unstable();
     built_for_macro.dedup();
@@ -485,7 +485,7 @@ fn toolchain_crates<'a>(
     rust_std: bool,
     blaze: bool,
     rust_test: bool,
-    out: &mut AVec<'a, UnitCrate<'a>>,
+    out: &mut GuardedVec<'a, UnitCrate<'a>>,
 ) -> Result<(Sysroot, Option<usize>), UnitsError<'a>> using alloc: Alloc<'a> {
     let no_target = || UnitsError::NoTarget { triple };
     let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or_else(no_target)?;
@@ -545,13 +545,13 @@ fn toolchain_crates<'a>(
         let proc_macro = row.kind == ToolchainKind::ProcMacro;
         let base = numbered("/toolchain/", u as u32, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
-        let mut root = Text::from_str_in(base.as_str(), alloc);
+        let mut root = GuardedString::from_str_in(base.as_str(), alloc);
         if !krate.dir.is_empty() && !row.root.starts_with(krate.dir) {
             root.push_str(krate.dir);
             root.push_str("/");
         }
         root.push_str(row.root);
-        let mut deps = AVec::new_in(alloc);
+        let mut deps = GuardedVec::new_in(alloc);
         if !proc_macro {
             for (name, d) in row.deps() {
                 let to = at_of[d as usize];
@@ -568,9 +568,9 @@ fn toolchain_crates<'a>(
                 deps.push((name, to));
             }
         }
-        let mut features = AVec::new_in(alloc);
+        let mut features = GuardedVec::new_in(alloc);
         features.extend(row.features());
-        let mut cfg = AVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
+        let mut cfg = GuardedVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
         cfg.extend(cfg_base.iter().copied());
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
         if krate.role == Role::Library && krate.lib == "test" && !row.for_host {
@@ -633,8 +633,8 @@ fn unit_key(u: &Unit<'_>, source: &str) -> CrateItemKey using alloc: Alloc<'_> {
 }
 
 /// `prefix` followed by `n` and a `/`.
-fn numbered<'a>(prefix: &str, n: u32, alloc: Alloc<'a>) -> Text<'a> {
-    let mut out = Text::from_str_in(prefix, alloc);
+fn numbered<'a>(prefix: &str, n: u32, alloc: Alloc<'a>) -> GuardedString<'a> {
+    let mut out = GuardedString::from_str_in(prefix, alloc);
     // Writing to a `String` cannot fail.
     let _ = write!(out, "{n}/");
     out
@@ -642,7 +642,7 @@ fn numbered<'a>(prefix: &str, n: u32, alloc: Alloc<'a>) -> Text<'a> {
 
 /// `base` (ending in `/`) joined with `root`, its `.` and `..` taken out by text; `None` when a
 /// `..` leaves `base`.
-fn joined_root<'a>(base: &str, root: &str) -> Option<Text<'a>> using alloc: Alloc<'a> {
+fn joined_root<'a>(base: &str, root: &str) -> Option<GuardedString<'a>> using alloc: Alloc<'a> {
     let mut parts = guard(Vec::new(), alloc);
     for part in root.split('/') {
         match part {
@@ -653,7 +653,7 @@ fn joined_root<'a>(base: &str, root: &str) -> Option<Text<'a>> using alloc: Allo
             other => parts.0.push(other),
         }
     }
-    let mut out = Text::from_str_in(base, alloc);
+    let mut out = GuardedString::from_str_in(base, alloc);
     for (i, part) in parts.0.iter().enumerate() {
         if i > 0 {
             out.push_str("/");

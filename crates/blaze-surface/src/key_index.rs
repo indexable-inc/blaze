@@ -122,7 +122,7 @@ impl<'a> KeyIndexView<'a> {
     }
 
     /// Every entry, by key.
-    pub fn entries(&self) -> impl Iterator<Item = KeyEntry> + use<'a> {
+    pub fn entries(&self) -> impl Iterator<Item = KeyEntry> + 'a {
         self.rows.iter().map(KeyIndexView::decode)
     }
 }

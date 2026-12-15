@@ -9,7 +9,7 @@
 //!   receivers).
 //! - `O(N)` linear scans: `.iter().{any,all,find,rfind,find_map,position,rposition}(..)`,
 //!   `.iter().rev().{find,position,any}(..)`, `.iter_mut()` equivalents, `.scan_for(..)`, and
-//!   `.contains(..)` when the receiver is provably a local `Vec`/`AVec`/`FixedVec`/`VecDeque` or
+//!   `.contains(..)` when the receiver is provably a local `Vec`/`FixedVec`/`VecDeque` or
 //!   unsized slice (`&[T]`) — never flagging `.contains(..)` on `HashSet`/`BTreeSet`/`Map`/
 //!   unknown receivers or small inline array literals `[a, b].iter().any(..)`.
 //!
@@ -82,7 +82,7 @@ fn classify_type_at(text: &str, toks: &[Tok], match_pos: &[u32], mut at: usize) 
         }
         return LocalKind::Other;
     }
-    // Path ending in a known collection type name (e.g. `blaze_own::Vec<..>`, `AVec<'_, T>`, `HashSet<..>`).
+    // Path ending in a known collection type name (e.g. `blaze_own::cap::Vec<T>`, `HashSet<..>`).
     if is_double_colon(toks, at) {
         at += 2;
     }
@@ -374,7 +374,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     /// True when the receiver immediately before `dot_idx` is a local binding provably typed or
-    /// initialized as a `Vec`/`AVec`/`FixedVec`/`VecDeque` or unsized slice `&[T]`.
+    /// initialized as a `Vec`/`FixedVec`/`VecDeque` or unsized slice `&[T]`.
     fn receiver_is_proven_linear_seq(&self, dot_idx: usize, state: &LinearMethods<'u>) -> bool {
         let Some(recv_idx) = dot_idx.checked_sub(1) else { return false };
         let Some(&recv) = self.toks.get(recv_idx) else { return false };

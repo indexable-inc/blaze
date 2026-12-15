@@ -105,12 +105,12 @@ pub struct HostTool<'t> {
 
 impl<'t> HostTool<'t> {
     /// The folders its runtime reads.
-    pub fn read_folders(&self) -> impl Iterator<Item = &'t str> + use<'t> {
+    pub fn read_folders(&self) -> impl Iterator<Item = &'t str> + 't {
         self.reads.split(' ').filter(|r| !r.is_empty())
     }
 
     /// The programs it starts.
-    pub fn run_paths(&self) -> impl Iterator<Item = &'t str> + use<'t> {
+    pub fn run_paths(&self) -> impl Iterator<Item = &'t str> + 't {
         self.runs.split(' ').filter(|r| !r.is_empty())
     }
 
@@ -312,10 +312,10 @@ fn top_level_keys<'t, 'a>(obj: &'t str) -> GuardedVec<'a, &'t str> using alloc: 
                     while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                         j += 1;
                     }
-                    if bytes.get(j) == Some(&b':')
-                        && let Some(key) = obj.get(start..end)
-                    {
-                        keys.push(key);
+                    if bytes.get(j) == Some(&b':') {
+                        if let Some(key) = obj.get(start..end) {
+                            keys.push(key);
+                        }
                     }
                 }
             }

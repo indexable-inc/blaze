@@ -11,7 +11,8 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
@@ -64,25 +65,36 @@ unsafe impl<N: Portable> Portable for Dep<N> {}
 /// One crate in the `#[macro_use]` prelude: its root module and an optional allowlist of macro
 /// names (`None` = bare `#[macro_use]`, every exported macro; `Some(names)` =
 /// `#[macro_use(name1, name2, ...)]`).
-#[derive(Clone, Debug)]
-pub struct MacroUseCrate<'a, N> {
+#[blaze::linear]
+#[derive(PartialEq, Eq, Debug)]
+pub struct MacroUseCrate<N> {
     pub root: ItemKey,
-    pub only: Option<AVec<'a, N>>,
+    pub only: Option<Vec<N>>,
 }
 
-impl<'a, N> MacroUseCrate<'a, N> {
+impl<N> DropWith<Alloc<'_>> for MacroUseCrate<N> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        if let Some(only) = self.only {
+            only.drop_with(alloc);
+        }
+    }
+}
+
+impl<N> MacroUseCrate<N> {
     /// Bare `#[macro_use]`: every exported macro of `root`.
-    pub fn all(root: ItemKey) -> MacroUseCrate<'a, N> {
+    pub fn all(root: ItemKey) -> MacroUseCrate<N> {
         MacroUseCrate { root, only: None }
     }
 
     /// Selective `#[macro_use(names..)]`: only the named exported macros of `root`.
-    pub fn only(root: ItemKey, names: impl IntoIterator<Item = N>) -> MacroUseCrate<'a, N> using alloc: Alloc<'a> {
-        MacroUseCrate { root, only: Some(AVec::from_iter_in(names, alloc)) }
+    pub fn only(root: ItemKey, names: impl IntoIterator<Item = N>) -> MacroUseCrate<N> using alloc: Alloc<'_> {
+        let mut only = LinearGuard::new(Vec::new(), |only: Vec<N>| only.drop_with(alloc));
+        only.extend_from_iter(names);
+        MacroUseCrate { root, only: Some(LinearGuard::dismiss(only)) }
     }
 }
 
-impl<N: AsRef<str>> MacroUseCrate<'_, N> {
+impl<N: AsRef<str>> MacroUseCrate<N> {
     /// Whether this entry admits the macro `name` (under Rust's Unicode canonical equivalence).
     pub fn allows(&self, name: &str) -> bool {
         match &self.only {
@@ -92,77 +104,61 @@ impl<N: AsRef<str>> MacroUseCrate<'_, N> {
     }
 }
 
-impl<'b, N: PartialEq> PartialEq<MacroUseCrate<'b, N>> for MacroUseCrate<'_, N> {
-    fn eq(&self, other: &MacroUseCrate<'b, N>) -> bool {
-        if self.root != other.root {
-            return false;
-        }
-        match (&self.only, &other.only) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a[..] == b[..],
-            _ => false,
-        }
-    }
-}
-
-impl<N: Eq> Eq for MacroUseCrate<'_, N> {}
-
 /// One crate's root record as a working form. [`CrateRootBuilder::write`] writes it as a
 /// [`CrateRoot`] record and [`CrateRootBuilder::from`] reads it back, equal when its lists were
 /// sorted as the record sorts them.
-#[derive(Clone, Debug)]
-pub struct CrateRootBuilder<'a, N> {
+#[blaze::linear]
+#[derive(PartialEq, Debug)]
+pub struct CrateRootBuilder<N> {
     pub head: CrateRootHead,
     /// The extern prelude, sorted by name: the `--extern` crates and the root's `extern crate`
     /// items (`extern crate self as name` too), each to its root module.
-    pub extern_prelude: AVec<'a, (N, ItemKey)>,
+    pub extern_prelude: Vec<(N, ItemKey)>,
     /// Every dependency by name, sorted: what an `extern crate` and a `$crate` resolve against.
-    pub deps: AVec<'a, Dep<N>>,
+    pub deps: Vec<Dep<N>>,
     /// The crates under `#[macro_use] extern crate` (std's or core's injected one included),
     /// each with its optional allowlist, in expanded source order.
-    pub macro_use: AVec<'a, MacroUseCrate<'a, N>>,
+    pub macro_use: Vec<MacroUseCrate<N>>,
     /// The crate's `#[macro_export]` `macro_rules!` written in source (not macro-expanded),
     /// sorted by name: they are bindings of the root's scope, each with its call shapes.
-    pub macro_exports: AVec<'a, (N, ItemKey, MacroShapes)>,
+    pub macro_exports: Vec<(N, ItemKey, MacroShapes)>,
     /// The tool names (`rustfmt`, `clippy`, `register_tool`'s), sorted: an attribute path
     /// beginning with one is inert.
-    pub tools: AVec<'a, N>,
+    pub tools: Vec<N>,
     /// The toolchain's built-in attribute names (`inline`, `test`, `derive`, ...), sorted:
     /// a one-segment attribute naming one is inert, and an attribute macro of a nearer scope
     /// shadowing one is ambiguous (rustc's built-in attribute scope).
-    pub builtin_attrs: AVec<'a, N>,
+    pub builtin_attrs: Vec<N>,
     /// The language features the root turns on (`#![feature(default_field_values)]`), sorted:
     /// what a gate of the crate's code reads (front2's `field_default_allowed`).
-    pub features: AVec<'a, N>,
+    pub features: Vec<N>,
 }
 
-impl<'a, N> CrateRootBuilder<'a, N> {
-    /// A crate of `head` with empty lists.
-    pub fn new_in(head: CrateRootHead, alloc: Alloc<'a>) -> CrateRootBuilder<'a, N> {
-        CrateRootBuilder {
-            head,
-            extern_prelude: AVec::new_in(alloc),
-            deps: AVec::new_in(alloc),
-            macro_use: AVec::new_in(alloc),
-            macro_exports: AVec::new_in(alloc),
-            tools: AVec::new_in(alloc),
-            builtin_attrs: AVec::new_in(alloc),
-            features: AVec::new_in(alloc),
-        }
+impl<N> DropWith<Alloc<'_>> for CrateRootBuilder<N> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.extern_prelude.drop_with(alloc);
+        self.deps.drop_with(alloc);
+        self.macro_use.drop_with_each(alloc, alloc);
+        self.macro_exports.drop_with(alloc);
+        self.tools.drop_with(alloc);
+        self.builtin_attrs.drop_with(alloc);
+        self.features.drop_with(alloc);
     }
 }
 
-impl<'b, N: PartialEq> PartialEq<CrateRootBuilder<'b, N>> for CrateRootBuilder<'_, N> {
-    fn eq(&self, other: &CrateRootBuilder<'b, N>) -> bool {
-        self.head == other.head
-            && self.extern_prelude[..] == other.extern_prelude[..]
-            && self.deps[..] == other.deps[..]
-            && self.macro_use.len() == other.macro_use.len()
-            && self.macro_use.iter().zip(other.macro_use.iter()).all(|(a, b)| a == b)
-            && self.macro_exports[..] == other.macro_exports[..]
-            && self.tools[..] == other.tools[..]
-            && self.builtin_attrs[..] == other.builtin_attrs[..]
-            && self.features[..] == other.features[..]
+impl<N> CrateRootBuilder<N> {
+    /// A crate of `head` with empty lists.
+    pub fn new(head: CrateRootHead) -> CrateRootBuilder<N> {
+        CrateRootBuilder {
+            head,
+            extern_prelude: Vec::new(),
+            deps: Vec::new(),
+            macro_use: Vec::new(),
+            macro_exports: Vec::new(),
+            tools: Vec::new(),
+            builtin_attrs: Vec::new(),
+            features: Vec::new(),
+        }
     }
 }
 
@@ -258,7 +254,7 @@ fn sorted_order<'b, T>(
     Ok(order)
 }
 
-impl<N: AsRef<str>> CrateRootBuilder<'_, N> {
+impl<N: AsRef<str>> CrateRootBuilder<N> {
     /// The [`CrateRoot`] record of this crate, in `alloc`. Two names of the extern prelude or
     /// of the dependencies that name different crates are refused; an exact repeat is kept once.
     pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
@@ -373,22 +369,22 @@ impl<N: AsRef<str>> CrateRootBuilder<'_, N> {
     }
 }
 
-impl<'a, 'b> CrateRootBuilder<'b, &'a str> {
+impl<'a> CrateRootBuilder<&'a str> {
     /// The working form of a [`CrateRoot`] record, its names borrowed from the record, in
     /// `alloc`.
-    pub fn from(view: &CrateRootView<'a>, alloc: Alloc<'b>) -> CrateRootBuilder<'b, &'a str> {
-        let mut out = CrateRootBuilder::new_in(view.head(), alloc);
-        out.extern_prelude.extend(view.externs());
-        out.deps.extend(view.deps());
-        out.macro_use.extend(view.macro_use_entries().map(|(root, only)| match only {
+    pub fn from(view: &CrateRootView<'a>) -> CrateRootBuilder<&'a str> using alloc: Alloc<'_> {
+        let mut out = LinearGuard::new(CrateRootBuilder::new(view.head()), |builder| builder.drop_with(alloc));
+        out.extern_prelude.extend_from_iter(view.externs());
+        out.deps.extend_from_iter(view.deps());
+        out.macro_use.extend_from_iter(view.macro_use_entries().map(|(root, only)| match only {
             Some(list) => with alloc = alloc { MacroUseCrate::only(root, list.iter()) },
             None => MacroUseCrate::all(root),
         }));
-        out.macro_exports.extend(view.macro_exports());
-        out.tools.extend(view.tools());
-        out.builtin_attrs.extend(view.builtin_attrs());
-        out.features.extend(view.features());
-        out
+        out.macro_exports.extend_from_iter(view.macro_exports());
+        out.tools.extend_from_iter(view.tools());
+        out.builtin_attrs.extend_from_iter(view.builtin_attrs());
+        out.features.extend_from_iter(view.features());
+        LinearGuard::dismiss(out)
     }
 }
 
@@ -495,7 +491,7 @@ impl<'a> CrateRootView<'a> {
     }
 
     /// The extern prelude, by name.
-    pub fn externs(&self) -> impl ExactSizeIterator<Item = (&'a str, ItemKey)> + use<'a> {
+    pub fn externs(&self) -> impl ExactSizeIterator<Item = (&'a str, ItemKey)> + 'a {
         named_of(self.strings, self.externs)
     }
 
@@ -507,7 +503,7 @@ impl<'a> CrateRootView<'a> {
     }
 
     /// Every dependency, by name.
-    pub fn deps(&self) -> impl ExactSizeIterator<Item = Dep<&'a str>> + use<'a> {
+    pub fn deps(&self) -> impl ExactSizeIterator<Item = Dep<&'a str>> + 'a {
         let strings = self.strings;
         self.deps.iter().map(move |row| Dep {
             name: text_of(strings, row.name),
@@ -517,13 +513,13 @@ impl<'a> CrateRootView<'a> {
     }
 
     /// The `#[macro_use]` prelude's crates' root modules, in order.
-    pub fn macro_use(&self) -> impl ExactSizeIterator<Item = ItemKey> + use<'a> {
+    pub fn macro_use(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'a {
         self.macro_use.iter().map(|row| ItemKey(row.root))
     }
 
     /// The `#[macro_use]` prelude's entries in order: each crate's root module and optional
     /// selective allowlist (`None` = bare `#[macro_use]`, all exported macros).
-    pub fn macro_use_entries(&self) -> impl ExactSizeIterator<Item = (ItemKey, Option<NameListView<'a>>)> + use<'a> {
+    pub fn macro_use_entries(&self) -> impl ExactSizeIterator<Item = (ItemKey, Option<NameListView<'a>>)> + 'a {
         let (names, strings) = (self.macro_use_names, self.strings);
         self.macro_use.iter().map(move |row| {
             let only = (!row.all).then(|| {
@@ -535,25 +531,25 @@ impl<'a> CrateRootView<'a> {
     }
 
     /// The `#[macro_export]` macros written in source, by name.
-    pub fn macro_exports(&self) -> impl ExactSizeIterator<Item = (&'a str, ItemKey, MacroShapes)> + use<'a> {
+    pub fn macro_exports(&self) -> impl ExactSizeIterator<Item = (&'a str, ItemKey, MacroShapes)> + 'a {
         let strings = self.strings;
         self.macro_exports.iter().map(move |row| (text_of(strings, row.name), ItemKey(row.key), row.shapes))
     }
 
     /// The tool names, sorted.
-    pub fn tools(&self) -> impl ExactSizeIterator<Item = &'a str> + use<'a> {
+    pub fn tools(&self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
         let strings = self.strings;
         self.tools.iter().map(move |text| text_of(strings, *text))
     }
 
     /// The built-in attribute names, sorted.
-    pub fn builtin_attrs(&self) -> impl ExactSizeIterator<Item = &'a str> + use<'a> {
+    pub fn builtin_attrs(&self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
         let strings = self.strings;
         self.builtin_attrs.iter().map(move |text| text_of(strings, *text))
     }
 
     /// The language features the root turns on, sorted.
-    pub fn features(&self) -> impl ExactSizeIterator<Item = &'a str> + use<'a> {
+    pub fn features(&self) -> impl ExactSizeIterator<Item = &'a str> + 'a {
         let strings = self.strings;
         self.features.iter().map(move |text| text_of(strings, *text))
     }
@@ -566,6 +562,6 @@ impl<'a> CrateRootView<'a> {
     }
 }
 
-fn named_of<'a>(strings: &'a str, rows: &'a [NamedKeyRow]) -> impl ExactSizeIterator<Item = (&'a str, ItemKey)> + use<'a> {
+fn named_of<'a>(strings: &'a str, rows: &'a [NamedKeyRow]) -> impl ExactSizeIterator<Item = (&'a str, ItemKey)> + 'a {
     rows.iter().map(move |row| (text_of(strings, row.name), ItemKey(row.key)))
 }

@@ -8,7 +8,7 @@
 //! (length 0), so small crates and sparse fields pay zero bytes.
 
 use blaze_columns::enc::{EncError, IdView, IntPolicy, IntView, encode_ids, encode_ints};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 use blaze_surface::RecordBytes;
 
 use super::{ItemsRecordError, u32_of};
@@ -65,7 +65,7 @@ pub(super) fn encode_opt_u64(
     default: u64,
     what: &'static str,
     alloc: Alloc<'_>,
-    scratch: &mut AVec<'_, u8>,
+    scratch: &mut blaze_own::Vec<u8, Alloc<'_>>,
     out: &mut RecordBytes<'_>,
 ) -> Result<u32, ItemsRecordError> {
     if values.iter().all(|&v| v == default) {
@@ -83,7 +83,7 @@ pub(super) fn encode_opt_id(
     rows: &[[u8; 32]],
     what: &'static str,
     alloc: Alloc<'_>,
-    scratch: &mut AVec<'_, u8>,
+    scratch: &mut blaze_own::Vec<u8, Alloc<'_>>,
     out: &mut RecordBytes<'_>,
 ) -> Result<u32, ItemsRecordError> {
     if rows.iter().all(|r| *r == ZERO_ID) {
