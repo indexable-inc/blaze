@@ -25,6 +25,7 @@ use core::cell::RefCell;
 
 use blaze_drive::{Input, Key, Name};
 use blaze_core::SharedSet;
+use blaze_core::wait::{Deadline, Monotonic, WaitError, Waited, wait_shared};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::source::{Load, LoadedExpansion};
 use blaze_own::{Alloc, Bump, SharedAlloc, Vec};
@@ -252,34 +253,34 @@ pub(crate) struct Unopened {
     pub(crate) package: &'static str,
 }
 
-/// Toolchain crate names that may declare `#[lang]` items or incoherent inherent impls
-/// (`#![rustc_coherence_is_core]` / `#[rustc_allow_incoherent_impl]`), matching
-/// `blaze-ladder/src/front2/source.rs` (`Records::name_lang_crates`) and `personality.rs`.
+/// Pure support crates in the pinned toolchain. Avoid eagerly opening their
+/// CrateScope records (~29 MB). Unknown providers must remain visible, and
+/// an ordinary library with one of these names is never a toolchain row.
 fn is_lang_crate_name(name: &str) -> bool {
-    matches!(name, "core" | "alloc" | "std" | "bstd" | "blaze_std" | "panic_unwind" | "panic_abort")
+    !matches!(name,
+        "libc" | "gimli" | "object" | "addr2line" | "hashbrown" | "miniz_oxide"
+        | "adler2" | "memchr" | "rustc_demangle" | "cfg_if" | "unwind" | "std_detect"
+        | "rustc_std_workspace_core" | "rustc_std_workspace_alloc" | "rustc_std_workspace_std"
+        | "compiler_builtins" | "test" | "proc_macro"
+    )
 }
 
-/// Selects lang-item crates from `checked.lang_places()` for checking, running and testing.
-/// Always keeps the owner (place 0), every sysroot slot of `list`, and crates matching
-/// [`is_lang_crate_name`]. Excludes pure-dependency toolchain crates (`libc`, `gimli`, `object`,
-/// `addr2line`, `hashbrown`, `miniz_oxide`, `adler2`, `memchr`, `rustc_demangle`, `cfg_if`,
-/// `unwind`, `std_detect`, `rustc_std_workspace_*`, `compiler_builtins`, `test`) so
-/// `Records::name_lang_crates` and `Index::from_source` never eagerly open ~15 unused toolchain
-/// `CrateScope` records (~29 MB) on every edit.
+/// Preserve the scope's owner and world order. Only prune known toolchain
+/// support crates outside the sysroot slots.
 pub(crate) fn lang_places_of(
     checked: &blaze_world::check_scope::CheckScope<'_>,
-    list: &blaze_world::crate_list::CrateList<'static>,
+    list: &impl blaze_world::crate_list::CrateGraph<'static>,
     mut emit: impl FnMut(usize),
 ) {
-    use blaze_world::crate_list::CrateGraph;
-    let sysroot = CrateGraph::sysroot(list);
+    use blaze_world::check_scope::Seen;
+    let sysroot = list.sysroot();
     let readers = checked.readers();
     for place in checked.lang_places() {
-        let keep = place == 0
-            || readers.get(place).is_some_and(|&(world_at, _)| {
-                sysroot.contains(&Some(world_at)) || is_lang_crate_name(CrateGraph::name(list, world_at))
-            });
-        if keep {
+        let (at, seen) = readers[place];
+        if !matches!(seen, Seen::Linked { toolchain: true })
+            || sysroot.contains(&Some(at))
+            || is_lang_crate_name(list.name(at))
+        {
             emit(place);
         }
     }
@@ -436,40 +437,41 @@ pub(crate) fn pack_payload(bytes: &[u8], key: Key, file: u32, text_digest: Conte
     Ok((view.out, view.payload))
 }
 
-const SLOT_EMPTY: u8 = 0;
-const SLOT_IN_FLIGHT: u8 = 1;
-const SLOT_READY: u8 = 2;
+const SLOT_EMPTY: u64 = 0;
+const SLOT_IN_FLIGHT: u64 = 1;
+const SLOT_READY: u64 = 2;
+// wait_shared compares the low 32 bits of the aligned AtomicU64.
+const SLOT_CONTENDED: u64 = 3;
 
-/// Bounded maximum wait for a single concurrent pack `FileItems` outline (Rule 18).
 const PACK_OUTLINE_WAIT_LIMIT: core::time::Duration = core::time::Duration::from_secs(60);
-/// Initial sleep slice after brief spin backoff; doubles up to `PACK_OUTLINE_MAX_SLICE`.
-const PACK_OUTLINE_INIT_SLICE: core::time::Duration = core::time::Duration::from_micros(50);
-const PACK_OUTLINE_MAX_SLICE: core::time::Duration = core::time::Duration::from_millis(1);
+const CANCEL_INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
 
 /// Fixed power-of-two bucket count for [`SharedPackOutlines`]'s lock-free prefix trees.
 const PACK_OUTLINE_BUCKETS: usize = 512;
 
-struct BstdClock<'a>(&'a bstd::clock::Clock);
-
-impl blaze_core::wait::Clock for BstdClock<'_> {
-    fn now(&self) -> core::time::Duration {
-        self.0.now().since_start()
-    }
-}
-
-/// RAII claim guard for [`SingleflightSlot`]: if the singleflight builder returns an error,
-/// returns an uncached mismatched view, or panics during unwind (Rule 20), restores `SLOT_EMPTY`
-/// with `Release` ordering so waiting workers never hang or observe poisoned state.
+/// Only the builder releases the slot. Consume the waiter mark and publish the
+/// outcome in one operation, including on uncached returns, errors and unwind.
 struct InFlightGuard<'a> {
-    state: &'a core::sync::atomic::AtomicU8,
+    state: &'a core::sync::atomic::AtomicU64,
     published: bool,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        if !self.published {
-            self.state.store(SLOT_EMPTY, core::sync::atomic::Ordering::Release);
-        }
+        release_slot(self.state, self.published, blaze_core::wait::wake_shared);
+    }
+}
+
+fn release_slot(
+    state: &core::sync::atomic::AtomicU64,
+    published: bool,
+    wake_all: impl FnOnce(&core::sync::atomic::AtomicU64),
+) {
+    let next = if published { SLOT_READY } else { SLOT_EMPTY };
+    // The swap reads the immediately preceding modification of the same word.
+    // No separate waiter-count load can race the registration CAS.
+    if state.swap(next, core::sync::atomic::Ordering::Release) == SLOT_CONTENDED {
+        wake_all(state);
     }
 }
 
@@ -483,56 +485,63 @@ enum SlotGot<'s, T, U> {
     Uncached(U),
 }
 
-/// Waits while `state == SLOT_IN_FLIGHT`, bounded by caller cancellation/deadline and
-/// [`PACK_OUTLINE_WAIT_LIMIT`] on `clock` (or [`bstd::sync::SpinWait::until`] when no clock is
-/// supplied). Returns `false` if stopped or timed out (Rule 18).
+/// Register before parking. If completion wins the CAS, recheck the slot.
+/// If it wins after registration the kernel either sees the changed word or
+/// wakes us. Even if a later builder's waiters restore CONTENDED before
+/// we park, that builder must consume the same mark and broadcast again.
 fn wait_slot_in_flight(
     what: &'static str,
-    state: &core::sync::atomic::AtomicU8,
+    state: &core::sync::atomic::AtomicU64,
     clock: Option<&bstd::clock::Clock>,
-    stopped: impl Fn() -> bool,
+    budget: &mut Option<(Monotonic, Option<Deadline>)>,
+    stopped: Option<&dyn Fn() -> bool>,
+    mut park: impl FnMut(&'static str, &core::sync::atomic::AtomicU64, u32, Deadline, &Monotonic) -> Result<Waited<()>, WaitError>,
 ) -> bool {
-    use core::sync::atomic::Ordering;
+    use blaze_core::wait::Clock;
+    use core::sync::atomic::Ordering::Acquire;
+
+    // Start once on contention. A failed builder can leave EMPTY only briefly
+    // before another worker claims it. Losing that race cannot renew the wait.
+    // A simulated caller clock may stand still while the real worker is parked.
+    let (wall, end) = *budget.get_or_insert_with(|| {
+        (Monotonic::new(), clock.map(|c| Deadline::after(c.now().since_start(), PACK_OUTLINE_WAIT_LIMIT)))
+    });
+    let limit = Deadline::at(PACK_OUTLINE_WAIT_LIMIT);
+    let caller = clock.zip(end);
     let mut spin = bstd::sync::SpinWait::new();
-    while state.load(Ordering::Acquire) == SLOT_IN_FLIGHT {
-        if stopped() {
+    while state.load(Acquire) == SLOT_IN_FLIGHT && spin.pause() {}
+    loop {
+        let now = wall.now();
+        if limit.passed(now) || stopped.is_some_and(|check| check())
+            || caller.is_some_and(|(c, end)| end.passed(c.now().since_start()))
+        {
             return false;
         }
-        if !spin.spin() {
-            break;
+        match state.load(Acquire) {
+            SLOT_EMPTY | SLOT_READY => return true,
+            SLOT_IN_FLIGHT => {
+                if state.compare_exchange(SLOT_IN_FLIGHT, SLOT_CONTENDED, Acquire, Acquire).is_err() {
+                    continue;
+                }
+            }
+            SLOT_CONTENDED => {}
+            invalid => panic!("{what}: invalid singleflight state {invalid}"),
+        }
+        let until = if stopped.is_some() || caller.is_some() {
+            Deadline::at(now.saturating_add(CANCEL_INTERVAL).min(limit.get()))
+        } else {
+            limit
+        };
+        let expected = u32::try_from(SLOT_CONTENDED).expect("slot state fits the wait word");
+        match park(what, state, expected, until, &wall) {
+            Ok(Waited::Deadline) if until == limit => return false,
+            Ok(Waited::Ready(()) | Waited::Deadline) => {}
+            Err(why) => panic!("{what}: singleflight park failed: {why}"),
         }
     }
-    if state.load(Ordering::Acquire) != SLOT_IN_FLIGHT {
-        return true;
-    }
-    if let Some(clock) = clock {
-        let bstd_clock = BstdClock(clock);
-        let start = clock.now().since_start();
-        let total_deadline = start.saturating_add(PACK_OUTLINE_WAIT_LIMIT);
-        let mut slice = PACK_OUTLINE_INIT_SLICE;
-        while state.load(Ordering::Acquire) == SLOT_IN_FLIGHT {
-            if stopped() {
-                return false;
-            }
-            let now = clock.now().since_start();
-            if now >= total_deadline {
-                return false;
-            }
-            let until = now.saturating_add(slice).min(total_deadline);
-            if blaze_core::wait::sleep_until(what, blaze_core::wait::Deadline::at(until), &bstd_clock).is_err() {
-                return false;
-            }
-            slice = slice.saturating_mul(2).min(PACK_OUTLINE_MAX_SLICE);
-        }
-        return true;
-    }
-    bstd::sync::SpinWait::until(what, || {
-        state.load(Ordering::Acquire) != SLOT_IN_FLIGHT || stopped()
-    });
-    !stopped()
 }
 
-/// Single-slot singleflight cell built on [`bstd::sync::PublishOnce`] + atomic `EMPTY`/`IN_FLIGHT`/`READY`
+/// Single-slot singleflight cell built on [`bstd::sync::PublishOnce`] + atomic `EMPTY`/`IN_FLIGHT`/`CONTENDED`/`READY`
 /// state machine:
 /// - Published fast path: one `Acquire` load (`PublishOnce::get`), zero locks, zero syscalls.
 /// - Cold miss: strictly one worker claims `EMPTY -> IN_FLIGHT` while peers wait boundedly.
@@ -540,14 +549,14 @@ fn wait_slot_in_flight(
 ///   error with zero poisoning.
 struct SingleflightSlot<T> {
     value: bstd::sync::PublishOnce<T>,
-    state: core::sync::atomic::AtomicU8,
+    state: core::sync::atomic::AtomicU64,
 }
 
 impl<T> SingleflightSlot<T> {
     const fn new() -> Self {
         Self {
             value: bstd::sync::PublishOnce::new(),
-            state: core::sync::atomic::AtomicU8::new(SLOT_EMPTY),
+            state: core::sync::atomic::AtomicU64::new(SLOT_EMPTY),
         }
     }
 
@@ -562,6 +571,7 @@ impl<T> SingleflightSlot<T> {
             return v;
         }
         let mut make = Some(make);
+        let mut budget = None;
         loop {
             if let Some(v) = self.value.get() {
                 return v;
@@ -571,13 +581,11 @@ impl<T> SingleflightSlot<T> {
                     let mut guard = InFlightGuard { state: &self.state, published: false };
                     if let Some(v) = self.value.get() {
                         guard.published = true;
-                        self.state.store(SLOT_READY, Ordering::Release);
                         return v;
                     }
                     if let Some(f) = make.take() {
                         assert!(self.value.set(f()).is_ok(), "{what}: singleflight slot was already published");
                         guard.published = true;
-                        self.state.store(SLOT_READY, Ordering::Release);
                     }
                     if let Some(v) = self.value.get() {
                         return v;
@@ -585,7 +593,7 @@ impl<T> SingleflightSlot<T> {
                 }
                 Err(SLOT_READY) => {}
                 Err(_) => {
-                    assert!(wait_slot_in_flight(what, &self.state, clock, || false), "{what}: singleflight wait timed out");
+                    assert!(wait_slot_in_flight(what, &self.state, clock, &mut budget, None, wait_shared), "{what}: singleflight wait timed out");
                 }
             }
         }
@@ -595,7 +603,7 @@ impl<T> SingleflightSlot<T> {
         &'s self,
         what: &'static str,
         clock: Option<&bstd::clock::Clock>,
-        stopped: impl Fn() -> bool,
+        stopped: Option<&dyn Fn() -> bool>,
         make: impl FnOnce() -> Result<SlotBuild<T, U>, E>,
         on_timeout: impl Fn() -> E,
     ) -> Result<SlotGot<'s, T, U>, E> {
@@ -604,7 +612,11 @@ impl<T> SingleflightSlot<T> {
             return Ok(SlotGot::Cached(v));
         }
         let mut make = Some(make);
+        let mut budget = None;
         loop {
+            if stopped.is_some_and(|check| check()) {
+                return Err(on_timeout());
+            }
             if let Some(v) = self.value.get() {
                 return Ok(SlotGot::Cached(v));
             }
@@ -613,7 +625,6 @@ impl<T> SingleflightSlot<T> {
                     let mut guard = InFlightGuard { state: &self.state, published: false };
                     if let Some(v) = self.value.get() {
                         guard.published = true;
-                        self.state.store(SLOT_READY, Ordering::Release);
                         return Ok(SlotGot::Cached(v));
                     }
                     let Some(f) = make.take() else {
@@ -626,14 +637,13 @@ impl<T> SingleflightSlot<T> {
                                 return Err(on_timeout());
                             }
                             guard.published = true;
-                            self.state.store(SLOT_READY, Ordering::Release);
                             return self.value.get().map(SlotGot::Cached).ok_or_else(on_timeout);
                         }
                     }
                 }
                 Err(SLOT_READY) => {}
                 Err(_) => {
-                    if !wait_slot_in_flight(what, &self.state, clock, &stopped) {
+                    if !wait_slot_in_flight(what, &self.state, clock, &mut budget, stopped, wait_shared) {
                         return Err(on_timeout());
                     }
                 }
@@ -1043,7 +1053,7 @@ impl SharedPackOutlines {
                     }
                     let hit = file.checked(bytes)?;
                     node.slot.get_or_try_make(
-                        "pack_file_items.snapshot", None, || bound.check().is_err(),
+                        "pack_file_items.snapshot", None, Some(&|| bound.check().is_err()),
                         || Ok(self.publish::<()>(Some(world_at), hit)),
                         || file.unavailable("pack snapshot publication stopped"),
                     )?;
@@ -1073,7 +1083,7 @@ impl SharedPackOutlines {
                     let file = *file;
                     *result = bound.check().map_err(|why| file.stopped(why)).and_then(|()| {
                         node.slot.get_or_try_make(
-                            "pack_file_items.cold", None, || bound.check().is_err(),
+                            "pack_file_items.cold", None, Some(&|| bound.check().is_err()),
                             || self.outline(Some(world_at), file, |found, _| {
                                 if *demanded {
                                     return Err(ItemsRecordError::Stale {
@@ -1277,7 +1287,7 @@ impl SharedPackOutlines {
         let got = node.slot.get_or_try_make(
             "pack_file_items.singleflight",
             clock,
-            stopped,
+            if bound.is_some() { Some(&stopped) } else { None },
             || {
                 let digest = known_digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
                 let request = PackFile::new(file, edition, text, digest, expected_surface);
@@ -2150,10 +2160,11 @@ impl SharedExpansionCache {
             return Ok(Some(arc.as_record()));
         }
         let shared = self.heap.shared();
+        let stopped = || cx.is_some_and(|cx| cx.check().is_err());
         let got = node.slot.get_or_try_make(
             "expansion_cache.singleflight",
             self.clock,
-            || cx.is_some_and(|cx| cx.check().is_err()),
+            if cx.is_some() { Some(&stopped) } else { None },
             || {
                 blaze_mem::frame::task(blaze_mem::Tag::Expand, |scratch| {
                     let erased = blaze_own::Erased::new(scratch);
@@ -3297,8 +3308,46 @@ mod tests {
     }
 
     #[test]
+    fn linked_drop_with_reaches_the_lang_index() {
+        // The library deliberately shares a name with an excluded toolchain support crate.
+        struct Graph;
+        impl blaze_world::crate_list::CrateGraph<'static> for Graph {
+            fn len(&self) -> usize { 2 }
+            fn name(&self, at: usize) -> &'static str { ["app", "libc"][at] }
+            fn side(&self, _: usize) -> blaze_world::Side { blaze_world::Side::Target }
+            fn proc_macro(&self, _: usize) -> bool { false }
+            fn toolchain(&self, _: usize) -> bool { false }
+            fn refused(&self, _: usize) -> bool { false }
+            fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+                (at == 0).then_some(1).into_iter()
+            }
+            fn sysroot(&self) -> [Option<usize>; 5] { [None; 5] }
+        }
+        struct Sources;
+        impl<'a> SourceTexts<'a> for Sources {
+            fn read(&self, _: usize, path: &str) -> Option<&'a str> {
+                match path {
+                    "/0/app/lib.rs" => Some("#![no_core]\n"),
+                    "/1/lib/lib.rs" => Some("#![no_core]\n#[blaze::drop_with] pub trait DropWith<C> {}"),
+                    _ => None,
+                }
+            }
+        }
+        let inputs = [input("app", "/0/app/lib.rs", &[("libc", 1)]), input("libc", "/1/lib/lib.rs", &[])];
+        let bump = blaze_own::testing::bump();
+        let names = blaze_scope::resolve::resolve_crates(&inputs, Sysroot::default(), &Sources, &blaze_scope::task::Serial, bump)
+            .expect("linked names");
+        let scope = blaze_world::check_scope::check_scope_in(&Graph, 0, true, bump.alloc()).expect("scope");
+        let mut places = Vec::with_capacity_in(inputs.len(), bump);
+        lang_places_of(&scope, &Graph, |place| places.push(place));
+        assert_eq!(places.as_slice(), &[0, 1]);
+        let index = blaze_ladder::front2::index::Index::from_source_in(&names, places.as_slice(), bump.alloc()).expect("lang index");
+        assert!(index.lang("blaze_drop_with").is_some());
+    }
+
+    #[test]
     fn lang_crate_filter_keeps_sysroot_and_skips_pure_toolchain_deps() {
-        for keep in ["core", "alloc", "std", "bstd", "blaze_std", "panic_unwind", "panic_abort"] {
+        for keep in ["core", "alloc", "std", "bstd", "blaze_std", "blaze_own", "panic_unwind", "panic_abort"] {
             assert!(is_lang_crate_name(keep), "`{keep}` must be kept as a lang/incoherent crate");
         }
         for skip in [
@@ -3775,6 +3824,106 @@ mod tests {
         assert_eq!(pending.pins.len(), 2);
     }
 
+    #[test]
+    fn singleflight_cancellation_and_deadline_leave_the_builder_in_charge() {
+        use core::cell::Cell;
+        use core::sync::atomic::{AtomicU64, Ordering};
+        let state = AtomicU64::new(SLOT_IN_FLIGHT);
+        let cancelled = Cell::new(false);
+        let stopped = || cancelled.get();
+        assert!(!wait_slot_in_flight("cancelled", &state, None, &mut None, Some(&stopped), |_, _, _, _, _| {
+            cancelled.set(true);
+            Ok(Waited::Deadline)
+        }));
+        assert!(!wait_slot_in_flight("expired", &state, None, &mut None, None, |_, _, _, _, _| Ok(Waited::Deadline)));
+        assert_eq!(state.load(Ordering::Acquire), SLOT_CONTENDED);
+        drop(InFlightGuard { state: &state, published: false });
+        assert_eq!(state.load(Ordering::Acquire), SLOT_EMPTY);
+        let slot = SingleflightSlot::<u32>::new();
+        let got = slot.get_or_try_make::<(), _>("cancelled retry", None, Some(&stopped),
+            || panic!("cancelled waiter became builder"), || "stopped");
+        assert!(matches!(got, Err("stopped")));
+
+        let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
+        let clock = io.need_clock().expect("clock");
+        let mut expired = Some((Monotonic::new(), Some(Deadline::PASSED)));
+        state.store(SLOT_IN_FLIGHT, Ordering::Release);
+        assert!(!wait_slot_in_flight("reclaimed", &state, Some(&clock), &mut expired, None,
+            |_, _, _, _, _| panic!("another builder renewed the wait")));
+    }
+
+    #[test]
+    fn singleflight_wakes_parked_peers_and_rechecks_a_late_park() {
+        use core::sync::atomic::{AtomicU64, Ordering::Acquire};
+        use blaze_sim::{Broke, Config};
+        // Model the kernel queue at the compare-and-park boundary. No thread
+        // has to reach a barrier before another thread can finish the test.
+        blaze_sim::control(Config::cases(32), false, true, "stranded peer", |tape, wake_one| {
+            let state = AtomicU64::new(SLOT_IN_FLIGHT);
+            let published = tape.below(2, "publish or abandon") == 1;
+            let mut spurious = tape.below(5, "early wakes");
+            let mut parked = 2 + tape.below(7, "already parked peers");
+            let mut released = false;
+            let done = wait_slot_in_flight("late park", &state, None, &mut None, None, |_, word, expected, _, _| {
+                assert_eq!(word.load(Acquire), SLOT_CONTENDED);
+                assert_eq!(u64::from(expected), SLOT_CONTENDED);
+                if spurious > 0 {
+                    spurious -= 1;
+                } else {
+                    release_slot(word, published, |at| {
+                        assert!(core::ptr::eq(at, word));
+                        parked = if wake_one { parked - 1 } else { 0 };
+                    });
+                    released = true;
+                    // The last peer reaches the kernel after the broadcast.
+                    assert_ne!(word.load(Acquire), u64::from(expected));
+                }
+                Ok(Waited::Ready(()))
+            });
+            assert!(done && released);
+            assert_eq!(state.load(Acquire), if published { SLOT_READY } else { SLOT_EMPTY });
+            if parked != 0 {
+                return Err(Broke::Oracle("stranded peer".into()));
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn singleflight_retries_after_error_or_uncached_return() {
+        use core::sync::atomic::Ordering::Acquire;
+        for (case, result) in [(0, Err("error")), (1, Ok(SlotBuild::Uncached(()))), (2, Ok(SlotBuild::Publish(7)))] {
+            let slot = SingleflightSlot::new();
+            let got = slot.get_or_try_make("builder", None, None, || {
+                assert!(!wait_slot_in_flight("peer", &slot.state, None, &mut None, None, |_, _, _, _, _| Ok(Waited::Deadline)));
+                assert_eq!(slot.state.load(Acquire), SLOT_CONTENDED);
+                result
+            }, || "timeout");
+            assert!(matches!((case, got),
+                (0, Err("error")) | (1, Ok(SlotGot::Uncached(()))) | (2, Ok(SlotGot::Cached(&7)))
+            ));
+            let expected = if case == 2 { 7 } else { 9 };
+            assert_eq!(*slot.get_or_init("retry", None, || 9), expected);
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn singleflight_unwind_releases_a_contended_slot() {
+        use core::sync::atomic::Ordering::Acquire;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let slot = SingleflightSlot::<u32>::new();
+        let mut contended = false;
+        let result = catch_unwind(AssertUnwindSafe(|| slot.get_or_init("panic", None, || {
+            let done = wait_slot_in_flight("peer", &slot.state, None, &mut None, None, |_, _, _, _, _| Ok(Waited::Deadline));
+            contended = !done && slot.state.load(Acquire) == SLOT_CONTENDED;
+            panic!("builder unwind")
+        })));
+        assert!(contended && result.is_err());
+        assert_eq!(slot.state.load(Acquire), SLOT_EMPTY);
+        assert_eq!(*slot.get_or_init("retry", None, || 9), 9);
+    }
+
     /// Singleflight concurrency proof (Wave 5-L2): 8 threads racing on the exact same cold pack
     /// file outline it **exactly once** (`outlines == 1`), all 8 receive identical `FileItemsView`
     /// bytes, and a second stage's `ScopeRecords` sharing the same `SharedPackOutlines` reuses
@@ -3915,6 +4064,7 @@ mod tests {
     /// Panic-safety proof (Rule 20): if the singleflight owner panics while outlining a cold pack
     /// file, `InFlightGuard` releases `SLOT_IN_FLIGHT -> SLOT_EMPTY` on unwind so no waiter hangs
     /// and subsequent callers cleanly claim, outline once, and succeed without poisoning.
+    #[cfg(panic = "unwind")]
     #[test]
     fn cached_pack_file_items_singleflight_recovers_after_outliner_panic() {
         use core::sync::atomic::{AtomicUsize, Ordering};

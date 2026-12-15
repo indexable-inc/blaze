@@ -51,10 +51,10 @@
 //! - Build scripts are no owners: the world holds no crate of a build script or of its
 //!   build-dependencies (lib.rs: "Build scripts are not crates of the names set"), so neither
 //!   reaches this rule. Owed, stated: `blaze check` does not check a `build.rs` yet.
-//! - The lang crates (the crates whose `#[lang]` rows the owner's table files): the owner, and,
-//!   unless it is `#![no_core]`, every TOOLCHAIN crate of the check side it sees, chosen by id
-//!   and side, never by a name both sides share. So the two sides' cores never meet in one lang
-//!   table, nor their impls in one impl table: before, the owner's set followed `mac` into the
+//! - The lang table sees the owner and all linked crates, except that `#![no_core]` excludes
+//!   toolchain rows. Crates are selected by id and side, never by a name both sides share.
+//!   So the two sides' cores never meet in one lang table, nor their impls in one impl table.
+//!   Before, the owner's set followed `mac` into the
 //!   macro side and chose lang crates by name ("the lang item `AsyncGenFinished` is declared
 //!   twice: .. (crate 4 of the records)", pm-small, 2026-11-16 19:51).
 //!
@@ -68,11 +68,6 @@
 //! under units/macro_side.rs `SIDE_DOMAIN`): the file's one body task checks each owner in its
 //! own scope (blaze-cli body_types.rs `prepare`, every crate whose root reaches the file), and
 //! its read list names each owner's `CrateScope` by that key, so the side is in what it reads.
-//!
-//! Owed, stated: the lang rows of a non-toolchain crate the owner links (a library's
-//! `#[global_allocator]` or `#[panic_handler]`) are not filed on the records path; the names
-//! path files every linked crate's (front2 linked.rs). Filing them here opens every seen
-//! crate's items record per owner, which the lazy records path avoids today.
 
 use core::ops::{Deref, DerefMut};
 
@@ -116,7 +111,7 @@ pub enum Seen {
     /// The owner itself: its items, impls and lang rows are its program's.
     Owner,
     /// A crate the owner links on its side: its items and impls answer the owner's questions.
-    /// `toolchain`: a toolchain crate of the check side, whose lang rows are filed too.
+    /// `toolchain`: a toolchain crate of the check side, excluded from lang discovery under `no_core`.
     Linked { toolchain: bool },
     /// A proc-macro crate the owner names: its macros only (no impl, no lang row; its
     /// dependencies not followed).
@@ -157,13 +152,13 @@ impl CheckScope<'_> {
         self.side
     }
 
-    /// The places (in [`CheckScope::crates`]'s order) of the lang crates: the owner, and,
-    /// unless it is `#![no_core]`, the check side's toolchain crates it links.
+    /// The owner first, then linked reader positions in world order.
+    /// A linked library may declare lang items even if it has no sysroot role.
     pub fn lang_places(&self) -> impl Iterator<Item = usize> + '_ {
         let no_core = self.no_core;
         self.readers().iter().enumerate().filter_map(move |(place, (_, seen))| match seen {
             Seen::Owner => Some(place),
-            Seen::Linked { toolchain: true } if !no_core => Some(place),
+            Seen::Linked { toolchain } if !*toolchain || !no_core => Some(place),
             Seen::Linked { .. } | Seen::MacrosOnly => None,
         })
     }
@@ -629,7 +624,7 @@ mod tests {
 
     impl CrateGraph<'static> for Diamond {
         fn len(&self) -> usize { self.visits.len() }
-        fn name(&self, at: usize) -> &'static str { ["app", "left", "right", "base", "core"][at] }
+        fn name(&self, at: usize) -> &'static str { ["app", "left", "right", "blaze_own", "core"][at] }
         fn side(&self, _: usize) -> Side { Side::Target }
         fn proc_macro(&self, _: usize) -> bool { false }
         fn toolchain(&self, at: usize) -> bool { at == 4 }
@@ -647,6 +642,10 @@ mod tests {
         let graph = Diamond { visits: [Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)] };
         let alloc = blaze_own::testing::heap().alloc();
         let workspace = WorkspaceScopes::new(&graph, alloc).expect("workspace scopes");
+        // Both branches link blaze_own. Its lang rows must be visible exactly once,
+        // even without the implicit core edge.
+        assert!(workspace.get(0, false).expect("scope").lang_places().eq([0, 1, 2, 3, 4]));
+        assert!(workspace.get(0, true).expect("no_core scope").lang_places().eq([0, 1, 2, 3]));
         assert_eq!(workspace.closure_order.len(), graph.len());
         let position = |at| workspace.closure_order.iter().position(|&one| one == at).expect("DP row");
         for (owner, dep) in [(0, 1), (0, 2), (1, 3), (2, 3), (4, 3)] {

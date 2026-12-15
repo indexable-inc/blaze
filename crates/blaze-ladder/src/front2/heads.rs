@@ -3854,6 +3854,21 @@ fn params(tys: &mut PortableTys<'_>, from: u32, to: u32, consts: &[(u32, PTy)]) 
     }
 }
 
+// Reborrow the container for the member's scratch slices. Updating the captured
+// Env directly can tie the slices to the enclosing lowering callback's lifetime.
+fn member_env<'e, 'outer: 'e>(parent: &Env<'outer>, params: &'e [(Name, u32)], consts: &'e [(u32, PTy)]) -> Env<'e> {
+    let base: Env<'e> = *parent;
+    Env { params, consts, ..base }
+}
+
+// BodyScope uses one lifetime for the borrow and the data inside Locals.
+// Shorten the covariant data to the signature walk before building its Env.
+fn signature_scope<'e, 'n: 'e>(locals: &'e super::locals::Locals<'n>, owner: ItemKey, module: LibKey, alloc: Alloc<'static>) -> super::block_type_uses::BodyScope<'e> {
+    let locals: &'e super::locals::Locals<'e> = locals;
+    let alloc: Alloc<'e> = alloc;
+    super::block_type_uses::BodyScope { locals, owner, module, alloc }
+}
+
 /// The generic parameters of `v`'s item from index `base` (the Reference, "Generic
 /// parameters"): each type and const parameter by name into `ps`, and each const parameter's
 /// index and declared type into `consts` (its type is read in the item's module with no
@@ -6964,7 +6979,7 @@ impl<'n> Store<'n> {
                             mine.push((i - own - 1, t));
                         }
                         assoc_consts.push((Name::of(m.name), item, mine));
-                        let own_env = Env { params: &own_ps, consts: &own_cs, ..env };
+                        let own_env = member_env(&env, &own_ps, &own_cs);
                         let alias_args = params(&mut self.tys, 0, own + 1 + of_type, &own_cs)?;
                         let alias = intern(&mut self.tys, PNode::Alias { trait_: ck, name: Name::of(m.name), args: alias_args })?;
                         let assoc_scope = Scope::item(mv, Some(&scope), scope.params(), alloc).map_err(Why::Regions)?;
@@ -7657,15 +7672,21 @@ impl<'n> Store<'n> {
                         let mut own_ps = blaze_own::Vec::new_in(alloc);
                         let mut own_cs = blaze_own::Vec::new_in(alloc);
                         let has_own_generics = !mv.rows(mv.list(head::GENERICS))?.is_empty();
-                        let lowered_assoc = if !has_own_generics {
-                            mb.ty(&mut self.tys, &env, mv, written_t)
-                        } else {
+                        let generics_result = if has_own_generics {
                             own_ps.extend_from_slice(&ps);
                             own_cs.extend_from_slice(&cs);
-                            own_generics(&mb, &mut self.tys, module, mv, generics, &mut own_ps, &mut own_cs).and_then(|_| {
-                                let own_env = Env { params: &own_ps, consts: &own_cs, ..env };
-                                mb.ty(&mut self.tys, &own_env, mv, written_t)
-                            })
+                            own_generics(&mb, &mut self.tys, module, mv, generics, &mut own_ps, &mut own_cs)
+                        } else {
+                            Ok(0)
+                        };
+                        let assoc_env = if has_own_generics {
+                            member_env(&env, &own_ps, &own_cs)
+                        } else {
+                            env
+                        };
+                        let lowered_assoc = match generics_result {
+                            Ok(_) => mb.ty(&mut self.tys, &assoc_env, mv, written_t),
+                            Err(why) => Err(why),
                         };
                         let value = match lowered_assoc {
                             Ok(value) => value,
@@ -7679,11 +7700,6 @@ impl<'n> Store<'n> {
                             Err(why) => return Err(why),
                         };
                         if Self::view_has_record_type(mv) {
-                            let assoc_env = if has_own_generics {
-                                Env { params: &own_ps, consts: &own_cs, ..env }
-                            } else {
-                                env
-                            };
                             self.register_record_defaults(names, keys, m.lib, checker_of(m.lib), owner, &assoc_env, marks, mv)?;
                         }
                         super::gat::member_where(mv, m.name)?;
@@ -7825,7 +7841,7 @@ impl<'n> Store<'n> {
                                 let mut own_cs = blaze_own::Vec::new_in(alloc);
                                 own_cs.extend_from_slice(&cs);
                                 own_generics(&mb, &mut self.tys, module, mv, generics, &mut own_ps, &mut own_cs)?;
-                                let own_env = Env { params: &own_ps, consts: &own_cs, ..env };
+                                let own_env = member_env(&env, &own_ps, &own_cs);
                                 lay_written(&mb, &mut self.tys, &own_env, mv, &[written_t], impl_given, Captures::NONE, alloc)?
                             };
                             let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
@@ -8383,7 +8399,7 @@ impl<'n> Store<'n> {
         // `custom_owner_from_box`: `use core::ptr::NonNull;` then `unsafe fn
         // drop_box_raw<T: ?Sized>(ptr: NonNull<T>)`: E0412; ladder rungs f3-dyn,
         // x0-ref-11-deref-unsized, x0-ref-12-wide-ptr-eq; tests/front2_block_use_types.rs).
-        let body = local.then_some(super::block_type_uses::BodyScope { locals: &self.locals, owner: key, module: outer.module, alloc });
+        let body = if local { Some(signature_scope(&self.locals, key, outer.module, alloc)) } else { None };
         let env = Env { module: outer.module, params: &ps, bounds: Bounds::Building(&[]), self_: outer.self_, self_assoc: &outer.assoc, anon: &anon.0, consts: &cs, body };
         // A bound whose trait names nothing is the fn's own E0405 (kept below), not its head's
         // refusal: the head is made without it, and its callers are not blamed. Only a fn with
