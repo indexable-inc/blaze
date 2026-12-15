@@ -1184,7 +1184,7 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     }
     let view = world.view().unwrap();
     let program = EmitData {
-        entry_symbol: functions[0].symbol, entry_kind: EntryKind::RustMain, functions,
+        entry: Entry::RustMain { main: functions[0].symbol }, functions,
         statics: Buffer::new_in(alloc), files: Buffer::new_in(alloc),
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -1194,8 +1194,14 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
         view: &view, program: &program, files: Buffer::new_in(alloc), items,
         descriptor: Symbol([3; 32]), getter: Symbol([4; 32]),
     };
-    with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxArm64).unwrap(); }
     let caller = &program.functions[0];
+    let target = if sourced { TargetSpec::WindowsArm64 } else { TargetSpec::LinuxArm64 };
+    let pinned = with alloc = alloc { runtime.plan_shapes(target, alloc).unwrap() };
+    if sourced {
+        assert_eq!(pinned.as_slice(), &[caller.symbol]);
+    } else {
+        assert!(pinned.is_empty());
+    }
     let row = view.fn_emit_view(WorldFnId(0)).unwrap();
     assert_eq!(emission_tier(caller.func.view().head.attrs), Tier::Optimized);
     let (result, traps) = inline_mid(caller, &runtime, arena.bump()).unwrap();

@@ -31,6 +31,10 @@
 //! throw is a binary search there too. The [`Registry`] is kept on both hosts: backtraces and the
 //! debugger interface (jit_debug.rs) read it.
 //!
+//! **Windows ARM64:** a native run uses only SEH tables. The writer registers each
+//! table before publication. The last run owner withdraws any tables not already
+//! retired, after all guest threads and their TLS callbacks have finished.
+//!
 //! **The callback runs during a throw**, on any thread, possibly one that holds any lock of the
 //! program's: it allocates nothing and takes no lock. The registry is a left-right pair of sorted
 //! arrays of fixed capacity: the one writer (the control thread, [`Writer`]) edits the side no
@@ -96,6 +100,8 @@ pub enum RegError {
     Refused { symbol: &'static str, code: i32 },
     /// Another writer holds the registry (there is one: the control thread).
     WriterTaken,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    MixedUnwindFormats,
     /// The registry or its arrays could not be allocated.
     Alloc { cap: usize },
     /// The registry holds `cap` records (rule 18: a table has a cap; it is sized at start).
@@ -126,6 +132,8 @@ impl fmt::Display for RegError {
             ),
             RegError::Refused { symbol, code } => write!(f, "`{symbol}` refused the registry's finder with code {code} {rule}"),
             RegError::WriterTaken => write!(f, "the unwind registry's writer is taken: the control thread is its one writer {rule}"),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            RegError::MixedUnwindFormats => write!(f, "a run cannot mix Windows ARM64 function tables and DWARF entries {rule}"),
             RegError::Alloc { cap } => write!(f, "the unwind registry for {cap} records could not be allocated {rule}"),
             RegError::Full { cap } => write!(f, "the unwind registry holds its {cap} records: it is sized when the launcher starts (rule 18) {rule}"),
             RegError::Empty { code_lo, code_hi } => write!(f, "the placed record at {code_lo:#x}..{code_hi:#x} has no code or an empty or overflowing unwind extent {rule}"),
@@ -171,12 +179,16 @@ pub fn find(spans: &[Span], pc: u64) -> Option<Span> {
 /// array is at its capacity (it never grows: the reader's side must not move).
 pub fn insert(spans: &mut cap::Vec<Span>, span: Span) -> Result<(), RegError> using alloc: Alloc<'_> {
     let at = insertion_at(spans.as_slice(), spans.capacity(), span)?;
+    insert_at(spans, at, span);
+    Ok(())
+}
+
+fn insert_at(spans: &mut cap::Vec<Span>, at: usize, span: Span) using alloc: Alloc<'_> {
     if at == spans.len() {
         spans.push(span);
     } else {
         spans.insert_shift(at, span);
     }
-    Ok(())
 }
 
 fn insertion_at(spans: &[Span], capacity: usize, span: Span) -> Result<usize, RegError> {
@@ -243,6 +255,10 @@ pub struct Registry {
     /// How many readers are counted on each side.
     readers: [AtomicUsize; 2],
     writer: AtomicBool,
+    // Only the writer and final owner consult this. A Windows registry may
+    // also hold DWARF-only spans, which were never registered with the OS.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    arm64: AtomicBool,
     /// Lookups that gave up after [`READ_TRIES`].
     missed: AtomicU64,
     cap: usize,
@@ -299,6 +315,8 @@ impl Registry {
             current: AtomicUsize::new(0),
             readers: [AtomicUsize::new(0), AtomicUsize::new(0)],
             writer: AtomicBool::new(false),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            arm64: AtomicBool::new(false),
             missed: AtomicU64::new(0),
             cap,
         })
@@ -380,6 +398,16 @@ impl Drop for RunRegistry {
         // Only successfully registered spans remain on the published side.
         let spans = unsafe { &*side_of(&registry.sides, live).get() };
         for &span in spans.as_slice() {
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            if registry.arm64.load(Ordering::Relaxed) {
+                // SAFETY: add_arm64 registered this exact pointer. No thread
+                // can still execute or walk the run. Never return storage to
+                // the caller while Windows might still reference its bytes.
+                if unsafe { unregister_arm64(span) }.is_err() {
+                    std::process::abort();
+                }
+                continue;
+            }
             // SAFETY: the run has ended and its mappings are still live. Each live row
             // had one os_add and has not been individually removed.
             unsafe { os_remove(span) };
@@ -489,17 +517,27 @@ impl<'r> Writer<'r> {
     ///
     /// The table at `span.eh_at` contains `count` sorted ARM64 entries followed by
     /// valid .xdata, with RVAs from `base`. Both code and table stay pinned and
-    /// unchanged until a successful [`Writer::remove_arm64`] or process exit.
+    /// unchanged until a successful [`Writer::remove_arm64`] or the last run
+    /// owner drops. A borrowed registry requires explicit retirement or
+    /// process-lifetime storage. Finish all stack walks before retirement.
     #[cfg(all(windows, target_arch = "aarch64"))]
     pub unsafe fn add_arm64(&mut self, span: Span, count: u32, base: usize) -> Result<(), RegError> {
         use blaze_sys::windows::diagnostics::add_function_table;
 
-        self.add_table(span)?;
-        // SAFETY: the caller pinned a complete table in the same image as its code.
-        if let Err(why) = unsafe { add_function_table(span.eh_at as *mut _, count, base) } {
-            self.remove_table(span.code_lo)?;
-            return Err(RegError::Refused { symbol: "RtlAddFunctionTable", code: why.code().cast_signed() });
-        }
+        let native = self.owner.registry().arm64.load(Ordering::Relaxed);
+        self.run_edit(span.code_lo, SpareState::Behind(PendingEdit::Add(span)), |spans, alloc| {
+            if !native && !spans.is_empty() {
+                return Err(RegError::MixedUnwindFormats);
+            }
+            let at = insertion_at(spans, spans.capacity(), span)?;
+            // SAFETY: the caller pinned a complete table in the same image as its code.
+            // After validation, inserting into the reserved slot cannot fail.
+            unsafe { add_function_table(span.eh_at as *mut _, count, base) }
+                .map_err(|why| RegError::Refused { symbol: "RtlAddFunctionTable", code: why.code().cast_signed() })?;
+            with alloc = alloc { insert_at(spans, at, span); }
+            Ok(())
+        })?;
+        self.owner.registry().arm64.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -513,16 +551,19 @@ impl<'r> Writer<'r> {
     /// On any error, keep its code and table pinned.
     #[cfg(all(windows, target_arch = "aarch64"))]
     pub unsafe fn remove_arm64(&mut self, code_lo: u64) -> Result<Span, RegError> {
-        use blaze_sys::windows::diagnostics::delete_function_table;
-
-        let span = self.remove_table(code_lo)?;
-        // SAFETY: the exact run-view pointer supplied to RtlAddFunctionTable,
-        // after quiescence and draining the launcher's own registry readers.
-        if let Err(why) = unsafe { delete_function_table(span.eh_at as *mut _) } {
-            self.add_table(span)?;
-            return Err(RegError::Refused { symbol: "RtlDeleteFunctionTable", code: why.code().cast_signed() });
+        if !self.owner.registry().arm64.load(Ordering::Relaxed) {
+            return Err(RegError::NotRegistered { code_lo });
         }
-        Ok(span)
+        self.run_edit(code_lo, SpareState::Behind(PendingEdit::Remove(code_lo)), |spans, _| {
+            let at = spans.binary_search_by_key(&code_lo, |span| span.code_lo)
+                .map_err(|_| RegError::NotRegistered { code_lo })?;
+            // SAFETY: the caller has quiesced execution and stack walks.
+            // Windows does not use this registry's finder. Withdraw the OS
+            // registration before publication so a refusal changes neither
+            // side. The table bytes stay pinned through run_edit's drain.
+            unsafe { unregister_arm64(spans[at]) }?;
+            Ok(spans.remove_shift(at))
+        })
     }
 
     /// Registers `span`: from the return, a throw through its code finds its entry.
@@ -538,6 +579,10 @@ impl<'r> Writer<'r> {
     // SAFETY: The caller supplies complete, aligned, addressable frame bytes
     // with exposed provenance, valid for the registration lifetime above.
     pub unsafe fn add(&mut self, span: Span) -> Result<(), RegError> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if self.owner.registry().arm64.load(Ordering::Relaxed) {
+            return Err(RegError::MixedUnwindFormats);
+        }
         self.add_table(span)?;
         // SAFETY: the caller's contract, passed on.
         unsafe { os_add(span) };
@@ -552,12 +597,26 @@ impl<'r> Writer<'r> {
     /// No thread executes or walks the record, including after this call.
     // SAFETY: The caller must quiesce all executions and stack walks before removal.
     pub unsafe fn remove(&mut self, code_lo: u64) -> Result<Span, RegError> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if self.owner.registry().arm64.load(Ordering::Relaxed) {
+            return Err(RegError::MixedUnwindFormats);
+        }
         let span = self.remove_table(code_lo)?;
         // SAFETY: the span was in the registry, so `add` registered it, once; no thread is in
         // its code (the caller's contract).
         unsafe { os_remove(span) };
         Ok(span)
     }
+}
+
+/// # Safety
+///
+/// The live table was registered by add_arm64 and all its users have quiesced.
+#[cfg(all(windows, target_arch = "aarch64"))]
+unsafe fn unregister_arm64(span: Span) -> Result<(), RegError> {
+    // SAFETY: exact pointer registered with RtlAddFunctionTable, as required above.
+    unsafe { blaze_sys::windows::diagnostics::delete_function_table(span.eh_at as *mut _) }
+        .map_err(|why| RegError::Refused { symbol: "RtlDeleteFunctionTable", code: why.code().cast_signed() })
 }
 
 /// Linux: the record's entry told to libgcc (macOS: nothing; the finder answers).

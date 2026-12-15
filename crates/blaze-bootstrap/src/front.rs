@@ -105,13 +105,6 @@ fn can_discover_instance(count: usize, depth: usize) -> bool {
 /// Upper bound on demand-driven `Outcome::Need` settle rounds when checking a single body.
 const MAX_CHECK_ROUNDS: usize = 16;
 
-/// Entry form of the target binary crate's `main` function.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EntryKind {
-    RustMain,
-    CMain,
-}
-
 // Records a nonempty original TrapSource table. Inlining and MidOpt each
 // bind its ordinals before rewriting instructions.
 pub(crate) const HAS_TRAPS: u32 = 1;
