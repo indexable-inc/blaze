@@ -7,6 +7,8 @@
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
+extern crate alloc;
+
 pub mod abi;
 mod drop_lower;
 pub mod body_lower;
@@ -29,6 +31,7 @@ pub mod hot_sig;
 pub mod imports;
 pub mod instance;
 pub mod intrinsics;
+pub mod l1_tile;
 pub mod layout;
 pub mod lower_lir;
 mod mono_outline;
@@ -105,7 +108,7 @@ mod lowering_counts {
 
 use core::alloc::Allocator;
 use core::fmt;
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_lir::VerifyError;
 use blaze_typeck::{

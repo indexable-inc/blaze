@@ -3,6 +3,7 @@
 use core::alloc::Allocator;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use blaze_build::l1_tile::L1TileArena;
 use blaze_code::record::{Symbol as CodeSymbol, TrapSource};
 use blaze_core::{SharedMap, SharedSet};
 use blaze_tier::record::read as read_record;
@@ -26,7 +27,7 @@ use blaze_lir::inline::{InlinePolicy, NoWeights, inline_guided_with_cache};
 use blaze_lir::summary::FnSummary;
 use blaze_lir::{Op, View};
 use blaze_mem::ArenaLocal;
-use blaze_own::{Alloc, Arc, CachePadded, Erased, SharedAlloc, Vec};
+use blaze_own::{Alloc, Arc, CachePadded, Headed, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
 
@@ -86,6 +87,24 @@ pub(crate) fn reset_and_trim_scratch(frame: &mut Frame) {
     frame.reset();
     if frame.committed() > SCRATCH_TRIM_ABOVE {
         frame.trim(SCRATCH_TRIM_KEEP);
+    }
+}
+
+/// Serial capture uses a reserved frame. Pool workers lend the same hot
+/// slab to capture and optimization, releasing spills between stages.
+pub(crate) trait LirScratch: Headed {
+    fn recycle(&mut self);
+}
+
+impl LirScratch for Frame {
+    fn recycle(&mut self) {
+        reset_and_trim_scratch(self);
+    }
+}
+
+impl LirScratch for L1TileArena {
+    fn recycle(&mut self) {
+        self.reset();
     }
 }
 
@@ -223,7 +242,7 @@ pub(crate) fn decode_built_lir_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<
 }
 
 /// Lowers `(tabled, name)` through `maker` into a verified, libm-prepared `BLZLIR03` payload
-/// inside `scratch_frame` (reset before and after use), writing the encoded bytes into `out`.
+/// inside `scratch_frame` (reset after use), writing the encoded bytes into `out`.
 ///
 /// Rejects `NORETURN` functions and any lowering/verification failure cleanly (`false`).
 pub(crate) fn capture_built_lir_in<'n, G, T, B: Allocator>(
@@ -232,19 +251,17 @@ pub(crate) fn capture_built_lir_in<'n, G, T, B: Allocator>(
     tabled: ItemKey,
     name: &[u8],
     machine: ExportLtoMachine,
-    scratch_frame: &mut Frame,
+    scratch_frame: &mut impl LirScratch,
     out: &mut Vec<u8, B>,
 ) -> bool
 where
     G: Grant,
     T: Typing<RecordsProgram<'n>>,
 {
-    scratch_frame.reset();
     let ok = {
-        let scratch_erased = Erased::new(&*scratch_frame);
-        let scratch = scratch_erased.handle();
+        let scratch = Alloc::of(&*scratch_frame);
         let mut declared = DeclaredList::new_in(scratch);
-        match maker.build_lir_with_reach_in(grant, tabled, name, Some(&mut declared), scratch) {
+        match maker.build_lir_with_scratch(grant, tabled, name, Some(&mut declared), scratch, Some(scratch)) {
             Ok(mut built) => {
                 let is_noreturn =
                     (built.func.view().head.attrs & blaze_lir::func::FnAttrs::NORETURN) != 0;
@@ -261,7 +278,7 @@ where
             Err(_) => false,
         }
     };
-    reset_and_trim_scratch(scratch_frame);
+    scratch_frame.recycle();
     ok
 }
 
@@ -896,19 +913,17 @@ pub(crate) fn compile_blzlir_to_opt_with_cache_in<'t>(
     blzlir_bytes: &[u8],
     body_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
-    worker_frame: &mut Frame,
+    worker_frame: &mut impl LirScratch,
     out_arena: &ArenaLocal<'t>,
     is_stopped: &dyn Fn() -> bool,
 ) -> Option<CompiledOpt<'t>> {
-    worker_frame.reset();
     let result = {
-        let erased = Erased::new(&*worker_frame);
         emit_opt_code_record_with_cache_in(
             symbol,
             blzlir_bytes,
             body_cache,
             machine,
-            erased.handle(),
+            Alloc::of(&*worker_frame),
             is_stopped,
         )
         .map(|(record_id, code, inlined)| {
@@ -921,7 +936,7 @@ pub(crate) fn compile_blzlir_to_opt_with_cache_in<'t>(
             CompiledOpt { record_id, code_bytes, inlined_callees }
         })
     };
-    reset_and_trim_scratch(worker_frame);
+    worker_frame.recycle();
     result
 }
 
@@ -1095,7 +1110,7 @@ mod tests {
         assert!(Arc::ptr_eq(&e1.bytes, &e2.bytes), "lookups must share immutable Arc bytes with zero deep-clone");
 
         // Compile `caller` WITHOUT cache -> keeps external call to `sym_helper`, empty `inlined_callees`.
-        let mut wf = Frame::new(bstd::mem::Tag::Other).expect("worker frame");
+        let mut wf = L1TileArena::new();
         let arena = Arena::new(bstd::mem::Tag::Other);
         let local = arena.local();
 

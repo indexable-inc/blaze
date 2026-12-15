@@ -1,0 +1,188 @@
+//! A worker keeps one aligned slab and lends it to one function at a time.
+//! Reset only after the function's scratch borrowers have finished.
+
+use core::alloc::{AllocError, Allocator, Layout};
+use core::cell::{Cell, RefCell};
+use core::ptr::NonNull;
+
+use blaze_own::cap::Vec;
+use blaze_own::{BumpAlloc, Erased, Headed, Header};
+
+use crate::Global;
+
+const L1_TILE_BYTES: usize = 128 * 1024;
+const L1_TILE_ALIGN: usize = 128;
+
+/// Moving this owner (including when the spill list grows) leaves its bytes in place.
+struct Slab {
+    base: NonNull<u8>,
+    layout: Layout,
+    used: Cell<usize>,
+}
+
+impl Slab {
+    fn new(size: usize, align: usize) -> Result<Self, AllocError> {
+        let layout = Layout::from_size_align(size, align).map_err(|_| AllocError)?;
+        Ok(Self { base: Global.allocate(layout)?.cast(), layout, used: Cell::new(0) })
+    }
+
+    #[inline]
+    fn take(&self, layout: Layout) -> Option<NonNull<[u8]>> {
+        let base = self.base.addr().get();
+        let cursor = base.checked_add(self.used.get())?;
+        let start = cursor.checked_next_multiple_of(layout.align())?.checked_sub(base)?;
+        let end = start.checked_add(layout.size())?;
+        if end > self.layout.size() {
+            return None;
+        }
+        self.used.set(end);
+        // SAFETY: start < end <= slab size. Offset the original allocation pointer
+        // without ever borrowing a slice spanning previously granted blocks.
+        let ptr = unsafe { self.base.add(start) };
+        Some(NonNull::slice_from_raw_parts(ptr, layout.size()))
+    }
+}
+
+impl Drop for Slab {
+    fn drop(&mut self) {
+        // SAFETY: the sole owner releases the original allocation with its exact layout.
+        // A published slab drops only on exclusive reset or arena destruction.
+        unsafe { Global.deallocate(self.base, self.layout) };
+    }
+}
+
+/// Worker-local bump allocator. Neither its cursor nor its blocks cross worker threads.
+#[repr(C)]
+pub struct L1TileArena {
+    header: Header,
+    primary: Slab,
+    overflow: RefCell<Vec<Slab>>,
+}
+
+impl Default for L1TileArena {
+    fn default() -> Self {
+        Self {
+            header: Header::of::<Self>(),
+            primary: Slab::new(L1_TILE_BYTES, L1_TILE_ALIGN).expect("cannot allocate L1 tile"),
+            overflow: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl L1TileArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cold]
+    fn spill(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let mut slabs = self.overflow.borrow_mut();
+        if let Some(block) = slabs.as_slice().last().and_then(|slab| slab.take(layout)) {
+            return Ok(block);
+        }
+        let slab = Slab::new(
+            layout.size().max(L1_TILE_BYTES),
+            layout.align().max(L1_TILE_ALIGN),
+        )?;
+        let block = slab.take(layout).ok_or(AllocError)?;
+        // Metadata must live outside the arena it describes, even across resets.
+        let heap = Erased::new(Global);
+        with alloc = heap.handle() {
+            slabs.try_push(slab).map_err(|_| AllocError)?;
+        }
+        Ok(block)
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.primary.used.set(0);
+        self.overflow.get_mut().clear();
+    }
+}
+
+impl Drop for L1TileArena {
+    fn drop(&mut self) {
+        let heap = Erased::new(Global);
+        with alloc = heap.handle() {
+            self.overflow.get_mut().clear_and_free();
+        }
+    }
+}
+
+// SAFETY: repr(C), with Header::of::<Self>() permanently at offset zero.
+unsafe impl Headed for L1TileArena {}
+
+// SAFETY: slabs own all handed-out blocks until reset or drop, both exclusive.
+unsafe impl BumpAlloc for L1TileArena {}
+
+// SAFETY: each slab grants only disjoint, aligned ranges and stays at a stable address.
+// Individual frees do nothing. Default grow and shrink allocate a fresh range and copy.
+unsafe impl Allocator for L1TileArena {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            return Global.allocate(layout);
+        }
+        match self.primary.take(layout) {
+            Some(block) => Ok(block),
+            None => self.spill(layout),
+        }
+    }
+
+    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::Bump;
+
+    #[test]
+    fn reset_reuses_the_entire_primary() {
+        let mut tile = L1TileArena::new();
+        let base = tile.primary.base;
+        assert_eq!(base.addr().get() % L1_TILE_ALIGN, 0);
+        let full = Layout::from_size_align(L1_TILE_BYTES, L1_TILE_ALIGN).unwrap();
+        for _ in 0..1024 {
+            let block = tile.allocate(full).unwrap();
+            assert_eq!(block.cast::<u8>(), base);
+            assert!(tile.overflow.borrow().is_empty());
+            tile.reset();
+        }
+    }
+
+    #[test]
+    fn reset_releases_spills_and_keeps_the_primary() {
+        let mut tile = L1TileArena::new();
+        let words = Bump::of(&tile).alloc_slice_copy(&[7u64, 13]);
+        let big = Layout::from_size_align(L1_TILE_BYTES + 1, 4096).unwrap();
+        let first = tile.allocate_zeroed(big).unwrap();
+        assert_eq!(first.cast::<u8>().addr().get() % 4096, 0);
+        // SAFETY: allocate_zeroed granted this whole block, initialized and exclusive.
+        // Keep it borrowed through metadata growth, ending the borrow before reset.
+        let bytes = unsafe { &mut *first.as_ptr() };
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        bytes[0] = 1;
+        bytes[L1_TILE_BYTES] = 2;
+        for _ in 0..16 {
+            tile.allocate_zeroed(big).unwrap();
+        }
+        assert_eq!((bytes[0], bytes[L1_TILE_BYTES]), (1, 2));
+        assert_eq!(words, &[7, 13]);
+        assert_eq!(tile.overflow.borrow().len(), 17);
+        tile.reset();
+        assert!(tile.overflow.borrow().is_empty());
+        assert_eq!(tile.primary.used.get(), 0);
+    }
+
+    #[test]
+    fn zero_size_preserves_alignment_without_consuming_a_slab() {
+        let tile = L1TileArena::new();
+        let empty = Layout::from_size_align(0, 4096).unwrap();
+        let block = tile.allocate(empty).unwrap();
+        assert_eq!(block.len(), 0);
+        assert_eq!(block.cast::<u8>().addr().get() % 4096, 0);
+        assert_eq!(tile.primary.used.get(), 0);
+        assert!(tile.overflow.borrow().is_empty());
+    }
+}
