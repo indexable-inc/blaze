@@ -20,7 +20,7 @@ pub enum BulkIoBackend {
     #[default]
     InMemory,
     LinuxIoUringFixed,
-    LinuxPwriteFallback,
+    LinuxParallelPwrite,
     MacosParallelPwrite,
     /// Asynchronous I/O on a handle opened with `FILE_FLAG_OVERLAPPED`.
     WindowsOverlapped,
@@ -32,7 +32,7 @@ impl BulkIoBackend {
         match self {
             Self::InMemory => "in-memory",
             Self::LinuxIoUringFixed => "linux-io-uring-fixed",
-            Self::LinuxPwriteFallback => "linux-pwrite-fallback",
+            Self::LinuxParallelPwrite => "linux-parallel-pwrite",
             Self::MacosParallelPwrite => "macos-parallel-pwrite",
             Self::WindowsOverlapped => "windows-overlapped",
             Self::WindowsPwriteFallback => "windows-pwrite-fallback",

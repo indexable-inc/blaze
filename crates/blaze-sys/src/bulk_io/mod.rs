@@ -398,6 +398,54 @@ pub fn read_output_slice_at(fd: crate::Fd, offset: u64, dst: &mut [u8]) -> Resul
     Err(BulkError::ShortIoExhausted { op: BulkOp::ReadFixed, offset, transferred, expected })
 }
 
+/// Writes an exact range to an open output image without changing its file position.
+///
+/// Lock-free and zero-copy: multiple worker threads may call this concurrently on disjoint ranges
+/// of the same pre-sized descriptor without ring registration, buffer pinning, or mutex contention.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[blaze::noalloc]
+pub fn write_output_slice_at(fd: crate::Fd, offset: u64, bytes: &[u8]) -> Result<(), BulkError> {
+    const MAX_PWRITE_CHUNK: usize = 1 << 30;
+    let expected = bytes.len();
+    if expected == 0 {
+        return Ok(());
+    }
+    if offset.checked_add(expected as u64).is_none_or(|end| end > i64::MAX as u64) {
+        return Err(BulkError::InvalidArg {
+            op: BulkOp::WriteFixed,
+            what: "output write range overflows",
+        });
+    }
+    let mut transferred = 0;
+    let mut retries = 0;
+    while transferred < expected {
+        let at = offset + transferred as u64;
+        let chunk_len = (expected - transferred).min(MAX_PWRITE_CHUNK);
+        match crate::posix::io::pwrite(fd, &bytes[transferred..transferred + chunk_len], at) {
+            Ok(0) => break,
+            Ok(count) => {
+                transferred += count;
+                if transferred == expected {
+                    return Ok(());
+                }
+                if count == chunk_len {
+                    continue;
+                }
+            }
+            Err(Errno::Intr | Errno::Again) => {}
+            Err(errno) => return Err(BulkError::Os { op: BulkOp::WriteFixed, errno }),
+        }
+        if retries == MAX_SHORT_IO_RETRIES {
+            break;
+        }
+        retries += 1;
+    }
+    if expected == transferred {
+        return Ok(());
+    }
+    Err(BulkError::ShortIoExhausted { op: BulkOp::WriteFixed, offset, transferred, expected })
+}
+
 /// Safely reads an arbitrary host file from offset 0 to EOF into slot 0 of `pool`, invoking
 /// `on_chunk` for each non-empty chunk without `mmap` aliasing hazards (works on Linux, macOS,
 /// and Windows; retries `EINTR`/`EAGAIN` up to `MAX_SHORT_IO_RETRIES`).
@@ -523,5 +571,89 @@ mod host {
             }
         }
         Ok(offset)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod slice_io_tests {
+    use super::{BulkError, BulkOp, read_output_slice_at, write_output_slice_at};
+    use crate::posix::io::{CWD, OpenFlags, close, openat};
+    use crate::posix::proc::{Unlink, unlink_at};
+
+    /// Regression test (Wave 28C): 64 concurrent threads writing disjoint slices via lock-free
+    /// `write_output_slice_at` to a single pre-sized descriptor must complete cleanly with zero
+    /// hangs and bit-exact readback across all 4,096 slices (16 MiB).
+    #[test]
+    fn write_output_slice_at_64_threads_disjoint_and_bounded() {
+        const WORKERS: usize = 64;
+        const SLICES_PER_WORKER: usize = 64;
+        const SLICE_LEN: usize = 4096;
+        const TOTAL_BYTES: usize = WORKERS * SLICES_PER_WORKER * SLICE_LEN;
+
+        let pid = crate::posix::thread::getpid();
+        let path_buf_os = std::env::temp_dir().join(std::format!("blaze-sys-slice-64w-{pid}.bin"));
+        let path_str = path_buf_os.to_str().expect("utf8 temp path");
+        let mut path_buf = [0u8; 4096];
+        let sys_path = crate::Path::in_buffer(path_str.as_bytes(), &mut path_buf).expect("path");
+        let _ = unlink_at(CWD, sys_path, Unlink::File);
+        let fd = openat(
+            CWD,
+            sys_path,
+            OpenFlags::READ_WRITE
+                .with(OpenFlags::CREATE)
+                .with(OpenFlags::TRUNCATE)
+                .with(OpenFlags::CLOSE_ON_EXEC),
+            0o600,
+        )
+        .expect("create temp output");
+
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+        super::NativeSliceWriter::prepare_file(fd.fd(), TOTAL_BYTES as u64).expect("prepare_file");
+        #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+        crate::posix::io::ftruncate(fd.fd(), TOTAL_BYTES as u64).expect("ftruncate");
+
+        // Overflowing range must fail upfront without touching the file.
+        assert_eq!(
+            write_output_slice_at(fd.fd(), i64::MAX as u64, &[1u8]),
+            Err(BulkError::InvalidArg {
+                op: BulkOp::WriteFixed,
+                what: "output write range overflows",
+            }),
+        );
+        // Empty slice is a no-op.
+        write_output_slice_at(fd.fd(), 0, &[]).expect("empty slice");
+
+        let raw_fd = fd.fd();
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                scope.spawn(move || {
+                    let mut buf = [0u8; SLICE_LEN];
+                    for local in 0..SLICES_PER_WORKER {
+                        // Interleave stripes across all 64 workers to maximize concurrent inode stress.
+                        let slice_id = local * WORKERS + worker;
+                        let offset = (slice_id * SLICE_LEN) as u64;
+                        let seed = ((slice_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa5a5_5a5a) as u32;
+                        for (i, byte) in buf.iter_mut().enumerate() {
+                            *byte = seed.wrapping_add(i as u32) as u8;
+                        }
+                        write_output_slice_at(raw_fd, offset, &buf).expect("disjoint slice write");
+                    }
+                });
+            }
+        });
+
+        let mut verify = [0u8; SLICE_LEN];
+        for slice_id in 0..(WORKERS * SLICES_PER_WORKER) {
+            let offset = (slice_id * SLICE_LEN) as u64;
+            read_output_slice_at(raw_fd, offset, &mut verify).expect("disjoint slice readback");
+            let seed = ((slice_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xa5a5_5a5a) as u32;
+            for (i, &byte) in verify.iter().enumerate() {
+                let expected = seed.wrapping_add(i as u32) as u8;
+                assert_eq!(byte, expected, "mismatch in slice {slice_id} at byte {i}");
+            }
+        }
+
+        let _ = close(fd);
+        let _ = unlink_at(CWD, sys_path, Unlink::File);
     }
 }

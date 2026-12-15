@@ -29,7 +29,7 @@ pub use blaze_sys::bulk_io::{
 ))]
 pub use blaze_sys::bulk_io::{NativeBulkIo, NativeBulkReader, NativeSliceWriter};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use blaze_sys::bulk_io::read_output_slice_at;
+pub use blaze_sys::bulk_io::{read_output_slice_at, write_output_slice_at};
 
 pub use self::sim::{
     SimBulkFaults, SimBulkIo, SimBulkPlant, SimBulkReader, SimRoMap, SimSliceWriter,

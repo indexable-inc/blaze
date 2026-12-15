@@ -8,13 +8,12 @@ use core::{
 };
 
 use crate::{
-    Errno, Fd,
+    Errno, Fd, Timespec,
     linux::{
-        CWD, EnterFlags, MapFlags, OpenFlags, OwnedFd, Prot, RSRC_REGISTER_SPARSE, Register,
-        RsrcRegister, RsrcUpdate2, SetupFlags, UringParams, fdatasync,
-        fdctl::{FallocateFlags, fallocate},
-        fsync, ftruncate, io_uring_enter, io_uring_register, io_uring_setup, mmap, munmap,
-        openat, pread, signal::abort,
+        CWD, ETIME, EnterFlags, EnterWait, MapFlags, OpenFlags, OwnedFd, Prot,
+        RSRC_REGISTER_SPARSE, Register, RsrcRegister, RsrcUpdate2, SetupFlags, UringParams,
+        fdatasync, fdctl::{FallocateFlags, fallocate}, fsync, ftruncate, io_uring_enter,
+        io_uring_register, io_uring_setup, mmap, munmap, openat, pread, signal::abort,
     },
 };
 
@@ -191,6 +190,154 @@ fn completion(res: i32) -> Result<usize, Errno> {
         Err(Errno::from_raw(res.unsigned_abs() as u16))
     } else {
         Ok(res as usize)
+    }
+}
+
+/// Maximum per-enter `io_cqring_wait` slice so a bulk ring can never sleep unboundedly (Rule 18).
+const RING_ENTER_WAIT_SLICE: Timespec = Timespec { sec: 1, nsec: 0 };
+/// Maximum consecutive stalled wait slices (30 s total without a single CQE) before failing loudly.
+const MAX_RING_WAIT_SLICES: usize = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingEnterAction {
+    /// Re-check CQ and re-enter `io_uring_enter`. When `flush_cq_only` is true (`EBUSY` overflow),
+    /// submit zero new SQEs and reap at least one completion to clear kernel CQ overflow.
+    Retry { flush_cq_only: bool },
+    /// Kernel took zero SQEs from this batch: roll back `sq_tail = start` and return `Err(errno)`.
+    RollbackAndFail(Errno),
+    /// Kernel already took SQEs referencing live stack/slab buffers and completions cannot be reaped.
+    AbortUnreapable(Errno),
+}
+
+/// Sans-IO bounded wait/retry decision core for [`LinuxBulkRing::run`] (Rule 14, Rule 18, Rule 43).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RingWaitState {
+    enter_retries: usize,
+    stalled_slices: usize,
+    max_retries: usize,
+    max_wait_slices: usize,
+    flush_cq_only: bool,
+}
+
+impl RingWaitState {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    const fn new(max_retries: usize, max_wait_slices: usize) -> Self {
+        Self {
+            enter_retries: 0,
+            stalled_slices: 0,
+            max_retries,
+            max_wait_slices,
+            flush_cq_only: false,
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn on_progress(&mut self) {
+        self.enter_retries = 0;
+        self.stalled_slices = 0;
+        self.flush_cq_only = false;
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    const fn enter_args(&self, pending: u32, want: u32) -> (u32, u32) {
+        if self.flush_cq_only {
+            (0, if want > 0 { 1 } else { 0 })
+        } else {
+            (pending, want)
+        }
+    }
+
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn on_enter(
+        &mut self,
+        entered: Result<u32, Errno>,
+        kernel_took_any: bool,
+        cq_has_ready: bool,
+    ) -> (RingEnterAction, bool) {
+        match entered {
+            Ok(_) => {
+                self.flush_cq_only = false;
+                if cq_has_ready {
+                    return (RingEnterAction::Retry { flush_cq_only: false }, false);
+                }
+                self.enter_retries = self.enter_retries.saturating_add(1);
+                if self.enter_retries > self.max_retries {
+                    let action = if !kernel_took_any {
+                        RingEnterAction::RollbackAndFail(Errno::Again)
+                    } else {
+                        RingEnterAction::AbortUnreapable(Errno::Again)
+                    };
+                    (action, false)
+                } else {
+                    (RingEnterAction::Retry { flush_cq_only: false }, false)
+                }
+            }
+            Err(errno) if errno == ETIME => {
+                self.flush_cq_only = false;
+                if cq_has_ready {
+                    return (RingEnterAction::Retry { flush_cq_only: false }, false);
+                }
+                self.stalled_slices = self.stalled_slices.saturating_add(1);
+                if self.stalled_slices >= self.max_wait_slices {
+                    let action = if !kernel_took_any {
+                        RingEnterAction::RollbackAndFail(ETIME)
+                    } else {
+                        RingEnterAction::AbortUnreapable(ETIME)
+                    };
+                    (action, false)
+                } else {
+                    (RingEnterAction::Retry { flush_cq_only: false }, false)
+                }
+            }
+            Err(Errno::Busy) => {
+                self.enter_retries = self.enter_retries.saturating_add(1);
+                if self.enter_retries > self.max_retries {
+                    let action = if !kernel_took_any {
+                        RingEnterAction::RollbackAndFail(Errno::Busy)
+                    } else if cq_has_ready {
+                        RingEnterAction::Retry { flush_cq_only: true }
+                    } else {
+                        RingEnterAction::AbortUnreapable(Errno::Busy)
+                    };
+                    (action, true)
+                } else {
+                    self.flush_cq_only = !cq_has_ready;
+                    (RingEnterAction::Retry { flush_cq_only: self.flush_cq_only }, true)
+                }
+            }
+            Err(errno) if retryable(errno) => {
+                self.flush_cq_only = false;
+                self.enter_retries = self.enter_retries.saturating_add(1);
+                if self.enter_retries > self.max_retries {
+                    if !kernel_took_any {
+                        return (RingEnterAction::RollbackAndFail(errno), true);
+                    }
+                    if cq_has_ready {
+                        return (RingEnterAction::Retry { flush_cq_only: false }, true);
+                    }
+                    self.stalled_slices = self.stalled_slices.saturating_add(1);
+                    if self.stalled_slices >= self.max_wait_slices {
+                        return (RingEnterAction::AbortUnreapable(errno), true);
+                    }
+                }
+                (RingEnterAction::Retry { flush_cq_only: false }, true)
+            }
+            Err(errno) => {
+                self.flush_cq_only = false;
+                let action = if !kernel_took_any {
+                    RingEnterAction::RollbackAndFail(errno)
+                } else if cq_has_ready {
+                    RingEnterAction::Retry { flush_cq_only: false }
+                } else {
+                    RingEnterAction::AbortUnreapable(errno)
+                };
+                (action, false)
+            }
+        }
     }
 }
 
@@ -434,9 +581,11 @@ impl LinuxBulkRing {
         let mut received = 0u32;
         let mut cursor = cq_head.load(Ordering::Relaxed);
         let completions = cq.at::<Cqe>(self.params.cq_off.cqes);
-        let mut enter_retries = 0usize;
+        let mut wait_state = RingWaitState::new(MAX_SHORT_IO_RETRIES, MAX_RING_WAIT_SLICES);
+        let enter_wait = EnterWait { left: Some(RING_ENTER_WAIT_SLICE), mask: None };
         while received < count {
             let ready = cq_tail.load(Ordering::Acquire);
+            let before_reap = received;
             while cursor != ready {
                 let slot = (cursor & cq_mask) as usize;
                 // SAFETY: Acquire load on `cq_tail` published this initialized CQE.
@@ -452,34 +601,30 @@ impl LinuxBulkRing {
             if received == count {
                 break;
             }
+            if received > before_reap {
+                wait_state.on_progress();
+            }
             let submitted = sq_head.load(Ordering::Acquire);
             let pending = end.wrapping_sub(submitted);
             let want = count.wrapping_sub(received);
+            let (to_submit, min_complete) = wait_state.enter_args(pending, want);
             // SAFETY: caller keeps all referenced paths and fixed buffers valid until all CQEs arrive.
             let entered = unsafe {
-                io_uring_enter(fd, pending, want, EnterFlags::GET_EVENTS, None)
+                io_uring_enter(fd, to_submit, min_complete, EnterFlags::GET_EVENTS, Some(&enter_wait))
             };
-            if let Err(errno) = entered {
-                if retryable(errno) {
-                    if enter_retries >= MAX_SHORT_IO_RETRIES {
-                        if sq_head.load(Ordering::Acquire) == start {
-                            sq_tail.store(start, Ordering::Release);
-                            return Err(os(BulkOp::RingSetup, errno));
-                        }
-                        // Kernel already took SQEs: keep reaping so we never drop live buffers.
-                        continue;
-                    }
-                    enter_retries = enter_retries.saturating_add(1);
-                    stats.short_io_retries = stats.short_io_retries.saturating_add(1);
-                    continue;
-                }
-                if sq_head.load(Ordering::Acquire) == start {
+            let kernel_took_any = sq_head.load(Ordering::Acquire) != start;
+            let cq_has_ready = cq_tail.load(Ordering::Acquire) != cursor;
+            let (action, count_retry) = wait_state.on_enter(entered, kernel_took_any, cq_has_ready);
+            if count_retry {
+                stats.short_io_retries = stats.short_io_retries.saturating_add(1);
+            }
+            match action {
+                RingEnterAction::Retry { .. } => {}
+                RingEnterAction::RollbackAndFail(errno) => {
                     sq_tail.store(start, Ordering::Release);
                     return Err(os(BulkOp::RingSetup, errno));
                 }
-                if cq_tail.load(Ordering::Acquire) == cursor {
-                    abort();
-                }
+                RingEnterAction::AbortUnreapable(_) => abort(),
             }
         }
         Ok(())
@@ -982,18 +1127,6 @@ impl LinuxSliceWriter<'static> {
     /// Refuses `O_APPEND` descriptors since Linux `WRITE_FIXED` ignores explicit offsets on them.
     #[blaze::noalloc]
     pub fn from_owned_fd(file: OwnedFd) -> Result<Self, BulkError> {
-        Self::bind(file, SetupFlags::SINGLE_ISSUER | SetupFlags::COOP_TASKRUN | SetupFlags::SUBMIT_ALL)
-    }
-
-    /// Binds an output descriptor to a ring that can be used by different workers in turn.
-    /// The caller still needs exclusive access for each submission.
-    #[blaze::noalloc]
-    pub fn from_owned_fd_worker_pool(file: OwnedFd) -> Result<Self, BulkError> {
-        Self::bind(file, SetupFlags::SUBMIT_ALL)
-    }
-
-    #[blaze::noalloc]
-    fn bind(file: OwnedFd, flags: SetupFlags) -> Result<Self, BulkError> {
         let open_flags = crate::linux::fdctl::status_flags(file.fd())
             .map_err(|errno| os(BulkOp::Open, errno))?;
         if open_flags.contains(OpenFlags::APPEND) {
@@ -1002,7 +1135,7 @@ impl LinuxSliceWriter<'static> {
                 "O_APPEND descriptor cannot perform positioned disjoint writes",
             ));
         }
-        let mut ring = LinuxBulkRing::with_flags(flags)?;
+        let mut ring = LinuxBulkRing::new()?;
         ring.set_file(0, file.fd().raw())?;
         Ok(Self {
             file,
@@ -1340,4 +1473,101 @@ pub(super) fn read_host_file_chunked(
     read_chunks(pool, stats, on_chunk, MAX_RW_BYTES, |buf, offset| {
         pread(file.fd(), buf, offset)
     })
+}
+
+#[cfg(test)]
+mod ring_wait_tests {
+    use super::{RingEnterAction, RingWaitState};
+    use crate::{Errno, linux::ETIME};
+
+    /// Deterministic state-machine test (Rule 43): verifies `RingWaitState` handles `EBUSY`
+    /// CQ-overflow flushes, bounded `ETIME` wait slices, `EINTR`/`EAGAIN` retry caps, progress
+    /// resets, and safe rollback vs unreapable abort across all interleavings.
+    #[test]
+    fn linux_bulk_ring_wait_state_machine_handles_ebusy_etime_eintr_and_bounds() {
+        // 1. EBUSY switches next enter to CQ-flush-only (`to_submit = 0, min_complete = 1`)
+        //    rather than aborting, then resets once a completion arrives.
+        let mut state = RingWaitState::new(3, 4);
+        assert_eq!(state.enter_args(8, 8), (8, 8));
+        assert_eq!(
+            state.on_enter(Err(Errno::Busy), true, false),
+            (RingEnterAction::Retry { flush_cq_only: true }, true),
+        );
+        assert_eq!(state.enter_args(8, 8), (0, 1));
+        assert_eq!(
+            state.on_enter(Ok(0), true, true),
+            (RingEnterAction::Retry { flush_cq_only: false }, false),
+        );
+        state.on_progress();
+        assert_eq!(state.enter_args(4, 4), (4, 4));
+
+        // 2. Bounded ETIME slices: retries up to `max_wait_slices - 1`, then rolls back cleanly
+        //    if the kernel took no SQEs, or aborts loudly if SQEs are still in flight.
+        let mut rollback = RingWaitState::new(3, 3);
+        assert_eq!(rollback.on_enter(Err(ETIME), false, false), (RingEnterAction::Retry { flush_cq_only: false }, false));
+        assert_eq!(rollback.on_enter(Err(ETIME), false, false), (RingEnterAction::Retry { flush_cq_only: false }, false));
+        assert_eq!(rollback.on_enter(Err(ETIME), false, false), (RingEnterAction::RollbackAndFail(ETIME), false));
+
+        let mut in_flight = RingWaitState::new(3, 2);
+        assert_eq!(in_flight.on_enter(Err(ETIME), true, false), (RingEnterAction::Retry { flush_cq_only: false }, false));
+        assert_eq!(in_flight.on_enter(Err(ETIME), true, false), (RingEnterAction::AbortUnreapable(ETIME), false));
+
+        // 3. Persistent EINTR after kernel took SQEs terminates strictly in finite steps
+        //    (never loops forever like the old unbounded `continue`).
+        let mut eintr = RingWaitState::new(2, 2);
+        let mut steps = 0usize;
+        let final_action = loop {
+            steps += 1;
+            assert!(steps <= 16, "EINTR retry loop must be strictly bounded");
+            let (action, counted) = eintr.on_enter(Err(Errno::Intr), true, false);
+            assert!(counted);
+            if !matches!(action, RingEnterAction::Retry { .. }) {
+                break action;
+            }
+        };
+        assert_eq!(final_action, RingEnterAction::AbortUnreapable(Errno::Intr));
+
+        // 4. Deterministic fuzz over 256 seeded sequences of enter outcomes + progress flags:
+        //    every sequence either makes progress or terminates within `max_retries + max_wait_slices + 2`.
+        let mut rng: u64 = 0x28c0_beef_cafe_1234;
+        for _ in 0..256 {
+            let mut s = RingWaitState::new(4, 3);
+            let mut stalled_steps = 0usize;
+            for _ in 0..32 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let event = match rng % 6 {
+                    0 => Ok(1),
+                    1 => Err(ETIME),
+                    2 => Err(Errno::Busy),
+                    3 => Err(Errno::Intr),
+                    4 => Err(Errno::Again),
+                    _ => Err(Errno::Io),
+                };
+                let took = (rng & 0x100) != 0;
+                let cq_ready = (rng & 0x200) != 0;
+                let (action, _) = s.on_enter(event, took, cq_ready);
+                if cq_ready {
+                    s.on_progress();
+                    stalled_steps = 0;
+                    continue;
+                }
+                match action {
+                    RingEnterAction::Retry { .. } => {
+                        stalled_steps += 1;
+                        assert!(stalled_steps <= 8, "unbounded stall detected in RingWaitState");
+                    }
+                    RingEnterAction::RollbackAndFail(_) => {
+                        assert!(!took, "must never roll back sq_tail after kernel took SQEs");
+                        break;
+                    }
+                    RingEnterAction::AbortUnreapable(_) => {
+                        assert!(took, "must roll back instead of aborting when kernel took 0 SQEs");
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }

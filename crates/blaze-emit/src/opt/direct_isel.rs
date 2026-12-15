@@ -1679,13 +1679,15 @@ impl<'a> DirectFastIselSink<'a> {
     /// per-`MBlock` `Live`/`Dead` events while streaming so [`Self::pack_slots_colored`] can
     /// color disjoint/dead local stack slots before [`Self::resolve_deferred_defs`] patches them.
     fn record_slot_op_events(&mut self, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32]) {
+        const SLOT_PROV_UNVISITED: u32 = u32::MAX - 1;
         if self.slot_recs.is_empty() || self.slot_prov_incomplete {
             return;
         }
         let v_idx = val.index();
         if self.val_slot_prov.len() <= v_idx {
-            self.val_slot_prov.resize(v_idx.saturating_add(1), NONE_U32);
+            self.val_slot_prov.resize(v_idx.saturating_add(1), SLOT_PROV_UNVISITED);
         }
+        self.val_slot_prov[v_idx] = NONE_U32;
         let slot_count = self.slot_recs.len();
         let mblk = self.cur_mblk.0;
         if op == Op::SlotLive {
@@ -1699,22 +1701,25 @@ impl<'a> DirectFastIselSink<'a> {
         } else if op == Op::SlotAddr {
             if to_idx(data) < slot_count {
                 self.val_slot_prov[v_idx] = data;
+                self.push_slot_event(mblk, data, false);
             }
         } else if op == Op::PtrAdd || op == Op::PtrWithAddr {
             if let Some(&src_raw) = extra.first() {
                 let src_idx = to_idx(src_raw);
-                if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
-                    self.val_slot_prov[v_idx] = inherited;
-                } else {
-                    self.slot_prov_incomplete = true;
+                match self.val_slot_prov.get(src_idx).copied() {
+                    Some(inherited) if inherited != SLOT_PROV_UNVISITED => {
+                        self.val_slot_prov[v_idx] = inherited;
+                    }
+                    _ => self.slot_prov_incomplete = true,
                 }
             }
         } else if op == Op::Freeze || op == Op::AddrSpaceCast {
             let src_idx = to_idx(data);
-            if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
-                self.val_slot_prov[v_idx] = inherited;
-            } else {
-                self.slot_prov_incomplete = true;
+            match self.val_slot_prov.get(src_idx).copied() {
+                Some(inherited) if inherited != SLOT_PROV_UNVISITED => {
+                    self.val_slot_prov[v_idx] = inherited;
+                }
+                _ => self.slot_prov_incomplete = true,
             }
         } else if op == Op::Switch {
             let scrut = Value(extra.first().copied().unwrap_or(0));
@@ -1722,15 +1727,16 @@ impl<'a> DirectFastIselSink<'a> {
             let scrut_words = to_idx(scrut_ty.const_words());
             let mut mark_use = |this: &mut Self, v_raw: u32| {
                 let vi = to_idx(v_raw);
-                if let Some(&s_raw) = this.val_slot_prov.get(vi) {
-                    if s_raw != NONE_U32 {
-                        this.push_slot_event(mblk, s_raw, false);
-                        if let Some(nk) = this.slot_never_kill.get_mut(to_idx(s_raw)) {
-                            *nk = true;
+                match this.val_slot_prov.get(vi).copied() {
+                    Some(s_raw) if s_raw != SLOT_PROV_UNVISITED => {
+                        if s_raw != NONE_U32 {
+                            this.push_slot_event(mblk, s_raw, false);
+                            if let Some(nk) = this.slot_never_kill.get_mut(to_idx(s_raw)) {
+                                *nk = true;
+                            }
                         }
                     }
-                } else {
-                    this.slot_prov_incomplete = true;
+                    _ => this.slot_prov_incomplete = true,
                 }
             };
             mark_use(self, scrut.0);
@@ -1773,22 +1779,23 @@ impl<'a> DirectFastIselSink<'a> {
                     let escapes = crate::pass::frame::slot_value_operand_escapes(op, val_ord);
                     val_ord += 1;
                     let vi = to_idx(v_raw);
-                    if let Some(&s_raw) = val_slot_prov.get(vi) {
-                        if s_raw != NONE_U32 {
-                            if *first_event_slot == NONE_U32 {
-                                *first_event_slot = s_raw;
-                            } else if *first_event_slot != s_raw {
-                                *multi_event_slots = true;
-                            }
-                            slot_events.push((mblk, s_raw << 1));
-                            if escapes
-                                && let Some(nk) = slot_never_kill.get_mut(to_idx(s_raw))
-                            {
-                                *nk = true;
+                    match val_slot_prov.get(vi).copied() {
+                        Some(s_raw) if s_raw != SLOT_PROV_UNVISITED => {
+                            if s_raw != NONE_U32 {
+                                if *first_event_slot == NONE_U32 {
+                                    *first_event_slot = s_raw;
+                                } else if *first_event_slot != s_raw {
+                                    *multi_event_slots = true;
+                                }
+                                slot_events.push((mblk, s_raw << 1));
+                                if escapes
+                                    && let Some(nk) = slot_never_kill.get_mut(to_idx(s_raw))
+                                {
+                                    *nk = true;
+                                }
                             }
                         }
-                    } else {
-                        incomplete = true;
+                        _ => incomplete = true,
                     }
                 }
                 Ok(())
@@ -7130,5 +7137,33 @@ mod tests {
             let f: extern "C" fn() -> i64 = exec.as_fn();
             assert_eq!(f(), 42);
         }
+
+        // 3. Wave 28C: `SlotAddr(s0)` without a preceding `SlotLive(s0)` must start `s0`'s
+        //    live interval immediately so `s1` living/dying before `s0` is accessed stays disjoint.
+        let slot_addr_live = compile_via_direct_sink(|b| {
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let s0 = b.slot(1024, 3, SlotKind::Named);
+            let s1 = b.slot(1024, 3, SlotKind::Named);
+            let p0 = b.slot_addr(s0);
+            b.slot_live(s1);
+            let p1 = b.slot_addr(s1);
+            let c1 = b.iconst(Ty::I64, 1);
+            b.store(Flags::NONE, c1, p1, 0, MemAttrs::aligned(3));
+            let v1 = b.load(Ty::I64, Flags::NONE, p1, 0, MemAttrs::aligned(3));
+            b.slot_dead(s1);
+            let c0 = b.iconst(Ty::I64, 2);
+            b.store(Flags::NONE, c0, p0, 0, MemAttrs::aligned(3));
+            let v0 = b.load(Ty::I64, Flags::NONE, p0, 0, MemAttrs::aligned(3));
+            let sum = b.binary(Op::Add, Flags::NONE, v0, v1);
+            b.ret(&[sum]);
+        }, alloc);
+        assert!(
+            slot_addr_live.stats.frame_bytes >= 2048,
+            "SlotAddr-live s0 (1024 B) and s1 (1024 B) must stay disjoint, got frame_bytes={}",
+            slot_addr_live.stats.frame_bytes,
+        );
     }
 }
