@@ -628,6 +628,9 @@ mod tests {
         fn side(&self, _: usize) -> Side { Side::Target }
         fn proc_macro(&self, _: usize) -> bool { false }
         fn toolchain(&self, at: usize) -> bool { at == 4 }
+        fn member_package(&self, at: usize) -> Option<&'static str> {
+            [Some("app"), Some("left"), Some("right"), Some("blaze-own"), None][at]
+        }
         fn refused(&self, _: usize) -> bool { false }
         fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
             self.visits[at].set(self.visits[at].get() + 1);
