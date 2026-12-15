@@ -9,7 +9,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec, cap::CompactVec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::plant::CapPlant;
@@ -197,107 +197,77 @@ pub fn encode_blzcap<'id, A: Allocator>(
     policy: &CapabilityPolicy<'id>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedVec<'id, u8>, ManifestError> {
-    let fs_allow = LinearGuard::new(sort_dedup_copy(policy.fs_allow.as_slice(), alloc)?, |v| {
-        v.free(alloc);
-    });
-    let fs_deny = LinearGuard::new(sort_dedup_copy(policy.fs_deny.as_slice(), alloc)?, |v| {
-        v.free(alloc);
-    });
-    let net_allow = LinearGuard::new(sort_dedup_copy(policy.net_allow.as_slice(), alloc)?, |v| {
-        v.free(alloc);
-    });
-    let net_deny = LinearGuard::new(sort_dedup_copy(policy.net_deny.as_slice(), alloc)?, |v| {
-        v.free(alloc);
-    });
-    let env_allow = LinearGuard::new(sort_dedup_copy(policy.env_allow.as_slice(), alloc)?, |v| {
-        v.free(alloc);
-    });
-    let env_deny = LinearGuard::new(sort_dedup_copy(policy.env_deny.as_slice(), alloc)?, |v| {
-        v.free(alloc);
-    });
-    let proc_allow =
-        LinearGuard::new(sort_dedup_copy(policy.proc_allow.as_slice(), alloc)?, |v| {
-            v.free(alloc);
-        });
-    let proc_deny = LinearGuard::new(sort_dedup_copy(policy.proc_deny.as_slice(), alloc)?, |v| {
-        v.free(alloc);
-    });
-    let mut out = UnmanagedVec::new();
+    // Keep the CLI's branded output buffer, but sort each section in capability-owned scratch.
+    let scratch = Erased::new(alloc.alloc());
+    let fs_allow = with alloc = scratch.handle() { sort_dedup_copy(policy.fs_allow.as_slice()) }?;
+    let fs_deny = with alloc = scratch.handle() { sort_dedup_copy(policy.fs_deny.as_slice()) }?;
+    let net_allow = with alloc = scratch.handle() { sort_dedup_copy(policy.net_allow.as_slice()) }?;
+    let net_deny = with alloc = scratch.handle() { sort_dedup_copy(policy.net_deny.as_slice()) }?;
+    let env_allow = with alloc = scratch.handle() { sort_dedup_copy(policy.env_allow.as_slice()) }?;
+    let env_deny = with alloc = scratch.handle() { sort_dedup_copy(policy.env_deny.as_slice()) }?;
+    let proc_allow = with alloc = scratch.handle() { sort_dedup_copy(policy.proc_allow.as_slice()) }?;
+    let proc_deny = with alloc = scratch.handle() { sort_dedup_copy(policy.proc_deny.as_slice()) }?;
+    let mut out = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, u8>| v.free(alloc));
 
-    let res = (|| -> Result<(), ManifestError> {
-        let mut flags: u16 = 0;
-        if policy.allow_all {
-            flags |= FLAG_ALLOW_ALL;
-        }
-        if policy.enforce_builtin_denies {
-            flags |= FLAG_ENFORCE_BUILTIN_DENIES;
-        }
-        if policy.allow_stdio {
-            flags |= FLAG_ALLOW_STDIO;
-        }
-        if policy.allow_monotonic_clock {
-            flags |= FLAG_ALLOW_MONOTONIC_CLOCK;
-        }
-        if policy.allow_deterministic_rng {
-            flags |= FLAG_ALLOW_DETERMINISTIC_RNG;
-        }
+    let mut flags: u16 = 0;
+    if policy.allow_all {
+        flags |= FLAG_ALLOW_ALL;
+    }
+    if policy.enforce_builtin_denies {
+        flags |= FLAG_ENFORCE_BUILTIN_DENIES;
+    }
+    if policy.allow_stdio {
+        flags |= FLAG_ALLOW_STDIO;
+    }
+    if policy.allow_monotonic_clock {
+        flags |= FLAG_ALLOW_MONOTONIC_CLOCK;
+    }
+    if policy.allow_deterministic_rng {
+        flags |= FLAG_ALLOW_DETERMINISTIC_RNG;
+    }
 
-        push_bytes(&mut out, &BLZCAP_MAGIC, alloc)?;
-        push_u16(&mut out, BLZCAP_VERSION, alloc)?;
-        push_u16(&mut out, flags, alloc)?;
-        push_u64(&mut out, policy.limits.max_memory_bytes, alloc)?;
-        push_u64(&mut out, policy.limits.max_fuel, alloc)?;
-        push_u32(&mut out, policy.limits.max_open_fds, alloc)?;
-
-        push_section_count(&mut out, fs_allow.len(), alloc)?;
-        push_section_count(&mut out, fs_deny.len(), alloc)?;
-        push_section_count(&mut out, net_allow.len(), alloc)?;
-        push_section_count(&mut out, net_deny.len(), alloc)?;
-        push_section_count(&mut out, env_allow.len(), alloc)?;
-        push_section_count(&mut out, env_deny.len(), alloc)?;
-        push_section_count(&mut out, proc_allow.len(), alloc)?;
-        push_section_count(&mut out, proc_deny.len(), alloc)?;
-
-        for r in fs_allow.as_slice() {
-            encode_fs_rule(&mut out, r, alloc)?;
-        }
-        for r in fs_deny.as_slice() {
-            encode_fs_rule(&mut out, r, alloc)?;
-        }
-        for r in net_allow.as_slice() {
-            encode_net_rule(&mut out, r, alloc)?;
-        }
-        for r in net_deny.as_slice() {
-            encode_net_rule(&mut out, r, alloc)?;
-        }
-        for r in env_allow.as_slice() {
-            encode_len_str(&mut out, r.var_name.as_str(), alloc)?;
-        }
-        for r in env_deny.as_slice() {
-            encode_len_str(&mut out, r.var_name.as_str(), alloc)?;
-        }
-        for r in proc_allow.as_slice() {
-            encode_len_str(&mut out, r.executable.as_str(), alloc)?;
-        }
-        for r in proc_deny.as_slice() {
-            encode_len_str(&mut out, r.executable.as_str(), alloc)?;
-        }
-
-        if out.len() + TRAILER_LEN > MAX_MANIFEST_BYTES {
+    let mut emit = |bytes: &[u8]| -> Result<(), ManifestError> {
+        if out.len().saturating_add(bytes.len()) > MAX_MANIFEST_BYTES {
             return Err(ManifestError::TooLarge);
         }
-        let digest = blaze_blake3::hash(out.as_slice());
-        push_bytes(&mut out, &digest, alloc)?;
+        out.try_extend_from_slice(alloc, bytes)?;
         Ok(())
-    })();
+    };
+    emit(&BLZCAP_MAGIC)?;
+    emit(&BLZCAP_VERSION.to_le_bytes())?;
+    emit(&flags.to_le_bytes())?;
+    emit(&policy.limits.max_memory_bytes.to_le_bytes())?;
+    emit(&policy.limits.max_fuel.to_le_bytes())?;
+    emit(&policy.limits.max_open_fds.to_le_bytes())?;
 
-    match res {
-        Ok(()) => Ok(out),
-        Err(e) => {
-            out.free(alloc);
-            Err(e)
-        }
+    // Each source section was bounded before sorting, and deduplication only shrinks it.
+    for count in [
+        fs_allow.len(), fs_deny.len(), net_allow.len(), net_deny.len(),
+        env_allow.len(), env_deny.len(), proc_allow.len(), proc_deny.len(),
+    ] {
+        let count = u16::try_from(count).map_err(|_| ManifestError::TooManyRules)?;
+        emit(&count.to_le_bytes())?;
     }
+    for rule in fs_allow.iter().chain(fs_deny.iter()) {
+        emit(&[rule.access.bits()])?;
+        encode_len_str(&mut emit, rule.canonical_prefix.as_str())?;
+    }
+    for rule in net_allow.iter().chain(net_deny.iter()) {
+        encode_net_rule(&mut emit, rule)?;
+    }
+    for rule in env_allow.iter().chain(env_deny.iter()) {
+        encode_len_str(&mut emit, rule.var_name.as_str())?;
+    }
+    for rule in proc_allow.iter().chain(proc_deny.iter()) {
+        encode_len_str(&mut emit, rule.executable.as_str())?;
+    }
+
+    if out.len() + TRAILER_LEN > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::TooLarge);
+    }
+    let digest = blaze_blake3::hash(out.as_slice());
+    out.try_extend_from_slice(alloc, &digest)?;
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Verifies and decodes a `.blzcap` binary manifest into a Rule-74 [`VerifiedCapManifest`].
@@ -355,212 +325,109 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
     let proc_allow_n = cur.read_section_count()?;
     let proc_deny_n = cur.read_section_count()?;
 
-    let mut policy = CapabilityPolicy {
+    let policy = CapabilityPolicy {
         allow_all: (flags & FLAG_ALLOW_ALL) != 0,
         enforce_builtin_denies: (flags & FLAG_ENFORCE_BUILTIN_DENIES) != 0,
         allow_stdio: (flags & FLAG_ALLOW_STDIO) != 0,
         allow_monotonic_clock: (flags & FLAG_ALLOW_MONOTONIC_CLOCK) != 0,
         allow_deterministic_rng: (flags & FLAG_ALLOW_DETERMINISTIC_RNG) != 0,
-        fs_allow: UnmanagedVec::new(),
-        fs_deny: UnmanagedVec::new(),
-        net_allow: UnmanagedVec::new(),
-        net_deny: UnmanagedVec::new(),
-        env_allow: UnmanagedVec::new(),
-        env_deny: UnmanagedVec::new(),
-        proc_allow: UnmanagedVec::new(),
-        proc_deny: UnmanagedVec::new(),
         limits: ResourceLimits { max_memory_bytes, max_fuel, max_open_fds },
+        ..CapabilityPolicy::pure_dependency()
     };
+    let mut policy = LinearGuard::new(policy, |p: CapabilityPolicy<'id>| p.free(alloc));
 
-    let res = (|| -> Result<(), ManifestError> {
-        for _ in 0..fs_allow_n {
-            let rule = decode_fs_rule(&mut cur)?;
-            policy.allow_fs(rule, alloc)?;
-        }
-        for _ in 0..fs_deny_n {
-            let rule = decode_fs_rule(&mut cur)?;
-            policy.deny_fs(rule, alloc)?;
-        }
-        for _ in 0..net_allow_n {
-            let rule = decode_net_rule(&mut cur)?;
-            policy.allow_net(rule, alloc)?;
-        }
-        for _ in 0..net_deny_n {
-            let rule = decode_net_rule(&mut cur)?;
-            policy.deny_net(rule, alloc)?;
-        }
-        for _ in 0..env_allow_n {
-            let s = cur.read_str()?;
-            policy.allow_env(EnvRule { var_name: FixedName::from_env_name(s)? }, alloc)?;
-        }
-        for _ in 0..env_deny_n {
-            let s = cur.read_str()?;
-            policy.deny_env(EnvRule { var_name: FixedName::from_env_name(s)? }, alloc)?;
-        }
-        for _ in 0..proc_allow_n {
-            let s = cur.read_str()?;
-            policy.allow_proc(ProcRule { executable: FixedName::from_executable(s)? }, alloc)?;
-        }
-        for _ in 0..proc_deny_n {
-            let s = cur.read_str()?;
-            policy.deny_proc(ProcRule { executable: FixedName::from_executable(s)? }, alloc)?;
-        }
-        if cur.remaining() != 0 {
-            return Err(ManifestError::TrailingBytes);
-        }
-        Ok(())
-    })();
-
-    match res {
-        Ok(()) => Ok(VerifiedCapManifest { policy, digest: computed }),
-        Err(e) => {
-            policy.free(alloc);
-            Err(e)
-        }
+    for _ in 0..fs_allow_n {
+        let rule = decode_fs_rule(&mut cur)?;
+        policy.allow_fs(rule, alloc)?;
     }
+    for _ in 0..fs_deny_n {
+        let rule = decode_fs_rule(&mut cur)?;
+        policy.deny_fs(rule, alloc)?;
+    }
+    for _ in 0..net_allow_n {
+        let rule = decode_net_rule(&mut cur)?;
+        policy.allow_net(rule, alloc)?;
+    }
+    for _ in 0..net_deny_n {
+        let rule = decode_net_rule(&mut cur)?;
+        policy.deny_net(rule, alloc)?;
+    }
+    for _ in 0..env_allow_n {
+        let s = cur.read_str()?;
+        policy.allow_env(EnvRule { var_name: FixedName::from_env_name(s)? }, alloc)?;
+    }
+    for _ in 0..env_deny_n {
+        let s = cur.read_str()?;
+        policy.deny_env(EnvRule { var_name: FixedName::from_env_name(s)? }, alloc)?;
+    }
+    for _ in 0..proc_allow_n {
+        let s = cur.read_str()?;
+        policy.allow_proc(ProcRule { executable: FixedName::from_executable(s)? }, alloc)?;
+    }
+    for _ in 0..proc_deny_n {
+        let s = cur.read_str()?;
+        policy.deny_proc(ProcRule { executable: FixedName::from_executable(s)? }, alloc)?;
+    }
+    if cur.remaining() != 0 {
+        return Err(ManifestError::TrailingBytes);
+    }
+    Ok(VerifiedCapManifest { policy: LinearGuard::dismiss(policy), digest: computed })
 }
 
-fn sort_dedup_copy<'id, T: Copy + Ord, A: Allocator>(
+fn sort_dedup_copy<'a, T: Copy + Ord>(
     slice: &[T],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, T>, ManifestError> {
+) -> Result<LinearGuard<CompactVec<T>, impl FnOnce(CompactVec<T>) + 'a>, ManifestError> using alloc: Alloc<'a> {
     if slice.len() > MAX_RULES_PER_SECTION {
         return Err(ManifestError::TooManyRules);
     }
-    let mut v = UnmanagedVec::new();
-    if let Err(e) = v.try_extend_from_slice(alloc, slice) {
-        v.free(alloc);
-        return Err(ManifestError::Alloc(e));
-    }
-    // Insertion sort on bounded <= 512 items: zero extra allocation, deterministic, `#![no_std]`.
-    let s = v.as_mut_slice();
-    let mut i: usize = 1;
-    while i < s.len() {
-        let mut j = i;
-        while j > 0 && s[j - 1] > s[j] {
-            s.swap(j - 1, j);
-            j -= 1;
-        }
-        i += 1;
-    }
-    // Deduplicate adjacent identical elements in place.
-    let mut write: usize = 0;
-    let mut read: usize = 0;
-    while read < v.len() {
-        let item = v.as_slice()[read];
-        if write == 0 || v.as_slice()[write - 1] != item {
-            v.as_mut_slice()[write] = item;
+    let mut v = LinearGuard::new(CompactVec::try_from_slice(slice)?, move |v: CompactVec<T>| v.drop_with(alloc));
+    v.sort_unstable();
+    let mut write = 0;
+    for read in 0..v.len() {
+        let item = v[read];
+        if write == 0 || v[write - 1] != item {
+            v[write] = item;
             write += 1;
         }
-        read += 1;
     }
-    while v.len() > write {
-        let _ = v.pop();
-    }
+    v.truncate(write);
     Ok(v)
 }
 
-fn push_bytes<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    bytes: &[u8],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), ManifestError> {
-    if out.len().saturating_add(bytes.len()) > MAX_MANIFEST_BYTES {
-        return Err(ManifestError::TooLarge);
-    }
-    out.try_extend_from_slice(alloc, bytes)?;
-    Ok(())
-}
-
-fn push_u8<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    v: u8,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), ManifestError> {
-    push_bytes(out, &[v], alloc)
-}
-
-fn push_u16<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    v: u16,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), ManifestError> {
-    push_bytes(out, &v.to_le_bytes(), alloc)
-}
-
-fn push_u32<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    v: u32,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), ManifestError> {
-    push_bytes(out, &v.to_le_bytes(), alloc)
-}
-
-fn push_u64<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    v: u64,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), ManifestError> {
-    push_bytes(out, &v.to_le_bytes(), alloc)
-}
-
-fn push_section_count<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    count: usize,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), ManifestError> {
-    if count > MAX_RULES_PER_SECTION {
-        return Err(ManifestError::TooManyRules);
-    }
-    let c = u16::try_from(count).map_err(|_| ManifestError::TooManyRules)?;
-    push_u16(out, c, alloc)
-}
-
-fn encode_len_str<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
+fn encode_len_str(
+    emit: &mut impl FnMut(&[u8]) -> Result<(), ManifestError>,
     s: &str,
-    alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), ManifestError> {
     let len = u16::try_from(s.len()).map_err(|_| ManifestError::TooLarge)?;
-    push_u16(out, len, alloc)?;
-    push_bytes(out, s.as_bytes(), alloc)
+    emit(&len.to_le_bytes())?;
+    emit(s.as_bytes())
 }
 
-fn encode_fs_rule<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    rule: &FsRule,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), ManifestError> {
-    push_u8(out, rule.access.bits(), alloc)?;
-    encode_len_str(out, rule.canonical_prefix.as_str(), alloc)
-}
-
-fn encode_net_rule<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
+fn encode_net_rule(
+    emit: &mut impl FnMut(&[u8]) -> Result<(), ManifestError>,
     rule: &NetRule,
-    alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), ManifestError> {
     let kind_tag = match rule.kind {
         NetKind::Connect => NET_KIND_CONNECT,
         NetKind::Listen => NET_KIND_LISTEN,
     };
-    push_u8(out, kind_tag, alloc)?;
-    push_u16(out, rule.port.start, alloc)?;
-    push_u16(out, rule.port.end, alloc)?;
+    emit(&[kind_tag])?;
+    emit(&rule.port.start.to_le_bytes())?;
+    emit(&rule.port.end.to_le_bytes())?;
     match &rule.host {
         HostPattern::ExactHost(h) => {
-            push_u8(out, HOST_TAG_EXACT, alloc)?;
-            encode_len_str(out, h.as_str(), alloc)
+            emit(&[HOST_TAG_EXACT])?;
+            encode_len_str(emit, h.as_str())
         }
         HostPattern::SuffixDomain(s) => {
-            push_u8(out, HOST_TAG_SUFFIX, alloc)?;
-            encode_len_str(out, s.as_str(), alloc)
+            emit(&[HOST_TAG_SUFFIX])?;
+            encode_len_str(emit, s.as_str())
         }
-        HostPattern::LoopbackOnly => push_u8(out, HOST_TAG_LOOPBACK, alloc),
+        HostPattern::LoopbackOnly => emit(&[HOST_TAG_LOOPBACK]),
         HostPattern::CidrV4(c) => {
-            push_u8(out, HOST_TAG_CIDR_V4, alloc)?;
-            push_bytes(out, &c.addr, alloc)?;
-            push_u8(out, c.prefix_len, alloc)
+            emit(&[HOST_TAG_CIDR_V4])?;
+            emit(&c.addr)?;
+            emit(&[c.prefix_len])
         }
     }
 }

@@ -31,14 +31,16 @@ fn a_waited_task_comes_under_the_failure_its_chain_ends_at() {
         TaskFailure { name: script, why: Why::NotBuilt },
         waited(orphan, dropped),
         waited(scope, script),
+        waited(reader, scope),
     ];
     let groups = by_cause(&failures, blaze_own::testing::heap().alloc()).expect("no ring");
-    let seen: std::vec::Vec<(Cause, std::vec::Vec<Name>)> = groups.iter().map(|g| (g.cause, g.waited.iter().copied().collect())).collect();
-    let mut under_script = std::vec![scope, reader];
+    let mut under_script = [scope, reader];
     under_script.sort_unstable();
-    let mut want = std::vec![(Cause::Failed(script), under_script), (Cause::Dropped(dropped), std::vec![orphan])];
-    want.sort_unstable_by_key(|(cause, _)| *cause);
-    assert_eq!(seen, want, "groups by cause");
+    assert_eq!(groups.len(), 2, "groups by cause: {groups:?}");
+    assert_eq!(groups[0].cause, Cause::Failed(script));
+    assert_eq!(groups[0].waited.as_slice(), &under_script);
+    assert_eq!(groups[1].cause, Cause::Dropped(dropped));
+    assert_eq!(groups[1].waited.as_slice(), &[orphan]);
 }
 
 /// A ring of waits is refused by name, never broken at a guess (rule 3).

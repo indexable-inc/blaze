@@ -37,7 +37,7 @@ mod tests;
 
 use core::fmt;
 
-use blaze_own::{AVec, AllocFailure};
+use blaze_own::{AVec, Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 pub use block::{GetCost, Scheme};
 pub use ids::{IdView, encode_ids};
@@ -84,10 +84,40 @@ impl fmt::Display for EncError {
 
 impl core::error::Error for EncError {}
 
-/// Appends `bytes`; refused with nothing written.
-pub(crate) fn put(out: &mut AVec<'_, u8>, bytes: &[u8]) -> Result<(), EncError> {
-    Ok(out.try_extend_from_slice(bytes)?)
+/// Bind scratch storage to its allocating context across fallible encoder steps.
+fn scratch<'a, T>(
+    capacity: usize,
+) -> Result<LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + use<'a, T>>, EncError>
+using alloc: Alloc<'a> {
+    Ok(LinearGuard::new(Vec::try_with_capacity(capacity)?, move |v| v.drop_with(alloc)))
 }
+
+/// The public encoders append to caller-owned buffers whose allocator may differ
+/// from scratch. Keep that choice at the boundary and share the byte layout.
+trait Output: core::ops::DerefMut<Target = [u8]> {
+    fn put(#[blaze::consumes] &mut self, bytes: &[u8]) -> Result<(), EncError> using alloc: Alloc<'_>;
+    fn zeros(#[blaze::consumes] &mut self, n: usize) -> Result<&mut [u8], EncError> using alloc: Alloc<'_>;
+}
+
+macro_rules! impl_output {
+    ($buffer:ty) => {
+        impl Output for $buffer {
+            fn put(#[blaze::consumes] &mut self, bytes: &[u8]) -> Result<(), EncError> using alloc: Alloc<'_> {
+                Ok(self.try_extend_from_slice(bytes)?)
+            }
+
+            fn zeros(#[blaze::consumes] &mut self, n: usize) -> Result<&mut [u8], EncError> using alloc: Alloc<'_> {
+                self.try_reserve(n)?;
+                let start = self.len();
+                self.resize(start + n, 0);
+                Ok(&mut self[start..])
+            }
+        }
+    };
+}
+
+impl_output!(AVec<'_, u8>);
+impl_output!(Vec<u8>);
 
 /// `len` as the `u32` a header holds.
 pub(crate) fn len32(len: usize, what: &'static str) -> Result<u32, EncError> {

@@ -7,7 +7,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec, replace_linear};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, cap::CompactVec, replace_linear};
 use blaze_text::{Put, Show, Writes};
 
 use crate::plant::CapPlant;
@@ -301,169 +301,152 @@ impl<'id> CapabilityPolicy<'id> {
             return self.attenuate_planted_union(requested, alloc);
         }
 
-        let mut out = Self {
+        let out = Self {
             allow_all: self.allow_all && requested.allow_all,
             enforce_builtin_denies: self.enforce_builtin_denies || requested.enforce_builtin_denies,
             allow_stdio: self.allow_stdio && requested.allow_stdio,
             allow_monotonic_clock: self.allow_monotonic_clock && requested.allow_monotonic_clock,
             allow_deterministic_rng: self.allow_deterministic_rng
                 && requested.allow_deterministic_rng,
-            fs_allow: UnmanagedVec::new(),
-            fs_deny: UnmanagedVec::new(),
-            net_allow: UnmanagedVec::new(),
-            net_deny: UnmanagedVec::new(),
-            env_allow: UnmanagedVec::new(),
-            env_deny: UnmanagedVec::new(),
-            proc_allow: UnmanagedVec::new(),
-            proc_deny: UnmanagedVec::new(),
             limits: self.limits.attenuate(requested.limits),
+            ..Self::pure_dependency()
         };
+        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
 
-        let res = (|| -> Result<(), CapError> {
-            // Denies ALWAYS union: any deny in parent OR child stays denied.
-            for &r in self.fs_deny.as_slice() {
-                push_unique(&mut out.fs_deny, r, alloc)?;
-            }
-            for &r in requested.fs_deny.as_slice() {
-                push_unique(&mut out.fs_deny, r, alloc)?;
-            }
-            for &r in self.net_deny.as_slice() {
-                push_unique(&mut out.net_deny, r, alloc)?;
-            }
-            for &r in requested.net_deny.as_slice() {
-                push_unique(&mut out.net_deny, r, alloc)?;
-            }
-            for &r in self.env_deny.as_slice() {
-                push_unique(&mut out.env_deny, r, alloc)?;
-            }
-            for &r in requested.env_deny.as_slice() {
-                push_unique(&mut out.env_deny, r, alloc)?;
-            }
-            for &r in self.proc_deny.as_slice() {
-                push_unique(&mut out.proc_deny, r, alloc)?;
-            }
-            for &r in requested.proc_deny.as_slice() {
-                push_unique(&mut out.proc_deny, r, alloc)?;
-            }
+        // Denies ALWAYS union: any deny in parent OR child stays denied.
+        for &r in self.fs_deny.as_slice() {
+            push_unique(&mut out.fs_deny, r, alloc)?;
+        }
+        for &r in requested.fs_deny.as_slice() {
+            push_unique(&mut out.fs_deny, r, alloc)?;
+        }
+        for &r in self.net_deny.as_slice() {
+            push_unique(&mut out.net_deny, r, alloc)?;
+        }
+        for &r in requested.net_deny.as_slice() {
+            push_unique(&mut out.net_deny, r, alloc)?;
+        }
+        for &r in self.env_deny.as_slice() {
+            push_unique(&mut out.env_deny, r, alloc)?;
+        }
+        for &r in requested.env_deny.as_slice() {
+            push_unique(&mut out.env_deny, r, alloc)?;
+        }
+        for &r in self.proc_deny.as_slice() {
+            push_unique(&mut out.proc_deny, r, alloc)?;
+        }
+        for &r in requested.proc_deny.as_slice() {
+            push_unique(&mut out.proc_deny, r, alloc)?;
+        }
 
-            // FS allow exact intersection.
-            match (self.allow_all, requested.allow_all) {
-                (true, true) => {}
-                (true, false) => {
-                    for &r in requested.fs_allow.as_slice() {
-                        push_unique(&mut out.fs_allow, r, alloc)?;
-                    }
-                }
-                (false, true) => {
-                    for &r in self.fs_allow.as_slice() {
-                        push_unique(&mut out.fs_allow, r, alloc)?;
-                    }
-                }
-                (false, false) => {
-                    for r1 in self.fs_allow.as_slice() {
-                        for r2 in requested.fs_allow.as_slice() {
-                            if let Some(inter) = r1.intersect(r2, plant) {
-                                push_unique(&mut out.fs_allow, inter, alloc)?;
-                            }
-                        }
-                    }
+        // FS allow exact intersection.
+        match (self.allow_all, requested.allow_all) {
+            (true, true) => {}
+            (true, false) => {
+                for &r in requested.fs_allow.as_slice() {
+                    push_unique(&mut out.fs_allow, r, alloc)?;
                 }
             }
-
-            // Net allow exact intersection.
-            match (self.allow_all, requested.allow_all) {
-                (true, true) => {}
-                (true, false) => {
-                    for &r in requested.net_allow.as_slice() {
-                        push_unique(&mut out.net_allow, r, alloc)?;
-                    }
-                }
-                (false, true) => {
-                    for &r in self.net_allow.as_slice() {
-                        push_unique(&mut out.net_allow, r, alloc)?;
-                    }
-                }
-                (false, false) => {
-                    for r1 in self.net_allow.as_slice() {
-                        for r2 in requested.net_allow.as_slice() {
-                            if let Some(inter) = r1.intersect(r2) {
-                                push_unique(&mut out.net_allow, inter, alloc)?;
-                            }
-                        }
-                    }
+            (false, true) => {
+                for &r in self.fs_allow.as_slice() {
+                    push_unique(&mut out.fs_allow, r, alloc)?;
                 }
             }
-
-            // Env allow exact intersection (preserving explicit secret-env allowlists when both
-            // parent and child allow the variable).
-            match (self.allow_all, requested.allow_all) {
-                (true, true) => {
-                    for &r in self.env_allow.as_slice() {
-                        if requested.evaluate_env(r.var_name.as_str()).is_ok() {
-                            push_unique(&mut out.env_allow, r, alloc)?;
-                        }
-                    }
-                    for &r in requested.env_allow.as_slice() {
-                        if self.evaluate_env(r.var_name.as_str()).is_ok() {
-                            push_unique(&mut out.env_allow, r, alloc)?;
+            (false, false) => {
+                for r1 in self.fs_allow.as_slice() {
+                    for r2 in requested.fs_allow.as_slice() {
+                        if let Some(inter) = r1.intersect(r2, plant) {
+                            push_unique(&mut out.fs_allow, inter, alloc)?;
                         }
                     }
                 }
-                (true, false) => {
-                    for &r in requested.env_allow.as_slice() {
-                        if self.evaluate_env(r.var_name.as_str()).is_ok() {
-                            push_unique(&mut out.env_allow, r, alloc)?;
-                        }
-                    }
-                }
-                (false, true) => {
-                    for &r in self.env_allow.as_slice() {
-                        if requested.evaluate_env(r.var_name.as_str()).is_ok() {
-                            push_unique(&mut out.env_allow, r, alloc)?;
-                        }
-                    }
-                }
-                (false, false) => {
-                    for &r1 in self.env_allow.as_slice() {
-                        if requested.env_allow.as_slice().contains(&r1) {
-                            push_unique(&mut out.env_allow, r1, alloc)?;
-                        }
-                    }
-                }
-            }
-
-            // Proc allow exact intersection.
-            match (self.allow_all, requested.allow_all) {
-                (true, true) => {}
-                (true, false) => {
-                    for &r in requested.proc_allow.as_slice() {
-                        push_unique(&mut out.proc_allow, r, alloc)?;
-                    }
-                }
-                (false, true) => {
-                    for &r in self.proc_allow.as_slice() {
-                        push_unique(&mut out.proc_allow, r, alloc)?;
-                    }
-                }
-                (false, false) => {
-                    for &r1 in self.proc_allow.as_slice() {
-                        if requested.proc_allow.as_slice().contains(&r1) {
-                            push_unique(&mut out.proc_allow, r1, alloc)?;
-                        }
-                    }
-                }
-            }
-
-            Ok(())
-        })();
-
-        match res {
-            Ok(()) => Ok(out),
-            Err(e) => {
-                out.free(alloc);
-                Err(e)
             }
         }
+
+        // Net allow exact intersection.
+        match (self.allow_all, requested.allow_all) {
+            (true, true) => {}
+            (true, false) => {
+                for &r in requested.net_allow.as_slice() {
+                    push_unique(&mut out.net_allow, r, alloc)?;
+                }
+            }
+            (false, true) => {
+                for &r in self.net_allow.as_slice() {
+                    push_unique(&mut out.net_allow, r, alloc)?;
+                }
+            }
+            (false, false) => {
+                for r1 in self.net_allow.as_slice() {
+                    for r2 in requested.net_allow.as_slice() {
+                        if let Some(inter) = r1.intersect(r2) {
+                            push_unique(&mut out.net_allow, inter, alloc)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Env allow exact intersection (preserving explicit secret-env allowlists when both
+        // parent and child allow the variable).
+        match (self.allow_all, requested.allow_all) {
+            (true, true) => {
+                for &r in self.env_allow.as_slice() {
+                    if requested.evaluate_env(r.var_name.as_str()).is_ok() {
+                        push_unique(&mut out.env_allow, r, alloc)?;
+                    }
+                }
+                for &r in requested.env_allow.as_slice() {
+                    if self.evaluate_env(r.var_name.as_str()).is_ok() {
+                        push_unique(&mut out.env_allow, r, alloc)?;
+                    }
+                }
+            }
+            (true, false) => {
+                for &r in requested.env_allow.as_slice() {
+                    if self.evaluate_env(r.var_name.as_str()).is_ok() {
+                        push_unique(&mut out.env_allow, r, alloc)?;
+                    }
+                }
+            }
+            (false, true) => {
+                for &r in self.env_allow.as_slice() {
+                    if requested.evaluate_env(r.var_name.as_str()).is_ok() {
+                        push_unique(&mut out.env_allow, r, alloc)?;
+                    }
+                }
+            }
+            (false, false) => {
+                for &r1 in self.env_allow.as_slice() {
+                    if requested.env_allow.as_slice().contains(&r1) {
+                        push_unique(&mut out.env_allow, r1, alloc)?;
+                    }
+                }
+            }
+        }
+
+        // Proc allow exact intersection.
+        match (self.allow_all, requested.allow_all) {
+            (true, true) => {}
+            (true, false) => {
+                for &r in requested.proc_allow.as_slice() {
+                    push_unique(&mut out.proc_allow, r, alloc)?;
+                }
+            }
+            (false, true) => {
+                for &r in self.proc_allow.as_slice() {
+                    push_unique(&mut out.proc_allow, r, alloc)?;
+                }
+            }
+            (false, false) => {
+                for &r1 in self.proc_allow.as_slice() {
+                    if requested.proc_allow.as_slice().contains(&r1) {
+                        push_unique(&mut out.proc_allow, r1, alloc)?;
+                    }
+                }
+            }
+        }
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Deliberately broken union attenuation for the `AttenuateUnionInsteadOfIntersection`
@@ -473,61 +456,46 @@ impl<'id> CapabilityPolicy<'id> {
         requested: &Self,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, CapError> {
-        let mut out = Self {
+        let out = Self {
             allow_all: self.allow_all || requested.allow_all,
             enforce_builtin_denies: self.enforce_builtin_denies && requested.enforce_builtin_denies,
             allow_stdio: self.allow_stdio || requested.allow_stdio,
             allow_monotonic_clock: self.allow_monotonic_clock || requested.allow_monotonic_clock,
             allow_deterministic_rng: self.allow_deterministic_rng
                 || requested.allow_deterministic_rng,
-            fs_allow: UnmanagedVec::new(),
-            fs_deny: UnmanagedVec::new(),
-            net_allow: UnmanagedVec::new(),
-            net_deny: UnmanagedVec::new(),
-            env_allow: UnmanagedVec::new(),
-            env_deny: UnmanagedVec::new(),
-            proc_allow: UnmanagedVec::new(),
-            proc_deny: UnmanagedVec::new(),
             limits: ResourceLimits {
                 max_memory_bytes: self.limits.max_memory_bytes.max(requested.limits.max_memory_bytes),
                 max_fuel: self.limits.max_fuel.max(requested.limits.max_fuel),
                 max_open_fds: self.limits.max_open_fds.max(requested.limits.max_open_fds),
             },
+            ..Self::pure_dependency()
         };
-        let res = (|| -> Result<(), CapError> {
-            for &r in self.fs_allow.as_slice() {
-                push_unique(&mut out.fs_allow, r, alloc)?;
-            }
-            for &r in requested.fs_allow.as_slice() {
-                push_unique(&mut out.fs_allow, r, alloc)?;
-            }
-            for &r in self.net_allow.as_slice() {
-                push_unique(&mut out.net_allow, r, alloc)?;
-            }
-            for &r in requested.net_allow.as_slice() {
-                push_unique(&mut out.net_allow, r, alloc)?;
-            }
-            for &r in self.env_allow.as_slice() {
-                push_unique(&mut out.env_allow, r, alloc)?;
-            }
-            for &r in requested.env_allow.as_slice() {
-                push_unique(&mut out.env_allow, r, alloc)?;
-            }
-            for &r in self.proc_allow.as_slice() {
-                push_unique(&mut out.proc_allow, r, alloc)?;
-            }
-            for &r in requested.proc_allow.as_slice() {
-                push_unique(&mut out.proc_allow, r, alloc)?;
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => Ok(out),
-            Err(e) => {
-                out.free(alloc);
-                Err(e)
-            }
+        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
+        for &r in self.fs_allow.as_slice() {
+            push_unique(&mut out.fs_allow, r, alloc)?;
         }
+        for &r in requested.fs_allow.as_slice() {
+            push_unique(&mut out.fs_allow, r, alloc)?;
+        }
+        for &r in self.net_allow.as_slice() {
+            push_unique(&mut out.net_allow, r, alloc)?;
+        }
+        for &r in requested.net_allow.as_slice() {
+            push_unique(&mut out.net_allow, r, alloc)?;
+        }
+        for &r in self.env_allow.as_slice() {
+            push_unique(&mut out.env_allow, r, alloc)?;
+        }
+        for &r in requested.env_allow.as_slice() {
+            push_unique(&mut out.env_allow, r, alloc)?;
+        }
+        for &r in self.proc_allow.as_slice() {
+            push_unique(&mut out.proc_allow, r, alloc)?;
+        }
+        for &r in requested.proc_allow.as_slice() {
+            push_unique(&mut out.proc_allow, r, alloc)?;
+        }
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
@@ -548,7 +516,7 @@ pub struct CrateCapabilityTable<'id> {
     root_crate: CrateId,
     root_name: FixedName,
     root_policy: CapabilityPolicy<'id>,
-    entries: UnmanagedVec<'id, CratePolicyEntry<'id>>,
+    entries: CompactVec<CratePolicyEntry<'id>>,
     default_dep_policy: CapabilityPolicy<'id>,
 }
 
@@ -568,7 +536,7 @@ impl<'id> CrateCapabilityTable<'id> {
             root_crate,
             root_name: name,
             root_policy,
-            entries: UnmanagedVec::new(),
+            entries: CompactVec::new(),
             default_dep_policy: CapabilityPolicy::pure_dependency(),
         })
     }
@@ -581,10 +549,8 @@ impl<'id> CrateCapabilityTable<'id> {
         crate_name: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
-        let empty = CapabilityPolicy::pure_dependency();
-        let res = self.grant_crate_attenuated(crate_id, crate_name, &empty, alloc);
-        empty.free(alloc);
-        res
+        let empty = LinearGuard::new(CapabilityPolicy::pure_dependency(), |p: CapabilityPolicy<'id>| p.free(alloc));
+        self.grant_crate_attenuated(crate_id, crate_name, &empty, alloc)
     }
 
     /// Grants `crate_id` the **monotonically attenuated intersection** of `self.root_policy` and
@@ -597,9 +563,12 @@ impl<'id> CrateCapabilityTable<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
         let name = FixedName::from_name(crate_name)?;
-        let attenuated = self.root_policy.attenuate(requested, alloc)?;
+        let attenuated = LinearGuard::new(
+            self.root_policy.attenuate(requested, alloc)?,
+            |p: CapabilityPolicy<'id>| p.free(alloc),
+        );
         if crate_id == self.root_crate {
-            let old = replace_linear(&mut self.root_policy, attenuated);
+            let old = replace_linear(&mut self.root_policy, LinearGuard::dismiss(attenuated));
             old.free(alloc);
             self.root_name = name;
             return Ok(());
@@ -607,16 +576,21 @@ impl<'id> CrateCapabilityTable<'id> {
         // Replace existing entry if already registered.
         for entry in self.entries.as_mut_slice() {
             if entry.crate_id == crate_id {
-                let old = replace_linear(&mut entry.policy, attenuated);
+                let old = replace_linear(&mut entry.policy, LinearGuard::dismiss(attenuated));
                 old.free(alloc);
                 entry.crate_name = name;
                 return Ok(());
             }
         }
-        let entry = CratePolicyEntry { crate_id, crate_name: name, policy: attenuated };
-        if let Err(refused) = self.entries.try_push(alloc, entry) {
-            refused.value.policy.free(alloc);
-            return Err(CapError::Alloc(refused.why));
+        // Reserve while the policy is guarded, so a failed allocation cannot strand it.
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.entries.try_reserve(1)?;
+            self.entries.push(CratePolicyEntry {
+                crate_id,
+                crate_name: name,
+                policy: LinearGuard::dismiss(attenuated),
+            });
         }
         Ok(())
     }
@@ -643,13 +617,12 @@ impl<'id> CrateCapabilityTable<'id> {
 
     /// Frees the root policy and every registered crate policy in `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
-        while let Some(entry) = self.entries.pop() {
-            entry.policy.free(alloc);
-        }
-        self.entries.free(alloc);
-        self.root_policy.free(alloc);
-        self.default_dep_policy.free(alloc);
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let root = LinearGuard::new(self.root_policy, |p: CapabilityPolicy<'id>| p.free(alloc));
+        let default_dep = LinearGuard::new(self.default_dep_policy, |p: CapabilityPolicy<'id>| p.free(alloc));
+        self.entries.drop_with_fn(alloc.alloc(), |entry| entry.policy.free(alloc));
+        drop(root);
+        drop(default_dep);
     }
 }
 

@@ -93,7 +93,7 @@ impl Cells {
     }
 }
 
-pub(crate) fn write_cell(w: &mut Writer<'_>, cell: Cell) {
+pub(crate) fn write_cell(w: &mut Writer<impl FnMut(&[u8])>, cell: Cell) {
     w.raw(&cell.0);
 }
 

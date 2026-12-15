@@ -12,13 +12,11 @@
 //!   `N` independent threads explore **`1`** trace instead of `N!`) while still deterministically
 //!   visiting every real data race / lost update.
 //! - 100% iterative (explicit DFS stack, zero recursion) with zero stored allocators
-//!   (`UnmanagedVec` + `BrandedAlloc` + `DropWith`).
+//!   (`CompactVec` + `Alloc` + `DropWith`).
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 
 pub use super::ThreadId;
 
@@ -208,16 +206,16 @@ pub enum DporError {
 
 /// Outcome of an Optimal Source-DPOR exploration.
 #[blaze::linear]
-pub enum DporOutcome<'id, V> {
+pub enum DporOutcome<V> {
     /// Every Mazurkiewicz equivalence class satisfied [`ConcurrentModel::check`].
     Safe { stats: DporStats },
     /// Found a counterexample trace violating [`ConcurrentModel::check`].
-    Violation { violation: V, trace: UnmanagedVec<'id, Event>, stats: DporStats },
+    Violation { violation: V, trace: CompactVec<Event>, stats: DporStats },
     /// Exploration halted cleanly at a configured bound without finding a violation.
     BoundExceeded { bound: DporBound, stats: DporStats },
 }
 
-impl<'id, V> DporOutcome<'id, V> {
+impl<V> DporOutcome<V> {
     /// Exploration statistics regardless of outcome.
     #[blaze::pure]
     #[blaze::nopanic]
@@ -231,22 +229,16 @@ impl<'id, V> DporOutcome<'id, V> {
             | DporOutcome::BoundExceeded { stats, .. } => *stats,
         }
     }
-
-    /// Releases any owned trace buffer back to `alloc`.
-    #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        match self {
-            DporOutcome::Safe { .. } | DporOutcome::BoundExceeded { .. } => {}
-            DporOutcome::Violation { trace, .. } => trace.free(alloc),
-        }
-    }
 }
 
-impl<'a, 'id, V, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for DporOutcome<'id, V> {
+impl<V> DropWith<Alloc<'_>> for DporOutcome<V> {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            DporOutcome::Safe { .. } | DporOutcome::BoundExceeded { .. } => {}
+            DporOutcome::Violation { trace, .. } => trace.drop_with(alloc),
+        }
     }
 }
 
@@ -291,61 +283,61 @@ struct DfsFrame<S> {
 /// One entry on the explicit iterative stack used to search a wakeup tree for a covering leaf.
 #[derive(Clone, Copy)]
 struct CoverStep {
-    node: u32,
     next_child: u32,
     matched_idx: Option<usize>,
 }
 
 /// Scratch buffers owned for the duration of one [`explore`] run, freed cleanly on all exits.
 #[blaze::linear]
-struct Workspace<'id, S> {
-    frames: UnmanagedVec<'id, DfsFrame<S>>,
-    trace: UnmanagedVec<'id, Event>,
-    wut_nodes: UnmanagedVec<'id, WutNode>,
-    hb_bits: UnmanagedVec<'id, u64>,
-    race_v: UnmanagedVec<'id, Event>,
-    used: UnmanagedVec<'id, u8>,
-    cover_stack: UnmanagedVec<'id, CoverStep>,
+struct Workspace<S> {
+    frames: CompactVec<DfsFrame<S>>,
+    trace: CompactVec<Event>,
+    wut_nodes: CompactVec<WutNode>,
+    hb_bits: CompactVec<u64>,
+    race_v: CompactVec<Event>,
+    used: CompactVec<u8>,
+    cover_stack: CompactVec<CoverStep>,
 }
 
-impl<'id, S> Workspace<'id, S> {
-    const fn new() -> Workspace<'id, S> {
+impl<S> Workspace<S> {
+    const fn new() -> Workspace<S> {
         Workspace {
-            frames: UnmanagedVec::new(),
-            trace: UnmanagedVec::new(),
-            wut_nodes: UnmanagedVec::new(),
-            hb_bits: UnmanagedVec::new(),
-            race_v: UnmanagedVec::new(),
-            used: UnmanagedVec::new(),
-            cover_stack: UnmanagedVec::new(),
+            frames: CompactVec::new(),
+            trace: CompactVec::new(),
+            wut_nodes: CompactVec::new(),
+            hb_bits: CompactVec::new(),
+            race_v: CompactVec::new(),
+            used: CompactVec::new(),
+            cover_stack: CompactVec::new(),
         }
     }
+}
 
+impl<S> DropWith<Alloc<'_>> for Workspace<S> {
     #[blaze::consumes]
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    fn drop_with(self, alloc: Alloc<'_>) {
         let Workspace { frames, trace, wut_nodes, hb_bits, race_v, used, cover_stack } = self;
-        let _g6 = LinearGuard::new(cover_stack, move |v| v.free(alloc));
-        let _g5 = LinearGuard::new(used, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(race_v, move |v| v.free(alloc));
-        let _g3 = LinearGuard::new(hb_bits, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(wut_nodes, move |v| v.free(alloc));
-        let _g1 = LinearGuard::new(trace, move |v| v.free(alloc));
-        frames.free(alloc);
+        let _g6 = LinearGuard::new(cover_stack, move |v| v.drop_with(alloc));
+        let _g5 = LinearGuard::new(used, move |v| v.drop_with(alloc));
+        let _g4 = LinearGuard::new(race_v, move |v| v.drop_with(alloc));
+        let _g3 = LinearGuard::new(hb_bits, move |v| v.drop_with(alloc));
+        let _g2 = LinearGuard::new(wut_nodes, move |v| v.drop_with(alloc));
+        let _g1 = LinearGuard::new(trace, move |v| v.drop_with(alloc));
+        frames.drop_with(alloc);
     }
 }
 
-fn alloc_wut_node<'id, A: Allocator>(
-    nodes: &mut UnmanagedVec<'id, WutNode>,
+fn alloc_wut_node(
+    nodes: &mut CompactVec<WutNode>,
     event: Event,
     max_wut_nodes: usize,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<Option<u32>, DporError> {
+) -> Result<Option<u32>, DporError> using alloc: Alloc<'_> {
     if nodes.len() >= max_wut_nodes {
         return Ok(None);
     }
     let idx = u32::try_from(nodes.len()).map_err(|_| DporError::AllocFailure)?;
     nodes
-        .try_push(alloc, WutNode { event, first_child: NO_NODE, next_sibling: NO_NODE })
+        .try_push(WutNode { event, first_child: NO_NODE, next_sibling: NO_NODE })
         .map_err(|_| DporError::AllocFailure)?;
     Ok(Some(idx))
 }
@@ -419,14 +411,13 @@ fn blocked_by_sleep<M: ConcurrentModel>(
 
 /// Iteratively checks whether any existing leaf path `u` in the wakeup tree rooted at `wut_root`
 /// satisfies `u ⊑ v` (weakly initial), so `v` is already covered.
-fn wut_has_covering_leaf<'id, A: Allocator>(
+fn wut_has_covering_leaf(
     nodes: &[WutNode],
     wut_root: u32,
     v: &[Event],
     used: &mut [u8],
-    cover_stack: &mut UnmanagedVec<'id, CoverStep>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<bool, DporError> {
+    cover_stack: &mut CompactVec<CoverStep>,
+) -> Result<bool, DporError> using alloc: Alloc<'_> {
     let Ok(root_idx) = usize::try_from(wut_root) else {
         return Ok(false);
     };
@@ -437,10 +428,7 @@ fn wut_has_covering_leaf<'id, A: Allocator>(
 
     cover_stack.clear();
     cover_stack
-        .try_push(
-            alloc,
-            CoverStep { node: wut_root, next_child: root_first, matched_idx: None },
-        )
+        .try_push(CoverStep { next_child: root_first, matched_idx: None })
         .map_err(|_| DporError::AllocFailure)?;
 
     let mut covered = false;
@@ -471,9 +459,7 @@ fn wut_has_covering_leaf<'id, A: Allocator>(
             }
             cover_stack
                 .try_push(
-                    alloc,
                     CoverStep {
-                        node: ch,
                         next_child: ch_node.first_child,
                         matched_idx: matched,
                     },
@@ -493,20 +479,19 @@ fn wut_has_covering_leaf<'id, A: Allocator>(
 
 /// Inserts race-reversal sequence `v` into the wakeup tree at `depth`, unless blocked by `sleep`
 /// or already covered by an existing leaf. Returns `Ok(false)` if `max_wut_nodes` was hit.
-fn insert_into_wut<'id, M: ConcurrentModel, A: Allocator>(
+fn insert_into_wut<M: ConcurrentModel>(
     model: &M,
     thread_count: u16,
     depth: usize,
     max_wut_nodes: usize,
-    ws: &mut Workspace<'id, M::State>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<bool, DporError> {
+    ws: &mut Workspace<M::State>,
+) -> Result<bool, DporError> using alloc: Alloc<'_> {
     let v_len = ws.race_v.len();
     if v_len == 0 {
         return Ok(true);
     }
     ws.used
-        .try_resize(alloc, v_len, 0)
+        .try_resize(v_len, 0)
         .map_err(|_| DporError::AllocFailure)?;
     let mut k = 0usize;
     while k < v_len {
@@ -533,7 +518,6 @@ fn insert_into_wut<'id, M: ConcurrentModel, A: Allocator>(
         ws.race_v.as_slice(),
         ws.used.as_mut_slice(),
         &mut ws.cover_stack,
-        alloc,
     )? {
         return Ok(true);
     }
@@ -574,7 +558,7 @@ fn insert_into_wut<'id, M: ConcurrentModel, A: Allocator>(
     while i < v_len {
         if ws.used.as_slice()[i] == 0 {
             let ev = ws.race_v.as_slice()[i];
-            let Some(new_node) = alloc_wut_node(&mut ws.wut_nodes, ev, max_wut_nodes, alloc)?
+            let Some(new_node) = alloc_wut_node(&mut ws.wut_nodes, ev, max_wut_nodes)?
             else {
                 return Ok(false);
             };
@@ -604,14 +588,13 @@ fn hb_set(hb_bits: &mut [u64], words_per_row: usize, row: usize, col: usize) {
 /// Computes transitive `<_{hb}` on `ws.trace`, finds all immediate reversible races, and inserts
 /// minimal race-reversal sequences into ancestor wakeup trees. Returns `Ok(false)` if
 /// `max_wut_nodes` was exceeded.
-fn detect_races_and_schedule<'id, M: ConcurrentModel, A: Allocator>(
+fn detect_races_and_schedule<M: ConcurrentModel>(
     model: &M,
     thread_count: u16,
     max_wut_nodes: usize,
-    ws: &mut Workspace<'id, M::State>,
+    ws: &mut Workspace<M::State>,
     stats: &mut DporStats,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<bool, DporError> {
+) -> Result<bool, DporError> using alloc: Alloc<'_> {
     let n = ws.trace.len();
     if n < 2 {
         return Ok(true);
@@ -620,7 +603,7 @@ fn detect_races_and_schedule<'id, M: ConcurrentModel, A: Allocator>(
     let words_per_row = n.div_ceil(64);
     let total_words = n.checked_mul(words_per_row).ok_or(DporError::AllocFailure)?;
     ws.hb_bits
-        .try_resize(alloc, total_words, 0)
+        .try_resize(total_words, 0)
         .map_err(|_| DporError::AllocFailure)?;
     let mut z = 0usize;
     while z < total_words {
@@ -677,16 +660,16 @@ fn detect_races_and_schedule<'id, M: ConcurrentModel, A: Allocator>(
                         if !hb_get(ws.hb_bits.as_slice(), words_per_row, m, i) {
                             let em = ws.trace.as_slice()[m];
                             ws.race_v
-                                .try_push(alloc, em)
+                                .try_push(em)
                                 .map_err(|_| DporError::AllocFailure)?;
                         }
                         m += 1;
                     }
                     ws.race_v
-                        .try_push(alloc, ej)
+                        .try_push(ej)
                         .map_err(|_| DporError::AllocFailure)?;
 
-                    if !insert_into_wut(model, thread_count, i, max_wut_nodes, ws, alloc)? {
+                    if !insert_into_wut(model, thread_count, i, max_wut_nodes, ws)? {
                         return Ok(false);
                     }
                 }
@@ -700,11 +683,10 @@ fn detect_races_and_schedule<'id, M: ConcurrentModel, A: Allocator>(
 }
 
 /// Runs Optimal Source-DPOR over `model` within `config`, allocating exclusively in `alloc`.
-pub fn explore<'id, M: ConcurrentModel, A: Allocator>(
+pub fn explore<M: ConcurrentModel>(
     model: &M,
     config: DporConfig,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<DporOutcome<'id, M::Violation>, DporError> {
+) -> Result<DporOutcome<M::Violation>, DporError> using alloc: Alloc<'_> {
     let thread_count = model.thread_count();
     if thread_count > MAX_THREADS {
         return Err(DporError::TooManyThreads { count: thread_count, max: MAX_THREADS });
@@ -715,26 +697,25 @@ pub fn explore<'id, M: ConcurrentModel, A: Allocator>(
     if let Err(violation) = model.check(&init_state, false) {
         return Ok(DporOutcome::Violation {
             violation,
-            trace: UnmanagedVec::new(),
+            trace: CompactVec::new(),
             stats,
         });
     }
 
     let mut ws = LinearGuard::new(
         Workspace::<M::State>::new(),
-        move |w: Workspace<'id, M::State>| w.free(alloc),
+        move |w: Workspace<M::State>| w.drop_with(alloc),
     );
 
     let dummy_root_ev = Event::new(ThreadId(0), Access::Read(ObjId(0)));
     let Some(root_wut) =
-        alloc_wut_node(&mut ws.wut_nodes, dummy_root_ev, config.max_wut_nodes, alloc)?
+        alloc_wut_node(&mut ws.wut_nodes, dummy_root_ev, config.max_wut_nodes)?
     else {
         return Ok(DporOutcome::BoundExceeded { bound: DporBound::MaxWutNodes, stats });
     };
 
     ws.frames
         .try_push(
-            alloc,
             DfsFrame {
                 state: init_state,
                 sleep: ThreadSet::EMPTY,
@@ -795,7 +776,6 @@ pub fn explore<'id, M: ConcurrentModel, A: Allocator>(
                             &mut ws.wut_nodes,
                             ev,
                             config.max_wut_nodes,
-                            alloc,
                         )?
                         else {
                             return Ok(DporOutcome::BoundExceeded {
@@ -821,17 +801,14 @@ pub fn explore<'id, M: ConcurrentModel, A: Allocator>(
                             if let Err(violation) =
                                 model.check(&ws.frames.as_slice()[depth].state, true)
                             {
-                                let mut out_trace = LinearGuard::new(
-                                    UnmanagedVec::try_with_capacity_in(alloc, ws.trace.len())
-                                        .map_err(|_| DporError::AllocFailure)?,
-                                    move |v: UnmanagedVec<'id, Event>| v.free(alloc),
+                                let trace = LinearGuard::new(
+                                    blaze_own::replace_linear(&mut ws.trace, CompactVec::new()),
+                                    move |v: CompactVec<Event>| v.drop_with(alloc),
                                 );
-                                out_trace
-                                    .try_extend_from_slice(alloc, ws.trace.as_slice())
-                                    .map_err(|_| DporError::AllocFailure)?;
+                                drop(ws);
                                 return Ok(DporOutcome::Violation {
                                     violation,
-                                    trace: LinearGuard::dismiss(out_trace),
+                                    trace: LinearGuard::dismiss(trace),
                                     stats,
                                 });
                             }
@@ -841,7 +818,6 @@ pub fn explore<'id, M: ConcurrentModel, A: Allocator>(
                                 config.max_wut_nodes,
                                 &mut ws,
                                 &mut stats,
-                                alloc,
                             )? {
                                 return Ok(DporOutcome::BoundExceeded {
                                     bound: DporBound::MaxWutNodes,
@@ -907,24 +883,22 @@ pub fn explore<'id, M: ConcurrentModel, A: Allocator>(
         stats.transitions_executed = stats.transitions_executed.saturating_add(1);
 
         ws.trace
-            .try_push(alloc, live_event)
+            .try_push(live_event)
             .map_err(|_| DporError::AllocFailure)?;
         if ws.trace.len() > stats.max_depth_reached {
             stats.max_depth_reached = ws.trace.len();
         }
 
         if let Err(violation) = model.check(&next_state, false) {
-            let mut out_trace = LinearGuard::new(
-                UnmanagedVec::try_with_capacity_in(alloc, ws.trace.len())
-                    .map_err(|_| DporError::AllocFailure)?,
-                move |v: UnmanagedVec<'id, Event>| v.free(alloc),
+            let trace = LinearGuard::new(
+                blaze_own::replace_linear(&mut ws.trace, CompactVec::new()),
+                move |v: CompactVec<Event>| v.drop_with(alloc),
             );
-            out_trace
-                .try_extend_from_slice(alloc, ws.trace.as_slice())
-                .map_err(|_| DporError::AllocFailure)?;
+            drop(next_state);
+            drop(ws);
             return Ok(DporOutcome::Violation {
                 violation,
-                trace: LinearGuard::dismiss(out_trace),
+                trace: LinearGuard::dismiss(trace),
                 stats,
             });
         }
@@ -932,7 +906,6 @@ pub fn explore<'id, M: ConcurrentModel, A: Allocator>(
         ws.frames.as_mut_slice()[depth].active_child = next_child;
         ws.frames
             .try_push(
-                alloc,
                 DfsFrame {
                     state: next_state,
                     sleep: child_sleep,

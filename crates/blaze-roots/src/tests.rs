@@ -11,7 +11,8 @@
 use core::fmt;
 use std::{string::String, vec::Vec as StdVec};
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
 use crate::{
@@ -182,7 +183,16 @@ fn under_roots(tape: &Tape, plant: impl Planted<RootsPlant>) -> Result<(), Broke
         }
         (Some((path, _)), _, Ok(_)) => return Err(Broken::Oracle(RootsBroken::Admitted { path })),
         (None, Some(path), Ok(_)) => return Err(Broken::Oracle(RootsBroken::MovedMissed { path: path.clone() })),
-        (None, Some(_), Err(refused)) if matches!(refused.why(), Outside::Moved { .. }) => {}
+        (None, Some(_), Err(refused)) if matches!(refused.why(), Outside::Moved { .. }) => {
+            let returned = refused.into_list();
+            for &(root, path, seen) in &reads {
+                let expected = reads.iter().filter(|&&read| read == (root, path, seen)).count();
+                let actual = returned.entries().filter(|e| (e.root.0, e.path.as_str(), e.seen) == (root, path, seen)).count();
+                if actual != expected {
+                    return Err(Broken::Oracle(RootsBroken::Entries));
+                }
+            }
+        }
         (None, _, Err(refused)) => {
             let got = Some((String::from(refused.entry().path.as_str()), why_name(refused.why())));
             return Err(Broken::Oracle(RootsBroken::Refused { expected: None, got }));
@@ -288,13 +298,17 @@ fn globs_match_by_segments() {
 
 #[test]
 fn roots_and_read_list_handle_more_than_255_roots_and_enforce_cap() {
-    let alloc = heap();
+    with alloc = heap() { check_many_roots() }
+}
+
+fn check_many_roots() using alloc: Alloc<'_> {
     let globs = [Glob::new("**").expect("glob")];
-    let mut list = Vec::with_capacity_in(300, alloc);
-    let mut spellings = Vec::with_capacity_in(300, alloc);
+    let mut list = LinearGuard::new(CapVec::with_capacity(300), |v| v.drop_with(alloc));
+    let mut spellings = LinearGuard::new(CapVec::<CapString>::with_capacity(300), |v| v.drop_with_alloc_elems(alloc));
     for idx in 0..298usize {
         list.push(Root { name: "tree", kind: RootKind::Tree { tree: Digest([u8::try_from(idx & 0xff).unwrap_or(0); 32]) } });
-        let mut s = blaze_own::String::from_str_in("/sysroot/d", alloc);
+        let mut s = CapString::with_capacity(13);
+        s.push_str("/sysroot/d");
         let digits = [
             b'0' + u8::try_from((idx / 100) % 10).unwrap_or(0),
             b'0' + u8::try_from((idx / 10) % 10).unwrap_or(0),
@@ -306,9 +320,9 @@ fn roots_and_read_list_handle_more_than_255_roots_and_enforce_cap() {
         spellings.push(s);
     }
     list.push(Root { name: "pkg", kind: RootKind::Package { globs: &globs } });
-    spellings.push(blaze_own::String::from_str_in("/pkg", alloc));
+    spellings.push(CapString::from_str("/pkg"));
     list.push(Root { name: "out", kind: RootKind::Output });
-    spellings.push(blaze_own::String::from_str_in("/out", alloc));
+    spellings.push(CapString::from_str("/out"));
 
     let roots = Roots::new(list.as_slice()).expect("300 roots must succeed");
     assert_eq!(roots.len(), 300);
@@ -323,7 +337,7 @@ fn roots_and_read_list_handle_more_than_255_roots_and_enforce_cap() {
     assert_ne!(roots_256.digest(), roots_257.digest());
     assert_ne!(roots_257.digest(), roots.digest());
 
-    let mut mount_list = Vec::with_capacity_in(spellings.len(), alloc);
+    let mut mount_list = LinearGuard::new(CapVec::with_capacity(spellings.len()), |v| v.drop_with(alloc));
     for (at, spelling) in spellings.iter().enumerate() {
         let id = RootId::from_index(at).expect("valid root id");
         mount_list.push(Mount { spelling: spelling.as_str().as_bytes(), root: id });
@@ -348,7 +362,7 @@ fn roots_and_read_list_handle_more_than_255_roots_and_enforce_cap() {
 
     // Negative control: MOST_ROOTS + 1 must fail cleanly with RootsError::TooMany.
     assert_eq!(RootId::from_index(crate::MOST_ROOTS), Err(crate::RootsError::TooMany { most: crate::MOST_ROOTS }));
-    let mut over = Vec::with_capacity_in(crate::MOST_ROOTS + 1, alloc);
+    let mut over = LinearGuard::new(CapVec::with_capacity(crate::MOST_ROOTS + 1), |v| v.drop_with(alloc));
     for _ in 0..=crate::MOST_ROOTS {
         over.push(Root { name: "t", kind: RootKind::Tree { tree: Digest([0; 32]) } });
     }

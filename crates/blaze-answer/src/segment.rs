@@ -6,7 +6,7 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name};
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec, cap::Vec as CapVec};
 
 use crate::bytes::{arr, filter_has, filter_set, filter_words, hash, packed_bytes, put_u16, put_u32, put_u64, search_u32, u16_at, u32_at, u64_at, unpack};
 use crate::{AnswerError, CellDigest, CellNo, DIGEST_BYTES, FORMAT, Flags, MAX_ROWS_PER_SEGMENT, MAX_TASKS, Plant, SEGMENT_MAGIC, Serial, TaskId};
@@ -134,18 +134,28 @@ fn row_read_count(meta: u32) -> usize {
 // The dictionary.
 
 /// A request's new names and cell ids, in id order from `first_task` and `first_cell`.
-pub(crate) struct DictBuilder<'m> {
+#[blaze::linear]
+pub(crate) struct DictBuilder {
     pub(crate) first_task: u32,
     pub(crate) first_cell: u32,
-    kinds: AVec<'m, u8>,
-    subjects: AVec<'m, [u8; 32]>,
-    definers: AVec<'m, u32>,
-    cells: AVec<'m, [u8; 16]>,
+    kinds: CapVec<u8>,
+    subjects: CapVec<[u8; 32]>,
+    definers: CapVec<u32>,
+    cells: CapVec<[u8; 16]>,
 }
 
-impl<'m> DictBuilder<'m> {
-    pub(crate) fn new_in(first_task: u32, first_cell: u32, alloc: Alloc<'m>) -> DictBuilder<'m> {
-        DictBuilder { first_task, first_cell, kinds: Vec::new_in(alloc), subjects: Vec::new_in(alloc), definers: Vec::new_in(alloc), cells: Vec::new_in(alloc) }
+impl<'a> DropWith<Alloc<'a>> for DictBuilder {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.kinds.drop_with(alloc);
+        self.subjects.drop_with(alloc);
+        self.definers.drop_with(alloc);
+        self.cells.drop_with(alloc);
+    }
+}
+
+impl DictBuilder {
+    pub(crate) fn new(first_task: u32, first_cell: u32) -> DictBuilder {
+        DictBuilder { first_task, first_cell, kinds: CapVec::new(), subjects: CapVec::new(), definers: CapVec::new(), cells: CapVec::new() }
     }
 
     pub(crate) fn tasks(&self) -> u32 {
@@ -156,7 +166,7 @@ impl<'m> DictBuilder<'m> {
         u32::try_from(self.cells.len()).expect("cell count fits in u32")
     }
 
-    pub(crate) fn push_task(&mut self, name: Name) {
+    pub(crate) fn push_task(&mut self, name: Name) using alloc: Alloc<'_> {
         self.kinds.push(task_kind_byte(name.kind));
         self.subjects.push(name.subject.0);
     }
@@ -167,7 +177,7 @@ impl<'m> DictBuilder<'m> {
         Name { kind, subject: ContentId(self.subjects[local]) }
     }
 
-    pub(crate) fn push_cell(&mut self, definer: TaskId, cell: Cell) {
+    pub(crate) fn push_cell(&mut self, definer: TaskId, cell: Cell) using alloc: Alloc<'_> {
         self.definers.push(definer.0);
         self.cells.push(cell.0);
     }
@@ -177,7 +187,7 @@ impl<'m> DictBuilder<'m> {
         TaskId(self.definers[local])
     }
 
-    pub(crate) fn encode(&self, serial: Serial, alloc: Alloc<'m>) -> AVec<'m, u8> {
+    pub(crate) fn encode<'m>(&self, serial: Serial, alloc: Alloc<'m>) -> AVec<'m, u8> {
         let (n, m) = (self.kinds.len(), self.cells.len());
         let (tw, cw) = (filter_words(n), filter_words(m));
         let at = dict_layout(n, tw, m, cw).expect("dictionary layout fits in usize");
@@ -193,7 +203,11 @@ impl<'m> DictBuilder<'m> {
         for subject in self.subjects.iter() {
             out.extend_from_slice(subject);
         }
-        let mut sorted: AVec<'m, u32> = Vec::from_iter_in(0..tasks, alloc);
+        let mut sorted = LinearGuard::new(
+            with alloc = alloc { CapVec::with_capacity(n.max(m)) },
+            |v: CapVec<u32>| v.drop_with(alloc),
+        );
+        with alloc = alloc { sorted.extend_from_iter(0..tasks); }
         sorted.sort_unstable_by(|a, b| {
             let a = usize::try_from(*a).expect("u32 fits in usize");
             let b = usize::try_from(*b).expect("u32 fits in usize");
@@ -202,7 +216,10 @@ impl<'m> DictBuilder<'m> {
         for local in sorted.iter() {
             put_u32(&mut out, *local);
         }
-        let mut filter: AVec<'m, u64> = Vec::from_elem_in(0, tw, alloc);
+        let mut filter = LinearGuard::new(
+            with alloc = alloc { CapVec::from_elem(0, tw) },
+            |v: CapVec<u64>| v.drop_with(alloc),
+        );
         for local in 0..n {
             filter_set(&mut filter, task_hash(self.kinds[local], &self.subjects[local]));
         }
@@ -215,7 +232,8 @@ impl<'m> DictBuilder<'m> {
         for cell in self.cells.iter() {
             out.extend_from_slice(cell);
         }
-        let mut sorted: AVec<'m, u32> = Vec::from_iter_in(0..cells, alloc);
+        sorted.clear();
+        with alloc = alloc { sorted.extend_from_iter(0..cells); }
         sorted.sort_unstable_by(|a, b| {
             let a = usize::try_from(*a).expect("u32 fits in usize");
             let b = usize::try_from(*b).expect("u32 fits in usize");
@@ -224,7 +242,8 @@ impl<'m> DictBuilder<'m> {
         for local in sorted.iter() {
             put_u32(&mut out, *local);
         }
-        let mut filter: AVec<'m, u64> = Vec::from_elem_in(0, cw, alloc);
+        filter.clear();
+        with alloc = alloc { filter.resize(cw, 0); }
         for local in 0..m {
             filter_set(&mut filter, cell_hash(self.definers[local], &self.cells[local]));
         }
@@ -397,9 +416,9 @@ impl<'a> DictView<'a> {
 #[test]
 fn a_dictionary_filter_cannot_hide_a_stored_task() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut dict = DictBuilder::new_in(0, 0, alloc);
+    let mut dict = LinearGuard::new(DictBuilder::new(0, 0), |d: DictBuilder| d.drop_with(alloc));
     let name = Name { kind: Kind::FileItems, subject: ContentId([9; 32]) };
-    dict.push_task(name);
+    with alloc = alloc { dict.push_task(name); }
     let mut bytes = dict.encode(Serial(1), alloc);
     let at = dict_layout(1, filter_words(1), 0, filter_words(0)).unwrap();
     bytes[at[3]..at[4]].fill(0);
@@ -434,16 +453,26 @@ struct RowRec {
 }
 
 /// A segment's rows and tombstones before they are written, in any order.
-pub(crate) struct RowsBuilder<'m> {
-    recs: AVec<'m, RowRec>,
-    reads: AVec<'m, u8>,
-    defines: AVec<'m, (u32, [u8; DIGEST_BYTES])>,
-    tombs: AVec<'m, u32>,
+#[blaze::linear]
+pub(crate) struct RowsBuilder {
+    recs: CapVec<RowRec>,
+    reads: CapVec<u8>,
+    defines: CapVec<(u32, [u8; DIGEST_BYTES])>,
+    tombs: CapVec<u32>,
 }
 
-impl<'m> RowsBuilder<'m> {
-    pub(crate) fn new_in(alloc: Alloc<'m>) -> RowsBuilder<'m> {
-        RowsBuilder { recs: Vec::new_in(alloc), reads: Vec::new_in(alloc), defines: Vec::new_in(alloc), tombs: Vec::new_in(alloc) }
+impl<'a> DropWith<Alloc<'a>> for RowsBuilder {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.recs.drop_with(alloc);
+        self.reads.drop_with(alloc);
+        self.defines.drop_with(alloc);
+        self.tombs.drop_with(alloc);
+    }
+}
+
+impl RowsBuilder {
+    pub(crate) fn new() -> RowsBuilder {
+        RowsBuilder { recs: CapVec::new(), reads: CapVec::new(), defines: CapVec::new(), tombs: CapVec::new() }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -452,19 +481,19 @@ impl<'m> RowsBuilder<'m> {
 
     /// One row: its reads as packed (`meta` its count and width, `reads` its base and bits) and
     /// its defines sorted by cell.
-    pub(crate) fn push(&mut self, head: RowHead, meta: u32, reads: &[u8], defines: &[(u32, [u8; DIGEST_BYTES])]) {
+    pub(crate) fn push(&mut self, head: RowHead, meta: u32, reads: &[u8], defines: impl Iterator<Item = (u32, [u8; DIGEST_BYTES])>) using alloc: Alloc<'_> {
         let r0 = self.reads.len();
         self.reads.extend_from_slice(reads);
         let d0 = self.defines.len();
-        self.defines.extend_from_slice(defines);
+        self.defines.extend_from_iter(defines);
         self.recs.push(RowRec { head, meta, reads: (r0, self.reads.len()), defines: (d0, self.defines.len()) });
     }
 
-    pub(crate) fn tomb(&mut self, task: TaskId) {
+    pub(crate) fn tomb(&mut self, task: TaskId) using alloc: Alloc<'_> {
         self.tombs.push(task.0);
     }
 
-    pub(crate) fn encode(&mut self, serial: Serial, alloc: Alloc<'m>) -> Result<AVec<'m, u8>, AnswerError> {
+    pub(crate) fn encode<'m>(&mut self, serial: Serial, alloc: Alloc<'m>) -> Result<AVec<'m, u8>, AnswerError> {
         let (n, t, r, d) = (self.recs.len(), self.tombs.len(), self.reads.len(), self.defines.len());
         if n > MAX_ROWS_PER_SEGMENT || t > MAX_ROWS_PER_SEGMENT {
             return Err(AnswerError::Cap { what: "rows a segment", cap: u64::try_from(MAX_ROWS_PER_SEGMENT).expect("row cap fits in u64") });
@@ -907,11 +936,11 @@ pub(crate) enum RunSums {
 /// The run of `kind` (a [`SegmentKind::is_run`] kind) of `entries` (key, task, +1 or -1): the key
 /// a cell, a file's task id or 0. Sorted and summed per (key, task); `None` when every entry
 /// cancels. A sum outside `sums` is [`AnswerError::ReadersSum`].
-pub(crate) fn encode_run<'m>(kind: SegmentKind, entries: &mut AVec<'_, (u32, u32, i32)>, sums: RunSums, plant: Plant, serial: Serial, alloc: Alloc<'m>) -> Result<Option<AVec<'m, u8>>, AnswerError> {
+pub(crate) fn encode_run<'m>(kind: SegmentKind, entries: &mut [(u32, u32, i32)], sums: RunSums, plant: Plant, serial: Serial, alloc: Alloc<'m>) -> Result<Option<AVec<'m, u8>>, AnswerError> {
     entries.sort_unstable_by_key(|(cell, task, _)| (*cell, *task));
-    let mut cells: AVec<'m, u32> = Vec::new_in(alloc);
-    let mut starts: AVec<'m, u32> = Vec::new_in(alloc);
-    let mut kept: AVec<'m, u32> = Vec::new_in(alloc);
+    let mut cells = LinearGuard::new(CapVec::new(), |v: CapVec<u32>| v.drop_with(alloc));
+    let mut starts = LinearGuard::new(CapVec::new(), |v: CapVec<u32>| v.drop_with(alloc));
+    let mut kept = LinearGuard::new(CapVec::new(), |v: CapVec<u32>| v.drop_with(alloc));
     let size_cap = |_| AnswerError::Cap { what: "entries a run", cap: u64::from(u32::MAX) };
     let mut i = 0;
     while i < entries.len() {
@@ -930,22 +959,22 @@ pub(crate) fn encode_run<'m>(kind: SegmentKind, entries: &mut AVec<'_, (u32, u32
         };
         if let Some(entry) = entry {
             if cells.last() != Some(&cell) {
-                cells.push(cell);
-                starts.push(u32::try_from(kept.len()).map_err(size_cap)?);
+                with alloc = alloc { cells.push(cell); }
+                with alloc = alloc { starts.push(u32::try_from(kept.len()).map_err(size_cap)?); }
             }
-            kept.push(entry);
+            with alloc = alloc { kept.push(entry); }
         }
     }
     if kept.is_empty() {
         return Ok(None);
     }
     let entry_count = u32::try_from(kept.len()).map_err(size_cap)?;
-    starts.push(entry_count);
+    with alloc = alloc { starts.push(entry_count); }
     let mut out = Vec::with_capacity_in(RUN_HEAD + 4 * (cells.len() + starts.len() + kept.len()), alloc);
     put_head(&mut out, kind, serial);
     put_u32(&mut out, u32::try_from(cells.len()).expect("run cell count fits in u32"));
     put_u32(&mut out, entry_count);
-    for column in [&cells, &starts, &kept] {
+    for column in [cells.as_slice(), starts.as_slice(), kept.as_slice()] {
         for v in column.iter() {
             put_u32(&mut out, *v);
         }

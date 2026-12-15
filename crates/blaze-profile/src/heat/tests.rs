@@ -110,9 +110,9 @@ fn check_node(tree: &WeightedPatriciaTree<'_>, node: u32, min_bit: u16) -> (u128
 fn in_order(rows: &[WeightedSymbol], config: ParetoConfig) -> ParetoHotSet<'static> {
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(heap().alloc(), brand);
-        let mut tree = LinearGuard::new(WeightedPatriciaTree::new(), |t| t.free(&alloc));
+        let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(&alloc));
         for &input in rows {
-            tree.insert_unique(&alloc, input).unwrap();
+            with alloc = heap().alloc() { tree.insert_unique(input).unwrap(); }
         }
         let totals = tree.root.map_or((0, 0), |node| check_node(&tree, node, 0));
         let hot = tree.select_pareto(config, heap().alloc()).unwrap();
@@ -213,9 +213,10 @@ fn every_allocation_failure_preserves_the_prefix_and_releases_all_storage() {
         let erased = Erased::new(failing);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(failing, brand);
-            let mut tree = LinearGuard::new(WeightedPatriciaTree::new(), |t| t.free(&alloc));
+            let mut tree = LinearGuard::new(WeightedPatriciaTree::new(alloc.brand()), |t| t.free(&alloc));
             for i in 0..32u8 {
-                if let Err(error) = tree.insert_unique(&alloc, row(i, 1)) {
+                let inserted = with alloc = erased.handle() { tree.insert_unique(row(i, 1)) };
+                if let Err(error) = inserted {
                     assert_eq!(error, HeatError::Allocation);
                     let before = select(&[1; 32][..usize::from(i)], ParetoConfig::DEFAULT);
                     let after = tree.select_pareto(ParetoConfig::DEFAULT, base).unwrap();

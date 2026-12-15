@@ -4,7 +4,8 @@
 use core::fmt;
 
 use blaze_int::Int;
-use blaze_own::{AString, AVec, Alloc, Vec, format_in, planted::Planted};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, planted::Planted};
 use blaze_sim::{Broken, Config, NoPlant, Tape, controls};
 
 use crate::{
@@ -226,24 +227,34 @@ fn cycle_and_invalid_parent_resilience() {
     assert_eq!(tail_root_row.subtree_dur_ns, 400);
 }
 
+// Every generated label fits inline, including the longest decimal index.
+fn label(args: fmt::Arguments<'_>) -> FixedString<32> {
+    let mut text = FixedString::new();
+    fmt::write(&mut text, args).expect("test label fits in 32 bytes");
+    text
+}
+
 #[test]
 fn overbroad_cells_ranks_script_rg_hashing_235_files_first() {
-    let alloc = heap();
-    let mut labels: AVec<'_, AString<'_>> = Vec::with_capacity_in(255, alloc);
-    labels.push(AString::from_str_in("Script(rg)", alloc));
+    with alloc = heap() { check_overbroad_cells() }
+}
+
+fn check_overbroad_cells() using alloc: Alloc<'_> {
+    let mut labels = LinearGuard::new(Vec::with_capacity(255), |v| v.drop_with(alloc));
+    labels.push(label(format_args!("Script(rg)")));
     for i in 0..235u32 {
-        labels.push(format_in!(alloc, "Bodies(rg::file_{i})"));
+        labels.push(label(format_args!("Bodies(rg::file_{i})")));
     }
-    labels.push(AString::from_str_in("Units(core)", alloc));
+    labels.push(label(format_args!("Units(core)")));
     for i in 0..5u32 {
-        labels.push(format_in!(alloc, "Outlines(core::m_{i})"));
+        labels.push(label(format_args!("Outlines(core::m_{i})")));
     }
-    labels.push(AString::from_str_in("Heads(api)", alloc));
+    labels.push(label(format_args!("Heads(api)")));
     for i in 0..10u32 {
-        labels.push(format_in!(alloc, "Bodies(api::fn_{i})"));
+        labels.push(label(format_args!("Bodies(api::fn_{i})")));
     }
 
-    let mut inputs: AVec<'_, TaskInput<'_>> = Vec::with_capacity_in(labels.len(), alloc);
+    let mut inputs = LinearGuard::new(Vec::with_capacity(labels.len()), |v| v.drop_with(alloc));
 
     // Task 0: Script(rg) root
     let mut script_rg = task(1, labels[0].as_str(), "rg", StageKind::Scripts, CauseKind::ReadMoved, -1);
@@ -384,8 +395,11 @@ fn blaze_tab_formatters_emit_compact_parseable_tables() {
 
 #[test]
 fn parquet_round_trip_preserves_all_25_columns_and_metadata() {
-    let alloc = heap();
-    let mut inputs: AVec<'_, TaskInput<'_>> = Vec::with_capacity_in(9, alloc);
+    with alloc = heap() { check_parquet_round_trip() }
+}
+
+fn check_parquet_round_trip() using alloc: Alloc<'_> {
+    let mut inputs = LinearGuard::new(Vec::with_capacity(9), |v| v.drop_with(alloc));
     let stages = StageKind::ALL;
     let causes = CauseKind::ALL;
 
@@ -427,7 +441,8 @@ fn parquet_round_trip_preserves_all_25_columns_and_metadata() {
 
     // Empty 0-row graph round-trips cleanly.
     let empty_graph = attribute_causal_forest(&[], alloc);
-    let empty_meta = CausalMeta::new(7, 50, 0, true);
+    // Exercise both full-width decimal metadata buffers.
+    let empty_meta = CausalMeta::new(u64::MAX, u64::MAX, 0, true);
     let empty_bytes = write_causal_parquet(&empty_graph, &empty_meta, alloc).unwrap();
     let (read_empty_meta, read_empty_graph) = read_causal_parquet(empty_bytes.as_slice(), alloc).unwrap();
     assert_eq!(read_empty_meta, empty_meta);
@@ -516,16 +531,15 @@ blaze_sim::plants! {
 fn check_causal_forest(
     tape: &Tape,
     plant: impl Planted<CausalPlant>,
-) -> Result<(), Broken<CausalBroken>> {
-    let alloc = heap();
+) -> Result<(), Broken<CausalBroken>> using alloc: Alloc<'_> {
     let n = tape.range(0..65, "task_count").narrow_or_stop::<usize>();
 
-    let mut labels: AVec<'_, AString<'_>> = Vec::with_capacity_in(n, alloc);
+    let mut labels = LinearGuard::new(Vec::with_capacity(n), |v| v.drop_with(alloc));
     for i in 0..n {
-        labels.push(format_in!(alloc, "t{i}"));
+        labels.push(label(format_args!("t{i}")));
     }
 
-    let mut inputs: AVec<'_, TaskInput<'_>> = Vec::with_capacity_in(n, alloc);
+    let mut inputs = LinearGuard::new(Vec::with_capacity(n), |v| v.drop_with(alloc));
     for i in 0..n {
         let is_root = i == 0 || tape.one_in(4, "is_root");
         let parent_idx = if is_root {
@@ -709,10 +723,10 @@ fn check_causal_forest(
 
 #[test]
 fn dst_causal_forest_agrees_with_oracle() {
-    blaze_sim::check(Config::cases(256), |tape| check_causal_forest(tape, NoPlant));
+    blaze_sim::check(Config::cases(256), |tape| with alloc = heap() { check_causal_forest(tape, NoPlant) });
 }
 
 #[test]
 fn dst_every_causal_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(256), |tape, plant: CausalPlant| check_causal_forest(tape, plant));
+    controls(Config::cases(256), |tape, plant: CausalPlant| with alloc = heap() { check_causal_forest(tape, plant) });
 }

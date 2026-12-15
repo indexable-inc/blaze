@@ -13,9 +13,7 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 
 /// Maximum number of replica nodes representable in one [`NodeSet`] (`u128` bitmask).
 pub const MAX_NODES: u8 = 128;
@@ -347,50 +345,41 @@ pub enum ByzantineQuorumViolation {
 
 /// Zero-stored-allocator quorum system `(ReadQuorums, WriteQuorums)` over a node universe.
 #[blaze::linear]
-pub struct QuorumSystem<'id> {
+pub struct QuorumSystem {
     nodes: NodeSet,
-    read_quorums: UnmanagedVec<'id, NodeSet>,
-    write_quorums: UnmanagedVec<'id, NodeSet>,
+    read_quorums: CompactVec<NodeSet>,
+    write_quorums: CompactVec<NodeSet>,
 }
 
-impl<'id> QuorumSystem<'id> {
+impl QuorumSystem {
     /// Creates an empty quorum system over `nodes` with zero allocations.
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     #[inline]
-    pub const fn new(nodes: NodeSet) -> QuorumSystem<'id> {
+    pub const fn new(nodes: NodeSet) -> QuorumSystem {
         QuorumSystem {
             nodes,
-            read_quorums: UnmanagedVec::new(),
-            write_quorums: UnmanagedVec::new(),
+            read_quorums: CompactVec::new(),
+            write_quorums: CompactVec::new(),
         }
     }
 
     /// Constructs a quorum system from explicit read and write quorum slices.
-    pub fn from_slices<A: Allocator>(
+    pub fn from_slices(
         nodes: NodeSet,
         read: &[NodeSet],
         write: &[NodeSet],
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<QuorumSystem<'id>, QuorumError> {
-        let mut r_vec = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, read.len())
-                .map_err(|_| QuorumError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, NodeSet>| v.free(alloc),
+    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
+        let r_vec = LinearGuard::new(
+            CompactVec::try_from_slice(read).map_err(|_| QuorumError::AllocFailure)?,
+            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
         );
-        r_vec
-            .try_extend_from_slice(alloc, read)
-            .map_err(|_| QuorumError::AllocFailure)?;
-        let mut w_vec = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, write.len())
-                .map_err(|_| QuorumError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, NodeSet>| v.free(alloc),
+        let w_vec = LinearGuard::new(
+            CompactVec::try_from_slice(write).map_err(|_| QuorumError::AllocFailure)?,
+            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
         );
-        w_vec
-            .try_extend_from_slice(alloc, write)
-            .map_err(|_| QuorumError::AllocFailure)?;
         Ok(QuorumSystem {
             nodes,
             read_quorums: LinearGuard::dismiss(r_vec),
@@ -400,13 +389,12 @@ impl<'id> QuorumSystem<'id> {
 
     /// Builds a threshold read/write quorum system over `n` nodes where read quorums are all
     /// `r`-subsets and write quorums are all `w`-subsets, bounded by `max_quorums` per side.
-    pub fn read_write_threshold<A: Allocator>(
+    pub fn read_write_threshold(
         n: u8,
         r: u8,
         w: u8,
         max_quorums: usize,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<QuorumSystem<'id>, QuorumError> {
+    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         let nodes = NodeSet::all_first(n)?;
         if r == 0 || r > n {
             return Err(QuorumError::InvalidThreshold { n, threshold: r });
@@ -415,15 +403,15 @@ impl<'id> QuorumSystem<'id> {
             return Err(QuorumError::InvalidThreshold { n, threshold: w });
         }
         let mut read_quorums = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, NodeSet>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
         );
-        generate_k_subsets(n, r, max_quorums, &mut read_quorums, alloc)?;
+        generate_k_subsets(n, r, max_quorums, &mut read_quorums)?;
         let mut write_quorums = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, NodeSet>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
         );
-        generate_k_subsets(n, w, max_quorums, &mut write_quorums, alloc)?;
+        generate_k_subsets(n, w, max_quorums, &mut write_quorums)?;
         Ok(QuorumSystem {
             nodes,
             read_quorums: LinearGuard::dismiss(read_quorums),
@@ -432,16 +420,15 @@ impl<'id> QuorumSystem<'id> {
     }
 
     /// Builds a strict majority quorum system (`r = w = floor(n/2) + 1`) over `n` nodes.
-    pub fn majority<A: Allocator>(
+    pub fn majority(
         n: u8,
         max_quorums: usize,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<QuorumSystem<'id>, QuorumError> {
+    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         if n == 0 {
             return Err(QuorumError::InvalidThreshold { n: 0, threshold: 1 });
         }
         let maj = (n / 2) + 1;
-        QuorumSystem::read_write_threshold(n, maj, maj, max_quorums, alloc)
+        QuorumSystem::read_write_threshold(n, maj, maj, max_quorums)
     }
 
     /// Builds a classic `rows x cols` grid quorum system:
@@ -450,32 +437,31 @@ impl<'id> QuorumSystem<'id> {
     ///
     /// Every two writes intersect in at least 2 cells `(r1, c2)` and `(r2, c1)`, and every read
     /// column intersects every write row at `(r, c')`.
-    pub fn grid<A: Allocator>(
+    pub fn grid(
         rows: u8,
         cols: u8,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<QuorumSystem<'id>, QuorumError> {
+    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         let total = match rows.checked_mul(cols) {
             Some(t) if rows > 0 && cols > 0 && t <= MAX_NODES => t,
             _ => return Err(QuorumError::InvalidGrid { rows, cols }),
         };
         let nodes = NodeSet::all_first(total)?;
         let mut read_quorums = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, usize::from(cols))
+            CompactVec::try_with_capacity(usize::from(cols))
                 .map_err(|_| QuorumError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, NodeSet>| v.free(alloc),
+            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
         );
         let mut write_quorums = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, usize::from(total))
+            CompactVec::try_with_capacity(usize::from(total))
                 .map_err(|_| QuorumError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, NodeSet>| v.free(alloc),
+            move |v: CompactVec<NodeSet>| v.drop_with(alloc),
         );
 
         let mut c = 0u8;
         while c < cols {
             let col_mask = grid_col_mask(rows, cols, c);
             read_quorums
-                .try_push(alloc, col_mask)
+                .try_push(col_mask)
                 .map_err(|_| QuorumError::AllocFailure)?;
             c += 1;
         }
@@ -487,7 +473,7 @@ impl<'id> QuorumSystem<'id> {
             while c2 < cols {
                 let col_mask = grid_col_mask(rows, cols, c2);
                 write_quorums
-                    .try_push(alloc, row_mask.union(col_mask))
+                    .try_push(row_mask.union(col_mask))
                     .map_err(|_| QuorumError::AllocFailure)?;
                 c2 += 1;
             }
@@ -503,38 +489,35 @@ impl<'id> QuorumSystem<'id> {
 
     /// Builds a Malkhi-Reiter Byzantine dissemination quorum system of size `q = n - f` over `n`
     /// nodes. Satisfies `|q1 ∩ q2| > f` iff `n >= 3f + 1`.
-    pub fn byzantine<A: Allocator>(
+    pub fn byzantine(
         n: u8,
         f: u8,
         max_quorums: usize,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<QuorumSystem<'id>, QuorumError> {
+    ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         if f >= n {
             return Err(QuorumError::InvalidThreshold { n, threshold: 0 });
         }
         let q = n - f;
-        QuorumSystem::read_write_threshold(n, q, q, max_quorums, alloc)
+        QuorumSystem::read_write_threshold(n, q, q, max_quorums)
     }
 
     /// Adds one read quorum.
-    pub fn push_read<A: Allocator>(
+    pub fn push_read(
         &mut self,
         quorum: NodeSet,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), QuorumError> {
+    ) -> Result<(), QuorumError> using alloc: Alloc<'_> {
         self.read_quorums
-            .try_push(alloc, quorum)
+            .try_push(quorum)
             .map_err(|_| QuorumError::AllocFailure)
     }
 
     /// Adds one write quorum.
-    pub fn push_write<A: Allocator>(
+    pub fn push_write(
         &mut self,
         quorum: NodeSet,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), QuorumError> {
+    ) -> Result<(), QuorumError> using alloc: Alloc<'_> {
         self.write_quorums
-            .try_push(alloc, quorum)
+            .try_push(quorum)
             .map_err(|_| QuorumError::AllocFailure)
     }
 
@@ -719,21 +702,14 @@ impl<'id> QuorumSystem<'id> {
             min_wr_overlap: base.min_wr_overlap,
         })
     }
-
-    /// Releases all owned quorum tables back to `alloc`.
-    #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let QuorumSystem { nodes: _, read_quorums, write_quorums } = self;
-        let _w_guard = LinearGuard::new(write_quorums, move |v| v.free(alloc));
-        read_quorums.free(alloc);
-    }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for QuorumSystem<'id> {
-    #[inline]
+impl<'a> DropWith<Alloc<'a>> for QuorumSystem {
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let QuorumSystem { nodes: _, read_quorums, write_quorums } = self;
+        let _w_guard = LinearGuard::new(write_quorums, move |v| v.drop_with(alloc));
+        read_quorums.drop_with(alloc);
     }
 }
 
@@ -768,13 +744,12 @@ fn grid_col_mask(rows: u8, cols: u8, col: u8) -> NodeSet {
 
 /// Generates all `k`-element subsets of `0..n` iteratively (zero recursion), refusing cleanly if
 /// the subset count would exceed `max_quorums`.
-fn generate_k_subsets<'id, A: Allocator>(
+fn generate_k_subsets(
     n: u8,
     k: u8,
     max_quorums: usize,
-    out: &mut UnmanagedVec<'id, NodeSet>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), QuorumError> {
+    out: &mut CompactVec<NodeSet>,
+) -> Result<(), QuorumError> using alloc: Alloc<'_> {
     if max_quorums == 0 {
         return Err(QuorumError::QuorumLimitExceeded { limit: 0 });
     }
@@ -796,7 +771,7 @@ fn generate_k_subsets<'id, A: Allocator>(
             bits |= 1u128 << combo[j];
             j += 1;
         }
-        out.try_push(alloc, NodeSet(bits))
+        out.try_push(NodeSet(bits))
             .map_err(|_| QuorumError::AllocFailure)?;
 
         // Advance lexicographically to the next `k`-combination of `0..n`.

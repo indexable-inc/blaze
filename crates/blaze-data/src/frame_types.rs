@@ -1,10 +1,9 @@
-//! [`ToValue`] for blaze-own's arena containers (`UNMANAGED-RULES` v3 section 2), the forms a
-//! report's or a record's data moves to off the collections that store their allocator. Each
-//! writes the value its old form wrote, byte for byte once encoded:
+//! [`ToValue`] borrows capability and arena containers and copies their contents into the
+//! destination allocator. The representation is independent of the source index width:
 //!
-//! - `FrameVec<T>`: a list, as `Vec<T, B>` (through `[T]`);
-//! - `FrameString`: text, as `String<B>`;
-//! - `FrameBox<T>`: the boxed value's own, as `&T`;
+//! - `cap::VecIdx<T, I>`, `FrameVec<T>`: a list, as `Vec<T, B>` (through `[T]`);
+//! - `cap::StringIdx<I>`, `FrameString`: text, as `String<B>`;
+//! - `cap::Box<T>`, `FrameBox<T>`: the boxed value's own, as `&T`;
 //! - `FrameSortedSet<T>`: a list in the set's order, as the `Vec` of its sorted values;
 //! - `FrameSortedMap<K, V>`, text keys: a [`Map`] whose entries go in in key order, as a hand
 //!   impl over a `BTreeMap<String, V>` writes it (harness-proto msg.rs `text_map`), so the
@@ -18,9 +17,27 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{FrameBox, FrameSortedMap, FrameSortedSet, FrameString, FrameVec, String};
+use blaze_own::{FrameBox, FrameSortedMap, FrameSortedSet, FrameString, FrameVec, LenIdx, String, cap};
 
 use crate::{Map, ToValue, Value};
+
+impl<A: Allocator + Clone, T: ToValue<A>, I: LenIdx> ToValue<A> for cap::VecIdx<T, I> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.as_slice().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone, I: LenIdx> ToValue<A> for cap::StringIdx<I> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        self.as_str().to_value(alloc)
+    }
+}
+
+impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for cap::Box<T> {
+    fn to_value(&self, alloc: A) -> Value<A> {
+        (**self).to_value(alloc)
+    }
+}
 
 impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for FrameVec<'_, T> {
     fn to_value(&self, alloc: A) -> Value<A> {
@@ -30,7 +47,7 @@ impl<A: Allocator + Clone, T: ToValue<A>> ToValue<A> for FrameVec<'_, T> {
 
 impl<A: Allocator + Clone> ToValue<A> for FrameString<'_> {
     fn to_value(&self, alloc: A) -> Value<A> {
-        Value::Text(String::from_str_in(self.as_str(), alloc))
+        self.as_str().to_value(alloc)
     }
 }
 

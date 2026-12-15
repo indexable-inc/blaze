@@ -5,17 +5,23 @@
 
 use std::{format, string::String, vec};
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::bits::{self, BLOCK, PAD};
 use super::block::{GetCost, Scheme};
-use super::ints::{DictUse, IntPolicy, encode_ints};
+use super::ints::{DictUse, IntPolicy, encode_ints, write_ints};
 use super::plant::{self, Plant};
 use super::strs::{StrPolicy, StrScheme, encode_strs};
 use super::{IdView, IntView, StrView, encode_ids};
 
-fn global() -> Alloc<'static> {
+pub(super) type Bytes = LinearGuard<cap::Vec<u8>, fn(cap::Vec<u8>)>;
+
+pub(super) fn buffer() -> Bytes {
+    LinearGuard::new(cap::Vec::new(), |v| v.drop_with(global()))
+}
+
+pub(super) fn global() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
@@ -91,9 +97,10 @@ fn policies() -> std::vec::Vec<IntPolicy> {
     all
 }
 
-fn encode(values: &[u64], policy: IntPolicy) -> Result<AVec<'static, u8>, Broke> {
-    let mut out = Vec::new_in(global());
-    encode_ints(values, policy, global(), &mut out).map_err(|e| oracle(format!("encode under {policy:?} was refused: {e}")))?;
+fn encode(values: &[u64], policy: IntPolicy) -> Result<Bytes, Broke> {
+    let mut out = buffer();
+    with alloc = global() { write_ints(values, policy, &mut *out) }
+        .map_err(|e| oracle(format!("encode under {policy:?} was refused: {e}")))?;
     Ok(out)
 }
 
@@ -101,7 +108,10 @@ fn encode(values: &[u64], policy: IntPolicy) -> Result<AVec<'static, u8>, Broke>
 /// by scalar equal to the values, and every `get(i)` equal to `values[i]`.
 fn check_ints(values: &[u64], policy: IntPolicy) -> Result<(), Broke> {
     let bytes = encode(values, policy)?;
-    if encode(values, policy)?.as_slice() != bytes.as_slice() {
+    let mut public = Vec::new_in(global());
+    encode_ints(values, policy, global(), &mut public)
+        .map_err(|e| oracle(format!("public encode under {policy:?} was refused: {e}")))?;
+    if public.as_slice() != bytes.as_slice() {
         return Err(oracle(format!("deterministic: two encodes of one column under {policy:?} differ")));
     }
     let view = IntView::open(&bytes).map_err(|e| oracle(format!("round trip under {policy:?}: open refused: {e}")))?;

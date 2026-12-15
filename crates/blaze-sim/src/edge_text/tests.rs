@@ -13,7 +13,7 @@
 )]
 
 #[cfg(feature = "edge-first")]
-use blaze_own::testing;
+use blaze_own::{DropWith, LinearGuard, testing};
 
 #[cfg(feature = "edge-first")]
 use crate::search::{Broke, Config, Verdict};
@@ -83,11 +83,13 @@ fn every_table_entry_is_produced() {
             text[at] += 1;
         }
         let mut out = String::new();
-        if let Some(at) = super::text_from(&tape, "abc", 3, &sizes, "from", &mut out, Leak::None) {
+        if let Some(at) =
+            super::text_from(&tape, "abc", 3, &sizes, "from", &mut |c| out.push(c), Leak::None)
+        {
             from[at] += 1;
         }
         let mut out = String::new();
-        if let Some(at) = super::name(&tape, &sizes, "name", &mut out) {
+        if let Some(at) = super::name(&tape, &sizes, "name", &mut |c| out.push(c)) {
             names[at] += 1;
         }
         if let Some(x) = super::float::<f64>(&tape, "f64") {
@@ -176,7 +178,11 @@ fn the_draws_keep_their_promises() {
             return Err(broke(format_args!("bytes: {} bytes outside {sizes:?}", bytes.len())));
         }
         let text = tape.text(sizes.clone(), "text");
-        let name = tape.name(sizes.clone(), "name", testing::heap().alloc());
+        let alloc = testing::heap().alloc();
+        let name = LinearGuard::new(
+            with alloc = alloc { tape.name(sizes.clone(), "name") },
+            |v| v.drop_with(alloc),
+        );
         for (what, count) in [("text", text.chars().count()), ("name", name.chars().count())] {
             if !sizes.contains(&count) {
                 return Err(broke(format_args!("{what}: {count} characters outside {sizes:?}")));
@@ -226,7 +232,7 @@ fn the_oracle_catches_a_text_from_leaking_past_its_alphabet() {
         let alphabet = *tape.one_of(&ALPHABETS, "alphabet");
         for _ in 0..4 {
             let mut text = String::new();
-            tape.text_from_into(alphabet, 0..=12, "text_from", leak, &mut text);
+            tape.text_from_into(alphabet, 0..=12, "text_from", leak, &mut |c| text.push(c));
             if let Some(c) = text.chars().find(|c| !alphabet.contains(*c)) {
                 return Err(broke(format_args!(
                     "{c:?} in {text:?} is outside its alphabet {alphabet:?}"
@@ -300,11 +306,13 @@ fn the_search_finds_bugs_only_edges_show() {
 /// is `vec` of `index(3)`; a float is a kind of `below(5)` then its own draws, kind 4 one of the
 /// twelve specials (8 is infinity, 11 the least subnormal), kind 3 one raw draw; `f64_in`'s kind
 /// 1 is its end.
+#[cfg(not(feature = "edge-first"))]
 const PINNED_BYTES: [u64; 5] = [1, 7, 1, 255, 0];
 const PINNED_TEXT: [u64; 7] = [5, 0xD800, 1, 2, 1, 0, 0];
 const PINNED_FLOATS: [u64; 7] = [4, 8, 1, 4, 11, 3, 0x4049_0FDB];
 
 /// The draws of the three pinned tapes, in order.
+#[cfg(not(feature = "edge-first"))]
 fn pinned(bytes: &Tape, text: &Tape, floats: &Tape) -> (Vec<u8>, char, String, [u64; 4]) {
     let drawn_bytes = bytes.bytes(0..=8, "bytes");
     let c = text.char("char");

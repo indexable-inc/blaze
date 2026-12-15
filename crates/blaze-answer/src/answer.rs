@@ -6,7 +6,7 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::Name;
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
 
 /// A view's own table: on [`SharedAlloc`], so an [`AnswerView`] is `Sync` and a phase's workers
 /// read it at once.
@@ -567,7 +567,10 @@ impl<'a> AnswerView<'a> {
 fn summed<'m>(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32, alloc: Alloc<'m>) -> Result<AVec<'m, TaskId>, AnswerError> {
     // A posting uses bit 31 for its sign, so no decoded TaskId can be u32::MAX.
     const END: (u32, usize, i32) = (u32::MAX, 0, 0);
-    let mut cursors = Vec::with_capacity_in(runs.len(), alloc);
+    let mut cursors = LinearGuard::new(
+        with alloc = alloc { CapVec::with_capacity(runs.len()) },
+        |v: CapVec<_>| v.drop_with(alloc),
+    );
     let mut tree = [END; 2 * MAX_RUNS];
     // AnswerView::open and Commit::finish cap the total number of runs at MAX_RUNS.
     let leaves = runs.len().next_power_of_two();
@@ -576,7 +579,7 @@ fn summed<'m>(kind: SegmentKind, runs: &[(u32, RunView<'_>)], key: u32, alloc: A
         if let Some((_, (task, sign))) = cursor.next() {
             let slot = cursors.len();
             tree[leaves + slot] = (task.0, slot, sign);
-            cursors.push((*segment, cursor));
+            with alloc = alloc { cursors.push((*segment, cursor)); }
         }
     }
     for parent in (1..leaves).rev() {
@@ -616,7 +619,7 @@ fn a_disordered_posting_slice_names_its_segment() {
     use crate::segment::{RunSums, encode_run};
 
     let alloc = blaze_own::testing::heap().alloc();
-    let mut entries = Vec::from_slice_in(&[(7, 1, 1), (7, 3, 1)], alloc);
+    let mut entries = [(7, 1, 1), (7, 3, 1)];
     let mut bytes = encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1), alloc).unwrap().unwrap();
     let last = bytes.len() - 4;
     bytes[last..].copy_from_slice(&0u32.to_le_bytes());

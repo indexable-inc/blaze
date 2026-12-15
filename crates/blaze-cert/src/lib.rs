@@ -57,6 +57,8 @@ use blaze_solve::tys::Tys;
 pub use check::{CheckError, Checked, Checker, Cost};
 pub use derivation::{BuildError, Builder, Builtin, By, FormatError, Step, StepId, View};
 pub use emit::{Count, Emitter, NotCertifiable};
+/// Owns the buffers returned in proof traces and verified axiom lists.
+pub use guarded::Guarded;
 pub use lean_auto::{
     AutoConfig, AutoFailure, AutoOutcome, AutoProof, FailureReason, ProofStep, Strategy,
     auto_prove, auto_prove_and_register, auto_prove_portfolio,

@@ -5,8 +5,9 @@
 
 use core::cmp::Ordering;
 
+use blaze_own::cap::CompactVec;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::Limits;
 use crate::path::RelPath;
@@ -61,7 +62,7 @@ pub enum Full {
     Text { most: u32 },
 }
 
-/// Why a read list is not under its roots: the entry it is about is [`Refused::path`].
+/// Why a read list is not under its roots. [`Refused::entry`] identifies the offending read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outside {
     /// The entry names a root the [`Roots`] lack.
@@ -89,16 +90,30 @@ struct Row {
     seen: Seen,
 }
 
+// Both lengths are bounded by u32 limits. Keep one allocator for growth and teardown
+// as the buffers move between ReadList, Checked and Refused.
+#[blaze::linear]
+struct Buffers<'a> {
+    text: CompactVec<u8>,
+    rows: CompactVec<Row>,
+    alloc: Alloc<'a>,
+}
+
 /// What a run saw, in the order it saw it, until [`ReadList::under`] puts it in canonical order.
 pub struct ReadList<'a> {
-    text: AVec<'a, u8>,
-    rows: AVec<'a, Row>,
+    buffers: LinearGuard<Buffers<'a>, for<'b> fn(Buffers<'b>)>,
     limits: Limits,
 }
 
 impl<'a> ReadList<'a> {
     pub fn new(opts: ReadListOpts<'a>) -> ReadList<'a> {
-        ReadList { text: Vec::new_in(opts.alloc), rows: Vec::new_in(opts.alloc), limits: opts.limits }
+        fn release(#[blaze::consumes] buffers: Buffers<'_>) {
+            let Buffers { text, rows, alloc } = buffers;
+            (text, rows).drop_with(alloc);
+        }
+        let buffers = Buffers { text: CompactVec::new(), rows: CompactVec::new(), alloc: opts.alloc };
+        let release: for<'b> fn(Buffers<'b>) = release;
+        ReadList { buffers: LinearGuard::new(buffers, release), limits: opts.limits }
     }
 
     pub fn limits(&self) -> Limits {
@@ -108,36 +123,39 @@ impl<'a> ReadList<'a> {
     /// Records one lookup. Nothing is checked here but the caps: the check is [`ReadList::under`].
     pub fn push(&mut self, root: RootId, path: RelPath<'_>, seen: Seen) -> Result<(), Full> {
         let most = self.limits.most_entries;
-        if u32::try_from(self.rows.len()).map_or(true, |n| n >= most) {
+        let buffers = &mut *self.buffers;
+        if u32::try_from(buffers.rows.len()).map_or(true, |n| n >= most) {
             return Err(Full::Entries { most });
         }
         let bytes = path.as_str().as_bytes();
         let most_text = self.limits.most_text;
-        let at = u32::try_from(self.text.len()).map_err(|_| Full::Text { most: most_text })?;
+        let at = u32::try_from(buffers.text.len()).map_err(|_| Full::Text { most: most_text })?;
         let len = u32::try_from(bytes.len()).map_err(|_| Full::Text { most: most_text })?;
         if at.checked_add(len).is_none_or(|end| end > most_text) {
             return Err(Full::Text { most: most_text });
         }
-        self.text.extend_from_slice(bytes);
-        self.rows.push(Row { root, at, len, seen });
+        with alloc = buffers.alloc {
+            buffers.text.extend_from_slice(bytes);
+            buffers.rows.push(Row { root, at, len, seen });
+        }
         Ok(())
     }
 
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.buffers.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.buffers.rows.is_empty()
     }
 
     /// The entries, in the order pushed.
     pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> + '_ {
-        self.rows.iter().map(move |row| self.entry(row))
+        self.buffers.rows.iter().map(move |row| self.entry(row))
     }
 
     fn entry(&self, row: &Row) -> Entry<'_> {
-        Entry { root: row.root, path: path_of(&self.text, row), seen: row.seen }
+        Entry { root: row.root, path: path_of(&self.buffers.text, row), seen: row.seen }
     }
 
     /// THE CHECK: every entry names a root of `roots` that admits it, and no path was seen two
@@ -149,9 +167,10 @@ impl<'a> ReadList<'a> {
 
     /// [`ReadList::under`] with a plant for the simulation's controls (plant.rs).
     pub fn under_planted(mut self, roots: &Roots<'_>, plant: impl Planted<RootsPlant>) -> Result<Checked<'a>, Refused<'a>> {
-        for at in 0..self.rows.len() {
-            let row = self.rows[at];
-            let path = path_of(&self.text, &row);
+        let Buffers { text, rows, .. } = &mut *self.buffers;
+        for at in 0..rows.len() {
+            let row = rows[at];
+            let path = path_of(text, &row);
             let Some(root) = roots.get(row.root) else {
                 return Err(Refused { list: self, at, why: Outside::UnknownRoot { root: row.root } });
             };
@@ -168,15 +187,14 @@ impl<'a> ReadList<'a> {
                 return Err(Refused { list: self, at, why: Outside::NotDeclared { root: row.root } });
             }
         }
-        let text = &self.text;
         // Unstable is enough: the order compares every field, so rows it calls equal are equal.
-        self.rows.sort_unstable_by(|a, b| order(text, a, b));
+        rows.sort_unstable_by(|a, b| order(text, a, b));
         let mut kept = 0;
-        for at in 0..self.rows.len() {
-            let row = self.rows[at];
+        for at in 0..rows.len() {
+            let row = rows[at];
             if kept > 0 {
-                let last = self.rows[kept - 1];
-                if same_path(&self.text, &last, &row) {
+                let last = rows[kept - 1];
+                if same_path(text, &last, &row) {
                     // A `Dir` ranks last, so the listing it agrees with is the one kept.
                     if last.seen.agrees(row.seen) || plant.has(RootsPlant::MovedKept) {
                         continue;
@@ -184,10 +202,14 @@ impl<'a> ReadList<'a> {
                     return Err(Refused { list: self, at, why: Outside::Moved { root: row.root } });
                 }
             }
-            self.rows[kept] = row;
+            // A later conflict returns the full list through Refused::into_list.
+            // Keep skipped observations in the tail until validation succeeds.
+            if kept != at {
+                rows.swap(kept, at);
+            }
             kept += 1;
         }
-        self.rows.truncate(kept);
+        rows.truncate(kept);
         Ok(Checked { list: self })
     }
 }
@@ -276,7 +298,7 @@ impl<'a> Refused<'a> {
 
     /// The entry refused: its root and path name the file (rule 19).
     pub fn entry(&self) -> Entry<'_> {
-        self.list.entry(&self.list.rows[self.at])
+        self.list.entry(&self.list.buffers.rows[self.at])
     }
 
     pub fn into_list(self) -> ReadList<'a> {

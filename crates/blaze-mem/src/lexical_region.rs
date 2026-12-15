@@ -4,12 +4,13 @@
 //! scope backed by a compile-time invariant lifetime `'r`:
 //!
 //! - [`LexicalRegion<'r>`]: invariant-lifetime bump handle handing out [`Alloc`], [`Bump`],
-//!   [`BVec`], [`BString`], [`BBox`], and typed frame allocations that cannot escape the closure.
+//!   [`BBox`], and typed frame allocations that cannot escape the closure.
 //! - [`with_region`]: runs a `for<'r>` closure over a [`Frame`], resetting and trimming committed
 //!   memory down to `keep_committed` on exit or panic unwind via [`Frame::reset_guard`].
 //! - [`with_nested_region`] & [`LexicalRegion::nested`]: zero-cost nested sub-regions using
 //!   [`Frame::mark`] and [`Frame::reset_to`], rolling back only inner allocations on exit or unwind.
-//! - [`region!`]: one-line macro ergonomics (`region!(frame => r { let mut v = r.vec_with_capacity(64); ... })`).
+//! - [`region!`]: bind `with alloc = r.alloc() { ... }` inside the region to grow
+//!   [`blaze_own::cap::Vec`] and [`blaze_own::cap::String`] in its frame.
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::{
@@ -18,7 +19,7 @@ use core::{
     ptr::NonNull,
 };
 
-use blaze_own::{Alloc, BBox, BString, BVec, Box as OwnBox, Bump, BumpAlloc, Headed, Header, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, BBox, Box as OwnBox, Bump, BumpAlloc, Headed, Header};
 
 use crate::frame::{Frame, Marker};
 
@@ -152,9 +153,8 @@ impl LexicalRegion<'_> {
         Bump::of(&self.erased)
     }
 
-    /// One-word branded [`blaze_own::Arena`] handle bound to this lexical region, for
-    /// allocator-free containers (`FrameVec`, `FrameString`, `FrameMap`, `Arena::put`) with
-    /// in-place `ExtendTop` growth through the underlying [`Frame`].
+    /// One-word branded [`blaze_own::Arena`] bound to this region. Its `alloc()` supplies
+    /// the frame's allocation capability, and the arena itself supports bump teardown.
     #[inline]
     pub fn arena(&self) -> blaze_own::Arena<'_> {
         self.erased.frame.arena()
@@ -208,30 +208,6 @@ impl LexicalRegion<'_> {
     )]
     pub fn alloc_str(&self, text: &str) -> &mut str {
         self.erased.frame.alloc_str(text)
-    }
-
-    /// Creates an empty [`BVec`] backed by this region.
-    #[inline]
-    pub fn vec<T>(&self) -> BVec<'_, T> {
-        OwnVec::new_in(self.bump())
-    }
-
-    /// Creates a [`BVec`] pre-sized for `capacity` elements in this region.
-    #[inline]
-    pub fn vec_with_capacity<T>(&self, capacity: usize) -> BVec<'_, T> {
-        OwnVec::with_capacity_in(capacity, self.bump())
-    }
-
-    /// Creates an empty [`BString`] backed by this region.
-    #[inline]
-    pub fn string(&self) -> BString<'_> {
-        OwnString::new_in(self.bump())
-    }
-
-    /// Copies `text` into a growable [`BString`] backed by this region.
-    #[inline]
-    pub fn string_from(&self, text: &str) -> BString<'_> {
-        OwnString::from_str_in(text, self.bump())
     }
 
     /// Boxes `value` in this region as a [`BBox`].
@@ -295,7 +271,7 @@ pub fn with_region<R>(
     keep_committed: usize,
     f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
 ) -> R {
-    let mut guard = RegionResetGuard { frame, keep_committed };
+    let guard = RegionResetGuard { frame, keep_committed };
     let region = LexicalRegion {
         erased: ErasedMutFrame::new(&mut *guard.frame),
         _invariant: PhantomData,
@@ -316,7 +292,7 @@ pub fn with_nested_region<R>(
     f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
 ) -> R {
     let marker = outer.mark();
-    let mut guard = MarkerGuard { frame: outer, marker };
+    let guard = MarkerGuard { frame: outer, marker };
     let region = LexicalRegion {
         erased: ErasedMutFrame::new(&mut *guard.frame),
         _invariant: PhantomData,
@@ -440,6 +416,8 @@ macro_rules! region {
 mod tests {
     use std::panic;
 
+    use blaze_own::{DropWith, LinearGuard, cap};
+
     use super::{with_nested_region, with_region};
     use crate::Tag;
     use crate::chunks::CHUNK;
@@ -459,14 +437,17 @@ mod tests {
 
             // Inner `region!` over `outer` uses marker rollback (`Frame::mark` + `Frame::reset_to`).
             let inner_sum = region!(outer => inner {
-                let mut v = inner.vec_with_capacity::<u64>(64);
-                for i in 0..64u64 {
-                    v.push(i);
+                with alloc = inner.alloc() {
+                    let bump = inner.bump();
+                    let mut v = LinearGuard::new(cap::Vec::with_capacity(64), |v| v.drop_with(bump));
+                    for i in 0..64u64 {
+                        v.push(i);
+                    }
+                    let txt = LinearGuard::new(cap::String::from_str("nested-scratch"), |s| s.drop_with(bump));
+                    assert_eq!(txt.as_str(), "nested-scratch");
+                    assert!(inner.used() > used_after_outer);
+                    v.iter().sum::<u64>()
                 }
-                let txt = inner.string_from("nested-scratch");
-                assert_eq!(txt.as_str(), "nested-scratch");
-                assert!(inner.used() > used_after_outer);
-                v.iter().sum::<u64>()
             });
 
             // Marker rollback freed inner allocations while preserving outer allocations.
@@ -499,10 +480,13 @@ mod tests {
         assert!(before > 0);
 
         let sum = with_nested_region(&mut frame, |inner| {
-            let mut v = blaze_own::Vec::with_capacity_in(32, inner.alloc());
-            v.extend_from_slice(&[5u64, 15, 25]);
-            assert!(inner.used() > before);
-            v.iter().sum::<u64>()
+            with alloc = inner.alloc() {
+                let bump = inner.bump();
+                let mut v = LinearGuard::new(cap::Vec::with_capacity(32), |v| v.drop_with(bump));
+                v.extend_from_slice(&[5u64, 15, 25]);
+                assert!(inner.used() > before);
+                v.iter().sum::<u64>()
+            }
         });
         assert_eq!(sum, 45);
         assert_eq!(frame.used(), before);
@@ -589,21 +573,23 @@ mod tests {
     }
 
     #[test]
-    fn arena_handle_supports_frame_vec_and_frame_string_with_rollback() {
+    fn arena_handle_supports_cap_containers_with_rollback() {
         let Ok(mut frame) = Frame::with_reserve(8 << 20, Tag::Other) else {
             panic!("failed to reserve test frame");
         };
 
         let total = region!(frame, 0 => r {
             let arena = r.arena();
-            let mut v = blaze_own::FrameVec::<u64>::new();
-            for i in 0..64u64 {
-                v.push(&arena, i);
+            with alloc = arena.alloc() {
+                let mut v = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(arena));
+                for i in 0..64u64 {
+                    v.push(i);
+                }
+                let mut s = LinearGuard::new(cap::String::from_str("region:"), |s| s.drop_with(arena));
+                s.push_str("arena");
+                assert_eq!(s.as_str(), "region:arena");
+                v.iter().copied().sum::<u64>()
             }
-            let mut s = blaze_own::FrameString::from_str_in(&arena, "region:");
-            s.push_str(&arena, "arena");
-            assert_eq!(s.into_str(), "region:arena");
-            v.iter().copied().sum::<u64>()
         });
         assert_eq!(total, (0..64u64).sum::<u64>());
         assert_eq!(frame.used(), 0);

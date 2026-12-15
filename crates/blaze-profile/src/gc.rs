@@ -15,7 +15,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{BuildKeyHasher, UnmanagedMap};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec};
 
 use crate::dedup::{AppHash, CodeRecordHash, ProfileError, SharedCodeRegistry};
 use crate::generation::{GenerationId, GenerationLog};
@@ -172,7 +172,7 @@ pub fn compute_reclaim_plan<'id, A: Allocator>(
     );
     for manifest in registry.installed_apps() {
         if live_apps.contains_key(&manifest.root_hash) {
-            for rec in manifest.code_records.as_slice() {
+            for rec in manifest.view().code_records {
                 live_records
                     .try_insert(alloc, rec.record_hash, ())
                     .map_err(|_| ProfileError::AllocFailed)?;
@@ -313,7 +313,7 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
     }
     for manifest in registry.installed_apps() {
         if !dead_app_set.contains_key(&manifest.root_hash) {
-            for rec in manifest.code_records.as_slice() {
+            for rec in manifest.view().code_records {
                 if dead_rec_set.contains_key(&rec.record_hash) {
                     return Err(ProfileError::CannotReclaimLiveRecord {
                         record_hash: rec.record_hash,
@@ -325,23 +325,30 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
 
     // 4. Stage page compaction & free-slot reservation BEFORE mutating log or registry so OOM
     //    cannot leave generations/apps deleted with stranded or orphaned pages.
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
+    let brand = alloc;
     let prepared = LinearGuard::new(
-        registry.prepare_page_reclaim(
-            alloc,
-            plan.dead_apps.as_slice(),
-            plan.dead_records.as_slice(),
-        )?,
-        |p| p.free(alloc),
+        with alloc = handle {
+            registry.prepare_page_reclaim(
+                brand,
+                plan.dead_apps.as_slice(),
+                plan.dead_records.as_slice(),
+            )?
+        },
+        |p| p.drop_with(handle),
     );
 
     // 5. Remove dead generations (fails with zero mutation on OOM; `prepared` drops cleanly).
-    let reclaimed_generations =
-        log.remove_dead_generations(alloc, plan.dead_generations.as_slice())?;
+    let reclaimed_generations = with alloc = handle {
+        log.remove_dead_generations(brand, plan.dead_generations.as_slice())?
+    };
 
     // 6. Infallible commit of dead app removal + pre-built compacted page slabs.
-    let reclaimed_apps = registry.remove_dead_apps(alloc, plan.dead_apps.as_slice());
-    let (reclaimed_records, reclaimed_bytes) =
-        registry.commit_page_reclaim(alloc, LinearGuard::dismiss(prepared));
+    let reclaimed_apps = registry.remove_dead_apps(brand, plan.dead_apps.as_slice());
+    let (reclaimed_records, reclaimed_bytes) = with alloc = handle {
+        registry.commit_page_reclaim(LinearGuard::dismiss(prepared))
+    };
 
     Ok(ReclaimReport {
         reclaimed_generations,

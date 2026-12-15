@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, FixedString, UnmanagedVec};
+use blaze_own::{AllocFailure, BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::plant::CapPlant;
@@ -1257,20 +1257,11 @@ impl<'id> CapabilityPolicy<'id> {
     /// RNG only; zero FS, zero Net, zero Env, zero Proc; built-in denials active.
     pub const fn remote_run_default() -> Self {
         Self {
-            allow_all: false,
-            enforce_builtin_denies: true,
             allow_stdio: true,
             allow_monotonic_clock: true,
             allow_deterministic_rng: true,
-            fs_allow: UnmanagedVec::new(),
-            fs_deny: UnmanagedVec::new(),
-            net_allow: UnmanagedVec::new(),
-            net_deny: UnmanagedVec::new(),
-            env_allow: UnmanagedVec::new(),
-            env_deny: UnmanagedVec::new(),
-            proc_allow: UnmanagedVec::new(),
-            proc_deny: UnmanagedVec::new(),
             limits: ResourceLimits::remote_run_default(),
+            ..Self::pure_dependency()
         }
     }
 
@@ -1300,18 +1291,8 @@ impl<'id> CapabilityPolicy<'id> {
         Self {
             allow_all: true,
             enforce_builtin_denies: false,
-            allow_stdio: true,
-            allow_monotonic_clock: true,
-            allow_deterministic_rng: true,
-            fs_allow: UnmanagedVec::new(),
-            fs_deny: UnmanagedVec::new(),
-            net_allow: UnmanagedVec::new(),
-            net_deny: UnmanagedVec::new(),
-            env_allow: UnmanagedVec::new(),
-            env_deny: UnmanagedVec::new(),
-            proc_allow: UnmanagedVec::new(),
-            proc_deny: UnmanagedVec::new(),
             limits: ResourceLimits::unlimited(),
+            ..Self::remote_run_default()
         }
     }
 
@@ -1322,48 +1303,14 @@ impl<'id> CapabilityPolicy<'id> {
         workspace_root: &str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, CapError> {
-        let mut policy = Self {
-            allow_all: false,
-            enforce_builtin_denies: true,
-            allow_stdio: true,
-            allow_monotonic_clock: true,
-            allow_deterministic_rng: true,
-            fs_allow: UnmanagedVec::new(),
-            fs_deny: UnmanagedVec::new(),
-            net_allow: UnmanagedVec::new(),
-            net_deny: UnmanagedVec::new(),
-            env_allow: UnmanagedVec::new(),
-            env_deny: UnmanagedVec::new(),
-            proc_allow: UnmanagedVec::new(),
-            proc_deny: UnmanagedVec::new(),
-            limits: ResourceLimits::workspace_dev_default(),
-        };
-        let rule = match FsRule::new(FsAccess::ReadWrite, workspace_root) {
-            Ok(r) => r,
-            Err(e) => {
-                policy.free(alloc);
-                return Err(CapError::InvalidInput(e));
-            }
-        };
-        if let Err(e) = policy.allow_fs(rule, alloc) {
-            policy.free(alloc);
-            return Err(e);
-        }
+        let mut policy = LinearGuard::new(Self::remote_run_default(), |p: Self| p.free(alloc));
+        policy.limits = ResourceLimits::workspace_dev_default();
+        policy.allow_fs(FsRule::new(FsAccess::ReadWrite, workspace_root)?, alloc)?;
         const SAFE_ENVS: [&str; 4] = ["TERM", "LANG", "TZ", "NO_COLOR"];
         for var in SAFE_ENVS {
-            let env_rule = match EnvRule::new(var) {
-                Ok(r) => r,
-                Err(e) => {
-                    policy.free(alloc);
-                    return Err(CapError::InvalidInput(e));
-                }
-            };
-            if let Err(e) = policy.allow_env(env_rule, alloc) {
-                policy.free(alloc);
-                return Err(e);
-            }
+            policy.allow_env(EnvRule::new(var)?, alloc)?;
         }
-        Ok(policy)
+        Ok(LinearGuard::dismiss(policy))
     }
 
     /// Deep-clones this policy into `alloc` with zero leaks on OOM.
@@ -1371,40 +1318,25 @@ impl<'id> CapabilityPolicy<'id> {
         &self,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, CapError> {
-        let mut out = Self {
+        let out = Self {
             allow_all: self.allow_all,
             enforce_builtin_denies: self.enforce_builtin_denies,
             allow_stdio: self.allow_stdio,
             allow_monotonic_clock: self.allow_monotonic_clock,
             allow_deterministic_rng: self.allow_deterministic_rng,
-            fs_allow: UnmanagedVec::new(),
-            fs_deny: UnmanagedVec::new(),
-            net_allow: UnmanagedVec::new(),
-            net_deny: UnmanagedVec::new(),
-            env_allow: UnmanagedVec::new(),
-            env_deny: UnmanagedVec::new(),
-            proc_allow: UnmanagedVec::new(),
-            proc_deny: UnmanagedVec::new(),
             limits: self.limits,
+            ..Self::pure_dependency()
         };
-        let res = (|| -> Result<(), CapError> {
-            out.fs_allow.try_extend_from_slice(alloc, self.fs_allow.as_slice())?;
-            out.fs_deny.try_extend_from_slice(alloc, self.fs_deny.as_slice())?;
-            out.net_allow.try_extend_from_slice(alloc, self.net_allow.as_slice())?;
-            out.net_deny.try_extend_from_slice(alloc, self.net_deny.as_slice())?;
-            out.env_allow.try_extend_from_slice(alloc, self.env_allow.as_slice())?;
-            out.env_deny.try_extend_from_slice(alloc, self.env_deny.as_slice())?;
-            out.proc_allow.try_extend_from_slice(alloc, self.proc_allow.as_slice())?;
-            out.proc_deny.try_extend_from_slice(alloc, self.proc_deny.as_slice())?;
-            Ok(())
-        })();
-        match res {
-            Ok(()) => Ok(out),
-            Err(e) => {
-                out.free(alloc);
-                Err(e)
-            }
-        }
+        let mut out = LinearGuard::new(out, |p: Self| p.free(alloc));
+        out.fs_allow.try_extend_from_slice(alloc, self.fs_allow.as_slice())?;
+        out.fs_deny.try_extend_from_slice(alloc, self.fs_deny.as_slice())?;
+        out.net_allow.try_extend_from_slice(alloc, self.net_allow.as_slice())?;
+        out.net_deny.try_extend_from_slice(alloc, self.net_deny.as_slice())?;
+        out.env_allow.try_extend_from_slice(alloc, self.env_allow.as_slice())?;
+        out.env_deny.try_extend_from_slice(alloc, self.env_deny.as_slice())?;
+        out.proc_allow.try_extend_from_slice(alloc, self.proc_allow.as_slice())?;
+        out.proc_deny.try_extend_from_slice(alloc, self.proc_deny.as_slice())?;
+        Ok(LinearGuard::dismiss(out))
     }
 
     /// Adds a filesystem allow rule (deduplicated).

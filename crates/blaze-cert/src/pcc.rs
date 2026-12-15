@@ -195,7 +195,7 @@ impl<'a> VerifiedArtifact<'a> {
     }
 
     pub fn envelope_hex<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
-        hex_encode_32(&self.envelope_blake3, alloc)
+        AString::from_str_in(hex_str(&hex_encode_32(&self.envelope_blake3)), alloc)
     }
 }
 
@@ -204,13 +204,8 @@ pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {
     blaze_blake3::hash(data)
 }
 
-/// Encode a 32-byte digest as a 64-character lowercase hexadecimal [`AString`].
-pub fn hex_encode_32<'a>(digest: &[u8; 32], alloc: Alloc<'a>) -> AString<'a> {
-    let bytes = hex_bytes(digest);
-    AString::from_str_in(hex_str(&bytes), alloc)
-}
-
-fn hex_bytes(digest: &[u8; 32]) -> [u8; 64] {
+/// Encode a 32-byte digest as 64 lowercase ASCII hexadecimal digits.
+pub fn hex_encode_32(digest: &[u8; 32]) -> [u8; 64] {
     let mut bytes = [0; 64];
     for (pair, &byte) in bytes.chunks_exact_mut(2).zip(digest) {
         pair[0] = HEX_DIGITS[usize::from(byte >> 4)];
@@ -231,19 +226,18 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn hex_decode_32<'a>(hex: &str, field: &str, alloc: Alloc<'a>) -> Result<[u8; 32], AString<'a>> {
+fn hex_decode_32<'a>(hex: &str, field: &str) -> Result<[u8; 32], Guarded<'a, String>> using alloc: Alloc<'a> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: field `{field}` must be 64 lowercase hex characters, got {}",
-            bytes.len()
+            format_args!("pcc: field `{field}` must be 64 lowercase hex characters, got {}", bytes.len()),
         ));
     }
     let mut out = [0u8; 32];
     let nibble = |i: usize| {
         hex_nibble(bytes[i]).ok_or_else(|| {
-            format_in!(alloc, "pcc: invalid lowercase hex character in `{field}` at byte {i}")
+            format_scratch(alloc, format_args!("pcc: invalid lowercase hex character in `{field}` at byte {i}"))
         })
     };
     for (i, byte) in out.iter_mut().enumerate() {
@@ -301,8 +295,7 @@ fn seal_inner<'a>(
     impl_bytes: &[u8],
     payload_a: AString<'a>,
     payload_b: AString<'a>,
-    alloc: Alloc<'a>,
-) -> PccEnvelope<'a> {
+) -> PccEnvelope<'a> using alloc: Alloc<'a> {
     let spec_blake3 = blake3_bytes(spec_bytes);
     let impl_blake3 = blake3_bytes(impl_bytes);
     let cert_blake3 = compute_cert_blake3(payload_a.as_str(), payload_b.as_str());
@@ -332,7 +325,15 @@ fn seal_inner<'a>(
     }
 }
 
-fn pack_cnf_lrat<'a>(cnf: &str, lrat: &str, alloc: Alloc<'a>) -> AString<'a> {
+fn pack_cnf_lrat<'a>(cnf: &str, raw_lrat: &str) -> (AString<'a>, LratTrimStats)
+using alloc: Alloc<'a>
+{
+    let mut trimmed = guard(String::with_capacity(raw_lrat.len()), alloc);
+    let (lrat, stats) = match trim_lrat_for_cnf(cnf, raw_lrat, |ch| trimmed.0.push(ch)) {
+        Ok(stats) => (trimmed.0.as_str(), stats),
+        // Preserve malformed input for the independent verifier, never a partial trim.
+        Err(_) => (raw_lrat, LratTrimStats::default()),
+    };
     let header_a = format_scratch(alloc, format_args!("cnf_len:{}\n", cnf.len()));
     let header_b = format_scratch(alloc, format_args!("lrat_len:{}\n", lrat.len()));
     let header_a = header_a.0.as_str();
@@ -345,21 +346,19 @@ fn pack_cnf_lrat<'a>(cnf: &str, lrat: &str, alloc: Alloc<'a>) -> AString<'a> {
     out.push_str(header_b);
     out.push_str(lrat);
     out.push('\n');
-    out
+    (out, stats)
 }
 
 fn unpack_cnf_lrat<'s, 'a>(
     packed: &'s str,
     phase: &str,
-    alloc: Alloc<'a>,
-) -> Result<(&'s str, &'s str), AString<'a>> {
-    let (cnf, rest) = take_len_block(packed, "cnf_len:", phase, alloc)?;
-    let (lrat, tail) = take_len_block(rest, "lrat_len:", phase, alloc)?;
+) -> Result<(&'s str, &'s str), Guarded<'a, String>> using alloc: Alloc<'a> {
+    let (cnf, rest) = take_len_block(packed, "cnf_len:", phase)?;
+    let (lrat, tail) = take_len_block(rest, "lrat_len:", phase)?;
     if !tail.is_empty() {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: coinductive `{phase}` payload has {} unexpected trailing bytes",
-            tail.len()
+            format_args!("pcc: coinductive `{phase}` payload has {} unexpected trailing bytes", tail.len()),
         ));
     }
     Ok((cnf, lrat))
@@ -368,10 +367,12 @@ fn unpack_cnf_lrat<'s, 'a>(
 fn take_line<'s, 'a>(
     input: &'s str,
     context: &str,
-    alloc: Alloc<'a>,
-) -> Result<(&'s str, &'s str), AString<'a>> {
+) -> Result<(&'s str, &'s str), Guarded<'a, String>> using alloc: Alloc<'a> {
     let Some(nl) = input.find('\n') else {
-        return Err(format_in!(alloc, "pcc: missing newline while parsing `{context}`"));
+        return Err(format_scratch(
+            alloc,
+            format_args!("pcc: missing newline while parsing `{context}`"),
+        ));
     };
     let line = &input[..nl];
     let rest = &input[nl + 1..];
@@ -381,11 +382,13 @@ fn take_line<'s, 'a>(
 fn take_prefixed_line<'s, 'a>(
     input: &'s str,
     prefix: &str,
-    alloc: Alloc<'a>,
-) -> Result<(&'s str, &'s str), AString<'a>> {
-    let (line, rest) = take_line(input, prefix, alloc)?;
+) -> Result<(&'s str, &'s str), Guarded<'a, String>> using alloc: Alloc<'a> {
+    let (line, rest) = take_line(input, prefix)?;
     let Some(val) = line.strip_prefix(prefix) else {
-        return Err(format_in!(alloc, "pcc: expected line starting with `{prefix}`"));
+        return Err(format_scratch(
+            alloc,
+            format_args!("pcc: expected line starting with `{prefix}`"),
+        ));
     };
     Ok((val, rest))
 }
@@ -394,57 +397,38 @@ fn take_len_block<'s, 'a>(
     input: &'s str,
     prefix: &str,
     context: &str,
-    alloc: Alloc<'a>,
-) -> Result<(&'s str, &'s str), AString<'a>> {
-    let (len_str, after_hdr) = take_prefixed_line(input, prefix, alloc)?;
+) -> Result<(&'s str, &'s str), Guarded<'a, String>> using alloc: Alloc<'a> {
+    let (len_str, after_hdr) = take_prefixed_line(input, prefix)?;
     let byte_len = match len_str.parse::<usize>() {
         Ok(n) => n,
         Err(_) => {
-            return Err(format_in!(
+            return Err(format_scratch(
                 alloc,
-                "pcc: invalid byte length `{len_str}` for `{context}`"
+                format_args!("pcc: invalid byte length `{len_str}` for `{context}`"),
             ));
         }
     };
     if byte_len >= after_hdr.len() {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: truncated `{context}` payload: need {} bytes plus newline, have {}",
-            byte_len,
-            after_hdr.len()
+            format_args!("pcc: truncated `{context}` payload: need {} bytes plus newline, have {}", byte_len, after_hdr.len()),
         ));
     }
     if !after_hdr.is_char_boundary(byte_len) {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: `{context}` byte length {byte_len} splits a UTF-8 code point"
+            format_args!("pcc: `{context}` byte length {byte_len} splits a UTF-8 code point"),
         ));
     }
     let body = &after_hdr[..byte_len];
     let after_body = &after_hdr[byte_len..];
     let Some(rest) = after_body.strip_prefix('\n') else {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: missing terminating newline after `{context}` payload"
+            format_args!("pcc: missing terminating newline after `{context}` payload"),
         ));
     };
     Ok((body, rest))
-}
-
-fn trim_lrat_for_pcc<'a>(
-    cnf_text: &str,
-    lrat_text: &str,
-    alloc: Alloc<'a>,
-) -> (AString<'a>, LratTrimStats) {
-    match trim_lrat_for_cnf(cnf_text, lrat_text, alloc) {
-        Ok(trimmed) => trimmed,
-        // Preserve unparseable/incomplete raw bytes so the TCB `verify_lrat_text` gate rejects
-        // them loudly rather than silently masking malformed inputs during sealing.
-        Err(trim_err) => {
-            drop(trim_err);
-            (AString::from_str_in(lrat_text, alloc), LratTrimStats::default())
-        }
-    }
 }
 
 /// Seal a native bitvector / translation-validation LRAT certificate into a canonical
@@ -459,19 +443,29 @@ pub fn seal_bitvec_lrat_with_stats<'a>(
     lrat_text: &str,
     alloc: Alloc<'a>,
 ) -> (PccEnvelope<'a>, LratTrimStats) {
-    let payload_a = AString::from_str_in(cnf_text, alloc);
-    let (payload_b, trim_stats) = trim_lrat_for_pcc(cnf_text, lrat_text, alloc);
-    let env = seal_inner(
-        item,
-        CertKind::BitVecLrat,
-        effects,
-        spec_bytes,
-        impl_bytes,
-        payload_a,
-        payload_b,
-        alloc,
-    );
-    (env, trim_stats)
+    with alloc = alloc {
+        let payload_a = AString::from_str_in(cnf_text, alloc);
+        let mut payload_b = AString::with_capacity_in(lrat_text.len(), alloc);
+        let trim_stats = match trim_lrat_for_cnf(cnf_text, lrat_text, |ch| payload_b.push(ch)) {
+            Ok(stats) => stats,
+            Err(_) => {
+                // The verifier must see the original input even if trimming emitted a prefix.
+                payload_b.truncate(0);
+                payload_b.push_str(lrat_text);
+                LratTrimStats::default()
+            }
+        };
+        let env = seal_inner(
+            item,
+            CertKind::BitVecLrat,
+            effects,
+            spec_bytes,
+            impl_bytes,
+            payload_a,
+            payload_b,
+        );
+        (env, trim_stats)
+    }
 }
 
 /// Seal a native bitvector / translation-validation LRAT certificate into a canonical
@@ -502,21 +496,20 @@ pub fn seal_coinductive_lrat_with_stats<'a>(
     step_lrat: &str,
     alloc: Alloc<'a>,
 ) -> (PccEnvelope<'a>, LratTrimStats, LratTrimStats) {
-    let (trimmed_init, init_stats) = trim_lrat_for_pcc(init_cnf, init_lrat, alloc);
-    let (trimmed_step, step_stats) = trim_lrat_for_pcc(step_cnf, step_lrat, alloc);
-    let payload_a = pack_cnf_lrat(init_cnf, trimmed_init.as_str(), alloc);
-    let payload_b = pack_cnf_lrat(step_cnf, trimmed_step.as_str(), alloc);
-    let env = seal_inner(
-        item,
-        CertKind::CoinductiveLrat,
-        effects,
-        spec_bytes,
-        impl_bytes,
-        payload_a,
-        payload_b,
-        alloc,
-    );
-    (env, init_stats, step_stats)
+    with alloc = alloc {
+        let (payload_a, init_stats) = pack_cnf_lrat(init_cnf, init_lrat);
+        let (payload_b, step_stats) = pack_cnf_lrat(step_cnf, step_lrat);
+        let env = seal_inner(
+            item,
+            CertKind::CoinductiveLrat,
+            effects,
+            spec_bytes,
+            impl_bytes,
+            payload_a,
+            payload_b,
+        );
+        (env, init_stats, step_stats)
+    }
 }
 
 /// Seal a coinductive transition-system proof (initiation LRAT + consecution LRAT) into a
@@ -548,18 +541,19 @@ pub fn seal_cic_export<'a>(
     export_text: &str,
     alloc: Alloc<'a>,
 ) -> PccEnvelope<'a> {
-    let payload_a = AString::from_str_in(theorem_name, alloc);
-    let payload_b = AString::from_str_in(export_text, alloc);
-    seal_inner(
-        item,
-        CertKind::CicExport,
-        effects,
-        spec_bytes,
-        impl_bytes,
-        payload_a,
-        payload_b,
-        alloc,
-    )
+    with alloc = alloc {
+        let payload_a = AString::from_str_in(theorem_name, alloc);
+        let payload_b = AString::from_str_in(export_text, alloc);
+        seal_inner(
+            item,
+            CertKind::CicExport,
+            effects,
+            spec_bytes,
+            impl_bytes,
+            payload_a,
+            payload_b,
+        )
+    }
 }
 
 /// Deterministic canonical text wire format (`BLAZE-PCC-V1`) with length-prefixed payloads so
@@ -573,10 +567,10 @@ pub fn serialize_envelope<'a>(env: &PccEnvelope<'a>, alloc: Alloc<'a>) -> AStrin
         format_args!(
             "{WIRE_MAGIC}\nversion: {}\nkind: {kind_tag}\neffects: {effect_bits}\nspec_blake3: {}\nimpl_blake3: {}\ncert_blake3: {}\nenvelope_blake3: {}\n",
             env.version,
-            hex_str(&hex_bytes(&env.spec_blake3)),
-            hex_str(&hex_bytes(&env.impl_blake3)),
-            hex_str(&hex_bytes(&env.cert_blake3)),
-            hex_str(&hex_bytes(&env.envelope_blake3)),
+            hex_str(&hex_encode_32(&env.spec_blake3)),
+            hex_str(&hex_encode_32(&env.impl_blake3)),
+            hex_str(&hex_encode_32(&env.cert_blake3)),
+            hex_str(&hex_encode_32(&env.envelope_blake3)),
         ),
     );
     let item_hdr = format_scratch(alloc, format_args!("item_len: {}\n", env.item.len()));
@@ -602,70 +596,73 @@ pub fn serialize_envelope<'a>(env: &PccEnvelope<'a>, alloc: Alloc<'a>) -> AStrin
 /// Note: parsing checks syntax, version, effect-flag range, and exact byte lengths; call
 /// [`verify_pcc_envelope`] or [`verify_pcc_wire`] to enforce BLAKE3 integrity, effect policy, and
 /// TCB kernel checking.
-pub fn parse_envelope<'a>(wire: &str, alloc: Alloc<'a>) -> Result<PccEnvelope<'a>, AString<'a>> {
-    let (magic, rest) = take_line(wire, "magic", alloc)?;
+pub fn parse_envelope<'a>(wire: &str) -> Result<PccEnvelope<'a>, Guarded<'a, String>> using alloc: Alloc<'a> {
+    let (magic, rest) = take_line(wire, "magic")?;
     if magic != WIRE_MAGIC {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: invalid wire magic `{magic}` (expected `{WIRE_MAGIC}`)"
+            format_args!("pcc: invalid wire magic `{magic}` (expected `{WIRE_MAGIC}`)"),
         ));
     }
 
-    let (ver_str, rest) = take_prefixed_line(rest, "version: ", alloc)?;
+    let (ver_str, rest) = take_prefixed_line(rest, "version: ")?;
     let version = match ver_str.parse::<u32>() {
         Ok(v) => v,
         Err(_) => {
-            return Err(format_in!(alloc, "pcc: invalid version `{ver_str}`"));
+            return Err(format_scratch(alloc, format_args!("pcc: invalid version `{ver_str}`")));
         }
     };
     if version != PCC_FORMAT_VERSION {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: unsupported wire version {version} (expected {PCC_FORMAT_VERSION})"
+            format_args!("pcc: unsupported wire version {version} (expected {PCC_FORMAT_VERSION})"),
         ));
     }
 
-    let (kind_str, rest) = take_prefixed_line(rest, "kind: ", alloc)?;
+    let (kind_str, rest) = take_prefixed_line(rest, "kind: ")?;
     let Some(kind) = CertKind::from_tag(kind_str) else {
-        return Err(format_in!(alloc, "pcc: unknown cert kind `{kind_str}`"));
+        return Err(format_scratch(alloc, format_args!("pcc: unknown cert kind `{kind_str}`")));
     };
 
-    let (eff_str, rest) = take_prefixed_line(rest, "effects: ", alloc)?;
+    let (eff_str, rest) = take_prefixed_line(rest, "effects: ")?;
     let effect_bits = match eff_str.parse::<u8>() {
         Ok(b) => b,
         Err(_) => {
-            return Err(format_in!(alloc, "pcc: invalid effects bitmask `{eff_str}`"));
+            return Err(format_scratch(
+                alloc,
+                format_args!("pcc: invalid effects bitmask `{eff_str}`"),
+            ));
         }
     };
     if (effect_bits & !EFFECT_FLAG_MASK) != 0 {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: unknown reserved bits in effects mask {effect_bits:#04x}"
+            format_args!("pcc: unknown reserved bits in effects mask {effect_bits:#04x}"),
         ));
     }
     let effects = EffectManifest::decode_flags(effect_bits);
 
-    let (spec_hex, rest) = take_prefixed_line(rest, "spec_blake3: ", alloc)?;
-    let spec_blake3 = hex_decode_32(spec_hex, "spec_blake3", alloc)?;
+    let (spec_hex, rest) = take_prefixed_line(rest, "spec_blake3: ")?;
+    let spec_blake3 = hex_decode_32(spec_hex, "spec_blake3")?;
 
-    let (impl_hex, rest) = take_prefixed_line(rest, "impl_blake3: ", alloc)?;
-    let impl_blake3 = hex_decode_32(impl_hex, "impl_blake3", alloc)?;
+    let (impl_hex, rest) = take_prefixed_line(rest, "impl_blake3: ")?;
+    let impl_blake3 = hex_decode_32(impl_hex, "impl_blake3")?;
 
-    let (cert_hex, rest) = take_prefixed_line(rest, "cert_blake3: ", alloc)?;
-    let cert_blake3 = hex_decode_32(cert_hex, "cert_blake3", alloc)?;
+    let (cert_hex, rest) = take_prefixed_line(rest, "cert_blake3: ")?;
+    let cert_blake3 = hex_decode_32(cert_hex, "cert_blake3")?;
 
-    let (env_hex, rest) = take_prefixed_line(rest, "envelope_blake3: ", alloc)?;
-    let envelope_blake3 = hex_decode_32(env_hex, "envelope_blake3", alloc)?;
+    let (env_hex, rest) = take_prefixed_line(rest, "envelope_blake3: ")?;
+    let envelope_blake3 = hex_decode_32(env_hex, "envelope_blake3")?;
 
-    let (item_str, rest) = take_len_block(rest, "item_len: ", "item", alloc)?;
-    let (pa_str, rest) = take_len_block(rest, "payload_a_len: ", "payload_a", alloc)?;
-    let (pb_str, rest) = take_len_block(rest, "payload_b_len: ", "payload_b", alloc)?;
+    let (item_str, rest) = take_len_block(rest, "item_len: ", "item")?;
+    let (pa_str, rest) = take_len_block(rest, "payload_a_len: ", "payload_a")?;
+    let (pb_str, rest) = take_len_block(rest, "payload_b_len: ", "payload_b")?;
 
     let end_ok = rest == WIRE_END || rest == "END-BLAZE-PCC-V1\n";
     if !end_ok {
-        return Err(format_in!(
+        return Err(format_scratch(
             alloc,
-            "pcc: expected closing `{WIRE_END}` trailer with no trailing bytes"
+            format_args!("pcc: expected closing `{WIRE_END}` trailer with no trailing bytes"),
         ));
     }
 
@@ -746,17 +743,22 @@ pub fn verify_pcc_envelope<'a>(
         ));
     }
 
+    // The external verifier returns an allocator-owning diagnostic. Keep scratch
+    // errors guarded until that conversion, including if the output allocation fails.
+    let diagnostic = |err: Guarded<'_, String>| AString::from_str_in(err.0.as_str(), alloc);
     let checked_steps = match env.kind {
-        CertKind::BitVecLrat => {
-            verify_lrat_text(env.payload_a.as_str(), env.payload_b.as_str(), alloc)?
-        }
-        CertKind::CoinductiveLrat => {
-            let (init_cnf, init_lrat) = unpack_cnf_lrat(env.payload_a.as_str(), "init", alloc)?;
-            let (step_cnf, step_lrat) = unpack_cnf_lrat(env.payload_b.as_str(), "step", alloc)?;
-            let init_steps = verify_lrat_text(init_cnf, init_lrat, alloc)?;
-            let step_steps = verify_lrat_text(step_cnf, step_lrat, alloc)?;
+        CertKind::BitVecLrat => with alloc = alloc {
+            verify_lrat_text(env.payload_a.as_str(), env.payload_b.as_str()).map_err(diagnostic)?
+        },
+        CertKind::CoinductiveLrat => with alloc = alloc {
+            let (init_cnf, init_lrat) =
+                unpack_cnf_lrat(env.payload_a.as_str(), "init").map_err(diagnostic)?;
+            let (step_cnf, step_lrat) =
+                unpack_cnf_lrat(env.payload_b.as_str(), "step").map_err(diagnostic)?;
+            let init_steps = verify_lrat_text(init_cnf, init_lrat).map_err(diagnostic)?;
+            let step_steps = verify_lrat_text(step_cnf, step_lrat).map_err(diagnostic)?;
             init_steps.saturating_add(step_steps)
-        }
+        },
         CertKind::CicExport => {
             let theorem_name = env.payload_a.as_str();
             if theorem_name.is_empty() {
@@ -817,14 +819,15 @@ pub fn verify_pcc_wire<'a>(
     required_effects: &EffectManifest,
     alloc: Alloc<'a>,
 ) -> Result<VerifiedArtifact<'a>, AString<'a>> {
-    let env = parse_envelope(wire, alloc)?;
+    let env = with alloc = alloc { parse_envelope(wire) }
+        .map_err(|err| AString::from_str_in(err.0.as_str(), alloc))?;
     verify_pcc_envelope(&env, required_effects, alloc)
 }
 
 #[cfg(test)]
 mod tests {
     use blaze_own::cap::String;
-    use blaze_own::{AVec, Alloc};
+    use blaze_own::Alloc;
 
     use crate::guarded::{Guarded, guard};
     use crate::lean_kernel::{Decl, KernelEnv};
@@ -841,17 +844,22 @@ mod tests {
         wire: &str,
         needle: &str,
         replacement: &str,
-        alloc: Alloc<'a>,
-    ) -> Guarded<'a, String> {
+    ) -> Guarded<'a, String> using alloc: Alloc<'a> {
         assert_eq!(needle.len(), replacement.len());
         let pos = wire.find(needle).expect("needle must exist in wire");
-        with alloc = alloc {
-            let mut out = guard(String::with_capacity(wire.len()), alloc);
-            out.0.push_str(&wire[..pos]);
-            out.0.push_str(replacement);
-            out.0.push_str(&wire[pos + needle.len()..]);
-            out
-        }
+        let mut out = guard(String::with_capacity(wire.len()), alloc);
+        out.0.push_str(&wire[..pos]);
+        out.0.push_str(replacement);
+        out.0.push_str(&wire[pos + needle.len()..]);
+        out
+    }
+
+    #[test]
+    fn pcc_parse_error_reaches_the_wire_verifier() {
+        let alloc = test_alloc();
+        let err = verify_pcc_wire("BLAZE-PCC-V1\n", &EffectManifest::pure_total(), alloc)
+            .expect_err("the version line is missing");
+        assert_eq!(err.as_str(), "pcc: missing newline while parsing `version: `");
     }
 
     #[test]
@@ -883,13 +891,16 @@ mod tests {
         assert_eq!(verified.envelope_blake3(), env.envelope_blake3);
         assert!(verified.checked_steps() >= 1);
 
-        let expected_hex = hex_encode_32(&env.envelope_blake3, alloc);
+        let digest = hex_encode_32(&env.envelope_blake3);
+        let expected_hex = super::hex_str(&digest);
         let verified_hex = verified.envelope_hex(alloc);
-        assert_eq!(verified_hex.as_str(), expected_hex.as_str());
+        assert_eq!(verified_hex.as_str(), expected_hex);
         assert_eq!(verified_hex.len(), 64);
 
         // Tamper 1 byte inside payload_a (preserving byte length) -> MUST fail.
-        let tampered_payload = flip_one_wire_byte(wire.as_str(), "-1 0\n", "-2 0\n", alloc);
+        let tampered_payload = with alloc = alloc {
+            flip_one_wire_byte(wire.as_str(), "-1 0\n", "-2 0\n")
+        };
         let payload_err = verify_pcc_wire(
             tampered_payload.0.as_str(),
             &EffectManifest::pure_total(),
@@ -902,18 +913,15 @@ mod tests {
         let alt_ch = if first_ch == b'0' { '1' } else { '0' };
         let (env_line, flipped_hex) = with alloc = alloc {
             let mut env_line = guard(String::from_str("envelope_blake3: "), alloc);
-            env_line.0.push_str(expected_hex.as_str());
+            env_line.0.push_str(expected_hex);
             let mut flipped_hex = guard(String::from_str("envelope_blake3: "), alloc);
             flipped_hex.0.push(alt_ch);
-            flipped_hex.0.push_str(&expected_hex.as_str()[1..]);
+            flipped_hex.0.push_str(&expected_hex[1..]);
             (env_line, flipped_hex)
         };
-        let tampered_digest = flip_one_wire_byte(
-            wire.as_str(),
-            env_line.0.as_str(),
-            flipped_hex.0.as_str(),
-            alloc,
-        );
+        let tampered_digest = with alloc = alloc {
+            flip_one_wire_byte(wire.as_str(), env_line.0.as_str(), flipped_hex.0.as_str())
+        };
         let digest_err = verify_pcc_wire(
             tampered_digest.0.as_str(),
             &EffectManifest::pure_total(),
@@ -1001,7 +1009,7 @@ mod tests {
         let thm_pf = kenv.mk_lam(prop, inner_pf);
         kenv.check_decl(Decl::Def {
             name: thm_name,
-            level_params: AVec::new_in(alloc),
+            level_params: &[],
             ty: thm_ty,
             value: thm_pf,
             is_theorem: true,

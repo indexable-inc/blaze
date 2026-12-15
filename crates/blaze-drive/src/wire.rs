@@ -5,7 +5,6 @@
 use core::fmt;
 
 use blaze_id::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
 
 use crate::condition::Var;
 use crate::key::{Key, Kind, Name};
@@ -50,28 +49,29 @@ impl fmt::Display for WireError {
 
 impl core::error::Error for WireError {}
 
-/// A record being written, in the caller's allocator.
-pub(crate) struct Writer<'a> {
-    bytes: AVec<'a, u8>,
+/// Writes directly into the caller's output, tracking the offset for payload alignment.
+pub(crate) struct Writer<F> {
+    append: F,
+    at: usize,
 }
 
-impl<'a> Writer<'a> {
-    pub(crate) fn with_capacity_in(magic: &[u8; 4], capacity: usize, alloc: Alloc<'a>) -> Writer<'a> {
-        let mut bytes = Vec::with_capacity_in(capacity.max(magic.len()), alloc);
-        bytes.extend_from_slice(magic);
-        Writer { bytes }
+impl<F: FnMut(&[u8])> Writer<F> {
+    pub(crate) fn new(magic: &[u8; 4], append: F) -> Self {
+        let mut w = Writer { append, at: 0 };
+        w.raw(magic);
+        w
     }
 
     pub(crate) fn u8(&mut self, value: u8) {
-        self.bytes.push(value);
+        self.raw(&[value]);
     }
 
     pub(crate) fn u16(&mut self, value: u16) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.raw(&value.to_le_bytes());
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.raw(&value.to_le_bytes());
     }
 
     /// A count of a list: a list longer than `u32::MAX` is no record anyone writes.
@@ -80,7 +80,7 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn id(&mut self, id: &ContentId) {
-        self.bytes.extend_from_slice(&id.0);
+        self.raw(&id.0);
     }
 
     pub(crate) fn key(&mut self, key: Key) {
@@ -94,24 +94,21 @@ impl<'a> Writer<'a> {
 
     pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.count(bytes.len());
-        self.bytes.extend_from_slice(bytes);
+        self.raw(bytes);
     }
 
     /// Bytes whose length was written before them.
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
-        self.bytes.extend_from_slice(bytes);
+        (self.append)(bytes);
+        self.at += bytes.len();
     }
 
     /// Zero bytes up to the next multiple of `align` from the record's start: a payload that is a
     /// blaze-format buffer starts aligned in a store buffer aligned the same.
     pub(crate) fn pad_to(&mut self, align: usize) {
-        while self.bytes.len() % align != 0 {
-            self.bytes.push(0);
+        while self.at % align != 0 {
+            self.u8(0);
         }
-    }
-
-    pub(crate) fn finish(self) -> AVec<'a, u8> {
-        self.bytes
     }
 
     /// A split variable or none: `u32::MAX` for none.

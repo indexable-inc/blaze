@@ -23,11 +23,12 @@ use core::fmt;
 
 use blaze_int::{Int, idx};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::{AString, Alloc};
 
 use crate::bv_lrat::{
     count32, width_mask as bv_mask, sign_extend_u64 as bv_sign_extend,
-    BvBinOp, BvBuilder, BvCmp, BvId, BvOpts, BvUnOp, BvVerdict, LratTrimStats, PredId, prove_bv,
+    BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratTrimStats,
+    PredId, prove_bv,
 };
 use crate::guarded::{Guarded, format_into, format_scratch, guard};
 use crate::pcc::{
@@ -116,7 +117,7 @@ pub enum RuleKind {
 /// Declarative bitvector rewrite rule submitted to the 4-stage optimizer PR gate.
 #[derive(Debug)]
 pub struct RewriteRule<'a> {
-    pub name: AString<'a>,
+    pub name: &'a str,
     pub kind: RuleKind,
     pub width: u8,
     pub lhs: RuleExprId,
@@ -149,10 +150,8 @@ impl<'a> RuleArena<'a> {
         Self { exprs: guard(Vec::new(), alloc) }
     }
 
-    fn clone_into<'b>(&self, alloc: Alloc<'b>) -> RuleArena<'b> {
-        let exprs = with alloc = alloc {
-            guard(Vec::from_slice(self.exprs.0.as_slice()), alloc)
-        };
+    fn clone_into<'b>(&self) -> RuleArena<'b> using alloc: Alloc<'b> {
+        let exprs = guard(Vec::from_slice(self.exprs.0.as_slice()), alloc);
         RuleArena { exprs }
     }
 
@@ -250,33 +249,32 @@ impl<'a> RuleArena<'a> {
         self.push(RuleExpr::IcmpNe(a, b))
     }
 
-    pub fn rule(
+    pub fn rule<'n>(
         &self,
-        name: &str,
+        name: &'n str,
         kind: RuleKind,
         width: u8,
         lhs: RuleExprId,
         rhs: RuleExprId,
-        alloc: Alloc<'a>,
-    ) -> RewriteRule<'a> {
-        RewriteRule {
-            name: AString::from_str_in(name, alloc),
-            kind,
-            width,
-            lhs,
-            rhs,
-        }
+    ) -> RewriteRule<'n> {
+        RewriteRule { name, kind, width, lhs, rhs }
     }
 
     /// Formats `id` into deterministic canonical prefix/infix S-expression text.
-    pub fn format_expr<'b>(&self, id: RuleExprId, alloc: Alloc<'b>) -> AString<'b> {
-        let out = self.render_expr(id, alloc);
-        AString::from_str_in(out.0.as_str(), alloc)
+    pub fn format_expr<'b>(&self, id: RuleExprId) -> Guarded<'b, String> using alloc: Alloc<'b> {
+        let mut out = guard(String::new(), alloc);
+        self.fmt_into(id, 0, &mut out.0);
+        out
     }
 
-    fn render_expr<'b>(&self, id: RuleExprId, alloc: Alloc<'b>) -> Guarded<'b, String> {
-        let mut out = guard(String::new(), alloc);
-        with alloc = alloc {
+    fn cycle_witness<'b>(
+        &self,
+        rule: &RewriteRule<'_>,
+        last: Option<RuleExprId>,
+    ) -> Guarded<'b, String> using alloc: Alloc<'b> {
+        let mut out = self.format_expr(rule.lhs);
+        for id in [Some(rule.rhs), last].into_iter().flatten() {
+            out.0.push_str(" -> ");
             self.fmt_into(id, 0, &mut out.0);
         }
         out
@@ -360,25 +358,26 @@ pub enum CostRegressionKind {
 #[derive(Debug)]
 pub enum OptGateReject<'a> {
     /// Rule width or expression graph is structurally malformed.
-    InvalidRule { reason: AString<'a> },
+    InvalidRule { reason: Guarded<'a, String> },
     /// RHS references a variable not bound on LHS.
     UnboundRhsVar { var: u16 },
     /// Gate 1a: concrete `Option<BitVec>` fuzz counterexample falsified refinement.
     FuzzCounterexample {
-        var_values: AVec<'a, (u16, u64)>,
+        var_values: Guarded<'a, Vec<(u16, u64)>>,
         lhs_val: Option<u64>,
         rhs_val: Option<u64>,
     },
     /// Gate 1b: candidate is structurally subsumed by an existing rule.
-    SubsumedBy { existing_rule: AString<'a> },
+    SubsumedBy { existing_rule: &'a str },
     /// Gate 2: zero-TCB `bv_lrat` SAT solver refuted semantic refinement with a concrete model.
-    FormalCounterexample { var_values: AVec<'a, (AString<'a>, u8, u64)> },
+    FormalCounterexample { model: BvCounterexample<'a> },
     /// Gate 2: SAT solver exceeded conflict budget.
     FormalBudgetExceeded { conflicts: u32 },
     /// Gate 2: bit-blaster or PCC verifier refused the rule.
+    /// Forward the verifier's owned error buffer without copying its text.
     FormalRefused { reason: AString<'a> },
     /// Gate 3a: Menendez–Nagarakatte 1-step or 2-step DAG cycle detected with looping term witness.
-    NonTerminatingCycle { cycle_len: u8, witness: AString<'a> },
+    NonTerminatingCycle { cycle_len: u8, witness: Guarded<'a, String> },
     /// Gate 3b: directed canonical rule violates static Knuth-Bendix Order (`LHS ≻_KBO RHS`).
     KboOrderViolation { lhs_weight: u32, rhs_weight: u32 },
     /// Gate 4: candidate regressed or failed to dominate under the 5-metric Pareto cost rule.
@@ -388,7 +387,7 @@ pub enum OptGateReject<'a> {
 /// Machine-checked certificate emitted when a rewrite rule passes all 4 PR gates.
 #[derive(Debug)]
 pub struct OptGateCert<'a> {
-    pub rule_name: AString<'a>,
+    pub rule_name: &'a str,
     pub fuzz_cases_passed: u32,
     pub lhs_kbo_weight: u32,
     pub rhs_kbo_weight: u32,
@@ -414,16 +413,15 @@ fn validate_expr_dag<'a>(
     arena: &RuleArena<'_>,
     id: RuleExprId,
     depth: u32,
-    alloc: Alloc<'a>,
-) -> Result<(), AString<'a>> {
+) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
     if depth >= MAX_EXPR_DEPTH {
-        return Err(format_in!(alloc, "rule expression exceeded max depth {MAX_EXPR_DEPTH}"));
+        return Err(format_scratch(alloc, format_args!("rule expression exceeded max depth {MAX_EXPR_DEPTH}")));
     }
     let Some(expr) = arena.get(id) else {
-        return Err(format_in!(alloc, "rule expression id {} out of bounds", id.0));
+        return Err(format_scratch(alloc, format_args!("rule expression id {} out of bounds", id.0)));
     };
     for child in expr.children() {
-        validate_expr_dag(arena, child, depth + 1, alloc)?;
+        validate_expr_dag(arena, child, depth + 1)?;
     }
     Ok(())
 }
@@ -594,21 +592,18 @@ fn run_gate1_fuzz<'a>(
     arena: &RuleArena<'_>,
     rule: &RewriteRule<'_>,
     vars: &[u16],
-    alloc: Alloc<'a>,
-) -> Result<u32, OptGateReject<'a>> {
+) -> Result<u32, OptGateReject<'a>> using alloc: Alloc<'a> {
     let mask = bv_mask(rule.width);
     let edges = edge_case_corpus(rule.width);
-    let mut env = with alloc = alloc {
-        guard(Vec::with_capacity(vars.len()), alloc)
-    };
+    let mut env = guard(Vec::with_capacity(vars.len()), alloc);
     let mut rng_state = 0xD1B5_4A32_D192_ED03u64
         ^ (u64::from(rule.width) << 40)
         ^ u64::from(rule.lhs.0)
         ^ (u64::from(rule.rhs.0) << 16);
 
-    let check_env = |cur_env: &[(u16, u64)]| -> Result<(), OptGateReject<'a>> {
-        let lv = eval_expr_poison(arena, rule.lhs, rule.width, cur_env);
-        let rv = eval_expr_poison(arena, rule.rhs, rule.width, cur_env);
+    let check_env = |cur_env: Guarded<'a, Vec<(u16, u64)>>| {
+        let lv = eval_expr_poison(arena, rule.lhs, rule.width, cur_env.0.as_slice());
+        let rv = eval_expr_poison(arena, rule.rhs, rule.width, cur_env.0.as_slice());
         let ok = match rule.kind {
             RuleKind::Canonical => match lv {
                 Some(l) => rv == Some(l),
@@ -617,10 +612,10 @@ fn run_gate1_fuzz<'a>(
             RuleKind::Equiv => lv == rv,
         };
         if ok {
-            Ok(())
+            Ok(cur_env)
         } else {
             Err(OptGateReject::FuzzCounterexample {
-                var_values: AVec::from_slice_in(cur_env, alloc),
+                var_values: cur_env,
                 lhs_val: lv,
                 rhs_val: rv,
             })
@@ -632,10 +627,8 @@ fn run_gate1_fuzz<'a>(
     // 1. Uniform edge-case assignments.
     for &e in &edges {
         env.0.clear();
-        with alloc = alloc {
-            env.0.extend_from_iter(vars.iter().map(|&v| (v, e)));
-        }
-        check_env(env.0.as_slice())?;
+        env.0.extend_from_iter(vars.iter().map(|&v| (v, e)));
+        env = check_env(env)?;
         cases += 1;
     }
 
@@ -648,13 +641,11 @@ fn run_gate1_fuzz<'a>(
                     break;
                 }
                 env.0.clear();
-                with alloc = alloc {
-                    for (pos, &v) in vars.iter().enumerate() {
-                        let val = if (pos & 1) == 0 { ea } else { eb };
-                        env.0.push((v, val));
-                    }
+                for (pos, &v) in vars.iter().enumerate() {
+                    let val = if (pos & 1) == 0 { ea } else { eb };
+                    env.0.push((v, val));
                 }
-                check_env(env.0.as_slice())?;
+                env = check_env(env)?;
                 cases += 1;
             }
         }
@@ -663,13 +654,11 @@ fn run_gate1_fuzz<'a>(
     // 3. Deterministic SplitMix64 sampling up to 256 total vectors.
     while cases < GATE1_FUZZ_CASES {
         env.0.clear();
-        with alloc = alloc {
-            for &v in vars {
-                let raw = splitmix64(&mut rng_state);
-                env.0.push((v, raw & mask));
-            }
+        for &v in vars {
+            let raw = splitmix64(&mut rng_state);
+            env.0.push((v, raw & mask));
         }
-        check_env(env.0.as_slice())?;
+        env = check_env(env)?;
         cases += 1;
     }
 
@@ -819,10 +808,9 @@ fn expr_contains_subterm(
 fn check_subsumption<'a>(
     arena: &RuleArena<'_>,
     candidate: &RewriteRule<'_>,
-    existing_rules: &[RewriteRule<'_>],
-    alloc: Alloc<'a>,
-) -> Result<(), OptGateReject<'a>> {
-    let mut scratch = arena.clone_into(alloc);
+    existing_rules: &[RewriteRule<'a>],
+) -> Result<(), OptGateReject<'a>> using alloc: Alloc<'a> {
+    let mut scratch = arena.clone_into();
     let mut rewrites = guard(Vec::new(), alloc);
 
     for ex in existing_rules {
@@ -830,13 +818,11 @@ fn check_subsumption<'a>(
             continue;
         }
         rewrites.0.clear();
-        with alloc = alloc {
-            collect_one_step_rewrites(&mut scratch, candidate.lhs, ex.lhs, ex.rhs, &mut rewrites.0, 0);
-        }
+        collect_one_step_rewrites(&mut scratch, candidate.lhs, ex.lhs, ex.rhs, &mut rewrites.0, 0);
         for &rewritten in rewrites.0.as_slice() {
             if expr_structurally_eq(&scratch, rewritten, candidate.rhs, 0) {
                 return Err(OptGateReject::SubsumedBy {
-                    existing_rule: ex.name.clone_in(alloc),
+                    existing_rule: ex.name,
                 });
             }
         }
@@ -963,18 +949,16 @@ fn run_gate2_formal<'a>(
     rule: &RewriteRule<'_>,
     vars: &[u16],
     bv_opts: BvOpts,
-    alloc: Alloc<'a>,
-) -> Result<(LratTrimStats, PccEnvelope<'a>, VerifiedArtifact<'a>), OptGateReject<'a>> {
+) -> Result<(LratTrimStats, PccEnvelope<'a>, VerifiedArtifact<'a>), OptGateReject<'a>>
+using alloc: Alloc<'a>
+{
     let mut builder = BvBuilder::new_in(alloc);
-    let var_map = with alloc = alloc {
-        let mut var_map = guard(Vec::with_capacity(vars.len()), alloc);
-        for &v in vars {
-            let name = format_scratch(alloc, format_args!("v{v}"));
-            let bvid = builder.add_bv_var(name.0.as_str(), rule.width);
-            var_map.0.push((v, bvid));
-        }
-        var_map
-    };
+    let mut var_map = guard(Vec::with_capacity(vars.len()), alloc);
+    for &v in vars {
+        let name = format_scratch(alloc, format_args!("v{v}"));
+        let bvid = builder.add_bv_var(name.0.as_str(), rule.width);
+        var_map.0.push((v, bvid));
+    }
 
     let (lhs_val, lhs_ok) =
         lower_expr_bv_poison(arena, rule.lhs, rule.width, var_map.0.as_slice(), &mut builder);
@@ -997,13 +981,13 @@ fn run_gate2_formal<'a>(
     let opts = BvOpts { verify_fresh: true, ..bv_opts };
     match prove_bv(&builder, opts, alloc) {
         BvVerdict::Proved(cert) => {
-            let lhs_fmt = arena.render_expr(rule.lhs, alloc);
-            let rhs_fmt = arena.render_expr(rule.rhs, alloc);
+            let lhs_fmt = arena.format_expr(rule.lhs);
+            let rhs_fmt = arena.format_expr(rule.rhs);
             let spec_text = format_scratch(
                 alloc,
                 format_args!(
                     "opt-rule:{}:u{}:lhs={}",
-                    rule.name.as_str(),
+                    rule.name,
                     rule.width,
                     lhs_fmt.0.as_str()
                 ),
@@ -1012,13 +996,13 @@ fn run_gate2_formal<'a>(
                 alloc,
                 format_args!(
                     "opt-rule:{}:u{}:rhs={}",
-                    rule.name.as_str(),
+                    rule.name,
                     rule.width,
                     rhs_fmt.0.as_str()
                 ),
             );
             let (envelope, _seal_trim) = seal_bitvec_lrat_with_stats(
-                rule.name.as_str(),
+                rule.name,
                 EffectManifest::pure_total(),
                 spec_text.0.as_bytes(),
                 impl_text.0.as_bytes(),
@@ -1032,9 +1016,7 @@ fn run_gate2_formal<'a>(
             };
             Ok((cert.trim_stats, envelope, verified))
         }
-        BvVerdict::Refuted(ce) => {
-            Err(OptGateReject::FormalCounterexample { var_values: ce.bv_values })
-        }
+        BvVerdict::Refuted(model) => Err(OptGateReject::FormalCounterexample { model }),
         BvVerdict::BudgetExceeded { conflicts } => {
             Err(OptGateReject::FormalBudgetExceeded { conflicts })
         }
@@ -1128,18 +1110,16 @@ pub fn kbo_strictly_greater(
     arena: &RuleArena<'_>,
     lhs: RuleExprId,
     rhs: RuleExprId,
-    alloc: Alloc<'_>,
-) -> bool {
-    kbo_gt_inner(arena, lhs, rhs, alloc, 0)
+) -> bool using alloc: Alloc<'_> {
+    kbo_gt_inner(arena, lhs, rhs, 0)
 }
 
 fn kbo_gt_inner(
     arena: &RuleArena<'_>,
     lhs: RuleExprId,
     rhs: RuleExprId,
-    alloc: Alloc<'_>,
     depth: u32,
-) -> bool {
+) -> bool using alloc: Alloc<'_> {
     if depth >= MAX_EXPR_DEPTH {
         return false;
     }
@@ -1147,9 +1127,7 @@ fn kbo_gt_inner(
     // 1. Variable-multiplicity admissibility: every variable in `rhs` must appear at least as
     //    many times in `lhs` as in `rhs`.
     let mut rhs_vars = guard(Vec::new(), alloc);
-    with alloc = alloc {
-        collect_vars(arena, rhs, &mut rhs_vars.0, 0);
-    }
+    collect_vars(arena, rhs, &mut rhs_vars.0, 0);
     for &v in rhs_vars.0.as_slice() {
         if count_var_occurrences(arena, lhs, v, 0) < count_var_occurrences(arena, rhs, v, 0) {
             return false;
@@ -1191,7 +1169,7 @@ fn kbo_gt_inner(
     let mut pairs = el.children().zip(er.children()).peekable();
     while let Some((a, b)) = pairs.next() {
         if pairs.peek().is_none() || !expr_structurally_eq(arena, a, b, 0) {
-            return kbo_gt_inner(arena, a, b, alloc, depth + 1);
+            return kbo_gt_inner(arena, a, b, depth + 1);
         }
     }
     false
@@ -1203,8 +1181,7 @@ fn run_gate3_termination<'a>(
     arena: &RuleArena<'_>,
     candidate: &RewriteRule<'_>,
     existing_rules: &[RewriteRule<'_>],
-    alloc: Alloc<'a>,
-) -> Result<(u32, u32), OptGateReject<'a>> {
+) -> Result<(u32, u32), OptGateReject<'a>> using alloc: Alloc<'a> {
     let lhs_w = kbo_weight(arena, candidate.lhs);
     let rhs_w = kbo_weight(arena, candidate.rhs);
 
@@ -1212,34 +1189,26 @@ fn run_gate3_termination<'a>(
         return Ok((lhs_w, rhs_w));
     }
 
-    let mut scratch = arena.clone_into(alloc);
+    let mut scratch = arena.clone_into();
 
     // 1. 1-step self-loop (`t0 -> t0`) or 1-step embedding expansion (`t0` embedded inside `t1`).
     if expr_structurally_eq(&scratch, candidate.lhs, candidate.rhs, 0)
         || expr_contains_subterm(&scratch, candidate.rhs, candidate.lhs, 0)
     {
-        let s0 = scratch.render_expr(candidate.lhs, alloc);
-        let s1 = scratch.render_expr(candidate.rhs, alloc);
-        let witness = format_in!(alloc, "{} -> {}", s0.0.as_str(), s1.0.as_str());
+        let witness = scratch.cycle_witness(candidate, None);
         return Err(OptGateReject::NonTerminatingCycle { cycle_len: 1, witness });
     }
 
     // 2. 2-step self-composition cycle (`candidate(candidate(t0))` loops back to or embeds `t0`).
     let mut step2 = guard(Vec::new(), alloc);
-    with alloc = alloc {
-        collect_one_step_rewrites(
-            &mut scratch, candidate.rhs, candidate.lhs, candidate.rhs, &mut step2.0, 0,
-        );
-    }
+    collect_one_step_rewrites(
+        &mut scratch, candidate.rhs, candidate.lhs, candidate.rhs, &mut step2.0, 0,
+    );
     for &t2 in step2.0.as_slice() {
         if expr_structurally_eq(&scratch, t2, candidate.lhs, 0)
             || expr_contains_subterm(&scratch, t2, candidate.lhs, 0)
         {
-            let s0 = scratch.render_expr(candidate.lhs, alloc);
-            let s1 = scratch.render_expr(candidate.rhs, alloc);
-            let s2 = scratch.render_expr(t2, alloc);
-            let witness =
-                format_in!(alloc, "{} -> {} -> {}", s0.0.as_str(), s1.0.as_str(), s2.0.as_str());
+            let witness = scratch.cycle_witness(candidate, Some(t2));
             return Err(OptGateReject::NonTerminatingCycle { cycle_len: 2, witness });
         }
     }
@@ -1251,44 +1220,32 @@ fn run_gate3_termination<'a>(
             continue;
         }
         step2.0.clear();
-        with alloc = alloc {
-            collect_one_step_rewrites(&mut scratch, candidate.rhs, ex.lhs, ex.rhs, &mut step2.0, 0);
-        }
+        collect_one_step_rewrites(&mut scratch, candidate.rhs, ex.lhs, ex.rhs, &mut step2.0, 0);
         for &t2 in step2.0.as_slice() {
             if expr_structurally_eq(&scratch, t2, candidate.lhs, 0)
                 || expr_contains_subterm(&scratch, t2, candidate.lhs, 0)
             {
-                let s0 = scratch.render_expr(candidate.lhs, alloc);
-                let s1 = scratch.render_expr(candidate.rhs, alloc);
-                let s2 = scratch.render_expr(t2, alloc);
-                let witness =
-                    format_in!(alloc, "{} -> {} -> {}", s0.0.as_str(), s1.0.as_str(), s2.0.as_str());
+                let witness = scratch.cycle_witness(candidate, Some(t2));
                 return Err(OptGateReject::NonTerminatingCycle { cycle_len: 2, witness });
             }
         }
 
         step2.0.clear();
-        with alloc = alloc {
-            collect_one_step_rewrites(
-                &mut scratch, ex.rhs, candidate.lhs, candidate.rhs, &mut step2.0, 0,
-            );
-        }
+        collect_one_step_rewrites(
+            &mut scratch, ex.rhs, candidate.lhs, candidate.rhs, &mut step2.0, 0,
+        );
         for &u2 in step2.0.as_slice() {
             if expr_structurally_eq(&scratch, u2, ex.lhs, 0)
                 || expr_contains_subterm(&scratch, u2, ex.lhs, 0)
             {
-                let s0 = scratch.render_expr(ex.lhs, alloc);
-                let s1 = scratch.render_expr(ex.rhs, alloc);
-                let s2 = scratch.render_expr(u2, alloc);
-                let witness =
-                    format_in!(alloc, "{} -> {} -> {}", s0.0.as_str(), s1.0.as_str(), s2.0.as_str());
+                let witness = scratch.cycle_witness(ex, Some(u2));
                 return Err(OptGateReject::NonTerminatingCycle { cycle_len: 2, witness });
             }
         }
     }
 
     // 4. Static Knuth-Bendix Order (`LHS ≻_KBO RHS`).
-    if !kbo_strictly_greater(arena, candidate.lhs, candidate.rhs, alloc) {
+    if !kbo_strictly_greater(arena, candidate.lhs, candidate.rhs) {
         return Err(OptGateReject::KboOrderViolation {
             lhs_weight: lhs_w,
             rhs_weight: rhs_w,
@@ -1336,16 +1293,13 @@ pub const fn check_pareto_cost_dominance(
                 after_mc: after.t_loop_mc,
             });
         }
-        if after.t_loop_mc < before.t_loop_mc {
-            return Ok(());
-        }
         if after.l_crit_mc > before.l_crit_mc {
             return Err(CostRegressionKind::CriticalLatencyRegression {
                 before_mc: before.l_crit_mc,
                 after_mc: after.l_crit_mc,
             });
         }
-        if after.l_crit_mc < before.l_crit_mc {
+        if after.t_loop_mc < before.t_loop_mc {
             return Ok(());
         }
     } else {
@@ -1388,51 +1342,46 @@ pub fn verify_rewrite_rule_pr<'r, 'a>(
     cost_after: RuleCost,
     is_loop: bool,
     bv_opts: BvOpts,
-    alloc: Alloc<'a>,
-) -> Result<OptGateCert<'a>, OptGateReject<'a>> {
+) -> Result<OptGateCert<'a>, OptGateReject<'a>> using alloc: Alloc<'a> {
     // Structural pre-validation.
     if candidate.width == 0 || candidate.width > 64 {
         return Err(OptGateReject::InvalidRule {
-            reason: format_in!(
+            reason: format_scratch(
                 alloc,
-                "rule `{}` has invalid width {} (must be 1..=64)",
-                candidate.name.as_str(),
-                candidate.width
+                format_args!(
+                    "rule `{}` has invalid width {} (must be 1..=64)",
+                    candidate.name,
+                    candidate.width
+                ),
             ),
         });
     }
-    if let Err(reason) = validate_expr_dag(arena, candidate.lhs, 0, alloc) {
-        return Err(OptGateReject::InvalidRule { reason });
-    }
-    if let Err(reason) = validate_expr_dag(arena, candidate.rhs, 0, alloc) {
-        return Err(OptGateReject::InvalidRule { reason });
-    }
-
     let mut lhs_vars = guard(Vec::new(), alloc);
     let mut rhs_vars = guard(Vec::new(), alloc);
-    with alloc = alloc {
-        collect_vars(arena, candidate.lhs, &mut lhs_vars.0, 0);
-        collect_vars(arena, candidate.rhs, &mut rhs_vars.0, 0);
+    for id in [candidate.lhs, candidate.rhs] {
+        validate_expr_dag(arena, id, 0).map_err(|reason| OptGateReject::InvalidRule { reason })?;
     }
+    collect_vars(arena, candidate.lhs, &mut lhs_vars.0, 0);
+    collect_vars(arena, candidate.rhs, &mut rhs_vars.0, 0);
     lhs_vars.0.as_mut_slice().sort_unstable();
 
     for &rv in rhs_vars.0.as_slice() {
-        if !lhs_vars.0.as_slice().contains(&rv) {
+        if lhs_vars.0.as_slice().binary_search(&rv).is_err() {
             return Err(OptGateReject::UnboundRhsVar { var: rv });
         }
     }
 
     // Gate 1: Edge-case + deterministic fuzzing AND structural subsumption check.
-    let fuzz_cases_passed = run_gate1_fuzz(arena, candidate, lhs_vars.0.as_slice(), alloc)?;
-    check_subsumption(arena, candidate, existing_rules, alloc)?;
+    let fuzz_cases_passed = run_gate1_fuzz(arena, candidate, lhs_vars.0.as_slice())?;
+    check_subsumption(arena, candidate, existing_rules)?;
 
     // Gate 2: Zero-TCB `bv_lrat` + `lrat-trim` formal refinement + `BLAZE-PCC-V1` certificate.
     let (trim_stats, envelope, verified) =
-        run_gate2_formal(arena, candidate, lhs_vars.0.as_slice(), bv_opts, alloc)?;
+        run_gate2_formal(arena, candidate, lhs_vars.0.as_slice(), bv_opts)?;
 
     // Gate 3: Termination (Menendez–Nagarakatte 1/2-step cycle detection + static KBO).
     let (lhs_kbo_weight, rhs_kbo_weight) =
-        run_gate3_termination(arena, candidate, existing_rules, alloc)?;
+        run_gate3_termination(arena, candidate, existing_rules)?;
 
     // Gate 4: 5-Metric Pareto Cost Dominance.
     if let Err(kind) = check_pareto_cost_dominance(cost_before, cost_after, is_loop) {
@@ -1440,7 +1389,7 @@ pub fn verify_rewrite_rule_pr<'r, 'a>(
     }
 
     Ok(OptGateCert {
-        rule_name: candidate.name.clone_in(alloc),
+        rule_name: candidate.name,
         fuzz_cases_passed,
         lhs_kbo_weight,
         rhs_kbo_weight,
@@ -1494,21 +1443,22 @@ mod tests {
         let x_xor_y = arena.xor(x, y);
         let lhs = arena.add(x_and_y, x_xor_y);
         let rhs = arena.or(x, y);
-        let rule = arena.rule("and_plus_xor_to_or", RuleKind::Canonical, 8, lhs, rhs, alloc);
+        let rule = arena.rule("and_plus_xor_to_or", RuleKind::Canonical, 8, lhs, rhs);
 
-        let cert = verify_rewrite_rule_pr(
-            &arena,
-            &rule,
-            &[],
-            COST_BEFORE,
-            COST_WIN,
-            true,
-            BvOpts::default_fast(),
-            alloc,
-        )
+        let cert = with alloc = alloc {
+            verify_rewrite_rule_pr(
+                &arena,
+                &rule,
+                &[],
+                COST_BEFORE,
+                COST_WIN,
+                true,
+                BvOpts::default_fast(),
+            )
+        }
         .expect("(x & y) + (x ^ y) => x | y must pass all 4 optimizer PR gates");
 
-        assert_eq!(cert.rule_name.as_str(), "and_plus_xor_to_or");
+        assert_eq!(cert.rule_name, "and_plus_xor_to_or");
         assert_eq!(cert.fuzz_cases_passed, 256);
         assert!(cert.lhs_kbo_weight > cert.rhs_kbo_weight);
         assert_eq!(cert.verified.kind(), CertKind::BitVecLrat);
@@ -1532,23 +1482,24 @@ mod tests {
         let x_xor_y = arena.xor(x, y);
         let lhs = arena.add(x_and_y, x_xor_y);
         let rhs = arena.add(x, y);
-        let bad_rule = arena.rule("unsound_and_xor_to_add", RuleKind::Canonical, 8, lhs, rhs, alloc);
+        let bad_rule = arena.rule("unsound_and_xor_to_add", RuleKind::Canonical, 8, lhs, rhs);
 
-        let err = verify_rewrite_rule_pr(
-            &arena,
-            &bad_rule,
-            &[],
-            COST_BEFORE,
-            COST_WIN,
-            true,
-            BvOpts::default_fast(),
-            alloc,
-        )
+        let err = with alloc = alloc {
+            verify_rewrite_rule_pr(
+                &arena,
+                &bad_rule,
+                &[],
+                COST_BEFORE,
+                COST_WIN,
+                true,
+                BvOpts::default_fast(),
+            )
+        }
         .expect_err("unsound (x & y) + (x ^ y) => x + y must be rejected");
 
         match err {
             OptGateReject::FuzzCounterexample { var_values, lhs_val, rhs_val } => {
-                assert_eq!(var_values.len(), 2);
+                assert_eq!(var_values.0.len(), 2);
                 assert_ne!(lhs_val, rhs_val);
             }
             other => panic!("expected FuzzCounterexample, got {other:?}"),
@@ -1561,18 +1512,19 @@ mod tests {
         let x_plus_1 = arena.add(x, c_one);
         let sneaky_lhs = arena.select(is_needle, x_plus_1, x);
         let sneaky_rule =
-            arena.rule("sneaky_needle_bug", RuleKind::Canonical, 16, sneaky_lhs, x, alloc);
+            arena.rule("sneaky_needle_bug", RuleKind::Canonical, 16, sneaky_lhs, x);
 
-        let formal_err = verify_rewrite_rule_pr(
-            &arena,
-            &sneaky_rule,
-            &[],
-            COST_BEFORE,
-            COST_WIN,
-            false,
-            BvOpts::default_fast(),
-            alloc,
-        )
+        let formal_err = with alloc = alloc {
+            verify_rewrite_rule_pr(
+                &arena,
+                &sneaky_rule,
+                &[],
+                COST_BEFORE,
+                COST_WIN,
+                false,
+                BvOpts::default_fast(),
+            )
+        }
         .expect_err("sneaky 16-bit needle bug must be caught by Gate 1 or Gate 2");
 
         assert!(
@@ -1597,7 +1549,7 @@ mod tests {
         let ex_xor = arena.xor(v0, v1);
         let ex_lhs = arena.add(ex_and, ex_xor);
         let ex_rhs = arena.or(v0, v1);
-        let existing = [arena.rule("canon_and_xor_or", RuleKind::Canonical, 8, ex_lhs, ex_rhs, alloc)];
+        let existing = [arena.rule("canon_and_xor_or", RuleKind::Canonical, 8, ex_lhs, ex_rhs)];
 
         // Specialized redundant candidate: `((v2 + 1) & v3) + ((v2 + 1) ^ v3) => (v2 + 1) | v3`.
         let v2 = arena.var(2);
@@ -1608,23 +1560,24 @@ mod tests {
         let c_xor = arena.xor(a, v3);
         let c_lhs = arena.add(c_and, c_xor);
         let c_rhs = arena.or(a, v3);
-        let cand = arena.rule("specialized_redundant", RuleKind::Canonical, 8, c_lhs, c_rhs, alloc);
+        let cand = arena.rule("specialized_redundant", RuleKind::Canonical, 8, c_lhs, c_rhs);
 
-        let err = verify_rewrite_rule_pr(
-            &arena,
-            &cand,
-            &existing,
-            COST_BEFORE,
-            COST_WIN,
-            true,
-            BvOpts::default_fast(),
-            alloc,
-        )
+        let err = with alloc = alloc {
+            verify_rewrite_rule_pr(
+                &arena,
+                &cand,
+                &existing,
+                COST_BEFORE,
+                COST_WIN,
+                true,
+                BvOpts::default_fast(),
+            )
+        }
         .expect_err("specialized redundant rule must be rejected as SubsumedBy");
 
         match err {
             OptGateReject::SubsumedBy { existing_rule } => {
-                assert_eq!(existing_rule.as_str(), "canon_and_xor_or");
+                assert_eq!(existing_rule, "canon_and_xor_or");
             }
             other => panic!("expected SubsumedBy, got {other:?}"),
         }
@@ -1638,27 +1591,45 @@ mod tests {
         let b = arena.var(1);
         let lhs = arena.add(a, b);
         let rhs = arena.add(b, a);
-        let looping = arena.rule("add_comm_loop", RuleKind::Canonical, 8, lhs, rhs, alloc);
+        let looping = arena.rule("add_comm_loop", RuleKind::Canonical, 8, lhs, rhs);
 
-        let err = verify_rewrite_rule_pr(
-            &arena,
-            &looping,
-            &[],
-            COST_BEFORE,
-            COST_WIN,
-            true,
-            BvOpts::default_fast(),
-            alloc,
-        )
+        let err = with alloc = alloc {
+            verify_rewrite_rule_pr(
+                &arena,
+                &looping,
+                &[],
+                COST_BEFORE,
+                COST_WIN,
+                true,
+                BvOpts::default_fast(),
+            )
+        }
         .expect_err("canonical `a + b => b + a` must be rejected at Gate 3");
 
         match err {
             OptGateReject::NonTerminatingCycle { cycle_len, witness } => {
                 assert_eq!(cycle_len, 2);
-                assert!(witness.as_str().contains("->"));
+                assert!(witness.0.as_str().contains("->"));
             }
             other => panic!("expected NonTerminatingCycle, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn loop_cost_requires_throughput_gain_without_latency_regression() {
+        use super::check_pareto_cost_dominance;
+
+        let slower = RuleCost { l_crit_mc: 2001, ..COST_WIN };
+        assert_eq!(
+            check_pareto_cost_dominance(COST_BEFORE, slower, true),
+            Err(CostRegressionKind::CriticalLatencyRegression { before_mc: 2000, after_mc: 2001 }),
+        );
+        let latency_only = RuleCost { t_loop_mc: COST_BEFORE.t_loop_mc, ..COST_WIN };
+        assert_eq!(
+            check_pareto_cost_dominance(COST_BEFORE, latency_only, true),
+            Err(CostRegressionKind::NoTimingImprovement),
+        );
+        assert_eq!(check_pareto_cost_dominance(COST_BEFORE, latency_only, false), Ok(()));
     }
 
     #[test]
@@ -1671,7 +1642,7 @@ mod tests {
         let x_xor_y = arena.xor(x, y);
         let lhs = arena.add(x_and_y, x_xor_y);
         let rhs = arena.or(x, y);
-        let rule = arena.rule("valid_but_bloated", RuleKind::Canonical, 8, lhs, rhs, alloc);
+        let rule = arena.rule("valid_but_bloated", RuleKind::Canonical, 8, lhs, rhs);
 
         let bloated_cost = RuleCost {
             t_loop_mc: 1000,
@@ -1681,16 +1652,17 @@ mod tests {
             code_bytes: 8,
         };
 
-        let err = verify_rewrite_rule_pr(
-            &arena,
-            &rule,
-            &[],
-            COST_BEFORE,
-            bloated_cost,
-            true,
-            BvOpts::default_fast(),
-            alloc,
-        )
+        let err = with alloc = alloc {
+            verify_rewrite_rule_pr(
+                &arena,
+                &rule,
+                &[],
+                COST_BEFORE,
+                bloated_cost,
+                true,
+                BvOpts::default_fast(),
+            )
+        }
         .expect_err("µOp-bloating rewrite must be rejected at Gate 4");
 
         match err {
@@ -1714,17 +1686,18 @@ mod tests {
 
         // `x << 0 => x` is poison-safe (0 < 8) and passes all 4 gates!
         let shl0 = arena.shl(x, zero);
-        let good_shift = arena.rule("shl_zero_elim", RuleKind::Canonical, 8, shl0, x, alloc);
-        let ok = verify_rewrite_rule_pr(
-            &arena,
-            &good_shift,
-            &[],
-            COST_BEFORE,
-            COST_WIN,
-            true,
-            BvOpts::default_fast(),
-            alloc,
-        );
+        let good_shift = arena.rule("shl_zero_elim", RuleKind::Canonical, 8, shl0, x);
+        let ok = with alloc = alloc {
+            verify_rewrite_rule_pr(
+                &arena,
+                &good_shift,
+                &[],
+                COST_BEFORE,
+                COST_WIN,
+                true,
+                BvOpts::default_fast(),
+            )
+        };
         assert!(ok.is_ok(), "x << 0 => x must pass poison-aware refinement: {ok:?}");
 
         // `x + (y & 0) => x << (y & 8)`: when `y = 8`, LHS is defined (`Some(x)`), RHS is POISON (`None`)!
@@ -1734,17 +1707,18 @@ mod tests {
         let y_and_8 = arena.and(y, eight);
         let bad_rhs = arena.shl(x, y_and_8);
         let poison_intro =
-            arena.rule("poison_introducing_shift", RuleKind::Canonical, 8, bad_lhs, bad_rhs, alloc);
-        let err = verify_rewrite_rule_pr(
-            &arena,
-            &poison_intro,
-            &[],
-            COST_BEFORE,
-            COST_WIN,
-            true,
-            BvOpts::default_fast(),
-            alloc,
-        )
+            arena.rule("poison_introducing_shift", RuleKind::Canonical, 8, bad_lhs, bad_rhs);
+        let err = with alloc = alloc {
+            verify_rewrite_rule_pr(
+                &arena,
+                &poison_intro,
+                &[],
+                COST_BEFORE,
+                COST_WIN,
+                true,
+                BvOpts::default_fast(),
+            )
+        }
         .expect_err("rule that introduces shift poison must be rejected");
         assert!(
             matches!(

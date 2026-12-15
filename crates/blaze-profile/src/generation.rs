@@ -24,7 +24,8 @@ use core::hash::{Hash, Hasher as CoreHasher};
 use blaze_hash::{BuildKeyHasher, UnmanagedMap};
 use blaze_ids::extent::{ExtentGraphManifest, ExtentKind, ExtentRef};
 use blaze_own::{
-    BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec, replace_linear, swap_linear,
+    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, cap::{CompactVec, String},
+    replace_linear, swap_linear,
 };
 
 use crate::dedup::{AppHash, GenerationHash, ProfileError, validate_identifier};
@@ -63,7 +64,8 @@ impl GenerationId {
 /// One immutable command-name -> [`AppHash`] binding inside a [`Generation`].
 #[blaze::linear]
 pub struct CommandBinding<'id> {
-    pub command_name: UnmanagedString<'id>,
+    _brand: Brand<'id>,
+    command_name: String,
     pub app_hash: AppHash,
 }
 
@@ -82,7 +84,14 @@ impl<'id> CommandBinding<'id> {
 
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.command_name.free(alloc);
+        self.drop_with(Erased::new(alloc.alloc()).handle());
+    }
+}
+
+impl DropWith<Alloc<'_>> for CommandBinding<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.command_name.drop_with(alloc);
     }
 }
 
@@ -308,8 +317,9 @@ impl Frontier {
 /// Per-directory override pinning `(canonical_dir, command_name) -> AppHash`.
 #[blaze::linear]
 pub struct DirectoryPin<'id> {
-    pub dir: UnmanagedString<'id>,
-    pub command_name: UnmanagedString<'id>,
+    _brand: Brand<'id>,
+    dir: String,
+    command_name: String,
     pub app_hash: AppHash,
 }
 
@@ -334,8 +344,15 @@ impl<'id> DirectoryPin<'id> {
 
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.command_name.free(alloc);
-        self.dir.free(alloc);
+        self.drop_with(Erased::new(alloc.alloc()).handle());
+    }
+}
+
+impl DropWith<Alloc<'_>> for DirectoryPin<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.command_name.drop_with(alloc);
+        self.dir.drop_with(alloc);
     }
 }
 
@@ -370,10 +387,7 @@ pub struct ResolvedCommand {
 ///
 /// Note: directory pins are deterministic lexical keys (no ambient filesystem `realpath` or
 /// case-folding syscalls in this `#![blaze::sans_io]` core).
-pub fn canonicalize_dir_path<'id, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
-    raw: &str,
-) -> Result<UnmanagedString<'id>, ProfileError> {
+pub fn canonicalize_dir_path(raw: &str) -> Result<String, ProfileError> using alloc: Alloc<'_> {
     if raw.is_empty() || raw.len() > MAX_PATH_LEN {
         return Err(ProfileError::InvalidPath);
     }
@@ -404,17 +418,17 @@ pub fn canonicalize_dir_path<'id, A: Allocator>(
     };
 
     let mut out = LinearGuard::new(
-        UnmanagedString::try_with_capacity_in(alloc, raw.len())?,
-        |s| s.free(alloc),
+        String::try_with_capacity(raw.len())?,
+        |s| s.drop_with(alloc),
     );
 
     if is_windows_drive {
         let upper = bytes[0].to_ascii_uppercase();
-        out.try_push(alloc, char::from(upper))?;
-        out.try_push(alloc, ':')?;
-        out.try_push(alloc, '/')?;
+        out.try_push(char::from(upper))?;
+        out.try_push(':')?;
+        out.try_push('/')?;
     } else {
-        out.try_push(alloc, '/')?;
+        out.try_push('/')?;
     }
 
     let rest = &raw[prefix_len..];
@@ -452,10 +466,10 @@ pub fn canonicalize_dir_path<'id, A: Allocator>(
             return Err(ProfileError::InvalidPath);
         }
         if !first {
-            out.try_push(alloc, '/')?;
+            out.try_push('/')?;
         }
         first = false;
-        out.try_push_str(alloc, segment)?;
+        out.try_push_str(segment)?;
     }
 
     Ok(LinearGuard::dismiss(out))
@@ -534,13 +548,13 @@ fn parent_canonical_dir(canonical: &str) -> Option<&str> {
 /// deterministic per-directory pinning.
 #[blaze::linear]
 pub struct GenerationLog<'id> {
-    generations: UnmanagedVec<'id, Snapshot>,
-    nodes: UnmanagedVec<'id, Node>,
-    leaves: UnmanagedVec<'id, CommandBinding<'id>>,
+    generations: CompactVec<Snapshot>,
+    nodes: CompactVec<Node>,
+    leaves: CompactVec<CommandBinding<'id>>,
     gen_index: UnmanagedMap<'id, GenerationId, usize, BuildKeyHasher>,
     active_gen: Option<GenerationId>,
     next_gen_id: u64,
-    dir_pins: UnmanagedVec<'id, DirectoryPin<'id>>,
+    dir_pins: CompactVec<DirectoryPin<'id>>,
 }
 
 impl<'id> GenerationLog<'id> {
@@ -549,13 +563,13 @@ impl<'id> GenerationLog<'id> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            generations: UnmanagedVec::new(),
-            nodes: UnmanagedVec::new(),
-            leaves: UnmanagedVec::new(),
+            generations: CompactVec::new(),
+            nodes: CompactVec::new(),
+            leaves: CompactVec::new(),
             gen_index: UnmanagedMap::with_hasher(BuildKeyHasher::new()),
             active_gen: None,
             next_gen_id: 1,
-            dir_pins: UnmanagedVec::new(),
+            dir_pins: CompactVec::new(),
         }
     }
 
@@ -678,7 +692,7 @@ impl<'id> GenerationLog<'id> {
 
     fn commit<'a, A: Allocator>(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
+        brand: &BrandedAlloc<'id, A>,
         updates: impl Iterator<Item = (&'a str, Option<AppHash>)>,
     ) -> Result<GenerationId, ProfileError> {
         let id = GenerationId::new(self.next_gen_id).ok_or(ProfileError::GenerationIdOverflow)?;
@@ -686,7 +700,10 @@ impl<'id> GenerationLog<'id> {
         let next = self.next_gen_id.checked_add(1)
             .filter(|&n| n != u64::MAX)
             .ok_or(ProfileError::GenerationIdOverflow)?;
-        self.append(alloc, id, self.active_gen, false, updates, None)?;
+        let erased = Erased::new(brand.alloc());
+        with alloc = erased.handle() {
+            self.append(brand, id, self.active_gen, false, updates, None)?;
+        }
         self.next_gen_id = next;
         self.active_gen = Some(id);
         Ok(id)
@@ -696,21 +713,21 @@ impl<'id> GenerationLog<'id> {
     // updated in place. Roll back both pools to the same checkpoint on error.
     fn append<'a, A: Allocator>(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
+        brand: &BrandedAlloc<'id, A>,
         id: GenerationId,
         parent: Option<GenerationId>,
         pinned: bool,
         updates: impl Iterator<Item = (&'a str, Option<AppHash>)>,
         expected: Option<GenerationHash>,
-    ) -> Result<(), ProfileError> {
-        self.generations.try_reserve(alloc, 1)?;
-        self.gen_index.try_reserve(alloc, 1)?;
+    ) -> Result<(), ProfileError> using alloc: Alloc<'_> {
+        self.generations.try_reserve(1)?;
+        self.gen_index.try_reserve(brand, 1)?;
         let start = self.nodes.len();
         let leaf_start = self.leaves.len();
         let result = (|| {
             let mut root = self.parent_root(parent);
             for (name, value) in updates {
-                let (next, changed) = self.edit(alloc, start, root, name, value)?;
+                let (next, changed) = self.edit(brand.brand(), start, root, name, value)?;
                 if !changed && expected.is_some() {
                     return Err(ProfileError::WireUnsortedBindings);
                 }
@@ -727,58 +744,49 @@ impl<'id> GenerationLog<'id> {
                 }
             }
             let index = self.generations.len();
-            self.generations.try_push(alloc, Snapshot { id, parent, pinned, root })?;
-            if self.gen_index.try_insert(alloc, id, index).is_err() {
+            self.generations.try_push(Snapshot { id, parent, pinned, root })?;
+            if self.gen_index.try_insert(brand, id, index).is_err() {
                 let _ = self.generations.pop();
                 return Err(ProfileError::AllocFailed);
             }
             Ok(())
         })();
         if result.is_err() {
-            self.truncate_pools(alloc, start, leaf_start);
+            self.truncate_pools(start, leaf_start);
         }
         result
     }
 
-    fn truncate_pools<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        nodes: usize,
-        leaves: usize,
-    ) {
-        while self.nodes.len() > nodes {
-            let _ = self.nodes.pop();
-        }
+    fn truncate_pools(&mut self, nodes: usize, leaves: usize) using alloc: Alloc<'_> {
+        self.nodes.truncate(nodes);
         while self.leaves.len() > leaves {
-            self.leaves.pop().expect("leaf above checkpoint").free(alloc);
+            self.leaves.pop().expect("leaf above checkpoint").drop_with(alloc);
         }
     }
 
-    fn write_node<A: Allocator>(
+    fn write_node(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         reuse: Option<usize>,
         node: Node,
-    ) -> Result<usize, ProfileError> {
+    ) -> Result<usize, ProfileError> using alloc: Alloc<'_> {
         if let Some(i) = reuse {
             self.nodes.as_mut_slice()[i] = node;
             Ok(i)
         } else {
             let i = self.nodes.len();
-            self.nodes.try_push(alloc, node)?;
+            self.nodes.try_push(node)?;
             Ok(i)
         }
     }
 
-    fn branch<A: Allocator>(
+    fn branch(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         reuse: Option<usize>,
         branch: Branch,
-    ) -> Result<usize, ProfileError> {
+    ) -> Result<usize, ProfileError> using alloc: Alloc<'_> {
         let [left, right] = branch.children.map(|i| self.nodes.as_slice()[i]);
         let bit = u16::try_from(branch.bit).expect("bounded identifier").to_le_bytes();
-        self.write_node(alloc, reuse, Node {
+        self.write_node(reuse, Node {
             hash: generation_hash(
                 b"BZEX01.radix.branch",
                 &[&bit, left.hash.as_bytes(), right.hash.as_bytes()],
@@ -791,14 +799,14 @@ impl<'id> GenerationLog<'id> {
 
     // Patricia insertion splits at the first differing bit. With no unary
     // nodes this shape depends only on keys, including after a deletion.
-    fn edit<A: Allocator>(
+    fn edit(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
+        brand: Brand<'id>,
         start: usize,
         root: Option<usize>,
         name: &str,
         value: Option<AppHash>,
-    ) -> Result<(Option<usize>, bool), ProfileError> {
+    ) -> Result<(Option<usize>, bool), ProfileError> using alloc: Alloc<'_> {
         let candidate = self.bindings(root).candidate(name);
         let existing = candidate.filter(|b| b.command_name() == name);
         if existing.map(|b| b.app_hash) == value {
@@ -826,17 +834,19 @@ impl<'id> GenerationLog<'id> {
                 first
             } else {
                 let first = self.leaves.len();
+                self.leaves.try_reserve(1)?;
                 let binding = CommandBinding {
-                    command_name: UnmanagedString::try_from_str_in(alloc, name)?,
+                    _brand: brand,
+                    command_name: String::try_from_str(name)?,
                     app_hash,
                 };
-                if let Err(refused) = self.leaves.try_push(alloc, binding) {
-                    refused.value.free(alloc);
+                if let Err(refused) = self.leaves.try_push(binding) {
+                    refused.value.drop_with(alloc);
                     return Err(ProfileError::AllocFailed);
                 }
                 first
             };
-            let leaf = self.write_node(alloc, reuse, Node {
+            let leaf = self.write_node(reuse, Node {
                 hash: generation_hash(b"BZEX01.radix.leaf", &[name.as_bytes(), app_hash.as_bytes()]),
                 first, len: 1, branch: None,
             })?;
@@ -845,7 +855,7 @@ impl<'id> GenerationLog<'id> {
             } else {
                 let mut children = [current.expect("split requires an existing subtree"); 2];
                 children[side(name, split)] = leaf;
-                self.branch(alloc, None, Branch { bit: split, children })?
+                self.branch(None, Branch { bit: split, children })?
             }
         } else {
             if depth == 0 {
@@ -858,7 +868,7 @@ impl<'id> GenerationLog<'id> {
         for &i in path[..depth].iter().rev() {
             let mut branch = self.nodes.as_slice()[i].branch.expect("branch path");
             branch.children[side(name, branch.bit)] = child;
-            child = self.branch(alloc, (i >= start).then_some(i), branch)?;
+            child = self.branch((i >= start).then_some(i), branch)?;
         }
         Ok((Some(child), true))
     }
@@ -918,7 +928,12 @@ impl<'id> GenerationLog<'id> {
         app_hash: AppHash,
     ) -> Result<(), ProfileError> {
         validate_identifier(command_name)?;
-        let canonical = LinearGuard::new(canonicalize_dir_path(alloc, dir)?, |s| s.free(alloc));
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+        let canonical = LinearGuard::new(
+            with alloc = handle { canonicalize_dir_path(dir)? },
+            |s| s.drop_with(handle),
+        );
 
         let pos = self.dir_pins.as_slice().binary_search_by(|pin| {
             pin.dir
@@ -933,23 +948,20 @@ impl<'id> GenerationLog<'id> {
                 Ok(())
             }
             Err(insert_at) => {
-                let cmd = UnmanagedString::try_from_str_in(alloc, command_name)?;
-                let pin = DirectoryPin {
-                    dir: LinearGuard::dismiss(canonical),
-                    command_name: cmd,
-                    app_hash,
-                };
-                if let Err(refused) = self.dir_pins.try_push(alloc, pin) {
-                    refused.value.free(alloc);
-                    return Err(ProfileError::AllocFailed);
-                }
-                let slice = self.dir_pins.as_mut_slice();
-                let mut i = slice.len().saturating_sub(1);
-                while i > insert_at {
-                    if let [prev, curr] = &mut slice[i - 1..=i] {
-                        swap_linear(prev, curr);
+                let pin_brand = alloc.brand();
+                with alloc = handle {
+                    self.dir_pins.try_reserve(1)?;
+                    let cmd = String::try_from_str(command_name)?;
+                    let pin = DirectoryPin {
+                        _brand: pin_brand,
+                        dir: LinearGuard::dismiss(canonical),
+                        command_name: cmd,
+                        app_hash,
+                    };
+                    if let Err(refused) = self.dir_pins.try_insert_shift(insert_at, pin) {
+                        refused.value.drop_with(handle);
+                        return Err(ProfileError::AllocFailed);
                     }
-                    i -= 1;
                 }
                 Ok(())
             }
@@ -964,7 +976,12 @@ impl<'id> GenerationLog<'id> {
         command_name: &str,
     ) -> Result<bool, ProfileError> {
         validate_identifier(command_name)?;
-        let canonical = LinearGuard::new(canonicalize_dir_path(alloc, dir)?, |s| s.free(alloc));
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+        let canonical = LinearGuard::new(
+            with alloc = handle { canonicalize_dir_path(dir)? },
+            |s| s.drop_with(handle),
+        );
 
         let pos = self.dir_pins.as_slice().binary_search_by(|pin| {
             pin.dir
@@ -995,7 +1012,12 @@ impl<'id> GenerationLog<'id> {
         command_name: &str,
     ) -> Result<Option<ResolvedCommand>, ProfileError> {
         validate_identifier(command_name)?;
-        let canonical = LinearGuard::new(canonicalize_dir_path(alloc, cwd)?, |s| s.free(alloc));
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+        let canonical = LinearGuard::new(
+            with alloc = handle { canonicalize_dir_path(cwd)? },
+            |s| s.drop_with(handle),
+        );
 
         let mut cursor: Option<&str> = Some(canonical.as_str());
         let mut depth = 0u32;
@@ -1075,9 +1097,9 @@ impl<'id> GenerationLog<'id> {
     /// while compacting shared nodes reachable from any surviving root.
     pub(crate) fn remove_dead_generations<A: Allocator>(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
+        brand: &BrandedAlloc<'id, A>,
         dead_generations: &[GenerationId],
-    ) -> Result<u64, ProfileError> {
+    ) -> Result<u64, ProfileError> using alloc: Alloc<'_> {
         if dead_generations.is_empty() {
             return Ok(0);
         }
@@ -1096,42 +1118,42 @@ impl<'id> GenerationLog<'id> {
 
         let mut dead_set = LinearGuard::new(
             UnmanagedMap::try_with_capacity_and_hasher_in(
-                alloc,
+                brand,
                 dead_generations.len(),
                 BuildKeyHasher::new(),
             )?,
-            |m| m.free(alloc),
+            |m| m.free(brand),
         );
         for &id in dead_generations {
             dead_set
-                .try_insert(alloc, id, ())
+                .try_insert(brand, id, ())
                 .map_err(|_| ProfileError::AllocFailed)?;
         }
 
         // Stage all fallible work before changing any published root.
         let mut survivors = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, self.generations.len())?,
-            |v| v.free(alloc),
+            CompactVec::try_with_capacity(self.generations.len())?,
+            |v| v.drop_with(alloc),
         );
         let mut index = LinearGuard::new(
             UnmanagedMap::try_with_capacity_and_hasher_in(
-                alloc, self.generations.len(), BuildKeyHasher::new(),
+                brand, self.generations.len(), BuildKeyHasher::new(),
             )?,
-            |m| m.free(alloc),
+            |m| m.free(brand),
         );
         let mut nodes = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, self.nodes.len())?,
-            |v| v.free(alloc),
+            CompactVec::try_with_capacity(self.nodes.len())?,
+            |v| v.drop_with(alloc),
         );
         let mut leaves = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, self.leaves.len())?,
-            |v| v.free(alloc),
+            CompactVec::try_with_capacity(self.leaves.len())?,
+            |v| v.drop_with(alloc),
         );
         for _ in self.nodes.as_slice() {
-            nodes.try_push(alloc, None::<usize>)?;
+            nodes.try_push(None::<usize>)?;
         }
         for _ in self.leaves.as_slice() {
-            leaves.try_push(alloc, None::<usize>)?;
+            leaves.try_push(None::<usize>)?;
         }
         let mut removed = 0;
         for &g in self.generations.as_slice() {
@@ -1139,8 +1161,8 @@ impl<'id> GenerationLog<'id> {
                 removed += 1;
                 continue;
             }
-            index.try_insert(alloc, g.id, survivors.len()).map_err(|_| ProfileError::AllocFailed)?;
-            survivors.try_push(alloc, g)?;
+            index.try_insert(brand, g.id, survivors.len()).map_err(|_| ProfileError::AllocFailed)?;
+            survivors.try_push(g)?;
             let mut stack = Frontier::new(g.root);
             while let Some(i) = stack.top() {
                 stack.pop();
@@ -1189,9 +1211,9 @@ impl<'id> GenerationLog<'id> {
         for g in survivors.as_mut_slice() {
             g.root = g.root.map(remap);
         }
-        self.truncate_pools(alloc, node_count, leaf_count);
-        replace_linear(&mut self.gen_index, LinearGuard::dismiss(index)).free(alloc);
-        replace_linear(&mut self.generations, LinearGuard::dismiss(survivors)).free(alloc);
+        self.truncate_pools(node_count, leaf_count);
+        replace_linear(&mut self.gen_index, LinearGuard::dismiss(index)).free(brand);
+        replace_linear(&mut self.generations, LinearGuard::dismiss(survivors)).drop_with(alloc);
         Ok(removed)
     }
 
@@ -1199,13 +1221,13 @@ impl<'id> GenerationLog<'id> {
     /// before publishing. GC may have pruned the parent, but never a future id.
     pub(crate) fn push_verified_wire_generation<A: Allocator>(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
+        brand: &BrandedAlloc<'id, A>,
         id: GenerationId,
         parent: Option<GenerationId>,
         pinned: bool,
         expected_root_hash: GenerationHash,
         updates: &[(&str, Option<AppHash>)],
-    ) -> Result<(), ProfileError> {
+    ) -> Result<(), ProfileError> using alloc: Alloc<'_> {
         if let Some(pid) = parent {
             if pid >= id {
                 return Err(ProfileError::WireInvalidParent { id, parent: pid });
@@ -1227,18 +1249,18 @@ impl<'id> GenerationLog<'id> {
             }
             previous = Some(name);
         }
-        self.append(alloc, id, parent, pinned, updates.iter().copied(), Some(expected_root_hash))
+        self.append(brand, id, parent, pinned, updates.iter().copied(), Some(expected_root_hash))
     }
 
-    pub(crate) fn push_verified_wire_dir_pin<A: Allocator>(
+    pub(crate) fn push_verified_wire_dir_pin(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
+        brand: Brand<'id>,
         dir: &str,
         command_name: &str,
         app_hash: AppHash,
-    ) -> Result<(), ProfileError> {
+    ) -> Result<(), ProfileError> using alloc: Alloc<'_> {
         validate_identifier(command_name)?;
-        let canonical = LinearGuard::new(canonicalize_dir_path(alloc, dir)?, |s| s.free(alloc));
+        let canonical = LinearGuard::new(canonicalize_dir_path(dir)?, |s| s.drop_with(alloc));
         if canonical.as_str() != dir {
             return Err(ProfileError::InvalidPath);
         }
@@ -1252,14 +1274,16 @@ impl<'id> GenerationLog<'id> {
                 return Err(ProfileError::WireUnsortedDirectoryPins);
             }
         }
-        let cmd = UnmanagedString::try_from_str_in(alloc, command_name)?;
+        self.dir_pins.try_reserve(1)?;
+        let cmd = String::try_from_str(command_name)?;
         let pin = DirectoryPin {
+            _brand: brand,
             dir: LinearGuard::dismiss(canonical),
             command_name: cmd,
             app_hash,
         };
-        if let Err(refused) = self.dir_pins.try_push(alloc, pin) {
-            refused.value.free(alloc);
+        if let Err(refused) = self.dir_pins.try_push(pin) {
+            refused.value.drop_with(alloc);
             return Err(ProfileError::AllocFailed);
         }
         Ok(())
@@ -1293,16 +1317,14 @@ impl<'id> GenerationLog<'id> {
 
     /// Frees all generations, bindings, index maps, and directory pins back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
-        self.truncate_pools(alloc, 0, 0);
-        while let Some(pin) = self.dir_pins.pop() {
-            pin.free(alloc);
-        }
-        self.dir_pins.free(alloc);
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+        self.dir_pins.drop_with_alloc_elems(handle);
         self.gen_index.free(alloc);
-        self.leaves.free(alloc);
-        self.nodes.free(alloc);
-        self.generations.free(alloc);
+        self.leaves.drop_with_alloc_elems(handle);
+        self.nodes.drop_with(handle);
+        self.generations.drop_with(handle);
     }
 }
 

@@ -8,7 +8,7 @@ use std::{format, string::String as StdString, string::ToString, vec::Vec as Std
 use blaze_mem::{Frame, Tag};
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, AVec, Erased, String, Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String, Vec, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
@@ -16,9 +16,20 @@ use crate::{
     read_in, to_vec_in, why, write_into_planted,
 };
 
-fn hex<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let digits = Vec::from_iter_in(text.bytes().filter(|b| !b.is_ascii_whitespace()), alloc);
-    blaze_hex::decode_in(&digits, alloc).unwrap()
+fn test_bytes<'a>(capacity: usize) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a> using alloc: Alloc<'a> {
+    LinearGuard::new(cap::Vec::<u8>::with_capacity(capacity), move |v| v.drop_with(alloc))
+}
+
+fn hex<'a>(text: &str, alloc: Alloc<'a>) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a> {
+    with alloc = alloc {
+        let mut digits = test_bytes(text.len());
+        digits.extend_from_iter(text.bytes().filter(|b| !b.is_ascii_whitespace()));
+        let len = digits.len() / 2;
+        let mut bytes = test_bytes(len);
+        bytes.resize(len, 0);
+        blaze_hex::decode_into(&digits, &mut bytes).unwrap();
+        bytes
+    }
 }
 
 fn read<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
@@ -34,10 +45,6 @@ fn refused(text: &str, alloc: Alloc<'_>) -> Error {
         Ok(value) => panic!("{text} read as {value:?}"),
         Err(error) => error,
     }
-}
-
-fn written<'a>(value: &Value<Alloc<'_>>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    to_vec_in(value, alloc)
 }
 
 /// Appendix A's vectors that are deterministic: read as the value, and the value written back
@@ -105,13 +112,13 @@ fn appendix_a_reads_and_writes_back() {
     for (text, value) in ints {
         let bytes = hex(text, alloc);
         assert_eq!(read(&bytes, alloc), *value, "{text}");
-        assert_eq!(written(value, alloc), bytes, "{text}");
+        assert_eq!(to_vec_in(value, alloc).as_slice(), bytes.as_slice(), "{text}");
     }
     let mut b = Vec::new_in(alloc);
     b.extend_from_slice(&[1, 2, 3, 4]);
     let bytes = Value::<Alloc<'_>>::Bytes(b);
     assert_eq!(read(&hex("4401020304", alloc), alloc), bytes);
-    assert_eq!(written(&bytes, alloc), hex("4401020304", alloc));
+    assert_eq!(to_vec_in(&bytes, alloc).as_slice(), hex("4401020304", alloc).as_slice());
     assert_eq!(read(&hex("40", alloc), alloc), Value::Bytes(Vec::new_in(alloc)));
 }
 
@@ -172,7 +179,7 @@ fn each_deterministic_rule_refuses_its_breach() {
     assert_eq!(refused("ff", alloc), Error { at: 0, why: why::INDEFINITE });
     // Keys in their encodings' bytewise order, the shorter first, none twice.
     assert_eq!(read(&hex("a2 6162 01 626161 02", alloc), alloc), value!(in alloc; {"b": 1, "aa": 2}));
-    assert_eq!(written(&value!(in alloc; {"aa": 2, "b": 1}), alloc), hex("a2 6162 01 626161 02", alloc));
+    assert_eq!(to_vec_in(&value!(in alloc; {"aa": 2, "b": 1}), alloc).as_slice(), hex("a2 6162 01 626161 02", alloc).as_slice());
     assert_eq!(refused("a2 626161 02 6162 01", alloc), Error { at: 5, why: why::KEY_ORDER });
     assert_eq!(refused("a2 6162 01 6161 02", alloc), Error { at: 4, why: why::KEY_ORDER });
     assert_eq!(refused("a2 6161 01 6161 02", alloc), Error { at: 4, why: why::KEY_TWICE });
@@ -183,10 +190,10 @@ fn each_deterministic_rule_refuses_its_breach() {
     assert_eq!(refused("fb47efffffe0000000", alloc), Error { at: 0, why: why::FLOAT_NOT_SHORTEST });
     assert_eq!(refused("f97e01", alloc), Error { at: 0, why: why::NAN_NOT_CANONICAL });
     assert_eq!(refused("f9fe00", alloc), Error { at: 0, why: why::NAN_NOT_CANONICAL });
-    assert_eq!(written(&value!(in alloc; f64::from_bits(0x7ff8_0000_0000_0001)), alloc), hex("f97e00", alloc), "every NaN is one");
-    assert_eq!(written(&value!(in alloc; 1.0e-7), alloc), hex("fb3e7ad7f29abcaf48", alloc));
-    assert_eq!(written(&value!(in alloc; 0.5f32), alloc), hex("f93800", alloc));
-    assert_eq!(written(&value!(in alloc; f64::from(f32::MIN_POSITIVE)), alloc), hex("fa00800000", alloc));
+    assert_eq!(to_vec_in(&value!(in alloc; f64::from_bits(0x7ff8_0000_0000_0001)), alloc).as_slice(), hex("f97e00", alloc).as_slice(), "every NaN is one");
+    assert_eq!(to_vec_in(&value!(in alloc; 1.0e-7), alloc).as_slice(), hex("fb3e7ad7f29abcaf48", alloc).as_slice());
+    assert_eq!(to_vec_in(&value!(in alloc; 0.5f32), alloc).as_slice(), hex("f93800", alloc).as_slice());
+    assert_eq!(to_vec_in(&value!(in alloc; f64::from(f32::MIN_POSITIVE)), alloc).as_slice(), hex("fa00800000", alloc).as_slice());
     // One value, then the end.
     assert_eq!(refused("0000", alloc), Error { at: 1, why: why::BYTES_AFTER });
     assert_eq!(refused("", alloc), Error { at: 0, why: why::END_AT_VALUE });
@@ -253,16 +260,19 @@ fn small_stack(body: impl FnOnce() + Send + 'static) {
 }
 
 /// `n` levels, one-element arrays and one-entry maps (key `"k"`) by turns, around a `0`.
-fn nested<'a>(n: usize, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut bytes = Vec::new_in(alloc);
-    for i in 0..n {
-        match i % 2 {
-            0 => bytes.push(0x81),
-            _ => bytes.extend_from_slice(&[0xa1, 0x61, b'k']),
+fn nested<'a>(n: usize, alloc: Alloc<'a>) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a> {
+    with alloc = alloc {
+        let mut bytes = test_bytes(n + (n / 2) * 2 + 1);
+        for i in 0..n {
+            if i % 2 == 0 {
+                bytes.push(0x81);
+            } else {
+                bytes.extend_from_slice(&[0xa1, 0x61, b'k']);
+            }
         }
+        bytes.push(0x00);
+        bytes
     }
-    bytes.push(0x00);
-    bytes
 }
 
 #[test]

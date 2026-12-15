@@ -20,11 +20,10 @@
 //! first and last value; run-length is the classic one with a searchable run index.
 
 use blaze_int::Int;
-use blaze_own::AVec;
 
 use super::bits::{self, BLOCK};
 use super::plant::{self, Plant};
-use super::{EncError, put};
+use super::EncError;
 
 /// What `get(i)` costs a scheme, the chooser's bound (ordered: cheaper first).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -250,14 +249,14 @@ impl Plan {
         dir.copy_from_slice(&bytes);
     }
 
-    /// Appends the body of `values`' block under this plan (made by [`Plan::of`] of the same
+    /// Writes the body of `values`' block under this plan (made by [`Plan::of`] of the same
     /// values).
-    pub(crate) fn write_body(&self, values: &[u64], out: &mut AVec<'_, u8>) -> Result<(), EncError> {
+    pub(crate) fn write_body(&self, values: &[u64], out: &mut [u8]) {
         let n = values.len();
-        out.try_reserve(self.body_size(n))?;
+        debug_assert_eq!(out.len(), self.body_size(n));
         match *self {
-            Plan::For { w, min } => bits::pack(n, w, out, |j| values[j] - min),
-            Plan::Linear { w, base, slope } => bits::pack(n, w, out, |j| {
+            Plan::For { w, min } => bits::pack_into(n, w, out, |j| values[j] - min),
+            Plan::Linear { w, base, slope } => bits::pack_into(n, w, out, |j| {
                 values[j].wrapping_sub(slope.wrapping_mul(j.widen_to::<u64>())).wrapping_sub(base)
             }),
             Plan::Rle { ws, wv, runs, vmin } => {
@@ -270,15 +269,17 @@ impl Plan {
                         r += 1;
                     }
                 }
-                bits::pack(runs, ws, out, |r| u64::from(starts[r]))?;
-                bits::pack(runs, wv, out, |r| values[usize::from(starts[r])] - vmin)
+                let (positions, out) = out.split_at_mut(bits::packed_len(runs, ws));
+                bits::pack_into(runs, ws, positions, |r| u64::from(starts[r]));
+                bits::pack_into(runs, wv, out, |r| values[usize::from(starts[r])] - vmin)
             }
             Plan::Delta { w, least, .. } => {
-                bits::pack(n.saturating_sub(1), w, out, |k| values[k + 1].wrapping_sub(values[k]).wrapping_sub(least))
+                bits::pack_into(n.saturating_sub(1), w, out, |k| values[k + 1].wrapping_sub(values[k]).wrapping_sub(least))
             }
             Plan::Delta2 { w, least, .. } => {
-                put(out, &least.to_le_bytes())?;
-                bits::pack(n.saturating_sub(2), w, out, |k| {
+                let (prefix, out) = out.split_at_mut(8);
+                prefix.copy_from_slice(&least.to_le_bytes());
+                bits::pack_into(n.saturating_sub(2), w, out, |k| {
                     let (a, b, c) = (values[k], values[k + 1], values[k + 2]);
                     c.wrapping_sub(b).wrapping_sub(b.wrapping_sub(a)).wrapping_sub(least)
                 })

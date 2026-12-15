@@ -20,10 +20,10 @@ pub(crate) fn lookup_bv(ce: &BvCounterexample<'_>, name: &str) -> Option<u64> {
     ce.bv_values.as_slice().iter().find(|entry| entry.0.as_str() == name).map(|entry| entry.2)
 }
 
+// These strings move directly into the report fields consumed by blaze-tool-prove.
 pub(crate) fn format_counterexample<'a>(
     counterexample: &BvCounterexample<'_>,
-    alloc: Alloc<'a>,
-) -> AString<'a> {
+) -> AString<'a> using alloc: Alloc<'a> {
     let mut out = AString::new_in(alloc);
     for (name, width, value) in counterexample.bv_values.as_slice() {
         if !out.is_empty() {
@@ -54,8 +54,7 @@ pub(crate) trait ProofKind<'a> {
         summary: AString<'a>,
         evidence: Option<(VerifiedArtifact<'a>, AString<'a>)>,
         counterexample: Option<AString<'a>>,
-        alloc: Alloc<'a>,
-    ) -> Self::Report;
+    ) -> Self::Report using alloc: Alloc<'a>;
 }
 
 macro_rules! proof_kind {
@@ -70,8 +69,7 @@ macro_rules! proof_kind {
                 summary: AString<'a>,
                 evidence: Option<(VerifiedArtifact<'a>, AString<'a>)>,
                 counterexample: Option<AString<'a>>,
-                alloc: Alloc<'a>,
-            ) -> Self::Report {
+            ) -> Self::Report using alloc: Alloc<'a> {
                 let (verified, pcc_wire) = evidence.unzip();
                 crate::$module::$report {
                     name: AString::from_str_in(name, alloc),
@@ -97,52 +95,49 @@ pub(crate) fn failed_report<'a, K: ProofKind<'a>>(
     kind: K,
     summary: AString<'a>,
     counterexample: Option<AString<'a>>,
-    alloc: Alloc<'a>,
-) -> K::Report {
-    kind.report(name, false, summary, None, counterexample, alloc)
+) -> K::Report using alloc: Alloc<'a> {
+    kind.report(name, false, summary, None, counterexample)
 }
 
 pub(crate) fn prove_invariant<'a, K: ProofKind<'a>>(
     sys: &impl TransitionSystem,
     kind: K,
-    alloc: Alloc<'a>,
     success: impl FnOnce(u32, u32, u32) -> AString<'a>,
     violation: impl FnOnce(&str, &str) -> AString<'a>,
     budget: impl FnOnce(&str, u32) -> AString<'a>,
-) -> K::Report {
+) -> K::Report using alloc: Alloc<'a> {
     let name = sys.name();
     let (phase, ce) = match prove_coinductive_invariant(sys, BvOpts::default_fast(), alloc) {
         CoindVerdict::Proved { init_cert, step_cert, envelope, verified, .. } => {
             let wire = serialize_envelope(&envelope, alloc);
             let summary = success(init_cert.num_proof_steps, step_cert.num_proof_steps, verified.checked_steps());
-            return kind.report(name, true, summary, Some((verified, wire)), None, alloc);
+            return kind.report(name, true, summary, Some((verified, wire)), None);
         }
         CoindVerdict::InitViolated(ce) => ("init", ce),
         CoindVerdict::StepViolated(ce) => ("step", ce),
         CoindVerdict::BudgetExceeded { phase, conflicts } => {
-            return failed_report(name, kind, budget(phase, conflicts), None, alloc);
+            return failed_report(name, kind, budget(phase, conflicts), None);
         }
-        CoindVerdict::Refused { reason } => return failed_report(name, kind, reason, None, alloc),
+        CoindVerdict::Refused { reason } => return failed_report(name, kind, reason, None),
     };
-    let ce = format_counterexample(&ce, alloc);
-    failed_report(name, kind, violation(phase, ce.as_str()), Some(ce), alloc)
+    let ce = format_counterexample(&ce);
+    failed_report(name, kind, violation(phase, ce.as_str()), Some(ce))
 }
 
 pub(crate) fn expect_step_violation<'a, K: ProofKind<'a>>(
     sys: &impl TransitionSystem,
     kind: K,
-    alloc: Alloc<'a>,
     caught: &str,
     expected: &str,
-) -> K::Report {
+) -> K::Report using alloc: Alloc<'a> {
     let name = sys.name();
     match prove_coinductive_invariant(sys, BvOpts::default_fast(), alloc) {
         CoindVerdict::StepViolated(ce) => {
-            let ce = format_counterexample(&ce, alloc);
+            let ce = format_counterexample(&ce);
             let summary = format_in!(alloc, "{caught} ({})", ce.as_str());
-            kind.report(name, true, summary, None, Some(ce), alloc)
+            kind.report(name, true, summary, None, Some(ce))
         }
-        other => failed_report(name, kind, format_in!(alloc, "{expected}, got {other:?}"), None, alloc),
+        other => failed_report(name, kind, format_in!(alloc, "{expected}, got {other:?}"), None),
     }
 }
 
@@ -153,19 +148,17 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
     impl_bytes: &[u8],
     bv: &BvBuilder<'a>,
     detail: &str,
-    alloc: Alloc<'a>,
-) -> K::Report {
+) -> K::Report using alloc: Alloc<'a> {
     let opts = BvOpts { max_conflicts: 200_000, max_vars: 250_000, verify_fresh: true };
     let cert = match prove_bv(bv, opts, alloc) {
         BvVerdict::Proved(c) => c,
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             return failed_report(
                 name,
                 kind,
                 format_in!(alloc, "{detail} refuted: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             );
         }
         BvVerdict::BudgetExceeded { conflicts } => {
@@ -174,11 +167,10 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
                 kind,
                 format_in!(alloc, "{detail} exceeded SAT conflict budget ({conflicts} conflicts)"),
                 None,
-                alloc,
             );
         }
         BvVerdict::Refused { reason } => {
-            return failed_report(name, kind, reason, None, alloc);
+            return failed_report(name, kind, reason, None);
         }
     };
 
@@ -188,7 +180,6 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
             kind,
             format_in!(alloc, "{detail}: LRAT certificate was not fresh-verified by TCB"),
             None,
-            alloc,
         );
     }
 
@@ -210,7 +201,6 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
                 kind,
                 format_in!(alloc, "{detail}: BLAZE-PCC-V1 audit failed: {}", err.as_str()),
                 None,
-                alloc,
             );
         }
     };
@@ -225,5 +215,5 @@ pub(crate) fn seal_and_audit_bv_proof<'a, K: ProofKind<'a>>(
         verified.checked_steps()
     );
 
-    kind.report(name, true, summary, Some((verified, wire)), None, alloc)
+    kind.report(name, true, summary, Some((verified, wire)), None)
 }

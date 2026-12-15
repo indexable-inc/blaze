@@ -20,7 +20,7 @@ use core::fmt;
 
 use blaze_id::ContentId;
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 use blaze_unit_graph::record::{self, NotItsCfg, Source};
 use blaze_unit_graph::{
     Ask, ExternalRecords, LeftOut, Open, OutsidePatch, Package, Pass, Records, Resolution, Resolver, SourceError, StoreSources, TargetDesc, Text, UnitError,
@@ -167,7 +167,8 @@ pub struct UnitGraphSession<'l, 'b, 'a> {
     /// Packages requested via `SessionEntry::Need` that have not yet been fed into the resolution.
     /// Preserving them across cold fetch handoffs lets re-entry load newly fetched packages
     /// without burning an extra resolution pass.
-    pending: AVec<'a, LockId>,
+    /// The guard releases IDs in the session allocator even if the caller abandons a wave.
+    pending: Option<LinearGuard<(CapVec<LockId>, Alloc<'a>), fn((CapVec<LockId>, Alloc<'a>))>>,
     findings: AVec<'a, SourceError<'a>>,
     not_fetched: u32,
     passes: u32,
@@ -206,7 +207,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             host: inputs.host,
             sources,
             res,
-            pending: AVec::new_in(alloc),
+            pending: None,
             findings: AVec::new_in(alloc),
             not_fetched: 0,
             passes: 0,
@@ -257,7 +258,8 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
     ) -> Result<AVec<'a, ContentId>, UnitGraphTaskError<'a>> {
         let alloc = self.alloc;
         let mut asks = AVec::new_in(alloc);
-        let mut still_pending = AVec::new_in(alloc);
+        let release: fn((CapVec<LockId>, Alloc<'a>)) = |(ids, alloc)| ids.drop_with(alloc);
+        let mut still_pending = LinearGuard::new((CapVec::new(), alloc), release);
         for &id in needs {
             let package = match self.sources.package_with(id, records) {
                 Ok(package) => Some(package),
@@ -267,7 +269,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
                 }
                 Err(SourceError::NotFetched { key, .. }) if unheld.refused.binary_search(&ContentId(key)).is_err() => {
                     asks.push(ContentId(key));
-                    still_pending.push(id);
+                    with alloc = alloc { still_pending.0.push(id); }
                     continue;
                 }
                 Err(finding) => {
@@ -277,7 +279,10 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             };
             self.res.package(id, package).map_err(UnitGraphTaskError::Resolve)?;
         }
-        self.pending = still_pending;
+        if !still_pending.0.is_empty() {
+            debug_assert!(self.pending.is_none());
+            self.pending = Some(still_pending);
+        }
         asks.sort_unstable();
         asks.dedup();
         Ok(asks)
@@ -293,9 +298,8 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         record_alloc: Alloc<'r>,
     ) -> Result<SessionEntry<'a, 'r>, UnitGraphTaskError<'a>> {
         let alloc = self.alloc;
-        if !self.pending.is_empty() {
-            let pending = core::mem::replace(&mut self.pending, AVec::new_in(alloc));
-            let asks = self.feed_needs(pending.as_slice(), records, unheld)?;
+        if let Some(pending) = self.pending.take() {
+            let asks = self.feed_needs(pending.0.as_slice(), records, unheld)?;
             if !asks.is_empty() {
                 return Ok(SessionEntry::Need(asks));
             }
@@ -362,20 +366,29 @@ pub fn run<'b, 'a, R: Records<'b>>(
 mod session_tests {
     use super::*;
     use blaze_fetch::SourceId;
-    use blaze_fetch::pack::{Builder, Kind as PackKind, Limits, Mode, PackView};
+    use blaze_fetch::pack::{Builder, FOOTER, Fixed, HEADER, Kind as PackKind, Limits, Mode, PackView, ROW};
     use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need as LayoutNeed, Pass as LayoutPass};
     use blaze_manifest::lock::Lock;
     use blaze_own::Vec;
     use blaze_unit_graph::{Ask, CfgAtom, Package, Resolver, TargetDesc};
 
-    fn make_pack<'a>(sha256: [u8; 32], files: &[(&str, &[u8])], alloc: Alloc<'a>) -> AVec<'a, u8> {
-        let total: u64 = files.iter().map(|(_, b)| b.len() as u64).sum();
+    fn make_pack(sha256: [u8; 32], files: &[(&str, &[u8])]) -> CapVec<u8> using alloc: Alloc<'_> {
+        let total: usize = files.iter().map(|(_, b)| b.len()).sum();
+        // Compression can only shorten a file, so the raw files and listing bound the sink.
+        let listing: usize = files.iter().map(|(path, _)| path.len() + ROW).sum();
+        let mut bytes = LinearGuard::new(
+            CapVec::from_elem(0, HEADER + total + listing + FOOTER),
+            |v: CapVec<u8>| v.drop_with(alloc),
+        );
         let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-        let mut b = Builder::new(PackKind::Crate, sha256, limits, total, alloc).expect("pack builder");
+        let sink = Fixed::new(bytes.as_mut_slice());
+        let mut b = Builder::with_sink(PackKind::Crate, sha256, limits, total as u64, sink, alloc).expect("pack builder");
         for &(path, bytes) in files {
             b.file(path, Mode::File, bytes).expect("pack file");
         }
-        b.finish().expect("pack finish")
+        let written = b.finish().expect("pack finish").written();
+        bytes.truncate(written as usize);
+        LinearGuard::dismiss(bytes)
     }
 
     fn member_from_toml<'a>(toml_text: &str, alloc: Alloc<'a>) -> Package<'a> {
@@ -518,8 +531,14 @@ mod session_tests {
         let leaf_sha = [0xBB; 32];
         let mid_src = SourceId::Crate { name: "mid", version: "1.0.0", sha256: mid_sha };
         let leaf_src = SourceId::Crate { name: "leaf", version: "1.0.0", sha256: leaf_sha };
-        let mid_pack = make_pack(mid_sha, &[("Cargo.toml", mid_toml), ("src/lib.rs", b"pub fn m() {}\n")], alloc);
-        let leaf_pack = make_pack(leaf_sha, &[("Cargo.toml", leaf_toml), ("src/lib.rs", b"pub fn l() {}\n")], alloc);
+        let mid_pack = LinearGuard::new(
+            with alloc = alloc { make_pack(mid_sha, &[("Cargo.toml", mid_toml), ("src/lib.rs", b"pub fn m() {}\n")]) },
+            |v: CapVec<u8>| v.drop_with(alloc),
+        );
+        let leaf_pack = LinearGuard::new(
+            with alloc = alloc { make_pack(leaf_sha, &[("Cargo.toml", leaf_toml), ("src/lib.rs", b"pub fn l() {}\n")]) },
+            |v: CapVec<u8>| v.drop_with(alloc),
+        );
 
         let mut cfg = Vec::new_in(alloc);
         cfg.push(CfgAtom::flag("unix", alloc));
@@ -541,49 +560,49 @@ mod session_tests {
         };
 
         struct Counting<'p, 'a> {
-            handed: AVec<'a, (ContentId, &'p [u8])>,
-            reads: AVec<'a, ContentId>,
+            handed: &'a mut CapVec<(ContentId, &'p [u8])>,
+            reads: &'a mut CapVec<ContentId>,
+            alloc: Alloc<'a>,
         }
         impl<'p> Records<'p> for Counting<'p, '_> {
             fn record(&mut self, source: &SourceId<'_>) -> Option<&'p [u8]> {
                 let key = source.key();
                 let bytes = self.handed.iter().find(|(k, _)| *k == key).map(|(_, b)| *b)?;
-                self.reads.push(key);
+                with alloc = self.alloc { self.reads.push(key); }
                 Some(bytes)
             }
         }
 
         let unheld = Unheld { failed: &[], refused: &[] };
         let mut session = UnitGraphSession::new(&inputs, &lock, PackView::open_source_put, alloc).expect("session");
-        let mut recs = Counting { handed: Vec::new_in(alloc), reads: Vec::new_in(alloc) };
+        let mut handed = LinearGuard::new(CapVec::new(), |v: CapVec<(ContentId, &[u8])>| v.drop_with(alloc));
+        let mut reads = LinearGuard::new(CapVec::new(), |v: CapVec<ContentId>| v.drop_with(alloc));
+        let mut recs = Counting { handed: &mut handed, reads: &mut reads, alloc };
         // Wave 1: needs `mid`.
         match session.step(&mut recs, unheld).expect("wave 1") {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[mid_src.key()]),
-            _ => panic!("expected wave 1 Need(mid)"),
+            Entry::Made(_) | Entry::NotFetched { .. } => panic!("expected wave 1 Need(mid)"),
         }
         // Wave 2: hand `mid`, needs `leaf`.
-        recs.handed.push((mid_src.key(), mid_pack.as_slice()));
+        with alloc = alloc { recs.handed.push((mid_src.key(), mid_pack.as_slice())); }
         match session.step(&mut recs, unheld).expect("wave 2") {
             Entry::Need(needs) => assert_eq!(needs.as_slice(), &[leaf_src.key()]),
-            _ => panic!("expected wave 2 Need(leaf)"),
+            Entry::Made(_) | Entry::NotFetched { .. } => panic!("expected wave 2 Need(leaf)"),
         }
         // Wave 3: hand `leaf`, finishes.
-        recs.handed.push((leaf_src.key(), leaf_pack.as_slice()));
+        with alloc = alloc { recs.handed.push((leaf_src.key(), leaf_pack.as_slice())); }
         let session_bytes = match session.step(&mut recs, unheld).expect("wave 3") {
             Entry::Made(made) => made.record,
-            _ => panic!("expected wave 3 Made"),
+            Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected wave 3 Made"),
         };
         // Each record was opened/parsed exactly once across all 3 waves.
         assert_eq!(recs.reads.len(), 2, "each pack read once across 3 waves: {:?}", recs.reads);
 
         // Byte-identical to stateless `run` handed all records up front.
-        let mut handed_all = Vec::new_in(alloc);
-        handed_all.push((mid_src.key(), mid_pack.as_slice()));
-        handed_all.push((leaf_src.key(), leaf_pack.as_slice()));
-        let all = Counting { handed: handed_all, reads: Vec::new_in(alloc) };
-        let stateless_bytes = match run(&inputs, &lock, all, PackView::open_source_put, unheld, alloc).expect("stateless") {
+        recs.reads.clear();
+        let stateless_bytes = match run(&inputs, &lock, recs, PackView::open_source_put, unheld, alloc).expect("stateless") {
             Entry::Made(made) => made.record,
-            _ => panic!("expected stateless Made"),
+            Entry::Need(_) | Entry::NotFetched { .. } => panic!("expected stateless Made"),
         };
         assert_eq!(session_bytes.as_slice(), stateless_bytes.as_slice());
     }

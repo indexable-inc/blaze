@@ -16,7 +16,7 @@
 //! `allows` [`CicFn`] predicate used for symbolic verification.
 
 use blaze_int::len32;
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::{AString, Alloc, format_in};
 
 use crate::cic_ir::{
     CicFn, EvalVal, check_vacuity, cic_nat, cic_word_lit, eval_fn, falsify_fn,
@@ -27,6 +27,7 @@ use crate::cic_solver::{
     InternalProve, ProveOpts, ProveVerdict, finalize_verified_theorem, prove_goal_in_env,
     sanitize_ident,
 };
+use crate::guarded::format_scratch;
 use crate::lean_kernel::{DEFAULT_ALLOWED_AXIOMS, Decl, ExprId, KernelEnv, NameId};
 
 /// Inductive state-machine specification over three IR-agnostic [`CicFn`] obligations.
@@ -84,7 +85,7 @@ pub fn prove_world_machine<'a>(
 
     // 1. Vacuity + falsifier-first gate across all three obligations.
     for (label, obl) in obligations {
-        if opts.check_vacuity && !check_vacuity(obl, opts.falsify_samples, opts.seed, alloc) {
+        if opts.check_vacuity && !(with alloc = alloc { check_vacuity(obl, opts.falsify_samples, opts.seed) }) {
             return ProveVerdict::Vacuous {
                 reason: format_in!(
                     alloc,
@@ -94,7 +95,8 @@ pub fn prove_world_machine<'a>(
                 ),
             };
         }
-        if let Some(ce) = falsify_fn(obl, opts.falsify_samples, opts.seed, alloc) {
+        let counterexample = with alloc = alloc { falsify_fn(obl, opts.falsify_samples, opts.seed) };
+        if let Some(ce) = counterexample {
             return ProveVerdict::Refuted(ce);
         }
     }
@@ -151,12 +153,12 @@ pub fn prove_world_machine<'a>(
         total_steps = total_steps.saturating_add(steps);
         total_fuel = total_fuel.saturating_add(fuel_used);
 
-        let thm_str = format_in!(alloc, "Blaze.World.{}.{}", base_ident.0.as_str(), label);
-        let thm_name = env.intern_name(thm_str.as_str());
+        let thm_str = format_scratch(alloc, format_args!("Blaze.World.{}.{}", base_ident.0.as_str(), label));
+        let thm_name = env.intern_name(thm_str.0.as_str());
 
         if let Err(e) = env.check_decl(Decl::Def {
             name: thm_name,
-            level_params: AVec::new_in(alloc),
+            level_params: &[],
             ty: goal_ty,
             value: proof,
             is_theorem: true,
@@ -165,7 +167,7 @@ pub fn prove_world_machine<'a>(
                 reason: format_in!(
                     alloc,
                     "kernel rejected world obligation `{}`: {e}",
-                    thm_str.as_str()
+                    thm_str.0.as_str()
                 ),
             };
         }
@@ -174,7 +176,7 @@ pub fn prove_world_machine<'a>(
                 reason: format_in!(
                     alloc,
                     "axiom audit rejected world obligation `{}`: {e}",
-                    thm_str.as_str()
+                    thm_str.0.as_str()
                 ),
             };
         }
@@ -185,8 +187,11 @@ pub fn prove_world_machine<'a>(
 
     // 4. Compose the 3 kernel-verified theorems with `prelude.machine_invariant_all_runs` into a
     //    single all-runs theorem and audit/export/round-trip it!
-    let all_runs_str = format_in!(alloc, "Blaze.World.{}.invariant_all_runs", base_ident.0.as_str());
-    let all_runs_name = env.intern_name(all_runs_str.as_str());
+    let all_runs_str = format_scratch(
+        alloc,
+        format_args!("Blaze.World.{}.invariant_all_runs", base_ident.0.as_str()),
+    );
+    let all_runs_name = env.intern_name(all_runs_str.0.as_str());
 
     let (all_runs_ty, all_runs_proof) = match compose_all_runs_theorem(
         &mut env,
@@ -216,7 +221,6 @@ pub fn prove_world_machine<'a>(
         total_steps,
         total_fuel.max(1),
         opts,
-        alloc,
     )
 }
 

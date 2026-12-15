@@ -66,7 +66,7 @@ fn msb_is_set_64(b: &mut BvBuilder<'_>, x: BvId, c63: BvId, c1: BvId) -> PredId 
 /// Prove over all `2^128` pairs `(a, b) in u64 x u64` that ARM64 `SUBS Xd, Xn, Xm` hardware
 /// `N, Z, C, V` flags (`AddWithCarry(a, ~b, 1)`) exactly decide all six comparison condition
 /// codes (`EQ`, `NE`, `LO`, `LS`, `LT`, `LE`).
-pub fn prove_arm64_subs_nzcv_flags<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
+pub fn prove_arm64_subs_nzcv_flags<'a>() -> BackendRuntimeReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "backend_runtime::arm64_subs_nzcv_flags";
 
     let mut b = BvBuilder::new_in(alloc);
@@ -132,13 +132,12 @@ pub fn prove_arm64_subs_nzcv_flags<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport
     let cert = match prove_bv(&b, BvOpts::default_fast(), alloc) {
         BvVerdict::Proved(c) => c,
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             return failed_report(
                 NAME,
                 BackendRuntimeKind::Arm64FlagsSoundness,
                 format_in!(alloc, "ARM64 SUBS NZCV flag soundness refuted: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             );
         }
         BvVerdict::BudgetExceeded { conflicts } => {
@@ -147,11 +146,10 @@ pub fn prove_arm64_subs_nzcv_flags<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport
                 BackendRuntimeKind::Arm64FlagsSoundness,
                 format_in!(alloc, "ARM64 SUBS NZCV proof exceeded budget ({conflicts} conflicts)"),
                 None,
-                alloc,
             );
         }
         BvVerdict::Refused { reason } => {
-            return failed_report(NAME, BackendRuntimeKind::Arm64FlagsSoundness, reason, None, alloc);
+            return failed_report(NAME, BackendRuntimeKind::Arm64FlagsSoundness, reason, None);
         }
     };
 
@@ -173,7 +171,6 @@ pub fn prove_arm64_subs_nzcv_flags<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport
                 BackendRuntimeKind::Arm64FlagsSoundness,
                 format_in!(alloc, "ARM64 SUBS NZCV PCC audit failed: {}", err.as_str()),
                 None,
-                alloc,
             );
         }
     };
@@ -205,7 +202,7 @@ pub fn prove_arm64_subs_nzcv_flags<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport
 /// - `!ORN(!a, b) == a & b` where `ORN(x, y) = x | !y` (De Morgan)
 /// - `CSEL` branchless min (`ite(a <u b, a, b) <=u a && <=u b`) and max (`ite(a >u b, a, b) >=u a && >=u b`)
 /// - `a - b == a + (-b)`, `SUB Xd, Xn, Xn == 0`, and `EOR Xd, Xn, Xn == 0`
-pub fn prove_arm64_isel_identities<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
+pub fn prove_arm64_isel_identities<'a>() -> BackendRuntimeReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "backend_runtime::arm64_isel_identities";
 
     let mut b = BvBuilder::new_in(alloc);
@@ -275,13 +272,12 @@ pub fn prove_arm64_isel_identities<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport
     let cert = match prove_bv(&b, BvOpts::default_fast(), alloc) {
         BvVerdict::Proved(c) => c,
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             return failed_report(
                 NAME,
                 BackendRuntimeKind::Arm64InstructionSelection,
                 format_in!(alloc, "ARM64 ISEL peephole identities refuted: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             );
         }
         BvVerdict::BudgetExceeded { conflicts } => {
@@ -290,7 +286,6 @@ pub fn prove_arm64_isel_identities<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport
                 BackendRuntimeKind::Arm64InstructionSelection,
                 format_in!(alloc, "ARM64 ISEL proof exceeded budget ({conflicts} conflicts)"),
                 None,
-                alloc,
             );
         }
         BvVerdict::Refused { reason } => {
@@ -299,7 +294,6 @@ pub fn prove_arm64_isel_identities<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport
                 BackendRuntimeKind::Arm64InstructionSelection,
                 reason,
                 None,
-                alloc,
             );
         }
     };
@@ -322,7 +316,6 @@ pub fn prove_arm64_isel_identities<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport
                 BackendRuntimeKind::Arm64InstructionSelection,
                 format_in!(alloc, "ARM64 ISEL PCC audit failed: {}", err.as_str()),
                 None,
-                alloc,
             );
         }
     };
@@ -558,12 +551,11 @@ impl TransitionSystem for RegAllocMachine {
 
 /// Coinductively prove across all traces that enforcing live-range interference guarantees zero
 /// register clobbers (`clobbered == 0 && ((v1_live == 1 && v2_live == 1) => reg1 != reg2)`).
-pub fn prove_regalloc_interference_safety<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
+pub fn prove_regalloc_interference_safety<'a>() -> BackendRuntimeReport<'a> using alloc: Alloc<'a> {
     let sys = RegAllocMachine { enforce_interference: true };
     prove_invariant(
         &sys,
         BackendRuntimeKind::RegAllocInterferenceSafety,
-        alloc,
         |init, step, _| format_in!(
             alloc,
             "proved coinductive regalloc non-interference & zero-clobber safety (init={} LRAT steps, step={} LRAT steps)",
@@ -576,14 +568,11 @@ pub fn prove_regalloc_interference_safety<'a>(alloc: Alloc<'a>) -> BackendRuntim
 
 /// Planted Control 1: disabling the interference guard (`enforce_interference = false`) MUST
 /// be refuted with `CoindVerdict::StepViolated` exhibiting an exact register clobber.
-pub fn verify_planted_regalloc_missing_interference<'a>(
-    alloc: Alloc<'a>,
-) -> BackendRuntimeReport<'a> {
+pub fn verify_planted_regalloc_missing_interference<'a>() -> BackendRuntimeReport<'a> using alloc: Alloc<'a> {
     let sys = RegAllocMachine { enforce_interference: false };
     expect_step_violation(
         &sys,
         BackendRuntimeKind::PlantedBugControl,
-        alloc,
         "planted control caught missing regalloc interference guard via StepViolated",
         "planted regalloc control expected CoindVerdict::StepViolated",
     )
@@ -774,12 +763,11 @@ impl TransitionSystem for StoreAtomicityMachine {
 
 /// Coinductively prove across all infinite write/fsync/generation-flip/power-loss traces that
 /// Blaze's fsync-before-flip store maintains `committed_valid == 1 && torn_exposed == 0`.
-pub fn prove_store_crash_recovery_atomicity<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
+pub fn prove_store_crash_recovery_atomicity<'a>() -> BackendRuntimeReport<'a> using alloc: Alloc<'a> {
     let sys = StoreAtomicityMachine { require_sync_before_flip: true };
     prove_invariant(
         &sys,
         BackendRuntimeKind::StoreCrashRecoveryAtomicity,
-        alloc,
         |init, step, _| format_in!(
             alloc,
             "proved coinductive store crash-recovery atomicity (committed_valid==1 && torn_exposed==0; init={} LRAT steps, step={} LRAT steps)",
@@ -792,12 +780,11 @@ pub fn prove_store_crash_recovery_atomicity<'a>(alloc: Alloc<'a>) -> BackendRunt
 
 /// Planted Control 2: omitting the fsync barrier before generation flip
 /// (`require_sync_before_flip = false`) MUST be refuted with `CoindVerdict::StepViolated`.
-pub fn verify_planted_store_unsynced_gen_flip<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
+pub fn verify_planted_store_unsynced_gen_flip<'a>() -> BackendRuntimeReport<'a> using alloc: Alloc<'a> {
     let sys = StoreAtomicityMachine { require_sync_before_flip: false };
     expect_step_violation(
         &sys,
         BackendRuntimeKind::PlantedBugControl,
-        alloc,
         "planted control caught unsynced generation flip via StepViolated",
         "planted store control expected CoindVerdict::StepViolated",
     )
@@ -950,7 +937,7 @@ impl LivenessSpec for SchedulerMachine {
 
 /// Prove BOTH coinductive safety (`prove_coinductive_invariant`) AND zero-hang bounded-progress
 /// liveness (`prove_liveness_rank`) for Blaze's Rule-18 deadline-bounded scheduler.
-pub fn prove_scheduler_zero_hang_liveness<'a>(alloc: Alloc<'a>) -> BackendRuntimeReport<'a> {
+pub fn prove_scheduler_zero_hang_liveness<'a>() -> BackendRuntimeReport<'a> using alloc: Alloc<'a> {
     let sys = SchedulerMachine { decrement_deadline: true };
     let name = sys.name();
     let opts = BvOpts::default_fast();
@@ -961,23 +948,21 @@ pub fn prove_scheduler_zero_hang_liveness<'a>(alloc: Alloc<'a>) -> BackendRuntim
             (init_cert.num_proof_steps, step_cert.num_proof_steps)
         }
         CoindVerdict::InitViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             return failed_report(
                 name,
                 BackendRuntimeKind::SchedulerZeroHangLiveness,
                 format_in!(alloc, "scheduler safety init violated: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             );
         }
         CoindVerdict::StepViolated(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             return failed_report(
                 name,
                 BackendRuntimeKind::SchedulerZeroHangLiveness,
                 format_in!(alloc, "scheduler safety step violated: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             );
         }
         CoindVerdict::BudgetExceeded { phase, conflicts } => {
@@ -989,7 +974,6 @@ pub fn prove_scheduler_zero_hang_liveness<'a>(alloc: Alloc<'a>) -> BackendRuntim
                     "scheduler safety proof exceeded budget in {phase} ({conflicts} conflicts)"
                 ),
                 None,
-                alloc,
             );
         }
         CoindVerdict::Refused { reason } => {
@@ -998,7 +982,6 @@ pub fn prove_scheduler_zero_hang_liveness<'a>(alloc: Alloc<'a>) -> BackendRuntim
                 BackendRuntimeKind::SchedulerZeroHangLiveness,
                 reason,
                 None,
-                alloc,
             );
         }
     };
@@ -1023,13 +1006,12 @@ pub fn prove_scheduler_zero_hang_liveness<'a>(alloc: Alloc<'a>) -> BackendRuntim
             }
         }
         LivenessVerdict::Livelock(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             failed_report(
                 name,
                 BackendRuntimeKind::SchedulerZeroHangLiveness,
                 format_in!(alloc, "scheduler zero-hang liveness refuted with livelock: {}", ce_str.as_str()),
                 Some(ce_str),
-                alloc,
             )
         }
         LivenessVerdict::BudgetExceeded { conflicts } => failed_report(
@@ -1037,29 +1019,25 @@ pub fn prove_scheduler_zero_hang_liveness<'a>(alloc: Alloc<'a>) -> BackendRuntim
             BackendRuntimeKind::SchedulerZeroHangLiveness,
             format_in!(alloc, "scheduler liveness proof exceeded budget ({conflicts} conflicts)"),
             None,
-            alloc,
         ),
         LivenessVerdict::Refused { reason } => failed_report(
             name,
             BackendRuntimeKind::SchedulerZeroHangLiveness,
             reason,
             None,
-            alloc,
         ),
     }
 }
 
 /// Planted Control 3: disabling deadline countdown (`decrement_deadline = false`) MUST be refuted
 /// with `LivenessVerdict::Livelock` exhibiting an unbounded-wait hang.
-pub fn verify_planted_scheduler_unbounded_wait_hang<'a>(
-    alloc: Alloc<'a>,
-) -> BackendRuntimeReport<'a> {
+pub fn verify_planted_scheduler_unbounded_wait_hang<'a>() -> BackendRuntimeReport<'a> using alloc: Alloc<'a> {
     let sys = SchedulerMachine { decrement_deadline: false };
     let name = sys.name();
 
     match prove_liveness_rank(&sys, BvOpts::default_fast(), alloc) {
         LivenessVerdict::Livelock(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             let summary = format_in!(
                 alloc,
                 "planted control caught unbounded scheduler wait via Livelock ({})",
@@ -1083,7 +1061,6 @@ pub fn verify_planted_scheduler_unbounded_wait_hang<'a>(
                 "planted scheduler control expected LivenessVerdict::Livelock, got {other:?}"
             ),
             None,
-            alloc,
         ),
     }
 }
@@ -1098,14 +1075,16 @@ pub fn verify_backend_and_runtime_suite<'a>(
     alloc: Alloc<'a>,
 ) -> AVec<'a, BackendRuntimeReport<'a>> {
     let mut reports = AVec::with_capacity_in(8, alloc);
-    reports.push(prove_arm64_subs_nzcv_flags(alloc));
-    reports.push(prove_arm64_isel_identities(alloc));
-    reports.push(prove_regalloc_interference_safety(alloc));
-    reports.push(prove_store_crash_recovery_atomicity(alloc));
-    reports.push(prove_scheduler_zero_hang_liveness(alloc));
-    reports.push(verify_planted_regalloc_missing_interference(alloc));
-    reports.push(verify_planted_store_unsynced_gen_flip(alloc));
-    reports.push(verify_planted_scheduler_unbounded_wait_hang(alloc));
+    with alloc = alloc {
+        reports.push(prove_arm64_subs_nzcv_flags());
+        reports.push(prove_arm64_isel_identities());
+        reports.push(prove_regalloc_interference_safety());
+        reports.push(prove_store_crash_recovery_atomicity());
+        reports.push(prove_scheduler_zero_hang_liveness());
+        reports.push(verify_planted_regalloc_missing_interference());
+        reports.push(verify_planted_store_unsynced_gen_flip());
+        reports.push(verify_planted_scheduler_unbounded_wait_hang());
+    }
     reports
 }
 

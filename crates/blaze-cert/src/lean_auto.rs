@@ -34,7 +34,7 @@
 
 use blaze_int::{Int, idx};
 use blaze_own::cap::Vec;
-use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
 
 use crate::opt_gate::splitmix64;
 use crate::guarded::{Guarded, guard};
@@ -180,7 +180,7 @@ pub struct AutoProof<'a> {
     /// Number of proof steps applied.
     pub tactic_steps: u32,
     /// Deterministic trace of proof steps that closed the goal.
-    pub trace: AVec<'a, ProofStep>,
+    pub trace: Guarded<'a, Vec<ProofStep>>,
 }
 
 /// Deterministic failure diagnostics returned by [`auto_prove`].
@@ -194,7 +194,7 @@ pub struct AutoFailure<'a> {
     /// Deepest / most specific open subgoal where proof search stalled.
     pub open_goal: Option<ExprId>,
     /// Partial trace leading up to failure.
-    pub trace: AVec<'a, ProofStep>,
+    pub trace: Guarded<'a, Vec<ProofStep>>,
 }
 
 /// Outcome of [`auto_prove`] or [`auto_prove_portfolio`].
@@ -344,7 +344,7 @@ pub fn auto_prove_and_register<'a>(
         AutoOutcome::Proved(ap) => {
             if let Err(e) = env.check_decl(Decl::Def {
                 name,
-                level_params: AVec::from_slice_in(level_params, env.alloc()),
+                level_params,
                 ty: goal_ty,
                 value: ap.proof,
                 is_theorem: true,
@@ -443,7 +443,7 @@ pub fn auto_prove_portfolio<'a>(
             seed: base_seed,
             strategy: Strategy::Balanced,
             open_goal: Some(goal_ty),
-            trace: AVec::new_in(alloc),
+            trace: guard(Vec::new(), alloc),
         }),
     }
 }
@@ -474,7 +474,7 @@ struct SearchState<'a> {
     fuel_left: u32,
     tactic_steps: u32,
     // Transferred directly into the public AutoProof/AutoFailure result.
-    trace: AVec<'a, ProofStep>,
+    trace: Guarded<'a, Vec<ProofStep>>,
     active_goals: Guarded<'a, Vec<(ExprId, usize)>>,
     best_open_goal: Option<ExprId>,
     best_open_depth: u32,
@@ -488,7 +488,7 @@ impl<'a> SearchState<'a> {
             config,
             fuel_left: config.fuel,
             tactic_steps: 0,
-            trace: AVec::new_in(alloc),
+            trace: guard(Vec::new(), alloc),
             active_goals: guard(Vec::new(), alloc),
             best_open_goal: None,
             best_open_depth: 0,
@@ -515,8 +515,10 @@ impl<'a> SearchState<'a> {
     #[inline]
     fn record(&mut self, step: ProofStep) {
         self.tactic_steps = self.tactic_steps.saturating_add(1);
-        if self.trace.len() < 256 {
-            self.trace.push(step);
+        if self.trace.0.len() < 256 {
+            with alloc = self.trace.1 {
+                self.trace.0.push(step);
+            }
         }
     }
 
@@ -617,11 +619,10 @@ struct EnvIndex<'a> {
 impl<'a> EnvIndex<'a> {
     fn build(env: &KernelEnv<'a>) -> Self {
         let alloc = env.alloc();
-        let all = env.decl_names();
         let mut lemmas = guard(Vec::new(), alloc);
         let mut recursors = ABTreeMap::new_in(alloc);
 
-        for &name in all.as_slice() {
+        for name in env.decl_names() {
             let s = env.name_str(name);
             // NEVER use sorryAx or unsafe axioms!
             if s == "sorryAx" || s == "sorry" || s.ends_with(".sorryAx") {
@@ -1588,7 +1589,8 @@ fn prove_goal<'a>(
         state.active_goals.0.push(goal_key);
     }
     let result = prove_goal_inner(env, idx_env, ctx, goal, state, depth, rw_steps);
-    state.active_goals.0.pop();
+    let popped = state.active_goals.0.pop();
+    debug_assert_eq!(popped, Some(goal_key));
     if result.is_err() {
         state.note_open(goal, depth);
     }
@@ -2653,6 +2655,7 @@ struct BackwardCandidate<'a> {
     assign: ABTreeMap<'a, u32, ExprId>,
     unassigned_premises: u32,
     tie_score: u64,
+    insertion_order: usize,
 }
 
 fn try_backward_chain<'a>(
@@ -2706,9 +2709,9 @@ fn try_backward_chain<'a>(
         }
     }
 
-    // Sort best-first by `(unassigned_premises, is_global, tie_score)`!
-    candidates.0.as_mut_slice().sort_by_key(|c| {
-        (c.unassigned_premises, c.source_name.is_some(), c.tie_score)
+    // Preserve input order on ties (especially seed zero) without global sort scratch.
+    candidates.0.as_mut_slice().sort_unstable_by_key(|c| {
+        (c.unassigned_premises, c.source_name.is_some(), c.tie_score, c.insertion_order)
     });
 
     for cand in candidates.0.as_slice() {
@@ -2820,6 +2823,7 @@ fn collect_backward_candidates<'a>(
                 assign: base_assign,
                 unassigned_premises: unassigned_props,
                 tie_score: tie_break(seed, tag),
+                insertion_order: out.len(),
             });
         }
         return;
@@ -2878,6 +2882,7 @@ fn collect_backward_candidates<'a>(
                         assign,
                         unassigned_premises: rem_props,
                         tie_score: tie_break(seed, tag ^ (h_idx.widen_to::<u64>() << 16)),
+                        insertion_order: out.len(),
                     });
                 }
             }
@@ -2962,7 +2967,7 @@ fn try_cases_and_induction<'a>(
                 scored.0.push((rec_score, tie, pos, fv_id, fv_expr, ind_ty));
             }
         }
-        scored.0.as_mut_slice().sort_by_key(|&(score, tie, pos, _, _, _)| (score, tie, pos));
+        scored.0.as_mut_slice().sort_unstable_by_key(|&(score, tie, pos, _, _, _)| (score, tie, pos));
 
         for &(_, _, _, fv_id, fv_expr, nat_ty) in scored.0.as_slice() {
             state.tick()?;
@@ -3211,10 +3216,6 @@ mod tests {
         heap().alloc()
     }
 
-    fn avec<T: Copy>(items: &[T]) -> AVec<'static, T> {
-        AVec::from_slice_in(items, alloc())
-    }
-
     /// Build a rich Lean 4 standard logic + Bool + Nat environment (ZERO axioms!).
     fn mk_std_env() -> KernelEnv<'static> {
         let mut env = KernelEnv::new_in(alloc());
@@ -3233,10 +3234,10 @@ mod tests {
         let true_c = env.mk_const(true_n, &[]);
         env.check_decl(Decl::Inductive {
             name: true_n,
-            level_params: avec(&[]),
+            level_params: &[],
             num_params: 0,
             ty: prop,
-            ctors: avec(&[true_intro_n]),
+            ctors: &[true_intro_n],
         })
         .unwrap();
         env.check_decl(Decl::Ctor {
@@ -3245,7 +3246,7 @@ mod tests {
             ctor_idx: 0,
             num_params: 0,
             num_fields: 0,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: true_c,
         })
         .unwrap();
@@ -3256,10 +3257,10 @@ mod tests {
         let false_c = env.mk_const(false_n, &[]);
         env.check_decl(Decl::Inductive {
             name: false_n,
-            level_params: avec(&[]),
+            level_params: &[],
             num_params: 0,
             ty: prop,
-            ctors: avec(&[]),
+            ctors: &[],
         })
         .unwrap();
         let false_motive_ty = env.mk_arrow(false_c, sort_u).unwrap();
@@ -3278,9 +3279,9 @@ mod tests {
             num_indices: 0,
             num_motives: 1,
             num_minors: 0,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             ty: false_rec_ty,
-            rules: avec(&[]),
+            rules: &[],
         })
         .unwrap();
 
@@ -3291,7 +3292,7 @@ mod tests {
         let not_val = env.mk_lam(prop, p_to_false);
         env.check_decl(Decl::Def {
             name: not_n,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: not_ty,
             value: not_val,
             is_theorem: false,
@@ -3311,10 +3312,10 @@ mod tests {
         };
         env.check_decl(Decl::Inductive {
             name: and_n,
-            level_params: avec(&[]),
+            level_params: &[],
             num_params: 2,
             ty: p_p_p,
-            ctors: avec(&[and_intro_n]),
+            ctors: &[and_intro_n],
         })
         .unwrap();
         // And.intro : ∀ (a b : Prop), a → b → And a b
@@ -3331,7 +3332,7 @@ mod tests {
             ctor_idx: 0,
             num_params: 2,
             num_fields: 2,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: and_intro_ty,
         })
         .unwrap();
@@ -3381,9 +3382,9 @@ mod tests {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             ty: and_rec_ty,
-            rules: avec(&[RecRule { ctor_name: and_intro_n, nfields: 2, rhs: and_rec_rhs }]),
+            rules: &[RecRule { ctor_name: and_intro_n, nfields: 2, rhs: and_rec_rhs }],
         })
         .unwrap();
 
@@ -3403,7 +3404,7 @@ mod tests {
         };
         env.check_decl(Decl::Def {
             name: and_left_n,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: and_left_ty,
             value: and_left_val,
             is_theorem: false,
@@ -3425,7 +3426,7 @@ mod tests {
         };
         env.check_decl(Decl::Def {
             name: and_right_n,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: and_right_ty,
             value: and_right_val,
             is_theorem: false,
@@ -3440,10 +3441,10 @@ mod tests {
         let or_c = env.mk_const(or_n, &[]);
         env.check_decl(Decl::Inductive {
             name: or_n,
-            level_params: avec(&[]),
+            level_params: &[],
             num_params: 2,
             ty: p_p_p,
-            ctors: avec(&[or_inl_n, or_inr_n]),
+            ctors: &[or_inl_n, or_inr_n],
         })
         .unwrap();
         let or_inl_ty = {
@@ -3464,7 +3465,7 @@ mod tests {
             ctor_idx: 0,
             num_params: 2,
             num_fields: 1,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: or_inl_ty,
         })
         .unwrap();
@@ -3474,7 +3475,7 @@ mod tests {
             ctor_idx: 1,
             num_params: 2,
             num_fields: 1,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: or_inr_ty,
         })
         .unwrap();
@@ -3511,9 +3512,9 @@ mod tests {
             num_indices: 0,
             num_motives: 1,
             num_minors: 2,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: or_rec_ty,
-            rules: avec(&[]),
+            rules: &[],
         })
         .unwrap();
 
@@ -3529,10 +3530,10 @@ mod tests {
         };
         env.check_decl(Decl::Inductive {
             name: ex_n,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             num_params: 2,
             ty: ex_ty,
-            ctors: avec(&[ex_intro_n]),
+            ctors: &[ex_intro_n],
         })
         .unwrap();
         // Exists.intro.{u} : ∀ (α : Sort u) (p : α → Prop) (w : α) (h : p w), Exists.{u} α p
@@ -3552,7 +3553,7 @@ mod tests {
             ctor_idx: 0,
             num_params: 2,
             num_fields: 2,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             ty: ex_intro_ty,
         })
         .unwrap();
@@ -3585,9 +3586,9 @@ mod tests {
             num_indices: 0,
             num_motives: 1,
             num_minors: 1,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             ty: ex_rec_ty,
-            rules: avec(&[]),
+            rules: &[],
         })
         .unwrap();
 
@@ -3602,10 +3603,10 @@ mod tests {
         };
         env.check_decl(Decl::Inductive {
             name: eq_n,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             num_params: 2,
             ty: eq_ty,
-            ctors: avec(&[eq_refl_n]),
+            ctors: &[eq_refl_n],
         })
         .unwrap();
         let eq_u = env.mk_const(eq_n, &[u_lvl]);
@@ -3620,7 +3621,7 @@ mod tests {
             ctor_idx: 0,
             num_params: 2,
             num_fields: 0,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             ty: eq_refl_ty,
         })
         .unwrap();
@@ -3653,9 +3654,9 @@ mod tests {
             num_indices: 1,
             num_motives: 1,
             num_minors: 1,
-            level_params: avec(&[v_name, u_name]),
+            level_params: &[v_name, u_name],
             ty: eq_rec_ty,
-            rules: avec(&[RecRule { ctor_name: eq_refl_n, nfields: 0, rhs: eq_rec_rhs }]),
+            rules: &[RecRule { ctor_name: eq_refl_n, nfields: 0, rhs: eq_rec_rhs }],
         })
         .unwrap();
 
@@ -3669,10 +3670,10 @@ mod tests {
         let bt_c = env.mk_const(bt_n, &[]);
         env.check_decl(Decl::Inductive {
             name: bool_n,
-            level_params: avec(&[]),
+            level_params: &[],
             num_params: 0,
             ty: type0,
-            ctors: avec(&[bf_n, bt_n]),
+            ctors: &[bf_n, bt_n],
         })
         .unwrap();
         env.check_decl(Decl::Ctor {
@@ -3681,7 +3682,7 @@ mod tests {
             ctor_idx: 0,
             num_params: 0,
             num_fields: 0,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: bool_c,
         })
         .unwrap();
@@ -3691,7 +3692,7 @@ mod tests {
             ctor_idx: 1,
             num_params: 0,
             num_fields: 0,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: bool_c,
         })
         .unwrap();
@@ -3722,12 +3723,12 @@ mod tests {
             num_indices: 0,
             num_motives: 1,
             num_minors: 2,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             ty: b_rec_ty,
-            rules: avec(&[
+            rules: &[
                 RecRule { ctor_name: bf_n, nfields: 0, rhs: bf_rhs },
                 RecRule { ctor_name: bt_n, nfields: 0, rhs: bt_rhs },
-            ]),
+            ],
         })
         .unwrap();
 
@@ -3741,7 +3742,7 @@ mod tests {
         let bnot_val = env.mk_lam(bool_c, bnot_body);
         env.check_decl(Decl::Def {
             name: bnot_n,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: bnot_ty,
             value: bnot_val,
             is_theorem: false,
@@ -3759,7 +3760,7 @@ mod tests {
         let band_val = env.mk_lam(bool_c, band_l1);
         env.check_decl(Decl::Def {
             name: band_n,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: bb_b,
             value: band_val,
             is_theorem: false,
@@ -3773,7 +3774,7 @@ mod tests {
         let bor_val = env.mk_lam(bool_c, bor_l1);
         env.check_decl(Decl::Def {
             name: bor_n,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: bb_b,
             value: bor_val,
             is_theorem: false,
@@ -3792,10 +3793,10 @@ mod tests {
 
         env.check_decl(Decl::Inductive {
             name: nat_n,
-            level_params: avec(&[]),
+            level_params: &[],
             num_params: 0,
             ty: type0,
-            ctors: avec(&[zero_n, succ_n]),
+            ctors: &[zero_n, succ_n],
         })
         .unwrap();
         env.check_decl(Decl::Ctor {
@@ -3804,7 +3805,7 @@ mod tests {
             ctor_idx: 0,
             num_params: 0,
             num_fields: 0,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: nat_c,
         })
         .unwrap();
@@ -3815,7 +3816,7 @@ mod tests {
             ctor_idx: 1,
             num_params: 0,
             num_fields: 1,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: succ_ty,
         })
         .unwrap();
@@ -3858,12 +3859,12 @@ mod tests {
             num_indices: 0,
             num_motives: 1,
             num_minors: 2,
-            level_params: avec(&[u_name]),
+            level_params: &[u_name],
             ty: nat_rec_ty,
-            rules: avec(&[
+            rules: &[
                 RecRule { ctor_name: zero_n, nfields: 0, rhs: nz_rhs },
                 RecRule { ctor_name: succ_n, nfields: 1, rhs: ns_rhs },
-            ]),
+            ],
         })
         .unwrap();
 
@@ -3885,7 +3886,7 @@ mod tests {
         };
         env.check_decl(Decl::Def {
             name: add_n,
-            level_params: avec(&[]),
+            level_params: &[],
             ty: add_ty,
             value: add_val,
             is_theorem: false,
@@ -4086,7 +4087,7 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("De Morgan on Bool should auto-prove");
-        assert!(vt.used_axioms.is_empty(), "proof must use zero axioms");
+        assert!(vt.used_axioms.0.is_empty(), "proof must use zero axioms");
         assert!(ap.fuel_used > 0);
     }
 
@@ -4114,7 +4115,7 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("Nat.zero_add should auto-prove by induction");
-        assert!(vt1.used_axioms.is_empty());
+        assert!(vt1.used_axioms.0.is_empty());
 
         // Theorem 2: succ_add : ∀ a b : Nat, Nat.add (succ a) b = succ (Nat.add a b)
         let (a_id, a) = env.mk_fresh_fvar(nat_c);
@@ -4138,7 +4139,7 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("Nat.succ_add should auto-prove by induction");
-        assert!(vt2.used_axioms.is_empty());
+        assert!(vt2.used_axioms.0.is_empty());
 
         // Theorem 3: add_comm : ∀ a b : Nat, Nat.add a b = Nat.add b a
         // Automatically combines induction + rewriting with registered `zero_add` & `succ_add` + CC!
@@ -4161,7 +4162,7 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("Nat.add_comm should auto-prove by induction + lemma rewriting");
-        assert!(vt3.used_axioms.is_empty());
+        assert!(vt3.used_axioms.0.is_empty());
 
         // Theorem 4: add_assoc : ∀ a b c : Nat, add (add a b) c = add a (add b c)
         let (a_id, a) = env.mk_fresh_fvar(nat_c);
@@ -4187,7 +4188,7 @@ mod tests {
             &DEFAULT_ALLOWED_AXIOMS,
         )
         .expect("Nat.add_assoc should auto-prove by induction");
-        assert!(vt4.used_axioms.is_empty());
+        assert!(vt4.used_axioms.0.is_empty());
     }
 
     #[test]
@@ -4207,7 +4208,7 @@ mod tests {
         let sorry_ty = env.mk_forall(sort_u, b0);
         env.check_decl(Decl::Axiom {
             name: sorry_n,
-            level_params: avec(&[u_n]),
+            level_params: &[u_n],
             ty: sorry_ty,
         })
         .unwrap();
@@ -4238,7 +4239,7 @@ mod tests {
         assert_eq!(p1.proof, p2.proof);
         assert_eq!(p1.fuel_used, p2.fuel_used);
         assert_eq!(p1.tactic_steps, p2.tactic_steps);
-        assert_eq!(p1.trace.as_slice(), p2.trace.as_slice());
+        assert_eq!(p1.trace.0.as_slice(), p2.trace.0.as_slice());
 
         // 3. Portfolio mode deterministically proves and reports cumulative fuel.
         let port1 = auto_prove_portfolio(&mut env, goal, 4_000, 99, 4);
@@ -4276,11 +4277,11 @@ mod tests {
             let p1 = r1.proof().expect("must prove");
             let p2 = r2.proof().expect("must prove");
             assert_eq!(p1.proof, p2.proof, "same seed must produce identical proof");
-            assert_eq!(p1.trace.as_slice(), p2.trace.as_slice());
-            if p1.trace.as_slice().contains(&ProofStep::OrLeft) {
+            assert_eq!(p1.trace.0.as_slice(), p2.trace.0.as_slice());
+            if p1.trace.0.as_slice().contains(&ProofStep::OrLeft) {
                 saw_left = true;
             }
-            if p1.trace.as_slice().contains(&ProofStep::OrRight) {
+            if p1.trace.0.as_slice().contains(&ProofStep::OrRight) {
                 saw_right = true;
             }
         }

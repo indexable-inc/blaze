@@ -9,7 +9,7 @@ use core::fmt;
 
 use blaze_columns::{Batch, Column, ColumnError, Field, Scalar, Type};
 use blaze_int::Int;
-use blaze_own::{AString, AVec, Alloc, String, Vec, format_in};
+use blaze_own::{AVec, Alloc, FixedString, String, Vec, format_into};
 use blaze_parquet::{Compression, File, Options, ParquetError};
 
 use crate::graph::CausalGraph;
@@ -189,9 +189,13 @@ pub fn write_causal_parquet_with_options<'a, A: Allocator>(
 
     let batch = Batch::try_new(fields, columns)?;
 
-    let request_gen_s: AString<'a> = format_in!(alloc, "{}", meta.request_gen);
-    let wall_ns_s: AString<'a> = format_in!(alloc, "{}", meta.wall_ns);
-    let total_tasks_s: AString<'a> = format_in!(alloc, "{}", meta.total_tasks);
+    // Decimal u64 and u32 metadata fit in 20 and 10 bytes respectively.
+    let mut request_gen_s = FixedString::<20>::new();
+    let mut wall_ns_s = FixedString::<20>::new();
+    let mut total_tasks_s = FixedString::<10>::new();
+    format_into!(&mut request_gen_s, "{}", meta.request_gen);
+    format_into!(&mut wall_ns_s, "{}", meta.wall_ns);
+    format_into!(&mut total_tasks_s, "{}", meta.total_tasks);
     let certified_s = if meta.certified { "true" } else { "false" };
 
     let metadata = [

@@ -290,7 +290,7 @@ fn swap_array(
 /// 1. `select(store(A, i, v1), i) == v1`
 /// 2. `i != j -> select(store(A, i, v1), j) == select(A, j)`
 /// 3. `select(store(store(A, i, v1), i, v2), k) == select(store(A, i, v2), k)`
-pub fn prove_mccarthy_read_over_write<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a> {
+pub fn prove_mccarthy_read_over_write<'a>() -> MemoryArrayReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "memory_and_array::mccarthy_read_over_write_u64";
 
     let mut bv = BvBuilder::new_in(alloc);
@@ -341,7 +341,6 @@ pub fn prove_mccarthy_read_over_write<'a>(alloc: Alloc<'a>) -> MemoryArrayReport
         b"ArrayTheory::select+store(McCarthy+Ackermann)",
         &bv,
         detail.0.as_str(),
-        alloc,
     )
 }
 
@@ -352,7 +351,7 @@ pub fn prove_mccarthy_read_over_write<'a>(alloc: Alloc<'a>) -> MemoryArrayReport
 /// Proves universally across all 32-bit indices `i, j, k: u32` (including the aliasing case
 /// `i == j`) and all 32-bit array contents `A` that swapping twice is the identity:
 /// `select(swap(swap(A, i, j), i, j), k) == select(A, k)`.
-pub fn prove_swap_involution_with_aliasing<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a> {
+pub fn prove_swap_involution_with_aliasing<'a>() -> MemoryArrayReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "memory_and_array::swap_involution_with_aliasing_u32";
 
     let mut bv = BvBuilder::new_in(alloc);
@@ -385,7 +384,6 @@ pub fn prove_swap_involution_with_aliasing<'a>(alloc: Alloc<'a>) -> MemoryArrayR
         b"swap(A,i,j)=store(store(A,i,select(A,j)),j,select(A,i))",
         &bv,
         detail.0.as_str(),
-        alloc,
     )
 }
 
@@ -401,7 +399,7 @@ pub fn prove_swap_involution_with_aliasing<'a>(alloc: Alloc<'a>) -> MemoryArrayR
 /// - `i + 1 <=u a_len`
 /// - after `out1 = store(out, i, select(a, i) ^ select(b, i))`,
 ///   `select(out1, i) == select(a, i) ^ select(b, i)`
-pub fn prove_zip_exact_bounds_elimination<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a> {
+pub fn prove_zip_exact_bounds_elimination<'a>() -> MemoryArrayReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "memory_and_array::zip_exact_bounds_elimination_u64";
 
     let mut bv = BvBuilder::new_in(alloc);
@@ -447,7 +445,6 @@ pub fn prove_zip_exact_bounds_elimination<'a>(alloc: Alloc<'a>) -> MemoryArrayRe
         b"zip_exact_lockstep_xor_kernel_u64",
         &bv,
         "64-bit zip_exact lockstep bounds-check elimination + XOR store coherence",
-        alloc,
     )
 }
 
@@ -461,7 +458,7 @@ pub fn prove_zip_exact_bounds_elimination<'a>(alloc: Alloc<'a>) -> MemoryArrayRe
 /// - `start + offset >=u base`
 /// - `start + offset <u end`
 /// - `start + offset <u cap`
-pub fn prove_frame_slice_subslice_bounds<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a> {
+pub fn prove_frame_slice_subslice_bounds<'a>() -> MemoryArrayReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "memory_and_array::frame_region_subslice_bounds_u64";
 
     let mut bv = BvBuilder::new_in(alloc);
@@ -501,7 +498,6 @@ pub fn prove_frame_slice_subslice_bounds<'a>(alloc: Alloc<'a>) -> MemoryArrayRep
         b"Frame::subslice_index_bounds_elimination_u64",
         &bv,
         "64-bit Frame subslice carving overflow-free & bounds-check-free indexing",
-        alloc,
     )
 }
 
@@ -512,7 +508,7 @@ pub fn prove_frame_slice_subslice_bounds<'a>(alloc: Alloc<'a>) -> MemoryArrayRep
 /// Causal planted-bug control: assumes the off-by-one guard `i <=u len` (with `len > 0`) instead
 /// of `i <u len` and attempts to prove `i <u len`. MUST be refuted with an exact `i == len`
 /// counterexample.
-pub fn verify_planted_oob_control<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a> {
+pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Alloc<'a> {
     const NAME: &str = "memory_and_array::planted_oob_off_by_one_u64";
 
     let mut bv = BvBuilder::new_in(alloc);
@@ -531,7 +527,7 @@ pub fn verify_planted_oob_control<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a>
 
     match prove_bv(&bv, BvOpts::default_fast(), alloc) {
         BvVerdict::Refuted(ce) => {
-            let ce_str = format_counterexample(&ce, alloc);
+            let ce_str = format_counterexample(&ce);
             let len_val = lookup_bv(&ce, "len");
             let i_val = lookup_bv(&ce, "i");
             match (len_val, i_val) {
@@ -557,7 +553,6 @@ pub fn verify_planted_oob_control<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a>
                         ce_str.as_str()
                     ),
                     Some(ce_str),
-                    alloc,
                 ),
             }
         }
@@ -566,17 +561,15 @@ pub fn verify_planted_oob_control<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a>
             MemoryArrayKind::PlantedOobControl,
             format_in!(alloc, "SOUNDNESS ERROR: planted off-by-one `i <= len` was erroneously proved"),
             None,
-            alloc,
         ),
         BvVerdict::BudgetExceeded { conflicts } => failed_report(
             NAME,
             MemoryArrayKind::PlantedOobControl,
             format_in!(alloc, "planted OOB control exceeded budget ({conflicts} conflicts)"),
             None,
-            alloc,
         ),
         BvVerdict::Refused { reason } => {
-            failed_report(NAME, MemoryArrayKind::PlantedOobControl, reason, None, alloc)
+            failed_report(NAME, MemoryArrayKind::PlantedOobControl, reason, None)
         }
     }
 }
@@ -589,11 +582,13 @@ pub fn verify_planted_oob_control<'a>(alloc: Alloc<'a>) -> MemoryArrayReport<'a>
 /// returning a structured [`MemoryArrayReport`] for each item.
 pub fn verify_memory_and_array_suite<'a>(alloc: Alloc<'a>) -> AVec<'a, MemoryArrayReport<'a>> {
     let mut reports = AVec::with_capacity_in(5, alloc);
-    reports.push(prove_mccarthy_read_over_write(alloc));
-    reports.push(prove_swap_involution_with_aliasing(alloc));
-    reports.push(prove_zip_exact_bounds_elimination(alloc));
-    reports.push(prove_frame_slice_subslice_bounds(alloc));
-    reports.push(verify_planted_oob_control(alloc));
+    with alloc = alloc {
+        reports.push(prove_mccarthy_read_over_write());
+        reports.push(prove_swap_involution_with_aliasing());
+        reports.push(prove_zip_exact_bounds_elimination());
+        reports.push(prove_frame_slice_subslice_bounds());
+        reports.push(verify_planted_oob_control());
+    }
     reports
 }
 

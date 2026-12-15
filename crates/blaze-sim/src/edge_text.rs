@@ -387,7 +387,7 @@ pub(crate) fn text_from(
     count: usize,
     sizes: &RangeInclusive<usize>,
     label: &'static str,
-    out: &mut impl Extend<char>,
+    out: &mut impl FnMut(char),
     leak: Leak,
 ) -> Option<usize> {
     let (at, len) = shape(tape, &FROM_SHAPES, FromShape::window, sizes, label)?;
@@ -395,7 +395,9 @@ pub(crate) fn text_from(
         FromShape::Empty => {}
         FromShape::Repeated => {
             let c = nth(alphabet, tape.index(count, label));
-            out.extend(core::iter::repeat_n(c, len));
+            for _ in 0..len {
+                out(c);
+            }
         }
         FromShape::Ends => {
             let first = nth(alphabet, 0);
@@ -405,7 +407,7 @@ pub(crate) fn text_from(
                     true => last,
                     false => first,
                 };
-                out.extend([c]);
+                out(c);
             }
         }
     });
@@ -496,24 +498,27 @@ pub(crate) fn name(
     tape: &Tape,
     sizes: &RangeInclusive<usize>,
     label: &'static str,
-    out: &mut impl Extend<char>,
+    out: &mut impl FnMut(char),
 ) -> Option<usize> {
     let (at, len) = shape(tape, &NAME_SHAPES, NameShape::window, sizes, label)?;
     tape.span(label, |tape| match NAME_SHAPES[at] {
-        NameShape::Dot => out.extend(['.']),
-        NameShape::DotDot => out.extend(['.', '.']),
+        NameShape::Dot => out('.'),
+        NameShape::DotDot => {
+            out('.');
+            out('.');
+        }
         NameShape::Leading(c) => {
-            out.extend([c]);
+            out(c);
             write_plain(tape, len - 1, label, out);
         }
         NameShape::Trailing(c) => {
             write_plain(tape, len - 1, label, out);
-            out.extend([c]);
+            out(c);
         }
         NameShape::Inside(c) => {
             let before = (len - 1) / 2;
             write_plain(tape, before, label, out);
-            out.extend([c]);
+            out(c);
             write_plain(tape, len - 1 - before, label, out);
         }
         NameShape::Bytes(bytes) => write_sized(tape, len, bytes, label, out),
@@ -523,9 +528,9 @@ pub(crate) fn name(
 
 /// `count` characters of [`NAME_ALPHABET`]; calm is `a`s.
 #[cfg(feature = "edge-first")]
-fn write_plain(tape: &Tape, count: usize, label: &'static str, out: &mut impl Extend<char>) {
+fn write_plain(tape: &Tape, count: usize, label: &'static str, out: &mut impl FnMut(char)) {
     for _ in 0..count {
-        out.extend([nth(NAME_ALPHABET, tape.index(NAME_ALPHABET.len(), label))]);
+        out(nth(NAME_ALPHABET, tape.index(NAME_ALPHABET.len(), label)));
     }
 }
 
@@ -540,15 +545,17 @@ fn write_sized(
     chars: usize,
     bytes: usize,
     label: &'static str,
-    out: &mut impl Extend<char>,
+    out: &mut impl FnMut(char),
 ) {
     let extra = bytes - chars;
     let four = extra / 3;
     let rest = extra % 3;
     write_plain(tape, chars - four - usize::from(rest > 0), label, out);
-    out.extend(core::iter::repeat_n(WIDE[3], four));
+    for _ in 0..four {
+        out(WIDE[3]);
+    }
     if rest > 0 {
-        out.extend([WIDE[rest]]);
+        out(WIDE[rest]);
     }
 }
 

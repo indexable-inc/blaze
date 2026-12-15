@@ -9,7 +9,7 @@
 //! The caller names each cause by its item and maps each waited task to its crate (blaze-cli,
 //! main.rs's failure printing); this file only groups, sans IO.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::key::Name;
 use crate::task::{TaskFailure, Why};
@@ -52,6 +52,23 @@ impl core::fmt::Display for NotRunError {
 /// sorted and without repeats. A cause with no waited task makes no group. `O(n log n)`
 /// for `n` failures regardless of chain depth.
 pub fn by_cause<'a>(failures: &[TaskFailure], alloc: Alloc<'a>) -> Result<AVec<'a, NotRun<'a>>, NotRunError> {
+    let sorted = with alloc = alloc { waited_pairs(failures) }?;
+    let pairs = LinearGuard::new(sorted, |v: Vec<(Cause, Name)>| v.drop_with(alloc));
+    let same_cause = |a: &(Cause, Name), b: &(Cause, Name)| a.0 == b.0;
+    let mut result = blaze_own::Vec::with_capacity_in(pairs.chunk_by(same_cause).count(), alloc);
+    for group in pairs.chunk_by(same_cause) {
+        let mut waited = blaze_own::Vec::with_capacity_in(group.len(), alloc);
+        for (_, name) in group {
+            if waited.last() != Some(name) {
+                waited.push(*name);
+            }
+        }
+        result.push(NotRun { cause: group[0].0, waited });
+    }
+    Ok(result)
+}
+
+fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunError> using alloc: Alloc<'_> {
     #[derive(Clone, Copy)]
     enum State {
         Unvisited,
@@ -60,20 +77,20 @@ pub fn by_cause<'a>(failures: &[TaskFailure], alloc: Alloc<'a>) -> Result<AVec<'
     }
 
     // (name, what it waited on), sorted by name: `None` for a failure of its own.
-    let mut on: AVec<'a, (Name, Option<Name>)> = Vec::with_capacity_in(failures.len(), alloc);
+    let mut on = LinearGuard::new(Vec::with_capacity(failures.len()), |v: Vec<(Name, Option<Name>)>| v.drop_with(alloc));
     for failure in failures {
         let waited = match failure.why {
             Why::Waited { on } => Some(on),
-            _ => None,
+            Why::NotBuilt | Why::Panicked { .. } | Why::Refused { .. } | Why::Changed => None,
         };
         on.push((failure.name, waited));
     }
     on.sort_unstable_by_key(|(name, _)| *name);
-    let mut state: AVec<'a, State> = Vec::from_elem_in(State::Unvisited, on.len(), alloc);
-    let mut path: AVec<'a, usize> = Vec::new_in(alloc);
+    let mut state = LinearGuard::new(Vec::from_elem(State::Unvisited, on.len()), |v: Vec<State>| v.drop_with(alloc));
+    let mut path = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.drop_with(alloc));
     // (cause, waited task), one a waited failure.
     let waited_count = on.iter().filter(|(_, w)| w.is_some()).count();
-    let mut pairs: AVec<'a, (Cause, Name)> = Vec::with_capacity_in(waited_count, alloc);
+    let mut pairs = LinearGuard::new(Vec::with_capacity(waited_count), |v: Vec<(Cause, Name)>| v.drop_with(alloc));
     for i in 0..on.len() {
         let (name, first) = on[i];
         let Some(mut next) = first else {
@@ -117,25 +134,7 @@ pub fn by_cause<'a>(failures: &[TaskFailure], alloc: Alloc<'a>) -> Result<AVec<'
         pairs.push((cause, name));
     }
     pairs.sort_unstable();
-    pairs.dedup();
-    let group_count = pairs
-        .iter()
-        .enumerate()
-        .filter(|&(idx, &(cause, _))| idx == 0 || pairs[idx - 1].0 != cause)
-        .count();
-    let mut groups: AVec<'a, NotRun<'a>> = Vec::with_capacity_in(group_count, alloc);
-    let mut i = 0;
-    while i < pairs.len() {
-        let cause = pairs[i].0;
-        let n = pairs[i..].iter().take_while(|(c, _)| *c == cause).count();
-        let mut waited = Vec::with_capacity_in(n, alloc);
-        for (_, name) in pairs[i..i + n].iter() {
-            waited.push(*name);
-        }
-        groups.push(NotRun { cause, waited });
-        i += n;
-    }
-    Ok(groups)
+    Ok(LinearGuard::dismiss(pairs))
 }
 
 #[cfg(test)]

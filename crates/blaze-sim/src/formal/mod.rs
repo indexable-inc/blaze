@@ -1,7 +1,7 @@
 //! Formal concurrency, linearizability, liveness, and quorum/FLP verification engines.
 //!
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` verification cores with
-//! **zero stored allocators** (`UnmanagedVec` + `BrandedAlloc` + `DropWith`), **zero `core::fmt`**,
+//! **zero stored allocators** (`CompactVec` + `Alloc` + `DropWith`), **zero `core::fmt`**,
 //! **zero integer `as` casts**, and **zero recursion** (all explorers run on explicit bounded
 //! iterative stacks):
 //!

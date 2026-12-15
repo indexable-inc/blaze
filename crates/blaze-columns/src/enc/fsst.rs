@@ -24,11 +24,11 @@
 //! byte; any other code is a corrupt column.
 
 use blaze_int::Int;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use super::bits;
 use super::plant::{self, Plant};
-use super::{EncError, put, read8};
+use super::{EncError, read8};
 
 /// The most symbols a table holds; code 255 is the escape.
 pub const MAX_SYMBOLS: usize = 255;
@@ -126,11 +126,11 @@ impl Table {
     }
 
     /// The table built from `sample` (strings, of which at most [`SAMPLE`] bytes are read).
-    pub fn build(sample: &[&[u8]], alloc: Alloc<'_>) -> Result<Table, EncError> {
+    pub fn build(sample: &[&[u8]]) -> Result<Table, EncError> using alloc: Alloc<'_> {
         let mut table = Table::empty();
-        let mut single: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(CODES, alloc)?;
-        let mut pairs: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(CODES * CODES, alloc)?;
-        let mut candidates: Vec<(u64, u8, u64), Alloc<'_>> = Vec::new_in(alloc);
+        let mut single = super::scratch::<u32>(CODES)?;
+        let mut pairs = super::scratch::<u32>(CODES * CODES)?;
+        let mut candidates = super::scratch::<(u64, u8, u64)>(0)?;
         for _ in 0..ROUNDS {
             single.clear();
             single.resize(CODES, 0);
@@ -196,10 +196,11 @@ impl Table {
             candidates.sort_unstable_by_key(|&(bytes, len, _)| (len, bytes));
             let mut kept = 0usize;
             for k in 0..candidates.len() {
-                if kept > 0 && (candidates[kept - 1].0, candidates[kept - 1].1) == (candidates[k].0, candidates[k].1) {
-                    candidates[kept - 1].2 += candidates[k].2;
+                let (bytes, len, gain) = candidates[k];
+                if kept > 0 && (candidates[kept - 1].0, candidates[kept - 1].1) == (bytes, len) {
+                    candidates[kept - 1].2 += gain;
                 } else {
-                    candidates[kept] = candidates[k];
+                    candidates[kept] = (bytes, len, gain);
                     kept += 1;
                 }
             }
@@ -216,7 +217,7 @@ impl Table {
     }
 
     /// Appends `s` cut into the table's codes.
-    pub fn encode(&self, s: &[u8], out: &mut AVec<'_, u8>) -> Result<(), EncError> {
+    pub fn encode(&self, s: &[u8], out: &mut Vec<u8>) -> Result<(), EncError> using alloc: Alloc<'_> {
         out.try_reserve(2 * s.len())?;
         let mut at = 0;
         while at < s.len() {
@@ -242,15 +243,16 @@ impl Table {
         1 + self.n + self.lens[..self.n].iter().map(|&l| usize::from(l)).sum::<usize>()
     }
 
-    /// Appends the table (see the module's layout).
-    pub fn write(&self, out: &mut AVec<'_, u8>) -> Result<(), EncError> {
-        out.try_reserve(self.size())?;
-        put(out, &[self.n.truncate_to::<u8>()])?;
-        put(out, &self.lens[..self.n])?;
+    /// Writes the table into its `self.size()` reserved bytes.
+    pub fn write(&self, out: &mut [u8]) {
+        out[0] = self.n.truncate_to::<u8>();
+        out[1..1 + self.n].copy_from_slice(&self.lens[..self.n]);
+        let mut at = 1 + self.n;
         for c in 0..self.n {
-            put(out, &self.symbols[c].to_le_bytes()[..usize::from(self.lens[c])])?;
+            let len = usize::from(self.lens[c]);
+            out[at..at + len].copy_from_slice(&self.symbols[c].to_le_bytes()[..len]);
+            at += len;
         }
-        Ok(())
     }
 }
 
@@ -266,9 +268,6 @@ impl Decoder {
     /// The table at the start of `bytes`, and the bytes it takes; `at` names its place.
     pub fn open(bytes: &[u8], at: usize) -> Result<(Decoder, usize), EncError> {
         let n = usize::from(read8(bytes, 0, "a symbol table's count")?);
-        if n > MAX_SYMBOLS {
-            return Err(EncError::Corrupt { what: "a symbol table of 256 symbols", at });
-        }
         let lens = bytes.get(1..1 + n).ok_or(EncError::Corrupt { what: "a symbol table's lengths", at })?;
         let mut decoder = Decoder { symbols: [0; 256], lens: [0; 256] };
         let mut from = 1 + n;
