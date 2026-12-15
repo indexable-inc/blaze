@@ -475,6 +475,15 @@ impl BatchWalkDriver {
 // ---------------------------------------------------------------------------
 // Adapter 2: `TieredJitDriver` (`JitScheduler` + affinity — `own_process`)
 // ---------------------------------------------------------------------------
+/// Match JitConfig::effective_reserve so the wave never spills into the
+/// scheduler's bounded, evicting speculative queue.
+pub(super) fn demand_reserve(config: JitConfig) -> usize {
+    if config.compile_workers < 2 {
+        return 0;
+    }
+    config.reserve_demand_workers.clamp(1, config.compile_workers - 1) as usize
+}
+
 /// Typed coordinator-side failure of [`TieredJitPool`].
 #[derive(Debug)]
 pub(crate) enum TieredJitError {
@@ -926,7 +935,9 @@ impl TieredJitDriver {
 
         let mut compile_inboxes = Vec::with_capacity_in(compile_want, shared);
         for _ in 0..compile_want {
-            compile_inboxes.push(pool_queue("blaze code_pool: Tier-0 inbox", inbox_cap, shared));
+            // One outstanding ticket per scheduler slot. Keep every other
+            // speculative job promotable on the coordinator until handoff.
+            compile_inboxes.push(pool_queue("blaze code_pool: Tier-0 inbox", NonZeroUsize::MIN, shared));
         }
         let mut tier_up_inboxes = Vec::with_capacity_in(tier_up_want, shared);
         for _ in 0..tier_up_want {

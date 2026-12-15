@@ -20,6 +20,7 @@ pub(crate) mod failure;
 pub(crate) mod permit;
 pub(crate) mod procs;
 pub(crate) mod progress;
+mod reachable_wave;
 pub(crate) mod sched;
 pub(crate) mod telemetry;
 pub(crate) mod worker;
@@ -45,6 +46,7 @@ pub(crate) use telemetry::{
     active_telemetry_snapshot, enter_active_phase, format_heartbeat_line,
     format_profile_phase_line,
 };
+pub(crate) use reachable_wave::{Locality, ReachableEdges, ReachableRoots, ReachableWave};
 pub(crate) use sched::{
     BatchWalkBegin, BatchWalkConfig, BatchWalkDriver, BatchWalkHost, CachedLirTierDriver,
     CachedLirTierPool, INTERACTIVE_HAND_WAIT, MAX_QUEUED_PER_WORKER, MAX_WORKERS, MultiSuiteConfig,
