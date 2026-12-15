@@ -10360,7 +10360,7 @@ fn entry_tasks<'f>(
     let mut cold = Vec::new_in(frame);
     let mut views = Vec::new_in(heap.alloc());
     for &(one, record) in &eager_files {
-        let cuts = crate::engine_plan_cfg::file_cuts(one, heap.alloc());
+        let cuts = crate::engine_plan_cfg::file_cuts(one, reach_ref.cfg_set(), heap.alloc());
         for part in record.parts.iter() {
             if !matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_))) {
                 continue;
@@ -10376,7 +10376,7 @@ fn entry_tasks<'f>(
             };
             let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
             // This file has an eager rank. Like plan_views, emit no row when all views cut it.
-            reach_ref.views_into(one.name, cut, &mut views);
+            reach_ref.views_into(one.name, cuts.as_ref(), cut, &mut views);
             for at in 0..views.len() {
                 let view = <blaze_drive::view::Production as blaze_drive::view::ViewPlan>::view_of(&views, at);
                 names.push(blaze_drive::view::at_view(part.name, view));
@@ -10601,9 +10601,15 @@ impl ScopeIndex {
             .map_err(|_| CliError::Text { what: "could not allocate workspace scopes for the check schedule" })?;
         let count = CrateGraph::len(list);
         let member = |c| list.member(c) && scoped.is_none_or(|s| s.allows(c));
+        let mut walk_cfg = crate::engine_plan_cfg::PlanCfgSet::new();
         let mut roots = Vec::new_in(frame);
         for c in (0..count).filter(|&c| member(c)) {
-            roots.push((crate::engine_body_plan::root_file(list, c), u32::try_from(c).map_err(|_| scope_overflow())?));
+            let cfg_id = walk_cfg.intern_unit(list, c);
+            roots.push((
+                crate::engine_body_plan::root_file(list, c),
+                cfg_id.0,
+                u32::try_from(c).map_err(|_| scope_overflow())?,
+            ));
         }
         roots.sort_unstable();
         let mut found_by_root = Vec::new_in(frame);
@@ -10623,16 +10629,18 @@ impl ScopeIndex {
         }
         by_path.sort_unstable();
 
-        // One walk per distinct root. A missing outline leaves that walk
-        // unproved, so it cannot release work ahead of Names.
+        // One cfg-aware walk per distinct `(root, PlanCfgId)` so cfg-cut `mod` children skipped at
+        // plan time are never treated as unoutlined.
+        let walk_cuts = crate::engine_plan_cfg::PlanCuts::of(outlined, &walk_cfg, alloc);
         let mut pairs = Vec::new_in(frame);
         let mut complete = true;
-        for owners in roots.chunk_by(|a, b| a.0 == b.0) {
+        for owners in roots.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
             let root = owners[0].0;
+            let cfg_id = crate::engine_plan_cfg::PlanCfgId(owners[0].1);
             let start = found_by_root.partition_point(|edge| edge.unit < root);
             let rest = &found_by_root[start..];
             let extra = &rest[..rest.partition_point(|edge| edge.unit == root)];
-            let reached = match crate::engine_body_plan::reached_with_found(outlined, root, extra, alloc) {
+            let reached = match crate::engine_body_plan::reached_under(outlined, &walk_cuts, root, cfg_id, extra, alloc) {
                 Ok(reached) => reached,
                 Err(missing) => {
                     // A missing subtree could share any other unit's files.
@@ -10654,7 +10662,7 @@ impl ScopeIndex {
                 if !paths.insert(path) { continue; }
                 let from = by_path.partition_point(|&(p, _)| p < path);
                 for &(_, sibling) in by_path[from..].iter().take_while(|row| row.0 == path) {
-                    for &(_, c) in owners {
+                    for &(_, _, c) in owners {
                         pairs.push((sibling, c));
                     }
                 }
@@ -11873,7 +11881,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     for (outline, probe, root, external) in news.iter().copied() {
         let copy = outline_copy(outline, alloc)?;
         if let Ok(record) = &copy.made {
-            wants(&record.parts, &record.paths, &record.path_bytes, Some(root), external, None, &mut seen_rust, &mut seen_data, &mut wave, &mut pending_data, &scratch)?;
+            wants(&record.parts, &record.paths, &record.path_bytes, Some(root), external, None, None, &mut seen_rust, &mut seen_data, &mut wave, &mut pending_data, &scratch)?;
         }
         let flags = (if probe.2 { PLACE_MODULE } else { 0 }) | (if external { PLACE_EXTERNAL } else { 0 });
         new_places.insert(copy.name, (FilePlace { unit: root, edition: copy.edition, flags }, probes.len()));
@@ -11900,7 +11908,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
         for want in wave.iter() {
             let (one, probed) = outline_one(cx, rq.root, &rq.handles.stamps, want, None, rq.handles.plants.lints, alloc).map_err(|stopped| stopped.of(want))?;
             if let Ok(record) = &one.made {
-                wants(&record.parts, &record.paths, &record.path_bytes, Some(want.root), want.external, None, &mut seen_rust, &mut seen_data, &mut next, &mut pending_data, &scratch)?;
+                wants(&record.parts, &record.paths, &record.path_bytes, Some(want.root), want.external, None, None, &mut seen_rust, &mut seen_data, &mut next, &mut pending_data, &scratch)?;
             }
             let flags = (if want.module { PLACE_MODULE } else { 0 }) | (if want.external { PLACE_EXTERNAL } else { 0 });
             let place = FilePlace { unit: want.root, edition: want.edition, flags };
@@ -16130,7 +16138,7 @@ fn plan<'h, 'm>(
         let is_scoped = scoped.is_some() || (names.is_none() && laid.selected_members.is_some());
         let only_roots = is_scoped.then_some(&selected_roots);
         for (_, made) in laid.members.iter() {
-            wants(&made.parts, &made.paths, &made.path_bytes, None, false, only_roots, &mut seen_rust, &mut seen_data, &mut wave, &mut pending_data, &scratch)?;
+            wants(&made.parts, &made.paths, &made.path_bytes, None, false, only_roots, None, &mut seen_rust, &mut seen_data, &mut wave, &mut pending_data, &scratch)?;
         }
     }
     if let Some(names) = names {
@@ -16213,6 +16221,20 @@ fn plan<'h, 'm>(
             }
         }
     }
+    // Plan-time full-cfg pruning: deduplicate active member units' cfg profiles from `CrateList`
+    // so `wants()` skips outlining `#[cfg]`-cut `mod` children (e.g. 459/462 inactive arch/feature
+    // files in `linux-raw-sys`) whenever EVERY active member unit cuts the `mod` (100% sound even
+    // when two roots share a submodule file; external / skipped-target files stay cfg-blind).
+    let plan_cfg: Option<crate::engine_plan_cfg::PlanCfgSet> = names.and_then(|n| {
+        let list = n.list();
+        let mut set = crate::engine_plan_cfg::PlanCfgSet::new();
+        for r in 0..blaze_world::crate_list::CrateGraph::len(list) {
+            if list.member(r) && scoped.is_none_or(|s| s.allows(r)) {
+                set.intern_unit(list, r);
+            }
+        }
+        (!set.is_empty()).then_some(set)
+    });
     let only_found = (scoped.is_some() || (names.is_none() && laid.is_some_and(|l| l.selected_members.is_some()))).then_some(&allowed_found_units);
     let mut outlined: SVec<'h, Outlined<'h>> = SVec::new_in(alloc);
     // The found files' wants once the roots' walk is done (above): a file it reached is not one.
@@ -16455,10 +16477,23 @@ fn plan<'h, 'm>(
                     }
                     // A refused want stops the plan once every handle is joined (a `?` here left
                     // the rest of `handles` unjoined).
-                    if let Ok(record) = &one.made
-                        && let Err(error) = wants(&record.parts, &record.paths, &record.path_bytes, Some(want.root), want.external, None, &mut seen_rust, &mut seen_data, &mut next, &mut pending_data, &scratch)
-                    {
-                        keep_first(&mut stopped, error);
+                    if let Ok(record) = &one.made {
+                        let has_mod_child = record.parts.iter().any(|part| {
+                            matches!(part.locate, Locate::File { edition } if !crate::data_include::is_data(edition))
+                        });
+                        let cut_erased = blaze_own::Erased::new(&scratch);
+                        let file_cut = if has_mod_child
+                            && !want.external
+                            && !skipped_roots.contains(&want.root)
+                            && let Some(cfg_set) = plan_cfg.as_ref()
+                        {
+                            crate::engine_plan_cfg::file_cuts(&one, cfg_set, cut_erased.handle())
+                        } else {
+                            None
+                        };
+                        if let Err(error) = wants(&record.parts, &record.paths, &record.path_bytes, Some(want.root), want.external, None, file_cut.as_ref(), &mut seen_rust, &mut seen_data, &mut next, &mut pending_data, &scratch) {
+                            keep_first(&mut stopped, error);
+                        }
                     }
                     let flags = (if want.module { PLACE_MODULE } else { 0 }) | want.found | (if want.external { PLACE_EXTERNAL } else { 0 });
                     places.push((want.name, blaze_engine::pages::FilePlace { unit: want.root, edition: want.edition, flags }));
@@ -16798,12 +16833,18 @@ fn wants<'w>(
     root: Option<Name>,
     external: bool,
     only_roots: Option<&blaze_own::BTreeSet<Name, &'w Frame>>,
+    cuts: Option<&crate::engine_plan_cfg::FileCuts<'_>>,
     seen_rust: &mut blaze_own::BTreeSet<Name, &'w Frame>,
     seen_data: &mut blaze_own::BTreeSet<Name, &'w Frame>,
     rust_into: &mut Vec<Want<'w>, &'w Frame>,
     data_into: &mut Vec<Want<'w>, &'w Frame>,
     scratch: &'w Frame,
 ) -> Result<(), CliError> {
+    if let Some(c) = cuts
+        && c.cuts_all(c.own)
+    {
+        return Ok(());
+    }
     // Record order is not guaranteed. A stable sort preserves the first path
     // for duplicate names while avoiding a fresh scan for each file part.
     let mut sorted = Vec::new_in(scratch);
@@ -16820,6 +16861,12 @@ fn wants<'w>(
             continue;
         }
         let is_data = crate::data_include::is_data(edition);
+        if !is_data
+            && let Some(c) = cuts
+            && c.cuts_all(c.of(part.place))
+        {
+            continue;
+        }
         if is_data {
             if seen_rust.contains(&part.name) || !seen_data.insert(part.name) {
                 continue;

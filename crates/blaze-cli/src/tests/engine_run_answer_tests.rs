@@ -303,10 +303,10 @@ fn a_second_command_reads_the_stored_answers_reads_in_place_by_need() {
         let graph = store.get(cx, at).expect("the store reads").expect("the unit graph is stored");
         let blaze_drive::record::Stored::Whole(view) = blaze_drive::record::open(graph.bytes).expect("the unit graph's record reads") else { panic!("a whole unit graph record") };
         let list = crate::graph_payload::sections(view.payload).expect("its sections").crates().expect("its crate list reads").expect("the checkout has crates");
-        let units = crate::run_ids::unit_roots(&list, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+        let (units, cfg_set) = crate::run_ids::unit_roots(&list, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
         let tools: [Tool; blaze_drive::key::KINDS] = core::array::from_fn(|at| Tool(ContentId([at as u8; 32])));
         let mut answer = EngineAnswer::new(&rows, &stored, store);
-        let walk = workspace_of(cx, &mut answer, TOOL, &units, None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+        let walk = crate::run_ids::workspace_of_scoped(cx, &mut answer, TOOL, &units, Some(&cfg_set), crate::run_ids::WalkFrom::Workspace, None, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
         let item_of = |check: Name| walk.bodies.iter().find(|body| body.check == check).map(|body| body.item).expect("the body is walked");
         let (good_item, bad_item) = (item_of(good), item_of(bad));
         let erased = blaze_own::Erased::new(cx.frame());
@@ -378,7 +378,7 @@ fn asked_with_units<R>(io: &Io, f: impl FnOnce(&bstd::Cx, &mut EngineAnswer<'_, 
         let graph = store.get(cx, kept.records[&Name::unit_graph()]).expect("the store reads").expect("the unit graph is stored");
         let blaze_drive::record::Stored::Whole(view) = blaze_drive::record::open(graph.bytes).expect("the unit graph's record reads") else { panic!("a whole unit graph record") };
         let list = crate::graph_payload::sections(view.payload).expect("its sections").crates().expect("its crate list reads").expect("the checkout has crates");
-        let roots = crate::run_ids::unit_roots(&list, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
+        let (roots, _) = crate::run_ids::unit_roots(&list, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("{e}"));
         let tests = (0..blaze_world::crate_list::CrateGraph::len(&list)).filter(|&at| list.member(at)).map(|at| list.test(at));
         let units: std::vec::Vec<(UnitRoot, bool)> = roots.iter().copied().zip(tests).collect();
         let mut answer = EngineAnswer::new(&kept.answer, &kept, store);

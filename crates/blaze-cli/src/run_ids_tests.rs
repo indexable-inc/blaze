@@ -500,6 +500,7 @@ fn a_locked_crate_on_a_workspace_crate_is_keyed_and_moves_with_it() {
         None,
         &tools,
         &[],
+        None,
         WalkFrom::UnitRoots,
         &mut ans_after,
         &d_before,
@@ -1088,7 +1089,8 @@ const BIN: u8 = 0x43;
 
 fn unit(byte: u8, root: Name) -> UnitRoot {
     let key = CrateItemKey(ContentId([byte; 32]));
-    UnitRoot { root, view: unit_view(byte), prefix: key.prefix(), test_atom: blaze_expand::Tri::of(byte == LIB_TEST) }
+    let test_atom = blaze_expand::Tri::of(byte == LIB_TEST);
+    UnitRoot { root, view: unit_view(byte), prefix: key.prefix(), test_atom, cfg: crate::engine_plan_cfg::PlanCfgId::of_test_tri(test_atom) }
 }
 
 /// The view of the unit `byte` (blaze-drive view.rs `ViewKey::of_member`: its own root, the
@@ -1643,7 +1645,7 @@ fn target_and_macro_side_member_units_get_distinct_views_and_walk_without_clash(
     let list = bstd::test::expect_ok(CrateList::open(&encoded));
 
     // 1. All five member units receive strictly distinct ViewKeys via `unit_roots` -> `unit_view`.
-    let roots = bstd::test::expect_ok(unit_roots(&list, alloc));
+    let (roots, _) = bstd::test::expect_ok(unit_roots(&list, alloc));
     assert_eq!(roots.len(), 5);
     let [u_target, u_macro, u_test, u_dup0, u_dup1] = [roots[0], roots[1], roots[2], roots[3], roots[4]];
     assert_ne!(u_target.view, u_macro.view, "Target and Macro side units sharing (root, name, test) must have distinct ViewKeys");
@@ -1930,6 +1932,7 @@ fn sharded_single_large_crate_one_edit_writes_one_shard_and_zero_unchanged_mount
         view: ViewKey::of_member(blaze_drive::view::MemberView::simple(&[APP], b"big", false)),
         prefix: [APP; 8],
         test_atom: blaze_expand::Tri::No,
+        cfg: crate::engine_plan_cfg::PlanCfgId::TEST_NO,
     };
 
     let base_ids = bstd::test::expect_ok(RunIds::new_with_page_bits(
@@ -1961,7 +1964,7 @@ fn sharded_single_large_crate_one_edit_writes_one_shard_and_zero_unchanged_mount
     let oracle = ShardedTestOracle { changed: &changed, page_bits, unit_graph_unchanged: true };
 
     let delta_ids = bstd::test::expect_ok(RunIds::build_sharded_delta(
-        &cx, tc, &crates, None, &tools, &[unit], WalkFrom::Workspace, &mut ans, &prev_ids, &oracle, Some(&snap), Most::USUAL, blaze_own::testing::bump(),
+        &cx, tc, &crates, None, &tools, &[unit], None, WalkFrom::Workspace, &mut ans, &prev_ids, &oracle, Some(&snap), Most::USUAL, blaze_own::testing::bump(),
     ));
     assert_eq!(ans.body_reads.get(), 1, "only the 1 edited BodyCheck is queried");
     assert_eq!(delta_ids.dirty_shard_count(), 1, "1-body edit marks EXACTLY 1 radix shard dirty");
@@ -2021,6 +2024,7 @@ fn sharded_delta_decouples_unit_graph_change_without_remounting_workspace_shards
         view: ViewKey::of_member(blaze_drive::view::MemberView::simple(&[APP], b"big", false)),
         prefix: [APP; 8],
         test_atom: blaze_expand::Tri::No,
+        cfg: crate::engine_plan_cfg::PlanCfgId::TEST_NO,
     };
 
     let base_crates = table([1; 32]);
@@ -2042,7 +2046,7 @@ fn sharded_delta_decouples_unit_graph_change_without_remounting_workspace_shards
     let oracle = ShardedTestOracle { changed: &[], page_bits, unit_graph_unchanged: false };
     ans.body_reads.set(0);
     let delta_ids = bstd::test::expect_ok(RunIds::build_sharded_delta(
-        &cx, tc, &moved_crates, None, &tools, &[unit], WalkFrom::Workspace, &mut ans, &prev_ids, &oracle, Some(&snap), Most::USUAL, blaze_own::testing::bump(),
+        &cx, tc, &moved_crates, None, &tools, &[unit], None, WalkFrom::Workspace, &mut ans, &prev_ids, &oracle, Some(&snap), Most::USUAL, blaze_own::testing::bump(),
     ));
     assert_eq!(ans.body_reads.get(), 0, "0 workspace BodyChecks queried");
     assert_eq!(prev_ids.mounted_shard_count(), 0, "0 workspace shards mounted when UnitGraph changed");
@@ -2182,6 +2186,7 @@ fn sharded_run_ids_reused_shards_survive_liveness_reached_gc() {
         view: ViewKey::of_member(blaze_drive::view::MemberView::simple(&[APP], b"big", false)),
         prefix: [APP; 8],
         test_atom: blaze_expand::Tri::No,
+        cfg: crate::engine_plan_cfg::PlanCfgId::TEST_NO,
     };
 
     // 1. Put v1 sharded RunIds + commit + root via `keep_program` (today.tables[0]).
@@ -2218,7 +2223,7 @@ fn sharded_run_ids_reused_shards_survive_liveness_reached_gc() {
     let changed = [edited];
     let oracle = ShardedTestOracle { changed: &changed, page_bits, unit_graph_unchanged: true };
     let v2 = bstd::test::expect_ok(RunIds::build_sharded_delta(
-        &cx, tc, &crates, None, &tools, &[unit], WalkFrom::Workspace, &mut ans, &prev, &oracle, Some(&snap1), Most::USUAL, blaze_own::testing::bump(),
+        &cx, tc, &crates, None, &tools, &[unit], None, WalkFrom::Workspace, &mut ans, &prev, &oracle, Some(&snap1), Most::USUAL, blaze_own::testing::bump(),
     ));
     assert_eq!(v2.dirty_shard_count(), 1);
     let cert2 = Key(ContentId([0x61; 32]));

@@ -936,16 +936,17 @@ pub(crate) struct UnitRoot {
     pub(crate) view: ViewKey,
     pub(crate) prefix: [u8; 8],
     pub(crate) test_atom: blaze_expand::Tri,
+    pub(crate) cfg: crate::engine_plan_cfg::PlanCfgId,
 }
 
 impl UnitRoot {
-    fn sort_key(&self) -> (Name, ViewKey, [u8; 8], u8) {
+    fn sort_key(&self) -> (Name, ViewKey, [u8; 8], u8, u16) {
         let atom = match self.test_atom {
             blaze_expand::Tri::No => 0,
             blaze_expand::Tri::Yes => 1,
             blaze_expand::Tri::Unknown => 2,
         };
-        (self.root, self.view, self.prefix, atom)
+        (self.root, self.view, self.prefix, atom, self.cfg.0)
     }
 }
 
@@ -965,8 +966,13 @@ impl PartialOrd for UnitRoot {
 /// list's order, in `alloc`. When `scoped` is `Some`, only active member units in that closure
 /// are returned. A member whose root is not a checkout path (`/0/...`) is refused by name
 /// ([`RunIdsError::UnitRootOutside`]), never given another file.
-pub(crate) fn unit_roots_scoped<'n, 'a>(list: &CrateList<'n>, scoped: Option<&crate::engine_check::ScopedUnits>, alloc: Alloc<'a>) -> Result<AVec<'a, UnitRoot>, RunIdsError<'n>> {
+pub(crate) fn unit_roots_scoped<'n, 'a>(
+    list: &CrateList<'n>,
+    scoped: Option<&crate::engine_check::ScopedUnits>,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, UnitRoot>, crate::engine_plan_cfg::PlanCfgSet), RunIdsError<'n>> {
     let mut units: AVec<'a, UnitRoot> = Vec::new_in(alloc);
+    let mut cfg_set = crate::engine_plan_cfg::PlanCfgSet::new();
     for at in 0..CrateGraph::len(list) {
         if !list.member(at) || scoped.is_some_and(|s| !s.allows(at)) {
             continue;
@@ -974,18 +980,20 @@ pub(crate) fn unit_roots_scoped<'n, 'a>(list: &CrateList<'n>, scoped: Option<&cr
         let root = list.root(at);
         let Some(path) = root.strip_prefix("/0/") else { return Err(RunIdsError::UnitRootOutside { krate: CrateGraph::name(list, at), root }) };
         let key = list.key(at);
+        let cfg = cfg_set.intern_unit(list, at);
         units.push(UnitRoot {
             root: Name::file(path.as_bytes()),
             view: crate::engine_body_plan::unit_view(list, at),
             prefix: key.prefix(),
             test_atom: crate::engine_plan_cfg::test_atom(list, at),
+            cfg,
         });
     }
-    Ok(units)
+    Ok((units, cfg_set))
 }
 
 /// Every member unit of `list` (whole workspace).
-pub(crate) fn unit_roots<'n, 'a>(list: &CrateList<'n>, alloc: Alloc<'a>) -> Result<AVec<'a, UnitRoot>, RunIdsError<'n>> {
+pub(crate) fn unit_roots<'n, 'a>(list: &CrateList<'n>, alloc: Alloc<'a>) -> Result<(AVec<'a, UnitRoot>, crate::engine_plan_cfg::PlanCfgSet), RunIdsError<'n>> {
     unit_roots_scoped(list, None, alloc)
 }
 
@@ -1098,6 +1106,7 @@ fn views_of_for<'a>(edges: &[Edge], units: &[UnitRoot], from: WalkFrom, alloc: A
 /// reaches the file, any reaching unit does not cut the body, or any outline payload is missing.
 struct CutCache<'a> {
     alloc: Alloc<'a>,
+    cfg_set: crate::engine_plan_cfg::PlanCfgSet,
     /// Sorted `(child, parent)` for `Edge::Part` where `parent` is `FileItems` and `child` is
     /// `BodyCheck` or `FileItems`.
     parents: AVec<'a, (Name, Name)>,
@@ -1115,7 +1124,7 @@ struct FileCutInfo<'a> {
 }
 
 impl<'a> CutCache<'a> {
-    fn new(edges: &[Edge], alloc: Alloc<'a>) -> Self {
+    fn new(edges: &[Edge], cfg_set: Option<&crate::engine_plan_cfg::PlanCfgSet>, alloc: Alloc<'a>) -> Self {
         let mut parents: AVec<'a, (Name, Name)> = Vec::new_in(alloc);
         for edge in edges.iter().copied() {
             if let Edge::Part { parent, child } = edge
@@ -1127,7 +1136,8 @@ impl<'a> CutCache<'a> {
         }
         parents.sort_unstable();
         parents.dedup();
-        CutCache { alloc, parents, files: Vec::new_in(alloc) }
+        let cfg_set = cfg_set.cloned().unwrap_or_else(crate::engine_plan_cfg::PlanCfgSet::test_only);
+        CutCache { alloc, cfg_set, parents, files: Vec::new_in(alloc) }
     }
 
     fn parents_of(&self, child: Name) -> impl Iterator<Item = Name> + '_ {
@@ -1145,6 +1155,7 @@ impl<'a> CutCache<'a> {
             return Ok(idx);
         }
         let alloc = self.alloc;
+        let cfg_set = &self.cfg_set;
         let mut body_places: AVec<'a, (Name, u32)> = Vec::new_in(alloc);
         let mut file_parts: AVec<'a, (Name, u32)> = Vec::new_in(alloc);
         let mut cuts: Option<crate::engine_plan_cfg::FileCuts<'a>> = None;
@@ -1159,7 +1170,7 @@ impl<'a> CutCache<'a> {
                 },
                 Seen::Payload(bytes) => {
                     if let Ok(view) = blaze_surface::FileItemsView::read(bytes) {
-                        cuts = Some(crate::engine_plan_cfg::cuts_of_view(file, &view, blaze_expand::Edition::E2024, alloc));
+                        cuts = Some(crate::engine_plan_cfg::cuts_of_view(file, &view, blaze_expand::Edition::E2024, cfg_set, alloc));
                     }
                 }
             }
@@ -1181,7 +1192,7 @@ impl<'a> CutCache<'a> {
         &mut self,
         opener: &mut O,
         root: Name,
-        test_atom: blaze_expand::Tri,
+        profile: crate::engine_plan_cfg::PlanCfgId,
         target: Name,
         ancestors: &[Name],
     ) -> Result<bool, O::Error> {
@@ -1194,7 +1205,7 @@ impl<'a> CutCache<'a> {
             seen.insert_shift(slot, cur);
             let idx = self.load_with(cur, opener)?;
             let Some(info) = self.files.get(idx) else { continue };
-            if info.cuts.as_ref().is_some_and(|c| c.own.cuts(test_atom)) {
+            if info.cuts.as_ref().is_some_and(|c| c.own_cuts(profile)) {
                 continue;
             }
             if cur == target {
@@ -1203,7 +1214,7 @@ impl<'a> CutCache<'a> {
             outgoing.clear();
             for &(child, place) in info.file_parts.iter() {
                 if ancestors.binary_search(&child).is_ok()
-                    && !info.cuts.as_ref().is_some_and(|c| c.of(place).cuts(test_atom))
+                    && !info.cuts.as_ref().is_some_and(|c| c.cuts(c.of(place), profile))
                 {
                     outgoing.push((child, place));
                 }
@@ -1213,6 +1224,98 @@ impl<'a> CutCache<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// Verifies whether a missing `FileItems` child `missing` was legitimately pruned at plan time
+    /// (`engine_check::plan` + `wants`) because every reaching unit in `units` cuts its `mod` edge.
+    fn is_file_cut_by_all_reachers_with<O: CutFileOpener>(
+        &mut self,
+        opener: &mut O,
+        units: &[UnitRoot],
+        missing: Name,
+    ) -> Result<bool, O::Error> {
+        if units.is_empty() || missing.kind != Kind::FileItems {
+            return Ok(false);
+        }
+        let mut file_parents: AVec<'a, Name> = Vec::new_in(self.alloc);
+        for parent in self.parents_of(missing) {
+            if parent.kind == Kind::FileItems {
+                file_parents.push(parent);
+            }
+        }
+        if file_parents.is_empty() {
+            return Ok(false);
+        }
+        let mut edge_cuts: AVec<'a, crate::engine_plan_cfg::Cut> = Vec::new_in(self.alloc);
+        let mut ancestors: AVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut queue: AVec<'a, Name> = Vec::new_in(self.alloc);
+        for parent in file_parents.iter().copied() {
+            let parent_idx = self.load_with(parent, opener)?;
+            edge_cuts.clear();
+            {
+                let Some(info) = self.files.get(parent_idx) else { return Ok(false) };
+                let Some(cuts) = info.cuts.as_ref() else { return Ok(false) };
+                let from = info.file_parts.partition_point(|&(n, _)| n < missing);
+                let to = info.file_parts.partition_point(|&(n, _)| n <= missing);
+                for &(_, place) in info.file_parts.get(from..to).unwrap_or(&[]) {
+                    edge_cuts.push(cuts.of(place));
+                }
+                if edge_cuts.is_empty() {
+                    return Ok(false);
+                }
+                if !cuts.any_cuts(cuts.own) && edge_cuts.iter().any(|&c| !cuts.any_cuts(c)) {
+                    return Ok(false);
+                }
+            }
+            ancestors.clear();
+            queue.clear();
+            queue.push(parent);
+            while let Some(cur) = queue.pop() {
+                let Err(slot) = ancestors.binary_search(&cur) else { continue };
+                ancestors.insert_shift(slot, cur);
+                for grand in self.parents_of(cur) {
+                    if grand.kind == Kind::FileItems {
+                        queue.push(grand);
+                    }
+                }
+            }
+            for unit in units.iter().copied() {
+                if ancestors.binary_search(&unit.root).is_err() {
+                    continue;
+                }
+                if !self.unit_reaches_with(opener, unit.root, unit.cfg, parent, &ancestors)? {
+                    continue;
+                }
+                let Some(cuts) = self.files.get(parent_idx).and_then(|info| info.cuts.as_ref()) else {
+                    return Ok(false);
+                };
+                if !cuts.own_cuts(unit.cfg) && edge_cuts.iter().any(|&c| !cuts.cuts(c, unit.cfg)) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn is_file_cut_by_all_reachers(
+        &mut self,
+        cx: &Cx,
+        answer: &mut dyn Answer,
+        units: &[UnitRoot],
+        missing: Name,
+    ) -> Result<bool, RunIdsError<'static>> {
+        let mut opener = AnswerCutOpener { cx, answer };
+        self.is_file_cut_by_all_reachers_with(&mut opener, units, missing)
+    }
+
+    fn is_file_cut_by_all_reachers_sync(
+        &mut self,
+        answer: &dyn SyncAnswer,
+        units: &[UnitRoot],
+        missing: Name,
+    ) -> Result<bool, RunIdsError<'static>> {
+        let mut opener = SyncAnswerCutOpener { answer };
+        self.is_file_cut_by_all_reachers_with(&mut opener, units, missing).map_err(SyncWalkError::into_run_ids)
     }
 
     fn is_body_cut_by_all_reachers_with<O: CutFileOpener>(
@@ -1243,13 +1346,13 @@ impl<'a> CutCache<'a> {
                 for &(_, place) in info.body_places.get(from..to).unwrap_or(&[]) {
                     body_cuts.push(cuts.of(place));
                 }
-            }
-            if body_cuts.is_empty() {
-                return Ok(false);
-            }
-            // Fast reject: an entry whose cut holds under all `Tri` values is never plan-time cut.
-            if body_cuts.iter().any(|c| !c.cuts(blaze_expand::Tri::No) && !c.cuts(blaze_expand::Tri::Yes) && !c.cuts(blaze_expand::Tri::Unknown)) {
-                return Ok(false);
+                if body_cuts.is_empty() {
+                    return Ok(false);
+                }
+                // Fast reject: an entry whose cut holds under all profiles is never plan-time cut.
+                if body_cuts.iter().any(|&c| !cuts.any_cuts(c)) {
+                    return Ok(false);
+                }
             }
             ancestors.clear();
             queue.clear();
@@ -1268,11 +1371,14 @@ impl<'a> CutCache<'a> {
                 if ancestors.binary_search(&unit.root).is_err() {
                     continue;
                 }
-                if !self.unit_reaches_with(opener, unit.root, unit.test_atom, file, &ancestors)? {
+                if !self.unit_reaches_with(opener, unit.root, unit.cfg, file, &ancestors)? {
                     continue;
                 }
                 any_reached = true;
-                if body_cuts.iter().any(|c| !c.cuts(unit.test_atom)) {
+                let Some(cuts) = self.files.get(file_idx).and_then(|info| info.cuts.as_ref()) else {
+                    return Ok(false);
+                };
+                if body_cuts.iter().any(|&c| !cuts.cuts(c, unit.cfg)) {
                     return Ok(false);
                 }
             }
@@ -1408,16 +1514,26 @@ pub(crate) enum WalkFrom {
 }
 
 pub(crate) fn workspace_of<'a>(cx: &Cx, answer: &mut dyn Answer, tool: Tool, units: &[UnitRoot], previous: Option<&RunIds<'_>>, alloc: Alloc<'a>) -> Result<Walked<'a>, RunIdsError<'static>> {
-    workspace_of_scoped(cx, answer, tool, units, WalkFrom::Workspace, previous, alloc)
+    workspace_of_scoped(cx, answer, tool, units, None, WalkFrom::Workspace, previous, alloc)
 }
 
-pub(crate) fn workspace_of_scoped<'a>(cx: &Cx, answer: &mut dyn Answer, tool: Tool, units: &[UnitRoot], from: WalkFrom, previous: Option<&RunIds<'_>>, alloc: Alloc<'a>) -> Result<Walked<'a>, RunIdsError<'static>> {
+pub(crate) fn workspace_of_scoped<'a>(
+    cx: &Cx,
+    answer: &mut dyn Answer,
+    tool: Tool,
+    units: &[UnitRoot],
+    cfg_set: Option<&crate::engine_plan_cfg::PlanCfgSet>,
+    from: WalkFrom,
+    previous: Option<&RunIds<'_>>,
+    alloc: Alloc<'a>,
+) -> Result<Walked<'a>, RunIdsError<'static>> {
     let _cx = cx.span("run ids: the workspace bodies of the answer");
     let mut edges: AVec<'a, Edge> = Vec::new_in(alloc);
     let mut visited: AVec<'a, Name> = Vec::new_in(alloc);
     let mut frontier: AVec<'a, Name> = Vec::new_in(alloc);
     let mut next: AVec<'a, Name> = Vec::new_in(alloc);
     let mut checks: AVec<'a, Name> = Vec::new_in(alloc);
+    let mut missing_files: AVec<'a, Name> = Vec::new_in(alloc);
     match from {
         WalkFrom::Workspace => frontier.push(Name::units()),
         WalkFrom::UnitRoots => frontier.extend(units.iter().map(|unit| unit.root)),
@@ -1434,6 +1550,7 @@ pub(crate) fn workspace_of_scoped<'a>(cx: &Cx, answer: &mut dyn Answer, tool: To
             return Err(RunIdsError::TooManyWalked { most: MOST_WALKED });
         }
         for parent in frontier.iter().copied() {
+            let walked_at = edges.len();
             edges.push(Edge::Walked(parent));
             // A record that lists itself as a part is the walked mark again (one row), never a
             // part: a `Units` that named itself would loop, and `visited` already holds it.
@@ -1459,9 +1576,15 @@ pub(crate) fn workspace_of_scoped<'a>(cx: &Cx, answer: &mut dyn Answer, tool: To
                 Ok(())
             })?;
             if !known {
-                let Some(children) = previous.and_then(|p| p.children(parent)) else { return Err(RunIdsError::NotWalked { name: parent }) };
-                for name in children {
-                    child(name, &mut edges);
+                if let Some(children) = previous.and_then(|p| p.children(parent)) {
+                    for name in children {
+                        child(name, &mut edges);
+                    }
+                } else if parent.kind == Kind::FileItems {
+                    edges.truncate(walked_at);
+                    missing_files.push(parent);
+                } else {
+                    return Err(RunIdsError::NotWalked { name: parent });
                 }
             }
         }
@@ -1475,11 +1598,22 @@ pub(crate) fn workspace_of_scoped<'a>(cx: &Cx, answer: &mut dyn Answer, tool: To
     checks.sort_unstable();
     checks.dedup();
 
+    // Verify any unoutlined `FileItems` child was plan-time cfg-cut by every reaching unit;
+    // fail closed (`NotWalked`) if genuinely missing.
+    let mut cut_cache: Option<CutCache<'a>> = None;
+    for missing in missing_files.iter().copied() {
+        if !cut_cache
+            .get_or_insert_with(|| CutCache::new(&edges, cfg_set, alloc))
+            .is_file_cut_by_all_reachers(cx, answer, units, missing)?
+        {
+            return Err(RunIdsError::NotWalked { name: missing });
+        }
+    }
+
     // Each check's rows: its payload's keys, or `previous`'s rows of it.
     let mut bodies: AVec<'a, WorkspaceBody> = Vec::new_in(alloc);
     let mut facts: AVec<'a, (ContentId, Checked)> = Vec::new_in(alloc);
     let mut carried: Option<AVec<'a, BodyRow>> = None;
-    let mut cut_cache: Option<CutCache<'a>> = None;
     let mut scratch = BodyScratch::new(alloc);
     for check in checks.iter().copied() {
         if let Some(held) = answer.body(cx, check, tool, None, &mut scratch)? {
@@ -1503,7 +1637,7 @@ pub(crate) fn workspace_of_scoped<'a>(cx: &Cx, answer: &mut dyn Answer, tool: To
             continue;
         }
         if check.kind == Kind::BodyCheck
-            && cut_cache.get_or_insert_with(|| CutCache::new(&edges, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
+            && cut_cache.get_or_insert_with(|| CutCache::new(&edges, cfg_set, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
         {
             // Whole-workspace cfg-aware planning (D191 `plan_views`) also plans zero rows for a
             // body cut at plan time by every unit reaching its file (e.g. `#[cfg(test)]` inside an
@@ -1569,6 +1703,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
     answer: &dyn SyncAnswer,
     tool: Tool,
     units: &[UnitRoot],
+    cfg_set: Option<&crate::engine_plan_cfg::PlanCfgSet>,
     from: WalkFrom,
     alloc: Alloc<'a>,
 ) -> Result<Walked<'a>, RunIdsError<'static>> {
@@ -1583,6 +1718,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
     let mut frontier: AVec<'a, Name> = Vec::new_in(alloc);
     let mut next: AVec<'a, Name> = Vec::new_in(alloc);
     let mut checks: AVec<'a, Name> = Vec::new_in(alloc);
+    let mut missing_files: AVec<'a, Name> = Vec::new_in(alloc);
     match from {
         WalkFrom::Workspace => frontier.push(Name::units()),
         WalkFrom::UnitRoots => frontier.extend(units.iter().map(|unit| unit.root)),
@@ -1594,6 +1730,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
         edges: Vec<Edge, blaze_mem::Kept>,
         next: Vec<Name, blaze_mem::Kept>,
         checks: Vec<Name, blaze_mem::Kept>,
+        missing_files: Vec<Name, blaze_mem::Kept>,
     }
 
     while !frontier.is_empty() {
@@ -1617,6 +1754,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
                     edges: Vec::new_in(PAR_ALLOC),
                     next: Vec::new_in(PAR_ALLOC),
                     checks: Vec::new_in(PAR_ALLOC),
+                    missing_files: Vec::new_in(PAR_ALLOC),
                 });
                 off = end;
             }
@@ -1632,6 +1770,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
                 |_wcx, _base, slots, ()| {
                     for slot in slots.iter_mut() {
                         for &parent in &frontier_slice[slot.start..slot.end] {
+                            let walked_at = slot.edges.len();
                             slot.edges.push(Edge::Walked(parent));
                             let known = answer.open(parent, &mut |seen| {
                                 if let Seen::Part(part) = seen
@@ -1652,7 +1791,12 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
                                 Ok(())
                             })?;
                             if !known {
-                                return Err(SyncWalkError::NotWalked { name: parent });
+                                if parent.kind == Kind::FileItems {
+                                    slot.edges.truncate(walked_at);
+                                    slot.missing_files.push(parent);
+                                } else {
+                                    return Err(SyncWalkError::NotWalked { name: parent });
+                                }
                             }
                         }
                     }
@@ -1664,9 +1808,11 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
                 edges.extend_from_slice(chunk.edges.as_slice());
                 next.extend_from_slice(chunk.next.as_slice());
                 checks.extend_from_slice(chunk.checks.as_slice());
+                missing_files.extend_from_slice(chunk.missing_files.as_slice());
             }
         } else {
             for parent in frontier.iter().copied() {
+                let walked_at = edges.len();
                 edges.push(Edge::Walked(parent));
                 let known = answer
                     .open(parent, &mut |seen| {
@@ -1689,7 +1835,12 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
                     })
                     .map_err(SyncWalkError::into_run_ids)?;
                 if !known {
-                    return Err(RunIdsError::NotWalked { name: parent });
+                    if parent.kind == Kind::FileItems {
+                        edges.truncate(walked_at);
+                        missing_files.push(parent);
+                    } else {
+                        return Err(RunIdsError::NotWalked { name: parent });
+                    }
                 }
             }
         }
@@ -1702,6 +1853,16 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
     edges.dedup();
     checks.sort_unstable();
     checks.dedup();
+
+    let mut cut_cache: Option<CutCache<'a>> = None;
+    for missing in missing_files.iter().copied() {
+        if !cut_cache
+            .get_or_insert_with(|| CutCache::new(&edges, cfg_set, alloc))
+            .is_file_cut_by_all_reachers_sync(answer, units, missing)?
+        {
+            return Err(RunIdsError::NotWalked { name: missing });
+        }
+    }
 
     struct CheckChunk {
         start: usize,
@@ -1773,7 +1934,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
         for chunk in chunks.iter() {
             for &check in chunk.missing_bodies.iter() {
                 if !cut_cache
-                    .get_or_insert_with(|| CutCache::new(&edges, alloc))
+                    .get_or_insert_with(|| CutCache::new(&edges, cfg_set, alloc))
                     .is_body_cut_by_all_reachers_sync(answer, units, check)?
                 {
                     return Err(RunIdsError::NotWalked { name: check });
@@ -1806,7 +1967,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
             }
             if check.kind == Kind::BodyCheck
                 && cut_cache
-                    .get_or_insert_with(|| CutCache::new(&edges, alloc))
+                    .get_or_insert_with(|| CutCache::new(&edges, cfg_set, alloc))
                     .is_body_cut_by_all_reachers_sync(answer, units, check)?
             {
                 continue;
@@ -1916,6 +2077,7 @@ pub(crate) fn workspace_of_delta<'a>(
     answer: &mut dyn Answer,
     tool: Tool,
     units: &[UnitRoot],
+    cfg_set: Option<&crate::engine_plan_cfg::PlanCfgSet>,
     from: WalkFrom,
     previous: &RunIds<'_>,
     reuse: &dyn ReuseOracle,
@@ -1927,6 +2089,7 @@ pub(crate) fn workspace_of_delta<'a>(
     let mut frontier: AVec<'a, Name> = Vec::new_in(alloc);
     let mut next: AVec<'a, Name> = Vec::new_in(alloc);
     let mut checks: AVec<'a, Name> = Vec::new_in(alloc);
+    let mut missing_files: AVec<'a, Name> = Vec::new_in(alloc);
     match from {
         WalkFrom::Workspace => frontier.push(Name::units()),
         WalkFrom::UnitRoots => frontier.extend(units.iter().map(|unit| unit.root)),
@@ -1940,6 +2103,7 @@ pub(crate) fn workspace_of_delta<'a>(
             return Err(RunIdsError::TooManyWalked { most: MOST_WALKED });
         }
         for parent in frontier.iter().copied() {
+            let walked_at = edges.len();
             edges.push(Edge::Walked(parent));
             let mut child = |name: Name, edges: &mut AVec<'a, Edge>| match name.kind {
                 Kind::Units | Kind::FileItems => {
@@ -1969,7 +2133,12 @@ pub(crate) fn workspace_of_delta<'a>(
                 Ok(())
             })?;
             if !known {
-                return Err(RunIdsError::NotWalked { name: parent });
+                if parent.kind == Kind::FileItems {
+                    edges.truncate(walked_at);
+                    missing_files.push(parent);
+                } else {
+                    return Err(RunIdsError::NotWalked { name: parent });
+                }
             }
         }
         visited.extend(frontier.iter().copied());
@@ -1982,11 +2151,20 @@ pub(crate) fn workspace_of_delta<'a>(
     checks.sort_unstable();
     checks.dedup();
 
+    let mut cut_cache: Option<CutCache<'a>> = None;
+    for missing in missing_files.iter().copied() {
+        if !cut_cache
+            .get_or_insert_with(|| CutCache::new(&edges, cfg_set, alloc))
+            .is_file_cut_by_all_reachers(cx, answer, units, missing)?
+        {
+            return Err(RunIdsError::NotWalked { name: missing });
+        }
+    }
+
     let views = views_of_for(&edges, units, from, alloc);
     let same_edges = previous.edges_equal(edges.as_slice());
     let mut bodies: AVec<'a, WorkspaceBody> = Vec::with_capacity_in(previous.rows() as usize, alloc);
     let mut facts: AVec<'a, (ContentId, Checked)> = Vec::with_capacity_in(previous.rows() as usize, alloc);
-    let mut cut_cache: Option<CutCache<'a>> = None;
     let mut scratch = BodyScratch::new(alloc);
 
     if same_edges {
@@ -2011,7 +2189,7 @@ pub(crate) fn workspace_of_delta<'a>(
                 continue;
             }
             if check.kind == Kind::BodyCheck
-                && cut_cache.get_or_insert_with(|| CutCache::new(&edges, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
+                && cut_cache.get_or_insert_with(|| CutCache::new(&edges, cfg_set, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
             {
                 continue;
             }
@@ -2077,7 +2255,7 @@ pub(crate) fn workspace_of_delta<'a>(
                 continue;
             }
             if check.kind == Kind::BodyCheck
-                && cut_cache.get_or_insert_with(|| CutCache::new(&edges, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
+                && cut_cache.get_or_insert_with(|| CutCache::new(&edges, cfg_set, alloc)).is_body_cut_by_all_reachers(cx, answer, units, check)?
             {
                 continue;
             }
@@ -4210,6 +4388,7 @@ impl<'a> RunIds<'a> {
         scoped: Option<&crate::engine_check::ScopedUnits>,
         tools: &[Tool; blaze_drive::key::KINDS],
         units: &[UnitRoot],
+        cfg_set: Option<&crate::engine_plan_cfg::PlanCfgSet>,
         from: WalkFrom,
         answer: &mut dyn Answer,
         previous: &RunIds<'_>,
@@ -4388,7 +4567,7 @@ impl<'a> RunIds<'a> {
                         if chk.kind == Kind::BodyCheck {
                             let cache = cut_cache.get_or_insert_with(|| {
                                 let all_e = previous.all_edges(alloc);
-                                CutCache::new(all_e.as_slice(), alloc)
+                                CutCache::new(all_e.as_slice(), cfg_set, alloc)
                             });
                             if cache.is_body_cut_by_all_reachers(cx, answer, units, chk)? {
                                 continue;
@@ -4588,7 +4767,7 @@ impl<'a> RunIds<'a> {
         // Structural edit / changed workspace crate set / no page_bits: walk changed edges via
         // `workspace_of_delta` and still diff shard keys so ONLY changed shards are marked dirty!
         let body_tool = tools[Kind::BodyCheck.index()];
-        let walk = workspace_of_delta(cx, answer, body_tool, units, from, previous, reuse, alloc)?;
+        let walk = workspace_of_delta(cx, answer, body_tool, units, cfg_set, from, previous, reuse, alloc)?;
         RunIds::from_walked_with_page_bits(cx, toolchain, crates, scoped, tools, &walk, answer, Some((previous, reuse)), target_page_bits, most, bump)
     }
 
@@ -5880,11 +6059,13 @@ mod delta_tests {
     }
 
     fn unit_root(byte: u8, root: Name, is_test: bool) -> UnitRoot {
+        let test_atom = blaze_expand::Tri::of(is_test);
         UnitRoot {
             root,
             view: ViewKey::of_member(blaze_drive::view::MemberView::simple(&[byte], b"pkg", is_test)),
             prefix: CrateItemKey(ContentId([byte; 32])).prefix(),
-            test_atom: blaze_expand::Tri::of(is_test),
+            test_atom,
+            cfg: crate::engine_plan_cfg::PlanCfgId::of_test_tri(test_atom),
         }
     }
 
@@ -5948,7 +6129,7 @@ mod delta_tests {
         ans.set_out(scope_b, ContentId([0xc3; 32]));
 
         // Initial baseline build.
-        let Ok(base_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("base walk") };
+        let Ok(base_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, None, alloc) else { panic!("base walk") };
         let Ok(prev_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &base_walk.bodies, &base_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("base RunIds") };
         assert!(prev_ids.matches_build(toolchain, &tools));
 
@@ -5965,13 +6146,13 @@ mod delta_tests {
         let changed = [chk_a1, scope_a];
         let oracle = ChangedList(&changed);
         ans.reset_counts();
-        let Ok(delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, &prev_ids, &oracle, alloc) else { panic!("delta walk 1") };
+        let Ok(delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, &prev_ids, &oracle, alloc) else { panic!("delta walk 1") };
         let Ok(delta_ids) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &delta_walk, &mut ans, Some((&prev_ids, &oracle)), Most::USUAL, blaze_own::testing::bump()) else { panic!("delta RunIds 1") };
         assert_eq!(ans.opens.get(), 0, "1-line body edit with unchanged files must open 0 tree records");
         assert_eq!(ans.body_reads.get(), 1, "only the 1 changed check is read, once (no duplicate read in from_walked)");
         assert_eq!(ans.out_reads.get(), 1, "only the 1 changed CrateScope out is read");
 
-        let Ok(fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk 1") };
+        let Ok(fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk 1") };
         let Ok(fresh_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &fresh_walk.bodies, &fresh_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("fresh RunIds 1") };
         assert_eq!(delta_ids.write(alloc).as_slice(), fresh_ids.write(alloc).as_slice(), "1-line body edit delta must be 100% byte-identical to fresh RunIds");
 
@@ -5986,7 +6167,7 @@ mod delta_tests {
         let changed2 = [a_lib, b_lib, chk_a_added];
         let oracle2 = ChangedList(&changed2);
         ans.reset_counts();
-        let Ok(delta_walk2) = workspace_of_delta(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, &delta_ids, &oracle2, alloc) else { panic!("delta walk 2") };
+        let Ok(delta_walk2) = workspace_of_delta(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, &delta_ids, &oracle2, alloc) else { panic!("delta walk 2") };
         let Ok(delta_ids2) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &delta_walk2, &mut ans, Some((&delta_ids, &oracle2)), Most::USUAL, blaze_own::testing::bump()) else { panic!("delta RunIds 2") };
         // Opened: `a_lib`, `b_lib`, and newly reached `b_extra` (3); `Units`, `pkg_a`, `pkg_b` skipped!
         assert_eq!(ans.opens.get(), 3, "only changed files + newly reached file opened");
@@ -5996,7 +6177,7 @@ mod delta_tests {
         assert_eq!(ans.body_reads.get(), 3, "unchanged checks and redundant base/single-unit views skipped");
         assert_eq!(ans.out_reads.get(), 0, "all CrateScopes unchanged");
 
-        let Ok(fresh_walk2) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk 2") };
+        let Ok(fresh_walk2) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk 2") };
         let Ok(fresh_ids2) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &fresh_walk2.bodies, &fresh_walk2.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("fresh RunIds 2") };
         assert_eq!(delta_ids2.write(alloc).as_slice(), fresh_ids2.write(alloc).as_slice(), "structural edit delta must be 100% byte-identical to fresh RunIds");
 
@@ -6004,23 +6185,23 @@ mod delta_tests {
         ans.skipped.push(b_extra);
         let changed3 = [b_extra];
         let oracle3 = ChangedList(&changed3);
-        let Ok(delta_walk3) = workspace_of_delta(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, &delta_ids2, &oracle3, alloc) else { panic!("delta walk 3") };
+        let Ok(delta_walk3) = workspace_of_delta(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, &delta_ids2, &oracle3, alloc) else { panic!("delta walk 3") };
         let Ok(delta_ids3) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &delta_walk3, &mut ans, Some((&delta_ids2, &oracle3)), Most::USUAL, blaze_own::testing::bump()) else { panic!("delta RunIds 3") };
-        let Ok(fresh_walk3) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk 3") };
+        let Ok(fresh_walk3) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk 3") };
         let Ok(fresh_ids3) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &fresh_walk3.bodies, &fresh_walk3.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("fresh RunIds 3") };
         assert_eq!(delta_ids3.write(alloc).as_slice(), fresh_ids3.write(alloc).as_slice(), "PLACE_SKIPPED toggle delta must be 100% byte-identical to fresh RunIds");
 
         // 4. Scoped `WalkFrom::UnitRoots`: a changed `BodyCheck` that becomes `#[cfg(false)]`-cut
         // (`Answer::body` returns `Ok(None)`) drops its old row instead of carrying stale bytes.
         let scoped_units = [unit_a];
-        let Ok(sc_base_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &scoped_units, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped base walk") };
+        let Ok(sc_base_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &scoped_units, None, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped base walk") };
         let Ok(sc_prev_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &sc_base_walk.bodies, &sc_base_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("scoped base RunIds") };
         ans.remove_check(chk_a_added);
         let changed4 = [chk_a_added];
         let oracle4 = ChangedList(&changed4);
-        let Ok(sc_delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &scoped_units, WalkFrom::UnitRoots, &sc_prev_ids, &oracle4, alloc) else { panic!("scoped delta walk") };
+        let Ok(sc_delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &scoped_units, None, WalkFrom::UnitRoots, &sc_prev_ids, &oracle4, alloc) else { panic!("scoped delta walk") };
         let Ok(sc_delta_ids) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &sc_delta_walk, &mut ans, Some((&sc_prev_ids, &oracle4)), Most::USUAL, blaze_own::testing::bump()) else { panic!("scoped delta RunIds") };
-        let Ok(sc_fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &scoped_units, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped fresh walk") };
+        let Ok(sc_fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &scoped_units, None, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped fresh walk") };
         let Ok(sc_fresh_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &sc_fresh_walk.bodies, &sc_fresh_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("scoped fresh RunIds") };
         assert_eq!(sc_delta_ids.write(alloc).as_slice(), sc_fresh_ids.write(alloc).as_slice(), "scoped cfg-cut delta must drop stale row and match fresh RunIds");
     }
@@ -6087,7 +6268,7 @@ mod delta_tests {
         ans.set_out(blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([CRATE_A; 32]))), ContentId([0xc1; 32]));
         ans.set_out(blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([CRATE_B; 32]))), ContentId([0xc2; 32]));
 
-        let Ok(base_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("base walk") };
+        let Ok(base_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, None, alloc) else { panic!("base walk") };
         let Ok(base_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &base_walk.bodies, &base_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("base RunIds") };
         assert!(crates.dep_calls.get() > 0, "cold build computes locked dep closure");
         assert_eq!(base_ids.slots.checked_count(), 0, "new_scoped must not eagerly hash body_fact slots");
@@ -6105,7 +6286,7 @@ mod delta_tests {
         let oracle = ChangedList(&changed);
         crates.dep_calls.set(0);
         ans.reset_counts();
-        let Ok(delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, &prev_ids, &oracle, alloc) else { panic!("delta walk") };
+        let Ok(delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, &prev_ids, &oracle, alloc) else { panic!("delta walk") };
         let Ok(delta_ids) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &delta_walk, &mut ans, Some((&prev_ids, &oracle)), Most::USUAL, blaze_own::testing::bump()) else { panic!("delta RunIds") };
         assert_eq!(crates.dep_calls.get(), 0, "delta build must reuse locked dependency digests without re-walking deps");
         assert_eq!(ans.opens.get(), 0);
@@ -6114,7 +6295,7 @@ mod delta_tests {
         assert!(!delta_ids.slots.all_materialized());
 
         // Byte-identical to fresh build.
-        let Ok(fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk") };
+        let Ok(fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &units, None, WalkFrom::Workspace, None, alloc) else { panic!("fresh walk") };
         let Ok(fresh_ids) = RunIds::new_scoped(&cx, toolchain, &crates, None, &tools, &fresh_walk.bodies, &fresh_walk.edges, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("fresh RunIds") };
         assert_eq!(delta_ids.write(alloc).as_slice(), fresh_ids.write(alloc).as_slice());
 
@@ -6430,8 +6611,8 @@ mod delta_tests {
         serial_ans.set_out(blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([CRATE_A_TEST; 32]))), ContentId([0xc2; 32]));
         serial_ans.set_out(blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([CRATE_B; 32]))), ContentId([0xc3; 32]));
 
-        let Ok(serial_walk) = workspace_of_scoped(&cx, &mut serial_ans, body_tool, &units, WalkFrom::Workspace, None, alloc) else { panic!("serial walk") };
-        let Ok(sync_walk) = workspace_of_scoped_sync(&cx, &sync_ans, body_tool, &units, WalkFrom::Workspace, alloc) else { panic!("sync walk") };
+        let Ok(serial_walk) = workspace_of_scoped(&cx, &mut serial_ans, body_tool, &units, None, WalkFrom::Workspace, None, alloc) else { panic!("serial walk") };
+        let Ok(sync_walk) = workspace_of_scoped_sync(&cx, &sync_ans, body_tool, &units, None, WalkFrom::Workspace, alloc) else { panic!("sync walk") };
         let Ok(serial_ids) = RunIds::from_walked_with_page_bits(&cx, toolchain, &crates, None, &tools, &serial_walk, &mut serial_ans, None, 8, Most::USUAL, blaze_own::testing::bump()) else { panic!("serial ids") };
         let Ok(sync_ids) = RunIds::from_walked_with_page_bits(&cx, toolchain, &crates, None, &tools, &sync_walk, &mut serial_ans, None, 8, Most::USUAL, blaze_own::testing::bump()) else { panic!("sync ids") };
         assert_eq!(
@@ -6442,8 +6623,8 @@ mod delta_tests {
 
         // Scoped `WalkFrom::UnitRoots` parity too.
         let scoped_units = [unit_a_test];
-        let Ok(sc_serial_walk) = workspace_of_scoped(&cx, &mut serial_ans, body_tool, &scoped_units, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped serial") };
-        let Ok(sc_sync_walk) = workspace_of_scoped_sync(&cx, &sync_ans, body_tool, &scoped_units, WalkFrom::UnitRoots, alloc) else { panic!("scoped sync") };
+        let Ok(sc_serial_walk) = workspace_of_scoped(&cx, &mut serial_ans, body_tool, &scoped_units, None, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped serial") };
+        let Ok(sc_sync_walk) = workspace_of_scoped_sync(&cx, &sync_ans, body_tool, &scoped_units, None, WalkFrom::UnitRoots, alloc) else { panic!("scoped sync") };
         let Ok(sc_serial_ids) = RunIds::from_walked_with_page_bits(&cx, toolchain, &crates, None, &tools, &sc_serial_walk, &mut serial_ans, None, 8, Most::USUAL, blaze_own::testing::bump()) else { panic!("sc serial ids") };
         let Ok(sc_sync_ids) = RunIds::from_walked_with_page_bits(&cx, toolchain, &crates, None, &tools, &sc_sync_walk, &mut serial_ans, None, 8, Most::USUAL, blaze_own::testing::bump()) else { panic!("sc sync ids") };
         assert_eq!(
@@ -6485,7 +6666,7 @@ mod delta_tests {
         ans.set_out(blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([CRATE_A_TEST; 32]))), ContentId([0xc2; 32]));
 
         // Whole-workspace baseline `previous`.
-        let Ok(whole_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &all_units, WalkFrom::Workspace, None, alloc) else { panic!("whole walk") };
+        let Ok(whole_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &all_units, None, WalkFrom::Workspace, None, alloc) else { panic!("whole walk") };
         let Ok(whole_ids) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &whole_walk, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("whole ids") };
 
         // Scoped delta for `[unit_a_test]` alone reusing `whole_ids` (Phase 1A whole-workspace delta anchor):
@@ -6493,8 +6674,8 @@ mod delta_tests {
         let changed: [Name; 0] = [];
         let oracle = ChangedList(&changed);
         let scoped_units = [unit_a_test];
-        let Ok(delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &scoped_units, WalkFrom::UnitRoots, &whole_ids, &oracle, alloc) else { panic!("scoped delta walk") };
-        let Ok(fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &scoped_units, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped fresh walk") };
+        let Ok(delta_walk) = workspace_of_delta(&cx, &mut ans, body_tool, &scoped_units, None, WalkFrom::UnitRoots, &whole_ids, &oracle, alloc) else { panic!("scoped delta walk") };
+        let Ok(fresh_walk) = workspace_of_scoped(&cx, &mut ans, body_tool, &scoped_units, None, WalkFrom::UnitRoots, None, alloc) else { panic!("scoped fresh walk") };
         let Ok(delta_ids) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &delta_walk, &mut ans, Some((&whole_ids, &oracle)), Most::USUAL, blaze_own::testing::bump()) else { panic!("scoped delta ids") };
         let Ok(fresh_ids) = RunIds::from_walked(&cx, toolchain, &crates, None, &tools, &fresh_walk, &mut ans, None, Most::USUAL, blaze_own::testing::bump()) else { panic!("scoped fresh ids") };
         assert_eq!(

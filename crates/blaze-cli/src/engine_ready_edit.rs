@@ -970,10 +970,41 @@ pub(crate) fn wake<'a>(
             Err(_) => &[],
         };
         // The files this outline names, as the stored one named them: the module tree the
-        // phase path's walk follows. Moved, the ready path cannot serve the edit (it walks no
-        // tree: a file reached now or no longer would have no plan, or keep its rows).
+        // phase path's walk follows. Moved, or if any `mod` child's (or file `#![cfg]`'s) cfg
+        // attribute changed (which can prune or un-prune a submodule at plan time), the ready
+        // path cannot serve the edit (it walks no tree: a file reached now or no longer would
+        // have no plan, or keep its rows).
         if !files_of(&old.parts).eq(files_of(new_parts)) {
             return Err(EngineCheckError::ReadyRefused(ReadyRefused::ModuleTree { file }).into());
+        }
+        if let Ok(new_record) = &outlined[at].made {
+            let has_mod_child = old
+                .parts
+                .iter()
+                .chain(new_parts.iter())
+                .any(|p| matches!(p.locate, blaze_drive::Locate::File { edition } if !crate::data_include::is_data(edition)));
+            if has_mod_child {
+                let mod_cfgs_ok = match (old.payload_bytes(), new_record.payload_bytes()) {
+                    (Ok(ob), Ok(nb)) if !ob.is_empty() && !nb.is_empty() => match (
+                        blaze_surface::FileItemsView::read(ob),
+                        blaze_surface::FileItemsView::read(nb),
+                    ) {
+                        (Ok(ov), Ok(nv)) => crate::engine_plan_cfg::mod_cfgs_unchanged(
+                            file,
+                            &ov,
+                            &nv,
+                            &old.parts,
+                            new_parts,
+                            alloc.local(),
+                        ),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !mod_cfgs_ok {
+                    return Err(EngineCheckError::ReadyRefused(ReadyRefused::ModuleTree { file }).into());
+                }
+            }
         }
         keyed(&old.parts, new_parts, &mut woken);
         // The file's own outline: its source moved, so it enters by its key.

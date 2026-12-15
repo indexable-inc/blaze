@@ -3149,6 +3149,74 @@ impl TextualEffect {
     }
 }
 
+/// Fixed-capacity ASCII/UTF-8 identifier (e.g. `@__apply` in `libc`'s `cfg_if!` or a single
+/// bare helper macro name like `union_with_debug`) stored inline with zero heap allocation so
+/// [`TextualEffectInfo`] stays `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AtMetaTag {
+    buf: [u8; 48],
+    len: u8,
+}
+
+impl AtMetaTag {
+    pub fn from_str(tag: &str) -> Option<Self> {
+        let bytes = tag.as_bytes();
+        if bytes.is_empty() || bytes.len() > 48 {
+            return None;
+        }
+        let mut buf = [0u8; 48];
+        buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(Self { buf, len: bytes.len() as u8 })
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        let end = usize::from(self.len).min(self.buf.len());
+        core::str::from_utf8(self.buf.get(..end).unwrap_or(&[])).unwrap_or("")
+    }
+}
+
+/// Complete static textual-transparency classification for one macro definition.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TextualEffectInfo {
+    pub effect: TextualEffect,
+    /// `true` when the definition makes an unqualified `<self>!` self-call at item position
+    /// (sound to skip only when invoked by its exact unaliased single-segment name, or under
+    /// `#[macro_export(local_inner_macros)]`).
+    pub bare_self_call: bool,
+    /// `true` when the definition invokes a bare leaf builtin macro from [`NON_TEXTUAL_BUILTINS`]
+    /// (e.g. `compile_error!(...)` in `libc`'s `s!` and `f!`): sound to skip only when no
+    /// non-builtin macro in the crate shadows that builtin name.
+    pub bare_builtin_call: bool,
+    /// `Some(tag)` when an internal `@<tag> $m:meta, ...` arm transcribes `#[$m]` and every
+    /// internal self-call to `@<tag>` supplies a provably inert attribute head (e.g. `cfg(...)`
+    /// in `libc`'s `cfg_if!`): sound to skip only when [`call_input_passes_at_meta_guard`] holds.
+    pub guard_at_tag: Option<AtMetaTag>,
+    /// `Some(helper)` when the definition delegates at item position to a single unqualified
+    /// helper macro (e.g. `s_no_extra_traits!` -> `union_with_debug!` ->
+    /// `emit_union_default_via_unsafe_zeroed!`): sound to skip only when the caller verifies
+    /// `helper` resolves uniquely in the same crate to a transparent macro with no shadowing.
+    pub bare_helper: Option<AtMetaTag>,
+}
+
+impl TextualEffectInfo {
+    pub const ALWAYS: Self = Self {
+        effect: TextualEffect::Always,
+        bare_self_call: false,
+        bare_builtin_call: false,
+        guard_at_tag: None,
+        bare_helper: None,
+    };
+
+    pub const NEVER: Self = Self {
+        effect: TextualEffect::Never,
+        bare_self_call: false,
+        bare_builtin_call: false,
+        guard_at_tag: None,
+        bare_helper: None,
+    };
+}
+
 /// Known leaf built-in function-like macros (sorted for binary search): each expands solely
 /// to a literal, `bool`, `Option<&'static str>`, or empty diagnostic and can NEVER emit a
 /// `macro_rules!`, `#[macro_use] mod`, or nested macro call (`Slot::Call`).
@@ -3648,6 +3716,9 @@ enum MetaKind {
     NonHeadExpr,
     /// `:meta` matched immediately inside `#[ $var:meta ]` in the LHS.
     MatchedAttrMeta,
+    /// `:tt` matched immediately after `#` (`#$var:tt`) in the LHS (e.g. `libc`'s
+    /// `s_no_extra_traits!`, `s2!`, `union_with_debug!`).
+    MatchedAttrTt,
     /// `:meta` matched without an immediately enclosing `#[ ... ]` in the LHS.
     BareMeta,
     /// `:item | :stmt | :tt | :block` or any unknown fragment specifier.
@@ -3660,6 +3731,7 @@ impl MetaKind {
         match (self, other) {
             (MetaKind::MayEmit, _) | (_, MetaKind::MayEmit) => MetaKind::MayEmit,
             (MetaKind::BareMeta, _) | (_, MetaKind::BareMeta) => MetaKind::BareMeta,
+            (MetaKind::MatchedAttrTt, _) | (_, MetaKind::MatchedAttrTt) => MetaKind::MatchedAttrTt,
             (MetaKind::MatchedAttrMeta, _) | (_, MetaKind::MatchedAttrMeta) => {
                 MetaKind::MatchedAttrMeta
             }
@@ -3762,6 +3834,7 @@ fn parse_lhs_metas<'a>(lhs: &'a str) -> Option<MetaTable<'a>> {
                                         MetaKind::BareMeta
                                     }
                                 }
+                                "tt" if prev1 == TokenKind::Pound => MetaKind::MatchedAttrTt,
                                 _ => MetaKind::MayEmit,
                             };
                             if !table.insert(name, mk) {
@@ -3786,6 +3859,70 @@ fn parse_lhs_metas<'a>(lhs: &'a str) -> Option<MetaTable<'a>> {
         prev1 = kind;
     }
     (sp == 0).then_some(table)
+}
+
+/// If `lhs` starts with an internal `@<tag> $<var>:meta` prefix (like `cfg_if!`'s
+/// `(@__apply $m:meta, $($it:item)*)`), returns `Some((tag, var))`.
+fn parse_lhs_at_meta_prefix(lhs: &str) -> Option<(&str, &str)> {
+    let mut cursor = 0usize;
+    let (k0, _, _) = next_non_trivia(lhs, &mut cursor)?;
+    if k0 != TokenKind::At {
+        return None;
+    }
+    let (k1, s1, e1) = next_non_trivia(lhs, &mut cursor)?;
+    if !matches!(k1, TokenKind::Ident | TokenKind::RawIdent) {
+        return None;
+    }
+    let tag = lhs.get(s1..e1)?;
+    let (k2, _, _) = next_non_trivia(lhs, &mut cursor)?;
+    if k2 != TokenKind::Dollar {
+        return None;
+    }
+    let (k3, s3, e3) = next_non_trivia(lhs, &mut cursor)?;
+    if !matches!(k3, TokenKind::Ident | TokenKind::RawIdent) {
+        return None;
+    }
+    let var = lhs.get(s3..e3)?;
+    let (k4, _, _) = next_non_trivia(lhs, &mut cursor)?;
+    if k4 != TokenKind::Colon {
+        return None;
+    }
+    let (k5, s5, e5) = next_non_trivia(lhs, &mut cursor)?;
+    if k5 != TokenKind::Ident || lhs.get(s5..e5) != Some("meta") {
+        return None;
+    }
+    Some((tag, var))
+}
+
+/// Checks whether a macro call's input `input` satisfies the `@<tag>` inert-attribute guard
+/// required when `TextualEffectInfo::guard_at_tag == Some(tag)`: any call targeting `@<tag>`
+/// must pass a provably inert attribute head (in [`TEXTUAL_INERT_ATTRS`], e.g. `cfg(...)`)
+/// immediately after `@<tag>`.
+pub fn call_input_passes_at_meta_guard(tag: &AtMetaTag, input: &str) -> bool {
+    let mut cursor = 0usize;
+    let Some((k0, _, _)) = next_non_trivia(input, &mut cursor) else {
+        return true;
+    };
+    if k0 != TokenKind::At {
+        return true;
+    }
+    let Some((k1, s1, e1)) = next_non_trivia(input, &mut cursor) else {
+        return false;
+    };
+    if !matches!(k1, TokenKind::Ident | TokenKind::RawIdent) {
+        return true;
+    }
+    if input.get(s1..e1) != Some(tag.as_str()) {
+        return true;
+    }
+    let Some((k2, s2, e2)) = next_non_trivia(input, &mut cursor) else {
+        return false;
+    };
+    if !matches!(k2, TokenKind::Ident | TokenKind::RawIdent) {
+        return false;
+    }
+    let head = unraw_ident(input.get(s2..e2).unwrap_or(""));
+    TEXTUAL_INERT_ATTRS.binary_search(&head).is_ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3907,6 +4044,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                         Some(
                             MetaKind::NonHeadExpr
                             | MetaKind::MatchedAttrMeta
+                            | MetaKind::MatchedAttrTt
                             | MetaKind::BareMeta
                             | MetaKind::MayEmit,
                         )
@@ -3928,9 +4066,24 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
             TokenKind::Pound => {
                 prev_dollar = false;
                 prev_ident_or_group = false;
+                let peek = cursor;
                 let Some((nk, _, _)) = next_non_trivia(args, &mut cursor) else {
                     return TextualEffect::Always;
                 };
+                if nk == TokenKind::Dollar {
+                    let Some((vk, vs, ve)) = next_non_trivia(args, &mut cursor) else {
+                        return TextualEffect::Always;
+                    };
+                    if matches!(vk, TokenKind::Ident | TokenKind::RawIdent)
+                        && args
+                            .get(vs..ve)
+                            .is_some_and(|var| metas.get(var) == Some(MetaKind::MatchedAttrTt))
+                    {
+                        effect = effect.join(TextualEffect::IfInputMay);
+                        continue;
+                    }
+                    return TextualEffect::Always;
+                }
                 let (is_inner, open_ok) = if nk == TokenKind::Bang {
                     let Some((nk2, _, _)) = next_non_trivia(args, &mut cursor) else {
                         return TextualEffect::Always;
@@ -3941,6 +4094,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 };
                 if !open_ok {
                     // `#anon` style marker token inside self-call args (not an attribute).
+                    cursor = peek;
                     continue;
                 }
                 let Some((as_, ae)) =
@@ -4037,11 +4191,104 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
     effect
 }
 
-/// Classifies one rule's RHS `rhs` given its LHS metavariables `metas`, returning
-/// `(TextualEffect, bare_self_call)`.
-fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEffect, bool) {
+const MAX_SELF_AT_CALLS: usize = 16;
+
+struct SelfAtCalls<'a> {
+    calls: [(&'a str, bool); MAX_SELF_AT_CALLS],
+    len: usize,
+    dynamic_head: bool,
+}
+
+impl<'a> SelfAtCalls<'a> {
+    fn new() -> Self {
+        Self { calls: [("", false); MAX_SELF_AT_CALLS], len: 0, dynamic_head: false }
+    }
+
+    /// Inspects the leading tokens of a recursive self-call's `args` to record any `@<tag>`
+    /// invocation and whether the token immediately after `@<tag>` is a provably inert attribute
+    /// head in [`TEXTUAL_INERT_ATTRS`] (e.g. `cfg(...)` in `libc`'s `cfg_if!`).
+    fn record_self_call(&mut self, args: &'a str) -> bool {
+        let mut cursor = 0usize;
+        let Some((k0, _, _)) = next_non_trivia(args, &mut cursor) else {
+            return true;
+        };
+        if k0 == TokenKind::Dollar {
+            self.dynamic_head = true;
+            return true;
+        }
+        if k0 != TokenKind::At {
+            return true;
+        }
+        let Some((k1, s1, e1)) = next_non_trivia(args, &mut cursor) else {
+            self.dynamic_head = true;
+            return true;
+        };
+        if !matches!(k1, TokenKind::Ident | TokenKind::RawIdent) {
+            self.dynamic_head = true;
+            return true;
+        }
+        let Some(tag) = args.get(s1..e1) else {
+            return false;
+        };
+        let next_is_inert = match next_non_trivia(args, &mut cursor) {
+            Some((k2, s2, e2)) if matches!(k2, TokenKind::Ident | TokenKind::RawIdent) => {
+                let head = unraw_ident(args.get(s2..e2).unwrap_or(""));
+                TEXTUAL_INERT_ATTRS.binary_search(&head).is_ok()
+            }
+            _ => false,
+        };
+        let Some(slot) = self.calls.get_mut(self.len) else {
+            return false;
+        };
+        *slot = (tag, next_is_inert);
+        self.len += 1;
+        true
+    }
+
+    fn tag_is_inert(&self, tag: &str) -> bool {
+        if self.dynamic_head {
+            return false;
+        }
+        self.calls
+            .get(..self.len)
+            .unwrap_or(&[])
+            .iter()
+            .all(|&(called, is_inert)| called != tag || is_inert)
+    }
+}
+
+struct ArmEffect<'a> {
+    effect: TextualEffect,
+    bare_self_call: bool,
+    bare_builtin_call: bool,
+    used_at_meta: Option<&'a str>,
+    bare_helper: Option<&'a str>,
+}
+
+impl<'a> ArmEffect<'a> {
+    const ALWAYS: Self = Self {
+        effect: TextualEffect::Always,
+        bare_self_call: false,
+        bare_builtin_call: false,
+        used_at_meta: None,
+        bare_helper: None,
+    };
+}
+
+/// Classifies one rule's RHS `rhs` given its LHS metavariables `metas` and optional `@<tag> $m:meta`
+/// prefix, recording recursive `@<tag>` self-calls into `self_at_calls`.
+fn analyze_rhs<'a>(
+    self_name: &str,
+    metas: &MetaTable<'_>,
+    lhs_at_meta: Option<(&'a str, &str)>,
+    rhs: &'a str,
+    self_at_calls: &mut SelfAtCalls<'a>,
+) -> ArmEffect<'a> {
     let mut effect = TextualEffect::Never;
     let mut bare_self_call = false;
+    let mut bare_builtin_call = false;
+    let mut used_at_meta: Option<&'a str> = None;
+    let mut bare_helper: Option<&'a str> = None;
     let mut stack = [RhsDelim::BodyBrace; MAX_TEXTUAL_DEPTH];
     let mut sp = 0usize;
     let mut non_item_depth = 0usize;
@@ -4059,12 +4306,12 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
 
         // Global checks at EVERY depth: `macro_rules`, `macro_use`, `${...}`, unknown tokens.
         match kind {
-            TokenKind::Unknown | TokenKind::InvalidIdent => return (TextualEffect::Always, false),
-            TokenKind::OpenBrace if was_dollar => return (TextualEffect::Always, false),
+            TokenKind::Unknown | TokenKind::InvalidIdent => return ArmEffect::ALWAYS,
+            TokenKind::OpenBrace if was_dollar => return ArmEffect::ALWAYS,
             TokenKind::Ident | TokenKind::RawIdent => {
                 let w = rhs.get(s..e).unwrap_or("");
                 if is_textual_forbidden_ident(w) {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 }
             }
             _ => {}
@@ -4074,7 +4321,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
         match kind {
             TokenKind::OpenParen => {
                 let Some(slot) = stack.get_mut(sp) else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 let is_rep = was_dollar;
                 *slot = RhsDelim::Group { close: TokenKind::CloseParen, is_rep };
@@ -4087,7 +4334,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
             }
             TokenKind::OpenBracket => {
                 let Some(slot) = stack.get_mut(sp) else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 *slot = RhsDelim::Group { close: TokenKind::CloseBracket, is_rep: false };
                 sp += 1;
@@ -4097,7 +4344,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
             }
             TokenKind::OpenBrace => {
                 let Some(slot) = stack.get_mut(sp) else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 let frame = if in_item_pos
                     && angle_depth == 0
@@ -4119,17 +4366,17 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
             }
             TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
                 let Some(top) = sp.checked_sub(1) else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 let Some(frame) = stack.get(top).copied() else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 let expected = match frame {
                     RhsDelim::Group { close, .. } => close,
                     RhsDelim::ItemBrace | RhsDelim::BodyBrace => TokenKind::CloseBrace,
                 };
                 if expected != kind {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 }
                 sp = top;
                 match frame {
@@ -4181,11 +4428,26 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 path = RhsPath::None;
                 let peek = cursor;
                 let Some((nk, _, _)) = next_non_trivia(rhs, &mut cursor) else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
+                if nk == TokenKind::Dollar {
+                    let Some((vk, vs, ve)) = next_non_trivia(rhs, &mut cursor) else {
+                        return ArmEffect::ALWAYS;
+                    };
+                    if matches!(vk, TokenKind::Ident | TokenKind::RawIdent)
+                        && rhs
+                            .get(vs..ve)
+                            .is_some_and(|var| metas.get(var) == Some(MetaKind::MatchedAttrTt))
+                    {
+                        effect = effect.join(TextualEffect::IfInputMay);
+                        continue;
+                    }
+                    cursor = peek;
+                    return ArmEffect::ALWAYS;
+                }
                 let (is_inner, open_ok) = if nk == TokenKind::Bang {
                     let Some((nk2, _, _)) = next_non_trivia(rhs, &mut cursor) else {
-                        return (TextualEffect::Always, false);
+                        return ArmEffect::ALWAYS;
                     };
                     (true, nk2 == TokenKind::OpenBracket)
                 } else {
@@ -4193,27 +4455,37 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 };
                 if !open_ok {
                     cursor = peek;
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 }
                 let Some((as_, ae)) =
                     skip_balanced_delim(rhs, &mut cursor, TokenKind::CloseBracket)
                 else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 let Some(attr_body) = rhs.get(as_..ae) else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 if slice_has_forbidden_rhs_tokens(attr_body) {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 }
                 if let Some(var) = single_metavar(attr_body) {
                     if !is_inner && metas.get(var) == Some(MetaKind::MatchedAttrMeta) {
                         effect = effect.join(TextualEffect::IfInputMay);
+                    } else if !is_inner
+                        && metas.get(var) == Some(MetaKind::BareMeta)
+                        && let Some((tag, mv)) = lhs_at_meta
+                        && mv == var
+                    {
+                        if used_at_meta.is_some_and(|prev| prev != tag) {
+                            return ArmEffect::ALWAYS;
+                        }
+                        used_at_meta = Some(tag);
+                        effect = effect.join(TextualEffect::IfInputMay);
                     } else {
-                        return (TextualEffect::Always, false);
+                        return ArmEffect::ALWAYS;
                     }
                 } else if !is_textual_inert_attr_body(attr_body) {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 }
             }
             TokenKind::Dollar => {
@@ -4247,6 +4519,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                             Some(
                                 MetaKind::NonHeadExpr
                                 | MetaKind::MatchedAttrMeta
+                                | MetaKind::MatchedAttrTt
                                 | MetaKind::BareMeta
                                 | MetaKind::MayEmit,
                             )
@@ -4308,7 +4581,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 });
                 let is_dollar_args = next_tok.is_some_and(|(nk, _, _)| nk == TokenKind::Dollar);
                 if is_dollar_args {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 }
                 let Some(close_tok) = is_call_open else {
                     // Not a macro invocation (`!=`, unary `!expr`, `-> !`).
@@ -4317,23 +4590,23 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     continue;
                 };
                 let Some((arg_s, arg_e)) = skip_balanced_delim(rhs, &mut cursor, close_tok) else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 let Some(args_slice) = rhs.get(arg_s..arg_e) else {
-                    return (TextualEffect::Always, false);
+                    return ArmEffect::ALWAYS;
                 };
                 match path {
                     RhsPath::DollarCrateSeg(seg) if !self_name.is_empty() && seg == self_name => {
                         let sub = check_self_call_args(args_slice, metas);
-                        if sub == TextualEffect::Always {
-                            return (TextualEffect::Always, false);
+                        if sub == TextualEffect::Always || !self_at_calls.record_self_call(args_slice) {
+                            return ArmEffect::ALWAYS;
                         }
                         effect = effect.join(sub);
                     }
                     RhsPath::Bare(seg) if !self_name.is_empty() && seg == self_name => {
                         let sub = check_self_call_args(args_slice, metas);
-                        if sub == TextualEffect::Always {
-                            return (TextualEffect::Always, false);
+                        if sub == TextualEffect::Always || !self_at_calls.record_self_call(args_slice) {
+                            return ArmEffect::ALWAYS;
                         }
                         bare_self_call = true;
                         effect = effect.join(sub);
@@ -4342,10 +4615,26 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                         if segs >= 2 && is_non_textual_builtin(last) =>
                     {
                         if slice_has_forbidden_rhs_tokens(args_slice) {
-                            return (TextualEffect::Always, false);
+                            return ArmEffect::ALWAYS;
                         }
                     }
-                    _ => return (TextualEffect::Always, false),
+                    RhsPath::Bare(seg) if is_non_textual_builtin(seg) => {
+                        if slice_has_forbidden_rhs_tokens(args_slice) {
+                            return ArmEffect::ALWAYS;
+                        }
+                        bare_builtin_call = true;
+                    }
+                    RhsPath::Bare(seg) if !self_name.is_empty() => {
+                        let sub = check_self_call_args(args_slice, metas);
+                        if sub == TextualEffect::Always
+                            || bare_helper.is_some_and(|prev| prev != seg)
+                        {
+                            return ArmEffect::ALWAYS;
+                        }
+                        bare_helper = Some(seg);
+                        effect = effect.join(sub);
+                    }
+                    _ => return ArmEffect::ALWAYS,
                 }
                 path = RhsPath::None;
             }
@@ -4361,67 +4650,85 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
     }
 
     if sp != 0 {
-        return (TextualEffect::Always, false);
+        return ArmEffect::ALWAYS;
     }
-    (effect, bare_self_call)
+    ArmEffect { effect, bare_self_call, bare_builtin_call, used_at_meta, bare_helper }
 }
 
 /// Classifies a `macro_rules!` body (the text inside `macro_rules! name { <rules> }`) with its
 /// defining name `self_name` (empty if unnamed) and `local_inner` (`#[macro_export(local_inner_macros)]`),
-/// returning `(TextualEffect, bare_self_call)`.
+/// returning [`TextualEffectInfo`].
 pub fn textual_effect_rules_for(
     self_name: &str,
     rules: &str,
     _local_inner: bool,
-) -> (TextualEffect, bool) {
+) -> TextualEffectInfo {
     let mut combined = TextualEffect::Never;
-    let mut bare_self = false;
+    let mut bare_self_call = false;
+    let mut bare_builtin_call = false;
+    let mut used_at_meta: Option<&str> = None;
+    let mut bare_helper: Option<&str> = None;
+    let mut self_at_calls = SelfAtCalls::new();
     let mut cursor = 0usize;
     while let Some((open_kind, _, _)) = next_non_trivia(rules, &mut cursor) {
         let lhs_close = match open_kind {
             TokenKind::OpenParen => TokenKind::CloseParen,
             TokenKind::OpenBracket => TokenKind::CloseBracket,
             TokenKind::OpenBrace => TokenKind::CloseBrace,
-            _ => return (TextualEffect::Always, false),
+            _ => return TextualEffectInfo::ALWAYS,
         };
         let Some((lhs_s, lhs_e)) = skip_balanced_delim(rules, &mut cursor, lhs_close) else {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         };
         let Some(lhs) = rules.get(lhs_s..lhs_e) else {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         };
         let Some((TokenKind::Eq, _, eq_e)) = next_non_trivia(rules, &mut cursor) else {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         };
         let Some((TokenKind::Gt, gt_s, _)) = next_non_trivia(rules, &mut cursor) else {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         };
         if gt_s != eq_e {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         }
         let Some((rhs_open, _, _)) = next_non_trivia(rules, &mut cursor) else {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         };
         let rhs_close = match rhs_open {
             TokenKind::OpenParen => TokenKind::CloseParen,
             TokenKind::OpenBracket => TokenKind::CloseBracket,
             TokenKind::OpenBrace => TokenKind::CloseBrace,
-            _ => return (TextualEffect::Always, false),
+            _ => return TextualEffectInfo::ALWAYS,
         };
         let Some((rhs_s, rhs_e)) = skip_balanced_delim(rules, &mut cursor, rhs_close) else {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         };
         let Some(rhs) = rules.get(rhs_s..rhs_e) else {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         };
         let Some(metas) = parse_lhs_metas(lhs) else {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         };
-        let (arm_effect, arm_bare_self) = analyze_rhs(self_name, &metas, rhs);
-        combined = combined.join(arm_effect);
-        bare_self |= arm_bare_self;
+        let lhs_at_meta = parse_lhs_at_meta_prefix(lhs);
+        let arm = analyze_rhs(self_name, &metas, lhs_at_meta, rhs, &mut self_at_calls);
+        combined = combined.join(arm.effect);
+        bare_self_call |= arm.bare_self_call;
+        bare_builtin_call |= arm.bare_builtin_call;
+        if let Some(tag) = arm.used_at_meta {
+            if used_at_meta.is_some_and(|prev| prev != tag) {
+                return TextualEffectInfo::ALWAYS;
+            }
+            used_at_meta = Some(tag);
+        }
+        if let Some(helper) = arm.bare_helper {
+            if bare_helper.is_some_and(|prev| prev != helper) {
+                return TextualEffectInfo::ALWAYS;
+            }
+            bare_helper = Some(helper);
+        }
         if combined == TextualEffect::Always {
-            return (TextualEffect::Always, false);
+            return TextualEffectInfo::ALWAYS;
         }
         // Consume optional `;` or `,` arm separator.
         let save = cursor;
@@ -4431,13 +4738,47 @@ pub fn textual_effect_rules_for(
             }
         }
     }
-    (combined, bare_self)
+    let guard_at_tag = match used_at_meta {
+        None => None,
+        Some(tag) => {
+            if !self_at_calls.tag_is_inert(tag) {
+                return TextualEffectInfo::ALWAYS;
+            }
+            let Some(at_tag) = AtMetaTag::from_str(tag) else {
+                return TextualEffectInfo::ALWAYS;
+            };
+            Some(at_tag)
+        }
+    };
+    let bare_helper = match bare_helper {
+        None => None,
+        Some(helper) => {
+            let Some(tag) = AtMetaTag::from_str(helper) else {
+                return TextualEffectInfo::ALWAYS;
+            };
+            Some(tag)
+        }
+    };
+    TextualEffectInfo {
+        effect: combined,
+        bare_self_call,
+        bare_builtin_call,
+        guard_at_tag,
+        bare_helper,
+    }
 }
 
 /// Conservative static classification of a `macro_rules!` definition's rules (the interior of
-/// `macro_rules! m { <rules> }`).
+/// `macro_rules! m { <rules> }`). Collapses context-dependent preconditions (`bare_builtin_call`,
+/// `guard_at_tag`, `bare_helper`) to [`TextualEffect::Always`] because this helper does not
+/// return them to the caller.
 pub fn textual_effect_rules(rules: &str) -> TextualEffect {
-    textual_effect_rules_for("", rules, false).0
+    let info = textual_effect_rules_for("", rules, false);
+    if info.bare_builtin_call || info.guard_at_tag.is_some() || info.bare_helper.is_some() {
+        TextualEffect::Always
+    } else {
+        info.effect
+    }
 }
 
 /// Classifies a `macro` 2.0 definition with its name `self_name`, optional parameter list
@@ -4446,13 +4787,33 @@ pub fn textual_effect_macro2_for(
     self_name: &str,
     params: Option<&str>,
     body: &str,
-) -> (TextualEffect, bool) {
+) -> TextualEffectInfo {
     match params {
         Some(lhs) => {
             let Some(metas) = parse_lhs_metas(lhs) else {
-                return (TextualEffect::Always, false);
+                return TextualEffectInfo::ALWAYS;
             };
-            analyze_rhs(self_name, &metas, body)
+            let mut self_at_calls = SelfAtCalls::new();
+            let arm = analyze_rhs(self_name, &metas, None, body, &mut self_at_calls);
+            if arm.effect == TextualEffect::Always || arm.used_at_meta.is_some() {
+                return TextualEffectInfo::ALWAYS;
+            }
+            let bare_helper = match arm.bare_helper {
+                None => None,
+                Some(helper) => {
+                    let Some(tag) = AtMetaTag::from_str(helper) else {
+                        return TextualEffectInfo::ALWAYS;
+                    };
+                    Some(tag)
+                }
+            };
+            TextualEffectInfo {
+                effect: arm.effect,
+                bare_self_call: arm.bare_self_call,
+                bare_builtin_call: arm.bare_builtin_call,
+                guard_at_tag: None,
+                bare_helper,
+            }
         }
         None => textual_effect_rules_for(self_name, body, false),
     }
@@ -4460,7 +4821,12 @@ pub fn textual_effect_macro2_for(
 
 /// Conservative static classification of a `macro` 2.0 definition.
 pub fn textual_effect_macro2(params: Option<&str>, body: &str) -> TextualEffect {
-    textual_effect_macro2_for("", params, body).0
+    let info = textual_effect_macro2_for("", params, body);
+    if info.bare_builtin_call || info.guard_at_tag.is_some() || info.bare_helper.is_some() {
+        TextualEffect::Always
+    } else {
+        info.effect
+    }
 }
 
 /// Fast single-pass token scan of a function-like macro call's input arguments: returns `true`

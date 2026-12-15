@@ -1133,8 +1133,9 @@ fn h() {
     #[test]
     fn textual_effect_classifies_real_world_and_adversarial_macros() {
         use super::{
-            TextualEffect, call_input_may_emit_textual, is_non_textual_builtin,
-            textual_effect_macro2, textual_effect_rules, textual_effect_rules_for,
+            AtMetaTag, TextualEffect, TextualEffectInfo, call_input_may_emit_textual,
+            call_input_passes_at_meta_guard, is_non_textual_builtin, textual_effect_macro2,
+            textual_effect_rules, textual_effect_rules_for,
         };
 
         // 1. ripgrep's `rgtest!`: only `#[test]`, `stringify!` inside fn body, `:ident` & `:expr`.
@@ -1199,7 +1200,13 @@ fn h() {
         "#;
         assert_eq!(
             textual_effect_rules_for("s_no_extra_traits", libc_s, false),
-            (TextualEffect::IfInputMay, true),
+            TextualEffectInfo {
+                effect: TextualEffect::IfInputMay,
+                bare_self_call: true,
+                bare_builtin_call: false,
+                guard_at_tag: None,
+                bare_helper: None,
+            },
         );
         assert!(!call_input_may_emit_textual("pub struct Foo { pub a: i32, pub b: [u8; 4] }"));
         assert!(!call_input_may_emit_textual(
@@ -1244,7 +1251,13 @@ fn h() {
         "#;
         assert_eq!(
             textual_effect_rules_for("cfg_if", cfg_if, false),
-            (TextualEffect::IfInputMay, false),
+            TextualEffectInfo {
+                effect: TextualEffect::IfInputMay,
+                bare_self_call: false,
+                bare_builtin_call: false,
+                guard_at_tag: None,
+                bare_helper: None,
+            },
         );
         // Without knowing `self_name`, `$crate::cfg_if!` is an unknown macro call → Always.
         assert_eq!(textual_effect_rules(cfg_if), TextualEffect::Always);
@@ -1316,7 +1329,10 @@ fn h() {
             };
             (@ty) => { i32 };
         "#;
-        assert_eq!(textual_effect_rules_for("c_enum", c_enum_like, false).0, TextualEffect::Always);
+        assert_eq!(
+            textual_effect_rules_for("c_enum", c_enum_like, false).effect,
+            TextualEffect::Always
+        );
 
         // 12. `macro` 2.0 single-arm and multi-arm.
         assert_eq!(
@@ -1436,6 +1452,228 @@ fn h() {
                 "($name:ident) => { #[::core::prelude::v1::test] fn $name() {} };"
             ),
             TextualEffect::Never,
+        );
+
+        // 17. Real `libc-0.2.191` `s!`: bare `compile_error!` in the union arm sets
+        // `bare_builtin_call = true` (while `textual_effect_rules` stays `Always` because it
+        // drops preconditions).
+        let libc_real_s = r#"
+            ($(
+                $(#[$attr:meta])*
+                $pub:vis $t:ident $i:ident { $($field:tt)* }
+            )*) => ($(
+                s!(it: $(#[$attr])* $pub $t $i { $($field)* });
+            )*);
+            (it: $(#[$attr:meta])* $pub:vis union $i:ident { $($field:tt)* }) => (
+                compile_error!("unions cannot derive extra traits");
+            );
+            (it: $(#[$attr:meta])* $pub:vis struct $i:ident { $($field:tt)* }) => (
+                #[repr(C)]
+                #[::core::prelude::v1::derive(
+                    ::core::clone::Clone,
+                    ::core::marker::Copy,
+                    ::core::fmt::Debug,
+                )]
+                #[cfg_attr(
+                    feature = "extra_traits",
+                    ::core::prelude::v1::derive(
+                        ::core::cmp::PartialEq,
+                        ::core::cmp::Eq,
+                        ::core::hash::Hash,
+                    )
+                )]
+                #[allow(deprecated)]
+                $(#[$attr])*
+                $pub struct $i { $($field)* }
+            );
+        "#;
+        assert_eq!(
+            textual_effect_rules_for("s", libc_real_s, false),
+            TextualEffectInfo {
+                effect: TextualEffect::IfInputMay,
+                bare_self_call: true,
+                bare_builtin_call: true,
+                guard_at_tag: None,
+                bare_helper: None,
+            },
+        );
+        assert_eq!(textual_effect_rules(libc_real_s), TextualEffect::Always);
+
+        // 18. Real `libc-0.2.191` `cfg_if!` with internal `(@__apply $m:meta, $($it:item)*)`:
+        // every internal `@__apply` call passes inert `cfg(...)`, so `guard_at_tag == Some("__apply")`.
+        let libc_real_cfg_if = r#"
+            ($(
+                if #[cfg($($meta:meta),*)] { $($it:item)* }
+            ) else * else {
+                $($it2:item)*
+            }) => {
+                cfg_if! {
+                    @__items
+                    () ;
+                    $( ( ($($meta),*) ($($it)*) ), )*
+                    ( () ($($it2)*) ),
+                }
+            };
+            (@__items ($($not:meta,)*) ; ) => {};
+            (@__items ($($not:meta,)*) ; ( ($($m:meta),*) ($($it:item)*) ), $($rest:tt)*) => {
+                cfg_if! { @__apply cfg(all($($m,)* not(any($($not),*)))), $($it)* }
+                cfg_if! { @__items ($($not,)* $($m,)*) ; $($rest)* }
+            };
+            (@__apply $m:meta, $($it:item)*) => {
+                $(#[$m] $it)*
+            };
+        "#;
+        let apply_tag = AtMetaTag::from_str("__apply").unwrap();
+        assert_eq!(
+            textual_effect_rules_for("cfg_if", libc_real_cfg_if, false),
+            TextualEffectInfo {
+                effect: TextualEffect::IfInputMay,
+                bare_self_call: true,
+                bare_builtin_call: false,
+                guard_at_tag: Some(apply_tag),
+                bare_helper: None,
+            },
+        );
+        // Guard accepts public `if #[cfg(...)]`, internal `@__items`, and `@__apply cfg(...)`,
+        // and rejects `@__apply my_proc_attr, ...` or `@__apply` with no inert head.
+        assert!(call_input_passes_at_meta_guard(&apply_tag, "if #[cfg(unix)] { const A: i32 = 1; }"));
+        assert!(call_input_passes_at_meta_guard(&apply_tag, "@__items () ; ((unix) (const A: i32 = 1;)),"));
+        assert!(call_input_passes_at_meta_guard(&apply_tag, "@__apply cfg(all(unix)), const A: i32 = 1;"));
+        assert!(!call_input_passes_at_meta_guard(&apply_tag, "@__apply my_proc_attr, fn f() {}"));
+        assert!(!call_input_passes_at_meta_guard(&apply_tag, "@__apply derive(MyDerive), struct S;"));
+        assert!(!call_input_passes_at_meta_guard(&apply_tag, "@__apply"));
+
+        // Negative soundness twin: `@__apply` called internally with a non-inert attribute or
+        // dynamic `$x` head MUST be rejected as `Always`.
+        let bad_cfg_if_non_inert = r#"
+            () => { bad_cfg_if! { @__apply my_proc_attr, fn f() {} } };
+            (@__apply $m:meta, $($it:item)*) => { $(#[$m] $it)* };
+        "#;
+        assert_eq!(
+            textual_effect_rules_for("bad_cfg_if", bad_cfg_if_non_inert, false).effect,
+            TextualEffect::Always,
+        );
+        let bad_cfg_if_dynamic = r#"
+            ($($t:tt)*) => { bad_cfg_if! { $($t)* } };
+            (@__apply $m:meta, $($it:item)*) => { $(#[$m] $it)* };
+        "#;
+        assert_eq!(
+            textual_effect_rules_for("bad_cfg_if", bad_cfg_if_dynamic, false).effect,
+            TextualEffect::Always,
+        );
+
+        // 19. Real `libc-0.2.191` `s_no_extra_traits!` -> `union_with_debug!` ->
+        // `emit_union_default_via_unsafe_zeroed!` helper chain with `$(#$attr:tt)*`.
+        let libc_s_no_extra = r#"
+            ($(
+                $(#$attr:tt)*
+                $pub:vis $t:ident $i:ident { $($field:tt)* }
+            )*) => ($(
+                s_no_extra_traits!(it: $(#$attr)* $pub $t $i { $($field)* });
+            )*);
+            (it: $(#$attr:tt)* $pub:vis union $i:ident { $($field:tt)* }) => (
+                union_with_debug! { $(#$attr)* $pub union $i { $($field)* } }
+            );
+            (it: $(#$attr:tt)* $pub:vis struct $i:ident { $($field:tt)* }) => (
+                #[repr(C)]
+                #[::core::prelude::v1::derive(::core::clone::Clone, ::core::marker::Copy)]
+                $(#$attr)*
+                $pub struct $i { $($field)* }
+            );
+        "#;
+        assert_eq!(
+            textual_effect_rules_for("s_no_extra_traits", libc_s_no_extra, false),
+            TextualEffectInfo {
+                effect: TextualEffect::IfInputMay,
+                bare_self_call: true,
+                bare_builtin_call: false,
+                guard_at_tag: None,
+                bare_helper: AtMetaTag::from_str("union_with_debug"),
+            },
+        );
+        let libc_union_with_debug = r#"
+            ($( #$attr:tt )* $vis:vis union $name:ident { $($body:tt)* }) => {
+                union_with_debug! {
+                    @split_attrs,
+                    cfg_attrs: { },
+                    other_attrs: { },
+                    remaining_attrs: { $(#$attr)* },
+                    found_default_via_unsafe_zeroed: false,
+                    vis: $vis,
+                    name: $name,
+                    body: { $($body)* },
+                }
+            };
+            (
+                @split_attrs,
+                cfg_attrs: { $($cfg_attrs:tt)* },
+                other_attrs: { $($other_attrs:tt)* },
+                remaining_attrs: { #$other:tt $($tail:tt)* },
+                found_default_via_unsafe_zeroed: $found_default:tt,
+                vis: $vis:vis,
+                name: $name:ident,
+                body: { $($body:tt)* },
+            ) => {
+                union_with_debug! {
+                    @split_attrs,
+                    cfg_attrs: { $($cfg_attrs)* },
+                    other_attrs: { $($other_attrs)* #$other },
+                    remaining_attrs: { $($tail)* },
+                    found_default_via_unsafe_zeroed: $found_default,
+                    vis: $vis,
+                    name: $name,
+                    body: { $($body)* },
+                }
+            };
+            (
+                @split_attrs,
+                cfg_attrs: { $($cfg_attrs:tt)* },
+                other_attrs: { $($other_attrs:tt)* },
+                remaining_attrs: { },
+                found_default_via_unsafe_zeroed: $found_default:tt,
+                vis: $vis:vis,
+                name: $name:ident,
+                body: { $($body:tt)* },
+            ) => {
+                #[repr(C)]
+                $($other_attrs)*
+                $($cfg_attrs)*
+                $vis union $name { $($body)* }
+                emit_union_default_via_unsafe_zeroed! {
+                    found_default_via_unsafe_zeroed: $found_default,
+                    cfg_attrs: { $($cfg_attrs)* },
+                    name: $name,
+                }
+            };
+        "#;
+        assert_eq!(
+            textual_effect_rules_for("union_with_debug", libc_union_with_debug, false),
+            TextualEffectInfo {
+                effect: TextualEffect::IfInputMay,
+                bare_self_call: true,
+                bare_builtin_call: false,
+                guard_at_tag: None,
+                bare_helper: AtMetaTag::from_str("emit_union_default_via_unsafe_zeroed"),
+            },
+        );
+        let libc_emit_union_default = r#"
+            (found_default_via_unsafe_zeroed: false, cfg_attrs: { $($cfg_attrs:tt)* }, name: $name:ident,) => {};
+            (found_default_via_unsafe_zeroed: true, cfg_attrs: { $($cfg_attrs:tt)* }, name: $name:ident,) => {
+                $($cfg_attrs)*
+                impl ::core::default::Default for $name {
+                    fn default() -> Self { unsafe { ::core::mem::zeroed() } }
+                }
+            };
+        "#;
+        assert_eq!(
+            textual_effect_rules_for("emit_union_default_via_unsafe_zeroed", libc_emit_union_default, false),
+            TextualEffectInfo {
+                effect: TextualEffect::IfInputMay,
+                bare_self_call: false,
+                bare_builtin_call: false,
+                guard_at_tag: None,
+                bare_helper: None,
+            },
         );
     }
 }

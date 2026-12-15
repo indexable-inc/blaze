@@ -26,7 +26,7 @@
 
 use core::convert::Infallible;
 use core::fmt::{self, Write as _};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::shards::{CachePadded, SHARDS, ShardedReadMap, shard_of_item_key};
 use crate::sync_shim::{Lock, ReadLock};
@@ -2023,6 +2023,9 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         held: held_bodies,
         shadowed_macros: _,
         shadowed_init: _,
+        bare_builtin_shadow: _,
+        bare_helper_env: _,
+        bare_helper_dirty: _,
     } = run;
     let made = made.into_map(alloc);
     let expansions = expansions.into_map(alloc);
@@ -2463,6 +2466,9 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         prepares: _,
         shadowed_macros: _,
         shadowed_init: _,
+        bare_builtin_shadow: _,
+        bare_helper_env: _,
+        bare_helper_dirty: _,
     } = run;
     let mut notes = notes.into_vec(alloc);
     notes.sort_by_key(note_sort_key);
@@ -2951,6 +2957,9 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         prepares: _,
         shadowed_macros: _,
         shadowed_init: _,
+        bare_builtin_shadow: _,
+        bare_helper_env: _,
+        bare_helper_dirty: _,
     } = run;
     let mut notes = notes.into_vec(alloc);
     notes.sort_by_key(note_sort_key);
@@ -4254,6 +4263,16 @@ struct Run<'a, 'r, 'p> {
     shadowed_init: CachePadded<AtomicBool>,
     /// Incremental sorted set of shadowed (non-builtin) macro names for `expand_batch`.
     shadowed_macros: CachePadded<ReadLock<ShadowedMacros<'a>>>,
+    /// Lazy cache (`0` = uncomputed, `1` = no non-builtin shadowing possible, `2` = possible)
+    /// for whether any name in `blaze_zir::nested::NON_TEXTUAL_BUILTINS` can resolve to a
+    /// non-builtin macro in this crate.
+    bare_builtin_shadow: CachePadded<AtomicU8>,
+    /// Lazy cache (`0` = uncomputed, `1` = no external macro_use or external glob use in base,
+    /// `2` = external macro imports present) for same-crate `bare_helper` resolution.
+    bare_helper_env: CachePadded<AtomicU8>,
+    /// Set to `true` by [`add_lowered`] whenever a macro expansion introduces a new macro,
+    /// non-core/std `#[macro_use] extern crate`, `use ... as ...` rename, or external-dep `use`.
+    bare_helper_dirty: CachePadded<AtomicBool>,
 }
 
 impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
@@ -4274,6 +4293,9 @@ impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
             held: ShardedLog::new_in("names.run.held", alloc),
             shadowed_init: CachePadded::new(AtomicBool::new(false)),
             shadowed_macros: CachePadded::new(ReadLock::new("names.run.shadowed_macros", ShadowedMacros::new_in(alloc))),
+            bare_builtin_shadow: CachePadded::new(AtomicU8::new(0)),
+            bare_helper_env: CachePadded::new(AtomicU8::new(0)),
+            bare_helper_dirty: CachePadded::new(AtomicBool::new(false)),
         }
     }
 
@@ -4488,6 +4510,24 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
                 return false;
             }
         }
+        if cached.bare_builtin_call && self.bare_builtin_shadowed() {
+            return false;
+        }
+        if let Some(tag) = cached.guard_at_tag {
+            if src.kind != CallShape::FnLike
+                || !blaze_zir::nested::call_input_passes_at_meta_guard(&tag, src.input)
+            {
+                return false;
+            }
+        }
+        if let Some(helper) = cached.bare_helper {
+            if mac.local_inner
+                || !self.base.tables.macros.contains_key(&def)
+                || !self.bare_helper_transparent(helper.as_str(), 0)
+            {
+                return false;
+            }
+        }
         match cached.effect {
             blaze_zir::nested::TextualEffect::Never => true,
             blaze_zir::nested::TextualEffect::IfInputMay => {
@@ -4496,6 +4536,229 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
             }
             blaze_zir::nested::TextualEffect::Always => false,
         }
+    }
+}
+
+impl<'a, S> Facts<'_, 'a, '_, '_, S> {
+    /// Returns `true` if a bare invocation of any leaf builtin in
+    /// `blaze_zir::nested::NON_TEXTUAL_BUILTINS` (e.g. `compile_error!`) could resolve to a
+    /// non-builtin macro in this crate. Computed once per crate solve and invalidated monotonically
+    /// by [`add_lowered`].
+    fn bare_builtin_shadowed(&self) -> bool {
+        let state = self.run.bare_builtin_shadow.0.load(Ordering::Acquire);
+        if state != 0 {
+            return state == 2;
+        }
+        let shadowed = self.compute_bare_builtin_shadowed();
+        let next = if shadowed { 2 } else { 1 };
+        // Preserve any concurrent `2` written by `add_lowered` (`compare_exchange` from `0`).
+        let _ = self.run.bare_builtin_shadow.0.compare_exchange(
+            0,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.run.bare_builtin_shadow.0.load(Ordering::Acquire) == 2
+    }
+
+    fn compute_bare_builtin_shadowed(&self) -> bool {
+        let is_non_builtin_shadow = |m: &MacroSrc<'_>| {
+            blaze_zir::nested::is_non_textual_builtin(m.name)
+                && !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name)
+        };
+        if self.base.tables.macros.values().any(is_non_builtin_shadow) {
+            return true;
+        }
+        if self.run.tables.any_macro(is_non_builtin_shadow) {
+            return true;
+        }
+        #[cfg(feature = "records")]
+        if let Some(records) = self.base.record_macros {
+            for name in [
+                "cfg",
+                "column",
+                "compile_error",
+                "concat",
+                "concat_bytes",
+                "env",
+                "file",
+                "include_bytes",
+                "include_str",
+                "line",
+                "module_path",
+                "option_env",
+                "stringify",
+            ] {
+                if records.read(records.host.items.has_shadowing_macro(name)).unwrap_or(true) {
+                    return true;
+                }
+            }
+        }
+        if !self.root_macro_use_only_core_std() {
+            return true;
+        }
+        for (_, decls) in self.base.decls.values() {
+            if decls.uses.iter().any(use_may_shadow_builtin)
+                || decls.extern_crates.iter().any(extern_crate_has_non_core_macro_use)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff every `#[macro_use]` crate in `base.root.macro_use` is `core` or `std`.
+    fn root_macro_use_only_core_std(&self) -> bool {
+        self.base.root.macro_use.iter().all(|mu| {
+            self.base
+                .root
+                .deps
+                .iter()
+                .find(|d| d.root == mu.root)
+                .is_some_and(|d| matches!(d.name, "core" | "std"))
+        })
+    }
+
+    /// Returns `true` if `base` has no non-`core`/`std` `#[macro_use]` crates or external-dep
+    /// glob imports that could shadow a crate-local helper macro name.
+    fn bare_helper_env_clean(&self) -> bool {
+        if self.run.bare_helper_dirty.0.load(Ordering::Acquire) {
+            return false;
+        }
+        let state = self.run.bare_helper_env.0.load(Ordering::Acquire);
+        if state != 0 {
+            return state == 1;
+        }
+        let clean = self.root_macro_use_only_core_std()
+            && self.base.decls.values().all(|(_, decls)| {
+                !decls.extern_crates.iter().any(extern_crate_has_non_core_macro_use)
+                    && !decls.uses.iter().any(use_may_shadow_any_helper)
+            });
+        let next = if clean { 1 } else { 2 };
+        let _ = self.run.bare_helper_env.0.compare_exchange(
+            0,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.run.bare_helper_env.0.load(Ordering::Acquire) == 1
+    }
+
+    /// Verifies that unqualified helper macro `helper_name` resolves uniquely within this crate
+    /// to a single transparent macro definition (bounded to depth <= 4).
+    fn bare_helper_transparent(&self, helper_name: &str, depth: u8) -> bool {
+        if depth >= 4
+            || blaze_zir::nested::is_non_textual_builtin(helper_name)
+            || !self.bare_helper_env_clean()
+        {
+            return false;
+        }
+        if self.run.tables.any_macro(|m| m.name == helper_name) {
+            return false;
+        }
+        #[cfg(feature = "records")]
+        if self.base.record_macros.is_some() {
+            return false;
+        }
+        // Require a unique definition in `base.tables.macros`.
+        let mut found: Option<(ItemKey, MacroSrc<'a>)> = None;
+        for (&k, &m) in self.base.tables.macros.iter() {
+            if m.name == helper_name {
+                if found.is_some() {
+                    return false;
+                }
+                found = Some((k, m));
+            }
+        }
+        let Some((h_key, h_mac)) = found else {
+            return false;
+        };
+        if h_mac.local_inner {
+            return false;
+        }
+        // Ensure no `use` in `base.decls` binds `helper_name` from an external crate or alias.
+        for (_, decls) in self.base.decls.values() {
+            if decls.uses.iter().any(|u| use_binds_external_or_alias_name(u, helper_name)) {
+                return false;
+            }
+        }
+        let h_info = self.run.prepares.textual_effect(h_key, h_mac.name, h_mac.local_inner, h_mac.body);
+        if h_info.effect == blaze_zir::nested::TextualEffect::Always || h_info.guard_at_tag.is_some() {
+            return false;
+        }
+        if h_info.bare_builtin_call && self.bare_builtin_shadowed() {
+            return false;
+        }
+        if let Some(next_helper) = h_info.bare_helper {
+            if !self.bare_helper_transparent(next_helper.as_str(), depth + 1) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn path_is_local_or_core_std(path: &blaze_surface::Path<'_, &str>) -> bool {
+    match path.kind {
+        blaze_surface::PathKind::Crate
+        | blaze_surface::PathKind::SelfMod
+        | blaze_surface::PathKind::Super(_) => true,
+        blaze_surface::PathKind::Plain | blaze_surface::PathKind::Abs => {
+            path.segments.first().is_some_and(|&s| matches!(s, "core" | "std"))
+        }
+        blaze_surface::PathKind::DollarCrate(_) => false,
+    }
+}
+
+fn extern_crate_has_non_core_macro_use(
+    ec: &ExternCrateDecl<&str, blaze_surface::Path<'_, &str>, AVec<'_, &str>>,
+) -> bool {
+    !matches!(ec.macro_use, blaze_surface::MacroUse::None)
+        && !matches!(ec.target, ExternTarget::Dep("core" | "std"))
+}
+
+fn use_may_shadow_builtin(u: &blaze_surface::UseDecl<&str, blaze_surface::Path<'_, &str>>) -> bool {
+    match &u.leaf {
+        blaze_surface::UseForm::Glob => !path_is_local_or_core_std(&u.path),
+        blaze_surface::UseForm::Named { rename: Rename::To(alias), .. } => {
+            blaze_zir::nested::is_non_textual_builtin(alias)
+        }
+        blaze_surface::UseForm::Named { rename: Rename::Same, .. } => {
+            u.path
+                .segments
+                .last()
+                .is_some_and(|&last| blaze_zir::nested::is_non_textual_builtin(last))
+                && !path_is_local_or_core_std(&u.path)
+        }
+        blaze_surface::UseForm::Named { rename: Rename::Underscore, .. } => false,
+    }
+}
+
+fn use_may_shadow_any_helper(u: &blaze_surface::UseDecl<&str, blaze_surface::Path<'_, &str>>) -> bool {
+    match &u.leaf {
+        blaze_surface::UseForm::Glob => !path_is_local_or_core_std(&u.path),
+        blaze_surface::UseForm::Named { rename: Rename::To(_), .. } => false,
+        blaze_surface::UseForm::Named { rename: Rename::Same | Rename::Underscore, .. } => false,
+    }
+}
+
+fn use_binds_external_or_alias_name(
+    u: &blaze_surface::UseDecl<&str, blaze_surface::Path<'_, &str>>,
+    name: &str,
+) -> bool {
+    match &u.leaf {
+        blaze_surface::UseForm::Glob => !path_is_local_or_core_std(&u.path),
+        blaze_surface::UseForm::Named { rename: Rename::To(alias), .. } => *alias == name,
+        blaze_surface::UseForm::Named { rename: Rename::Same, .. } => {
+            u.path.segments.last().is_some_and(|&last| last == name)
+                && !matches!(
+                    u.path.kind,
+                    blaze_surface::PathKind::Crate
+                        | blaze_surface::PathKind::SelfMod
+                        | blaze_surface::PathKind::Super(_)
+                )
+        }
+        blaze_surface::UseForm::Named { rename: Rename::Underscore, .. } => false,
     }
 }
 
@@ -8201,15 +8464,38 @@ fn same_spelling(a: &str, b: &str) -> bool {
 
 /// A fragment's tables added to the run's.
 fn add_lowered<'a, 's>(run: &Run<'a, '_, '_>, owner: ItemKey, at: At, out: Lowered<'a, 'a, 's>) {
-    if !out.macros.is_empty() && run.shadowed_init.0.load(Ordering::Acquire) {
-        let mut shadowed = run.shadowed_macros.0.write();
-        if shadowed.initialized {
-            for (_, m) in out.macros.iter() {
-                if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
-                    shadowed.insert_sorted(m.name);
+    if !out.macros.is_empty() {
+        run.bare_helper_dirty.0.store(true, Ordering::Release);
+        for (_, m) in out.macros.iter() {
+            if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name)
+                && blaze_zir::nested::is_non_textual_builtin(m.name)
+            {
+                run.bare_builtin_shadow.0.store(2, Ordering::Release);
+            }
+        }
+        if run.shadowed_init.0.load(Ordering::Acquire) {
+            let mut shadowed = run.shadowed_macros.0.write();
+            if shadowed.initialized {
+                for (_, m) in out.macros.iter() {
+                    if !matches!(m.body, MacroBody::BuiltinFn(b) if b == m.name) {
+                        shadowed.insert_sorted(m.name);
+                    }
                 }
             }
         }
+    }
+    if out.decls.uses.iter().any(use_may_shadow_builtin)
+        || out.decls.extern_crates.iter().any(extern_crate_has_non_core_macro_use)
+    {
+        run.bare_builtin_shadow.0.store(2, Ordering::Release);
+    }
+    if out.decls.extern_crates.iter().any(extern_crate_has_non_core_macro_use)
+        || out.decls.uses.iter().any(|u| {
+            matches!(u.leaf, blaze_surface::UseForm::Named { rename: Rename::To(_), .. })
+                || !path_is_local_or_core_std(&u.path)
+        })
+    {
+        run.bare_helper_dirty.0.store(true, Ordering::Release);
     }
     let notes = run.tables.add(owner, at, out);
     run.extend_notes(notes.into_iter().map(NamesNote::Lower));
@@ -9183,5 +9469,180 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
 
         // Control: foreign `$crate` root in `roots` counts even without `local_inner_macros`.
         assert_eq!(roots_written_for(&[(0, other)], &same_plain, here), 1);
+    }
+
+    /// Rule-23 causal test for Fix #2: real `libc`-shaped macros (`s!` with bare `compile_error!`,
+    /// `cfg_if!` with `@__apply $m:meta`, and `s_no_extra_traits!` -> `union_with_debug!` ->
+    /// `emit_union_default_via_unsafe_zeroed!`) must coalesce into wide parallel `expand_batch`
+    /// waves instead of serializing 1-by-1, and shadowing `compile_error!` must soundly disable
+    /// transparency without tripping `TextualEffectViolated`.
+    #[test]
+    fn libc_style_macros_batch_into_parallel_waves_and_shadowing_stays_sound() {
+        let holder_root = Root::new(RootOpts::TEST_ARENA).expect("fixture holder root");
+        let h_alloc = holder_root.shared();
+        const PRELUDE: &str = r#"
+#![no_core]
+macro_rules! cfg_if {
+    ($(if #[cfg($($meta:meta),*)] { $($it:item)* }) else * else { $($it2:item)* }) => {
+        cfg_if! { @__items () ; $( ( ($($meta),*) ($($it)*) ), )* ( () ($($it2)*) ), }
+    };
+    (@__items ($($not:meta,)*) ; ) => {};
+    (@__items ($($not:meta,)*) ; ( ($($m:meta),*) ($($it:item)*) ), $($rest:tt)*) => {
+        cfg_if! { @__apply cfg(all($($m,)* not(any($($not),*)))), $($it)* }
+        cfg_if! { @__items ($($not,)* $($m,)*) ; $($rest)* }
+    };
+    (@__apply $m:meta, $($it:item)*) => { $(#[$m] $it)* };
+}
+macro_rules! s {
+    ($($(#[$attr:meta])* $pub:vis $t:ident $i:ident { $($field:tt)* })*) => ($(
+        s!(it: $(#[$attr])* $pub $t $i { $($field)* });
+    )*);
+    (it: $(#[$attr:meta])* $pub:vis union $i:ident { $($field:tt)* }) => (
+        compile_error!("use s_no_extra_traits");
+    );
+    (it: $(#[$attr:meta])* $pub:vis struct $i:ident { $($field:tt)* }) => (
+        #[repr(C)]
+        $(#[$attr])*
+        $pub struct $i { $($field)* }
+    );
+}
+macro_rules! emit_union_default_via_unsafe_zeroed {
+    (found: false, name: $name:ident) => {};
+    (found: true, name: $name:ident) => {
+        impl $name { pub const fn zero() -> u8 { 0 } }
+    };
+}
+macro_rules! union_with_debug {
+    ($(#$attr:tt)* $vis:vis union $name:ident { $($body:tt)* }) => {
+        #[repr(C)]
+        $(#$attr)*
+        $vis union $name { $($body)* }
+        emit_union_default_via_unsafe_zeroed! { found: true, name: $name }
+    };
+}
+macro_rules! s_no_extra_traits {
+    ($($(#$attr:tt)* $pub:vis $t:ident $i:ident { $($field:tt)* })*) => ($(
+        s_no_extra_traits!(it: $(#$attr)* $pub $t $i { $($field)* });
+    )*);
+    (it: $(#$attr:tt)* $pub:vis union $i:ident { $($field:tt)* }) => (
+        union_with_debug! { $(#$attr)* $pub union $i { $($field)* } }
+    );
+    (it: $(#$attr:tt)* $pub:vis struct $i:ident { $($field:tt)* }) => (
+        #[repr(C)]
+        $(#$attr)*
+        $pub struct $i { $($field)* }
+    );
+}
+"#;
+        let mut src = blaze_own::String::from_str_in(PRELUDE, h_alloc);
+        for i in 0..12usize {
+            src.push_str(&blaze_own::format_in!(
+                h_alloc,
+                "s! {{ pub struct S{i}A {{ pub x: u8 }} pub struct S{i}B {{ pub y: u8 }} }}\n\
+                 s_no_extra_traits! {{ pub union U{i} {{ pub a: u8 }} pub struct N{i} {{ pub b: u8 }} }}\n\
+                 cfg_if! {{ if #[cfg(on)] {{ pub const C{i}: u8 = 1; }} else {{ pub const C{i}: u8 = 2; }} }}\n"
+            ));
+        }
+
+        // Deterministic in-thread `Par` recorder: exercises the exact `expand_batch` /
+        // `call_textual_transparent` / `verify_textual_transparent` parallel wave path while
+        // counting wave widths (`n >= 2`) without spawning OS threads.
+        struct WaveCountPar {
+            stage: AtomicUsize,
+            par_waves: AtomicUsize,
+            batched_calls: AtomicUsize,
+        }
+        impl WaveCountPar {
+            fn new() -> Self {
+                Self {
+                    stage: AtomicUsize::new(crate::task::Stage::Try as usize),
+                    par_waves: AtomicUsize::new(0),
+                    batched_calls: AtomicUsize::new(0),
+                }
+            }
+        }
+        impl Par for WaveCountPar {
+            fn stage(&self, stage: crate::task::Stage) {
+                self.stage.store(stage as usize, Ordering::Relaxed);
+            }
+            fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
+                if self.stage.load(Ordering::Relaxed) == crate::task::Stage::Expand as usize && n >= 2 {
+                    self.par_waves.fetch_add(1, Ordering::Relaxed);
+                    self.batched_calls.fetch_add(n, Ordering::Relaxed);
+                }
+                for i in 0..n {
+                    out.push(f(i));
+                }
+            }
+        }
+
+        let run_case = |label: &str, text: &str, workers: usize| {
+            let files = [("/pkg/src/lib.rs", text)];
+            let sources = FixtureSources(&files);
+            let input = CrateInput {
+                name: label,
+                key: CrateItemKey(ContentId::of("w28b libc batch", label.as_bytes())),
+                edition: Edition::E2021,
+                implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+                root: "/pkg/src/lib.rs",
+                shown_from: "/pkg",
+                features: &[],
+                deps: &[],
+                cfg: &[("on", None)],
+                #[cfg(feature = "build-script")]
+                script: None,
+            };
+            let frame = Frame::new(Tag::Nameres).expect("names frame");
+            let erased = Erased::new(&frame);
+            let bump = erased.bump();
+            let prepares_box = blaze_own::Box::new_in(TestSharedBump::new(64 << 20), h_alloc);
+            let par_bump_box = blaze_own::Box::new_in(TestSharedBump::new(64 << 20), h_alloc);
+            let par = WaveCountPar::new();
+            let done = resolve_crate_verified_with(
+                &input,
+                &[],
+                Sysroot::default(),
+                &sources,
+                0,
+                &par,
+                Prepares::new_in(Bump::of(&*prepares_box)),
+                ResolveOpts {
+                    write_inner: false,
+                    parallel_bump: (workers > 1).then_some(Bump::of(&*par_bump_box)),
+                    par_workers: workers,
+                },
+                bump,
+            )
+            .expect("resolve succeeds without TextualEffectViolated");
+            let items = crate::items_record::encode(done.names, bump.alloc()).expect("items");
+            (
+                blaze_own::Vec::from_slice_in(&*items, h_alloc),
+                done.names.expansions.len(),
+                par.par_waves.load(Ordering::Relaxed),
+                par.batched_calls.load(Ordering::Relaxed),
+            )
+        };
+
+        let (serial_items, serial_exps, _, _) = run_case("libc_batch_clean", &src, 1);
+        let (par_items, par_exps, par_waves, batched_calls) = run_case("libc_batch_clean", &src, 4);
+        assert_eq!(par_items, serial_items, "parallel batched resolve must match serial byte-for-byte");
+        assert_eq!(par_exps, serial_exps);
+        assert!(serial_exps >= 100, "fixture should expand >100 recursive libc-style calls, got {serial_exps}");
+        assert!(par_waves >= 3, "libc-style s!/cfg_if!/s_no_extra_traits! must trigger parallel waves, got {par_waves}");
+        assert!(batched_calls * 2 >= serial_exps, "expected majority of calls batched (batched={batched_calls}, total={serial_exps})");
+        assert!(par_waves * 4 < serial_exps, "expected wide parallel waves (waves={par_waves} vs calls={serial_exps})");
+
+        // Soundness control: shadowing `compile_error!` with a macro that defines `macro_rules!`
+        // must disable `bare_builtin_call` transparency and still resolve cleanly without
+        // `TextualEffectViolated`!
+        let mut shadowed = blaze_own::String::from_str_in(PRELUDE, h_alloc);
+        shadowed.push_str(
+            "macro_rules! compile_error { ($msg:expr) => { macro_rules! from_shadow { () => { pub struct ShadowOk; }; } }; }\n\
+             s! { pub union TriggerShadow { pub a: u8 } }\n\
+             from_shadow!();\n",
+        );
+        let (shadow_serial, _, _, _) = run_case("libc_shadow_compile_error", &shadowed, 1);
+        let (shadow_par, _, _, _) = run_case("libc_shadow_compile_error", &shadowed, 4);
+        assert_eq!(shadow_par, shadow_serial);
     }
 }
