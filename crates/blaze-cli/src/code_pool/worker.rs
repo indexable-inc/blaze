@@ -57,7 +57,7 @@ use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::Frame;
 use bstd::procs::WakePipe;
 use bstd::sync::{CachePadded, PublishOnce};
-use bstd::sync::chan::OwnedChan;
+use bstd::sync::chan::{OwnedChan, RecvError, SendError};
 
 use crate::body_types::TreesSeen;
 use crate::engine_body_record::{SnapshotTyped, SyncTypedFrom, WorkerTypedBatch};
@@ -104,10 +104,6 @@ const TIER1_LIR_SCRATCH_RESERVE: usize = 8 << 30;
 #[expect(
     clippy::too_many_arguments,
     reason = "single canonical Maker construction site combining names, entry, start, typing, builder, watch, shared front, LTO mode, and overrides"
-)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "THE ONE canonical Maker::of_start site in blaze-cli, sealed by PoolGrant (Rule 30)"
 )]
 pub(in crate::code_pool) fn construct_maker_of_start<'n, G, T>(
     names: NamesRecords<'n>,
@@ -358,7 +354,7 @@ pub(in crate::code_pool) fn shared_fmt(
     alloc: SharedAlloc<'static>,
 ) -> String<SharedAlloc<'static>> {
     let mut s = String::new_in(alloc);
-    let _ = write!(s, "{args}");
+    write!(s, "{args}").expect("format code_pool diagnostic");
     s
 }
 
@@ -444,14 +440,15 @@ pub(crate) fn panicked_refusal(
     msg: fmt::Arguments<'_>,
     alloc: SharedAlloc<'static>,
 ) -> CodeRefusal {
-    let walk = shared_fmt(msg, alloc);
+    let mut whole = true;
+    let walk = capped_words(&msg, alloc, &mut whole);
     CodeRefusal {
         at: tabled.map(|item| (item, 0)),
         cause: None,
         walk,
         instance: None,
         site: None,
-        whole: true,
+        whole,
     }
 }
 
@@ -728,8 +725,8 @@ pub(crate) struct TierUpOutcome<'t> {
     /// Deterministic sorted `(callee_symbol, blzlir_digest)` pairs for every callee spliced into
     /// this opt record by `inline_guided_with_cache` (Rule 21 cache-key inputs).
     pub inlined_callees: &'t [([u8; 32], [u8; 32])],
-    /// `true` when cooperative shutdown interrupted opt codegen after `built_lir` was captured:
-    /// coordinator persists `built_lir` to CAS (`BLZLIR03`) without falsely marking `no_tierup`.
+    /// Interrupted by shutdown, worker failure or panic. Persist any captured
+    /// LIR, but never cache a transient failure as a permanent no-tierup.
     pub cancelled: bool,
 }
 
@@ -763,28 +760,43 @@ impl HitProgramAirLane {
     }
 
     fn push(&self, key: blaze_cas::Key, alloc: SharedAlloc<'static>) {
-        let idx = self.written.fetch_add(1, Ordering::Relaxed);
-        let (chunk_idx, off) = Self::slot_coords(idx);
-        let Some(chunk_cell) = self.chunks.get(chunk_idx) else {
-            return;
-        };
-        let slots = match chunk_cell.get() {
-            Some(slots) => slots,
-            None => {
-                let cap = 1usize << (HIT_AIR_CHUNK_SHIFT + u32::try_from(chunk_idx).unwrap_or(0));
-                let mut vec = Vec::with_capacity_in(cap, alloc);
-                for _ in 0..cap {
-                    vec.push(PublishOnce::new());
+        // Allocate before reserving an index. A failed allocation must never
+        // leave a hole that stops every later drain. PublishOnce::set can lose
+        // while the winner is still WRITING, before get can see its value.
+        let mut idx = self.written.load(Ordering::Relaxed);
+        loop {
+            let (chunk_idx, off) = Self::slot_coords(idx);
+            let cell = self.chunks.get(chunk_idx).expect("AIR lane covers the global record cap");
+            let slots = match cell.get() {
+                Some(slots) => slots,
+                None => {
+                    let cap = (1usize << HIT_AIR_CHUNK_SHIFT) << chunk_idx;
+                    let mut chunk = Vec::with_capacity_in(cap, alloc);
+                    for _ in 0..cap {
+                        chunk.push(PublishOnce::new());
+                    }
+                    if let Err(unused) = cell.set(chunk) {
+                        drop(unused);
+                    }
+                    let mut spin = bstd::sync::SpinWait::new();
+                    loop {
+                        if let Some(slots) = cell.get() {
+                            break slots;
+                        }
+                        if !spin.spin() {
+                            spin = bstd::sync::SpinWait::new();
+                        }
+                    }
                 }
-                let _ = chunk_cell.set(vec);
-                match chunk_cell.get() {
-                    Some(slots) => slots,
-                    None => return,
+            };
+            let slot = slots.get(off).expect("AIR offset belongs to its chunk");
+            match self.written.compare_exchange(idx, idx + 1, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    assert!(slot.set(key).is_ok(), "AIR index reserved twice");
+                    return;
                 }
+                Err(next) => idx = next,
             }
-        };
-        if let Some(slot) = slots.get(off) {
-            let _ = slot.set(key);
         }
     }
 
@@ -797,7 +809,7 @@ impl HitProgramAirLane {
                 break;
             };
             let Some(&key) = slots.get(off).and_then(PublishOnce::get) else {
-                // Producer reserved `cur` via `written.fetch_add` and has not published the key yet;
+                // Producer reserved `cur` and has not published the key yet;
                 // stop at this watermark so the next drain picks it up cleanly.
                 break;
             };
@@ -1046,6 +1058,190 @@ impl<'c, 'f, 't, 'b> WorkerSource for RunCratesSource<'c, 'f, 't, 'b> {
 // Worker Loop 1: Canonical Tier-0 Walk & JIT Worker (epoch-persistent)
 // ---------------------------------------------------------------------------
 
+/// The coordinator owns both channels. Returning from the worker therefore
+/// disconnects neither, and JIT polling cannot distinguish Closed from Empty.
+/// Track one accepted identity across epoch resets (including warm retries).
+/// Only a successful handoff retires it. Never borrow an epoch's frame here.
+struct WorkerInbox<'a, J, K, D> {
+    jobs: &'a OwnedChan<J, SharedAlloc<'static>>,
+    done: &'a OwnedChan<D, SharedAlloc<'static>>,
+    wake: Option<&'a WakePipe>,
+    identify: fn(&J) -> K,
+    reject: &'a dyn Fn(K, &str) -> D,
+    active: Option<K>,
+    failure: Option<WorkerInitError>,
+}
+
+impl<'a, J, K, D> WorkerInbox<'a, J, K, D> {
+    fn new(
+        jobs: &'a OwnedChan<J, SharedAlloc<'static>>,
+        done: &'a OwnedChan<D, SharedAlloc<'static>>,
+        wake: Option<&'a WakePipe>,
+        identify: fn(&J) -> K,
+        reject: &'a dyn Fn(K, &str) -> D,
+    ) -> Self {
+        Self { jobs, done, wake, identify, reject, active: None, failure: None }
+    }
+
+    fn accept(&mut self, job: J) -> J {
+        debug_assert!(self.active.is_none());
+        self.active = Some((self.identify)(&job));
+        job
+    }
+
+    fn open_frame(&mut self, cx: &Cx, heap: &'static Heap) -> Option<Frame> {
+        match Frame::new(bstd::mem::Tag::Other) {
+            Ok(frame) => Some(frame),
+            Err(err) => {
+                cx.event("code_pool: worker frame allocation failed");
+                self.failure = Some(WorkerInitError::of(shared_fmt(
+                    format_args!("cannot allocate frame for {}: {err}", self.jobs.name()), heap.shared(),
+                )));
+                None
+            }
+        }
+    }
+
+    fn recv(&mut self, cx: &Cx) -> Result<J, RecvError> {
+        let job = self.jobs.recv(cx)?;
+        Ok(self.accept(job))
+    }
+
+    fn try_recv(&mut self) -> Result<J, RecvError> {
+        let job = self.jobs.try_recv()?;
+        Ok(self.accept(job))
+    }
+
+    // Every live dispatch reserves a reply slot until the coordinator consumes
+    // it (batch: workers * per_worker, JIT and suite: one per busy worker).
+    // In particular join_and_drain joins BEFORE reading. Never wait on a Cx
+    // or close the shared channel. Retain the exact reply across backpressure.
+    fn publish(&self, mut reply: D) -> bool {
+        let mut spin = bstd::sync::SpinWait::new();
+        loop {
+            match self.done.try_send(reply) {
+                Ok(()) => {
+                    if let Some(wake) = self.wake {
+                        wake.notify();
+                    }
+                    return true;
+                }
+                Err(SendError::Closed(_)) => return false,
+                Err(SendError::Full { value, .. } | SendError::Stopped { value, .. }) => {
+                    reply = value;
+                    if let Some(wake) = self.wake {
+                        wake.notify();
+                    }
+                    if !spin.spin() {
+                        spin = bstd::sync::SpinWait::new();
+                    }
+                }
+            }
+        }
+    }
+
+    fn complete(&mut self, cx: &Cx, reply: D) -> bool {
+        let delivered = self.publish(reply);
+        self.active = None;
+        delivered && !cx.cancelled()
+    }
+}
+
+impl<J, K, D> Drop for WorkerInbox<'_, J, K, D> {
+    fn drop(&mut self) {
+        // Closing serializes with dispatch. Even a producer that has only
+        // claimed its slot must publish before try_recv can report Closed.
+        self.jobs.close();
+        let active = self.active.take();
+        let why = self.failure.as_ref().map_or(
+            "worker exited before completing its request",
+            |err| err.message.as_str(),
+        );
+        let reject = |key| self.publish((self.reject)(key, why));
+        let mut listening = active.is_none_or(reject);
+        while let Ok(job) = self.jobs.try_recv() {
+            if listening {
+                listening = reject((self.identify)(&job));
+            }
+        }
+        if let Some(wake) = self.wake {
+            wake.notify();
+        }
+    }
+}
+
+fn failed_walk<B>(
+    worker: usize,
+    row: usize,
+    symbol: [u8; 32],
+    message: String<SharedAlloc<'static>>,
+) -> WorkerDone<B> {
+    WorkerDone {
+        worker,
+        outcome: CompileOutcome {
+            row,
+            symbol,
+            result: Err(CompileError::Fatal(message)),
+            adopted_handoff: false,
+            pending: None,
+            lir_bytes: None,
+            poly_artifact: None,
+            content_key: None,
+            built_lir_key: None,
+            dep_body_ir: None,
+            make_ns: 0,
+            verify_ns: 0,
+            sizes: None,
+        },
+    }
+}
+
+type WalkInbox<'a, G, B> = WorkerInbox<'a, CompileRequest<G>, (usize, [u8; 32]), WorkerDone<B>>;
+type TierTicket = (Slot, [u8; 32], [u8; 32]);
+
+fn cancelled_tier_up<'t>(worker: TierUpWorkerId, (slot, symbol, base_key): TierTicket) -> TierUpOutcome<'t> {
+    TierUpOutcome {
+        worker, slot, symbol, base_key, compiled: None, built_lir: None,
+        inlined_callees: &[], cancelled: true,
+    }
+}
+
+fn compile_cached_tier_up<'t>(
+    worker: TierUpWorkerId,
+    cx: &Cx,
+    job: CachedLirWork<'t>,
+    cache: Option<&BlzlirBodyCache>,
+    machine: ExportLtoMachine,
+    scratch: &mut Frame,
+    out: &blaze_mem::ArenaLocal<'t>,
+) -> TierUpOutcome<'t> {
+    let CachedLirWork { slot, symbol, base_key, blzlir_bytes } = job;
+    if let Some(cache) = cache {
+        cache.insert(CodeSymbol(symbol), blzlir_bytes);
+    }
+    let opt = crate::work::unwinding(|| {
+        compile_blzlir_to_opt_with_cache_in(
+            CodeSymbol(symbol), blzlir_bytes, cache, machine, scratch, out,
+        )
+    });
+    let (compiled, inlined_callees) = match opt {
+        Ok(Some(c)) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
+        Ok(None) => {
+            cx.event("code_pool: cached Tier-1 optimization declined");
+            (None, &[][..])
+        }
+        Err(_) => {
+            cx.event("code_pool: cached Tier-1 optimization panicked");
+            reset_and_trim_scratch(scratch);
+            return cancelled_tier_up(worker, (slot, symbol, base_key));
+        }
+    };
+    TierUpOutcome {
+        worker, slot, symbol, base_key, compiled, built_lir: None, inlined_callees,
+        cancelled: false,
+    }
+}
+
 enum EpochEnd<J> {
     Done,
     Reset(Option<J>),
@@ -1087,9 +1283,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     shared_front: &SharedLazyFrontHandle,
     procs_side: ProcsSide<'w>,
     procs_relay: &'w WorkerProcsRelay,
-    jobs: &OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>,
-    done: &OwnedChan<WorkerDone<S::PendingBatch>, SharedAlloc<'static>>,
-    wake: Option<&WakePipe>,
+    jobs: &mut WalkInbox<'_, S::Grant, S::PendingBatch>,
     stop: Option<&AtomicBool>,
     active_slots: Option<&ActiveWorkerSlots>,
     worker_frame: &'w Frame,
@@ -1110,32 +1304,8 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     let parts = match source.open_epoch(worker, wcx, worker_frame, shared_front, procs) {
         Ok(parts) => parts,
         Err(err) => {
-            if let Some(job) = carry.take() {
-                let _ = done.send(
-                    wcx,
-                    WorkerDone {
-                        worker,
-                        outcome: CompileOutcome {
-                            row: job.row,
-                            symbol: job.symbol,
-                            result: Err(CompileError::Fatal(err.message)),
-                            adopted_handoff: false,
-                            pending: None,
-                            lir_bytes: None,
-                            poly_artifact: None,
-                            content_key: None,
-                            built_lir_key: None,
-                            dep_body_ir: None,
-                            make_ns: 0,
-                            verify_ns: 0,
-                            sizes: None,
-                        },
-                    },
-                );
-                if let Some(w) = wake {
-                    w.notify();
-                }
-            }
+            wcx.event("code_pool: walk worker failed to open epoch");
+            jobs.failure = Some(err);
             return EpochEnd::Done;
         }
     };
@@ -1302,6 +1472,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         let last_poly_artifact = maker.take_poly_artifact();
         let mut poly_artifact = None;
         let mut dep_body_ir: Option<DepBodyIrRecord> = None;
+        let mut reset_after_reply = false;
         let result = match made {
             Ok(Ok(ExecOk::VerifiedHit { key, under })) => {
                 makes = makes.saturating_add(1);
@@ -1325,11 +1496,15 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                 }
                 poly_artifact = last_poly_artifact;
                 if !adopted_handoff && job.order.kind == RowKind::Instance {
-                    dep_body_ir = crate::work::unwinding(|| {
+                    match crate::work::unwinding(|| {
                         source.maybe_encode_dep_body_ir(&mut maker, job.order.tabled, shared)
-                    })
-                    .ok()
-                    .flatten();
+                    }) {
+                        Ok(record) => dep_body_ir = record,
+                        Err(_) => {
+                            wcx.event("code_pool: dependency IR encoding panicked");
+                            reset_after_reply = true;
+                        }
+                    }
                 }
                 let mut out = Vec::with_capacity_in(scratch.len(), shared);
                 out.extend_from_slice(scratch.as_slice());
@@ -1340,15 +1515,16 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                 let _ = maker.take_last_make();
                 if why.scope() == blaze_ladder::scope::Scope::One {
                     let mut refusal = cross_walk_error(why, shared);
-                    if enrich_refusals {
-                        let _ = crate::work::unwinding(|| {
-                            enrich_refusal_from_maker(
-                                &maker,
-                                job.order.tabled,
-                                job.name.as_slice(),
-                                &mut refusal,
-                            );
-                        });
+                    if enrich_refusals && crate::work::unwinding(|| {
+                        enrich_refusal_from_maker(
+                            &maker,
+                            job.order.tabled,
+                            job.name.as_slice(),
+                            &mut refusal,
+                        );
+                    }).is_err() {
+                        wcx.event("code_pool: refusal enrichment panicked");
+                        reset_after_reply = true;
                     }
                     Err(CompileError::Refused(refusal))
                 } else {
@@ -1379,38 +1555,32 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         let was_panicked = matches!(&result, Err(CompileError::Panicked(_)));
         let by = wcx.until(clock.deadline_after(hand_wait));
         let sending = by.span("blaze code_pool: send compiled entry");
-        if done
-            .send(
-                &sending,
-                WorkerDone {
-                    worker,
-                    outcome: CompileOutcome {
-                        row: job.row,
-                        symbol: job.symbol,
-                        result,
-                        adopted_handoff,
-                        pending,
-                        lir_bytes,
-                        poly_artifact,
-                        content_key: content_key_val,
-                        built_lir_key,
-                        dep_body_ir,
-                        make_ns,
-                        verify_ns,
-                        sizes,
-                    },
+        if !jobs.complete(
+            &sending,
+            WorkerDone {
+                worker,
+                outcome: CompileOutcome {
+                    row: job.row,
+                    symbol: job.symbol,
+                    result,
+                    adopted_handoff,
+                    pending,
+                    lir_bytes,
+                    poly_artifact,
+                    content_key: content_key_val,
+                    built_lir_key,
+                    dep_body_ir,
+                    make_ns,
+                    verify_ns,
+                    sizes,
                 },
-            )
-            .is_err()
-        {
+            },
+        ) {
             return EpochEnd::Done;
-        }
-        if let Some(w) = wake {
-            w.notify();
         }
         // Reset the worker epoch after any caught panic so subsequent KeepGoing jobs never
         // observe half-mutated maker/frame state left behind by unwinding (Rule 3, Rule 20).
-        if was_panicked {
+        if was_panicked || reset_after_reply {
             return EpochEnd::Reset(None);
         }
 
@@ -1460,7 +1630,22 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
     enrich_refusals: bool,
     heap: &'static Heap,
 ) -> Result<(), core::convert::Infallible> {
-    let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
+    let reject = |(row, symbol), why: &str| {
+        if let Some(slots) = active_slots {
+            slots.end(worker);
+        }
+        // This path also runs during unwinding after allocation failure.
+        let mut whole = true;
+        let message = capped_words(
+            &format_args!("code_pool worker {worker}: {why}"), heap.shared(), &mut whole,
+        );
+        if !whole {
+            wcx.event("code_pool: truncated walk worker failure");
+        }
+        failed_walk(worker, row, symbol, message)
+    };
+    let mut jobs = WorkerInbox::new(jobs, done, wake, |job| (job.row, job.symbol), &reject);
+    let Some(mut worker_frame) = jobs.open_frame(wcx, heap) else {
         return Ok(());
     };
     let budget = source.epoch_budget();
@@ -1483,9 +1668,7 @@ pub(in crate::code_pool) fn run_walk_worker_loop<S: WorkerSource>(
             shared_front,
             procs_side,
             procs_relay,
-            jobs,
-            done,
-            wake,
+            &mut jobs,
             stop,
             active_slots,
             &worker_frame,
@@ -1518,9 +1701,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     shared_front: &SharedLazyFrontHandle,
     procs_side: ProcsSide<'w>,
     procs_relay: &'w WorkerProcsRelay,
-    inbox: &OwnedChan<TierUpWork<'t, S::Grant>, SharedAlloc<'static>>,
-    done_ch: &OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
-    wake: Option<&WakePipe>,
+    inbox: &mut WorkerInbox<'_, TierUpWork<'t, S::Grant>, TierTicket, TierUpOutcome<'t>>,
     stop: Option<&AtomicBool>,
     out_local: &blaze_mem::ArenaLocal<'t>,
     blzlir_cache: Option<&BlzlirBodyCache>,
@@ -1532,7 +1713,8 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
     heap: &'static Heap,
 ) -> EpochEnd<TierUpWork<'t, S::Grant>> {
     let is_stopped = || {
-        bstd::procs::CancelToken::active().is_cancelled()
+        wcx.cancelled()
+            || bstd::procs::CancelToken::active().is_cancelled()
             || stop.is_some_and(|flag| flag.load(Ordering::Acquire))
     };
     let budget = source.epoch_budget();
@@ -1560,48 +1742,13 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
         }
         match job {
             TierUpWork::FromCachedLir { slot, symbol, base_key, blzlir_bytes } => {
-                if let Some(cache) = blzlir_cache {
-                    cache.insert(CodeSymbol(symbol), blzlir_bytes);
-                }
-                let opt = crate::work::unwinding(|| {
-                    compile_blzlir_to_opt_with_cache_in(
-                        CodeSymbol(symbol),
-                        blzlir_bytes,
-                        blzlir_cache,
-                        machine,
-                        lir_scratch_frame,
-                        out_local,
-                    )
-                })
-                .ok()
-                .flatten();
-                let (compiled, inlined_callees) = match opt {
-                    Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
-                    None => {
-                        reset_and_trim_scratch(lir_scratch_frame);
-                        (None, &[][..])
-                    }
-                };
-                if done_ch
-                    .send(
-                        wcx,
-                        TierUpOutcome {
-                            worker,
-                            slot,
-                            symbol,
-                            base_key,
-                            compiled,
-                            built_lir: None,
-                            inlined_callees,
-                            cancelled: false,
-                        },
-                    )
-                    .is_err()
-                {
+                let mut reply = compile_cached_tier_up(
+                    worker, wcx, CachedLirWork { slot, symbol, base_key, blzlir_bytes },
+                    blzlir_cache, machine, lir_scratch_frame, out_local,
+                );
+                reply.cancelled |= reply.compiled.is_none() && is_stopped();
+                if !inbox.complete(wcx, reply) {
                     return EpochEnd::Done;
-                }
-                if let Some(w) = wake {
-                    w.notify();
                 }
             }
             job @ TierUpWork::LowerAndOptimize { .. } => {
@@ -1628,7 +1775,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                     );
                     let procs = procs_relay.procs_for(procs_side, worker_procs);
                     match source.open_epoch(
-                        worker.0 as usize,
+                        usize::try_from(worker.0).expect("Tier-1 worker index fits usize"),
                         wcx,
                         names_frame,
                         shared_front,
@@ -1650,29 +1797,12 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             );
                             maker_opt = Some(maker);
                         }
-                        Err(_) => {
-                            if done_ch
-                                .send(
-                                    wcx,
-                                    TierUpOutcome {
-                                        worker,
-                                        slot,
-                                        symbol,
-                                        base_key,
-                                        compiled: None,
-                                        built_lir: None,
-                                        inlined_callees: &[],
-                                        cancelled: false,
-                                    },
-                                )
-                                .is_err()
-                            {
-                                return EpochEnd::Done;
-                            }
-                            if let Some(w) = wake {
-                                w.notify();
-                            }
-                            continue;
+                        Err(err) => {
+                            // TierUpOutcome has no error payload. Cancellation
+                            // releases the slot without persisting no-tierup.
+                            wcx.event("code_pool: Tier-1 worker failed to open epoch");
+                            inbox.failure = Some(err);
+                            return EpochEnd::Done;
                         }
                     }
                 }
@@ -1704,7 +1834,8 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             lir_scratch_frame,
                             &mut encoded_buf,
                         ) {
-                            return (None, None, &[][..], false);
+                            wcx.event("code_pool: Tier-1 LIR capture declined");
+                            return (None, None, &[][..], is_stopped());
                         }
                         let lir_bytes: &'t [u8] = out_local.alloc_slice_copy(encoded_buf.as_slice());
                         if let Some(cache) = blzlir_cache {
@@ -1726,9 +1857,12 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             out_local,
                         ) {
                             Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
-                            None => (None, &[][..]),
+                            None => {
+                                wcx.event("code_pool: Tier-1 optimization declined");
+                                (None, &[][..])
+                            }
                         };
-                        (compiled, built_lir, inlined_callees, false)
+                        (compiled, built_lir, inlined_callees, compiled.is_none() && is_stopped())
                     })
                 };
 
@@ -1738,26 +1872,20 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                         if lowers == 1 {
                             *reset_at = budget.first_make_reset_at(names_frame.used());
                         }
-                        if done_ch
-                            .send(
-                                wcx,
-                                TierUpOutcome {
-                                    worker,
-                                    slot,
-                                    symbol,
-                                    base_key,
-                                    compiled,
-                                    built_lir,
-                                    inlined_callees,
-                                    cancelled,
-                                },
-                            )
-                            .is_err()
-                        {
+                        if !inbox.complete(
+                            wcx,
+                            TierUpOutcome {
+                                worker,
+                                slot,
+                                symbol,
+                                base_key,
+                                compiled,
+                                built_lir,
+                                inlined_callees,
+                                cancelled,
+                            },
+                        ) {
                             return EpochEnd::Done;
-                        }
-                        if let Some(w) = wake {
-                            w.notify();
                         }
                         if cancelled || is_stopped() {
                             return EpochEnd::Done;
@@ -1785,31 +1913,15 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                             },
                         }
                     }
-                    Err(_panicked) => {
+                    Err(_) => {
+                        wcx.event("code_pool: Tier-1 lowering or optimization panicked");
                         reset_and_trim_scratch(lir_scratch_frame);
                         if was_warm && !is_stopped() {
                             return EpochEnd::Reset(Some(job));
                         }
-                        if done_ch
-                            .send(
-                                wcx,
-                                TierUpOutcome {
-                                    worker,
-                                    slot,
-                                    symbol,
-                                    base_key,
-                                    compiled: None,
-                                    built_lir: None,
-                                    inlined_callees: &[],
-                                    cancelled: is_stopped(),
-                                },
-                            )
-                            .is_err()
-                        {
+                        let reply = cancelled_tier_up(worker, (slot, symbol, base_key));
+                        if !inbox.complete(wcx, reply) || is_stopped() {
                             return EpochEnd::Done;
-                        }
-                        if let Some(w) = wake {
-                            w.notify();
                         }
                         return EpochEnd::Reset(None);
                     }
@@ -1842,13 +1954,20 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
     machine: ExportLtoMachine,
     heap: &'static Heap,
 ) -> Result<(), core::convert::Infallible> {
+    let reject = |ticket, _: &str| cancelled_tier_up(worker, ticket);
+    let mut inbox = WorkerInbox::new(inbox, done_ch, wake, |job| match job {
+        TierUpWork::FromCachedLir { slot, symbol, base_key, .. }
+        | TierUpWork::LowerAndOptimize { slot, symbol, base_key, .. } => (*slot, *symbol, *base_key),
+    }, &reject);
     let out_local = tier_arena.local();
     let Ok(mut names_frame) = Frame::new(bstd::mem::Tag::Other) else {
+        wcx.event("code_pool: Tier-1 names frame allocation failed");
         return Ok(());
     };
     let Ok(mut lir_scratch_frame) =
         Frame::with_reserve(TIER1_LIR_SCRATCH_RESERVE, bstd::mem::Tag::Other)
     else {
+        wcx.event("code_pool: Tier-1 LIR scratch allocation failed");
         return Ok(());
     };
     let budget = source.epoch_budget();
@@ -1870,9 +1989,7 @@ pub(in crate::code_pool) fn run_tier_up_worker_loop<'t, S: WorkerSource>(
             shared_front,
             procs_side,
             procs_relay,
-            inbox,
-            done_ch,
-            wake,
+            &mut inbox,
             stop,
             &out_local,
             blzlir_cache,
@@ -1908,65 +2025,39 @@ pub(in crate::code_pool) fn run_cached_lir_worker_loop<'t>(
     blzlir_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
 ) -> Result<(), core::convert::Infallible> {
+    let reject = |ticket, _: &str| cancelled_tier_up(worker, ticket);
+    let mut inbox = WorkerInbox::new(
+        inbox, done_ch, wake, |job| (job.slot, job.symbol, job.base_key), &reject,
+    );
     let out_local = tier_arena.local();
     let Ok(mut lir_scratch_frame) =
         Frame::with_reserve(TIER1_LIR_SCRATCH_RESERVE, bstd::mem::Tag::Other)
     else {
+        wcx.event("code_pool: cached LIR scratch allocation failed");
         return Ok(());
     };
+    let is_stopped = || {
+        wcx.cancelled()
+            || bstd::procs::CancelToken::active().is_cancelled()
+            || stop.load(Ordering::Acquire)
+    };
     loop {
-        if bstd::procs::CancelToken::active().is_cancelled() || stop.load(Ordering::Acquire) {
+        if is_stopped() {
             return Ok(());
         }
         let job = match inbox.recv(wcx) {
             Ok(j) => j,
             Err(_) => return Ok(()),
         };
-        if bstd::procs::CancelToken::active().is_cancelled() || stop.load(Ordering::Acquire) {
+        if is_stopped() {
             return Ok(());
         }
-        if let Some(cache) = blzlir_cache {
-            cache.insert(CodeSymbol(job.symbol), job.blzlir_bytes);
-        }
-        let opt = crate::work::unwinding(|| {
-            compile_blzlir_to_opt_with_cache_in(
-                CodeSymbol(job.symbol),
-                job.blzlir_bytes,
-                blzlir_cache,
-                machine,
-                &mut lir_scratch_frame,
-                &out_local,
-            )
-        })
-        .ok()
-        .flatten();
-        let (compiled, inlined_callees) = match opt {
-            Some(c) => (Some((c.record_id, c.code_bytes)), c.inlined_callees),
-            None => {
-                reset_and_trim_scratch(&mut lir_scratch_frame);
-                (None, &[][..])
-            }
-        };
-        if done_ch
-            .send(
-                wcx,
-                TierUpOutcome {
-                    worker,
-                    slot: job.slot,
-                    symbol: job.symbol,
-                    base_key: job.base_key,
-                    compiled,
-                    built_lir: None,
-                    inlined_callees,
-                    cancelled: false,
-                },
-            )
-            .is_err()
-        {
+        let mut reply = compile_cached_tier_up(
+            worker, wcx, job, blzlir_cache, machine, &mut lir_scratch_frame, &out_local,
+        );
+        reply.cancelled |= reply.compiled.is_none() && is_stopped();
+        if !inbox.complete(wcx, reply) {
             return Ok(());
-        }
-        if let Some(w) = wake {
-            w.notify();
         }
     }
 }
@@ -2217,8 +2308,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
     typed: SyncTypedFrom<'t>,
     procs_side: ProcsSide<'w>,
     procs_relay: &'w WorkerProcsRelay,
-    inbox: &OwnedChan<SuiteRequest, SharedAlloc<'static>>,
-    done: &OwnedChan<SuiteDone, SharedAlloc<'static>>,
+    inbox: &mut WorkerInbox<'_, SuiteRequest, (), SuiteDone>,
     worker_frame: &'w Frame,
     reached: &Cell<usize>,
     carry: &mut Option<SuiteRequest>,
@@ -2378,7 +2468,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
 
         let by = wcx.until(clock.deadline_after(hand_wait));
         let sending = by.span("blaze code_pool: suite worker hands back entry");
-        if done.send(&sending, (worker, reply)).is_err() {
+        if !inbox.complete(&sending, (worker, reply)) {
             return EpochEnd::Done;
         }
 
@@ -2411,7 +2501,16 @@ pub(in crate::code_pool) fn run_suite_worker_loop<'s, 't>(
     done: &OwnedChan<SuiteDone, SharedAlloc<'static>>,
     heap: &'static Heap,
 ) -> Result<(), core::convert::Infallible> {
-    let Ok(mut worker_frame) = Frame::new(bstd::mem::Tag::Other) else {
+    // The relay associates the one outstanding request with its worker.
+    // An infrastructure failure must not be attributed to a body.
+    let reject = |(), why: &str| {
+        let refusal = super::panicked_refusal(
+            None, format_args!("code_pool suite worker {}: {why}", worker.0), heap.shared(),
+        );
+        (worker, Err(refusal))
+    };
+    let mut inbox = WorkerInbox::new(inbox, done, None, |_| (), &reject);
+    let Some(mut worker_frame) = inbox.open_frame(wcx, heap) else {
         return Ok(());
     };
     let reached = Cell::new(0usize);
@@ -2429,8 +2528,7 @@ pub(in crate::code_pool) fn run_suite_worker_loop<'s, 't>(
             typed,
             procs_side,
             procs_relay,
-            inbox,
-            done,
+            &mut inbox,
             &worker_frame,
             &reached,
             &mut carry,
@@ -2450,6 +2548,108 @@ mod tests {
 
     use super::super::body_cache::{SCRATCH_TRIM_ABOVE, SCRATCH_TRIM_KEEP, LIR_SCRATCH_FRAME_RESERVE};
     use super::*;
+
+    #[test]
+    fn worker_exit_retires_each_accepted_row_and_disconnects_only_its_inbox() {
+        use core::num::NonZeroUsize;
+        use bstd::sync::chan::owned;
+
+        let shared = heap().shared();
+        let capacity = NonZeroUsize::new(2).expect("two in-flight rows");
+        // Failure before dispatch, during cold init, or with a carried
+        // request. Only nonblocking operations: no sleep or timeout oracle.
+        for accepted in 0..=2usize {
+            for unwind in [false, true] {
+                let jobs = owned("worker exit test inbox", capacity, shared);
+                let done = owned("worker exit test done", capacity, shared);
+                #[cfg(unix)]
+                let wake = Some(WakePipe::new().expect("worker wake pipe"));
+                #[cfg(not(unix))]
+                let wake: Option<WakePipe> = None;
+                for row in 0..accepted {
+                    jobs.try_send(row).expect("dispatch");
+                }
+                let result = crate::work::unwinding(|| {
+                    let reject = |row, why: &str| {
+                        let mut message = String::new_in(shared);
+                        message.try_push_str(why).expect("worker diagnostic");
+                        failed_walk::<()>(3, row, [7; 32], message)
+                    };
+                    let mut inbox = WorkerInbox::new(&jobs, &done, wake.as_ref(), |row| *row, &reject);
+                    if accepted == 2 {
+                        assert_eq!(inbox.try_recv(), Ok(0));
+                    }
+                    if unwind {
+                        panic!("injected worker unwind");
+                    }
+                    inbox.failure = Some(WorkerInitError::of(shared_fmt(
+                        format_args!("injected epoch failure"), shared,
+                    )));
+                });
+                assert_eq!(result.is_err(), unwind);
+                if let Some(wake) = wake {
+                    assert!(wake.clear_if_armed());
+                    assert!(!wake.clear_if_armed());
+                }
+                assert!(matches!(jobs.try_send(9), Err(SendError::Closed(_))));
+                assert!(matches!(jobs.try_recv(), Err(RecvError::Closed { .. })));
+                for row in 0..accepted {
+                    let reply = done.try_recv().expect("terminal outcome already visible");
+                    assert_eq!(reply.worker, 3);
+                    assert_eq!(reply.outcome.row, row);
+                    assert_eq!(reply.outcome.symbol, [7; 32]);
+                    let Err(CompileError::Fatal(message)) = reply.outcome.result else {
+                        panic!("expected a fatal worker failure");
+                    };
+                    if !unwind {
+                        assert!(message.as_str().contains("injected epoch failure"));
+                    }
+                }
+                assert!(matches!(done.try_recv(), Err(RecvError::Empty { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_worker_preserves_completed_reply_and_retires_only_pending_tickets() {
+        use core::num::{NonZeroU32, NonZeroUsize};
+        use bstd::sync::chan::owned;
+
+        let io: bstd::io::Io = bstd::test::native("/tmp".as_ref()).expect("test world");
+        io.with_test_workers(NonZeroU32::MIN, |cx| {
+            let cancel = bstd::cx::CancelSource::new();
+            let child = cx.with_cancel_token(&cancel.token());
+            let shared = heap().shared();
+            let cap = NonZeroUsize::new(2).expect("two tickets");
+            let jobs = owned("Tier-1 tickets", cap, shared);
+            let done = owned("Tier-1 replies", cap, shared);
+            let first = (Slot(2), [3; 32], [4; 32]);
+            let second = (Slot(5), [6; 32], [7; 32]);
+            jobs.try_send(first).expect("first ticket");
+            jobs.try_send(second).expect("second ticket");
+            let worker = TierUpWorkerId(1);
+            let reject = |ticket, _: &str| cancelled_tier_up(worker, ticket);
+            let mut inbox = WorkerInbox::new(&jobs, &done, None, |ticket| *ticket, &reject);
+            assert_eq!(inbox.try_recv(), Ok(first));
+            let mut reply = cancelled_tier_up(worker, first);
+            reply.built_lir = Some(([8; 32], b"captured"));
+            cancel.cancel();
+            jobs.close();
+            assert!(!inbox.complete(&child, reply));
+            drop(inbox);
+            let captured = done.try_recv().expect("completed reply");
+            assert_eq!(captured.built_lir, reply.built_lir);
+            let pending = done.try_recv().expect("pending cancellation");
+            assert_eq!((pending.slot, pending.symbol, pending.base_key), second);
+            assert!(pending.cancelled && pending.compiled.is_none() && pending.built_lir.is_none());
+            assert!(matches!(done.try_recv(), Err(RecvError::Empty { .. })));
+
+            // Normal teardown with both channels closed has no outstanding work.
+            done.close();
+            drop(WorkerInbox::new(&jobs, &done, None, |ticket| *ticket, &reject));
+            assert!(matches!(done.try_recv(), Err(RecvError::Closed { .. })));
+        });
+    }
 
     #[derive(Debug)]
     struct FakeMaker {
@@ -2630,6 +2830,24 @@ mod tests {
     }
 
     #[test]
+    fn air_drain_stops_at_an_unpublished_ticket_then_resumes_in_order() {
+        let lane = HitProgramAirLane::new();
+        let heap = heap();
+        let key = |byte| blaze_cas::Key(blaze_ids::ContentId([byte; 32]));
+        lane.push(key(1), heap.shared());
+        // Pause writer two between reserving its index and publishing its key.
+        assert_eq!(lane.written.fetch_add(1, Ordering::Relaxed), 1);
+        lane.push(key(3), heap.shared());
+        let mut out = Vec::new_in(heap.alloc());
+        lane.drain(&mut out);
+        assert_eq!(out.as_slice(), &[key(1)]);
+        let chunk = lane.chunks.first().and_then(PublishOnce::get).expect("first chunk");
+        assert!(chunk.get(1).expect("reserved slot").set(key(2)).is_ok());
+        lane.drain(&mut out);
+        assert_eq!(out.as_slice(), &[key(1), key(2), key(3)]);
+    }
+
+    #[test]
     fn hit_program_air_log_records_and_drains_incrementally_lock_free() {
         let heap = blaze_own::testing::heap();
         let shared = heap.shared();
@@ -2638,7 +2856,7 @@ mod tests {
 
         let key_of = |i: u32| -> blaze_cas::Key {
             let mut b = [0u8; 32];
-            b[0] = (i % 16) as u8;
+            b[0] = i.to_le_bytes()[0] & 15;
             b[1..5].copy_from_slice(&i.to_le_bytes());
             blaze_cas::Key(blaze_ids::ContentId(b))
         };
