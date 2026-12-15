@@ -5,6 +5,8 @@
 //! (u16), target, producer, expiry (u64), key id precede strictly key-ordered rows.
 //! Each row holds four digests, a u64 byte count and one mandatory alignment flag.
 //! A signed bundle appends a detached Ed25519 signature over DOMAIN || manifest.
+//! The inline resource is one such single-entry bundle followed immediately by
+//! its complete extent object. Its address is known before any network I/O.
 
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
@@ -27,6 +29,7 @@ const VERSION: u16 = 1;
 const HEADER: usize = 8 + 2 + 2 + 32 + 32 + 8 + 32;
 const ROW: usize = 4 * 32 + 8 + 1;
 const SIGNATURE: usize = 64;
+pub const INLINE_PREFIX: usize = HEADER + ROW + SIGNATURE;
 pub const MAX_ENTRIES: usize = 1024;
 pub const MAX_BUNDLE_BYTES: usize = HEADER + MAX_ENTRIES * ROW + SIGNATURE;
 pub const MAX_EXTENT_BYTES: usize = 128 << 20;
@@ -296,6 +299,10 @@ pub fn extent_path(digest: Digest) -> String {
     alloc::format!("shard/v1/extents/{}", blaze_hex::Hex(&digest))
 }
 
+pub fn inline_path(key: Digest) -> String {
+    alloc::format!("shard/v1/inline/{}", blaze_hex::Hex(&key))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub path: String,
@@ -312,14 +319,10 @@ fn wave(
     Ok(replies)
 }
 
-/// The host submits each wave concurrently under the same absolute batch
-/// deadline and returns bodies in request order. Resolve the whole key frontier
-/// before fetching its unique extents. Nothing escapes on partial success.
-pub fn fetch_batch(
-    keys: &[Digest], pins: &[Digest], now: u64, target: Digest, producer: Digest, max_in_flight: usize,
-    mut get: impl FnMut(&[Request]) -> Result<Vec<Vec<u8>>, RemoteShardError>,
-) -> Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> {
-    if keys.len() > MAX_ENTRIES || !(1..=MAX_IN_FLIGHT).contains(&max_in_flight) {
+fn requested_keys(
+    keys: &[Digest], pins: &[Digest],
+) -> Result<Vec<Digest>, RemoteShardError> {
+    if keys.len() > MAX_ENTRIES {
         return Err(Local("invalid shard batch size or concurrency".into()));
     }
     let mut requested = keys.to_vec();
@@ -328,6 +331,76 @@ pub fn fetch_batch(
     if !keys.is_empty() && pins.is_empty() {
         return Err(Security(Refusal::UntrustedKey));
     }
+    Ok(requested)
+}
+
+/// Submit the entire deduplicated frontier once. The host bounds outstanding
+/// bytes and concurrency while refilling slots as replies arrive. Only a real
+/// HTTP 404 is an absent key. Defer other misses until every received body is
+/// authenticated so an unavailable peer cannot mask a signature refusal.
+pub fn fetch_inline_batch(
+    keys: &[Digest], pins: &[Digest], now: u64, target: Digest, producer: Digest,
+    get: impl FnOnce(&[Request]) -> Result<Vec<Result<Vec<u8>, RemoteShardError>>, RemoteShardError>,
+) -> Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> {
+    let requested = requested_keys(keys, pins)?;
+    let trusted = pin_index(pins);
+    let mut rows = Vec::with_capacity(requested.len());
+    let mut remaining = MAX_BATCH_BYTES;
+    let mut expiry = u64::MAX;
+    if requested.is_empty() {
+        return Ok((expiry, rows));
+    }
+    let requests: Vec<_> = requested.iter().map(|&key| Request {
+        path: inline_path(key), limit: INLINE_PREFIX + MAX_EXTENT_BYTES,
+    }).collect();
+    let replies = get(&requests)?;
+    if replies.len() != requested.len() {
+        return Err(Security(Refusal::InvalidLength));
+    }
+    let mut miss = None;
+    for (key, reply) in requested.iter().zip(replies) {
+        let bytes = match reply {
+            Ok(body) => body,
+            Err(RemoteShardError::Miss(RemoteShardMiss::NotFound)) => continue,
+            Err(why @ RemoteShardError::Miss(_)) => {
+                miss = Some(why);
+                continue;
+            }
+            Err(why) => return Err(why),
+        };
+        let (bundle, object) = bytes.split_at_checked(INLINE_PREFIX)
+            .ok_or(Security(Refusal::InvalidLength))?;
+        if object.len() > MAX_EXTENT_BYTES {
+            return Err(Security(Refusal::InvalidLength));
+        }
+        remaining = remaining.checked_sub(object.len()).ok_or(Security(Refusal::InvalidLength))?;
+        let manifest = verify_pinned(bundle, &trusted, now, target, producer)?;
+        // The exact prefix length forces decode_manifest to accept only one row.
+        let entry = manifest.entries[0];
+        if entry.shard_key != *key {
+            return Err(Security(Refusal::WrongKey));
+        }
+        verify_extent(&entry, object)?;
+        expiry = expiry.min(manifest.expires_at_unix_secs);
+        rows.push((entry, Arc::from(object)));
+    }
+    if let Some(why) = miss {
+        return Err(why);
+    }
+    Ok((expiry, rows))
+}
+
+/// The host submits each wave concurrently under the same absolute batch
+/// deadline and returns bodies in request order. Resolve the whole key frontier
+/// before fetching its unique extents. Nothing escapes on partial success.
+pub fn fetch_batch(
+    keys: &[Digest], pins: &[Digest], now: u64, target: Digest, producer: Digest, max_in_flight: usize,
+    mut get: impl FnMut(&[Request]) -> Result<Vec<Vec<u8>>, RemoteShardError>,
+) -> Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> {
+    if !(1..=MAX_IN_FLIGHT).contains(&max_in_flight) {
+        return Err(Local("invalid shard batch size or concurrency".into()));
+    }
+    let requested = requested_keys(keys, pins)?;
     let trusted = pin_index(pins);
     let mut entries = Vec::with_capacity(requested.len());
     let mut unique = BTreeMap::<Digest, Entry>::new();
@@ -400,9 +473,10 @@ pub fn fetch_batch(
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, DOMAIN, Digest, Entry, HEADER, Local, MAX_BUNDLE_BYTES, MAX_IN_FLIGHT, Manifest,
+        Arc, DOMAIN, Digest, Entry, HEADER, INLINE_PREFIX, Local, MAX_BUNDLE_BYTES, MAX_IN_FLIGHT, Manifest,
         ROW, Refusal, RemoteShardError::Miss, RemoteShardMiss, Security, b3, decode_signed_bundle,
-        encode_manifest, encode_signed_bundle, extent_path, fetch_batch, key_id, verify_bundle, verify_extent,
+        encode_manifest, encode_signed_bundle, extent_path, fetch_batch, fetch_inline_batch, inline_path,
+        key_id, verify_bundle, verify_extent,
     };
     use blaze_ids::extent::{ExtentEntry, ExtentKind, ExtentManifestMode, ExtentRef, ManifestRole, UnifiedExtentManifest};
     use blaze_pqc::ed25519_sign::Ed25519SigningKey;
@@ -449,6 +523,94 @@ mod tests {
         let signature = signer.sign_parts(&[DOMAIN, &body]);
         let bytes = encode_signed_bundle(&manifest, &signature).expect("signed envelope");
         (manifest, public, bytes)
+    }
+
+    fn inline(key: u8) -> (Digest, Vec<u8>) {
+        let bytes = object(key);
+        let (_, pin, mut bundle) = sign(vec![row(key, &bytes)]);
+        bundle.extend_from_slice(&bytes);
+        (pin, bundle)
+    }
+
+    #[test]
+    fn inline_wave_fetches_each_key_once_and_keeps_hits_across_misses() {
+        let (pin, first) = inline(1);
+        let (_, last) = inline(3);
+        let keys = [[3; 32], [1; 32], [2; 32], [3; 32], [2; 32]];
+        let (expiry, rows) = fetch_inline_batch(&keys, &[pin], NOW, TARGET, PRODUCER, |wave| {
+            assert_eq!(wave.len(), 3);
+            for (request, key) in wave.iter().zip(1..=3) {
+                assert_eq!(request.path, inline_path([key; 32]));
+            }
+            Ok(vec![Ok(first), Err(Miss(RemoteShardMiss::NotFound)), Ok(last)])
+        }).expect("two authenticated hits");
+        assert_eq!(expiry, NOW + 1);
+        assert_eq!(rows.len(), 2);
+        for ((entry, bytes), key) in rows.iter().zip([1, 3]) {
+            assert_eq!(*entry, row(key, &object(key)));
+            assert_eq!(bytes.as_ref(), object(key).as_slice());
+        }
+
+        let mut widths = Vec::new();
+        let misses = fetch_inline_batch(&keys, &[pin], NOW, TARGET, PRODUCER, |wave| {
+            widths.push(wave.len());
+            Ok(vec![Err(Miss(RemoteShardMiss::NotFound)); wave.len()])
+        }).expect("all absent");
+        assert_eq!(widths, [3]);
+        assert!(misses.1.is_empty());
+    }
+
+    #[test]
+    fn inline_rejects_misdirected_or_tampered_last_hit_before_returning_any_rows() {
+        let (pin, first) = inline(1);
+        let (_, mut last) = inline(2);
+        let check = |reply: &[u8]| {
+            fetch_inline_batch(&[[1; 32], [2; 32]], &[pin], NOW, TARGET, PRODUCER, |_| {
+                Ok(vec![Ok(first.clone()), Ok(reply.to_vec())])
+            })
+        };
+        assert_eq!(check(&first), Err(Security(Refusal::WrongKey)));
+        assert_eq!(check(&[]), Err(Security(Refusal::InvalidLength)));
+        assert_eq!(check(&last[..INLINE_PREFIX - 1]), Err(Security(Refusal::InvalidLength)));
+        assert_eq!(check(&last[..INLINE_PREFIX]), Err(Security(Refusal::InvalidLength)));
+        last[INLINE_PREFIX - 1] ^= 1;
+        assert!(matches!(check(&last), Err(Security(Refusal::Signature(_)))));
+        last[INLINE_PREFIX - 1] ^= 1;
+        for offset in [INLINE_PREFIX, INLINE_PREFIX + 16_384] {
+            last[offset] ^= 1;
+            assert_eq!(check(&last), Err(Security(Refusal::DigestMismatch)));
+            last[offset] ^= 1;
+        }
+        last.push(0);
+        assert_eq!(check(&last), Err(Security(Refusal::InvalidLength)));
+    }
+
+    #[test]
+    fn inline_refuses_wrong_scope_and_incomplete_waves() {
+        let (pin, hit) = inline(1);
+        let keys = [[1; 32]];
+        let check = |target, producer| {
+            fetch_inline_batch(&keys, &[pin], NOW, target, producer, |_| Ok(vec![Ok(hit.clone())]))
+        };
+        assert_eq!(check(PRODUCER, PRODUCER), Err(Security(Refusal::WrongTarget)));
+        assert_eq!(check(TARGET, TARGET), Err(Security(Refusal::WrongProducer)));
+        let partial = fetch_inline_batch(&keys, &[pin], NOW, TARGET, PRODUCER, |_| Ok(Vec::new()));
+        assert_eq!(partial, Err(Security(Refusal::InvalidLength)));
+        let untrusted = fetch_inline_batch(&keys, &[], NOW, TARGET, PRODUCER, |_| panic!("unpinned fetch"));
+        assert_eq!(untrusted, Err(Security(Refusal::UntrustedKey)));
+    }
+
+    #[test]
+    fn inline_timeout_cannot_hide_a_bad_signature() {
+        let (pin, mut hit) = inline(2);
+        let check = |bytes: &[u8]| {
+            fetch_inline_batch(&[[1; 32], [2; 32]], &[pin], NOW, TARGET, PRODUCER, |_| {
+                Ok(vec![Err(Miss(RemoteShardMiss::Timeout)), Ok(bytes.to_vec())])
+            })
+        };
+        assert_eq!(check(&hit), Err(Miss(RemoteShardMiss::Timeout)));
+        hit[INLINE_PREFIX - 1] ^= 1;
+        assert!(matches!(check(&hit), Err(Security(Refusal::Signature(_)))));
     }
 
     #[test]

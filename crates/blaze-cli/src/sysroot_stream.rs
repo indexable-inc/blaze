@@ -14,7 +14,7 @@
 
 #[cfg(feature = "fetch")]
 #[path = "remote_shards.rs"]
-mod remote_shards;
+pub(crate) mod remote_shards;
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -504,6 +504,14 @@ fn key_of(slice: &[u8]) -> CasKey {
 /// (`create_new(true)` so pre-existing symlinks in shared directories are never followed), syncs,
 /// and renames atomically into `dst`.
 fn write_atomic_exclusive(dst: &Path, bytes: &[u8]) -> Result<(), SysrootError> {
+    publish_file(dst, bytes, |part, path| std::fs::rename(part, path))
+}
+
+fn publish_file(
+    dst: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), SysrootError> {
     if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|why| SysrootError::Io {
             action: "creating directory",
@@ -555,16 +563,222 @@ fn write_atomic_exclusive(dst: &Path, bytes: &[u8]) -> Result<(), SysrootError> 
             why,
         });
     }
-    std::fs::rename(&part_path, dst).map_err(|why| {
+    publish(&part_path, dst).map_err(|why| {
         if let Err(rm_err) = std::fs::remove_file(&part_path) {
             bstd::error::ignored(rm_err, SysrootIgnore::CleanupPartFile);
         }
         SysrootError::Io {
-            action: "renaming file into place",
+            action: "publishing file",
             path: dst.display().to_string(),
             why,
         }
     })
+}
+
+/// A private home is the local compiler's trust boundary. A relocatable
+/// distribution must additionally authenticate its image against local pins.
+pub(crate) struct StdPaths {
+    local: Option<PathBuf>,
+    bundled: Vec<PathBuf>,
+    scope: ContentId,
+    pins: Option<String>,
+}
+
+pub(crate) struct StdImage {
+    pub(crate) bundled: bool,
+    pub(crate) expires: Option<u64>,
+    pub(crate) mapping: blaze_core::Mapping,
+    pub(crate) index: blaze_build::compiled_world::ToolchainShard,
+}
+
+impl StdPaths {
+    const DOMAIN: &'static [u8] = b"blaze std shard 1\0";
+
+    pub(crate) fn discover(triple: &str, compiler: ContentId) -> Result<Self, SysrootError> {
+        use blaze_paths::env_vars::{BLAZE_HOME, HOME};
+        #[cfg(windows)]
+        let roots = [HOME, blaze_paths::env_vars::USERPROFILE, blaze_paths::env_vars::LOCALAPPDATA];
+        #[cfg(not(windows))]
+        let roots = [HOME];
+        let home = std::env::var_os(BLAZE_HOME).filter(|v| !v.is_empty()).map(PathBuf::from)
+            .or_else(|| roots.into_iter().find_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
+                .map(|dir| PathBuf::from(dir).join(blaze_paths::ROOT)));
+        let exe = std::env::current_exe().map_err(|why| SysrootError::Io {
+            action: "locating bundled std shards", path: "current_exe".into(), why,
+        })?;
+        let mut paths = Self::new(home.as_deref(), &exe, triple, compiler)?;
+        paths.pins = std::env::var_os("BLAZE_SHARD_PUBLIC_KEYS")
+            .map(|keys| keys.into_string().map_err(|_| SysrootError::GlobalShard("invalid BLAZE_SHARD_PUBLIC_KEYS")))
+            .transpose()?;
+        Ok(paths)
+    }
+
+    pub(crate) fn new(home: Option<&Path>, exe: &Path, triple: &str, compiler: ContentId) -> Result<Self, SysrootError> {
+        let name = Self::filename(triple, compiler)?;
+        if home.is_some_and(|dir| !dir.is_absolute()) {
+            return Err(SysrootError::GlobalShard("std shard home must be absolute"));
+        }
+        let local = home.map(|dir| dir.join("toolchain").join(&name));
+        let mut bundled = Vec::new();
+        if let Some(dir) = exe.parent() {
+            for root in dir.parent().into_iter().chain([dir]) {
+                bundled.push(root.join("share/blaze").join(&name));
+            }
+        }
+        let target = ContentId::of("blaze target triple 1", triple.as_bytes());
+        let scope = blaze_world::ToolchainCrate::shard_scope(blaze_toolchain::PINNED, target, compiler);
+        Ok(Self { local, bundled, scope, pins: None })
+    }
+
+    fn filename(triple: &str, compiler: ContentId) -> Result<String, SysrootError> {
+        if triple.is_empty() || !triple.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            return Err(SysrootError::GlobalShard("invalid std shard target"));
+        }
+        let pin = blaze_toolchain::PINNED;
+        Ok(format!("std-{}-{triple}-{}.bzex01", blaze_hex::Hex(&compiler.0), pin.hex().as_str()))
+    }
+
+    fn read(&self, path: &Path, bundled: bool) -> Result<Option<StdImage>, SysrootError> {
+        let sig = path.with_extension("bzex01.sig");
+        if !Self::regular_file(path)? {
+            if Self::regular_file(&sig)? {
+                return Err(SysrootError::GlobalShard("std shard signature without an image"));
+            }
+            return Ok(None);
+        }
+        let mapping = blaze_core::Mapping::map_file(path).map_err(|why| SysrootError::Io {
+            action: "mapping std shard", path: path.display().to_string(), why,
+        })?;
+        // A signed distribution can be installed under BLAZE_HOME as well.
+        // Only an absent sidecar in the private home denotes a local build.
+        let expires = if Self::regular_file(&sig)? {
+            // Signed expiry followed by a detached Ed25519 signature.
+            let mut envelope = [0; 73];
+            let mut file = std::fs::File::open(&sig).map_err(|why| SysrootError::Io {
+                action: "opening std shard signature", path: sig.display().to_string(), why,
+            })?;
+            file.read_exact(&mut envelope[..72]).map_err(|why| SysrootError::Io {
+                action: "reading std shard signature", path: sig.display().to_string(), why,
+            })?;
+            if file.read(&mut envelope[72..]).map_err(|why| SysrootError::Io {
+                action: "checking std shard signature length", path: sig.display().to_string(), why,
+            })? != 0 {
+                return Err(SysrootError::GlobalShard("oversized std shard signature"));
+            }
+            let keys = self.pins.as_deref()
+                .ok_or(SysrootError::GlobalShard("signed std requires BLAZE_SHARD_PUBLIC_KEYS"))?;
+            let expiry = &envelope[..8];
+            let signature = envelope[8..72].try_into().expect("64 signature bytes");
+            let mut valid = false;
+            for key in keys.split(',') {
+                let pin = parse_hex_32("BLAZE_SHARD_PUBLIC_KEYS", key)?;
+                valid = valid || bstd::crypto::ed25519::verify_parts(
+                    &pin, &[Self::DOMAIN, &self.scope.0, expiry, mapping.bytes()], &signature,
+                ).is_ok();
+            }
+            if !valid {
+                return Err(SysrootError::GlobalShard("untrusted std shard signature"));
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| SysrootError::GlobalShard("invalid clock for signed std"))?;
+            let expires = u64::from_le_bytes(expiry.try_into().expect("8 expiry bytes"));
+            if now.as_secs() >= expires {
+                return Err(SysrootError::GlobalShard("expired std shard"));
+            }
+            Some(expires)
+        } else if bundled {
+            return Err(SysrootError::GlobalShard("bundled std shard is missing its signature"));
+        } else {
+            None
+        };
+        let index = blaze_build::compiled_world::ToolchainShard::open(mapping.bytes(), self.scope)
+            .map_err(|_| SysrootError::GlobalShard("std shard manifest, scope or digest mismatch"))?;
+        Ok(Some(StdImage { bundled, expires, mapping, index }))
+    }
+
+    fn regular_file(path: &Path) -> Result<bool, SysrootError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(SysrootError::GlobalShard("std shard and signature must be regular files")),
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(why) => Err(SysrootError::Io {
+                action: "checking std shard file", path: path.display().to_string(), why,
+            }),
+        }
+    }
+
+    pub(crate) fn load(&self) -> Result<Option<StdImage>, SysrootError> {
+        if let Some(path) = &self.local {
+            if let Some(image) = self.read(path, false)? {
+                return Ok(Some(image));
+            }
+        }
+        for path in &self.bundled {
+            if let Some(image) = self.read(path, true)? {
+                return Ok(Some(image));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn persist(&self, rows: &[(ContentId, ContentId, &[u8])]) -> Result<(), SysrootError> {
+        let path = self.local.as_deref().ok_or(SysrootError::GlobalShard("missing home for std shard"))?;
+        if self.read(path, false)?.is_some() {
+            return Ok(());
+        }
+        let bytes = blaze_build::compiled_world::ToolchainShard::encode(self.scope, rows)
+            .map_err(|_| SysrootError::GlobalShard("cannot encode std shard"))?;
+        // Link the synced inode without replacing another publisher's winner.
+        // A crash may leave a .part sibling, never a partial destination.
+        let mut won = false;
+        publish_file(path, &bytes, |part, dst| {
+            match std::fs::hard_link(part, dst) {
+                Ok(()) => won = true,
+                Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(why) => return Err(why),
+            }
+            std::fs::remove_file(part)
+        })?;
+        if !won && self.read(path, false)?.is_none() {
+            return Err(SysrootError::GlobalShard("concurrent std shard publication vanished"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn std_publication_ignores_interrupted_writes_and_preserves_the_winner() {
+    let dir = std::env::temp_dir().join(format!("blaze-std-race-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let paths = StdPaths::new(Some(&dir), &dir.join("bin/blaze"), "test-target", ContentId([7; 32])).unwrap();
+    let path = paths.local.as_ref().unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let part = path.with_extension(format!("bzex01.{}.0.part", std::process::id()));
+    std::fs::write(&part, b"interrupted").unwrap();
+    assert!(paths.load().unwrap().is_none());
+    let id = ContentId([4; 32]);
+    let barrier = std::sync::Barrier::new(2);
+    let publish = |value: u8| {
+        barrier.wait();
+        paths.persist(&[(id, ContentId([value; 32]), &[value; 128])]).unwrap();
+        let image = paths.load().unwrap().unwrap();
+        let (generation, range) = image.index.lookup(id).unwrap();
+        assert_eq!(&image.mapping.bytes()[range], &[generation.0[0]; 128]);
+        generation
+    };
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| publish(1));
+        let b = scope.spawn(|| publish(2));
+        assert_eq!(a.join().unwrap(), b.join().unwrap());
+    });
+    assert_eq!(std::fs::read(part).unwrap(), b"interrupted");
+    let mut corrupt = std::fs::read(path).unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    write_atomic_exclusive(path, &corrupt).unwrap();
+    assert!(paths.load().is_err());
+    assert!(paths.persist(&[(id, id, b"replacement")]).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Owned verified record extracted from one decoded `BZWC01` segment so worker threads can verify in
@@ -1019,9 +1233,7 @@ where
         let wire_bytes = decoder.bytes_fed();
         let header = decoder.finish().map_err(SysrootError::Bundle)?;
         let actual_sha = sha256.finish();
-        if let Some(want_sha) = expected_sha256
-            && actual_sha != want_sha
-        {
+        if let Some(want_sha) = expected_sha256.filter(|want| actual_sha != *want) {
             return Err(SysrootError::Sha256Mismatch { expected: want_sha, actual: actual_sha });
         }
         if header.segment_count == 0 {
@@ -1215,9 +1427,7 @@ enum ShardPolicy<'a> {
 
 impl ShardPolicy<'_> {
     fn check(self) -> Result<(), SysrootError> {
-        if let Self::Signed { clock, expires: Some(expires) } = self
-            && clock.wall().secs() >= expires
-        {
+        if matches!(self, Self::Signed { clock, expires: Some(expiry) } if clock.wall().secs() >= expiry) {
             use blaze_fetch::shard_cas::{RemoteShardError, RemoteShardSecurityError};
             return Err(SysrootError::RemoteShard(RemoteShardError::Security(RemoteShardSecurityError::Expired)));
         }
@@ -1387,9 +1597,7 @@ fn commit_verified_sysroot<D: Driver>(
     }
 
     let mut shelf_files_installed = 0usize;
-    if let Some(dir) = shelf_dir
-        && !shelf_blobs.is_empty()
-    {
+    if let Some(dir) = shelf_dir.filter(|_| !shelf_blobs.is_empty()) {
         for (file_id, body) in shelf_blobs {
             let name = format!("{}", blaze_hex::Hex(&file_id));
             let dst = dir.join(name);
@@ -1401,11 +1609,13 @@ fn commit_verified_sysroot<D: Driver>(
         #[cfg(not(unix))]
         let _unused_link = v2_toolchain_link;
         #[cfg(unix)]
-        if let Some(link_path) = v2_toolchain_link
-            && !link_path.try_exists().map_err(|why| SysrootError::Io {
+        let needs_link = v2_toolchain_link.map(|link_path| {
+            link_path.try_exists().map(|exists| !exists).map_err(|why| SysrootError::Io {
                 action: "checking toolchain link", path: link_path.display().to_string(), why,
-            })?
-        {
+            })
+        }).transpose()?;
+        #[cfg(unix)]
+        if let (Some(link_path), Some(true)) = (v2_toolchain_link, needs_link) {
             if let Some(parent) = link_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|why| SysrootError::Io {
                     action: "creating toolchain link directory", path: parent.display().to_string(), why,
@@ -1428,7 +1638,7 @@ fn commit_verified_sysroot<D: Driver>(
 
     if !installed_keys.is_empty() {
         // A sysroot stream cannot replace signed selections, even on a CAS miss.
-        if matches!(policy, ShardPolicy::Bundled) && let Some(directory) = imported {
+        if let (ShardPolicy::Bundled, Some(directory)) = (policy, imported) {
             directory.publish(lent).map_err(SysrootError::GlobalShard)?;
         }
         installed_keys.sort_unstable();
@@ -1725,9 +1935,7 @@ where
                         detail: "BZEX01 bundle ETag changed or disappeared while fetching segment directory".to_owned(),
                     });
                 }
-                if let (Some(a), Some(b)) = (probe_total_len, total_len)
-                    && a != b
-                {
+                if matches!((probe_total_len, total_len), (Some(a), Some(b)) if a != b) {
                     return Err(SysrootError::Http {
                         url: url_label.to_owned(),
                         detail: "BZEX01 bundle total length changed while fetching segment directory".to_owned(),
@@ -1775,10 +1983,10 @@ where
 
     // The verified graph root already pins every raw extent. Only an additional
     // wire SHA-256 pin needs a receipt for a previously verified complete stream.
-    if let Some(sha) = expected_sha256
-        && (plan.missing_segments != 0 || !bundle_verified_receipt_matches(lent, toolchain, &prefix.header.digest, sha)?)
-    {
-        return run_full_stream(open_full()?);
+    if let Some(sha) = expected_sha256 {
+        if plan.missing_segments != 0 || !bundle_verified_receipt_matches(lent, toolchain, &prefix.header.digest, sha)? {
+            return run_full_stream(open_full()?);
+        }
     }
 
     on_range_plan(&prefix.header, &plan);
@@ -1821,9 +2029,7 @@ where
                                 .to_owned(),
                         });
                     }
-                    if let Some(t) = total_len
-                        && t != prefix.total_wire_bytes
-                    {
+                    if let Some(t) = total_len.filter(|t| *t != prefix.total_wire_bytes) {
                         return Err(SysrootError::Http {
                             url: url_label.to_owned(),
                             detail: format!(
@@ -2604,7 +2810,7 @@ mod signed_shard_tests {
             .expect("open simulated shard store")
     }
 
-    fn fixture(test: impl FnOnce(&Frame, Home, Selection, Ed25519SigningKey, Objects)) {
+    fn fixture(expiry: u64, test: impl FnOnce(&Frame, Home, Selection, Ed25519SigningKey, Objects)) {
         let io = Io::simulated(SimWorld::new(2204, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, TASK_FRAME).expect("cx");
         let fs = io.need_fs().expect("fs");
@@ -2616,7 +2822,7 @@ mod signed_shard_tests {
         assert!(src.get(&CasKey(generation)).expect("read generation").is_some());
         let wanted = selection(TARGET, TOOL, b"std");
         let signer = Ed25519SigningKey::from_seed(&[17; 32]);
-        let objects = export_signed_shard_bundle(&src, &wanted, &signer, 500, cx.frame()).expect("sign source");
+        let objects = export_signed_shard_bundle(&src, &wanted, &signer, expiry, cx.frame()).expect("sign source");
         test(cx.frame(), dst, wanted, signer, objects);
     }
 
@@ -2634,8 +2840,55 @@ mod signed_shard_tests {
     }
 
     #[test]
+    fn bundled_std_checks_both_install_layouts_and_authenticates_before_use() {
+        fixture(u64::MAX, |_, _, _, signer, objects| {
+            let root = std::env::temp_dir().join(format!("blaze-std-layout-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let bin = root.join("bin");
+            let mut paths = super::StdPaths::new(Some(&root), &bin.join("blaze"), TARGET, TOOL.0).unwrap();
+            let name = format!("std-{}-{TARGET}-{}.bzex01", Hex(&TOOL.0.0), blaze_toolchain::PINNED.hex().as_str());
+            assert_eq!(paths.local, Some(root.join("toolchain").join(&name)));
+            let relative = format!("share/blaze/{name}");
+            assert_eq!(paths.bundled, vec![root.join(&relative), bin.join(&relative)]);
+            paths.pins = Some(Hex(signer.public_key()).to_string());
+            for path in &paths.bundled {
+                let signature = path.with_extension("bzex01.sig");
+                super::write_atomic_exclusive(path, &objects[&relative]).unwrap();
+                assert!(paths.load().is_err());
+                let mut sig = objects[&format!("{relative}.sig")].clone();
+                super::write_atomic_exclusive(&signature, &sig).unwrap();
+                let image = paths.load().unwrap().unwrap();
+                assert_eq!(image.mapping.bytes(), objects[&relative].as_slice());
+                drop(image);
+                sig[8] ^= 1;
+                super::write_atomic_exclusive(&signature, &sig).unwrap();
+                assert!(matches!(paths.load(), Err(super::SysrootError::GlobalShard(_))));
+                std::fs::remove_file(path).unwrap();
+                assert!(paths.load().is_err());
+                std::fs::remove_file(signature).unwrap();
+            }
+            let local = paths.local.as_ref().unwrap();
+            let signature = local.with_extension("bzex01.sig");
+            let sig = &objects[&format!("{relative}.sig")];
+            super::write_atomic_exclusive(&signature, sig).unwrap();
+            assert!(paths.persist(&[(TOOL.0, TOOL.0, b"local")]).is_err());
+            assert!(!local.try_exists().unwrap());
+            super::write_atomic_exclusive(local, &objects[&relative]).unwrap();
+            assert_eq!(paths.load().unwrap().unwrap().expires, Some(u64::MAX));
+            let mut forged = sig.clone();
+            forged[8] ^= 1;
+            for bad in [forged.as_slice(), &sig[..71], &[0; 73]] {
+                super::write_atomic_exclusive(&signature, bad).unwrap();
+                assert!(paths.load().is_err());
+                assert!(paths.persist(&[(TOOL.0, TOOL.0, b"local")]).is_err());
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
     fn signed_shard_survives_reopen_and_reexports_identically() {
-        fixture(|frame, home, wanted, signer, objects| {
+        fixture(500, |frame, home, wanted, signer, objects| {
             let dst = open(&home, 2);
             let pins = [*signer.public_key()];
             let prepared = prewarm(&dst, &wanted, &pins, 499, frame, |batch| serve(&objects, batch))
@@ -2662,7 +2915,7 @@ mod signed_shard_tests {
 
     #[test]
     fn signed_shard_refusals_and_misses_leave_store_empty() {
-        fixture(|frame, home, wanted, signer, objects| {
+        fixture(500, |frame, home, wanted, signer, objects| {
             let dst = open(&home, 2);
             let pins = [*signer.public_key()];
             let reject = |request: &Selection, trusted: &[[u8; 32]], now, replies: &Objects| {
@@ -2672,7 +2925,7 @@ mod signed_shard_tests {
             };
             reject(&wanted, &[[3; 32]], 499, &objects);
             reject(&wanted, &pins, 500, &objects);
-            let (path, bundle) = objects.iter().find(|(_, bytes)| bytes.starts_with(b"BZSC01")).expect("manifest");
+            let (path, bundle) = objects.iter().find(|(path, _)| path.starts_with("shard/v1/manifests/")).expect("manifest");
             let mut forged = Some(bundle.clone());
             *forged.as_mut().expect("response").last_mut().expect("signature") ^= 1;
             let signature_error = prewarm(&dst, &wanted, &pins, 499, frame, |batch| {
@@ -3402,6 +3655,7 @@ mod shard_http {
 
     const REQUEST: Duration = Duration::from_secs(15);
     const BATCH: Duration = Duration::from_secs(60);
+    type Reply = Result<Vec<u8>, Error>;
 
     /// One dedicated driver for both discovery and payloads. Dropping its last
     /// handle posts Stop, including on early return with other GETs in flight.
@@ -3446,55 +3700,87 @@ mod shard_http {
         }
 
         pub(super) fn get(&mut self, requests: &[Request]) -> Result<Vec<Vec<u8>>, Error> {
+            self.request_wave(requests, false)?.into_iter().collect()
+        }
+
+        pub(super) fn get_inline(&mut self, requests: &[Request]) -> Result<Vec<Reply>, Error> {
+            self.request_wave(requests, true)
+        }
+
+        fn request_wave(&mut self, requests: &[Request], inline: bool) -> Result<Vec<Reply>, Error> {
             // Keep the connection pool only on success. No other handle may
             // outlive this batch and keep cancelled requests running.
             let handle = self.handle.take().ok_or_else(|| Error::Local("shard CAS driver stopped".into()))?;
-            let bodies = self.collect(&handle, requests)?;
-            self.handle = Some(handle);
+            // Keep every received object for authentication even if another
+            // request times out. Unanswered slots retain the timeout refusal.
+            let mut bodies = vec![Err(Error::Miss(Miss::Timeout)); requests.len()];
+            match self.collect(&handle, requests, inline, &mut bodies) {
+                Ok(()) => self.handle = Some(handle),
+                Err(Error::Miss(Miss::Timeout)) if inline => {}
+                Err(why) => return Err(why),
+            }
             Ok(bodies)
         }
 
-        fn collect(&self, handle: &Handle, requests: &[Request]) -> Result<Vec<Vec<u8>>, Error> {
+        fn collect(&self, handle: &Handle, requests: &[Request], inline: bool, bodies: &mut [Reply]) -> Result<(), Error> {
+            use blaze_fetch::shard_cas::{INLINE_PREFIX, MAX_BATCH_BYTES, MAX_EXTENT_BYTES};
             let (tx, rx) = chan::unbounded();
             let mut next = requests.iter().enumerate();
             let mut active = BTreeMap::new();
-            let mut bodies = Vec::with_capacity(requests.len());
+            let mut remaining_bytes = MAX_BATCH_BYTES;
             loop {
                 // Refill on each completion, including out-of-order completions.
                 while active.len() < self.width {
+                    // Inline lengths are unknown until the reply. Reserve a
+                    // worst-case response per active slot, releasing unused
+                    // capacity on completion instead of waiting for a wave.
+                    if inline && !active.is_empty() && active.len() >= remaining_bytes / MAX_EXTENT_BYTES {
+                        break;
+                    }
                     let Some((index, request)) = next.next() else { break };
                     let url = format!("{}/{}", self.base, request.path);
                     let mut get = blaze_http::Request::get(&url, self.alloc);
                     get.gzip = false;
-                    get.most = u64::try_from(request.limit).map_err(|e| Error::Local(format!("shard limit: {e}")))?;
+                    let limit = if inline { request.limit.min(remaining_bytes + INLINE_PREFIX) } else { request.limit };
+                    get.most = u64::try_from(limit).map_err(|e| Error::Local(format!("shard limit: {e}")))?;
                     get.https_only = true;
                     let now = Instant::now();
                     let until = self.deadline.min(now.checked_add(REQUEST).ok_or(Error::Miss(Miss::Timeout))?);
                     let within = remaining(until)?;
                     let id = u64::try_from(index).map_err(|e| Error::Local(format!("shard request ID: {e}")))?;
-                    bodies.push(Vec::new());
                     active.insert(id, until);
                     handle.fetch(get, within, id, &tx);
                 }
                 // Monotone request IDs also order the absolute deadlines.
-                let Some((_, &first)) = active.first_key_value() else { return Ok(bodies) };
+                let Some((_, &first)) = active.first_key_value() else { return Ok(()) };
                 let (id, answer) = rx.recv_timeout_named("signed shard CAS response", remaining(first)?)
                     .map_err(|err| match err {
                         chan::RecvTimeoutError::Timeout => Error::Miss(Miss::Timeout),
                         chan::RecvTimeoutError::Disconnected => Error::Local("shard CAS driver disconnected".into()),
                     })?;
                 let until = active.remove(&id).ok_or_else(|| Error::Local(format!("unexpected shard response {id}")))?;
-                remaining(until)?;
                 let index = usize::try_from(id).map_err(|e| Error::Local(format!("shard response ID: {e}")))?;
-                match answer {
+                let response = match answer {
                     Fetched::Answered { status, body, .. } => {
-                        check_status(status)?;
-                        bodies[index] = body.as_slice().to_vec();
+                        check_status(status).and_then(|()| {
+                            if inline {
+                                let len = body.as_slice().len().checked_sub(INLINE_PREFIX)
+                                    .ok_or(Error::Security(Security::InvalidLength))?;
+                                remaining_bytes = remaining_bytes.checked_sub(len)
+                                    .ok_or(Error::Security(Security::InvalidLength))?;
+                            }
+                            Ok(body.as_slice().to_vec())
+                        })
                     }
-                    Fetched::TimedOut => return Err(Error::Miss(Miss::Timeout)),
-                    Fetched::Failed(error) => return Err(classify(&error.kind)),
-                }
-                remaining(self.deadline)?;
+                    Fetched::TimedOut => Err(Error::Miss(Miss::Timeout)),
+                    Fetched::Failed(error) => Err(classify(&error.kind)),
+                };
+                bodies[index] = match response {
+                    Err(why @ Error::Miss(_)) if inline => Err(why),
+                    Err(why) => return Err(why),
+                    Ok(bytes) => Ok(bytes),
+                };
+                remaining(until)?;
             }
         }
     }

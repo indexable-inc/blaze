@@ -695,6 +695,92 @@ impl<A: Allocator + Copy> ShardDelta<A> {
     }
 }
 
+/// Portable directory of sealed toolchain units. Each row carries the full
+/// closed identity and generation, independent of any store's physical slots.
+/// Offsets keep the verified index movable with its immutable mapping.
+#[derive(Debug)]
+pub struct ToolchainShard {
+    rows: Vec<(ContentId, ContentId, core::ops::Range<usize>)>,
+}
+
+impl ToolchainShard {
+    pub(super) const CONTRACT: [u8; 8] = *b"BZSTD001";
+    const ROW_HEADER: usize = 32 + 32 + 4;
+
+    pub fn encode(
+        scope: ContentId,
+        rows: &[(ContentId, ContentId, &[u8])],
+    ) -> Result<Vec<u8>, ShardError> {
+        if rows.is_empty() {
+            return Err(ShardError::HeaderBounds);
+        }
+        if rows.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(ShardError::UnsortedKeys);
+        }
+        // Check the whole image before allocating or copying any sealed units.
+        let mut total = FRAME_LEN + scope.0.len();
+        for &(_, _, image) in rows {
+            if image.is_empty() {
+                return Err(ShardError::PayloadBounds);
+            }
+            u32::try_from(image.len()).map_err(|_| ShardError::Overflow)?;
+            total = total.checked_add(Self::ROW_HEADER)
+                .and_then(|n| n.checked_add(image.len()))
+                .ok_or(ShardError::Overflow)?;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(total).map_err(|_| ShardError::Overflow)?;
+        bytes.resize(FRAME_LEN, 0);
+        bytes.extend_from_slice(&scope.0);
+        for &(id, generation, image) in rows {
+            bytes.extend_from_slice(&id.0);
+            bytes.extend_from_slice(&generation.0);
+            let len = u32::try_from(image.len()).expect("checked image length");
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(image);
+        }
+        seal_frame(&mut bytes, Self::CONTRACT).map_err(ShardError::Frame)?;
+        Ok(bytes)
+    }
+
+    /// Verify the outer manifest and every directory boundary before lookup.
+    /// The consumer verifies the selected generation and its sealed rows once.
+    pub fn open(bytes: &[u8], expected: ContentId) -> Result<Self, ShardError> {
+        let body = open_frame(bytes, Self::CONTRACT).map_err(ShardError::Frame)?;
+        let (scope, mut tail) = body.split_first_chunk::<32>().ok_or(ShardError::HeaderBounds)?;
+        if *scope != expected.0 {
+            return Err(ShardError::DigestMismatch { expected, actual: ContentId(*scope) });
+        }
+        let mut rows = Vec::new();
+        while !tail.is_empty() {
+            let (header, rest) = tail.split_first_chunk::<{ Self::ROW_HEADER }>()
+                .ok_or(ShardError::HeaderBounds)?;
+            let id = ContentId(header[..32].try_into().expect("fixed identity"));
+            let generation = ContentId(header[32..64].try_into().expect("fixed generation"));
+            if rows.last().is_some_and(|(old, _, _)| *old >= id) {
+                return Err(ShardError::UnsortedKeys);
+            }
+            let len = word(header, 64) as usize;
+            if len == 0 || len > rest.len() {
+                return Err(ShardError::PayloadBounds);
+            }
+            let start = bytes.len() - rest.len();
+            rows.push((id, generation, start..start + len));
+            tail = &rest[len..];
+        }
+        if rows.is_empty() {
+            return Err(ShardError::HeaderBounds);
+        }
+        Ok(Self { rows })
+    }
+
+    pub fn lookup(&self, id: ContentId) -> Option<(ContentId, core::ops::Range<usize>)> {
+        let index = self.rows.binary_search_by_key(&id, |row| row.0).ok()?;
+        let (_, generation, range) = &self.rows[index];
+        Some((*generation, range.clone()))
+    }
+}
+
 /// Workspace-independent store address. The source digest must cover the
 /// dependency inputs, and cfg_hash must include the selected feature set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

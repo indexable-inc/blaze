@@ -597,3 +597,75 @@ fn shard_rejects_torn_bytes_bad_digests_and_authenticated_out_of_order_keys() {
         assert_eq!(ItemShardView::from_bytes(&bad).unwrap_err(), error);
     }
 }
+
+#[test]
+fn portable_std_directory_binds_scope_and_rejects_torn_or_ambiguous_rows() {
+    let scope = ContentId([1; 32]);
+    let id = ContentId([2; 32]);
+    let generation = ContentId([3; 32]);
+    let image = SealedShardBuf::new_in(
+        &[ShardItem { key: ItemKey(1), content_hash: 42, payload: b"std" }],
+        &[],
+        Global,
+    )
+    .unwrap();
+    let row = (id, generation, image.as_bytes());
+    assert_eq!(ToolchainShard::encode(scope, &[]), Err(ShardError::HeaderBounds));
+    assert_eq!(
+        ToolchainShard::encode(scope, &[(id, generation, &[])]),
+        Err(ShardError::PayloadBounds)
+    );
+    assert_eq!(ToolchainShard::encode(scope, &[row, row]), Err(ShardError::UnsortedKeys));
+    let bytes = ToolchainShard::encode(scope, &[row]).unwrap();
+    assert!(bytes.starts_with(&MANIFEST_MAGIC));
+    let index = ToolchainShard::open(&bytes, scope).unwrap();
+    let (stored, range) = index.lookup(id).unwrap();
+    assert_eq!(stored, generation);
+    assert_eq!(&bytes[range.clone()], image.as_bytes());
+    assert_eq!(index.lookup(generation), None);
+    let view = SealedShardView::from_bytes(&bytes[range.clone()]).unwrap();
+    let mut mounts = ShardMountSet::new_in(Global);
+    let mount = mounts.mount(id, view).unwrap();
+    let reference = mounts.resolve(&dependency(id, 1)).unwrap();
+    assert_eq!(reference.mount, mount);
+    let payload = mounts.item(reference).unwrap().payload;
+    assert_eq!(payload, b"std");
+    assert!(bytes[range.clone()].as_ptr_range().contains(&payload.as_ptr()));
+    assert_eq!(mounts.mount(id, view), Err(ShardError::DuplicateShard(id)));
+    assert!(core::ptr::eq(mounts.item(reference).unwrap().payload, payload));
+    assert!(matches!(ToolchainShard::open(&bytes, id), Err(ShardError::DigestMismatch { .. })));
+    for offset in [0, 24, range.start - 1, range.start, range.end - 1] {
+        let mut bad = bytes.clone();
+        bad[offset] ^= 1;
+        assert!(ToolchainShard::open(&bad, scope).is_err());
+    }
+    assert!(ToolchainShard::open(&bytes[..bytes.len() - 1], scope).is_err());
+    let mut invalid = bytes.clone();
+    invalid[range.start - 4..range.start].fill(0xff);
+    seal_frame(&mut invalid, ToolchainShard::CONTRACT).unwrap();
+    assert!(matches!(ToolchainShard::open(&invalid, scope), Err(ShardError::PayloadBounds)));
+
+    // The reader must enforce ordering even when the outer digest is valid.
+    let mut repeated = bytes.clone();
+    repeated.extend_from_slice(&bytes[FRAME_LEN + scope.0.len()..]);
+    seal_frame(&mut repeated, ToolchainShard::CONTRACT).unwrap();
+    assert!(matches!(ToolchainShard::open(&repeated, scope), Err(ShardError::UnsortedKeys)));
+}
+
+#[test]
+fn registry_feature_sets_targets_and_compilers_use_disjoint_addresses() {
+    let mut ids = std::collections::BTreeSet::new();
+    for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        for compiler in [1, 2] {
+            for features in ["default", "default,simd", "simd"] {
+                let key = GlobalShardKey {
+                    target_triple_hash: target_triple_hash(triple),
+                    cfg_hash: ContentId::of("test registry features", features.as_bytes()).fingerprint().0,
+                    semantic_producer_id: compiler,
+                    ..global_key(b"registry/regex-1")
+                };
+                assert!(ids.insert(key.store_id()));
+            }
+        }
+    }
+}

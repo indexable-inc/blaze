@@ -14,7 +14,7 @@ use blaze_drive::{Key, Tool};
 use blaze_ids::extent::{ExtentRef, STORE_EXTENT_ALIGNMENT};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
-use blaze_ladder::front2::tables::head::FrozenHead;
+use blaze_ladder::front2::tables::head::{FrozenHead, WANT_BYTES, want_bytes};
 use blaze_own::{Arc, BTreeMap, Bump, Heap, Share, SharedAlloc, Vec};
 use blaze_scope::public_api::PublicApiSlice;
 use bstd::Cx;
@@ -45,15 +45,19 @@ pub(crate) struct GlobalShardSeed {
 
 impl GlobalShardSeed {
     fn closed(krate: &CrateAt, names: Key, target: ContentId, tool: Tool) -> Self {
+        Self::from_inputs(krate.key.0, names, target, tool)
+    }
+
+    pub(crate) fn from_inputs(key: ContentId, names: Key, target: ContentId, tool: Tool) -> Self {
         // CrateAt exposes cfg and features only through the combined unit key.
         // Bind that whole key, the Names generation and the full producer before
         // projecting any field into the narrower GlobalShardKey ABI.
         Self {
             source_content_hash: Hasher::new("blaze closed shard inputs 1")
-                .id(&krate.key.0).id(&names.0).finish(),
+                .id(&key).id(&names.0).finish(),
             target_triple_hash: target,
-            cfg_hash: krate.key.0,
-            features_hash: ContentId::of("blaze closed feature selection 1", &krate.key.0.0),
+            cfg_hash: key,
+            features_hash: ContentId::of("blaze closed feature selection 1", &key.0),
             semantic_producer_id: tool.0,
         }
     }
@@ -336,14 +340,55 @@ pub(crate) struct Globals {
     target: ContentId,
     tool: Tool,
     heap: &'static Heap,
+    triple: std::sync::Arc<str>,
+    std_cache: Option<std::sync::Arc<StdCache>>,
     units: Arc<BTreeMap<Key, Unit, Shared>, Shared>,
+}
+
+struct StdCache {
+    paths: crate::sysroot_stream::StdPaths,
+    image: Option<crate::sysroot_stream::StdImage>,
 }
 
 #[derive(Clone)]
 struct Unit {
     identity: GlobalShardKey,
     toolchain: bool,
+    // A local reseal can still include rows from a signed download.
+    expires: Option<u64>,
     mounted: Option<Arc<Mounted, Shared>>,
+}
+
+// The standing and live probes share this boundary. Arguments after "--"
+// belong to the user's program, which may have its own offline policy.
+fn shards_offline(env: Option<&std::ffi::OsStr>, args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    env.is_some_and(|raw| {
+        let raw = raw.to_string_lossy();
+        let value = raw.trim();
+        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+    }) || args.take_while(|arg| arg.as_os_str() != "--").any(|arg| arg == "--offline")
+}
+
+#[cfg(test)]
+#[test]
+fn offline_shard_policy_stops_at_program_arguments() {
+    let offline = |env: Option<&str>, args: &[&str]| {
+        shards_offline(env.map(std::ffi::OsStr::new), args.iter().copied().map(std::ffi::OsString::from))
+    };
+    assert!(offline(None, &["check", "--offline"]));
+    assert!(offline(Some("0"), &["run", "--offline", "--", "arg"]));
+    assert!(!offline(Some("false"), &["run", "--", "--offline"]));
+    assert!(offline(Some(" YES "), &["run", "--", "--offline"]));
+}
+
+fn check_expiry(expires: Option<u64>) -> Result<(), CliError> {
+    let Some(deadline) = expires else { return Ok(()) };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| invalid("invalid clock for signed dependency shard"))?;
+    if now.as_secs() >= deadline {
+        return Err(invalid("signed dependency shard expired before mounting or publication"));
+    }
+    Ok(())
 }
 
 // Snapshot::get probes the snapshot's segments. Keep the successful projection
@@ -416,7 +461,31 @@ mod pinned {
 
 enum Backing {
     Stored(pinned::Stored),
+    Mapped(blaze_core::Mapping, core::ops::Range<usize>, ExtentSpec),
+    #[cfg(feature = "fetch")]
+    Download(std::sync::Arc<[u8]>, core::ops::Range<usize>, ExtentSpec),
     Fresh(SealedShardBuf<Shared>, ExtentSpec),
+}
+
+impl Backing {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Stored(stored) => stored.bytes(),
+            Self::Fresh(buf, _) => buf.as_bytes(),
+            Self::Mapped(mapping, range, _) => &mapping.bytes()[range.clone()],
+            #[cfg(feature = "fetch")]
+            Self::Download(object, range, _) => &object[range.clone()],
+        }
+    }
+
+    fn admission(&self) -> Option<ExtentSpec> {
+        match self {
+            Self::Stored(_) => None,
+            Self::Fresh(_, spec) | Self::Mapped(_, _, spec) => Some(*spec),
+            #[cfg(feature = "fetch")]
+            Self::Download(_, _, spec) => Some(*spec),
+        }
+    }
 }
 
 struct Mounted {
@@ -432,10 +501,7 @@ struct Mounted {
 
 impl Mounted {
     fn bytes(&self) -> &[u8] {
-        match &self.backing {
-            Backing::Stored(stored) => stored.bytes(),
-            Backing::Fresh(buf, _) => buf.as_bytes(),
-        }
+        self.backing.bytes()
     }
 
     fn get(&self, key: Key) -> Option<&[u8]> {
@@ -450,40 +516,65 @@ impl Mounted {
         key: Key, physical: Key, backing: Backing, names: Key, tool: Tool, unit: &Unit, alloc: Shared,
     ) -> Result<Arc<Self, Shared>, CliError> {
         let view = match &backing {
-            Backing::Stored(stored) => {
-                let bytes = stored.bytes();
+            Backing::Fresh(buf, _) => buf.view(),
+            external => {
+                let bytes = external.bytes();
                 if generation(unit.identity.store_id(), bytes) != key {
                     return Err(CliError::Text { what: "the global shard does not match its closed dependency generation" });
                 }
                 SealedShardView::from_bytes(bytes)
                     .map_err(|_| CliError::Text { what: "invalid sealed dependency shard" })?
             }
-            Backing::Fresh(buf, _) => buf.view(),
         };
-        if !view.imports().is_empty() || view.item(LocalShardId(0)).is_none() {
-            return Err(invalid("expected a nonempty closed shard without imports"));
-        }
-        let mut mounts = ShardMountSet::new_in(alloc);
-        let mount = mounts.mount(key.0, view)
-            .map_err(|_| CliError::Text { what: "could not mount a sealed dependency shard" })?;
         let mut rows = Vec::new_in(alloc);
-        for index in 0..u32::MAX {
-            let Some(item) = mounts.item(MountedItemRef { mount, local: LocalShardId(index) }) else { break };
-            let Some(raw) = item.payload.strip_prefix(&names.0.0[..]) else {
-                return Err(CliError::Text { what: "a mounted head belongs to a different names record" });
-            };
-            let head = FrozenHead::read(raw)
-                .map_err(|_| CliError::Text { what: "a mounted dependency head is malformed" })?;
-            let record = dependency_key(names, head.want(), tool);
-            if item.key != item_key_from_content_id(record.0) || item.content_hash != payload_hash(item.payload) {
-                return Err(CliError::Text { what: "a mounted dependency head has the wrong key or digest" });
-            }
-            let start = item.payload.as_ptr() as usize - view.as_bytes().as_ptr() as usize;
-            rows.push((record, start..start + item.payload.len()));
-        }
-        drop(mounts);
+        check_heads(view, Some((names, tool)), Some(&mut rows)).map_err(invalid)?;
         Ok(Arc::new_in(Self { key: physical, generation: key, backing, rows }, alloc))
     }
+}
+
+// The portable sysroot directory has no request-specific producer. Even there,
+// validate the full frame, canonical wants, one Names key and every payload
+// before publication. With a request, also bind each row to its record key.
+fn check_heads(
+    view: SealedShardView<'_>, expected: Option<(Key, Tool)>,
+    mut index: Option<&mut Vec<(Key, core::ops::Range<usize>), Shared>>,
+) -> Result<Key, &'static str> {
+    if !view.imports().is_empty() {
+        return Err("unexpected imports in closed dependency shard");
+    }
+    let mut names = None;
+    for i in 0..u32::MAX {
+        let Some(item) = view.item(LocalShardId(i)) else { break };
+        let (prefix, raw) = item.payload.split_first_chunk::<32>().ok_or("short dependency shard row")?;
+        let key = Key(ContentId(*prefix));
+        if names.replace(key).is_some_and(|old| old != key) || item.content_hash != payload_hash(item.payload) {
+            return Err("inconsistent Names key or digest in dependency shard");
+        }
+        let head = FrozenHead::read(raw).map_err(|_| "invalid frozen dependency head")?;
+        if raw[8..8 + WANT_BYTES] != want_bytes(head.want()) {
+            return Err("noncanonical frozen dependency head");
+        }
+        if let Some((requested, tool)) = expected {
+            let record = dependency_key(requested, head.want(), tool);
+            if key != requested || item.key != item_key_from_content_id(record.0) {
+                return Err("a dependency head belongs to a different Names record or producer");
+            }
+            if let Some(rows) = index.as_mut() {
+                let start = item.payload.as_ptr() as usize - view.as_bytes().as_ptr() as usize;
+                rows.push((record, start..start + item.payload.len()));
+            }
+        }
+    }
+    names.ok_or("empty dependency shard")
+}
+
+#[cfg(feature = "fetch")]
+pub(crate) fn verify_heads(
+    identity: ContentId, names: Key, tool: Tool, bytes: &[u8],
+) -> Result<ContentId, &'static str> {
+    let view = SealedShardView::from_bytes(bytes).map_err(|_| "invalid sealed dependency shard")?;
+    check_heads(view, Some((names, tool)), None)?;
+    Ok(generation(identity, bytes).0)
 }
 
 fn payload_hash(bytes: &[u8]) -> u128 {
@@ -509,7 +600,11 @@ pub(crate) fn is_head_shard(bytes: &[u8]) -> Result<bool, &'static str> {
 
 impl Globals {
     pub(crate) fn new(target: &str, tool: Tool, heap: &'static Heap) -> Self {
-        Self { target: ContentId::of("blaze target triple 1", target.as_bytes()), tool, heap, units: Arc::new_in(BTreeMap::new_in(heap.shared()), heap.shared()) }
+        Self {
+            target: ContentId::of("blaze target triple 1", target.as_bytes()), tool, heap,
+            triple: target.into(), std_cache: None,
+            units: Arc::new_in(BTreeMap::new_in(heap.shared()), heap.shared()),
+        }
     }
 
     pub(crate) fn probe<D: Driver, S: Sharing>(
@@ -551,7 +646,7 @@ impl Globals {
                 }
                 continue;
             }
-            pending.insert(names, Unit { identity, toolchain: krate.toolchain, mounted: None });
+            pending.insert(names, Unit { identity, toolchain: krate.toolchain, expires: None, mounted: None });
         }
         if pending.is_empty() {
             return Ok(());
@@ -582,7 +677,86 @@ impl Globals {
                 unit.mounted = Some(mounted);
             }
         }
+        // The directory can contain newer, demand-extended generations.
+        // Consult the portable image and signed origin only for absent slots.
+        if pending.values().any(|unit| unit.toolchain && unit.mounted.is_none()) {
+            // Simulated stores inject paths and never consult the developer's home.
+            if self.std_cache.is_none() && !cfg!(test) {
+                let paths = crate::sysroot_stream::StdPaths::discover(&self.triple, self.tool.0)
+                    .map_err(|why| self.sysroot_error(why))?;
+                self.open_std(paths)?;
+            }
+            if let Some(image) = self.std_cache.as_ref().and_then(|cache| cache.image.as_ref()) {
+                for (names, unit) in pending.iter_mut() {
+                    if !unit.toolchain || unit.mounted.is_some() {
+                        continue;
+                    }
+                    let id = unit.identity.store_id();
+                    let Some((generation, range)) = image.index.lookup(id) else { continue };
+                    let spec = sealed_shard_extent_spec(id, &image.mapping.bytes()[range.clone()]);
+                    let backing = Backing::Mapped(image.mapping.clone(), range, spec);
+                    self.mount_external(*names, unit, generation, backing, image.expires)?;
+                }
+            }
+        }
+        let prefetch = !cfg!(test)
+            && pending.values().any(|unit| !unit.toolchain && unit.mounted.is_none())
+            && std::env::var_os("BLAZE_SHARD_ORIGIN").is_some()
+            && !shards_offline(std::env::var_os("BLAZE_OFFLINE").as_deref(), std::env::args_os().skip(1));
+        #[cfg(not(feature = "fetch"))]
+        if prefetch {
+            return Err(self.sysroot_error(crate::sysroot_stream::SysrootError::FetchFeatureDisabled));
+        }
+        #[cfg(feature = "fetch")]
+        if prefetch {
+            let missing: std::vec::Vec<_> = crates.iter().filter_map(|krate| {
+                let names = krate.names_at?;
+                let unit = pending.get(&names)?;
+                (krate.closed && !unit.toolchain && unit.mounted.is_none())
+                    .then(|| (unit.identity.store_id(), names, krate.key.0))
+            }).collect();
+            let batch = crate::sysroot_stream::remote_shards::automatic(self.target, self.tool, self.heap, &missing);
+            match batch {
+                Ok(hits) => {
+                    for (names, generation, spec, object, range, expires) in hits {
+                        let unit = pending.get_mut(&names).ok_or_else(|| invalid("unexpected remote shard"))?;
+                        self.mount_external(names, unit, generation, Backing::Download(object, range, spec), Some(expires))?;
+                    }
+                }
+                Err(blaze_fetch::shard_cas::RemoteShardError::Miss(why)) => {
+                    eprintln!("shard cache miss ({why:?}), compiling missing dependencies locally");
+                }
+                Err(why) => return Err(self.sysroot_error(crate::sysroot_stream::SysrootError::RemoteShard(why))),
+            }
+        }
         Arc::make_mut(&mut self.units).extend(pending);
+        Ok(())
+    }
+
+    fn sysroot_error(&self, why: crate::sysroot_stream::SysrootError) -> CliError {
+        CliError::Sysroot(blaze_own::Box::new_in(why, self.heap.alloc()))
+    }
+
+    fn open_std(&mut self, paths: crate::sysroot_stream::StdPaths) -> Result<(), CliError> {
+        let image = paths.load().map_err(|why| self.sysroot_error(why))?;
+        self.std_cache = Some(std::sync::Arc::new(StdCache { paths, image }));
+        Ok(())
+    }
+
+    fn mount_external(
+        &self, names: Key, unit: &mut Unit, generation: ContentId, backing: Backing, expires: Option<u64>,
+    ) -> Result<(), CliError> {
+        let spec = backing.admission().expect("external extent");
+        if spec.logical != unit.identity.store_id() || unit.mounted.is_some() {
+            return Err(invalid("unexpected closed dependency extent identity"));
+        }
+        let physical = Key(spec.key().map_err(|_| invalid("invalid external shard extent spec"))?.0);
+        let mounted = Mounted::open(
+            Key(generation), physical, backing, names, self.tool, unit, self.heap.shared(),
+        )?;
+        check_expiry(expires)?;
+        unit.expires = expires;
+        unit.mounted = Some(mounted);
         Ok(())
     }
 
@@ -656,14 +830,17 @@ impl Globals {
     ) -> Result<u32, CliError> {
         let mut updates = std::vec::Vec::new();
         let mut mounted_any = false;
+        let mut updates_std = false;
         for unit in self.units.values() {
             let Some(mounted) = &unit.mounted else { continue };
             mounted_any = true;
-            if let Backing::Fresh(buf, spec) = &mounted.backing {
-                let physical = store.admit_extent(cx, *spec, buf.as_bytes())?;
+            if let Some(spec) = mounted.backing.admission() {
+                check_expiry(unit.expires)?;
+                let physical = store.admit_extent(cx, spec, mounted.bytes())?;
                 if physical != mounted.key {
                     return Err(invalid("admitted global shard has the wrong extent key"));
                 }
+                updates_std |= unit.toolchain && matches!(&mounted.backing, Backing::Fresh(..));
                 updates.push(Entry {
                     identity: spec.logical, generation: mounted.generation,
                     slot: ShardSlot::Extent(physical), toolchain: unit.toolchain,
@@ -695,7 +872,30 @@ impl Globals {
         let keys: std::vec::Vec<_> = entries.iter().map(|entry| entry.slot.key()).collect();
         store.pin(SHARD_DATA, &keys)?;
         store.pin(GLOBAL_SHARDS_DIR_ROOT, &[key])?;
+        if updates_std {
+            if let Some(cache) = &self.std_cache {
+                if cache.image.as_ref().is_none_or(|image| image.bundled) {
+                    self.persist_std(&cache.paths)?;
+                }
+            } else if !cfg!(test) {
+                // A local directory hit can still need additional heads.
+                let paths = crate::sysroot_stream::StdPaths::discover(&self.triple, self.tool.0)
+                    .map_err(|why| self.sysroot_error(why))?;
+                self.persist_std(&paths)?;
+            }
+        }
         Ok(count)
+    }
+
+    fn persist_std(&self, paths: &crate::sysroot_stream::StdPaths) -> Result<(), CliError> {
+        let mut rows = std::vec::Vec::new();
+        for unit in self.units.values().filter(|unit| unit.toolchain) {
+            let Some(mounted) = unit.mounted.as_ref() else { continue };
+            check_expiry(unit.expires)?;
+            rows.push((unit.identity.store_id(), mounted.generation.0, mounted.bytes()));
+        }
+        rows.sort_unstable_by_key(|row| row.0);
+        paths.persist(&rows).map_err(|why| self.sysroot_error(why))
     }
 }
 
@@ -737,20 +937,7 @@ fn verify_record(entry: Entry, bytes: &[u8]) -> Result<Key, &'static str> {
         return Err("wrong global shard generation");
     }
     let view = SealedShardView::from_bytes(bytes).map_err(|_| "invalid sealed toolchain shard")?;
-    if !view.imports().is_empty() {
-        return Err("unexpected imports in closed toolchain shard");
-    }
-    let mut names = None;
-    for i in 0..u32::MAX {
-        let Some(item) = view.item(LocalShardId(i)) else { break };
-        let (prefix, raw) = item.payload.split_at_checked(32).ok_or("short toolchain shard row")?;
-        let key = Key(ContentId(prefix.try_into().expect("32-byte Names key")));
-        if names.replace(key).is_some_and(|old| old != key) || item.content_hash != payload_hash(item.payload) {
-            return Err("inconsistent Names key or digest in toolchain shard");
-        }
-        FrozenHead::read(raw).map_err(|_| "invalid toolchain frozen head")?;
-    }
-    names.ok_or("empty toolchain shard")
+    check_heads(view, None, None)
 }
 
 fn record<D: Driver>(lent: &Lent<D, StoreAlloc>, key: Key) -> Result<&[u8], &'static str> {
@@ -1032,7 +1219,7 @@ fn fixture_globals() -> Globals {
 
 #[cfg(test)]
 fn fixture_head() -> std::vec::Vec<u8> {
-    use blaze_ladder::front2::tables::head::{VERSION, WANT_BYTES};
+    use blaze_ladder::front2::tables::head::VERSION;
     // A Head want with an empty BZFZ entry directory.
     let mut bytes = std::vec![0; 12 + WANT_BYTES];
     bytes[..4].copy_from_slice(b"BZFZ");
@@ -1254,4 +1441,60 @@ fn rule_21_batch_extents_survive_workspace_changes_and_reject_swapped_slots() {
         .expect("plant invalid summary");
     lent.commit().expect("commit imported sidecar");
     assert_eq!(upgrade_toolchain(lent, blaze_toolchain::PINNED, key), Err("invalid toolchain Names API summary"));
+}
+
+#[cfg(test)]
+#[test]
+fn portable_std_maps_once_and_only_mounts_verified_generations() {
+    use crate::sysroot_stream::StdPaths;
+    let dir = std::env::temp_dir().join(format!("blaze-std-mount-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("isolated std home");
+    let std_unit = fixture_crate(b"std", true);
+    let other = fixture_crate(b"registry", false);
+    let mut source = fixture_seal(&[std_unit, other]);
+    let paths = StdPaths::new(Some(&dir), &dir.join("bin/blaze"), &source.triple, source.tool.0).unwrap();
+    source.open_std(paths).unwrap();
+    assert!(source.std_cache.as_ref().unwrap().image.is_none());
+    let lent = fixture_store();
+    let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(2043, bstd::io::Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).unwrap();
+    let err = io.need_err().unwrap();
+    let erased = blaze_own::Erased::new(cx.frame());
+    let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().unwrap(), &err, erased.handle()).unwrap();
+    assert_eq!(source.commit(&cx, &mut store).unwrap(), 2);
+    let paths = StdPaths::new(Some(&dir), &dir.join("bin/blaze"), &source.triple, source.tool.0).unwrap();
+    // A second writer with a different demand set must preserve the first image.
+    fixture_seal(&[fixture_crate(b"core", true)]).persist_std(&paths).unwrap();
+    let mut reader = fixture_globals();
+    reader.open_std(paths).unwrap();
+    let cache = reader.std_cache.clone().unwrap();
+    let image = cache.image.as_ref().unwrap();
+    let names = std_unit.names_at.unwrap();
+    let id = source.units.get(&names).unwrap().identity.store_id();
+    let (generation, range) = image.index.lookup(id).unwrap();
+    let expected = &image.mapping.bytes()[range.clone()];
+    reader.probe_empty(&[std_unit, other]);
+    assert_eq!(reader.listed(), 1);
+    let get = |globals: &Globals| globals.units.get(&names).unwrap().mounted.as_ref().unwrap().clone();
+    let mounted = get(&reader);
+    assert!(core::ptr::eq(mounted.bytes(), expected));
+    reader.probe_empty(&[std_unit]);
+    assert!(core::ptr::eq(&*mounted, &*get(&reader)));
+    let mut bad = generation;
+    bad.0[31] ^= 1;
+    let mut unit = Unit { identity: source.units.get(&names).unwrap().identity, toolchain: true, expires: None, mounted: None };
+    let backing = || Backing::Mapped(image.mapping.clone(), range.clone(), sealed_shard_extent_spec(id, expected));
+    assert!(reader.mount_external(names, &mut unit, bad, backing(), None).is_err());
+    assert!(unit.mounted.is_none());
+    assert!(reader.mount_external(names, &mut unit, generation, backing(), Some(0)).is_err());
+    assert!(unit.mounted.is_none());
+    // Expiry after a successful probe must still prevent CAS admission.
+    Arc::make_mut(&mut reader.units).get_mut(&names).unwrap().expires = Some(0);
+    assert!(matches!(reader.commit(&cx, &mut store), Err(CliError::Text {
+        what: "signed dependency shard expired before mounting or publication",
+    })));
+    drop(mounted);
+    drop(reader);
+    drop(cache);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
