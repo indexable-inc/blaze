@@ -10,7 +10,8 @@ use crate::{
     Transparency, lex,
 };
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
+use crate::literal::Buf;
 use core::fmt::Write;
 
 const ED: Edition = Edition::E2021;
@@ -80,10 +81,10 @@ fn compare(
     let (got, steps) = run(&program, def, call, style);
     // One posting list containing every arm, with no admission filtering. The duplicate-name
     // route selects the exact matcher without changing a single matcher or template operation.
-    for rule in program.arms.iter_mut() {
+    for rule in program.columns.0.arms.iter_mut() {
         rule.first = First::Any;
     }
-    program.dispatch.build(Def::of(def), &program.arms);
+    program.dispatch.build(Def::of(def), &program.columns.0.arms);
     linear::force_exact(&mut program);
     let (expected, _) = run(&program, def, call, style);
     // Expansion equality includes token kinds and spacing, text bytes, the ordered context
@@ -203,7 +204,7 @@ fn direct_runs_count_trees_and_preserve_punctuation_boundaries() {
             linear::match_(&mut engine, 0, &mut view, &mut matcher).unwrap(),
             linear::Outcome::Matched
         );
-        let (span, count) = matcher.flat.run(0).expect("one contiguous capture");
+        let (span, count) = matcher.0.flat.run(0).expect("one contiguous capture");
         assert_eq!((span.at, span.end, count), (0, view.len(), 6));
     });
     let (_, steps) = compare(&def, &call, Style::FnLike, Some(0));
@@ -278,11 +279,11 @@ fn virtual_attribute_groups_distinguish_args_from_item() {
 
 #[test]
 fn many_distinct_first_tokens_visit_only_the_requested_posting() {
-    let mut body = AString::new_in(alloc());
+    let mut body = Buf::new_in(alloc());
     for i in 0..4096 {
         write!(body, "(word{i})=>{{{i}}};").unwrap();
     }
-    let def = definition(tokens(&body));
+    let def = definition(tokens(body.as_str()));
     let input = tokens("word4095");
     let call = Call::fn_like(&input, SITE);
     let program = compile(&def).unwrap();
@@ -299,23 +300,23 @@ fn many_distinct_first_tokens_visit_only_the_requested_posting() {
 
 #[test]
 fn many_binders_and_concats_resolve_in_reverse_order() {
-    let mut body = AString::new_in(alloc());
-    body.push('(');
-    let mut text = AString::new_in(alloc());
+    let mut body = Buf::new_in(alloc());
+    body.push_char('(');
+    let mut text = Buf::new_in(alloc());
     let mut input = TokenStream::new_in(alloc());
     for i in 0..1024 {
         write!(body, "$x{i}:ident ").unwrap();
         let ctx = marked(&mut input, i, Transparency::Opaque);
         text.clear();
         write!(text, "arg{i}").unwrap();
-        input.push(IDENT, &text, ctx).unwrap();
+        input.push(IDENT, text.as_str(), ctx).unwrap();
     }
     body.push_str(")=>{");
     for i in (0..1024).rev() {
         write!(body, "$x{i} ${{concat($x{i}, _suffix)}} ").unwrap();
     }
-    body.push('}');
-    let out = check(&body, &input, Some(0));
+    body.push_char('}');
+    let out = check(body.as_str(), &input, Some(0));
     assert_eq!(out.tokens.len(), 2048);
     for i in 0..1024 {
         let at = 1023 - i;

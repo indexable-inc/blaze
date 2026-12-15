@@ -29,7 +29,7 @@
 //! separator of another length take the same token ([`Outcome::Exact`]).
 
 use crate::frame::Frame;
-use blaze_own::{Alloc, DropWith, Vec};
+use blaze_own::{Alloc, DropWith};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 
@@ -79,6 +79,7 @@ pub(crate) struct Nests<'a> {
     tables: Guarded<'a, NestTables>,
 }
 
+#[blaze::linear]
 struct NestTables {
     /// For each binder (`Arm::names + binder`), the innermost repetition around it, or [`NONE`].
     var_rep: CapVec<u32>,
@@ -137,7 +138,8 @@ fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
     if program.error.is_some() {
         return;
     }
-    let Program { arms, locs, reps, binder_count, ops, concat, nests, .. } = program;
+    let Program { columns, binder_count, nests, .. } = program;
+    let super::ProgramColumns { arms, locs, reps, ops, concat, .. } = &columns.0;
     let nests = &mut nests.tables.0;
     nests.var_rep.resize(*binder_count as usize, UNSEEN);
     nests.direct.resize(*binder_count as usize, true);
@@ -162,12 +164,16 @@ fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
                     if binder != NONE => direct[binder as usize] = false,
                 Op::Concat { start, len, .. } => {
                     for &elem in &concat[start as usize..(start + len) as usize] {
-                        if let ConcatElem::Var { binder, .. } = elem && binder != NONE {
-                            direct[binder as usize] = false;
+                        if let ConcatElem::Var { binder, .. } = elem {
+                            if binder != NONE {
+                                direct[binder as usize] = false;
+                            }
                         }
                     }
                 }
-                _ => {}
+                Op::Tok(_) | Op::Crate(_) | Op::Puncts { .. } | Op::Var { .. }
+                | Op::Group { .. } | Op::Repeat { .. } | Op::Ignore { .. }
+                | Op::Index { .. } | Op::Len { .. } | Op::Count { .. } => {}
             }
             pc += 1;
         }
@@ -195,7 +201,8 @@ fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
                     dup |= *slot != UNSEEN;
                     *slot = cur;
                 }
-                _ => {}
+                Loc::Literal(_) | Loc::Ident(_) | Loc::Crate(_) | Loc::Punct { .. }
+                | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_) => {}
             }
             at += 1;
         }
@@ -215,25 +222,26 @@ enum Event {
 }
 
 /// The bindings of one match, flat.
-pub(crate) struct Flat<'p, 'f> {
+#[blaze::linear]
+pub(crate) struct Flat<'p> {
     nests: &'p Nests<'p>,
-    frame: &'f Frame,
     /// The arm's `Arm::names`, binder count and first repetition.
     names: u32,
     binders: u32,
     rep_lo: u32,
     /// Per binder, its fragments in the order bound: one per iteration of its innermost
     /// repetition, counted over the whole match.
-    vals: Vec<ValuesOfBinder<'f>, &'f Frame>,
+    vals: CapVec<ValuesOfBinder>,
     /// Per repetition, for each time it was reached (once per iteration of the repetition
     /// around it), how many iterations it had made before.
-    offs: Vec<Vec<u32, &'f Frame>, &'f Frame>,
+    offs: CapVec<CapVec<u32>>,
     /// Per repetition, its iterations so far.
-    total: Vec<u32, &'f Frame>,
+    total: CapVec<u32>,
 }
 
-struct ValuesOfBinder<'f> {
-    fragments: Vec<Fragment, &'f Frame>,
+#[blaze::linear]
+struct ValuesOfBinder {
+    fragments: CapVec<Fragment>,
     /// A single unseparated run instead of individual fragments. Its count is
     /// already kept in `Flat::total`, as for every other repetition.
     run: Option<Toks>,
@@ -248,15 +256,17 @@ pub(crate) struct FlatNode {
     ord: u32,
 }
 
-impl<'p, 'f> Flat<'p, 'f> {
-    fn begin(&mut self, arm: &Arm, nest: ArmNest) {
+impl<'p> Flat<'p> {
+    fn begin(&mut self, arm: &Arm, nest: ArmNest) using alloc: Alloc<'_> {
         (self.names, self.binders, self.rep_lo) = (arm.names, arm.binders, nest.rep_lo);
         let (binders, reps) = (arm.binders as usize, nest.reps as usize);
         while self.vals.len() < binders {
-            self.vals.push(ValuesOfBinder { fragments: Vec::new_in(self.frame), run: None });
+            self.vals.reserve(1);
+            self.vals.push(ValuesOfBinder { fragments: CapVec::new(), run: None });
         }
         while self.offs.len() < reps {
-            self.offs.push(Vec::new_in(self.frame));
+            self.offs.reserve(1);
+            self.offs.push(CapVec::new());
         }
         for vals in self.vals[..binders].iter_mut() {
             vals.fragments.clear();
@@ -270,7 +280,7 @@ impl<'p, 'f> Flat<'p, 'f> {
     }
 
     #[inline]
-    fn apply(&mut self, event: Event) {
+    fn apply(&mut self, event: Event) using alloc: Alloc<'_> {
         match event {
             Event::Bind(binder, fragment) => self.vals[binder as usize].fragments.push(fragment),
             Event::Enter(rep) => {
@@ -309,7 +319,7 @@ impl<'p, 'f> Flat<'p, 'f> {
     }
 }
 
-impl Values for Flat<'_, '_> {
+impl Values for Flat<'_> {
     type Node = FlatNode;
 
     fn root(&self, binder: u32) -> Option<FlatNode> {
@@ -342,7 +352,7 @@ impl Values for Flat<'_, '_> {
 /// Whether two bindings are the same values: every binder's node, and under it every
 /// iteration's. The oracle's comparison of the two matchers.
 pub(crate) fn same<A: Values>(
-    a: &A, b: &Flat<'_, '_>, binders: u32, frame: &Frame, view: &View<'_, '_>,
+    a: &A, b: &Flat<'_>, binders: u32, frame: &Frame, view: &View<'_, '_>,
 ) -> bool {
     with alloc = Alloc::of(frame) {
         same_in(a, b, binders, view)
@@ -350,9 +360,9 @@ pub(crate) fn same<A: Values>(
 }
 
 fn same_in<A: Values>(
-    a: &A, b: &Flat<'_, '_>, binders: u32, view: &View<'_, '_>,
+    a: &A, b: &Flat<'_>, binders: u32, view: &View<'_, '_>,
 ) -> bool using alloc: Alloc<'_> {
-    let mut storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+    let mut storage = guard(CapVec::<(A::Node, FlatNode)>::new(), alloc);
     let work = &mut storage.0;
     for binder in 0..binders {
         match (a.root(binder), b.root(binder)) {
@@ -514,46 +524,76 @@ pub(crate) enum Outcome {
 }
 
 /// The linear matcher's lists, kept across the arms of a call.
-pub(crate) struct Linear<'p, 'f> {
-    work: Vec<Thread, &'f Frame>,
-    next: Vec<Thread, &'f Frame>,
-    eof: Vec<Thread, &'f Frame>,
+#[blaze::linear]
+pub(crate) struct Linear<'p> {
+    work: CapVec<Thread>,
+    next: CapVec<Thread>,
+    eof: CapVec<Thread>,
     /// The positions waiting on a fragment: the fragment, and the input after it.
-    bb: Vec<(Thread, Fragment, u32), &'f Frame>,
+    bb: CapVec<(Thread, Fragment, u32)>,
     /// The events of positions not alone: the event, and the one before it or [`NONE`].
-    events: Vec<(Event, u32), &'f Frame>,
-    order: Vec<u32, &'f Frame>,
+    events: CapVec<(Event, u32)>,
+    order: CapVec<u32>,
     /// The input after each group the positions are inside.
-    stack: Vec<Level, &'f Frame>,
-    pub(crate) flat: Flat<'p, 'f>,
+    stack: CapVec<Level>,
+    pub(crate) flat: Flat<'p>,
 }
 
-impl<'p, 'f> Linear<'p, 'f> {
-    pub(crate) fn new_in(program: &'p Program<'p>, frame: &'f Frame) -> Self {
-        Linear {
-            work: Vec::new_in(frame),
-            next: Vec::new_in(frame),
-            eof: Vec::new_in(frame),
-            bb: Vec::new_in(frame),
-            events: Vec::new_in(frame),
-            order: Vec::new_in(frame),
-            stack: Vec::new_in(frame),
+impl<'a> DropWith<Alloc<'a>> for ValuesOfBinder {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.fragments.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Flat<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.vals.drop_with_alloc_elems(alloc);
+        self.offs.drop_with_alloc_elems(alloc);
+        self.total.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Linear<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.work.drop_with(alloc);
+        self.next.drop_with(alloc);
+        self.eof.drop_with(alloc);
+        self.bb.drop_with(alloc);
+        self.events.drop_with(alloc);
+        self.order.drop_with(alloc);
+        self.stack.drop_with(alloc);
+        self.flat.drop_with(alloc);
+    }
+}
+
+impl<'p> Linear<'p> {
+    pub(crate) fn new_in<'f>(program: &'p Program<'p>, frame: &'f Frame) -> Guarded<'f, Self> {
+        guard(Linear {
+            work: CapVec::new(),
+            next: CapVec::new(),
+            eof: CapVec::new(),
+            bb: CapVec::new(),
+            events: CapVec::new(),
+            order: CapVec::new(),
+            stack: CapVec::new(),
             flat: Flat {
                 nests: &program.nests,
-                frame,
                 names: 0,
                 binders: 0,
                 rep_lo: 0,
-                vals: Vec::new_in(frame),
-                offs: Vec::new_in(frame),
-                total: Vec::new_in(frame),
+                vals: CapVec::new(),
+                offs: CapVec::new(),
+                total: CapVec::new(),
             },
-        }
+        }, Alloc::of(frame))
     }
 
     /// Writes the events ending at `pend`, oldest first: the position that made them is the
     /// only one left, so every other event is of a position that ended.
-    fn flush(&mut self, mut pend: u32) {
+    fn flush(&mut self, mut pend: u32) using alloc: Alloc<'_> {
         while pend != NONE {
             self.order.push(pend);
             pend = self.events[pend as usize].1;
@@ -566,7 +606,7 @@ impl<'p, 'f> Linear<'p, 'f> {
 
     /// An event of `thread`: written now when it is `alone`, else kept with the position.
     #[inline]
-    fn emit(&mut self, thread: &mut Thread, event: Event, alone: bool) {
+    fn emit(&mut self, thread: &mut Thread, event: Event, alone: bool) using alloc: Alloc<'_> {
         match alone {
             true => self.flat.apply(event),
             false => {
@@ -582,8 +622,19 @@ pub(crate) fn match_<'f>(
     engine: &mut Engine<'_, '_, 'f>,
     arm_idx: usize,
     view: &mut View<'_, 'f>,
-    m: &mut Linear<'_, 'f>,
+    m: &mut Guarded<'f, Linear<'_>>,
 ) -> Result<Outcome, Refused> {
+    with alloc = m.1 {
+        match_in(engine, arm_idx, view, &mut m.0)
+    }
+}
+
+fn match_in<'f>(
+    engine: &mut Engine<'_, '_, 'f>,
+    arm_idx: usize,
+    view: &mut View<'_, 'f>,
+    m: &mut Linear<'_>,
+) -> Result<Outcome, Refused> using alloc: Alloc<'_> {
     let program = engine.program;
     let def = engine.def;
     let arm = program.arms[arm_idx];
@@ -626,14 +677,19 @@ pub(crate) fn match_<'f>(
                     // One `tt` a time up to the group's close: every tree of the level, in
                     // one loop. With trees left, the way out (a close, the end) does not
                     // take the token, so the one position is the one in the body.
-                    if solo
-                        && rep.sep == NONE
-                        && rep.kind != RepKind::ZeroOrOne
-                        && matches!(after, Loc::Close(_) | Loc::Eof)
-                        && let Loc::Var { binder, kind: Some(Frag::Tt), .. } = first
-                        && program.locs[rep.body as usize + 1] == Loc::RepEnd(r)
-                        && !src.is_empty()
-                    {
+                    let tt = if let Loc::Var { binder, kind: Some(Frag::Tt), .. } = first {
+                        Some(binder)
+                    } else {
+                        None
+                    };
+                    if let Some(binder) = tt.filter(|_| {
+                        solo
+                            && rep.sep == NONE
+                            && rep.kind != RepKind::ZeroOrOne
+                            && matches!(after, Loc::Close(_) | Loc::Eof)
+                            && program.locs[rep.body as usize + 1] == Loc::RepEnd(r)
+                            && !src.is_empty()
+                    }) {
                         // One invocation of this repetition in the match, and no use of an
                         // individual iteration. Keep the stack machine for runs reaching
                         // its rollback limit and fragments requiring spacing corrections.
@@ -725,7 +781,8 @@ pub(crate) fn match_<'f>(
                         false => m.bb.push((t, value, fork.at)),
                     }
                 }
-                _ => match fit(view, def, loc, under, &mut glued) {
+                Loc::Literal(_) | Loc::Ident(_) | Loc::Crate(_) | Loc::Punct { .. }
+                | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_) | Loc::Eof => match fit(view, def, loc, under, &mut glued) {
                     Fit::No | Fit::Later => {}
                     Fit::End => m.eof.push(t),
                     Fit::Inside => {
@@ -790,7 +847,7 @@ pub(crate) fn match_<'f>(
             for t in m.next.iter_mut() {
                 t.after = NONE;
             }
-            core::mem::swap(&mut m.work, &mut m.next);
+            blaze_own::swap_linear(&mut m.work, &mut m.next);
         } else {
             let (mut t, value, after) = m.bb.pop().expect("one position waits on a fragment");
             let Loc::Var { binder, .. } = program.locs[t.dot as usize] else {

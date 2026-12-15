@@ -15,7 +15,7 @@ use blaze_expand::{
 use blaze_expand::{DefinitionError, DefinitionRecords, stream_record_id};
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap};
 use blaze_surface::{BuildError, MacroDefView};
 use blaze_sim::{Broke, Config, Tape};
 
@@ -65,6 +65,16 @@ impl TestCx {
 
 const FAILED: HostError = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Failed };
 
+fn proc_output<'a>(tokens: TokenStream<'a>, alloc: Alloc<'a>) -> Produced<'a> {
+    Produced {
+        tokens,
+        origins: AVec::new_in(alloc),
+        reads: Reads::new_in(alloc),
+        diagnostics: AVec::new_in(alloc),
+        text: AVec::new_in(alloc),
+    }
+}
+
 impl ExpandCx for TestCx {
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         Ok(self.env.iter().find(|(it, _)| *it == name).map(|(_, value)| *value))
@@ -104,20 +114,16 @@ impl ExpandCx for TestCx {
         if call.file != Ok("src/lib.rs") {
             return Err(FAILED);
         }
-        let mut tokens = TokenStream::new_in(alloc);
-        let mut origins = OwnVec::new_in(alloc);
+        let mut out = proc_output(TokenStream::new_in(alloc), alloc);
         for at in 0..call.input.len() {
-            tokens.push_from(call.input, at).map_err(|_| FAILED)?;
-            origins.push(TokenOrigin::Input(u32::try_from(at).map_err(|_| FAILED)?));
+            out.tokens.push_from(call.input, at).map_err(|_| FAILED)?;
+            out.origins.push(TokenOrigin::Input(u32::try_from(at).map_err(|_| FAILED)?));
         }
-        let mut reads = Reads::new_in(alloc);
         let name = def.proc_name().ok_or(FAILED)?;
-        reads.push(ReadKind::ProcMacro, name, ReadAnswer::Bool(true)).map_err(|_| FAILED)?;
+        out.reads.push(ReadKind::ProcMacro, name, ReadAnswer::Bool(true)).map_err(|_| FAILED)?;
         // "é!" : bytes 0..2 are `é`, so 1..2 cuts it.
-        let mut text = OwnVec::new_in(alloc);
-        text.extend_from_slice("é!".as_bytes());
+        out.text.extend_from_slice("é!".as_bytes());
         let whole = Text { at: 0, len: 3 };
-        let mut diagnostics = OwnVec::new_in(alloc);
         for emit in self.emits {
             let d = match *emit {
                 Emit::Level(level) => ProcDiagnostic::Emitted { level, message: whole, at: Some(TokenOrigin::Input(0)) },
@@ -130,13 +136,13 @@ impl ExpandCx for TestCx {
                     at: Some(TokenOrigin::Input(u32::try_from(call.input.len()).map_err(|_| FAILED)?)),
                 },
                 Emit::TokenFromDef => {
-                    *origins.first_mut().ok_or(FAILED)? = TokenOrigin::Def(0);
+                    *out.origins.first_mut().ok_or(FAILED)? = TokenOrigin::Def(0);
                     continue;
                 }
             };
-            diagnostics.push(d);
+            out.diagnostics.push(d);
         }
-        Ok(Produced { tokens, origins, reads, diagnostics, text })
+        Ok(out)
     }
 }
 
@@ -259,22 +265,32 @@ fn dollar_crate_carries_the_defining_crate() {
     assert_eq!(mark.of, MarkOf::This);
 }
 
+fn same_encoding(one: &Expansion<'_>, two: &Expansion<'_>) -> bool {
+    let alloc = blaze_own::testing::heap().alloc();
+    let encode = |exp: &Expansion<'_>| {
+        let mut bytes = LinearGuard::new((cap::Vec::<u8>::new(), alloc), |pair: (cap::Vec<u8>, Alloc<'_>)| {
+            pair.0.drop_with(pair.1);
+        });
+        exp.encode(&mut *bytes);
+        bytes
+    };
+    encode(one).0[..] == encode(two).0[..]
+}
+
 /// `m!(args)` in `source` at whatever offset, its args cut out as the reader would.
 fn expand_in_source(
     def: &MacroDefinition<'static>,
     source: &str,
     cx: &TestCx,
-) -> (Expansion<'static>, OwnVec<u8, Alloc<'static>>, blaze_expand::ExpansionKey) {
+) -> (Expansion<'static>, blaze_expand::ExpansionKey) {
     let file = tokens(source);
     let calls = find_calls(&file, blaze_own::testing::heap().alloc()).expect("the file's calls are found");
     let call = calls.iter().find(|it| it.kind == NestedKind::FnLike).expect("one call");
     let input = file.copy_in(call.inner().to_usize(), blaze_own::testing::heap().alloc()).expect("the args copy");
     let call = Call::fn_like(&input, site());
     let exp = done(expand(def, &call, cx, blaze_own::testing::heap().alloc()));
-    let mut bytes = OwnVec::new_in(blaze_own::testing::heap().alloc());
-    exp.encode(&mut bytes);
     let key = expansion_key(def, &call, &exp.reads);
-    (exp, bytes, key)
+    (exp, key)
 }
 
 #[test]
@@ -289,12 +305,12 @@ fn the_same_call_at_two_offsets_expands_equal() {
         let args = tape.pick(&args, "args").copied().unwrap_or("");
         let one = expand_in_source(&def, &format!("{first}m!({args})"), &cx);
         let two = expand_in_source(&def, &format!("{second}m!({args})"), &cx);
-        if one.0 != two.0 || one.1[..] != two.1[..] {
+        if one.0 != two.0 || !same_encoding(&one.0, &two.0) {
             return Err(Broke::Oracle(format!(
                 "`{args}` expands unequal after `{first:?}` and `{second:?}`"
             )));
         }
-        if one.2 != two.2 {
+        if one.1 != two.1 {
             return Err(Broke::Oracle(format!("`{args}` has two keys")));
         }
         Ok(())
@@ -881,7 +897,10 @@ fn an_attribute_macro_sees_the_attributes_a_later_cfg_attr_leaves() {
 fn a_derive_attribute_names_its_paths() {
     let names = |attr: &str| {
         let t = tokens(attr);
-        blaze_expand::derive_attr(&t, blaze_own::testing::heap().alloc()).map(|(constness, paths)| {
+        let derive = with alloc = t.allocator() {
+            blaze_expand::derive_attr(&t)
+        };
+        derive.map(|(constness, paths)| {
             let named: std::vec::Vec<String> = paths
                 .iter()
                 .map(|r| (r.start..r.end).map(|at| t.text_at(at as usize)).collect::<std::vec::Vec<_>>().concat())
@@ -903,9 +922,11 @@ fn a_derive_attribute_names_its_paths() {
 fn a_cfg_attr_leaves_its_attributes_when_its_predicate_holds() {
     let metas = |attr: &str| {
         let t = tokens(attr);
-        let got = blaze_expand::cfg_attr_metas(&t, blaze_own::testing::heap().alloc(), &mut |name, value| -> Result<bool, ()> {
-            Ok(matches!((name, value), ("unix", None) | ("feature", Some("serde"))))
-        });
+        let got = with alloc = t.allocator() {
+            blaze_expand::cfg_attr_metas(&t, &mut |name, value| -> Result<bool, ()> {
+                Ok(matches!((name, value), ("unix", None) | ("feature", Some("serde"))))
+            })
+        };
         got.map(|ranges| {
             ranges
                 .iter()
@@ -924,9 +945,11 @@ fn a_cfg_attr_leaves_its_attributes_when_its_predicate_holds() {
     assert_eq!(metas("#[derive(Clone)]"), Err(blaze_expand::CfgAttrError::NotCfgAttr));
     // The derive it leaves, read in place.
     let t = tokens("#[cfg_attr(unix, derive(Debug, ::core::hash::Hash))]");
-    let ranges = blaze_expand::cfg_attr_metas(&t, blaze_own::testing::heap().alloc(), &mut |_, _| -> Result<bool, ()> { Ok(true) })
-        .expect("the predicate holds");
-    let (constness, paths) = blaze_expand::derive_meta(&t, ranges[0].clone(), blaze_own::testing::heap().alloc()).expect("a derive");
+    let (constness, paths) = with alloc = t.allocator() {
+        let ranges = blaze_expand::cfg_attr_metas(&t, &mut |_, _| -> Result<bool, ()> { Ok(true) })
+            .expect("the predicate holds");
+        blaze_expand::derive_meta(&t, ranges[0].clone()).expect("a derive")
+    };
     assert_eq!(constness, Constness::NotConst);
     assert_eq!(paths.len(), 2);
 }
@@ -938,7 +961,9 @@ fn a_cfg_attr_leaves_its_attributes_when_its_predicate_holds() {
 fn derive_named_by_its_prelude_path_is_a_derive() {
     let derives = |text: &str| {
         let t = tokens(text);
-        blaze_expand::derive_meta(&t, 2..(t.tokens().len() - 1) as u32, blaze_own::testing::heap().alloc()).map(|(c, paths)| (c, paths.len()))
+        with alloc = t.allocator() {
+            blaze_expand::derive_meta(&t, 2..(t.tokens().len() - 1) as u32).map(|(c, paths)| (c, paths.len()))
+        }
     };
     assert_eq!(derives("#[::core::prelude::v1::derive(Clone)]"), Some((Constness::NotConst, 1)));
     assert_eq!(derives("#[std::prelude::rust_2021::derive(Clone, ::core::cmp::PartialEq)]"), Some((Constness::NotConst, 2)));
@@ -1249,10 +1274,12 @@ fn a_cfg_predicate_unwraps_none_delim_groups_from_macro_captures() {
 
     let attr_def = rules("($s:expr) => { #[cfg_attr(all(feature = $s), derive(Debug))] };", 1);
     let attr_exp = call_fn(&attr_def, "\"gzip\"", &cx);
-    let metas = blaze_expand::cfg_attr_metas(&attr_exp.tokens, blaze_own::testing::heap().alloc(), &mut |name, value| -> Result<bool, ()> {
-        Ok(matches!((name, value), ("feature", Some("gzip"))))
-    })
-    .expect("cfg_attr with :expr capture parses");
+    let metas = with alloc = attr_exp.tokens.allocator() {
+        blaze_expand::cfg_attr_metas(&attr_exp.tokens, &mut |name, value| -> Result<bool, ()> {
+            Ok(matches!((name, value), ("feature", Some("gzip"))))
+        })
+        .expect("cfg_attr with :expr capture parses")
+    };
     assert_eq!(metas.len(), 1);
 }
 
@@ -1647,19 +1674,17 @@ fn keys_follow_expansions(tape: &Tape, key_of: KeyOf) -> Result<(), Broke> {
     let run = |env: &'static [(&'static str, &'static str)]| {
         let cx = TestCx { env, files: &[], cfgs: &[], line: 1, emits: &[] };
         let exp = done(expand(&def, &call, &cx, blaze_own::testing::heap().alloc()));
-        let mut bytes = OwnVec::new_in(blaze_own::testing::heap().alloc());
-        exp.encode(&mut bytes);
         let key = match key_of {
             KeyOf::Record => expansion_key(&def, &call, &exp.reads).0,
             KeyOf::CallOnly => call_key(&def, &call).0,
         };
-        (bytes, key)
+        (exp, key)
     };
     let (one, two) = (run(one), run(two));
-    match (one.0[..] == two.0[..], one.1 == two.1) {
+    match (same_encoding(&one.0, &two.0), one.1 == two.1) {
         (false, true) => Err(Broke::Oracle("equal keys for unequal expansions".into())),
         (true, false) => Err(Broke::Oracle("unequal keys for equal expansions".into())),
-        _ => Ok(()),
+        (true, true) | (false, false) => Ok(()),
     }
 }
 
@@ -2351,10 +2376,9 @@ fn lex_marked_preserves_transparent_edition_without_folding_dollar_crate() {
 #[test]
 fn nested_transparent_proc_macro_over_semi_opaque_call_site_preserves_innermost_edition() {
     use blaze_expand::{
-        CtxNode, HostAsk, HostError, HostWhy, Mark, ProcCall, ProcKind, Produced, Reads, Transparency,
+        CtxNode, HostAsk, HostError, HostWhy, Mark, ProcCall, ProcKind, Produced, Transparency,
         body_words, origin_column::TextMark,
     };
-    use blaze_own::AVec;
 
     struct EmitRefMut(Edition);
     impl ExpandCx for EmitRefMut {
@@ -2372,9 +2396,9 @@ fn nested_transparent_proc_macro_over_semi_opaque_call_site_preserves_innermost_
         }
         fn run_proc_macro<'a>(&self, _: &MacroDefinition<'_>, _: ProcCall<'_>, alloc: Alloc<'a>) -> Result<Produced<'a>, HostError> {
             let tokens = lex("ref mut arg", self.0, alloc).expect("lex");
-            let mut origins = AVec::new_in(alloc);
-            origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-            Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+            let mut out = proc_output(tokens, alloc);
+            out.origins.extend(out.tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
+            Ok(out)
         }
     }
 
@@ -2456,9 +2480,8 @@ fn nested_transparent_proc_macro_over_semi_opaque_call_site_preserves_innermost_
 #[test]
 fn transparent_edition_drives_parser_words_keyword_classification() {
     use blaze_expand::{
-        HostAsk, HostError, HostWhy, ProcCall, ProcKind, Produced, Reads, Transparency, body_words,
+        HostAsk, HostError, HostWhy, ProcCall, ProcKind, Produced, Transparency, body_words,
     };
-    use blaze_own::AVec;
     use parser::SyntaxKind;
 
     struct EmitText(Edition, &'static str);
@@ -2477,9 +2500,9 @@ fn transparent_edition_drives_parser_words_keyword_classification() {
         }
         fn run_proc_macro<'a>(&self, _: &MacroDefinition<'_>, _: ProcCall<'_>, alloc: Alloc<'a>) -> Result<Produced<'a>, HostError> {
             let tokens = lex(self.1, self.0, alloc).expect("lex");
-            let mut origins = AVec::new_in(alloc);
-            origins.extend(tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
-            Ok(Produced { tokens, origins, reads: Reads::new_in(alloc), diagnostics: AVec::new_in(alloc), text: AVec::new_in(alloc) })
+            let mut out = proc_output(tokens, alloc);
+            out.origins.extend(out.tokens.tokens().iter().map(|_| TokenOrigin::Made(Transparency::Transparent)));
+            Ok(out)
         }
     }
 
@@ -2631,10 +2654,9 @@ fn local_inner_mark_stamps_def_tokens_and_survives_metavar_forwarding_and_record
 #[test]
 fn call_site_ctx_from_derive_attr_fn_like_and_call_key_hygiene() {
     use blaze_expand::{
-        ItemAttrs, NextAttr, ProcCall, ProcKind, Produced, Reads, Transparency, body_words,
+        ItemAttrs, NextAttr, ProcCall, ProcKind, Produced, Transparency, body_words,
         call_key, local_hygiene,
     };
-    use blaze_own::AVec;
 
     struct EmitHost(Transparency);
     impl ExpandCx for EmitHost {
@@ -2662,21 +2684,14 @@ fn call_site_ctx_from_derive_attr_fn_like_and_call_key_hygiene() {
             let host_at = (0..call.input.len())
                 .find(|&i| call.input.text_at(i) == "host")
                 .map(|i| u32::try_from(i).expect("short"));
-            let mut out = TokenStream::new_in(alloc);
-            let mut origins = AVec::new_in(alloc);
+            let mut out = proc_output(TokenStream::new_in(alloc), alloc);
             if let Some(at) = host_at {
-                out.ident("host", Ctx::root(Edition::E2021)).expect("push");
-                origins.push(TokenOrigin::Input(at));
+                out.tokens.ident("host", Ctx::root(Edition::E2021)).expect("push");
+                out.origins.push(TokenOrigin::Input(at));
             }
-            out.ident("host", Ctx::root(Edition::E2021)).expect("push");
-            origins.push(TokenOrigin::Made(self.0));
-            Ok(Produced {
-                tokens: out,
-                origins,
-                reads: Reads::new_in(alloc),
-                diagnostics: AVec::new_in(alloc),
-                text: AVec::new_in(alloc),
-            })
+            out.tokens.ident("host", Ctx::root(Edition::E2021)).expect("push");
+            out.origins.push(TokenOrigin::Made(self.0));
+            Ok(out)
         }
     }
 
@@ -2878,9 +2893,9 @@ fn recursive_macro_rules_text_mark_preserves_distinct_local_hygiene() {
     //   [1] `let value = 42u64;` (Arm 1 template via `$from_val`)
     //   [2] `*value` (Arm 2 template)
     //   [3] `value as i32` (Arm 1 template via `$from_expr`)
-    let mut value_positions = blaze_own::Vec::new_in(alloc);
-    value_positions.extend((0..exp2.tokens.len()).filter(|&i| exp2.tokens.text_at(i) == "value"));
-    assert_eq!(value_positions.len(), 4, "expected 4 `value` tokens, got {value_positions:?}");
+    let mut positions = (0..exp2.tokens.len()).filter(|&i| exp2.tokens.text_at(i) == "value");
+    let value_positions: [usize; 4] = core::array::from_fn(|_| positions.next().expect("expected four `value` tokens"));
+    assert_eq!(positions.next(), None, "more than four `value` tokens");
 
     let m_param = exp2.text_mark_of(value_positions[0], key2).expect("param mark");
     let m_let = exp2.text_mark_of(value_positions[1], key2).expect("let mark");
@@ -2955,30 +2970,21 @@ fn doc_comment_desugars_to_str_raw_with_minimal_hashes() {
 
     // 254 hashes after `"` needs 255 hashes (the u8 maximum for raw strings); 255+ hashes after `"`
     // saturates at `DocStrRaw(255)` (preserving the raw literal kind, matching `rustc_ast/src/tokenstream.rs`).
-    let mut hashes_254 = blaze_own::AString::new_in(alloc);
-    hashes_254.push_str("/// \"");
-    for _ in 0..254 {
-        hashes_254.push('#');
-    }
-    hashes_254.push('\n');
-    let mut want_254 = blaze_own::AString::new_in(alloc);
-    want_254.push_str(" \"");
-    for _ in 0..254 {
-        want_254.push('#');
-    }
-    assert_doc_lit(hashes_254.as_str(), false, LitKind::DocStrRaw(255), Some(want_254.as_str()));
-
-    for n in [255usize, 256] {
-        let mut src = blaze_own::AString::new_in(alloc);
-        src.push_str("/// \"");
-        for _ in 0..n {
-            src.push('#');
+    for n in [254usize, 255, 256] {
+        let mut src = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        let mut want = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        with alloc = alloc {
+            want.push_str(" \"");
+            for _ in 0..n {
+                want.push('#');
+            }
+            src.push_str("///");
+            src.push_str(want.as_str());
+            src.push('\n');
         }
-        src.push('\n');
-        let mut want = blaze_own::AString::new_in(alloc);
-        want.push_str(" \"");
-        for _ in 0..n {
-            want.push('#');
+        if n == 254 {
+            assert_doc_lit(src.as_str(), false, LitKind::DocStrRaw(255), Some(want.as_str()));
+            continue;
         }
         let stream = lex(src.as_str(), Edition::E2021, alloc).expect("255+ hashes doc lexes");
         let tok = stream.tokens()[4];
@@ -3006,8 +3012,10 @@ fn doc_comment_desugars_to_str_raw_with_minimal_hashes() {
         let relexed = lex(rendered.as_str(), Edition::E2021, alloc).expect("rendered saturated doc comment lexes");
         let mut decoded = blaze_own::AString::new_in(alloc);
         blaze_expand::write_token(&relexed, &relexed.tokens()[4], &mut decoded);
-        let mut value = blaze_own::AString::new_in(alloc);
-        assert!(blaze_expand::decode_str_literal(decoded.as_str(), |ch| value.push(ch)), "rendered literal decodes");
+        let mut value = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        with alloc = alloc {
+            assert!(blaze_expand::decode_str_literal(decoded.as_str(), |ch| value.push(ch)), "rendered literal decodes");
+        }
         assert_eq!(value.as_str(), want.as_str());
     }
 

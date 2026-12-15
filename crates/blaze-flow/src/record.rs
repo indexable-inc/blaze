@@ -116,16 +116,16 @@ pub fn check_planted<A: Allocator + Copy>(
     // no-reborrow bodies are verified in one O(S) zero-allocation stack pass before allocating
     // full dataflow/Polonius/witness structures (100% sound per Rule 4; any violation or
     // non-trivial CFG falls through to full `moves` + `tier_one`/`tier_two` + `certify_flow`).
-    if plant == Plant::None
-        && let Some(tcb_proof) = crate::cert::try_certify_linear_flow(flow)
-    {
-        return Ok(Record {
-            moves: Vec::new_in(alloc),
-            borrows: Vec::new_in(alloc),
-            loan_parts: Vec::new_in(alloc),
-            proof: Some(Checked { tier: 1, tcb_proof: Some(tcb_proof) }),
-            cert_error: None,
-        });
+    if plant == Plant::None {
+        if let Some(tcb_proof) = crate::cert::try_certify_linear_flow(flow) {
+            return Ok(Record {
+                moves: Vec::new_in(alloc),
+                borrows: Vec::new_in(alloc),
+                loan_parts: Vec::new_in(alloc),
+                proof: Some(Checked { tier: 1, tcb_proof: Some(tcb_proof) }),
+                cert_error: None,
+            });
+        }
     }
     // Share the unplanted `Inits` between the move check and `facts` (when `MovesIntersect` is
     // planted, keep it isolated to moves so liveness still sees the unplanted init dataflow).
@@ -148,7 +148,8 @@ pub fn check_planted<A: Allocator + Copy>(
     let proof = if moves.is_empty() && borrows.is_empty() {
         if plant == Plant::None && within_tcb_witness_budget(flow) {
             let erased = Erased::new(alloc);
-            match certify_flow(flow, erased.handle()) {
+            let certificate = with alloc = erased.handle() { certify_flow(flow) };
+            match certificate {
                 Ok((_, tcb_proof)) => Some(Checked { tier, tcb_proof: Some(tcb_proof) }),
                 Err(err) => {
                     cert_error = Some(err);

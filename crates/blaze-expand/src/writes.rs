@@ -53,7 +53,7 @@
 //!   `#[test]`, `#[bench]`, `#[test_case]`, `#[cfg_eval]`, `#[alloc_error_handler]`: `Any`.
 //! - A proc macro of any kind: `Any`.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, LinearGuard};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 
@@ -157,15 +157,31 @@ pub trait Callees<'d> {
 }
 
 /// A nested call not yet folded.
-#[derive(Debug)]
 pub struct Nested<'d, 'a> {
     pub callee: Callee<'d>,
-    /// The identifiers its input holds literally (keywords too: an over-approximation).
-    pub literals: AVec<'a, &'d str>,
+    literals: Guarded<'a, CapVec<&'d str>>,
     /// Its input holds a metavariable: the outer call's input reaches the callee.
     pub has_vars: bool,
     /// Its input holds `${concat(..)}`.
     pub made: bool,
+}
+
+impl<'d> Nested<'d, '_> {
+    /// The identifiers its input holds literally (keywords too: an over-approximation).
+    pub fn literals(&self) -> &[&'d str] {
+        &self.literals.0
+    }
+}
+
+impl core::fmt::Debug for Nested<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Nested")
+            .field("callee", &self.callee)
+            .field("literals", &self.literals())
+            .field("has_vars", &self.has_vars)
+            .field("made", &self.made)
+            .finish()
+    }
 }
 
 /// A call's summary ([`MacroWrites::for_call`]): the names are in the caller's list.
@@ -180,13 +196,11 @@ pub enum CallWrites {
 pub struct MacroWrites<'d, 'a> {
     content: MacroContent,
     any: Option<AnyWhy>,
-    names: WrittenGuard<'d, 'a>,
+    names: Guarded<'a, CapVec<Written<'d>>>,
     from_input: bool,
     exports_from_input: bool,
-    nested: AVec<'a, Nested<'d, 'a>>,
+    nested: Guarded<'a, CapVec<Nested<'d, 'a>>>,
 }
-
-type WrittenGuard<'d, 'a> = Guarded<'a, CapVec<Written<'d>>>;
 
 impl core::fmt::Debug for MacroWrites<'_, '_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -196,7 +210,7 @@ impl core::fmt::Debug for MacroWrites<'_, '_> {
             .field("names", &self.names.0.as_slice())
             .field("from_input", &self.from_input)
             .field("exports_from_input", &self.exports_from_input)
-            .field("nested", &self.nested.as_slice())
+            .field("nested", &self.nested.0.as_slice())
             .finish()
     }
 }
@@ -205,22 +219,21 @@ impl core::fmt::Debug for MacroWrites<'_, '_> {
 pub fn macro_writes<'d, 'a, C: Callees<'d>>(
     def: &'d MacroDefinition<'d>,
     callees: &C,
-    alloc: Alloc<'a>,
-) -> Result<MacroWrites<'d, 'a>, ExpandError> {
-    let mut writes = MacroWrites::of(def, alloc)?;
-    writes.close(callees, alloc)?;
+) -> Result<MacroWrites<'d, 'a>, ExpandError> using alloc: Alloc<'a> {
+    let mut writes = MacroWrites::of(def)?;
+    writes.close(callees)?;
     Ok(writes)
 }
 
 impl<'d, 'a> MacroWrites<'d, 'a> {
-    fn empty(content: MacroContent, alloc: Alloc<'a>) -> MacroWrites<'d, 'a> {
+    fn empty(content: MacroContent) -> MacroWrites<'d, 'a> using alloc: Alloc<'a> {
         MacroWrites {
             content,
             any: None,
-            names: guard(CapVec::new(), alloc),
+            names: guard(CapVec::<Written<'d>>::new(), alloc),
             from_input: false,
             exports_from_input: false,
-            nested: Vec::new_in(alloc),
+            nested: guard(CapVec::<Nested<'d, 'a>>::new(), alloc),
         }
     }
 
@@ -231,33 +244,35 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
     }
 
     fn push_nested(&mut self, call: Nested<'d, 'a>) {
-        self.nested.push(call);
+        with alloc = self.nested.1 {
+            self.nested.0.reserve(1);
+            self.nested.0.push(call);
+        }
     }
 
     /// The summary of `def` read from it alone: its nested calls listed, not folded.
-    pub fn of(def: &'d MacroDefinition<'d>, alloc: Alloc<'a>) -> Result<MacroWrites<'d, 'a>, ExpandError> {
-        Ok(Self::of_prepared(&prepare(def)?, alloc))
+    pub fn of(def: &'d MacroDefinition<'d>) -> Result<MacroWrites<'d, 'a>, ExpandError> using alloc: Alloc<'a> {
+        Ok(Self::of_prepared(&prepare(def)?))
     }
 
     /// Like [`Self::of`], reusing the program compiled for expansion. The summary borrows
     /// names from the definition, so the prepared program can be dropped after the walk.
-    pub fn of_prepared(prepared: &Prepared<'d>, alloc: Alloc<'a>) -> MacroWrites<'d, 'a> {
+    pub fn of_prepared(prepared: &Prepared<'d>) -> MacroWrites<'d, 'a> using alloc: Alloc<'a> {
         let def = prepared.def();
-        let mut out = MacroWrites::empty(def.content(), alloc);
+        let mut out = MacroWrites::empty(def.content());
         match def.kind() {
             MacroKind::Rules | MacroKind::Macro2 => {
                 let program = prepared.rules_program();
                 let local_inner = def.at().local_inner == LocalInner::Yes;
                 for arm in program.arms.iter() {
-                    let mut frags = with alloc = alloc {
-                        guard(CapVec::from_elem(None, arm.binders as usize), alloc)
-                    };
+                    let mut frags = guard(CapVec::<Option<Frag>>::from_elem(None, arm.binders as usize), alloc);
                     let mut at = arm.locs as usize;
                     while let Some(loc) = program.locs.get(at) {
                         match *loc {
                             Loc::Eof => break,
                             Loc::Var { binder, kind, .. } if (binder as usize) < frags.0.len() => frags.0[binder as usize] = kind,
-                            _ => {}
+                            Loc::Literal(_) | Loc::Ident(_) | Loc::Crate(_) | Loc::Punct { .. } | Loc::Var { .. }
+                            | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_) | Loc::RepStart(_) | Loc::RepEnd(_) => {}
                         }
                         at += 1;
                     }
@@ -268,7 +283,13 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
             }
             MacroKind::BuiltinFn(which) => match which {
                 BuiltinFn::Include | BuiltinFn::CfgSelect => out.set_any(AnyWhy::BuiltinFn(which)),
-                _ => {}
+                BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs
+                | BuiltinFn::Concat | BuiltinFn::Stringify | BuiltinFn::Panic | BuiltinFn::Unreachable
+                | BuiltinFn::Cfg | BuiltinFn::Env | BuiltinFn::OptionEnv | BuiltinFn::IncludeStr
+                | BuiltinFn::IncludeBytes | BuiltinFn::Line | BuiltinFn::Column | BuiltinFn::File
+                | BuiltinFn::ModulePath | BuiltinFn::CompileError | BuiltinFn::Assert
+                | BuiltinFn::ConcatBytes | BuiltinFn::Asm | BuiltinFn::GlobalAsm | BuiltinFn::NakedAsm
+                | BuiltinFn::TraceMacros | BuiltinFn::LogSyntax | BuiltinFn::PatternType => {}
             },
             MacroKind::BuiltinAttr(which) => match which {
                 BuiltinAttr::Derive | BuiltinAttr::DeriveConst => out.from_input = true,
@@ -291,62 +312,76 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
     }
 
     /// Folds every nested call through `callees`, bounded by [`MOST_NESTED`].
-    pub fn close<C: Callees<'d>>(&mut self, callees: &C, alloc: Alloc<'a>) -> Result<(), ExpandError> {
-        with alloc = alloc {
-            self.close_at(callees, 0)
-        }
+    pub fn close<C: Callees<'d>>(&mut self, callees: &C) -> Result<(), ExpandError> using alloc: Alloc<'a> {
+        self.close_at(callees, 0)
     }
 
     fn close_at<C: Callees<'d>>(&mut self, callees: &C, depth: usize) -> Result<(), ExpandError> using alloc: Alloc<'a> {
-        let nested = core::mem::replace(&mut self.nested, Vec::new_in(alloc));
-        let mut selves = guard(CapVec::new(), alloc);
-        for (at, call) in nested.iter().enumerate() {
+        let fresh = guard(CapVec::<Nested<'d, 'a>>::new(), alloc);
+        let nested = blaze_own::replace_linear(&mut self.nested, fresh);
+        // A failed recursive expansion must leave the open calls available for retry.
+        let old_len = self.names.0.len();
+        let old_any = self.any;
+        let old_input = self.from_input;
+        let old_exports = self.exports_from_input;
+        let mut pending = LinearGuard::new((self, nested), |pair: (&mut Self, Guarded<'a, CapVec<Nested<'d, 'a>>>)| {
+            let (writes, calls) = pair;
+            writes.nested = calls;
+            writes.names.0.truncate(old_len);
+            writes.any = old_any;
+            writes.from_input = old_input;
+            writes.exports_from_input = old_exports;
+        });
+        let (writes, nested) = &mut *pending;
+        let mut selves = guard(CapVec::<usize>::new(), alloc);
+        for (at, call) in nested.0.iter().enumerate() {
             if call.made {
-                self.set_any(AnyWhy::Concat);
+                writes.set_any(AnyWhy::Concat);
             }
             let Some(def) = callees.callee(call.callee) else {
-                self.set_any(AnyWhy::NestedCall);
+                writes.set_any(AnyWhy::NestedCall);
                 continue;
             };
-            if def.content() == self.content {
+            if def.content() == writes.content {
                 selves.0.push(at);
                 continue;
             }
             if depth + 1 >= MOST_NESTED {
-                self.set_any(AnyWhy::Depth);
+                writes.set_any(AnyWhy::Depth);
                 continue;
             }
-            let mut sub = MacroWrites::of(def, alloc)?;
+            let mut sub = MacroWrites::of(def)?;
             sub.close_at(callees, depth + 1)?;
             if let Some(why) = sub.any {
-                self.set_any(why);
+                writes.set_any(why);
             }
-            if !sub.nested.is_empty() {
-                self.set_any(AnyWhy::NestedCall);
+            if !sub.nested.0.is_empty() {
+                writes.set_any(AnyWhy::NestedCall);
             }
-            with alloc = self.names.1 {
-                self.names.0.extend_from_slice(&sub.names.0);
+            with alloc = writes.names.1 {
+                writes.names.0.extend_from_slice(&sub.names.0);
             }
             if sub.from_input {
-                self.take_input(call, sub.exports_from_input);
+                writes.take_input(call, sub.exports_from_input);
             }
         }
         // A call of the definition itself writes its own names (already here) and, when the
         // definition takes names from its input, the call's input's: folded once all others are,
         // so `from_input` is final.
         for at in selves.0.iter() {
-            if self.from_input {
-                let exports = self.exports_from_input;
-                self.take_input(&nested[*at], exports);
+            if writes.from_input {
+                let exports = writes.exports_from_input;
+                writes.take_input(&nested.0[*at], exports);
             }
         }
+        let _ = LinearGuard::dismiss(pending);
         Ok(())
     }
 
     /// A callee that takes names from its input, called with `call`'s input: the input's
     /// literal identifiers, and the outer input's when the input holds a metavariable.
     fn take_input(&mut self, call: &Nested<'d, 'a>, exports: bool) {
-        for name in call.literals.iter() {
+        for name in call.literals() {
             self.push_name(Written { name: *name, ns: WrittenNs::ALL, by: By::Nested, exported: exports });
         }
         if call.has_vars {
@@ -376,12 +411,13 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
 
     /// The nested calls not folded ([`MacroWrites::close`] folds them).
     pub fn open_calls(&self) -> &[Nested<'d, 'a>] {
-        &self.nested
+        &self.nested.0
     }
 
     /// The summary of one call whose input is `input` (`None`: the definition's own summary): the
     /// names in `out`, sorted and each once.
-    pub fn for_call<'w>(&self, input: Option<&'w TokenStream<'w>>, out: &mut AVec<'_, &'w str>) -> CallWrites
+    pub fn for_call<'w>(&self, input: Option<&'w TokenStream<'w>>, out: &mut CapVec<&'w str>) -> CallWrites
+    using alloc: Alloc<'_>
     where
         'd: 'w,
     {
@@ -394,29 +430,40 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
         &self,
         input: Option<&'w TokenStream<'w>>,
         keep: &impl Fn(&Written<'d>) -> bool,
-        out: &mut AVec<'_, &'w str>,
+        out: &mut CapVec<&'w str>,
     ) -> CallWrites
+    using alloc: Alloc<'_>
     where
         'd: 'w,
     {
-        out.clear();
         if let Some(why) = self.any {
+            out.clear();
             return CallWrites::Any(why);
         }
-        if !self.nested.is_empty() {
+        if !self.nested.0.is_empty() {
+            out.clear();
             return CallWrites::Any(AnyWhy::NestedCall);
         }
+        let input = if self.from_input {
+            let Some(input) = input else {
+                out.clear();
+                return CallWrites::Any(AnyWhy::InputNames);
+            };
+            Some(input)
+        } else {
+            None
+        };
         let mut exports = false;
-        let kept = self.names.0.iter().filter(|w| keep(w)).count();
-        if kept > 0 {
-            out.reserve(kept);
-        }
+        let required = self.names.0.len().checked_add(input.map_or(0, |stream| stream.len()))
+            .expect("macro write names exceed addressable memory");
+        let additional = required.saturating_sub(out.len());
+        out.reserve(additional);
+        out.clear();
         for written in self.names.0.iter().filter(|w| keep(w)) {
             out.push(written.name);
             exports |= written.exported;
         }
-        if self.from_input {
-            let Some(input) = input else { return CallWrites::Any(AnyWhy::InputNames) };
+        if let Some(input) = input {
             for token in input.tokens() {
                 if let TokenKind::Ident { .. } = token.kind {
                     out.push(input.text_of(token));
@@ -425,7 +472,14 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
             exports |= self.exports_from_input;
         }
         out.sort_unstable();
-        out.dedup();
+        let mut unique = 0;
+        for i in 0..out.len() {
+            if unique == 0 || out[i] != out[unique - 1] {
+                out[unique] = out[i];
+                unique += 1;
+            }
+        }
+        out.truncate(unique);
         CallWrites::Only { exports }
     }
 }
@@ -472,8 +526,10 @@ fn is_builtin_derive(name: &str) -> bool {
 fn finish_derive_part(part_has_dynamic: bool, last_word: Option<&str>, out: &mut MacroWrites<'_, '_>) {
     if part_has_dynamic {
         out.set_any(AnyWhy::AttrFromInput);
-    } else if let Some(last) = last_word && !is_builtin_derive(last) {
-        out.set_any(AnyWhy::Derive);
+    } else if let Some(last) = last_word {
+        if !is_builtin_derive(last) {
+            out.set_any(AnyWhy::Derive);
+        }
     }
 }
 
@@ -520,7 +576,7 @@ struct Walk<'p, 'd, 'a> {
 impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
     /// The atoms of the template operations `from..to`.
     fn atoms(&self, from: u32, to: u32, depth: usize, out: &mut MacroWrites<'d, 'a>) -> Guarded<'a, CapVec<Atom>> {
-        let mut atoms = guard(CapVec::new(), self.alloc);
+        let mut atoms = guard(CapVec::<Atom>::new(), self.alloc);
         with alloc = self.alloc {
             self.atoms_into(from, to, depth, out, &mut atoms.0);
         }
@@ -528,7 +584,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
     }
 
     fn atoms_into(&self, from: u32, to: u32, depth: usize, out: &mut MacroWrites<'d, 'a>, atoms: &mut CapVec<Atom>) using alloc: Alloc<'_> {
-        let mut storage = guard(CapVec::new(), alloc);
+        let mut storage = guard(CapVec::<(usize, usize, usize)>::new(), alloc);
         let stack = &mut storage.0;
         stack.push((from as usize, to as usize, depth));
         while let Some((at, to, d)) = stack.last_mut() {
@@ -546,7 +602,8 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 Op::Tok(tok) => {
                     atoms.push(match self.d.kind(tok) {
                         TokenKind::Ident { raw, .. } => Atom::Word { tok, raw: raw == Raw::Yes },
-                        _ => Atom::Lit,
+                        TokenKind::Literal { .. } | TokenKind::Punct { .. }
+                        | TokenKind::Open(_) | TokenKind::Close(_) => Atom::Lit,
                     });
                     *at = cur + 1;
                 }
@@ -630,10 +687,10 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
             if matches!(atoms.get(at), Some(Atom::Group { delim: Delim::Paren, .. })) {
                 at += 1;
             }
-        } else if let Some(Atom::Var { binder }) = atoms.get(at)
-            && self.frag(*binder) == Ok(Some(Frag::Vis))
-        {
-            at += 1;
+        } else if let Some(Atom::Var { binder }) = atoms.get(at) {
+            if self.frag(*binder) == Ok(Some(Frag::Vis)) {
+                at += 1;
+            }
         }
         if let Some(end) = self.macro_call(atoms, at, out) {
             return end;
@@ -766,10 +823,10 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
     /// A metavariable in an item's header that may itself be an item.
     fn header(&self, atoms: &[Atom], from: usize, to: usize, out: &mut MacroWrites<'d, 'a>) {
         for atom in atoms.get(from..to).unwrap_or(&[]) {
-            if let Atom::Var { binder } = *atom
-                && matches!(self.frag(binder), Ok(Some(Frag::Item | Frag::Stmt)))
-            {
-                out.set_any(AnyWhy::ItemFromInput);
+            if let Atom::Var { binder } = *atom {
+                if matches!(self.frag(binder), Ok(Some(Frag::Item | Frag::Stmt))) {
+                    out.set_any(AnyWhy::ItemFromInput);
+                }
             }
         }
     }
@@ -864,13 +921,23 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
             out.set_any(AnyWhy::NestedCall);
             return Some(end);
         };
-        let mut call = Nested { callee, literals: Vec::new_in(self.alloc), has_vars: false, made: false };
+        let mut call = Nested {
+            callee,
+            literals: guard(CapVec::<&'d str>::new(), self.alloc),
+            has_vars: false,
+            made: false,
+        };
         for op in &self.p.ops[from as usize..to as usize] {
             match *op {
-                Op::Tok(tok) if matches!(self.d.kind(tok), TokenKind::Ident { .. }) => call.literals.push(self.d.text(tok)),
+                Op::Tok(tok) if matches!(self.d.kind(tok), TokenKind::Ident { .. }) => {
+                    with alloc = self.alloc {
+                        call.literals.0.push(self.d.text(tok));
+                    }
+                }
                 Op::Var { .. } | Op::Ignore { .. } => call.has_vars = true,
                 Op::Concat { .. } => call.made = true,
-                _ => {}
+                Op::Tok(_) | Op::Crate(_) | Op::Puncts { .. } | Op::Group { .. } | Op::Repeat { .. }
+                | Op::Index { .. } | Op::Len { .. } | Op::Count { .. } => {}
             }
         }
         out.push_nested(call);
@@ -937,7 +1004,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 "cfg_attr" => {
                     if let Some(g) = group {
                         let idx = groups.len();
-                        let mut range_storage = guard(CapVec::new(), alloc);
+                        let mut range_storage = guard(CapVec::<(usize, usize)>::new(), alloc);
                         let ranges = &mut range_storage.0;
                         let mut part_start = 0usize;
                         let mut skipped_first = false;
@@ -954,6 +1021,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                         if skipped_first && part_start < g.0.len() {
                             ranges.push((part_start, g.0.len()));
                         }
+                        groups.reserve(1);
                         groups.push(g);
                         for &(s, e) in ranges.iter().rev() {
                             stack.push((Some(idx), s, e, depth + 1));
@@ -964,6 +1032,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                     if let Some(g) = group {
                         let idx = groups.len();
                         let len = g.0.len();
+                        groups.reserve(1);
                         groups.push(g);
                         stack.push((Some(idx), 0, len, depth + 1));
                     }
@@ -1003,7 +1072,9 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
 
     /// An inline `mod m { .. }`: what leaves its body.
     fn module(&self, from: u32, to: u32, depth: usize, flags: AttrFlags, out: &mut MacroWrites<'d, 'a>) {
-        let mut sub = MacroWrites::empty(out.content, self.alloc);
+        let mut sub = with alloc = self.alloc {
+            MacroWrites::empty(out.content)
+        };
         let inner = self.atoms(from, to, depth + 1, &mut sub);
         self.items(&inner.0, depth + 1, &mut sub);
         for written in sub.names.0.iter() {
@@ -1019,7 +1090,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
             out.exports_from_input |= sub.exports_from_input;
         }
         // A call in the body writes there; folded here, its names over-approximate this module's.
-        while let Some(call) = sub.nested.pop() {
+        while let Some(call) = sub.nested.0.pop() {
             out.push_nested(call);
         }
     }
@@ -1039,7 +1110,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
             parent: Option<Seg<'d>>,
             depth: usize,
         }
-        let mut storage = guard(CapVec::new(), alloc);
+        let mut storage = guard(CapVec::<Frame<'d, 'a>>::new(), alloc);
         let stack = &mut storage.0;
         stack.push(Frame { owned: None, at: 0, last: None, parent, depth });
         while let Some(top) = stack.last_mut() {
@@ -1094,6 +1165,7 @@ impl<'p, 'd, 'a> Walk<'p, 'd, 'a> {
                 Atom::Group { delim: Delim::Brace, from, to } => {
                     let child_depth = top.depth + 1;
                     let child_parent = top.last.take();
+                    stack.reserve(1);
                     let inner = self.atoms(from, to, child_depth, out);
                     stack.push(Frame { owned: Some(inner), at: 0, last: None, parent: child_parent, depth: child_depth });
                 }

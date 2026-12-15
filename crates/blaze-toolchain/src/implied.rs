@@ -39,7 +39,8 @@
 //! Only attributes that can change the answer have their predicates evaluated: a
 //! `#![cfg_attr(debug_assertions, allow(dead_code))]` is not refused.
 
-use blaze_own::{AVec, Alloc, AllocFailure};
+use blaze_own::cap::{BTreeSet, String, ThinStr, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// What a unit's root gives it from the sysroot with nothing in its manifest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -93,18 +94,31 @@ pub struct RootFacts {
 /// How many files one crate's modules may span.
 pub const MAX_FILES: usize = 4096;
 
+type ErrorPath<'a> = (String, Alloc<'a>);
+
 /// Why a crate's files could not be read for its sysroot: the file (its path in the pack) the
 /// refusal is in, and why (its `line` is in that file).
-#[derive(Debug)]
 pub struct CrateRefused<'t, 'a> {
-    pub file: AVec<'a, u8>,
+    file: LinearGuard<ErrorPath<'a>, for<'b> fn(ErrorPath<'b>)>,
     pub why: ImpliedRefused<'t>,
+}
+
+impl CrateRefused<'_, '_> {
+    /// The path in the pack, including after the scan queue has been released.
+    pub fn file(&self) -> &str {
+        self.file.0.as_str()
+    }
+}
+
+impl core::fmt::Debug for CrateRefused<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CrateRefused").field("file", &self.file()).field("why", &self.why).finish()
+    }
 }
 
 impl core::fmt::Display for CrateRefused<'_, '_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // Every path here is joined from the pack's and the text's `str`s.
-        write!(f, "{}: {}", core::str::from_utf8(&self.file).unwrap_or("<a path that is not UTF-8>"), self.why)
+        write!(f, "{}: {}", self.file(), self.why)
     }
 }
 
@@ -678,34 +692,49 @@ fn expand<'t>(
 /// unit's `cfg` (the target's atoms and `feature = ".."` per feature on). A work list of
 /// files, each read once; no recursion.
 pub fn crate_facts<'t, 'a>(root: &str, read: impl Fn(&str) -> Option<&'t str>, cfg: Cfg<'_>, alloc: Alloc<'a>) -> Result<RootFacts, CrateRefused<'t, 'a>> {
-    let refused = |file: &[u8], why: ImpliedRefused<'t>| {
-        let mut path = AVec::new_in(alloc);
-        path.extend_from_slice(file);
-        CrateRefused { file: path, why }
+    with alloc = alloc { scan_crate(root, read, cfg) }
+}
+
+fn scan_crate<'t, 'a>(root: &str, read: impl Fn(&str) -> Option<&'t str>, cfg: Cfg<'_>) -> Result<RootFacts, CrateRefused<'t, 'a>>
+using alloc: Alloc<'a> {
+    fn release_path(#[blaze::consumes] (file, alloc): ErrorPath<'_>) {
+        file.drop_with(alloc);
+    }
+    let refused = |file: &str, why: ImpliedRefused<'t>| {
+        let path = with alloc = alloc { String::from_str(file) };
+        CrateRefused { file: LinearGuard::new((path, alloc), release_path as for<'b> fn(ErrorPath<'b>)), why }
     };
     // Each file: its pack path, whether its own module's children sit beside it (a root, a
     // `mod.rs`, or a file a `#[path]` loads: rustc's owned directory) or under its stem, and
     // whether the `mod` that loads it is live (`Unknown` under a profile's atom).
-    let mut files: AVec<'a, Found<'t, 'a>> = AVec::new_in(alloc);
-    let mut first = AVec::new_in(alloc);
-    first.extend_from_slice(root.as_bytes());
-    files.push(Found { path: first, owned: true, live: Holds::Yes });
+    let release = move |v: Vec<Found<'t>>| v.drop_with_fn(alloc, |f| f.path.drop_with(alloc));
+    let mut files = LinearGuard::new(Vec::with_capacity(1), release);
+    let mut found = LinearGuard::new(Vec::new(), release);
+    // The queue and the index share each path. Preserve first-discovery order for diagnostics.
+    let mut seen = LinearGuard::new(BTreeSet::new(), move |mut paths: BTreeSet<ThinStr>| {
+        with alloc = alloc {
+            while let Some(path) = paths.pop_first() {
+                path.drop_with(alloc);
+            }
+        }
+        paths.drop_with(alloc);
+    });
+    files.push(Found { path: ThinStr::from_str(root), owned: true, live: Holds::Yes });
+    remember(&mut seen, &files[0].path);
     let mut facts = RootFacts { sysroot: ImplicitSysroot::Std, extern_core: false, extern_alloc: false, extern_std: false };
-    let mut dir: AVec<'a, u8> = AVec::new_in(alloc);
-    let mut parent: AVec<'a, u8> = AVec::new_in(alloc);
+    let mut dir = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     let mut next = 0;
     while next < files.len() {
         let at = next;
         next += 1;
-        let path = &files[at].path;
-        // Joined from `str`s only.
-        let shown = core::str::from_utf8(path).unwrap_or("");
+        let shown = files[at].path.as_str();
+        let path = shown.as_bytes();
         let Some(text) = read(shown) else {
             // A module file was found by `read` before it was listed: only the root can be absent.
-            return Err(refused(path, ImpliedRefused::NoRoot));
+            return Err(refused(shown, ImpliedRefused::NoRoot));
         };
         let start = if at == 0 {
-            let (sysroot, start) = root_inner(text, cfg).map_err(|why| refused(path, why))?;
+            let (sysroot, start) = root_inner(text, cfg).map_err(|why| refused(shown, why))?;
             facts.sysroot = sysroot;
             start
         } else if text.starts_with('\u{feff}') {
@@ -714,32 +743,41 @@ pub fn crate_facts<'t, 'a>(root: &str, read: impl Fn(&str) -> Option<&'t str>, c
             0
         };
         let cut = path.iter().rposition(|b| *b == b'/');
-        parent.clear();
-        parent.extend_from_slice(&path[..cut.unwrap_or(0)]);
+        let parent = &path[..cut.unwrap_or(0)];
         dir.clear();
-        dir.extend_from_slice(&parent);
+        dir.extend_from_slice(parent);
         let name = &path[cut.map_or(0, |c| c + 1)..];
         if !files[at].owned && name != b"mod.rs".as_slice() {
             push_segment(&mut dir, name.strip_suffix(b".rs".as_slice()).unwrap_or(name));
         }
-        let mut found: AVec<'a, Found<'t, 'a>> = AVec::new_in(alloc);
-        let (path, live) = (&files[at].path, files[at].live);
-        scan_file(text, start, cfg, live, &parent, &mut dir, &read, &mut facts, &mut found).map_err(|why| refused(path, why))?;
-        for file in found {
-            if files.iter().any(|f| f.path == file.path) {
+        scan_file(text, start, cfg, files[at].live, parent, &mut dir, &read, &mut facts, &mut found).map_err(|why| refused(shown, why))?;
+        found.reverse();
+        while let Some(file) = found.pop() {
+            let file = LinearGuard::new(file, move |f: Found<'t>| f.path.drop_with(alloc));
+            if seen.contains(file.path.as_str()) {
                 continue;
             }
             if files.len() == MAX_FILES {
-                return Err(refused(&files[at].path, ImpliedRefused::TooManyFiles));
+                return Err(refused(files[at].path.as_str(), ImpliedRefused::TooManyFiles));
             }
-            files.push(file);
+            remember(&mut seen, &file.path);
+            files.reserve(1);
+            files.push(LinearGuard::dismiss(file));
         }
     }
     Ok(facts)
 }
 
+/// Only called for new paths. A rejected insert returns ownership of the shared handle.
+fn remember(seen: &mut BTreeSet<ThinStr>, path: &ThinStr) using alloc: Alloc<'_> {
+    if let Err(err) = seen.try_insert(path.share()) {
+        err.value.drop_with(alloc);
+        panic!("indexing module path: {}", err.why);
+    }
+}
+
 /// `segment` appended to the path `dir` with a `/` between.
-fn push_segment(dir: &mut AVec<'_, u8>, segment: &[u8]) {
+fn push_segment(dir: &mut Vec<u8>, segment: &[u8]) using alloc: Alloc<'_> {
     if !dir.is_empty() {
         dir.push(b'/');
     }
@@ -747,7 +785,7 @@ fn push_segment(dir: &mut AVec<'_, u8>, segment: &[u8]) {
 }
 
 /// `path` with its `.` and `..` segments taken out, into `out`; `None` when a `..` leaves the top.
-fn normalized(path: &[u8], out: &mut AVec<'_, u8>) -> Option<()> {
+fn normalized(path: &[u8], out: &mut Vec<u8>) -> Option<()> using alloc: Alloc<'_> {
     out.clear();
     for segment in path.split(|b| *b == b'/') {
         match segment {
@@ -778,8 +816,8 @@ struct Brace<'t> {
 
 /// A module file to read: its pack path, whether it owns its directory, and whether the `mod`
 /// that loads it is live.
-struct Found<'t, 'a> {
-    path: AVec<'a, u8>,
+struct Found<'t> {
+    path: ThinStr,
     owned: bool,
     live: Holds<'t>,
 }
@@ -790,20 +828,19 @@ struct Found<'t, 'a> {
 /// `extern crate` of the sysroot whose liveness is not known here (a profile's atom) is
 /// refused by name: the answer depends on it.
 #[expect(clippy::too_many_arguments, reason = "one file's scan: its text, the unit's cfg, its liveness, its directories, the reader and the two outputs")]
-fn scan_file<'t, 'a>(
+fn scan_file<'t>(
     text: &'t str,
     start: usize,
     cfg: Cfg<'_>,
     loaded: Holds<'t>,
     parent: &[u8],
-    dir: &mut AVec<'a, u8>,
+    dir: &mut Vec<u8>,
     read: &impl Fn(&str) -> Option<&'t str>,
     facts: &mut RootFacts,
-    found: &mut AVec<'a, Found<'t, 'a>>,
-) -> Result<(), ImpliedRefused<'t>> {
-    let alloc = *dir.allocator();
+    found: &mut Vec<Found<'t>>,
+) -> Result<(), ImpliedRefused<'t>> using alloc: Alloc<'_> {
     let mut lx = Lexer { text, at: start, end: text.len() };
-    let mut braces: AVec<'a, Brace<'t>> = AVec::new_in(alloc);
+    let mut braces = LinearGuard::new(Vec::new(), move |v: Vec<Brace<'t>>| v.drop_with(alloc));
     // The file's own module: `No` under a `#![cfg]` that does not hold.
     let mut file_live = loaded;
     // The outer attributes read since the last item or statement ended: whether their `cfg`s
@@ -813,9 +850,10 @@ fn scan_file<'t, 'a>(
     // `(` and `[` open inside the innermost brace.
     let mut group = 0u32;
     let mut inline = 0u32;
-    let mut candidate: AVec<'a, u8> = AVec::new_in(alloc);
+    let mut candidate = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
+    let mut path_buf = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     while let Some((tok, at)) = lx.next()? {
-        // Counted only where a refusal or a module file needs it (a count per token is quadratic).
+        // Count only on refusal. Counting on every module would rescan each prefix.
         let line = || line_of(text, at);
         let live = braces.last().map_or(file_live, |b| b.live).and(pending_live);
         match tok {
@@ -869,7 +907,9 @@ fn scan_file<'t, 'a>(
                     Tok::Punct(b';') => {
                         if live != Holds::No {
                             let base: &[u8] = if inline == 0 { parent } else { &dir[..] };
-                            let (path, owned) = module_file(name, pending_path, base, &dir[..], read, &mut candidate, line())?;
+                            let owned = module_file(name, pending_path, base, &dir[..], read, (&mut candidate, &mut path_buf), line)?;
+                            found.reserve(1);
+                            let path = ThinStr::from_str(core::str::from_utf8(&path_buf).expect("joined UTF-8 module path"));
                             found.push(Found { path, owned, live });
                         }
                         pending_live = Holds::Yes;
@@ -981,27 +1021,26 @@ fn scan_file<'t, 'a>(
 /// The file of a live `mod name;`: by its `#[path]` (`path`, relative to `base`: the file's
 /// directory outside inline modules, the children's inside them), else `name.rs` or
 /// `name/mod.rs` in `dir`; with whether it owns its directory.
-fn module_file<'t, 'a>(
+fn module_file<'t>(
     name: &'t str,
     path: Option<&'t str>,
     base: &[u8],
     dir: &[u8],
     read: &impl Fn(&str) -> Option<&'t str>,
-    scratch: &mut AVec<'a, u8>,
-    line: u32,
-) -> Result<(AVec<'a, u8>, bool), ImpliedRefused<'t>> {
-    let alloc = *scratch.allocator();
+    (scratch, out): (&mut Vec<u8>, &mut Vec<u8>),
+    line: impl Fn() -> u32,
+) -> Result<bool, ImpliedRefused<'t>> using alloc: Alloc<'_> {
     let exists = |p: &[u8]| core::str::from_utf8(p).ok().and_then(read).is_some();
-    let mut out = AVec::new_in(alloc);
+    out.clear();
     if let Some(path) = path {
         scratch.clear();
         scratch.extend_from_slice(base);
         push_segment(scratch, path.as_bytes());
-        normalized(scratch, &mut out).ok_or(ImpliedRefused::ModulePath { line })?;
-        if !exists(&out) {
-            return Err(ImpliedRefused::ModuleFile { name, line });
+        normalized(scratch, out).ok_or_else(|| ImpliedRefused::ModulePath { line: line() })?;
+        if !exists(out) {
+            return Err(ImpliedRefused::ModuleFile { name, line: line() });
         }
-        return Ok((out, true));
+        return Ok(true);
     }
     scratch.clear();
     scratch.extend_from_slice(dir);
@@ -1013,17 +1052,17 @@ fn module_file<'t, 'a>(
     scratch.extend_from_slice(b"/mod.rs");
     let nested = exists(scratch);
     match (flat, nested) {
-        (true, true) => Err(ImpliedRefused::TwoModuleFiles { name, line }),
-        (false, false) => Err(ImpliedRefused::ModuleFile { name, line }),
+        (true, true) => Err(ImpliedRefused::TwoModuleFiles { name, line: line() }),
+        (false, false) => Err(ImpliedRefused::ModuleFile { name, line: line() }),
         (true, false) => {
             scratch.truncate(stem);
             scratch.extend_from_slice(b".rs");
             out.extend_from_slice(scratch);
-            Ok((out, false))
+            Ok(false)
         }
         (false, true) => {
             out.extend_from_slice(scratch);
-            Ok((out, true))
+            Ok(true)
         }
     }
 }
@@ -1098,26 +1137,40 @@ pub fn implied_edges(facts: &RootFacts, units: SysrootUnits, explicit: impl Fn(&
 }
 
 /// A unit on or above a dependency cycle among `deps` (each unit's dependencies by index),
-/// or `None` when they form a DAG: passes over the units, each settling those whose
-/// dependencies are all settled (no recursion; at most `deps.len()` passes).
+/// or `None` when they form a DAG. Visit each edge once, in root index order, so the first
+/// root reaching a cycle or an invalid dependency is the first unit that cannot settle.
 pub fn first_in_cycle(deps: &[&[u32]], alloc: Alloc<'_>) -> Result<Option<usize>, AllocFailure> {
-    let mut settled: AVec<'_, bool> = AVec::new_in(alloc);
-    settled.try_reserve(deps.len())?;
-    settled.extend(deps.iter().map(|_| false));
-    let mut left = deps.len();
-    while left > 0 {
-        let before = left;
-        for u in 0..deps.len() {
-            if !settled[u] && deps[u].iter().all(|d| settled.get(usize::try_from(*d).expect("unit index fits usize")).copied().unwrap_or(false)) {
-                settled[u] = true;
-                left -= 1;
+    #[derive(Clone, Copy)]
+    enum State { New, Visiting, Done }
+    with alloc = alloc {
+        let mut states = LinearGuard::new(Vec::try_from_elem(State::New, deps.len())?, move |v: Vec<State>| v.drop_with(alloc));
+        let mut stack = LinearGuard::new(Vec::new(), move |v: Vec<(usize, usize)>| v.drop_with(alloc));
+        for root in 0..deps.len() {
+            if matches!(states[root], State::Done) {
+                continue;
+            }
+            states[root] = State::Visiting;
+            stack.try_push((root, 0)).map_err(|e| e.why)?;
+            while let Some(&mut (unit, ref mut next)) = stack.last_mut() {
+                let Some(&dep) = deps[unit].get(*next) else {
+                    states[unit] = State::Done;
+                    stack.pop();
+                    continue;
+                };
+                *next += 1;
+                let dep = usize::try_from(dep).expect("unit index fits usize");
+                match states.get(dep) {
+                    Some(State::Done) => continue,
+                    Some(State::Visiting) | None => return Ok(Some(root)),
+                    Some(State::New) => {
+                        states[dep] = State::Visiting;
+                        stack.try_push((dep, 0)).map_err(|e| e.why)?;
+                    }
+                }
             }
         }
-        if left == before {
-            return Ok(settled.iter().position(|s| !s));
-        }
+        Ok(None)
     }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -1138,10 +1191,27 @@ mod tests {
     }
 
     /// A crate of `files` (pack path, text), its root the first.
-    fn files_of<'t>(files: &[(&str, &'t str)], cfg: Cfg<'_>) -> Result<RootFacts, blaze_own::AString<'static>> {
+    fn files_of<'t>(files: &[(&str, &'t str)], cfg: Cfg<'_>) -> Result<RootFacts, CrateRefused<'t, 'static>> {
         let read = |p: &str| files.iter().find(|(path, _)| *path == p).map(|(_, text)| *text);
         let heap = blaze_own::testing::heap().alloc();
-        crate_facts(files[0].0, read, cfg, heap).map_err(|e| blaze_own::format_in!(heap, "{e}"))
+        crate_facts(files[0].0, read, cfg, heap)
+    }
+
+    #[test]
+    fn module_paths_are_visited_once_and_errors_outlive_the_queue() {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let cycle = "#[path = \"./lib.rs\"] mod again; extern crate alloc;";
+        let facts = crate_facts("lib.rs", |p| (p == "lib.rs").then_some(cycle), MAC, erased.handle()).expect("already queued");
+        assert!(facts.extern_alloc);
+        counting.assert_empty();
+        let broken = [("lib.rs", "mod child;"), ("child.rs", "mod ok;\nmod gone;"), ("child/ok.rs", "")];
+        let read = |p: &str| broken.iter().find(|(path, _)| *path == p).map(|(_, text)| *text);
+        let error = crate_facts("lib.rs", read, MAC, erased.handle()).expect_err("missing second child");
+        assert_eq!(error.file(), "child.rs");
+        assert_eq!(error.why, ImpliedRefused::ModuleFile { name: "gone", line: 2 });
+        drop(error);
+        counting.assert_empty();
     }
 
     /// The Reference, "Extern crate declarations": the item asks for its crate wherever it is
@@ -1187,9 +1257,9 @@ mod tests {
         assert!(!fn_args.extern_std, "a `,` inside the head keeps the item's cfg to its body");
         // A live `mod` with no file, or with two, is refused by name.
         let missing = files_of(&[("src/lib.rs", "mod gone;\n")], MAC).expect_err("no file");
-        assert!(missing.contains("`mod gone;`"), "{missing}");
+        assert!(blaze_own::TextHead::<255>::shown(&missing).kept().contains("`mod gone;`"), "{missing}");
         let two = files_of(&[("src/lib.rs", "mod x;\n"), ("src/x.rs", ""), ("src/x/mod.rs", "")], MAC).expect_err("two files");
-        assert!(two.contains("E0761"), "{two}");
+        assert!(blaze_own::TextHead::<255>::shown(&two).kept().contains("E0761"), "{two}");
     }
 
     /// The Reference, "The `no_std` attribute" and "The `no_core` attribute": the root's inner
@@ -1271,13 +1341,18 @@ mod tests {
         assert!(matches!(found, Some(1 | 2)), "{found:?}");
         let dag: [&[u32]; 3] = [&[], &[0], &[1, 0]];
         assert_eq!(first_in_cycle(&dag, blaze_own::testing::heap().alloc()).expect("memory"), None);
+        let forward: [&[u32]; 4] = [&[1, 2], &[2], &[3], &[]];
+        let heap = blaze_own::testing::heap().alloc();
+        assert_eq!(first_in_cycle(&forward, heap).expect("memory"), None);
+        assert_eq!(first_in_cycle(&[&[2], &[], &[2]], heap).expect("memory"), Some(0));
+        assert_eq!(first_in_cycle(&[&[], &[2]], heap).expect("memory"), Some(1));
     }
 
-    fn manifest(sysroot: ImplicitSysroot) -> AVec<'static, u8> {
+    fn manifest(sysroot: ImplicitSysroot) -> crate::tests::Bytes {
         let crates = [CrateIn { name: "core", version: "0.0.0", edition: "2024", lib: "core", root: "src/lib.rs", dir: "core", role: Role::Core, pack_kind: 3, pack_len: 0, pack: [0; 32] }];
         let units = [UnitIn { krate: 0, kind: UnitKind::Lib, for_host: false, root: "src/lib.rs", features: &[], deps: &[], sysroot }];
         let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &units, cfg: &[] }];
-        record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record")
+        crate::tests::Bytes::copy(&record::write(&crates, &targets, blaze_own::testing::heap().alloc()).expect("a record"))
     }
 
     /// The unit row carries its sysroot; a manifest of the form before it (`BLZTCH02`, cut
@@ -1289,7 +1364,7 @@ mod tests {
         let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("this form opens");
         let row = view.units("aarch64-apple-darwin").expect("the target").next().expect("a unit");
         assert_eq!(row.sysroot, ImplicitSysroot::Core);
-        let mut old = bytes.clone();
+        let mut old = crate::tests::Bytes::copy(&bytes);
         old[..8].copy_from_slice(b"BLZTCH02");
         let body = old.len() - 32;
         let digest = blaze_pack::Blake3::of(&old[..body]).0;

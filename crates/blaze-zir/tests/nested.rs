@@ -4,6 +4,21 @@ mod tests {
     use super::{
         NestedEnd, NestedKind, after_first_top_level_comma, may_declare_format_args, scan,
     };
+    use blaze_own::{DropWith, LinearGuard, cap::{String, Vec}};
+
+    fn shape(text: &str) -> (bool, LinearGuard<Vec<u8>, fn(Vec<u8>)>) {
+        fn release(#[blaze::consumes] buf: Vec<u8>) {
+            buf.drop_with(blaze_own::testing::heap().alloc());
+        }
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut buf = LinearGuard::new(Vec::<u8>::new(), release as fn(Vec<u8>));
+        let whole = with alloc = alloc {
+            super::digest_body_blocks(text, &mut |bytes| {
+                with alloc = alloc { buf.extend_from_slice(bytes) }
+            })
+        };
+        (whole, buf)
+    }
 
     /// (kind, block, text) of each item found.
     fn items(text: &str) -> std::vec::Vec<(NestedKind, u32, &str)> {
@@ -660,15 +675,6 @@ mod tests {
         assert!(!super::is_std_expr_macro("include_str"));
         assert!(!super::is_std_expr_macro("my_macro"));
 
-        let shape = |text: &str| -> (bool, std::vec::Vec<u8>) {
-            let mut buf = std::vec::Vec::new();
-            let whole =
-                super::digest_body_blocks(text, blaze_own::testing::heap().alloc(), &mut |bytes| {
-                    buf.extend_from_slice(bytes)
-                });
-            (whole, buf)
-        };
-
         // Bare std expr macro body edits produce identical shape with whole=false.
         let (w1, s1) =
             shape("#[test]\nfn t() { let x = 1; assert_eq!(x, 1); println!(\"hi {}\", x); }");
@@ -676,25 +682,25 @@ mod tests {
             "#[test]\nfn t() { let x = 99; assert_eq!(x, 99); println!(\"bye {} {}\", x, x + 1); }",
         );
         assert!(!w1 && !w2, "bare std expr macros must not force whole=true");
-        assert_eq!(s1, s2, "editing expressions inside assert_eq!/println! must keep shape equal");
+        assert_eq!(s1.as_slice(), s2.as_slice(), "editing expressions inside assert_eq!/println! must keep shape equal");
 
         // Adding a non-block-writing `if` does not move the written-block shape.
         let (w3, s3) =
             shape("#[test]\nfn t() { if true { let y = 2; } assert_eq!(y, 2); println!(\"ok\"); }");
         assert!(!w3);
-        assert_eq!(s1, s3, "non-written sub-block must not change written-block shape");
+        assert_eq!(s1.as_slice(), s3.as_slice(), "non-written sub-block must not change written-block shape");
 
         // Switching assert_eq! arm from 2 args to 3 args (adds format_args! expansion block) MUST move shape.
         let (w4, s4) = shape(
             "#[test]\nfn t() { let x = 1; assert_eq!(x, 1, \"msg\"); println!(\"hi {}\", x); }",
         );
         assert!(!w4);
-        assert_ne!(s1, s4, "changing assert_eq! from 2 to 3 args must move shape");
+        assert_ne!(s1.as_slice(), s4.as_slice(), "changing assert_eq! from 2 to 3 args must move shape");
 
         // Moving assert_eq! into a nested block MUST move shape.
         let (w5, s5) = shape("#[test]\nfn t() { if true { assert_eq!(1, 1); } println!(\"hi\"); }");
         assert!(!w5);
-        assert_ne!(s1, s5, "moving a call into a nested block must move shape");
+        assert_ne!(s1.as_slice(), s5.as_slice(), "moving a call into a nested block must move shape");
 
         // Every non-std / qualified / raw / item-bearing macro call and inner item MUST move the
         // body-elided surface digest when edited, while editing ordinary statements outside them
@@ -756,10 +762,10 @@ mod tests {
             let (wm, dm) = shape(moved);
             assert!(!wa && !wb && !wm, "balanced body must elide ordinary statements: {same_a}");
             assert_eq!(
-                da, db,
+                da.as_slice(), db.as_slice(),
                 "ordinary statement edit outside item/macro must keep digest equal: {same_a}"
             );
-            assert_ne!(da, dm, "editing name-affecting construct must move digest: {moved}");
+            assert_ne!(da.as_slice(), dm.as_slice(), "editing name-affecting construct must move digest: {moved}");
         }
 
         // Unbalanced delimiters MUST still force `whole = true` without emitting partial bytes.
@@ -937,14 +943,9 @@ fn h() {
         assert!(n.writes());
 
         // `digest_body_blocks` hashes direct head macro calls verbatim so editing them moves the digest.
-        let mut buf_a = blaze_own::AVec::new_in(heap.alloc());
-        let mut buf_b = blaze_own::AVec::new_in(heap.alloc());
-        assert!(!super::digest_body_blocks(text, heap.alloc(), &mut |b| buf_a.extend_from_slice(b)));
-        assert!(!super::digest_body_blocks(
-            "#[doc = concat!(\"a\", \"b\")] type A = [u8; make_len!(1)];",
-            heap.alloc(),
-            &mut |b| buf_b.extend_from_slice(b),
-        ));
+        let (whole_a, buf_a) = shape(text);
+        let (whole_b, buf_b) = shape("#[doc = concat!(\"a\", \"b\")] type A = [u8; make_len!(1)];");
+        assert!(!whole_a && !whole_b);
         assert_ne!(
             buf_a.as_slice(),
             buf_b.as_slice(),
@@ -968,14 +969,18 @@ fn h() {
             &fn_src[n.head_calls[1].attrs.start as usize..n.head_calls[1].attrs.end as usize],
             "#[cfg(all())]"
         );
-        let mut cfgs = blaze_own::AString::new_in(heap.alloc());
+        let alloc = heap.alloc();
+        let new_text = || LinearGuard::new(String::new(), move |s: String| s.drop_with(alloc));
+        let mut cfgs = new_text();
         super::for_each_cfg_attr(
             fn_src,
             n.head_calls[0].attrs,
             heap.alloc(),
-            |piece| match piece {
-                super::CfgEmit::Lit(s) => cfgs.push_str(s),
-                super::CfgEmit::Src(r) => cfgs.push_str(&fn_src[r.start as usize..r.end as usize]),
+            |piece| with alloc = alloc {
+                match piece {
+                    super::CfgEmit::Lit(s) => cfgs.push_str(s),
+                    super::CfgEmit::Src(r) => cfgs.push_str(&fn_src[r.start as usize..r.end as usize]),
+                }
             },
         );
         assert_eq!(cfgs.as_str(), "#[cfg(any())]\n");
@@ -983,14 +988,16 @@ fn h() {
         // `cfg_attr` with only non-gating payloads emits nothing; mixed/nested `cfg_attr` emits
         // ONLY the gating `cfg(...)` payload wrapped in its predicate(s), even past 16 levels.
         let render_cfg = |src: &str| {
-            let mut out = blaze_own::AString::new_in(heap.alloc());
+            let mut out = new_text();
             super::for_each_cfg_attr(
                 src,
                 blaze_surface::Range { start: 0, end: src.len() as u32 },
                 heap.alloc(),
-                |piece| match piece {
-                    super::CfgEmit::Lit(s) => out.push_str(s),
-                    super::CfgEmit::Src(r) => out.push_str(&src[r.start as usize..r.end as usize]),
+                |piece| with alloc = alloc {
+                    match piece {
+                        super::CfgEmit::Lit(s) => out.push_str(s),
+                        super::CfgEmit::Src(r) => out.push_str(&src[r.start as usize..r.end as usize]),
+                    }
                 },
             );
             out
@@ -1035,19 +1042,21 @@ fn h() {
             "#[cfg_attr(all(), cfg_attr(any(), cfg(any())))]\n"
         );
         // 20 nested `cfg_attr(all(), ...)` levels ending in `cfg(any())` must not be truncated.
-        let mut deep = blaze_own::AString::new_in(heap.alloc());
-        deep.push_str("#[");
-        for _ in 0..20 {
-            deep.push_str("cfg_attr(all(), ");
+        let mut deep = new_text();
+        let mut expected = new_text();
+        with alloc = alloc {
+            deep.push_str("#[");
+            for _ in 0..20 {
+                deep.push_str("cfg_attr(all(), ");
+            }
+            deep.push_str("cfg(any())");
+            for _ in 0..20 {
+                deep.push_str(")");
+            }
+            deep.push_str("]");
+            expected.push_str(deep.as_str());
+            expected.push_str("\n");
         }
-        deep.push_str("cfg(any())");
-        for _ in 0..20 {
-            deep.push_str(")");
-        }
-        deep.push_str("]");
-        let mut expected = blaze_own::AString::new_in(heap.alloc());
-        expected.push_str(deep.as_str());
-        expected.push_str("\n");
         assert_eq!(render_cfg(deep.as_str()).as_str(), expected.as_str());
 
         // Tuple struct fields: cfg(any()) stays on field 0 and clears on `,`.
@@ -1105,20 +1114,19 @@ fn h() {
     #[test]
     fn digest_body_blocks_handles_past_u16_max_params_without_overflow() {
         let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
         let make = |cfg: &str| {
-            let mut text = blaze_own::AString::new_in(heap.alloc());
-            text.push_str("fn many(");
-            for _ in 0..=usize::from(u16::MAX) {
-                text.push_str("_: u8,");
+            let mut text = LinearGuard::new(String::new(), move |s: String| s.drop_with(alloc));
+            with alloc = alloc {
+                text.push_str("fn many(");
+                for _ in 0..=usize::from(u16::MAX) {
+                    text.push_str("_: u8,");
+                }
+                text.push_str("#[cfg(");
+                text.push_str(cfg);
+                text.push_str(")] _: [u8; { matches!(0, 0) as usize }], _: [u8; 1]) { println!(); }");
             }
-            text.push_str("#[cfg(");
-            text.push_str(cfg);
-            text.push_str(")] _: [u8; { matches!(0, 0) as usize }], _: [u8; 1]) { println!(); }");
-            let mut buf = blaze_own::AVec::new_in(heap.alloc());
-            let whole = super::digest_body_blocks(text.as_str(), heap.alloc(), &mut |bytes| {
-                buf.extend_from_slice(bytes);
-            });
-            (whole, buf)
+            shape(text.as_str())
         };
         let (w_any, d_any) = make("any()");
         let (w_all, d_all) = make("all()");

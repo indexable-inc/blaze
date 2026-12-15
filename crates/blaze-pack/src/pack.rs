@@ -1091,17 +1091,17 @@ impl<'b> PackView<'b> {
     /// If `path` is itself a recorded git submodule or lies beneath one (`<subpath>/...`),
     /// returns that submodule's entry.
     pub fn submodule_covering(&self, path: &str) -> Option<FileEntry<'b>> {
-        if let Some(entry) = self.find_entry(path)
-            && entry.mode == Mode::Submodule
-        {
-            return Some(entry);
+        if let Some(entry) = self.find_entry(path) {
+            if entry.mode == Mode::Submodule {
+                return Some(entry);
+            }
         }
         for (slash, _) in path.match_indices('/') {
             let Some(prefix) = path.get(..slash) else { continue };
-            if let Some(entry) = self.find_entry(prefix)
-                && entry.mode == Mode::Submodule
-            {
-                return Some(entry);
+            if let Some(entry) = self.find_entry(prefix) {
+                if entry.mode == Mode::Submodule {
+                    return Some(entry);
+                }
             }
         }
         None

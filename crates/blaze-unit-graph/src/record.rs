@@ -25,7 +25,8 @@ use core::fmt;
 use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::Entry;
 use blaze_manifest::lock::LockId;
-use blaze_own::{AVec, Alloc, String, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, String, Vec};
 use edition::{Edition, PackageEdition};
 
 use crate::resolve::unit_cfg;
@@ -398,7 +399,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         if no == 0 {
             return r.refuse("a target left out with no feature off");
         }
-        let mut off = Vec::with_capacity_in(no, alloc);
+        let mut off = crate::scratch_capacity(no, alloc);
         for _ in 0..no {
             off.push(r.text()?);
         }
@@ -471,8 +472,9 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<AVec<'a, 
     let host_has_test = r.skip_platform()?;
     let n = r.count()?;
     let mut units = Vec::with_capacity_in(n, alloc);
-    let mut req_scratch: AVec<'a, &'b str> = Vec::new_in(alloc);
-    let mut feat_scratch: AVec<'a, &'b str> = Vec::new_in(alloc);
+    let release = move |v: CapVec<&'b str>| v.drop_with(alloc);
+    let mut req_scratch = LinearGuard::new(CapVec::new(), release);
+    let mut feat_scratch = LinearGuard::new(CapVec::new(), release);
     for index in 0..n {
         let _package = r.u32()?;
         let name = r.str_ref()?;
@@ -494,9 +496,11 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<AVec<'a, 
                     return r.refuse("unknown target flags");
                 }
                 let nr = r.count()?;
-                req_scratch.reserve(nr);
-                for _ in 0..nr {
-                    req_scratch.push(r.str_ref()?);
+                with alloc = alloc {
+                    req_scratch.reserve(nr);
+                    for _ in 0..nr {
+                        req_scratch.push(r.str_ref()?);
+                    }
                 }
                 extra_info = Some((tag, target_name, flags & 1 != 0, flags & 2 != 0));
                 None
@@ -519,9 +523,11 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<AVec<'a, 
             true
         } else {
             feat_scratch.clear();
-            feat_scratch.reserve(nf);
-            for _ in 0..nf {
-                feat_scratch.push(r.str_ref()?);
+            with alloc = alloc {
+                feat_scratch.reserve(nf);
+                for _ in 0..nf {
+                    feat_scratch.push(r.str_ref()?);
+                }
             }
             req_scratch.iter().all(|f| feat_scratch.binary_search(f).is_ok())
         };
@@ -1026,11 +1032,17 @@ mod scan_tests {
         );
 
         // Corrupt magic and truncated payload must be refused identically.
-        let mut bad_magic = Vec::new_in(alloc);
+        let mut bad_magic = crate::scratch(alloc);
         bad_magic.extend_from_slice(encoded.as_slice());
         bad_magic[0] = b'X';
         assert!(scan_units(bad_magic.as_slice(), alloc).is_err());
-        assert!(scan_units(&encoded[..encoded.len() - 1], alloc).is_err());
+        // Refuse after both feature columns have grown, then discard a successful scan.
+        let counting = blaze_own::testing::Counting::new(alloc);
+        let erased = blaze_own::Erased::new(&counting);
+        assert!(scan_units(&encoded[..encoded.len() - 1], erased.handle()).is_err());
+        counting.assert_empty();
+        assert!(scan_units(encoded.as_slice(), erased.handle()).is_ok());
+        counting.assert_empty();
     }
 
     #[test]

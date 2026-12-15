@@ -77,8 +77,8 @@ impl<'a, N> MacroUseCrate<'a, N> {
     }
 
     /// Selective `#[macro_use(names..)]`: only the named exported macros of `root`.
-    pub fn only(root: ItemKey, names: AVec<'a, N>) -> MacroUseCrate<'a, N> {
-        MacroUseCrate { root, only: Some(names) }
+    pub fn only(root: ItemKey, names: impl IntoIterator<Item = N>) -> MacroUseCrate<'a, N> using alloc: Alloc<'a> {
+        MacroUseCrate { root, only: Some(AVec::from_iter_in(names, alloc)) }
     }
 }
 
@@ -380,9 +380,9 @@ impl<'a, 'b> CrateRootBuilder<'b, &'a str> {
         let mut out = CrateRootBuilder::new_in(view.head(), alloc);
         out.extern_prelude.extend(view.externs());
         out.deps.extend(view.deps());
-        out.macro_use.extend(view.macro_use_entries().map(|(root, only)| MacroUseCrate {
-            root,
-            only: only.map(|list| list.to_vec_in(alloc)),
+        out.macro_use.extend(view.macro_use_entries().map(|(root, only)| match only {
+            Some(list) => with alloc = alloc { MacroUseCrate::only(root, list.iter()) },
+            None => MacroUseCrate::all(root),
         }));
         out.macro_exports.extend(view.macro_exports());
         out.tools.extend(view.tools());

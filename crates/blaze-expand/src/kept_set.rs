@@ -37,7 +37,7 @@
 //! different values are [`KeptError::TwoValues`] (rule 21).
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 
@@ -556,7 +556,7 @@ fn intern<'b, T: Ord>(
 ) -> Result<(Guarded<'b, CapVec<u32>>, Guarded<'b, CapVec<u32>>), KeptError> using alloc: Alloc<'b> {
     let n = uses.len();
     let n32 = narrow(n)?;
-    let mut order_storage = guard(CapVec::try_with_capacity(n).map_err(oom)?, alloc);
+    let mut order_storage = guard(CapVec::<u32>::try_with_capacity(n).map_err(oom)?, alloc);
     let order = &mut order_storage.0;
     for use_at in 0..n32 {
         order.try_push(use_at).map_err(oom)?;
@@ -564,12 +564,12 @@ fn intern<'b, T: Ord>(
     order.sort_unstable_by(|&a, &b| uses[wide(a)].cmp(&uses[wide(b)]).then(a.cmp(&b)));
     // `group[u]`: the group of equal values use `u` is in, numbered in value order; `firsts[g]`:
     // group `g`'s first use (the first in `order`, which ties by use index).
-    let mut group_storage = guard(CapVec::try_with_capacity(n).map_err(oom)?, alloc);
+    let mut group_storage = guard(CapVec::<u32>::try_with_capacity(n).map_err(oom)?, alloc);
     let group = &mut group_storage.0;
     for _ in 0..n {
         group.try_push(0).map_err(oom)?;
     }
-    let mut first_storage = guard(CapVec::new(), alloc);
+    let mut first_storage = guard(CapVec::<u32>::new(), alloc);
     let firsts = &mut first_storage.0;
     for (rank, &use_at) in order.iter().enumerate() {
         if rank == 0 || uses[wide(order[rank - 1])] != uses[wide(use_at)] {
@@ -579,18 +579,18 @@ fn intern<'b, T: Ord>(
     }
     // Groups in first-use order: that position is the id.
     let groups = firsts.len();
-    let mut by_first_storage = guard(CapVec::try_with_capacity(groups).map_err(oom)?, alloc);
+    let mut by_first_storage = guard(CapVec::<u32>::try_with_capacity(groups).map_err(oom)?, alloc);
     let by_first = &mut by_first_storage.0;
     for g in 0..narrow(groups)? {
         by_first.try_push(g).map_err(oom)?;
     }
     by_first.sort_unstable_by_key(|&g| firsts[wide(g)]);
-    let mut id_storage = guard(CapVec::try_with_capacity(groups).map_err(oom)?, alloc);
+    let mut id_storage = guard(CapVec::<u32>::try_with_capacity(groups).map_err(oom)?, alloc);
     let id_of = &mut id_storage.0;
     for _ in 0..groups {
         id_of.try_push(0).map_err(oom)?;
     }
-    let mut first_of_storage = guard(CapVec::try_with_capacity(groups).map_err(oom)?, alloc);
+    let mut first_of_storage = guard(CapVec::<u32>::try_with_capacity(groups).map_err(oom)?, alloc);
     let first_of = &mut first_of_storage.0;
     for (id, &g) in by_first.iter().enumerate() {
         id_of[wide(g)] = narrow(id)?;
@@ -600,10 +600,6 @@ fn intern<'b, T: Ord>(
         *place = id_of[wide(*place)];
     }
     Ok((group_storage, first_of_storage))
-}
-
-fn put(out: &mut AVec<'_, u8>, bytes: &[u8]) -> Result<(), KeptError> {
-    out.try_extend_from_slice(bytes).map_err(oom)
 }
 
 fn put_leb(out: &mut CapVec<u8>, value: u64) -> Result<(), KeptError> using alloc: Alloc<'_> {
@@ -616,28 +612,40 @@ fn put_leb(out: &mut CapVec<u8>, value: u64) -> Result<(), KeptError> using allo
 /// entries were made in. Two entries of one key with one value are one; with different values,
 /// [`KeptError::TwoValues`].
 pub fn write_set<'b>(entries: &mut [(CallKey, SetSource<'_>)], alloc: Alloc<'b>) -> Result<AVec<'b, u8>, KeptError> {
-    write_set_planted(entries, SetPlant::None, alloc)
+    with alloc = alloc {
+        write_set_in(
+            entries,
+            SetPlant::None,
+            |total| AVec::<u8>::try_with_capacity_in(total, alloc).map_err(oom),
+            |out: &mut AVec<'b, u8>, bytes: &[u8]| out.try_extend_from_slice(bytes).map_err(oom),
+        )
+    }
 }
 
 /// [`write_set`] with a planted bug, for the test that must catch it.
 pub fn write_set_planted<'b>(
     entries: &mut [(CallKey, SetSource<'_>)],
     plant: SetPlant,
-    alloc: Alloc<'b>,
-) -> Result<AVec<'b, u8>, KeptError> {
-    with alloc = alloc {
-        write_set_in(entries, plant)
-    }
+) -> Result<crate::GuardedVec<'b, u8>, KeptError> using alloc: Alloc<'b> {
+    let bytes: Guarded<'b, CapVec<u8>> = write_set_in(
+        entries,
+        plant,
+        |total| Ok(guard(CapVec::<u8>::try_with_capacity(total).map_err(oom)?, alloc)),
+        |out: &mut Guarded<'b, CapVec<u8>>, bytes: &[u8]| out.0.try_extend_from_slice(bytes).map_err(oom),
+    )?;
+    Ok(crate::GuardedVec::new(bytes))
 }
 
-fn write_set_in<'b>(
+fn write_set_in<'b, T>(
     entries: &mut [(CallKey, SetSource<'_>)],
     plant: SetPlant,
-) -> Result<AVec<'b, u8>, KeptError> using alloc: Alloc<'b> {
+    make: impl FnOnce(usize) -> Result<T, KeptError>,
+    put: impl Fn(&mut T, &[u8]) -> Result<(), KeptError>,
+) -> Result<T, KeptError> using alloc: Alloc<'b> {
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut key_storage = guard(CapVec::try_with_capacity(entries.len()).map_err(oom)?, alloc);
+    let mut key_storage = guard(CapVec::<CallKey>::try_with_capacity(entries.len()).map_err(oom)?, alloc);
     let keys = &mut key_storage.0;
-    let mut shape_storage = guard(CapVec::try_with_capacity(entries.len()).map_err(oom)?, alloc);
+    let mut shape_storage = guard(CapVec::<Shape<'_>>::try_with_capacity(entries.len()).map_err(oom)?, alloc);
     let shapes = &mut shape_storage.0;
     let mut uses = Uses {
         atoms: AtomsBuilder::new_in(alloc, ATOM_SEED),
@@ -689,7 +697,7 @@ fn write_set_in<'b>(
             col.0.try_reserve_exact(cap).map_err(oom)?;
         }
     }
-    let mut rows = guard(CapVec::try_with_capacity(shapes.len() * COLS * 4).map_err(oom)?, alloc);
+    let mut rows = guard(CapVec::<u8>::try_with_capacity(shapes.len() * COLS * 4).map_err(oom)?, alloc);
     let (mut token, mut node, mut key_use) = (0usize, 0usize, 0usize);
     for (index, shape) in shapes.iter().enumerate() {
         let asked = &mut columns[SetColumn::Asked as usize].0;
@@ -726,7 +734,7 @@ fn write_set_in<'b>(
     for column in &columns {
         total += column.0.len();
     }
-    let mut out: AVec<'b, u8> = Vec::try_with_capacity_in(total, alloc).map_err(oom)?;
+    let mut out = make(total)?;
     put(&mut out, &MAGIC)?;
     for count in [keys.len(), atom_table.len() / ATOM, text.len(), key_first.len()] {
         put(&mut out, &narrow(count)?.to_le_bytes())?;

@@ -5,7 +5,7 @@
 //! [`ZirFile::parse`] is the eager AIR entry point; [`lower_file`] outlines function bodies
 //! as raw token rows. [`ZirFile::lower_body`] produces a separate immutable body slab on demand.
 //! The file's ZIR columns grow with the caller's allocator capability and store no allocator.
-//! Declaration outlines and parser scratch still use allocator-carrying collections.
+//! Scratch storage is guarded so parser recovery and unwinding release each column.
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
@@ -34,6 +34,7 @@ pub mod nested;
 mod outline;
 mod parallel;
 mod record;
+mod scratch;
 mod split;
 mod syntax;
 #[cfg(test)]
@@ -355,6 +356,7 @@ pub enum ParseError {
 
 /// Mutable only while being built. Publication is an immutable [`ZirView`].
 /// The hot footprint is `tags.len() * 10`; all other columns are cold or variable payloads.
+#[blaze::linear]
 pub struct ZirFile {
     pub tags: Vec<u8>,
     pub flags: Vec<u8>,
@@ -425,15 +427,15 @@ impl ZirFile {
         let lo = self.token_ranges[tokens.start as usize].start;
         let hi = self.token_ranges[(tokens.end - 1) as usize].end;
         let parent = self.view();
-        if let Some(surface) = parent.file_items()
-            && let Some(error) = surface.errors().find(|error| {
+        if let Some(surface) = parent.file_items() {
+            if let Some(error) = surface.errors().find(|error| {
                 error.origin == blaze_surface::ErrorOrigin::Lexer && (lo..hi).contains(&error.range.start)
-            })
-        {
-            return Err(ParseError::Syntax { byte: error.range.start - lo,
-                message: parser::Message::Owned(surface.message(&error).into()) });
+            }) {
+                return Err(ParseError::Syntax { byte: error.range.start - lo,
+                    message: parser::Message::Owned(surface.message(&error).into()) });
+            }
         }
-        let mut file = Self::empty(self.edition, self.extensions);
+        let mut file = LinearGuard::new(Self::empty(self.edition, self.extensions), |f: ZirFile| f.drop_with(alloc));
         file.rendered_expansion = self.rendered_expansion;
         file.source_len = hi - lo;
         file.strings.extend_from_slice(&self.strings[lo as usize..hi as usize]);
@@ -457,7 +459,7 @@ impl ZirFile {
                 })
             }));
         }
-        let file = lower::lower_tokens(file, parser::TopEntryPoint::Expr, false)?;
+        let file = lower::lower_tokens(LinearGuard::dismiss(file), parser::TopEntryPoint::Expr, false)?;
         Ok(ZirSlab { file })
     }
 
@@ -481,6 +483,7 @@ impl ZirFile {
 }
 
 impl DropWith<Alloc<'_>> for ZirFile {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
         self.tags.drop_with(alloc); self.flags.drop_with(alloc); self.data.drop_with(alloc);
         self.extra.drop_with(alloc); self.item_kind.drop_with(alloc); self.item_flags.drop_with(alloc);
@@ -509,8 +512,10 @@ using alloc: Alloc<'_> {
 }
 
 /// An expansion or deferred body is a side slab, never a splice into the parent.
+#[blaze::linear]
 pub struct ZirSlab { pub file: ZirFile }
 impl DropWith<Alloc<'_>> for ZirSlab {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) { self.file.drop_with(alloc); }
 }
 impl ZirSlab {

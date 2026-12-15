@@ -11,7 +11,7 @@ use crate::{
     cx::{ExpandCx, HostError, Place, PlaceOf},
     error::{StreamError, Table},
     guarded::{Guarded, guard},
-    tokens::{Edition, Mark, Sink, Text, TokenHygiene, TokenStream, Transparency, lex, push_text, text_range},
+    tokens::{Edition, Mark, Sink, Text, TokenHygiene, TokenStream, Transparency, lex, text_range},
 };
 
 /// Where a token of an expansion came from: an index into one of the call's or the
@@ -258,10 +258,10 @@ impl<'a> Reads<'a> {
         subject: &str,
         answer: ReadAnswer,
     ) -> Result<(), StreamError> {
-        u32::try_from(self.list.0.len() + 1)
-            .map_err(|_| StreamError::TooLarge { table: Table::Reads })?;
+        text_range(self.list.0.len(), 1, Table::Reads)?;
         let range = text_range(self.text.0.len(), subject.len(), Table::Reads)?;
         with alloc = self.list.1 {
+            self.list.0.reserve(1);
             self.text.0.extend_from_slice(subject.as_bytes());
             self.list.0.push(Read { kind, subject: range, answer });
         }
@@ -270,6 +270,13 @@ impl<'a> Reads<'a> {
 
     /// Appends `other`'s reads.
     pub fn extend(&mut self, other: &Reads<'_>) -> Result<(), StreamError> {
+        // Validate and reserve both columns before publishing any rows.
+        text_range(self.list.0.len(), other.list.0.len(), Table::Reads)?;
+        text_range(self.text.0.len(), other.text.0.len(), Table::Reads)?;
+        with alloc = self.list.1 {
+            self.list.0.reserve(other.list.0.len());
+            self.text.0.reserve(other.text.0.len());
+        }
         for read in other.list() {
             self.push(read.kind, other.subject(read), read.answer)?;
         }
@@ -538,7 +545,9 @@ impl<'a> Expansion<'a> {
     }
 
     pub(crate) fn note(&mut self, text: &str) -> Result<Text, StreamError> {
-        push_text(&mut self.notes, text, Table::Notes)
+        let range = text_range(self.notes.len(), text.len(), Table::Notes)?;
+        self.notes.extend_from_slice(text.as_bytes());
+        Ok(range)
     }
 
     /// A note of what `value` displays, written in place.

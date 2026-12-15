@@ -20,6 +20,11 @@ pub fn find_calls<'a>(
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, NestedCall>, StreamError> {
     let mut found = Vec::new_in(alloc);
+    visit_calls(stream, |call| found.push(call));
+    Ok(found)
+}
+
+pub(crate) fn visit_calls(stream: &TokenStream<'_>, mut emit: impl FnMut(NestedCall)) {
     let tokens = stream.tokens();
     let mut at = 0;
     // Earliest viable start of the path ending here. Keep it only across a segment
@@ -31,7 +36,7 @@ pub fn find_calls<'a>(
             at += 2;
         }
         if let Some((call, next)) = definition_at(stream, at) {
-            found.push(call);
+            emit(call);
             at = next;
         } else if let Some(is_name) = segment(stream, at) {
             at += 1;
@@ -40,7 +45,7 @@ pub fn find_calls<'a>(
             }
             if is_name && is_punct(stream, at, '!') {
                 if let Some(close) = stream.close_of(at + 1) {
-                    found.push(NestedCall {
+                    emit(NestedCall {
                         kind: NestedKind::FnLike,
                         path: Range { start: index(start), end: index(at) },
                         name: None,
@@ -56,7 +61,6 @@ pub fn find_calls<'a>(
         }
         start = at;
     }
-    Ok(found)
 }
 
 /// `macro_rules ! name group` or `macro name (params)? {body}` at `at`.

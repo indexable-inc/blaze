@@ -7,10 +7,11 @@
 //! be able to do anything.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{PathKind, Range};
 
 use crate::nested::{ITEM_WORDS, NestedCall, NestedKind, inert_attr, not_a_macro};
+use crate::scratch::{Guarded, vector};
 
 /// The most segments a path read here holds (rule 18): a longer path is not read.
 pub const MAX_SEGMENTS: usize = 16;
@@ -69,8 +70,8 @@ struct Tok<'t> {
     at: u32,
 }
 
-fn tokens<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> AVec<'a, Tok<'t>> {
-    let mut out: AVec<'a, Tok<'t>> = AVec::new_in(alloc);
+fn tokens<'t, 'a>(text: &'t str) -> Guarded<'a, Vec<Tok<'t>>> using alloc: Alloc<'a> {
+    let mut out = vector::<Tok<'t>>(alloc);
     let mut at = 0usize;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = at;
@@ -199,7 +200,7 @@ pub fn call_path<'t>(
     alloc: Alloc<'_>,
 ) -> Option<(WrittenPath<'t>, bool)> {
     let own = text.get(call.range.start as usize..call.path.end as usize)?;
-    let t = tokens(own, alloc);
+    let t = with alloc = alloc { tokens(own) };
     let (at, inert) = skip_attrs(&t, 0)?;
     let (path, end) = path_at(&t, at)?;
     (end == t.len()).then_some((path, inert))
@@ -223,8 +224,8 @@ pub enum InputMark<'t> {
 /// Record group ends once, on the first nested call. Only words and colons can
 /// start paths, so openers' offsets are free to hold their closing byte ends.
 /// As in group_end, count all delimiters alike. Unclosed groups reach EOF.
-fn index_group_ends(t: &mut [Tok<'_>], eof: u32, alloc: Alloc<'_>) {
-    let mut ends: AVec<'_, u32> = AVec::new_in(alloc);
+fn index_group_ends(t: &mut [Tok<'_>], eof: u32) using alloc: Alloc<'_> {
+    let mut ends = vector::<u32>(alloc);
     let mut i = t.len();
     while i > 0 {
         i -= 1;
@@ -255,7 +256,7 @@ pub fn input_mark<'t>(
         return Some(InputMark::Unread);
     };
     let base = call.path.end;
-    let mut t = tokens(own, alloc);
+    let mut t = with alloc = alloc { tokens(own) };
     // `t[0]` is the call's `!`; its input starts after it.
     if !kind_is(t.first(), TokenKind::Bang) {
         return Some(InputMark::Unread);
@@ -284,16 +285,18 @@ pub fn input_mark<'t>(
             TokenKind::Colon => sep_at(&t, i) && !is_word(t.get(i.wrapping_sub(1))),
             _ => false,
         };
-        if candidate
-            && let Some((path, end)) = path_at(&t, i)
-            && kind_is(t.get(end), TokenKind::Bang)
-            && t.get(end + 1).is_some_and(|b| {
-                matches!(b.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace)
-            })
-        {
+        let path = if candidate { path_at(&t, i) } else { None };
+        if let Some((path, end)) = path.filter(|&(_, end)| {
+            kind_is(t.get(end), TokenKind::Bang)
+                && t.get(end + 1).is_some_and(|b| {
+                    matches!(b.kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace)
+                })
+        }) {
             if !indexed {
                 let eof = u32::try_from(own.len()).unwrap_or(u32::MAX);
-                index_group_ends(&mut t[end + 1..], eof, alloc);
+                with alloc = alloc {
+                    index_group_ends(&mut t[end + 1..], eof);
+                }
                 indexed = true;
             }
             let range = Range::new(base.saturating_add(tok.at), base.saturating_add(t[end + 1].at));
@@ -329,7 +332,7 @@ pub fn use_bindings<'t>(
     alloc: Alloc<'_>,
     each: &mut dyn FnMut(UseBinding<'t>),
 ) -> bool {
-    let t = tokens(item, alloc);
+    let t = with alloc = alloc { tokens(item) };
     let Some((at, _)) = skip_attrs(&t, 0) else { return false };
     let Some(at) = skip_vis(&t, at) else { return false };
     match kind {
@@ -366,7 +369,10 @@ pub fn use_bindings<'t>(
             each(UseBinding { path, binds: Some(binds) });
             kind_is(t.get(end), TokenKind::Semi)
         }
-        _ => false,
+        NestedKind::Impl | NestedKind::Fn | NestedKind::Const | NestedKind::Static
+        | NestedKind::Struct | NestedKind::Enum | NestedKind::Union | NestedKind::Trait
+        | NestedKind::TypeAlias | NestedKind::Mod | NestedKind::MacroRules | NestedKind::Macro
+        | NestedKind::ExternBlock => false,
     }
 }
 
@@ -496,7 +502,7 @@ pub fn item_name<'t>(item: &'t str, kind: NestedKind, alloc: Alloc<'_>) -> Optio
             return None;
         }
     };
-    let t = tokens(item, alloc);
+    let t = with alloc = alloc { tokens(item) };
     let (at, _) = skip_attrs(&t, 0)?;
     let at = skip_vis(&t, at)?;
     // The keyword is the first word that is the kind's own (`const fn f`: `fn`'s, then `f`).
@@ -524,7 +530,7 @@ pub fn item_name<'t>(item: &'t str, kind: NestedKind, alloc: Alloc<'_>) -> Optio
 /// A `macro_rules!` item statement's name and its rules (the text from the bracket after the
 /// name to the item's end), after its attributes; `None` for a text not of that form.
 pub fn macro_rules_parts<'t>(item: &'t str, alloc: Alloc<'_>) -> Option<(&'t str, &'t str)> {
-    let t = tokens(item, alloc);
+    let t = with alloc = alloc { tokens(item) };
     let (at, _) = skip_attrs(&t, 0)?;
     if !word_is(t.get(at), "macro_rules") || !kind_is(t.get(at + 1), TokenKind::Bang) {
         return None;

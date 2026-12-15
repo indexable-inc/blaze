@@ -1,8 +1,9 @@
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_surface::{Edition, Range};
 
 use super::{Assembled, Bodies, ByTokens, Extensions, Outline, OutlineScratch, SideBySide, walk};
 use crate::parallel::{OutlinePar, SharedResult};
+use crate::scratch::{Guarded, guard};
 use crate::{parser_edition, split_top_level_par};
 
 /// [`super::outline_with_extensions`] using the caller's scoped parallel driver.
@@ -16,14 +17,13 @@ pub fn outline_parallel<'a>(
     extensions: Extensions,
     chunks: usize,
     par: &impl OutlinePar,
-    alloc: Alloc<'a>,
-) -> Outline<'a> {
+) -> Outline<'a> using alloc: Alloc<'a> {
     if chunks <= 1 {
         return super::outline_with_extensions(text, edition, bodies, extensions, alloc);
     }
     let shared = par.shared_alloc();
-    let ranges = split_top_level_par(text, chunks, par, shared.local());
-    outline_parts(text, edition, bodies, extensions, chunks, par, &ranges, alloc)
+    let ranges = with alloc = shared.local() { split_top_level_par(text, chunks, par) };
+    outline_parts(text, edition, bodies, extensions, chunks, par, &ranges)
 }
 
 /// [`outline_parallel`] plus the exact split ranges for hashing or incremental
@@ -37,14 +37,20 @@ pub fn outline_parallel_with_ranges<'a>(
     par: &impl OutlinePar,
     alloc: Alloc<'a>,
 ) -> (Outline<'a>, AVec<'a, Range>) {
-    let ranges = split_top_level_par(text, chunks, par, alloc);
-    let outline = outline_parts(text, edition, bodies, extensions, chunks, par, &ranges, alloc);
+    // The CLI retains these ranges alongside its outline through this boundary.
+    let ranges = match crate::split::parallel_cuts(text, chunks, par) {
+        Some(cuts) => AVec::from_iter_in(crate::split::ranges(&cuts, text.len()), alloc),
+        None => crate::split_top_level(text, alloc),
+    };
+    let outline = with alloc = alloc {
+        outline_parts(text, edition, bodies, extensions, chunks, par, &ranges)
+    };
     (outline, ranges)
 }
 
 struct Job<'r, 'a> {
     ranges: &'r [Range],
-    outlines: Vec<SharedResult<Outline<'a>>, SharedAlloc<'a>>,
+    outlines: Option<SharedResult<Guarded<'a, Vec<Outline<'a>>>>>,
 }
 
 /// Divide contiguous parts near the remaining byte budget per job. Cap any one
@@ -54,12 +60,11 @@ fn batches<'r, 'a>(
     mut ranges: &'r [Range],
     len: usize,
     count: usize,
-    shared: SharedAlloc<'a>,
-) -> AVec<'a, Job<'r, 'a>> {
+) -> Guarded<'a, Vec<Job<'r, 'a>>> using alloc: Alloc<'a> {
     let cap = len.div_ceil(count).max(1);
     let weight = |range: Range| range.to_usize().len().clamp(1, cap);
     let mut remaining = ranges.iter().copied().map(weight).sum::<usize>();
-    let mut jobs = Vec::with_capacity_in(count, shared.local());
+    let mut jobs = guard(Vec::<Job<'r, 'a>>::with_capacity(count), alloc);
     for jobs_left in (1..=count).rev() {
         let target = remaining.div_ceil(jobs_left);
         let mut end = 1;
@@ -74,14 +79,13 @@ fn batches<'r, 'a>(
             end += 1;
         }
         let (batch, rest) = ranges.split_at(end);
-        jobs.push(Job { ranges: batch, outlines: Vec::new_in(shared) });
+        jobs.push(Job { ranges: batch, outlines: None });
         ranges = rest;
         remaining -= bytes;
     }
     jobs
 }
 
-#[expect(clippy::too_many_arguments, reason = "parallel parse and allocation inputs")]
 fn outline_parts<'a>(
     text: &str,
     edition: Edition,
@@ -90,19 +94,18 @@ fn outline_parts<'a>(
     chunks: usize,
     par: &impl OutlinePar,
     ranges: &[Range],
-    alloc: Alloc<'a>,
-) -> Outline<'a> {
+) -> Outline<'a> using alloc: Alloc<'a> {
     let count = chunks.min(ranges.len());
-    if count > 1
-        && let Some(outline) =
-            try_outline_parts(text, edition, bodies, extensions, count, par, ranges, alloc)
-    {
-        return outline;
+    if count > 1 {
+        if let Some(outline) =
+            try_outline_parts(text, edition, bodies, extensions, count, par, ranges)
+        {
+            return outline;
+        }
     }
     super::outline_with_extensions(text, edition, bodies, extensions, alloc)
 }
 
-#[expect(clippy::too_many_arguments, reason = "parallel parse and allocation inputs")]
 fn try_outline_parts<'a>(
     text: &str,
     edition: Edition,
@@ -111,14 +114,16 @@ fn try_outline_parts<'a>(
     count: usize,
     par: &impl OutlinePar,
     ranges: &[Range],
-    alloc: Alloc<'a>,
-) -> Option<Outline<'a>> {
+) -> Option<Outline<'a>> using alloc: Alloc<'a> {
     let shared = par.shared_alloc();
-    let mut jobs = batches(ranges, text.len(), count, shared);
+    let mut jobs = with alloc = shared.local() { batches(ranges, text.len(), count) };
     let edition = parser_edition(edition);
-    par.for_each_mut(&mut jobs, |job, scratch| {
+    par.for_each_mut(jobs.as_mut_slice(), |job, scratch| {
         let mut scratch = OutlineScratch::new_in(scratch);
-        job.outlines.reserve_exact(job.ranges.len());
+        let output = shared.local();
+        let mut outlines = with alloc = output {
+            guard(Vec::<Outline<'_>>::with_capacity(job.ranges.len()), output)
+        };
         for &range in job.ranges {
             let bytes = range.to_usize();
             let first = bytes.start == 0;
@@ -132,7 +137,7 @@ fn try_outline_parts<'a>(
                 first,
                 &mut scratch,
             ) else {
-                break;
+                return;
             };
             let out = &scratch.out;
             // A nonfinal cut must end a complete item. A parser recovering at
@@ -146,23 +151,26 @@ fn try_outline_parts<'a>(
                         .last()
                         .is_some_and(|(at, _)| out.items[at.at()].range.end == token_end))
             {
-                break;
+                return;
             }
-            // SAFETY: only owned rows and scalar metadata travel between threads.
-            // Each column was copied into the shared allocator; topology is built
-            // once during assembly.
-            let out = unsafe { SharedResult::new(out.copy_rows_in(shared.local())) };
-            job.outlines.push(out);
+            with alloc = output {
+                outlines.push(out.copy_rows());
+            }
         }
+        // SAFETY: the vector, its guarded rows and all cleanup grants use the
+        // shared allocator. No worker scratch storage crosses the join.
+        job.outlines = Some(unsafe { SharedResult::new(outlines) });
     });
 
-    if jobs.iter().any(|job| job.outlines.len() != job.ranges.len()) {
+    if jobs.iter().any(|job| job.outlines.is_none()) {
         return None;
     }
     let parts = jobs.iter().flat_map(|job| {
-        job.ranges.iter().zip(&job.outlines).map(|(range, out)| (range.start, out.get()))
+        let outlines = job.outlines.as_ref().expect("all batches completed").get();
+        job.ranges.iter().zip(outlines.iter()).map(|(range, out)| (range.start, out))
     });
-    Some(Assembled::new(parts, shared.local()).to_outline(alloc))
+    let assembled = with alloc = shared.local() { Assembled::new(parts) };
+    Some(assembled.to_outline())
 }
 
 #[cfg(test)]

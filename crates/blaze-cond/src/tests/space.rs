@@ -3,8 +3,9 @@
 
 use std::{format, string::String};
 
-use blaze_own::{Arena, FrameVec};
+use blaze_own::Arena;
 
+use super::output;
 use crate::cfg;
 use crate::isop::Cover;
 use crate::portable::export;
@@ -51,8 +52,9 @@ fn space(arena: Arena<'static>, reversed: bool) -> Space<'static> {
 fn lower(arena: Arena<'static>, text: &str, space: &Space<'_>, bdd: &mut Bdd<'static>) -> Cond {
     let local = blaze_mem::Frame::new(blaze_mem::Tag::Other).unwrap();
     let expr = cfg::parse(local.arena(), text).unwrap_or_else(|e| panic!("`{text}`: {e}"));
-    let mut absent = FrameVec::new();
-    cfg::lower(arena, &expr, space, "tokio", bdd, &mut absent).unwrap()
+    let alloc = local.arena().alloc();
+    let mut absent = output::<VarKey>(alloc);
+    with alloc = alloc { cfg::lower(arena, &expr, space, "tokio", bdd, &mut absent).unwrap() }
 }
 
 #[test]
@@ -79,8 +81,10 @@ fn a_witness_reads_as_a_configuration() {
     let mut bdd = Bdd::new_in(arena, space.len(), Limits::SHIPPED).unwrap();
     let valid = space.valid_in(arena, &mut bdd).unwrap();
     let f = lower(arena, r#"all(windows, feature = "full", not(test))"#, &space, &mut bdd);
-    let mut witness = FrameVec::new();
-    assert!(bdd.any_sat(arena, f, valid, &mut witness).unwrap());
+    let alloc = arena.alloc();
+    let mut witness = output::<(crate::Var, bool)>(alloc);
+    let found = with alloc = alloc { bdd.any_sat(arena, f, valid, &mut witness).unwrap() };
+    assert!(found);
     let mut text = String::new();
     space.describe(&witness, &mut text).unwrap();
     assert_eq!(text, "`test` off, feature `tokio/full` on, feature `tokio/rt` on, target x86_64-pc-windows-msvc");
@@ -133,9 +137,12 @@ fn two_builders_in_two_orders_write_equal_bytes() {
     let text = r#"any(all(unix, feature = "rt"), all(windows, not(test)))"#;
     let fa = lower(arena, text, &a, &mut bdd_a);
     let fb = lower(arena, text, &b, &mut bdd_b);
-    let (mut x, mut y) = (FrameVec::new(), FrameVec::new());
-    export(arena, &mut bdd_a, &a, fa, &mut x).unwrap();
-    export(arena, &mut bdd_b, &b, fb, &mut y).unwrap();
+    let alloc = arena.alloc();
+    let (mut x, mut y) = (output::<u8>(alloc), output::<u8>(alloc));
+    with alloc = alloc {
+        export(arena, &mut bdd_a, &a, fa, &mut x).unwrap();
+        export(arena, &mut bdd_b, &b, fb, &mut y).unwrap();
+    };
     assert_eq!(x.as_slice(), y.as_slice());
     let unix = a.atom("tokio", Atom::flag("unix")).unwrap();
     assert_eq!(a.key(unix), VarKey::of(b"cfg:unix"));

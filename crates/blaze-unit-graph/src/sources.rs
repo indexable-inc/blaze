@@ -36,9 +36,10 @@ use blaze_pack::{Cut, Mode, PackRefused, PackView, Skip, SourceId, plan};
 use blaze_ids::git_oid::Oid;
 use blaze_manifest::layout::{Entry, Layout, LayoutError, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AVec, Alloc, String, Vec};
+use blaze_own::cap::String as CapString;
+use blaze_own::{Alloc, DropWith, LinearGuard, String};
 
-use crate::{Package, Text};
+use crate::{Package, Scratch, Text, scratch, scratch_capacity};
 
 /// The reader a record is opened with: `PackView::open_source_put` (a record this machine
 /// fetched and put, its digest checked then) or `PackView::open_source` (any other record:
@@ -82,11 +83,11 @@ enum Where {
 struct Commit<'a> {
     commit: Oid,
     /// Each layout run in this commit (the first from its root).
-    layouts: AVec<'a, Units<'a>>,
+    layouts: Scratch<'a, Units<'a>>,
     /// Whether the layout at the root was tried.
     root_tried: bool,
     /// Every `(package.name, directory)` of the commit, made when first needed.
-    scan: Option<AVec<'a, (Text<'a>, Text<'a>)>>,
+    scan: Option<Scratch<'a, (Text<'a>, Text<'a>)>>,
 }
 
 /// The facts of locked packages, from their records in the store.
@@ -94,15 +95,15 @@ pub struct StoreSources<'l, 'b, 'a, R: Records<'b>> {
     lock: &'l Lock<'a>,
     plan: plan::Plan<'l, 'a>,
     /// Per locked package.
-    place: AVec<'a, Where>,
+    place: Scratch<'a, Where>,
     records: R,
     open: Open<'b>,
     /// Per plan unit, its record once opened.
-    views: AVec<'a, Option<PackView<'b>>>,
+    views: Scratch<'a, Option<PackView<'b>>>,
     /// Per locked package, its located directory in its pack (`""` for a crate; subdirectory for
     /// a git workspace member), cached on first lookup or seeded from an earlier discovery wave.
-    dirs: AVec<'a, Option<Text<'a>>>,
-    commits: AVec<'a, Commit<'a>>,
+    dirs: Scratch<'a, Option<Text<'a>>>,
+    commits: Scratch<'a, Commit<'a>>,
     alloc: Alloc<'a>,
     _bytes: core::marker::PhantomData<&'b [u8]>,
 }
@@ -166,39 +167,52 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// The sources of `lock`'s packages in `records`, each record opened with `open`.
     pub fn new(lock: &'l Lock<'a>, records: R, open: Open<'b>, alloc: Alloc<'a>) -> Result<StoreSources<'l, 'b, 'a, R>, SourceError<'a>> {
         let plan = plan::plan(lock, alloc).map_err(|why| SourceError::Plan { why: shown(&why, alloc) })?;
-        let mut place = Vec::with_capacity_in(lock.packages.len(), alloc);
+        let mut place = scratch_capacity(lock.packages.len(), alloc);
         place.resize(lock.packages.len(), Where::Path);
+        let mut git = scratch(alloc);
         for (at, unit) in plan.units.iter().enumerate() {
             match unit {
                 plan::Unit::Crate { package, .. } => place[package.index()] = Where::Unit(crate::low_u32(at)),
-                plan::Unit::Git { commit, .. } => {
-                    for (id, p) in lock.packages.iter().enumerate() {
-                        if let LockSource::Git { commit: c, .. } = &p.source
-                            && Oid::parse_hex(c.as_bytes()) == Some(*commit)
-                        {
-                            place[id] = Where::Unit(crate::low_u32(at));
-                        }
-                    }
-                }
+                plan::Unit::Git { commit, .. } => git.push((*commit, crate::low_u32(at))),
             }
         }
+        git.sort_unstable();
+        let mut skipped = scratch_capacity(plan.skipped.len(), alloc);
         for (at, skip) in plan.skipped.iter().enumerate() {
             let name = match skip {
                 Skip::NoChecksum { name } | Skip::OtherRegistry { name, .. } | Skip::GitNotHttps { name, .. } => *name,
             };
-            // A skip names its package by name; of two packages of one name, the one not
-            // otherwise placed (a crates.io or https git package is never skipped).
-            for id in lock.named(name) {
-                if !matches!(lock.package(id).source, LockSource::Path) && matches!(place[id.index()], Where::Path) {
-                    place[id.index()] = Where::Skipped(crate::low_u32(at));
+            skipped.push((name, crate::low_u32(at)));
+        }
+        skipped.sort_unstable();
+        // Index each lock package once. The first skip of a name wins for entries
+        // that have no fetchable unit, even when several versions share a name.
+        for (id, p) in lock.packages.iter().enumerate() {
+            if let LockSource::Git { commit, .. } = &p.source {
+                if let Some(oid) = Oid::parse_hex(commit.as_bytes()) {
+                    if let Ok(i) = git.binary_search_by_key(&oid, |pair| pair.0) {
+                        place[id] = Where::Unit(git[i].1);
+                    }
+                }
+            }
+            if !matches!(p.source, LockSource::Path) && matches!(place[id], Where::Path) {
+                let i = skipped.partition_point(|pair| pair.0 < p.name.as_str());
+                if let Some(&(name, at)) = skipped.get(i) {
+                    if name == p.name.as_str() {
+                        place[id] = Where::Skipped(at);
+                    }
                 }
             }
         }
-        let mut views = Vec::with_capacity_in(plan.units.len(), alloc);
+        let mut views = scratch_capacity(plan.units.len(), alloc);
         views.resize(plan.units.len(), None);
-        let mut dirs = Vec::with_capacity_in(lock.packages.len(), alloc);
+        let mut dirs = scratch_capacity(lock.packages.len(), alloc);
         dirs.resize(lock.packages.len(), None);
-        Ok(StoreSources { lock, plan, place, records, open, views, dirs, commits: Vec::new_in(alloc), alloc, _bytes: core::marker::PhantomData })
+        let mut commits = scratch_capacity(git.len(), alloc);
+        for &(commit, _) in git.iter() {
+            commits.push(Commit { commit, layouts: scratch(alloc), root_tried: false, scan: None });
+        }
+        Ok(StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, _bytes: core::marker::PhantomData })
     }
 
     /// The store, as handed in.
@@ -326,7 +340,7 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
     open: Open<'b>,
     views: &mut [Option<PackView<'b>>],
     dirs: &mut [Option<Text<'a>>],
-    commits: &mut AVec<'a, Commit<'a>>,
+    commits: &mut [Commit<'a>],
     alloc: Alloc<'a>,
     id: LockId,
 ) -> Result<(PackView<'b>, Package<'a>, Text<'a>), SourceError<'a>> {
@@ -348,18 +362,8 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
             }
         }
         Some(plan::Unit::Git { commit, .. }) => {
-            let commit = *commit;
-            let c_at = match commits.iter().position(|c| c.commit == commit) {
-                Some(c_at) => c_at,
-                None => {
-                    commits.push(Commit { commit, layouts: Vec::new_in(alloc), root_tried: false, scan: None });
-                    commits.len() - 1
-                }
-            };
-            let Some(c) = commits.get_mut(c_at) else {
-                return Err(SourceError::NoManifest { package: own(p.name.as_str(), alloc), version });
-            };
-            let (package, dir) = git_package(c, &view, name, &version, alloc)?;
+            let at = commits.binary_search_by_key(commit, |c| c.commit).expect("git unit indexed when planning sources");
+            let (package, dir) = git_package(&mut commits[at], &view, name, &version, alloc)?;
             if let Some(slot) = dirs.get_mut(id.index()) {
                 *slot = Some(own(dir.as_str(), alloc));
             }
@@ -373,7 +377,7 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
 /// layout at the commit's root, else from the layout started at the one directory the scan
 /// finds it in. With its facts, its directory in the commit.
 fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version: &Text<'a>, alloc: Alloc<'a>) -> Result<(Package<'a>, Text<'a>), SourceError<'a>> {
-    let found = |layouts: &AVec<'a, Units<'a>>| {
+    let found = |layouts: &[Units<'a>]| {
         layouts.iter().find_map(|units| {
             units.members.iter().find(|m| m.name.as_str() == name && member_version(m) == version.as_str()).map(|m| (Package::from_member(m, alloc), m.dir.clone()))
         })
@@ -392,12 +396,15 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         }
     }
     if c.scan.is_none() {
-        c.scan = Some(scan(view, name, version, alloc)?);
+        let entries = with alloc = alloc { scan(view, name, version) }?;
+        c.scan = Some(entries);
     }
+    let scanned = c.scan.as_deref().expect("commit manifest scan completed");
+    let first = scanned.partition_point(|(n, _)| n.as_str() < name);
     let mut dir: Option<&str> = None;
-    for (n, d) in c.scan.iter().flat_map(|s| s.iter()) {
+    for (n, d) in &scanned[first..] {
         if n.as_str() != name {
-            continue;
+            break;
         }
         let units = lay_out(view, d, name, version, alloc)?;
         let fits = units.members.iter().any(|m| m.name.as_str() == name && member_version(m) == version.as_str() && m.dir.as_str() == d.as_str());
@@ -424,8 +431,8 @@ fn member_version<'m>(m: &'m blaze_manifest::layout::Member<'_>) -> &'m str {
 /// Every `(package.name, directory)` of a commit's record, sorted. A manifest that does not
 /// parse names no package here (cargo skips a nested manifest it cannot read the same way); a
 /// package that lives only in one is then [`SourceError::NoManifest`], never guessed.
-fn scan<'a>(view: &PackView<'_>, package: &str, version: &Text<'a>, alloc: Alloc<'a>) -> Result<AVec<'a, (Text<'a>, Text<'a>)>, SourceError<'a>> {
-    let mut out = Vec::new_in(alloc);
+fn scan<'a>(view: &PackView<'_>, package: &str, version: &Text<'a>) -> Result<Scratch<'a, (Text<'a>, Text<'a>)>, SourceError<'a>> using alloc: Alloc<'a> {
+    let mut out = scratch(alloc);
     for entry in view.entries() {
         if entry.mode == Mode::Submodule {
             continue;
@@ -449,7 +456,7 @@ fn scan<'a>(view: &PackView<'_>, package: &str, version: &Text<'a>, alloc: Alloc
         };
         out.push((name, own(dir, alloc)));
     }
-    out.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
+    out.sort_unstable_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
     Ok(out)
 }
 
@@ -478,7 +485,7 @@ fn lay_out<'a>(view: &PackView<'_>, start: &str, package: &str, version: &Text<'
                     reader.manifest(path, text).map_err(refused)?;
                 }
                 Need::Listing(dir) => {
-                    let entries = listing(view, dir, alloc)
+                    let entries = with alloc = alloc { listing(view, dir) }
                         .map_err(|why| SourceError::Refused { package: own(package, alloc), version: own(version.as_str(), alloc), why })?;
                     reader.listing(dir, entries.as_deref());
                 }
@@ -491,18 +498,16 @@ fn lay_out<'a>(view: &PackView<'_>, start: &str, package: &str, version: &Text<'
 /// The entries of directory `dir` of a record (`""` is its root): the first path segment after
 /// `dir/` of each file under it. Files are sorted by path, so the files under one entry are
 /// together; `None` when no file is under `dir`.
-fn listing<'v, 'a>(view: &PackView<'v>, dir: &str, alloc: Alloc<'a>) -> Result<Option<AVec<'a, Entry<'v>>>, PackRefused> {
-    if !dir.is_empty()
-        && let Some(sub) = view.submodule_covering(dir)
-    {
-        return Err(PackRefused::Submodule {
-            path: Cut::of(dir.as_bytes()),
-            submodule: Cut::of(sub.path.as_bytes()),
-            commit: sub.submodule_commit().unwrap_or([0; 20]),
-        });
-    }
-    let mut prefix: String<Alloc<'a>> = String::new_in(alloc);
+fn listing<'v, 'a>(view: &PackView<'v>, dir: &str) -> Result<Option<Scratch<'a, Entry<'v>>>, PackRefused> using alloc: Alloc<'a> {
+    let mut prefix = LinearGuard::new(CapString::new(), move |s: CapString| s.drop_with(alloc));
     if !dir.is_empty() {
+        if let Some(sub) = view.submodule_covering(dir) {
+            return Err(PackRefused::Submodule {
+                path: Cut::of(dir.as_bytes()),
+                submodule: Cut::of(sub.path.as_bytes()),
+                commit: sub.submodule_commit().unwrap_or([0; 20]),
+            });
+        }
         prefix.push_str(dir);
         prefix.push('/');
     }
@@ -515,7 +520,7 @@ fn listing<'v, 'a>(view: &PackView<'v>, dir: &str, alloc: Alloc<'a>) -> Result<O
             false => hi = mid,
         }
     }
-    let mut entries: AVec<'a, Entry<'v>> = Vec::new_in(alloc);
+    let mut entries: Scratch<'a, Entry<'v>> = scratch(alloc);
     for at in lo..view.len() {
         let entry = view.entry(at);
         let Some(rest) = entry.path.strip_prefix(prefix.as_str()) else { break };

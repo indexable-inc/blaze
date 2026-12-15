@@ -148,13 +148,13 @@ fn associated_path_types_are_rustcs() {
 fn an_expression_list_is_the_parsers() {
     let stream = tokens("f::<A, B>(), |a, b| a, x < y,");
     let words = Words::new(&stream, alloc());
-    let list = words.list(Prefix::Expr, 0..stream.len(), alloc()).expect("the list reads");
-    let pieces: std::vec::Vec<_> = list.iter().map(|r| text(&stream, r.clone())).collect();
-    assert_eq!(pieces, ["f : : < A , B > ( )", "| a , b | a", "x < y"]);
+    let list = with alloc = alloc() { words.list(Prefix::Expr, 0..stream.len()).expect("the list reads") };
+    let pieces = list.0.iter().map(|r| text(&stream, r.clone()));
+    assert!(pieces.eq(["f : : < A , B > ( )", "| a , b | a", "x < y"]));
     let unseparated = tokens("a b");
     let words = Words::new(&unseparated, alloc());
     assert_eq!(
-        words.list(Prefix::Expr, 0..unseparated.len(), alloc()).err(),
+        with alloc = alloc() { words.list(Prefix::Expr, 0..unseparated.len()).err() },
         Some(ExtentError { what: Extent::Expr, why: ExtentWhy::Unseparated, token: 1 })
     );
 }
@@ -501,12 +501,11 @@ fn chained_tuple_field_indices_parse_in_extent_and_assert() {
 
     let list_stream = tokens(r#"literal.3.2.is_some(), "missing""#);
     let words = Words::new(&list_stream, alloc());
-    let list = words.list(Prefix::Expr, 0..list_stream.len(), alloc()).expect("list accepts chained tuple index");
-    let mut pieces = blaze_own::Vec::new_in(alloc());
-    for r in list.iter() {
-        pieces.push(text(&list_stream, r.clone()));
-    }
-    assert_eq!(pieces.as_slice(), ["literal . 3.2 . is_some ( )", "missing"]);
+    let list = with alloc = alloc() {
+        words.list(Prefix::Expr, 0..list_stream.len()).expect("list accepts chained tuple index")
+    };
+    let pieces = list.0.iter().map(|r| text(&list_stream, r.clone()));
+    assert!(pieces.eq(["literal . 3.2 . is_some ( )", "missing"]));
 
     // End-to-end builtin `assert!` expansion with chained tuple field indices.
     let assert_def = crate::MacroDefinition::builtin_fn(crate::BuiltinFn::Assert, def_at(1), alloc());

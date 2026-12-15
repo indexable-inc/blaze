@@ -25,7 +25,7 @@
 //! and the growth points alone, so the same calls give the same order on every run; but it is
 //! not insertion order and not stable across a change of hasher or capacity: no key, record
 //! or output may depend on it (the tree's rule). A table whose order reaches an output is an
-//! [`OrderMap`](crate::OrderMap), or a `FrameVec` of pairs kept sorted.
+//! [`OrderMap`](crate::OrderMap), or a sorted [`blaze_own::cap::Vec`] of pairs.
 
 use core::{
     fmt,
@@ -331,8 +331,8 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     /// [`FrameMap::insert`] gives it. Room is reserved first from the size hint's lower bound:
     /// all of it for an empty map, half of it otherwise (some keys may be held already, as
     /// hashbrown's `extend`). A refused growth is returned, the map holding what it held and
-    /// every entry inserted before (the entry that did not fit and the rest of the iterator are
-    /// dropped), as `FrameVec::try_extend`.
+    /// every entry inserted before. The entry that did not fit and the rest of the iterator
+    /// are dropped.
     pub fn try_extend(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = (K, V)>) -> Result<(), AllocFailure> {
         let items = items.into_iter();
         let hint = items.size_hint().0;

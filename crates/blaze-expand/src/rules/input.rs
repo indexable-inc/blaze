@@ -2,7 +2,7 @@
 //! parses build parser words only for the windows they read.
 
 use crate::frame::Frame;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
 use parser::{PrefixEntryPoint, Step, SyntaxKind, T, Tokens};
@@ -62,7 +62,7 @@ pub(crate) struct View<'c, 'f> {
     /// The parser's words of the window a fragment is parsed in, then [`Tokens::PAD`] words
     /// `EOF`: made for the window's tokens alone, so a parse costs by the fragment's length,
     /// not the input's.
-    window: Vec<u32, &'f Frame>,
+    window: Guarded<'f, CapVec<u32>>,
 }
 
 impl<'c, 'f> View<'c, 'f> {
@@ -72,13 +72,12 @@ impl<'c, 'f> View<'c, 'f> {
         frame: &'f Frame,
     ) -> Result<View<'c, 'f>, ExpandError> {
         with alloc = Alloc::of(frame) {
-            Self::new(call, frame)
+            Self::new(call)
         }
     }
 
     fn new(
         call: &Call<'c>,
-        frame: &'f Frame,
     ) -> Result<View<'c, 'f>, ExpandError> using alloc: Alloc<'f> {
         let input = call.input();
         let args = call.attr_args();
@@ -126,7 +125,7 @@ impl<'c, 'f> View<'c, 'f> {
             len,
             positions,
             site: call.site.edition,
-            window: Vec::new_in(frame),
+            window: guard(CapVec::new(), alloc),
         })
     }
 
@@ -273,16 +272,20 @@ impl<'c, 'f> View<'c, 'f> {
     /// The parser's words of the tokens `from..to` in `self.window`, padded: what [`words_of`]
     /// gives those tokens in the whole input ([`words_range`]).
     fn make_window(&mut self, from: u32, to: u32) {
-        let frame: &'f Frame = self.window.allocator();
-        let mut window = core::mem::replace(&mut self.window, Vec::new_in(frame));
-        window.clear();
-        window.reserve((to - from) as usize + Tokens::PAD);
-        let lifetime = lifetime_name_at(|at| self.kind(at), from);
-        words_range(from, to, lifetime, |at| (self.kind(at), self.text(at), self.edition(at)), &mut window, None);
-        for _ in 0..Tokens::PAD {
-            window.push(Tokens::EOF_WORD);
+        let alloc = self.window.1;
+        with alloc = alloc {
+            let mut storage = blaze_own::replace_linear(&mut self.window, guard(CapVec::new(), alloc));
+            let window = &mut storage.0;
+            window.clear();
+            window.reserve((to - from) as usize + Tokens::PAD);
+            let lifetime = lifetime_name_at(|at| self.kind(at), from);
+            words_range(from, to, lifetime, |at| (self.kind(at), self.text(at), self.edition(at)),
+                |word| window.push(word), |_| {});
+            for _ in 0..Tokens::PAD {
+                window.push(Tokens::EOF_WORD);
+            }
+            self.window = storage;
         }
-        self.window = window;
     }
 
     /// Whether the fragment at the start of `level` is its one token, by the grammar with no
@@ -375,7 +378,7 @@ impl<'c, 'f> View<'c, 'f> {
             }
             let whole = end >= level.end;
             self.make_window(start, end);
-            let tokens = Tokens::new(&self.window, true);
+            let tokens = Tokens::new(&self.window.0, true);
             let tokens = if first_counts { tokens } else { tokens.without_first_fragment() };
             let len = tokens.len();
             let output = entry.parse(tokens);
@@ -557,19 +560,18 @@ fn expected_entry(entry: PrefixEntryPoint) -> &'static str {
 /// first word flagged [`parser::FRAGMENT`] and its delimiters none; `word_at[at]` the word
 /// token `at` starts (one past the last at `n`), then [`Tokens::PAD`] words of `EOF`. The one
 /// conversion of a token stream to the parser's input: the matcher's and a body's.
-pub(crate) fn words_of<'s, A: core::alloc::Allocator>(
+pub(crate) fn words_of<'s>(
     n: u32,
     token: impl Fn(u32) -> (TokenKind, &'s str, Edition),
-    words: &mut Vec<u32, A>,
-    word_at: &mut Vec<u32, A>,
-) {
-    words.reserve(n as usize + Tokens::PAD);
-    word_at.reserve(n as usize + 1);
-    words_range(0, n, false, token, words, Some(word_at));
-    word_at.push(crate::tokens::index(words.len()));
+    mut push_word: impl FnMut(u32),
+    mut push_at: impl FnMut(u32),
+) -> u32 {
+    let len = words_range(0, n, false, token, &mut push_word, &mut push_at);
+    push_at(len);
     for _ in 0..Tokens::PAD {
-        words.push(Tokens::EOF_WORD);
+        push_word(Tokens::EOF_WORD);
     }
+    len
 }
 
 /// Whether the token at `at` is a lifetime's name to [`words_of`]: the tokens just before it
@@ -589,48 +591,39 @@ pub(crate) fn lifetime_name_at(kind: impl Fn(u32) -> TokenKind, at: u32) -> bool
 /// ([`lifetime_name_at`] of `from`), but for one flag: a word right after an invisible group
 /// that ends at `from` is not flagged [`parser::FRAGMENT`] here (a reader of a window does not
 /// count its first token's flag: `Tokens::without_first_fragment`).
-fn words_range<'s, A: core::alloc::Allocator>(
+fn words_range<'s>(
     from: u32,
     to: u32,
     mut lifetime: bool,
     token: impl Fn(u32) -> (TokenKind, &'s str, Edition),
-    words: &mut Vec<u32, A>,
-    mut word_at: Option<&mut Vec<u32, A>>,
-) {
-    let mut fragment_at: Option<usize> = None;
+    mut push_word: impl FnMut(u32),
+    mut push_at: impl FnMut(u32),
+) -> u32 {
+    let mut len = 0;
+    // Invisible delimiters take no space. Mark the next emitted word at the source.
+    let mut fragment = 0;
     for at in from..to {
-        if let Some(start) = fragment_at
-            && words.len() > start
-        {
-            words[start] |= parser::FRAGMENT;
-            fragment_at = None;
-        }
-        if let Some(word_at) = word_at.as_deref_mut() {
-            word_at.push(crate::tokens::index(words.len()));
-        }
+        push_at(len);
         let (kind, text, edition) = token(at);
         let edition = parser_edition(edition);
         let plain = |kind: SyntaxKind| parser::word(kind, SyntaxKind::EOF, edition);
-        if lifetime {
-            lifetime = false;
-            // A `'` before no identifier: the parser is given an error token.
-            words.push(plain(match kind {
-                TokenKind::Ident { .. } => SyntaxKind::LIFETIME_IDENT,
-                _ => SyntaxKind::ERROR,
-            }));
-            continue;
-        }
-        match kind {
-            TokenKind::Punct { char: '\'', .. } => lifetime = true,
+        let word = match kind {
+            TokenKind::Ident { .. } if lifetime => plain(SyntaxKind::LIFETIME_IDENT),
+            TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_)
+            | TokenKind::Literal { .. } if lifetime => plain(SyntaxKind::ERROR),
+            TokenKind::Punct { char: '\'', .. } => {
+                lifetime = true;
+                continue;
+            }
             TokenKind::Punct { char, spacing } => {
                 let mut word = plain(SyntaxKind::from_char(char).unwrap_or(SyntaxKind::ERROR));
                 if spacing == Spacing::Joint {
                     word |= parser::JOINT;
                 }
-                words.push(word);
+                word
             }
             TokenKind::Ident { raw, .. } => {
-                let word = if text == "_" {
+                if text == "_" {
                     plain(T![_])
                 } else if raw == Raw::Yes {
                     plain(match text.starts_with('\'') {
@@ -645,8 +638,7 @@ fn words_range<'s, A: core::alloc::Allocator>(
                     let contextual =
                         SyntaxKind::from_contextual_keyword(text, edition).unwrap_or(SyntaxKind::IDENT);
                     parser::word(SyntaxKind::IDENT, contextual, edition)
-                };
-                words.push(word);
+                }
             }
             TokenKind::Literal { kind, suffix_len, .. } => {
                 let syntax = literal_kind(kind);
@@ -656,26 +648,26 @@ fn words_range<'s, A: core::alloc::Allocator>(
                 {
                     word |= parser::JOINT;
                 }
-                words.push(word);
+                word
             }
-            TokenKind::Open(Delim::Paren) => words.push(plain(T!['('])),
-            TokenKind::Open(Delim::Brace) => words.push(plain(T!['{'])),
-            TokenKind::Open(Delim::Bracket) => words.push(plain(T!['['])),
-            TokenKind::Open(Delim::Invisible) => fragment_at = Some(words.len()),
-            TokenKind::Close(Delim::Paren) => words.push(plain(T![')'])),
-            TokenKind::Close(Delim::Brace) => words.push(plain(T!['}'])),
-            TokenKind::Close(Delim::Bracket) => words.push(plain(T![']'])),
-            TokenKind::Close(Delim::Invisible) => {}
-        }
+            TokenKind::Open(Delim::Paren) => plain(T!['(']),
+            TokenKind::Open(Delim::Brace) => plain(T!['{']),
+            TokenKind::Open(Delim::Bracket) => plain(T!['[']),
+            TokenKind::Open(Delim::Invisible) => {
+                fragment = parser::FRAGMENT;
+                continue;
+            }
+            TokenKind::Close(Delim::Paren) => plain(T![')']),
+            TokenKind::Close(Delim::Brace) => plain(T!['}']),
+            TokenKind::Close(Delim::Bracket) => plain(T![']']),
+            TokenKind::Close(Delim::Invisible) => continue,
+        };
+        lifetime = false;
+        push_word(word | fragment);
+        fragment = 0;
+        len += 1;
     }
-    // A range that ends on an invisible group's first word (a window cut inside the group; a
-    // whole stream is balanced, so its group goes on to its close): flagged as the token
-    // after would have.
-    if let Some(start) = fragment_at
-        && words.len() > start
-    {
-        words[start] |= parser::FRAGMENT;
-    }
+    len
 }
 
 fn literal_kind(kind: LitKind) -> SyntaxKind {
@@ -783,12 +775,14 @@ mod tests {
     #[test]
     fn a_fragment_costs_by_its_length_not_the_inputs() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut text = Vec::new_in(alloc);
-        text.extend_from_slice(b"pub(crate) ");
-        for _ in 0..40_000 {
-            text.extend_from_slice(b"x , ");
+        let mut text = guard(CapVec::<u8>::new(), alloc);
+        with alloc = alloc {
+            text.0.extend_from_slice(b"pub(crate) ");
+            for _ in 0..40_000 {
+                text.0.extend_from_slice(b"x , ");
+            }
         }
-        let text = core::str::from_utf8(&text).expect("the text is ASCII");
+        let text = core::str::from_utf8(&text.0).expect("the text is ASCII");
         let input = lex(text, Edition::E2021, alloc).expect("the input lexes");
         let body = lex("() => {}", Edition::E2021, alloc).expect("the rules lex");
         let at = DefAt {
@@ -808,7 +802,7 @@ mod tests {
             let top = view.top();
             let (end, error, _) = view.parse_fragment(&mut engine, PrefixEntryPoint::Vis, top);
             assert_eq!((end, error.is_none()), (4, true), "`pub(crate)` is the `vis`");
-            let made = view.window.len() - Tokens::PAD;
+            let made = view.window.0.len() - Tokens::PAD;
             assert!(made <= 16, "a `vis` of 4 tokens made {made} parser words of an input of {} tokens", view.len());
         });
     }
@@ -851,28 +845,34 @@ mod tests {
         let n = toks.len() as u32;
         let token = |at: u32| (toks[at as usize].0, toks[at as usize].1, Edition::E2021);
         let alloc = blaze_own::testing::heap().alloc();
-        let (mut whole, mut word_at) = (Vec::new_in(alloc), Vec::new_in(alloc));
-        words_of(n, token, &mut whole, &mut word_at);
-        let mut windows = 0;
-        for from in 0..n {
-            for to in from..=n {
-                let mut window = Vec::new_in(alloc);
-                let lifetime = lifetime_name_at(|at| toks[at as usize].0, from);
-                words_range(from, to, lifetime, token, &mut window, None);
-                let mut expected = Vec::new_in(alloc);
-                expected.extend_from_slice(&whole[word_at[from as usize] as usize..word_at[to as usize] as usize]);
-                if toks[from as usize].0 != open {
-                    if let Some(first) = window.first_mut() {
-                        *first &= !parser::FRAGMENT;
+        with alloc = alloc {
+            let mut words = guard(CapVec::<u32>::new(), alloc);
+            let mut offsets = guard(CapVec::<u32>::new(), alloc);
+            let (whole, word_at) = (&mut words.0, &mut offsets.0);
+            words_of(n, token, |word| whole.push(word), |at| word_at.push(at));
+            let mut windows = 0;
+            for from in 0..n {
+                for to in from..=n {
+                    let mut window = guard(CapVec::<u32>::new(), alloc);
+                    let window = &mut window.0;
+                    let lifetime = lifetime_name_at(|at| toks[at as usize].0, from);
+                    words_range(from, to, lifetime, token, |word| window.push(word), |_| {});
+                    let mut expected = guard(CapVec::<u32>::new(), alloc);
+                    let expected = &mut expected.0;
+                    expected.extend_from_slice(&whole[word_at[from as usize] as usize..word_at[to as usize] as usize]);
+                    if toks[from as usize].0 != open {
+                        if let Some(first) = window.first_mut() {
+                            *first &= !parser::FRAGMENT;
+                        }
+                        if let Some(first) = expected.first_mut() {
+                            *first &= !parser::FRAGMENT;
+                        }
                     }
-                    if let Some(first) = expected.first_mut() {
-                        *first &= !parser::FRAGMENT;
-                    }
+                    assert_eq!(&window[..], &expected[..], "the window {from}..{to}");
+                    windows += 1;
                 }
-                assert_eq!(&window[..], &expected[..], "the window {from}..{to}");
-                windows += 1;
             }
+            assert_eq!(windows, 22 * 23 / 2 + 22);
         }
-        assert_eq!(windows, 22 * 23 / 2 + 22);
     }
 }

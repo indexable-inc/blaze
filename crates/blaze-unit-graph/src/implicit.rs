@@ -167,8 +167,6 @@ impl Implicit {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{AVec, CollectIn as _};
-
     use super::*;
 
     const SYSROOT: Sysroot = Sysroot {
@@ -179,9 +177,10 @@ mod tests {
         bstd: ToolchainUnit(4),
     };
 
-    fn externs(edition: &str, kind: &UnitKind<'_>) -> AVec<'static, (&'static str, u32)> {
+    fn check_externs(edition: &str, kind: &UnitKind<'_>, expected: &[(&str, u32)]) {
         let edition = PackageEdition::of_manifest(edition).expect("an edition");
-        implicit(edition, kind).externs(&SYSROOT).map(|(name, unit)| (name, unit.0)).collect_in(blaze_own::testing::heap().alloc())
+        let it = implicit(edition, kind);
+        assert!(it.externs(&SYSROOT).map(|(name, unit)| (name, unit.0)).eq(expected.iter().copied()));
     }
 
     #[test]
@@ -195,7 +194,7 @@ mod tests {
             assert!(it.std.default_arbitrary_ints());
             assert_eq!(it.std.default_lang_features(), BlazeEdition::DEFAULT_LANG_FEATURES);
             assert_eq!(it.prelude.module(), "blaze_2026_11");
-            assert_eq!(externs("blaze-2026.11", &kind), [("core", 0), ("std", 4)]);
+            check_externs("blaze-2026.11", &kind, &[("core", 0), ("std", 4)]);
             // No name reaches Rust's std (unit 2).
             for name in ["std", "core", "alloc", "proc_macro", "bstd"] {
                 assert_ne!(it.extern_crate(name, &SYSROOT), Some(SYSROOT.std), "{name}");
@@ -224,8 +223,8 @@ mod tests {
 
     #[test]
     fn build_scripts_and_proc_macros_are_rust_units() {
-        assert_eq!(externs("blaze-2026.11", &UnitKind::BuildScript), [("core", 0), ("std", 2)]);
-        assert_eq!(externs("blaze-2026.11", &UnitKind::ProcMacro), [("core", 0), ("proc_macro", 3), ("std", 2)]);
+        check_externs("blaze-2026.11", &UnitKind::BuildScript, &[("core", 0), ("std", 2)]);
+        check_externs("blaze-2026.11", &UnitKind::ProcMacro, &[("core", 0), ("proc_macro", 3), ("std", 2)]);
         let blaze = PackageEdition::of_manifest("blaze-2026.11").expect("the edition");
         for kind in [UnitKind::BuildScript, UnitKind::ProcMacro] {
             let it = implicit(blaze, &kind);
@@ -240,7 +239,7 @@ mod tests {
     #[test]
     fn rust_editions_get_rust_std_and_their_prelude() {
         for (written, module) in [("2015", "rust_2015"), ("2018", "rust_2018"), ("2021", "rust_2021"), ("2024", "rust_2024")] {
-            assert_eq!(externs(written, &UnitKind::Lib), [("core", 0), ("std", 2)]);
+            check_externs(written, &UnitKind::Lib, &[("core", 0), ("std", 2)]);
             let edition = PackageEdition::of_manifest(written).expect("an edition");
             let it = implicit(edition, &UnitKind::Lib);
             assert_eq!(it.std.blaze_edition(), None);

@@ -155,9 +155,7 @@ const _: () = assert!(core::mem::size_of::<ToolchainError>() <= 336);
 fn read_sized<S: Shelf>(shelf: &mut S, digest: &[u8; 32], expected: Option<u64>, most: u64) -> Result<S::Bytes, Why> {
     let name = Hex::of(digest);
     let size = shelf.size(name.as_str()).map_err(|said| Why::Read { step: ReadStep::Size, said: SaidHead::shown(&said) })?.ok_or(Why::Absent)?;
-    if let Some(expected) = expected
-        && size != expected
-    {
+    if let Some(expected) = expected.filter(|&expected| size != expected) {
         return Err(Why::Size { found: size, expected });
     }
     if size > most {

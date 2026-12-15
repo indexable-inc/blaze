@@ -19,7 +19,8 @@
 //! This path is for a record that has no text.
 
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
+use crate::scratch::{Guarded, vector};
 use blaze_tokens::{TokenRange, Tokens};
 use parser::{
     Step,
@@ -49,9 +50,9 @@ pub struct TokenEntry {
 
 /// What [`outline_token_record`] gives, in the allocator its caller names.
 pub struct TokenOutline<'a> {
-    entries: AVec<'a, TokenEntry>,
-    attrs: AVec<'a, TokenRange>,
-    errors: AVec<'a, u32>,
+    entries: Guarded<'a, Vec<TokenEntry>>,
+    attrs: Guarded<'a, Vec<TokenRange>>,
+    errors: Guarded<'a, Vec<u32>>,
 }
 
 impl<'a> TokenOutline<'a> {
@@ -116,19 +117,18 @@ struct Open {
 /// The outline of `tokens`, a whole token record, in `alloc` (see the module's doc).
 pub fn outline_token_record<'a>(
     tokens: Tokens<'_>,
-    alloc: Alloc<'a>,
-) -> Result<TokenOutline<'a>, TokenOutlineRefused> {
+) -> Result<TokenOutline<'a>, TokenOutlineRefused> using alloc: Alloc<'a> {
     let count = u32::try_from(tokens.len()).expect("a token record counts its tokens in u32");
     let input = tokens
         .parser_tokens()
         .ok_or(TokenOutlineRefused::NotWhole { offset: tokens.offset(), tokens: count })?;
     let output = TopEntryPoint::SourceFile.parse(input);
     let mut out = TokenOutline {
-        entries: Vec::new_in(alloc),
-        attrs: Vec::new_in(alloc),
-        errors: Vec::new_in(alloc),
+        entries: vector(alloc),
+        attrs: vector(alloc),
+        errors: vector(alloc),
     };
-    let mut open: AVec<'_, Open> = Vec::new_in(alloc);
+    let mut open = vector::<Open>(alloc);
     let mut at = 0u32;
     for step in output.iter() {
         match step {
@@ -142,7 +142,8 @@ pub fn outline_token_record<'a>(
                             u32::try_from(out.attrs.len()).expect("attributes counted in u32");
                         out.entries.push(TokenEntry {
                             kind,
-                            parent: open.iter().rev().find_map(|o| o.entry),
+                            // An entry's direct parent is the source file or its owner's list.
+                            parent: open.len().checked_sub(2).and_then(|i| open[i].entry),
                             end: index + 1,
                             extent: TokenRange::new(at, at),
                             attrs: TokenRange::new(attrs, attrs),

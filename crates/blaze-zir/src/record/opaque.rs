@@ -1,7 +1,7 @@
 //! Parser events hidden under an opaque macro or attribute instruction. The outer
 //! instruction owns the token span. The events keep only kinds and token counts.
 
-use blaze_own::AVec;
+use blaze_own::{Alloc, cap::Vec};
 use parser::{Step, SyntaxKind};
 
 pub(crate) const FLOAT_SPLIT: u64 = 1 << 16;
@@ -24,14 +24,12 @@ pub(crate) enum OpaqueEvent {
 impl OpaqueEvent {
     /// Most tokens in an opaque input keep their raw kind and consume one word.
     /// Keep a count for those runs and the exact parser event for all other cases.
-    pub(crate) fn push(events: &mut AVec<'_, u32>, step: &Step<'_>, raw: Option<u32>) {
-        if let Step::Token { kind, n_input_tokens: 1 } = *step
-            && raw.is_some_and(|word| parser::word_kind(word) == kind)
-        {
-            if let Some(last) = events.last_mut()
-                && (*last & !PAYLOAD) == RAW_RUN
-                && (*last & PAYLOAD) < PAYLOAD
-            {
+    pub(crate) fn push(events: &mut Vec<u32>, step: &Step<'_>, raw: Option<u32>) using alloc: Alloc<'_> {
+        if matches!(*step, Step::Token { kind, n_input_tokens: 1 }
+            if raw.is_some_and(|word| parser::word_kind(word) == kind)) {
+            if let Some(last) = events.last_mut().filter(|word| {
+                (**word & !PAYLOAD) == RAW_RUN && (**word & PAYLOAD) < PAYLOAD
+            }) {
                 *last += 1;
             } else {
                 events.push(RAW_RUN | 1);

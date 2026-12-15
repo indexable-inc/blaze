@@ -220,6 +220,9 @@ struct GlobRow {
 pub struct LinksBuilder<'n, 'a> {
     module: ItemKey,
     table: Table,
+    // These columns must stay covariant in 'n. The scope writer combines long-lived
+    // module names with a locally borrowed textual table. ScratchVec's cleanup
+    // function takes its element type as input and would make 'n invariant.
     names: AVec<'a, NameRow<'n>>,
     globs: ScratchVec<'a, GlobRow>,
     segs: AVec<'a, &'n str>,
@@ -331,9 +334,7 @@ impl<'n, 'a> LinksBuilder<'n, 'a> {
 
     fn take_path<I: IntoIterator<Item = &'n str>>(&mut self, kind: PathKind, segments: I) -> To {
         let at = self.segs.len();
-        for segment in segments {
-            self.segs.push(segment);
-        }
+        self.segs.extend(segments);
         To::Path { kind, at, len: self.segs.len() - at }
     }
 
@@ -1083,11 +1084,18 @@ mod tests {
     /// links' digest once the table has a glob), and refuses a torn payload by name.
     #[test]
     fn a_cell_is_found_absent_or_refused_when_torn() {
+        // As in the scope writer, shorten the module's name lifetime to a local borrow.
+        fn with_local_name<'n, 'a>(table: LinksBuilder<'static, 'a>, name: &'n str) -> LinksBuilder<'n, 'a> {
+            let mut table: LinksBuilder<'n, 'a> = table;
+            table.path(cell(1), Namespace::Values, name, PathKind::SelfMod, ["inner", name], Visibility::Public, Origin::Import, 0);
+            table
+        }
+
         let alloc = blaze_own::testing::heap().alloc();
         let mut b = LinksBuilder::new_in(module(1), Table::Outline, alloc);
         let def = Def { key: module(9), kind: DefKind::Other };
         b.def(cell(3), Namespace::Types, "Three", def, Visibility::Public, Origin::Declared, 0);
-        b.path(cell(1), Namespace::Values, "one", PathKind::SelfMod, ["inner", "one"], Visibility::Public, Origin::Import, 0);
+        let mut b = with_local_name(b, "one");
         let bytes = b.write(alloc).expect("the record");
         let view = LinksView::open(&bytes).expect("opens");
         view.check().expect("sorted");

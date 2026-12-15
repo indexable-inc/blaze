@@ -28,8 +28,7 @@ blaze-ids = { path = "../blaze-ids", default-features = false }
 blaze-id.workspace = true
 # `DefSite`, `Transparency`, `Edition`: a mark's words, defined once there.
 blaze-surface.workspace = true
-# `FrameVec`, `Arena`, `AVec`: the builder's columns in its caller's arena, and the record's bytes
-# in the arena's `Alloc` handle.
+# `cap::CompactVec` for the builder's columns, `Arena` for the columns and record bytes.
 blaze-own.workspace = true
 # `FrameMap`, `FixedState`: the builder's table from a lexeme's hash to its number. By path: the
 # workspace entry turns on serde and the shared tables.

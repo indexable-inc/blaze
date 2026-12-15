@@ -7,7 +7,7 @@ use std::format;
 
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::scratch::ScratchVec;
 use blaze_sim::{Broke, Config, Tape};
@@ -144,11 +144,9 @@ fn path(tape: &Tape) -> Path<'static, &'static str> {
         4 => PathKind::Abs,
         _ => PathKind::DollarCrate(CrateItemKey(ContentId([7; 32]))),
     };
-    let mut segments = Vec::new_in(blaze_own::testing::heap().alloc());
-    for _ in 0..tape.below(4, "segments") {
-        segments.push(name(tape));
+    with alloc = blaze_own::testing::heap().alloc() {
+        Path::from_segments(kind, (0..tape.below(4, "segments")).map(|_| name(tape)))
     }
-    Path { kind, segments }
 }
 
 fn site(tape: &Tape) -> UseSite {
@@ -277,13 +275,10 @@ fn module_decls_round_trip_in_source_order() {
             let macro_use = match tape.below(3, "extern_macro_use") {
                 0 => MacroUse::None,
                 1 => MacroUse::All,
-                _ => {
-                    let mut list = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
-                    for _ in 0..tape.below(3, "macro_use_names") {
-                        list.push(name(tape));
-                    }
-                    MacroUse::Only(list)
-                }
+                _ => MacroUse::Only(blaze_own::AVec::from_iter_in(
+                    (0..tape.below(3, "macro_use_names")).map(|_| name(tape)),
+                    blaze_own::testing::heap().alloc(),
+                )),
             };
             decls.extern_crates.push(ExternCrateDecl { target, rename: rename(tape), vis: written(tape), macro_use, pos: 15 });
         }
@@ -341,7 +336,9 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() {
         out.tools.extend_from_slice(&["blaze", "blaze"]);
         out.features.extend_from_slice(&["never_type", "default_field_values", "never_type"]);
         out.macro_use.push(MacroUseCrate::all(key(7)));
-        out.macro_use.push(MacroUseCrate::only(key(8), blaze_own::AVec::from_slice_in(&["b", "a", "b"], blaze_own::testing::heap().alloc())));
+        with alloc = blaze_own::testing::heap().alloc() {
+            out.macro_use.push(MacroUseCrate::only(key(8), ["b", "a", "b"]));
+        }
         out.macro_exports.push(("m", key(30), MacroShapes::ATTR.with(CallShape::FnLike)));
         out
     };

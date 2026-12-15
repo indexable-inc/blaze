@@ -2081,8 +2081,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         self.ensure_loaded(p.alloc)?;
                         p.offset <= self.work.mem.get(p.alloc)?.len()
                     };
-                    if in_bounds && let Some(v) = facts.ptr_variant() {
-                        return Ok(v);
+                    if in_bounds {
+                        if let Some(v) = facts.ptr_variant() {
+                            return Ok(v);
+                        }
                     }
                     return Err(Stop::Refused(Refusal::PointerAsInt));
                 }
@@ -2836,19 +2838,19 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let t = t0.ok_or(malformed("`blaze_variant_name` with no type"))?;
                 let raw_idx = int(0)?;
                 let mut text = blaze_own::String::new_in(self.alloc);
-                if let Some(PNode::Adt(adt_key, _)) = self.ground.view().get(t).copied()
-                    && let Ok(v_idx) = u32::try_from(raw_idx)
-                {
-                    let adt = self
-                        .world
-                        .adt(adt_key)
-                        .ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt_key }))?;
-                    if adt.kind == blaze_typeck::AdtKind::Enum && usize::try_from(v_idx).is_ok_and(|ix| ix < adt.variants.len()) {
-                        let names = self
+                if let Some(PNode::Adt(adt_key, _)) = self.ground.view().get(t).copied() {
+                    if let Ok(v_idx) = u32::try_from(raw_idx) {
+                        let adt = self
                             .world
-                            .type_names()
-                            .ok_or(unsupported("`blaze_variant_name` in a world that names no items (`ConstWorld::type_names`)"))?;
-                        let _ = names.variant_name(adt_key, v_idx, &mut |s| text.push_str(s));
+                            .adt(adt_key)
+                            .ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt_key }))?;
+                        if adt.kind == blaze_typeck::AdtKind::Enum && usize::try_from(v_idx).is_ok_and(|ix| ix < adt.variants.len()) {
+                            let names = self
+                                .world
+                                .type_names()
+                                .ok_or(unsupported("`blaze_variant_name` in a world that names no items (`ConstWorld::type_names`)"))?;
+                            let _ = names.variant_name(adt_key, v_idx, &mut |s| text.push_str(s));
+                        }
                     }
                 }
                 self.static_str(text.as_bytes())
@@ -3084,9 +3086,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         .world
                         .adt(adt_key)
                         .ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt_key }))?;
-                    if let Some(v) = adt.variants.get(v_idx as usize)
-                        && f_idx < v.fields.len
-                    {
+                    if let Some(v) = adt.variants.get(v_idx as usize).filter(|v| f_idx < v.fields.len) {
                         if v.ctor == blaze_typeck::CtorKind::Tuple {
                             push_decimal_u32(&mut text, f_idx);
                         } else {

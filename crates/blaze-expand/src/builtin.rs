@@ -6,9 +6,9 @@
 //! the answers, they read the input with each call replaced by its answer, whose tokens take
 //! the origin of the call's path.
 
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_own::cap::Vec as CapVec;
-use crate::guarded::guard;
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
+use crate::guarded::{Guarded, guard};
 
 use crate::{
     call::Inside,
@@ -17,7 +17,7 @@ use crate::{
     def::BuiltinFn,
     error::{ExpandError, Stream, Unbuilt},
     expand::Out,
-    expansion::{Diagnostic, Hole, HoleOf, IncludeFailure, NestedCall, NestedKind, Reads, TokenOrigin},
+    expansion::{Diagnostic, Hole, HoleOf, IncludeFailure, NestedKind, Reads, TokenOrigin},
     extent::{After, ExtentError, ExtentWhy, Prefix, Words},
     literal::{self, Buf, LitError},
     nested,
@@ -25,9 +25,10 @@ use crate::{
 };
 
 /// What a builtin did: its expansion is in `out`, or it needs its nested calls expanded.
-pub(crate) enum Step<'a> {
+pub(crate) enum Step {
     Done,
-    Needs(AVec<'a, NestedCall>),
+    /// The requests are in the expansion's nested column.
+    Needs,
 }
 
 /// The tokens builtins make: call-site names, def-site `$crate` (rustc's `mixed_site`).
@@ -40,9 +41,9 @@ pub(crate) fn expand<'a>(
     which: BuiltinFn,
     out: &mut Out<'_, 'a>,
     cx: &impl ExpandCx,
-) -> Result<Step<'a>, ExpandError> {
+) -> Result<Step, ExpandError> {
     let alloc = out.alloc;
-    let mut reads = core::mem::replace(&mut out.exp.reads, Reads::new_in(alloc));
+    let mut reads = blaze_own::replace_linear(&mut out.exp.reads, Reads::new_in(alloc));
     let edition = out.call.site.edition;
     let step = {
         let mut rec = Recorder::new(RecorderOpts { cx, reads: &mut reads, edition, scratch: alloc });
@@ -56,7 +57,7 @@ fn run<'a>(
     which: BuiltinFn,
     out: &mut Out<'_, 'a>,
     rec: &mut Recorder<'_, '_, impl ExpandCx>,
-) -> Result<Step<'a>, ExpandError> {
+) -> Result<Step, ExpandError> {
     match which {
         BuiltinFn::Concat
         | BuiltinFn::ConcatBytes
@@ -68,7 +69,9 @@ fn run<'a>(
         | BuiltinFn::CompileError
         | BuiltinFn::FormatArgs
         | BuiltinFn::FormatArgsNl
-        | BuiltinFn::ConstFormatArgs => return eager(which, out, rec),
+        | BuiltinFn::ConstFormatArgs => {
+            return with alloc = out.alloc { eager(which, out, rec) };
+        }
         BuiltinFn::Stringify => stringify(out)?,
         BuiltinFn::Cfg => cfg(out, rec)?,
         BuiltinFn::CfgSelect => cfg_select(out, rec)?,
@@ -108,10 +111,10 @@ impl Args<'_> {
     /// The `,`-separated arguments, each an expression (rustc's `get_exprs_from_tts`) without
     /// the invisible groups around it, a trailing `,` taken: the parser's list
     /// ([`Words::list`]), so `f::<A, B>()` is one argument.
-    fn split<'b>(&self, alloc: Alloc<'b>) -> Result<AVec<'b, core::ops::Range<usize>>, ExtentError> {
+    fn split<'b>(&self) -> Result<Guarded<'b, Vec<core::ops::Range<usize>>>, ExtentError> using alloc: Alloc<'b> {
         let words = Words::new(self.stream, alloc);
-        let mut pieces = words.list(Prefix::Expr, 0..self.stream.len(), alloc)?;
-        for piece in pieces.iter_mut() {
+        let mut pieces = words.list(Prefix::Expr, 0..self.stream.len())?;
+        for piece in pieces.0.iter_mut() {
             *piece = self.stream.peel_invisible(piece.clone());
         }
         Ok(pieces)
@@ -192,65 +195,71 @@ fn eager<'a>(
     which: BuiltinFn,
     out: &mut Out<'_, 'a>,
     rec: &mut Recorder<'_, '_, impl ExpandCx>,
-) -> Result<Step<'a>, ExpandError> {
+) -> Result<Step, ExpandError> using alloc: Alloc<'a> {
     let call = out.call;
     let input = call.input();
-    let alloc = out.alloc;
-    let mut calls = nested::find_calls(input, alloc)?;
-    calls.retain(|it| it.kind == NestedKind::FnLike);
-    if matches!(which, BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs)
+    let end = if matches!(which, BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs)
     {
         // Only the template is expanded first (`format_args!(concat!(..), x)`): the first
         // argument, an expression; one that is none is refused here, where it stops.
-        let first = match Words::new(input, alloc).extent(Prefix::Expr, 0, alloc) {
+        match Words::new(input, alloc).extent(Prefix::Expr, 0, alloc) {
             Ok(first) => first,
             Err(error) => {
                 let (message, at) = args_refused(&Args { stream: input, from: None }, error);
                 refuse(out, message, at)?;
                 return Ok(Step::Done);
             }
-        };
-        calls.retain(|it| it.args.end as usize <= first);
-    }
+        }
+    } else {
+        input.len()
+    };
     let answers = call.eager.answers;
-    let given = index(answers.len());
-    if calls.is_empty() {
-        if given != 0 {
-            return Err(ExpandError::EagerAnswers { wanted: 0, given });
+    let mut calls = guard(Vec::<crate::expansion::NestedCall>::new(), alloc);
+    nested::visit_calls(input, |nested| {
+        if nested.kind == NestedKind::FnLike && nested.args.end as usize <= end {
+            if answers.is_empty() {
+                out.exp.nested.push(nested);
+            } else {
+                calls.0.push(nested);
+            }
+        }
+    });
+    if answers.is_empty() {
+        if !out.exp.nested.is_empty() {
+            return Ok(Step::Needs);
         }
         run_eager(which, &Args { stream: input, from: None }, out, rec)?;
         return Ok(Step::Done);
     }
-    if answers.is_empty() {
-        return Ok(Step::Needs(calls));
-    }
+    let calls = &calls.0;
+    let given = index(answers.len());
     let wanted = index(calls.len());
     if wanted != given {
         return Err(ExpandError::EagerAnswers { wanted, given });
     }
     let mut stream = TokenStream::new_in(alloc);
-    let mut from = Vec::new_in(alloc);
+    let mut from = guard(Vec::<TokenOrigin>::new(), alloc);
     let mut at = 0;
     for (n, (nested, answer)) in calls.iter().zip(answers.iter()).enumerate() {
         while at < nested.path.start as usize {
             stream.push_from(input, at)?;
-            from.push(TokenOrigin::Input(index(at)));
+            from.0.push(TokenOrigin::Input(index(at)));
             at += 1;
         }
         let in_answer =
             |error| ExpandError::Stream { stream: Some(Stream::Answer(index(n))), error };
         for token in 0..answer.len() {
             stream.push_from(*answer, token).map_err(in_answer)?;
-            from.push(TokenOrigin::Input(nested.path.start));
+            from.0.push(TokenOrigin::Input(nested.path.start));
         }
         at = nested.args.end as usize;
     }
     while at < input.len() {
         stream.push_from(input, at)?;
-        from.push(TokenOrigin::Input(index(at)));
+        from.0.push(TokenOrigin::Input(index(at)));
         at += 1;
     }
-    run_eager(which, &Args { stream: &stream, from: Some(&from) }, out, rec)?;
+    run_eager(which, &Args { stream: &stream, from: Some(&from.0) }, out, rec)?;
     Ok(Step::Done)
 }
 
@@ -300,8 +309,9 @@ fn args_refused(args: &Args<'_>, error: ExtentError) -> (&'static str, Option<To
 fn arguments<'b>(
     args: &Args<'_>,
     out: &mut Out<'_, 'b>,
-) -> Result<Option<AVec<'b, core::ops::Range<usize>>>, ExpandError> {
-    match args.split(out.alloc) {
+) -> Result<Option<Guarded<'b, Vec<core::ops::Range<usize>>>>, ExpandError> {
+    let split = with alloc = out.alloc { args.split() };
+    match split {
         Ok(pieces) => Ok(Some(pieces)),
         Err(error) => {
             let (message, at) = args_refused(args, error);
@@ -377,7 +387,7 @@ fn concat(
 ) -> Result<(), ExpandError> {
     let mut value = Buf::new_in(out.alloc);
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
-    for range in pieces {
+    for range in pieces.0.iter().cloned() {
         match args.atom(range) {
             Atom::Lit { kind, text, suffix_len, negative, at } => {
                 if let Err(error) =
@@ -407,9 +417,9 @@ fn concat_bytes(
 }
 
 fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandError> using alloc: Alloc<'_> {
-    let mut value = guard(CapVec::new(), alloc);
+    let mut value = guard(Vec::<u8>::new(), alloc);
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
-    for range in pieces {
+    for range in pieces.0.iter().cloned() {
         if args.bracketed(&range).is_some() {
             if let Err((message, at)) = bytes_array(args, range, &mut value.0) {
                 return refuse(out, message, at);
@@ -444,7 +454,7 @@ fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandE
 fn bytes_array(
     args: &Args<'_>,
     array: core::ops::Range<usize>,
-    value: &mut CapVec<u8>,
+    value: &mut Vec<u8>,
 ) -> Result<(), (&'static str, Option<TokenOrigin>)> using alloc: Alloc<'_> {
     let element = |range: core::ops::Range<usize>| -> Result<u8, (&'static str, Option<TokenOrigin>)> {
         if args.bracketed(&range).is_some() {
@@ -504,7 +514,7 @@ fn env(
 ) -> Result<(), ExpandError> {
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
     let most = if optional == Optional::Yes { 1 } else { 2 };
-    if pieces.is_empty() || pieces.len() > most {
+    if pieces.0.is_empty() || pieces.0.len() > most {
         let message = if optional == Optional::Yes {
             "`option_env!` takes 1 argument"
         } else {
@@ -513,13 +523,15 @@ fn env(
         return refuse(out, message, None);
     }
     let mut name = Buf::new_in(out.alloc);
-    if let Err((error, at)) = string_arg(args, pieces[0].clone(), &mut name) {
+    if let Err((error, at)) = string_arg(args, pieces.0[0].clone(), &mut name) {
         return refuse(out, error.message(), at);
     }
     let mut message = Buf::new_in(out.alloc);
-    let has_message = pieces.len() == 2;
-    if has_message && let Err((error, at)) = string_arg(args, pieces[1].clone(), &mut message) {
-        return refuse(out, error.message(), at);
+    let has_message = pieces.0.len() == 2;
+    if has_message {
+        if let Err((error, at)) = string_arg(args, pieces.0[1].clone(), &mut message) {
+            return refuse(out, error.message(), at);
+        }
     }
     let value = rec.env(name.as_str())?;
     match (value, optional) {
@@ -572,11 +584,11 @@ fn include(
     inclusion: Inclusion,
 ) -> Result<(), ExpandError> {
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
-    if pieces.len() != 1 {
+    if pieces.0.len() != 1 {
         return refuse(out, "expected one string literal: the path", None);
     }
     let mut path = Buf::new_in(out.alloc);
-    if let Err((error, at)) = string_arg(args, pieces[0].clone(), &mut path) {
+    if let Err((error, at)) = string_arg(args, pieces.0[0].clone(), &mut path) {
         return refuse(out, error.message(), at);
     }
     let how = match inclusion {
@@ -851,10 +863,10 @@ fn compile_error(
 ) -> Result<(), ExpandError> {
     let Some(pieces) = arguments(args, out)? else { return Ok(()) };
     let mut message = Buf::new_in(out.alloc);
-    if pieces.len() != 1 {
+    if pieces.0.len() != 1 {
         return refuse(out, "`compile_error!` takes 1 string literal", None);
     }
-    if let Err((error, at)) = string_arg(args, pieces[0].clone(), &mut message) {
+    if let Err((error, at)) = string_arg(args, pieces.0[0].clone(), &mut message) {
         return refuse(out, error.message(), at);
     }
     let message = out.note(message.as_str())?;
@@ -877,7 +889,7 @@ fn format_args(
 ) -> Result<(), ExpandError> {
     let template = if newline == Newline::Yes {
         let Some(pieces) = arguments(args, out)? else { return Ok(()) };
-        let Some(first) = pieces.first().cloned() else {
+        let Some(first) = pieces.0.first().cloned() else {
             return refuse(out, "`format_args_nl!` takes a format string", None);
         };
         match args.atom(first.clone()) {
@@ -910,9 +922,7 @@ fn format_args(
     out.made(TokenKind::Open(Delim::Paren), "", MADE)?;
     let mut at = 0;
     while at < args.stream.len() {
-        if let Some((range, literal_at, text)) = &template
-            && at == range.start
-        {
+        if let Some((range, literal_at, text)) = template.as_ref().filter(|(range, _, _)| at == range.start) {
             let kind =
                 TokenKind::Literal { kind: LitKind::Str, suffix_len: 0, spacing: Spacing::Alone };
             out.push(kind, text.as_str(), args.origin(*literal_at))?;
@@ -999,7 +1009,7 @@ pub(crate) fn stringified(
     let tokens = stream.tokens();
     // Per open group: whether its brace was written spaced. The tree before a group is not
     // needed once the group starts, so it is not kept.
-    let mut levels = guard(CapVec::new(), alloc);
+    let mut levels = guard(Vec::<bool>::new(), alloc);
     let mut prev: Option<Printed> = None;
     let mut prev_joint_dot = false;
     for (at, token) in tokens.iter().enumerate() {
@@ -1045,9 +1055,7 @@ pub(crate) fn stringified(
             },
             TokenKind::Literal { spacing, .. } => Printed::Literal { joint: spacing != Spacing::Alone },
         };
-        if let Some(prev) = prev
-            && prev.space_before(next)
-        {
+        if prev.is_some_and(|prev| prev.space_before(next)) {
             into.push_char(' ');
         }
         match token.kind {

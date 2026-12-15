@@ -1,7 +1,6 @@
-//! [`Put`]: where text goes. Four sinks: blaze-own's [`String<A>`] (grows in the allocator it
-//! names), its `FrameSink` (a `FrameString` lent with the arena it grows in), blaze-own's
-//! [`FixedString<N>`] (a fixed stack buffer that refuses when full) and
-//! [`Count`] (measures only, so a buffer is sized exactly before it is filled).
+//! [`Put`] writes text to an owned [`String<A>`], a borrowed [`FrameSink`] or
+//! [`blaze_own::UnmanagedSink`], or a fixed stack buffer ([`FixedString<N>`]).
+//! [`Count`] measures the output so a buffer can be sized exactly before it is filled.
 
 use core::alloc::Allocator;
 
@@ -87,9 +86,7 @@ impl<A: Allocator> Put for String<A> {
     }
 }
 
-/// A [`FrameString`](blaze_own::FrameString) lent with its arena (`FrameString::sink`): grows
-/// in the arena, an arena that refuses panicking with blaze-own's `AllocFailure` naming it, as
-/// `String<A>`'s does.
+/// A string lent with its arena. If growth fails, the panic names the refusing arena.
 impl Put for blaze_own::FrameSink<'_, '_> {
     #[inline]
     fn put_str(&mut self, text: &str) {
@@ -109,8 +106,7 @@ impl Put for blaze_own::FrameSink<'_, '_> {
     }
 }
 
-/// An [`UnmanagedString`](blaze_own::UnmanagedString) lent with its `&BrandedAlloc`
-/// (`UnmanagedString::sink`): grows in the branded allocator with zero stored allocator.
+/// A string lent with its branded allocator for the duration of the write.
 impl<A: core::alloc::Allocator, I: blaze_own::LenIdx> Put for blaze_own::UnmanagedSink<'_, '_, A, I> {
     #[inline]
     fn put_str(&mut self, text: &str) {

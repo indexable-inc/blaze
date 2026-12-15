@@ -30,7 +30,7 @@ fn package_facts_have_distinct_sources() {
 
     // Compare every pair, so dropping a variant tag (e.g. cfg vs triple with identical text)
     // or merging two option slots is caught even if both still differ from the baseline.
-    let mut seen: Vs<(&'static str, blaze_ids::ContentId)> = Vec::new_in(a());
+    let mut seen: Vs<(&'static str, blaze_ids::ContentId)> = scratch(a());
     let mut check = |field: &'static str, package: Package<'static>| {
         let digest = key(package);
         for (prior, held) in seen.iter() {
@@ -62,7 +62,7 @@ fn package_facts_have_distinct_sources() {
     vary("bin.name", |p| p.bins[0].name = t("other"));
     vary("bin.root", |p| p.bins[0].root = t("other.rs"));
     vary("bin.required_features", |p| p.bins[0].required_features[0] = t("other"));
-    vary("extras", |p| p.extras.clear());
+    vary("extras", |p| p.extras.values_mut().clear());
     vary("example", |p| p.extras[0].kind = ExtraKind::Example);
     vary("bench", |p| p.extras[0].kind = ExtraKind::Bench);
     vary("extra.name", |p| p.extras[0].name = t("other"));
@@ -75,9 +75,9 @@ fn package_facts_have_distinct_sources() {
     vary("links", |p| p.links = None);
     vary("links.name", |p| p.links = Some(t("other")));
     vary("patched_from", |p| p.patched_from[0] = t("other"));
-    vary("features", |p| p.features.clear());
+    vary("features", |p| p.features.values_mut().clear());
     vary("feature.name", |p| p.features[0].name = t("other"));
-    vary("feature.values", |p| p.features[0].values.clear());
+    vary("feature.values", |p| p.features[0].values.values_mut().clear());
     vary("feature", |p| p.features[0].values[0] = FeatureValue::Feature(t("util")));
     vary("feature.other", |p| p.features[0].values[0] = FeatureValue::Feature(t("other")));
     vary("dep", |p| p.features[0].values[0] = FeatureValue::Dep(t("util")));

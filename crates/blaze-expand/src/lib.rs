@@ -94,6 +94,7 @@ mod extent_tests;
 mod failed;
 mod frame;
 mod guarded;
+pub use guarded::GuardedVec;
 mod global_allocator;
 mod item;
 pub mod kept;

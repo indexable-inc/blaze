@@ -4,7 +4,8 @@
 //! not have been type checked when the intrinsic runs.
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_typeck::ItemKey;
 
 /// Inputs of an active item's body before the compiler requests its lowering.
@@ -49,10 +50,22 @@ fn next_code_token<'t>(tokens: &mut impl Iterator<Item = &'t str>) -> Option<Opt
 /// renamed import carry that demand transitively, including through cycles.
 /// Equal spellings in unrelated scopes can cause a refusal, never a hit.
 pub struct DeferredReads<'a> {
-    callers: blaze_hash::HashMap<ContentId, AVec<'a, ContentId>, Alloc<'a>>,
+    callers: blaze_hash::HashMap<ContentId, Vec<ContentId>, Alloc<'a>>,
     deferred: blaze_hash::HashSet<ContentId, Alloc<'a>>,
     opaque: blaze_hash::HashSet<ContentId, Alloc<'a>>,
-    pending: AVec<'a, ContentId>,
+    pending: Vec<ContentId>,
+}
+
+impl Drop for DeferredReads<'_> {
+    fn drop(&mut self) {
+        // The graph can be discarded before complete(). Its table owns the
+        // allocator shared by the worklist and every adjacency list.
+        let alloc = *self.callers.allocator();
+        replace_linear(&mut self.pending, Vec::new()).drop_with(alloc);
+        for (_, aliases) in self.callers.drain() {
+            aliases.drop_with(alloc);
+        }
+    }
 }
 
 impl<'a> DeferredReads<'a> {
@@ -61,7 +74,7 @@ impl<'a> DeferredReads<'a> {
             callers: blaze_hash::HashMap::new_in(alloc),
             deferred: blaze_hash::HashSet::new_in(alloc),
             opaque: blaze_hash::HashSet::new_in(alloc),
-            pending: AVec::new_in(alloc),
+            pending: Vec::new(),
         }
     }
 
@@ -73,7 +86,7 @@ impl<'a> DeferredReads<'a> {
         self.opaque.try_reserve(1).ok()?;
         let key = Self::symbol(name);
         if self.opaque.insert(key) {
-            self.pending.try_push(key).ok()?;
+            with alloc = *self.callers.allocator() { self.pending.try_push(key).ok() }?;
         }
         Some(())
     }
@@ -87,8 +100,9 @@ impl<'a> DeferredReads<'a> {
 
     fn edge(&mut self, original: ContentId, alias: ContentId) -> Option<()> {
         self.callers.try_reserve(1).ok()?;
-        let alloc = *self.pending.allocator();
-        self.callers.entry(original).or_insert_with(|| AVec::new_in(alloc)).try_push(alias).ok()
+        let alloc = *self.callers.allocator();
+        let aliases = self.callers.entry(original).or_insert_with(Vec::new);
+        with alloc = alloc { aliases.try_push(alias).ok() }
     }
 
     /// Merge only units in the requested closure. Imported templates can
@@ -101,7 +115,7 @@ impl<'a> DeferredReads<'a> {
         self.opaque.try_reserve(other.opaque.len()).ok()?;
         for &name in other.opaque.iter() {
             if self.opaque.insert(name) {
-                self.pending.try_push(name).ok()?;
+                with alloc = *self.callers.allocator() { self.pending.try_push(name).ok() }?;
             }
         }
         for (&original, aliases) in other.callers.iter() {
@@ -184,7 +198,7 @@ impl<'a> DeferredReads<'a> {
                 for &caller in callers.iter() {
                     self.opaque.try_reserve(1).ok()?;
                     if self.opaque.insert(caller) {
-                        self.pending.try_push(caller).ok()?;
+                        with alloc = *self.callers.allocator() { self.pending.try_push(caller).ok() }?;
                     }
                 }
             }
@@ -344,7 +358,7 @@ impl CrateInputs {
     /// In-memory names expose complete expansion outputs by macro call.
     pub fn expansions(&mut self, rows: &mut [(ContentId, ContentId)], alloc: Alloc<'_>) -> Option<()> {
         self.hash.update(b"x");
-        let result = write_rows(&mut self.hash, rows, alloc);
+        let result = with alloc = alloc { write_rows(&mut self.hash, rows) };
         self.valid &= result.is_some();
         result
     }
@@ -372,7 +386,7 @@ pub fn closure(
     }
     let mut hash = Hasher::new("blaze code identity resolved closure 1");
     hash.update(&owner.0.to_le_bytes()).part(definition.as_bytes()).id(&home);
-    write_rows(&mut hash, crates, alloc)?;
+    with alloc = alloc { write_rows(&mut hash, crates) }?;
     let id = hash.finish();
     (id.0 != [0; 32]).then_some(id)
 }
@@ -382,11 +396,9 @@ pub fn closure(
 fn write_rows(
     hash: &mut Hasher,
     rows: &mut [(ContentId, ContentId)],
-    alloc: Alloc<'_>,
-) -> Option<()> {
+) -> Option<()> using alloc: Alloc<'_> {
     if rows.len() > 1 {
-        let mut scratch: AVec<'_, (ContentId, ContentId)> = AVec::try_with_capacity_in(rows.len(), alloc).ok()?;
-        scratch.extend_from_slice(rows);
+        let mut scratch = LinearGuard::new(Vec::try_from_slice(rows).ok()?, move |v| v.drop_with(alloc));
         for byte in (0..32).rev() {
             let mut next = [0usize; 256];
             for &(key, _) in rows.iter() {
@@ -421,6 +433,26 @@ fn write_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_graph_and_radix_scratch_release_every_allocation_on_refusal() {
+        let base = blaze_own::testing::heap().alloc();
+        let events = blaze_own::testing::every_failure(&base, |failing| {
+            let erased = blaze_own::Erased::new(failing);
+            let alloc = erased.handle();
+            let mut lib = DeferredReads::new(alloc);
+            lib.opaque("read").ok_or(())?;
+            lib.alias("read", "load").ok_or(())?;
+            let mut app = DeferredReads::new(alloc);
+            app.merge(&lib).ok_or(())?;
+            app.complete().ok_or(())?;
+            let a = ContentId([1; 32]);
+            let b = ContentId([2; 32]);
+            let mut inputs = CrateInputs::new(a, &[]).unwrap();
+            inputs.expansions(&mut [(b, a), (a, b)], alloc).ok_or(())
+        }).unwrap();
+        assert!(events > 0);
+    }
 
     #[test]
     fn deferred_inputs_decode_literal_calls_and_refuse_unknown_paths() {

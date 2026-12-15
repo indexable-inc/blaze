@@ -4,7 +4,7 @@
 //! worker's scratch the making grows in.
 
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{
     Attr, AttrKind, AttrSpan, ErrorOrigin, Item, ItemDetail, ItemFlags, ItemIndex, Range, Rename,
     SyntaxError, WrittenVis,
@@ -14,6 +14,7 @@ use parser::{
     SyntaxKind::{self, *},
 };
 
+use crate::scratch::vector;
 use super::digest::{self, By, Feed, Keyed, Lexed, digest};
 use super::flags::Scan;
 use super::{Bodies, Compress, Outline};
@@ -57,20 +58,20 @@ impl<'s> OutlineScratch<'s> {
     pub fn new_in(alloc: Alloc<'s>) -> OutlineScratch<'s> {
         OutlineScratch {
             out: Outline {
-                items: Vec::new_in(alloc),
+                items: vector(alloc),
                 topology: None,
-                attrs: Vec::new_in(alloc),
+                attrs: vector(alloc),
                 file_attrs: AttrSpan::default(),
-                errors: Vec::new_in(alloc),
-                messages: Vec::new_in(alloc),
-                keys: Vec::new_in(alloc),
-                names: Vec::new_in(alloc),
+                errors: vector(alloc),
+                messages: vector(alloc),
+                keys: vector(alloc),
+                names: vector(alloc),
                 file_names: crate::names_digest::file_names_digest("", &[]),
                 own_flags: ItemFlags::NONE,
                 flags: ItemFlags::NONE,
                 extensions: parser::Extensions::NONE,
             },
-            working: Working::new_in(alloc),
+            working: with alloc = alloc { Working::new() },
         }
     }
 
@@ -111,10 +112,10 @@ impl<'s> OutlineScratch<'s> {
         self.out.items.capacity() + self.working.columns.held()
     }
 
-    pub(super) fn into_outline(self, alloc: Alloc<'s>) -> Outline<'s> {
+    pub(super) fn into_outline(self) -> Outline<'s> using alloc: Alloc<'s> {
         let Self { mut out, working } = self;
         drop(working);
-        out.topology = Some(crate::BpTree::from_items(&out.items, alloc));
+        out.topology = Some(crate::BpTree::from_items(&out.items));
         out
     }
 }
@@ -134,11 +135,11 @@ pub(crate) mod token_outline;
 
 impl<'a> Working<'a> {
     /// Empty: nothing is allocated until the first outline.
-    pub(crate) fn new_in(alloc: Alloc<'a>) -> Working<'a> {
+    fn new() -> Working<'a> using alloc: Alloc<'a> {
         Working {
-            rows: rows::Stacks::new_in(alloc),
-            columns: rows::Columns::new_in(alloc),
-            digest: digest::Scratch::new_in(alloc),
+            rows: rows::Stacks::new(),
+            columns: rows::Columns::new(),
+            digest: digest::Scratch::new(),
         }
     }
 }
@@ -185,16 +186,18 @@ struct Tok {
 }
 
 /// Pushes an error at `range` with `message`, copied onto the end of `messages`.
-fn push_error(
-    errors: &mut AVec<'_, SyntaxError>,
-    messages: &mut AVec<'_, u8>,
+pub(super) fn push_error(
+    errors: &mut Vec<SyntaxError>,
+    messages: &mut Vec<u8>,
     range: Range,
     origin: ErrorOrigin,
     message: &str,
-) {
+) using alloc: Alloc<'_> {
     let start = u32::try_from(messages.len()).expect("messages under 4 GiB");
+    let end = start.checked_add(u32::try_from(message.len()).expect("message under 4 GiB"))
+        .expect("messages under 4 GiB");
+    errors.reserve(1);
     messages.extend_from_slice(message.as_bytes());
-    let end = u32::try_from(messages.len()).expect("messages under 4 GiB");
     errors.push(SyntaxError { range, origin, message: Range::new(start, end) });
 }
 

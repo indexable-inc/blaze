@@ -468,10 +468,10 @@ impl<T, A: Allocator> RawTable<T, A> {
             Ok(groups) => groups,
             Err(failure) => fail(failure),
         };
-        if groups < self.groups
-            && let Err(failure) = self.resize(min.max(self.items), hasher)
-        {
-            fail(failure);
+        if groups < self.groups {
+            if let Err(failure) = self.resize(min.max(self.items), hasher) {
+                fail(failure);
+            }
         }
     }
 

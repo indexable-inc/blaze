@@ -24,7 +24,7 @@ fn parse(text: &str) -> Outline<'static> {
 /// (`outline_fed_by`; [`parse`] is `ByTokens` in 2024, what `outline` makes).
 fn parse_as<F: blaze_zir::file_items::Feed>(text: &str, edition: Edition) -> Outline<'static> {
     let alloc = blaze_own::testing::heap().alloc();
-    OutlineScratch::new_in(alloc).outline_fed_by::<F>(text, edition, alloc)
+    with alloc = alloc { OutlineScratch::new_in(alloc).outline_fed_by::<F>(text, edition) }
 }
 
 /// Keys from tokens: what moves an entry's digests and what does not.
@@ -741,9 +741,12 @@ fn digests_are_the_definition(what: &str, text: &str) -> Result<(), String> {
     use blaze_zir::file_items::{OneByOne, SideBySide};
     let alloc = blaze_own::testing::heap().alloc();
     let mut scratch = OutlineScratch::new_in(alloc);
-    let side =
-        scratch.outline_hashed_by::<SideBySide>(text, Edition::E2024, Bodies::Skipped, alloc);
-    let one = scratch.outline_hashed_by::<OneByOne>(text, Edition::E2024, Bodies::Skipped, alloc);
+    let (side, one) = with alloc = alloc {
+        (
+            scratch.outline_hashed_by::<SideBySide>(text, Edition::E2024, Bodies::Skipped),
+            scratch.outline_hashed_by::<OneByOne>(text, Edition::E2024, Bodies::Skipped),
+        )
+    };
     if side != one {
         return Err(format!("{what}: the digests side by side are not those one by one"));
     }
@@ -930,11 +933,9 @@ fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
         .iter()
         .map(|part| scratch.outline_item(&text[part.to_usize()], Edition::E2024, alloc))
         .collect();
-    let put = Assembled::new(
-        parts.iter().zip(&alone).map(|(part, it)| (part.start, it)),
-        blaze_own::testing::heap().alloc(),
-    )
-    .to_outline(blaze_own::testing::heap().alloc());
+    let put = with alloc = alloc {
+        Assembled::new(parts.iter().zip(&alone).map(|(part, it)| (part.start, it))).to_outline()
+    };
     if put != whole {
         return Err(format!(
             "{what}: {} parts outlined alone and assembled are not the whole file's outline",
@@ -1266,9 +1267,9 @@ fn text_shape(text: &str) -> (Shape, bool) {
 fn token_shape(text: &str) -> Shape {
     let bytes = token_record_of(text);
     let tokens = blaze_tokens::Tokens::open(&bytes).expect("the record opens");
-    let outline =
-        blaze_zir::file_items::outline_token_record(tokens, blaze_own::testing::heap().alloc())
-            .expect("a whole record has an outline");
+    let outline = with alloc = blaze_own::testing::heap().alloc() {
+        blaze_zir::file_items::outline_token_record(tokens).expect("a whole record has an outline")
+    };
     let entries = outline.entries();
     let name =
         |entry: &blaze_zir::file_items::TokenEntry| outline.name(entry, tokens).map(str::to_owned);
@@ -1318,9 +1319,9 @@ fn a_token_outline_names_the_items_of_the_text_outline() {
 fn token_digests(text: &str) -> Vec<ContentId> {
     let bytes = token_record_of(text);
     let tokens = blaze_tokens::Tokens::open(&bytes).expect("the record opens");
-    let outline =
-        blaze_zir::file_items::outline_token_record(tokens, blaze_own::testing::heap().alloc())
-            .expect("a whole record has an outline");
+    let outline = with alloc = blaze_own::testing::heap().alloc() {
+        blaze_zir::file_items::outline_token_record(tokens).expect("a whole record has an outline")
+    };
     outline.entries().iter().map(|entry| entry.digest).collect()
 }
 

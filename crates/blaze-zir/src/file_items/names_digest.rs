@@ -1,9 +1,10 @@
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, String};
+    use blaze_own::{Alloc, cap::String};
     use blaze_surface::{Edition, ItemIndex};
 
     use crate::names_digest::{lowered_one_by_one, names_digest};
+    use crate::scratch::{Guarded, string};
 
     use crate::file_items::digest::{BATCH, BATCH_BYTES};
     use crate::file_items::{self, Outline, OutlineScratch};
@@ -15,8 +16,9 @@ mod tests {
 
     /// Every form the names-message encoder has an arm for, then enough entries to fill more than one batch,
     /// one of them with an attribute longer than a batch's bytes.
-    fn fixture(alloc: Alloc<'_>) -> String<Alloc<'_>> {
-        let mut text = String::from_str_in(
+    fn fixture<'a>() -> Guarded<'a, String> using alloc: Alloc<'a> {
+        let mut text = string(alloc);
+        text.push_str(
             "#![no_std]\n\
              extern crate alloc as a;\nextern crate core as _;\nextern crate std;\n\
              pub use a::{b, c as d};\npub(crate) mod m { pub(super) fn f() {} pub(in crate::m) struct U; }\n\
@@ -30,7 +32,6 @@ mod tests {
              #[macro_export] macro_rules! mr { () => {}; }\nmacro md() {}\nmr!();\n\
              #[tokio::main] fn attr_macro() {}\n#[rustfmt::skip] fn tool() {}\n#[cfg_attr(a, b)] fn held() {}\n\
              fn holds() { struct Inner; }\n/// docs\n#[inline] fn docs() {}\n",
-            alloc,
         );
         text.push_str("#[doc(alias = \"");
         for _ in 0..BATCH_BYTES + 7 {
@@ -50,21 +51,16 @@ mod tests {
     #[test]
     fn side_by_side_is_one_hasher_an_entry() {
         let alloc = blaze_own::testing::heap().alloc();
-        let text = fixture(alloc);
+        let text = with alloc = alloc { fixture() };
         let outline = outline(&text, alloc);
         assert!(outline.items().len() > 3 * BATCH + 40, "{} entries", outline.items().len());
         assert!(outline.errors().is_empty(), "{:?}", outline.errors());
         for (at, item) in outline.items().iter().enumerate() {
             let calls_macros =
                 item.parent.is_none_or(|parent| lowered_one_by_one(outline.item(parent).detail));
-            let one = names_digest(
-                &text,
-                Edition::E2024 as u8,
-                item,
-                outline.attrs(item),
-                calls_macros,
-                alloc,
-            );
+            let one = with alloc = alloc {
+                names_digest(&text, Edition::E2024 as u8, item, outline.attrs(item), calls_macros)
+            };
             let index = ItemIndex(u32::try_from(at).expect("a small fixture"));
             assert_eq!(outline.names_digest(index), one, "entry {at}: {item:?}");
         }
@@ -324,8 +320,9 @@ mod tests {
 
         // 3. Large function with > 128 non-written blocks + a custom macro call still elides
         //    ordinary statements without hitting any fixed block cap.
-        let make_many_blocks = |val: &str| {
-            let mut s = String::from_str_in("pub fn big() {\n", alloc);
+        let make_many_blocks = |val: &str| with alloc = alloc {
+            let mut s = string(alloc);
+            s.push_str("pub fn big() {\n");
             for _ in 0..140 {
                 s.push_str("    if true { let _ = ");
                 s.push_str(val);

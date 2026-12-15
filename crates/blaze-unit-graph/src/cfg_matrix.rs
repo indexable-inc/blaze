@@ -1028,16 +1028,10 @@ using alloc: Alloc<'_>
     // Couple `target_family = "unix"` / `"windows"` with `unix` / `windows` flags.
     for &fv in family_vars.as_slice() {
         let Some(fam) = universe[idx(fv)].value else { continue };
-        if fam == "unix"
-            && let Some(u) = unix_var
-        {
-            cnf.add_clause(&[Lit::neg(fv), Lit::pos(u)])?;
-            cnf.add_clause(&[Lit::neg(u), Lit::pos(fv)])?;
-        } else if fam == "windows"
-            && let Some(w) = windows_var
-        {
-            cnf.add_clause(&[Lit::neg(fv), Lit::pos(w)])?;
-            cnf.add_clause(&[Lit::neg(w), Lit::pos(fv)])?;
+        let flag = if fam == "unix" { unix_var } else if fam == "windows" { windows_var } else { None };
+        if let Some(var) = flag {
+            cnf.add_clause(&[Lit::neg(fv), Lit::pos(var)])?;
+            cnf.add_clause(&[Lit::neg(var), Lit::pos(fv)])?;
         }
     }
 
@@ -1329,9 +1323,7 @@ using alloc: Alloc<'_>
                 cube.try_push(cand_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
                 match solve_cnf(&cnf, cube.as_slice(), &mut fuel)? {
                     SatOutcome::Sat(new_model) => {
-                        let old = LinearGuard::dismiss(best_model);
-                        old.drop_with(alloc);
-                        best_model = LinearGuard::new(new_model, drop_model);
+                        blaze_own::replace_linear(&mut *best_model, new_model).drop_with(alloc);
                     }
                     SatOutcome::Unsat => {
                         let _ = cube.pop();
@@ -1524,7 +1516,7 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let plan = plan_cfg_matrix(&atoms, &constraints, 100_000).expect("plan succeeds");
+            let plan = LinearGuard::new(plan_cfg_matrix(&atoms, &constraints, 100_000).expect("plan succeeds"), move |p: CfgMatrixPlan| p.drop_with(alloc));
             // 2^7 = 128 raw combos collapse to <= 4 covering slices (pruning > 120 combos!).
             assert!(
                 plan.slices.len() <= 4,
@@ -1568,8 +1560,6 @@ mod tests {
                     "negative polarity of {atom:?} not covered"
                 );
             }
-
-            plan.free();
         }
     }
 
@@ -1602,7 +1592,7 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let plan = plan_cfg_matrix(&atoms, &constraints, 100_000).expect("plan succeeds");
+            let plan = LinearGuard::new(plan_cfg_matrix(&atoms, &constraints, 100_000).expect("plan succeeds"), move |p: CfgMatrixPlan| p.drop_with(alloc));
             assert_eq!(plan.unreachable_cfgs.len(), 2);
             assert_eq!(plan.unreachable_cfgs.as_slice()[0].branch_index, 0);
             assert_eq!(plan.unreachable_cfgs.as_slice()[0].expr.as_str(), "all(unix, windows)");
@@ -1616,8 +1606,6 @@ mod tests {
             assert!(!plan.covers_branch(1));
             assert!(plan.covers_branch(2));
             assert!(plan.covers_branch(3));
-
-            plan.free();
         }
     }
 
@@ -1657,15 +1645,18 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let plan1 = plan_cfg_matrix(&a1, &constraints, 100_000).expect("plan1");
-            let plan2 = plan_cfg_matrix(&a2, &constraints, 100_000).expect("plan2");
-            assert_eq!(plan1, plan2, "plan_cfg_matrix must be 100% deterministic across input orders");
+            let release = move |p: CfgMatrixPlan| p.drop_with(alloc);
+            let plan1 = LinearGuard::new(plan_cfg_matrix(&a1, &constraints, 100_000).expect("plan1"), release);
+            let plan2 = LinearGuard::new(plan_cfg_matrix(&a2, &constraints, 100_000).expect("plan2"), release);
+            assert_eq!(*plan1, *plan2, "plan_cfg_matrix must be 100% deterministic across input orders");
 
-            let exhausted = plan_cfg_matrix(&a1, &constraints, 1);
-            assert_eq!(exhausted.unwrap_err(), CfgMatrixError::FuelExhausted);
-
-            plan1.free();
-            plan2.free();
+            match plan_cfg_matrix(&a1, &constraints, 1) {
+                Err(error) => assert_eq!(error, CfgMatrixError::FuelExhausted),
+                Ok(plan) => {
+                    plan.free();
+                    panic!("planning succeeded with one unit of fuel");
+                }
+            }
         }
     }
 }

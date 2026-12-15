@@ -22,7 +22,8 @@
 //! nothing.
 
 use blaze_hash::cap::Map;
-use blaze_own::{AVec, Alloc, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+use crate::scratch::{Guarded, guard};
 use blaze_surface::{Edition, Range};
 use parser::SyntaxKind::{self, *};
 
@@ -399,7 +400,7 @@ pub struct Machine<'t, 'c, 'a, 's> {
     /// Any nonempty block item list, including unnamed items such as glob imports.
     has_local_items: bool,
     pub(crate) out: Columns<'a>,
-    pub(crate) vals: LinearGuard<(cap::Vec<Val>, Alloc<'s>), fn((cap::Vec<Val>, Alloc<'s>))>,
+    pub(crate) vals: LinearGuard<(cap::Vec<Val>, Alloc<'s>), for<'b> fn((cap::Vec<Val>, Alloc<'b>))>,
     last_end: u32,
     /// Inside a node skipped wholesale: the depth below it, 0 outside.
     skip: u32,
@@ -409,29 +410,30 @@ pub struct Machine<'t, 'c, 'a, 's> {
     root_depth: usize,
     /// Locals below it are hidden.
     barrier: u32,
-    needs: AVec<'a, Range>,
+    needs: Need<'a>,
     /// The expression a closing frame's entry targets, set by its handler.
     pub(crate) loop_target: u32,
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
-    buffers: LinearGuard<(MachineBuffers, Alloc<'s>), fn((MachineBuffers, Alloc<'s>))>,
+    buffers: LinearGuard<(MachineBuffers, Alloc<'s>), for<'b> fn((MachineBuffers, Alloc<'b>))>,
     /// The item's text and, past its end, each expansion lowered in place, one after another:
     /// made at the first expansion; until then the item's text is read where it is.
-    grown: Option<LinearGuard<(cap::String, Alloc<'a>), fn((cap::String, Alloc<'a>))>>,
+    grown: Option<LinearGuard<(cap::String, Alloc<'a>), for<'b> fn((cap::String, Alloc<'b>))>>,
     /// A body's macro call the feed is to expand, set when the call's node closes.
     request: Option<Request>,
     /// Whether the feed has an expander: without one a call stays a macro call node.
     pub(crate) expanding: bool,
 }
 
-fn release_text((text, alloc): (cap::String, Alloc<'_>)) {
+fn release_text(#[blaze::consumes] (text, alloc): (cap::String, Alloc<'_>)) {
     text.drop_with(alloc);
 }
 
-fn release_values((vals, alloc): (cap::Vec<Val>, Alloc<'_>)) {
+fn release_values(#[blaze::consumes] (vals, alloc): (cap::Vec<Val>, Alloc<'_>)) {
     vals.drop_with(alloc);
 }
 
+#[blaze::linear]
 struct MachineBuffers {
     frames: cap::Vec<Frame>,
     /// Every identifier pattern, settled by [`Machine::settle_patterns`] at the end.
@@ -463,7 +465,7 @@ struct MachineBuffers {
 }
 
 impl MachineBuffers {
-    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+    fn release(#[blaze::consumes] (buffers, alloc): (Self, Alloc<'_>)) {
         let Self { frames, idents, locals, top, pending, entries, jumps, coros, scopes, words, local_macros, template_sites, errdefers } = buffers;
         frames.drop_with(alloc);
         idents.drop_with(alloc);
@@ -680,18 +682,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             values,
             has_local_items: false,
             out,
-            vals: LinearGuard::new((cap::Vec::new(), scratch), release_values as fn(_)),
+            vals: LinearGuard::new((cap::Vec::<Val>::new(), scratch), release_values as for<'b> fn((cap::Vec<Val>, Alloc<'b>))),
             last_end: 0,
             skip: 0,
             skip_name: NO_RANGE,
             skip_arm: false,
             root_depth: usize::MAX,
             barrier: 0,
-            needs: Vec::new_in(alloc),
+            needs: Need { atoms: blaze_own::AVec::new_in(alloc) },
             loop_target: NONE,
             alloc,
             scratch,
-            buffers: LinearGuard::new((buffers, scratch), MachineBuffers::release as fn(_)),
+            buffers: LinearGuard::new((buffers, scratch), MachineBuffers::release as for<'b> fn((MachineBuffers, Alloc<'b>))),
             grown: None,
             request: None,
             expanding: false,
@@ -831,8 +833,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         debug_assert!(self.out.buffers.0.mark_starts.is_empty(), "the item's marks come before any expansion's");
         for (start, mark) in marks {
             with alloc = self.alloc {
-                self.out.buffers.0.mark_starts.push(start);
-                self.out.buffers.0.mark_bytes.extend_from_slice(&mark.to_bytes());
+                let columns = &mut self.out.buffers.0;
+                columns.mark_starts.reserve(1);
+                columns.mark_bytes.reserve(blaze_expand::origin_column::MARK);
+                columns.mark_starts.push(start);
+                columns.mark_bytes.extend_from_slice(&mark.to_bytes());
             }
         }
     }
@@ -878,26 +883,49 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
     /// Appends an expansion's words to the text: each word's text, its first token and its
     /// local hygiene; records the call's read (its range and the expansion's key). Gives each
     /// word's range, for the feed.
-    pub(crate) fn append_expansion(&mut self, request: &Request, out: &crate::body::expand::BodyOut<'_>) -> AVec<'s, Range> {
+    pub(crate) fn append_expansion(
+        &mut self, request: &Request, out: &crate::body::expand::BodyOut<'_>,
+    ) -> Guarded<'s, cap::Vec<Range>> {
         let alloc = self.alloc;
         let item = self.text;
         let grown = &mut self.grown.get_or_insert_with(|| {
-            LinearGuard::new((with alloc = alloc { cap::String::from_str(item) }, alloc), release_text as fn(_))
+            LinearGuard::new((with alloc = alloc { cap::String::from_str(item) }, alloc), release_text as for<'b> fn((cap::String, Alloc<'b>)))
         }).0;
+        // Reserve the related columns before publishing any part of this expansion.
         let expansion = idx(self.out.buffers.0.expansion_calls.len());
-        with alloc = self.alloc {
-            self.out.buffers.0.expansion_calls.push(request.range);
-            self.out.buffers.0.expansion_keys.push(out.key);
-        }
-        with alloc = self.alloc { self.out.buffers.0.expansion_starts.push(idx(grown.len() - self.text.len())) };
+        let offset = idx(grown.len() - self.text.len());
         let word_count = out.words.words.len();
+        let mut marks = 0usize;
+        let mut sites = 0usize;
+        let mut last = 0u64;
+        for w in out.words.words.iter() {
+            if w.mark.is_some() {
+                marks += 1;
+            }
+            if w.hygiene != 0 && w.hygiene != last && w.parent_hygiene.is_some() {
+                sites += 1;
+                last = w.hygiene;
+            }
+        }
         with alloc = alloc {
             grown.reserve(out.words.text.len().saturating_add(word_count));
+            let columns = &mut self.out.buffers.0;
+            columns.expansion_calls.reserve(1);
+            columns.expansion_keys.reserve(1);
+            columns.expansion_starts.reserve(1);
+            columns.mark_starts.reserve(marks);
+            columns.mark_bytes.reserve(marks.saturating_mul(blaze_expand::origin_column::MARK));
         }
         with alloc = self.scratch {
             self.buffers.0.words.reserve(word_count);
+            self.buffers.0.template_sites.reserve(sites);
         }
-        let mut ranges = Vec::with_capacity_in(word_count, self.scratch);
+        let mut ranges = with alloc = self.scratch { guard(cap::Vec::<Range>::with_capacity(word_count), self.scratch) };
+        with alloc = alloc {
+            self.out.buffers.0.expansion_calls.push(request.range);
+            self.out.buffers.0.expansion_keys.push(out.key);
+            self.out.buffers.0.expansion_starts.push(offset);
+        }
         for w in out.words.words.iter() {
             // A space before each word that may take one: two words lex again as they were
             // (`a b` stays two, `::` stays one), as `format_args!` reads its input's text.
@@ -908,7 +936,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             with alloc = alloc { grown.push_str(&out.words.text[w.text.0 as usize..w.text.1 as usize]) };
             let end = idx(grown.len());
             let text = Range::new(start, end);
-            ranges.push(text);
+            with alloc = self.scratch { ranges.push(text) };
             // The word's mark beside the text (drive.md, "A token keeps its mark"): starts
             // ascend, as the words are appended in order.
             if let Some(mark) = w.mark {
@@ -950,20 +978,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             with alloc = self.alloc { self.out.buffers.0.expanded.extend_from_slice(&grown.0.as_bytes()[self.text.len()..]) };
         }
         self.settle_patterns();
-        if !self.needs.is_empty() {
-            return Err(Need { atoms: self.needs });
+        if !self.needs.atoms.is_empty() {
+            return Err(self.needs);
         }
-        if self.mode == Mode::AnonConst
-            && let Some(v) = self.vals.0.iter().rev().find(|v| v.v == V::Expr)
-        {
-            self.out.head[head::ROOT] = v.id;
+        if self.mode == Mode::AnonConst {
+            if let Some(v) = self.vals.0.iter().rev().find(|v| v.v == V::Expr) {
+                self.out.head[head::ROOT] = v.id;
+            }
         }
         // A lone type's root: the last type made, as an anonymous constant's is its last
         // expression (each inner type's value is taken by its parent).
-        if self.mode == Mode::Type
-            && let Some(v) = self.vals.0.iter().rev().find(|v| v.v == V::Type)
-        {
-            self.out.head[head::TY] = v.id;
+        if self.mode == Mode::Type {
+            if let Some(v) = self.vals.0.iter().rev().find(|v| v.v == V::Type) {
+                self.out.head[head::TY] = v.id;
+            }
         }
         Ok(ZirBody { columns: self.out, item: self.text })
     }
@@ -996,13 +1024,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     // Inner imports precede an outer item. See the order in block_uses.
                     let scope = ScopeId(id.scope);
                     let local = local_value(&v, scope, name);
-                    let asked = crate::body::block_uses::ask(&v, scope, name, local.is_some(), &mut *values, alloc.clone()).expect("the lowering's own scopes");
+                    let asked = crate::body::block_uses::ask(&v, scope, name, local.is_some(), &mut *values)
+                        .expect("the lowering's own scopes");
                     if let Some(row) = crate::body::block_uses::read_row(name, scope, local.is_some(), asked) {
                         reads.push(row);
                     }
                     match asked {
                         crate::body::block_uses::Asked::Bound(a) => Some(a),
-                        _ => local,
+                        crate::body::block_uses::Asked::NoUses | crate::body::block_uses::Asked::Unbound => local,
                     }
                 } else {
                     // Every scope is empty, so neither walk can answer or record a read.
@@ -1028,7 +1057,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         for &(pat, name, scope, answer) in settled.iter() {
             let at = self.out.buffers.0.name_ranges[name as usize];
             if answer == ValueName::Need {
-                self.needs.push(at);
+                self.needs.atoms.push(at);
                 continue;
             }
             if !answer.is_path() || scope == NONE {
@@ -1060,17 +1089,17 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         let find = |p: PatId| moved.binary_search_by_key(&p.0, |m| m.0).ok().map(|i| moved[i].1);
         for e in self.out.buffers.0.exprs.iter_mut() {
-            if let Ok(Expr::Local { pat, path }) = Expr::decode(*e)
-                && find(pat).is_some()
-            {
-                *e = Expr::Path(path).encode();
+            if let Ok(Expr::Local { pat, path }) = Expr::decode(*e) {
+                if find(pat).is_some() {
+                    *e = Expr::Path(path).encode();
+                }
             }
         }
         for p in self.out.buffers.0.pats.iter_mut() {
-            if let Ok(Pat::Bind { ann, name, sub, shadows: Some(s), ty }) = Pat::decode(*p)
-                && let Some(hid) = find(s)
-            {
-                *p = Pat::Bind { ann, name, sub, shadows: hid, ty }.encode();
+            if let Ok(Pat::Bind { ann, name, sub, shadows: Some(s), ty }) = Pat::decode(*p) {
+                if let Some(hid) = find(s) {
+                    *p = Pat::Bind { ann, name, sub, shadows: hid, ty }.encode();
+                }
             }
         }
     }
@@ -1889,9 +1918,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     };
                     self.push(V::Ret, tid, r);
                 }
-                if self.mode == Mode::Body
-                    && let Some(p) = p
-                {
+                if let (Mode::Body, Some(p)) = (self.mode, p) {
                     self.push(V::RetPat, p.id, p.range);
                 }
             }
@@ -1911,9 +1938,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         None
                     };
                     self.done(f);
-                    if let Some(l) = exprs
-                        && l.len > 0
-                    {
+                    if let Some(l) = exprs.filter(|l| l.len > 0) {
                         let mut node = Node::of(0);
                         node.a = l.len;
                         let kind = if is_requires { V::SpecRequires } else { V::SpecEnsures };
@@ -2188,7 +2213,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     let container = self.first(f, V::Type);
                     let is_fields = kind.is_some_and(|k| k.range.of(self.text()) == "fields");
                     self.done(f);
-                    if is_fields && let (Some(param), Some(container)) = (param, container) {
+                    if let (true, Some(param), Some(container)) = (is_fields, param, container) {
                         let mut node = Node::of(0);
                         node.a = container.id;
                         with alloc = self.scratch { self.vals.0.push(Val { v: V::ForFields, id: param.id, node, range: r }) };
@@ -2295,13 +2320,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let view = self.extract_view(f);
                 let view_mut = self.has_tok_before_view(f, MUT_KW) || self.has_tok_before_view(f, UNIQ_KW);
                 self.done(f);
-                if let (Some(v), Some(tid)) = (view, ty)
-                    && let Ok(tidx) = usize::try_from(tid.0)
-                    && let Some(&tnode) = self.out.buffers.0.types.get(tidx)
-                    && let Ok(TypeRef::Ref { mutbl, lifetime, inner, view: None }) = TypeRef::decode(tnode, Lens::BUILDING)
-                {
-                    let merged_mutbl = if view_mut { Mutbl::Mut } else { mutbl };
-                    self.out.buffers.0.types[tidx] = TypeRef::Ref { mutbl: merged_mutbl, lifetime, inner, view: Some(v) }.encode();
+                if let (Some(v), Some(i)) = (view, ty.and_then(|tid| usize::try_from(tid.0).ok())) {
+                    if let Some(node) = self.out.buffers.0.types.get_mut(i) {
+                        if let Ok(TypeRef::Ref { mutbl, lifetime, inner, view: None }) = TypeRef::decode(*node, Lens::BUILDING) {
+                            let merged_mutbl = if view_mut { Mutbl::Mut } else { mutbl };
+                            *node = TypeRef::Ref { mutbl: merged_mutbl, lifetime, inner, view: Some(v) }.encode();
+                        }
+                    }
                 }
                 if let (Some(rp), Some(base)) = (refinement, ty) {
                     ty = Some(self.put_type(TypeRef::Refined { base, pred: RowIdx(rp.id) }, r));
@@ -2579,8 +2604,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.done(f);
                 let pat = pat.unwrap_or_else(|| self.put_pat(Pat::Missing, r));
                 let s = self.put_stmt(Stmt::Let { pat, ty, init, else_ });
-                if is_super && let Some(row) = self.out.buffers.0.stmts.get_mut(s.0 as usize) {
-                    row.flags |= crate::body::super_let::LET_SUPER;
+                if is_super {
+                    if let Some(row) = self.out.buffers.0.stmts.get_mut(s.0 as usize) {
+                        row.flags |= crate::body::super_let::LET_SUPER;
+                    }
                 }
                 self.activate(f.pending);
                 self.push(V::Stmt, s.0, r);
@@ -2659,7 +2686,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // a `V::Expr` by the arm below; `stmt_list` decides which one is the tail.)
                 let semi = self.has_tok(f, SEMICOLON);
                 let last = self.vals.0[f.base as usize..].iter().rposition(|v| v.v == V::Expr);
-                if semi && let Some(at) = last {
+                if let (true, Some(at)) = (semi, last) {
                     let at = f.base as usize + at;
                     let v = self.vals.0[at];
                     let s = self.put_stmt(Stmt::Expr { expr: ExprId(v.id), semi: true });
@@ -2934,9 +2961,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                                 if spread_count == 0 {
                                     first_spread = Some(id);
                                 } else {
-                                    if spread_count == 1
-                                        && let Some(first_id) = first_spread
-                                    {
+                                    if let (1, Some(first_id)) = (spread_count, first_spread) {
                                         with alloc = self.alloc { self.out.buffers.0.ids.push(first_id) };
                                     }
                                     with alloc = self.alloc { self.out.buffers.0.ids.push(id) };
@@ -3596,10 +3621,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             return;
         }
-        if let Some(t) = t
-            && t.v == V::Tok(F_STRING)
-            && self.parent_kind() != Some(LITERAL_PAT)
-        {
+        if let Some(t) = t.filter(|t| t.v == V::Tok(F_STRING) && self.parent_kind() != Some(LITERAL_PAT)) {
             let e = self.f_string_expr(t.range, t.range);
             self.push(V::Expr, e.0, t.range);
             return;
@@ -3737,12 +3759,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     /// A path in expression position: a local when it is one name in scope.
     pub(crate) fn path_expr(&mut self, p: PathIdx) -> Expr {
-        if let Some(seg) = self.single_segment(p)
-            && matches!(seg.kind, SegKind::Ident | SegKind::SelfMod)
-            && !seg.has_args
-            && let Some(name) = seg.name
-            && let Some(pat) = self.lookup_name(name)
-        {
+        let local = self.single_segment(p)
+            .filter(|seg| matches!(seg.kind, SegKind::Ident | SegKind::SelfMod) && !seg.has_args)
+            .and_then(|seg| seg.name)
+            .and_then(|name| self.lookup_name(name));
+        if let Some(pat) = local {
             return Expr::Local { pat, path: p };
         }
         Expr::Path(p)
@@ -4113,8 +4134,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     answer: answer == CfgAnswer::Yes,
                 };
                 match answer {
-                    CfgAnswer::Need => self.needs.push(r),
-                    _ => with alloc = self.alloc { self.out.buffers.0.cfg.push(read.encode()) },
+                    CfgAnswer::Need => self.needs.atoms.push(r),
+                    CfgAnswer::Yes | CfgAnswer::No => with alloc = self.alloc { self.out.buffers.0.cfg.push(read.encode()) },
                 }
                 self.push(V::Pred(answer), NONE, r);
             }
@@ -4287,9 +4308,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let scope = self.scope();
         for i in f.base as usize..self.vals.0.len() {
             let v = self.vals.0[i];
-            if let V::Skipped(kind) = v.v
-                && is_item(kind)
-            {
+            if let V::Skipped(kind) = v.v {
+                if !is_item(kind) {
+                    continue;
+                }
                 let mut n = v.node;
                 n.tag = kind as u16;
                 items.push((n, v.range));
@@ -4446,16 +4468,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         // `builtin # format_args(..)` (its template expanded first), whose arguments are then
         // lowered from the expansion's words like any expression: an argument written in an
         // expansion (`$crate::format_args!(..)`) is never read again from text.
-        if !self.expanding
-            && matches!(place, MacroPlace::Expr | MacroPlace::Stmt)
-            && let Some(name) = self.format_args_name(path)
-        {
-            match self.format_args(name == "format_args_nl", input, r) {
-                Ok(e) => {
-                    self.push(V::Expr, e.0, r);
-                    return;
+        if !self.expanding && matches!(place, MacroPlace::Expr | MacroPlace::Stmt) {
+            if let Some(name) = self.format_args_name(path) {
+                match self.format_args(name == "format_args_nl", input, r) {
+                    Ok(e) => {
+                        self.push(V::Expr, e.0, r);
+                        return;
+                    }
+                    Err(w) => why = w,
                 }
-                Err(w) => why = w,
             }
         }
         // `asm!`, `naked_asm!` and `global_asm!` are decided by what the call's path resolves
@@ -4652,7 +4673,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             (p, _) => p,
         };
         let body = root.block.is_some() || f.flags & F_EQ != 0;
-        if f.kind == FN && let Some(block) = root.block {
+        if let (FN, Some(block)) = (f.kind, root.block) {
             self.out.head[head::FN_TEXT_PREFIX] = block.start;
         }
         let mut flags = root.flags;

@@ -1,9 +1,10 @@
 //! Putting retained top-level part outlines together.
 
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
-use blaze_surface::{Attr, AttrSpan, ErrorOrigin, Item, ItemFlags, ItemIndex, Range, SyntaxError};
+use blaze_own::{Alloc, cap::Vec};
+use crate::scratch::{Guarded, guard, vector};
+use blaze_surface::{Attr, AttrSpan, ErrorOrigin, Item, ItemFlags, ItemIndex, SyntaxError};
 
 use super::Outline;
 use crate::BpTree;
@@ -36,10 +37,10 @@ struct Placed<'o, 'a> {
 /// keys; no entry, attribute or message is copied. An entry is read by a binary search over
 /// the parts.
 pub struct Assembled<'o, 'a> {
-    parts: AVec<'a, Placed<'o, 'a>>,
+    parts: Guarded<'a, Vec<Placed<'o, 'a>>>,
     /// By file entry index, in order: each top-level entry whose disambiguator in the file is
     /// not its part's.
-    disambiguators: AVec<'a, (ItemIndex, u32)>,
+    disambiguators: Guarded<'a, Vec<(ItemIndex, u32)>>,
     /// The file's entries and attributes.
     items: u32,
     attrs: u32,
@@ -56,14 +57,14 @@ impl<'o, 'a> Assembled<'o, 'a> {
     /// [`split_top_level`](crate::split_top_level) never cuts for: a file's own attribute is before its first item.
     pub fn new(
         parts: impl Iterator<Item = (u32, &'o Outline<'a>)>,
-        alloc: Alloc<'a>,
-    ) -> Assembled<'o, 'a> {
+    ) -> Assembled<'o, 'a> using alloc: Alloc<'a> {
         let count =
             |len: usize| u32::try_from(len).expect("an outline's entries are counted in u32");
-        let mut placed: AVec<'a, Placed<'o, 'a>> = Vec::new_in(alloc);
-        let mut disambiguators: AVec<'a, (ItemIndex, u32)> = Vec::new_in(alloc);
-        let mut siblings: Map<ContentId, u32, BuildKeyHasher, Alloc<'a>> =
-            Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: alloc, capacity: None });
+        let mut placed = vector::<Placed<'o, 'a>>(alloc);
+        let mut disambiguators = vector::<(ItemIndex, u32)>(alloc);
+        let mut siblings = guard(Map::<ContentId, u32, BuildKeyHasher>::with_hasher(
+            BuildKeyHasher::default(),
+        ), alloc);
         let (mut items, mut attrs, mut flags) = (0u32, 0u32, ItemFlags::NONE);
         for (index, (base, outline)) in parts.enumerate() {
             assert!(
@@ -72,7 +73,7 @@ impl<'o, 'a> Assembled<'o, 'a> {
                         && outline.own_flags.is_empty()),
                 "a part but the first holds file attributes or file flags"
             );
-            for &(at, key) in &outline.keys {
+            for &(at, key) in outline.keys.iter() {
                 let seen = siblings.entry(key).or_insert(0);
                 let own = outline.items[at.at()].disambiguator;
                 if *seen != own {
@@ -140,11 +141,11 @@ impl<'o, 'a> Assembled<'o, 'a> {
             .enumerate()
             .map(move |(at, (part, item))| {
                 let mut item = self.placed(part, item);
-                if let Some(&&(fixed, disambiguator)) = fixes.peek()
-                    && fixed.at() == at
-                {
-                    item.disambiguator = disambiguator;
-                    fixes.next();
+                if let Some(&&(fixed, disambiguator)) = fixes.peek() {
+                    if fixed.at() == at {
+                        item.disambiguator = disambiguator;
+                        fixes.next();
+                    }
                 }
                 item
             })
@@ -175,21 +176,19 @@ impl<'o, 'a> Assembled<'o, 'a> {
     }
 
     /// The outline of the whole file, copied out: equal to the whole file's walk.
-    pub fn to_outline<'b>(&self, alloc: Alloc<'b>) -> Outline<'b> {
-        let count =
-            |len: usize| u32::try_from(len).expect("an outline's entries are counted in u32");
+    pub fn to_outline<'b>(&self) -> Outline<'b> using alloc: Alloc<'b> {
         let mut out = Outline {
-            items: Vec::with_capacity_in(self.len(), alloc),
+            items: guard(Vec::with_capacity(self.len()), alloc),
             topology: None,
-            attrs: Vec::with_capacity_in(wide(self.attrs), alloc),
+            attrs: guard(Vec::with_capacity(wide(self.attrs)), alloc),
             file_attrs: self
                 .parts
                 .first()
                 .map_or(AttrSpan::default(), |part| part.outline.file_attrs),
-            errors: Vec::new_in(alloc),
-            messages: Vec::new_in(alloc),
-            keys: Vec::new_in(alloc),
-            names: Vec::with_capacity_in(self.len(), alloc),
+            errors: vector(alloc),
+            messages: vector(alloc),
+            keys: vector(alloc),
+            names: guard(Vec::with_capacity(self.len()), alloc),
             file_names: self.parts.first().map_or_else(
                 || crate::names_digest::file_names_digest("", &[]),
                 |part| part.outline.file_names,
@@ -201,21 +200,20 @@ impl<'o, 'a> Assembled<'o, 'a> {
                 .first()
                 .map_or(parser::Extensions::NONE, |part| part.outline.extensions),
         };
-        out.items.extend(self.items());
-        out.topology = Some(BpTree::from_items(&out.items, alloc));
-        for part in &self.parts {
+        out.items.extend_from_iter(self.items());
+        out.topology = Some(BpTree::from_items(&out.items));
+        for part in self.parts.iter() {
             out.attrs.extend_from_slice(&part.outline.attrs);
             // A names digest holds no position and no parent's place: a part's are the file's.
             out.names.extend_from_slice(&part.outline.names);
-            out.keys.extend(
+            out.keys.extend_from_iter(
                 part.outline.keys.iter().map(|&(at, key)| (ItemIndex(at.0 + part.items), key)),
             );
         }
         for (error, message) in self.errors() {
-            let start = count(out.messages.len());
-            out.messages.extend_from_slice(message.as_bytes());
-            let end = count(out.messages.len());
-            out.errors.push(SyntaxError { message: Range::new(start, end), ..error });
+            super::walk::push_error(
+                &mut out.errors, &mut out.messages, error.range, error.origin, message,
+            );
         }
         out
     }

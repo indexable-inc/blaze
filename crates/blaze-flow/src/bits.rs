@@ -945,7 +945,8 @@ impl<A: Allocator> BlockBits<A> {
             // Pass 1: detect growth and merged length without allocating.
             let (mut i, mut ia, mut ib, mut new_len, mut grew) = (0usize, 0usize, 0usize, 0usize, false);
             let mut cur_m = next_masked(&mut ia, &mut ib);
-            while i < old_len && let Some((wm, vm)) = cur_m {
+            while i < old_len {
+                let Some((wm, vm)) = cur_m else { break };
                 let di = self.sparse_idx[old_start + i];
                 if di < wm {
                     i += 1;
@@ -1004,7 +1005,8 @@ impl<A: Allocator> BlockBits<A> {
                 };
                 let (mut i, mut ia, mut ib, mut out) = (old_len, ai.len(), bi.len(), new_len);
                 let mut cur_m = prev_masked(&mut ia, &mut ib);
-                while i > 0 && let Some((wm, vm)) = cur_m {
+                while i > 0 {
+                    let Some((wm, vm)) = cur_m else { break };
                     out -= 1;
                     let di = self.sparse_idx[old_start + i - 1];
                     if di > wm {
@@ -1031,7 +1033,8 @@ impl<A: Allocator> BlockBits<A> {
             } else {
                 let (mut i, mut ia, mut ib, mut out) = (0usize, 0usize, 0usize, new_start);
                 let mut cur_m = next_masked(&mut ia, &mut ib);
-                while i < old_len && let Some((wm, vm)) = cur_m {
+                while i < old_len {
+                    let Some((wm, vm)) = cur_m else { break };
                     let di = self.sparse_idx[old_start + i];
                     if di < wm {
                         self.sparse_idx[out] = di;

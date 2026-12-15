@@ -7,7 +7,7 @@ use blaze_manifest::layout::{ArtifactSpec, DepKind, Member, PackageMeta, Source}
 use blaze_own::{AVec, Alloc, String, Vec};
 use edition::PackageEdition;
 
-use crate::Text;
+use crate::{Scratch, Text, scratch_capacity};
 use crate::extra::Extra;
 
 /// One value of a feature's list, as the Cargo Book's "Features" chapter spells them.
@@ -42,7 +42,7 @@ impl<'a> FeatureValue<'a> {
 #[derive(Clone, Debug)]
 pub struct FeatureDef<'a> {
     pub name: Text<'a>,
-    pub values: AVec<'a, FeatureValue<'a>>,
+    pub values: Scratch<'a, FeatureValue<'a>>,
 }
 
 /// The platform of a `[target.<platform>.dependencies]` table.
@@ -115,7 +115,7 @@ pub struct Dep<'a> {
     pub platform: Option<Platform<'a>>,
     pub optional: bool,
     pub default_features: bool,
-    pub features: AVec<'a, Text<'a>>,
+    pub features: Scratch<'a, Text<'a>>,
     pub source: DepSource<'a>,
     /// `-Z bindeps` artifact dependency specification, if any.
     pub artifact: Option<ArtifactSpec<'a>>,
@@ -157,20 +157,20 @@ pub struct Package<'a> {
     pub lib: Option<Lib<'a>>,
     pub bins: AVec<'a, Bin<'a>>,
     /// Integration tests, examples and benches, in the layout's order (kind, then name bytes).
-    pub extras: AVec<'a, Extra<'a>>,
+    pub extras: Scratch<'a, Extra<'a>>,
     /// The build script's root, relative to the package's directory.
     pub build: Option<Text<'a>>,
     pub links: Option<Text<'a>>,
     /// Sorted by name; the implicit features of optional dependencies included (the layout
     /// adds them, by the edition's rule).
-    pub features: AVec<'a, FeatureDef<'a>>,
+    pub features: Scratch<'a, FeatureDef<'a>>,
     pub deps: AVec<'a, Dep<'a>>,
     /// Its `[package]` metadata (`CARGO_PKG_*`): carried into [`crate::UnitGraph::meta`].
     pub meta: PackageMeta<'a>,
     /// The `[patch.<source>]` source table name(s) that directly named this path package in the
     /// workspace root manifest; used to disambiguate same-name Git dependencies patched to
     /// different local paths.
-    pub patched_from: AVec<'a, Text<'a>>,
+    pub patched_from: Scratch<'a, Text<'a>>,
 }
 
 impl<'a> Package<'a> {
@@ -199,22 +199,22 @@ impl<'a> Package<'a> {
         }
         // The layout keeps every such root under the package's directory, so `relative` never
         // leaves one anchor-relative here (a unit's root holds nothing of the checkout).
-        let mut extras = Vec::with_capacity_in(member.extras.len(), alloc);
+        let mut extras = scratch_capacity(member.extras.len(), alloc);
         for target in member.extras.iter() {
-            extras.push(Extra::of(target, relative(&target.root), alloc));
+            with alloc = alloc { extras.push(Extra::of(target, relative(&target.root))); }
         }
-        let mut features = Vec::with_capacity_in(member.features.len(), alloc);
+        let mut features = scratch_capacity(member.features.len(), alloc);
         for feature in member.features.iter() {
-            let mut values = Vec::with_capacity_in(feature.enables.len(), alloc);
+            let mut values = scratch_capacity(feature.enables.len(), alloc);
             for value in feature.enables.iter() {
                 values.push(FeatureValue::parse(value, alloc));
             }
             features.push(FeatureDef { name: own(&feature.name), values });
         }
-        features.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        features.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         let mut deps = Vec::with_capacity_in(member.dependencies.len(), alloc);
         for dep in member.dependencies.iter() {
-            let mut wanted = Vec::with_capacity_in(dep.features.len(), alloc);
+            let mut wanted = scratch_capacity(dep.features.len(), alloc);
             for feature in dep.features.iter() {
                 wanted.push(own(feature));
             }
@@ -236,7 +236,7 @@ impl<'a> Package<'a> {
                 artifact: dep.artifact.as_ref().map(|a| a.clone_in(alloc)),
             });
         }
-        let mut patched_from = Vec::with_capacity_in(member.patched_from.len(), alloc);
+        let mut patched_from = scratch_capacity(member.patched_from.len(), alloc);
         for src in member.patched_from.iter() {
             patched_from.push(own(src));
         }
@@ -403,5 +403,5 @@ pub struct HostUnitAsk<'a> {
     pub package: blaze_manifest::lock::LockId,
     pub kind: HostUnitKind,
     pub side: HostFeatureSide,
-    pub features: AVec<'a, Text<'a>>,
+    pub features: Scratch<'a, Text<'a>>,
 }

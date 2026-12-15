@@ -2,7 +2,7 @@
 //! for presentation and lexeme access. The parser never lexes that pool.
 
 use blaze_expand::{Delim, Expansion, Fragment, HoleOf, LitKind, TokenKind, parser_words, spell_token};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use parser::SyntaxKind as K;
 
 use crate::{
@@ -41,20 +41,15 @@ impl ZirSlab {
     pub fn from_expansion<'r, 's: 'r>(
         expansion: &Expansion<'_>, edition: Edition, ext: Extensions, input: impl Into<ExpansionInput<'r, 's>>,
     ) -> Result<Self, ParseError> using alloc: Alloc<'_> {
-        let mut file = ZirFile::empty(edition, ext);
-        if let Err(error) = append_metadata(&mut file, expansion) {
-            file.drop_with(alloc);
-            return Err(error);
-        }
+        let mut file = LinearGuard::new(ZirFile::empty(edition, ext), |file: ZirFile| file.drop_with(alloc));
+        append_metadata(&mut file, expansion)?;
         let file = match input.into() {
             ExpansionInput::Fragment(fragment) => {
-                if let Err(error) = append_expansion_tokens(&mut file, expansion) {
-                    file.drop_with(alloc);
-                    return Err(error);
-                }
-                lower::lower_tokens(file, fragment.entry(), false)?
+                append_expansion_tokens(&mut file, expansion)?;
+                let entry = fragment.entry();
+                lower::lower_tokens(LinearGuard::dismiss(file), entry, false)?
             }
-            ExpansionInput::RenderedItems(items) => parse_rendered_items(file, expansion, items)?,
+            ExpansionInput::RenderedItems(items) => parse_rendered_items(LinearGuard::dismiss(file), expansion, items)?,
         };
         Ok(Self { file })
     }
@@ -152,10 +147,11 @@ fn append_expansion_tokens(
 }
 
 fn parse_rendered_items(
-    mut file: ZirFile, expansion: &Expansion<'_>, items: RenderedItems<'_, '_>,
+    #[blaze::consumes] file: ZirFile, expansion: &Expansion<'_>, items: RenderedItems<'_, '_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
+    let mut file = LinearGuard::new(file, |file: ZirFile| file.drop_with(alloc));
     file.rendered_expansion = true;
-    let setup = (|| {
+    let lexed = {
         file.source_len = u32::try_from(items.text.len()).map_err(|_| ParseError::TooLarge)?;
         file.strings.extend_from_slice(items.text.as_bytes());
         let lexed = match items.columns {
@@ -171,17 +167,10 @@ fn parse_rendered_items(
             }
         };
         map_rendered_inputs(&mut file, expansion, items.places)?;
-        Ok(lexed)
-    })();
-    let lexed = match setup {
-        Ok(lexed) => lexed,
-        Err(error) => {
-            file.drop_with(alloc);
-            return Err(error);
-        }
+        lexed
     };
     lower::lower_tokens_in::<SideBySide, ByTokens>(
-        file, parser::TopEntryPoint::SourceFile, true, true, lexed.as_ref(), items.scratch,
+        LinearGuard::dismiss(file), parser::TopEntryPoint::SourceFile, true, true, lexed.as_ref(), items.scratch,
     )
 }
 
@@ -255,11 +244,36 @@ pub(crate) fn is_location_placeholder(kind: HoleOf, word: u32, text: &[u8]) -> b
     }
 }
 
+// Expansion's constructor is private to blaze-expand. Build its required
+// columns directly so the fixtures never need a second set of buffers.
+#[cfg(test)]
+pub(crate) fn test_expansion<'a>(
+    tokens: blaze_expand::TokenStream<'a>,
+    origins: impl Iterator<Item = blaze_expand::TokenOrigin>,
+    line: Option<u32>,
+) -> Expansion<'a> using alloc: Alloc<'a> {
+    use blaze_own::AVec;
+
+    let mut expansion = Expansion {
+        tokens,
+        origins: AVec::from_iter_in(origins, alloc),
+        holes: AVec::new_in(alloc),
+        nested: AVec::new_in(alloc),
+        reads: blaze_expand::Reads::new_in(alloc),
+        diagnostics: AVec::new_in(alloc),
+        notes: AVec::new_in(alloc),
+        arm: None,
+    };
+    if let Some(token) = line {
+        expansion.holes.push(blaze_expand::Hole { token, of: HoleOf::Line });
+    }
+    expansion
+}
+
 #[cfg(test)]
 mod tests {
-    use blaze_expand::{Ctx, CtxNode, DefSite, Expansion, Mark, MarkOf, Raw, Reads, Spacing, TokenOrigin,
+    use blaze_expand::{Ctx, CtxNode, DefSite, Mark, MarkOf, Raw, Spacing, TokenOrigin,
         TokenStream, Transparency};
-    use blaze_own::Vec;
     use blaze_surface::{ContentId, CrateItemKey, ItemKey};
 
     use super::*;
@@ -285,15 +299,11 @@ mod tests {
             tokens.open(Delim::Paren, marked).unwrap();
             tokens.literal(LitKind::Integer, "-1i32", 3, marked).unwrap();
             tokens.close(Delim::Paren, marked).unwrap();
-            let mut origins = Vec::new_in(alloc);
-            origins.extend((0..tokens.len()).map(|at| TokenOrigin::Def(at as u32)));
-            let expansion = Expansion {
-                tokens, origins, holes: Vec::new_in(alloc), nested: Vec::new_in(alloc),
-                reads: Reads::new_in(alloc), diagnostics: Vec::new_in(alloc), notes: Vec::new_in(alloc), arm: None,
-            };
-            let slab = ZirSlab::from_expansion(
+            let origins = (0..tokens.len()).map(|at| TokenOrigin::Def(at as u32));
+            let expansion = test_expansion(tokens, origins, None);
+            let slab = crate::scratch::guard(ZirSlab::from_expansion(
                 &expansion, Edition::Edition2021, Extensions::NONE, Fragment::Expr,
-            ).expect("direct expression");
+            ).expect("direct expression"), alloc);
             let bytes = blaze_format::to_bytes(&slab.file, blaze_format::Own(alloc));
             let view = ZirView::read(&bytes).expect("direct expression round-trip");
             assert_eq!(view.raw_tokens.len(), expansion.tokens.len());
@@ -305,7 +315,6 @@ mod tests {
             assert_eq!(view.token_input(5), Some(RangeU32 { start: 6, end: 7 }));
             assert_eq!(view.token_input(5), view.token_input(6));
             assert!(view.tags.contains(&(ZirTag::Unary as u8)));
-            slab.drop_with(alloc);
         }
     }
 
@@ -321,10 +330,9 @@ mod tests {
                 parent: root,
                 mark: Mark { of: MarkOf::This, transparency: Transparency::Opaque, edition, site, local_inner: true },
             }).unwrap();
-            let mut text = blaze_own::AString::new_in(alloc);
-            let mut places = Vec::new_in(alloc);
-            let mut origins = Vec::new_in(alloc);
-            let mut holes = Vec::new_in(alloc);
+            let mut text = crate::scratch::string(alloc);
+            let mut places = crate::scratch::vector::<(u32, u32, u32)>(alloc);
+            let mut line = None;
             for (at, piece) in ["macro_rules", "!", "exported", "{", "(", ")", "=", ">", "{",
                 "$crate", "(", "'", "a", ",", "0u32", ")", "}", "}"].into_iter().enumerate()
             {
@@ -341,7 +349,7 @@ mod tests {
                 };
                 let spelling = match kind {
                     TokenKind::Ident { .. } | TokenKind::Literal { .. } => piece,
-                    _ => "",
+                    TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => "",
                 };
                 if piece != "a" && piece != ">" && !text.is_empty() {
                     text.push(' ');
@@ -350,20 +358,17 @@ mod tests {
                 text.push_str(piece);
                 places.push((start, text.len() as u32, at));
                 tokens.push(kind, spelling, if piece == "$crate" { marked } else { root }).unwrap();
-                origins.push(TokenOrigin::Def(at));
                 if piece == "0u32" {
-                    holes.push(blaze_expand::Hole { token: at, of: HoleOf::Line });
+                    line = Some(at);
                 }
             }
-            let expansion = Expansion {
-                tokens, origins, holes, nested: Vec::new_in(alloc), reads: Reads::new_in(alloc),
-                diagnostics: Vec::new_in(alloc), notes: Vec::new_in(alloc), arm: None,
-            };
+            let origins = places.iter().map(|&(_, _, at)| TokenOrigin::Def(at));
+            let expansion = test_expansion(tokens, origins, line);
             let mut scratch = OutlineScratch::new_in(alloc);
-            let slab = ZirSlab::from_expansion(
+            let slab = crate::scratch::guard(ZirSlab::from_expansion(
                 &expansion, Edition::Edition2021, Extensions::NONE,
                 RenderedItems { text: &text, columns: None, places: &places, scratch: &mut scratch },
-            ).expect("rendered item expansion");
+            ).expect("rendered item expansion"), alloc);
             let outline = scratch.copy_surface_outline(alloc);
             assert!(outline.errors().is_empty());
             assert_eq!(outline.items(), file_items::outline(&text, blaze_surface::Edition::E2021, alloc).items());
@@ -383,7 +388,6 @@ mod tests {
             assert_eq!(view.token_input(word("'a")), Some(RangeU32 { start: 11, end: 13 }));
             assert_eq!(view.holes, &[Hole::new(word("0u32"), HoleOf::Line)]);
             assert_eq!(view.origin_map[14].token_origin(), Some(TokenOrigin::Def(14)));
-            slab.drop_with(alloc);
         }
     }
 
@@ -419,22 +423,16 @@ mod tests {
             tokens.push(TokenKind::Punct { char: '\'', spacing: Spacing::Joint }, "", inner).unwrap();
             tokens.push(TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "a", outer).unwrap();
             tokens.push(TokenKind::Close(Delim::Paren), "", outer).unwrap();
-            let mut origins = Vec::new_in(alloc);
-            origins.extend_from_slice(&[TokenOrigin::Def(17); 9]);
+            let mut origins = [TokenOrigin::Def(17); 9];
             origins[3] = TokenOrigin::Params(10);
             origins[4] = TokenOrigin::Made(Transparency::SemiOpaque);
             origins[5] = TokenOrigin::Input(3);
             origins[6] = TokenOrigin::Input(4);
             origins[7] = TokenOrigin::Input(5);
-            let mut holes = Vec::new_in(alloc);
-            holes.push(blaze_expand::Hole { token: 4, of: HoleOf::Line });
-            let expansion = Expansion {
-                tokens, origins, holes, nested: Vec::new_in(alloc), reads: Reads::new_in(alloc),
-                diagnostics: Vec::new_in(alloc), notes: Vec::new_in(alloc), arm: None,
-            };
-            let slab = ZirSlab::from_expansion(
+            let expansion = test_expansion(tokens, origins.into_iter(), Some(4));
+            let slab = crate::scratch::guard(ZirSlab::from_expansion(
                 &expansion, Edition::Edition2024, Extensions::NONE, Fragment::Expr,
-            ).expect("direct expansion");
+            ).expect("direct expansion"), alloc);
             let bytes = blaze_format::to_bytes(&slab.file, blaze_format::Own(alloc));
             let view = ZirView::read(&bytes).expect("expansion slab round-trip");
             assert_eq!(view.raw_tokens.len(), 6);
@@ -463,7 +461,6 @@ mod tests {
             assert_eq!(outer.mark.of, blaze_tokens::MarkOf::Outer(ContentId([5; 32])));
             assert_eq!(outer.mark.site, site);
             assert!(outer.mark.local_inner);
-            slab.drop_with(alloc);
         }
     }
 }

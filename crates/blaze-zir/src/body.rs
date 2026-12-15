@@ -19,7 +19,8 @@ pub mod super_let;
 mod type_text;
 pub mod view;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::scratch::{Guarded, guard};
 pub use blaze_surface::{Edition, Range};
 pub(crate) use crate::parser_edition;
 pub use self::view::{BodyRange, Columns, Head, TextAt, ZirBody, ZirBodyView, head};
@@ -180,7 +181,7 @@ pub fn cfg_outcome(predicate: &blaze_expand::TokenStream<'_>, cfg: &mut dyn Cfg,
 /// known yet: their ranges, item-relative. Nothing else of the pass is kept.
 #[derive(Debug)]
 pub struct Need<'a> {
-    pub atoms: AVec<'a, Range>,
+    pub atoms: blaze_own::AVec<'a, Range>,
 }
 
 /// Lowers one item's signature from its text (from its first attribute to its last token).
@@ -236,13 +237,14 @@ pub fn lower_signature_in_context_with_scratch<'a, 's, 't>(
     scratch: Alloc<'s>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
     // A text that spells `$crate` is read from its words, `$crate` one of them ([`spelled_words`]).
-    if let Some(w) = spelled_words(text, edition, scratch) {
+    let spelled = with alloc = scratch { spelled_words(text, edition) };
+    if let Some(w) = spelled {
         return lower_signature_words_in_context_with_scratch(text, w.item_words(), edition, context, cfg, alloc, scratch);
     }
     let end = u32::try_from(text.len()).expect("an item of over 4 GiB: ranges are u32 pairs");
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new_outline(pe, text);
-    let (words, ranges) = input_columns(&lexed, pe, scratch);
+    let (words, ranges) = with alloc = scratch { input_columns(&lexed, pe) };
     let output = context.reparser().parse_outline(parser::Tokens::new(&words, true));
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
     feed::feed_input(&mut m, &output, ranges, end);
@@ -252,18 +254,24 @@ pub fn lower_signature_in_context_with_scratch<'a, 's, 't>(
 /// The parser's words of `lexed` (its tokens that are not trivia, then [`parser::Tokens::PAD`]
 /// `EOF` words: [`parser::LexedStr::to_input`]'s) and each word's range in its text, in one
 /// pass ([`parser::LexedStr::each_input_token`]).
-fn input_columns<'a>(lexed: &parser::LexedStr<'_>, pe: parser::Edition, alloc: Alloc<'a>) -> (AVec<'a, u32>, AVec<'a, Range>) {
-    let mut words: AVec<'a, u32> = AVec::with_capacity_in(lexed.len() + parser::Tokens::PAD, alloc);
-    let mut ranges: AVec<'a, Range> = AVec::with_capacity_in(lexed.len(), alloc);
+fn input_columns<'a>(
+    lexed: &parser::LexedStr<'_>, pe: parser::Edition,
+) -> (Guarded<'a, Vec<u32>>, Guarded<'a, Vec<Range>>) using alloc: Alloc<'a> {
+    let mut words = guard(Vec::<u32>::with_capacity(lexed.len() + parser::Tokens::PAD), alloc);
+    let mut ranges = guard(Vec::<Range>::with_capacity(lexed.len()), alloc);
     lexed.each_input_token(pe, &mut parser::Joiner::new(), |word, bytes, joins| {
-        if joins && let Some(last) = words.last_mut() {
-            *last |= parser::JOINT;
+        if joins {
+            if let Some(last) = words.last_mut() {
+                *last |= parser::JOINT;
+            }
         }
-        words.push(word);
-        // The text is under 4 GiB ([`lower_signature`]).
-        ranges.push(Range::new(bytes.start as u32, bytes.end as u32));
+        with alloc = alloc {
+            words.push(word);
+            // The text is under 4 GiB ([`lower_signature`]).
+            ranges.push(Range::new(bytes.start as u32, bytes.end as u32));
+        }
     });
-    words.extend((0..parser::Tokens::PAD).map(|_| parser::Tokens::EOF_WORD));
+    words.extend_from_slice(&[parser::Tokens::EOF_WORD; parser::Tokens::PAD]);
     (words, ranges)
 }
 
@@ -329,13 +337,13 @@ pub fn lower_body_with_extensions<'a, 't>(
 
 /// Owns the parser words and ranges borrowed by the feed for a folded `$crate` item.
 struct SpelledWords<'a> {
-    words: AVec<'a, u32>,
-    ranges: AVec<'a, Range>,
+    parser: blaze_expand::ParserWords<'a>,
+    ranges: Guarded<'a, Vec<Range>>,
 }
 
 impl SpelledWords<'_> {
     fn item_words(&self) -> ItemWords<'_> {
-        ItemWords { words: &self.words, ranges: &self.ranges }
+        ItemWords { words: &self.parser.words, ranges: &self.ranges }
     }
 }
 
@@ -358,7 +366,7 @@ impl SpelledWords<'_> {
 /// then the tokens are made words as an expansion's are (blaze-expand `parser_words`). A text
 /// blaze-expand's lexer refuses (an unterminated literal) is `None` too: the parser's lexer then
 /// reads it, and its error tokens are the parse's, exactly as for any text that does not lex.
-fn spelled_words<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Option<SpelledWords<'a>> {
+fn spelled_words<'a>(text: &str, edition: Edition) -> Option<SpelledWords<'a>> using alloc: Alloc<'a> {
     if !text.contains("$crate") {
         return None;
     }
@@ -370,33 +378,29 @@ fn spelled_words<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Option<S
     }
     let mut folded = blaze_expand::TokenStream::new_in(alloc);
     // Each folded token's bytes in `text`.
-    let mut spans = blaze_own::LinearGuard::new(
-        with alloc = alloc { blaze_own::cap::Vec::with_capacity(tokens.len()) },
-        move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = alloc { v.free() },
-    );
+    let mut spans = guard(Vec::<(u32, u32)>::with_capacity(tokens.len()), alloc);
     let mut i = 0;
     while i < tokens.len() {
         let t = tokens[i];
-        if let blaze_expand::TokenKind::Punct { char: '$', .. } = t.kind
-            && let Some(next) = tokens.get(i + 1)
-            && let blaze_expand::TokenKind::Ident { raw: blaze_expand::Raw::No, spacing } = next.kind
-            && lexed.text_of(next) == "crate"
-            && places[i].1 == places[i + 1].0
-        {
-            folded.push(blaze_expand::TokenKind::Ident { raw: blaze_expand::Raw::No, spacing }, "$crate", t.ctx).ok()?;
-            with alloc = alloc { spans.push((places[i].0, places[i + 1].1)) };
-            i += 2;
-            continue;
+        if let (blaze_expand::TokenKind::Punct { char: '$', .. }, Some(next)) = (t.kind, tokens.get(i + 1)) {
+            if let blaze_expand::TokenKind::Ident { raw: blaze_expand::Raw::No, .. } = next.kind {
+                if lexed.text_of(next) == "crate" && places[i].1 == places[i + 1].0 {
+                    folded.push(next.kind, "$crate", t.ctx).ok()?;
+                    spans.push((places[i].0, places[i + 1].1));
+                    i += 2;
+                    continue;
+                }
+            }
         }
         folded.push(t.kind, lexed.text_of(&t), t.ctx).ok()?;
-        with alloc = alloc { spans.push(places[i]) };
+        spans.push(places[i]);
         i += 1;
     }
     let pw = blaze_expand::parser_words(&folded, alloc);
     let n = pw.words.len().saturating_sub(parser::Tokens::PAD);
     // Word `w`'s range: from the first token that leads to it (a lifetime's `'` makes no word of
     // its own: its name's word starts at the `'`) to the end of the token that made it.
-    let mut ranges: AVec<'a, Range> = AVec::with_capacity_in(n, alloc);
+    let mut ranges = guard(Vec::<Range>::with_capacity(n), alloc);
     let mut pending: Option<u32> = None;
     for (t, &(start, end)) in spans.iter().enumerate() {
         let (at, next) = (pw.word_at[t], pw.word_at[t + 1]);
@@ -413,7 +417,7 @@ fn spelled_words<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Option<S
     if ranges.len() != n {
         return None;
     }
-    Some(SpelledWords { words: pw.words, ranges })
+    Some(SpelledWords { parser: pw, ranges })
 }
 
 /// Lowers one item's body: a fn's block, or a const's or static's value. An item with none
@@ -555,10 +559,11 @@ fn lower_body_text<'a, 't>(
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
     // Only non-expanding bodies with explicit extensions always use the text lexer.
     // Expanding bodies fold `$crate` into a single word marked at `$` even with extensions.
-    if (expand.is_some() || extensions.is_none())
-        && let Some(w) = spelled_words(text, edition, alloc)
-    {
-        return lower_body_from_words(text, w.item_words(), marks, edition, context, cfg, values, expand, alloc);
+    if expand.is_some() || extensions.is_none() {
+        let spelled = with alloc = alloc { spelled_words(text, edition) };
+        if let Some(w) = spelled {
+            return lower_body_from_words(text, w.item_words(), marks, edition, context, cfg, values, expand, alloc);
+        }
     }
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new(pe, text);

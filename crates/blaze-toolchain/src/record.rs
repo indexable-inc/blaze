@@ -30,7 +30,8 @@
 //! are in blaze-unit-graph's order. Two writers of one input write equal bytes (rule 25).
 
 use blaze_pack::Blake3;
-use blaze_own::{AVec, Alloc, AllocFailure};
+use blaze_own::cap::Vec;
+use blaze_own::{AVec, Alloc, AllocFailure, DropWith, LinearGuard};
 
 use crate::ToolchainId;
 use crate::implied::ImplicitSysroot;
@@ -191,13 +192,12 @@ fn u32_of(n: usize) -> Result<u32, RecordRefused> {
 }
 
 /// The strings being gathered, and each text's reference to them.
-struct Strings<'a>(AVec<'a, u8>);
+struct Strings(Vec<u8>);
 
-impl Strings<'_> {
-    fn text(&mut self, s: &str) -> Result<[u8; 8], RecordRefused> {
+impl Strings {
+    fn text(&mut self, s: &str) -> Result<[u8; 8], RecordRefused> using alloc: Alloc<'_> {
         let at = u32_of(self.0.len())?;
-        self.0.try_reserve(s.len()).map_err(RecordRefused::Alloc)?;
-        self.0.extend_from_slice(s.as_bytes());
+        self.0.try_extend_from_slice(s.as_bytes()).map_err(RecordRefused::Alloc)?;
         let mut out = [0u8; 8];
         out[..4].copy_from_slice(&at.to_le_bytes());
         out[4..].copy_from_slice(&u32_of(s.len())?.to_le_bytes());
@@ -217,8 +217,9 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
             return Err(RecordRefused::Form { why: "a target's cfg atoms not sorted, each once" });
         }
     }
-    let mut strings = Strings(AVec::new_in(alloc));
-    let mut body: AVec<'a, u8> = AVec::new_in(alloc);
+    let mut strings = LinearGuard::new(Strings(Vec::new()), move |s: Strings| s.0.drop_with(alloc));
+    let mut text = |s: &str| with alloc = alloc { strings.text(s) };
+    let mut body = AVec::new_in(alloc);
     let fixed = HEADER + crates.len() * CRATE + targets.len() * TARGET + units * UNIT + deps * DEP + features * FEATURE + cfgs * CFG;
     body.try_reserve(fixed).map_err(RecordRefused::Alloc)?;
     body.extend_from_slice(MAGIC);
@@ -229,7 +230,7 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
     body.extend_from_slice(&[0; 4]);
     for c in crates {
         for s in [c.name, c.version, c.edition, c.lib, c.root, c.dir] {
-            body.extend_from_slice(&strings.text(s)?);
+            body.extend_from_slice(&text(s)?);
         }
         body.extend_from_slice(&[c.role.byte(), c.pack_kind, 0, 0, 0, 0, 0, 0]);
         body.extend_from_slice(&c.pack_len.to_le_bytes());
@@ -237,7 +238,7 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
     }
     let (mut first_unit, mut first_cfg) = (0usize, 0usize);
     for t in targets {
-        body.extend_from_slice(&strings.text(t.triple)?);
+        body.extend_from_slice(&text(t.triple)?);
         for n in [first_unit, t.units.len(), first_cfg, t.cfg.len()] {
             body.extend_from_slice(&u32_of(n)?.to_le_bytes());
         }
@@ -251,7 +252,7 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
         }
         body.extend_from_slice(&u.krate.to_le_bytes());
         body.extend_from_slice(&[u.kind.byte(), u8::from(u.for_host), u.sysroot.byte(), 0]);
-        body.extend_from_slice(&strings.text(u.root)?);
+        body.extend_from_slice(&text(u.root)?);
         for n in [first_feature, u.features.len(), first_dep, u.deps.len()] {
             body.extend_from_slice(&u32_of(n)?.to_le_bytes());
         }
@@ -263,27 +264,27 @@ pub fn write<'a>(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<
             if usize::try_from(*unit).expect("unit index fits usize") >= t.units.len() {
                 return Err(RecordRefused::Form { why: "a dependency on no unit of its target" });
             }
-            body.extend_from_slice(&strings.text(name)?);
+            body.extend_from_slice(&text(name)?);
             body.extend_from_slice(&unit.to_le_bytes());
         }
     }
     for feature in all_units().flat_map(|u| u.features.iter()) {
-        body.extend_from_slice(&strings.text(feature)?);
+        body.extend_from_slice(&text(feature)?);
     }
     for (name, value) in targets.iter().flat_map(|t| t.cfg.iter()) {
-        body.extend_from_slice(&strings.text(name)?);
+        body.extend_from_slice(&text(name)?);
         match value {
-            Some(value) => body.extend_from_slice(&strings.text(value)?),
+            Some(value) => body.extend_from_slice(&text(value)?),
             None => {
                 body.extend_from_slice(&NO_VALUE.to_le_bytes());
                 body.extend_from_slice(&[0; 4]);
             }
         }
     }
-    let strings = strings.0;
+    let strings = strings.0.as_slice();
     body[32..36].copy_from_slice(&u32_of(strings.len())?.to_le_bytes());
     body.try_reserve(strings.len() + FOOTER).map_err(RecordRefused::Alloc)?;
-    body.extend_from_slice(&strings);
+    body.extend_from_slice(strings);
     let digest = Blake3::of(&body).0;
     body.extend_from_slice(&digest);
     Ok(body)

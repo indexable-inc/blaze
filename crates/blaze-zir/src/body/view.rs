@@ -91,11 +91,12 @@ impl ZirBody<'_, '_> {
 
 /// The columns while they are written: plain vectors in the lowering's allocator.
 pub struct Columns<'a> {
-    pub(crate) buffers: LinearGuard<(ColumnBuffers, Alloc<'a>), fn((ColumnBuffers, Alloc<'a>))>,
+    pub(crate) buffers: LinearGuard<(ColumnBuffers, Alloc<'a>), for<'b> fn((ColumnBuffers, Alloc<'b>))>,
     pub(crate) langs: u64,
     pub(crate) head: Head,
 }
 
+#[blaze::linear]
 pub(crate) struct ColumnBuffers {
     pub(crate) exprs: cap::Vec<Node>,
     pub(crate) expr_ranges: cap::Vec<Range>,
@@ -126,7 +127,7 @@ pub(crate) struct ColumnBuffers {
 }
 
 impl ColumnBuffers {
-    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+    fn release(#[blaze::consumes] (buffers, alloc): (Self, Alloc<'_>)) {
         let Self {
             exprs,
             expr_ranges,
@@ -215,7 +216,7 @@ impl<'a> Columns<'a> {
             mark_bytes: cap::Vec::new(),
         };
         Columns {
-            buffers: LinearGuard::new((buffers, alloc), ColumnBuffers::release as fn(_)),
+            buffers: LinearGuard::new((buffers, alloc), ColumnBuffers::release as for<'b> fn((ColumnBuffers, Alloc<'b>))),
             langs: 0,
             head: [NONE; HEAD_WORDS],
         }
@@ -407,10 +408,17 @@ impl<'b> ZirBodyView<'b> {
     /// A frozen function definition checks its text up to the opening brace, and a static
     /// definition up to its initializer's equals sign. Consts and declarations check all text.
     pub fn fn_text_prefix(&self, detail: blaze_surface::ItemDetail) -> Result<Option<u32>, TextAt> {
+        use blaze_surface::ItemDetail;
         let delimiter = match detail {
-            blaze_surface::ItemDetail::Fn { .. } => b'{',
-            blaze_surface::ItemDetail::Static { .. } => b'=',
-            _ => return Ok(None),
+            ItemDetail::Fn { .. } => b'{',
+            ItemDetail::Static { .. } => b'=',
+            ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::Trait
+            | ItemDetail::TraitAlias | ItemDetail::Impl | ItemDetail::Const { .. }
+            | ItemDetail::TypeAlias | ItemDetail::Mod { .. } | ItemDetail::Use { .. }
+            | ItemDetail::ExternCrate { .. } | ItemDetail::ExternBlock { .. }
+            | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef | ItemDetail::MacroCall { .. }
+            | ItemDetail::Variant { .. } | ItemDetail::Field { .. } | ItemDetail::Error
+            | ItemDetail::Unhandled { .. } => return Ok(None),
         };
         let Some(end) = self.head_opt(head::FN_TEXT_PREFIX) else {
             return Ok(None);
@@ -582,8 +590,7 @@ impl<'b> ZirBodyView<'b> {
                 if let Expr::Block { scope, .. } = self.expr(eid)? {
                     let br = self.expr_range(eid)?;
                     if let Some(ir) = self.item_relative(br)
-                        && ir.start <= site.start
-                        && site.end <= ir.end
+                        .filter(|ir| ir.start <= site.start && site.end <= ir.end)
                     {
                         let len = ir.end.saturating_sub(ir.start);
                         if best.is_none_or(|(b, _)| len < b) {

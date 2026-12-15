@@ -17,7 +17,8 @@
 #![blaze::sans_io]
 
 use blaze_int::{Int, idx};
-use blaze_own::{Arena, FrameVec, planted::Planted};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, Arena, DropWith, LinearGuard, planted::Planted};
 
 use crate::bdd::{Bdd, Cond, PlantedBdd, Var};
 use crate::error::{CondError, ImportError};
@@ -36,19 +37,19 @@ pub fn export<'a>(
     bdd: &mut PlantedBdd<'a, impl Planted<CondPlant>>,
     space: &Space<'_>,
     cond: Cond,
-    out: &mut FrameVec<'a, u8>,
-) -> Result<(), CondError> {
+    out: &mut CompactVec<u8>,
+) -> Result<(), CondError> using alloc: Alloc<'_> {
     out.clear();
     bdd.post_order(arena, cond)?;
     let rows = bdd.order.len();
-    out.try_reserve_exact(&arena, HEADER + rows * ROW)?;
-    out.try_extend_from_slice(&arena, &bdd.slot_ref(cond).to_le_bytes())?;
-    out.try_extend_from_slice(&arena, &rows.narrow_or_stop::<u32>().to_le_bytes())?;
+    out.try_reserve_exact(HEADER + rows * ROW)?;
+    out.try_extend_from_slice(&bdd.slot_ref(cond).to_le_bytes())?;
+    out.try_extend_from_slice(&rows.narrow_or_stop::<u32>().to_le_bytes())?;
     for &n in bdd.order.iter() {
         let (var, low, high) = bdd.node_of(n);
-        out.try_extend_from_slice(&arena, &space.key(Var::new(var)).0.to_le_bytes())?;
-        out.try_extend_from_slice(&arena, &bdd.slot_ref(low).to_le_bytes())?;
-        out.try_extend_from_slice(&arena, &bdd.slot_ref(high).to_le_bytes())?;
+        out.try_extend_from_slice(&space.key(Var::new(var)).0.to_le_bytes())?;
+        out.try_extend_from_slice(&bdd.slot_ref(low).to_le_bytes())?;
+        out.try_extend_from_slice(&bdd.slot_ref(high).to_le_bytes())?;
     }
     Ok(())
 }
@@ -84,8 +85,12 @@ pub fn import<'a>(
     let Ok(rows32) = u32::try_from(rows) else { return Err(ImportError::Length { len }) };
     // Each row's condition and variable; index 0 is the constant.
     // Sized for every row: the pushes below never grow it.
-    let mut made: FrameVec<'a, (Cond, u16)> = FrameVec::try_with_capacity_in(&arena, rows + 1).map_err(CondError::from)?;
-    made.push(&arena, (Cond::TRUE, u16::MAX));
+    let alloc = arena.alloc();
+    let mut made = LinearGuard::new(
+        with alloc = alloc { CompactVec::<(Cond, u16)>::try_with_capacity(rows + 1).map_err(CondError::from)? },
+        move |v: CompactVec<(Cond, u16)>| v.drop_with(alloc),
+    );
+    with alloc = alloc { made.push((Cond::TRUE, u16::MAX)) };
     for i in 1..=rows32 {
         let at = HEADER + idx(i - 1) * ROW;
         let key = u64_at(bytes, at);
@@ -109,7 +114,7 @@ pub fn import<'a>(
         }
         let lo = if low & 1 == 1 { lc.not() } else { lc };
         let node = bdd.mk(arena, var.index(), lo, hc)?;
-        made.push(&arena, (node, var.index()));
+        with alloc = alloc { made.push((node, var.index())) };
     }
     if root >> 1 > rows32 || (rows32 > 0 && root >> 1 != rows32) {
         return Err(ImportError::NotCanonical { row: rows32 });

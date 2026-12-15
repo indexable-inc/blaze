@@ -1301,12 +1301,14 @@ impl ConstWorld for World {
     }
 
     fn resolve(&self, item: ItemKey, args: List, ground: &mut PortableTys<'_>, _scratch: Alloc<'_>) -> Option<(ItemKey, List)> {
-        if let Ok(list) = ground.view().list(args)
-            && let Some(&first) = list.first()
-            && let Ok(PNode::Adt(adt, _)) = ground.view().node(first)
-            && let Some(&(_, _, impl_fn)) = self.resolves.iter().find(|&&(tr_fn, a, _)| tr_fn == item && a == adt)
-        {
-            return Some((impl_fn, List::EMPTY));
+        if let Ok(list) = ground.view().list(args) {
+            if let Some(&first) = list.first() {
+                if let Ok(PNode::Adt(adt, _)) = ground.view().node(first) {
+                    if let Some(&(_, _, impl_fn)) = self.resolves.iter().find(|&&(tr_fn, a, _)| tr_fn == item && a == adt) {
+                        return Some((impl_fn, List::EMPTY));
+                    }
+                }
+            }
         }
         Some((item, args))
     }

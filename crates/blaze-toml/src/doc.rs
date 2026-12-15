@@ -9,7 +9,8 @@
 
 use core::{alloc::Allocator, fmt, ops::Range};
 
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec};
+use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 /// No node: the end of a chain.
@@ -203,8 +204,8 @@ impl fmt::Display for Datetime {
 pub struct Document<'t, 'id> {
     pub(crate) text: &'t str,
     pub(crate) nodes: Nodes<'id>,
-    pub(crate) arena: UnmanagedString<'id>,
-    pub(crate) datetimes: UnmanagedVec<'id, Datetime>,
+    pub(crate) arena: CompactString,
+    pub(crate) datetimes: CompactVec<Datetime>,
 }
 
 impl<'t, 'id> Document<'t, 'id> {
@@ -231,8 +232,10 @@ impl<'t, 'id> Document<'t, 'id> {
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let Document { text: _, nodes, arena, datetimes } = self;
-        let _datetimes = LinearGuard::new(datetimes, move |v| v.free(alloc));
-        let _arena = LinearGuard::new(arena, move |s| s.free(alloc));
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+        let _datetimes = LinearGuard::new(datetimes, move |v| v.drop_with(handle));
+        let _arena = LinearGuard::new(arena, move |s| s.drop_with(handle));
         nodes.free(alloc);
     }
 

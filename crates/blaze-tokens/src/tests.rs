@@ -140,6 +140,59 @@ fn the_builder_never_frees_in_its_arena() {
     counted.inner().assert_never_freed();
 }
 
+#[test]
+fn rejected_context_does_not_intern_a_lexeme() {
+    let arena = testing::arena();
+    let mut builder = TokensBuilder::new();
+    let mut token = NewToken {
+        word: ident(),
+        lexeme: Some("rejected"),
+        joined: false,
+        ctx: Ctx::of_node(0),
+        origin: Origin::Input(0),
+    };
+    assert_eq!(builder.push(arena, token), Err(crate::BuildError::Context { token: 0 }));
+    token.ctx = Ctx::root(Edition::E2021);
+    token.lexeme = Some("accepted");
+    assert_eq!(builder.push(arena, token), Ok(0));
+    let record = builder.finish(arena).unwrap();
+    let tokens = Tokens::open(record).unwrap();
+    assert_eq!(tokens.lexeme_count(), 1);
+    assert_eq!(tokens.lexeme(0), Some("accepted"));
+}
+
+#[test]
+fn columns_can_grow_in_a_different_live_arena() {
+    let left = Inline::<{ 1 << 16 }>::new();
+    let right = Inline::<{ 1 << 16 }>::new();
+    let a = Erased::new(testing::CountingBump::new(&left));
+    let b = Erased::new(testing::CountingBump::new(&right));
+    let output = testing::TestArena::new(testing::TestArenaOpts { .. });
+    let mut builder = TokensBuilder::new();
+    // Doubling crosses alternately at indices congruent to 1 and 2 modulo 3.
+    for i in 0..260 {
+        let arena = if i % 3 == 1 { a.arena() } else { b.arena() };
+        let token = NewToken {
+            word: ident(),
+            lexeme: Some("key"),
+            joined: i % 2 == 0,
+            ctx: Ctx::root(Edition::E2021),
+            origin: Origin::Input(i),
+        };
+        assert_eq!(builder.push(arena, token).unwrap(), i);
+    }
+    let record = builder.finish(output.arena()).unwrap();
+    let tokens = Tokens::open(record).unwrap();
+    assert_eq!(tokens.len(), 260);
+    for i in 0..tokens.len() {
+        assert_eq!(tokens.origin(i), Origin::Input(u32::try_from(i).unwrap()));
+        assert_eq!(tokens.is_joined(i), i % 2 == 0);
+        assert_eq!(tokens.lexeme(i), Some("key"));
+    }
+    a.inner().assert_never_freed();
+    b.inner().assert_never_freed();
+}
+
 /// Every column of every token reads back as it was pushed: word, kind, joined, lexeme (and
 /// its first-seen number), text, context, mark, edition and origin, the groups, and a slice's
 /// view of all of them. Prints `test tests::every_column_round_trips ... ok`.

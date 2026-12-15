@@ -13,7 +13,7 @@ mod solver;
 #[cfg(test)]
 mod solver_tests;
 
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
+use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap::Soa};
 use core::alloc::Allocator;
 
 #[cfg(test)]
@@ -116,9 +116,7 @@ fn has_empty_field_mask<A: Allocator>(flow: &Flow<A>, p: Place) -> bool {
     let mut cur = p;
     loop {
         let row = flow.place(cur);
-        if let Some(Proj::Fields(m)) = row.proj
-            && flow.field_mask(m).is_empty()
-        {
+        if matches!(row.proj, Some(Proj::Fields(m)) if flow.field_mask(m).is_empty()) {
             return true;
         }
         let Some(parent) = row.parent else { return false };
@@ -889,12 +887,12 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
     // An edge to a block still on the DFS stack establishes a cycle.
     // Smallest `post_rank` is backward topological order; `(nb - 1) - post_rank` is forward RPO.
     // Single SoA slab holds `(postorder, post_rank, visited)` for all `nb` blocks.
-    with_brand(|brand| -> Result<Facts<A>, Bound> {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    let erased = Erased::new(alloc);
+    let cap = erased.handle();
     let eb = flow.stmt_block[flow.entry().index()].index();
     let mut block_order = LinearGuard::new(
-        UnmanagedSoa::<(u32, u32, u8)>::from_elem_in(&balloc, (0u32, 0u32, 0u8), nb),
-        move |s| s.free(&balloc),
+        with alloc = cap { Soa::from_elem((0u32, 0u32, 0u8), nb) },
+        move |s| s.drop_with(cap),
     );
     let mut cyclic = false;
     {
@@ -958,8 +956,8 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
     if o > 0 {
         // Single SoA slab for per-local mapping columns: `(local_to_ol, local_to_dl, has_drop_origin)`.
         let mut local_state = LinearGuard::new(
-            UnmanagedSoa::<(u32, u32, u8)>::from_elem_in(&balloc, (u32::MAX, u32::MAX, 0u8), locals),
-            move |s| s.free(&balloc),
+            with alloc = cap { Soa::from_elem((u32::MAX, u32::MAX, 0u8), locals) },
+            move |s| s.drop_with(cap),
         );
         let (local_to_ol, local_to_dl, has_drop_origin) = local_state.columns_mut();
         // Project liveness to only locals whose types mention at least one origin.
@@ -1743,7 +1741,6 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
         }
     }
     Ok(Facts { live, active, liveness_squaring_steps, activation_squaring_steps, init })
-    })
 }
 
 #[cfg(test)]
@@ -2298,8 +2295,8 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
     if o == 0 {
         return Ok(TierOne::Accepted);
     }
-    with_brand(|brand| -> Result<TierOne, Bound> {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    let erased = Erased::new(alloc);
+    let cap = erased.handle();
     let mut outgoing: Option<Csr<Origin, A>> = None;
 
     if nl > 0 {
@@ -2373,8 +2370,8 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
             // that set once in `O(O + E)` without allocating `O × L` matrices.
             // Single SoA slab holds `(visit_epoch, dead_at, reaches_placeholder)` for all `o` origins.
             let mut origin_state = LinearGuard::new(
-                UnmanagedSoa::<(u64, u32, u8)>::from_elem_in(&balloc, (0u64, u32::MAX, 0u8), o),
-                move |s| s.free(&balloc),
+                with alloc = cap { Soa::from_elem((0u64, u32::MAX, 0u8), o) },
+                move |s| s.drop_with(cap),
             );
             let (visit_epoch, dead_at, reaches_placeholder) = origin_state.columns_mut();
             let mut dfs_stack = Vec::new_in(alloc);
@@ -2615,8 +2612,8 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                 Csr::from_iter(o, flow.known.iter().map(|&(a, b)| (a.index(), b)), alloc)
             });
             let mut ph_seen = LinearGuard::new(
-                UnmanagedSoa::<(u32, u32)>::from_elem_in(&balloc, (u32::MAX, u32::MAX), o),
-                move |s| s.free(&balloc),
+                with alloc = cap { Soa::from_elem((u32::MAX, u32::MAX), o) },
+                move |s| s.drop_with(cap),
             );
             let (seen_reach, seen_known) = ph_seen.columns_mut();
             let mut stack = Vec::with_capacity_in(o, alloc);
@@ -2664,7 +2661,6 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
         }
     }
     Ok(TierOne::Accepted)
-    })
 }
 
 /// Location-sensitive loan and placeholder findings, in diagnostic order.

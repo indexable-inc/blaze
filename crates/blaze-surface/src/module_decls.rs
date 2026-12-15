@@ -155,13 +155,6 @@ impl<'b, N: PartialEq> PartialEq<DeclsBuilder<'b, N>> for DeclsBuilder<'_, N> {
                 _ => false,
             }
         }
-        fn macro_use_eq<N: PartialEq>(a: &MacroUse<AVec<'_, N>>, b: &MacroUse<AVec<'_, N>>) -> bool {
-            match (a, b) {
-                (MacroUse::None, MacroUse::None) | (MacroUse::All, MacroUse::All) => true,
-                (MacroUse::Only(x), MacroUse::Only(y)) => x[..] == y[..],
-                _ => false,
-            }
-        }
         same(&self.items, &other.items, |a, b| a.name == b.name && a.ns == b.ns && a.def == b.def && vis(&a.vis, &b.vis))
             && same(&self.mods, &other.mods, |a, b| {
                 a.name == b.name && a.module == b.module && vis(&a.vis, &b.vis) && a.macro_use == b.macro_use && a.pos == b.pos
@@ -171,7 +164,7 @@ impl<'b, N: PartialEq> PartialEq<DeclsBuilder<'b, N>> for DeclsBuilder<'_, N> {
                 a.target == b.target
                     && a.rename == b.rename
                     && vis(&a.vis, &b.vis)
-                    && macro_use_eq(&a.macro_use, &b.macro_use)
+                    && a.macro_use.as_ref().map(|names| names.as_slice()) == b.macro_use.as_ref().map(|names| names.as_slice())
                     && a.pos == b.pos
             })
             && self.macro_rules[..] == other.macro_rules[..]
@@ -501,7 +494,7 @@ impl<'a, 'b> DeclsBuilder<'b, &'a str> {
     /// The working form of a [`ModuleDecls`] record, its names borrowed from the record, in
     /// `alloc`: equal to the builder that wrote it.
     pub fn from(view: &ModuleDeclsView<'a>, alloc: Alloc<'b>) -> DeclsBuilder<'b, &'a str> {
-        let path = |p: PathView<'a>| p.to_path_in(alloc);
+        let path = |p: PathView<'a>| with alloc = alloc { p.to_path() };
         let mut out = DeclsBuilder::new_in(alloc);
         out.items.extend(view.items().map(|it| DeclaredItem { name: it.name, ns: it.ns, def: it.def, vis: it.vis.map(path) }));
         out.mods.extend(view.mods().map(|m| ChildModDecl {
@@ -516,7 +509,7 @@ impl<'a, 'b> DeclsBuilder<'b, &'a str> {
             target: ec.target,
             rename: ec.rename,
             vis: ec.vis.map(path),
-            macro_use: ec.macro_use.map(|list| list.to_vec_in(alloc)),
+            macro_use: ec.macro_use.map(|list| AVec::from_iter_in(list.iter(), alloc)),
             pos: ec.pos,
         }));
         out.macro_rules.extend(view.macro_rules());

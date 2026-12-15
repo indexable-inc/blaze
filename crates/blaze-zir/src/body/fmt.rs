@@ -32,12 +32,13 @@ pub(crate) fn string_contents(text: &str) -> Option<(usize, usize)> {
 /// (rustc_builtin_macros format.rs, `rustc_parse_format::Parser`) and maps it back to the
 /// snippet only for spans. So `\u{e9}` is one char, and `\x7b` is a brace.
 pub(crate) struct TemplateValue<'a> {
-    buffers: LinearGuard<(TemplateBuffers, Alloc<'a>), fn((TemplateBuffers, Alloc<'a>))>,
+    buffers: LinearGuard<(TemplateBuffers, Alloc<'a>), for<'b> fn((TemplateBuffers, Alloc<'b>))>,
     /// The first escape the literal's rules refuse, by its range in the contents (its value
     /// is left out of `value`).
     pub(crate) bad: Option<core::ops::Range<usize>>,
 }
 
+#[blaze::linear]
 struct TemplateBuffers {
     value: cap::String,
     /// `src[k]`: the source offset of value byte `k`, with the contents' length at the end.
@@ -45,7 +46,7 @@ struct TemplateBuffers {
 }
 
 impl TemplateBuffers {
-    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+    fn release(#[blaze::consumes] (buffers, alloc): (Self, Alloc<'_>)) {
         let Self { value, src } = buffers;
         value.drop_with(alloc);
         src.drop_with(alloc);
@@ -57,7 +58,7 @@ impl TemplateBuffers {
 pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Alloc<'a>) -> TemplateValue<'a> {
     let mut buffers = LinearGuard::new(
         (TemplateBuffers { value: cap::String::new(), src: cap::Vec::new() }, alloc),
-        TemplateBuffers::release as fn(_),
+        TemplateBuffers::release as for<'b> fn((TemplateBuffers, Alloc<'b>)),
     );
     let mut bad = None;
     let mut each = |r: core::ops::Range<usize>, c: Result<char, parser::unescape::EscapeError>| match c {
@@ -197,11 +198,11 @@ impl Machine<'_, '_, '_, '_> {
             let Some(head) = non_trivia(&lexed, comma + 1) else { break };
             let mut name = None;
             let mut expr_at = head;
-            if lexed.kind(head) == SyntaxKind::IDENT
-                && let Some(eq) = non_trivia(&lexed, head + 1)
-                && lexed.kind(eq) == SyntaxKind::EQ
-                && (eq + 1 >= lexed.len() || lexed.kind(eq + 1) != SyntaxKind::EQ)
-                && let Some(e) = non_trivia(&lexed, eq + 1)
+            if let Some(e) = (lexed.kind(head) == SyntaxKind::IDENT)
+                .then(|| non_trivia(&lexed, head + 1)).flatten()
+                .filter(|&eq| lexed.kind(eq) == SyntaxKind::EQ
+                    && (eq + 1 >= lexed.len() || lexed.kind(eq + 1) != SyntaxKind::EQ))
+                .and_then(|eq| non_trivia(&lexed, eq + 1))
             {
                 let nr = Range::new(rest.start + idx(lexed.text_start(head)), rest.start + idx(lexed.text_start(head) + lexed.text_len(head)));
                 name = Some(self.name(nr));
@@ -721,15 +722,10 @@ pub fn fmt_spec(spec: &str) -> Option<Spec<'_>> {
     } else {
         s.chars().next().map(|c| &s[c.len_utf8()..])
     };
-    if let Some(after) = after_fill
-        && let Some(a) = after.chars().next()
-        && align(a)
-    {
-        s = &after[a.len_utf8()..];
-    } else if let Some(a) = s.chars().next()
-        && align(a)
-    {
-        s = &s[a.len_utf8()..];
+    if let Some(after) = after_fill.and_then(|rest| rest.strip_prefix(align)) {
+        s = after;
+    } else if let Some(rest) = s.strip_prefix(align) {
+        s = rest;
     }
     s = s.strip_prefix(['+', '-']).unwrap_or(s);
     s = s.strip_prefix('#').unwrap_or(s);

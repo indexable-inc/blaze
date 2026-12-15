@@ -8,7 +8,7 @@
 //! The result of dereferencing an expression with type `Box<T>` ...".
 #![blaze::sans_io]
 
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
+use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap::Soa};
 use core::alloc::Allocator;
 
 use crate::bits::{self, BitWorklist, BlockBits};
@@ -176,10 +176,10 @@ impl<A: Allocator + Copy> OutTargets<A> {
         for row in flow.stmts.iter() {
             if let StmtKind::Assign { dest, value: Value::Borrow { kind: BorrowKind::Out, place, .. } } = row.kind {
                 let drow = flow.place(dest);
-                if drow.parent.is_none()
-                    && let Some(slot) = targets.get_mut(drow.local.index())
-                {
-                    merge(slot, place);
+                if drow.parent.is_none() {
+                    if let Some(slot) = targets.get_mut(drow.local.index()) {
+                        merge(slot, place);
+                    }
                 }
             }
         }
@@ -192,13 +192,11 @@ impl<A: Allocator + Copy> OutTargets<A> {
                     let (drow, srow) = (flow.place(dest), flow.place(src));
                     if drow.parent.is_none() && srow.parent.is_none() {
                         let st = targets.get(srow.local.index()).copied().unwrap_or(OUT_NONE);
-                        if st < OUT_AMBIG
-                            && let Some(slot) = targets.get_mut(drow.local.index())
-                        {
-                            let prev = *slot;
-                            merge(slot, Place(st));
-                            if *slot != prev {
-                                changed = true;
+                        if st < OUT_AMBIG {
+                            if let Some(slot) = targets.get_mut(drow.local.index()) {
+                                let prev = *slot;
+                                merge(slot, Place(st));
+                                changed |= *slot != prev;
                             }
                         }
                     }
@@ -543,12 +541,7 @@ impl<A: Allocator> Inits<A> {
                         }
                         let mut moved = false;
                         for_each_operand(flow, value, |o| {
-                            if !moved
-                                && let Operand::Move(mp) = o
-                                && self.subtrees.is_prefix(mp, q)
-                            {
-                                moved = true;
-                            }
+                            moved = moved || matches!(o, Operand::Move(mp) if self.subtrees.is_prefix(mp, q));
                         });
                         if moved {
                             return (false, true);
@@ -559,16 +552,13 @@ impl<A: Allocator> Inits<A> {
                             return (true, false);
                         }
                         for &o in flow.ops(args) {
-                            if let Some(target) = self.out_targets.for_operand(flow, o)
-                                && self.subtrees.is_prefix(target, q)
-                            {
+                            let target = self.out_targets.for_operand(flow, o);
+                            if target.is_some_and(|p| self.subtrees.is_prefix(p, q)) {
                                 return (true, false);
                             }
                         }
                         for &o in flow.ops(args) {
-                            if let Operand::Move(mp) = o
-                                && self.subtrees.is_prefix(mp, q)
-                            {
+                            if matches!(o, Operand::Move(mp) if self.subtrees.is_prefix(mp, q)) {
                                 return (false, true);
                             }
                         }
@@ -887,11 +877,11 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     // Compute RPO of basic blocks reachable from `eb` via iterative DFS before allocating any
     // dataflow bitsets.
     // Single SoA slab holds `(rpo_buf, rank, seen)` for all `nb` blocks.
-    with_brand(|brand| -> Result<Inits<A>, Bound> {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    let erased = Erased::new(alloc);
+    let cap = erased.handle();
     let mut block_rpo = LinearGuard::new(
-        UnmanagedSoa::<(u32, u32, u8)>::from_elem_in(&balloc, (0u32, u32::MAX, 0u8), nb),
-        move |s| s.free(&balloc),
+        with alloc = cap { Soa::from_elem((0u32, u32::MAX, 0u8), nb) },
+        move |s| s.drop_with(cap),
     );
     let (rpo_buf, rank, seen) = block_rpo.columns_mut();
     let mut k = 0usize;
@@ -964,12 +954,12 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         let range = flow.blocks[blk.index()];
         for s in range.start..range.end {
             let stmt = Stmt(s);
-            if !has_origin_words.is_empty()
-                && let StmtKind::Drop(p) = flow.stmt(stmt).kind
-            {
-                let li = flow.place(p).local.index();
-                if li < locals && bits::test(&has_origin_words, li) {
-                    local_obs_block[li] = OBS_MULTI;
+            if !has_origin_words.is_empty() {
+                if let StmtKind::Drop(p) = flow.stmt(stmt).kind {
+                    let li = flow.place(p).local.index();
+                    if li < locals && bits::test(&has_origin_words, li) {
+                        local_obs_block[li] = OBS_MULTI;
+                    }
                 }
             }
             for_each_observed_local(flow, stmt, |l| {
@@ -1092,8 +1082,8 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         drop(touched);
         let w = alt.words();
         let mut cur = LinearGuard::new(
-            UnmanagedSoa::<(u64, u64)>::from_elem_in(&balloc, (0u64, 0u64), w),
-            move |s| s.free(&balloc),
+            with alloc = cap { Soa::from_elem((0u64, 0u64), w) },
+            move |s| s.drop_with(cap),
         );
         let (cur_alt, cur_killed) = cur.columns_mut();
         while let Some(r) = worklist.pop_min() {
@@ -1293,7 +1283,6 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         }
     }
     Ok(Inits { alt, killed, place_slot, reached, in_cycle, eb_blk, subtrees, local_mods, out_targets })
-    })
 }
 
 #[inline]
@@ -1496,11 +1485,10 @@ fn check_stmt<A: Allocator>(
     let dest = match flow.stmt(stmt).kind {
         StmtKind::Assign { dest, value } => {
             for_each_operand(flow, value, |o| operand(o, &mut found));
-            if let Value::Borrow { kind, place, .. } = value
-                && kind != BorrowKind::Out
-                && maybe_uninit_at(flow, st, blk, stmt, place)
-            {
-                found(place, MoveFindingKind::UseOfMoved);
+            if let Value::Borrow { kind, place, .. } = value {
+                if kind != BorrowKind::Out && maybe_uninit_at(flow, st, blk, stmt, place) {
+                    found(place, MoveFindingKind::UseOfMoved);
+                }
             }
             Some(dest)
         }

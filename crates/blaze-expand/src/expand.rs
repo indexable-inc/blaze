@@ -67,14 +67,10 @@ pub fn expand_prepared<'a>(
     if def.body().has_own_marks() {
         return Err(ExpandError::Unsealed { stream: Stream::Def });
     }
-    if let Some(params) = def.params()
-        && params.has_own_marks()
-    {
+    if def.params().is_some_and(|params| params.has_own_marks()) {
         return Err(ExpandError::Unsealed { stream: Stream::Params });
     }
-    if let Some(shape) = def.kind().shape()
-        && shape != call.shape()
-    {
+    if let Some(shape) = def.kind().shape().filter(|shape| shape != &call.shape()) {
         // Stream errors take precedence even when no matcher will run.
         call.check()?;
         return Err(ExpandError::WrongCallKind { def: shape, call: call.shape() });
@@ -89,8 +85,8 @@ pub fn expand_prepared<'a>(
             rules::expand(prepared.rules_program(), &mut out)?;
         }
         MacroKind::BuiltinFn(which) => {
-            if let builtin::Step::Needs(calls) = builtin::expand(which, &mut out, cx)? {
-                return Ok(Expanded::NeedsExpanded(calls));
+            if let builtin::Step::Needs = builtin::expand(which, &mut out, cx)? {
+                return Ok(Expanded::NeedsExpanded(out.exp.nested));
             }
         }
         MacroKind::BuiltinDerive(which) => derive::expand(which, &mut out)?,
@@ -379,7 +375,8 @@ impl<'a> Out<'_, 'a> {
             self.exp.holes.clear();
             return Ok(Expanded::Expansion(self.exp));
         }
-        let mut calls = nested::find_calls(&self.exp.tokens, self.alloc)?;
+        let calls = &mut self.exp.nested;
+        nested::visit_calls(&self.exp.tokens, |call| calls.push(call));
         if self.def.at().local_inner == LocalInner::Yes {
             for call in calls.iter_mut() {
                 let single = call.path.end - call.path.start == 1;
@@ -389,7 +386,6 @@ impl<'a> Out<'_, 'a> {
                 }
             }
         }
-        self.exp.nested = calls;
         Ok(Expanded::Expansion(self.exp))
     }
 }

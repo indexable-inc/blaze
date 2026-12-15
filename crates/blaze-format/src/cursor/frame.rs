@@ -1,4 +1,4 @@
-//! [`Put`] for arena bytes: `blaze_own::FrameBytes`, a `FrameVec<'a, u8>` lent with its arena
+//! [`Put`] for [`blaze_own::FrameBytes`], a byte buffer lent with its arena
 //! for one call (`bytes.sink(&arena)`). The same bytes as own.rs's impl for `Vec<u8, A>`, field
 //! for field, so a writer moves from a stored-allocator buffer to an arena one by changing the
 //! buffer alone. A write the arena refuses panics, naming the arena.

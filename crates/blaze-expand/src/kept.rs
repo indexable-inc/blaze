@@ -138,15 +138,18 @@ impl<'a> Asked<'a> {
     pub fn push(&mut self, name: &str, value: Option<&str>, answer: bool) -> Result<(), KeptError> {
         let name_len = u16::try_from(name.len()).map_err(|_| KeptError::AtomTooLong)?;
         let value_len = u16::try_from(value.map_or(0, str::len)).map_err(|_| KeptError::AtomTooLong)?;
-        self.count = self.count.checked_add(1).ok_or(KeptError::TooLarge)?;
+        let count = self.count.checked_add(1).ok_or(KeptError::TooLarge)?;
         with alloc = self.bytes.1 {
             let bytes = &mut self.bytes.0;
+            bytes.try_reserve(ATOM_HEAD + usize::from(name_len) + usize::from(value_len))
+                .map_err(|_| KeptError::OutOfMemory)?;
             bytes.extend_from_slice(&[u8::from(answer), u8::from(value.is_some())]);
             bytes.extend_from_slice(&name_len.to_le_bytes());
             bytes.extend_from_slice(&value_len.to_le_bytes());
             bytes.extend_from_slice(name.as_bytes());
             bytes.extend_from_slice(value.unwrap_or("").as_bytes());
         }
+        self.count = count;
         Ok(())
     }
 
@@ -157,6 +160,28 @@ impl<'a> Asked<'a> {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
+}
+
+#[cfg(test)]
+#[test]
+fn asked_growth_failure_preserves_the_previous_atoms() {
+    use blaze_own::{Erased, testing::{Counting, FailAt, heap}};
+
+    let counting = Counting::new(heap().alloc());
+    let fail = FailAt::never(&counting);
+    let storage = Erased::new(&fail);
+    {
+        let mut asked = Asked::new_in(storage.handle());
+        asked.push("a", None, true).expect("first atom");
+        let before = asked.bytes.0.len();
+        fail.fail_at(fail.seen());
+        let name = "a longer name that forces a growth beyond the initial allocation";
+        assert!(matches!(asked.push(name, Some("value"), false), Err(KeptError::OutOfMemory)));
+        assert_eq!((asked.len(), asked.bytes.0.len()), (1, before));
+        asked.push(name, Some("value"), false).expect("retry");
+        assert!(AskedIter::checked(&asked.bytes.0, asked.len()).is_ok());
+    }
+    counting.assert_empty();
 }
 
 /// One asked atom read back.
@@ -302,29 +327,30 @@ impl<'e> KeptEntry<'e> {
 /// ([`crate::SourceIndexes::of`]`(def, call, alloc).maps()`). Equal values give equal bytes. No
 /// record root is built: the set keeps columns.
 pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansion<'_>, maps: &OriginMaps<'_>) -> Result<AVec<'b, u8>, KeptError> {
-    // The columns and the entry's buffer stay general (`write_columns`, `AVec`).
     let alloc = arena.alloc();
-    let columns = expansion.write_columns(alloc);
+    let columns = with alloc = alloc {
+        expansion.write_columns()
+    };
     let tokens = expansion.token_record(arena, maps).map_err(|error| KeptError::TokenRecord { error })?;
     let asked_len = u32::try_from(asked.bytes.0.len()).map_err(|_| KeptError::TooLarge)?;
     let tokens_len = u32::try_from(tokens.len()).map_err(|_| KeptError::TooLarge)?;
     let mut end = ENTRY_HEAD + asked.bytes.0.len() + COLUMNS * 4 + 4;
     for column in &columns {
-        end = end.checked_add(column.len()).ok_or(KeptError::TooLarge)?;
+        end = end.checked_add(column.0.len()).ok_or(KeptError::TooLarge)?;
     }
     let tokens_at = end.checked_next_multiple_of(TOKENS_ALIGN).ok_or(KeptError::TooLarge)?;
     let total = tokens_at.checked_add(tokens.len()).ok_or(KeptError::TooLarge)?;
-    let mut out: AVec<'b, u8> = Vec::try_with_capacity_in(total, alloc).map_err(|_| KeptError::OutOfMemory)?;
+    let mut out = Vec::try_with_capacity_in(total, alloc).map_err(|_| KeptError::OutOfMemory)?;
     out.extend_from_slice(&asked.count.to_le_bytes());
     out.extend_from_slice(&asked_len.to_le_bytes());
     out.extend_from_slice(&asked.bytes.0);
     for column in &columns {
-        let len = u32::try_from(column.len()).map_err(|_| KeptError::TooLarge)?;
+        let len = u32::try_from(column.0.len()).map_err(|_| KeptError::TooLarge)?;
         out.extend_from_slice(&len.to_le_bytes());
     }
     out.extend_from_slice(&tokens_len.to_le_bytes());
     for column in &columns {
-        out.extend_from_slice(column);
+        out.extend_from_slice(&column.0);
     }
     out.resize(tokens_at, 0);
     out.extend_from_slice(tokens);

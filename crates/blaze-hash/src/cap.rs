@@ -721,7 +721,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         match self.slot_for(hash, &key) {
             Ok(Ok(index)) => {
                 let slot = self.slot_entry_mut(index);
-                Ok(Some(mem::replace(&mut slot.1, value)))
+                Ok(Some(blaze_own::replace_linear(&mut slot.1, value)))
             }
             Ok(Err(at)) => {
                 self.put(at, hash, (key, value));
@@ -939,7 +939,7 @@ impl<'a, K, V, S> OccupiedEntry<'a, K, V, S> {
 
     #[inline]
     pub fn insert(&mut self, value: V) -> V {
-        mem::replace(&mut self.map.slot_entry_mut(self.index).1, value)
+        blaze_own::replace_linear(&mut self.map.slot_entry_mut(self.index).1, value)
     }
 
     #[inline]
@@ -1887,7 +1887,7 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
     {
         let (hash, at) = self.find_entry(&key);
         if let Some(at) = at {
-            return Ok((at, Some(mem::replace(&mut self.entries[at].value, value))));
+            return Ok((at, Some(blaze_own::replace_linear(&mut self.entries[at].value, value))));
         }
         if let Err(why) = self.try_reserve(1) {
             return Err(Refused { value: (key, value), why });

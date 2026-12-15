@@ -63,8 +63,8 @@ pub fn detect_blaze_extensions(text: &str) -> Extensions {
         };
         if let Some(inner) = after.get(..end) {
             let trimmed = inner.trim();
-            if let Some(after_blaze) = trimmed.strip_prefix("blaze")
-                && let Some(after_colons) = after_blaze.trim_start().strip_prefix("::")
+            if let Some(after_colons) = trimmed.strip_prefix("blaze")
+                .and_then(|rest| rest.trim_start().strip_prefix("::"))
             {
                 let rest_attr = after_colons.trim();
                 match rest_attr {
@@ -76,11 +76,11 @@ pub fn detect_blaze_extensions(text: &str) -> Extensions {
                     "schedule" => ext = ext.with(Extensions::SCHEDULE),
                     "enum_literals" => ext = ext.with(Extensions::ENUM_LITERALS),
                     _ => {
-                        if let Some(after_edition) = rest_attr.strip_prefix("edition")
-                            && let Some(rhs) = after_edition.trim_start().strip_prefix('=')
-                            && let Some(ver) =
-                                rhs.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                            && let Some(ed) = parser::BlazeEdition::from_version(ver)
+                        if let Some(ed) = rest_attr.strip_prefix("edition")
+                            .and_then(|rest| rest.trim_start().strip_prefix('='))
+                            .and_then(|rhs| rhs.trim().strip_prefix('"'))
+                            .and_then(|s| s.strip_suffix('"'))
+                            .and_then(parser::BlazeEdition::from_version)
                         {
                             ext = ext.with(ed.default_extensions());
                         }

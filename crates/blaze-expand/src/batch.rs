@@ -2,8 +2,10 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
+use crate::guarded::{GuardedVec, guard};
 use crate::{Call, ExpandCx, ExpandError, Expanded, Prepared, expand_prepared};
 
 /// Evaluate each index exactly once and append its result in index order.
@@ -12,14 +14,14 @@ use crate::{Call, ExpandCx, ExpandError, Expanded, Prepared, expand_prepared};
 /// A driver may use threads only when it can establish that the specific work,
 /// its allocators, and the transfer of its results are safe across workers.
 pub trait BatchPar {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>);
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut Vec<T>) using alloc: Alloc<'_>;
 }
 
 pub struct SerialPar;
 
 impl BatchPar for SerialPar {
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
-        out.extend((0..n).map(f));
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut Vec<T>) using alloc: Alloc<'_> {
+        out.extend_from_iter((0..n).map(f));
     }
 }
 
@@ -34,14 +36,16 @@ pub enum BatchPlant {
     ReverseOutput,
 }
 
+/// Ordered expansion results.
+pub type BatchResults<'a> = GuardedVec<'a, Result<Expanded<'a>, ExpandError>>;
+
 pub fn expand_batch_prepared<'a, C: ExpandCx + Sync, P: BatchPar, A: Fn(usize) -> Alloc<'a> + Sync>(
     calls: &[BatchCall<'_>],
     cx: &C,
     par: &P,
     item_alloc: A,
-    out_alloc: Alloc<'a>,
-) -> AVec<'a, Result<Expanded<'a>, ExpandError>> {
-    expand_batch_prepared_with_plant(calls, cx, par, item_alloc, out_alloc, BatchPlant::None)
+) -> BatchResults<'a> using alloc: Alloc<'a> {
+    expand_batch_prepared_with_plant(calls, cx, par, item_alloc, BatchPlant::None)
 }
 
 pub fn expand_batch_prepared_with_plant<'a, C: ExpandCx + Sync, P: BatchPar, A: Fn(usize) -> Alloc<'a> + Sync>(
@@ -49,18 +53,17 @@ pub fn expand_batch_prepared_with_plant<'a, C: ExpandCx + Sync, P: BatchPar, A: 
     cx: &C,
     par: &P,
     item_alloc: A,
-    out_alloc: Alloc<'a>,
     plant: BatchPlant,
-) -> AVec<'a, Result<Expanded<'a>, ExpandError>> {
-    let mut out = AVec::with_capacity_in(calls.len(), out_alloc);
+) -> BatchResults<'a> using alloc: Alloc<'a> {
+    let mut out = guard(Vec::<Result<Expanded<'a>, ExpandError>>::with_capacity(calls.len()), alloc);
     par.map(calls.len(), |index| {
         let call = &calls[index];
         expand_prepared(call.prepared, call.call, cx, item_alloc(index))
-    }, &mut out);
+    }, &mut out.0);
     if plant == BatchPlant::ReverseOutput {
-        out.reverse();
+        out.0.reverse();
     }
-    out
+    GuardedVec::new(out)
 }
 
 #[cfg(test)]
@@ -89,19 +92,20 @@ mod tests {
     struct Shuffled<'a>(&'a Tape);
 
     impl BatchPar for Shuffled<'_> {
-        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
-            let alloc = blaze_own::testing::heap().alloc();
-            let mut order = AVec::with_capacity_in(n, alloc);
-            order.extend(0..n);
-            let mut slots = AVec::with_capacity_in(n, alloc);
-            slots.extend((0..n).map(|_| None));
+        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut Vec<T>) using alloc: Alloc<'_> {
+            let mut order = guard(Vec::<usize>::with_capacity(n), alloc);
+            order.0.extend_from_iter(0..n);
+            let mut slots = guard(Vec::<Option<T>>::with_capacity(n), alloc);
+            slots.0.extend_from_iter((0..n).map(|_| None));
             for remaining in (1..=n).rev() {
                 let selected = self.0.below(remaining as u64, "next worker index") as usize;
-                order.swap(selected, remaining - 1);
-                let index = order[remaining - 1];
-                slots[index] = Some(f(index));
+                order.0.swap(selected, remaining - 1);
+                let index = order.0[remaining - 1];
+                slots.0[index] = Some(f(index));
             }
-            out.extend(slots.into_iter().map(|slot| slot.expect("every index completes")));
+            for slot in slots.0.iter_mut() {
+                out.push(blaze_own::take_option(slot).expect("every index completes"));
+            }
         }
     }
 
@@ -144,8 +148,12 @@ mod tests {
             _ => Call::derive(&derives.input, derives.facts(&derives.uses[i]), sites[i]),
         });
         let batch: [BatchCall<'_>; 11] = core::array::from_fn(|i| BatchCall { prepared: &prepared[i], call: &calls[i] });
-        let serial = expand_batch_prepared(&batch, &Cx, &SerialPar, |_| blaze_own::testing::heap().alloc(), alloc);
-        let actual = expand_batch_prepared_with_plant(&batch, &Cx, par, |_| blaze_own::testing::heap().alloc(), alloc, plant);
+        let serial = with alloc = alloc {
+            expand_batch_prepared(&batch, &Cx, &SerialPar, |_| blaze_own::testing::heap().alloc())
+        };
+        let actual = with alloc = alloc {
+            expand_batch_prepared_with_plant(&batch, &Cx, par, |_| blaze_own::testing::heap().alloc(), plant)
+        };
         assert!(serial.iter().all(|result| matches!(result, Ok(Expanded::Expansion(exp))
             if !exp.tokens.is_empty() && !exp.diagnostics.iter().any(|diag| diag.is_error()))));
         actual.len() == serial.len() && serial.iter().zip(actual.iter()).all(|(expected, got)| {

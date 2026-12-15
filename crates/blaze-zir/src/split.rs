@@ -16,12 +16,13 @@
 use blaze_ids::{ContentId, Domain};
 use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, TokenKind, skip_body, tokenize};
 use blaze_memchr::simd::try_for_each_newline;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_surface::Range;
 
 pub use blaze_memchr::simd::{common_prefix_len as common_prefix, common_suffix_len as common_suffix};
 
 use crate::parallel::{OutlinePar, SharedResult};
+use crate::scratch::{Guarded, vector};
 
 /// The domain of [`Part::digest`]: a part's bytes, alone.
 pub const PART_DOMAIN: &str = "blaze v2 file part 1";
@@ -120,15 +121,19 @@ pub fn part_digest(bytes: &[u8]) -> ContentId {
 /// has a `;` outside brackets, or a `}` followed by such a token, inside one item. A brace
 /// group with no end (an unclosed `{`) ends the cutting; the rest is one part.
 pub fn split_top_level<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, Range> {
-    let mut parts = Vec::new_in(alloc);
+    let mut parts = AVec::new_in(alloc);
+    serial_ranges(text, |range| parts.push(range));
+    parts
+}
+
+fn serial_ranges(text: &str, mut emit: impl FnMut(Range)) {
     let mut start = 0;
     scan(text, 0, |cut| {
-        parts.push(Range::new(start, cut));
+        emit(Range::new(start, cut));
         start = cut;
         true
     });
-    parts.push(Range::new(start, offset(text.len())));
-    parts
+    emit(Range::new(start, offset(text.len())));
 }
 
 /// [`split_top_level`] with speculative scans scheduled by the caller. The
@@ -137,8 +142,22 @@ pub fn split_top_level_par<'a>(
     text: &str,
     chunks: usize,
     par: &impl OutlinePar,
-    alloc: Alloc<'a>,
-) -> AVec<'a, Range> {
+) -> Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
+    if let Some(cuts) = parallel_cuts(text, chunks, par) {
+        return collect_ranges(&cuts, text.len());
+    }
+    let mut parts = vector::<Range>(alloc);
+    serial_ranges(text, |range| with alloc = alloc { parts.push(range) });
+    parts
+}
+
+/// Reconcile speculative cuts in shared storage. A single chunk uses the
+/// serial scan, which can emit ranges directly into the caller's output.
+pub(crate) fn parallel_cuts<'a>(
+    text: &str,
+    chunks: usize,
+    par: &'a impl OutlinePar,
+) -> Option<Guarded<'a, Vec<u32>>> {
     struct Job<'a> {
         start: u32,
         until: u32,
@@ -147,39 +166,47 @@ pub fn split_top_level_par<'a>(
 
     let end = offset(text.len());
     let shared = par.shared_alloc();
-    let starts = chunk_starts(text, chunks, shared.local());
+    let starts = with alloc = shared.local() { chunk_starts(text, chunks) };
     if starts.len() == 1 {
-        return split_top_level(text, alloc);
+        return None;
     }
-    let mut jobs = Vec::from_iter_in(
-        starts.iter().enumerate().map(|(i, &start)| Job {
+    let mut jobs = vector::<Job<'a>>(shared.local());
+    with alloc = shared.local() {
+        jobs.extend_from_iter(starts.iter().enumerate().map(|(i, &start)| Job {
             start,
             until: starts.get(i + 1).copied().unwrap_or(end),
             scan: None,
-        }),
-        shared.local(),
-    );
-    par.for_each_mut(&mut jobs, |job, _| {
-        let scan = speculate(text, job.start, job.until, shared.local());
+        }));
+    }
+    par.for_each_mut(jobs.as_mut_slice(), |job, _| {
+        let scan = with alloc = shared.local() { speculate(text, job.start, job.until) };
         // SAFETY: the scan owns only offsets and its vector uses the shared allocator.
         job.scan = Some(unsafe { SharedResult::new(scan) });
     });
-    let scans = Vec::from_iter_in(
-        jobs.into_iter().map(|job| job.scan.expect("scan job completed").into_inner()),
-        shared.local(),
-    );
-    join(text, &scans, alloc).0
+    with alloc = shared.local() {
+        let mut scans = vector::<Speculated<'a>>(shared.local());
+        scans.reserve(jobs.len());
+        for job in jobs.iter_mut() {
+            scans.push(blaze_own::take_option(&mut job.scan).expect("scan job completed").into_inner());
+        }
+        Some(join_cuts(text, &scans).0)
+    }
 }
 
-/// The parts from `from` to `to` with cuts `cuts` between.
-fn ranges<'a>(cuts: &[u32], from: u32, to: u32, alloc: Alloc<'a>) -> AVec<'a, Range> {
-    let mut parts: AVec<'a, Range> = Vec::with_capacity_in(cuts.len() + 1, alloc);
-    let mut start = from;
-    for &cut in cuts {
-        parts.push(Range::new(start, cut));
+/// The parts covering the text, including its tail after the last cut.
+pub(crate) fn ranges(cuts: &[u32], len: usize) -> impl Iterator<Item = Range> + '_ {
+    let mut start = 0;
+    cuts.iter().copied().chain(core::iter::once(offset(len))).map(move |cut| {
+        let range = Range::new(start, cut);
         start = cut;
-    }
-    parts.push(Range::new(start, to));
+        range
+    })
+}
+
+fn collect_ranges<'a>(cuts: &[u32], len: usize) -> Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
+    let mut parts = vector::<Range>(alloc);
+    parts.reserve_exact(cuts.len() + 1);
+    parts.extend_from_iter(ranges(cuts, len));
     parts
 }
 
@@ -241,9 +268,7 @@ fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) -> End {
                 }
             };
             pending = still;
-            if let Some(at) = made
-                && !cut(at)
-            {
+            if made.is_some_and(|at| !cut(at)) {
                 return End::Stopped;
             }
             match kind {
@@ -298,7 +323,7 @@ fn is_doc(kind: TokenKind, style: DocStyle) -> bool {
 
 /// What [`resplit`] gives: the parts of the new text, and how much of it was scanned again.
 pub struct Resplit<'a> {
-    pub parts: AVec<'a, Part>,
+    pub parts: Guarded<'a, Vec<Part>>,
     /// The bytes of the new text scanned and digested again: from the start of the last old
     /// part wholly before the first changed byte, to the first cut the scan made in the common
     /// suffix at an old cut (moved by the edit's length), or to the end.
@@ -331,17 +356,16 @@ enum Plant {
 /// # Panics
 ///
 /// When `prev` is not the parts of `prev_text` (they do not cover it in order).
-pub fn resplit<'a>(prev_text: &str, prev: &[Part], text: &str, alloc: Alloc<'a>) -> Resplit<'a> {
-    resplit_in(prev_text, prev, text, alloc, Plant::Clean)
+pub fn resplit<'a>(prev_text: &str, prev: &[Part], text: &str) -> Resplit<'a> using alloc: Alloc<'a> {
+    resplit_in(prev_text, prev, text, Plant::Clean)
 }
 
 fn resplit_in<'a>(
     prev_text: &str,
     prev: &[Part],
     text: &str,
-    alloc: Alloc<'a>,
     plant: Plant,
-) -> Resplit<'a> {
+) -> Resplit<'a> using alloc: Alloc<'a> {
     assert!(
         prev.first().is_some_and(|part| part.range.start == 0)
             && prev.last().is_some_and(|part| wide(part.range.end) == prev_text.len())
@@ -353,7 +377,8 @@ fn resplit_in<'a>(
     let suffix = common_suffix(&old[prefix..], &new[prefix..]);
     let (old_end, new_end) = (offset(old.len() - suffix), offset(new.len() - suffix));
     let prefix = offset(prefix);
-    let mut parts: AVec<'a, Part> = Vec::with_capacity_in(prev.len() + 4, alloc);
+    let mut parts = vector::<Part>(alloc);
+    parts.reserve(prev.len() + 4);
     // The old parts wholly before the first change, but the last of them, are kept.
     let before = prev.partition_point(|part| part.range.end <= prefix);
     let from = match before {
@@ -365,14 +390,16 @@ fn resplit_in<'a>(
     let mut start = from;
     let mut synced = None;
     scan(text, wide(from), |cut| {
-        if cut >= new_end
-            && let Ok(at) =
-                prev.binary_search_by_key(&(old_end + (cut - new_end)), |part| part.range.start)
-        {
-            synced = Some(at);
-            return false;
+        if cut >= new_end {
+            let old_cut = old_end + (cut - new_end);
+            if let Ok(at) = prev.binary_search_by_key(&old_cut, |part| part.range.start) {
+                synced = Some(at);
+                return false;
+            }
         }
-        parts.push(Part { range: Range::new(start, cut), digest: ContentId([0; 32]) });
+        with alloc = alloc {
+            parts.push(Part { range: Range::new(start, cut), digest: ContentId([0; 32]) });
+        }
         start = cut;
         true
     });
@@ -408,10 +435,10 @@ fn resplit_in<'a>(
 /// even share of the text, the first line after it that starts with a byte that is no
 /// whitespace and no closing bracket (where a top-level item starts in formatted code). A wrong
 /// guess costs time, never the answer: [`join`] checks each.
-pub fn chunk_starts<'a>(text: &str, chunks: usize, alloc: Alloc<'a>) -> AVec<'a, u32> {
+pub fn chunk_starts<'a>(text: &str, chunks: usize) -> Guarded<'a, Vec<u32>> using alloc: Alloc<'a> {
     let bytes = text.as_bytes();
     let chunks = chunks.clamp(1, bytes.len().max(1));
-    let mut starts: AVec<'a, u32> = Vec::new_in(alloc);
+    let mut starts = vector::<u32>(alloc);
     starts.push(0);
     for share in 1..chunks {
         let from = bytes.len() / chunks * share;
@@ -442,17 +469,17 @@ pub fn chunk_starts<'a>(text: &str, chunks: usize, alloc: Alloc<'a>) -> AVec<'a,
 /// or past `until`.
 pub struct Speculated<'a> {
     start: u32,
-    cuts: AVec<'a, u32>,
+    cuts: Guarded<'a, Vec<u32>>,
     end: End,
 }
 
 /// The speculative scan of the chunk of `text` from `start` (one of [`chunk_starts`]) to
 /// `until` (the next one, or the text's length): run on any thread, one per chunk, and given to
 /// [`join`] in order.
-pub fn speculate<'a>(text: &str, start: u32, until: u32, alloc: Alloc<'a>) -> Speculated<'a> {
-    let mut cuts: AVec<'a, u32> = Vec::new_in(alloc);
+pub fn speculate<'a>(text: &str, start: u32, until: u32) -> Speculated<'a> using alloc: Alloc<'a> {
+    let mut cuts = vector::<u32>(alloc);
     let end = scan(text, wide(start), |cut| {
-        cuts.push(cut);
+        with alloc = alloc { cuts.push(cut) }
         cut < until
     });
     Speculated { start, cuts, end }
@@ -467,12 +494,19 @@ pub fn speculate<'a>(text: &str, start: u32, until: u32, alloc: Alloc<'a>) -> Sp
 pub fn join<'a>(
     text: &str,
     chunks: &[Speculated<'_>],
-    alloc: Alloc<'a>,
-) -> (AVec<'a, Range>, usize) {
-    let mut cuts: AVec<'a, u32> = Vec::new_in(alloc);
+) -> (Guarded<'a, Vec<Range>>, usize) using alloc: Alloc<'a> {
+    let (cuts, again) = join_cuts(text, chunks);
+    (collect_ranges(&cuts, text.len()), again)
+}
+
+fn join_cuts<'a>(
+    text: &str,
+    chunks: &[Speculated<'_>],
+) -> (Guarded<'a, Vec<u32>>, usize) using alloc: Alloc<'a> {
+    let mut cuts = vector::<u32>(alloc);
     let mut again = 0usize;
     let Some(first) = chunks.first() else {
-        return (ranges(&cuts, 0, offset(text.len()), alloc), 0);
+        return (cuts, 0);
     };
     assert_eq!(first.start, 0, "the first chunk starts the text");
     cuts.extend_from_slice(&first.cuts);
@@ -493,7 +527,7 @@ pub fn join<'a>(
             let mut look = next;
             let resumed = wide(last);
             end = scan(text, resumed, |cut| {
-                cuts.push(cut);
+                with alloc = alloc { cuts.push(cut) }
                 again = wide(cut) - resumed;
                 while look < chunks.len()
                     && chunks[look].end == End::Stopped
@@ -523,12 +557,12 @@ pub fn join<'a>(
     if end == End::Stopped && next >= chunks.len() {
         let resumed = wide(cuts.last().copied().unwrap_or(0));
         scan(text, resumed, |cut| {
-            cuts.push(cut);
+            with alloc = alloc { cuts.push(cut) }
             true
         });
         again += text.len() - resumed;
     }
-    (ranges(&cuts, 0, offset(text.len()), alloc), again)
+    (cuts, again)
 }
 
 #[cfg(test)]

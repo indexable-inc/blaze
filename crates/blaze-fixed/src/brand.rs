@@ -15,8 +15,8 @@ use core::{fmt, marker::PhantomData, mem::size_of};
 pub struct Brand<'id>(PhantomData<fn(&'id ()) -> &'id ()>);
 
 impl<'id> Brand<'id> {
-    /// Zero-sized invariant brand marker for empty branded containers (e.g. `FrameVec`,
-    /// `FrameDeque`, `IntoIter`) that hold no allocation yet and cannot outlive `'id`.
+    /// Zero-sized invariant marker for empty containers that hold no allocation yet
+    /// but must still carry the brand `'id`.
     pub const PHANTOM: Brand<'id> = Brand(PhantomData);
 
     /// The brand of an arena borrowed for `'id`: the borrow's own lifetime, not a generative one.

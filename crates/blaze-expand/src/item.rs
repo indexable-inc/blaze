@@ -14,14 +14,16 @@
 use core::{fmt, ops::Range};
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind;
 
 use crate::{
     call::{AlsoCopy, CallSite, Constness, DeriveFacts},
-    cfg::{CfgAttrError, CfgPredicateError, cfg_attr_metas_with_version, cfg_predicate_at_with_version},
+    cfg::{CfgAttrError, CfgPredicateError, cfg_attr_ranges, cfg_predicate_at_with_version},
     derive::{attr_call, derive_meta},
     error::StreamError,
     extent::ExtentError,
+    guarded::{Guarded, guard},
     tokens::{Ctx, Delim, Edition, TokenKind, TokenStream, index},
 };
 
@@ -177,9 +179,11 @@ impl<'a> ItemAttrs<'a> {
             match meta_name(&self.item, &meta) {
                 "cfg_attr" => {
                     let attr = attr_copy(&self.item, at, close, meta)?;
-                    let metas = cfg_attr_metas_with_version(&attr, self.cfg_version, alloc, atom)
-                        .map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
-                    self.item = splice(&self.item, at..close + 1, &attr, &metas)?;
+                    let metas = with alloc = alloc {
+                        cfg_attr_ranges(&attr, self.cfg_version, atom)
+                            .map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?
+                    };
+                    self.item = splice(&self.item, at..close + 1, &attr, &metas.0)?;
                 }
                 "cfg" => {
                     if !cfg_holds(&self.item, at, meta, self.cfg_version, alloc, atom)? {
@@ -190,7 +194,10 @@ impl<'a> ItemAttrs<'a> {
                 _ => {
                     self.at = close + 1;
                     let attr = attr_copy(&self.item, at, close, meta)?;
-                    if derive_meta(&attr, 2..index(attr.len() - 1), alloc).is_some() {
+                    let is_derive = with alloc = alloc {
+                        derive_meta(&attr, 2..index(attr.len() - 1)).is_some()
+                    };
+                    if is_derive {
                         continue;
                     }
                     if let Some((path, _)) = attr_call(&attr) {
@@ -231,9 +238,11 @@ impl<'a> ItemAttrs<'a> {
                 continue;
             }
             let attr = attr_copy(&self.item, at, close, meta)?;
-            let metas = cfg_attr_metas_with_version(&attr, self.cfg_version, alloc, atom)
-                .map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
-            self.item = splice(&self.item, at..close + 1, &attr, &metas)?;
+            let metas = with alloc = alloc {
+                cfg_attr_ranges(&attr, self.cfg_version, atom)
+                    .map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?
+            };
+            self.item = splice(&self.item, at..close + 1, &attr, &metas.0)?;
             // `at` now starts the first attribute it left (none: the next one); none of them is
             // a `cfg_attr`, so each is passed over once.
         }
@@ -265,7 +274,10 @@ impl<'a> ItemAttrs<'a> {
         // The outer attributes before the call, each read once: a derive is cut, the rest kept.
         while let Some(close) = outer_attr(&self.item, at).filter(|&close| close < start) {
             let written = attr_copy(&self.item, at, close, meta_at(&self.item, at + 1, close))?;
-            match derive_meta(&written, 2..index(written.len() - 1), alloc) {
+            let derive = with alloc = alloc {
+                derive_meta(&written, 2..index(written.len() - 1))
+            };
+            match derive {
                 Some((_, paths)) => derives_taken += paths.len(),
                 None => {
                     for t in at..close + 1 {
@@ -324,7 +336,10 @@ impl<'a> ItemAttrs<'a> {
         let mut at = 0;
         while let Some(close) = outer_attr(&self.item, at) {
             let attr = attr_copy(&self.item, at, close, meta_at(&self.item, at + 1, close))?;
-            if let Some((constness, paths)) = derive_meta(&attr, 2..index(attr.len() - 1), alloc) {
+            let derive = with alloc = alloc {
+                derive_meta(&attr, 2..index(attr.len() - 1))
+            };
+            if let Some((constness, paths)) = derive {
                 for p in paths.iter() {
                     let tokens = attr.copy_in(p.start as usize..p.end as usize, alloc)?;
                     uses.push(DeriveUse { path: path_text(&attr, p.clone(), alloc), tokens, constness });
@@ -336,7 +351,10 @@ impl<'a> ItemAttrs<'a> {
             true => AlsoCopy::Yes,
             false => AlsoCopy::No,
         };
-        let Some(input) = derive_input(&self.item, self.cfg_version, atom)? else { return Ok(None) };
+        let input = with alloc = alloc {
+            derive_input(&self.item, self.cfg_version, atom)
+        };
+        let Some(input) = input? else { return Ok(None) };
         Ok(Some(Derives { uses, input, copy }))
     }
 }
@@ -448,7 +466,7 @@ fn splice<'a>(item: &TokenStream<'a>, cut: Range<usize>, attr: &TokenStream<'_>,
 /// as a range of them), each meta written as `#[meta]`.
 struct Edit<'a> {
     cut: Range<usize>,
-    with: Option<(TokenStream<'a>, AVec<'a, Range<u32>>)>,
+    with: Option<(TokenStream<'a>, Guarded<'a, CapVec<Range<u32>>>)>,
 }
 
 /// The item a derive sees ([`Derives::input`]), from `item` with its own outer attributes
@@ -469,11 +487,11 @@ fn derive_input<'a, E>(
     item: &TokenStream<'a>,
     cfg_version: bool,
     atom: &mut dyn FnMut(&str, Option<&str>) -> Result<bool, E>,
-) -> Result<Option<TokenStream<'a>>, ItemAttrsError<E>> {
-    let alloc = item.allocator();
+) -> Result<Option<TokenStream<'a>>, ItemAttrsError<E>> using alloc: Alloc<'a> {
     let tree = crate::extent::item(item, alloc).map_err(ItemAttrsError::Syntax)?;
     let list = item.tokens();
-    let mut edits: AVec<'a, Edit<'a>> = Vec::new_in(alloc);
+    let mut edit_storage = guard(CapVec::<Edit<'a>>::new(), alloc);
+    let edits = &mut edit_storage.0;
     let mut node = 0;
     while node < tree.len() {
         if tree.kind(node) != SyntaxKind::ATTR {
@@ -499,7 +517,7 @@ fn derive_input<'a, E>(
             continue;
         }
         // A derive by any path (libc writes `::core::prelude::v1::derive(..)`) goes.
-        if derive_meta(item, index(meta.start)..index(meta.end), alloc).is_some() {
+        if derive_meta(item, index(meta.start)..index(meta.end)).is_some() {
             edits.push(Edit { cut: attr, with: None });
             continue;
         }
@@ -513,16 +531,17 @@ fn derive_input<'a, E>(
             }
             "cfg_attr" => {
                 let copy = attr_copy(item, at, close, meta)?;
-                let metas = cfg_attr_metas_with_version(&copy, cfg_version, alloc, atom)
+                let mut metas = cfg_attr_ranges(&copy, cfg_version, atom)
                     .map_err(|error| ItemAttrsError::CfgAttr { token: index(at), error })?;
                 // What it leaves, with any derive it leaves gone and a `cfg` it leaves applied.
-                let mut kept: AVec<'a, Range<u32>> = Vec::new_in(alloc);
+                let mut kept = 0;
                 let mut removed = false;
-                for meta in metas.iter() {
+                for i in 0..metas.0.len() {
+                    let meta = &metas.0[i];
                     // Read a forwarded `$m:meta` inside its wrappers. Keep the
                     // original range, including wrappers, for inert attributes.
                     let inner = copy.peel_invisible(meta.start as usize..meta.end as usize);
-                    if derive_meta(&copy, index(inner.start)..index(inner.end), alloc).is_some() {
+                    if derive_meta(&copy, index(inner.start)..index(inner.end)).is_some() {
                         continue;
                     }
                     if meta_name(&copy, &inner) == "cfg" {
@@ -532,10 +551,13 @@ fn derive_input<'a, E>(
                         }
                         continue;
                     }
-                    kept.push(meta.clone());
+                    metas.0.swap(i, kept);
+                    kept += 1;
                 }
                 if !removed {
-                    edits.push(Edit { cut: attr, with: Some((copy, kept)) });
+                    metas.0.truncate(kept);
+                    edits.reserve(1);
+                    edits.push(Edit { cut: attr, with: Some((copy, metas)) });
                 }
                 removed
             }
@@ -549,7 +571,10 @@ fn derive_input<'a, E>(
             };
             let cut = tree.removal(owner);
             // What was changed inside it goes with it: its attributes before this one too.
-            edits.retain(|e| e.cut.start < cut.start);
+            // Edits are in source order. Each superseded edit is popped only once.
+            while edits.last().is_some_and(|e| e.cut.start >= cut.start) {
+                let _ = edits.pop();
+            }
             edits.push(Edit { cut, with: None });
             node = node.max(tree.past(owner));
         }
@@ -561,7 +586,7 @@ fn derive_input<'a, E>(
             out.push_from(item, t)?;
         }
         if let Some((attr, metas)) = &edit.with {
-            for meta in metas.iter() {
+            for meta in metas.0.iter() {
                 out.push_from(attr, 0)?;
                 out.push_from(attr, 1)?;
                 for m in meta.clone() {
@@ -576,6 +601,30 @@ fn derive_input<'a, E>(
         out.push_from(item, t)?;
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+#[test]
+fn field_cfg_keeps_meta_order_and_discards_superseded_edits() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let item = crate::lex(
+        "struct S {
+            #[cfg_attr(on, first, cfg(on), second, derive(Clone), third)] x: u8,
+            #[cfg_attr(on, gone)] #[cfg(off)] y: u8,
+            #[cfg_attr(on, last)] z: u8,
+        }",
+        Edition::E2021,
+        alloc,
+    ).expect("item");
+    let derives = ItemAttrs::new(item)
+        .derives(&mut |name, _| Ok::<bool, ()>(name == "on"))
+        .expect("attributes apply")
+        .expect("the struct stays");
+    let input = &derives.input;
+    let words = input.tokens().iter()
+        .filter(|token| matches!(token.kind, TokenKind::Ident { .. }))
+        .map(|token| input.text_of(token));
+    assert!(words.eq(["struct", "S", "first", "second", "third", "x", "u8", "last", "z", "u8"]));
 }
 
 #[cfg(test)]

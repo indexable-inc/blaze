@@ -99,15 +99,17 @@ fn distance_in<T: PartialEq, A: Allocator>(a: &[T], b: &[T], limit: usize, alloc
     if min_dist > limit {
         return Ok(None);
     }
-    while let (Some((a_first, a_rest)), Some((b_first, b_rest))) = (a.split_first(), b.split_first())
-        && a_first == b_first
-    {
+    while let (Some((a_first, a_rest)), Some((b_first, b_rest))) = (a.split_first(), b.split_first()) {
+        if a_first != b_first {
+            break;
+        }
         a = a_rest;
         b = b_rest;
     }
-    while let (Some((a_last, a_rest)), Some((b_last, b_rest))) = (a.split_last(), b.split_last())
-        && a_last == b_last
-    {
+    while let (Some((a_last, a_rest)), Some((b_last, b_rest))) = (a.split_last(), b.split_last()) {
+        if a_last != b_last {
+            break;
+        }
         a = a_rest;
         b = b_rest;
     }
@@ -178,15 +180,17 @@ mod tests {
         if min_dist > limit {
             return None;
         }
-        while let Some(((b_char, b_rest), (a_char, a_rest))) = b.split_first().zip(a.split_first())
-            && a_char == b_char
-        {
+        while let Some(((b_char, b_rest), (a_char, a_rest))) = b.split_first().zip(a.split_first()) {
+            if a_char != b_char {
+                break;
+            }
             a = a_rest;
             b = b_rest;
         }
-        while let Some(((b_char, b_rest), (a_char, a_rest))) = b.split_last().zip(a.split_last())
-            && a_char == b_char
-        {
+        while let Some(((b_char, b_rest), (a_char, a_rest))) = b.split_last().zip(a.split_last()) {
+            if a_char != b_char {
+                break;
+            }
             a = a_rest;
             b = b_rest;
         }

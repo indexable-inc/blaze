@@ -3138,7 +3138,7 @@ fn tcb_verifier_catches_planted_bug_in_untrusted_analyzer() {
 
     // 2. The independent TCB verifier STILL catches it — proving moves.rs is NOT in the TCB!
     assert!(
-        crate::cert::certify_flow(&flow, alloc).is_err(),
+        with alloc = alloc { crate::cert::certify_flow(&flow).is_err() },
         "independent TCB verifier MUST reject double-move regardless of untrusted moves.rs"
     );
 
@@ -3311,7 +3311,7 @@ fn shallow_fake_borrow_allows_pattern_ref_mut_but_blocks_guard_writes() {
             rec.borrows,
         );
         assert!(rec.proof.is_some(), "POSITIVE: check must mint Checked proof");
-        assert!(crate::cert::certify_flow(&flow, alloc).is_ok(), "POSITIVE: TCB verifier must certify");
+        assert!(with alloc = alloc { crate::cert::certify_flow(&flow).is_ok() }, "POSITIVE: TCB verifier must certify");
     }
 
     // NEGATIVE 1: guard writes `*self` while `&shallow (*self)` is live (no `ref mut` binding at all).
@@ -3331,7 +3331,7 @@ fn shallow_fake_borrow_allows_pattern_ref_mut_but_blocks_guard_writes() {
         let flow = b.finish().expect("valid negative1 flow");
         let rec = crate::record::check(&flow, alloc).expect("check");
         assert!(!rec.borrows.is_empty(), "NEGATIVE 1: writing scrutinee while &shallow is live must fail");
-        assert!(crate::cert::certify_flow(&flow, alloc).is_err(), "NEGATIVE 1: TCB verifier must reject");
+        assert!(with alloc = alloc { crate::cert::certify_flow(&flow).is_err() }, "NEGATIVE 1: TCB verifier must reject");
     }
 
     // NEGATIVE 2: real `Switch` on `*self` while `cb = &mut (*self as V0).0` is live -> MUST fail.
@@ -3355,6 +3355,6 @@ fn shallow_fake_borrow_allows_pattern_ref_mut_but_blocks_guard_writes() {
         let flow = b.finish().expect("valid negative2 flow");
         let rec = crate::record::check(&flow, alloc).expect("check");
         assert!(!rec.borrows.is_empty(), "NEGATIVE 2: Switch on *self while payload is mutably borrowed must fail");
-        assert!(crate::cert::certify_flow(&flow, alloc).is_err(), "NEGATIVE 2: TCB verifier must reject");
+        assert!(with alloc = alloc { crate::cert::certify_flow(&flow).is_err() }, "NEGATIVE 2: TCB verifier must reject");
     }
 }
