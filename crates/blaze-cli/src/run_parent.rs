@@ -528,6 +528,9 @@ impl fmt::Display for ParentError {
             ParentError::Store { symbol, why } => write!(f, "{rule}: the code entry of symbol {}: {why}", Hex(symbol)),
             ParentError::NotStored { symbol } => write!(f, "{rule}: the record walk found symbol {} and the store holds no entry under its key", Hex(symbol)),
             ParentError::Entry { symbol, why } => write!(f, "{rule}: the code entry of symbol {} does not read: {why}", Hex(symbol)),
+            ParentError::OptStore(why) => write!(f, "{rule}: optimized record lookup failed: {why}"),
+            ParentError::BootGroups { what } => write!(f, "{rule}: boot image disagrees with the start list: {what}"),
+            ParentError::BootStatic(why) => write!(f, "{rule}: boot image static: {why}"),
             ParentError::NoCodeTarget => write!(f, "{rule}: slot-based JIT execution is unsupported on this host"),
             ParentError::Path(why) => write!(f, "{rule}: a record's path: {why}"),
             ParentError::Fs(why) => write!(f, "{rule}: a code record's file: {why}"),
@@ -5356,10 +5359,6 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
     out: &mut std::vec::Vec<u8, A>,
 ) -> Result<(), ParentError> {
     let descriptor = run_tls_descriptor();
-    // The statics the groups kept so far send.
-    let mut on: Set<[u8; 32], BuildKeyHasher, Alloc<'_>> = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: lazy.alloc, capacity: None });
-    // Optional opt overrides aligned 1:1 with `kept` for groups whose
-    // opt `CodeRecord` hits CAS (`Front::opt_record_for`), matching `Lazy::publication`.
     let alloc = lazy.alloc;
     let mut admitted: ByHash<[u8; 32], CodeKey, Alloc<'_>> = ByHash::new_in(alloc);
     let mut data_at: ByHash<[u8; 32], usize, Alloc<'_>> = ByHash::new_in(alloc);

@@ -49,9 +49,8 @@ use blaze_ids::extent::{
 };
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
-use blaze_ladder::code_records::{CodeKey, CodeStore, EntryError, StoreError, entry_of};
+use blaze_ladder::code_records::{CodeStore, EntryError, StoreError};
 use blaze_ladder::run::special::{EntryForm, GuestPersonality, StartHead};
-use blaze_launch::wire::RecordId;
 use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
 use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
@@ -501,20 +500,20 @@ impl fmt::Display for BootImageError {
             BootImageError::Overflow { what } => write!(f, "BZEX01 arithmetic overflow in {what}"),
             BootImageError::LimitExceeded { what, count, cap } => write!(f, "BZEX01 {what} count {count} exceeds cap {cap}"),
             BootImageError::BadSection { what } => write!(f, "BZEX01 malformed section: {what}"),
-            BootImageError::MissingRecord { .. } => f.write_str("BZEX01 missing code or datum record in store"),
-            BootImageError::MissingStatic { .. } => f.write_str("BZEX01 referenced static not present in image groups"),
-            BootImageError::MissingOutsideName { .. } => f.write_str("BZEX01 outside target missing C symbol name"),
-            BootImageError::DuplicateSlot { .. } => f.write_str("BZEX01 duplicate bound function slot"),
-            BootImageError::DuplicateStatic { .. } => f.write_str("BZEX01 duplicate static symbol"),
-            BootImageError::DecodeCode { why, .. } => write!(f, "BZEX01 code decode: {why}"),
-            BootImageError::DecodeDatum { why, .. } => write!(f, "BZEX01 datum decode: {why}"),
-            BootImageError::Place { why, .. } => write!(f, "BZEX01 place: {why}"),
-            BootImageError::Fill { why, .. } => write!(f, "BZEX01 datum fill: {why}"),
-            BootImageError::Unwind { why, .. } => write!(f, "BZEX01 unwind: {why}"),
-            BootImageError::Eh { why, .. } => write!(f, "BZEX01 eh: {why}"),
-            BootImageError::EhOffsetMismatch { what, .. } => write!(f, "BZEX01 eh ABSPTR offset mismatch for {what}"),
+            BootImageError::MissingRecord { symbol } => write!(f, "BZEX01 missing code or datum record {}", Hex(symbol)),
+            BootImageError::MissingStatic { symbol } => write!(f, "BZEX01 referenced static {} missing from image groups", Hex(symbol)),
+            BootImageError::MissingOutsideName { symbol } => write!(f, "BZEX01 outside target {} missing C symbol name", Hex(symbol)),
+            BootImageError::DuplicateSlot { symbol } => write!(f, "BZEX01 duplicate bound function slot {}", Hex(symbol)),
+            BootImageError::DuplicateStatic { symbol } => write!(f, "BZEX01 duplicate static symbol {}", Hex(symbol)),
+            BootImageError::DecodeCode { symbol, why } => write!(f, "BZEX01 code decode {}: {why}", Hex(symbol)),
+            BootImageError::DecodeDatum { symbol, why } => write!(f, "BZEX01 datum decode {}: {why}", Hex(symbol)),
+            BootImageError::Place { symbol, why } => write!(f, "BZEX01 place {}: {why}", Hex(symbol)),
+            BootImageError::Fill { symbol, why } => write!(f, "BZEX01 datum fill {}: {why}", Hex(symbol)),
+            BootImageError::Unwind { symbol, why } => write!(f, "BZEX01 unwind {}: {why}", Hex(symbol)),
+            BootImageError::Eh { symbol, why } => write!(f, "BZEX01 eh {}: {why}", Hex(symbol)),
+            BootImageError::EhOffsetMismatch { symbol, what } => write!(f, "BZEX01 eh ABSPTR offset mismatch for {what} in {}", Hex(symbol)),
             BootImageError::UnsupportedArm64Seh => f.write_str("BZEX01 does not encode the Rust ARM64 SEH dispatch ABI"),
-            BootImageError::UnsupportedTarget { space, .. } => write!(f, "BZEX01 unsupported target space {space:?}"),
+            BootImageError::UnsupportedTarget { symbol, space } => write!(f, "BZEX01 unsupported target space {space:?} for {}", Hex(symbol)),
             BootImageError::Store(why) => write!(f, "BZEX01 code store: {why}"),
             BootImageError::Entry(why) => write!(f, "BZEX01 entry decode: {why}"),
             BootImageError::AdmissionRecord { record, why } => write!(f, "BZEX01 group admission record {}: {why}", Hex(record)),
