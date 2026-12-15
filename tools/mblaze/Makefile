@@ -364,8 +364,10 @@ STAGE1_CACHE_DEPS := stage1-cache.sh $(wildcard runtime/*.h) check-stage1-key
 $(STAGE1_OBJ_DIR)/%$(STAGE1_SUFFIX).o: runtime/%.c $(STAGE1_CACHE_DEPS) | $(STAGE1_OBJ_DIR)
 	@sh stage1-cache.sh obj $(STAGE1_CACHE_ARGS) "$<"
 
+# Emit C without compiling it via make -C tools/mblaze /tmp/mblaze.stage1/shards-16/shards.list
 # Direct runtime object builds need neither Stage-0 nor the workspace graph.
-ifneq ($(filter stage1-blaze-bootstrap $(STAGE1_OPT_GOALS) stage1-front-smoke test-stage1-determinism $(PROBES),$(MAKECMDGOALS)),)
+STAGE1_LIST_GOALS := $(filter $(STAGE1_OBJ_DIR)/shards-%/shards.list,$(MAKECMDGOALS))
+ifneq ($(filter $(STAGE1_LIST_GOALS) stage1-blaze-bootstrap $(STAGE1_OPT_GOALS) stage1-front-smoke test-stage1-determinism $(PROBES),$(MAKECMDGOALS)),)
 .DELETE_ON_ERROR:
 .PHONY: stage1-blaze-bootstrap
 stage1-blaze-bootstrap: $(STAGE1_EXE)
@@ -406,6 +408,9 @@ $(error SHARDS must be a decimal integer)
 endif
 STAGE1_SHARD_DIR := $(STAGE1_OBJ_DIR)/shards-$(STAGE1_SHARD_COUNT)
 STAGE1_LIST := $(STAGE1_SHARD_DIR)/shards.list
+ifneq ($(filter-out $(STAGE1_LIST),$(STAGE1_LIST_GOALS)),)
+$(error SHARDS=$(SHARDS) requires the manifest goal $(STAGE1_LIST))
+endif
 # A surviving manifest alone does not imply all of its outputs still exist.
 STAGE1_GENERATED := $(addprefix $(STAGE1_SHARD_DIR)/,shared.h shard_main.c $(shell awk 'BEGIN { for (i=0; i<$(STAGE1_SHARD_COUNT); i++) printf "shard_%02d.c ", i }'))
 ifneq ($(filter-out $(wildcard $(STAGE1_GENERATED)),$(STAGE1_GENERATED)),)

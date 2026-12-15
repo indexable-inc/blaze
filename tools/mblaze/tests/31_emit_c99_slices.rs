@@ -18,6 +18,35 @@ fn lanes(wide: bool) -> &'static [Lane] {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Flags(u8);
+
+impl Flags {
+    const NSW: Self = Self(1 << 0);
+    const NUW: Self = Self(1 << 1);
+}
+
+const WIDE: Lane = Lane::Wide;
+type Named = (Flags, &'static str, Lane);
+
+fn wide_lane() -> &'static Lane {
+    &WIDE
+}
+
+const MASKS: [Flags; 2] = [Flags::NSW, Flags::NUW];
+
+fn mask_bit() -> &'static u8 {
+    &MASKS[1].0
+}
+
+// Both match arms must outlive the call, as in blaze_lir::FlagClass::named.
+const fn named(wide: bool) -> &'static [Named] {
+    match wide {
+        true => &[(Flags::NSW, "nsw", WIDE), (Flags::NUW, "nuw", WIDE)],
+        false => &[(Flags::NUW, "nuw", Lane::Narrow), (Flags::NSW, "nsw", Lane::Narrow)],
+    }
+}
+
 fn sizes() -> &'static [usize; 2] {
     &[8, 16]
 }
@@ -57,6 +86,17 @@ fn main() {
     let second = lanes(false);
     assert!(matches!(first[1], Lane::Wide));
     assert!(matches!(second[0], Lane::Narrow));
+    let lane = wide_lane();
+    let bit = mask_bit();
+    let wide = named(true);
+    let narrow = named(false);
+    assert!(matches!(*lane, Lane::Wide));
+    assert_eq!(*bit, 2u8);
+    assert_eq!(wide[0].0.0 | wide[1].0.0, 3u8);
+    assert_eq!(wide[1].1, "nuw");
+    assert!(matches!(wide[0].2, Lane::Wide));
+    assert_eq!(narrow[1].0.0, 1u8);
+    assert!(matches!(narrow[1].2, Lane::Narrow));
     assert_eq!(sizes()[1], 16usize);
     // Mutable borrows retain a fresh array on every evaluation.
     for _ in 0..2 {
