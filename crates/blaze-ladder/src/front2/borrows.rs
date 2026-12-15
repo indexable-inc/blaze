@@ -89,8 +89,8 @@ pub(crate) use fields::{NO_ROW, declared_lifetimes, freeze_field_regions};
 #[path = "borrow_linear.rs"]
 mod linear;
 
-/// Declared and auto-inferred partial-borrow view types (`&self.{a, mut b}`, `&T.{a, mut b}`,
-/// `&self.{.. - b}`, and private inherent method `FieldView` inference).
+/// Original uncached worklist, retained as an independent equivalence oracle.
+#[cfg(test)]
 #[path = "view_infer.rs"]
 mod view_infer;
 
@@ -2117,7 +2117,456 @@ fn gather_callees_and_seeds<'n, 'a, S: NamesSource<'n>>(
             g.reads.push(head_read(k, HeadAnswer::NotMade));
         }
     }
-    view_infer::gather_callee_param_views(r, owner, items.as_slice(), &mut g.callee_param_views, alloc);
+    noted(&mut g.unread, gather_callee_param_views(r, owner, items.as_slice(), &mut g.callee_param_views, alloc));
+}
+
+type ViewAlloc = blaze_own::SharedAlloc<'static>;
+type ViewRead = super::tables::recorder::TableRead;
+type Summary = Arc<MethodSummary, ViewAlloc>;
+type ViewCell = std::sync::OnceLock<Option<Summary>>;
+type ViewKey = (blaze_id::ContentId, blaze_id::ContentId, Option<blaze_id::ContentId>, tc::ItemKey, bool, bool);
+
+/// One request's immutable member groups. Only direct facts are caller-independent.
+/// Never put the owner's exclusion or the bounded transitive closure in this table.
+pub struct MethodViews {
+    entries: blaze_core::SharedMap<ViewKey, ViewCell, ViewAlloc>,
+    alloc: ViewAlloc,
+}
+
+impl MethodViews {
+    pub fn new(alloc: ViewAlloc) -> Self {
+        Self { entries: blaze_core::SharedMap::new_in("private receiver views", alloc), alloc }
+    }
+}
+
+/// Solved and bare record worlds have no table recorder. One Store owns their session.
+/// A nested async witness must never wait for another worker's pending view.
+pub(super) struct LocalMethodViews {
+    local: blaze_hash::HashMap<tc::ItemKey, Summary, Alloc<'static>>,
+    active: AVec<'static, tc::ItemKey>,
+    #[cfg(test)]
+    checks: usize,
+}
+
+impl LocalMethodViews {
+    pub(super) fn new(alloc: Alloc<'static>) -> Self {
+        Self {
+            local: blaze_hash::HashMap::new_in(alloc),
+            active: AVec::new_in(alloc),
+            #[cfg(test)]
+            checks: 0,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.local.clear();
+        self.active.clear();
+        #[cfg(test)]
+        { self.checks = 0; }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Method {
+    key: tc::ItemKey,
+    lib: blaze_id::ItemKey,
+    adt: tc::ItemKey,
+    whole: tc::FieldView,
+}
+
+fn private_receiver(store: &super::heads::Store<'_>, key: tc::ItemKey) -> Option<Method> {
+    let f = store.fns.get(&key)?;
+    if !f.self_param || !f.has_body || f.param_views.iter().any(|v| v.0 == 0) {
+        return None;
+    }
+    let ih = store.impls.get(&f.container?)?;
+    let public = super::head_text::after_outer_trivia(f.text).strip_prefix("pub")
+        .is_some_and(|tail| tail.as_bytes().first().is_none_or(|b| b.is_ascii_whitespace() || *b == b'(' || *b == b'/'));
+    if ih.trait_.is_some() || public {
+        return None;
+    }
+    let tys = store.tys.view();
+    let Ok(tc::PNode::Adt(adt, _)) = tys.node(ih.self_ty) else { return None };
+    let Ok(tc::PNode::Ref(kind, _)) = tys.node(*f.inputs.first()?) else { return None };
+    let whole = if kind == tc::Mutbl::Mut { tc::FieldView::WHOLE_MUT } else { tc::FieldView::WHOLE_SHARED };
+    Some(Method { key, lib: f.lib, adt, whole })
+}
+
+struct ViewUse {
+    key: tc::ItemKey,
+    param: u16,
+    declared: Option<tc::FieldView>,
+    method: Option<Method>,
+}
+
+struct MethodSummary {
+    direct: tc::FieldView,
+    uses: blaze_own::Vec<ViewUse, ViewAlloc>,
+    reads: blaze_own::Vec<ViewRead, ViewAlloc>,
+}
+
+fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, alloc: ViewAlloc) -> Result<MethodSummary, FactUnread> {
+    use super::body::BodyError;
+    use super::check::CheckFail;
+    let item = method.key;
+    let mut summary = MethodSummary { direct: method.whole, uses: blaze_own::Vec::new_in(alloc), reads: blaze_own::Vec::new_in(alloc) };
+    let failed = |what| FactUnread::Malformed { item, what };
+    let prepared = r.prepared().ok_or_else(|| failed("private receiver inference needs prepared macros"))?;
+    let body = match super::body::lower_member(r.names, prepared, r.keys, r.store, item) {
+        Ok(body) => body,
+        // The callee's task owns its diagnostics. An unsuccessful inference
+        // never grants a split borrow, exactly as for a whole receiver.
+        Err(BodyError::Calls { .. }) => return Ok(summary),
+        Err(BodyError::Lowered { findings, .. }) if findings.iter().all(|f| matches!(f, super::body::BodyFinding::Diag { .. })) => return Ok(summary),
+        Err(BodyError::Lowered { .. } | BodyError::Convert { .. } | BodyError::PatternName { .. }
+            | BodyError::Generics { .. } | BodyError::Traits { .. } | BodyError::Const { .. }
+            | BodyError::Cfg(_) | BodyError::NoBody(_)) => return Err(failed("private receiver lowering was refused")),
+        Err(BodyError::Head { error, .. }) => return Err(FactUnread::Unmade {
+            item, why: AdtUnmade::Head(HeadClass::of(&error)), what: "a private receiver's lowering",
+        }),
+        Err(BodyError::Table { error, .. }) => return Err(FactUnread::Table {
+            item: Some(item), what: "a private receiver's lowering", error,
+        }),
+        Err(BodyError::NoText(_) | BodyError::NoHead(_) | BodyError::Record { .. }
+            | BodyError::Rounds { .. } | BodyError::Made { .. }) => return Err(failed("could not lower the private receiver's body")),
+    };
+    let lv = body.lowered.view();
+    let spell = super::spell::Spelling::of(&lv).map_err(|_| failed("could not read the private receiver's spelling"))?;
+    let scope = body.scope(&spell);
+    #[cfg(test)]
+    { r.store.method_views.checks += 1; }
+    let checked = super::check::check_body(r, &body, &scope);
+    let done = match checked {
+        Ok(done) => done,
+        Err(CheckFail::Diags { .. }) => return Ok(summary),
+        Err(CheckFail::Gap { .. } | CheckFail::Resolve { .. } | CheckFail::Const { .. }
+            | CheckFail::InlineFor { .. } | CheckFail::ImplQuestion { .. }) => return Err(failed("private receiver checking was refused")),
+        Err(CheckFail::Head { error, .. }) => return Err(FactUnread::Unmade {
+            item, why: AdtUnmade::Head(HeadClass::of(&error)), what: "a private receiver's body",
+        }),
+        Err(CheckFail::Check { error, .. }) => return Err(FactUnread::Table {
+            item: Some(item), what: "a private receiver's body", error,
+        }),
+        Err(CheckFail::ReadsDiffer { .. }) => return Err(failed("private receiver's type reads differed")),
+        Err(CheckFail::Buckets { .. } | CheckFail::Tables { .. }) => return Err(failed("private receiver's impl lookup failed")),
+        Err(CheckFail::Frame { .. }) => return Err(failed("private receiver's check could not allocate its frame")),
+        Err(CheckFail::NothingToFill { .. } | CheckFail::Rounds { .. }) => return Err(failed("private receiver's check did not converge")),
+    };
+    if !done.diags.is_empty() {
+        // The callee reports its own type diagnostics. No narrowing follows from an ill-typed body.
+        return Ok(summary);
+    }
+    let inf = tc::infer_private_method_view(&body.typeck.view(r.store.tys.view()), &done, r.store.work_alloc());
+    if !inf.escapes_whole {
+        summary.direct = inf.direct;
+    }
+    for &(key, param) in &inf.callee_uses {
+        let declared = r.store.fns.get(&key).and_then(|f| {
+            f.param_views.iter().find(|v| v.0 == param).map(|v| v.1)
+        });
+        let next = if param == 0 { private_receiver(r.store, key).filter(|m| m.adt == method.adt) } else { None };
+        summary.uses.push(ViewUse { key, param, declared, method: next });
+    }
+    Ok(summary)
+}
+
+/// These effects belong to a worker's host, outside the table recorder
+/// (notably JobTexts::read_data and the proc-macro sandbox). A method that
+/// performs one cannot publish a proof consisting only of table reads.
+struct ViewSources<'n> {
+    inner: &'n dyn super::body_host::BodySources,
+    observed: core::cell::Cell<bool>,
+}
+
+impl super::body_host::BodySources for ViewSources<'_> {
+    fn read(&self, krate: usize, path: &str) -> Option<&str> {
+        self.observed.set(true);
+        self.inner.read(krate, path)
+    }
+    fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&[u8]> {
+        self.observed.set(true);
+        self.inner.read_data(krate, from, path)
+    }
+    fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, blaze_expand::HostError> {
+        self.observed.set(true);
+        self.inner.env(krate, name)
+    }
+    fn folder(&self, krate: usize) -> Option<&str> {
+        self.inner.folder(krate)
+    }
+    fn seen(&self, krate: usize) -> Option<blaze_expand::seen::SeenRoot<'_>> {
+        self.inner.seen(krate)
+    }
+    fn shown_file<'a>(&self, krate: usize, path: &str, alloc: Alloc<'a>) -> Option<blaze_own::AString<'a>> {
+        self.observed.set(true);
+        self.inner.shown_file(krate, path, alloc)
+    }
+    fn script_file(&self, krate: usize, path: &str) -> Option<Result<Option<&[u8]>, blaze_expand::HostError>> {
+        self.observed.set(true);
+        self.inner.script_file(krate, path)
+    }
+    fn run_proc_macro<'a>(&self, krate: usize, def: &blaze_expand::MacroDefinition<'_>, call: blaze_expand::ProcCall<'_>, alloc: Alloc<'a>) -> Result<blaze_expand::Produced<'a>, blaze_expand::HostError> {
+        self.observed.set(true);
+        self.inner.run_proc_macro(krate, def, call, alloc)
+    }
+    fn file_left_reads(&self, krate: usize, call: blaze_scope::left_reads::CallAt<'_>, reads: &blaze_expand::Reads<'_>, span: core::ops::Range<usize>, alloc: Alloc<'_>) -> u32 {
+        self.observed.set(true);
+        self.inner.file_left_reads(krate, call, reads, span, alloc)
+    }
+    fn left_package(&self, krate: usize, left: blaze_scope::include_place::LeftPackage<'_>) {
+        self.observed.set(true);
+        self.inner.left_package(krate, left);
+    }
+}
+
+/// The probe has no task verdict whose facts can be placed by collect_body_reads.
+/// Capture its frozen inputs at import, including heads consulted only while
+/// checking a helper. A local item lowered from this body has no signature cell.
+struct ViewSeeds<'n> {
+    inner: &'n dyn super::tables::seeds::HeadSeed<'n>,
+    records: &'n super::source::Records<'n>,
+}
+
+impl<'n> super::tables::seeds::HeadSeed<'n> for ViewSeeds<'n> {
+    fn seed(
+        &self, store: &super::heads::Store<'n>, keys: &super::keys::Keys, need: Want, scratch: Alloc<'static>,
+    ) -> Result<super::heads::Seeded, super::tables::seeds::SeedError> {
+        use super::tables::recorder::ReadSink;
+        let seeded = self.inner.seed(store, keys, need, scratch)?;
+        if seeded == super::heads::Seeded::Filed {
+            let cell = super::tables::head::cell_of(self.records, need).map_err(super::tables::seeds::SeedError::Freeze)?;
+            let id = super::tables::head::cell_id(cell);
+            let mut item = [0; 16];
+            item.copy_from_slice(&id.of.subject.0[..16]);
+            store.maps.const_text_reads.as_ref().expect("private view's input recorder")
+                .read(ViewRead::Head { item, part: 0 });
+        }
+        Ok(seeded)
+    }
+}
+
+/// Use a private store for the producer. The caller cannot see the producer's
+/// closure rows, goal hits, gate, or partially imported heads on either path.
+/// Every edge carries its signature answer, so a hit needs no foreign type IDs.
+fn shared_view<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>, method: Method, records: &'n super::source::Records<'n>,
+    langs: &'n [usize], frame: &'n blaze_mem::Frame, alloc: ViewAlloc,
+) -> Result<(Summary, bool), FactUnread> {
+    use super::tables::recorder::{Recorder, RecorderOpts, MOST_READS};
+    use super::tables::view::{Tables, TablesOpts};
+    let work = r.store.work_alloc();
+    let reads = Recorder::new(RecorderOpts { alloc: work });
+    let names = Tables::new(TablesOpts { records, impls: r.names.impl_tables(), lang_crates: langs, reads: &reads });
+    let mut store = super::tables::head::store_boxed(r.store.sized, r.store.pointers, frame, work);
+    // Even a seed or lowering can evaluate a constant with a stalled
+    // async witness. Such a nested gather must not enter this flight.
+    store.method_views.active.push(method.key);
+    let host: Option<&'n ViewSources<'n>> = r.store.sources.map(|inner| &*frame.alloc(ViewSources { inner, observed: core::cell::Cell::new(false) }));
+    if let Some(host) = host { store.sources = Some(host); }
+    store.prepared = r.store.prepared;
+    if let Some(seeds) = r.store.seeds {
+        store.seeds = Some(frame.alloc(ViewSeeds { inner: seeds, records }));
+    }
+    store.maps.const_text_reads = Some(Recorder::new(RecorderOpts { alloc: work }));
+    store.maps.const_proofs = Some(super::heads::ConstProofs::new(work));
+    let mut keys = super::keys::Keys::new_in(work);
+    let mut consts = super::consts::Consts::new_in(work);
+    // check_rounds_as initializes the private bucket index from this same
+    // recording view, including the seeded path before round zero.
+    let mut buckets = None;
+    let mut probe = Records {
+        names, keys: &mut keys, index: r.index, store: &mut *store, buckets: &mut buckets,
+        order: r.order, consts: r.prepared().map(|prepared| (&mut consts, prepared)),
+    };
+    let answer = ensure_method(&mut probe, method).and_then(|()| {
+        // source_member records the actual method body (or expansion),
+        // which can change independently of the frozen signature.
+        // Only the caller has the worker's D189 BodyScopes provider. Never
+        // resolve a block's local items against a different set of modules.
+        let source = probe.store.fns.get(&method.key)
+            .and_then(|head| probe.keys.source_member(names, method.key, head.text))
+            .ok_or(FactUnread::Malformed { item: method.key, what: "private receiver's member row" })?;
+        if source.1.body_holds_items {
+            return Ok(None);
+        }
+        direct_view(&mut probe, method, alloc).map(Some)
+    });
+    let seed_failed = store.seed_error.is_some();
+    if let Some(error) = store.seed_error.take() {
+        r.store.seed_error.get_or_insert(error);
+    }
+    let full = |_| FactUnread::Bound { item: method.key, what: "private receiver dependency reads", most: MOST_READS as u32 };
+    let inputs = store.maps.const_text_reads.take().expect("private view's constant recorder").finish().map_err(full)?;
+    reads.replay(Ok(&inputs));
+    let inputs = reads.finish().map_err(full)?;
+    for &read in &inputs {
+        r.names.impls_read(read);
+    }
+    let Some(mut summary) = answer? else {
+        return local_view(r, method).map(|summary| (summary, false));
+    };
+    let reusable = !seed_failed && records.errors().is_empty() && !host.is_some_and(|h| h.observed.get());
+    if reusable { summary.reads.extend_from_slice(&inputs); }
+    Ok((Arc::new_in(summary, alloc), reusable))
+}
+
+/// A dependency freeze can enter another Store on this reader. No nested
+/// request, including a different key, may wait for a peer's producer.
+struct ViewFlight<'a>(&'a core::cell::Cell<bool>);
+
+impl Drop for ViewFlight<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+fn method_summary<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method) -> Result<Summary, FactUnread> {
+    let key = method.key;
+    if r.store.method_views.active.is_empty() && !method.lib.is_inner()
+        && let Some(records) = r.names.obligation_records()
+        && !records.method_views_active().get()
+        && let Some((views, langs, lang_id, frame)) = records.method_views(r.index.scope())
+        && let Some(snapshot) = records.solver_snapshot(r.names.impl_tables())
+    {
+        let _flight = ViewFlight(records.method_views_active());
+        _flight.0.set(true);
+        let pinned = views.entries.pin();
+        let incoherent = records.incoherent_crates().map(|(_, id)| id);
+        // Lowering heads directly and importing them produce different read
+        // sets. A hostless refusal must not stand for a host-backed expansion.
+        let identity = (snapshot, lang_id, incoherent, key, r.store.seeds.is_some(), r.store.sources.is_some());
+        let entry = pinned.get_or_insert(identity, ViewCell::new());
+        let mut produced = None;
+        let cached = entry.get_or_init(|| {
+            let result = shared_view(r, method, records, langs, frame, views.alloc);
+            let publish = match &result {
+                Ok((summary, true)) => Some(summary.clone()),
+                Ok((_, false)) | Err(_) => None,
+            };
+            produced = Some(result);
+            publish
+        });
+        if let Some(result) = produced {
+            return result.map(|(summary, _)| summary);
+        }
+        if let Some(summary) = cached {
+            for &read in &summary.reads {
+                r.names.impls_read(read);
+            }
+            return Ok(summary.clone());
+        }
+        return shared_view(r, method, records, langs, frame, views.alloc).map(|(summary, _)| summary);
+    }
+    local_view(r, method)
+}
+
+fn ensure_method<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method) -> Result<(), FactUnread> {
+    ensure_fact(r, checker_of(method.lib), Want::Impl(method.lib), "private receiver's impl")?;
+    ensure_fact(r, method.key, Want::MemberFn(method.lib, method.key), "private receiver's signature")
+}
+
+fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method) -> Result<Summary, FactUnread> {
+    let key = method.key;
+    let frame = r.names.unrecorded_frame();
+    let local = r.store.method_views.active.is_empty() && r.store.seeds.is_none() && r.store.maps.const_text_reads.is_none()
+        && (frame.is_some() || (r.names.solved().is_some() && r.store.sources.is_none()));
+    if local && let Some(hit) = r.store.method_views.local.get(&key) {
+        return Ok(hit.clone());
+    }
+    let alloc = ViewAlloc::global();
+    let sources = r.store.sources;
+    let host: Option<&'n ViewSources<'n>> = if local && let (Some(frame), Some(inner)) = (frame, sources) {
+        Some(frame.alloc(ViewSources { inner, observed: core::cell::Cell::new(false) }))
+    } else {
+        None
+    };
+    if let Some(host) = host { r.store.sources = Some(host); }
+    r.store.method_views.active.push(key);
+    // A transitive edge can come from another worker's probe. Its local
+    // signatures and member key origins do not travel with the summary.
+    let result = ensure_method(r, method).and_then(|()| {
+        r.store.read_const_body(r.names, r.keys, key)
+            .map_err(|_| FactUnread::Malformed { item: key, what: "private receiver's defining text" })?;
+        direct_view(r, method, alloc)
+    });
+    r.store.sources = sources;
+    assert_eq!(r.store.method_views.active.pop(), Some(key));
+    let summary = Arc::new_in(result?, alloc);
+    if local && !host.is_some_and(|h| h.observed.get()) && r.names.obligation_records().is_none_or(|records| records.errors().is_empty()) {
+        r.store.method_views.local.insert(key, summary.clone());
+    }
+    Ok(summary)
+}
+
+fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>, owner: tc::ItemKey, items: &[u128],
+    out: &mut AVec<'a, (u128, u16, tc::FieldView)>, alloc: Alloc<'a>,
+) -> Result<(), FactUnread> {
+    const MAX_METHODS: usize = 32;
+    let owner_crate = r.store.fns.get(&owner).map(|f| f.lib.crate_prefix());
+    let eligible = |m: Method| m.key != owner && owner_crate.is_none_or(|prefix| m.lib.crate_prefix() == prefix);
+    let mut queue = AVec::new_in(alloc);
+    let mut slots = blaze_hash::HashMap::new_in(alloc);
+    // Items are already sorted and unique. Even with more than 32 roots,
+    // every explicit parameter (including receiver views) must be emitted.
+    for &k in items {
+        let key = tc::ItemKey(k);
+        let Some(f) = r.store.fns.get(&key) else { continue };
+        for &(idx, view) in &f.param_views {
+            if !view.is_whole() {
+                out.push((k, idx, view));
+            }
+        }
+        if queue.len() < MAX_METHODS && r.consts.is_some() && key != owner
+            && let Some(method) = private_receiver(r.store, key)
+            && eligible(method) && !r.store.method_views.active.contains(&key)
+        {
+            slots.insert(key, queue.len());
+            queue.push(method);
+        }
+    }
+    let roots = queue.len();
+    let mut summaries = AVec::new_in(alloc);
+    let mut views = AVec::new_in(alloc);
+    while summaries.len() < queue.len() {
+        let method = queue[summaries.len()];
+        let summary = method_summary(r, method)?;
+        for edge in &summary.uses {
+            if queue.len() < MAX_METHODS && let Some(next) = edge.method
+                && eligible(next) && !slots.contains_key(&next.key) && !r.store.method_views.active.contains(&next.key)
+            {
+                slots.insert(next.key, queue.len());
+                queue.push(next);
+            }
+        }
+        views.push(summary.direct);
+        summaries.push(summary);
+    }
+    // Each round propagates at least one more edge along every reachable
+    // path. No body check runs inside this caller-specific fixed point.
+    for _round in 0..=summaries.len() * 2 {
+        let mut changed = false;
+        for (i, summary) in summaries.iter().enumerate() {
+            if views[i].is_whole() { continue; }
+            let mut next = views[i];
+            for edge in &summary.uses {
+                let inferred = if edge.param == 0 { slots.get(&edge.key).map(|&j| views[j]) } else { None };
+                next = next.union(&inferred.or(edge.declared).unwrap_or(queue[i].whole));
+            }
+            changed |= next != views[i];
+            views[i] = next;
+        }
+        if !changed { break; }
+    }
+    for i in 0..roots {
+        if !views[i].is_whole() {
+            out.push((queue[i].key.0, 0, views[i]));
+        }
+    }
+    if roots != 0 {
+        out.sort_unstable_by_key(|&(k, idx, _)| (k, idx));
+    }
+    Ok(())
 }
 
 fn callee_facts(tys: tc::PTys<'_>, f: &super::heads::FnHead<'_>) -> CalleeFacts {
@@ -7525,13 +7974,8 @@ fn crc_for_loop_ok() -> u32 {
         }
     }
 
-    #[test]
-    fn callee_value_workspace_patterns_end_to_end() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
-        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
-        let erased = blaze_own::Erased::new(&frame);
-        let input = CrateInput {
+    fn input() -> CrateInput<'static> {
+        CrateInput {
             name: "cval",
             key: CrateItemKey(ContentId::of("callee_value_e2e_test", b"cval")),
             root: "/cval/src/lib.rs",
@@ -7542,8 +7986,127 @@ fn crc_for_loop_ok() -> u32 {
             deps: &[],
             cfg: &[],
             script: None,
+        }
+    }
+
+    #[test]
+    fn independent_record_readers_replay_the_private_method_definition() {
+        use crate::front2::source::NamesSource;
+        use crate::front2::tables::head_tests::{a, cells, world_of};
+        use crate::front2::tables::recorder::{Recorder, RecorderOpts, TableRead};
+        use crate::front2::tables::view::{Tables, TablesOpts};
+        use crate::front2::heads::Want;
+        // world_of gives its records the test process's lifetime. Only
+        // immutable summaries survive the two independent worlds.
+        static VIEWS: std::sync::OnceLock<super::MethodViews> = std::sync::OnceLock::new();
+        let views = VIEWS.get_or_init(|| super::MethodViews::new(blaze_own::testing::heap().shared()));
+        let worker = || {
+            let (records, _, frame) = world_of("#![no_std]
+                pub struct Pair { a: u32, b: u32 }
+                impl Pair { fn leaf(&self) -> u32 { self.b } }");
+            records.share_method_views(views);
+            let mut world = ProjectWorld::from_records(records, frame, &[0, 1], a()).expect("front");
+            let (lib, key) = cells(records).iter().find_map(|&w| {
+                if let Want::MemberFn(lib, key) = w { Some((lib, key)) } else { None }
+            }).expect("leaf");
+            let mut member = None;
+            assert!(records.each_member(lib, &mut |m| {
+                if m.name == Some("leaf") { member = Some(m.key); }
+            }));
+            let keys = &mut world.front.keys;
+            world.store.ensure(records, keys, Want::Impl(lib)).expect("impl");
+            world.store.ensure(records, keys, Want::MemberFn(lib, key)).expect("method");
+            let method = super::private_receiver(&world.store, key).expect("private receiver");
+            let reads = Recorder::new(RecorderOpts { alloc: a() });
+            let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[0, 1], reads: &reads });
+            let mut consts = crate::front2::consts::Consts::new_in(a());
+            let prepared = world.store.prepared.expect("prepared macros");
+            let mut buckets = None;
+            let mut r = super::Records {
+                names, keys, index: &world.front.index, store: &mut world.store, buckets: &mut buckets,
+                order: crate::front2::check::BuildOrder::AsAsked, consts: Some((&mut consts, prepared)),
+            };
+            let summary = super::method_summary(&mut r, method).expect("view");
+            assert!(!summary.direct.is_whole());
+            let inputs = reads.finish().expect("recorded inputs");
+            assert!(inputs.contains(&TableRead::Text { key: member.expect("leaf text") }));
+            (summary, inputs)
         };
-        let names = resolve_crates(&[input], Sysroot::default(), &OneFile(SOURCE), &Serial, erased.bump()).expect("resolve");
+        let (cold, first) = worker();
+        let (warm, second) = worker();
+        assert!(blaze_own::Arc::ptr_eq(&cold, &warm));
+        assert_eq!(first.as_slice(), second.as_slice());
+    }
+
+    #[test]
+    fn twenty_callers_read_declared_views_and_share_private_receiver_checks() {
+        use core::fmt::Write;
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let mut source = String::from(r#"#![no_core]
+#[lang = "pointee_sized"] pub trait PointeeSized {}
+#[lang = "meta_sized"] pub trait MetaSized: PointeeSized {}
+#[lang = "sized"] pub trait Sized: MetaSized {}
+#[lang = "legacy_receiver"] pub trait LegacyReceiver: PointeeSized {}
+impl<T: PointeeSized> LegacyReceiver for &T {}
+pub struct Pair { a: u32, b: u32 }
+fn declared(p: &Pair.{a}) -> u32 { p.a }
+impl Pair {
+    fn leaf(&self) -> u32 { self.b }
+    fn relay(&self) -> u32 { self.leaf() }
+}
+fn inferred(p: &Pair) -> u32 { p.relay() }
+"#);
+        for i in 0..20 {
+            writeln!(source, "fn caller{i}(p: &Pair) -> u32 {{ declared(p) }}").unwrap();
+        }
+        let names = resolve_crates(&[input()], Sysroot::default(), &OneFile(&source), &Serial, erased.bump()).expect("resolve");
+        let sources = [SourceFile { path: "src/lib.rs", text: &source }];
+        let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
+        let bodies = world.bodies(alloc);
+        let mut callers = 0;
+        let mut inferred = None;
+        for &(body, _) in bodies.iter() {
+            let BodyRef::Free(key) = body else { continue };
+            let Some(name) = names.item_text(key).and_then(|t| t.name) else { continue };
+            if name == "inferred" { inferred = Some(body); }
+            if !name.starts_with("caller") { continue; }
+            let verdict = world.check_then(body, super::Stalls::Decide, alloc, |r, lowered, done| {
+                let callee = done.callees.column::<1>()[0];
+                let expected = r.store.fns.get(&callee).expect("callee head").param_views[0];
+                let mut views = blaze_own::AVec::new_in(alloc);
+                super::gather_callee_param_views(r, lowered.owner, &[callee.0], &mut views, alloc).unwrap();
+                assert_eq!(views.as_slice(), &[(callee.0, expected.0, expected.1)]);
+                assert!(r.store.reads.get(callee).is_none());
+                callers += 1;
+            });
+            assert!(verdict.is_clean(), "{name}: {verdict:?}");
+        }
+        assert_eq!(callers, 20);
+        assert_eq!(world.store.method_views.checks, 0);
+        let verdict = world.check_then(inferred.expect("private view caller"), super::Stalls::Decide, alloc, |r, lowered, done| {
+            let items = [done.callees.column::<1>()[0].0];
+            let mut expected = blaze_own::AVec::new_in(alloc);
+            super::view_infer::gather_callee_param_views(r, lowered.owner, &items, &mut expected, alloc);
+            assert_eq!(expected.len(), 1);
+            for _ in 0..20 {
+                let mut views = blaze_own::AVec::new_in(alloc);
+                super::gather_callee_param_views(r, lowered.owner, &items, &mut views, alloc).unwrap();
+                assert_eq!(views.as_slice(), expected.as_slice());
+            }
+        });
+        assert!(verdict.is_clean(), "{verdict:?}");
+        assert_eq!(world.store.method_views.checks, 2, "relay and leaf once each");
+    }
+
+    #[test]
+    fn callee_value_workspace_patterns_end_to_end() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let names = resolve_crates(&[input()], Sysroot::default(), &OneFile(SOURCE), &Serial, erased.bump()).expect("resolve");
         let sources = [SourceFile { path: "src/lib.rs", text: SOURCE }];
         let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("front2");
         let bodies = world.bodies(alloc);

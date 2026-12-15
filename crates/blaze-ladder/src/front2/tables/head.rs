@@ -64,7 +64,7 @@ use blaze_drive::key::{self, ABSENT, Key, Kind, Name, Tool};
 use blaze_engine::CellId;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, Soa, cap::Vec as CapVec};
+use blaze_own::{AVec, Alloc, SharedAlloc, Soa, cap::Vec as CapVec};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use crate::guarded::Covariant;
 use blaze_surface::{ItemKind, RecordBytes};
@@ -297,8 +297,8 @@ pub trait ConstValues<'n> {
 }
 
 /// The store path's own evaluator (check.rs `eval_len` over a `Records` of the freeze's store),
-/// with a fresh `Consts` for each constant: what it checks and records is of that store's
-/// table, never carried into another store.
+/// with checked bodies and values retained only inside one freeze. Neither
+/// type IDs nor the owner's accumulated reads can cross a store reset.
 pub struct StoreConsts<'r, 'n, S> {
     pub names: S,
     pub index: &'r Index<'n>,
@@ -316,23 +316,96 @@ impl<'n, S: NamesSource<'n>> StoreConsts<'_, 'n, S> {
         c: LibKey,
         bucket_scratch: &mut FreezeScratch,
     ) -> Result<(), ConstFail> {
-        let mut consts = Consts::new_in(store.tys.alloc());
-        bucket_scratch.with_batch_alloc(|bucket_alloc, _| {
+        if self.fold_item(store, keys, c)? {
+            return Ok(());
+        }
+        self.eval_full(store, keys, c, bucket_scratch)
+    }
+
+    fn eval_full(
+        &self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey, bucket_scratch: &mut FreezeScratch,
+    ) -> Result<(), ConstFail> {
+        let alloc = store.tys.alloc();
+        let mut saved = store.freeze_consts.take();
+        let mut fresh;
+        let consts = match saved.as_deref_mut() {
+            Some(saved) => saved,
+            None => {
+                fresh = Consts::new_in(alloc);
+                &mut fresh
+            }
+        };
+        let result = bucket_scratch.with_batch_alloc(|bucket_alloc, _| {
             let mut buckets = Some(crate::front2::buckets::Buckets::for_source_in(self.names, self.index, bucket_alloc));
-            let mut r = Records { names: self.names, keys, index: self.index, store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, self.prepared)) };
+            let mut r = Records { names: self.names, keys, index: self.index, store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((consts, self.prepared)) };
             eval_len(&mut r, c)
-        })
+        });
+        store.freeze_consts = saved;
+        result
+    }
+
+    /// Run inside the named-item singleflight so its tee records the body
+    /// text even on this path. A frozen signature alone proves no initializer.
+    fn fold_item(&self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<bool, ConstFail> {
+        let item = checker_of(c);
+        if !matches!(keys.origin(item), Some(Origin::Item(lib)) if *lib == c)
+            || store.maps.const_proofs.is_some()
+            || !store.maps.anon_asked.borrow().is_empty() || !store.maps.qpaths.borrow().is_empty()
+            || !store.maps.inherents.borrow().is_empty() || store.locals.head(item).is_some()
+            || !matches!(self.names.detail_of(c), Some(blaze_surface::ItemDetail::Const { body_holds_items: false }))
+        {
+            return Ok(false);
+        }
+        let Some(row) = self.names.text_of(c) else { return Ok(false) };
+        if row.text.len() > 256 { return Ok(false); }
+        let text = row.text.trim();
+        let Some(decl) = text.strip_prefix("pub ").unwrap_or(text).strip_prefix("const ") else { return Ok(false) };
+        let Some((signature, rhs)) = decl.strip_suffix(';').and_then(|d| d.split_once('=')) else { return Ok(false) };
+        let Some((name, written)) = signature.split_once(':') else { return Ok(false) };
+        // Generic declarations and where clauses need the full checker,
+        // even if the result happens to be a literal.
+        let name = name.trim();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Ok(false);
+        }
+        let Some(&(_, ty)) = crate::front2::types::PRIMS.iter().find(|(name, _)| *name == written.trim()) else { return Ok(false) };
+        let Some(bits) = crate::front2::consts::primitive_bits(rhs, ty) else { return Ok(false) };
+        if !has_const_context(self.names, c) {
+            return Ok(false);
+        }
+        let marks = crate::front2::item_site::item_marks(self.names, c, row.text).map_err(|lost| ConstFail::Body {
+            item, error: crate::front2::body::BodyError::Generics { item: c, why: lost.why() },
+        })?;
+        if marks.is_some() {
+            // lower_at validates the token column against the exact item slice.
+            return Ok(false);
+        }
+        // Resolve the declared type, including shadowing and hygiene, just
+        // as lower_fn does. A named miss may have an isolated evaluation store.
+        if !store.fns.contains_key(&item) {
+            store.ensure(self.names, keys, Want::Fn(c)).map_err(|error| ConstFail::Body {
+                item, error: crate::front2::body::BodyError::Head { item: c, error },
+            })?;
+        }
+        let Some(head) = store.fns.get(&item) else { return Ok(false) };
+        if !head.has_body || store.tys.view().get(head.output) != Some(&ty) { return Ok(false); }
+        store.read_const_body(self.names, keys, item).map_err(|error| ConstFail::Body { item, error })?;
+        file_primitive(store, c, ty, bits);
+        Ok(true)
     }
 }
 
 impl<'n, S: NamesSource<'n>> ConstValues<'n> for StoreConsts<'_, 'n, S> {
     fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
+        if self.fold_item(store, keys, c)? {
+            return Ok(());
+        }
         // Back transient `Buckets` in a per-eval `FreezeScratch` so repeated `StoreConsts::eval`
         // calls inside a single head task release their `ImplRow` tables immediately instead of
         // accumulating in the outer bump-only `FreezeScratch` (`heads_of`).
         let mut bucket_scratch = FreezeScratch::new(512 << 20, 0, blaze_mem::Tag::Infer)
             .map_err(|_| ConstFail::Eval("could not reserve constant-evaluation buckets scratch frame".into()))?;
-        self.eval_in_scratch(store, keys, c, &mut bucket_scratch)
+        self.eval_full(store, keys, c, &mut bucket_scratch)
     }
 }
 
@@ -701,7 +774,8 @@ fn freeze_noting<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
     // the store's value and its temporary a slot each).
     let mut store = store_boxed(sized, pointers, frame, scratch);
     let mut keys = Keys::new_in(scratch);
-    let mut asked: AVec<'a, LibKey> = AVec::new_in(alloc);
+    let mut asked = Covariant::new(CapSet::new(), alloc);
+    let mut last_const = want.key();
     // What the constant evaluator lowered in this store ([`Frozen::eval_lowered`]).
     let mut by_eval = 0u32;
     for _ in 0..=MOST_FREEZE_CONSTS {
@@ -715,13 +789,14 @@ fn freeze_noting<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
             Err(Need::Fail(e)) => return Err(e),
             Err(Need::Const(c)) => c,
         };
-        if asked.contains(&c) {
+        let fresh = with alloc = alloc { asked.insert(c) };
+        if !fresh {
             return Err(FreezeError::Const { want, c, error: ConstRefused::NotFiled });
         }
-        if asked.len() == MOST_FREEZE_CONSTS {
+        if asked.len() > MOST_FREEZE_CONSTS {
             break;
         }
-        asked.push(c);
+        last_const = c;
         // A constant ITEM's value is evaluated from its head (its type) and its body: its head
         // is made first, a need of this cell like any other (seeded from its frozen record),
         // so its type is in the read list beside its value. An anonymous constant (no text in
@@ -736,9 +811,9 @@ fn freeze_noting<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
                 Err(Need::Const(of)) => return Err(FreezeError::Const { want, c, error: ConstRefused::TypeNeedsConst { of } }),
             }
         }
-        eval_const_into(want, c, source, &mut *store, &mut keys, &mut by_eval, scratch)?;
+        eval_const_into(names, want, c, source, &mut *store, &mut keys, &mut by_eval, scratch)?;
     }
-    let c = asked.last().copied().unwrap_or(want.key());
+    let c = last_const;
     Err(FreezeError::Const { want, c, error: ConstRefused::TooMany { most: MOST_FREEZE_CONSTS } })
 }
 
@@ -755,10 +830,10 @@ struct MakingFrame<'n, 'a> {
     const_stack: AVec<'static, HeadFrame<'n>>,
     in_const: Option<LibKey>,
     pending_seed: Option<Want>,
-    asked: AVec<'a, LibKey>,
+    asked: Covariant<'a, CapSet<LibKey>>,
     by_eval: u32,
     noted: AVec<'a, Want>,
-    const_iters: usize,
+    last_const: LibKey,
 }
 
 /// Pooled empty buffers from a finished [`MakingFrame`] kept in [`SeededHeads::free_stores`] so
@@ -768,7 +843,7 @@ struct PooledFrame<'n, 'a> {
     keys: Keys,
     stack: AVec<'static, HeadFrame<'n>>,
     const_stack: AVec<'static, HeadFrame<'n>>,
-    asked: AVec<'a, LibKey>,
+    asked: Covariant<'a, CapSet<LibKey>>,
     noted: AVec<'a, Want>,
 }
 
@@ -787,7 +862,7 @@ impl<'n, 'a> MakingFrame<'n, 'a> {
             asked: pooled.asked,
             by_eval: 0,
             noted: pooled.noted,
-            const_iters: 0,
+            last_const: want.key(),
         }
     }
 }
@@ -820,9 +895,9 @@ fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
             Err(Need::Fail(e)) => return Err(e),
             Err(Need::Const(of)) => return Err(FreezeError::Const { want, c, error: ConstRefused::TypeNeedsConst { of } }),
         }
-        eval_const_into(want, c, source, &mut *frame.store, &mut frame.keys, &mut frame.by_eval, scratch)?;
+        eval_const_into(names, want, c, source, &mut *frame.store, &mut frame.keys, &mut frame.by_eval, scratch)?;
     }
-    while frame.const_iters <= MOST_FREEZE_CONSTS {
+    while frame.asked.len() <= MOST_FREEZE_CONSTS {
         if frame.stack.is_empty() {
             frame.stack.push(HeadFrame::new(want));
         }
@@ -836,14 +911,14 @@ fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
             Err(Need::Fail(e)) => return Err(e),
             Err(Need::Const(c)) => c,
         };
-        if frame.asked.scan_for(&c).is_some() {
+        let fresh = with alloc = alloc { frame.asked.insert(c) };
+        if !fresh {
             return Err(FreezeError::Const { want, c, error: ConstRefused::NotFiled });
         }
-        if frame.asked.len() == MOST_FREEZE_CONSTS {
+        if frame.asked.len() > MOST_FREEZE_CONSTS {
             break;
         }
-        frame.asked.push(c);
-        frame.const_iters += 1;
+        frame.last_const = c;
         if names.seeded_text_of(c).is_some() && !frame.store.made(Want::Fn(c)) {
             frame.keys.item(c).map_err(|clash| FreezeError::Head { want, error: HeadError::Key(clash) })?;
             frame.in_const = Some(c);
@@ -858,13 +933,21 @@ fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
                 Err(Need::Const(of)) => return Err(FreezeError::Const { want, c, error: ConstRefused::TypeNeedsConst { of } }),
             }
         }
-        eval_const_into(want, c, source, &mut *frame.store, &mut frame.keys, &mut frame.by_eval, scratch)?;
+        eval_const_into(names, want, c, source, &mut *frame.store, &mut frame.keys, &mut frame.by_eval, scratch)?;
     }
-    let c = frame.asked.last().copied().unwrap_or(want.key());
+    let c = frame.last_const;
     Err(FreezeError::Const { want, c, error: ConstRefused::TooMany { most: MOST_FREEZE_CONSTS } })
 }
 
+/// Preserve lower_at's edition and cfg reads for each owner, including
+/// primitive memo hits. Missing inputs are diagnosed by the normal lowering.
+fn has_const_context<'n>(names: impl NamesSource<'n>, item: LibKey) -> bool {
+    let Some(krate) = names.crate_of(item) else { return false };
+    names.edition_of(krate).is_some() && names.cfg_atoms(krate).is_some()
+}
+
 fn eval_const_into<'n, H: ConstSource<'n>>(
+    names: impl NamesSource<'n>,
     want: Want,
     c: LibKey,
     source: &mut H,
@@ -873,6 +956,32 @@ fn eval_const_into<'n, H: ConstSource<'n>>(
     by_eval: &mut u32,
     scratch: Alloc<'static>,
 ) -> Result<(), FreezeError> {
+    // A batch may also file siblings or report an infrastructure failure.
+    // Leave those transactions intact. Only a standalone ask is independent.
+    if store.maps.const_proofs.is_none() && store.maps.qpaths.borrow().is_empty() && store.maps.inherents.borrow().is_empty() {
+        if let [ask] = store.maps.anon_asked.get_mut().as_slice()
+            && ask.need == c && ask.body.is_none() && ask.self_ty.is_none()
+            && let Some(bits) = source.primitive(ask)
+                .or_else(|| crate::front2::consts::literal_cast(names, ask))
+            && has_const_context(names, ask.module)
+        {
+            let ty = ask.ty;
+            // Preserve the synthetic item's origin, hygiene checks and key
+            // collision diagnostics, just as check::eval_len_inner does.
+            match crate::front2::anon::file_asked(store, keys) {
+                Ok(_) => file_primitive(store, c, ty, bits),
+                Err(error) => {
+                    let why = format!("constant {:?}: {error}", checker_of(c));
+                    store.maps.anon_failed.insert(c, why.into_boxed_str());
+                }
+            }
+            return Ok(());
+        }
+    }
+    if !matches!(keys.origin(checker_of(c)), Some(Origin::Item(lib)) if *lib == c) {
+        let alloc = store.tys.alloc();
+        store.freeze_consts.get_or_insert_with(|| Box::new_in(Consts::new_in(alloc), alloc));
+    }
     let before = store.lowered;
     let evaluated = source.eval_const(store, keys, c);
     *by_eval = by_eval.saturating_add(store.lowered.saturating_sub(before));
@@ -887,11 +996,18 @@ fn eval_const_into<'n, H: ConstSource<'n>>(
         }
         Err(error) if matches!(want, Want::Members(_)) => {
             let mut s = blaze_own::String::new_in(scratch);
-            let _ = core::fmt::Write::write_fmt(&mut s, format_args!("{error}"));
+            core::fmt::Write::write_fmt(&mut s, format_args!("{error}")).expect("formatting a constant refusal into a string");
             store.maps.anon_failed.insert(c, Box::from(s.as_str()));
             Ok(())
         }
         Err(error) => Err(FreezeError::Const { want, c, error }),
+    }
+}
+
+fn file_primitive(store: &mut Store<'_>, c: LibKey, ty: blaze_typeck::PNode, bits: u128) {
+    store.maps.file_bits_with_ty(c, bits, Some(ty));
+    if let Ok(len) = u64::try_from(bits) {
+        store.maps.const_lens.insert(c, len);
     }
 }
 
@@ -1302,12 +1418,13 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
     }
     let needs_members = matches!(cell, Want::MemberFn(..))
         || heads.iter().any(|(_, h)| matches!(&**h, Head::Trait { .. } | Head::Impl { .. }));
+    let plan = ImportPlan::new(cell, &heads, None, scratch, scratch).map_err(|error| error.at(cell))?;
     if needs_members {
-        cache.0.with_members(names, cell, None, |members| file_keys(cell, members, &heads, dst_keys, scratch))?;
+        cache.0.with_members(names, cell, None, |members| plan.file_keys(cell, members, dst_keys))?;
     } else {
-        file_keys(cell, &[], &heads, dst_keys, scratch)?;
+        plan.file_keys(cell, &[], dst_keys)?;
     }
-    file_named_items(cell, dst, dst_keys, &heads, tys_before, &mut |first| cache.0.key_beginning(names, None, first))?;
+    file_named_items(cell, dst, dst_keys, &plan.items, tys_before, &mut |first| cache.0.key_beginning(names, None, first))?;
     dst.file_heads(cell, heads.into_iter().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
         .map_err(|error| FreezeError::Head { want: cell, error })?;
     for &(at, kind) in refused_regions.iter() {
@@ -1413,28 +1530,32 @@ fn file_frozen_finish<'n>(
     scratch: Alloc<'static>,
     lookup_beginning: &mut dyn FnMut([u8; 16]) -> Option<LibKey>,
 ) -> Result<(), FreezeError> {
-    file_keys(cell, members, &heads, keys, scratch)?;
-    file_named_items(cell, store, keys, &heads, tys_before, lookup_beginning)?;
-    // Each head's recorded regions (form 11) against its record: laid exactly when the record
-    // holds the section, and none only for a kind that holds none.
-    for ((at, head), e) in heads.iter().zip(frozen.heads()) {
-        let h = (**head).as_ref();
-        let fits = match e.recorded {
-            RecordedRegions::None => !h.holds_regions(),
-            RecordedRegions::Laid => h.regions().is_some(),
-            RecordedRegions::Refused(_) => h.holds_regions() && h.regions().is_none(),
-        };
-        if !fits {
-            return Err(FreezeError::Record { want: cell, at: *at, error: HeadRecordError::Shape { what: "a head's recorded regions disagree with its record (D148, form 11)" } });
-        }
-    }
+    let entries;
+    let local;
+    let refused = if let Some(imports) = frozen.imports {
+        entries = imports.entries.pin();
+        let slot = entries.get_or_insert(cell, std::sync::OnceLock::new());
+        // Only inspect decoded, immutable head fields under OnceLock. Resolving names,
+        // recording reads and interning types never happen inside the initializer.
+        let plan = slot.get_or_init(|| {
+            #[cfg(test)]
+            imports.builds.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ImportPlan::new(cell, &heads, Some(frozen), scratch, imports.alloc)
+        }).as_ref().map_err(|error| error.at(cell))?;
+        plan.file_keys(cell, members, keys)?;
+        file_named_items(cell, store, keys, &plan.items, tys_before, lookup_beginning)?;
+        plan.refused.as_slice()
+    } else {
+        local = ImportPlan::new(cell, &heads, Some(frozen), scratch, scratch).map_err(|error| error.at(cell))?;
+        local.file_keys(cell, members, keys)?;
+        file_named_items(cell, store, keys, &local.items, tys_before, lookup_beginning)?;
+        local.refused.as_slice()
+    };
     store.file_heads(cell, heads.into_iter().map(|(at, h)| (at, blaze_own::Box::into_inner(h)))).map_err(|error| FreezeError::Head { want: cell, error })?;
     // The same step files each soft refusal into the store's regions: a reader is told its
     // kind by name, as in the store that made it, never `NoHead`.
-    for e in frozen.heads() {
-        if let RecordedRegions::Refused(kind) = e.recorded {
-            store.regions.file_unlaid(head_record::regions_key(e.at), kind, kind.name());
-        }
+    for &(key, kind) in refused {
+        store.regions.file_unlaid(key, kind, kind.name());
     }
     Ok(())
 }
@@ -1459,7 +1580,7 @@ fn has_member_list<'n, N: NamesSource<'n>>(names: N, cell: Want) -> bool {
 }
 
 /// The members of a trait or impl identified by [`has_member_list`], filtered to
-/// only the members and texts needed by [`fn_text`] and [`file_keys`].
+/// only the members and texts needed by [`fn_text`] and [`ImportPlan::file_keys`].
 fn container_members<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>) -> blaze_own::Vec<MemberText<'n>, Alloc<'a>> {
     let mut out = blaze_own::Vec::new_in(alloc);
     let container = checker_of(cell.key());
@@ -1584,10 +1705,176 @@ pub(crate) fn member_definition<'n, N: NamesSource<'n>>(names: N, keys: &Keys, i
     head.text
 }
 
-/// The job's key origins a seeded cell's heads name, filed as its lowering files them
-/// (heads.rs `keys.member`): a struct's or union's constructor; a trait's fns, associated
-/// types and constants; an impl's fns and constants. A member the heads do not name (one its
-/// crate's cfg leaves out) is not filed.
+/// One table per immutable request. A Want identifies a frozen cell, not a source
+/// file. No plan borrows a worker's records, arena, type table or read recorder.
+pub struct FrozenImportPlans {
+    entries: blaze_core::SharedMap<Want, std::sync::OnceLock<Result<ImportPlan<SharedAlloc<'static>>, PlanError>>, SharedAlloc<'static>>,
+    alloc: SharedAlloc<'static>,
+    #[cfg(test)]
+    builds: core::sync::atomic::AtomicU32,
+}
+
+impl FrozenImportPlans {
+    pub fn new(alloc: SharedAlloc<'static>) -> Self {
+        Self {
+            entries: blaze_core::SharedMap::new_in("ladder.frozen import plans", alloc),
+            alloc,
+            #[cfg(test)]
+            builds: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NamedItem {
+    Direct(LibKey),
+    Beginning(ItemKey),
+}
+
+#[derive(Clone, Copy)]
+struct PlanError {
+    at: HeadAt,
+    what: &'static str,
+}
+
+impl PlanError {
+    fn at(self, want: Want) -> FreezeError {
+        FreezeError::Record { want, at: self.at, error: HeadRecordError::Shape { what: self.what } }
+    }
+}
+
+/// Only the frozen head determines these operations. In particular we cache a
+/// prefix *question*, never an answer from the first reader's scope.
+struct ImportPlan<A: core::alloc::Allocator> {
+    members: blaze_own::Vec<(MemberKind, ItemKey), A>,
+    items: blaze_own::Vec<NamedItem, A>,
+    ctor: bool,
+    defaults: blaze_own::Vec<blaze_own::String<A>, A>,
+    refused: blaze_own::Vec<(ItemKey, head_record::Unlaid), A>,
+}
+
+impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
+    fn new(
+        cell: Want,
+        heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
+        frozen: Option<&FrozenHead<'_>>,
+        scratch: Alloc<'static>,
+        alloc: A,
+    ) -> Result<Self, PlanError> {
+        let mut plan = Self {
+            members: blaze_own::Vec::new_in(alloc),
+            items: blaze_own::Vec::new_in(alloc),
+            ctor: false,
+            defaults: blaze_own::Vec::new_in(alloc),
+            refused: blaze_own::Vec::new_in(alloc),
+        };
+        if let Some(frozen) = frozen {
+            for ((at, head), e) in heads.iter().zip(frozen.heads()) {
+                let h = (**head).as_ref();
+                let fits = match e.recorded {
+                    RecordedRegions::None => !h.holds_regions(),
+                    RecordedRegions::Laid => h.regions().is_some(),
+                    RecordedRegions::Refused(kind) => {
+                        plan.refused.push((head_record::regions_key(e.at), kind));
+                        h.holds_regions() && h.regions().is_none()
+                    }
+                };
+                if !fits {
+                    return Err(PlanError { at: *at, what: "a head's recorded regions disagree with its record (D148, form 11)" });
+                }
+            }
+        }
+        for (at, head) in heads {
+            match &**head {
+                Head::Impl { head, preds, .. } => {
+                    plan.members.extend(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
+                    plan.members.extend(head.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
+                    if let Some(t) = head.trait_ {
+                        plan.items.push(NamedItem::Beginning(t));
+                    }
+                    if let Some(p) = preds {
+                        plan.clauses(&p.clauses);
+                    }
+                }
+                Head::Trait { head, extra, supers, preds, assoc_side, .. } => {
+                    plan.members.extend(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
+                    plan.items.extend(supers.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
+                    if let Some(x) = extra {
+                        plan.members.extend(x.assoc.iter().map(|a| (MemberKind::Type, a.item)));
+                        plan.members.extend(x.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
+                        plan.clauses(&x.supertraits);
+                    }
+                    if let Some(p) = preds {
+                        plan.clauses(&p.clauses);
+                    }
+                    for side in assoc_side.iter() {
+                        if let Some(b) = &side.bounds {
+                            plan.clauses(&b.clauses);
+                        }
+                    }
+                }
+                Head::Adt { row, preds, field_defaults, .. } => {
+                    if row.kind == blaze_typeck::AdtKind::Enum {
+                        plan.items.extend(row.variants.iter().map(|v| NamedItem::Beginning(v.key)));
+                    } else {
+                        plan.ctor = true;
+                    }
+                    field_defaults_for_plan(*at, checker_of(cell.key()), row, field_defaults, heads, scratch, &mut plan.defaults, alloc)?;
+                    if let Some(p) = preds {
+                        plan.clauses(&p.clauses);
+                    }
+                }
+                Head::Fn { preds, .. } | Head::Opaque { preds, .. } => {
+                    if let Some(p) = preds {
+                        plan.clauses(&p.clauses);
+                    }
+                }
+                Head::TraitAlias { head, .. } => {
+                    plan.items.extend(head.traits.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
+                    plan.clauses(&head.clauses);
+                }
+                Head::Ctor { .. } | Head::Alias { .. } | Head::AliasRefused { .. } | Head::FnRefused { .. } => {}
+            }
+            if let (Want::MemberFn(..), HeadAt::Fn(k), Head::Fn { .. } | Head::FnRefused { .. }) = (cell, *at, &**head) {
+                plan.members.push((MemberKind::Fn, k));
+            }
+        }
+        plan.members.sort_unstable();
+        Ok(plan)
+    }
+
+    fn clauses(&mut self, clauses: &[blaze_typeck::PClause]) {
+        use blaze_typeck::PClause;
+        for c in clauses {
+            match *c {
+                PClause::Trait { trait_, .. } | PClause::Projection { trait_, .. } | PClause::ForFields { trait_, .. } => {
+                    self.items.push(NamedItem::Beginning(trait_));
+                }
+                PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => {}
+            }
+        }
+    }
+
+    fn file_keys(&self, cell: Want, members: &[MemberText<'_>], keys: &Keys) -> Result<(), FreezeError> {
+        let container = checker_of(cell.key());
+        let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
+        keys.item(cell.key()).map_err(clash)?;
+        if self.ctor {
+            keys.member(container, MemberKind::Ctor, "").map_err(clash)?;
+        }
+        for name in self.defaults.iter() {
+            keys.member(container, MemberKind::Anon, name.as_str()).map_err(clash)?;
+        }
+        // Retain the importing scope's order and names (including cfg selection).
+        for m in members {
+            if self.members.binary_search(&(m.kind, m.key)).is_ok() {
+                keys.member(container, m.kind, m.name).map_err(clash)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The library key of each ADT and fn an imported record's types name (the store's type nodes
 /// past `from`, which the import added), filed in the body's `keys` as lowering the head would
 /// have filed it when it resolved the path that names it. Found through the IMPORT's names
@@ -1598,29 +1885,11 @@ pub(crate) fn member_definition<'n, N: NamesSource<'n>>(names: N, keys: &Keys, i
 /// `Keys::library_in` of each such item through its own recorded view (buckets.rs
 /// `coherence_wants` and `inherent_crates`, `facts.library`): 41 reads more than the lowering
 /// store on a 40-link method chain (front2 tables/enter_once_tests.rs, 2026-11-21).
-fn file_clauses(
-    clauses: &[blaze_typeck::PClause],
-    file_key: &mut impl FnMut(ItemKey) -> Result<(), FreezeError>,
-) -> Result<(), FreezeError> {
-    for c in clauses {
-        match *c {
-            blaze_typeck::PClause::Trait { trait_, .. }
-            | blaze_typeck::PClause::Projection { trait_, .. }
-            | blaze_typeck::PClause::ForFields { trait_, .. } => file_key(trait_)?,
-            blaze_typeck::PClause::Const { .. }
-            | blaze_typeck::PClause::TypeOutlives { .. }
-            | blaze_typeck::PClause::RegionOutlives { .. }
-            | blaze_typeck::PClause::RowLacks { .. } => {}
-        }
-    }
-    Ok(())
-}
-
 fn file_named_items<'n>(
     cell: Want,
     store: &Store<'n>,
     keys: &Keys,
-    heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
+    items: &[NamedItem],
     from: usize,
     lookup_beginning: &mut dyn FnMut([u8; 16]) -> Option<LibKey>,
 ) -> Result<(), FreezeError> {
@@ -1641,122 +1910,31 @@ fn file_named_items<'n>(
         Ok(())
     };
     let view = store.tys.view();
-    for node in view.nodes().skip(from) {
+    // PortableTys deduplicates against the receiving store. Only its own new
+    // nodes require filing, independent of the first worker's type numbering.
+    use blaze_typeck::PNode;
+    for i in from..view.len() {
+        let node = view.get(blaze_typeck::PTy(u32::try_from(i).expect("portable type index"))).expect("node in snapshot");
         let k = match *node {
-            blaze_typeck::PNode::Adt(k, _)
-            | blaze_typeck::PNode::FnDef(k, _)
-            | blaze_typeck::PNode::Foreign(k)
-            | blaze_typeck::PNode::ExTrait(k, _)
-            | blaze_typeck::PNode::ExAuto(k)
-            | blaze_typeck::PNode::Alias { trait_: k, .. }
-            | blaze_typeck::PNode::ExProj { trait_: k, .. } => k,
-            _ => continue,
+            PNode::Adt(k, _)
+            | PNode::FnDef(k, _)
+            | PNode::Foreign(k)
+            | PNode::ExTrait(k, _)
+            | PNode::ExAuto(k)
+            | PNode::Alias { trait_: k, .. }
+            | PNode::ExProj { trait_: k, .. } => k,
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never
+            | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..)
+            | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..) | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Opaque(..) | PNode::Infer | PNode::Error
+            | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_) => continue,
         };
         file_key(k)?;
     }
-    for (_, head) in heads.iter() {
-        match &**head {
-            Head::Impl { head, preds, .. } => {
-                if let Some(t) = head.trait_ {
-                    file_key(t)?;
-                }
-                if let Some(p) = preds {
-                    file_clauses(&p.clauses, &mut file_key)?;
-                }
-            }
-            Head::Trait { extra, supers, preds, assoc_side, .. } => {
-                for &(lib, _) in supers.iter() {
-                    keys.item(lib).map_err(clash)?;
-                }
-                if let Some(x) = extra {
-                    file_clauses(&x.supertraits, &mut file_key)?;
-                }
-                if let Some(p) = preds {
-                    file_clauses(&p.clauses, &mut file_key)?;
-                }
-                for side in assoc_side.iter() {
-                    if let Some(b) = &side.bounds {
-                        file_clauses(&b.clauses, &mut file_key)?;
-                    }
-                }
-            }
-            Head::Adt { row, preds, .. } => {
-                if row.kind == blaze_typeck::AdtKind::Enum {
-                    for v in row.variants.iter() {
-                        file_key(v.key)?;
-                    }
-                }
-                if let Some(p) = preds {
-                    file_clauses(&p.clauses, &mut file_key)?;
-                }
-            }
-            Head::Fn { preds, .. } | Head::Opaque { preds, .. } => {
-                if let Some(p) = preds {
-                    file_clauses(&p.clauses, &mut file_key)?;
-                }
-            }
-            Head::TraitAlias { head, .. } => {
-                for &(lib, _) in head.traits.iter() {
-                    keys.item(lib).map_err(clash)?;
-                }
-                file_clauses(&head.clauses, &mut file_key)?;
-            }
-            Head::Ctor { .. } | Head::Alias { .. } | Head::AliasRefused { .. } | Head::FnRefused { .. } => {}
-        }
-    }
-    Ok(())
-}
-
-fn file_keys(cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)], keys: &Keys, scratch: Alloc<'static>) -> Result<(), FreezeError> {
-    let container = checker_of(cell.key());
-    let clash = |error| FreezeError::Head { want: cell, error: HeadError::Key(error) };
-    // The cell's own library key (e.g. an impl or trait container whose members are filed
-    // below): without it, asking `fn_sig` of an imported member looks up the container's
-    // library key through the body's recorded `NamesSource::key_beginning`.
-    keys.item(cell.key()).map_err(clash)?;
-    for (at, head) in heads.iter() {
-        match &**head {
-            Head::Adt { row, field_defaults, .. } => {
-                if row.kind != blaze_typeck::AdtKind::Enum {
-                    keys.member(container, MemberKind::Ctor, "").map_err(clash)?;
-                }
-                file_field_defaults(cell, *at, container, row, field_defaults, heads, keys, scratch)?;
-            }
-            Head::Trait { head, extra, .. } => {
-                for m in members.iter() {
-                    let named = match m.kind {
-                        MemberKind::Fn => head.fns.iter().any(|(_, k)| *k == m.key),
-                        MemberKind::Type => extra.as_ref().is_some_and(|x| x.assoc.iter().any(|a| a.item == m.key)),
-                        MemberKind::Const => extra.as_ref().is_some_and(|x| x.consts.iter().any(|(_, k)| *k == m.key)),
-                        MemberKind::Ctor | MemberKind::Anon => false,
-                    };
-                    if named {
-                        keys.member(container, m.kind, m.name).map_err(clash)?;
-                    }
-                }
-            }
-            Head::Impl { head, .. } => {
-                for m in members.iter() {
-                    let named = match m.kind {
-                        MemberKind::Fn => head.fns.iter().any(|(_, k)| *k == m.key),
-                        MemberKind::Const => head.consts.iter().any(|(_, k)| *k == m.key),
-                        MemberKind::Type | MemberKind::Ctor | MemberKind::Anon => false,
-                    };
-                    if named {
-                        keys.member(container, m.kind, m.name).map_err(clash)?;
-                    }
-                }
-            }
-            Head::Fn { .. } | Head::FnRefused { .. } => {
-                if let (Want::MemberFn(..), HeadAt::Fn(k)) = (cell, *at) {
-                    for m in members.iter() {
-                        if m.kind == MemberKind::Fn && m.key == k {
-                            keys.member(container, m.kind, m.name).map_err(clash)?;
-                        }
-                    }
-                }
-            }
-            _ => {}
+    for &item in items {
+        match item {
+            NamedItem::Direct(lib) => { keys.item(lib).map_err(clash)?; }
+            NamedItem::Beginning(k) => file_key(k)?,
         }
     }
     Ok(())
@@ -1771,35 +1949,36 @@ fn file_keys(cell: Want, members: &[MemberText<'_>], heads: &[(HeadAt, blaze_own
 /// A default whose head is not in the record, or whose key is not the one its name gives (a
 /// record made under another naming), is refused by name, never filed under a guessed name.
 #[expect(clippy::too_many_arguments, reason = "the parts of one ADT head and the record it came in")]
-fn file_field_defaults(
-    cell: Want,
+fn field_defaults_for_plan<A: core::alloc::Allocator + Copy>(
     at: HeadAt,
     container: ItemKey,
     row: &crate::front2::heads::AdtRow,
     field_defaults: &[Option<ItemKey>],
     heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
-    keys: &Keys,
     scratch: Alloc<'static>,
-) -> Result<(), FreezeError> {
+    defaults: &mut blaze_own::Vec<blaze_own::String<A>, A>,
+    alloc: A,
+) -> Result<(), PlanError> {
     if field_defaults.is_empty() {
         return Ok(());
     }
-    let shape = |what| FreezeError::Record { want: cell, at, error: HeadRecordError::Shape { what } };
+    let mut texts = blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: scratch, capacity: None });
+    for (at, h) in heads {
+        if let (HeadAt::Fn(k), Head::Fn { head, .. }) = (*at, &**h) {
+            texts.entry(k).or_insert(head.text);
+        }
+    }
+    let shape = |what| PlanError { at, what };
     for (vi, variant) in row.variants.iter().enumerate() {
         for (j, i) in variant.fields.range().enumerate() {
             let Some(dk) = *field_defaults.get(i).ok_or(shape("an ADT's field defaults hold fewer rows than its fields"))? else { continue };
-            let text = heads
-                .iter()
-                .find_map(|(a, h)| match (a, &**h) {
-                    (HeadAt::Fn(k), Head::Fn { head, .. }) if *k == dk => Some(head.text),
-                    _ => None,
-                })
+            let text = texts.get(&dk).copied()
                 .ok_or(shape("an ADT's field default has no fn head in the ADT's record (head_digest.rs `want_heads`)"))?;
             let name = crate::front2::heads::field_default_name(vi, j, text, scratch);
             if member_key_of(container, MemberKind::Anon, name.as_str()) != dk {
                 return Err(shape("an ADT's field default's key is not the one its place and text name (heads.rs `field_default_name`)"));
             }
-            keys.member(container, MemberKind::Anon, name.as_str()).map_err(|error| FreezeError::Head { want: cell, error: HeadError::Key(error) })?;
+            defaults.push(blaze_own::String::from_str_in(name.as_str(), alloc));
         }
     }
     Ok(())
@@ -1811,6 +1990,7 @@ pub struct FrozenHead<'b> {
     bytes: &'b [u8],
     want: Want,
     count: u32,
+    imports: Option<&'b FrozenImportPlans>,
 }
 
 /// One head of a frozen head, borrowed from it.
@@ -1828,6 +2008,13 @@ pub struct FrozenEntry<'b> {
 }
 
 impl<'b> FrozenHead<'b> {
+    /// Use one immutable request's plans. As with the request's frozen byte table,
+    /// every full Want (including its defining unit) must identify one record.
+    pub fn with_imports(mut self, imports: &'b FrozenImportPlans) -> Self {
+        self.imports = Some(imports);
+        self
+    }
+
     /// `bytes` checked as a frozen head: its header, every entry's tag, and the records back
     /// to back to the end. Nothing is copied.
     pub fn read(bytes: &'b [u8]) -> Result<FrozenHead<'b>, FrozenError> {
@@ -1847,7 +2034,7 @@ impl<'b> FrozenHead<'b> {
         if dir_end > bytes.len() {
             return Err(FrozenError::Short { what: "the directory" });
         }
-        let frozen = FrozenHead { bytes, want, count };
+        let frozen = FrozenHead { bytes, want, count, imports: None };
         let mut next = 0u32;
         for i in 0..count {
             let (at_b, offset, len) = frozen.entry_raw(i);
@@ -1983,6 +2170,11 @@ pub trait HeadSource {
 
 /// A [`HeadSource`] a [`freeze_seeded`] asks for the value of a constant a head's type holds.
 pub trait ConstSource<'n>: HeadSource {
+    /// Only name-free primitive expressions. Cast targets need a binding
+    /// lookup by each owner and are deliberately outside this memo.
+    fn primitive(&mut self, ask: &crate::front2::anon::Ask) -> Option<u128> {
+        crate::front2::consts::primitive_bits(&ask.text, ask.ty)
+    }
     /// Constant `c` evaluated and its bits filed in `store` ([`ConstValues::eval`]).
     fn eval_const(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstRefused>;
 }
@@ -2112,7 +2304,7 @@ impl<'a> OwnedHead<'a> {
     }
 
     pub(super) fn view(&self) -> FrozenHead<'_> {
-        FrozenHead { bytes: &self.bytes, want: self.want, count: self.count }
+        FrozenHead { bytes: &self.bytes, want: self.want, count: self.count, imports: None }
     }
 }
 
@@ -2268,6 +2460,8 @@ pub struct SeededHeads<'n, 'a, N> {
     pub attempts: u32,
     /// What evaluates a constant a head's type holds ([`ConstSource::eval_const`]).
     consts: Option<&'a mut (dyn ConstValues<'n> + 'a)>,
+    /// Anonymous need keys include module, type, expression and hygiene.
+    primitives: Covariant<'a, CapMap<LibKey, u128>>,
     /// The wants all its freezes made by lowering (heads.rs `Store::lowered`), outside constant
     /// evaluation ([`Frozen::lowered`]).
     pub lowered: u32,
@@ -2478,7 +2672,7 @@ pub struct SeededHeadsOpts<'n, 'a, N> {
     pub frame: &'n blaze_mem::Frame,
     pub scratch: Alloc<'static>,
     pub alloc: Alloc<'a>,
-    /// `None`: a head whose type holds a constant is refused ([`ConstRefused::NoEvaluator`]).
+    /// `None`: a constant requiring full evaluation is refused ([`ConstRefused::NoEvaluator`]).
     pub consts: Option<&'a mut (dyn ConstValues<'n> + 'a)>,
     /// The heads known before a freeze ([`KnownHeads`]); `None`: every cell is frozen here. A
     /// cell taken from it keeps no reads ([`HeadCells::cell`] answers it with none), so a head
@@ -2511,6 +2705,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             plant: FailPlant::Rule,
             attempts: 0,
             consts: o.consts,
+            primitives: Covariant::new(CapMap::new(), o.alloc),
             lowered: 0,
             eval_lowered: 0,
             reentered: 0,
@@ -2753,7 +2948,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                 keys: Keys::new_in(self.scratch),
                 stack: AVec::new_in(self.scratch),
                 const_stack: AVec::new_in(self.scratch),
-                asked: AVec::new_in(self.alloc),
+                asked: Covariant::new(CapSet::new(), self.alloc),
                 noted: AVec::new_in(self.alloc),
             }
         };
@@ -3040,6 +3235,15 @@ pub const MOST_MAKING: usize = 1 << 12;
 pub const MOST_ATTEMPTS: usize = 2 << 20;
 
 impl<'n, N: NamesSource<'n>> ConstSource<'n> for SeededHeads<'n, '_, N> {
+    fn primitive(&mut self, ask: &crate::front2::anon::Ask) -> Option<u128> {
+        if let Some(&bits) = self.primitives.get().0.get(&ask.need) {
+            return Some(bits);
+        }
+        let bits = crate::front2::consts::primitive_bits(&ask.text, ask.ty)?;
+        with alloc = self.alloc { self.primitives.insert(ask.need, bits); }
+        Some(bits)
+    }
+
     fn eval_const(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstRefused> {
         match self.consts.as_deref_mut() {
             Some(values) => values.eval(store, keys, c).map_err(ConstRefused::Eval),
@@ -3275,6 +3479,159 @@ fn verified_text_hit_still_checks_the_recorded_extent() {
 #[cfg(test)]
 mod singleflight_hook_tests {
     use super::*;
+
+    #[test]
+    fn primitive_lengths_freeze_without_an_evaluator() {
+        use super::super::head_tests::{a, cells, world_of};
+        let (names, sized, frame) = world_of("#![no_std]
+            pub struct A(pub [u8; 32], pub [u8; 1 << 10]);
+            pub struct B(pub [u8; 1 << 10]);");
+        let mut source = SeededHeads::new(SeededHeadsOpts {
+            names, sized, pointers: Pointers::NOT_LOOKED_UP, frame, scratch: a(), alloc: a(),
+            consts: None, known: None, owners: None,
+        });
+        let mut count = 0;
+        for want in cells(names).iter().copied().filter(|w| matches!(w, Want::Adt(_))) {
+            let (_, reads) = source.cell(want).expect("a primitive length needs no evaluator");
+            assert_eq!(reads.consts.len(), 1, "32 is already a literal in the type builder");
+            assert_eq!(reads.consts[0].1, 1024);
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        assert_eq!(source.primitives.get().0.len(), 1);
+        assert_eq!(source.eval_lowered, 0);
+    }
+
+    #[test]
+    fn primitive_widths_and_refusals() {
+        use crate::front2::consts::primitive_bits;
+        use blaze_typeck::{IntTy, PNode, UintTy};
+        let u = PNode::Uint(UintTy::U8);
+        let i = PNode::Int(IntTy::I8);
+        assert_eq!(primitive_bits("((0x0_f_u8) + (0b1))", u), Some(16));
+        assert_eq!(primitive_bits("!0o7", u), Some(248));
+        assert_eq!(primitive_bits("-8 >> 1u32", i), Some(252));
+        assert_eq!(primitive_bits("255 + 1", u), None);
+        assert_eq!(primitive_bits("-128 / -1", i), None);
+        assert_eq!(primitive_bits("1 << 8", u), None);
+        assert_eq!(primitive_bits("2 % 0", u), None);
+        assert_eq!(primitive_bits("1u16", u), None);
+        assert_eq!(primitive_bits("N + 1", u), None);
+        assert_eq!(primitive_bits("-128 % -1", i), None);
+        assert_eq!(primitive_bits("1 << -1", i), None);
+        assert_eq!(primitive_bits("0b102", u), None);
+        assert_eq!(primitive_bits("1u8u8", u), None);
+        assert_eq!(primitive_bits("0xff + 0", u), Some(255));
+        let size = PNode::Uint(UintTy::Usize);
+        assert_eq!(primitive_bits("0 >> 32", size), None);
+        assert_eq!(primitive_bits("0x100000000 - 1", size), None);
+        assert_eq!(primitive_bits("!0", size), None);
+        assert_eq!(primitive_bits("1 << 31", size), Some(1u128 << 31));
+        assert_eq!(primitive_bits("-1", PNode::Int(IntTy::Isize)), None);
+        assert_eq!(primitive_bits("1 << 63", PNode::Uint(UintTy::U64)), Some(1u128 << 63));
+    }
+
+    #[test]
+    fn literal_cast_checks_source_width_and_resolves_the_target() {
+        use super::super::head_tests::world_of;
+        use crate::front2::{anon::Ask, consts::literal_cast};
+        use blaze_typeck::{PNode, UintTy};
+        let (names, _, _) = world_of("#![no_std]\npub struct A;");
+        let module = names.root_module(0).expect("app root");
+        let cast = |text: &str, ty| {
+            let ask = Ask::of(module, PNode::Uint(ty), parser::Edition::Edition2021, text).expect("typed expression");
+            literal_cast(names, &ask)
+        };
+        assert_eq!(cast("-1i8 as u16", UintTy::U16), Some(65535));
+        assert_eq!(cast("257u16 as u8", UintTy::U8), Some(1));
+        assert_eq!(cast("256u8 as u16", UintTy::U16), None);
+        assert_eq!(cast("1u8 as u16", UintTy::U8), None);
+        assert_eq!(cast("1 + 2 as u8", UintTy::U8), None);
+    }
+
+    #[test]
+    fn named_length_is_filed_once_and_reads_its_definition() {
+        use super::super::head_tests::{CORE_AT, a, cells, world_of};
+        use super::super::recorder::{Recorder, RecorderOpts, TableRead};
+        use super::super::view::{Tables, TablesOpts};
+        struct Counted<V> {
+            inner: V,
+            calls: usize,
+        }
+        impl<'n, V: ConstValues<'n>> ConstValues<'n> for Counted<V> {
+            fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
+                self.calls += 1;
+                self.inner.eval(store, keys, c)
+            }
+        }
+        let (records, sized, frame) = world_of("#![no_std]
+            pub const N: usize = 16;
+            pub struct Pair { pub left: [u8; N], pub right: [u8; N] }");
+        let wants = cells(records);
+        let pair = wants.iter().copied().find(|w| matches!(w, Want::Adt(_))).expect("Pair");
+        let reads = Recorder::new(RecorderOpts { alloc: a() });
+        let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &reads });
+        let index = Index::from_source_in(records, &[CORE_AT], a()).unwrap_or_else(|_| panic!("lang index"));
+        let prepared = Prepares::new_in(frame.alloc(blaze_own::Erased::new(frame)).bump());
+        let mut values = Counted { inner: StoreConsts { names, index: &index, prepared }, calls: 0 };
+        let mut source = SeededHeads::new(SeededHeadsOpts {
+            names: records, sized, pointers: Pointers::NOT_LOOKED_UP, frame, scratch: a(), alloc: a(),
+            consts: Some(&mut values), known: None, owners: None,
+        });
+        let (_, first) = source.cell(pair).expect("freeze Pair");
+        let &[(key, 16)] = first.consts else { panic!("both fields must share N") };
+        let attempts = source.attempts;
+        assert_eq!(source.cell(pair).expect("cached Pair").1.consts, &[(key, 16)]);
+        assert_eq!(source.attempts, attempts);
+        drop(source);
+        assert_eq!(values.calls, 1);
+        assert!(reads.finish().expect("evaluation reads").contains(&TableRead::Text { key }));
+    }
+
+    #[test]
+    fn one_frozen_plan_replays_names_in_twelve_separate_stores() {
+        use super::super::head_tests::{CORE_AT, a, cells, world_of};
+        use super::super::recorder::{Recorder, RecorderOpts, TableRead};
+        use super::super::view::{Tables, TablesOpts};
+        use blaze_scope::names_cells::NameCell;
+
+        const APP: &str = "#![no_std]
+            pub trait Bound {}
+            pub struct Row<T: Bound> { pub value: T }";
+        let (records, sized, frame) = world_of(APP);
+        let wants = cells(records);
+        let cell = wants.iter().copied().find(|w| matches!(w, Want::Adt(_))).expect("Row");
+        let bound = wants.iter().copied().find(|w| matches!(w, Want::Members(_))).expect("Bound").key();
+        let frozen = freeze(records, sized, Pointers::NOT_LOOKED_UP, cell, frame, a(), a()).expect("freeze Row");
+        let plans = FrozenImportPlans::new(blaze_own::testing::heap().shared());
+        let head = FrozenHead::read(&frozen.bytes).expect("read Row");
+        let import = |head: FrozenHead<'_>, prefile: bool| {
+            let (records, sized, frame) = world_of(APP);
+            let reads = Recorder::new(RecorderOpts { alloc: a() });
+            let names = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &reads });
+            let store = Store::new(sized, frame, a());
+            let keys = Keys::new_in(a());
+            if prefile {
+                keys.item(bound).expect("prefile Bound");
+            }
+            file_frozen_cached(names, cell, head, &store, &keys, &FrozenImportCache::new(a()), a()).expect("import Row");
+            assert!(keys.origin(checker_of(bound)).is_some());
+            reads.finish().expect("import reads")
+        };
+        let baseline = import(head, false);
+        assert!(baseline.contains(&TableRead::Names(NameCell::Beginning { first: checker_of(bound).0.to_be_bytes() })));
+        let shared = head.with_imports(&plans);
+        let expected = baseline.as_slice();
+        std::thread::scope(|scope| {
+            for worker in 0..12 {
+                scope.spawn(move || {
+                    let reads = import(shared, worker % 2 == 1);
+                    assert_eq!(reads.as_slice(), expected);
+                });
+            }
+        });
+        assert_eq!(plans.builds.load(core::sync::atomic::Ordering::Relaxed), 1);
+    }
 
     struct DefaultKnown;
 

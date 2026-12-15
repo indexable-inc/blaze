@@ -182,6 +182,12 @@ pub trait NamesSource<'n>: Copy {
         None
     }
 
+    /// Only bare record readers can reuse a store-local private method
+    /// result without replaying table reads.
+    fn unrecorded_frame(self) -> Option<&'n blaze_mem::Frame> {
+        None
+    }
+
     /// The solved names, for a caller of a function not yet switched to a source; `None` over
     /// records (the caller then notes [`NamesSource::gap`] naming itself and refuses).
     fn solved(self) -> Option<&'n Names<'n>>;
@@ -1474,6 +1480,12 @@ impl ExactSizeIterator for VariantIter<'_> {}
 
 /// Every crate's names through its two records: the second [`NamesSource`] (as `&Records`).
 pub struct Records<'n> {
+    /// A verified trait item's block-bearing header length, including
+    /// negative answers. Positions are relative to this reader's item text.
+    trait_headers: RefCell<HashMap<ItemKey, Option<usize>, Alloc<'n>>>,
+    method_views: Cell<Option<&'n super::borrows::MethodViews>>,
+    method_views_active: Cell<bool>,
+    view_langs: Cell<Option<(&'n [usize], blaze_id::ContentId)>>,
     slots: &'n [CrateSlot<'n>],
     scopes: RefCell<HashMap<ItemKey, &'n ScopeView<'n>, Alloc<'n>>>,
     enums: RefCell<HashMap<ItemKey, blaze_scope::names_record::Variants<'n>, Alloc<'n>>>,
@@ -1686,6 +1698,47 @@ enum SolverSnapshot<'n> {
 }
 
 impl<'n> Records<'n> {
+    pub(super) fn trait_header_len(&self, key: ItemKey, scan: impl FnOnce() -> Option<usize>) -> Option<usize> {
+        if let Some(&len) = self.trait_headers.borrow().get(&key) {
+            return len;
+        }
+        let len = scan();
+        self.trait_headers.borrow_mut().insert(key, len);
+        len
+    }
+
+    /// The request owns every summary. A worker's no-drop frame only borrows the table.
+    pub fn share_method_views(&self, views: &'n super::borrows::MethodViews) {
+        self.method_views.set(Some(views));
+    }
+
+    /// A nested store on this worker must not wait for a summary being
+    /// computed by this reader, even when the store has its own work stack.
+    pub(super) fn method_views_active(&self) -> &Cell<bool> {
+        &self.method_views_active
+    }
+
+    pub(super) fn method_views(&self, scope: &[usize]) -> Option<(&'n super::borrows::MethodViews, &'n [usize], blaze_id::ContentId, &'n blaze_mem::Frame)> {
+        let views = self.method_views.get()?;
+        let (langs, identity) = match self.view_langs.get() {
+            Some((langs, identity)) if langs == scope => (langs, identity),
+            Some(_) => return None,
+            None => {
+                // The solver snapshot covers records and shelves, while the
+                // lang lookup also depends on this ordered subset of crates.
+                let mut hash = blaze_ids::Hasher::new("front2 method view lang scope 1");
+                for &krate in scope {
+                    hash.id(&self.keys.get(krate)?.0);
+                }
+                let langs: &'n [usize] = self.frame.alloc_slice_copy(scope);
+                let identity = hash.finish();
+                self.view_langs.set(Some((langs, identity)));
+                (langs, identity)
+            }
+        };
+        Some((views, langs, identity, self.frame))
+    }
+
     /// Bind this stretch's reader and table view to one member group's lazy digest.
     /// The group must have a single ordered crate inventory, immutable records,
     /// proc-macro flags and shelf generation. Never keep the slot in a BSF1 front
@@ -1769,6 +1822,10 @@ impl<'n> Records<'n> {
         let mut slots = blaze_own::Vec::with_capacity_in(keys.len(), bump);
         slots.resize_with(keys.len(), CrateSlot::default);
         Records {
+            trait_headers: RefCell::new(HashMap::new_in(bump.alloc())),
+            method_views: Cell::new(None),
+            method_views_active: Cell::new(false),
+            view_langs: Cell::new(None),
             slots: slots.into_bump_slice(),
             scopes: RefCell::new(HashMap::new_in(bump.alloc())),
             enums: RefCell::new(HashMap::new_in(bump.alloc())),
@@ -1866,7 +1923,8 @@ impl<'n> Records<'n> {
     /// verified record alone, without opening the changed file again.
     pub fn first_failure(&'n self) -> Option<impl core::fmt::Display + 'n> {
         struct Failure<'a> {
-            error: Ref<'a, SourceError<'a>>,
+            log: &'a Log<'a>,
+            index: usize,
             path: Result<Option<&'a str>, ItemsRecordError>,
         }
         impl core::fmt::Display for Failure<'_> {
@@ -1876,21 +1934,27 @@ impl<'n> Records<'n> {
                     Err(why) => write!(f, "unreadable file row ({why:?}): ")?,
                     Ok(None) => {}
                 }
-                core::fmt::Display::fmt(&*self.error, f)
+                let errors = self.log.errors();
+                core::fmt::Display::fmt(&errors[self.index], f)
             }
         }
-        // A loader can append a missing-record error to the same log. Release
-        // the borrow before looking up the path, even for a shared job log.
-        let stale = self.errors().iter().find_map(SourceError::stale_file);
+        // The loader and later lookups may append even while the caller holds
+        // the diagnostic. Log::put never replaces row zero or the first stale
+        // error, so borrow only to select the row and again to format it.
+        let (index, stale) = {
+            let errors = self.errors();
+            if errors.is_empty() {
+                return None;
+            }
+            let index = errors.iter().position(|error| error.stale_file().is_some()).unwrap_or(0);
+            (index, errors[index].stale_file())
+        };
         let path = stale.map(|(krate, file)| {
             let missing = || ItemsRecordError::Short { what: "a file row", at: file as usize };
             let row = self.items_of(krate).ok_or_else(missing)?.file_surface(file)?.ok_or_else(missing)?;
             Ok(row.shown)
         }).transpose();
-        let error = Ref::filter_map(self.errors(), |errors| {
-            errors.iter().find(|error| error.stale_file().is_some()).or_else(|| errors.first())
-        }).ok()?;
-        Some(Failure { error, path })
+        Some(Failure { log: self.log, index, path })
     }
 
     /// Direct head placement needs the outline as well as the text. Preserve the same
@@ -2242,6 +2306,10 @@ enum Beginning {
 impl<'n> NamesSource<'n> for &'n Records<'n> {
     fn obligation_records(self) -> Option<&'n Records<'n>> {
         Some(self)
+    }
+
+    fn unrecorded_frame(self) -> Option<&'n blaze_mem::Frame> {
+        self.solver_snapshot_intact().then_some(self.frame)
     }
 
     fn head_lowerings(self) -> Option<&'n super::heads::HeadLowerings> {
@@ -3144,6 +3212,28 @@ mod tests {
     }
 
     #[test]
+    fn trait_headers_memoize_nested_scans_including_absence() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("reader");
+        let erased = Erased::new(&frame);
+        let alloc = erased.bump().alloc();
+        let load = FastLoad {
+            names_bytes: &[], proofs: &[], items_bytes: &[], proc_macros: &[], use_fast: false,
+            names_calls: Cell::new(0), items_calls: Cell::new(0),
+        };
+        let log = frame.alloc(Log::new(&[], alloc));
+        let records = Records::new(&[], &load, log, &frame, alloc);
+        let outer = ItemKey(ContentId::of("trait header test", b"outer"));
+        let inner = ItemKey(ContentId::of("trait header test", b"inner"));
+        let len = records.trait_header_len(outer, || {
+            assert_eq!(records.trait_header_len(inner, || None), None);
+            Some(17)
+        });
+        assert_eq!(len, Some(17));
+        assert_eq!(records.trait_header_len(outer, || panic!("rescanned outer")), Some(17));
+        assert_eq!(records.trait_header_len(inner, || panic!("rescanned inner")), None);
+    }
+
+    #[test]
     fn solver_snapshot_once_per_member_generation() {
         use crate::front2::buckets::{ImplShelf, ImplShelfOpts, TableSet, finish_impl_tables};
         use std::sync::OnceLock;
@@ -3223,12 +3313,19 @@ mod tests {
         let bytes = aligned(&items_record::encode(&solved.crates()[0], g).expect("encode Alpha"), bump);
         let changed = Changed(bytes);
         let keys = [inputs[0].key];
-        let log = frame.alloc(Log::new(&["lib"], g));
-        let records = frame.alloc(Records::new(&keys, &changed, log, &frame, g));
+        let log = frame.alloc(Log::new(&["lib"], bump.alloc()));
+        let records = frame.alloc(Records::new(&keys, &changed, log, &frame, bump.alloc()));
+        assert!(records.first_failure().is_none());
         for _ in 0..MOST_ERRORS {
             log.put(SourceError::Gap { question: "earlier lookup", key: None });
         }
-        assert!(records.current_file(0, 0).is_none());
+        {
+            let first = records.first_failure().expect("earliest lookup before a stale file");
+            // A retained diagnostic must not keep the log borrowed. This
+            // lookup replaces the last row of the full log with a stale file.
+            assert!(records.current_file(0, 0).is_none());
+            assert!(blaze_own::format_in!(g, "{first}").contains("earlier lookup"));
+        }
         let Err(ItemsRecordError::Stale { file: Some(0), saw, found, .. }) = records.try_file_now(0, 0) else {
             panic!("Alpha's file now declares Beta");
         };

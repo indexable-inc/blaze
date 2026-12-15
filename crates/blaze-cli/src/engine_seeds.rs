@@ -939,6 +939,8 @@ pub(crate) enum CrateNames<'p> {
 /// The request's frozen heads (module docs). Read only while the Bodies phase runs, but for
 /// its maps, which only insert. `Sync`: the snapshot is, and so is every map.
 pub(crate) struct RequestTable<'p> {
+    imports: blaze_ladder::front2::tables::head::FrozenImportPlans,
+    views: blaze_ladder::front2::borrows::MethodViews,
     pub(crate) world: Option<crate::engine_check::world::World<'p>>,
     globals: Option<Globals>,
     shards: blaze_core::SharedMapBy<Key, ShardIndex, blaze_hash::DigestState, SharedAlloc<'static>>,
@@ -957,11 +959,11 @@ pub(crate) struct RequestTable<'p> {
     /// Additional dependency head keys from the Heads stage (`list_too`), empty on warm edits.
     added_listed: blaze_own::Vec<Key, SharedAlloc<'static>>,
     /// What was read of the head tasks' records, by member cell.
-    members: blaze_core::SharedMapBy<CellId, MemberRead, blaze_hash::DigestState, SharedAlloc<'static>>,
+    members: blaze_core::SharedMapBy<CellId, OnceLock<MemberRead>, blaze_hash::DigestState, SharedAlloc<'static>>,
     /// The member cells taken from them.
     taken: blaze_core::SharedSetBy<CellId, blaze_hash::DigestState, SharedAlloc<'static>>,
     /// What was read of the dependency heads' records, by key.
-    dependencies: blaze_core::SharedMapBy<Key, DependencyRead, blaze_hash::DigestState, SharedAlloc<'static>>,
+    dependencies: blaze_core::SharedMapBy<Key, OnceLock<DependencyRead>, blaze_hash::DigestState, SharedAlloc<'static>>,
     /// Lock-free slab owning decompressed `BZR1` dependency-head `BZFZ` payloads for this Bodies
     /// phase only (lazily initialized on first compressed read, freed on drop: zero `leak_static`).
     decoded_deps: OnceLock<crate::engine_heads_once::SliceSlab<u8>>,
@@ -1097,6 +1099,8 @@ impl<'p> RequestTable<'p> {
         };
         let shared = heap.shared();
         Ok(RequestTable {
+            imports: blaze_ladder::front2::tables::head::FrozenImportPlans::new(shared),
+            views: blaze_ladder::front2::borrows::MethodViews::new(shared),
             world: None,
             globals: None,
             shards: blaze_core::SharedMapBy::new_in("engine.workspace shard offsets", shared),
@@ -1128,16 +1132,9 @@ impl<'p> RequestTable<'p> {
     fn member(&self, id: CellId, unit: [u8; 8]) -> Option<&[u8]> {
         let read = {
             let members = self.members.pin();
-            match members.get(&id) {
-                Some(read) => *read,
-                None => {
-                    let read = self.read_member(id, unit);
-                    match members.try_insert(id, read) {
-                        Ok(_) => read,
-                        Err(occupied) => *occupied.current,
-                    }
-                }
-            }
+            // Only immutable storage reads run under this cell's lock, never
+            // another seed demand. The shard offset index is a leaf.
+            *members.get_or_insert(id, OnceLock::new()).get_or_init(|| self.read_member(id, unit))
         };
         let MemberRead::Found { key, at, len } = read else { return None };
         let bytes = match self.world.as_ref().and_then(|world| world.head(key)) {
@@ -1248,16 +1245,9 @@ impl<'p> RequestTable<'p> {
         let key = dependency_key(names_at, cell, self.tool);
         let read = {
             let dependencies = self.dependencies.pin();
-            match dependencies.get(&key) {
-                Some(read) => *read,
-                None => {
-                    let read = self.read_dependency(key, names_at, cell);
-                    match dependencies.try_insert(key, read) {
-                        Ok(_) => read,
-                        Err(occupied) => *occupied.current,
-                    }
-                }
-            }
+            // Publish one checked slice even when workers race on a compressed
+            // record. Freezing an absent dependency happens outside this lock.
+            *dependencies.get_or_insert(key, OnceLock::new()).get_or_init(|| self.read_dependency(key, names_at, cell))
         };
         match read {
             DependencyRead::Mounted => self.globals.as_ref()?.get(names_at, key)?.get(KEY_BYTES..),
@@ -1421,27 +1411,41 @@ impl<'p> RequestTable<'p> {
         bodies: SeedTally,
     ) -> Result<SeedCounts, CliError> {
         let _cx = cx.span("engine: validate dependency heads before sealing");
-        // A hard error must win over a recoverable stored miss, regardless of iteration order.
+        // Keep the lowest key in each failure class. Shard iteration and
+        // insertion order can change with the workers' arrival order.
         use crate::engine_check::EngineCheckError;
-        let mut missing = None;
-        for (_, read) in self.members.pin().iter() {
+        let mut member_error: Option<(bool, CellId, HeadReadFault)> = None;
+        for (&id, read) in self.members.pin().iter() {
+            let read = read.get().ok_or(EngineCheckError::HeadRecord(HeadReadFault::Form("incomplete member head read at merge")))?;
             let MemberRead::Bad(why) = *read else { continue };
-            match why {
-                HeadReadFault::Missing { source: HeadSource::Stored, .. } => { missing.get_or_insert(why); }
-                _ => return Err(EngineCheckError::from(why).into()),
+            let recoverable = matches!(why, HeadReadFault::Missing { source: HeadSource::Stored, .. });
+            if member_error.is_none_or(|(soft, first, _)| (recoverable, id) < (soft, first)) {
+                member_error = Some((recoverable, id, why));
             }
+        }
+        if let Some((false, _, why)) = member_error {
+            return Err(EngineCheckError::from(why).into());
         }
         let mut looked = 0u32;
         let mut found = 0u32;
-        for (_, read) in self.dependencies.pin().iter() {
+        let mut dependency_error: Option<(Key, HeadReadFault)> = None;
+        for (&key, read) in self.dependencies.pin().iter() {
+            let read = read.get().ok_or(EngineCheckError::HeadRecord(HeadReadFault::Form("incomplete dependency head read at merge")))?;
             looked = looked.saturating_add(1);
             match read {
                 DependencyRead::Mounted | DependencyRead::Found | DependencyRead::FoundDecoded(_) => found = found.saturating_add(1),
                 DependencyRead::Absent => {}
-                DependencyRead::Bad(why) => return Err(EngineCheckError::from(*why).into()),
+                DependencyRead::Bad(why) => {
+                    if dependency_error.is_none_or(|(first, _)| key < first) {
+                        dependency_error = Some((key, *why));
+                    }
+                }
             }
         }
-        if let Some(why) = missing {
+        if let Some((_, why)) = dependency_error {
+            return Err(EngineCheckError::from(why).into());
+        }
+        if let Some((_, _, why)) = member_error {
             return Err(EngineCheckError::from(why).into());
         }
         let g = self.heap.alloc();
@@ -1701,7 +1705,11 @@ pub(crate) struct StretchHeads<'t, 's: 'n, 'n> {
 
 impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
     /// Place heads through the same immutable member inventory and reader order as `widen`.
-    pub(crate) fn new(table: &'t RequestTable<'t>, failed: &'t Failed, names: &'n Records<'n>, owners: Owners<'s>, g: Alloc<'static>) -> StretchHeads<'t, 's, 'n> {
+    pub(crate) fn new(table: &'t RequestTable<'t>, failed: &'t Failed, names: &'n Records<'n>, owners: Owners<'s>, g: Alloc<'static>) -> StretchHeads<'t, 's, 'n>
+    where
+        't: 'n,
+    {
+        names.share_method_views(&table.views);
         StretchHeads {
             table,
             failed,
@@ -1759,7 +1767,7 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
         if let Some(refused) = self.failed.find(id.of, id.cell) {
             return NotTheirs::Failed { said: self.could_not_freeze(cell, refused.cause.words) };
         }
-        let read = self.table.members.pin().get(&id).copied();
+        let read = self.table.members.pin().get(&id).and_then(OnceLock::get).copied();
         match read {
             Some(MemberRead::Lacked(Lack::OtherUnits(units))) => NotTheirs::OtherUnits { said: self.other_units(cell, units) },
             Some(MemberRead::Lacked(Lack::NoTask)) => NotTheirs::NoCell { said: self.no_task(cell, id.of, slot) },
@@ -1882,7 +1890,7 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
         let key = want_bytes(cell);
         if let Some(&hit) = self.memo.borrow().get(&key) {
             return Ok(match hit {
-                CachedKnown::Head(frozen) => KnownFrozen::Head(frozen),
+                CachedKnown::Head(frozen) => KnownFrozen::Head(frozen.with_imports(&self.table.imports)),
                 CachedKnown::Refused(why) => KnownFrozen::Refused(why),
             });
         }
@@ -1893,7 +1901,7 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
                 if memo.len() < MOST_CELLS {
                     memo.insert(key, CachedKnown::Head(frozen));
                 }
-                Ok(KnownFrozen::Head(frozen))
+                Ok(KnownFrozen::Head(frozen.with_imports(&self.table.imports)))
             }
             Known::Refused(why) => {
                 let mut memo = self.memo.borrow_mut();
@@ -2027,6 +2035,44 @@ mod renew_tests {
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
+
+    #[test]
+    fn racing_member_asks_share_one_read_and_merge_reports_the_lowest_bad_key() {
+        let io = Io::simulated(SimWorld::new(48, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let heap = blaze_own::testing::heap();
+        let erased = blaze_own::Erased::new(cx.frame());
+        let err = io.need_err().expect("stderr");
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 48 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock").clone(), &err, erased.handle()).expect("command store");
+        let root = "engine-dependency-heads.race";
+        let table = RequestTable::of(
+            &mut store,
+            HeadEntries::Built { entries: blaze_own::Vec::new_in(heap.shared()), failed: blaze_own::Vec::new_in(heap.shared()) },
+            (std::vec::Vec::new(), CrateNames::Listed),
+            root,
+            Tool(ContentId([1; 32])),
+            heap,
+        ).expect("request table");
+        let cell = Want::Fn(blaze_id::ItemKey(ContentId([7; 32])));
+        let id = head_cell_id(cell);
+        std::thread::scope(|scope| {
+            for _ in 0..12 {
+                scope.spawn(|| assert!(table.member(id, unit_of(cell)).is_none()));
+            }
+        });
+        let members = table.members.pin();
+        assert_eq!(members.iter().count(), 1);
+        assert!(matches!(members.get(&id).and_then(OnceLock::get), Some(MemberRead::Lacked(Lack::NoTask))));
+        for (byte, message) in [(2, "second"), (1, "first")] {
+            let dependencies = table.dependencies.pin();
+            let slot = dependencies.get_or_insert(Key(ContentId([byte; 32])), OnceLock::new());
+            slot.set(DependencyRead::Bad(HeadReadFault::Form(message))).expect("plant dependency error");
+        }
+        let result = table.merge(&cx, &mut store, root, &mut crate::engine_store::Ledger::new(), SeedTally::default());
+        assert!(matches!(result, Err(CliError::EngineCheck(crate::engine_check::EngineCheckError::HeadRecord(HeadReadFault::Form("first"))))));
+    }
 
     /// When a warm edit freezes 0 new dependency heads, `RequestTable::merge` renews the existing
     /// dependency-heads root in O(1) with 0 CAS root probes instead of probing every listed key.
