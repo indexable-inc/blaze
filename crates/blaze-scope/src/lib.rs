@@ -35,6 +35,7 @@ mod builtin;
 // The cell core (bottom.md section 6): the names records' one writer.
 pub mod cell_key;
 mod cells;
+pub mod compact_index;
 pub mod crate_env;
 pub mod crate_scope;
 pub mod expansions;

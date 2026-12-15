@@ -16,13 +16,14 @@
 use core::fmt;
 
 use blaze_id::ItemKey;
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Arena, Bump};
 
 use super::{BodyScope, BodyScopeRefusal};
 use crate::guarded::GuardedVec;
 use crate::items_record::buckets::{Filing, KEY, OwnNames};
 use crate::items_record::{ItemsRecordError, impl_filing};
 use crate::resolve::CrateNames;
+use crate::task::ImplSrc;
 
 /// One impl of a crate's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,13 +35,47 @@ pub struct ImplRow {
     pub filing: Filing,
 }
 
+const _: () = assert!(core::mem::size_of::<ImplRow>() == 134);
+
+/// Sort the solve's existing impl keys by reference. Only the final public slice needs
+/// full keys and filings. Module ids index the chain directory, header ranges the shared text.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactScopeImpl {
+    source: u32,
+    module: u32,
+    header: HeaderRange,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeaderRange {
+    start: u32,
+    end: u32,
+}
+
+/// The module key lives in its representative row. Its chain starts at the preceding end.
+#[derive(Clone, Copy, Debug)]
+struct ModuleChain {
+    row: u32,
+    end: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CompactScopeImpl>() == 16);
+const _: () = assert!(core::mem::align_of::<CompactScopeImpl>() == 4);
+const _: () = assert!(core::mem::size_of::<HeaderRange>() == 8);
+const _: () = assert!(core::mem::size_of::<ModuleChain>() == 8);
+
+fn filed_row(c: &CrateNames<'_>, i: &ImplSrc<'_>, scratch: Alloc<'_>) -> Result<ImplRow, ItemsRecordError> {
+    Ok(ImplRow { key: i.key, module: i.module, filing: impl_filing(&OwnNames(c), c.key, c.edition, i, scratch)? })
+}
+
 /// The impl table of crate `c` as its solve wrote it (under `Modules`: every impl of every
 /// block too), sorted by impl key.
 pub fn modules_impl_table<'o>(c: &CrateNames<'_>, alloc: Alloc<'o>) -> Result<GuardedVec<'o, ImplRow>, ItemsRecordError> {
-    let own = OwnNames(c);
     let mut rows: GuardedVec<'o, ImplRow> = GuardedVec::with_capacity_in(c.tables.impls.len(), alloc);
     for i in c.tables.impls.iter() {
-        rows.push(ImplRow { key: i.key, module: i.module, filing: impl_filing(&own, c.key, c.edition, i, alloc)? });
+        rows.push(filed_row(c, i, alloc)?);
     }
     rows.sort_unstable_by_key(|r| r.key);
     Ok(rows)
@@ -57,42 +92,82 @@ pub struct ModulesSide<'o> {
     pub rows: GuardedVec<'o, ImplRow>,
     /// Each module a row is written in, with its chain (itself first, the root last), sorted
     /// by module: what tells a row written under a refused body's block.
-    chains: GuardedVec<'o, (ItemKey, GuardedVec<'o, ItemKey>)>,
-    /// Each impl's header, sorted by impl key ([`ImplHeaders`]).
-    headers: GuardedVec<'o, (ItemKey, &'o str)>,
+    chains: &'o [ModuleChain],
+    ancestors: &'o [ItemKey],
+    /// Aligned with `rows`. Equal headers share one range, even across modules.
+    headers: &'o [HeaderRange],
+    text: &'o str,
 }
 
+const _: () = assert!(core::mem::size_of::<ModulesSide<'static>>() == 12 * core::mem::size_of::<usize>());
+
 impl<'o> ModulesSide<'o> {
-    /// The side of crate `c`, solved under `Modules`, copied into `out`; the rows are made in
-    /// `scratch` (the solve's frame: what filing an impl reads is left there).
+    /// File directly into `out`. Only the sort indices and what filing reads use `scratch`.
     pub fn of(c: &CrateNames<'_>, scratch: Alloc<'_>, out: Bump<'o>) -> Result<ModulesSide<'o>, ItemsRecordError> {
-        let out_alloc = out.alloc();
-        let made = modules_impl_table(c, scratch)?;
-        let rows = GuardedVec::from_slice_in(&made, out_alloc);
-        let mut modules = GuardedVec::from_iter_in(rows.iter().map(|r| r.module), scratch);
-        modules.sort_unstable();
-        modules.dedup();
-        let mut chains = GuardedVec::with_capacity_in(modules.len(), out_alloc);
-        for &m in modules.iter() {
-            let mut chain = GuardedVec::new_in(out_alloc);
-            if let Some(held) = c.chains.get(&m) {
-                chain.extend_from_slice(held);
+        let arena = Arena::of(out);
+        let source = &c.tables.impls;
+        let count = u32::try_from(source.len()).map_err(|_| ItemsRecordError::TooBig { what: "impl count" })?;
+        let mut order = GuardedVec::with_capacity_in(source.len(), scratch);
+        for i in 0..count {
+            order.push(CompactScopeImpl { source: i, module: 0, header: HeaderRange { start: 0, end: 0 } });
+        }
+
+        // Assign one dense chain id per module and size the flat copy before allocating.
+        let module = |r: &CompactScopeImpl| source[r.source as usize].module;
+        let chain = |m: ItemKey| c.chains.get(&m).map_or(&[][..], |keys| keys.as_slice());
+        order.sort_unstable_by_key(module);
+        let mut modules = 0u32;
+        let mut total = 0usize;
+        for group in order.chunk_by_mut(|a, b| module(a) == module(b)) {
+            total = total.checked_add(chain(module(&group[0])).len())
+                .ok_or(ItemsRecordError::TooBig { what: "impl module chains" })?;
+            for r in group {
+                r.module = modules;
             }
-            chains.push((m, chain));
+            modules += 1;
         }
-        let mut headers = GuardedVec::with_capacity_in(c.tables.impls.len(), out_alloc);
-        for i in c.tables.impls.iter() {
-            let kept: &'o str = out.alloc_str(i.header);
-            headers.push((i.key, kept));
+        u32::try_from(total).map_err(|_| ItemsRecordError::TooBig { what: "impl module chains" })?;
+        let chains = arena.put_iter((0..modules).map(|_| ModuleChain { row: 0, end: 0 }));
+        let mut ancestors = blaze_own::Vec::with_capacity_in(total, out);
+        for group in order.chunk_by(|a, b| a.module == b.module) {
+            let first = &group[0];
+            ancestors.extend_from_slice(chain(module(first)));
+            chains[first.module as usize].end = ancestors.len() as u32;
         }
-        headers.sort_unstable_by_key(|r| r.0);
-        headers.dedup_by_key(|r| r.0);
-        Ok(ModulesSide { rows, chains, headers })
+
+        // Intern by exact bytes, with no hash table and no growth in the output bump.
+        let header = |r: &CompactScopeImpl| source[r.source as usize].header;
+        order.sort_unstable_by_key(header);
+        let mut end = 0u32;
+        for group in order.chunk_by_mut(|a, b| header(a) == header(b)) {
+            let start = end;
+            end = u32::try_from(header(&group[0]).len()).ok()
+                .and_then(|len| start.checked_add(len))
+                .ok_or(ItemsRecordError::TooBig { what: "impl headers" })?;
+            for r in group {
+                r.header = HeaderRange { start, end };
+            }
+        }
+        let mut text = blaze_own::String::with_capacity_in(end as usize, out);
+        for group in order.chunk_by(|a, b| a.header == b.header) {
+            text.push_str(header(&group[0]));
+        }
+
+        order.sort_unstable_by_key(|r| (source[r.source as usize].key, r.source));
+        let mut rows = GuardedVec::with_capacity_in(source.len(), out.alloc());
+        for r in order.iter() {
+            chains[r.module as usize].row = rows.len() as u32;
+            rows.push(filed_row(c, &source[r.source as usize], scratch)?);
+        }
+        let headers = arena.put_iter(order.iter().map(|r| r.header));
+        Ok(ModulesSide { rows, chains, ancestors: ancestors.into_bump_slice(), headers, text: text.into_bump_str() })
     }
 
     /// The chain of `module` (a module a row is written in), itself first.
     pub fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
-        self.chains.binary_search_by_key(&module, |c| c.0).ok().map(|i| &self.chains[i].1[..])
+        let i = self.chains.binary_search_by_key(&module, |c| self.rows[c.row as usize].module).ok()?;
+        let start = if i == 0 { 0 } else { self.chains[i - 1].end };
+        Some(&self.ancestors[start as usize..self.chains[i].end as usize])
     }
 }
 
@@ -230,7 +305,10 @@ impl<'a> ImplHeaders<'a> {
 
     /// The headers of the `Modules` side added ([`ModulesSide`], copied out of its frame).
     pub fn add_side<'o: 'a>(&mut self, side: &ModulesSide<'o>) {
-        self.rows.extend(side.headers.iter().map(|&(k, h)| -> (ItemKey, &'a str) { (k, h) }));
+        let text: &'a str = side.text;
+        self.rows.extend(side.rows.iter().zip(side.headers).map(|(row, h)| {
+            (row.key, &text[h.start as usize..h.end as usize])
+        }));
         self.rows.sort_unstable_by_key(|r| r.0);
         self.rows.dedup_by_key(|r| r.0);
     }
@@ -298,11 +376,14 @@ fn filing_change(m: Filing, b: Filing) -> &'static str {
             match (trait_differs, head_differs) {
                 (true, true) => "its trait and its self head resolve otherwise",
                 (true, false) => "its trait resolves otherwise",
-                (false, _) => "its self head resolves otherwise",
+                (false, true) => "its self head resolves otherwise",
+                (false, false) => "same filing",
             }
         }
         (Filing::At(_), Filing::Not(_)) | (Filing::Not(_), Filing::At(_)) => "filed under one strategy only",
-        (Filing::Not(_), Filing::Not(_)) => "not filed under either, for different reasons",
+        (Filing::Not(m), Filing::Not(b)) => {
+            if m == b { "same filing" } else { "not filed under either, for different reasons" }
+        }
     }
 }
 
@@ -486,5 +567,86 @@ impl fmt::Display for DifferentialError<'_> {
             DifferentialError::Names(e) => write!(f, "block scopes differential: a solve failed: {e:?}"),
             DifferentialError::Rows { krate, error } => write!(f, "block scopes differential: crate `{krate}`: an impl row: {error:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::size_of;
+
+    use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+    use super::*;
+    use crate::graph::Sysroot;
+    use crate::resolve::{CrateInput, SourceTexts, resolve_crates};
+    use crate::task::Serial;
+    use crate::tests::{SyncFrame, crate_key};
+
+    #[test]
+    fn different_modules_can_have_the_same_filing() {
+        use crate::items_record::buckets::{BucketKey, Head, NotFiled};
+
+        let filed = Filing::At(BucketKey::inherent(Head::Any));
+        let unread = Filing::Not(NotFiled::HeaderUnread);
+        assert_eq!(filing_change(filed, filed), "same filing");
+        assert_eq!(filing_change(unread, unread), "same filing");
+    }
+
+    #[test]
+    fn compact_layout() {
+        assert_eq!(size_of::<ImplRow>(), 134);
+        assert_eq!(size_of::<CompactScopeImpl>(), 16);
+        assert_eq!(size_of::<ModuleChain>(), 8);
+        assert_eq!(size_of::<HeaderRange>(), 8);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<ModulesSide<'static>>(), 96);
+            assert_eq!(size_of::<(ItemKey, &'static str)>(), 48);
+            assert_eq!(size_of::<(ItemKey, GuardedVec<'static, ItemKey>)>(), 64);
+        }
+    }
+
+    struct Source;
+
+    impl<'a> SourceTexts<'a> for Source {
+        fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+            (krate == 0 && path == "/lib.rs").then_some(
+                "#![no_core]\nstruct X; impl X {} trait T {} impl T for X {} mod inner { struct X; impl X {} }"
+            )
+        }
+    }
+
+    #[test]
+    fn modules_side_preserves_rows_and_interns_chains_and_header_text() {
+        let solve = SyncFrame::new();
+        let out = SyncFrame::new();
+        let input = CrateInput {
+            name: "sample", key: crate_key(1), edition: crate::Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/lib.rs", shown_from: "/", features: &[], deps: &[], cfg: &[],
+            #[cfg(feature = "build-script")]
+            script: None,
+        };
+        let names = resolve_crates(&[input], Sysroot::default(), &Source, &Serial, solve.bump()).expect("solve sample");
+        let c = names.crates()[0];
+        let side = ModulesSide::of(c, solve.handle(), out.bump()).expect("capture Modules");
+        let expected = modules_impl_table(c, solve.handle()).expect("full rows");
+        assert_eq!(side.rows, expected);
+        assert_eq!(side.rows.len(), 3);
+        assert_eq!(side.chains.len(), 2);
+        assert_eq!(side.chain(ItemKey(blaze_id::ContentId([0; 32]))), None);
+        let mut headers = ImplHeaders { rows: GuardedVec::new_in(out.handle()) };
+        headers.add_side(&side);
+        let mut distinct = GuardedVec::new_in(out.handle());
+        for item in c.tables.impls.iter() {
+            let chain = c.chains.get(&item.module).map_or(&[][..], |keys| keys.as_slice());
+            assert_eq!(side.chain(item.module), Some(chain));
+            assert_eq!(headers.of_key(item.key).expect("impl header").0, item.header);
+            if !distinct.contains(&item.header) {
+                distinct.push(item.header);
+            }
+        }
+        assert_eq!(distinct.len(), 2);
+        assert_eq!(side.text.len(), distinct.iter().map(|text| text.len()).sum::<usize>());
     }
 }
