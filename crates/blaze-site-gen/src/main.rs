@@ -95,10 +95,7 @@ fn copy_tree<'a>(
     dst_prefix: &str,
     alloc: Alloc<'a>,
 ) -> Result<usize, GenCliError> {
-    let Ok(src_path) = Path::new(src_prefix) else { return Ok(0) };
-    if root.stat(cx, &src_path)?.is_none() {
-        return Ok(0);
-    }
+    let src_path = Path::new(src_prefix)?;
     let mut rel_files: OwnVec<Path, Alloc<'a>> = OwnVec::new_in(alloc);
     let walk_res = root.walk(cx, Some(&src_path), STATIC_WALK_LIMITS, cx.frame(), |entries, enter| {
         for i in 0..entries.len() {
@@ -190,7 +187,6 @@ fn main(
         }
     }
 
-    let yc_bytes = read_optional(cx, &root, "crates/blaze-site/assets/yc.svg", alloc);
     let sig_bytes = read_optional(cx, &root, "crates/blaze-site/assets/signature.svg", alloc);
     let tweets_bytes = read_optional(cx, &root, "site/gen/tweets.json", alloc);
     let github_bytes = read_optional(cx, &root, "site/gen/github.json", alloc);
@@ -199,7 +195,6 @@ fn main(
     let wasm_bytes = read_optional(cx, &root, wasm_path, alloc);
 
     let inputs = BuildInputs {
-        yc_svg: core::str::from_utf8(yc_bytes.as_slice()).unwrap_or("").trim(),
         signature_svg: core::str::from_utf8(sig_bytes.as_slice()).unwrap_or("").trim(),
         tweets_json: core::str::from_utf8(tweets_bytes.as_slice()).unwrap_or("{}"),
         github_json: core::str::from_utf8(github_bytes.as_slice()).unwrap_or("{}"),
@@ -222,6 +217,11 @@ fn main(
 
     // Copy static assets, installers, custom --wasm (if outside site/static), and paper.pdf into `out_dir`
     let copied = copy_tree(cx, &root, "site/static", out_dir, alloc)?;
+    // Serve the README's original animations, stills and sprites from one source.
+    joined.clear();
+    joined.push_str(out_dir);
+    joined.push_str("/brand/fire");
+    let copied = copied + copy_tree(cx, &root, "docs/brand/fire", joined.as_str(), alloc)?;
     if !wasm_bytes.is_empty() && wasm_path != "site/static/blaze_site.wasm" {
         joined.clear();
         joined.push_str(out_dir);

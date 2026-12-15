@@ -81,7 +81,7 @@ pub struct Served {
     pub base: &'static str,
 }
 
-/// Pixel-art wordmark lockup metadata (`56x16` cells).
+/// Pixel-art wordmark paths and native grid dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Brand {
     pub dark: &'static str,

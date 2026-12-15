@@ -333,12 +333,7 @@ impl<'a> SiteClient<'a> {
                 push_patch(out, &mut first, "path_cursor", idx_str, "", "");
             }
             EventKind::ShowTooltip => {
-                let text = if arg == "note-1" {
-                    "Not instant. Really f****ng fast."
-                } else {
-                    arg
-                };
-                push_patch(out, &mut first, "tip", "show", text, "");
+                push_patch(out, &mut first, "tip", "show", arg, "");
             }
             EventKind::HideTooltip => {
                 push_patch(out, &mut first, "tip", "hide", "", "");

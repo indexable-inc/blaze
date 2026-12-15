@@ -7,6 +7,7 @@
 //! - `graph/graph.css` (force-directed code graph chrome)
 
 mod docs;
+mod fire;
 mod home;
 
 use blaze_own::{Alloc, String as OwnString};
@@ -117,6 +118,12 @@ impl<'a> CssSheet<'a> {
     pub fn finish(self) -> OwnString<Alloc<'a>> {
         self.buf
     }
+}
+
+/// Shared fire wordmark. The source pixel grid is 43 × 23.
+pub(crate) fn write_wordmark(s: &mut CssSheet<'_>) {
+    s.rule(".logo-mark,.logo-mark img", &[("display", "block")]);
+    s.rule(".logo-mark img", &[("width", "86px"), ("height", "auto"), ("image-rendering", "pixelated")]);
 }
 
 /// Shared web fonts used by docs and homepage stylesheets.

@@ -11,20 +11,20 @@
 
 <h3>The Rust compiler built for AI agents.</h3>
 
-<p>Change one function. Blaze tracks which checks and tests depend on it.</p>
+<p>
+  Blaze rebuilds edits in milliseconds, so an agent can check every change it makes.<br>
+  Start with your Rust project’s existing <code>Cargo.toml</code>.
+</p>
 
 <p>
-  <a href="https://www.ycombinator.com">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-yc-dark.svg">
-      <img alt="Backed by Y Combinator" src="docs/assets/btn-yc-light.svg" width="214">
-    </picture>
-  </a>
+  <img src="site/static/brand/yc.svg" alt="" width="20" height="20" align="absmiddle">
+  <a href="https://www.ycombinator.com">Backed by Y Combinator</a>
 </p>
 
 <p>
   <a href="https://ix.dev/blaze/">Site</a> ·
-  <a href="docs/paper/blaze.pdf">Paper</a> ·
+  <a href="docs/paper/blaze.pdf" title="Blaze paper (PDF)">Paper</a> ·
+  <a href="https://ix.dev/blaze/charter">Charter</a> ·
   <a href="https://discord.gg/KWnzdyJpZ3">Discord</a> ·
   <a href="https://x.com/andrewgazelka">@andrewgazelka</a>
 </p>
@@ -33,12 +33,14 @@
 
 ## <img src="docs/brand/fire/install.svg" width="24" height="24" alt=""> Install
 
+On macOS (Apple silicon) or Linux (glibc 2.34+), run the command below and follow any `PATH` instructions it prints. See the [installation guide](https://ix.dev/blaze/install) for prerequisites and other options.
+
 ```sh
 curl -fsSL https://ix.dev/blaze | sh
 ```
 
 <details>
-<summary>Canary channel and experimental Windows installer</summary>
+<summary>Canary builds and Windows (experimental)</summary>
 
 **Canary on macOS and Linux**
 
@@ -49,27 +51,28 @@ curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
 **Windows (PowerShell)**
 
 ```powershell
-irm https://raw.githubusercontent.com/indexable-inc/blaze/main/site/install.ps1 | iex
+irm https://ix.dev/blaze/install.ps1 | iex
 ```
 
 </details>
 
 ## <img src="docs/brand/fire/edit.svg" width="24" height="24" alt=""> The edit loop
 
-Run these commands in a project with an existing `Cargo.toml`. Blaze includes its own compiler and build system, so you don’t need `rustc`, Cargo or LLVM.
+Use `cd` to enter the directory containing your Rust project’s `Cargo.toml`. Check for type errors and lint warnings, then run the tests.
 
 ```sh
 blaze check
 blaze test
-blaze run
 ```
 
-Blaze caches work for each Rust item, such as a function or a type. After an edit, it reuses unaffected checks and reruns only the tests that depend on what changed. The JIT compiles functions as the program calls them, so you can run it without a separate link step.
+Edit one function and run `blaze test` again. Blaze reuses cached results and reruns tests affected by the change.
+
+If the project has a binary, start it with `blaze run`. For multiple binaries, choose one with `blaze run --bin NAME`.
 
 <details>
 <summary>Build an executable or run a query across crates</summary>
 
-`blaze build` produces a runnable JIT executable. Add `--emit=precompiled` to compile functions up front. Use `blaze repl` for an interactive Rust session.
+`blaze build` produces an executable that compiles functions as the program calls them. Add `--emit=precompiled` to compile functions up front. Use `blaze repl` for an interactive Rust session.
 
 ```sh
 blaze build --emit=precompiled

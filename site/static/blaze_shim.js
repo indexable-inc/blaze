@@ -26,16 +26,50 @@ function callStr(fn, arg, ...prefix) {
   return rc === 0 ? readOut() : '';
 }
 
-function dispatch(code, arg = '') {
-  if (wasm) applyPatches(callStr(wasm.site_wasm_dispatch, arg, code));
+function dispatch(code, arg = '', source) {
+  if (wasm) applyPatches(callStr(wasm.site_wasm_dispatch, arg, code), source);
 }
 
-function applyPatches(raw) {
-  if (raw) JSON.parse(raw).forEach(applyPatch);
+function applyPatches(raw, source) {
+  if (raw) JSON.parse(raw).forEach(p => applyPatch(p, source));
 }
 
-function applyPatch(p) {
+// A new request or platform switch invalidates both pending writes and their feedback.
+let activeCopy;
+function clearCopy() {
+  if (!activeCopy) return;
+  const {source, status, timer} = activeCopy;
+  clearTimeout(timer);
+  delete source.dataset.state;
+  if (status) status.textContent = '';
+  activeCopy = null;
+}
+
+async function copyCommand(source, text) {
+  clearCopy();
+  const status = source.closest('.install')?.querySelector('[data-cmd-said]');
+  const request = {source, status};
+  activeCopy = request;
+  const focus = document.activeElement;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    if (activeCopy !== request) return;
+    source.dataset.state = 'failed';
+    if (status) status.textContent = 'Copy unavailable. Select and copy the command manually.';
+    const line = source.querySelector('.cmd-line') || source.closest('.cmd')?.querySelector('pre code');
+    if (line && document.activeElement === focus) document.getSelection()?.selectAllChildren(line);
+    return;
+  }
+  if (activeCopy !== request) return;
+  source.dataset.state = 'copied';
+  if (status) status.textContent = 'Copied';
+  request.timer = setTimeout(clearCopy, 1800);
+}
+
+function applyPatch(p, source) {
   if (p.op === 'os') {
+    clearCopy();
     for (const box of document.querySelectorAll('.install')) {
       box.dataset.os = p.a;
       for (const tab of box.querySelectorAll('button.os-tab[data-os-pick]')) {
@@ -51,13 +85,14 @@ function applyPatch(p) {
       }
     }
   } else if (p.op === 'copy') {
-    navigator.clipboard?.writeText(p.a).catch(() => {});
+    copyCommand(source, p.a);
   } else if (p.op === 'pick') {
     for (const btn of document.querySelectorAll('button.pick[data-pick]')) {
       const on = btn.dataset.pick === p.a;
       btn.setAttribute('aria-pressed', String(on));
       btn.toggleAttribute('data-running', on && p.b === 'running');
     }
+    setReplayLabel(p.a, p.b === 'running');
     if (rafId !== null) cancelAnimationFrame(rafId);
     rafId = p.b === 'running' ? requestAnimationFrame(tick) : null;
   } else if (p.op === 'bars') {
@@ -68,7 +103,10 @@ function applyPatch(p) {
       const label = row.querySelector(value);
       if (label) label.textContent = p[text];
     }
-    if (p.done) row.removeAttribute('data-running');
+    if (p.done) {
+      row.removeAttribute('data-running');
+      setReplayLabel(p.target, false);
+    }
   } else if (p.op === 'sidebar') {
     document.documentElement.classList.toggle('side-shut', p.a === 'shut');
   } else if (p.op === 'drawer') {
@@ -80,6 +118,12 @@ function applyPatch(p) {
     const pop = document.getElementById('tip-pop');
     if (pop) { pop.textContent = p.b; pop.hidden = p.a !== 'show'; }
   }
+}
+
+function setReplayLabel(project, running) {
+  const label = document.querySelector('[data-run-label]');
+  label.textContent = running ? 'Skip' : 'Run it';
+  label.closest('button').setAttribute('aria-label', running ? `Skip ${project} replay` : `Run it again for ${project}`);
 }
 
 function tick(now) {
@@ -100,12 +144,7 @@ async function boot() {
     const os = e.target.closest?.('button.os-tab[data-os-pick]');
     if (os) return dispatch(1, os.dataset.osPick || 'unix');
     const cp = e.target.closest?.('[data-copy]');
-    if (cp) {
-      dispatch(2, cp.dataset.copy || '');
-      cp.dataset.state = 'copied';
-      setTimeout(() => delete cp.dataset.state, 1800);
-      return;
-    }
+    if (cp) return dispatch(2, cp.dataset.copy || '', cp);
     const pk = e.target.closest?.('button.pick[data-pick]');
     if (pk) return dispatch(3, pk.dataset.pick || '');
     if (e.target.closest?.('[data-run]')) return dispatch(4, '');
@@ -117,7 +156,10 @@ async function boot() {
 
   document.addEventListener('pointerover', (e) => {
     const tip = e.target.closest?.('[data-tip]');
-    if (tip) dispatch(8, tip.dataset.tip || '');
+    if (!tip) return;
+    const key = tip.dataset.tip;
+    const note = document.getElementById(key);
+    dispatch(8, note ? note.textContent : key);
   });
   document.addEventListener('pointerout', (e) => {
     if (e.target.closest?.('[data-tip]')) dispatch(9, '');
