@@ -12,10 +12,10 @@
 //!
 //! A received message has the kernel's trailer after it, which [`decode`] ignores; port names in it are the
 //! receiver's own, each one send right. [`decode`] borrows the body from the receive buffer and allocates nothing;
-//! the driver copies it out (crate root, `RecvPort::recv_with`).
+//! only a standalone receive copies it out.
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, AllocFailure, FixedVec, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::Vec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::{MAX_BODY, MAX_PORTS};
@@ -41,9 +41,9 @@ fn pad4(n: usize) -> usize {
 
 /// The message to send to `dest` carrying `ports` (copied send rights) and `body`, as `u32`s so it is 4-aligned, in
 /// `alloc` (one block, sized exactly; a refusal is the caller's to report).
-pub fn encode<'a>(dest: u32, ports: &[u32], body: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, u32>, AllocFailure> {
+pub fn encode(dest: u32, ports: &[u32], body: &[u8]) -> Result<Vec<u32>, AllocFailure> using alloc: Alloc<'_> {
     let size = HEADER + BODY_COUNT + PORT_DESC * ports.len() + LEN + pad4(body.len());
-    let mut words = Vec::try_with_capacity_in(size / 4, alloc)?;
+    let mut words = Vec::try_with_capacity(size / 4)?;
     let bits = MACH_MSG_TYPE_COPY_SEND | MACH_MSGH_BITS_COMPLEX;
     for w in [bits, size as u32, dest, 0, 0, MSG_ID as u32, ports.len() as u32] {
         words.push(w);
@@ -130,18 +130,21 @@ impl core::fmt::Debug for DecodeError {
 impl core::error::Error for DecodeError {}
 
 /// A buffer a receive fills: the largest message plus the trailer, 8-aligned, in the allocator it was made in.
-pub struct RecvBuf<'a>(AVec<'a, u64>);
+pub struct RecvBuf(Vec<u64>);
 
-impl<'a> RecvBuf<'a> {
+impl<'a> DropWith<Alloc<'a>> for RecvBuf {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.0.drop_with(alloc);
+    }
+}
+
+impl RecvBuf {
     pub const LEN: usize = HEADER + BODY_COUNT + PORT_DESC * MAX_PORTS + LEN + MAX_BODY + TRAILER;
     const WORDS: usize = Self::LEN.div_ceil(8);
 
     /// A zeroed buffer in `alloc` (one block of [`Self::LEN`] bytes, rounded up to words; a drain keeps one).
-    pub fn new_in(alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
-        let mut words = Vec::try_with_capacity_in(Self::WORDS, alloc)?;
-        // Within the capacity just reserved: no second allocation.
-        words.resize(Self::WORDS, 0);
-        Ok(Self(words))
+    pub fn new() -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        Ok(Self(Vec::try_from_elem(0, Self::WORDS)?))
     }
 
     pub fn as_mut_ptr(&mut self) -> *mut core::ffi::c_void {
@@ -213,10 +216,11 @@ pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_own::LinearGuard;
 
     /// What the kernel does to a sent message's descriptors on receive: COPY_SEND arrives as PORT_SEND, names renamed.
-    fn as_received(sent: &[u32], names: &[u32]) -> AVec<'static, u8> {
-        let mut b = Vec::with_capacity_in(sent.len() * 4, blaze_own::testing::heap().alloc());
+    fn as_received(sent: &[u32], names: &[u32]) -> Vec<u8> using alloc: Alloc<'_> {
+        let mut b = Vec::with_capacity(sent.len() * 4);
         for w in sent {
             b.extend_from_slice(&w.to_ne_bytes());
         }
@@ -234,14 +238,16 @@ mod tests {
         let long = [1u8; 1001];
         let cases: [(&[u32], &[u8]); 3] = [(&[], &[]), (&[5], b"x"), (&[7, 9, 11], &long)];
         for (ports, body) in cases {
-            let sent = encode(3, ports, body, alloc).unwrap();
-            assert_eq!(sent.len() * 4, word(&as_received(&sent, &[]), 4).unwrap() as usize);
+            let sent = with alloc = alloc { encode(3, ports, body) }.unwrap();
+            let sent = LinearGuard::new(sent, move |v: Vec<u32>| v.drop_with(alloc));
             let mut renamed: FixedVec<u32, MAX_PORTS> = FixedVec::new();
             for p in ports {
                 renamed.push(p + 100).unwrap();
             }
-            let received = as_received(&sent, &renamed);
-            let Ok(d) = decode(&received) else { panic!("a message encode laid out decodes") };
+            let received = with alloc = alloc { as_received(&sent, &renamed) };
+            let received = LinearGuard::new(received, move |v: Vec<u8>| v.drop_with(alloc));
+            assert_eq!(sent.len() * 4, word(&received, 4).unwrap() as usize);
+            let d = decode(&received).unwrap();
             assert_eq!(d.body, body);
             assert_eq!(d.ports.as_slice(), renamed.as_slice());
         }
@@ -250,10 +256,13 @@ mod tests {
     #[test]
     fn refuses_what_is_not_ours() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut b = as_received(&encode(3, &[], b"hi", alloc).unwrap(), &[]);
+        let sent = with alloc = alloc { encode(3, &[], b"hi") }.unwrap();
+        let bytes = with alloc = alloc { as_received(&sent, &[]) };
+        let mut b = LinearGuard::new(bytes, move |v: Vec<u8>| v.drop_with(alloc));
+        sent.drop_with(alloc);
         b[20] ^= 1;
         assert!(matches!(decode(&b), Err(DecodeError::Id { .. })));
-        let mut b = as_received(&encode(3, &[], b"hi", alloc).unwrap(), &[]);
+        b[20] ^= 1;
         b[HEADER + BODY_COUNT] = 200;
         assert!(matches!(decode(&b), Err(DecodeError::BodyPast { len: 200, .. })));
     }

@@ -158,7 +158,7 @@ pub struct PlacementDecision {
 ///
 /// `est_ns = launch_overhead_ns + transfer_ns + max(flops / peak_gflops, hbm_bytes / mem_bw_gb_s)`
 pub fn choose_placement(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     cpu: &DeviceCostModel,
     gpu: &DeviceCostModel,
 ) -> PlacementDecision {
@@ -281,7 +281,7 @@ fn pipelined_npu_ns(flops: u64, hbm_bytes: u64, io_bytes: u64, npu: &NpuCostMode
 /// `npu_ineligible` carries the exact typed reason, and placement selects cleanly between
 /// [`Placement::Cpu`] and [`Placement::Gpu`].
 pub fn choose_placement_3way(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     cpu: &DeviceCostModel,
     gpu: &DeviceCostModel,
     npu: &NpuCostModel,
@@ -325,7 +325,7 @@ pub fn choose_placement_3way(
 /// optional Galley [`SparsityEstimate`], returning both the [`Placement3WayDecision`] and the
 /// best matched [`HwCapMatch`] (if any hardware kernel capability matched the graph).
 pub fn choose_placement_3way_with_caps(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     cpu: &DeviceCostModel,
     gpu: &DeviceCostModel,
     npu: &NpuCostModel,
@@ -802,7 +802,7 @@ pub struct HwCapMatch {
 
 /// Matches the optimal declarative [`HwKernelCap`] from `available_caps` for `graph` under `goal`.
 pub fn match_hw_capability(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     available_caps: &[HwKernelCap],
     goal: PlacementGoal,
 ) -> Option<HwCapMatch> {
@@ -813,7 +813,7 @@ pub fn match_hw_capability(
 /// incorporating optional Galley [`SparsityEstimate`] (e.g. 2:4 structured tensor-core speedup on
 /// [`HwKernelCap::PtxTcgen05`]).
 pub fn match_hw_capability_with_sparsity(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     sparsity: Option<SparsityEstimate>,
     available_caps: &[HwKernelCap],
     goal: PlacementGoal,
@@ -839,7 +839,7 @@ fn hw_cap_score(matched: HwCapMatch, goal: PlacementGoal) -> (u64, u64) {
 }
 
 fn evaluate_single_hw_cap(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     sparsity: Option<SparsityEstimate>,
     cap: HwKernelCap,
     ane_eligible: bool,
@@ -896,7 +896,10 @@ fn evaluate_single_hw_cap(
                     effective_gflops = 38_000;
                 }
             }
-            _ => return None,
+            ComputeOp::Input { .. } | ComputeOp::Map { .. } | ComputeOp::Reduce { .. }
+            | ComputeOp::Softmax { .. } | ComputeOp::FusedMapReduce { .. }
+            | ComputeOp::Worklist { .. } | ComputeOp::Fft2d { .. }
+            | ComputeOp::Stencil2d { .. } | ComputeOp::FusedMapStencil { .. } => return None,
         },
         HwKernelCap::AneMil => {
             if !ane_eligible {
@@ -914,7 +917,10 @@ fn evaluate_single_hw_cap(
                     return None;
                 }
             }
-            _ => return None,
+            ComputeOp::Input { .. } | ComputeOp::Map { .. } | ComputeOp::Reduce { .. }
+            | ComputeOp::Softmax { .. } | ComputeOp::FusedMapReduce { .. }
+            | ComputeOp::Worklist { .. } | ComputeOp::Fft2d { .. }
+            | ComputeOp::Stencil2d { .. } | ComputeOp::FusedMapStencil { .. } => return None,
         },
     }
 

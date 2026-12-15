@@ -70,7 +70,7 @@ pub fn layout_inline_markdown(
     m: CellMetrics,
     clip_id: u32,
 ) -> f32 {
-    let spans = parse_inline_markdown_in(text, Alloc::global());
+    let spans = with alloc = Alloc::global() { parse_inline_markdown_in(text) };
     if spans.is_empty() {
         return m.ch;
     }
@@ -316,8 +316,8 @@ pub fn layout_stderr_diagnostic_group(
     }
 
     let has_inline_md = |s: &str| {
-        parse_inline_markdown_in(s, Alloc::global())
-            .iter()
+        let spans = with alloc = Alloc::global() { parse_inline_markdown_in(s) };
+        spans.iter()
             .any(|sp| !matches!(sp, MdInline::Text(_)))
     };
 

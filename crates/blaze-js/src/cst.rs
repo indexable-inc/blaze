@@ -7,11 +7,12 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use edition::{Edition, Extensions};
 use parser::{LexedStr, Message, SyntaxKind, TopEntryPoint, TreeSink};
 
-use crate::{JsCompileLimits, JsEmitError};
+use crate::{JsCompileLimits, JsEmitError, scoped};
 
 /// Dense index of a node or token inside a [`Cst`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -47,19 +48,27 @@ pub(crate) struct CstNode {
 }
 
 /// Flat concrete syntax tree borrowing its source text.
-pub(crate) struct Cst<'src, 'alloc> {
+#[blaze::linear]
+pub(crate) struct Cst<'src> {
     source: &'src str,
-    nodes: AVec<'alloc, CstNode>,
+    nodes: Vec<CstNode>,
     root: NodeId,
 }
 
-impl<'src, 'alloc> Cst<'src, 'alloc> {
+impl<'a> DropWith<Alloc<'a>> for Cst<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { nodes, .. } = self;
+        nodes.drop_with(alloc);
+    }
+}
+
+impl<'src> Cst<'src> {
     /// Parses `source` with Blaze's own `parser` crate under Edition 2024 + all Blaze extensions.
     pub(crate) fn parse(
         source: &'src str,
         limits: JsCompileLimits,
-        alloc: Alloc<'alloc>,
-    ) -> Result<Cst<'src, 'alloc>, JsEmitError> {
+    ) -> Result<Cst<'src>, JsEmitError> using alloc: Alloc<'_> {
         if source.len() > limits.max_source_bytes {
             return Err(JsEmitError::SourceTooLarge {
                 len: source.len(),
@@ -80,9 +89,12 @@ impl<'src, 'alloc> Cst<'src, 'alloc> {
             .with(Extensions::RECORDS);
         let tokens = input.tokens().with_extensions(exts);
 
+        let mut nodes = scoped(Vec::new());
+        let mut stack = scoped(Vec::new());
         let mut sink = FlatCstSink {
-            nodes: AVec::new_in(alloc),
-            stack: AVec::new_in(alloc),
+            alloc,
+            nodes: &mut nodes,
+            stack: &mut stack,
             limits,
             first_error: None,
             source_len: source.len(),
@@ -99,7 +111,7 @@ impl<'src, 'alloc> Cst<'src, 'alloc> {
 
         Ok(Cst {
             source,
-            nodes: sink.nodes,
+            nodes: LinearGuard::dismiss(nodes),
             root: NodeId(0),
         })
     }
@@ -147,7 +159,7 @@ impl<'src, 'alloc> Cst<'src, 'alloc> {
 
     /// Iterates over all direct children of `parent`, skipping whitespace and comments.
     #[inline]
-    pub(crate) fn children(&self, parent: NodeId) -> ChildIter<'_, 'src, 'alloc> {
+    pub(crate) fn children(&self, parent: NodeId) -> ChildIter<'_, 'src> {
         ChildIter {
             cst: self,
             next: self.nodes[parent.index()].first_child,
@@ -181,12 +193,12 @@ impl<'src, 'alloc> Cst<'src, 'alloc> {
 }
 
 /// Iterator over non-trivia direct children of a CST node.
-pub(crate) struct ChildIter<'a, 'src, 'alloc> {
-    cst: &'a Cst<'src, 'alloc>,
+pub(crate) struct ChildIter<'a, 'src> {
+    cst: &'a Cst<'src>,
     next: Option<NodeId>,
 }
 
-impl Iterator for ChildIter<'_, '_, '_> {
+impl Iterator for ChildIter<'_, '_> {
     type Item = NodeId;
 
     fn next(&mut self) -> Option<NodeId> {
@@ -206,15 +218,16 @@ pub(crate) fn is_trivia(kind: SyntaxKind) -> bool {
     matches!(kind, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT)
 }
 
-struct FlatCstSink<'alloc> {
-    nodes: AVec<'alloc, CstNode>,
-    stack: AVec<'alloc, NodeId>,
+struct FlatCstSink<'s, 'a> {
+    alloc: Alloc<'a>,
+    nodes: &'s mut Vec<CstNode>,
+    stack: &'s mut Vec<NodeId>,
     limits: JsCompileLimits,
     first_error: Option<JsEmitError>,
     source_len: usize,
 }
 
-impl FlatCstSink<'_> {
+impl FlatCstSink<'_, '_> {
     fn attach_child(&mut self, parent: NodeId, child: NodeId) {
         let prev_last = self.nodes[parent.index()].last_child;
         if let Some(prev) = prev_last {
@@ -231,7 +244,7 @@ impl FlatCstSink<'_> {
         start: u32,
         end: u32,
         is_token: bool,
-    ) -> Option<NodeId> {
+    ) -> Option<NodeId> using alloc: Alloc<'_> {
         if self.nodes.len() >= self.limits.max_nodes {
             if self.first_error.is_none() {
                 self.first_error = Some(JsEmitError::NodeLimitExceeded {
@@ -268,7 +281,7 @@ impl FlatCstSink<'_> {
     }
 }
 
-impl TreeSink for FlatCstSink<'_> {
+impl TreeSink for FlatCstSink<'_, '_> {
     fn start_node(&mut self, kind: SyntaxKind) {
         if self.first_error.is_some() {
             return;
@@ -281,8 +294,10 @@ impl TreeSink for FlatCstSink<'_> {
             });
             return;
         }
-        if let Some(id) = self.alloc_node(kind, u32::MAX, 0, false) {
-            self.stack.push(id);
+        with alloc = self.alloc {
+            if let Some(id) = self.alloc_node(kind, u32::MAX, 0, false) {
+                self.stack.push(id);
+            }
         }
     }
 
@@ -326,7 +341,8 @@ impl TreeSink for FlatCstSink<'_> {
         let end_usize = offset.saturating_add(len).min(self.source_len);
         let start = u32::try_from(offset).unwrap_or(u32::MAX);
         let end = u32::try_from(end_usize).unwrap_or(u32::MAX);
-        if self.alloc_node(kind, start, end, true).is_some() {
+        let attached = with alloc = self.alloc { self.alloc_node(kind, start, end, true) };
+        if attached.is_some() {
             if let Some(&parent) = self.stack.last() {
                 let pn = &mut self.nodes[parent.index()];
                 if pn.start == u32::MAX || start < pn.start {

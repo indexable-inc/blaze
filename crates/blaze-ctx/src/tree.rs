@@ -7,10 +7,14 @@
 use core::fmt;
 
 use blaze_cbor::Limits as CborLimits;
-use blaze_data::{Int, Map, Value};
-use blaze_own::{ABTreeMap, ABTreeSet, AString, AVec, Alloc, format_in};
+use blaze_data::{Map, ToValue, Value};
+use blaze_own::cap::String;
+use blaze_own::{ABTreeMap, ABTreeSet, AVec, Alloc};
+use blaze_tool_rt::guarded::Scratch;
 
+use crate::Text;
 use crate::embed::{EmbedError, EmbeddingStore};
+use crate::format::DataFields;
 use crate::graph::{EdgeKind, GraphEdge, build_edges};
 
 /// On-disk cache schema version. Incompatible versions are refused and rebuilt cleanly (Rule 26).
@@ -132,78 +136,86 @@ impl NoteKind {
 
 /// Level-2 exact source/document slice pointer (`path#Lstart-Lend`).
 pub struct SlicePtr<'a> {
-    pub path: AString<'a>,
+    pub path: Text<'a>,
     pub start_line: u32,
     pub end_line: u32,
 }
 
 impl<'a> SlicePtr<'a> {
-    pub fn format_ptr(&self, alloc: Alloc<'a>) -> AString<'a> {
-        format_in!(alloc, "{}#L{}-L{}", self.path.as_str(), self.start_line, self.end_line)
+    pub fn format_ptr(&self, alloc: Alloc<'a>) -> Text<'a> {
+        with alloc = alloc {
+            Text::formatted(format_args!("{}#L{}-L{}", self.path.as_str(), self.start_line, self.end_line))
+        }
     }
 }
 
 /// Formats `path#Lstart-Lend` directly from a path and 1-based inclusive line numbers.
-pub fn format_slice_ptr<'a>(path: &str, start_line: u32, end_line: u32, alloc: Alloc<'a>) -> AString<'a> {
-    let s = start_line.max(1);
-    let e = end_line.max(s);
-    format_in!(alloc, "{path}#L{s}-L{e}")
+pub fn format_slice_ptr<'a>(path: &str, start_line: u32, end_line: u32, alloc: Alloc<'a>) -> Text<'a> {
+    with alloc = alloc {
+        let s = start_line.max(1);
+        let e = end_line.max(s);
+        Text::formatted(format_args!("{path}#L{s}-L{e}"))
+    }
 }
 
 /// A public item exported from a crate's entry file (`src/lib.rs` or `src/main.rs`).
 pub struct ExportItem<'a> {
-    pub kind: AString<'a>,
-    pub name: AString<'a>,
+    pub kind: Text<'a>,
+    pub name: Text<'a>,
     pub line: u32,
 }
 
 impl<'a> ExportItem<'a> {
     fn clone_in<'b>(&self, alloc: Alloc<'b>) -> ExportItem<'b> {
-        ExportItem {
-            kind: AString::from_str_in(self.kind.as_str(), alloc),
-            name: AString::from_str_in(self.name.as_str(), alloc),
-            line: self.line,
+        with alloc = alloc {
+            ExportItem {
+                kind: Text::from_str(self.kind.as_str()),
+                name: Text::from_str(self.name.as_str()),
+                line: self.line,
+            }
         }
     }
 }
 
 /// Level-1 concept node for a Rust crate in the workspace.
 pub struct CrateNode<'a> {
-    pub id: AString<'a>,
-    pub name: AString<'a>,
-    pub path: AString<'a>,
-    pub entry_file: AString<'a>,
+    pub id: Text<'a>,
+    pub name: Text<'a>,
+    pub path: Text<'a>,
+    pub entry_file: Text<'a>,
     pub entry_lines: u32,
     pub status: CrateStatus,
-    pub domain: AString<'a>,
-    pub summary: AString<'a>,
-    pub design_docs: AVec<'a, AString<'a>>,
-    pub deps: AVec<'a, AString<'a>>,
-    pub exports: AVec<'a, ExportItem<'a>>,
+    pub domain: Text<'a>,
+    pub summary: Text<'a>,
+    pub design_docs: Scratch<'a, Text<'a>>,
+    pub deps: Scratch<'a, Text<'a>>,
+    pub exports: Scratch<'a, ExportItem<'a>>,
     pub hash: [u8; 32],
 }
 
 impl<'a> CrateNode<'a> {
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> CrateNode<'b> {
-        CrateNode {
-            id: AString::from_str_in(self.id.as_str(), alloc),
-            name: AString::from_str_in(self.name.as_str(), alloc),
-            path: AString::from_str_in(self.path.as_str(), alloc),
-            entry_file: AString::from_str_in(self.entry_file.as_str(), alloc),
-            entry_lines: self.entry_lines,
-            status: self.status,
-            domain: AString::from_str_in(self.domain.as_str(), alloc),
-            summary: AString::from_str_in(self.summary.as_str(), alloc),
-            design_docs: clone_str_vec(&self.design_docs, alloc),
-            deps: clone_str_vec(&self.deps, alloc),
-            exports: {
-                let mut out = AVec::with_capacity_in(self.exports.len(), alloc);
-                for item in self.exports.as_slice() {
-                    out.push(item.clone_in(alloc));
-                }
-                out
-            },
-            hash: self.hash,
+        with alloc = alloc {
+            CrateNode {
+                id: Text::from_str(self.id.as_str()),
+                name: Text::from_str(self.name.as_str()),
+                path: Text::from_str(self.path.as_str()),
+                entry_file: Text::from_str(self.entry_file.as_str()),
+                entry_lines: self.entry_lines,
+                status: self.status,
+                domain: Text::from_str(self.domain.as_str()),
+                summary: Text::from_str(self.summary.as_str()),
+                design_docs: clone_str_vec(&self.design_docs),
+                deps: clone_str_vec(&self.deps),
+                exports: {
+                    let mut out = Scratch::with_capacity(self.exports.len());
+                    for item in self.exports.as_slice() {
+                        out.push(item.clone_in(alloc));
+                    }
+                    out
+                },
+                hash: self.hash,
+            }
         }
     }
 }
@@ -211,132 +223,140 @@ impl<'a> CrateNode<'a> {
 /// A Markdown heading with its exact 1-based inclusive line span and concise excerpt.
 pub struct HeadingSlice<'a> {
     pub level: u8,
-    pub title: AString<'a>,
+    pub title: Text<'a>,
     pub start_line: u32,
     pub end_line: u32,
-    pub excerpt: AString<'a>,
+    pub excerpt: Text<'a>,
 }
 
 impl<'a> HeadingSlice<'a> {
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> HeadingSlice<'b> {
-        HeadingSlice {
-            level: self.level,
-            title: AString::from_str_in(self.title.as_str(), alloc),
-            start_line: self.start_line,
-            end_line: self.end_line,
-            excerpt: AString::from_str_in(self.excerpt.as_str(), alloc),
+        with alloc = alloc {
+            HeadingSlice {
+                level: self.level,
+                title: Text::from_str(self.title.as_str()),
+                start_line: self.start_line,
+                end_line: self.end_line,
+                excerpt: Text::from_str(self.excerpt.as_str()),
+            }
         }
     }
 }
 
 /// Level-1 concept node for a Markdown document under `docs/`.
 pub struct DocNode<'a> {
-    pub id: AString<'a>,
-    pub path: AString<'a>,
+    pub id: Text<'a>,
+    pub path: Text<'a>,
     pub status: DocStatus,
-    pub phase: Option<AString<'a>>,
+    pub phase: Option<Text<'a>>,
     pub unbuilt_count: u32,
-    pub date: Option<AString<'a>>,
-    pub superseded_by: Option<AString<'a>>,
-    pub domain: AString<'a>,
-    pub title: AString<'a>,
-    pub summary: AString<'a>,
+    pub date: Option<Text<'a>>,
+    pub superseded_by: Option<Text<'a>>,
+    pub domain: Text<'a>,
+    pub title: Text<'a>,
+    pub summary: Text<'a>,
     pub line_count: u32,
-    pub headings: AVec<'a, HeadingSlice<'a>>,
-    pub mentioned_crates: AVec<'a, AString<'a>>,
-    pub linked_docs: AVec<'a, AString<'a>>,
-    pub body_terms: AString<'a>,
+    pub headings: Scratch<'a, HeadingSlice<'a>>,
+    pub mentioned_crates: Scratch<'a, Text<'a>>,
+    pub linked_docs: Scratch<'a, Text<'a>>,
+    pub body_terms: Text<'a>,
     pub hash: [u8; 32],
 }
 
 impl<'a> DocNode<'a> {
     /// Renders `plan:<phase>` when `status == DocStatus::Plan` and `phase` is present,
     /// otherwise the plain status badge (`current`, `plan`, `record`, `superseded`, `unmarked`).
-    pub fn effective_status<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
-        if self.status == DocStatus::Plan
-            && let Some(phase) = &self.phase
-            && !phase.is_empty()
-        {
-            return format_in!(alloc, "plan:{}", phase.as_str());
+    pub fn effective_status<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
+        with alloc = alloc {
+            if self.status == DocStatus::Plan
+                && let Some(phase) = &self.phase
+                && !phase.is_empty()
+            {
+                return Text::formatted(format_args!("plan:{}", phase.as_str()));
+            }
+            Text::from_str(self.status.as_str())
         }
-        AString::from_str_in(self.status.as_str(), alloc)
     }
 
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> DocNode<'b> {
-        DocNode {
-            id: AString::from_str_in(self.id.as_str(), alloc),
-            path: AString::from_str_in(self.path.as_str(), alloc),
-            status: self.status,
-            phase: self.phase.as_ref().map(|s| AString::from_str_in(s.as_str(), alloc)),
-            unbuilt_count: self.unbuilt_count,
-            date: self.date.as_ref().map(|s| AString::from_str_in(s.as_str(), alloc)),
-            superseded_by: self
-                .superseded_by
-                .as_ref()
-                .map(|s| AString::from_str_in(s.as_str(), alloc)),
-            domain: AString::from_str_in(self.domain.as_str(), alloc),
-            title: AString::from_str_in(self.title.as_str(), alloc),
-            summary: AString::from_str_in(self.summary.as_str(), alloc),
-            line_count: self.line_count,
-            headings: {
-                let mut out = AVec::with_capacity_in(self.headings.len(), alloc);
-                for h in self.headings.as_slice() {
-                    out.push(h.clone_in(alloc));
-                }
-                out
-            },
-            mentioned_crates: clone_str_vec(&self.mentioned_crates, alloc),
-            linked_docs: clone_str_vec(&self.linked_docs, alloc),
-            body_terms: AString::from_str_in(self.body_terms.as_str(), alloc),
-            hash: self.hash,
+        with alloc = alloc {
+            DocNode {
+                id: Text::from_str(self.id.as_str()),
+                path: Text::from_str(self.path.as_str()),
+                status: self.status,
+                phase: self.phase.as_ref().map(|s| Text::from_str(s.as_str())),
+                unbuilt_count: self.unbuilt_count,
+                date: self.date.as_ref().map(|s| Text::from_str(s.as_str())),
+                superseded_by: self
+                    .superseded_by
+                    .as_ref()
+                    .map(|s| Text::from_str(s.as_str())),
+                domain: Text::from_str(self.domain.as_str()),
+                title: Text::from_str(self.title.as_str()),
+                summary: Text::from_str(self.summary.as_str()),
+                line_count: self.line_count,
+                headings: {
+                    let mut out = Scratch::with_capacity(self.headings.len());
+                    for h in self.headings.as_slice() {
+                        out.push(h.clone_in(alloc));
+                    }
+                    out
+                },
+                mentioned_crates: clone_str_vec(&self.mentioned_crates),
+                linked_docs: clone_str_vec(&self.linked_docs),
+                body_terms: Text::from_str(self.body_terms.as_str()),
+                hash: self.hash,
+            }
         }
     }
 }
 
 /// Level-1 concept node for an `agents/kb/*.jsonl` knowledge-base entry.
 pub struct AgentNoteNode<'a> {
-    pub id: AString<'a>,
-    pub path: AString<'a>,
+    pub id: Text<'a>,
+    pub path: Text<'a>,
     pub kind: NoteKind,
-    pub note_id: AString<'a>,
-    pub date: Option<AString<'a>>,
-    pub state: Option<AString<'a>>,
-    pub area: AString<'a>,
-    pub domain: AString<'a>,
-    pub summary: AString<'a>,
-    pub detail: AString<'a>,
-    pub tags: AVec<'a, AString<'a>>,
+    pub note_id: Text<'a>,
+    pub date: Option<Text<'a>>,
+    pub state: Option<Text<'a>>,
+    pub area: Text<'a>,
+    pub domain: Text<'a>,
+    pub summary: Text<'a>,
+    pub detail: Text<'a>,
+    pub tags: Scratch<'a, Text<'a>>,
     pub fresh: bool,
-    pub paths: AVec<'a, AString<'a>>,
-    pub symbols: AVec<'a, AString<'a>>,
+    pub paths: Scratch<'a, Text<'a>>,
+    pub symbols: Scratch<'a, Text<'a>>,
     pub line: u32,
     pub hash: [u8; 32],
 }
 
 impl<'a> AgentNoteNode<'a> {
     /// Formats the Level-2 slice pointer `agents/kb/<file>.jsonl#L<line>-L<line>`.
-    pub fn ptr<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
+    pub fn ptr<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
         format_slice_ptr(self.path.as_str(), self.line, self.line, alloc)
     }
 
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> AgentNoteNode<'b> {
-        AgentNoteNode {
-            id: AString::from_str_in(self.id.as_str(), alloc),
-            path: AString::from_str_in(self.path.as_str(), alloc),
-            kind: self.kind,
-            note_id: AString::from_str_in(self.note_id.as_str(), alloc),
-            date: self.date.as_ref().map(|s| AString::from_str_in(s.as_str(), alloc)),
-            state: self.state.as_ref().map(|s| AString::from_str_in(s.as_str(), alloc)),
-            area: AString::from_str_in(self.area.as_str(), alloc),
-            domain: AString::from_str_in(self.domain.as_str(), alloc),
-            summary: AString::from_str_in(self.summary.as_str(), alloc),
-            detail: AString::from_str_in(self.detail.as_str(), alloc),
-            tags: clone_str_vec(&self.tags, alloc),
-            fresh: self.fresh,
-            paths: clone_str_vec(&self.paths, alloc),
-            symbols: clone_str_vec(&self.symbols, alloc),
-            line: self.line,
-            hash: self.hash,
+        with alloc = alloc {
+            AgentNoteNode {
+                id: Text::from_str(self.id.as_str()),
+                path: Text::from_str(self.path.as_str()),
+                kind: self.kind,
+                note_id: Text::from_str(self.note_id.as_str()),
+                date: self.date.as_ref().map(|s| Text::from_str(s.as_str())),
+                state: self.state.as_ref().map(|s| Text::from_str(s.as_str())),
+                area: Text::from_str(self.area.as_str()),
+                domain: Text::from_str(self.domain.as_str()),
+                summary: Text::from_str(self.summary.as_str()),
+                detail: Text::from_str(self.detail.as_str()),
+                tags: clone_str_vec(&self.tags),
+                fresh: self.fresh,
+                paths: clone_str_vec(&self.paths),
+                symbols: clone_str_vec(&self.symbols),
+                line: self.line,
+                hash: self.hash,
+            }
         }
     }
 }
@@ -352,7 +372,7 @@ pub struct KbSummary {
 
 /// Level-0 architectural domain roll-up.
 pub struct DomainSummary<'a> {
-    pub domain: AString<'a>,
+    pub domain: Text<'a>,
     pub crate_count: u32,
     pub live_crates: u32,
     pub parked_crates: u32,
@@ -360,8 +380,8 @@ pub struct DomainSummary<'a> {
     pub doc_count: u32,
     pub note_count: u32,
     pub kb_fresh: u32,
-    pub key_crates: AVec<'a, AString<'a>>,
-    pub key_docs: AVec<'a, AString<'a>>,
+    pub key_crates: Scratch<'a, Text<'a>>,
+    pub key_docs: Scratch<'a, Text<'a>>,
 }
 
 /// Sans-IO input for one crate directory.
@@ -413,7 +433,7 @@ pub struct IndexStats {
 pub enum CacheError<'a> {
     Cbor(blaze_cbor::Error),
     SchemaVersionMismatch { found: u64, expected: u32 },
-    Malformed(AString<'a>),
+    Malformed(Text<'a>),
     Embed(EmbedError),
 }
 
@@ -441,11 +461,11 @@ impl core::error::Error for CacheError<'_> {}
 /// The complete 3-level repository context index.
 pub struct CtxIndex<'a> {
     pub schema_version: u32,
-    pub domains: AVec<'a, DomainSummary<'a>>,
-    pub crates: AVec<'a, CrateNode<'a>>,
-    pub docs: AVec<'a, DocNode<'a>>,
-    pub notes: AVec<'a, AgentNoteNode<'a>>,
-    pub edges: AVec<'a, GraphEdge<'a>>,
+    pub domains: Scratch<'a, DomainSummary<'a>>,
+    pub crates: Scratch<'a, CrateNode<'a>>,
+    pub docs: Scratch<'a, DocNode<'a>>,
+    pub notes: Scratch<'a, AgentNoteNode<'a>>,
+    pub edges: Scratch<'a, GraphEdge<'a>>,
     pub embeddings: EmbeddingStore<'a>,
     alloc: Alloc<'a>,
 }
@@ -453,15 +473,17 @@ pub struct CtxIndex<'a> {
 impl<'a> CtxIndex<'a> {
     /// Creates an empty index in `alloc`.
     pub fn empty_in(alloc: Alloc<'a>) -> Self {
-        Self {
-            schema_version: SCHEMA_VERSION,
-            domains: AVec::new_in(alloc),
-            crates: AVec::new_in(alloc),
-            docs: AVec::new_in(alloc),
-            notes: AVec::new_in(alloc),
-            edges: AVec::new_in(alloc),
-            embeddings: EmbeddingStore::new_in(alloc),
-            alloc,
+        with alloc = alloc {
+            Self {
+                schema_version: SCHEMA_VERSION,
+                domains: Scratch::new(),
+                crates: Scratch::new(),
+                docs: Scratch::new(),
+                notes: Scratch::new(),
+                edges: Scratch::new(),
+                embeddings: EmbeddingStore::new_in(alloc),
+                alloc,
+            }
         }
     }
 
@@ -495,188 +517,188 @@ impl<'a> CtxIndex<'a> {
         snapshot: &RepoSnapshot<'_>,
         alloc: Alloc<'a>,
     ) -> (Self, IndexStats) {
-        let mut prev_crates: ABTreeMap<'a, AString<'a>, usize> = ABTreeMap::new_in(alloc);
-        let mut prev_docs: ABTreeMap<'a, AString<'a>, usize> = ABTreeMap::new_in(alloc);
+        with alloc = alloc {
+            let mut prev_crates: ABTreeMap<'a, Text<'a>, usize> = ABTreeMap::new_in(alloc);
+            let mut prev_docs: ABTreeMap<'a, Text<'a>, usize> = ABTreeMap::new_in(alloc);
 
-        if let Some(old) = existing {
-            for (i, c) in old.crates.as_slice().iter().enumerate() {
-                prev_crates.insert(AString::from_str_in(c.path.as_str(), alloc), i);
-            }
-            for (i, d) in old.docs.as_slice().iter().enumerate() {
-                prev_docs.insert(AString::from_str_in(d.path.as_str(), alloc), i);
-            }
-        }
-
-        let mut reused = 0u32;
-        let mut reindexed = 0u32;
-        let mut alive_paths: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
-
-        // 1. Crates.
-        let mut crates = AVec::with_capacity_in(snapshot.crates.len(), alloc);
-        for snap in snapshot.crates {
-            alive_paths.insert(AString::from_str_in(snap.dir, alloc));
-            let hash = hash_crate_snapshot(snap, snapshot.excluded_paths);
-            if let Some(old) = existing
-                && let Some(&idx) = prev_crates.get(snap.dir)
-                && old.crates[idx].hash == hash
-            {
-                crates.push(old.crates[idx].clone_in(alloc));
-                reused += 1;
-            } else {
-                crates.push(parse_crate(snap, snapshot.excluded_paths, hash, alloc));
-                reindexed += 1;
-            }
-        }
-        crates.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-
-        // 2. Docs.
-        let mut docs = AVec::with_capacity_in(snapshot.docs.len(), alloc);
-        for snap in snapshot.docs {
-            alive_paths.insert(AString::from_str_in(snap.path, alloc));
-            let hash = blaze_blake3::hash(snap.bytes);
-            if let Some(old) = existing
-                && let Some(&idx) = prev_docs.get(snap.path)
-                && old.docs[idx].hash == hash
-            {
-                docs.push(old.docs[idx].clone_in(alloc));
-                reused += 1;
-            } else {
-                docs.push(parse_doc(snap, hash, alloc));
-                reindexed += 1;
-            }
-        }
-        docs.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
-
-        // 3. KB notes (`agents/kb/{facts,dead_ends,baselines}.jsonl`).
-        let mut anchors: ABTreeMap<'a, AString<'a>, [u8; 32]> = ABTreeMap::new_in(alloc);
-        for &(path, digest) in snapshot.anchor_sha256 {
-            anchors.insert(AString::from_str_in(path, alloc), digest);
-        }
-
-        let mut notes = AVec::new_in(alloc);
-        let mut alive_note_ids: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
-
-        for &(source, maybe_snap) in &[
-            (KbSource::Facts, snapshot.kb_facts.as_ref()),
-            (KbSource::DeadEnds, snapshot.kb_dead_ends.as_ref()),
-            (KbSource::Baselines, snapshot.kb_baselines.as_ref()),
-        ] {
-            let Some(snap) = maybe_snap else {
-                continue;
-            };
-            let file_hash = hash_kb_snapshot(snap, source, &anchors);
-            let mut reused_from_file = false;
             if let Some(old) = existing {
-                let mut matched = 0usize;
-                let mut all_match = true;
-                for n in old.notes.as_slice() {
-                    if n.path.as_str() == snap.path {
-                        if n.hash == file_hash {
-                            matched += 1;
-                        } else {
-                            all_match = false;
-                            break;
-                        }
-                    }
+                for (i, c) in old.crates.as_slice().iter().enumerate() {
+                    prev_crates.insert(Text::from_str(c.path.as_str()), i);
                 }
-                if all_match && matched > 0 {
-                    for n in old.notes.as_slice() {
-                        if n.path.as_str() == snap.path {
-                            alive_note_ids.insert(AString::from_str_in(n.id.as_str(), alloc));
-                            notes.push(n.clone_in(alloc));
-                            reused += 1;
-                        }
-                    }
-                    reused_from_file = true;
+                for (i, d) in old.docs.as_slice().iter().enumerate() {
+                    prev_docs.insert(Text::from_str(d.path.as_str()), i);
                 }
             }
-            if !reused_from_file {
-                let parsed = parse_kb_jsonl(snap, source, &anchors, file_hash, alloc);
-                for n in parsed {
-                    alive_note_ids.insert(AString::from_str_in(n.id.as_str(), alloc));
-                    notes.push(n);
+
+            let mut reused = 0u32;
+            let mut reindexed = 0u32;
+            let mut alive_paths: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+
+            // 1. Crates.
+            let mut crates = Scratch::with_capacity(snapshot.crates.len());
+            for snap in snapshot.crates {
+                alive_paths.insert(Text::from_str(snap.dir));
+                let hash = hash_crate_snapshot(snap, snapshot.excluded_paths);
+                if let Some(old) = existing
+                    && let Some(&idx) = prev_crates.get(snap.dir)
+                    && old.crates[idx].hash == hash
+                {
+                    crates.push(old.crates[idx].clone_in(alloc));
+                    reused += 1;
+                } else {
+                    crates.push(parse_crate(snap, snapshot.excluded_paths, hash));
                     reindexed += 1;
                 }
             }
+            bstd::sort::sort_stable_by_in(alloc, crates.as_mut_slice(), |a, b| a.name < b.name)
+                .expect("sorting indexed crates");
+
+            // 2. Docs.
+            let mut docs = Scratch::with_capacity(snapshot.docs.len());
+            for snap in snapshot.docs {
+                alive_paths.insert(Text::from_str(snap.path));
+                let hash = blaze_blake3::hash(snap.bytes);
+                if let Some(old) = existing
+                    && let Some(&idx) = prev_docs.get(snap.path)
+                    && old.docs[idx].hash == hash
+                {
+                    docs.push(old.docs[idx].clone_in(alloc));
+                    reused += 1;
+                } else {
+                    docs.push(parse_doc(snap, hash));
+                    reindexed += 1;
+                }
+            }
+            bstd::sort::sort_stable_by_in(alloc, docs.as_mut_slice(), |a, b| a.path < b.path)
+                .expect("sorting indexed documents");
+
+            // 3. KB notes (`agents/kb/{facts,dead_ends,baselines}.jsonl`).
+            let mut anchors: ABTreeMap<'a, Text<'a>, [u8; 32]> = ABTreeMap::new_in(alloc);
+            for &(path, digest) in snapshot.anchor_sha256 {
+                anchors.insert(Text::from_str(path), digest);
+            }
+
+            let mut notes = Scratch::new();
+            let mut alive_note_ids: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+
+            for &(source, maybe_snap) in &[
+                (KbSource::Facts, snapshot.kb_facts.as_ref()),
+                (KbSource::DeadEnds, snapshot.kb_dead_ends.as_ref()),
+                (KbSource::Baselines, snapshot.kb_baselines.as_ref()),
+            ] {
+                let Some(snap) = maybe_snap else {
+                    continue;
+                };
+                let file_hash = hash_kb_snapshot(snap, source, &anchors);
+                let mut reused_from_file = false;
+                if let Some(old) = existing {
+                    let mut matched = 0usize;
+                    let mut all_match = true;
+                    for n in old.notes.as_slice() {
+                        if n.path.as_str() == snap.path {
+                            if n.hash == file_hash {
+                                matched += 1;
+                            } else {
+                                all_match = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_match && matched > 0 {
+                        for n in old.notes.as_slice() {
+                            if n.path.as_str() == snap.path {
+                                alive_note_ids.insert(Text::from_str(n.id.as_str()));
+                                notes.push(n.clone_in(alloc));
+                                reused += 1;
+                            }
+                        }
+                        reused_from_file = true;
+                    }
+                }
+                if !reused_from_file {
+                    let parsed = parse_kb_jsonl(snap, source, &anchors, file_hash);
+                    for n in parsed {
+                        alive_note_ids.insert(Text::from_str(n.id.as_str()));
+                        notes.push(n);
+                        reindexed += 1;
+                    }
+                }
+            }
+            bstd::sort::sort_stable_by_in(alloc, notes.as_mut_slice(), |a, b| {
+                (&a.path, a.line, &a.id) < (&b.path, b.line, &b.id)
+            })
+            .expect("sorting indexed notes");
+
+            // Count removed paths/notes from previous index.
+            let mut removed = 0u32;
+            if let Some(old) = existing {
+                for c in old.crates.as_slice() {
+                    if !alive_paths.contains(c.path.as_str()) {
+                        removed += 1;
+                    }
+                }
+                for d in old.docs.as_slice() {
+                    if !alive_paths.contains(d.path.as_str()) {
+                        removed += 1;
+                    }
+                }
+                for n in old.notes.as_slice() {
+                    if !alive_note_ids.contains(n.id.as_str()) {
+                        removed += 1;
+                    }
+                }
+            }
+
+            // Fast path: when an existing index matches 100% of hashes with zero additions/changes/removals,
+            // reuse its prebuilt graph edges directly without re-running edge discovery.
+            let edges = match existing {
+                Some(old) if reindexed == 0 && removed == 0 => {
+                    let mut cloned = Scratch::with_capacity(old.edges.len());
+                    for e in old.edges.as_slice() {
+                        cloned.push(e.clone_in(alloc));
+                    }
+                    cloned
+                }
+                _ => build_edges(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc),
+            };
+
+            // 5. Build Level-0 domain summaries.
+            let domains = build_domains(
+                crates.as_slice(),
+                docs.as_slice(),
+                notes.as_slice(),
+                edges.as_slice(),
+            );
+
+            // 6. Preserve surviving embeddings if an existing index had any.
+            let embeddings = match existing {
+                Some(old) if !old.embeddings.is_empty() => old.embeddings.clone_in(alloc),
+                _ => EmbeddingStore::new_in(alloc),
+            };
+
+            let stats = IndexStats {
+                total_domains: domains.len() as u32,
+                total_crates: crates.len() as u32,
+                total_docs: docs.len() as u32,
+                total_notes: notes.len() as u32,
+                total_edges: edges.len() as u32,
+                reused,
+                reindexed,
+                removed,
+            };
+
+            let index = CtxIndex {
+                schema_version: SCHEMA_VERSION,
+                domains,
+                crates,
+                docs,
+                notes,
+                edges,
+                embeddings,
+                alloc,
+            };
+            (index, stats)
         }
-        notes.sort_by(|a, b| {
-            a.path
-                .as_str()
-                .cmp(b.path.as_str())
-                .then_with(|| a.line.cmp(&b.line))
-                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-        });
-
-        // Count removed paths/notes from previous index.
-        let mut removed = 0u32;
-        if let Some(old) = existing {
-            for c in old.crates.as_slice() {
-                if !alive_paths.contains(c.path.as_str()) {
-                    removed += 1;
-                }
-            }
-            for d in old.docs.as_slice() {
-                if !alive_paths.contains(d.path.as_str()) {
-                    removed += 1;
-                }
-            }
-            for n in old.notes.as_slice() {
-                if !alive_note_ids.contains(n.id.as_str()) {
-                    removed += 1;
-                }
-            }
-        }
-
-        // Fast path: when an existing index matches 100% of hashes with zero additions/changes/removals,
-        // reuse its prebuilt graph edges directly without re-running edge discovery.
-        let edges = match existing {
-            Some(old) if reindexed == 0 && removed == 0 => {
-                let mut cloned = AVec::with_capacity_in(old.edges.len(), alloc);
-                for e in old.edges.as_slice() {
-                    cloned.push(e.clone_in(alloc));
-                }
-                cloned
-            }
-            _ => build_edges(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc),
-        };
-
-        // 5. Build Level-0 domain summaries.
-        let domains = build_domains(
-            crates.as_slice(),
-            docs.as_slice(),
-            notes.as_slice(),
-            edges.as_slice(),
-            alloc,
-        );
-
-        // 6. Preserve surviving embeddings if an existing index had any.
-        let embeddings = match existing {
-            Some(old) if !old.embeddings.is_empty() => old.embeddings.clone_in(alloc),
-            _ => EmbeddingStore::new_in(alloc),
-        };
-
-        let stats = IndexStats {
-            total_domains: domains.len() as u32,
-            total_crates: crates.len() as u32,
-            total_docs: docs.len() as u32,
-            total_notes: notes.len() as u32,
-            total_edges: edges.len() as u32,
-            reused,
-            reindexed,
-            removed,
-        };
-
-        let index = CtxIndex {
-            schema_version: SCHEMA_VERSION,
-            domains,
-            crates,
-            docs,
-            notes,
-            edges,
-            embeddings,
-            alloc,
-        };
-        (index, stats)
     }
 
     /// Encodes this index into deterministic RFC 8949 CBOR bytes.
@@ -694,115 +716,83 @@ impl<'a> CtxIndex<'a> {
     /// Serializes this index into a [`blaze_data::Value`].
     pub fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
         let mut root = Map::with_capacity_in(7, alloc);
-        root.insert(
-            AString::from_str_in("schema_version", alloc),
-            Value::Int(Int::from_u64(u64::from(self.schema_version))),
-        );
-
-        // Crates
-        let mut crates_list = AVec::with_capacity_in(self.crates.len(), alloc);
-        for c in self.crates.as_slice() {
-            crates_list.push(crate_to_value(c, alloc));
-        }
-        root.insert(AString::from_str_in("crates", alloc), Value::List(crates_list));
-
-        // Docs
-        let mut docs_list = AVec::with_capacity_in(self.docs.len(), alloc);
-        for d in self.docs.as_slice() {
-            docs_list.push(doc_to_value(d, alloc));
-        }
-        root.insert(AString::from_str_in("docs", alloc), Value::List(docs_list));
-
-        // Notes
-        let mut notes_list = AVec::with_capacity_in(self.notes.len(), alloc);
-        for n in self.notes.as_slice() {
-            notes_list.push(note_to_value(n, alloc));
-        }
-        root.insert(AString::from_str_in("notes", alloc), Value::List(notes_list));
-
-        // Edges
-        let mut edges_list = AVec::with_capacity_in(self.edges.len(), alloc);
-        for e in self.edges.as_slice() {
-            let mut em = Map::with_capacity_in(3, alloc);
-            em.insert(AString::from_str_in("from", alloc), Value::Text(AString::from_str_in(e.from.as_str(), alloc)));
-            em.insert(AString::from_str_in("to", alloc), Value::Text(AString::from_str_in(e.to.as_str(), alloc)));
-            em.insert(AString::from_str_in("kind", alloc), Value::Text(AString::from_str_in(e.kind.as_str(), alloc)));
-            edges_list.push(Value::Map(em));
-        }
-        root.insert(AString::from_str_in("edges", alloc), Value::List(edges_list));
-
-        // Embeddings
-        root.insert(AString::from_str_in("embeddings", alloc), self.embeddings.to_value(alloc));
+        root.field("schema_version", self.schema_version.to_value(alloc), alloc);
+        root.field("crates", self.crates.as_slice().to_value(alloc), alloc);
+        root.field("docs", self.docs.as_slice().to_value(alloc), alloc);
+        root.field("notes", self.notes.as_slice().to_value(alloc), alloc);
+        root.field("edges", self.edges.as_slice().to_value(alloc), alloc);
+        root.field("embeddings", self.embeddings.to_value(alloc), alloc);
 
         Value::Map(root)
     }
 
     /// Deserializes a [`CtxIndex`] from a [`blaze_data::Value`].
     pub fn from_value(value: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<Self, CacheError<'a>> {
-        let Value::Map(root) = value else {
-            return Err(CacheError::Malformed(AString::from_str_in("root is not a map", alloc)));
-        };
-        let found_ver = req_u64(root, "schema_version", alloc)?;
-        if found_ver != u64::from(SCHEMA_VERSION) {
-            return Err(CacheError::SchemaVersionMismatch { found: found_ver, expected: SCHEMA_VERSION });
-        }
-
-        let crates_raw = req_list(root, "crates", alloc)?;
-        let mut crates = AVec::with_capacity_in(crates_raw.len(), alloc);
-        for item in crates_raw {
-            crates.push(crate_from_value(item, alloc)?);
-        }
-
-        let docs_raw = req_list(root, "docs", alloc)?;
-        let mut docs = AVec::with_capacity_in(docs_raw.len(), alloc);
-        for item in docs_raw {
-            docs.push(doc_from_value(item, alloc)?);
-        }
-
-        let notes_raw = req_list(root, "notes", alloc)?;
-        let mut notes = AVec::with_capacity_in(notes_raw.len(), alloc);
-        for item in notes_raw {
-            notes.push(note_from_value(item, alloc)?);
-        }
-
-        let edges_raw = req_list(root, "edges", alloc)?;
-        let mut edges = AVec::with_capacity_in(edges_raw.len(), alloc);
-        for item in edges_raw {
-            let Value::Map(em) = item else {
-                return Err(CacheError::Malformed(AString::from_str_in("edge is not a map", alloc)));
+        with alloc = alloc {
+            let Value::Map(root) = value else {
+                return Err(CacheError::Malformed(Text::from_str("root is not a map")));
             };
-            let from = req_text(em, "from", alloc)?;
-            let to = req_text(em, "to", alloc)?;
-            let kind_str = req_text(em, "kind", alloc)?;
-            let kind = EdgeKind::from_label(kind_str.as_str()).ok_or_else(|| {
-                CacheError::Malformed(format_in!(alloc, "unknown edge kind: {}", kind_str.as_str()))
-            })?;
-            edges.push(GraphEdge { from, to, kind });
+            let found_ver = req_u64(root, "schema_version")?;
+            if found_ver != u64::from(SCHEMA_VERSION) {
+                return Err(CacheError::SchemaVersionMismatch { found: found_ver, expected: SCHEMA_VERSION });
+            }
+
+            let crates_raw = req_list(root, "crates")?;
+            let mut crates = Scratch::with_capacity(crates_raw.len());
+            for item in crates_raw {
+                crates.push(crate_from_value(item)?);
+            }
+
+            let docs_raw = req_list(root, "docs")?;
+            let mut docs = Scratch::with_capacity(docs_raw.len());
+            for item in docs_raw {
+                docs.push(doc_from_value(item)?);
+            }
+
+            let notes_raw = req_list(root, "notes")?;
+            let mut notes = Scratch::with_capacity(notes_raw.len());
+            for item in notes_raw {
+                notes.push(note_from_value(item)?);
+            }
+
+            let edges_raw = req_list(root, "edges")?;
+            let mut edges = Scratch::with_capacity(edges_raw.len());
+            for item in edges_raw {
+                let Value::Map(em) = item else {
+                    return Err(CacheError::Malformed(Text::from_str("edge is not a map")));
+                };
+                let from = req_text(em, "from")?;
+                let to = req_text(em, "to")?;
+                let kind_str = req_text(em, "kind")?;
+                let kind = EdgeKind::from_label(kind_str.as_str()).ok_or_else(|| {
+                    CacheError::Malformed(Text::formatted(format_args!("unknown edge kind: {}", kind_str.as_str())))
+                })?;
+                edges.push(GraphEdge { from, to, kind });
+            }
+
+            let embeddings = match root.get("embeddings") {
+                Some(v) => EmbeddingStore::from_value(v, alloc).map_err(CacheError::Embed)?,
+                None => EmbeddingStore::new_in(alloc),
+            };
+
+            let domains = build_domains(
+                crates.as_slice(),
+                docs.as_slice(),
+                notes.as_slice(),
+                edges.as_slice(),
+            );
+
+            Ok(CtxIndex {
+                schema_version: SCHEMA_VERSION,
+                domains,
+                crates,
+                docs,
+                notes,
+                edges,
+                embeddings,
+                alloc,
+            })
         }
-
-        let embeddings = match root.get("embeddings") {
-            Some(v) => EmbeddingStore::from_value(v, alloc).map_err(CacheError::Embed)?,
-            None => EmbeddingStore::new_in(alloc),
-        };
-
-        let domains = build_domains(
-            crates.as_slice(),
-            docs.as_slice(),
-            notes.as_slice(),
-            edges.as_slice(),
-            alloc,
-        );
-
-        Ok(CtxIndex {
-            schema_version: SCHEMA_VERSION,
-            domains,
-            crates,
-            docs,
-            notes,
-            edges,
-            embeddings,
-            alloc,
-        })
     }
 }
 
@@ -1042,31 +1032,30 @@ fn parse_crate<'a>(
     snap: &CrateSnapshot<'_>,
     excluded_paths: &[&str],
     hash: [u8; 32],
-    alloc: Alloc<'a>,
-) -> CrateNode<'a> {
+) -> CrateNode<'a> using alloc: Alloc<'a> {
     let fallback_name = snap.dir.rsplit('/').next().unwrap_or(snap.dir);
-    let mut name = AString::from_str_in(fallback_name, alloc);
-    let mut description = AString::new_in(alloc);
-    let mut deps: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
-    let mut design_docs: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
+    let mut name = Text::from_str(fallback_name);
+    let mut description = Text::new();
+    let mut deps: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+    let mut design_docs: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
 
     if let Ok(toml_text) = core::str::from_utf8(snap.cargo_toml) {
-        extract_doc_paths_from_text(toml_text, &mut design_docs, alloc);
+        extract_doc_paths_from_text(toml_text, &mut design_docs);
         let _ = blaze_toml::Document::with_parsed(toml_text, blaze_toml::Limits::CARGO, alloc, |doc| {
             let root = doc.root();
             if let Some(pkg) = root.get("package") {
                 if let Some(n) = pkg.get("name").and_then(|v| v.as_str()) {
-                    name = AString::from_str_in(n, alloc);
+                    name = Text::from_str(n);
                 }
                 if let Some(d) = pkg.get("description").and_then(|v| v.as_str()) {
-                    description = clean_single_line(d, 220, alloc);
+                    description = clean_single_line(d, 220);
                 }
             }
             if let Some(dep_tbl) = root.get("dependencies") {
                 for child in dep_tbl.children() {
                     let k = child.key();
                     if !k.is_empty() {
-                        deps.insert(AString::from_str_in(k, alloc));
+                        deps.insert(Text::from_str(k));
                     }
                 }
             }
@@ -1085,13 +1074,13 @@ fn parse_crate<'a>(
     };
 
     let entry_file = match snap.entry_path {
-        Some(p) => AString::from_str_in(p, alloc),
-        None => format_in!(alloc, "{}/Cargo.toml", snap.dir),
+        Some(p) => Text::from_str(p),
+        None => Text::formatted(format_args!("{}/Cargo.toml", snap.dir)),
     };
 
     let mut entry_lines = 1u32;
-    let mut exports = AVec::new_in(alloc);
-    let mut entry_doc_summary = AString::new_in(alloc);
+    let mut exports = Scratch::new();
+    let mut entry_doc_summary = Text::new();
 
     if let Some(bytes) = snap.entry_bytes
         && let Ok(src) = core::str::from_utf8(bytes)
@@ -1102,17 +1091,17 @@ fn parse_crate<'a>(
             let trimmed = line.trim();
             if let Some(doc_line) = trimmed.strip_prefix("//!") {
                 let cleaned = doc_line.trim();
-                extract_doc_paths_from_text(cleaned, &mut design_docs, alloc);
+                extract_doc_paths_from_text(cleaned, &mut design_docs);
                 if entry_doc_summary.is_empty() && !cleaned.is_empty() && !cleaned.starts_with('#') {
-                    entry_doc_summary = clean_single_line(cleaned, 220, alloc);
+                    entry_doc_summary = clean_single_line(cleaned, 220);
                 }
             }
             if exports.len() < MAX_EXPORTS_PER_CRATE
                 && let Some((kind, item_name)) = extract_rust_pub_item(trimmed)
             {
                 exports.push(ExportItem {
-                    kind: AString::from_str_in(kind, alloc),
-                    name: AString::from_str_in(item_name, alloc),
+                    kind: Text::from_str(kind),
+                    name: Text::from_str(item_name),
                     line: line_num,
                 });
             }
@@ -1125,17 +1114,17 @@ fn parse_crate<'a>(
     } else if !entry_doc_summary.is_empty() {
         entry_doc_summary
     } else {
-        format_in!(alloc, "workspace crate {}", name.as_str())
+        Text::formatted(format_args!("workspace crate {}", name.as_str()))
     };
 
-    let domain = AString::from_str_in(classify_domain(name.as_str()), alloc);
-    let id = format_in!(alloc, "crate:{}", name.as_str());
+    let domain = Text::from_str(classify_domain(name.as_str()));
+    let id = Text::formatted(format_args!("crate:{}", name.as_str()));
 
-    let mut deps_vec = AVec::with_capacity_in(deps.len(), alloc);
+    let mut deps_vec = Scratch::with_capacity(deps.len());
     for d in deps {
         deps_vec.push(d);
     }
-    let mut docs_vec = AVec::with_capacity_in(design_docs.len(), alloc);
+    let mut docs_vec = Scratch::with_capacity(design_docs.len());
     for d in design_docs {
         docs_vec.push(d);
     }
@@ -1143,7 +1132,7 @@ fn parse_crate<'a>(
     CrateNode {
         id,
         name,
-        path: AString::from_str_in(snap.dir, alloc),
+        path: Text::from_str(snap.dir),
         entry_file,
         entry_lines,
         status,
@@ -1229,20 +1218,20 @@ fn extract_pub_use_target(after_use: &str) -> Option<&str> {
     take_rust_ident(leaf)
 }
 
-fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> DocNode<'a> {
+fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using alloc: Alloc<'a> {
     let text = core::str::from_utf8(snap.bytes).unwrap_or("");
-    let mut lines: AVec<'a, &str> = AVec::new_in(alloc);
+    let mut lines: Scratch<'a, &str> = Scratch::new();
     for l in text.lines() {
         lines.push(l);
     }
     let line_count = (lines.len() as u32).max(1);
 
     let mut status = DocStatus::Unmarked;
-    let mut phase: Option<AString<'a>> = None;
+    let mut phase: Option<Text<'a>> = None;
     let mut unbuilt_count = 0u32;
-    let mut date: Option<AString<'a>> = None;
-    let mut superseded_by: Option<AString<'a>> = None;
-    let mut fm_summary = AString::new_in(alloc);
+    let mut date: Option<Text<'a>> = None;
+    let mut superseded_by: Option<Text<'a>> = None;
+    let mut fm_summary = Text::new();
 
     // 1. Parse YAML front matter if line 0 is `---`.
     let mut body_start = 0usize;
@@ -1265,7 +1254,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> D
                         }
                     }
                     "phase" if !val.is_empty() => {
-                        phase = Some(AString::from_str_in(val, alloc));
+                        phase = Some(Text::from_str(val));
                     }
                     "unbuilt" => {
                         if raw_v.is_empty() {
@@ -1293,13 +1282,13 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> D
                         unbuilt_count = count_yaml_unbuilt_inline(raw_v);
                     }
                     "summary" => {
-                        fm_summary = clean_single_line(val, 260, alloc);
+                        fm_summary = clean_single_line(val, 260);
                     }
                     "date" if !val.is_empty() => {
-                        date = Some(AString::from_str_in(val, alloc));
+                        date = Some(Text::from_str(val));
                     }
                     "superseded_by" if !val.is_empty() => {
-                        superseded_by = Some(AString::from_str_in(val, alloc));
+                        superseded_by = Some(Text::from_str(val));
                     }
                     _ => {}
                 }
@@ -1311,12 +1300,12 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> D
     // 2. Walk lines tracking fenced code blocks to extract headings, excerpts, crate mentions, and links.
     let mut in_fence = false;
     let mut fence_char = b'`';
-    let mut headings: AVec<'a, HeadingSlice<'a>> = AVec::new_in(alloc);
-    let mut title = AString::new_in(alloc);
-    let mut first_para = AString::new_in(alloc);
-    let mut mentioned_crates: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
-    let mut linked_docs: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
-    let mut body_terms = AString::new_in(alloc);
+    let mut headings: Scratch<'a, HeadingSlice<'a>> = Scratch::new();
+    let mut title = Text::new();
+    let mut first_para = Text::new();
+    let mut mentioned_crates: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+    let mut linked_docs: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+    let mut body_terms = Text::new();
 
     for (idx, &raw_line) in lines.as_slice().iter().enumerate().skip(body_start) {
         let line_no = (idx + 1) as u32;
@@ -1337,26 +1326,26 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> D
             continue;
         }
 
-        extract_crate_mentions(raw_line, &mut mentioned_crates, alloc);
-        extract_doc_links_from_markdown(snap.path, raw_line, &mut linked_docs, alloc);
+        extract_crate_mentions(raw_line, &mut mentioned_crates);
+        extract_doc_links_from_markdown(snap.path, raw_line, &mut linked_docs);
 
         if let Some((level, heading_text)) = parse_md_heading(trimmed) {
             if title.is_empty() && level == 1 {
-                title = clean_single_line(heading_text, 160, alloc);
+                title = clean_single_line(heading_text, 160);
             }
             headings.push(HeadingSlice {
                 level,
-                title: clean_single_line(heading_text, 140, alloc),
+                title: clean_single_line(heading_text, 140),
                 start_line: line_no,
                 end_line: line_count,
-                excerpt: AString::new_in(alloc),
+                excerpt: Text::new(),
             });
             continue;
         }
 
         if !trimmed.is_empty() && !trimmed.starts_with('|') && !trimmed.starts_with("<!--") {
             if first_para.is_empty() && !trimmed.starts_with('>') {
-                first_para = clean_single_line(trimmed, 240, alloc);
+                first_para = clean_single_line(trimmed, 240);
             }
             if let Some(last_h) = headings.last_mut()
                 && last_h.excerpt.len() < MAX_HEADING_EXCERPT_BYTES
@@ -1370,22 +1359,17 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> D
     }
 
     // 3. Compute exact end_line for every heading (up to the line before the next heading of <= level).
-    let h_len = headings.len();
-    for i in 0..h_len {
-        let my_level = headings[i].level;
-        let mut end = line_count;
-        for j in (i + 1)..h_len {
-            if headings[j].level <= my_level {
-                end = headings[j].start_line.saturating_sub(1).max(headings[i].start_line);
-                break;
-            }
-        }
-        headings[i].end_line = end;
+    // A heading closes sections at its own level and deeper. The parser accepts levels 1..=6.
+    let mut end_by_level = [line_count; 6];
+    for heading in headings.as_mut_slice().iter_mut().rev() {
+        let level = usize::from(heading.level - 1);
+        heading.end_line = end_by_level[level].max(heading.start_line);
+        end_by_level[level..].fill(heading.start_line.saturating_sub(1));
     }
 
     if title.is_empty() {
         let stem = snap.path.rsplit('/').next().unwrap_or(snap.path);
-        title = AString::from_str_in(stem.strip_suffix(".md").unwrap_or(stem), alloc);
+        title = Text::from_str(stem.strip_suffix(".md").unwrap_or(stem));
     }
 
     let summary = if !fm_summary.is_empty() {
@@ -1393,7 +1377,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> D
     } else if !first_para.is_empty() {
         first_para
     } else {
-        AString::from_str_in(title.as_str(), alloc)
+        Text::from_str(title.as_str())
     };
 
     // Infer domain from path, then title, then first mentioned crate.
@@ -1407,11 +1391,11 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> D
         dom = classify_domain(first_c.as_str());
     }
 
-    let mut crates_vec = AVec::with_capacity_in(mentioned_crates.len(), alloc);
+    let mut crates_vec = Scratch::with_capacity(mentioned_crates.len());
     for c in mentioned_crates {
         crates_vec.push(c);
     }
-    let mut linked_vec = AVec::with_capacity_in(linked_docs.len(), alloc);
+    let mut linked_vec = Scratch::with_capacity(linked_docs.len());
     for l in linked_docs {
         if l.as_str() != snap.path {
             linked_vec.push(l);
@@ -1419,14 +1403,14 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32], alloc: Alloc<'a>) -> D
     }
 
     DocNode {
-        id: format_in!(alloc, "doc:{}", snap.path),
-        path: AString::from_str_in(snap.path, alloc),
+        id: Text::formatted(format_args!("doc:{}", snap.path)),
+        path: Text::from_str(snap.path),
         status,
         phase,
         unbuilt_count,
         date,
         superseded_by,
-        domain: AString::from_str_in(dom, alloc),
+        domain: Text::from_str(dom),
         title,
         summary,
         line_count,
@@ -1530,7 +1514,7 @@ enum KbSource {
 fn hash_kb_snapshot(
     snap: &FileSnapshot<'_>,
     source: KbSource,
-    anchors: &ABTreeMap<'_, AString<'_>, [u8; 32]>,
+    anchors: &ABTreeMap<'_, Text<'_>, [u8; 32]>,
 ) -> [u8; 32] {
     let mut hasher = blaze_blake3::Hasher::new();
     hasher.update(snap.path.as_bytes());
@@ -1549,34 +1533,36 @@ fn hash_kb_snapshot(
 
 /// Scans one or more KB JSONL byte slices (`facts.jsonl`, `dead_ends.jsonl`) and returns the
 /// sorted, deduplicated set of repo-relative file paths referenced by `"path_hashes"`.
-pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
-    let mut unique: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
-    for &bytes in jsonl_files {
-        let Ok(text) = core::str::from_utf8(bytes) else {
-            continue;
-        };
-        for raw_line in text.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
+pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
+    with alloc = alloc {
+        let mut unique: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+        for &bytes in jsonl_files {
+            let Ok(text) = core::str::from_utf8(bytes) else {
                 continue;
-            }
-            let parsed = blaze_json::read_in(trimmed.as_bytes(), blaze_json::Limits::SHIPPED, alloc);
-            if let Ok(Value::Map(ref map)) = parsed
-                && let Some(Value::Map(ph)) = map.get("path_hashes")
-            {
-                for (path, _) in ph.iter() {
-                    if !path.is_empty() {
-                        unique.insert(AString::from_str_in(path, alloc));
+            };
+            for raw_line in text.lines() {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parsed = blaze_json::read_in(trimmed.as_bytes(), blaze_json::Limits::SHIPPED, alloc);
+                if let Ok(Value::Map(ref map)) = parsed
+                    && let Some(Value::Map(ph)) = map.get("path_hashes")
+                {
+                    for (path, _) in ph.iter() {
+                        if !path.is_empty() {
+                            unique.insert(Text::from_str(path));
+                        }
                     }
                 }
             }
         }
+        let mut out = Scratch::with_capacity(unique.len());
+        for p in unique {
+            out.push(p);
+        }
+        out
     }
-    let mut out = AVec::with_capacity_in(unique.len(), alloc);
-    for p in unique {
-        out.push(p);
-    }
-    out
 }
 
 /// Parses a KB JSONL file (`facts.jsonl`, `dead_ends.jsonl`, or `baselines.jsonl`) into
@@ -1585,11 +1571,10 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> A
 fn parse_kb_jsonl<'a>(
     snap: &FileSnapshot<'_>,
     source: KbSource,
-    anchors: &ABTreeMap<'_, AString<'_>, [u8; 32]>,
+    anchors: &ABTreeMap<'_, Text<'_>, [u8; 32]>,
     file_hash: [u8; 32],
-    alloc: Alloc<'a>,
-) -> AVec<'a, AgentNoteNode<'a>> {
-    let mut out = AVec::new_in(alloc);
+) -> Scratch<'a, AgentNoteNode<'a>> using alloc: Alloc<'a> {
+    let mut out = Scratch::new();
     let Ok(text) = core::str::from_utf8(snap.bytes) else {
         return out;
     };
@@ -1614,13 +1599,13 @@ fn parse_kb_jsonl<'a>(
         };
 
         let note_id = match json_str(map, "id") {
-            Some(id) => AString::from_str_in(id, alloc),
-            None => format_in!(alloc, "{}-L{line_no}", kind.as_str()),
+            Some(id) => Text::from_str(id),
+            None => Text::formatted(format_args!("{}-L{line_no}", kind.as_str())),
         };
 
         let date = json_str(map, "verified_date")
             .or_else(|| json_str(map, "date"))
-            .map(|s| AString::from_str_in(s, alloc));
+            .map(|s| Text::from_str(s));
 
         // Freshness check against `anchor_sha256`.
         let fresh = match source {
@@ -1640,17 +1625,17 @@ fn parse_kb_jsonl<'a>(
             KbSource::Baselines => true,
         };
 
-        let state = Some(AString::from_str_in(if fresh { "fresh" } else { "stale" }, alloc));
+        let state = Some(Text::from_str(if fresh { "fresh" } else { "stale" }));
 
         // Crates -> tags, symbols, paths (+ path_hashes keys).
-        let mut tags_set: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
-        let mut area = AString::new_in(alloc);
+        let mut tags_set: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
+        let mut area = Text::new();
         if let Some(Value::List(crates_list)) = map.get("crates") {
             for item in crates_list.as_slice() {
                 if let Value::Text(s) = item
                     && !s.is_empty()
                 {
-                    tags_set.insert(AString::from_str_in(s.as_str(), alloc));
+                    tags_set.insert(Text::from_str(s.as_str()));
                     let sep = if area.is_empty() { "" } else { ", " };
                     if area.len() + sep.len() + s.len() <= 160 {
                         area.push_str(sep);
@@ -1660,42 +1645,42 @@ fn parse_kb_jsonl<'a>(
             }
         }
 
-        let mut paths_set: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
+        let mut paths_set: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
         if let Some(Value::List(plist)) = map.get("paths") {
             for item in plist.as_slice() {
                 if let Value::Text(s) = item
                     && !s.is_empty()
                 {
-                    paths_set.insert(AString::from_str_in(s.as_str(), alloc));
+                    paths_set.insert(Text::from_str(s.as_str()));
                 }
             }
         }
         if let Some(Value::Map(ph)) = map.get("path_hashes") {
             for (path, _) in ph.iter() {
                 if !path.is_empty() {
-                    paths_set.insert(AString::from_str_in(path, alloc));
+                    paths_set.insert(Text::from_str(path));
                 }
             }
         }
 
-        let mut symbols_set: ABTreeSet<'a, AString<'a>> = ABTreeSet::new_in(alloc);
+        let mut symbols_set: ABTreeSet<'a, Text<'a>> = ABTreeSet::new_in(alloc);
         if let Some(Value::List(slist)) = map.get("symbols") {
             for item in slist.as_slice() {
                 if let Value::Text(s) = item
                     && !s.is_empty()
                 {
-                    symbols_set.insert(AString::from_str_in(s.as_str(), alloc));
+                    symbols_set.insert(Text::from_str(s.as_str()));
                 }
             }
         }
 
         // Summary and detail extraction per KB file shape.
-        let mut summary = AString::new_in(alloc);
-        let mut detail = AString::new_in(alloc);
+        let mut summary = Text::new();
+        let mut detail = Text::new();
         match source {
             KbSource::Facts => {
                 if let Some(s) = json_str(map, "summary") {
-                    summary = clean_single_line(s, 220, alloc);
+                    summary = clean_single_line(s, 220);
                 }
                 for field in ["detail", "summary"] {
                     if let Some(val) = json_str(map, field)
@@ -1710,7 +1695,7 @@ fn parse_kb_jsonl<'a>(
                     .or_else(|| json_str(map, "what"))
                     .or_else(|| json_str(map, "tried"));
                 if let Some(s) = primary {
-                    summary = clean_single_line(s, 220, alloc);
+                    summary = clean_single_line(s, 220);
                 }
                 for field in ["why", "root_cause", "measured_effect", "tried", "class", "detail"] {
                     if let Some(val) = json_str(map, field)
@@ -1722,20 +1707,20 @@ fn parse_kb_jsonl<'a>(
             }
             KbSource::Baselines => {
                 if let Some(s) = json_str(map, "summary") {
-                    summary = clean_single_line(s, 220, alloc);
+                    summary = clean_single_line(s, 220);
                 } else {
                     let workload = json_str(map, "workload").unwrap_or(note_id.as_str());
-                    let wall = json_num_string(map, "wall_ms", alloc);
-                    let rss = json_num_string(map, "rss_mb", alloc);
+                    let wall = json_num_string(map, "wall_ms");
+                    let rss = json_num_string(map, "rss_mb");
                     let note = json_str(map, "floor_note");
                     let raw_sum = match (wall.as_ref(), rss.as_ref(), note) {
-                        (Some(w), Some(r), Some(n)) => format_in!(alloc, "{workload}: {w} ms, {r} MB — {n}"),
-                        (Some(w), Some(r), None) => format_in!(alloc, "{workload}: {w} ms, {r} MB"),
-                        (Some(w), None, Some(n)) => format_in!(alloc, "{workload}: {w} ms — {n}"),
-                        (_, _, Some(n)) => format_in!(alloc, "{workload}: {n}"),
-                        _ => AString::from_str_in(workload, alloc),
+                        (Some(w), Some(r), Some(n)) => Text::formatted(format_args!("{workload}: {w} ms, {r} MB — {n}")),
+                        (Some(w), Some(r), None) => Text::formatted(format_args!("{workload}: {w} ms, {r} MB")),
+                        (Some(w), None, Some(n)) => Text::formatted(format_args!("{workload}: {w} ms — {n}")),
+                        (_, _, Some(n)) => Text::formatted(format_args!("{workload}: {n}")),
+                        _ => Text::from_str(workload),
                     };
-                    summary = clean_single_line(raw_sum.as_str(), 220, alloc);
+                    summary = clean_single_line(raw_sum.as_str(), 220);
                 }
                 for field in ["detail", "floor_note", "workload", "machine", "commit"] {
                     if let Some(val) = json_str(map, field)
@@ -1748,13 +1733,13 @@ fn parse_kb_jsonl<'a>(
         }
 
         if summary.is_empty() {
-            summary = AString::from_str_in(note_id.as_str(), alloc);
+            summary = Text::from_str(note_id.as_str());
         }
         if area.is_empty() {
             if let Some(first_path) = paths_set.iter().next() {
-                area = clean_single_line(first_path.as_str(), 160, alloc);
+                area = clean_single_line(first_path.as_str(), 160);
             } else if let Some(hint) = json_str(map, "class").or_else(|| json_str(map, "workload")) {
-                area = clean_single_line(hint, 160, alloc);
+                area = clean_single_line(hint, 160);
             }
         }
 
@@ -1788,28 +1773,28 @@ fn parse_kb_jsonl<'a>(
             dom = classify_domain(summary.as_str());
         }
 
-        let mut tags = AVec::with_capacity_in(tags_set.len(), alloc);
+        let mut tags = Scratch::with_capacity(tags_set.len());
         for t in tags_set {
             tags.push(t);
         }
-        let mut paths = AVec::with_capacity_in(paths_set.len(), alloc);
+        let mut paths = Scratch::with_capacity(paths_set.len());
         for p in paths_set {
             paths.push(p);
         }
-        let mut symbols = AVec::with_capacity_in(symbols_set.len(), alloc);
+        let mut symbols = Scratch::with_capacity(symbols_set.len());
         for s in symbols_set {
             symbols.push(s);
         }
 
         out.push(AgentNoteNode {
-            id: format_in!(alloc, "note:{}:{}", kind.as_str(), note_id.as_str()),
-            path: AString::from_str_in(snap.path, alloc),
+            id: Text::formatted(format_args!("note:{}:{}", kind.as_str(), note_id.as_str())),
+            path: Text::from_str(snap.path),
             kind,
             note_id,
             date,
             state,
             area,
-            domain: AString::from_str_in(dom, alloc),
+            domain: Text::from_str(dom),
             summary,
             detail,
             tags,
@@ -1826,7 +1811,7 @@ fn parse_kb_jsonl<'a>(
 
 fn path_hashes_all_match<A: core::alloc::Allocator>(
     ph: &Map<A>,
-    anchors: &ABTreeMap<'_, AString<'_>, [u8; 32]>,
+    anchors: &ABTreeMap<'_, Text<'_>, [u8; 32]>,
 ) -> bool {
     for (path, val) in ph.iter() {
         let Value::Text(hex) = val else {
@@ -1878,11 +1863,10 @@ fn json_str<'m, A: core::alloc::Allocator>(map: &'m Map<A>, key: &str) -> Option
 fn json_num_string<'a, A: core::alloc::Allocator>(
     map: &Map<A>,
     key: &str,
-    alloc: Alloc<'a>,
-) -> Option<AString<'a>> {
+) -> Option<Text<'a>> using alloc: Alloc<'a> {
     match map.get(key) {
-        Some(Value::Float(f)) => Some(format_in!(alloc, "{f}")),
-        Some(Value::Int(n)) => n.as_u64().map(|u| format_in!(alloc, "{u}")),
+        Some(Value::Float(f)) => Some(Text::formatted(format_args!("{f}"))),
+        Some(Value::Int(n)) => n.as_u64().map(|u| Text::formatted(format_args!("{u}"))),
         _ => None,
     }
 }
@@ -1896,41 +1880,40 @@ fn build_domains<'a>(
     docs: &[DocNode<'_>],
     notes: &[AgentNoteNode<'_>],
     edges: &[GraphEdge<'_>],
-    alloc: Alloc<'a>,
-) -> AVec<'a, DomainSummary<'a>> {
+) -> Scratch<'a, DomainSummary<'a>> using alloc: Alloc<'a> {
     // Compute in-degree for crate centrality ranking within each domain.
-    let mut in_degree: ABTreeMap<'a, AString<'a>, u32> = ABTreeMap::new_in(alloc);
+    let mut in_degree: ABTreeMap<'a, Text<'a>, u32> = ABTreeMap::new_in(alloc);
     for e in edges {
         if e.kind == EdgeKind::DependsOn {
             if let Some(cnt) = in_degree.get_mut(e.to.as_str()) {
                 *cnt = cnt.saturating_add(1);
             } else {
-                in_degree.insert(AString::from_str_in(e.to.as_str(), alloc), 1);
+                in_degree.insert(Text::from_str(e.to.as_str()), 1);
             }
         }
     }
 
     struct Acc<'b> {
-        crates: AVec<'b, (u32, AString<'b>)>,
+        crates: Scratch<'b, (u32, Text<'b>)>,
         live: u32,
         parked: u32,
         experimental: u32,
-        docs: AVec<'b, (u8, AString<'b>)>,
+        docs: Scratch<'b, (u8, Text<'b>)>,
         note_count: u32,
         kb_fresh: u32,
     }
 
-    let mut by_domain: ABTreeMap<'a, AString<'a>, Acc<'a>> = ABTreeMap::new_in(alloc);
-    let ensure = |map: &mut ABTreeMap<'a, AString<'a>, Acc<'a>>, dom: &str| {
+    let mut by_domain: ABTreeMap<'a, Text<'a>, Acc<'a>> = ABTreeMap::new_in(alloc);
+    let ensure = |map: &mut ABTreeMap<'a, Text<'a>, Acc<'a>>, dom: &str| {
         if !map.contains_key(dom) {
             map.insert(
-                AString::from_str_in(dom, alloc),
+                Text::from_str(dom),
                 Acc {
-                    crates: AVec::new_in(alloc),
+                    crates: Scratch::new(),
                     live: 0,
                     parked: 0,
                     experimental: 0,
-                    docs: AVec::new_in(alloc),
+                    docs: Scratch::new(),
                     note_count: 0,
                     kb_fresh: 0,
                 },
@@ -1947,7 +1930,7 @@ fn build_domains<'a>(
                 CrateStatus::Experimental => acc.experimental += 1,
             }
             let deg = in_degree.get(c.id.as_str()).copied().unwrap_or(0);
-            acc.crates.push((deg, AString::from_str_in(c.name.as_str(), alloc)));
+            acc.crates.push((deg, Text::from_str(c.name.as_str())));
         }
     }
     for d in docs {
@@ -1960,7 +1943,7 @@ fn build_domains<'a>(
                 DocStatus::Record => 3,
                 DocStatus::Superseded => 4,
             };
-            acc.docs.push((prio, AString::from_str_in(d.path.as_str(), alloc)));
+            acc.docs.push((prio, Text::from_str(d.path.as_str())));
         }
     }
     for n in notes {
@@ -1973,20 +1956,20 @@ fn build_domains<'a>(
         }
     }
 
-    let mut out = AVec::with_capacity_in(by_domain.len(), alloc);
+    let mut out = Scratch::with_capacity(by_domain.len());
     for (domain, mut acc) in by_domain {
         acc.crates
-            .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
-        let mut key_crates = AVec::new_in(alloc);
+            .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+        let mut key_crates = Scratch::new();
         for (_, name) in acc.crates.as_slice().iter().take(6) {
-            key_crates.push(AString::from_str_in(name.as_str(), alloc));
+            key_crates.push(Text::from_str(name.as_str()));
         }
 
         acc.docs
-            .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
-        let mut key_docs = AVec::new_in(alloc);
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+        let mut key_docs = Scratch::new();
         for (_, path) in acc.docs.as_slice().iter().take(4) {
-            key_docs.push(AString::from_str_in(path.as_str(), alloc));
+            key_docs.push(Text::from_str(path.as_str()));
         }
 
         out.push(DomainSummary {
@@ -2003,7 +1986,7 @@ fn build_domains<'a>(
         });
     }
 
-    out.sort_by(|a, b| {
+    out.sort_unstable_by(|a, b| {
         b.crate_count
             .cmp(&a.crate_count)
             .then_with(|| b.doc_count.cmp(&a.doc_count))
@@ -2028,8 +2011,8 @@ fn unquote_yaml(s: &str) -> &str {
     }
 }
 
-fn clean_single_line<'a>(s: &str, max_bytes: usize, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
+fn clean_single_line<'a>(s: &str, max_bytes: usize) -> Text<'a> using alloc: Alloc<'a> {
+    let mut out = Text::new();
     let mut prev_space = true;
     let mut truncated = false;
     for ch in s.chars() {
@@ -2051,29 +2034,24 @@ fn clean_single_line<'a>(s: &str, max_bytes: usize, alloc: Alloc<'a>) -> AString
     if truncated && max_bytes >= 12 {
         // Back up to last word boundary to avoid clipped half-words, then add "...".
         let target_len = max_bytes.saturating_sub(3);
-        while out.len() > target_len {
-            out.pop();
-        }
+        let cut = out.as_str().floor_char_boundary(target_len);
+        out.truncate(cut);
         if let Some(last_sp) = out.as_str().rfind(' ')
             && last_sp >= target_len / 2
         {
-            while out.len() > last_sp {
-                out.pop();
-            }
+            out.truncate(last_sp);
         }
-        while out.as_str().ends_with(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':')) {
-            out.pop();
-        }
+        let end = out.as_str().trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':')).len();
+        out.truncate(end);
         out.push_str("...");
     } else {
-        while out.as_str().ends_with(' ') {
-            out.pop();
-        }
+        let end = out.as_str().trim_end_matches(' ').len();
+        out.truncate(end);
     }
     out
 }
 
-fn append_cleaned_fragment(dst: &mut AString<'_>, src: &str, max_bytes: usize) {
+fn append_cleaned_fragment(dst: &mut String, src: &str, max_bytes: usize) using alloc: Alloc<'_> {
     if !dst.is_empty() && dst.len() + 1 < max_bytes {
         dst.push(' ');
     }
@@ -2115,7 +2093,7 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Scans arbitrary text for `docs/.../*.md` repo-relative paths.
-fn extract_doc_paths_from_text<'a>(text: &str, out: &mut ABTreeSet<'a, AString<'a>>, alloc: Alloc<'a>) {
+fn extract_doc_paths_from_text<'a>(text: &str, out: &mut ABTreeSet<'a, Text<'a>>) using alloc: Alloc<'a> {
     let mut rest = text;
     while let Some(pos) = rest.find("docs/") {
         let candidate = &rest[pos..];
@@ -2129,7 +2107,7 @@ fn extract_doc_paths_from_text<'a>(text: &str, out: &mut ABTreeSet<'a, AString<'
         }
         let slice = candidate[..end].trim_end_matches('.');
         if slice.ends_with(".md") {
-            out.insert(AString::from_str_in(slice, alloc));
+            out.insert(Text::from_str(slice));
         }
         rest = &candidate[end.max(5)..];
     }
@@ -2139,10 +2117,9 @@ fn extract_doc_paths_from_text<'a>(text: &str, out: &mut ABTreeSet<'a, AString<'
 fn extract_doc_links_from_markdown<'a>(
     doc_path: &str,
     line: &str,
-    out: &mut ABTreeSet<'a, AString<'a>>,
-    alloc: Alloc<'a>,
-) {
-    extract_doc_paths_from_text(line, out, alloc);
+    out: &mut ABTreeSet<'a, Text<'a>>,
+) using alloc: Alloc<'a> {
+    extract_doc_paths_from_text(line, out);
 
     let mut rest = line;
     while let Some(open) = rest.find("](") {
@@ -2151,7 +2128,7 @@ fn extract_doc_links_from_markdown<'a>(
             let raw_target = after[..close].trim();
             let target = raw_target.split('#').next().unwrap_or(raw_target).trim();
             if target.ends_with(".md") && !target.starts_with("http://") && !target.starts_with("https://") {
-                let resolved = resolve_relative_path(doc_path, target, alloc);
+                let resolved = resolve_relative_path(doc_path, target);
                 if resolved.as_str().starts_with("docs/") {
                     out.insert(resolved);
                 }
@@ -2164,11 +2141,11 @@ fn extract_doc_links_from_markdown<'a>(
 }
 
 /// Resolves a relative markdown link against `base_file`'s parent directory.
-fn resolve_relative_path<'a>(base_file: &str, rel: &str, alloc: Alloc<'a>) -> AString<'a> {
+fn resolve_relative_path<'a>(base_file: &str, rel: &str) -> Text<'a> using alloc: Alloc<'a> {
     if rel.starts_with("docs/") {
-        return AString::from_str_in(rel, alloc);
+        return Text::from_str(rel);
     }
-    let mut parts: AVec<'a, &str> = AVec::new_in(alloc);
+    let mut parts: Scratch<'a, &str> = Scratch::new();
     if let Some((dir, _)) = base_file.rsplit_once('/') {
         for seg in dir.split('/') {
             if !seg.is_empty() && seg != "." {
@@ -2186,7 +2163,7 @@ fn resolve_relative_path<'a>(base_file: &str, rel: &str, alloc: Alloc<'a>) -> AS
             parts.push(seg);
         }
     }
-    let mut out = AString::new_in(alloc);
+    let mut out = Text::new();
     for (i, seg) in parts.as_slice().iter().enumerate() {
         if i > 0 {
             out.push('/');
@@ -2197,7 +2174,7 @@ fn resolve_relative_path<'a>(base_file: &str, rel: &str, alloc: Alloc<'a>) -> AS
 }
 
 /// Scans text for `crates/<name>` and `blaze-<name>` crate mentions.
-fn extract_crate_mentions<'a>(text: &str, out: &mut ABTreeSet<'a, AString<'a>>, alloc: Alloc<'a>) {
+fn extract_crate_mentions<'a>(text: &str, out: &mut ABTreeSet<'a, Text<'a>>) using alloc: Alloc<'a> {
     // 1. Explicit `crates/<dir>` references.
     let mut rest = text;
     while let Some(pos) = rest.find("crates/") {
@@ -2207,7 +2184,7 @@ fn extract_crate_mentions<'a>(text: &str, out: &mut ABTreeSet<'a, AString<'a>>, 
             .take_while(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             .count();
         if end >= 2 {
-            out.insert(AString::from_str_in(&after[..end], alloc));
+            out.insert(Text::from_str(&after[..end]));
         }
         rest = &after[end.max(1)..];
     }
@@ -2225,7 +2202,7 @@ fn extract_crate_mentions<'a>(text: &str, out: &mut ABTreeSet<'a, AString<'a>>, 
             }
             let cand = text[i..end].trim_end_matches('-');
             if cand.len() > 6 {
-                out.insert(AString::from_str_in(cand, alloc));
+                out.insert(Text::from_str(cand));
             }
             i = end;
         } else {
@@ -2234,10 +2211,10 @@ fn extract_crate_mentions<'a>(text: &str, out: &mut ABTreeSet<'a, AString<'a>>, 
     }
 }
 
-fn clone_str_vec<'a>(src: &[AString<'_>], alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
-    let mut out = AVec::with_capacity_in(src.len(), alloc);
+fn clone_str_vec<'a>(src: &[Text<'_>]) -> Scratch<'a, Text<'a>> using alloc: Alloc<'a> {
+    let mut out = Scratch::with_capacity(src.len());
     for s in src {
-        out.push(AString::from_str_in(s.as_str(), alloc));
+        out.push(Text::from_str(s.as_str()));
     }
     out
 }
@@ -2246,273 +2223,284 @@ fn clone_str_vec<'a>(src: &[AString<'_>], alloc: Alloc<'a>) -> AVec<'a, AString<
 // Value <-> Node Serialization (CBOR cache)
 // ---------------------------------------------------------------------------
 
-fn str_list_to_value<'a>(list: &[AString<'_>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut out = AVec::with_capacity_in(list.len(), alloc);
-    for s in list {
-        out.push(Value::Text(AString::from_str_in(s.as_str(), alloc)));
-    }
-    Value::List(out)
-}
-
 fn hash_to_value<'a>(hash: &[u8; 32], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut v = AVec::with_capacity_in(32, alloc);
-    v.extend_from_slice(hash);
-    Value::Bytes(v)
+    // The CBOR schema requires a byte string, not an array of integer values.
+    Value::Bytes(AVec::from_slice_in(hash, alloc))
 }
 
-fn crate_to_value<'a>(c: &CrateNode<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut m = Map::with_capacity_in(12, alloc);
-    m.insert(AString::from_str_in("id", alloc), Value::Text(AString::from_str_in(c.id.as_str(), alloc)));
-    m.insert(AString::from_str_in("name", alloc), Value::Text(AString::from_str_in(c.name.as_str(), alloc)));
-    m.insert(AString::from_str_in("path", alloc), Value::Text(AString::from_str_in(c.path.as_str(), alloc)));
-    m.insert(AString::from_str_in("entry_file", alloc), Value::Text(AString::from_str_in(c.entry_file.as_str(), alloc)));
-    m.insert(AString::from_str_in("entry_lines", alloc), Value::Int(Int::from_u64(u64::from(c.entry_lines))));
-    m.insert(AString::from_str_in("status", alloc), Value::Text(AString::from_str_in(c.status.as_str(), alloc)));
-    m.insert(AString::from_str_in("domain", alloc), Value::Text(AString::from_str_in(c.domain.as_str(), alloc)));
-    m.insert(AString::from_str_in("summary", alloc), Value::Text(AString::from_str_in(c.summary.as_str(), alloc)));
-    m.insert(AString::from_str_in("design_docs", alloc), str_list_to_value(c.design_docs.as_slice(), alloc));
-    m.insert(AString::from_str_in("deps", alloc), str_list_to_value(c.deps.as_slice(), alloc));
-    let mut exps = AVec::with_capacity_in(c.exports.len(), alloc);
-    for ex in c.exports.as_slice() {
-        let mut em = Map::with_capacity_in(3, alloc);
-        em.insert(AString::from_str_in("kind", alloc), Value::Text(AString::from_str_in(ex.kind.as_str(), alloc)));
-        em.insert(AString::from_str_in("name", alloc), Value::Text(AString::from_str_in(ex.name.as_str(), alloc)));
-        em.insert(AString::from_str_in("line", alloc), Value::Int(Int::from_u64(u64::from(ex.line))));
-        exps.push(Value::Map(em));
+impl<'a> ToValue<Alloc<'a>> for GraphEdge<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        blaze_data::value!(in alloc; {
+            "from": self.from.as_str(),
+            "to": self.to.as_str(),
+            "kind": self.kind.as_str(),
+        })
     }
-    m.insert(AString::from_str_in("exports", alloc), Value::List(exps));
-    m.insert(AString::from_str_in("hash", alloc), hash_to_value(&c.hash, alloc));
-    Value::Map(m)
 }
 
-fn doc_to_value<'a>(d: &DocNode<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut m = Map::with_capacity_in(16, alloc);
-    m.insert(AString::from_str_in("id", alloc), Value::Text(AString::from_str_in(d.id.as_str(), alloc)));
-    m.insert(AString::from_str_in("path", alloc), Value::Text(AString::from_str_in(d.path.as_str(), alloc)));
-    m.insert(AString::from_str_in("status", alloc), Value::Text(AString::from_str_in(d.status.as_str(), alloc)));
-    if let Some(phase) = &d.phase {
-        m.insert(AString::from_str_in("phase", alloc), Value::Text(AString::from_str_in(phase.as_str(), alloc)));
+impl<'a> ToValue<Alloc<'a>> for ExportItem<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        blaze_data::value!(in alloc; {
+            "kind": self.kind.as_str(),
+            "name": self.name.as_str(),
+            "line": self.line,
+        })
     }
-    m.insert(AString::from_str_in("unbuilt_count", alloc), Value::Int(Int::from_u64(u64::from(d.unbuilt_count))));
-    if let Some(date) = &d.date {
-        m.insert(AString::from_str_in("date", alloc), Value::Text(AString::from_str_in(date.as_str(), alloc)));
-    }
-    if let Some(sup) = &d.superseded_by {
-        m.insert(AString::from_str_in("superseded_by", alloc), Value::Text(AString::from_str_in(sup.as_str(), alloc)));
-    }
-    m.insert(AString::from_str_in("domain", alloc), Value::Text(AString::from_str_in(d.domain.as_str(), alloc)));
-    m.insert(AString::from_str_in("title", alloc), Value::Text(AString::from_str_in(d.title.as_str(), alloc)));
-    m.insert(AString::from_str_in("summary", alloc), Value::Text(AString::from_str_in(d.summary.as_str(), alloc)));
-    m.insert(AString::from_str_in("line_count", alloc), Value::Int(Int::from_u64(u64::from(d.line_count))));
-    let mut hs = AVec::with_capacity_in(d.headings.len(), alloc);
-    for h in d.headings.as_slice() {
-        let mut hm = Map::with_capacity_in(5, alloc);
-        hm.insert(AString::from_str_in("level", alloc), Value::Int(Int::from_u64(u64::from(h.level))));
-        hm.insert(AString::from_str_in("title", alloc), Value::Text(AString::from_str_in(h.title.as_str(), alloc)));
-        hm.insert(AString::from_str_in("start_line", alloc), Value::Int(Int::from_u64(u64::from(h.start_line))));
-        hm.insert(AString::from_str_in("end_line", alloc), Value::Int(Int::from_u64(u64::from(h.end_line))));
-        hm.insert(AString::from_str_in("excerpt", alloc), Value::Text(AString::from_str_in(h.excerpt.as_str(), alloc)));
-        hs.push(Value::Map(hm));
-    }
-    m.insert(AString::from_str_in("headings", alloc), Value::List(hs));
-    m.insert(AString::from_str_in("mentioned_crates", alloc), str_list_to_value(d.mentioned_crates.as_slice(), alloc));
-    m.insert(AString::from_str_in("linked_docs", alloc), str_list_to_value(d.linked_docs.as_slice(), alloc));
-    m.insert(AString::from_str_in("body_terms", alloc), Value::Text(AString::from_str_in(d.body_terms.as_str(), alloc)));
-    m.insert(AString::from_str_in("hash", alloc), hash_to_value(&d.hash, alloc));
-    Value::Map(m)
 }
 
-fn note_to_value<'a>(n: &AgentNoteNode<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut m = Map::with_capacity_in(16, alloc);
-    m.insert(AString::from_str_in("id", alloc), Value::Text(AString::from_str_in(n.id.as_str(), alloc)));
-    m.insert(AString::from_str_in("path", alloc), Value::Text(AString::from_str_in(n.path.as_str(), alloc)));
-    m.insert(AString::from_str_in("kind", alloc), Value::Text(AString::from_str_in(n.kind.as_str(), alloc)));
-    m.insert(AString::from_str_in("note_id", alloc), Value::Text(AString::from_str_in(n.note_id.as_str(), alloc)));
-    if let Some(date) = &n.date {
-        m.insert(AString::from_str_in("date", alloc), Value::Text(AString::from_str_in(date.as_str(), alloc)));
+impl<'a> ToValue<Alloc<'a>> for HeadingSlice<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        blaze_data::value!(in alloc; {
+            "level": self.level,
+            "title": self.title.as_str(),
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "excerpt": self.excerpt.as_str(),
+        })
     }
-    if let Some(st) = &n.state {
-        m.insert(AString::from_str_in("state", alloc), Value::Text(AString::from_str_in(st.as_str(), alloc)));
-    }
-    m.insert(AString::from_str_in("area", alloc), Value::Text(AString::from_str_in(n.area.as_str(), alloc)));
-    m.insert(AString::from_str_in("domain", alloc), Value::Text(AString::from_str_in(n.domain.as_str(), alloc)));
-    m.insert(AString::from_str_in("summary", alloc), Value::Text(AString::from_str_in(n.summary.as_str(), alloc)));
-    m.insert(AString::from_str_in("detail", alloc), Value::Text(AString::from_str_in(n.detail.as_str(), alloc)));
-    m.insert(AString::from_str_in("tags", alloc), str_list_to_value(n.tags.as_slice(), alloc));
-    m.insert(AString::from_str_in("fresh", alloc), Value::Bool(n.fresh));
-    m.insert(AString::from_str_in("paths", alloc), str_list_to_value(n.paths.as_slice(), alloc));
-    m.insert(AString::from_str_in("symbols", alloc), str_list_to_value(n.symbols.as_slice(), alloc));
-    m.insert(AString::from_str_in("line", alloc), Value::Int(Int::from_u64(u64::from(n.line))));
-    m.insert(AString::from_str_in("hash", alloc), hash_to_value(&n.hash, alloc));
-    Value::Map(m)
 }
 
-fn req_bool<'a>(map: &Map<Alloc<'a>>, key: &str, alloc: Alloc<'a>) -> Result<bool, CacheError<'a>> {
+impl<'a> ToValue<Alloc<'a>> for CrateNode<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut m = Map::with_capacity_in(12, alloc);
+        m.field("id", self.id.as_str().to_value(alloc), alloc);
+        m.field("name", self.name.as_str().to_value(alloc), alloc);
+        m.field("path", self.path.as_str().to_value(alloc), alloc);
+        m.field("entry_file", self.entry_file.as_str().to_value(alloc), alloc);
+        m.field("entry_lines", self.entry_lines.to_value(alloc), alloc);
+        m.field("status", self.status.as_str().to_value(alloc), alloc);
+        m.field("domain", self.domain.as_str().to_value(alloc), alloc);
+        m.field("summary", self.summary.as_str().to_value(alloc), alloc);
+        m.field("design_docs", self.design_docs.as_slice().to_value(alloc), alloc);
+        m.field("deps", self.deps.as_slice().to_value(alloc), alloc);
+        m.field("exports", self.exports.as_slice().to_value(alloc), alloc);
+        m.field("hash", hash_to_value(&self.hash, alloc), alloc);
+        Value::Map(m)
+    }
+}
+
+impl<'a> ToValue<Alloc<'a>> for DocNode<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut m = Map::with_capacity_in(16, alloc);
+        m.field("id", self.id.as_str().to_value(alloc), alloc);
+        m.field("path", self.path.as_str().to_value(alloc), alloc);
+        m.field("status", self.status.as_str().to_value(alloc), alloc);
+        if let Some(phase) = &self.phase {
+            m.field("phase", phase.as_str().to_value(alloc), alloc);
+        }
+        m.field("unbuilt_count", self.unbuilt_count.to_value(alloc), alloc);
+        if let Some(date) = &self.date {
+            m.field("date", date.as_str().to_value(alloc), alloc);
+        }
+        if let Some(sup) = &self.superseded_by {
+            m.field("superseded_by", sup.as_str().to_value(alloc), alloc);
+        }
+        m.field("domain", self.domain.as_str().to_value(alloc), alloc);
+        m.field("title", self.title.as_str().to_value(alloc), alloc);
+        m.field("summary", self.summary.as_str().to_value(alloc), alloc);
+        m.field("line_count", self.line_count.to_value(alloc), alloc);
+        m.field("headings", self.headings.as_slice().to_value(alloc), alloc);
+        m.field("mentioned_crates", self.mentioned_crates.as_slice().to_value(alloc), alloc);
+        m.field("linked_docs", self.linked_docs.as_slice().to_value(alloc), alloc);
+        m.field("body_terms", self.body_terms.as_str().to_value(alloc), alloc);
+        m.field("hash", hash_to_value(&self.hash, alloc), alloc);
+        Value::Map(m)
+    }
+}
+
+impl<'a> ToValue<Alloc<'a>> for AgentNoteNode<'_> {
+    fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+        let mut m = Map::with_capacity_in(16, alloc);
+        m.field("id", self.id.as_str().to_value(alloc), alloc);
+        m.field("path", self.path.as_str().to_value(alloc), alloc);
+        m.field("kind", self.kind.as_str().to_value(alloc), alloc);
+        m.field("note_id", self.note_id.as_str().to_value(alloc), alloc);
+        if let Some(date) = &self.date {
+            m.field("date", date.as_str().to_value(alloc), alloc);
+        }
+        if let Some(st) = &self.state {
+            m.field("state", st.as_str().to_value(alloc), alloc);
+        }
+        m.field("area", self.area.as_str().to_value(alloc), alloc);
+        m.field("domain", self.domain.as_str().to_value(alloc), alloc);
+        m.field("summary", self.summary.as_str().to_value(alloc), alloc);
+        m.field("detail", self.detail.as_str().to_value(alloc), alloc);
+        m.field("tags", self.tags.as_slice().to_value(alloc), alloc);
+        m.field("fresh", Value::Bool(self.fresh), alloc);
+        m.field("paths", self.paths.as_slice().to_value(alloc), alloc);
+        m.field("symbols", self.symbols.as_slice().to_value(alloc), alloc);
+        m.field("line", self.line.to_value(alloc), alloc);
+        m.field("hash", hash_to_value(&self.hash, alloc), alloc);
+        Value::Map(m)
+    }
+}
+
+fn req_bool<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<bool, CacheError<'a>> using alloc: Alloc<'a> {
     match map.get(key) {
         Some(Value::Bool(b)) => Ok(*b),
-        _ => Err(CacheError::Malformed(format_in!(alloc, "missing bool field '{key}'"))),
+        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing bool field '{key}'")))),
     }
 }
 
-fn req_text<'a>(map: &Map<Alloc<'a>>, key: &str, alloc: Alloc<'a>) -> Result<AString<'a>, CacheError<'a>> {
+fn req_text<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Text<'a>, CacheError<'a>> using alloc: Alloc<'a> {
     match map.get(key) {
-        Some(Value::Text(s)) => Ok(AString::from_str_in(s.as_str(), alloc)),
-        _ => Err(CacheError::Malformed(format_in!(alloc, "missing text field '{key}'"))),
+        Some(Value::Text(s)) => Ok(Text::from_str(s.as_str())),
+        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing text field '{key}'")))),
     }
 }
 
-fn opt_text<'a>(map: &Map<Alloc<'a>>, key: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
+fn opt_text<'a>(map: &Map<Alloc<'a>>, key: &str) -> Option<Text<'a>> using alloc: Alloc<'a> {
     match map.get(key) {
-        Some(Value::Text(s)) => Some(AString::from_str_in(s.as_str(), alloc)),
+        Some(Value::Text(s)) => Some(Text::from_str(s.as_str())),
         _ => None,
     }
 }
 
-fn req_u64<'a>(map: &Map<Alloc<'a>>, key: &str, alloc: Alloc<'a>) -> Result<u64, CacheError<'a>> {
+fn req_u64<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<u64, CacheError<'a>> using alloc: Alloc<'a> {
     match map.get(key) {
         Some(Value::Int(n)) => n
             .as_u64()
-            .ok_or_else(|| CacheError::Malformed(format_in!(alloc, "negative integer in '{key}'"))),
-        _ => Err(CacheError::Malformed(format_in!(alloc, "missing u64 field '{key}'"))),
+            .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("negative integer in '{key}'")))),
+        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing u64 field '{key}'")))),
     }
 }
 
-fn req_u32<'a>(map: &Map<Alloc<'a>>, key: &str, alloc: Alloc<'a>) -> Result<u32, CacheError<'a>> {
-    let n = req_u64(map, key, alloc)?;
-    u32::try_from(n).map_err(|_| CacheError::Malformed(format_in!(alloc, "u32 overflow in '{key}'")))
+fn req_u32<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<u32, CacheError<'a>> using alloc: Alloc<'a> {
+    let n = req_u64(map, key)?;
+    u32::try_from(n).map_err(|_| CacheError::Malformed(Text::formatted(format_args!("u32 overflow in '{key}'"))))
 }
 
-fn req_list<'m, 'a>(map: &'m Map<Alloc<'a>>, key: &str, alloc: Alloc<'a>) -> Result<&'m [Value<Alloc<'a>>], CacheError<'a>> {
+fn req_list<'m, 'a>(map: &'m Map<Alloc<'a>>, key: &str) -> Result<&'m [Value<Alloc<'a>>], CacheError<'a>> using alloc: Alloc<'a> {
     match map.get(key) {
         Some(Value::List(v)) => Ok(v.as_slice()),
-        _ => Err(CacheError::Malformed(format_in!(alloc, "missing list field '{key}'"))),
+        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing list field '{key}'")))),
     }
 }
 
-fn req_str_list<'a>(map: &Map<Alloc<'a>>, key: &str, alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, CacheError<'a>> {
-    let slice = req_list(map, key, alloc)?;
-    let mut out = AVec::with_capacity_in(slice.len(), alloc);
+fn req_str_list<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Scratch<'a, Text<'a>>, CacheError<'a>> using alloc: Alloc<'a> {
+    let slice = req_list(map, key)?;
+    let mut out = Scratch::with_capacity(slice.len());
     for v in slice {
         let Value::Text(s) = v else {
-            return Err(CacheError::Malformed(format_in!(alloc, "non-text entry in '{key}'")));
+            return Err(CacheError::Malformed(Text::formatted(format_args!("non-text entry in '{key}'"))));
         };
-        out.push(AString::from_str_in(s.as_str(), alloc));
+        out.push(Text::from_str(s.as_str()));
     }
     Ok(out)
 }
 
-fn req_hash<'a>(map: &Map<Alloc<'a>>, key: &str, alloc: Alloc<'a>) -> Result<[u8; 32], CacheError<'a>> {
+fn req_hash<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<[u8; 32], CacheError<'a>> using alloc: Alloc<'a> {
     match map.get(key) {
         Some(Value::Bytes(b)) if b.len() == 32 => {
             let mut out = [0u8; 32];
             out.copy_from_slice(b.as_slice());
             Ok(out)
         }
-        _ => Err(CacheError::Malformed(format_in!(alloc, "missing 32-byte hash '{key}'"))),
+        _ => Err(CacheError::Malformed(Text::formatted(format_args!("missing 32-byte hash '{key}'")))),
     }
 }
 
-fn crate_from_value<'a>(v: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<CrateNode<'a>, CacheError<'a>> {
+fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheError<'a>> using alloc: Alloc<'a> {
     let Value::Map(m) = v else {
-        return Err(CacheError::Malformed(AString::from_str_in("crate entry is not a map", alloc)));
+        return Err(CacheError::Malformed(Text::from_str("crate entry is not a map")));
     };
-    let status_s = req_text(m, "status", alloc)?;
+    let status_s = req_text(m, "status")?;
     let status = CrateStatus::from_label(status_s.as_str())
-        .ok_or_else(|| CacheError::Malformed(format_in!(alloc, "bad crate status '{}'", status_s.as_str())))?;
-    let exps_raw = req_list(m, "exports", alloc)?;
-    let mut exports = AVec::with_capacity_in(exps_raw.len(), alloc);
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad crate status '{}'", status_s.as_str()))))?;
+    let exps_raw = req_list(m, "exports")?;
+    let mut exports = Scratch::with_capacity(exps_raw.len());
     for item in exps_raw {
         let Value::Map(em) = item else {
-            return Err(CacheError::Malformed(AString::from_str_in("export entry is not a map", alloc)));
+            return Err(CacheError::Malformed(Text::from_str("export entry is not a map")));
         };
         exports.push(ExportItem {
-            kind: req_text(em, "kind", alloc)?,
-            name: req_text(em, "name", alloc)?,
-            line: req_u32(em, "line", alloc)?,
+            kind: req_text(em, "kind")?,
+            name: req_text(em, "name")?,
+            line: req_u32(em, "line")?,
         });
     }
     Ok(CrateNode {
-        id: req_text(m, "id", alloc)?,
-        name: req_text(m, "name", alloc)?,
-        path: req_text(m, "path", alloc)?,
-        entry_file: req_text(m, "entry_file", alloc)?,
-        entry_lines: req_u32(m, "entry_lines", alloc)?,
+        id: req_text(m, "id")?,
+        name: req_text(m, "name")?,
+        path: req_text(m, "path")?,
+        entry_file: req_text(m, "entry_file")?,
+        entry_lines: req_u32(m, "entry_lines")?,
         status,
-        domain: req_text(m, "domain", alloc)?,
-        summary: req_text(m, "summary", alloc)?,
-        design_docs: req_str_list(m, "design_docs", alloc)?,
-        deps: req_str_list(m, "deps", alloc)?,
+        domain: req_text(m, "domain")?,
+        summary: req_text(m, "summary")?,
+        design_docs: req_str_list(m, "design_docs")?,
+        deps: req_str_list(m, "deps")?,
         exports,
-        hash: req_hash(m, "hash", alloc)?,
+        hash: req_hash(m, "hash")?,
     })
 }
 
-fn doc_from_value<'a>(v: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<DocNode<'a>, CacheError<'a>> {
+fn doc_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<DocNode<'a>, CacheError<'a>> using alloc: Alloc<'a> {
     let Value::Map(m) = v else {
-        return Err(CacheError::Malformed(AString::from_str_in("doc entry is not a map", alloc)));
+        return Err(CacheError::Malformed(Text::from_str("doc entry is not a map")));
     };
-    let status_s = req_text(m, "status", alloc)?;
+    let status_s = req_text(m, "status")?;
     let status = DocStatus::from_label(status_s.as_str())
-        .ok_or_else(|| CacheError::Malformed(format_in!(alloc, "bad doc status '{}'", status_s.as_str())))?;
-    let hs_raw = req_list(m, "headings", alloc)?;
-    let mut headings = AVec::with_capacity_in(hs_raw.len(), alloc);
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad doc status '{}'", status_s.as_str()))))?;
+    let hs_raw = req_list(m, "headings")?;
+    let mut headings = Scratch::with_capacity(hs_raw.len());
     for item in hs_raw {
         let Value::Map(hm) = item else {
-            return Err(CacheError::Malformed(AString::from_str_in("heading entry is not a map", alloc)));
+            return Err(CacheError::Malformed(Text::from_str("heading entry is not a map")));
         };
-        let level_u32 = req_u32(hm, "level", alloc)?;
+        let level_u32 = req_u32(hm, "level")?;
         let level = u8::try_from(level_u32).unwrap_or(6);
         headings.push(HeadingSlice {
             level,
-            title: req_text(hm, "title", alloc)?,
-            start_line: req_u32(hm, "start_line", alloc)?,
-            end_line: req_u32(hm, "end_line", alloc)?,
-            excerpt: req_text(hm, "excerpt", alloc)?,
+            title: req_text(hm, "title")?,
+            start_line: req_u32(hm, "start_line")?,
+            end_line: req_u32(hm, "end_line")?,
+            excerpt: req_text(hm, "excerpt")?,
         });
     }
     Ok(DocNode {
-        id: req_text(m, "id", alloc)?,
-        path: req_text(m, "path", alloc)?,
+        id: req_text(m, "id")?,
+        path: req_text(m, "path")?,
         status,
-        phase: opt_text(m, "phase", alloc),
-        unbuilt_count: req_u32(m, "unbuilt_count", alloc)?,
-        date: opt_text(m, "date", alloc),
-        superseded_by: opt_text(m, "superseded_by", alloc),
-        domain: req_text(m, "domain", alloc)?,
-        title: req_text(m, "title", alloc)?,
-        summary: req_text(m, "summary", alloc)?,
-        line_count: req_u32(m, "line_count", alloc)?,
+        phase: opt_text(m, "phase"),
+        unbuilt_count: req_u32(m, "unbuilt_count")?,
+        date: opt_text(m, "date"),
+        superseded_by: opt_text(m, "superseded_by"),
+        domain: req_text(m, "domain")?,
+        title: req_text(m, "title")?,
+        summary: req_text(m, "summary")?,
+        line_count: req_u32(m, "line_count")?,
         headings,
-        mentioned_crates: req_str_list(m, "mentioned_crates", alloc)?,
-        linked_docs: req_str_list(m, "linked_docs", alloc)?,
-        body_terms: req_text(m, "body_terms", alloc)?,
-        hash: req_hash(m, "hash", alloc)?,
+        mentioned_crates: req_str_list(m, "mentioned_crates")?,
+        linked_docs: req_str_list(m, "linked_docs")?,
+        body_terms: req_text(m, "body_terms")?,
+        hash: req_hash(m, "hash")?,
     })
 }
 
-fn note_from_value<'a>(v: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<AgentNoteNode<'a>, CacheError<'a>> {
+fn note_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<AgentNoteNode<'a>, CacheError<'a>> using alloc: Alloc<'a> {
     let Value::Map(m) = v else {
-        return Err(CacheError::Malformed(AString::from_str_in("note entry is not a map", alloc)));
+        return Err(CacheError::Malformed(Text::from_str("note entry is not a map")));
     };
-    let kind_s = req_text(m, "kind", alloc)?;
+    let kind_s = req_text(m, "kind")?;
     let kind = NoteKind::from_label(kind_s.as_str())
-        .ok_or_else(|| CacheError::Malformed(format_in!(alloc, "bad note kind '{}'", kind_s.as_str())))?;
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad note kind '{}'", kind_s.as_str()))))?;
     Ok(AgentNoteNode {
-        id: req_text(m, "id", alloc)?,
-        path: req_text(m, "path", alloc)?,
+        id: req_text(m, "id")?,
+        path: req_text(m, "path")?,
         kind,
-        note_id: req_text(m, "note_id", alloc)?,
-        date: opt_text(m, "date", alloc),
-        state: opt_text(m, "state", alloc),
-        area: req_text(m, "area", alloc)?,
-        domain: req_text(m, "domain", alloc)?,
-        summary: req_text(m, "summary", alloc)?,
-        detail: req_text(m, "detail", alloc)?,
-        tags: req_str_list(m, "tags", alloc)?,
-        fresh: req_bool(m, "fresh", alloc)?,
-        paths: req_str_list(m, "paths", alloc)?,
-        symbols: req_str_list(m, "symbols", alloc)?,
-        line: req_u32(m, "line", alloc)?,
-        hash: req_hash(m, "hash", alloc)?,
+        note_id: req_text(m, "note_id")?,
+        date: opt_text(m, "date"),
+        state: opt_text(m, "state"),
+        area: req_text(m, "area")?,
+        domain: req_text(m, "domain")?,
+        summary: req_text(m, "summary")?,
+        detail: req_text(m, "detail")?,
+        tags: req_str_list(m, "tags")?,
+        fresh: req_bool(m, "fresh")?,
+        paths: req_str_list(m, "paths")?,
+        symbols: req_str_list(m, "symbols")?,
+        line: req_u32(m, "line")?,
+        hash: req_hash(m, "hash")?,
     })
 }

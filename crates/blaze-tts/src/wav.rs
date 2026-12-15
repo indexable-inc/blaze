@@ -1,13 +1,11 @@
 //! Pure `#![no_std]` Deterministic WAV Encoder (`PCM16` & `IEEE Float32`) and Header Parser.
 //!
 //! Dogfoods [`bstd::audio::Pcm`] for sample-rate and channel metadata, uses explicit
-//! [`BrandedAlloc`] allocation with zero stored allocators, zero `std::io`, zero `as` casts,
+//! [`Alloc`] allocation with zero stored allocators, zero `std::io`, zero `as` casts,
 //! and deterministic IEEE-754 quantization.
 
-use core::alloc::Allocator;
-
 use bstd::audio::Pcm;
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::{
     TtsError,
@@ -68,11 +66,13 @@ pub struct WavEncodeOpts {
 
 /// Zero-stored-allocator encoded RIFF/WAVE byte buffer.
 #[derive(Debug)]
-pub struct WavBuffer<'id> {
-    pub bytes: UnmanagedVec<'id, u8>,
+#[blaze::linear]
+pub struct WavBuffer {
+    // The RIFF length excludes the first eight bytes, so a whole file may exceed u32::MAX.
+    pub bytes: Vec<u8>,
 }
 
-impl<'id> WavBuffer<'id> {
+impl WavBuffer {
     /// Complete RIFF/WAVE byte stream.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
@@ -86,14 +86,16 @@ impl<'id> WavBuffer<'id> {
     }
 
     /// Releases the byte buffer back into `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.bytes.free(alloc);
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.bytes.free();
     }
 }
 
-impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for WavBuffer<'id> {
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+impl<'a> DropWith<Alloc<'a>> for WavBuffer {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
@@ -212,23 +214,12 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, TtsError> {
     Ok(u32::from_le_bytes(arr))
 }
 
-fn push_slice<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, u8>,
-    alloc: &BrandedAlloc<'id, A>,
-    bytes: &[u8],
-) {
-    for &b in bytes {
-        out.push(alloc, b);
-    }
-}
-
 /// Deterministically encodes interleaved `f32` audio samples (`[-1.0, 1.0]`) into a RIFF/WAVE
 /// buffer using explicit `alloc`.
-pub fn encode_wav<'id, A: Allocator>(
+pub fn encode_wav(
     samples: &[f32],
     opts: WavEncodeOpts,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<WavBuffer<'id>, TtsError> {
+) -> Result<WavBuffer, TtsError> using alloc: Alloc<'_> {
     let rate = opts.pcm.rate;
     let channels = opts.pcm.channels;
     if rate == 0 || channels == 0 || channels > 8 {
@@ -262,41 +253,40 @@ pub fn encode_wav<'id, A: Allocator>(
     let total_bytes = WAV_HEADER_BYTES
         .checked_add(data_bytes_usize)
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let mut out = UnmanagedVec::new();
-    out.reserve(alloc, total_bytes);
+    let mut out = Vec::with_capacity(total_bytes);
 
     // RIFF header (12 bytes)
-    push_slice(&mut out, alloc, b"RIFF");
-    push_slice(&mut out, alloc, &riff_chunk_size.to_le_bytes());
-    push_slice(&mut out, alloc, b"WAVE");
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_chunk_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
 
     // fmt subchunk (24 bytes)
-    push_slice(&mut out, alloc, b"fmt ");
-    push_slice(&mut out, alloc, &16u32.to_le_bytes());
-    push_slice(&mut out, alloc, &opts.format.format_tag().to_le_bytes());
-    push_slice(&mut out, alloc, &channels.to_le_bytes());
-    push_slice(&mut out, alloc, &rate.to_le_bytes());
-    push_slice(&mut out, alloc, &byte_rate.to_le_bytes());
-    push_slice(&mut out, alloc, &block_align.to_le_bytes());
-    push_slice(&mut out, alloc, &opts.format.bits_per_sample().to_le_bytes());
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&opts.format.format_tag().to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&opts.format.bits_per_sample().to_le_bytes());
 
     // data subchunk header (8 bytes)
-    push_slice(&mut out, alloc, b"data");
-    push_slice(&mut out, alloc, &data_bytes.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
 
     // Deterministic sample payload
     match opts.format {
         WavFormat::Pcm16 => {
             for &s in samples {
                 let q = f32_to_i16_pcm(s);
-                push_slice(&mut out, alloc, &q.to_le_bytes());
+                out.extend_from_slice(&q.to_le_bytes());
             }
         }
         WavFormat::Float32 => {
             for &s in samples {
                 let clean = f32_clamp(f32_sanitize(s), -1.0, 1.0);
                 let canon = if clean == 0.0 { 0.0_f32 } else { clean };
-                push_slice(&mut out, alloc, &canon.to_le_bytes());
+                out.extend_from_slice(&canon.to_le_bytes());
             }
         }
     }

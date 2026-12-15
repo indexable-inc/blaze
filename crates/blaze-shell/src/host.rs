@@ -14,13 +14,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use blaze_own::{AString, AVec, Alloc, Rc};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, Rc};
 use blaze_sh::machine::Machine;
 use blaze_sh::protocol::ExternalOutcome;
 use blaze_sh::{
     Answer, Bytes, DateTime, DirEntry, EngineState, ErrorKind, EvalOutcome, ExternalMode,
     ExternalResult, FileKind, FsOp, Nanos, OutputChunk, OutputStream, ProcEntry, Request,
-    ShellError, Span, Step, StreamChunk, SysSnapshot,
+    Scoped, ShellError, Span, Step, StreamChunk, SysSnapshot,
 };
 use blaze_sys::posix::signal::{SIGINT, SIGKILL, SIGTERM};
 
@@ -141,16 +142,17 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
                 }
             },
             Step::Need(req) => {
-                let ans = handle_request(
-                    req,
-                    &mut cur_cwd,
-                    &home,
-                    &oldpwd,
-                    path_env.as_deref(),
-                    opts,
-                    &mut found,
-                    alloc,
-                );
+                let ans = with alloc = alloc {
+                    handle_request(
+                        req,
+                        &mut cur_cwd,
+                        &home,
+                        &oldpwd,
+                        path_env.as_deref(),
+                        opts,
+                        &mut found,
+                    )
+                };
                 machine.answer(ans);
             }
         }
@@ -189,7 +191,6 @@ struct LineFindings {
     external_ends: Vec<ExternalEnd>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_request(
     req: Request<'static>,
     cur_cwd: &mut String,
@@ -198,26 +199,25 @@ fn handle_request(
     path_env: Option<&str>,
     opts: RunOpts<'_>,
     found: &mut LineFindings,
-    alloc: Alloc<'static>,
-) -> Answer<'static> {
+) -> Answer<'static> using alloc: Alloc<'static> {
     match req {
         Request::ReadDir { path, show_hidden } => {
             let resolved = resolve_path(path.as_str(), cur_cwd, home);
-            match read_dir_entries(&resolved, show_hidden, alloc) {
+            match read_dir_entries(&resolved, show_hidden) {
                 Ok(entries) => Answer::DirEntries(entries),
                 Err(msg) => Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, &msg, alloc)),
             }
         }
         Request::Stat { path } => {
             let resolved = resolve_path(path.as_str(), cur_cwd, home);
-            match stat_entry(&resolved, alloc) {
+            match stat_entry(&resolved) {
                 Ok(entry) => Answer::Stat(entry),
                 Err(msg) => Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, &msg, alloc)),
             }
         }
         Request::ReadFile { path } => {
             let resolved = resolve_path(path.as_str(), cur_cwd, home);
-            match read_file_bounded(&resolved, alloc) {
+            match read_file_bounded(&resolved) {
                 Ok(bytes) => Answer::FileBytes(bytes),
                 Err(msg) => Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, &msg, alloc)),
             }
@@ -246,7 +246,7 @@ fn handle_request(
                 Ok(canon) if canon.is_dir() => {
                     let s = canon.to_string_lossy().into_owned();
                     *cur_cwd = s.clone();
-                    Answer::ChangedDir(AString::from_str_in(&s, alloc))
+                    Answer::ChangedDir(Scoped::new(CapString::from_str(&s), alloc))
                 }
                 Ok(canon) => {
                     let msg = format!("cd: `{}` is not a directory", canon.display());
@@ -260,7 +260,7 @@ fn handle_request(
         }
         Request::Which { name } => {
             let found = which_lookup(name.as_str(), path_env).map(|p| {
-                AString::from_str_in(&p.to_string_lossy(), alloc)
+                Scoped::new(CapString::from_str(&p.to_string_lossy()), alloc)
             });
             Answer::FoundPath(found)
         }
@@ -276,8 +276,8 @@ fn handle_request(
             }
             Answer::Ok
         }
-        Request::SysInfo => Answer::Sys(collect_sys_snapshot(alloc)),
-        Request::ProcessList => match collect_process_list(alloc) {
+        Request::SysInfo => Answer::Sys(collect_sys_snapshot()),
+        Request::ProcessList => match collect_process_list() {
             Ok(procs) => Answer::Processes(procs),
             Err(error) => {
                 let msg = error.to_string();
@@ -291,10 +291,9 @@ fn handle_request(
                 && stdin.is_none()
                 && let Some(res) = try_run_in_process_bgit(
                     program.as_str(),
-                    &args,
+                    args.as_slice(),
                     cwd.as_str(),
                     mode == ExternalMode::Interactive,
-                    alloc,
                 )
             {
                 return Answer::External(res);
@@ -324,9 +323,9 @@ fn handle_request(
                 Answer::External(ExternalResult {
                     exit_code: ExternalOutcome::AttachedToTerminal.exit_code(),
                     duration_ns: 0,
-                    stdout: AVec::new_in(alloc),
-                    stderr: AVec::new_in(alloc),
-                    chunks: AVec::new_in(alloc),
+                    stdout: Scoped::new(CapVec::new(), alloc),
+                    stderr: Scoped::new(CapVec::new(), alloc),
+                    chunks: Scoped::new(CapVec::new(), alloc),
                     interactive: true,
                 })
             } else {
@@ -339,15 +338,15 @@ fn handle_request(
                 };
                 let run = ExternalRun {
                     program: program.as_str(),
-                    args: &args,
+                    args: args.as_slice(),
                     cwd: cwd.as_str(),
-                    env: &env,
+                    env: env.as_slice(),
                     stdin: stdin.as_ref().map(|b| b.as_slice()),
                     rich_color: mode == ExternalMode::Interactive,
                     bound,
                     watch: opts.watch,
                 };
-                match run_external_captured(run, alloc) {
+                match run_external_captured(run) {
                     Ok((res, end)) => {
                         found.external_ends.push(end);
                         Answer::External(res)
@@ -367,7 +366,6 @@ fn handle_request(
                 input_json.as_str(),
                 cwd.as_str(),
                 path_env,
-                alloc,
             );
             found.rust_meta = Some(RustCellMeta {
                 code: code.as_str().to_owned(),
@@ -384,7 +382,7 @@ fn handle_request(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "fork".to_owned());
             found.forked_label = Some(name.clone());
-            Answer::Forked(AString::from_str_in(&name, alloc))
+            Answer::Forked(Scoped::new(CapString::from_str(&name), alloc))
         }
     }
 }
@@ -458,11 +456,10 @@ fn sniff_entry_label(entry_path: &Path, name: &str, kind: FileKind) -> String {
 fn read_dir_entries(
     path: &Path,
     show_hidden: bool,
-    alloc: Alloc<'static>,
-) -> Result<AVec<'static, DirEntry<'static>>, String> {
+) -> Result<Scoped<'static, CapVec<DirEntry<'static>>>, String> using alloc: Alloc<'static> {
     let rd = fs::read_dir(path).map_err(|e| format!("ls `{}`: {e}", path.display()))?;
     let tz = local_tz_offset_secs();
-    let mut rows = Vec::new();
+    let mut rows = Scoped::new(CapVec::new(), alloc);
     for item in rd {
         let Ok(ent) = item else { continue };
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -474,25 +471,20 @@ fn read_dir_entries(
             Ok(m) => m,
             Err(_) => continue,
         };
-        rows.push(dir_entry(&ent_path, &name, &meta, tz, alloc));
+        rows.push(dir_entry(&ent_path, &name, &meta, tz));
     }
     // Deterministic ordering by name (rule 25).
-    rows.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-
-    let mut out = AVec::with_capacity_in(rows.len(), alloc);
-    for row in rows {
-        out.push(row);
-    }
-    Ok(out)
+    crate::sort_owned_rows(rows.as_mut_slice(), |a, b| a.name.as_str().cmp(b.name.as_str()));
+    Ok(rows)
 }
 
-fn stat_entry(path: &Path, alloc: Alloc<'static>) -> Result<DirEntry<'static>, String> {
+fn stat_entry(path: &Path) -> Result<DirEntry<'static>, String> using alloc: Alloc<'static> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("stat `{}`: {e}", path.display()))?;
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    Ok(dir_entry(path, &name, &meta, local_tz_offset_secs(), alloc))
+    Ok(dir_entry(path, &name, &meta, local_tz_offset_secs()))
 }
 
 fn dir_entry(
@@ -500,14 +492,13 @@ fn dir_entry(
     name: &str,
     meta: &fs::Metadata,
     tz: i32,
-    alloc: Alloc<'static>,
-) -> DirEntry<'static> {
+) -> DirEntry<'static> using alloc: Alloc<'static> {
     let kind = file_kind_from_meta(meta);
     let analysis = sniff_entry_label(path, name, kind);
     DirEntry {
-        name: AString::from_str_in(name, alloc),
+        name: Scoped::new(CapString::from_str(name), alloc),
         kind,
-        analysis: Some(AString::from_str_in(&analysis, alloc)),
+        analysis: Some(Scoped::new(CapString::from_str(&analysis), alloc)),
         size: Bytes(meta.len().min(i64::MAX as u64) as i64),
         modified: meta
             .modified()
@@ -517,7 +508,8 @@ fn dir_entry(
     }
 }
 
-fn read_file_bounded(path: &Path, alloc: Alloc<'static>) -> Result<AVec<'static, u8>, String> {
+fn read_file_bounded(path: &Path) -> Result<Scoped<'static, CapVec<u8>>, String>
+using alloc: Alloc<'static> {
     let meta = fs::metadata(path).map_err(|e| format!("open `{}`: {e}", path.display()))?;
     if meta.len() > MAX_READ_BYTES {
         return Err(format!(
@@ -527,9 +519,7 @@ fn read_file_bounded(path: &Path, alloc: Alloc<'static>) -> Result<AVec<'static,
         ));
     }
     let data = fs::read(path).map_err(|e| format!("open `{}`: {e}", path.display()))?;
-    let mut out = AVec::with_capacity_in(data.len(), alloc);
-    out.extend_from_slice(&data);
-    Ok(out)
+    Ok(Scoped::new(CapVec::from_slice(&data), alloc))
 }
 
 fn write_file_bytes(path: &Path, bytes: &[u8], append: bool) -> Result<(), String> {
@@ -724,16 +714,16 @@ fn local_tz_offset_secs() -> i32 {
     }
 }
 
-fn collect_sys_snapshot(alloc: Alloc<'static>) -> SysSnapshot<'static> {
+fn collect_sys_snapshot() -> SysSnapshot<'static> using alloc: Alloc<'static> {
     let host = read_hostname();
     let cpu_count = thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(1);
     let (mem_total, mem_used, uptime_ns) = read_os_mem_uptime();
     SysSnapshot {
-        host: AString::from_str_in(&host, alloc),
-        os: AString::from_str_in(std::env::consts::OS, alloc),
-        arch: AString::from_str_in(std::env::consts::ARCH, alloc),
+        host: Scoped::new(CapString::from_str(&host), alloc),
+        os: Scoped::new(CapString::from_str(std::env::consts::OS), alloc),
+        arch: Scoped::new(CapString::from_str(std::env::consts::ARCH), alloc),
         cpu_count,
         mem_total: Bytes(mem_total),
         mem_used: Bytes(mem_used),
@@ -817,12 +807,11 @@ fn run_ps(args: &[&str]) -> Result<Vec<u8>, ExternalError> {
     Ok(run.stream_bytes(OutputStream::Stdout))
 }
 
-fn collect_process_list(
-    alloc: Alloc<'static>,
-) -> Result<AVec<'static, ProcEntry<'static>>, ExternalError> {
+fn collect_process_list() -> Result<Scoped<'static, CapVec<ProcEntry<'static>>>, ExternalError>
+using alloc: Alloc<'static> {
     let bytes = run_ps(&["-axo", "pid=,ppid=,pcpu=,rss=,state=,comm="])?;
     let text = String::from_utf8_lossy(&bytes);
-    let mut out = AVec::new_in(alloc);
+    let mut out = Scoped::new(CapVec::new(), alloc);
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let (Some(pid_s), Some(ppid_s), Some(cpu_s), Some(rss_s), Some(state_s)) =
@@ -839,8 +828,8 @@ fn collect_process_list(
         out.push(ProcEntry {
             pid,
             ppid,
-            name: AString::from_str_in(&name, alloc),
-            status: AString::from_str_in(state_s, alloc),
+            name: Scoped::new(CapString::from_str(&name), alloc),
+            status: Scoped::new(CapString::from_str(state_s), alloc),
             cpu_pct,
             mem: Bytes(rss_kb.saturating_mul(1024)),
         });
@@ -851,9 +840,9 @@ fn collect_process_list(
 /// One external program to run captured, as `Request::SpawnExternal` asked for it.
 struct ExternalRun<'r> {
     program: &'r str,
-    args: &'r AVec<'static, AString<'static>>,
+    args: &'r [Scoped<'static, CapString>],
     cwd: &'r str,
-    env: &'r AVec<'static, (blaze_own::ARc<'static, str>, blaze_own::ARc<'static, str>)>,
+    env: &'r [(blaze_own::ARc<'static, str>, blaze_own::ARc<'static, str>)],
     stdin: Option<&'r [u8]>,
     /// Its output is shown to the user (the foreground position), not piped on: ask the
     /// program for colour and wide tables.
@@ -866,8 +855,7 @@ struct ExternalRun<'r> {
 /// a deadline or a cancel ends it), and [`ExternalEnd`] says how it ended.
 fn run_external_captured(
     run: ExternalRun<'_>,
-    alloc: Alloc<'static>,
-) -> Result<(ExternalResult<'static>, ExternalEnd), ExternalError> {
+) -> Result<(ExternalResult<'static>, ExternalEnd), ExternalError> using alloc: Alloc<'static> {
     let ExternalRun { program, args, cwd, env, stdin: stdin_bytes, rich_color, bound, watch } = run;
     let mut cmd = Command::new(program);
     for a in args.iter() {
@@ -950,9 +938,9 @@ fn run_external_captured(
     let snapshot = Snapshot::Take { blaze_profile_in: cwd };
     let run = run_child(cmd, program, stdin_bytes, bound, watch, snapshot)?;
 
-    let mut stdout = AVec::new_in(alloc);
-    let mut stderr = AVec::new_in(alloc);
-    let mut chunks = AVec::with_capacity_in(run.chunks.len(), alloc);
+    let mut stdout = Scoped::new(CapVec::new(), alloc);
+    let mut stderr = Scoped::new(CapVec::new(), alloc);
+    let mut chunks = Scoped::new(CapVec::with_capacity(run.chunks.len()), alloc);
     for chunk in &run.chunks {
         match chunk.stream {
             OutputStream::Stdout => stdout.extend_from_slice(&chunk.bytes),
@@ -1699,24 +1687,22 @@ impl LiveTail {
 /// `fork`/`exec`, microsecond latency, thread-safe captured stdout/stderr).
 fn try_run_in_process_bgit(
     program: &str,
-    args: &[AString<'static>],
+    args: &[Scoped<'static, CapString>],
     cwd: &str,
     rich_color: bool,
-    alloc: Alloc<'static>,
-) -> Option<ExternalResult<'static>> {
+) -> Option<ExternalResult<'static>> using alloc: Alloc<'static> {
     let prog_base = program.rsplit('/').next().unwrap_or(program);
     if prog_base != "bgit" && prog_base != "git" {
         return None;
     }
-    let arg_refs: Vec<&str> = args.iter().map(AString::as_str).collect();
+    let arg_refs: Vec<&str> = args.iter().map(|arg| arg.as_str()).collect();
     let cwd_path = Path::new(cwd);
     if let Err(error) = bgit::ensure_fsmonitor_watching(cwd_path) {
         // The command fails with the monitor's error, as a failed external command reports
         // (exit 1, the message on stderr); nothing runs without the monitor (rule 3).
         let message = format!("blaze-shell: {prog_base}: the fsmonitor of {cwd} did not start: {error}\n");
-        let mut stderr = AVec::with_capacity_in(message.len(), alloc);
-        stderr.extend_from_slice(message.as_bytes());
-        let mut chunks = AVec::new_in(alloc);
+        let stderr = Scoped::new(CapVec::from_slice(message.as_bytes()), alloc);
+        let mut chunks = Scoped::new(CapVec::new(), alloc);
         chunks.push(OutputChunk {
             at: Nanos(0),
             stream: OutputStream::Stderr,
@@ -1725,7 +1711,7 @@ fn try_run_in_process_bgit(
         return Some(ExternalResult {
             exit_code: 1,
             duration_ns: 0,
-            stdout: AVec::new_in(alloc),
+            stdout: Scoped::new(CapVec::new(), alloc),
             stderr,
             chunks,
             interactive: false,
@@ -1743,11 +1729,9 @@ fn try_run_in_process_bgit(
     };
 
     let duration_ns = started.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-    let mut stdout = AVec::with_capacity_in(exec.stdout.len(), alloc);
-    stdout.extend_from_slice(&exec.stdout);
-    let mut stderr = AVec::with_capacity_in(exec.stderr.len(), alloc);
-    stderr.extend_from_slice(&exec.stderr);
-    let mut chunks = AVec::new_in(alloc);
+    let stdout = Scoped::new(CapVec::from_slice(&exec.stdout), alloc);
+    let stderr = Scoped::new(CapVec::from_slice(&exec.stderr), alloc);
+    let mut chunks = Scoped::new(CapVec::new(), alloc);
     if !exec.stdout.is_empty() {
         chunks.push(OutputChunk {
             at: Nanos(duration_ns),
@@ -1801,7 +1785,7 @@ mod tests {
 
         // Missing file without -f fails.
         let op_missing = FsOp::Rm {
-            path: AString::from_str_in("nope.txt", alloc),
+            path: with alloc = alloc { Scoped::new(CapString::from_str("nope.txt"), alloc) },
             recursive: false,
             force: false,
             permanent: true,
@@ -1811,7 +1795,7 @@ mod tests {
 
         // Missing file with -f succeeds silently (both Trash and permanent).
         let op_force = FsOp::Rm {
-            path: AString::from_str_in("nope.txt", alloc),
+            path: with alloc = alloc { Scoped::new(CapString::from_str("nope.txt"), alloc) },
             recursive: false,
             force: true,
             permanent: false,
@@ -1820,7 +1804,7 @@ mod tests {
 
         // Directory without -r fails with `is a directory; pass -r`.
         let op_dir = FsOp::Rm {
-            path: AString::from_str_in("subdir", alloc),
+            path: with alloc = alloc { Scoped::new(CapString::from_str("subdir"), alloc) },
             recursive: false,
             force: false,
             permanent: false,
@@ -1834,7 +1818,7 @@ mod tests {
 
         // Directory with -r and --permanent deletes permanently.
         let op_dir_perm = FsOp::Rm {
-            path: AString::from_str_in("subdir", alloc),
+            path: with alloc = alloc { Scoped::new(CapString::from_str("subdir"), alloc) },
             recursive: true,
             force: false,
             permanent: true,
@@ -1854,7 +1838,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
 
         let op = FsOp::Rm {
-            path: AString::from_str_in("gone.txt", alloc),
+            path: with alloc = alloc { Scoped::new(CapString::from_str("gone.txt"), alloc) },
             recursive: false,
             force: false,
             permanent: true,

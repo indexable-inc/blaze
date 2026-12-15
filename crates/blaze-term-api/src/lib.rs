@@ -1,5 +1,9 @@
 //! Pure `#![no_std]`, zero-unsafe, sans-IO terminal symbol and entity registry protocol.
 //!
+//! Owners and errors returned by the protocol are linear. Consume them with
+//! `DropWith::drop_with` using the same allocator that produced them. The registry
+//! retains its own allocator and releases its records on drop.
+//!
 //! Provides:
 //! - Content-addressable / PUA-mapped custom symbols (`Svg`, `FontGlyph`, `Png`, `Text`)
 //! - Entity metadata bindings (`File` by `(dev, ino)`, `Host`, `Repo`, `Branch`, `Process`, `Custom`)
@@ -20,7 +24,22 @@
 
 use core::fmt;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+
+/// The writer borrows the capability only for the duration of formatting.
+fn formatted(args: fmt::Arguments<'_>) -> String using alloc: Alloc<'_> {
+    struct Sink<'s, 'a>(&'s mut String, Alloc<'a>);
+    impl fmt::Write for Sink<'_, '_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            with alloc = self.1 { self.0.push_str(text) }
+            Ok(())
+        }
+    }
+    let mut out = LinearGuard::new(String::new(), |s| s.drop_with(alloc));
+    fmt::write(&mut Sink(&mut out, alloc), args).expect("writing to a growable string");
+    LinearGuard::dismiss(out)
+}
 
 mod protocol;
 mod registry;
@@ -92,23 +111,24 @@ impl fmt::Display for EntityKind {
 }
 
 /// Stable identifier of a terminal entity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntityId<'a> {
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct EntityId {
     pub kind: EntityKind,
-    pub id: AString<'a>,
+    pub id: String,
 }
 
-impl<'a> EntityId<'a> {
+impl EntityId {
     /// Construct an entity id from a kind and identifier string.
-    pub fn new(kind: EntityKind, id: &str, alloc: Alloc<'a>) -> Self {
-        Self { kind, id: String::from_str_in(id, alloc) }
+    pub fn new(kind: EntityKind, id: &str) -> Self using alloc: Alloc<'_> {
+        Self { kind, id: String::from_str(id) }
     }
 
     /// Construct a `File` entity id formatted canonically as `"{dev}:{ino}"`.
-    pub fn file(dev: u64, ino: u64, alloc: Alloc<'a>) -> Self {
+    pub fn file(dev: u64, ino: u64) -> Self using alloc: Alloc<'_> {
         let mut buf = [0u8; 48];
         let formatted = format_u64_pair(dev, ino, &mut buf);
-        Self { kind: EntityKind::File, id: String::from_str_in(formatted, alloc) }
+        Self { kind: EntityKind::File, id: String::from_str(formatted) }
     }
 
     /// Parse `(dev, ino)` if this is a `File` entity formatted as `"{dev}:{ino}"`.
@@ -123,43 +143,44 @@ impl<'a> EntityId<'a> {
     }
 
     /// Parse a compact `"<kind>:<id>"` string (e.g. `"file:16777234:9812345"`, `"host:hydra"`).
-    pub fn parse_compact(s: &str, alloc: Alloc<'a>) -> Option<Self> {
+    pub fn parse_compact(s: &str) -> Option<Self> using alloc: Alloc<'_> {
         let (kind_s, rest) = s.split_once(':')?;
         if rest.is_empty() {
             return None;
         }
         let kind = EntityKind::from_str(kind_s)?;
-        Some(Self::new(kind, rest, alloc))
+        Some(Self::new(kind, rest))
     }
 
     /// Deep-clone this entity id into `alloc`.
-    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> EntityId<'b> {
-        EntityId { kind: self.kind, id: String::from_str_in(self.id.as_str(), alloc) }
+    pub fn clone_in(&self) -> EntityId using alloc: Alloc<'_> {
+        EntityId { kind: self.kind, id: String::from_str(self.id.as_str()) }
     }
 }
 
 /// Visual representation source for a registered symbol.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SymbolSource<'a> {
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub enum SymbolSource {
     Svg {
-        markup: AString<'a>,
+        markup: String,
         monochrome: bool,
     },
     FontGlyph {
-        font_name: Option<AString<'a>>,
-        font_data_b64: Option<AString<'a>>,
+        font_name: Option<String>,
+        font_data_b64: Option<String>,
         codepoint: u32,
         tint: Option<[u8; 4]>,
     },
     Png {
-        data_b64: AString<'a>,
+        data_b64: String,
     },
     Text {
-        text: AString<'a>,
+        text: String,
     },
 }
 
-impl<'a> SymbolSource<'a> {
+impl SymbolSource {
     /// Canonical lowercase wire kind name (`"svg"`, `"font_glyph"`, `"png"`, `"text"`).
     pub const fn kind_str(&self) -> &'static str {
         match self {
@@ -171,50 +192,51 @@ impl<'a> SymbolSource<'a> {
     }
 
     /// Deep-clone this symbol source into `alloc`.
-    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> SymbolSource<'b> {
+    pub fn clone_in(&self) -> SymbolSource using alloc: Alloc<'_> {
         match self {
             Self::Svg { markup, monochrome } => SymbolSource::Svg {
-                markup: String::from_str_in(markup.as_str(), alloc),
+                markup: String::from_str(markup.as_str()),
                 monochrome: *monochrome,
             },
             Self::FontGlyph { font_name, font_data_b64, codepoint, tint } => {
                 SymbolSource::FontGlyph {
-                    font_name: font_name.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
+                    font_name: font_name.as_ref().map(|s| String::from_str(s.as_str())),
                     font_data_b64: font_data_b64
                         .as_ref()
-                        .map(|s| String::from_str_in(s.as_str(), alloc)),
+                        .map(|s| String::from_str(s.as_str())),
                     codepoint: *codepoint,
                     tint: *tint,
                 }
             }
             Self::Png { data_b64 } => {
-                SymbolSource::Png { data_b64: String::from_str_in(data_b64.as_str(), alloc) }
+                SymbolSource::Png { data_b64: String::from_str(data_b64.as_str()) }
             }
             Self::Text { text } => {
-                SymbolSource::Text { text: String::from_str_in(text.as_str(), alloc) }
+                SymbolSource::Text { text: String::from_str(text.as_str()) }
             }
         }
     }
 }
 
 /// Registered symbol mapped to a Private Use Area codepoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SymbolRecord<'a> {
-    pub name: AString<'a>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct SymbolRecord {
+    pub name: String,
     pub codepoint: u32,
     pub width_cells: u8,
-    pub source: SymbolSource<'a>,
+    pub source: SymbolSource,
     pub revision: u64,
 }
 
-impl<'a> SymbolRecord<'a> {
+impl SymbolRecord {
     /// Deep-clone this symbol record into `alloc`.
-    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> SymbolRecord<'b> {
+    pub fn clone_in(&self) -> SymbolRecord using alloc: Alloc<'_> {
         SymbolRecord {
-            name: String::from_str_in(self.name.as_str(), alloc),
+            name: String::from_str(self.name.as_str()),
             codepoint: self.codepoint,
             width_cells: self.width_cells,
-            source: self.source.clone_in(alloc),
+            source: self.source.clone_in(),
             revision: self.revision,
         }
     }
@@ -226,21 +248,22 @@ impl<'a> SymbolRecord<'a> {
 }
 
 /// Metadata bound to a specific [`EntityId`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntityMeta<'a> {
-    pub id: EntityId<'a>,
-    pub symbol: Option<AString<'a>>,
-    pub display_name: Option<AString<'a>>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct EntityMeta {
+    pub id: EntityId,
+    pub symbol: Option<String>,
+    pub display_name: Option<String>,
     pub color: Option<[u8; 4]>,
-    pub badge: Option<AString<'a>>,
-    pub hint_path: Option<AString<'a>>,
-    pub attrs: AVec<'a, (AString<'a>, AString<'a>)>,
+    pub badge: Option<String>,
+    pub hint_path: Option<String>,
+    pub attrs: Vec<(String, String)>,
     pub revision: u64,
 }
 
-impl<'a> EntityMeta<'a> {
+impl EntityMeta {
     /// Create an empty metadata record for `id` with no optional fields set.
-    pub fn new(id: EntityId<'a>, alloc: Alloc<'a>) -> Self {
+    pub fn new(#[blaze::consumes] id: EntityId) -> Self {
         Self {
             id,
             symbol: None,
@@ -248,30 +271,30 @@ impl<'a> EntityMeta<'a> {
             color: None,
             badge: None,
             hint_path: None,
-            attrs: Vec::new_in(alloc),
+            attrs: Vec::new(),
             revision: 0,
         }
     }
 
     /// Deep-clone this entity metadata into `alloc`.
-    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> EntityMeta<'b> {
-        let mut attrs = Vec::with_capacity_in(self.attrs.len(), alloc);
+    pub fn clone_in(&self) -> EntityMeta using alloc: Alloc<'_> {
+        let mut attrs = Vec::with_capacity(self.attrs.len());
         for (k, v) in self.attrs.iter() {
             attrs.push((
-                String::from_str_in(k.as_str(), alloc),
-                String::from_str_in(v.as_str(), alloc),
+                String::from_str(k.as_str()),
+                String::from_str(v.as_str()),
             ));
         }
         EntityMeta {
-            id: self.id.clone_in(alloc),
-            symbol: self.symbol.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
+            id: self.id.clone_in(),
+            symbol: self.symbol.as_ref().map(|s| String::from_str(s.as_str())),
             display_name: self
                 .display_name
                 .as_ref()
-                .map(|s| String::from_str_in(s.as_str(), alloc)),
+                .map(|s| String::from_str(s.as_str())),
             color: self.color,
-            badge: self.badge.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
-            hint_path: self.hint_path.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
+            badge: self.badge.as_ref().map(|s| String::from_str(s.as_str())),
+            hint_path: self.hint_path.as_ref().map(|s| String::from_str(s.as_str())),
             attrs,
             revision: self.revision,
         }
@@ -286,28 +309,30 @@ pub struct ServerMeta<'a> {
 }
 
 /// Result of handling an inbound OSC 7770 payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OscOutcome<'a> {
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct OscOutcome {
     pub mutated: bool,
-    pub reply_osc: Option<AString<'a>>,
-    pub response_json: AString<'a>,
+    pub reply_osc: Option<String>,
+    pub response_json: String,
 }
 
 /// Typed protocol and registry errors.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ApiError<'a> {
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub enum ApiError {
     TooLarge { len: usize, max: usize },
-    InvalidJson(AString<'a>),
-    InvalidField { field: &'static str, reason: AString<'a> },
-    UnknownOp(AString<'a>),
+    InvalidJson(String),
+    InvalidField { field: &'static str, reason: String },
+    UnknownOp(String),
     CapacityExceeded { kind: &'static str, max: usize },
     CodepointOutOfRange { codepoint: u32 },
-    CodepointInUse { codepoint: u32, owner: AString<'a> },
-    NotFound { kind: &'static str, key: AString<'a> },
-    InvalidBase64 { field: &'static str, reason: AString<'a> },
+    CodepointInUse { codepoint: u32, owner: String },
+    NotFound { kind: &'static str, key: String },
+    InvalidBase64 { field: &'static str, reason: String },
 }
 
-impl<'a> ApiError<'a> {
+impl ApiError {
     /// Machine-readable snake_case error code returned in JSON error responses.
     pub const fn code(&self) -> &'static str {
         match self {
@@ -324,22 +349,20 @@ impl<'a> ApiError<'a> {
     }
 
     /// Format a human-readable error message into `alloc`.
-    pub fn message_in<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
-        let mut out = String::new_in(alloc);
-        blaze_own::format_into!(&mut out, "{self}");
-        out
+    pub fn message_in(&self) -> String using alloc: Alloc<'_> {
+        formatted(format_args!("{self}"))
     }
 }
 
-impl fmt::Display for ApiError<'_> {
+impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge { len, max } => {
                 write!(f, "message is {len} bytes, exceeding maximum of {max} bytes")
             }
-            Self::InvalidJson(msg) => write!(f, "invalid JSON: {msg}"),
-            Self::InvalidField { field, reason } => write!(f, "invalid field `{field}`: {reason}"),
-            Self::UnknownOp(op) => write!(f, "unknown operation `{op}`"),
+            Self::InvalidJson(msg) => write!(f, "invalid JSON: {}", msg.as_str()),
+            Self::InvalidField { field, reason } => write!(f, "invalid field `{field}`: {}", reason.as_str()),
+            Self::UnknownOp(op) => write!(f, "unknown operation `{}`", op.as_str()),
             Self::CapacityExceeded { kind, max } => {
                 write!(f, "{kind} capacity exceeded (maximum {max})")
             }
@@ -350,17 +373,135 @@ impl fmt::Display for ApiError<'_> {
                 )
             }
             Self::CodepointInUse { codepoint, owner } => {
-                write!(f, "codepoint U+{codepoint:04X} is already assigned to symbol `{owner}`")
+                write!(f, "codepoint U+{codepoint:04X} is already assigned to symbol `{}`", owner.as_str())
             }
-            Self::NotFound { kind, key } => write!(f, "{kind} `{key}` not found"),
+            Self::NotFound { kind, key } => write!(f, "{kind} `{}` not found", key.as_str()),
             Self::InvalidBase64 { field, reason } => {
-                write!(f, "invalid base64 in field `{field}`: {reason}")
+                write!(f, "invalid base64 in field `{field}`: {}", reason.as_str())
             }
         }
     }
 }
 
-impl core::error::Error for ApiError<'_> {}
+impl core::error::Error for ApiError {}
+
+impl fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Debug for EntityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntityId").field("kind", &self.kind).field("id", &self.id.as_str()).finish()
+    }
+}
+
+impl fmt::Debug for SymbolSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(self.kind_str()).finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for SymbolRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SymbolRecord")
+            .field("name", &self.name.as_str())
+            .field("codepoint", &self.codepoint)
+            .field("width_cells", &self.width_cells)
+            .field("source", &self.source)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
+impl fmt::Debug for EntityMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntityMeta")
+            .field("id", &self.id)
+            .field("symbol", &self.symbol.as_deref())
+            .field("display_name", &self.display_name.as_deref())
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for OscOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OscOutcome")
+            .field("mutated", &self.mutated)
+            .field("reply_osc", &self.reply_osc.as_deref())
+            .field("response_json", &self.response_json.as_str())
+            .finish()
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for EntityId {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { id, kind: _ } = self;
+        id.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for SymbolSource {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::Svg { markup, .. } => markup.drop_with(alloc),
+            Self::FontGlyph { font_name, font_data_b64, .. } => {
+                font_name.drop_with(alloc);
+                font_data_b64.drop_with(alloc);
+            }
+            Self::Png { data_b64 } => data_b64.drop_with(alloc),
+            Self::Text { text } => text.drop_with(alloc),
+        }
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for SymbolRecord {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { name, source, .. } = self;
+        name.drop_with(alloc);
+        source.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for EntityMeta {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { id, symbol, display_name, badge, hint_path, attrs, .. } = self;
+        id.drop_with(alloc);
+        symbol.drop_with(alloc);
+        display_name.drop_with(alloc);
+        badge.drop_with(alloc);
+        hint_path.drop_with(alloc);
+        attrs.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for OscOutcome {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { reply_osc, response_json, .. } = self;
+        reply_osc.drop_with(alloc);
+        response_json.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for ApiError {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::TooLarge { .. } | Self::CapacityExceeded { .. } | Self::CodepointOutOfRange { .. } => {}
+            Self::InvalidJson(text) | Self::UnknownOp(text) => text.drop_with(alloc),
+            Self::InvalidField { reason, .. } | Self::InvalidBase64 { reason, .. } => reason.drop_with(alloc),
+            Self::CodepointInUse { owner, .. } => owner.drop_with(alloc),
+            Self::NotFound { key, .. } => key.drop_with(alloc),
+        }
+    }
+}
 
 /// Parse `"#rrggbb"` (alpha = `0xFF`) or `"#rrggbbaa"` into RGBA bytes.
 pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
@@ -377,21 +518,21 @@ pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
 }
 
 /// Format RGBA bytes as `"#rrggbb"` (when alpha is `0xFF`) or `"#rrggbbaa"` (otherwise).
-pub fn format_hex_color<'a>(rgba: [u8; 4], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::with_capacity_in(9, alloc);
-    let [r, g, b, a] = rgba;
-    if a == 0xFF {
-        blaze_own::format_into!(&mut out, "#{r:02x}{g:02x}{b:02x}");
-    } else {
-        blaze_own::format_into!(&mut out, "#{r:02x}{g:02x}{b:02x}{a:02x}");
-    }
+pub fn format_hex_color(rgba: [u8; 4]) -> String using alloc: Alloc<'_> {
+    let mut out = String::with_capacity(9);
+    out.push('#');
+    let mut buf = [0; 8];
+    let digits = blaze_hex::encode_array_str(&rgba, &mut buf);
+    out.push_str(if rgba[3] == 0xff { &digits[..6] } else { digits });
     out
 }
 
 /// Wrap a JSON payload in an OSC 7770 ST-terminated escape sequence: `\x1b]7770;<json>\x1b\\`.
-pub fn encode_osc_7770_json<'a>(json: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::with_capacity_in(json.len().saturating_add(12), alloc);
-    blaze_own::format_into!(&mut out, "\x1b]{OSC_CODE};{json}\x1b\\");
+pub fn encode_osc_7770_json(json: &str) -> String using alloc: Alloc<'_> {
+    let mut out = String::with_capacity(json.len().saturating_add(12));
+    out.push_str("\x1b]7770;");
+    out.push_str(json);
+    out.push_str("\x1b\\");
     out
 }
 

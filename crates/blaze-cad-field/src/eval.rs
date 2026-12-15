@@ -19,7 +19,7 @@ use core::simd::Simd;
 
 use blaze_math::{Aabb3, Interval, Real, Vec3, next_down, next_up};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::error::{CompileError, EvalError};
 use crate::plant::CadPlant;
@@ -47,14 +47,29 @@ pub struct Points<'p> {
 /// calls allocate nothing.
 pub struct Scratch<'a> {
     alloc: Alloc<'a>,
-    one: AVec<'a, f64>,
-    four: AVec<'a, Simd<f64, 4>>,
-    eight: AVec<'a, Simd<f64, 8>>,
-    boxes: AVec<'a, Interval>,
-    choices: AVec<'a, Choice>,
-    grads: AVec<'a, [f64; 4]>,
-    grads_four: AVec<'a, [Simd<f64, 4>; 4]>,
-    grads_eight: AVec<'a, [Simd<f64, 8>; 4]>,
+    one: Vec<f64>,
+    four: Vec<Simd<f64, 4>>,
+    eight: Vec<Simd<f64, 8>>,
+    boxes: Vec<Interval>,
+    choices: Vec<Choice>,
+    grads: Vec<[f64; 4]>,
+    grads_four: Vec<[Simd<f64, 4>; 4]>,
+    grads_eight: Vec<[Simd<f64, 8>; 4]>,
+}
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.one.clear_and_free();
+            self.four.clear_and_free();
+            self.eight.clear_and_free();
+            self.boxes.clear_and_free();
+            self.choices.clear_and_free();
+            self.grads.clear_and_free();
+            self.grads_four.clear_and_free();
+            self.grads_eight.clear_and_free();
+        }
+    }
 }
 
 impl<'a> Scratch<'a> {
@@ -62,14 +77,14 @@ impl<'a> Scratch<'a> {
     pub fn new(alloc: Alloc<'a>) -> Scratch<'a> {
         Scratch {
             alloc,
-            one: Vec::new_in(alloc),
-            four: Vec::new_in(alloc),
-            eight: Vec::new_in(alloc),
-            boxes: Vec::new_in(alloc),
-            choices: Vec::new_in(alloc),
-            grads: Vec::new_in(alloc),
-            grads_four: Vec::new_in(alloc),
-            grads_eight: Vec::new_in(alloc),
+            one: Vec::new(),
+            four: Vec::new(),
+            eight: Vec::new(),
+            boxes: Vec::new(),
+            choices: Vec::new(),
+            grads: Vec::new(),
+            grads_four: Vec::new(),
+            grads_eight: Vec::new(),
         }
     }
 
@@ -82,13 +97,10 @@ impl<'a> Scratch<'a> {
 /// Ensures `v` holds at least `n` initialized slots without clearing or zero-filling
 /// existing capacity on repeated calls: SSA tapes write every live register before reading it.
 #[inline]
-fn ensure<T: Copy>(v: &mut AVec<'_, T>, n: u32, zero: T) {
+fn ensure<T: Copy>(v: &mut Vec<T>, n: u32, zero: T) using alloc: Alloc<'_> {
     let need = n as usize;
     if v.len() < need {
-        v.reserve(need - v.len());
-        while v.len() < need {
-            v.push(zero);
-        }
+        v.resize(need, zero);
     }
 }
 
@@ -239,7 +251,7 @@ pub fn eval_point(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> f64 {
 /// [`eval_point`], telling `seen` the value of every instruction (the containment oracle
 /// checks each one, not only the root, where later widening could hide an inward end).
 pub(crate) fn eval_point_each(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, seen: &mut impl FnMut(usize, f64)) -> f64 {
-    ensure(&mut s.one, t.regs, 0.0);
+    with alloc = s.alloc { ensure(&mut s.one, t.regs, 0.0) };
     run(t, &mut s.one, p.x, p.y, p.z, false, seen)
 }
 
@@ -252,9 +264,10 @@ fn point_vectors<'p, 'o, const N: usize>(
     t: &Tape<'_>,
     pts: Points<'p>,
     out: &'o mut [f64],
-    regs: &mut AVec<'_, Simd<f64, N>>,
+    regs: &mut Vec<Simd<f64, N>>,
     recip: bool,
 ) -> (Points<'p>, &'o mut [f64])
+using alloc: Alloc<'_>
 where
     Simd<f64, N>: Real,
 {
@@ -281,11 +294,11 @@ pub fn eval_points_with(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: L
     let recip = plant.has(CadPlant::VectorDivReciprocal);
     let (tail, rem_out) = match lanes {
         Lanes::One => (pts, out),
-        Lanes::Four => point_vectors(t, pts, out, &mut s.four, recip),
-        Lanes::Eight => point_vectors(t, pts, out, &mut s.eight, recip),
+        Lanes::Four => with alloc = s.alloc { point_vectors(t, pts, out, &mut s.four, recip) },
+        Lanes::Eight => with alloc = s.alloc { point_vectors(t, pts, out, &mut s.eight, recip) },
     };
     if !rem_out.is_empty() {
-        ensure(&mut s.one, t.regs, 0.0);
+        with alloc = s.alloc { ensure(&mut s.one, t.regs, 0.0) };
         for (o, (&x, (&y, &z))) in core::iter::zip(
             rem_out.iter_mut(),
             core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),
@@ -352,8 +365,9 @@ pub(crate) fn eval_box_each<'s>(
     seen: &mut impl FnMut(usize, Interval),
 ) -> (Interval, Choices<'s>) {
     let inward = plant.has(CadPlant::IntervalNotOutward);
-    ensure(&mut s.boxes, t.regs, Interval::point(0.0));
+    with alloc = s.alloc { ensure(&mut s.boxes, t.regs, Interval::point(0.0)) };
     s.choices.clear();
+    let alloc = s.alloc;
     let ch = &mut s.choices;
     let (bx, by, bz) = (Interval::hull_of(b.lo.x, b.hi.x), Interval::hull_of(b.lo.y, b.hi.y), Interval::hull_of(b.lo.z, b.hi.z));
     let regs = &mut s.boxes;
@@ -384,33 +398,36 @@ pub(crate) fn eval_box_each<'s>(
             Op::Mul => a.mul(bb),
             Op::Div => a.div(bb),
             Op::Min => {
-                ch.push(if a.hi() <= bb.lo() {
+                let choice = if a.hi() <= bb.lo() {
                     Choice::Left
                 } else if bb.hi() < a.lo() {
                     Choice::Right
                 } else {
                     Choice::Both
-                });
+                };
+                with alloc = alloc { ch.push(choice) };
                 a.min(bb)
             }
             Op::Max => {
-                ch.push(if a.lo() >= bb.hi() {
+                let choice = if a.lo() >= bb.hi() {
                     Choice::Left
                 } else if a.hi() < bb.lo() {
                     Choice::Right
                 } else {
                     Choice::Both
-                });
+                };
+                with alloc = alloc { ch.push(choice) };
                 a.max(bb)
             }
             Op::Select => {
-                ch.push(if a.hi() < bb.lo() {
+                let choice = if a.hi() < bb.lo() {
                     Choice::Left
                 } else if a.lo() >= bb.hi() {
                     Choice::Right
                 } else {
                     Choice::Both
-                });
+                };
+                with alloc = alloc { ch.push(choice) };
                 Interval::select_lt(a, bb, c, d)
             }
             Op::Atan2 => a.atan2(bb),
@@ -560,14 +577,15 @@ pub fn simplify_with<'a>(t: &Tape<'_>, choices: Choices<'_>, alloc: Alloc<'a>, p
     if choices.of.len() as u64 != u64::from(t.sites) {
         return Err(CompileError::WrongChoices { sites: u64::from(t.sites), given: choices.of.len() as u64 });
     }
-    let mut site: AVec<'a, Choice> = Vec::with_capacity_in(t.instrs.len(), alloc);
+    let mut site = with alloc = alloc { crate::work_vec::<Choice>(t.instrs.len()) };
     let mut choice_iter = choices.of.iter().copied();
     for &Instr { op, .. } in t.instrs.iter() {
-        site.push(if op.choice() {
+        let value = if op.choice() {
             choice_iter.next().unwrap_or(Choice::Both)
         } else {
             Choice::Both
-        });
+        };
+        with alloc = alloc { site.push(value) };
     }
     let wrong = plant.has(CadPlant::SimplifyWrongSide);
     let keep = plant.has(CadPlant::SimplifyKeepsBothSides);
@@ -751,7 +769,7 @@ pub fn eval_grad(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> (f64, Vec3) {
 /// [`eval_grad`] through the plant seam.
 pub fn eval_grad_with(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, plant: impl Planted<CadPlant>) -> (f64, Vec3) {
     let unsigned_abs = plant.has(CadPlant::GradAbsSignIgnored);
-    ensure(&mut s.grads, t.regs, [0.0; 4]);
+    with alloc = s.alloc { ensure(&mut s.grads, t.regs, [0.0; 4]) };
     let r = run_grad(t, &mut s.grads, p.x, p.y, p.z, unsigned_abs, false);
     (r[0], Vec3::new(r[1], r[2], r[3]))
 }
@@ -774,10 +792,11 @@ fn grad_vectors<'p, 'o, const N: usize>(
     pts: Points<'p>,
     vals: &'o mut [f64],
     grads: &'o mut [Vec3],
-    regs: &mut AVec<'_, [Simd<f64, N>; 4]>,
+    regs: &mut Vec<[Simd<f64, N>; 4]>,
     unsigned_abs: bool,
     recip: bool,
 ) -> (Points<'p>, &'o mut [f64], &'o mut [Vec3])
+using alloc: Alloc<'_>
 where
     Simd<f64, N>: Real,
 {
@@ -827,11 +846,11 @@ pub fn eval_grads_with(
     let recip = plant.has(CadPlant::VectorDivReciprocal);
     let (tail, rem_vals, rem_grads) = match lanes {
         Lanes::One => (pts, vals, grads),
-        Lanes::Four => grad_vectors(t, pts, vals, grads, &mut s.grads_four, unsigned_abs, recip),
-        Lanes::Eight => grad_vectors(t, pts, vals, grads, &mut s.grads_eight, unsigned_abs, recip),
+        Lanes::Four => with alloc = s.alloc { grad_vectors(t, pts, vals, grads, &mut s.grads_four, unsigned_abs, recip) },
+        Lanes::Eight => with alloc = s.alloc { grad_vectors(t, pts, vals, grads, &mut s.grads_eight, unsigned_abs, recip) },
     };
     if !rem_vals.is_empty() {
-        ensure(&mut s.grads, t.regs, [0.0; 4]);
+        with alloc = s.alloc { ensure(&mut s.grads, t.regs, [0.0; 4]) };
         for ((v_out, g_out), (&x, (&y, &z))) in core::iter::zip(
             core::iter::zip(rem_vals.iter_mut(), rem_grads.iter_mut()),
             core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),

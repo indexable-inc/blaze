@@ -596,8 +596,8 @@ fn pcm(s: f32) -> [u8; 2] {
 
 /// `frames` as 16-bit stereo PCM WAV bytes, in `alloc`.
 #[must_use]
-pub fn wav_in<'a>(alloc: blaze_own::Alloc<'a>, sr: u32, frames: &[[f32; 2]]) -> blaze_own::AVec<'a, u8> {
-    let mut b = blaze_own::Vec::with_capacity_in(44 + frames.len() * 4, alloc);
+pub fn wav_in(sr: u32, frames: &[[f32; 2]]) -> blaze_own::cap::Vec<u8> using alloc: blaze_own::Alloc<'_> {
+    let mut b = blaze_own::cap::Vec::with_capacity(44 + frames.len() * 4);
     b.extend_from_slice(&wav_header(sr, frames));
     for &s in frames.iter().flatten() {
         b.extend_from_slice(&pcm(s));
@@ -605,8 +605,7 @@ pub fn wav_in<'a>(alloc: blaze_own::Alloc<'a>, sr: u32, frames: &[[f32; 2]]) -> 
     b
 }
 
-/// `frames` as 16-bit stereo PCM WAV bytes. The old form on std's `Vec`, kept while harness-video (W6) writes the file
-/// through `std::fs`; it goes once that caller holds a heap grant and calls [`wav_in`].
+/// Standard-library form for callers without an allocator capability.
 #[must_use]
 pub fn wav(sr: u32, frames: &[[f32; 2]]) -> Vec<u8> {
     let mut b = Vec::with_capacity(44 + frames.len() * 4);
@@ -623,9 +622,12 @@ mod wav_tests {
     #[test]
     fn wav_forms_agree() {
         let frames = [[0.5f32, -0.5], [2.0, -2.0]];
-        let new = super::wav_in(blaze_own::testing::heap().alloc(), 48_000, &frames);
+        let alloc = blaze_own::testing::heap().alloc();
+        let new = with alloc = alloc { super::wav_in(48_000, &frames) };
         let old = super::wav(48_000, &frames);
-        assert!(new.as_slice() == old.as_slice());
+        let same = new.as_slice() == old.as_slice();
+        blaze_own::DropWith::drop_with(new, alloc);
+        assert!(same);
         assert!(&old[..4] == b"RIFF" && &old[8..16] == b"WAVEfmt " && &old[36..40] == b"data");
         assert!(old.len() == 44 + 8);
         assert!(old[44..46] == (16383i16).to_le_bytes() && old[48..50] == (32767i16).to_le_bytes());

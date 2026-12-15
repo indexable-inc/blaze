@@ -3,7 +3,8 @@
 //! header of the item a finding is in (`fn main`), for the frame's context.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::Alloc;
 
 /// What a piece of code is. The frame draws structure by brightness (draw.rs, `class_style`):
 /// names, keys and keywords in the normal ink, punctuation, operators and comments dim, literals
@@ -55,8 +56,8 @@ fn valid(text: &[u8]) -> &str {
 
 /// The classes of the bytes `lo..hi` of a file: sorted, disjoint `(start, end, class)` runs;
 /// a byte in none is plain.
-pub(crate) struct Classes<'a> {
-    runs: AVec<'a, (u32, u32, Class)>,
+pub(crate) struct Classes {
+    runs: Vec<(u32, u32, Class)>,
 }
 
 /// A file kind's highlighting: the classes of a range of its bytes, and where the innermost
@@ -64,13 +65,13 @@ pub(crate) struct Classes<'a> {
 /// [`highlighter`].
 pub(crate) trait Highlighter {
     /// The runs of `lo..hi`, appended to `runs` sorted and disjoint (they may reach outside).
-    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut AVec<'_, (u32, u32, Class)>);
+    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_>;
 
     /// The first byte of the header of the innermost item enclosing `byte` (a `fn`'s
     /// signature, an `impl`, a TOML table's `[name]`), when the kind has items. `item` is
     /// where the caller's item starts, when known: a scan may begin there.
-    fn enclosing(&self, text: &[u8], item: Option<u32>, byte: u32, alloc: Alloc<'_>) -> Option<u32> {
-        let _ = (text, item, byte, alloc);
+    fn enclosing(&self, text: &[u8], item: Option<u32>, byte: u32) -> Option<u32> using alloc: Alloc<'_> {
+        let _ = (text, item, byte);
         None
     }
 }
@@ -95,23 +96,23 @@ pub(crate) fn highlighter(path: &str) -> &'static dyn Highlighter {
 }
 
 impl Highlighter for Plain {
-    fn runs(&self, _: &[u8], _: u32, _: u32, _: &mut AVec<'_, (u32, u32, Class)>) {}
+    fn runs(&self, _: &[u8], _: u32, _: u32, _: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_> {}
 }
 
 impl Highlighter for Rust {
-    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut AVec<'_, (u32, u32, Class)>) {
+    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_> {
         rust_runs(text, lo, hi, runs);
     }
 
-    fn enclosing(&self, text: &[u8], item: Option<u32>, byte: u32, alloc: Alloc<'_>) -> Option<u32> {
-        rust_enclosing(text, item.filter(|&it| it <= byte).unwrap_or(0), byte, alloc)
+    fn enclosing(&self, text: &[u8], item: Option<u32>, byte: u32) -> Option<u32> using alloc: Alloc<'_> {
+        rust_enclosing(text, item.filter(|&it| it <= byte).unwrap_or(0), byte)
     }
 }
 
 impl Highlighter for Toml {
     /// Line by line from the line holding `lo`: a multi-line string opened above it is the one
     /// case drawn wrong, as plain text.
-    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut AVec<'_, (u32, u32, Class)>) {
+    fn runs(&self, text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_> {
         let from = text[..lo as usize].iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
         let hi = (hi as usize).min(text.len());
         let mut at = from;
@@ -122,7 +123,7 @@ impl Highlighter for Toml {
         while at < hi {
             let byte = text[at];
             let start = at as u32;
-            let run = |runs: &mut AVec<'_, (u32, u32, Class)>, end: usize, class: Class| {
+            let run = |runs: &mut Vec<(u32, u32, Class)>, end: usize, class: Class| {
                 runs.push((start, end as u32, class));
                 end
             };
@@ -204,7 +205,7 @@ impl Highlighter for Toml {
     }
 
     /// The nearest table header (`[name]`, `[[name]]`) on a line above `byte`'s.
-    fn enclosing(&self, text: &[u8], _: Option<u32>, byte: u32, _: Alloc<'_>) -> Option<u32> {
+    fn enclosing(&self, text: &[u8], _: Option<u32>, byte: u32) -> Option<u32> using alloc: Alloc<'_> {
         let byte = (byte as usize).min(text.len());
         let mut end = text[..byte].iter().rposition(|&b| b == b'\n')?;
         // A span on a header's own line is in that table: nothing above it encloses it.
@@ -252,12 +253,16 @@ fn string_end(text: &[u8], at: usize, quote: u8, triple: bool) -> usize {
     text.len()
 }
 
-impl<'a> Classes<'a> {
+impl Classes {
     /// `kind`'s classes of the bytes `lo..hi`.
-    pub(crate) fn of(kind: &dyn Highlighter, text: &[u8], lo: u32, hi: u32, alloc: Alloc<'a>) -> Classes<'a> {
-        let mut runs = AVec::new_in(alloc);
+    pub(crate) fn of(kind: &dyn Highlighter, text: &[u8], lo: u32, hi: u32) -> Classes using alloc: Alloc<'_> {
+        let mut runs = Vec::new();
         kind.runs(text, lo, hi, &mut runs);
         Classes { runs }
+    }
+
+    pub(crate) fn free(self) using alloc: Alloc<'_> {
+        self.runs.free();
     }
 
     /// The class of the byte at `byte`.
@@ -272,10 +277,10 @@ impl<'a> Classes<'a> {
 
 /// Lexed from the file's start (a string or comment may open far above `lo`), keeping the
 /// tokens that end past `lo`, up to the first that starts at or past `hi`.
-fn rust_runs(text: &[u8], lo: u32, hi: u32, runs: &mut AVec<'_, (u32, u32, Class)>) {
+fn rust_runs(text: &[u8], lo: u32, hi: u32, runs: &mut Vec<(u32, u32, Class)>) using alloc: Alloc<'_> {
     {
         let source = valid(text);
-        let mut tokens: AVec<'_, (u32, u32, TokenKind)> = AVec::new_in(*runs.allocator());
+        let mut tokens: Vec<(u32, u32, TokenKind)> = Vec::new();
         let mut at = 0u32;
         for token in tokenize(source, FrontmatterAllowed::Yes, Cpu::BASELINE) {
             let end = at + token.len;
@@ -365,6 +370,7 @@ fn rust_runs(text: &[u8], lo: u32, hi: u32, runs: &mut AVec<'_, (u32, u32, Class
                 runs.push((start, end, class));
             }
         }
+        tokens.free();
     }
 }
 
@@ -375,9 +381,9 @@ const ITEMS: &[&str] = &["enum", "fn", "impl", "macro_rules", "mod", "static", "
 /// `from` (an item's start, or the file's): a stack of the open braces, each with the start of
 /// its statement when that statement names an item (`pub fn f(..) {`, `impl X for Y {`), its
 /// attributes passed over. No recursion: the stack is a vector.
-fn rust_enclosing(text: &[u8], from: u32, byte: u32, alloc: Alloc<'_>) -> Option<u32> {
+fn rust_enclosing(text: &[u8], from: u32, byte: u32) -> Option<u32> using alloc: Alloc<'_> {
     let source = valid(text.get(from as usize..)?);
-    let mut stack: AVec<'_, Option<u32>> = AVec::new_in(alloc);
+    let mut stack: Vec<Option<u32>> = Vec::new();
     // The first token of the statement so far (not an attribute's), and whether it names an item.
     let mut statement: Option<u32> = None;
     let mut item = false;
@@ -438,5 +444,7 @@ fn rust_enclosing(text: &[u8], from: u32, byte: u32, alloc: Alloc<'_>) -> Option
             }
         }
     }
-    stack.iter().rev().find_map(|it| *it)
+    let header = stack.iter().rev().find_map(|it| *it);
+    stack.free();
+    header
 }

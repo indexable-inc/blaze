@@ -54,11 +54,10 @@ pub struct YaziEntry {
 }
 
 /// Rich preview content for the currently highlighted entry in the right pane.
-#[derive(Clone, Debug)]
 pub enum YaziPreview {
     Empty,
     Directory { meta: String, items: Vec<YaziEntry> },
-    Rich(PreviewDoc<'static>),
+    Rich(blaze_sh::Scoped<'static, PreviewDoc>),
     Error(String),
 }
 
@@ -371,8 +370,9 @@ fn load_rich_preview(path: &Path, name: &str, size: u64) -> YaziPreview {
     let mut buf = vec![0u8; (size as usize).min(MAX_PREVIEW_BYTES)];
     let n = f.read(&mut buf).unwrap_or(0);
     buf.truncate(n);
-    let doc = build_preview(name, &buf, size, YAZI_PREVIEW_LIMITS, Alloc::global());
-    YaziPreview::Rich(doc)
+    let alloc = Alloc::global();
+    let doc = with alloc = alloc { build_preview(name, &buf, size, YAZI_PREVIEW_LIMITS) };
+    YaziPreview::Rich(blaze_sh::Scoped::new(doc, alloc))
 }
 
 /// Hydrate a hovered `ls` / `git status` file or folder entry into a rich `HoverKind::DirPreview`
@@ -529,7 +529,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
             let mut kind_lbl = String::new();
             let _ = doc.sniff.format_label(&mut kind_lbl);
             let meta_str = format!("{kind_lbl} · {}", format_size_bytes(size as i64));
-            match doc.body {
+            match &doc.body {
                 PreviewBody::Table(t) => {
                     let mut lines = Vec::new();
                     let hdr = t.headers.iter().map(|h| format!("{:<16}", h.as_str())).collect::<String>();
@@ -573,7 +573,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                             ],
                         });
                     }
-                    if let Some(t) = kv.table {
+                    if let Some(t) = &kv.table {
                         for row in t.rows.iter().take(max_lines.saturating_sub(lines.len())) {
                             let mut spans = Vec::new();
                             for (ci, cell) in row.iter().enumerate() {
@@ -601,7 +601,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                         MdStyle::Link => (theme::rgb(0x7c, 0xc4, 0xea), false, false),
                         MdStyle::Plain => (theme::INK_2, false, false),
                     };
-                    let styled_line = |spans: &[MdSpan<'_>], prefix: Option<(String, [f32; 4])>| {
+                    let styled_line = |spans: &[MdSpan], prefix: Option<(String, [f32; 4])>| {
                         let mut out = Vec::with_capacity(spans.len() + usize::from(prefix.is_some()));
                         if let Some((text, color)) = prefix {
                             out.push(PreviewSpan { text, color, bold: true, italic: false });
@@ -670,7 +670,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                         };
                         lines.push(pl);
                     }
-                    (meta_str, lines, truncated)
+                    (meta_str, lines, *truncated)
                 }
                 PreviewBody::Code { lines: cl, truncated, .. } => {
                     let out: Vec<PreviewLine> = cl
@@ -693,7 +693,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                                 .collect(),
                         })
                         .collect();
-                    (meta_str, out, truncated || cl.len() > max_lines)
+                    (meta_str, out, *truncated || cl.len() > max_lines)
                 }
                 PreviewBody::Summary { pairs } => {
                     let out: Vec<PreviewLine> = pairs
@@ -1107,7 +1107,7 @@ fn draw_mini_scrollbar(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_rich_preview(
     scene: &mut Scene,
-    doc: &PreviewDoc<'_>,
+    doc: &PreviewDoc,
     base_dir: Option<&Path>,
     source_file: Option<&Path>,
     x0: f32,
@@ -1123,7 +1123,7 @@ pub(crate) fn render_rich_preview(
 #[allow(clippy::too_many_arguments)]
 fn render_rich_preview_scrolled(
     scene: &mut Scene,
-    doc: &PreviewDoc<'_>,
+    doc: &PreviewDoc,
     base_dir: Option<&Path>,
     source_file: Option<&Path>,
     x0: f32,
@@ -1260,7 +1260,7 @@ fn table_column_color(column: usize) -> [f32; 4] {
 #[allow(clippy::too_many_arguments)]
 fn render_preview_table(
     scene: &mut Scene,
-    tbl: &PreviewTable<'_>,
+    tbl: &PreviewTable,
     x0: f32,
     mut y: f32,
     w: f32,
@@ -1336,7 +1336,7 @@ fn render_preview_table(
 #[allow(clippy::too_many_arguments)]
 fn render_preview_kv(
     scene: &mut Scene,
-    kv: &PreviewKv<'_>,
+    kv: &PreviewKv,
     x0: f32,
     mut y: f32,
     w: f32,
@@ -1386,7 +1386,7 @@ fn is_supported_image_file(p: &Path) -> bool {
         })
 }
 
-fn github_slug(spans: &[MdSpan<'_>]) -> String {
+fn github_slug(spans: &[MdSpan]) -> String {
     let mut slug = String::new();
     for sp in spans {
         for ch in sp.text.as_str().chars() {
@@ -1423,7 +1423,7 @@ fn alert_bg(kind: MdAlertKind) -> [f32; 4] {
 #[allow(clippy::too_many_arguments)]
 fn render_preview_markdown(
     scene: &mut Scene,
-    blocks: &[MdBlock<'_>],
+    blocks: &[MdBlock],
     truncated: bool,
     base_dir: Option<&Path>,
     x0: f32,
@@ -1841,7 +1841,7 @@ fn render_md_image(
 #[allow(clippy::too_many_arguments)]
 fn render_md_table(
     scene: &mut Scene,
-    tbl: &MdTable<'_>,
+    tbl: &MdTable,
     base_dir: Option<&Path>,
     x0: f32,
     y0: f32,
@@ -1860,7 +1860,7 @@ fn render_md_table(
 
     // Compute natural width of every column from headers and rows.
     let mut col_w = vec![48.0f32; ncols];
-    let measure_cell = |spans: &[MdSpan<'_>], bold_hdr: bool| -> f32 {
+    let measure_cell = |spans: &[MdSpan], bold_hdr: bool| -> f32 {
         let mut total = 0.0f32;
         for sp in spans {
             let (face, bold) = span_face_bold(sp.style, bold_hdr, TextFace::Ui);
@@ -2003,7 +2003,7 @@ struct ShapedToken {
 type ShapeCacheKey = (usize, usize, u8, bool, u32, u32, u32);
 
 fn shape_md_spans(
-    spans: &[MdSpan<'_>],
+    spans: &[MdSpan],
     force_bold: bool,
     prose_face: TextFace,
     m: CellMetrics,
@@ -2054,7 +2054,7 @@ fn shape_md_spans(
 }
 
 fn with_shaped_md_spans<R>(
-    spans: &[MdSpan<'_>],
+    spans: &[MdSpan],
     force_bold: bool,
     prose_face: TextFace,
     m: CellMetrics,
@@ -2099,7 +2099,7 @@ fn with_shaped_md_spans<R>(
 #[allow(clippy::too_many_arguments)]
 fn render_md_spans_wrapped(
     scene: &mut Scene,
-    spans: &[MdSpan<'_>],
+    spans: &[MdSpan],
     base_dir: Option<&Path>,
     x0: f32,
     y0: f32,
@@ -2244,7 +2244,7 @@ fn render_md_spans_wrapped(
 #[allow(clippy::too_many_arguments)]
 fn render_md_spans_single_line(
     scene: &mut Scene,
-    spans: &[MdSpan<'_>],
+    spans: &[MdSpan],
     base_dir: Option<&Path>,
     x0: f32,
     y: f32,
@@ -2394,7 +2394,7 @@ fn draw_styled_md_run(
 #[allow(clippy::too_many_arguments)]
 fn render_code_lines(
     scene: &mut Scene,
-    lines: &[CodeLine<'_>],
+    lines: &[CodeLine],
     x0: f32,
     mut y: f32,
     w: f32,

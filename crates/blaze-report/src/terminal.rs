@@ -19,7 +19,9 @@
 //! tmux_passthrough = false
 //! ```
 
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
+
+use crate::frame::Buffer;
 
 use crate::{
     Caps,
@@ -91,9 +93,9 @@ impl Config {
                 let bad = |wants: &'static str| {
                     let (line, col) = value.line_col();
                     ConfigError::Takes {
-                        key: AString::from_str_in(key, alloc),
+                        key: Buffer::from_str_in(key, alloc),
                         wants,
-                        found: AString::from_str_in(&text[value.span()], alloc),
+                        found: Buffer::from_str_in(&text[value.span()], alloc),
                         line,
                         col,
                     }
@@ -146,7 +148,7 @@ impl Config {
                     }
                     _ => {
                         let (line, col) = value.line_col();
-                        return Err(ConfigError::Unknown { key: AString::from_str_in(key, alloc), line, col });
+                        return Err(ConfigError::Unknown { key: Buffer::from_str_in(key, alloc), line, col });
                     }
                 }
             }
@@ -168,9 +170,9 @@ pub enum ConfigError<'a> {
     /// `terminal` is not a table.
     NotATable { line: usize, col: usize },
     /// `terminal.<key>` holds `found` (as written), where it takes `wants`.
-    Takes { key: AString<'a>, wants: &'static str, found: AString<'a>, line: usize, col: usize },
+    Takes { key: Buffer<'a>, wants: &'static str, found: Buffer<'a>, line: usize, col: usize },
     /// `terminal.<key>` is no setting.
-    Unknown { key: AString<'a>, line: usize, col: usize },
+    Unknown { key: Buffer<'a>, line: usize, col: usize },
 }
 
 impl core::fmt::Display for ConfigError<'_> {

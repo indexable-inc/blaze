@@ -6,6 +6,10 @@
 //! `<kbd>`, `<br>`, `<a href="...">`, `<table>`, `<details>`, `<ul>`/`<ol>`, HTML comments &
 //! character entities). Every allocation goes through the caller's [`blaze_own::Alloc`], and every
 //! traversal uses an explicit worklist bounded by [`HtmlLimits`] (zero recursion, zero panics).
+//!
+//! Use [`blaze_own::DropWith::drop_with`] with the original allocator for owned tokens, documents,
+//! pictures, and decoded strings. Release rendered block vectors with `drop_with_alloc_elems`
+//! so that nested spans and table cells are released too.
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]

@@ -479,13 +479,14 @@ fn synthesize_schedule_adapts_across_profiles_and_goals() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     let alloc: Alloc<'_> = erased.handle();
-    {
-        let top_k = synthesize_top_k_schedules(energy_problem, &discrete_gpu, 4, alloc)
+    with alloc = alloc {
+        let top_k = synthesize_top_k_schedules(energy_problem, &discrete_gpu, 4)
             .expect("top-k energy schedules");
         assert!(!top_k.is_empty());
         assert!(top_k.len() <= 4);
         let best_direct = synthesize_schedule(energy_problem, &discrete_gpu).expect("best energy");
         assert_eq!(top_k[0], best_direct);
+        top_k.free();
     }
     counting.check().expect("zero allocator leaks in synthesize_top_k_schedules");
 }
@@ -562,8 +563,8 @@ fn live_cpu_probe_calibrates_and_synthesizes_schedule() {
     let erased = Erased::new(&counting);
     let alloc: Alloc<'_> = erased.handle();
 
-    {
-        let measurements = run_live_cpu_probe(&plan, alloc);
+    with alloc = alloc {
+        let measurements = run_live_cpu_probe(&plan);
         assert_eq!(measurements.len(), plan.len());
 
         let cpu_meta = DeviceMeta {
@@ -580,8 +581,9 @@ fn live_cpu_probe_calibrates_and_synthesizes_schedule() {
             matrix_unit: None,
         };
 
-        let profile = calibrate_profile(measurements.as_slice(), cpu_meta)
-            .expect("live CPU calibration must succeed");
+        let profile = calibrate_profile(measurements.as_slice(), cpu_meta);
+        measurements.free();
+        let profile = profile.expect("live CPU calibration must succeed");
 
         assert!(profile.level_count >= 1);
         assert!(profile.unified_memory);

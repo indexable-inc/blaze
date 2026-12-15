@@ -610,7 +610,7 @@ fn run<'a>(
     crate::rules::record_cost(rules, unit.scope, &mut pass.cost);
     let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
     let from = count(out.list.len())?;
-    pass.emit(out)?;
+    with alloc = out.allocator() { pass.emit(out.columns_mut())?; }
     let to = count(out.list.len())?;
     // Holes are tokens of the walk too, but not of the lex: the item's own tokens alone.
     let tokens = count(pass.toks.len().saturating_sub(unit.holes.len()))?;
@@ -685,7 +685,7 @@ pub(crate) fn run_file_imports<'a>(
     pass.lex(&[], None)?;
     pass.walk::<false, false>(true, &mut crate::wave1::Stream::disabled());
     let from = count(out.list.len())?;
-    pass.emit(out)?;
+    with alloc = out.allocator() { pass.emit(out.columns_mut())?; }
     let to = count(out.list.len())?;
     let tokens = count(pass.toks.len())?;
     Ok(PassDone {
@@ -6716,7 +6716,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     // ---- the end ------------------------------------------------------------------------
 
     /// The candidates outside the test code their rule exempts, written out.
-    fn emit(&mut self, out: &mut Findings<'_>) -> Result<(), LintError> {
+    fn emit(&mut self, out: &mut crate::FindingColumns) -> Result<(), LintError> using alloc: Alloc<'_> {
         if self.cands.is_empty() {
             return Ok(());
         }

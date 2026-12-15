@@ -78,7 +78,7 @@ mod wave1_tests;
 #[cfg(test)]
 mod wave2_tests;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 pub use allowed::{
     ALLOWED_STATICS, Allowed, AllowedStatic, is_fmt_impl_path, is_format_core_path,
@@ -328,7 +328,7 @@ pub enum Rule {
     /// The lint `blaze::heap_leak`.
     HeapLeak = 45,
     /// Three or more adjacent `Vec`/`AVec`/`StdVec` local declarations or struct fields where a
-    /// single-allocation `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` / `blaze_own::soa!`
+    /// single-allocation `blaze_own::cap::Soa<Cols>`
     /// shares one length, capacity, and backing block. The lint `blaze::parallel_vecs`.
     ParallelVecs = 46,
     /// Violation of an opt-in `#[blaze::cost(...)]` complexity contract (time, space, or sync):
@@ -1398,7 +1398,7 @@ impl Template {
 }
 
 /// One argument of a message: a range of the item's text, an integer (a table row), or text
-/// from outside the item (a name the file declares elsewhere), a run of [`Findings::text`].
+/// from outside the item (a name the file declares elsewhere), a run of [`FindingColumns::text`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Arg {
     Span(Span),
@@ -1411,9 +1411,9 @@ pub enum Arg {
 pub struct Finding {
     pub template: Template,
     pub range: Span,
-    /// Its message's arguments, in [`Findings::args`].
+    /// Its message's arguments, in [`FindingColumns::args`].
     pub args: Run,
-    /// Its fixes, in [`Findings::fixes`]; empty when no mechanical fix is correct.
+    /// Its fixes, in [`FindingColumns::fixes`]; empty when no mechanical fix is correct.
     pub fixes: Run,
 }
 
@@ -1424,13 +1424,13 @@ impl Finding {
     }
 }
 
-/// One way to fix a finding: its edits, in [`Findings::edits`], applied together.
+/// One way to fix a finding: its edits, in [`FindingColumns::edits`], applied together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fix {
     pub edits: Run,
 }
 
-/// One edit: the item-relative `range` replaced by the bytes `text` names in [`Findings::text`].
+/// One edit: the item-relative `range` replaced by the bytes `text` names in [`FindingColumns::text`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Edit {
     pub range: Span,
@@ -1439,32 +1439,80 @@ pub struct Edit {
 
 /// The findings of one or more items, as columns in the caller's allocator: what a finding
 /// record holds.
-pub struct Findings<'a> {
-    pub list: AVec<'a, Finding>,
-    pub args: AVec<'a, Arg>,
-    pub fixes: AVec<'a, Fix>,
-    pub edits: AVec<'a, Edit>,
-    pub text: AVec<'a, u8>,
+pub type Findings<'a> = LintOutput<'a, FindingColumns>;
+
+/// Read-only access to a result whose buffers share one teardown capability.
+/// Only the producer may grow the buffers, using the same allocator that releases them.
+pub struct LintOutput<'a, T>(LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>);
+
+impl<'a, T> LintOutput<'a, T> {
+    fn keep(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self
+    where
+        T: for<'b> DropWith<Alloc<'b>>,
+    {
+        fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
+            value.drop_with(alloc);
+        }
+        Self(LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))))
+    }
+
+    fn columns_mut(#[blaze::consumes] &mut self) -> &mut T {
+        &mut self.0.0
+    }
+
+    fn allocator(&self) -> Alloc<'a> {
+        self.0.1
+    }
+}
+
+impl<T> core::ops::Deref for LintOutput<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0.0
+    }
+}
+
+#[blaze::linear]
+pub struct FindingColumns {
+    pub list: Vec<Finding>,
+    pub args: Vec<Arg>,
+    pub fixes: Vec<Fix>,
+    pub edits: Vec<Edit>,
+    pub text: Vec<u8>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for FindingColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { list, args, fixes, edits, text } = self;
+        list.drop_with(alloc);
+        args.drop_with(alloc);
+        fixes.drop_with(alloc);
+        edits.drop_with(alloc);
+        text.drop_with(alloc);
+    }
 }
 
 impl<'a> Findings<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Findings<'a> {
-        Findings {
-            list: AVec::new_in(alloc),
-            args: AVec::new_in(alloc),
-            fixes: AVec::new_in(alloc),
-            edits: AVec::new_in(alloc),
-            text: AVec::new_in(alloc),
-        }
+        Self::keep(FindingColumns {
+            list: Vec::new(),
+            args: Vec::new(),
+            fixes: Vec::new(),
+            edits: Vec::new(),
+            text: Vec::new(),
+        }, alloc)
     }
 
     /// Empties every column, keeping their memory.
     pub fn clear(&mut self) {
-        self.list.clear();
-        self.args.clear();
-        self.fixes.clear();
-        self.edits.clear();
-        self.text.clear();
+        let columns = self.columns_mut();
+        columns.list.clear();
+        columns.args.clear();
+        columns.fixes.clear();
+        columns.edits.clear();
+        columns.text.clear();
     }
 
     pub fn args_of(&self, finding: &Finding) -> &[Arg] {
@@ -1493,8 +1541,10 @@ impl<'a> Findings<'a> {
             _ => unreachable_text(),
         }
     }
+}
 
-    fn push_edit(&mut self, range: Span, text: &str) -> Result<(), LintError> {
+impl FindingColumns {
+    fn push_edit(&mut self, range: Span, text: &str) -> Result<(), LintError> using alloc: Alloc<'_> {
         let from = count(self.text.len())?;
         self.text.extend_from_slice(text.as_bytes());
         let to = count(self.text.len())?;
@@ -2336,10 +2386,10 @@ impl Cost {
 
 /// What a pass gives besides its findings.
 pub struct Linted<'a> {
-    /// The findings it pushed, in [`Findings::list`].
+    /// The findings it pushed, in [`FindingColumns::list`].
     pub findings: Run,
     /// Each hole's scope, in order: the scope its child item is linted in.
-    pub children: AVec<'a, Scope>,
+    pub children: LintOutput<'a, Vec<Scope>>,
     /// The test code the item's last byte is in (an out-of-line `mod m;` declared in test
     /// code makes `m`'s file test code).
     pub test_at_end: TestBits,
@@ -2437,8 +2487,10 @@ fn finish_scratch(
     Ok(())
 }
 
-fn copy_children<'a>(scratch: &Scratch<'a>) -> AVec<'a, Scope> {
-    AVec::from_slice_in(scratch.children(), scratch.alloc)
+fn copy_children<'a>(scratch: &Scratch<'a>) -> LintOutput<'a, Vec<Scope>> {
+    with alloc = scratch.alloc {
+        LintOutput::keep(Vec::from_slice(scratch.children()), scratch.alloc)
+    }
 }
 
 /// Lints one item of a file reusing `scratch`'s work buffers across calls: every rule of `rules`
@@ -2557,48 +2609,51 @@ pub fn unused_imports_for_range<'a>(
         }
         Some(Span::new(s.start - base, s.end - base))
     };
-    for finding in temp.list.iter() {
-        let Some(range) = map_span(finding.range) else { continue };
-        let args_from = count(out.args.len())?;
-        for arg in temp.args_of(finding) {
-            match *arg {
-                Arg::Span(span) => {
-                    if let Some(mapped) = map_span(span) {
-                        out.args.push(Arg::Span(mapped));
+    with alloc = out.allocator() {
+        let out = out.columns_mut();
+        for finding in temp.list.iter() {
+            let Some(range) = map_span(finding.range) else { continue };
+            let args_from = count(out.args.len())?;
+            for arg in temp.args_of(finding) {
+                match *arg {
+                    Arg::Span(span) => {
+                        if let Some(mapped) = map_span(span) {
+                            out.args.push(Arg::Span(mapped));
+                        }
                     }
-                }
-                Arg::Int(v) => out.args.push(Arg::Int(v)),
-                Arg::Text(run) => {
-                    let from = count(out.text.len())?;
-                    out.text.extend_from_slice(temp.text_in(run).as_bytes());
-                    let to = count(out.text.len())?;
-                    out.args.push(Arg::Text(Run { from, to }));
-                }
-            }
-        }
-        let args = Run { from: args_from, to: count(out.args.len())? };
-        let fixes_from = count(out.fixes.len())?;
-        for fix in temp.fixes_of(finding) {
-            let edits_from = count(out.edits.len())?;
-            let mut ok = true;
-            for edit in temp.edits_of(fix) {
-                // Clamp line-delete trailing newline to unit end in unit-local storage;
-                // file-level `--fix` reconstructs the full-file edit directly.
-                let clamped = Span::new(edit.range.start.max(base), edit.range.end.min(end));
-                match map_span(clamped) {
-                    Some(mapped) => out.push_edit(mapped, temp.text_of(edit))?,
-                    None => {
-                        ok = false;
-                        break;
+                    Arg::Int(v) => out.args.push(Arg::Int(v)),
+                    Arg::Text(run) => {
+                        let from = count(out.text.len())?;
+                        out.text.extend_from_slice(temp.text_in(run).as_bytes());
+                        let to = count(out.text.len())?;
+                        out.args.push(Arg::Text(Run { from, to }));
                     }
                 }
             }
-            if ok {
-                out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+            let args = Run { from: args_from, to: count(out.args.len())? };
+            let fixes_from = count(out.fixes.len())?;
+            for fix in temp.fixes_of(finding) {
+                let edits_from = count(out.edits.len())?;
+                let mut ok = true;
+                for edit in temp.edits_of(fix) {
+                    // Clamp line-delete trailing newline to unit end in unit-local storage;
+                    // file-level `--fix` reconstructs the full-file edit directly.
+                    let clamped = Span::new(edit.range.start.max(base), edit.range.end.min(end));
+                    match map_span(clamped) {
+                        Some(mapped) => out.push_edit(mapped, temp.text_of(edit))?,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                }
             }
+            let fixes = Run { from: fixes_from, to: count(out.fixes.len())? };
+            out.list.push(Finding { template: finding.template, range, args, fixes });
         }
-        let fixes = Run { from: fixes_from, to: count(out.fixes.len())? };
-        out.list.push(Finding { template: finding.template, range, args, fixes });
     }
     linted.findings.to = count(out.list.len())?;
     Ok(())

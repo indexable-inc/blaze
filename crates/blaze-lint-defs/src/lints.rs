@@ -584,8 +584,7 @@ pub(super) const BLAZE: &[Lint] = &[
     // Anonymous tuple return types with unnamed state (`(Option<T>, bool)`, `(A, B, C)`), checked by blaze-lint's `anon-tuple-return` rule.
     l("blaze::anon_tuple_return", Allow, "detects a function returning an anonymous tuple carrying unnamed state (e.g. `(Option<T>, bool)`, `(T, bool)`, or 3+ elements) where a named struct should name each field")
         .externally_loaded(),
-    // 3+ adjacent Vec/AVec declarations or struct fields, checked by blaze-lint's `parallel-vecs` rule.
-    l("blaze::parallel_vecs", Allow, "detects 3+ adjacent `Vec`/`AVec` locals or struct fields where a single-allocation `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` / `blaze_own::soa!` should share one length, capacity and backing block")
+    l("blaze::parallel_vecs", Allow, "detects 3+ adjacent vector locals or struct fields that could share one length, capacity and backing block in `blaze_own::cap::Soa<Cols>`")
         .externally_loaded(),
     // Opt-in checked complexity cost contracts (`#[blaze::cost(...)]`), checked by blaze-typeck's `cost-contract` rule.
     l("blaze::cost_contract", Deny, "detects a violation of an opt-in `#[blaze::cost(...)]` time, space, or synchronization contract (loop depth, callee complexity, direct recursion, lock in loop, or malformed cost attribute)")
@@ -638,9 +637,9 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::string_dispatch", Warn, "detects a `match` with 5 or more string-literal arms outside parser functions and `#![blaze::spelling_table]` files, where an enum using `bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!` belongs")
         .externally_loaded(),
-    l("blaze::parallel_same_key_maps", Warn, "detects a non-test struct or function holding/taking 3 or more map/set fields/parameters sharing the same normalized key type, where 1 `UnmanagedMap<'id, K, u32>` index + 1 `UnmanagedSoa<'id, Cols>` (and `bstd::packed_flags!` for boolean sets) belongs")
+    l("blaze::parallel_same_key_maps", Warn, "detects 3 or more map or set fields or parameters in non-test code with the same normalized key type that could share one `blaze_hash::cap::Map<K, u32>` index into `blaze_own::cap::Soa<Cols>` (with `bstd::packed_flags!` for boolean sets)")
         .externally_loaded(),
-    l("blaze::parallel_buckets", Warn, "detects a non-test struct holding 3 or more vector fields sharing the same normalized element type, where 1 `bstd::brand::UnmanagedBuckets<'id, T, K>` or `bstd::arena::FrameBuckets<'a, T, K>` (or `UnmanagedSoa` when equal-length) belongs")
+    l("blaze::parallel_buckets", Warn, "detects a non-test struct holding 3 or more vector fields with the same normalized element type that could use `blaze_own::cap::Buckets<T, K>` or, for equal lengths, `blaze_own::cap::Soa<Cols>`")
         .externally_loaded(),
     l("blaze::no_expect_too_many_args", Warn, "detects `#[expect(clippy::too_many_arguments)]` / `#[allow(clippy::too_many_arguments)]` / `#[expect(too_many_arguments)]` in non-test code, where parameters should be grouped into a typed context, `#[blaze::args]` options struct, or SoA struct")
         .externally_loaded(),
@@ -681,11 +680,11 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::manual_any_all_find", Warn, "detects imperative search and predicate-flag loops (`let mut found = false; for ... { if ... { found = true; break; } }` and `let mut res = None; ...`) where `.iter().any(...)`, `.all(...)`, or `.find(...)` / `.find_map(...)` belongs")
         .externally_loaded(),
-    l("blaze::manual_map_filter_push", Warn, "detects imperative map-and-push or filter-and-push loops (`let mut out = Vec/AVec/FrameVec::new...; for x in xs { [if p(x) {] out.push(f(x)); [}] }`) where `.iter().filter(...).map(...).collect_in(...)` belongs")
+    l("blaze::manual_map_filter_push", Warn, "detects loops that push mapped or filtered values into a fresh vector and could use an iterator pipeline")
         .externally_loaded(),
     l("blaze::manual_fold_reduce", Warn, "detects imperative scalar/monoid accumulator loops (excluding floats handled by `blaze::sequential_float_accum`) where `.iter().fold(...)` / `.sum()` / associative `reduce` exposes reduction semantics for vectorization")
         .externally_loaded(),
-    l("blaze::temp_vec_between_loops", Warn, "detects allocating a temporary `Vec`/`AVec`/`FrameVec` populated in one `for` loop and immediately consumed linearly in the next `for` loop without later use, where fusing into a single lazy iterator pipeline avoids intermediate allocation")
+    l("blaze::temp_vec_between_loops", Warn, "detects a temporary vector populated in one `for` loop and consumed once in the next loop, where a lazy iterator pipeline avoids the allocation")
         .externally_loaded(),
     l("blaze::impure_combinator_capture", Warn, "detects closures inside functional combinators (`.map`, `.filter`, `.filter_map`, `.any`, `.all`, `.find`) that mutate an outer `let mut` local, breaking purity, iterator fusion, and vectorization")
         .externally_loaded(),
@@ -710,7 +709,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::blaze_edition_as_cast", Allow, "forbids silent numeric and raw-pointer `as` casts in Blaze editions")
         .externally_loaded(),
-    l("blaze::duplicate_container", Allow, "detects legacy duplicate container types and transitional `Cap*` aliases (`AVec`, `BVec`, `AString`, `FrameVec`, `UnmanagedVec`, `CapVec`, ...) superseded by the single canonical `using alloc: Alloc<'_>` containers (`Vec`, `String`, `Soa`, `Map`, `Set`, `Box`, `Buckets`, `Lists`, `BitCol`, `SmallTagCol`, `FlatMap`, `FlatSet`)")
+    l("blaze::duplicate_container", Allow, "detects legacy container types and transitional `Cap*` aliases superseded by canonical containers with `using alloc: Alloc<'_>` (`Vec`, `String`, `Soa`, `Map`, `Set`, `Box`, `Buckets`, `Lists`, `BitCol`, `SmallTagCol`, `FlatMap`, `FlatSet`)")
         .externally_loaded(),
     l("blaze::chained_str_match", Warn, "detects `if`/`else if`/`else if` chains (>= 3 branches) testing the same target string with `.ends_with(...)`, `.starts_with(...)`, `.contains(...)`, or `== \"...\"`, where Blaze's compile-time DFA `match target { re\"...\" => ..., _ => ... }` belongs")
         .externally_loaded(),

@@ -6,8 +6,9 @@
 //! reply to write to the PTY, the cursor movement after a placement, and whether the host must
 //! do IO ([`KittyGraphics::pending`], answered by [`KittyGraphics::answer`]).
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
+use super::Payload;
 use super::command::{Command, Control, CursorMovement, Display, Message, Quiet, Response};
 use super::image::{
     DecodePng, FileRead, ImageError, Init, IoFailed, LoadingImage, Media, NeedsIo, Resolved,
@@ -114,8 +115,17 @@ enum Purpose {
 #[derive(Debug)]
 enum Stage<'a> {
     Resolve,
-    Read { real: AVec<'a, u8>, read: FileRead },
+    Read { real: Payload<'a>, read: FileRead },
     SharedMemory,
+}
+
+impl From<NeedsIo> for Stage<'_> {
+    fn from(io: NeedsIo) -> Self {
+        match io {
+            NeedsIo::Resolve => Stage::Resolve,
+            NeedsIo::SharedMemory => Stage::SharedMemory,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -124,7 +134,7 @@ struct Pending<'a> {
     purpose: Purpose,
     loading: LoadingImage<'a>,
     /// The command's payload: the path or shared-memory name.
-    path: AVec<'a, u8>,
+    path: Payload<'a>,
     stage: Stage<'a>,
     result: Response,
     quiet: Quiet,
@@ -314,7 +324,7 @@ impl<'a> KittyGraphics<'a> {
             (Stage::Resolve, Answer::Resolved(at)) => match p.loading.resolved(at) {
                 Err(e) => Err(e),
                 Ok(read) => {
-                    let mut real = AVec::new_in(self.alloc);
+                    let mut real = Payload::new(self.alloc);
                     if real.try_extend_from_slice(at.real).is_ok() {
                         p.stage = Stage::Read { real, read };
                         self.pending = Some(p);
@@ -372,7 +382,7 @@ impl<'a> KittyGraphics<'a> {
 
     fn query(
         &mut self,
-        mut cmd: Command<'a>,
+        cmd: Command<'a>,
         which: ScreenKey,
         out: &mut Outcome,
     ) -> Option<Response> {
@@ -391,37 +401,30 @@ impl<'a> KittyGraphics<'a> {
             Err(e) => result.message = e.message(),
             Ok(Init::Ready(_)) => {}
             Ok(Init::Waits(loading, io)) => {
-                let path = core::mem::replace(&mut cmd.data, AVec::new_in(self.alloc));
-                self.wait(which, Purpose::Query, loading, io, path, result, cmd.quiet, out);
+                let pending = Pending {
+                    screen: which,
+                    purpose: Purpose::Query,
+                    loading,
+                    path: cmd.data,
+                    stage: io.into(),
+                    result,
+                    quiet: cmd.quiet,
+                };
+                self.wait(pending, out);
                 return None;
             }
         }
         Some(result)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn wait(
-        &mut self,
-        screen: ScreenKey,
-        purpose: Purpose,
-        loading: LoadingImage<'a>,
-        io: NeedsIo,
-        path: AVec<'a, u8>,
-        result: Response,
-        quiet: Quiet,
-        out: &mut Outcome,
-    ) {
-        let stage = match io {
-            NeedsIo::Resolve => Stage::Resolve,
-            NeedsIo::SharedMemory => Stage::SharedMemory,
-        };
-        self.pending = Some(Pending { screen, purpose, loading, path, stage, result, quiet });
+    fn wait(&mut self, pending: Pending<'a>, out: &mut Outcome) {
+        self.pending = Some(pending);
         out.waits_on_host = true;
     }
 
     fn transmit(
         &mut self,
-        mut cmd: Command<'a>,
+        cmd: Command<'a>,
         quiet: Quiet,
         which: ScreenKey,
         screen: &mut impl GraphicsScreen,
@@ -440,9 +443,16 @@ impl<'a> KittyGraphics<'a> {
         match self.load_and_add(&cmd, which, screen) {
             Load::Done(loaded) => self.transmit_tail(loaded, result, which, screen, out),
             Load::Waits(loading, io) => {
-                let path = core::mem::replace(&mut cmd.data, AVec::new_in(self.alloc));
-                let purpose = Purpose::Transmit { more: t.more_chunks };
-                self.wait(which, purpose, loading, io, path, result, quiet, out);
+                let pending = Pending {
+                    screen: which,
+                    purpose: Purpose::Transmit { more: t.more_chunks },
+                    loading,
+                    path: cmd.data,
+                    stage: io.into(),
+                    result,
+                    quiet,
+                };
+                self.wait(pending, out);
                 None
             }
         }

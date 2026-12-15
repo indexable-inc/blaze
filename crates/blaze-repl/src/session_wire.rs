@@ -17,7 +17,8 @@ use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
 use blaze_json::{
     Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
 };
-use blaze_own::{BrandedAlloc, DropWith, String, UnmanagedString, replace_linear};
+use blaze_own::cap::CompactString;
+use blaze_own::{Alloc, DropWith, String as WireString, replace_linear};
 
 use crate::{EvalResponse, OutputFormat, ReplEdition, decode_eval_response_json};
 
@@ -77,45 +78,43 @@ fn validate_workspace_hash_hex(ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN]) -> Result<
 
 /// Relative path beneath `~/.blaze/` for the file-backed `.blzrepl` snapshot:
 /// `repl/<12-hex-ws>-<name>.blzrepl`.
-pub fn session_snapshot_rel<'id, A: Allocator>(
+pub fn session_snapshot_rel(
     ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN],
     name: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedString<'id>, &'static str> {
+) -> Result<CompactString, &'static str> using alloc: Alloc<'_> {
     let ws = validate_workspace_hash_hex(ws_hex)?;
     validate_session_name(name)?;
-    let mut out = UnmanagedString::from_str_in(alloc, REPL_SESSION_FOLDER);
-    out.push(alloc, '/');
-    out.push_str(alloc, ws);
-    out.push(alloc, '-');
-    out.push_str(alloc, name);
-    out.push_str(alloc, ".blzrepl");
+    let mut out = CompactString::from_str(REPL_SESSION_FOLDER);
+    out.push('/');
+    out.push_str(ws);
+    out.push('-');
+    out.push_str(name);
+    out.push_str(".blzrepl");
     Ok(out)
 }
 
 /// Relative path beneath `~/.blaze/` for the optional private `0600` Unix socket:
 /// `repl/<12-hex-ws>-<name>.sock`.
-pub fn session_socket_rel<'id, A: Allocator>(
+pub fn session_socket_rel(
     ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN],
     name: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedString<'id>, &'static str> {
+) -> Result<CompactString, &'static str> using alloc: Alloc<'_> {
     let ws = validate_workspace_hash_hex(ws_hex)?;
     validate_session_name(name)?;
-    let mut out = UnmanagedString::from_str_in(alloc, REPL_SESSION_FOLDER);
-    out.push(alloc, '/');
-    out.push_str(alloc, ws);
-    out.push(alloc, '-');
-    out.push_str(alloc, name);
-    out.push_str(alloc, ".sock");
+    let mut out = CompactString::from_str(REPL_SESSION_FOLDER);
+    out.push('/');
+    out.push_str(ws);
+    out.push('-');
+    out.push_str(name);
+    out.push_str(".sock");
     Ok(out)
 }
 
 /// Client-to-worker request over the private `0600` Unix domain socket.
 #[blaze::linear]
-pub enum SessionRequest<'id> {
+pub enum SessionRequest {
     Eval {
-        code: UnmanagedString<'id>,
+        code: CompactString,
         reset: bool,
         edition: Option<ReplEdition>,
         format: OutputFormat,
@@ -125,24 +124,24 @@ pub enum SessionRequest<'id> {
     Ping,
 }
 
-impl<'id> SessionRequest<'id> {
+impl SessionRequest {
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         if let Self::Eval { code, .. } = self {
-            code.free(alloc);
+            code.free();
         }
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SessionRequest<'id> {
+impl<'a> DropWith<Alloc<'a>> for SessionRequest {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
-impl fmt::Debug for SessionRequest<'_> {
+impl fmt::Debug for SessionRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Eval { code, reset, edition, format } => f
@@ -161,8 +160,8 @@ impl fmt::Debug for SessionRequest<'_> {
 
 /// Worker-to-client reply over the private `0600` Unix domain socket.
 #[blaze::linear]
-pub enum SessionReply<'id> {
-    Eval(EvalResponse<'id>),
+pub enum SessionReply {
+    Eval(EvalResponse),
     Pong {
         turn: u64,
         bindings: u64,
@@ -170,81 +169,76 @@ pub enum SessionReply<'id> {
         idle_secs: u64,
     },
     Closed,
-    Error(UnmanagedString<'id>),
+    Error(CompactString),
 }
 
-impl<'id> SessionReply<'id> {
+impl SessionReply {
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         match self {
-            Self::Eval(resp) => resp.free(alloc),
+            Self::Eval(resp) => resp.drop_with(alloc),
             Self::Pong { .. } | Self::Closed => {}
-            Self::Error(msg) => msg.free(alloc),
+            Self::Error(msg) => msg.free(),
         }
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SessionReply<'id> {
+impl<'a> DropWith<Alloc<'a>> for SessionReply {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
 /// Encode a [`SessionRequest`] as one single-line deterministic compact JSON frame, enforcing
 /// [`MAX_SESSION_FRAME_BYTES`].
-pub fn encode_session_request<'id, A: Allocator + Clone>(
-    req: &SessionRequest<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedString<'id>, UnmanagedString<'id>> {
-    let raw = alloc.alloc().clone();
-    let mut map = Map::new_in(raw.clone());
+pub fn encode_session_request(
+    req: &SessionRequest,
+) -> Result<CompactString, CompactString> using alloc: Alloc<'_> {
+    let mut map = Map::new_in(alloc);
     match req {
         SessionRequest::Eval { code, reset, edition, format } => {
-            put_str(&mut map, "op", "eval", &raw);
-            put_str(&mut map, "code", code.as_str(), &raw);
-            map.insert(String::from_str_in("reset", raw.clone()), Value::Bool(*reset));
+            put_str(&mut map, "op", "eval", &alloc);
+            put_str(&mut map, "code", code.as_str(), &alloc);
+            map.insert(WireString::from_str_in("reset", alloc), Value::Bool(*reset));
             if let Some(ed) = edition {
-                put_str(&mut map, "edition", ed.as_str(), &raw);
+                put_str(&mut map, "edition", ed.as_str(), &alloc);
             }
-            put_str(&mut map, "format", format.as_str(), &raw);
+            put_str(&mut map, "format", format.as_str(), &alloc);
         }
-        SessionRequest::Reset => put_str(&mut map, "op", "reset", &raw),
-        SessionRequest::Close => put_str(&mut map, "op", "close", &raw),
-        SessionRequest::Ping => put_str(&mut map, "op", "ping", &raw),
+        SessionRequest::Reset => put_str(&mut map, "op", "reset", &alloc),
+        SessionRequest::Close => put_str(&mut map, "op", "close", &alloc),
+        SessionRequest::Ping => put_str(&mut map, "op", "ping", &alloc),
     }
-    match to_string_in(&Value::Map(map), JsonWriteOptions::COMPACT, raw) {
+    match to_string_in(&Value::Map(map), JsonWriteOptions::COMPACT, alloc) {
         Ok(s) => {
             if s.as_str().len() > MAX_SESSION_FRAME_BYTES {
-                return Err(UnmanagedString::from_str_in(
-                    alloc,
+                return Err(CompactString::from_str(
                     "encoded session request exceeds MAX_SESSION_FRAME_BYTES",
                 ));
             }
-            Ok(UnmanagedString::from_str_in(alloc, s.as_str()))
+            Ok(CompactString::from_str(s.as_str()))
         }
         Err(_) => unreachable!("SessionRequest contains only JSON-safe values"),
     }
 }
 
 /// Strictly decode one [`SessionRequest`] JSON frame (refusing oversized frames & unknown fields).
-pub fn decode_session_request<'id, A: Allocator + Clone>(
+pub fn decode_session_request(
     frame: &[u8],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<SessionRequest<'id>, UnmanagedString<'id>> {
+) -> Result<SessionRequest, CompactString> using alloc: Alloc<'_> {
     if frame.len() > MAX_SESSION_FRAME_BYTES {
-        return Err(UnmanagedString::from_str_in(alloc, "session frame exceeds MAX_SESSION_FRAME_BYTES"));
+        return Err(CompactString::from_str("session frame exceeds MAX_SESSION_FRAME_BYTES"));
     }
-    let raw = alloc.alloc().clone();
-    let val = read_in(frame, JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, ..JsonLimits::SHIPPED }, raw.clone())
-        .map_err(|_| UnmanagedString::from_str_in(alloc, "invalid JSON in session request"))?;
-    let cursor = Cursor::root(&val, raw.clone());
-    let mut built: Option<SessionRequest<'id>> = None;
-    let parsed: Result<(), ShapeError<A>> = cursor.fields(|f| {
+    let val = read_in(frame, JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, ..JsonLimits::SHIPPED }, alloc)
+        .map_err(|_| CompactString::from_str("invalid JSON in session request"))?;
+    let cursor = Cursor::root(&val, alloc);
+    let mut built: Option<SessionRequest> = None;
+    let parsed: Result<(), ShapeError<Alloc<'_>>> = cursor.fields(|f| {
         let req = match f.cursor("op")?.one_of(&["eval", "reset", "close", "ping"])? {
             0 => {
-                let code: String<A> = f.take("code")?;
+                let code = f.cursor("code")?.text()?;
                 let reset = match f.cursor_opt("reset")? {
                     Some(c) => c.bool()?,
                     None => false,
@@ -262,7 +256,7 @@ pub fn decode_session_request<'id, A: Allocator + Clone>(
                     None => OutputFormat::Tab,
                 };
                 SessionRequest::Eval {
-                    code: UnmanagedString::from_str_in(alloc, code.as_str()),
+                    code: CompactString::from_str(code),
                     reset,
                     edition,
                     format,
@@ -274,7 +268,7 @@ pub fn decode_session_request<'id, A: Allocator + Clone>(
             _ => unreachable!(),
         };
         if let Some(old) = replace_linear(&mut built, Some(req)) {
-            old.free(alloc);
+            old.free();
         }
         Ok(())
     });
@@ -282,80 +276,75 @@ pub fn decode_session_request<'id, A: Allocator + Clone>(
         Ok(()) => Ok(built.expect("fields callback populated SessionRequest")),
         Err(err) => {
             if let Some(req) = built {
-                req.free(alloc);
+                req.free();
             }
-            let rendered = blaze_own::format_in!(raw, "{err}");
-            Err(UnmanagedString::from_str_in(alloc, rendered.as_str()))
+            let rendered = blaze_own::format_in!(alloc, "{err}");
+            Err(CompactString::from_str(rendered.as_str()))
         }
     }
 }
 
 /// Encode a [`SessionReply`] as one single-line deterministic compact JSON frame, enforcing
 /// [`MAX_SESSION_FRAME_BYTES`].
-pub fn encode_session_reply<'id, A: Allocator + Clone>(
-    reply: &SessionReply<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedString<'id>, UnmanagedString<'id>> {
-    let raw = alloc.alloc().clone();
-    let mut map = Map::new_in(raw.clone());
+pub fn encode_session_reply(
+    reply: &SessionReply,
+) -> Result<CompactString, CompactString> using alloc: Alloc<'_> {
+    let mut map = Map::new_in(alloc);
     match reply {
         SessionReply::Eval(resp) => {
-            put_str(&mut map, "kind", "eval", &raw);
-            map.insert(String::from_str_in("response", raw.clone()), resp.to_value(raw.clone()));
+            put_str(&mut map, "kind", "eval", &alloc);
+            map.insert(WireString::from_str_in("response", alloc), resp.to_value(alloc));
         }
         SessionReply::Pong { turn, bindings, items, idle_secs } => {
-            put_str(&mut map, "kind", "pong", &raw);
-            map.insert(String::from_str_in("turn", raw.clone()), Value::Int(Int::from_u64(*turn)));
+            put_str(&mut map, "kind", "pong", &alloc);
+            map.insert(WireString::from_str_in("turn", alloc), Value::Int(Int::from_u64(*turn)));
             map.insert(
-                String::from_str_in("bindings", raw.clone()),
+                WireString::from_str_in("bindings", alloc),
                 Value::Int(Int::from_u64(*bindings)),
             );
-            map.insert(String::from_str_in("items", raw.clone()), Value::Int(Int::from_u64(*items)));
+            map.insert(WireString::from_str_in("items", alloc), Value::Int(Int::from_u64(*items)));
             map.insert(
-                String::from_str_in("idle_secs", raw.clone()),
+                WireString::from_str_in("idle_secs", alloc),
                 Value::Int(Int::from_u64(*idle_secs)),
             );
         }
-        SessionReply::Closed => put_str(&mut map, "kind", "closed", &raw),
+        SessionReply::Closed => put_str(&mut map, "kind", "closed", &alloc),
         SessionReply::Error(msg) => {
-            put_str(&mut map, "kind", "error", &raw);
-            put_str(&mut map, "message", msg.as_str(), &raw);
+            put_str(&mut map, "kind", "error", &alloc);
+            put_str(&mut map, "message", msg.as_str(), &alloc);
         }
     }
-    match to_string_in(&Value::Map(map), JsonWriteOptions::COMPACT, raw) {
+    match to_string_in(&Value::Map(map), JsonWriteOptions::COMPACT, alloc) {
         Ok(s) => {
             if s.as_str().len() > MAX_SESSION_FRAME_BYTES {
-                return Err(UnmanagedString::from_str_in(
-                    alloc,
+                return Err(CompactString::from_str(
                     "encoded session reply exceeds MAX_SESSION_FRAME_BYTES",
                 ));
             }
-            Ok(UnmanagedString::from_str_in(alloc, s.as_str()))
+            Ok(CompactString::from_str(s.as_str()))
         }
         Err(_) => unreachable!("SessionReply contains only JSON-safe values"),
     }
 }
 
 /// Strictly decode one [`SessionReply`] JSON frame.
-pub fn decode_session_reply<'id, A: Allocator + Clone>(
+pub fn decode_session_reply(
     frame: &[u8],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<SessionReply<'id>, UnmanagedString<'id>> {
+) -> Result<SessionReply, CompactString> using alloc: Alloc<'_> {
     if frame.len() > MAX_SESSION_FRAME_BYTES {
-        return Err(UnmanagedString::from_str_in(alloc, "session reply exceeds MAX_SESSION_FRAME_BYTES"));
+        return Err(CompactString::from_str("session reply exceeds MAX_SESSION_FRAME_BYTES"));
     }
-    let raw = alloc.alloc().clone();
-    let val = read_in(frame, JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, ..JsonLimits::SHIPPED }, raw.clone())
-        .map_err(|_| UnmanagedString::from_str_in(alloc, "invalid JSON in session reply"))?;
-    let cursor = Cursor::root(&val, raw.clone());
-    let mut built: Option<SessionReply<'id>> = None;
-    let parsed: Result<(), ShapeError<A>> = cursor.fields(|f| {
+    let val = read_in(frame, JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, ..JsonLimits::SHIPPED }, alloc)
+        .map_err(|_| CompactString::from_str("invalid JSON in session reply"))?;
+    let cursor = Cursor::root(&val, alloc);
+    let mut built: Option<SessionReply> = None;
+    let parsed: Result<(), ShapeError<Alloc<'_>>> = cursor.fields(|f| {
         let reply = match f.cursor("kind")?.one_of(&["eval", "pong", "closed", "error"])? {
             0 => {
                 let rc = f.cursor("response")?;
-                let resp_json = to_string_in(rc.value(), JsonWriteOptions::COMPACT, raw.clone())
+                let resp_json = to_string_in(rc.value(), JsonWriteOptions::COMPACT, alloc)
                     .map_err(|_| rc.invalid("response", &"cannot re-encode response"))?;
-                let resp = decode_eval_response_json(resp_json.as_str(), alloc)
+                let resp = decode_eval_response_json(resp_json.as_str())
                     .map_err(|_| rc.invalid("response", &"invalid EvalResponse payload"))?;
                 SessionReply::Eval(resp)
             }
@@ -367,13 +356,13 @@ pub fn decode_session_reply<'id, A: Allocator + Clone>(
             },
             2 => SessionReply::Closed,
             3 => {
-                let msg: String<A> = f.take("message")?;
-                SessionReply::Error(UnmanagedString::from_str_in(alloc, msg.as_str()))
+                let msg = f.cursor("message")?.text()?;
+                SessionReply::Error(CompactString::from_str(msg))
             }
             _ => unreachable!(),
         };
         if let Some(old) = replace_linear(&mut built, Some(reply)) {
-            old.free(alloc);
+            old.free();
         }
         Ok(())
     });
@@ -381,17 +370,17 @@ pub fn decode_session_reply<'id, A: Allocator + Clone>(
         Ok(()) => Ok(built.expect("fields callback populated SessionReply")),
         Err(err) => {
             if let Some(reply) = built {
-                reply.free(alloc);
+                reply.free();
             }
-            let rendered = blaze_own::format_in!(raw, "{err}");
-            Err(UnmanagedString::from_str_in(alloc, rendered.as_str()))
+            let rendered = blaze_own::format_in!(alloc, "{err}");
+            Err(CompactString::from_str(rendered.as_str()))
         }
     }
 }
 
 fn put_str<B: Allocator + Clone>(map: &mut Map<B>, key: &str, val: &str, alloc: &B) {
     map.insert(
-        String::from_str_in(key, alloc.clone()),
-        Value::Text(String::from_str_in(val, alloc.clone())),
+        WireString::from_str_in(key, alloc.clone()),
+        Value::Text(WireString::from_str_in(val, alloc.clone())),
     );
 }

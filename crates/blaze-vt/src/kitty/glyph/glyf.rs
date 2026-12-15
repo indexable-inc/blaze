@@ -1,7 +1,8 @@
 //! A TrueType `glyf` entry: simple glyphs only, no hinting (ghostty's font/opentype/glyf.zig,
 //! the part the glyph protocol uses).
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 /// The 10-byte header every entry starts with (big-endian).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -45,10 +46,28 @@ pub struct Point {
 }
 
 /// A decoded simple glyph: the end point of each contour, and every point in order.
-#[derive(Debug)]
 pub struct Outline<'a> {
-    pub contours: AVec<'a, u16>,
-    pub points: AVec<'a, Point>,
+    storage: LinearGuard<(OutlineData, Alloc<'a>), for<'b> fn((OutlineData, Alloc<'b>))>,
+}
+
+#[derive(Debug)]
+pub struct OutlineData {
+    pub contours: Vec<u16>,
+    pub points: Vec<Point>,
+}
+
+impl core::ops::Deref for Outline<'_> {
+    type Target = OutlineData;
+
+    fn deref(&self) -> &OutlineData {
+        &self.storage.0
+    }
+}
+
+impl core::fmt::Debug for Outline<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&self.storage.0, f)
+    }
 }
 
 impl Outline<'_> {
@@ -195,23 +214,33 @@ impl<'d> Entry<'d> {
 
     /// The outline (`decode`).
     pub fn decode<'a>(&self, alloc: Alloc<'a>) -> Result<Outline<'a>, GlyfError> {
+        with alloc = alloc { self.decode_outline() }
+    }
+
+    fn decode_outline<'a>(&self) -> Result<Outline<'a>, GlyfError> using alloc: Alloc<'a> {
         if self.is_composite() {
             return Err(GlyfError::CompositeNotSupported);
         }
         let oom = |_| GlyfError::OutOfMemory;
         let num_contours = self.header.number_of_contours as usize;
-        let mut contours: AVec<'a, u16> = AVec::new_in(alloc);
-        let mut points: AVec<'a, Point> = AVec::new_in(alloc);
+        fn release(#[blaze::consumes] (data, alloc): (OutlineData, Alloc<'_>)) {
+            data.points.drop_with(alloc);
+            data.contours.drop_with(alloc);
+        }
+        let release: for<'b> fn((OutlineData, Alloc<'b>)) = release;
+        let data = OutlineData { contours: Vec::new(), points: Vec::new() };
+        let mut outline = Outline { storage: LinearGuard::new((data, alloc), release) };
         if num_contours == 0 && self.data.len() < 2 {
-            return Ok(Outline { contours, points });
+            return Ok(outline);
         }
         let mut r = Reader { data: self.data, pos: 0 };
         if num_contours == 0 {
             if r.u16()? > 0 {
                 return Err(GlyfError::InstructionsNotSupported);
             }
-            return Ok(Outline { contours, points });
+            return Ok(outline);
         }
+        let OutlineData { contours, points } = &mut outline.storage.0;
         contours.try_reserve(num_contours).map_err(oom)?;
         let mut prev: i64 = -1;
         for _ in 0..num_contours {
@@ -226,18 +255,18 @@ impl<'d> Entry<'d> {
         if r.u16()? > 0 {
             return Err(GlyfError::InstructionsNotSupported);
         }
-        let mut flags: AVec<'a, Flags> = AVec::new_in(alloc);
+        let mut flags = LinearGuard::new(Vec::<Flags>::new(), |v| v.drop_with(alloc));
         flags.try_reserve(point_count).map_err(oom)?;
         while flags.len() < point_count {
             let flag = Flags(r.byte()?);
-            let _ = flags.try_push(flag);
+            flags.push(flag);
             if flag.has(Flags::REPEAT) {
                 let count = usize::from(r.byte()?);
                 if flags.len() + count > point_count {
                     return Err(GlyfError::TooManyPoints);
                 }
                 for _ in 0..count {
-                    let _ = flags.try_push(flag);
+                    flags.push(flag);
                 }
             }
         }
@@ -246,7 +275,7 @@ impl<'d> Entry<'d> {
         for &flag in flags.iter() {
             let dx = delta(&mut r, flag, Flags::X_SHORT, Flags::X_SAME_OR_POSITIVE)?;
             x = x.checked_add(dx).ok_or(GlyfError::CoordinateOverflow)?;
-            let _ = points.try_push(Point { x, y: 0, on_curve: flag.has(Flags::ON_CURVE) });
+            points.push(Point { x, y: 0, on_curve: flag.has(Flags::ON_CURVE) });
         }
         let mut y: i32 = 0;
         for (&flag, point) in flags.iter().zip(points.iter_mut()) {
@@ -254,7 +283,7 @@ impl<'d> Entry<'d> {
             y = y.checked_add(dy).ok_or(GlyfError::CoordinateOverflow)?;
             point.y = y;
         }
-        Ok(Outline { contours, points })
+        Ok(outline)
     }
 }
 

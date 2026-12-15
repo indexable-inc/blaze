@@ -13,14 +13,12 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
 use blaze_blake3::Hasher;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 use blaze_text::{Put, Show, Writes};
 
-use crate::error::{ProofDigest, alloc_vec};
+use crate::error::ProofDigest;
 use crate::plant::FormalPlant;
 
 const DOMAIN_TV_IR: &str = "blaze-formal v1 tv-ir";
@@ -248,17 +246,14 @@ struct LinearTerm {
     coeff: i64,
 }
 
-struct SymPool<'id> {
-    nodes: UnmanagedVec<'id, SymNode>,
+#[blaze::linear]
+struct SymPool {
+    nodes: CompactVec<SymNode>,
 }
 
-impl<'id> SymPool<'id> {
-    fn new() -> SymPool<'id> {
-        SymPool { nodes: UnmanagedVec::new() }
-    }
-
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.nodes.free(alloc);
+impl SymPool {
+    fn new() -> SymPool {
+        SymPool { nodes: CompactVec::new() }
     }
 
     fn get(&self, id: SymId) -> Option<SymNode> {
@@ -266,11 +261,10 @@ impl<'id> SymPool<'id> {
         self.nodes.as_slice().get(idx).copied()
     }
 
-    fn intern<A: Allocator>(
+    fn intern(
         &mut self,
         node: SymNode,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         let slice = self.nodes.as_slice();
         let mut i = 0usize;
         while i < slice.len() {
@@ -281,40 +275,36 @@ impl<'id> SymPool<'id> {
             i += 1;
         }
         let id = u32::try_from(self.nodes.len()).map_err(|_| TvRejection::AllocFailure)?;
-        self.nodes.try_push(alloc, node).map_err(|_| TvRejection::AllocFailure)?;
+        self.nodes.try_push(node).map_err(|_| TvRejection::AllocFailure)?;
         Ok(SymId(id))
     }
 
-    fn mk_const<A: Allocator>(
+    fn mk_const(
         &mut self,
         v: i64,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
-        self.intern(SymNode::Const(v), alloc)
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
+        self.intern(SymNode::Const(v))
     }
 
     fn as_const(&self, id: SymId) -> Option<i64> {
-        match self.get(id) {
-            Some(SymNode::Const(v)) => Some(v),
-            _ => None,
-        }
+        let SymNode::Const(v) = self.get(id)? else { return None };
+        Some(v)
     }
 
     /// Collects `id` into an additive linear combination `const_part + sum(coeff_i * base_i)`.
-    fn collect_linear<A: Allocator>(
+    fn collect_linear(
         &self,
         id: SymId,
         scale: i64,
         const_acc: &mut i64,
-        terms: &mut UnmanagedVec<'id, LinearTerm>,
+        terms: &mut CompactVec<LinearTerm>,
         depth: u8,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), TvRejection> {
+    ) -> Result<(), TvRejection> using alloc: Alloc<'_> {
         if scale == 0 {
             return Ok(());
         }
         if depth > 12 {
-            return add_linear_term(terms, id, scale, alloc);
+            return add_linear_term(terms, id, scale);
         }
         match self.get(id) {
             Some(SymNode::Const(c)) => {
@@ -322,20 +312,20 @@ impl<'id> SymPool<'id> {
                 Ok(())
             }
             Some(SymNode::Add(a, b)) => {
-                self.collect_linear(a, scale, const_acc, terms, depth + 1, alloc)?;
-                self.collect_linear(b, scale, const_acc, terms, depth + 1, alloc)
+                self.collect_linear(a, scale, const_acc, terms, depth + 1)?;
+                self.collect_linear(b, scale, const_acc, terms, depth + 1)
             }
             Some(SymNode::Sub(a, b)) => {
-                self.collect_linear(a, scale, const_acc, terms, depth + 1, alloc)?;
-                self.collect_linear(b, scale.wrapping_neg(), const_acc, terms, depth + 1, alloc)
+                self.collect_linear(a, scale, const_acc, terms, depth + 1)?;
+                self.collect_linear(b, scale.wrapping_neg(), const_acc, terms, depth + 1)
             }
             Some(SymNode::Mul(a, b)) => {
                 if let Some(c) = self.as_const(a) {
-                    self.collect_linear(b, scale.wrapping_mul(c), const_acc, terms, depth + 1, alloc)
+                    self.collect_linear(b, scale.wrapping_mul(c), const_acc, terms, depth + 1)
                 } else if let Some(c) = self.as_const(b) {
-                    self.collect_linear(a, scale.wrapping_mul(c), const_acc, terms, depth + 1, alloc)
+                    self.collect_linear(a, scale.wrapping_mul(c), const_acc, terms, depth + 1)
                 } else {
-                    add_linear_term(terms, id, scale, alloc)
+                    add_linear_term(terms, id, scale)
                 }
             }
             Some(SymNode::Shl(a, b)) => {
@@ -350,21 +340,30 @@ impl<'id> SymPool<'id> {
                         const_acc,
                         terms,
                         depth + 1,
-                        alloc,
                     );
                 }
-                add_linear_term(terms, id, scale, alloc)
+                add_linear_term(terms, id, scale)
             }
-            _ => add_linear_term(terms, id, scale, alloc),
+            None
+            | Some(
+                SymNode::Param(_)
+                | SymNode::SDiv(..)
+                | SymNode::AShr(..)
+                | SymNode::BitAnd(..)
+                | SymNode::BitOr(..)
+                | SymNode::BitXor(..)
+                | SymNode::CmpLt(..)
+                | SymNode::CmpEq(..)
+                | SymNode::Select { .. },
+            ) => add_linear_term(terms, id, scale),
         }
     }
 
-    fn build_linear<A: Allocator>(
+    fn build_linear(
         &mut self,
         const_part: i64,
-        terms: &mut UnmanagedVec<'id, LinearTerm>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+        terms: &mut CompactVec<LinearTerm>,
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         terms.sort_unstable_by(|a, b| a.base.cmp(&b.base));
         let mut acc: Option<SymId> = None;
         let len = terms.len();
@@ -377,78 +376,75 @@ impl<'id> SymPool<'id> {
                 let scaled = if t.coeff == 1 {
                     t.base
                 } else {
-                    let c_id = self.mk_const(t.coeff, alloc)?;
-                    self.intern(SymNode::Mul(c_id, t.base), alloc)?
+                    let c_id = self.mk_const(t.coeff)?;
+                    self.intern(SymNode::Mul(c_id, t.base))?
                 };
                 acc = Some(match acc {
                     None => scaled,
-                    Some(prev) => self.intern(SymNode::Add(prev, scaled), alloc)?,
+                    Some(prev) => self.intern(SymNode::Add(prev, scaled))?,
                 });
             }
             i += 1;
         }
         match (acc, const_part) {
-            (None, c) => self.mk_const(c, alloc),
+            (None, c) => self.mk_const(c),
             (Some(expr), 0) => Ok(expr),
             (Some(expr), c) => {
-                let c_id = self.mk_const(c, alloc)?;
-                self.intern(SymNode::Add(expr, c_id), alloc)
+                let c_id = self.mk_const(c)?;
+                self.intern(SymNode::Add(expr, c_id))
             }
         }
     }
 
-    fn mk_add<A: Allocator>(
+    fn mk_add(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
-            return self.mk_const(x.wrapping_add(y), alloc);
+            return self.mk_const(x.wrapping_add(y));
         }
         let mut const_acc = 0i64;
         let mut terms = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, LinearTerm>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
         );
-        self.collect_linear(a, 1, &mut const_acc, &mut terms, 0, alloc)?;
-        self.collect_linear(b, 1, &mut const_acc, &mut terms, 0, alloc)?;
-        self.build_linear(const_acc, &mut terms, alloc)
+        self.collect_linear(a, 1, &mut const_acc, &mut terms, 0)?;
+        self.collect_linear(b, 1, &mut const_acc, &mut terms, 0)?;
+        self.build_linear(const_acc, &mut terms)
     }
 
-    fn mk_sub<A: Allocator>(
+    fn mk_sub(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if a == b {
-            return self.mk_const(0, alloc);
+            return self.mk_const(0);
         }
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
-            return self.mk_const(x.wrapping_sub(y), alloc);
+            return self.mk_const(x.wrapping_sub(y));
         }
         let mut const_acc = 0i64;
         let mut terms = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, LinearTerm>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
         );
-        self.collect_linear(a, 1, &mut const_acc, &mut terms, 0, alloc)?;
-        self.collect_linear(b, -1, &mut const_acc, &mut terms, 0, alloc)?;
-        self.build_linear(const_acc, &mut terms, alloc)
+        self.collect_linear(a, 1, &mut const_acc, &mut terms, 0)?;
+        self.collect_linear(b, -1, &mut const_acc, &mut terms, 0)?;
+        self.build_linear(const_acc, &mut terms)
     }
 
-    fn mk_mul<A: Allocator>(
+    fn mk_mul(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
-            return self.mk_const(x.wrapping_mul(y), alloc);
+            return self.mk_const(x.wrapping_mul(y));
         }
         if self.as_const(a) == Some(0) || self.as_const(b) == Some(0) {
-            return self.mk_const(0, alloc);
+            return self.mk_const(0);
         }
         if self.as_const(a) == Some(1) {
             return Ok(b);
@@ -460,31 +456,30 @@ impl<'id> SymPool<'id> {
         if let Some(c) = self.as_const(a) {
             let mut const_acc = 0i64;
             let mut terms = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, LinearTerm>| v.free(alloc),
+                CompactVec::new(),
+                move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
             );
-            self.collect_linear(b, c, &mut const_acc, &mut terms, 0, alloc)?;
-            return self.build_linear(const_acc, &mut terms, alloc);
+            self.collect_linear(b, c, &mut const_acc, &mut terms, 0)?;
+            return self.build_linear(const_acc, &mut terms);
         }
         if let Some(c) = self.as_const(b) {
             let mut const_acc = 0i64;
             let mut terms = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, LinearTerm>| v.free(alloc),
+                CompactVec::new(),
+                move |v: CompactVec<LinearTerm>| v.drop_with(alloc),
             );
-            self.collect_linear(a, c, &mut const_acc, &mut terms, 0, alloc)?;
-            return self.build_linear(const_acc, &mut terms, alloc);
+            self.collect_linear(a, c, &mut const_acc, &mut terms, 0)?;
+            return self.build_linear(const_acc, &mut terms);
         }
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        self.intern(SymNode::Mul(lo, hi), alloc)
+        self.intern(SymNode::Mul(lo, hi))
     }
 
-    fn mk_shl<A: Allocator>(
+    fn mk_shl(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if let Some(sh) = self.as_const(b)
             && (0..64).contains(&sh)
             && let Ok(sh_u32) = u32::try_from(sh)
@@ -492,36 +487,34 @@ impl<'id> SymPool<'id> {
             // Canonicalize `a << k` to `a * (1 << k)` so strength reduction `x * 8 <-> x << 3`
             // and `(x << 1) + x <-> x * 3` normalize to identical canonical forms!
             let factor = 1i64.wrapping_shl(sh_u32);
-            let f_id = self.mk_const(factor, alloc)?;
-            return self.mk_mul(a, f_id, alloc);
+            let f_id = self.mk_const(factor)?;
+            return self.mk_mul(a, f_id);
         }
-        self.intern(SymNode::Shl(a, b), alloc)
+        self.intern(SymNode::Shl(a, b))
     }
 
-    fn mk_ashr<A: Allocator>(
+    fn mk_ashr(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if let (Some(x), Some(sh)) = (self.as_const(a), self.as_const(b))
             && (0..64).contains(&sh)
             && let Ok(sh_u32) = u32::try_from(sh)
         {
-            return self.mk_const(x.wrapping_shr(sh_u32), alloc);
+            return self.mk_const(x.wrapping_shr(sh_u32));
         }
         if self.as_const(b) == Some(0) {
             return Ok(a);
         }
-        self.intern(SymNode::AShr(a, b), alloc)
+        self.intern(SymNode::AShr(a, b))
     }
 
-    fn mk_sdiv<A: Allocator>(
+    fn mk_sdiv(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if self.as_const(b) == Some(1) {
             return Ok(a);
         }
@@ -529,25 +522,24 @@ impl<'id> SymPool<'id> {
             && y != 0
             && !(x == i64::MIN && y == -1)
         {
-            return self.mk_const(x / y, alloc);
+            return self.mk_const(x / y);
         }
-        self.intern(SymNode::SDiv(a, b), alloc)
+        self.intern(SymNode::SDiv(a, b))
     }
 
-    fn mk_bitand<A: Allocator>(
+    fn mk_bitand(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if a == b {
             return Ok(a);
         }
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
-            return self.mk_const(x & y, alloc);
+            return self.mk_const(x & y);
         }
         if self.as_const(a) == Some(0) || self.as_const(b) == Some(0) {
-            return self.mk_const(0, alloc);
+            return self.mk_const(0);
         }
         if self.as_const(a) == Some(-1) {
             return Ok(b);
@@ -556,23 +548,22 @@ impl<'id> SymPool<'id> {
             return Ok(a);
         }
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        self.intern(SymNode::BitAnd(lo, hi), alloc)
+        self.intern(SymNode::BitAnd(lo, hi))
     }
 
-    fn mk_bitor<A: Allocator>(
+    fn mk_bitor(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if a == b {
             return Ok(a);
         }
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
-            return self.mk_const(x | y, alloc);
+            return self.mk_const(x | y);
         }
         if self.as_const(a) == Some(-1) || self.as_const(b) == Some(-1) {
-            return self.mk_const(-1, alloc);
+            return self.mk_const(-1);
         }
         if self.as_const(a) == Some(0) {
             return Ok(b);
@@ -581,20 +572,19 @@ impl<'id> SymPool<'id> {
             return Ok(a);
         }
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        self.intern(SymNode::BitOr(lo, hi), alloc)
+        self.intern(SymNode::BitOr(lo, hi))
     }
 
-    fn mk_bitxor<A: Allocator>(
+    fn mk_bitxor(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if a == b {
-            return self.mk_const(0, alloc);
+            return self.mk_const(0);
         }
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
-            return self.mk_const(x ^ y, alloc);
+            return self.mk_const(x ^ y);
         }
         if self.as_const(a) == Some(0) {
             return Ok(b);
@@ -603,63 +593,59 @@ impl<'id> SymPool<'id> {
             return Ok(a);
         }
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        self.intern(SymNode::BitXor(lo, hi), alloc)
+        self.intern(SymNode::BitXor(lo, hi))
     }
 
-    fn mk_cmplt<A: Allocator>(
+    fn mk_cmplt(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if a == b {
-            return self.mk_const(0, alloc);
+            return self.mk_const(0);
         }
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
-            return self.mk_const(if x < y { 1 } else { 0 }, alloc);
+            return self.mk_const(if x < y { 1 } else { 0 });
         }
-        self.intern(SymNode::CmpLt(a, b), alloc)
+        self.intern(SymNode::CmpLt(a, b))
     }
 
-    fn mk_cmpeq<A: Allocator>(
+    fn mk_cmpeq(
         &mut self,
         a: SymId,
         b: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if a == b {
-            return self.mk_const(1, alloc);
+            return self.mk_const(1);
         }
         if let (Some(x), Some(y)) = (self.as_const(a), self.as_const(b)) {
-            return self.mk_const(if x == y { 1 } else { 0 }, alloc);
+            return self.mk_const(if x == y { 1 } else { 0 });
         }
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        self.intern(SymNode::CmpEq(lo, hi), alloc)
+        self.intern(SymNode::CmpEq(lo, hi))
     }
 
-    fn mk_select<A: Allocator>(
+    fn mk_select(
         &mut self,
         cond: SymId,
         then_val: SymId,
         else_val: SymId,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<SymId, TvRejection> {
+    ) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
         if then_val == else_val {
             return Ok(then_val);
         }
         if let Some(c) = self.as_const(cond) {
             return Ok(if c != 0 { then_val } else { else_val });
         }
-        self.intern(SymNode::Select { cond, then_val, else_val }, alloc)
+        self.intern(SymNode::Select { cond, then_val, else_val })
     }
 }
 
-fn add_linear_term<'id, A: Allocator>(
-    terms: &mut UnmanagedVec<'id, LinearTerm>,
+fn add_linear_term(
+    terms: &mut CompactVec<LinearTerm>,
     base: SymId,
     coeff: i64,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), TvRejection> {
+) -> Result<(), TvRejection> using alloc: Alloc<'_> {
     for t in terms.as_mut_slice() {
         if t.base == base {
             t.coeff = t.coeff.wrapping_add(coeff);
@@ -667,33 +653,31 @@ fn add_linear_term<'id, A: Allocator>(
         }
     }
     terms
-        .try_push(alloc, LinearTerm { base, coeff })
+        .try_push(LinearTerm { base, coeff })
         .map_err(|_| TvRejection::AllocFailure)
 }
 
-fn push_ub<'id, A: Allocator>(
-    ubs: &mut UnmanagedVec<'id, GuardedUb>,
+fn push_ub(
+    ubs: &mut CompactVec<GuardedUb>,
     item: GuardedUb,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), TvRejection> {
+) -> Result<(), TvRejection> using alloc: Alloc<'_> {
     if !ubs.as_slice().contains(&item) {
-        ubs.try_push(alloc, item).map_err(|_| TvRejection::AllocFailure)?;
+        ubs.try_push(item).map_err(|_| TvRejection::AllocFailure)?;
     }
     Ok(())
 }
 
 /// Symbolically evaluates a [`FuncIr`] into its canonical return [`SymId`] and set of
 /// path-guarded UB preconditions.
-fn lower_cfg<'id, A: Allocator>(
+fn lower_cfg(
     ir: &FuncIr<'_>,
     block_id: BlockId,
     depth: u16,
     active_guard: Option<(SymId, bool)>,
-    env: &mut UnmanagedVec<'id, Option<SymId>>,
-    pool: &mut SymPool<'id>,
-    ubs: &mut UnmanagedVec<'id, GuardedUb>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<SymId, TvRejection> {
+    env: &mut CompactVec<Option<SymId>>,
+    pool: &mut SymPool,
+    ubs: &mut CompactVec<GuardedUb>,
+) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
     if depth >= MAX_CFG_DEPTH {
         return Err(TvRejection::DepthExceeded);
     }
@@ -707,7 +691,7 @@ fn lower_cfg<'id, A: Allocator>(
     let mut i = start;
     while i < end {
         let &op = ir.insts.get(i).ok_or(TvRejection::InvalidIr)?;
-        let sym = eval_sym_op(op, ir.param_count, active_guard, env.as_slice(), pool, ubs, alloc)?;
+        let sym = eval_sym_op(op, ir.param_count, active_guard, env.as_slice(), pool, ubs)?;
         if let Some(slot) = env.as_mut_slice().get_mut(i) {
             *slot = Some(sym);
         } else {
@@ -719,38 +703,35 @@ fn lower_cfg<'id, A: Allocator>(
     match block.term {
         Terminator::Return(val_id) => lookup_val(env.as_slice(), val_id),
         Terminator::Jump(next_bb) => {
-            lower_cfg(ir, next_bb, depth + 1, active_guard, env, pool, ubs, alloc)
+            lower_cfg(ir, next_bb, depth + 1, active_guard, env, pool, ubs)
         }
         Terminator::Branch { cond, then_bb, else_bb } => {
             let cond_sym = lookup_val(env.as_slice(), cond)?;
             if let Some(c) = pool.as_const(cond_sym) {
                 let target = if c != 0 { then_bb } else { else_bb };
-                return lower_cfg(ir, target, depth + 1, active_guard, env, pool, ubs, alloc);
+                return lower_cfg(ir, target, depth + 1, active_guard, env, pool, ubs);
             }
             // Check if active guard already settles `cond_sym`.
             if let Some((g_sym, g_nz)) = active_guard
                 && g_sym == cond_sym
             {
                 let target = if g_nz { then_bb } else { else_bb };
-                return lower_cfg(ir, target, depth + 1, active_guard, env, pool, ubs, alloc);
+                return lower_cfg(ir, target, depth + 1, active_guard, env, pool, ubs);
             }
 
             // Snapshot env for the else branch so branch-local SSA defs don't collide.
             let mut else_env = LinearGuard::new(
-                alloc_vec(alloc, env.len()).map_err(|_| TvRejection::AllocFailure)?,
-                move |v: UnmanagedVec<'id, Option<SymId>>| v.free(alloc),
+                env.try_clone_in().map_err(|_| TvRejection::AllocFailure)?,
+                move |v: CompactVec<Option<SymId>>| v.drop_with(alloc),
             );
-            else_env
-                .try_extend_from_slice(alloc, env.as_slice())
-                .map_err(|_| TvRejection::AllocFailure)?;
 
             let then_guard = Some((cond_sym, true));
             let else_guard = Some((cond_sym, false));
             let then_ret =
-                lower_cfg(ir, then_bb, depth + 1, then_guard, env, pool, ubs, alloc)?;
+                lower_cfg(ir, then_bb, depth + 1, then_guard, env, pool, ubs)?;
             let else_ret =
-                lower_cfg(ir, else_bb, depth + 1, else_guard, &mut else_env, pool, ubs, alloc)?;
-            pool.mk_select(cond_sym, then_ret, else_ret, alloc)
+                lower_cfg(ir, else_bb, depth + 1, else_guard, &mut else_env, pool, ubs)?;
+            pool.mk_select(cond_sym, then_ret, else_ret)
         }
     }
 }
@@ -758,81 +739,78 @@ fn lower_cfg<'id, A: Allocator>(
 fn lookup_val(env: &[Option<SymId>], id: ValId) -> Result<SymId, TvRejection> {
     match env.get(usize::from(id.0)) {
         Some(Some(sym)) => Ok(*sym),
-        _ => Err(TvRejection::InvalidIr),
+        None | Some(None) => Err(TvRejection::InvalidIr),
     }
 }
 
-fn eval_sym_op<'id, A: Allocator>(
+fn eval_sym_op(
     op: IrOp,
     param_count: u16,
     active_guard: Option<(SymId, bool)>,
     env: &[Option<SymId>],
-    pool: &mut SymPool<'id>,
-    ubs: &mut UnmanagedVec<'id, GuardedUb>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<SymId, TvRejection> {
+    pool: &mut SymPool,
+    ubs: &mut CompactVec<GuardedUb>,
+) -> Result<SymId, TvRejection> using alloc: Alloc<'_> {
     match op {
         IrOp::Param(idx) => {
             if idx >= param_count {
                 return Err(TvRejection::InvalidIr);
             }
-            pool.intern(SymNode::Param(idx), alloc)
+            pool.intern(SymNode::Param(idx))
         }
-        IrOp::Const(v) => pool.mk_const(v, alloc),
+        IrOp::Const(v) => pool.mk_const(v),
         IrOp::Add(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
-            pool.mk_add(sa, sb, alloc)
+            pool.mk_add(sa, sb)
         }
         IrOp::AddNsw(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
             if let (Some(x), Some(y)) = (pool.as_const(sa), pool.as_const(sb)) {
                 if x.checked_add(y).is_none() {
-                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb }, alloc)?;
+                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb })?;
                 }
             } else if pool.as_const(sa) != Some(0) && pool.as_const(sb) != Some(0) {
                 let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };
                 push_ub(
                     ubs,
                     GuardedUb { guard: active_guard, pred: UbPred::NoSignedAddOverflow(lo, hi) },
-                    alloc,
                 )?;
             }
-            pool.mk_add(sa, sb, alloc)
+            pool.mk_add(sa, sb)
         }
         IrOp::Sub(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
-            pool.mk_sub(sa, sb, alloc)
+            pool.mk_sub(sa, sb)
         }
         IrOp::SubNsw(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
             if let (Some(x), Some(y)) = (pool.as_const(sa), pool.as_const(sb)) {
                 if x.checked_sub(y).is_none() {
-                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb }, alloc)?;
+                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb })?;
                 }
             } else if sa != sb && pool.as_const(sb) != Some(0) {
                 push_ub(
                     ubs,
                     GuardedUb { guard: active_guard, pred: UbPred::NoSignedSubOverflow(sa, sb) },
-                    alloc,
                 )?;
             }
-            pool.mk_sub(sa, sb, alloc)
+            pool.mk_sub(sa, sb)
         }
         IrOp::Mul(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
-            pool.mk_mul(sa, sb, alloc)
+            pool.mk_mul(sa, sb)
         }
         IrOp::MulNsw(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
             if let (Some(x), Some(y)) = (pool.as_const(sa), pool.as_const(sb)) {
                 if x.checked_mul(y).is_none() {
-                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb }, alloc)?;
+                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb })?;
                 }
             } else if pool.as_const(sa) != Some(0)
                 && pool.as_const(sb) != Some(0)
@@ -843,39 +821,36 @@ fn eval_sym_op<'id, A: Allocator>(
                 push_ub(
                     ubs,
                     GuardedUb { guard: active_guard, pred: UbPred::NoSignedMulOverflow(lo, hi) },
-                    alloc,
                 )?;
             }
-            pool.mk_mul(sa, sb, alloc)
+            pool.mk_mul(sa, sb)
         }
         IrOp::SDiv(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
             match (pool.as_const(sa), pool.as_const(sb)) {
                 (_, Some(0)) => {
-                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb }, alloc)?;
+                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb })?;
                 }
                 (Some(x), Some(y)) => {
                     if x == i64::MIN && y == -1 {
                         push_ub(
                             ubs,
                             GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb },
-                            alloc,
                         )?;
                     }
                 }
                 (_, Some(y)) if y != -1 => {
                     // Non-zero constant divisor != -1 can never trigger UB.
                 }
-                _ => {
+                (_, None) | (None, Some(_)) => {
                     push_ub(
                         ubs,
                         GuardedUb { guard: active_guard, pred: UbPred::DivSafe(sa, sb) },
-                        alloc,
                     )?;
                 }
             }
-            pool.mk_sdiv(sa, sb, alloc)
+            pool.mk_sdiv(sa, sb)
         }
         IrOp::Shl(a, b) => {
             let sa = lookup_val(env, a)?;
@@ -883,17 +858,16 @@ fn eval_sym_op<'id, A: Allocator>(
             match pool.as_const(sb) {
                 Some(sh) if (0..64).contains(&sh) => {}
                 Some(_) => {
-                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb }, alloc)?;
+                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb })?;
                 }
                 None => {
                     push_ub(
                         ubs,
                         GuardedUb { guard: active_guard, pred: UbPred::ShiftInRange(sb) },
-                        alloc,
                     )?;
                 }
             }
-            pool.mk_shl(sa, sb, alloc)
+            pool.mk_shl(sa, sb)
         }
         IrOp::AShr(a, b) => {
             let sa = lookup_val(env, a)?;
@@ -901,61 +875,59 @@ fn eval_sym_op<'id, A: Allocator>(
             match pool.as_const(sb) {
                 Some(sh) if (0..64).contains(&sh) => {}
                 Some(_) => {
-                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb }, alloc)?;
+                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb })?;
                 }
                 None => {
                     push_ub(
                         ubs,
                         GuardedUb { guard: active_guard, pred: UbPred::ShiftInRange(sb) },
-                        alloc,
                     )?;
                 }
             }
-            pool.mk_ashr(sa, sb, alloc)
+            pool.mk_ashr(sa, sb)
         }
         IrOp::BitAnd(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
-            pool.mk_bitand(sa, sb, alloc)
+            pool.mk_bitand(sa, sb)
         }
         IrOp::BitOr(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
-            pool.mk_bitor(sa, sb, alloc)
+            pool.mk_bitor(sa, sb)
         }
         IrOp::BitXor(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
-            pool.mk_bitxor(sa, sb, alloc)
+            pool.mk_bitxor(sa, sb)
         }
         IrOp::CmpLt(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
-            pool.mk_cmplt(sa, sb, alloc)
+            pool.mk_cmplt(sa, sb)
         }
         IrOp::CmpEq(a, b) => {
             let sa = lookup_val(env, a)?;
             let sb = lookup_val(env, b)?;
-            pool.mk_cmpeq(sa, sb, alloc)
+            pool.mk_cmpeq(sa, sb)
         }
         IrOp::Select { cond, then_val, else_val } => {
             let sc = lookup_val(env, cond)?;
             let st = lookup_val(env, then_val)?;
             let se = lookup_val(env, else_val)?;
-            pool.mk_select(sc, st, se, alloc)
+            pool.mk_select(sc, st, se)
         }
         IrOp::AssumeNonZero(v) => {
             let sv = lookup_val(env, v)?;
             match pool.as_const(sv) {
                 Some(0) => {
-                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb }, alloc)?;
+                    push_ub(ubs, GuardedUb { guard: active_guard, pred: UbPred::AlwaysUb })?;
                 }
                 Some(_) => {}
                 None => {
                     push_ub(
                         ubs,
                         GuardedUb { guard: active_guard, pred: UbPred::NonZero(sv) },
-                        alloc,
                     )?;
                 }
             }
@@ -995,21 +967,19 @@ fn ub_implied_by_source(t_ub: GuardedUb, src_ubs: &[GuardedUb]) -> bool {
 /// Validates that `after` refines `before` and returns a BLAKE3-sealed Rule-74
 /// [`ValidatedTransformProof`].
 #[inline]
-pub fn validate_transform<'id, A: Allocator>(
+pub fn validate_transform(
     before: &FuncIr<'_>,
     after: &FuncIr<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<ValidatedTransformProof, TvRejection> {
-    validate_transform_planted(before, after, alloc, NoPlant)
+) -> Result<ValidatedTransformProof, TvRejection> using alloc: Alloc<'_> {
+    validate_transform_planted(before, after, NoPlant)
 }
 
 /// Translation validation with planted-bug seam for `blaze-sim` controls.
-pub fn validate_transform_planted<'id, A: Allocator>(
+pub fn validate_transform_planted(
     before: &FuncIr<'_>,
     after: &FuncIr<'_>,
-    alloc: &BrandedAlloc<'id, A>,
     plant: impl Planted<FormalPlant>,
-) -> Result<ValidatedTransformProof, TvRejection> {
+) -> Result<ValidatedTransformProof, TvRejection> using alloc: Alloc<'_> {
     if before.param_count != after.param_count {
         return Err(TvRejection::ArityMismatch {
             before: before.param_count,
@@ -1017,35 +987,25 @@ pub fn validate_transform_planted<'id, A: Allocator>(
         });
     }
 
-    let mut pool = LinearGuard::new(SymPool::new(), move |p: SymPool<'id>| p.free(alloc));
+    let mut pool = LinearGuard::new(SymPool::new(), move |p: SymPool| p.nodes.drop_with(alloc));
 
     let mut src_env = LinearGuard::new(
-        alloc_vec(alloc, before.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
-        move |v: UnmanagedVec<'id, Option<SymId>>| v.free(alloc),
+        CompactVec::try_from_elem(None, before.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
+        move |v: CompactVec<Option<SymId>>| v.drop_with(alloc),
     );
-    let mut i = 0usize;
-    while i < before.insts.len() {
-        src_env.try_push(alloc, None).map_err(|_| TvRejection::AllocFailure)?;
-        i += 1;
-    }
 
     let mut dst_env = LinearGuard::new(
-        alloc_vec(alloc, after.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
-        move |v: UnmanagedVec<'id, Option<SymId>>| v.free(alloc),
+        CompactVec::try_from_elem(None, after.insts.len()).map_err(|_| TvRejection::AllocFailure)?,
+        move |v: CompactVec<Option<SymId>>| v.drop_with(alloc),
     );
-    let mut j = 0usize;
-    while j < after.insts.len() {
-        dst_env.try_push(alloc, None).map_err(|_| TvRejection::AllocFailure)?;
-        j += 1;
-    }
 
     let mut src_ubs = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, GuardedUb>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<GuardedUb>| v.drop_with(alloc),
     );
     let mut dst_ubs = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, GuardedUb>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<GuardedUb>| v.drop_with(alloc),
     );
 
     let src_ret = lower_cfg(
@@ -1056,7 +1016,6 @@ pub fn validate_transform_planted<'id, A: Allocator>(
         &mut src_env,
         &mut pool,
         &mut src_ubs,
-        alloc,
     )?;
     let dst_ret = lower_cfg(
         after,
@@ -1066,7 +1025,6 @@ pub fn validate_transform_planted<'id, A: Allocator>(
         &mut dst_env,
         &mut pool,
         &mut dst_ubs,
-        alloc,
     )?;
 
     // If source unconditionally hits UB, target may refine it to anything!
@@ -1097,25 +1055,17 @@ pub fn validate_transform_planted<'id, A: Allocator>(
 
 /// Concrete interpreter for [`FuncIr`] over concrete `args` (useful for differential testing and
 /// validating planted-bug counterexamples).
-pub fn eval_ir<'id, A: Allocator>(
+pub fn eval_ir(
     ir: &FuncIr<'_>,
     args: &[i64],
-    alloc: &BrandedAlloc<'id, A>,
-) -> EvalOutcome {
+) -> EvalOutcome using alloc: Alloc<'_> {
     if args.len() != usize::from(ir.param_count) {
         return EvalOutcome::Invalid;
     }
-    let Ok(vec) = alloc_vec(alloc, ir.insts.len()) else {
+    let Ok(vec) = CompactVec::try_from_elem(None, ir.insts.len()) else {
         return EvalOutcome::Invalid;
     };
-    let mut vals = LinearGuard::new(vec, move |v: UnmanagedVec<'id, Option<i64>>| v.free(alloc));
-    let mut i = 0usize;
-    while i < ir.insts.len() {
-        if vals.try_push(alloc, None).is_err() {
-            return EvalOutcome::Invalid;
-        }
-        i += 1;
-    }
+    let mut vals = LinearGuard::new(vec, move |v: CompactVec<Option<i64>>| v.drop_with(alloc));
 
     let mut cur_bb = ir.entry;
     let mut steps = 0u16;

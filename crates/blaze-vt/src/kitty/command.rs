@@ -6,9 +6,9 @@
 //! value longer than 11 bytes, is skipped up to the next `,`. The last of two equal keys wins. The
 //! payload is base64, decoded on [`Parser::complete`] as simdutf's loose decoder does.
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
-use super::Wire;
+use super::{Payload, Wire};
 use super::num::{IntError, parse_i32, parse_u32};
 
 /// The most bytes a key or a value may have before it is skipped (`kv_temp: [11]u8`).
@@ -81,7 +81,7 @@ pub struct Parser<'a> {
     temp: [u8; KV_TEMP],
     temp_len: usize,
     current: u8,
-    data: AVec<'a, u8>,
+    data: Payload<'a>,
     max_bytes: MaxBytes,
     state: State,
 }
@@ -93,7 +93,7 @@ impl<'a> Parser<'a> {
             temp: [0; KV_TEMP],
             temp_len: 0,
             current: 0,
-            data: AVec::new_in(alloc),
+            data: Payload::new(alloc),
             max_bytes,
             state: State::ControlKey,
         }
@@ -135,7 +135,7 @@ impl<'a> Parser<'a> {
                 if self.data.len() >= self.max_bytes.0 {
                     return Err(CommandError::OutOfMemory);
                 }
-                self.data.try_push(c).map_err(|_| CommandError::OutOfMemory)?;
+                self.data.try_extend_from_slice(&[c]).map_err(|_| CommandError::OutOfMemory)?;
             }
         }
         Ok(())
@@ -216,9 +216,9 @@ impl<'a> Parser<'a> {
         };
         // simdutf's loose `base64_to_binary`, as ghostty reads the payload.
         let len = blaze_base64::STANDARD_FORGIVING
-            .decode_in_place(&mut self.data)
+            .decode_in_place(self.data.storage.bytes.as_mut_slice())
             .map_err(|_| CommandError::InvalidData)?;
-        self.data.truncate(len);
+        self.data.storage.bytes.truncate(len);
         Ok(Command { control, quiet, data: self.data })
     }
 }
@@ -228,7 +228,7 @@ impl<'a> Parser<'a> {
 pub struct Command<'a> {
     pub control: Control,
     pub quiet: Quiet,
-    pub data: AVec<'a, u8>,
+    pub data: Payload<'a>,
 }
 
 impl Command<'_> {

@@ -1,8 +1,9 @@
-//! Flat arena-indexed HTML5 DOM tree (`Document<'a>`) with explicit bounds, void-element
+//! Flat arena-indexed HTML5 DOM tree (`Document`) with explicit bounds, void-element
 //! handling, implicit tag closing, attribute queries, alignment extraction, and dark/light
 //! `<picture>` source selection.
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith};
 
 use crate::entities::decode_entities;
 use crate::tokenizer::{Token, Tokenizer};
@@ -326,62 +327,102 @@ impl Tag {
 }
 
 /// Decoded HTML attribute stored in [`Document::attrs`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Attr<'a> {
-    pub name: AString<'a>,
-    pub value: AString<'a>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct Attr {
+    pub name: String,
+    pub value: String,
 }
 
 /// Node payload inside [`Document::nodes`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeKind<'a> {
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub enum NodeKind {
     Document,
     Element {
         tag: Tag,
-        tag_name: AString<'a>,
+        tag_name: String,
         attr_start: u32,
         attr_len: u32,
     },
-    Text(AString<'a>),
+    Text(String),
     Comment,
 }
 
 /// One node in the flat sibling-linked DOM arena.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Node<'a> {
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct Node {
     pub parent: Option<NodeId>,
     pub first_child: Option<NodeId>,
     pub last_child: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
-    pub kind: NodeKind<'a>,
+    pub kind: NodeKind,
 }
 
 /// Resolved media target from `<picture>` or `<img>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PictureChoice<'a> {
-    pub src: AString<'a>,
-    pub alt: AString<'a>,
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub struct PictureChoice {
+    pub src: String,
+    pub alt: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
 
 /// Arena-allocated HTML5 DOM tree.
-#[derive(Clone, Debug)]
-pub struct Document<'a> {
-    pub nodes: AVec<'a, Node<'a>>,
-    pub attrs: AVec<'a, Attr<'a>>,
+#[blaze::linear]
+pub struct Document {
+    pub nodes: Vec<Node>,
+    pub attrs: Vec<Attr>,
     pub truncated: bool,
 }
 
-impl<'a> Document<'a> {
+impl<'a> DropWith<Alloc<'a>> for Attr {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.name.drop_with(alloc);
+        self.value.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for NodeKind {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::Text(text) | Self::Element { tag_name: text, .. } => text.drop_with(alloc),
+            Self::Document | Self::Comment => {}
+        }
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Node {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.kind.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for PictureChoice {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.src.drop_with(alloc);
+        self.alt.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Document {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.nodes.drop_with_alloc_elems(alloc);
+        self.attrs.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl Document {
     /// Look up a node by [`NodeId`].
     #[inline]
-    pub fn node(&self, id: NodeId) -> Option<&Node<'a>> {
+    pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(id.index())
     }
 
     /// Borrow all attributes of element `id`.
-    pub fn element_attrs(&self, id: NodeId) -> &[Attr<'a>] {
+    pub fn element_attrs(&self, id: NodeId) -> &[Attr] {
         let Some(node) = self.node(id) else {
             return &[];
         };
@@ -446,7 +487,7 @@ impl<'a> Document<'a> {
 
     /// Resolve a `<picture>` element for `scheme`, selecting a matching `<source media="..." srcset="...">`
     /// over the fallback `<img>` child while preserving `alt`, `width`, and `height`.
-    pub fn resolve_picture(&self, picture_id: NodeId, scheme: ColorScheme, alloc: Alloc<'a>) -> Option<PictureChoice<'a>> {
+    pub fn resolve_picture(&self, picture_id: NodeId, scheme: ColorScheme) -> Option<PictureChoice> using alloc: Alloc<'_> {
         let mut matched_src: Option<&str> = None;
         let mut fallback_img: Option<NodeId> = None;
 
@@ -486,30 +527,34 @@ impl<'a> Document<'a> {
         let width = img_id.and_then(|id| self.attr(id, "width")).and_then(parse_px_dim);
         let height = img_id.and_then(|id| self.attr(id, "height")).and_then(parse_px_dim);
         Some(PictureChoice {
-            src: AString::from_str_in(src, alloc),
-            alt: AString::from_str_in(alt, alloc),
+            src: String::from_str(src),
+            alt: String::from_str(alt),
             width,
             height,
         })
     }
 
     /// Resolve a standalone `<img>` element into [`PictureChoice`].
-    pub fn resolve_img(&self, img_id: NodeId, alloc: Alloc<'a>) -> Option<PictureChoice<'a>> {
+    pub fn resolve_img(&self, img_id: NodeId) -> Option<PictureChoice> using alloc: Alloc<'_> {
         let src = self.attr(img_id, "src").unwrap_or("");
         let alt = self.attr(img_id, "alt").unwrap_or("");
         if src.is_empty() && alt.is_empty() {
             return None;
         }
         Some(PictureChoice {
-            src: AString::from_str_in(src, alloc),
-            alt: AString::from_str_in(alt, alloc),
+            src: String::from_str(src),
+            alt: String::from_str(alt),
             width: self.attr(img_id, "width").and_then(parse_px_dim),
             height: self.attr(img_id, "height").and_then(parse_px_dim),
         })
     }
 
-    fn append_node(&mut self, parent: NodeId, kind: NodeKind<'a>) -> Option<NodeId> {
-        let next_idx = u32::try_from(self.nodes.len()).ok()?;
+    fn append_node(&mut self, parent: NodeId, #[blaze::consumes] kind: NodeKind) -> Option<NodeId> using alloc: Alloc<'_> {
+        let Ok(next_idx) = u32::try_from(self.nodes.len()) else {
+            kind.drop_with(alloc);
+            self.truncated = true;
+            return None;
+        };
         let new_id = NodeId(next_idx);
         self.nodes.push(Node {
             parent: Some(parent),
@@ -520,13 +565,13 @@ impl<'a> Document<'a> {
         });
         let prev_last = self.nodes.get(parent.index()).and_then(|p| p.last_child);
         if let Some(prev_id) = prev_last {
-            if let Some(prev) = self.nodes.get_mut(prev_id.index()) {
+            if let Some(prev) = self.nodes.get_mut_at(prev_id.index()) {
                 prev.next_sibling = Some(new_id);
             }
-            if let Some(p) = self.nodes.get_mut(parent.index()) {
+            if let Some(p) = self.nodes.get_mut_at(parent.index()) {
                 p.last_child = Some(new_id);
             }
-        } else if let Some(p) = self.nodes.get_mut(parent.index()) {
+        } else if let Some(p) = self.nodes.get_mut_at(parent.index()) {
             p.first_child = Some(new_id);
             p.last_child = Some(new_id);
         }
@@ -534,9 +579,9 @@ impl<'a> Document<'a> {
     }
 }
 
-/// Parse an HTML5 document or fragment into an arena [`Document<'a>`] using `alloc`.
-pub fn parse_html<'a>(src: &str, limits: HtmlLimits, alloc: Alloc<'a>) -> Document<'a> {
-    let mut nodes = AVec::new_in(alloc);
+/// Parse an HTML5 document or fragment into an arena [`Document`] using `alloc`.
+pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<'_> {
+    let mut nodes = Vec::new();
     nodes.push(Node {
         parent: None,
         first_child: None,
@@ -544,13 +589,14 @@ pub fn parse_html<'a>(src: &str, limits: HtmlLimits, alloc: Alloc<'a>) -> Docume
         next_sibling: None,
         kind: NodeKind::Document,
     });
-    let mut doc = Document { nodes, attrs: AVec::new_in(alloc), truncated: false };
-    let mut open: AVec<'a, (NodeId, Tag)> = AVec::new_in(alloc);
+    let mut doc = Document { nodes, attrs: Vec::new(), truncated: false };
+    let mut open: Vec<(NodeId, Tag)> = Vec::new();
     open.push((NodeId::ROOT, Tag::Html));
 
     let mut tok = Tokenizer::new(src);
-    while let Some(token) = tok.next_token(limits.max_attrs_per_tag, alloc) {
+    while let Some(token) = tok.next_token(limits.max_attrs_per_tag) {
         if doc.nodes.len() >= limits.max_nodes {
+            token.drop_with(alloc);
             doc.truncated = true;
             break;
         }
@@ -560,7 +606,7 @@ pub fn parse_html<'a>(src: &str, limits: HtmlLimits, alloc: Alloc<'a>) -> Docume
                 if raw.is_empty() {
                     continue;
                 }
-                let decoded = decode_entities(raw, alloc);
+                let decoded = decode_entities(raw);
                 let parent = open.last().map_or(NodeId::ROOT, |&(id, _)| id);
                 let _ = doc.append_node(parent, NodeKind::Text(decoded));
             }
@@ -571,15 +617,16 @@ pub fn parse_html<'a>(src: &str, limits: HtmlLimits, alloc: Alloc<'a>) -> Docume
                 let attr_start = u32::try_from(doc.attrs.len()).unwrap_or(u32::MAX);
                 let mut attr_count: u32 = 0;
                 for raw_attr in attrs.iter() {
-                    let mut lname = AString::with_capacity_in(raw_attr.name.len(), alloc);
+                    let mut lname = String::with_capacity(raw_attr.name.len());
                     for ch in raw_attr.name.chars() {
                         lname.push(ch.to_ascii_lowercase());
                     }
-                    let val = decode_entities(raw_attr.value, alloc);
+                    let val = decode_entities(raw_attr.value);
                     doc.attrs.push(Attr { name: lname, value: val });
                     attr_count = attr_count.saturating_add(1);
                 }
-                let mut tag_name = AString::with_capacity_in(name.len(), alloc);
+                attrs.drop_with(alloc);
+                let mut tag_name = String::with_capacity(name.len());
                 for ch in name.chars() {
                     tag_name.push(ch.to_ascii_lowercase());
                 }
@@ -630,10 +677,11 @@ pub fn parse_html<'a>(src: &str, limits: HtmlLimits, alloc: Alloc<'a>) -> Docume
         }
     }
 
+    open.drop_with(alloc);
     doc
 }
 
-fn apply_implicit_closes(open: &mut AVec<'_, (NodeId, Tag)>, incoming: Tag) {
+fn apply_implicit_closes(open: &mut Vec<(NodeId, Tag)>, incoming: Tag) {
     if incoming.closes_p()
         && let Some(&(_, Tag::P)) = open.last()
     {

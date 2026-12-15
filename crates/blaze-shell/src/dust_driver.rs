@@ -118,12 +118,13 @@ pub fn request_dir_size(dir_path: &Path) -> Option<DustProgress> {
 fn run_dust_scan(root: &Path, dir_mtime_ns: u128) {
     let alloc = Alloc::global();
     let root_str = root.to_string_lossy();
-    let mut machine = DustMachine::new_in(&root_str, DustLimits::INTERACTIVE, alloc);
+    let mut machine = with alloc = alloc { DustMachine::new_in(&root_str, DustLimits::INTERACTIVE) };
     let mut last_publish = Instant::now();
     let mut dirs_since_publish = 0u32;
 
     loop {
-        let next_path: Option<PathBuf> = match machine.next_need() {
+        let need = with alloc = alloc { machine.next_need() };
+        let next_path: Option<PathBuf> = match need {
             DustNeed::ReadDir { path, .. } => Some(PathBuf::from(path)),
             DustNeed::Done(_) => None,
         };
@@ -162,19 +163,21 @@ fn run_dust_scan(root: &Path, dir_mtime_ns: u128) {
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
-                if !machine.feed_entry(DirEntryMeta {
+                let entry = DirEntryMeta {
                     name: &name,
                     kind,
                     bytes,
                     inode,
                     nlink,
                     mtime_ns,
-                }) {
+                };
+                let keep_scanning = with alloc = alloc { machine.feed_entry(entry) };
+                if !keep_scanning {
                     break;
                 }
             }
         }
-        machine.finish_dir();
+        with alloc = alloc { machine.finish_dir(); }
 
         dirs_since_publish += 1;
         if dirs_since_publish >= 24 || last_publish.elapsed() >= Duration::from_millis(25) {
@@ -205,6 +208,5 @@ fn publish_progress(root: &Path, dir_mtime_ns: u128, progress: DustProgress) {
 
 /// Format a byte count compactly in IEC binary units (`8 B`, `44.9 KiB`, `43.9 MiB`, `2.1 GiB`).
 pub fn format_bytes_compact(bytes: u64) -> String {
-    let alloc = Alloc::global();
-    blaze_dust::format_iec_bytes_in(bytes, alloc).as_str().to_owned()
+    with alloc = Alloc::global() { blaze_dust::format_iec_bytes_in(bytes).as_str().to_owned() }
 }

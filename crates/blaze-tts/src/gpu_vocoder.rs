@@ -19,8 +19,6 @@
 //!   deterministic CPU reference executor (`run_vocoder_cpu_reference`) so tests prove exact
 //!   GPU-dispatch ↔ CPU-reference parity with zero hardware driver flakiness.
 
-use core::alloc::Allocator;
-
 use blaze_gpu_emit::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy, RegionKind,
     ScalarTy, UnaryOp, Uniformity,
@@ -31,7 +29,8 @@ use blaze_gpu_emit::{
     verify_module, verify_safe_gpu_air,
 };
 use blaze_own::{
-    BrandedAlloc, DropWith, LinearGuard, UnmanagedString, UnmanagedVec,
+    Alloc, DropWith, LinearGuard,
+    cap::{CompactVec, String},
     pod::{bytes_of, try_pod_read_unaligned},
 };
 use bstd::{
@@ -414,49 +413,48 @@ pub struct VocoderKernelBundle {
 impl VocoderKernelBundle {
     /// Builds all 5 vocoder GPU compute kernels in Stage A AIR and verifies them via
     /// `blaze-gpu-emit`, returning sealed `bstd::gpu::SafeKernelRef` tokens with `AirGpuSafetyCert` digests.
-    pub fn compile_and_verify<'id, A: Allocator>(
-        alloc: &BrandedAlloc<'id, A>,
+    pub fn compile_and_verify(
         max_gpu_fuel: u32,
-    ) -> Result<Self, TtsError> {
-        let conv1d = compile_stage_kernel(VocoderStage::Conv1D, alloc, max_gpu_fuel)?;
-        let layer_norm = compile_stage_kernel(VocoderStage::LayerNorm, alloc, max_gpu_fuel)?;
-        let gelu = compile_stage_kernel(VocoderStage::Gelu, alloc, max_gpu_fuel)?;
+    ) -> Result<Self, TtsError> using alloc: Alloc<'_> {
+        let conv1d = compile_stage_kernel(VocoderStage::Conv1D, max_gpu_fuel)?;
+        let layer_norm = compile_stage_kernel(VocoderStage::LayerNorm, max_gpu_fuel)?;
+        let gelu = compile_stage_kernel(VocoderStage::Gelu, max_gpu_fuel)?;
         let harmonic_osc =
-            compile_stage_kernel(VocoderStage::HarmonicOscillatorBank, alloc, max_gpu_fuel)?;
-        let istft = compile_stage_kernel(VocoderStage::OverlapAddIstft, alloc, max_gpu_fuel)?;
+            compile_stage_kernel(VocoderStage::HarmonicOscillatorBank, max_gpu_fuel)?;
+        let istft = compile_stage_kernel(VocoderStage::OverlapAddIstft, max_gpu_fuel)?;
         Ok(Self { conv1d, layer_norm, gelu, harmonic_osc, istft })
     }
 }
 
 /// Emitted structured WGSL & MSL shader source for a verified vocoder stage (zero Relooper).
-pub struct EmittedStageShaders<'id> {
+#[blaze::linear]
+pub struct EmittedStageShaders {
     pub stage: VocoderStage,
     pub safety_cert: AirGpuSafetyCert,
-    pub wgsl: UnmanagedString<'id>,
-    pub msl: UnmanagedString<'id>,
+    pub wgsl: String,
+    pub msl: String,
 }
 
-impl<'id> EmittedStageShaders<'id> {
+impl EmittedStageShaders {
     /// Releases shader source buffers back into `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.wgsl.free(alloc);
-        self.msl.free(alloc);
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.wgsl.free();
+        self.msl.free();
     }
 }
 
-impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EmittedStageShaders<'id> {
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+impl<'a> DropWith<Alloc<'a>> for EmittedStageShaders {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
 /// Builds a structured Stage A RVSDG [`AirGpuModule`] compute kernel modeling `stage`'s device buffer
 /// bindings, the first word of the uniform block, thread invocation ID, and a bounded `NodeKind::For`
 /// accumulation loop (`static_iters`).
-fn build_stage_air<'id, A: Allocator>(
-    stage: VocoderStage,
-    alloc: &BrandedAlloc<'id, A>,
-) -> AirGpuModule<'id> {
+fn build_stage_air(stage: VocoderStage) -> AirGpuModule using alloc: Alloc<'_> {
     let (num_bufs, static_iters) = match stage {
         VocoderStage::Conv1D | VocoderStage::LayerNorm => (4, 8),
         VocoderStage::Gelu => (3, 1),
@@ -472,7 +470,7 @@ fn build_stage_air<'id, A: Allocator>(
     // Both shader ABIs can bind a fixed-size uniform. Every stage uses only its first u32.
     param_specs[num_bufs] = (AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE);
     param_specs[num_bufs + 1] = (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE);
-    let root = m.create_region(alloc, RegionKind::FuncRoot, &param_specs[..num_bufs + 2]);
+    let root = m.create_region(RegionKind::FuncRoot, &param_specs[..num_bufs + 2]);
     let params = m.region_params(root);
     let p_in = params[0];
     let p_out = params[num_bufs - 1];
@@ -480,7 +478,6 @@ fn build_stage_air<'id, A: Allocator>(
     let s0 = params[num_bufs + 1];
 
     let gid = m.push_node(
-        alloc,
         NodeKind::GpuThreadId { axis: 0 },
         EffectMask::PURE,
         Uniformity::Divergent,
@@ -488,7 +485,6 @@ fn build_stage_air<'id, A: Allocator>(
         &[(AirGpuTy::U32, Uniformity::Divergent, EffectMask::PURE)],
     );
     let c0 = m.push_node(
-        alloc,
         NodeKind::ConstU32(0),
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -496,7 +492,6 @@ fn build_stage_air<'id, A: Allocator>(
         &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
     );
     let c1 = m.push_node(
-        alloc,
         NodeKind::ConstU32(1),
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -504,7 +499,6 @@ fn build_stage_air<'id, A: Allocator>(
         &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
     );
     let c_bound = m.push_node(
-        alloc,
         NodeKind::ConstU32(static_iters),
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -513,7 +507,6 @@ fn build_stage_air<'id, A: Allocator>(
     );
     let step_bits = (0.125_f32 * f32::from(stage_tag(stage) + 1)).to_bits();
     let step_scale = m.push_node(
-        alloc,
         NodeKind::ConstF32(step_bits),
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -522,7 +515,6 @@ fn build_stage_air<'id, A: Allocator>(
     );
 
     let uniform_as_float = m.push_node(
-        alloc,
         NodeKind::Unary { op: UnaryOp::Cast(ScalarTy::F32), arg: p_uniform },
         EffectMask::PURE,
         Uniformity::Uniform,
@@ -532,7 +524,6 @@ fn build_stage_air<'id, A: Allocator>(
     let u0 = m.node_outputs(uniform_as_float)[0];
 
     let ld_x = m.push_node(
-        alloc,
         NodeKind::Load { buf: p_in, idx: m.node_outputs(gid)[0], state: s0 },
         EffectMask::READ_MEM,
         Uniformity::Divergent,
@@ -546,7 +537,6 @@ fn build_stage_air<'id, A: Allocator>(
     let s2 = m.node_outputs(ld_x)[1];
 
     let init = m.push_node(
-        alloc,
         NodeKind::Binary { op: BinaryOp::Add, lhs: x0, rhs: u0 },
         EffectMask::PURE,
         Uniformity::Divergent,
@@ -555,7 +545,6 @@ fn build_stage_air<'id, A: Allocator>(
     );
 
     let loop_body = m.create_region(
-        alloc,
         RegionKind::ForBody,
         &[
             (AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE),
@@ -564,18 +553,16 @@ fn build_stage_air<'id, A: Allocator>(
     );
     let acc_in = m.region_params(loop_body)[1];
     let acc_next = m.push_node(
-        alloc,
         NodeKind::Binary { op: BinaryOp::Add, lhs: acc_in, rhs: m.node_outputs(step_scale)[0] },
         EffectMask::PURE,
         Uniformity::Divergent,
         NumericPolicy::STRICT,
         &[(AirGpuTy::F32, Uniformity::Divergent, EffectMask::PURE)],
     );
-    m.seal_region(alloc, loop_body, &[acc_next], &[m.node_outputs(acc_next)[0]]);
+    m.seal_region(loop_body, &[acc_next], &[m.node_outputs(acc_next)[0]]);
 
-    let for_inits = m.push_val_list(alloc, &[m.node_outputs(init)[0]]);
+    let for_inits = m.push_val_list(&[m.node_outputs(init)[0]]);
     let for_node = m.push_node(
-        alloc,
         NodeKind::For {
             start: m.node_outputs(c0)[0],
             end: m.node_outputs(c_bound)[0],
@@ -591,7 +578,6 @@ fn build_stage_air<'id, A: Allocator>(
     );
 
     let store_node = m.push_node(
-        alloc,
         NodeKind::Store {
             buf: p_out,
             idx: m.node_outputs(gid)[0],
@@ -606,12 +592,11 @@ fn build_stage_air<'id, A: Allocator>(
     let s3 = m.node_outputs(store_node)[0];
 
     m.seal_region(
-        alloc,
         root,
         &[gid, c0, c1, c_bound, step_scale, uniform_as_float, ld_x, init, for_node, store_node],
         &[s3],
     );
-    m.push_func(alloc, stage.entry_name(), root, true, stage.workgroup_size());
+    m.push_func(stage.entry_name(), root, true, stage.workgroup_size());
     m
 }
 
@@ -625,16 +610,15 @@ const fn stage_tag(stage: VocoderStage) -> u8 {
     }
 }
 
-fn compile_stage_kernel<'id, A: Allocator>(
+fn compile_stage_kernel(
     stage: VocoderStage,
-    alloc: &BrandedAlloc<'id, A>,
     max_gpu_fuel: u32,
-) -> Result<VerifiedStageKernel, TtsError> {
-    let module = LinearGuard::new(build_stage_air(stage, alloc), |m| m.free(alloc));
-    let verified = verify_module(&module, alloc)
+) -> Result<VerifiedStageKernel, TtsError> using alloc: Alloc<'_> {
+    let module = LinearGuard::new(build_stage_air(stage), |m| m.drop_with(alloc));
+    let verified = verify_module(&module)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
     let policy = GpuSafetyPolicy { loop_fuel: max_gpu_fuel, ..GpuSafetyPolicy::default() };
-    let safe = verify_safe_gpu_air(&module, &verified, 0, policy, alloc)
+    let safe = verify_safe_gpu_air(&module, &verified, 0, policy)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
     let safety_cert = *safe.cert();
 
@@ -654,16 +638,15 @@ fn compile_stage_kernel<'id, A: Allocator>(
 
 /// Emits real structured WGSL and MSL shaders for `stage` directly from Stage A AIR via
 /// `blaze-gpu-emit` (`verify_module` + `verify_safe_gpu_air` + `emit_wgsl` + `emit_msl`, zero Relooper).
-pub fn emit_verified_stage_shaders<'id, A: Allocator>(
+pub fn emit_verified_stage_shaders(
     stage: VocoderStage,
-    alloc: &BrandedAlloc<'id, A>,
     max_gpu_fuel: u32,
-) -> Result<EmittedStageShaders<'id>, TtsError> {
-    let module = LinearGuard::new(build_stage_air(stage, alloc), |m| m.free(alloc));
-    let verified = verify_module(&module, alloc)
+) -> Result<EmittedStageShaders, TtsError> using alloc: Alloc<'_> {
+    let module = LinearGuard::new(build_stage_air(stage), |m| m.drop_with(alloc));
+    let verified = verify_module(&module)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
     let policy = GpuSafetyPolicy { loop_fuel: max_gpu_fuel, ..GpuSafetyPolicy::default() };
-    let safe = verify_safe_gpu_air(&module, &verified, 0, policy, alloc)
+    let safe = verify_safe_gpu_air(&module, &verified, 0, policy)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
     let safety_cert = *safe.cert();
     let wg = stage.workgroup_size();
@@ -672,18 +655,17 @@ pub fn emit_verified_stage_shaders<'id, A: Allocator>(
         .with_workgroup_size(wg[0], wg[1], wg[2])
         .with_loop_fuel(safety_cert.loop_fuel);
 
-    let wgsl = emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts, alloc)
+    let wgsl = emit_wgsl(&module, safe.verified(), safe.func_idx(), emit_opts)
         .map_err(|_| TtsError::KernelVerificationFailed { stage: stage.entry_name() })?;
     let msl = match emit_msl(
         &module,
         safe.verified(),
         safe.func_idx(),
         emit_opts.with_msl_version(MslTargetVersion::V3_2),
-        alloc,
     ) {
         Ok(s) => s,
         Err(_) => {
-            wgsl.free(alloc);
+            wgsl.free();
             return Err(TtsError::KernelVerificationFailed { stage: stage.entry_name() });
         }
     };
@@ -760,22 +742,22 @@ impl VocoderConfig {
 
 /// Zero-stored-allocator typed table of quantized neural TTS vocoder weights.
 #[derive(Debug)]
-pub struct QuantizedWeightTable<'id> {
+#[blaze::linear]
+pub struct QuantizedWeightTable {
     pub config: VocoderConfig,
-    pub tensors: UnmanagedVec<'id, TensorDesc>,
-    pub payload: UnmanagedVec<'id, u8>,
+    pub tensors: CompactVec<TensorDesc>,
+    pub payload: CompactVec<u8>,
     pub blake3_digest: [u8; 32],
 }
 
-impl<'id> QuantizedWeightTable<'id> {
+impl QuantizedWeightTable {
     /// Builds a deterministic quantized (`Int8PerChannel` + `Fp32` norms/biases) neural vocoder
     /// weight table matching `config`, compatible with Kokoro / VITS / Piper tensor layouts.
-    pub fn build_deterministic<A: Allocator>(
+    pub fn build_deterministic(
         config: VocoderConfig,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<Self, TtsError> {
-        let mut tensors = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
-        let mut payload = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
+    ) -> Result<Self, TtsError> using alloc: Alloc<'_> {
+        let mut tensors = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
+        let mut payload = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
 
         let in_c = u32_to_usize(config.in_channels).ok_or(TtsError::InvalidVocoderConfig)?;
         let hid_c = u32_to_usize(config.hidden_channels).ok_or(TtsError::InvalidVocoderConfig)?;
@@ -800,90 +782,78 @@ impl<'id> QuantizedWeightTable<'id> {
                     let q_i32 = (diag + i32::from(crate::num::f32_to_i16_pcm(wave * 0.001_2)))
                         .clamp(-120, 120);
                     let q_i8 = i8::try_from(q_i32).unwrap_or(0);
-                    payload.push(alloc, q_i8.to_le_bytes()[0]);
+                    payload.push(q_i8.to_le_bytes()[0]);
                     idx_seq = idx_seq.wrapping_add(1);
                 }
             }
         }
-        tensors.push(
-            alloc,
-            TensorDesc {
-                name: "conv1d.weight",
-                offset_bytes: conv_w_off,
-                byte_len: usize_to_u32(conv_w_elems).ok_or(TtsError::InvalidVocoderConfig)?,
-                elem_count: usize_to_u32(conv_w_elems).ok_or(TtsError::InvalidVocoderConfig)?,
-                shape: [config.hidden_channels, config.in_channels, config.kernel_size, 1],
-                quant: QuantFormat::Int8PerChannel,
-                scale: 1.0 / 64.0,
-                zero_point: 0,
-            },
-        );
+        tensors.push(TensorDesc {
+            name: "conv1d.weight",
+            offset_bytes: conv_w_off,
+            byte_len: usize_to_u32(conv_w_elems).ok_or(TtsError::InvalidVocoderConfig)?,
+            elem_count: usize_to_u32(conv_w_elems).ok_or(TtsError::InvalidVocoderConfig)?,
+            shape: [config.hidden_channels, config.in_channels, config.kernel_size, 1],
+            quant: QuantFormat::Int8PerChannel,
+            scale: 1.0 / 64.0,
+            zero_point: 0,
+        });
 
         // 2. Conv1D bias: [hidden_channels] (Fp32).
         let conv_b_off = usize_to_u32(payload.len()).ok_or(TtsError::InvalidVocoderConfig)?;
         for oc in 0..hid_c {
             let b = 0.02 * cosf(usize_to_f32(oc) * 0.9);
             for &byte in &b.to_le_bytes() {
-                payload.push(alloc, byte);
+                payload.push(byte);
             }
         }
-        tensors.push(
-            alloc,
-            TensorDesc {
-                name: "conv1d.bias",
-                offset_bytes: conv_b_off,
-                byte_len: config.hidden_channels.saturating_mul(4),
-                elem_count: config.hidden_channels,
-                shape: [config.hidden_channels, 1, 1, 1],
-                quant: QuantFormat::Fp32,
-                scale: 1.0,
-                zero_point: 0,
-            },
-        );
+        tensors.push(TensorDesc {
+            name: "conv1d.bias",
+            offset_bytes: conv_b_off,
+            byte_len: config.hidden_channels.saturating_mul(4),
+            elem_count: config.hidden_channels,
+            shape: [config.hidden_channels, 1, 1, 1],
+            quant: QuantFormat::Fp32,
+            scale: 1.0,
+            zero_point: 0,
+        });
 
         // 3. LayerNorm gamma: [hidden_channels] (Fp32).
         let ln_g_off = usize_to_u32(payload.len()).ok_or(TtsError::InvalidVocoderConfig)?;
         for oc in 0..hid_c {
             let g = 1.0 + 0.05 * sinf(usize_to_f32(oc));
             for &byte in &g.to_le_bytes() {
-                payload.push(alloc, byte);
+                payload.push(byte);
             }
         }
-        tensors.push(
-            alloc,
-            TensorDesc {
-                name: "layernorm.gamma",
-                offset_bytes: ln_g_off,
-                byte_len: config.hidden_channels.saturating_mul(4),
-                elem_count: config.hidden_channels,
-                shape: [config.hidden_channels, 1, 1, 1],
-                quant: QuantFormat::Fp32,
-                scale: 1.0,
-                zero_point: 0,
-            },
-        );
+        tensors.push(TensorDesc {
+            name: "layernorm.gamma",
+            offset_bytes: ln_g_off,
+            byte_len: config.hidden_channels.saturating_mul(4),
+            elem_count: config.hidden_channels,
+            shape: [config.hidden_channels, 1, 1, 1],
+            quant: QuantFormat::Fp32,
+            scale: 1.0,
+            zero_point: 0,
+        });
 
         // 4. LayerNorm beta: [hidden_channels] (Fp32).
         let ln_b_off = usize_to_u32(payload.len()).ok_or(TtsError::InvalidVocoderConfig)?;
         for oc in 0..hid_c {
             let beta = 0.01 * cosf(usize_to_f32(oc));
             for &byte in &beta.to_le_bytes() {
-                payload.push(alloc, byte);
+                payload.push(byte);
             }
         }
-        tensors.push(
-            alloc,
-            TensorDesc {
-                name: "layernorm.beta",
-                offset_bytes: ln_b_off,
-                byte_len: config.hidden_channels.saturating_mul(4),
-                elem_count: config.hidden_channels,
-                shape: [config.hidden_channels, 1, 1, 1],
-                quant: QuantFormat::Fp32,
-                scale: 1.0,
-                zero_point: 0,
-            },
-        );
+        tensors.push(TensorDesc {
+            name: "layernorm.beta",
+            offset_bytes: ln_b_off,
+            byte_len: config.hidden_channels.saturating_mul(4),
+            elem_count: config.hidden_channels,
+            shape: [config.hidden_channels, 1, 1, 1],
+            quant: QuantFormat::Fp32,
+            scale: 1.0,
+            zero_point: 0,
+        });
 
         // Compute deterministic BLAKE3 digest covering config + metadata + payload bytes.
         let mut h = Blake3::new();
@@ -914,12 +884,11 @@ impl<'id> QuantizedWeightTable<'id> {
         None
     }
 
-    /// Dequantizes tensor `name` into a freshly allocated `UnmanagedVec<'id, f32>`.
-    pub fn dequantize_tensor<A: Allocator>(
+    /// Dequantizes tensor `name` into a freshly allocated `CompactVec<f32>`.
+    pub fn dequantize_tensor(
         &self,
         name: &'static str,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<UnmanagedVec<'id, f32>, TtsError> {
+    ) -> Result<CompactVec<f32>, TtsError> using alloc: Alloc<'_> {
         let desc = self.find(name).ok_or(TtsError::MissingTensor { name })?;
         let off = u32_to_usize(desc.offset_bytes).ok_or(TtsError::InvalidVocoderConfig)?;
         let blen = u32_to_usize(desc.byte_len).ok_or(TtsError::InvalidVocoderConfig)?;
@@ -927,8 +896,7 @@ impl<'id> QuantizedWeightTable<'id> {
         let end = off.checked_add(blen).ok_or(TtsError::InvalidVocoderConfig)?;
         let raw = self.payload.as_slice().get(off..end).ok_or(TtsError::InvalidVocoderConfig)?;
 
-        let mut out = LinearGuard::new(UnmanagedVec::new(), |v| v.free(alloc));
-        out.reserve(alloc, count);
+        let mut out = LinearGuard::new(CompactVec::with_capacity(count), |v| v.drop_with(alloc));
         match desc.quant {
             QuantFormat::Int8PerChannel => {
                 if raw.len() < count {
@@ -937,7 +905,7 @@ impl<'id> QuantizedWeightTable<'id> {
                 for &b in &raw[..count] {
                     let q = i8::from_le_bytes([b]);
                     let val = i32_to_f32(i32::from(q) - desc.zero_point) * desc.scale;
-                    out.push(alloc, f32_sanitize(val));
+                    out.push(f32_sanitize(val));
                 }
             }
             QuantFormat::Int4Group32 => {
@@ -946,7 +914,7 @@ impl<'id> QuantizedWeightTable<'id> {
                     let nib = if i % 2 == 0 { byte & 0x0F } else { (byte >> 4) & 0x0F };
                     let signed = if nib >= 8 { i32::from(nib) - 16 } else { i32::from(nib) };
                     let val = i32_to_f32(signed - desc.zero_point) * desc.scale;
-                    out.push(alloc, f32_sanitize(val));
+                    out.push(f32_sanitize(val));
                 }
             }
             QuantFormat::Fp32 => {
@@ -955,7 +923,7 @@ impl<'id> QuantizedWeightTable<'id> {
                     let chunk = raw.get(pos..pos + 4).ok_or(TtsError::InvalidVocoderConfig)?;
                     let val = try_pod_read_unaligned::<f32>(chunk)
                         .map_err(|_| TtsError::InvalidVocoderConfig)?;
-                    out.push(alloc, f32_sanitize(val));
+                    out.push(f32_sanitize(val));
                 }
             }
         }
@@ -963,15 +931,17 @@ impl<'id> QuantizedWeightTable<'id> {
     }
 
     /// Releases all weight buffers back into `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.tensors.free(alloc);
-        self.payload.free(alloc);
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.tensors.free();
+        self.payload.free();
     }
 }
 
-impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for QuantizedWeightTable<'id> {
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+impl<'a> DropWith<Alloc<'a>> for QuantizedWeightTable {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
@@ -1681,9 +1651,10 @@ impl Handler<GpuDispatchNeed> for VocoderComputeBackend {
 
 /// Result of running the 5-stage neural TTS vocoder through `bstd::gpu`.
 #[derive(Debug)]
-pub struct VocoderGpuResult<'id> {
+#[blaze::linear]
+pub struct VocoderGpuResult {
     /// Synthesized mono `f32` audio downloaded from the final `GpuBuf<f32>`.
-    pub samples: UnmanagedVec<'id, f32>,
+    pub samples: CompactVec<f32>,
     /// All 5 validated sans-IO `GpuDispatchNeed` records produced by `DispatchEncoder`.
     pub dispatch_needs: [GpuDispatchNeed; 5],
     /// Deterministic `GpuDispatchOutcome` billing receipts from `GpuSubmission::wait`.
@@ -1694,68 +1665,68 @@ pub struct VocoderGpuResult<'id> {
     pub total_vram_bytes_ms: u64,
 }
 
-impl<'id> VocoderGpuResult<'id> {
+impl VocoderGpuResult {
     /// Releases the output sample buffer back into `alloc`.
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.samples.free(alloc);
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.samples.free();
     }
 }
 
-impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for VocoderGpuResult<'id> {
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+impl<'a> DropWith<Alloc<'a>> for VocoderGpuResult {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
 /// Extracts `VOCODER_IN_CHANNELS` (`8`) normalized acoustic features + `f0_hz` per prosody frame.
-pub fn extract_acoustic_features<'id, A: Allocator>(
+pub fn extract_acoustic_features(
     frames: &[ProsodyFrame],
-    alloc: &BrandedAlloc<'id, A>,
-) -> (UnmanagedVec<'id, f32>, UnmanagedVec<'id, f32>) {
-    let mut feats = UnmanagedVec::new();
-    let mut f0s = UnmanagedVec::new();
-    feats.reserve(alloc, frames.len().saturating_mul(VOCODER_IN_CHANNELS));
-    f0s.reserve(alloc, frames.len());
+) -> (CompactVec<f32>, CompactVec<f32>) using alloc: Alloc<'_> {
+    let mut feats = CompactVec::new();
+    let mut f0s = CompactVec::new();
+    feats.reserve(frames.len().saturating_mul(VOCODER_IN_CHANNELS));
+    f0s.reserve(frames.len());
     for frame in frames {
         let t = formant_target(frame.phoneme).at_progress(frame.progress);
-        feats.push(alloc, t.f1_hz / 1000.0);
-        feats.push(alloc, t.f2_hz / 2500.0);
-        feats.push(alloc, t.f3_hz / 3500.0);
-        feats.push(alloc, frame.f0_hz / 300.0);
-        feats.push(alloc, frame.energy);
-        feats.push(alloc, t.voicing);
-        feats.push(alloc, t.aspiration);
-        feats.push(alloc, t.frication);
-        f0s.push(alloc, frame.f0_hz);
+        feats.push(t.f1_hz / 1000.0);
+        feats.push(t.f2_hz / 2500.0);
+        feats.push(t.f3_hz / 3500.0);
+        feats.push(frame.f0_hz / 300.0);
+        feats.push(frame.energy);
+        feats.push(t.voicing);
+        feats.push(t.aspiration);
+        feats.push(t.frication);
+        f0s.push(frame.f0_hz);
     }
     (feats, f0s)
 }
 
 /// Projects hidden vocoder activations `[seq_len, hidden_channels]` into harmonic amplitudes,
 /// ISTFT log-magnitudes, and ISTFT phases deterministically.
-fn project_vocoder_heads<'id, A: Allocator>(
+fn project_vocoder_heads(
     hidden: &[f32],
     seq_len: usize,
     cfg: VocoderConfig,
-    alloc: &BrandedAlloc<'id, A>,
-) -> (UnmanagedVec<'id, f32>, UnmanagedVec<'id, f32>, UnmanagedVec<'id, f32>) {
+) -> (CompactVec<f32>, CompactVec<f32>, CompactVec<f32>) using alloc: Alloc<'_> {
     let hid_c = u32_to_usize(cfg.hidden_channels).unwrap_or(1);
     let nh = u32_to_usize(cfg.n_harmonics).unwrap_or(1);
     let n_bins = u32_to_usize(cfg.n_bins()).unwrap_or(1);
 
-    let mut harm_amps = UnmanagedVec::new();
-    let mut log_mag = UnmanagedVec::new();
-    let mut phase = UnmanagedVec::new();
-    harm_amps.reserve(alloc, seq_len.saturating_mul(nh));
-    log_mag.reserve(alloc, seq_len.saturating_mul(n_bins));
-    phase.reserve(alloc, seq_len.saturating_mul(n_bins));
+    let mut harm_amps = CompactVec::new();
+    let mut log_mag = CompactVec::new();
+    let mut phase = CompactVec::new();
+    harm_amps.reserve(seq_len.saturating_mul(nh));
+    log_mag.reserve(seq_len.saturating_mul(n_bins));
+    phase.reserve(seq_len.saturating_mul(n_bins));
 
     for t in 0..seq_len {
         let base = t * hid_c;
         for h in 0..nh {
             let v = hidden.get(base + (h % hid_c)).copied().unwrap_or(0.0);
             let amp = f32_clamp(0.5 + 0.45 * tanh_f32(v), 0.0, 1.0);
-            harm_amps.push(alloc, amp);
+            harm_amps.push(amp);
         }
         for k in 0..n_bins {
             let v0 = hidden.get(base + (k % hid_c)).copied().unwrap_or(0.0);
@@ -1763,8 +1734,8 @@ fn project_vocoder_heads<'id, A: Allocator>(
             let rolloff = -0.14 * usize_to_f32(k);
             let lm = f32_clamp(-1.8 + 0.85 * tanh_f32(v0) + rolloff, -6.0, 0.5);
             let ph = PI_F32 * tanh_f32(v1 * 0.75);
-            log_mag.push(alloc, lm);
-            phase.push(alloc, ph);
+            log_mag.push(lm);
+            phase.push(ph);
         }
     }
     (harm_amps, log_mag, phase)
@@ -1777,14 +1748,13 @@ const fn ceil_div_u32(n: u32, d: u32) -> u32 {
 /// Runs the full 5-stage neural TTS vocoder (`Conv1D` -> `LayerNorm` -> `GELU` ->
 /// `HarmonicOscillatorBank` -> `OverlapAddIstft`) using Blaze's REAL `bstd::gpu` capability,
 /// linear `GpuBuf<f32>` VRAM handles, borrow-checked `DispatchEncoder`, and `GpuSubmission::wait`.
-pub fn run_vocoder_gpu<'id, A: Allocator, B: GpuBackend>(
+pub fn run_vocoder_gpu<B: GpuBackend>(
     gpu: &Gpu,
     backend: &B,
     kernels: &VocoderKernelBundle,
-    weights: &QuantizedWeightTable<'id>,
+    weights: &QuantizedWeightTable,
     frames: &[ProsodyFrame],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<VocoderGpuResult<'id>, TtsError> {
+) -> Result<VocoderGpuResult, TtsError> using alloc: Alloc<'_> {
     if frames.is_empty() {
         return Err(TtsError::EmptyInput);
     }
@@ -1803,17 +1773,17 @@ pub fn run_vocoder_gpu<'id, A: Allocator, B: GpuBackend>(
         .and_then(|v| v.checked_add(n_fft_usize))
         .ok_or(TtsError::InvalidVocoderConfig)?;
 
-    let (feats_raw, f0s_raw) = extract_acoustic_features(frames, alloc);
-    let feats = LinearGuard::new(feats_raw, |v| v.free(alloc));
-    let f0s = LinearGuard::new(f0s_raw, |v| v.free(alloc));
+    let (feats_raw, f0s_raw) = extract_acoustic_features(frames);
+    let feats = LinearGuard::new(feats_raw, |v| v.drop_with(alloc));
+    let f0s = LinearGuard::new(f0s_raw, |v| v.drop_with(alloc));
     let conv_w =
-        LinearGuard::new(weights.dequantize_tensor("conv1d.weight", alloc)?, |v| v.free(alloc));
+        LinearGuard::new(weights.dequantize_tensor("conv1d.weight")?, |v| v.drop_with(alloc));
     let conv_b =
-        LinearGuard::new(weights.dequantize_tensor("conv1d.bias", alloc)?, |v| v.free(alloc));
+        LinearGuard::new(weights.dequantize_tensor("conv1d.bias")?, |v| v.drop_with(alloc));
     let ln_gamma =
-        LinearGuard::new(weights.dequantize_tensor("layernorm.gamma", alloc)?, |v| v.free(alloc));
+        LinearGuard::new(weights.dequantize_tensor("layernorm.gamma")?, |v| v.drop_with(alloc));
     let ln_beta =
-        LinearGuard::new(weights.dequantize_tensor("layernorm.beta", alloc)?, |v| v.free(alloc));
+        LinearGuard::new(weights.dequantize_tensor("layernorm.beta")?, |v| v.drop_with(alloc));
 
     // Stage 1: Conv1D on GPU
     let buf_in = LinearGuard::new(
@@ -1951,16 +1921,16 @@ pub fn run_vocoder_gpu<'id, A: Allocator, B: GpuBackend>(
     LinearGuard::dismiss(buf_in).free(gpu, backend).map_err(TtsError::Gpu)?;
 
     // Download hidden activations to feed harmonic & ISTFT heads.
-    let mut hidden_host = LinearGuard::new(alloc_zero_f32(hidden_len, alloc), |v| v.free(alloc));
+    let mut hidden_host = LinearGuard::new(alloc_zero_f32(hidden_len), |v| v.drop_with(alloc));
     buf_gelu_out.download(gpu, backend, hidden_host.as_mut_slice()).map_err(TtsError::Gpu)?;
     LinearGuard::dismiss(buf_gelu_out).free(gpu, backend).map_err(TtsError::Gpu)?;
 
     let (harm_raw, mag_raw, phase_raw) =
-        project_vocoder_heads(hidden_host.as_slice(), seq_usize, cfg, alloc);
+        project_vocoder_heads(hidden_host.as_slice(), seq_usize, cfg);
     drop(hidden_host);
-    let harm_amps = LinearGuard::new(harm_raw, |v| v.free(alloc));
-    let log_mag = LinearGuard::new(mag_raw, |v| v.free(alloc));
-    let phase = LinearGuard::new(phase_raw, |v| v.free(alloc));
+    let harm_amps = LinearGuard::new(harm_raw, |v| v.drop_with(alloc));
+    let log_mag = LinearGuard::new(mag_raw, |v| v.drop_with(alloc));
+    let phase = LinearGuard::new(phase_raw, |v| v.drop_with(alloc));
 
     // Stage 4: HarmonicOscillatorBank on GPU
     let buf_f0 = LinearGuard::new(
@@ -2050,7 +2020,7 @@ pub fn run_vocoder_gpu<'id, A: Allocator, B: GpuBackend>(
         (need, outcome)
     };
 
-    let mut samples = LinearGuard::new(alloc_zero_f32(out_len, alloc), |v| v.free(alloc));
+    let mut samples = LinearGuard::new(alloc_zero_f32(out_len), |v| v.drop_with(alloc));
     buf_audio.download(gpu, backend, samples.as_mut_slice()).map_err(TtsError::Gpu)?;
 
     // Explicitly free every remaining linear GPU buffer and host staging buffer.
@@ -2088,11 +2058,10 @@ pub fn run_vocoder_gpu<'id, A: Allocator, B: GpuBackend>(
 
 /// Bit-exact deterministic CPU reference executor over the exact same 5 vocoder stages and
 /// quantized weight table (used to prove GPU-dispatch ↔ CPU-reference parity).
-pub fn run_vocoder_cpu_reference<'id, A: Allocator>(
-    weights: &QuantizedWeightTable<'id>,
+pub fn run_vocoder_cpu_reference(
+    weights: &QuantizedWeightTable,
     frames: &[ProsodyFrame],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, f32>, TtsError> {
+) -> Result<CompactVec<f32>, TtsError> using alloc: Alloc<'_> {
     if frames.is_empty() {
         return Err(TtsError::EmptyInput);
     }
@@ -2111,19 +2080,19 @@ pub fn run_vocoder_cpu_reference<'id, A: Allocator>(
         .and_then(|v| v.checked_add(n_fft_usize))
         .ok_or(TtsError::InvalidVocoderConfig)?;
 
-    let (feats_raw, f0s_raw) = extract_acoustic_features(frames, alloc);
-    let feats = LinearGuard::new(feats_raw, |v| v.free(alloc));
-    let f0s = LinearGuard::new(f0s_raw, |v| v.free(alloc));
+    let (feats_raw, f0s_raw) = extract_acoustic_features(frames);
+    let feats = LinearGuard::new(feats_raw, |v| v.drop_with(alloc));
+    let f0s = LinearGuard::new(f0s_raw, |v| v.drop_with(alloc));
     let conv_w =
-        LinearGuard::new(weights.dequantize_tensor("conv1d.weight", alloc)?, |v| v.free(alloc));
+        LinearGuard::new(weights.dequantize_tensor("conv1d.weight")?, |v| v.drop_with(alloc));
     let conv_b =
-        LinearGuard::new(weights.dequantize_tensor("conv1d.bias", alloc)?, |v| v.free(alloc));
+        LinearGuard::new(weights.dequantize_tensor("conv1d.bias")?, |v| v.drop_with(alloc));
     let ln_gamma =
-        LinearGuard::new(weights.dequantize_tensor("layernorm.gamma", alloc)?, |v| v.free(alloc));
+        LinearGuard::new(weights.dequantize_tensor("layernorm.gamma")?, |v| v.drop_with(alloc));
     let ln_beta =
-        LinearGuard::new(weights.dequantize_tensor("layernorm.beta", alloc)?, |v| v.free(alloc));
+        LinearGuard::new(weights.dequantize_tensor("layernorm.beta")?, |v| v.drop_with(alloc));
 
-    let mut conv_out = LinearGuard::new(alloc_zero_f32(hidden_len, alloc), |v| v.free(alloc));
+    let mut conv_out = LinearGuard::new(alloc_zero_f32(hidden_len), |v| v.drop_with(alloc));
     kernel_conv1d_exec(
         feats.as_slice(),
         conv_w.as_slice(),
@@ -2137,7 +2106,7 @@ pub fn run_vocoder_cpu_reference<'id, A: Allocator>(
         },
     );
 
-    let mut ln_out = LinearGuard::new(alloc_zero_f32(hidden_len, alloc), |v| v.free(alloc));
+    let mut ln_out = LinearGuard::new(alloc_zero_f32(hidden_len), |v| v.drop_with(alloc));
     kernel_layer_norm_exec(
         conv_out.as_slice(),
         ln_gamma.as_slice(),
@@ -2152,7 +2121,7 @@ pub fn run_vocoder_cpu_reference<'id, A: Allocator>(
     );
     drop(conv_out);
 
-    let mut gelu_out = LinearGuard::new(alloc_zero_f32(hidden_len, alloc), |v| v.free(alloc));
+    let mut gelu_out = LinearGuard::new(alloc_zero_f32(hidden_len), |v| v.drop_with(alloc));
     kernel_gelu_exec(
         ln_out.as_slice(),
         feats.as_slice(),
@@ -2167,13 +2136,13 @@ pub fn run_vocoder_cpu_reference<'id, A: Allocator>(
     drop(ln_out);
 
     let (harm_raw, mag_raw, phase_raw) =
-        project_vocoder_heads(gelu_out.as_slice(), seq_usize, cfg, alloc);
+        project_vocoder_heads(gelu_out.as_slice(), seq_usize, cfg);
     drop(gelu_out);
-    let harm_amps = LinearGuard::new(harm_raw, |v| v.free(alloc));
-    let log_mag = LinearGuard::new(mag_raw, |v| v.free(alloc));
-    let phase = LinearGuard::new(phase_raw, |v| v.free(alloc));
+    let harm_amps = LinearGuard::new(harm_raw, |v| v.drop_with(alloc));
+    let log_mag = LinearGuard::new(mag_raw, |v| v.drop_with(alloc));
+    let phase = LinearGuard::new(phase_raw, |v| v.drop_with(alloc));
 
-    let mut exc = LinearGuard::new(alloc_zero_f32(exc_len, alloc), |v| v.free(alloc));
+    let mut exc = LinearGuard::new(alloc_zero_f32(exc_len), |v| v.drop_with(alloc));
     kernel_harmonic_osc_exec(
         f0s.as_slice(),
         harm_amps.as_slice(),
@@ -2186,7 +2155,7 @@ pub fn run_vocoder_cpu_reference<'id, A: Allocator>(
         },
     );
 
-    let mut audio = LinearGuard::new(alloc_zero_f32(out_len, alloc), |v| v.free(alloc));
+    let mut audio = LinearGuard::new(alloc_zero_f32(out_len), |v| v.drop_with(alloc));
     kernel_overlap_add_istft_exec(
         log_mag.as_slice(),
         phase.as_slice(),
@@ -2214,14 +2183,8 @@ pub fn run_vocoder_cpu_reference<'id, A: Allocator>(
     Ok(LinearGuard::dismiss(audio))
 }
 
-fn alloc_zero_f32<'id, A: Allocator>(
-    len: usize,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, f32> {
-    let mut v = UnmanagedVec::new();
-    v.reserve(alloc, len);
-    for _ in 0..len {
-        v.push(alloc, 0.0_f32);
-    }
+fn alloc_zero_f32(len: usize) -> CompactVec<f32> using alloc: Alloc<'_> {
+    let mut v = CompactVec::with_capacity(len);
+    v.resize(len, 0.0_f32);
     v
 }

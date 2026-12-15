@@ -41,9 +41,7 @@ pub mod wav;
 #[cfg(test)]
 mod tests;
 
-use core::alloc::Allocator;
-
-use blaze_own::BrandedAlloc;
+use blaze_own::Alloc;
 use bstd::{audio::Pcm, gpu::GpuError};
 
 pub use frontend::{
@@ -109,22 +107,21 @@ impl TtsError {
 /// End-to-end offline synthesis helper: normalizes `text`, plans prosody, synthesizes `24,000 Hz`
 /// mono audio with the zero-weight Klatt formant engine, and encodes a deterministic RIFF/WAVE
 /// buffer using explicit `alloc`.
-pub fn synthesize_text_to_wav<'id, A: Allocator>(
+pub fn synthesize_text_to_wav(
     text: &str,
     prosody: ProsodyOpts,
     synth: SynthOpts,
     format: WavFormat,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<WavBuffer<'id>, TtsError> {
-    let plan = plan_utterance(text, prosody, alloc)?;
-    let track = match synthesize_klatt(&plan, synth, alloc) {
+) -> Result<WavBuffer, TtsError> using alloc: Alloc<'_> {
+    let plan = plan_utterance(text, prosody)?;
+    let track = match synthesize_klatt(&plan, synth) {
         Ok(t) => t,
         Err(e) => {
-            plan.free(alloc);
+            plan.free();
             return Err(e);
         }
     };
-    plan.free(alloc);
+    plan.free();
     let wav = encode_wav(
         track.samples(),
         WavEncodeOpts {
@@ -134,8 +131,7 @@ pub fn synthesize_text_to_wav<'id, A: Allocator>(
             },
             format,
         },
-        alloc,
     );
-    track.free(alloc);
+    track.free();
     wav
 }

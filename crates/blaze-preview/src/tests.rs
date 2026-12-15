@@ -1,6 +1,16 @@
 extern crate std;
 
-use crate::{MdBlock, MdStyle, PreviewBody, PreviewLimits, TokenKind, build_preview};
+use blaze_own::{DropWith, LinearGuard};
+
+use crate::{MdBlock, MdStyle, PreviewBody, PreviewDoc, PreviewLimits, TokenKind, build_preview};
+
+fn preview(name: &str, bytes: &[u8]) -> impl core::ops::Deref<Target = PreviewDoc> {
+    let heap = blaze_own::testing::heap().alloc();
+    let doc = with alloc = heap {
+        build_preview(name, bytes, bytes.len() as u64, PreviewLimits::SHIPPED)
+    };
+    LinearGuard::new(doc, move |doc| doc.drop_with(heap))
+}
 
 #[test]
 fn previews_uv_lock_as_clean_package_table() {
@@ -18,10 +28,9 @@ name = "blaze-scripts"
 version = "0.1.0"
 source = { virtual = "." }
 "#;
-    let alloc = blaze_own::testing::heap().alloc();
-    let doc = build_preview("uv.lock", raw.as_bytes(), raw.len() as u64, PreviewLimits::SHIPPED, alloc);
-    let PreviewBody::Table(tbl) = doc.body else {
-        panic!("expected tabular preview for uv.lock, got {:?}", doc.body);
+    let doc = preview("uv.lock", raw.as_bytes());
+    let PreviewBody::Table(tbl) = &doc.body else {
+        panic!("expected tabular preview for uv.lock");
     };
     assert_eq!(tbl.headers.len(), 3);
     assert_eq!(tbl.rows.len(), 2);
@@ -35,9 +44,8 @@ source = { virtual = "." }
 #[test]
 fn previews_markdown_as_rendered_blocks_with_inline_formatting() {
     let md = "# blaze\n\nFast **incremental** compiler with `zero` lag.\n\n- item one\n- item two\n\n```rust\nfn main() { let s = \"hi\"; }\n```\n";
-    let alloc = blaze_own::testing::heap().alloc();
-    let doc = build_preview("README.md", md.as_bytes(), md.len() as u64, PreviewLimits::SHIPPED, alloc);
-    let PreviewBody::Markdown { blocks, .. } = doc.body else {
+    let doc = preview("README.md", md.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else {
         panic!("expected rendered markdown preview");
     };
     assert!(matches!(blocks[0], MdBlock::Heading { level: 1, .. }));
@@ -71,9 +79,8 @@ fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
 | ripgrep | 508 ms | **56 ms** |
 <!-- benchpick:end -->
 "##;
-    let alloc = blaze_own::testing::heap().alloc();
-    let doc = build_preview("README.md", md.as_bytes(), md.len() as u64, PreviewLimits::SHIPPED, alloc);
-    let PreviewBody::Markdown { blocks, .. } = doc.body else {
+    let doc = preview("README.md", md.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else {
         panic!("expected markdown doc");
     };
     assert!(blocks.iter().any(|b| matches!(
@@ -94,9 +101,8 @@ fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
 #[test]
 fn previews_standalone_html_document() {
     let html = "<!DOCTYPE html><html><body><h1>Title</h1><p>Hello <b>world</b></p></body></html>";
-    let alloc = blaze_own::testing::heap().alloc();
-    let doc = build_preview("index.html", html.as_bytes(), html.len() as u64, PreviewLimits::SHIPPED, alloc);
-    let PreviewBody::Markdown { blocks, .. } = doc.body else {
+    let doc = preview("index.html", html.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else {
         panic!("expected rendered HTML document preview");
     };
     assert!(matches!(blocks.first(), Some(MdBlock::Heading { level: 1, .. })));
@@ -109,12 +115,11 @@ fn previews_standalone_html_document() {
 #[test]
 fn previews_rust_code_with_syntax_tokens() {
     let rs = "pub fn hello() -> &'static str {\n    // greet\n    \"world\"\n}\n";
-    let alloc = blaze_own::testing::heap().alloc();
-    let doc = build_preview("main.rs", rs.as_bytes(), rs.len() as u64, PreviewLimits::SHIPPED, alloc);
-    let PreviewBody::Code { lang, lines, .. } = doc.body else {
+    let doc = preview("main.rs", rs.as_bytes());
+    let PreviewBody::Code { lang, lines, .. } = &doc.body else {
         panic!("expected syntax-highlighted code preview");
     };
-    assert_eq!(lang, "Rust");
+    assert_eq!(*lang, "Rust");
     assert!(lines[0].spans.iter().any(|s| s.kind == TokenKind::Keyword && s.text.as_str() == "fn"));
     assert!(lines[1].spans.iter().any(|s| s.kind == TokenKind::Comment));
     assert!(lines[2].spans.iter().any(|s| s.kind == TokenKind::String && s.text.as_str() == "\"world\""));
@@ -123,9 +128,8 @@ fn previews_rust_code_with_syntax_tokens() {
 #[test]
 fn previews_github_alerts_and_task_checkboxes() {
     let md = "> [!WARNING]\n> Watch out for **sharp** edges.\n\n- [x] Shipped Metal GPU\n- [ ] Next milestone\n";
-    let alloc = blaze_own::testing::heap().alloc();
-    let doc = build_preview("NOTES.md", md.as_bytes(), md.len() as u64, PreviewLimits::SHIPPED, alloc);
-    let PreviewBody::Markdown { blocks, .. } = doc.body else {
+    let doc = preview("NOTES.md", md.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else {
         panic!("expected markdown preview");
     };
     assert!(blocks.iter().any(|b| matches!(
@@ -147,10 +151,58 @@ fn previews_github_alerts_and_task_checkboxes() {
 fn shell_hash_mid_word_is_not_comment() {
     let sh = "nix run github:indexable-inc/blaze#life # actual comment\n";
     let alloc = blaze_own::testing::heap().alloc();
-    let lines = crate::highlight_code(sh, "Shell", 8, alloc);
+    let raw = with alloc = alloc { crate::highlight_code(sh, "Shell", 8) };
+    let lines = LinearGuard::new(raw, |lines| lines.drop_with_alloc_elems(alloc));
     assert_eq!(lines.len(), 1);
     assert!(!lines[0].spans.iter().any(|s| s.kind == TokenKind::Comment && s.text.as_str().contains("#life")));
     assert!(lines[0].spans.iter().any(|s| s.kind == TokenKind::Comment && s.text.as_str().contains("# actual comment")));
+}
+
+#[test]
+fn unmatched_openers_preserve_text_and_allow_other_inline_styles() {
+    let heap = blaze_own::testing::heap().alloc();
+    for opener in ["[", "[x](", "<a>", "<a ", "<B>", "<code>"] {
+        let prefix = opener.repeat(4096);
+        let text = std::format!("{prefix}<strong>λ</strong>");
+        let raw = with alloc = heap { crate::markdown::parse_inline(&text) };
+        let spans = LinearGuard::new(raw, |spans| spans.drop_with_alloc_elems(heap));
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].text.as_str(), prefix.as_str());
+        assert_eq!(spans[0].style, MdStyle::Plain);
+        assert_eq!(spans[1].text.as_str(), "λ");
+        assert_eq!(spans[1].style, MdStyle::Bold);
+    }
+}
+
+#[test]
+fn release_nested_previews_and_rejected_tables() {
+    let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    let heap = erased.handle();
+    for (name, text) in [
+        ("README.md", "text\n| A | B |\n|---|---|\n| [x](y) | **z** |\n\n| bad |\n|---|X|"),
+        ("README.md", "<a href=\"url\">A &amp; B</a>\n\n```rust\nfn main() {}\n```"),
+        ("index.html", "<table><tr><th>A</th></tr><tr><td>body</td></tr></table>"),
+        ("data.csv", "one,two\n1,2"),
+        ("data.jsonl", "{\"a\":1}\n{\"b\":2}"),
+        ("data.json", "[{\"key\":\"long unicode value λ\"}]"),
+        ("Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\nlib = \"1\""),
+        ("uv.lock", "[[package]]\nname = \"test\""),
+        ("image.png", "\0\0\0"),
+    ] {
+        for limits in [
+            PreviewLimits::SHIPPED,
+            PreviewLimits { max_cols: 1, max_rows: 0, ..PreviewLimits::SHIPPED },
+            PreviewLimits { max_cols: 0, max_cell_chars: 2, ..PreviewLimits::SHIPPED },
+            PreviewLimits { max_cell_chars: 3, max_lines: 1, ..PreviewLimits::SHIPPED },
+        ] {
+            let doc = with alloc = heap {
+                build_preview(name, text.as_bytes(), text.len() as u64, limits)
+            };
+            doc.drop_with(heap);
+            counting.assert_empty();
+        }
+    }
 }
 
 #[test]
@@ -158,7 +210,6 @@ fn sim_preview_never_panics_on_arbitrary_inputs() {
     use blaze_sim::{Config, check};
 
     check(Config::cases(120), |tape| {
-        let alloc = blaze_own::testing::heap().alloc();
         let n = tape.int_in(0..=96, "len") as usize;
         let mut buf = std::vec::Vec::with_capacity(n);
         for _ in 0..n {
@@ -166,7 +217,7 @@ fn sim_preview_never_panics_on_arbitrary_inputs() {
         }
         let names = ["uv.lock", "Cargo.toml", "README.md", "main.rs", "data.csv", "a.json", "bin"];
         let name = names[tape.below(names.len() as u64, "name") as usize];
-        let _ = build_preview(name, &buf, n as u64, PreviewLimits::SHIPPED, alloc);
+        drop(preview(name, &buf));
         Ok::<(), std::string::String>(())
     });
 }

@@ -25,6 +25,14 @@
 #[cfg(test)]
 extern crate std;
 
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+
+/// Work buffers never own linear elements. The guard covers early exits from field walks.
+fn work_vec<'a, T: Copy>(capacity: usize) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + use<'a, T>>
+using alloc: Alloc<'a> {
+    LinearGuard::new(Vec::with_capacity(capacity), move |v: Vec<T>| v.drop_with(alloc))
+}
+
 mod error;
 mod eval;
 mod font3d;

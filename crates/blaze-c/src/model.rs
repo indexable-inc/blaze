@@ -20,7 +20,8 @@
 //! [`FnAttrs::MAY_THROW`].
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
 use crate::place::{RelPath, Root};
 use crate::{NONE, at, narrow};
@@ -1330,26 +1331,52 @@ pub struct DeclsOpts<'a> {
 /// end made them; [`crate::canon::encode`] writes them in the canonical order.
 pub struct DeclsBuilder<'a> {
     pub(crate) abi: AbiRow,
-    pub(crate) name_bytes: AVec<'a, u8>,
-    pub(crate) name_ends: AVec<'a, u32>,
-    pub(crate) headers: AVec<'a, HeaderRow>,
-    pub(crate) namespaces: AVec<'a, NamespaceRow>,
-    pub(crate) types: AVec<'a, TypeRow>,
-    pub(crate) type_lists: AVec<'a, u32>,
-    pub(crate) records: AVec<'a, RecordRow>,
-    pub(crate) fields: AVec<'a, FieldRow>,
-    pub(crate) units: AVec<'a, UnitRow>,
-    pub(crate) bases: AVec<'a, BaseRow>,
-    pub(crate) enums: AVec<'a, EnumRow>,
-    pub(crate) consts: AVec<'a, ConstRow>,
-    pub(crate) fns: AVec<'a, FnRow>,
-    pub(crate) name_lists: AVec<'a, u32>,
-    pub(crate) vars: AVec<'a, VarRow>,
-    pub(crate) typedefs: AVec<'a, TypedefRow>,
-    pub(crate) macros: AVec<'a, MacroRow>,
-    pub(crate) strings: AVec<'a, u8>,
-    pub(crate) unexpressed: AVec<'a, UnexpressedRow>,
+    pub(crate) name_bytes: Vec<u8>,
+    pub(crate) name_ends: Vec<u32>,
+    pub(crate) headers: Vec<HeaderRow>,
+    pub(crate) namespaces: Vec<NamespaceRow>,
+    pub(crate) types: Vec<TypeRow>,
+    pub(crate) type_lists: Vec<u32>,
+    pub(crate) records: Vec<RecordRow>,
+    pub(crate) fields: Vec<FieldRow>,
+    pub(crate) units: Vec<UnitRow>,
+    pub(crate) bases: Vec<BaseRow>,
+    pub(crate) enums: Vec<EnumRow>,
+    pub(crate) consts: Vec<ConstRow>,
+    pub(crate) fns: Vec<FnRow>,
+    pub(crate) name_lists: Vec<u32>,
+    pub(crate) vars: Vec<VarRow>,
+    pub(crate) typedefs: Vec<TypedefRow>,
+    pub(crate) macros: Vec<MacroRow>,
+    pub(crate) strings: Vec<u8>,
+    pub(crate) unexpressed: Vec<UnexpressedRow>,
     pub(crate) alloc: Alloc<'a>,
+}
+
+impl Drop for DeclsBuilder<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.name_bytes.clear_and_free();
+            self.name_ends.clear_and_free();
+            self.headers.clear_and_free();
+            self.namespaces.clear_and_free();
+            self.types.clear_and_free();
+            self.type_lists.clear_and_free();
+            self.records.clear_and_free();
+            self.fields.clear_and_free();
+            self.units.clear_and_free();
+            self.bases.clear_and_free();
+            self.enums.clear_and_free();
+            self.consts.clear_and_free();
+            self.fns.clear_and_free();
+            self.name_lists.clear_and_free();
+            self.vars.clear_and_free();
+            self.typedefs.clear_and_free();
+            self.macros.clear_and_free();
+            self.strings.clear_and_free();
+            self.unexpressed.clear_and_free();
+        }
+    }
 }
 
 /// The domain of a header's path digest.
@@ -1368,25 +1395,25 @@ impl<'a> DeclsBuilder<'a> {
         let alloc = opts.alloc;
         DeclsBuilder {
             abi: opts.abi,
-            name_bytes: Vec::new_in(alloc),
-            name_ends: Vec::new_in(alloc),
-            headers: Vec::new_in(alloc),
-            namespaces: Vec::new_in(alloc),
-            types: Vec::new_in(alloc),
-            type_lists: Vec::new_in(alloc),
-            records: Vec::new_in(alloc),
-            fields: Vec::new_in(alloc),
-            units: Vec::new_in(alloc),
-            bases: Vec::new_in(alloc),
-            enums: Vec::new_in(alloc),
-            consts: Vec::new_in(alloc),
-            fns: Vec::new_in(alloc),
-            name_lists: Vec::new_in(alloc),
-            vars: Vec::new_in(alloc),
-            typedefs: Vec::new_in(alloc),
-            macros: Vec::new_in(alloc),
-            strings: Vec::new_in(alloc),
-            unexpressed: Vec::new_in(alloc),
+            name_bytes: Vec::new(),
+            name_ends: Vec::new(),
+            headers: Vec::new(),
+            namespaces: Vec::new(),
+            types: Vec::new(),
+            type_lists: Vec::new(),
+            records: Vec::new(),
+            fields: Vec::new(),
+            units: Vec::new(),
+            bases: Vec::new(),
+            enums: Vec::new(),
+            consts: Vec::new(),
+            fns: Vec::new(),
+            name_lists: Vec::new(),
+            vars: Vec::new(),
+            typedefs: Vec::new(),
+            macros: Vec::new(),
+            strings: Vec::new(),
+            unexpressed: Vec::new(),
             alloc,
         }
     }
@@ -1418,8 +1445,8 @@ impl<'a> DeclsBuilder<'a> {
         if !is_c_identifier(text) {
             return Err(ModelError::BadName { name: Name(k) });
         }
-        self.name_bytes.extend_from_slice(text.as_bytes());
-        self.name_ends.push(end);
+        with alloc = self.alloc { self.name_bytes.extend_from_slice(text.as_bytes()); }
+        with alloc = self.alloc { self.name_ends.push(end); }
         Ok(Name(k))
     }
 
@@ -1427,7 +1454,7 @@ impl<'a> DeclsBuilder<'a> {
     pub fn header(&mut self, root: Root, path: &str) -> Result<HeaderId, ModelError> {
         let k = count(self.headers.len(), "headers")?;
         let rel = RelPath::new(path).map_err(|_| ModelError::BadHeader { header: k })?;
-        self.headers.push(HeaderRow { path: crate::place::path_digest(root, rel), root: root.byte(), pad: [0; 3] });
+        with alloc = self.alloc { self.headers.push(HeaderRow { path: crate::place::path_digest(root, rel), root: root.byte(), pad: [0; 3] }); }
         Ok(HeaderId(k))
     }
 
@@ -1436,7 +1463,7 @@ impl<'a> DeclsBuilder<'a> {
         self.name_ok(name)?;
         self.ns_ok(parent)?;
         let k = count(self.namespaces.len(), "namespaces")?;
-        self.namespaces.push(NamespaceRow { name: name.0, parent: parent.0 });
+        with alloc = self.alloc { self.namespaces.push(NamespaceRow { name: name.0, parent: parent.0 }); }
         Ok(NsId(k))
     }
 
@@ -1485,7 +1512,7 @@ impl<'a> DeclsBuilder<'a> {
                 let len = count(params.len(), "parameters")?;
                 count(self.type_lists.len() + params.len(), "parameter lists")?;
                 for param in params {
-                    self.type_lists.push(param.0);
+                    with alloc = self.alloc { self.type_lists.push(param.0); }
                 }
                 let flags = if variadic { tag::VARIADIC } else { 0 } | if prototyped { tag::PROTOTYPED } else { 0 };
                 row(tag::FUNCTION, Quals::NONE, result.0, start, len, flags, conv.byte())
@@ -1514,7 +1541,7 @@ impl<'a> DeclsBuilder<'a> {
                 row(tag::UNEXPRESSIBLE, Quals::NONE, size, align, 0, 0, cause.byte())
             }
         };
-        self.types.push(row);
+        with alloc = self.alloc { self.types.push(row); }
         Ok(TypeId(k))
     }
 
@@ -1532,26 +1559,28 @@ impl<'a> DeclsBuilder<'a> {
         self.header_ok(origin.header)?;
         let k = count(self.records.len(), "records")?;
         let (header, at, len) = origin_parts(origin);
-        self.records.push(RecordRow {
-            size: 0,
-            name,
-            ns: ns.0,
-            fields_start: 0,
-            fields_len: 0,
-            units_start: 0,
-            units_len: 0,
-            bases_start: 0,
-            bases_len: 0,
-            align: 0,
-            pack: 0,
-            header,
-            at,
-            len,
-            kind: kind.byte(),
-            complete: 0,
-            relocation: Relocation::TriviallyCopyable.byte(),
-            pad: 0,
-        });
+        with alloc = self.alloc {
+            self.records.push(RecordRow {
+                size: 0,
+                name,
+                ns: ns.0,
+                fields_start: 0,
+                fields_len: 0,
+                units_start: 0,
+                units_len: 0,
+                bases_start: 0,
+                bases_len: 0,
+                align: 0,
+                pack: 0,
+                header,
+                at,
+                len,
+                kind: kind.byte(),
+                complete: 0,
+                relocation: Relocation::TriviallyCopyable.byte(),
+                pad: 0,
+            });
+        }
         Ok(RecordId(k))
     }
 
@@ -1596,23 +1625,25 @@ impl<'a> DeclsBuilder<'a> {
                 Some(bits) => (bits.width, units_start + bits.unit, 1),
                 None => (0, NONE, 0),
             };
-            self.fields.push(FieldRow {
-                offset_bits: field.offset_bits,
-                name: field.name.map_or(NONE, |n| n.0),
-                ty: field.ty.0,
-                width,
-                unit,
-                at: field.at,
-                len: field.len,
-                bitfield,
-                pad: [0; 7],
-            });
+            with alloc = self.alloc {
+                self.fields.push(FieldRow {
+                    offset_bits: field.offset_bits,
+                    name: field.name.map_or(NONE, |n| n.0),
+                    ty: field.ty.0,
+                    width,
+                    unit,
+                    at: field.at,
+                    len: field.len,
+                    bitfield,
+                    pad: [0; 7],
+                });
+            }
         }
         for &(offset, size) in body.units {
-            self.units.push(UnitRow { offset, size });
+            with alloc = self.alloc { self.units.push(UnitRow { offset, size }); }
         }
         for &(base, offset, virt) in body.bases {
-            self.bases.push(BaseRow { offset, record: base.0, flags: u8::from(virt), pad: [0; 3] });
+            with alloc = self.alloc { self.bases.push(BaseRow { offset, record: base.0, flags: u8::from(virt), pad: [0; 3] }); }
         }
         let row = &mut self.records[at(record.0)];
         row.size = body.size;
@@ -1637,19 +1668,21 @@ impl<'a> DeclsBuilder<'a> {
         self.header_ok(origin.header)?;
         let k = count(self.enums.len(), "enums")?;
         let (header, at, len) = origin_parts(origin);
-        self.enums.push(EnumRow {
-            name,
-            ns: ns.0,
-            underlying: NONE,
-            consts_start: 0,
-            consts_len: 0,
-            header,
-            at,
-            len,
-            complete: 0,
-            scoped: 0,
-            pad: [0; 2],
-        });
+        with alloc = self.alloc {
+            self.enums.push(EnumRow {
+                name,
+                ns: ns.0,
+                underlying: NONE,
+                consts_start: 0,
+                consts_len: 0,
+                header,
+                at,
+                len,
+                complete: 0,
+                scoped: 0,
+                pad: [0; 2],
+            });
+        }
         Ok(EnumId(k))
     }
 
@@ -1676,7 +1709,7 @@ impl<'a> DeclsBuilder<'a> {
         let start = count(self.consts.len(), "enum constants")?;
         count(self.consts.len() + consts.len(), "enum constants")?;
         for c in consts {
-            self.consts.push(ConstRow { value: c.value, name: c.name.0, at: c.at, len: c.len, pad: [0; 4] });
+            with alloc = self.alloc { self.consts.push(ConstRow { value: c.value, name: c.name.0, at: c.at, len: c.len, pad: [0; 4] }); }
         }
         let row = &mut self.enums[at(decl.0)];
         row.underlying = underlying.0;
@@ -1694,7 +1727,7 @@ impl<'a> DeclsBuilder<'a> {
         self.header_ok(origin.header)?;
         let k = count(self.typedefs.len(), "typedefs")?;
         let (header, at, len) = origin_parts(origin);
-        self.typedefs.push(TypedefRow { name: name.0, ns: ns.0, ty: ty.0, header, at, len });
+        with alloc = self.alloc { self.typedefs.push(TypedefRow { name: name.0, ns: ns.0, ty: ty.0, header, at, len }); }
         Ok(TypedefId(k))
     }
 
@@ -1724,26 +1757,28 @@ impl<'a> DeclsBuilder<'a> {
         let start = count(self.name_lists.len(), "parameter names")?;
         count(self.name_lists.len() + f.param_names.len(), "parameter names")?;
         for name in f.param_names {
-            self.name_lists.push(name.map_or(NONE, |n| n.0));
+            with alloc = self.alloc { self.name_lists.push(name.map_or(NONE, |n| n.0)); }
         }
         let (header, at, len) = origin_parts(f.origin);
-        self.fns.push(FnRow {
-            name: f.name.0,
-            ns: f.ns.0,
-            symbol: f.symbol.0,
-            ty: f.ty.0,
-            owner,
-            params_start: start,
-            params_len: count(f.param_names.len(), "parameter names")?,
-            attrs: f.attrs.0 & FnAttrs::ALL,
-            header,
-            at,
-            len,
-            method,
-            linkage: f.linkage.byte(),
-            body: u8::from(f.body),
-            pad: 0,
-        });
+        with alloc = self.alloc {
+            self.fns.push(FnRow {
+                name: f.name.0,
+                ns: f.ns.0,
+                symbol: f.symbol.0,
+                ty: f.ty.0,
+                owner,
+                params_start: start,
+                params_len: count(f.param_names.len(), "parameter names")?,
+                attrs: f.attrs.0 & FnAttrs::ALL,
+                header,
+                at,
+                len,
+                method,
+                linkage: f.linkage.byte(),
+                body: u8::from(f.body),
+                pad: 0,
+            });
+        }
         count(self.fns.len(), "functions")?;
         Ok(())
     }
@@ -1768,20 +1803,22 @@ impl<'a> DeclsBuilder<'a> {
         };
         let k = count(self.vars.len(), "variables")?;
         let (header, at, len) = origin_parts(v.origin);
-        self.vars.push(VarRow {
-            init_bits,
-            name: v.name.0,
-            ns: v.ns.0,
-            symbol: v.symbol.0,
-            ty: v.ty.0,
-            attrs: v.attrs.0 & VarAttrs::ALL,
-            header,
-            at,
-            len,
-            linkage: v.linkage.byte(),
-            init,
-            pad: [0; 6],
-        });
+        with alloc = self.alloc {
+            self.vars.push(VarRow {
+                init_bits,
+                name: v.name.0,
+                ns: v.ns.0,
+                symbol: v.symbol.0,
+                ty: v.ty.0,
+                attrs: v.attrs.0 & VarAttrs::ALL,
+                header,
+                at,
+                len,
+                linkage: v.linkage.byte(),
+                init,
+                pad: [0; 6],
+            });
+        }
         Ok(VarId(k))
     }
 
@@ -1803,7 +1840,7 @@ impl<'a> DeclsBuilder<'a> {
             MacroValue::Str { bytes, ty } => {
                 let start = count(self.strings.len(), "string bytes")?;
                 count(self.strings.len() + bytes.len(), "string bytes")?;
-                self.strings.extend_from_slice(bytes);
+                with alloc = self.alloc { self.strings.extend_from_slice(bytes); }
                 (value::STR, ty, 0, NONE, 0, start, count(bytes.len(), "string bytes")?)
             }
             MacroValue::Slot { table, index, ty, deref } => {
@@ -1824,20 +1861,22 @@ impl<'a> DeclsBuilder<'a> {
         };
         self.ty_ok(ty)?;
         let (header, at, len) = origin_parts(origin);
-        self.macros.push(MacroRow {
-            value: bits,
-            name: name.0,
-            ty: ty.0,
-            var,
-            str_start,
-            str_len,
-            header,
-            at,
-            len,
-            kind,
-            deref,
-            pad: [0; 6],
-        });
+        with alloc = self.alloc {
+            self.macros.push(MacroRow {
+                value: bits,
+                name: name.0,
+                ty: ty.0,
+                var,
+                str_start,
+                str_len,
+                header,
+                at,
+                len,
+                kind,
+                deref,
+                pad: [0; 6],
+            });
+        }
         count(self.macros.len(), "macros")?;
         Ok(())
     }
@@ -1867,16 +1906,18 @@ impl<'a> DeclsBuilder<'a> {
         self.ns_ok(ns)?;
         self.header_ok(origin.header)?;
         let (header, at, len) = origin_parts(origin);
-        self.unexpressed.push(UnexpressedRow {
-            name: name.0,
-            ns: ns.0,
-            header,
-            at,
-            len,
-            kind: kind.byte(),
-            cause: cause.byte(),
-            pad: [0; 2],
-        });
+        with alloc = self.alloc {
+            self.unexpressed.push(UnexpressedRow {
+                name: name.0,
+                ns: ns.0,
+                header,
+                at,
+                len,
+                kind: kind.byte(),
+                cause: cause.byte(),
+                pad: [0; 2],
+            });
+        }
         count(self.unexpressed.len(), "unexpressed declarations")?;
         Ok(())
     }

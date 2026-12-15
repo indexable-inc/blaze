@@ -16,7 +16,7 @@ doctest = false
 [dependencies]
 # `tokenize`: an item's own bytes to rustc_lexer's tokens, the one lex every rule shares.
 blaze-lex.workspace = true
-# `AVec` and `Alloc`: the findings' columns and the pass's scratch, in the caller's allocator.
+# `cap::Vec` and `Alloc`: the findings' columns and the pass's scratch, in the caller's allocator.
 blaze-own.workspace = true
 # `Put` and `Writes`: a finding's message, written from its template and arguments.
 blaze-text.workspace = true

@@ -50,11 +50,13 @@ mod tests;
 pub(crate) mod text;
 pub mod words;
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{AString, Alloc};
 use blaze_text::Writes;
 
 use crate::Severity;
 use text::{Ink, Pen, Plant, Style};
+pub use text::{Buffer, Output};
 
 /// How many colours the terminal draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -373,19 +375,31 @@ impl Counts {
 
 /// `input` drawn for `caps` at the end of `out`; scratch space from `alloc`.
 pub fn render(out: &mut AString<'_>, input: &Input<'_>, caps: Caps, alloc: Alloc<'_>) -> Result<(), FrameError> {
+    render_into(out, input, caps, alloc)
+}
+
+/// [`render`] for a caller-supplied text sink.
+pub fn render_into(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, alloc: Alloc<'_>) -> Result<(), FrameError> {
     render_planted(out, input, caps, alloc, Plant::Clean)
 }
 
 pub(crate) fn render_planted(
-    out: &mut AString<'_>,
+    out: &mut dyn Output<'_>,
     input: &Input<'_>,
     caps: Caps,
     alloc: Alloc<'_>,
     plant: Plant,
 ) -> Result<(), FrameError> {
     check(input)?;
+    with alloc = alloc {
+        render_checked(out, input, caps, plant);
+    }
+    Ok(())
+}
+
+fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant: Plant) using alloc: Alloc<'_> {
     // Source order: by file, then where the primary span starts, then as given.
-    let mut order: AVec<'_, u32> = AVec::new_in(alloc);
+    let mut order = Vec::with_capacity(input.findings.len());
     for at in 0..input.findings.len() {
         order.push(at as u32);
     }
@@ -412,14 +426,13 @@ pub(crate) fn render_planted(
                     out.str("  fix: blaze check --fix ").str(id).str("\n");
                 }
                 if let Some(callout) = lint_fix_box(finding.rule) {
-                    fix_box(out, &callout, Caps::LINES);
+                    fix_box_into(out, &callout, Caps::LINES);
                 }
             }
-            return Ok(());
         }
-        Form::Frames => draw::frames(out, input, &order, caps, counts, alloc, plant),
+        Form::Frames => draw::frames(out, input, &order, caps, counts, plant),
     }
-    Ok(())
+    order.free();
 }
 
 fn check(input: &Input<'_>) -> Result<(), FrameError> {
@@ -451,7 +464,7 @@ pub(crate) fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
 }
 
 /// `path:line:col: level[rule]: message`, every control a stand-in.
-fn lines_into(out: &mut AString<'_>, input: &Input<'_>, finding: &Finding<'_>) {
+fn lines_into(out: &mut dyn Output<'_>, input: &Input<'_>, finding: &Finding<'_>) {
     let source = &input.sources[finding.file as usize];
     let (line, col) = line_col(source.text, finding.primary.start);
     let line = line.saturating_add(source.first_line);
@@ -459,11 +472,11 @@ fn lines_into(out: &mut AString<'_>, input: &Input<'_>, finding: &Finding<'_>) {
     pen.safe(Style::PLAIN, source.shown);
     pen.out.str(":").int(line).str(":").int(col).str(": ").str(finding.severity.label());
     if !finding.rule.is_empty() {
-        pen.out.push_str("[");
+        pen.out.str("[");
         pen.safe(Style::PLAIN, finding.rule);
-        pen.out.push_str("]");
+        pen.out.str("]");
     }
-    pen.out.push_str(": ");
+    pen.out.str(": ");
     pen.safe(Style::PLAIN, finding.message);
     pen.end();
 }
@@ -520,6 +533,11 @@ pub enum Fixes {
 /// left off from the right. No escapes in the [`Form::Lines`] form. A `run` whose program ran
 /// prints none: the program's output is the output.
 pub fn closing(out: &mut AString<'_>, closing: &Closing<'_>, caps: Caps) {
+    closing_into(out, closing, caps)
+}
+
+/// [`closing`] for a caller-supplied text sink.
+pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps) {
     let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
     let mut pen = Pen::new(out, caps);
     let width = caps.width();
@@ -627,6 +645,11 @@ pub fn closing(out: &mut AString<'_>, closing: &Closing<'_>, caps: Caps) {
 
 /// One inline code span, with no newline or trailing style.
 pub fn code(out: &mut AString<'_>, word: &str, caps: Caps) {
+    code_into(out, word, caps)
+}
+
+/// [`code`] for a caller-supplied text sink.
+pub(crate) fn code_into(out: &mut dyn Output<'_>, word: &str, caps: Caps) {
     let mut pen = Pen::new(out, if caps.form == Form::Lines { Caps::LINES } else { caps });
     pen.code(Style::BOLD, word);
     pen.style(Style::PLAIN);
@@ -656,6 +679,11 @@ fn command_label(pen: &mut Pen<'_, '_>, mut label: &str, ink: Ink, punctuation: 
 /// runs): one quiet line, `note: words`, the words dim. Drawn after the findings and before the
 /// closing line. No escapes in the [`Form::Lines`] form.
 pub fn note(out: &mut AString<'_>, words: &str, caps: Caps) {
+    note_into(out, words, caps)
+}
+
+/// [`note`] for a caller-supplied text sink.
+pub(crate) fn note_into(out: &mut dyn Output<'_>, words: &str, caps: Caps) {
     let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
     let mut pen = Pen::new(out, caps);
     command_label(&mut pen, "note", Ink::Note, Style::DIM);
@@ -674,6 +702,11 @@ pub fn note(out: &mut AString<'_>, words: &str, caps: Caps) {
 ///   Run without `--require-attested` to build from source.
 /// ```
 pub fn message(out: &mut AString<'_>, severity: Severity, headline: &str, details: &[&str], caps: Caps) {
+    message_into(out, severity, headline, details, caps)
+}
+
+/// [`message`] for a caller-supplied text sink.
+pub(crate) fn message_into(out: &mut dyn Output<'_>, severity: Severity, headline: &str, details: &[&str], caps: Caps) {
     let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
     let mut pen = Pen::new(out, caps);
     command_label(&mut pen, severity.label(), ink(severity), Style::BOLD);
@@ -704,6 +737,11 @@ pub enum HelpError {
 /// 1 + fn add(a: u32, b: u32) -> u32 { a + b }
 /// ```
 pub fn help(out: &mut AString<'_>, words: &str, text: &[u8], fix: Option<Edit<'_>>, caps: Caps) -> Result<(), HelpError> {
+    help_into(out, words, text, fix, caps)
+}
+
+/// [`help`] for a caller-supplied text sink.
+pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix: Option<Edit<'_>>, caps: Caps) -> Result<(), HelpError> {
     let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
     // The lines first, so nothing is drawn for a fix that does not fit.
     let mut lines = None;
@@ -1110,6 +1148,11 @@ const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
 /// `Form::Frames` (with crisp ASCII fallback when `!caps.unicode`), or clean escape-free plain
 /// `fix:` lines in `Form::Lines`.
 pub fn fix_box(out: &mut AString<'_>, fix: &FixBox<'_>, caps: Caps) {
+    fix_box_into(out, fix, caps)
+}
+
+/// [`fix_box`] for a caller-supplied text sink.
+pub(crate) fn fix_box_into(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) {
     if fix.options.is_empty() {
         return;
     }

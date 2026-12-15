@@ -1,22 +1,27 @@
 //! Sans-IO parsers for Fish completion files (`complete -c <cmd> ...`) and BSD/GNU `man` pages.
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{AString, Alloc, replace_linear};
 
-use crate::help_parser::strip_ansi_and_overstrike_in;
+use crate::help_parser::{deduplicate, strip_ansi_and_overstrike_in};
 use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
 
 /// Parse Fish `complete -c <cmd> -s <short> -l <long> -d '<desc>'` text in `alloc`.
 pub fn parse_fish_completions_in<'a>(cmd: &str, src: &str, alloc: Alloc<'a>) -> CliSpec<'a> {
+    with alloc = alloc { parse_fish(cmd, src) }
+}
+
+fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Fish, alloc);
     for raw_line in src.lines() {
         let line = raw_line.trim();
         if !line.starts_with("complete ") || line.contains("__fish_seen_subcommand_from") {
             continue;
         }
-        let tokens = split_shell_words_in(line, alloc);
-        let mut short: Option<AString<'a>> = None;
-        let mut long: Option<AString<'a>> = None;
-        let mut desc = String::new_in(alloc);
+        let tokens = split_shell_words(line);
+        let mut short: Option<&str> = None;
+        let mut long: Option<&str> = None;
+        let mut desc = "";
         let mut sub_arg: Option<&str> = None;
         let mut is_top_subcmd_cond = false;
 
@@ -26,23 +31,19 @@ pub fn parse_fish_completions_in<'a>(cmd: &str, src: &str, alloc: Alloc<'a>) -> 
                 "-s" if i + 1 < tokens.len() => {
                     let s = tokens[i + 1].as_str();
                     if s.len() == 1 {
-                        let mut out = String::from_str_in("-", alloc);
-                        out.push_str(s);
-                        short = Some(out);
+                        short = Some(s);
                     }
                     i += 2;
                 }
                 "-l" | "-o" if i + 1 < tokens.len() => {
                     let l = tokens[i + 1].as_str();
                     if !l.is_empty() {
-                        let mut out = String::from_str_in("--", alloc);
-                        out.push_str(l);
-                        long = Some(out);
+                        long = Some(l);
                     }
                     i += 2;
                 }
                 "-d" if i + 1 < tokens.len() => {
-                    desc = String::from_str_in(tokens[i + 1].as_str(), alloc);
+                    desc = tokens[i + 1].as_str();
                     i += 2;
                 }
                 "-a" if i + 1 < tokens.len() => {
@@ -60,42 +61,46 @@ pub fn parse_fish_completions_in<'a>(cmd: &str, src: &str, alloc: Alloc<'a>) -> 
         }
 
         if short.is_some() || long.is_some() {
-            if !spec.flags.iter().any(|e| {
-                (long.is_some()
-                    && e.long.as_ref().map(AString::as_str) == long.as_ref().map(AString::as_str))
-                    || (long.is_none()
-                        && short.is_some()
-                        && e.short.as_ref().map(AString::as_str)
-                            == short.as_ref().map(AString::as_str))
-            }) {
-                spec.flags.push(FlagSpec {
-                    long,
-                    short,
-                    value_hint: None,
-                    description: desc,
-                });
-            }
+            spec.flags.push(FlagSpec {
+                long: long.map(|name| {
+                    let mut text = String::from_str("--");
+                    text.push_str(name);
+                    text
+                }),
+                short: short.map(|name| {
+                    let mut text = String::from_str("-");
+                    text.push_str(name);
+                    text
+                }),
+                value_hint: None,
+                description: String::from_str(desc),
+            });
         } else if is_top_subcmd_cond
             && let Some(arg) = sub_arg
             && !arg.contains(' ')
             && !arg.starts_with('-')
             && !arg.starts_with('(')
-            && !spec.subcommands.iter().any(|s| s.name.as_str() == arg)
         {
             spec.subcommands.push(SubcommandSpec {
-                name: String::from_str_in(arg, alloc),
-                description: desc,
+                name: String::from_str(arg),
+                description: String::from_str(desc),
             });
         }
+        tokens.drop_with_alloc_elems(alloc);
     }
+    deduplicate(&mut spec);
     spec
 }
 
 /// Parse formatted `man` page text (stripping overstrikes) for flags into `alloc`.
 pub fn parse_man_output_in<'a>(cmd: &str, raw: &str, alloc: Alloc<'a>) -> CliSpec<'a> {
-    let clean = strip_ansi_and_overstrike_in(raw, alloc);
+    with alloc = alloc { parse_man(cmd, raw) }
+}
+
+fn parse_man<'a>(cmd: &str, raw: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
+    let clean = strip_ansi_and_overstrike_in(raw);
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Man, alloc);
-    let mut lines: AVec<'a, &str> = Vec::new_in(alloc);
+    let mut lines: Vec<&str> = Vec::new();
     for l in clean.as_str().lines() {
         lines.push(l);
     }
@@ -170,24 +175,20 @@ pub fn parse_man_output_in<'a>(cmd: &str, raw: &str, alloc: Alloc<'a>) -> CliSpe
                 }
             }
 
-            if (short.is_some() || long.is_some())
-                && !spec.flags.iter().any(|e| {
-                    (long.is_some() && e.long.as_ref().map(AString::as_str) == long)
-                        || (long.is_none()
-                            && short.is_some()
-                            && e.short.as_ref().map(AString::as_str) == short)
-                })
-            {
+            if short.is_some() || long.is_some() {
                 spec.flags.push(FlagSpec {
-                    long: long.map(|l| String::from_str_in(l, alloc)),
-                    short: short.map(|s| String::from_str_in(s, alloc)),
-                    value_hint: value_hint.map(|h| String::from_str_in(h, alloc)),
-                    description: String::from_str_in(desc_str, alloc),
+                    long: long.map(|l| String::from_str(l)),
+                    short: short.map(|s| String::from_str(s)),
+                    value_hint: value_hint.map(|h| String::from_str(h)),
+                    description: String::from_str(desc_str),
                 });
             }
         }
         i += 1;
     }
+    lines.free();
+    clean.free();
+    deduplicate(&mut spec);
     spec
 }
 
@@ -198,10 +199,20 @@ pub fn parse_man_output_in<'a>(cmd: &str, raw: &str, alloc: Alloc<'a>) -> CliSpe
 /// dash separator (` - `, ` -- `, ` – `, ` — `, ` ‐ `, ` − `) if present, and truncates cleanly
 /// to at most 220 UTF-8 bytes on a char boundary.
 pub fn parse_man_summary_in<'a>(src: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
-    const MAX_SUMMARY_BYTES: usize = 220;
+    with alloc = alloc {
+        let clean = strip_ansi_and_overstrike_in(src);
+        let mut joined = String::new();
+        let summary = summary_text(clean.as_str(), &mut joined)
+            .map(|text| AString::from_str_in(text, alloc));
+        joined.free();
+        clean.free();
+        summary
+    }
+}
 
-    let clean = strip_ansi_and_overstrike_in(src, alloc);
-    let mut lines = clean.as_str().lines();
+fn summary_text<'s>(clean: &str, joined: &'s mut String) -> Option<&'s str> using alloc: Alloc<'_> {
+    const MAX_SUMMARY_BYTES: usize = 220;
+    let mut lines = clean.lines();
 
     let mut name_indent = None;
     for raw_line in lines.by_ref() {
@@ -213,7 +224,6 @@ pub fn parse_man_summary_in<'a>(src: &str, alloc: Alloc<'a>) -> Option<AString<'
     }
     let name_indent = name_indent?;
 
-    let mut joined = String::new_in(alloc);
     for raw_line in lines {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -229,7 +239,7 @@ pub fn parse_man_summary_in<'a>(src: &str, alloc: Alloc<'a>) -> Option<AString<'
         if !joined.as_str().is_empty() {
             joined.push(' ');
         }
-        push_collapsed_ws(&mut joined, trimmed);
+        push_collapsed_ws(joined, trimmed);
     }
 
     let full = joined.as_str().trim();
@@ -243,7 +253,7 @@ pub fn parse_man_summary_in<'a>(src: &str, alloc: Alloc<'a>) -> Option<AString<'
     if truncated.is_empty() {
         return None;
     }
-    Some(String::from_str_in(truncated, alloc))
+    Some(truncated)
 }
 
 fn is_all_caps_section_header(trimmed: &str, indent: usize, header_indent: usize) -> bool {
@@ -264,7 +274,7 @@ fn is_all_caps_section_header(trimmed: &str, indent: usize, header_indent: usize
     all_caps && indent <= header_indent
 }
 
-fn push_collapsed_ws(out: &mut AString<'_>, s: &str) {
+fn push_collapsed_ws(out: &mut String, s: &str) using alloc: Alloc<'_> {
     let mut prev_ws = false;
     for ch in s.chars() {
         if ch.is_whitespace() {
@@ -318,9 +328,9 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn split_shell_words_in<'a>(line: &str, alloc: Alloc<'a>) -> AVec<'a, AString<'a>> {
-    let mut out = Vec::new_in(alloc);
-    let mut cur = String::new_in(alloc);
+fn split_shell_words(line: &str) -> Vec<String> using alloc: Alloc<'_> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
     let mut quote: Option<char> = None;
     let mut escape = false;
     for ch in line.chars() {
@@ -343,7 +353,7 @@ fn split_shell_words_in<'a>(line: &str, alloc: Alloc<'a>) -> AVec<'a, AString<'a
             quote = Some(ch);
         } else if ch.is_whitespace() {
             if !cur.as_str().is_empty() {
-                out.push(core::mem::replace(&mut cur, String::new_in(alloc)));
+                out.push(replace_linear(&mut cur, String::new()));
             }
         } else {
             cur.push(ch);
@@ -351,6 +361,8 @@ fn split_shell_words_in<'a>(line: &str, alloc: Alloc<'a>) -> AVec<'a, AString<'a
     }
     if !cur.as_str().is_empty() {
         out.push(cur);
+    } else {
+        cur.free();
     }
     out
 }
@@ -372,13 +384,13 @@ complete -c fd -s I -l no-ignore -d 'Do not respect .(git|fd)ignore files'
 "#;
         let spec = parse_fish_completions_in("fd", fish, alloc);
         assert_eq!(spec.flags.len(), 2);
-        assert_eq!(spec.flags[0].long.as_ref().map(AString::as_str), Some("--hidden"));
-        assert_eq!(spec.flags[0].short.as_ref().map(AString::as_str), Some("-H"));
+        assert_eq!(spec.flags[0].long.as_deref(), Some("--hidden"));
+        assert_eq!(spec.flags[0].short.as_deref(), Some("-H"));
 
         let man = "OPTIONS\n     -a      Include directory entries whose names begin with a dot.\n     -l      List files in the long format.\n";
         let mspec = parse_man_output_in("ls", man, alloc);
-        assert!(mspec.flags.iter().any(|f| f.short.as_ref().map(AString::as_str) == Some("-a")));
-        assert!(mspec.flags.iter().any(|f| f.short.as_ref().map(AString::as_str) == Some("-l")));
+        assert!(mspec.flags.iter().any(|f| f.short.as_deref() == Some("-a")));
+        assert!(mspec.flags.iter().any(|f| f.short.as_deref() == Some("-l")));
     }
 
     #[test]
@@ -428,12 +440,16 @@ complete -c fd -s I -l no-ignore -d 'Do not respect .(git|fd)ignore files'
         assert!(parse_man_summary_in("SYNOPSIS\n     foo [bar]\n", alloc).is_none());
 
         // Long UTF-8 summary truncates cleanly to <= 220 bytes on a char boundary
-        let mut long_page = String::from_str_in("NAME\n     tool - ", alloc);
-        for _ in 0..80 {
-            long_page.push_str("\u{00e9}abc"); // 5 bytes each -> 400 bytes
-        }
-        long_page.push_str("\n\nDESCRIPTION\n");
-        let s4 = parse_man_summary_in(long_page.as_str(), alloc).expect("truncated");
+        let s4 = with alloc = alloc {
+            let mut long_page = String::from_str("NAME\n     tool - ");
+            for _ in 0..80 {
+                long_page.push_str("\u{00e9}abc"); // 5 bytes each -> 400 bytes
+            }
+            long_page.push_str("\n\nDESCRIPTION\n");
+            let summary = parse_man_summary_in(long_page.as_str(), alloc);
+            long_page.free();
+            summary
+        }.expect("truncated");
         assert!(s4.as_str().len() <= 220);
         assert!(s4.as_str().len() >= 215);
     }

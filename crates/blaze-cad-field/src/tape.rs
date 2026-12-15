@@ -47,7 +47,7 @@ use blaze_blake3::Hasher;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::Planted;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, replace_linear};
 
 use crate::Limits;
 use crate::error::{CompileError, DecodeError};
@@ -252,21 +252,36 @@ pub(crate) struct RInstr {
 
 /// A compiled field (see the module).
 pub struct Tape<'a> {
-    pub(crate) instrs: AVec<'a, Instr>,
-    pub(crate) pool: AVec<'a, f64>,
-    pub(crate) tables: AVec<'a, Table>,
-    pub(crate) data: AVec<'a, f64>,
-    pub(crate) grid_blocks: AVec<'a, [f64; 2]>,
-    pub(crate) grid_summaries: AVec<'a, GridSummary>,
+    alloc: Alloc<'a>,
+    pub(crate) instrs: Vec<Instr>,
+    pub(crate) pool: Vec<f64>,
+    pub(crate) tables: Vec<Table>,
+    pub(crate) data: Vec<f64>,
+    pub(crate) grid_blocks: Vec<[f64; 2]>,
+    pub(crate) grid_summaries: Vec<GridSummary>,
     pub(crate) root: u32,
     pub(crate) level: Level,
     pub(crate) aabb: Aabb3,
     pub(crate) sites: u32,
-    pub(crate) prog: AVec<'a, RInstr>,
+    pub(crate) prog: Vec<RInstr>,
     pub(crate) regs: u32,
     pub(crate) out: u16,
     pub(crate) digest: Digest,
     pub(crate) limits: Limits,
+}
+
+impl Drop for Tape<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.instrs.clear_and_free();
+            self.pool.clear_and_free();
+            self.tables.clear_and_free();
+            self.data.clear_and_free();
+            self.grid_blocks.clear_and_free();
+            self.grid_summaries.clear_and_free();
+            self.prog.clear_and_free();
+        }
+    }
 }
 
 /// The schema text the schema digest is taken of: the op table and the layout. Any change to
@@ -282,23 +297,6 @@ pub fn schema_digest() -> Digest {
     let mut h = Hasher::new_derive_key("blaze-cad-field tape schema 1");
     h.update(SCHEMA.as_bytes());
     h.finalize()
-}
-
-/// Where encoded bytes go: a byte vector, or a hasher.
-pub(crate) trait Sink {
-    fn put(&mut self, bytes: &[u8]);
-}
-
-impl Sink for AVec<'_, u8> {
-    fn put(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-}
-
-impl Sink for Hasher {
-    fn put(&mut self, bytes: &[u8]) {
-        self.update(bytes);
-    }
 }
 
 /// What a write includes.
@@ -373,52 +371,52 @@ impl<'a> Tape<'a> {
     }
 
     /// Appends the encoding to `out`.
-    pub fn encode(&self, out: &mut AVec<'_, u8>) {
+    pub fn encode(&self, out: &mut Vec<u8>) using alloc: Alloc<'_> {
         self.encode_with(out, blaze_own::planted::NoPlant);
     }
 
     /// [`Tape::encode`] through the plant seam.
-    pub fn encode_with(&self, out: &mut AVec<'_, u8>, plant: impl Planted<CadPlant>) {
+    pub fn encode_with(&self, out: &mut Vec<u8>, plant: impl Planted<CadPlant>) using alloc: Alloc<'_> {
         let parts = Writes { aabb: true, pool: true, pool_as_f32: plant.has(CadPlant::EncodeConstsAsF32) };
-        self.write(out, parts);
+        self.write(|bytes| with alloc = alloc { out.extend_from_slice(bytes) }, parts);
     }
 
-    fn write<S: Sink>(&self, s: &mut S, parts: Writes) {
-        s.put(&MAGIC);
-        s.put(&schema_digest());
-        s.put(&[self.level as u8, 0, 0, 0]);
-        s.put(&self.root.to_le_bytes());
+    fn write(&self, mut put: impl FnMut(&[u8]), parts: Writes) {
+        put(&MAGIC);
+        put(&schema_digest());
+        put(&[self.level as u8, 0, 0, 0]);
+        put(&self.root.to_le_bytes());
         for n in [self.instrs.len(), self.pool.len(), self.tables.len(), self.data.len()] {
-            s.put(&(n as u32).to_le_bytes());
+            put(&(n as u32).to_le_bytes());
         }
         if parts.aabb {
             for v in self.aabb.lo.to_array().iter().chain(self.aabb.hi.to_array().iter()) {
-                s.put(&v.to_bits().to_le_bytes());
+                put(&v.to_bits().to_le_bytes());
             }
         }
         for i in self.instrs.iter() {
-            s.put(&[i.op as u8, 0, 0, 0]);
+            put(&[i.op as u8, 0, 0, 0]);
             for a in i.args {
-                s.put(&a.to_le_bytes());
+                put(&a.to_le_bytes());
             }
-            s.put(&i.extra.to_le_bytes());
+            put(&i.extra.to_le_bytes());
         }
         if parts.pool {
             for v in self.pool.iter() {
                 let v = if parts.pool_as_f32 { f64::from(*v as f32) } else { *v };
-                s.put(&v.to_bits().to_le_bytes());
+                put(&v.to_bits().to_le_bytes());
             }
         }
         for t in self.tables.iter() {
-            s.put(&[t.kind as u8, 0, 0, 0]);
-            s.put(&t.start.to_le_bytes());
-            s.put(&t.len.to_le_bytes());
+            put(&[t.kind as u8, 0, 0, 0]);
+            put(&t.start.to_le_bytes());
+            put(&t.len.to_le_bytes());
             for v in t.head {
-                s.put(&v.to_bits().to_le_bytes());
+                put(&v.to_bits().to_le_bytes());
             }
         }
         for v in self.data.iter() {
-            s.put(&v.to_bits().to_le_bytes());
+            put(&v.to_bits().to_le_bytes());
         }
     }
 
@@ -459,7 +457,7 @@ impl<'a> Tape<'a> {
             *v = f64::from_bits(r.u64()?);
         }
         let aabb = Aabb3::new(Vec3::new(f[0], f[1], f[2]), Vec3::new(f[3], f[4], f[5]));
-        let mut instrs: AVec<'a, Instr> = Vec::with_capacity_in(n as usize, alloc);
+        let mut instrs = with alloc = alloc { crate::work_vec::<Instr>(n as usize) };
         for at in 0..n {
             let b = r.take(4)?;
             let Some(op) = Op::from_byte(b[0]) else {
@@ -484,16 +482,17 @@ impl<'a> Tape<'a> {
             if !ok_extra {
                 return Err(if op.table() { DecodeError::Table { at: u64::from(at) } } else { DecodeError::Pool { at: u64::from(at) } });
             }
-            instrs.push(Instr { op, args, extra });
+            with alloc = alloc { instrs.push(Instr { op, args, extra }) };
         }
         if root >= n {
             return Err(DecodeError::Root { root, len: u64::from(n) });
         }
-        let mut pool: AVec<'a, f64> = Vec::with_capacity_in(np as usize, alloc);
+        let mut pool = with alloc = alloc { crate::work_vec::<f64>(np as usize) };
         for _ in 0..np {
-            pool.push(f64::from_bits(r.u64()?));
+            let value = f64::from_bits(r.u64()?);
+            with alloc = alloc { pool.push(value) };
         }
-        let mut tables: AVec<'a, Table> = Vec::with_capacity_in(nt as usize, alloc);
+        let mut tables = with alloc = alloc { crate::work_vec::<Table>(nt as usize) };
         for at in 0..nt {
             let b = r.take(4)?;
             let kind = match b[0] {
@@ -518,7 +517,7 @@ impl<'a> Tape<'a> {
             if b[1..4] != [0, 0, 0] || !fits || !shaped {
                 return Err(DecodeError::Table { at: u64::from(at) });
             }
-            tables.push(Table { kind, head, start, len });
+            with alloc = alloc { tables.push(Table { kind, head, start, len }) };
         }
         for (at, i) in instrs.iter().enumerate() {
             let want = match i.op {
@@ -532,15 +531,22 @@ impl<'a> Tape<'a> {
                 return Err(DecodeError::Table { at: at as u64 });
             }
         }
-        let mut data: AVec<'a, f64> = Vec::with_capacity_in(nd as usize, alloc);
+        let mut data = with alloc = alloc { crate::work_vec::<f64>(nd as usize) };
         for _ in 0..nd {
-            data.push(f64::from_bits(r.u64()?));
+            let value = f64::from_bits(r.u64()?);
+            with alloc = alloc { data.push(value) };
         }
         if r.at != bytes.len() {
             return Err(DecodeError::Trailing { extra: (bytes.len() - r.at) as u64 });
         }
-        let parts = Parts { instrs, pool, tables, data, root };
-        finish(parts, level, aabb, limits, alloc, blaze_own::planted::NoPlant).map_err(|e| match e {
+        let parts = Parts {
+            instrs: LinearGuard::dismiss(instrs),
+            pool: LinearGuard::dismiss(pool),
+            tables: LinearGuard::dismiss(tables),
+            data: LinearGuard::dismiss(data),
+            root,
+        };
+        with alloc = alloc { finish(parts, level, aabb, limits, blaze_own::planted::NoPlant) }.map_err(|e| match e {
             CompileError::TooWide { most } => DecodeError::TooWide { most },
             _ => DecodeError::TooLong { most },
         })
@@ -574,27 +580,39 @@ impl<'b> Reader<'b> {
 }
 
 /// The parts of a tape before its register program and digest.
-pub(crate) struct Parts<'a> {
-    pub instrs: AVec<'a, Instr>,
-    pub pool: AVec<'a, f64>,
-    pub tables: AVec<'a, Table>,
-    pub data: AVec<'a, f64>,
-    pub root: u32,
+#[blaze::linear]
+struct Parts {
+    instrs: Vec<Instr>,
+    pool: Vec<f64>,
+    tables: Vec<Table>,
+    data: Vec<f64>,
+    root: u32,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Parts {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Parts { instrs, pool, tables, data, root: _ } = self;
+        instrs.drop_with(alloc);
+        pool.drop_with(alloc);
+        tables.drop_with(alloc);
+        data.drop_with(alloc);
+    }
 }
 
 /// Builds the register program, counts the sites and takes the digest.
-pub(crate) fn finish<'a>(
-    parts: Parts<'a>,
+fn finish<'a>(
+    #[blaze::consumes] parts: Parts,
     level: Level,
     aabb: Aabb3,
     limits: Limits,
-    alloc: Alloc<'a>,
     plant: impl Planted<CadPlant>,
-) -> Result<Tape<'a>, CompileError> {
-    let Parts { instrs, pool, tables, data, root } = parts;
+) -> Result<Tape<'a>, CompileError> using alloc: Alloc<'a> {
+    let parts = LinearGuard::new(parts, move |parts: Parts| parts.drop_with(alloc));
+    let root = parts.root;
+    let Parts { instrs, tables, data, .. } = &*parts;
     let n = instrs.len();
     // Last uses: a value is freed after the last instruction reading it; the root never is.
-    let mut last: AVec<'a, u32> = Vec::with_capacity_in(n, alloc);
+    let mut last = crate::work_vec::<u32>(n);
     for j in 0..n {
         last.push(j as u32);
     }
@@ -604,9 +622,9 @@ pub(crate) fn finish<'a>(
         }
     }
     last[root as usize] = u32::MAX;
-    let mut reg: AVec<'a, u16> = Vec::with_capacity_in(n, alloc);
-    let mut free: AVec<'a, u16> = Vec::new_in(alloc);
-    let mut prog: AVec<'a, RInstr> = Vec::with_capacity_in(n, alloc);
+    let mut reg = crate::work_vec::<u16>(n);
+    let mut free = crate::work_vec::<u16>(0);
+    let mut prog = crate::work_vec::<RInstr>(n);
     let mut next: u32 = 0;
     let mut sites = 0u32;
     for (j, i) in instrs.iter().enumerate() {
@@ -638,8 +656,8 @@ pub(crate) fn finish<'a>(
     }
     let out = reg[root as usize];
     // Deterministic 2-level coarse min-max block summaries (4^3 and 16^3) for `Grid3` tables.
-    let mut grid_blocks: AVec<'a, [f64; 2]> = Vec::new_in(alloc);
-    let mut grid_summaries: AVec<'a, GridSummary> = Vec::with_capacity_in(tables.len(), alloc);
+    let mut grid_blocks = crate::work_vec::<[f64; 2]>(0);
+    let mut grid_summaries = crate::work_vec::<GridSummary>(tables.len());
     for tb in tables.iter() {
         if tb.kind != TableKind::Grid3 {
             grid_summaries.push(GridSummary { b1_start: 0, b1_dims: [0; 3], b2_start: 0, b2_dims: [0; 3] });
@@ -696,18 +714,20 @@ pub(crate) fn finish<'a>(
             b2_dims: [b2[0] as u32, b2[1] as u32, b2[2] as u32],
         });
     }
+    let Parts { instrs, pool, tables, data, root } = LinearGuard::dismiss(parts);
     let mut tape = Tape {
+        alloc,
         instrs,
         pool,
         tables,
         data,
-        grid_blocks,
-        grid_summaries,
+        grid_blocks: LinearGuard::dismiss(grid_blocks),
+        grid_summaries: LinearGuard::dismiss(grid_summaries),
         root,
         level,
         aabb,
         sites,
-        prog,
+        prog: LinearGuard::dismiss(prog),
         regs: next,
         out,
         digest: [0; 32],
@@ -715,7 +735,7 @@ pub(crate) fn finish<'a>(
     };
     let mut h = Hasher::new_derive_key("blaze-cad-field tape 1");
     let skip = plant.has(CadPlant::TapeDigestSkipsConsts);
-    tape.write(&mut h, Writes { aabb: false, pool: !skip, pool_as_f32: false });
+    tape.write(|bytes| { h.update(bytes); }, Writes { aabb: false, pool: !skip, pool_as_f32: false });
     tape.digest = h.finalize();
     Ok(tape)
 }
@@ -742,15 +762,26 @@ enum Folded {
 pub(crate) struct Emit<'a> {
     alloc: Alloc<'a>,
     most: u32,
-    pub instrs: AVec<'a, Instr>,
-    pub pool: AVec<'a, f64>,
-    pub tables: AVec<'a, Table>,
-    pub data: AVec<'a, f64>,
+    pub instrs: Vec<Instr>,
+    pub pool: Vec<f64>,
+    pub tables: Vec<Table>,
+    pub data: Vec<f64>,
     by_instr: Map<Instr, u32, FixedState, Alloc<'a>>,
     by_group: Map<[u64; 7], u32, FixedState, Alloc<'a>>,
     by_table: Map<(u8, u64), u32, FixedState, Alloc<'a>>,
     /// Whether a fold may have left an emitted instruction unread.
     pub orphans: bool,
+}
+
+impl Drop for Emit<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.instrs.clear_and_free();
+            self.pool.clear_and_free();
+            self.tables.clear_and_free();
+            self.data.clear_and_free();
+        }
+    }
 }
 
 impl<'a> Emit<'a> {
@@ -759,10 +790,10 @@ impl<'a> Emit<'a> {
         Emit {
             alloc,
             most: limits.most_instrs,
-            instrs: Vec::new_in(alloc),
-            pool: Vec::new_in(alloc),
-            tables: Vec::new_in(alloc),
-            data: Vec::new_in(alloc),
+            instrs: Vec::new(),
+            pool: Vec::new(),
+            tables: Vec::new(),
+            data: Vec::new(),
             by_instr: Map::new(map()),
             by_group: Map::new(map()),
             by_table: Map::new(map()),
@@ -781,7 +812,7 @@ impl<'a> Emit<'a> {
             return *i;
         }
         let i = self.pool.len() as u32;
-        self.pool.extend_from_slice(values);
+        with alloc = self.alloc { self.pool.extend_from_slice(values) };
         self.by_group.insert(key, i);
         i
     }
@@ -793,8 +824,8 @@ impl<'a> Emit<'a> {
         }
         let i = self.tables.len() as u32;
         let start = self.data.len() as u32;
-        self.data.extend_from_slice(rows);
-        self.tables.push(Table { kind, head, start, len: rows.len() as u32 });
+        with alloc = self.alloc { self.data.extend_from_slice(rows) };
+        with alloc = self.alloc { self.tables.push(Table { kind, head, start, len: rows.len() as u32 }) };
         self.by_table.insert((kind as u8, key), i);
         i
     }
@@ -881,7 +912,7 @@ impl<'a> Emit<'a> {
             return Err(CompileError::TooLong { most: u64::from(self.most) });
         }
         let v = self.instrs.len() as u32;
-        self.instrs.push(i);
+        with alloc = self.alloc { self.instrs.push(i) };
         self.by_instr.insert(i, v);
         Ok(v)
     }
@@ -893,8 +924,14 @@ impl<'a> Emit<'a> {
     }
 
     /// The parts, for [`finish`].
-    pub fn into_parts(self, root: u32) -> Parts<'a> {
-        Parts { instrs: self.instrs, pool: self.pool, tables: self.tables, data: self.data, root }
+    fn into_parts(mut self, root: u32) -> Parts {
+        Parts {
+            instrs: replace_linear(&mut self.instrs, Vec::new()),
+            pool: replace_linear(&mut self.pool, Vec::new()),
+            tables: replace_linear(&mut self.tables, Vec::new()),
+            data: replace_linear(&mut self.data, Vec::new()),
+            root,
+        }
     }
 
     pub fn alloc(&self) -> Alloc<'a> {
@@ -928,12 +965,12 @@ const NONE: u32 = u32::MAX;
 pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite: impl Fn(u32, &Instr) -> Rw) -> Result<u32, CompileError> {
     let alloc = out.alloc();
     let n = src.instrs.len();
-    let mut map: AVec<'_, u32> = Vec::with_capacity_in(n, alloc);
+    let mut map = with alloc = alloc { crate::work_vec::<u32>(n) };
     for _ in 0..n {
-        map.push(NONE);
+        with alloc = alloc { map.push(NONE) };
     }
-    let mut stack: AVec<'_, (u32, bool)> = Vec::new_in(alloc);
-    stack.push((root, false));
+    let mut stack = with alloc = alloc { crate::work_vec::<(u32, bool)>(0) };
+    with alloc = alloc { stack.push((root, false)) };
     while let Some((i, ready)) = stack.pop() {
         if map[i as usize] != NONE {
             continue;
@@ -946,10 +983,10 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
             Rw::Row(_) => ([0; 4], 0),
         };
         if !ready {
-            stack.push((i, true));
+            with alloc = alloc { stack.push((i, true)) };
             for k in (0..nd).rev() {
                 if map[deps[k] as usize] == NONE {
-                    stack.push((deps[k], false));
+                    with alloc = alloc { stack.push((deps[k], false)) };
                 }
             }
             continue;
@@ -1000,13 +1037,13 @@ pub(crate) fn rebuild<'a>(
 ) -> Result<Tape<'a>, CompileError> {
     let mut first = Emit::new(alloc, &limits);
     let r1 = emit_from(src, root, &mut first, rewrite)?;
-    let (parts, root) = if first.orphans {
+    let parts = if first.orphans {
         let mut second = Emit::new(alloc, &limits);
         let r2 = emit_from(Source::of_emit(&first), r1, &mut second, |_, _| Rw::Keep)?;
-        (second.into_parts(r2), r2)
+        second.into_parts(r2)
     } else {
-        (first.into_parts(r1), r1)
+        first.into_parts(r1)
     };
-    let _ = root;
-    finish(parts, level, aabb, limits, alloc, plant)
+
+    with alloc = alloc { finish(parts, level, aabb, limits, plant) }
 }

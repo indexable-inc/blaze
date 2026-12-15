@@ -375,8 +375,11 @@ fn hex_colour(s: &str) -> Option<[f32; 3]> {
 mod tests {
     use super::{Model, VoxelsError, VoxelsWhat};
 
-    fn said(e: VoxelsError<'_>) -> blaze_own::AString<'static> {
-        blaze_text::text_in(blaze_own::testing::heap().alloc(), |out| blaze_text::Writes::show(out, &e))
+    fn assert_said(e: VoxelsError<'_>, expected: &str) {
+        let mut out = blaze_own::FixedString::<128>::new();
+        blaze_text::Writes::show(&mut out, &e);
+        assert!(!out.is_refused());
+        assert_eq!(out.as_str(), expected);
     }
 
     /// The refusal names the line and the word, with the text the String form had.
@@ -386,13 +389,13 @@ mod tests {
             panic!("an unknown ink parsed");
         };
         assert!(e == VoxelsError { line: 4, what: VoxelsWhat::NoSuchInk { name: "belly" } });
-        assert!(said(e) == "line 4: no ink is called `belly`");
+        assert_said(e, "line 4: no ink is called `belly`");
         let Err(e) = Model::parse("voxels 2\n") else { panic!("a second version parsed") };
-        assert!(said(e) == "line 1: a voxels file starts with `voxels 1`");
+        assert_said(e, "line 1: a voxels file starts with `voxels 1`");
         let Err(e) = Model::parse("// nothing\n") else { panic!("an empty file parsed") };
         assert!(e == VoxelsError { line: 0, what: VoxelsWhat::NoHeader });
         let Err(e) = Model::parse("voxels 1\npart body at x 0 0\n") else { panic!("a word for a number parsed") };
-        assert!(said(e) == "line 2: `x` is not a number");
+        assert_said(e, "line 2: `x` is not a number");
     }
 
     #[test]

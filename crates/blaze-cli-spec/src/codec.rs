@@ -2,9 +2,17 @@
 
 use core::fmt::Write as _;
 
-use blaze_own::{AString, Alloc, String};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
 
 use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
+
+// Four fixed bytes plus at most 39 and 20 decimal digits.
+fn cache_header(bin_mtime: u128, bin_len: u64) -> FixedString<63> {
+    let mut header = FixedString::new();
+    write!(header, "v1\t{bin_mtime}\t{bin_len}").expect("bounded cache header");
+    header
+}
 
 /// Encode `spec` with binary stamp `(bin_mtime, bin_len)` into `alloc`.
 pub fn encode_cache_in<'a>(
@@ -12,32 +20,35 @@ pub fn encode_cache_in<'a>(
     bin_mtime: u128,
     bin_len: u64,
     alloc: Alloc<'a>,
-) -> AString<'a> {
-    let mut out = String::new_in(alloc);
-    let _ = writeln!(out, "v1\t{bin_mtime}\t{bin_len}");
-    for f in spec.flags.iter() {
-        out.push_str("F\t");
-        if let Some(l) = f.long.as_ref() {
-            push_sanitized(&mut out, l.as_str());
-        }
-        out.push('\t');
-        if let Some(s) = f.short.as_ref() {
-            push_sanitized(&mut out, s.as_str());
-        }
-        out.push('\t');
-        if let Some(h) = f.value_hint.as_ref() {
-            push_sanitized(&mut out, h.as_str());
-        }
-        out.push('\t');
-        push_sanitized(&mut out, f.description.as_str());
+) -> LinearGuard<String, impl FnOnce(String) + use<'a>> {
+    let mut out = LinearGuard::new(String::new(), move |s| s.drop_with(alloc));
+    with alloc = alloc {
+        out.push_str(cache_header(bin_mtime, bin_len).as_str());
         out.push('\n');
-    }
-    for s in spec.subcommands.iter() {
-        out.push_str("S\t");
-        push_sanitized(&mut out, s.name.as_str());
-        out.push('\t');
-        push_sanitized(&mut out, s.description.as_str());
-        out.push('\n');
+        for f in spec.flags.iter() {
+            out.push_str("F\t");
+            if let Some(l) = f.long.as_ref() {
+                push_sanitized(&mut out, l.as_str());
+            }
+            out.push('\t');
+            if let Some(s) = f.short.as_ref() {
+                push_sanitized(&mut out, s.as_str());
+            }
+            out.push('\t');
+            if let Some(h) = f.value_hint.as_ref() {
+                push_sanitized(&mut out, h.as_str());
+            }
+            out.push('\t');
+            push_sanitized(&mut out, f.description.as_str());
+            out.push('\n');
+        }
+        for s in spec.subcommands.iter() {
+            out.push_str("S\t");
+            push_sanitized(&mut out, s.name.as_str());
+            out.push('\t');
+            push_sanitized(&mut out, s.description.as_str());
+            out.push('\n');
+        }
     }
     out
 }
@@ -52,44 +63,44 @@ pub fn decode_cache_in<'a>(
 ) -> Option<CliSpec<'a>> {
     let mut lines = raw.lines();
     let header = lines.next()?;
-    let mut expected = String::new_in(alloc);
-    let _ = write!(expected, "v1\t{bin_mtime}\t{bin_len}");
-    if header != expected.as_str() {
+    if header != cache_header(bin_mtime, bin_len).as_str() {
         return None;
     }
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Help, alloc);
-    for line in lines {
-        let mut parts = line.splitn(5, '\t');
-        match parts.next() {
-            Some("F") => {
-                let long = parts.next().unwrap_or("");
-                let short = parts.next().unwrap_or("");
-                let hint = parts.next().unwrap_or("");
-                let desc = parts.next().unwrap_or("");
-                spec.flags.push(FlagSpec {
-                    long: (!long.is_empty()).then(|| String::from_str_in(long, alloc)),
-                    short: (!short.is_empty()).then(|| String::from_str_in(short, alloc)),
-                    value_hint: (!hint.is_empty()).then(|| String::from_str_in(hint, alloc)),
-                    description: String::from_str_in(desc, alloc),
-                });
-            }
-            Some("S") => {
-                let name = parts.next().unwrap_or("");
-                let desc = parts.next().unwrap_or("");
-                if !name.is_empty() {
-                    spec.subcommands.push(SubcommandSpec {
-                        name: String::from_str_in(name, alloc),
-                        description: String::from_str_in(desc, alloc),
+    with alloc = alloc {
+        for line in lines {
+            let mut parts = line.splitn(5, '\t');
+            match parts.next() {
+                Some("F") => {
+                    let long = parts.next().unwrap_or("");
+                    let short = parts.next().unwrap_or("");
+                    let hint = parts.next().unwrap_or("");
+                    let desc = parts.next().unwrap_or("");
+                    spec.flags.push(FlagSpec {
+                        long: (!long.is_empty()).then(|| String::from_str(long)),
+                        short: (!short.is_empty()).then(|| String::from_str(short)),
+                        value_hint: (!hint.is_empty()).then(|| String::from_str(hint)),
+                        description: String::from_str(desc),
                     });
                 }
+                Some("S") => {
+                    let name = parts.next().unwrap_or("");
+                    let desc = parts.next().unwrap_or("");
+                    if !name.is_empty() {
+                        spec.subcommands.push(SubcommandSpec {
+                            name: String::from_str(name),
+                            description: String::from_str(desc),
+                        });
+                    }
+                }
+                Some(_) | None => {}
             }
-            _ => {}
         }
     }
     Some(spec)
 }
 
-fn push_sanitized(out: &mut AString<'_>, s: &str) {
+fn push_sanitized(out: &mut String, s: &str) using alloc: Alloc<'_> {
     for ch in s.chars() {
         if matches!(ch, '\t' | '\n' | '\r') {
             out.push(' ');
@@ -113,5 +124,29 @@ mod tests {
         assert_eq!(decoded.flags.len(), spec.flags.len());
         assert_eq!(decoded.subcommands.len(), spec.subcommands.len());
         assert!(decode_cache_in("claude", encoded.as_str(), 43, 999, alloc).is_none());
+    }
+
+    #[test]
+    fn merge_keeps_first_match_after_learning_a_short_name() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut base = decode_cache_in(
+            "tool",
+            "v1\t0\t0\nF\t--first\t\t\t\nF\t--second\t-x\t\tsecond\nS\tshow\t",
+            0, 0, alloc,
+        ).expect("base");
+        {
+            let incoming = decode_cache_in(
+                "tool",
+                "v1\t0\t0\nF\t--first\t-x\t\t\nF\t\t-x\t<arg>\tfirst\nS\tshow\tShow it",
+                0, 0, alloc,
+            ).expect("incoming");
+            base.merge_from(&incoming, alloc);
+        }
+        assert_eq!(base.flags.len(), 2);
+        assert_eq!(base.flags[0].value_hint.as_deref(), Some("<arg>"));
+        assert_eq!(base.flags[0].description.as_str(), "first");
+        assert_eq!(base.flags[1].description.as_str(), "second");
+        assert_eq!(base.subcommands.len(), 1);
+        assert_eq!(base.subcommands[0].description.as_str(), "Show it");
     }
 }

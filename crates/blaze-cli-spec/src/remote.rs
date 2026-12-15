@@ -4,9 +4,10 @@
 //! `npm/bun/pnpm/yarn`, `brew`), builds percent-encoded API endpoints, and parses JSON responses
 //! with a zero-dependency streaming recursive-descent scanner over explicit `blaze_own::Alloc<'a>`.
 
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{AVec, Alloc, DropWith, FixedString, LinearGuard, replace_linear, take_option};
 
 const MAX_JSON_DEPTH: usize = 64;
 
@@ -38,77 +39,185 @@ impl RemoteProvider {
 }
 
 /// Active remote completion context parsed from the command line before the cursor.
-#[derive(Debug, PartialEq, Eq)]
 pub struct RemoteContext<'a> {
     pub provider: RemoteProvider,
-    pub query: AString<'a>,
+    pub query: String,
     /// Byte offset in `line_before_cursor` where the active query token begins.
     pub replace_start: usize,
     /// Helpful placeholder shown when `query` is empty or too short.
     pub hint: &'static str,
+    alloc: Alloc<'a>,
+}
+
+impl fmt::Debug for RemoteContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteContext")
+            .field("provider", &self.provider)
+            .field("query", &self.query.as_str())
+            .field("replace_start", &self.replace_start)
+            .field("hint", &self.hint)
+            .finish()
+    }
+}
+
+impl PartialEq for RemoteContext<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.query == other.query
+            && self.replace_start == other.replace_start
+            && self.hint == other.hint
+    }
+}
+
+impl Eq for RemoteContext<'_> {}
+
+impl Drop for RemoteContext<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.query, String::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> RemoteContext<'a> {
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> RemoteContext<'b> {
-        RemoteContext {
-            provider: self.provider,
-            query: String::from_str_in(self.query.as_str(), alloc),
-            replace_start: self.replace_start,
-            hint: self.hint,
+        with alloc = alloc {
+            RemoteContext {
+                provider: self.provider,
+                query: String::from_str(&self.query),
+                replace_start: self.replace_start,
+                hint: self.hint,
+                alloc,
+            }
         }
     }
 }
 
 /// Concrete remote API endpoint and cache key derived from `(provider, query)`.
-#[derive(Debug, PartialEq, Eq)]
 pub struct RemoteEndpoint<'a> {
-    pub url: AString<'a>,
+    pub url: String,
     /// Relative GitHub API path for `gh api <path>` when authenticated via `gh` CLI.
-    pub gh_api_path: Option<AString<'a>>,
-    pub cache_key: AString<'a>,
+    pub gh_api_path: Option<String>,
+    pub cache_key: String,
+    alloc: Alloc<'a>,
+}
+
+impl fmt::Debug for RemoteEndpoint<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteEndpoint")
+            .field("url", &self.url.as_str())
+            .field("gh_api_path", &self.gh_api_path.as_deref())
+            .field("cache_key", &self.cache_key.as_str())
+            .finish()
+    }
+}
+
+impl PartialEq for RemoteEndpoint<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url
+            && self.gh_api_path == other.gh_api_path
+            && self.cache_key == other.cache_key
+    }
+}
+
+impl Eq for RemoteEndpoint<'_> {}
+
+impl Drop for RemoteEndpoint<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.url, String::new()).drop_with(self.alloc);
+        take_option(&mut self.gh_api_path).drop_with(self.alloc);
+        replace_linear(&mut self.cache_key, String::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> RemoteEndpoint<'a> {
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> RemoteEndpoint<'b> {
-        RemoteEndpoint {
-            url: String::from_str_in(self.url.as_str(), alloc),
-            gh_api_path: self
-                .gh_api_path
-                .as_ref()
-                .map(|s| String::from_str_in(s.as_str(), alloc)),
-            cache_key: String::from_str_in(self.cache_key.as_str(), alloc),
+        with alloc = alloc {
+            RemoteEndpoint {
+                url: String::from_str(&self.url),
+                gh_api_path: self.gh_api_path.as_deref().map(|s| String::from_str(s)),
+                cache_key: String::from_str(&self.cache_key),
+                alloc,
+            }
         }
     }
 }
 
 /// One remote autocomplete candidate parsed from a provider response.
-#[derive(Debug, PartialEq, Eq)]
 pub struct RemoteCandidate<'a> {
-    pub label: AString<'a>,
-    pub insert: AString<'a>,
-    pub detail: AString<'a>,
-    pub doc: AString<'a>,
-    pub owner_login: Option<AString<'a>>,
-    pub avatar_url: Option<AString<'a>>,
+    pub label: String,
+    pub insert: String,
+    pub detail: String,
+    pub doc: String,
+    pub owner_login: Option<String>,
+    pub avatar_url: Option<String>,
     pub popularity: u64,
+    alloc: Alloc<'a>,
+}
+
+impl fmt::Debug for RemoteCandidate<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteCandidate")
+            .field("label", &self.label.as_str())
+            .field("insert", &self.insert.as_str())
+            .field("detail", &self.detail.as_str())
+            .field("doc", &self.doc.as_str())
+            .field("owner_login", &self.owner_login.as_deref())
+            .field("avatar_url", &self.avatar_url.as_deref())
+            .field("popularity", &self.popularity)
+            .finish()
+    }
+}
+
+impl PartialEq for RemoteCandidate<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label
+            && self.insert == other.insert
+            && self.detail == other.detail
+            && self.doc == other.doc
+            && self.owner_login == other.owner_login
+            && self.avatar_url == other.avatar_url
+            && self.popularity == other.popularity
+    }
+}
+
+impl Eq for RemoteCandidate<'_> {}
+
+impl Drop for RemoteCandidate<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.label, String::new()).drop_with(self.alloc);
+        replace_linear(&mut self.insert, String::new()).drop_with(self.alloc);
+        replace_linear(&mut self.detail, String::new()).drop_with(self.alloc);
+        replace_linear(&mut self.doc, String::new()).drop_with(self.alloc);
+        take_option(&mut self.owner_login).drop_with(self.alloc);
+        take_option(&mut self.avatar_url).drop_with(self.alloc);
+    }
 }
 
 impl<'a> RemoteCandidate<'a> {
+    fn empty(alloc: Alloc<'a>) -> Self {
+        Self {
+            label: String::new(),
+            insert: String::new(),
+            detail: String::new(),
+            doc: String::new(),
+            owner_login: None,
+            avatar_url: None,
+            popularity: 0,
+            alloc,
+        }
+    }
+
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> RemoteCandidate<'b> {
-        RemoteCandidate {
-            label: String::from_str_in(self.label.as_str(), alloc),
-            insert: String::from_str_in(self.insert.as_str(), alloc),
-            detail: String::from_str_in(self.detail.as_str(), alloc),
-            doc: String::from_str_in(self.doc.as_str(), alloc),
-            owner_login: self
-                .owner_login
-                .as_ref()
-                .map(|s| String::from_str_in(s.as_str(), alloc)),
-            avatar_url: self
-                .avatar_url
-                .as_ref()
-                .map(|s| String::from_str_in(s.as_str(), alloc)),
-            popularity: self.popularity,
+        with alloc = alloc {
+            RemoteCandidate {
+                label: String::from_str(&self.label),
+                insert: String::from_str(&self.insert),
+                detail: String::from_str(&self.detail),
+                doc: String::from_str(&self.doc),
+                owner_login: self.owner_login.as_deref().map(|s| String::from_str(s)),
+                avatar_url: self.avatar_url.as_deref().map(|s| String::from_str(s)),
+                popularity: self.popularity,
+                alloc,
+            }
         }
     }
 }
@@ -126,7 +235,8 @@ pub fn detect_remote_context<'a>(
     alloc: Alloc<'a>,
 ) -> Option<RemoteContext<'a>> {
     let (seg_start, seg) = current_command_segment(line_before_cursor);
-    let (mut tokens, trailing_ws) = tokenize_segment(seg_start, seg, alloc);
+    let (tokens, trailing_ws) = with alloc = alloc { tokenize_segment(seg_start, seg) };
+    let mut tokens = LinearGuard::new(tokens, |tokens| tokens.drop_with(alloc));
 
     let (active_text, replace_start) = if trailing_ws {
         ("", line_before_cursor.len())
@@ -161,7 +271,8 @@ pub fn detect_remote_context<'a>(
 
     Some(RemoteContext {
         provider,
-        query: String::from_str_in(query_text, alloc),
+        query: with alloc = alloc { String::from_str(query_text) },
+        alloc,
         replace_start: final_replace_start,
         hint: provider.hint(),
     })
@@ -237,13 +348,12 @@ fn current_command_segment(line: &str) -> (usize, &str) {
     (seg_start, &line[seg_start..])
 }
 
-fn tokenize_segment<'a, 's>(
+fn tokenize_segment<'s>(
     seg_start: usize,
     seg: &'s str,
-    alloc: Alloc<'a>,
-) -> (AVec<'a, Token<'s>>, bool) {
+) -> (Vec<Token<'s>>, bool) using alloc: Alloc<'_> {
     let bytes = seg.as_bytes();
-    let mut tokens = Vec::new_in(alloc);
+    let mut tokens = Vec::new();
     let mut i = 0usize;
     let mut ended_with_ws = true;
 
@@ -650,116 +760,51 @@ pub fn build_endpoint<'a>(
     query: &str,
     alloc: Alloc<'a>,
 ) -> Option<RemoteEndpoint<'a>> {
-    let q = query.trim();
-    if q.is_empty() {
-        return None;
-    }
-
-    match provider {
-        RemoteProvider::GitHubRepo { insert_git_url } => {
-            let mut gh_path = String::new_in(alloc);
-            gh_path.push_str("search/repositories?q=");
-            if let Some((owner, rest)) = q.split_once('/') {
-                let owner = owner.trim();
-                let rest = rest.trim();
-                if owner.is_empty() {
-                    return None;
-                }
-                if rest.is_empty() {
-                    gh_path.push_str("user:");
-                    push_percent_encoded(&mut gh_path, owner);
-                } else {
-                    push_percent_encoded(&mut gh_path, rest);
-                    gh_path.push_str("+user:");
-                    push_percent_encoded(&mut gh_path, owner);
-                }
-            } else {
-                if q.len() < 2 {
-                    return None;
-                }
-                push_percent_encoded(&mut gh_path, q);
-            }
-            gh_path.push_str("&sort=stars&per_page=10");
-
-            let mut url = String::new_in(alloc);
-            url.push_str("https://api.github.com/");
-            url.push_str(gh_path.as_str());
-
-            let mut cache_key = String::new_in(alloc);
-            cache_key.push_str(if insert_git_url {
-                "github-git:"
-            } else {
-                "github:"
-            });
-            cache_key.push_str(q);
-
-            Some(RemoteEndpoint {
-                url,
-                gh_api_path: Some(gh_path),
-                cache_key,
-            })
-        }
-        RemoteProvider::CratesIo => {
-            if q.len() < 2 {
-                return None;
-            }
-            let mut url = String::new_in(alloc);
-            url.push_str("https://crates.io/api/v1/crates?q=");
-            push_percent_encoded(&mut url, q);
-            url.push_str("&per_page=10");
-
-            let mut cache_key = String::new_in(alloc);
-            cache_key.push_str("crates:");
-            cache_key.push_str(q);
-
-            Some(RemoteEndpoint {
-                url,
-                gh_api_path: None,
-                cache_key,
-            })
-        }
-        RemoteProvider::NpmRegistry => {
-            if q.len() < 2 {
-                return None;
-            }
-            let mut url = String::new_in(alloc);
-            url.push_str("https://registry.npmjs.org/-/v1/search?text=");
-            push_percent_encoded(&mut url, q);
-            url.push_str("&size=10");
-
-            let mut cache_key = String::new_in(alloc);
-            cache_key.push_str("npm:");
-            cache_key.push_str(q);
-
-            Some(RemoteEndpoint {
-                url,
-                gh_api_path: None,
-                cache_key,
-            })
-        }
-        RemoteProvider::Homebrew => {
-            if q.len() < 2 {
-                return None;
-            }
-            let mut url = String::new_in(alloc);
-            url.push_str("https://formulae.brew.sh/api/formula/");
-            push_percent_encoded(&mut url, q);
-            url.push_str(".json");
-
-            let mut cache_key = String::new_in(alloc);
-            cache_key.push_str("brew:");
-            cache_key.push_str(q);
-
-            Some(RemoteEndpoint {
-                url,
-                gh_api_path: None,
-                cache_key,
-            })
-        }
-    }
+    with alloc = alloc { endpoint(provider, query.trim()) }
 }
 
-fn push_percent_encoded(out: &mut AString<'_>, s: &str) {
+fn endpoint<'a>(provider: RemoteProvider, q: &str) -> Option<RemoteEndpoint<'a>> using alloc: Alloc<'a> {
+    if q.len() < 2 {
+        return None;
+    }
+    let (prefix, suffix, namespace) = match provider {
+        RemoteProvider::GitHubRepo { insert_git_url } => {
+            let split = q.split_once('/').map(|(owner, rest)| (owner.trim(), rest.trim()));
+            if split.is_some_and(|(owner, _)| owner.is_empty()) {
+                return None;
+            }
+            let mut path = String::from_str("search/repositories?q=");
+            if let Some((owner, rest)) = split {
+                if !rest.is_empty() {
+                    push_percent_encoded(&mut path, rest);
+                    path.push('+');
+                }
+                path.push_str("user:");
+                push_percent_encoded(&mut path, owner);
+            } else {
+                push_percent_encoded(&mut path, q);
+            }
+            path.push_str("&sort=stars&per_page=10");
+
+            let mut url = String::from_str("https://api.github.com/");
+            url.push_str(&path);
+            let mut cache_key = String::from_str(if insert_git_url { "github-git:" } else { "github:" });
+            cache_key.push_str(q);
+            return Some(RemoteEndpoint { url, gh_api_path: Some(path), cache_key, alloc });
+        }
+        RemoteProvider::CratesIo => ("https://crates.io/api/v1/crates?q=", "&per_page=10", "crates:"),
+        RemoteProvider::NpmRegistry => ("https://registry.npmjs.org/-/v1/search?text=", "&size=10", "npm:"),
+        RemoteProvider::Homebrew => ("https://formulae.brew.sh/api/formula/", ".json", "brew:"),
+    };
+    let mut url = String::from_str(prefix);
+    push_percent_encoded(&mut url, q);
+    url.push_str(suffix);
+    let mut cache_key = String::from_str(namespace);
+    cache_key.push_str(q);
+    Some(RemoteEndpoint { url, gh_api_path: None, cache_key, alloc })
+}
+
+fn push_percent_encoded(out: &mut String, s: &str) using alloc: Alloc<'_> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -774,10 +819,11 @@ fn push_percent_encoded(out: &mut AString<'_>, s: &str) {
 
 /// Format a count compactly for detail badges (`950` -> `"950"`, `12_400` -> `"12.4k"`,
 /// `340_000_000` -> `"340M"`).
-pub fn format_compact_count_in<'a>(n: u64, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
+pub fn format_compact_count(n: u64) -> FixedString<20> {
+    // A u64 has at most 20 digits. Suffixes replace at least three digits.
+    let mut out = FixedString::new();
     if n < 1_000 {
-        let _ = write!(out, "{n}");
+        write!(out, "{n}").expect("compact count fits 20 bytes");
         return out;
     }
     let (unit, suffix) = if n < 1_000_000 {
@@ -790,9 +836,9 @@ pub fn format_compact_count_in<'a>(n: u64, alloc: Alloc<'a>) -> AString<'a> {
     let whole = n / unit;
     let tenth = (n % unit) / (unit / 10);
     if whole >= 100 || tenth == 0 {
-        let _ = write!(out, "{whole}{suffix}");
+        write!(out, "{whole}{suffix}").expect("compact count fits 20 bytes");
     } else {
-        let _ = write!(out, "{whole}.{tenth}{suffix}");
+        write!(out, "{whole}.{tenth}{suffix}").expect("compact count fits 20 bytes");
     }
     out
 }
@@ -823,13 +869,22 @@ pub fn parse_response<'a>(
     body: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, RemoteCandidate<'a>>, RemoteParseError> {
-    let mut out = Vec::new_in(alloc);
+    let mut out = AVec::new_in(alloc);
     let mut scanner = JsonScanner::new(body);
-    let parsed = match provider {
-        RemoteProvider::GitHubRepo { insert_git_url } => parse_github_response(&mut scanner, insert_git_url, alloc, &mut out),
-        RemoteProvider::CratesIo => parse_crates_response(&mut scanner, alloc, &mut out),
-        RemoteProvider::NpmRegistry => parse_npm_response(&mut scanner, alloc, &mut out),
-        RemoteProvider::Homebrew => parse_homebrew_response(&mut scanner, alloc, &mut out),
+    let parsed = with alloc = alloc {
+        let mut emit = |row| out.push(row);
+        match provider {
+            RemoteProvider::GitHubRepo { insert_git_url } => {
+                scanner.visit_items("items", |sc| parse_github_item(sc, insert_git_url, &mut emit))
+            }
+            RemoteProvider::CratesIo => {
+                scanner.visit_items("crates", |sc| parse_crate(sc, &mut emit))
+            }
+            RemoteProvider::NpmRegistry => {
+                scanner.visit_items("objects", |sc| parse_npm_item(sc, &mut emit))
+            }
+            RemoteProvider::Homebrew => parse_formula(&mut scanner, &mut emit),
+        }
     };
     if !parsed {
         return Err(RemoteParseError { provider, at: scanner.pos, len: body.len() });
@@ -837,429 +892,155 @@ pub fn parse_response<'a>(
     Ok(out)
 }
 
-/// Whether the body parsed (each `parse_*_response`): `false` is the scan stopped at `pos`.
+// The CLI and shell consume the result by value. Each row owns its teardown
+// capability so invalid, incomplete and already-emitted rows all clean up.
 #[must_use]
-fn parse_github_response<'a>(
+fn parse_github_item<'a>(
     scanner: &mut JsonScanner<'_>,
     insert_git_url: bool,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, RemoteCandidate<'a>>,
-) -> bool {
-    scanner.visit_object(alloc, |key, sc| {
-        if key == "items" {
-            if sc.peek_non_ws() == Some(b'[') {
-                return sc.visit_array(|sc| {
-                    if sc.peek_non_ws() != Some(b'{') {
-                        return sc.skip_value();
-                    }
-                    let mut full_name: Option<AString<'a>> = None;
-                    let mut clone_url: Option<AString<'a>> = None;
-                    let mut description: Option<AString<'a>> = None;
-                    let mut stargazers_count: u64 = 0;
-                    let mut language: Option<AString<'a>> = None;
-                    let mut owner_login: Option<AString<'a>> = None;
-                    let mut avatar_url: Option<AString<'a>> = None;
-
-                    let ok = sc.visit_object(alloc, |k, sc| match k {
-                        "full_name" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                full_name = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        "clone_url" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                clone_url = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        "description" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                description = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        "stargazers_count" => match sc.parse_opt_u64() {
-                            Some(v) => {
-                                stargazers_count = v.unwrap_or(0);
-                                true
-                            }
-                            None => false,
-                        },
-                        "language" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                language = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        "owner" => {
-                            if sc.peek_non_ws() == Some(b'{') {
-                                sc.visit_object(alloc, |ok_key, sc| match ok_key {
-                                    "login" => match sc.parse_opt_string_in(alloc) {
-                                        Some(v) => {
-                                            owner_login = v;
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                    "avatar_url" => match sc.parse_opt_string_in(alloc) {
-                                        Some(v) => {
-                                            avatar_url = v;
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                    _ => sc.skip_value(),
-                                })
-                            } else {
-                                sc.skip_value()
-                            }
-                        }
-                        _ => sc.skip_value(),
-                    });
-
-                    if ok
-                        && let Some(full) = full_name
-                        && !full.as_str().is_empty()
-                    {
-                        let insert = if insert_git_url {
-                            match clone_url {
-                                Some(c) if !c.as_str().is_empty() => c,
-                                _ => {
-                                    let mut s = String::new_in(alloc);
-                                    s.push_str("https://github.com/");
-                                    s.push_str(full.as_str());
-                                    s.push_str(".git");
-                                    s
-                                }
-                            }
-                        } else {
-                            String::from_str_in(full.as_str(), alloc)
-                        };
-
-                        let stars = format_compact_count_in(stargazers_count, alloc);
-                        let mut detail = String::new_in(alloc);
-                        detail.push_str("★ ");
-                        detail.push_str(stars.as_str());
-                        if let Some(lang) = language.as_ref()
-                            && !lang.as_str().is_empty()
-                        {
-                            detail.push_str(" · ");
-                            detail.push_str(lang.as_str());
-                        }
-
-                        let avatar = avatar_url.and_then(|mut url| {
-                            if url.as_str().is_empty() {
-                                return None;
-                            }
-                            if url.as_str().contains('?') {
-                                url.push_str("&s=64");
-                            } else {
-                                url.push_str("?s=64");
-                            }
-                            Some(url)
-                        });
-
-                        let owner = owner_login.filter(|s| !s.as_str().is_empty());
-
-                        out.push(RemoteCandidate {
-                            label: full,
-                            insert,
-                            detail,
-                            doc: description.unwrap_or_else(|| String::new_in(alloc)),
-                            owner_login: owner,
-                            avatar_url: avatar,
-                            popularity: stargazers_count,
-                        });
-                    }
-                    ok
-                });
-            }
-            sc.skip_value()
-        } else {
-            sc.skip_value()
-        }
-    })
-}
-
-#[must_use]
-fn parse_crates_response<'a>(
-    scanner: &mut JsonScanner<'_>,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, RemoteCandidate<'a>>,
-) -> bool {
-    scanner.visit_object(alloc, |key, sc| {
-        if key == "crates" {
-            if sc.peek_non_ws() == Some(b'[') {
-                return sc.visit_array(|sc| {
-                    if sc.peek_non_ws() != Some(b'{') {
-                        return sc.skip_value();
-                    }
-                    let mut name: Option<AString<'a>> = None;
-                    let mut max_stable: Option<AString<'a>> = None;
-                    let mut max_ver: Option<AString<'a>> = None;
-                    let mut newest_ver: Option<AString<'a>> = None;
-                    let mut downloads: u64 = 0;
-                    let mut description: Option<AString<'a>> = None;
-
-                    let ok = sc.visit_object(alloc, |k, sc| match k {
-                        "name" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                name = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        "max_stable_version" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                max_stable = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        "max_version" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                max_ver = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        "newest_version" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                newest_ver = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        "downloads" => match sc.parse_opt_u64() {
-                            Some(v) => {
-                                downloads = v.unwrap_or(0);
-                                true
-                            }
-                            None => false,
-                        },
-                        "description" => match sc.parse_opt_string_in(alloc) {
-                            Some(v) => {
-                                description = v;
-                                true
-                            }
-                            None => false,
-                        },
-                        _ => sc.skip_value(),
-                    });
-
-                    if ok
-                        && let Some(crate_name) = name
-                        && !crate_name.as_str().is_empty()
-                    {
-                        let version = max_stable
-                            .filter(|s| !s.as_str().is_empty())
-                            .or_else(|| max_ver.filter(|s| !s.as_str().is_empty()))
-                            .or_else(|| newest_ver.filter(|s| !s.as_str().is_empty()));
-
-                        let dl = format_compact_count_in(downloads, alloc);
-                        let mut detail = String::new_in(alloc);
-                        if let Some(ver) = version.as_ref() {
-                            detail.push('v');
-                            detail.push_str(ver.as_str());
-                            detail.push_str(" · ");
-                        }
-                        detail.push_str(dl.as_str());
-
-                        let insert = String::from_str_in(crate_name.as_str(), alloc);
-                        out.push(RemoteCandidate {
-                            label: crate_name,
-                            insert,
-                            detail,
-                            doc: description.unwrap_or_else(|| String::new_in(alloc)),
-                            owner_login: None,
-                            avatar_url: None,
-                            popularity: downloads,
-                        });
-                    }
-                    ok
-                });
-            }
-            sc.skip_value()
-        } else {
-            sc.skip_value()
-        }
-    })
-}
-
-#[must_use]
-fn parse_npm_response<'a>(
-    scanner: &mut JsonScanner<'_>,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, RemoteCandidate<'a>>,
-) -> bool {
-    scanner.visit_object(alloc, |key, sc| {
-        if key == "objects" {
-            if sc.peek_non_ws() == Some(b'[') {
-                return sc.visit_array(|sc| {
-                    if sc.peek_non_ws() != Some(b'{') {
-                        return sc.skip_value();
-                    }
-                    let mut name: Option<AString<'a>> = None;
-                    let mut version: Option<AString<'a>> = None;
-                    let mut description: Option<AString<'a>> = None;
-                    let mut downloads: u64 = 0;
-
-                    let ok = sc.visit_object(alloc, |k, sc| match k {
-                        "package" => {
-                            if sc.peek_non_ws() == Some(b'{') {
-                                sc.visit_object(alloc, |pk, sc| match pk {
-                                    "name" => match sc.parse_opt_string_in(alloc) {
-                                        Some(v) => {
-                                            name = v;
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                    "version" => match sc.parse_opt_string_in(alloc) {
-                                        Some(v) => {
-                                            version = v;
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                    "description" => match sc.parse_opt_string_in(alloc) {
-                                        Some(v) => {
-                                            description = v;
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                    _ => sc.skip_value(),
-                                })
-                            } else {
-                                sc.skip_value()
-                            }
-                        }
-                        "downloads" => {
-                            if sc.peek_non_ws() == Some(b'{') {
-                                sc.visit_object(alloc, |dk, sc| match dk {
-                                    "monthly" => match sc.parse_opt_u64() {
-                                        Some(v) => {
-                                            downloads = v.unwrap_or(0);
-                                            true
-                                        }
-                                        None => false,
-                                    },
-                                    _ => sc.skip_value(),
-                                })
-                            } else {
-                                sc.skip_value()
-                            }
-                        }
-                        _ => sc.skip_value(),
-                    });
-
-                    if ok
-                        && let Some(pkg_name) = name
-                        && !pkg_name.as_str().is_empty()
-                    {
-                        let mut detail = String::new_in(alloc);
-                        if let Some(ver) = version.as_ref()
-                            && !ver.as_str().is_empty()
-                        {
-                            detail.push('v');
-                            detail.push_str(ver.as_str());
-                        }
-                        let insert = String::from_str_in(pkg_name.as_str(), alloc);
-                        out.push(RemoteCandidate {
-                            label: pkg_name,
-                            insert,
-                            detail,
-                            doc: description.unwrap_or_else(|| String::new_in(alloc)),
-                            owner_login: None,
-                            avatar_url: None,
-                            popularity: downloads,
-                        });
-                    }
-                    ok
-                });
-            }
-            sc.skip_value()
-        } else {
-            sc.skip_value()
-        }
-    })
-}
-
-#[must_use]
-fn parse_homebrew_response<'a>(
-    scanner: &mut JsonScanner<'_>,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, RemoteCandidate<'a>>,
-) -> bool {
-    let mut name: Option<AString<'a>> = None;
-    let mut stable: Option<AString<'a>> = None;
-    let mut desc: Option<AString<'a>> = None;
-
-    let ok = scanner.visit_object(alloc, |key, sc| match key {
-        "name" => match sc.parse_opt_string_in(alloc) {
-            Some(v) => {
-                name = v;
-                true
-            }
-            None => false,
-        },
-        "desc" => match sc.parse_opt_string_in(alloc) {
-            Some(v) => {
-                desc = v;
-                true
-            }
-            None => false,
-        },
-        "versions" => {
-            if sc.peek_non_ws() == Some(b'{') {
-                sc.visit_object(alloc, |vk, sc| match vk {
-                    "stable" => match sc.parse_opt_string_in(alloc) {
-                        Some(v) => {
-                            stable = v;
-                            true
-                        }
-                        None => false,
-                    },
-                    _ => sc.skip_value(),
-                })
-            } else {
-                sc.skip_value()
-            }
+    emit: &mut impl FnMut(RemoteCandidate<'a>),
+) -> bool using alloc: Alloc<'a> {
+    let mut row = RemoteCandidate::empty(alloc);
+    let mut language = String::new();
+    let ok = scanner.visit_object(|key, sc| match key {
+        "full_name" => sc.read_text(&mut row.label),
+        "clone_url" => sc.read_text(&mut row.insert),
+        "description" => sc.read_text(&mut row.doc),
+        "stargazers_count" => sc.read_count(&mut row.popularity),
+        "language" => sc.read_text(&mut language),
+        "owner" if sc.peek_non_ws() == Some(b'{') => {
+            sc.visit_object(|key, sc| match key {
+                "login" => sc.read_optional_text(&mut row.owner_login),
+                "avatar_url" => sc.read_optional_text(&mut row.avatar_url),
+                _ => sc.skip_value(),
+            })
         }
         _ => sc.skip_value(),
     });
-
-    if ok
-        && let Some(formula_name) = name
-        && !formula_name.as_str().is_empty()
-    {
-        let mut detail = String::new_in(alloc);
-        if let Some(ver) = stable.as_ref()
-            && !ver.as_str().is_empty()
-        {
-            detail.push('v');
-            detail.push_str(ver.as_str());
-            detail.push_str(" · brew");
-        } else {
-            detail.push_str("brew");
+    if ok && !row.label.is_empty() {
+        if !insert_git_url {
+            row.insert.clear();
+            row.insert.push_str(&row.label);
+        } else if row.insert.is_empty() {
+            row.insert.push_str("https://github.com/");
+            row.insert.push_str(&row.label);
+            row.insert.push_str(".git");
         }
-        let insert = String::from_str_in(formula_name.as_str(), alloc);
-        out.push(RemoteCandidate {
-            label: formula_name,
-            insert,
-            detail,
-            doc: desc.unwrap_or_else(|| String::new_in(alloc)),
-            owner_login: None,
-            avatar_url: None,
-            popularity: 0,
-        });
+        row.detail.push_str("★ ");
+        row.detail.push_str(format_compact_count(row.popularity).as_str());
+        if !language.is_empty() {
+            row.detail.push_str(" · ");
+            row.detail.push_str(&language);
+        }
+        if let Some(url) = &mut row.avatar_url {
+            let suffix = if url.contains('?') { "&s=64" } else { "?s=64" };
+            url.push_str(suffix);
+        }
+        emit(row);
     }
+    language.free();
+    ok
+}
+
+#[must_use]
+fn parse_crate<'a>(
+    scanner: &mut JsonScanner<'_>,
+    emit: &mut impl FnMut(RemoteCandidate<'a>),
+) -> bool using alloc: Alloc<'a> {
+    let mut row = RemoteCandidate::empty(alloc);
+    let mut stable = String::new();
+    let mut max_ver = String::new();
+    let mut newest = String::new();
+    let ok = scanner.visit_object(|key, sc| match key {
+        "name" => sc.read_text(&mut row.label),
+        "max_stable_version" => sc.read_text(&mut stable),
+        "max_version" => sc.read_text(&mut max_ver),
+        "newest_version" => sc.read_text(&mut newest),
+        "downloads" => sc.read_count(&mut row.popularity),
+        "description" => sc.read_text(&mut row.doc),
+        _ => sc.skip_value(),
+    });
+    if ok && !row.label.is_empty() {
+        if let Some(ver) = [&stable, &max_ver, &newest].into_iter().find(|s| !s.is_empty()) {
+            row.detail.push('v');
+            row.detail.push_str(ver);
+            row.detail.push_str(" · ");
+        }
+        row.detail.push_str(format_compact_count(row.popularity).as_str());
+        row.insert.push_str(&row.label);
+        emit(row);
+    }
+    stable.free();
+    max_ver.free();
+    newest.free();
+    ok
+}
+
+#[must_use]
+fn parse_npm_item<'a>(
+    scanner: &mut JsonScanner<'_>,
+    emit: &mut impl FnMut(RemoteCandidate<'a>),
+) -> bool using alloc: Alloc<'a> {
+    let mut row = RemoteCandidate::empty(alloc);
+    let mut version = String::new();
+    let ok = scanner.visit_object(|key, sc| match key {
+        "package" if sc.peek_non_ws() == Some(b'{') => {
+            sc.visit_object(|key, sc| match key {
+                "name" => sc.read_text(&mut row.label),
+                "version" => sc.read_text(&mut version),
+                "description" => sc.read_text(&mut row.doc),
+                _ => sc.skip_value(),
+            })
+        }
+        "downloads" if sc.peek_non_ws() == Some(b'{') => {
+            sc.visit_object(|key, sc| match key {
+                "monthly" => sc.read_count(&mut row.popularity),
+                _ => sc.skip_value(),
+            })
+        }
+        _ => sc.skip_value(),
+    });
+    if ok && !row.label.is_empty() {
+        if !version.is_empty() {
+            row.detail.push('v');
+            row.detail.push_str(&version);
+        }
+        row.insert.push_str(&row.label);
+        emit(row);
+    }
+    version.free();
+    ok
+}
+
+#[must_use]
+fn parse_formula<'a>(
+    scanner: &mut JsonScanner<'_>,
+    emit: &mut impl FnMut(RemoteCandidate<'a>),
+) -> bool using alloc: Alloc<'a> {
+    let mut row = RemoteCandidate::empty(alloc);
+    let mut stable = String::new();
+    let ok = scanner.visit_object(|key, sc| match key {
+        "name" => sc.read_text(&mut row.label),
+        "desc" => sc.read_text(&mut row.doc),
+        "versions" if sc.peek_non_ws() == Some(b'{') => {
+            sc.visit_object(|key, sc| match key {
+                "stable" => sc.read_text(&mut stable),
+                _ => sc.skip_value(),
+            })
+        }
+        _ => sc.skip_value(),
+    });
+    if ok && !row.label.is_empty() {
+        if !stable.is_empty() {
+            row.detail.push('v');
+            row.detail.push_str(&stable);
+            row.detail.push_str(" · ");
+        }
+        row.detail.push_str("brew");
+        row.insert.push_str(&row.label);
+        emit(row);
+    }
+    stable.free();
     ok
 }
 
@@ -1271,20 +1052,6 @@ struct JsonScanner<'b> {
     input: &'b [u8],
     pos: usize,
     depth: usize,
-}
-
-enum JsonKey<'a, 'b> {
-    Borrowed(&'b str),
-    Owned(AString<'a>),
-}
-
-impl<'a, 'b> JsonKey<'a, 'b> {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Owned(s) => s.as_str(),
-        }
-    }
 }
 
 impl<'b> JsonScanner<'b> {
@@ -1335,11 +1102,10 @@ impl<'b> JsonScanner<'b> {
         }
     }
 
-    fn visit_object<'a>(
+    fn visit_object(
         &mut self,
-        alloc: Alloc<'a>,
         mut on_entry: impl FnMut(&str, &mut Self) -> bool,
-    ) -> bool {
+    ) -> bool using alloc: Alloc<'_> {
         if self.depth >= MAX_JSON_DEPTH || !self.expect_byte(b'{') {
             return false;
         }
@@ -1351,8 +1117,9 @@ impl<'b> JsonScanner<'b> {
             return true;
         }
 
+        let mut escaped = LinearGuard::new(String::new(), |key| key.drop_with(alloc));
         loop {
-            let Some(key) = self.parse_key(alloc) else {
+            let Some(key) = self.parse_key(&mut escaped) else {
                 self.depth -= 1;
                 return false;
             };
@@ -1360,7 +1127,7 @@ impl<'b> JsonScanner<'b> {
                 self.depth -= 1;
                 return false;
             }
-            if !on_entry(key.as_str(), self) {
+            if !on_entry(key, self) {
                 self.depth -= 1;
                 return false;
             }
@@ -1379,6 +1146,26 @@ impl<'b> JsonScanner<'b> {
                 }
             }
         }
+    }
+
+    fn visit_items(
+        &mut self,
+        field: &str,
+        mut on_item: impl FnMut(&mut Self) -> bool,
+    ) -> bool using alloc: Alloc<'_> {
+        self.visit_object(|key, sc| {
+            if key == field && sc.peek_non_ws() == Some(b'[') {
+                sc.visit_array(|sc| {
+                    if sc.peek_non_ws() == Some(b'{') {
+                        on_item(sc)
+                    } else {
+                        sc.skip_value()
+                    }
+                })
+            } else {
+                sc.skip_value()
+            }
+        })
     }
 
     fn visit_array(&mut self, mut on_elem: impl FnMut(&mut Self) -> bool) -> bool {
@@ -1416,7 +1203,11 @@ impl<'b> JsonScanner<'b> {
     }
 
     /// Read a JSON object key, borrowing directly when no escape sequences appear.
-    fn parse_key<'a>(&mut self, alloc: Alloc<'a>) -> Option<JsonKey<'a, 'b>> {
+    fn parse_key<'s>(&mut self, escaped: &'s mut String) -> Option<&'s str>
+    using alloc: Alloc<'_>
+    where
+        'b: 's,
+    {
         self.skip_ws();
         if self.input.get(self.pos) != Some(&b'"') {
             return None;
@@ -1428,11 +1219,12 @@ impl<'b> JsonScanner<'b> {
             if b == b'"' {
                 let s = core::str::from_utf8(&self.input[start..i]).ok()?;
                 self.pos = i + 1;
-                return Some(JsonKey::Borrowed(s));
+                return Some(s);
             }
             if b == b'\\' {
-                let owned = self.parse_string_in(alloc)?;
-                return Some(JsonKey::Owned(owned));
+                escaped.clear();
+                self.decode_string(escaped)?;
+                return Some(escaped.as_str());
             }
             if b < 0x20 {
                 return None;
@@ -1442,33 +1234,37 @@ impl<'b> JsonScanner<'b> {
         None
     }
 
-    /// Parse a JSON string, `null` -> `Some(None)`, or skip any other JSON value -> `Some(None)`.
-    /// Returns `None` only on malformed JSON.
-    fn parse_opt_string_in<'a>(&mut self, alloc: Alloc<'a>) -> Option<Option<AString<'a>>> {
-        match self.peek_non_ws()? {
-            b'"' => self.parse_string_in(alloc).map(Some),
-            b'n' => {
-                if self.consume_literal(b"null") {
-                    Some(None)
-                } else {
-                    None
-                }
-            }
-            _ => {
-                if self.skip_value() {
-                    Some(None)
-                } else {
-                    None
-                }
-            }
+    // Replace an earlier field on duplicate keys, including an explicit null.
+    fn read_text(&mut self, text: &mut String) -> bool using alloc: Alloc<'_> {
+        text.clear();
+        if self.peek_non_ws() == Some(b'"') {
+            self.decode_string(text).is_some()
+        } else {
+            self.skip_value()
         }
     }
 
-    fn parse_string_in<'a>(&mut self, alloc: Alloc<'a>) -> Option<AString<'a>> {
+    fn read_optional_text(&mut self, slot: &mut Option<String>) -> bool using alloc: Alloc<'_> {
+        let text = crate::fill_missing(slot, String::new);
+        let ok = self.read_text(text);
+        if text.is_empty() {
+            take_option(slot).drop_with(alloc);
+        }
+        ok
+    }
+
+    fn read_count(&mut self, count: &mut u64) -> bool {
+        let Some(value) = self.parse_opt_u64() else {
+            return false;
+        };
+        *count = value.unwrap_or(0);
+        true
+    }
+
+    fn decode_string(&mut self, out: &mut String) -> Option<()> using alloc: Alloc<'_> {
         if !self.expect_byte(b'"') {
             return None;
         }
-        let mut out = String::new_in(alloc);
         let mut chunk_start = self.pos;
 
         while self.pos < self.input.len() {
@@ -1479,7 +1275,7 @@ impl<'b> JsonScanner<'b> {
                     out.push_str(s);
                 }
                 self.pos += 1;
-                return Some(out);
+                return Some(());
             }
             if b == b'\\' {
                 if self.pos > chunk_start {
@@ -1957,7 +1753,7 @@ mod tests {
             )
             .expect("ripgrep");
             assert_eq!(
-                ep.gh_api_path.as_ref().map(AString::as_str),
+                ep.gh_api_path.as_deref(),
                 Some("search/repositories?q=ripgrep&sort=stars&per_page=10")
             );
             assert_eq!(
@@ -1974,7 +1770,7 @@ mod tests {
             )
             .expect("tokio-rs/");
             assert_eq!(
-                ep.gh_api_path.as_ref().map(AString::as_str),
+                ep.gh_api_path.as_deref(),
                 Some("search/repositories?q=user:tokio-rs&sort=stars&per_page=10")
             );
             assert_eq!(
@@ -1991,7 +1787,7 @@ mod tests {
             )
             .expect("BurntSushi/rip");
             assert_eq!(
-                ep.gh_api_path.as_ref().map(AString::as_str),
+                ep.gh_api_path.as_deref(),
                 Some("search/repositories?q=rip+user:BurntSushi&sort=stars&per_page=10")
             );
 
@@ -2020,19 +1816,33 @@ mod tests {
 
     #[test]
     fn format_compact_counts() {
+        assert_eq!(format_compact_count(0).as_str(), "0");
+        assert_eq!(format_compact_count(950).as_str(), "950");
+        assert_eq!(format_compact_count(1_000).as_str(), "1k");
+        assert_eq!(format_compact_count(12_400).as_str(), "12.4k");
+        assert_eq!(format_compact_count(52_431).as_str(), "52.4k");
+        assert_eq!(format_compact_count(150_200).as_str(), "150k");
+        assert_eq!(format_compact_count(1_500_000).as_str(), "1.5M");
+        assert_eq!(format_compact_count(340_000_000).as_str(), "340M");
+        assert_eq!(format_compact_count(2_300_000_000).as_str(), "2.3B");
+        assert_eq!(format_compact_count(u64::MAX).as_str(), "18446744073B");
+    }
+
+    #[test]
+    fn duplicate_text_fields_replace_even_with_null() {
         with_test_alloc(|alloc| {
-            assert_eq!(format_compact_count_in(0, alloc).as_str(), "0");
-            assert_eq!(format_compact_count_in(950, alloc).as_str(), "950");
-            assert_eq!(format_compact_count_in(1_000, alloc).as_str(), "1k");
-            assert_eq!(format_compact_count_in(12_400, alloc).as_str(), "12.4k");
-            assert_eq!(format_compact_count_in(52_431, alloc).as_str(), "52.4k");
-            assert_eq!(format_compact_count_in(150_200, alloc).as_str(), "150k");
-            assert_eq!(format_compact_count_in(1_500_000, alloc).as_str(), "1.5M");
-            assert_eq!(format_compact_count_in(340_000_000, alloc).as_str(), "340M");
-            assert_eq!(
-                format_compact_count_in(2_300_000_000, alloc).as_str(),
-                "2.3B"
-            );
+            let body = br#"{"items":[
+                {"full_name":"skip","full_name":null},
+                {"full_name":"old","full_name":"new","language":"Rust","language":null,
+                 "owner":{"login":"old","login":null,"avatar_url":"old","avatar_url":""}}
+            ]}"#;
+            let rows = parse_response(RemoteProvider::GitHubRepo { insert_git_url: false }, body, alloc)
+                .expect("duplicate keys");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].label.as_str(), "new");
+            assert_eq!(rows[0].detail.as_str(), "★ 0");
+            assert!(rows[0].owner_login.is_none());
+            assert!(rows[0].avatar_url.is_none());
         });
     }
 
@@ -2087,11 +1897,11 @@ mod tests {
             assert_eq!(git_items[0].detail.as_str(), "★ 52.4k · Rust");
             assert_eq!(git_items[0].doc.as_str(), "Fast \"grep\" tool ✨ 🦀\\n");
             assert_eq!(
-                git_items[0].owner_login.as_ref().map(AString::as_str),
+                git_items[0].owner_login.as_deref(),
                 Some("BurntSushi")
             );
             assert_eq!(
-                git_items[0].avatar_url.as_ref().map(AString::as_str),
+                git_items[0].avatar_url.as_deref(),
                 Some("https://avatars.githubusercontent.com/u/456674?v=4&s=64")
             );
             assert_eq!(git_items[0].popularity, 52431);
@@ -2104,7 +1914,7 @@ mod tests {
             assert_eq!(git_items[1].detail.as_str(), "★ 850");
             assert_eq!(git_items[1].doc.as_str(), "");
             assert_eq!(
-                git_items[1].avatar_url.as_ref().map(AString::as_str),
+                git_items[1].avatar_url.as_deref(),
                 Some("https://avatars.githubusercontent.com/u/1?s=64")
             );
 
@@ -2230,8 +2040,8 @@ mod tests {
     fn detect_blaze_github_prefix_across_commands() {
         with_test_alloc(|alloc| {
             for sub in ["run", "check", "build", "test"] {
-                let mut line = String::new_in(alloc);
-                let _ = write!(line, "blaze {sub} github:Burnt");
+                let mut line = FixedString::<64>::new();
+                write!(line, "blaze {sub} github:Burnt").expect("short command");
                 let ctx = detect_remote_context(line.as_str(), alloc)
                     .expect("expected GitHub remote context for blaze");
                 assert_eq!(

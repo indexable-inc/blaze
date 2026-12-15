@@ -7,9 +7,10 @@
 //! zlib (blaze-deflate) and decodes PNG through the host's [`DecodePng`] function, then checks the
 //! dimensions and the byte count.
 
-use blaze_deflate::{Limits as InflateLimits, MAX_RATIO, unzlib_prefix};
-use blaze_own::{AVec, Alloc};
+use blaze_deflate::{Limits as InflateLimits, MAX_RATIO, Why, ZlibInto};
+use blaze_own::Alloc;
 
+use super::Payload;
 use super::command::{Command, Compression, Display, Format, Medium, Message, Quiet};
 
 /// The widest or tallest image, from kitty.
@@ -86,7 +87,7 @@ pub struct Generation(pub u64);
 pub struct DecodedPng<'a> {
     pub width: u32,
     pub height: u32,
-    pub rgba: AVec<'a, u8>,
+    pub rgba: Payload<'a>,
 }
 
 /// Why a PNG decoder refused (ghostty's `decode_png` errors).
@@ -109,7 +110,7 @@ pub struct Image<'a> {
     pub height: u32,
     pub format: Format,
     pub compression: Compression,
-    pub data: AVec<'a, u8>,
+    pub data: Payload<'a>,
     /// Given when stored; [`Generation::default`] until then.
     pub generation: Generation,
     /// Loaded by a command with neither id nor number: it gets an id, but no reply.
@@ -126,7 +127,7 @@ impl<'a> Image<'a> {
             height,
             format: Format::Rgb,
             compression: Compression::None,
-            data: AVec::new_in(alloc),
+            data: Payload::new(alloc),
             generation: Generation::default(),
             implicit_id: false,
         }
@@ -214,7 +215,7 @@ impl<'a> LoadingImage<'a> {
                 height: t.height,
                 format: t.format,
                 compression: t.compression,
-                data: AVec::new_in(alloc),
+                data: Payload::new(alloc),
                 generation: Generation::default(),
                 implicit_id: false,
             },
@@ -236,7 +237,7 @@ impl<'a> LoadingImage<'a> {
             return Err(ImageError::UnsupportedMedium);
         }
         // realpath asserts on an interior NUL, so ghostty refuses it first.
-        if cmd.data.scan_for(&0).is_some() {
+        if cmd.data.contains(&0) {
             return Err(ImageError::InvalidData);
         }
         let io = match t.medium {
@@ -284,7 +285,7 @@ impl<'a> LoadingImage<'a> {
         if bytes.len() >= read.most {
             return Err(ImageError::InvalidData);
         }
-        self.image.data.clear();
+        self.image.data.storage.bytes.clear();
         self.image.data.try_extend_from_slice(bytes).map_err(|_| ImageError::OutOfMemory)
     }
 
@@ -314,7 +315,7 @@ impl<'a> LoadingImage<'a> {
         let Some(bytes) = segment.get(start..end) else {
             return Err(ImageError::InvalidData);
         };
-        self.image.data.clear();
+        self.image.data.storage.bytes.clear();
         self.image.data.try_extend_from_slice(bytes).map_err(|_| ImageError::OutOfMemory)
     }
 
@@ -333,22 +334,12 @@ impl<'a> LoadingImage<'a> {
     pub fn complete(self, png: Option<DecodePng>) -> Result<Image<'a>, ImageError> {
         let mut img = self.image;
         if img.compression == Compression::ZlibDeflate {
-            let alloc = *img.data.allocator();
-            let mut out = AVec::new_in(alloc);
-            // Zig's reader refuses output that reaches its limit, so the most is one less.
-            let limits = InflateLimits {
-                most_out: MAX_SIZE as u64 - 1,
-                most_ratio: MAX_RATIO,
-                most_header: 0,
-            };
-            unzlib_prefix(&img.data, limits, alloc, &mut out)
-                .map_err(|_| ImageError::DecompressionFailed)?;
-            img.data = out;
+            img.data = with alloc = img.data.storage.alloc { inflate_payload(&img.data)? };
             img.compression = Compression::None;
         }
         if img.format == Format::Png {
             let decode = png.ok_or(ImageError::UnsupportedFormat)?;
-            let alloc = *img.data.allocator();
+            let alloc = img.data.storage.alloc;
             let decoded = decode(&img.data, alloc).map_err(|e| match e {
                 PngError::InvalidData => ImageError::InvalidData,
                 PngError::OutOfMemory => ImageError::OutOfMemory,
@@ -373,6 +364,30 @@ impl<'a> LoadingImage<'a> {
             return Err(ImageError::InvalidData);
         }
         Ok(img)
+    }
+}
+
+/// Kitty accepts a zlib prefix, including when a PNG's inflated size is unknown.
+/// Grow the output geometrically on a short slice, never from unchecked dimensions.
+fn inflate_payload<'a>(input: &[u8]) -> Result<Payload<'a>, ImageError> using alloc: Alloc<'a> {
+    // Zig's reader refuses output that reaches its limit.
+    const MAX_OUT: usize = MAX_SIZE - 1;
+    let limits = InflateLimits { most_out: MAX_OUT as u64, most_ratio: MAX_RATIO, most_header: 0 };
+    let mut out = Payload::new(alloc);
+    let mut size = input.len().clamp(8, 64 * 1024);
+    loop {
+        out.storage.bytes.try_resize(size, 0).map_err(|_| ImageError::OutOfMemory)?;
+        let mut decoder = ZlibInto::new(limits);
+        if let Err(error) = decoder.feed(input, out.storage.bytes.as_mut_slice()) {
+            if matches!(error.why, Why::OutputOver { .. }) && size < MAX_OUT {
+                size = (size * 2).min(MAX_OUT);
+                continue;
+            }
+            return Err(ImageError::DecompressionFailed);
+        }
+        decoder.finish().map_err(|_| ImageError::DecompressionFailed)?;
+        out.storage.bytes.truncate(decoder.written() as usize);
+        return Ok(out);
     }
 }
 
@@ -472,6 +487,19 @@ mod tests {
         assert_eq!(img.data.len(), 128 * 96 * 3);
     }
 
+    #[test]
+    fn zlib_accepts_trailing_bytes_but_requires_the_checksum() {
+        let mut bytes = RGB_ZLIB.to_vec();
+        bytes.extend_from_slice(b"trailing");
+        with alloc = alloc() {
+            assert_eq!(inflate_payload(&bytes).unwrap().len(), 128 * 96 * 3);
+            assert_eq!(
+                inflate_payload(&RGB_ZLIB[..RGB_ZLIB.len() - 1]).unwrap_err(),
+                ImageError::DecompressionFailed,
+            );
+        }
+    }
+
     // ghostty graphics_image.zig:650 "image load: rgb, not compressed, direct"
     #[test]
     fn image_load_rgb_not_compressed_direct() {
@@ -555,7 +583,7 @@ mod tests {
         if !data.starts_with(b"\x89PNG") {
             return Err(PngError::InvalidData);
         }
-        let mut rgba = AVec::new_in(alloc);
+        let mut rgba = Payload::new(alloc);
         rgba.try_extend_from_slice(&alloc::vec![7u8; 50 * 76 * 4])
             .map_err(|_| PngError::OutOfMemory)?;
         Ok(DecodedPng { width: 50, height: 76, rgba })

@@ -1,6 +1,5 @@
 //! Pure `#![no_std]`, zero-unsafe, sans-IO inline-Markdown parser and universal compiler/CLI
-//! diagnostic line classifier built on `blaze-own` explicit allocators (`Alloc<'a>`, `AVec`,
-//! `AString`).
+//! diagnostic line classifier built on allocator capabilities.
 //!
 //! Covers:
 //! - Parsing inline Markdown spans (`` `code` ``, ```` ``code`` ````, `**bold**`, `*italic*`,
@@ -25,152 +24,144 @@
 #[cfg(test)]
 extern crate std;
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 /// One inline Markdown token inside a diagnostic message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MdInline<'a> {
-    Text(AString<'a>),
-    Code(AString<'a>),
-    Bold(AString<'a>),
-    Italic(AString<'a>),
-    Link {
-        label: AString<'a>,
-        url: AString<'a>,
-    },
+#[derive(PartialEq, Eq)]
+#[blaze::linear]
+pub enum MdInline {
+    Text(String),
+    Code(String),
+    Bold(String),
+    Italic(String),
+    Link { label: String, url: String },
 }
 
-/// Parse inline Markdown (`` `code` ``, `**bold**`, `*italic*`, `[label](url)`) without ever
-/// panicking; unmatched delimiters stay literal text.
-pub fn parse_inline_markdown_in<'a>(input: &str, alloc: Alloc<'a>) -> AVec<'a, MdInline<'a>> {
-    let mut out: AVec<'a, MdInline<'a>> = Vec::new_in(alloc);
+impl<'a> DropWith<Alloc<'a>> for MdInline {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::Text(s) | Self::Code(s) | Self::Bold(s) | Self::Italic(s) => s.drop_with(alloc),
+            Self::Link { label, url } => {
+                label.drop_with(alloc);
+                url.drop_with(alloc);
+            }
+        }
+    }
+}
+
+/// Parse inline Markdown (`` `code` ``, `**bold**`, `*italic*`, `[label](url)`).
+/// Unmatched delimiters stay literal text. The guard owns the tokens and their strings.
+pub fn parse_inline_markdown_in<'a>(
+    input: &str,
+) -> LinearGuard<Vec<MdInline>, impl FnOnce(Vec<MdInline>) + use<'a>> using alloc: Alloc<'a> {
+    let mut out = LinearGuard::new(Vec::<MdInline>::new(), move |v| v.drop_with_alloc_elems(alloc));
     let bytes = input.as_bytes();
     let n = bytes.len();
-    let mut i = 0usize;
-    let mut plain: AString<'a> = String::new_in(alloc);
 
-    let flush_plain = |plain: &mut AString<'a>, out: &mut AVec<'a, MdInline<'a>>| {
-        if !plain.is_empty() {
-            let taken = core::mem::replace(plain, String::new_in(alloc));
-            out.push(MdInline::Text(taken));
+    // Index backtick runs and links right-to-left. Many unmatched openers can
+    // share a suffix, so repeatedly searching the suffix would be quadratic.
+    let mut ticks = LinearGuard::new(Vec::<usize>::new(), move |v| v.drop_with(alloc));
+    // Each candidate holds the opener, the tick width or link split, and the closer.
+    let mut candidates = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let mut link = None;
+    let mut close = n;
+    let mut whitespace = n;
+    let mut chars = input.char_indices().rev().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '`' {
+            let mut start = i;
+            while let Some((pos, _)) = chars.next_if(|&(_, c)| c == '`') {
+                start = pos;
+            }
+            let width = i + 1 - start;
+            if ticks.len() <= width {
+                ticks.resize(width + 1, n);
+            }
+            let end = ticks[width];
+            if end != n {
+                candidates.push((start, width, end));
+            }
+            ticks[width] = start;
+        } else if ch == ')' {
+            close = i;
+        } else if ch == ']' && bytes.get(i + 1) == Some(&b'(') {
+            link = (close < n && i + 2 < close && close < whitespace).then_some((i, close));
+        } else if ch == '[' {
+            if let Some((split, end)) = link && i + 1 < split {
+                candidates.push((i, split, end));
+            }
+        } else if ch.is_whitespace() {
+            whitespace = i;
+            if ch == '\n' {
+                link = None;
+            }
         }
-    };
-
-    while i < n {
-        // 1. Inline code: `` `...` `` or ```` ``...`` ````
-        if bytes[i] == b'`' {
-            let mut ticks = 0usize;
-            while i + ticks < n && bytes[i + ticks] == b'`' {
-                ticks += 1;
-            }
-            let content_start = i + ticks;
-            let mut j = content_start;
-            let mut found = None;
-            while j + ticks <= n {
-                if bytes[j] == b'`' {
-                    let mut run = 0usize;
-                    while j + run < n && bytes[j + run] == b'`' {
-                        run += 1;
-                    }
-                    if run == ticks {
-                        found = Some(j);
-                        break;
-                    }
-                    j += run;
-                    continue;
-                }
-                j += 1;
-            }
-            if let Some(end) = found
-                && end > content_start
-            {
-                let code = input[content_start..end].trim();
-                if !code.is_empty() {
-                    flush_plain(&mut plain, &mut out);
-                    out.push(MdInline::Code(String::from_str_in(code, alloc)));
-                    i = end + ticks;
-                    continue;
-                }
-            }
-            for _ in 0..ticks {
-                plain.push('`');
-            }
-            i += ticks;
-            continue;
-        }
-
-        // 2. Bold: `**...**`
-        if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            if let Some(rel_end) = input[i + 2..].find("**")
-                && rel_end > 0
-            {
-                let inner = &input[i + 2..i + 2 + rel_end];
-                if !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    flush_plain(&mut plain, &mut out);
-                    out.push(MdInline::Bold(String::from_str_in(inner, alloc)));
-                    i = i + 2 + rel_end + 2;
-                    continue;
-                }
-            }
-            plain.push_str("**");
-            i += 2;
-            continue;
-        }
-
-        // 3. Italic: `*...*` (ignore spaced multiplication like `2 * 3`)
-        if bytes[i] == b'*' && (i + 1 < n && bytes[i + 1] != b' ' && bytes[i + 1] != b'*') {
-            if let Some(rel_end) = input[i + 1..].find('*')
-                && rel_end > 0
-            {
-                let inner = &input[i + 1..i + 1 + rel_end];
-                if !inner.ends_with(' ') {
-                    flush_plain(&mut plain, &mut out);
-                    out.push(MdInline::Italic(String::from_str_in(inner, alloc)));
-                    i = i + 1 + rel_end + 1;
-                    continue;
-                }
-            }
-            plain.push('*');
-            i += 1;
-            continue;
-        }
-
-        // 4. Markdown link: `[label](url)`
-        if bytes[i] == b'[' {
-            if let Some(close_br) = input[i + 1..].find("](") {
-                let label_start = i + 1;
-                let label_end = label_start + close_br;
-                let url_start = label_end + 2;
-                if let Some(close_par) = input[url_start..].find(')')
-                    && close_br > 0
-                    && close_par > 0
-                {
-                    let label = &input[label_start..label_end];
-                    let url = &input[url_start..url_start + close_par];
-                    if !label.contains('\n') && !url.contains(char::is_whitespace) {
-                        flush_plain(&mut plain, &mut out);
-                        out.push(MdInline::Link {
-                            label: String::from_str_in(label, alloc),
-                            url: String::from_str_in(url, alloc),
-                        });
-                        i = url_start + close_par + 1;
-                        continue;
-                    }
-                }
-            }
-            plain.push('[');
-            i += 1;
-            continue;
-        }
-
-        let Some(ch) = input[i..].chars().next() else {
-            break;
-        };
-        plain.push(ch);
-        i += ch.len_utf8();
     }
 
-    flush_plain(&mut plain, &mut out);
+    let mut plain = 0;
+    let mut i = 0;
+    while i < n {
+        while candidates.last().is_some_and(|&(start, _, _)| start < i) {
+            let _ = candidates.pop();
+        }
+        let flush_plain = |out: &mut Vec<MdInline>| {
+            out.reserve(2);
+            if plain < i {
+                out.push(MdInline::Text(String::from_str(&input[plain..i])));
+            }
+        };
+        if let Some(&(start, middle, end)) = candidates.last() && start == i {
+            if bytes[i] == b'`' {
+                let width = middle;
+                let code = input[i + width..end].trim();
+                if code.is_empty() {
+                    i += width;
+                    continue;
+                }
+                flush_plain(&mut out);
+                out.push(MdInline::Code(String::from_str(code)));
+                i = end + width;
+            } else {
+                flush_plain(&mut out);
+                let label = LinearGuard::new(String::from_str(&input[i + 1..middle]), move |s| {
+                    s.drop_with(alloc)
+                });
+                let url = String::from_str(&input[middle + 2..end]);
+                out.push(MdInline::Link { label: LinearGuard::dismiss(label), url });
+                i = end + 1;
+            }
+            plain = i;
+            continue;
+        }
+
+        if bytes[i] == b'*' {
+            let bold = bytes.get(i + 1) == Some(&b'*');
+            let delimiter = if bold { "**" } else { "*" };
+            let start = i + delimiter.len();
+            if let Some(len) = input[start..].find(delimiter) && len != 0 {
+                let inner = &input[start..start + len];
+                if !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    flush_plain(&mut out);
+                    let text = String::from_str(inner);
+                    out.push(if bold { MdInline::Bold(text) } else { MdInline::Italic(text) });
+                    i = start + len + delimiter.len();
+                    plain = i;
+                    continue;
+                }
+            }
+            i = start;
+            continue;
+        }
+
+        // All delimiters are ASCII. Slice only at their boundaries.
+        i += 1;
+    }
+    if plain < n {
+        out.reserve(1);
+        out.push(MdInline::Text(String::from_str(&input[plain..])));
+    }
     out
 }
 
@@ -574,76 +565,65 @@ pub fn split_trailing_source_tag(body: &str) -> (&str, Option<&str>) {
 mod tests {
     use super::*;
 
-    fn text<'a>(s: &str, alloc: Alloc<'a>) -> MdInline<'a> {
-        MdInline::Text(String::from_str_in(s, alloc))
-    }
-
-    fn code<'a>(s: &str, alloc: Alloc<'a>) -> MdInline<'a> {
-        MdInline::Code(String::from_str_in(s, alloc))
-    }
-
-    fn bold<'a>(s: &str, alloc: Alloc<'a>) -> MdInline<'a> {
-        MdInline::Bold(String::from_str_in(s, alloc))
-    }
-
-    fn italic<'a>(s: &str, alloc: Alloc<'a>) -> MdInline<'a> {
-        MdInline::Italic(String::from_str_in(s, alloc))
-    }
-
-    fn link<'a>(label: &str, url: &str, alloc: Alloc<'a>) -> MdInline<'a> {
-        MdInline::Link {
-            label: String::from_str_in(label, alloc),
-            url: String::from_str_in(url, alloc),
+    fn assert_spans(input: &str, expected: &[(&str, &str, &str)]) {
+        with alloc = blaze_own::testing::heap().alloc() {
+            let spans = parse_inline_markdown_in(input);
+            assert_eq!(spans.len(), expected.len());
+            for (span, &want) in spans.iter().zip(expected) {
+                let actual = match span {
+                    MdInline::Text(s) => ("text", s.as_str(), ""),
+                    MdInline::Code(s) => ("code", s.as_str(), ""),
+                    MdInline::Bold(s) => ("bold", s.as_str(), ""),
+                    MdInline::Italic(s) => ("italic", s.as_str(), ""),
+                    MdInline::Link { label, url } => ("link", label.as_str(), url.as_str()),
+                };
+                assert_eq!(actual, want);
+            }
         }
     }
 
     #[test]
     fn parse_inline_markdown_handles_code_bold_italic_links_and_math() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let spans = parse_inline_markdown_in(
+        assert_spans(
             "check `crates/globset/src/serde_impl.rs` and `#[cfg]` with **bold**, *italic*, [docs](https://ix.dev), and 2 * 3",
-            alloc,
-        );
-        assert_eq!(
-            spans.as_slice(),
             &[
-                text("check ", alloc),
-                code("crates/globset/src/serde_impl.rs", alloc),
-                text(" and ", alloc),
-                code("#[cfg]", alloc),
-                text(" with ", alloc),
-                bold("bold", alloc),
-                text(", ", alloc),
-                italic("italic", alloc),
-                text(", ", alloc),
-                link("docs", "https://ix.dev", alloc),
-                text(", and 2 * 3", alloc),
-            ]
+                ("text", "check ", ""),
+                ("code", "crates/globset/src/serde_impl.rs", ""),
+                ("text", " and ", ""),
+                ("code", "#[cfg]", ""),
+                ("text", " with ", ""),
+                ("bold", "bold", ""),
+                ("text", ", ", ""),
+                ("italic", "italic", ""),
+                ("text", ", ", ""),
+                ("link", "docs", "https://ix.dev"),
+                ("text", ", and 2 * 3", ""),
+            ],
         );
     }
 
     #[test]
     fn parse_inline_markdown_handles_double_backticks_utf8_and_unmatched_delimiters() {
-        let alloc = blaze_own::testing::heap().alloc();
-        let spans = parse_inline_markdown_in(
+        assert_spans(
             "use `` `foo` ``, ** not bold **, *unclosed, [bad](a b), and café `src/lib.rs`",
-            alloc,
-        );
-        assert_eq!(
-            spans.as_slice(),
             &[
-                text("use ", alloc),
-                code("`foo`", alloc),
-                text(", ** not bold **, *unclosed, [bad](a b), and café ", alloc),
-                code("src/lib.rs", alloc),
-            ]
+                ("text", "use ", ""),
+                ("code", "`foo`", ""),
+                ("text", ", ** not bold **, *unclosed, [bad](a b), and café ", ""),
+                ("code", "src/lib.rs", ""),
+            ],
         );
-
-        let empty = parse_inline_markdown_in("", alloc);
-        assert!(empty.is_empty());
-
-        let unclosed_ticks = parse_inline_markdown_in("raw `` ticks", alloc);
-        assert_eq!(unclosed_ticks.as_slice(), &[text("raw `` ticks", alloc)]);
+        assert_spans("", &[]);
+        assert_spans("raw `` ticks", &[("text", "raw `` ticks", "")]);
+        assert_spans(
+            "[a\n[b](c) [d](e\u{a0}f) `[x](y)`",
+            &[
+                ("text", "[a\n", ""),
+                ("link", "b", "c"),
+                ("text", " [d](e\u{a0}f) ", ""),
+                ("code", "[x](y)", ""),
+            ],
+        );
     }
 
     #[test]

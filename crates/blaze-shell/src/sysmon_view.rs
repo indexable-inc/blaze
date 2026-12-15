@@ -1694,7 +1694,7 @@ fn draw_sort_header(
 fn draw_process_cell(
     scene: &mut Scene,
     block_id: BlockId,
-    row: &ProcessRow<'static>,
+    row: &ProcessRow,
     tree_mode: bool,
     selected: bool,
     x0: f32,
@@ -1975,7 +1975,7 @@ fn draw_selected_inspector(
     scene: &mut Scene,
     block_id: BlockId,
     state: &SysMonState,
-    row: &ProcessRow<'static>,
+    row: &ProcessRow,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -2362,12 +2362,12 @@ mod tests {
 
     #[test]
     fn layout_sysmon_block_and_selection_with_real_snapshot() {
-        use blaze_own::{AString, AVec};
+        use blaze_own::cap;
         use blaze_sysmon::{CoreTicks, RawGpuSample, RawMemSample, RawProcess, RawSnapshot};
 
         let alloc = blaze_own::testing::heap().alloc();
-        let make_snap = |ts_ns: u64, tick: u64| {
-            let mut cores = AVec::new_in(alloc);
+        let make_snap = |ts_ns: u64, tick: u64| with alloc = alloc {
+            let mut cores = cap::Vec::new();
             for i in 0..8 {
                 cores.push(CoreTicks {
                     user: 100 * tick + i * 5,
@@ -2376,18 +2376,17 @@ mod tests {
                     nice: 0,
                 });
             }
-            let mut procs = AVec::new_in(alloc);
+            let mut procs = cap::Vec::new();
             // Parent app process (pid 100) + 15 child helpers (pid 101..=115)
             procs.push(RawProcess {
                 pid: 100,
                 ppid: 1,
                 uid: 501,
-                name: AString::from_str_in("Google Chrome", alloc),
-                exe_path: AString::from_str_in(
+                name: cap::String::from_str("Google Chrome"),
+                exe_path: cap::String::from_str(
                     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                    alloc,
                 ),
-                cwd: AString::from_str_in("/Volumes/Projects/blaze", alloc),
+                cwd: cap::String::from_str("/Volumes/Projects/blaze"),
                 app_bundle_path: None,
                 cpu_time_ns: 250_000_000 * tick,
                 gpu_time_ns: 120_000_000 * tick,
@@ -2403,9 +2402,9 @@ mod tests {
                     pid: 100 + idx,
                     ppid: 100,
                     uid: 501,
-                    name: AString::from_str_in(&format!("rustc-worker-{idx}"), alloc),
-                    exe_path: AString::from_str_in("/usr/local/bin/rustc", alloc),
-                    cwd: AString::new_in(alloc),
+                    name: cap::String::from_str(&format!("rustc-worker-{idx}")),
+                    exe_path: cap::String::from_str("/usr/local/bin/rustc"),
+                    cwd: cap::String::new(),
                     app_bundle_path: None,
                     cpu_time_ns: u64::from(idx) * 20_000_000 * tick,
                     gpu_time_ns: 0,
@@ -2431,7 +2430,7 @@ mod tests {
                     swap_total_bytes: 2 * 1024u64.pow(3),
                 },
                 gpu: RawGpuSample {
-                    model: AString::from_str_in("Apple M5 Max", alloc),
+                    model: cap::String::from_str("Apple M5 Max"),
                     core_count: 40,
                     device_util_pct: 37.0,
                     renderer_util_pct: 28.0,
@@ -2500,31 +2499,33 @@ mod tests {
 
     #[test]
     fn tree_navigation_expand_collapse_and_parent_jump() {
-        use blaze_own::{AString, AVec};
+        use blaze_own::cap;
         use blaze_sysmon::{CoreTicks, RawGpuSample, RawMemSample, RawProcess, RawSnapshot};
 
         let alloc = blaze_own::testing::heap().alloc();
-        let make_proc = |pid: u32, ppid: u32, name: &str, cpu_ns: u64| RawProcess {
-            pid,
-            ppid,
-            uid: 501,
-            name: AString::from_str_in(name, alloc),
-            exe_path: AString::from_str_in("/usr/bin/env", alloc),
-            cwd: AString::new_in(alloc),
-            app_bundle_path: None,
-            cpu_time_ns: cpu_ns,
-            gpu_time_ns: 0,
-            gpu_queues: 0,
-            mem_bytes: 32 * 1024 * 1024,
-            disk_read_bytes: 0,
-            disk_write_bytes: 0,
-            threads: 2,
-            start_time_secs: 0,
+        let make_proc = |pid: u32, ppid: u32, name: &str, cpu_ns: u64| with alloc = alloc {
+            RawProcess {
+                pid,
+                ppid,
+                uid: 501,
+                name: cap::String::from_str(name),
+                exe_path: cap::String::from_str("/usr/bin/env"),
+                cwd: cap::String::new(),
+                app_bundle_path: None,
+                cpu_time_ns: cpu_ns,
+                gpu_time_ns: 0,
+                gpu_queues: 0,
+                mem_bytes: 32 * 1024 * 1024,
+                disk_read_bytes: 0,
+                disk_write_bytes: 0,
+                threads: 2,
+                start_time_secs: 0,
+            }
         };
-        let make_snap = |ts_ns: u64, tick: u64| {
-            let mut cores = AVec::new_in(alloc);
+        let make_snap = |ts_ns: u64, tick: u64| with alloc = alloc {
+            let mut cores = cap::Vec::new();
             cores.push(CoreTicks { user: 10 * tick, system: 5 * tick, idle: 100 * tick, nice: 0 });
-            let mut procs = AVec::new_in(alloc);
+            let mut procs = cap::Vec::new();
             // Tree: 100 (root) -> 200 (mid, higher cpu) -> 300 (grandchild)
             //                  -> 201 (sibling leaf)
             procs.push(make_proc(100, 1, "root-app", 400_000_000 * tick));
@@ -2536,7 +2537,7 @@ mod tests {
                 wall_time_secs: 1_700_000_000,
                 cores,
                 mem: RawMemSample::default(),
-                gpu: RawGpuSample::empty_in(alloc),
+                gpu: RawGpuSample::empty(),
                 processes: procs,
                 load_avg: [0.5, 0.4, 0.3],
                 uptime_secs: 3600,

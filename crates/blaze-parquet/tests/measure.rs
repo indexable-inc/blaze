@@ -9,9 +9,9 @@ use std::{alloc::Global, collections::BTreeMap, time::Instant};
 
 use blaze_columns::{
     Batch, Field, Values,
-    enc::{IntPolicy, StrPolicy, encode_ints, encode_strs},
+    enc::{IntPolicy, StrPolicy, encode_strs, ints_size},
 };
-use blaze_own::AVec;
+use blaze_own::{Alloc, LinearGuard, cap::Vec as CapVec};
 use blaze_parquet::{Compression, Encoding, File, Options, write};
 
 const CONFIGS: [(&str, Encoding, Compression); 5] = [
@@ -33,43 +33,47 @@ fn best(runs: usize, mut f: impl FnMut()) -> f64 {
         .fold(f64::MAX, f64::min)
 }
 
-/// The bytes `values` take in blaze-columns' own encodings (`encode_ints` / `encode_strs` at
+/// The bytes `values` take in blaze-columns' own encodings (`ints_size` / `encode_strs` at
 /// their record policies), for comparison: each value read in place, no page decoded.
-fn columns_bytes(values: &Values<Global>) -> usize {
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut out = AVec::new_in(alloc);
-    let ints = |it: &mut dyn Iterator<Item = u64>, out: &mut AVec<'_, u8>| {
-        let all: Vec<u64> = it.collect();
-        encode_ints(&all, IntPolicy::RECORD, alloc, out).unwrap();
-    };
+fn columns_bytes(values: &Values<Global>) -> usize using alloc: Alloc<'_> {
     match values {
-        Values::Bool(it) => return it.len().div_ceil(8),
-        Values::I32(it) => ints(&mut it.iter().map(|v| u64::from(v.cast_unsigned())), &mut out),
-        Values::U16(it) => ints(&mut it.iter().map(|v| u64::from(*v)), &mut out),
-        Values::U32(it) => ints(&mut it.iter().map(|v| u64::from(*v)), &mut out),
-        Values::I64(it) => ints(&mut it.iter().map(|v| v.cast_unsigned()), &mut out),
-        Values::U64(it) => ints(&mut it.iter().copied(), &mut out),
-        Values::F64(it) => ints(&mut it.iter().map(|v| v.to_bits()), &mut out),
-        Values::Text(it) => {
-            let strs: Vec<&[u8]> = it.iter().map(str::as_bytes).collect();
-            encode_strs(&strs, StrPolicy::RECORD, alloc, &mut out).unwrap();
-        }
-        Values::Dict { keys, values } => {
-            let strs: Vec<&[u8]> = keys.iter().map(|k| values.get(usize::try_from(*k).unwrap()).as_bytes()).collect();
-            encode_strs(&strs, StrPolicy::RECORD, alloc, &mut out).unwrap();
-        }
+        Values::Bool(it) => it.len().div_ceil(8),
+        Values::I32(it) => integer_bytes(it.iter().map(|v| u64::from(v.cast_unsigned()))),
+        Values::U16(it) => integer_bytes(it.iter().map(|v| u64::from(*v))),
+        Values::U32(it) => integer_bytes(it.iter().map(|v| u64::from(*v))),
+        Values::I64(it) => integer_bytes(it.iter().map(|v| v.cast_unsigned())),
+        Values::U64(it) => integer_bytes(it.iter().copied()),
+        Values::F64(it) => integer_bytes(it.iter().map(|v| v.to_bits())),
+        Values::Text(it) => string_bytes(it.iter().map(str::as_bytes)),
+        Values::Dict { keys, values } => string_bytes(
+            keys.iter().map(|k| values.get(usize::try_from(*k).unwrap()).as_bytes()),
+        ),
     }
+}
+
+fn integer_bytes(values: impl Iterator<Item = u64>) -> usize using alloc: Alloc<'_> {
+    let mut all = LinearGuard::new(CapVec::new(), |v| v.free());
+    all.extend_from_iter(values);
+    ints_size(all.as_slice(), IntPolicy::RECORD, alloc).unwrap()
+}
+
+fn string_bytes<'a>(strings: impl Iterator<Item = &'a [u8]>) -> usize using alloc: Alloc<'_> {
+    let mut strs = LinearGuard::new(CapVec::new(), |v| v.free());
+    strs.extend_from_iter(strings);
+    // blaze-columns requires an allocator-storing output buffer at this boundary.
+    let mut out = blaze_own::AVec::new_in(alloc);
+    encode_strs(strs.as_slice(), StrPolicy::RECORD, alloc, &mut out).unwrap();
     out.len()
 }
 
 /// A batch's bytes in blaze-columns' encodings: each column's values, a list's offsets as
 /// integers, a nullable column's validity as a bitmap.
-fn batch_columns_bytes(batch: &Batch<Global>) -> usize {
+fn batch_columns_bytes(batch: &Batch<Global>) -> usize using alloc: Alloc<'_> {
     let mut total = 0;
     for column in batch.columns() {
         total += columns_bytes(column.buffer());
         if let Some(offsets) = column.list_offsets() {
-            total += columns_bytes(&Values::U32(blaze_own::Vec::from_slice_in(offsets, Global)));
+            total += integer_bytes(offsets.iter().map(|v| u64::from(*v)));
         }
         if let Some(valid) = column.validity() {
             total += valid.len().div_ceil(8);
@@ -118,7 +122,9 @@ fn measure_the_profiles_tables() {
         entry.0 += old.len();
         entry.1 += 1;
         entry.2 += file.num_rows();
-        entry.4 += batches.iter().map(batch_columns_bytes).sum::<usize>();
+        entry.4 += with alloc = blaze_own::testing::heap().alloc() {
+            batches.iter().map(|batch| batch_columns_bytes(batch)).sum::<usize>()
+        };
         for (at, (_, encoding, compression)) in CONFIGS.iter().enumerate() {
             let options = Options { encoding: *encoding, compression: *compression, ..Options::DEFAULT };
             let mut bytes = vec![];

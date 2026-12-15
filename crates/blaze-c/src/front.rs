@@ -16,7 +16,8 @@
 //! compare ([`crate::differ`]). [`ModelFrontEnd`] is the third, for tests: its declarations are
 //! given as data, and it asks for the files a test names.
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{Alloc, DropWith, replace_linear};
+use blaze_own::cap::{String, Vec};
 
 use crate::grammar::Request;
 use crate::key::{CAbi, CDialect, CTarget, Endian};
@@ -78,23 +79,35 @@ impl<'m> Search<'m> {
 
 /// An owned list of folders to search, which a front end keeps and lends out as a [`Search`].
 pub struct SearchList<'a> {
-    text: AString<'a>,
-    dirs: AVec<'a, SearchDir>,
+    alloc: Alloc<'a>,
+    text: String,
+    dirs: Vec<SearchDir>,
+}
+
+impl Drop for SearchList<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.text, String::new()).drop_with(self.alloc);
+        with alloc = self.alloc {
+            self.dirs.clear_and_free();
+        }
+    }
 }
 
 impl<'a> SearchList<'a> {
     pub fn new(alloc: Alloc<'a>) -> SearchList<'a> {
-        SearchList { text: String::new_in(alloc), dirs: Vec::new_in(alloc) }
+        SearchList { alloc, text: String::new(), dirs: Vec::new() }
     }
 
     pub fn push(&mut self, dir: Dir<'_>) -> Result<(), PlaceError> {
-        let start = narrow(self.text.len()).ok_or(PlaceError::TooLong)?;
-        if let Some(path) = dir.path {
-            self.text.push_str(path.as_str());
+        with alloc = self.alloc {
+            let start = narrow(self.text.len()).ok_or(PlaceError::TooLong)?;
+            if let Some(path) = dir.path {
+                self.text.push_str(path.as_str());
+            }
+            let end = narrow(self.text.len()).ok_or(PlaceError::TooLong)?;
+            self.dirs.push(SearchDir { root: dir.root, start, end });
+            Ok(())
         }
-        let end = narrow(self.text.len()).ok_or(PlaceError::TooLong)?;
-        self.dirs.push(SearchDir { root: dir.root, start, end });
-        Ok(())
     }
 
     pub fn as_search(&self) -> Search<'_> {
@@ -270,7 +283,9 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                     let error = self.error(0, FrontFault::Path(e));
                     return self.fail(error);
                 }
-                self.decls = Some(DeclsBuilder::new(crate::model::DeclsOpts { abi: abi_row(&target.abi), alloc: self.alloc }));
+                let decls = DeclsBuilder::new(crate::model::DeclsOpts { abi: abi_row(&target.abi), alloc: self.alloc });
+                assert!(self.decls.is_none(), "Begin must initialize declarations only once");
+                self.decls = Some(decls);
                 self.state = FrontState::Reading;
                 Ok(())
             }

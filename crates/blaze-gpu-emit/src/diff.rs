@@ -17,7 +17,8 @@ use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp,
     MonoidOp, NumericPolicy, ScalarTy, Shape, VerifiedGraph,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{BTreeMap, Vec};
 
 use crate::numeric::{u32_to_f32, u32_to_usize};
 
@@ -74,7 +75,7 @@ pub enum CotangentSeed {
 /// Constant auxiliary matrix kind bound as an extra input slot when a differentiated compute graph
 /// needs matrix transposition (`I_k @ A^T = A^T`) or non-square row-sum broadcasting
 /// (`W @ 1_{c x c}`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AuxInputKind {
     /// Square `dim x dim` identity matrix (`1` on diagonal, `0` off-diagonal).
     Identity { dim: u32 },
@@ -101,11 +102,11 @@ pub struct AuxInput {
 }
 
 /// Allocates and populates the flat row-major `f32` buffer for an [`AuxInputKind`].
-pub fn fill_aux_matrix<'a>(kind: AuxInputKind, alloc: Alloc<'a>) -> AVec<'a, f32> {
+pub fn fill_aux_matrix(kind: AuxInputKind) -> Vec<f32> using alloc: Alloc<'_> {
     match kind {
         AuxInputKind::Identity { dim } => {
             let d = u32_to_usize(dim);
-            let mut buf = AVec::from_elem_in(0.0_f32, d * d, alloc);
+            let mut buf = Vec::from_elem(0.0_f32, d * d);
             for i in 0..d {
                 buf[i * d + i] = 1.0;
             }
@@ -113,7 +114,7 @@ pub fn fill_aux_matrix<'a>(kind: AuxInputKind, alloc: Alloc<'a>) -> AVec<'a, f32
         }
         AuxInputKind::Ones { rows, cols } => {
             let len = u32_to_usize(rows) * u32_to_usize(cols);
-            AVec::from_elem_in(1.0_f32, len, alloc)
+            Vec::from_elem(1.0_f32, len)
         }
     }
 }
@@ -136,10 +137,11 @@ pub struct GradEntry {
 
 /// Result of reverse-mode symbolic differentiation ([`differentiate_reverse`]).
 #[derive(Debug)]
-pub struct ReverseDiffResult<'a> {
+#[blaze::linear]
+pub struct ReverseDiffResult {
     /// Self-contained, verified compute graph computing symbolic gradients for every primal input.
     /// `graph.outputs()` is ordered identically to `input_grads`.
-    pub graph: ComputeGraph<'a>,
+    pub graph: ComputeGraph,
     /// Verification proof token for `self.graph`.
     pub verified: VerifiedGraph,
     /// Primal output [`ComputeNodeId`] inside `self.graph`.
@@ -147,14 +149,28 @@ pub struct ReverseDiffResult<'a> {
     /// Optional runtime input slot for the explicit upstream cotangent `d_out`.
     pub cotangent_slot: Option<u16>,
     /// Mapping from each primal input to its symbolic gradient [`ComputeNodeId`].
-    pub input_grads: AVec<'a, GradEntry>,
+    pub input_grads: Vec<GradEntry>,
     /// Constant auxiliary matrix inputs (if any) required by `self.graph`.
-    pub aux_inputs: AVec<'a, AuxInput>,
+    pub aux_inputs: Vec<AuxInput>,
     /// Number of symbolic algebraic simplifications applied during differentiation.
     pub simplifications: u32,
 }
 
-impl<'a> ReverseDiffResult<'a> {
+impl<'a> DropWith<Alloc<'a>> for ReverseDiffResult {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.graph.drop_with(alloc);
+        self.input_grads.drop_with(alloc);
+        self.aux_inputs.drop_with(alloc);
+    }
+}
+
+impl ReverseDiffResult {
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
+
     /// Returns the symbolic gradient [`ComputeNodeId`] for original primal input `primal_input`.
     #[inline]
     pub fn grad_of(&self, primal_input: ComputeNodeId) -> Option<ComputeNodeId> {
@@ -170,31 +186,30 @@ impl<'a> ReverseDiffResult<'a> {
     /// Evaluates the reverse-mode gradient graph on `primal_inputs`, automatically filling any
     /// required auxiliary constant matrices and optional `cotangent` (defaulting to unit `1.0`s if
     /// `cotangent` is `None`).
-    pub fn eval_f32<'b>(
+    pub fn eval_f32(
         &self,
         primal_inputs: &[&[f32]],
         cotangent: Option<&[f32]>,
-        alloc: Alloc<'b>,
-    ) -> Result<EvalOutputs<'b>, EvalError> {
+    ) -> Result<EvalOutputs, EvalError> using alloc: Alloc<'_> {
         let total_slots = max_input_slot_plus_one(&self.graph);
-        let mut aux_bufs: AVec<'b, AVec<'b, f32>> =
-            AVec::with_capacity_in(self.aux_inputs.len(), alloc);
+        let mut aux_bufs: Vec<Vec<f32>> =
+            Vec::with_capacity(self.aux_inputs.len());
         for aux in self.aux_inputs.iter() {
-            aux_bufs.push(fill_aux_matrix(aux.kind, alloc));
+            aux_bufs.push(fill_aux_matrix(aux.kind));
         }
 
         let out_elems = self.graph.node(self.primal_output).map_or(0, |node| {
             let bytes = node.shape.elem_count().to_le_bytes();
             usize::from_le_bytes(core::array::from_fn(|index| bytes[index]))
         });
-        let unit_cotangent: AVec<'b, f32> = if self.cotangent_slot.is_some() && cotangent.is_none()
+        let unit_cotangent: Vec<f32> = if self.cotangent_slot.is_some() && cotangent.is_none()
         {
-            AVec::from_elem_in(1.0_f32, out_elems, alloc)
+            Vec::from_elem(1.0_f32, out_elems)
         } else {
-            AVec::new_in(alloc)
+            Vec::new()
         };
 
-        let mut all_inputs: AVec<'b, &[f32]> = AVec::from_elem_in(&[], total_slots, alloc);
+        let mut all_inputs: Vec<&[f32]> = Vec::from_elem(&[], total_slots);
         for (slot, &slice) in primal_inputs.iter().enumerate() {
             if slot < total_slots {
                 all_inputs[slot] = slice;
@@ -213,7 +228,11 @@ impl<'a> ReverseDiffResult<'a> {
             }
         }
 
-        eval_f32_verified(&self.graph, &self.verified, all_inputs.as_slice(), alloc)
+        let result = eval_f32_verified(&self.graph, &self.verified, all_inputs.as_slice());
+        all_inputs.free();
+        unit_cotangent.free();
+        aux_bufs.drop_with_alloc_elems(alloc);
+        result
     }
 }
 
@@ -240,23 +259,39 @@ pub struct ForwardOutputEntry {
 
 /// Result of forward-mode symbolic differentiation ([`differentiate_forward`]).
 #[derive(Debug)]
-pub struct ForwardDiffResult<'a> {
+#[blaze::linear]
+pub struct ForwardDiffResult {
     /// Self-contained, verified compute graph computing both primal and tangent outputs.
     /// `graph.outputs()` stores `[primal_0, tangent_0, primal_1, tangent_1, ...]`.
-    pub graph: ComputeGraph<'a>,
+    pub graph: ComputeGraph,
     /// Verification proof token for `self.graph`.
     pub verified: VerifiedGraph,
     /// Primal input -> tangent input slot bindings.
-    pub tangent_inputs: AVec<'a, TangentInputEntry>,
+    pub tangent_inputs: Vec<TangentInputEntry>,
     /// Primal & tangent output [`ComputeNodeId`] pairs.
-    pub outputs: AVec<'a, ForwardOutputEntry>,
+    pub outputs: Vec<ForwardOutputEntry>,
     /// Constant auxiliary matrix inputs (if any) required by `self.graph`.
-    pub aux_inputs: AVec<'a, AuxInput>,
+    pub aux_inputs: Vec<AuxInput>,
     /// Number of symbolic algebraic simplifications applied during differentiation.
     pub simplifications: u32,
 }
 
-impl<'a> ForwardDiffResult<'a> {
+impl<'a> DropWith<Alloc<'a>> for ForwardDiffResult {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.graph.drop_with(alloc);
+        self.tangent_inputs.drop_with(alloc);
+        self.outputs.drop_with(alloc);
+        self.aux_inputs.drop_with(alloc);
+    }
+}
+
+impl ForwardDiffResult {
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
+
     /// Returns the tangent input slot paired with primal input slot `primal_slot`.
     #[inline]
     pub fn tangent_slot_of(&self, primal_slot: u16) -> Option<u16> {
@@ -266,20 +301,19 @@ impl<'a> ForwardDiffResult<'a> {
     /// Evaluates the forward-mode JVP graph given `primal_inputs` and `tangent_inputs` (indexed
     /// parallel to `primal_inputs`, one tangent slice per primal input slot), automatically filling
     /// any auxiliary constant matrices.
-    pub fn eval_f32<'b>(
+    pub fn eval_f32(
         &self,
         primal_inputs: &[&[f32]],
         tangent_inputs: &[&[f32]],
-        alloc: Alloc<'b>,
-    ) -> Result<EvalOutputs<'b>, EvalError> {
+    ) -> Result<EvalOutputs, EvalError> using alloc: Alloc<'_> {
         let total_slots = max_input_slot_plus_one(&self.graph);
-        let mut aux_bufs: AVec<'b, AVec<'b, f32>> =
-            AVec::with_capacity_in(self.aux_inputs.len(), alloc);
+        let mut aux_bufs: Vec<Vec<f32>> =
+            Vec::with_capacity(self.aux_inputs.len());
         for aux in self.aux_inputs.iter() {
-            aux_bufs.push(fill_aux_matrix(aux.kind, alloc));
+            aux_bufs.push(fill_aux_matrix(aux.kind));
         }
 
-        let mut all_inputs: AVec<'b, &[f32]> = AVec::from_elem_in(&[], total_slots, alloc);
+        let mut all_inputs: Vec<&[f32]> = Vec::from_elem(&[], total_slots);
         for (slot, &slice) in primal_inputs.iter().enumerate() {
             if slot < total_slots {
                 all_inputs[slot] = slice;
@@ -301,11 +335,14 @@ impl<'a> ForwardDiffResult<'a> {
             }
         }
 
-        eval_f32_verified(&self.graph, &self.verified, all_inputs.as_slice(), alloc)
+        let result = eval_f32_verified(&self.graph, &self.verified, all_inputs.as_slice());
+        all_inputs.free();
+        aux_bufs.drop_with_alloc_elems(alloc);
+        result
     }
 }
 
-fn max_input_slot_plus_one(graph: &ComputeGraph<'_>) -> usize {
+fn max_input_slot_plus_one(graph: &ComputeGraph) -> usize {
     let mut max_plus_one = 0usize;
     for (idx, node) in graph.nodes().iter().enumerate() {
         if graph.is_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx))) {
@@ -373,20 +410,30 @@ impl SymVal {
     }
 }
 
-struct SymBuilder<'a> {
-    graph: ComputeGraph<'a>,
-    aux_inputs: AVec<'a, AuxInput>,
-    aux_nodes: AVec<'a, ComputeNodeId>,
+#[blaze::linear]
+struct SymBuilder {
+    graph: ComputeGraph,
+    aux_inputs: Vec<AuxInput>,
+    aux_nodes: BTreeMap<(AuxInputKind, ScalarTy), ComputeNodeId>,
     next_slot: u16,
     simplifications: u32,
 }
 
-impl<'a> SymBuilder<'a> {
-    fn new(next_slot: u16, alloc: Alloc<'a>) -> Self {
+impl<'a> DropWith<Alloc<'a>> for SymBuilder {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.graph.drop_with(alloc);
+        self.aux_inputs.drop_with(alloc);
+        self.aux_nodes.drop_with(alloc);
+    }
+}
+
+impl SymBuilder {
+    fn new(next_slot: u16) -> Self {
         Self {
-            graph: ComputeGraph::new(alloc),
-            aux_inputs: AVec::new_in(alloc),
-            aux_nodes: AVec::new_in(alloc),
+            graph: ComputeGraph::new(),
+            aux_inputs: Vec::new(),
+            aux_nodes: BTreeMap::new(),
             next_slot,
             simplifications: 0,
         }
@@ -426,7 +473,7 @@ impl<'a> SymBuilder<'a> {
 
     /// Materializes any [`SymVal`] as a concrete [`ComputeNodeId`] in `self.graph`, using `anchor`
     /// (which MUST have the same `Shape`) to derive zero/ones tensors without extra input slots.
-    fn materialize(&mut self, v: SymVal, anchor: ComputeNodeId) -> ComputeNodeId {
+    fn materialize(&mut self, v: SymVal, anchor: ComputeNodeId) -> ComputeNodeId using alloc: Alloc<'_> {
         match v {
             SymVal::Node(id) => id,
             SymVal::Zero { ty, policy, .. } => {
@@ -454,26 +501,21 @@ impl<'a> SymBuilder<'a> {
         kind: AuxInputKind,
         ty: ScalarTy,
         policy: NumericPolicy,
-    ) -> Result<ComputeNodeId, DiffError> {
-        for (idx, aux) in self.aux_inputs.iter().enumerate() {
-            if aux.kind == kind {
-                let node_id = self.aux_nodes[idx];
-                if self.graph.nodes()[node_id.index()].ty == ty {
-                    return Ok(node_id);
-                }
-            }
+    ) -> Result<ComputeNodeId, DiffError> using alloc: Alloc<'_> {
+        if let Some(&node_id) = self.aux_nodes.get(&(kind, ty)) {
+            return Ok(node_id);
         }
         let slot = self.alloc_slot()?;
         let shape = kind.shape();
         let id = self.graph.input(slot, shape, ty, policy);
         self.aux_inputs.push(AuxInput { slot, shape, kind });
-        self.aux_nodes.push(id);
+        assert!(self.aux_nodes.insert((kind, ty), id).is_none());
         Ok(id)
     }
 
     /// Symbolic scaling with constant folding (`0 * x -> 0`, `1 * x -> x`,
     /// `s2 * (s1 * x) -> (s2 * s1) * x`).
-    fn scale(&mut self, v: SymVal, factor: f32, policy: NumericPolicy) -> SymVal {
+    fn scale(&mut self, v: SymVal, factor: f32, policy: NumericPolicy) -> SymVal using alloc: Alloc<'_> {
         let (shape, ty, v_policy) = self.sym_meta(v);
         if factor == 0.0 {
             self.simplifications += 1;
@@ -512,13 +554,13 @@ impl<'a> SymBuilder<'a> {
 
     /// Symbolic negation (`-v`).
     #[inline]
-    fn neg(&mut self, v: SymVal, policy: NumericPolicy) -> SymVal {
+    fn neg(&mut self, v: SymVal, policy: NumericPolicy) -> SymVal using alloc: Alloc<'_> {
         self.scale(v, -1.0, policy)
     }
 
     /// Symbolic addition with algebraic simplification (`0 + b -> b`, `a + 0 -> a`,
     /// `c1 + c2 -> c1+c2`, `s1*x + s2*x -> (s1+s2)*x`, `x + (-x) -> 0`).
-    fn add(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> SymVal {
+    fn add(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> SymVal using alloc: Alloc<'_> {
         match (a, b) {
             (SymVal::Zero { .. }, other) | (other, SymVal::Zero { .. }) => {
                 self.simplifications += 1;
@@ -550,7 +592,7 @@ impl<'a> SymBuilder<'a> {
 
     /// Symbolic subtraction with algebraic simplification (`a - 0 -> a`, `0 - b -> -b`,
     /// `x - x -> 0`, `s1*x - s2*x -> (s1-s2)*x`).
-    fn sub(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> SymVal {
+    fn sub(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> SymVal using alloc: Alloc<'_> {
         match (a, b) {
             (other, SymVal::Zero { .. }) => {
                 self.simplifications += 1;
@@ -586,7 +628,7 @@ impl<'a> SymBuilder<'a> {
 
     /// Symbolic elementwise multiplication with algebraic simplification (`0 * x -> 0`,
     /// `c * x -> scale(x, c)`, `1 * x -> x`).
-    fn mul(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> SymVal {
+    fn mul(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> SymVal using alloc: Alloc<'_> {
         let (shape, ty, _) = self.sym_meta(a);
         match (a, b) {
             (SymVal::Zero { .. }, _) | (_, SymVal::Zero { .. }) => {
@@ -622,7 +664,7 @@ impl<'a> SymBuilder<'a> {
         out_shape: Shape,
         ty: ScalarTy,
         policy: NumericPolicy,
-    ) -> SymVal {
+    ) -> SymVal using alloc: Alloc<'_> {
         if lhs.is_zero() || rhs.is_zero() {
             self.simplifications += 1;
             return SymVal::zero(out_shape, ty, policy);
@@ -634,7 +676,7 @@ impl<'a> SymBuilder<'a> {
 
     /// Exact `{0.0, 1.0}` lower-triangular mask (`col <= row => 1.0`, `col > row => 0.0`) built
     /// purely from existing compute ops: `exp(causal_mask(scale(anchor, 0.0)))`.
-    fn lower_tri_mask(&mut self, anchor: ComputeNodeId, policy: NumericPolicy) -> ComputeNodeId {
+    fn lower_tri_mask(&mut self, anchor: ComputeNodeId, policy: NumericPolicy) -> ComputeNodeId using alloc: Alloc<'_> {
         let zeros = self.graph.scale(anchor, 0.0, policy);
         let masked = self.graph.causal_mask(zeros, policy);
         self.graph.exp(masked, policy)
@@ -651,7 +693,7 @@ impl<'a> SymBuilder<'a> {
         cols: u32,
         ty: ScalarTy,
         policy: NumericPolicy,
-    ) -> Result<SymVal, DiffError> {
+    ) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         let out_shape = Shape::d2(cols, rows);
         if x.is_zero() {
             self.simplifications += 1;
@@ -677,7 +719,7 @@ impl<'a> SymBuilder<'a> {
         cols: u32,
         ty: ScalarTy,
         policy: NumericPolicy,
-    ) -> Result<SymVal, DiffError> {
+    ) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         let shape = self.graph.nodes()[y.index()].shape;
         if shape.rank != 2 {
             // If `v` is uniform or zero, even 1D softmax derivative is identically zero because
@@ -734,10 +776,10 @@ struct UnrolledFlash {
 }
 
 fn clone_primal_node(
-    builder: &mut SymBuilder<'_>,
+    builder: &mut SymBuilder,
     node: &ComputeNode,
     primal_map: &[Option<ComputeNodeId>],
-) -> Result<(ComputeNodeId, Option<UnrolledFlash>), DiffError> {
+) -> Result<(ComputeNodeId, Option<UnrolledFlash>), DiffError> using alloc: Alloc<'_> {
     let remap = |id: ComputeNodeId| -> Result<ComputeNodeId, DiffError> {
         primal_map.get(id.index()).and_then(|&m| m).ok_or(DiffError::InvalidNode)
     };
@@ -848,12 +890,11 @@ fn clone_primal_node(
 /// - Pass `CotangentSeed::Unit` for scalar or summed objectives (`d_out = 1.0`, zero extra input).
 /// - Pass `CotangentSeed::ExplicitInput` to bind an arbitrary upstream cotangent `d_out` at
 ///   [`ReverseDiffResult::cotangent_slot`].
-pub fn differentiate_reverse<'a>(
-    graph: &ComputeGraph<'_>,
+pub fn differentiate_reverse(
+    graph: &ComputeGraph,
     output: ComputeNodeId,
     seed: CotangentSeed,
-    alloc: Alloc<'a>,
-) -> Result<ReverseDiffResult<'a>, DiffError> {
+) -> Result<ReverseDiffResult, DiffError> using alloc: Alloc<'_> {
     if graph.nodes().is_empty() {
         return Err(DiffError::EmptyGraph);
     }
@@ -865,7 +906,10 @@ pub fn differentiate_reverse<'a>(
     let num_nodes = graph.nodes().len();
 
     // Mark nodes reachable backwards from `output` so dead/unrelated branches are skipped.
-    let mut active = AVec::from_elem_in(false, num_nodes, alloc);
+    let mut active = LinearGuard::new(
+        Vec::from_elem(false, num_nodes),
+        move |v: Vec<bool>| v.drop_with(alloc),
+    );
     active[output.index()] = true;
     for idx in (0..num_nodes).rev() {
         if !active[idx] {
@@ -880,16 +924,27 @@ pub fn differentiate_reverse<'a>(
 
     let next_slot = u16::try_from(max_input_slot_plus_one(graph))
         .map_err(|_| DiffError::UnsupportedOp("too many input slots"))?;
-    let mut builder = SymBuilder::new(next_slot, alloc);
+    let mut builder = LinearGuard::new(
+        SymBuilder::new(next_slot),
+        move |b: SymBuilder| b.drop_with(alloc),
+    );
 
     // 1. Forward pass: clone all live primal inputs and active primal nodes.
-    let mut primal_map: AVec<'a, Option<ComputeNodeId>> =
-        AVec::from_elem_in(None, num_nodes, alloc);
-    let mut flash_map: AVec<'a, Option<UnrolledFlash>> = AVec::with_capacity_in(num_nodes, alloc);
+    let mut primal_map = LinearGuard::new(
+        Vec::from_elem(None, num_nodes),
+        move |v: Vec<Option<ComputeNodeId>>| v.drop_with(alloc),
+    );
+    let mut flash_map = LinearGuard::new(
+        Vec::with_capacity(num_nodes),
+        move |v: Vec<Option<UnrolledFlash>>| v.drop_with(alloc),
+    );
     for _ in 0..num_nodes {
         flash_map.push(None);
     }
-    let mut primal_inputs: AVec<'a, (ComputeNodeId, ComputeNodeId, u16)> = AVec::new_in(alloc);
+    let mut primal_inputs = LinearGuard::new(
+        Vec::new(),
+        move |v: Vec<(ComputeNodeId, ComputeNodeId, u16)>| v.drop_with(alloc),
+    );
 
     for (idx, node) in graph.nodes().iter().enumerate() {
         let orig_id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
@@ -912,7 +967,10 @@ pub fn differentiate_reverse<'a>(
     let out_node = graph.nodes()[output.index()];
 
     // 2. Seed adjoint table in reverse topological order.
-    let mut adjoints: AVec<'a, SymVal> = AVec::with_capacity_in(num_nodes, alloc);
+    let mut adjoints = LinearGuard::new(
+        Vec::with_capacity(num_nodes),
+        move |v: Vec<SymVal>| v.drop_with(alloc),
+    );
     for node in graph.nodes() {
         adjoints.push(SymVal::zero(node.shape, node.ty, node.policy));
     }
@@ -1230,7 +1288,7 @@ pub fn differentiate_reverse<'a>(
                         builder.simplifications += 1;
                         dy
                     }
-                    _ => {
+                    SymVal::Zero { .. } | SymVal::Uniform { .. } | SymVal::Node(_) => {
                         let ndy = builder.materialize(dy, cloned_y);
                         SymVal::Node(builder.graph.stencil2d(ndy, radius, boundary, policy))
                     }
@@ -1248,7 +1306,7 @@ pub fn differentiate_reverse<'a>(
                         builder.simplifications += 1;
                         dy
                     }
-                    _ => {
+                    SymVal::Zero { .. } | SymVal::Uniform { .. } | SymVal::Node(_) => {
                         let ndy = builder.materialize(dy, cloned_y);
                         SymVal::Node(builder.graph.stencil2d(ndy, radius, boundary, policy))
                     }
@@ -1282,7 +1340,10 @@ pub fn differentiate_reverse<'a>(
     }
 
     // 4. Materialize one gradient output per primal input and verify the resulting graph.
-    let mut input_grads = AVec::with_capacity_in(primal_inputs.len(), alloc);
+    let mut input_grads = LinearGuard::new(
+        Vec::with_capacity(primal_inputs.len()),
+        move |v: Vec<GradEntry>| v.drop_with(alloc),
+    );
     for &(orig_id, cloned_input, primal_slot) in primal_inputs.iter() {
         let grad_sym = adjoints[orig_id.index()];
         let grad_node = builder.materialize(grad_sym, cloned_input);
@@ -1302,12 +1363,14 @@ pub fn differentiate_reverse<'a>(
     }
 
     let verified = builder.graph.verify().map_err(map_graph_error)?;
+    let builder = LinearGuard::dismiss(builder);
+    builder.aux_nodes.free();
     Ok(ReverseDiffResult {
         graph: builder.graph,
         verified,
         primal_output,
         cotangent_slot,
-        input_grads,
+        input_grads: LinearGuard::dismiss(input_grads),
         aux_inputs: builder.aux_inputs,
         simplifications: builder.simplifications,
     })
@@ -1323,10 +1386,9 @@ pub fn differentiate_reverse<'a>(
 ///
 /// Composes directly with [`differentiate_reverse`] (forward-over-reverse gives exact symbolic
 /// Hessian-vector products `H(x) v` with zero numerical approximation).
-pub fn differentiate_forward<'a>(
-    graph: &ComputeGraph<'_>,
-    alloc: Alloc<'a>,
-) -> Result<ForwardDiffResult<'a>, DiffError> {
+pub fn differentiate_forward(
+    graph: &ComputeGraph,
+) -> Result<ForwardDiffResult, DiffError> using alloc: Alloc<'_> {
     if graph.nodes().is_empty() || graph.outputs().is_empty() {
         return Err(DiffError::EmptyGraph);
     }
@@ -1335,15 +1397,26 @@ pub fn differentiate_forward<'a>(
     let num_nodes = graph.nodes().len();
     let next_slot = u16::try_from(max_input_slot_plus_one(graph))
         .map_err(|_| DiffError::UnsupportedOp("too many input slots"))?;
-    let mut builder = SymBuilder::new(next_slot, alloc);
+    let mut builder = LinearGuard::new(
+        SymBuilder::new(next_slot),
+        move |b: SymBuilder| b.drop_with(alloc),
+    );
 
-    let mut primal_map: AVec<'a, Option<ComputeNodeId>> =
-        AVec::from_elem_in(None, num_nodes, alloc);
-    let mut tangents: AVec<'a, SymVal> = AVec::with_capacity_in(num_nodes, alloc);
+    let mut primal_map = LinearGuard::new(
+        Vec::from_elem(None, num_nodes),
+        move |v: Vec<Option<ComputeNodeId>>| v.drop_with(alloc),
+    );
+    let mut tangents = LinearGuard::new(
+        Vec::with_capacity(num_nodes),
+        move |v: Vec<SymVal>| v.drop_with(alloc),
+    );
     for node in graph.nodes() {
         tangents.push(SymVal::zero(node.shape, node.ty, node.policy));
     }
-    let mut tangent_inputs: AVec<'a, TangentInputEntry> = AVec::new_in(alloc);
+    let mut tangent_inputs = LinearGuard::new(
+        Vec::new(),
+        move |v: Vec<TangentInputEntry>| v.drop_with(alloc),
+    );
 
     for (idx, node) in graph.nodes().iter().enumerate() {
         let orig_id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
@@ -1648,7 +1721,10 @@ pub fn differentiate_forward<'a>(
         tangents[idx] = d_out;
     }
 
-    let mut outputs = AVec::with_capacity_in(graph.outputs().len(), alloc);
+    let mut outputs = LinearGuard::new(
+        Vec::with_capacity(graph.outputs().len()),
+        move |v: Vec<ForwardOutputEntry>| v.drop_with(alloc),
+    );
     for &orig_out in graph.outputs() {
         let primal_node = primal_map[orig_out.index()].ok_or(DiffError::InvalidNode)?;
         let tangent_node = builder.materialize(tangents[orig_out.index()], primal_node);
@@ -1666,11 +1742,13 @@ pub fn differentiate_forward<'a>(
     }
 
     let verified = builder.graph.verify().map_err(map_graph_error)?;
+    let builder = LinearGuard::dismiss(builder);
+    builder.aux_nodes.free();
     Ok(ForwardDiffResult {
         graph: builder.graph,
         verified,
-        tangent_inputs,
-        outputs,
+        tangent_inputs: LinearGuard::dismiss(tangent_inputs),
+        outputs: LinearGuard::dismiss(outputs),
         aux_inputs: builder.aux_inputs,
         simplifications: builder.simplifications,
     })

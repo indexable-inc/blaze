@@ -16,6 +16,147 @@
 #[cfg(test)]
 extern crate std;
 
+use core::fmt;
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
+
+use blaze_own::{Alloc, DropWith, take_option};
+use blaze_own::cap::{Box, String, Vec};
+
+/// Bind a capability owner to the shell lifetime when it crosses a context-free
+/// boundary (Clone, fmt::Write, or the last release of a shared syntax node).
+/// Each nested owner has its own guard, so ordinary element destruction also
+/// handles partial parses, replacement, truncation and abandoned requests.
+pub struct Scoped<'a, T: DropWith<Alloc<'a>>> {
+    // Drop discharges the linear obligation here. A teardown fn(T) would make
+    // the shell's recursive syntax and value types invariant in their lifetimes.
+    value: ManuallyDrop<Option<T>>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Scoped<'a, T> {
+    /// The allocator must be the one used to construct and grow this value.
+    pub fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+        Self { value: ManuallyDrop::new(Some(value)), alloc }
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Drop for Scoped<'a, T> {
+    fn drop(&mut self) {
+        take_option(&mut *self.value).drop_with(self.alloc);
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> Deref for Scoped<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("only Drop takes the shell owner")
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Scoped<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("only Drop takes the shell owner")
+    }
+}
+
+impl<T: Clone> Clone for Scoped<'_, Vec<T>> {
+    fn clone(&self) -> Self {
+        with alloc = self.alloc { Self::new(self.clone_in(), self.alloc) }
+    }
+}
+
+impl<T: Clone> Clone for Scoped<'_, Box<T>> {
+    fn clone(&self) -> Self {
+        with alloc = self.alloc { Self::new(Box::new((**self).deref().clone()), self.alloc) }
+    }
+}
+
+impl Clone for Scoped<'_, String> {
+    fn clone(&self) -> Self {
+        with alloc = self.alloc { Self::new(String::from_str(self.as_str()), self.alloc) }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Scoped<'_, Box<T>> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&***self, f)
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Scoped<'_, Vec<T>> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl fmt::Debug for Scoped<'_, String> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for Scoped<'_, String> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>> + PartialEq> PartialEq for Scoped<'a, T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<'a, T: DropWith<Alloc<'a>> + Eq> Eq for Scoped<'a, T> {}
+
+impl PartialOrd for Scoped<'_, String> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Scoped<'_, String> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl<'s, T> IntoIterator for &'s Scoped<'_, Vec<T>> {
+    type Item = &'s T;
+    type IntoIter = core::slice::Iter<'s, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'s, T> IntoIterator for &'s mut Scoped<'_, Vec<T>> {
+    type Item = &'s mut T;
+    type IntoIter = core::slice::IterMut<'s, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+struct Writer<'s, 'a>(&'s mut String, Alloc<'a>);
+
+impl fmt::Write for Writer<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        with alloc = self.1 { self.0.push_str(text); }
+        Ok(())
+    }
+}
+
+impl fmt::Write for Scoped<'_, String> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let alloc = self.alloc;
+        Writer(self, alloc).write_str(text)
+    }
+}
+
 pub mod ast;
 pub mod builtins;
 pub mod error;

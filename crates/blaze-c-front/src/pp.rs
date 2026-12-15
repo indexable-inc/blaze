@@ -15,7 +15,6 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_c::front::SearchDir;
@@ -25,9 +24,8 @@ use blaze_c::{
 };
 use blaze_hash::fnv1a_64;
 use blaze_ids::ContentId;
-use blaze_own::{
-    AllocFailure, BrandedAlloc, DropWith, LinearGuard, Refused, UnmanagedString, UnmanagedVec,
-};
+use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
 use crate::lex::{
     Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, is_ident_continue, parse_char_literal,
@@ -76,24 +74,24 @@ impl HideSetId {
     pub const EMPTY: HideSetId = HideSetId(0);
 }
 
-/// Zero-stored-allocator string interner (`48 B`: 3 `UnmanagedVec`s, open-addressed FNV-1a table).
+/// Zero-stored-allocator string interner (`48 B`: 3 `CompactVec`s, open-addressed FNV-1a table).
 #[blaze::linear]
-pub struct Interner<'id> {
-    bytes: UnmanagedVec<'id, u8>,
+pub struct Interner {
+    bytes: CompactVec<u8>,
     /// `(start, len)` in `bytes` for each [`Sym`].
-    spans: UnmanagedVec<'id, (u32, u32)>,
+    spans: CompactVec<(u32, u32)>,
     /// Open-addressed power-of-two bucket table storing `sym_id + 1` (`0` = empty).
-    buckets: UnmanagedVec<'id, u32>,
+    buckets: CompactVec<u32>,
 }
 
-impl<'id> Interner<'id> {
+impl Interner {
     /// Creates an empty interner with zero allocations.
     #[inline]
-    pub const fn new() -> Interner<'id> {
+    pub const fn new() -> Interner {
         Interner {
-            bytes: UnmanagedVec::new(),
-            spans: UnmanagedVec::new(),
-            buckets: UnmanagedVec::new(),
+            bytes: CompactVec::new(),
+            spans: CompactVec::new(),
+            buckets: CompactVec::new(),
         }
     }
 
@@ -151,11 +149,7 @@ impl<'id> Interner<'id> {
     }
 
     /// Interns `text`, returning its stable [`Sym`].
-    pub fn intern<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        text: &[u8],
-    ) -> Result<Sym, AllocFailure> {
+    pub fn intern(&mut self, text: &[u8]) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
         if let Some(existing) = self.lookup(text) {
             return Ok(existing);
         }
@@ -183,10 +177,10 @@ impl<'id> Interner<'id> {
         let need_grow = self.buckets.is_empty() || (self.spans.len() + 1) * 10 >= self.buckets.len() * 7;
         if need_grow {
             let new_cap = if self.buckets.is_empty() { 64 } else { self.buckets.len() * 2 };
-            self.rehash(alloc, new_cap)?;
+            self.rehash(new_cap)?;
         }
-        self.bytes.try_extend_from_slice(alloc, text)?;
-        self.spans.try_push(alloc, (start, len)).map_err(|r| r.why)?;
+        self.bytes.try_extend_from_slice(text)?;
+        self.spans.try_push((start, len)).map_err(|r| r.why)?;
         let mask = self.buckets.len() - 1;
         let mut idx = (fnv1a_64(text) as usize) & mask;
         while self.buckets[idx] != 0 {
@@ -196,17 +190,13 @@ impl<'id> Interner<'id> {
         Ok(Sym(sym_id))
     }
 
-    fn rehash<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        new_cap: usize,
-    ) -> Result<(), AllocFailure> {
+    fn rehash(&mut self, new_cap: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let mut next = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, new_cap)?,
-            move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+            CompactVec::try_with_capacity(new_cap)?,
+            move |v: CompactVec<u32>| v.drop_with(alloc),
         );
         for _ in 0..new_cap {
-            next.try_push(alloc, 0).map_err(|r| r.why)?;
+            next.try_push(0).map_err(|r| r.why)?;
         }
         let mask = new_cap - 1;
         for sym_idx in 0..self.spans.len() {
@@ -219,23 +209,24 @@ impl<'id> Interner<'id> {
             next[idx] = (sym_idx as u32) + 1;
         }
         let old = blaze_own::replace_linear(&mut self.buckets, LinearGuard::dismiss(next));
-        old.free(alloc);
+        old.free();
         Ok(())
     }
 
     /// Releases all backing buffers back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.bytes.free(alloc);
-        self.spans.free(alloc);
-        self.buckets.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.bytes.free();
+        self.spans.free();
+        self.buckets.free();
     }
 }
 
-impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for Interner<'id> {
+impl<'a> DropWith<Alloc<'a>> for Interner {
     #[inline]
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -264,15 +255,15 @@ struct ExpToken {
 
 /// Pool of sorted Prosser hide sets with **zero stored allocators** (`32 B`).
 #[blaze::linear]
-struct HideSetPool<'id> {
-    elems: UnmanagedVec<'id, Sym>,
+struct HideSetPool {
+    elems: CompactVec<Sym>,
     /// Index 0 is reserved for [`HideSetId::EMPTY`]; entry `k` (1-based) is `(start, len)` in `elems`.
-    ranges: UnmanagedVec<'id, (u32, u32)>,
+    ranges: CompactVec<(u32, u32)>,
 }
 
-impl<'id> HideSetPool<'id> {
-    const fn new() -> HideSetPool<'id> {
-        HideSetPool { elems: UnmanagedVec::new(), ranges: UnmanagedVec::new() }
+impl HideSetPool {
+    const fn new() -> HideSetPool {
+        HideSetPool { elems: CompactVec::new(), ranges: CompactVec::new() }
     }
 
     fn slice(&self, id: HideSetId) -> &[Sym] {
@@ -291,42 +282,40 @@ impl<'id> HideSetPool<'id> {
         self.slice(id).binary_search(&sym).is_ok()
     }
 
-    fn insert<A: Allocator>(
+    fn insert(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         id: HideSetId,
         sym: Sym,
-    ) -> Result<HideSetId, AllocFailure> {
+    ) -> Result<HideSetId, AllocFailure> using alloc: Alloc<'_> {
         if self.contains(id, sym) {
             return Ok(id);
         }
         let existing_len = self.slice(id).len();
         let start = self.elems.len() as u32;
-        self.elems.try_reserve(alloc, existing_len + 1)?;
+        self.elems.try_reserve(existing_len + 1)?;
         // Copy sorted elements, inserting `sym` in order.
         let mut inserted = false;
         for i in 0..existing_len {
             let cur = self.slice(id)[i];
             if !inserted && sym < cur {
-                self.elems.try_push(alloc, sym).map_err(|r| r.why)?;
+                self.elems.try_push(sym).map_err(|r| r.why)?;
                 inserted = true;
             }
-            self.elems.try_push(alloc, cur).map_err(|r| r.why)?;
+            self.elems.try_push(cur).map_err(|r| r.why)?;
         }
         if !inserted {
-            self.elems.try_push(alloc, sym).map_err(|r| r.why)?;
+            self.elems.try_push(sym).map_err(|r| r.why)?;
         }
         let len = (existing_len + 1) as u32;
-        self.ranges.try_push(alloc, (start, len)).map_err(|r| r.why)?;
+        self.ranges.try_push((start, len)).map_err(|r| r.why)?;
         Ok(HideSetId(self.ranges.len() as u32))
     }
 
-    fn union<A: Allocator>(
+    fn union(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         a: HideSetId,
         b: HideSetId,
-    ) -> Result<HideSetId, AllocFailure> {
+    ) -> Result<HideSetId, AllocFailure> using alloc: Alloc<'_> {
         if a.0 == 0 {
             return Ok(b);
         }
@@ -336,7 +325,7 @@ impl<'id> HideSetPool<'id> {
         let alen = self.slice(a).len();
         let blen = self.slice(b).len();
         let start = self.elems.len() as u32;
-        self.elems.try_reserve(alloc, alen + blen)?;
+        self.elems.try_reserve(alen + blen)?;
         let (mut i, mut j) = (0usize, 0usize);
         let mut pushed = 0u32;
         while i < alen || j < blen {
@@ -368,19 +357,18 @@ impl<'id> HideSetPool<'id> {
                 }
                 (false, false) => break,
             };
-            self.elems.try_push(alloc, next).map_err(|r| r.why)?;
+            self.elems.try_push(next).map_err(|r| r.why)?;
             pushed += 1;
         }
-        self.ranges.try_push(alloc, (start, pushed)).map_err(|r| r.why)?;
+        self.ranges.try_push((start, pushed)).map_err(|r| r.why)?;
         Ok(HideSetId(self.ranges.len() as u32))
     }
 
-    fn intersect<A: Allocator>(
+    fn intersect(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         a: HideSetId,
         b: HideSetId,
-    ) -> Result<HideSetId, AllocFailure> {
+    ) -> Result<HideSetId, AllocFailure> using alloc: Alloc<'_> {
         if a.0 == 0 || b.0 == 0 {
             return Ok(HideSetId::EMPTY);
         }
@@ -400,7 +388,7 @@ impl<'id> HideSetPool<'id> {
             } else if vb < va {
                 j += 1;
             } else {
-                self.elems.try_push(alloc, va).map_err(|r| r.why)?;
+                self.elems.try_push(va).map_err(|r| r.why)?;
                 pushed += 1;
                 i += 1;
                 j += 1;
@@ -409,13 +397,14 @@ impl<'id> HideSetPool<'id> {
         if pushed == 0 {
             return Ok(HideSetId::EMPTY);
         }
-        self.ranges.try_push(alloc, (start, pushed)).map_err(|r| r.why)?;
+        self.ranges.try_push((start, pushed)).map_err(|r| r.why)?;
         Ok(HideSetId(self.ranges.len() as u32))
     }
 
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.elems.free(alloc);
-        self.ranges.free(alloc);
+    #[blaze::consumes]
+    fn free(self) using alloc: Alloc<'_> {
+        self.elems.free();
+        self.ranges.free();
     }
 }
 
@@ -457,22 +446,22 @@ pub struct MacroDef {
 
 /// Flat CSR macro table indexed directly by [`Sym`] (`64 B`, zero stored allocators).
 #[blaze::linear]
-pub struct MacroTable<'id> {
-    defs: UnmanagedVec<'id, MacroDef>,
-    params: UnmanagedVec<'id, Sym>,
-    body: UnmanagedVec<'id, PpToken>,
+pub struct MacroTable {
+    defs: CompactVec<MacroDef>,
+    params: CompactVec<Sym>,
+    body: CompactVec<PpToken>,
     /// Direct map `sym.0 -> index into defs` (or [`NONE`] if undefined).
-    by_sym: UnmanagedVec<'id, u32>,
+    by_sym: CompactVec<u32>,
 }
 
-impl<'id> MacroTable<'id> {
+impl MacroTable {
     #[inline]
-    pub const fn new() -> MacroTable<'id> {
+    pub const fn new() -> MacroTable {
         MacroTable {
-            defs: UnmanagedVec::new(),
-            params: UnmanagedVec::new(),
-            body: UnmanagedVec::new(),
-            by_sym: UnmanagedVec::new(),
+            defs: CompactVec::new(),
+            params: CompactVec::new(),
+            body: CompactVec::new(),
+            by_sym: CompactVec::new(),
         }
     }
 
@@ -512,22 +501,21 @@ impl<'id> MacroTable<'id> {
         self.body.as_slice().get(s..e).unwrap_or(&[])
     }
 
-    pub fn define<A: Allocator>(
+    pub fn define(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         name: Sym,
         span: Span,
         is_fn: bool,
         params: &[Sym],
         variadic: Option<Sym>,
         body: &[PpToken],
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let params_start = self.params.len() as u32;
         if is_fn {
-            self.params.try_extend_from_slice(alloc, params)?;
+            self.params.try_extend_from_slice(params)?;
         }
         let body_start = self.body.len() as u32;
-        self.body.try_extend_from_slice(alloc, body)?;
+        self.body.try_extend_from_slice(body)?;
         let kind = if is_fn {
             MacroKind::Function { params_start, params_len: params.len() as u32, variadic }
         } else {
@@ -536,23 +524,20 @@ impl<'id> MacroTable<'id> {
         let def_idx = self.defs.len() as u32;
         self.defs
             .try_push(
-                alloc,
                 MacroDef { name, span, kind, body_start, body_len: body.len() as u32 },
             )
             .map_err(|r| r.why)?;
-        self.set_slot(alloc, name, def_idx)
+        self.set_slot(name, def_idx)
     }
 
-    pub fn define_builtin<A: Allocator>(
+    pub fn define_builtin(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         name: Sym,
         builtin: BuiltinMacro,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let def_idx = self.defs.len() as u32;
         self.defs
             .try_push(
-                alloc,
                 MacroDef {
                     name,
                     span: Span::SYNTHETIC,
@@ -562,7 +547,7 @@ impl<'id> MacroTable<'id> {
                 },
             )
             .map_err(|r| r.why)?;
-        self.set_slot(alloc, name, def_idx)
+        self.set_slot(name, def_idx)
     }
 
     pub fn undef(&mut self, name: Sym) {
@@ -573,18 +558,17 @@ impl<'id> MacroTable<'id> {
         }
     }
 
-    fn set_slot<A: Allocator>(
+    fn set_slot(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         name: Sym,
         idx: u32,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let target = name.0 as usize;
         if target >= self.by_sym.len() {
             let grow = target + 1 - self.by_sym.len();
-            self.by_sym.try_reserve(alloc, grow)?;
+            self.by_sym.try_reserve(grow)?;
             for _ in 0..grow {
-                self.by_sym.try_push(alloc, NONE).map_err(|r| r.why)?;
+                self.by_sym.try_push(NONE).map_err(|r| r.why)?;
             }
         }
         self.by_sym[target] = idx;
@@ -592,18 +576,19 @@ impl<'id> MacroTable<'id> {
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.defs.free(alloc);
-        self.params.free(alloc);
-        self.body.free(alloc);
-        self.by_sym.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.defs.free();
+        self.params.free();
+        self.body.free();
+        self.by_sym.free();
     }
 }
 
-impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for MacroTable<'id> {
+impl<'a> DropWith<Alloc<'a>> for MacroTable {
     #[inline]
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -662,7 +647,7 @@ impl From<AllocFailure> for PpError {
     }
 }
 
-impl<T> From<Refused<T>> for PpError {
+impl<T: Copy> From<Refused<T>> for PpError {
     #[inline]
     fn from(err: Refused<T>) -> PpError {
         PpError::Alloc(err.why)
@@ -801,22 +786,22 @@ enum PendingKind {
 
 /// Pending read buffer stored inside [`Preprocessor`] with zero stored allocators (`64 B`).
 #[blaze::linear]
-struct PendingInclude<'id> {
+struct PendingInclude {
     active: bool,
     kind: PendingKind,
-    name: UnmanagedString<'id>,
-    dirs_text: UnmanagedString<'id>,
-    dirs: UnmanagedVec<'id, SearchDir>,
+    name: CompactString,
+    dirs_text: CompactString,
+    dirs: CompactVec<SearchDir>,
 }
 
-impl<'id> PendingInclude<'id> {
-    const fn new() -> PendingInclude<'id> {
+impl PendingInclude {
+    const fn new() -> PendingInclude {
         PendingInclude {
             active: false,
             kind: PendingKind::RootHeader { index: 0 },
-            name: UnmanagedString::new(),
-            dirs_text: UnmanagedString::new(),
-            dirs: UnmanagedVec::new(),
+            name: CompactString::new(),
+            dirs_text: CompactString::new(),
+            dirs: CompactVec::new(),
         }
     }
 
@@ -827,20 +812,16 @@ impl<'id> PendingInclude<'id> {
         self.dirs.clear();
     }
 
-    fn push_dir<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        dir: Dir<'_>,
-    ) -> Result<(), PpError> {
+    fn push_dir(&mut self, dir: Dir<'_>) -> Result<(), PpError> using alloc: Alloc<'_> {
         let directory_offset = |offset: usize| {
             u32::try_from(offset).map_err(|cause| PpError::DirectoryOffset { offset, cause })
         };
         let start = directory_offset(self.dirs_text.len())?;
         if let Some(p) = dir.path {
-            self.dirs_text.try_push_str(alloc, p.as_str())?;
+            self.dirs_text.try_push_str(p.as_str())?;
         }
         let end = directory_offset(self.dirs_text.len())?;
-        self.dirs.try_push(alloc, SearchDir { root: dir.root, start, end })?;
+        self.dirs.try_push(SearchDir { root: dir.root, start, end })?;
         Ok(())
     }
 
@@ -881,10 +862,11 @@ impl<'id> PendingInclude<'id> {
         None
     }
 
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.name.free(alloc);
-        self.dirs_text.free(alloc);
-        self.dirs.free(alloc);
+    #[blaze::consumes]
+    fn free(self) using alloc: Alloc<'_> {
+        self.name.free();
+        self.dirs_text.free();
+        self.dirs.free();
     }
 }
 
@@ -920,12 +902,12 @@ enum GuardDetect {
 
 /// One active file on the `#include` stack (zero stored allocators).
 #[blaze::linear]
-struct IncludeFrame<'id> {
+struct IncludeFrame {
     header: HeaderId,
     path_digest: ContentId,
     root: Root,
     /// Parent directory of this file (`""` if at root top).
-    dir: UnmanagedString<'id>,
+    dir: CompactString,
     /// Index in `include_dirs` where this file was found (`None` = quote-dir or root header,
     /// `Some(i)` = `include_dirs[i]`, `Some(u32::MAX)` = `Root::Shelf`).
     search_slot: Option<u32>,
@@ -940,9 +922,10 @@ struct IncludeFrame<'id> {
     guard: GuardDetect,
 }
 
-impl<'id> IncludeFrame<'id> {
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.dir.free(alloc);
+impl<'a> DropWith<Alloc<'a>> for IncludeFrame {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.dir.drop_with(alloc);
     }
 }
 
@@ -970,14 +953,14 @@ struct HasIncludeEntry {
 
 /// Flat list of strings with zero stored allocators (`32 B`).
 #[blaze::linear]
-struct StringList<'id> {
-    bytes: UnmanagedString<'id>,
-    ranges: UnmanagedVec<'id, (u32, u32)>,
+struct StringList {
+    bytes: CompactString,
+    ranges: CompactVec<(u32, u32)>,
 }
 
-impl<'id> StringList<'id> {
-    const fn new() -> StringList<'id> {
-        StringList { bytes: UnmanagedString::new(), ranges: UnmanagedVec::new() }
+impl StringList {
+    const fn new() -> StringList {
+        StringList { bytes: CompactString::new(), ranges: CompactVec::new() }
     }
 
     fn len(&self) -> usize {
@@ -991,20 +974,17 @@ impl<'id> StringList<'id> {
         self.bytes.as_str().get(s..e)
     }
 
-    fn push<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        text: &str,
-    ) -> Result<(), AllocFailure> {
+    fn push(&mut self, text: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let start = self.bytes.len() as u32;
         let len = text.len() as u32;
-        self.bytes.try_push_str(alloc, text)?;
-        self.ranges.try_push(alloc, (start, len)).map_err(|r| r.why)
+        self.bytes.try_push_str(text)?;
+        self.ranges.try_push((start, len)).map_err(|r| r.why)
     }
 
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.bytes.free(alloc);
-        self.ranges.free(alloc);
+    #[blaze::consumes]
+    fn free(self) using alloc: Alloc<'_> {
+        self.bytes.free();
+        self.ranges.free();
     }
 }
 
@@ -1037,7 +1017,7 @@ impl PpValue {
 /// Drive via [`Preprocessor::step`] + [`Preprocessor::pending_read`] / [`PendingRead::to_front_effect`],
 /// and release all memory with [`Preprocessor::free`] or [`DropWith::drop_with`].
 #[blaze::linear]
-pub struct Preprocessor<'id> {
+pub struct Preprocessor {
     state: FrontState,
     dialect: CDialect,
     lang: Lang,
@@ -1062,32 +1042,32 @@ pub struct Preprocessor<'id> {
     sym_true: Sym,
     sym_false: Sym,
 
-    sources: SourceMap<'id>,
-    interner: Interner<'id>,
-    macros: MacroTable<'id>,
-    hides: HideSetPool<'id>,
+    sources: SourceMap,
+    interner: Interner,
+    macros: MacroTable,
+    hides: HideSetPool,
 
-    root_headers: StringList<'id>,
-    include_dirs: StringList<'id>,
+    root_headers: StringList,
+    include_dirs: StringList,
 
-    frames: UnmanagedVec<'id, IncludeFrame<'id>>,
-    cond_stack: UnmanagedVec<'id, CondFrame>,
-    pack_stack: UnmanagedVec<'id, PackEntry>,
-    pack_events: UnmanagedVec<'id, PackEvent>,
+    frames: CompactVec<IncludeFrame>,
+    cond_stack: CompactVec<CondFrame>,
+    pack_stack: CompactVec<PackEntry>,
+    pack_events: CompactVec<PackEvent>,
 
-    pragma_once: UnmanagedVec<'id, ContentId>,
-    include_guards: UnmanagedVec<'id, IncludeGuardEntry>,
-    resolved_includes: UnmanagedVec<'id, ResolvedInclude>,
-    has_include_cache: UnmanagedVec<'id, HasIncludeEntry>,
+    pragma_once: CompactVec<ContentId>,
+    include_guards: CompactVec<IncludeGuardEntry>,
+    resolved_includes: CompactVec<ResolvedInclude>,
+    has_include_cache: CompactVec<HasIncludeEntry>,
 
-    pending: PendingInclude<'id>,
-    output: UnmanagedVec<'id, PpToken>,
-    warnings: UnmanagedVec<'id, PpWarning>,
+    pending: PendingInclude,
+    output: CompactVec<PpToken>,
+    warnings: CompactVec<PpWarning>,
 }
 
-impl<'id> Preprocessor<'id> {
+impl Preprocessor {
     /// Creates a new idle preprocessor in [`FrontState::Begin`] with zero allocations.
-    pub const fn new() -> Preprocessor<'id> {
+    pub const fn new() -> Preprocessor {
         Preprocessor {
             state: FrontState::Begin,
             dialect: CDialect::Gnu11,
@@ -1116,17 +1096,17 @@ impl<'id> Preprocessor<'id> {
             hides: HideSetPool::new(),
             root_headers: StringList::new(),
             include_dirs: StringList::new(),
-            frames: UnmanagedVec::new(),
-            cond_stack: UnmanagedVec::new(),
-            pack_stack: UnmanagedVec::new(),
-            pack_events: UnmanagedVec::new(),
-            pragma_once: UnmanagedVec::new(),
-            include_guards: UnmanagedVec::new(),
-            resolved_includes: UnmanagedVec::new(),
-            has_include_cache: UnmanagedVec::new(),
+            frames: CompactVec::new(),
+            cond_stack: CompactVec::new(),
+            pack_stack: CompactVec::new(),
+            pack_events: CompactVec::new(),
+            pragma_once: CompactVec::new(),
+            include_guards: CompactVec::new(),
+            resolved_includes: CompactVec::new(),
+            has_include_cache: CompactVec::new(),
             pending: PendingInclude::new(),
-            output: UnmanagedVec::new(),
-            warnings: UnmanagedVec::new(),
+            output: CompactVec::new(),
+            warnings: CompactVec::new(),
         }
     }
 
@@ -1169,19 +1149,19 @@ impl<'id> Preprocessor<'id> {
 
     /// Loaded source files and line/splice maps.
     #[inline]
-    pub const fn sources(&self) -> &SourceMap<'id> {
+    pub const fn sources(&self) -> &SourceMap {
         &self.sources
     }
 
     /// Interner holding all identifier and literal spellings.
     #[inline]
-    pub const fn interner(&self) -> &Interner<'id> {
+    pub const fn interner(&self) -> &Interner {
         &self.interner
     }
 
     /// Active macro table (for inspecting macro definitions in PR 2 / tests).
     #[inline]
-    pub const fn macros(&self) -> &MacroTable<'id> {
+    pub const fn macros(&self) -> &MacroTable {
         &self.macros
     }
 
@@ -1222,36 +1202,34 @@ impl<'id> Preprocessor<'id> {
 
     /// Convenience entrypoint for preprocessing a single in-memory source buffer with zero includes
     /// (ideal for unit/property tests and standalone snippets).
-    pub fn preprocess_buffer<A: Allocator>(
+    pub fn preprocess_buffer(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         target: CTarget<'_>,
         dialect: CDialect,
         lang: Lang,
         filename: RelPath<'_>,
         source: &[u8],
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         if self.state != FrontState::Begin {
             return Err(PpError::OutOfState { state: self.state });
         }
-        self.init_common(alloc, target, dialect, lang)?;
-        self.root_headers.push(alloc, filename.as_str())?;
+        self.init_common(target, dialect, lang)?;
+        self.root_headers.push(filename.as_str())?;
         self.next_root_header = 1;
-        let header = self.sources.add_file(alloc, Root::Package, filename, source)?;
+        let header = self.sources.add_file(Root::Package, filename, source)?;
         let digest = path_digest(Root::Package, filename);
-        self.push_frame(alloc, header, digest, Root::Package, filename.parent(), None)?;
+        self.push_frame(header, digest, Root::Package, filename.parent(), None)?;
         self.state = FrontState::Working;
-        self.run_until_wait(alloc)?;
+        self.run_until_wait()?;
         Ok(())
     }
 
     /// Steps the sans-IO state machine with `input`.
-    pub fn step<A: Allocator>(
+    pub fn step(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         input: PpInput<'_>,
-    ) -> Result<FrontState, PpError> {
-        let res = self.step_inner(alloc, input);
+    ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
+        let res = self.step_inner(input);
         if res.is_err() {
             self.state = FrontState::Failed;
             self.pending.clear();
@@ -1259,26 +1237,25 @@ impl<'id> Preprocessor<'id> {
         res
     }
 
-    fn step_inner<A: Allocator>(
+    fn step_inner(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         input: PpInput<'_>,
-    ) -> Result<FrontState, PpError> {
+    ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
         match (self.state, input) {
             (FrontState::Begin, PpInput::Begin { request, target, dialect, lang }) => {
-                self.init_common(alloc, target, dialect, lang)?;
+                self.init_common(target, dialect, lang)?;
                 // Store root headers and include search dirs in exact request order.
                 for h in request.headers.iter() {
-                    self.root_headers.push(alloc, h.as_str())?;
+                    self.root_headers.push(h.as_str())?;
                 }
                 for d in request.include.iter() {
-                    self.include_dirs.push(alloc, d.as_str())?;
+                    self.include_dirs.push(d.as_str())?;
                 }
                 // Apply user `-D` defines from the request.
-                self.apply_request_defines(alloc, request)?;
+                self.apply_request_defines(request)?;
                 self.next_root_header = 0;
                 self.state = FrontState::Working;
-                self.run_until_wait(alloc)?;
+                self.run_until_wait()?;
                 Ok(self.state)
             }
             (FrontState::Reading, PpInput::File { file: _, place, text }) => {
@@ -1289,9 +1266,8 @@ impl<'id> Preprocessor<'id> {
                     PendingKind::RootHeader { .. } => {
                         let digest = path_digest(place.root, place.path);
                         if !self.is_skipped_by_once_or_guard(digest) {
-                            let header = self.sources.add_file(alloc, place.root, place.path, text)?;
+                            let header = self.sources.add_file(place.root, place.path, text)?;
                             self.push_frame(
-                                alloc,
                                 header,
                                 digest,
                                 place.root,
@@ -1302,15 +1278,14 @@ impl<'id> Preprocessor<'id> {
                     }
                     PendingKind::Include { span, angled, is_next, key } => {
                         let digest = path_digest(place.root, place.path);
-                        self.record_resolved_include(alloc, key, digest)?;
+                        self.record_resolved_include(key, digest)?;
                         if !self.is_skipped_by_once_or_guard(digest) {
                             if self.frames.len() >= MAX_INCLUDE_DEPTH {
                                 return Err(PpError::IncludeDepthExceeded { span });
                             }
                             let search_slot = self.compute_frame_search_slot(angled, is_next, matched_slot);
-                            let header = self.sources.add_file(alloc, place.root, place.path, text)?;
+                            let header = self.sources.add_file(place.root, place.path, text)?;
                             self.push_frame(
-                                alloc,
                                 header,
                                 digest,
                                 place.root,
@@ -1320,15 +1295,15 @@ impl<'id> Preprocessor<'id> {
                         }
                     }
                     PendingKind::HasInclude { key, resume_offset } => {
-                        self.record_has_include(alloc, key, true)?;
-                        if let Some(frame) = self.frames.last_mut() {
+                        self.record_has_include(key, true)?;
+                        if let Some(frame) = self.current_frame_mut() {
                             frame.pos = resume_offset;
                             frame.at_line_start = true;
                         }
                     }
                 }
                 self.state = FrontState::Working;
-                self.run_until_wait(alloc)?;
+                self.run_until_wait()?;
                 Ok(self.state)
             }
             (FrontState::Reading, PpInput::Missing) => {
@@ -1342,60 +1317,58 @@ impl<'id> Preprocessor<'id> {
                         return Err(PpError::IncludeNotFound { span });
                     }
                     PendingKind::HasInclude { key, resume_offset } => {
-                        self.record_has_include(alloc, key, false)?;
-                        if let Some(frame) = self.frames.last_mut() {
+                        self.record_has_include(key, false)?;
+                        if let Some(frame) = self.current_frame_mut() {
                             frame.pos = resume_offset;
                             frame.at_line_start = true;
                         }
                         self.state = FrontState::Working;
-                        self.run_until_wait(alloc)?;
+                        self.run_until_wait()?;
                         Ok(self.state)
                     }
                 }
             }
             (FrontState::Working, PpInput::Tick) => {
-                self.run_until_wait(alloc)?;
+                self.run_until_wait()?;
                 Ok(self.state)
             }
             (state, _) => Err(PpError::OutOfState { state }),
         }
     }
 
-    fn init_common<A: Allocator>(
+    fn init_common(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         target: CTarget<'_>,
         dialect: CDialect,
         lang: Lang,
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.dialect = dialect;
         self.lang = lang;
-        self.sym_va_args = self.interner.intern(alloc, b"__VA_ARGS__")?;
-        self.sym_va_opt = self.interner.intern(alloc, b"__VA_OPT__")?;
-        self.sym_defined = self.interner.intern(alloc, b"defined")?;
-        self.sym_has_include = self.interner.intern(alloc, b"__has_include")?;
-        self.sym_has_include_next = self.interner.intern(alloc, b"__has_include_next")?;
-        self.sym_has_builtin = self.interner.intern(alloc, b"__has_builtin")?;
-        self.sym_has_attribute = self.interner.intern(alloc, b"__has_attribute")?;
-        self.sym_has_feature = self.interner.intern(alloc, b"__has_feature")?;
-        self.sym_has_extension = self.interner.intern(alloc, b"__has_extension")?;
-        self.sym_once = self.interner.intern(alloc, b"once")?;
-        self.sym_pack = self.interner.intern(alloc, b"pack")?;
-        self.sym_push = self.interner.intern(alloc, b"push")?;
-        self.sym_pop = self.interner.intern(alloc, b"pop")?;
-        self.sym_true = self.interner.intern(alloc, b"true")?;
-        self.sym_false = self.interner.intern(alloc, b"false")?;
+        self.sym_va_args = self.interner.intern(b"__VA_ARGS__")?;
+        self.sym_va_opt = self.interner.intern(b"__VA_OPT__")?;
+        self.sym_defined = self.interner.intern(b"defined")?;
+        self.sym_has_include = self.interner.intern(b"__has_include")?;
+        self.sym_has_include_next = self.interner.intern(b"__has_include_next")?;
+        self.sym_has_builtin = self.interner.intern(b"__has_builtin")?;
+        self.sym_has_attribute = self.interner.intern(b"__has_attribute")?;
+        self.sym_has_feature = self.interner.intern(b"__has_feature")?;
+        self.sym_has_extension = self.interner.intern(b"__has_extension")?;
+        self.sym_once = self.interner.intern(b"once")?;
+        self.sym_pack = self.interner.intern(b"pack")?;
+        self.sym_push = self.interner.intern(b"push")?;
+        self.sym_pop = self.interner.intern(b"pop")?;
+        self.sym_true = self.interner.intern(b"true")?;
+        self.sym_false = self.interner.intern(b"false")?;
 
-        self.install_predefined_macros(alloc, target, dialect, lang)
+        self.install_predefined_macros(target, dialect, lang)
     }
 
-    fn install_predefined_macros<A: Allocator>(
+    fn install_predefined_macros(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         target: CTarget<'_>,
         dialect: CDialect,
         lang: Lang,
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         // Dynamic built-in macros (deterministic; zero host clock).
         let builtins: [(&[u8], BuiltinMacro); 7] = [
             (b"__LINE__", BuiltinMacro::Line),
@@ -1407,90 +1380,90 @@ impl<'id> Preprocessor<'id> {
             (b"__TIMESTAMP__", BuiltinMacro::Timestamp),
         ];
         for (name, kind) in builtins {
-            let sym = self.interner.intern(alloc, name)?;
-            self.macros.define_builtin(alloc, sym, kind)?;
+            let sym = self.interner.intern(name)?;
+            self.macros.define_builtin(sym, kind)?;
         }
 
         // Standard + compiler identity macros.
-        self.define_simple_text(alloc, "__STDC__", "1")?;
-        self.define_simple_text(alloc, "__STDC_HOSTED__", "1")?;
+        self.define_simple_text("__STDC__", "1")?;
+        self.define_simple_text("__STDC_HOSTED__", "1")?;
         let stdc_ver = match dialect {
             CDialect::C11 | CDialect::Gnu11 => "201112L",
             CDialect::C17 | CDialect::Gnu17 => "201710L",
             CDialect::C23 | CDialect::Gnu23 => "202311L",
         };
-        self.define_simple_text(alloc, "__STDC_VERSION__", stdc_ver)?;
-        self.define_simple_text(alloc, "__GNUC__", "4")?;
-        self.define_simple_text(alloc, "__GNUC_MINOR__", "2")?;
-        self.define_simple_text(alloc, "__GNUC_PATCHLEVEL__", "1")?;
-        self.define_simple_text(alloc, "__clang__", "1")?;
-        self.define_simple_text(alloc, "__BLAZE_C__", "1")?;
+        self.define_simple_text("__STDC_VERSION__", stdc_ver)?;
+        self.define_simple_text("__GNUC__", "4")?;
+        self.define_simple_text("__GNUC_MINOR__", "2")?;
+        self.define_simple_text("__GNUC_PATCHLEVEL__", "1")?;
+        self.define_simple_text("__clang__", "1")?;
+        self.define_simple_text("__BLAZE_C__", "1")?;
         if matches!(lang, Lang::Cxx) {
-            self.define_simple_text(alloc, "__cplusplus", "202002L")?;
+            self.define_simple_text("__cplusplus", "202002L")?;
         }
 
         // Target ABI macros strictly from `target.abi`.
         let abi: CAbi = target.abi;
-        self.define_simple_text(alloc, "__CHAR_BIT__", "8")?;
-        self.define_simple_text(alloc, "__ORDER_LITTLE_ENDIAN__", "1234")?;
-        self.define_simple_text(alloc, "__ORDER_BIG_ENDIAN__", "4321")?;
+        self.define_simple_text("__CHAR_BIT__", "8")?;
+        self.define_simple_text("__ORDER_LITTLE_ENDIAN__", "1234")?;
+        self.define_simple_text("__ORDER_BIG_ENDIAN__", "4321")?;
         match abi.endian {
             Endian::Little => {
-                self.define_simple_text(alloc, "__BYTE_ORDER__", "1234")?;
-                self.define_simple_text(alloc, "__LITTLE_ENDIAN__", "1")?;
+                self.define_simple_text("__BYTE_ORDER__", "1234")?;
+                self.define_simple_text("__LITTLE_ENDIAN__", "1")?;
             }
             Endian::Big => {
-                self.define_simple_text(alloc, "__BYTE_ORDER__", "4321")?;
-                self.define_simple_text(alloc, "__BIG_ENDIAN__", "1")?;
+                self.define_simple_text("__BYTE_ORDER__", "4321")?;
+                self.define_simple_text("__BIG_ENDIAN__", "1")?;
             }
         }
         if !abi.char_signed {
-            self.define_simple_text(alloc, "__CHAR_UNSIGNED__", "1")?;
+            self.define_simple_text("__CHAR_UNSIGNED__", "1")?;
         }
 
-        self.define_u64(alloc, "__SIZEOF_POINTER__", abi.pointer.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_SHORT__", abi.short.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_INT__", abi.int.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_LONG__", abi.long.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_LONG_LONG__", abi.long_long.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_FLOAT__", abi.float.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_DOUBLE__", abi.double.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_LONG_DOUBLE__", abi.long_double.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_SIZE_T__", abi.pointer.size as u64)?;
-        self.define_u64(alloc, "__SIZEOF_PTRDIFF_T__", abi.pointer.size as u64)?;
-        self.define_u64(alloc, "__BIGGEST_ALIGNMENT__", abi.max_align as u64)?;
+        self.define_u64("__SIZEOF_POINTER__", abi.pointer.size as u64)?;
+        self.define_u64("__SIZEOF_SHORT__", abi.short.size as u64)?;
+        self.define_u64("__SIZEOF_INT__", abi.int.size as u64)?;
+        self.define_u64("__SIZEOF_LONG__", abi.long.size as u64)?;
+        self.define_u64("__SIZEOF_LONG_LONG__", abi.long_long.size as u64)?;
+        self.define_u64("__SIZEOF_FLOAT__", abi.float.size as u64)?;
+        self.define_u64("__SIZEOF_DOUBLE__", abi.double.size as u64)?;
+        self.define_u64("__SIZEOF_LONG_DOUBLE__", abi.long_double.size as u64)?;
+        self.define_u64("__SIZEOF_SIZE_T__", abi.pointer.size as u64)?;
+        self.define_u64("__SIZEOF_PTRDIFF_T__", abi.pointer.size as u64)?;
+        self.define_u64("__BIGGEST_ALIGNMENT__", abi.max_align as u64)?;
         if let Some(i128_s) = abi.int128 {
-            self.define_u64(alloc, "__SIZEOF_INT128__", i128_s.size as u64)?;
+            self.define_u64("__SIZEOF_INT128__", i128_s.size as u64)?;
         }
         if abi.pointer.size == 8 && abi.long.size == 8 && abi.int.size == 4 {
-            self.define_simple_text(alloc, "__LP64__", "1")?;
-            self.define_simple_text(alloc, "_LP64", "1")?;
+            self.define_simple_text("__LP64__", "1")?;
+            self.define_simple_text("_LP64", "1")?;
         }
 
         // Exact integer type macros derived from ABI widths.
-        self.define_simple_text(alloc, "__INT8_TYPE__", "signed char")?;
-        self.define_simple_text(alloc, "__UINT8_TYPE__", "unsigned char")?;
-        self.define_simple_text(alloc, "__INT16_TYPE__", "short")?;
-        self.define_simple_text(alloc, "__UINT16_TYPE__", "unsigned short")?;
-        self.define_simple_text(alloc, "__INT32_TYPE__", "int")?;
-        self.define_simple_text(alloc, "__UINT32_TYPE__", "unsigned int")?;
+        self.define_simple_text("__INT8_TYPE__", "signed char")?;
+        self.define_simple_text("__UINT8_TYPE__", "unsigned char")?;
+        self.define_simple_text("__INT16_TYPE__", "short")?;
+        self.define_simple_text("__UINT16_TYPE__", "unsigned short")?;
+        self.define_simple_text("__INT32_TYPE__", "int")?;
+        self.define_simple_text("__UINT32_TYPE__", "unsigned int")?;
         if abi.long.size == 8 {
-            self.define_simple_text(alloc, "__INT64_TYPE__", "long")?;
-            self.define_simple_text(alloc, "__UINT64_TYPE__", "unsigned long")?;
-            self.define_simple_text(alloc, "__INTMAX_TYPE__", "long")?;
-            self.define_simple_text(alloc, "__UINTMAX_TYPE__", "unsigned long")?;
-            self.define_simple_text(alloc, "__LONG_MAX__", "9223372036854775807L")?;
+            self.define_simple_text("__INT64_TYPE__", "long")?;
+            self.define_simple_text("__UINT64_TYPE__", "unsigned long")?;
+            self.define_simple_text("__INTMAX_TYPE__", "long")?;
+            self.define_simple_text("__UINTMAX_TYPE__", "unsigned long")?;
+            self.define_simple_text("__LONG_MAX__", "9223372036854775807L")?;
         } else {
-            self.define_simple_text(alloc, "__INT64_TYPE__", "long long")?;
-            self.define_simple_text(alloc, "__UINT64_TYPE__", "unsigned long long")?;
-            self.define_simple_text(alloc, "__INTMAX_TYPE__", "long long")?;
-            self.define_simple_text(alloc, "__UINTMAX_TYPE__", "unsigned long long")?;
-            self.define_simple_text(alloc, "__LONG_MAX__", "2147483647L")?;
+            self.define_simple_text("__INT64_TYPE__", "long long")?;
+            self.define_simple_text("__UINT64_TYPE__", "unsigned long long")?;
+            self.define_simple_text("__INTMAX_TYPE__", "long long")?;
+            self.define_simple_text("__UINTMAX_TYPE__", "unsigned long long")?;
+            self.define_simple_text("__LONG_MAX__", "2147483647L")?;
         }
-        self.define_simple_text(alloc, "__SCHAR_MAX__", "127")?;
-        self.define_simple_text(alloc, "__SHRT_MAX__", "32767")?;
-        self.define_simple_text(alloc, "__INT_MAX__", "2147483647")?;
-        self.define_simple_text(alloc, "__LONG_LONG_MAX__", "9223372036854775807LL")?;
+        self.define_simple_text("__SCHAR_MAX__", "127")?;
+        self.define_simple_text("__SHRT_MAX__", "32767")?;
+        self.define_simple_text("__INT_MAX__", "2147483647")?;
+        self.define_simple_text("__LONG_LONG_MAX__", "9223372036854775807LL")?;
 
         if abi.pointer.size == 8 {
             let (stype, ptype) = if abi.long.size == 8 {
@@ -1498,101 +1471,98 @@ impl<'id> Preprocessor<'id> {
             } else {
                 ("unsigned long long", "long long")
             };
-            self.define_simple_text(alloc, "__SIZE_TYPE__", stype)?;
-            self.define_simple_text(alloc, "__PTRDIFF_TYPE__", ptype)?;
-            self.define_simple_text(alloc, "__INTPTR_TYPE__", ptype)?;
-            self.define_simple_text(alloc, "__UINTPTR_TYPE__", stype)?;
+            self.define_simple_text("__SIZE_TYPE__", stype)?;
+            self.define_simple_text("__PTRDIFF_TYPE__", ptype)?;
+            self.define_simple_text("__INTPTR_TYPE__", ptype)?;
+            self.define_simple_text("__UINTPTR_TYPE__", stype)?;
         } else {
-            self.define_simple_text(alloc, "__SIZE_TYPE__", "unsigned int")?;
-            self.define_simple_text(alloc, "__PTRDIFF_TYPE__", "int")?;
-            self.define_simple_text(alloc, "__INTPTR_TYPE__", "int")?;
-            self.define_simple_text(alloc, "__UINTPTR_TYPE__", "unsigned int")?;
+            self.define_simple_text("__SIZE_TYPE__", "unsigned int")?;
+            self.define_simple_text("__PTRDIFF_TYPE__", "int")?;
+            self.define_simple_text("__INTPTR_TYPE__", "int")?;
+            self.define_simple_text("__UINTPTR_TYPE__", "unsigned int")?;
         }
 
         // Architecture and OS macros strictly from `target.triple`.
         let triple = target.triple;
         if triple.starts_with("aarch64") || triple.starts_with("arm64") {
-            self.define_simple_text(alloc, "__aarch64__", "1")?;
-            self.define_simple_text(alloc, "__arm64__", "1")?;
-            self.define_simple_text(alloc, "__ARM_64BIT_STATE", "1")?;
-            self.define_simple_text(alloc, "__ARM_NEON", "1")?;
+            self.define_simple_text("__aarch64__", "1")?;
+            self.define_simple_text("__arm64__", "1")?;
+            self.define_simple_text("__ARM_64BIT_STATE", "1")?;
+            self.define_simple_text("__ARM_NEON", "1")?;
         } else if triple.starts_with("x86_64") || triple.starts_with("amd64") {
-            self.define_simple_text(alloc, "__x86_64__", "1")?;
-            self.define_simple_text(alloc, "__x86_64", "1")?;
-            self.define_simple_text(alloc, "__amd64__", "1")?;
-            self.define_simple_text(alloc, "__amd64", "1")?;
+            self.define_simple_text("__x86_64__", "1")?;
+            self.define_simple_text("__x86_64", "1")?;
+            self.define_simple_text("__amd64__", "1")?;
+            self.define_simple_text("__amd64", "1")?;
         } else if triple.starts_with("riscv64") {
-            self.define_simple_text(alloc, "__riscv", "1")?;
-            self.define_simple_text(alloc, "__riscv_xlen", "64")?;
+            self.define_simple_text("__riscv", "1")?;
+            self.define_simple_text("__riscv_xlen", "64")?;
         } else if triple.starts_with("wasm64") {
-            self.define_simple_text(alloc, "__wasm__", "1")?;
-            self.define_simple_text(alloc, "__wasm64__", "1")?;
+            self.define_simple_text("__wasm__", "1")?;
+            self.define_simple_text("__wasm64__", "1")?;
         } else if triple.starts_with("wasm32") {
-            self.define_simple_text(alloc, "__wasm__", "1")?;
-            self.define_simple_text(alloc, "__wasm32__", "1")?;
+            self.define_simple_text("__wasm__", "1")?;
+            self.define_simple_text("__wasm32__", "1")?;
         }
 
         if triple.contains("apple") || triple.contains("darwin") {
-            self.define_simple_text(alloc, "__APPLE__", "1")?;
-            self.define_simple_text(alloc, "__MACH__", "1")?;
-            self.define_simple_text(alloc, "__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "140000")?;
+            self.define_simple_text("__APPLE__", "1")?;
+            self.define_simple_text("__MACH__", "1")?;
+            self.define_simple_text("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "140000")?;
         } else if triple.contains("linux") {
-            self.define_simple_text(alloc, "__linux__", "1")?;
-            self.define_simple_text(alloc, "__linux", "1")?;
-            self.define_simple_text(alloc, "linux", "1")?;
-            self.define_simple_text(alloc, "__unix__", "1")?;
-            self.define_simple_text(alloc, "__unix", "1")?;
-            self.define_simple_text(alloc, "__ELF__", "1")?;
+            self.define_simple_text("__linux__", "1")?;
+            self.define_simple_text("__linux", "1")?;
+            self.define_simple_text("linux", "1")?;
+            self.define_simple_text("__unix__", "1")?;
+            self.define_simple_text("__unix", "1")?;
+            self.define_simple_text("__ELF__", "1")?;
         }
         Ok(())
     }
 
-    fn apply_request_defines<A: Allocator>(
+    fn apply_request_defines(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         request: &Request<'_>,
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let mut buf = LinearGuard::new(
-            UnmanagedString::new(),
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            CompactString::new(),
+            move |s: CompactString| s.drop_with(alloc),
         );
         for def in request.defines.iter() {
             buf.clear();
             match def.value {
-                None => buf.try_push_str(alloc, "1")?,
+                None => buf.try_push_str("1")?,
                 Some(v) => {
                     if v.negative {
-                        buf.try_push_str(alloc, "-")?;
+                        buf.try_push_str("-")?;
                     }
-                    buf.try_push_str(alloc, v.text)?;
+                    buf.try_push_str(v.text)?;
                 }
             }
-            self.define_simple_text(alloc, def.name, buf.as_str())?;
+            self.define_simple_text(def.name, buf.as_str())?;
         }
         Ok(())
     }
 
-    fn define_u64<A: Allocator>(
+    fn define_u64(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         name: &str,
         val: u64,
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let mut tmp = [0u8; 24];
         let s = format_u64_ascii(val, &mut tmp);
-        self.define_simple_text(alloc, name, s)
+        self.define_simple_text(name, s)
     }
 
-    fn define_simple_text<A: Allocator>(
+    fn define_simple_text(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         name: &str,
         body_text: &str,
-    ) -> Result<(), PpError> {
-        let name_sym = self.interner.intern(alloc, name.as_bytes())?;
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+        let name_sym = self.interner.intern(name.as_bytes())?;
         let mut body = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
         let mut lex = Lexer::new(body_text.as_bytes(), self.dialect, self.lang);
         loop {
@@ -1600,29 +1570,28 @@ impl<'id> Preprocessor<'id> {
             if rt.kind == TokenKind::Eof || rt.kind == TokenKind::Newline {
                 break;
             }
-            let sym = self.intern_raw_token(alloc, body_text.as_bytes(), rt)?;
+            let sym = self.intern_raw_token(body_text.as_bytes(), rt)?;
             let flags = rt.flags.without(TokenFlags::START_OF_LINE);
-            body.try_push(alloc, PpToken::new(rt.kind, Span::SYNTHETIC, sym, flags))?;
+            body.try_push(PpToken::new(rt.kind, Span::SYNTHETIC, sym, flags))?;
         }
-        self.macros.define(alloc, name_sym, Span::SYNTHETIC, false, &[], None, body.as_slice())?;
+        self.macros.define(name_sym, Span::SYNTHETIC, false, &[], None, body.as_slice())?;
         Ok(())
     }
 
-    fn push_frame<A: Allocator>(
+    fn push_frame(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
         path_digest: ContentId,
         root: Root,
         parent_dir: Option<RelPath<'_>>,
         search_slot: Option<u32>,
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let dir = LinearGuard::new(
             match parent_dir {
-                Some(p) => UnmanagedString::try_from_str_in(alloc, p.as_str())?,
-                None => UnmanagedString::new(),
+                Some(p) => CompactString::try_from_str(p.as_str())?,
+                None => CompactString::new(),
             },
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            move |s: CompactString| s.drop_with(alloc),
         );
         let cond_base = self.cond_stack.len() as u32;
         let frame = IncludeFrame {
@@ -1637,10 +1606,10 @@ impl<'id> Preprocessor<'id> {
             cond_base,
             guard: GuardDetect::Initial,
         };
-        let frame_guard = LinearGuard::new(frame, move |f: IncludeFrame<'id>| f.free(alloc));
-        self.frames.try_reserve(alloc, 1)?;
-        if let Err(refused) = self.frames.try_push(alloc, LinearGuard::dismiss(frame_guard)) {
-            refused.value.free(alloc);
+        let frame_guard = LinearGuard::new(frame, move |f: IncludeFrame| f.drop_with(alloc));
+        self.frames.try_reserve(1)?;
+        if let Err(refused) = self.frames.try_push(LinearGuard::dismiss(frame_guard)) {
+            refused.value.drop_with(alloc);
             return Err(PpError::Alloc(refused.why));
         }
         Ok(())
@@ -1648,13 +1617,13 @@ impl<'id> Preprocessor<'id> {
 
     /// Runs the preprocessor loop until either an external read effect is needed
     /// ([`FrontState::Reading`]) or all root headers are finished ([`FrontState::Done`]).
-    fn run_until_wait<A: Allocator>(&mut self, alloc: &BrandedAlloc<'id, A>) -> Result<(), PpError> {
+    fn run_until_wait(&mut self) -> Result<(), PpError> using alloc: Alloc<'_> {
         loop {
             if self.frames.is_empty() {
                 if (self.next_root_header as usize) < self.root_headers.len() {
                     let idx = self.next_root_header;
                     self.next_root_header += 1;
-                    self.request_root_header(alloc, idx)?;
+                    self.request_root_header(idx)?;
                     self.state = FrontState::Reading;
                     return Ok(());
                 }
@@ -1662,7 +1631,7 @@ impl<'id> Preprocessor<'id> {
                 return Ok(());
             }
 
-            let step_action = self.process_current_frame(alloc)?;
+            let step_action = self.process_current_frame()?;
             match step_action {
                 FrameStep::Continue => {}
                 FrameStep::YieldRead => {
@@ -1674,29 +1643,25 @@ impl<'id> Preprocessor<'id> {
                     let cond_base = frame.cond_base as usize;
                     let guard = frame.guard;
                     let digest = frame.path_digest;
-                    frame.free(alloc);
+                    frame.drop_with(alloc);
                     if self.cond_stack.len() > cond_base {
                         let open_span = self.cond_stack[cond_base].open_span;
                         return Err(PpError::UnterminatedConditional { span: open_span });
                     }
                     if let GuardDetect::Closed { guard } = guard {
-                        self.record_include_guard(alloc, digest, guard)?;
+                        self.record_include_guard(digest, guard)?;
                     }
                 }
             }
         }
     }
 
-    fn request_root_header<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        index: u32,
-    ) -> Result<(), PpError> {
+    fn request_root_header(&mut self, index: u32) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.pending.clear();
         let name = self.root_headers.get(index as usize).ok_or(PlaceError::Empty)?;
         let _ = RelPath::new(name)?;
-        self.pending.name.try_push_str(alloc, name)?;
-        self.pending.push_dir(alloc, Dir { root: Root::Package, path: None })?;
+        self.pending.name.try_push_str(name)?;
+        self.pending.push_dir(Dir { root: Root::Package, path: None })?;
         self.pending.kind = PendingKind::RootHeader { index };
         self.pending.active = true;
         Ok(())
@@ -1706,15 +1671,17 @@ impl<'id> Preprocessor<'id> {
         self.cond_stack.last().is_none_or(|c| c.active)
     }
 
+    fn current_frame_mut(&mut self) -> Option<&mut IncludeFrame> {
+        let index = self.frames.len().checked_sub(1)?;
+        self.frames.get_mut_at(index)
+    }
+
     fn current_file_cond_depth(&self) -> u32 {
         let base = self.frames.last().map_or(0, |f| f.cond_base);
         (self.cond_stack.len() as u32).saturating_sub(base)
     }
 
-    fn process_current_frame<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<FrameStep, PpError> {
+    fn process_current_frame(&mut self) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
         loop {
             let (header, start_pos, at_line_start) = {
                 let f = self.frames.last().expect("caller checks non-empty");
@@ -1735,7 +1702,7 @@ impl<'id> Preprocessor<'id> {
             }
 
             // Advance frame cursor immediately.
-            if let Some(f) = self.frames.last_mut() {
+            if let Some(f) = self.current_frame_mut() {
                 f.pos = next_pos;
                 f.at_line_start = next_line_start;
             }
@@ -1747,7 +1714,7 @@ impl<'id> Preprocessor<'id> {
             // Directive line: `#` at start of logical line.
             if rt.kind == TokenKind::Hash && rt.flags.contains(TokenFlags::START_OF_LINE) {
                 let line_start_offset = start_pos;
-                let action = self.handle_directive(alloc, header, rt, line_start_offset)?;
+                let action = self.handle_directive(header, rt, line_start_offset)?;
                 match action {
                     FrameStep::Continue => continue,
                     other => return Ok(other),
@@ -1760,7 +1727,7 @@ impl<'id> Preprocessor<'id> {
             }
 
             // Any real token outside the `#ifndef GUARD` block invalidates include-guard detection.
-            if let Some(f) = self.frames.last_mut() {
+            if let Some(f) = self.current_frame_mut() {
                 match f.guard {
                     GuardDetect::Initial | GuardDetect::Closed { .. } => {
                         f.guard = GuardDetect::Invalid;
@@ -1773,33 +1740,32 @@ impl<'id> Preprocessor<'id> {
             }
 
             // Convert raw token to PpToken and check for macro expansion.
-            let pp_tok = self.materialize_raw_token(alloc, header, rt)?;
+            let pp_tok = self.materialize_raw_token(header, rt)?;
             if pp_tok.kind == TokenKind::Ident
                 && !pp_tok.flags.contains(TokenFlags::DISABLE_EXPAND)
                 && self.macros.is_defined(pp_tok.sym)
             {
                 let mut stream = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                 );
-                stream.try_push(alloc, ExpToken { tok: pp_tok, hide: HideSetId::EMPTY })?;
-                self.expand_top_level(alloc, header, &mut stream)?;
+                stream.try_push(ExpToken { tok: pp_tok, hide: HideSetId::EMPTY })?;
+                self.expand_top_level(header, &mut stream)?;
                 for et in stream.as_slice() {
-                    self.output.try_push(alloc, et.tok)?;
+                    self.output.try_push(et.tok)?;
                 }
             } else {
-                self.output.try_push(alloc, pp_tok)?;
+                self.output.try_push(pp_tok)?;
             }
         }
     }
 
     /// Reads the rest of the current logical line (up to `Newline` or `Eof`) into `out`.
-    fn read_directive_line<A: Allocator>(
+    fn read_directive_line(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
-        out: &mut UnmanagedVec<'id, PpToken>,
-    ) -> Result<(), PpError> {
+        out: &mut CompactVec<PpToken>,
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         loop {
             let (pos, at_ls) = {
                 let f = self.frames.last().expect("frame exists");
@@ -1811,26 +1777,25 @@ impl<'id> Preprocessor<'id> {
                 let tok = lex.next_token();
                 (tok, lex.offset(), tok.kind == TokenKind::Newline)
             };
-            if let Some(f) = self.frames.last_mut() {
+            if let Some(f) = self.current_frame_mut() {
                 f.pos = next_pos;
                 f.at_line_start = next_ls;
             }
             if rt.kind == TokenKind::Newline || rt.kind == TokenKind::Eof {
                 break;
             }
-            let tok = self.materialize_raw_token(alloc, header, rt)?;
-            out.try_push(alloc, tok)?;
+            let tok = self.materialize_raw_token(header, rt)?;
+            out.try_push(tok)?;
         }
         Ok(())
     }
 
-    fn handle_directive<A: Allocator>(
+    fn handle_directive(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
         hash_rt: RawToken,
         line_start_offset: u32,
-    ) -> Result<FrameStep, PpError> {
+    ) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
         let hash_span = self.sources.map_span(header, hash_rt.start, hash_rt.end());
 
         // Peek directive name token.
@@ -1844,7 +1809,7 @@ impl<'id> Preprocessor<'id> {
             let tok = lex.next_token();
             (tok, lex.offset(), tok.kind == TokenKind::Newline)
         };
-        if let Some(f) = self.frames.last_mut() {
+        if let Some(f) = self.current_frame_mut() {
             f.pos = next_pos;
             f.at_line_start = next_ls;
         }
@@ -1854,14 +1819,14 @@ impl<'id> Preprocessor<'id> {
             return Ok(FrameStep::Continue);
         }
 
-        let dir_tok = self.materialize_raw_token(alloc, header, dir_rt)?;
+        let dir_tok = self.materialize_raw_token(header, dir_rt)?;
         if dir_tok.kind != TokenKind::Ident {
             // In inactive branches, ignore unknown non-ident directives (e.g. `# 1 "foo.c"` linemarkers).
             let mut rest = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                CompactVec::new(),
+                move |v: CompactVec<PpToken>| v.drop_with(alloc),
             );
-            self.read_directive_line(alloc, header, &mut rest)?;
+            self.read_directive_line(header, &mut rest)?;
             return Ok(FrameStep::Continue);
         }
 
@@ -1893,10 +1858,10 @@ impl<'id> Preprocessor<'id> {
         match dir_kind {
             DirKind::If | DirKind::Ifdef | DirKind::Ifndef => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
+                self.read_directive_line(header, &mut rest)?;
                 let parent_active = self.is_active_branch();
                 let cond_depth = self.current_file_cond_depth();
                 if cond_depth as usize >= MAX_COND_DEPTH {
@@ -1915,7 +1880,7 @@ impl<'id> Preprocessor<'id> {
                         DirKind::If => self.detect_if_not_defined_guard(rest.as_slice()),
                         _ => None,
                     };
-                    if let Some(f) = self.frames.last_mut() {
+                    if let Some(f) = self.current_frame_mut() {
                         if let Some(guard) = detected_guard {
                             f.guard = GuardDetect::SawIfndef { guard, cond_depth: 0 };
                         } else {
@@ -1947,7 +1912,7 @@ impl<'id> Preprocessor<'id> {
                             !self.macros.is_defined(tok.sym)
                         }
                         DirKind::If => {
-                            match self.eval_if_tokens(alloc, header, hash_span, rest.as_slice(), line_start_offset)? {
+                            match self.eval_if_tokens(header, hash_span, rest.as_slice(), line_start_offset)? {
                                 IfEvalOutcome::Value(v) => v.is_truthy(),
                                 IfEvalOutcome::NeedRead => return Ok(FrameStep::YieldRead),
                             }
@@ -1957,7 +1922,6 @@ impl<'id> Preprocessor<'id> {
                 };
 
                 self.cond_stack.try_push(
-                    alloc,
                     CondFrame {
                         parent_active,
                         active: parent_active && cond_true,
@@ -1970,10 +1934,10 @@ impl<'id> Preprocessor<'id> {
             }
             DirKind::Elif | DirKind::Elifdef | DirKind::Elifndef => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
+                self.read_directive_line(header, &mut rest)?;
                 let base = self.frames.last().map_or(0, |f| f.cond_base) as usize;
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
@@ -1985,7 +1949,7 @@ impl<'id> Preprocessor<'id> {
                 // `#elif` at depth 0 invalidates classic single-guard detection.
                 let depth_after_pop = self.current_file_cond_depth().saturating_sub(1);
                 if depth_after_pop == 0
-                    && let Some(f) = self.frames.last_mut()
+                    && let Some(f) = self.current_frame_mut()
                     && !matches!(f.guard, GuardDetect::Invalid)
                 {
                     f.guard = GuardDetect::Invalid;
@@ -2015,7 +1979,7 @@ impl<'id> Preprocessor<'id> {
                             !self.macros.is_defined(tok.sym)
                         }
                         DirKind::Elif => {
-                            match self.eval_if_tokens(alloc, header, hash_span, rest.as_slice(), line_start_offset)? {
+                            match self.eval_if_tokens(header, hash_span, rest.as_slice(), line_start_offset)? {
                                 IfEvalOutcome::Value(v) => v.is_truthy(),
                                 IfEvalOutcome::NeedRead => return Ok(FrameStep::YieldRead),
                             }
@@ -2031,17 +1995,17 @@ impl<'id> Preprocessor<'id> {
             }
             DirKind::Else => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
+                self.read_directive_line(header, &mut rest)?;
                 let base = self.frames.last().map_or(0, |f| f.cond_base) as usize;
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
                 let depth_after_pop = self.current_file_cond_depth().saturating_sub(1);
                 if depth_after_pop == 0
-                    && let Some(f) = self.frames.last_mut()
+                    && let Some(f) = self.current_frame_mut()
                     && !matches!(f.guard, GuardDetect::Invalid)
                 {
                     f.guard = GuardDetect::Invalid;
@@ -2057,17 +2021,17 @@ impl<'id> Preprocessor<'id> {
             }
             DirKind::Endif => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
+                self.read_directive_line(header, &mut rest)?;
                 let base = self.frames.last().map_or(0, |f| f.cond_base) as usize;
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
                 self.cond_stack.pop();
                 let new_depth = self.current_file_cond_depth();
-                if let Some(f) = self.frames.last_mut() {
+                if let Some(f) = self.current_frame_mut() {
                     match f.guard {
                         GuardDetect::Active { guard, cond_depth } if new_depth == cond_depth => {
                             f.guard = GuardDetect::Closed { guard };
@@ -2086,25 +2050,25 @@ impl<'id> Preprocessor<'id> {
         // Skip all non-conditional directives inside inactive branches.
         if !self.is_active_branch() {
             let mut rest = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                CompactVec::new(),
+                move |v: CompactVec<PpToken>| v.drop_with(alloc),
             );
-            self.read_directive_line(alloc, header, &mut rest)?;
+            self.read_directive_line(header, &mut rest)?;
             return Ok(FrameStep::Continue);
         }
 
         // Handle active non-conditional directives.
         match dir_kind {
             DirKind::Define => {
-                self.handle_define(alloc, header, hash_span)?;
+                self.handle_define(header, hash_span)?;
                 Ok(FrameStep::Continue)
             }
             DirKind::Undef => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
+                self.read_directive_line(header, &mut rest)?;
                 let Some(name_tok) = rest.first() else {
                     return Err(PpError::MalformedDirective { span: hash_span });
                 };
@@ -2118,49 +2082,49 @@ impl<'id> Preprocessor<'id> {
             DirKind::Include | DirKind::IncludeNext => {
                 self.invalidate_pending_guard_before_define();
                 let is_next = matches!(dir_kind, DirKind::IncludeNext);
-                self.handle_include(alloc, header, hash_span, is_next)
+                self.handle_include(header, hash_span, is_next)
             }
             DirKind::Pragma => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
-                self.handle_pragma(alloc, hash_span, rest.as_slice())?;
+                self.read_directive_line(header, &mut rest)?;
+                self.handle_pragma(hash_span, rest.as_slice())?;
                 Ok(FrameStep::Continue)
             }
             DirKind::Error => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
-                let msg = self.stringify_raw_slice(alloc, rest.as_slice())?;
+                self.read_directive_line(header, &mut rest)?;
+                let msg = self.stringify_raw_slice(rest.as_slice())?;
                 Err(PpError::ErrorDirective { span: hash_span, message: msg })
             }
             DirKind::Warning => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
-                let msg = self.stringify_raw_slice(alloc, rest.as_slice())?;
-                self.warnings.try_push(alloc, PpWarning { span: hash_span, message: msg })?;
+                self.read_directive_line(header, &mut rest)?;
+                let msg = self.stringify_raw_slice(rest.as_slice())?;
+                self.warnings.try_push(PpWarning { span: hash_span, message: msg })?;
                 Ok(FrameStep::Continue)
             }
             DirKind::Line => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
+                self.read_directive_line(header, &mut rest)?;
                 if let Some(first) = rest.first()
                     && first.kind == TokenKind::Number
                     && let Some((line_no, _)) = parse_int_literal(self.interner.get_bytes(first.sym))
                 {
                     let phys = self.sources.line_col(hash_span).0 as i64;
                     let delta = (line_no as i64) - (phys + 1);
-                    if let Some(f) = self.frames.last_mut() {
+                    if let Some(f) = self.current_frame_mut() {
                         f.line_delta = delta.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                     }
                 }
@@ -2168,10 +2132,10 @@ impl<'id> Preprocessor<'id> {
             }
             DirKind::Unknown => {
                 let mut rest = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
-                self.read_directive_line(alloc, header, &mut rest)?;
+                self.read_directive_line(header, &mut rest)?;
                 Ok(FrameStep::Continue)
             }
             DirKind::If
@@ -2186,7 +2150,7 @@ impl<'id> Preprocessor<'id> {
     }
 
     fn invalidate_pending_guard_before_define(&mut self) {
-        if let Some(f) = self.frames.last_mut()
+        if let Some(f) = self.current_frame_mut()
             && matches!(f.guard, GuardDetect::Initial | GuardDetect::SawIfndef { .. } | GuardDetect::Closed { .. })
         {
             f.guard = GuardDetect::Invalid;
@@ -2216,17 +2180,16 @@ impl<'id> Preprocessor<'id> {
         None
     }
 
-    fn handle_define<A: Allocator>(
+    fn handle_define(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
         hash_span: Span,
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let mut line = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
-        self.read_directive_line(alloc, header, &mut line)?;
+        self.read_directive_line(header, &mut line)?;
         let Some(&name_tok) = line.first() else {
             return Err(PpError::MalformedDirective { span: hash_span });
         };
@@ -2235,7 +2198,7 @@ impl<'id> Preprocessor<'id> {
         }
 
         // Update include-guard detector if this `#define` defines the guard macro.
-        if let Some(f) = self.frames.last_mut() {
+        if let Some(f) = self.current_frame_mut() {
             match f.guard {
                 GuardDetect::SawIfndef { guard, cond_depth } if guard == name_tok.sym => {
                     f.guard = GuardDetect::Active { guard, cond_depth };
@@ -2251,8 +2214,8 @@ impl<'id> Preprocessor<'id> {
         let mut idx = 1usize;
         let mut is_fn = false;
         let mut params = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, Sym>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<Sym>| v.drop_with(alloc),
         );
         let mut variadic: Option<Sym> = None;
 
@@ -2289,7 +2252,7 @@ impl<'id> Preprocessor<'id> {
                             }
                             break;
                         }
-                        params.try_push(alloc, t.sym)?;
+                        params.try_push(t.sym)?;
                         if idx < line.len() && line[idx].kind == TokenKind::Comma {
                             idx += 1;
                         } else if idx < line.len() && line[idx].kind == TokenKind::RParen {
@@ -2311,8 +2274,8 @@ impl<'id> Preprocessor<'id> {
 
         // Remaining tokens form the replacement list; strip `LEADING_SPACE` on first body token.
         let mut body = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
         for (k, &tok) in line.as_slice()[idx..].iter().enumerate() {
             let mut t = tok;
@@ -2320,11 +2283,10 @@ impl<'id> Preprocessor<'id> {
             if k == 0 {
                 t.flags = t.flags.without(TokenFlags::LEADING_SPACE);
             }
-            body.try_push(alloc, t)?;
+            body.try_push(t)?;
         }
 
         self.macros.define(
-            alloc,
             name_tok.sym,
             name_tok.span,
             is_fn,
@@ -2335,13 +2297,12 @@ impl<'id> Preprocessor<'id> {
         Ok(())
     }
 
-    fn handle_include<A: Allocator>(
+    fn handle_include(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
         hash_span: Span,
         is_next: bool,
-    ) -> Result<FrameStep, PpError> {
+    ) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
         // First lex using header-name mode so `<foo/bar.h>` or `"foo.h"` lexes as one token.
         let (pos, at_ls) = {
             let f = self.frames.last().expect("frame exists");
@@ -2353,7 +2314,7 @@ impl<'id> Preprocessor<'id> {
             let tok = lex.next_header_name();
             (tok, lex.offset(), tok.kind == TokenKind::Newline)
         };
-        if let Some(f) = self.frames.last_mut() {
+        if let Some(f) = self.current_frame_mut() {
             f.pos = next_pos;
             f.at_line_start = next_ls;
         }
@@ -2361,16 +2322,16 @@ impl<'id> Preprocessor<'id> {
             return Err(PpError::MalformedDirective { span: hash_span });
         }
 
-        let first_tok = self.materialize_raw_token(alloc, header, first_rt)?;
+        let first_tok = self.materialize_raw_token(header, first_rt)?;
         let mut rest = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
-        self.read_directive_line(alloc, header, &mut rest)?;
+        self.read_directive_line(header, &mut rest)?;
 
         let mut header_name_buf = LinearGuard::new(
-            UnmanagedString::new(),
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            CompactString::new(),
+            move |s: CompactString| s.drop_with(alloc),
         );
         let angled: bool;
         if first_tok.kind == TokenKind::HeaderNameAngle || first_tok.kind == TokenKind::HeaderNameQuote
@@ -2378,28 +2339,28 @@ impl<'id> Preprocessor<'id> {
             angled = first_tok.kind == TokenKind::HeaderNameAngle;
             let raw = self.interner.get_str(first_tok.sym).unwrap_or("");
             let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("");
-            header_name_buf.try_push_str(alloc, inner)?;
+            header_name_buf.try_push_str(inner)?;
         } else {
             // Computed include: macro-expand the line!
             let mut exp = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+                CompactVec::new(),
+                move |v: CompactVec<ExpToken>| v.drop_with(alloc),
             );
-            exp.try_push(alloc, ExpToken { tok: first_tok, hide: HideSetId::EMPTY })?;
+            exp.try_push(ExpToken { tok: first_tok, hide: HideSetId::EMPTY })?;
             for &t in rest.as_slice() {
-                exp.try_push(alloc, ExpToken { tok: t, hide: HideSetId::EMPTY })?;
+                exp.try_push(ExpToken { tok: t, hide: HideSetId::EMPTY })?;
             }
-            self.expand_token_list(alloc, header, &mut exp)?;
-            let parsed = self.extract_header_from_expanded(alloc, exp.as_slice(), &mut header_name_buf)?;
+            self.expand_token_list(header, &mut exp)?;
+            let parsed = self.extract_header_from_expanded(exp.as_slice(), &mut header_name_buf)?;
             angled = parsed.ok_or(PpError::MalformedDirective { span: hash_span })?;
         }
 
         // Normalize `./` segments while rejecting escapes above root.
         let mut norm_name = LinearGuard::new(
-            UnmanagedString::new(),
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            CompactString::new(),
+            move |s: CompactString| s.drop_with(alloc),
         );
-        normalize_include_name(alloc, header_name_buf.as_str(), &mut norm_name)?;
+        normalize_include_name(header_name_buf.as_str(), &mut norm_name)?;
 
         let lookup_key = self.include_lookup_key(norm_name.as_str(), angled, is_next);
 
@@ -2413,7 +2374,6 @@ impl<'id> Preprocessor<'id> {
 
         // Populate pending search request.
         self.prepare_include_search(
-            alloc,
             norm_name.as_str(),
             angled,
             is_next,
@@ -2422,17 +2382,16 @@ impl<'id> Preprocessor<'id> {
         Ok(FrameStep::YieldRead)
     }
 
-    fn prepare_include_search<A: Allocator>(
+    fn prepare_include_search(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         name: &str,
         angled: bool,
         is_next: bool,
         kind: PendingKind,
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let _ = RelPath::new(name)?;
         self.pending.clear();
-        self.pending.name.try_push_str(alloc, name)?;
+        self.pending.name.try_push_str(name)?;
         self.pending.kind = kind;
 
         let (cur_root, cur_slot) = self
@@ -2451,37 +2410,37 @@ impl<'id> Preprocessor<'id> {
                 for i in start_inc..self.include_dirs.len() {
                     if let Some(d) = self.include_dirs.get(i) {
                         let rp = RelPath::new(d)?;
-                        self.pending.push_dir(alloc, Dir { root: Root::Package, path: Some(rp) })?;
+                        self.pending.push_dir(Dir { root: Root::Package, path: Some(rp) })?;
                     }
                 }
-                self.pending.push_dir(alloc, Dir { root: Root::Shelf, path: None })?;
+                self.pending.push_dir(Dir { root: Root::Shelf, path: None })?;
             }
         } else {
             // Quoted `#include "foo.h"` searches the current file's directory FIRST.
             if !angled {
                 let mut cur_dir_copy = LinearGuard::new(
-                    UnmanagedString::new(),
-                    move |s: UnmanagedString<'id>| s.free(alloc),
+                    CompactString::new(),
+                    move |s: CompactString| s.drop_with(alloc),
                 );
                 if let Some(f) = self.frames.last() {
-                    cur_dir_copy.try_push_str(alloc, f.dir.as_str())?;
+                    cur_dir_copy.try_push_str(f.dir.as_str())?;
                 }
                 let path = if cur_dir_copy.is_empty() {
                     None
                 } else {
                     Some(RelPath::new(cur_dir_copy.as_str())?)
                 };
-                self.pending.push_dir(alloc, Dir { root: cur_root, path })?;
+                self.pending.push_dir(Dir { root: cur_root, path })?;
             }
             // Then `request.include` directories in exact order.
             for i in 0..self.include_dirs.len() {
                 if let Some(d) = self.include_dirs.get(i) {
                     let rp = RelPath::new(d)?;
-                    self.pending.push_dir(alloc, Dir { root: Root::Package, path: Some(rp) })?;
+                    self.pending.push_dir(Dir { root: Root::Package, path: Some(rp) })?;
                 }
             }
             // Finally the toolchain shelf (`Root::Shelf`).
-            self.pending.push_dir(alloc, Dir { root: Root::Shelf, path: None })?;
+            self.pending.push_dir(Dir { root: Root::Shelf, path: None })?;
         }
 
         self.pending.active = true;
@@ -2552,12 +2511,11 @@ impl<'id> Preprocessor<'id> {
         false
     }
 
-    fn record_include_guard<A: Allocator>(
+    fn record_include_guard(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         digest: ContentId,
         guard: Sym,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         for entry in self.include_guards.as_mut_slice() {
             if entry.path_digest == digest {
                 entry.guard = guard;
@@ -2565,7 +2523,7 @@ impl<'id> Preprocessor<'id> {
             }
         }
         self.include_guards
-            .try_push(alloc, IncludeGuardEntry { path_digest: digest, guard })
+            .try_push(IncludeGuardEntry { path_digest: digest, guard })
             .map_err(|r| r.why)
     }
 
@@ -2578,12 +2536,11 @@ impl<'id> Preprocessor<'id> {
         None
     }
 
-    fn record_resolved_include<A: Allocator>(
+    fn record_resolved_include(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         key: ContentId,
         path_digest: ContentId,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         for entry in self.resolved_includes.as_mut_slice() {
             if entry.key == key {
                 entry.path_digest = path_digest;
@@ -2591,7 +2548,7 @@ impl<'id> Preprocessor<'id> {
             }
         }
         self.resolved_includes
-            .try_push(alloc, ResolvedInclude { key, path_digest })
+            .try_push(ResolvedInclude { key, path_digest })
             .map_err(|r| r.why)
     }
 
@@ -2604,12 +2561,11 @@ impl<'id> Preprocessor<'id> {
         None
     }
 
-    fn record_has_include<A: Allocator>(
+    fn record_has_include(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         key: ContentId,
         present: bool,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         for entry in self.has_include_cache.as_mut_slice() {
             if entry.key == key {
                 entry.present = present;
@@ -2617,16 +2573,15 @@ impl<'id> Preprocessor<'id> {
             }
         }
         self.has_include_cache
-            .try_push(alloc, HasIncludeEntry { key, present })
+            .try_push(HasIncludeEntry { key, present })
             .map_err(|r| r.why)
     }
 
-    fn handle_pragma<A: Allocator>(
+    fn handle_pragma(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         hash_span: Span,
         tokens: &[PpToken],
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let Some(&first) = tokens.first() else {
             return Ok(());
         };
@@ -2637,13 +2592,13 @@ impl<'id> Preprocessor<'id> {
             if let Some(f) = self.frames.last() {
                 let d = f.path_digest;
                 if !self.pragma_once.as_slice().contains(&d) {
-                    self.pragma_once.try_push(alloc, d)?;
+                    self.pragma_once.try_push(d)?;
                 }
             }
             return Ok(());
         }
         if first.sym == self.sym_pack {
-            return self.handle_pragma_pack(alloc, hash_span, &tokens[1..]);
+            return self.handle_pragma_pack(hash_span, &tokens[1..]);
         }
         Ok(())
     }
@@ -2653,12 +2608,11 @@ impl<'id> Preprocessor<'id> {
     /// - `#pragma pack(n)` -> set to `Some(n)`
     /// - `#pragma pack(push)` / `push, n` / `push, id` / `push, id, n`
     /// - `#pragma pack(pop)` / `pop, n` / `pop, id` / `pop, id, n`
-    fn handle_pragma_pack<A: Allocator>(
+    fn handle_pragma_pack(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         span: Span,
         tokens: &[PpToken],
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         if tokens.len() < 2
             || tokens.first().map(|t| t.kind) != Some(TokenKind::LParen)
             || tokens.last().map(|t| t.kind) != Some(TokenKind::RParen)
@@ -2667,30 +2621,30 @@ impl<'id> Preprocessor<'id> {
         }
         let inner = &tokens[1..tokens.len() - 1];
         if inner.is_empty() {
-            self.set_pack(alloc, None)?;
+            self.set_pack(None)?;
             return Ok(());
         }
 
         // Macro-expand inner tokens (common in MSVC/GCC headers: `#pragma pack(MY_PACK)`).
         let header = self.frames.last().map_or(HeaderId(NONE), |f| f.header);
         let mut exp = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
         for &t in inner {
-            exp.try_push(alloc, ExpToken { tok: t, hide: HideSetId::EMPTY })?;
+            exp.try_push(ExpToken { tok: t, hide: HideSetId::EMPTY })?;
         }
-        self.expand_token_list(alloc, header, &mut exp)?;
+        self.expand_token_list(header, &mut exp)?;
         let args = exp.as_slice();
         if args.is_empty() {
-            self.set_pack(alloc, None)?;
+            self.set_pack(None)?;
             return Ok(());
         }
 
         let first = args[0].tok;
         if first.kind == TokenKind::Number {
             let n = self.parse_pack_num(first)?;
-            self.set_pack(alloc, n)?;
+            self.set_pack(n)?;
             return Ok(());
         }
 
@@ -2716,9 +2670,9 @@ impl<'id> Preprocessor<'id> {
                 }
                 i += 1;
             }
-            self.pack_stack.try_push(alloc, PackEntry { id, pack: self.current_pack })?;
+            self.pack_stack.try_push(PackEntry { id, pack: self.current_pack })?;
             if let Some(p) = new_pack {
-                self.set_pack(alloc, p)?;
+                self.set_pack(p)?;
             }
             return Ok(());
         }
@@ -2755,7 +2709,7 @@ impl<'id> Preprocessor<'id> {
                 restored = entry.pack;
             }
             let final_pack = override_pack.unwrap_or(restored);
-            self.set_pack(alloc, final_pack)?;
+            self.set_pack(final_pack)?;
             return Ok(());
         }
 
@@ -2776,11 +2730,7 @@ impl<'id> Preprocessor<'id> {
         }
     }
 
-    fn set_pack<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        pack: Option<u32>,
-    ) -> Result<(), AllocFailure> {
+    fn set_pack(&mut self, pack: Option<u32>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         self.current_pack = pack;
         let token_index = self.output.len() as u32;
         if let Some(last) = self.pack_events.last_mut()
@@ -2790,7 +2740,7 @@ impl<'id> Preprocessor<'id> {
             return Ok(());
         }
         self.pack_events
-            .try_push(alloc, PackEvent { token_index, pack })
+            .try_push(PackEvent { token_index, pack })
             .map_err(|r| r.why)
     }
 
@@ -2800,43 +2750,40 @@ impl<'id> Preprocessor<'id> {
 
     /// Expands a top-level macro token in `stream`, pulling additional tokens from the active
     /// source file if a function-like macro invocation spans across lines.
-    fn expand_top_level<A: Allocator>(
+    fn expand_top_level(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
-        stream: &mut UnmanagedVec<'id, ExpToken>,
-    ) -> Result<(), PpError> {
-        self.expand_loop(alloc, header, stream, true)
+        stream: &mut CompactVec<ExpToken>,
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+        self.expand_loop(header, stream, true)
     }
 
     /// Expands a self-contained token list (e.g., `#if` expression or computed `#include`).
-    fn expand_token_list<A: Allocator>(
+    fn expand_token_list(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
-        stream: &mut UnmanagedVec<'id, ExpToken>,
-    ) -> Result<(), PpError> {
-        self.expand_loop(alloc, header, stream, false)
+        stream: &mut CompactVec<ExpToken>,
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
+        self.expand_loop(header, stream, false)
     }
 
-    fn expand_loop<A: Allocator>(
+    fn expand_loop(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
-        stream: &mut UnmanagedVec<'id, ExpToken>,
+        stream: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
-    ) -> Result<(), PpError> {
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let mut out = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
         // Reverse `stream` into a work stack so popping from the back is O(1).
         let mut pending = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, stream.len())?,
-            move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+            CompactVec::try_with_capacity(stream.len())?,
+            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
         while let Some(t) = stream.pop() {
-            pending.try_push(alloc, t)?;
+            pending.try_push(t)?;
         }
 
         let mut steps: usize = 0;
@@ -2847,44 +2794,44 @@ impl<'id> Preprocessor<'id> {
             }
 
             if cur.tok.kind != TokenKind::Ident || cur.tok.flags.contains(TokenFlags::DISABLE_EXPAND) {
-                out.try_push(alloc, cur)?;
+                out.try_push(cur)?;
                 continue;
             }
 
             let Some(def) = self.macros.get(cur.tok.sym).copied() else {
-                out.try_push(alloc, cur)?;
+                out.try_push(cur)?;
                 continue;
             };
 
             // Blue-paint check: if this macro name is in the token's hide set, mark DISABLE_EXPAND.
             if self.hides.contains(cur.hide, def.name) {
                 cur.tok.flags = cur.tok.flags.with(TokenFlags::DISABLE_EXPAND);
-                out.try_push(alloc, cur)?;
+                out.try_push(cur)?;
                 continue;
             }
 
             match def.kind {
                 MacroKind::Builtin(b) => {
-                    let expanded = self.expand_builtin_macro(alloc, b, cur.tok.span, cur.tok.flags)?;
-                    out.try_push(alloc, ExpToken { tok: expanded, hide: cur.hide })?;
+                    let expanded = self.expand_builtin_macro(b, cur.tok.span, cur.tok.flags)?;
+                    out.try_push(ExpToken { tok: expanded, hide: cur.hide })?;
                 }
                 MacroKind::Object => {
-                    let next_hide = self.hides.insert(alloc, cur.hide, def.name)?;
+                    let next_hide = self.hides.insert(cur.hide, def.name)?;
                     let mut rep = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+                        CompactVec::new(),
+                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                     );
-                    self.substitute_object_body(alloc, &def, cur.tok.span, cur.tok.flags, next_hide, &mut rep)?;
+                    self.substitute_object_body(&def, cur.tok.span, cur.tok.flags, next_hide, &mut rep)?;
                     // Push replacement onto pending stack in reverse order for rescanning.
                     while let Some(t) = rep.pop() {
-                        pending.try_push(alloc, t)?;
+                        pending.try_push(t)?;
                     }
                 }
                 MacroKind::Function { params_start, params_len, variadic } => {
                     // Check if next non-newline token is `(`.
-                    let has_lparen = self.ensure_next_is_lparen(alloc, header, &mut pending, can_pull_from_file)?;
+                    let has_lparen = self.ensure_next_is_lparen(header, &mut pending, can_pull_from_file)?;
                     if !has_lparen {
-                        out.try_push(alloc, cur)?;
+                        out.try_push(cur)?;
                         continue;
                     }
                     // Consume `(`
@@ -2892,15 +2839,14 @@ impl<'id> Preprocessor<'id> {
 
                     // Collect arguments up to balanced `)`.
                     let mut arg_tokens = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+                        CompactVec::new(),
+                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                     );
                     let mut arg_ranges = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        move |v: UnmanagedVec<'id, (u32, u32)>| v.free(alloc),
+                        CompactVec::new(),
+                        move |v: CompactVec<(u32, u32)>| v.drop_with(alloc),
                     );
                     let rparen_hide = self.collect_macro_args(
-                        alloc,
                         header,
                         cur.tok.span,
                         &mut pending,
@@ -2945,15 +2891,14 @@ impl<'id> Preprocessor<'id> {
 
                     // Prosser's hide set for function-like expansion:
                     // `hide = (cur.hide ∩ rparen_hide) ∪ {def.name}`!
-                    let inter = self.hides.intersect(alloc, cur.hide, rparen_hide)?;
-                    let next_hide = self.hides.insert(alloc, inter, def.name)?;
+                    let inter = self.hides.intersect(cur.hide, rparen_hide)?;
+                    let next_hide = self.hides.insert(inter, def.name)?;
 
                     let mut rep = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+                        CompactVec::new(),
+                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                     );
                     self.substitute_fn_body(
-                        alloc,
                         header,
                         &def,
                         params_start,
@@ -2969,7 +2914,7 @@ impl<'id> Preprocessor<'id> {
 
                     // Push substituted tokens in reverse order onto `pending` for rescanning!
                     while let Some(t) = rep.pop() {
-                        pending.try_push(alloc, t)?;
+                        pending.try_push(t)?;
                     }
                 }
             }
@@ -2977,17 +2922,16 @@ impl<'id> Preprocessor<'id> {
 
         let finished = LinearGuard::dismiss(out);
         let old = blaze_own::replace_linear(stream, finished);
-        old.free(alloc);
+        old.free();
         Ok(())
     }
 
-    fn expand_builtin_macro<A: Allocator>(
+    fn expand_builtin_macro(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         b: BuiltinMacro,
         span: Span,
         orig_flags: TokenFlags,
-    ) -> Result<PpToken, PpError> {
+    ) -> Result<PpToken, PpError> using alloc: Alloc<'_> {
         let flags = orig_flags.with(TokenFlags::EXPANDED).without(TokenFlags::START_OF_LINE);
         match b {
             BuiltinMacro::Line => {
@@ -2996,25 +2940,25 @@ impl<'id> Preprocessor<'id> {
                 let line = (phys + delta).max(1) as u64;
                 let mut tmp = [0u8; 24];
                 let s = format_u64_ascii(line, &mut tmp);
-                let sym = self.interner.intern(alloc, s.as_bytes())?;
+                let sym = self.interner.intern(s.as_bytes())?;
                 Ok(PpToken::new(TokenKind::Number, span, sym, flags))
             }
             BuiltinMacro::File => {
                 let mut quoted = LinearGuard::new(
-                    UnmanagedString::new(),
-                    move |s: UnmanagedString<'id>| s.free(alloc),
+                    CompactString::new(),
+                    move |s: CompactString| s.drop_with(alloc),
                 );
-                quoted.try_push(alloc, '"')?;
+                quoted.try_push('"')?;
                 if let Some(sf) = self.frames.last().and_then(|f| self.sources.get(f.header)) {
                     for ch in sf.path().chars() {
                         if ch == '\\' || ch == '"' {
-                            quoted.try_push(alloc, '\\')?;
+                            quoted.try_push('\\')?;
                         }
-                        quoted.try_push(alloc, ch)?;
+                        quoted.try_push(ch)?;
                     }
                 }
-                quoted.try_push(alloc, '"')?;
-                let sym = self.interner.intern(alloc, quoted.as_str().as_bytes())?;
+                quoted.try_push('"')?;
+                let sym = self.interner.intern(quoted.as_str().as_bytes())?;
                 Ok(PpToken::new(TokenKind::StrLit, span, sym, flags))
             }
             BuiltinMacro::Counter => {
@@ -3022,38 +2966,37 @@ impl<'id> Preprocessor<'id> {
                 self.counter = self.counter.wrapping_add(1);
                 let mut tmp = [0u8; 24];
                 let s = format_u64_ascii(v, &mut tmp);
-                let sym = self.interner.intern(alloc, s.as_bytes())?;
+                let sym = self.interner.intern(s.as_bytes())?;
                 Ok(PpToken::new(TokenKind::Number, span, sym, flags))
             }
             BuiltinMacro::IncludeLevel => {
                 let lvl = self.frames.len().saturating_sub(1) as u64;
                 let mut tmp = [0u8; 24];
                 let s = format_u64_ascii(lvl, &mut tmp);
-                let sym = self.interner.intern(alloc, s.as_bytes())?;
+                let sym = self.interner.intern(s.as_bytes())?;
                 Ok(PpToken::new(TokenKind::Number, span, sym, flags))
             }
             BuiltinMacro::Date => {
-                let sym = self.interner.intern(alloc, FIXED_DATE.as_bytes())?;
+                let sym = self.interner.intern(FIXED_DATE.as_bytes())?;
                 Ok(PpToken::new(TokenKind::StrLit, span, sym, flags))
             }
             BuiltinMacro::Time => {
-                let sym = self.interner.intern(alloc, FIXED_TIME.as_bytes())?;
+                let sym = self.interner.intern(FIXED_TIME.as_bytes())?;
                 Ok(PpToken::new(TokenKind::StrLit, span, sym, flags))
             }
             BuiltinMacro::Timestamp => {
-                let sym = self.interner.intern(alloc, FIXED_TIMESTAMP.as_bytes())?;
+                let sym = self.interner.intern(FIXED_TIMESTAMP.as_bytes())?;
                 Ok(PpToken::new(TokenKind::StrLit, span, sym, flags))
             }
         }
     }
 
-    fn ensure_next_is_lparen<A: Allocator>(
+    fn ensure_next_is_lparen(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
-        pending: &mut UnmanagedVec<'id, ExpToken>,
+        pending: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
-    ) -> Result<bool, PpError> {
+    ) -> Result<bool, PpError> using alloc: Alloc<'_> {
         if let Some(top) = pending.last() {
             return Ok(top.tok.kind == TokenKind::LParen);
         }
@@ -3074,25 +3017,24 @@ impl<'id> Preprocessor<'id> {
             }
             if rt.kind == TokenKind::LParen {
                 let next_pos = lex.offset();
-                if let Some(f) = self.frames.last_mut() {
+                if let Some(f) = self.current_frame_mut() {
                     f.pos = next_pos;
                     f.at_line_start = false;
                 }
-                let tok = self.materialize_raw_token(alloc, header, rt)?;
-                pending.try_push(alloc, ExpToken { tok, hide: HideSetId::EMPTY })?;
+                let tok = self.materialize_raw_token(header, rt)?;
+                pending.try_push(ExpToken { tok, hide: HideSetId::EMPTY })?;
                 return Ok(true);
             }
             return Ok(false);
         }
     }
 
-    fn pull_next_exp_token<A: Allocator>(
+    fn pull_next_exp_token(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
-        pending: &mut UnmanagedVec<'id, ExpToken>,
+        pending: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
-    ) -> Result<Option<ExpToken>, PpError> {
+    ) -> Result<Option<ExpToken>, PpError> using alloc: Alloc<'_> {
         if let Some(t) = pending.pop() {
             return Ok(Some(t));
         }
@@ -3109,7 +3051,7 @@ impl<'id> Preprocessor<'id> {
                 let tok = lex.next_token();
                 (tok, lex.offset(), tok.kind == TokenKind::Newline)
             };
-            if let Some(f) = self.frames.last_mut() {
+            if let Some(f) = self.current_frame_mut() {
                 f.pos = next_pos;
                 f.at_line_start = next_ls;
             }
@@ -3119,25 +3061,24 @@ impl<'id> Preprocessor<'id> {
             if rt.kind == TokenKind::Newline {
                 continue;
             }
-            let tok = self.materialize_raw_token(alloc, header, rt)?;
+            let tok = self.materialize_raw_token(header, rt)?;
             return Ok(Some(ExpToken { tok, hide: HideSetId::EMPTY }));
         }
     }
 
-    fn collect_macro_args<A: Allocator>(
+    fn collect_macro_args(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
         call_span: Span,
-        pending: &mut UnmanagedVec<'id, ExpToken>,
+        pending: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
-        arg_tokens: &mut UnmanagedVec<'id, ExpToken>,
-        arg_ranges: &mut UnmanagedVec<'id, (u32, u32)>,
-    ) -> Result<HideSetId, PpError> {
+        arg_tokens: &mut CompactVec<ExpToken>,
+        arg_ranges: &mut CompactVec<(u32, u32)>,
+    ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         let mut paren_depth: u32 = 0;
         let mut cur_start = arg_tokens.len() as u32;
         loop {
-            let Some(mut et) = self.pull_next_exp_token(alloc, header, pending, can_pull_from_file)?
+            let Some(mut et) = self.pull_next_exp_token(header, pending, can_pull_from_file)?
             else {
                 return Err(PpError::UnterminatedMacroInvocation { span: call_span });
             };
@@ -3145,40 +3086,39 @@ impl<'id> Preprocessor<'id> {
                 TokenKind::LParen => {
                     paren_depth += 1;
                     et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
-                    arg_tokens.try_push(alloc, et)?;
+                    arg_tokens.try_push(et)?;
                 }
                 TokenKind::RParen => {
                     if paren_depth == 0 {
                         let cur_len = (arg_tokens.len() as u32) - cur_start;
-                        arg_ranges.try_push(alloc, (cur_start, cur_len))?;
+                        arg_ranges.try_push((cur_start, cur_len))?;
                         return Ok(et.hide);
                     }
                     paren_depth -= 1;
                     et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
-                    arg_tokens.try_push(alloc, et)?;
+                    arg_tokens.try_push(et)?;
                 }
                 TokenKind::Comma if paren_depth == 0 => {
                     let cur_len = (arg_tokens.len() as u32) - cur_start;
-                    arg_ranges.try_push(alloc, (cur_start, cur_len))?;
+                    arg_ranges.try_push((cur_start, cur_len))?;
                     cur_start = arg_tokens.len() as u32;
                 }
                 _ => {
                     et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
-                    arg_tokens.try_push(alloc, et)?;
+                    arg_tokens.try_push(et)?;
                 }
             }
         }
     }
 
-    fn substitute_object_body<A: Allocator>(
+    fn substitute_object_body(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         def: &MacroDef,
         call_span: Span,
         call_flags: TokenFlags,
         hide: HideSetId,
-        out: &mut UnmanagedVec<'id, ExpToken>,
-    ) -> Result<(), PpError> {
+        out: &mut CompactVec<ExpToken>,
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let body_len = def.body_len as usize;
         let body_start = def.body_start as usize;
         let mut i = 0usize;
@@ -3199,8 +3139,8 @@ impl<'id> Preprocessor<'id> {
                         ),
                         hide,
                     };
-                    let pasted = self.paste_tokens(alloc, lhs, rhs, call_span)?;
-                    out.try_push(alloc, pasted)?;
+                    let pasted = self.paste_tokens(lhs, rhs, call_span)?;
+                    out.try_push(pasted)?;
                     i += 2;
                     continue;
                 }
@@ -3212,7 +3152,6 @@ impl<'id> Preprocessor<'id> {
                 flags = flags.with(TokenFlags::LEADING_SPACE);
             }
             out.try_push(
-                alloc,
                 ExpToken { tok: PpToken::new(raw_t.kind, call_span, raw_t.sym, flags), hide },
             )?;
             i += 1;
@@ -3220,10 +3159,9 @@ impl<'id> Preprocessor<'id> {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "explicit branded args with zero stored allocator")]
-    fn substitute_fn_body<A: Allocator>(
+    #[expect(clippy::too_many_arguments, reason = "function macro substitution inputs and scratch buffers")]
+    fn substitute_fn_body(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
         def: &MacroDef,
         params_start: u32,
@@ -3234,19 +3172,18 @@ impl<'id> Preprocessor<'id> {
         hide: HideSetId,
         arg_tokens: &[ExpToken],
         arg_ranges: &[(u32, u32)],
-        out: &mut UnmanagedVec<'id, ExpToken>,
-    ) -> Result<(), PpError> {
+        out: &mut CompactVec<ExpToken>,
+    ) -> Result<(), PpError> using alloc: Alloc<'_> {
         // Build the combined variadic raw slice (joining trailing arguments with `,`).
         let mut va_raw = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
         let formal_count = params_len as usize;
         if variadic.is_some() && arg_ranges.len() > formal_count {
             for (k, &(s, l)) in arg_ranges[formal_count..].iter().enumerate() {
                 if k > 0 {
                     va_raw.try_push(
-                        alloc,
                         ExpToken {
                             tok: PpToken::new(TokenKind::Comma, call_span, Sym::NONE, TokenFlags::NONE),
                             hide: HideSetId::EMPTY,
@@ -3254,25 +3191,25 @@ impl<'id> Preprocessor<'id> {
                     )?;
                 }
                 let slice = &arg_tokens[s as usize..(s + l) as usize];
-                va_raw.try_extend_from_slice(alloc, slice)?;
+                va_raw.try_extend_from_slice(slice)?;
             }
         }
 
         // Pre-check whether expanded variadic arguments are non-empty (for C23 `__VA_OPT__`).
         let mut va_expanded = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
         if variadic.is_some() && !va_raw.is_empty() {
-            va_expanded.try_extend_from_slice(alloc, va_raw.as_slice())?;
-            self.expand_token_list(alloc, header, &mut va_expanded)?;
+            va_expanded.try_extend_from_slice(va_raw.as_slice())?;
+            self.expand_token_list(header, &mut va_expanded)?;
         }
         let va_has_tokens = !va_expanded.is_empty();
 
         // Flatten body (expanding `__VA_OPT__(...)` before substitution/pasting).
         let mut body_flat = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
         let body_start = def.body_start as usize;
         let body_len = def.body_len as usize;
@@ -3302,13 +3239,13 @@ impl<'id> Preprocessor<'id> {
                 if va_has_tokens {
                     let content_end = j - 1;
                     for k in content_start..content_end {
-                        body_flat.try_push(alloc, self.macros.body.as_slice()[body_start + k])?;
+                        body_flat.try_push(self.macros.body.as_slice()[body_start + k])?;
                     }
                 }
                 bi = j;
                 continue;
             }
-            body_flat.try_push(alloc, bt)?;
+            body_flat.try_push(bt)?;
             bi += 1;
         }
 
@@ -3329,8 +3266,8 @@ impl<'id> Preprocessor<'id> {
 
         // Track whether each emitted slot was a placemaker (empty argument next to `##`).
         let mut items = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, SubItem>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<SubItem>| v.drop_with(alloc),
         );
 
         let flat_len = body_flat.len();
@@ -3352,7 +3289,6 @@ impl<'id> Preprocessor<'id> {
                     continue;
                 } else {
                     items.try_push(
-                        alloc,
                         SubItem::Tok(ExpToken {
                             tok: PpToken::new(t.kind, call_span, t.sym, t.flags.with(TokenFlags::EXPANDED)),
                             hide,
@@ -3360,8 +3296,8 @@ impl<'id> Preprocessor<'id> {
                     )?;
                     for &vt in va_raw.as_slice() {
                         let mut v = vt;
-                        v.hide = self.hides.union(alloc, v.hide, hide)?;
-                        items.try_push(alloc, SubItem::Tok(v))?;
+                        v.hide = self.hides.union(v.hide, hide)?;
+                        items.try_push(SubItem::Tok(v))?;
                     }
                     i += 3;
                     continue;
@@ -3385,11 +3321,10 @@ impl<'id> Preprocessor<'id> {
                             &arg_tokens[s as usize..(s + l) as usize]
                         }
                     };
-                    let str_sym = self.stringify_exp_slice(alloc, raw_slice)?;
+                    let str_sym = self.stringify_exp_slice(raw_slice)?;
                     let mut flags = t.flags.with(TokenFlags::EXPANDED);
                     flags = flags.without(TokenFlags::START_OF_LINE);
                     items.try_push(
-                        alloc,
                         SubItem::Tok(ExpToken {
                             tok: PpToken::new(TokenKind::StrLit, call_span, str_sym, flags),
                             hide,
@@ -3402,7 +3337,7 @@ impl<'id> Preprocessor<'id> {
 
             // `##` paste operator marker (resolved in pass 2 below).
             if t.kind == TokenKind::HashHash {
-                items.try_push(alloc, SubItem::PasteOp)?;
+                items.try_push(SubItem::PasteOp)?;
                 i += 1;
                 continue;
             }
@@ -3429,7 +3364,7 @@ impl<'id> Preprocessor<'id> {
                         }
                     };
                     if raw_slice.is_empty() {
-                        items.try_push(alloc, SubItem::Placemaker)?;
+                        items.try_push(SubItem::Placemaker)?;
                     } else {
                         for (k, &rt) in raw_slice.iter().enumerate() {
                             let mut et = rt;
@@ -3440,27 +3375,26 @@ impl<'id> Preprocessor<'id> {
                                     et.tok.flags = et.tok.flags.without(TokenFlags::LEADING_SPACE);
                                 }
                             }
-                            et.hide = self.hides.union(alloc, et.hide, hide)?;
-                            items.try_push(alloc, SubItem::Tok(et))?;
+                            et.hide = self.hides.union(et.hide, hide)?;
+                            items.try_push(SubItem::Tok(et))?;
                         }
                     }
                 } else {
                     // Normal argument substitution: expand argument BEFORE substituting!
                     let mut expanded_arg = LinearGuard::new(
-                        UnmanagedVec::new(),
-                        move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+                        CompactVec::new(),
+                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                     );
                     match pref {
                         ParamRef::Variadic => {
-                            expanded_arg.try_extend_from_slice(alloc, va_expanded.as_slice())?;
+                            expanded_arg.try_extend_from_slice(va_expanded.as_slice())?;
                         }
                         ParamRef::Positional(idx) => {
                             let (s, l) = arg_ranges[idx];
                             expanded_arg.try_extend_from_slice(
-                                alloc,
                                 &arg_tokens[s as usize..(s + l) as usize],
                             )?;
-                            self.expand_token_list(alloc, header, &mut expanded_arg)?;
+                            self.expand_token_list(header, &mut expanded_arg)?;
                         }
                     }
                     for (k, &et_orig) in expanded_arg.as_slice().iter().enumerate() {
@@ -3472,8 +3406,8 @@ impl<'id> Preprocessor<'id> {
                                 et.tok.flags = et.tok.flags.without(TokenFlags::LEADING_SPACE);
                             }
                         }
-                        et.hide = self.hides.union(alloc, et.hide, hide)?;
-                        items.try_push(alloc, SubItem::Tok(et))?;
+                        et.hide = self.hides.union(et.hide, hide)?;
+                        items.try_push(SubItem::Tok(et))?;
                     }
                 }
                 i += 1;
@@ -3482,7 +3416,6 @@ impl<'id> Preprocessor<'id> {
 
             // Ordinary replacement token.
             items.try_push(
-                alloc,
                 SubItem::Tok(ExpToken {
                     tok: PpToken::new(t.kind, call_span, t.sym, t.flags.with(TokenFlags::EXPANDED)),
                     hide,
@@ -3501,14 +3434,14 @@ impl<'id> Preprocessor<'id> {
                         let rhs_item = items[p + 1];
                         match (out.pop(), rhs_item) {
                             (Some(lhs), SubItem::Tok(rhs)) => {
-                                let pasted = self.paste_tokens(alloc, lhs, rhs, call_span)?;
-                                out.try_push(alloc, pasted)?;
+                                let pasted = self.paste_tokens(lhs, rhs, call_span)?;
+                                out.try_push(pasted)?;
                             }
                             (Some(lhs), SubItem::Placemaker) => {
-                                out.try_push(alloc, lhs)?;
+                                out.try_push(lhs)?;
                             }
                             (None, SubItem::Tok(rhs)) => {
-                                out.try_push(alloc, rhs)?;
+                                out.try_push(rhs)?;
                             }
                             _ => {}
                         }
@@ -3522,7 +3455,7 @@ impl<'id> Preprocessor<'id> {
                     p += 1;
                 }
                 SubItem::Tok(et) => {
-                    out.try_push(alloc, et)?;
+                    out.try_push(et)?;
                     p += 1;
                 }
             }
@@ -3539,24 +3472,23 @@ impl<'id> Preprocessor<'id> {
         Ok(())
     }
 
-    fn paste_tokens<A: Allocator>(
+    fn paste_tokens(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         lhs: ExpToken,
         rhs: ExpToken,
         span: Span,
-    ) -> Result<ExpToken, PpError> {
+    ) -> Result<ExpToken, PpError> using alloc: Alloc<'_> {
         let mut joined = LinearGuard::new(
-            UnmanagedString::new(),
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            CompactString::new(),
+            move |s: CompactString| s.drop_with(alloc),
         );
-        joined.try_push_str(alloc, self.token_text(lhs.tok))?;
-        joined.try_push_str(alloc, self.token_text(rhs.tok))?;
+        joined.try_push_str(self.token_text(lhs.tok))?;
+        joined.try_push_str(self.token_text(rhs.tok))?;
         let bytes = joined.as_str().as_bytes();
         let mut lex = Lexer::new(bytes, self.dialect, self.lang);
         let rt = lex.next_token();
-        let sym = self.intern_raw_token(alloc, bytes, rt)?;
-        let hide = self.hides.intersect(alloc, lhs.hide, rhs.hide)?;
+        let sym = self.intern_raw_token(bytes, rt)?;
+        let hide = self.hides.intersect(lhs.hide, rhs.hide)?;
         let flags = lhs
             .tok
             .flags
@@ -3566,65 +3498,62 @@ impl<'id> Preprocessor<'id> {
     }
 
     /// Implements C11 §6.10.3.2 stringification (`#param`) into a `StrLit` symbol.
-    fn stringify_exp_slice<A: Allocator>(
+    fn stringify_exp_slice(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         slice: &[ExpToken],
-    ) -> Result<Sym, AllocFailure> {
+    ) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
         let mut s = LinearGuard::new(
-            UnmanagedString::new(),
-            move |buf: UnmanagedString<'id>| buf.free(alloc),
+            CompactString::new(),
+            move |buf: CompactString| buf.drop_with(alloc),
         );
-        s.try_push(alloc, '"')?;
+        s.try_push('"')?;
         for (k, et) in slice.iter().enumerate() {
             if k > 0 && et.tok.flags.contains(TokenFlags::LEADING_SPACE) {
-                s.try_push(alloc, ' ')?;
+                s.try_push(' ')?;
             }
             let text = self.token_text(et.tok);
             let escape_quotes = et.tok.kind.is_string_lit() || et.tok.kind.is_char_lit();
             for ch in text.chars() {
                 if escape_quotes && (ch == '\\' || ch == '"') {
-                    s.try_push(alloc, '\\')?;
+                    s.try_push('\\')?;
                 }
-                s.try_push(alloc, ch)?;
+                s.try_push(ch)?;
             }
         }
-        s.try_push(alloc, '"')?;
-        self.interner.intern(alloc, s.as_str().as_bytes())
+        s.try_push('"')?;
+        self.interner.intern(s.as_str().as_bytes())
     }
 
     /// Joins raw directive tokens into an unquoted message symbol (for `#error` / `#warning`).
-    fn stringify_raw_slice<A: Allocator>(
+    fn stringify_raw_slice(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         slice: &[PpToken],
-    ) -> Result<Sym, AllocFailure> {
+    ) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
         let mut s = LinearGuard::new(
-            UnmanagedString::new(),
-            move |buf: UnmanagedString<'id>| buf.free(alloc),
+            CompactString::new(),
+            move |buf: CompactString| buf.drop_with(alloc),
         );
         for (k, tok) in slice.iter().enumerate() {
             if k > 0 && tok.flags.contains(TokenFlags::LEADING_SPACE) {
-                s.try_push(alloc, ' ')?;
+                s.try_push(' ')?;
             }
-            s.try_push_str(alloc, self.token_text(*tok))?;
+            s.try_push_str(self.token_text(*tok))?;
         }
-        self.interner.intern(alloc, s.as_str().as_bytes())
+        self.interner.intern(s.as_str().as_bytes())
     }
 
-    fn extract_header_from_expanded<A: Allocator>(
+    fn extract_header_from_expanded(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
         toks: &[ExpToken],
-        out: &mut UnmanagedString<'id>,
-    ) -> Result<Option<bool>, AllocFailure> {
+        out: &mut CompactString,
+    ) -> Result<Option<bool>, AllocFailure> using alloc: Alloc<'_> {
         if toks.is_empty() {
             return Ok(None);
         }
         if toks.len() == 1 && toks[0].tok.kind == TokenKind::StrLit {
             let raw = self.token_text(toks[0].tok);
             let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("");
-            out.try_push_str(alloc, inner)?;
+            out.try_push_str(inner)?;
             return Ok(Some(false));
         }
         if toks.first().map(|t| t.tok.kind) == Some(TokenKind::Lt)
@@ -3633,9 +3562,9 @@ impl<'id> Preprocessor<'id> {
         {
             for (k, et) in toks[1..toks.len() - 1].iter().enumerate() {
                 if k > 0 && et.tok.flags.contains(TokenFlags::LEADING_SPACE) {
-                    out.try_push(alloc, ' ')?;
+                    out.try_push(' ')?;
                 }
-                out.try_push_str(alloc, self.token_text(et.tok))?;
+                out.try_push_str(self.token_text(et.tok))?;
             }
             return Ok(Some(true));
         }
@@ -3646,20 +3575,19 @@ impl<'id> Preprocessor<'id> {
     // `#if` / `#elif` 64-bit Constant Expression Evaluator
     // -----------------------------------------------------------------------------------------
 
-    fn eval_if_tokens<A: Allocator>(
+    fn eval_if_tokens(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
         hash_span: Span,
         raw_tokens: &[PpToken],
         line_start_offset: u32,
-    ) -> Result<IfEvalOutcome, PpError> {
+    ) -> Result<IfEvalOutcome, PpError> using alloc: Alloc<'_> {
         // Step 1: resolve `defined`, `__has_include`, `__has_include_next`, `__has_builtin`,
         // `__has_attribute`, `__has_feature`, `__has_extension` BEFORE general macro expansion
         // of their operands!
         let mut pre = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
         let mut i = 0usize;
         while i < raw_tokens.len() {
@@ -3682,11 +3610,9 @@ impl<'id> Preprocessor<'id> {
                     return Err(PpError::InvalidExpr { span: t.span });
                 };
                 let val_sym = self.interner.intern(
-                    alloc,
                     if self.macros.is_defined(name_sym) { b"1" } else { b"0" },
                 )?;
                 pre.try_push(
-                    alloc,
                     ExpToken {
                         tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
                         hide: HideSetId::EMPTY,
@@ -3718,33 +3644,32 @@ impl<'id> Preprocessor<'id> {
                 }
                 let inner = &raw_tokens[i + 2..j - 1];
                 let mut arg_exp = LinearGuard::new(
-                    UnmanagedVec::new(),
-                    move |v: UnmanagedVec<'id, ExpToken>| v.free(alloc),
+                    CompactVec::new(),
+                    move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                 );
                 for &at in inner {
-                    arg_exp.try_push(alloc, ExpToken { tok: at, hide: HideSetId::EMPTY })?;
+                    arg_exp.try_push(ExpToken { tok: at, hide: HideSetId::EMPTY })?;
                 }
-                self.expand_token_list(alloc, header, &mut arg_exp)?;
+                self.expand_token_list(header, &mut arg_exp)?;
                 let mut name_buf = LinearGuard::new(
-                    UnmanagedString::new(),
-                    move |s: UnmanagedString<'id>| s.free(alloc),
+                    CompactString::new(),
+                    move |s: CompactString| s.drop_with(alloc),
                 );
                 let angled = self
-                    .extract_header_from_expanded(alloc, arg_exp.as_slice(), &mut name_buf)?
+                    .extract_header_from_expanded(arg_exp.as_slice(), &mut name_buf)?
                     .ok_or(PpError::InvalidExpr { span: t.span })?;
                 let mut norm = LinearGuard::new(
-                    UnmanagedString::new(),
-                    move |s: UnmanagedString<'id>| s.free(alloc),
+                    CompactString::new(),
+                    move |s: CompactString| s.drop_with(alloc),
                 );
-                normalize_include_name(alloc, name_buf.as_str(), &mut norm)?;
+                normalize_include_name(name_buf.as_str(), &mut norm)?;
                 let key = self.include_lookup_key(norm.as_str(), angled, is_next);
                 if let Some(present) = self
                     .lookup_has_include(key)
                     .or_else(|| self.lookup_resolved_include(key).map(|_| true))
                 {
-                    let val_sym = self.interner.intern(alloc, if present { b"1" } else { b"0" })?;
+                    let val_sym = self.interner.intern(if present { b"1" } else { b"0" })?;
                     pre.try_push(
-                        alloc,
                         ExpToken {
                             tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
                             hide: HideSetId::EMPTY,
@@ -3755,7 +3680,6 @@ impl<'id> Preprocessor<'id> {
                 }
                 // Not yet probed: yield a sans-IO read and resume this exact `#if` line once answered!
                 self.prepare_include_search(
-                    alloc,
                     norm.as_str(),
                     angled,
                     is_next,
@@ -3784,9 +3708,8 @@ impl<'id> Preprocessor<'id> {
                         has_feature_or_extension(query)
                     };
                     let val_sym =
-                        self.interner.intern(alloc, if supported { b"1" } else { b"0" })?;
+                        self.interner.intern(if supported { b"1" } else { b"0" })?;
                     pre.try_push(
-                        alloc,
                         ExpToken {
                             tok: PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE),
                             hide: HideSetId::EMPTY,
@@ -3798,17 +3721,17 @@ impl<'id> Preprocessor<'id> {
                 return Err(PpError::InvalidExpr { span: t.span });
             }
 
-            pre.try_push(alloc, ExpToken { tok: t, hide: HideSetId::EMPTY })?;
+            pre.try_push(ExpToken { tok: t, hide: HideSetId::EMPTY })?;
             i += 1;
         }
 
         // Step 2: macro-expand the remaining tokens in the `#if` expression.
-        self.expand_token_list(alloc, header, &mut pre)?;
+        self.expand_token_list(header, &mut pre)?;
 
         // Step 3: resolve any `defined` produced by macro expansion (GCC/Clang compatibility).
         let mut final_toks = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PpToken>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
         let mut k = 0usize;
         while k < pre.len() {
@@ -3830,14 +3753,13 @@ impl<'id> Preprocessor<'id> {
                     return Err(PpError::InvalidExpr { span: t.span });
                 };
                 let val_sym = self.interner.intern(
-                    alloc,
                     if self.macros.is_defined(name_sym) { b"1" } else { b"0" },
                 )?;
-                final_toks.try_push(alloc, PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE))?;
+                final_toks.try_push(PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE))?;
                 k = next_k;
                 continue;
             }
-            final_toks.try_push(alloc, t)?;
+            final_toks.try_push(t)?;
             k += 1;
         }
 
@@ -3859,72 +3781,68 @@ impl<'id> Preprocessor<'id> {
         Ok(IfEvalOutcome::Value(val))
     }
 
-    fn materialize_raw_token<A: Allocator>(
+    fn materialize_raw_token(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         header: HeaderId,
         rt: RawToken,
-    ) -> Result<PpToken, PpError> {
+    ) -> Result<PpToken, PpError> using alloc: Alloc<'_> {
         let span = self.sources.map_span(header, rt.start, rt.end());
         let sym = if rt.kind.punct_str().is_some() {
             Sym::NONE
         } else {
             let mut copy = LinearGuard::new(
-                UnmanagedVec::new(),
-                move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+                CompactVec::new(),
+                move |v: CompactVec<u8>| v.drop_with(alloc),
             );
             {
                 let sf = self.sources.get(header).expect("header exists");
-                copy.try_extend_from_slice(alloc, rt.bytes(sf.spliced_bytes()))?;
+                copy.try_extend_from_slice(rt.bytes(sf.spliced_bytes()))?;
             }
-            self.interner.intern(alloc, copy.as_slice())?
+            self.interner.intern(copy.as_slice())?
         };
         Ok(PpToken::new(rt.kind, span, sym, rt.flags))
     }
 
-    fn intern_raw_token<A: Allocator>(
+    fn intern_raw_token(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         src: &[u8],
         rt: RawToken,
-    ) -> Result<Sym, AllocFailure> {
+    ) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
         if rt.kind.punct_str().is_some() {
             Ok(Sym::NONE)
         } else {
-            self.interner.intern(alloc, rt.bytes(src))
+            self.interner.intern(rt.bytes(src))
         }
     }
 
     /// Releases every buffer owned by this preprocessor back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
-        while let Some(frame) = self.frames.pop() {
-            frame.free(alloc);
-        }
-        self.frames.free(alloc);
-        self.cond_stack.free(alloc);
-        self.pack_stack.free(alloc);
-        self.pack_events.free(alloc);
-        self.pragma_once.free(alloc);
-        self.include_guards.free(alloc);
-        self.resolved_includes.free(alloc);
-        self.has_include_cache.free(alloc);
-        self.pending.free(alloc);
-        self.output.free(alloc);
-        self.warnings.free(alloc);
-        self.root_headers.free(alloc);
-        self.include_dirs.free(alloc);
-        self.hides.free(alloc);
-        self.macros.free(alloc);
-        self.interner.free(alloc);
-        self.sources.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.frames.drop_with_alloc_elems(alloc);
+        self.cond_stack.free();
+        self.pack_stack.free();
+        self.pack_events.free();
+        self.pragma_once.free();
+        self.include_guards.free();
+        self.resolved_includes.free();
+        self.has_include_cache.free();
+        self.pending.free();
+        self.output.free();
+        self.warnings.free();
+        self.root_headers.free();
+        self.include_dirs.free();
+        self.hides.free();
+        self.macros.free();
+        self.interner.free();
+        self.sources.free();
     }
 }
 
-impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for Preprocessor<'id> {
+impl<'a> DropWith<Alloc<'a>> for Preprocessor {
     #[inline]
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
@@ -3976,15 +3894,15 @@ enum IfEvalOutcome {
 }
 
 /// Depth-bounded (`<= MAX_EXPR_DEPTH`) 64-bit C11/C23 `#if` constant-expression evaluator.
-struct ExprEval<'a, 'id> {
-    pp: &'a Preprocessor<'id>,
+struct ExprEval<'a> {
+    pp: &'a Preprocessor,
     toks: &'a [PpToken],
     pos: usize,
     depth: usize,
     fallback_span: Span,
 }
 
-impl<'a, 'id> ExprEval<'a, 'id> {
+impl<'a> ExprEval<'a> {
     #[inline]
     fn peek(&self) -> Option<PpToken> {
         self.toks.get(self.pos).copied()
@@ -4291,11 +4209,10 @@ impl<'src> OffsetLexer<'src> {
 
 /// Normalizes an `#include` path's `./` segments and duplicate `/` while strictly refusing
 /// absolute paths, `\` separators, NUL bytes, or `..` escapes above root (validates as `RelPath`).
-fn normalize_include_name<'id, A: Allocator>(
-    alloc: &BrandedAlloc<'id, A>,
+fn normalize_include_name(
     raw: &str,
-    out: &mut UnmanagedString<'id>,
-) -> Result<(), PpError> {
+    out: &mut CompactString,
+) -> Result<(), PpError> using alloc: Alloc<'_> {
     if raw.is_empty() {
         return Err(PpError::Path(PlaceError::Empty));
     }
@@ -4307,8 +4224,8 @@ fn normalize_include_name<'id, A: Allocator>(
     }
 
     let mut segs = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, (u32, u32)>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<(u32, u32)>| v.drop_with(alloc),
     );
     let mut offset = 0usize;
     for part in raw.split('/') {
@@ -4323,7 +4240,7 @@ fn normalize_include_name<'id, A: Allocator>(
                 }
             }
             _ => {
-                segs.try_push(alloc, (start, len))?;
+                segs.try_push((start, len))?;
             }
         }
     }
@@ -4332,11 +4249,11 @@ fn normalize_include_name<'id, A: Allocator>(
     }
     for (k, &(start, len)) in segs.as_slice().iter().enumerate() {
         if k > 0 {
-            out.try_push(alloc, '/')?;
+            out.try_push('/')?;
         }
         let s = start as usize;
         let e = s + len as usize;
-        out.try_push_str(alloc, &raw[s..e])?;
+        out.try_push_str(&raw[s..e])?;
     }
     let _ = RelPath::new(out.as_str())?;
     Ok(())

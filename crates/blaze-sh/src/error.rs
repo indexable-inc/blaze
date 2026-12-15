@@ -2,8 +2,10 @@
 
 use core::fmt;
 
-use blaze_own::{AString, Alloc};
+use blaze_own::Alloc;
+use blaze_own::cap::String;
 
+use crate::Scoped;
 use crate::span::{Span, line_col};
 
 /// Category of a shell error, used for structured rendering and `try { } catch {|e| }`.
@@ -54,23 +56,34 @@ impl ErrorKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellError<'a> {
     pub kind: ErrorKind,
-    pub message: AString<'a>,
+    pub message: Scoped<'a, String>,
     pub span: Span,
-    pub help: Option<AString<'a>>,
+    pub help: Option<Scoped<'a, String>>,
 }
 
 impl<'a> ShellError<'a> {
     pub fn new(kind: ErrorKind, span: Span, message: &str, alloc: Alloc<'a>) -> ShellError<'a> {
         ShellError {
             kind,
-            message: AString::from_str_in(message, alloc),
+            message: Scoped::new(with alloc = alloc { String::from_str(message) }, alloc),
             span,
             help: None,
         }
     }
 
+    pub(crate) fn formatted(
+        kind: ErrorKind,
+        span: Span,
+        args: fmt::Arguments<'_>,
+        alloc: Alloc<'a>,
+    ) -> Self {
+        let mut message = Scoped::new(String::new(), alloc);
+        fmt::write(&mut message, args).expect("formatting a shell diagnostic failed");
+        Self { kind, message, span, help: None }
+    }
+
     pub fn with_help(mut self, help: &str, alloc: Alloc<'a>) -> ShellError<'a> {
-        self.help = Some(AString::from_str_in(help, alloc));
+        self.help = Some(Scoped::new(with alloc = alloc { String::from_str(help) }, alloc));
         self
     }
 

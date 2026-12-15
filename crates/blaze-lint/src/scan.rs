@@ -5,8 +5,26 @@
 //! `#![no_std]`, `#![forbid(unsafe_code)]`, explicit allocator only.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use bstd::int::Int as _;
+
+use crate::LintOutput;
+
+/// The hit offsets and their referenced bytes share one lifetime and allocator.
+#[blaze::linear]
+pub struct ScanColumns<T> {
+    pub hits: Vec<T>,
+    pub data: Vec<u8>,
+}
+
+impl<'a, T: Copy> DropWith<Alloc<'a>> for ScanColumns<T> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { hits, data } = self;
+        hits.drop_with(alloc);
+        data.drop_with(alloc);
+    }
+}
 
 /// Pure-syntax scanner for `core::fmt` usage outside `crates/blaze-text/src/adapt*`
 /// (replaces the standalone tokenizer formerly in `scripts/src/bin/fmts.rs`).
@@ -258,16 +276,16 @@ pub mod core_fmt {
     }
 
     /// Scans `text` for all `core::fmt` sites (test code included; callers filter test lines).
-    pub fn scan<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, CoreFmtHit> {
+    pub fn scan<'a>(text: &str, alloc: Alloc<'a>) -> LintOutput<'a, Vec<CoreFmtHit>> {
         with alloc = alloc {
-            let mut out = AVec::new_in(alloc);
-            scan_into(text, &mut out);
-            out.sort_unstable();
+            let mut out = LintOutput::keep(Vec::new(), alloc);
+            scan_into(text, out.columns_mut());
+            out.columns_mut().sort_unstable();
             out
         }
     }
 
-    fn scan_into(text: &str, out: &mut AVec<'_, CoreFmtHit>) using alloc: Alloc<'_> {
+    fn scan_into(text: &str, out: &mut Vec<CoreFmtHit>) using alloc: Alloc<'_> {
         let toks = lex(text);
         let slice = toks.as_slice();
         let mut members = Vec::<usize>::new();
@@ -365,7 +383,7 @@ pub mod core_fmt {
 pub mod magic {
     use super::*;
 
-    /// One decoded magic literal site inside a file, indexing into [`MagicOut::data`].
+    /// One decoded magic literal site inside a file, indexing into [`ScanColumns::data`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct MagicHit {
         pub byte: usize,
@@ -374,10 +392,7 @@ pub mod magic {
     }
 
     /// Flat arena-allocated magic hits for one file.
-    pub struct MagicOut<'a> {
-        pub hits: AVec<'a, MagicHit>,
-        pub data: AVec<'a, u8>,
-    }
+    pub type MagicOut<'a> = LintOutput<'a, ScanColumns<MagicHit>>;
 
     impl MagicOut<'_> {
         #[inline]
@@ -422,7 +437,7 @@ pub mod magic {
         }
     }
 
-    fn decode_byte_str_into(raw: &str, kind: ByteStrKind, out: &mut AVec<'_, u8>) -> Option<(usize, usize)> {
+    fn decode_byte_str_into(raw: &str, kind: ByteStrKind, out: &mut Vec<u8>) -> Option<(usize, usize)> using alloc: Alloc<'_> {
         let start = out.len();
         match kind {
             ByteStrKind::RawByteStr(hashes) => {
@@ -577,9 +592,9 @@ pub mod magic {
         byte: usize,
         start: usize,
         end: usize,
-        hits: &mut AVec<'_, MagicHit>,
-        data: &mut AVec<'_, u8>,
-    ) {
+        hits: &mut Vec<MagicHit>,
+        data: &mut Vec<u8>,
+    ) using alloc: Alloc<'_> {
         let dup = {
             let d = data.as_slice();
             let candidate = d.get(start..end).unwrap_or(&[]);
@@ -596,13 +611,13 @@ pub mod magic {
     /// string literals (`len >= 4`), deduplicated per file by exact byte content.
     pub fn scan<'a>(text: &str, alloc: Alloc<'a>) -> MagicOut<'a> {
         with alloc = alloc {
-            let mut out = MagicOut { hits: AVec::new_in(alloc), data: AVec::new_in(alloc) };
-            scan_into(text, &mut out);
+            let mut out = LintOutput::keep(ScanColumns { hits: Vec::new(), data: Vec::new() }, alloc);
+            scan_into(text, out.columns_mut());
             out
         }
     }
 
-    fn scan_into(text: &str, out: &mut MagicOut<'_>) using alloc: Alloc<'_> {
+    fn scan_into(text: &str, out: &mut ScanColumns<MagicHit>) using alloc: Alloc<'_> {
         let mut toks = Vec::<Tok>::new();
         let mut offset = 0usize;
         for raw in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
@@ -645,7 +660,7 @@ pub mod magic {
         }
 
         let slice = toks.as_slice();
-        let MagicOut { hits, data } = out;
+        let ScanColumns { hits, data } = out;
         let mut i = 0usize;
         while let Some(&tok) = slice.get(i) {
             let s = tok_text(text, tok);
@@ -746,10 +761,7 @@ pub mod vocab {
         pub text_end: usize,
     }
 
-    pub struct VocabOut<'a> {
-        pub hits: AVec<'a, VocabHit>,
-        pub data: AVec<'a, u8>,
-    }
+    pub type VocabOut<'a> = LintOutput<'a, ScanColumns<VocabHit>>;
 
     impl VocabOut<'_> {
         #[inline]
@@ -850,13 +862,13 @@ pub mod vocab {
     /// Scans `text` for closed-vocabulary string literals outside attributes and `extern "..."`.
     pub fn scan<'a>(text: &str, alloc: Alloc<'a>) -> VocabOut<'a> {
         with alloc = alloc {
-            let mut out = VocabOut { hits: AVec::new_in(alloc), data: AVec::new_in(alloc) };
-            scan_into(text, &mut out);
+            let mut out = LintOutput::keep(ScanColumns { hits: Vec::new(), data: Vec::new() }, alloc);
+            scan_into(text, out.columns_mut());
             out
         }
     }
 
-    fn scan_into(text: &str, out: &mut VocabOut<'_>) using alloc: Alloc<'_> {
+    fn scan_into(text: &str, out: &mut ScanColumns<VocabHit>) using alloc: Alloc<'_> {
         #[derive(Clone, Copy)]
         struct Tok {
             kind: TokenKind,
@@ -896,7 +908,7 @@ pub mod vocab {
         }
 
         let slice = toks.as_slice();
-        let VocabOut { hits, data } = out;
+        let ScanColumns { hits, data } = out;
         let mut i = 0usize;
         while let Some(&tok) = slice.get(i) {
             if tok.kind == TokenKind::Pound {

@@ -9,7 +9,8 @@
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 
-use blaze_own::{AVec, Alloc, AllocFailure};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
+use blaze_sh::Scoped;
 use blaze_text::{Put, Quoted, Show, Writes};
 
 /// One absolute SVG path segment (user coordinates, y down).
@@ -23,17 +24,31 @@ pub enum Seg {
 }
 
 /// One painted vector layer of an SVG icon.
-pub struct Layer<'a> {
-    pub segs: AVec<'a, Seg>,
+pub struct Layer {
+    pub segs: cap::Vec<Seg>,
     pub fill: Option<[f32; 4]>,
     pub even_odd: bool,
     pub stroke: Option<([f32; 4], f64)>,
 }
 
 /// Parsed multi-layer vector icon with its SVG viewBox.
-pub struct SvgArt<'a> {
+pub struct SvgArt {
     pub view: [f64; 4],
-    pub layers: AVec<'a, Layer<'a>>,
+    pub layers: cap::Vec<Layer>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Layer {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.segs.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for SvgArt {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.layers.drop_with_alloc_elems(alloc);
+    }
 }
 
 /// Why an SVG did not parse, naming the element, attribute or byte offset. `'s` is the SVG
@@ -115,7 +130,7 @@ impl Show for SvgError<'_> {
 }
 
 /// `try_push` with the refusal as an [`SvgError`].
-fn push<T>(into: &mut AVec<'_, T>, value: T) -> Result<(), SvgError<'static>> {
+fn push(into: &mut cap::Vec<Seg>, value: Seg) -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
     into.try_push(value).map_err(|refused| SvgError::Alloc(refused.why))
 }
 
@@ -271,8 +286,9 @@ pub const SVG_SOURCES: &[(&str, &str)] = intellij_dark![
 /// Parse the vendored SVG icon called `name` into `alloc`; `None` when no icon has that name.
 /// Each call parses (no process-wide table): the atlas parses an icon once, when it first
 /// rasterizes it, and keeps only the pixels.
-pub fn parse_vendored_svg<'a>(name: &str, alloc: Alloc<'a>) -> Option<Result<SvgArt<'a>, SvgError<'static>>> {
-    SVG_SOURCES.iter().find(|(k, _)| *k == name).map(|&(_, svg)| parse_svg(svg, alloc))
+pub fn parse_vendored_svg<'a>(name: &str, alloc: Alloc<'a>) -> Option<Result<Scoped<'a, SvgArt>, SvgError<'static>>> {
+    let &(_, svg) = SVG_SOURCES.iter().find(|(k, _)| *k == name)?;
+    with alloc = alloc { Some(parse_svg(svg)) }
 }
 
 /// Map a file or folder name + optional `ls` type (`"dir"`, `"file"`, `"symlink"`) to its
@@ -484,10 +500,10 @@ const KAPPA: f64 = 0.552_284_749_830_793_4;
 /// Parse the SVG subset these icons are written in (`<svg viewBox>`, `<path>`, `<rect>`,
 /// `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, fills, strokes, opacities)
 /// into `alloc`. Other elements are skipped; a malformed one is an [`SvgError`] naming it.
-pub fn parse_svg<'s, 'a>(svg: &'s str, alloc: Alloc<'a>) -> Result<SvgArt<'a>, SvgError<'s>> {
+pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s>> using alloc: Alloc<'a> {
     let mut view = None;
     let mut root_fill = Some([0.0, 0.0, 0.0, 1.0]);
-    let mut layers = AVec::new_in(alloc);
+    let mut layers = LinearGuard::new(cap::Vec::<Layer>::new(), |layers| layers.drop_with_alloc_elems(alloc));
     let mut rest = svg;
     while let Some(at) = rest.find('<') {
         rest = &rest[at..];
@@ -558,7 +574,7 @@ pub fn parse_svg<'s, 'a>(svg: &'s str, alloc: Alloc<'a>) -> Result<SvgArt<'a>, S
             }
             continue;
         }
-        let mut segs = AVec::new_in(alloc);
+        let mut segs = LinearGuard::new(cap::Vec::<Seg>::new(), |segs| segs.drop_with(alloc));
         match name {
             "path" => parse_path_d(attr("d")?.ok_or(SvgError::PathWithoutD)?, &mut segs)?,
             "rect" => {
@@ -612,9 +628,15 @@ pub fn parse_svg<'s, 'a>(svg: &'s str, alloc: Alloc<'a>) -> Result<SvgArt<'a>, S
         let width = attr("stroke-width")?.map(|_| num("stroke-width")).transpose()?.unwrap_or(1.0);
         let even_odd = matches!(attr("fill-rule")?, Some("evenodd"));
         let stroke = faded(stroke, "stroke-opacity")?.filter(|_| width > 0.0).map(|c| (c, width));
-        push(&mut layers, Layer { segs, fill: faded(fill, "fill-opacity")?, even_odd, stroke })?;
+        let fill = faded(fill, "fill-opacity")?;
+        let layer = Layer { segs: LinearGuard::dismiss(segs), fill, even_odd, stroke };
+        if let Err(refused) = layers.try_push(layer) {
+            refused.value.drop_with(alloc);
+            return Err(SvgError::Alloc(refused.why));
+        }
     }
-    Ok(SvgArt { view: view.ok_or(SvgError::NoSvg)?, layers })
+    let view = view.ok_or(SvgError::NoSvg)?;
+    Ok(Scoped::new(SvgArt { view, layers: LinearGuard::dismiss(layers) }, alloc))
 }
 
 /// The attribute name `k` as the tag's own text spells it (so an error borrows only the SVG).
@@ -699,7 +721,8 @@ fn parse_color<'s>(v: &'s str) -> Result<Option<[f32; 4]>, SvgError<'s>> {
     }))
 }
 
-fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut AVec<'_, Seg>) -> Result<(), SvgError<'static>> {
+fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>)
+    -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
     let (rx, ry) = (rx.clamp(0.0, w * 0.5), ry.clamp(0.0, h * 0.5));
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let (r, b) = (x + w, y + h);
@@ -722,7 +745,8 @@ fn rect_segs([x, y, w, h]: [f64; 4], [rx, ry]: [f64; 2], out: &mut AVec<'_, Seg>
     out.try_extend_from_slice(&rounded).map_err(SvgError::Alloc)
 }
 
-fn ellipse_segs([cx, cy]: [f64; 2], [rx, ry]: [f64; 2], out: &mut AVec<'_, Seg>) -> Result<(), SvgError<'static>> {
+fn ellipse_segs([cx, cy]: [f64; 2], [rx, ry]: [f64; 2], out: &mut cap::Vec<Seg>)
+    -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
     let (kx, ky) = (rx * KAPPA, ry * KAPPA);
     let ellipse = [
         Seg::Move([cx + rx, cy]),
@@ -803,7 +827,7 @@ impl PathLex<'_> {
 }
 
 /// Path data `d` as absolute segments, pushed onto `out`.
-fn parse_path_d(d: &str, out: &mut AVec<'_, Seg>) -> Result<(), SvgError<'static>> {
+fn parse_path_d(d: &str, out: &mut cap::Vec<Seg>) -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
     let mut lx = PathLex { s: d.as_bytes(), i: 0 };
     if d.trim().is_empty() {
         return Ok(());
@@ -901,8 +925,8 @@ fn arc_cubics(
     rot_deg: f64,
     [large, sweep]: [bool; 2],
     b: [f64; 2],
-    out: &mut AVec<'_, Seg>,
-) -> Result<(), SvgError<'static>> {
+    out: &mut cap::Vec<Seg>,
+) -> Result<(), SvgError<'static>> using alloc: Alloc<'_> {
     let (mut rx, mut ry) = (r[0].abs(), r[1].abs());
     if a == b {
         return Ok(());
@@ -1107,11 +1131,17 @@ impl IconAtlas {
             return cached;
         }
         let rgba = match &sym.source {
-            // A symbol's SVG that does not parse draws nothing here; it is refused, with its
-            // `SvgError`, where the Terminal API registers it (term_server, not yet: listed).
-            crate::term_server::SymbolSourceSnapshot::Svg { markup, monochrome } => parse_svg(markup, self.alloc)
-                .ok()
-                .and_then(|art| rasterize_svg_art_rgba(&art, w_px, h_px, *monochrome)),
+            // Report an invalid symbol once per cached revision and size.
+            crate::term_server::SymbolSourceSnapshot::Svg { markup, monochrome } => {
+                let parsed = with alloc = self.alloc { parse_svg(markup) };
+                match parsed {
+                    Ok(art) => rasterize_svg_art_rgba(&art, w_px, h_px, *monochrome),
+                    Err(e) => {
+                        eprintln!("blaze-shell: SVG symbol `{}` failed to parse: {}", sym.name, blaze_text::Shown(e));
+                        None
+                    }
+                }
+            }
             crate::term_server::SymbolSourceSnapshot::FontGlyph {
                 font_name,
                 font_data,
@@ -1197,7 +1227,7 @@ impl IconAtlas {
 /// preserving layer alpha so Metal's `GlyphInst.color` tints it on the GPU.
 #[cfg(target_os = "macos")]
 fn rasterize_svg_art_rgba(
-    art: &SvgArt<'_>,
+    art: &SvgArt,
     w_px: usize,
     h_px: usize,
     monochrome: bool,
@@ -1237,10 +1267,10 @@ fn rasterize_svg_art_rgba(
                 ink.map(f64::from)
             }
         };
-        for layer in &art.layers {
+        for layer in art.layers.iter() {
             let emit_path = |ctx: &CGContext| {
                 CGContext::begin_path(Some(ctx));
-                for seg in &layer.segs {
+                for seg in layer.segs.iter() {
                     match *seg {
                         Seg::Move(p) => {
                             let (x, y) = map(p);
@@ -1309,10 +1339,33 @@ mod tests {
     use super::*;
 
     fn refused(svg: &str) -> SvgError<'_> {
-        match parse_svg(svg, blaze_own::testing::heap().alloc()) {
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let parsed = with alloc = erased.handle() { parse_svg(svg) };
+        let error = match parsed {
             Ok(_) => panic!("parsed, wanted a refusal: {svg}"),
             Err(e) => e,
-        }
+        };
+        counting.check().expect("malformed SVG left live allocations");
+        error
+    }
+
+    #[test]
+    fn layer_and_segment_allocation_failures_release_partial_art() {
+        let svg = r#"<svg viewBox="0 0 16 16"><path d="M1 1 L2 2"/><circle r="3"/></svg>"#;
+        let events = blaze_own::testing::every_failure(&blaze_own::testing::heap().alloc(), |allocator| {
+            let erased = blaze_own::Erased::new(allocator);
+            let parsed = with alloc = erased.handle() { parse_svg(svg) };
+            match parsed {
+                Ok(art) => {
+                    assert_eq!(art.layers.len(), 2);
+                    Ok(())
+                }
+                Err(SvgError::Alloc(why)) => Err(why),
+                Err(error) => panic!("{}", blaze_text::Shown(error)),
+            }
+        }).expect("SVG allocation failure must release all layers and segments");
+        assert!(events >= 3);
     }
 
     #[test]
@@ -1327,7 +1380,10 @@ mod tests {
             refused(r#"<svg viewBox="0 0 16 16"><rect width="w"/>"#)
                 == SvgError::NotANumber { tag: "rect", attr: "width", value: "w" }
         );
-        assert!(refused(r#"<svg viewBox="0 0 16 16" fill="#12">"#) == SvgError::UnsupportedColor { color: "#12" });
+        assert!(
+            refused(r##"<svg viewBox="0 0 16 16"><line/><circle r="3" fill="#12"/>"##)
+                == SvgError::UnsupportedColor { color: "#12" }
+        );
         assert!(refused(r#"<svg viewBox="0 0 16 16"><rect x=1/>"#) == SvgError::AttrUnquoted { name: "x" });
         assert!(refused("<!-- open") == SvgError::Unclosed { open: "<!--" });
         assert!(refused(r#"<svg viewBox="0 0 16 16"><path"#) == SvgError::UnclosedTag);
@@ -1350,7 +1406,8 @@ mod tests {
     fn arcs_and_shapes_become_segments() {
         let alloc = blaze_own::testing::heap().alloc();
         let svg = r#"<svg viewBox="0 0 16 16"><path d="M2 8 A6 6 0 1 1 14 8 Z"/><circle cx="8" cy="8" r="2"/></svg>"#;
-        let art = match parse_svg(svg, alloc) {
+        let parsed = with alloc = alloc { parse_svg(svg) };
+        let art = match parsed {
             Ok(art) => art,
             Err(e) => panic!("{}", blaze_text::Shown(e)),
         };

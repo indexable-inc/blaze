@@ -16,8 +16,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blaze_own::{AString, Alloc};
-use blaze_sh::RustEvalResult;
+use blaze_own::Alloc;
+use blaze_own::cap::String as CapString;
+use blaze_sh::{RustEvalResult, Scoped};
 
 /// Sentinel prefix emitted on stdout by synthesized Rust cells carrying structured JSON output.
 pub const CELL_JSON_SENTINEL: &str = "__BLAZE_CELL_JSON__:";
@@ -214,13 +215,12 @@ pub fn eval_rust_cell<'a>(
     input_json: &str,
     cwd: &str,
     path_env: Option<&str>,
-    alloc: Alloc<'a>,
-) -> RustEvalResult<'a> {
+) -> RustEvalResult<'a> using alloc: Alloc<'a> {
     let failure = |message: &str| RustEvalResult {
         ok: false,
         output_json: None,
-        stdout: AString::new_in(alloc),
-        stderr: AString::from_str_in(message, alloc),
+        stdout: Scoped::new(CapString::new(), alloc),
+        stderr: Scoped::new(CapString::from_str(message), alloc),
         compile_ms: 0,
         run_ms: 0,
     };
@@ -302,8 +302,8 @@ pub fn eval_rust_cell<'a>(
             return RustEvalResult {
                 ok: false,
                 output_json: None,
-                stdout: AString::from_str_in(&String::from_utf8_lossy(&raw_out), alloc),
-                stderr: AString::from_str_in(timeout_msg, alloc),
+                stdout: Scoped::new(CapString::from_str(&String::from_utf8_lossy(&raw_out)), alloc),
+                stderr: Scoped::new(CapString::from_str(timeout_msg), alloc),
                 compile_ms: elapsed_ms,
                 run_ms: 0,
             };
@@ -314,11 +314,11 @@ pub fn eval_rust_cell<'a>(
     let stderr_full = String::from_utf8_lossy(&raw_err);
 
     // Extract the final `__BLAZE_CELL_JSON__:` sentinel line from stdout.
-    let mut user_stdout = String::new();
-    let mut output_json: Option<AString<'a>> = None;
+    let mut user_stdout = Scoped::new(CapString::new(), alloc);
+    let mut output_json = None;
     for line in stdout_full.lines() {
         if let Some(json_part) = line.strip_prefix(CELL_JSON_SENTINEL) {
-            output_json = Some(AString::from_str_in(json_part.trim(), alloc));
+            output_json = Some(json_part.trim());
         } else {
             if !user_stdout.is_empty() {
                 user_stdout.push('\n');
@@ -329,9 +329,9 @@ pub fn eval_rust_cell<'a>(
 
     RustEvalResult {
         ok: status.success(),
-        output_json,
-        stdout: AString::from_str_in(&user_stdout, alloc),
-        stderr: AString::from_str_in(stderr_full.trim_end(), alloc),
+        output_json: output_json.map(|json| Scoped::new(CapString::from_str(json), alloc)),
+        stdout: user_stdout,
+        stderr: Scoped::new(CapString::from_str(stderr_full.trim_end()), alloc),
         compile_ms: elapsed_ms,
         run_ms: 0,
     }

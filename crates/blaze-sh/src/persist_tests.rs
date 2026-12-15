@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use crate::persist::{PMap, PVec};
@@ -119,13 +120,18 @@ fn check_pmap_model(tape: &Tape, plant: PersistPlant) -> Result<(), Broken<Persi
                     }));
                 }
             }
-            let mut entries = blaze_own::AVec::new_in(alloc);
-            maps[bi].collect_entries(&mut entries);
-            if entries.len() != models[bi].len() {
+            let got = with alloc = alloc {
+                let mut entries = Vec::new();
+                maps[bi].collect_entries(&mut entries);
+                let count = entries.len();
+                entries.free();
+                count
+            };
+            if got != models[bi].len() {
                 return Err(Broken::Oracle(PersistBroken::MapLen {
                     branch: bi,
                     want: models[bi].len(),
-                    got: entries.len(),
+                    got,
                 }));
             }
         }

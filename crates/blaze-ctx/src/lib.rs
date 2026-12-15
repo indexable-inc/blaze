@@ -27,6 +27,83 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+use core::borrow::Borrow;
+use core::cmp::Ordering;
+use core::fmt;
+use core::ops::{Deref, DerefMut};
+
+use blaze_own::Alloc;
+use blaze_own::cap::String;
+use blaze_tool_rt::guarded::{Guarded, format_scratch, guard};
+
+/// Index text can move independently through maps, vectors and fallible decoders.
+/// Keep its teardown attached so replacing a key or dropping a partial record
+/// releases each buffer through its original allocator.
+#[derive(PartialEq, Eq)]
+pub struct Text<'a>(Guarded<'a, String>);
+
+impl<'a> Text<'a> {
+    pub fn new() -> Self using alloc: Alloc<'a> {
+        Self(guard(String::new(), alloc))
+    }
+
+    pub fn from_str(text: &str) -> Self using alloc: Alloc<'a> {
+        Self(guard(String::from_str(text), alloc))
+    }
+
+    pub fn formatted(args: fmt::Arguments<'_>) -> Self using alloc: Alloc<'a> {
+        Self(format_scratch(alloc, args))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.0.as_str()
+    }
+}
+
+impl Deref for Text<'_> {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.0.0
+    }
+}
+
+impl DerefMut for Text<'_> {
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.0.0
+    }
+}
+
+impl Borrow<str> for Text<'_> {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Ord for Text<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for Text<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
 pub mod embed;
 pub mod format;
 pub mod graph;

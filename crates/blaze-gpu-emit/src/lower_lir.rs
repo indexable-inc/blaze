@@ -14,7 +14,8 @@ use blaze_lir::func::{Block, BlockKind, Conv, Func, Value};
 use blaze_lir::op::Op;
 use blaze_lir::ty::Ty;
 use blaze_lir::verify::{VerifyError, verify_in};
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
 use crate::gpu::{
@@ -170,13 +171,12 @@ struct LowerFrame {
 }
 
 /// Lowers function `func_idx` of verified `module` into a verified CPU [`blaze_lir::Func`].
-pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
-    module: &AirGpuModule<'id>,
+pub fn lower_func_to_lir<B: Allocator + Copy>(
+    module: &AirGpuModule,
     verified: &VerifiedGpuAir,
     func_idx: usize,
-    branded: &BrandedAlloc<'id, A>,
     lir_alloc: B,
-) -> Result<Func<B>, LowerLirError> {
+) -> Result<Func<B>, LowerLirError> using alloc: Alloc<'_> {
     if !verified.matches_module(module) {
         return Err(LowerLirError::ProofMismatch);
     }
@@ -228,9 +228,8 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
 
-    let mut val_map =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, Value>| v.free(branded));
-    val_map.resize(branded, module.val_count(), Value(u32::MAX));
+    let mut val_map = LinearGuard::new(CompactVec::<Value>::new(), |v| v.drop_with(alloc));
+    val_map.resize(module.val_count(), Value(u32::MAX));
 
     for &p in root_params {
         if let Some(lty) = module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten() {
@@ -239,10 +238,8 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
         }
     }
 
-    let mut stack =
-        LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'id, LowerFrame>| v.free(branded));
-    stack
-        .push(branded, LowerFrame { region: root, next_node: 0, finish: RegionFinish::FuncReturn });
+    let mut stack = LinearGuard::new(CompactVec::<LowerFrame>::new(), |v| v.drop_with(alloc));
+    stack.push(LowerFrame { region: root, next_node: 0, finish: RegionFinish::FuncReturn });
 
     while let Some(top) = stack.as_mut_slice().last_mut() {
         let rid = top.region;
@@ -278,7 +275,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
                     stack.push(
-                        branded,
                         LowerFrame {
                             region: then_region,
                             next_node: 0,
@@ -319,7 +315,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         b.begin(default_bb);
                         bind_region_inputs(module, default_region, inputs, val_map.as_mut_slice())?;
                         stack.push(
-                            branded,
                             LowerFrame {
                                 region: default_region,
                                 next_node: 0,
@@ -338,7 +333,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                             val_map.as_mut_slice(),
                         )?;
                         stack.push(
-                            branded,
                             LowerFrame {
                                 region: arm_slice[0].region,
                                 next_node: 0,
@@ -432,7 +426,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
                     stack.push(
-                        branded,
                         LowerFrame {
                             region: body_region,
                             next_node: 0,
@@ -499,7 +492,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
                     stack.push(
-                        branded,
                         LowerFrame {
                             region: cond_region,
                             next_node: 0,
@@ -526,7 +518,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         return Err(LowerLirError::LimitExceeded { what: "region nesting" });
                     }
                     stack.push(
-                        branded,
                         LowerFrame {
                             region: body_region,
                             next_node: 0,
@@ -630,7 +621,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                     b.begin(else_bb);
                     bind_region_inputs(module, else_region, inputs, val_map.as_mut_slice())?;
                     stack.push(
-                        branded,
                         LowerFrame {
                             region: else_region,
                             next_node: 0,
@@ -687,7 +677,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         b.begin(arm_bb);
                         bind_region_inputs(module, arm.region, inputs, val_map.as_mut_slice())?;
                         stack.push(
-                            branded,
                             LowerFrame {
                                 region: arm.region,
                                 next_node: 0,
@@ -707,7 +696,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         b.begin(default_bb);
                         bind_region_inputs(module, default_region, inputs, val_map.as_mut_slice())?;
                         stack.push(
-                            branded,
                             LowerFrame {
                                 region: default_region,
                                 next_node: 0,
@@ -775,7 +763,6 @@ pub fn lower_func_to_lir<'id, A: Allocator, B: Allocator + Copy>(
                         }
                     }
                     stack.push(
-                        branded,
                         LowerFrame {
                             region: body_region,
                             next_node: 0,
@@ -843,7 +830,7 @@ fn lookup_val(val_map: &[Value], v: ValId) -> Result<Value, LowerLirError> {
 }
 
 fn bind_region_inputs(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     region: RegionId,
     inputs: crate::gpu::RangeU32,
     val_map: &mut [Value],
@@ -860,7 +847,7 @@ fn bind_region_inputs(
 }
 
 fn collect_non_state_vals(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     vals: &[ValId],
     val_map: &[Value],
     out: &mut [Value],
@@ -879,7 +866,7 @@ fn collect_non_state_vals(
 }
 
 fn lower_fused_pipeline<A: Allocator + Copy>(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     b: &mut Builder<A, Full>,
     val_map: &mut [Value],
     source_buf: ValId,
@@ -1055,7 +1042,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
 }
 
 fn lower_pure_inline_region<A: Allocator + Copy>(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     b: &mut Builder<A, Full>,
     val_map: &mut [Value],
     region: RegionId,
@@ -1118,7 +1105,7 @@ fn emit_monoid_combine<A: Allocator + Copy>(
 }
 
 fn lower_simple_node<A: Allocator + Copy>(
-    module: &AirGpuModule<'_>,
+    module: &AirGpuModule,
     b: &mut Builder<A, Full>,
     val_map: &mut [Value],
     kind: NodeKind,

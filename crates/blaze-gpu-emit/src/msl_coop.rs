@@ -6,10 +6,10 @@
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero stored allocators.
 
-use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 /// Compiler language-standard flag for Apple's Metal 4.1 compiler (`xcrun -sdk macosx metal`).
 pub const MSL_STD_FLAG: &str = "-std=metal4.1";
@@ -264,15 +264,14 @@ impl<'a> MslCoopMatmulSpec<'a> {
     }
 }
 
-fn push_u32<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn push_u32(
+    out: &mut String,
     mut v: u32,
-) {
+) using alloc: Alloc<'_> {
     let mut buf = [0u8; 10];
     let mut i = buf.len();
     if v == 0 {
-        out.push_str(alloc, "0");
+        out.push_str("0");
         return;
     }
     while v > 0 {
@@ -281,113 +280,110 @@ fn push_u32<'id, A: Allocator>(
         v /= 10;
     }
     if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(alloc, s);
+        out.push_str(s);
     }
 }
 
-fn push_bool<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn push_bool(
+    out: &mut String,
     v: bool,
-) {
-    out.push_str(alloc, if v { "true" } else { "false" });
+) using alloc: Alloc<'_> {
+    out.push_str(if v { "true" } else { "false" });
 }
 
-fn emit_coop_matmul2d_decl<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn emit_coop_matmul2d_decl(
+    out: &mut String,
     desc_name: &str,
     op_name: &str,
     stage: &MslCoopMatmulStage,
     simdgroups: u32,
-) {
-    out.push_str(alloc, "  constexpr auto ");
-    out.push_str(alloc, desc_name);
-    out.push_str(alloc, " = mpp::tensor_ops::matmul2d_descriptor(\n    ");
-    push_u32(out, alloc, stage.m);
-    out.push_str(alloc, ", ");
-    push_u32(out, alloc, stage.n);
-    out.push_str(alloc, ", ");
+) using alloc: Alloc<'_> {
+    out.push_str("  constexpr auto ");
+    out.push_str(desc_name);
+    out.push_str(" = mpp::tensor_ops::matmul2d_descriptor(\n    ");
+    push_u32(out, stage.m);
+    out.push_str(", ");
+    push_u32(out, stage.n);
+    out.push_str(", ");
     if stage.k == 0 {
-        out.push_str(alloc, "mpp::tensor_ops::dynamic_length_v");
+        out.push_str("mpp::tensor_ops::dynamic_length_v");
     } else {
-        push_u32(out, alloc, stage.k);
+        push_u32(out, stage.k);
     }
-    out.push_str(alloc, ", ");
-    push_bool(out, alloc, stage.transpose_left);
-    out.push_str(alloc, ", ");
-    push_bool(out, alloc, stage.transpose_right);
-    out.push_str(alloc, ", ");
-    push_bool(out, alloc, stage.relaxed_precision);
-    out.push_str(alloc, ", mpp::tensor_ops::matmul2d_descriptor::mode::");
-    out.push_str(alloc, stage.mode.msl_name());
-    out.push_str(alloc, ");\n  mpp::tensor_ops::matmul2d<");
-    out.push_str(alloc, desc_name);
+    out.push_str(", ");
+    push_bool(out, stage.transpose_left);
+    out.push_str(", ");
+    push_bool(out, stage.transpose_right);
+    out.push_str(", ");
+    push_bool(out, stage.relaxed_precision);
+    out.push_str(", mpp::tensor_ops::matmul2d_descriptor::mode::");
+    out.push_str(stage.mode.msl_name());
+    out.push_str(");\n  mpp::tensor_ops::matmul2d<");
+    out.push_str(desc_name);
     if simdgroups == 1 {
-        out.push_str(alloc, ", execution_simdgroup> ");
+        out.push_str(", execution_simdgroup> ");
     } else {
-        out.push_str(alloc, ", execution_simdgroups<");
-        push_u32(out, alloc, simdgroups);
-        out.push_str(alloc, ">> ");
+        out.push_str(", execution_simdgroups<");
+        push_u32(out, simdgroups);
+        out.push_str(">> ");
     }
-    out.push_str(alloc, op_name);
-    out.push_str(alloc, ";\n");
+    out.push_str(op_name);
+    out.push_str(";\n");
 }
 
-fn emit_coop_bridge_in_registers<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+fn emit_coop_bridge_in_registers(
+    out: &mut String,
     ct_name: &str,
     acc_ty: MslCoopElemTy,
     bridge: MslCoopBridgeOp,
-) {
+) using alloc: Alloc<'_> {
     match bridge {
         MslCoopBridgeOp::None => {}
         MslCoopBridgeOp::Relu => {
-            out.push_str(alloc, "  for (int _bz_i = 0; _bz_i < ");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n    ");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i] = max(");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i], ");
-            out.push_str(alloc, acc_ty.msl_name());
-            out.push_str(alloc, "(0));\n  }\n");
+            out.push_str("  for (int _bz_i = 0; _bz_i < ");
+            out.push_str(ct_name);
+            out.push_str(".get_capacity(); ++_bz_i) {\n    ");
+            out.push_str(ct_name);
+            out.push_str("[_bz_i] = max(");
+            out.push_str(ct_name);
+            out.push_str("[_bz_i], ");
+            out.push_str(acc_ty.msl_name());
+            out.push_str("(0));\n  }\n");
         }
         MslCoopBridgeOp::ScaleSoftmax { scale_bits } => {
-            out.push_str(alloc, "  float _bz_local_max = -INFINITY;\n  for (int _bz_i = 0; _bz_i < ");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n    float _bz_s = float(");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i]) * ");
+            out.push_str("  float _bz_local_max = -INFINITY;\n  for (int _bz_i = 0; _bz_i < ");
+            out.push_str(ct_name);
+            out.push_str(".get_capacity(); ++_bz_i) {\n    float _bz_s = float(");
+            out.push_str(ct_name);
+            out.push_str("[_bz_i]) * ");
             if let Some(bits) = scale_bits {
-                out.push_str(alloc, "(_bz_scale * as_type<float>(");
-                push_u32(out, alloc, bits);
-                out.push_str(alloc, "u))");
+                out.push_str("(_bz_scale * as_type<float>(");
+                push_u32(out, bits);
+                out.push_str("u))");
             } else {
-                out.push_str(alloc, "_bz_scale");
+                out.push_str("_bz_scale");
             }
-            out.push_str(alloc, ";\n    ");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i] = ");
-            out.push_str(alloc, acc_ty.msl_name());
-            out.push_str(alloc, "(_bz_s);\n    _bz_local_max = max(_bz_local_max, _bz_s);\n  }\n  float _bz_row_max = simd_max(_bz_local_max);\n  float _bz_local_sum = 0.0f;\n  for (int _bz_i = 0; _bz_i < ");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n    float _bz_e = exp(float(");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i]) - _bz_row_max);\n    ");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i] = ");
-            out.push_str(alloc, acc_ty.msl_name());
-            out.push_str(alloc, "(_bz_e);\n    _bz_local_sum += _bz_e;\n  }\n  float _bz_inv_sum = 1.0f / simd_sum(_bz_local_sum);\n  for (int _bz_i = 0; _bz_i < ");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, ".get_capacity(); ++_bz_i) {\n    ");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i] = ");
-            out.push_str(alloc, acc_ty.msl_name());
-            out.push_str(alloc, "(float(");
-            out.push_str(alloc, ct_name);
-            out.push_str(alloc, "[_bz_i]) * _bz_inv_sum);\n  }\n");
+            out.push_str(";\n    ");
+            out.push_str(ct_name);
+            out.push_str("[_bz_i] = ");
+            out.push_str(acc_ty.msl_name());
+            out.push_str("(_bz_s);\n    _bz_local_max = max(_bz_local_max, _bz_s);\n  }\n  float _bz_row_max = simd_max(_bz_local_max);\n  float _bz_local_sum = 0.0f;\n  for (int _bz_i = 0; _bz_i < ");
+            out.push_str(ct_name);
+            out.push_str(".get_capacity(); ++_bz_i) {\n    float _bz_e = exp(float(");
+            out.push_str(ct_name);
+            out.push_str("[_bz_i]) - _bz_row_max);\n    ");
+            out.push_str(ct_name);
+            out.push_str("[_bz_i] = ");
+            out.push_str(acc_ty.msl_name());
+            out.push_str("(_bz_e);\n    _bz_local_sum += _bz_e;\n  }\n  float _bz_inv_sum = 1.0f / simd_sum(_bz_local_sum);\n  for (int _bz_i = 0; _bz_i < ");
+            out.push_str(ct_name);
+            out.push_str(".get_capacity(); ++_bz_i) {\n    ");
+            out.push_str(ct_name);
+            out.push_str("[_bz_i] = ");
+            out.push_str(acc_ty.msl_name());
+            out.push_str("(float(");
+            out.push_str(ct_name);
+            out.push_str("[_bz_i]) * _bz_inv_sum);\n  }\n");
         }
     }
 }
@@ -402,10 +398,9 @@ fn emit_coop_bridge_in_registers<'id, A: Allocator>(
 /// - `simdgroups != 1` when direct chaining (Metal 4.1 `get_left_input_cooperative_tensor`
 ///   requires `execution_simdgroup`);
 /// - invalid or mismatched tile dimensions.
-pub fn emit_msl41_coop_matmul_chain<'id, A: Allocator>(
+pub fn emit_msl41_coop_matmul_chain(
     spec: &MslCoopMatmulSpec<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedString<'id>, MslCoopError> {
+) -> Result<String, MslCoopError> using alloc: Alloc<'_> {
     if spec.kernel_name.is_empty() {
         return Err(MslCoopError::InvalidSpec { what: "empty cooperative matmul kernel name" });
     }
@@ -452,106 +447,100 @@ pub fn emit_msl41_coop_matmul_chain<'id, A: Allocator>(
         }
     }
 
-    let mut out = LinearGuard::new(UnmanagedString::new(), |s: UnmanagedString<'id>| s.free(alloc));
+    let mut out = LinearGuard::new(String::new(), |s: String| s.drop_with(alloc));
 
-    out.push_str(alloc, "// Generated by blaze-gpu-emit (");
-    out.push_str(alloc, spec.version.std_flag());
-    out.push_str(alloc, " / MetalPerformancePrimitives)\n");
+    out.push_str("// Generated by blaze-gpu-emit (");
+    out.push_str(spec.version.std_flag());
+    out.push_str(" / MetalPerformancePrimitives)\n");
     out.push_str(
-        alloc,
         "#include <metal_stdlib>\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace metal;\n\n",
     );
 
     // Kernel signature with typed Metal 4 `tensor<device T, dextents<int32_t, 2>, tensor_inline>` inputs.
-    out.push_str(alloc, "kernel void ");
-    out.push_str(alloc, spec.kernel_name);
-    out.push_str(alloc, "(\n  tensor<device ");
-    out.push_str(alloc, spec.first.left_ty.msl_name());
-    out.push_str(alloc, ", dextents<int32_t, 2>, tensor_inline> t_a [[buffer(0)]],\n  tensor<device ");
-    out.push_str(alloc, spec.first.right_ty.msl_name());
-    out.push_str(alloc, ", dextents<int32_t, 2>, tensor_inline> t_b [[buffer(1)]],\n");
+    out.push_str("kernel void ");
+    out.push_str(spec.kernel_name);
+    out.push_str("(\n  tensor<device ");
+    out.push_str(spec.first.left_ty.msl_name());
+    out.push_str(", dextents<int32_t, 2>, tensor_inline> t_a [[buffer(0)]],\n  tensor<device ");
+    out.push_str(spec.first.right_ty.msl_name());
+    out.push_str(", dextents<int32_t, 2>, tensor_inline> t_b [[buffer(1)]],\n");
 
     let mut next_buf = 2u32;
     let out_elem = match spec.chained {
         Some(second) => {
-            out.push_str(alloc, "  tensor<device ");
-            out.push_str(alloc, second.right_ty.msl_name());
-            out.push_str(alloc, ", dextents<int32_t, 2>, tensor_inline> t_v [[buffer(");
-            push_u32(&mut out, alloc, next_buf);
-            out.push_str(alloc, ")]],\n");
+            out.push_str("  tensor<device ");
+            out.push_str(second.right_ty.msl_name());
+            out.push_str(", dextents<int32_t, 2>, tensor_inline> t_v [[buffer(");
+            push_u32(&mut out, next_buf);
+            out.push_str(")]],\n");
             next_buf += 1;
             second.acc_ty
         }
         None => spec.first.acc_ty,
     };
 
-    out.push_str(alloc, "  tensor<device ");
-    out.push_str(alloc, out_elem.msl_name());
-    out.push_str(alloc, ", dextents<int32_t, 2>, tensor_inline> t_out [[buffer(");
-    push_u32(&mut out, alloc, next_buf);
-    out.push_str(alloc, ")]]");
+    out.push_str("  tensor<device ");
+    out.push_str(out_elem.msl_name());
+    out.push_str(", dextents<int32_t, 2>, tensor_inline> t_out [[buffer(");
+    push_u32(&mut out, next_buf);
+    out.push_str(")]]");
     next_buf += 1;
 
     if matches!(spec.bridge, MslCoopBridgeOp::ScaleSoftmax { .. }) {
-        out.push_str(alloc, ",\n  constant float& _bz_scale [[buffer(");
-        push_u32(&mut out, alloc, next_buf);
-        out.push_str(alloc, ")]]");
+        out.push_str(",\n  constant float& _bz_scale [[buffer(");
+        push_u32(&mut out, next_buf);
+        out.push_str(")]]");
     }
-    out.push_str(alloc, "\n) {\n");
+    out.push_str("\n) {\n");
 
     // Stage 0: primary `mpp::tensor_ops::matmul2d` into register-resident `cooperative_tensor`.
-    emit_coop_matmul2d_decl(&mut out, alloc, "_bz_desc_0", "_bz_mm_0", &spec.first, spec.simdgroups);
+    emit_coop_matmul2d_decl(&mut out, "_bz_desc_0", "_bz_mm_0", &spec.first, spec.simdgroups);
     out.push_str(
-        alloc,
         "  auto _bz_ct_0 = _bz_mm_0.get_destination_cooperative_tensor<decltype(t_a), decltype(t_b), ",
     );
-    out.push_str(alloc, spec.first.acc_ty.msl_name());
-    out.push_str(alloc, ">();\n  _bz_mm_0.run(t_a, t_b, _bz_ct_0);\n");
+    out.push_str(spec.first.acc_ty.msl_name());
+    out.push_str(">();\n  _bz_mm_0.run(t_a, t_b, _bz_ct_0);\n");
 
     // Optional register-resident bridge (e.g. `QK^T -> softmax` or ReLU) with zero threadgroup spills.
-    emit_coop_bridge_in_registers(&mut out, alloc, "_bz_ct_0", spec.first.acc_ty, spec.bridge);
+    emit_coop_bridge_in_registers(&mut out, "_bz_ct_0", spec.first.acc_ty, spec.bridge);
 
     if let Some(second) = spec.chained {
         // Stage 1: WWDC26 Metal 4.1 direct register-resident chaining with zero threadgroup-memory spills.
-        emit_coop_matmul2d_decl(&mut out, alloc, "_bz_desc_1", "_bz_mm_1", &second, spec.simdgroups);
-        out.push_str(alloc, "  if (_bz_mm_1.is_compatible_as_left_input<");
-        out.push_str(alloc, second.left_ty.msl_name());
-        out.push_str(alloc, ", ");
-        out.push_str(alloc, second.right_ty.msl_name());
-        out.push_str(alloc, ", ");
-        out.push_str(alloc, second.acc_ty.msl_name());
-        out.push_str(alloc, ">(_bz_ct_0)) {\n");
-        out.push_str(alloc, "    auto _bz_ct_left_1 = _bz_mm_1.get_left_input_cooperative_tensor<");
-        out.push_str(alloc, second.left_ty.msl_name());
-        out.push_str(alloc, ", ");
-        out.push_str(alloc, second.right_ty.msl_name());
-        out.push_str(alloc, ", ");
-        out.push_str(alloc, second.acc_ty.msl_name());
-        out.push_str(alloc, ">(_bz_ct_0);\n");
+        emit_coop_matmul2d_decl(&mut out, "_bz_desc_1", "_bz_mm_1", &second, spec.simdgroups);
+        out.push_str("  if (_bz_mm_1.is_compatible_as_left_input<");
+        out.push_str(second.left_ty.msl_name());
+        out.push_str(", ");
+        out.push_str(second.right_ty.msl_name());
+        out.push_str(", ");
+        out.push_str(second.acc_ty.msl_name());
+        out.push_str(">(_bz_ct_0)) {\n");
+        out.push_str("    auto _bz_ct_left_1 = _bz_mm_1.get_left_input_cooperative_tensor<");
+        out.push_str(second.left_ty.msl_name());
+        out.push_str(", ");
+        out.push_str(second.right_ty.msl_name());
+        out.push_str(", ");
+        out.push_str(second.acc_ty.msl_name());
+        out.push_str(">(_bz_ct_0);\n");
         out.push_str(
-            alloc,
             "    auto _bz_ct_1 = _bz_mm_1.get_destination_cooperative_tensor<decltype(_bz_ct_left_1), decltype(t_v), ",
         );
-        out.push_str(alloc, second.acc_ty.msl_name());
-        out.push_str(alloc, ">();\n");
-        out.push_str(alloc, "    _bz_mm_1.run(_bz_ct_left_1, t_v, _bz_ct_1);\n");
-        out.push_str(alloc, "    _bz_ct_1.store(t_out);\n");
-        out.push_str(alloc, "  }\n");
+        out.push_str(second.acc_ty.msl_name());
+        out.push_str(">();\n");
+        out.push_str("    _bz_mm_1.run(_bz_ct_left_1, t_v, _bz_ct_1);\n");
+        out.push_str("    _bz_ct_1.store(t_out);\n");
+        out.push_str("  }\n");
     } else {
-        out.push_str(alloc, "  _bz_ct_0.store(t_out);\n");
+        out.push_str("  _bz_ct_0.store(t_out);\n");
     }
 
-    out.push_str(alloc, "}\n");
+    out.push_str("}\n");
     Ok(LinearGuard::dismiss(out))
 }
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{
-        BrandedAlloc,
-        testing::{Counting, TestHeap},
-        with_brand,
-    };
+    use blaze_own::Erased;
+    use blaze_own::testing::{Counting, TestHeap};
 
     use super::*;
 
@@ -592,9 +581,9 @@ mod tests {
             .with_bridge(MslCoopBridgeOp::Relu);
 
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let msl = emit_msl41_coop_matmul_chain(&spec, &alloc).expect("emit single matmul2d");
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let msl = emit_msl41_coop_matmul_chain(&spec).expect("emit single matmul2d");
             let src = msl.as_str();
 
             assert_balanced_braces(src);
@@ -613,8 +602,8 @@ mod tests {
             assert!(src.contains("_bz_ct_0.store(t_out);"), "{src}");
             assert!(!src.contains("get_left_input_cooperative_tensor"), "{src}");
             assert!(!src.contains("threadgroup "), "{src}");
-            msl.free(&alloc);
-        });
+            msl.free();
+        }
         counting.assert_empty();
     }
 
@@ -627,9 +616,9 @@ mod tests {
         let spec = MslCoopMatmulSpec::chained_attention("flash_attn_qk_pv", qk, pv);
 
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let msl = emit_msl41_coop_matmul_chain(&spec, &alloc).expect("emit chained QK^T -> softmax -> PV");
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let msl = emit_msl41_coop_matmul_chain(&spec).expect("emit chained QK^T -> softmax -> PV");
             let src = msl.as_str();
 
             assert_balanced_braces(src);
@@ -658,8 +647,8 @@ mod tests {
                 !src.contains("threadgroup "),
                 "direct-chained QK^T -> softmax -> PV must have zero threadgroup-memory spills:\n{src}"
             );
-            msl.free(&alloc);
-        });
+            msl.free();
+        }
         counting.assert_empty();
     }
 
@@ -669,12 +658,12 @@ mod tests {
         let pv = MslCoopMatmulStage::new(32, 64, 32, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
 
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let expect_invalid = |spec: &MslCoopMatmulSpec<'_>| match emit_msl41_coop_matmul_chain(spec, &alloc) {
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let expect_invalid = |spec: &MslCoopMatmulSpec<'_>| match emit_msl41_coop_matmul_chain(spec) {
                 Err(MslCoopError::InvalidSpec { .. }) => {}
                 Ok(msl) => {
-                    msl.free(&alloc);
+                    msl.free();
                     panic!("expected InvalidSpec for {}", spec.kernel_name);
                 }
             };
@@ -695,9 +684,9 @@ mod tests {
 
             // Single matmul2d on Metal 4.0 succeeds.
             let v40_single = MslCoopMatmulSpec::single("gemm_v40", qk).with_version(MslVersion::V4_0);
-            let ok = emit_msl41_coop_matmul_chain(&v40_single, &alloc).expect("single matmul2d allowed on V4_0");
+            let ok = emit_msl41_coop_matmul_chain(&v40_single).expect("single matmul2d allowed on V4_0");
             assert!(ok.as_str().contains("-std=metal4.0"));
-            ok.free(&alloc);
+            ok.free();
 
             // Multi-simdgroup direct chaining must be refused (`get_left_input_cooperative_tensor` requires `execution_simdgroup`).
             let bad_sg = MslCoopMatmulSpec::chained_attention("attn_sg4", qk, pv).with_simdgroups(4);
@@ -709,7 +698,7 @@ mod tests {
 
             let bad_k = MslCoopMatmulStage::new(32, 64, 16, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
             expect_invalid(&MslCoopMatmulSpec::chained_attention("attn_bad_k", qk, bad_k));
-        });
+        }
         counting.assert_empty();
     }
 }

@@ -39,6 +39,34 @@ fn feed_str<B: TextBuffer, O: TextObjectResolver>(
 }
 
 #[test]
+fn bounded_history_releases_evicted_snapshots_and_discarded_redo() {
+    let counting = blaze_own::testing::Counting::new(test_alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    {
+        let alloc = erased.handle();
+        let mut buf = OwnedBuf::from_str_in("a", alloc);
+        let mut vim = VimMachine::new(VimOpts { max_undo: 2, ..VimOpts::default() }, alloc);
+        for text in ["bb", "ccc", "dddd"] {
+            vim.checkpoint_undo(buf.text());
+            buf.replace_range(0, buf.text().len(), text);
+        }
+        assert!(vim.undo(&mut buf));
+        assert_eq!(buf.text(), "ccc");
+        assert!(vim.undo(&mut buf));
+        assert_eq!(buf.text(), "bb");
+        assert!(!vim.undo(&mut buf));
+        assert!(vim.redo(&mut buf));
+        assert_eq!(buf.text(), "ccc");
+        vim.checkpoint_undo(buf.text());
+        assert!(!vim.redo(&mut buf));
+        feed_str(&mut vim, &mut buf, &BuiltinObjects, "x.vp");
+        vim.reset_for_new_buffer();
+        assert!(!vim.undo(&mut buf));
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn standard_motions_operators_text_objects_undo_and_dot_repeat() {
     let alloc = test_alloc();
     let mut buf = OwnedBuf::from_str_in("echo \"hello world\" | sort-by (size)", alloc);

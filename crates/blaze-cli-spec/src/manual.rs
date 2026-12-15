@@ -1,6 +1,7 @@
 //! Sans-IO curated manual completion specs for popular CLIs & tools with non-standard help.
 
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::String;
 
 use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
 
@@ -261,31 +262,28 @@ pub fn manual_spec_in<'a>(cmd: &str, subcmd: Option<&str>, alloc: Alloc<'a>) -> 
         _ => return None,
     };
 
-    let mut command = String::from_str_in(cmd, alloc);
-    if let Some(s) = subcmd {
-        command.push(' ');
-        command.push_str(s);
+    let mut spec = CliSpec::empty_in(cmd, SpecSource::Manual, alloc);
+    with alloc = alloc {
+        if let Some(s) = subcmd {
+            spec.command.push(' ');
+            spec.command.push_str(s);
+        }
+        spec.flags.reserve(flag_rows.len());
+        for &(l, s, h, d) in flag_rows {
+            spec.flags.push(FlagSpec {
+                long: (!l.is_empty()).then(|| String::from_str(l)),
+                short: (!s.is_empty()).then(|| String::from_str(s)),
+                value_hint: (!h.is_empty()).then(|| String::from_str(h)),
+                description: String::from_str(d),
+            });
+        }
+        spec.subcommands.reserve(sub_rows.len());
+        for &(n, d) in sub_rows {
+            spec.subcommands.push(SubcommandSpec {
+                name: String::from_str(n),
+                description: String::from_str(d),
+            });
+        }
     }
-    let mut flags = Vec::new_in(alloc);
-    for &(l, s, h, d) in flag_rows {
-        flags.push(FlagSpec {
-            long: (!l.is_empty()).then(|| String::from_str_in(l, alloc)),
-            short: (!s.is_empty()).then(|| String::from_str_in(s, alloc)),
-            value_hint: (!h.is_empty()).then(|| String::from_str_in(h, alloc)),
-            description: String::from_str_in(d, alloc),
-        });
-    }
-    let mut subcommands = Vec::new_in(alloc);
-    for &(n, d) in sub_rows {
-        subcommands.push(SubcommandSpec {
-            name: String::from_str_in(n, alloc),
-            description: String::from_str_in(d, alloc),
-        });
-    }
-    Some(CliSpec {
-        command,
-        flags,
-        subcommands,
-        source: SpecSource::Manual,
-    })
+    Some(spec)
 }

@@ -38,7 +38,7 @@ use blaze_comptime::{
     WireLimits, Words,
 };
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec, replace_linear, swap_linear, take_option};
 
 use crate::errno::{Errno, Os};
 use crate::plant::SysPlant;
@@ -264,48 +264,101 @@ impl From<GuestError> for Fault {
 }
 
 /// One open description.
-enum Desc<'a> {
+enum Desc {
     /// 0, 1, 2 as inherited: reading 0 is the end of input; 1 and 2 cross as `Write`.
     Std(Option<Stream>),
     /// `/dev/null`: reads end, writes vanish.
     Null,
-    File { path: AVec<'a, u8>, bytes: AVec<'a, u8>, at: u64 },
+    File { path: Vec<u8>, bytes: Vec<u8>, at: u64 },
     /// A directory opened by `open`: `read` is `EISDIR`; `fdopendir` lists it.
-    DirStub { path: AVec<'a, u8> },
+    DirStub { path: Vec<u8> },
     /// A directory stream: `.` and `..`, then `names` (NUL-ended words), from `next`
     /// (`byte_pos` tracks the next unread byte in `names`; `dir_ino` caches `ino_of(&path)`).
-    Dir { path: AVec<'a, u8>, names: AVec<'a, u8>, next: u64, byte_pos: usize, dir_ino: u64 },
+    Dir { path: Vec<u8>, names: Vec<u8>, next: u64, byte_pos: usize, dir_ino: u64 },
     /// A file in the output root: each write crosses; `shadow` is its bytes as written.
-    Out { path: AVec<'a, u8>, shadow: AVec<'a, u8>, at: u64, append: bool, read: bool },
+    Out { path: Vec<u8>, shadow: Vec<u8>, at: u64, append: bool, read: bool },
     PipeRead { pipe: u32 },
     PipeWrite { pipe: u32 },
 }
 
-struct Open<'a> {
-    desc: Desc<'a>,
+struct Open {
+    desc: Desc,
     refs: u32,
 }
 
 /// A local pipe.
-struct Pipe<'a> {
-    bytes: AVec<'a, u8>,
+struct Pipe {
+    bytes: Vec<u8>,
     at: usize,
     writers: u32,
     readers: u32,
 }
 
 /// One answered variable: `NAME=value\0` in its own allocation, or an unset name.
-struct Var<'a> {
-    text: AVec<'a, u8>,
+struct Var {
+    text: Vec<u8>,
     name_len: u32,
     set: bool,
 }
 
+impl Var {
+    fn assign(&mut self, name: &[u8], value: &[u8], set: bool) using alloc: Alloc<'_> {
+        self.text.clear();
+        self.text.extend_from_slice(name);
+        self.text.push(b'=');
+        self.text.extend_from_slice(value);
+        self.text.push(0);
+        self.name_len = name.len() as u32;
+        self.set = set;
+    }
+}
+
 /// A spawn's recorded file actions (`posix_spawn_file_actions_*`).
-struct Actions<'a> {
+struct Actions {
     /// `(fd, newfd)` in order.
-    dup2: AVec<'a, (i32, i32)>,
-    chdir: Option<AVec<'a, u8>>,
+    dup2: Vec<(i32, i32)>,
+    chdir: Option<Vec<u8>>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Desc {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Desc::File { path, bytes, .. }
+            | Desc::Dir { path, names: bytes, .. }
+            | Desc::Out { path, shadow: bytes, .. } => (path, bytes).drop_with(alloc),
+            Desc::DirStub { path } => path.drop_with(alloc),
+            Desc::Std(_) | Desc::Null | Desc::PipeRead { .. } | Desc::PipeWrite { .. } => {}
+        }
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Open {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.desc.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Pipe {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.bytes.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Var {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.text.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Actions {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        (self.dup2, self.chdir).drop_with(alloc);
+    }
 }
 
 /// A spawned command, after its one crossing.
@@ -368,30 +421,55 @@ pub struct SysOpts<'a> {
 pub struct Sys<'a, P: Planted<SysPlant> = NoPlant> {
     os: Os,
     limits: Limits,
-    alloc: Alloc<'a>,
     plant: P,
     guest: Guest<'a>,
     state: SysState,
     pending: Pending,
     result: Option<Result<Ret, Errno>>,
-    fds: AVec<'a, Option<u32>>,
-    opens: AVec<'a, Option<Open<'a>>>,
     held: u64,
-    pipes: AVec<'a, Pipe<'a>>,
-    vars: AVec<'a, Var<'a>>,
-    env_all: Option<AVec<'a, u8>>,
-    args: Option<AVec<'a, u8>>,
-    cwd: AVec<'a, u8>,
-    actions: AVec<'a, Option<Actions<'a>>>,
-    children: AVec<'a, Child>,
-    /// The path of the call in flight, absolute and lexically resolved.
-    path: AVec<'a, u8>,
-    /// A second path (`rename`'s target), and the spare a join is built in.
-    path2: AVec<'a, u8>,
-    scratch: AVec<'a, u8>,
-    /// The spawn in flight's answer: its stdout then stderr, and where they part.
-    spawned: AVec<'a, u8>,
     spawned_split: usize,
+    buffers: LinearGuard<(Buffers, Alloc<'a>), fn((Buffers, Alloc<'a>))>,
+}
+
+/// One allocator for the entire layer, including descriptors still open at shutdown.
+struct Buffers {
+    fds: Vec<Option<u32>>,
+    opens: Vec<Option<Open>>,
+    pipes: Vec<Pipe>,
+    vars: Vec<Var>,
+    env_all: Option<Vec<u8>>,
+    args: Option<Vec<u8>>,
+    cwd: Vec<u8>,
+    actions: Vec<Option<Actions>>,
+    children: Vec<Child>,
+    /// The path of the call in flight, absolute and lexically resolved.
+    path: Vec<u8>,
+    /// A second path (`rename`'s target), and the spare a join is built in.
+    path2: Vec<u8>,
+    scratch: Vec<u8>,
+    /// The spawn in flight's answer: its stdout then stderr, and where they part.
+    spawned: Vec<u8>,
+}
+
+impl Buffers {
+    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+        let Self {
+            fds, opens, pipes, vars, env_all, args, cwd, actions, children, path, path2, scratch, spawned,
+        } = buffers;
+        fds.drop_with(alloc);
+        opens.drop_with_alloc_elems(alloc);
+        pipes.drop_with_alloc_elems(alloc);
+        vars.drop_with_alloc_elems(alloc);
+        env_all.drop_with(alloc);
+        args.drop_with(alloc);
+        cwd.drop_with(alloc);
+        actions.drop_with_alloc_elems(alloc);
+        children.drop_with(alloc);
+        path.drop_with(alloc);
+        path2.drop_with(alloc);
+        scratch.drop_with(alloc);
+        spawned.drop_with(alloc);
+    }
 }
 
 impl<'a> Sys<'a> {
@@ -407,7 +485,7 @@ fn ino_of(path: &[u8]) -> u64 {
 }
 
 /// Split-borrow helper: sends `call` through `guest` so callers can borrow fields of `Sys`
-/// (like `self.path`, `self.opens`, or `self.spawned`) without cloning into a temporary `AVec`.
+/// (like `self.buffers.0.path`, `self.buffers.0.opens`, or `self.buffers.0.spawned`) without cloning into a temporary `Vec`.
 fn ask_guest(
     guest: &mut Guest<'_>,
     state: &mut SysState,
@@ -440,35 +518,39 @@ fn words_has_var(words: &[u8], name: &[u8]) -> bool {
 impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     pub fn new_planted(opts: SysOpts<'a>, plant: P) -> Sys<'a, P> {
         let alloc = opts.alloc;
+        let buffers = Buffers {
+            fds: Vec::new(),
+            opens: Vec::new(),
+            pipes: Vec::new(),
+            vars: Vec::new(),
+            env_all: None,
+            args: None,
+            cwd: Vec::new(),
+            actions: Vec::new(),
+            children: Vec::new(),
+            path: Vec::new(),
+            path2: Vec::new(),
+            scratch: Vec::new(),
+            spawned: Vec::new(),
+        };
         let mut sys = Sys {
             os: opts.os,
             limits: opts.limits,
-            alloc,
             plant,
             guest: Guest::new(GuestOpts { wire: opts.wire, alloc }),
             state: SysState::Starting,
             pending: Pending::Hello,
             result: None,
-            fds: Vec::new_in(alloc),
-            opens: Vec::new_in(alloc),
             held: 0,
-            pipes: Vec::new_in(alloc),
-            vars: Vec::new_in(alloc),
-            env_all: None,
-            args: None,
-            cwd: Vec::new_in(alloc),
-            actions: Vec::new_in(alloc),
-            children: Vec::new_in(alloc),
-            path: Vec::new_in(alloc),
-            path2: Vec::new_in(alloc),
-            scratch: Vec::new_in(alloc),
-            spawned: Vec::new_in(alloc),
             spawned_split: 0,
+            buffers: LinearGuard::new((buffers, alloc), Buffers::release as fn(_)),
         };
-        for desc in [Desc::Std(None), Desc::Std(Some(Stream::Out)), Desc::Std(Some(Stream::Err))] {
-            sys.opens.push(Some(Open { desc, refs: 1 }));
-            let at = sys.opens.len() as u32 - 1;
-            sys.fds.push(Some(at));
+        with alloc = alloc {
+            for stream in [None, Some(Stream::Out), Some(Stream::Err)] {
+                sys.buffers.0.opens.push(Some(Open { desc: Desc::Std(stream), refs: 1 }));
+                let at = sys.buffers.0.opens.len() as u32 - 1;
+                sys.buffers.0.fds.push(Some(at));
+            }
         }
         // The first frame; the guest machine is Ready, so this cannot be refused.
         let _ = sys.guest.call(&Call::Hello { protocol: blaze_comptime::PROTOCOL });
@@ -505,11 +587,13 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         if let Err(error) = self.guest.step(now, event) {
             return Err(self.broke(Fault::Guest(error)));
         }
-        let got = match self.take() {
-            Ok(got) => got,
-            Err(fault) => return Err(self.broke(fault)),
-        };
-        self.advance(got)
+        with alloc = self.buffers.1 {
+            let got = match self.take() {
+                Ok(got) => got,
+                Err(fault) => return Err(self.broke(fault)),
+            };
+            self.advance(got)
+        }
     }
 
     /// The finished call's answer; the layer is Ready again.
@@ -525,34 +609,34 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
 
     /// Bytes an answer left: random bytes, a resolved path.
     pub fn scratch(&self) -> &[u8] {
-        &self.scratch
+        &self.buffers.0.scratch
     }
 
     /// The working directory, absolute.
     pub fn cwd(&self) -> &[u8] {
-        &self.cwd
+        &self.buffers.0.cwd
     }
 
     /// The answer `getenv` returned: `value\0`, valid until the name is set again.
     pub fn env_value(&self, at: u32) -> Option<&[u8]> {
-        let var = self.vars.get(at as usize)?;
+        let var = self.buffers.0.vars.get(at as usize)?;
         var.set.then(|| &var.text[var.name_len as usize + 1..])
     }
 
     /// Every variable after [`Sys::environ`]: `NAME=value` words, NUL-ended.
     pub fn environ_words(&self) -> Option<&[u8]> {
-        self.env_all.as_deref()
+        self.buffers.0.env_all.as_deref()
     }
 
     /// The arguments after [`Sys::args`], `argv[0]` first, NUL-ended words.
     pub fn args_words(&self) -> Option<&[u8]> {
-        self.args.as_deref()
+        self.buffers.0.args.as_deref()
     }
 
     /// The arguments (`_NSGetArgv`, the launcher's `argv`): one `Args` call, the first time.
     pub fn args(&mut self) -> Result<(), Fault> {
         self.begin()?;
-        if self.args.is_some() {
+        if self.buffers.0.args.is_some() {
             return self.finish(Ok(Ret::State));
         }
         self.ask(&Call::Args, Pending::Args)
@@ -584,56 +668,58 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     }
 
     /// The path `raw` (from `at`: a directory descriptor or `AT_FDCWD`) as it crosses:
-    /// absolute, resolved, in `self.path`.
-    fn resolve_into_path(&mut self, at: i32, raw: &[u8]) -> Result<(), Errno> {
+    /// absolute, resolved, in `self.buffers.0.path`.
+    fn resolve_into_path(&mut self, at: i32, raw: &[u8]) -> Result<(), Errno> using alloc: Alloc<'_> {
         if raw.is_empty() {
             return Err(Errno::NoEnt);
         }
         if raw.len() > self.limits.most_path as usize {
             return Err(Errno::NameTooLong);
         }
-        self.path.clear();
+        let buffers = &mut self.buffers.0;
+        buffers.path.clear();
         if raw[0] != b'/' && !self.plant.has(SysPlant::CwdIgnored) {
             if at == consts(self.os).at_fdcwd {
-                self.path.extend_from_slice(&self.cwd);
+                buffers.path.extend_from_slice(&buffers.cwd);
             } else {
-                let open = usize::try_from(at).ok().and_then(|n| self.fds.get(n).copied().flatten()).ok_or(Errno::BadF)?;
-                match self.opens.get(open as usize).and_then(Option::as_ref).map(|open| &open.desc) {
-                    Some(Desc::DirStub { path } | Desc::Dir { path, .. }) => self.path.extend_from_slice(path),
+                let open = usize::try_from(at).ok().and_then(|n| buffers.fds.get(n).copied().flatten()).ok_or(Errno::BadF)?;
+                match buffers.opens.get(open as usize).and_then(Option::as_ref).map(|open| &open.desc) {
+                    Some(Desc::DirStub { path } | Desc::Dir { path, .. }) => buffers.path.extend_from_slice(path),
                     Some(_) => return Err(Errno::NotDir),
                     None => return Err(Errno::BadF),
                 }
             }
         }
-        self.path.push(b'/');
-        self.path.extend_from_slice(raw);
+        buffers.path.push(b'/');
+        buffers.path.extend_from_slice(raw);
         // Resolve lexically: `.` dropped, `..` takes back a segment and stops at `/`.
-        self.path2.clear();
-        for segment in self.path[..].split(|b| *b == b'/') {
+        buffers.path2.clear();
+        for segment in buffers.path[..].split(|b| *b == b'/') {
             match segment {
                 b"" | b"." => {}
                 b".." => {
-                    let keep = self.path2.iter().rposition(|b| *b == b'/').unwrap_or(0);
-                    self.path2.truncate(keep);
+                    let keep = buffers.path2.iter().rposition(|b| *b == b'/').unwrap_or(0);
+                    buffers.path2.truncate(keep);
                 }
                 _ if segment.contains(&0) => return Err(Errno::Inval),
                 _ => {
-                    self.path2.push(b'/');
-                    self.path2.extend_from_slice(segment);
+                    buffers.path2.push(b'/');
+                    buffers.path2.extend_from_slice(segment);
                 }
             }
         }
-        if self.path2.is_empty() {
-            self.path2.push(b'/');
+        if buffers.path2.is_empty() {
+            buffers.path2.push(b'/');
         }
-        core::mem::swap(&mut self.path, &mut self.path2);
-        if self.path.len() > self.limits.most_path as usize { Err(Errno::NameTooLong) } else { Ok(()) }
+        swap_linear(&mut buffers.path, &mut buffers.path2);
+        if buffers.path.len() > self.limits.most_path as usize { Err(Errno::NameTooLong) } else { Ok(()) }
     }
 
-    /// The answer, owned: bytes moved into `self.scratch` (one copy, from the guest's frame).
-    fn take(&mut self) -> Result<Got, Fault> {
+    /// The answer, owned: bytes moved into `self.buffers.0.scratch` (one copy, from the guest's frame).
+    fn take(&mut self) -> Result<Got, Fault> using alloc: Alloc<'_> {
         let answer = self.guest.answer()?;
-        let scratch = &mut self.scratch;
+        let buffers = &mut self.buffers.0;
+        let scratch = &mut buffers.scratch;
         scratch.clear();
         Ok(match answer {
             Answer::Hello { protocol } => Got::Hello(protocol),
@@ -663,9 +749,9 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             }
             Answer::Done => Got::Done,
             Answer::Spawned { status, stdout, stderr } => {
-                self.spawned.clear();
-                self.spawned.extend_from_slice(stdout);
-                self.spawned.extend_from_slice(stderr);
+                buffers.spawned.clear();
+                buffers.spawned.extend_from_slice(stdout);
+                buffers.spawned.extend_from_slice(stderr);
                 self.spawned_split = stdout.len();
                 Got::Spawned { status }
             }
@@ -674,25 +760,25 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         })
     }
 
-    fn scratch_owned(&mut self) -> AVec<'a, u8> {
-        let mut out = Vec::new_in(self.alloc);
-        core::mem::swap(&mut out, &mut self.scratch);
-        out
+    fn scratch_owned(&mut self) -> Vec<u8> {
+        replace_linear(&mut self.buffers.0.scratch, Vec::new())
     }
 
-    fn path_owned(&self) -> AVec<'a, u8> {
-        let mut out = Vec::new_in(self.alloc);
-        out.extend_from_slice(&self.path);
-        out
+    fn path_owned(&self) -> Vec<u8> {
+        with alloc = self.buffers.1 { Vec::from_slice(&self.buffers.0.path) }
     }
 
     /// An output file's descriptor, holding `shadow` (empty when `None`); with `O_TRUNC` and
     /// `!already_truncated`, the file's length is then set to zero, one more crossing.
-    fn open_out(&mut self, flags: i32, shadow: Option<AVec<'a, u8>>, already_truncated: bool) -> Result<(), Fault> {
+    fn open_out(&mut self, flags: i32, #[blaze::consumes] shadow: Option<Vec<u8>>, already_truncated: bool) -> Result<(), Fault> {
         let c = consts(self.os);
-        let shadow = shadow.unwrap_or_else(|| Vec::new_in(self.alloc));
+        let shadow = match shadow {
+            Some(bytes) => bytes,
+            None => Vec::new(),
+        };
         let len = shadow.len() as u64;
         if len > self.limits.most_file || self.held.checked_add(len).is_none_or(|total| total > self.limits.most_held) {
+            shadow.drop_with(self.buffers.1);
             return self.finish(Err(Errno::FBig));
         }
         let path = self.path_owned();
@@ -709,13 +795,13 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             &mut self.guest,
             &mut self.state,
             &mut self.pending,
-            &Call::SetLen { path: &self.path, len: 0 },
+            &Call::SetLen { path: &self.buffers.0.path, len: 0 },
             Pending::OpenWriteTruncate { fd: fd.0 },
         )
     }
 
     /// One step of the chain in flight, with the host's answer.
-    fn advance(&mut self, got: Got) -> Result<(), Fault> {
+    fn advance(&mut self, got: Got) -> Result<(), Fault> using alloc: Alloc<'_> {
         let errno = |error: SysError| Errno::of(error);
         match (self.pending, got) {
             (Pending::Hello, Got::Hello(protocol)) if protocol == blaze_comptime::PROTOCOL => {
@@ -725,14 +811,15 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             }
             (Pending::Hello, Got::Hello(host)) => Err(self.broke(Fault::Protocol { host })),
             (Pending::Cwd, Got::Value { set: true }) => {
-                self.cwd.clear();
-                self.cwd.extend_from_slice(&self.scratch);
+                let buffers = &mut self.buffers.0;
+                buffers.cwd.clear();
+                buffers.cwd.extend_from_slice(&buffers.scratch);
                 self.pending = Pending::None;
                 self.state = SysState::Ready;
                 Ok(())
             }
             (Pending::OpenRead, Got::Bytes) => {
-                let len = self.scratch.len() as u64;
+                let len = self.buffers.0.scratch.len() as u64;
                 if len > self.limits.most_file || self.held.checked_add(len).is_none_or(|total| total > self.limits.most_held) {
                     return self.finish(Err(Errno::FBig));
                 }
@@ -754,13 +841,25 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 self.finish(opened.map(|fd| Ret::Int(fd.0 as i64)))
             }
             (Pending::List { fd, .. }, Got::Bytes) => {
-                let alloc = self.alloc;
-                let names = self.scratch_owned();
-                let Some(open) = self.open_of_mut(Fd(fd)) else { return self.finish(Err(Errno::BadF)) };
-                let Desc::DirStub { path } = &mut open.desc else { return self.finish(Err(Errno::BadF)) };
-                let path = core::mem::replace(path, Vec::new_in(alloc));
-                let dir_ino = ino_of(&path);
-                open.desc = Desc::Dir { path, names, next: 0, byte_pos: 0, dir_ino };
+                let Some(at) = usize::try_from(fd).ok().and_then(|fd| self.buffers.0.fds.get(fd).copied().flatten()) else {
+                    return self.finish(Err(Errno::BadF));
+                };
+                let buffers = &mut self.buffers.0;
+                let Some(open) = buffers.opens.get_mut_at(at as usize).and_then(Option::as_mut) else {
+                    return self.finish(Err(Errno::BadF));
+                };
+                let Desc::DirStub { path } = &mut open.desc else {
+                    return self.finish(Err(Errno::BadF));
+                };
+                let dir_ino = ino_of(path);
+                let dir = Desc::Dir {
+                    path: replace_linear(path, Vec::new()),
+                    names: replace_linear(&mut buffers.scratch, Vec::new()),
+                    next: 0,
+                    byte_pos: 0,
+                    dir_ino,
+                };
+                replace_linear(&mut open.desc, dir).drop_with(alloc);
                 self.finish(Ok(Ret::Int(fd as i64)))
             }
             (Pending::List { fd, opened: true }, Got::Error(error)) => {
@@ -794,7 +893,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                         &mut self.guest,
                         &mut self.state,
                         &mut self.pending,
-                        &Call::SetLen { path: &self.path, len: 0 },
+                        &Call::SetLen { path: &self.buffers.0.path, len: 0 },
                         Pending::OpenWriteCreate { flags, truncated: true },
                     )
                 } else {
@@ -802,7 +901,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                         &mut self.guest,
                         &mut self.state,
                         &mut self.pending,
-                        &Call::WriteFile { path: &self.path, at: 0, bytes: &[] },
+                        &Call::WriteFile { path: &self.buffers.0.path, at: 0, bytes: &[] },
                         Pending::OpenWriteCreate { flags, truncated: true },
                     )
                 }
@@ -818,54 +917,64 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                     FileKind::File => Kind::File,
                     FileKind::Dir => Kind::Dir,
                 };
-                let ino = ino_of(&self.path);
+                let ino = ino_of(&self.buffers.0.path);
                 self.finish(Ok(Ret::Stat(StatOut { kind, len, ino })))
             }
             (Pending::Chdir, Got::Stat { kind: FileKind::Dir, .. }) => {
-                self.cwd.clear();
-                self.cwd.extend_from_slice(&self.path);
+                let buffers = &mut self.buffers.0;
+                buffers.cwd.clear();
+                buffers.cwd.extend_from_slice(&buffers.path);
                 self.finish(Ok(Ret::Int(0)))
             }
             (Pending::Chdir, Got::Stat { kind: FileKind::File, .. }) => self.finish(Err(Errno::NotDir)),
             (Pending::Readlink, Got::Stat { .. }) => self.finish(Err(Errno::Inval)),
             (Pending::Realpath, Got::Stat { .. }) => {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(&self.path);
+                let buffers = &mut self.buffers.0;
+                buffers.scratch.clear();
+                buffers.scratch.extend_from_slice(&buffers.path);
                 self.finish(Ok(Ret::Scratch))
             }
             (Pending::Getenv, Got::Value { set }) => {
                 let value = self.scratch_owned();
-                let at = self.remember(&value, set)?;
+                let at = self.remember(&value, set);
+                value.drop_with(alloc);
+                let at = at?;
                 self.finish(Ok(Ret::Env(set.then_some(at))))
             }
             (Pending::Environ, Got::Bytes) => {
-                let words = if self.vars.is_empty() {
+                let words = if self.buffers.0.vars.is_empty() {
                     self.scratch_owned()
                 } else {
-                    let mut merged = Vec::new_in(self.alloc);
-                    for word in self.scratch.split_inclusive(|b| *b == 0) {
+                    let mut keys = Vec::with_capacity(self.buffers.0.vars.len());
+                    for var in self.buffers.0.vars.iter() {
+                        keys.push(&var.text[..var.name_len as usize]);
+                    }
+                    keys.sort_unstable();
+                    let mut merged = Vec::new();
+                    for word in self.buffers.0.scratch.split_inclusive(|b| *b == 0) {
                         let entry = word.strip_suffix(&[0]).unwrap_or(word);
                         let key = match entry.iter().position(|b| *b == b'=') {
                             Some(eq) => &entry[..eq],
                             None => entry,
                         };
-                        if self.find_var(key).is_none() {
+                        if keys.binary_search(&key).is_err() {
                             merged.extend_from_slice(word);
                         }
                     }
-                    for var in self.vars.iter() {
+                    for var in self.buffers.0.vars.iter() {
                         if var.set {
                             merged.extend_from_slice(&var.text);
                         }
                     }
+                    keys.drop_with(alloc);
                     merged
                 };
-                self.env_all = Some(words);
+                replace_linear(&mut self.buffers.0.env_all, Some(words)).drop_with(alloc);
                 self.finish(Ok(Ret::State))
             }
             (Pending::Args, Got::Bytes) => {
                 let words = self.scratch_owned();
-                self.args = Some(words);
+                replace_linear(&mut self.buffers.0.args, Some(words)).drop_with(alloc);
                 self.finish(Ok(Ret::State))
             }
             (Pending::Clock, Got::Clock(ns)) => self.finish(Ok(Ret::Nanos(ns))),
@@ -878,7 +987,8 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             (Pending::WriteOut { open, len, at, moves }, Got::Done) => {
                 let data_at = at as usize;
                 let held = &mut self.held;
-                let Some(Some(Open { desc: Desc::Out { shadow, at: offset, .. }, .. })) = self.opens.get_mut(open as usize) else {
+                let buffers = &mut self.buffers.0;
+                let Some(Some(Open { desc: Desc::Out { shadow, at: offset, .. }, .. })) = buffers.opens.get_mut_at(open as usize) else {
                     return self.finish(Err(Errno::BadF));
                 };
                 let end = data_at + len;
@@ -886,14 +996,14 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                     *held += (end - shadow.len()) as u64;
                     shadow.resize(end, 0);
                 }
-                shadow[data_at..end].copy_from_slice(&self.path2[..len]);
+                shadow[data_at..end].copy_from_slice(&buffers.path2[..len]);
                 if moves {
                     *offset = end as u64;
                 }
                 self.finish(Ok(Ret::Int(len as i64)))
             }
             (Pending::SetLen { open, len }, Got::Done) => {
-                if let Some(Some(Open { desc: Desc::Out { shadow, .. }, .. })) = self.opens.get_mut(open as usize) {
+                if let Some(Some(Open { desc: Desc::Out { shadow, .. }, .. })) = self.buffers.0.opens.get_mut_at(open as usize) {
                     let cur = shadow.len() as u64;
                     if len >= cur {
                         self.held += len - cur;
@@ -912,13 +1022,13 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             (Pending::Denied { errno }, _) => self.finish(Err(errno)),
             (Pending::Spawn { actions }, Got::Spawned { status }) => self.spawned_answer(actions, status),
             (Pending::SpawnForward { pid, err_left: true }, Got::Done) => {
-                let (split, len) = (self.spawned_split, self.spawned.len());
+                let (split, len) = (self.spawned_split, self.buffers.0.spawned.len());
                 if split < len {
                     return ask_guest(
                         &mut self.guest,
                         &mut self.state,
                         &mut self.pending,
-                        &Call::Write { stream: Stream::Err, bytes: &self.spawned[split..] },
+                        &Call::Write { stream: Stream::Err, bytes: &self.buffers.0.spawned[split..] },
                         Pending::SpawnForward { pid, err_left: false },
                     );
                 }
@@ -932,39 +1042,46 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
 
     // ---- descriptors --------------------------------------------------------------------
 
-    fn open_of(&self, fd: Fd) -> Option<&Open<'a>> {
-        let at = (*self.fds.get(usize::try_from(fd.0).ok()?)?)?;
-        self.opens.get(at as usize)?.as_ref()
+    fn open_of(&self, fd: Fd) -> Option<&Open> {
+        let at = (*self.buffers.0.fds.get(usize::try_from(fd.0).ok()?)?)?;
+        self.buffers.0.opens.get(at as usize)?.as_ref()
     }
 
-    fn open_of_mut(&mut self, fd: Fd) -> Option<&mut Open<'a>> {
-        let at = (*self.fds.get(usize::try_from(fd.0).ok()?)?)?;
-        self.opens.get_mut(at as usize)?.as_mut()
+    fn open_of_mut(&mut self, fd: Fd) -> Option<&mut Open> {
+        let at = (*self.buffers.0.fds.get(usize::try_from(fd.0).ok()?)?)?;
+        self.buffers.0.opens.get_mut_at(at as usize)?.as_mut()
     }
 
     /// The lowest free number, as POSIX gives (`EMFILE` past the cap).
     fn lowest_free(&self, from: usize) -> Result<usize, Errno> {
-        let free = (from..self.fds.len()).find(|at| self.fds[*at].is_none()).unwrap_or(self.fds.len().max(from));
+        let fds = &self.buffers.0.fds;
+        let free = (from..fds.len()).find(|at| fds[*at].is_none()).unwrap_or(fds.len().max(from));
         if free >= self.limits.most_fds as usize { Err(Errno::MFile) } else { Ok(free) }
     }
 
     fn bind(&mut self, number: usize, open: u32) {
-        while self.fds.len() <= number {
-            self.fds.push(None);
+        while self.buffers.0.fds.len() <= number {
+            with alloc = self.buffers.1 { self.buffers.0.fds.push(None); }
         }
-        self.fds[number] = Some(open);
+        self.buffers.0.fds[number] = Some(open);
     }
 
-    fn install(&mut self, desc: Desc<'a>) -> Result<Fd, Errno> {
-        let number = self.lowest_free(0)?;
-        let open = match self.opens.iter().position(Option::is_none) {
+    fn install(&mut self, #[blaze::consumes] desc: Desc) -> Result<Fd, Errno> {
+        let number = match self.lowest_free(0) {
+            Ok(number) => number,
+            Err(errno) => {
+                desc.drop_with(self.buffers.1);
+                return Err(errno);
+            }
+        };
+        let open = match self.buffers.0.opens.iter().position(Option::is_none) {
             Some(at) => {
-                self.opens[at] = Some(Open { desc, refs: 1 });
+                replace_linear(&mut self.buffers.0.opens[at], Some(Open { desc, refs: 1 })).drop_with(self.buffers.1);
                 at
             }
             None => {
-                self.opens.push(Some(Open { desc, refs: 1 }));
-                self.opens.len() - 1
+                with alloc = self.buffers.1 { self.buffers.0.opens.push(Some(Open { desc, refs: 1 })); }
+                self.buffers.0.opens.len() - 1
             }
         };
         self.bind(number, open as u32);
@@ -973,50 +1090,53 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
 
     /// `close`.
     pub fn close(&mut self, fd: Fd) -> Result<(), Errno> {
+        let alloc = self.buffers.1;
         let number = usize::try_from(fd.0).map_err(|_| Errno::BadF)?;
-        let at = self.fds.get_mut(number).and_then(Option::take).ok_or(Errno::BadF)? as usize;
-        let Some(open) = self.opens[at].as_mut() else { return Err(Errno::BadF) };
+        let at = self.buffers.0.fds.get_mut(number).and_then(Option::take).ok_or(Errno::BadF)? as usize;
+        let Some(open) = self.buffers.0.opens[at].as_mut() else { return Err(Errno::BadF) };
         open.refs -= 1;
         if open.refs == 0 {
-            match self.opens[at].take().map(|open| open.desc) {
-                Some(Desc::File { bytes, .. } | Desc::Out { shadow: bytes, .. }) => self.held -= bytes.len() as u64,
-                Some(Desc::PipeRead { pipe }) => {
-                    let p = &mut self.pipes[pipe as usize];
+            let open = take_option(&mut self.buffers.0.opens[at]).ok_or(Errno::BadF)?;
+            match &open.desc {
+                Desc::File { bytes, .. } | Desc::Out { shadow: bytes, .. } => self.held -= bytes.len() as u64,
+                Desc::PipeRead { pipe } => {
+                    let p = &mut self.buffers.0.pipes[*pipe as usize];
                     p.readers -= 1;
                     if p.readers == 0 {
                         self.held -= (p.bytes.len() - p.at) as u64;
-                        p.bytes = Vec::new_in(self.alloc);
+                        with alloc = alloc { p.bytes.clear_and_free(); }
                         p.at = 0;
                     }
                 }
-                Some(Desc::PipeWrite { pipe }) => {
-                    let p = &mut self.pipes[pipe as usize];
+                Desc::PipeWrite { pipe } => {
+                    let p = &mut self.buffers.0.pipes[*pipe as usize];
                     p.writers -= 1;
                     if p.writers == 0 && p.readers == 0 {
                         self.held -= (p.bytes.len() - p.at) as u64;
-                        p.bytes = Vec::new_in(self.alloc);
+                        with alloc = alloc { p.bytes.clear_and_free(); }
                         p.at = 0;
                     }
                 }
-                _ => {}
+                Desc::Std(_) | Desc::Null | Desc::DirStub { .. } | Desc::Dir { .. } => {}
             }
+            open.drop_with(alloc);
         }
         Ok(())
     }
 
     /// `dup` (`min` 0) and `fcntl(F_DUPFD, min)`: the lowest free number at least `min`.
     pub fn dup(&mut self, fd: Fd, min: i32) -> Result<Fd, Errno> {
-        let at = self.fds.get(usize::try_from(fd.0).map_err(|_| Errno::BadF)?).copied().flatten().ok_or(Errno::BadF)?;
+        let alloc = self.buffers.1;
+        let at = self.buffers.0.fds.get(usize::try_from(fd.0).map_err(|_| Errno::BadF)?).copied().flatten().ok_or(Errno::BadF)?;
         let number = self.lowest_free(usize::try_from(min).map_err(|_| Errno::Inval)?)?;
         if self.plant.has(SysPlant::DupCopies) {
             // The plant: a copy of the description, so the offset is no longer shared.
-            if let Some(Open { desc: Desc::File { path, bytes, at: offset }, .. }) = self.opens[at as usize].as_ref() {
-                let (mut p, mut b) = (Vec::new_in(self.alloc), Vec::new_in(self.alloc));
-                p.extend_from_slice(path);
-                b.extend_from_slice(bytes);
-                let offset = *offset;
-                self.opens.push(Some(Open { desc: Desc::File { path: p, bytes: b, at: offset }, refs: 1 }));
-                let fresh = self.opens.len() as u32 - 1;
+            if let Some(Open { desc: Desc::File { path, bytes, at: offset }, .. }) = self.buffers.0.opens[at as usize].as_ref() {
+                with alloc = alloc {
+                    let desc = Desc::File { path: Vec::from_slice(path), bytes: Vec::from_slice(bytes), at: *offset };
+                    self.buffers.0.opens.push(Some(Open { desc, refs: 1 }));
+                }
+                let fresh = self.buffers.0.opens.len() as u32 - 1;
                 self.bind(number, fresh);
                 return Ok(Fd(number as i32));
             }
@@ -1027,19 +1147,16 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     }
 
     fn bump(&mut self, at: u32) {
-        if let Some(Some(open)) = self.opens.get_mut(at as usize) {
+        // A duplicate shares one open description. Its pipe endpoint is released
+        // once, on the last close of that description.
+        if let Some(Some(open)) = self.buffers.0.opens.get_mut_at(at as usize) {
             open.refs += 1;
-            match open.desc {
-                Desc::PipeRead { pipe } => self.pipes[pipe as usize].readers += 1,
-                Desc::PipeWrite { pipe } => self.pipes[pipe as usize].writers += 1,
-                _ => {}
-            }
         }
     }
 
     /// `dup2`.
     pub fn dup2(&mut self, fd: Fd, to: Fd) -> Result<Fd, Errno> {
-        let at = self.fds.get(usize::try_from(fd.0).map_err(|_| Errno::BadF)?).copied().flatten().ok_or(Errno::BadF)?;
+        let at = self.buffers.0.fds.get(usize::try_from(fd.0).map_err(|_| Errno::BadF)?).copied().flatten().ok_or(Errno::BadF)?;
         let number = usize::try_from(to.0).map_err(|_| Errno::BadF)?;
         if number >= self.limits.most_fds as usize {
             return Err(Errno::BadF);
@@ -1047,7 +1164,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         if fd == to {
             return Ok(to);
         }
-        if self.fds.get(number).copied().flatten().is_some() {
+        if self.buffers.0.fds.get(number).copied().flatten().is_some() {
             self.close(to)?;
         }
         self.bump(at);
@@ -1058,11 +1175,12 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     /// `read` (`at` `None`) and `pread`.
     pub fn read(&mut self, fd: Fd, buf: &mut [u8], place: Option<u64>) -> Result<usize, Errno> {
         let past_end = self.plant.has(SysPlant::ReadPastEnd);
-        let pipes = &mut self.pipes;
+        let buffers = &mut self.buffers.0;
+        let pipes = &mut buffers.pipes;
         let held = &mut self.held;
         let number = usize::try_from(fd.0).map_err(|_| Errno::BadF)?;
-        let open = self.fds.get(number).copied().flatten().ok_or(Errno::BadF)?;
-        let open = self.opens.get_mut(open as usize).and_then(Option::as_mut).ok_or(Errno::BadF)?;
+        let open = buffers.fds.get(number).copied().flatten().ok_or(Errno::BadF)?;
+        let open = buffers.opens.get_mut_at(open as usize).and_then(Option::as_mut).ok_or(Errno::BadF)?;
         let (bytes, offset): (&[u8], &mut u64) = match &mut open.desc {
             Desc::Std(None) | Desc::Null => return Ok(0),
             Desc::Std(Some(_)) | Desc::PipeWrite { .. } => return Err(Errno::BadF),
@@ -1164,10 +1282,11 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     pub fn open(&mut self, at: i32, path: &[u8], flags: i32) -> Result<(), Fault> {
         self.begin()?;
         let c = consts(self.os);
-        if let Err(errno) = self.resolve_into_path(at, path) {
+        let resolved = with alloc = self.buffers.1 { self.resolve_into_path(at, path) };
+        if let Err(errno) = resolved {
             return self.finish(Err(errno));
         }
-        if self.path[..] == b"/dev/null"[..] {
+        if self.buffers.0.path[..] == b"/dev/null"[..] {
             let opened = self.install(Desc::Null);
             return self.finish(opened.map(|fd| Ret::Int(fd.0 as i64)));
         }
@@ -1182,7 +1301,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                         &mut self.guest,
                         &mut self.state,
                         &mut self.pending,
-                        &Call::Look { path: &self.path, want: Want::List },
+                        &Call::Look { path: &self.buffers.0.path, want: Want::List },
                         Pending::List { fd: fd.0, opened: true },
                     ),
                     Err(errno) => self.finish(Err(errno)),
@@ -1192,7 +1311,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 &mut self.guest,
                 &mut self.state,
                 &mut self.pending,
-                &Call::Look { path: &self.path, want: Want::Read },
+                &Call::Look { path: &self.buffers.0.path, want: Want::Read },
                 Pending::OpenRead,
             );
         }
@@ -1202,7 +1321,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 &mut self.guest,
                 &mut self.state,
                 &mut self.pending,
-                &Call::SetLen { path: &self.path, len: 0 },
+                &Call::SetLen { path: &self.buffers.0.path, len: 0 },
                 Pending::OpenWriteCreate { flags, truncated: true },
             );
         }
@@ -1217,7 +1336,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             &mut self.guest,
             &mut self.state,
             &mut self.pending,
-            &Call::Look { path: &self.path, want },
+            &Call::Look { path: &self.buffers.0.path, want },
             Pending::OpenWriteLook { flags },
         )
     }
@@ -1231,10 +1350,10 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     /// `fdopendir`: a stub is listed; a stream is itself.
     pub fn fdopendir(&mut self, fd: Fd) -> Result<(), Fault> {
         self.begin()?;
-        let Some(open) = usize::try_from(fd.0).ok().and_then(|n| self.fds.get(n).copied().flatten()) else {
+        let Some(open) = usize::try_from(fd.0).ok().and_then(|n| self.buffers.0.fds.get(n).copied().flatten()) else {
             return self.finish(Err(Errno::BadF));
         };
-        match self.opens.get(open as usize).and_then(Option::as_ref).map(|open| &open.desc) {
+        match self.buffers.0.opens.get(open as usize).and_then(Option::as_ref).map(|open| &open.desc) {
             Some(Desc::Dir { .. }) => self.finish(Ok(Ret::Int(fd.0 as i64))),
             Some(Desc::DirStub { path }) => ask_guest(
                 &mut self.guest,
@@ -1306,26 +1425,29 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
 
     fn look(&mut self, at: i32, path: &[u8], pending: Pending) -> Result<(), Fault> {
         self.begin()?;
-        if let Err(errno) = self.resolve_into_path(at, path) {
+        let resolved = with alloc = self.buffers.1 { self.resolve_into_path(at, path) };
+        if let Err(errno) = resolved {
             return self.finish(Err(errno));
         }
-        ask_guest(&mut self.guest, &mut self.state, &mut self.pending, &Call::Look { path: &self.path, want: Want::Stat }, pending)
+        ask_guest(&mut self.guest, &mut self.state, &mut self.pending, &Call::Look { path: &self.buffers.0.path, want: Want::Stat }, pending)
     }
 
     /// `write`, `pwrite` (`at` given) and `writev` (gathered by the caller).
     pub fn write(&mut self, fd: Fd, bytes: &[u8], at: Option<u64>) -> Result<(), Fault> {
+        let alloc = self.buffers.1;
         self.begin()?;
         let Some(number) = usize::try_from(fd.0).ok() else { return self.finish(Err(Errno::BadF)) };
-        let Some(open) = self.fds.get(number).copied().flatten() else { return self.finish(Err(Errno::BadF)) };
+        let Some(open) = self.buffers.0.fds.get(number).copied().flatten() else { return self.finish(Err(Errno::BadF)) };
         let len = bytes.len();
-        match self.opens[open as usize].as_mut().map(|open| &mut open.desc) {
+        let buffers = &mut self.buffers.0;
+        match buffers.opens[open as usize].as_mut().map(|open| &mut open.desc) {
             Some(Desc::Std(Some(stream))) => {
                 let stream = *stream;
                 self.ask(&Call::Write { stream, bytes }, Pending::Done { ret: len as i64 })
             }
             Some(Desc::Null) => self.finish(Ok(Ret::Int(len as i64))),
             Some(Desc::PipeWrite { pipe }) => {
-                let pipe = &mut self.pipes[*pipe as usize];
+                let pipe = &mut buffers.pipes[*pipe as usize];
                 if pipe.readers == 0 {
                     return self.finish(Err(Errno::Pipe));
                 }
@@ -1349,7 +1471,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                         pipe.at = 0;
                     }
                 }
-                pipe.bytes.extend_from_slice(bytes);
+                with alloc = alloc { pipe.bytes.extend_from_slice(bytes); }
                 self.held += len as u64;
                 self.finish(Ok(Ret::Int(len as i64)))
             }
@@ -1369,8 +1491,8 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                     return self.finish(Err(Errno::FBig));
                 }
                 // The bytes are kept for the shadow until the host says done.
-                self.path2.clear();
-                self.path2.extend_from_slice(bytes);
+                buffers.path2.clear();
+                with alloc = alloc { buffers.path2.extend_from_slice(bytes); }
                 let pending = Pending::WriteOut { open, len, at: place, moves: at.is_none() };
                 ask_guest(
                     &mut self.guest,
@@ -1389,10 +1511,10 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     /// `ftruncate`: an output file's length.
     pub fn ftruncate(&mut self, fd: Fd, len: u64) -> Result<(), Fault> {
         self.begin()?;
-        let Some(open) = usize::try_from(fd.0).ok().and_then(|n| self.fds.get(n).copied().flatten()) else {
+        let Some(open) = usize::try_from(fd.0).ok().and_then(|n| self.buffers.0.fds.get(n).copied().flatten()) else {
             return self.finish(Err(Errno::BadF));
         };
-        match self.opens[open as usize].as_ref().map(|open| &open.desc) {
+        match self.buffers.0.opens[open as usize].as_ref().map(|open| &open.desc) {
             Some(Desc::Out { path, shadow, .. }) => {
                 let growth = len.saturating_sub(shadow.len() as u64);
                 if len > self.limits.most_file
@@ -1424,36 +1546,40 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
 
     pub fn rename(&mut self, from_at: i32, from: &[u8], to_at: i32, to: &[u8]) -> Result<(), Fault> {
         self.begin()?;
-        if let Err(errno) = self.resolve_into_path(to_at, to) {
+        let resolved = with alloc = self.buffers.1 { self.resolve_into_path(to_at, to) };
+        if let Err(errno) = resolved {
             return self.finish(Err(errno));
         }
-        // Stash resolved `to` in `self.scratch` (unused while sending) so `resolve_into_path`
-        // can reuse `self.path` and `self.path2` for `from` without any heap allocation.
-        core::mem::swap(&mut self.path, &mut self.scratch);
-        if let Err(errno) = self.resolve_into_path(from_at, from) {
+        // Stash resolved `to` in `self.buffers.0.scratch` (unused while sending) so `resolve_into_path`
+        // can reuse `self.buffers.0.path` and `self.buffers.0.path2` for `from` without any heap allocation.
+        let buffers = &mut self.buffers.0;
+        swap_linear(&mut buffers.path, &mut buffers.scratch);
+        let resolved = with alloc = self.buffers.1 { self.resolve_into_path(from_at, from) };
+        if let Err(errno) = resolved {
             return self.finish(Err(errno));
         }
         ask_guest(
             &mut self.guest,
             &mut self.state,
             &mut self.pending,
-            &Call::Rename { from: &self.path, to: &self.scratch },
+            &Call::Rename { from: &self.buffers.0.path, to: &self.buffers.0.scratch },
             Pending::Done { ret: 0 },
         )
     }
 
     fn path_call(&mut self, at: i32, path: &[u8], call: impl for<'p> Fn(&'p [u8]) -> Call<'p>) -> Result<(), Fault> {
         self.begin()?;
-        if let Err(errno) = self.resolve_into_path(at, path) {
+        let resolved = with alloc = self.buffers.1 { self.resolve_into_path(at, path) };
+        if let Err(errno) = resolved {
             return self.finish(Err(errno));
         }
-        ask_guest(&mut self.guest, &mut self.state, &mut self.pending, &call(&self.path), Pending::Done { ret: 0 })
+        ask_guest(&mut self.guest, &mut self.state, &mut self.pending, &call(&self.buffers.0.path), Pending::Done { ret: 0 })
     }
 
     // ---- the environment ----------------------------------------------------------------
 
     fn find_var(&self, name: &[u8]) -> Option<usize> {
-        self.vars.iter().rposition(|var| &var.text[..var.name_len as usize] == name)
+        self.buffers.0.vars.iter().rposition(|var| &var.text[..var.name_len as usize] == name)
     }
 
     #[cfg(feature = "child")]
@@ -1464,38 +1590,28 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         if self.find_var(name).is_some() {
             return false;
         }
-        if let Some(words) = &self.env_all
+        if let Some(words) = &self.buffers.0.env_all
             && words_has_var(words, name)
         {
             return false;
         }
-        self.vars.len() < self.limits.most_env as usize
+        self.buffers.0.vars.len() < self.limits.most_env as usize
     }
 
-    fn remember(&mut self, value: &[u8], set: bool) -> Result<u32, Fault> {
-        if let Some(at) = self.find_var(&self.path2) {
-            let var = &mut self.vars[at];
-            var.text.clear();
-            var.text.extend_from_slice(&self.path2);
-            var.text.push(b'=');
-            var.text.extend_from_slice(value);
-            var.text.push(0);
-            var.name_len = self.path2.len() as u32;
-            var.set = set;
+    fn remember(&mut self, value: &[u8], set: bool) -> Result<u32, Fault> using alloc: Alloc<'_> {
+        if let Some(at) = self.find_var(&self.buffers.0.path2) {
+            let buffers = &mut self.buffers.0;
+            buffers.vars[at].assign(&buffers.path2, value, set);
             return Ok(at as u32);
         }
-        if self.vars.len() >= self.limits.most_env as usize {
+        if self.buffers.0.vars.len() >= self.limits.most_env as usize {
             return Err(self.broke(Fault::EnvFull { most: self.limits.most_env }));
         }
-        // `self.path2` holds the name the call asked (see `getenv`).
-        let mut text = Vec::new_in(self.alloc);
-        text.extend_from_slice(&self.path2);
-        text.push(b'=');
-        text.extend_from_slice(value);
-        text.push(0);
-        let name_len = self.path2.len() as u32;
-        self.vars.push(Var { text, name_len, set });
-        Ok(self.vars.len() as u32 - 1)
+        // `self.buffers.0.path2` holds the name the call asked (see `getenv`).
+        let mut var = Var { text: Vec::new(), name_len: 0, set };
+        var.assign(&self.buffers.0.path2, value, set);
+        self.buffers.0.vars.push(var);
+        Ok(self.buffers.0.vars.len() as u32 - 1)
     }
 
     /// `getenv`: the overlay or an earlier answer, else one `Env` call (the host records the
@@ -1507,59 +1623,54 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         }
         if let Some(at) = self.find_var(name) {
             if !self.plant.has(SysPlant::EnvAskedTwice) {
-                let set = self.vars[at].set;
+                let set = self.buffers.0.vars[at].set;
                 return self.finish(Ok(Ret::Env(set.then_some(at as u32))));
             }
         }
-        self.path2.clear();
-        self.path2.extend_from_slice(name);
+        self.buffers.0.path2.clear();
+        with alloc = self.buffers.1 { self.buffers.0.path2.extend_from_slice(name); }
         self.ask(&Call::Env { name }, Pending::Getenv)
     }
 
     /// `setenv` (`value` `Some`) and `unsetenv`: the overlay only; nothing crosses, nothing is
     /// recorded (the run's own value is no fact of the world).
     pub fn setenv(&mut self, name: &[u8], value: Option<&[u8]>, overwrite: bool) -> Result<(), Errno> {
+        let alloc = self.buffers.1;
         if name.is_empty() || name.contains(&b'=') || name.contains(&0) {
             return Err(Errno::Inval);
         }
         if let Some(at) = self.find_var(name) {
-            if !overwrite && self.vars[at].set {
+            if !overwrite && self.buffers.0.vars[at].set {
                 return Ok(());
             }
-            let var = &mut self.vars[at];
-            var.text.clear();
-            var.text.extend_from_slice(name);
-            var.text.push(b'=');
-            var.text.extend_from_slice(value.unwrap_or(&[]));
-            var.text.push(0);
-            var.name_len = name.len() as u32;
-            var.set = value.is_some();
-            self.env_all = None;
+            with alloc = alloc {
+                self.buffers.0.vars[at].assign(name, value.unwrap_or(&[]), value.is_some());
+            }
+            take_option(&mut self.buffers.0.env_all).drop_with(alloc);
             return Ok(());
         }
         if !overwrite
-            && let Some(words) = &self.env_all
+            && let Some(words) = &self.buffers.0.env_all
             && words_has_var(words, name)
         {
             return Ok(());
         }
-        if self.vars.len() >= self.limits.most_env as usize {
+        if self.buffers.0.vars.len() >= self.limits.most_env as usize {
             return Err(Errno::NoMem);
         }
-        let mut text = Vec::new_in(self.alloc);
-        text.extend_from_slice(name);
-        text.push(b'=');
-        text.extend_from_slice(value.unwrap_or(&[]));
-        text.push(0);
-        self.vars.push(Var { text, name_len: name.len() as u32, set: value.is_some() });
-        self.env_all = None;
+        with alloc = alloc {
+            let mut var = Var { text: Vec::new(), name_len: 0, set: false };
+            var.assign(name, value.unwrap_or(&[]), value.is_some());
+            self.buffers.0.vars.push(var);
+        }
+        take_option(&mut self.buffers.0.env_all).drop_with(alloc);
         Ok(())
     }
 
     /// Every variable (`environ`, `_NSGetEnviron`): one `EnvAll` call, the first time.
     pub fn environ(&mut self) -> Result<(), Fault> {
         self.begin()?;
-        if self.env_all.is_some() {
+        if self.buffers.0.env_all.is_some() {
             return self.finish(Ok(Ret::State));
         }
         self.ask(&Call::EnvAll, Pending::Environ)
@@ -1653,9 +1764,9 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
 
     /// `pipe`: `(read, write)`.
     pub fn pipe(&mut self) -> Result<(Fd, Fd), Errno> {
-        let pipe = match self.pipes.iter().position(|p| p.readers == 0 && p.writers == 0) {
+        let pipe = match self.buffers.0.pipes.iter().position(|p| p.readers == 0 && p.writers == 0) {
             Some(at) => {
-                let p = &mut self.pipes[at];
+                let p = &mut self.buffers.0.pipes[at];
                 p.bytes.clear();
                 p.at = 0;
                 p.writers = 1;
@@ -1663,14 +1774,14 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                 at as u32
             }
             None => {
-                self.pipes.push(Pipe { bytes: Vec::new_in(self.alloc), at: 0, writers: 1, readers: 1 });
-                self.pipes.len() as u32 - 1
+                with alloc = self.buffers.1 { self.buffers.0.pipes.push(Pipe { bytes: Vec::new(), at: 0, writers: 1, readers: 1 }); }
+                self.buffers.0.pipes.len() as u32 - 1
             }
         };
         let read = match self.install(Desc::PipeRead { pipe }) {
             Ok(fd) => fd,
             Err(errno) => {
-                let p = &mut self.pipes[pipe as usize];
+                let p = &mut self.buffers.0.pipes[pipe as usize];
                 p.readers = 0;
                 p.writers = 0;
                 return Err(errno);
@@ -1680,7 +1791,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             Ok(write) => Ok((read, write)),
             Err(errno) => {
                 let _ = self.close(read);
-                self.pipes[pipe as usize].writers = 0;
+                self.buffers.0.pipes[pipe as usize].writers = 0;
                 Err(errno)
             }
         }
@@ -1688,38 +1799,45 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
 
     /// `posix_spawn_file_actions_init`: a handle child.rs writes into the caller's object.
     pub fn actions_new(&mut self) -> u32 {
-        let fresh = Actions { dup2: Vec::new_in(self.alloc), chdir: None };
-        match self.actions.iter().position(Option::is_none) {
+        let fresh = Actions { dup2: Vec::new(), chdir: None };
+        match self.buffers.0.actions.iter().position(Option::is_none) {
             Some(at) => {
-                self.actions[at] = Some(fresh);
+                replace_linear(&mut self.buffers.0.actions[at], Some(fresh)).drop_with(self.buffers.1);
                 at as u32
             }
             None => {
-                self.actions.push(Some(fresh));
-                self.actions.len() as u32 - 1
+                with alloc = self.buffers.1 { self.buffers.0.actions.push(Some(fresh)); }
+                self.buffers.0.actions.len() as u32 - 1
             }
         }
     }
 
     /// `posix_spawn_file_actions_destroy`: reclaims the recorded action slot and its buffers.
     pub fn actions_destroy(&mut self, actions: u32) -> Result<(), Errno> {
-        let slot = self.actions.get_mut(actions as usize).ok_or(Errno::Inval)?;
-        if slot.is_none() {
-            return Err(Errno::Inval);
-        }
-        *slot = None;
+        let alloc = self.buffers.1;
+        let slot = self.buffers.0.actions.get_mut_at(actions as usize).ok_or(Errno::Inval)?;
+        take_option(slot).ok_or(Errno::Inval)?.drop_with(alloc);
         Ok(())
     }
 
     pub fn actions_dup2(&mut self, actions: u32, fd: i32, to: i32) -> Result<(), Errno> {
-        self.actions.get_mut(actions as usize).and_then(Option::as_mut).ok_or(Errno::Inval)?.dup2.push((fd, to));
+        let alloc = self.buffers.1;
+        let action = self.buffers.0.actions.get_mut_at(actions as usize).and_then(Option::as_mut).ok_or(Errno::Inval)?;
+        with alloc = alloc { action.dup2.push((fd, to)); }
         Ok(())
     }
 
     pub fn actions_chdir(&mut self, actions: u32, path: &[u8]) -> Result<(), Errno> {
-        let mut owned = Vec::new_in(self.alloc);
-        owned.extend_from_slice(path);
-        self.actions.get_mut(actions as usize).and_then(Option::as_mut).ok_or(Errno::Inval)?.chdir = Some(owned);
+        let alloc = self.buffers.1;
+        let action = self.buffers.0.actions.get_mut_at(actions as usize).and_then(Option::as_mut).ok_or(Errno::Inval)?;
+        with alloc = alloc {
+            if let Some(dir) = &mut action.chdir {
+                dir.clear();
+                dir.extend_from_slice(path);
+            } else {
+                replace_linear(&mut action.chdir, Some(Vec::from_slice(path))).drop_with(alloc);
+            }
+        }
         Ok(())
     }
 
@@ -1727,62 +1845,57 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     /// `envp` words, both NUL-ended (`Words`).
     pub fn spawn(&mut self, program: &[u8], args: &[u8], env: &[u8], actions: Option<u32>) -> Result<(), Fault> {
         self.begin()?;
-        if self.children.len() >= self.limits.most_spawns as usize {
+        if self.buffers.0.children.len() >= self.limits.most_spawns as usize {
             return self.finish(Err(Errno::Again));
         }
         let (Some(args), Some(env)) = (Words::new(args), Words::new(env)) else { return self.finish(Err(Errno::Inval)) };
+        let alloc = self.buffers.1;
         let act = match actions {
-            Some(at) => match self.actions.get(at as usize).and_then(Option::as_ref) {
-                Some(act) => Some((at, act)),
+            Some(at) => match self.buffers.0.actions.get(at as usize).and_then(Option::as_ref) {
+                Some(act) => Some(act),
                 None => return self.finish(Err(Errno::Inval)),
             },
             None => None,
         };
         // The command's own stdin: a pipe or a file put on 0 has no wire field, so it is
         // refused by name rather than dropped (rule 3).
-        if let Some((_, act)) = act
+        if let Some(act) = act
             && act.dup2.iter().any(|(fd, to)| *to == 0 && !matches!(self.open_of(Fd(*fd)).map(|o| &o.desc), Some(Desc::Null)))
         {
             return self.finish(Err(Errno::NotSup));
         }
-        let has_chdir = if let Some((_, act)) = act
-            && let Some(path) = &act.chdir
-        {
-            self.scratch.clear();
-            self.scratch.extend_from_slice(path);
-            true
-        } else {
-            false
-        };
-        if has_chdir {
-            let mut raw = Vec::new_in(self.alloc);
-            core::mem::swap(&mut raw, &mut self.scratch);
-            let res = self.resolve_into_path(consts(self.os).at_fdcwd, &raw);
-            core::mem::swap(&mut raw, &mut self.scratch);
-            if let Err(errno) = res {
-                return self.finish(Err(errno));
+        if let Some(at) = actions {
+            let buffers = &mut self.buffers.0;
+            if let Some(path) = buffers.actions[at as usize].as_ref().and_then(|action| action.chdir.as_ref()) {
+                buffers.scratch.clear();
+                with alloc = alloc { buffers.scratch.extend_from_slice(path); }
+                let raw = self.scratch_owned();
+                let res = with alloc = alloc { self.resolve_into_path(consts(self.os).at_fdcwd, &raw) };
+                replace_linear(&mut self.buffers.0.scratch, raw).drop_with(alloc);
+                if let Err(errno) = res {
+                    return self.finish(Err(errno));
+                }
+                return ask_guest(
+                    &mut self.guest,
+                    &mut self.state,
+                    &mut self.pending,
+                    &Call::Spawn { program, args, env, cwd: &self.buffers.0.path },
+                    Pending::Spawn { actions },
+                );
             }
-            ask_guest(
-                &mut self.guest,
-                &mut self.state,
-                &mut self.pending,
-                &Call::Spawn { program, args, env, cwd: &self.path },
-                Pending::Spawn { actions },
-            )
-        } else {
-            ask_guest(
-                &mut self.guest,
-                &mut self.state,
-                &mut self.pending,
-                &Call::Spawn { program, args, env, cwd: &self.cwd },
-                Pending::Spawn { actions },
-            )
         }
+        ask_guest(
+            &mut self.guest,
+            &mut self.state,
+            &mut self.pending,
+            &Call::Spawn { program, args, env, cwd: &self.buffers.0.cwd },
+            Pending::Spawn { actions },
+        )
     }
 
     /// The pipe a spawn's actions put on `stream`'s number, if any.
     fn pipe_on(&self, actions: Option<u32>, number: i32) -> Option<Option<u32>> {
-        let act = self.actions.get(actions? as usize)?.as_ref()?;
+        let act = self.buffers.0.actions.get(actions? as usize)?.as_ref()?;
         let (fd, _) = act.dup2.iter().rev().find(|(_, to)| *to == number)?;
         Some(match self.open_of(Fd(*fd)).map(|open| &open.desc) {
             Some(Desc::PipeWrite { pipe }) => Some(*pipe),
@@ -1790,15 +1903,16 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         })
     }
 
-    fn spawned_answer(&mut self, actions: Option<u32>, status: i32) -> Result<(), Fault> {
-        let pid = 100 + self.children.len() as i32;
-        self.children.push(Child { pid, status, reaped: false });
+    fn spawned_answer(&mut self, actions: Option<u32>, status: i32) -> Result<(), Fault> using alloc: Alloc<'_> {
+        let pid = 100 + self.buffers.0.children.len() as i32;
+        self.buffers.0.children.push(Child { pid, status, reaped: false });
         let split = self.spawned_split;
         let mut inherited = [false; 2];
-        for (number, range) in [(1, 0..split), (2, split..self.spawned.len())] {
+        for (number, range) in [(1, 0..split), (2, split..self.buffers.0.spawned.len())] {
             match self.pipe_on(actions, number) {
                 Some(Some(pipe)) => {
-                    let p = &mut self.pipes[pipe as usize];
+                    let buffers = &mut self.buffers.0;
+                    let p = &mut buffers.pipes[pipe as usize];
                     if p.readers > 0 {
                         if p.at > 0 {
                             let rem = p.bytes.len() - p.at;
@@ -1806,7 +1920,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
                             p.bytes.truncate(rem);
                             p.at = 0;
                         }
-                        let slice = &self.spawned[range];
+                        let slice = &buffers.spawned[range];
                         p.bytes.extend_from_slice(slice);
                         self.held = self.held.saturating_add(slice.len() as u64);
                     }
@@ -1817,14 +1931,14 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
             }
         }
         if !inherited[1] {
-            self.spawned_split = self.spawned.len();
+            self.spawned_split = self.buffers.0.spawned.len();
         }
         if inherited[0] && split > 0 {
             return ask_guest(
                 &mut self.guest,
                 &mut self.state,
                 &mut self.pending,
-                &Call::Write { stream: Stream::Out, bytes: &self.spawned[..split] },
+                &Call::Write { stream: Stream::Out, bytes: &self.buffers.0.spawned[..split] },
                 Pending::SpawnForward { pid, err_left: true },
             );
         }
@@ -1835,7 +1949,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
     /// `waitpid` and `waitid`: the status as `wait` encodes it (`WEXITSTATUS` in bits 8..16; a
     /// negative status from the host is the signal that ended the command).
     pub fn waitpid(&mut self, pid: i32) -> Result<(i32, i32), Errno> {
-        let child = self.children.iter_mut().find(|child| (pid == -1 || child.pid == pid) && !child.reaped).ok_or(Errno::Child)?;
+        let child = self.buffers.0.children.iter_mut().find(|child| (pid == -1 || child.pid == pid) && !child.reaped).ok_or(Errno::Child)?;
         child.reaped = true;
         let encoded = if child.status >= 0 { (child.status & 0xff) << 8 } else { (-child.status) & 0x7f };
         Ok((child.pid, encoded))
@@ -1847,7 +1961,7 @@ impl<'a, P: Planted<SysPlant>> Sys<'a, P> {
         match self.open_of(fd).map(|open| &open.desc) {
             None => 32,
             Some(Desc::PipeRead { pipe }) => {
-                let pipe = &self.pipes[*pipe as usize];
+                let pipe = &self.buffers.0.pipes[*pipe as usize];
                 let ready = if pipe.at < pipe.bytes.len() { events & 1 } else { 0 };
                 ready | if pipe.writers == 0 { 16 } else { 0 }
             }

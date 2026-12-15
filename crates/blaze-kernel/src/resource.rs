@@ -11,9 +11,7 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, FixedVec, UnmanagedVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::CompactVec};
 use blaze_qtt::Qty;
 
 use crate::kernel::{
@@ -86,14 +84,14 @@ pub struct ResourceQuery {
 
 /// Untrusted non-monotonic linear resource & `P * Q` frame solver with zero stored allocators.
 #[blaze::linear]
-pub struct ResourceSolver<'id> {
+pub struct ResourceSolver {
     resources: FixedVec<TrackedResource, MAX_TRACKED_RESOURCES>,
     loans: FixedVec<TrackedLoan, MAX_TRACKED_LOANS>,
     closed_scopes: FixedVec<ScopeId, MAX_TRACKED_RESOURCES>,
-    trace: UnmanagedVec<'id, ResourceOp>,
+    trace: CompactVec<ResourceOp>,
 }
 
-impl<'id> ResourceSolver<'id> {
+impl ResourceSolver {
     /// Creates an empty solver with zero allocations.
     #[inline]
     #[must_use]
@@ -102,7 +100,7 @@ impl<'id> ResourceSolver<'id> {
             resources: FixedVec::new(),
             loans: FixedVec::new(),
             closed_scopes: FixedVec::new(),
-            trace: UnmanagedVec::new(),
+            trace: CompactVec::new(),
         }
     }
 
@@ -114,9 +112,8 @@ impl<'id> ResourceSolver<'id> {
     }
 
     /// Allocates a new resource in `scope` covering `[byte_lo, byte_hi)`.
-    pub fn alloc_resource<A: Allocator>(
+    pub fn alloc_resource(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         res: ResourceId,
         mode: AccessMode,
         qty: Qty,
@@ -124,7 +121,7 @@ impl<'id> ResourceSolver<'id> {
         disjoint_group: DisjointClass,
         byte_lo: i128,
         byte_hi: i128,
-    ) -> Result<(), ResourceError> {
+    ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         if byte_lo > byte_hi {
             return Err(ResourceError::InvalidRange { lo: byte_lo, hi: byte_hi });
         }
@@ -147,7 +144,6 @@ impl<'id> ResourceSolver<'id> {
         }
         self.trace
             .try_push(
-                alloc,
                 ResourceOp::Alloc { res, mode, qty, scope, disjoint_group, byte_lo, byte_hi },
             )
             .map_err(|_| ResourceError::AllocFailed)?;
@@ -168,13 +164,12 @@ impl<'id> ResourceSolver<'id> {
     }
 
     /// Acquires a shared read borrow (`&src`).
-    pub fn borrow_shared<A: Allocator>(
+    pub fn borrow_shared(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         src: ResourceId,
         loan: LoanId,
         scope: ScopeId,
-    ) -> Result<(), ResourceError> {
+    ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         if self.closed_scopes.as_slice().contains(&scope) {
             return Err(ResourceError::ScopeAlreadyClosed(scope));
         }
@@ -193,7 +188,7 @@ impl<'id> ResourceSolver<'id> {
             return Err(ResourceError::DuplicateLoan(loan));
         }
         self.trace
-            .try_push(alloc, ResourceOp::BorrowShared { src, loan, scope })
+            .try_push(ResourceOp::BorrowShared { src, loan, scope })
             .map_err(|_| ResourceError::AllocFailed)?;
         let _ = self.loans.push(TrackedLoan { loan, src_idx: idx, scope, is_mut: false, active: true });
         self.resources.as_mut_slice()[idx].active_shared += 1;
@@ -201,13 +196,12 @@ impl<'id> ResourceSolver<'id> {
     }
 
     /// Acquires an exclusive mutable borrow (`&mut src`).
-    pub fn borrow_mut<A: Allocator>(
+    pub fn borrow_mut(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         src: ResourceId,
         loan: LoanId,
         scope: ScopeId,
-    ) -> Result<(), ResourceError> {
+    ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         if self.closed_scopes.as_slice().contains(&scope) {
             return Err(ResourceError::ScopeAlreadyClosed(scope));
         }
@@ -229,7 +223,7 @@ impl<'id> ResourceSolver<'id> {
             return Err(ResourceError::DuplicateLoan(loan));
         }
         self.trace
-            .try_push(alloc, ResourceOp::BorrowMut { src, loan, scope })
+            .try_push(ResourceOp::BorrowMut { src, loan, scope })
             .map_err(|_| ResourceError::AllocFailed)?;
         let _ = self.loans.push(TrackedLoan { loan, src_idx: idx, scope, is_mut: true, active: true });
         self.resources.as_mut_slice()[idx].active_mut = true;
@@ -237,11 +231,10 @@ impl<'id> ResourceSolver<'id> {
     }
 
     /// Non-monotonically releases an active borrow loan, restoring access to its source.
-    pub fn release_loan<A: Allocator>(
+    pub fn release_loan(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         loan: LoanId,
-    ) -> Result<(), ResourceError> {
+    ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         let l_idx = self.find_active_loan(loan).ok_or(ResourceError::UnknownLoan(loan))?;
         let entry = self.loans.as_slice()[l_idx];
         self.loans.as_mut_slice()[l_idx].active = false;
@@ -252,7 +245,7 @@ impl<'id> ResourceSolver<'id> {
             slot.active_shared = slot.active_shared.saturating_sub(1);
         }
         self.trace
-            .try_push(alloc, ResourceOp::ReleaseLoan { loan })
+            .try_push(ResourceOp::ReleaseLoan { loan })
             .map_err(|_| ResourceError::AllocFailed)?;
         Ok(())
     }
@@ -260,16 +253,15 @@ impl<'id> ResourceSolver<'id> {
     /// Separating-conjunction frame split (`whole -> left * right` at `split_at`): linearly
     /// consumes `whole` and produces two disjoint sub-frames `[byte_lo, split_at)` and
     /// `[split_at, byte_hi)`.
-    pub fn split_frame<A: Allocator>(
+    pub fn split_frame(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         whole: ResourceId,
         left: ResourceId,
         right: ResourceId,
         left_group: DisjointClass,
         right_group: DisjointClass,
         split_at: i128,
-    ) -> Result<(), ResourceError> {
+    ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         if left == right || left_group == right_group {
             return Err(ResourceError::InvalidFrameSplit { whole, split_at });
         }
@@ -328,7 +320,6 @@ impl<'id> ResourceSolver<'id> {
 
         self.trace
             .try_push(
-                alloc,
                 ResourceOp::SplitFrame {
                     whole,
                     left,
@@ -343,14 +334,13 @@ impl<'id> ResourceSolver<'id> {
     }
 
     /// Recombines two contiguous disjoint frames `left * right` back into `whole`.
-    pub fn join_frame<A: Allocator>(
+    pub fn join_frame(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         left: ResourceId,
         right: ResourceId,
         whole: ResourceId,
         whole_group: DisjointClass,
-    ) -> Result<(), ResourceError> {
+    ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         if left == right {
             return Err(ResourceError::InvalidFrameJoin { left, right });
         }
@@ -377,7 +367,7 @@ impl<'id> ResourceSolver<'id> {
             return Err(ResourceError::CapacityExceeded);
         }
         self.trace
-            .try_push(alloc, ResourceOp::JoinFrame { left, right, whole, whole_group })
+            .try_push(ResourceOp::JoinFrame { left, right, whole, whole_group })
             .map_err(|_| ResourceError::AllocFailed)?;
         self.resources.as_mut_slice()[l_idx].live = false;
         self.resources.as_mut_slice()[l_idx].consumed = true;
@@ -400,11 +390,7 @@ impl<'id> ResourceSolver<'id> {
     }
 
     /// Linearly consumes `res` once (refuses double-consume or consume-while-borrowed).
-    pub fn consume<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        res: ResourceId,
-    ) -> Result<(), ResourceError> {
+    pub fn consume(&mut self, res: ResourceId) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         let idx = self.find_live_res(res).ok_or(ResourceError::UnknownResource(res))?;
         let r = self.resources.as_slice()[idx];
         if r.consumed {
@@ -416,17 +402,16 @@ impl<'id> ResourceSolver<'id> {
         self.resources.as_mut_slice()[idx].live = false;
         self.resources.as_mut_slice()[idx].consumed = true;
         self.trace
-            .try_push(alloc, ResourceOp::Consume { res })
+            .try_push(ResourceOp::Consume { res })
             .map_err(|_| ResourceError::AllocFailed)?;
         Ok(())
     }
 
     /// Ends lexical region `scope`, rejecting any escaping loan or unconsumed `Qty::One` local.
-    pub fn end_scope<A: Allocator>(
+    pub fn end_scope(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         scope: ScopeId,
-    ) -> Result<(), ResourceError> {
+    ) -> Result<(), ResourceError> using alloc: Alloc<'_> {
         for loan in self.loans.as_slice() {
             if loan.active
                 && (loan.scope == scope || self.resources.as_slice()[loan.src_idx].scope == scope)
@@ -446,7 +431,7 @@ impl<'id> ResourceSolver<'id> {
             return Err(ResourceError::CapacityExceeded);
         }
         self.trace
-            .try_push(alloc, ResourceOp::EndScope { scope })
+            .try_push(ResourceOp::EndScope { scope })
             .map_err(|_| ResourceError::AllocFailed)?;
         for r in self.resources.as_mut_slice() {
             if r.live && r.scope == scope {
@@ -480,11 +465,10 @@ impl<'id> ResourceSolver<'id> {
     }
 
     /// Emits a self-contained [`ResourceProof`] checked by [`ProofKernel::verify_resource`].
-    pub fn emit_proof<A: Allocator>(
+    pub fn emit_proof(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
         boundary: &BoundaryContract,
-    ) -> Result<ResourceProof<'id>, ResourceError> {
+    ) -> Result<ResourceProof, ResourceError> using alloc: Alloc<'_> {
         for loan in self.loans.as_slice() {
             if loan.active {
                 return Err(ResourceError::UnclosedLoan(loan.loan));
@@ -499,11 +483,7 @@ impl<'id> ResourceSolver<'id> {
             }
         }
 
-        let mut ops = UnmanagedVec::<ResourceOp>::try_with_capacity_in(alloc, self.trace.len())?;
-        if ops.try_extend_from_slice(alloc, self.trace.as_slice()).is_err() {
-            ops.free(alloc);
-            return Err(ResourceError::AllocFailed);
-        }
+        let ops = CompactVec::try_from_slice(self.trace.as_slice())?;
         let digest = compute_resource_proof_digest(ops.as_slice());
         Ok(ResourceProof { ops, digest })
     }
@@ -534,29 +514,28 @@ impl<'id> ResourceSolver<'id> {
 
     /// Frees the trace buffer back to `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.trace.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.trace.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ResourceSolver<'id> {
+impl<'a> DropWith<Alloc<'a>> for ResourceSolver {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
-        self.free(alloc);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
-impl<'id> ProofProducer<'id> for ResourceSolver<'id> {
+impl ProofProducer for ResourceSolver {
     type Query = ResourceQuery;
     type Error = ResourceError;
 
-    fn produce<A: Allocator>(
+    fn produce(
         &mut self,
-        alloc: &BrandedAlloc<'id, A>,
         query: &Self::Query,
-    ) -> Result<KernelProof<'id>, Self::Error> {
-        let proof = self.emit_proof(alloc, &query.boundary)?;
+    ) -> Result<KernelProof, Self::Error> using alloc: Alloc<'_> {
+        let proof = self.emit_proof(&query.boundary)?;
         Ok(KernelProof::Resource(proof))
     }
 }

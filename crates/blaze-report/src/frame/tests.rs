@@ -2,12 +2,15 @@
 //! `BLAZE_BLESS=1` writes them), the wording table's own check, and its properties on
 //! blaze-sim with a planted-bug control.
 
-use blaze_own::{AString};
 use blaze_sim::{Broke, Config, Tape};
 
+use super::plain::{Plain, View, agent_into as agent, json_into as json};
 use super::text::Plant;
-use super::words::{Area, WORDINGS, fill, say, wording};
-use super::{Background, Caps, Closing, Colour, Counts, Edit, Finding, Fixes, Form, Input, LINK_FILE, Mark, Source, closing, render_planted};
+use super::words::{Area, WORDINGS, fill, say_into as say, wording};
+use super::{
+    Background, Buffer, Caps, Closing, Colour, Counts, Edit, Finding, Fixes, Form, Input, LINK_FILE, Mark, Source,
+    closing_into as closing, fix_box_into as fix_box, message_into as message, render_into as render, render_planted,
+};
 use crate::Severity;
 
 /// The owner's program, as it stood when he ran `blaze run` (his file is not read here).
@@ -63,8 +66,8 @@ fn cases() -> Vec<Case> {
     cases.push(Case { name: "question", path: "src/main.rs", text: HELLO.as_bytes(), findings: vec![question, second] });
 
     // The owner's manifest: the dependency blaze cannot read yet.
-    let mut headline = AString::new_in(blaze_own::testing::heap().alloc());
-    let mut label = AString::new_in(blaze_own::testing::heap().alloc());
+    let mut headline = Buffer::new(blaze_own::testing::heap().alloc());
+    let mut label = Buffer::new(blaze_own::testing::heap().alloc());
     let name = say(Area::Cli, 2, &["bstd"], &mut headline, &mut label).expect("rule 2 has words");
     let headline = source(&headline);
     let label = source(&label);
@@ -173,9 +176,32 @@ fn draw(case: &Case, caps: Caps, plant: Plant) -> String {
     let sources = [Source { shown: case.path, absolute: "/work/hello world/src/main.rs", text: case.text, first_line: 0 }];
     // The goldens draw the day `--fix` exists; the spec tests draw both states.
     let input = Input { findings: &case.findings, sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &[] };
-    let mut out = AString::new_in(blaze_own::testing::heap().alloc());
-    render_planted(&mut out, &input, caps, blaze_own::testing::heap().alloc(), plant).expect("the case's ranges are in its file");
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Buffer::new(alloc);
+    render_planted(&mut out, &input, caps, alloc, plant).expect("the case's ranges are in its file");
     out.as_str().to_string()
+}
+
+#[test]
+fn rendering_releases_scratch_and_output_on_success_and_error() {
+    let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    let alloc = erased.handle();
+    let sources = [Source { shown: "main.rs", absolute: "", text: HELLO.as_bytes(), first_line: 0 }];
+    let findings = [finding(Severity::Error, "shared-lock", "shared state", mark(HELLO, "?", 0, "here"))];
+    let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
+    for caps in [Caps::RICH, Caps::LINES] {
+        let mut out = Buffer::new(alloc);
+        render(&mut out, &input, caps, alloc).expect("valid finding");
+        assert!(!out.is_empty());
+        assert_eq!(counting.live(), 1, "only the output buffer should remain");
+        out.clear();
+        let missing = Input { sources: &[], ..input };
+        assert!(matches!(render(&mut out, &missing, caps, alloc), Err(super::FrameError::NoSource { .. })));
+        assert!(out.is_empty());
+        drop(out);
+        counting.check().expect("all frame allocations released");
+    }
 }
 
 fn golden(name: &str, got: &str) {
@@ -216,7 +242,7 @@ fn goldens() {
     };
     for (_, caps) in levels().into_iter().chain([("lines", Caps::LINES)]) {
         for end in [failed, clean, mixed] {
-            let mut out = AString::new_in(blaze_own::testing::heap().alloc());
+            let mut out = Buffer::new(blaze_own::testing::heap().alloc());
             closing(&mut out, &end, caps);
             ends.push_str(out.as_str());
         }
@@ -232,7 +258,7 @@ fn every_wording_is_whole() {
         assert!(!wording.headline.is_empty() && !wording.label.is_empty(), "{}: empty words", wording.name);
         let args: Vec<String> = (0..wording.args).map(|n| format!("<{n}>")).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut both = AString::new_in(blaze_own::testing::heap().alloc());
+        let mut both = Buffer::new(blaze_own::testing::heap().alloc());
         fill(&mut both, wording.headline, &args);
         fill(&mut both, wording.label, &args);
         assert!(!both.contains('{'), "{}: a placeholder past its arguments", wording.name);
@@ -592,15 +618,15 @@ fn a_mark_off_by_one_after_a_wide_character_is_caught() {
 /// bytes of `b`'s declaration). Plain: no escapes.
 #[test]
 fn the_owners_case_says_why_b_and_draws_the_line_before_and_after() {
-    use super::help;
-    use super::words::{HelpKind, help_words};
+    use super::help_into as help;
+    use super::words::{HelpKind, help_words_into as help_words};
     let text = "fn add(a: u32, b: u32) -> u32 { a + c }\n";
     let hole = at(text, "c }", 0);
     let b = at(text, "b:", 0) as usize;
-    let mut words = AString::new_in(blaze_own::testing::heap().alloc());
+    let mut words = Buffer::new(blaze_own::testing::heap().alloc());
     help_words(&mut words, HelpKind::NeverUsed, &["b", "u32"]).expect("two arguments");
     let fix = Edit { start: hole, end: hole + 1, insert: &text[b..b + 1] };
-    let mut out = AString::new_in(blaze_own::testing::heap().alloc());
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
     help(&mut out, words.as_str(), text.as_bytes(), Some(fix), Caps { width: 80, ..Caps::FRAMES }).expect("the fix is on one line");
     let want = "help: `b` is in scope, is a `u32`, and is never used\n\
                 1 - fn add(a: u32, b: u32) -> u32 { a + c }\n\
@@ -637,15 +663,15 @@ fn source_first_line_offsets_gutter_and_location() {
         fixes: Fixes::ByHand,
         ids: &[],
     };
-    let mut frames_out = AString::new_in(alloc);
-    super::render(&mut frames_out, &input, Caps { width: 100, ..Caps::FRAMES }, alloc).expect("render frames");
+    let mut frames_out = Buffer::new(alloc);
+    render(&mut frames_out, &input, Caps { width: 100, ..Caps::FRAMES }, alloc).expect("render frames");
     let text = frames_out.as_str();
     assert!(text.contains("src/buffer.rs:142:5"), "expected offset line 142:5:\n{text}");
     assert!(text.contains("141 │ pub fn begin"), "expected gutter 141:\n{text}");
     assert!(text.contains("142 │     unsafe { *ptr }"), "expected gutter 142:\n{text}");
 
-    let mut lines_out = AString::new_in(alloc);
-    super::render(&mut lines_out, &input, Caps::LINES, alloc).expect("render lines");
+    let mut lines_out = Buffer::new(alloc);
+    render(&mut lines_out, &input, Caps::LINES, alloc).expect("render lines");
     assert!(
         lines_out.as_str().contains("src/buffer.rs:142:5: error[unsafe-code]"),
         "expected offset line in Form::Lines:\n{}",
@@ -655,7 +681,7 @@ fn source_first_line_offsets_gutter_and_location() {
 
 #[test]
 fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
-    use super::{FixBox, FixOption, fix_box};
+    use super::{FixBox, FixOption};
 
     let alloc = blaze_own::testing::heap().alloc();
     let toml_lines = [
@@ -679,7 +705,7 @@ fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
     let box_ = FixBox { title: "fix", options: &options };
 
     // 1. UTF-8 rich TTY: rounded box with ANSI styling and symmetrical borders.
-    let mut rich = AString::new_in(alloc);
+    let mut rich = Buffer::new(alloc);
     fix_box(&mut rich, &box_, Caps { width: 100, ..Caps::RICH });
     let r = rich.as_str();
     assert!(r.contains('\x1b'), "Caps::RICH fix_box must emit ANSI styling:\n{r}");
@@ -699,7 +725,7 @@ fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
     assert!(widths.iter().all(|&w| w == widths[0] && w <= 100), "unaligned box widths {widths:?}:\n{r_plain}");
 
     // 2. ASCII fallback: crisp +-/-| borders, no Unicode box chars, no ANSI escapes when plain.
-    let mut ascii = AString::new_in(alloc);
+    let mut ascii = Buffer::new(alloc);
     fix_box(&mut ascii, &box_, Caps { width: 100, unicode: false, ..Caps::FRAMES });
     let a = ascii.as_str();
     assert!(!a.contains('\x1b'), "\n{a}");
@@ -708,7 +734,7 @@ fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
     assert!(!a.contains('╭') && !a.contains('╰') && !a.contains('│'), "\n{a}");
 
     // 3. Form::Lines: zero box-drawing chars, zero ANSI escapes.
-    let mut lines = AString::new_in(alloc);
+    let mut lines = Buffer::new(alloc);
     fix_box(&mut lines, &box_, Caps::LINES);
     let l = lines.as_str();
     assert!(!l.contains('\x1b'), "\n{l}");
@@ -717,7 +743,7 @@ fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
     assert!(l.contains("fix (Allow in workspace, Cargo.toml):"), "\n{l}");
 
     // 4. Narrow terminal: copy-paste command stays intact (never truncated with ellipsis).
-    let mut narrow = AString::new_in(alloc);
+    let mut narrow = Buffer::new(alloc);
     fix_box(&mut narrow, &box_, Caps { width: 40, ..Caps::FRAMES });
     assert!(narrow.as_str().contains("blaze check --allow-unsafe"), "\n{}", narrow.as_str());
 
@@ -728,7 +754,7 @@ fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
         command: "blaze \x1b]0;pwn\x07check",
         code_lines: &[],
     }];
-    let mut evil = AString::new_in(alloc);
+    let mut evil = Buffer::new(alloc);
     fix_box(&mut evil, &FixBox { title: "fix", options: &evil_opt }, Caps { width: 80, ..Caps::FRAMES });
     assert!(!evil.as_str().contains('\x1b'), "hostile escape leaked:\n{:?}", evil.as_str());
     assert!(!evil.as_str().contains('\u{202e}'), "hostile bidi leaked:\n{:?}", evil.as_str());
@@ -736,12 +762,10 @@ fn fix_box_renders_rounded_unicode_ascii_lines_and_handles_hostile_bytes() {
 
 #[test]
 fn message_colours_the_level_dims_details_and_stays_pure_in_lines() {
-    use super::message;
-
     let alloc = blaze_own::testing::heap().alloc();
     let details = ["github-release: no attested release", "`blaze run` runs only attested prebuilts"];
 
-    let mut rich = AString::new_in(alloc);
+    let mut rich = Buffer::new(alloc);
     message(&mut rich, Severity::Warning, "no attested prebuilt of `ripgrep`", &details, Caps { width: 100, ..Caps::RICH });
     let r = rich.as_str();
     // The level word is bold yellow (SGR 1 + 33), and the details are dim (SGR 2).
@@ -753,23 +777,20 @@ fn message_colours_the_level_dims_details_and_stays_pure_in_lines() {
         "warning: no attested prebuilt of ripgrep\n  github-release: no attested release\n  blaze run runs only attested prebuilts\n"
     );
 
-    let mut lines = AString::new_in(alloc);
+    let mut lines = Buffer::new(alloc);
     message(&mut lines, Severity::Error, "refused `x`", &details, Caps::LINES);
     assert_eq!(
         lines.as_str(),
         "error: refused `x`\n  github-release: no attested release\n  `blaze run` runs only attested prebuilts\n"
     );
 
-    let mut evil = AString::new_in(alloc);
+    let mut evil = Buffer::new(alloc);
     message(&mut evil, Severity::Note, "a\x1b[2Jb", &["c\u{202e}d"], Caps::RICH);
     assert!(!strip(evil.as_str()).contains('\x1b') && !evil.as_str().contains('\u{202e}'), "{:?}", evil.as_str());
 }
 
 #[test]
 fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
-    use super::plain::{Plain, agent, json};
-    use super::render;
-
     let alloc = blaze_own::testing::heap().alloc();
     let src = b"fn f() { let _ = Mutex::new(0); }\n";
     let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src, first_line: 0 }];
@@ -793,7 +814,7 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
     };
 
     // 1. Rich TTY: rounded emerald FixBox with share-nothing options & documented #[expect] hatch, zero raw backticks.
-    let mut rich = AString::new_in(alloc);
+    let mut rich = Buffer::new(alloc);
     render(&mut rich, &input, Caps { width: 100, ..Caps::RICH }, alloc).expect("rich render");
     let r = rich.as_str();
     assert!(r.contains('\x1b'), "Caps::RICH must emit ANSI styling:\n{r}");
@@ -808,7 +829,7 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
     assert!(!fix_part.contains('`'), "colored FixBox must not emit raw backticks:\n{fix_part}");
 
     // 2. ASCII fallback (`unicode = false`): crisp ASCII box, zero Unicode chrome.
-    let mut ascii = AString::new_in(alloc);
+    let mut ascii = Buffer::new(alloc);
     render(&mut ascii, &input, Caps { width: 100, unicode: false, ..Caps::FRAMES }, alloc).expect("ascii render");
     let a = ascii.as_str();
     assert!(!a.contains('\x1b') && !a.contains('╭') && !a.contains('│'), "\n{a}");
@@ -816,7 +837,7 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
     assert!(a.contains("#[expect(blaze::shared_lock, reason = \"cold OS/init seam\")]"), "\n{a}");
 
     // 3. Form::Lines: pure escape-free plain output, zero box-drawing chars.
-    let mut lines = AString::new_in(alloc);
+    let mut lines = Buffer::new(alloc);
     render(&mut lines, &input, Caps::LINES, alloc).expect("lines render");
     let l = lines.as_str();
     assert!(!l.contains('\x1b') && !l.contains('╭') && !l.contains('│'), "\n{l}");
@@ -835,9 +856,9 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
         message: msg,
         fix: None,
     };
-    let mut agent_out = AString::new_in(alloc);
+    let mut agent_out = Buffer::new(alloc);
     agent(&mut agent_out, &plain).expect("agent");
-    let mut json_out = AString::new_in(alloc);
+    let mut json_out = Buffer::new(alloc);
     json(&mut json_out, &plain).expect("json");
     for s in [agent_out.as_str(), json_out.as_str()] {
         assert!(!s.contains('\x1b') && !s.contains('╭') && !s.contains('│'), "machine view not pure:\n{s}");
@@ -864,7 +885,7 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
         fixes: Fixes::Command,
         ids: &["abcdf"],
     };
-    let mut allow_rich = AString::new_in(alloc);
+    let mut allow_rich = Buffer::new(alloc);
     render(&mut allow_rich, &allow_input, Caps { width: 100, ..Caps::RICH }, alloc).expect("allow rich");
     let ar = strip(allow_rich.as_str());
     assert!(ar.contains("╭─ fix ─"), "\n{ar}");
@@ -875,9 +896,6 @@ fn shared_lock_and_prefer_expect_render_fix_box_and_keep_machine_views_pure() {
 
 #[test]
 fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pure() {
-    use super::plain::{Plain, agent, json};
-    use super::render;
-
     let alloc = blaze_own::testing::heap().alloc();
 
     // 1. `collect-then-iter` FixBox (rich TTY, ASCII fallback, Form::Lines, Agent, JSON).
@@ -902,7 +920,7 @@ fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pur
         ids: &["c011e"],
     };
 
-    let mut rich = AString::new_in(alloc);
+    let mut rich = Buffer::new(alloc);
     render(&mut rich, &collect_input, Caps { width: 110, ..Caps::RICH }, alloc).expect("collect rich");
     let r = rich.as_str();
     assert!(r.contains('\x1b'), "\n{r}");
@@ -913,13 +931,13 @@ fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pur
     let fix_part = r_plain.split("╭─ fix").nth(1).expect("collect fix box slice");
     assert!(!fix_part.contains('`'), "colored FixBox must not emit raw backticks:\n{fix_part}");
 
-    let mut ascii = AString::new_in(alloc);
+    let mut ascii = Buffer::new(alloc);
     render(&mut ascii, &collect_input, Caps { width: 110, unicode: false, ..Caps::FRAMES }, alloc).expect("collect ascii");
     let a = ascii.as_str();
     assert!(!a.contains('\x1b') && !a.contains('╭') && !a.contains('│'), "\n{a}");
     assert!(a.contains("+- fix -"), "\n{a}");
 
-    let mut lines = AString::new_in(alloc);
+    let mut lines = Buffer::new(alloc);
     render(&mut lines, &collect_input, Caps::LINES, alloc).expect("collect lines");
     let l = lines.as_str();
     assert!(!l.contains('\x1b') && !l.contains('╭') && !l.contains('│'), "\n{l}");
@@ -948,7 +966,7 @@ fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pur
         ids: &["a110c"],
     };
 
-    let mut arich = AString::new_in(alloc);
+    let mut arich = Buffer::new(alloc);
     render(&mut arich, &alloc_input, Caps { width: 110, ..Caps::RICH }, alloc).expect("alloc rich");
     let ar = strip(arich.as_str());
     assert!(ar.contains("╭─ fix ─"), "\n{ar}");
@@ -958,7 +976,7 @@ fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pur
     let afix = ar.split("╭─ fix").nth(1).expect("alloc fix box slice");
     assert!(!afix.contains('`'), "colored FixBox must not emit raw backticks:\n{afix}");
 
-    let mut alines = AString::new_in(alloc);
+    let mut alines = Buffer::new(alloc);
     render(&mut alines, &alloc_input, Caps::LINES, alloc).expect("alloc lines");
     let al = alines.as_str();
     assert!(!al.contains('\x1b') && !al.contains('╭') && !al.contains('│'), "\n{al}");
@@ -981,9 +999,9 @@ fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pur
             message: msg,
             fix: None,
         };
-        let mut agent_out = AString::new_in(alloc);
+        let mut agent_out = Buffer::new(alloc);
         agent(&mut agent_out, &plain).expect("agent");
-        let mut json_out = AString::new_in(alloc);
+        let mut json_out = Buffer::new(alloc);
         json(&mut json_out, &plain).expect("json");
         for s in [agent_out.as_str(), json_out.as_str()] {
             assert!(!s.contains('\x1b') && !s.contains('╭') && !s.contains('│'), "machine view not pure:\n{s}");
@@ -994,9 +1012,6 @@ fn collect_then_iter_and_alloc_in_loop_render_fix_box_and_keep_machine_views_pur
 
 #[test]
 fn edition_gate_remedies_render_in_every_view() {
-    use super::plain::{Plain, View, agent, json};
-    use super::render;
-
     let alloc = blaze_own::testing::heap().alloc();
     let src = "fn probe() {}\n";
     let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src.as_bytes(), first_line: 0 }];
@@ -1042,7 +1057,7 @@ fn edition_gate_remedies_render_in_every_view() {
             Caps { width: 110, unicode: false, ..Caps::FRAMES },
             Caps::LINES,
         ] {
-            let mut out = AString::new_in(alloc);
+            let mut out = Buffer::new(alloc);
             render(&mut out, &input, caps, alloc).expect("frame");
             let shown = strip(out.as_str());
             match (caps.form, caps.unicode) {
@@ -1082,7 +1097,7 @@ fn edition_gate_remedies_render_in_every_view() {
             fix: None,
         };
         for view in [View::Agent, View::Json] {
-            let mut out = AString::new_in(alloc);
+            let mut out = Buffer::new(alloc);
             match view {
                 View::Agent => agent(&mut out, &plain),
                 View::Json => json(&mut out, &plain),
@@ -1115,8 +1130,6 @@ fn edition_gate_remedies_render_in_every_view() {
 
 #[test]
 fn fix_boxes_are_deduplicated_by_rule_within_each_frame_group() {
-    use super::render;
-
     let alloc = blaze_own::testing::heap().alloc();
     let src = "first second third fourth\n\n\n\nlast\n";
     let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src.as_bytes(), first_line: 0 }];
@@ -1128,7 +1141,7 @@ fn fix_boxes_are_deduplicated_by_rule_within_each_frame_group() {
         finding(Severity::Error, "blaze-edition-forget", "separate group", mark(src, "last", 0, "")),
     ];
     let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &[] };
-    let mut out = AString::new_in(alloc);
+    let mut out = Buffer::new(alloc);
     render(&mut out, &input, Caps::FRAMES, alloc).expect("frames");
     let shown = out.as_str();
     assert_eq!(shown.matches("╭─ fix ─").count(), 3, "{shown}");
@@ -1138,9 +1151,6 @@ fn fix_boxes_are_deduplicated_by_rule_within_each_frame_group() {
 
 #[test]
 fn chained_str_match_renders_fix_box_and_keeps_machine_views_pure() {
-    use super::plain::{Plain, agent, json};
-    use super::render;
-
     let alloc = blaze_own::testing::heap().alloc();
     let src = b"fn content_type(name: &str) -> &str { if name.ends_with(\".tar.gz\") { \"gz\" } else if name.ends_with(\".gz\") { \"gz\" } else if name.ends_with(\".bzex01\") { \"b\" } else { \"bin\" } }\n";
     let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src, first_line: 0 }];
@@ -1164,7 +1174,7 @@ fn chained_str_match_renders_fix_box_and_keeps_machine_views_pure() {
     };
 
     // Rich TTY: rounded emerald FixBox with `match name { re"..." => ..., _ => ... }` and zero raw backticks.
-    let mut rich = AString::new_in(alloc);
+    let mut rich = Buffer::new(alloc);
     render(&mut rich, &input, Caps { width: 110, ..Caps::RICH }, alloc).expect("rich");
     let r = strip(rich.as_str());
     assert!(r.contains("╭─ fix ─"), "\n{r}");
@@ -1175,13 +1185,13 @@ fn chained_str_match_renders_fix_box_and_keeps_machine_views_pure() {
     assert!(!fix_part.contains('`'), "colored FixBox must not emit raw backticks:\n{fix_part}");
 
     // ASCII fallback renders `+- fix -`.
-    let mut ascii = AString::new_in(alloc);
+    let mut ascii = Buffer::new(alloc);
     render(&mut ascii, &input, Caps { width: 110, unicode: false, ..Caps::FRAMES }, alloc)
         .expect("ascii");
     assert!(ascii.as_str().contains("+- fix -"), "\n{}", ascii.as_str());
 
     // Form::Lines stays plain and escape-free while including the fix guidance.
-    let mut lines = AString::new_in(alloc);
+    let mut lines = Buffer::new(alloc);
     render(&mut lines, &input, Caps::LINES, alloc).expect("lines");
     let l = lines.as_str();
     assert!(!l.contains('\x1b') && !l.contains('╭') && !l.contains('│'), "\n{l}");
@@ -1200,9 +1210,9 @@ fn chained_str_match_renders_fix_box_and_keeps_machine_views_pure() {
         message: msg,
         fix: None,
     };
-    let mut agent_out = AString::new_in(alloc);
+    let mut agent_out = Buffer::new(alloc);
     agent(&mut agent_out, &plain).expect("agent");
-    let mut json_out = AString::new_in(alloc);
+    let mut json_out = Buffer::new(alloc);
     json(&mut json_out, &plain).expect("json");
     for s in [agent_out.as_str(), json_out.as_str()] {
         assert!(!s.contains('\x1b') && !s.contains('╭') && !s.contains('│'), "machine view not pure:\n{s}");
@@ -1212,7 +1222,7 @@ fn chained_str_match_renders_fix_box_and_keeps_machine_views_pure() {
 
 #[test]
 fn fix_rows_close_at_the_same_column_for_every_terminal_width() {
-    use super::{FixBox, FixOption, fix_box};
+    use super::{FixBox, FixOption};
     use crate::ui::visible_width;
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -1233,7 +1243,7 @@ fn fix_rows_close_at_the_same_column_for_every_terminal_width() {
     for base in [Caps::RICH, Caps::ANSI, Caps::FRAMES, Caps { unicode: false, ..Caps::ANSI }] {
         for width in 5..=110 {
             let caps = Caps { width, ..base };
-            let mut out = AString::new_in(alloc);
+            let mut out = Buffer::new(alloc);
             let title = if width < 32 { "Long title 界 for a narrow terminal" } else { "fix" };
             fix_box(&mut out, &FixBox { title, options: &options }, caps);
             let plain = strip(&out);
@@ -1262,7 +1272,7 @@ fn fix_rows_close_at_the_same_column_for_every_terminal_width() {
 
 #[test]
 fn fix_keeps_whole_words_and_reopens_colour_inside_each_rail() {
-    use super::{FixBox, FixOption, fix_box};
+    use super::{FixBox, FixOption};
 
     let alloc = blaze_own::testing::heap().alloc();
     let options = [FixOption {
@@ -1271,7 +1281,7 @@ fn fix_keeps_whole_words_and_reopens_colour_inside_each_rail() {
         command: "0123456789abcdef",
         code_lines: &[],
     }];
-    let mut out = AString::new_in(alloc);
+    let mut out = Buffer::new(alloc);
     fix_box(&mut out, &FixBox { title: "fix", options: &options }, Caps { width: 20, ..Caps::RICH });
     let plain = strip(&out);
     let body: Vec<_> = plain
@@ -1299,11 +1309,11 @@ fn fix_keeps_whole_words_and_reopens_colour_inside_each_rail() {
 
 #[test]
 fn command_messages_wrap_rich_spans_but_machine_lines_stay_whole() {
-    use super::{code, message};
+    use super::code_into as code;
     use crate::ui::{visible_width, wrap_words};
 
     let alloc = blaze_own::testing::heap().alloc();
-    let mut out = AString::new_in(alloc);
+    let mut out = Buffer::new(alloc);
     message(
         &mut out,
         Severity::Error,
@@ -1336,10 +1346,10 @@ fn command_messages_wrap_rich_spans_but_machine_lines_stay_whole() {
 
 #[test]
 fn tiny_terminals_fit_labels_and_graphemes_wider_than_the_row() {
-    use super::{FixBox, FixOption, fix_box, lint_fix_box, message};
+    use super::{FixBox, FixOption, lint_fix_box};
     use crate::ui::visible_width;
 
-    let mut out = AString::new_in(blaze_own::testing::heap().alloc());
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
     // Two Hangul leading consonants form one four-column cluster.
     let options = [FixOption { label: "", file_hint: "", command: "界 \u{1100}\u{1100}", code_lines: &[] }];
     for width in 1..=12 {

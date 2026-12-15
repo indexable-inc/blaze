@@ -7,10 +7,8 @@
 
 use blaze_api::DiagnosticSeverity;
 use blaze_mcp::parse_blaze_diagnostics;
-use blaze_own::{
-    Alloc, BrandedAlloc, Heap, String as OwnString, UnmanagedString, UnmanagedVec, Vec as OwnVec,
-    replace_linear,
-};
+use blaze_own::cap::{BTreeMap, CompactString, CompactVec, String, Vec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Heap, LinearGuard, replace_linear};
 use blaze_repl::{
     EvalDiagnostic, EvalResponse, EvictReason, MetaCommand, OutputFormat, PipelineEnv, RenderOpts,
     ReplEdition, ReplSession, RestoredSession, Snippet, VarAccess, WorkspaceCatalog,
@@ -26,6 +24,7 @@ use bstd::path::Path;
 use bstd::rng::Rng;
 
 use crate::Phases;
+use crate::guarded::{Guarded, Scratch, guard};
 
 const TURN_MARKER: &str = "__BLAZE_REPL_TURN_START_7F3A9C__";
 const VALUE_MARKER: &str = "__BLAZE_REPL_VALUE_7F3A9C__:";
@@ -49,37 +48,32 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-struct CommittedCell<'a> {
+#[blaze::linear]
+struct CommittedCell {
     turn: u64,
-    bound_var: Option<OwnString<Alloc<'a>>>,
-    used_vars: OwnVec<OwnString<Alloc<'a>>, Alloc<'a>>,
+    bound_var: Option<String>,
+    used_vars: Vec<String>,
     pure_binding: bool,
 }
 
-impl<'a> CommittedCell<'a> {
-    fn clone_in(&self, alloc: Alloc<'a>) -> Self {
-        let bound_var = self.bound_var.as_ref().map(|s| OwnString::from_str_in(s.as_str(), alloc));
-        let mut used_vars = OwnVec::with_capacity_in(self.used_vars.len(), alloc);
-        for u in self.used_vars.iter() {
-            used_vars.push(OwnString::from_str_in(u.as_str(), alloc));
-        }
-        Self { turn: self.turn, bound_var, used_vars, pure_binding: self.pure_binding }
+impl<'a> DropWith<Alloc<'a>> for CommittedCell {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.bound_var.drop_with(alloc);
+        self.used_vars.drop_with_alloc_elems(alloc);
     }
 }
 
-struct CachedFiles<'a> {
-    cargo_toml: OwnString<Alloc<'a>>,
-    defs_rs: OwnString<Alloc<'a>>,
-    state_rt_rs: OwnString<Alloc<'a>>,
+#[blaze::linear]
+struct CachedFiles {
+    cargo_toml: String,
+    defs_rs: String,
+    state_rt_rs: String,
 }
 
-impl<'a> CachedFiles<'a> {
-    fn new_in(alloc: Alloc<'a>) -> Self {
-        Self {
-            cargo_toml: OwnString::new_in(alloc),
-            defs_rs: OwnString::new_in(alloc),
-            state_rt_rs: OwnString::new_in(alloc),
-        }
+impl CachedFiles {
+    fn new() -> Self {
+        Self { cargo_toml: String::new(), defs_rs: String::new(), state_rt_rs: String::new() }
     }
 
     fn clear(&mut self) {
@@ -90,41 +84,56 @@ impl<'a> CachedFiles<'a> {
 }
 
 struct WrittenCell<'a> {
-    path: crate::guarded::Guarded<'a, blaze_own::cap::String>,
+    path: Guarded<'a, String>,
     turn: u64,
 }
 
+#[blaze::linear]
 pub struct ReplDriver<'id, 'a> {
-    session: ReplSession<'id>,
-    pipeline_env: PipelineEnv<'id>,
-    workspace_catalog: Option<WorkspaceCatalog<'id>>,
+    session: ReplSession,
+    pipeline_env: PipelineEnv,
+    workspace_catalog: Option<WorkspaceCatalog>,
     pipeline_turns: u64,
-    committed_cells: OwnVec<CommittedCell<'a>, Alloc<'a>>,
-    cached_files: CachedFiles<'a>,
-    session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>,
+    committed_cells: Vec<CommittedCell>,
+    cached_files: CachedFiles,
+    // Preserve the MCP caller's invariant brand until its own migration.
+    _brand: core::marker::PhantomData<fn(&'id ()) -> &'id ()>,
+    session_rel: Guarded<'a, String>,
     dir_initialized: bool,
 }
 
+impl<'id, 'a> DropWith<Alloc<'a>> for ReplDriver<'id, 'a> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.session.drop_with(alloc);
+        self.pipeline_env.drop_with(alloc);
+        self.workspace_catalog.drop_with(alloc);
+        self.committed_cells.drop_with_alloc_elems(alloc);
+        let CachedFiles { cargo_toml, defs_rs, state_rt_rs } = self.cached_files;
+        cargo_toml.drop_with(alloc);
+        defs_rs.drop_with(alloc);
+        state_rt_rs.drop_with(alloc);
+    }
+}
+
 impl<'id, 'a> ReplDriver<'id, 'a> {
-    pub fn new(session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>, raw_alloc: Alloc<'a>) -> Self {
+    pub fn new(session_rel: Guarded<'a, String>, _raw_alloc: Alloc<'a>) -> Self {
         Self {
             session: ReplSession::new(ReplEdition::Rust2024),
             pipeline_env: PipelineEnv::new(),
             workspace_catalog: None,
             pipeline_turns: 0,
-            committed_cells: OwnVec::new_in(raw_alloc),
-            cached_files: CachedFiles::new_in(raw_alloc),
+            committed_cells: Vec::new(),
+            cached_files: CachedFiles::new(),
+            _brand: core::marker::PhantomData,
             session_rel,
             dir_initialized: false,
         }
     }
 
+    #[blaze::consumes]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'a>>) {
-        self.session.free(alloc);
-        self.pipeline_env.free(alloc);
-        if let Some(cat) = self.workspace_catalog {
-            cat.free(alloc);
-        }
+        self.drop_with(*alloc.alloc());
     }
 
     pub fn edition(&self) -> ReplEdition {
@@ -147,37 +156,35 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         self.session.items().len()
     }
 
-    pub fn pipeline_env(&self) -> &PipelineEnv<'id> {
+    pub fn pipeline_env(&self) -> &PipelineEnv {
         &self.pipeline_env
     }
 
-    pub fn workspace_catalog(&self) -> Option<&WorkspaceCatalog<'id>> {
+    pub fn workspace_catalog(&self) -> Option<&WorkspaceCatalog> {
         self.workspace_catalog.as_ref()
     }
 
     pub fn set_workspace_catalog(
         &mut self,
-        catalog: WorkspaceCatalog<'id>,
-        alloc: &BrandedAlloc<'id, Alloc<'a>>,
-    ) {
+        catalog: WorkspaceCatalog,
+    ) using alloc: Alloc<'a> {
         if let Some(old) = replace_linear(&mut self.workspace_catalog, Some(catalog)) {
-            old.free(alloc);
+            old.free();
         }
     }
 
     pub fn restore_pipeline_state(
         &mut self,
-        restored: RestoredSession<'id>,
-        alloc: &BrandedAlloc<'id, Alloc<'a>>,
-    ) {
+        restored: RestoredSession,
+    ) using alloc: Alloc<'a> {
         self.session.set_edition(restored.edition);
         self.pipeline_turns = restored.turn;
         let old = replace_linear(&mut self.pipeline_env, restored.env);
-        old.free(alloc);
+        old.free();
     }
 
-    pub fn reset_all(&mut self, cx: &Cx, fs: &Fs, alloc: &BrandedAlloc<'id, Alloc<'a>>) {
-        self.reset_state(cx, fs, alloc);
+    pub fn reset_all(&mut self, cx: &Cx, fs: &Fs) using alloc: Alloc<'a> {
+        self.reset_state(cx, fs);
     }
 
     pub fn cleanup_scratch(&mut self, cx: &Cx, fs: &Fs, raw_alloc: Alloc<'a>) {
@@ -210,32 +217,32 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 remove_cell_file(cx, &root, self.session_rel.0.as_str(), cell.turn, alloc);
             }
         }
-        self.committed_cells.clear();
+        while let Some(cell) = self.committed_cells.pop() {
+            cell.drop_with(alloc);
+        }
         self.cached_files.clear();
     }
 
-    fn reset_state(&mut self, cx: &Cx, fs: &Fs, alloc: &BrandedAlloc<'id, Alloc<'a>>) {
-        let evicted = self.session.reset(alloc);
-        evicted.free_elements_with(alloc);
-        self.pipeline_env.clear(alloc);
+    fn reset_state(&mut self, cx: &Cx, fs: &Fs) using alloc: Alloc<'a> {
+        self.session.reset().drop_with_alloc_elems(alloc);
+        self.pipeline_env.clear();
         self.pipeline_turns = 0;
-        self.clear_generated_cells(cx, fs, *alloc.alloc());
+        self.clear_generated_cells(cx, fs, alloc);
     }
 
     fn ensure_workspace(
         &mut self,
         cx: &Cx,
         fs: &Fs,
-        raw_alloc: Alloc<'a>,
-    ) -> Result<Dir<ReadWrite>, OwnString<Alloc<'a>>> {
+    ) -> Result<Dir<ReadWrite>, Guarded<'a, String>> using alloc: Alloc<'a> {
         let root = fs.root();
         if !self.dir_initialized {
-            let src_rel = join_rel(self.session_rel.0.as_str(), "src", raw_alloc);
-            ensure_dirs(cx, &root, src_rel.0.as_str(), raw_alloc)?;
+            let src_rel = join_rel(self.session_rel.0.as_str(), "src", alloc);
+            ensure_dirs(cx, &root, src_rel.0.as_str())?;
             self.dir_initialized = true;
         }
         let session_path = Path::new(self.session_rel.0.as_str())
-            .map_err(|_| OwnString::from_str_in("invalid MCP session path", raw_alloc))?;
+            .map_err(|_| guard(String::from_str("invalid MCP session path"), alloc))?;
         Ok(root.subdir(&session_path))
     }
 
@@ -255,26 +262,27 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         phases: &mut Phases,
         heap: &'static Heap,
         alloc: &BrandedAlloc<'id, Alloc<'static>>,
-    ) -> EvalResponse<'id>
+    ) -> EvalResponse
     where
         'a: 'static,
     {
-        self.eval_formatted(
-            cx,
-            code,
-            reset,
-            edition,
-            OutputFormat::Tab,
-            fs,
-            env,
-            net,
-            host,
-            clock,
-            rng,
-            phases,
-            heap,
-            alloc,
-        )
+        with alloc = *alloc.alloc() {
+            self.eval_formatted(
+                cx,
+                code,
+                reset,
+                edition,
+                OutputFormat::Tab,
+                fs,
+                env,
+                net,
+                host,
+                clock,
+                rng,
+                phases,
+                heap,
+            )
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "unified REPL/pipeline turn driver: explicit capabilities")]
@@ -293,28 +301,28 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         rng: &mut Rng,
         phases: &mut Phases,
         heap: &'static Heap,
-        alloc: &BrandedAlloc<'id, Alloc<'static>>,
-    ) -> EvalResponse<'id>
+    ) -> EvalResponse
+    using alloc: Alloc<'static>
     where
         'a: 'static,
     {
         if reset {
-            self.reset_state(cx, fs, alloc);
+            self.reset_state(cx, fs);
         }
         if let Some(ed) = edition {
             self.session.set_edition(ed);
         }
 
-        if is_pipeline_snippet(code, &self.pipeline_env, alloc) {
+        if is_pipeline_snippet(code, &self.pipeline_env) {
             if self.workspace_catalog.is_none() {
-                let cat = match crate::repl_command::load_workspace_catalog(cx, &fs.root(), heap, alloc) {
+                let cat = match crate::repl_command::load_workspace_catalog(cx, &fs.root()) {
                     Ok(cat) => cat,
                     Err(err) => {
                         bstd::error::ignored(err, Ignore::LoadWorkspaceCatalog);
                         WorkspaceCatalog::empty()
                     }
                 };
-                self.workspace_catalog = Some(cat);
+                self.set_workspace_catalog(cat);
             }
             let Some(catalog) = self.workspace_catalog.as_ref() else {
                 unreachable!("workspace_catalog initialized above");
@@ -335,7 +343,6 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 rng,
                 phases,
                 heap,
-                alloc,
             );
             if resp.ok {
                 self.pipeline_turns += 1;
@@ -347,11 +354,8 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         self.eval_with_runner(
             cx,
             code,
-            false,
-            None,
             fs,
             phases,
-            alloc,
             |session, _phases| {
                 let out = crate::host::run_sibling_blaze_capture(
                     env,
@@ -364,57 +368,24 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         )
     }
 
-    #[expect(clippy::too_many_arguments, reason = "generated workspace turn with its execution capability")]
-    fn eval_with_runner(
+    fn eval_with_runner<S: AsRef<str>>(
         &mut self,
         cx: &Cx,
         code: &str,
-        reset: bool,
-        edition: Option<ReplEdition>,
         fs: &Fs,
         phases: &mut Phases,
-        alloc: &BrandedAlloc<'id, Alloc<'a>>,
-        run: impl FnOnce(
-            &str,
-            &mut Phases,
-        ) -> Result<(i32, OwnString<Alloc<'a>>, OwnString<Alloc<'a>>), OwnString<Alloc<'a>>>,
-    ) -> EvalResponse<'id> {
-        self.eval_turn(cx, code, reset, edition, fs, phases, alloc, run)
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "generated workspace turn with its execution capability")]
-    fn eval_turn(
-        &mut self,
-        cx: &Cx,
-        code: &str,
-        reset: bool,
-        edition: Option<ReplEdition>,
-        fs: &Fs,
-        phases: &mut Phases,
-        alloc: &BrandedAlloc<'id, Alloc<'a>>,
-        run: impl FnOnce(
-            &str,
-            &mut Phases,
-        ) -> Result<(i32, OwnString<Alloc<'a>>, OwnString<Alloc<'a>>), OwnString<Alloc<'a>>>,
-    ) -> EvalResponse<'id> {
-        let raw_alloc = *alloc.alloc();
+        run: impl FnOnce(&str, &mut Phases) -> Result<(i32, S, S), S>,
+    ) -> EvalResponse using alloc: Alloc<'a> {
         let started = phases.now();
-
-        if reset {
-            self.reset_state(cx, fs, alloc);
-        }
-        if let Some(ed) = edition {
-            self.session.set_edition(ed);
-        }
-
-        let units = split_snippet_units(code, alloc);
+        let units = LinearGuard::new(split_snippet_units(code), |units: CompactVec<CompactString>| {
+            units.drop_with_alloc_elems(alloc);
+        });
         if units.is_empty() {
-            units.free_elements_with(alloc);
             return EvalResponse::ok(
                 self.session.turn(),
                 None,
-                UnmanagedString::new(),
-                UnmanagedString::new(),
+                CompactString::new(),
+                CompactString::new(),
                 elapsed_ms(phases, started),
             );
         }
@@ -423,48 +394,41 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             && units[0].as_str().starts_with(':')
             && !units[0].as_str().starts_with("::")
         {
-            let cmd_text = units[0].clone_in(alloc);
-            units.free_elements_with(alloc);
-            let resp = self.eval_meta_command(cx, cmd_text.as_str(), fs, phases, started, alloc);
-            cmd_text.free(alloc);
-            return resp;
+            return self.eval_meta_command(cx, units[0].as_str(), fs, phases, started);
         }
 
-        let session_dir = match self.ensure_workspace(cx, fs, raw_alloc) {
+        let session_dir = match self.ensure_workspace(cx, fs) {
             Ok(d) => d,
             Err(msg) => {
-                units.free_elements_with(alloc);
                 return error_eval_response(
                     self.session.turn(),
-                    msg.as_str(),
+                    msg.0.as_str(),
                     "",
                     "",
                     elapsed_ms(phases, started),
-                    alloc,
                 );
             }
         };
 
-        let mut candidate = self.session.clone_in(alloc);
-        let mut cand_committed = OwnVec::with_capacity_in(self.committed_cells.len(), raw_alloc);
-        for c in self.committed_cells.iter() {
-            cand_committed.push(c.clone_in(raw_alloc));
-        }
-        let (mut active_turns, mut written_cells) = with alloc = raw_alloc {
-            (crate::guarded::Scratch::new(), crate::guarded::Scratch::new())
-        };
-        let mut last_cargo_toml: Option<OwnString<Alloc<'a>>> = None;
-        let mut last_defs_rs: Option<OwnString<Alloc<'a>>> = None;
-        let mut last_state_rt_rs: Option<OwnString<Alloc<'a>>> = None;
+        let mut candidate = LinearGuard::new(self.session.clone_in(), |session: ReplSession| {
+            session.drop_with(alloc);
+        });
+        let mut pending = LinearGuard::new(Vec::<CommittedCell>::new(), |cells: Vec<CommittedCell>| {
+            cells.drop_with_alloc_elems(alloc);
+        });
+        let mut stale = Scratch::new();
+        let mut active_turns = Scratch::new();
+        let mut written_cells = Scratch::new();
+        let mut last_cargo_toml = None;
+        let mut last_defs_rs = None;
+        let mut last_state_rt_rs = None;
 
         for unit in units.iter() {
-            let staged = match candidate.stage(unit.as_str(), RenderOpts::default(), alloc) {
+            let staged = match candidate.stage(unit.as_str(), RenderOpts::default()) {
                 Ok(s) => s,
                 Err(err) => {
                     let msg = bstd::mem::format_in!(cx.frame(), "{err}");
-                    err.free(alloc);
-                    candidate.free(alloc);
-                    units.free_elements_with(alloc);
+                    err.free();
                     cleanup_written_cells(cx, &session_dir, &written_cells);
                     return error_eval_response(
                         self.session.turn(),
@@ -472,128 +436,128 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                         "",
                         "",
                         elapsed_ms(phases, started),
-                        alloc,
                     );
                 }
             };
 
-            let is_binding = matches!(staged.snippet, Snippet::Binding { .. });
-            let is_stmts = matches!(staged.snippet, Snippet::Stmts { .. });
+            let is_binding = matches!(&staged.snippet, Snippet::Binding { .. });
+            let is_stmts = matches!(&staged.snippet, Snippet::Stmts { .. });
             let mutates_any = staged
                 .var_uses
                 .iter()
                 .any(|u| matches!(u.access, VarAccess::BorrowMut | VarAccess::Move));
             let is_stateful = is_binding || is_stmts || mutates_any;
-            let bound_var = staged
-                .new_binding
-                .as_ref()
-                .map(|b| OwnString::from_str_in(b.name.as_str(), raw_alloc));
-            let mut used_vars = OwnVec::with_capacity_in(staged.var_uses.len(), raw_alloc);
-            for u in staged.var_uses.iter() {
-                used_vars.push(OwnString::from_str_in(u.name.as_str(), raw_alloc));
-            }
-
             if let Some(ref rc) = staged.rendered {
                 let turn = rc.turn;
-                let cell_rel = format_cell_rel(turn, raw_alloc);
+                let cell_rel = format_cell_rel(turn, alloc);
                 let cell_write = write_file(
-                    cx, &session_dir, cell_rel.0.as_str(), rc.cell_rs.as_str(), raw_alloc,
+                    cx, &session_dir, cell_rel.0.as_str(), rc.cell_rs.as_str(),
                 );
-                with alloc = raw_alloc {
-                    written_cells.push(WrittenCell { path: cell_rel, turn });
-                }
+                written_cells.push(WrittenCell { path: cell_rel, turn });
                 if let Err(msg) = cell_write {
-                    staged.free(alloc);
-                    candidate.free(alloc);
-                    units.free_elements_with(alloc);
+                    staged.free();
                     cleanup_written_cells(cx, &session_dir, &written_cells);
                     return error_eval_response(
                         self.session.turn(),
-                        msg.as_str(),
+                        msg.0.as_str(),
                         "",
                         "",
                         elapsed_ms(phases, started),
-                        alloc,
                     );
                 }
-                with alloc = raw_alloc {
-                    active_turns.push(turn);
-                }
-                last_cargo_toml = Some(OwnString::from_str_in(rc.cargo_toml.as_str(), raw_alloc));
-                last_defs_rs = Some(OwnString::from_str_in(rc.defs_rs.as_str(), raw_alloc));
-                last_state_rt_rs = Some(OwnString::from_str_in(rc.state_rt_rs.as_str(), raw_alloc));
+                active_turns.push(turn);
+                last_cargo_toml = Some(guard(String::from_str(rc.cargo_toml.as_str()), alloc));
+                last_defs_rs = Some(guard(String::from_str(rc.defs_rs.as_str()), alloc));
+                last_state_rt_rs = Some(guard(String::from_str(rc.state_rt_rs.as_str()), alloc));
             }
 
-            let outcome = candidate.commit(staged, alloc);
+            // Cutoffs refer to the original order, before any turn is evicted.
+            let cutoff = self.committed_cells.len() + pending.len();
+            if is_stateful && let Some(&turn) = active_turns.as_slice().last() {
+                let bound_var = staged.new_binding.as_ref().map(|b| String::from_str(b.name.as_str()));
+                let mut used_vars = Vec::with_capacity(staged.var_uses.len());
+                for u in staged.var_uses.iter() {
+                    used_vars.push(String::from_str(u.name.as_str()));
+                }
+                pending.push(CommittedCell {
+                    turn, bound_var, used_vars, pure_binding: is_binding && !mutates_any,
+                });
+            }
+            let outcome = candidate.commit(staged);
             for ev in outcome.evicted_slots.iter() {
                 if ev.reason == EvictReason::StaleType {
-                    let evicted_name = ev.name.as_str();
-                    cand_committed.retain(|c| {
-                        c.bound_var.as_deref() != Some(evicted_name)
-                            && !c.used_vars.iter().any(|u| u.as_str() == evicted_name)
-                    });
+                    stale.push((guard(String::from_str(ev.name.as_str()), alloc), cutoff));
                 }
             }
-            if is_stateful {
-                let Some(&turn) = active_turns.as_slice().last() else {
-                    outcome.free(alloc);
-                    continue;
-                };
-                let pure_binding = is_binding && !mutates_any;
-                if pure_binding
-                    && let Some(ref bv) = bound_var
-                {
-                    cand_committed.retain(|c| {
-                        !(c.pure_binding && c.bound_var.as_deref() == Some(bv.as_str()))
-                    });
-                }
-                cand_committed.push(CommittedCell { turn, bound_var, used_vars, pure_binding });
-            }
-            outcome.free(alloc);
+            outcome.free();
         }
-        units.free_elements_with(alloc);
+        drop(units);
 
-        let replay_turns = with alloc = raw_alloc {
-            let mut turns = crate::guarded::Scratch::new();
-            for old in self.committed_cells.iter() {
-                if cand_committed.iter().any(|c| c.turn == old.turn) {
-                    turns.push(old.turn);
+        // Resolve each cell once. Keeping the old list intact until the runner
+        // succeeds also avoids copying its owned strings for rollback.
+        let mut replay_turns = Scratch::new();
+        let mut retained = Scratch::new();
+        let mut retained_turns = Scratch::new();
+        {
+            let mut stale_before = BTreeMap::new();
+            for (name, cutoff) in stale.iter() {
+                let _ = stale_before.insert(name.0.as_str(), *cutoff);
+            }
+            let mut replaced_before = BTreeMap::new();
+            for (i, cell) in pending.iter().enumerate() {
+                if cell.pure_binding && let Some(name) = &cell.bound_var {
+                    let _ = replaced_before.insert(name.as_str(), self.committed_cells.len() + i);
                 }
             }
-            turns
-        };
+            for (i, cell) in self.committed_cells.iter().chain(pending.iter()).enumerate() {
+                let stale_name = |name: &String| {
+                    stale_before.get(name.as_str()).is_some_and(|&end| i < end)
+                };
+                let replaced = cell.pure_binding && cell.bound_var.as_ref().is_some_and(|name| {
+                    replaced_before.get(name.as_str()).is_some_and(|&end| i < end)
+                });
+                let keep = !replaced
+                    && !cell.bound_var.as_ref().is_some_and(stale_name)
+                    && !cell.used_vars.iter().any(stale_name);
+                retained.push(keep);
+                if keep {
+                    retained_turns.push(cell.turn);
+                    if i < self.committed_cells.len() {
+                        replay_turns.push(cell.turn);
+                    }
+                }
+            }
+            replaced_before.free();
+            stale_before.free();
+        }
 
         if let Some(ref toml) = last_cargo_toml
             && let Err(msg) =
-                write_if_changed(cx, &session_dir, "Cargo.toml", toml.as_str(), &mut self.cached_files.cargo_toml, raw_alloc)
+                write_if_changed(cx, &session_dir, "Cargo.toml", toml.0.as_str(), &mut self.cached_files.cargo_toml)
         {
-            candidate.free(alloc);
             cleanup_written_cells(cx, &session_dir, &written_cells);
-            return error_eval_response(self.session.turn(), msg.as_str(), "", "", elapsed_ms(phases, started), alloc);
+            return error_eval_response(self.session.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started));
         }
         if let Some(ref rt) = last_state_rt_rs
             && let Err(msg) =
-                write_if_changed(cx, &session_dir, "src/state_rt.rs", rt.as_str(), &mut self.cached_files.state_rt_rs, raw_alloc)
+                write_if_changed(cx, &session_dir, "src/state_rt.rs", rt.0.as_str(), &mut self.cached_files.state_rt_rs)
         {
-            candidate.free(alloc);
             cleanup_written_cells(cx, &session_dir, &written_cells);
-            return error_eval_response(self.session.turn(), msg.as_str(), "", "", elapsed_ms(phases, started), alloc);
+            return error_eval_response(self.session.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started));
         }
         let defs_changed = match last_defs_rs {
             Some(ref defs) => {
-                let changed = self.cached_files.defs_rs.as_str() != defs.as_str();
+                let changed = self.cached_files.defs_rs.as_str() != defs.0.as_str();
                 if let Err(msg) =
-                    write_if_changed(cx, &session_dir, "src/defs.rs", defs.as_str(), &mut self.cached_files.defs_rs, raw_alloc)
+                    write_if_changed(cx, &session_dir, "src/defs.rs", defs.0.as_str(), &mut self.cached_files.defs_rs)
                 {
-                    candidate.free(alloc);
                     cleanup_written_cells(cx, &session_dir, &written_cells);
                     return error_eval_response(
                         self.session.turn(),
-                        msg.as_str(),
+                        msg.0.as_str(),
                         "",
                         "",
                         elapsed_ms(phases, started),
-                        alloc,
                     );
                 }
                 changed
@@ -606,14 +570,12 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             active_turns.as_slice(),
             TURN_MARKER,
             VALUE_MARKER,
-            alloc,
         );
-        let main_write = write_file(cx, &session_dir, "src/main.rs", main_rs.as_str(), raw_alloc);
-        main_rs.free(alloc);
+        let main_write = write_file(cx, &session_dir, "src/main.rs", main_rs.as_str());
+        main_rs.free();
         if let Err(msg) = main_write {
-            candidate.free(alloc);
             cleanup_written_cells(cx, &session_dir, &written_cells);
-            return error_eval_response(self.session.turn(), msg.as_str(), "", "", elapsed_ms(phases, started), alloc);
+            return error_eval_response(self.session.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started));
         }
 
         let run_res = run(self.session_rel.0.as_str(), phases);
@@ -622,57 +584,52 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         let (exit_code, run_stdout, run_stderr) = match run_res {
             Ok(tuple) => tuple,
             Err(msg) => {
-                candidate.free(alloc);
                 cleanup_written_cells(cx, &session_dir, &written_cells);
                 if defs_changed {
                     self.cached_files.defs_rs.clear();
                 }
                 return error_eval_response(
                     self.session.turn(),
-                    msg.as_str(),
+                    msg.as_ref(),
                     "",
                     "",
                     wall_ms,
-                    alloc,
                 );
             }
         };
 
         if exit_code != 0 {
-            candidate.free(alloc);
             cleanup_written_cells(cx, &session_dir, &written_cells);
             if defs_changed {
                 self.cached_files.defs_rs.clear();
             }
-            let (clean_stdout, _) = split_repl_output(run_stdout.as_str(), TURN_MARKER, VALUE_MARKER);
-            let mut diags = parse_blaze_diagnostics(run_stderr.as_str(), alloc);
+            let (clean_stdout, _) = split_repl_output(run_stdout.as_ref(), TURN_MARKER, VALUE_MARKER);
+            let mut diags = parse_blaze_diagnostics(run_stderr.as_ref());
             if diags.is_empty() && !clean_stdout.is_empty() {
-                let extra = parse_blaze_diagnostics(clean_stdout, alloc);
-                diags.free_elements_with(alloc);
+                let extra = parse_blaze_diagnostics(clean_stdout);
+                diags.drop_with_alloc_elems(alloc);
                 diags = extra;
             }
             if diags.is_empty() {
-                let detail = run_stderr.as_str().trim();
+                let detail = run_stderr.as_ref().trim();
                 let fallback_msg = if exit_code == 101 {
-                    OwnString::from_str_in(
+                    CompactString::from_str(
                         "REPL cell panicked at runtime (exit 101); session state rolled back",
-                        raw_alloc,
                     )
                 } else if detail.is_empty() {
                     let s = bstd::mem::format_in!(
                         cx.frame(),
                         "blaze run exited with code {exit_code}; session state rolled back"
                     );
-                    OwnString::from_str_in(s.as_str(), raw_alloc)
+                    CompactString::from_str(s.as_str())
                 } else {
-                    OwnString::from_str_in(detail, raw_alloc)
+                    CompactString::from_str(detail)
                 };
                 diags.push(
-                    alloc,
                     EvalDiagnostic {
                         severity: DiagnosticSeverity::Error,
                         code: None,
-                        message: UnmanagedString::from_str_in(alloc, fallback_msg.as_str()),
+                        message: fallback_msg,
                         file: None,
                         line: None,
                         column: None,
@@ -683,36 +640,36 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 ok: false,
                 turn: self.turn(),
                 value: None,
-                stdout: UnmanagedString::from_str_in(alloc, clean_stdout),
-                stderr: UnmanagedString::from_str_in(alloc, run_stderr.as_str()),
+                stdout: CompactString::from_str(clean_stdout),
+                stderr: CompactString::from_str(run_stderr.as_ref()),
                 diagnostics: diags,
                 wall_ms,
             };
         }
 
         for written in written_cells.iter() {
-            if !cand_committed.iter().any(|cell| cell.turn == written.turn) {
+            if retained_turns.binary_search(&written.turn).is_err() {
                 let _ = remove_rel_file(cx, &session_dir, written.path.0.as_str());
             }
         }
         let root = fs.root();
         for old in self.committed_cells.iter() {
-            if !cand_committed.iter().any(|c| c.turn == old.turn) {
-                remove_cell_file(cx, &root, self.session_rel.0.as_str(), old.turn, raw_alloc);
+            if retained_turns.binary_search(&old.turn).is_err() {
+                remove_cell_file(cx, &root, self.session_rel.0.as_str(), old.turn, alloc);
             }
         }
 
-        let old_session = replace_linear(&mut self.session, candidate);
-        old_session.free(alloc);
-        self.committed_cells = cand_committed;
+        let old_session = replace_linear(&mut self.session, LinearGuard::dismiss(candidate));
+        old_session.free();
+        append_retained(&mut self.committed_cells, &mut pending, &retained);
 
         let (turn_stdout, value_opt) =
-            split_repl_output(run_stdout.as_str(), TURN_MARKER, VALUE_MARKER);
+            split_repl_output(run_stdout.as_ref(), TURN_MARKER, VALUE_MARKER);
         EvalResponse::ok(
             self.turn(),
-            value_opt.map(|v| UnmanagedString::from_str_in(alloc, v)),
-            UnmanagedString::from_str_in(alloc, turn_stdout),
-            UnmanagedString::from_str_in(alloc, run_stderr.as_str()),
+            value_opt.map(|v| CompactString::from_str(v)),
+            CompactString::from_str(turn_stdout),
+            CompactString::from_str(run_stderr.as_ref()),
             wall_ms,
         )
     }
@@ -724,41 +681,37 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         fs: &Fs,
         phases: &Phases,
         started: Instant,
-        alloc: &BrandedAlloc<'id, Alloc<'a>>,
-    ) -> EvalResponse<'id> {
-        let raw_alloc = *alloc.alloc();
-        let staged = match self.session.stage(cmd_text, RenderOpts::default(), alloc) {
+    ) -> EvalResponse using alloc: Alloc<'a> {
+        let staged = match self.session.stage(cmd_text, RenderOpts::default()) {
             Ok(s) => s,
             Err(err) => {
                 let msg = bstd::mem::format_in!(cx.frame(), "{err}");
-                err.free(alloc);
+                err.free();
                 return error_eval_response(
                     self.session.turn(),
                     msg.as_str(),
                     "",
                     "",
                     elapsed_ms(phases, started),
-                    alloc,
                 );
             }
         };
 
         let reply_text = match &staged.snippet {
-            Snippet::Meta(MetaCommand::Help) => OwnString::from_str_in(
+            Snippet::Meta(MetaCommand::Help) => CompactString::from_str(
                 "REPL meta-commands: :help, :reset, :items, :bindings, :edition <blaze-2026.11|2024>, :quit",
-                raw_alloc,
             ),
             Snippet::Meta(MetaCommand::Reset) => {
-                self.pipeline_env.clear(alloc);
+                self.pipeline_env.clear();
                 self.pipeline_turns = 0;
-                self.clear_generated_cells(cx, fs, raw_alloc);
-                OwnString::from_str_in("session reset", raw_alloc)
+                self.clear_generated_cells(cx, fs, alloc);
+                CompactString::from_str("session reset")
             }
             Snippet::Meta(MetaCommand::Items) => {
                 if self.session.items().is_empty() {
-                    OwnString::from_str_in("(no persistent items)", raw_alloc)
+                    CompactString::from_str("(no persistent items)")
                 } else {
-                    let mut buf = OwnString::new_in(raw_alloc);
+                    let mut buf = CompactString::new();
                     for (i, it) in self.session.items().iter().enumerate() {
                         if i > 0 {
                             buf.push('\n');
@@ -772,9 +725,9 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             }
             Snippet::Meta(MetaCommand::Bindings) => {
                 if self.session.vars().is_empty() && self.pipeline_env.is_empty() {
-                    OwnString::from_str_in("(no persistent bindings)", raw_alloc)
+                    CompactString::from_str("(no persistent bindings)")
                 } else {
-                    let mut buf = OwnString::new_in(raw_alloc);
+                    let mut buf = CompactString::new();
                     let mut count = 0usize;
                     for b in self.pipeline_env.bindings() {
                         if count > 0 {
@@ -804,24 +757,51 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 }
             }
             Snippet::Meta(MetaCommand::Edition(ed)) => {
-                let mut buf = OwnString::from_str_in("edition set to ", raw_alloc);
+                let mut buf = CompactString::from_str("edition set to ");
                 buf.push_str(ed.as_str());
                 buf
             }
-            Snippet::Meta(MetaCommand::Quit) => OwnString::from_str_in("quit acknowledged", raw_alloc),
-            _ => OwnString::new_in(raw_alloc),
+            Snippet::Meta(MetaCommand::Quit) => CompactString::from_str("quit acknowledged"),
+            Snippet::Meta(MetaCommand::Unknown(_))
+            | Snippet::Empty
+            | Snippet::Item { .. }
+            | Snippet::Binding { .. }
+            | Snippet::Expr { .. }
+            | Snippet::Stmts { .. } => CompactString::new(),
         };
 
-        let outcome = self.session.commit(staged, alloc);
-        outcome.free(alloc);
+        let outcome = self.session.commit(staged);
+        outcome.free();
 
         EvalResponse::ok(
             self.turn(),
-            Some(UnmanagedString::from_str_in(alloc, reply_text.as_str())),
-            UnmanagedString::new(),
-            UnmanagedString::new(),
+            Some(reply_text),
+            CompactString::new(),
+            CompactString::new(),
             elapsed_ms(phases, started),
         )
+    }
+}
+
+/// Stable compaction preserves replay order and consumes every rejected cell once.
+fn append_retained<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] committed: &mut Vec<T>,
+    #[blaze::consumes] pending: &mut Vec<T>,
+    retained: &[bool],
+) using alloc: Alloc<'a> {
+    pending.as_mut_slice().reverse();
+    while let Some(cell) = pending.pop() {
+        committed.push(cell);
+    }
+    let mut kept = 0;
+    for (i, &keep) in retained.iter().enumerate() {
+        if keep {
+            committed.as_mut_slice().swap(kept, i);
+            kept += 1;
+        }
+    }
+    while committed.len() > kept {
+        committed.pop().expect("nonempty rejected tail").drop_with(alloc);
     }
 }
 
@@ -829,11 +809,11 @@ fn elapsed_ms(phases: &Phases, started: Instant) -> u64 {
     phases.since(started) / 1_000_000
 }
 
-fn join_rel<'a>(base: &str, tail: &str, alloc: Alloc<'a>) -> crate::guarded::Guarded<'a, blaze_own::cap::String> {
+fn join_rel<'a>(base: &str, tail: &str, alloc: Alloc<'a>) -> Guarded<'a, String> {
     crate::guarded::format_scratch(alloc, format_args!("{base}/{tail}"))
 }
 
-fn format_cell_rel<'a>(turn: u64, alloc: Alloc<'a>) -> crate::guarded::Guarded<'a, blaze_own::cap::String> {
+fn format_cell_rel<'a>(turn: u64, alloc: Alloc<'a>) -> Guarded<'a, String> {
     crate::guarded::format_scratch(alloc, format_args!("src/cell_{turn}.rs"))
 }
 
@@ -841,29 +821,24 @@ fn ensure_dirs<'a>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     rel: &str,
-    alloc: Alloc<'a>,
-) -> Result<(), OwnString<Alloc<'a>>> {
-    let mut prefix = with alloc = alloc {
-        crate::guarded::guard(blaze_own::cap::String::with_capacity(rel.len()), alloc)
-    };
+) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
+    let mut prefix = guard(String::with_capacity(rel.len()), alloc);
     for seg in rel.split('/') {
         if seg.is_empty() {
             continue;
         }
-        with alloc = alloc {
-            if !prefix.0.is_empty() {
-                prefix.0.push('/');
-            }
-            prefix.0.push_str(seg);
+        if !prefix.0.is_empty() {
+            prefix.0.push('/');
         }
+        prefix.0.push_str(seg);
         let seg_path = Path::new(prefix.0.as_str())
-            .map_err(|_| OwnString::from_str_in("invalid MCP directory path", alloc))?;
+            .map_err(|_| guard(String::from_str("invalid MCP directory path"), alloc))?;
         match root.make_dir_unsynced(cx, &seg_path, Unsynced::No) {
             Ok(_) => {}
             Err(e) if e.kind == FsKind::Exists => {}
             Err(e) => {
                 let msg = bstd::mem::format_in!(cx.frame(), "failed to create MCP dir `{}`: {e}", prefix.0.as_str());
-                return Err(OwnString::from_str_in(msg.as_str(), alloc));
+                return Err(guard(String::from_str(msg.as_str()), alloc));
             }
         }
     }
@@ -875,13 +850,12 @@ fn write_file<'a>(
     dir: &Dir<ReadWrite>,
     rel: &str,
     content: &str,
-    alloc: Alloc<'a>,
-) -> Result<(), OwnString<Alloc<'a>>> {
+) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
     let path = Path::new(rel)
-        .map_err(|_| OwnString::from_str_in("invalid REPL session file path", alloc))?;
+        .map_err(|_| guard(String::from_str("invalid REPL session file path"), alloc))?;
     if let Err(error) = dir.publish_unsynced(cx, &path, Content::bytes(content.as_bytes()), Unsynced::No) {
         let msg = bstd::mem::format_in!(cx.frame(), "failed writing `{rel}`: {error}");
-        return Err(OwnString::from_str_in(msg.as_str(), alloc));
+        return Err(guard(String::from_str(msg.as_str()), alloc));
     }
     Ok(())
 }
@@ -891,13 +865,12 @@ fn write_if_changed<'a>(
     dir: &Dir<ReadWrite>,
     rel: &str,
     content: &str,
-    cache: &mut OwnString<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(), OwnString<Alloc<'a>>> {
+    cache: &mut String,
+) -> Result<(), Guarded<'a, String>> using alloc: Alloc<'a> {
     if cache.as_str() == content {
         return Ok(());
     }
-    write_file(cx, dir, rel, content, alloc)?;
+    write_file(cx, dir, rel, content)?;
     cache.clear();
     cache.push_str(content);
     Ok(())
@@ -943,21 +916,19 @@ fn cleanup_written_cells(
     }
 }
 
-fn error_eval_response<'id, 'a>(
+fn error_eval_response(
     turn: u64,
     message: &str,
     stdout: &str,
     stderr: &str,
     wall_ms: u64,
-    alloc: &BrandedAlloc<'id, Alloc<'a>>,
-) -> EvalResponse<'id> {
-    let mut diagnostics = UnmanagedVec::with_capacity_in(alloc, 1);
+) -> EvalResponse using alloc: Alloc<'_> {
+    let mut diagnostics = CompactVec::with_capacity(1);
     diagnostics.push(
-        alloc,
         EvalDiagnostic {
             severity: DiagnosticSeverity::Error,
             code: None,
-            message: UnmanagedString::from_str_in(alloc, message),
+            message: CompactString::from_str(message),
             file: None,
             line: None,
             column: None,
@@ -967,8 +938,8 @@ fn error_eval_response<'id, 'a>(
         ok: false,
         turn,
         value: None,
-        stdout: UnmanagedString::from_str_in(alloc, stdout),
-        stderr: UnmanagedString::from_str_in(alloc, stderr),
+        stdout: CompactString::from_str(stdout),
+        stderr: CompactString::from_str(stderr),
         diagnostics,
         wall_ms,
     }
@@ -976,7 +947,7 @@ fn error_eval_response<'id, 'a>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{LinearGuard, with_brand};
+    use blaze_own::with_brand;
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
@@ -1000,44 +971,44 @@ mod tests {
                 ),
                 |driver| driver.free(&alloc),
             );
-            let session_dir = repl.ensure_workspace(&cx, &fs, raw_alloc).expect("workspace");
+            let workspace = with alloc = raw_alloc { repl.ensure_workspace(&cx, &fs) };
+            let session_dir = match workspace {
+                Ok(dir) => dir,
+                Err(msg) => panic!("workspace creation failed: {}", msg.0.as_str()),
+            };
 
             let turns = [
-                ("fn helper() -> u32 { 1 }", false, Some("{ 1 }")),
-                ("fn helper() -> u32 { 2 }", false, Some("{ 2 }")),
-                ("let x: u32 = 1;", false, Some("{ 2 }")),
-                ("let x: u32 = 2;", false, Some("{ 2 }")),
-                ("let rejected: u32 = 3;", true, Some("{ 2 }")),
-                (":reset", false, None),
+                ("fn helper() -> u32 { 1 }", false, Some("{ 1 }"), 0),
+                ("fn helper() -> u32 { 2 }", false, Some("{ 2 }"), 0),
+                ("let x: u32 = 1;", false, Some("{ 2 }"), 1),
+                ("let x: u32 = 2;", false, Some("{ 2 }"), 1),
+                ("let rejected: u32 = 3;", true, Some("{ 2 }"), 1),
+                (":reset", false, None, 0),
             ];
-            for (code, reject, expected_defs) in turns {
+            for (code, reject, expected_defs, expected_cells) in turns {
                 let mut ran = false;
-                let response = repl.eval_with_runner(
-                    &cx,
-                    code,
-                    false,
-                    None,
-                    &fs,
-                    &mut phases,
-                    &alloc,
-                    |_, _| {
-                        ran = true;
-                        let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "live REPL definitions");
-                        session_dir
-                            .read_all(&cx, &Path::new("src/defs.rs").expect("defs"), &mut bytes)
-                            .expect("read defs.rs");
-                        let defs = core::str::from_utf8(bytes.as_slice()).expect("utf8");
-                        assert!(defs.contains(expected_defs.expect("executable turn")));
-                        Ok((
-                            if reject { 1 } else { 0 },
-                            OwnString::new_in(raw_alloc),
-                            OwnString::new_in(raw_alloc),
-                        ))
-                    },
-                );
+                let response = with alloc = raw_alloc {
+                    repl.eval_with_runner(
+                        &cx,
+                        code,
+                        &fs,
+                        &mut phases,
+                        |_, _| {
+                            ran = true;
+                            let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "live REPL definitions");
+                            session_dir
+                                .read_all(&cx, &Path::new("src/defs.rs").expect("defs"), &mut bytes)
+                                .expect("read defs.rs");
+                            let defs = core::str::from_utf8(bytes.as_slice()).expect("utf8");
+                            assert!(defs.contains(expected_defs.expect("executable turn")));
+                            Ok((if reject { 1 } else { 0 }, "", ""))
+                        },
+                    )
+                };
                 let ok = response.ok;
                 response.free(&alloc);
                 assert_eq!(ok, !reject);
+                assert_eq!(repl.committed_cells.len(), expected_cells);
                 assert_eq!(ran, expected_defs.is_some());
             }
             assert!(repl.committed_cells.is_empty());

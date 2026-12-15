@@ -42,6 +42,10 @@
 #[cfg(test)]
 extern crate alloc;
 
+use blaze_format_core::{WriteBuffer, WriterIn};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
+
 pub mod canon;
 pub mod differ;
 pub mod finding;
@@ -98,4 +102,92 @@ pub(crate) fn at(value: u32) -> usize {
 /// `value` as a `u32` count or index, refused past `u32::MAX - 1` (the last value is [`NONE`]).
 pub(crate) fn narrow(value: usize) -> Option<u32> {
     u32::try_from(value).ok().filter(|&v| v < NONE)
+}
+
+/// Keep scratch live across fallible steps and release it on every exit.
+fn scoped<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] value: T,
+) -> LinearGuard<T, impl FnOnce(T) + use<'a, T>> using alloc: Alloc<'a> {
+    LinearGuard::new(value, move |value| value.drop_with(alloc))
+}
+
+/// Compact adjacent equal keys in a sorted column of copyable rows.
+fn dedup<T: Copy, K: Eq>(rows: &mut Vec<T>, key: impl Fn(T) -> K) {
+    let mut kept = 0;
+    for i in 0..rows.len() {
+        let row = rows[i];
+        if kept == 0 || key(rows[kept - 1]) != key(row) {
+            rows[kept] = row;
+            kept += 1;
+        }
+    }
+    rows.truncate(kept);
+}
+
+/// A declaration or read-list record. The format writer grows this buffer directly,
+/// so returning the completed record never copies its bytes.
+pub struct RecordBytes<'a> {
+    bytes: Vec<u8>,
+    alloc: Alloc<'a>,
+}
+
+impl RecordBytes<'_> {
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl core::ops::Deref for RecordBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Drop for RecordBytes<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc { self.bytes.clear_and_free() }
+    }
+}
+
+/// The writer's trait methods have no capability parameter.
+pub struct RecordIn<'a>(Alloc<'a>);
+
+impl<'a> WriterIn for RecordIn<'a> {
+    type Buffer = RecordBytes<'a>;
+
+    fn buffer(self, capacity: usize) -> Self::Buffer {
+        with alloc = self.0 {
+            RecordBytes { bytes: Vec::with_capacity(capacity), alloc: self.0 }
+        }
+    }
+}
+
+impl<'a> WriteBuffer for RecordBytes<'a> {
+    type In = RecordIn<'a>;
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        with alloc = self.alloc { self.bytes.reserve(additional) }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        with alloc = self.alloc { self.bytes.extend_from_slice(bytes) }
+    }
+
+    fn resize(&mut self, len: usize, fill: u8) {
+        with alloc = self.alloc { self.bytes.resize(len, fill) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.bytes.as_mut_slice()
+    }
 }

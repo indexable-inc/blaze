@@ -1,11 +1,13 @@
 #![blaze::sans_io]
 
+use blaze_own::cap::String;
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{AString, Alloc, Erased};
+use blaze_own::{Alloc, Erased};
 use blaze_text::Writes;
 
 use crate::{
-    EdgeBindingKind, JsCompileLimits, JsCompileOpts, JsEmitError, JsTarget, compile_source_to_js,
+    EdgeBindingKind, JsCompileLimits, JsCompileOpts, JsEmitError, JsTarget, TextSink,
+    compile_source_to_js, scoped,
 };
 
 fn run_leak_checked<R>(f: impl for<'a> FnOnce(Alloc<'a>) -> R) -> R {
@@ -13,6 +15,36 @@ fn run_leak_checked<R>(f: impl for<'a> FnOnce(Alloc<'a>) -> R) -> R {
     let out = f(Alloc::of(&erased));
     erased.inner().assert_empty();
     out
+}
+
+fn expect_error(src: &str, opts: JsCompileOpts, message: &str) -> JsEmitError using alloc: Alloc<'_> {
+    match compile_source_to_js(src, opts) {
+        Err(err) => err,
+        Ok(output) => {
+            let _output = scoped(output);
+            panic!("{message}");
+        }
+    }
+}
+
+#[test]
+fn release_partial_output_on_limit_errors() {
+    run_leak_checked(|cx| with alloc = cx {
+        let mut opts = JsCompileOpts::CLOUDFLARE_WORKER;
+        opts.limits.max_nodes = 3;
+        let err = expect_error(R2_CAS_WORKER_SRC, opts, "node limit");
+        assert!(matches!(err, JsEmitError::NodeLimitExceeded { .. }));
+
+        opts.limits = JsCompileLimits::DEFAULT;
+        opts.limits.max_output_bytes = 8;
+        let err = expect_error(R2_CAS_WORKER_SRC, opts, "JS limit");
+        assert!(matches!(err, JsEmitError::OutputLimitExceeded { .. }));
+
+        // Type-only declarations produce an empty JS body. Fail after JS emission succeeded.
+        opts.limits.max_output_bytes = 64;
+        let err = expect_error("pub type Names = CompactVec<CompactString>;", opts, "declaration limit");
+        assert!(matches!(err, JsEmitError::OutputLimitExceeded { .. }));
+    });
 }
 
 /// Pure-Rust structural syntax check verifying balanced `{}`, `()`, `[]` outside strings/comments
@@ -159,9 +191,11 @@ pub fn fetch(req: Request) -> Response using (r2: R2Bucket, cache: EdgeCache, to
 
 #[test]
 fn compiles_cloudflare_r2_cas_registry_worker_end_to_end() {
-    run_leak_checked(|alloc| {
-        let out = compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER, alloc)
-            .expect("realistic R2 CAS worker compiles cleanly");
+    run_leak_checked(|cx| with alloc = cx {
+        let out = scoped(
+            compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER)
+                .expect("realistic R2 CAS worker compiles cleanly"),
+        );
 
         assert!(out.is_async_worker);
         assert_eq!(out.exported_env_bindings.len(), 3);
@@ -256,9 +290,11 @@ pub fn describe(o: Outcome) -> String {
 }
 "#;
 
-    run_leak_checked(|alloc| {
-        let out = compile_source_to_js(src, JsCompileOpts::ES2024_MODULE, alloc)
-            .expect("structural records, unions, enums, and ? compile cleanly");
+    run_leak_checked(|cx| with alloc = cx {
+        let out = scoped(
+            compile_source_to_js(src, JsCompileOpts::ES2024_MODULE)
+                .expect("structural records, unions, enums, and ? compile cleanly"),
+        );
 
         let js = out.js.as_str();
         let dts = out.dts.as_str();
@@ -307,9 +343,11 @@ pub fn split_tag(s: &str) -> bool {
 }
 "#;
 
-    run_leak_checked(|alloc| {
-        let out = compile_source_to_js(src, JsCompileOpts::ES2024_MODULE, alloc)
-            .expect("control flow, closures, methods, and escaping compile cleanly");
+    run_leak_checked(|cx| with alloc = cx {
+        let out = scoped(
+            compile_source_to_js(src, JsCompileOpts::ES2024_MODULE)
+                .expect("control flow, closures, methods, and escaping compile cleanly"),
+        );
 
         let js = out.js.as_str();
         assert_clean_es2024_structure(js);
@@ -324,6 +362,24 @@ pub fn split_tag(s: &str) -> bool {
         assert!(js.contains("return sum + $class;"));
         assert!(js.contains("s.split(\"/\")"));
         assert!(js.contains("head.startsWith(\"v1\") && !(s.length === 0)"));
+    });
+}
+
+#[test]
+fn async_cycles_and_compact_declarations() {
+    let src = r#"
+pub type Names = CompactVec<CompactString>;
+pub fn first() -> u32 { second() }
+pub fn second() -> u32 { first() + leaf() }
+pub async fn leaf() -> u32 { 1 }
+pub fn sync() -> u32 { sync() }
+"#;
+    run_leak_checked(|cx| with alloc = cx {
+        let out = scoped(compile_source_to_js(src, JsCompileOpts::ES2024_MODULE).expect("emit"));
+        assert!(out.js.as_str().contains("async function first("));
+        assert!(out.js.as_str().contains("async function second("));
+        assert!(!out.js.as_str().contains("async function sync("));
+        assert!(out.dts.as_str().contains("type Names = string[];"));
     });
 }
 
@@ -347,9 +403,11 @@ pub fn fetch(req: Request) -> Response using (r2: R2Bucket) {
 }
 "#;
 
-    run_leak_checked(|alloc| {
-        let out = compile_source_to_js(src, JsCompileOpts::CLOUDFLARE_WORKER, alloc)
-            .expect("transitive async + using env threading compiles");
+    run_leak_checked(|cx| with alloc = cx {
+        let out = scoped(
+            compile_source_to_js(src, JsCompileOpts::CLOUDFLARE_WORKER)
+                .expect("transitive async + using env threading compiles"),
+        );
 
         let js = out.js.as_str();
         assert_clean_es2024_structure(js);
@@ -364,21 +422,27 @@ pub fn fetch(req: Request) -> Response using (r2: R2Bucket) {
 
 #[test]
 fn deterministic_double_emit_identical_bytes_and_digest() {
-    let (js1_len, dts1_len, d1) = run_leak_checked(|alloc| {
-        let out1 = compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER, alloc)
-            .expect("first emit succeeds");
-        let mut hex = AString::new_in(alloc);
-        let _ = hex.show(&out1.digest);
+    let (js1_len, dts1_len, d1) = run_leak_checked(|cx| with alloc = cx {
+        let out1 = scoped(
+            compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER)
+                .expect("first emit succeeds"),
+        );
+        let mut hex = scoped(String::new());
+        let _ = TextSink(&mut hex, cx).show(&out1.digest);
         assert_eq!(hex.len(), 64);
         assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
         (out1.js.len(), out1.dts.len(), out1.digest)
     });
 
-    run_leak_checked(|alloc| {
-        let out1 = compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER, alloc)
-            .expect("first emit in shared run");
-        let out2 = compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER, alloc)
-            .expect("second emit in shared run");
+    run_leak_checked(|cx| with alloc = cx {
+        let out1 = scoped(
+            compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER)
+                .expect("first emit in shared run"),
+        );
+        let out2 = scoped(
+            compile_source_to_js(R2_CAS_WORKER_SRC, JsCompileOpts::CLOUDFLARE_WORKER)
+                .expect("second emit in shared run"),
+        );
 
         assert_eq!(out1.js.as_str(), out2.js.as_str());
         assert_eq!(out1.dts.as_str(), out2.dts.as_str());
@@ -391,76 +455,68 @@ fn deterministic_double_emit_identical_bytes_and_digest() {
 
 #[test]
 fn fail_closed_safety_gate_refuses_unsafe_raw_ptrs_asm_unions_and_extern() {
-    run_leak_checked(|alloc| {
+    run_leak_checked(|cx| with alloc = cx {
         // 1. unsafe block
-        let err = compile_source_to_js(
+        let err = expect_error(
             "pub fn bad() -> u32 { unsafe { 42 } }",
             JsCompileOpts::ES2024_MODULE,
-            alloc,
-        )
-        .expect_err("unsafe block must be refused");
+            "unsafe block must be refused",
+        );
         assert!(matches!(err, JsEmitError::UnsupportedUnsafe { .. }));
 
         // 2. unsafe fn
-        let err = compile_source_to_js(
+        let err = expect_error(
             "pub unsafe fn bad() -> u32 { 42 }",
             JsCompileOpts::ES2024_MODULE,
-            alloc,
-        )
-        .expect_err("unsafe fn must be refused");
+            "unsafe fn must be refused",
+        );
         assert!(matches!(err, JsEmitError::UnsupportedUnsafe { .. }));
 
         // 3. raw pointer cast & parameter
-        let err = compile_source_to_js(
+        let err = expect_error(
             "pub fn bad(x: u32) -> usize { let p = x as *const u8; 0 }",
             JsCompileOpts::ES2024_MODULE,
-            alloc,
-        )
-        .expect_err("raw pointer cast must be refused");
+            "raw pointer cast must be refused",
+        );
         assert!(matches!(err, JsEmitError::RawPointerNotAllowedInJs { .. }));
 
-        let err = compile_source_to_js(
+        let err = expect_error(
             "pub fn bad(p: *mut u8) -> u32 { 0 }",
             JsCompileOpts::ES2024_MODULE,
-            alloc,
-        )
-        .expect_err("raw pointer parameter must be refused");
+            "raw pointer parameter must be refused",
+        );
         assert!(matches!(err, JsEmitError::RawPointerNotAllowedInJs { .. }));
 
         // 4. inline assembly
-        let err = compile_source_to_js(
+        let err = expect_error(
             r#"pub fn bad() { core::arch::asm!("nop"); }"#,
             JsCompileOpts::ES2024_MODULE,
-            alloc,
-        )
-        .expect_err("inline asm must be refused");
+            "inline asm must be refused",
+        );
         assert!(matches!(err, JsEmitError::InlineAsmNotAllowedInJs { .. }));
 
         // 5. untagged C union
-        let err = compile_source_to_js(
+        let err = expect_error(
             "pub union Raw { a: u32, b: f32 }",
             JsCompileOpts::ES2024_MODULE,
-            alloc,
-        )
-        .expect_err("untagged union must be refused");
+            "untagged union must be refused",
+        );
         assert!(matches!(err, JsEmitError::UntaggedUnionNotAllowedInJs { .. }));
 
         // 6. extern FFI block
-        let err = compile_source_to_js(
+        let err = expect_error(
             r#"extern "C" { fn puts(x: u32); }"#,
             JsCompileOpts::ES2024_MODULE,
-            alloc,
-        )
-        .expect_err("extern block must be refused");
+            "extern block must be refused",
+        );
         assert!(matches!(err, JsEmitError::ExternBlockNotAllowedInJs { .. }));
 
         // 7. Parse error
-        let err = compile_source_to_js(
+        let err = expect_error(
             "pub fn broken( -> {",
             JsCompileOpts::ES2024_MODULE,
-            alloc,
-        )
-        .expect_err("malformed syntax must be refused");
+            "malformed syntax must be refused",
+        );
         assert!(matches!(err, JsEmitError::ParseError { .. }));
 
         // 8. Resource bounds enforced (Rule 18)
@@ -471,13 +527,16 @@ fn fail_closed_safety_gate_refuses_unsafe_raw_ptrs_asm_unions_and_extern() {
                 ..JsCompileLimits::DEFAULT
             },
         };
-        let err = compile_source_to_js("pub fn too_long() -> u32 { 1 }", tiny, alloc)
-            .expect_err("source exceeding limit must be refused");
+        let err = expect_error(
+            "pub fn too_long() -> u32 { 1 }",
+            tiny,
+            "source exceeding limit must be refused",
+        );
         assert!(matches!(err, JsEmitError::SourceTooLarge { .. }));
 
         // 9. Show formatting works without core::fmt.
-        let mut msg = AString::new_in(alloc);
-        let _ = msg.show(&err);
+        let mut msg = scoped(String::new());
+        let _ = TextSink(&mut msg, cx).show(&err);
         assert!(msg.as_str().contains("source length"));
     });
 }
@@ -512,9 +571,11 @@ pub fn fetch(req: Request) -> Response using (cache: EdgeCache) {
 }
 "#;
 
-    run_leak_checked(|alloc| {
-        let out = compile_source_to_js(src, JsCompileOpts::CLOUDFLARE_WORKER, alloc)
-            .expect("literal match, while loop, and EdgeCache::get compile cleanly");
+    run_leak_checked(|cx| with alloc = cx {
+        let out = scoped(
+            compile_source_to_js(src, JsCompileOpts::CLOUDFLARE_WORKER)
+                .expect("literal match, while loop, and EdgeCache::get compile cleanly"),
+        );
         let js = out.js.as_str();
         assert_clean_es2024_structure(js);
 

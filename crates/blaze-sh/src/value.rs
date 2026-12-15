@@ -2,10 +2,12 @@
 //! [`ARc`], [`PVec`], and [`PMap`] so cloning or passing a large table down a pipeline is O(1).
 
 use core::cmp::Ordering;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
-use blaze_own::{ARc, AString, AVec, Alloc, Rc, Share};
+use blaze_own::{ARc, Alloc, Rc, Share};
+use blaze_own::cap::{String, Vec};
 
+use crate::Scoped;
 use crate::ast::Block;
 use crate::error::{ErrorKind, ShellError};
 use crate::persist::{PMap, PVec};
@@ -433,10 +435,12 @@ impl<'a> Table<'a> {
         let mut col_display = PVec::new(alloc);
         for &n in names {
             let Some(ci) = self.col_index(n) else {
-                let mut msg = AString::from_str_in("table has no column `", alloc);
-                msg.push_str(n);
-                msg.push('`');
-                return Err(ShellError::new(ErrorKind::MissingColumn, Span::ZERO, msg.as_str(), alloc));
+                return Err(ShellError::formatted(
+                    ErrorKind::MissingColumn,
+                    Span::ZERO,
+                    format_args!("table has no column `{n}`"),
+                    alloc,
+                ));
             };
             columns.push(self.columns.get(ci).unwrap().share());
             cols.push(self.cols.get(ci).unwrap().share());
@@ -520,7 +524,7 @@ pub enum PathMember<'a> {
 /// of the lexical bindings in scope where the closure was created.
 #[derive(Clone, Debug)]
 pub struct ClosureData<'a> {
-    pub params: AVec<'a, ARc<'a, str>>,
+    pub params: Scoped<'a, Vec<ARc<'a, str>>>,
     pub body: ARc<'a, Block<'a>>,
     pub captured: PMap<'a, ARc<'a, str>, Value<'a>>,
     pub span: Span,
@@ -584,47 +588,46 @@ pub struct CommandOutput<'a> {
 }
 
 impl<'a> CommandOutput<'a> {
-    pub fn stream_bytes(&self, stream: OutputStream, alloc: Alloc<'a>) -> AVec<'a, u8> {
-        let mut out = AVec::new_in(alloc);
-        for i in 0..self.chunks.len() {
-            let ch = self.chunks.get(i).unwrap();
-            if ch.stream == stream {
-                out.extend_from_slice(ch.bytes.as_ref());
+    pub fn stream_bytes(&self, stream: OutputStream, alloc: Alloc<'a>) -> Scoped<'a, Vec<u8>> {
+        let mut out = Scoped::new(Vec::new(), alloc);
+        with alloc = alloc {
+            for i in 0..self.chunks.len() {
+                let ch = self.chunks.get(i).unwrap();
+                if ch.stream == stream {
+                    out.extend_from_slice(ch.bytes.as_ref());
+                }
             }
         }
         out
     }
 
-    pub fn stdout_bytes(&self, alloc: Alloc<'a>) -> AVec<'a, u8> {
+    pub fn stdout_bytes(&self, alloc: Alloc<'a>) -> Scoped<'a, Vec<u8>> {
         self.stream_bytes(OutputStream::Stdout, alloc)
     }
 
-    pub fn stderr_bytes(&self, alloc: Alloc<'a>) -> AVec<'a, u8> {
+    pub fn stderr_bytes(&self, alloc: Alloc<'a>) -> Scoped<'a, Vec<u8>> {
         self.stream_bytes(OutputStream::Stderr, alloc)
     }
 
-    pub fn stdout_string(&self, alloc: Alloc<'a>) -> AString<'a> {
-        let raw = self.stdout_bytes(alloc);
+    fn write_stream(&self, stream: OutputStream, out: &mut impl fmt::Write, alloc: Alloc<'a>) {
+        let raw = self.stream_bytes(stream, alloc);
         match core::str::from_utf8(raw.as_slice()) {
-            Ok(s) => AString::from_str_in(s, alloc),
-            Err(_) => {
-                let mut out = AString::new_in(alloc);
-                let _ = write!(out, "<binary {} B>", raw.len());
-                out
-            }
+            Ok(s) => out.write_str(s),
+            Err(_) => write!(out, "<binary {} B>", raw.len()),
         }
+        .expect("formatting command output failed");
     }
 
-    pub fn stderr_string(&self, alloc: Alloc<'a>) -> AString<'a> {
-        let raw = self.stderr_bytes(alloc);
-        match core::str::from_utf8(raw.as_slice()) {
-            Ok(s) => AString::from_str_in(s, alloc),
-            Err(_) => {
-                let mut out = AString::new_in(alloc);
-                let _ = write!(out, "<binary {} B>", raw.len());
-                out
-            }
-        }
+    pub fn stdout_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
+        let mut out = Scoped::new(String::new(), alloc);
+        self.write_stream(OutputStream::Stdout, &mut out, alloc);
+        out
+    }
+
+    pub fn stderr_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
+        let mut out = Scoped::new(String::new(), alloc);
+        self.write_stream(OutputStream::Stderr, &mut out, alloc);
+        out
     }
 
     pub fn stdout_value(&self, alloc: Alloc<'a>) -> Value<'a> {
@@ -803,20 +806,24 @@ impl<'a> Value<'a> {
                     Some(v) => Ok(v.share()),
                     None if *optional => Ok(Value::Nothing),
                     None => {
-                        let mut msg = AString::from_str_in("record has no field `", alloc);
-                        msg.push_str(name.as_ref());
-                        msg.push('`');
-                        Err(ShellError::new(ErrorKind::MissingColumn, span, msg.as_str(), alloc))
+                        Err(ShellError::formatted(
+                            ErrorKind::MissingColumn,
+                            span,
+                            format_args!("record has no field `{}`", name.as_ref()),
+                            alloc,
+                        ))
                     }
                 },
                 Value::Table(t) => match t.col_index(name.as_ref()) {
                     Some(ci) => Ok(Value::List(t.cols.get(ci).unwrap().share())),
                     None if *optional => Ok(Value::Nothing),
                     None => {
-                        let mut msg = AString::from_str_in("table has no column `", alloc);
-                        msg.push_str(name.as_ref());
-                        msg.push('`');
-                        Err(ShellError::new(ErrorKind::MissingColumn, span, msg.as_str(), alloc))
+                        Err(ShellError::formatted(
+                            ErrorKind::MissingColumn,
+                            span,
+                            format_args!("table has no column `{}`", name.as_ref()),
+                            alloc,
+                        ))
                     }
                 },
                 Value::Output(o) => match name.as_ref() {
@@ -827,10 +834,12 @@ impl<'a> Value<'a> {
                     "events" | "chunks" | "streams" => Ok(Value::Table(o.events_table(alloc))),
                     _ if *optional => Ok(Value::Nothing),
                     other => {
-                        let mut msg = AString::from_str_in("output has no field `", alloc);
-                        msg.push_str(other);
-                        msg.push_str("` (expected stdout, stderr, exit_code, duration, or events)");
-                        Err(ShellError::new(ErrorKind::MissingColumn, span, msg.as_str(), alloc))
+                        Err(ShellError::formatted(
+                            ErrorKind::MissingColumn,
+                            span,
+                            format_args!("output has no field `{other}` (expected stdout, stderr, exit_code, duration, or events)"),
+                            alloc,
+                        ))
                     }
                 },
                 Value::List(items) => {
@@ -842,19 +851,22 @@ impl<'a> Value<'a> {
                                 Some(v) => out.push(v.share()),
                                 None if *optional => out.push(Value::Nothing),
                                 None => {
-                                    let mut msg = AString::from_str_in("record has no field `", alloc);
-                                    msg.push_str(name.as_ref());
-                                    msg.push('`');
-                                    return Err(ShellError::new(ErrorKind::MissingColumn, span, msg.as_str(), alloc));
+                                    return Err(ShellError::formatted(
+                                        ErrorKind::MissingColumn,
+                                        span,
+                                        format_args!("record has no field `{}`", name.as_ref()),
+                                        alloc,
+                                    ));
                                 }
                             },
                             _ if *optional => out.push(Value::Nothing),
                             other => {
-                                let mut msg = AString::from_str_in("cannot access field `", alloc);
-                                msg.push_str(name.as_ref());
-                                msg.push_str("` on ");
-                                msg.push_str(other.type_name());
-                                return Err(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc));
+                                return Err(ShellError::formatted(
+                                    ErrorKind::Type,
+                                    span,
+                                    format_args!("cannot access field `{}` on {}", name.as_ref(), other.type_name()),
+                                    alloc,
+                                ));
                             }
                         }
                     }
@@ -862,11 +874,12 @@ impl<'a> Value<'a> {
                 }
                 Value::Nothing if *optional => Ok(Value::Nothing),
                 other => {
-                    let mut msg = AString::from_str_in("cannot access field `", alloc);
-                    msg.push_str(name.as_ref());
-                    msg.push_str("` on ");
-                    msg.push_str(other.type_name());
-                    Err(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc))
+                    Err(ShellError::formatted(
+                        ErrorKind::Type,
+                        span,
+                        format_args!("cannot access field `{}` on {}", name.as_ref(), other.type_name()),
+                        alloc,
+                    ))
                 }
             },
             PathMember::Index { index, optional } => match self {
@@ -874,25 +887,34 @@ impl<'a> Value<'a> {
                     Some(v) => Ok(v.share()),
                     None if *optional => Ok(Value::Nothing),
                     None => {
-                        let mut msg = AString::new_in(alloc);
-                        let _ = write!(msg, "index {} out of bounds for list of length {}", index, items.len());
-                        Err(ShellError::new(ErrorKind::IndexOutOfBounds, span, msg.as_str(), alloc))
+                        Err(ShellError::formatted(
+                            ErrorKind::IndexOutOfBounds,
+                            span,
+                            format_args!("index {} out of bounds for list of length {}", index, items.len()),
+                            alloc,
+                        ))
                     }
                 },
                 Value::Table(t) => match t.row_record(*index) {
                     Some(r) => Ok(Value::Record(r)),
                     None if *optional => Ok(Value::Nothing),
                     None => {
-                        let mut msg = AString::new_in(alloc);
-                        let _ = write!(msg, "row index {} out of bounds for table with {} rows", index, t.nrows());
-                        Err(ShellError::new(ErrorKind::IndexOutOfBounds, span, msg.as_str(), alloc))
+                        Err(ShellError::formatted(
+                            ErrorKind::IndexOutOfBounds,
+                            span,
+                            format_args!("row index {} out of bounds for table with {} rows", index, t.nrows()),
+                            alloc,
+                        ))
                     }
                 },
                 Value::Nothing if *optional => Ok(Value::Nothing),
                 other => {
-                    let mut msg = AString::new_in(alloc);
-                    let _ = write!(msg, "cannot index {} by {}", other.type_name(), index);
-                    Err(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc))
+                    Err(ShellError::formatted(
+                        ErrorKind::Type,
+                        span,
+                        format_args!("cannot index {} by {}", other.type_name(), index),
+                        alloc,
+                    ))
                 }
             },
         }
@@ -981,54 +1003,42 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn to_display_string(&self, alloc: Alloc<'a>) -> AString<'a> {
-        let mut s = AString::new_in(alloc);
-        let _ = self.format_cell(&mut s);
+    pub fn to_display_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
+        let mut s = Scoped::new(String::new(), alloc);
+        self.format_cell(&mut s).expect("formatting a shell value failed");
         s
     }
 
     /// Convert to `blaze_data::Value` for JSON/TOML serialization and Rust cell marshalling.
     pub fn to_blaze_data(&self, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
+        // The data format owns map keys and payloads in its allocator-parameterized containers.
+        use blaze_data::ToValue;
+        use blaze_own::{AString, AVec};
+
         match self {
             Value::Nothing => blaze_data::Value::Null,
             Value::Bool(b) => blaze_data::Value::Bool(*b),
             Value::Int(n) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Float(f) => blaze_data::Value::Float(*f),
-            Value::String(s) => blaze_data::Value::Text(AString::from_str_in(s.as_ref(), alloc)),
-            Value::Path { path, .. } => blaze_data::Value::Text(AString::from_str_in(path.as_ref(), alloc)),
+            Value::String(s) => s.as_ref().to_value(alloc),
+            Value::Path { path, .. } => path.as_ref().to_value(alloc),
             Value::Size(Bytes(n)) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
             Value::Duration(Nanos(n)) => blaze_data::Value::Int(blaze_data::Int::from_i64(*n)),
-            Value::Date(dt) => {
-                let mut s = AString::new_in(alloc);
-                let _ = format_date(*dt, &mut s);
-                blaze_data::Value::Text(s)
+            Value::Date(_) | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) => {
+                let mut text = AString::new_in(alloc);
+                self.format_cell(&mut text).expect("formatting a data value failed");
+                blaze_data::Value::Text(text)
             }
-            Value::Range(_) | Value::Closure(_) | Value::CellPath(_) => {
-                blaze_data::Value::Text(self.to_display_string(alloc))
-            }
-            Value::Binary(b) => {
-                let mut v = AVec::with_capacity_in(b.len(), alloc);
-                v.extend_from_slice(b.as_ref());
-                blaze_data::Value::Bytes(v)
-            }
+            Value::Binary(b) => blaze_data::Value::Bytes(AVec::from_slice_in(b.as_ref(), alloc)),
             Value::Output(o) => {
                 let mut map = blaze_data::Map::new_in(alloc);
-                map.insert(
-                    AString::from_str_in("exit_code", alloc),
-                    blaze_data::Value::Int(blaze_data::Int::from_i64(i64::from(o.exit_code))),
-                );
-                map.insert(
-                    AString::from_str_in("duration_ns", alloc),
-                    blaze_data::Value::Int(blaze_data::Int::from_i64(o.duration.0)),
-                );
-                map.insert(
-                    AString::from_str_in("stdout", alloc),
-                    blaze_data::Value::Text(o.stdout_string(alloc)),
-                );
-                map.insert(
-                    AString::from_str_in("stderr", alloc),
-                    blaze_data::Value::Text(o.stderr_string(alloc)),
-                );
+                map.insert(AString::from_str_in("exit_code", alloc), o.exit_code.to_value(alloc));
+                map.insert(AString::from_str_in("duration_ns", alloc), o.duration.0.to_value(alloc));
+                for (key, stream) in [("stdout", OutputStream::Stdout), ("stderr", OutputStream::Stderr)] {
+                    let mut text = AString::new_in(alloc);
+                    o.write_stream(stream, &mut text, alloc);
+                    map.insert(AString::from_str_in(key, alloc), blaze_data::Value::Text(text));
+                }
                 blaze_data::Value::Map(map)
             }
             Value::List(items) => {
@@ -1058,18 +1068,10 @@ impl<'a> Value<'a> {
                 }
                 blaze_data::Value::List(out)
             }
-            Value::Error(e) => {
-                let mut map = blaze_data::Map::new_in(alloc);
-                map.insert(
-                    AString::from_str_in("kind", alloc),
-                    blaze_data::Value::Text(AString::from_str_in(e.kind.as_str(), alloc)),
-                );
-                map.insert(
-                    AString::from_str_in("message", alloc),
-                    blaze_data::Value::Text(AString::from_str_in(e.message.as_str(), alloc)),
-                );
-                blaze_data::Value::Map(map)
-            }
+            Value::Error(e) => blaze_data::value!(in alloc; {
+                "kind": e.kind.as_str(),
+                "message": e.message.as_str(),
+            }),
         }
     }
 

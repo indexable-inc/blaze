@@ -2,14 +2,18 @@
 
 use blaze_data::{Int, Map, Value};
 use blaze_json::{BytesAs, KeyOrder, Limits, Style, WriteOptions, read_in, to_string_in};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::{BTreeMap, BTreeSet, String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+
+// Only the JSON value boundary takes allocator-parameterized buffers.
+use blaze_own::{text::String as JsonText, vec::Vec as JsonList};
 
 use crate::{
     ApiError, EntityId, EntityKind, EntityMeta, MAX_ENTITIES, MAX_MESSAGE_BYTES, MAX_SYMBOLS,
     OscOutcome, PROTOCOL_VERSION, PUA_END, PUA_START, ServerMeta, SymbolRecord, SymbolSource,
-    TermRegistry, encode_osc_7770_json, format_hex_color, is_valid_symbol_name,
+    TermRegistry, encode_osc_7770_json, format_hex_color, formatted, is_valid_symbol_name,
     parse_codepoint_str, parse_hex_color, parse_strict_u64,
-    registry::{normalize_attrs, resolve_entity_id, validate_symbol_source},
+    registry::{resolve_entity_id, validate_symbol_source},
 };
 
 const COMPACT_INSERTION: WriteOptions = WriteOptions {
@@ -22,69 +26,70 @@ fn json_limits() -> Limits {
     Limits { most_bytes: MAX_MESSAGE_BYTES, ..Limits::SHIPPED }
 }
 
-fn encode_json<'a>(val: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> AString<'a> {
+fn encode_json<'a>(val: &Value<Alloc<'a>>) -> String using alloc: Alloc<'a> {
     match to_string_in(val, COMPACT_INSERTION, alloc) {
-        Ok(s) => s,
+        Ok(s) => String::from_str(s.as_str()),
         Err(_) => unreachable!("protocol values never contain Value::Bytes or non-finite floats"),
     }
 }
 
-fn encode_error<'a>(err: &ApiError<'_>, alloc: Alloc<'a>) -> AString<'a> {
+fn encode_error(#[blaze::consumes] err: ApiError) -> String using alloc: Alloc<'_> {
     let mut map = Map::with_capacity_in(3, alloc);
-    insert_bool(&mut map, "ok", false, alloc);
-    insert_str(&mut map, "error", err.message_in(alloc).as_str(), alloc);
-    insert_str(&mut map, "code", err.code(), alloc);
-    encode_json(&Value::Map(map), alloc)
+    insert_bool(&mut map, "ok", false);
+    let message = err.message_in();
+    insert_str(&mut map, "error", message.as_str());
+    message.free();
+    insert_str(&mut map, "code", err.code());
+    err.drop_with(alloc);
+    encode_json(&Value::Map(map))
 }
 
 pub(crate) fn apply_json<'a>(
     reg: &mut TermRegistry<'a>,
     raw: &[u8],
     meta: ServerMeta<'_>,
-    alloc: Alloc<'a>,
-) -> (AString<'a>, bool) {
+) -> (String, bool) using alloc: Alloc<'a> {
     if raw.len() > MAX_MESSAGE_BYTES {
         let err = ApiError::TooLarge { len: raw.len(), max: MAX_MESSAGE_BYTES };
-        return (encode_error(&err, alloc), false);
+        return (encode_error(err), false);
     }
     let val = match read_in(raw, json_limits(), alloc) {
         Ok(v) => v,
         Err(e) => {
-            let err = ApiError::InvalidJson(blaze_own::format_in!(alloc, "{e}"));
-            return (encode_error(&err, alloc), false);
+            let err = ApiError::InvalidJson(formatted(format_args!("{e}")));
+            return (encode_error(err), false);
         }
     };
     let Some(map) = val.as_map() else {
-        let err = ApiError::InvalidJson(String::from_str_in("top-level value must be an object", alloc));
-        return (encode_error(&err, alloc), false);
+        let err = ApiError::InvalidJson(String::from_str("top-level value must be an object"));
+        return (encode_error(err), false);
     };
-    apply_map(reg, map, meta, alloc)
+    apply_map(reg, map, meta)
 }
 
 pub(crate) fn apply_osc_7770<'a>(
     reg: &mut TermRegistry<'a>,
     payload: &[u8],
     meta: ServerMeta<'_>,
-    alloc: Alloc<'a>,
-) -> OscOutcome<'a> {
+) -> OscOutcome using alloc: Alloc<'a> {
     let trimmed = trim_ascii_bytes(payload);
     if trimmed.len() > MAX_MESSAGE_BYTES {
         let err = ApiError::TooLarge { len: trimmed.len(), max: MAX_MESSAGE_BYTES };
         return OscOutcome {
             mutated: false,
             reply_osc: None,
-            response_json: encode_error(&err, alloc),
+            response_json: encode_error(err),
         };
     }
     if trimmed.is_empty() {
         let err = ApiError::InvalidField {
             field: "payload",
-            reason: String::from_str_in("OSC 7770 payload must not be empty", alloc),
+            reason: String::from_str("OSC 7770 payload must not be empty"),
         };
         return OscOutcome {
             mutated: false,
             reply_osc: None,
-            response_json: encode_error(&err, alloc),
+            response_json: encode_error(err),
         };
     }
 
@@ -92,50 +97,50 @@ pub(crate) fn apply_osc_7770<'a>(
         let val = match read_in(trimmed, json_limits(), alloc) {
             Ok(v) => v,
             Err(e) => {
-                let err = ApiError::InvalidJson(blaze_own::format_in!(alloc, "{e}"));
+                let err = ApiError::InvalidJson(formatted(format_args!("{e}")));
                 return OscOutcome {
                     mutated: false,
                     reply_osc: None,
-                    response_json: encode_error(&err, alloc),
+                    response_json: encode_error(err),
                 };
             }
         };
         let Some(map) = val.into_map() else {
             let err =
-                ApiError::InvalidJson(String::from_str_in("top-level value must be an object", alloc));
+                ApiError::InvalidJson(String::from_str("top-level value must be an object"));
             return OscOutcome {
                 mutated: false,
                 reply_osc: None,
-                response_json: encode_error(&err, alloc),
+                response_json: encode_error(err),
             };
         };
-        let want_reply = match opt_bool(&map, "reply", alloc) {
+        let want_reply = match opt_bool(&map, "reply") {
             Ok(b) => b.unwrap_or(false),
             Err(err) => {
                 return OscOutcome {
                     mutated: false,
                     reply_osc: None,
-                    response_json: encode_error(&err, alloc),
+                    response_json: encode_error(err),
                 };
             }
         };
         (map, want_reply)
     } else {
-        match parse_compact_osc_kv(trimmed, alloc) {
+        match parse_compact_osc_kv(trimmed) {
             Ok(parsed) => parsed,
             Err(err) => {
                 return OscOutcome {
                     mutated: false,
                     reply_osc: None,
-                    response_json: encode_error(&err, alloc),
+                    response_json: encode_error(err),
                 };
             }
         }
     };
 
-    let (response_json, mutated) = apply_map(reg, &map, meta, alloc);
+    let (response_json, mutated) = apply_map(reg, &map, meta);
     let reply_osc = if want_reply {
-        Some(encode_osc_7770_json(response_json.as_str(), alloc))
+        Some(encode_osc_7770_json(response_json.as_str()))
     } else {
         None
     };
@@ -146,64 +151,61 @@ fn apply_map<'a>(
     reg: &mut TermRegistry<'a>,
     map: &Map<Alloc<'a>>,
     meta: ServerMeta<'_>,
-    alloc: Alloc<'a>,
-) -> (AString<'a>, bool) {
-    let op = match req_str(map, "op", alloc) {
+) -> (String, bool) using alloc: Alloc<'a> {
+    let op = match req_str(map, "op") {
         Ok(op) => op,
-        Err(err) => return (encode_error(&err, alloc), false),
+        Err(err) => return (encode_error(err), false),
     };
 
-    let result: Result<(Value<Alloc<'a>>, bool), ApiError<'a>> = match op {
-        "ping" => Ok((build_ping_response(reg.revision(), alloc), false)),
-        "info" => Ok((build_info_response(reg, meta, alloc), false)),
-        "symbol.register" => handle_symbol_register(reg, map, alloc),
-        "symbol.unregister" => handle_symbol_unregister(reg, map, alloc),
-        "symbol.get" => handle_symbol_get(reg, map, alloc),
-        "symbol.list" => Ok((build_symbol_list_response(reg, alloc), false)),
-        "entity.bind" => handle_entity_bind(reg, map, alloc),
-        "entity.unbind" => handle_entity_unbind(reg, map, alloc),
-        "entity.get" => handle_entity_get(reg, map, alloc),
-        "entity.list" => handle_entity_list(reg, map, alloc),
-        other => Err(ApiError::UnknownOp(String::from_str_in(other, alloc))),
+    let result: Result<(Value<Alloc<'a>>, bool), ApiError> = match op {
+        "ping" => Ok((build_ping_response(reg.revision()), false)),
+        "info" => Ok((build_info_response(reg, meta), false)),
+        "symbol.register" => handle_symbol_register(reg, map),
+        "symbol.unregister" => handle_symbol_unregister(reg, map),
+        "symbol.get" => handle_symbol_get(reg, map),
+        "symbol.list" => Ok((build_symbol_list_response(reg), false)),
+        "entity.bind" => handle_entity_bind(reg, map),
+        "entity.unbind" => handle_entity_unbind(reg, map),
+        "entity.get" => handle_entity_get(reg, map),
+        "entity.list" => handle_entity_list(reg, map),
+        other => Err(ApiError::UnknownOp(String::from_str(other))),
     };
 
     match result {
-        Ok((val, mutated)) => (encode_json(&val, alloc), mutated),
-        Err(err) => (encode_error(&err, alloc), false),
+        Ok((val, mutated)) => (encode_json(&val), mutated),
+        Err(err) => (encode_error(err), false),
     }
 }
 
-fn build_ping_response<'a>(revision: u64, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+fn build_ping_response<'a>(revision: u64) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
     let mut map = Map::with_capacity_in(3, alloc);
-    insert_bool(&mut map, "ok", true, alloc);
-    insert_u64(&mut map, "protocol", u64::from(PROTOCOL_VERSION), alloc);
-    insert_u64(&mut map, "revision", revision, alloc);
+    insert_bool(&mut map, "ok", true);
+    insert_u64(&mut map, "protocol", u64::from(PROTOCOL_VERSION));
+    insert_u64(&mut map, "revision", revision);
     Value::Map(map)
 }
 
 fn build_info_response<'a>(
     reg: &TermRegistry<'a>,
     meta: ServerMeta<'_>,
-    alloc: Alloc<'a>,
-) -> Value<Alloc<'a>> {
+) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
     let mut map = Map::with_capacity_in(8, alloc);
-    insert_bool(&mut map, "ok", true, alloc);
-    insert_u64(&mut map, "protocol", u64::from(PROTOCOL_VERSION), alloc);
-    insert_u64(&mut map, "pid", u64::from(meta.pid), alloc);
-    insert_str(&mut map, "socket", meta.socket_path, alloc);
-    insert_u64(&mut map, "revision", reg.revision(), alloc);
-    insert_u64(&mut map, "symbols", u64::try_from(reg.symbols().len()).unwrap_or(u64::MAX), alloc);
+    insert_bool(&mut map, "ok", true);
+    insert_u64(&mut map, "protocol", u64::from(PROTOCOL_VERSION));
+    insert_u64(&mut map, "pid", u64::from(meta.pid));
+    insert_str(&mut map, "socket", meta.socket_path);
+    insert_u64(&mut map, "revision", reg.revision());
+    insert_u64(&mut map, "symbols", u64::try_from(reg.symbols().len()).unwrap_or(u64::MAX));
     insert_u64(
         &mut map,
         "entities",
         u64::try_from(reg.entities().len()).unwrap_or(u64::MAX),
-        alloc,
     );
 
-    let mut range = Vec::with_capacity_in(2, alloc);
+    let mut range = JsonList::with_capacity_in(2, alloc);
     range.push(Value::Text(blaze_own::format_in!(alloc, "U+{PUA_START:04X}")));
     range.push(Value::Text(blaze_own::format_in!(alloc, "U+{PUA_END:04X}")));
-    map.insert(String::from_str_in("pua_range", alloc), Value::List(range));
+    map.insert(JsonText::from_str_in("pua_range", alloc), Value::List(range));
 
     Value::Map(map)
 }
@@ -211,269 +213,238 @@ fn build_info_response<'a>(
 fn handle_symbol_register<'a>(
     reg: &mut TermRegistry<'a>,
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(Value<Alloc<'a>>, bool), ApiError<'a>> {
-    let name = req_str(map, "name", alloc)?;
-    let requested_cp = opt_codepoint(map, "codepoint", alloc)?;
-    let width = match opt_u64(map, "width", alloc)? {
+) -> Result<(Value<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
+    let name = req_str(map, "name")?;
+    let requested_cp = opt_codepoint(map, "codepoint")?;
+    let width = match opt_u64(map, "width")? {
         Some(1) | None => 1u8,
         Some(2) => 2u8,
         Some(other) => {
             return Err(ApiError::InvalidField {
                 field: "width",
-                reason: blaze_own::format_in!(alloc, "expected 1 or 2, got {other}"),
+                reason: formatted(format_args!("expected 1 or 2, got {other}")),
             });
         }
     };
-    let source = parse_symbol_source(map, alloc)?;
+    let source = parse_symbol_source(map)?;
     let record = reg.register_symbol(name, requested_cp, width, source)?;
 
     let mut out = Map::with_capacity_in(2, alloc);
-    insert_bool(&mut out, "ok", true, alloc);
-    out.insert(String::from_str_in("symbol", alloc), symbol_to_value(record, alloc));
+    insert_bool(&mut out, "ok", true);
+    out.insert(JsonText::from_str_in("symbol", alloc), symbol_to_value(record));
     Ok((Value::Map(out), true))
 }
 
 fn handle_symbol_unregister<'a>(
     reg: &mut TermRegistry<'a>,
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(Value<Alloc<'a>>, bool), ApiError<'a>> {
-    let name = req_str(map, "name", alloc)?;
+) -> Result<(Value<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
+    let name = req_str(map, "name")?;
     let removed = reg.unregister_symbol(name);
     let mut out = Map::with_capacity_in(2, alloc);
-    insert_bool(&mut out, "ok", true, alloc);
-    insert_bool(&mut out, "removed", removed, alloc);
+    insert_bool(&mut out, "ok", true);
+    insert_bool(&mut out, "removed", removed);
     Ok((Value::Map(out), removed))
 }
 
 fn handle_symbol_get<'a>(
     reg: &TermRegistry<'a>,
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(Value<Alloc<'a>>, bool), ApiError<'a>> {
-    let name = opt_str(map, "name", alloc)?;
-    let cp = opt_codepoint(map, "codepoint", alloc)?;
+) -> Result<(Value<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
+    let name = opt_str(map, "name")?;
+    let cp = opt_codepoint(map, "codepoint")?;
 
     let record = match (name, cp) {
         (Some(n), _) => reg.symbol_by_name(n).ok_or_else(|| ApiError::NotFound {
             kind: "symbol",
-            key: String::from_str_in(n, alloc),
+            key: String::from_str(n),
         })?,
         (None, Some(c)) => reg.symbol_by_codepoint(c).ok_or_else(|| ApiError::NotFound {
             kind: "symbol",
-            key: blaze_own::format_in!(alloc, "U+{c:04X}"),
+            key: formatted(format_args!("U+{c:04X}")),
         })?,
         (None, None) => {
             return Err(ApiError::InvalidField {
                 field: "name",
-                reason: String::from_str_in("provide `name` or `codepoint`", alloc),
+                reason: String::from_str("provide `name` or `codepoint`"),
             });
         }
     };
 
     let mut out = Map::with_capacity_in(2, alloc);
-    insert_bool(&mut out, "ok", true, alloc);
-    out.insert(String::from_str_in("symbol", alloc), symbol_to_value(record, alloc));
+    insert_bool(&mut out, "ok", true);
+    out.insert(JsonText::from_str_in("symbol", alloc), symbol_to_value(record));
     Ok((Value::Map(out), false))
 }
 
 fn build_symbol_list_response<'a>(
     reg: &TermRegistry<'a>,
-    alloc: Alloc<'a>,
-) -> Value<Alloc<'a>> {
+) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
     let mut out = Map::with_capacity_in(3, alloc);
-    insert_bool(&mut out, "ok", true, alloc);
-    insert_u64(&mut out, "revision", reg.revision(), alloc);
-    out.insert(String::from_str_in("symbols", alloc), sorted_symbols_list(reg.symbols(), alloc));
+    insert_bool(&mut out, "ok", true);
+    insert_u64(&mut out, "revision", reg.revision());
+    out.insert(JsonText::from_str_in("symbols", alloc), sorted_symbols_list(reg.symbols()));
     Value::Map(out)
 }
 
 fn handle_entity_bind<'a>(
     reg: &mut TermRegistry<'a>,
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(Value<Alloc<'a>>, bool), ApiError<'a>> {
-    let id = parse_entity_id_from_map(map, alloc)?;
-    let symbol = opt_str(map, "symbol", alloc)?.map(|s| String::from_str_in(s, alloc));
-    let display_name = opt_str(map, "display_name", alloc)?.map(|s| String::from_str_in(s, alloc));
-    let color = opt_hex_color(map, "color", alloc)?;
-    let badge = opt_str(map, "badge", alloc)?.map(|s| String::from_str_in(s, alloc));
-    let hint_path = opt_str(map, "hint_path", alloc)?.map(|s| String::from_str_in(s, alloc));
-    let attrs = parse_attrs_map(map, alloc)?;
-
-    let meta = EntityMeta {
-        id,
-        symbol,
-        display_name,
-        color,
-        badge,
-        hint_path,
-        attrs,
-        revision: 0,
-    };
-    let stored = reg.bind_entity(meta)?;
+) -> Result<(Value<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
+    let stored = reg.bind_entity(parse_entity(map, 0)?)?;
 
     let mut out = Map::with_capacity_in(2, alloc);
-    insert_bool(&mut out, "ok", true, alloc);
-    out.insert(String::from_str_in("entity", alloc), entity_to_value(stored, alloc));
+    insert_bool(&mut out, "ok", true);
+    out.insert(JsonText::from_str_in("entity", alloc), entity_to_value(stored));
     Ok((Value::Map(out), true))
 }
 
 fn handle_entity_unbind<'a>(
     reg: &mut TermRegistry<'a>,
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(Value<Alloc<'a>>, bool), ApiError<'a>> {
-    let id = parse_entity_id_from_map(map, alloc)?;
+) -> Result<(Value<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
+    let id = parse_entity_id_from_map(map)?;
     let removed = reg.unbind_entity(id.kind, id.id.as_str());
+    id.drop_with(alloc);
     let mut out = Map::with_capacity_in(2, alloc);
-    insert_bool(&mut out, "ok", true, alloc);
-    insert_bool(&mut out, "removed", removed, alloc);
+    insert_bool(&mut out, "ok", true);
+    insert_bool(&mut out, "removed", removed);
     Ok((Value::Map(out), removed))
 }
 
 fn handle_entity_get<'a>(
     reg: &TermRegistry<'a>,
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(Value<Alloc<'a>>, bool), ApiError<'a>> {
-    let id = parse_entity_id_from_map(map, alloc)?;
+) -> Result<(Value<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
+    let id = LinearGuard::new(parse_entity_id_from_map(map)?, |id| id.drop_with(alloc));
     let found = reg.entity(id.kind, id.id.as_str()).ok_or_else(|| ApiError::NotFound {
         kind: "entity",
-        key: blaze_own::format_in!(alloc, "{}:{}", id.kind.as_str(), id.id.as_str()),
+        key: formatted(format_args!("{}:{}", id.kind.as_str(), id.id.as_str())),
     })?;
     let mut out = Map::with_capacity_in(2, alloc);
-    insert_bool(&mut out, "ok", true, alloc);
-    out.insert(String::from_str_in("entity", alloc), entity_to_value(found, alloc));
+    insert_bool(&mut out, "ok", true);
+    out.insert(JsonText::from_str_in("entity", alloc), entity_to_value(found));
     Ok((Value::Map(out), false))
 }
 
 fn handle_entity_list<'a>(
     reg: &TermRegistry<'a>,
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<(Value<Alloc<'a>>, bool), ApiError<'a>> {
-    let filter_kind = match opt_str(map, "kind", alloc)? {
+) -> Result<(Value<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
+    let filter_kind = match opt_str(map, "kind")? {
         Some(k) => Some(EntityKind::from_str(k).ok_or_else(|| ApiError::InvalidField {
             field: "kind",
-            reason: blaze_own::format_in!(alloc, "unknown entity kind `{k}`"),
+            reason: formatted(format_args!("unknown entity kind `{k}`")),
         })?),
         None => None,
     };
 
     let mut out = Map::with_capacity_in(3, alloc);
-    insert_bool(&mut out, "ok", true, alloc);
-    insert_u64(&mut out, "revision", reg.revision(), alloc);
+    insert_bool(&mut out, "ok", true);
+    insert_u64(&mut out, "revision", reg.revision());
     out.insert(
-        String::from_str_in("entities", alloc),
-        sorted_entities_list(reg.entities(), filter_kind, alloc),
+        JsonText::from_str_in("entities", alloc),
+        sorted_entities_list(reg.entities(), filter_kind),
     );
     Ok((Value::Map(out), false))
 }
 
-pub(crate) fn encode_snapshot<'a>(reg: &TermRegistry<'a>, alloc: Alloc<'a>) -> AString<'a> {
+pub(crate) fn encode_snapshot<'a>(reg: &TermRegistry<'a>) -> String using alloc: Alloc<'a> {
     let mut map = Map::with_capacity_in(4, alloc);
-    insert_u64(&mut map, "version", u64::from(PROTOCOL_VERSION), alloc);
-    insert_u64(&mut map, "revision", reg.revision(), alloc);
-    map.insert(String::from_str_in("symbols", alloc), sorted_symbols_list(reg.symbols(), alloc));
+    insert_u64(&mut map, "version", u64::from(PROTOCOL_VERSION));
+    insert_u64(&mut map, "revision", reg.revision());
+    map.insert(JsonText::from_str_in("symbols", alloc), sorted_symbols_list(reg.symbols()));
     map.insert(
-        String::from_str_in("entities", alloc),
-        sorted_entities_list(reg.entities(), None, alloc),
+        JsonText::from_str_in("entities", alloc),
+        sorted_entities_list(reg.entities(), None),
     );
-    encode_json(&Value::Map(map), alloc)
+    encode_json(&Value::Map(map))
 }
 
 pub(crate) fn decode_snapshot<'a>(
     raw: &[u8],
-    alloc: Alloc<'a>,
-) -> Result<TermRegistry<'a>, ApiError<'a>> {
+) -> Result<TermRegistry<'a>, ApiError> using alloc: Alloc<'a> {
     if raw.len() > MAX_MESSAGE_BYTES {
         return Err(ApiError::TooLarge { len: raw.len(), max: MAX_MESSAGE_BYTES });
     }
     let val = read_in(raw, json_limits(), alloc)
-        .map_err(|e| ApiError::InvalidJson(blaze_own::format_in!(alloc, "{e}")))?;
+        .map_err(|e| ApiError::InvalidJson(formatted(format_args!("{e}"))))?;
     let Some(root) = val.as_map() else {
-        return Err(ApiError::InvalidJson(String::from_str_in(
-            "snapshot root must be an object",
-            alloc,
-        )));
+        return Err(ApiError::InvalidJson(String::from_str("snapshot root must be an object")));
     };
 
-    let version = req_u64(root, "version", alloc)?;
+    let version = req_u64(root, "version")?;
     if version != u64::from(PROTOCOL_VERSION) {
         return Err(ApiError::InvalidField {
             field: "version",
-            reason: blaze_own::format_in!(
-                alloc,
-                "unsupported snapshot version {version} (expected {PROTOCOL_VERSION})"
-            ),
+            reason: formatted(format_args!("unsupported snapshot version {version} (expected {PROTOCOL_VERSION})")),
         });
     }
-    let revision = req_u64(root, "revision", alloc)?;
+    let revision = req_u64(root, "revision")?;
 
     let Some(symbols_val) = root.get("symbols").and_then(Value::as_list) else {
         return Err(ApiError::InvalidField {
             field: "symbols",
-            reason: String::from_str_in("expected array of symbol objects", alloc),
+            reason: String::from_str("expected array of symbol objects"),
         });
     };
     if symbols_val.len() > MAX_SYMBOLS {
         return Err(ApiError::CapacityExceeded { kind: "symbols", max: MAX_SYMBOLS });
     }
 
-    let mut symbols: AVec<'a, SymbolRecord<'a>> = Vec::with_capacity_in(symbols_val.len(), alloc);
+    let mut symbols = LinearGuard::new(Vec::<SymbolRecord>::with_capacity(symbols_val.len()), |v| {
+        v.drop_with_alloc_elems(alloc)
+    });
+    let mut names = LinearGuard::new(BTreeSet::new(), |s| s.drop_with(alloc));
+    let mut owners = LinearGuard::new(BTreeMap::new(), |m| m.drop_with(alloc));
     for item in symbols_val.iter() {
         let Some(sym_map) = item.as_map() else {
             return Err(ApiError::InvalidField {
                 field: "symbols",
-                reason: String::from_str_in("every symbol entry must be an object", alloc),
+                reason: String::from_str("every symbol entry must be an object"),
             });
         };
-        let name = req_str(sym_map, "name", alloc)?;
+        let name = req_str(sym_map, "name")?;
         if !is_valid_symbol_name(name) {
             return Err(ApiError::InvalidField {
                 field: "name",
-                reason: String::from_str_in(
-                    "must be 1..=96 bytes matching [a-zA-Z0-9._:-]",
-                    alloc,
-                ),
+                reason: String::from_str("must be 1..=96 bytes matching [a-zA-Z0-9._:-]"),
             });
         }
-        if symbols.iter().any(|s| s.name.as_str() == name) {
+        if !names.insert(name) {
             return Err(ApiError::InvalidField {
                 field: "symbols",
-                reason: blaze_own::format_in!(alloc, "duplicate symbol name `{name}`"),
+                reason: formatted(format_args!("duplicate symbol name `{name}`")),
             });
         }
-        let codepoint = req_codepoint(sym_map, "codepoint", alloc)?;
+        let codepoint = req_codepoint(sym_map, "codepoint")?;
         if !(PUA_START..=PUA_END).contains(&codepoint) {
             return Err(ApiError::CodepointOutOfRange { codepoint });
         }
-        if let Some(owner) = symbols.iter().find(|s| s.codepoint == codepoint) {
+        if let Some(owner) = owners.insert(codepoint, name) {
             return Err(ApiError::CodepointInUse {
                 codepoint,
-                owner: String::from_str_in(owner.name.as_str(), alloc),
+                owner: String::from_str(owner),
             });
         }
-        let width_cells = match req_u64(sym_map, "width", alloc)? {
+        let width_cells = match req_u64(sym_map, "width")? {
             1 => 1u8,
             2 => 2u8,
             other => {
                 return Err(ApiError::InvalidField {
                     field: "width",
-                    reason: blaze_own::format_in!(alloc, "expected 1 or 2, got {other}"),
+                    reason: formatted(format_args!("expected 1 or 2, got {other}")),
                 });
             }
         };
-        let source = parse_symbol_source(sym_map, alloc)?;
-        validate_symbol_source(&source, alloc)?;
-        let sym_rev = req_u64(sym_map, "revision", alloc)?;
+        let source = LinearGuard::new(parse_symbol_source(sym_map)?, |s| s.drop_with(alloc));
+        validate_symbol_source(&source)?;
+        let sym_rev = req_u64(sym_map, "revision")?;
         symbols.push(SymbolRecord {
-            name: String::from_str_in(name, alloc),
+            name: String::from_str(name),
             codepoint,
             width_cells,
-            source,
+            source: LinearGuard::dismiss(source),
             revision: sym_rev,
         });
     }
@@ -481,81 +452,69 @@ pub(crate) fn decode_snapshot<'a>(
     let Some(entities_val) = root.get("entities").and_then(Value::as_list) else {
         return Err(ApiError::InvalidField {
             field: "entities",
-            reason: String::from_str_in("expected array of entity objects", alloc),
+            reason: String::from_str("expected array of entity objects"),
         });
     };
     if entities_val.len() > MAX_ENTITIES {
         return Err(ApiError::CapacityExceeded { kind: "entities", max: MAX_ENTITIES });
     }
 
-    let mut entities: AVec<'a, EntityMeta<'a>> = Vec::with_capacity_in(entities_val.len(), alloc);
+    let mut entities = LinearGuard::new(Vec::<EntityMeta>::with_capacity(entities_val.len()), |v| {
+        v.drop_with_alloc_elems(alloc)
+    });
     for item in entities_val.iter() {
         let Some(ent_map) = item.as_map() else {
             return Err(ApiError::InvalidField {
                 field: "entities",
-                reason: String::from_str_in("every entity entry must be an object", alloc),
+                reason: String::from_str("every entity entry must be an object"),
             });
         };
-        let id = parse_entity_id_from_map(ent_map, alloc)?;
-        if entities
-            .iter()
-            .any(|e| e.id.kind == id.kind && e.id.id.as_str() == id.id.as_str())
-        {
-            return Err(ApiError::InvalidField {
-                field: "entities",
-                reason: blaze_own::format_in!(
-                    alloc,
-                    "duplicate entity `{}:{}`",
-                    id.kind.as_str(),
-                    id.id.as_str()
-                ),
-            });
-        }
-        let symbol = opt_str(ent_map, "symbol", alloc)?.map(|s| String::from_str_in(s, alloc));
-        let display_name =
-            opt_str(ent_map, "display_name", alloc)?.map(|s| String::from_str_in(s, alloc));
-        let color = opt_hex_color(ent_map, "color", alloc)?;
-        let badge = opt_str(ent_map, "badge", alloc)?.map(|s| String::from_str_in(s, alloc));
-        let hint_path =
-            opt_str(ent_map, "hint_path", alloc)?.map(|s| String::from_str_in(s, alloc));
-        let mut attrs = parse_attrs_map(ent_map, alloc)?;
-        normalize_attrs(&mut attrs);
-        let ent_rev = req_u64(ent_map, "revision", alloc)?;
-        entities.push(EntityMeta {
-            id,
-            symbol,
-            display_name,
-            color,
-            badge,
-            hint_path,
-            attrs,
-            revision: ent_rev,
-        });
+        let ent_rev = req_u64(ent_map, "revision")?;
+        entities.push(parse_entity(ent_map, ent_rev)?);
     }
 
-    Ok(TermRegistry::from_validated_parts(alloc, revision, symbols, entities))
+    // Borrow the complete records only after the last possible vector growth.
+    {
+        let mut ids = LinearGuard::new(BTreeSet::new(), |s| s.drop_with(alloc));
+        for entity in entities.iter() {
+            let id = &entity.id;
+            if !ids.insert((id.kind, id.id.as_str())) {
+                return Err(ApiError::InvalidField {
+                    field: "entities",
+                    reason: formatted(format_args!("duplicate entity `{}:{}`", id.kind.as_str(), id.id.as_str())),
+                });
+            }
+        }
+    }
+
+    Ok(TermRegistry::from_validated_parts(
+        alloc,
+        revision,
+        LinearGuard::dismiss(symbols),
+        LinearGuard::dismiss(entities),
+    ))
 }
 
-fn sorted_symbols_list<'a>(symbols: &[SymbolRecord<'a>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut indices: AVec<'a, usize> = Vec::with_capacity_in(symbols.len(), alloc);
+fn sorted_symbols_list<'a>(symbols: &[SymbolRecord]) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
+    let mut indices: Vec<usize> = Vec::with_capacity(symbols.len());
     for i in 0..symbols.len() {
         indices.push(i);
     }
     indices.sort_unstable_by(|&a, &b| symbols[a].name.as_str().cmp(symbols[b].name.as_str()));
 
-    let mut list = Vec::with_capacity_in(indices.len(), alloc);
+    let mut list = JsonList::with_capacity_in(indices.len(), alloc);
     for idx in indices.iter().copied() {
-        list.push(symbol_to_value(&symbols[idx], alloc));
+        list.push(symbol_to_value(&symbols[idx]));
     }
+    indices.free();
     Value::List(list)
 }
 
 fn sorted_entities_list<'a>(
-    entities: &[EntityMeta<'a>],
+    entities: &[EntityMeta],
     filter_kind: Option<EntityKind>,
-    alloc: Alloc<'a>,
-) -> Value<Alloc<'a>> {
-    let mut indices: AVec<'a, usize> = Vec::with_capacity_in(entities.len(), alloc);
+) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
+    let mut indices: Vec<usize> = Vec::with_capacity(entities.len());
     for (i, ent) in entities.iter().enumerate() {
         if filter_kind.is_none_or(|k| ent.id.kind == k) {
             indices.push(i);
@@ -571,202 +530,211 @@ fn sorted_entities_list<'a>(
             .then_with(|| ea.id.id.as_str().cmp(eb.id.id.as_str()))
     });
 
-    let mut list = Vec::with_capacity_in(indices.len(), alloc);
+    let mut list = JsonList::with_capacity_in(indices.len(), alloc);
     for idx in indices.iter().copied() {
-        list.push(entity_to_value(&entities[idx], alloc));
+        list.push(entity_to_value(&entities[idx]));
     }
+    indices.free();
     Value::List(list)
 }
 
-fn symbol_to_value<'a>(record: &SymbolRecord<'a>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+fn symbol_to_value<'a>(record: &SymbolRecord) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
     let mut map = Map::with_capacity_in(12, alloc);
-    insert_str(&mut map, "name", record.name.as_str(), alloc);
-    insert_u64(&mut map, "codepoint", u64::from(record.codepoint), alloc);
+    insert_str(&mut map, "name", record.name.as_str());
+    insert_u64(&mut map, "codepoint", u64::from(record.codepoint));
     let cp_hex = blaze_own::format_in!(alloc, "U+{:04X}", record.codepoint);
-    map.insert(String::from_str_in("codepoint_hex", alloc), Value::Text(cp_hex));
+    map.insert(JsonText::from_str_in("codepoint_hex", alloc), Value::Text(cp_hex));
 
-    let mut utf8 = String::with_capacity_in(4, alloc);
+    let mut utf8 = JsonText::with_capacity_in(4, alloc);
     if let Some(ch) = char::from_u32(record.codepoint) {
         utf8.push(ch);
     }
-    map.insert(String::from_str_in("utf8", alloc), Value::Text(utf8));
+    map.insert(JsonText::from_str_in("utf8", alloc), Value::Text(utf8));
 
-    insert_u64(&mut map, "width", u64::from(record.width_cells), alloc);
-    insert_str(&mut map, "kind", record.source.kind_str(), alloc);
+    insert_u64(&mut map, "width", u64::from(record.width_cells));
+    insert_str(&mut map, "kind", record.source.kind_str());
 
     match &record.source {
         SymbolSource::Svg { markup, monochrome } => {
-            insert_str(&mut map, "svg", markup.as_str(), alloc);
-            insert_bool(&mut map, "monochrome", *monochrome, alloc);
+            insert_str(&mut map, "svg", markup.as_str());
+            insert_bool(&mut map, "monochrome", *monochrome);
         }
         SymbolSource::FontGlyph { font_name, font_data_b64, codepoint, tint } => {
             if let Some(name) = font_name {
-                insert_str(&mut map, "font_name", name.as_str(), alloc);
+                insert_str(&mut map, "font_name", name.as_str());
             }
             if let Some(b64) = font_data_b64 {
-                insert_str(&mut map, "font_data_b64", b64.as_str(), alloc);
+                insert_str(&mut map, "font_data_b64", b64.as_str());
             }
-            insert_u64(&mut map, "glyph_codepoint", u64::from(*codepoint), alloc);
+            insert_u64(&mut map, "glyph_codepoint", u64::from(*codepoint));
             if let Some(rgba) = tint {
-                map.insert(
-                    String::from_str_in("tint", alloc),
-                    Value::Text(format_hex_color(*rgba, alloc)),
-                );
+                let color = format_hex_color(*rgba);
+                insert_str(&mut map, "tint", color.as_str());
+                color.free();
             }
         }
         SymbolSource::Png { data_b64 } => {
-            insert_str(&mut map, "data_b64", data_b64.as_str(), alloc);
+            insert_str(&mut map, "data_b64", data_b64.as_str());
         }
         SymbolSource::Text { text } => {
-            insert_str(&mut map, "text", text.as_str(), alloc);
+            insert_str(&mut map, "text", text.as_str());
         }
     }
 
-    insert_u64(&mut map, "revision", record.revision, alloc);
+    insert_u64(&mut map, "revision", record.revision);
     Value::Map(map)
 }
 
-fn entity_to_value<'a>(meta: &EntityMeta<'a>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+fn entity_to_value<'a>(meta: &EntityMeta) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
     let mut map = Map::with_capacity_in(11, alloc);
-    insert_str(&mut map, "kind", meta.id.kind.as_str(), alloc);
-    insert_str(&mut map, "id", meta.id.id.as_str(), alloc);
+    insert_str(&mut map, "kind", meta.id.kind.as_str());
+    insert_str(&mut map, "id", meta.id.id.as_str());
     if let Some((dev, ino)) = meta.id.parse_file_dev_ino() {
-        insert_u64(&mut map, "dev", dev, alloc);
-        insert_u64(&mut map, "ino", ino, alloc);
+        insert_u64(&mut map, "dev", dev);
+        insert_u64(&mut map, "ino", ino);
     }
     if let Some(sym) = &meta.symbol {
-        insert_str(&mut map, "symbol", sym.as_str(), alloc);
+        insert_str(&mut map, "symbol", sym.as_str());
     }
     if let Some(dn) = &meta.display_name {
-        insert_str(&mut map, "display_name", dn.as_str(), alloc);
+        insert_str(&mut map, "display_name", dn.as_str());
     }
     if let Some(rgba) = meta.color {
-        map.insert(
-            String::from_str_in("color", alloc),
-            Value::Text(format_hex_color(rgba, alloc)),
-        );
+        let color = format_hex_color(rgba);
+        insert_str(&mut map, "color", color.as_str());
+        color.free();
     }
     if let Some(badge) = &meta.badge {
-        insert_str(&mut map, "badge", badge.as_str(), alloc);
+        insert_str(&mut map, "badge", badge.as_str());
     }
     if let Some(hint) = &meta.hint_path {
-        insert_str(&mut map, "hint_path", hint.as_str(), alloc);
+        insert_str(&mut map, "hint_path", hint.as_str());
     }
 
-    let mut attr_indices: AVec<'a, usize> = Vec::with_capacity_in(meta.attrs.len(), alloc);
-    for i in 0..meta.attrs.len() {
-        attr_indices.push(i);
+    // Both snapshot parsing and registry binding normalize keys before storage.
+    let mut attrs_map = Map::with_capacity_in(meta.attrs.len(), alloc);
+    for (k, v) in meta.attrs.iter() {
+        insert_str(&mut attrs_map, k.as_str(), v.as_str());
     }
-    attr_indices.sort_unstable_by(|&a, &b| {
-        meta.attrs[a]
-            .0
-            .as_str()
-            .cmp(meta.attrs[b].0.as_str())
-            .then_with(|| a.cmp(&b))
-    });
-
-    let mut attrs_map = Map::with_capacity_in(attr_indices.len(), alloc);
-    for idx in attr_indices.iter().copied() {
-        let (k, v) = &meta.attrs[idx];
-        insert_str(&mut attrs_map, k.as_str(), v.as_str(), alloc);
-    }
-    map.insert(String::from_str_in("attrs", alloc), Value::Map(attrs_map));
-    insert_u64(&mut map, "revision", meta.revision, alloc);
+    map.insert(JsonText::from_str_in("attrs", alloc), Value::Map(attrs_map));
+    insert_u64(&mut map, "revision", meta.revision);
     Value::Map(map)
 }
 
 fn parse_symbol_source<'a>(
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<SymbolSource<'a>, ApiError<'a>> {
-    let kind = req_str(map, "kind", alloc)?;
+) -> Result<SymbolSource, ApiError> using alloc: Alloc<'a> {
+    let kind = req_str(map, "kind")?;
     match kind {
         "svg" => {
-            let markup = req_str(map, "svg", alloc)?;
-            let monochrome = opt_bool(map, "monochrome", alloc)?.unwrap_or(false);
-            Ok(SymbolSource::Svg { markup: String::from_str_in(markup, alloc), monochrome })
+            let markup = req_str(map, "svg")?;
+            let monochrome = opt_bool(map, "monochrome")?.unwrap_or(false);
+            Ok(SymbolSource::Svg { markup: String::from_str(markup), monochrome })
         }
         "font_glyph" => {
-            let font_name = opt_str(map, "font_name", alloc)?.map(|s| String::from_str_in(s, alloc));
-            let font_data_b64 =
-                opt_str(map, "font_data_b64", alloc)?.map(|s| String::from_str_in(s, alloc));
-            let codepoint = req_codepoint(map, "glyph_codepoint", alloc)?;
-            let tint = opt_hex_color(map, "tint", alloc)?;
-            Ok(SymbolSource::FontGlyph { font_name, font_data_b64, codepoint, tint })
+            let font_name = opt_str(map, "font_name")?;
+            let font_data_b64 = opt_str(map, "font_data_b64")?;
+            let codepoint = req_codepoint(map, "glyph_codepoint")?;
+            let tint = opt_hex_color(map, "tint")?;
+            Ok(SymbolSource::FontGlyph {
+                font_name: font_name.map(|s| String::from_str(s)),
+                font_data_b64: font_data_b64.map(|s| String::from_str(s)),
+                codepoint,
+                tint,
+            })
         }
         "png" => {
-            let data_b64 = req_str(map, "data_b64", alloc)?;
-            Ok(SymbolSource::Png { data_b64: String::from_str_in(data_b64, alloc) })
+            let data_b64 = req_str(map, "data_b64")?;
+            Ok(SymbolSource::Png { data_b64: String::from_str(data_b64) })
         }
         "text" => {
-            let text = req_str(map, "text", alloc)?;
-            Ok(SymbolSource::Text { text: String::from_str_in(text, alloc) })
+            let text = req_str(map, "text")?;
+            Ok(SymbolSource::Text { text: String::from_str(text) })
         }
         other => Err(ApiError::InvalidField {
             field: "kind",
-            reason: blaze_own::format_in!(
-                alloc,
-                "unknown symbol kind `{other}` (expected svg, font_glyph, png, or text)"
-            ),
+            reason: formatted(format_args!("unknown symbol kind `{other}` (expected svg, font_glyph, png, or text)")),
         }),
     }
 }
 
 fn parse_entity_id_from_map<'a>(
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<EntityId<'a>, ApiError<'a>> {
-    let kind_s = req_str(map, "kind", alloc)?;
+) -> Result<EntityId, ApiError> using alloc: Alloc<'a> {
+    let kind_s = req_str(map, "kind")?;
     let kind = EntityKind::from_str(kind_s).ok_or_else(|| ApiError::InvalidField {
         field: "kind",
-        reason: blaze_own::format_in!(alloc, "unknown entity kind `{kind_s}`"),
+        reason: formatted(format_args!("unknown entity kind `{kind_s}`")),
     })?;
-    let id = opt_str(map, "id", alloc)?;
-    let dev = opt_u64(map, "dev", alloc)?;
-    let ino = opt_u64(map, "ino", alloc)?;
-    resolve_entity_id(kind, id, dev, ino, alloc)
+    let id = opt_str(map, "id")?;
+    let dev = opt_u64(map, "dev")?;
+    let ino = opt_u64(map, "ino")?;
+    resolve_entity_id(kind, id, dev, ino)
+}
+
+fn parse_entity<'a>(
+    map: &Map<Alloc<'a>>,
+    revision: u64,
+) -> Result<EntityMeta, ApiError> using alloc: Alloc<'a> {
+    let id = LinearGuard::new(parse_entity_id_from_map(map)?, |id| id.drop_with(alloc));
+    let symbol = opt_str(map, "symbol")?;
+    let display_name = opt_str(map, "display_name")?;
+    let color = opt_hex_color(map, "color")?;
+    let badge = opt_str(map, "badge")?;
+    let hint_path = opt_str(map, "hint_path")?;
+    let attrs = parse_attrs_map(map)?;
+    Ok(EntityMeta {
+        id: LinearGuard::dismiss(id),
+        symbol: symbol.map(|s| String::from_str(s)),
+        display_name: display_name.map(|s| String::from_str(s)),
+        color,
+        badge: badge.map(|s| String::from_str(s)),
+        hint_path: hint_path.map(|s| String::from_str(s)),
+        attrs,
+        revision,
+    })
 }
 
 fn parse_attrs_map<'a>(
     map: &Map<Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, (AString<'a>, AString<'a>)>, ApiError<'a>> {
+) -> Result<Vec<(String, String)>, ApiError> using alloc: Alloc<'a> {
     let Some(val) = map.get("attrs") else {
-        return Ok(Vec::new_in(alloc));
+        return Ok(Vec::new());
     };
     if val.is_null() {
-        return Ok(Vec::new_in(alloc));
+        return Ok(Vec::new());
     }
     let Some(attrs_map) = val.as_map() else {
         return Err(ApiError::InvalidField {
             field: "attrs",
-            reason: String::from_str_in("expected object mapping string keys to string values", alloc),
+            reason: String::from_str("expected object mapping string keys to string values"),
         });
     };
-    let mut out = Vec::with_capacity_in(attrs_map.len(), alloc);
+    let mut out = LinearGuard::new(Vec::<(String, String)>::with_capacity(attrs_map.len()), |v| {
+        v.drop_with_alloc_elems(alloc)
+    });
     for (k, v) in attrs_map.sorted() {
         let Some(s) = v.as_str() else {
             return Err(ApiError::InvalidField {
                 field: "attrs",
-                reason: blaze_own::format_in!(alloc, "attribute `{k}` must be a string"),
+                reason: formatted(format_args!("attribute `{k}` must be a string")),
             });
         };
-        out.push((String::from_str_in(k, alloc), String::from_str_in(s, alloc)));
+        out.push((String::from_str(k), String::from_str(s)));
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Parse compact `;`-separated `k=v` OSC 7770 shorthand into the same `Map` form as JSON-RPC.
 fn parse_compact_osc_kv<'a>(
     raw: &[u8],
-    alloc: Alloc<'a>,
-) -> Result<(Map<Alloc<'a>>, bool), ApiError<'a>> {
+) -> Result<(Map<Alloc<'a>>, bool), ApiError> using alloc: Alloc<'a> {
     let text = core::str::from_utf8(raw).map_err(|_| ApiError::InvalidField {
         field: "payload",
-        reason: String::from_str_in("OSC 7770 payload must be valid UTF-8", alloc),
+        reason: String::from_str("OSC 7770 payload must be valid UTF-8"),
     })?;
 
-    let mut pairs: AVec<'a, (&str, &str)> = Vec::new_in(alloc);
+    let mut pairs = LinearGuard::new(Vec::<(&str, &str)>::new(), |v| v.drop_with(alloc));
     let mut op_value: Option<&str> = None;
     for part in text.split(';') {
         let trimmed = part.trim();
@@ -776,14 +744,14 @@ fn parse_compact_osc_kv<'a>(
         let Some((k, v)) = trimmed.split_once('=') else {
             return Err(ApiError::InvalidField {
                 field: "payload",
-                reason: blaze_own::format_in!(alloc, "expected `key=value` segment, got `{trimmed}`"),
+                reason: formatted(format_args!("expected `key=value` segment, got `{trimmed}`")),
             });
         };
         let key = k.trim();
         if key.is_empty() {
             return Err(ApiError::InvalidField {
                 field: "payload",
-                reason: String::from_str_in("empty key in `key=value` segment", alloc),
+                reason: String::from_str("empty key in `key=value` segment"),
             });
         }
         if key == "op" {
@@ -803,58 +771,58 @@ fn parse_compact_osc_kv<'a>(
             if attr_key.is_empty() {
                 return Err(ApiError::InvalidField {
                     field: "attrs",
-                    reason: String::from_str_in("empty attribute key after `attr.`", alloc),
+                    reason: String::from_str("empty attribute key after `attr.`"),
                 });
             }
-            insert_str(&mut attrs, attr_key, val, alloc);
+            insert_str(&mut attrs, attr_key, val);
             continue;
         }
         match key {
             "reply" => {
-                want_reply = parse_kv_bool(val, "reply", alloc)?;
+                want_reply = parse_kv_bool(val, "reply")?;
             }
             "monochrome" => {
-                let b = parse_kv_bool(val, "monochrome", alloc)?;
-                insert_bool(&mut map, "monochrome", b, alloc);
+                let b = parse_kv_bool(val, "monochrome")?;
+                insert_bool(&mut map, "monochrome", b);
             }
             "width" => {
                 let n = parse_strict_u64(val).ok_or_else(|| ApiError::InvalidField {
                     field: "width",
-                    reason: blaze_own::format_in!(alloc, "expected integer, got `{val}`"),
+                    reason: formatted(format_args!("expected integer, got `{val}`")),
                 })?;
-                insert_u64(&mut map, "width", n, alloc);
+                insert_u64(&mut map, "width", n);
             }
             "dev" => {
                 let n = parse_strict_u64(val).ok_or_else(|| ApiError::InvalidField {
                     field: "dev",
-                    reason: blaze_own::format_in!(alloc, "expected unsigned integer, got `{val}`"),
+                    reason: formatted(format_args!("expected unsigned integer, got `{val}`")),
                 })?;
-                insert_u64(&mut map, "dev", n, alloc);
+                insert_u64(&mut map, "dev", n);
             }
             "ino" => {
                 let n = parse_strict_u64(val).ok_or_else(|| ApiError::InvalidField {
                     field: "ino",
-                    reason: blaze_own::format_in!(alloc, "expected unsigned integer, got `{val}`"),
+                    reason: formatted(format_args!("expected unsigned integer, got `{val}`")),
                 })?;
-                insert_u64(&mut map, "ino", n, alloc);
+                insert_u64(&mut map, "ino", n);
             }
             "cp" | "codepoint" => {
-                insert_str(&mut map, "codepoint", val, alloc);
+                insert_str(&mut map, "codepoint", val);
             }
             "png" => {
-                insert_str(&mut map, "data_b64", val, alloc);
+                insert_str(&mut map, "data_b64", val);
             }
             "name" if is_entity_bind => {
-                insert_str(&mut map, "display_name", val, alloc);
+                insert_str(&mut map, "display_name", val);
             }
             other => {
-                insert_str(&mut map, other, val, alloc);
+                insert_str(&mut map, other, val);
             }
         }
     }
 
     if !attrs.is_empty() {
-        map.insert(String::from_str_in("attrs", alloc), Value::Map(attrs));
+        map.insert(JsonText::from_str_in("attrs", alloc), Value::Map(attrs));
     }
 
     if is_symbol_register && !map.contains_key("kind") {
@@ -873,20 +841,20 @@ fn parse_compact_osc_kv<'a>(
             None
         };
         if let Some(kind) = inferred {
-            insert_str(&mut map, "kind", kind, alloc);
+            insert_str(&mut map, "kind", kind);
         }
     }
 
     Ok((map, want_reply))
 }
 
-fn parse_kv_bool<'a>(s: &str, field: &'static str, alloc: Alloc<'a>) -> Result<bool, ApiError<'a>> {
+fn parse_kv_bool(s: &str, field: &'static str) -> Result<bool, ApiError> using alloc: Alloc<'_> {
     match s {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
         other => Err(ApiError::InvalidField {
             field,
-            reason: blaze_own::format_in!(alloc, "expected boolean (`true`/`false`/`1`/`0`), got `{other}`"),
+            reason: formatted(format_args!("expected boolean (`true`/`false`/`1`/`0`), got `{other}`")),
         }),
     }
 }
@@ -894,16 +862,15 @@ fn parse_kv_bool<'a>(s: &str, field: &'static str, alloc: Alloc<'a>) -> Result<b
 fn req_str<'a, 'm>(
     map: &'m Map<Alloc<'a>>,
     field: &'static str,
-    alloc: Alloc<'a>,
-) -> Result<&'m str, ApiError<'a>> {
+) -> Result<&'m str, ApiError> using alloc: Alloc<'a> {
     match map.get(field) {
         Some(v) => v.as_str().ok_or_else(|| ApiError::InvalidField {
             field,
-            reason: blaze_own::format_in!(alloc, "expected string, found {}", v.kind()),
+            reason: formatted(format_args!("expected string, found {}", v.kind())),
         }),
         None => Err(ApiError::InvalidField {
             field,
-            reason: String::from_str_in("missing required field", alloc),
+            reason: String::from_str("missing required field"),
         }),
     }
 }
@@ -911,14 +878,13 @@ fn req_str<'a, 'm>(
 fn opt_str<'a, 'm>(
     map: &'m Map<Alloc<'a>>,
     field: &'static str,
-    alloc: Alloc<'a>,
-) -> Result<Option<&'m str>, ApiError<'a>> {
+) -> Result<Option<&'m str>, ApiError> using alloc: Alloc<'a> {
     match map.get(field) {
         None => Ok(None),
         Some(v) if v.is_null() => Ok(None),
         Some(v) => v.as_str().map(Some).ok_or_else(|| ApiError::InvalidField {
             field,
-            reason: blaze_own::format_in!(alloc, "expected string, found {}", v.kind()),
+            reason: formatted(format_args!("expected string, found {}", v.kind())),
         }),
     }
 }
@@ -926,14 +892,13 @@ fn opt_str<'a, 'm>(
 fn opt_bool<'a>(
     map: &Map<Alloc<'a>>,
     field: &'static str,
-    alloc: Alloc<'a>,
-) -> Result<Option<bool>, ApiError<'a>> {
+) -> Result<Option<bool>, ApiError> using alloc: Alloc<'a> {
     match map.get(field) {
         None => Ok(None),
         Some(v) if v.is_null() => Ok(None),
         Some(v) => v.as_bool().map(Some).ok_or_else(|| ApiError::InvalidField {
             field,
-            reason: blaze_own::format_in!(alloc, "expected boolean, found {}", v.kind()),
+            reason: formatted(format_args!("expected boolean, found {}", v.kind())),
         }),
     }
 }
@@ -941,16 +906,15 @@ fn opt_bool<'a>(
 fn req_u64<'a>(
     map: &Map<Alloc<'a>>,
     field: &'static str,
-    alloc: Alloc<'a>,
-) -> Result<u64, ApiError<'a>> {
+) -> Result<u64, ApiError> using alloc: Alloc<'a> {
     match map.get(field) {
         Some(v) => v.as_u64().ok_or_else(|| ApiError::InvalidField {
             field,
-            reason: blaze_own::format_in!(alloc, "expected unsigned integer, found {}", v.kind()),
+            reason: formatted(format_args!("expected unsigned integer, found {}", v.kind())),
         }),
         None => Err(ApiError::InvalidField {
             field,
-            reason: String::from_str_in("missing required field", alloc),
+            reason: String::from_str("missing required field"),
         }),
     }
 }
@@ -958,14 +922,13 @@ fn req_u64<'a>(
 fn opt_u64<'a>(
     map: &Map<Alloc<'a>>,
     field: &'static str,
-    alloc: Alloc<'a>,
-) -> Result<Option<u64>, ApiError<'a>> {
+) -> Result<Option<u64>, ApiError> using alloc: Alloc<'a> {
     match map.get(field) {
         None => Ok(None),
         Some(v) if v.is_null() => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| ApiError::InvalidField {
             field,
-            reason: blaze_own::format_in!(alloc, "expected unsigned integer, found {}", v.kind()),
+            reason: formatted(format_args!("expected unsigned integer, found {}", v.kind())),
         }),
     }
 }
@@ -973,13 +936,12 @@ fn opt_u64<'a>(
 fn req_codepoint<'a>(
     map: &Map<Alloc<'a>>,
     field: &'static str,
-    alloc: Alloc<'a>,
-) -> Result<u32, ApiError<'a>> {
-    match opt_codepoint(map, field, alloc)? {
+) -> Result<u32, ApiError> using alloc: Alloc<'a> {
+    match opt_codepoint(map, field)? {
         Some(cp) => Ok(cp),
         None => Err(ApiError::InvalidField {
             field,
-            reason: String::from_str_in("missing required codepoint", alloc),
+            reason: String::from_str("missing required codepoint"),
         }),
     }
 }
@@ -987,8 +949,7 @@ fn req_codepoint<'a>(
 fn opt_codepoint<'a>(
     map: &Map<Alloc<'a>>,
     field: &'static str,
-    alloc: Alloc<'a>,
-) -> Result<Option<u32>, ApiError<'a>> {
+) -> Result<Option<u32>, ApiError> using alloc: Alloc<'a> {
     match map.get(field) {
         None => Ok(None),
         Some(v) if v.is_null() => Ok(None),
@@ -998,28 +959,23 @@ fn opt_codepoint<'a>(
                 .and_then(|u| u32::try_from(u).ok())
                 .ok_or_else(|| ApiError::InvalidField {
                     field,
-                    reason: String::from_str_in("codepoint integer out of u32 range", alloc),
+                    reason: String::from_str("codepoint integer out of u32 range"),
                 })?;
             Ok(Some(cp))
         }
         Some(Value::Text(s)) => {
             let cp = parse_codepoint_str(s.as_str()).ok_or_else(|| ApiError::InvalidField {
                 field,
-                reason: blaze_own::format_in!(
-                    alloc,
+                reason: formatted(format_args!(
                     "invalid codepoint `{}` (expected integer, U+XXXX, or 0xXXXX)",
                     s.as_str()
-                ),
+                )),
             })?;
             Ok(Some(cp))
         }
         Some(other) => Err(ApiError::InvalidField {
             field,
-            reason: blaze_own::format_in!(
-                alloc,
-                "expected integer or string codepoint, found {}",
-                other.kind()
-            ),
+            reason: formatted(format_args!("expected integer or string codepoint, found {}", other.kind())),
         }),
     }
 }
@@ -1027,34 +983,30 @@ fn opt_codepoint<'a>(
 fn opt_hex_color<'a>(
     map: &Map<Alloc<'a>>,
     field: &'static str,
-    alloc: Alloc<'a>,
-) -> Result<Option<[u8; 4]>, ApiError<'a>> {
-    let Some(raw) = opt_str(map, field, alloc)? else {
+) -> Result<Option<[u8; 4]>, ApiError> using alloc: Alloc<'a> {
+    let Some(raw) = opt_str(map, field)? else {
         return Ok(None);
     };
     let rgba = parse_hex_color(raw).ok_or_else(|| ApiError::InvalidField {
         field,
-        reason: blaze_own::format_in!(
-            alloc,
-            "invalid hex color `{raw}` (expected #rrggbb or #rrggbbaa)"
-        ),
+        reason: formatted(format_args!("invalid hex color `{raw}` (expected #rrggbb or #rrggbbaa)")),
     })?;
     Ok(Some(rgba))
 }
 
-fn insert_str<'a>(map: &mut Map<Alloc<'a>>, key: &str, val: &str, alloc: Alloc<'a>) {
+fn insert_str<'a>(map: &mut Map<Alloc<'a>>, key: &str, val: &str) using alloc: Alloc<'a> {
     map.insert(
-        String::from_str_in(key, alloc),
-        Value::Text(String::from_str_in(val, alloc)),
+        JsonText::from_str_in(key, alloc),
+        Value::Text(JsonText::from_str_in(val, alloc)),
     );
 }
 
-fn insert_bool<'a>(map: &mut Map<Alloc<'a>>, key: &str, val: bool, alloc: Alloc<'a>) {
-    map.insert(String::from_str_in(key, alloc), Value::Bool(val));
+fn insert_bool<'a>(map: &mut Map<Alloc<'a>>, key: &str, val: bool) using alloc: Alloc<'a> {
+    map.insert(JsonText::from_str_in(key, alloc), Value::Bool(val));
 }
 
-fn insert_u64<'a>(map: &mut Map<Alloc<'a>>, key: &str, val: u64, alloc: Alloc<'a>) {
-    map.insert(String::from_str_in(key, alloc), Value::Int(Int::from_u64(val)));
+fn insert_u64<'a>(map: &mut Map<Alloc<'a>>, key: &str, val: u64) using alloc: Alloc<'a> {
+    map.insert(JsonText::from_str_in(key, alloc), Value::Int(Int::from_u64(val)));
 }
 
 fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {

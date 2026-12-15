@@ -3,8 +3,9 @@
 //! ([`escape`]), and the [`Pen`] that writes lines of cells with as few SGR sequences as the
 //! styles need while counting the columns it fills.
 
-use blaze_own::{AString, AVec};
-use blaze_text::Writes;
+use blaze_own::cap::{String, Vec};
+use blaze_own::{AString, Alloc, DropWith, LinearGuard};
+use blaze_text::{Put, Writes};
 
 use super::{Caps, Colour, Form};
 use crate::frame::lex::Class;
@@ -206,7 +207,7 @@ pub(crate) fn escape_byte(byte: u8) -> ([u8; 12], u8, u32) {
 /// clusters one cell each at their display width, everything [`needs_escape`] names and every
 /// byte that is not UTF-8 a stand-in. Returns the column after the last cell.
 pub(crate) fn push_cells<'t>(
-    cells: &mut AVec<'_, Cell<'t>>,
+    cells: &mut Vec<Cell<'t>>,
     bytes: &'t [u8],
     base: u32,
     mut col: u32,
@@ -214,9 +215,9 @@ pub(crate) fn push_cells<'t>(
     diff: Diff,
     unicode: bool,
     plant: Plant,
-) -> u32 {
+) -> u32 using alloc: Alloc<'_> {
     let at_byte = |offset: usize| if base == u32::MAX { u32::MAX } else { base + offset as u32 };
-    let push = |cells: &mut AVec<'_, Cell<'t>>, col: &mut u32, byte: u32, show: Show<'t>, width: u32, class: Class| {
+    let push = |cells: &mut Vec<Cell<'t>>, col: &mut u32, byte: u32, show: Show<'t>, width: u32, class: Class| {
         cells.push(Cell { byte, col: *col, width, show, class, diff, ink: Ink::None, mark: u32::MAX });
         *col += match plant {
             Plant::WideOffByOne if width == 2 => 1,
@@ -289,17 +290,127 @@ pub(crate) fn safe_width(text: &str, unicode: bool) -> u32 {
     width
 }
 
+/// The frame renderer needs a text sink and an allocator for wrapped lines.
+pub trait Output<'a>: Put {
+    fn scratch(&self) -> Alloc<'a>;
+    fn trim_space(&mut self) -> bool;
+}
+
+// Existing CLI and launcher buffers are owned by their callers.
+impl<'a> Output<'a> for AString<'a> {
+    fn scratch(&self) -> Alloc<'a> {
+        *self.allocator()
+    }
+
+    fn trim_space(&mut self) -> bool {
+        if !self.ends_with(' ') {
+            return false;
+        }
+        self.pop();
+        true
+    }
+}
+
+/// A frame sink that owns its text until the caller finishes reading it.
+pub struct Buffer<'a> {
+    inner: LinearGuard<(String, Alloc<'a>), for<'b> fn((String, Alloc<'b>))>,
+}
+
+impl<'a> Buffer<'a> {
+    pub fn new(alloc: Alloc<'a>) -> Self {
+        fn release(#[blaze::consumes] (text, alloc): (String, Alloc<'_>)) {
+            text.drop_with(alloc);
+        }
+        Self { inner: LinearGuard::new((String::new(), alloc), release as for<'b> fn((String, Alloc<'b>))) }
+    }
+
+    pub(crate) fn from_str_in(text: &str, alloc: Alloc<'a>) -> Self {
+        let mut out = Self::new(alloc);
+        out.push_str(text);
+        out
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.inner.0.as_str()
+    }
+
+    pub fn clear(&mut self) {
+        self.inner.0.clear();
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        with alloc = self.inner.1 {
+            self.inner.0.push_str(text);
+        }
+    }
+}
+
+impl Clone for Buffer<'_> {
+    fn clone(&self) -> Self {
+        Self::from_str_in(self.as_str(), self.inner.1)
+    }
+}
+
+impl PartialEq for Buffer<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Buffer<'_> {}
+
+impl core::fmt::Debug for Buffer<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl core::ops::Deref for Buffer<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl core::fmt::Display for Buffer<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Put for Buffer<'_> {
+    fn put_str(&mut self, text: &str) {
+        self.push_str(text);
+    }
+}
+
+impl<'a> Output<'a> for Buffer<'a> {
+    fn scratch(&self) -> Alloc<'a> {
+        self.inner.1
+    }
+
+    fn trim_space(&mut self) -> bool {
+        if !self.ends_with(' ') {
+            return false;
+        }
+        let end = self.len() - 1;
+        self.inner.0.truncate(end);
+        true
+    }
+}
+
 /// The writer of the frame's lines: styles become SGR sequences only where the terminal has
 /// colour, and only where the style changes; `cols` counts what the current line fills.
 pub(crate) struct Pen<'o, 'a> {
-    pub(crate) out: &'o mut AString<'a>,
+    pub(crate) out: &'o mut dyn Output<'a>,
     pub(crate) caps: Caps,
     pub(crate) cols: u32,
     now: Style,
 }
 
 impl<'o, 'a> Pen<'o, 'a> {
-    pub(crate) fn new(out: &'o mut AString<'a>, caps: Caps) -> Pen<'o, 'a> {
+    pub(crate) fn new(out: &'o mut dyn Output<'a>, caps: Caps) -> Pen<'o, 'a> {
         Pen { out, caps, cols: 0, now: Style::PLAIN }
     }
 
@@ -312,21 +423,21 @@ impl<'o, 'a> Pen<'o, 'a> {
             return;
         }
         self.now = style;
-        self.out.push_str("\x1b[0");
+        self.out.str("\x1b[0");
         if style.bold {
-            self.out.push_str(";1");
+            self.out.str(";1");
         }
         if style.dim {
-            self.out.push_str(";2");
+            self.out.str(";2");
         }
         if style.italic {
-            self.out.push_str(";3");
+            self.out.str(";3");
         }
         if style.inverse {
-            self.out.push_str(";7");
+            self.out.str(";7");
         }
         if style.strike {
-            self.out.push_str(";9");
+            self.out.str(";9");
         }
         if let Some([r, g, b]) = style.rgb {
             self.out.str(";38;2;").int(r).str(";").int(g).str(";").int(b);
@@ -336,21 +447,24 @@ impl<'o, 'a> Pen<'o, 'a> {
         }
         match style.under {
             Under::None => {}
-            Under::Single => self.out.push_str(";4"),
-            Under::Curly if self.caps.curly => self.out.push_str(";4:3"),
-            Under::Curly => self.out.push_str(";4"),
+            Under::Curly if self.caps.curly => {
+                self.out.str(";4:3");
+            }
+            Under::Single | Under::Curly => {
+                self.out.str(";4");
+            }
         }
         let underlined = style.under != Under::None;
         if let (Some(colour), true, true) = (style.under_colour, self.caps.underline_colour, underlined) {
             self.out.str(";58;5;").int(colour);
         }
-        self.out.push_str("m");
+        self.out.str("m");
     }
 
     /// `text`, already safe, `width` columns wide, in `style`.
     pub(crate) fn put(&mut self, style: Style, text: &str, width: u32) {
         self.style(style);
-        self.out.push_str(text);
+        self.out.str(text);
         self.cols += width;
     }
 
@@ -359,20 +473,20 @@ impl<'o, 'a> Pen<'o, 'a> {
         self.style(style);
         for cluster in blaze_unicode::graphemes(text) {
             if !cluster.contains('\t') && !cluster.chars().any(needs_escape) {
-                self.out.push_str(cluster);
+                self.out.str(cluster);
                 self.cols += blaze_unicode::str_width(cluster) as u32;
                 continue;
             }
             for c in cluster.chars() {
                 if c == '\t' {
-                    self.out.push(' ');
+                    self.out.char(' ');
                     self.cols += 1;
                 } else if needs_escape(c) {
                     let (buf, len, width) = escape(c, self.caps.unicode);
-                    self.out.push_str(core::str::from_utf8(&buf[..usize::from(len)]).unwrap_or("?"));
+                    self.out.str(core::str::from_utf8(&buf[..usize::from(len)]).unwrap_or("?"));
                     self.cols += width;
                 } else {
-                    self.out.push(c);
+                    self.out.char(c);
                     self.cols += blaze_unicode::char_width(c).unwrap_or(1) as u32;
                 }
             }
@@ -423,16 +537,21 @@ impl<'o, 'a> Pen<'o, 'a> {
             self.inline_rich(text, plain, code);
             return;
         }
-        let alloc = *self.out.allocator();
-        let mut rendered = AString::new_in(alloc);
+        with alloc = self.out.scratch() {
+            self.wrap_prose(text, plain, code, padding);
+        }
+    }
+
+    fn wrap_prose(&mut self, text: &str, plain: Style, code: Style, padding: u32) using alloc: Alloc<'_> {
+        let mut rendered = Buffer::new(alloc);
         Pen::new(&mut rendered, self.caps).inline_rich(text, plain, code);
         let width = usize::from(self.caps.width.max(1));
         let indent = (self.cols + padding) as usize;
         let room = width.saturating_sub(indent);
-        let rest = word_room(&rendered, room, width, alloc);
+        let rest = word_room(&rendered, room, width);
         let mut first = true;
         let first_room = if self.cols == 0 { rest } else { room };
-        styled_rows(&rendered, first_room, rest, alloc, |line, cols| {
+        styled_rows(&rendered, first_room, rest, |line, cols| {
             if !first {
                 self.end();
             }
@@ -464,14 +583,14 @@ impl<'o, 'a> Pen<'o, 'a> {
                     && params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
                 {
                     self.style(style);
-                    self.out.push_str(part);
+                    self.out.str(part);
                 }
             } else {
                 self.safe(style, part);
             }
         }
         if self.colour() && text.contains('\x1b') {
-            self.out.push_str("\x1b[0m");
+            self.out.str("\x1b[0m");
             self.now = Style::PLAIN;
         }
     }
@@ -493,7 +612,7 @@ impl<'o, 'a> Pen<'o, 'a> {
     /// The end of the line: styles reset, a line feed.
     pub(crate) fn end(&mut self) {
         self.style(Style::PLAIN);
-        self.out.push_str("\n");
+        self.out.str("\n");
         self.cols = 0;
     }
 }
@@ -528,29 +647,31 @@ fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
 
 /// Visible columns of rendered text. Strip controls before clustering, even when an SGR
 /// change occurs between two code points of one emoji.
-pub(crate) fn columns(text: &str, alloc: impl core::alloc::Allocator) -> usize {
-    measure(text, alloc, blaze_unicode::str_width)
+pub(crate) fn columns(text: &str) -> usize using alloc: Alloc<'_> {
+    measure(text, blaze_unicode::str_width)
 }
 
 /// Borrow columns from decorative margins only when a word needs them.
-pub(crate) fn word_room(text: &str, preferred: usize, limit: usize, alloc: impl core::alloc::Allocator) -> usize {
+pub(crate) fn word_room(text: &str, preferred: usize, limit: usize) -> usize using alloc: Alloc<'_> {
     if preferred == limit {
         return preferred;
     }
-    measure(text, alloc, |plain| {
+    measure(text, |plain| {
         plain.split_whitespace().map(blaze_unicode::str_width).max().unwrap_or(0).clamp(preferred, limit)
     })
 }
 
-fn measure(text: &str, alloc: impl core::alloc::Allocator, width: impl FnOnce(&str) -> usize) -> usize {
+fn measure(text: &str, width: impl FnOnce(&str) -> usize) -> usize using alloc: Alloc<'_> {
     if !text.contains('\x1b') {
         return width(text);
     }
-    let mut plain = blaze_own::String::new_in(alloc);
+    let mut plain = String::new();
     for part in chunks(text).filter(|part| !part.starts_with('\x1b')) {
         plain.push_str(part);
     }
-    width(&plain)
+    let result = width(&plain);
+    plain.free();
+    result
 }
 
 /// Next row of plain text and the offset to resume at. Preserve spaces within a line
@@ -585,22 +706,21 @@ pub(crate) fn styled_rows(
     text: &str,
     first: usize,
     rest: usize,
-    alloc: impl core::alloc::Allocator + Copy,
     mut emit: impl FnMut(&str, usize),
-) {
-    let mut plain = blaze_own::String::new_in(alloc);
-    let mut escapes = blaze_own::Vec::new_in(alloc);
+) using alloc: Alloc<'_> {
+    let mut plain = String::new();
+    let mut controls = Vec::new();
     for part in chunks(text) {
         if part.starts_with('\x1b') {
-            escapes.push((plain.len(), part));
+            controls.push((plain.len(), part));
         } else {
             plain.push_str(part);
         }
     }
-    let mut escapes = escapes.iter().copied().peekable();
-    let mut active = blaze_own::String::new_in(alloc);
+    let mut escapes = controls.iter().copied().peekable();
+    let mut active = String::new();
     let mut link = "";
-    let mut line = blaze_own::String::new_in(alloc);
+    let mut line = String::new();
     let mut start = 0;
     let rest = rest.max(1);
     let mut room = first.max(1);
@@ -678,4 +798,8 @@ pub(crate) fn styled_rows(
         }
         start += advance;
     }
+    line.free();
+    active.free();
+    controls.free();
+    plain.free();
 }

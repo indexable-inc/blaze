@@ -6,16 +6,14 @@
 //! verifying that every idempotent self-cycle (`G ; G == G`) contains at least one strictly
 //! decreasing parameter (`p --(<)--> p`).
 //!
-//! All graphs live in two flat branded vectors (`headers` + `cells`, zero per-graph allocations,
+//! All graphs live in two flat compact vectors (`headers` + `cells`, zero per-graph allocations,
 //! zero stored allocators).
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
 use blaze_blake3::Hasher;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::error::ProofDigest;
@@ -207,19 +205,17 @@ impl Show for SctFailure {
 /// Decides Lee-Jones-Ben-Amram Size-Change Termination and emits a Rule-74
 /// [`TerminatingLoopProof`] on success.
 #[inline]
-pub fn verify_termination<'id, A: Allocator>(
+pub fn verify_termination(
     program: &SctProgram<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<TerminatingLoopProof, SctFailure> {
-    verify_termination_planted(program, alloc, NoPlant)
+) -> Result<TerminatingLoopProof, SctFailure> using alloc: Alloc<'_> {
+    verify_termination_planted(program, NoPlant)
 }
 
 /// Size-Change Termination verifier with planted-bug seam for `blaze-sim` controls.
-pub fn verify_termination_planted<'id, A: Allocator>(
+pub fn verify_termination_planted(
     program: &SctProgram<'_>,
-    alloc: &BrandedAlloc<'id, A>,
     plant: impl Planted<FormalPlant>,
-) -> Result<TerminatingLoopProof, SctFailure> {
+) -> Result<TerminatingLoopProof, SctFailure> using alloc: Alloc<'_> {
     let func_count = u16::try_from(program.arities.len()).map_err(|_| SctFailure::SizeOverflow)?;
     let max_graphs = if program.max_closure_graphs == 0 {
         DEFAULT_MAX_CLOSURE_GRAPHS
@@ -228,16 +224,16 @@ pub fn verify_termination_planted<'id, A: Allocator>(
     };
 
     let mut headers = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, GraphHeader>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<GraphHeader>| v.drop_with(alloc),
     );
     let mut cells = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, EdgeCell>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<EdgeCell>| v.drop_with(alloc),
     );
     let mut scratch = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, EdgeCell>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<EdgeCell>| v.drop_with(alloc),
     );
 
     // 1. Insert deduplicated direct call graphs at the prefix `0..direct_count`.
@@ -255,11 +251,7 @@ pub fn verify_termination_planted<'id, A: Allocator>(
             .ok_or(SctFailure::SizeOverflow)?;
 
         scratch.clear();
-        let mut i = 0usize;
-        while i < total {
-            scratch.try_push(alloc, EdgeCell::None).map_err(|_| SctFailure::AllocFailure)?;
-            i += 1;
-        }
+        scratch.try_resize(total, EdgeCell::None).map_err(|_| SctFailure::AllocFailure)?;
         let cols = usize::from(to_arity);
         for arc in spec.arcs {
             if arc.src_param.0 >= from_arity {
@@ -298,11 +290,10 @@ pub fn verify_termination_planted<'id, A: Allocator>(
             }
             let offset = cells.len();
             cells
-                .try_extend_from_slice(alloc, scratch.as_slice())
+                .try_extend_from_slice(scratch.as_slice())
                 .map_err(|_| SctFailure::AllocFailure)?;
             headers
                 .try_push(
-                    alloc,
                     GraphHeader {
                         from: spec.from,
                         to: spec.to,
@@ -335,7 +326,6 @@ pub fn verify_termination_planted<'id, A: Allocator>(
                     g_slice,
                     hdr.to_arity,
                     &mut scratch,
-                    alloc,
                 )?;
                 if scratch.as_slice() == g_slice {
                     checked = checked.saturating_add(1);
@@ -375,7 +365,6 @@ pub fn verify_termination_planted<'id, A: Allocator>(
                     rhs_cells,
                     rhs.to_arity,
                     &mut scratch,
-                    alloc,
                 )?;
                 if !contains_graph(
                     headers.as_slice(),
@@ -390,11 +379,10 @@ pub fn verify_termination_planted<'id, A: Allocator>(
                     let offset = cells.len();
                     let len = scratch.len();
                     cells
-                        .try_extend_from_slice(alloc, scratch.as_slice())
+                        .try_extend_from_slice(scratch.as_slice())
                         .map_err(|_| SctFailure::AllocFailure)?;
                     headers
                         .try_push(
-                            alloc,
                             GraphHeader {
                                 from: lhs.from,
                                 to: rhs.to,
@@ -425,7 +413,6 @@ pub fn verify_termination_planted<'id, A: Allocator>(
                 g_slice,
                 hdr.to_arity,
                 &mut scratch,
-                alloc,
             )?;
             if scratch.as_slice() == g_slice {
                 idempotent_cycles_checked = idempotent_cycles_checked.saturating_add(1);
@@ -470,21 +457,20 @@ fn contains_graph(
     false
 }
 
-fn compose_into<'id, A: Allocator>(
+fn compose_into(
     lhs: &[EdgeCell],
     rows: u16,
     mid: u16,
     rhs: &[EdgeCell],
     cols: u16,
-    out: &mut UnmanagedVec<'id, EdgeCell>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), SctFailure> {
+    out: &mut CompactVec<EdgeCell>,
+) -> Result<(), SctFailure> using alloc: Alloc<'_> {
     let r_len = usize::from(rows);
     let m_len = usize::from(mid);
     let c_len = usize::from(cols);
     let total = r_len.checked_mul(c_len).ok_or(SctFailure::SizeOverflow)?;
     out.clear();
-    out.try_reserve(alloc, total).map_err(|_| SctFailure::AllocFailure)?;
+    out.try_reserve(total).map_err(|_| SctFailure::AllocFailure)?;
     let mut r = 0usize;
     while r < r_len {
         let mut c = 0usize;
@@ -506,7 +492,7 @@ fn compose_into<'id, A: Allocator>(
                 }
                 m += 1;
             }
-            out.try_push(alloc, acc).map_err(|_| SctFailure::AllocFailure)?;
+            out.try_push(acc).map_err(|_| SctFailure::AllocFailure)?;
             c += 1;
         }
         r += 1;

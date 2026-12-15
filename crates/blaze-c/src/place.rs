@@ -4,7 +4,8 @@
 //! relative path's text or digest.
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, Alloc, String};
+use blaze_own::Alloc;
+use blaze_own::cap::String;
 
 /// What a relative path is under.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -112,15 +113,14 @@ pub struct Dir<'t> {
 
 impl<'t> Dir<'t> {
     /// The path of `name` (an `#include`'s text, itself a [`RelPath`]) in this folder, written
-    /// into `alloc`. The result is a [`RelPath`] when both are: a join of two adds no `..`.
-    pub fn join<'a>(self, name: RelPath<'_>, alloc: Alloc<'a>) -> AString<'a> {
-        let mut out = String::new_in(alloc);
+    /// into `out`. The result is a [`RelPath`] when both are: a join of two adds no `..`.
+    pub fn join(self, name: RelPath<'_>, out: &mut String) using alloc: Alloc<'_> {
+        out.clear();
         if let Some(dir) = self.path {
             out.push_str(dir.as_str());
             out.push_str("/");
         }
         out.push_str(name.as_str());
-        out
     }
 }
 

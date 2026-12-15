@@ -2,7 +2,7 @@
 //! `reachable_from`, iterative Tarjan `sccs`), and dual `blaze-tab` / TTY table renderers.
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero stored allocators
-//! (`UnmanagedVec<'id, _>` / `UnmanagedString<'id>` + `BrandedAlloc<'id, A>` + `DropWith`).
+//! (`CompactVec` / `CompactString` with `DropWith<Alloc<'_>>`).
 
 #![blaze::sans_io]
 
@@ -11,9 +11,10 @@ use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_data::{Int, Map, Value};
-use blaze_own::{
-    Alloc, BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec, replace_linear,
-};
+use blaze_own::cap::{BTreeMap, BTreeSet, CompactString, CompactVec, Heap4};
+use blaze_own::{Alloc, DropWith, FixedString, replace_linear};
+// Value<B> requires allocator-generic storage at the blaze-data boundary.
+use blaze_own::{String as DataString, Vec as DataVec};
 
 /// Linear-preserving counterpart to `slice::sort_unstable_by`: permutes elements in place
 /// without dropping any element.
@@ -63,20 +64,19 @@ impl OutputFormat {
 
 /// Metadata for a single workspace crate (zero stored allocator).
 #[blaze::linear]
-pub struct CrateRecord<'id> {
-    pub name: UnmanagedString<'id>,
-    pub path: UnmanagedString<'id>,
-    pub edition: UnmanagedString<'id>,
+pub struct CrateRecord {
+    pub name: CompactString,
+    pub path: CompactString,
+    pub edition: CompactString,
     pub is_proc_macro: bool,
     pub has_bin: bool,
     pub has_lib: bool,
-    pub deps: UnmanagedVec<'id, UnmanagedString<'id>>,
+    pub deps: CompactVec<CompactString>,
 }
 
-impl<'id> CrateRecord<'id> {
+impl CrateRecord {
     /// Construct a new crate record with owned copies in `alloc`.
-    #[expect(clippy::too_many_arguments, reason = "explicit crate metadata constructor")]
-    pub fn new_in<A: Allocator>(
+    pub fn new_in(
         name: &str,
         path: &str,
         edition: &str,
@@ -84,18 +84,17 @@ impl<'id> CrateRecord<'id> {
         has_bin: bool,
         has_lib: bool,
         deps: &[&str],
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut dep_vec = UnmanagedVec::with_capacity_in(alloc, deps.len());
+    ) -> Self using alloc: Alloc<'_> {
+        let mut dep_vec = CompactVec::with_capacity(deps.len());
+        let mut seen = BTreeSet::new();
         for &d in deps {
-            if !dep_vec.iter().any(|existing: &UnmanagedString<'id>| existing.as_str() == d) {
-                dep_vec.push(alloc, UnmanagedString::from_str_in(alloc, d));
-            }
+            push_unique_ustr(&mut dep_vec, &mut seen, d);
         }
+        seen.free();
         Self {
-            name: UnmanagedString::from_str_in(alloc, name),
-            path: UnmanagedString::from_str_in(alloc, path),
-            edition: UnmanagedString::from_str_in(alloc, edition),
+            name: CompactString::from_str(name),
+            path: CompactString::from_str(path),
+            edition: CompactString::from_str(edition),
             is_proc_macro,
             has_bin,
             has_lib,
@@ -104,15 +103,15 @@ impl<'id> CrateRecord<'id> {
     }
 
     /// Deep-clone into `alloc`.
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut deps = UnmanagedVec::with_capacity_in(alloc, self.deps.len());
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        let mut deps = CompactVec::with_capacity(self.deps.len());
         for d in self.deps.iter() {
-            deps.push(alloc, d.clone_in(alloc));
+            deps.push(CompactString::from_str(d.as_str()));
         }
         Self {
-            name: self.name.clone_in(alloc),
-            path: self.path.clone_in(alloc),
-            edition: self.edition.clone_in(alloc),
+            name: CompactString::from_str(self.name.as_str()),
+            path: CompactString::from_str(self.path.as_str()),
+            edition: CompactString::from_str(self.edition.as_str()),
             is_proc_macro: self.is_proc_macro,
             has_bin: self.has_bin,
             has_lib: self.has_lib,
@@ -126,23 +125,23 @@ impl<'id> CrateRecord<'id> {
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.name.free(alloc);
-        self.path.free(alloc);
-        self.edition.free(alloc);
-        self.deps.free_elements_with(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.name.free();
+        self.path.free();
+        self.edition.free();
+        self.deps.drop_with_alloc_elems(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CrateRecord<'id> {
+impl<'a> DropWith<Alloc<'a>> for CrateRecord {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
-impl fmt::Debug for CrateRecord<'_> {
+impl fmt::Debug for CrateRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CrateRecord")
             .field("name", &self.name.as_str())
@@ -159,56 +158,53 @@ impl fmt::Debug for CrateRecord<'_> {
 /// Indexed workspace package graph with deterministic topological ordering and BLAKE3 fingerprint
 /// (zero stored allocator).
 #[blaze::linear]
-pub struct WorkspaceCatalog<'id> {
-    crates: UnmanagedVec<'id, CrateRecord<'id>>,
+pub struct WorkspaceCatalog {
+    crates: CompactVec<CrateRecord>,
     /// Deterministic topological order (dependencies before dependents; alphabetical tie-break).
-    topo_order: UnmanagedVec<'id, usize>,
+    topo_order: CompactVec<usize>,
     /// Rank of crate `i` inside `topo_order` (`topo_rank[topo_order[r]] == r`).
-    topo_rank: UnmanagedVec<'id, usize>,
+    topo_rank: CompactVec<usize>,
     /// Workspace-internal direct dependency count per crate.
-    ws_deps_count: UnmanagedVec<'id, usize>,
-    /// Workspace-internal direct reverse-dependent count per crate.
-    ws_rdeps_count: UnmanagedVec<'id, usize>,
+    ws_deps_count: CompactVec<usize>,
+    /// Reverse edges shared by Kahn's algorithm and reverse dependency queries.
+    dependents: CompactVec<CompactVec<usize>>,
     /// 32-byte BLAKE3 digest over all crate metadata and edges (for `.blzrepl` freshness).
     fingerprint: [u8; 32],
 }
 
-impl<'id> WorkspaceCatalog<'id> {
+impl WorkspaceCatalog {
     /// Construct an empty catalog with zero allocations.
     pub const fn empty() -> Self {
         Self {
-            crates: UnmanagedVec::new(),
-            topo_order: UnmanagedVec::new(),
-            topo_rank: UnmanagedVec::new(),
-            ws_deps_count: UnmanagedVec::new(),
-            ws_rdeps_count: UnmanagedVec::new(),
+            crates: CompactVec::new(),
+            topo_order: CompactVec::new(),
+            topo_rank: CompactVec::new(),
+            ws_deps_count: CompactVec::new(),
+            dependents: CompactVec::new(),
             fingerprint: [0u8; 32],
         }
     }
 
     /// Build an indexed catalog from `crates`, computing deterministic topological order,
     /// direct dep/rdep degrees, and BLAKE3 workspace fingerprint.
-    pub fn from_crates<A: Allocator>(
-        mut crates: UnmanagedVec<'id, CrateRecord<'id>>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
+    pub fn from_crates(
+        mut crates: CompactVec<CrateRecord>,
+    ) -> Self using alloc: Alloc<'_> {
         // Canonicalize base ordering by crate name for 100% deterministic indices & fingerprint.
         sort_linear_by(crates.as_mut_slice(), |a, b| a.name.as_str().cmp(b.name.as_str()));
 
         let n = crates.len().min(MAX_CATALOG_CRATES);
         while crates.len() > n {
             if let Some(extra) = crates.pop() {
-                extra.free(alloc);
+                extra.free();
             }
         }
 
-        let mut ws_deps_count = UnmanagedVec::with_capacity_in(alloc, n);
-        let mut ws_rdeps_count = UnmanagedVec::with_capacity_in(alloc, n);
-        ws_deps_count.resize(alloc, n, 0usize);
-        ws_rdeps_count.resize(alloc, n, 0usize);
-
-        let mut in_degree = UnmanagedVec::with_capacity_in(alloc, n);
-        in_degree.resize(alloc, n, 0usize);
+        let mut ws_deps_count = CompactVec::from_elem(0usize, n);
+        let mut dependents = CompactVec::with_capacity(n);
+        for _ in 0..n {
+            dependents.push(CompactVec::new());
+        }
 
         // Build in-degree = number of workspace dependencies of crate `i` (so leaves have 0).
         for i in 0..n {
@@ -219,46 +215,52 @@ impl<'id> WorkspaceCatalog<'id> {
                 {
                     if dep_idx != i {
                         ws_deps_count.as_mut_slice()[i] += 1;
-                        ws_rdeps_count.as_mut_slice()[dep_idx] += 1;
-                        in_degree.as_mut_slice()[i] += 1;
+                        dependents.as_mut_slice()[dep_idx].push(i);
                     }
                 }
             }
         }
 
         // Kahn's algorithm with deterministic alphabetical tie-breaking (indices are name-sorted).
-        let mut placed = UnmanagedVec::with_capacity_in(alloc, n);
-        placed.resize(alloc, n, false);
-        let mut topo_order = UnmanagedVec::with_capacity_in(alloc, n);
-        let mut topo_rank = UnmanagedVec::with_capacity_in(alloc, n);
-        topo_rank.resize(alloc, n, 0usize);
-
+        let mut in_degree = ws_deps_count.clone_in();
+        let mut ready = Heap4::new();
+        for (idx, &degree) in in_degree.iter().enumerate() {
+            if degree == 0 {
+                ready.push(idx);
+            }
+        }
+        let mut topo_order = CompactVec::with_capacity(n);
+        let mut topo_rank = CompactVec::from_elem(usize::MAX, n);
+        let mut first_unplaced = 0;
         while topo_order.len() < n {
-            // Pick smallest-index (alphabetically earliest) unplaced node with in_degree == 0.
-            let next = (0..n)
-                .find(|&i| !placed[i] && in_degree[i] == 0)
-                // Cycle fallback: pick alphabetically earliest unplaced node deterministically.
-                .or_else(|| (0..n).find(|&i| !placed[i]));
-            let Some(chosen) = next else { break };
-            placed.as_mut_slice()[chosen] = true;
-            let rank = topo_order.len();
-            topo_order.push(alloc, chosen);
-            topo_rank.as_mut_slice()[chosen] = rank;
-
-            let chosen_name = crates[chosen].name.as_str();
-            for j in 0..n {
-                if !placed[j] && crates[j].depends_on(chosen_name) && in_degree[j] > 0 {
+            let chosen = match ready.pop() {
+                Some(idx) => idx,
+                None => {
+                    // Break cycles in alphabetical order without rescanning earlier nodes.
+                    while topo_rank[first_unplaced] != usize::MAX {
+                        first_unplaced += 1;
+                    }
+                    first_unplaced
+                }
+            };
+            topo_rank.as_mut_slice()[chosen] = topo_order.len();
+            topo_order.push(chosen);
+            for &j in dependents[chosen].iter() {
+                if topo_rank[j] == usize::MAX {
                     in_degree.as_mut_slice()[j] -= 1;
+                    if in_degree[j] == 0 {
+                        ready.push(j);
+                    }
                 }
             }
         }
 
-        in_degree.free(alloc);
-        placed.free(alloc);
+        ready.free();
+        in_degree.free();
 
         let fingerprint = compute_catalog_fingerprint(crates.as_slice());
 
-        Self { crates, topo_order, topo_rank, ws_deps_count, ws_rdeps_count, fingerprint }
+        Self { crates, topo_order, topo_rank, ws_deps_count, dependents, fingerprint }
     }
 
     pub fn len(&self) -> usize {
@@ -269,11 +271,11 @@ impl<'id> WorkspaceCatalog<'id> {
         self.crates.is_empty()
     }
 
-    pub fn crates(&self) -> &[CrateRecord<'id>] {
+    pub fn crates(&self) -> &[CrateRecord] {
         self.crates.as_slice()
     }
 
-    pub fn get(&self, idx: usize) -> Option<&CrateRecord<'id>> {
+    pub fn get(&self, idx: usize) -> Option<&CrateRecord> {
         self.crates.as_slice().get(idx)
     }
 
@@ -297,7 +299,7 @@ impl<'id> WorkspaceCatalog<'id> {
     }
 
     pub fn ws_rdeps_count(&self, idx: usize) -> usize {
-        self.ws_rdeps_count.as_slice().get(idx).copied().unwrap_or(0)
+        self.dependents.get(idx).map_or(0, |edges| edges.len())
     }
 
     pub const fn fingerprint(&self) -> [u8; 32] {
@@ -305,90 +307,73 @@ impl<'id> WorkspaceCatalog<'id> {
     }
 
     /// Resolve a slice of workspace-relative changed file paths to matching crate indices.
-    pub fn crates_for_changed_files<A: Allocator>(
+    pub fn crates_for_changed_files(
         &self,
         files: &[&str],
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> CrateSet<'id> {
-        let mut indices = UnmanagedVec::new();
+    ) -> CrateSet using alloc: Alloc<'_> {
+        let mut indices = CompactVec::new();
+        let mut by_dir = BTreeMap::new();
+        // Reverse insertion preserves the first catalog entry for equal paths.
+        for (idx, krate) in self.crates.iter().enumerate().rev() {
+            let dir = krate.path.as_str().trim_start_matches("./").trim_end_matches('/');
+            let _ = by_dir.insert(if dir == "." { "" } else { dir }, idx);
+        }
         for &raw in files {
-            let file = raw.trim_start_matches("./");
-            let mut best: Option<(usize, usize)> = None;
-            for (idx, krate) in self.crates.iter().enumerate() {
-                let dir = krate.path.as_str().trim_start_matches("./").trim_end_matches('/');
-                let matched_len = if dir.is_empty() || dir == "." {
-                    Some(0usize)
-                } else if file == dir
-                    || (file.starts_with(dir) && file.as_bytes().get(dir.len()) == Some(&b'/'))
-                {
-                    Some(dir.len())
-                } else {
-                    None
-                };
-                if let Some(len) = matched_len
-                    && best.is_none_or(|(_, best_len)| len > best_len)
-                {
-                    best = Some((idx, len));
+            let mut dir = raw.trim_start_matches("./");
+            loop {
+                if let Some(&idx) = by_dir.get(dir) {
+                    indices.push(idx);
+                    break;
                 }
-            }
-            if let Some((idx, _)) = best && !indices.iter().any(|&x| x == idx) {
-                indices.push(alloc, idx);
+                if dir.is_empty() {
+                    break;
+                }
+                dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
             }
         }
-        CrateSet::from_indices_topo(self, indices, alloc)
+        by_dir.free();
+        CrateSet::from_indices_topo(self, indices)
     }
 
     /// Deep-clone into `alloc`.
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut crates = UnmanagedVec::with_capacity_in(alloc, self.crates.len());
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        let mut crates = CompactVec::with_capacity(self.crates.len());
         for c in self.crates.iter() {
-            crates.push(alloc, c.clone_in(alloc));
+            crates.push(c.clone_in());
         }
-        let mut topo_order = UnmanagedVec::with_capacity_in(alloc, self.topo_order.len());
-        for &i in self.topo_order.iter() {
-            topo_order.push(alloc, i);
-        }
-        let mut topo_rank = UnmanagedVec::with_capacity_in(alloc, self.topo_rank.len());
-        for &r in self.topo_rank.iter() {
-            topo_rank.push(alloc, r);
-        }
-        let mut ws_deps_count = UnmanagedVec::with_capacity_in(alloc, self.ws_deps_count.len());
-        for &d in self.ws_deps_count.iter() {
-            ws_deps_count.push(alloc, d);
-        }
-        let mut ws_rdeps_count = UnmanagedVec::with_capacity_in(alloc, self.ws_rdeps_count.len());
-        for &r in self.ws_rdeps_count.iter() {
-            ws_rdeps_count.push(alloc, r);
+        let mut dependents = CompactVec::with_capacity(self.dependents.len());
+        for edges in self.dependents.iter() {
+            dependents.push(edges.clone_in());
         }
         Self {
             crates,
-            topo_order,
-            topo_rank,
-            ws_deps_count,
-            ws_rdeps_count,
+            topo_order: self.topo_order.clone_in(),
+            topo_rank: self.topo_rank.clone_in(),
+            ws_deps_count: self.ws_deps_count.clone_in(),
+            dependents,
             fingerprint: self.fingerprint,
         }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.crates.free_elements_with(alloc);
-        self.topo_order.free(alloc);
-        self.topo_rank.free(alloc);
-        self.ws_deps_count.free(alloc);
-        self.ws_rdeps_count.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.crates.drop_with_alloc_elems(alloc);
+        self.topo_order.free();
+        self.topo_rank.free();
+        self.ws_deps_count.free();
+        self.dependents.drop_with_alloc_elems(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for WorkspaceCatalog<'id> {
+impl<'a> DropWith<Alloc<'a>> for WorkspaceCatalog {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
-fn compute_catalog_fingerprint(crates: &[CrateRecord<'_>]) -> [u8; 32] {
+fn compute_catalog_fingerprint(crates: &[CrateRecord]) -> [u8; 32] {
     let mut hasher = blaze_blake3::Hasher::new();
     hasher.update(b"blaze-repl-workspace-catalog-v1\n");
     for c in crates {
@@ -410,60 +395,58 @@ fn compute_catalog_fingerprint(crates: &[CrateRecord<'_>]) -> [u8; 32] {
 /// First-class typed set of workspace crates in deterministic topological order (zero stored
 /// allocator).
 #[blaze::linear]
-pub struct CrateSet<'id> {
+pub struct CrateSet {
     /// Deduplicated catalog indices ordered by `WorkspaceCatalog::topo_rank`.
-    indices: UnmanagedVec<'id, usize>,
+    indices: CompactVec<usize>,
 }
 
-impl<'id> CrateSet<'id> {
+impl CrateSet {
     /// Empty crate set (zero allocations).
     pub const fn empty() -> Self {
-        Self { indices: UnmanagedVec::new() }
+        Self { indices: CompactVec::new() }
     }
 
     /// All workspace crates in deterministic topological order.
-    pub fn all<A: Allocator>(catalog: &WorkspaceCatalog<'id>, alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut indices = UnmanagedVec::with_capacity_in(alloc, catalog.topo_order.len());
-        for &idx in catalog.topo_order.iter() {
-            indices.push(alloc, idx);
+    pub fn all(catalog: &WorkspaceCatalog) -> Self using alloc: Alloc<'_> {
+        Self { indices: catalog.topo_order.clone_in() }
+    }
+
+    /// Normalize a raw list of catalog indices (deduplicate + sort by topological rank).
+    pub fn from_indices_topo(
+        catalog: &WorkspaceCatalog,
+        mut indices: CompactVec<usize>,
+    ) -> Self using alloc: Alloc<'_> {
+        indices
+            .as_mut_slice()
+            .sort_unstable_by_key(|&idx| (catalog.topo_rank(idx), idx));
+        let mut kept = 0;
+        for pos in 0..indices.len() {
+            let idx = indices[pos];
+            if idx < catalog.len() && (kept == 0 || indices[kept - 1] != idx) {
+                indices.as_mut_slice()[kept] = idx;
+                kept += 1;
+            }
+        }
+        if kept == 0 {
+            indices.clear_and_free();
+        } else {
+            indices.truncate(kept);
         }
         Self { indices }
     }
 
-    /// Normalize a raw list of catalog indices (deduplicate + sort by topological rank).
-    pub fn from_indices_topo<A: Allocator>(
-        catalog: &WorkspaceCatalog<'id>,
-        mut indices: UnmanagedVec<'id, usize>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        indices
-            .as_mut_slice()
-            .sort_unstable_by_key(|&idx| (catalog.topo_rank(idx), idx));
-        let mut deduped = UnmanagedVec::with_capacity_in(alloc, indices.len());
-        let mut prev: Option<usize> = None;
-        for &idx in indices.iter() {
-            if idx < catalog.len() && prev != Some(idx) {
-                deduped.push(alloc, idx);
-                prev = Some(idx);
-            }
-        }
-        indices.free(alloc);
-        Self { indices: deduped }
-    }
-
     /// Resolve a slice of package names into a [`CrateSet`] (ignoring names not in `catalog`).
-    pub fn from_names<A: Allocator>(
-        catalog: &WorkspaceCatalog<'id>,
+    pub fn from_names(
+        catalog: &WorkspaceCatalog,
         names: &[&str],
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut raw = UnmanagedVec::with_capacity_in(alloc, names.len());
+    ) -> Self using alloc: Alloc<'_> {
+        let mut raw = CompactVec::with_capacity(names.len());
         for &name in names {
             if let Some(idx) = catalog.index_of(name) {
-                raw.push(alloc, idx);
+                raw.push(idx);
             }
         }
-        Self::from_indices_topo(catalog, raw, alloc)
+        Self::from_indices_topo(catalog, raw)
     }
 
     pub fn indices(&self) -> &[usize] {
@@ -479,378 +462,300 @@ impl<'id> CrateSet<'id> {
     }
 
     pub fn contains_idx(&self, idx: usize) -> bool {
-        self.indices.iter().any(|&i| i == idx)
+        self.indices.contains(&idx)
     }
 
     /// Deep-clone into `alloc`.
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut indices = UnmanagedVec::with_capacity_in(alloc, self.indices.len());
-        for &idx in self.indices.iter() {
-            indices.push(alloc, idx);
-        }
-        Self { indices }
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        Self { indices: self.indices.clone_in() }
     }
 
     /// Collect package names in deterministic topological order into `alloc`.
-    pub fn names_in<A: Allocator>(
+    pub fn names_in(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> UnmanagedVec<'id, UnmanagedString<'id>> {
-        let mut out = UnmanagedVec::with_capacity_in(alloc, self.indices.len());
+        catalog: &WorkspaceCatalog,
+    ) -> CompactVec<CompactString> using alloc: Alloc<'_> {
+        let mut out = CompactVec::with_capacity(self.indices.len());
         for &idx in self.indices.iter() {
             if let Some(krate) = catalog.get(idx) {
-                out.push(alloc, krate.name.clone_in(alloc));
+                out.push(CompactString::from_str(krate.name.as_str()));
             }
         }
         out
     }
 
     /// Filter to crates whose name matches glob `pattern` (`*`, `?`, exact).
-    pub fn named<A: Allocator>(
+    pub fn named(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
+        catalog: &WorkspaceCatalog,
         pattern: &str,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut out = UnmanagedVec::new();
+    ) -> Self using alloc: Alloc<'_> {
+        let mut out = CompactVec::new();
         for &idx in self.indices.iter() {
             if let Some(krate) = catalog.get(idx)
                 && glob_match(pattern, krate.name.as_str())
             {
-                out.push(alloc, idx);
+                out.push(idx);
             }
         }
         Self { indices: out }
     }
 
     /// Select a single exact package name from this set.
-    pub fn package<A: Allocator>(
+    pub fn package(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
+        catalog: &WorkspaceCatalog,
         name: &str,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut out = UnmanagedVec::new();
+    ) -> Self using alloc: Alloc<'_> {
+        let mut out = CompactVec::new();
         if let Some(idx) = catalog.index_of(name)
             && self.contains_idx(idx)
         {
-            out.push(alloc, idx);
+            out.push(idx);
         }
         Self { indices: out }
     }
 
     /// Filter by an arbitrary Rust predicate over `(idx, &CrateRecord)`.
-    pub fn filter_where<A: Allocator>(
+    pub fn filter_where(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
-        mut pred: impl FnMut(usize, &CrateRecord<'id>) -> bool,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut out = UnmanagedVec::new();
+        catalog: &WorkspaceCatalog,
+        mut pred: impl FnMut(usize, &CrateRecord) -> bool,
+    ) -> Self using alloc: Alloc<'_> {
+        let mut out = CompactVec::new();
         for &idx in self.indices.iter() {
             if let Some(krate) = catalog.get(idx)
                 && pred(idx, krate)
             {
-                out.push(alloc, idx);
+                out.push(idx);
             }
         }
         Self { indices: out }
     }
 
     /// Direct 1-hop workspace dependencies of every crate in `self` (building block for `fixpoint`).
-    pub fn direct_deps<A: Allocator>(
+    pub fn direct_deps(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut raw = UnmanagedVec::new();
+        catalog: &WorkspaceCatalog,
+    ) -> Self using alloc: Alloc<'_> {
+        let mut raw = CompactVec::new();
         for &idx in self.indices.iter() {
             if let Some(krate) = catalog.get(idx) {
                 for dep in krate.deps.iter() {
                     if let Some(dep_idx) = catalog.index_of(dep.as_str()) && dep_idx != idx {
-                        raw.push(alloc, dep_idx);
+                        raw.push(dep_idx);
                     }
                 }
             }
         }
-        Self::from_indices_topo(catalog, raw, alloc)
+        Self::from_indices_topo(catalog, raw)
     }
 
     /// Direct 1-hop reverse dependents of every crate in `self` (building block for `fixpoint`).
-    pub fn direct_rdeps<A: Allocator>(
+    pub fn direct_rdeps(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut raw = UnmanagedVec::new();
-        for (cand_idx, cand) in catalog.crates().iter().enumerate() {
-            let depends_on_any = self.indices.iter().any(|&seed_idx| {
-                seed_idx != cand_idx
-                    && catalog
-                        .get(seed_idx)
-                        .is_some_and(|s| cand.depends_on(s.name.as_str()))
-            });
-            if depends_on_any {
-                raw.push(alloc, cand_idx);
+        catalog: &WorkspaceCatalog,
+    ) -> Self using alloc: Alloc<'_> {
+        let mut raw = CompactVec::new();
+        for &idx in self.indices.iter() {
+            if let Some(edges) = catalog.dependents.get(idx) {
+                raw.extend_from_slice(edges.as_slice());
             }
         }
-        Self::from_indices_topo(catalog, raw, alloc)
+        Self::from_indices_topo(catalog, raw)
     }
 
     /// Strict transitive workspace dependencies of `seed_name` (when `Some`) or of `self` (when
     /// `None`), intersected with `self` when `seed_name` is `Some`.
-    pub fn deps<A: Allocator>(
+    pub fn deps(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
+        catalog: &WorkspaceCatalog,
         seed_name: Option<&str>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let seeds = match seed_name {
-            Some(name) => {
-                let mut v = UnmanagedVec::new();
-                if let Some(idx) = catalog.index_of(name) {
-                    v.push(alloc, idx);
-                }
-                v
-            }
-            None => {
-                let mut v = UnmanagedVec::with_capacity_in(alloc, self.indices.len());
-                for &idx in self.indices.iter() {
-                    v.push(alloc, idx);
-                }
-                v
-            }
-        };
-        let n = catalog.len();
-        let mut visited = UnmanagedVec::with_capacity_in(alloc, n);
-        visited.resize(alloc, n, false);
-        for &seed in seeds.iter() {
-            if seed < n {
-                visited.as_mut_slice()[seed] = true;
-            }
-        }
-        let mut queue = UnmanagedVec::new();
-
-        for &seed in seeds.iter() {
-            if let Some(krate) = catalog.get(seed) {
-                for dep in krate.deps.iter() {
-                    if let Some(dep_idx) = catalog.index_of(dep.as_str())
-                        && dep_idx < n
-                        && !visited[dep_idx]
-                    {
-                        visited.as_mut_slice()[dep_idx] = true;
-                        queue.push(alloc, dep_idx);
-                    }
-                }
-            }
-        }
-        seeds.free(alloc);
-
-        let mut head = 0usize;
-        while head < queue.len() {
-            let cur = queue[head];
-            head += 1;
-            if let Some(krate) = catalog.get(cur) {
-                for dep in krate.deps.iter() {
-                    if let Some(dep_idx) = catalog.index_of(dep.as_str())
-                        && dep_idx < n
-                        && !visited[dep_idx]
-                    {
-                        visited.as_mut_slice()[dep_idx] = true;
-                        queue.push(alloc, dep_idx);
-                    }
-                }
-            }
-        }
-        visited.free(alloc);
-
-        if seed_name.is_some() {
-            let mut filtered = UnmanagedVec::new();
-            for &idx in queue.iter() {
-                if self.contains_idx(idx) {
-                    filtered.push(alloc, idx);
-                }
-            }
-            queue.free(alloc);
-            Self::from_indices_topo(catalog, filtered, alloc)
-        } else {
-            Self::from_indices_topo(catalog, queue, alloc)
-        }
+    ) -> Self using alloc: Alloc<'_> {
+        self.transitive(catalog, seed_name, true, false, true)
     }
 
     /// Strict transitive reverse workspace dependents of `seed_name` (when `Some`) or of `self`
     /// (when `None`), scoped to `self` when `seed_name` is `Some`.
-    pub fn rdeps<A: Allocator>(
+    pub fn rdeps(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
+        catalog: &WorkspaceCatalog,
         seed_name: Option<&str>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let seeds = match seed_name {
+    ) -> Self using alloc: Alloc<'_> {
+        self.transitive(catalog, seed_name, false, true, true)
+    }
+
+    /// Built-in relations include the seeds and only inspect actual edges.
+    pub(crate) fn reachable_workspace(
+        &self,
+        catalog: &WorkspaceCatalog,
+        deps: bool,
+        rdeps: bool,
+    ) -> Self using alloc: Alloc<'_> {
+        self.transitive(catalog, None, deps, rdeps, false)
+    }
+
+    fn transitive(
+        &self,
+        catalog: &WorkspaceCatalog,
+        seed_name: Option<&str>,
+        deps: bool,
+        rdeps: bool,
+        strict: bool,
+    ) -> Self using alloc: Alloc<'_> {
+        let n = catalog.len();
+        let mut visited = CompactVec::from_elem(false, n);
+        let mut queue = CompactVec::new();
+        match seed_name {
             Some(name) => {
-                let mut v = UnmanagedVec::new();
                 if let Some(idx) = catalog.index_of(name) {
-                    v.push(alloc, idx);
+                    visited.as_mut_slice()[idx] = true;
+                    queue.push(idx);
                 }
-                v
             }
             None => {
-                let mut v = UnmanagedVec::with_capacity_in(alloc, self.indices.len());
                 for &idx in self.indices.iter() {
-                    v.push(alloc, idx);
+                    if idx < n {
+                        visited.as_mut_slice()[idx] = true;
+                        queue.push(idx);
+                    }
                 }
-                v
-            }
-        };
-        let n = catalog.len();
-        let mut visited = UnmanagedVec::with_capacity_in(alloc, n);
-        visited.resize(alloc, n, false);
-        for &seed in seeds.iter() {
-            if seed < n {
-                visited.as_mut_slice()[seed] = true;
             }
         }
-        let mut queue = UnmanagedVec::new();
-
-        for (i, krate) in catalog.crates().iter().enumerate() {
-            let dep_on_seed = seeds.iter().any(|&s| {
-                s != i && catalog.get(s).is_some_and(|sk| krate.depends_on(sk.name.as_str()))
-            });
-            if dep_on_seed && !visited[i] {
-                visited.as_mut_slice()[i] = true;
-                queue.push(alloc, i);
-            }
-        }
-        seeds.free(alloc);
-
-        let mut head = 0usize;
+        // The initial prefix is excluded from strict reachability.
+        let seeds = if strict { queue.len() } else { 0 };
+        let mut head = 0;
         while head < queue.len() {
             let cur = queue[head];
             head += 1;
-            let Some(cur_name) = catalog.get(cur).map(|k| k.name.as_str()) else { continue };
-            for (i, krate) in catalog.crates().iter().enumerate() {
-                if !visited[i] && krate.depends_on(cur_name) {
-                    visited.as_mut_slice()[i] = true;
-                    queue.push(alloc, i);
+            let mut visit = |idx: usize| {
+                if !visited[idx] {
+                    visited.as_mut_slice()[idx] = true;
+                    queue.push(idx);
+                }
+            };
+            if rdeps {
+                for &idx in catalog.dependents[cur].iter() {
+                    visit(idx);
+                }
+            }
+            if deps {
+                for dep in catalog.crates[cur].deps.iter() {
+                    if let Some(idx) = catalog.index_of(dep.as_str()) {
+                        visit(idx);
+                    }
                 }
             }
         }
-        visited.free(alloc);
-
-        if seed_name.is_some() {
-            let mut filtered = UnmanagedVec::new();
-            for &idx in queue.iter() {
-                if self.contains_idx(idx) {
-                    filtered.push(alloc, idx);
-                }
-            }
-            queue.free(alloc);
-            Self::from_indices_topo(catalog, filtered, alloc)
-        } else {
-            Self::from_indices_topo(catalog, queue, alloc)
+        for &idx in &queue.as_slice()[..seeds] {
+            visited.as_mut_slice()[idx] = false;
         }
+        queue.free();
+        let ordered = if seed_name.is_some() { self.indices() } else { catalog.topo_order() };
+        let mut indices = CompactVec::new();
+        for &idx in ordered {
+            if idx < n && visited[idx] {
+                indices.push(idx);
+            }
+        }
+        visited.free();
+        Self { indices }
     }
 
     /// Set union (`self ∪ other`) preserving deterministic topological order.
-    pub fn union<A: Allocator>(
+    pub fn union(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
-        other: &CrateSet<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut raw = UnmanagedVec::with_capacity_in(alloc, self.indices.len() + other.indices.len());
-        for &i in self.indices.iter() {
-            raw.push(alloc, i);
-        }
-        for &i in other.indices.iter() {
-            raw.push(alloc, i);
-        }
-        Self::from_indices_topo(catalog, raw, alloc)
+        catalog: &WorkspaceCatalog,
+        other: &CrateSet,
+    ) -> Self using alloc: Alloc<'_> {
+        let mut raw = CompactVec::with_capacity(self.indices.len() + other.indices.len());
+        raw.extend_from_slice(self.indices());
+        raw.extend_from_slice(other.indices());
+        Self::from_indices_topo(catalog, raw)
     }
 
     /// Set intersection (`self ∩ other`) preserving deterministic topological order.
-    pub fn intersect<A: Allocator>(
+    pub fn intersect(
         &self,
-        other: &CrateSet<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut out = UnmanagedVec::new();
-        for &i in self.indices.iter() {
-            if other.contains_idx(i) {
-                out.push(alloc, i);
-            }
-        }
-        Self { indices: out }
+        other: &CrateSet,
+    ) -> Self using alloc: Alloc<'_> {
+        self.filter_membership(other, true)
     }
 
     /// Set difference (`self \ other`, stratified Datalog negation).
-    pub fn minus<A: Allocator>(
+    pub fn minus(
         &self,
-        other: &CrateSet<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
-        let mut out = UnmanagedVec::new();
-        for &i in self.indices.iter() {
-            if !other.contains_idx(i) {
-                out.push(alloc, i);
+        other: &CrateSet,
+    ) -> Self using alloc: Alloc<'_> {
+        self.filter_membership(other, false)
+    }
+
+    fn filter_membership(&self, other: &Self, present: bool) -> Self using alloc: Alloc<'_> {
+        let mut members = BTreeSet::new();
+        for &idx in other.indices() {
+            members.insert(idx);
+        }
+        let mut indices = CompactVec::new();
+        for &idx in self.indices() {
+            if members.contains(&idx) == present {
+                indices.push(idx);
             }
         }
-        Self { indices: out }
+        members.free();
+        Self { indices }
     }
 
     /// Convert this `CrateSet` into a typed structured [`TableValue`] for `.inspect()` / `.table()`.
-    pub fn to_table<A: Allocator>(
+    pub fn to_table(
         &self,
-        catalog: &WorkspaceCatalog<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> TableValue<'id> {
+        catalog: &WorkspaceCatalog,
+    ) -> TableValue using alloc: Alloc<'_> {
         let cols = ["name", "path", "edition", "is_proc_macro", "has_bin", "has_lib", "deps", "rdeps"];
-        let mut columns = UnmanagedVec::with_capacity_in(alloc, cols.len());
+        let mut columns = CompactVec::with_capacity(cols.len());
         for c in cols {
-            columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+            columns.push(CompactString::from_str(c));
         }
-        let mut rows = UnmanagedVec::with_capacity_in(alloc, self.indices.len());
+        let mut rows = CompactVec::with_capacity(self.indices.len());
         for &idx in self.indices.iter() {
             if let Some(krate) = catalog.get(idx) {
-                let mut row = UnmanagedVec::with_capacity_in(alloc, cols.len());
-                row.push(alloc, CellValue::Text(krate.name.clone_in(alloc)));
-                row.push(alloc, CellValue::Text(krate.path.clone_in(alloc)));
-                row.push(alloc, CellValue::Text(krate.edition.clone_in(alloc)));
-                row.push(alloc, CellValue::Bool(krate.is_proc_macro));
-                row.push(alloc, CellValue::Bool(krate.has_bin));
-                row.push(alloc, CellValue::Bool(krate.has_lib));
-                row.push(alloc, CellValue::Int(catalog.ws_deps_count(idx) as i64));
-                row.push(alloc, CellValue::Int(catalog.ws_rdeps_count(idx) as i64));
-                rows.push(alloc, row);
+                let mut row = CompactVec::with_capacity(cols.len());
+                row.push(CellValue::Text(CompactString::from_str(krate.name.as_str())));
+                row.push(CellValue::Text(CompactString::from_str(krate.path.as_str())));
+                row.push(CellValue::Text(CompactString::from_str(krate.edition.as_str())));
+                row.push(CellValue::Bool(krate.is_proc_macro));
+                row.push(CellValue::Bool(krate.has_bin));
+                row.push(CellValue::Bool(krate.has_lib));
+                row.push(CellValue::Int(catalog.ws_deps_count(idx) as i64));
+                row.push(CellValue::Int(catalog.ws_rdeps_count(idx) as i64));
+                rows.push(row);
             }
         }
         TableValue::new(columns, rows)
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.indices.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.indices.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CrateSet<'id> {
+impl<'a> DropWith<Alloc<'a>> for CrateSet {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
-impl PartialEq for CrateSet<'_> {
+impl PartialEq for CrateSet {
     fn eq(&self, other: &Self) -> bool {
         self.indices.as_slice() == other.indices.as_slice()
     }
 }
 
-impl Eq for CrateSet<'_> {}
+impl Eq for CrateSet {}
 
-impl fmt::Debug for CrateSet<'_> {
+impl fmt::Debug for CrateSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CrateSet").field("indices", &self.indices.as_slice()).finish()
     }
@@ -868,25 +773,24 @@ impl fmt::Debug for CrateSet<'_> {
 /// Terminates as soon as `acc_{k+1} == acc_k` (bounded by [`MAX_FIXPOINT_ITERS`]), giving full
 /// stratified Datalog recursion (including conditional/filtered reachability and multi-hop rules)
 /// directly composable with `.build(...)` / `.test(...)`!
-pub fn fixpoint_crates<'id, A: Allocator, E>(
-    catalog: &WorkspaceCatalog<'id>,
-    seed: CrateSet<'id>,
-    mut step: impl FnMut(&CrateSet<'id>) -> Result<CrateSet<'id>, E>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<CrateSet<'id>, E> {
+pub fn fixpoint_crates<E>(
+    catalog: &WorkspaceCatalog,
+    seed: CrateSet,
+    mut step: impl FnMut(&CrateSet) -> Result<CrateSet, E>,
+) -> Result<CrateSet, E> using alloc: Alloc<'_> {
     let mut acc = seed;
     for _ in 0..MAX_FIXPOINT_ITERS {
         let delta = match step(&acc) {
             Ok(d) => d,
             Err(err) => {
-                acc.free(alloc);
+                acc.free();
                 return Err(err);
             }
         };
-        let next = acc.union(catalog, &delta, alloc);
-        delta.free(alloc);
+        let next = acc.union(catalog, &delta);
+        delta.free();
         let converged = next.indices() == acc.indices();
-        acc.free(alloc);
+        acc.free();
         acc = next;
         if converged {
             break;
@@ -899,63 +803,70 @@ pub fn fixpoint_crates<'id, A: Allocator, E>(
 /// `edge(from_idx, to_idx) -> Result<bool, E>` (full Datalog transitive closure `path(X, Y)`).
 ///
 /// Note: includes `seed` itself plus every node reachable in `>= 1` edge hops.
-pub fn reachable_from_edge<'id, A: Allocator, E>(
-    catalog: &WorkspaceCatalog<'id>,
-    seed: &CrateSet<'id>,
+pub fn reachable_from_edge<E>(
+    catalog: &WorkspaceCatalog,
+    seed: &CrateSet,
     mut edge: impl FnMut(usize, usize) -> Result<bool, E>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<CrateSet<'id>, E> {
+) -> Result<CrateSet, E> using alloc: Alloc<'_> {
     let n = catalog.len();
-    let mut visited = UnmanagedVec::with_capacity_in(alloc, n);
-    visited.resize(alloc, n, false);
-    let mut queue = UnmanagedVec::new();
+    let mut visited = CompactVec::with_capacity(n);
+    visited.resize(n, false);
+    let mut queue = CompactVec::new();
 
     for &idx in seed.indices() {
         if idx < n && !visited[idx] {
             visited.as_mut_slice()[idx] = true;
-            queue.push(alloc, idx);
+            queue.push(idx);
         }
     }
 
+    // An arbitrary predicate may require every pair. Compact the unresolved
+    // targets in place so each loop iteration is a necessary predicate call.
+    let mut remaining = CompactVec::with_capacity(n - queue.len());
+    for (idx, &seen) in visited.iter().enumerate() {
+        if !seen {
+            remaining.push(idx);
+        }
+    }
+    visited.free();
     let mut head = 0usize;
-    while head < queue.len() {
+    while head < queue.len() && !remaining.is_empty() {
         let from = queue[head];
         head += 1;
-        for to in 0..n {
-            if visited[to] {
-                continue;
-            }
+        let mut kept = 0;
+        for i in 0..remaining.len() {
+            let to = remaining[i];
             match edge(from, to) {
-                Ok(true) => {
-                    visited.as_mut_slice()[to] = true;
-                    queue.push(alloc, to);
+                Ok(true) => queue.push(to),
+                Ok(false) => {
+                    remaining.as_mut_slice()[kept] = to;
+                    kept += 1;
                 }
-                Ok(false) => {}
                 Err(err) => {
-                    visited.free(alloc);
-                    queue.free(alloc);
+                    remaining.free();
+                    queue.free();
                     return Err(err);
                 }
             }
         }
+        remaining.truncate(kept);
     }
 
-    visited.free(alloc);
-    Ok(CrateSet::from_indices_topo(catalog, queue, alloc))
+    remaining.free();
+    Ok(CrateSet::from_indices_topo(catalog, queue))
 }
 
 /// Iterative Tarjan strongly connected components over the subgraph induced by `subset`.
 ///
 /// Returns a typed [`TableValue`] with columns `scc_id`, `size`, `is_cycle`, `members` (sorted
 /// deterministically by SCC member names). Zero recursion — safe for arbitrarily deep graphs.
-pub fn tarjan_sccs_table<'id, A: Allocator>(
-    catalog: &WorkspaceCatalog<'id>,
-    subset: &CrateSet<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> TableValue<'id> {
+pub fn tarjan_sccs_table(
+    catalog: &WorkspaceCatalog,
+    subset: &CrateSet,
+) -> TableValue using alloc: Alloc<'_> {
     let n = catalog.len();
-    let mut in_subset = UnmanagedVec::with_capacity_in(alloc, n);
-    in_subset.resize(alloc, n, false);
+    let mut in_subset = CompactVec::with_capacity(n);
+    in_subset.resize(n, false);
     for &idx in subset.indices() {
         if idx < n {
             in_subset.as_mut_slice()[idx] = true;
@@ -963,32 +874,32 @@ pub fn tarjan_sccs_table<'id, A: Allocator>(
     }
 
     // Build adjacency lists restricted to `subset`.
-    let mut adj: UnmanagedVec<'id, UnmanagedVec<'id, usize>> = UnmanagedVec::with_capacity_in(alloc, n);
+    let mut adj: CompactVec<CompactVec<usize>> = CompactVec::with_capacity(n);
     for i in 0..n {
-        let mut neighbors = UnmanagedVec::new();
+        let mut neighbors = CompactVec::new();
         if in_subset[i] && let Some(krate) = catalog.get(i) {
             for dep in krate.deps.iter() {
                 if let Some(d_idx) = catalog.index_of(dep.as_str()) && d_idx < n && in_subset[d_idx] {
-                    neighbors.push(alloc, d_idx);
+                    neighbors.push(d_idx);
                 }
             }
         }
-        adj.push(alloc, neighbors);
+        adj.push(neighbors);
     }
 
-    let mut index_of: UnmanagedVec<'id, i32> = UnmanagedVec::with_capacity_in(alloc, n);
-    let mut lowlink: UnmanagedVec<'id, i32> = UnmanagedVec::with_capacity_in(alloc, n);
-    let mut on_stack: UnmanagedVec<'id, bool> = UnmanagedVec::with_capacity_in(alloc, n);
-    index_of.resize(alloc, n, -1);
-    lowlink.resize(alloc, n, 0);
-    on_stack.resize(alloc, n, false);
+    let mut index_of: CompactVec<i32> = CompactVec::with_capacity(n);
+    let mut lowlink: CompactVec<i32> = CompactVec::with_capacity(n);
+    let mut on_stack: CompactVec<bool> = CompactVec::with_capacity(n);
+    index_of.resize(n, -1);
+    lowlink.resize(n, 0);
+    on_stack.resize(n, false);
 
-    let mut tarjan_stack: UnmanagedVec<'id, usize> = UnmanagedVec::new();
+    let mut tarjan_stack: CompactVec<usize> = CompactVec::new();
     // Explicit DFS call stack: `(node, next_neighbor_pos)`.
-    let mut dfs_stack: UnmanagedVec<'id, (usize, usize)> = UnmanagedVec::new();
+    let mut dfs_stack: CompactVec<(usize, usize)> = CompactVec::new();
     let mut next_index: i32 = 0;
 
-    let mut components: UnmanagedVec<'id, UnmanagedVec<'id, usize>> = UnmanagedVec::new();
+    let mut components: CompactVec<CompactVec<usize>> = CompactVec::new();
 
     for start in 0..n {
         if !in_subset[start] || index_of[start] != -1 {
@@ -997,9 +908,9 @@ pub fn tarjan_sccs_table<'id, A: Allocator>(
         index_of.as_mut_slice()[start] = next_index;
         lowlink.as_mut_slice()[start] = next_index;
         next_index += 1;
-        tarjan_stack.push(alloc, start);
+        tarjan_stack.push(start);
         on_stack.as_mut_slice()[start] = true;
-        dfs_stack.push(alloc, (start, 0));
+        dfs_stack.push((start, 0));
 
         while let Some(&(v, edge_i)) = dfs_stack.as_slice().last() {
             if edge_i < adj[v].len() {
@@ -1011,9 +922,9 @@ pub fn tarjan_sccs_table<'id, A: Allocator>(
                     index_of.as_mut_slice()[w] = next_index;
                     lowlink.as_mut_slice()[w] = next_index;
                     next_index += 1;
-                    tarjan_stack.push(alloc, w);
+                    tarjan_stack.push(w);
                     on_stack.as_mut_slice()[w] = true;
-                    dfs_stack.push(alloc, (w, 0));
+                    dfs_stack.push((w, 0));
                 } else if on_stack[w] {
                     let lv = lowlink[v];
                     let iw = index_of[w];
@@ -1031,16 +942,16 @@ pub fn tarjan_sccs_table<'id, A: Allocator>(
                     }
                 }
                 if lowlink[v] == index_of[v] {
-                    let mut comp = UnmanagedVec::new();
+                    let mut comp = CompactVec::new();
                     while let Some(w) = tarjan_stack.pop() {
                         on_stack.as_mut_slice()[w] = false;
-                        comp.push(alloc, w);
+                        comp.push(w);
                         if w == v {
                             break;
                         }
                     }
                     comp.as_mut_slice().sort_unstable();
-                    components.push(alloc, comp);
+                    components.push(comp);
                 }
             }
         }
@@ -1048,62 +959,68 @@ pub fn tarjan_sccs_table<'id, A: Allocator>(
 
     // Build table rows: scc_id, size, is_cycle, members.
     let cols = ["scc_id", "size", "is_cycle", "members"];
-    let mut columns = UnmanagedVec::with_capacity_in(alloc, cols.len());
+    let mut columns = CompactVec::with_capacity(cols.len());
     for c in cols {
-        columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+        columns.push(CompactString::from_str(c));
     }
-    let mut rows = UnmanagedVec::with_capacity_in(alloc, components.len());
+    let mut rows = CompactVec::with_capacity(components.len());
     for (scc_id, comp) in components.iter().enumerate() {
         let is_cycle = comp.len() > 1
             || (comp.len() == 1 && adj[comp[0]].iter().any(|&d| d == comp[0]));
-        let mut members = UnmanagedVec::with_capacity_in(alloc, comp.len());
+        let mut members = CompactVec::with_capacity(comp.len());
         for &idx in comp.iter() {
             if let Some(krate) = catalog.get(idx) {
-                members.push(alloc, krate.name.clone_in(alloc));
+                members.push(CompactString::from_str(krate.name.as_str()));
             }
         }
-        let mut row = UnmanagedVec::with_capacity_in(alloc, 4);
-        row.push(alloc, CellValue::Int(scc_id as i64));
-        row.push(alloc, CellValue::Int(comp.len() as i64));
-        row.push(alloc, CellValue::Bool(is_cycle));
-        row.push(alloc, CellValue::List(members));
-        rows.push(alloc, row);
+        let mut row = CompactVec::with_capacity(4);
+        row.push(CellValue::Int(scc_id as i64));
+        row.push(CellValue::Int(comp.len() as i64));
+        row.push(CellValue::Bool(is_cycle));
+        row.push(CellValue::List(members));
+        rows.push(row);
     }
 
-    components.free_elements_with(alloc);
-    dfs_stack.free(alloc);
-    tarjan_stack.free(alloc);
-    on_stack.free(alloc);
-    lowlink.free(alloc);
-    index_of.free(alloc);
-    adj.free_elements_with(alloc);
-    in_subset.free(alloc);
+    components.drop_with_alloc_elems(alloc);
+    dfs_stack.free();
+    tarjan_stack.free();
+    on_stack.free();
+    lowlink.free();
+    index_of.free();
+    adj.drop_with_alloc_elems(alloc);
+    in_subset.free();
 
     TableValue::new(columns, rows)
 }
 
 /// Binary dependency relation `(from, to)` over workspace edges incident on `subset`.
-pub fn edges_table<'id, A: Allocator>(
-    catalog: &WorkspaceCatalog<'id>,
-    subset: &CrateSet<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> TableValue<'id> {
-    let mut columns = UnmanagedVec::with_capacity_in(alloc, 2);
-    columns.push(alloc, UnmanagedString::from_str_in(alloc, "from"));
-    columns.push(alloc, UnmanagedString::from_str_in(alloc, "to"));
-    let mut rows = UnmanagedVec::new();
+pub fn edges_table(
+    catalog: &WorkspaceCatalog,
+    subset: &CrateSet,
+) -> TableValue using alloc: Alloc<'_> {
+    let mut columns = CompactVec::with_capacity(2);
+    columns.push(CompactString::from_str("from"));
+    columns.push(CompactString::from_str("to"));
+    let mut rows = CompactVec::new();
+    let mut members = CompactVec::from_elem(false, catalog.len());
+    for &idx in subset.indices() {
+        if idx < catalog.len() {
+            members.as_mut_slice()[idx] = true;
+        }
+    }
     for &idx in subset.indices() {
         if let Some(krate) = catalog.get(idx) {
             for dep in krate.deps.iter() {
-                if let Some(dep_idx) = catalog.index_of(dep.as_str()) && subset.contains_idx(dep_idx) {
-                    let mut row = UnmanagedVec::with_capacity_in(alloc, 2);
-                    row.push(alloc, CellValue::Text(krate.name.clone_in(alloc)));
-                    row.push(alloc, CellValue::Text(dep.clone_in(alloc)));
-                    rows.push(alloc, row);
+                if let Some(dep_idx) = catalog.index_of(dep.as_str()) && members[dep_idx] {
+                    let mut row = CompactVec::with_capacity(2);
+                    row.push(CellValue::Text(CompactString::from_str(krate.name.as_str())));
+                    row.push(CellValue::Text(CompactString::from_str(dep.as_str())));
+                    rows.push(row);
                 }
             }
         }
     }
+    members.free();
     TableValue::new(columns, rows)
 }
 
@@ -1113,27 +1030,27 @@ pub fn edges_table<'id, A: Allocator>(
 
 /// Typed scalar or string-list cell inside a [`TableValue`].
 #[blaze::linear]
-pub enum CellValue<'id> {
+pub enum CellValue {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
-    Text(UnmanagedString<'id>),
-    List(UnmanagedVec<'id, UnmanagedString<'id>>),
+    Text(CompactString),
+    List(CompactVec<CompactString>),
 }
 
-impl<'id> CellValue<'id> {
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+impl CellValue {
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
         match self {
             Self::Null => Self::Null,
             Self::Bool(b) => Self::Bool(*b),
             Self::Int(n) => Self::Int(*n),
             Self::Float(n) => Self::Float(*n),
-            Self::Text(s) => Self::Text(s.clone_in(alloc)),
+            Self::Text(s) => Self::Text(CompactString::from_str(s.as_str())),
             Self::List(items) => {
-                let mut out = UnmanagedVec::with_capacity_in(alloc, items.len());
+                let mut out = CompactVec::with_capacity(items.len());
                 for item in items.iter() {
-                    out.push(alloc, item.clone_in(alloc));
+                    out.push(CompactString::from_str(item.as_str()));
                 }
                 Self::List(out)
             }
@@ -1146,11 +1063,11 @@ impl<'id> CellValue<'id> {
             Self::Bool(b) => Value::Bool(*b),
             Self::Int(n) => Value::Int(Int::from_i64(*n)),
             Self::Float(n) => Value::Float(if n.is_finite() { *n } else { 0.0 }),
-            Self::Text(s) => Value::Text(String::from_str_in(s.as_str(), alloc)),
+            Self::Text(s) => Value::Text(DataString::from_str_in(s.as_str(), alloc)),
             Self::List(items) => {
-                let mut out = Vec::with_capacity_in(items.len(), alloc.clone());
+                let mut out = DataVec::with_capacity_in(items.len(), alloc.clone());
                 for item in items.iter() {
-                    out.push(Value::Text(String::from_str_in(item.as_str(), alloc.clone())));
+                    out.push(Value::Text(DataString::from_str_in(item.as_str(), alloc.clone())));
                 }
                 Value::List(out)
             }
@@ -1192,58 +1109,69 @@ impl<'id> CellValue<'id> {
         }
     }
 
-    pub fn format_plain_in<A: Allocator>(
+    pub fn format_plain_in(
         &self,
-        out: &mut UnmanagedString<'id>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) {
+        out: &mut CompactString,
+    ) using alloc: Alloc<'_> {
         match self {
-            Self::Null => out.push_str(alloc, "-"),
-            Self::Bool(true) => out.push_str(alloc, "true"),
-            Self::Bool(false) => out.push_str(alloc, "false"),
-            Self::Int(n) => push_i64(out, alloc, *n),
-            Self::Float(n) => push_f64(out, alloc, *n),
-            Self::Text(s) => out.push_str(alloc, s.as_str()),
+            Self::Null => out.push_str("-"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Int(n) => push_i64(out, *n),
+            Self::Float(n) => push_f64(out, *n),
+            Self::Text(s) => out.push_str(s.as_str()),
             Self::List(items) => {
-                out.push(alloc, '[');
+                out.push('[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(alloc, ", ");
+                        out.push_str(", ");
                     }
-                    out.push_str(alloc, item.as_str());
+                    out.push_str(item.as_str());
                 }
-                out.push(alloc, ']');
+                out.push(']');
             }
         }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         match self {
             Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => {}
-            Self::Text(s) => s.free(alloc),
-            Self::List(items) => items.free_elements_with(alloc),
+            Self::Text(s) => s.free(),
+            Self::List(items) => items.drop_with_alloc_elems(alloc),
         }
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CellValue<'id> {
+impl<'a> DropWith<Alloc<'a>> for CellValue {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
-impl PartialEq for CellValue<'_> {
+impl PartialEq for CellValue {
     fn eq(&self, other: &Self) -> bool {
         self.cmp_order(other) == Ordering::Equal
     }
 }
 
-impl Eq for CellValue<'_> {}
+impl Eq for CellValue {}
 
-impl fmt::Debug for CellValue<'_> {
+impl Ord for CellValue {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_order(other)
+    }
+}
+
+impl PartialOrd for CellValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Debug for CellValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Null => f.write_str("Null"),
@@ -1260,143 +1188,143 @@ impl fmt::Debug for CellValue<'_> {
 /// `store.usage(...)`, `runs.last()`, `runs.spans()`, `runs.kpis()`, `runs.ab(...)`, and action
 /// batch reports.
 #[blaze::linear]
-pub struct TableValue<'id> {
-    pub columns: UnmanagedVec<'id, UnmanagedString<'id>>,
-    pub rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
+pub struct TableValue {
+    pub columns: CompactVec<CompactString>,
+    pub rows: CompactVec<CompactVec<CellValue>>,
     /// Optional pre-rendered rich TTY view (e.g. `dust`-style inverted shaded bar tree for
     /// `store.usage(...)`). Used only in [`OutputFormat::Tty`] when the table is returned
     /// untransformed; ignored in [`OutputFormat::Tab`] and cleared by row transformations.
-    pub tty_view: Option<UnmanagedString<'id>>,
+    pub tty_view: Option<CompactString>,
     /// Logical query plan steps accumulated across relational pipeline methods for `.explain()`.
-    pub plan_steps: UnmanagedVec<'id, UnmanagedString<'id>>,
+    pub plan_steps: CompactVec<CompactString>,
 }
 
-impl<'id> TableValue<'id> {
+impl TableValue {
     /// Construct a plain typed table without a custom TTY view.
     pub const fn new(
-        columns: UnmanagedVec<'id, UnmanagedString<'id>>,
-        rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
+        columns: CompactVec<CompactString>,
+        rows: CompactVec<CompactVec<CellValue>>,
     ) -> Self {
-        Self { columns, rows, tty_view: None, plan_steps: UnmanagedVec::new() }
+        Self { columns, rows, tty_view: None, plan_steps: CompactVec::new() }
     }
 
     /// Construct a typed table carrying a pre-rendered custom TTY visualization.
     pub const fn with_tty_view(
-        columns: UnmanagedVec<'id, UnmanagedString<'id>>,
-        rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
-        tty_view: Option<UnmanagedString<'id>>,
+        columns: CompactVec<CompactString>,
+        rows: CompactVec<CompactVec<CellValue>>,
+        tty_view: Option<CompactString>,
     ) -> Self {
-        Self { columns, rows, tty_view, plan_steps: UnmanagedVec::new() }
+        Self { columns, rows, tty_view, plan_steps: CompactVec::new() }
     }
 
     /// Append a logical query-plan operator description for `.explain()`.
-    pub fn push_plan_step<A: Allocator>(&mut self, step: &str, alloc: &BrandedAlloc<'id, A>) {
-        self.plan_steps.push(alloc, UnmanagedString::from_str_in(alloc, step));
+    pub fn push_plan_step(&mut self, step: &str) using alloc: Alloc<'_> {
+        self.plan_steps.push(CompactString::from_str(step));
     }
 
     /// Copy plan steps from `src` into `self` (preserving upstream lineage across transforms).
-    pub fn copy_plan_from<A: Allocator>(&mut self, src: &Self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn copy_plan_from(&mut self, src: &Self) using alloc: Alloc<'_> {
         for s in src.plan_steps.iter() {
-            self.plan_steps.push(alloc, s.clone_in(alloc));
+            self.plan_steps.push(CompactString::from_str(s.as_str()));
         }
     }
 
     /// Render a crisp Logical vs Optimized query plan summary for `.explain()`.
-    pub fn explain_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> UnmanagedString<'id> {
-        let mut out = UnmanagedString::from_str_in(alloc, "== Logical Plan ==\n");
+    pub fn explain_in(&self) -> CompactString using alloc: Alloc<'_> {
+        let mut out = CompactString::from_str("== Logical Plan ==\n");
         if self.plan_steps.is_empty() {
-            out.push_str(alloc, "  Scan(table, cols=");
-            push_i64(&mut out, alloc, self.columns.len() as i64);
-            out.push_str(alloc, ", rows=");
-            push_i64(&mut out, alloc, self.rows.len() as i64);
-            out.push_str(alloc, ")\n");
+            out.push_str("  Scan(table, cols=");
+            push_i64(&mut out, self.columns.len() as i64);
+            out.push_str(", rows=");
+            push_i64(&mut out, self.rows.len() as i64);
+            out.push_str(")\n");
         } else {
             for (depth, step) in self.plan_steps.iter().rev().enumerate() {
                 for _ in 0..=depth {
-                    out.push_str(alloc, "  ");
+                    out.push_str("  ");
                 }
-                out.push_str(alloc, step.as_str());
-                out.push(alloc, '\n');
+                out.push_str(step.as_str());
+                out.push('\n');
             }
         }
-        out.push_str(alloc, "\n== Optimized Plan (bstd::frame) ==\n");
+        out.push_str("\n== Optimized Plan (bstd::frame) ==\n");
         // Reorder pure filters before sorts/projects and push projection width down to scan.
-        let mut filters = UnmanagedVec::new();
-        let mut projects = UnmanagedVec::new();
-        let mut sorts = UnmanagedVec::new();
-        let mut limits = UnmanagedVec::new();
-        let mut others = UnmanagedVec::new();
+        let mut filters = CompactVec::new();
+        let mut projects = CompactVec::new();
+        let mut sorts = CompactVec::new();
+        let mut limits = CompactVec::new();
+        let mut others = CompactVec::new();
         let mut scan_line: Option<&str> = None;
         for step in self.plan_steps.iter() {
             let s = step.as_str();
             if s.starts_with("Scan(") {
                 scan_line = Some(s);
             } else if s.starts_with("Filter(") {
-                filters.push(alloc, s);
+                filters.push(s);
             } else if s.starts_with("Project(") {
-                projects.push(alloc, s);
+                projects.push(s);
             } else if s.starts_with("Sort(") {
-                sorts.push(alloc, s);
+                sorts.push(s);
             } else if s.starts_with("Limit(") {
-                limits.push(alloc, s);
+                limits.push(s);
             } else {
-                others.push(alloc, s);
+                others.push(s);
             }
         }
         let mut depth = 1usize;
         for &l in limits.iter().rev() {
-            push_indent(&mut out, depth, alloc);
-            out.push_str(alloc, l);
-            out.push(alloc, '\n');
+            push_indent(&mut out, depth);
+            out.push_str(l);
+            out.push('\n');
             depth += 1;
         }
         for &p in projects.iter().rev() {
-            push_indent(&mut out, depth, alloc);
-            out.push_str(alloc, p);
-            out.push(alloc, '\n');
+            push_indent(&mut out, depth);
+            out.push_str(p);
+            out.push('\n');
             depth += 1;
         }
         for &s in sorts.iter().rev() {
-            push_indent(&mut out, depth, alloc);
-            out.push_str(alloc, s);
-            out.push(alloc, '\n');
+            push_indent(&mut out, depth);
+            out.push_str(s);
+            out.push('\n');
             depth += 1;
         }
         for &o in others.iter().rev() {
-            push_indent(&mut out, depth, alloc);
-            out.push_str(alloc, o);
-            out.push(alloc, '\n');
+            push_indent(&mut out, depth);
+            out.push_str(o);
+            out.push('\n');
             depth += 1;
         }
         if filters.len() > 1 {
-            push_indent(&mut out, depth, alloc);
-            out.push_str(alloc, "Filter(fused ");
-            push_i64(&mut out, alloc, filters.len() as i64);
-            out.push_str(alloc, " pure predicates)\n");
+            push_indent(&mut out, depth);
+            out.push_str("Filter(fused ");
+            push_i64(&mut out, filters.len() as i64);
+            out.push_str(" pure predicates)\n");
             depth += 1;
         } else if let Some(&f) = filters.as_slice().first() {
-            push_indent(&mut out, depth, alloc);
-            out.push_str(alloc, f);
-            out.push_str(alloc, " [pushed down]\n");
+            push_indent(&mut out, depth);
+            out.push_str(f);
+            out.push_str(" [pushed down]\n");
             depth += 1;
         }
-        push_indent(&mut out, depth, alloc);
+        push_indent(&mut out, depth);
         if let Some(scan) = scan_line {
-            out.push_str(alloc, scan);
+            out.push_str(scan);
         } else {
-            out.push_str(alloc, "Scan(table)");
+            out.push_str("Scan(table)");
         }
-        out.push_str(alloc, " [projected_cols=");
-        push_i64(&mut out, alloc, self.columns.len() as i64);
-        out.push_str(alloc, ", out_rows=");
-        push_i64(&mut out, alloc, self.rows.len() as i64);
-        out.push_str(alloc, "]");
+        out.push_str(" [projected_cols=");
+        push_i64(&mut out, self.columns.len() as i64);
+        out.push_str(", out_rows=");
+        push_i64(&mut out, self.rows.len() as i64);
+        out.push_str("]");
 
-        filters.free(alloc);
-        projects.free(alloc);
-        sorts.free(alloc);
-        limits.free(alloc);
-        others.free(alloc);
+        filters.free();
+        projects.free();
+        sorts.free();
+        limits.free();
+        others.free();
         out
     }
 
@@ -1408,34 +1336,34 @@ impl<'id> TableValue<'id> {
         self.rows.len()
     }
 
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut out = self.clone_rows_in(alloc);
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        let mut out = self.clone_rows_in();
         if let Some(old) =
-            replace_linear(&mut out.tty_view, self.tty_view.as_ref().map(|v| v.clone_in(alloc)))
+            replace_linear(&mut out.tty_view, self.tty_view.as_ref().map(|v| CompactString::from_str(v.as_str())))
         {
-            old.free(alloc);
+            old.free();
         }
         out
     }
 
     /// Deep-clone columns and rows without carrying any pre-rendered custom TTY view
     /// (used after `.sort_by`, `.sort_by_desc`, `.take`, etc. alter the rows).
-    pub fn clone_rows_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut columns = UnmanagedVec::with_capacity_in(alloc, self.columns.len());
+    pub fn clone_rows_in(&self) -> Self using alloc: Alloc<'_> {
+        let mut columns = CompactVec::with_capacity(self.columns.len());
         for c in self.columns.iter() {
-            columns.push(alloc, c.clone_in(alloc));
+            columns.push(CompactString::from_str(c.as_str()));
         }
-        let mut rows = UnmanagedVec::with_capacity_in(alloc, self.rows.len());
+        let mut rows = CompactVec::with_capacity(self.rows.len());
         for r in self.rows.iter() {
-            let mut row = UnmanagedVec::with_capacity_in(alloc, r.len());
+            let mut row = CompactVec::with_capacity(r.len());
             for cell in r.iter() {
-                row.push(alloc, cell.clone_in(alloc));
+                row.push(cell.clone_in());
             }
-            rows.push(alloc, row);
+            rows.push(row);
         }
-        let mut plan_steps = UnmanagedVec::with_capacity_in(alloc, self.plan_steps.len());
+        let mut plan_steps = CompactVec::with_capacity(self.plan_steps.len());
         for s in self.plan_steps.iter() {
-            plan_steps.push(alloc, s.clone_in(alloc));
+            plan_steps.push(CompactString::from_str(s.as_str()));
         }
         Self { columns, rows, tty_view: None, plan_steps }
     }
@@ -1460,141 +1388,175 @@ impl<'id> TableValue<'id> {
     }
 
     /// Keep at most the first `limit` rows.
-    pub fn take_rows<A: Allocator>(&mut self, limit: usize, alloc: &BrandedAlloc<'id, A>) {
+    pub fn take_rows(&mut self, limit: usize) using alloc: Alloc<'_> {
         while self.rows.len() > limit {
             if let Some(row) = self.rows.pop() {
-                row.free_elements_with(alloc);
+                row.drop_with_alloc_elems(alloc);
             }
         }
     }
 
     /// Remove duplicate rows (preserving first-seen order).
-    pub fn distinct<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
-        let mut columns = UnmanagedVec::with_capacity_in(alloc, self.columns.len());
+    pub fn distinct(&self) -> Self using alloc: Alloc<'_> {
+        let mut columns = CompactVec::with_capacity(self.columns.len());
         for c in self.columns.iter() {
-            columns.push(alloc, c.clone_in(alloc));
+            columns.push(CompactString::from_str(c.as_str()));
         }
-        let mut rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>> = UnmanagedVec::new();
+        let mut rows: CompactVec<CompactVec<CellValue>> = CompactVec::new();
+        let mut seen = BTreeSet::new();
         for r in self.rows.iter() {
-            let dup = rows.iter().any(|existing| existing.as_slice() == r.as_slice());
-            if !dup {
-                let mut row = UnmanagedVec::with_capacity_in(alloc, r.len());
+            if seen.insert(r.as_slice()) {
+                let mut row = CompactVec::with_capacity(r.len());
                 for cell in r.iter() {
-                    row.push(alloc, cell.clone_in(alloc));
+                    row.push(cell.clone_in());
                 }
-                rows.push(alloc, row);
+                rows.push(row);
             }
         }
+        seen.free();
         Self::new(columns, rows)
     }
 
     /// Project a subset of columns by name (rejecting unknown or duplicate column names).
-    pub fn project<A: Allocator>(
+    pub fn project(
         &self,
         col_names: &[&str],
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Option<Self> {
-        let mut col_indices = UnmanagedVec::with_capacity_in(alloc, col_names.len());
-        for (pos, &name) in col_names.iter().enumerate() {
-            if col_names[..pos].contains(&name) {
-                col_indices.free(alloc);
-                return None;
-            }
-            let Some(idx) = self.col_index(name) else {
-                col_indices.free(alloc);
+    ) -> Option<Self> using alloc: Alloc<'_> {
+        let mut col_indices = CompactVec::with_capacity(col_names.len());
+        let mut remaining = BTreeMap::new();
+        for (idx, name) in self.columns.iter().enumerate().rev() {
+            let _ = remaining.insert(name.as_str(), idx);
+        }
+        for &name in col_names {
+            let Some(idx) = remaining.remove(name) else {
+                remaining.free();
+                col_indices.free();
                 return None;
             };
-            col_indices.push(alloc, idx);
+            col_indices.push(idx);
         }
-        let mut columns = UnmanagedVec::with_capacity_in(alloc, col_names.len());
+        remaining.free();
+        let mut columns = CompactVec::with_capacity(col_names.len());
         for &name in col_names {
-            columns.push(alloc, UnmanagedString::from_str_in(alloc, name));
+            columns.push(CompactString::from_str(name));
         }
-        let mut rows = UnmanagedVec::with_capacity_in(alloc, self.rows.len());
+        let mut rows = CompactVec::with_capacity(self.rows.len());
         for r in self.rows.iter() {
-            let mut row = UnmanagedVec::with_capacity_in(alloc, col_indices.len());
+            let mut row = CompactVec::with_capacity(col_indices.len());
             for &idx in col_indices.iter() {
                 let cell = match r.as_slice().get(idx) {
-                    Some(c) => c.clone_in(alloc),
+                    Some(c) => c.clone_in(),
                     None => CellValue::Null,
                 };
-                row.push(alloc, cell);
+                row.push(cell);
             }
-            rows.push(alloc, row);
+            rows.push(row);
         }
-        col_indices.free(alloc);
+        col_indices.free();
         Some(Self::new(columns, rows))
     }
 
     /// Equi-join `self` with `other` on `self[left_col] == other[right_col]` (full relational join!).
-    pub fn equi_join<A: Allocator>(
+    pub fn equi_join(
         &self,
-        other: &TableValue<'id>,
+        other: &TableValue,
         left_col: &str,
         right_col: &str,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Option<Self> {
+    ) -> Option<Self> using alloc: Alloc<'_> {
         let l_idx = self.col_index(left_col)?;
         let r_idx = other.col_index(right_col)?;
 
-        let mut columns = UnmanagedVec::with_capacity_in(alloc, self.columns.len() + other.columns.len());
+        let mut columns = CompactVec::with_capacity(self.columns.len() + other.columns.len());
+        let mut names = BTreeSet::new();
         for c in self.columns.iter() {
-            columns.push(alloc, c.clone_in(alloc));
+            names.insert(c.as_str());
+            columns.push(CompactString::from_str(c.as_str()));
         }
+        // Give each right-hand column a stable slot so the name index borrows
+        // the final spelling and never takes ownership of a linear string.
+        let shared_key = left_col == right_col;
+        let right_count = other.columns.len() - usize::from(shared_key);
+        for _ in 0..right_count {
+            columns.push(CompactString::new());
+        }
+        let mut pending = &mut columns.as_mut_slice()[self.columns.len()..];
+        let mut next_suffix = BTreeMap::new();
         for (ri, c) in other.columns.iter().enumerate() {
-            if ri == r_idx && c.as_str() == left_col {
+            if ri == r_idx && shared_key {
                 continue;
             }
-            if columns.iter().any(|existing| existing.as_str() == c.as_str()) {
-                let mut candidate = UnmanagedString::from_str_in(alloc, "right_");
-                candidate.push_str(alloc, c.as_str());
-                let mut suffix = 2usize;
-                while columns.iter().any(|existing| existing.as_str() == candidate.as_str()) {
-                    candidate.free(alloc);
-                    candidate = UnmanagedString::from_str_in(alloc, "right_");
-                    candidate.push_str(alloc, c.as_str());
-                    candidate.push(alloc, '_');
-                    push_i64(&mut candidate, alloc, suffix as i64);
-                    suffix += 1;
+            let [candidate, rest @ ..] = pending else {
+                unreachable!("one slot per projected right-hand column");
+            };
+            pending = rest;
+            let name = c.as_str();
+            if names.insert(name) {
+                candidate.push_str(name);
+                continue;
+            }
+            candidate.push_str("right_");
+            candidate.push_str(name);
+            let prefix_len = candidate.len();
+            let mut suffix = next_suffix.get(name).copied().unwrap_or(1usize);
+            loop {
+                if suffix > 1 {
+                    candidate.truncate(prefix_len);
+                    candidate.push('_');
+                    push_i64(candidate, suffix as i64);
                 }
-                columns.push(alloc, candidate);
-            } else {
-                columns.push(alloc, c.clone_in(alloc));
+                suffix += 1;
+                if !names.contains(candidate.as_str()) {
+                    break;
+                }
+            }
+            let _ = next_suffix.insert(name, suffix);
+            names.insert(candidate.as_str());
+        }
+        next_suffix.free();
+        names.free();
+
+        // Sort borrowed keys with input positions so ties retain right-table order.
+        let mut right = CompactVec::with_capacity(other.rows.len());
+        for (idx, row) in other.rows.iter().enumerate() {
+            if let Some(key) = row.get(r_idx) {
+                right.push((key, idx));
             }
         }
-
-        let mut rows = UnmanagedVec::new();
+        right.as_mut_slice().sort_unstable();
+        let mut rows = CompactVec::new();
         for lr in self.rows.iter() {
             let Some(lk) = lr.as_slice().get(l_idx) else { continue };
-            for rr in other.rows.iter() {
-                let Some(rk) = rr.as_slice().get(r_idx) else { continue };
+            let start = right.partition_point(|(key, _)| *key < lk);
+            for &(rk, idx) in &right.as_slice()[start..] {
                 if lk != rk {
-                    continue;
+                    break;
                 }
-                let mut joined = UnmanagedVec::with_capacity_in(alloc, columns.len());
+                let rr = &other.rows[idx];
+                let mut joined = CompactVec::with_capacity(columns.len());
                 for cell in lr.iter() {
-                    joined.push(alloc, cell.clone_in(alloc));
+                    joined.push(cell.clone_in());
                 }
                 for (ri, cell) in rr.iter().enumerate() {
-                    if ri == r_idx && other.columns[ri].as_str() == left_col {
+                    if ri == r_idx && shared_key {
                         continue;
                     }
-                    joined.push(alloc, cell.clone_in(alloc));
+                    joined.push(cell.clone_in());
                 }
-                rows.push(alloc, joined);
+                rows.push(joined);
             }
         }
+        right.free();
         Some(Self::new(columns, rows))
     }
 
     /// Convert to `blaze_data::Value::List` of row maps (preserving column order via `blaze-tab`).
     pub fn to_data_value<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let mut list = Vec::with_capacity_in(self.rows.len(), alloc.clone());
+        let mut list = DataVec::with_capacity_in(self.rows.len(), alloc.clone());
         for r in self.rows.iter() {
             let mut map = Map::with_capacity_in(self.columns.len(), alloc.clone());
             for (c, cell) in self.columns.iter().zip(r.iter()) {
                 map.insert(
-                    String::from_str_in(c.as_str(), alloc.clone()),
+                    DataString::from_str_in(c.as_str(), alloc.clone()),
                     cell.to_data_value(alloc.clone()),
                 );
             }
@@ -1605,177 +1567,169 @@ impl<'id> TableValue<'id> {
 
     /// Render this table in token-efficient `blaze-tab` format (columnar header once + compact
     /// rows, ZERO ANSI codes, ZERO repeated-key JSON).
-    pub fn render_tab_in<A: Allocator + Clone>(
+    pub fn render_tab_in(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> UnmanagedString<'id> {
+    ) -> CompactString using alloc: Alloc<'_> {
         if self.rows.is_empty() {
-            let mut out = UnmanagedString::from_str_in(alloc, "[[");
+            let mut out = CompactString::from_str("[[");
             for (i, c) in self.columns.iter().enumerate() {
                 if i > 0 {
-                    out.push(alloc, ' ');
+                    out.push(' ');
                 }
                 let s = c.as_str();
                 let bare = !s.is_empty()
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
                 if bare {
-                    out.push_str(alloc, s);
+                    out.push_str(s);
                 } else {
-                    out.push(alloc, '"');
+                    out.push('"');
                     for ch in s.chars() {
                         match ch {
-                            '"' => out.push_str(alloc, "\\\""),
-                            '\\' => out.push_str(alloc, "\\\\"),
-                            '\n' => out.push_str(alloc, "\\n"),
-                            '\r' => out.push_str(alloc, "\\r"),
-                            '\t' => out.push_str(alloc, "\\t"),
-                            other => out.push(alloc, other),
+                            '"' => out.push_str("\\\""),
+                            '\\' => out.push_str("\\\\"),
+                            '\n' => out.push_str("\\n"),
+                            '\r' => out.push_str("\\r"),
+                            '\t' => out.push_str("\\t"),
+                            other => out.push(other),
                         }
                     }
-                    out.push(alloc, '"');
+                    out.push('"');
                 }
             }
-            out.push_str(alloc, "];]");
+            out.push_str("];]");
             return out;
         }
-        let raw_alloc = alloc.alloc().clone();
-        let val = self.to_data_value(raw_alloc.clone());
-        let erased = blaze_own::Erased::new(&raw_alloc);
-        let tab_alloc: Alloc<'_> = erased.handle();
+        let val = self.to_data_value(alloc);
         let opts = blaze_tab::WriteOptions {
             keys: blaze_tab::KeyOrder::Insertion,
             ..blaze_tab::WriteOptions::COMPACT
         };
-        match blaze_tab::write_with(&val, opts, tab_alloc) {
-            Ok(rendered) => UnmanagedString::from_str_in(alloc, rendered.as_str()),
-            Err(_) => self.render_tty_table_in(alloc),
+        match blaze_tab::write_with(&val, opts, alloc) {
+            Ok(rendered) => CompactString::from_str(rendered.as_str()),
+            Err(_) => self.render_tty_table_in(),
         }
     }
 
     /// Render a clean aligned human table over the exact same typed rows (for interactive TTY).
-    pub fn render_tty_table_in<A: Allocator>(
+    pub fn render_tty_table_in(
         &self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> UnmanagedString<'id> {
+    ) -> CompactString using alloc: Alloc<'_> {
         let ncols = self.columns.len();
         if ncols == 0 {
-            return UnmanagedString::from_str_in(alloc, "(empty table)");
+            return CompactString::from_str("(empty table)");
         }
-        let mut widths = UnmanagedVec::with_capacity_in(alloc, ncols);
+        let mut widths = CompactVec::with_capacity(ncols);
         for c in self.columns.iter() {
-            widths.push(alloc, c.as_str().chars().count());
+            widths.push(c.as_str().chars().count());
         }
-        let mut formatted_rows: UnmanagedVec<'id, UnmanagedVec<'id, UnmanagedString<'id>>> =
-            UnmanagedVec::with_capacity_in(alloc, self.rows.len());
+        let mut formatted_rows: CompactVec<CompactVec<CompactString>> =
+            CompactVec::with_capacity(self.rows.len());
         for r in self.rows.iter() {
-            let mut frow = UnmanagedVec::with_capacity_in(alloc, ncols);
+            let mut frow = CompactVec::with_capacity(ncols);
             for col in 0..ncols {
-                let mut s = UnmanagedString::new();
+                let mut s = CompactString::new();
                 if let Some(cell) = r.as_slice().get(col) {
-                    cell.format_plain_in(&mut s, alloc);
+                    cell.format_plain_in(&mut s);
                 }
                 let w = s.as_str().chars().count();
                 if w > widths[col] {
                     widths.as_mut_slice()[col] = w;
                 }
-                frow.push(alloc, s);
+                frow.push(s);
             }
-            formatted_rows.push(alloc, frow);
+            formatted_rows.push(frow);
         }
 
-        let mut out = UnmanagedString::new();
+        let mut out = CompactString::new();
         // Header row
         for (i, c) in self.columns.iter().enumerate() {
             if i > 0 {
-                out.push_str(alloc, "  ");
+                out.push_str("  ");
             }
-            out.push_str(alloc, c.as_str());
+            out.push_str(c.as_str());
             if i + 1 < ncols {
                 let pad = widths[i].saturating_sub(c.as_str().chars().count());
                 for _ in 0..pad {
-                    out.push(alloc, ' ');
+                    out.push(' ');
                 }
             }
         }
-        out.push(alloc, '\n');
+        out.push('\n');
         // Separator rule
         for (i, &w) in widths.iter().enumerate() {
             if i > 0 {
-                out.push_str(alloc, "  ");
+                out.push_str("  ");
             }
             for _ in 0..w {
-                out.push(alloc, '─');
+                out.push('─');
             }
         }
         // Data rows
         if formatted_rows.is_empty() {
-            out.push_str(alloc, "\n(0 rows)");
+            out.push_str("\n(0 rows)");
         } else {
             for r in formatted_rows.iter() {
-                out.push(alloc, '\n');
+                out.push('\n');
                 for (i, cell) in r.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(alloc, "  ");
+                        out.push_str("  ");
                     }
-                    out.push_str(alloc, cell.as_str());
+                    out.push_str(cell.as_str());
                     if i + 1 < ncols {
                         let pad = widths[i].saturating_sub(cell.as_str().chars().count());
                         for _ in 0..pad {
-                            out.push(alloc, ' ');
+                            out.push(' ');
                         }
                     }
                 }
             }
         }
 
-        for r in formatted_rows.as_mut_slice() {
-            while let Some(s) = r.pop() {
-                s.free(alloc);
-            }
+        while let Some(row) = formatted_rows.pop() {
+            row.drop_with_alloc_elems(alloc);
         }
-        formatted_rows.free_elements_with(alloc);
-        widths.free(alloc);
+        formatted_rows.free();
+        widths.free();
         out
     }
 
     /// Render in the requested [`OutputFormat`] (`Tab` for non-TTY/MCP, `Tty` for interactive TTY).
-    pub fn render_in<A: Allocator + Clone>(
+    pub fn render_in(
         &self,
         format: OutputFormat,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> UnmanagedString<'id> {
+    ) -> CompactString using alloc: Alloc<'_> {
         match format {
-            OutputFormat::Tab => self.render_tab_in(alloc),
+            OutputFormat::Tab => self.render_tab_in(),
             OutputFormat::Tty => match &self.tty_view {
-                Some(view) => view.clone_in(alloc),
-                None => self.render_tty_table_in(alloc),
+                Some(view) => CompactString::from_str(view.as_str()),
+                None => self.render_tty_table_in(),
             },
         }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.columns.free_elements_with(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.columns.drop_with_alloc_elems(alloc);
         let mut rows = self.rows;
         while let Some(row) = rows.pop() {
-            row.free_elements_with(alloc);
+            row.drop_with_alloc_elems(alloc);
         }
-        rows.free(alloc);
+        rows.free();
         self.tty_view.drop_with(alloc);
-        self.plan_steps.free_elements_with(alloc);
+        self.plan_steps.drop_with_alloc_elems(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for TableValue<'id> {
+impl<'a> DropWith<Alloc<'a>> for TableValue {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }
 
-impl fmt::Debug for TableValue<'_> {
+impl fmt::Debug for TableValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableValue")
             .field("cols", &self.columns.len())
@@ -1848,14 +1802,13 @@ pub fn parse_workspace_edition(root_toml: &str) -> &str {
 
 /// Pure sans-IO parser turning one crate's `Cargo.toml` (+ optional `has_src_lib` / `has_src_main`
 /// hints from the filesystem) into a [`CrateRecord`].
-pub fn parse_cargo_toml_crate_record<'id, A: Allocator>(
+pub fn parse_cargo_toml_crate_record(
     dir: &str,
     toml: &str,
     workspace_edition: &str,
     has_src_lib: bool,
     has_src_main: bool,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Option<CrateRecord<'id>> {
+) -> Option<CrateRecord> using alloc: Alloc<'_> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {
         Other,
@@ -1871,7 +1824,8 @@ pub fn parse_cargo_toml_crate_record<'id, A: Allocator>(
     let mut is_proc_macro = false;
     let mut has_lib = has_src_lib;
     let mut has_bin = has_src_main;
-    let mut deps: UnmanagedVec<'id, UnmanagedString<'id>> = UnmanagedVec::new();
+    let mut deps: CompactVec<CompactString> = CompactVec::new();
+    let mut seen = BTreeSet::new();
     let mut subtable_default: Option<&str> = None;
     let mut subtable_renamed = false;
 
@@ -1885,7 +1839,7 @@ pub fn parse_cargo_toml_crate_record<'id, A: Allocator>(
                 && !subtable_renamed
                 && let Some(dep_name) = subtable_default.take()
             {
-                push_unique_ustr(&mut deps, dep_name, alloc);
+                push_unique_ustr(&mut deps, &mut seen, dep_name);
             }
             subtable_default = None;
             subtable_renamed = false;
@@ -1944,14 +1898,14 @@ pub fn parse_cargo_toml_crate_record<'id, A: Allocator>(
                 let dep_key = key.split('.').next().unwrap_or(key).trim().trim_matches('"');
                 if !dep_key.is_empty() {
                     let actual = extract_inline_package_rename(val).unwrap_or(dep_key);
-                    push_unique_ustr(&mut deps, actual, alloc);
+                    push_unique_ustr(&mut deps, &mut seen, actual);
                 }
             }
             Section::DepSubtable => {
                 if key == "package"
                     && let Some(actual) = parse_toml_string(val)
                 {
-                    push_unique_ustr(&mut deps, actual, alloc);
+                    push_unique_ustr(&mut deps, &mut seen, actual);
                     subtable_renamed = true;
                 }
             }
@@ -1963,18 +1917,19 @@ pub fn parse_cargo_toml_crate_record<'id, A: Allocator>(
         && !subtable_renamed
         && let Some(dep_name) = subtable_default
     {
-        push_unique_ustr(&mut deps, dep_name, alloc);
+        push_unique_ustr(&mut deps, &mut seen, dep_name);
     }
 
+    seen.free();
     let Some(pkg_name) = name else {
-        deps.free_elements_with(alloc);
+        deps.drop_with_alloc_elems(alloc);
         return None;
     };
 
     Some(CrateRecord {
-        name: UnmanagedString::from_str_in(alloc, pkg_name),
-        path: UnmanagedString::from_str_in(alloc, dir),
-        edition: UnmanagedString::from_str_in(alloc, edition),
+        name: CompactString::from_str(pkg_name),
+        path: CompactString::from_str(dir),
+        edition: CompactString::from_str(edition),
         is_proc_macro,
         has_bin,
         has_lib,
@@ -1982,13 +1937,13 @@ pub fn parse_cargo_toml_crate_record<'id, A: Allocator>(
     })
 }
 
-fn push_unique_ustr<'id, A: Allocator>(
-    out: &mut UnmanagedVec<'id, UnmanagedString<'id>>,
-    name: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) {
-    if !out.iter().any(|s| s.as_str() == name) {
-        out.push(alloc, UnmanagedString::from_str_in(alloc, name));
+fn push_unique_ustr<'a>(
+    out: &mut CompactVec<CompactString>,
+    seen: &mut BTreeSet<&'a str>,
+    name: &'a str,
+) using alloc: Alloc<'_> {
+    if seen.insert(name) {
+        out.push(CompactString::from_str(name));
     }
 }
 
@@ -2065,13 +2020,12 @@ fn extract_inline_package_rename(val: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-pub(crate) fn push_i64<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+pub(crate) fn push_i64(
+    out: &mut CompactString,
     val: i64,
-) {
+) using alloc: Alloc<'_> {
     if val < 0 {
-        out.push(alloc, '-');
+        out.push('-');
     }
     let mut n = val.unsigned_abs();
     let mut buf = [0u8; 24];
@@ -2085,7 +2039,7 @@ pub(crate) fn push_i64<'id, A: Allocator>(
         }
     }
     if let Ok(s) = core::str::from_utf8(&buf[i..]) {
-        out.push_str(alloc, s);
+        out.push_str(s);
     }
 }
 
@@ -2118,55 +2072,28 @@ pub(crate) fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
     }
 }
 
-fn push_indent<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
+fn push_indent(
+    out: &mut CompactString,
     depth: usize,
-    alloc: &BrandedAlloc<'id, A>,
-) {
+) using alloc: Alloc<'_> {
     for _ in 0..depth {
-        out.push_str(alloc, "  ");
+        out.push_str("  ");
     }
 }
 
-struct StackFmt {
-    buf: [u8; 64],
-    len: usize,
-}
-
-impl StackFmt {
-    const fn new() -> Self {
-        Self { buf: [0u8; 64], len: 0 }
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl fmt::Write for StackFmt {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let bytes = s.as_bytes();
-        let avail = self.buf.len().saturating_sub(self.len);
-        let take = bytes.len().min(avail);
-        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
-        self.len += take;
-        Ok(())
-    }
-}
-
-pub(crate) fn push_f64<'id, A: Allocator>(
-    out: &mut UnmanagedString<'id>,
-    alloc: &BrandedAlloc<'id, A>,
+pub(crate) fn push_f64(
+    out: &mut CompactString,
     val: f64,
-) {
+) using alloc: Alloc<'_> {
     use fmt::Write as _;
-    let mut sb = StackFmt::new();
+    // A sign, up to 309 integer digits, a decimal point and two fractional digits.
+    let mut sb = FixedString::<313>::new();
     let v = if val.is_finite() {
         if val == 0.0 { 0.0 } else { val }
     } else {
         0.0
     };
-    let _ = write!(&mut sb, "{v:.2}");
+    write!(&mut sb, "{v:.2}").expect("finite f64 with two decimal places fits in 313 bytes");
     let text = sb.as_str();
     let trimmed = if text.ends_with(".00") {
         &text[..text.len() - 3]
@@ -2175,5 +2102,5 @@ pub(crate) fn push_f64<'id, A: Allocator>(
     } else {
         text
     };
-    out.push_str(alloc, trimmed);
+    out.push_str(trimmed);
 }

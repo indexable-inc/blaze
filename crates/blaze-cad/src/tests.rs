@@ -2512,21 +2512,20 @@ fn lint_model_clean_and_all_five_planted_controls() {
 #[test]
 fn model_tx_checkpoint_rollback_and_undo() {
     let alloc = heap();
-    blaze_own::with_brand(|brand| {
-        let ba = blaze_own::BrandedAlloc::new(alloc, brand);
+    with alloc = alloc {
         let mut model = Model::new(ModelOpts { alloc, .. });
         let mut tx = ModelTx::new(16);
 
         let s1 = model.graph().cuboid(BoxOpts { size: mm3(20.0, 20.0, 10.0), round: Length::mm(1.0), .. }).unwrap();
         let (id1, _) = model.add(PartOpts { solid: s1, name: "a" }).unwrap();
-        let cp0 = tx.checkpoint(&model, &ba).unwrap();
+        let cp0 = tx.checkpoint(&model).unwrap();
         assert_eq!(tx.depth(), 1);
         assert_eq!(tx.snapshot_parts(cp0).unwrap().len(), 1);
 
         let s2 = model.graph().sphere(SphereOpts { radius: Length::mm(6.0), .. }).unwrap();
         model.add(PartOpts { solid: s2, name: "b" }).unwrap();
         model.move_part(id1, Placement::shift(Length::mm(15.0), Length::ZERO, Length::ZERO)).unwrap();
-        let cp1 = tx.checkpoint(&model, &ba).unwrap();
+        let cp1 = tx.checkpoint(&model).unwrap();
         assert_eq!(tx.depth(), 2);
 
         let s3 = model.graph().cylinder(CylinderOpts { radius: Length::mm(4.0), height: Length::mm(8.0), .. }).unwrap();
@@ -2562,6 +2561,6 @@ fn model_tx_checkpoint_rollback_and_undo() {
         // Undo pops `cp0`; subsequent undo returns `false`.
         assert!(tx.undo(&mut model).unwrap());
         assert!(!tx.undo(&mut model).unwrap());
-        tx.free(&ba);
-    });
+        tx.free();
+    }
 }

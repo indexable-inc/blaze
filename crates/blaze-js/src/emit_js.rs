@@ -15,7 +15,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, LinearGuard};
 use blaze_text::{Put, Writes};
 use parser::SyntaxKind;
 
@@ -24,7 +25,7 @@ use crate::cst::{Cst, NodeId};
 use crate::types::{
     BoundedSink, last_path_segment, seg_ident_name, write_js_ident, write_js_string_escaped,
 };
-use crate::{EdgeBindingKind, JsCompileLimits, JsEmitError};
+use crate::{EdgeBindingKind, JsCompileLimits, JsEmitError, TextSink, scoped};
 
 /// Tree-shaken bitset of 1-line runtime helpers emitted only when referenced.
 #[derive(Clone, Copy, Default, Debug)]
@@ -63,84 +64,65 @@ enum Target<'a> {
 }
 
 /// Per-function lowering context (capabilities, return wrapper, temp counter).
-struct FnCtx<'a, 'src, 'alloc> {
-    cst: &'a Cst<'src, 'alloc>,
-    module: &'a ModuleInfo<'src, 'alloc>,
+struct FnCtx<'a, 'src> {
+    cst: &'a Cst<'src>,
+    module: &'a ModuleInfo<'src>,
     limits: JsCompileLimits,
-    alloc: Alloc<'alloc>,
     helpers: &'a mut HelperFlags,
     has_env: bool,
     ret_wrapper: ReturnWrapper,
-    current_fn: Option<&'a FnInfo<'src, 'alloc>>,
+    current_fn: Option<&'a FnInfo<'src>>,
     temp_counter: u32,
 }
 
-impl<'a, 'src, 'alloc> FnCtx<'a, 'src, 'alloc> {
-    fn next_temp(&mut self, prefix: &str) -> AString<'alloc> {
+impl<'a, 'src> FnCtx<'a, 'src> {
+    fn next_temp(&mut self, prefix: &str) -> String using alloc: Alloc<'_> {
         let id = self.temp_counter;
         self.temp_counter = self.temp_counter.saturating_add(1);
-        let mut s = AString::new_in(self.alloc);
+        let mut s = scoped(String::new());
         s.push_str(prefix);
-        let _ = Writes::int(&mut s, id);
-        s
+        let _ = Writes::int(&mut TextSink(&mut s, alloc), id);
+        LinearGuard::dismiss(s)
     }
 
     fn is_request_param(&self, ident: &str) -> bool {
-        if let Some(f) = self.current_fn {
-            for p in f.params.as_slice() {
-                if p.name == ident {
-                    let t = p.rust_type.trim_start_matches('&').trim();
-                    if t == "Request" || t.ends_with("::Request") {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        self.current_fn.is_some_and(|f| f.requests.contains(ident))
     }
 
     fn using_binding_kind(&self, ident: &str) -> Option<EdgeBindingKind> {
-        if let Some(f) = self.current_fn {
-            for u in f.using_params.as_slice() {
-                if u.name == ident {
-                    return Some(u.kind);
-                }
-            }
-        }
-        None
+        self.current_fn.and_then(|f| f.bindings.get(ident).copied())
     }
 }
 
-pub(crate) fn emit_js<'src, 'alloc>(
-    cst: &Cst<'src, 'alloc>,
-    module: &ModuleInfo<'src, 'alloc>,
+pub(crate) fn emit_js<'src>(
+    cst: &Cst<'src>,
+    module: &ModuleInfo<'src>,
     limits: JsCompileLimits,
-    alloc: Alloc<'alloc>,
-) -> Result<AString<'alloc>, JsEmitError> {
+) -> Result<String, JsEmitError> using alloc: Alloc<'_> {
     let mut helpers = HelperFlags::default();
-    let mut body = AString::new_in(alloc);
+    let mut body = scoped(String::new());
 
     // 1. Emit top-level `const` declarations.
     for c in module.consts.as_slice() {
-        let mut prelude = AString::new_in(alloc);
+        let mut prelude = scoped(String::new());
         let mut ctx = FnCtx {
             cst,
             module,
             limits,
-            alloc,
             helpers: &mut helpers,
             has_env: false,
             ret_wrapper: ReturnWrapper::Plain,
             current_fn: None,
             temp_counter: 0,
         };
-        let mut val_buf = AString::new_in(alloc);
+        let mut val_buf = scoped(String::new());
         if let Some(expr) = c.value_expr {
             emit_expr(&mut ctx, expr, &mut val_buf, &mut prelude, 0, 0)?;
         } else {
             val_buf.push_str("undefined");
         }
-        let mut sink = BoundedSink::new(&mut body, limits.max_output_bytes);
+        let mut writer = TextSink(&mut body, alloc);
+        let mut sink = BoundedSink::new(&mut writer, limits.max_output_bytes);
         if !prelude.is_empty() {
             sink.put_str(prelude.as_str());
         }
@@ -164,7 +146,6 @@ pub(crate) fn emit_js<'src, 'alloc>(
             cst,
             module,
             limits,
-            alloc,
             helpers: &mut helpers,
             has_env: !f.using_params.is_empty(),
             ret_wrapper: f.ret_wrapper,
@@ -183,7 +164,6 @@ pub(crate) fn emit_js<'src, 'alloc>(
             cst,
             module,
             limits,
-            alloc,
             helpers: &mut helpers,
             has_env: !f.using_params.is_empty(),
             ret_wrapper: f.ret_wrapper,
@@ -194,8 +174,9 @@ pub(crate) fn emit_js<'src, 'alloc>(
     }
 
     // Assemble final output: header + tree-shaken helpers + body.
-    let mut final_js = AString::new_in(alloc);
-    let mut out = BoundedSink::new(&mut final_js, limits.max_output_bytes);
+    let mut final_js = scoped(String::new());
+    let mut writer = TextSink(&mut final_js, alloc);
+    let mut out = BoundedSink::new(&mut writer, limits.max_output_bytes);
     out.put_str("// Generated by blaze-js (deterministic ES2024)\n");
     if helpers.any() {
         out.put_byte(b'\n');
@@ -206,7 +187,7 @@ pub(crate) fn emit_js<'src, 'alloc>(
         out.put_str(body.as_str());
     }
     out.check()?;
-    Ok(final_js)
+    Ok(LinearGuard::dismiss(final_js))
 }
 
 fn emit_helpers<P: Put + ?Sized>(out: &mut P, h: HelperFlags) {
@@ -252,11 +233,11 @@ fn emit_helpers<P: Put + ?Sized>(out: &mut P, h: HelperFlags) {
     }
 }
 
-fn emit_fn_decl<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
-    f: &FnInfo<'src, 'alloc>,
-    out: &mut AString<'alloc>,
-) -> Result<(), JsEmitError> {
+fn emit_fn_decl<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
+    f: &FnInfo<'src>,
+    out: &mut String,
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     if f.is_pub {
         out.push_str("export ");
     }
@@ -264,7 +245,7 @@ fn emit_fn_decl<'src, 'alloc>(
         out.push_str("async ");
     }
     out.push_str("function ");
-    write_js_ident(out, f.name);
+    write_js_ident(&mut TextSink(out, alloc), f.name);
     out.push_str("(");
     let mut first = true;
     for p in f.params.as_slice() {
@@ -272,7 +253,7 @@ fn emit_fn_decl<'src, 'alloc>(
             out.push_str(", ");
         }
         first = false;
-        write_js_ident(out, p.name);
+        write_js_ident(&mut TextSink(out, alloc), p.name);
     }
     if !f.using_params.is_empty() {
         if !first {
@@ -299,18 +280,18 @@ fn emit_fn_decl<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_worker_fetch<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
-    f: &FnInfo<'src, 'alloc>,
-    out: &mut AString<'alloc>,
-) -> Result<(), JsEmitError> {
+fn emit_worker_fetch<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
+    f: &FnInfo<'src>,
+    out: &mut String,
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let req_name = f.params.first().map(|p| p.name).unwrap_or("req");
     out.push_str("export default {\n  ");
     if f.is_async {
         out.push_str("async ");
     }
     out.push_str("fetch(");
-    write_js_ident(out, req_name);
+    write_js_ident(&mut TextSink(out, alloc), req_name);
     out.push_str(", env, ctx) {\n");
     emit_using_destructure(f, out, 2);
     if let Some(body) = f.body {
@@ -325,11 +306,11 @@ fn emit_worker_fetch<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_using_destructure<'src, 'alloc>(
-    f: &FnInfo<'src, 'alloc>,
-    out: &mut AString<'alloc>,
+fn emit_using_destructure<'src>(
+    f: &FnInfo<'src>,
+    out: &mut String,
     indent: usize,
-) {
+) using alloc: Alloc<'_> {
     if f.using_params.is_empty() {
         return;
     }
@@ -341,19 +322,19 @@ fn emit_using_destructure<'src, 'alloc>(
             out.push_str(", ");
         }
         first = false;
-        write_js_ident(out, u.name);
+        write_js_ident(&mut TextSink(out, alloc), u.name);
     }
     out.push_str(" } = env;\n");
 }
 
-fn emit_block_contents<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_block_contents<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     block: NodeId,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
     target: Target<'_>,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     if depth > ctx.limits.max_depth {
         return Err(JsEmitError::DepthExceeded {
             depth,
@@ -365,7 +346,7 @@ fn emit_block_contents<'src, 'alloc>(
     };
 
     // Collect statements and optional tail expression.
-    let mut items = AVec::new_in(ctx.alloc);
+    let mut items = scoped(Vec::new());
     for child in ctx.cst.children(stmt_list) {
         let kind = ctx.cst.kind(child);
         if matches!(kind, SyntaxKind::L_CURLY | SyntaxKind::R_CURLY) {
@@ -416,8 +397,8 @@ fn emit_block_contents<'src, 'alloc>(
                             break;
                         }
                     }
-                    let mut prelude = AString::new_in(ctx.alloc);
-                    let mut val_buf = AString::new_in(ctx.alloc);
+                    let mut prelude = scoped(String::new());
+                    let mut val_buf = scoped(String::new());
                     if let Some(e) = val_expr {
                         emit_expr(ctx, e, &mut val_buf, &mut prelude, indent, depth + 1)?;
                     } else {
@@ -426,7 +407,7 @@ fn emit_block_contents<'src, 'alloc>(
                     out.push_str(prelude.as_str());
                     push_indent(out, indent);
                     out.push_str("const ");
-                    write_js_ident(out, ctx.cst.trimmed_text(name_node));
+                    write_js_ident(&mut TextSink(out, alloc), ctx.cst.trimmed_text(name_node));
                     out.push_str(" = ");
                     out.push_str(val_buf.as_str());
                     out.push_str(";\n");
@@ -443,13 +424,13 @@ fn emit_block_contents<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_let_stmt<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_let_stmt<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     stmt: NodeId,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut pat = None;
     let mut init = None;
     let mut let_else = None;
@@ -481,12 +462,12 @@ fn emit_let_stmt<'src, 'alloc>(
         let Some(init_expr) = init else {
             return Ok(());
         };
-        let mut prelude = AString::new_in(ctx.alloc);
-        let mut init_buf = AString::new_in(ctx.alloc);
+        let mut prelude = scoped(String::new());
+        let mut init_buf = scoped(String::new());
         emit_expr(ctx, init_expr, &mut init_buf, &mut prelude, indent, depth + 1)?;
         out.push_str(prelude.as_str());
 
-        let tmp = ctx.next_temp("__letelse_");
+        let tmp = scoped(ctx.next_temp("__letelse_"));
         push_indent(out, indent);
         out.push_str("const ");
         out.push_str(tmp.as_str());
@@ -494,8 +475,8 @@ fn emit_let_stmt<'src, 'alloc>(
         out.push_str(init_buf.as_str());
         out.push_str(";\n");
 
-        let mut cond = AString::new_in(ctx.alloc);
-        let mut binds = AString::new_in(ctx.alloc);
+        let mut cond = scoped(String::new());
+        let mut binds = scoped(String::new());
         emit_pattern_match_check(ctx, pat_node, tmp.as_str(), &mut cond, &mut binds, indent)?;
 
         push_indent(out, indent);
@@ -519,8 +500,8 @@ fn emit_let_stmt<'src, 'alloc>(
             && matches!(init_kind, SyntaxKind::MATCH_EXPR | SyntaxKind::IF_EXPR)
         {
             if let Some(ident) = ident_pat_name(ctx.cst, pat_node) {
-                let mut js_name = AString::new_in(ctx.alloc);
-                write_js_ident(&mut js_name, ident);
+                let mut js_name = scoped(String::new());
+                write_js_ident(&mut TextSink(&mut js_name, alloc), ident);
                 push_indent(out, indent);
                 out.push_str("let ");
                 out.push_str(js_name.as_str());
@@ -539,8 +520,8 @@ fn emit_let_stmt<'src, 'alloc>(
     }
 
     let is_mut = pat_has_mut(ctx.cst, pat_node);
-    let mut prelude = AString::new_in(ctx.alloc);
-    let mut init_buf = AString::new_in(ctx.alloc);
+    let mut prelude = scoped(String::new());
+    let mut init_buf = scoped(String::new());
     if let Some(init_expr) = init {
         emit_expr(ctx, init_expr, &mut init_buf, &mut prelude, indent, depth + 1)?;
     }
@@ -565,14 +546,14 @@ fn emit_let_stmt<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_expr_into_target<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_expr_into_target<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
     target: Target<'_>,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     if depth > ctx.limits.max_depth {
         return Err(JsEmitError::DepthExceeded {
             depth,
@@ -601,8 +582,8 @@ fn emit_expr_into_target<'src, 'alloc>(
                     emit_expr_into_target(ctx, e, out, indent, Target::Return, depth + 1)?;
                     return Ok(());
                 }
-                let mut prelude = AString::new_in(ctx.alloc);
-                let mut buf = AString::new_in(ctx.alloc);
+                let mut prelude = scoped(String::new());
+                let mut buf = scoped(String::new());
                 emit_expr(ctx, e, &mut buf, &mut prelude, indent, depth + 1)?;
                 out.push_str(prelude.as_str());
                 push_indent(out, indent);
@@ -646,8 +627,8 @@ fn emit_expr_into_target<'src, 'alloc>(
         _ => {}
     }
 
-    let mut prelude = AString::new_in(ctx.alloc);
-    let mut buf = AString::new_in(ctx.alloc);
+    let mut prelude = scoped(String::new());
+    let mut buf = scoped(String::new());
     emit_expr(ctx, expr, &mut buf, &mut prelude, indent, depth + 1)?;
     out.push_str(prelude.as_str());
 
@@ -672,14 +653,14 @@ fn emit_expr_into_target<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_if_stmt<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_if_stmt<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     if_node: NodeId,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
     target: Target<'_>,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut cond_node = None;
     let mut then_blk = None;
     let mut else_branch = None;
@@ -727,12 +708,12 @@ fn emit_if_stmt<'src, 'alloc>(
             }
         }
         if let (Some(pat_node), Some(rhs_expr)) = (pat, rhs) {
-            let mut prelude = AString::new_in(ctx.alloc);
-            let mut rhs_buf = AString::new_in(ctx.alloc);
+            let mut prelude = scoped(String::new());
+            let mut rhs_buf = scoped(String::new());
             emit_expr(ctx, rhs_expr, &mut rhs_buf, &mut prelude, indent, depth + 1)?;
             out.push_str(prelude.as_str());
 
-            let tmp = ctx.next_temp("__iflet_");
+            let tmp = scoped(ctx.next_temp("__iflet_"));
             push_indent(out, indent);
             out.push_str("const ");
             out.push_str(tmp.as_str());
@@ -740,8 +721,8 @@ fn emit_if_stmt<'src, 'alloc>(
             out.push_str(rhs_buf.as_str());
             out.push_str(";\n");
 
-            let mut check = AString::new_in(ctx.alloc);
-            let mut binds = AString::new_in(ctx.alloc);
+            let mut check = scoped(String::new());
+            let mut binds = scoped(String::new());
             emit_pattern_match_check(
                 ctx,
                 pat_node,
@@ -774,8 +755,8 @@ fn emit_if_stmt<'src, 'alloc>(
         }
     }
 
-    let mut prelude = AString::new_in(ctx.alloc);
-    let mut cond_buf = AString::new_in(ctx.alloc);
+    let mut prelude = scoped(String::new());
+    let mut cond_buf = scoped(String::new());
     emit_expr(ctx, cond, &mut cond_buf, &mut prelude, indent, depth + 1)?;
     out.push_str(prelude.as_str());
 
@@ -790,7 +771,7 @@ fn emit_if_stmt<'src, 'alloc>(
         if ctx.cst.kind(eb) == SyntaxKind::IF_EXPR && !if_is_let(ctx.cst, eb) {
             push_indent(out, indent);
             out.push_str("} else ");
-            let mut else_if_buf = AString::new_in(ctx.alloc);
+            let mut else_if_buf = scoped(String::new());
             emit_if_stmt(ctx, eb, &mut else_if_buf, indent, target, depth + 1)?;
             out.push_str(else_if_buf.as_str().trim_start());
             return Ok(());
@@ -808,7 +789,7 @@ fn emit_if_stmt<'src, 'alloc>(
     Ok(())
 }
 
-fn if_is_let(cst: &Cst<'_, '_>, if_node: NodeId) -> bool {
+fn if_is_let(cst: &Cst<'_>, if_node: NodeId) -> bool {
     for child in cst.children(if_node) {
         let kind = cst.kind(child);
         if kind == SyntaxKind::IF_KW {
@@ -827,14 +808,14 @@ fn target_copy<'a>(t: &'a Target<'a>) -> Target<'a> {
     }
 }
 
-fn emit_match_stmt<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_match_stmt<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     match_node: NodeId,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
     target: Target<'_>,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut scrutinee = None;
     let mut arm_list = None;
     for child in ctx.cst.children(match_node) {
@@ -852,12 +833,12 @@ fn emit_match_stmt<'src, 'alloc>(
         return Ok(());
     };
 
-    let mut prelude = AString::new_in(ctx.alloc);
-    let mut scrut_buf = AString::new_in(ctx.alloc);
+    let mut prelude = scoped(String::new());
+    let mut scrut_buf = scoped(String::new());
     emit_expr(ctx, scrut_expr, &mut scrut_buf, &mut prelude, indent, depth + 1)?;
     out.push_str(prelude.as_str());
 
-    let tmp = ctx.next_temp("__match_");
+    let tmp = scoped(ctx.next_temp("__match_"));
     push_indent(out, indent);
     out.push_str("const ");
     out.push_str(tmp.as_str());
@@ -865,7 +846,7 @@ fn emit_match_stmt<'src, 'alloc>(
     out.push_str(scrut_buf.as_str());
     out.push_str(";\n");
 
-    let mut arms = AVec::new_in(ctx.alloc);
+    let mut arms = scoped(Vec::new());
     for child in ctx.cst.children(arms_node) {
         if ctx.cst.kind(child) == SyntaxKind::MATCH_ARM {
             arms.push(child);
@@ -896,7 +877,7 @@ fn emit_match_stmt<'src, 'alloc>(
                     if let Some(ident) = ident_pat_name(ctx.cst, pat) {
                         push_indent(out, indent + 2);
                         out.push_str("const ");
-                        write_js_ident(out, ident);
+                        write_js_ident(&mut TextSink(out, alloc), ident);
                         out.push_str(" = ");
                         out.push_str(tmp.as_str());
                         out.push_str(";\n");
@@ -948,14 +929,14 @@ fn emit_match_stmt<'src, 'alloc>(
                     if let Some(ident) = ident_pat_name(ctx.cst, pat) {
                         push_indent(out, indent + 2);
                         out.push_str("const ");
-                        write_js_ident(out, ident);
+                        write_js_ident(&mut TextSink(out, alloc), ident);
                         out.push_str(" = ");
                         out.push_str(tmp.as_str());
                         out.push_str(";\n");
                     }
                 }
             } else if ctx.cst.kind(pat) == SyntaxKind::OR_PAT {
-                let mut sub_pats = AVec::new_in(ctx.alloc);
+                let mut sub_pats = scoped(Vec::new());
                 for c in ctx.cst.children(pat) {
                     if is_pat_node(ctx.cst.kind(c)) {
                         sub_pats.push(c);
@@ -1007,14 +988,14 @@ fn emit_match_stmt<'src, 'alloc>(
         };
         let is_unconditional_wildcard = guard.is_none() && is_wildcard_or_catchall_pat(ctx, pat);
 
-        let mut cond = AString::new_in(ctx.alloc);
-        let mut binds = AString::new_in(ctx.alloc);
+        let mut cond = scoped(String::new());
+        let mut binds = scoped(String::new());
         emit_pattern_match_check(ctx, pat, tmp.as_str(), &mut cond, &mut binds, indent + 1)?;
 
         if let Some(g_node) = guard {
             if let Some(g_expr) = first_expr_child(ctx.cst, g_node) {
-                let mut g_pre = AString::new_in(ctx.alloc);
-                let mut g_buf = AString::new_in(ctx.alloc);
+                let mut g_pre = scoped(String::new());
+                let mut g_buf = scoped(String::new());
                 emit_expr(ctx, g_expr, &mut g_buf, &mut g_pre, indent, depth + 1)?;
                 if cond.as_str() == "true" {
                     cond.clear();
@@ -1060,7 +1041,7 @@ fn emit_match_stmt<'src, 'alloc>(
     Ok(())
 }
 
-fn split_match_arm(cst: &Cst<'_, '_>, arm: NodeId) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
+fn split_match_arm(cst: &Cst<'_>, arm: NodeId) -> (Option<NodeId>, Option<NodeId>, Option<NodeId>) {
     let mut pat = None;
     let mut guard = None;
     let mut expr = None;
@@ -1084,7 +1065,7 @@ fn split_match_arm(cst: &Cst<'_, '_>, arm: NodeId) -> (Option<NodeId>, Option<No
     (pat, guard, expr)
 }
 
-fn all_arms_switchable_tag(ctx: &FnCtx<'_, '_, '_>, arms: &[NodeId]) -> bool {
+fn all_arms_switchable_tag(ctx: &FnCtx<'_, '_>, arms: &[NodeId]) -> bool {
     let mut saw_variant = false;
     for &arm in arms {
         let (Some(pat), guard, _) = split_match_arm(ctx.cst, arm) else {
@@ -1105,7 +1086,7 @@ fn all_arms_switchable_tag(ctx: &FnCtx<'_, '_, '_>, arms: &[NodeId]) -> bool {
     saw_variant
 }
 
-fn all_arms_switchable_literal(ctx: &FnCtx<'_, '_, '_>, arms: &[NodeId]) -> bool {
+fn all_arms_switchable_literal(ctx: &FnCtx<'_, '_>, arms: &[NodeId]) -> bool {
     let mut saw_lit = false;
     for &arm in arms {
         let (Some(pat), guard, _) = split_match_arm(ctx.cst, arm) else {
@@ -1126,7 +1107,7 @@ fn all_arms_switchable_literal(ctx: &FnCtx<'_, '_, '_>, arms: &[NodeId]) -> bool
     saw_lit
 }
 
-fn is_literal_pat_or_or_lit(cst: &Cst<'_, '_>, pat: NodeId) -> bool {
+fn is_literal_pat_or_or_lit(cst: &Cst<'_>, pat: NodeId) -> bool {
     match cst.kind(pat) {
         SyntaxKind::LITERAL_PAT => true,
         SyntaxKind::OR_PAT => {
@@ -1145,7 +1126,7 @@ fn is_literal_pat_or_or_lit(cst: &Cst<'_, '_>, pat: NodeId) -> bool {
     }
 }
 
-fn is_wildcard_or_catchall_pat(ctx: &FnCtx<'_, '_, '_>, pat: NodeId) -> bool {
+fn is_wildcard_or_catchall_pat(ctx: &FnCtx<'_, '_>, pat: NodeId) -> bool {
     match ctx.cst.kind(pat) {
         SyntaxKind::WILDCARD_PAT => true,
         SyntaxKind::IDENT_PAT => {
@@ -1162,7 +1143,7 @@ fn is_wildcard_or_catchall_pat(ctx: &FnCtx<'_, '_, '_>, pat: NodeId) -> bool {
     }
 }
 
-fn extract_variant_tag<'src>(ctx: &FnCtx<'_, 'src, '_>, pat: NodeId) -> Option<&'src str> {
+fn extract_variant_tag<'src>(ctx: &FnCtx<'_, 'src>, pat: NodeId) -> Option<&'src str> {
     match ctx.cst.kind(pat) {
         SyntaxKind::TUPLE_STRUCT_PAT | SyntaxKind::RECORD_PAT => {
             let path = ctx.cst.child_of_kind(pat, SyntaxKind::PATH)?;
@@ -1192,17 +1173,17 @@ fn extract_variant_tag<'src>(ctx: &FnCtx<'_, 'src, '_>, pat: NodeId) -> Option<&
     }
 }
 
-fn emit_variant_bindings<'src, 'alloc>(
-    ctx: &FnCtx<'_, 'src, 'alloc>,
+fn emit_variant_bindings<'src>(
+    ctx: &FnCtx<'_, 'src>,
     pat: NodeId,
     scrut: &str,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
-) {
+) using alloc: Alloc<'_> {
     match ctx.cst.kind(pat) {
         SyntaxKind::TUPLE_STRUCT_PAT => {
             let tag = extract_variant_tag(ctx, pat).unwrap_or("");
-            let mut sub_pats = AVec::new_in(ctx.alloc);
+            let mut sub_pats = scoped(Vec::new());
             for child in ctx.cst.children(pat) {
                 let k = ctx.cst.kind(child);
                 if k != SyntaxKind::PATH && is_pat_node(k) {
@@ -1234,14 +1215,14 @@ fn emit_variant_bindings<'src, 'alloc>(
                     out.push_str(" = ");
                     out.push_str(scrut);
                     out.push_str("._");
-                    let _ = Writes::int(out, i);
+                    let _ = Writes::int(&mut TextSink(out, alloc), i);
                     out.push_str(";\n");
                 }
             }
         }
         SyntaxKind::RECORD_PAT => {
             if let Some(flist) = ctx.cst.child_of_kind(pat, SyntaxKind::RECORD_PAT_FIELD_LIST) {
-                let mut fields = AVec::new_in(ctx.alloc);
+                let mut fields = scoped(Vec::new());
                 for f in ctx.cst.children(flist) {
                     if ctx.cst.kind(f) == SyntaxKind::RECORD_PAT_FIELD {
                         fields.push(f);
@@ -1257,7 +1238,7 @@ fn emit_variant_bindings<'src, 'alloc>(
                         }
                         first = false;
                         if let Some(nr) = ctx.cst.child_of_kind(f, SyntaxKind::NAME_REF) {
-                            write_js_ident(out, ctx.cst.trimmed_text(nr));
+                            write_js_ident(&mut TextSink(out, alloc), ctx.cst.trimmed_text(nr));
                             if let Some(sub) = first_pat_child(ctx.cst, f) {
                                 out.push_str(": ");
                                 emit_binding_pattern(ctx.cst, sub, out);
@@ -1276,14 +1257,14 @@ fn emit_variant_bindings<'src, 'alloc>(
     }
 }
 
-fn emit_pattern_match_check<'src, 'alloc>(
-    ctx: &FnCtx<'_, 'src, 'alloc>,
+fn emit_pattern_match_check<'src>(
+    ctx: &FnCtx<'_, 'src>,
     pat: NodeId,
     scrut: &str,
-    cond_out: &mut AString<'alloc>,
-    binds_out: &mut AString<'alloc>,
+    cond_out: &mut String,
+    binds_out: &mut String,
     indent: usize,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     match ctx.cst.kind(pat) {
         SyntaxKind::WILDCARD_PAT => {
             cond_out.push_str("true");
@@ -1299,7 +1280,7 @@ fn emit_pattern_match_check<'src, 'alloc>(
                 if let Some(name) = ident_pat_name(ctx.cst, pat) {
                     push_indent(binds_out, indent);
                     binds_out.push_str("const ");
-                    write_js_ident(binds_out, name);
+                    write_js_ident(&mut TextSink(binds_out, alloc), name);
                     binds_out.push_str(" = ");
                     binds_out.push_str(scrut);
                     binds_out.push_str(";\n");
@@ -1319,8 +1300,8 @@ fn emit_pattern_match_check<'src, 'alloc>(
                         cond_out.push_str(" || ");
                     }
                     first = false;
-                    let mut sub_cond = AString::new_in(ctx.alloc);
-                    let mut sub_binds = AString::new_in(ctx.alloc);
+                    let mut sub_cond = scoped(String::new());
+                    let mut sub_binds = scoped(String::new());
                     emit_pattern_match_check(
                         ctx,
                         c,
@@ -1342,12 +1323,12 @@ fn emit_pattern_match_check<'src, 'alloc>(
                 if !is_pat_node(ctx.cst.kind(c)) {
                     continue;
                 }
-                let mut elem_scrut = AString::new_in(ctx.alloc);
+                let mut elem_scrut = scoped(String::new());
                 elem_scrut.push_str(scrut);
                 elem_scrut.push_str("[");
-                let _ = Writes::int(&mut elem_scrut, idx);
+                let _ = Writes::int(&mut TextSink(&mut elem_scrut, alloc), idx);
                 elem_scrut.push_str("]");
-                let mut sub_cond = AString::new_in(ctx.alloc);
+                let mut sub_cond = scoped(String::new());
                 emit_pattern_match_check(
                     ctx,
                     c,
@@ -1387,13 +1368,13 @@ fn emit_pattern_match_check<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_for_stmt<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_for_stmt<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     for_node: NodeId,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut pat = None;
     let mut iter_expr = None;
     let mut body = None;
@@ -1446,24 +1427,24 @@ fn emit_for_stmt<'src, 'alloc>(
         if let (Some(se), Some(ee), Some(var_name)) =
             (start_e, end_e, ident_pat_name(ctx.cst, pat_node))
         {
-            let mut prelude = AString::new_in(ctx.alloc);
-            let mut s_buf = AString::new_in(ctx.alloc);
-            let mut e_buf = AString::new_in(ctx.alloc);
+            let mut prelude = scoped(String::new());
+            let mut s_buf = scoped(String::new());
+            let mut e_buf = scoped(String::new());
             emit_expr(ctx, se, &mut s_buf, &mut prelude, indent, depth + 1)?;
             emit_expr(ctx, ee, &mut e_buf, &mut prelude, indent, depth + 1)?;
             out.push_str(prelude.as_str());
 
             push_indent(out, indent);
             out.push_str("for (let ");
-            write_js_ident(out, var_name);
+            write_js_ident(&mut TextSink(out, alloc), var_name);
             out.push_str(" = ");
             out.push_str(s_buf.as_str());
             out.push_str("; ");
-            write_js_ident(out, var_name);
+            write_js_ident(&mut TextSink(out, alloc), var_name);
             out.push_str(if inclusive { " <= " } else { " < " });
             out.push_str(e_buf.as_str());
             out.push_str("; ");
-            write_js_ident(out, var_name);
+            write_js_ident(&mut TextSink(out, alloc), var_name);
             out.push_str("++) {\n");
             if let Some(blk) = body {
                 emit_block_contents(ctx, blk, out, indent + 1, Target::Discard, depth + 1)?;
@@ -1474,8 +1455,8 @@ fn emit_for_stmt<'src, 'alloc>(
         }
     }
 
-    let mut prelude = AString::new_in(ctx.alloc);
-    let mut iter_buf = AString::new_in(ctx.alloc);
+    let mut prelude = scoped(String::new());
+    let mut iter_buf = scoped(String::new());
     emit_expr(ctx, iter_node, &mut iter_buf, &mut prelude, indent, depth + 1)?;
     out.push_str(prelude.as_str());
 
@@ -1493,13 +1474,13 @@ fn emit_for_stmt<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_while_stmt<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_while_stmt<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     while_node: NodeId,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut cond = None;
     let mut body = None;
     for child in ctx.cst.children(while_node) {
@@ -1516,8 +1497,8 @@ fn emit_while_stmt<'src, 'alloc>(
     let Some(cond_expr) = cond else {
         return Ok(());
     };
-    let mut prelude = AString::new_in(ctx.alloc);
-    let mut cond_buf = AString::new_in(ctx.alloc);
+    let mut prelude = scoped(String::new());
+    let mut cond_buf = scoped(String::new());
     emit_expr(ctx, cond_expr, &mut cond_buf, &mut prelude, indent, depth + 1)?;
     out.push_str(prelude.as_str());
 
@@ -1533,14 +1514,14 @@ fn emit_while_stmt<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_expr<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_expr<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     if depth > ctx.limits.max_depth {
         return Err(JsEmitError::DepthExceeded {
             depth,
@@ -1563,7 +1544,7 @@ fn emit_expr<'src, 'alloc>(
             out.push_str(")");
         }
         SyntaxKind::TUPLE_EXPR => {
-            let mut elems = AVec::new_in(ctx.alloc);
+            let mut elems = scoped(Vec::new());
             for child in ctx.cst.children(expr) {
                 if is_expr_node(ctx.cst.kind(child)) {
                     elems.push(child);
@@ -1604,9 +1585,9 @@ fn emit_expr<'src, 'alloc>(
         }
         SyntaxKind::TRY_EXPR => {
             if let Some(inner) = first_expr_child(ctx.cst, expr) {
-                let mut inner_buf = AString::new_in(ctx.alloc);
+                let mut inner_buf = scoped(String::new());
                 emit_expr(ctx, inner, &mut inner_buf, prelude, indent, depth + 1)?;
-                let tmp = ctx.next_temp("__try_");
+                let tmp = scoped(ctx.next_temp("__try_"));
                 push_indent(prelude, indent);
                 prelude.push_str("const ");
                 prelude.push_str(tmp.as_str());
@@ -1665,12 +1646,12 @@ fn emit_expr<'src, 'alloc>(
                     out.push_str("]");
                 } else {
                     out.push_str(".");
-                    write_js_ident(out, ft);
+                    write_js_ident(&mut TextSink(out, alloc), ft);
                 }
             }
         }
         SyntaxKind::INDEX_EXPR => {
-            let mut exprs = AVec::new_in(ctx.alloc);
+            let mut exprs = scoped(Vec::new());
             for c in ctx.cst.children(expr) {
                 if is_expr_node(ctx.cst.kind(c)) {
                     exprs.push(c);
@@ -1737,7 +1718,7 @@ fn emit_expr<'src, 'alloc>(
             if try_emit_simple_ternary_if(ctx, expr, out, prelude, indent, depth + 1)? {
                 return Ok(());
             }
-            let tmp = ctx.next_temp("__if_");
+            let tmp = scoped(ctx.next_temp("__if_"));
             push_indent(prelude, indent);
             prelude.push_str("let ");
             prelude.push_str(tmp.as_str());
@@ -1754,7 +1735,7 @@ fn emit_expr<'src, 'alloc>(
         }
         SyntaxKind::MATCH_EXPR => {
             // Expression-position `match`: hoist temp into prelude (supports `await` & `return`!).
-            let tmp = ctx.next_temp("__match_val_");
+            let tmp = scoped(ctx.next_temp("__match_val_"));
             push_indent(prelude, indent);
             prelude.push_str("let ");
             prelude.push_str(tmp.as_str());
@@ -1774,7 +1755,7 @@ fn emit_expr<'src, 'alloc>(
             if let Some(single) = block_single_tail_expr(ctx.cst, expr) {
                 emit_expr(ctx, single, out, prelude, indent, depth + 1)?;
             } else {
-                let tmp = ctx.next_temp("__blk_");
+                let tmp = scoped(ctx.next_temp("__blk_"));
                 push_indent(prelude, indent);
                 prelude.push_str("let ");
                 prelude.push_str(tmp.as_str());
@@ -1804,14 +1785,14 @@ fn emit_expr<'src, 'alloc>(
     Ok(())
 }
 
-fn try_emit_simple_ternary_if<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn try_emit_simple_ternary_if<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     if_node: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<bool, JsEmitError> {
+) -> Result<bool, JsEmitError> using alloc: Alloc<'_> {
     if if_is_let(ctx.cst, if_node) {
         return Ok(false);
     }
@@ -1861,9 +1842,9 @@ fn try_emit_simple_ternary_if<'src, 'alloc>(
         return Ok(false);
     }
 
-    let mut c_buf = AString::new_in(ctx.alloc);
-    let mut t_buf = AString::new_in(ctx.alloc);
-    let mut e_buf = AString::new_in(ctx.alloc);
+    let mut c_buf = scoped(String::new());
+    let mut t_buf = scoped(String::new());
+    let mut e_buf = scoped(String::new());
     emit_expr(ctx, c, &mut c_buf, prelude, indent, depth + 1)?;
     emit_expr(ctx, t_expr, &mut t_buf, prelude, indent, depth + 1)?;
     emit_expr(ctx, e_expr, &mut e_buf, prelude, indent, depth + 1)?;
@@ -1878,7 +1859,7 @@ fn try_emit_simple_ternary_if<'src, 'alloc>(
     Ok(true)
 }
 
-fn block_single_tail_expr(cst: &Cst<'_, '_>, block: NodeId) -> Option<NodeId> {
+fn block_single_tail_expr(cst: &Cst<'_>, block: NodeId) -> Option<NodeId> {
     let stmt_list = cst.child_of_kind(block, SyntaxKind::STMT_LIST)?;
     let mut found = None;
     for child in cst.children(stmt_list) {
@@ -1898,16 +1879,16 @@ fn block_single_tail_expr(cst: &Cst<'_, '_>, block: NodeId) -> Option<NodeId> {
     found
 }
 
-fn emit_array_expr<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_array_expr<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut is_repeat = false;
-    let mut elems = AVec::new_in(ctx.alloc);
+    let mut elems = scoped(Vec::new());
     for c in ctx.cst.children(expr) {
         let k = ctx.cst.kind(c);
         if k == SyntaxKind::SEMICOLON {
@@ -1917,8 +1898,8 @@ fn emit_array_expr<'src, 'alloc>(
         }
     }
     if is_repeat && elems.len() == 2 {
-        let mut val_buf = AString::new_in(ctx.alloc);
-        let mut len_buf = AString::new_in(ctx.alloc);
+        let mut val_buf = scoped(String::new());
+        let mut len_buf = scoped(String::new());
         emit_expr(ctx, elems[0], &mut val_buf, prelude, indent, depth + 1)?;
         emit_expr(ctx, elems[1], &mut len_buf, prelude, indent, depth + 1)?;
         out.push_str("Array.from({ length: ");
@@ -1939,14 +1920,14 @@ fn emit_array_expr<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_record_expr<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_record_expr<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     // Check if this is an enum record variant constructor (e.g., `Route::Resolve { name }`).
     let mut variant_tag: Option<&'src str> = None;
     if let Some(path) = ctx.cst.child_of_kind(expr, SyntaxKind::PATH) {
@@ -2009,10 +1990,10 @@ fn emit_record_expr<'src, 'alloc>(
             match (name_ref, val_expr) {
                 (Some(nr), Some(ve)) => {
                     let fname = ctx.cst.trimmed_text(nr);
-                    let mut vbuf = AString::new_in(ctx.alloc);
+                    let mut vbuf = scoped(String::new());
                     emit_expr(ctx, ve, &mut vbuf, prelude, indent, depth + 1)?;
-                    let mut escaped_fname = AString::new_in(ctx.alloc);
-                    write_js_ident(&mut escaped_fname, fname);
+                    let mut escaped_fname = scoped(String::new());
+                    write_js_ident(&mut TextSink(&mut escaped_fname, alloc), fname);
                     if escaped_fname.as_str() == vbuf.as_str() {
                         out.push_str(escaped_fname.as_str());
                     } else {
@@ -2026,7 +2007,7 @@ fn emit_record_expr<'src, 'alloc>(
                     emit_expr(ctx, ve, out, prelude, indent, depth + 1)?;
                 }
                 (Some(nr), None) => {
-                    write_js_ident(out, ctx.cst.trimmed_text(nr));
+                    write_js_ident(&mut TextSink(out, alloc), ctx.cst.trimmed_text(nr));
                 }
                 (None, None) => {}
             }
@@ -2035,7 +2016,7 @@ fn emit_record_expr<'src, 'alloc>(
 
     if first {
         // Empty `{}`: strip trailing space cleanly.
-        out.pop();
+        out.truncate(out.len() - 1);
         out.push_str("}");
     } else {
         out.push_str(" }");
@@ -2043,11 +2024,11 @@ fn emit_record_expr<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_path_expr<'src, 'alloc>(
-    ctx: &FnCtx<'_, 'src, 'alloc>,
+fn emit_path_expr<'src>(
+    ctx: &FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-) {
+    out: &mut String,
+) using alloc: Alloc<'_> {
     let text = ctx.cst.trimmed_text(expr);
     if text == "None" || text == "Option::None" {
         out.push_str("{ tag: \"None\" }");
@@ -2074,21 +2055,27 @@ fn emit_path_expr<'src, 'alloc>(
                     return;
                 }
             }
-            write_js_ident(out, last);
+            write_js_ident(&mut TextSink(out, alloc), last);
             return;
         }
     }
-    write_js_ident(out, text);
+    write_js_ident(&mut TextSink(out, alloc), text);
 }
 
-fn emit_call_expr<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+/// Every item is a linear string. Keep the partially lowered list guarded through all exits.
+fn argument_buffers<'a>() -> LinearGuard<Vec<String>, impl FnOnce(Vec<String>) + use<'a>>
+using alloc: Alloc<'a> {
+    LinearGuard::new(Vec::<String>::new(), move |args| args.drop_with_alloc_elems(alloc))
+}
+
+fn emit_call_expr<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut callee = None;
     let mut arg_list = None;
     for c in ctx.cst.children(expr) {
@@ -2103,7 +2090,7 @@ fn emit_call_expr<'src, 'alloc>(
         return Ok(());
     };
 
-    let mut args = AVec::new_in(ctx.alloc);
+    let mut args = scoped(Vec::new());
     if let Some(al) = arg_list {
         for c in ctx.cst.children(al) {
             if is_expr_node(ctx.cst.kind(c)) {
@@ -2112,11 +2099,12 @@ fn emit_call_expr<'src, 'alloc>(
         }
     }
 
-    let mut lowered_args = AVec::new_in(ctx.alloc);
+    let mut lowered_args = argument_buffers();
+    lowered_args.reserve(args.len());
     for &a in args.as_slice() {
-        let mut abuf = AString::new_in(ctx.alloc);
+        let mut abuf = scoped(String::new());
         emit_expr(ctx, a, &mut abuf, prelude, indent, depth + 1)?;
-        lowered_args.push(abuf);
+        lowered_args.push(LinearGuard::dismiss(abuf));
     }
 
     if ctx.cst.kind(callee_node) == SyntaxKind::PATH_EXPR {
@@ -2272,7 +2260,7 @@ fn emit_call_expr<'src, 'alloc>(
                     } else {
                         for (i, a) in lowered_args.as_slice().iter().enumerate() {
                             out.push_str(", _");
-                            let _ = Writes::int(out, i);
+                            let _ = Writes::int(&mut TextSink(out, alloc), i);
                             out.push_str(": ");
                             out.push_str(a.as_str());
                         }
@@ -2290,7 +2278,7 @@ fn emit_call_expr<'src, 'alloc>(
             .map(|target_fn| !target_fn.using_params.is_empty())
             .unwrap_or(false);
 
-        write_js_ident(out, path_text);
+        write_js_ident(&mut TextSink(out, alloc), path_text);
         out.push_str("(");
         let mut first = true;
         for a in lowered_args.as_slice() {
@@ -2323,7 +2311,7 @@ fn emit_call_expr<'src, 'alloc>(
     Ok(())
 }
 
-fn is_nullable_edge_async_call(ctx: &FnCtx<'_, '_, '_>, expr: NodeId) -> bool {
+fn is_nullable_edge_async_call(ctx: &FnCtx<'_, '_>, expr: NodeId) -> bool {
     if ctx.cst.kind(expr) != SyntaxKind::METHOD_CALL_EXPR {
         return false;
     }
@@ -2349,29 +2337,29 @@ fn is_nullable_edge_async_call(ctx: &FnCtx<'_, '_, '_>, expr: NodeId) -> bool {
     false
 }
 
-fn emit_expr_raw_edge_call<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_expr_raw_edge_call<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     if ctx.cst.kind(expr) == SyntaxKind::METHOD_CALL_EXPR {
         return emit_method_call_expr(ctx, expr, out, prelude, indent, depth + 1, true);
     }
     emit_expr(ctx, expr, out, prelude, indent, depth + 1)
 }
 
-fn emit_method_call_expr<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_method_call_expr<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
     inside_await: bool,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut recv = None;
     let mut name_ref = None;
     let mut arg_list = None;
@@ -2391,16 +2379,17 @@ fn emit_method_call_expr<'src, 'alloc>(
     let method_raw = ctx.cst.trimmed_text(method_node);
     let method = method_raw.strip_prefix("r#").unwrap_or(method_raw);
 
-    let mut recv_buf = AString::new_in(ctx.alloc);
+    let mut recv_buf = scoped(String::new());
     emit_expr(ctx, recv_node, &mut recv_buf, prelude, indent, depth + 1)?;
 
-    let mut lowered_args = AVec::new_in(ctx.alloc);
+    let mut lowered_args = argument_buffers();
     if let Some(al) = arg_list {
         for c in ctx.cst.children(al) {
             if is_expr_node(ctx.cst.kind(c)) {
-                let mut abuf = AString::new_in(ctx.alloc);
+                lowered_args.reserve(1);
+                let mut abuf = scoped(String::new());
                 emit_expr(ctx, c, &mut abuf, prelude, indent, depth + 1)?;
-                lowered_args.push(abuf);
+                lowered_args.push(LinearGuard::dismiss(abuf));
             }
         }
     }
@@ -2625,14 +2614,14 @@ fn emit_method_call_expr<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_bin_expr<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_bin_expr<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let mut lhs = None;
     let mut op = None;
     let mut rhs = None;
@@ -2659,15 +2648,15 @@ fn emit_bin_expr<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_closure_expr<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_closure_expr<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
+    out: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let is_async = ctx.cst.has_child_kind(expr, SyntaxKind::ASYNC_KW)
-        || crate::analysis::subtree_contains_suspension(ctx.cst, expr, ctx.alloc);
+        || crate::analysis::subtree_contains_suspension(ctx.cst, expr);
     if is_async {
         out.push_str("async ");
     }
@@ -2699,8 +2688,8 @@ fn emit_closure_expr<'src, 'alloc>(
             push_indent(out, indent);
             out.push_str("}");
         } else {
-            let mut inner_pre = AString::new_in(ctx.alloc);
-            let mut inner_buf = AString::new_in(ctx.alloc);
+            let mut inner_pre = scoped(String::new());
+            let mut inner_buf = scoped(String::new());
             emit_expr(ctx, b, &mut inner_buf, &mut inner_pre, indent + 1, depth + 1)?;
             if inner_pre.is_empty() {
                 out.push_str(inner_buf.as_str());
@@ -2721,14 +2710,14 @@ fn emit_closure_expr<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_macro_expr<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_macro_expr<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     expr: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let Some(call) = ctx.cst.child_of_kind(expr, SyntaxKind::MACRO_CALL) else {
         return Err(JsEmitError::UnsupportedSyntax {
             kind: SyntaxKind::MACRO_EXPR,
@@ -2777,7 +2766,7 @@ fn emit_macro_expr<'src, 'alloc>(
             } else if msg.starts_with('"') {
                 out.push_str(msg);
             } else {
-                write_js_string_escaped(out, msg);
+                write_js_string_escaped(&mut TextSink(out, alloc), msg);
             }
             out.push_str("); })()");
             Ok(())
@@ -2791,16 +2780,16 @@ fn emit_macro_expr<'src, 'alloc>(
 
 /// Lowers `format!("cas/{}/meta/{name}", hash)` into a clean ES2024 template literal
 /// `` `cas/${hash}/meta/${name}` ``!
-fn emit_format_template_literal<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_format_template_literal<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     tt_node: NodeId,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
     let raw = strip_outer_delims(ctx.cst.trimmed_text(tt_node)).trim();
-    let mut parts = AVec::new_in(ctx.alloc);
+    let mut parts = scoped(Vec::new());
     split_top_level_commas(raw, &mut parts);
     if parts.is_empty() {
         out.push_str("``");
@@ -2817,7 +2806,8 @@ fn emit_format_template_literal<'src, 'alloc>(
     };
 
     // Lower positional arguments as JS expressions by parsing each arg slice with Blaze's parser!
-    let mut lowered_args = AVec::new_in(ctx.alloc);
+    let mut lowered_args = argument_buffers();
+    lowered_args.reserve(parts.len() - 1);
     let mut arg_idx = 1usize;
     while arg_idx < parts.len() {
         let arg_src = parts[arg_idx].trim();
@@ -2861,7 +2851,7 @@ fn emit_format_template_literal<'src, 'alloc>(
                         out.push_str("undefined");
                     }
                 } else {
-                    write_js_ident(out, name_part);
+                    write_js_ident(&mut TextSink(out, alloc), name_part);
                 }
                 out.push_str("}");
                 i = end + 1;
@@ -2893,15 +2883,15 @@ fn emit_format_template_literal<'src, 'alloc>(
     Ok(())
 }
 
-fn emit_comma_separated_raw_exprs<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn emit_comma_separated_raw_exprs<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     raw: &str,
-    out: &mut AString<'alloc>,
-    prelude: &mut AString<'alloc>,
+    out: &mut String,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<(), JsEmitError> {
-    let mut parts = AVec::new_in(ctx.alloc);
+) -> Result<(), JsEmitError> using alloc: Alloc<'_> {
+    let mut parts = scoped(Vec::new());
     split_top_level_commas(raw, &mut parts);
     let mut first = true;
     for part in parts.as_slice() {
@@ -2913,7 +2903,7 @@ fn emit_comma_separated_raw_exprs<'src, 'alloc>(
             out.push_str(", ");
         }
         first = false;
-        let lowered = lower_inline_expr_fragment(ctx, trimmed, prelude, indent, depth + 1)?;
+        let lowered = scoped(lower_inline_expr_fragment(ctx, trimmed, prelude, indent, depth + 1)?);
         out.push_str(lowered.as_str());
     }
     Ok(())
@@ -2921,22 +2911,22 @@ fn emit_comma_separated_raw_exprs<'src, 'alloc>(
 
 /// Parses a small expression fragment (from `format!` / `vec!` token trees) using Blaze's own
 /// parser inside a synthetic `fn __f() { <frag> }` wrapper, verifying safety before lowering!
-fn lower_inline_expr_fragment<'src, 'alloc>(
-    ctx: &mut FnCtx<'_, 'src, 'alloc>,
+fn lower_inline_expr_fragment<'src>(
+    ctx: &mut FnCtx<'_, 'src>,
     frag: &str,
-    prelude: &mut AString<'alloc>,
+    prelude: &mut String,
     indent: usize,
     depth: u32,
-) -> Result<AString<'alloc>, JsEmitError> {
-    let mut wrapped = AString::new_in(ctx.alloc);
+) -> Result<String, JsEmitError> using alloc: Alloc<'_> {
+    let mut wrapped = scoped(String::new());
     wrapped.push_str("fn __frag() { ");
     wrapped.push_str(frag);
     wrapped.push_str(" }");
 
-    let sub_cst = Cst::parse(wrapped.as_str(), ctx.limits, ctx.alloc)?;
+    let sub_cst = scoped(Cst::parse(wrapped.as_str(), ctx.limits)?);
     let safe = crate::safety::verify_safe_for_js(&sub_cst)?;
-    let sub_mod = ModuleInfo::analyze(&safe, ctx.limits, ctx.alloc)?;
-    let mut result = AString::new_in(ctx.alloc);
+    let sub_mod = scoped(ModuleInfo::analyze(&safe, ctx.limits)?);
+    let mut result = scoped(String::new());
     if let Some(f) = sub_mod.functions.first() {
         if let Some(body) = f.body {
             if let Some(tail) = block_single_tail_expr(&sub_cst, body) {
@@ -2944,7 +2934,6 @@ fn lower_inline_expr_fragment<'src, 'alloc>(
                     cst: &sub_cst,
                     module: &sub_mod,
                     limits: ctx.limits,
-                    alloc: ctx.alloc,
                     helpers: ctx.helpers,
                     has_env: ctx.has_env,
                     ret_wrapper: ctx.ret_wrapper,
@@ -2953,15 +2942,15 @@ fn lower_inline_expr_fragment<'src, 'alloc>(
                 };
                 emit_expr(&mut sub_ctx, tail, &mut result, prelude, indent, depth + 1)?;
                 ctx.temp_counter = sub_ctx.temp_counter;
-                return Ok(result);
+                return Ok(LinearGuard::dismiss(result));
             }
         }
     }
     result.push_str(frag);
-    Ok(result)
+    Ok(LinearGuard::dismiss(result))
 }
 
-fn split_top_level_commas<'a>(raw: &'a str, out: &mut AVec<'_, &'a str>) {
+fn split_top_level_commas<'a>(raw: &'a str, out: &mut Vec<&'a str>) using alloc: Alloc<'_> {
     let bytes = raw.as_bytes();
     let mut start = 0usize;
     let mut depth = 0usize;
@@ -3038,7 +3027,7 @@ fn unquote_rust_string(s: &str) -> Option<&str> {
     None
 }
 
-fn emit_literal_pat(cst: &Cst<'_, '_>, pat: NodeId, out: &mut AString<'_>) {
+fn emit_literal_pat(cst: &Cst<'_>, pat: NodeId, out: &mut String) using alloc: Alloc<'_> {
     if let Some(lit) = cst.child_of_kind(pat, SyntaxKind::LITERAL) {
         emit_literal(cst, lit, out);
     } else {
@@ -3046,7 +3035,7 @@ fn emit_literal_pat(cst: &Cst<'_, '_>, pat: NodeId, out: &mut AString<'_>) {
     }
 }
 
-fn emit_literal(cst: &Cst<'_, '_>, lit: NodeId, out: &mut AString<'_>) {
+fn emit_literal(cst: &Cst<'_>, lit: NodeId, out: &mut String) using alloc: Alloc<'_> {
     let raw = cst.trimmed_text(lit);
     if raw == "true" || raw == "false" {
         out.push_str(raw);
@@ -3054,7 +3043,7 @@ fn emit_literal(cst: &Cst<'_, '_>, lit: NodeId, out: &mut AString<'_>) {
     }
     if let Some(inner) = unquote_rust_string(raw) {
         if raw.starts_with('r') {
-            write_js_string_escaped(out, inner);
+            write_js_string_escaped(&mut TextSink(out, alloc), inner);
         } else {
             out.push_str(raw);
         }
@@ -3097,11 +3086,11 @@ fn strip_rust_num_suffix(raw: &str) -> &str {
     raw
 }
 
-fn emit_binding_pattern(cst: &Cst<'_, '_>, pat: NodeId, out: &mut AString<'_>) {
+fn emit_binding_pattern(cst: &Cst<'_>, pat: NodeId, out: &mut String) using alloc: Alloc<'_> {
     match cst.kind(pat) {
         SyntaxKind::IDENT_PAT => {
             if let Some(name) = ident_pat_name(cst, pat) {
-                write_js_ident(out, name);
+                write_js_ident(&mut TextSink(out, alloc), name);
             } else {
                 out.push_str("_");
             }
@@ -3136,7 +3125,7 @@ fn emit_binding_pattern(cst: &Cst<'_, '_>, pat: NodeId, out: &mut AString<'_>) {
                     }
                     first = false;
                     if let Some(nr) = cst.child_of_kind(f, SyntaxKind::NAME_REF) {
-                        write_js_ident(out, cst.trimmed_text(nr));
+                        write_js_ident(&mut TextSink(out, alloc), cst.trimmed_text(nr));
                         if let Some(sub) = first_pat_child(cst, f) {
                             out.push_str(": ");
                             emit_binding_pattern(cst, sub, out);
@@ -3154,14 +3143,14 @@ fn emit_binding_pattern(cst: &Cst<'_, '_>, pat: NodeId, out: &mut AString<'_>) {
     }
 }
 
-fn ident_pat_name<'src>(cst: &Cst<'src, '_>, pat: NodeId) -> Option<&'src str> {
+fn ident_pat_name<'src>(cst: &Cst<'src>, pat: NodeId) -> Option<&'src str> {
     if let Some(n) = cst.child_of_kind(pat, SyntaxKind::NAME) {
         return Some(cst.trimmed_text(n));
     }
     None
 }
 
-fn pat_has_mut(cst: &Cst<'_, '_>, pat: NodeId) -> bool {
+fn pat_has_mut(cst: &Cst<'_>, pat: NodeId) -> bool {
     if cst.has_child_kind(pat, SyntaxKind::MUT_KW) {
         return true;
     }
@@ -3173,14 +3162,14 @@ fn pat_has_mut(cst: &Cst<'_, '_>, pat: NodeId) -> bool {
     false
 }
 
-fn arg_or<'a>(args: &'a AVec<'_, AString<'_>>, idx: usize, default: &'a str) -> &'a str {
+fn arg_or<'a>(args: &'a [String], idx: usize, default: &'a str) -> &'a str {
     match args.get(idx) {
         Some(s) => s.as_str(),
         None => default,
     }
 }
 
-fn push_indent(out: &mut AString<'_>, level: usize) {
+fn push_indent(out: &mut String, level: usize) using alloc: Alloc<'_> {
     let mut i = 0usize;
     while i < level {
         out.push_str("  ");
@@ -3188,7 +3177,7 @@ fn push_indent(out: &mut AString<'_>, level: usize) {
     }
 }
 
-fn first_expr_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
+fn first_expr_child(cst: &Cst<'_>, parent: NodeId) -> Option<NodeId> {
     for c in cst.children(parent) {
         if is_expr_node(cst.kind(c)) {
             return Some(c);
@@ -3197,7 +3186,7 @@ fn first_expr_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
     None
 }
 
-fn last_expr_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
+fn last_expr_child(cst: &Cst<'_>, parent: NodeId) -> Option<NodeId> {
     let mut found = None;
     for c in cst.children(parent) {
         if is_expr_node(cst.kind(c)) {
@@ -3207,7 +3196,7 @@ fn last_expr_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
     found
 }
 
-fn first_pat_child(cst: &Cst<'_, '_>, parent: NodeId) -> Option<NodeId> {
+fn first_pat_child(cst: &Cst<'_>, parent: NodeId) -> Option<NodeId> {
     for c in cst.children(parent) {
         if is_pat_node(cst.kind(c)) {
             return Some(c);

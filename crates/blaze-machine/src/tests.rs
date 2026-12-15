@@ -2,14 +2,15 @@
 //! 1. Real explicit `HttpExchange` transport machine (partial sends, partial reads, `Race<Recv, Timer>`
 //!    timeout, mandatory linear `Close` on BOTH `Ok` and `Err` paths) driven by `Script` + `blaze-sim`,
 //!    with planted-bug controls (short-send bug and skipped-close-on-error bug).
-//! 2. `TaskFrame` zero-`Pin` cross-thread move with `FrameVec` + DMA-drain cancellation DST with
+//! 2. `TaskFrame` zero-`Pin` cross-thread move with `CompactVec` + DMA-drain cancellation DST with
 //!    planted-bug control (`ResetWhileDmaInFlight`).
 //! 3. `Batch<R, 4>` fan-out request and `Call` / `run_sub` sub-machine composition.
 
 use core::num::NonZeroU32;
 
+use blaze_own::cap::{CompactVec, Vec};
 use blaze_own::testing::heap;
-use blaze_own::{Alloc, Arena, BrandedAlloc, Erased, FixedString, FrameVec, Inline, Vec};
+use blaze_own::{Arena, BrandedAlloc, DropWith, Erased, FixedString, Inline};
 use blaze_sim::{Broke, Config};
 
 use crate::{
@@ -318,10 +319,13 @@ fn task_frame_moves_across_threads_without_pin() {
         let (inline, state) = frame.try_into_parts().expect("no DMA in flight");
         let erased = Erased::new(&inline);
         let arena = Arena::of_frame(&erased);
-        let mut buf: FrameVec<'_, u8> = FrameVec::new();
-        buf.push(&arena, 1);
-        buf.push(&arena, 2);
-        assert_eq!(buf.as_slice(), &[1, 2]);
+        with alloc = arena.alloc() {
+            let mut buf = CompactVec::<u8>::new();
+            buf.push(1);
+            buf.push(2);
+            assert_eq!(buf.as_slice(), &[1, 2]);
+            buf.drop_with(arena);
+        }
         state + 1
     });
     assert_eq!(moved_job(), 42);
@@ -333,7 +337,8 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
     let h = heap();
     blaze_sim::check(Config::cases(200), |tape| {
         let mut frame = TaskFrame::with_plant(0u32, (), plant);
-        let mut live: Vec<crate::DmaTicket, Alloc<'_>> = Vec::new_in(h.alloc());
+        let mut live = Vec::<crate::DmaTicket>::new();
+        let mut result = Ok(());
         let ops = tape.below(32, "ops");
         for _ in 0..ops {
             let action = tape.below(4, "action");
@@ -341,7 +346,7 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
                 0 => {
                     // Submit a new DMA read/write buffer from this frame.
                     if let Ok(ticket) = frame.start_dma() {
-                        live.push(ticket);
+                        with alloc = h.alloc() { live.push(ticket) }
                     }
                 }
                 1 => {
@@ -358,14 +363,16 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
                     let was_busy = !live.is_empty();
                     let res = frame.try_reset(|epoch| *epoch += 1);
                     if was_busy && res.is_ok() {
-                        return Err(Broke::Oracle(
+                        result = Err(Broke::Oracle(
                             "TaskFrame reset succeeded while DMA buffer was still in flight (DMA UAF)".into(),
                         ));
+                        break;
                     }
                     if !was_busy && res.is_err() {
-                        return Err(Broke::Oracle(
+                        result = Err(Broke::Oracle(
                             "TaskFrame refused reset even though all DMA buffers had drained".into(),
                         ));
+                        break;
                     }
                 }
                 _ => {
@@ -374,15 +381,18 @@ fn run_task_frame_dma_dst(plant: TaskFramePlant) {
                         frame.complete_dma(ticket);
                     }
                     if frame.try_reset(|epoch| *epoch += 1).is_err() {
-                        return Err(Broke::Oracle("drained TaskFrame refused reset".into()));
+                        result = Err(Broke::Oracle("drained TaskFrame refused reset".into()));
+                        break;
                     }
                 }
             }
         }
-        // Final drain.
+        // Return every ticket even when a planted bug trips the oracle.
         while let Some(ticket) = live.pop() {
             frame.complete_dma(ticket);
         }
+        live.drop_with(h.alloc());
+        result?;
         if frame.in_flight_dma() != 0 {
             return Err(Broke::Oracle("in_flight_dma counter leaked after full drain".into()));
         }
@@ -1553,15 +1563,18 @@ fn unified_primitives_share_nominal_types_with_blaze_own() {
         TypeId::of::<blaze_own::planted::Plant<TaskFramePlant>>()
     );
 
-    // `Arena::of_frame` + `FrameVec::push(&arena, val)` and `Brand` from
+    // `Arena::of_frame` + `CompactVec::push` and `Brand` from
     // `blaze_machine::with_brand` interoperate directly with `blaze_own::BrandedAlloc`
     // and `blaze_machine::BufferRing` in the same branded scope.
     let inline = Inline::<256>::new();
     let erased = Erased::new(&inline);
     let arena = Arena::of_frame(&erased);
-    let mut v: FrameVec<'_, u32> = FrameVec::new();
-    v.push(&arena, 42);
-    assert_eq!(v.as_slice(), &[42]);
+    with alloc = arena.alloc() {
+        let mut v = CompactVec::<u32>::new();
+        v.push(42);
+        assert_eq!(v.as_slice(), &[42]);
+        v.drop_with(arena);
+    }
     with_brand(|brand| {
         assert_eq!(
             TypeId::of::<crate::Brand<'static>>(),

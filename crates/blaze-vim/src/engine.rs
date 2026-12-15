@@ -4,7 +4,8 @@
 //! bounded undo/redo stacks, bounded counts, unnamed register + paste, Visual / VisualLine
 //! modes, and `.` dot-repeat.
 
-use blaze_own::{AString, AVec, Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear, swap_linear};
 
 use crate::buffer::{
     TextBuffer, char_at, clamp_boundary, clamp_normal_cursor, first_non_blank, line_bounds,
@@ -32,10 +33,35 @@ impl Default for VimOpts {
 }
 
 /// Yanked / deleted text stored in the unnamed Vim register (`"`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Register<'a> {
-    pub text: AString<'a>,
+#[blaze::linear]
+#[derive(PartialEq, Eq)]
+pub struct Register {
+    pub text: String,
     pub kind: MotionKind,
+}
+
+impl core::fmt::Debug for Register {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Register")
+            .field("text", &self.text.as_str())
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for Register {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.text.drop_with(alloc);
+    }
+}
+
+impl Register {
+    fn set(&mut self, text: &str, kind: MotionKind) using alloc: Alloc<'_> {
+        self.text.clear();
+        self.text.push_str(text);
+        self.kind = kind;
+    }
 }
 
 /// High-level outcome of feeding one [`KeyEvent`] into [`VimMachine::feed`].
@@ -50,10 +76,69 @@ pub enum Outcome {
     NormalEnter,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct UndoSnap<'a> {
-    text: AString<'a>,
+#[blaze::linear]
+struct UndoSnap {
+    text: String,
     cursor: usize,
+}
+
+impl<'a> DropWith<Alloc<'a>> for UndoSnap {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.text.drop_with(alloc);
+    }
+}
+
+/// Bounded history. Evict the oldest snapshot in place, without shifting every
+/// other entry on each edit after the stack fills.
+struct History {
+    slots: Vec<UndoSnap>,
+    first: usize,
+    len: usize,
+}
+
+impl History {
+    fn new() -> Self {
+        Self { slots: Vec::new(), first: 0, len: 0 }
+    }
+
+    fn last_index(&self) -> Option<usize> {
+        (self.len != 0).then(|| (self.first + self.len - 1) % self.slots.len())
+    }
+
+    fn last(&self) -> Option<&UndoSnap> {
+        self.last_index().map(|i| &self.slots[i])
+    }
+
+    fn pop(&mut self) -> Option<UndoSnap> {
+        let i = self.last_index()?;
+        self.len -= 1;
+        Some(replace_linear(&mut self.slots[i], UndoSnap { text: String::new(), cursor: 0 }))
+    }
+
+    fn clear(&mut self, alloc: Alloc<'_>) {
+        while let Some(snap) = self.pop() {
+            snap.drop_with(alloc);
+        }
+        self.first = 0;
+    }
+
+    fn save(&mut self, limit: usize, text: &str, cursor: usize) using alloc: Alloc<'_> {
+        if self.len == self.slots.len() && self.len < limit {
+            // The ring cannot wrap before reaching the fixed limit.
+            self.slots.reserve(1);
+            self.slots.push(UndoSnap { text: String::from_str(text), cursor });
+        } else {
+            let i = (self.first + self.len) % self.slots.len();
+            let next = UndoSnap { text: String::from_str(text), cursor };
+            replace_linear(&mut self.slots[i], next).drop_with(alloc);
+        }
+        if self.len == limit {
+            self.first = (self.first + 1) % limit;
+        } else {
+            self.len += 1;
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,15 +164,9 @@ enum Pending {
     Find { op: Option<Operator>, kind: FindKind },
 }
 
-/// Recorded last mutating action for `.` (dot repeat).
-#[derive(Clone, Debug)]
-struct DotRecord<'a> {
-    keys: AVec<'a, KeyEvent>,
-}
-
 /// Complete sans-IO Vim state machine.
 pub struct VimMachine<'a> {
-    alloc: Alloc<'a>,
+    storage: LinearGuard<VimStorage<'a>, for<'b> fn(VimStorage<'b>)>,
     opts: VimOpts,
     mode: Mode,
     cursor: usize,
@@ -96,21 +175,41 @@ pub struct VimMachine<'a> {
     count_buf: usize,
     pending: Pending,
     last_find: Option<(FindKind, char)>,
-    register: Register<'a>,
-    undo_stack: AVec<'a, UndoSnap<'a>>,
-    redo_stack: AVec<'a, UndoSnap<'a>>,
     insert_group: InsertEditGroup,
-    /// Keys recorded during the current mutating command (including any Insert session).
-    recording_keys: AVec<'a, KeyEvent>,
     is_recording: bool,
-    last_dot: Option<DotRecord<'a>>,
     replaying_dot: bool,
+}
+
+struct VimStorage<'a> {
+    alloc: Alloc<'a>,
+    register: Register,
+    undo_stack: History,
+    redo_stack: History,
+    /// Keys recorded during the current mutating command (including any Insert session).
+    recording_keys: Vec<KeyEvent>,
+    last_dot: Vec<KeyEvent>,
 }
 
 impl<'a> VimMachine<'a> {
     pub fn new(opts: VimOpts, alloc: Alloc<'a>) -> Self {
-        Self {
+        fn release(#[blaze::consumes] storage: VimStorage<'_>) {
+            storage.register.drop_with(storage.alloc);
+            storage.undo_stack.slots.drop_with_alloc_elems(storage.alloc);
+            storage.redo_stack.slots.drop_with_alloc_elems(storage.alloc);
+            storage.recording_keys.drop_with(storage.alloc);
+            storage.last_dot.drop_with(storage.alloc);
+        }
+        let release: for<'b> fn(VimStorage<'b>) = release;
+        let storage = VimStorage {
             alloc,
+            register: Register { text: String::new(), kind: MotionKind::Charwise },
+            undo_stack: History::new(),
+            redo_stack: History::new(),
+            recording_keys: Vec::new(),
+            last_dot: Vec::new(),
+        };
+        Self {
+            storage: LinearGuard::new(storage, release),
             opts: VimOpts {
                 initial_mode: opts.initial_mode,
                 max_undo: opts.max_undo.max(1),
@@ -123,16 +222,8 @@ impl<'a> VimMachine<'a> {
             count_buf: 0,
             pending: Pending::None,
             last_find: None,
-            register: Register {
-                text: OwnString::new_in(alloc),
-                kind: MotionKind::Charwise,
-            },
-            undo_stack: OwnVec::new_in(alloc),
-            redo_stack: OwnVec::new_in(alloc),
             insert_group: InsertEditGroup::None,
-            recording_keys: OwnVec::new_in(alloc),
             is_recording: false,
-            last_dot: None,
             replaying_dot: false,
         }
     }
@@ -148,8 +239,8 @@ impl<'a> VimMachine<'a> {
     }
 
     #[inline]
-    pub fn register(&self) -> &Register<'a> {
-        &self.register
+    pub fn register(&self) -> &Register {
+        &self.storage.register
     }
 
     /// Recommended visual cursor geometry for the current mode and pending state.
@@ -259,11 +350,12 @@ impl<'a> VimMachine<'a> {
         self.desired_col = None;
         self.count_buf = 0;
         self.pending = Pending::None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
+        let alloc = self.storage.alloc;
+        self.storage.undo_stack.clear(alloc);
+        self.storage.redo_stack.clear(alloc);
         self.insert_group = InsertEditGroup::None;
         self.is_recording = false;
-        self.recording_keys.clear();
+        self.storage.recording_keys.clear();
     }
 
     /// Record an undo snapshot before an external host mutation (paste, drag-drop, completion,
@@ -275,7 +367,7 @@ impl<'a> VimMachine<'a> {
 
     /// Coalesced undo checkpoint for single-char typing/backspace in Insert mode.
     fn checkpoint_insert_op(&mut self, text: &str, group: InsertEditGroup) {
-        if group == InsertEditGroup::None || group != self.insert_group || self.undo_stack.is_empty()
+        if group == InsertEditGroup::None || group != self.insert_group || self.storage.undo_stack.len == 0
         {
             self.push_undo_raw(text);
         }
@@ -283,36 +375,30 @@ impl<'a> VimMachine<'a> {
     }
 
     fn push_undo_raw(&mut self, text: &str) {
-        if let Some(last) = self.undo_stack.last()
+        let alloc = self.storage.alloc;
+        if let Some(last) = self.storage.undo_stack.last()
             && last.text.as_str() == text
             && last.cursor == self.cursor
         {
-            self.redo_stack.clear();
+            self.storage.redo_stack.clear(alloc);
             return;
         }
-        if self.undo_stack.len() >= self.opts.max_undo {
-            self.undo_stack.remove_shift(0);
+        with alloc = self.storage.alloc {
+            self.storage.undo_stack.save(self.opts.max_undo, text, self.cursor);
         }
-        self.undo_stack.push(UndoSnap {
-            text: OwnString::from_str_in(text, self.alloc),
-            cursor: self.cursor,
-        });
-        self.redo_stack.clear();
+        self.storage.redo_stack.clear(alloc);
     }
 
     /// Undo the last edit (`u` in Normal mode or `Cmd+Z` in any mode).
     pub fn undo<B: TextBuffer>(&mut self, buf: &mut B) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.storage.undo_stack.pop() else {
             return false;
         };
-        let cur_snap = UndoSnap {
-            text: OwnString::from_str_in(buf.text(), self.alloc),
-            cursor: self.cursor,
-        };
-        if self.redo_stack.len() >= self.opts.max_undo {
-            self.redo_stack.remove_shift(0);
+        let alloc = self.storage.alloc;
+        let prev = LinearGuard::new(prev, move |snap| snap.drop_with(alloc));
+        with alloc = alloc {
+            self.storage.redo_stack.save(self.opts.max_undo, buf.text(), self.cursor);
         }
-        self.redo_stack.push(cur_snap);
         let old_len = buf.text().len();
         buf.replace_range(0, old_len, prev.text.as_str());
         self.cursor = if self.mode == Mode::Insert {
@@ -329,17 +415,14 @@ impl<'a> VimMachine<'a> {
 
     /// Redo the last undone edit (`Ctrl+R` in Normal mode or `Cmd+Shift+Z` in any mode).
     pub fn redo<B: TextBuffer>(&mut self, buf: &mut B) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(next) = self.storage.redo_stack.pop() else {
             return false;
         };
-        let cur_snap = UndoSnap {
-            text: OwnString::from_str_in(buf.text(), self.alloc),
-            cursor: self.cursor,
-        };
-        if self.undo_stack.len() >= self.opts.max_undo {
-            self.undo_stack.remove_shift(0);
+        let alloc = self.storage.alloc;
+        let next = LinearGuard::new(next, move |snap| snap.drop_with(alloc));
+        with alloc = alloc {
+            self.storage.undo_stack.save(self.opts.max_undo, buf.text(), self.cursor);
         }
-        self.undo_stack.push(cur_snap);
         let old_len = buf.text().len();
         buf.replace_range(0, old_len, next.text.as_str());
         self.cursor = if self.mode == Mode::Insert {
@@ -358,32 +441,29 @@ impl<'a> VimMachine<'a> {
         if self.replaying_dot {
             return;
         }
-        self.recording_keys.clear();
-        self.recording_keys.push(first);
+        self.storage.recording_keys.clear();
+        with alloc = self.storage.alloc { self.storage.recording_keys.push(first); }
         self.is_recording = true;
     }
 
     fn push_recorded(&mut self, ev: KeyEvent) {
-        if self.is_recording && !self.replaying_dot && self.recording_keys.len() < 512 {
-            self.recording_keys.push(ev);
+        if self.is_recording && !self.replaying_dot && self.storage.recording_keys.len() < 512 {
+            with alloc = self.storage.alloc { self.storage.recording_keys.push(ev); }
         }
     }
 
     fn finish_recording(&mut self) {
-        if self.is_recording && !self.replaying_dot && !self.recording_keys.is_empty() {
-            let mut saved = OwnVec::with_capacity_in(self.recording_keys.len(), self.alloc);
-            for k in self.recording_keys.iter() {
-                saved.push(*k);
-            }
-            self.last_dot = Some(DotRecord { keys: saved });
+        if self.is_recording && !self.replaying_dot && !self.storage.recording_keys.is_empty() {
+            let storage = &mut *self.storage;
+            swap_linear(&mut storage.last_dot, &mut storage.recording_keys);
         }
         self.is_recording = false;
-        self.recording_keys.clear();
+        self.storage.recording_keys.clear();
     }
 
     fn cancel_recording(&mut self) {
         self.is_recording = false;
-        self.recording_keys.clear();
+        self.storage.recording_keys.clear();
     }
 
     fn take_count(&mut self) -> usize {
@@ -512,12 +592,18 @@ impl<'a> VimMachine<'a> {
                     }
                     if chars_replaced > 0 {
                         self.push_undo_raw(text);
-                        let mut rep = OwnString::with_capacity_in(chars_replaced * ch.len_utf8(), self.alloc);
-                        for _ in 0..chars_replaced {
-                            rep.push(ch);
+                        let alloc = self.storage.alloc;
+                        with alloc = alloc {
+                            let mut rep = LinearGuard::new(
+                                String::with_capacity(chars_replaced * ch.len_utf8()),
+                                move |s| s.drop_with(alloc),
+                            );
+                            for _ in 0..chars_replaced {
+                                rep.push(ch);
+                            }
+                            buf.replace_range(self.cursor, end, rep.as_str());
+                            self.cursor = prev_char(buf.text(), self.cursor + rep.len());
                         }
-                        buf.replace_range(self.cursor, end, rep.as_str());
-                        self.cursor = prev_char(buf.text(), self.cursor + rep.len());
                         self.finish_recording();
                         return Outcome::Handled { mutated: true, yanked: false };
                     }
@@ -1146,7 +1232,7 @@ impl<'a> VimMachine<'a> {
         if self.replaying_dot {
             return;
         }
-        self.recording_keys.clear();
+        self.storage.recording_keys.clear();
         if self.count_buf > 0 {
             let mut n = self.count_buf;
             let mut digits = [0u8; 10];
@@ -1157,10 +1243,12 @@ impl<'a> VimMachine<'a> {
                 len += 1;
             }
             for i in (0..len).rev() {
-                self.recording_keys.push(KeyEvent::char((b'0' + digits[i]) as char));
+                with alloc = self.storage.alloc {
+                    self.storage.recording_keys.push(KeyEvent::char((b'0' + digits[i]) as char));
+                }
             }
         }
-        self.recording_keys.push(op_key);
+        with alloc = self.storage.alloc { self.storage.recording_keys.push(op_key); }
         self.is_recording = true;
     }
 
@@ -1169,18 +1257,15 @@ impl<'a> VimMachine<'a> {
         buf: &mut B,
         objects: &O,
     ) -> Outcome {
-        let Some(rec) = self.last_dot.as_ref() else {
+        if self.replaying_dot || self.storage.last_dot.is_empty() {
             return Outcome::Handled { mutated: false, yanked: false };
-        };
-        let mut keys = OwnVec::with_capacity_in(rec.keys.len(), self.alloc);
-        for k in rec.keys.iter() {
-            keys.push(*k);
         }
         self.replaying_dot = true;
         let mut any_mut = false;
         let mut any_yank = false;
-        for k in keys.iter() {
-            if let Outcome::Handled { mutated, yanked } = self.feed(*k, buf, objects) {
+        for i in 0..self.storage.last_dot.len() {
+            let k = self.storage.last_dot[i];
+            if let Outcome::Handled { mutated, yanked } = self.feed(k, buf, objects) {
                 any_mut |= mutated;
                 any_yank |= yanked;
             }
@@ -1353,18 +1438,23 @@ impl<'a> VimMachine<'a> {
             'p' => {
                 if let Some(span) = self.visual_span_for_op(buf.text()) {
                     self.push_undo_raw(buf.text());
-                    let paste = OwnString::from_str_in(self.register.text.as_str(), self.alloc);
-                    let replaced = OwnString::from_str_in(&buf.text()[span.start..span.end], self.alloc);
+                    let paste_len = self.storage.register.text.len();
+                    let alloc = self.storage.alloc;
+                    let replaced = with alloc = alloc {
+                        String::from_str(&buf.text()[span.start..span.end])
+                    };
+                    let paste = replace_linear(&mut self.storage.register.text, replaced);
+                    self.storage.register.kind = sel_kind;
+                    let paste = LinearGuard::new(paste, move |text| text.drop_with(alloc));
                     buf.replace_range(span.start, span.end, paste.as_str());
-                    self.register = Register { text: replaced, kind: sel_kind };
                     self.visual_anchor = None;
                     self.mode = Mode::Normal;
                     self.cursor = clamp_normal_cursor(
                         buf.text(),
-                        if paste.is_empty() {
+                        if paste_len == 0 {
                             span.start
                         } else {
-                            prev_char(buf.text(), span.start + paste.len())
+                            prev_char(buf.text(), span.start + paste_len)
                         },
                     );
                     return Outcome::Handled { mutated: true, yanked: true };
@@ -1685,10 +1775,9 @@ impl<'a> VimMachine<'a> {
 
         match op {
             Operator::Yank => {
-                self.register = Register {
-                    text: OwnString::from_str_in(&buf.text()[span.start..span.end], self.alloc),
-                    kind,
-                };
+                with alloc = self.storage.alloc {
+                    self.storage.register.set(&buf.text()[span.start..span.end], kind);
+                }
                 self.cursor = clamp_normal_cursor(buf.text(), span.start);
                 self.cancel_recording();
                 Outcome::Handled { mutated: false, yanked: true }
@@ -1699,8 +1788,9 @@ impl<'a> VimMachine<'a> {
                     return Outcome::Handled { mutated: false, yanked: false };
                 }
                 self.push_undo_raw(buf.text());
-                let removed = OwnString::from_str_in(&buf.text()[span.start..span.end], self.alloc);
-                self.register = Register { text: removed, kind };
+                with alloc = self.storage.alloc {
+                    self.storage.register.set(&buf.text()[span.start..span.end], kind);
+                }
                 // For linewise deletion of the final line, trim the preceding newline if any.
                 let del_start = if kind == MotionKind::Linewise
                     && span.end == buf.text().len()
@@ -1736,8 +1826,9 @@ impl<'a> VimMachine<'a> {
                 } else {
                     (span.start, span.end)
                 };
-                let removed = OwnString::from_str_in(&buf.text()[chg_s..chg_e], self.alloc);
-                self.register = Register { text: removed, kind };
+                with alloc = self.storage.alloc {
+                    self.storage.register.set(&buf.text()[chg_s..chg_e], kind);
+                }
                 buf.replace_range(chg_s, chg_e, "");
                 self.cursor = clamp_boundary(buf.text(), chg_s);
                 self.mode = Mode::Insert;
@@ -1753,37 +1844,44 @@ impl<'a> VimMachine<'a> {
                 }
                 self.push_undo_raw(buf.text());
                 let slice = &buf.text()[span.start..span.end];
-                let mut out = OwnString::with_capacity_in(slice.len(), self.alloc);
-                for ch in slice.chars() {
-                    match op {
-                        Operator::Lowercase => {
-                            for l in ch.to_lowercase() {
-                                out.push(l);
-                            }
-                        }
-                        Operator::Uppercase => {
-                            for u in ch.to_uppercase() {
-                                out.push(u);
-                            }
-                        }
-                        Operator::ToggleCase => {
-                            if ch.is_uppercase() {
+                let alloc = self.storage.alloc;
+                with alloc = alloc {
+                    let mut out = LinearGuard::new(
+                        String::with_capacity(slice.len()),
+                        move |s| s.drop_with(alloc),
+                    );
+                    for ch in slice.chars() {
+                        match op {
+                            Operator::Lowercase => {
                                 for l in ch.to_lowercase() {
                                     out.push(l);
                                 }
-                            } else if ch.is_lowercase() {
+                            }
+                            Operator::Uppercase => {
                                 for u in ch.to_uppercase() {
                                     out.push(u);
                                 }
-                            } else {
-                                out.push(ch);
                             }
+                            Operator::ToggleCase => {
+                                if ch.is_uppercase() {
+                                    for l in ch.to_lowercase() {
+                                        out.push(l);
+                                    }
+                                } else if ch.is_lowercase() {
+                                    for u in ch.to_uppercase() {
+                                        out.push(u);
+                                    }
+                                } else {
+                                    out.push(ch);
+                                }
+                            }
+                            Operator::Delete | Operator::Change | Operator::Yank
+                            | Operator::Indent | Operator::Dedent => unreachable!(),
                         }
-                        _ => unreachable!(),
                     }
+                    buf.replace_range(span.start, span.end, out.as_str());
+                    self.cursor = clamp_normal_cursor(buf.text(), span.start);
                 }
-                buf.replace_range(span.start, span.end, out.as_str());
-                self.cursor = clamp_normal_cursor(buf.text(), span.start);
                 self.finish_recording();
                 Outcome::Handled { mutated: true, yanked: false }
             }
@@ -1792,28 +1890,34 @@ impl<'a> VimMachine<'a> {
                 let ls = line_bounds(buf.text(), span.start).start;
                 let le = line_bounds(buf.text(), span.end.saturating_sub(1).max(ls)).end;
                 let slice = &buf.text()[ls..le];
-                let mut out = OwnString::with_capacity_in(slice.len() + 16, self.alloc);
-                for (i, line) in slice.split('\n').enumerate() {
-                    if i > 0 {
-                        out.push('\n');
-                    }
-                    if op == Operator::Indent {
-                        if !line.is_empty() {
-                            out.push_str("  ");
+                let alloc = self.storage.alloc;
+                with alloc = alloc {
+                    let mut out = LinearGuard::new(
+                        String::with_capacity(slice.len() + 16),
+                        move |s| s.drop_with(alloc),
+                    );
+                    for (i, line) in slice.split('\n').enumerate() {
+                        if i > 0 {
+                            out.push('\n');
                         }
-                        out.push_str(line);
-                    } else if let Some(rest) = line.strip_prefix("  ") {
-                        out.push_str(rest);
-                    } else if let Some(rest) = line.strip_prefix('\t') {
-                        out.push_str(rest);
-                    } else if let Some(rest) = line.strip_prefix(' ') {
-                        out.push_str(rest);
-                    } else {
-                        out.push_str(line);
+                        if op == Operator::Indent {
+                            if !line.is_empty() {
+                                out.push_str("  ");
+                            }
+                            out.push_str(line);
+                        } else if let Some(rest) = line.strip_prefix("  ") {
+                            out.push_str(rest);
+                        } else if let Some(rest) = line.strip_prefix('\t') {
+                            out.push_str(rest);
+                        } else if let Some(rest) = line.strip_prefix(' ') {
+                            out.push_str(rest);
+                        } else {
+                            out.push_str(line);
+                        }
                     }
+                    buf.replace_range(ls, le, out.as_str());
+                    self.cursor = first_non_blank(buf.text(), ls);
                 }
-                buf.replace_range(ls, le, out.as_str());
-                self.cursor = first_non_blank(buf.text(), ls);
                 self.finish_recording();
                 Outcome::Handled { mutated: true, yanked: false }
             }
@@ -1821,48 +1925,54 @@ impl<'a> VimMachine<'a> {
     }
 
     fn paste_register<B: TextBuffer>(&mut self, buf: &mut B, after: bool, count: usize) -> Outcome {
-        if self.register.text.is_empty() {
+        if self.storage.register.text.is_empty() {
             return Outcome::Handled { mutated: false, yanked: false };
         }
         self.push_undo_raw(buf.text());
-        let reg_kind = self.register.kind;
-        let single = self.register.text.as_str();
-        let mut payload = OwnString::with_capacity_in(single.len() * count + 2, self.alloc);
+        let reg_kind = self.storage.register.kind;
+        let single = self.storage.register.text.as_str();
+        let alloc = self.storage.alloc;
+        with alloc = alloc {
+            let mut payload = LinearGuard::new(
+                String::with_capacity(single.len() * count + 2),
+                move |s| s.drop_with(alloc),
+            );
 
-        match reg_kind {
-            MotionKind::Charwise => {
-                for _ in 0..count {
-                    payload.push_str(single);
+            match reg_kind {
+                MotionKind::Charwise => {
+                    for _ in 0..count {
+                        payload.push_str(single);
+                    }
+                    let lb = line_bounds(buf.text(), self.cursor);
+                    let pos = if after && self.cursor < lb.end {
+                        next_char(buf.text(), self.cursor)
+                    } else {
+                        self.cursor
+                    };
+                    buf.replace_range(pos, pos, payload.as_str());
+                    self.cursor = clamp_normal_cursor(
+                        buf.text(),
+                        prev_char(buf.text(), pos + payload.len()),
+                    );
                 }
-                let lb = line_bounds(buf.text(), self.cursor);
-                let pos = if after && self.cursor < lb.end {
-                    next_char(buf.text(), self.cursor)
-                } else {
-                    self.cursor
-                };
-                buf.replace_range(pos, pos, payload.as_str());
-                self.cursor = clamp_normal_cursor(
-                    buf.text(),
-                    prev_char(buf.text(), pos + payload.len()),
-                );
-            }
-            MotionKind::Linewise => {
-                let body = single.strip_suffix('\n').unwrap_or(single);
-                let lb = line_bounds(buf.text(), self.cursor);
-                if after {
-                    for _ in 0..count {
-                        payload.push('\n');
-                        payload.push_str(body);
+                MotionKind::Linewise => {
+                    let body = single.strip_suffix('\n').unwrap_or(single);
+                    let lb = line_bounds(buf.text(), self.cursor);
+                    if after {
+                        for _ in 0..count {
+                            payload.push('\n');
+                            payload.push_str(body);
+                        }
+                        buf.replace_range(lb.end, lb.end, payload.as_str());
+                        self.cursor = first_non_blank(buf.text(), lb.end + 1);
+                    } else {
+                        for _ in 0..count {
+                            payload.push_str(body);
+                            payload.push('\n');
+                        }
+                        buf.replace_range(lb.start, lb.start, payload.as_str());
+                        self.cursor = first_non_blank(buf.text(), lb.start);
                     }
-                    buf.replace_range(lb.end, lb.end, payload.as_str());
-                    self.cursor = first_non_blank(buf.text(), lb.end + 1);
-                } else {
-                    for _ in 0..count {
-                        payload.push_str(body);
-                        payload.push('\n');
-                    }
-                    buf.replace_range(lb.start, lb.start, payload.as_str());
-                    self.cursor = first_non_blank(buf.text(), lb.start);
                 }
             }
         }

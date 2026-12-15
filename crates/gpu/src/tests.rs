@@ -2897,7 +2897,7 @@ fn emit_lir_bound_kernel_verified_gpu_air_e2e() {
     };
     use blaze_gpu_emit::gpu::{CuteLayoutAnnotation, CuteSwizzleAnnotation};
     use blaze_gpu_emit::AirGpuSafetyCert;
-    use blaze_own::{BrandedAlloc, Inline, with_brand};
+    use blaze_own::{Erased, Inline};
 
     let swizzle = Swizzle::xor(5, 0, 5);
     let sched = Schedule {
@@ -2926,9 +2926,9 @@ fn emit_lir_bound_kernel_verified_gpu_air_e2e() {
 
     // Keep the verified CuTe layout and swizzle in AIR, then compile through the unified emitter.
     let inline1 = Inline::<262_144>::new();
-    let cert1: AirGpuSafetyCert = with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&inline1, brand);
-        let module = lower_bound_kernel_to_gpu_air(&bound, "blaze_tiled_gemm", &alloc)
+    let erased1 = Erased::new(&inline1);
+    let cert1: AirGpuSafetyCert = with alloc = erased1.handle() {
+        let module = lower_bound_kernel_to_gpu_air(&bound, "blaze_tiled_gemm")
             .expect("BoundKernel lowers to GPU AIR");
         let func = &module.funcs.as_slice()[0];
         let params = module.region_params(func.root_region);
@@ -2939,13 +2939,11 @@ fn emit_lir_bound_kernel_verified_gpu_air_e2e() {
             assert_eq!(tile.swizzle, Some(CuteSwizzleAnnotation::new(5, 0, 5)));
             assert_eq!(tile.shared_bytes, 4096);
         }
-        module.free(&alloc);
+        module.free();
         let compiled = compile_bound_kernel_verified(
             &bound,
             "blaze_tiled_gemm",
             GpuBackendTarget::All,
-            &alloc,
-            &inline1,
         )
         .expect("shared operand tiles emit on all backends");
 
@@ -2963,19 +2961,17 @@ fn emit_lir_bound_kernel_verified_gpu_air_e2e() {
         assert_eq!(compiled.spirv_stats.expect("SPIR-V validated").loop_merges, 1);
         assert!(compiled.ptx_str().expect("PTX present").contains("bar.sync 0;"));
 
-        compiled.free(&alloc);
+        compiled.free();
         cert
-    });
+    };
 
     let inline2 = Inline::<262_144>::new();
-    let cert2: AirGpuSafetyCert = with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&inline2, brand);
+    let erased2 = Erased::new(&inline2);
+    let cert2: AirGpuSafetyCert = with alloc = erased2.handle() {
         let compiled = compile_bound_kernel_verified(
             &bound,
             "blaze_tiled_gemm",
             GpuBackendTarget::Wgsl,
-            &alloc,
-            &inline2,
         )
         .expect("second compile succeeds");
         let wgsl = compiled.wgsl_str().expect("WGSL present");
@@ -2986,9 +2982,9 @@ fn emit_lir_bound_kernel_verified_gpu_air_e2e() {
         assert!(wgsl.contains("fn blaze_tiled_gemm("), "WGSL missing entry:\n{wgsl}");
         assert!(wgsl.contains("workgroupBarrier();"), "WGSL missing barrier:\n{wgsl}");
         let cert = compiled.safety_cert;
-        compiled.free(&alloc);
+        compiled.free();
         cert
-    });
+    };
 
     assert_eq!(cert1, cert2, "AirGpuSafetyCert must be deterministic across runs and backends");
 }

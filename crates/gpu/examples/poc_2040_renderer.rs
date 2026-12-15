@@ -12,7 +12,7 @@
 //! - Clean-slate MSL 2.4 & WGSL shader emission via `gpu::emit_abi`.
 
 use blaze_gpu_emit::AirGpuSafetyCert;
-use blaze_own::{BrandedAlloc, Inline, with_brand};
+use blaze_own::{Erased, Inline};
 use blaze_silicon::metal::MetalDevice;
 use core::f32::consts::PI;
 use gpu::abi::{
@@ -441,14 +441,12 @@ fn verify_layouts_and_schedule() -> VerificationReport {
 
     // Real `BoundKernel -> AirGpuModule -> blaze_gpu_emit -> MSL 4.1 + AirGpuSafetyCert`.
     let inline = Inline::<262_144>::new();
-    let (lir_msl_bytes, lir_safety_cert) = with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&inline, brand);
+    let erased = Erased::new(&inline);
+    let (lir_msl_bytes, lir_safety_cert) = with alloc = erased.handle() {
         let compiled = compile_bound_kernel_verified(
             &bound,
             "poc_2040_tiled_gemm",
             GpuBackendTarget::Msl41,
-            &alloc,
-            &inline,
         )
         .expect("compile_bound_kernel_verified MSL 4.1");
         let msl_src = compiled.msl_str().expect("MSL 4.1 emitted");
@@ -456,9 +454,9 @@ fn verify_layouts_and_schedule() -> VerificationReport {
         assert!(msl_src.contains("threadgroup_barrier("));
         let bytes = msl_src.len();
         let cert = compiled.safety_cert;
-        compiled.free(&alloc);
+        compiled.free();
         (bytes, cert)
-    });
+    };
     assert!(lir_safety_cert.uniform_barriers >= 1);
 
     VerificationReport {

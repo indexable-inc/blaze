@@ -2,7 +2,7 @@
 //!
 //! Stores verified code items (`ItemRecord`), their interned names, their `unsafe` obligations,
 //! and directed call edges (`caller -> callee`) with **zero stored allocators**
-//! (`UnmanagedVec` + `BrandedAlloc` + `DropWith`).
+//! (`CompactVec` + `BrandedAlloc` + `DropWith`).
 //!
 //! Exposes strictly typed, deterministic, LLM-friendly queries (zero stringly SQL):
 //! - [`CodeDb::query_unproven_unsafe`]: every item and obligation with
@@ -16,7 +16,10 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use core::marker::PhantomData;
+
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, LinearGuard};
 
 use crate::proof_db::{BodyDigest, CertDigest, ItemId, ProofCert, ProofKey, SpecDigest};
 use crate::unsafe_prove::{AxiomReasonDigest, UnsafeObligation, UnsafeProofStatus};
@@ -163,7 +166,8 @@ pub struct UnprovenUnsafeHit {
 
 /// Owned, zero-stored-allocator result of [`CodeDb::query_unproven_unsafe`].
 pub struct UnprovenUnsafeResult<'id> {
-    hits: UnmanagedVec<'id, UnprovenUnsafeHit>,
+    _brand: PhantomData<Brand<'id>>,
+    hits: CompactVec<UnprovenUnsafeHit>,
 }
 
 impl<'id> UnprovenUnsafeResult<'id> {
@@ -187,7 +191,7 @@ impl<'id> UnprovenUnsafeResult<'id> {
 
     #[inline]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
-        self.hits.free(alloc);
+        self.hits.drop_with(*alloc.alloc());
     }
 }
 
@@ -200,7 +204,8 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for UnprovenUnsafeResult<'id> 
 
 /// Owned, zero-stored-allocator result of [`CodeDb::query_spec_impact`].
 pub struct SpecImpactResult<'id> {
-    affected_callers: UnmanagedVec<'id, ItemId>,
+    _brand: PhantomData<Brand<'id>>,
+    affected_callers: CompactVec<ItemId>,
 }
 
 impl<'id> SpecImpactResult<'id> {
@@ -225,7 +230,7 @@ impl<'id> SpecImpactResult<'id> {
 
     #[inline]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
-        self.affected_callers.free(alloc);
+        self.affected_callers.drop_with(*alloc.alloc());
     }
 }
 
@@ -247,7 +252,8 @@ pub struct HotUnverifiedEntry {
 
 /// Owned, zero-stored-allocator result of [`CodeDb::query_hottest_unverified`].
 pub struct HotUnverifiedResult<'id> {
-    entries: UnmanagedVec<'id, HotUnverifiedEntry>,
+    _brand: PhantomData<Brand<'id>>,
+    entries: CompactVec<HotUnverifiedEntry>,
 }
 
 impl<'id> HotUnverifiedResult<'id> {
@@ -271,7 +277,7 @@ impl<'id> HotUnverifiedResult<'id> {
 
     #[inline]
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
-        self.entries.free(alloc);
+        self.entries.drop_with(*alloc.alloc());
     }
 }
 
@@ -285,10 +291,11 @@ impl<'id> DropWith<&BrandedAlloc<'id, Alloc<'_>>> for HotUnverifiedResult<'id> {
 /// Content-addressed queryable code graph storing items, unsafe obligations, profile timings,
 /// proof certificates, and call edges with zero stored allocators.
 pub struct CodeDb<'id> {
-    items: UnmanagedVec<'id, ItemRecord>,
-    names: UnmanagedVec<'id, u8>,
-    obligations: UnmanagedVec<'id, UnsafeObligation>,
-    call_edges: UnmanagedVec<'id, CallEdge>,
+    _brand: PhantomData<Brand<'id>>,
+    items: CompactVec<ItemRecord>,
+    names: CompactVec<u8>,
+    obligations: CompactVec<UnsafeObligation>,
+    call_edges: CompactVec<CallEdge>,
     limits: CodeDbLimits,
 }
 
@@ -296,10 +303,11 @@ impl<'id> CodeDb<'id> {
     #[inline]
     pub const fn new(limits: CodeDbLimits) -> CodeDb<'id> {
         CodeDb {
-            items: UnmanagedVec::new(),
-            names: UnmanagedVec::new(),
-            obligations: UnmanagedVec::new(),
-            call_edges: UnmanagedVec::new(),
+            _brand: PhantomData,
+            items: CompactVec::new(),
+            names: CompactVec::new(),
+            obligations: CompactVec::new(),
+            call_edges: CompactVec::new(),
             limits,
         }
     }
@@ -386,17 +394,17 @@ impl<'id> CodeDb<'id> {
                 limit: self.limits.max_name_bytes,
             })?;
 
-        self.names
-            .try_extend_from_slice(alloc, name_bytes)
-            .map_err(|_| CodeDbError::AllocFailure)?;
-
         let item_id = ItemId(count);
-        for &ob in opts.unsafe_obligations {
-            let mut bound_ob = ob;
-            bound_ob.item_id = item_id;
-            self.obligations
-                .try_push(alloc, bound_ob)
+        with alloc = *alloc.alloc() {
+            // Reserve all three buffers before publishing any part of the item.
+            self.items.try_reserve(1).map_err(|_| CodeDbError::AllocFailure)?;
+            self.obligations.try_reserve(opts.unsafe_obligations.len())
                 .map_err(|_| CodeDbError::AllocFailure)?;
+            self.names.try_extend_from_slice(name_bytes).map_err(|_| CodeDbError::AllocFailure)?;
+            for &ob in opts.unsafe_obligations {
+                self.obligations.try_push(UnsafeObligation { item_id, ..ob })
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+            }
         }
 
         let record = ItemRecord {
@@ -409,7 +417,8 @@ impl<'id> CodeDb<'id> {
             unsafe_obligations: ObligationSpan { start: existing_obs, len: added_obs },
             proof_status: opts.proof_status,
         };
-        self.items.try_push(alloc, record).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = *alloc.alloc() { self.items.try_push(record) }
+            .map_err(|_| CodeDbError::AllocFailure)?;
         Ok(item_id)
     }
 
@@ -430,10 +439,8 @@ impl<'id> CodeDb<'id> {
                 if count >= self.limits.max_edges {
                     return Err(CodeDbError::TooManyEdges { count, limit: self.limits.max_edges });
                 }
-                self.call_edges.try_push(alloc, edge).map_err(|_| CodeDbError::AllocFailure)?;
-                if let Some(tail) = self.call_edges.as_mut_slice().get_mut(insert_pos..) {
-                    tail.rotate_right(1);
-                }
+                with alloc = *alloc.alloc() { self.call_edges.try_insert_shift(insert_pos, edge) }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
                 Ok(())
             }
         }
@@ -522,8 +529,8 @@ impl<'id> CodeDb<'id> {
     ) -> Result<ProofKey, CodeDbError> {
         let record = self.item(item_id)?;
         let mut callee_specs =
-            LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, SpecDigest>| {
-                v.free(alloc);
+            LinearGuard::new(CompactVec::new(), move |v: CompactVec<SpecDigest>| {
+                v.drop_with(*alloc.alloc());
             });
 
         // `call_edges` is sorted by `(caller, callee)`, so iterating matching edges yields callees
@@ -531,8 +538,7 @@ impl<'id> CodeDb<'id> {
         for edge in self.call_edges.as_slice() {
             if edge.caller == item_id {
                 let callee_rec = self.item(edge.callee)?;
-                callee_specs
-                    .try_push(alloc, callee_rec.spec_digest)
+                with alloc = *alloc.alloc() { callee_specs.try_push(callee_rec.spec_digest) }
                     .map_err(|_| CodeDbError::AllocFailure)?;
             }
         }
@@ -634,8 +640,8 @@ impl<'id> CodeDb<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<UnprovenUnsafeResult<'id>, CodeDbError> {
         let mut hits = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, UnprovenUnsafeHit>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<UnprovenUnsafeHit>| v.drop_with(*alloc.alloc()),
         );
 
         for rec in self.items.as_slice() {
@@ -643,21 +649,20 @@ impl<'id> CodeDb<'id> {
             for (idx, &ob) in obs.iter().enumerate() {
                 if ob.status.is_unproven() {
                     let ob_idx = u32::try_from(idx).unwrap_or(0);
-                    hits.try_push(
-                        alloc,
-                        UnprovenUnsafeHit {
+                    with alloc = *alloc.alloc() {
+                        hits.try_push(UnprovenUnsafeHit {
                             item_id: rec.item_id,
                             obligation_index: ob_idx,
                             obligation: ob,
-                        },
-                    )
+                        })
+                    }
                     .map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
         }
 
         let raw = LinearGuard::dismiss(hits);
-        Ok(UnprovenUnsafeResult { hits: raw })
+        Ok(UnprovenUnsafeResult { _brand: PhantomData, hits: raw })
     }
 
     /// Computes aggregate proof coverage across all items with zero allocations.
@@ -706,78 +711,56 @@ impl<'id> CodeDb<'id> {
         let _ = self.item(callee_id)?;
 
         let mut affected =
-            LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemId>| {
-                v.free(alloc);
+            LinearGuard::new(CompactVec::new(), move |v: CompactVec<ItemId>| {
+                v.drop_with(*alloc.alloc());
             });
 
         if change == SpecChange::BodyOnly {
             let raw = LinearGuard::dismiss(affected);
-            return Ok(SpecImpactResult { affected_callers: raw });
+            return Ok(SpecImpactResult { _brand: PhantomData, affected_callers: raw });
         }
 
-        let item_count_usize = self.items.len();
-        let mut visited =
-            LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, u8>| {
-                v.free(alloc);
-            });
-        visited
-            .try_reserve(alloc, item_count_usize)
-            .map_err(|_| CodeDbError::AllocFailure)?;
-        let mut init_i = 0;
-        while init_i < item_count_usize {
-            visited.try_push(alloc, 0u8).map_err(|_| CodeDbError::AllocFailure)?;
-            init_i += 1;
-        }
-
-        let mut worklist =
-            LinearGuard::new(UnmanagedVec::new(), move |v: UnmanagedVec<'id, ItemId>| {
-                v.free(alloc);
-            });
-
-        let root_idx = usize::try_from(callee_id.0).map_err(|_| CodeDbError::UnknownItem {
+        let scratch = *alloc.alloc();
+        let mut visited = LinearGuard::new(
+            with alloc = scratch { CompactVec::try_from_elem(false, self.items.len()) }
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |v: CompactVec<bool>| v.drop_with(scratch),
+        );
+        // Index incoming edges once. Each newly visited caller also acts as a queue entry.
+        let mut incoming = LinearGuard::new(
+            with alloc = scratch { CompactVec::try_from_slice(self.call_edges.as_slice()) }
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |v: CompactVec<CallEdge>| v.drop_with(scratch),
+        );
+        incoming.as_mut_slice().sort_unstable_by_key(|edge| edge.callee);
+        let edges = incoming.as_slice();
+        let mut next = Some(callee_id);
+        let mut cursor = 0usize;
+        let root = usize::try_from(callee_id.0).map_err(|_| CodeDbError::UnknownItem {
             item_id: callee_id,
             count: self.item_count(),
         })?;
-        if let Some(slot) = visited.as_mut_slice().get_mut(root_idx) {
-            *slot = 1;
-        }
-        worklist.try_push(alloc, callee_id).map_err(|_| CodeDbError::AllocFailure)?;
-
-        let max_pops = self.limits.max_items;
-        let mut pops: u32 = 0;
-        while let Some(target) = worklist.pop() {
-            pops = pops.saturating_add(1);
-            if pops > max_pops {
-                break;
-            }
-            for edge in self.call_edges.as_slice() {
-                if edge.callee == target {
-                    let caller_idx = match usize::try_from(edge.caller.0) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                    let already = match visited.as_slice().get(caller_idx) {
-                        Some(&flag) => flag != 0,
-                        None => true,
-                    };
-                    if !already {
-                        if let Some(slot) = visited.as_mut_slice().get_mut(caller_idx) {
-                            *slot = 1;
-                        }
-                        affected
-                            .try_push(alloc, edge.caller)
-                            .map_err(|_| CodeDbError::AllocFailure)?;
-                        worklist
-                            .try_push(alloc, edge.caller)
-                            .map_err(|_| CodeDbError::AllocFailure)?;
-                    }
+        visited[root] = true;
+        while let Some(target) = next {
+            let start = edges.partition_point(|edge| edge.callee < target);
+            for edge in edges[start..].iter().take_while(|edge| edge.callee == target) {
+                let index = usize::try_from(edge.caller.0).map_err(|_| CodeDbError::UnknownItem {
+                    item_id: edge.caller,
+                    count: self.item_count(),
+                })?;
+                if !visited[index] {
+                    visited[index] = true;
+                    with alloc = scratch { affected.try_push(edge.caller) }
+                        .map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
+            next = affected.as_slice().get(cursor).copied();
+            cursor += 1;
         }
 
         affected.as_mut_slice().sort_unstable();
         let raw = LinearGuard::dismiss(affected);
-        Ok(SpecImpactResult { affected_callers: raw })
+        Ok(SpecImpactResult { _brand: PhantomData, affected_callers: raw })
     }
 
     /// Joins live `self_cpu_ns` profile timings with verification status, returning up to `limit`
@@ -790,13 +773,13 @@ impl<'id> CodeDb<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<HotUnverifiedResult<'id>, CodeDbError> {
         let mut entries = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, HotUnverifiedEntry>| v.free(alloc),
+            CompactVec::new(),
+            move |v: CompactVec<HotUnverifiedEntry>| v.drop_with(*alloc.alloc()),
         );
 
         if limit == 0 {
             let raw = LinearGuard::dismiss(entries);
-            return Ok(HotUnverifiedResult { entries: raw });
+            return Ok(HotUnverifiedResult { _brand: PhantomData, entries: raw });
         }
 
         for rec in self.items.as_slice() {
@@ -807,17 +790,15 @@ impl<'id> CodeDb<'id> {
                 }
             }
             if rec.proof_status.is_unverified() || unproven_count > 0 {
-                entries
-                    .try_push(
-                        alloc,
-                        HotUnverifiedEntry {
-                            item_id: rec.item_id,
-                            self_cpu_ns: rec.self_cpu_ns,
-                            proof_status: rec.proof_status,
-                            unproven_unsafe_count: unproven_count,
-                        },
-                    )
-                    .map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = *alloc.alloc() {
+                    entries.try_push(HotUnverifiedEntry {
+                        item_id: rec.item_id,
+                        self_cpu_ns: rec.self_cpu_ns,
+                        proof_status: rec.proof_status,
+                        unproven_unsafe_count: unproven_count,
+                    })
+                }
+                .map_err(|_| CodeDbError::AllocFailure)?;
             }
         }
 
@@ -831,15 +812,15 @@ impl<'id> CodeDb<'id> {
         }
 
         let raw = LinearGuard::dismiss(entries);
-        Ok(HotUnverifiedResult { entries: raw })
+        Ok(HotUnverifiedResult { _brand: PhantomData, entries: raw })
     }
 
     /// Releases all backing buffers explicitly.
     pub fn free(self, alloc: &BrandedAlloc<'id, Alloc<'_>>) {
-        self.items.free(alloc);
-        self.names.free(alloc);
-        self.obligations.free(alloc);
-        self.call_edges.free(alloc);
+        self.items.drop_with(*alloc.alloc());
+        self.names.drop_with(*alloc.alloc());
+        self.obligations.drop_with(*alloc.alloc());
+        self.call_edges.drop_with(*alloc.alloc());
     }
 }
 

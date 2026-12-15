@@ -4,10 +4,11 @@
 //! entity, custom typed dataframe column renderers (file/folder icons, proportional size bars,
 //! human relative times, status dots), and an inline `$ ...` recessed composer.
 
-use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith};
 use blaze_sh::lex::{HighlightSpan, highlight};
 use blaze_sh::{
-    Bytes, ColDisplay, DateTime, PathKind, Record, ShellError, Table, Value, format_relative_time,
+    Bytes, ColDisplay, DateTime, PathKind, Record, Scoped, ShellError, Table, Value, format_relative_time,
     line_col,
 };
 use blaze_vim::{CursorShape, Mode as VimMode};
@@ -2039,10 +2040,7 @@ fn layout_block(
 
     let cmd_x = x0 + 1.8 * m.cw;
     let cmd_max_x = (rx - 8.0).max(cmd_x + 100.0);
-    let spans: Vec<HighlightSpan> = highlight(&block.source, Alloc::global())
-        .iter()
-        .cloned()
-        .collect();
+    let spans = highlight(&block.source, Alloc::global());
     let cmd_h = layout_highlighted_source(
         scene,
         &block.source,
@@ -2396,13 +2394,13 @@ fn with_cached_open_preview<R>(
     block_id: u64,
     fname: &str,
     bytes: &[u8],
-    f: impl FnOnce(&blaze_preview::PreviewDoc<'static>) -> R,
+    f: impl FnOnce(&blaze_preview::PreviewDoc) -> R,
 ) -> R {
     use core::cell::RefCell;
     use std::collections::HashMap;
 
     thread_local! {
-        static CACHE: RefCell<HashMap<(u64, String, usize), blaze_preview::PreviewDoc<'static>>> =
+        static CACHE: RefCell<HashMap<(u64, String, usize), Scoped<'static, blaze_preview::PreviewDoc>>> =
             RefCell::new(HashMap::new());
     }
     CACHE.with(|cell| {
@@ -2418,14 +2416,11 @@ fn with_cached_open_preview<R>(
                 max_lines: 240,
                 max_cell_chars: 96,
             };
-            let doc = blaze_preview::build_preview(
-                fname,
-                bytes,
-                bytes.len() as u64,
-                open_limits,
-                Alloc::global(),
-            );
-            map.insert(key.clone(), doc);
+            let alloc = Alloc::global();
+            let doc = with alloc = alloc {
+                blaze_preview::build_preview(fname, bytes, bytes.len() as u64, open_limits)
+            };
+            map.insert(key.clone(), Scoped::new(doc, alloc));
         }
         let doc = map.get(&key).expect("just inserted");
         f(doc)
@@ -3023,7 +3018,7 @@ fn layout_table(
             }
             Some(GitStatusTree {
                 name_col: fc,
-                rows: git_status_tree_rows(&entries, Alloc::global()),
+                rows: with alloc = Alloc::global() { git_status_tree_rows(&entries) },
             })
         }
         _ => None,
@@ -4523,7 +4518,7 @@ const DATAFRAME_TREE_STEP: f32 = 18.0;
 struct GitStatusTree {
     /// The path column the tree is drawn in.
     name_col: usize,
-    rows: blaze_own::AVec<'static, GitTreeRow>,
+    rows: Scoped<'static, CapVec<GitTreeRow>>,
 }
 
 /// One drawn row of a [`GitStatusTree`].
@@ -4574,9 +4569,9 @@ fn is_git_status_table(table: &Table<'_>, name_col: usize) -> bool {
 
 /// Split a repo-relative path into segments; the last keeps a trailing `/` (an untracked
 /// directory as git reports it), and empty segments from doubled slashes are dropped.
-fn split_git_tree_path<'p, 'a>(path: &'p str, alloc: Alloc<'a>) -> blaze_own::AVec<'a, &'p str> {
+fn split_git_tree_path<'p>(path: &'p str) -> CapVec<&'p str> using alloc: Alloc<'_> {
     let body = path.strip_suffix('/').unwrap_or(path);
-    let mut segs: blaze_own::AVec<'a, &'p str> = blaze_own::AVec::new_in(alloc);
+    let mut segs = CapVec::new();
     let mut start = 0usize;
     for (i, b) in body.bytes().enumerate() {
         if b == b'/' {
@@ -4595,50 +4590,47 @@ fn split_git_tree_path<'p, 'a>(path: &'p str, alloc: Alloc<'a>) -> blaze_own::AV
 /// Lay `(table_row, path)` entries out as a rough `eza --tree` scoped to them: sorted by path
 /// segments, each directory a row above its entries, a directory whose only child is a directory
 /// collapsed into one row (`crates/blaze-shell/src/`), and leaves showing their last segment.
-fn git_status_tree_rows<'a>(entries: &[(usize, &str)], alloc: Alloc<'a>) -> blaze_own::AVec<'a, GitTreeRow> {
-    let mut items: blaze_own::AVec<'a, (usize, blaze_own::AVec<'a, &str>)> =
-        blaze_own::AVec::with_capacity_in(entries.len(), alloc);
+fn git_status_tree_rows<'a>(entries: &[(usize, &str)]) -> Scoped<'a, CapVec<GitTreeRow>>
+using alloc: Alloc<'a> {
+    let mut items = CapVec::with_capacity(entries.len());
     for &(row, path) in entries {
-        items.push((row, split_git_tree_path(path, alloc)));
+        items.push((row, split_git_tree_path(path)));
     }
-    items.sort_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()).then(a.0.cmp(&b.0)));
-    let mut out = blaze_own::AVec::with_capacity_in(items.len() * 2, alloc);
-    let mut rails: blaze_own::AVec<'a, bool> = blaze_own::AVec::new_in(alloc);
-    push_git_tree_level(&items, 0, true, &mut rails, &mut out, alloc);
-    out
+    crate::sort_owned_rows(items.as_mut_slice(), |a, b| {
+        a.1.as_slice().cmp(b.1.as_slice()).then(a.0.cmp(&b.0))
+    });
+    let mut out = CapVec::with_capacity(items.len() * 2);
+    let mut rails = CapVec::new();
+    push_git_tree_level(&items, 0, true, &mut rails, &mut out);
+    rails.free();
+    items.drop_with_fn(alloc, |(_, segs)| segs.drop_with(alloc));
+    Scoped::new(out, alloc)
 }
 
 /// Emit the rows for `items` (sorted, sharing their first `level` segments). Top-level rows
 /// carry no guides; deeper rows get one `│`/blank per elbowed ancestor in `rails`, then an elbow.
-fn push_git_tree_level<'p, 'a>(
-    items: &[(usize, blaze_own::AVec<'a, &'p str>)],
+fn push_git_tree_level(
+    items: &[(usize, CapVec<&str>)],
     level: usize,
     top: bool,
-    rails: &mut blaze_own::AVec<'a, bool>,
-    out: &mut blaze_own::AVec<'a, GitTreeRow>,
-    alloc: Alloc<'a>,
-) {
+    rails: &mut CapVec<bool>,
+    out: &mut CapVec<GitTreeRow>,
+) using alloc: Alloc<'_> {
     // Group into leaves (one item ending here) and directories (items sharing segment `level`).
-    let mut groups: blaze_own::AVec<'a, (usize, usize, bool)> = blaze_own::AVec::new_in(alloc);
     let mut i = 0usize;
     while i < items.len() {
+        let start = i;
         let segs = &items[i].1;
-        if segs.len() <= level + 1 {
-            groups.push((i, i + 1, false));
-            i += 1;
-            continue;
+        let is_dir = segs.len() > level + 1;
+        i += 1;
+        if is_dir {
+            let seg = segs[level];
+            while i < items.len() && items[i].1.len() > level + 1 && items[i].1[level] == seg {
+                i += 1;
+            }
         }
-        let seg = segs[level];
-        let mut j = i + 1;
-        while j < items.len() && items[j].1.len() > level + 1 && items[j].1[level] == seg {
-            j += 1;
-        }
-        groups.push((i, j, true));
-        i = j;
-    }
-    let n_groups = groups.len();
-    for (k, &(start, end, is_dir)) in groups.iter().enumerate() {
-        let is_last = k + 1 == n_groups;
+        let end = i;
+        let is_last = end == items.len();
         let mut prefix = String::new();
         if !top {
             for &continues in rails.iter() {
@@ -4679,7 +4671,7 @@ fn push_git_tree_level<'p, 'a>(
         if !top {
             rails.push(!is_last);
         }
-        push_git_tree_level(group, next, false, rails, out, alloc);
+        push_git_tree_level(group, next, false, rails, out);
         if !top {
             rails.pop();
         }
@@ -10344,8 +10336,9 @@ mod tests {
             },
         };
         let alloc = blaze_own::testing::heap().alloc();
+        let rows = with alloc = alloc { git_status_tree_rows(&entries) };
         assert_eq!(
-            git_status_tree_rows(&entries, alloc).as_slice(),
+            rows.as_slice(),
             [
                 entry("", 3, "README.md"),
                 dir("", "crates/", "crates/"),
@@ -10358,8 +10351,11 @@ mod tests {
             ]
         );
         // A single shared chain collapses into one top-level directory row.
+        let collapsed = with alloc = alloc {
+            git_status_tree_rows(&[(0, "a/b/c.rs"), (1, "a/b/d.rs")])
+        };
         assert_eq!(
-            git_status_tree_rows(&[(0, "a/b/c.rs"), (1, "a/b/d.rs")], alloc).as_slice(),
+            collapsed.as_slice(),
             [
                 dir("", "a/b/", "a/b/"),
                 entry("├── ", 0, "c.rs"),

@@ -3,13 +3,11 @@
 //! Because [`blaze_cad_field::Graph`] is hash-consed and append-only, every [`Solid`] `NodeId`
 //! created before a checkpoint remains valid forever after rollback or undo. [`ModelTx`] stores
 //! compact packed snapshots of `Model::parts()` and `Model::features()` in zero-stored-allocator
-//! [`UnmanagedVec`] buffers tied to a [`BrandedAlloc`] (rule 11, zero `stored_alloc_adts`).
+//! [`CompactVec`] buffers grown and released with the same [`Alloc`] capability.
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
-use blaze_own::{BrandedAlloc, DropWith, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, cap::CompactVec};
 
 use crate::{Model, ModelError, Part, PartFeature};
 
@@ -33,27 +31,27 @@ fn snapshot<T>(pool: &[T], start: u32, len: u32) -> Option<&[T]> {
 
 /// Zero-stored-allocator copy-on-write scene transaction stack over immutable [`Part`] slices.
 ///
-/// Use inside `blaze_own::with_brand` with a `&BrandedAlloc<'id, A>`:
+/// Use the same allocator for checkpoint creation and teardown.
 /// - [`ModelTx::checkpoint`] captures the current immutable `parts` and `features` slices.
 /// - [`ModelTx::rollback`] restores a specific [`CheckpointId`] and discards newer checkpoints.
 /// - [`ModelTx::undo`] pops the latest checkpoint and restores the model to it.
-/// - [`ModelTx::free`] (or [`DropWith`]) releases the backing buffers through the branded allocator.
+/// - [`ModelTx::free`] (or [`DropWith`]) releases the backing buffers through the active allocator.
 #[blaze::linear]
-pub struct ModelTx<'id> {
-    parts_pool: UnmanagedVec<'id, Part>,
-    features_pool: UnmanagedVec<'id, PartFeature>,
-    checkpoints: UnmanagedVec<'id, CheckpointSpan>,
+pub struct ModelTx {
+    parts_pool: CompactVec<Part>,
+    features_pool: CompactVec<PartFeature>,
+    checkpoints: CompactVec<CheckpointSpan>,
     most_checkpoints: u32,
 }
 
-impl<'id> ModelTx<'id> {
+impl ModelTx {
     /// Creates an empty transaction stack bounded to at most `most_checkpoints` saved snapshots
     /// (zero allocations at construction).
-    pub const fn new(most_checkpoints: u32) -> ModelTx<'id> {
+    pub const fn new(most_checkpoints: u32) -> ModelTx {
         ModelTx {
-            parts_pool: UnmanagedVec::new(),
-            features_pool: UnmanagedVec::new(),
-            checkpoints: UnmanagedVec::new(),
+            parts_pool: CompactVec::new(),
+            features_pool: CompactVec::new(),
+            checkpoints: CompactVec::new(),
             most_checkpoints,
         }
     }
@@ -69,11 +67,8 @@ impl<'id> ModelTx<'id> {
     }
 
     /// Captures an immutable snapshot of `model`'s parts and features onto the transaction stack.
-    pub fn checkpoint<A: Allocator>(
-        &mut self,
-        model: &Model<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<CheckpointId, ModelError> {
+    pub fn checkpoint(&mut self, model: &Model<'_>) -> Result<CheckpointId, ModelError>
+    using alloc: Alloc<'_> {
         let cur_depth = self.depth();
         if cur_depth >= self.most_checkpoints {
             return Err(ModelError::TooManyParts { most: self.most_checkpoints });
@@ -93,17 +88,17 @@ impl<'id> ModelTx<'id> {
         let prev_parts_len = self.parts_pool.len();
         let prev_feat_len = self.features_pool.len();
 
-        if self.parts_pool.try_extend_from_slice(alloc, parts).is_err() {
+        if self.parts_pool.try_extend_from_slice(parts).is_err() {
             self.parts_pool.truncate(prev_parts_len);
             return Err(ModelError::Alloc { what: "tx parts snapshot" });
         }
-        if self.features_pool.try_extend_from_slice(alloc, features).is_err() {
+        if self.features_pool.try_extend_from_slice(features).is_err() {
             self.parts_pool.truncate(prev_parts_len);
             self.features_pool.truncate(prev_feat_len);
             return Err(ModelError::Alloc { what: "tx features snapshot" });
         }
         let span = CheckpointSpan { parts_start, parts_len, features_start, features_len };
-        if self.checkpoints.try_push(alloc, span).is_err() {
+        if self.checkpoints.try_push(span).is_err() {
             self.parts_pool.truncate(prev_parts_len);
             self.features_pool.truncate(prev_feat_len);
             return Err(ModelError::Alloc { what: "tx checkpoint stack" });
@@ -185,15 +180,15 @@ impl<'id> ModelTx<'id> {
 
     /// Releases all transaction snapshot buffers through `alloc`.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.checkpoints.free(alloc);
-        self.features_pool.free(alloc);
-        self.parts_pool.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.checkpoints.free();
+        self.features_pool.free();
+        self.parts_pool.free();
     }
 }
 
-impl<'id, A: Allocator> DropWith<&BrandedAlloc<'id, A>> for ModelTx<'id> {
-    fn drop_with(self, alloc: &BrandedAlloc<'id, A>) {
-        self.free(alloc);
+impl<'a> DropWith<Alloc<'a>> for ModelTx {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        with alloc = alloc { self.free() }
     }
 }

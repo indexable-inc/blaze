@@ -17,7 +17,7 @@
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_math::{Aabb3, Affine3, Mat3, Vec3};
 use blaze_own::planted::Planted;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_units::{Angle, Plain};
 
 use crate::Limits;
@@ -54,8 +54,8 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
     let y = e.leaf(Op::Y)?;
     let z = e.leaf(Op::Z)?;
     let mut memo: Map<(NodeId, [u32; 3]), u32, FixedState, Alloc<'a>> = Map::new(MapOpts { hasher: FixedState, alloc: o.alloc, capacity: None });
-    let mut stack: AVec<'a, Frame> = Vec::new_in(o.alloc);
-    stack.push(Frame::new(root, [x, y, z]));
+    let mut stack = with alloc = o.alloc { crate::work_vec::<Frame>(0) };
+    with alloc = o.alloc { stack.push(Frame::new(root, [x, y, z])) };
     while let Some(top) = stack.last().copied() {
         if !top.ready {
             if memo.get(&(top.id, top.at)).is_some() {
@@ -70,7 +70,7 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
             }
             for &kid in f.kids[..f.n].iter().rev() {
                 if memo.get(&kid).is_none() {
-                    stack.push(Frame::new(kid.0, kid.1));
+                    with alloc = o.alloc { stack.push(Frame::new(kid.0, kid.1)) };
                 }
             }
             continue;

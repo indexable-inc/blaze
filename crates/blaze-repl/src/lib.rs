@@ -1,9 +1,8 @@
 //! Sans-IO PL-first persistent Rust JIT REPL core (`blaze-repl`).
 //!
 //! Design principles:
-//! - **Zero stored allocators**: all persistent structs use Blaze's hardware-floor branded
-//!   unmanaged containers (`UnmanagedString<'id>`, `UnmanagedVec<'id, T>`, `BrandedAlloc<'id, A>`,
-//!   `DropWith`), keeping headers at 16 B per collection with `NonNull` niches preserved.
+//! - **Zero stored allocators**: compact strings and vectors use the caller's allocator for
+//!   growth and teardown, keeping 16-byte headers on 64-bit targets.
 //! - **Live cross-turn state in RAM (0 re-execution, 0 `Serialize`)**: persistent bindings live in
 //!   a type-erased [`ReplStateTable`] guarded by transitive 32-byte BLAKE3 `layout_hash`es. Handles
 //!   like `CodeDb` or `GpuBuf` stay alive across turns and are borrowed (`&T` / `&mut T`) or moved
@@ -34,9 +33,8 @@ use blaze_json::{
     FromJsonError, Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in,
     to_string_in,
 };
-use blaze_own::{
-    BrandedAlloc, DropWith, String, UnmanagedString, UnmanagedVec, Vec, replace_linear,
-};
+use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, String as WireString, Vec as WireVec};
 
 pub mod pipeline;
 pub mod pipeline_data;
@@ -133,35 +131,35 @@ impl<A: Allocator + Clone> FromValue<A> for ReplEdition {
 
 impl<B: Allocator + Clone> ToValue<B> for ReplEdition {
     fn to_value(&self, alloc: B) -> Value<B> {
-        Value::Text(String::from_str_in(self.as_str(), alloc))
+        Value::Text(WireString::from_str_in(self.as_str(), alloc))
     }
 }
 
 /// Typed staging error returned by [`ReplSession::stage`] (zero stored allocator).
 #[blaze::linear]
-pub enum ReplError<'id> {
+pub enum ReplError {
     /// Unknown or malformed `:...` meta-command.
-    UnknownMetaCommand(UnmanagedString<'id>),
+    UnknownMetaCommand(CompactString),
 }
 
-impl<'id> ReplError<'id> {
+impl ReplError {
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         match self {
-            Self::UnknownMetaCommand(cmd) => cmd.free(alloc),
+            Self::UnknownMetaCommand(cmd) => cmd.free(),
         }
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ReplError<'id> {
+impl<'a> DropWith<Alloc<'a>> for ReplError {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
-impl fmt::Display for ReplError<'_> {
+impl fmt::Display for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownMetaCommand(cmd) => write!(
@@ -173,7 +171,7 @@ impl fmt::Display for ReplError<'_> {
     }
 }
 
-impl fmt::Debug for ReplError<'_> {
+impl fmt::Debug for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownMetaCommand(cmd) => {
@@ -184,62 +182,47 @@ impl fmt::Debug for ReplError<'_> {
 }
 
 /// Zero-stored-allocator diagnostic record matching [`blaze_api::Diagnostic`] wire schema byte-for-byte.
+#[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub struct EvalDiagnostic<'id> {
+pub struct EvalDiagnostic {
     pub severity: DiagnosticSeverity,
-    pub code: Option<UnmanagedString<'id>>,
-    pub message: UnmanagedString<'id>,
-    pub file: Option<UnmanagedString<'id>>,
+    pub code: Option<CompactString>,
+    pub message: CompactString,
+    pub file: Option<CompactString>,
     pub line: Option<u32>,
     pub column: Option<u32>,
 }
 
-impl<'id> EvalDiagnostic<'id> {
-    /// Convert from a [`blaze_api::Diagnostic`] into branded unmanaged storage.
-    pub fn from_api<A: Allocator, B: Allocator>(
-        diag: &Diagnostic<B>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Self {
+impl EvalDiagnostic {
+    /// Convert from a [`blaze_api::Diagnostic`] into compact storage.
+    pub fn from_api<B: Allocator>(diag: &Diagnostic<B>) -> Self using alloc: Alloc<'_> {
         Self {
             severity: diag.severity,
-            code: diag.code.as_ref().map(|s| UnmanagedString::from_str_in(alloc, s.as_str())),
-            message: UnmanagedString::from_str_in(alloc, diag.message.as_str()),
-            file: diag.file.as_ref().map(|s| UnmanagedString::from_str_in(alloc, s.as_str())),
+            code: diag.code.as_ref().map(|s| CompactString::from_str(s.as_str())),
+            message: CompactString::from_str(diag.message.as_str()),
+            file: diag.file.as_ref().map(|s| CompactString::from_str(s.as_str())),
             line: diag.line,
             column: diag.column,
         }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         self.code.drop_with(alloc);
-        self.message.free(alloc);
+        self.message.free();
         self.file.drop_with(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EvalDiagnostic<'id> {
+impl<'a> DropWith<Alloc<'a>> for EvalDiagnostic {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free() }
     }
 }
 
-impl PartialEq<EvalDiagnostic<'_>> for EvalDiagnostic<'_> {
-    fn eq(&self, other: &EvalDiagnostic<'_>) -> bool {
-        opt_ustr_eq(&self.code, &other.code)
-            && opt_ustr_eq(&self.file, &other.file)
-            && self.severity == other.severity
-            && self.message.as_str() == other.message.as_str()
-            && self.line == other.line
-            && self.column == other.column
-    }
-}
-
-impl Eq for EvalDiagnostic<'_> {}
-
-impl fmt::Debug for EvalDiagnostic<'_> {
+impl fmt::Debug for EvalDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EvalDiagnostic")
             .field("severity", &self.severity)
@@ -252,7 +235,7 @@ impl fmt::Debug for EvalDiagnostic<'_> {
     }
 }
 
-impl<B: Allocator + Clone> ToValue<B> for EvalDiagnostic<'_> {
+impl<B: Allocator + Clone> ToValue<B> for EvalDiagnostic {
     fn to_value(&self, alloc: B) -> Value<B> {
         let mut map = Map::new_in(alloc.clone());
         put(&mut map, "severity", &self.severity, &alloc);
@@ -275,67 +258,50 @@ impl<B: Allocator + Clone> ToValue<B> for EvalDiagnostic<'_> {
 
 /// Structured evaluation response shared by interactive TTY, `blaze repl -e --json`, and `blaze mcp`.
 ///
-/// Stores **zero allocators** (`UnmanagedString<'id>` + `UnmanagedVec<'id, EvalDiagnostic<'id>>`).
+/// Stores **zero allocators** (`CompactString` + `CompactVec<EvalDiagnostic>`).
+#[derive(PartialEq, Eq)]
 #[blaze::linear]
-pub struct EvalResponse<'id> {
+pub struct EvalResponse {
     pub ok: bool,
     pub turn: u64,
-    pub value: Option<UnmanagedString<'id>>,
-    pub stdout: UnmanagedString<'id>,
-    pub stderr: UnmanagedString<'id>,
-    pub diagnostics: UnmanagedVec<'id, EvalDiagnostic<'id>>,
+    pub value: Option<CompactString>,
+    pub stdout: CompactString,
+    pub stderr: CompactString,
+    pub diagnostics: CompactVec<EvalDiagnostic>,
     pub wall_ms: u64,
 }
 
-impl<'id> EvalResponse<'id> {
+impl EvalResponse {
     /// Construct a successful response with no diagnostics.
     pub const fn ok(
         turn: u64,
-        value: Option<UnmanagedString<'id>>,
-        stdout: UnmanagedString<'id>,
-        stderr: UnmanagedString<'id>,
+        value: Option<CompactString>,
+        stdout: CompactString,
+        stderr: CompactString,
         wall_ms: u64,
     ) -> Self {
-        Self { ok: true, turn, value, stdout, stderr, diagnostics: UnmanagedVec::new(), wall_ms }
+        Self { ok: true, turn, value, stdout, stderr, diagnostics: CompactVec::new(), wall_ms }
     }
 
+    /// The MCP tool still supplies a branded allocator at this boundary.
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.value.drop_with(alloc);
-        self.stdout.free(alloc);
-        self.stderr.free(alloc);
-        self.diagnostics.free_elements_with(alloc);
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'_, A>) {
+        self.drop_with(Erased::new(alloc.alloc()).handle());
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for EvalResponse<'id> {
+impl<'a> DropWith<Alloc<'a>> for EvalResponse {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.value.drop_with(alloc);
+        self.stdout.drop_with(alloc);
+        self.stderr.drop_with(alloc);
+        self.diagnostics.drop_with_alloc_elems(alloc);
     }
 }
 
-impl PartialEq<EvalResponse<'_>> for EvalResponse<'_> {
-    fn eq(&self, other: &EvalResponse<'_>) -> bool {
-        self.ok == other.ok
-            && self.turn == other.turn
-            && opt_ustr_eq(&self.value, &other.value)
-            && self.stdout.as_str() == other.stdout.as_str()
-            && self.stderr.as_str() == other.stderr.as_str()
-            && self.diagnostics.len() == other.diagnostics.len()
-            && self
-                .diagnostics
-                .iter()
-                .zip(other.diagnostics.iter())
-                .all(|(a, b)| a == b)
-            && self.wall_ms == other.wall_ms
-    }
-}
-
-impl Eq for EvalResponse<'_> {}
-
-impl fmt::Debug for EvalResponse<'_> {
+impl fmt::Debug for EvalResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EvalResponse")
             .field("ok", &self.ok)
@@ -349,7 +315,7 @@ impl fmt::Debug for EvalResponse<'_> {
     }
 }
 
-impl<B: Allocator + Clone> ToValue<B> for EvalResponse<'_> {
+impl<B: Allocator + Clone> ToValue<B> for EvalResponse {
     fn to_value(&self, alloc: B) -> Value<B> {
         let mut map = Map::new_in(alloc.clone());
         put(&mut map, "ok", &self.ok, &alloc);
@@ -360,90 +326,64 @@ impl<B: Allocator + Clone> ToValue<B> for EvalResponse<'_> {
         put(&mut map, "stdout", self.stdout.as_str(), &alloc);
         put(&mut map, "stderr", self.stderr.as_str(), &alloc);
 
-        let mut diags = Vec::with_capacity_in(self.diagnostics.len(), alloc.clone());
+        let mut diags = WireVec::with_capacity_in(self.diagnostics.len(), alloc.clone());
         for d in self.diagnostics.iter() {
             diags.push(d.to_value(alloc.clone()));
         }
-        map.insert(String::from_str_in("diagnostics", alloc.clone()), Value::List(diags));
+        map.insert(WireString::from_str_in("diagnostics", alloc.clone()), Value::List(diags));
         put(&mut map, "wall_ms", &self.wall_ms, &alloc);
         Value::Map(map)
     }
 }
 
-/// Strictly decode an [`EvalResponse`] from canonical JSON into branded unmanaged storage.
+/// Strictly decode an [`EvalResponse`] from canonical JSON into compact storage.
 ///
 /// Refuses unknown keys, missing required fields, wrong JSON types, and duplicate keys via
 /// [`blaze_data::Cursor`].
-pub fn decode_eval_response_json<'id, A: Allocator + Clone>(
+pub fn decode_eval_response_json<'a>(
     json: &str,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<EvalResponse<'id>, FromJsonError<A>> {
-    let raw_alloc = alloc.alloc().clone();
-    let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, raw_alloc.clone())?;
-    let cursor = Cursor::root(&val, raw_alloc.clone());
-    let mut built: Option<EvalResponse<'id>> = None;
-    let parsed = cursor.fields(|f| {
+) -> Result<EvalResponse, FromJsonError<Alloc<'a>>> using alloc: Alloc<'a> {
+    let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, alloc)?;
+    let cursor = Cursor::root(&val, alloc);
+    // Strict field validation can fail after the callback returns. Only construct
+    // linear owners once the cursor has also checked for unknown fields.
+    let (ok, turn, value, stdout, stderr, api_diags, wall_ms) = cursor.fields(|f| {
         let ok: bool = f.take("ok")?;
         let turn: u64 = f.take("turn")?;
-        let value_opt: Option<String<A>> = f.take_opt("value")?;
-        let stdout_s: String<A> = f.take("stdout")?;
-        let stderr_s: String<A> = f.take("stderr")?;
-        let api_diags: Vec<Diagnostic<A>, A> = match f.cursor_opt("diagnostics")? {
-            Some(dc) => dc.get::<Vec<Diagnostic<A>, A>>()?,
-            None => Vec::new_in(raw_alloc.clone()),
+        let value = match f.cursor_opt("value")? {
+            Some(c) if !c.is_null() => Some(c.text()?),
+            Some(_) | None => None,
+        };
+        let stdout = f.cursor("stdout")?.text()?;
+        let stderr = f.cursor("stderr")?.text()?;
+        let api_diags = match f.cursor_opt("diagnostics")? {
+            Some(dc) => dc.get::<WireVec<Diagnostic<Alloc<'a>>, Alloc<'a>>>()?,
+            None => WireVec::new_in(alloc),
         };
         let wall_ms: u64 = f.take("wall_ms")?;
-
-        let mut diagnostics = UnmanagedVec::with_capacity_in(alloc, api_diags.len());
-        for d in api_diags.iter() {
-            diagnostics.push(alloc, EvalDiagnostic::from_api(d, alloc));
-        }
-
-        if let Some(old) = replace_linear(
-            &mut built,
-            Some(EvalResponse {
-                ok,
-                turn,
-                value: value_opt.map(|s| UnmanagedString::from_str_in(alloc, s.as_str())),
-                stdout: UnmanagedString::from_str_in(alloc, stdout_s.as_str()),
-                stderr: UnmanagedString::from_str_in(alloc, stderr_s.as_str()),
-                diagnostics,
-                wall_ms,
-            }),
-        ) {
-            old.free(alloc);
-        }
-        Ok::<(), ShapeError<A>>(())
-    });
-    match parsed {
-        Ok(()) => Ok(built.expect("fields callback populated EvalResponse")),
-        Err(err) => {
-            if let Some(resp) = built {
-                resp.free(alloc);
-            }
-            Err(FromJsonError::Shape(err))
-        }
+        Ok::<_, ShapeError<Alloc<'a>>>((ok, turn, value, stdout, stderr, api_diags, wall_ms))
+    })?;
+    let mut diagnostics = CompactVec::with_capacity(api_diags.len());
+    for d in api_diags.iter() {
+        diagnostics.push(EvalDiagnostic::from_api(d));
     }
+    Ok(EvalResponse {
+        ok,
+        turn,
+        value: value.map(|s| CompactString::from_str(s)),
+        stdout: CompactString::from_str(stdout),
+        stderr: CompactString::from_str(stderr),
+        diagnostics,
+        wall_ms,
+    })
 }
 
-/// Encode an [`EvalResponse`] as deterministic compact JSON (sorted keys) into `UnmanagedString`.
-pub fn encode_eval_response_json<'id, A: Allocator + Clone>(
-    response: &EvalResponse<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
-    let raw_alloc = alloc.alloc().clone();
-    let val = response.to_value(raw_alloc.clone());
-    match to_string_in(&val, JsonWriteOptions::COMPACT, raw_alloc) {
-        Ok(text) => UnmanagedString::from_str_in(alloc, text.as_str()),
+/// Encode an [`EvalResponse`] as deterministic compact JSON (sorted keys).
+pub fn encode_eval_response_json(response: &EvalResponse) -> CompactString using alloc: Alloc<'_> {
+    let val = response.to_value(alloc);
+    match to_string_in(&val, JsonWriteOptions::COMPACT, alloc) {
+        Ok(text) => CompactString::from_str(text.as_str()),
         Err(_) => unreachable!("EvalResponse contains no Value::Bytes or non-finite floats"),
-    }
-}
-
-fn opt_ustr_eq(a: &Option<UnmanagedString<'_>>, b: &Option<UnmanagedString<'_>>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) => x.as_str() == y.as_str(),
-        (None, None) => true,
-        (Some(_), None) | (None, Some(_)) => false,
     }
 }
 
@@ -453,5 +393,5 @@ fn put<B: Allocator + Clone, T: ToValue<B> + ?Sized>(
     value: &T,
     alloc: &B,
 ) {
-    map.insert(String::from_str_in(key, alloc.clone()), value.to_value(alloc.clone()));
+    map.insert(WireString::from_str_in(key, alloc.clone()), value.to_value(alloc.clone()));
 }

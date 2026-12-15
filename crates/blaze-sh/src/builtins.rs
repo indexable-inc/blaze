@@ -7,12 +7,15 @@
 use core::cmp::Ordering;
 use core::fmt::Write as _;
 
-use blaze_own::{ARc, AString, AVec, Alloc, Rc, Share};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{ARc, Alloc, Rc, Share};
+
+use crate::Scoped;
 
 use crate::ast::{BinaryOp, CallArg, CallExpr, Expr, ExprKind, PathKey};
 use crate::error::{ErrorKind, ShellError};
 use crate::machine::{Control, Evaluator};
-use crate::persist::PVec;
+use crate::persist::{PMap, PVec};
 use crate::protocol::{Answer, BuiltinSpec, FsOp, Request, StreamChunk};
 use crate::span::Span;
 use crate::value::{
@@ -871,55 +874,61 @@ pub(crate) fn f64_powf(base: f64, exp: f64) -> f64 {
     f64_exp(exp * f64_ln(base))
 }
 
-pub(crate) fn str_to_lowercase<'a>(s: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(s.len(), alloc);
-    for ch in s.chars() {
-        for lc in ch.to_lowercase() {
-            out.push(lc);
-        }
-    }
-    out
-}
-
-pub(crate) fn str_to_uppercase<'a>(s: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(s.len(), alloc);
-    for ch in s.chars() {
-        for uc in ch.to_uppercase() {
-            out.push(uc);
-        }
-    }
-    out
-}
-
-fn str_replace_in<'a>(s: &str, find: &str, repl: &str, all: bool, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::with_capacity_in(s.len(), alloc);
-    if find.is_empty() {
-        if all {
-            out.push_str(repl);
-            for ch in s.chars() {
-                out.push(ch);
-                out.push_str(repl);
+pub(crate) fn str_to_lowercase<'a>(s: &str, alloc: Alloc<'a>) -> Scoped<'a, String> {
+    with alloc = alloc {
+        let mut out = Scoped::new(String::with_capacity(s.len()), alloc);
+        for ch in s.chars() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
             }
-        } else {
-            out.push_str(repl);
-            out.push_str(s);
         }
-        return out;
+        out
     }
-    let mut rest = s;
-    while let Some(pos) = rest.find(find) {
-        out.push_str(&rest[..pos]);
-        out.push_str(repl);
-        rest = &rest[pos + find.len()..];
-        if !all {
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
-fn ext_lowercase<'a>(path: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
+pub(crate) fn str_to_uppercase<'a>(s: &str, alloc: Alloc<'a>) -> Scoped<'a, String> {
+    with alloc = alloc {
+        let mut out = Scoped::new(String::with_capacity(s.len()), alloc);
+        for ch in s.chars() {
+            for uc in ch.to_uppercase() {
+                out.push(uc);
+            }
+        }
+        out
+    }
+}
+
+fn str_replace_in<'a>(s: &str, find: &str, repl: &str, all: bool, alloc: Alloc<'a>) -> Scoped<'a, String> {
+    with alloc = alloc {
+        let mut out = Scoped::new(String::with_capacity(s.len()), alloc);
+        if find.is_empty() {
+            if all {
+                out.push_str(repl);
+                for ch in s.chars() {
+                    out.push(ch);
+                    out.push_str(repl);
+                }
+            } else {
+                out.push_str(repl);
+                out.push_str(s);
+            }
+            return out;
+        }
+        let mut rest = s;
+        while let Some(pos) = rest.find(find) {
+            out.push_str(&rest[..pos]);
+            out.push_str(repl);
+            rest = &rest[pos + find.len()..];
+            if !all {
+                break;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+fn ext_lowercase<'a>(path: &str, alloc: Alloc<'a>) -> Option<Scoped<'a, String>> {
     let file = match path.rfind('/') {
         Some(i) => &path[i + 1..],
         None => path,
@@ -941,53 +950,57 @@ pub(crate) fn resolve_path<'a>(
     raw: &str,
     home: Option<&str>,
     alloc: Alloc<'a>,
-) -> AString<'a> {
-    let mut combined = AString::new_in(alloc);
-    if raw == "~" {
-        combined.push_str(home.unwrap_or(cwd));
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(h) = home {
-            combined.push_str(h);
-            combined.push('/');
-            combined.push_str(rest);
+) -> Scoped<'a, String> {
+    with alloc = alloc {
+        let mut combined = String::new();
+        if raw == "~" {
+            combined.push_str(home.unwrap_or(cwd));
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            if let Some(h) = home {
+                combined.push_str(h);
+                combined.push('/');
+                combined.push_str(rest);
+            } else {
+                combined.push_str(cwd);
+                combined.push('/');
+                combined.push_str(raw);
+            }
+        } else if raw.starts_with('/') {
+            combined.push_str(raw);
+        } else if raw.is_empty() {
+            combined.push_str(cwd);
         } else {
             combined.push_str(cwd);
-            combined.push('/');
+            if !cwd.ends_with('/') {
+                combined.push('/');
+            }
             combined.push_str(raw);
         }
-    } else if raw.starts_with('/') {
-        combined.push_str(raw);
-    } else if raw.is_empty() {
-        combined.push_str(cwd);
-    } else {
-        combined.push_str(cwd);
-        if !cwd.ends_with('/') {
-            combined.push('/');
-        }
-        combined.push_str(raw);
-    }
 
-    let mut parts: AVec<'a, &str> = AVec::new_in(alloc);
-    for seg in combined.as_str().split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
+        let mut parts = Vec::new();
+        for seg in combined.as_str().split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
             }
-            other => parts.push(other),
         }
-    }
 
-    let mut out = AString::with_capacity_in(combined.len().max(1), alloc);
-    if parts.is_empty() {
-        out.push('/');
-    } else {
-        for seg in parts.iter() {
+        let mut out = Scoped::new(String::with_capacity(combined.len().max(1)), alloc);
+        if parts.is_empty() {
             out.push('/');
-            out.push_str(seg);
+        } else {
+            for seg in parts.iter() {
+                out.push('/');
+                out.push_str(seg);
+            }
         }
+        parts.free();
+        combined.free();
+        out
     }
-    out
 }
 
 // =============================================================================
@@ -999,7 +1012,7 @@ pub(crate) fn to_json_string<'a>(
     compact: bool,
     span: Span,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, ShellError<'a>> {
+) -> Result<Scoped<'a, String>, ShellError<'a>> {
     let data = val.to_blaze_data(alloc);
     let opts = blaze_json::WriteOptions {
         style: if compact {
@@ -1010,13 +1023,14 @@ pub(crate) fn to_json_string<'a>(
         keys: blaze_json::KeyOrder::Insertion,
         bytes: blaze_json::BytesAs::Refuse,
     };
-    let mut out = AString::new_in(alloc);
-    blaze_json::write_into(&data, &mut out, opts).map_err(|e| {
-        let mut msg = AString::new_in(alloc);
-        let _ = write!(msg, "cannot serialize to JSON: {e}");
-        ShellError::new(ErrorKind::Format, span, msg.as_str(), alloc)
+    let out = blaze_json::to_string_in(&data, opts, alloc).map_err(|e| {
+        ShellError::formatted(
+            ErrorKind::Format, span,
+            format_args!("cannot serialize to JSON: {e}"),
+            alloc,
+        )
     })?;
-    Ok(out)
+    Ok(Scoped::new(with alloc = alloc { String::from_str(out.as_str()) }, alloc))
 }
 
 pub(crate) fn from_json_bytes<'a>(
@@ -1025,9 +1039,11 @@ pub(crate) fn from_json_bytes<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Value<'a>, ShellError<'a>> {
     let data = blaze_json::read_in(bytes, blaze_json::Limits::SHIPPED, alloc).map_err(|e| {
-        let mut msg = AString::new_in(alloc);
-        let _ = write!(msg, "invalid JSON at byte {}: {}", e.at, e.what);
-        ShellError::new(ErrorKind::Format, span, msg.as_str(), alloc)
+        ShellError::formatted(
+            ErrorKind::Format, span,
+            format_args!("invalid JSON at byte {}: {}", e.at, e.what),
+            alloc,
+        )
     })?;
     Ok(Value::from_blaze_data(&data, alloc))
 }
@@ -1041,9 +1057,11 @@ pub(crate) fn from_toml_str<'a>(
         doc.to_value_in(alloc)
     })
     .map_err(|e| {
-        let mut msg = AString::new_in(alloc);
-        let _ = write!(msg, "invalid TOML at byte {}: {}", e.at, e.what);
-        ShellError::new(ErrorKind::Format, span, msg.as_str(), alloc)
+        ShellError::formatted(
+            ErrorKind::Format, span,
+            format_args!("invalid TOML at byte {}: {}", e.at, e.what),
+            alloc,
+        )
     })?;
     Ok(Value::from_blaze_data(&data, alloc))
 }
@@ -1052,7 +1070,7 @@ pub(crate) fn to_toml_string<'a>(
     val: &Value<'a>,
     span: Span,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, ShellError<'a>> {
+) -> Result<Scoped<'a, String>, ShellError<'a>> {
     let data = val.to_blaze_data(alloc);
     let Some(map) = data.into_map() else {
         return Err(ShellError::new(
@@ -1062,15 +1080,18 @@ pub(crate) fn to_toml_string<'a>(
             alloc,
         ));
     };
-    let mut out = AString::new_in(alloc);
+    // The TOML writer still requires an allocator-bearing output buffer.
+    let mut out = blaze_own::AString::new_in(alloc);
     blaze_toml::write_document(&map, &mut out, blaze_toml::DocumentOptions::CARGO).map_err(
         |e| {
-            let mut msg = AString::new_in(alloc);
-            let _ = write!(msg, "cannot serialize to TOML: {e}");
-            ShellError::new(ErrorKind::Format, span, msg.as_str(), alloc)
+            ShellError::formatted(
+                ErrorKind::Format, span,
+                format_args!("cannot serialize to TOML: {e}"),
+                alloc,
+            )
         },
     )?;
-    Ok(out)
+    Ok(Scoped::new(with alloc = alloc { String::from_str(out.as_str()) }, alloc))
 }
 
 /// RFC 4180 CSV parser into a columnar [`Table`].
@@ -1080,90 +1101,93 @@ pub(crate) fn parse_csv<'a>(
     sep: char,
     alloc: Alloc<'a>,
 ) -> Table<'a> {
-    let mut rows: AVec<'a, AVec<'a, AString<'a>>> = AVec::new_in(alloc);
-    let mut cur_row: AVec<'a, AString<'a>> = AVec::new_in(alloc);
-    let mut field = AString::new_in(alloc);
-    let mut chars = text.chars().peekable();
-    let mut in_quotes = false;
-    let mut at_field_start = true;
+    with alloc = alloc {
+        let mut rows: Scoped<'a, Vec<Scoped<'a, Vec<Scoped<'a, String>>>>> = Scoped::new(Vec::new(), alloc);
+        let mut cur_row: Scoped<'a, Vec<Scoped<'a, String>>> = Scoped::new(Vec::new(), alloc);
+        let mut field = Scoped::new(String::new(), alloc);
+        let mut chars = text.chars().peekable();
+        let mut in_quotes = false;
+        let mut at_field_start = true;
 
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
                 } else {
-                    in_quotes = false;
+                    field.push(ch);
                 }
+            } else if at_field_start && ch == '"' {
+                in_quotes = true;
+                at_field_start = false;
+            } else if ch == sep {
+                cur_row.push(field);
+                field = Scoped::new(String::new(), alloc);
+                at_field_start = true;
+            } else if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                cur_row.push(field);
+                field = Scoped::new(String::new(), alloc);
+                rows.push(cur_row);
+                cur_row = Scoped::new(Vec::new(), alloc);
+                at_field_start = true;
+            } else if ch == '\n' {
+                cur_row.push(field);
+                field = Scoped::new(String::new(), alloc);
+                rows.push(cur_row);
+                cur_row = Scoped::new(Vec::new(), alloc);
+                at_field_start = true;
             } else {
                 field.push(ch);
+                at_field_start = false;
             }
-        } else if at_field_start && ch == '"' {
-            in_quotes = true;
-            at_field_start = false;
-        } else if ch == sep {
+        }
+        if !at_field_start || !cur_row.is_empty() || !field.is_empty() {
             cur_row.push(field);
-            field = AString::new_in(alloc);
-            at_field_start = true;
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+            rows.push(cur_row);
+        }
+
+        if rows.is_empty() {
+            return Table::new(PVec::new(alloc), alloc);
+        }
+
+        let (headers, data_start) = if no_headers {
+            let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+            let mut h = PVec::new(alloc);
+            for i in 0..max_cols {
+                let mut cname = Scoped::new(String::new(), alloc);
+                let _ = write!(cname, "column{i}");
+                h.push(Rc::from_str_in(cname.as_str(), alloc));
             }
-            cur_row.push(field);
-            field = AString::new_in(alloc);
-            rows.push(cur_row);
-            cur_row = AVec::new_in(alloc);
-            at_field_start = true;
-        } else if ch == '\n' {
-            cur_row.push(field);
-            field = AString::new_in(alloc);
-            rows.push(cur_row);
-            cur_row = AVec::new_in(alloc);
-            at_field_start = true;
+            (h, 0usize)
         } else {
-            field.push(ch);
-            at_field_start = false;
-        }
-    }
-    if !at_field_start || !cur_row.is_empty() || !field.is_empty() {
-        cur_row.push(field);
-        rows.push(cur_row);
-    }
+            let mut h = PVec::new(alloc);
+            for cell in rows[0].iter() {
+                h.push(Rc::from_str_in(cell.as_str(), alloc));
+            }
+            (h, 1usize)
+        };
 
-    if rows.is_empty() {
-        return Table::new(PVec::new(alloc), alloc);
+        let mut table = Table::new(headers, alloc);
+        for row in rows.iter().skip(data_start) {
+            let mut vals = Vec::with_capacity(row.len());
+            for cell in row.iter() {
+                vals.push(Value::string(cell.as_str(), alloc));
+            }
+            table.push_row_values(vals.as_slice());
+            vals.free();
+        }
+        table
     }
-
-    let (headers, data_start) = if no_headers {
-        let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-        let mut h = PVec::new(alloc);
-        for i in 0..max_cols {
-            let mut cname = AString::new_in(alloc);
-            let _ = write!(cname, "column{i}");
-            h.push(Rc::from_str_in(cname.as_str(), alloc));
-        }
-        (h, 0usize)
-    } else {
-        let mut h = PVec::new(alloc);
-        for cell in rows[0].iter() {
-            h.push(Rc::from_str_in(cell.as_str(), alloc));
-        }
-        (h, 1usize)
-    };
-
-    let mut table = Table::new(headers, alloc);
-    for row in rows.iter().skip(data_start) {
-        let mut vals = AVec::with_capacity_in(row.len(), alloc);
-        for cell in row.iter() {
-            vals.push(Value::string(cell.as_str(), alloc));
-        }
-        table.push_row_values(vals.as_slice());
-    }
-    table
 }
 
-fn write_csv_field<'a>(s: &str, out: &mut AString<'a>) {
+fn write_csv_field(s: &str, out: &mut String) using alloc: Alloc<'_> {
     let needs_quote = s.bytes().any(|b| b == b',' || b == b'"' || b == b'\n' || b == b'\r');
     if !needs_quote {
         out.push_str(s);
@@ -1183,119 +1207,125 @@ pub(crate) fn to_csv_string<'a>(
     val: &Value<'a>,
     span: Span,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, ShellError<'a>> {
-    let mut out = AString::new_in(alloc);
-    match val {
-        Value::Table(t) => {
-            for c in 0..t.ncols() {
-                if c > 0 {
-                    out.push(',');
-                }
-                write_csv_field(t.columns.get(c).unwrap().as_ref(), &mut out);
-            }
-            out.push('\n');
-            for r in 0..t.nrows() {
+) -> Result<Scoped<'a, String>, ShellError<'a>> {
+    with alloc = alloc {
+        let mut out = Scoped::new(String::new(), alloc);
+        match val {
+            Value::Table(t) => {
                 for c in 0..t.ncols() {
                     if c > 0 {
                         out.push(',');
                     }
-                    let cell = t.cell(r, c).unwrap().to_display_string(alloc);
+                    write_csv_field(t.columns.get(c).unwrap().as_ref(), &mut out);
+                }
+                out.push('\n');
+                for r in 0..t.nrows() {
+                    for c in 0..t.ncols() {
+                        if c > 0 {
+                            out.push(',');
+                        }
+                        let cell = t.cell(r, c).unwrap().to_display_string(alloc);
+                        write_csv_field(cell.as_str(), &mut out);
+                    }
+                    out.push('\n');
+                }
+                Ok(out)
+            }
+            Value::Record(rec) => {
+                for i in 0..rec.len() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_csv_field(rec.keys.get(i).unwrap().as_ref(), &mut out);
+                }
+                out.push('\n');
+                for i in 0..rec.len() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let cell = rec.values.get(i).unwrap().to_display_string(alloc);
                     write_csv_field(cell.as_str(), &mut out);
                 }
                 out.push('\n');
+                Ok(out)
             }
-            Ok(out)
-        }
-        Value::Record(rec) => {
-            for i in 0..rec.len() {
-                if i > 0 {
-                    out.push(',');
+            Value::List(items) => {
+                if let Some(table) = Table::try_from_list(items, alloc) {
+                    return to_csv_string(&Value::Table(table), span, alloc);
                 }
-                write_csv_field(rec.keys.get(i).unwrap().as_ref(), &mut out);
-            }
-            out.push('\n');
-            for i in 0..rec.len() {
-                if i > 0 {
-                    out.push(',');
+                for i in 0..items.len() {
+                    let cell = items.get(i).unwrap().to_display_string(alloc);
+                    write_csv_field(cell.as_str(), &mut out);
+                    out.push('\n');
                 }
-                let cell = rec.values.get(i).unwrap().to_display_string(alloc);
-                write_csv_field(cell.as_str(), &mut out);
+                Ok(out)
             }
-            out.push('\n');
-            Ok(out)
-        }
-        Value::List(items) => {
-            if let Some(table) = Table::try_from_list(items, alloc) {
-                return to_csv_string(&Value::Table(table), span, alloc);
+            other => {
+                Err(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot convert {} to CSV", other.type_name()),
+                    alloc,
+                ))
             }
-            for i in 0..items.len() {
-                let cell = items.get(i).unwrap().to_display_string(alloc);
-                write_csv_field(cell.as_str(), &mut out);
-                out.push('\n');
-            }
-            Ok(out)
-        }
-        other => {
-            let mut msg = AString::from_str_in("cannot convert ", alloc);
-            msg.push_str(other.type_name());
-            msg.push_str(" to CSV");
-            Err(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc))
         }
     }
 }
 
-pub(crate) fn to_text_string<'a>(val: &Value<'a>, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
-    match val {
-        Value::Table(t) => {
-            for c in 0..t.ncols() {
-                if c > 0 {
-                    out.push('\t');
-                }
-                out.push_str(t.columns.get(c).unwrap().as_ref());
-            }
-            out.push('\n');
-            for r in 0..t.nrows() {
+pub(crate) fn to_text_string<'a>(val: &Value<'a>, alloc: Alloc<'a>) -> Scoped<'a, String> {
+    with alloc = alloc {
+        let mut out = Scoped::new(String::new(), alloc);
+        match val {
+            Value::Table(t) => {
                 for c in 0..t.ncols() {
                     if c > 0 {
                         out.push('\t');
                     }
-                    let _ = t.cell(r, c).unwrap().format_cell(&mut out);
+                    out.push_str(t.columns.get(c).unwrap().as_ref());
                 }
                 out.push('\n');
-            }
-        }
-        Value::Record(rec) => {
-            for (k, v) in rec.iter() {
-                out.push_str(k);
-                out.push_str(": ");
-                let _ = v.format_cell(&mut out);
-                out.push('\n');
-            }
-        }
-        Value::List(items) => {
-            for i in 0..items.len() {
-                if i > 0 {
+                for r in 0..t.nrows() {
+                    for c in 0..t.ncols() {
+                        if c > 0 {
+                            out.push('\t');
+                        }
+                        let _ = t.cell(r, c).unwrap().format_cell(&mut out);
+                    }
                     out.push('\n');
                 }
-                let _ = items.get(i).unwrap().format_cell(&mut out);
             }
-        }
-        Value::Binary(b) => match core::str::from_utf8(b.as_ref()) {
-            Ok(s) => out.push_str(s),
-            Err(_) => {
+            Value::Record(rec) => {
+                for (k, v) in rec.iter() {
+                    out.push_str(k);
+                    out.push_str(": ");
+                    let _ = v.format_cell(&mut out);
+                    out.push('\n');
+                }
+            }
+            Value::List(items) => {
+                for i in 0..items.len() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    let _ = items.get(i).unwrap().format_cell(&mut out);
+                }
+            }
+            Value::Binary(b) => match core::str::from_utf8(b.as_ref()) {
+                Ok(s) => out.push_str(s),
+                Err(_) => {
+                    let _ = val.format_cell(&mut out);
+                }
+            },
+            Value::Output(o) => {
+                return o.stdout_string(alloc);
+            }
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
                 let _ = val.format_cell(&mut out);
             }
-        },
-        Value::Output(o) => {
-            let s = o.stdout_string(alloc);
-            out.push_str(s.as_str());
         }
-        _ => {
-            let _ = val.format_cell(&mut out);
-        }
+        out
     }
-    out
 }
 
 // =============================================================================
@@ -1303,15 +1333,14 @@ pub(crate) fn to_text_string<'a>(val: &Value<'a>, alloc: Alloc<'a>) -> AString<'
 // =============================================================================
 
 struct EvalArgs<'a> {
-    pos: AVec<'a, (Value<'a>, Span)>,
-    flags: AVec<'a, (ARc<'a, str>, bool, Option<Value<'a>>, Option<usize>, Span)>,
+    pos: Scoped<'a, Vec<(Value<'a>, Span)>>,
+    flags: Scoped<'a, Vec<(ARc<'a, str>, bool, Option<Value<'a>>, Option<usize>, Span)>>,
 }
 
 impl<'a> EvalArgs<'a> {
-    fn eval(eval: &mut Evaluator<'a, '_>, args: &[CallArg<'a>]) -> Result<EvalArgs<'a>, Control<'a>> {
-        let alloc = eval.alloc();
-        let mut pos = AVec::new_in(alloc);
-        let mut flags = AVec::new_in(alloc);
+    fn eval(eval: &mut Evaluator<'a, '_>, args: &[CallArg<'a>]) -> Result<EvalArgs<'a>, Control<'a>> using alloc: Alloc<'a> {
+        let mut pos = Scoped::new(Vec::new(), alloc);
+        let mut flags = Scoped::new(Vec::new(), alloc);
         for (i, arg) in args.iter().enumerate() {
             match arg {
                 CallArg::Positional(expr) => {
@@ -1417,34 +1446,39 @@ impl<'a> EvalArgs<'a> {
     }
 }
 
-fn value_as_word<'a>(v: &Value<'a>, alloc: Alloc<'a>) -> Option<AString<'a>> {
-    match v {
-        Value::String(s) | Value::Path { path: s, .. } => Some(AString::from_str_in(s.as_ref(), alloc)),
-        Value::Output(o) => Some(o.stdout_string(alloc)),
-        Value::CellPath(path) => {
-            let mut out = AString::new_in(alloc);
-            for (i, m) in path.iter().enumerate() {
-                if i > 0 {
-                    out.push('.');
-                }
-                match m {
-                    PathMember::Field { name, .. } => out.push_str(name.as_ref()),
-                    PathMember::Index { index, .. } => {
-                        let _ = write!(out, "{index}");
+fn value_as_word<'a>(v: &Value<'a>, alloc: Alloc<'a>) -> Option<Scoped<'a, String>> {
+    with alloc = alloc {
+        match v {
+            Value::String(s) | Value::Path { path: s, .. } => Some(Scoped::new(String::from_str(s.as_ref()), alloc)),
+            Value::Output(o) => Some(o.stdout_string(alloc)),
+            Value::CellPath(path) => {
+                let mut out = Scoped::new(String::new(), alloc);
+                for (i, m) in path.iter().enumerate() {
+                    if i > 0 {
+                        out.push('.');
+                    }
+                    match m {
+                        PathMember::Field { name, .. } => out.push_str(name.as_ref()),
+                        PathMember::Index { index, .. } => {
+                            let _ = write!(out, "{index}");
+                        }
                     }
                 }
+                Some(out)
             }
-            Some(out)
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Size(_)
+            | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::Error(_) => None,
         }
-        _ => None,
     }
 }
 
-fn value_as_col_name<'a>(v: &Value<'a>, span: Span, alloc: Alloc<'a>) -> Result<AString<'a>, ShellError<'a>> {
+fn value_as_col_name<'a>(v: &Value<'a>, span: Span, alloc: Alloc<'a>) -> Result<Scoped<'a, String>, ShellError<'a>> {
     match v {
-        Value::String(s) => Ok(AString::from_str_in(s.as_ref(), alloc)),
+        Value::String(s) => Ok(Scoped::new(with alloc = alloc { String::from_str(s.as_ref()) }, alloc)),
         Value::CellPath(path) if path.len() == 1 => match &path[0] {
-            PathMember::Field { name, .. } => Ok(AString::from_str_in(name.as_ref(), alloc)),
+            PathMember::Field { name, .. } => Ok(Scoped::new(with alloc = alloc { String::from_str(name.as_ref()) }, alloc)),
             PathMember::Index { .. } => Err(ShellError::new(
                 ErrorKind::Type,
                 span,
@@ -1453,9 +1487,11 @@ fn value_as_col_name<'a>(v: &Value<'a>, span: Span, alloc: Alloc<'a>) -> Result<
             )),
         },
         other => {
-            let mut msg = AString::from_str_in("expected a column name, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc))
+            Err(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("expected a column name, got {}", other.type_name()),
+                alloc,
+            ))
         }
     }
 }
@@ -1465,26 +1501,26 @@ fn require_string<'a>(
     what: &str,
     span: Span,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, ShellError<'a>> {
+) -> Result<Scoped<'a, String>, ShellError<'a>> {
     if let Some(s) = value_as_word(v, alloc) {
         return Ok(s);
     }
-    let mut msg = AString::from_str_in("expected string for ", alloc);
-    msg.push_str(what);
-    msg.push_str(", got ");
-    msg.push_str(v.type_name());
-    Err(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc))
+    Err(ShellError::formatted(
+        ErrorKind::Type, span,
+        format_args!("expected string for {what}, got {}", v.type_name()),
+        alloc,
+    ))
 }
 
 fn require_int<'a>(v: &Value<'a>, what: &str, span: Span, alloc: Alloc<'a>) -> Result<i64, ShellError<'a>> {
     match v {
         Value::Int(n) => Ok(*n),
         other => {
-            let mut msg = AString::from_str_in("expected int for ", alloc);
-            msg.push_str(what);
-            msg.push_str(", got ");
-            msg.push_str(other.type_name());
-            Err(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc))
+            Err(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("expected int for {what}, got {}", other.type_name()),
+                alloc,
+            ))
         }
     }
 }
@@ -1498,21 +1534,21 @@ fn require_closure<'a>(
     match v {
         Value::Closure(c) => Ok(c.share()),
         other => {
-            let mut msg = AString::from_str_in("`", alloc);
-            msg.push_str(cmd);
-            msg.push_str("` expects a closure, got ");
-            msg.push_str(other.type_name());
-            Err(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc))
+            Err(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`{cmd}` expects a closure, got {}", other.type_name()),
+                alloc,
+            ))
         }
     }
 }
 
 fn arity_err<'a>(cmd: &str, expected: &str, span: Span, alloc: Alloc<'a>) -> Control<'a> {
-    let mut msg = AString::from_str_in("`", alloc);
-    msg.push_str(cmd);
-    msg.push_str("`: ");
-    msg.push_str(expected);
-    Control::Error(ShellError::new(ErrorKind::Arity, span, msg.as_str(), alloc))
+    Control::Error(ShellError::formatted(
+        ErrorKind::Arity, span,
+        format_args!("`{cmd}`: {expected}"),
+        alloc,
+    ))
 }
 
 fn type_err<'a>(msg: &str, span: Span, alloc: Alloc<'a>) -> Control<'a> {
@@ -1529,105 +1565,107 @@ pub(crate) fn dispatch_builtin<'a>(
     call: &CallExpr<'a>,
     input: Value<'a>,
 ) -> Result<Option<Value<'a>>, Control<'a>> {
-    let head = call.head.as_ref();
-    let span = call.head_span;
+    let alloc = eval.alloc();
+    with alloc = alloc {
+        let head = call.head.as_ref();
+        let span = call.head_span;
 
-    // `where` needs raw AST expressions so bare predicates like `where size > 1mb` work!
-    if head == "where" {
-        return builtin_where(eval, call, input).map(Some);
-    }
-
-    // Handle subcommand families whether parsed as `"math sum"` OR `"math"` + `"sum"`.
-    if let Some((family, sub)) = split_builtin_head(head) {
-        let args = EvalArgs::eval(eval, call.args.as_slice())?;
-        return dispatch_subcommand(eval, family, sub, args, input, span).map(Some);
-    }
-
-    if matches!(head, "math" | "str" | "into" | "to" | "from" | "split" | "date") {
-        let mut args = EvalArgs::eval(eval, call.args.as_slice())?;
-        let alloc = eval.alloc();
-        if args.pos.is_empty() {
-            if head == "date" {
-                return dispatch_subcommand(eval, "date", "now", args, input, span).map(Some);
-            }
-            return Err(arity_err(head, "missing subcommand", span, alloc));
+        // `where` needs raw AST expressions so bare predicates like `where size > 1mb` work!
+        if head == "where" {
+            return builtin_where(eval, call, input).map(Some);
         }
-        let sub = value_as_word(&args.pos[0].0, alloc)
-            .ok_or_else(|| type_err("subcommand must be a word", args.pos[0].1, alloc))?;
-        args.skip_first_pos();
-        return dispatch_subcommand(eval, head, sub.as_str(), args, input, span).map(Some);
-    }
 
-    if !is_builtin(head) {
-        return Ok(None);
-    }
+        // Handle subcommand families whether parsed as `"math sum"` OR `"math"` + `"sum"`.
+        if let Some((family, sub)) = split_builtin_head(head) {
+            let args = EvalArgs::eval(eval, call.args.as_slice())?;
+            return dispatch_subcommand(eval, family, sub, args, input, span).map(Some);
+        }
 
-    let args = EvalArgs::eval(eval, call.args.as_slice())?;
-    let val = match head {
-        // FS & OS
-        "ls" => builtin_ls(eval, args, span)?,
-        "tree" => builtin_tree(eval, args, span)?,
-        "cd" => builtin_cd(eval, args, span)?,
-        "pwd" => Value::Path { path: eval.state().cwd.share(), kind: crate::value::PathKind::Dir },
-        "open" => builtin_open(eval, args, span)?,
-        "save" => builtin_save(eval, args, input, span)?,
-        "cp" => builtin_cp(eval, args, span)?,
-        "mv" => builtin_mv(eval, args, span)?,
-        "rm" => builtin_rm(eval, args, span)?,
-        "mkdir" => builtin_mkdir(eval, args, span)?,
-        "touch" => builtin_touch(eval, args, span)?,
-        "which" => builtin_which(eval, args, span)?,
-        "sleep" => builtin_sleep(eval, args, span)?,
-        "ps" => builtin_ps(eval, span)?,
-        "sys" => builtin_sys(eval, span)?,
-        "env" => Value::Record(eval.state().env_record()),
-        // Table & List
-        "select" => builtin_select(eval, args, input, span)?,
-        "reject" => builtin_reject(eval, args, input, span)?,
-        "get" => builtin_get(eval, args, input, span)?,
-        "sort-by" | "sort" => builtin_sort_by(eval, args, input, span)?,
-        "top" => builtin_top(eval, args, input, span)?,
-        "freq" => builtin_freq(eval, args, input, span)?,
-        "find" => builtin_find(eval, args, input, span)?,
-        "reverse" => builtin_reverse(eval, input, span)?,
-        "first" => builtin_first(eval, args, input, span)?,
-        "last" => builtin_last(eval, args, input, span)?,
-        "skip" => builtin_skip(eval, args, input, span)?,
-        "take" => builtin_take(eval, args, input, span)?,
-        "uniq" => builtin_uniq(eval, args, input, span)?,
-        "length" | "count" => builtin_length(eval, input, span)?,
-        "compact" => builtin_compact(eval, args, input, span)?,
-        "flatten" => builtin_flatten(eval, args, input, span)?,
-        "enumerate" => builtin_enumerate(eval, input, span)?,
-        "transpose" => builtin_transpose(eval, args, input, span)?,
-        "headers" => builtin_headers(eval, input, span)?,
-        "columns" | "keys" => builtin_columns(eval, input, span)?,
-        "values" => builtin_values(eval, input, span)?,
-        "append" => builtin_append(eval, args, input, span)?,
-        "prepend" => builtin_prepend(eval, args, input, span)?,
-        "zip" => builtin_zip(eval, args, input, span)?,
-        "each" | "map" => builtin_each(eval, args, input, span)?,
-        "filter" => builtin_filter(eval, args, input, span)?,
-        "reduce" => builtin_reduce(eval, args, input, span)?,
-        "group-by" => builtin_group_by(eval, args, input, span)?,
-        "insert" => builtin_insert_update_upsert(eval, args, input, span, UpsertMode::Insert)?,
-        "update" => builtin_insert_update_upsert(eval, args, input, span, UpsertMode::Update)?,
-        "upsert" => builtin_insert_update_upsert(eval, args, input, span, UpsertMode::Upsert)?,
-        "rename" => builtin_rename(eval, args, input, span)?,
-        // String & Parsing
-        "lines" => builtin_lines(eval, input, span)?,
-        "parse" => builtin_parse(eval, args, input, span)?,
-        // Core / Meta / Session
-        "schema" | "describe" => builtin_schema(eval, &args, input, span)?,
-        "echo" => builtin_echo(eval, args),
-        "print" => builtin_print(eval, args, input)?,
-        "do" => builtin_do(eval, args, input, span)?,
-        "ignore" => Value::Nothing,
-        "help" => builtin_help(eval, args, span)?,
-        "fork" => builtin_fork(eval, args, span)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(val))
+        if matches!(head, "math" | "str" | "into" | "to" | "from" | "split" | "date") {
+            let mut args = EvalArgs::eval(eval, call.args.as_slice())?;
+            if args.pos.is_empty() {
+                if head == "date" {
+                    return dispatch_subcommand(eval, "date", "now", args, input, span).map(Some);
+                }
+                return Err(arity_err(head, "missing subcommand", span, alloc));
+            }
+            let sub = value_as_word(&args.pos[0].0, alloc)
+                .ok_or_else(|| type_err("subcommand must be a word", args.pos[0].1, alloc))?;
+            args.skip_first_pos();
+            return dispatch_subcommand(eval, head, sub.as_str(), args, input, span).map(Some);
+        }
+
+        if !is_builtin(head) {
+            return Ok(None);
+        }
+
+        let args = EvalArgs::eval(eval, call.args.as_slice())?;
+        let val = match head {
+            // FS & OS
+            "ls" => builtin_ls(eval, args, span)?,
+            "tree" => builtin_tree(eval, args, span)?,
+            "cd" => builtin_cd(eval, args, span)?,
+            "pwd" => Value::Path { path: eval.state().cwd.share(), kind: crate::value::PathKind::Dir },
+            "open" => builtin_open(eval, args, span)?,
+            "save" => builtin_save(eval, args, input, span)?,
+            "cp" => builtin_cp(eval, args, span)?,
+            "mv" => builtin_mv(eval, args, span)?,
+            "rm" => builtin_rm(eval, args, span)?,
+            "mkdir" => builtin_mkdir(eval, args, span)?,
+            "touch" => builtin_touch(eval, args, span)?,
+            "which" => builtin_which(eval, args, span)?,
+            "sleep" => builtin_sleep(eval, args, span)?,
+            "ps" => builtin_ps(eval, span)?,
+            "sys" => builtin_sys(eval, span)?,
+            "env" => Value::Record(eval.state().env_record()),
+            // Table & List
+            "select" => builtin_select(eval, args, input, span)?,
+            "reject" => builtin_reject(eval, args, input, span)?,
+            "get" => builtin_get(eval, args, input, span)?,
+            "sort-by" | "sort" => builtin_sort_by(eval, args, input, span)?,
+            "top" => builtin_top(eval, args, input, span)?,
+            "freq" => builtin_freq(eval, args, input, span)?,
+            "find" => builtin_find(eval, args, input, span)?,
+            "reverse" => builtin_reverse(eval, input, span)?,
+            "first" => builtin_first(eval, args, input, span)?,
+            "last" => builtin_last(eval, args, input, span)?,
+            "skip" => builtin_skip(eval, args, input, span)?,
+            "take" => builtin_take(eval, args, input, span)?,
+            "uniq" => builtin_uniq(eval, args, input, span)?,
+            "length" | "count" => builtin_length(eval, input, span)?,
+            "compact" => builtin_compact(eval, args, input, span)?,
+            "flatten" => builtin_flatten(eval, args, input, span)?,
+            "enumerate" => builtin_enumerate(eval, input, span)?,
+            "transpose" => builtin_transpose(eval, args, input, span)?,
+            "headers" => builtin_headers(eval, input, span)?,
+            "columns" | "keys" => builtin_columns(eval, input, span)?,
+            "values" => builtin_values(eval, input, span)?,
+            "append" => builtin_append(eval, args, input, span)?,
+            "prepend" => builtin_prepend(eval, args, input, span)?,
+            "zip" => builtin_zip(eval, args, input, span)?,
+            "each" | "map" => builtin_each(eval, args, input, span)?,
+            "filter" => builtin_filter(eval, args, input, span)?,
+            "reduce" => builtin_reduce(eval, args, input, span)?,
+            "group-by" => builtin_group_by(eval, args, input, span)?,
+            "insert" => builtin_insert_update_upsert(eval, args, input, span, UpsertMode::Insert)?,
+            "update" => builtin_insert_update_upsert(eval, args, input, span, UpsertMode::Update)?,
+            "upsert" => builtin_insert_update_upsert(eval, args, input, span, UpsertMode::Upsert)?,
+            "rename" => builtin_rename(eval, args, input, span)?,
+            // String & Parsing
+            "lines" => builtin_lines(eval, input, span)?,
+            "parse" => builtin_parse(eval, args, input, span)?,
+            // Core / Meta / Session
+            "schema" | "describe" => builtin_schema(eval, &args, input, span)?,
+            "echo" => builtin_echo(eval, args),
+            "print" => builtin_print(eval, args, input)?,
+            "do" => builtin_do(eval, args, input, span)?,
+            "ignore" => Value::Nothing,
+            "help" => builtin_help(eval, args, span)?,
+            "fork" => builtin_fork(eval, args, span)?,
+            _ => return Ok(None),
+        };
+        Ok(Some(val))
+    }
 }
 
 fn split_builtin_head(head: &str) -> Option<(&str, &str)> {
@@ -1648,8 +1686,7 @@ fn dispatch_subcommand<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     match (family, sub) {
         ("date", "now") => match eval.request(Request::Now, span)? {
             Answer::Now(dt) => Ok(Value::Date(dt)),
@@ -1668,12 +1705,11 @@ fn dispatch_subcommand<'a>(
         ("to", s) => builtin_to(eval, s, args, input, span),
         ("from", s) => builtin_from(eval, s, args, input, span),
         _ => {
-            let mut msg = AString::from_str_in("unknown subcommand `", alloc);
-            msg.push_str(family);
-            msg.push(' ');
-            msg.push_str(sub);
-            msg.push('`');
-            Err(Control::Error(ShellError::new(ErrorKind::Undefined, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Undefined, span,
+                format_args!("unknown subcommand `{family} {sub}`"),
+                alloc,
+            )))
         }
     }
 }
@@ -1686,17 +1722,16 @@ fn builtin_ls<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let show_hidden = args.has_flag("all", "a");
     let long = args.has_flag("long", "l");
     let cwd = eval.state().cwd.share();
-    let home = eval.state().get_env("HOME").map(|s| AString::from_str_in(s, alloc));
+    let home = eval.state().get_env("HOME");
     let path = if let Some((v, s)) = args.pos.first() {
         let raw = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
-        resolve_path(cwd.as_ref(), raw.as_str(), home.as_ref().map(|h| h.as_str()), alloc)
+        resolve_path(cwd.as_ref(), raw.as_str(), home, alloc)
     } else {
-        AString::from_str_in(cwd.as_ref(), alloc)
+        Scoped::new(String::from_str(cwd.as_ref()), alloc)
     };
     let ans = eval.request(Request::ReadDir { path, show_hidden }, span)?;
     let Answer::DirEntries(entries) = ans else {
@@ -1724,7 +1759,7 @@ fn builtin_ls<'a>(
         table.hide_col_by_name("readonly");
     }
     // Sort directories first, then case-insensitive by name (like `eza --group-directories-first`).
-    let mut order: AVec<'a, usize> = AVec::with_capacity_in(entries.len(), alloc);
+    let mut order: Scoped<'a, Vec<usize>> = Scoped::new(Vec::with_capacity(entries.len()), alloc);
     for i in 0..entries.len() {
         order.push(i);
     }
@@ -1789,8 +1824,7 @@ fn builtin_tree<'a>(
     eval: &mut Evaluator<'a, '_>,
     mut args: EvalArgs<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let show_hidden = args.has_flag("all", "a");
     let dirs_only = args.has_flag("dirs-only", "d");
     let max_depth = if let Some(val) = args.take_flag_value("depth", "L") {
@@ -1814,12 +1848,12 @@ fn builtin_tree<'a>(
     };
 
     let cwd = eval.state().cwd.share();
-    let home = eval.state().get_env("HOME").map(|s| AString::from_str_in(s, alloc));
+    let home = eval.state().get_env("HOME");
     let root_abs = if let Some((v, s)) = args.pos.first() {
         let raw = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
-        resolve_path(cwd.as_ref(), raw.as_str(), home.as_ref().map(|h| h.as_str()), alloc)
+        resolve_path(cwd.as_ref(), raw.as_str(), home, alloc)
     } else {
-        AString::from_str_in(cwd.as_ref(), alloc)
+        Scoped::new(String::from_str(cwd.as_ref()), alloc)
     };
 
     let mut table = Table::from_col_names(
@@ -1847,14 +1881,13 @@ fn tree_walk<'a>(
     dir_rel: &str,
     ancestor_prefix: &str,
     depth: usize,
-) -> Result<(), Control<'a>> {
+) -> Result<(), Control<'a>> using alloc: Alloc<'a> {
     if ctx.table.nrows() >= TREE_MAX_ENTRIES {
         return Ok(());
     }
-    let alloc = eval.alloc();
     let ans = eval.request(
         Request::ReadDir {
-            path: AString::from_str_in(dir_abs, alloc),
+            path: Scoped::new(String::from_str(dir_abs), alloc),
             show_hidden: ctx.show_hidden,
         },
         ctx.span,
@@ -1868,7 +1901,7 @@ fn tree_walk<'a>(
         )));
     };
 
-    let mut order: AVec<'a, usize> = AVec::with_capacity_in(entries.len(), alloc);
+    let mut order: Scoped<'a, Vec<usize>> = Scoped::new(Vec::with_capacity(entries.len()), alloc);
     for (i, e) in entries.iter().enumerate() {
         if !ctx.show_hidden && e.name.as_str().starts_with('.') {
             continue;
@@ -1903,7 +1936,7 @@ fn tree_walk<'a>(
         let is_last = pos + 1 == total;
         let is_dir = matches!(e.kind, crate::protocol::FileKind::Dir);
 
-        let mut rel = AString::with_capacity_in(dir_rel.len() + 1 + e.name.len(), alloc);
+        let mut rel = Scoped::new(String::with_capacity(dir_rel.len() + 1 + e.name.len()), alloc);
         if !dir_rel.is_empty() {
             rel.push_str(dir_rel);
             rel.push('/');
@@ -1911,7 +1944,7 @@ fn tree_walk<'a>(
         rel.push_str(e.name.as_str());
 
         let connector = if is_last { "└── " } else { "├── " };
-        let mut prefix = AString::with_capacity_in(ancestor_prefix.len() + connector.len(), alloc);
+        let mut prefix = Scoped::new(String::with_capacity(ancestor_prefix.len() + connector.len()), alloc);
         prefix.push_str(ancestor_prefix);
         prefix.push_str(connector);
 
@@ -1928,7 +1961,7 @@ fn tree_walk<'a>(
         ctx.table.push_row_values(&row);
 
         if is_dir && depth + 1 < ctx.max_depth && ctx.table.nrows() < TREE_MAX_ENTRIES {
-            let mut child_abs = AString::with_capacity_in(dir_abs.len() + 1 + e.name.len(), alloc);
+            let mut child_abs = Scoped::new(String::with_capacity(dir_abs.len() + 1 + e.name.len()), alloc);
             child_abs.push_str(dir_abs);
             if !dir_abs.ends_with('/') {
                 child_abs.push('/');
@@ -1937,7 +1970,7 @@ fn tree_walk<'a>(
 
             let next_seg = if is_last { "    " } else { "│   " };
             let mut next_ancestor =
-                AString::with_capacity_in(ancestor_prefix.len() + next_seg.len(), alloc);
+                Scoped::new(String::with_capacity(ancestor_prefix.len() + next_seg.len()), alloc);
             next_ancestor.push_str(ancestor_prefix);
             next_ancestor.push_str(next_seg);
 
@@ -1958,15 +1991,14 @@ fn builtin_cd<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let cwd = eval.state().cwd.share();
-    let home = eval.state().get_env("HOME").map(|s| AString::from_str_in(s, alloc));
+    let home = eval.state().get_env("HOME");
     let target = if let Some((v, s)) = args.pos.first() {
         let raw = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
         if raw.as_str() == "-" {
             match eval.state().get_env("OLDPWD") {
-                Some(old) => AString::from_str_in(old, alloc),
+                Some(old) => Scoped::new(String::from_str(old), alloc),
                 None => {
                     return Err(Control::Error(ShellError::new(
                         ErrorKind::Undefined,
@@ -1977,8 +2009,8 @@ fn builtin_cd<'a>(
                 }
             }
         } else if raw.as_str() == "~" || raw.as_str().is_empty() {
-            match &home {
-                Some(h) => AString::from_str_in(h.as_str(), alloc),
+            match home {
+                Some(h) => Scoped::new(String::from_str(h), alloc),
                 None => {
                     return Err(Control::Error(ShellError::new(
                         ErrorKind::Undefined,
@@ -1989,11 +2021,11 @@ fn builtin_cd<'a>(
                 }
             }
         } else {
-            resolve_path(cwd.as_ref(), raw.as_str(), home.as_ref().map(|h| h.as_str()), alloc)
+            resolve_path(cwd.as_ref(), raw.as_str(), home, alloc)
         }
     } else {
-        match &home {
-            Some(h) => AString::from_str_in(h.as_str(), alloc),
+        match home {
+            Some(h) => Scoped::new(String::from_str(h), alloc),
             None => {
                 return Err(Control::Error(ShellError::new(
                     ErrorKind::Undefined,
@@ -2024,16 +2056,15 @@ fn builtin_open<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let raw_mode = args.has_flag("raw", "r");
     let Some((v, s)) = args.pos.first() else {
         return Err(arity_err("open", "missing file path", span, alloc));
     };
     let raw_path = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
     let cwd = eval.state().cwd.share();
-    let home = eval.state().get_env("HOME").map(|h| AString::from_str_in(h, alloc));
-    let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home.as_ref().map(|h| h.as_str()), alloc);
+    let home = eval.state().get_env("HOME");
+    let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home, alloc);
     let ext = ext_lowercase(path.as_str(), alloc);
 
     let path_for_sniff = path.clone();
@@ -2158,8 +2189,7 @@ fn builtin_save<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let append = args.has_flag("append", "a");
     let raw_mode = args.has_flag("raw", "r");
     let Some((v, s)) = args.pos.first() else {
@@ -2167,16 +2197,12 @@ fn builtin_save<'a>(
     };
     let raw_path = require_string(v, "path", *s, alloc).map_err(Control::Error)?;
     let cwd = eval.state().cwd.share();
-    let home = eval.state().get_env("HOME").map(|h| AString::from_str_in(h, alloc));
-    let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home.as_ref().map(|h| h.as_str()), alloc);
+    let home = eval.state().get_env("HOME");
+    let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home, alloc);
     let ext = ext_lowercase(path.as_str(), alloc);
 
     let bytes = match &input {
-        Value::Binary(b) => {
-            let mut out = AVec::with_capacity_in(b.len(), alloc);
-            out.extend_from_slice(b.as_ref());
-            out
-        }
+        Value::Binary(b) => Scoped::new(Vec::from_slice(b.as_ref()), alloc),
         Value::Output(o) => o.stdout_bytes(alloc),
         _ => {
             let text = if !raw_mode {
@@ -2189,9 +2215,7 @@ fn builtin_save<'a>(
             } else {
                 to_text_string(&input, alloc)
             };
-            let mut out = AVec::with_capacity_in(text.len(), alloc);
-            out.extend_from_slice(text.as_bytes());
-            out
+            Scoped::new(Vec::from_slice(text.as_bytes()), alloc)
         }
     };
 
@@ -2211,7 +2235,7 @@ fn resolve_arg_path<'a>(
     eval: &Evaluator<'a, '_>,
     val: &Value<'a>,
     span: Span,
-) -> Result<AString<'a>, Control<'a>> {
+) -> Result<Scoped<'a, String>, Control<'a>> {
     let alloc = eval.alloc();
     let raw = require_string(val, "path", span, alloc).map_err(Control::Error)?;
     let cwd = eval.state().cwd.as_ref();
@@ -2327,9 +2351,11 @@ fn builtin_sleep<'a>(
             ))
         })?,
         other => {
-            let mut msg = AString::from_str_in("`sleep` expects a duration, got ", alloc);
-            msg.push_str(other.type_name());
-            return Err(Control::Error(ShellError::new(ErrorKind::Type, *vspan, msg.as_str(), alloc)));
+            return Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, *vspan,
+                format_args!("`sleep` expects a duration, got {}", other.type_name()),
+                alloc,
+            )));
         }
     };
     if duration.0 < 0 {
@@ -2348,8 +2374,7 @@ fn builtin_which<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     if args.pos.is_empty() {
         return Err(arity_err("which", "expected command name", span, alloc));
     }
@@ -2378,7 +2403,7 @@ fn builtin_which<'a>(
             ];
             table.push_row_values(&row);
         } else {
-            let ans = eval.request(Request::Which { name: AString::from_str_in(name.as_str(), alloc) }, *s)?;
+            let ans = eval.request(Request::Which { name: Scoped::new(String::from_str(name.as_str()), alloc) }, *s)?;
             if let Answer::FoundPath(Some(found)) = ans {
                 let row = [
                     Value::string(name.as_str(), alloc),
@@ -2500,10 +2525,9 @@ fn builtin_where<'a>(
     eval: &mut Evaluator<'a, '_>,
     call: &CallExpr<'a>,
     input: Value<'a>,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let span = call.head_span;
-    let mut pos_exprs: AVec<'a, &Expr<'a>> = AVec::new_in(alloc);
+    let mut pos_exprs: Scoped<'a, Vec<&Expr<'a>>> = Scoped::new(Vec::new(), alloc);
     for a in call.args.iter() {
         if let CallArg::Positional(e) = a {
             pos_exprs.push(e);
@@ -2573,9 +2597,11 @@ fn builtin_where<'a>(
             Ok(Value::List(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`where` expects a table, list, or range, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`where` expects a table, list, or range, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -2585,8 +2611,7 @@ fn builtin_select<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     if args.pos.is_empty() {
         return Err(arity_err("select", "expected at least one column or index", span, alloc));
     }
@@ -2627,18 +2652,20 @@ fn builtin_select<'a>(
                 Ok(Value::List(out))
             }
             other => {
-                let mut msg = AString::from_str_in("cannot select row indices from ", alloc);
-                msg.push_str(other.type_name());
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot select row indices from {}", other.type_name()),
+                    alloc,
+                )))
             }
         };
     }
 
-    let mut names = AVec::with_capacity_in(args.pos.len(), alloc);
+    let mut names = Scoped::new(Vec::with_capacity(args.pos.len()), alloc);
     for (v, s) in args.pos.iter() {
         names.push(value_as_col_name(v, *s, alloc).map_err(Control::Error)?);
     }
-    let mut name_refs = AVec::with_capacity_in(names.len(), alloc);
+    let mut name_refs = Scoped::new(Vec::with_capacity(names.len()), alloc);
     for n in names.iter() {
         name_refs.push(n.as_str());
     }
@@ -2654,13 +2681,9 @@ fn builtin_select<'a>(
                 match rec.get(n) {
                     Some(v) => out.insert_str(n, v.share()),
                     None => {
-                        let mut msg = AString::from_str_in("record has no field `", alloc);
-                        msg.push_str(n);
-                        msg.push('`');
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::MissingColumn,
-                            span,
-                            msg.as_str(),
+                        return Err(Control::Error(ShellError::formatted(
+                            ErrorKind::MissingColumn, span,
+                            format_args!("record has no field `{n}`"),
                             alloc,
                         )));
                     }
@@ -2678,13 +2701,9 @@ fn builtin_select<'a>(
                     "duration" => Value::Duration(o.duration),
                     "events" | "chunks" | "streams" => Value::Table(o.events_table(alloc)),
                     other => {
-                        let mut msg = AString::from_str_in("output has no field `", alloc);
-                        msg.push_str(other);
-                        msg.push_str("` (expected stdout, stderr, exit_code, duration, or events)");
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::MissingColumn,
-                            span,
-                            msg.as_str(),
+                        return Err(Control::Error(ShellError::formatted(
+                            ErrorKind::MissingColumn, span,
+                            format_args!("output has no field `{other}` (expected stdout, stderr, exit_code, duration, or events)"),
                             alloc,
                         )));
                     }
@@ -2700,16 +2719,12 @@ fn builtin_select<'a>(
                 let Value::Record(rec) = items.get(i).unwrap() else {
                     return Err(type_err("`select` on a list requires records", span, alloc));
                 };
-                let mut row = AVec::with_capacity_in(name_refs.len(), alloc);
+                let mut row = Scoped::new(Vec::with_capacity(name_refs.len()), alloc);
                 for &n in name_refs.iter() {
                     let Some(v) = rec.get(n) else {
-                        let mut msg = AString::from_str_in("record has no field `", alloc);
-                        msg.push_str(n);
-                        msg.push('`');
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::MissingColumn,
-                            span,
-                            msg.as_str(),
+                        return Err(Control::Error(ShellError::formatted(
+                            ErrorKind::MissingColumn, span,
+                            format_args!("record has no field `{n}`"),
                             alloc,
                         )));
                     };
@@ -2720,9 +2735,11 @@ fn builtin_select<'a>(
             Ok(Value::Table(table))
         }
         other => {
-            let mut msg = AString::from_str_in("`select` expects a table, record, or list, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`select` expects a table, record, or list, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -2732,23 +2749,23 @@ fn builtin_reject<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     if args.pos.is_empty() {
         return Err(arity_err("reject", "expected at least one column or index", span, alloc));
     }
     let all_ints = args.pos.iter().all(|(v, _)| matches!(v, Value::Int(_)));
     if all_ints {
-        let mut drops = AVec::with_capacity_in(args.pos.len(), alloc);
+        let mut drops = Scoped::new(Vec::with_capacity(args.pos.len()), alloc);
         for (v, s) in args.pos.iter() {
             drops.push(require_int(v, "index", *s, alloc).map_err(Control::Error)?);
         }
+        drops.sort_unstable();
         return match input {
             Value::Table(t) => {
                 let mut out = t.empty_like();
                 for r in 0..t.nrows() {
                     eval.charge(1, span)?;
-                    if !drops.iter().any(|&d| d >= 0 && d as usize == r) {
+                    if drops.binary_search(&(r as i64)).is_err() {
                         out.push_record(&t.row_record(r).unwrap());
                     }
                 }
@@ -2758,25 +2775,27 @@ fn builtin_reject<'a>(
                 let mut out = PVec::new(alloc);
                 for i in 0..items.len() {
                     eval.charge(1, span)?;
-                    if !drops.iter().any(|&d| d >= 0 && d as usize == i) {
+                    if drops.binary_search(&(i as i64)).is_err() {
                         out.push(items.get(i).unwrap().share());
                     }
                 }
                 Ok(Value::List(out))
             }
             other => {
-                let mut msg = AString::from_str_in("cannot reject row indices from ", alloc);
-                msg.push_str(other.type_name());
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot reject row indices from {}", other.type_name()),
+                    alloc,
+                )))
             }
         };
     }
 
-    let mut names = AVec::with_capacity_in(args.pos.len(), alloc);
+    let mut names = Scoped::new(Vec::with_capacity(args.pos.len()), alloc);
     for (v, s) in args.pos.iter() {
         names.push(value_as_col_name(v, *s, alloc).map_err(Control::Error)?);
     }
-    let mut name_refs = AVec::with_capacity_in(names.len(), alloc);
+    let mut name_refs = Scoped::new(Vec::with_capacity(names.len()), alloc);
     for n in names.iter() {
         name_refs.push(n.as_str());
     }
@@ -2807,9 +2826,11 @@ fn builtin_reject<'a>(
             Ok(Value::List(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`reject` expects a table, record, or list, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`reject` expects a table, record, or list, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -2888,9 +2909,11 @@ fn builtin_get<'a>(
                 }
             }
             other => {
-                let mut msg = AString::from_str_in("`get` expects a field, index, or cell-path, got ", alloc);
-                msg.push_str(other.type_name());
-                return Err(Control::Error(ShellError::new(ErrorKind::Type, *s, msg.as_str(), alloc)));
+                return Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, *s,
+                    format_args!("`get` expects a field, index, or cell-path, got {}", other.type_name()),
+                    alloc,
+                )));
             }
         }
     }
@@ -2918,8 +2941,7 @@ fn builtin_sort_by<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let reverse = args.has_flag("reverse", "r");
     let ignore_case = args.has_flag("ignore-case", "i");
 
@@ -2928,17 +2950,13 @@ fn builtin_sort_by<'a>(
             // Collect per-column sort specs `(col_index, descending)`:
             // - positional `col` -> ascending (flipped by `-r`)
             // - short flag `-col` (not `-r`/`-i`, or matching a column) -> descending!
-            let mut desc_flag_cols: AVec<'a, (usize, bool)> = AVec::new_in(alloc);
+            let mut desc_flag_cols: Scoped<'a, Vec<(usize, bool)>> = Scoped::new(Vec::new(), alloc);
             for (fname, short, fval, _, fspan) in args.flags.iter() {
                 if *short && fval.is_none() && fname.as_ref() != "r" && fname.as_ref() != "i" {
                     let Some(ci) = t.col_index(fname.as_ref()) else {
-                        let mut msg = AString::from_str_in("table has no column `", alloc);
-                        msg.push_str(fname.as_ref());
-                        msg.push('`');
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::MissingColumn,
-                            *fspan,
-                            msg.as_str(),
+                        return Err(Control::Error(ShellError::formatted(
+                            ErrorKind::MissingColumn, *fspan,
+                            format_args!("table has no column `{}`", fname.as_ref()),
                             alloc,
                         )));
                     };
@@ -2949,8 +2967,8 @@ fn builtin_sort_by<'a>(
                 return Err(arity_err("sort-by", "expected column name (`col` or `-col`) or closure for table", span, alloc));
             }
             let n = t.nrows();
-            let mut keys: AVec<'a, (usize, AVec<'a, Value<'a>>)> = AVec::with_capacity_in(n, alloc);
-            let mut col_dirs: AVec<'a, bool> = AVec::new_in(alloc);
+            let mut keys: Scoped<'a, Vec<(usize, Scoped<'a, Vec<Value<'a>>>)>> = Scoped::new(Vec::with_capacity(n), alloc);
+            let mut col_dirs: Scoped<'a, Vec<bool>> = Scoped::new(Vec::new(), alloc);
             let mut first_sort_col: Option<(usize, bool)> = None;
             if let Some((Value::Closure(c), _)) = args.pos.first() {
                 let c = c.share();
@@ -2959,12 +2977,12 @@ fn builtin_sort_by<'a>(
                     eval.charge(1, span)?;
                     let rec = Value::Record(t.row_record(r).unwrap());
                     let k = eval.invoke_closure(&c, core::slice::from_ref(&rec), rec.share(), span)?;
-                    let mut kv = AVec::with_capacity_in(1, alloc);
+                    let mut kv = Scoped::new(Vec::with_capacity(1), alloc);
                     kv.push(k);
                     keys.push((r, kv));
                 }
             } else {
-                let mut col_specs: AVec<'a, (usize, bool)> = AVec::new_in(alloc);
+                let mut col_specs: Scoped<'a, Vec<(usize, bool)>> = Scoped::new(Vec::new(), alloc);
                 for (v, s) in args.pos.iter() {
                     let cname = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
                     let (raw_col, col_desc) = match cname.as_str().strip_prefix('-') {
@@ -2972,13 +2990,9 @@ fn builtin_sort_by<'a>(
                         _ => (cname.as_str(), reverse),
                     };
                     let Some(ci) = t.col_index(raw_col) else {
-                        let mut msg = AString::from_str_in("table has no column `", alloc);
-                        msg.push_str(raw_col);
-                        msg.push('`');
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::MissingColumn,
-                            *s,
-                            msg.as_str(),
+                        return Err(Control::Error(ShellError::formatted(
+                            ErrorKind::MissingColumn, *s,
+                            format_args!("table has no column `{raw_col}`"),
                             alloc,
                         )));
                     };
@@ -2993,7 +3007,7 @@ fn builtin_sort_by<'a>(
                 }
                 for r in 0..n {
                     eval.charge(1, span)?;
-                    let mut kv = AVec::with_capacity_in(col_specs.len(), alloc);
+                    let mut kv = Scoped::new(Vec::with_capacity(col_specs.len()), alloc);
                     for &(ci, _) in col_specs.iter() {
                         kv.push(t.cell(r, ci).unwrap().share());
                     }
@@ -3022,7 +3036,7 @@ fn builtin_sort_by<'a>(
         }
         Value::List(items) => {
             let n = items.len();
-            let mut keyed: AVec<'a, (usize, Value<'a>)> = AVec::with_capacity_in(n, alloc);
+            let mut keyed: Scoped<'a, Vec<(usize, Value<'a>)>> = Scoped::new(Vec::with_capacity(n), alloc);
             if args.pos.is_empty() {
                 for i in 0..n {
                     eval.charge(1, span)?;
@@ -3065,9 +3079,11 @@ fn builtin_sort_by<'a>(
             Ok(Value::List(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`sort-by` expects a table or list, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`sort-by` expects a table or list, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3076,8 +3092,7 @@ fn builtin_reverse<'a>(
     eval: &mut Evaluator<'a, '_>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     match input {
         Value::Table(t) => {
             let mut out = t.empty_like();
@@ -3096,16 +3111,20 @@ fn builtin_reverse<'a>(
             Ok(Value::List(out))
         }
         Value::String(s) => {
-            let mut out = AString::with_capacity_in(s.len(), alloc);
+            let mut out = String::with_capacity(s.len());
             for ch in s.as_ref().chars().rev() {
                 out.push(ch);
             }
-            Ok(Value::string(out.as_str(), alloc))
+            let reversed = Value::string(out.as_str(), alloc);
+            out.free();
+            Ok(reversed)
         }
         other => {
-            let mut msg = AString::from_str_in("`reverse` expects a table, list, or string, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`reverse` expects a table, list, or string, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3155,8 +3174,7 @@ fn builtin_first<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     if let Some((v, s)) = args.pos.first() {
         let n = require_int(v, "count", *s, alloc).map_err(Control::Error)?;
         let n = n.max(0) as usize;
@@ -3203,9 +3221,11 @@ fn builtin_first<'a>(
             ))),
         },
         other => {
-            let mut msg = AString::from_str_in("`first` expects a table, list, or range, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`first` expects a table, list, or range, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3215,8 +3235,7 @@ fn take_n<'a>(
     input: Value<'a>,
     n: usize,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     match input {
         Value::Table(t) => {
             let count = n.min(t.nrows());
@@ -3242,16 +3261,15 @@ fn take_n<'a>(
             Ok(Value::binary(&b.as_ref()[..count], alloc))
         }
         Value::String(s) => {
-            let mut out = AString::new_in(alloc);
-            for ch in s.as_ref().chars().take(n) {
-                out.push(ch);
-            }
-            Ok(Value::string(out.as_str(), alloc))
+            let end = s.char_indices().nth(n).map_or(s.len(), |(offset, _)| offset);
+            Ok(Value::string(&s[..end], alloc))
         }
         other => {
-            let mut msg = AString::from_str_in("`take` expects a table, list, or range, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`take` expects a table, list, or range, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3285,9 +3303,11 @@ fn builtin_last<'a>(
                 Ok(Value::List(out))
             }
             other => {
-                let mut msg = AString::from_str_in("`last` expects a table or list, got ", alloc);
-                msg.push_str(other.type_name());
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("`last` expects a table or list, got {}", other.type_name()),
+                    alloc,
+                )))
             }
         };
     }
@@ -3313,9 +3333,11 @@ fn builtin_last<'a>(
             ))),
         },
         other => {
-            let mut msg = AString::from_str_in("`last` expects a table or list, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`last` expects a table or list, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3354,9 +3376,11 @@ fn builtin_skip<'a>(
             Ok(Value::Range(r))
         }
         other => {
-            let mut msg = AString::from_str_in("`skip` expects a table, list, or range, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`skip` expects a table, list, or range, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3366,8 +3390,7 @@ fn builtin_take<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let Some((v, s)) = args.pos.first() else {
         return Err(arity_err("take", "expected count", span, alloc));
     };
@@ -3375,84 +3398,154 @@ fn builtin_take<'a>(
     take_n(eval, input, n, span)
 }
 
+// Value equality crosses int/float and path/string boundaries. Index candidates
+// by the shared representation, then check equality in first-seen order. NaNs
+// and closures cannot match even themselves, including inside a record.
+fn uniq_key<'a>(
+    eval: &mut Evaluator<'a, '_>,
+    value: &Value<'a>,
+    span: Span,
+) -> Result<Option<u64>, Control<'a>> using alloc: Alloc<'a> {
+    use core::hash::{Hash, Hasher};
+
+    let mut hash = crate::persist::FixedHasher::new();
+    let mut stack = Scoped::new(Vec::new(), alloc);
+    let mut next = Some(value);
+    while let Some(v) = next {
+        eval.charge(1, span)?;
+        match v {
+            Value::Int(n) => ("number", (*n as f64).to_bits()).hash(&mut hash),
+            Value::Float(n) => {
+                if n.is_nan() {
+                    return Ok(None);
+                }
+                ("number", if *n == 0.0 { 0 } else { n.to_bits() }).hash(&mut hash);
+            }
+            Value::String(s) | Value::Path { path: s, .. } => ("text", s.as_ref()).hash(&mut hash),
+            Value::Nothing => "nothing".hash(&mut hash),
+            Value::Bool(b) => ("bool", b).hash(&mut hash),
+            Value::Size(n) => ("size", n).hash(&mut hash),
+            Value::Duration(n) => ("duration", n).hash(&mut hash),
+            Value::Date(d) => ("date", d).hash(&mut hash),
+            Value::Range(r) => ("range", r).hash(&mut hash),
+            Value::Binary(b) => ("binary", b.as_ref()).hash(&mut hash),
+            Value::Output(o) => {
+                ("output", o.exit_code, o.duration, o.chunks.len()).hash(&mut hash);
+                for chunk in o.chunks.iter() {
+                    (chunk.at, chunk.stream, chunk.bytes.as_ref()).hash(&mut hash);
+                }
+            }
+            Value::List(items) => {
+                ("list", items.len()).hash(&mut hash);
+                stack.extend_from_iter(items.iter());
+            }
+            Value::Record(record) => {
+                ("record", record.len()).hash(&mut hash);
+                for (key, item) in record.iter() {
+                    key.hash(&mut hash);
+                    stack.push(item);
+                }
+            }
+            Value::Table(table) => {
+                ("table", table.nrows(), table.ncols()).hash(&mut hash);
+                for name in table.columns.iter() {
+                    name.as_ref().hash(&mut hash);
+                }
+                for column in table.cols.iter() {
+                    column.len().hash(&mut hash);
+                    stack.extend_from_iter(column.iter());
+                }
+            }
+            Value::Closure(_) => return Ok(None),
+            Value::CellPath(path) => {
+                ("cell-path", path.len()).hash(&mut hash);
+                for step in path.iter() {
+                    match step {
+                        PathMember::Field { name, optional } => (0u8, name.as_ref(), optional).hash(&mut hash),
+                        PathMember::Index { index, optional } => (1u8, index, optional).hash(&mut hash),
+                    }
+                }
+            }
+            Value::Error(e) => {
+                ("error", e.kind.as_str(), e.span, e.message.as_str(), e.help.as_ref().map(|s| s.as_str()))
+                    .hash(&mut hash);
+            }
+        }
+        next = stack.pop();
+    }
+    Ok(Some(hash.finish()))
+}
+
 fn builtin_uniq<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
-    let with_count = args.has_flag("count", "c");
-    match input {
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
+    struct Entry<'a> {
+        value: Value<'a>,
+        count: i64,
+        next: Option<usize>,
+    }
+
+    let mut seen: Scoped<'a, Vec<Entry<'a>>> = Scoped::new(Vec::new(), alloc);
+    let mut chains: PMap<'a, u64, (usize, usize)> = PMap::new(alloc);
+    let mut add = |value: Value<'a>| -> Result<(), Control<'a>> {
+        if let Some(key) = uniq_key(eval, &value, span)? {
+            let index = seen.len();
+            if let Some((head, tail)) = chains.get(&key).copied() {
+                let mut candidate = Some(head);
+                while let Some(i) = candidate {
+                    eval.charge(1, span)?;
+                    if seen[i].value == value {
+                        seen[i].count += 1;
+                        return Ok(());
+                    }
+                    candidate = seen[i].next;
+                }
+                seen[tail].next = Some(index);
+                chains.insert(key, (head, index));
+            } else {
+                chains.insert(key, (index, index));
+            }
+        }
+        seen.push(Entry { value, count: 1, next: None });
+        Ok(())
+    };
+    match &input {
         Value::List(items) => {
-            let mut seen: AVec<'a, (Value<'a>, i64)> = AVec::new_in(alloc);
-            for i in 0..items.len() {
-                let item = items.get(i).unwrap();
-                let mut found = false;
-                for (sv, cnt) in seen.iter_mut() {
-                    eval.charge(1, span)?;
-                    if *sv == *item {
-                        *cnt += 1;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    eval.charge(1, span)?;
-                    seen.push((item.share(), 1));
-                }
-            }
-            if with_count {
-                let mut table = Table::from_col_names(&["value", "count"], alloc);
-                for (sv, cnt) in seen.iter() {
-                    table.push_row_values(&[sv.share(), Value::Int(*cnt)]);
-                }
-                Ok(Value::Table(table))
-            } else {
-                let mut out = PVec::new(alloc);
-                for (sv, _) in seen.iter() {
-                    out.push(sv.share());
-                }
-                Ok(Value::List(out))
+            for item in items.iter() {
+                add(item.share())?;
             }
         }
-        Value::Table(t) => {
-            let mut seen: AVec<'a, (Record<'a>, i64)> = AVec::new_in(alloc);
-            for r in 0..t.nrows() {
-                let rec = t.row_record(r).unwrap();
-                let mut found = false;
-                for (sr, cnt) in seen.iter_mut() {
-                    eval.charge(1, span)?;
-                    if *sr == rec {
-                        *cnt += 1;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    eval.charge(1, span)?;
-                    seen.push((rec, 1));
-                }
-            }
-            if with_count {
-                let mut table = Table::from_col_names(&["value", "count"], alloc);
-                for (sr, cnt) in seen.iter() {
-                    table.push_row_values(&[Value::Record(sr.share()), Value::Int(*cnt)]);
-                }
-                Ok(Value::Table(table))
-            } else {
-                let mut out = t.empty_like();
-                for (sr, _) in seen.iter() {
-                    out.push_record(sr);
-                }
-                Ok(Value::Table(out))
+        Value::Table(table) => {
+            for row in 0..table.nrows() {
+                add(Value::Record(table.row_record(row).unwrap()))?;
             }
         }
-        other => {
-            let mut msg = AString::from_str_in("`uniq` expects a list or table, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+        other => return Err(Control::Error(ShellError::formatted(
+            ErrorKind::Type, span, format_args!("`uniq` expects a list or table, got {}", other.type_name()), alloc,
+        ))),
+    }
+    if args.has_flag("count", "c") {
+        let mut table = Table::from_col_names(&["value", "count"], alloc);
+        for entry in seen.iter() {
+            table.push_row_values(&[entry.value.share(), Value::Int(entry.count)]);
         }
+        Ok(Value::Table(table))
+    } else if let Value::Table(table) = input {
+        let mut out = table.empty_like();
+        for entry in seen.iter() {
+            let Value::Record(row) = &entry.value else { unreachable!("table rows are records") };
+            out.push_record(row);
+        }
+        Ok(Value::Table(out))
+    } else {
+        let mut out = PVec::new(alloc);
+        for entry in seen.iter() {
+            out.push(entry.value.share());
+        }
+        Ok(Value::List(out))
     }
 }
 
@@ -3511,9 +3604,11 @@ fn builtin_length<'a>(
         }
         Value::Nothing => Ok(Value::Int(0)),
         other => {
-            let mut msg = AString::from_str_in("cannot take `length` of ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("cannot take `length` of {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3523,8 +3618,7 @@ fn builtin_compact<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     match input {
         Value::List(items) => {
             let mut out = PVec::new(alloc);
@@ -3538,17 +3632,13 @@ fn builtin_compact<'a>(
             Ok(Value::List(out))
         }
         Value::Table(t) => {
-            let mut col_idxs = AVec::new_in(alloc);
+            let mut col_idxs = Scoped::new(Vec::new(), alloc);
             for (v, s) in args.pos.iter() {
                 let cname = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
                 let Some(ci) = t.col_index(cname.as_str()) else {
-                    let mut msg = AString::from_str_in("table has no column `", alloc);
-                    msg.push_str(cname.as_str());
-                    msg.push('`');
-                    return Err(Control::Error(ShellError::new(
-                        ErrorKind::MissingColumn,
-                        *s,
-                        msg.as_str(),
+                    return Err(Control::Error(ShellError::formatted(
+                        ErrorKind::MissingColumn, *s,
+                        format_args!("table has no column `{}`", cname.as_str()),
                         alloc,
                     )));
                 };
@@ -3569,9 +3659,11 @@ fn builtin_compact<'a>(
             Ok(Value::Table(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`compact` expects a list or table, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`compact` expects a list or table, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3634,13 +3726,9 @@ fn builtin_flatten<'a>(
             for (v, s) in args.pos.iter() {
                 let cname = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
                 let Some(ci) = cur.col_index(cname.as_str()) else {
-                    let mut msg = AString::from_str_in("table has no column `", alloc);
-                    msg.push_str(cname.as_str());
-                    msg.push('`');
-                    return Err(Control::Error(ShellError::new(
-                        ErrorKind::MissingColumn,
-                        *s,
-                        msg.as_str(),
+                    return Err(Control::Error(ShellError::formatted(
+                        ErrorKind::MissingColumn, *s,
+                        format_args!("table has no column `{}`", cname.as_str()),
                         alloc,
                     )));
                 };
@@ -3699,9 +3787,11 @@ fn builtin_enumerate<'a>(
             Ok(Value::Table(table))
         }
         other => {
-            let mut msg = AString::from_str_in("`enumerate` expects a list, table, or range, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`enumerate` expects a list, table, or range, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3711,9 +3801,8 @@ fn builtin_transpose<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
-    let mut custom_names = AVec::with_capacity_in(args.pos.len(), alloc);
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
+    let mut custom_names = Scoped::new(Vec::with_capacity(args.pos.len()), alloc);
     for (v, s) in args.pos.iter() {
         custom_names.push(value_as_col_name(v, *s, alloc).map_err(Control::Error)?);
     }
@@ -3736,7 +3825,7 @@ fn builtin_transpose<'a>(
                 if let Some(custom) = custom_names.get(i) {
                     headers.push(Rc::from_str_in(custom.as_str(), alloc));
                 } else {
-                    let mut cname = AString::new_in(alloc);
+                    let mut cname = Scoped::new(String::new(), alloc);
                     let _ = write!(cname, "column{i}");
                     headers.push(Rc::from_str_in(cname.as_str(), alloc));
                 }
@@ -3744,19 +3833,22 @@ fn builtin_transpose<'a>(
             let mut out = Table::new(headers, alloc);
             for c in 0..t.ncols() {
                 eval.charge(1, span)?;
-                let mut row = AVec::with_capacity_in(total_cols, alloc);
+                let mut row = Vec::with_capacity(total_cols);
                 row.push(Value::String(t.columns.get(c).unwrap().share()));
                 for r in 0..t.nrows() {
                     row.push(t.cell(r, c).unwrap().share());
                 }
                 out.push_row_values(row.as_slice());
+                row.free();
             }
             Ok(Value::Table(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`transpose` expects a table or record, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`transpose` expects a table or record, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3765,8 +3857,7 @@ fn builtin_headers<'a>(
     eval: &mut Evaluator<'a, '_>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     match input {
         Value::Table(t) => {
             if t.nrows() == 0 {
@@ -3780,11 +3871,12 @@ fn builtin_headers<'a>(
             let mut out = Table::new(headers, alloc);
             for r in 1..t.nrows() {
                 eval.charge(1, span)?;
-                let mut row = AVec::with_capacity_in(t.ncols(), alloc);
+                let mut row = Vec::with_capacity(t.ncols());
                 for c in 0..t.ncols() {
                     row.push(t.cell(r, c).unwrap().share());
                 }
                 out.push_row_values(row.as_slice());
+                row.free();
             }
             Ok(Value::Table(out))
         }
@@ -3806,18 +3898,21 @@ fn builtin_headers<'a>(
                 let Value::List(cells) = rows.get(r).unwrap() else {
                     return Err(type_err("`headers` expects all rows to be lists", span, alloc));
                 };
-                let mut vals = AVec::with_capacity_in(cells.len(), alloc);
+                let mut vals = Vec::with_capacity(cells.len());
                 for c in 0..cells.len() {
                     vals.push(cells.get(c).unwrap().share());
                 }
                 out.push_row_values(vals.as_slice());
+                vals.free();
             }
             Ok(Value::Table(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`headers` expects a table or list of lists, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`headers` expects a table or list of lists, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3851,9 +3946,11 @@ fn builtin_columns<'a>(
             Ok(Value::List(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`columns` expects a table or record, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`columns` expects a table or record, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -3874,9 +3971,11 @@ fn builtin_values<'a>(
             Ok(Value::List(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`values` expects a record or table, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`values` expects a record or table, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -4001,9 +4100,11 @@ fn iter_to_pvec<'a>(
         }
         Value::Range(r) => r.collect_bounded(65_536, alloc).map_err(Control::Error),
         other => {
-            let mut msg = AString::from_str_in("expected a list, table, or range, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("expected a list, table, or range, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -4140,27 +4241,22 @@ fn builtin_group_by<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     match input {
         Value::Table(t) => {
             let Some((arg, aspan)) = args.pos.first() else {
                 return Err(arity_err("group-by", "expected column name or closure", span, alloc));
             };
-            let mut order: AVec<'a, AString<'a>> = AVec::new_in(alloc);
-            let mut groups: AVec<'a, Table<'a>> = AVec::new_in(alloc);
+            let mut positions: PMap<'a, ARc<'a, str>, usize> = PMap::new(alloc);
+            let mut groups: Scoped<'a, Vec<(ARc<'a, str>, Table<'a>)>> = Scoped::new(Vec::new(), alloc);
             let col_idx = if matches!(arg, Value::Closure(_)) {
                 None
             } else {
                 let cname = value_as_col_name(arg, *aspan, alloc).map_err(Control::Error)?;
                 let Some(ci) = t.col_index(cname.as_str()) else {
-                    let mut msg = AString::from_str_in("table has no column `", alloc);
-                    msg.push_str(cname.as_str());
-                    msg.push('`');
-                    return Err(Control::Error(ShellError::new(
-                        ErrorKind::MissingColumn,
-                        *aspan,
-                        msg.as_str(),
+                    return Err(Control::Error(ShellError::formatted(
+                        ErrorKind::MissingColumn, *aspan,
+                        format_args!("table has no column `{}`", cname.as_str()),
                         alloc,
                     )));
                 };
@@ -4178,24 +4274,26 @@ fn builtin_group_by<'a>(
                     Value::Nothing
                 };
                 let key_str = key_val.to_display_string(alloc);
-                if let Some(pos) = order.iter().position(|k| k.as_str() == key_str.as_str()) {
-                    groups[pos].push_record(&rec);
+                if let Some(&pos) = positions.get(key_str.as_str()) {
+                    groups[pos].1.push_record(&rec);
                 } else {
                     let mut gt = Table::new(t.columns.share(), alloc);
                     gt.push_record(&rec);
-                    order.push(key_str);
-                    groups.push(gt);
+                    let key = Rc::from_str_in(key_str.as_str(), alloc);
+                    positions.insert(key.share(), groups.len());
+                    groups.push((key, gt));
                 }
             }
             let mut out = Record::new(alloc);
-            for (k, g) in order.iter().zip(groups.into_iter()) {
-                out.insert_str(k.as_str(), Value::Table(g));
+            groups.reverse();
+            while let Some((key, group)) = groups.pop() {
+                out.insert(key, Value::Table(group));
             }
             Ok(Value::Record(out))
         }
         Value::List(items) => {
-            let mut order: AVec<'a, AString<'a>> = AVec::new_in(alloc);
-            let mut groups: AVec<'a, PVec<'a, Value<'a>>> = AVec::new_in(alloc);
+            let mut positions: PMap<'a, ARc<'a, str>, usize> = PMap::new(alloc);
+            let mut groups: Scoped<'a, Vec<(ARc<'a, str>, PVec<'a, Value<'a>>)>> = Scoped::new(Vec::new(), alloc);
             for i in 0..items.len() {
                 eval.charge(1, span)?;
                 let item = items.get(i).unwrap().share();
@@ -4214,25 +4312,29 @@ fn builtin_group_by<'a>(
                     }
                 };
                 let key_str = key_val.to_display_string(alloc);
-                if let Some(pos) = order.iter().position(|k| k.as_str() == key_str.as_str()) {
-                    groups[pos].push(item);
+                if let Some(&pos) = positions.get(key_str.as_str()) {
+                    groups[pos].1.push(item);
                 } else {
                     let mut gv = PVec::new(alloc);
                     gv.push(item);
-                    order.push(key_str);
-                    groups.push(gv);
+                    let key = Rc::from_str_in(key_str.as_str(), alloc);
+                    positions.insert(key.share(), groups.len());
+                    groups.push((key, gv));
                 }
             }
             let mut out = Record::new(alloc);
-            for (k, g) in order.iter().zip(groups.into_iter()) {
-                out.insert_str(k.as_str(), Value::List(g));
+            groups.reverse();
+            while let Some((key, group)) = groups.pop() {
+                out.insert(key, Value::List(group));
             }
             Ok(Value::Record(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`group-by` expects a table or list, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`group-by` expects a table or list, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -4266,13 +4368,9 @@ fn builtin_insert_update_upsert<'a>(
     match input {
         Value::Record(mut rec) => {
             if mode == UpsertMode::Update && !rec.contains_key(cname.as_str()) {
-                let mut msg = AString::from_str_in("record has no field `", alloc);
-                msg.push_str(cname.as_str());
-                msg.push('`');
-                return Err(Control::Error(ShellError::new(
-                    ErrorKind::MissingColumn,
-                    args.pos[0].1,
-                    msg.as_str(),
+                return Err(Control::Error(ShellError::formatted(
+                    ErrorKind::MissingColumn, args.pos[0].1,
+                    format_args!("record has no field `{}`", cname.as_str()),
                     alloc,
                 )));
             }
@@ -4289,13 +4387,9 @@ fn builtin_insert_update_upsert<'a>(
         Value::Table(mut t) => {
             let existing = t.col_index(cname.as_str());
             if mode == UpsertMode::Update && existing.is_none() {
-                let mut msg = AString::from_str_in("table has no column `", alloc);
-                msg.push_str(cname.as_str());
-                msg.push('`');
-                return Err(Control::Error(ShellError::new(
-                    ErrorKind::MissingColumn,
-                    args.pos[0].1,
-                    msg.as_str(),
+                return Err(Control::Error(ShellError::formatted(
+                    ErrorKind::MissingColumn, args.pos[0].1,
+                    format_args!("table has no column `{}`", cname.as_str()),
                     alloc,
                 )));
             }
@@ -4323,11 +4417,11 @@ fn builtin_insert_update_upsert<'a>(
             Ok(Value::Table(t))
         }
         other => {
-            let mut msg = AString::from_str_in("`", alloc);
-            msg.push_str(cmd);
-            msg.push_str("` expects a record or table, got ");
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`{cmd}` expects a record or table, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -4348,13 +4442,9 @@ fn builtin_rename<'a>(
     match input {
         Value::Table(mut t) => {
             let Some(ci) = t.col_index(old_name.as_str()) else {
-                let mut msg = AString::from_str_in("table has no column `", alloc);
-                msg.push_str(old_name.as_str());
-                msg.push('`');
-                return Err(Control::Error(ShellError::new(
-                    ErrorKind::MissingColumn,
-                    args.pos[0].1,
-                    msg.as_str(),
+                return Err(Control::Error(ShellError::formatted(
+                    ErrorKind::MissingColumn, args.pos[0].1,
+                    format_args!("table has no column `{}`", old_name.as_str()),
                     alloc,
                 )));
             };
@@ -4363,13 +4453,9 @@ fn builtin_rename<'a>(
         }
         Value::Record(rec) => {
             if !rec.contains_key(old_name.as_str()) {
-                let mut msg = AString::from_str_in("record has no field `", alloc);
-                msg.push_str(old_name.as_str());
-                msg.push('`');
-                return Err(Control::Error(ShellError::new(
-                    ErrorKind::MissingColumn,
-                    args.pos[0].1,
-                    msg.as_str(),
+                return Err(Control::Error(ShellError::formatted(
+                    ErrorKind::MissingColumn, args.pos[0].1,
+                    format_args!("record has no field `{}`", old_name.as_str()),
                     alloc,
                 )));
             }
@@ -4384,9 +4470,11 @@ fn builtin_rename<'a>(
             Ok(Value::Record(out))
         }
         other => {
-            let mut msg = AString::from_str_in("`rename` expects a table or record, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`rename` expects a table or record, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -4414,11 +4502,11 @@ fn math_unary_scalar<'a>(op: &str, v: &Value<'a>, span: Span, alloc: Alloc<'a>) 
         ("ceil", Value::Int(n)) => Ok(Value::Int(*n)),
         ("ceil", Value::Float(f)) => Ok(Value::Int(f64_ceil(*f) as i64)),
         (_, other) => {
-            let mut msg = AString::from_str_in("`math ", alloc);
-            msg.push_str(op);
-            msg.push_str("` does not support ");
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`math {op}` does not support {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -4448,11 +4536,11 @@ fn builtin_math<'a>(
         Value::List(l) => l,
         Value::Range(r) => r.collect_bounded(65_536, alloc).map_err(Control::Error)?,
         other => {
-            let mut msg = AString::from_str_in("`math ", alloc);
-            msg.push_str(sub);
-            msg.push_str("` expects a list or range, got ");
-            msg.push_str(other.type_name());
-            return Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)));
+            return Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`math {sub}` expects a list or range, got {}", other.type_name()),
+                alloc,
+            )));
         }
     };
 
@@ -4619,10 +4707,11 @@ fn builtin_math<'a>(
             }
         }
         _ => {
-            let mut msg = AString::from_str_in("unknown `math` subcommand `", alloc);
-            msg.push_str(sub);
-            msg.push('`');
-            Err(Control::Error(ShellError::new(ErrorKind::Undefined, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Undefined, span,
+                format_args!("unknown `math` subcommand `{sub}`"),
+                alloc,
+            )))
         }
     }
 }
@@ -4656,9 +4745,11 @@ fn map_str_or_list<'a>(
             Ok(Value::List(out))
         }
         other => {
-            let mut msg = AString::from_str_in("expected string or list of strings, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("expected string or list of strings, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -4669,8 +4760,7 @@ fn builtin_str<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     match sub {
         "trim" => {
             let left = args.has_flag("left", "l");
@@ -4724,10 +4814,10 @@ fn builtin_str<'a>(
         "join" => {
             let sep = match args.pos.first() {
                 Some((v, s)) => require_string(v, "separator", *s, alloc).map_err(Control::Error)?,
-                None => AString::new_in(alloc),
+                None => Scoped::new(String::new(), alloc),
             };
             let items = iter_to_pvec(eval, input, span)?;
-            let mut out = AString::new_in(alloc);
+            let mut out = Scoped::new(String::new(), alloc);
             for i in 0..items.len() {
                 eval.charge(1, span)?;
                 if i > 0 {
@@ -4790,12 +4880,9 @@ fn builtin_str<'a>(
                     (*st, en, false)
                 }
                 other => {
-                    let mut msg = AString::from_str_in("`str substring` expects a range or ints, got ", alloc);
-                    msg.push_str(other.type_name());
-                    return Err(Control::Error(ShellError::new(
-                        ErrorKind::Type,
-                        args.pos[0].1,
-                        msg.as_str(),
+                    return Err(Control::Error(ShellError::formatted(
+                        ErrorKind::Type, args.pos[0].1,
+                        format_args!("`str substring` expects a range or ints, got {}", other.type_name()),
                         alloc,
                     )));
                 }
@@ -4811,13 +4898,12 @@ fn builtin_str<'a>(
                         excl.clamp(0, total) as usize
                     }
                 };
-                let mut out = AString::new_in(a);
-                if s_idx < e_idx {
-                    for ch in s.chars().skip(s_idx).take(e_idx - s_idx) {
-                        out.push(ch);
-                    }
+                if s_idx >= e_idx {
+                    return Ok(Value::string("", a));
                 }
-                Ok(Value::string(out.as_str(), a))
+                let start = s.char_indices().nth(s_idx).map_or(s.len(), |(i, _)| i);
+                let end = s.char_indices().nth(e_idx).map_or(s.len(), |(i, _)| i);
+                Ok(Value::string(&s[start..end], a))
             })
         }
         "index-of" => {
@@ -4834,10 +4920,11 @@ fn builtin_str<'a>(
             })
         }
         _ => {
-            let mut msg = AString::from_str_in("unknown `str` subcommand `", alloc);
-            msg.push_str(sub);
-            msg.push('`');
-            Err(Control::Error(ShellError::new(ErrorKind::Undefined, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Undefined, span,
+                format_args!("unknown `str` subcommand `{sub}`"),
+                alloc,
+            )))
         }
     }
 }
@@ -4898,23 +4985,22 @@ fn builtin_split_column<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let Some((v, s)) = args.pos.first() else {
         return Err(arity_err("split column", "expected <separator> [col_names...]", span, alloc));
     };
     let sep = require_string(v, "separator", *s, alloc).map_err(Control::Error)?;
-    let mut custom_cols = AVec::new_in(alloc);
+    let mut custom_cols = Scoped::new(Vec::new(), alloc);
     for (cv, cs) in args.pos.iter().skip(1) {
         custom_cols.push(value_as_col_name(cv, *cs, alloc).map_err(Control::Error)?);
     }
 
-    let mut lines: AVec<'a, AString<'a>> = AVec::new_in(alloc);
+    let mut lines: Scoped<'a, Vec<Scoped<'a, String>>> = Scoped::new(Vec::new(), alloc);
     match &input {
         Value::String(text) => {
             for line in text.as_ref().lines() {
                 eval.charge(1, span)?;
-                lines.push(AString::from_str_in(line, alloc));
+                lines.push(Scoped::new(String::from_str(line), alloc));
             }
         }
         Value::List(items) => {
@@ -4924,17 +5010,19 @@ fn builtin_split_column<'a>(
             }
         }
         other => {
-            let mut msg = AString::from_str_in("`split column` expects a string or list, got ", alloc);
-            msg.push_str(other.type_name());
-            return Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)));
+            return Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`split column` expects a string or list, got {}", other.type_name()),
+                alloc,
+            )));
         }
     }
 
-    let mut split_rows: AVec<'a, AVec<'a, Value<'a>>> = AVec::with_capacity_in(lines.len(), alloc);
+    let mut split_rows: Scoped<'a, Vec<Scoped<'a, Vec<Value<'a>>>>> = Scoped::new(Vec::with_capacity(lines.len()), alloc);
     let mut max_cols = custom_cols.len();
     for line in lines.iter() {
         eval.charge(1, span)?;
-        let mut row = AVec::new_in(alloc);
+        let mut row = Scoped::new(Vec::new(), alloc);
         for part in line.as_str().split(sep.as_str()) {
             row.push(Value::string(part, alloc));
         }
@@ -4949,7 +5037,7 @@ fn builtin_split_column<'a>(
         if let Some(c) = custom_cols.get(i) {
             headers.push(Rc::from_str_in(c.as_str(), alloc));
         } else {
-            let mut cname = AString::new_in(alloc);
+            let mut cname = Scoped::new(String::new(), alloc);
             let _ = write!(cname, "column{i}");
             headers.push(Rc::from_str_in(cname.as_str(), alloc));
         }
@@ -4962,7 +5050,7 @@ fn builtin_split_column<'a>(
 }
 
 enum ParseToken<'a> {
-    Literal(AString<'a>),
+    Literal(Scoped<'a, String>),
     Capture,
 }
 
@@ -4970,91 +5058,95 @@ fn compile_parse_template<'a>(
     template: &str,
     span: Span,
     alloc: Alloc<'a>,
-) -> Result<(AVec<'a, ParseToken<'a>>, PVec<'a, ARc<'a, str>>), ShellError<'a>> {
-    let mut tokens = AVec::new_in(alloc);
-    let mut cols = PVec::new(alloc);
-    let mut lit = AString::new_in(alloc);
-    let mut chars = template.chars().peekable();
+) -> Result<(Scoped<'a, Vec<ParseToken<'a>>>, PVec<'a, ARc<'a, str>>), ShellError<'a>> {
+    with alloc = alloc {
+        let mut tokens = Scoped::new(Vec::new(), alloc);
+        let mut cols = PVec::new(alloc);
+        let mut lit = Scoped::new(String::new(), alloc);
+        let mut chars = template.chars().peekable();
 
-    while let Some(ch) = chars.next() {
-        if ch == '{' {
-            if chars.peek() == Some(&'{') {
-                chars.next();
-                lit.push('{');
-                continue;
-            }
-            if !lit.is_empty() {
-                tokens.push(ParseToken::Literal(lit));
-                lit = AString::new_in(alloc);
-            }
-            let mut name = AString::new_in(alloc);
-            let mut closed = false;
-            for c in chars.by_ref() {
-                if c == '}' {
-                    closed = true;
-                    break;
+        while let Some(ch) = chars.next() {
+            if ch == '{' {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    lit.push('{');
+                    continue;
                 }
-                name.push(c);
+                if !lit.is_empty() {
+                    tokens.push(ParseToken::Literal(lit));
+                    lit = Scoped::new(String::new(), alloc);
+                }
+                let mut name = Scoped::new(String::new(), alloc);
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(c);
+                }
+                if !closed || name.is_empty() {
+                    return Err(ShellError::new(
+                        ErrorKind::Format,
+                        span,
+                        "invalid `{field}` capture in `parse` template",
+                        alloc,
+                    ));
+                }
+                cols.push(Rc::from_str_in(name.as_str(), alloc));
+                tokens.push(ParseToken::Capture);
+            } else if ch == '}' && chars.peek() == Some(&'}') {
+                chars.next();
+                lit.push('}');
+            } else {
+                lit.push(ch);
             }
-            if !closed || name.is_empty() {
-                return Err(ShellError::new(
-                    ErrorKind::Format,
-                    span,
-                    "invalid `{field}` capture in `parse` template",
-                    alloc,
-                ));
-            }
-            cols.push(Rc::from_str_in(name.as_str(), alloc));
-            tokens.push(ParseToken::Capture);
-        } else if ch == '}' && chars.peek() == Some(&'}') {
-            chars.next();
-            lit.push('}');
-        } else {
-            lit.push(ch);
         }
+        if !lit.is_empty() {
+            tokens.push(ParseToken::Literal(lit));
+        }
+        Ok((tokens, cols))
     }
-    if !lit.is_empty() {
-        tokens.push(ParseToken::Literal(lit));
-    }
-    Ok((tokens, cols))
 }
 
 fn match_parse_line<'a>(
     line: &str,
     tokens: &[ParseToken<'a>],
     alloc: Alloc<'a>,
-) -> Option<AVec<'a, Value<'a>>> {
-    let mut captures = AVec::new_in(alloc);
-    let mut pos = 0usize;
-    let mut i = 0usize;
-    while i < tokens.len() {
-        match &tokens[i] {
-            ParseToken::Literal(lit) => {
-                if !line[pos..].starts_with(lit.as_str()) {
-                    return None;
+) -> Option<Scoped<'a, Vec<Value<'a>>>> {
+    with alloc = alloc {
+        let mut captures = Scoped::new(Vec::new(), alloc);
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        while i < tokens.len() {
+            match &tokens[i] {
+                ParseToken::Literal(lit) => {
+                    if !line[pos..].starts_with(lit.as_str()) {
+                        return None;
+                    }
+                    pos += lit.len();
+                    i += 1;
                 }
-                pos += lit.len();
-                i += 1;
-            }
-            ParseToken::Capture => {
-                // Find the next literal delimiter (if any).
-                if let Some(ParseToken::Literal(next_lit)) = tokens.get(i + 1) {
-                    let rel = line[pos..].find(next_lit.as_str())?;
-                    captures.push(Value::string(&line[pos..pos + rel], alloc));
-                    pos += rel;
-                } else {
-                    // Last token in template captures the remainder of the line.
-                    captures.push(Value::string(&line[pos..], alloc));
-                    pos = line.len();
+                ParseToken::Capture => {
+                    // Find the next literal delimiter (if any).
+                    if let Some(ParseToken::Literal(next_lit)) = tokens.get(i + 1) {
+                        let rel = line[pos..].find(next_lit.as_str())?;
+                        captures.push(Value::string(&line[pos..pos + rel], alloc));
+                        pos += rel;
+                    } else {
+                        // Last token in template captures the remainder of the line.
+                        captures.push(Value::string(&line[pos..], alloc));
+                        pos = line.len();
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
         }
-    }
-    if pos == line.len() {
-        Some(captures)
-    } else {
-        None
+        if pos == line.len() {
+            Some(captures)
+        } else {
+            None
+        }
     }
 }
 
@@ -5093,9 +5185,11 @@ fn builtin_parse<'a>(
             Ok(Value::Table(table))
         }
         other => {
-            let mut msg = AString::from_str_in("`parse` expects a string or list of strings, got ", alloc);
-            msg.push_str(other.type_name());
-            Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Type, span,
+                format_args!("`parse` expects a string or list of strings, got {}", other.type_name()),
+                alloc,
+            )))
         }
     }
 }
@@ -5248,10 +5342,11 @@ fn convert_into_scalar<'a>(
                 ))
             }),
             other => {
-                let mut msg = AString::from_str_in("cannot convert ", alloc);
-                msg.push_str(other.type_name());
-                msg.push_str(" into int");
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot convert {} into int", other.type_name()),
+                    alloc,
+                )))
             }
         },
         "float" => match v {
@@ -5266,10 +5361,11 @@ fn convert_into_scalar<'a>(
                 ))
             }),
             other => {
-                let mut msg = AString::from_str_in("cannot convert ", alloc);
-                msg.push_str(other.type_name());
-                msg.push_str(" into float");
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot convert {} into float", other.type_name()),
+                    alloc,
+                )))
             }
         },
         "string" => match v {
@@ -5302,10 +5398,11 @@ fn convert_into_scalar<'a>(
                 ))
             }),
             other => {
-                let mut msg = AString::from_str_in("cannot convert ", alloc);
-                msg.push_str(other.type_name());
-                msg.push_str(" into size");
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot convert {} into size", other.type_name()),
+                    alloc,
+                )))
             }
         },
         "duration" => match v {
@@ -5322,10 +5419,11 @@ fn convert_into_scalar<'a>(
                 })
             }
             other => {
-                let mut msg = AString::from_str_in("cannot convert ", alloc);
-                msg.push_str(other.type_name());
-                msg.push_str(" into duration");
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot convert {} into duration", other.type_name()),
+                    alloc,
+                )))
             }
         },
         "bool" => match v {
@@ -5343,10 +5441,11 @@ fn convert_into_scalar<'a>(
                 ))),
             },
             other => {
-                let mut msg = AString::from_str_in("cannot convert ", alloc);
-                msg.push_str(other.type_name());
-                msg.push_str(" into bool");
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot convert {} into bool", other.type_name()),
+                    alloc,
+                )))
             }
         },
         "binary" => match v {
@@ -5354,10 +5453,11 @@ fn convert_into_scalar<'a>(
             Value::String(s) => Ok(Value::binary(s.as_bytes(), alloc)),
             Value::Int(n) => Ok(Value::binary(&n.to_le_bytes(), alloc)),
             other => {
-                let mut msg = AString::from_str_in("cannot convert ", alloc);
-                msg.push_str(other.type_name());
-                msg.push_str(" into binary");
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot convert {} into binary", other.type_name()),
+                    alloc,
+                )))
             }
         },
         "datetime" | "date" => match v {
@@ -5372,17 +5472,19 @@ fn convert_into_scalar<'a>(
                 ))
             }),
             other => {
-                let mut msg = AString::from_str_in("cannot convert ", alloc);
-                msg.push_str(other.type_name());
-                msg.push_str(" into datetime");
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("cannot convert {} into datetime", other.type_name()),
+                    alloc,
+                )))
             }
         },
         _ => {
-            let mut msg = AString::from_str_in("unknown `into` target `", alloc);
-            msg.push_str(sub);
-            msg.push('`');
-            Err(Control::Error(ShellError::new(ErrorKind::Undefined, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Undefined, span,
+                format_args!("unknown `into` target `{sub}`"),
+                alloc,
+            )))
         }
     }
 }
@@ -5432,10 +5534,11 @@ fn builtin_to<'a>(
             Ok(Value::string(s.as_str(), alloc))
         }
         _ => {
-            let mut msg = AString::from_str_in("unknown `to` format `", alloc);
-            msg.push_str(sub);
-            msg.push('`');
-            Err(Control::Error(ShellError::new(ErrorKind::Undefined, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Undefined, span,
+                format_args!("unknown `to` format `{sub}`"),
+                alloc,
+            )))
         }
     }
 }
@@ -5457,9 +5560,11 @@ fn builtin_from<'a>(
                 from_json_bytes(raw.as_slice(), span, alloc).map_err(Control::Error)
             }
             other => {
-                let mut msg = AString::from_str_in("`from json` expects string or binary, got ", alloc);
-                msg.push_str(other.type_name());
-                Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)))
+                Err(Control::Error(ShellError::formatted(
+                    ErrorKind::Type, span,
+                    format_args!("`from json` expects string or binary, got {}", other.type_name()),
+                    alloc,
+                )))
             }
         },
         "toml" => {
@@ -5479,9 +5584,11 @@ fn builtin_from<'a>(
                     owned_out.as_str()
                 }
                 other => {
-                    let mut msg = AString::from_str_in("`from toml` expects string or binary, got ", alloc);
-                    msg.push_str(other.type_name());
-                    return Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)));
+                    return Err(Control::Error(ShellError::formatted(
+                        ErrorKind::Type, span,
+                        format_args!("`from toml` expects string or binary, got {}", other.type_name()),
+                        alloc,
+                    )));
                 }
             };
             from_toml_str(text, span, alloc).map_err(Control::Error)
@@ -5511,19 +5618,22 @@ fn builtin_from<'a>(
                     owned_out.as_str()
                 }
                 other => {
-                    let mut msg = AString::from_str_in("`from csv` expects string or binary, got ", alloc);
-                    msg.push_str(other.type_name());
-                    return Err(Control::Error(ShellError::new(ErrorKind::Type, span, msg.as_str(), alloc)));
+                    return Err(Control::Error(ShellError::formatted(
+                        ErrorKind::Type, span,
+                        format_args!("`from csv` expects string or binary, got {}", other.type_name()),
+                        alloc,
+                    )));
                 }
             };
             Ok(Value::Table(parse_csv(text, no_headers, sep, alloc)))
         }
         "lines" => builtin_lines(eval, input, span),
         _ => {
-            let mut msg = AString::from_str_in("unknown `from` format `", alloc);
-            msg.push_str(sub);
-            msg.push('`');
-            Err(Control::Error(ShellError::new(ErrorKind::Undefined, span, msg.as_str(), alloc)))
+            Err(Control::Error(ShellError::formatted(
+                ErrorKind::Undefined, span,
+                format_args!("unknown `from` format `{sub}`"),
+                alloc,
+            )))
         }
     }
 }
@@ -5537,8 +5647,7 @@ fn builtin_top<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let input = if matches!(input, Value::Nothing) {
         eval.state()
             .get_var("_")
@@ -5557,7 +5666,7 @@ fn builtin_top<'a>(
     match input {
         Value::Table(t) => {
             let n = t.nrows();
-            let mut rows_ord: AVec<'a, usize> = AVec::with_capacity_in(n, alloc);
+            let mut rows_ord: Scoped<'a, Vec<usize>> = Scoped::new(Vec::with_capacity(n), alloc);
             for r in 0..n {
                 rows_ord.push(r);
             }
@@ -5565,13 +5674,9 @@ fn builtin_top<'a>(
             if let Some((col_v, cspan)) = col_arg {
                 let cname = value_as_col_name(col_v, cspan, alloc).map_err(Control::Error)?;
                 let Some(ci) = t.col_index(cname.as_str()) else {
-                    let mut msg = AString::from_str_in("table has no column `", alloc);
-                    msg.push_str(cname.as_str());
-                    msg.push('`');
-                    return Err(Control::Error(ShellError::new(
-                        ErrorKind::MissingColumn,
-                        cspan,
-                        msg.as_str(),
+                    return Err(Control::Error(ShellError::formatted(
+                        ErrorKind::MissingColumn, cspan,
+                        format_args!("table has no column `{}`", cname.as_str()),
                         alloc,
                     )));
                 };
@@ -5594,7 +5699,7 @@ fn builtin_top<'a>(
         }
         Value::List(items) => {
             let n = items.len();
-            let mut keyed: AVec<'a, (usize, Value<'a>)> = AVec::with_capacity_in(n, alloc);
+            let mut keyed: Scoped<'a, Vec<(usize, Value<'a>)>> = Scoped::new(Vec::with_capacity(n), alloc);
             for i in 0..n {
                 eval.charge(1, span)?;
                 keyed.push((i, items.get(i).unwrap().share()));
@@ -5619,8 +5724,7 @@ fn builtin_freq<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let input = if matches!(input, Value::Nothing) {
         eval.state()
             .get_var("_")
@@ -5637,13 +5741,9 @@ fn builtin_freq<'a>(
             };
             let cname = value_as_col_name(col_v, *cspan, alloc).map_err(Control::Error)?;
             let Some(ci) = t.col_index(cname.as_str()) else {
-                let mut msg = AString::from_str_in("table has no column `", alloc);
-                msg.push_str(cname.as_str());
-                msg.push('`');
-                return Err(Control::Error(ShellError::new(
-                    ErrorKind::MissingColumn,
-                    *cspan,
-                    msg.as_str(),
+                return Err(Control::Error(ShellError::formatted(
+                    ErrorKind::MissingColumn, *cspan,
+                    format_args!("table has no column `{}`", cname.as_str()),
                     alloc,
                 )));
             };
@@ -5653,19 +5753,23 @@ fn builtin_freq<'a>(
     };
 
     let total = series.len();
-    let mut counts: AVec<'a, (Value<'a>, AString<'a>, u64)> = AVec::new_in(alloc);
+    let mut positions: PMap<'a, ARc<'a, str>, usize> = PMap::new(alloc);
+    let mut counts: Scoped<'a, Vec<(Value<'a>, ARc<'a, str>, u64)>> = Scoped::new(Vec::new(), alloc);
     for i in 0..total {
         eval.charge(1, span)?;
         let v = series.get(i).unwrap();
-        let mut key = AString::new_in(alloc);
+        let mut key = Scoped::new(String::new(), alloc);
         let _ = v.format_cell(&mut key);
-        if let Some(entry) = counts.iter_mut().find(|(_, k, _)| k.as_str() == key.as_str()) {
+        if let Some(&pos) = positions.get(key.as_str()) {
+            let entry = &mut counts[pos];
             entry.2 = entry.2.saturating_add(1);
         } else {
+            let key = Rc::from_str_in(key.as_str(), alloc);
+            positions.insert(key.share(), counts.len());
             counts.push((v.share(), key, 1));
         }
     }
-    counts.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.as_str().cmp(b.1.as_str())));
+    counts.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.as_ref().cmp(b.1.as_ref())));
 
     let mut cols = PVec::new(alloc);
     cols.push(Rc::from_str_in("value", alloc));
@@ -5688,29 +5792,14 @@ fn builtin_find<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let Some((qv, qspan)) = args.pos.first() else {
         return Err(arity_err("find", "expected search query string", span, alloc));
     };
     let needle_raw = require_string(qv, "query", *qspan, alloc).map_err(Control::Error)?;
-    let mut needle_lower = AString::with_capacity_in(needle_raw.len(), alloc);
-    for ch in needle_raw.as_str().chars() {
-        for lc in ch.to_lowercase() {
-            needle_lower.push(lc);
-        }
-    }
+    let needle_lower = str_to_lowercase(needle_raw.as_str(), alloc);
     let contains_ci = |hay: &str, needle: &str, alloc: Alloc<'a>| -> bool {
-        if needle.is_empty() {
-            return true;
-        }
-        let mut hay_lower = AString::with_capacity_in(hay.len(), alloc);
-        for ch in hay.chars() {
-            for lc in ch.to_lowercase() {
-                hay_lower.push(lc);
-            }
-        }
-        hay_lower.as_str().contains(needle)
+        needle.is_empty() || str_to_lowercase(hay, alloc).as_str().contains(needle)
     };
     let input = if matches!(input, Value::Nothing) {
         eval.state()
@@ -5720,7 +5809,7 @@ fn builtin_find<'a>(
     } else {
         input
     };
-    let mut cell_buf = AString::new_in(alloc);
+    let mut cell_buf = Scoped::new(String::new(), alloc);
     match input {
         Value::Table(t) => {
             let mut out = t.empty_like();
@@ -5827,10 +5916,9 @@ fn builtin_print<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
     input: Value<'a>,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let no_newline = args.has_flag("no-newline", "n");
-    let mut text = AString::new_in(alloc);
+    let mut text = Scoped::new(String::new(), alloc);
     if args.pos.is_empty() {
         let _ = input.format_cell(&mut text);
     } else {
@@ -5850,25 +5938,25 @@ fn builtin_do<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let Some((cval, cspan)) = args.pos.first() else {
         return Err(arity_err("do", "expected a closure", span, alloc));
     };
     let closure = require_closure(cval, "do", *cspan, alloc).map_err(Control::Error)?;
-    let mut call_args = AVec::with_capacity_in(args.pos.len().saturating_sub(1), alloc);
+    let mut call_args = Vec::with_capacity(args.pos.len().saturating_sub(1));
     for (v, _) in args.pos.iter().skip(1) {
         call_args.push(v.share());
     }
-    eval.invoke_closure(&closure, call_args.as_slice(), input, span)
+    let result = eval.invoke_closure(&closure, call_args.as_slice(), input, span);
+    call_args.free();
+    result
 }
 
 fn builtin_help<'a>(
     eval: &Evaluator<'a, '_>,
     args: EvalArgs<'a>,
     span: Span,
-) -> Result<Value<'a>, Control<'a>> {
-    let alloc = eval.alloc();
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     if args.pos.is_empty() {
         let mut table = Table::from_col_names(&["command", "signature", "summary"], alloc);
         for spec in BUILTIN_SPECS {
@@ -5882,7 +5970,7 @@ fn builtin_help<'a>(
         return Ok(Value::Table(table));
     }
 
-    let mut name = AString::new_in(alloc);
+    let mut name = Scoped::new(String::new(), alloc);
     for (i, (v, s)) in args.pos.iter().enumerate() {
         let w = require_string(v, "command", *s, alloc).map_err(Control::Error)?;
         if i > 0 {
@@ -5922,10 +6010,11 @@ fn builtin_help<'a>(
         return Ok(Value::Record(rec));
     }
 
-    let mut msg = AString::from_str_in("no help found for `", alloc);
-    msg.push_str(name.as_str());
-    msg.push('`');
-    Err(Control::Error(ShellError::new(ErrorKind::Undefined, span, msg.as_str(), alloc)))
+    Err(Control::Error(ShellError::formatted(
+        ErrorKind::Undefined, span,
+        format_args!("no help found for `{}`", name.as_str()),
+        alloc,
+    )))
 }
 
 fn builtin_fork<'a>(
@@ -5954,17 +6043,19 @@ fn builtin_fork<'a>(
 pub(crate) fn path_steps_to_members<'a>(
     steps: &[crate::ast::PathStep<'a>],
     alloc: Alloc<'a>,
-) -> AVec<'a, PathMember<'a>> {
-    let mut out = AVec::with_capacity_in(steps.len(), alloc);
-    for st in steps {
-        match &st.key {
-            PathKey::Field(name) => {
-                out.push(PathMember::Field { name: name.share(), optional: st.optional });
-            }
-            PathKey::Index(index) => {
-                out.push(PathMember::Index { index: *index, optional: st.optional });
+) -> Scoped<'a, Vec<PathMember<'a>>> {
+    with alloc = alloc {
+        let mut out = Scoped::new(Vec::with_capacity(steps.len()), alloc);
+        for st in steps {
+            match &st.key {
+                PathKey::Field(name) => {
+                    out.push(PathMember::Field { name: name.share(), optional: st.optional });
+                }
+                PathKey::Index(index) => {
+                    out.push(PathMember::Index { index: *index, optional: st.optional });
+                }
             }
         }
+        out
     }
-    out
 }

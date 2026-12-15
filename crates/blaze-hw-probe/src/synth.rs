@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::profile::{HardwareProfile, MemLevel, NeuralAccelerator};
 
@@ -157,35 +157,36 @@ pub fn synthesize_schedule(
     }
 }
 
-/// Synthesizes up to `top_k` highest-ranked constraint-verified schedules into an explicit
-/// allocator (`alloc: Alloc<'a>`), sorted best-first. Useful for autotuning or schedule inspection.
-pub fn synthesize_top_k_schedules<'a>(
+/// Returns up to `top_k` constraint-verified schedules, sorted best-first.
+/// Release the result with the same allocator used for synthesis.
+pub fn synthesize_top_k_schedules(
     problem: ProblemSpec,
     profile: &HardwareProfile,
     top_k: usize,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, SynthesizedSchedule>, SynthError> {
+) -> Result<Vec<SynthesizedSchedule>, SynthError> using alloc: Alloc<'_> {
     let ctx = SynthContext::validate(problem, profile)?;
     if top_k == 0 {
-        return Ok(AVec::new_in(alloc));
+        return Ok(Vec::new());
     }
 
-    let mut ranked = AVec::<(u128, SynthesizedSchedule)>::new_in(alloc);
+    let mut ranked = Vec::<(u128, SynthesizedSchedule)>::new();
     enumerate_verified(&ctx, |score, sched| {
         ranked.push((score, sched));
     });
 
     if ranked.is_empty() {
+        ranked.free();
         return Err(SynthError::NoFeasibleSchedule);
     }
 
     ranked.sort_unstable_by(|(sa, a), (sb, b)| compare_candidates(*sa, a, *sb, b));
     ranked.truncate(top_k);
 
-    let mut out = AVec::with_capacity_in(ranked.len(), alloc);
+    let mut out = Vec::with_capacity(ranked.len());
     for (_, sched) in ranked.iter().copied() {
         out.push(sched);
     }
+    ranked.free();
     Ok(out)
 }
 

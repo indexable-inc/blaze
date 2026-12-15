@@ -54,7 +54,8 @@
 //!   Its doc says so under `# Safety`.
 
 use blaze_hash::{FixedState, Map, MapOpts};
-use blaze_own::{AString, AVec, Alloc, String, Vec, format_into};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_own::cap::{String, Vec};
 
 use crate::finding::Finding;
 use crate::grammar::{MacroType, Request};
@@ -102,8 +103,39 @@ pub enum MacroFnFault {
 
 /// A rendered module and its findings.
 pub struct Rendered<'a> {
-    pub rust: AString<'a>,
-    pub findings: AVec<'a, Finding>,
+    alloc: Alloc<'a>,
+    pub rust: String,
+    pub findings: Vec<Finding>,
+}
+
+impl Drop for Rendered<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.rust, String::new()).drop_with(self.alloc);
+        with alloc = self.alloc {
+            self.findings.clear_and_free();
+        }
+    }
+}
+
+// The formatter calls fmt::Write without an allocation capability. Lend it
+// the capability only for the duration of this write.
+fn append(out: &mut String, args: core::fmt::Arguments<'_>) using alloc: Alloc<'_> {
+    struct Sink<'s, 'a>(&'s mut String, Alloc<'a>);
+
+    impl core::fmt::Write for Sink<'_, '_> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            with alloc = self.1 { self.0.push_str(text); }
+            Ok(())
+        }
+    }
+
+    blaze_own::text::format_into(&mut Sink(out, alloc), args);
+}
+
+macro_rules! format_into {
+    ($out:expr, $($arg:tt)*) => {
+        append($out, core::format_args!($($arg)*))
+    };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -135,7 +167,7 @@ const UNSPELLABLE: &[&str] = &["self", "Self", "super", "crate", "_"];
 
 /// `name` as a Rust identifier into `out`: raw for a keyword, refused for a name no identifier
 /// spells.
-fn ident(out: &mut AString<'_>, name: &str) -> Result<(), Fail> {
+fn ident(out: &mut String, name: &str) -> Result<(), Fail> using alloc: Alloc<'_> {
     if UNSPELLABLE.contains(&name) {
         return Err(fail(Unexpressed::ReservedName));
     }
@@ -211,30 +243,46 @@ enum Form {
 /// What is known of a type's layout: size and alignment in bytes.
 type Layout = Option<(u64, u64)>;
 
-struct R<'v, 'r, 'a> {
+struct R<'v, 'r> {
     v: DeclsView<'v>,
     request: &'r Request<'r>,
-    rec: AVec<'a, Status>,
-    form: AVec<'a, Form>,
+    rec: Vec<Status>,
+    form: Vec<Form>,
     /// A record's rendered name: its own, the typedef's that names it, else `__anon_N`.
-    rec_name: AVec<'a, u32>,
-    enums: AVec<'a, Status>,
+    rec_name: Vec<u32>,
+    enums: Vec<Status>,
     /// An enum's rendered name (its own or its typedef's); [`NONE`]: rendered as its integer.
-    enum_name: AVec<'a, u32>,
-    typedefs: AVec<'a, Status>,
+    enum_name: Vec<u32>,
+    typedefs: Vec<Status>,
     /// A typedef that only repeats its record's or enum's name (`typedef struct s s;`).
-    alias: AVec<'a, bool>,
-    fns: AVec<'a, Status>,
-    vars: AVec<'a, Status>,
-    macros: AVec<'a, Status>,
-    findings: AVec<'a, Finding>,
+    alias: Vec<bool>,
+    fns: Vec<Status>,
+    vars: Vec<Status>,
+    macros: Vec<Status>,
+    findings: Vec<Finding>,
     /// The import's unit, which local functions, header-local variables and `macro_fn`s are
     /// bound to; `None`: there is none, and each is a finding (a `macro_fn` an error).
     unit: Option<UnitKey>,
-    alloc: Alloc<'a>,
 }
 
-impl<'v, 'r, 'a> R<'v, 'r, 'a> {
+impl<'a> DropWith<Alloc<'a>> for R<'_, '_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.rec.drop_with(alloc);
+        self.form.drop_with(alloc);
+        self.rec_name.drop_with(alloc);
+        self.enums.drop_with(alloc);
+        self.enum_name.drop_with(alloc);
+        self.typedefs.drop_with(alloc);
+        self.alias.drop_with(alloc);
+        self.fns.drop_with(alloc);
+        self.vars.drop_with(alloc);
+        self.macros.drop_with(alloc);
+        self.findings.drop_with(alloc);
+    }
+}
+
+impl<'v, 'r> R<'v, 'r> {
     fn ty(&self, k: u32) -> TypeRow {
         self.v.types[at(k)]
     }
@@ -297,7 +345,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         }
     }
 
-    fn rec_ident(&self, out: &mut AString<'_>, k: u32) -> Result<(), Fail> {
+    fn rec_ident(&self, out: &mut String, k: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         match self.rec_name[at(k)] {
             NONE => {
                 let first_anon = self.v.records.iter().take_while(|r| r.name != NONE).count();
@@ -330,7 +378,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
     /// The text of type `k` into `out`. `by_value`: the type is a value here (a field, a
     /// parameter, a result, data), not a pointee; `call`: a parameter or result of a function,
     /// where a record's ABI must be exact.
-    fn type_text(&self, out: &mut AString<'_>, k: u32, by_value: bool, call: bool, depth: u32) -> Result<(), Fail> {
+    fn type_text(&self, out: &mut String, k: u32, by_value: bool, call: bool, depth: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         if depth > MOST_DEPTH {
             return Err(fail(Unexpressed::NotAValue));
         }
@@ -416,7 +464,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
                 }
                 // The checks a typedef's target needs here, by value or in a call.
                 let target = self.v.typedefs[at(row.a)].ty;
-                let mut scratch = String::new_in(self.alloc);
+                let mut scratch = crate::scoped(String::new());
                 self.type_text(&mut scratch, target, by_value, call, depth + 1)?;
                 match self.alias[at(row.a)] {
                     true => out.push_str(scratch.as_str()),
@@ -431,7 +479,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
     }
 
     /// `unsafe extern "ABI" fn(..) -> R` for function type `k`.
-    fn fn_pointer(&self, out: &mut AString<'_>, k: u32, depth: u32) -> Result<(), Fail> {
+    fn fn_pointer(&self, out: &mut String, k: u32, depth: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         let row = self.ty(k);
         if row.flags & tag::PROTOTYPED == 0 {
             return Err(fail(Unexpressed::Unprototyped));
@@ -457,7 +505,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
     }
 
     /// ` -> R` (nothing for `void`, `-> !` for a function that does not return).
-    fn result(&self, out: &mut AString<'_>, k: u32, noreturn: bool, depth: u32) -> Result<(), Fail> {
+    fn result(&self, out: &mut String, k: u32, noreturn: bool, depth: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         if noreturn {
             out.push_str(" -> !");
             return Ok(());
@@ -469,7 +517,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         self.type_text(out, k, true, true, depth + 1)
     }
 
-    fn header_finding(&mut self, kind: DeclKind, name: u32, ns: u32, header: u32, start: u32, len: u32, f: Fail) {
+    fn header_finding(&mut self, kind: DeclKind, name: u32, ns: u32, header: u32, start: u32, len: u32, f: Fail) using alloc: Alloc<'_> {
         self.findings.push(Finding { kind, name, ns, cause: f.cause, header, at: start, len, part: f.part });
     }
 
@@ -480,11 +528,11 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
     fn record_body(
         &self,
         k: u32,
-        out: &mut AString<'_>,
-        asserts: &mut AString<'_>,
-        accessors: &mut AString<'_>,
-        parts: &mut AVec<'_, Fail>,
-    ) -> Result<Form, Fail> {
+        out: &mut String,
+        asserts: &mut String,
+        accessors: &mut String,
+        parts: &mut Vec<Fail>,
+    ) -> Result<Form, Fail> using alloc: Alloc<'_> {
         let r = self.v.records[at(k)];
         if r.complete == 0 {
             return Ok(Form::Opaque);
@@ -495,13 +543,13 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         let mut exact = true;
         let mut cur = 0u64;
         let mut max_align = 1u64;
-        let mut name = String::new_in(self.alloc);
+        let mut name = crate::scoped(String::new());
         self.rec_ident(&mut name, k)?;
         let fields = self.v.fields_of(&r);
         let units = self.v.units_of(&r);
         // Slots in offset order: each plain field, and each unit (once, at its first bitfield).
         let mut pad = 0usize;
-        let mut unit_done: AVec<'_, bool> = Vec::new_in(self.alloc);
+        let mut unit_done = crate::scoped(Vec::<bool>::new());
         unit_done.resize(units.len(), false);
         let mut ok = true;
         for (j, field) in fields.iter().enumerate() {
@@ -514,7 +562,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
                     }
                     unit_done[u] = true;
                     let unit = units[u];
-                    let mut text = String::new_in(self.alloc);
+                    let mut text = crate::scoped(String::new());
                     let align = match unsigned_of(unit.size) {
                         Some((prim, _, _)) if unit.offset % unit.size == 0 => {
                             format_into!(&mut text, "::core::primitive::{prim}");
@@ -526,12 +574,12 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
                             1
                         }
                     };
-                    let mut field_name = String::new_in(self.alloc);
+                    let mut field_name = crate::scoped(String::new());
                     format_into!(&mut field_name, "__bitfield_{u}");
                     (u64::from(unit.offset), u64::from(unit.size), align, (field_name, text))
                 }
                 _ => {
-                    let mut field_name = String::new_in(self.alloc);
+                    let mut field_name = crate::scoped(String::new());
                     match field.name {
                         NONE => format_into!(&mut field_name, "__anon_{j}"),
                         n => {
@@ -543,7 +591,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
                         }
                     }
                     let layout = self.layout(field.ty, 0);
-                    let mut text = String::new_in(self.alloc);
+                    let mut text = crate::scoped(String::new());
                     let (size, align) = match (self.type_text(&mut text, field.ty, true, false, 0), layout) {
                         (Ok(()), Some((size, align))) => (size, align),
                         (Err(f), Some((size, _))) => {
@@ -649,7 +697,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
                 true => within,
                 false => u64::from(bits) - within - width,
             };
-            let mut ty = String::new_in(self.alloc);
+            let mut ty = crate::scoped(String::new());
             if self.type_text(&mut ty, field.ty, true, false, 0).is_err() {
                 parts.push(Fail { cause: Unexpressed::Bitfield, part });
                 continue;
@@ -669,14 +717,14 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
                     continue;
                 }
             };
-            let mut fname = String::new_in(self.alloc);
+            let mut fname = crate::scoped(String::new());
             if ident(&mut fname, self.v.name(field.name)).is_err() {
                 parts.push(Fail { cause: Unexpressed::ReservedName, part });
                 continue;
             }
             let mask = if width >= u64::from(bits) { u128::MAX } else { (1u128 << width) - 1 };
             let mask_text = mask & (u128::MAX >> (128 - bits));
-            let raw = |s: &mut AString<'_>| {
+            let raw = |s: &mut String| {
                 if signed {
                     format_into!(
                         s,
@@ -728,14 +776,14 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         }
     }
 
-    fn render_record(&mut self, k: u32, out: &mut AString<'_>, final_pass: bool) -> Result<Form, Fail> {
+    fn render_record(&mut self, k: u32, out: &mut String, final_pass: bool) -> Result<Form, Fail> using alloc: Alloc<'_> {
         let r = self.v.records[at(k)];
-        let mut body = String::new_in(self.alloc);
-        let mut asserts = String::new_in(self.alloc);
-        let mut accessors = String::new_in(self.alloc);
-        let mut parts: AVec<'_, Fail> = Vec::new_in(self.alloc);
+        let mut body = crate::scoped(String::new());
+        let mut asserts = crate::scoped(String::new());
+        let mut accessors = crate::scoped(String::new());
+        let mut parts = crate::scoped(Vec::<Fail>::new());
         let form = self.record_body(k, &mut body, &mut asserts, &mut accessors, &mut parts)?;
-        let mut name = String::new_in(self.alloc);
+        let mut name = crate::scoped(String::new());
         self.rec_ident(&mut name, k)?;
         let union = r.kind == RecordKind::Union.byte();
         match form {
@@ -788,7 +836,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
 
     /// The alignment `repr(C)` alone gives record `k`'s rendered fields: the most of its
     /// fields' (packed: at most the pack); 1 for bytes.
-    fn natural_align(&self, k: u32, form: Form) -> u64 {
+    fn natural_align(&self, k: u32, form: Form) -> u64 using alloc: Alloc<'_> {
         let r = self.v.records[at(k)];
         if !matches!(form, Form::Fields { .. }) {
             return 1;
@@ -804,7 +852,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
                     }
                 }
                 _ => {
-                    let mut scratch = String::new_in(self.alloc);
+                    let mut scratch = crate::scoped(String::new());
                     match self.type_text(&mut scratch, field.ty, true, false, 0) {
                         Ok(()) => self.layout(field.ty, 0).map_or(1, |l| l.1),
                         Err(_) => 1,
@@ -821,7 +869,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
 
     // ------------------------------------------------------------------- the rest
 
-    fn render_enum(&self, k: u32, out: &mut AString<'_>) -> Result<(), Fail> {
+    fn render_enum(&self, k: u32, out: &mut String) -> Result<(), Fail> using alloc: Alloc<'_> {
         let e = self.v.enums[at(k)];
         let name = self.enum_name[at(k)];
         if e.underlying == NONE {
@@ -837,7 +885,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
             return Ok(());
         }
         let under = self.ty(self.resolve(e.underlying));
-        let mut under_text = String::new_in(self.alloc);
+        let mut under_text = crate::scoped(String::new());
         self.type_text(&mut under_text, e.underlying, true, false, 0)?;
         let consts = self.v.consts_of(&e);
         if name == NONE {
@@ -853,7 +901,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
             }
             return Ok(());
         }
-        let mut n = String::new_in(self.alloc);
+        let mut n = crate::scoped(String::new());
         ident(&mut n, self.v.name(name))?;
         format_into!(
             out,
@@ -876,10 +924,10 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         Ok(())
     }
 
-    fn render_typedef(&self, k: u32, out: &mut AString<'_>) -> Result<(), Fail> {
+    fn render_typedef(&self, k: u32, out: &mut String) -> Result<(), Fail> using alloc: Alloc<'_> {
         let t = self.v.typedefs[at(k)];
         let target = self.resolve(t.ty);
-        let mut text = String::new_in(self.alloc);
+        let mut text = crate::scoped(String::new());
         match self.ty(target).kind {
             tag::FUNCTION => return Err(fail(Unexpressed::FunctionTypedef)),
             tag::VOID => text.push_str("::core::ffi::c_void"),
@@ -891,14 +939,14 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         Ok(())
     }
 
-    fn symbol(&self, out: &mut AString<'_>, name: u32, symbol: u32, literal: bool) {
+    fn symbol(&self, out: &mut String, name: u32, symbol: u32, literal: bool) using alloc: Alloc<'_> {
         if symbol != name || literal {
             let prefix = if literal { "\\u{1}" } else { "" };
             format_into!(out, "    #[link_name = \"{prefix}{}\"]\n", self.v.name(symbol));
         }
     }
 
-    fn render_fn(&self, k: usize, out: &mut AString<'_>) -> Result<Conv, Fail> {
+    fn render_fn(&self, k: usize, out: &mut String) -> Result<Conv, Fail> using alloc: Alloc<'_> {
         let f = self.v.fns[k];
         let ty = self.ty(f.ty);
         if ty.kind == tag::UNEXPRESSIBLE {
@@ -930,7 +978,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
             if j > 0 {
                 out.push_str(", ");
             }
-            let mut pn = String::new_in(self.alloc);
+            let mut pn = crate::scoped(String::new());
             match names.get(j).copied().unwrap_or(NONE) {
                 NONE => pn.push_str("_"),
                 n => {
@@ -952,7 +1000,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         Ok(conv)
     }
 
-    fn render_var(&self, k: usize, out: &mut AString<'_>) -> Result<(), Fail> {
+    fn render_var(&self, k: usize, out: &mut String) -> Result<(), Fail> using alloc: Alloc<'_> {
         let var = self.v.vars[k];
         let attrs = VarAttrs(var.attrs);
         if attrs.has(VarAttrs::THREAD_LOCAL) {
@@ -981,7 +1029,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
 
     /// `#[link_name]` of the unit's symbol for `name` (the unit is there: a declaration bound
     /// to it is dropped without one).
-    fn unit_symbol(&self, out: &mut AString<'_>, name: u32) -> Result<(), Fail> {
+    fn unit_symbol(&self, out: &mut String, name: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         let Some(unit) = self.unit else { return Err(fail(Unexpressed::InlineFunction)) };
         out.push_str("    #[link_name = \"");
         unit.symbol(self.v.name(name), out);
@@ -991,7 +1039,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
 
     /// An expression of the address of variable `k`, as `*const T` or `*mut T`: the static's
     /// raw address, or the unit's accessor for a header-local one.
-    fn address_of(&self, out: &mut AString<'_>, k: u32) -> Result<(), Fail> {
+    fn address_of(&self, out: &mut String, k: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         if self.vars[at(k)] != Status::Keep {
             return Err(fail(Unexpressed::DependsOnDropped));
         }
@@ -1010,7 +1058,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
     }
 
     /// A slot macro: entry `m.value` of the table `m.var`, as the macro's pointer type `m.ty`.
-    fn render_slot(&self, m: &MacroRow, name: &str, out: &mut AString<'_>) -> Result<(), Fail> {
+    fn render_slot(&self, m: &MacroRow, name: &str, out: &mut String) -> Result<(), Fail> using alloc: Alloc<'_> {
         let var = self.v.vars[at(m.var)];
         let table_name = self.v.name(var.name);
         let table = self.ty(self.resolve(var.ty));
@@ -1022,7 +1070,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         if self.ty(self.resolve(elem)).kind != tag::POINTER {
             return Err(fail(Unexpressed::MacroNotConstant));
         }
-        let mut load = String::new_in(self.alloc);
+        let mut load = crate::scoped(String::new());
         load.push_str("unsafe { (");
         self.address_of(&mut load, m.var)?;
         match table.kind {
@@ -1033,7 +1081,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
                 load.push_str(">() }");
             }
         }
-        let mut cast = String::new_in(self.alloc);
+        let mut cast = crate::scoped(String::new());
         self.type_text(&mut cast, m.ty, true, false, 0)?;
         let pointee = self.resolve(self.ty(self.resolve(m.ty)).a);
         let function = self.ty(pointee).kind == tag::FUNCTION;
@@ -1047,7 +1095,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
             "/// `{name}`: entry {index} of the table `{table_name}`, as the header's macro reads it.{reads}\n///\n/// # Safety\n///\n/// `{table_name}` is null until the library's import call has filled it (numpy's\n/// `import_array()` is one), and only the header says entry {index} has this type.\n"
         );
         // A pointer table is checked, naming it; an array's address is never null.
-        let mut check = String::new_in(self.alloc);
+        let mut check = crate::scoped(String::new());
         if table.kind == tag::POINTER {
             format_into!(
                 &mut check,
@@ -1079,8 +1127,8 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
             );
             return Ok(());
         }
-        let mut params = String::new_in(self.alloc);
-        let mut args = String::new_in(self.alloc);
+        let mut params = crate::scoped(String::new());
+        let mut args = crate::scoped(String::new());
         for (j, param) in self.v.params_of(&fty).iter().enumerate() {
             if j > 0 {
                 params.push_str(", ");
@@ -1090,7 +1138,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
             format_into!(&mut args, "a{j}");
             self.type_text(&mut params, *param, true, true, 0).map_err(|e| Fail { cause: e.cause, part: narrow(j).unwrap_or(NONE) })?;
         }
-        let mut result = String::new_in(self.alloc);
+        let mut result = crate::scoped(String::new());
         self.result(&mut result, fty.a, false, 0)?;
         format_into!(
             out,
@@ -1106,7 +1154,7 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
 
     /// An integer constant's literal of type `k`: through typedefs, `_Bool` as `true`/`false`,
     /// an enum's as its newtype of the underlying integer (an anonymous one's as the integer).
-    fn int_value(&self, out: &mut AString<'_>, bits: u64, k: u32) -> Result<(), Fail> {
+    fn int_value(&self, out: &mut String, bits: u64, k: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         let row = self.ty(self.resolve(k));
         match row.kind {
             tag::BOOL => out.push_str(if bits != 0 { "true" } else { "false" }),
@@ -1134,23 +1182,23 @@ impl<'v, 'r, 'a> R<'v, 'r, 'a> {
         Ok(())
     }
 
-    fn render_macro(&self, m: &MacroRow, out: &mut AString<'_>) -> Result<(), Fail> {
+    fn render_macro(&self, m: &MacroRow, out: &mut String) -> Result<(), Fail> using alloc: Alloc<'_> {
         let ty = self.ty(self.resolve(m.ty));
-        let mut name = String::new_in(self.alloc);
+        let mut name = crate::scoped(String::new());
         ident(&mut name, self.v.name(m.name))?;
         match m.kind {
             value::INT => {
-                let mut text = String::new_in(self.alloc);
+                let mut text = crate::scoped(String::new());
                 self.type_text(&mut text, m.ty, true, false, 0)?;
-                let mut literal = String::new_in(self.alloc);
+                let mut literal = crate::scoped(String::new());
                 self.int_value(&mut literal, m.value, m.ty)?;
                 format_into!(out, "pub const {}: {} = {};\n", name.as_str(), text.as_str(), literal.as_str());
             }
             value::SLOT => self.render_slot(m, name.as_str(), out)?,
             value::ADDRESS_OF => {
-                let mut text = String::new_in(self.alloc);
+                let mut text = crate::scoped(String::new());
                 self.type_text(&mut text, m.ty, true, false, 0)?;
-                let mut address = String::new_in(self.alloc);
+                let mut address = crate::scoped(String::new());
                 self.address_of(&mut address, m.var)?;
                 let mutable = if self.is_const(m.ty) { "const" } else { "mut" };
                 format_into!(
@@ -1205,7 +1253,7 @@ enum Conv2 {
 
 /// The integer `bits` of type `ty` as a Rust literal: sign-extended for a signed type, masked
 /// to the type's size otherwise.
-fn int_literal(out: &mut AString<'_>, bits: u64, ty: TypeRow) {
+fn int_literal(out: &mut String, bits: u64, ty: TypeRow) using alloc: Alloc<'_> {
     let size_bits = (ty.a * 8).min(64);
     if ty.flags & tag::SIGNED != 0 {
         let shift = 64 - size_bits;
@@ -1233,7 +1281,7 @@ fn var_is_local(v: &VarRow) -> bool {
 }
 
 /// `t` as Rust text: its pointers, then a `core::ffi` scalar or the header's type of the name.
-fn macro_type_text(out: &mut AString<'_>, t: &MacroType<'_>) -> Result<(), Fail> {
+fn macro_type_text(out: &mut String, t: &MacroType<'_>) -> Result<(), Fail> using alloc: Alloc<'_> {
     for j in 0..t.depth {
         out.push_str(if t.muts & (1 << j) != 0 { "*mut " } else { "*const " });
     }
@@ -1267,31 +1315,36 @@ fn name_status<'v>(map: &mut Names<'v, '_>, name: &'v str) -> Status {
 }
 
 /// The records, enums and typedefs reached from the selected declarations.
-struct Reach<'v, 'a> {
+struct Reach<'v> {
     v: &'v DeclsView<'v>,
-    records: AVec<'a, bool>,
-    enums: AVec<'a, bool>,
-    typedefs: AVec<'a, bool>,
-    work: AVec<'a, u32>,
+    records: Vec<bool>,
+    enums: Vec<bool>,
+    typedefs: Vec<bool>,
+    work: Vec<u32>,
 }
 
-impl<'v, 'a> Reach<'v, 'a> {
-    fn new(v: &'v DeclsView<'v>, alloc: Alloc<'a>) -> Reach<'v, 'a> {
-        let flags = |n: usize| {
-            let mut out: AVec<'a, bool> = Vec::with_capacity_in(n, alloc);
-            out.resize(n, false);
-            out
-        };
+impl<'a> DropWith<Alloc<'a>> for Reach<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.records.drop_with(alloc);
+        self.enums.drop_with(alloc);
+        self.typedefs.drop_with(alloc);
+        self.work.drop_with(alloc);
+    }
+}
+
+impl<'v> Reach<'v> {
+    fn new(v: &'v DeclsView<'v>) -> Reach<'v> {
         Reach {
             v,
-            records: flags(v.records.len()),
-            enums: flags(v.enums.len()),
-            typedefs: flags(v.typedefs.len()),
-            work: Vec::new_in(alloc),
+            records: Vec::new(),
+            enums: Vec::new(),
+            typedefs: Vec::new(),
+            work: Vec::new(),
         }
     }
 
-    fn record(&mut self, k: u32) {
+    fn record(&mut self, k: u32) using alloc: Alloc<'_> {
         if let Some(seen) = self.records.get_mut(at(k))
             && !*seen
         {
@@ -1302,7 +1355,7 @@ impl<'v, 'a> Reach<'v, 'a> {
 
     /// Marks what type `k` names. The record's types refer only to earlier types (checked by
     /// open), so the walk ends; records are walked from the work list, once each.
-    fn ty(&mut self, k: u32, depth: u32) {
+    fn ty(&mut self, k: u32, depth: u32) using alloc: Alloc<'_> {
         if depth > MOST_DEPTH {
             return;
         }
@@ -1331,7 +1384,7 @@ impl<'v, 'a> Reach<'v, 'a> {
         }
     }
 
-    fn drain(&mut self) {
+    fn drain(&mut self) using alloc: Alloc<'_> {
         while let Some(k) = self.work.pop() {
             let r = self.v.records[at(k)];
             for field in self.v.fields_of(&r) {
@@ -1344,7 +1397,7 @@ impl<'v, 'a> Reach<'v, 'a> {
 /// A static assert per C scalar the record uses, that `core`'s type has the record's size and
 /// alignment, and of the pointer's size and `char`'s sign: a record for one target does not
 /// compile for another.
-fn scalar_asserts(r: &R<'_, '_, '_>, out: &mut AString<'_>) {
+fn scalar_asserts(r: &R<'_, '_>, out: &mut String) using alloc: Alloc<'_> {
     let mut seen = [false; 16];
     out.push_str("const _: () = {\n");
     for row in r.v.types.iter() {
@@ -1383,35 +1436,31 @@ pub fn render<'a>(
     record: &[u8],
     request: &Request<'_>,
     unit: Option<UnitKey>,
-    alloc: Alloc<'a>,
-) -> Result<Rendered<'a>, RenderError> {
+) -> Result<Rendered<'a>, RenderError> using alloc: Alloc<'a> {
     let v = DeclsView::open(record).map_err(RenderError::View)?;
-    let fill = |n: usize, s: Status| {
-        let mut out: AVec<'a, Status> = Vec::with_capacity_in(n, alloc);
-        out.resize(n, s);
-        out
-    };
-    let mut r = R {
+    let mut r = crate::scoped(R {
         v,
         request,
-        rec: fill(v.records.len(), Status::Keep),
-        form: {
-            let mut f: AVec<'a, Form> = Vec::with_capacity_in(v.records.len(), alloc);
-            f.resize(v.records.len(), Form::Opaque);
-            f
-        },
-        rec_name: Vec::new_in(alloc),
-        enums: fill(v.enums.len(), Status::Keep),
-        enum_name: Vec::new_in(alloc),
-        typedefs: fill(v.typedefs.len(), Status::Keep),
-        alias: Vec::new_in(alloc),
-        fns: fill(v.fns.len(), Status::Keep),
-        vars: fill(v.vars.len(), Status::Keep),
-        macros: fill(v.macros.len(), Status::Keep),
-        findings: Vec::new_in(alloc),
+        rec: Vec::new(),
+        form: Vec::new(),
+        rec_name: Vec::new(),
+        enums: Vec::new(),
+        enum_name: Vec::new(),
+        typedefs: Vec::new(),
+        alias: Vec::new(),
+        fns: Vec::new(),
+        vars: Vec::new(),
+        macros: Vec::new(),
+        findings: Vec::new(),
         unit,
-        alloc,
-    };
+    });
+    r.rec.resize(v.records.len(), Status::Keep);
+    r.form.resize(v.records.len(), Form::Opaque);
+    r.enums.resize(v.enums.len(), Status::Keep);
+    r.typedefs.resize(v.typedefs.len(), Status::Keep);
+    r.fns.resize(v.fns.len(), Status::Keep);
+    r.vars.resize(v.vars.len(), Status::Keep);
+    r.macros.resize(v.macros.len(), Status::Keep);
     // Names: a record's or enum's own, else the first typedef that names it directly.
     for row in v.records.iter() {
         r.rec_name.push(row.name);
@@ -1536,7 +1585,10 @@ pub fn render<'a>(
             Some(cause) => return Err(refuse(MacroFnFault::NotAFunction(cause))),
         }
     }
-    let mut reach = Reach::new(&v, alloc);
+    let mut reach = crate::scoped(Reach::new(&v));
+    reach.records.resize(v.records.len(), false);
+    reach.enums.resize(v.enums.len(), false);
+    reach.typedefs.resize(v.typedefs.len(), false);
     // The header's types a `macro_fn` names are reached as a function's are.
     for f in request.macro_fns.iter() {
         let named = request.params_of(f).iter().map(|p| p.ty).chain(f.result);
@@ -1679,7 +1731,7 @@ pub fn render<'a>(
             if r.rec[k] != Status::Keep {
                 continue;
             }
-            let mut scratch = String::new_in(alloc);
+            let mut scratch = crate::scoped(String::new());
             let id = narrow(k).ok_or(RenderError::TooLarge)?;
             match r.render_record(id, &mut scratch, false) {
                 Ok(form) => {
@@ -1698,7 +1750,7 @@ pub fn render<'a>(
             if r.enums[k] != Status::Keep {
                 continue;
             }
-            let mut scratch = String::new_in(alloc);
+            let mut scratch = crate::scoped(String::new());
             if let Err(f) = r.render_enum(narrow(k).ok_or(RenderError::TooLarge)?, &mut scratch) {
                 r.enums[k] = Status::Drop(f.cause);
                 changed = true;
@@ -1708,7 +1760,7 @@ pub fn render<'a>(
             if r.typedefs[k] != Status::Keep || r.alias[k] {
                 continue;
             }
-            let mut scratch = String::new_in(alloc);
+            let mut scratch = crate::scoped(String::new());
             if let Err(f) = r.render_typedef(narrow(k).ok_or(RenderError::TooLarge)?, &mut scratch) {
                 r.typedefs[k] = Status::Drop(f.cause);
                 changed = true;
@@ -1718,7 +1770,7 @@ pub fn render<'a>(
             if r.fns[k] != Status::Keep {
                 continue;
             }
-            let mut scratch = String::new_in(alloc);
+            let mut scratch = crate::scoped(String::new());
             if let Err(f) = r.render_fn(k, &mut scratch) {
                 r.fns[k] = Status::Drop(f.cause);
                 changed = true;
@@ -1728,7 +1780,7 @@ pub fn render<'a>(
             if r.vars[k] != Status::Keep {
                 continue;
             }
-            let mut scratch = String::new_in(alloc);
+            let mut scratch = crate::scoped(String::new());
             if let Err(f) = r.render_var(k, &mut scratch) {
                 r.vars[k] = Status::Drop(f.cause);
                 changed = true;
@@ -1738,7 +1790,7 @@ pub fn render<'a>(
             if r.macros[k] != Status::Keep {
                 continue;
             }
-            let mut scratch = String::new_in(alloc);
+            let mut scratch = crate::scoped(String::new());
             if let Err(f) = r.render_macro(&v.macros[k], &mut scratch) {
                 r.macros[k] = Status::Drop(f.cause);
                 changed = true;
@@ -1750,7 +1802,7 @@ pub fn render<'a>(
     }
 
     // Each `macro_fn`'s signature, now that what renders is settled.
-    let mut wrappers = String::new_in(alloc);
+    let mut wrappers = crate::scoped(String::new());
     for (j, f) in request.macro_fns.iter().enumerate() {
         let index = narrow(j).ok_or(RenderError::TooLarge)?;
         let unknown = |part: u32| RenderError::MacroFn { index, fault: MacroFnFault::UnknownType { part } };
@@ -1765,7 +1817,7 @@ pub fn render<'a>(
                 return Err(unknown(part));
             }
         }
-        let text = |out: &mut AString<'_>, t: &MacroType<'_>, part: u32| macro_type_text(out, t).map_err(|_| unknown(part));
+        let text = |out: &mut String, t: &MacroType<'_>, part: u32| macro_type_text(out, t).map_err(|_| unknown(part));
         let symbol = unit.expect("refused above without a unit");
         wrappers.push_str("    #[link_name = \"");
         symbol.symbol(f.name, &mut wrappers);
@@ -1854,7 +1906,7 @@ pub fn render<'a>(
     }
 
     // The module.
-    let mut out = String::new_in(alloc);
+    let mut out = crate::scoped(String::new());
     out.push_str("pub mod ");
     out.push_str(request.module);
     out.push_str(" {\n#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]\n");
@@ -1883,8 +1935,8 @@ pub fn render<'a>(
     // Per convention, the library's block (with `link`) and the unit's (without: its symbols are
     // the import's own).
     for conv in Conv::ALL {
-        let mut block = String::new_in(alloc);
-        let mut local = String::new_in(alloc);
+        let mut block = crate::scoped(String::new());
+        let mut local = crate::scoped(String::new());
         for k in 0..v.fns.len() {
             let f = v.fns[k];
             if r.fns[k] == Status::Keep && Conv::from_byte(v.types[at(f.ty)].extra) == Some(*conv) {
@@ -1925,7 +1977,11 @@ pub fn render<'a>(
         }
     }
     out.push_str("}\n");
-    Ok(Rendered { rust: out, findings: r.findings })
+    Ok(Rendered {
+        alloc,
+        rust: LinearGuard::dismiss(out),
+        findings: replace_linear(&mut r.findings, Vec::new()),
+    })
 }
 
 fn unsettled(kind: DeclKind, row: u32, f: Fail) -> RenderError {

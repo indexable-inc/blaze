@@ -7,8 +7,7 @@
 //! - Interleaved randomized A/B causal inference with Normal-Normal unit-information Bayes Factor
 //!   `BF10`, Hodges–Lehmann median shift, and 95% credible interval (`runs.ab(...)`)
 //!
-//! Zero `unsafe`, zero `std`, zero stored allocators (`UnmanagedVec<'id, _>`, `UnmanagedString<'id>`,
-//! `BrandedAlloc<'id, A>`, `DropWith`).
+//! Compact buffers use the caller's allocation capability for growth and teardown.
 
 #![blaze::sans_io]
 
@@ -17,7 +16,8 @@ use core::cmp::Ordering;
 use core::f64::consts::{LN_2, PI};
 
 use blaze_data::Value;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, UnmanagedString, UnmanagedVec};
+use blaze_own::cap::{BTreeMap, CompactString, CompactVec};
+use blaze_own::{Alloc, DropWith};
 
 use crate::pipeline_data::{CellValue, TableValue, push_i64, sort_linear_by};
 
@@ -39,109 +39,109 @@ pub const DEFAULT_AB_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Raw telemetry files read by [`crate::PipelineHost::load_run_telemetry`].
 #[blaze::linear]
-pub struct RunTelemetry<'id> {
-    pub profile_txt: Option<UnmanagedString<'id>>,
-    pub start_txt: Option<UnmanagedString<'id>>,
+pub struct RunTelemetry {
+    pub profile_txt: Option<CompactString>,
+    pub start_txt: Option<CompactString>,
     pub logical_cores: u32,
 }
 
-impl<'id> RunTelemetry<'id> {
+impl RunTelemetry {
     pub const fn empty(logical_cores: u32) -> Self {
         Self { profile_txt: None, start_txt: None, logical_cores }
     }
 
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
         Self {
-            profile_txt: self.profile_txt.as_ref().map(|s| s.clone_in(alloc)),
-            start_txt: self.start_txt.as_ref().map(|s| s.clone_in(alloc)),
+            profile_txt: self.profile_txt.as_ref().map(|s| CompactString::from_str(s.as_str())),
+            start_txt: self.start_txt.as_ref().map(|s| CompactString::from_str(s.as_str())),
             logical_cores: self.logical_cores,
         }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         self.profile_txt.drop_with(alloc);
         self.start_txt.drop_with(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for RunTelemetry<'id> {
+impl<'a> DropWith<Alloc<'a>> for RunTelemetry {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free(); }
     }
 }
 
 /// Layered KPI ledger text read by [`crate::PipelineHost::load_kpi_ledger`]:
 /// committed `tools/orc/kpis.tab` underneath local `~/.blaze/orc/kpis.tab`.
 #[blaze::linear]
-pub struct KpiLedger<'id> {
-    pub repo_tab: Option<UnmanagedString<'id>>,
-    pub local_tab: Option<UnmanagedString<'id>>,
+pub struct KpiLedger {
+    pub repo_tab: Option<CompactString>,
+    pub local_tab: Option<CompactString>,
 }
 
-impl<'id> KpiLedger<'id> {
+impl KpiLedger {
     pub const fn empty() -> Self {
         Self { repo_tab: None, local_tab: None }
     }
 
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
         Self {
-            repo_tab: self.repo_tab.as_ref().map(|s| s.clone_in(alloc)),
-            local_tab: self.local_tab.as_ref().map(|s| s.clone_in(alloc)),
+            repo_tab: self.repo_tab.as_ref().map(|s| CompactString::from_str(s.as_str())),
+            local_tab: self.local_tab.as_ref().map(|s| CompactString::from_str(s.as_str())),
         }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    pub fn free(self) using alloc: Alloc<'_> {
         self.repo_tab.drop_with(alloc);
         self.local_tab.drop_with(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for KpiLedger<'id> {
+impl<'a> DropWith<Alloc<'a>> for KpiLedger {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free(); }
     }
 }
 
 /// Validated request for `runs.ab(.{ a: "main", b: "HEAD", cmd: "...", pairs: 6 })`.
 #[blaze::linear]
-pub struct AbRequest<'id> {
-    pub rev_a: UnmanagedString<'id>,
-    pub rev_b: UnmanagedString<'id>,
-    pub cmd: UnmanagedString<'id>,
+pub struct AbRequest {
+    pub rev_a: CompactString,
+    pub rev_b: CompactString,
+    pub cmd: CompactString,
     pub pairs: usize,
     pub seed: u64,
 }
 
-impl<'id> AbRequest<'id> {
-    pub fn clone_in<A: Allocator>(&self, alloc: &BrandedAlloc<'id, A>) -> Self {
+impl AbRequest {
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
         Self {
-            rev_a: self.rev_a.clone_in(alloc),
-            rev_b: self.rev_b.clone_in(alloc),
-            cmd: self.cmd.clone_in(alloc),
+            rev_a: CompactString::from_str(self.rev_a.as_str()),
+            rev_b: CompactString::from_str(self.rev_b.as_str()),
+            cmd: CompactString::from_str(self.cmd.as_str()),
             pairs: self.pairs,
             seed: self.seed,
         }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.rev_a.free(alloc);
-        self.rev_b.free(alloc);
-        self.cmd.free(alloc);
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.rev_a.free();
+        self.rev_b.free();
+        self.cmd.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for AbRequest<'id> {
+impl<'a> DropWith<Alloc<'a>> for AbRequest {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free(); }
     }
 }
 
@@ -156,20 +156,19 @@ pub struct AbPairObs {
 }
 
 /// Generate a balanced randomized interleaved schedule (`AB`/`BA` pairs cancelling linear host drift).
-pub fn interleaved_schedule_in<'id, A: Allocator>(
+pub fn interleaved_schedule_in(
     pairs: usize,
     seed: u64,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, bool> {
+) -> CompactVec<bool> using alloc: Alloc<'_> {
     let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut schedule = UnmanagedVec::with_capacity_in(alloc, pairs);
+    let mut schedule = CompactVec::with_capacity(pairs);
     for i in 0..pairs {
         if i % 2 == 0 {
             state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(1);
-            schedule.push(alloc, (state >> 63) == 0);
+            schedule.push((state >> 63) == 0);
         } else {
             let prev = schedule[i - 1];
-            schedule.push(alloc, !prev);
+            schedule.push(!prev);
         }
     }
     schedule
@@ -180,27 +179,27 @@ pub fn interleaved_schedule_in<'id, A: Allocator>(
 // ---------------------------------------------------------------------------
 
 #[blaze::linear]
-struct ParsedSpan<'id> {
-    phase: UnmanagedString<'id>,
-    group: UnmanagedString<'id>,
+struct ParsedSpan {
+    order: usize,
+    phase: CompactString,
+    group: &'static str,
     wall_ms: f64,
     cpu_ms: f64,
     cold_fast_leak: bool,
 }
 
-impl<'id> ParsedSpan<'id> {
+impl ParsedSpan {
     #[blaze::consumes]
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.phase.free(alloc);
-        self.group.free(alloc);
+    fn free(self) using alloc: Alloc<'_> {
+        self.phase.free();
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ParsedSpan<'id> {
+impl<'a> DropWith<Alloc<'a>> for ParsedSpan {
     #[inline]
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, cx: Alloc<'a>) {
+        with alloc = cx { self.free(); }
     }
 }
 
@@ -209,47 +208,42 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ParsedSpan<'i
 /// Columns:
 /// `phase`, `wall_ms`, `cpu_ms`, `avg_cores`, `effective_p_par`, `wasted_core_ms`,
 /// `floor_ms`, `floor_ratio`, `cold_fast_leak`, `max_recoverable_ms`.
-pub fn parse_run_last_table<'id, A: Allocator>(
-    telemetry: &RunTelemetry<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> TableValue<'id> {
+pub fn parse_run_last_table(
+    telemetry: &RunTelemetry,
+) -> TableValue using alloc: Alloc<'_> {
     let cores = f64::from(telemetry.logical_cores.max(1));
-    let spans = parse_all_spans(telemetry, false, alloc);
-    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, false, false, alloc);
-    spans.free_elements_with(alloc);
-    tbl.push_plan_step("Scan(runs.last, cols=10)", alloc);
+    let spans = parse_all_spans(telemetry, false);
+    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, false, false);
+    spans.drop_with_alloc_elems(alloc);
+    tbl.push_plan_step("Scan(runs.last, cols=10)");
     tbl
 }
 
 /// Build the granular `runs.spans()` table covering top-level phases and detailed sub-phases
 /// (`build phases`, `lto phases`, `link phases`, `run phases`, `start.txt`).
-pub fn parse_run_spans_table<'id, A: Allocator>(
-    telemetry: &RunTelemetry<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> TableValue<'id> {
+pub fn parse_run_spans_table(
+    telemetry: &RunTelemetry,
+) -> TableValue using alloc: Alloc<'_> {
     let cores = f64::from(telemetry.logical_cores.max(1));
-    let spans = parse_all_spans(telemetry, true, alloc);
-    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, true, false, alloc);
-    spans.free_elements_with(alloc);
-    tbl.push_plan_step("Scan(runs.spans, cols=11)", alloc);
+    let spans = parse_all_spans(telemetry, true);
+    let mut tbl = build_bottleneck_table_from_spans(&spans, cores, true, false);
+    spans.drop_with_alloc_elems(alloc);
+    tbl.push_plan_step("Scan(runs.spans, cols=11)");
     tbl
 }
 
 /// Compute and rank exact hill-climbing bottleneck metrics sorted descending by
 /// `max_recoverable_ms` so Lever #1 is always row 0.
-pub fn rank_bottlenecks_table<'id, A: Allocator>(
-    tb: &TableValue<'id>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<TableValue<'id>, UnmanagedString<'id>> {
+pub fn rank_bottlenecks_table(
+    tb: &TableValue,
+) -> Result<TableValue, CompactString> using alloc: Alloc<'_> {
     let Some(phase_idx) = tb.col_index("phase") else {
-        return Err(UnmanagedString::from_str_in(
-            alloc,
+        return Err(CompactString::from_str(
             "`.bottlenecks()` requires a table with a `phase` column (e.g. `runs.last()` or `runs.spans()`)",
         ));
     };
     let Some(wall_idx) = tb.col_index("wall_ms") else {
-        return Err(UnmanagedString::from_str_in(
-            alloc,
+        return Err(CompactString::from_str(
             "`.bottlenecks()` requires a table with a `wall_ms` column",
         ));
     };
@@ -275,30 +269,25 @@ pub fn rank_bottlenecks_table<'id, A: Allocator>(
         "cold_fast_leak",
         "max_recoverable_ms",
     ];
-    let mut columns = UnmanagedVec::with_capacity_in(alloc, cols.len());
+    let mut columns = CompactVec::with_capacity(cols.len());
     for c in cols {
-        columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+        columns.push(CompactString::from_str(c));
     }
 
-    let mut rows = UnmanagedVec::with_capacity_in(alloc, tb.rows.len());
+    let mut rows = CompactVec::with_capacity(tb.rows.len());
     let default_cores = 16.0_f64;
 
     for r in tb.rows.iter() {
-        let phase_name = match r.as_slice().get(phase_idx) {
-            Some(CellValue::Text(s)) => s.as_str(),
-            _ => "unknown",
-        };
+        let phase_name = cell_text(r.as_slice().get(phase_idx)).unwrap_or("unknown");
         let wall_ms = cell_as_f64(r.as_slice().get(wall_idx)).unwrap_or(0.0).max(0.0);
         let cpu_ms = cpu_idx
             .and_then(|i| cell_as_f64(r.as_slice().get(i)))
             .unwrap_or(wall_ms)
             .max(0.0);
-        let leak = leak_idx
-            .and_then(|i| match r.as_slice().get(i) {
-                Some(CellValue::Bool(b)) => Some(*b),
-                _ => None,
-            })
-            .unwrap_or(false);
+        let leak = matches!(
+            leak_idx.and_then(|i| r.as_slice().get(i)),
+            Some(CellValue::Bool(true))
+        );
 
         let metrics = compute_hill_climbing_metrics(phase_name, wall_ms, cpu_ms, default_cores);
         let avg_cores = avg_idx
@@ -320,18 +309,18 @@ pub fn rank_bottlenecks_table<'id, A: Allocator>(
             .and_then(|i| cell_as_f64(r.as_slice().get(i)))
             .unwrap_or(metrics.max_recoverable_ms);
 
-        let mut row = UnmanagedVec::with_capacity_in(alloc, cols.len());
-        row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, phase_name)));
-        row.push(alloc, CellValue::Float(round2(wall_ms)));
-        row.push(alloc, CellValue::Float(round2(cpu_ms)));
-        row.push(alloc, CellValue::Float(round2(avg_cores)));
-        row.push(alloc, CellValue::Float(round3(effective_p_par)));
-        row.push(alloc, CellValue::Float(round2(wasted_core_ms)));
-        row.push(alloc, CellValue::Float(round2(floor_ms)));
-        row.push(alloc, CellValue::Float(round2(floor_ratio)));
-        row.push(alloc, CellValue::Bool(leak));
-        row.push(alloc, CellValue::Float(round2(max_recoverable_ms)));
-        rows.push(alloc, row);
+        let mut row = CompactVec::with_capacity(cols.len());
+        row.push(CellValue::Text(CompactString::from_str(phase_name)));
+        row.push(CellValue::Float(round2(wall_ms)));
+        row.push(CellValue::Float(round2(cpu_ms)));
+        row.push(CellValue::Float(round2(avg_cores)));
+        row.push(CellValue::Float(round3(effective_p_par)));
+        row.push(CellValue::Float(round2(wasted_core_ms)));
+        row.push(CellValue::Float(round2(floor_ms)));
+        row.push(CellValue::Float(round2(floor_ratio)));
+        row.push(CellValue::Bool(leak));
+        row.push(CellValue::Float(round2(max_recoverable_ms)));
+        rows.push(row);
     }
 
     // Sort descending by `max_recoverable_ms` (col 9), tie-break `wall_ms` (col 1) desc, `phase` (col 0) asc.
@@ -348,7 +337,7 @@ pub fn rank_bottlenecks_table<'id, A: Allocator>(
                         let pb = b.as_slice().first();
                         match (pa, pb) {
                             (Some(x), Some(y)) => x.cmp_order(y),
-                            _ => Ordering::Equal,
+                            (None, _) | (Some(_), None) => Ordering::Equal,
                         }
                     }
                     other => other,
@@ -359,8 +348,8 @@ pub fn rank_bottlenecks_table<'id, A: Allocator>(
     });
 
     let mut out = TableValue::new(columns, rows);
-    out.copy_plan_from(tb, alloc);
-    out.push_plan_step("Bottlenecks(rank max_recoverable_ms DESC)", alloc);
+    out.copy_plan_from(tb);
+    out.push_plan_step("Bottlenecks(rank max_recoverable_ms DESC)");
     Ok(out)
 }
 
@@ -442,17 +431,16 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     false
 }
 
-fn build_bottleneck_table_from_spans<'id, A: Allocator>(
-    spans: &UnmanagedVec<'id, ParsedSpan<'id>>,
+fn build_bottleneck_table_from_spans(
+    spans: &CompactVec<ParsedSpan>,
     cores: f64,
     include_group: bool,
     sort_desc: bool,
-    alloc: &BrandedAlloc<'id, A>,
-) -> TableValue<'id> {
-    let mut columns = UnmanagedVec::with_capacity_in(alloc, if include_group { 11 } else { 10 });
-    columns.push(alloc, UnmanagedString::from_str_in(alloc, "phase"));
+) -> TableValue using alloc: Alloc<'_> {
+    let mut columns = CompactVec::with_capacity(if include_group { 11 } else { 10 });
+    columns.push(CompactString::from_str("phase"));
     if include_group {
-        columns.push(alloc, UnmanagedString::from_str_in(alloc, "group"));
+        columns.push(CompactString::from_str("group"));
     }
     for c in [
         "wall_ms",
@@ -465,27 +453,27 @@ fn build_bottleneck_table_from_spans<'id, A: Allocator>(
         "cold_fast_leak",
         "max_recoverable_ms",
     ] {
-        columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+        columns.push(CompactString::from_str(c));
     }
 
-    let mut rows = UnmanagedVec::with_capacity_in(alloc, spans.len());
+    let mut rows = CompactVec::with_capacity(spans.len());
     for sp in spans.iter() {
         let m = compute_hill_climbing_metrics(sp.phase.as_str(), sp.wall_ms, sp.cpu_ms, cores);
-        let mut row = UnmanagedVec::with_capacity_in(alloc, columns.len());
-        row.push(alloc, CellValue::Text(sp.phase.clone_in(alloc)));
+        let mut row = CompactVec::with_capacity(columns.len());
+        row.push(CellValue::Text(CompactString::from_str(sp.phase.as_str())));
         if include_group {
-            row.push(alloc, CellValue::Text(sp.group.clone_in(alloc)));
+            row.push(CellValue::Text(CompactString::from_str(sp.group)));
         }
-        row.push(alloc, CellValue::Float(round2(sp.wall_ms)));
-        row.push(alloc, CellValue::Float(round2(sp.cpu_ms)));
-        row.push(alloc, CellValue::Float(round2(m.avg_cores)));
-        row.push(alloc, CellValue::Float(round3(m.effective_p_par)));
-        row.push(alloc, CellValue::Float(round2(m.wasted_core_ms)));
-        row.push(alloc, CellValue::Float(round2(m.floor_ms)));
-        row.push(alloc, CellValue::Float(round2(m.floor_ratio)));
-        row.push(alloc, CellValue::Bool(sp.cold_fast_leak));
-        row.push(alloc, CellValue::Float(round2(m.max_recoverable_ms)));
-        rows.push(alloc, row);
+        row.push(CellValue::Float(round2(sp.wall_ms)));
+        row.push(CellValue::Float(round2(sp.cpu_ms)));
+        row.push(CellValue::Float(round2(m.avg_cores)));
+        row.push(CellValue::Float(round3(m.effective_p_par)));
+        row.push(CellValue::Float(round2(m.wasted_core_ms)));
+        row.push(CellValue::Float(round2(m.floor_ms)));
+        row.push(CellValue::Float(round2(m.floor_ratio)));
+        row.push(CellValue::Bool(sp.cold_fast_leak));
+        row.push(CellValue::Float(round2(m.max_recoverable_ms)));
+        rows.push(row);
     }
 
     if sort_desc {
@@ -500,39 +488,17 @@ fn build_bottleneck_table_from_spans<'id, A: Allocator>(
     TableValue::new(columns, rows)
 }
 
-#[blaze::linear]
-struct PhaseCpuEntry<'id> {
-    name: UnmanagedString<'id>,
-    cpu_ms: f64,
-}
-
-impl<'id> PhaseCpuEntry<'id> {
-    #[blaze::consumes]
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.name.free(alloc);
-    }
-}
-
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for PhaseCpuEntry<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
-
-fn parse_all_spans<'id, A: Allocator>(
-    telemetry: &RunTelemetry<'id>,
+fn parse_all_spans(
+    telemetry: &RunTelemetry,
     include_subphases: bool,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedVec<'id, ParsedSpan<'id>> {
-    let mut spans: UnmanagedVec<'id, ParsedSpan<'id>> = UnmanagedVec::new();
+) -> CompactVec<ParsedSpan> using alloc: Alloc<'_> {
+    let mut spans: CompactVec<ParsedSpan> = CompactVec::new();
     let mut lto_cold_fast_leak = false;
     let mut jit_cold_fast_leak = false;
 
     if let Some(prof) = telemetry.profile_txt.as_ref() {
         // First pass: detect cold_fast / JIT opt leaks and collect metered CPU times.
-        let mut phase_cpu: UnmanagedVec<'id, PhaseCpuEntry<'id>> = UnmanagedVec::new();
+        let mut phase_cpu = BTreeMap::new();
         let mut beside_cpu_total = 0.0_f64;
 
         for raw_line in prof.as_str().lines() {
@@ -557,14 +523,9 @@ fn parse_all_spans<'id, A: Allocator>(
                 let trimmed = rest.trim_start();
                 if let Some((pname, metrics)) = trimmed.split_once(':') {
                     let cpu_ms = parse_meter_cpu_ms(metrics);
-                    if cpu_ms > 0.0 {
-                        phase_cpu.push(
-                            alloc,
-                            PhaseCpuEntry {
-                                name: UnmanagedString::from_str_in(alloc, pname.trim()),
-                                cpu_ms,
-                            },
-                        );
+                    let phase = pname.trim();
+                    if cpu_ms > 0.0 && !phase_cpu.contains_key(phase) {
+                        let _ = phase_cpu.insert(phase, cpu_ms);
                     }
                 }
             } else if let Some(rest) = line.strip_prefix("beside") {
@@ -587,7 +548,7 @@ fn parse_all_spans<'id, A: Allocator>(
                     {
                         let cpu = lookup_cpu_or_default(&phase_cpu, key, ms, beside_cpu_total);
                         let leak = lto_cold_fast_leak && key == "lto";
-                        push_or_update_span(&mut spans, key, "build", ms, cpu, leak, alloc);
+                        push_span(&mut spans, key, "build", ms, cpu, leak);
                     }
                 }
             } else if let Some(rest) = line.strip_prefix("lto phases") {
@@ -596,12 +557,12 @@ fn parse_all_spans<'id, A: Allocator>(
                         && ms > 0.0
                     {
                         if include_subphases || !has_build_phases {
-                            let mut name = UnmanagedString::from_str_in(alloc, "lto.");
-                            name.push_str(alloc, key);
+                            let mut name = CompactString::from_str("lto.");
+                            name.push_str(key);
                             let leak = lto_cold_fast_leak && key == "emit";
                             let cpu = lookup_cpu_or_default(&phase_cpu, key, ms, 0.0);
-                            push_or_update_span(&mut spans, name.as_str(), "lto", ms, cpu, leak, alloc);
-                            name.free(alloc);
+                            push_span(&mut spans, name.as_str(), "lto", ms, cpu, leak);
+                            name.free();
                         }
                     }
                 }
@@ -614,10 +575,10 @@ fn parse_all_spans<'id, A: Allocator>(
                         if let Some(ms) = parse_kv_ms(rest, key)
                             && ms > 0.0
                         {
-                            let mut name = UnmanagedString::from_str_in(alloc, "link.");
-                            name.push_str(alloc, key);
-                            push_or_update_span(&mut spans, name.as_str(), "link", ms, ms, false, alloc);
-                            name.free(alloc);
+                            let mut name = CompactString::from_str("link.");
+                            name.push_str(key);
+                            push_span(&mut spans, name.as_str(), "link", ms, ms, false);
+                            name.free();
                         }
                     }
                 }
@@ -631,7 +592,7 @@ fn parse_all_spans<'id, A: Allocator>(
                         && ms > 0.0
                     {
                         let leak = jit_cold_fast_leak && key == "jit_loop_ms";
-                        push_or_update_span(&mut spans, label, "run", ms, ms, leak, alloc);
+                        push_span(&mut spans, label, "run", ms, ms, leak);
                     }
                 }
             } else if let Some(rest) = line.strip_prefix("run jit") {
@@ -645,7 +606,7 @@ fn parse_all_spans<'id, A: Allocator>(
                             && ms > 0.0
                         {
                             let leak = jit_cold_fast_leak && key == "make_ms";
-                            push_or_update_span(&mut spans, label, "jit", ms, ms, leak, alloc);
+                            push_span(&mut spans, label, "jit", ms, ms, leak);
                         }
                     }
                 }
@@ -656,12 +617,11 @@ fn parse_all_spans<'id, A: Allocator>(
                     beside_cpu_total,
                     lto_cold_fast_leak,
                     &mut spans,
-                    alloc,
                 );
             }
         }
 
-        phase_cpu.free_elements_with(alloc);
+        phase_cpu.free();
     }
 
     if let Some(start) = telemetry.start_txt.as_ref() {
@@ -674,25 +634,44 @@ fn parse_all_spans<'id, A: Allocator>(
                 && let Some(ms) = parse_duration_ms(v.trim())
                 && ms > 0.0
             {
-                let mut name = UnmanagedString::from_str_in(alloc, "start.");
-                name.push_str(alloc, k.trim());
-                push_or_update_span(&mut spans, name.as_str(), "start", ms, ms, false, alloc);
-                name.free(alloc);
+                let mut name = CompactString::from_str("start.");
+                name.push_str(k.trim());
+                push_span(&mut spans, name.as_str(), "start", ms, ms, false);
+                name.free();
             }
         }
     }
 
-    spans
+    // Pop equal phases together in input order, retaining the first group and peak timings.
+    sort_linear_by(spans.as_mut_slice(), |a, b| {
+        b.phase.as_str().cmp(a.phase.as_str()).then_with(|| b.order.cmp(&a.order))
+    });
+    let mut unique: CompactVec<ParsedSpan> = CompactVec::new();
+    while let Some(span) = spans.pop() {
+        if let Some(last) = unique.len().checked_sub(1)
+            && let Some(prev) = unique.get_mut_at(last)
+            && prev.phase.as_str() == span.phase.as_str()
+        {
+            prev.wall_ms = prev.wall_ms.max(span.wall_ms);
+            prev.cpu_ms = prev.cpu_ms.max(span.cpu_ms);
+            prev.cold_fast_leak |= span.cold_fast_leak;
+            span.free();
+        } else {
+            unique.push(span);
+        }
+    }
+    spans.free();
+    sort_linear_by(unique.as_mut_slice(), |a, b| a.order.cmp(&b.order));
+    unique
 }
 
-fn parse_main_phases_line<'id, A: Allocator>(
+fn parse_main_phases_line(
     rest: &str,
-    phase_cpu: &UnmanagedVec<'id, PhaseCpuEntry<'id>>,
+    phase_cpu: &BTreeMap<&str, f64>,
     beside_cpu_total: f64,
     lto_cold_fast_leak: bool,
-    spans: &mut UnmanagedVec<'id, ParsedSpan<'id>>,
-    alloc: &BrandedAlloc<'id, A>,
-) {
+    spans: &mut CompactVec<ParsedSpan>,
+) using alloc: Alloc<'_> {
     // Strip trailing `(ns; ...)` note.
     let body = rest.split('(').next().unwrap_or(rest);
     for seg in body.split('·') {
@@ -710,49 +689,37 @@ fn parse_main_phases_line<'id, A: Allocator>(
         let wall_ms = (ns as f64) / 1_000_000.0;
         let cpu_ms = lookup_cpu_or_default(phase_cpu, name, wall_ms, beside_cpu_total);
         let leak = lto_cold_fast_leak && (name.contains("lto") || name.contains("emit"));
-        push_or_update_span(spans, name, "phase", wall_ms, cpu_ms, leak, alloc);
+        push_span(spans, name, "phase", wall_ms, cpu_ms, leak);
     }
 }
 
-fn push_or_update_span<'id, A: Allocator>(
-    spans: &mut UnmanagedVec<'id, ParsedSpan<'id>>,
+fn push_span(
+    spans: &mut CompactVec<ParsedSpan>,
     phase: &str,
-    group: &str,
+    group: &'static str,
     wall_ms: f64,
     cpu_ms: f64,
     cold_fast_leak: bool,
-    alloc: &BrandedAlloc<'id, A>,
-) {
-    for sp in spans.as_mut_slice() {
-        if sp.phase.as_str() == phase {
-            sp.wall_ms = sp.wall_ms.max(wall_ms);
-            sp.cpu_ms = sp.cpu_ms.max(cpu_ms);
-            sp.cold_fast_leak |= cold_fast_leak;
-            return;
-        }
-    }
-    spans.push(
-        alloc,
-        ParsedSpan {
-            phase: UnmanagedString::from_str_in(alloc, phase),
-            group: UnmanagedString::from_str_in(alloc, group),
-            wall_ms,
-            cpu_ms,
-            cold_fast_leak,
-        },
-    );
+) using alloc: Alloc<'_> {
+    let order = spans.len();
+    spans.push(ParsedSpan {
+        order,
+        phase: CompactString::from_str(phase),
+        group,
+        wall_ms,
+        cpu_ms,
+        cold_fast_leak,
+    });
 }
 
 fn lookup_cpu_or_default(
-    phase_cpu: &UnmanagedVec<'_, PhaseCpuEntry<'_>>,
+    phase_cpu: &BTreeMap<&str, f64>,
     phase: &str,
     wall_ms: f64,
     beside_cpu_total: f64,
 ) -> f64 {
-    for entry in phase_cpu.iter() {
-        if entry.name.as_str() == phase {
-            return entry.cpu_ms;
-        }
+    if let Some(&cpu_ms) = phase_cpu.get(phase) {
+        return cpu_ms;
     }
     if beside_cpu_total > 0.0
         && contains_any(phase, &["check", "bodies", "build", "lto", "emit", "walk"])
@@ -821,11 +788,10 @@ fn find_kv_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// Parse layered `tools/orc/kpis.tab` + `~/.blaze/orc/kpis.tab` into a typed [`TableValue`],
 /// optionally filtering by `crate_filter` (`-`/`_` normalized so `"blaze-cli"` matches `blaze_cli`).
-pub fn parse_kpis_table<'id, A: Allocator + Clone>(
-    ledger: &KpiLedger<'id>,
+pub fn parse_kpis_table(
+    ledger: &KpiLedger,
     crate_filter: Option<&str>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<TableValue<'id>, UnmanagedString<'id>> {
+) -> Result<TableValue, CompactString> using alloc: Alloc<'_> {
     let cols = [
         "revision_id",
         "crate",
@@ -845,36 +811,29 @@ pub fn parse_kpis_table<'id, A: Allocator + Clone>(
         "stratum",
         "ts_epoch_s",
     ];
-    let mut columns = UnmanagedVec::with_capacity_in(alloc, cols.len());
+    let mut columns = CompactVec::with_capacity(cols.len());
     for c in cols {
-        columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+        columns.push(CompactString::from_str(c));
     }
-    let mut rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>> = UnmanagedVec::new();
+    let mut rows: CompactVec<CompactVec<CellValue>> = CompactVec::new();
 
     for source in [ledger.repo_tab.as_ref(), ledger.local_tab.as_ref()].into_iter().flatten() {
         let trimmed = source.as_str().trim();
         if trimmed.is_empty() {
             continue;
         }
-        let raw_alloc = alloc.alloc().clone();
-        let erased = Erased::new(&raw_alloc);
-        let tab_alloc: Alloc<'_> = erased.handle();
-        let parsed = match blaze_tab::read(trimmed.as_bytes(), blaze_tab::Limits::SHIPPED, tab_alloc) {
+        let parsed = match blaze_tab::read(trimmed.as_bytes(), blaze_tab::Limits::SHIPPED, alloc) {
             Ok(v) => v,
             Err(_) => {
-                columns.free_elements_with(alloc);
-                free_rows(rows, alloc);
-                return Err(UnmanagedString::from_str_in(
-                    alloc,
+                TableValue::new(columns, rows).free();
+                return Err(CompactString::from_str(
                     "failed to parse KPI ledger `kpis.tab` as valid blaze-tab",
                 ));
             }
         };
         let Value::List(entries) = &parsed else {
-            columns.free_elements_with(alloc);
-            free_rows(rows, alloc);
-            return Err(UnmanagedString::from_str_in(
-                alloc,
+            TableValue::new(columns, rows).free();
+            return Err(CompactString::from_str(
                 "KPI ledger `kpis.tab` must decode to a list of row maps",
             ));
         };
@@ -902,32 +861,32 @@ pub fn parse_kpis_table<'id, A: Allocator + Clone>(
             let thermal = map_str(map, "thermal").unwrap_or("nominal");
             let ts_epoch_s = map_i64(map, "ts_epoch_s").unwrap_or(0);
 
-            let stratum = format_stratum_in(warm_vs_cold, cores, cpu_load_milli, alloc);
+            let stratum = format_stratum_in(warm_vs_cold, cores, cpu_load_milli);
 
-            let mut row = UnmanagedVec::with_capacity_in(alloc, cols.len());
-            row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, rev)));
-            row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, crate_name)));
-            row.push(alloc, CellValue::Float(round2(cold_ms)));
-            row.push(alloc, CellValue::Float(round2(warm_ms)));
-            row.push(alloc, CellValue::Float(round2(inc_ms)));
-            row.push(alloc, CellValue::Float(round2(rss_mb)));
-            row.push(alloc, CellValue::Int(binary_bytes));
-            row.push(alloc, CellValue::Int(fsyncs));
-            row.push(alloc, CellValue::Int(inlines));
-            row.push(alloc, CellValue::Float(round2(parallelism)));
-            row.push(alloc, CellValue::Float(round3(brier_score)));
-            row.push(alloc, CellValue::Int(cores));
-            row.push(alloc, CellValue::Int(cpu_load_milli));
-            row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, warm_vs_cold)));
-            row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, thermal)));
-            row.push(alloc, CellValue::Text(stratum));
-            row.push(alloc, CellValue::Int(ts_epoch_s));
-            rows.push(alloc, row);
+            let mut row = CompactVec::with_capacity(cols.len());
+            row.push(CellValue::Text(CompactString::from_str(rev)));
+            row.push(CellValue::Text(CompactString::from_str(crate_name)));
+            row.push(CellValue::Float(round2(cold_ms)));
+            row.push(CellValue::Float(round2(warm_ms)));
+            row.push(CellValue::Float(round2(inc_ms)));
+            row.push(CellValue::Float(round2(rss_mb)));
+            row.push(CellValue::Int(binary_bytes));
+            row.push(CellValue::Int(fsyncs));
+            row.push(CellValue::Int(inlines));
+            row.push(CellValue::Float(round2(parallelism)));
+            row.push(CellValue::Float(round3(brier_score)));
+            row.push(CellValue::Int(cores));
+            row.push(CellValue::Int(cpu_load_milli));
+            row.push(CellValue::Text(CompactString::from_str(warm_vs_cold)));
+            row.push(CellValue::Text(CompactString::from_str(thermal)));
+            row.push(CellValue::Text(stratum));
+            row.push(CellValue::Int(ts_epoch_s));
+            rows.push(row);
         }
     }
 
     let mut tbl = TableValue::new(columns, rows);
-    tbl.push_plan_step("Scan(runs.kpis, cols=17)", alloc);
+    tbl.push_plan_step("Scan(runs.kpis, cols=17)");
     Ok(tbl)
 }
 
@@ -966,16 +925,15 @@ impl NigParams {
 
 /// Run Adams–MacKay (2007) NIG Student-t BOCPD changepoint detection + Pearl back-door confounder
 /// stratification on a KPI [`TableValue`].
-pub fn detect_changepoints_table<'id, A: Allocator>(
-    tb: &TableValue<'id>,
+pub fn detect_changepoints_table(
+    tb: &TableValue,
     metric_opt: Option<&str>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<TableValue<'id>, UnmanagedString<'id>> {
+) -> Result<TableValue, CompactString> using alloc: Alloc<'_> {
     let metric = metric_opt.unwrap_or("cold_ms");
     let Some(val_idx) = tb.col_index(metric) else {
-        let mut msg = UnmanagedString::from_str_in(alloc, "`.changepoints`: unknown metric column `");
-        msg.push_str(alloc, metric);
-        msg.push(alloc, '`');
+        let mut msg = CompactString::from_str("`.changepoints`: unknown metric column `");
+        msg.push_str(metric);
+        msg.push('`');
         return Err(msg);
     };
     let rev_idx = tb.col_index("revision_id");
@@ -983,46 +941,46 @@ pub fn detect_changepoints_table<'id, A: Allocator>(
     let stratum_idx = tb.col_index("stratum");
 
     let n = tb.rows.len();
-    let mut values = UnmanagedVec::with_capacity_in(alloc, n);
+    let mut values = CompactVec::with_capacity(n);
     for r in tb.rows.iter() {
-        values.push(alloc, finite_or(cell_as_f64(r.as_slice().get(val_idx)).unwrap_or(0.0), 0.0));
+        values.push(finite_or(cell_as_f64(r.as_slice().get(val_idx)).unwrap_or(0.0), 0.0));
     }
 
     let (mu_init, sigma_init) = baseline_scale(values.as_slice());
 
-    let mut run_probs = UnmanagedVec::with_capacity_in(alloc, 1);
-    run_probs.push(alloc, 1.0_f64);
-    let mut params = UnmanagedVec::with_capacity_in(alloc, 1);
-    params.push(alloc, NigParams::PRIOR);
+    let mut run_probs = CompactVec::with_capacity(1);
+    run_probs.push(1.0_f64);
+    let mut params = CompactVec::with_capacity(1);
+    params.push(NigParams::PRIOR);
 
-    let mut run_posteriors: UnmanagedVec<'id, UnmanagedVec<'id, f64>> =
-        UnmanagedVec::with_capacity_in(alloc, n);
-    let mut map_lengths = UnmanagedVec::with_capacity_in(alloc, n);
+    // Each posterior contributes only to the four most recent candidate positions.
+    let mut p_cps = CompactVec::from_elem(0.0_f64, n);
+    let mut map_lengths = CompactVec::with_capacity(n);
 
-    for &raw_x in values.iter() {
+    for (i, &raw_x) in values.iter().enumerate() {
         let z = (raw_x - mu_init) / sigma_init;
-        let mut log_preds = UnmanagedVec::with_capacity_in(alloc, params.len());
+        let mut log_preds = CompactVec::with_capacity(params.len());
         let mut max_lp = f64::NEG_INFINITY;
         for p in params.iter() {
             let lp = p.predictive_log_pdf(z);
             if lp > max_lp {
                 max_lp = lp;
             }
-            log_preds.push(alloc, lp);
+            log_preds.push(lp);
         }
 
-        let mut growth = UnmanagedVec::with_capacity_in(alloc, run_probs.len() + 1);
-        growth.push(alloc, 0.0_f64);
+        let mut growth = CompactVec::with_capacity(run_probs.len() + 1);
+        growth.push(0.0_f64);
         let mut cp_mass = 0.0_f64;
         for (r, (&prob, &lp)) in run_probs.iter().zip(log_preds.iter()).enumerate() {
             let pred = no_std_exp(lp - max_lp);
             let joint = prob * pred;
             cp_mass += joint * BOCPD_HAZARD;
             if r + 1 < BOCPD_MAX_RUN_LEN {
-                growth.push(alloc, joint * (1.0 - BOCPD_HAZARD));
+                growth.push(joint * (1.0 - BOCPD_HAZARD));
             }
         }
-        log_preds.free(alloc);
+        log_preds.free();
         growth.as_mut_slice()[0] = cp_mass;
 
         let mut norm = 0.0_f64;
@@ -1048,60 +1006,26 @@ pub fn detect_changepoints_table<'id, A: Allocator>(
                 map_rl = idx;
             }
         }
-        map_lengths.push(alloc, map_rl);
+        map_lengths.push(map_rl);
 
-        let mut post_copy = UnmanagedVec::with_capacity_in(alloc, growth.len());
-        for &g in growth.iter() {
-            post_copy.push(alloc, g);
+        for (k, &mass) in growth.iter().take(i.min(4)).enumerate() {
+            let peak = &mut p_cps.as_mut_slice()[i - k];
+            *peak = (*peak).max(mass);
         }
-        run_posteriors.push(alloc, post_copy);
 
-        let mut next_params = UnmanagedVec::with_capacity_in(alloc, growth.len());
-        next_params.push(alloc, NigParams::PRIOR);
+        let mut next_params = CompactVec::with_capacity(growth.len());
+        next_params.push(NigParams::PRIOR);
         let keep_p = params.len().min(BOCPD_MAX_RUN_LEN - 1);
         for p in &params.as_slice()[..keep_p] {
-            next_params.push(alloc, p.update(z));
+            next_params.push(p.update(z));
         }
-        run_probs.free(alloc);
-        params.free(alloc);
+        run_probs.free();
+        params.free();
         run_probs = growth;
         params = next_params;
     }
-    run_probs.free(alloc);
-    params.free(alloc);
-
-    // 0..=3 step lookahead confirmation + local peak suppression.
-    let mut p_cps = UnmanagedVec::with_capacity_in(alloc, n);
-    let mut raw_alerts = UnmanagedVec::new();
-    for c in 0..n {
-        let mut p_cp = 0.0_f64;
-        if c > 0 {
-            for k in 0..=3 {
-                if let Some(post) = run_posteriors.as_slice().get(c + k)
-                    && let Some(&mass) = post.as_slice().get(k)
-                    && mass > p_cp
-                {
-                    p_cp = mass;
-                }
-            }
-        }
-        let clamped = finite_or(p_cp.clamp(0.0, 1.0), 0.0);
-        p_cps.push(alloc, clamped);
-        if c > 0 && clamped >= BOCPD_ALERT_THRESHOLD {
-            raw_alerts.push(alloc, c);
-        }
-    }
-
-    let mut peaks = UnmanagedVec::new();
-    for &idx in raw_alerts.iter() {
-        let is_peak = !raw_alerts.iter().any(|&other| {
-            other != idx && other.abs_diff(idx) <= 2 && p_cps[other] > p_cps[idx]
-        });
-        if is_peak {
-            peaks.push(alloc, idx);
-        }
-    }
-    raw_alerts.free(alloc);
+    run_probs.free();
+    params.free();
 
     // Build output table with Pearl back-door confounder stratification per row.
     let cols = [
@@ -1118,136 +1042,143 @@ pub fn detect_changepoints_table<'id, A: Allocator>(
         "adjusted_delta",
         "confounded",
     ];
-    let mut columns = UnmanagedVec::with_capacity_in(alloc, cols.len());
+    let mut columns = CompactVec::with_capacity(cols.len());
     for c in cols {
-        columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+        columns.push(CompactString::from_str(c));
     }
 
-    let mut rows = UnmanagedVec::with_capacity_in(alloc, n);
+    // Move one observation across the split at a time. Only its own stratum
+    // changes contribution to the weighted average.
+    let mut strata = BTreeMap::<&str, Split>::new();
+    let mut overall = Split::default();
+    // Save right-hand sums before each observation enters a suffix. Subtracting a
+    // large prefix from a running total can erase the remaining small samples.
+    let mut suffixes = CompactVec::with_capacity(n);
+    for (i, &value) in values.iter().enumerate().rev() {
+        let key = stratum_at(tb, stratum_idx, i);
+        if !strata.contains_key(key) {
+            let _ = strata.insert(key, Split::default());
+        }
+        let group = strata.get_mut(key).expect("inserted stratum");
+        suffixes.push((group.right_sum, overall.right_sum));
+        group.add_right(value);
+        overall.add_right(value);
+    }
+    let mut total_shared = 0usize;
+    let mut weighted_sum = 0.0_f64;
+    let mut rows = CompactVec::with_capacity(n);
     for i in 0..n {
-        let rev = rev_idx
-            .and_then(|ci| match tb.rows[i].as_slice().get(ci) {
-                Some(CellValue::Text(s)) => Some(s.as_str()),
-                _ => None,
-            })
-            .unwrap_or("");
-        let krate = crate_idx
-            .and_then(|ci| match tb.rows[i].as_slice().get(ci) {
-                Some(CellValue::Text(s)) => Some(s.as_str()),
-                _ => None,
-            })
-            .unwrap_or("");
-        let stratum = stratum_idx
-            .and_then(|ci| match tb.rows[i].as_slice().get(ci) {
-                Some(CellValue::Text(s)) => Some(s.as_str()),
-                _ => None,
-            })
-            .unwrap_or("default");
+        let rev = rev_idx.and_then(|ci| cell_text(tb.rows[i].as_slice().get(ci))).unwrap_or("");
+        let krate = crate_idx.and_then(|ci| cell_text(tb.rows[i].as_slice().get(ci))).unwrap_or("");
+        let stratum = stratum_at(tb, stratum_idx, i);
 
-        let is_alert = peaks.iter().any(|&p| p == i);
+        let is_alert = p_cps[i] >= BOCPD_ALERT_THRESHOLD
+            && p_cps.as_slice()[i.saturating_sub(2)..i.saturating_add(3).min(n)]
+                .iter().all(|&other| other <= p_cps[i]);
         let (raw_delta, adjusted_delta, confounded) = if i > 0 {
-            pearl_backdoor_split(tb, values.as_slice(), stratum_idx, i, alloc)
+            let key = stratum_at(tb, stratum_idx, i - 1);
+            let group = strata.get_mut(key).expect("counted stratum");
+            if group.shared() {
+                total_shared -= group.len();
+                weighted_sum -= group.len() as f64 * group.delta();
+                if total_shared == 0 {
+                    weighted_sum = 0.0;
+                }
+            }
+            let (group_suffix, overall_suffix) = suffixes[n - i];
+            group.advance(values[i - 1], group_suffix);
+            overall.advance(values[i - 1], overall_suffix);
+            if group.shared() {
+                total_shared += group.len();
+                weighted_sum += group.len() as f64 * group.delta();
+            }
+            pearl_backdoor_split(&overall, total_shared, weighted_sum)
         } else {
             (0.0, 0.0, false)
         };
 
-        let mut row = UnmanagedVec::with_capacity_in(alloc, cols.len());
-        row.push(alloc, CellValue::Int(i as i64));
-        row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, rev)));
-        row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, krate)));
-        row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, metric)));
-        row.push(alloc, CellValue::Float(round2(values[i])));
-        row.push(alloc, CellValue::Int(map_lengths[i] as i64));
-        row.push(alloc, CellValue::Float(round3(p_cps[i])));
-        row.push(alloc, CellValue::Bool(is_alert));
-        row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, stratum)));
-        row.push(alloc, CellValue::Float(round2(raw_delta)));
-        row.push(alloc, CellValue::Float(round2(adjusted_delta)));
-        row.push(alloc, CellValue::Bool(confounded));
-        rows.push(alloc, row);
+        let mut row = CompactVec::with_capacity(cols.len());
+        row.push(CellValue::Int(i as i64));
+        row.push(CellValue::Text(CompactString::from_str(rev)));
+        row.push(CellValue::Text(CompactString::from_str(krate)));
+        row.push(CellValue::Text(CompactString::from_str(metric)));
+        row.push(CellValue::Float(round2(values[i])));
+        row.push(CellValue::Int(map_lengths[i] as i64));
+        row.push(CellValue::Float(round3(p_cps[i])));
+        row.push(CellValue::Bool(is_alert));
+        row.push(CellValue::Text(CompactString::from_str(stratum)));
+        row.push(CellValue::Float(round2(raw_delta)));
+        row.push(CellValue::Float(round2(adjusted_delta)));
+        row.push(CellValue::Bool(confounded));
+        rows.push(row);
     }
 
-    peaks.free(alloc);
-    p_cps.free(alloc);
-    map_lengths.free(alloc);
-    while let Some(post) = run_posteriors.pop() {
-        post.free(alloc);
-    }
-    run_posteriors.free(alloc);
-    values.free(alloc);
+    suffixes.free();
+    strata.free();
+    p_cps.free();
+    map_lengths.free();
+    values.free();
 
     let mut out = TableValue::new(columns, rows);
-    out.copy_plan_from(tb, alloc);
-    out.push_plan_step("BocpdChangepoints(NIG+PearlBackdoor)", alloc);
+    out.copy_plan_from(tb);
+    out.push_plan_step("BocpdChangepoints(NIG+PearlBackdoor)");
     Ok(out)
 }
 
-/// Pearl back-door adjustment comparing pre-split `[0..split]` vs post-split `[split..n]`
-/// stratified by `(warm_vs_cold, cores, cpu_load_bucket)`.
-fn pearl_backdoor_split<'id, A: Allocator>(
-    tb: &TableValue<'id>,
-    values: &[f64],
-    stratum_idx: Option<usize>,
-    split: usize,
-    alloc: &BrandedAlloc<'id, A>,
+fn stratum_at(tb: &TableValue, column: Option<usize>, index: usize) -> &str {
+    column.and_then(|ci| cell_text(tb.rows[index].as_slice().get(ci))).unwrap_or("default")
+}
+
+fn cell_text(cell: Option<&CellValue>) -> Option<&str> {
+    match cell? {
+        CellValue::Text(s) => Some(s.as_str()),
+        CellValue::Null | CellValue::Bool(_) | CellValue::Int(_) | CellValue::Float(_)
+        | CellValue::List(_) => None,
+    }
+}
+
+#[derive(Default)]
+struct Split {
+    left_sum: f64,
+    right_sum: f64,
+    left: usize,
+    right: usize,
+}
+
+impl Split {
+    fn add_right(&mut self, value: f64) {
+        self.right_sum += value;
+        self.right += 1;
+    }
+
+    fn advance(&mut self, value: f64, suffix: f64) {
+        self.left_sum += value;
+        self.right_sum = suffix;
+        self.left += 1;
+        self.right -= 1;
+    }
+
+    fn shared(&self) -> bool {
+        self.left > 0 && self.right > 0
+    }
+
+    fn len(&self) -> usize {
+        self.left + self.right
+    }
+
+    fn delta(&self) -> f64 {
+        self.right_sum / self.right as f64 - self.left_sum / self.left as f64
+    }
+}
+
+/// Compare pre-split and post-split means, weighting only strata observed on both sides.
+fn pearl_backdoor_split(
+    overall: &Split,
+    total_shared: usize,
+    weighted_sum: f64,
 ) -> (f64, f64, bool) {
-    let n = values.len();
-    if split == 0 || split >= n {
-        return (0.0, 0.0, false);
-    }
-    let mean_a = mean_slice(&values[..split]);
-    let mean_b = mean_slice(&values[split..]);
-    let raw_diff = mean_b - mean_a;
-
-    // Collect distinct strata strings (borrowed from `tb`).
-    let mut strata: UnmanagedVec<'id, &str> = UnmanagedVec::new();
-    for i in 0..n {
-        let s = stratum_idx
-            .and_then(|ci| match tb.rows[i].as_slice().get(ci) {
-                Some(CellValue::Text(t)) => Some(t.as_str()),
-                _ => None,
-            })
-            .unwrap_or("default");
-        if !strata.iter().any(|&e| e == s) {
-            strata.push(alloc, s);
-        }
-    }
-
-    let mut total_shared = 0usize;
-    let mut weighted_sum = 0.0_f64;
-    let mut shared_count = 0usize;
-    for &st in strata.iter() {
-        let (mut sa, mut ca) = (0.0_f64, 0usize);
-        let (mut sb, mut cb) = (0.0_f64, 0usize);
-        for i in 0..n {
-            let s = stratum_idx
-                .and_then(|ci| match tb.rows[i].as_slice().get(ci) {
-                    Some(CellValue::Text(t)) => Some(t.as_str()),
-                    _ => None,
-                })
-                .unwrap_or("default");
-            if s != st {
-                continue;
-            }
-            if i < split {
-                sa += values[i];
-                ca += 1;
-            } else {
-                sb += values[i];
-                cb += 1;
-            }
-        }
-        if ca > 0 && cb > 0 {
-            let ma = sa / (ca as f64);
-            let mb = sb / (cb as f64);
-            let cnt = ca + cb;
-            weighted_sum += (cnt as f64) * (mb - ma);
-            total_shared += cnt;
-            shared_count += 1;
-        }
-    }
-    strata.free(alloc);
-
+    let mean_a = overall.left_sum / overall.left as f64;
+    let raw_diff = overall.delta();
     let adjusted_diff = if total_shared > 0 {
         weighted_sum / (total_shared as f64)
     } else {
@@ -1255,7 +1186,7 @@ fn pearl_backdoor_split<'id, A: Allocator>(
     };
     let scale = mean_a.abs().max(1.0);
     let gap = (raw_diff - adjusted_diff).abs();
-    let confounded = if shared_count == 0 {
+    let confounded = if total_shared == 0 {
         true
     } else {
         gap > 0.08 * scale
@@ -1264,8 +1195,48 @@ fn pearl_backdoor_split<'id, A: Allocator>(
     (finite_or(raw_diff, 0.0), finite_or(adjusted_diff, 0.0), confounded)
 }
 
+#[cfg(test)]
+#[test]
+fn changepoints_weight_only_shared_strata() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::{Erased, LinearGuard};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut columns = CompactVec::new();
+        columns.push(CompactString::from_str("cold_ms"));
+        columns.push(CompactString::from_str("stratum"));
+        let mut rows = CompactVec::new();
+        for (value, key) in [(0, "a"), (10, "b"), (2, "a"), (14, "b")] {
+            let mut row = CompactVec::new();
+            row.push(CellValue::Int(value));
+            row.push(CellValue::Text(CompactString::from_str(key)));
+            rows.push(row);
+        }
+        let input = LinearGuard::new(TableValue::new(columns, rows), |t| t.drop_with(alloc));
+        let result = match detect_changepoints_table(&input, None) {
+            Ok(t) => LinearGuard::new(t, |t| t.drop_with(alloc)),
+            Err(msg) => {
+                msg.free();
+                panic!("expected changepoint table");
+            }
+        };
+        let raw = result.col_index("raw_delta").expect("raw_delta");
+        let adjusted = result.col_index("adjusted_delta").expect("adjusted_delta");
+        let expected = [(0.0, 0.0), (8.67, 2.0), (3.0, 3.0), (10.0, 4.0)];
+        assert_eq!(result.rows.len(), expected.len());
+        for (row, (before, after)) in result.rows.iter().zip(expected) {
+            assert_eq!(cell_as_f64(row.as_slice().get(raw)), Some(before));
+            assert_eq!(cell_as_f64(row.as_slice().get(adjusted)), Some(after));
+        }
+    }
+    counting.assert_empty();
+}
+
 fn baseline_scale(values: &[f64]) -> (f64, f64) {
-    let prefix_len = values.len().min(10).max(1);
+    let prefix_len = values.len().min(10);
     let prefix = &values[..prefix_len];
     let mean = mean_slice(prefix);
     let mut sum_sq = 0.0_f64;
@@ -1285,11 +1256,10 @@ fn baseline_scale(values: &[f64]) -> (f64, f64) {
 
 /// Evaluate paired interleaved A/B timing observations using exact Normal-Normal unit-information
 /// Bayes Factor `BF10`, Hodges–Lehmann median shift, 95% credible interval, and verdict.
-pub fn analyze_ab_table<'id, A: Allocator>(
-    req: &AbRequest<'id>,
+pub fn analyze_ab_table(
+    req: &AbRequest,
     samples: &[AbPairObs],
-    alloc: &BrandedAlloc<'id, A>,
-) -> TableValue<'id> {
+) -> TableValue using alloc: Alloc<'_> {
     let cols = [
         "rev_a",
         "rev_b",
@@ -1305,33 +1275,32 @@ pub fn analyze_ab_table<'id, A: Allocator>(
         "bayes_factor_10",
         "verdict",
     ];
-    let mut columns = UnmanagedVec::with_capacity_in(alloc, cols.len());
+    let mut columns = CompactVec::with_capacity(cols.len());
     for c in cols {
-        columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+        columns.push(CompactString::from_str(c));
     }
 
     let n = samples.len();
-    let mut schedule = UnmanagedString::new();
-    let mut a_vals = UnmanagedVec::with_capacity_in(alloc, n);
-    let mut b_vals = UnmanagedVec::with_capacity_in(alloc, n);
-    let mut diffs = UnmanagedVec::with_capacity_in(alloc, n);
+    let mut schedule = CompactString::new();
+    let mut a_vals = CompactVec::with_capacity(n);
+    let mut b_vals = CompactVec::with_capacity(n);
+    let mut diffs = CompactVec::with_capacity(n);
     for (i, s) in samples.iter().enumerate() {
         if i > 0 {
-            schedule.push(alloc, ',');
+            schedule.push(',');
         }
-        push_i64(&mut schedule, alloc, s.pair_index as i64);
-        schedule.push_str(alloc, if s.order_ab { ":AB" } else { ":BA" });
+        push_i64(&mut schedule, s.pair_index as i64);
+        schedule.push_str(if s.order_ab { ":AB" } else { ":BA" });
         let a = finite_or(s.a_wall_ms, 0.0);
         let b = finite_or(s.b_wall_ms, 0.0);
-        a_vals.push(alloc, a);
-        b_vals.push(alloc, b);
-        diffs.push(alloc, b - a);
+        a_vals.push(a);
+        b_vals.push(b);
+        diffs.push(b - a);
     }
 
     let mean_a = mean_slice(a_vals.as_slice());
     let mean_b = mean_slice(b_vals.as_slice());
     let mean_shift = mean_slice(diffs.as_slice());
-    let hl = hodges_lehmann_in(diffs.as_slice(), alloc);
 
     let (bf10, ci_lo, ci_hi) = if n == 0 {
         (1.0, 0.0, 0.0)
@@ -1361,6 +1330,7 @@ pub fn analyze_ab_table<'id, A: Allocator>(
         }
     };
 
+    let hl = hodges_lehmann(diffs.as_mut_slice());
     let verdict = if bf10 >= 10.0 && hl > 0.0 {
         "CausalRegression"
     } else if bf10 >= 10.0 && hl < 0.0 {
@@ -1369,51 +1339,107 @@ pub fn analyze_ab_table<'id, A: Allocator>(
         "Inconclusive"
     };
 
-    a_vals.free(alloc);
-    b_vals.free(alloc);
-    diffs.free(alloc);
+    a_vals.free();
+    b_vals.free();
+    diffs.free();
 
-    let mut rows = UnmanagedVec::with_capacity_in(alloc, 1);
-    let mut row = UnmanagedVec::with_capacity_in(alloc, cols.len());
-    row.push(alloc, CellValue::Text(req.rev_a.clone_in(alloc)));
-    row.push(alloc, CellValue::Text(req.rev_b.clone_in(alloc)));
-    row.push(alloc, CellValue::Text(req.cmd.clone_in(alloc)));
-    row.push(alloc, CellValue::Int(n as i64));
-    row.push(alloc, CellValue::Text(schedule));
-    row.push(alloc, CellValue::Float(round2(mean_a)));
-    row.push(alloc, CellValue::Float(round2(mean_b)));
-    row.push(alloc, CellValue::Float(round2(mean_shift)));
-    row.push(alloc, CellValue::Float(round2(hl)));
-    row.push(alloc, CellValue::Float(round2(ci_lo)));
-    row.push(alloc, CellValue::Float(round2(ci_hi)));
-    row.push(alloc, CellValue::Float(round2(bf10)));
-    row.push(alloc, CellValue::Text(UnmanagedString::from_str_in(alloc, verdict)));
-    rows.push(alloc, row);
+    let mut rows = CompactVec::with_capacity(1);
+    let mut row = CompactVec::with_capacity(cols.len());
+    row.push(CellValue::Text(CompactString::from_str(req.rev_a.as_str())));
+    row.push(CellValue::Text(CompactString::from_str(req.rev_b.as_str())));
+    row.push(CellValue::Text(CompactString::from_str(req.cmd.as_str())));
+    row.push(CellValue::Int(n as i64));
+    row.push(CellValue::Text(schedule));
+    row.push(CellValue::Float(round2(mean_a)));
+    row.push(CellValue::Float(round2(mean_b)));
+    row.push(CellValue::Float(round2(mean_shift)));
+    row.push(CellValue::Float(round2(hl)));
+    row.push(CellValue::Float(round2(ci_lo)));
+    row.push(CellValue::Float(round2(ci_hi)));
+    row.push(CellValue::Float(round2(bf10)));
+    row.push(CellValue::Text(CompactString::from_str(verdict)));
+    rows.push(row);
 
     let mut tbl = TableValue::new(columns, rows);
-    tbl.push_plan_step("InterleavedAB(BF10+HodgesLehmann)", alloc);
+    tbl.push_plan_step("InterleavedAB(BF10+HodgesLehmann)");
     tbl
 }
 
-fn hodges_lehmann_in<'id, A: Allocator>(diffs: &[f64], alloc: &BrandedAlloc<'id, A>) -> f64 {
+fn hodges_lehmann(diffs: &mut [f64]) -> f64 {
     if diffs.is_empty() {
         return 0.0;
     }
-    let mut walsh = UnmanagedVec::with_capacity_in(alloc, diffs.len() * (diffs.len() + 1) / 2);
-    for (i, &di) in diffs.iter().enumerate() {
-        for &dj in &diffs[i..] {
-            walsh.push(alloc, 0.5 * (di + dj));
+    diffs.sort_unstable_by(f64::total_cmp);
+    let n = diffs.len() as u64;
+    let count = n * (n + 1) / 2;
+    let upper = walsh_at(diffs, count / 2);
+    if count % 2 == 1 {
+        upper
+    } else {
+        0.5 * (walsh_at(diffs, count / 2 - 1) + upper)
+    }
+}
+
+/// Select a zero-based rank without allocating the triangular matrix of Walsh averages.
+/// Ordered bit keys reproduce total_cmp, including the distinction between signed zeros.
+fn walsh_at(sorted: &[f64], rank: u64) -> f64 {
+    const SIGN: u64 = 1 << 63;
+    let decode = |key: u64| f64::from_bits(if key < SIGN { !key } else { key ^ SIGN });
+
+    // Subtracting two finite samples can overflow. Isolate opposite infinities,
+    // whose NaN average would break monotonicity in the negative-infinity rows.
+    let neg = sorted.partition_point(|&x| x == f64::NEG_INFINITY) as u64;
+    let pos = (sorted.len() - sorted.partition_point(|&x| x < f64::INFINITY)) as u64;
+    let neg_rows = neg * (2 * sorted.len() as u64 + 1 - neg) / 2;
+    let mut lo = 0_u64;
+    let mut hi = u64::MAX;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let pivot = decode(mid);
+        let mut count = 0_u64;
+        if f64::NEG_INFINITY.total_cmp(&pivot) != Ordering::Greater {
+            count += neg_rows - neg * pos;
+        }
+        if neg > 0 && pos > 0 {
+            let nan = 0.5 * (sorted[0] + sorted[sorted.len() - 1]);
+            if nan.total_cmp(&pivot) != Ordering::Greater {
+                count += neg * pos;
+            }
+        }
+
+        // As the row increases, the last qualifying column can only move left.
+        // Each probe visits at most n rows and decrements end at most n times.
+        let mut end = sorted.len();
+        for i in neg as usize..sorted.len() {
+            while end > i && (0.5 * (sorted[i] + sorted[end - 1])).total_cmp(&pivot).is_gt() {
+                end -= 1;
+            }
+            if end <= i {
+                break;
+            }
+            count += (end - i) as u64;
+        }
+        if count > rank {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
     }
-    walsh.as_mut_slice().sort_unstable_by(f64::total_cmp);
-    let mid = walsh.len() / 2;
-    let out = if walsh.len() % 2 == 1 {
-        walsh[mid]
-    } else {
-        0.5 * (walsh[mid - 1] + walsh[mid])
-    };
-    walsh.free(alloc);
-    out
+    decode(lo)
+}
+
+#[cfg(test)]
+#[test]
+fn walsh_ranks_match_sorted_pair_averages() {
+    let expected = [1.0, 1.5, 2.0, 5.5, 6.0, 10.0];
+    for (rank, &average) in expected.iter().enumerate() {
+        assert_eq!(walsh_at(&[1.0, 2.0, 10.0], rank as u64), average);
+    }
+    assert_eq!(hodges_lehmann(&mut []), 0.0);
+    assert_eq!(hodges_lehmann(&mut [10.0, 1.0, 2.0]), 3.75);
+    assert_eq!(hodges_lehmann(&mut [8.0, 0.0, 8.0, 0.0]), 4.0);
+    assert_eq!(hodges_lehmann(&mut [-5.0, 1.0]), -2.0);
+    assert_eq!(hodges_lehmann(&mut [-0.0]).to_bits(), (-0.0_f64).to_bits());
 }
 
 // ---------------------------------------------------------------------------
@@ -1562,11 +1588,11 @@ fn student_t_log_pdf(x: f64, nu: f64, mu: f64, scale: f64) -> f64 {
 // Parsing & Cell Helpers
 // ---------------------------------------------------------------------------
 
-fn cell_as_f64(cell: Option<&CellValue<'_>>) -> Option<f64> {
+fn cell_as_f64(cell: Option<&CellValue>) -> Option<f64> {
     match cell? {
         CellValue::Int(n) => Some(*n as f64),
         CellValue::Float(f) => Some(*f),
-        _ => None,
+        CellValue::Null | CellValue::Bool(_) | CellValue::Text(_) | CellValue::List(_) => None,
     }
 }
 
@@ -1581,12 +1607,11 @@ fn ident_eq_norm(a: &str, b: &str) -> bool {
     })
 }
 
-fn format_stratum_in<'id, A: Allocator>(
+fn format_stratum_in(
     warm_vs_cold: &str,
     cores: i64,
     cpu_load_milli: i64,
-    alloc: &BrandedAlloc<'id, A>,
-) -> UnmanagedString<'id> {
+) -> CompactString using alloc: Alloc<'_> {
     let bucket = if cpu_load_milli < 250 {
         "idle"
     } else if cpu_load_milli < 750 {
@@ -1594,26 +1619,24 @@ fn format_stratum_in<'id, A: Allocator>(
     } else {
         "heavy"
     };
-    let mut s = UnmanagedString::from_str_in(alloc, warm_vs_cold);
-    s.push_str(alloc, ":c");
-    push_i64(&mut s, alloc, cores);
-    s.push(alloc, ':');
-    s.push_str(alloc, bucket);
+    let mut s = CompactString::from_str(warm_vs_cold);
+    s.push_str(":c");
+    push_i64(&mut s, cores);
+    s.push(':');
+    s.push_str(bucket);
     s
 }
 
 fn map_str<'a, A: Allocator>(map: &'a blaze_data::Map<A>, key: &str) -> Option<&'a str> {
-    match map.get(key)? {
-        Value::Text(s) => Some(s.as_str()),
-        _ => None,
-    }
+    map.get(key)?.as_str()
 }
 
 fn map_f64<A: Allocator>(map: &blaze_data::Map<A>, key: &str) -> Option<f64> {
     match map.get(key)? {
         Value::Float(f) => Some(*f),
         Value::Int(n) => n.as_i64().map(|v| v as f64),
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)
+        | Value::List(_) | Value::Map(_) => None,
     }
 }
 
@@ -1621,7 +1644,8 @@ fn map_i64<A: Allocator>(map: &blaze_data::Map<A>, key: &str) -> Option<i64> {
     match map.get(key)? {
         Value::Int(n) => n.as_i64(),
         Value::Float(f) => Some(*f as i64),
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)
+        | Value::List(_) | Value::Map(_) => None,
     }
 }
 
@@ -1686,14 +1710,4 @@ fn parse_f64_plain(s: &str) -> Option<f64> {
     }
     let val = int_part + frac_part;
     Some(if neg { -val } else { val })
-}
-
-fn free_rows<'id, A: Allocator>(
-    mut rows: UnmanagedVec<'id, UnmanagedVec<'id, CellValue<'id>>>,
-    alloc: &BrandedAlloc<'id, A>,
-) {
-    while let Some(r) = rows.pop() {
-        r.free_elements_with(alloc);
-    }
-    rows.free(alloc);
 }

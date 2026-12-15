@@ -132,7 +132,7 @@ impl GpuTileConfig {
 }
 
 /// Number of input pointer slots, including holes in the slot numbering.
-pub(crate) fn count_live_inputs(graph: &ComputeGraph<'_>) -> usize {
+pub(crate) fn count_live_inputs(graph: &ComputeGraph) -> usize {
     let mut max_slot_plus_one = 0usize;
     for (idx, node) in graph.nodes().iter().enumerate() {
         if graph.is_dead(ComputeNodeId(crate::numeric::usize_low_u32(idx))) {
@@ -146,7 +146,7 @@ pub(crate) fn count_live_inputs(graph: &ComputeGraph<'_>) -> usize {
 }
 
 pub(crate) fn input_slot_of(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     id: ComputeNodeId,
 ) -> Result<usize, fmt::Error> {
     let ComputeOp::Input { slot, .. } = graph.node(id).ok_or(fmt::Error)?.op else {
@@ -155,7 +155,7 @@ pub(crate) fn input_slot_of(
     Ok(usize::from(slot))
 }
 
-pub(crate) fn primary_output_node<'a>(graph: &'a ComputeGraph<'_>) -> Option<&'a ComputeNode> {
+pub(crate) fn primary_output_node<'a>(graph: &'a ComputeGraph) -> Option<&'a ComputeNode> {
     let &[out_id] = graph.outputs() else {
         return None;
     };
@@ -165,7 +165,7 @@ pub(crate) fn primary_output_node<'a>(graph: &'a ComputeGraph<'_>) -> Option<&'a
 /// Direct emitters launch one kernel over a single output with runtime input operands.
 /// A graph with intermediate operands needs the structured lowering path.
 pub(crate) fn verify_direct_output<'g>(
-    graph: &'g ComputeGraph<'_>,
+    graph: &'g ComputeGraph,
 ) -> Result<&'g ComputeNode, fmt::Error> {
     graph.verify().map_err(|_| fmt::Error)?;
     let output = primary_output_node(graph).ok_or(fmt::Error)?;
@@ -278,7 +278,8 @@ impl ResolvedMsl41Mode {
     const fn in_ptr_type(self) -> &'static str {
         match self {
             Self::Fp8E4M3 => "uchar",
-            _ => self.in_msl_type(),
+            Self::Fp32Strict | Self::Fp32Relaxed | Self::Fp16 | Self::Bf16ToFp32
+            | Self::Int8ToInt32 => self.in_msl_type(),
         }
     }
 
@@ -391,14 +392,16 @@ const fn zero_sram_fa3_plan(
         {
             Some(ZeroSramFa3Plan { bq_sg: 16, bk: 64, nsg: 8, preload_q: false, peel_kb0: false })
         }
-        _ => None,
+        ResolvedMsl41Mode::Fp16 | ResolvedMsl41Mode::Fp32Relaxed | ResolvedMsl41Mode::Fp32Strict
+        | ResolvedMsl41Mode::Bf16ToFp32 | ResolvedMsl41Mode::Fp8E4M3
+        | ResolvedMsl41Mode::Int8ToInt32 => None,
     }
 }
 
 /// Returns `(threadgroups, threads_per_threadgroup)` matching the exact Metal kernel emitted by
 /// [`emit_compute_msl`] for `graph` and `schedule`.
 pub fn msl_dispatch_grid(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     schedule: Option<&SynthesizedSchedule>,
 ) -> ([usize; 3], [usize; 3]) {
     msl_dispatch_grid_for_target(
@@ -413,7 +416,7 @@ pub fn msl_dispatch_grid(
 /// Returns `(threadgroups, threads_per_threadgroup)` matching the exact Metal kernel emitted by
 /// [`emit_compute_msl_for_target`] for `graph`, `schedule`, `target`, `mode`, and multi-head `batch`.
 pub fn msl_dispatch_grid_for_target(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     schedule: Option<&SynthesizedSchedule>,
     target: MslTarget,
     mode: Msl41ElemMode,
@@ -451,7 +454,11 @@ pub fn msl_dispatch_grid_for_target(
                 }
                 return ([u32_to_usize(seq_len).div_ceil(32), batch.max(1), 1], [128, 1, 1]);
             }
-            _ => {}
+            ComputeOp::Input { .. } | ComputeOp::Map { .. } | ComputeOp::Reduce { .. }
+            | ComputeOp::Softmax { .. } | ComputeOp::FusedMapReduce { .. }
+            | ComputeOp::Worklist { .. } | ComputeOp::Fft2d { .. }
+            | ComputeOp::Stencil2d { .. } | ComputeOp::FusedMapStencil { .. }
+            | ComputeOp::MatMul { .. } | ComputeOp::FusedFlashAttention { .. } => {}
         }
     }
 
@@ -511,7 +518,7 @@ pub fn msl_dispatch_grid_for_target(
 /// [`ComputeOp::MatMul`], register-resident Q + `simd_sum` cooperative [`ComputeOp::FusedFlashAttention`],
 /// and fused [`ComputeOp::FusedMapReduce`]).
 pub fn emit_compute_msl<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
     out: &mut W,
@@ -530,7 +537,7 @@ pub fn emit_compute_msl<W: Write>(
 /// portable MSL 2.4 ([`MslTarget::Msl24Simdgroup`]) or Apple Silicon Metal 4.1 Neural Accelerators
 /// ([`MslTarget::Msl41NeuralAccelerator`]).
 pub fn emit_compute_msl_for_target<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
     target: MslTarget,
@@ -582,7 +589,11 @@ pub fn emit_compute_msl_for_target<W: Write>(
                     out,
                 );
             }
-            _ => {}
+            ComputeOp::Input { .. } | ComputeOp::Map { .. } | ComputeOp::Reduce { .. }
+            | ComputeOp::Softmax { .. } | ComputeOp::FusedMapReduce { .. }
+            | ComputeOp::Worklist { .. } | ComputeOp::Fft2d { .. }
+            | ComputeOp::Stencil2d { .. } | ComputeOp::FusedMapStencil { .. }
+            | ComputeOp::MatMul { .. } | ComputeOp::FusedFlashAttention { .. } => {}
         }
     }
 
@@ -590,7 +601,7 @@ pub fn emit_compute_msl_for_target<W: Write>(
 }
 
 fn emit_compute_msl41_matmul<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     out_node: &ComputeNode,
     name: &str,
     mode: ResolvedMsl41Mode,
@@ -698,7 +709,7 @@ fn emit_compute_msl41_matmul<W: Write>(
 }
 
 fn emit_compute_msl41_zero_sram_flash_attention<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     out_node: &ComputeNode,
     name: &str,
     mode: ResolvedMsl41Mode,
@@ -1105,7 +1116,7 @@ fn emit_compute_msl41_zero_sram_flash_attention<W: Write>(
 }
 
 fn emit_compute_msl41_flash_attention<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     out_node: &ComputeNode,
     name: &str,
     mode: ResolvedMsl41Mode,
@@ -1508,7 +1519,7 @@ fn emit_compute_msl41_flash_attention<W: Write>(
 }
 
 fn emit_compute_msl24<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     out_node: &ComputeNode,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
@@ -2666,7 +2677,7 @@ fn emit_msl_monoid_update<W: Write>(
 /// constants with `var<workgroup>` shared-memory staging, and specialized `@compute` kernels for
 /// [`ComputeOp::FusedFlashAttention`], [`ComputeOp::FusedMapReduce`], and [`ComputeOp::MatMul`].
 pub fn emit_compute_wgsl<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
     out: &mut W,
@@ -3648,7 +3659,7 @@ impl LoopletWorkStack {
 /// [`LoopletProgram`] (all 8 primitives: `Lookup`, `Run`, `Spike`, `Switch`, `Thunk`, `Sequence`,
 /// `Stepper`, `Jumper`, plus sparse two-pointer co-iteration intersection with galloping seek).
 pub fn emit_looplet_msl<W: Write>(
-    program: &LoopletProgram<'_>,
+    program: &LoopletProgram,
     name: &str,
     out: &mut W,
 ) -> EmitResult {
@@ -3681,7 +3692,7 @@ pub fn emit_looplet_msl<W: Write>(
 }
 
 fn emit_msl_looplet_iter<W: Write>(
-    program: &LoopletProgram<'_>,
+    program: &LoopletProgram,
     root_id: LoopletId,
     out: &mut W,
 ) -> EmitResult {
@@ -3876,8 +3887,8 @@ fn emit_msl_looplet_iter<W: Write>(
                         if let (Some(ln), Some(rn)) =
                             (program.node(lhs), rhs.and_then(|r| program.node(r)))
                         {
-                            match (ln.kind, rn.kind) {
-                                (
+                            if expr_op == ElemOp::Mul
+                                && let (
                                     LoopletKind::Stepper {
                                         idx_slot: a_idx,
                                         val_slot: a_val,
@@ -3906,60 +3917,59 @@ fn emit_msl_looplet_iter<W: Write>(
                                         nnz: b_nnz,
                                         stride_hint: b_stride,
                                     },
-                                ) if expr_op == ElemOp::Mul => {
-                                    let gallop = b_stride.max(1);
-                                    out.write_str(
-                                        "    // Looplet::Thunk sparse co-iteration intersection (",
-                                    )?;
-                                    out.write_str(ln.kind.kind_name())?;
-                                    out.write_str(" x ")?;
-                                    out.write_str(rn.kind.kind_name())?;
-                                    out.write_str(") [")?;
-                                    put_u32(out, node.lo)?;
-                                    out.write_str("..")?;
-                                    put_u32(out, node.hi)?;
-                                    out.write_str(
-                                        ")\n    if (idx == 0u) {\n        const device uint* ca_ptr = reinterpret_cast<const device uint*>(root->in",
-                                    )?;
-                                    put_u16(out, a_idx)?;
-                                    out.write_str(
-                                        ");\n        const device uint* cb_ptr = reinterpret_cast<const device uint*>(root->in",
-                                    )?;
-                                    put_u16(out, b_idx)?;
-                                    out.write_str(");\n        uint pa = ")?;
-                                    put_u32(out, a_pos)?;
-                                    out.write_str("u, pb = ")?;
-                                    put_u32(out, b_pos)?;
-                                    out.write_str("u;\n        while (pa < ")?;
-                                    put_u32(out, a_nnz)?;
-                                    out.write_str("u && pb < ")?;
-                                    put_u32(out, b_nnz)?;
-                                    out.write_str(
-                                        "u) {\n            uint ca = ca_ptr[pa];\n            uint cb = cb_ptr[pb];\n            if (ca == cb) {\n                if (ca >= ",
-                                    )?;
-                                    put_u32(out, node.lo)?;
-                                    out.write_str("u && ca < ")?;
-                                    put_u32(out, node.hi)?;
-                                    out.write_str("u) { root->out0[ca] = root->in")?;
-                                    put_u16(out, a_val)?;
-                                    out.write_str("[pa] * root->in")?;
-                                    put_u16(out, b_val)?;
-                                    out.write_str(
-                                        "[pb]; }\n                ++pa; ++pb;\n            } else if (ca < cb) {\n                ++pa;\n            } else {\n                if (pb + ",
-                                    )?;
-                                    put_u32(out, gallop)?;
-                                    out.write_str("u < ")?;
-                                    put_u32(out, b_nnz)?;
-                                    out.write_str("u && cb_ptr[pb + ")?;
-                                    put_u32(out, gallop)?;
-                                    out.write_str("u] < ca) { pb += ")?;
-                                    put_u32(out, gallop)?;
-                                    out.write_str(
-                                        "u; } else { ++pb; }\n            }\n        }\n    }\n",
-                                    )?;
-                                    continue;
-                                }
-                                _ => {}
+                                ) = (ln.kind, rn.kind)
+                            {
+                                let gallop = b_stride.max(1);
+                                out.write_str(
+                                    "    // Looplet::Thunk sparse co-iteration intersection (",
+                                )?;
+                                out.write_str(ln.kind.kind_name())?;
+                                out.write_str(" x ")?;
+                                out.write_str(rn.kind.kind_name())?;
+                                out.write_str(") [")?;
+                                put_u32(out, node.lo)?;
+                                out.write_str("..")?;
+                                put_u32(out, node.hi)?;
+                                out.write_str(
+                                    ")\n    if (idx == 0u) {\n        const device uint* ca_ptr = reinterpret_cast<const device uint*>(root->in",
+                                )?;
+                                put_u16(out, a_idx)?;
+                                out.write_str(
+                                    ");\n        const device uint* cb_ptr = reinterpret_cast<const device uint*>(root->in",
+                                )?;
+                                put_u16(out, b_idx)?;
+                                out.write_str(");\n        uint pa = ")?;
+                                put_u32(out, a_pos)?;
+                                out.write_str("u, pb = ")?;
+                                put_u32(out, b_pos)?;
+                                out.write_str("u;\n        while (pa < ")?;
+                                put_u32(out, a_nnz)?;
+                                out.write_str("u && pb < ")?;
+                                put_u32(out, b_nnz)?;
+                                out.write_str(
+                                    "u) {\n            uint ca = ca_ptr[pa];\n            uint cb = cb_ptr[pb];\n            if (ca == cb) {\n                if (ca >= ",
+                                )?;
+                                put_u32(out, node.lo)?;
+                                out.write_str("u && ca < ")?;
+                                put_u32(out, node.hi)?;
+                                out.write_str("u) { root->out0[ca] = root->in")?;
+                                put_u16(out, a_val)?;
+                                out.write_str("[pa] * root->in")?;
+                                put_u16(out, b_val)?;
+                                out.write_str(
+                                    "[pb]; }\n                ++pa; ++pb;\n            } else if (ca < cb) {\n                ++pa;\n            } else {\n                if (pb + ",
+                                )?;
+                                put_u32(out, gallop)?;
+                                out.write_str("u < ")?;
+                                put_u32(out, b_nnz)?;
+                                out.write_str("u && cb_ptr[pb + ")?;
+                                put_u32(out, gallop)?;
+                                out.write_str("u] < ca) { pb += ")?;
+                                put_u32(out, gallop)?;
+                                out.write_str(
+                                    "u; } else { ++pb; }\n            }\n        }\n    }\n",
+                                )?;
+                                continue;
                             }
                         }
                         // Inline fused dense/run thunk expression.
@@ -3990,7 +4000,7 @@ fn emit_msl_looplet_iter<W: Write>(
 }
 
 fn emit_msl_looplet_scalar_expr<W: Write>(
-    program: &LoopletProgram<'_>,
+    program: &LoopletProgram,
     id: LoopletId,
     out: &mut W,
 ) -> EmitResult {
@@ -4008,14 +4018,16 @@ fn emit_msl_looplet_scalar_expr<W: Write>(
             put_u32(out, stride)?;
             out.write_str("u]")
         }
-        _ => out.write_str("root->out0[idx]"),
+        LoopletKind::Spike { .. } | LoopletKind::Switch { .. }
+        | LoopletKind::Thunk { .. } | LoopletKind::Sequence { .. }
+        | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => out.write_str("root->out0[idx]"),
     }
 }
 
 /// Emits a zero-alloc WebGPU Shading Language (WGSL) compute shader lowering a Finch
 /// [`LoopletProgram`] (all 8 primitives + sparse co-iteration intersection).
 pub fn emit_looplet_wgsl<W: Write>(
-    program: &LoopletProgram<'_>,
+    program: &LoopletProgram,
     name: &str,
     out: &mut W,
 ) -> EmitResult {
@@ -4056,7 +4068,7 @@ pub fn emit_looplet_wgsl<W: Write>(
 }
 
 fn emit_wgsl_looplet_iter<W: Write>(
-    program: &LoopletProgram<'_>,
+    program: &LoopletProgram,
     root_id: LoopletId,
     out: &mut W,
 ) -> EmitResult {
@@ -4249,8 +4261,8 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         if let (Some(ln), Some(rn)) =
                             (program.node(lhs), rhs.and_then(|r| program.node(r)))
                         {
-                            match (ln.kind, rn.kind) {
-                                (
+                            if expr_op == ElemOp::Mul
+                                && let (
                                     LoopletKind::Stepper {
                                         idx_slot: a_idx,
                                         val_slot: a_val,
@@ -4279,62 +4291,61 @@ fn emit_wgsl_looplet_iter<W: Write>(
                                         nnz: b_nnz,
                                         stride_hint: b_stride,
                                     },
-                                ) if expr_op == ElemOp::Mul => {
-                                    let gallop = b_stride.max(1);
-                                    out.write_str(
-                                        "    // Looplet::Thunk sparse co-iteration intersection (",
-                                    )?;
-                                    out.write_str(ln.kind.kind_name())?;
-                                    out.write_str(" x ")?;
-                                    out.write_str(rn.kind.kind_name())?;
-                                    out.write_str(") [")?;
-                                    put_u32(out, node.lo)?;
-                                    out.write_str("..")?;
-                                    put_u32(out, node.hi)?;
-                                    out.write_str(
-                                        ")\n    if (idx == 0u) {\n        var pa: u32 = ",
-                                    )?;
-                                    put_u32(out, a_pos)?;
-                                    out.write_str("u;\n        var pb: u32 = ")?;
-                                    put_u32(out, b_pos)?;
-                                    out.write_str("u;\n        while (pa < ")?;
-                                    put_u32(out, a_nnz)?;
-                                    out.write_str("u && pb < ")?;
-                                    put_u32(out, b_nnz)?;
-                                    out.write_str(
-                                        "u) {\n            let ca: u32 = bitcast<u32>(in",
-                                    )?;
-                                    put_u16(out, a_idx)?;
-                                    out.write_str(
-                                        "[pa]);\n            let cb: u32 = bitcast<u32>(in",
-                                    )?;
-                                    put_u16(out, b_idx)?;
-                                    out.write_str(
-                                        "[pb]);\n            if (ca == cb) {\n                if (ca >= ",
-                                    )?;
-                                    put_u32(out, node.lo)?;
-                                    out.write_str("u && ca < ")?;
-                                    put_u32(out, node.hi)?;
-                                    out.write_str("u) { out0[ca] = in")?;
-                                    put_u16(out, a_val)?;
-                                    out.write_str("[pa] * in")?;
-                                    put_u16(out, b_val)?;
-                                    out.write_str(
-                                        "[pb]; }\n                pa = pa + 1u; pb = pb + 1u;\n            } else if (ca < cb) {\n                pa = pa + 1u;\n            } else {\n                if (pb + ",
-                                    )?;
-                                    put_u32(out, gallop)?;
-                                    out.write_str("u < ")?;
-                                    put_u32(out, b_nnz)?;
-                                    out.write_str("u && bitcast<u32>(in")?;
-                                    put_u16(out, b_idx)?;
-                                    out.write_str("[pb + ")?;
-                                    put_u32(out, gallop)?;
-                                    out.write_str("u]) < ca) { pb = pb + ")?;
-                                    put_u32(out, gallop)?;
-                                    out.write_str("u; } else { pb = pb + 1u; }\n            }\n        }\n    }\n")?;
-                                    continue;
-                                }
-                                _ => {}
+                                ) = (ln.kind, rn.kind)
+                            {
+                                let gallop = b_stride.max(1);
+                                out.write_str(
+                                    "    // Looplet::Thunk sparse co-iteration intersection (",
+                                )?;
+                                out.write_str(ln.kind.kind_name())?;
+                                out.write_str(" x ")?;
+                                out.write_str(rn.kind.kind_name())?;
+                                out.write_str(") [")?;
+                                put_u32(out, node.lo)?;
+                                out.write_str("..")?;
+                                put_u32(out, node.hi)?;
+                                out.write_str(
+                                    ")\n    if (idx == 0u) {\n        var pa: u32 = ",
+                                )?;
+                                put_u32(out, a_pos)?;
+                                out.write_str("u;\n        var pb: u32 = ")?;
+                                put_u32(out, b_pos)?;
+                                out.write_str("u;\n        while (pa < ")?;
+                                put_u32(out, a_nnz)?;
+                                out.write_str("u && pb < ")?;
+                                put_u32(out, b_nnz)?;
+                                out.write_str(
+                                    "u) {\n            let ca: u32 = bitcast<u32>(in",
+                                )?;
+                                put_u16(out, a_idx)?;
+                                out.write_str(
+                                    "[pa]);\n            let cb: u32 = bitcast<u32>(in",
+                                )?;
+                                put_u16(out, b_idx)?;
+                                out.write_str(
+                                    "[pb]);\n            if (ca == cb) {\n                if (ca >= ",
+                                )?;
+                                put_u32(out, node.lo)?;
+                                out.write_str("u && ca < ")?;
+                                put_u32(out, node.hi)?;
+                                out.write_str("u) { out0[ca] = in")?;
+                                put_u16(out, a_val)?;
+                                out.write_str("[pa] * in")?;
+                                put_u16(out, b_val)?;
+                                out.write_str(
+                                    "[pb]; }\n                pa = pa + 1u; pb = pb + 1u;\n            } else if (ca < cb) {\n                pa = pa + 1u;\n            } else {\n                if (pb + ",
+                                )?;
+                                put_u32(out, gallop)?;
+                                out.write_str("u < ")?;
+                                put_u32(out, b_nnz)?;
+                                out.write_str("u && bitcast<u32>(in")?;
+                                put_u16(out, b_idx)?;
+                                out.write_str("[pb + ")?;
+                                put_u32(out, gallop)?;
+                                out.write_str("u]) < ca) { pb = pb + ")?;
+                                put_u32(out, gallop)?;
+                                out.write_str("u; } else { pb = pb + 1u; }\n            }\n        }\n    }\n")?;
+                                continue;
                             }
                         }
                         out.write_str("    // Looplet::Thunk (")?;
@@ -4364,7 +4375,7 @@ fn emit_wgsl_looplet_iter<W: Write>(
 }
 
 fn emit_wgsl_looplet_scalar_expr<W: Write>(
-    program: &LoopletProgram<'_>,
+    program: &LoopletProgram,
     id: LoopletId,
     out: &mut W,
 ) -> EmitResult {
@@ -4382,6 +4393,8 @@ fn emit_wgsl_looplet_scalar_expr<W: Write>(
             put_u32(out, stride)?;
             out.write_str("u]")
         }
-        _ => out.write_str("out0[idx]"),
+        LoopletKind::Spike { .. } | LoopletKind::Switch { .. }
+        | LoopletKind::Thunk { .. } | LoopletKind::Sequence { .. }
+        | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => out.write_str("out0[idx]"),
     }
 }

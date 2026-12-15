@@ -19,7 +19,8 @@ use blaze_git_meta::{
     AvatarCacheStatus, AvatarIndexRow, AvatarSource, avatar_cache_key_in, format_avatar_index_in,
     parse_avatar_index_in, parse_dir_commits_in, parse_github_remote, resolve_avatar_source,
 };
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{Alloc, IntoIn, cap};
+use blaze_sh::Scoped;
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_LOG_WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -134,20 +135,20 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
     };
     let _ = fs::create_dir_all(&dir);
     let alloc = Alloc::global();
-    let mut rows: AVec<'_, AvatarIndexRow<'_>> = blaze_own::Vec::new_in(alloc);
-    let mut keys: Vec<&String> = index.keys().collect();
-    keys.sort();
-    for k in keys {
-        if let Some(v) = index.get(k) {
+    let encoded = with alloc = alloc {
+        // The git-meta wire rows own allocator-bound strings and have ordinary drop.
+        let mut rows = Scoped::new(cap::Vec::with_capacity(index.len()), alloc);
+        for (k, v) in index {
             rows.push(AvatarIndexRow {
-                email_key: AString::from_str_in(k, alloc),
+                email_key: k.as_str().into_in(alloc),
                 fetched_secs: v.fetched_secs,
-                github_login: AString::from_str_in(&v.github_login, alloc),
+                github_login: v.github_login.as_str().into_in(alloc),
                 status: v.status,
             });
         }
-    }
-    let encoded = format_avatar_index_in(rows.as_slice(), alloc);
+        rows.as_mut_slice().sort_unstable_by(|a, b| a.email_key.as_str().cmp(b.email_key.as_str()));
+        format_avatar_index_in(rows.as_slice(), alloc)
+    };
     let tmp = dir.join("index.tsv.tmp");
     if fs::write(&tmp, encoded.as_str()).is_ok() {
         let _ = fs::rename(&tmp, dir.join("index.tsv"));

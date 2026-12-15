@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blaze_own::Alloc;
+use blaze_own::cap::String as CapString;
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_sh::{Record, Table, Value};
 use blaze_term_api::{
     EntityId, EntityKind, EntityMeta, MAX_MESSAGE_BYTES, PUA_END, PUA_START, ServerMeta,
@@ -65,7 +66,7 @@ pub enum SymbolSourceSnapshot {
 }
 
 impl SymbolSnapshot {
-    fn from_record(rec: &SymbolRecord<'_>) -> Self {
+    fn from_record(rec: &SymbolRecord) -> Self {
         let (monochrome, source) = match &rec.source {
             SymbolSource::Svg { markup, monochrome } => (
                 *monochrome,
@@ -121,7 +122,7 @@ pub struct EntitySnapshot {
 }
 
 impl EntitySnapshot {
-    fn from_meta(meta: &EntityMeta<'_>) -> Self {
+    fn from_meta(meta: &EntityMeta) -> Self {
         Self {
             kind: meta.id.kind,
             id: meta.id.id.as_str().to_owned(),
@@ -279,9 +280,10 @@ impl TermServer {
             Ok(bytes) if !bytes.is_empty() => match TermRegistry::decode_snapshot(&bytes, alloc) {
                 Ok(reg) => reg,
                 Err(e) => {
+                    let error = LinearGuard::new(e, |e| e.drop_with(alloc));
                     eprintln!(
-                        "blaze-shell: term-store {} failed to load ({e}); starting empty",
-                        store_path.display()
+                        "blaze-shell: term-store {} failed to load ({}); starting empty",
+                        store_path.display(), &*error
                     );
                     TermRegistry::new_in(alloc)
                 }
@@ -360,12 +362,13 @@ impl TermServer {
             let (value, mutated) = apply(reg)?;
             let bytes = mutated.then(|| {
                 self.revision.store(reg.revision(), Ordering::Release);
-                reg.encode_snapshot(Alloc::global()).as_str().as_bytes().to_vec()
+                let alloc = reg.allocator();
+                LinearGuard::new(reg.encode_snapshot(alloc), move |s| s.drop_with(alloc))
             });
             (value, bytes)
         };
         if let Some(bytes) = bytes {
-            self.persist_atomic(&bytes);
+            self.persist_atomic(bytes.as_str().as_bytes());
         }
         Ok(value)
     }
@@ -373,7 +376,9 @@ impl TermServer {
     /// Execute one JSON-RPC request against the live registry, persisting atomically on mutation.
     pub fn handle_json(&self, raw: &[u8]) -> String {
         self.update_registry(|reg| {
-            let (resp, mutated) = reg.apply_json(raw, self.server_meta(), Alloc::global());
+            let alloc = reg.allocator();
+            let (resp, mutated) = reg.apply_json(raw, self.server_meta(), alloc);
+            let resp = LinearGuard::new(resp, |s| s.drop_with(alloc));
             Ok((resp.as_str().to_owned(), mutated))
         })
         .unwrap_or_else(|_| {
@@ -385,8 +390,10 @@ impl TermServer {
     /// Returns `(mutated, optional_osc_reply_bytes)`.
     pub fn handle_osc_7770(&self, payload: &[u8]) -> (bool, Option<String>) {
         self.update_registry(|reg| {
-            let outcome = reg.apply_osc_7770(payload, self.server_meta(), Alloc::global());
-            let reply = outcome.reply_osc.map(|s| s.as_str().to_owned());
+            let alloc = reg.allocator();
+            let outcome = reg.apply_osc_7770(payload, self.server_meta(), alloc);
+            let outcome = LinearGuard::new(outcome, |o| o.drop_with(alloc));
+            let reply = outcome.reply_osc.as_ref().map(|s| s.as_str().to_owned());
             Ok(((outcome.mutated, reply), outcome.mutated))
         })
         .unwrap_or((false, None))
@@ -534,13 +541,15 @@ impl TermServer {
         name: &str,
         requested_cp: Option<u32>,
         width_cells: u8,
-        source: SymbolSource<'static>,
-    ) -> Result<SymbolSnapshot, String> {
+        #[blaze::consumes] source: SymbolSource,
+    ) -> Result<SymbolSnapshot, String> using alloc: Alloc<'_> {
+        // The lock can fail before update_registry invokes its callback.
+        let source = LinearGuard::new(source, |s| s.drop_with(alloc));
         self.update_registry(|reg| {
-            let rec = reg
-                .register_symbol(name, requested_cp, width_cells, source)
-                .map_err(|e| e.to_string())?;
-            Ok((SymbolSnapshot::from_record(rec), true))
+            match reg.register_symbol(name, requested_cp, width_cells, LinearGuard::dismiss(source)) {
+                Ok(rec) => Ok((SymbolSnapshot::from_record(rec), true)),
+                Err(e) => Err(LinearGuard::new(e, |e| e.drop_with(alloc)).to_string()),
+            }
         })
     }
 
@@ -551,10 +560,16 @@ impl TermServer {
         })
     }
 
-    pub fn bind_entity(&self, meta: EntityMeta<'static>) -> Result<EntitySnapshot, String> {
+    pub fn bind_entity(
+        &self,
+        #[blaze::consumes] meta: EntityMeta,
+    ) -> Result<EntitySnapshot, String> using alloc: Alloc<'_> {
+        let meta = LinearGuard::new(meta, |m| m.drop_with(alloc));
         self.update_registry(|reg| {
-            let bound = reg.bind_entity(meta).map_err(|e| e.to_string())?;
-            Ok((EntitySnapshot::from_meta(bound), true))
+            match reg.bind_entity(LinearGuard::dismiss(meta)) {
+                Ok(bound) => Ok((EntitySnapshot::from_meta(bound), true)),
+                Err(e) => Err(LinearGuard::new(e, |e| e.drop_with(alloc)).to_string()),
+            }
         })
     }
 
@@ -727,6 +742,14 @@ fn str_val(s: &str) -> Value<'static> {
     Value::string(s, Alloc::global())
 }
 
+fn color_val(color: Option<[u8; 4]>) -> Value<'static> {
+    let Some(rgba) = color else { return str_val("") };
+    let alloc = Alloc::global();
+    let hex = with alloc = alloc { format_hex_color(rgba) };
+    let hex = LinearGuard::new(hex, |s| s.drop_with(alloc));
+    str_val(hex.as_str())
+}
+
 fn make_record(fields: &[(&str, Value<'static>)]) -> Value<'static> {
     let alloc = Alloc::global();
     let mut rec = Record::new(alloc);
@@ -834,9 +857,15 @@ pub fn exec_term_command(
              term list [file|host|repo|branch|process|custom]\n\
              term emit <symbol_name>",
         )),
-        "symbol" | "sym" => exec_symbol_subcommand(server, cwd, args.get(1..).unwrap_or(&[])),
-        "bind" | "tag" => exec_bind_subcommand(server, cwd, &args[1..], true),
-        "unbind" | "untag" => exec_bind_subcommand(server, cwd, &args[1..], false),
+        "symbol" | "sym" => with alloc = Alloc::global() {
+            exec_symbol_subcommand(server, cwd, &args[1..])
+        },
+        "bind" | "tag" => with alloc = Alloc::global() {
+            exec_bind_subcommand(server, cwd, &args[1..], true)
+        },
+        "unbind" | "untag" => with alloc = Alloc::global() {
+            exec_bind_subcommand(server, cwd, &args[1..], false)
+        },
         "list" | "entities" => {
             let filter = match args.get(1).map(String::as_str) {
                 Some(k) => Some(
@@ -852,17 +881,13 @@ pub fn exec_term_command(
                 alloc,
             );
             for e in ents {
-                let col_s = e
-                    .color
-                    .map(|c| format_hex_color(c, alloc).as_str().to_owned())
-                    .unwrap_or_default();
                 tbl.push_row_values(&[
                     str_val(e.kind.as_str()),
                     str_val(&e.id),
                     str_val(e.symbol.as_deref().unwrap_or("")),
                     str_val(e.display_name.as_deref().unwrap_or("")),
                     str_val(e.badge.as_deref().unwrap_or("")),
-                    str_val(&col_s),
+                    color_val(e.color),
                     str_val(e.hint_path.as_deref().unwrap_or("")),
                 ]);
             }
@@ -893,15 +918,14 @@ fn exec_symbol_subcommand(
     server: &TermServer,
     cwd: &str,
     args: &[String],
-) -> Result<Value<'static>, String> {
+) -> Result<Value<'static>, String> using alloc: Alloc<'_> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     match sub {
         "list" | "ls" => {
             let syms = server.list_symbols();
-            let alloc = Alloc::global();
             let mut tbl = Table::from_col_names(
                 &["preview", "name", "codepoint", "kind", "width", "rev"],
-                alloc,
+                Alloc::global(),
             );
             for s in syms {
                 let ch = char::from_u32(s.codepoint).unwrap_or('?');
@@ -1009,10 +1033,9 @@ fn exec_symbol_subcommand(
                 i += 1;
             }
 
-            let alloc = Alloc::global();
             let source = if let Some(markup) = svg_markup {
                 SymbolSource::Svg {
-                    markup: blaze_own::String::from_str_in(&markup, alloc),
+                    markup: CapString::from_str(&markup),
                     monochrome,
                 }
             } else if font_file.is_some() || font_name.is_some() {
@@ -1022,12 +1045,12 @@ fn exec_symbol_subcommand(
                     let p = resolve_cli_path(cwd, &ff);
                     let bytes =
                         fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?;
-                    Some(blaze_own::String::from_str_in(&encode_b64(&bytes), alloc))
+                    Some(CapString::from_str(&encode_b64(&bytes)))
                 } else {
                     None
                 };
                 SymbolSource::FontGlyph {
-                    font_name: font_name.map(|n| blaze_own::String::from_str_in(&n, alloc)),
+                    font_name: font_name.map(|n| CapString::from_str(&n)),
                     font_data_b64,
                     codepoint: cp,
                     tint,
@@ -1037,10 +1060,10 @@ fn exec_symbol_subcommand(
                 let bytes =
                     fs::read(&p).map_err(|e| format!("failed reading {}: {e}", p.display()))?;
                 SymbolSource::Png {
-                    data_b64: blaze_own::String::from_str_in(&encode_b64(&bytes), alloc),
+                    data_b64: CapString::from_str(&encode_b64(&bytes)),
                 }
             } else if let Some(t) = text {
-                SymbolSource::Text { text: blaze_own::String::from_str_in(&t, alloc) }
+                SymbolSource::Text { text: CapString::from_str(&t) }
             } else {
                 return Err(
                     "specify one of --svg, --svg-file, --font, --font-name, --png, or --text"
@@ -1069,7 +1092,7 @@ fn exec_bind_subcommand(
     cwd: &str,
     args: &[String],
     bind: bool,
-) -> Result<Value<'static>, String> {
+) -> Result<Value<'static>, String> using alloc: Alloc<'_> {
     if args.is_empty() {
         if !bind {
             return Err("usage: term unbind <path> | term unbind --kind <kind> --id <id>".to_owned());
@@ -1137,9 +1160,8 @@ fn exec_bind_subcommand(
         i += 1;
     }
 
-    let alloc = Alloc::global();
     let entity_id = if let (Some(k), Some(id)) = (kind, explicit_id) {
-        EntityId::new(k, &id, alloc)
+        EntityId::new(k, &id)
     } else if let Some(raw_p) = path_arg {
         let p = resolve_cli_path(cwd, &raw_p);
         let (dev, ino) = stat_file_dev_ino(&p)
@@ -1147,12 +1169,13 @@ fn exec_bind_subcommand(
         if bind && hint_path.is_none() {
             hint_path = Some(p.to_string_lossy().into_owned());
         }
-        EntityId::file(dev, ino, alloc)
+        EntityId::file(dev, ino)
     } else {
         return Err("provide a filesystem <path> or both --kind and --id".to_owned());
     };
 
     if !bind {
+        let entity_id = LinearGuard::new(entity_id, |id| id.drop_with(alloc));
         let id = entity_id.id.as_str();
         let removed = server.unbind_entity(entity_id.kind, id)?;
         return Ok(make_record(&[
@@ -1162,25 +1185,21 @@ fn exec_bind_subcommand(
         ]));
     }
 
-    let mut meta = EntityMeta::new(entity_id, alloc);
-    meta.symbol = symbol.map(|s| blaze_own::String::from_str_in(&s, alloc));
-    meta.display_name = display_name.map(|s| blaze_own::String::from_str_in(&s, alloc));
-    meta.badge = badge.map(|s| blaze_own::String::from_str_in(&s, alloc));
+    let mut meta = LinearGuard::new(EntityMeta::new(entity_id), |m| m.drop_with(alloc));
+    replace_linear(&mut meta.symbol, symbol.as_deref().map(|s| CapString::from_str(s))).drop_with(alloc);
+    replace_linear(&mut meta.display_name, display_name.as_deref().map(|s| CapString::from_str(s))).drop_with(alloc);
+    replace_linear(&mut meta.badge, badge.as_deref().map(|s| CapString::from_str(s))).drop_with(alloc);
     meta.color = color;
-    meta.hint_path = hint_path.map(|s| blaze_own::String::from_str_in(&s, alloc));
+    replace_linear(&mut meta.hint_path, hint_path.as_deref().map(|s| CapString::from_str(s))).drop_with(alloc);
 
-    let bound = server.bind_entity(meta)?;
-    let col_s = bound
-        .color
-        .map(|c| format_hex_color(c, alloc).as_str().to_owned())
-        .unwrap_or_default();
+    let bound = server.bind_entity(LinearGuard::dismiss(meta))?;
     Ok(make_record(&[
         ("kind", str_val(bound.kind.as_str())),
         ("id", str_val(&bound.id)),
         ("symbol", str_val(bound.symbol.as_deref().unwrap_or(""))),
         ("display_name", str_val(bound.display_name.as_deref().unwrap_or(""))),
         ("badge", str_val(bound.badge.as_deref().unwrap_or(""))),
-        ("color", str_val(&col_s)),
+        ("color", color_val(bound.color)),
         ("hint_path", str_val(bound.hint_path.as_deref().unwrap_or(""))),
         ("revision", Value::Int(bound.revision as i64)),
     ]))

@@ -180,7 +180,7 @@ fn emit_root_pointer_preamble<W: Write>(out: &mut W, num_inputs: usize) -> fmt::
 /// memory staging, warp butterfly shuffle reductions (`shfl.sync.bfly.b32`), and strict
 /// [`NumericPolicy`] rounding semantics.
 pub fn emit_compute_ptx<W: Write>(
-    graph: &ComputeGraph<'_>,
+    graph: &ComputeGraph,
     schedule: Option<&SynthesizedSchedule>,
     name: &str,
     opts: ComputePtxOpts,

@@ -518,49 +518,52 @@ impl<'a> VariantsView<'a> {
         if self.enums.is_empty() {
             return Ok(());
         }
-        for (range, site) in self.sites_of(base, len, holes) {
-            if !self.may_match(site.value) {
-                continue;
+        with alloc = out.allocator() {
+            let out = out.columns_mut();
+            for (range, site) in self.sites_of(base, len, holes) {
+                if !self.may_match(site.value) {
+                    continue;
+                }
+                let range = place(range);
+                let mut matching = self.enums.iter().filter(|e| e.count == site.value);
+                let Some(first) = matching.next() else { continue };
+                let many = matching.next().is_some();
+                // Two enums of the count: which one it counts is for a person, so no reason applies
+                // and no fix is made.
+                let reason = if many {
+                    FIXED
+                } else if first.in_block || first.module != site.module {
+                    ELSEWHERE
+                } else if first.generic {
+                    GENERIC
+                } else if !site.usize_typed {
+                    UNTYPED
+                } else {
+                    FIXED
+                };
+                let args_from = count(out.args.len())?;
+                out.args.push(Arg::Int(reason));
+                for e in self.enums.iter().filter(|e| e.count == site.value) {
+                    let from = count(out.text.len())?;
+                    out.text.extend_from_slice(self.name(e));
+                    out.args.push(Arg::Text(Run { from, to: count(out.text.len())? }));
+                }
+                let args = Run { from: args_from, to: count(out.args.len())? };
+                let fixes_from = count(out.fixes.len())?;
+                if !many && reason == FIXED {
+                    let from = count(out.text.len())?;
+                    out.text.extend_from_slice(b"core::mem::variant_count::<");
+                    out.text.extend_from_slice(self.name(first));
+                    out.text.extend_from_slice(b">()");
+                    let text = Run { from, to: count(out.text.len())? };
+                    let edits_from = count(out.edits.len())?;
+                    out.edits.push(Edit { range, text });
+                    out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
+                }
+                let fixes = Run { from: fixes_from, to: count(out.fixes.len())? };
+                let template = if many { Template::VariantCountMany } else { Template::VariantCount };
+                out.list.push(Finding { template, range, args, fixes });
             }
-            let range = place(range);
-            let mut matching = self.enums.iter().filter(|e| e.count == site.value);
-            let Some(first) = matching.next() else { continue };
-            let many = matching.next().is_some();
-            // Two enums of the count: which one it counts is for a person, so no reason applies
-            // and no fix is made.
-            let reason = if many {
-                FIXED
-            } else if first.in_block || first.module != site.module {
-                ELSEWHERE
-            } else if first.generic {
-                GENERIC
-            } else if !site.usize_typed {
-                UNTYPED
-            } else {
-                FIXED
-            };
-            let args_from = count(out.args.len())?;
-            out.args.push(Arg::Int(reason));
-            for e in self.enums.iter().filter(|e| e.count == site.value) {
-                let from = count(out.text.len())?;
-                out.text.extend_from_slice(self.name(e));
-                out.args.push(Arg::Text(Run { from, to: count(out.text.len())? }));
-            }
-            let args = Run { from: args_from, to: count(out.args.len())? };
-            let fixes_from = count(out.fixes.len())?;
-            if !many && reason == FIXED {
-                let from = count(out.text.len())?;
-                out.text.extend_from_slice(b"core::mem::variant_count::<");
-                out.text.extend_from_slice(self.name(first));
-                out.text.extend_from_slice(b">()");
-                let text = Run { from, to: count(out.text.len())? };
-                let edits_from = count(out.edits.len())?;
-                out.edits.push(Edit { range, text });
-                out.fixes.push(Fix { edits: Run { from: edits_from, to: count(out.edits.len())? } });
-            }
-            let fixes = Run { from: fixes_from, to: count(out.fixes.len())? };
-            let template = if many { Template::VariantCountMany } else { Template::VariantCount };
-            out.list.push(Finding { template, range, args, fixes });
         }
         Ok(())
     }

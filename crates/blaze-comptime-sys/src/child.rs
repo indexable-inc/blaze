@@ -19,7 +19,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 
 use blaze_comptime::{GuestEffect, GuestEvent, Nanos};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::errno::{Errno, Os};
 use crate::sys::{DirEnt, Fault, Fd, Kind, Limits, Ret, StatOut, Sys, SysOpts, SysState, consts, mmap_allowed, mprotect_allowed};
@@ -104,26 +104,64 @@ pub enum InstallError {
     Args { errno: Errno },
 }
 
+/// Launcher transports are borrowed. The C entry points own their transport for
+/// exactly the layer's lifetime, including a failed installation.
+pub(crate) enum TransportSlot {
+    Launcher(&'static mut dyn Transport),
+    #[cfg(feature = "export-c-abi")]
+    Pipe(crate::c_export::Pipe),
+    #[cfg(feature = "export-c-abi")]
+    Inproc(crate::c_export::InprocTransport),
+}
+
+impl TransportSlot {
+    fn get(&mut self) -> &mut dyn Transport {
+        match self {
+            Self::Launcher(transport) => &mut **transport,
+            #[cfg(feature = "export-c-abi")]
+            Self::Pipe(pipe) => pipe,
+            #[cfg(feature = "export-c-abi")]
+            Self::Inproc(callback) => callback,
+        }
+    }
+}
+
 struct Layer {
     sys: Sys<'static>,
-    transport: &'static mut dyn Transport,
+    transport: TransportSlot,
     real: Real,
+    // Shared with blaze-launcher's implementation of Transport::receive.
     frame: AVec<'static, u8>,
-    /// `argv`, `environ`: pointer arrays into the layer's words, NULL-ended.
-    argv: AVec<'static, *const c_char>,
+    buffers: LinearGuard<(LayerBuffers, Alloc<'static>), fn((LayerBuffers, Alloc<'static>))>,
     argv_word: *const *const c_char,
     argc: c_int,
     /// `copyfile_state_t`'s one word.
     copied: u64,
-    environ: AVec<'static, *const c_char>,
     environ_word: *const *const c_char,
     /// `readdir`'s answer: one entry, the largest of the two systems' `struct dirent`.
     dirent: [u64; 132],
-    /// `posix_spawn` words: `argv[1..]` and `envp`.
-    words: AVec<'static, u8>,
-    envp: AVec<'static, u8>,
-    gather: AVec<'static, u8>,
     busy: bool,
+}
+
+struct LayerBuffers {
+    /// Pointer arrays into the layer's words, NULL-ended.
+    argv: Vec<*const c_char>,
+    environ: Vec<*const c_char>,
+    /// `posix_spawn` words: `argv[1..]` and `envp`.
+    words: Vec<u8>,
+    envp: Vec<u8>,
+    gather: Vec<u8>,
+}
+
+impl LayerBuffers {
+    fn release((buffers, alloc): (Self, Alloc<'static>)) {
+        let Self { argv, environ, words, envp, gather } = buffers;
+        argv.drop_with(alloc);
+        environ.drop_with(alloc);
+        words.drop_with(alloc);
+        envp.drop_with(alloc);
+        gather.drop_with(alloc);
+    }
 }
 
 /// The cell (the module doc: one thread, reentry refused).
@@ -140,39 +178,51 @@ static LAYER: Cell = Cell(UnsafeCell::new(None));
 
 /// Installs the layer: `Hello`, the working directory and the arguments cross now.
 pub fn install(opts: ChildOpts) -> Result<(), InstallError> {
+    install_layer(opts.os, opts.limits, opts.alloc, TransportSlot::Launcher(opts.transport), opts.real)
+}
+
+pub(crate) fn install_layer(
+    os: Os,
+    limits: Limits,
+    alloc: Alloc<'static>,
+    transport: TransportSlot,
+    real: Real,
+) -> Result<(), InstallError> {
     // SAFETY: the one thread (module doc); no borrow of the cell is live: install is called
     // before any C function of the layer.
     let cell = unsafe { &mut *LAYER.0.get() };
     if cell.is_some() {
         return Err(InstallError::Twice);
     }
-    let alloc = opts.alloc;
-    *cell = Some(Layer {
-        sys: Sys::new(SysOpts { os: opts.os, limits: opts.limits, alloc, .. }),
-        transport: opts.transport,
-        real: opts.real,
-        frame: Vec::new_in(alloc),
-        argv: Vec::new_in(alloc),
+    let buffers = LayerBuffers {
+        argv: Vec::new(),
+        environ: Vec::new(),
+        words: Vec::new(),
+        envp: Vec::new(),
+        gather: Vec::new(),
+    };
+    let mut layer = Layer {
+        sys: Sys::new(SysOpts { os, limits, alloc, .. }),
+        transport,
+        real,
+        frame: AVec::new_in(alloc),
+        buffers: LinearGuard::new((buffers, alloc), LayerBuffers::release as fn(_)),
         argv_word: core::ptr::null(),
         argc: 0,
         copied: 0,
-        environ: Vec::new_in(alloc),
         environ_word: core::ptr::null(),
         dirent: [0; 132],
-        words: Vec::new_in(alloc),
-        envp: Vec::new_in(alloc),
-        gather: Vec::new_in(alloc),
         busy: false,
-    });
-    let layer = cell.as_mut().ok_or(InstallError::Twice)?;
-    start(layer).map_err(InstallError::Fault)?;
+    };
+    start(&mut layer).map_err(InstallError::Fault)?;
     if let Err(fault) = layer.sys.args() {
         return Err(InstallError::Fault(ChildFault::Sys(fault)));
     }
-    if let Err(errno) = drive(layer) {
+    if let Err(errno) = drive(&mut layer) {
         return Err(InstallError::Args { errno });
     }
-    build_argv(layer).map_err(InstallError::Fault)?;
+    with alloc = alloc { build_argv(&mut layer).map_err(InstallError::Fault)?; }
+    *cell = Some(layer);
     Ok(())
 }
 
@@ -191,13 +241,13 @@ fn start(layer: &mut Layer) -> Result<(), ChildFault> {
 /// One exchange: send what the machine has, read one frame, step it in.
 fn pump(layer: &mut Layer) -> Result<(), ChildFault> {
     while let Some(GuestEffect::Send { frame }) = layer.sys.next_effect() {
-        layer.transport.send(frame).map_err(ChildFault::Transport)?;
+        layer.transport.get().send(frame).map_err(ChildFault::Transport)?;
     }
     if let SysState::Ended { code } = layer.sys.state() {
-        layer.transport.end(code);
+        layer.transport.get().end(code);
     }
-    layer.transport.receive(&mut layer.frame).map_err(ChildFault::Transport)?;
-    let now = layer.transport.now();
+    layer.transport.get().receive(&mut layer.frame).map_err(ChildFault::Transport)?;
+    let now = layer.transport.get().now();
     layer.sys.step(now, GuestEvent::Frame(&layer.frame)).map_err(ChildFault::Sys)
 }
 
@@ -208,15 +258,15 @@ fn drive(layer: &mut Layer) -> Result<Ret, Errno> {
             SysState::Done => {
                 return match layer.sys.result() {
                     Ok(result) => result,
-                    Err(fault) => layer.transport.fault(ChildFault::Sys(fault)),
+                    Err(fault) => layer.transport.get().fault(ChildFault::Sys(fault)),
                 };
             }
             SysState::Asking | SysState::Starting | SysState::Ended { .. } => {
                 if let Err(fault) = pump(layer) {
-                    layer.transport.fault(fault);
+                    layer.transport.get().fault(fault);
                 }
             }
-            state => layer.transport.fault(ChildFault::Sys(Fault::Busy { state })),
+            state => layer.transport.get().fault(ChildFault::Sys(Fault::Busy { state })),
         }
     }
 }
@@ -241,7 +291,7 @@ fn c<T>(body: impl FnOnce(&mut Layer) -> T) -> T {
         Err(fault) => {
             // SAFETY: as `with`; the fault path ends the process and borrows nothing else.
             match unsafe { (*LAYER.0.get()).as_mut() } {
-                Some(layer) => layer.transport.fault(fault),
+                Some(layer) => layer.transport.get().fault(fault),
                 // No layer, so no transport to report on: the launcher's panic handler reports
                 // it and ends the process (rule 20: never a hang).
                 None => panic!("blaze-comptime-sys: a C function of the layer ran before `install` ({fault:?})"),
@@ -301,7 +351,7 @@ fn long(layer: &Layer, result: Result<i64, Errno>) -> isize {
 /// buffers, which `ask`'s closure cannot).
 fn started(layer: &mut Layer, start: Result<(), Fault>) -> Result<Ret, Errno> {
     if let Err(fault) = start {
-        layer.transport.fault(ChildFault::Sys(fault));
+        layer.transport.get().fault(ChildFault::Sys(fault));
     }
     drive(layer)
 }
@@ -309,7 +359,7 @@ fn started(layer: &mut Layer, start: Result<(), Fault>) -> Result<Ret, Errno> {
 /// Starts a call on the machine and drives it.
 fn ask(layer: &mut Layer, start: impl FnOnce(&mut Sys<'static>) -> Result<(), Fault>) -> Result<Ret, Errno> {
     if let Err(fault) = start(&mut layer.sys) {
-        layer.transport.fault(ChildFault::Sys(fault));
+        layer.transport.get().fault(ChildFault::Sys(fault));
     }
     drive(layer)
 }
@@ -319,7 +369,7 @@ fn ask(layer: &mut Layer, start: impl FnOnce(&mut Sys<'static>) -> Result<(), Fa
 fn as_int(layer: &mut Layer, ret: Result<Ret, Errno>) -> Result<i64, Errno> {
     match ret? {
         Ret::Int(value) => Ok(value),
-        _ => layer.transport.fault(ChildFault::WrongAnswer { want: "Int" }),
+        _ => layer.transport.get().fault(ChildFault::WrongAnswer { want: "Int" }),
     }
 }
 
@@ -340,17 +390,17 @@ unsafe fn input<'b>(buf: *const c_void, len: usize) -> &'b [u8] {
     if len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), len) } }
 }
 
-fn build_argv(layer: &mut Layer) -> Result<(), ChildFault> {
-    layer.argv.clear();
+fn build_argv(layer: &mut Layer) -> Result<(), ChildFault> using alloc: Alloc<'_> {
+    layer.buffers.0.argv.clear();
     // `Args` was answered (the caller drove it to `Ok`): no words is a bug, not an empty argv.
     let words = layer.sys.args_words().ok_or(ChildFault::AnswerMissing { what: "args words after Args" })?;
     let mut count = 0;
     for word in words.split_inclusive(|b| *b == 0) {
-        layer.argv.push(word.as_ptr().cast());
+        layer.buffers.0.argv.push(word.as_ptr().cast());
         count += 1;
     }
-    layer.argv.push(core::ptr::null());
-    layer.argv_word = layer.argv.as_ptr();
+    layer.buffers.0.argv.push(core::ptr::null());
+    layer.argv_word = layer.buffers.0.argv.as_ptr();
     layer.argc = count;
     Ok(())
 }
@@ -362,19 +412,21 @@ fn build_environ(layer: &mut Layer) {
         return;
     }
     if ask(layer, |sys| sys.environ()).is_err() {
-        layer.transport.fault(ChildFault::Unanswerable { name: "environ" });
+        layer.transport.get().fault(ChildFault::Unanswerable { name: "environ" });
     }
     if layer.sys.environ_words().is_none() {
-        layer.transport.fault(ChildFault::AnswerMissing { what: "environ words after EnvAll" });
+        layer.transport.get().fault(ChildFault::AnswerMissing { what: "environ words after EnvAll" });
     }
-    layer.environ.clear();
-    if let Some(words) = layer.sys.environ_words() {
-        for word in words.split_inclusive(|b| *b == 0) {
-            layer.environ.push(word.as_ptr().cast());
+    with alloc = layer.buffers.1 {
+        layer.buffers.0.environ.clear();
+        if let Some(words) = layer.sys.environ_words() {
+            for word in words.split_inclusive(|b| *b == 0) {
+                layer.buffers.0.environ.push(word.as_ptr().cast());
+            }
         }
+        layer.buffers.0.environ.push(core::ptr::null());
     }
-    layer.environ.push(core::ptr::null());
-    layer.environ_word = layer.environ.as_ptr();
+    layer.environ_word = layer.buffers.0.environ.as_ptr();
 }
 
 // ---- binding --------------------------------------------------------------------------------
@@ -594,13 +646,13 @@ unsafe extern "C" fn isatty(_: c_int) -> c_int {
 unsafe extern "C" fn c_exit(code: c_int) -> ! {
     c(|layer| {
         if let Err(fault) = layer.sys.exit(code) {
-            layer.transport.fault(ChildFault::Sys(fault));
+            layer.transport.get().fault(ChildFault::Sys(fault));
         }
         // `pump` sends the `Exit` and, at `Ended`, calls `Transport::end`, which does not return.
         if let Err(fault) = pump(layer) {
-            layer.transport.fault(fault);
+            layer.transport.get().fault(fault);
         }
-        layer.transport.end(code);
+        layer.transport.get().end(code);
     });
     // `c` is generic over its value and `!` cannot be one on stable inference: the closure
     // above ends the process on every path.
@@ -702,13 +754,15 @@ unsafe extern "C" fn c_pwritev(fd: c_int, iov: *const IoVec, count: c_int, at: i
     // SAFETY: `count` iovecs, each `len` readable bytes.
     let iov = unsafe { core::slice::from_raw_parts(iov, count.max(0) as usize) };
     c(|layer| {
-        layer.gather.clear();
-        for one in iov {
-            // SAFETY: as above.
-            layer.gather.extend_from_slice(unsafe { input(one.base, one.len) });
+        layer.buffers.0.gather.clear();
+        with alloc = layer.buffers.1 {
+            for one in iov {
+                // SAFETY: as above.
+                layer.buffers.0.gather.extend_from_slice(unsafe { input(one.base, one.len) });
+            }
         }
         let place = if at < 0 { None } else { Some(at as u64) };
-        let started_write = layer.sys.write(Fd(fd), &layer.gather, place);
+        let started_write = layer.sys.write(Fd(fd), &layer.buffers.0.gather, place);
         let ret = started(layer, started_write);
         long!(layer, as_int(layer, ret))
     })
@@ -1141,13 +1195,13 @@ unsafe extern "C" fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, _: c_
             Ok(stat) => stat.len as usize,
             Err(errno) => return int!(layer,Err(errno)),
         };
-        layer.gather.clear();
-        layer.gather.resize(len, 0);
-        let read = layer.sys.read(Fd(from), &mut layer.gather, Some(0));
+        layer.buffers.0.gather.clear();
+        with alloc = layer.buffers.1 { layer.buffers.0.gather.resize(len, 0); }
+        let read = layer.sys.read(Fd(from), &mut layer.buffers.0.gather, Some(0));
         let ret = match read {
             Ok(n) => {
-                layer.gather.truncate(n);
-                let started_write = layer.sys.write(Fd(to), &layer.gather, Some(0));
+                layer.buffers.0.gather.truncate(n);
+                let started_write = layer.sys.write(Fd(to), &layer.buffers.0.gather, Some(0));
                 let ret = started(layer, started_write);
                 as_int(layer, ret)
             }
@@ -1171,11 +1225,11 @@ unsafe extern "C" fn c_getenv(name: *const c_char) -> *const c_char {
     c(|layer| match ask(layer, |sys| sys.getenv(name)) {
         Ok(Ret::Env(Some(at))) => match layer.sys.env_value(at) {
             Some(value) => value.as_ptr().cast(),
-            None => layer.transport.fault(ChildFault::AnswerMissing { what: "getenv variable at its index" }),
+            None => layer.transport.get().fault(ChildFault::AnswerMissing { what: "getenv variable at its index" }),
         },
         Ok(Ret::Env(None)) => core::ptr::null(),
-        Ok(_) => layer.transport.fault(ChildFault::WrongAnswer { want: "Env" }),
-        Err(_) => layer.transport.fault(ChildFault::Unanswerable { name: "getenv" }),
+        Ok(_) => layer.transport.get().fault(ChildFault::WrongAnswer { want: "Env" }),
+        Err(_) => layer.transport.get().fault(ChildFault::Unanswerable { name: "getenv" }),
     })
 }
 unsafe extern "C" fn c_setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int {
@@ -1260,7 +1314,7 @@ struct Timespec {
 fn nanos(layer: &mut Layer, id: c_int) -> Result<u64, Errno> {
     match ask(layer, |sys| sys.clock(id))? {
         Ret::Nanos(ns) => Ok(ns),
-        _ => layer.transport.fault(ChildFault::WrongAnswer { want: "Nanos" }),
+        _ => layer.transport.get().fault(ChildFault::WrongAnswer { want: "Nanos" }),
     }
 }
 
@@ -1306,7 +1360,7 @@ unsafe extern "C" fn mach_absolute_time() -> u64 {
     // the run, as `arc4random_buf` does.
     c(|layer| match nanos(layer, 6) {
         Ok(ns) => ns,
-        Err(_) => layer.transport.fault(ChildFault::Unanswerable { name: "mach_absolute_time" }),
+        Err(_) => layer.transport.get().fault(ChildFault::Unanswerable { name: "mach_absolute_time" }),
     })
 }
 unsafe extern "C" fn mach_timebase_info(info: *mut u32) -> c_int {
@@ -1378,7 +1432,7 @@ unsafe extern "C" fn arc4random_buf(buf: *mut c_void, len: usize) {
     c(|layer| {
         if random_into(layer, buf, len).is_err() {
             // `arc4random_buf` cannot fail: a host that will not answer ends the run.
-            layer.transport.fault(ChildFault::Unanswerable { name: "arc4random_buf" });
+            layer.transport.get().fault(ChildFault::Unanswerable { name: "arc4random_buf" });
         }
     })
 }
@@ -1428,7 +1482,7 @@ unsafe extern "C" fn c_poll(fds: *mut PollFd, count: u32, timeout: c_int) -> c_i
         }
         if timeout < 0 {
             // Nothing will ever be ready: one thread, no outside writer.
-            layer.transport.fault(ChildFault::Sys(Fault::Deadlock));
+            layer.transport.get().fault(ChildFault::Sys(Fault::Deadlock));
         }
         // A timeout that elapsed is `0`; a sleep the host did not perform is the call's error.
         match ask(layer, |sys| sys.sleep((timeout as u64).saturating_mul(1_000_000))) {
@@ -1493,7 +1547,7 @@ unsafe extern "C" fn fa_destroy(actions: *mut u64) -> c_int {
 /// Joins a NULL-ended array of C strings (from `skip`) as NUL-ended words into `into`.
 ///
 /// SAFETY: `list` is NULL or a NULL-ended array of C strings.
-unsafe fn join(list: *const *const c_char, skip: usize, into: &mut AVec<'static, u8>) {
+unsafe fn join(list: *const *const c_char, skip: usize, into: &mut Vec<u8>) using alloc: Alloc<'_> {
     into.clear();
     if list.is_null() {
         return;
@@ -1526,13 +1580,15 @@ unsafe extern "C" fn posix_spawn(
     // SAFETY: a C string.
     let program = unsafe { bytes(program) };
     c(|layer| {
-        // SAFETY: NULL-ended arrays, as posix_spawn's contract says.
-        unsafe {
-            join(argv, 1, &mut layer.words);
-            join(envp, 0, &mut layer.envp);
+        with alloc = layer.buffers.1 {
+            // SAFETY: NULL-ended arrays, as posix_spawn's contract says.
+            unsafe {
+                join(argv, 1, &mut layer.buffers.0.words);
+                join(envp, 0, &mut layer.buffers.0.envp);
+            }
         }
         let h = handle(actions);
-        let started_spawn = layer.sys.spawn(program, &layer.words, &layer.envp, h);
+        let started_spawn = layer.sys.spawn(program, &layer.buffers.0.words, &layer.buffers.0.envp, h);
         let ret = started(layer, started_spawn);
         let ret = as_int(layer, ret);
         match ret {
@@ -1736,7 +1792,7 @@ unsafe extern "C" fn syscall(number: c_long, a1: u64, a2: u64, a3: u64, a4: u64,
                         return long!(layer,Err(Errno::Again)) as c_long;
                     }
                     if a4 == 0 {
-                        layer.transport.fault(ChildFault::Sys(Fault::Deadlock));
+                        layer.transport.get().fault(ChildFault::Sys(Fault::Deadlock));
                     }
                     // SAFETY: the caller's timespec.
                     let ts = unsafe { (a4 as *const Timespec).read() };

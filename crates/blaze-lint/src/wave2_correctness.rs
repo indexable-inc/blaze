@@ -4,7 +4,7 @@ use super::Anchor;
 use crate::engine::{K, NO_MATCH_POS};
 use crate::wave1::Tokens;
 use blaze_hash::HashMap;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 use crate::{Span, SyntaxFinding};
 
 syntax_checks! {
@@ -176,8 +176,8 @@ impl<'a> State<'a> {
         v: Tokens<'_>,
         i: usize,
         parent: usize,
-        out: &mut AVec<'_, SyntaxFinding>,
-    ) {
+        out: &mut Vec<SyntaxFinding>,
+    ) using alloc: Alloc<'_> {
         let t = v.toks[i];
         if t.in_attr() {
             if self.active & TYPE_PAIRS != 0 && i < self.attrs.derive_end && t.k == K::Ident
@@ -259,8 +259,8 @@ impl<'a> State<'a> {
         name: usize,
         bits: u16,
         range: Span,
-        out: &mut AVec<'_, SyntaxFinding>,
-    ) {
+        out: &mut Vec<SyntaxFinding>,
+    ) using alloc: Alloc<'_> {
         let spelling = v.at(name);
         let key = (parent, blaze_hash::fnv1a_64(spelling.as_bytes()));
         let facts = self.types.entry(key).or_insert(TypeFacts { name: v.span(name, name), seen: 0 });
@@ -281,7 +281,7 @@ impl<'a> State<'a> {
         }
     }
 
-    fn impl_header(&mut self, v: Tokens<'_>, i: usize, parent: usize, out: &mut AVec<'_, SyntaxFinding>) {
+    fn impl_header(&mut self, v: Tokens<'_>, i: usize, parent: usize, out: &mut Vec<SyntaxFinding>) using alloc: Alloc<'_> {
         if self.attrs.conditional {
             return;
         }
@@ -353,7 +353,7 @@ impl<'a> State<'a> {
         }
     }
 
-    fn impl_token(&mut self, v: Tokens<'_>, i: usize, scope: usize, out: &mut AVec<'_, SyntaxFinding>) {
+    fn impl_token(&mut self, v: Tokens<'_>, i: usize, scope: usize, out: &mut Vec<SyntaxFinding>) using alloc: Alloc<'_> {
         let Some(body) = &mut self.implementation else { return };
         if i == body.end {
             if let Some(range) = body.visit_string && !body.visit_str {
@@ -389,7 +389,7 @@ impl<'a> State<'a> {
     }
 }
 
-fn emit(out: &mut AVec<'_, SyntaxFinding>, check: Check, range: Span) {
+fn emit(out: &mut Vec<SyntaxFinding>, check: Check, range: Span) using alloc: Alloc<'_> {
     out.push(SyntaxFinding { lint: IDS[check as usize], range });
 }
 
@@ -449,7 +449,7 @@ fn unportable_discriminant(v: Tokens<'_>, i: usize, repr: Repr) -> Option<Span> 
     (!portable).then(|| v.span(variant, value))
 }
 
-fn format_macro(v: Tokens<'_>, i: usize, kind: ImplKind, active: u128, out: &mut AVec<'_, SyntaxFinding>) {
+fn format_macro(v: Tokens<'_>, i: usize, kind: ImplKind, active: u128, out: &mut Vec<SyntaxFinding>) using alloc: Alloc<'_> {
     let Some(root) = i.checked_sub(6) else { return };
     if !standard_root(v, root + 2) || !v.pair(root + 3, ":", ":") {
         return;

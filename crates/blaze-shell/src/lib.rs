@@ -3,6 +3,9 @@
 //! All GPU-independent modules (`theme`, `blocks`, `prompt`, `editor`, `view`, `layout`,
 //! `rust_cell`, `host`) compile and are unit-tested on every platform without requiring Metal.
 
+#![feature(register_tool)]
+#![register_tool(blaze)]
+
 pub mod agent_hub;
 pub mod agent_probe;
 pub mod blocks;
@@ -32,6 +35,14 @@ pub mod ui_widgets;
 pub mod view;
 pub mod yazi;
 pub mod zoxide;
+
+/// Stable sorting preserves every owner, even if the comparator panics.
+fn sort_owned_rows<T>(
+    #[blaze::consumes] rows: &mut [T],
+    compare: impl FnMut(&T, &T) -> core::cmp::Ordering,
+) {
+    rows.sort_by(compare);
+}
 
 #[cfg(target_os = "macos")]
 pub mod avif_dav1d;

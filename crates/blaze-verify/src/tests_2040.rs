@@ -7,8 +7,9 @@
 #![blaze::sans_io]
 
 use blaze_own::testing::{Counting, TestHeap};
+use blaze_own::cap::CompactVec;
 use blaze_own::{
-    Alloc, BrandedAlloc, Erased, LinearGuard, String as OwnString, UnmanagedVec, with_brand,
+    Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, String as OwnString, with_brand,
 };
 
 use crate::codedb::{
@@ -515,13 +516,11 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
         );
 
         // Round-trip encode -> decode (Rule 26).
-        let mut encoded = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'_, u8>| {
-            v.free(alloc);
+        let mut encoded = LinearGuard::new(CompactVec::new(), |v: CompactVec<u8>| {
+            v.drop_with(*alloc.alloc());
         });
-        let written = match db.encode(&mut encoded, alloc) {
-            Ok(n) => n,
-            Err(_) => panic!("encode must succeed"),
-        };
+        let written = with alloc = *alloc.alloc() { db.encode(&mut encoded) }
+            .unwrap_or_else(|_| panic!("proof database encoding failed"));
         assert_eq!(written, encoded.len());
 
         let decoded = LinearGuard::new(
@@ -538,17 +537,18 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
         assert!(decoded.get(c3.proof_key()) == Some(c3));
 
         // Re-encoding decoded DB produces byte-for-byte identical output (Rule 25).
-        let mut re_encoded = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'_, u8>| {
-            v.free(alloc);
+        let mut re_encoded = LinearGuard::new(CompactVec::new(), |v: CompactVec<u8>| {
+            v.drop_with(*alloc.alloc());
         });
-        let _ = decoded.encode(&mut re_encoded, alloc).ok();
+        with alloc = *alloc.alloc() { decoded.encode(&mut re_encoded) }
+            .unwrap_or_else(|_| panic!("proof database encoding failed"));
         assert_eq!(encoded.as_slice(), re_encoded.as_slice());
 
         // Flipping a payload byte triggers ChecksumMismatch loudly!
-        let mut corrupted = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'_, u8>| {
-            v.free(alloc);
+        let mut corrupted = LinearGuard::new(CompactVec::new(), |v: CompactVec<u8>| {
+            v.drop_with(*alloc.alloc());
         });
-        corrupted.try_extend_from_slice(alloc, encoded.as_slice()).unwrap();
+        with alloc = *alloc.alloc() { corrupted.extend_from_slice(encoded.as_slice()); }
         corrupted.as_mut_slice()[20] ^= 0x01;
         match ProofDb::decode(corrupted.as_slice(), ProofDbLimits::SMALLEST, alloc) {
             Ok(d) => {
@@ -1002,18 +1002,17 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         assert!(unproven.hits()[0].obligation.kind == UnsafeObligationKind::PtrNonNull);
 
         // Actionable diagnostic builder (zero core::fmt) emits exact guidance!
-        let mut diag = LinearGuard::new(UnmanagedVec::new(), |v: UnmanagedVec<'_, u8>| {
-            v.free(alloc);
+        let mut diag = LinearGuard::new(CompactVec::new(), |v: CompactVec<u8>| {
+            v.drop_with(*alloc.alloc());
         });
         let ffi_rec = code_db.item(id_ffi).ok().unwrap();
-        let emitted = write_unproven_diagnostic(
-            &unproven.hits()[0].obligation,
-            code_db.item_name(&ffi_rec),
-            &mut diag,
-            alloc,
-        )
-        .ok()
-        .unwrap();
+        let emitted = with alloc = *alloc.alloc() {
+            write_unproven_diagnostic(
+                &unproven.hits()[0].obligation,
+                code_db.item_name(&ffi_rec),
+                &mut diag,
+            )
+        }.unwrap_or_else(|_| panic!("writing proof diagnostic failed"));
         assert!(emitted);
         let diag_str = core::str::from_utf8(diag.as_slice()).unwrap();
         assert!(diag_str.starts_with("unproven unsafe obligation: blaze_sys::ffi_mmap_raw (+120): ptr_non_null"));
@@ -1021,10 +1020,9 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         // Proved obligation emits NO diagnostic.
         let slice_obs = code_db.item_obligations(&code_db.item(id_slice_get).ok().unwrap());
-        let emitted_proved =
-            write_unproven_diagnostic(&slice_obs[0], "blaze_slice::get_unchecked", &mut diag, alloc)
-                .ok()
-                .unwrap();
+        let emitted_proved = with alloc = *alloc.alloc() {
+            write_unproven_diagnostic(&slice_obs[0], "blaze_slice::get_unchecked", &mut diag)
+        }.unwrap_or_else(|_| panic!("writing proof diagnostic failed"));
         assert!(!emitted_proved);
 
         // Updated proof coverage: 3 proved (`spec_hash`, `fast_hash`, `slice_get`), 1 unproven
@@ -1114,6 +1112,16 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         assert_eq!(hottest.entries()[1].self_cpu_ns, 1_500_000);
         assert!(hottest.entries()[2].item_id == id_fast_hash);
         assert_eq!(hottest.entries()[2].self_cpu_ns, 850_000);
+
+        // A cycle and a second path to the same caller must not duplicate callers or the root.
+        assert!(code_db.add_call_edge(id_fast_hash, id_cli, alloc).is_ok());
+        assert!(code_db.add_call_edge(id_cli, id_fast_hash, alloc).is_ok());
+        let cyclic = LinearGuard::new(
+            code_db.query_spec_impact(id_fast_hash, SpecChange::SpecModified, alloc)
+                .unwrap_or_else(|_| panic!("cyclic caller query failed")),
+            |r: SpecImpactResult<'_>| r.free(alloc),
+        );
+        assert!(cyclic.affected_callers() == [id_pipeline, id_cli]);
     });
 }
 

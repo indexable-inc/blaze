@@ -17,10 +17,8 @@
 
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
-
 use blaze_blake3::Hasher;
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 use blaze_text::{Put, Show, Writes};
 
 use crate::error::{FormalError, ProofDigest, alloc_vec};
@@ -181,11 +179,10 @@ fn validate_lts(lts: &Lts<'_>) -> Result<(), StutterError> {
 
 /// Decides Namjoshi well-founded stuttering simulation (`impl_lts <=_st spec_lts`) via greatest
 /// fixpoint refinement paired with well-founded rank computation.
-pub fn verify_stuttering_simulation<'id, A: Allocator>(
+pub fn verify_stuttering_simulation(
     impl_lts: &Lts<'_>,
     spec_lts: &Lts<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<StutterOutcome, StutterError> {
+) -> Result<StutterOutcome, StutterError> using alloc: Alloc<'_> {
     validate_lts(impl_lts)?;
     validate_lts(spec_lts)?;
 
@@ -197,8 +194,8 @@ pub fn verify_stuttering_simulation<'id, A: Allocator>(
 
     // 1. Initialize greatest candidate relation `rel[s * n_spec + t] = (label(s) == label(t))`.
     let mut rel = LinearGuard::new(
-        alloc_vec(alloc, pairs).map_err(StutterError::Domain)?,
-        move |v: UnmanagedVec<'id, bool>| v.free(alloc),
+        alloc_vec(pairs).map_err(StutterError::Domain)?,
+        move |v: CompactVec<bool>| v.drop_with(alloc),
     );
     let mut s = 0usize;
     while s < n_impl {
@@ -206,7 +203,7 @@ pub fn verify_stuttering_simulation<'id, A: Allocator>(
         let mut t = 0usize;
         while t < n_spec {
             let l_t = spec_lts.labels.get(t).copied().unwrap_or_default();
-            rel.try_push(alloc, l_s == l_t)
+            rel.try_push(l_s == l_t)
                 .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
             t += 1;
         }
@@ -215,39 +212,24 @@ pub fn verify_stuttering_simulation<'id, A: Allocator>(
 
     // Scratch buffers reused across fixpoint iterations (zero per-iteration allocations).
     let mut catchup = LinearGuard::new(
-        alloc_vec(alloc, n_spec).map_err(StutterError::Domain)?,
-        move |v: UnmanagedVec<'id, bool>| v.free(alloc),
+        CompactVec::try_from_elem(false, n_spec)
+            .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?,
+        move |v: CompactVec<bool>| v.drop_with(alloc),
     );
     let mut queue = LinearGuard::new(
-        alloc_vec(alloc, n_spec).map_err(StutterError::Domain)?,
-        move |v: UnmanagedVec<'id, u16>| v.free(alloc),
+        alloc_vec(n_spec).map_err(StutterError::Domain)?,
+        move |v: CompactVec<u16>| v.drop_with(alloc),
     );
     let mut ranks = LinearGuard::new(
-        alloc_vec(alloc, n_impl).map_err(StutterError::Domain)?,
-        move |v: UnmanagedVec<'id, Option<u32>>| v.free(alloc),
+        CompactVec::try_from_elem(None, n_impl)
+            .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?,
+        move |v: CompactVec<Option<u32>>| v.drop_with(alloc),
     );
     let mut next_ranks = LinearGuard::new(
-        alloc_vec(alloc, n_impl).map_err(StutterError::Domain)?,
-        move |v: UnmanagedVec<'id, Option<u32>>| v.free(alloc),
+        CompactVec::try_from_elem(None, n_impl)
+            .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?,
+        move |v: CompactVec<Option<u32>>| v.drop_with(alloc),
     );
-
-    let mut i = 0usize;
-    while i < n_spec {
-        catchup
-            .try_push(alloc, false)
-            .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
-        i += 1;
-    }
-    let mut j = 0usize;
-    while j < n_impl {
-        ranks
-            .try_push(alloc, None)
-            .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
-        next_ranks
-            .try_push(alloc, None)
-            .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
-        j += 1;
-    }
 
     // 2. Greatest-fixpoint refinement loop with inner well-founded impl-stutter rank assignment.
     let mut max_stutter_rank = 0u32;
@@ -261,7 +243,7 @@ pub fn verify_stuttering_simulation<'id, A: Allocator>(
 
             // Compute `catchup`: all spec states `t_k` reachable from `t` via a non-empty path
             // `t = t_0 -> ... -> t_k` where intermediate states `t_0..t_{k-1}` share `t_label`.
-            compute_spec_catchup(spec_lts, t, t_label, &mut catchup, &mut queue, alloc)?;
+            compute_spec_catchup(spec_lts, t, t_label, &mut catchup, &mut queue)?;
 
             // Reset ranks for this spec state `t`.
             for slot in ranks.as_mut_slice() {
@@ -416,21 +398,20 @@ pub fn verify_stuttering_simulation<'id, A: Allocator>(
 
 /// BFS over `spec_lts` collecting all states reachable from `start` via a non-empty path whose
 /// prefix states all carry `stutter_label`.
-fn compute_spec_catchup<'id, A: Allocator>(
+fn compute_spec_catchup(
     spec_lts: &Lts<'_>,
     start: usize,
     stutter_label: ObsLabel,
-    catchup: &mut UnmanagedVec<'id, bool>,
-    queue: &mut UnmanagedVec<'id, u16>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), StutterError> {
+    catchup: &mut CompactVec<bool>,
+    queue: &mut CompactVec<u16>,
+) -> Result<(), StutterError> using alloc: Alloc<'_> {
     for slot in catchup.as_mut_slice() {
         *slot = false;
     }
     queue.clear();
     let start_u16 = u16::try_from(start).map_err(|_| StutterError::Domain(FormalError::SizeOverflow))?;
     queue
-        .try_push(alloc, start_u16)
+        .try_push(start_u16)
         .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
 
     let mut head = 0usize;
@@ -456,7 +437,7 @@ fn compute_spec_catchup<'id, A: Allocator>(
                 }
                 if spec_lts.labels.get(dst_idx).copied() == Some(stutter_label) {
                     queue
-                        .try_push(alloc, dst.0)
+                        .try_push(dst.0)
                         .map_err(|_| StutterError::Domain(FormalError::AllocFailure))?;
                 }
             }
