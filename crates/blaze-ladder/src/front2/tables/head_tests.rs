@@ -624,6 +624,33 @@ fn the_two_sources_answer_alike() {
     std::println!("sources: {} cells alike; {reads} reads, `total` reads `Area`", cells.len());
 }
 
+#[test]
+fn a_recursive_owner_refusal_leaves_no_failed_cell() {
+    let (names, sized, frame) = world();
+    let items = cells(names);
+    let root = items.iter().copied().find(|w| names.name_of(w.key()) == Some("total")).expect("total");
+    let pointers = crate::front2::receiver::Pointers::NOT_LOOKED_UP;
+    let refuse = core::cell::Cell::new(true);
+    let scope = |want| {
+        if refuse.get() && want != root {
+            return Err("recursive owner unavailable");
+        }
+        Ok((names, sized, pointers))
+    };
+    let mut source = SeededHeads::new(SeededHeadsOpts {
+        names, sized, pointers, frame, scratch: a(), alloc: a(), consts: None, known: None, owners: None,
+    }).with_owner_scope(&scope);
+    assert!(matches!(
+        source.frozen(root),
+        Err(FreezeError::OwnerScope { want, why: "recursive owner unavailable" }) if want != root
+    ));
+    assert_eq!(source.failed_len(), 0);
+    assert_eq!(source.kept_len(), 0);
+    refuse.set(false);
+    let clean = freeze(names, sized, pointers, root, frame, a(), a()).expect("clean total");
+    assert_eq!(source.frozen(root).expect("retry total").bytes(), clean.bytes.as_slice());
+}
+
 /// Kqueue imports Dispatch's default type and trait predicate. Another import
 /// may already have filed Planted's origin in this store before Dispatch arrives.
 #[test]

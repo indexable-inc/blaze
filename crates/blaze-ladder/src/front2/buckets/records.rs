@@ -40,6 +40,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
+use std::sync::OnceLock;
 
 use blaze_drive as drive;
 use blaze_ids::Hasher;
@@ -1006,7 +1007,14 @@ struct Shelved {
     ids_off: usize,
     offsets_off: usize,
     lens_off: usize,
+    filter: Validation,
+    directory: Validation,
+    buckets: Vec<Validation, ShelfAlloc>,
 }
+
+// Each slot is private to one fixed record range and one root/schema. Keep failures
+// out of line so valid shelves pay no FormatError-sized cost per bucket.
+type Validation = OnceLock<Result<(), Box<blaze_format::FormatError, ShelfAlloc>>>;
 
 /// [`ImplShelf::new`]'s choices: none yet (rule 83).
 pub struct ImplShelfOpts {}
@@ -1121,6 +1129,45 @@ impl core::error::Error for ShelfError {}
 /// handed malformed bytes panics, failing its own job (rule 20).
 pub trait ShelfSource: Sync {
     fn framed(&self, krate: CrateItemKey) -> Option<&[u8]>;
+
+    /// Shared readers can pin a single source for the duration of a body phase.
+    fn shared_pages(&self) -> Option<&SharedPages<'_>> {
+        None
+    }
+}
+
+type PageChecks = blaze_hash::Map<(usize, usize, u8), (), blaze_hash::FixedState, ShelfAlloc>;
+
+/// The source borrow pins all of its immutable ranges until the last reader is done.
+/// Checks never cross a source or phase boundary, even if an address is recycled.
+pub struct SharedPages<'a> {
+    source: &'a dyn ShelfSource,
+    checks: [blaze_core::lock::Lock<PageChecks>; 32],
+}
+
+impl<'a> SharedPages<'a> {
+    pub fn new(source: &'a dyn ShelfSource) -> Self {
+        Self {
+            source,
+            checks: core::array::from_fn(|_| blaze_core::lock::Lock::new("paged impl validation", blaze_hash::Map::new(
+                blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: Global, capacity: None },
+            ))),
+        }
+    }
+
+    fn pinned(&self, krate: CrateItemKey) -> Option<&'a [u8]> {
+        self.source.framed(krate)
+    }
+}
+
+impl ShelfSource for SharedPages<'_> {
+    fn framed(&self, krate: CrateItemKey) -> Option<&[u8]> {
+        self.pinned(krate)
+    }
+
+    fn shared_pages(&self) -> Option<&SharedPages<'_>> {
+        Some(self)
+    }
 }
 
 /// `bytes` read as `bzimpl3`'s form, refused where they are not, all in one pass, and refused
@@ -1567,6 +1614,17 @@ impl ImplShelf {
         // Full validation ended on a framed boundary, including the final padding.
         let words = bytes.len() / FRAMED_ALIGN;
         let start = self.slab.len();
+        if words > self.slab.capacity() - start {
+            // reserve may replace the allocation, including by growing it in place.
+            // A typed proof cannot follow bytes through a reallocation.
+            for table in &mut self.tables {
+                table.filter = OnceLock::new();
+                table.directory = OnceLock::new();
+                for bucket in &mut table.buckets {
+                    *bucket = OnceLock::new();
+                }
+            }
+        }
         self.slab.reserve(words);
         // SAFETY: reserve provided words of spare space. The source cannot alias the
         // exclusively borrowed slab, and all bit patterns are valid u128 values.
@@ -1586,6 +1644,9 @@ impl ImplShelf {
             ids_off: view.ids_off,
             offsets_off: view.offsets_off,
             lens_off: view.lens_off,
+            filter: OnceLock::new(),
+            directory: OnceLock::new(),
+            buckets: (0..view.bucket_count).map(|_| OnceLock::new()).collect(),
         })
     }
 
@@ -1675,6 +1736,10 @@ impl<'a> ShelvedView<'a> {
     }
 
     fn bucket(self, bucket: ContentId) -> Option<&'a [u8]> {
+        self.bucket_with_proof(bucket).map(|(bytes, _)| bytes)
+    }
+
+    fn bucket_with_proof(self, bucket: ContentId) -> Option<(&'a [u8], &'a Validation)> {
         let bytes = self.bytes;
         let table = self.table;
         let lead = bucket.0[0] as usize;
@@ -1689,7 +1754,7 @@ impl<'a> ShelvedView<'a> {
         let idx = lo + rel;
         let off = read_u32_le(bytes, table.offsets_off + idx * 4) as usize;
         let len = read_u32_le(bytes, table.lens_off + idx * 4) as usize;
-        bytes.get(off..off.checked_add(len)?)
+        Some((bytes.get(off..off.checked_add(len)?)?, table.buckets.get(idx)?))
     }
 }
 
@@ -1824,6 +1889,10 @@ struct CachedTraitAny<'a> {
 /// threads (its notes); many readers share one [`ImplShelf`].
 pub struct TableSet<'a> {
     held: Held<'a>,
+    // Owned records live until put, paged records stay borrowed in Held::Paged.
+    // The request shelf keeps its own shared slots instead.
+    pages: Option<&'a SharedPages<'a>>,
+    local_checks: RefCell<blaze_own::BTreeMap<(usize, usize, u8), (), Alloc<'a>>>,
     notes: RefCell<AVec<'a, ImplRead>>,
     hashes: RefCell<blaze_own::BTreeMap<surface::BucketKey, surface::BucketHash, Alloc<'a>>>,
     probes: RefCell<Covariant<'a, Map<ProbeKey, ProbeName>>>,
@@ -1890,7 +1959,9 @@ impl<'a> TableSet<'a> {
     /// as [`TableSet::lent`] over a shelf holding every crate (front2_tables_task.rs
     /// `a_paged_shelf_answers_as_the_whole_one`).
     pub fn paged(shelf: &'a ImplShelf, source: &'a dyn ShelfSource, alloc: Alloc<'a>) -> TableSet<'a> {
-        Self::reader(Held::Paged { shelf, source, opened: RefCell::new(AVec::new_in(alloc)) }, alloc)
+        let mut reader = Self::reader(Held::Paged { shelf, source, opened: RefCell::new(AVec::new_in(alloc)) }, alloc);
+        reader.pages = source.shared_pages();
+        reader
     }
 
     /// Crate `krate`'s directory and `NoImplsOf` from the source, opened in O(1) once a reader, and
@@ -1902,7 +1973,11 @@ impl<'a> TableSet<'a> {
         let at = match held.binary_search_by_key(&krate, |one| one.krate()) {
             Ok(at) => at,
             Err(at) => {
-                let bytes = source.framed(krate).ok_or(missing)?;
+                // Always obtain bytes from the proof owner itself when sharing checks.
+                let bytes = match self.pages {
+                    Some(pages) => pages.pinned(krate),
+                    None => source.framed(krate),
+                }.ok_or(missing)?;
                 let one = FramedView::open_header(krate, bytes).unwrap_or_else(|e| panic!("{e}: a `ShelfSource` handed bytes `check_framed` refuses (front2 buckets/records.rs `TableSet::paged_of`)"));
                 held.insert_shift(at, one);
                 at
@@ -1926,6 +2001,8 @@ impl<'a> TableSet<'a> {
     fn reader(held: Held<'a>, alloc: Alloc<'a>) -> Self {
         Self {
             held,
+            pages: None,
+            local_checks: RefCell::new(blaze_own::BTreeMap::new_in(alloc)),
             notes: RefCell::new(AVec::new_in(alloc)),
             hashes: RefCell::new(blaze_own::BTreeMap::new_in(alloc)),
             probes: RefCell::new(Covariant::new(Map::new(), alloc)),
@@ -2193,6 +2270,7 @@ impl<'a> TableSet<'a> {
             panic!("impl tables put into a set lent from a request's shelf (front2 buckets/records.rs `TableSet::put`)");
         };
         *self.any_cache.borrow_mut() = None;
+        self.local_checks.get_mut().clear();
         let mut ids: AVec<'a, (ContentId, u32)> = AVec::with_capacity_in(tables.records.buckets.len(), self.alloc);
         ids.extend(tables.records.buckets.iter().enumerate().map(|(at, b)| (b.id, at as u32)));
         ids.sort_unstable();
@@ -2216,14 +2294,111 @@ impl<'a> TableSet<'a> {
         Some(&tables[at])
     }
 
+    /// The shelf lends each range with its own shared slot. Paged/owned bytes
+    /// stay in this reader, which is single threaded.
+    ///
+    /// # Safety
+    /// `check` must run the full typed read for `part` before returning success.
+    /// Every future reader of this part relies on that validation.
+    unsafe fn open_impl<'s, V>(
+        &'s self,
+        krate: CrateItemKey,
+        part: ImplPart,
+        check: impl FnOnce(&'s [u8]) -> Result<V, blaze_format::FormatError>,
+        verified: impl FnOnce(&'s [u8]) -> Result<V, blaze_format::FormatError>,
+    ) -> Result<V, ImplLookupError<NoTables>> {
+        let record = match part {
+            ImplPart::Filter => RecordKind::NoImplsOf,
+            ImplPart::Directory => RecordKind::Directory,
+            ImplPart::Bucket(_) => RecordKind::Bucket,
+        };
+        let missing = |error| ImplLookupError::Records { krate, record, error };
+        let invalid = |error| ImplLookupError::Format { krate, record, error };
+        if let Held::Lent(shelf) | Held::Paged { shelf, .. } = &self.held
+            && let Ok(one) = shelf.of(krate, record)
+        {
+            let table = one.table;
+            let (bytes, proof) = match part {
+                ImplPart::Filter => (one.no_impls_of(), &table.filter),
+                ImplPart::Directory => (one.directory(), &table.directory),
+                ImplPart::Bucket(id) => one.bucket_with_proof(id).ok_or_else(|| missing(NoTables { krate, record }))?,
+            };
+            let mut initial = None;
+            let result = proof.get_or_init(|| check(bytes).map(|view| initial = Some(view)).map_err(Box::new));
+            if let Err(error) = result {
+                return Err(invalid((**error).clone()));
+            }
+            return match initial {
+                Some(view) => Ok(view),
+                None => verified(bytes).map_err(invalid),
+            };
+        }
+        let bytes = match part {
+            ImplPart::Filter => self.no_impls_of(krate),
+            ImplPart::Directory => self.directory(krate),
+            ImplPart::Bucket(id) => self.bucket(krate, id),
+        }.map_err(missing)?;
+        let key = (bytes.as_ptr().addr(), bytes.len(), record as u8);
+        if self.local_checks.borrow().contains_key(&key) {
+            return verified(bytes).map_err(invalid);
+        }
+        // Only first reads in this worker consult the shared set. These three
+        // record checks inspect fixed-size roots and never reenter the reader.
+        let view = if let Some(pages) = self.pages {
+            let mut checked = pages.checks[(key.0 >> 4) % pages.checks.len()].lock();
+            if checked.contains_key(&key) {
+                verified(bytes).map_err(invalid)?
+            } else {
+                let view = check(bytes).map_err(invalid)?;
+                checked.insert(key, ());
+                view
+            }
+        } else {
+            check(bytes).map_err(invalid)?
+        };
+        self.local_checks.borrow_mut().insert(key, ());
+        Ok(view)
+    }
+
     /// The reads noted since the last call, and none kept.
     pub fn take_notes(&self) -> AVec<'a, ImplRead> {
         core::mem::replace(&mut *self.notes.borrow_mut(), AVec::new_in(self.alloc))
     }
 }
 
+#[derive(Clone, Copy)]
+enum ImplPart {
+    Filter,
+    Directory,
+    Bucket(ContentId),
+}
+
 impl<'a> ImplRecords for TableSet<'a> {
     type Error = NoTables;
+
+    fn filter_view(&self, krate: CrateItemKey) -> Result<surface::NoImplsOfView<'_>, ImplLookupError<NoTables>> {
+        // SAFETY: the filter slot runs NoImplsOfView::read and only serves trusted
+        // reads of that same immutable filter range at the same address.
+        unsafe {
+            self.open_impl(krate, ImplPart::Filter, surface::NoImplsOfView::read, |bytes| Ok(surface::NoImplsOfView::trusted(bytes)))
+        }
+    }
+
+    fn directory_view(&self, krate: CrateItemKey) -> Result<surface::DirectoryView<'_>, ImplLookupError<NoTables>> {
+        // SAFETY: the directory slot runs DirectoryView::read and only serves trusted
+        // reads of that same immutable directory range at the same address.
+        unsafe {
+            self.open_impl(krate, ImplPart::Directory, surface::DirectoryView::read, |bytes| Ok(surface::DirectoryView::trusted(bytes)))
+        }
+    }
+
+    fn bucket_view(&self, krate: CrateItemKey, id: ContentId) -> Result<surface::BucketView<'_>, ImplLookupError<NoTables>> {
+        // SAFETY: each bucket slot runs BucketView::read and only serves trusted
+        // reads of that same immutable bucket range at the same address.
+        unsafe {
+            self.open_impl(krate, ImplPart::Bucket(id), surface::BucketView::read, |bytes| surface::BucketView::trusted(bytes))
+        }
+    }
 
     fn bucket_hash(&self, key: surface::BucketKey) -> surface::BucketHash {
         *self.hashes.borrow_mut().entry(key).or_insert_with(|| key.hash())
@@ -2493,12 +2668,7 @@ impl TablesCache {
 }
 
 fn read_no_impls_of<'a>(tables: &'a TableSet<'_>, krate: CrateItemKey) -> Result<surface::NoImplsOfView<'a>, TablesReadError> {
-    let bytes = tables.no_impls_of(krate).map_err(|error| {
-        TablesReadError::Lookup(ImplLookupError::Records { krate, record: RecordKind::NoImplsOf, error })
-    })?;
-    let filter = surface::NoImplsOfView::read(bytes).map_err(|error| {
-        TablesReadError::Lookup(ImplLookupError::Format { krate, record: RecordKind::NoImplsOf, error })
-    })?;
+    let filter = tables.filter_view(krate).map_err(TablesReadError::Lookup)?;
     if filter.krate() != krate {
         return Err(TablesReadError::Lookup(ImplLookupError::WrongCrate {
             krate,
@@ -3462,6 +3632,56 @@ mod read_id_tests {
 
         // Old `bzimpl2` magic must be refused cleanly.
         assert!(matches!(check_framed(krate, b"bzimpl2\0\0\0\0\0\0\0\0\0"), Err(ShelfError::Malformed { at: 0, .. })));
+    }
+
+    #[test]
+    fn shelf_proofs_are_shared_by_readers_and_expire_on_replacement() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = CrateItemKey(ContentId([0x42; 32]));
+        let built = surface::build_impl_index(krate, &[], alloc).expect("empty index");
+        let mut raw = framed(&built, Global);
+        let mut shelf = ImplShelf::new(ImplShelfOpts {});
+        shelf.put_framed(krate, &raw).expect("insert");
+        let checks = Cell::new(0);
+        for _ in 0..3 {
+            let reader = TableSet::lent(&shelf, alloc);
+            // SAFETY: the directory checker is the real DirectoryView::read, with
+            // a counter. The same slot retains the identical immutable range.
+            let view = unsafe {
+                reader.open_impl(krate, ImplPart::Directory, |bytes| {
+                    checks.set(checks.get() + 1);
+                    surface::DirectoryView::read(bytes)
+                }, |bytes| Ok(surface::DirectoryView::trusted(bytes)))
+            }.expect("verified directory");
+            assert_eq!(view.krate(), krate);
+        }
+        assert_eq!(checks.get(), 1);
+        struct Pages<'a>(&'a [u8]);
+        impl ShelfSource for Pages<'_> {
+            fn framed(&self, _: CrateItemKey) -> Option<&[u8]> { Some(self.0) }
+        }
+        let source = Pages(shelf.framed_bytes(krate).unwrap());
+        let shared = SharedPages::new(&source);
+        let empty = ImplShelf::new(ImplShelfOpts {});
+        for _ in 0..3 {
+            let reader = TableSet::paged(&empty, &shared, alloc);
+            // SAFETY: the directory check validates the exact range borrowed from source.
+            unsafe {
+                reader.open_impl(krate, ImplPart::Directory, |bytes| {
+                    checks.set(checks.get() + 1);
+                    surface::DirectoryView::read(bytes)
+                }, |bytes| Ok(surface::DirectoryView::trusted(bytes)))
+            }.unwrap();
+        }
+        assert_eq!(checks.get(), 2, "one check per owner across all paged readers");
+        drop(shared);
+        let table = &shelf.tables[0];
+        assert!(table.filter.get().is_none(), "the directory cannot verify a filter");
+        raw[table.dir_off] ^= 1;
+        shelf.upsert_framed(krate, &raw).expect("valid framing with corrupt directory");
+        let reader = TableSet::lent(&shelf, alloc);
+        assert!(matches!(reader.directory_view(krate), Err(ImplLookupError::Format { record: RecordKind::Directory, .. })));
+        assert_eq!(reader.filter_view(krate).expect("separate valid filter").krate(), krate);
     }
 
     #[test]

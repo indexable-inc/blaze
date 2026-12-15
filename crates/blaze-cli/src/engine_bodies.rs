@@ -566,14 +566,14 @@ pub(crate) struct Ran<'f> {
     note: Option<&'f BodyNote<'f>>,
     /// Offset and length in the stage's findings, stable across row sorts and phases.
     found: FindingRange,
-    /// Its file: an index into the planner's outlines.
-    pub(crate) file: u32,
+    /// Found-file reconciliation can change the outline order before printing.
+    pub(crate) file: Name,
     /// Where its check stood in its stretch (engine_memory.rs `BodyFrames`).
     pub(crate) stretch: InStretch,
 }
 
 impl<'f> Ran<'f> {
-    fn without_check(name: Name, label: &'f str, file: u32) -> Self {
+    fn without_check(name: Name, label: &'f str, file: Name) -> Self {
         Self { name, label, ns: 0, bytes: 0, chain: 0, note: None, found: FindingRange::default(), file, stretch: InStretch::No }
     }
 
@@ -1502,7 +1502,7 @@ pub(crate) struct Held {
 
 struct RefusedCause {
     count: usize,
-    file: u32,
+    file: Name,
 }
 
 /// The stable class of one body's note. The first failed head carries its reason, which has no
@@ -2250,11 +2250,11 @@ impl MemberTookBuf {
 }
 
 /// Terminal outcome of one parallel member-setup job.
-#[derive(Clone, Copy)]
 enum MemberJobStatus {
     Ok,
     Stopped,
     RowOpenFailed(crate::engine_member_rows::RowRefused),
+    OutlineFailed(crate::engine_tasks::DataDigestError),
     FrameReserveFailed,
     Panicked,
 }
@@ -2737,15 +2737,17 @@ fn execute_member_job<'f, 'r, 'snap>(
                 let read = match (records.file_now(0, file), NamesSource::edition_of(records, 0)) {
                     (Some(text), Some(edition)) => {
                         let file_edition = work::FileEdition { syntax: edition, blaze: records.blaze_edition(0) };
-                        let reused_view = file_outline
+                        let same_edition = file_outline
                             .filter(|one| one.edition == file_edition.byte())
-                            .and_then(|one| one.made.as_ref().ok())
-                            .and_then(|record| {
-                                let payload = record.payload_bytes().ok()?;
-                                let view = blaze_surface::FileItemsView::read(payload).ok()?;
-                                Some((record, view))
-                            });
-                        if let Some((outline_record, view)) = reused_view {
+                            .and_then(|one| one.made.as_ref().ok());
+                        if let Some(outline_record) = same_edition {
+                            let view = match crate::engine_tasks::outline_items(outline_record) {
+                                Ok(view) => view,
+                                Err(why) => {
+                                    out.status = MemberJobStatus::OutlineFailed(why);
+                                    return out;
+                                }
+                            };
                             // `RowsIndex` already holds sorted, deduplicated entered bases for
                             // `(rank, file_name)` (derived from `task_rows` over this exact
                             // `outline_record`, `file_cuts`, and `plan_reach`), eliminating both
@@ -3528,7 +3530,7 @@ fn build_member_group<'f, 'r>(
         bodies: 0,
         goals: bstd::sync::Once::new("bodies group goals"),
         shared_any: bstd::sync::Once::new("bodies group shared any-filter"),
-        own_module_cache: bstd::sync::PublishOnce::new(),
+        own_module_cache: std::sync::OnceLock::new(),
         d189_parts,
     });
     BuiltMemberGroup { whole, cut_words, cut_missing, scope_cells, group }
@@ -4131,9 +4133,10 @@ fn apply_member_setup_stage3<'f, 'r, 'h, 'snap, 'a, 'v>(
         let Some(out) = slot.as_mut() else {
             return Err(CliError::Text { what: "a member setup worker did not return its member result (engine_bodies.rs `groups`)" });
         };
-        match out.status {
+        match core::mem::replace(&mut out.status, MemberJobStatus::Ok) {
             MemberJobStatus::Ok => {}
             MemberJobStatus::Stopped => return Ok(Err(("stopped by signal", &[]))),
+            MemberJobStatus::OutlineFailed(why) => return Err(why.into()),
             MemberJobStatus::RowOpenFailed(why) => {
                 return Err(CliError::Text {
                     what: crate::engine_head_notes::leak(g, format_args!("`{}`: its member listing row as made does not open: {why} (engine_member_rows.rs)", ctx.list.root(job.member))),
@@ -4409,9 +4412,11 @@ struct Group<'f, 'r> {
     /// Group-scoped immutable inverted `NoImplsOf` filter shared across all workers and stretches
     /// of this member group (eliminates 32× per-worker `AnyFilterCache` rebuilds).
     shared_any: bstd::sync::Once<Option<blaze_ladder::front2::buckets::SharedAnyFilter>>,
-    /// Group-scoped lock-free per-module verification bitmap for the member's own lazy
-    /// `CrateRecords::names_proof`, initialized once per group across all stretches and workers.
-    own_module_cache: bstd::sync::PublishOnce<blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'static>>>,
+    /// Separate module bitmaps for the member's names and exports records.
+    own_module_cache: std::sync::OnceLock<(
+        blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'static>>,
+        blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'static>>,
+    )>,
     /// D189 CAS sidecar keys (`BZHB` v2 `HeldBodiesRecord`, `BZMT` v5 `TreeRecord`, and optional
     /// `MacroEffect`-enriched `ItemsRecord`) discovered from the member's `CrateScope` record.
     d189_parts: Option<crate::engine_body_plan::CrateD189Parts>,
@@ -4429,24 +4434,16 @@ impl<'f, 'r> Group<'f, 'r> {
         match &self.crates {
             GroupCrates::Opened(crates) => crate::run_names::ScopeCrates::Opened(crates.as_slice()),
             GroupCrates::ByNeed { own, rest } => {
-                let names_proof = if own.records.names_proof.needs_module_cache() {
-                    let cache = match self.own_module_cache.get() {
-                        Some(cache) => Some(cache),
-                        None => {
-                            let built = own.records.names_proof.new_module_cache(heap.shared());
-                            let _ = self.own_module_cache.set(built);
-                            self.own_module_cache.get()
-                        }
-                    };
-                    match cache {
-                        Some(cache) => own.records.names_proof.bind_cache(cache),
-                        None => own.records.names_proof,
-                    }
-                } else {
-                    own.records.names_proof
-                };
+                let (names, exports) = self.own_module_cache.get_or_init(|| (
+                    own.records.names_proof.new_module_cache(heap.shared()),
+                    own.records.exports_proof.new_module_cache(heap.shared()),
+                ));
                 let bound_own = crate::run_names::Crate {
-                    records: crate::front_load::CrateRecords { names_proof, ..own.records },
+                    records: crate::front_load::CrateRecords {
+                        names_proof: own.records.names_proof.bind_cache(names),
+                        exports_proof: own.records.exports_proof.bind_cache(exports),
+                        ..own.records
+                    },
                     ..*own
                 };
                 crate::run_names::ScopeCrates::ByNeed(crate::run_names::ByNeedScope {
@@ -4891,6 +4888,44 @@ fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tas
     Ok(found)
 }
 
+/// Only used within the immutable outline slice of one setup phase.
+fn task_outline(outlined: &[Outlined<'_>], task: &Task) -> Result<u32, EngineCheckError> {
+    let body = task.planned.name;
+    let at = outlined.binary_search_by_key(&task.planned.file, |one| one.name)
+        .map_err(|_| EngineCheckError::Unplaced { body, what: "its file is none of the request's outlines (the ready setup reads back every owed file: engine_check.rs `checking`)" })?;
+    u32::try_from(at).map_err(|_| EngineCheckError::Unplaced { body, what: "its outline index exceeds u32" })
+}
+
+/// Planner slices are sorted. A report over a reordered subset still resolves by name.
+pub(crate) fn outline_for<'o, 'h>(outlined: &'o [Outlined<'h>], file: Name) -> Option<&'o Outlined<'h>> {
+    outlined.binary_search_by_key(&file, |one| one.name).ok().map(|at| &outlined[at])
+        .or_else(|| outlined.iter().find(|one| one.name == file))
+}
+
+/// Profile and test reports cannot return placement errors. Keep the identity and the
+/// failure in the report when the final outline or its checkout path is unavailable.
+pub(crate) fn reported_path<'o>(outlined: &'o [Outlined<'_>], name: Name) -> std::borrow::Cow<'o, str> {
+    let Some(file) = outline_for(outlined, name) else {
+        return std::borrow::Cow::Owned(std::format!("<missing outline for {name:?}>"));
+    };
+    match core::str::from_utf8(&file.path) {
+        Ok(path) => std::borrow::Cow::Borrowed(path),
+        Err(error) => std::borrow::Cow::Owned(std::format!("<invalid UTF-8 path for {name:?}: {error}, bytes {:?}>", file.path.as_slice())),
+    }
+}
+
+/// Resolve body and lint findings against the outlines supplied to the printer.
+pub(crate) fn placement<'o, 'h>(outlined: &'o [Outlined<'h>], file: Name, body: Name) -> Result<(&'o Outlined<'h>, blaze_surface::Edition), EngineCheckError> {
+    let file = outline_for(outlined, file).ok_or(EngineCheckError::Unplaced { body, what: "its file is none of the planner's outlines" })?;
+    let edition = work::FileEdition::from_byte(file.edition).ok_or_else(|| {
+        // Unplaced outlives the request's frames and requires a static reason.
+        let path = reported_path(outlined, file.name);
+        let what = std::format!("its file's edition byte {:#04X} is no edition (file {:?}, path `{path}`)", file.edition, file.name).leak();
+        EngineCheckError::Unplaced { body, what }
+    })?;
+    Ok((file, edition.syntax))
+}
+
 /// Body `one`'s subject (D164, rule 19): its file's checkout path and its item as written, or
 /// its place in its file's outline, both in `frame`. A file that is none of the planner's
 /// outlines or a path that is not UTF-8 is a typed stop naming the body, never a "?".
@@ -4898,9 +4933,9 @@ fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tas
 /// row at a unit's view (`name`) is no part of the outline, and every row of one body names the
 /// same item, so the printer's groups count the body once (engine_lines.rs `grouped_lines`).
 fn body_subject<'p>(one: &Ran<'_>, name: Name, base: Name, outlined: &[Outlined<'_>], frame: &'p Frame) -> Result<blaze_report::finding::Subject<'p>, EngineCheckError> {
-    let file = outlined.get(one.file as usize).ok_or(EngineCheckError::Unplaced { body: name, what: "its file is none of the planner's outlines" })?;
+    let (file, _) = placement(outlined, one.file, name)?;
     let path = core::str::from_utf8(&file.path).map_err(|_| EngineCheckError::Unplaced { body: name, what: "its file's checkout path is not UTF-8" })?;
-    let item = bstd::mem::format_in!(frame, "{}", crate::engine_body_plan::Named::of(one.label, outlined, one.file, base));
+    let item = bstd::mem::format_in!(frame, "{}", crate::engine_body_plan::Named::of(one.label, file, base));
     let item: &'p str = item.into_bump_str();
     Ok(blaze_report::finding::Subject::Item { file: work::held_str(path, frame), item })
 }
@@ -5052,8 +5087,8 @@ pub(crate) struct BodiesStage<'f> {
     item_tasks: u64,
     /// Bodies of files no member crate of the graph holds: checked by no crate, counted.
     pub(crate) ownerless: u32,
-    /// Their files, by outline index, sorted and once each.
-    ownerless_files: Vec<u32, Global>,
+    /// Their files, by name, sorted and once each.
+    ownerless_files: Vec<Name, Global>,
     /// The phase's wall time, ns, and the runs it was cut into.
     pub(crate) wall_ns: u64,
     pub(crate) runs: u32,
@@ -5526,17 +5561,8 @@ enum DepFilePin {
 enum CachedDepData {
     /// Zero-copy CAS hit in the current phase's committed snapshot (0 heap bytes copied).
     Snapshot,
-    /// Cold CAS miss: one 16-aligned buffer storing `[plain_head | file_items]` at
-    /// `bytes[start..start + record_len]`. Because `plain_head` is padded to
-    /// `blaze_drive::record::PAYLOAD_ALIGN` (16), `bytes[start + head_len..start + record_len]`
-    /// is also 16-aligned `FileItems` bytes ready for zero-copy `FileItemsView::read`, while
-    /// `bytes[start..start + record_len]` is ready for `store.put` at phase merge.
-    Owned {
-        bytes: Vec<u8, SharedAlloc<'static>>,
-        start: usize,
-        head_len: usize,
-        record_len: usize,
-    },
+    /// Cold CAS miss, with validation tied to the final aligned allocation.
+    Owned(crate::front_load::OwnedPackRecord),
     /// Shared 16-aligned `[plain_head | file_items]` buffer from command-wide
     /// [`crate::front_load::SharedPackOutlines`], zero-copy shared across `Heads` and `Bodies`
     /// and persisted deterministically to CAS at `Bodies` merge.
@@ -5573,14 +5599,6 @@ impl CachedDepFile {
         raw: &[u8],
         alloc: SharedAlloc<'static>,
     ) -> Self {
-        let head_len = head.len();
-        let record_len = head_len.saturating_add(raw.len());
-        let cap = record_len.saturating_add(15);
-        let mut bytes: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(cap, alloc);
-        let pad = bytes.as_ptr().addr().wrapping_neg() & 15;
-        bytes.resize(pad, 0);
-        bytes.extend_from_slice(head);
-        bytes.extend_from_slice(raw);
         Self {
             world_at,
             index,
@@ -5590,17 +5608,14 @@ impl CachedDepFile {
             surface,
             key,
             pin,
-            data: CachedDepData::Owned { bytes, start: pad, head_len, record_len },
+            data: CachedDepData::Owned(crate::front_load::OwnedPackRecord::from_record(head, raw, alloc)),
         }
     }
 
     fn record_bytes(&self) -> Option<&[u8]> {
         match &self.data {
             CachedDepData::Snapshot => None,
-            CachedDepData::Owned { bytes, start, record_len, .. } => {
-                let end = start.checked_add(*record_len)?;
-                bytes.get(*start..end)
-            }
+            CachedDepData::Owned(record) => record.record_bytes(),
             CachedDepData::Shared(record) => record.record_bytes(),
         }
     }
@@ -5608,11 +5623,7 @@ impl CachedDepFile {
     fn file_items_bytes(&self) -> Option<&[u8]> {
         match &self.data {
             CachedDepData::Snapshot => None,
-            CachedDepData::Owned { bytes, start, head_len, record_len } => {
-                let from = start.checked_add(*head_len)?;
-                let end = start.checked_add(*record_len)?;
-                bytes.get(from..end)
-            }
+            CachedDepData::Owned(record) => record.file_items_bytes(),
             CachedDepData::Shared(record) => record.file_items_bytes(),
         }
     }
@@ -5633,10 +5644,10 @@ impl CachedDepFile {
             });
         }
         match &self.data {
-            CachedDepData::Snapshot => match snapshot.get(self.key) {
+            CachedDepData::Snapshot => match snapshot.get_pack(self.key) {
                 Ok(Some(bytes)) => {
                     let check_expected = if check_surface { expected_surface } else { self.surface };
-                    let (surface, view) = crate::front_load::open_pack_file_items(bytes, index, self.text_digest, check_expected)?;
+                    let (surface, view) = bytes.open(index, self.text_digest, check_expected)?;
                     Ok(blaze_scope::items_record::CurrentFile { view, text, surface })
                 }
                 Ok(None) => Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
@@ -5650,18 +5661,12 @@ impl CachedDepFile {
                     why: crate::front_load::store_refusal(self.key, error),
                 }),
             },
-            CachedDepData::Owned { .. } | CachedDepData::Shared(_) => {
-                let Some(bytes) = self.file_items_bytes() else {
-                    return Err(blaze_scope::items_record::ItemsRecordError::FileItemsUnavailable {
-                        file: index,
-                        what: "cached dependency FileItems slice bounds invalid (engine_bodies.rs)",
-                        why: blaze_scope::items_record::OpenRefusal::Found,
-                    });
-                };
-                let view = blaze_surface::FileItemsView::read(bytes)
-                    .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
-                Ok(blaze_scope::items_record::CurrentFile { view, text, surface: self.surface })
-            }
+            CachedDepData::Owned(record) => Ok(blaze_scope::items_record::CurrentFile {
+                view: record.file_items(index)?, text, surface: self.surface,
+            }),
+            CachedDepData::Shared(record) => Ok(blaze_scope::items_record::CurrentFile {
+                view: record.file_items(index)?, text, surface: self.surface,
+            }),
         }
     }
 }
@@ -5910,9 +5915,9 @@ impl DependencyFiles {
         //    (`FileItemsSurfaceConflict`), never silently re-outlined.
         let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
         let cas_key = crate::front_load::pack_file_items_key(edition, digest);
-        match snapshot.get(cas_key) {
+        match snapshot.get_pack(cas_key) {
             Ok(Some(bytes)) => {
-                let (surface, view) = match crate::front_load::open_pack_file_items(bytes, index, digest, expected_surface) {
+                let (surface, view) = match bytes.open(index, digest, expected_surface) {
                     Ok(opened) => opened,
                     Err(blaze_scope::items_record::ItemsRecordError::FileItemsSurfaceConflict { .. }) if self.silent_cas_conflict() => {
                         return Ok(None);
@@ -5989,6 +5994,9 @@ impl DependencyFiles {
             }
             let head = crate::front_load::pack_file_items_head(cas_key, digest, surface, raw.len(), alloc);
             let candidate = CachedDepFile::from_record(world_at, index, ed, text.len(), digest, surface, cas_key, pin, &head, &raw, self.heap.shared());
+            if let CachedDepData::Owned(record) = &candidate.data {
+                record.file_items(index)?;
+            }
             Ok(ColdDepOutline::Publish { hash, world_at, index, edition: ed, text_len: text.len(), digest, candidate })
         })
     }
@@ -6193,28 +6201,6 @@ impl DependencyFiles {
     }
 }
 
-/// Whether `outlines` (sorted by slot `Name`) holds the planned outline for checkout path `real`
-/// (either at its literal path or at its `x.rs` module slot for `x/mod.rs`).
-fn outline_exists(outlines: &[Outlined<'_>], real: &str, alloc: blaze_own::Alloc<'_>) -> bool {
-    let locate = |slot: Name| {
-        outlines
-            .binary_search_by_key(&slot, |one| one.name)
-            .ok()
-            .and_then(|i| outlines.get(i))
-            .is_some_and(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition))
-    };
-    if locate(Name::file(real.as_bytes())) {
-        return true;
-    }
-    let Some(stem) = crate::sweep::module_slot_stem(real) else { return false };
-    with alloc = alloc {
-        let mut slot = crate::guarded::Scratch::with_capacity(stem.len() + 3);
-        slot.extend_from_slice(stem.as_bytes());
-        slot.extend_from_slice(b".rs");
-        locate(Name::file(slot.as_slice()))
-    }
-}
-
 /// Stretch-local [`blaze_ladder::front2::source::Load`] over [`crate::front_load::StoreLoad`]:
 /// reuses each crate's already-verified `CrateRecords::names_proof` (avoiding repeat
 /// `Verified::check` per stretch), answers `proc_macro` directly from the crate graph (avoiding
@@ -6276,7 +6262,7 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
         let Some(package) = self.packages.get(krate) else { return Ok(None) };
         let Some(full) = path.in_package(package, self.alloc) else { return Ok(None) };
         if let Some(real) = full.strip_prefix("/0/")
-            && (!self.has_unread_outlines || outline_exists(self.outlines, real, self.alloc))
+            && (!self.has_unread_outlines || crate::job_texts::checkout_outline(self.outlines, real, None, self.alloc).is_some())
         {
             return self.inner.file_items(krate, index, path, surface, syntax, blaze, bump);
         }
@@ -6418,6 +6404,7 @@ fn open_stretch_records<'n>(
             root,
             frame,
             packs,
+            outlined: Some(outlines),
             corrected,
             env: env.map(|env| (0, env)),
             envs: None,
@@ -6879,13 +6866,12 @@ const _: () = assert!(core::mem::size_of::<Result<(Buffer<'static>, SVec<'static
 /// borrows the stage itself, whose frame-held parts (its findings, its notes) are the
 /// coordinator's alone: the phase path's workers and the `Ready` driver's `BodyCheck` kind
 /// (engine_ready_check.rs) hold this view across threads (rule 30: one view, both drivers).
-#[derive(Clone, Copy)]
 pub(crate) struct StageReads<'v> {
     shelf: &'v ImplShelf,
     /// Where a crate the shelf lacks is read from on a body's first probe (the `Ready` driver's
     /// stored rows, engine_shelf_pages.rs); `None` on the phase path, whose shelf holds every
     /// crate's tables before the bodies run (engine_heads.rs `complete`).
-    source: Option<&'v dyn blaze_ladder::front2::buckets::ShelfSource>,
+    source: Option<blaze_own::Box<blaze_ladder::front2::buckets::SharedPages<'v>, Global>>,
     heads_failed: &'v crate::engine_head_notes::Failed,
     scope_reads: crate::engine_scope_reads::ScopeReadsAs,
     unsafe_policy: crate::names::UnsafePolicy,
@@ -6898,7 +6884,6 @@ pub(crate) struct StageReads<'v> {
 /// where `Prepared` is not (its setup's own lists, `Found::took`, are on a one-thread
 /// allocator). A run is [`Shared`] over this and its own digests ([`BodyRunner::over`]): one
 /// shape for both drivers (rule 30).
-#[derive(Clone, Copy)]
 pub(crate) struct BodyRunner<'v, 'f, 'r> {
     grains: &'v ReadGrains<'static>,
     outlined: &'v [Outlined<'v>],
@@ -6952,7 +6937,7 @@ impl From<NotInSetup> for EngineCheckError {
 
 impl<'v, 'f, 'r> BodyRunner<'v, 'f, 'r> {
     /// What a run reads: this setup's parts over today's digests `reads`.
-    fn over<'x, 'a, R: ?Sized + CellDigests>(&self, reads: &'x R) -> Shared<'x, 'a, 'f, 'r, R>
+    fn over<'x, 'a, R: ?Sized + CellDigests>(&'x self, reads: &'x R) -> Shared<'x, 'a, 'f, 'r, R>
     where
         'v: 'x,
     {
@@ -6976,7 +6961,7 @@ impl<'v, 'f, 'r> BodyRunner<'v, 'f, 'r> {
             rows_in: core::marker::PhantomData,
             heap: self.heap,
             shelf: self.stage.shelf,
-            source: self.stage.source,
+            source: self.stage.source.as_deref().map(|pages| pages as &dyn blaze_ladder::front2::buckets::ShelfSource),
             seeds: self.seeds,
             heads_failed: self.stage.heads_failed,
             scope_reads: self.stage.scope_reads,
@@ -7056,12 +7041,6 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
             by_need,
             dep_files: &self.dep_files,
         }
-    }
-
-    /// What the runs read, over today's digests `reads`, the stage's view `stage` and the
-    /// request's scope records `by_need`.
-    fn shared<'v, 'a, R: ?Sized + CellDigests>(&'v self, found: &'v Found<'f, 'r>, stage: StageReads<'v>, reads: &'v R, by_need: &'v dyn crate::front_load::OpenByNeed) -> Shared<'v, 'a, 'f, 'r, R> {
-        self.runner_of(found, stage, by_need).over(reads)
     }
 
     /// The runner every body run of this setup borrows (the `Ready` driver's `BodyCheck` kind,
@@ -7223,7 +7202,7 @@ impl<'f> BodiesStage<'f> {
     /// [`Self::reads_view`] whose runs read a crate the shelf lacks from `source` on their
     /// first probe of it (the `Ready` driver, D187: only the crates its bodies probe are read).
     pub(crate) fn reads_paged<'v>(&'v self, source: &'v dyn blaze_ladder::front2::buckets::ShelfSource) -> StageReads<'v> {
-        StageReads { source: Some(source), ..self.reads_view() }
+        StageReads { source: Some(blaze_own::Box::new_in(blaze_ladder::front2::buckets::SharedPages::new(source), Global)), ..self.reads_view() }
     }
 
     pub(crate) fn new(scope_reads: crate::engine_scope_reads::ScopeReadsAs) -> BodiesStage<'f> {
@@ -7692,8 +7671,8 @@ impl<'f> BodiesStage<'f> {
     /// The paths of the first files (8 at most) whose bodies no member crate holds.
     pub(crate) fn ownerless_paths(&self, outlined: &[Outlined<'_>]) -> std::vec::Vec<std::string::String, Global> {
         let mut paths = std::vec::Vec::new_in(Global);
-        for at in self.ownerless_files.iter().take(8) {
-            paths.push(outlined.get(*at as usize).map_or_else(|| std::string::String::from("?"), |one| std::string::String::from_utf8_lossy(&one.path).into_owned()));
+        for file in self.ownerless_files.iter().take(8) {
+            paths.push(reported_path(outlined, *file).into_owned());
         }
         paths
     }
@@ -7855,8 +7834,7 @@ impl<'f> BodiesStage<'f> {
                 let reach = self.reach.take();
                 return stopped_out(self, reach, snapshot_owner, expansion_keys);
             }
-            let at = handles.outlined.binary_search_by(|one| one.name.cmp(&task.planned.file)).map_err(|_| EngineCheckError::Unplaced { body: task.planned.name, what: "its file is none of the request's outlines (the ready setup reads back every owed file: engine_check.rs `checking`)" })?;
-            owed.push(u32::try_from(at).unwrap_or(u32::MAX));
+            owed.push(task_outline(handles.outlined, task)?);
         }
         owed.sort_unstable();
         owed.dedup();
@@ -7937,7 +7915,7 @@ impl<'f> BodiesStage<'f> {
                 return stopped_out(self, reach, snapshot_owner, expansion_keys);
             }
             let name = task.planned.name;
-            let file = handles.outlined.binary_search_by(|one| one.name.cmp(&task.planned.file)).map_or(u32::MAX, |at| u32::try_from(at).unwrap_or(u32::MAX));
+            let file = task.planned.file;
             // Each refusal with the cells it is a function of (plan row A8): its failed row
             // stands on them until one moves. A stop of the whole stage reads what `groups` says
             // it is a function of, including the absent graph. A pack that could not be opened
@@ -7980,11 +7958,8 @@ impl<'f> BodiesStage<'f> {
                             // `views_of`). Counted by its verdict in the plan's line.
                             match found.took.get(took as usize).map(|one| (one, one.item)) {
                                 Some((one, Ok((group, items)))) => {
-                                    if file as usize >= handles.outlined.len() {
-                                        return Err(EngineCheckError::Unplaced { body: name, what: "its file is none of the planner's outlines" }.into());
-                                    }
                                     let held = plan_cells().into_bump_slice();
-                                    ones.push(One { task: *task, items, group, file, label: one.label, place: one.place, held, part: None, costs: one.costs, asked: one.asked });
+                                    ones.push(One { task: *task, items, group, file: task_outline(handles.outlined, task)?, label: one.label, place: one.place, held, part: None, costs: one.costs, asked: one.asked });
                                     continue;
                                 }
                                 // A taken body is one its records hold (`BodyIs::Held` is an
@@ -8055,7 +8030,7 @@ impl<'f> BodiesStage<'f> {
             let label = match label.is_empty() {
                 true => {
                     let base = crate::engine_body_plan::row_named(&rows, name).map_or(name, |row| row.base);
-                    planned_label(&mut labels, &cx, handles.root, handles.outlined, file, base, frame)
+                    planned_label(&mut labels, &cx, handles.root, handles.outlined, task_outline(handles.outlined, task)?, base, frame)
                 }
                 false => label,
             };
@@ -8237,7 +8212,8 @@ impl<'f> BodiesStage<'f> {
                 Some(source) => self.reads_paged(source),
                 None => self.reads_view(),
             };
-            let shared = prepared.shared(found, stage_reads, &view, &by_need);
+            let runner = prepared.runner_of(found, stage_reads, &by_need);
+            let shared = runner.over(&view);
             let caps = WorkerFrameCaps::for_workers(1);
             let mut scratch = Frame::with_reserve(BODY_SCRATCH, bstd::mem::Tag::Diagnostics).ok();
             let mut freeze_scratch = blaze_ladder::front2::tables::head::FreezeScratch::new(FREEZE_SCRATCH, caps.freeze_scratch_keep, bstd::mem::Tag::Infer).ok();
@@ -8269,12 +8245,14 @@ impl<'f> BodiesStage<'f> {
                     (start, crate::engine_times::ns(prepared.clock.now().since_start()))
                 };
                 if handles.board.stopping().is_some() {
+                    drop(runner);
                     self.wall_ns = self.wall_ns.saturating_add(handles.clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)));
                     return Ok(MadeFacts { bytes: SVec::new_in(at_phase), index: SVec::new_in(at_phase) });
                 }
                 buffers.push((out, ran, run_out));
                 spans.push(span);
             }
+            drop(runner);
             self.seeds.add(&tally);
         } else if !runs.is_empty() {
             let mut keyed = Vec::with_capacity_in(runs.len(), heap.alloc());
@@ -8300,7 +8278,8 @@ impl<'f> BodiesStage<'f> {
                     Some(source) => self.reads_paged(source),
                     None => self.reads_view(),
                 };
-                let shared = prepared.shared(found, stage_reads, &view, &by_need);
+                let runner = prepared.runner_of(found, stage_reads, &by_need);
+                let shared = runner.over(&view);
                 let runs_slice = runs.as_slice();
                 let queues = &queues;
                 let clock = prepared.clock;
@@ -9003,7 +8982,8 @@ impl<'f> BodiesStage<'f> {
         // A row of a body two units or more reach (D191) opens its block with its view: the
         // body, its place among the units and each unit's label (engine_lines.rs `VIEW`), so the
         // printer folds the body's rows' equal findings and names the view of the rest.
-        let says = one.found.len != 0 || one.said().is_some() || one.note.and_then(|note| note.head_failed).is_some();
+        let placed = (one.found.len != 0).then(|| placement(outlined, one.file, name)).transpose()?;
+        let says = placed.is_some() || one.said().is_some() || one.note.and_then(|note| note.head_failed).is_some();
         let row = self.shared_rows.as_deref().and_then(|rows| crate::engine_body_plan::row_named(rows, name));
         if let (true, Some(row), Some(reach)) = (says, row, self.reach.as_ref()) {
             let mut units: Vec<crate::engine_lines::ViewUnit<'_>, &Frame> = Vec::new_in(frame);
@@ -9014,11 +8994,9 @@ impl<'f> BodiesStage<'f> {
             }
             lines.view(name, row.base, row.at, &units);
         }
-        if one.found.len != 0 {
-            let file = outlined.get(one.file as usize).ok_or(EngineCheckError::Unplaced { body: name, what: "its file is none of the planner's outlines" })?;
-            let edition = work::FileEdition::from_byte(file.edition).ok_or(EngineCheckError::Unplaced { body: name, what: "its file's edition byte is no edition" })?.syntax;
+        if let Some((file, edition)) = placed {
             let start = one.found.start as usize;
-            let findings = self.findings.as_deref().and_then(|all| all.get(start..start + one.found.len as usize))
+            let findings = self.findings.as_deref().and_then(|all| all.get(start..)?.get(..one.found.len as usize))
                 .ok_or(EngineCheckError::Unplaced { body: name, what: "its finding range is outside the Bodies stage's list" })?;
             for found in findings {
                 match found.at {
@@ -9320,7 +9298,7 @@ impl<'f> BodiesStage<'f> {
     /// paths), bodies per second of CPU, and the phase's wall against its CPU.
     pub(crate) fn profile(&self, outlined: &[Outlined<'_>], workers: NonZeroU32, into: &mut blaze_own::String<&Frame>) {
         use core::fmt::Write as _;
-        let mut checked: std::vec::Vec<(u64, Name, u32), Global> = std::vec::Vec::new_in(Global);
+        let mut checked: std::vec::Vec<(u64, Name, Name), Global> = std::vec::Vec::new_in(Global);
         checked.extend(self.ran.iter().filter(|one| one.note.is_none() && one.ns > 0).map(|one| (one.ns, one.name, one.file)));
         checked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let sum: u64 = checked.iter().map(|one| one.0).sum();
@@ -9376,7 +9354,7 @@ impl<'f> BodiesStage<'f> {
         let mut rest_classes = 0usize;
         for (at, (cause, stats)) in ordered.iter().enumerate() {
             if at < REFUSED_CAUSES_SHOWN {
-                let path = outlined.get(stats.file as usize).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
+                let path = reported_path(outlined, stats.file);
                 let _ = writeln!(into, "bodies: refused by cause: {} {} (first: {path})", stats.count, cause);
             } else {
                 rest += stats.count;
@@ -9608,13 +9586,13 @@ impl<'f> BodiesStage<'f> {
             let _ = writeln!(into, "bodies: d189 held bodies matched {}", self.d189_held_bodies);
         }
         for (ns, _, file) in checked.iter().take(10) {
-            let path = outlined.get(*file as usize).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
+            let path = reported_path(outlined, *file);
             let _ = writeln!(into, "bodies: slow  {:>9} us  {path}", ns / 1000);
         }
         // The most one body grew its stretch's frame by, and which body (the frame's cap is
         // `BODIES_FRAME`; a stretch ends past `STRETCH_FULL`).
         if let Some(most) = self.ran.iter().max_by(|a, b| a.bytes.cmp(&b.bytes).then(b.name.cmp(&a.name))).filter(|one| one.bytes > 0) {
-            let path = outlined.get(most.file as usize).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
+            let path = reported_path(outlined, most.file);
             let used_up = self.ran.iter().filter(|one| matches!(one.said(), Some(Said::FrameUsedUp { .. }))).count();
             let _ = writeln!(into, "bodies: largest frame a body used: {} bytes, `{}` in {path} (of {BODIES_FRAME} reserved a stretch, a stretch ends past {STRETCH_FULL}); {used_up} body(ies) used one up", most.bytes, most.label);
         }
@@ -10365,7 +10343,7 @@ fn unmade_cell(error: &FreezeError) -> Unmade {
         FreezeError::NoWant { .. } => Unmade::Unnamed,
         // A cell asked that is no cell, bytes that do not read, or the driver's own signal
         // escaping it: faults of the engine, never of the project's head.
-        FreezeError::NotACell { .. } | FreezeError::Read { .. } | FreezeError::Unfrozen { .. } => Unmade::Engine,
+        FreezeError::OwnerScope { .. } | FreezeError::NotACell { .. } | FreezeError::Read { .. } | FreezeError::Unfrozen { .. } => Unmade::Engine,
     }
 }
 
@@ -10990,14 +10968,14 @@ fn refuse<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
             local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
             out.push(done, Stands::ByReads);
             run_out.notes.push((ran.len(), Said::Refused(why), None));
-            ran.push(Ran::without_check(one.task.planned.name, one.label, one.file));
+            ran.push(Ran::without_check(one.task.planned.name, one.label, one.task.planned.file));
         }
     } else {
         for one in rest {
             let (done, stands) = Outcome::owed(&one.task, alloc);
             out.push(done, stands);
             run_out.notes.push((ran.len(), Said::Refused(why), None));
-            ran.push(Ran::without_check(one.task.planned.name, one.label, one.file));
+            ran.push(Ran::without_check(one.task.planned.name, one.label, one.task.planned.file));
         }
     }
     rest.len()
@@ -11192,7 +11170,7 @@ fn join_slices<'a, 'b, 'f>(
             raw_reads.truncate(len);
         }
         let mut ran: SVec<'b, Ran<'f>> = SVec::with_capacity_in(1, at_phase);
-        ran.push(Ran { name, label: entry.label, ns, bytes, chain: entry.place.chain, note: None, found: FindingRange::default(), file: entry.file, stretch });
+        ran.push(Ran { name, label: entry.label, ns, bytes, chain: entry.place.chain, note: None, found: FindingRange::default(), file: entry.task.planned.file, stretch });
         // Any consumed slice can have read unnamed data, even if it checked successfully.
         let stands = if owed { Stands::OwedNextRequest } else { Stands::ByReads };
         if let Some(at) = stopped {
@@ -12838,7 +12816,7 @@ where
         }
         let ns = clock.now().since(began).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         let bytes = frame.used().saturating_sub(at_start) as u64;
-        ran.push(Ran { name, label: one.label, ns, bytes, chain: one.place.chain, note: None, found: FindingRange::default(), file: one.file, stretch });
+        ran.push(Ran { name, label: one.label, ns, bytes, chain: one.place.chain, note: None, found: FindingRange::default(), file: one.task.planned.file, stretch });
         out.push(result.done, result.stands);
         drop(result.found);
         drop(result.locals);
@@ -15891,6 +15869,64 @@ mod worker_frame_caps_tests {
         assert!((stats.wall_over_ideal - 4.0).abs() < 1e-6);
     }
 
+    #[test]
+    fn body_findings_follow_the_file_name_across_found_file_reconciliation() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Query).expect("test frame");
+        let shared = blaze_own::testing::heap().shared();
+        let outline = |slot: u8, bytes: &[u8], edition: u8| {
+            let name = Name::new(Kind::FileItems, ContentId([slot; 32]));
+            let mut path = SVec::new_in(shared);
+            path.extend_from_slice(bytes);
+            Outlined {
+                name,
+                path,
+                source: ContentId::of("test source", bytes),
+                outline_source: ContentId::of("test outline", bytes),
+                edition,
+                made: Ok(work::Record::new_in(name, shared)),
+            }
+        };
+        let body = Name::new(Kind::BodyCheck, ContentId([3; 32]));
+        let initial = [outline(2, b"src/lib.rs", blaze_surface::Edition::E2024.byte())];
+        let mut stage = BodiesStage::new(crate::engine_scope_reads::ScopeReadsAs::Cells);
+        stage.ran.push(Ran {
+            found: FindingRange { start: 0, len: 1 },
+            ..Ran::without_check(body, "run", initial[0].name)
+        });
+        let mut findings = Vec::new_in(&frame);
+        findings.push(BodyFinding { rule: 1, at: FoundAt::Start, message: b"diagnostic" });
+        stage.findings = Some(findings);
+
+        let [source] = initial;
+        let mut reconciled = [outline(1, b"data.txt", blaze_drive::record::DATA_FILE), source];
+        assert!(reconciled[0].name < reconciled[1].name);
+        assert_eq!(reconciled[0].edition, 0xD0);
+        let mut lines = crate::engine_lines::Lines::new_in(shared);
+        stage.lines(body, &reconciled, &mut lines, &frame).expect("place the source finding");
+        let (name, block) = lines.blocks().next().expect("placed finding");
+        assert_eq!(name, body);
+        assert!(block.windows(b"src/lib.rs".len()).any(|bytes| bytes == b"src/lib.rs"));
+
+        reconciled.reverse();
+        assert_eq!(reported_path(&reconciled, stage.ran[0].file), "src/lib.rs");
+        reconciled.reverse();
+
+        // Filtering out the original file must not redirect the finding to its old slot.
+        let missing = reported_path(&reconciled[..1], reconciled[1].name);
+        assert!(missing.contains("missing outline") && missing.contains(std::format!("{:?}", reconciled[1].name).as_str()));
+        let invalid = [outline(2, b"src/\xff", blaze_surface::Edition::E2024.byte())];
+        let path = reported_path(&invalid, invalid[0].name);
+        assert!(path.contains("invalid UTF-8") && path.contains(std::format!("{:?}", invalid[0].name).as_str()));
+        let mut rejected = crate::engine_lines::Lines::new_in(shared);
+        assert!(matches!(stage.lines(body, &reconciled[..1], &mut rejected, &frame), Err(EngineCheckError::Unplaced { .. })));
+        stage.ran[0].file = reconciled[0].name;
+        let error = stage.lines(body, &reconciled, &mut rejected, &frame).expect_err("data is no source edition");
+        let EngineCheckError::Unplaced { body: failed, what } = error else { panic!("expected an unplaced body") };
+        assert_eq!(failed, body);
+        assert!(what.contains("0xD0") && what.contains("data.txt") && what.contains(std::format!("{:?}", reconciled[0].name).as_str()), "{what}");
+        assert!(rejected.blocks().next().is_none());
+    }
+
     /// Regression test: re-entering a body in a later `Bodies` wave must replace its earlier failed
     /// `Ran` entry instead of leaving a stale duplicate that poisons `BodiesStage::whole()` with
     /// `NOT checked: types` (`exit_code: 3`) despite zero findings.
@@ -15906,8 +15942,8 @@ mod worker_frame_caps_tests {
 
         let mut stage = BodiesStage::new(crate::engine_scope_reads::ScopeReadsAs::Cells);
         let mut wave1: Vec<Ran<'_>, Global> = Vec::new_in(Global);
-        wave1.push(Ran { note: Some(note), ..Ran::without_check(body_b, "b", 0) });
-        wave1.push(Ran::without_check(body_a, "a", 0));
+        wave1.push(Ran { note: Some(note), ..Ran::without_check(body_b, "b", Name::file(b"src/lib.rs")) });
+        wave1.push(Ran::without_check(body_a, "a", Name::file(b"src/lib.rs")));
         stage.merge_ran(&mut wave1);
         assert_eq!(stage.ran.len(), 2);
         assert!(!stage.whole(), "failed wave-1 entry must mark stage not whole");
@@ -15915,7 +15951,7 @@ mod worker_frame_caps_tests {
 
         // Wave 2 re-runs `body_b` cleanly: `merge_ran` replaces the stale failed row.
         let mut wave2: Vec<Ran<'_>, Global> = Vec::new_in(Global);
-        wave2.push(Ran::without_check(body_b, "b", 0));
+        wave2.push(Ran::without_check(body_b, "b", Name::file(b"src/lib.rs")));
         stage.merge_ran(&mut wave2);
         assert_eq!(stage.ran.len(), 2, "re-entered body must replace prior Ran entry, not duplicate");
         assert!(stage.whole(), "clean re-entry must restore BodiesStage::whole()");

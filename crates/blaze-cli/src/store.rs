@@ -214,17 +214,91 @@ pub trait Store<'m> {
 /// snapshot and can be read concurrently by body workers without borrowing the mutable command
 /// store.
 pub(crate) struct StoreSnapshot {
+    // Fields drop in declaration order. Retire proofs before releasing their backing.
+    pack_checks: [bstd::sync::RwLock<PackChecks>; 32],
     inner: Snapshot<blaze_mem::Kept>,
     expansion_demands: bstd::sync::CachePadded<AtomicU64>,
 }
 
 pub(crate) type SharedSnapshot = Arc<StoreSnapshot, blaze_mem::Kept>;
 
+type PackChecks = blaze_hash::Map<
+    (usize, usize),
+    Arc<crate::front_load::FileItemsCheck, blaze_mem::Kept>,
+    blaze_hash::FixedState,
+    blaze_mem::Kept,
+>;
+
+/// Only get_pack can pair these bytes with their owning mapping's checks.
+pub(crate) struct SnapshotPack<'a> {
+    key: Key,
+    bytes: &'a [u8],
+    owner: &'a StoreSnapshot,
+}
+
+impl<'a> SnapshotPack<'a> {
+    #[expect(unsafe_code, reason = "the snapshot pins each checked payload until drop")]
+    pub(crate) fn open(
+        &self,
+        file: u32,
+        digest: ContentId,
+        surface: ContentId,
+    ) -> Result<(ContentId, blaze_surface::FileItemsView<'a>), blaze_scope::items_record::ItemsRecordError> {
+        use blaze_scope::items_record::{ItemsRecordError, OpenRefusal};
+        let (found, payload) = crate::front_load::pack_payload(self.bytes, self.key, file, digest)?;
+        let range = (payload.as_ptr().addr(), payload.len());
+        let shard = &self.owner.pack_checks[(range.0 >> 4) % self.owner.pack_checks.len()];
+        let existing = shard.read().get(&range).map(Share::share);
+        let check = existing.unwrap_or_else(|| {
+            let mut checks = shard.write();
+            Share::share(checks.entry(range).or_insert_with(|| {
+                Arc::new_in(crate::front_load::FileItemsCheck::default(), CAS_PAR_ALLOC)
+            }))
+        });
+        // SAFETY: the snapshot pins immutable mapped segments (including lazy
+        // mappings) and published arena bytes below its watermark until drop.
+        // Only this exact address and length in this owner can reach the cell.
+        let view = unsafe { check.read(payload) }.map_err(|why| ItemsRecordError::FileItemsRead { file, why })?;
+        if view.file() != digest {
+            return Err(ItemsRecordError::FileItemsUnavailable {
+                file,
+                what: "cached pack FileItems view digest disagrees with file text (store.rs)",
+                why: OpenRefusal::Found,
+            });
+        }
+        if found != surface {
+            return Err(ItemsRecordError::FileItemsSurfaceConflict { file, expected: surface, found });
+        }
+        Ok((found, view))
+    }
+}
+
 impl StoreSnapshot {
+    fn new(inner: Snapshot<blaze_mem::Kept>) -> Self {
+        Self {
+            pack_checks: core::array::from_fn(|_| bstd::sync::RwLock::new("snapshot FileItems checks", blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::FixedState, alloc: CAS_PAR_ALLOC, capacity: None,
+            }))),
+            inner,
+            expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pack_validations(&self) -> usize {
+        self.pack_checks.iter().map(|shard| {
+            shard.read().iter().map(|(_, check)| check.validations()).sum::<usize>()
+        }).sum()
+    }
+
+    pub(crate) fn get_pack(&self, key: Key) -> Result<Option<SnapshotPack<'_>>, blaze_cas::plain::SnapshotError> {
+        Ok(self.get(key)?.map(|bytes| SnapshotPack { key, bytes, owner: self }))
+    }
+
     pub(crate) fn from_lent(lent: &CommandLent) -> Result<SharedSnapshot, blaze_cas::plain::SnapshotError> {
         let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
         let inner = lent.snapshot_in(alloc)?;
-        Ok(Arc::new_in(Self { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc))
+        Ok(Arc::new_in(StoreSnapshot::new(inner), alloc))
     }
 
     /// Lazy on-demand snapshot from `lent`: maps 0 extra segments upfront on native OS drivers
@@ -232,7 +306,7 @@ impl StoreSnapshot {
     pub(crate) fn from_lent_lazy(lent: &CommandLent) -> Result<SharedSnapshot, blaze_cas::plain::SnapshotError> {
         let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
         let inner = lent.open_lazy_snapshot_in(alloc)?;
-        Ok(Arc::new_in(Self { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc))
+        Ok(Arc::new_in(StoreSnapshot::new(inner), alloc))
     }
 
     pub(crate) fn get_pointed_code(&self, key: CodeKey) -> Result<Option<(CodeKey, &[u8])>, blaze_cas::plain::SnapshotError> {
@@ -1974,13 +2048,13 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
     fn snapshot(&self) -> Result<Option<SharedSnapshot>, CliError> {
         let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
         let inner = self.place.snapshot_in(alloc)?;
-        Ok(Some(Arc::new_in(StoreSnapshot { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc)))
+        Ok(Some(Arc::new_in(StoreSnapshot::new(inner), alloc)))
     }
 
     fn lazy_snapshot(&self) -> Result<Option<SharedSnapshot>, CliError> {
         let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
         let inner = self.place.lazy_snapshot_in(alloc)?;
-        Ok(Some(Arc::new_in(StoreSnapshot { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc)))
+        Ok(Some(Arc::new_in(StoreSnapshot::new(inner), alloc)))
     }
 
     fn public_crates(&mut self, subjects: &[ContentId]) {

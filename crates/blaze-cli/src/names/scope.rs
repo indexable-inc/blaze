@@ -79,6 +79,7 @@ pub(crate) struct ScopeJob<'j> {
     pub(crate) deps: &'j [Verified<'j>],
     pub(crate) sysroot: Sysroot,
     pub(crate) packs: crate::job_texts::Packs<'j>,
+    pub(crate) outlined: Option<&'j [crate::engine_tasks::Outlined<'j>]>,
     pub(crate) corrected: &'j [(u32, &'j str, &'j str)],
     pub(crate) env: Option<EnvLent<'j, 'j>>,
     /// The command's proc-macro runner (`Names::procs`).
@@ -119,6 +120,8 @@ pub(crate) enum Resolution {
     },
     /// It needs these crates' records first.
     Need(std::vec::Vec<CrateItemKey, Global>),
+    /// A planned source changed before the worker read it. Publish no answer.
+    Stale(String),
     /// Its solve panicked (its message went to the error stream): it fails alone (rule 20) as
     /// a panic, which stands on no reads (engine_scripts.rs `stands_on_reads`), never filed as
     /// its answer. `words` name the allocator that refused when one did (the crate's parallel
@@ -924,6 +927,7 @@ fn blocks_differential(
                 root,
                 frame: &own,
                 packs: job.packs,
+                outlined: job.outlined,
                 corrected: job.corrected,
                 env: env.map(|env| (job.at, env)),
                 envs: None,
@@ -977,6 +981,7 @@ fn blocks_differential(
             root,
             frame: &own,
             packs: job.packs,
+            outlined: job.outlined,
             corrected: job.corrected,
             env: env.map(|env| (job.at, env)),
             envs: None,
@@ -1109,6 +1114,7 @@ fn resolve_single_pass(
         root,
         frame,
         packs: job.packs,
+        outlined: job.outlined,
         corrected: job.corrected,
         env: env.map(|env| (job.at, env)),
         envs: None,
@@ -1179,6 +1185,9 @@ fn resolve_single_pass(
     // finishes (while `solve_scratch` already trimmed to 0 inside `Par::solve_scratch`), so
     // macro-expansion scratch frames do not sit dirty alongside `SCOPE_FRAME` and `scope_record`.
     metered.trim_scratch();
+    if let Some(path) = texts.stale_checkout() {
+        return SinglePass::Done(Resolution::Stale(String::from(path)));
+    }
     if let crate::job_texts::Packs::SyncLazy(lazy, _) = job.packs
         && let Some(why) = lazy.refused()
     {
@@ -1568,6 +1577,7 @@ mod tests {
                     deps: &[],
                     sysroot: super::Sysroot::default(),
                     packs: crate::job_texts::Packs::Open(&[]),
+                    outlined: None,
                     corrected: &[],
                     env: None,
                     procs: None,
@@ -1586,6 +1596,7 @@ mod tests {
                         (resolved, d189)
                     }
                     super::Resolution::Need(keys) => panic!("unexpected dependency count {}", keys.len()),
+                    super::Resolution::Stale(path) => panic!("unexpected stale source {path}"),
                     super::Resolution::Panicked { words, .. } => panic!("{words}"),
                 }
             };

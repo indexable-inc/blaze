@@ -371,7 +371,7 @@ pub(crate) fn entries_of(one: &Outlined<'_>) -> ContentId {
     let mut h = Hasher::new(ENTRIES_DOMAIN);
     h.update(&[one.edition]);
     let view = match &one.made {
-        Ok(record) => record.payload_bytes().ok().and_then(|payload| blaze_surface::FileItemsView::read(payload).ok()).map(|view| (view, crate::engine_tasks::surface_of(record))),
+        Ok(record) => record.file_items().ok().and_then(Result::ok).map(|view| (view, crate::engine_tasks::surface_of(record))),
         Err(_) => None,
     };
     let Some((view, surface)) = view else {

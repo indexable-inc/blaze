@@ -174,9 +174,13 @@ pub(crate) fn data_digest_of<A: core::alloc::Allocator + Copy>(record: &Record<A
     if surface_of(record).is_none() {
         return Ok(None);
     }
-    let payload = record.payload_bytes().map_err(DataDigestError::Released)?;
-    let view = blaze_surface::FileItemsView::read(payload).map_err(|why| DataDigestError::Outline { name: record.name, why })?;
-    Ok(Some(view.file()))
+    Ok(Some(outline_items(record)?.file()))
+}
+
+/// Once a surface is present, its item dependencies must be readable too.
+pub(crate) fn outline_items<A: core::alloc::Allocator + Copy>(record: &Record<A>) -> Result<blaze_surface::FileItemsView<'_>, DataDigestError> {
+    record.file_items().map_err(DataDigestError::Released)?
+        .map_err(|why| DataDigestError::Outline { name: record.name, why })
 }
 
 /// Why [`data_digest_of`] could not read a Rust outline record's raw-bytes digest: plain data
@@ -285,8 +289,8 @@ impl Tasks<'_, '_> {
             .filter(|part| matches!(part.name.kind, blaze_drive::Kind::Signature | blaze_drive::Kind::BodyCheck))
             .count();
         let mut defines = if let Some(surface) = surface_of(record) {
-            let payload = record.payload_bytes().unwrap_or_else(|error| panic!("outline {:?} has no item payload: {error:?}", record.name));
-            let view = blaze_surface::FileItemsView::read(payload).unwrap_or_else(|error| panic!("outline {:?} has an invalid item payload: {error:?}", record.name));
+            let view = record.file_items().unwrap_or_else(|error| panic!("outline {:?} has no item payload: {error:?}", record.name))
+                .unwrap_or_else(|error| panic!("outline {:?} has an invalid item payload: {error:?}", record.name));
             let member_count = view
                 .items()
                 .filter(|entry| {

@@ -48,7 +48,7 @@
 #![blaze::sans_io]
 
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{AVec, Alloc, Arena, Bump};
@@ -59,7 +59,7 @@ use blaze_surface::{
 use crate::crate_scope::RecordRead;
 use crate::facts::Name;
 use crate::names::{VariantHit, variant_in};
-use crate::names_record::{VARIANT_ROW_WIDTH, Variants, find_row, key_at, le32};
+use crate::names_record::{VARIANT_ROW_WIDTH, Variants, VerifiedModules, find_row, key_at, le32, verify_module};
 use crate::resolve::ResolveOpts;
 use crate::task::{MacroBody, MacroSrc, Par, Scratch, Variant};
 
@@ -811,7 +811,7 @@ enum CheckMode<'a> {
     Lazy(&'a [AtomicU64]),
 }
 
-/// Zero-initialized lock-free per-module verification bitmap branded to one immutable exports
+/// Zero-initialized per-module verification bitmap branded to one immutable exports
 /// record slice (`'a`), covering up to `WORDS * 64` (default 2,048) modules in 256 bytes with
 /// zero heap allocation and no destructor required when placed in a `Frame`.
 pub struct ModuleBitmap<'a, const WORDS: usize = 32> {
@@ -877,6 +877,28 @@ impl<'a> Verified<'a> {
     pub fn check_header_with_bitmap<const WORDS: usize>(bytes: &'a [u8], bitmap: &'a ModuleBitmap<'a, WORDS>) -> Result<Verified<'a>, RecordRead> {
         let head = check_header_only(bytes)?;
         Ok(Verified { bytes, head, mode: CheckMode::Lazy(bitmap.slice_for(bytes)) })
+    }
+
+    /// Cover every module of the immutable exports record, including rows beyond
+    /// the fixed-size bitmap used by stack readers.
+    pub fn new_module_cache<A: core::alloc::Allocator>(self, alloc: A) -> VerifiedModules<'a, A> {
+        let modules = match self.mode {
+            CheckMode::Full => 0,
+            CheckMode::Lazy(_) => self.head.sections[MODULES].0,
+        };
+        VerifiedModules::new(self.bytes, self.head.key, modules, alloc)
+    }
+
+    /// Share checked exports scopes only across readers of this exact borrow.
+    pub fn bind_cache<'s, A: core::alloc::Allocator>(self, cache: &'s VerifiedModules<'a, A>) -> Verified<'s>
+    where
+        'a: 's,
+    {
+        let CheckMode::Lazy(_) = self.mode else { return self };
+        // SAFETY: DepRecord::view checks the exact exports row before publishing its bit.
+        let words = unsafe { cache.for_record(self.bytes, self.head.key) };
+        let Some(words) = words else { return self };
+        Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(words) }
     }
 
     /// The crate the record is of.
@@ -1047,29 +1069,17 @@ impl<'a> DepRecord<'a> {
         }
         let start = self.head.sections[BLOB].1.checked_add(rel)?;
         let part = bytes.get(start..start.checked_add(len)?)?;
-        if let CheckMode::Lazy(verified_modules) = self.mode {
-            let word_idx = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            let already = verified_modules.get(word_idx).is_some_and(|w| (w.load(Ordering::Acquire) & bit) != 0);
-            if !already {
-                let view = ScopeView::read(part).ok()?;
-                if view.module() != module {
-                    return None;
-                }
-                if exports_only && (view.textual().next().is_some() || view.marks().next().is_some()) {
-                    return None;
-                }
-                if let Some(w) = verified_modules.get(word_idx) {
-                    w.fetch_or(bit, Ordering::Release);
-                }
-                return Some(view);
-            }
+        // SAFETY: Full verified this exact immutable row. Lazy only invokes reopen
+        // after acquiring the bit published by a successful exports check of this row.
+        let reopen = || unsafe { ScopeView::trusted(part) };
+        match self.mode {
+            CheckMode::Full => Some(reopen()),
+            CheckMode::Lazy(words) => verify_module(words, idx, || {
+                ScopeView::read(part).ok().filter(|view| {
+                    view.module() == module && (!exports_only || (view.textual().next().is_none() && view.marks().next().is_none()))
+                })
+            }, reopen),
         }
-        // SAFETY: Either `Verified::check` ran `ScopeView::read` (and checked module identity +
-        // exports-only) on these exact immutable `'a` bytes, or `CheckMode::Lazy` ran those same
-        // checks on `part` before setting `verified_modules[idx]` with Release ordering, paired
-        // with the Acquire load above.
-        Some(unsafe { ScopeView::trusted(part) })
     }
 
     /// The module's finished scope, viewed in place; `None` for a module the record does not
@@ -1516,6 +1526,21 @@ mod bzcs_v12_export_bloom_tests {
             macro_effects: None,
         };
         let mut raw = write(&parts, alloc).expect("write bzcs");
+        // Exact same crate and row, different backing. A cached bit from the original
+        // scope must not bypass the typed first read of a corrupt copy.
+        let original = crate::resolve::aligned(&raw, bump);
+        let lazy = Verified::check_header(original).expect("exports header");
+        let cache = lazy.new_module_cache(alloc);
+        let record = DepRecord::open(lazy.bind_cache(&cache));
+        assert!(record.scope(root).is_some());
+        assert!(record.scope(root).is_some());
+        let blob_at = le32(&raw, field_of(BLOB) + 4) as usize;
+        raw[blob_at] ^= 1;
+        let copied = crate::resolve::aligned(&raw, bump);
+        let other = Verified::check_header(copied).expect("intact outer header");
+        assert!(DepRecord::open(other.bind_cache(&cache)).scope(root).is_none());
+        assert!(Verified::check(copied).is_err());
+        raw[blob_at] ^= 1;
         let mod_at = le32(&raw, field_of(MODULES) + 4) as usize;
         raw[mod_at + 48] ^= 0xFF;
         let aligned_corrupt = crate::resolve::aligned(&raw, bump);

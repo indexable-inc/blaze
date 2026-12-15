@@ -121,6 +121,41 @@ fn sometimes(tape: &Tape, label: &'static str) -> u64 {
 
 // --- The loop on its edges --------------------------------------------------------------
 
+/// One tick per read, including the first.
+struct Ticks(Cell<u64>);
+
+impl Clock for Ticks {
+    fn now(&self) -> Duration {
+        let next = self.0.get() + 1;
+        self.0.set(next);
+        us(next)
+    }
+}
+
+#[test]
+fn a_heartbeat_shares_its_start_with_the_meter() {
+    let clock = Ticks(Cell::new(0));
+    let parker = super::Parker::new();
+    parker.unpark();
+    let waited = parker.park_for("a heartbeat with a token", Duration::from_secs(1), &clock);
+    assert_eq!(waited.unwrap(), Waited::Ready(()));
+    assert_eq!(clock.0.get(), 2, "only the meter's start and end");
+}
+
+#[test]
+fn an_early_timeout_retries_only_the_remaining_time() {
+    let clock = Ticks(Cell::new(0));
+    let mut calls = 0;
+    let waited = super::unlisted("an early timeout", &clock, Some(Deadline::at(us(3))), |left| {
+        calls += 1;
+        assert_eq!(left, Some(us(3 - calls)));
+        Ok(Once::<()>::TimedOut)
+    });
+    assert_eq!(waited.unwrap(), Waited::Deadline);
+    assert_eq!(calls, 2);
+    assert_eq!(clock.0.get(), 3, "one initial read and one per timeout");
+}
+
 /// A wait whose clock never moves ends with an error naming it once its fuel is spent, not a
 /// spin (bounded-progress).
 #[test]
@@ -144,10 +179,10 @@ fn a_clock_that_does_not_move_ends_the_wait() {
 /// one `poll` with a timeout of 0.
 #[test]
 fn a_passed_deadline_makes_exactly_one_call() {
-    let now = Cell::new(Duration::from_secs(3));
+    let clock = Ticks(Cell::new(0));
     for case in 0..3 {
         let mut given = Vec::new(); // alloc: a test's record
-        let waited = until("a look", &Virtual(&now), Some(Deadline::PASSED), |left| {
+        let waited = until("a look", &clock, Some(Deadline::PASSED), |left| {
             given.push(left);
             Ok::<Once<Infallible>, io::Error>(match case {
                 0 => Once::Interrupted,
@@ -158,6 +193,26 @@ fn a_passed_deadline_makes_exactly_one_call() {
         assert!(matches!(waited, Ok(Waited::Deadline)));
         assert_eq!(given, [Some(Duration::ZERO)]);
     }
+    assert_eq!(clock.0.get(), 0);
+}
+
+#[test]
+fn an_expired_poll_preserves_readiness_and_errors() {
+    let clock = Ticks(Cell::new(0));
+    let deadline = Some(Deadline::at(us(1)));
+    let ready = super::unlisted("ready poll", &clock, deadline, |left| {
+        assert_eq!(left, Some(Duration::ZERO));
+        Ok(Once::Ready(17))
+    });
+    assert_eq!(ready.unwrap(), Waited::Ready(17));
+    let failed = super::unlisted::<()>("failed poll", &clock, deadline, |left| {
+        assert_eq!(left, Some(Duration::ZERO));
+        Err(io::Error::from(io::ErrorKind::InvalidInput))
+    });
+    let error = failed.unwrap_err();
+    assert_eq!(error.what(), "failed poll");
+    assert_eq!(error.io_error().unwrap().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(clock.0.get(), 2);
 }
 
 /// A [`Sim`] whose waits are interrupted delivers every completion, and no poll moves its

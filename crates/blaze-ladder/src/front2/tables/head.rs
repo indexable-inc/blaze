@@ -186,6 +186,8 @@ mod fn_qualifier_tests;
 /// Why a frozen head was not made.
 #[derive(Debug)]
 pub enum FreezeError {
+    /// The owner could not be opened. This is a request failure, never a failed cell.
+    OwnerScope { want: Want, why: &'static str },
     /// `want` is no item's whole want: its cell is `cell` ([`cell_of`]).
     NotACell { want: Want, cell: Want },
     /// What item `want` names could not be told (the names library's row).
@@ -233,6 +235,7 @@ pub enum FreezeError {
 impl core::fmt::Display for FreezeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            FreezeError::OwnerScope { want, why } => write!(f, "opening the owner of head {want:?}: {why}"),
             FreezeError::NotACell { want, cell } => write!(f, "frozen head: {want:?} is no item's whole want; its item's is {cell:?}"),
             FreezeError::Fill { want, error } => write!(f, "frozen head of {want:?}: {error:?}"),
             FreezeError::NoWant { key, error } => write!(f, "head cell of key {key:?}: no want makes it: {error:?}"),
@@ -1052,10 +1055,8 @@ fn want_cache_key(cell: Want) -> (u8, LibKey, ItemKey) {
     }
 }
 
-/// Key for a stage-wide verified fn-text proof shared across stretches in one immutable stage
-/// (`(fn_key, text_prefix, want_digest, text_len, edge_bytes)`). Including `edge_bytes` (first 4
-/// and last 4 bytes of `text`) alongside `text_len` avoids relying on pointer addresses across
-/// resettable bump frames (rule 74).
+/// A shared fn-text proof can identify up to eight bytes exactly. Longer
+/// texts use only a local proof tied to their immutable backing slice.
 pub type VerifiedTextKey = (ItemKey, Option<u32>, [u8; 32], usize, u64);
 
 /// Stage-wide bounded cache of verified fn-text proofs shared across [`FrozenImportCache`]
@@ -1078,17 +1079,21 @@ fn text_edge_fingerprint(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
+/// The first crate identifies a records scope. A lookup missing in one owner can
+/// succeed in another, even when both freezes share the same import cache.
+type ImportScope = Option<[u8; 8]>;
+
 /// Allocator-generic core of [`FrozenImportCache`], also embedded inside [`SeededHeads`].
 struct FrozenImportCacheIn<'n, 'a> {
     // Kept on `#[may_dangle]` `Map`/`Vec` so `FrozenImportCache<'n>` can be borrowed for `'n`
     // inside `BodyFrame<'n>::heads` (`&'n dyn HeadSeed<'n>`) without dropck requiring `'n` to
     // strictly outlive the cache (`MemberText<'n>` is `Copy`).
-    members: core::cell::RefCell<blaze_hash::Map<(u8, LibKey, ItemKey), blaze_own::Vec<MemberText<'n>, Alloc<'a>>, blaze_hash::FixedState, Alloc<'a>>>,
-    verified: core::cell::RefCell<Covariant<'a, CapSet<VerifiedTextKey>>>,
+    members: core::cell::RefCell<blaze_hash::Map<(ImportScope, (u8, LibKey, ItemKey)), blaze_own::Vec<MemberText<'n>, Alloc<'a>>, blaze_hash::FixedState, Alloc<'a>>>,
+    verified: core::cell::RefCell<blaze_hash::Map<VerifiedTextKey, &'n str, blaze_hash::FixedState, Alloc<'a>>>,
     /// Cached `NamesSource::key_beginning` answers across frozen imports in this stretch/batch,
     /// eliminating repeated 3-table binary searches in `file_named_items` while preserving exact
     /// per-owner `NameCell::Beginning` read recording via `owner_beginning_reads` (Rule 21).
-    beginnings: core::cell::RefCell<Covariant<'a, CapMap<[u8; 16], Option<LibKey>>>>,
+    beginnings: core::cell::RefCell<Covariant<'a, CapMap<(ImportScope, [u8; 16]), Option<LibKey>>>>,
     /// Optional stage-wide bounded cache of verified fn-text proofs shared across stretches.
     shared_verified: Option<&'n dyn VerifiedTextCache>,
     /// Tracks which container `LibKey`s have already emitted `NameCell::Members` for the currently
@@ -1114,7 +1119,9 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
                 alloc,
                 capacity: None,
             })),
-            verified: core::cell::RefCell::new(Covariant::new(CapSet::new(), alloc)),
+            verified: core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::FixedState, alloc, capacity: None,
+            })),
             beginnings: core::cell::RefCell::new(Covariant::new(CapMap::new(), alloc)),
             shared_verified,
             owner_member_reads: core::cell::RefCell::new(None),
@@ -1144,14 +1151,15 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
 
     fn key_beginning<N: NamesSource<'n>>(&self, names: N, owner: Option<Want>, first: [u8; 16]) -> Option<LibKey> {
         let fresh = self.first_use(&self.owner_beginning_reads, owner, first);
-        if let Some(&cached) = self.beginnings.borrow().get().0.get(&first) {
+        let key = (names.crate_key(0).map(|k| k.prefix()), first);
+        if let Some(&cached) = self.beginnings.borrow().get().0.get(&key) {
             if fresh {
                 names.impls_read(super::recorder::TableRead::Names(blaze_scope::names_cells::NameCell::Beginning { first }));
             }
             return cached;
         }
         let found = names.key_beginning(first);
-        with alloc = self.alloc { self.beginnings.borrow_mut().insert(first, found); }
+        with alloc = self.alloc { self.beginnings.borrow_mut().insert(key, found); }
         found
     }
 
@@ -1165,7 +1173,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
         if !has_member_list(names, cell) {
             return f(&[]);
         }
-        let key = want_cache_key(cell);
+        let key = (names.crate_key(0).map(|k| k.prefix()), want_cache_key(cell));
         let fresh = self.first_use(&self.owner_member_reads, owner, cell.key());
         if let Some(list) = self.members.borrow().get(&key) {
             if fresh {
@@ -1186,19 +1194,20 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
             return false;
         }
         let entry: VerifiedTextKey = (key, text_prefix, want, text.len(), text_edge_fingerprint(text.as_bytes()));
-        if self.verified.borrow().contains(&entry) {
+        // Holding the original borrow rules out address reuse. Equal bytes
+        // from a different owner are also a valid proof of the same digest.
+        if self.verified.borrow().get(&entry).is_some_and(|&held| core::ptr::eq(held, text) || held == text) {
             return true;
         }
-        if let Some(shared) = self.shared_verified
-            && shared.contains(entry)
-        {
-            with alloc = self.alloc { self.verified.borrow_mut().insert(entry); }
+        let shared = self.shared_verified.filter(|_| text.len() <= 8);
+        if shared.is_some_and(|cache| cache.contains(entry)) {
+            self.verified.borrow_mut().insert(entry, text);
             return true;
         }
         let ok = head_record::verify_fn_text(text, want_len, text_prefix, want);
         if ok {
-            with alloc = self.alloc { self.verified.borrow_mut().insert(entry); }
-            if let Some(shared) = self.shared_verified {
+            self.verified.borrow_mut().insert(entry, text);
+            if let Some(shared) = shared {
                 shared.insert(entry);
             }
         }
@@ -1208,7 +1217,7 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
 
 /// Stretch-scoped cache for [`file_frozen_cached`]: remembers each container's sorted member
 /// texts and each verified immutable `(fn_key, text_prefix, want_digest, text_len, edge_bytes)`
-/// so later bodies in the same stretch (and across stretches via [`VerifiedTextCache`]) skip
+/// so later bodies in the same stretch (and short texts across stretches via [`VerifiedTextCache`]) skip
 /// repeated `each_member_matching` scans and BLAKE3 fn-text re-hashing (rule 74: verify once).
 /// Held on the stretch's stack in `alloc` so it leaves zero bytes in the stretch's bump frame
 /// and drops cleanly when the stretch ends.
@@ -2184,10 +2193,13 @@ struct KeptMeta {
     flags: u8,
 }
 
+type OwnerScope<'a, N> = dyn Fn(Want) -> Result<(N, Option<LibKey>, Pointers), &'static str> + 'a;
+
 /// Heads each frozen in a store seeded from the others ([`freeze_seeded`], this source the
 /// seed's), kept by cell: freezing N items lowers each item once.
 pub struct SeededHeads<'n, 'a, N> {
     names: N,
+    owner_scope: Option<&'a OwnerScope<'a, N>>,
     sized: Option<LibKey>,
     pointers: Pointers,
     frame: &'n blaze_mem::Frame,
@@ -2203,7 +2215,7 @@ pub struct SeededHeads<'n, 'a, N> {
     /// `FreezeError::Unfrozen`, transferred into `making` by `drive` (or released by
     /// `ClearScratchGuard` on error/unwind).
     pending_claim: Option<(Want, u64)>,
-    /// Small LIFO pool of reset, empty [`PooledFrame`]s (`Box<Store>`, `Keys`, and frame vecs)
+    /// Small LIFO pool of reusable [`PooledFrame`]s (`Box<Store>`, `Keys`, and frame vecs)
     /// reused across freezes in this source (bounded to 16 so deep dependency chains stay warm
     /// without hoarding memory).
     free_stores: Covariant<'a, CapVec<PooledFrame<'n, 'a>>>,
@@ -2452,6 +2464,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     pub fn new(o: SeededHeadsOpts<'n, 'a, N>) -> SeededHeads<'n, 'a, N> {
         SeededHeads {
             names: o.names,
+            owner_scope: None,
             sized: o.sized,
             pointers: o.pointers,
             frame: o.frame,
@@ -2476,6 +2489,19 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             at: Covariant::new(CapMap::new(), o.alloc),
             failed_at: Covariant::new(CapMap::new(), o.alloc),
             alloc: o.alloc,
+        }
+    }
+
+    /// Use the defining crate's tables and language items for every cell in a shared freeze.
+    pub fn with_owner_scope(mut self, scope: &'a OwnerScope<'a, N>) -> Self {
+        self.owner_scope = Some(scope);
+        self
+    }
+
+    fn scope(&self, want: Want) -> Result<(N, Option<LibKey>, Pointers), FreezeError> {
+        match self.owner_scope {
+            Some(scope) => scope(want).map_err(|why| FreezeError::OwnerScope { want, why }),
+            None => Ok((self.names, self.sized, self.pointers)),
         }
     }
 
@@ -2686,13 +2712,14 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     }
 
     /// Acquires a clean [`MakingFrame`] from `self.free_stores` or allocates a new one.
-    /// Entries returned to `self.free_stores` by [`Self::recycle_frame`] are already reset.
-    fn take_frame(&mut self, want: Want) -> MakingFrame<'n, 'a> {
-        let pooled = if let Some(reused) = self.free_stores.pop() {
+    /// A recycled store gets the new owner's language items before its first use.
+    fn take_frame(&mut self, want: Want, sized: Option<LibKey>, pointers: Pointers) -> MakingFrame<'n, 'a> {
+        let pooled = if let Some(mut reused) = self.free_stores.pop() {
+            reused.store.reset(sized, pointers);
             reused
         } else {
             PooledFrame {
-                store: store_boxed(self.sized, self.pointers, self.frame, self.scratch),
+                store: store_boxed(sized, pointers, self.frame, self.scratch),
                 keys: Keys::new_in(self.scratch),
                 stack: AVec::new_in(self.scratch),
                 const_stack: AVec::new_in(self.scratch),
@@ -2703,11 +2730,10 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         MakingFrame::from_pooled(want, pooled)
     }
 
-    /// Resets and returns a [`MakingFrame`]'s store, keys, and vec capacities to `self.free_stores`
+    /// Returns a frame to `self.free_stores`
     /// (up to 16 cached across calls in this `SeededHeads` batch).
     fn recycle_frame(&mut self, mut frame: MakingFrame<'n, 'a>) {
         if self.free_stores.len() < MAX_POOLED_STORES {
-            frame.store.reset(self.sized, self.pointers);
             frame.keys.clear();
             frame.stack.clear();
             frame.const_stack.clear();
@@ -2735,12 +2761,13 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     /// each below it the cell above it, its direct need. The asker is answered its own cell's
     /// kept failure, as every later ask is (lane HF1).
     fn drive(&mut self, want: Want, provisional: &mut AVec<'a, usize>) -> Result<(), FreezeError> {
-        let (names, scratch, alloc, owners) = (self.names, self.scratch, self.alloc, self.owners);
+        let (scratch, alloc, owners) = (self.scratch, self.alloc, self.owners);
         for _ in 0..MOST_ATTEMPTS {
             let Some(&top) = self.making.column::<0>().last() else {
                 return self.close_cycles(provisional);
             };
             self.attempts += 1;
+            let (names, sized, pointers) = self.scope(top)?;
             // This attempt's reads are `top`'s (front2 tables/owned_reads.rs): its lookups, the
             // ones that find and seed its needs, and its constants' evaluation.
             if let Some(owners) = owners {
@@ -2759,7 +2786,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                 None => match cell_of(names, top) {
                     Ok(cell) if cell != top => (None, Err(FreezeError::NotACell { want: top, cell })),
                     Ok(_) => {
-                        let mut frame = self.take_frame(top);
+                        let mut frame = self.take_frame(top, sized, pointers);
                         let res = freeze_frame_step(names, &mut frame, self, scratch, alloc, &mut enc_scratch, &import_cache, record_owner_members);
                         (Some(frame), res)
                     }
@@ -2858,9 +2885,12 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                             None => noted.push(AVec::new_in(alloc)),
                         }
                     }
-                    return Err(self.fail(top, e, stack.column::<0>(), &noted));
+                    return Err(self.fail(top, e, stack.column::<0>(), noted));
                 }
             }
+        }
+        if self.making.is_empty() {
+            return self.close_cycles(provisional);
         }
         Err(FreezeError::Steps { want, most: MOST_ATTEMPTS })
     }
@@ -2874,10 +2904,11 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         let Some(owners) = self.owners else { return Ok(()) };
         for &at in indices {
             let want = self.kept.column::<0>()[at];
+            let (names, sized, pointers) = self.scope(want)?;
             owners.restart(want);
             owners.enter(want);
             let (frame, scratch, alloc) = (self.frame, self.scratch, self.alloc);
-            let result = freeze_seeded(self.names, self.sized, self.pointers, want, self, frame, scratch, alloc);
+            let result = freeze_seeded(names, sized, pointers, want, self, frame, scratch, alloc);
             owners.leave();
             let complete = result?;
             if complete.bytes.as_slice() != self.kept.column::<1>()[at].as_slice() {
@@ -2913,28 +2944,28 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     /// they are in the attempt itself (`seed`), so no read is offered with no owner. A need whose
     /// cell cannot be told is no head read: the failure that met it is that `cell_of`'s, and its
     /// names reads are the cell's own.
-    fn fail(&mut self, top: Want, e: FreezeError, making: &[Want], noted: &[AVec<'a, Want>]) -> FreezeError {
-        let (names, alloc, owners) = (self.names, self.alloc, self.owners);
-        let heads_of = |cell: Want, at: usize| -> AVec<'a, Want> {
-            let mut out: AVec<'a, Want> = AVec::new_in(alloc);
-            let Some(needs) = noted.get(at) else { return out };
-            if let Some(owners) = owners {
+    fn fail(&mut self, top: Want, e: FreezeError, making: &[Want], mut noted: AVec<'a, AVec<'a, Want>>) -> FreezeError {
+        // Resolve the entire chain before recording any failures. An owner
+        // refusal invalidates the request, including every dependent need.
+        for (&cell, needs) in making.iter().zip(noted.iter_mut()) {
+            let names = match self.scope(cell) {
+                Ok((names, ..)) => names,
+                Err(error) => return error,
+            };
+            if let Some(owners) = self.owners {
                 owners.enter(cell);
             }
-            for w in needs.iter().copied() {
-                if let Ok(c) = cell_of(names, w)
-                    && c != cell
-                {
-                    out.push(c);
-                }
-            }
-            if let Some(owners) = owners {
+            needs.retain_mut(|w| {
+                let Ok(c) = cell_of(names, *w) else { return false };
+                *w = c;
+                c != cell
+            });
+            if let Some(owners) = self.owners {
                 owners.leave();
             }
-            out.sort_unstable_by_key(|w| want_bytes(*w));
-            out.dedup();
-            out
-        };
+            needs.sort_unstable_by_key(|w| want_bytes(*w));
+            needs.dedup();
+        }
         // PLANTED BUG (tests only): the rule before lane HF1, every cell naming the first failed.
         if self.plant == FailPlant::FirstFailedNamed {
             let first = match &e {
@@ -2942,8 +2973,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
                 FreezeError::NotTheirs { want, .. } => *want,
                 _ => top,
             };
-            for (at, w) in making.iter().copied().enumerate() {
-                let heads = heads_of(w, at);
+            for (&w, heads) in making.iter().zip(noted) {
                 with alloc = self.alloc { self.failed_at.insert(want_bytes(w), self.failed.len()); }
                 self.failed.push((w, Unmade::Needs(first), heads));
             }
@@ -2956,14 +2986,13 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             _ => Unmade::Own(self.own.len()),
         };
         let mut asked: Option<Unmade> = None;
-        for (at, w) in making.iter().copied().enumerate() {
+        for (at, (&w, heads)) in making.iter().zip(noted).enumerate() {
             let unmade = match (making.get(at + 1), top_unmade) {
                 (None, _) => top_unmade,
                 (Some(_), Unmade::Refused { .. }) => top_unmade,
                 (Some(above), Unmade::Own(_) | Unmade::Needs(_)) => Unmade::Needs(*above),
             };
             asked.get_or_insert(unmade);
-            let heads = heads_of(w, at);
             with alloc = self.alloc { self.failed_at.insert(want_bytes(w), self.failed.len()); }
             self.failed.push((w, unmade, heads));
         }
@@ -3219,6 +3248,7 @@ fn verified_text_hit_still_checks_the_recorded_extent() {
     let len = u32::try_from(text.len()).expect("short text");
     assert!(cache.verify_text(ItemKey(1), len, None, digest, text));
     assert!(!cache.verify_text(ItemKey(1), len - 1, None, digest, text));
+    assert!(!cache.verify_text(ItemKey(1), len, None, digest, "fn fX) {}"));
 }
 
 #[cfg(test)]

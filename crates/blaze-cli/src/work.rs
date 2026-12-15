@@ -66,6 +66,56 @@ fn not_text<A: Allocator + Copy>(name: Name, held: A, what: &str) -> Record<A> {
     made
 }
 
+/// Keep a FileItems proof with the allocation it describes. Moving a Vec keeps its
+/// backing allocation, while every copy starts unverified.
+mod payload_owner {
+    use super::{Allocator, Vec};
+    use blaze_format::FormatError;
+    use blaze_surface::FileItemsView;
+    use crate::front_load::FileItemsCheck;
+
+    pub(crate) struct Payload<A: Allocator + Copy> {
+        file_items: FileItemsCheck,
+        bytes: Vec<u8, A>,
+    }
+
+    impl<A: Allocator + Copy> Payload<A> {
+        pub(super) fn new(bytes: Vec<u8, A>) -> Self {
+            Self { bytes, file_items: FileItemsCheck::default() }
+        }
+
+        #[expect(unsafe_code, reason = "the payload invalidates validation before any mutable access")]
+        pub(super) fn file_items(&self) -> Result<FileItemsView<'_>, FormatError> {
+            // SAFETY: this check only ever sees the entire initialized byte range.
+            // The Vec keeps the same address on move and every mutable borrow clears
+            // the proof before the bytes, length or allocation can change.
+            unsafe { self.file_items.read(self.bytes.as_slice()) }
+        }
+
+        #[cfg(test)]
+        pub(super) fn validations(&self) -> usize {
+            self.file_items.validations()
+        }
+    }
+
+    impl<A: Allocator + Copy> core::ops::Deref for Payload<A> {
+        type Target = Vec<u8, A>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.bytes
+        }
+    }
+
+    impl<A: Allocator + Copy> core::ops::DerefMut for Payload<A> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.file_items = FileItemsCheck::default();
+            &mut self.bytes
+        }
+    }
+}
+
+use payload_owner::Payload;
+
 /// What one task made, in the allocator `A`: a frame on the coordinator's thread ([`Made`]), or
 /// `Global` on a pool worker, whose frame ends with its task (its payload moved into the
 /// batch's answer once joined: [`Record::into_held`]).
@@ -78,7 +128,10 @@ pub(crate) struct Record<A: Allocator + Copy> {
     pub(crate) messages: Vec<u8, A>,
     /// The payload as the task built it, in `A`. Read it only through [`Record::payload_bytes`]:
     /// a record may instead be handed its payload whole ([`Record::hand`]).
-    pub(crate) payload: Vec<u8, A>,
+    pub(crate) payload: Payload<A>,
+    /// Request-local spelling accepted by `verified_text`. A store hit has only the
+    /// FileItems digest and must verify the checkout on first read.
+    pub(crate) outlined_text: std::sync::OnceLock<Option<crate::sweep::SourceSnapshot>>,
     /// A payload made before the task and handed to it whole, kept where it was made (rules 11
     /// and 51): a crate's `CrateScope` payload, made by its resolution in `Global` and held by
     /// the command's names state until its task answers. Copied into a task's frame it would
@@ -192,7 +245,7 @@ impl From<PayloadReleased> for CliError {
 /// a reader must match it and cannot be answered empty bytes (rule 76).
 pub(crate) enum Handed {
     None,
-    Kept(Vec<u8, Global>),
+    Kept(Payload<Global>),
     Released { bytes: usize },
 }
 
@@ -207,7 +260,8 @@ impl<A: Allocator + Copy> Record<A> {
             parts: Vec::new_in(alloc),
             findings: Vec::new_in(alloc),
             messages: Vec::new_in(alloc),
-            payload: Vec::new_in(alloc),
+            payload: Payload::new(Vec::new_in(alloc)),
+            outlined_text: std::sync::OnceLock::new(),
             handed: Handed::None,
             paths: Vec::new_in(alloc),
             path_bytes: Vec::new_in(alloc),
@@ -233,15 +287,16 @@ impl<A: Allocator + Copy> Record<A> {
             parts: copied_in(&self.parts, frame)?,
             findings: copied_in(&self.findings, frame)?,
             messages: copied_in(&self.messages, frame)?,
+            outlined_text: self.outlined_text.clone(),
             // A handed payload is copied as the clone's built one; a released one stays released
             // in the clone (its length only), so the clone's reads are refused as the record's.
-            payload: copied_in(
+            payload: Payload::new(copied_in(
                 match &self.handed {
-                    Handed::Kept(handed) => &**handed,
-                    Handed::None | Handed::Released { .. } => &*self.payload,
+                    Handed::Kept(handed) => handed.as_slice(),
+                    Handed::None | Handed::Released { .. } => self.payload.as_slice(),
                 },
                 frame,
-            )?,
+            )?),
             handed: match self.handed {
                 Handed::Released { bytes } => Handed::Released { bytes },
                 Handed::None | Handed::Kept(_) => Handed::None,
@@ -270,8 +325,17 @@ impl<A: Allocator + Copy> Record<A> {
     /// after its put is refused, naming the record ([`PayloadReleased`]), never read as empty.
     pub(crate) fn payload_bytes(&self) -> Result<&[u8], PayloadReleased> {
         match &self.handed {
-            Handed::Kept(handed) => Ok(&**handed),
-            Handed::None => Ok(&*self.payload),
+            Handed::Kept(handed) => Ok(handed.as_slice()),
+            Handed::None => Ok(self.payload.as_slice()),
+            Handed::Released { bytes } => Err(PayloadReleased { name: self.name, bytes: *bytes }),
+        }
+    }
+
+    /// A checkout outline, distinguishing a released payload from invalid FileItems.
+    pub(crate) fn file_items(&self) -> Result<Result<blaze_surface::FileItemsView<'_>, blaze_format::FormatError>, PayloadReleased> {
+        match &self.handed {
+            Handed::Kept(handed) => Ok(handed.file_items()),
+            Handed::None => Ok(self.payload.file_items()),
             Handed::Released { bytes } => Err(PayloadReleased { name: self.name, bytes: *bytes }),
         }
     }
@@ -283,7 +347,7 @@ impl<A: Allocator + Copy> Record<A> {
         if !self.payload.is_empty() || !matches!(self.handed, Handed::None) {
             return Err(PayloadHeld);
         }
-        self.handed = Handed::Kept(bytes);
+        self.handed = Handed::Kept(Payload::new(bytes));
         Ok(())
     }
 
@@ -369,7 +433,8 @@ impl Record<Global> {
             parts: copied_in(&self.parts, frame)?,
             findings: copied_in(&self.findings, frame)?,
             messages: copied_in(&self.messages, frame)?,
-            payload: Vec::new_in(frame),
+            payload: Payload::new(Vec::new_in(frame)),
+            outlined_text: self.outlined_text,
             handed,
             paths: copied_in(&self.paths, frame)?,
             path_bytes: copied_in(&self.path_bytes, frame)?,
@@ -945,6 +1010,9 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
         let mut bytes = Bytes::new_in(scratch, "an included data file");
         crate::sweep::read_checkout_file(cx, root, slot, &mut bytes)?;
         made.out = crate::data_include::data_out(bytes.as_slice());
+        if made.out != job.expect {
+            return Err(Unread::Changed);
+        }
         return Ok(Ok(made));
     }
     {
@@ -1118,12 +1186,13 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 findings.push((SYNTAX, error.range.start, error.range.end, at, messages.len()));
             }
             let record = outline
-                .to_file_items(text, ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()), erased.handle())
+                .to_file_items(text, job.expect, erased.handle())
                 .map_err(|_| Unread::Text("the outline is not one of its file"))?;
-            let payload = Vec::from_slice_in(&record, held);
+            let payload = Payload::new(Vec::from_slice_in(&record, held));
             let out = parts_out(&parts);
             Ok(Ok(Record {
                 name: job.name, out, parts, findings, messages, payload, handed: Handed::None, paths, path_bytes,
+                outlined_text: std::sync::OnceLock::from(Some(crate::sweep::SourceSnapshot::verified(path, job.expect, text))),
                 reads: Vec::new_in(held), cells: Vec::new_in(held), body_facts: Vec::new_in(held),
                 covered: Vec::new_in(held), extras: Extras::none(), sidecars: Vec::new_in(Global),
             }))
@@ -1661,6 +1730,66 @@ mod tests {
     use bstd::test::BUDGET;
 
     use super::*;
+
+    #[test]
+    fn changed_binary_include_cannot_publish_under_the_swept_digest() {
+        use bstd::fs::{Content, Durable};
+        let io = Io::simulated(SimWorld::new(198, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("path")).expect("workspace");
+        let slot = "asset.bin";
+        let path = Path::new(slot).expect("file path");
+        root.publish(&cx, &path, Content::bytes(b"\xff"), Durable::No).expect("write binary");
+        let job = Job {
+            name: Name::file(slot.as_bytes()), slot, flags: 0, edition: blaze_drive::record::DATA_FILE,
+            expect: crate::data_include::data_out(b"\xff"), lints: None,
+        };
+        assert!(matches!(outline_file(&cx, &root, &job, cx.frame(), Global), Ok(Ok(_))));
+        root.publish(&cx, &path, Content::bytes(b"\xfe"), Durable::No).expect("change binary");
+        assert!(matches!(outline_file(&cx, &root, &job, cx.frame(), Global), Err(Unread::Changed)));
+    }
+
+    #[test]
+    fn checkout_file_items_proof_follows_the_allocation_only() {
+        let heap = blaze_own::testing::heap();
+        let text = "pub fn answer() -> u32 { 42 }";
+        let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
+        let outline = blaze_zir::file_items::outline(text, Edition::E2021, heap.alloc());
+        let encoded = outline.to_file_items(text, digest, heap.alloc()).expect("encode FileItems");
+        let mut record = Record::new_in(Name::file(b"src/lib.rs"), Global);
+        record.payload.extend_from_slice(&encoded);
+        for _ in 0..3 {
+            assert_eq!(record.file_items().unwrap().unwrap().file(), digest);
+        }
+        assert_eq!(record.payload.validations(), 1);
+
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("copy frame");
+        let mut copy = record.clone_in(&frame).expect("copy record");
+        assert_eq!(copy.payload.validations(), 0);
+        assert_eq!(copy.file_items().unwrap().unwrap().file(), digest);
+        copy.payload[0] ^= 1;
+        assert_eq!(copy.payload.validations(), 0);
+        assert!(copy.file_items().unwrap().is_err());
+        assert_eq!(copy.payload.validations(), 1);
+        copy.payload[0] ^= 1;
+        assert_eq!(copy.file_items().unwrap().unwrap().file(), digest);
+        // Keep the envelope and schema intact but invalidate the root range.
+        let at = core::mem::offset_of!(blaze_format::Header, root);
+        copy.payload[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(blaze_format::header(&copy.payload).is_ok());
+        assert!(copy.file_items().unwrap().is_err());
+        copy.payload[at..at + 8].copy_from_slice(&encoded[at..at + 8]);
+        assert_eq!(copy.file_items().unwrap().unwrap().file(), digest);
+        copy.payload.truncate(blaze_format::HEADER_LEN);
+        assert!(copy.file_items().unwrap().is_err());
+
+        let mut moved = record.into_held(&frame).expect("move record");
+        assert_eq!(moved.file_items().unwrap().unwrap().file(), digest);
+        let Handed::Kept(payload) = &moved.handed else { panic!("expected a moved allocation") };
+        assert_eq!(payload.validations(), 1);
+        assert_eq!(moved.release_handed(), encoded.len());
+        assert!(moved.file_items().is_err());
+    }
 
     /// The `at`th generated id: distinct for each `at`.
     fn id(at: usize, salt: u8) -> ContentId {

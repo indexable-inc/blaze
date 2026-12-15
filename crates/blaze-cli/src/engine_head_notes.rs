@@ -352,7 +352,7 @@ impl RootKind {
     pub(crate) fn of(error: &FreezeError) -> Self {
         match error {
             FreezeError::Const { .. } => Self::Constant,
-            FreezeError::NotACell { .. } | FreezeError::Read { .. } | FreezeError::Unfrozen { .. }
+            FreezeError::NotACell { .. } | FreezeError::Read { .. } | FreezeError::Unfrozen { .. } | FreezeError::OwnerScope { .. }
             | FreezeError::NotTheirs { why: NotTheirs::NoCell { .. } | NotTheirs::OtherUnits { .. }, .. } => Self::Engine,
             _ => Self::Head,
         }
@@ -470,6 +470,12 @@ impl Step {
     }
 }
 
+/// A failed source read voids the evaluation, including any apparent missing text or
+/// failed dependency. Save its diagnostic before the worker releases the records.
+pub(crate) fn source_failure<'n>(records: &'n Records<'n>, g: Alloc<'static>) -> Option<&'static str> {
+    records.first_failure().map(|why| leak(g, format_args!("{why}")))
+}
+
 /// Publish only the cell's own error (and the constant's name in its records) or its
 /// first failed direct need. Both are fixed by the cell's demand order. The caller's
 /// chain and the order workers reach the cell do not enter the shared row.
@@ -548,6 +554,7 @@ pub(crate) struct Reason<'e>(pub(crate) &'e FreezeError);
 impl fmt::Display for Reason<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
+            FreezeError::OwnerScope { why, .. } => f.write_str(why),
             FreezeError::NotACell { .. } => write!(f, "its want is no item's whole want (front2 tables/head.rs `NotACell`)"),
             FreezeError::Fill { error, .. } => write!(f, "no want makes a head it needs ({})", Variant(error)),
             FreezeError::NoWant { error, .. } => write!(f, "no want makes a head cell it reads ({})", Variant(error)),

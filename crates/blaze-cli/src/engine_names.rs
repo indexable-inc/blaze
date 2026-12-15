@@ -3137,8 +3137,9 @@ enum WorkerError {
     /// A file the crate's names found could not be read to be outlined ([`Job::run`]): the
     /// request stops on it, as the walk's plan does on a file it reaches (engine_check.rs `plan`).
     Unread(crate::work::Unread),
-    /// An outlined record's payload could not be read where a data-include reader's cell is
-    /// chosen (engine_tasks.rs `data_digest_of`: it was already released, or is no outline).
+    Stale(std::string::String),
+    /// An outlined record's payload could not be read while choosing a data or definition
+    /// cell (engine_tasks.rs `outline_items`: it was already released, or is no outline).
     /// The plain error, not a `CliError` (which holds frame-allocated parts and is not `Send`):
     /// it crosses from the worker and becomes a `CliError` on the command thread
     /// (`From<WorkerError> for CliError`).
@@ -3156,6 +3157,7 @@ impl From<WorkerError> for CliError {
             WorkerError::Pool(error) => CliError::Pool(error),
             WorkerError::Finding(what) => CliError::Text { what },
             WorkerError::Unread(error) => error.into(),
+            WorkerError::Stale(paths) => CliError::Changed { paths },
             WorkerError::Payload(error) => error.into(),
         }
     }
@@ -3397,7 +3399,7 @@ impl Job<'_, '_> {
         } else {
             blaze_scope::surface::BlockScopes::Modules
         };
-        let job = ScopeJob { workers: self.workers, kept: self.kept, at: self.at, member: krate.member, input: CrateInput { deps: &own_deps, ..input }, deps: &exports, sysroot, packs: self.packs.into(), corrected: self.corrected, env, procs: self.procs, oracle: self.oracle, clock: self.clock, board: Some(self.board), block_scopes };
+        let job = ScopeJob { workers: self.workers, kept: self.kept, at: self.at, member: krate.member, input: CrateInput { deps: &own_deps, ..input }, deps: &exports, sysroot, packs: self.packs.into(), outlined: Some(outlined), corrected: self.corrected, env, procs: self.procs, oracle: self.oracle, clock: self.clock, board: Some(self.board), block_scopes };
         let (resolution, scope_bytes) = match probe.resolved {
             Some(resolved) => (
                 Resolution::Made { resolved: blaze_own::Box::into_inner(resolved), ok: true, unresolved: 0, oracle: None, d189: None },
@@ -3408,6 +3410,7 @@ impl Job<'_, '_> {
         let (resolved, ok, unresolved, oracle, d189) = match resolution {
             Resolution::Made { resolved, ok, unresolved, oracle, d189 } => (resolved, ok, unresolved, oracle, d189),
             Resolution::Need(keys) => return need(&keys),
+            Resolution::Stale(path) => return Err(WorkerError::Stale(path)),
             // A panic stays a panic (it stands on no reads), with the words saying which
             // allocator refused (names/scope.rs `resolve_metered`).
             Resolution::Panicked { used, words } => {
@@ -3624,9 +3627,8 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
         let root_file = Name::file(root_path.as_bytes());
         if let Some((root_outlined, root_record)) =
             surface_outlined(&found.outlined, root_file, root_path).or_else(|| surface_outlined(outlined, root_file, root_path))
-            && let Ok(payload) = root_record.payload_bytes()
-            && let Ok(view) = blaze_surface::FileItemsView::read(payload)
         {
+            let view = crate::engine_tasks::outline_items(root_record).map_err(WorkerError::Payload)?;
             let sig_file = crate::signature::SignatureFile::new(&root_outlined.path);
             for (index, entry) in view.items().enumerate() {
                 if entry.item.parent.is_none()
@@ -3688,21 +3690,18 @@ fn finish<'a>(pool: NamesPool<'_>, task: &EngineTask, krate: &str, shown_from: &
                 if !shadowed.test && !file_expr {
                     continue;
                 }
-                if let Ok(file_payload) = file_record.payload_bytes()
-                    && let Ok(view) = blaze_surface::FileItemsView::read(file_payload)
-                {
-                    record_shadowed_definition_reads(
-                        pool,
-                        file_outlined.name,
-                        &file_outlined.path,
-                        view,
-                        shadowed.test,
-                        file_expr,
-                        expr_filter,
-                        &mut record.reads,
-                        &mut reads,
-                    ).map_err(WorkerError::Pool)?;
-                }
+                let view = crate::engine_tasks::outline_items(file_record).map_err(WorkerError::Payload)?;
+                record_shadowed_definition_reads(
+                    pool,
+                    file_outlined.name,
+                    &file_outlined.path,
+                    view,
+                    shadowed.test,
+                    file_expr,
+                    expr_filter,
+                    &mut record.reads,
+                    &mut reads,
+                ).map_err(WorkerError::Pool)?;
             }
         }
     }

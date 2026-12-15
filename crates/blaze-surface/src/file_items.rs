@@ -933,9 +933,21 @@ impl OwnedFileItems {
     }
 
     pub fn view(&self) -> FileItemsView<'_> {
-        let bytes = self.as_bytes();
-        // SAFETY: copy_from checked this exact allocation with FileItemsView::read.
-        // No API changes its address or contents while it is owned.
+        // SAFETY: copy_from ran FileItemsView::read (open_as for FileItemsRoot and
+        // its schema) on this exact immutable range. Moving the owner never moves the allocation.
+        unsafe { FileItemsView::reopen(self.as_bytes()) }
+    }
+}
+
+impl<'a> FileItemsView<'a> {
+    /// Reuse the complete layout and semantic checks of [Self::read].
+    ///
+    /// # Safety
+    /// [Self::read] must have succeeded on this exact slice at the same address,
+    /// without intervening writes, relocation, or remapping.
+    pub unsafe fn reopen(bytes: &'a [u8]) -> Self {
+        // SAFETY: read called open_as for FileItemsRoot with FileItemsRoot::SCHEMA
+        // on this identical immutable byte range at this address, as required above.
         let root = unsafe { blaze_format::reopen::<FileItemsRoot>(bytes) };
         let names = blaze_format::field!(root, FileItemsRoot, names).items().as_slice();
         let messages = blaze_format::field!(root, FileItemsRoot, messages).items().as_slice();
@@ -947,6 +959,7 @@ impl OwnedFileItems {
             file_attrs: root.file_attrs,
             // SAFETY: FileItemsView::read checked both of these unchanged columns as UTF-8.
             names: unsafe { core::str::from_utf8_unchecked(names) },
+            // SAFETY: read also checked the identical messages column as UTF-8.
             messages: unsafe { core::str::from_utf8_unchecked(messages) },
             own_flags: root.own_flags,
             flags: root.flags,

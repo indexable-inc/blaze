@@ -274,6 +274,7 @@ pub(crate) fn names_records_envs<'n>(
             root,
             frame,
             packs: files.0.into(),
+            outlined: files.1,
             corrected,
             // The first crate's environment (a body job's owner): what its bodies' `env!` reads;
             // every other crate's made at its first ask, when the caller gave a maker.

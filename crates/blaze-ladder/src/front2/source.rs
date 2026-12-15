@@ -1042,11 +1042,23 @@ pub enum SourceError<'n> {
     ItemStale { krate: usize, name: &'n str, key: ItemKey, file: u32, chain: blaze_id::ContentId },
 }
 
+impl SourceError<'_> {
+    fn stale_file(&self) -> Option<(usize, u32)> {
+        match self {
+            Self::Items { krate, error: ItemsRecordError::Stale { file: Some(file), .. }, .. } => Some((*krate, *file)),
+            _ => None,
+        }
+    }
+}
+
 impl core::fmt::Display for SourceError<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             SourceError::NoRecord { krate, name, which: Which::Names } => write!(f, "no names record for crate `{name}` (crate {krate})"),
             SourceError::NoRecord { krate, name, which: Which::Items } => write!(f, "no items record for crate `{name}` (crate {krate})"),
+            SourceError::Items { krate, name, error: ItemsRecordError::Stale { file: Some(file), saw, found, .. } } => {
+                write!(f, "stale source in crate `{name}` (crate {krate}, file {file}): expected {saw:x}, observed {found:x}")
+            }
             SourceError::Items { krate, name, error } => write!(f, "the items record of crate `{name}` (crate {krate}): {error:?}"),
             SourceError::Names { krate, name, error } => write!(f, "the names record of crate `{name}` (crate {krate}): {error:?}"),
             SourceError::Gap { question, key: Some(key) } => write!(f, "no record answers yet: {question} (asked of {key:x})"),
@@ -1086,6 +1098,10 @@ impl<'n> Log<'n> {
         if errors.len() < MOST_ERRORS {
             errors.push(error);
         } else {
+            // Keep the first changed file even if secondary errors filled the log.
+            if error.stale_file().is_some() && !errors.iter().any(|e| e.stale_file().is_some()) {
+                errors[MOST_ERRORS - 1] = error;
+            }
             self.dropped.set(self.dropped.get().saturating_add(1));
         }
     }
@@ -1567,6 +1583,43 @@ impl<'n> Records<'n> {
 
     pub fn log(&self) -> &'n Log<'n> {
         self.log
+    }
+
+    /// Prefer the first stale file over downstream lookup errors. Read its path from the
+    /// verified record alone, without opening the changed file again.
+    pub fn first_failure(&'n self) -> Option<impl core::fmt::Display + 'n> {
+        struct Failure<'a> {
+            error: Ref<'a, SourceError<'a>>,
+            path: Result<Option<&'a str>, ItemsRecordError>,
+        }
+        impl core::fmt::Display for Failure<'_> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match &self.path {
+                    Ok(Some(path)) => write!(f, "`{path}`: ")?,
+                    Err(why) => write!(f, "unreadable file row ({why:?}): ")?,
+                    Ok(None) => {}
+                }
+                core::fmt::Display::fmt(&*self.error, f)
+            }
+        }
+        // A loader can append a missing-record error to the same log. Release
+        // the borrow before looking up the path, even for a shared job log.
+        let stale = self.errors().iter().find_map(SourceError::stale_file);
+        let path = stale.map(|(krate, file)| {
+            let missing = || ItemsRecordError::Short { what: "a file row", at: file as usize };
+            let row = self.items_of(krate).ok_or_else(missing)?.file_surface(file)?.ok_or_else(missing)?;
+            Ok(row.shown)
+        }).transpose();
+        let error = Ref::filter_map(self.errors(), |errors| {
+            errors.iter().find(|error| error.stale_file().is_some()).or_else(|| errors.first())
+        }).ok()?;
+        Some(Failure { error, path })
+    }
+
+    /// Direct head placement needs the outline as well as the text. Preserve the same
+    /// typed refusal as a text lookup when the snapshot cannot be opened.
+    pub fn current_file(&'n self, krate: usize, file: u32) -> Option<CurrentFile<'n>> {
+        self.read(krate, self.items_of(krate)?.current_file(file))
     }
 
     /// Attaches check-built paged impl tables (`TableSet::paged`) so [`NamesSource::impl_tables`]
@@ -2775,6 +2828,56 @@ mod tests {
         fn expansion(&self, _krate: usize, _call: ItemKey) -> Option<LoadedExpansion<'n>> {
             None
         }
+    }
+
+    #[test]
+    fn changed_unpinned_file_retains_the_first_stale_read_for_head_diagnostics() {
+        struct Changed<'n>(&'n [u8]);
+        impl<'n> Load<'n> for Changed<'n> {
+            fn names(&self, _: usize) -> Option<&'n [u8]> { None }
+            fn items(&self, krate: usize) -> Option<&'n [u8]> { (krate == 0).then_some(self.0) }
+            fn file(&self, _: usize, path: PackagePath<'_>) -> Option<&'n str> {
+                assert_eq!(path.as_str(), "0/lib/lib.rs");
+                Some(PM_SRC)
+            }
+            fn expansion(&self, _: usize, _: ItemKey) -> Option<LoadedExpansion<'n>> { None }
+        }
+
+        let g = blaze_own::testing::heap().alloc();
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let inputs = [CrateInput {
+            name: "lib",
+            key: CrateItemKey(ContentId::of("front2 source test", b"lib")),
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/0/lib/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        }];
+        let solved = resolve_crates(&inputs, Sysroot::default(), &MemTexts, &blaze_scope::task::Serial, bump).expect("outline Alpha");
+        let bytes = aligned(&items_record::encode(&solved.crates()[0], g).expect("encode Alpha"), bump);
+        let changed = Changed(bytes);
+        let keys = [inputs[0].key];
+        let log = frame.alloc(Log::new(&["lib"], g));
+        let records = frame.alloc(Records::new(&keys, &changed, log, &frame, g));
+        for _ in 0..MOST_ERRORS {
+            log.put(SourceError::Gap { question: "earlier lookup", key: None });
+        }
+        assert!(records.current_file(0, 0).is_none());
+        let Err(ItemsRecordError::Stale { file: Some(0), saw, found, .. }) = records.try_file_now(0, 0) else {
+            panic!("Alpha's file now declares Beta");
+        };
+        assert_ne!(saw, found);
+        assert_eq!(log.stale_files(), 1);
+        let why = records.first_failure().expect("the changed file outlives the log bound");
+        let message = blaze_own::format_in!(g, "{why}");
+        assert!(message.contains("0/lib/lib.rs"));
+        assert!(message.contains(blaze_own::format_in!(g, "expected {saw:x}, observed {found:x}").as_str()));
     }
 
     #[test]

@@ -17,7 +17,34 @@ use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
 use crate::body_types::{LazyTrees, SharedTrees, SyncLazyTrees};
+use crate::engine_tasks::Outlined;
 use crate::work::held_str;
+
+/// Search the planner's outlines, sorted by slot name (engine_tasks::Tasks).
+/// A physical x/mod.rs may have a literal DATA_FILE and a Rust module slot x.rs.
+/// Names and the FileItems loader must agree on which outline supplies its bytes.
+pub(crate) fn checkout_outline<'a, 'h>(
+    outlines: &'a [Outlined<'h>], real: &str, edition: Option<u8>, alloc: blaze_own::Alloc<'_>,
+) -> Option<&'a Outlined<'h>> {
+    use blaze_drive::Name;
+    let locate = |slot: Name| outlines.binary_search_by_key(&slot, |one| one.name).ok()
+        .and_then(|i| outlines.get(i))
+        .filter(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition));
+    let literal = locate(Name::file(real.as_bytes()));
+    let matches = |one: &Outlined<'_>| edition.is_none_or(|byte| one.edition == byte);
+    if literal.is_some_and(matches) {
+        return literal;
+    }
+    let module = crate::sweep::module_slot_stem(real).and_then(|stem| {
+        with alloc = alloc {
+            let mut slot = crate::guarded::Scratch::with_capacity(stem.len() + 3);
+            slot.extend_from_slice(stem.as_bytes());
+            slot.extend_from_slice(b".rs");
+            locate(Name::file(slot.as_slice()))
+        }
+    });
+    module.filter(|one| matches(one)).or(literal).or(module)
+}
 
 /// Thread-safe subset of [`Packs`] for worker pools (`Open` or `SyncLazy`).
 #[derive(Clone, Copy)]
@@ -167,6 +194,7 @@ pub(crate) struct JobTexts<'n> {
     pub(crate) root: &'n Dir<ReadWrite>,
     pub(crate) frame: &'n Frame,
     pub(crate) packs: Packs<'n>,
+    pub(crate) outlined: Option<&'n [Outlined<'n>]>,
     pub(crate) corrected: &'n [(u32, &'n str, &'n str)],
     /// The environment of the one crate the job is about, by its index among the job's crates
     /// (a names job's world index; a body job's owner, 0: body_types.rs `owner_env`): what
@@ -385,13 +413,83 @@ impl<'n> JobTexts<'n> {
         Some(held.as_slice())
     }
 
+    fn snapshot(&self, inner: &str) -> Option<&'n crate::sweep::SourceSnapshot> {
+        let outlines = self.outlined?;
+        let erased = blaze_own::Erased::new(self.frame);
+        let one = checkout_outline(outlines, inner, None, erased.handle())?;
+        let record = one.made.as_ref().ok()?;
+        record.outlined_text.get_or_init(|| crate::sweep::outlined_source(one)).as_ref()
+    }
+
+    /// A names solve consumes text directly, bypassing StoreLoad's FileItems checks.
+    /// Refuse even a failed solve before it can be filed against a different outline.
+    pub(crate) fn stale_checkout(&self) -> Option<&'n str> {
+        let outlines = self.outlined?;
+        let erased = blaze_own::Erased::new(self.frame);
+        let reads = self.read.borrow();
+        let unread = self.unread.borrow();
+        let data = self.data.borrow();
+        // A literal DATA_FILE can coexist with the module slot for the same
+        // physical path. Names records the literal cell for a data read.
+        for &(path, _, bytes) in data.iter() {
+            let file = blaze_drive::Name::file(path.as_bytes());
+            let Ok(at) = outlines.binary_search_by_key(&file, |one| one.name) else { continue };
+            let one = &outlines[at];
+            if !crate::data_include::is_data(one.edition) {
+                continue;
+            }
+            let Ok(record) = &one.made else { continue };
+            let digest = bytes.map_or_else(crate::data_include::absent_out, |read| {
+                self.snapshot(path).filter(|pin| core::ptr::eq(read, pin.text.as_bytes())).map(|pin| pin.digest)
+                    .or_else(|| self.cached_digest(path, read)).unwrap_or_else(|| crate::data_include::data_out(read))
+            });
+            if digest != record.out {
+                return Some(path);
+            }
+        }
+        let sources = reads.iter().map(|&(path, text)| (path, text.map(str::as_bytes)))
+            .chain(unread.iter().map(|&(path, _)| (path, None)))
+            .chain(data.iter().map(|&(path, _, bytes)| (path, bytes)));
+        for (path, bytes) in sources {
+            let Some(one) = checkout_outline(outlines, path, None, erased.handle()) else { continue };
+            let Ok(record) = &one.made else { continue };
+            if let Some(Some(pin)) = record.outlined_text.get()
+                && bytes.is_some_and(|read| core::ptr::eq(read, pin.text.as_bytes()))
+            {
+                continue;
+            }
+            if crate::engine_tasks::surface_of(record).is_none() {
+                continue;
+            }
+            let Some(bytes) = bytes else { return Some(path) };
+            let digest = self.cached_digest(path, bytes).unwrap_or_else(|| crate::data_include::data_out(bytes));
+            if crate::engine_tasks::edition_source(digest, one.edition) != one.source {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn cached_digest(&self, inner: &str, bytes: &[u8]) -> Option<blaze_ids::ContentId> {
+        let digest = self.packs.checkout_digest(inner)?;
+        let Ok((_, Some(cached))) = self.packs.read_checkout_bytes(self.cx, self.root, inner)? else { return None };
+        core::ptr::eq(bytes, cached).then_some(digest)
+    }
+
     /// Returns the precomputed `FILE_DOMAIN` digest for an already-cached checkout file `inner`,
     /// skipping when `(0, inner)` is overridden by `self.corrected`.
     pub(crate) fn checkout_digest(&self, inner: &str) -> Option<blaze_ids::ContentId> {
         if self.corrected.iter().any(|(t, p, _)| *t == 0 && *p == inner) {
             return None;
         }
-        self.packs.checkout_digest(inner)
+        // A body worker may have seeded `read` with its own bytes. Never pair those
+        // with a digest obtained from another read of the same pathname.
+        let reads = self.read.borrow();
+        let &(_, Some(text)) = reads.iter().find(|(path, _)| *path == inner)? else { return None };
+        if let Some(source) = self.snapshot(inner) {
+            return core::ptr::eq(text, source.text.as_str()).then_some(source.digest);
+        }
+        self.cached_digest(inner, text.as_bytes())
     }
 }
 
@@ -408,6 +506,11 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         }
         if let Some((_, text)) = self.read.borrow().iter().find(|(p, _)| *p == inner) {
             return *text;
+        }
+        if let Some(source) = self.snapshot(inner) {
+            let text = Some(source.text.as_str());
+            self.read.borrow_mut().push((held_str(inner, self.frame), text));
+            return text;
         }
         let (path_held, text) = match self.packs.read_checkout_str(self.cx, self.root, inner) {
             Some(Ok((cached_path, text))) => (cached_path, text),
@@ -440,6 +543,11 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
             self.unread.borrow_mut().push((unread.path, unread));
             Found::Unknown(unread)
         };
+        if let Some(source) = self.snapshot(inner) {
+            let text = source.text.as_str();
+            self.read.borrow_mut().push((held_str(inner, self.frame), Some(text)));
+            return Found::Known(text);
+        }
         if let Some(got) = self.packs.read_checkout(self.cx, self.root, inner) {
             return match got {
                 Ok((cached_path, entry)) => match entry.as_source(cached_path) {
@@ -488,10 +596,14 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         if tree != 0 {
             return self.packs.read_slice(self.cx, self.frame, tree, inner);
         }
-        let (path_held, bytes) = match self.packs.read_checkout_bytes(self.cx, self.root, inner) {
-            Some(Ok((cached_path, bytes))) => (cached_path, bytes),
-            Some(Err(_)) => (held_str(inner, self.frame), None),
-            None => (held_str(inner, self.frame), self.checkout_bytes(inner)),
+        let (path_held, bytes) = if let Some(source) = self.snapshot(inner) {
+            (held_str(inner, self.frame), Some(source.text.as_bytes()))
+        } else {
+            match self.packs.read_checkout_bytes(self.cx, self.root, inner) {
+                Some(Ok((cached_path, bytes))) => (cached_path, bytes),
+                Some(Err(_)) => (held_str(inner, self.frame), None),
+                None => (held_str(inner, self.frame), self.checkout_bytes(inner)),
+            }
         };
         let from = from.strip_prefix("/0/").unwrap_or(from);
         let from_held = self.packs.cached_checkout_path(from).unwrap_or_else(|| held_str(from, self.frame));
@@ -682,6 +794,7 @@ mod tests {
             root,
             frame: cx.frame(),
             packs: Packs::Open(&[]),
+            outlined: None,
             corrected: &[],
             env: None,
             envs: None,
