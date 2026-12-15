@@ -218,6 +218,7 @@ mod record_check;
 /// The soft-float routine table a record's caller hands in, and the routines it calls
 /// (INTRINSICS.md 3.5, P5b).
 mod routines;
+mod scalar;
 /// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;

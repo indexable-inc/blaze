@@ -7,7 +7,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
+use blaze_own::Vec;
 
 use crate::{
     Block, Ty, View,
@@ -168,6 +168,127 @@ pub struct CfgAnalysis<A: Allocator> {
     pub dom_settled: bool,
 }
 
+/// Replay the same ordered rows twice. A row's count at offset i+1 becomes its
+/// write cursor, then its end offset, so filling needs no extra cursor array.
+/// The caller resizes its own storage (including capability-backed columns).
+pub(crate) fn build_csr<T, V: AsMut<[T]>>(
+    offsets: &mut [u32],
+    data: &mut V,
+    mut resize: impl FnMut(&mut V, usize),
+    mut visit: impl FnMut(&mut dyn FnMut(usize, T)),
+) {
+    offsets.fill(0);
+    visit(&mut |row, _| {
+        if let Some(n) = offsets.get_mut(row.saturating_add(1)) {
+            *n = n.saturating_add(1);
+        }
+    });
+    let mut total = 0u32;
+    for cursor in offsets.iter_mut() {
+        let count = *cursor;
+        *cursor = total;
+        total = total.saturating_add(count);
+    }
+    resize(data, u32_ix(total));
+    let entries = data.as_mut();
+    visit(&mut |row, entry| {
+        if let Some(cursor) = offsets.get_mut(row.saturating_add(1)) {
+            set_at(entries, u32_ix(*cursor), entry);
+            *cursor = cursor.saturating_add(1);
+        }
+    });
+}
+
+fn block_csr<A: Allocator + Copy>(
+    blocks: usize,
+    alloc: A,
+    visit: impl FnMut(&mut dyn FnMut(usize, u32)),
+) -> (Vec<u32, A>, Vec<u32, A>) {
+    let mut offsets = Vec::from_elem_in(0u32, blocks.saturating_add(1), alloc);
+    let mut data = Vec::new_in(alloc);
+    build_csr(&mut offsets, &mut data, |v, n| v.resize(n, NONE), visit);
+    (offsets, data)
+}
+
+#[derive(Clone, Copy)]
+enum EdgeOrder {
+    Forward,
+    Reverse,
+    ReverseWithExit,
+}
+
+/// Stamp once per source, preserving the first occurrence of parallel edges.
+/// Reversing here visits even unreachable sources, in block-number order.
+fn distinct_edges<A: Allocator + Copy>(
+    blocks: usize,
+    order: EdgeOrder,
+    mut successors: impl FnMut(u32, &mut dyn FnMut(u32)),
+    alloc: A,
+) -> (Vec<u32, A>, Vec<u32, A>) {
+    let nodes = if matches!(order, EdgeOrder::ReverseWithExit) { blocks.saturating_add(1) } else { blocks };
+    let mut last_seen = Vec::from_elem_in(NONE, blocks, alloc);
+    block_csr(nodes, alloc, |emit| {
+        last_seen.fill(NONE);
+        for b in 0..blocks {
+            let source = usize_u32(b);
+            let mut has_succ = false;
+            successors(source, &mut |target| {
+                let to = u32_ix(target);
+                if to < blocks && get_u32(&last_seen, to) != source {
+                    set_at(&mut last_seen, to, source);
+                    has_succ = true;
+                    match order {
+                        EdgeOrder::Forward => emit(b, target),
+                        EdgeOrder::Reverse | EdgeOrder::ReverseWithExit => emit(to, source),
+                    }
+                }
+            });
+            if !has_succ && matches!(order, EdgeOrder::ReverseWithExit) {
+                emit(blocks, source);
+            }
+        }
+    })
+}
+
+/// Distinct predecessors from all blocks, in block order. Unlike
+/// [`CfgAnalysis::preds`], includes predecessors unreachable from entry.
+pub(crate) struct AllPreds<A: Allocator> {
+    offsets: Vec<u32, A>,
+    data: Vec<u32, A>,
+}
+
+impl<A: Allocator + Copy> AllPreds<A> {
+    /// Reuse the deduplicated successor rows if dominance is already available.
+    pub(crate) fn from_cfg(cfg: &CfgAnalysis<A>, alloc: A) -> Self {
+        let (offsets, data) = block_csr(cfg.blocks, alloc, |emit| {
+            for b in 0..cfg.blocks {
+                let source = usize_u32(b);
+                for &target in cfg.succs(source) {
+                    emit(u32_ix(target), source);
+                }
+            }
+        });
+        Self { offsets, data }
+    }
+
+    pub(crate) fn build(view: &View<'_>, alloc: A) -> Self {
+        let (offsets, data) = distinct_edges(
+            view.blocks(),
+            EdgeOrder::Reverse,
+            |b, emit| for_each_succ(view, b, emit),
+            alloc,
+        );
+        Self { offsets, data }
+    }
+}
+
+impl<A: Allocator> AllPreds<A> {
+    pub(crate) fn get(&self, block: usize) -> Option<&[u32]> {
+        self.offsets.get(block.saturating_add(1))?;
+        Some(csr_slice(&self.offsets, &self.data, block))
+    }
+}
+
 impl<A: Allocator + Copy> CfgAnalysis<A> {
     /// Builds the forward CFG and dominator tree for `view` rooted at entry block `0`.
     pub fn build(view: &View<'_>, alloc: A) -> Self {
@@ -184,67 +305,11 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
     ///
     /// Out-of-bounds targets are ignored, and parallel edges from one source block to the same
     /// target are deduplicated in O(1) via a stamp table while preserving first-seen operand order.
-    pub fn build_from_edges<F>(blocks: usize, root: u32, mut for_each_succ: F, alloc: A) -> Self
+    pub fn build_from_edges<F>(blocks: usize, root: u32, for_each_succ: F, alloc: A) -> Self
     where
         F: FnMut(u32, &mut dyn FnMut(u32)),
     {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
-        let (succ_off, succ_data) = with_brand(|_brand| {
-            // Pass 1: count deduplicated outgoing edges per block via O(1) per-block stamp.
-            let mut scratch = LinearGuard::new(
-                with alloc = wave_alloc { blaze_own::cap::Soa::<(u32, u32)>::from_elem((NONE, 0u32), blocks) },
-                move |s: blaze_own::cap::Soa<_>| with alloc = wave_alloc { s.free() },
-            );
-            let (last_seen, succ_deg) = scratch.columns_mut();
-            let mut total_succ_edges: usize = 0;
-
-            for b in 0..blocks {
-                let b_u32 = usize_u32(b);
-                for_each_succ(b_u32, &mut |to_u32| {
-                    let to = u32_ix(to_u32);
-                    if to < blocks && get_u32(last_seen, to) != b_u32 {
-                        set_at(last_seen, to, b_u32);
-                        if let Some(d) = succ_deg.get_mut(b) {
-                            *d = d.saturating_add(1);
-                        }
-                        total_succ_edges = total_succ_edges.saturating_add(1);
-                    }
-                });
-            }
-
-            // Prefix sums for flat CSR `succs`, turning `succ_deg` into in-place `succ_cur`.
-            let mut succ_off: Vec<u32, A> = Vec::with_capacity_in(blocks.saturating_add(1), alloc);
-            let mut s_acc = 0u32;
-            succ_off.push(0);
-            for d in succ_deg.iter_mut() {
-                let deg = *d;
-                *d = s_acc;
-                s_acc = s_acc.saturating_add(deg);
-                succ_off.push(s_acc);
-            }
-            let succ_cur = succ_deg;
-
-            // Pass 2: populate flat deduplicated CSR `succ_data`.
-            last_seen.fill(NONE);
-            let mut succ_data = Vec::from_elem_in(NONE, total_succ_edges, alloc);
-            for b in 0..blocks {
-                let b_u32 = usize_u32(b);
-                for_each_succ(b_u32, &mut |to_u32| {
-                    let to = u32_ix(to_u32);
-                    if to < blocks && get_u32(last_seen, to) != b_u32 {
-                        set_at(last_seen, to, b_u32);
-                        if let Some(sc) = succ_cur.get_mut(b) {
-                            let pos = u32_ix(*sc);
-                            *sc = sc.saturating_add(1);
-                            set_at(&mut succ_data, pos, to_u32);
-                        }
-                    }
-                });
-            }
-            (succ_off, succ_data)
-        });
-
+        let (succ_off, succ_data) = distinct_edges(blocks, EdgeOrder::Forward, for_each_succ, alloc);
         Self::finish_from_succ_csr(blocks, root, succ_off, succ_data, alloc)
     }
 
@@ -255,8 +320,6 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
     /// For any two real blocks `a, b < view.blocks()`, `postdom.dominates(a, b)` is `true` iff
     /// `a` post-dominates `b` on all paths to function exit.
     pub fn build_postdom(view: &View<'_>, alloc: A) -> Self {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
         let orig_blocks = view.blocks();
         if orig_blocks == 0 {
             return Self::finish_from_succ_csr(
@@ -270,82 +333,12 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         let total_nodes = orig_blocks.saturating_add(1);
         let virtual_exit = usize_u32(orig_blocks);
 
-        let (succ_off, succ_data) = with_brand(|_brand| {
-            // Pass 1: count reversed deduplicated edges per target node and count exits.
-            let mut scratch = LinearGuard::new(
-                with alloc = wave_alloc { blaze_own::cap::Soa::<(u32, u32)>::from_elem((NONE, 0u32), total_nodes) },
-                move |s: blaze_own::cap::Soa<_>| with alloc = wave_alloc { s.free() },
-            );
-            let (last_seen, rev_deg) = scratch.columns_mut();
-            let mut total_rev_edges: usize = 0;
-
-            for b in 0..orig_blocks {
-                let b_u32 = usize_u32(b);
-                let mut has_succ = false;
-                for_each_succ(view, b_u32, |to_u32| {
-                    let to = u32_ix(to_u32);
-                    if to < orig_blocks {
-                        has_succ = true;
-                        if get_u32(last_seen, to) != b_u32 {
-                            set_at(last_seen, to, b_u32);
-                            if let Some(d) = rev_deg.get_mut(to) {
-                                *d = d.saturating_add(1);
-                            }
-                            total_rev_edges = total_rev_edges.saturating_add(1);
-                        }
-                    }
-                });
-                if !has_succ {
-                    if let Some(d) = rev_deg.get_mut(orig_blocks) {
-                        *d = d.saturating_add(1);
-                    }
-                    total_rev_edges = total_rev_edges.saturating_add(1);
-                }
-            }
-
-            let mut succ_off: Vec<u32, A> =
-                Vec::with_capacity_in(total_nodes.saturating_add(1), alloc);
-            let mut acc = 0u32;
-            succ_off.push(0);
-            for d in rev_deg.iter_mut() {
-                let deg = *d;
-                *d = acc;
-                acc = acc.saturating_add(deg);
-                succ_off.push(acc);
-            }
-            let succ_cur = rev_deg;
-
-            // Pass 2: fill reversed CSR edges (`to -> b` and `virtual_exit -> exit_b`).
-            last_seen.fill(NONE);
-            let mut succ_data = Vec::from_elem_in(NONE, total_rev_edges, alloc);
-            for b in 0..orig_blocks {
-                let b_u32 = usize_u32(b);
-                let mut has_succ = false;
-                for_each_succ(view, b_u32, |to_u32| {
-                    let to = u32_ix(to_u32);
-                    if to < orig_blocks {
-                        has_succ = true;
-                        if get_u32(last_seen, to) != b_u32 {
-                            set_at(last_seen, to, b_u32);
-                            if let Some(sc) = succ_cur.get_mut(to) {
-                                let pos = u32_ix(*sc);
-                                *sc = sc.saturating_add(1);
-                                set_at(&mut succ_data, pos, b_u32);
-                            }
-                        }
-                    }
-                });
-                if !has_succ
-                    && let Some(sc) = succ_cur.get_mut(orig_blocks)
-                {
-                    let pos = u32_ix(*sc);
-                    *sc = sc.saturating_add(1);
-                    set_at(&mut succ_data, pos, b_u32);
-                }
-            }
-            (succ_off, succ_data)
-        });
-
+        let (succ_off, succ_data) = distinct_edges(
+            orig_blocks,
+            EdgeOrder::ReverseWithExit,
+            |b, emit| for_each_succ(view, b, emit),
+            alloc,
+        );
         Self::finish_from_succ_csr(total_nodes, virtual_exit, succ_off, succ_data, alloc)
     }
 
@@ -358,11 +351,11 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         succ_data: Vec<u32, A>,
         alloc: A,
     ) -> Self {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
+        let wave_allocator = blaze_own::Erased::new(alloc);
+        let wave_alloc = wave_allocator.handle();
         let root_ix = u32_ix(root);
 
-        // Reusable per-block scratch buffer (RPO visited -> pred CSR deg/cur -> dom-child deg/cur).
+        // One visited flag per block for iterative RPO construction.
         let mut scratch = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::from_elem(0u32, blocks) },
             move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
@@ -404,37 +397,13 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         // Build flat deduplicated CSR of reachable predecessors in deterministic RPO order.
         // Because `succs(b)` is already deduplicated per `b` and `rpo` visits each reachable `b`
         // once, each edge `(b, s)` appears at most once with zero sorting.
-        scratch.fill(0);
-        let mut total_pred_edges: usize = 0;
-        for &b in &rpo {
-            for &s in csr_slice(&succ_off, &succ_data, u32_ix(b)) {
-                let si = u32_ix(s);
-                if let Some(d) = scratch.get_mut(si) {
-                    *d = d.saturating_add(1);
-                    total_pred_edges = total_pred_edges.saturating_add(1);
+        let (pred_off, pred_data) = block_csr(blocks, alloc, |emit| {
+            for &b in &rpo {
+                for &s in csr_slice(&succ_off, &succ_data, u32_ix(b)) {
+                    emit(u32_ix(s), b);
                 }
             }
-        }
-        let mut pred_off: Vec<u32, A> = Vec::with_capacity_in(blocks.saturating_add(1), alloc);
-        let mut p_acc = 0u32;
-        pred_off.push(0);
-        for d in scratch.iter_mut() {
-            let deg = *d;
-            *d = p_acc;
-            p_acc = p_acc.saturating_add(deg);
-            pred_off.push(p_acc);
-        }
-        let mut pred_data = Vec::from_elem_in(NONE, total_pred_edges, alloc);
-        for &b in &rpo {
-            for &s in csr_slice(&succ_off, &succ_data, u32_ix(b)) {
-                let si = u32_ix(s);
-                if let Some(pc) = scratch.get_mut(si) {
-                    let pos = u32_ix(*pc);
-                    *pc = pc.saturating_add(1);
-                    set_at(&mut pred_data, pos, b);
-                }
-            }
-        }
+        });
 
         // Bounded Cooper-Harvey-Kennedy immediate dominators.
         let mut idom = Vec::from_elem_in(NONE, blocks, alloc);
@@ -502,40 +471,14 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         }
 
         // Build flat CSR dominator-tree children in RPO order.
-        scratch.fill(0);
-        let mut total_children: usize = 0;
-        for &b in rpo.iter().skip(1) {
-            let d = get_u32(&idom, u32_ix(b));
-            if d != NONE && d != b {
-                let di = u32_ix(d);
-                if let Some(cnt) = scratch.get_mut(di) {
-                    *cnt = cnt.saturating_add(1);
-                    total_children = total_children.saturating_add(1);
+        let (dom_child_off, dom_child_data) = block_csr(blocks, alloc, |emit| {
+            for &b in rpo.iter().skip(1) {
+                let d = get_u32(&idom, u32_ix(b));
+                if d != NONE && d != b {
+                    emit(u32_ix(d), b);
                 }
             }
-        }
-        let mut dom_child_off: Vec<u32, A> =
-            Vec::with_capacity_in(blocks.saturating_add(1), alloc);
-        let mut c_acc = 0u32;
-        dom_child_off.push(0);
-        for d in scratch.iter_mut() {
-            let deg = *d;
-            *d = c_acc;
-            c_acc = c_acc.saturating_add(deg);
-            dom_child_off.push(c_acc);
-        }
-        let mut dom_child_data = Vec::from_elem_in(NONE, total_children, alloc);
-        for &b in rpo.iter().skip(1) {
-            let d = get_u32(&idom, u32_ix(b));
-            if d != NONE && d != b {
-                let di = u32_ix(d);
-                if let Some(cc) = scratch.get_mut(di) {
-                    let pos = u32_ix(*cc);
-                    *cc = cc.saturating_add(1);
-                    set_at(&mut dom_child_data, pos, b);
-                }
-            }
-        }
+        });
 
         // Iterative dominator-tree DFS for `dom_level`, `dom_tin`, `dom_tout` -> O(1) `dominates`.
         if !rpo.is_empty() {
@@ -917,7 +860,8 @@ mod tests {
 
         b.begin(dead);
         let c0 = b.iconst(Ty::I64, 0);
-        b.ret(&[c0]);
+        let flag = b.iconst(Ty::I1, 1);
+        b.br(Flags::NONE, flag, (join, &[c0]), (join, &[c0]));
 
         let func = match b.finish_checked() {
             Ok(f) => f,
@@ -935,7 +879,14 @@ mod tests {
         assert!(!cfg.is_reachable(dead.0));
 
         assert_eq!(cfg.succs(entry.0), &[left.0, right.0]);
-        assert_eq!(cfg.preds(join.0).len(), 2);
+        // DFS finishes left before right. Only the block-order view includes
+        // dead, and its two arms contribute just one distinct predecessor.
+        assert_eq!(cfg.preds(join.0), &[right.0, left.0]);
+        let all = AllPreds::build(&func.view(), alloc);
+        let reused = AllPreds::from_cfg(&cfg, alloc);
+        let expected = [left.0, right.0, dead.0];
+        assert_eq!(all.get(u32_ix(join.0)), Some(expected.as_slice()));
+        assert_eq!(reused.get(u32_ix(join.0)), Some(expected.as_slice()));
         assert_eq!(cfg.idom(entry.0), entry.0);
         assert_eq!(cfg.idom(left.0), entry.0);
         assert_eq!(cfg.idom(right.0), entry.0);

@@ -22,11 +22,11 @@ use core::alloc::Allocator;
 
 use blaze_own::Vec;
 
-use super::SimplifyError;
+use super::{SimplifyError, to_u32, trunc_u32};
 use crate::{
     Block, Flags, Func, Op, Ty, View,
     arith::{iconst_value, sext, wide_value},
-    op::{Field, Layout},
+    op::{Field, Layout, RewriteSink, rewrite_fields},
     verify,
 };
 
@@ -218,40 +218,30 @@ pub(super) fn incoming<A: Allocator + Copy>(
     alloc: &A,
 ) -> Incoming<A> {
     let blocks = view.blocks();
-    let mut counts = filled(blocks + 1, 0u32, alloc);
+    let mut starts = filled(blocks + 1, 0u32, alloc);
+    let mut args = Vec::new_in(*alloc);
     let mut targets_only = filled(blocks, true, alloc);
     targets_only[0] = false;
-    let live = |b: usize, edge: &Edge| reached[b] && (jump[view.terminator(Block(b as u32))] == NONE || edge.ordinal == jump[view.terminator(Block(b as u32))]);
-    for b in (0..blocks).filter(|&b| reached[b]) {
-        each(view, view.terminator(Block(b as u32)), |item| {
-            if let Item::Edge(edge) = item {
-                if !live(b, &edge) {
-                    return;
-                }
-                match edge.args {
-                    Some(_) => counts[edge.block as usize + 1] += 1,
-                    None => targets_only[edge.block as usize] = false,
-                }
+    crate::cfg::build_csr(&mut starts, &mut args, |v, n| v.resize(n, 0u32), |emit| {
+        for b in 0..blocks {
+            if !reached[b] {
+                continue;
             }
-        });
-    }
-    for b in 0..blocks {
-        counts[b + 1] += counts[b];
-    }
-    let starts = counts;
-    let mut fill = filled(blocks, 0u32, alloc);
-    let mut args = filled(starts[blocks] as usize, 0u32, alloc);
-    for b in (0..blocks).filter(|&b| reached[b]) {
-        each(view, view.terminator(Block(b as u32)), |item| {
-            if let Item::Edge(edge) = item {
-                if let (true, Some((at, _))) = (live(b, &edge), edge.args) {
+            let term = view.terminator(Block(to_u32(b)));
+            let chosen = jump[term];
+            each(view, term, |item| {
+                if let Item::Edge(edge) = item
+                    && (chosen == NONE || edge.ordinal == chosen)
+                {
                     let to = edge.block as usize;
-                    args[(starts[to] + fill[to]) as usize] = at as u32;
-                    fill[to] += 1;
+                    match edge.args {
+                        Some((at, _)) => emit(to, to_u32(at)),
+                        None => targets_only[to] = false,
+                    }
                 }
-            }
-        });
-    }
+            });
+        }
+    });
     Incoming { starts, args, targets_only }
 }
 
@@ -361,7 +351,7 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
             }
         }
         let func = out.func;
-        crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+        verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
         return Ok(func);
     }
 
@@ -466,7 +456,7 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
         }
     }
     let func = out.func;
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(func)
 }
 
@@ -727,110 +717,168 @@ impl<A: Allocator + Copy> Out<'_, '_, A> {
 /// nothing, traps never, and its only undefined behaviour is a promise (`nsw`, `in_range`, a
 /// lane past the end) whose removal makes the program more defined. Division and remainder
 /// trap, loads may be volatile or fault, `expose` exposes, `assume` states a fact: all stay.
-pub(super) fn removable(op: Op) -> bool {
-    matches!(
-        op,
+pub(crate) fn removable(op: Op) -> bool {
+    match op {
         Op::Iconst
-            | Op::IconstWide
-            | Op::Fconst
-            | Op::FconstWide
-            | Op::Vconst
-            | Op::Null
-            | Op::Uninit
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Neg
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Umulhi
-            | Op::Smulhi
-            | Op::UaddSat
-            | Op::SaddSat
-            | Op::UsubSat
-            | Op::SsubSat
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax
-            | Op::UaddOverflow
-            | Op::SaddOverflow
-            | Op::UsubOverflow
-            | Op::SsubOverflow
-            | Op::UmulOverflow
-            | Op::SmulOverflow
-            | Op::Clz
-            | Op::Ctz
-            | Op::Popcnt
-            | Op::Bswap
-            | Op::Bitrev
-            | Op::Icmp
-            | Op::Fcmp
-            | Op::Select
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::FptoUi
-            | Op::FptoSi
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Bitcast
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::Fma
-            | Op::Fmuladd
-            | Op::Freeze
-            | Op::PtrAdd
-            | Op::PtrAddr
-            | Op::PtrWithAddr
-            | Op::FuncAddr
-            | Op::DataAddr
-            | Op::SlotAddr
-            | Op::Splat
-            | Op::Extract
-            | Op::Insert
-            | Op::Shuffle
-            | Op::ReduceAdd
-            | Op::ReduceMul
-            | Op::ReduceAnd
-            | Op::ReduceOr
-            | Op::ReduceXor
-            | Op::ReduceUmin
-            | Op::ReduceUmax
-            | Op::ReduceSmin
-            | Op::ReduceSmax
-            | Op::ReduceFadd
-            | Op::ReduceFmul
-            | Op::ReduceFmin
-            | Op::ReduceFmax
-            | Op::Bitmask
-            | Op::Project
-    )
+        | Op::IconstWide
+        | Op::Fconst
+        | Op::FconstWide
+        | Op::Vconst
+        | Op::Null
+        | Op::Uninit
+        | Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Neg
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::Not
+        | Op::Shl
+        | Op::Lshr
+        | Op::Ashr
+        | Op::Rotl
+        | Op::Rotr
+        | Op::Umulhi
+        | Op::Smulhi
+        | Op::UaddSat
+        | Op::SaddSat
+        | Op::UsubSat
+        | Op::SsubSat
+        | Op::Umin
+        | Op::Umax
+        | Op::Smin
+        | Op::Smax
+        | Op::UaddOverflow
+        | Op::SaddOverflow
+        | Op::UsubOverflow
+        | Op::SsubOverflow
+        | Op::UmulOverflow
+        | Op::SmulOverflow
+        | Op::Clz
+        | Op::Ctz
+        | Op::Popcnt
+        | Op::Bswap
+        | Op::Bitrev
+        | Op::Icmp
+        | Op::Fcmp
+        | Op::Select
+        | Op::Zext
+        | Op::Sext
+        | Op::Trunc
+        | Op::Fpext
+        | Op::Fptrunc
+        | Op::FptoUi
+        | Op::FptoSi
+        | Op::UitoFp
+        | Op::SitoFp
+        | Op::Bitcast
+        | Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::Fdiv
+        | Op::Frem
+        | Op::FminNum
+        | Op::FmaxNum
+        | Op::Fminimum
+        | Op::Fmaximum
+        | Op::Fcopysign
+        | Op::Fneg
+        | Op::Fabs
+        | Op::Sqrt
+        | Op::Floor
+        | Op::Ceil
+        | Op::Ftrunc
+        | Op::Nearest
+        | Op::Fround
+        | Op::Fma
+        | Op::Fmuladd
+        | Op::Freeze
+        | Op::PtrAdd
+        | Op::PtrAddr
+        | Op::PtrWithAddr
+        | Op::FuncAddr
+        | Op::DataAddr
+        | Op::SlotAddr
+        | Op::Splat
+        | Op::Extract
+        | Op::Insert
+        | Op::Shuffle
+        | Op::ReduceAdd
+        | Op::ReduceMul
+        | Op::ReduceAnd
+        | Op::ReduceOr
+        | Op::ReduceXor
+        | Op::ReduceUmin
+        | Op::ReduceUmax
+        | Op::ReduceSmin
+        | Op::ReduceSmax
+        | Op::ReduceFadd
+        | Op::ReduceFmul
+        | Op::ReduceFmin
+        | Op::ReduceFmax
+        | Op::Bitmask
+        | Op::Project => true,
+        Op::Param
+        | Op::Udiv
+        | Op::Sdiv
+        | Op::Urem
+        | Op::Srem
+        | Op::Assume
+        | Op::Expose
+        | Op::FromExposed
+        | Op::TlsAddr
+        | Op::SlotLive
+        | Op::SlotDead
+        | Op::Load
+        | Op::Store
+        | Op::Memcpy
+        | Op::Memmove
+        | Op::Memset
+        | Op::Memcmp
+        | Op::AtomicLoad
+        | Op::AtomicStore
+        | Op::AtomicRmw
+        | Op::Cmpxchg
+        | Op::Fence
+        | Op::Swizzle
+        | Op::MaskedLoad
+        | Op::MaskedStore
+        | Op::Gather
+        | Op::Scatter
+        | Op::Call
+        | Op::CallIndirect
+        | Op::TargetIntrinsic
+        | Op::Asm
+        | Op::FrameAddress
+        | Op::ReturnAddress
+        | Op::StackPointer
+        | Op::Jump
+        | Op::Br
+        | Op::Switch
+        | Op::Return
+        | Op::Unreachable
+        | Op::Trap
+        | Op::Resume
+        | Op::Invoke
+        | Op::InvokeIndirect
+        | Op::TailCall
+        | Op::TailCallIndirect
+        | Op::AsmBr
+        | Op::Suspend
+        | Op::Cancelled
+        | Op::AddrSpaceCast
+        | Op::GpuBarrier
+        | Op::SubgroupOp
+        | Op::GpuBuiltin
+        | Op::GpuDiscard
+        | Op::GpuDeriv
+        | Op::TexSample
+        | Op::RayQuery
+        | Op::DynAlloca
+        | Op::StackSave
+        | Op::StackRestore => false,
+    }
 }
 
 /// Extracts `(value, width)` when `rhs_inst` is a scalar integer `Iconst` or `IconstWide`,
@@ -1063,7 +1111,7 @@ fn dead_inner<A: Allocator + Copy>(
         }
     }
     if !any_jump && !any_merge && live_count == len && reached.iter().all(|&r| r) {
-        crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+        verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }
     let mut stands = Vec::with_capacity_in(len, alloc);
@@ -1119,7 +1167,7 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         }
     }
     if !any_merge && reached.iter().all(|&r| r) {
-        crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+        verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }
     let mut stands = Vec::with_capacity_in(len, alloc);
@@ -1249,15 +1297,176 @@ pub(crate) fn emit_data_val<A: Allocator>(
     }
 }
 
-fn push_raw_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
-    let idx = u32::try_from(func.ops.len()).unwrap_or(u32::MAX);
+/// Start a fresh body while retaining the function's side tables.
+pub(super) fn clear_code_columns<A: Allocator>(func: &mut Func<A>) {
+    func.ops.clear();
+    func.flags.clear();
+    func.tys.clear();
+    func.data.clear();
+    func.extra.clear();
+    func.attrs.clear();
+    func.locs.clear();
+    func.block_starts.clear();
+    func.block_kinds.clear();
+}
+
+pub(super) fn push_inst_at<A: Allocator>(
+    func: &mut Func<A>,
+    op: Op,
+    flags: Flags,
+    ty: Ty,
+    data: u32,
+    attrs: u32,
+    loc: u32,
+) -> u32 {
+    let idx = to_u32(func.ops.len());
     func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
     func.data.push(data);
-    func.attrs.push(0);
-    func.locs.push(0);
+    func.attrs.push(attrs);
+    func.locs.push(loc);
     idx
+}
+
+pub(super) fn push_inst<A: Allocator>(
+    func: &mut Func<A>,
+    op: Op,
+    flags: Flags,
+    ty: Ty,
+    data: u32,
+    attrs: u32,
+) -> u32 {
+    push_inst_at(func, op, flags, ty, data, attrs, 0)
+}
+
+pub(super) fn push_raw_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
+    push_inst_at(func, op, flags, ty, data, 0, 0)
+}
+
+enum WidePayload {
+    TwoWords,
+    ZeroExtendToType,
+}
+
+/// Narrow integers store their low bits inline. Wider integers can use the
+/// inline form only when sign-extending the immediate recovers the value.
+fn emit_iconst<A: Allocator>(
+    ptr_bits: u32,
+    func: &mut Func<A>,
+    ty: Ty,
+    val: u64,
+    loc: u32,
+    payload: WidePayload,
+) -> u32 {
+    let bits = ty.bits(ptr_bits);
+    let data = if bits <= 32 {
+        trunc_u32(val & ((1u64 << bits) - 1))
+    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
+        v32.cast_unsigned()
+    } else {
+        let idx = to_u32(func.extra.len());
+        func.extra.push(trunc_u32(val));
+        func.extra.push(trunc_u32(val >> 32));
+        if bits == 128 && matches!(payload, WidePayload::ZeroExtendToType) {
+            func.extra.push(0);
+            func.extra.push(0);
+        }
+        return push_inst_at(func, Op::IconstWide, Flags::NONE, ty, idx, 0, loc);
+    };
+    push_inst_at(func, Op::Iconst, Flags::NONE, ty, data, 0, loc)
+}
+
+pub(super) fn push_iconst_at<A: Allocator>(
+    ptr_bits: u32,
+    func: &mut Func<A>,
+    ty: Ty,
+    val: u64,
+    loc: u32,
+) -> u32 {
+    emit_iconst(ptr_bits, func, ty, val, loc, WidePayload::TwoWords)
+}
+
+/// AMAC also emits 128-bit constants with a zero upper half.
+pub(super) fn push_iconst_full<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
+    emit_iconst(64, func, ty, val, 0, WidePayload::ZeroExtendToType)
+}
+
+pub(super) fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
+    push_iconst_at(64, func, ty, val, 0)
+}
+
+pub(super) fn push_bin_at<A: Allocator>(
+    func: &mut Func<A>,
+    op: Op,
+    flags: Flags,
+    ty: Ty,
+    a: u32,
+    b: u32,
+    loc: u32,
+) -> u32 {
+    let idx = to_u32(func.extra.len());
+    func.extra.push(a);
+    func.extra.push(b);
+    push_inst_at(func, op, flags, ty, idx, 0, loc)
+}
+
+pub(super) fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, a: u32, b: u32) -> u32 {
+    push_bin_at(func, op, flags, ty, a, b, 0)
+}
+
+pub(super) fn push_icmp_at<A: Allocator>(
+    func: &mut Func<A>,
+    cond: crate::IntCond,
+    ty: Ty,
+    a: u32,
+    b: u32,
+    loc: u32,
+) -> u32 {
+    let idx = to_u32(func.extra.len());
+    func.extra.push(cond.word());
+    func.extra.push(a);
+    func.extra.push(b);
+    push_inst_at(func, Op::Icmp, Flags::NONE, ty, idx, 0, loc)
+}
+
+pub(super) fn push_icmp<A: Allocator>(func: &mut Func<A>, cond: crate::IntCond, a: u32, b: u32) -> u32 {
+    push_icmp_at(func, cond, Ty::I1, a, b, 0)
+}
+
+pub(super) fn push_br_at<A: Allocator>(
+    func: &mut Func<A>,
+    cond: u32,
+    t_blk: u32,
+    t_args: &[u32],
+    e_blk: u32,
+    e_args: &[u32],
+    loc: u32,
+) -> u32 {
+    let idx = to_u32(func.extra.len());
+    func.extra.push(cond);
+    func.extra.push(t_blk);
+    func.extra.push(to_u32(t_args.len()));
+    for &arg in t_args {
+        func.extra.push(arg);
+    }
+    func.extra.push(e_blk);
+    func.extra.push(to_u32(e_args.len()));
+    for &arg in e_args {
+        func.extra.push(arg);
+    }
+    push_inst_at(func, Op::Br, Flags::NONE, Ty::NONE, idx, 0, loc)
+}
+
+pub(super) fn push_br<A: Allocator>(
+    func: &mut Func<A>,
+    cond: u32,
+    t_blk: u32,
+    t_args: &[u32],
+    e_blk: u32,
+    e_args: &[u32],
+) -> u32 {
+    push_br_at(func, cond, t_blk, t_args, e_blk, e_args, 0)
 }
 
 /// Emits a 1-value (`Layout::Data(Field::Value)`) instruction whose operand may be
@@ -1297,20 +1506,8 @@ pub(crate) fn push_icmp_emit<A: Allocator>(
     b: EmitVal,
     fixups: &mut Vec<ValFixup, A>,
 ) -> u32 {
-    let cond_word = match cond {
-        crate::IntCond::Eq => 0,
-        crate::IntCond::Ne => 1,
-        crate::IntCond::Ult => 2,
-        crate::IntCond::Ule => 3,
-        crate::IntCond::Ugt => 4,
-        crate::IntCond::Uge => 5,
-        crate::IntCond::Slt => 6,
-        crate::IntCond::Sle => 7,
-        crate::IntCond::Sgt => 8,
-        crate::IntCond::Sge => 9,
-    };
     let idx = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
-    func.extra.push(cond_word);
+    func.extra.push(cond.word());
     push_emit_val(func, a, fixups);
     push_emit_val(func, b, fixups);
     push_raw_inst(func, Op::Icmp, Flags::NONE, Ty::I1, idx)
@@ -1380,6 +1577,47 @@ pub(crate) fn forward_fixups_with_aliases<A: Allocator>(
     }
 }
 
+impl ValFixup {
+    pub(super) const fn old_val(self) -> u32 {
+        match self {
+            Self::Data { old_val, .. } | Self::Extra { old_val, .. } => old_val,
+        }
+    }
+
+    pub(super) fn write<A: Allocator>(self, func: &mut Func<A>, mapped: u32) {
+        let slot = match self {
+            Self::Data { inst, .. } => func.data.get_mut(inst),
+            Self::Extra { pos, .. } => func.extra.get_mut(pos),
+        };
+        if let Some(dst) = slot {
+            *dst = mapped;
+        }
+    }
+
+    /// Returns false only when the definition still needs to be emitted.
+    fn try_apply<A: Allocator>(self, func: &mut Func<A>, val_map: &[u32]) -> bool {
+        let EmitVal::New(mapped) = EmitVal::resolve(val_map, self.old_val()) else {
+            return false;
+        };
+        self.write(func, mapped);
+        true
+    }
+}
+
+pub(super) fn apply_fixups_with<A: Allocator>(
+    func: &mut Func<A>,
+    val_map: &[u32],
+    fixups: &[ValFixup],
+    mut unmapped: impl FnMut(ValFixup) -> SimplifyError,
+) -> Result<(), SimplifyError> {
+    for &fix in fixups {
+        if !fix.try_apply(func, val_map) {
+            return Err(unmapped(fix));
+        }
+    }
+    Ok(())
+}
+
 /// Resolves every deferred [`ValFixup`] against the final `val_map`, returning
 /// [`SimplifyError::Refused`] if any operand remains unmapped (`NONE`).
 pub(crate) fn apply_val_fixups<A: Allocator>(
@@ -1388,26 +1626,39 @@ pub(crate) fn apply_val_fixups<A: Allocator>(
     fixups: &[ValFixup],
     what: &'static str,
 ) -> Result<(), SimplifyError> {
-    for &fix in fixups {
-        match fix {
-            ValFixup::Data { inst, old_val } => {
-                let mapped = val_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
-                if mapped == NONE {
-                    return Err(SimplifyError::Refused { inst, what });
-                }
-                if let Some(slot) = func.data.get_mut(inst) {
-                    *slot = mapped;
-                }
-            }
-            ValFixup::Extra { pos, old_val } => {
-                let mapped = val_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
-                if mapped == NONE {
-                    return Err(SimplifyError::Refused { inst: pos, what });
-                }
-                if let Some(slot) = func.extra.get_mut(pos) {
-                    *slot = mapped;
-                }
-            }
+    apply_fixups_with(func, val_map, fixups, |fix| {
+        let inst = match fix {
+            ValFixup::Data { inst, .. } => inst,
+            ValFixup::Extra { pos, .. } => pos,
+        };
+        SimplifyError::Refused { inst, what }
+    })
+}
+
+/// E-graph extraction reorders instructions, so retain the input instruction for diagnostics
+/// even when the operand belongs to a variable-length extra field.
+#[must_use]
+pub(super) fn copy_with_source_fixups<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    val_map: &[u32],
+    func: &mut Func<A>,
+    fixups: &mut Vec<(ValFixup, usize), A>,
+) -> u32 {
+    copy_recording_fixups(
+        view, inst, |v| EmitVal::resolve(val_map, v), None, func, |fix| fixups.push((fix, inst)), EdgeEdit::Keep,
+    )
+}
+
+pub(super) fn apply_source_fixups<A: Allocator>(
+    func: &mut Func<A>,
+    val_map: &[u32],
+    fixups: &[(ValFixup, usize)],
+    what: &'static str,
+) -> Result<(), SimplifyError> {
+    for &(fix, inst) in fixups {
+        if !fix.try_apply(func, val_map) {
+            return Err(SimplifyError::Refused { inst, what });
         }
     }
     Ok(())
@@ -1422,28 +1673,88 @@ pub(crate) fn resolve_or_forward_fixups<A: Allocator>(
     outer_fixups: &mut Vec<ValFixup, A>,
 ) {
     for &fix in local_fixups {
-        match fix {
-            ValFixup::Data { inst, old_val } => {
-                let mapped = local_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
-                if mapped != NONE {
-                    if let Some(slot) = func.data.get_mut(inst) {
-                        *slot = mapped;
-                    }
-                } else {
-                    outer_fixups.push(fix);
-                }
-            }
-            ValFixup::Extra { pos, old_val } => {
-                let mapped = local_map.get(usize::try_from(old_val).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
-                if mapped != NONE {
-                    if let Some(slot) = func.extra.get_mut(pos) {
-                        *slot = mapped;
-                    }
-                } else {
-                    outer_fixups.push(fix);
-                }
-            }
+        if !fix.try_apply(func, local_map) {
+            outer_fixups.push(fix);
         }
+    }
+}
+
+/// Edits apply only to targets, never to plain block operands such as unwind labels.
+#[derive(Clone, Copy)]
+pub(super) enum EdgeEdit<'a> {
+    Keep,
+    /// Replace the target at this ordinal with an already mapped block.
+    Redirect { ordinal: u32, block: u32, drop_args: bool },
+    /// Append old values to edges entering this original exit block.
+    Append { exit: u32, values: &'a [u32] },
+}
+
+struct RemapSink<'a, A: Allocator, V, B> {
+    extra: &'a mut alloc::vec::Vec<u32, A>,
+    map_val: V,
+    map_blk: B,
+    edges: EdgeEdit<'a>,
+    ordinal: u32,
+}
+
+impl<A, V, B, E> RewriteSink for RemapSink<'_, A, V, B>
+where
+    A: Allocator,
+    V: FnMut(u32, bool, usize) -> Result<u32, E>,
+    B: FnMut(u32) -> Result<u32, E>,
+{
+    type Error = E;
+
+    fn put_value(&mut self, value: u32) -> Result<(), E> {
+        let mapped = (self.map_val)(value, true, self.extra.len())?;
+        self.extra.push(mapped);
+        Ok(())
+    }
+
+    fn put_block(&mut self, block: u32) -> Result<(), E> {
+        self.extra.push((self.map_blk)(block)?);
+        Ok(())
+    }
+
+    fn put_target(&mut self, block: u32, args: &[u32]) -> Result<(), E> {
+        let current = self.ordinal;
+        self.ordinal += 1;
+        let mut appended: &[u32] = &[];
+        match self.edges {
+            EdgeEdit::Redirect { ordinal, block: target, drop_args } if current == ordinal => {
+                self.extra.push(target);
+                if drop_args {
+                    self.extra.push(0);
+                    return Ok(());
+                }
+            }
+            EdgeEdit::Append { exit, values } if block == exit => {
+                self.put_block(block)?;
+                appended = values;
+            }
+            EdgeEdit::Keep | EdgeEdit::Redirect { .. } | EdgeEdit::Append { .. } => self.put_block(block)?,
+        }
+        self.extra.push(to_u32(args.len() + appended.len()));
+        for &arg in args {
+            self.put_value(arg)?;
+        }
+        for &arg in appended {
+            self.put_value(arg)?;
+        }
+        Ok(())
+    }
+
+    fn put_slot(&mut self, slot: u32) -> Result<(), E> {
+        self.extra.push(slot);
+        Ok(())
+    }
+
+    fn push_word(&mut self, word: u32) {
+        self.extra.push(word);
+    }
+
+    fn push_words(&mut self, words: &[u32]) {
+        self.extra.extend_from_slice(words);
     }
 }
 
@@ -1455,9 +1766,9 @@ fn copy_remapped_impl<A: Allocator, E>(
     func: &mut Func<A>,
     mut map_val: impl FnMut(u32, bool, usize) -> Result<u32, E>,
     mut map_blk: impl FnMut(u32) -> Result<u32, E>,
+    edges: EdgeEdit<'_>,
 ) -> Result<u32, E> {
     let op = view.op(inst);
-    let op_raw = view.ops.get(inst).copied().unwrap_or(0);
     let flags = view.flags.get(inst).copied().unwrap_or(0);
     let ty = view.tys.get(inst).copied().unwrap_or(0);
     let attr = view.attrs.get(inst).copied().unwrap_or(0);
@@ -1470,134 +1781,14 @@ fn copy_remapped_impl<A: Allocator, E>(
         Layout::Data(Field::Block) => map_blk(inst_data)?,
         Layout::Data(_) => inst_data,
         Layout::Extra(fields) => {
-            let src = usize::try_from(inst_data).unwrap_or(usize::MAX);
-            let dst = u32::try_from(func.extra.len()).unwrap_or(u32::MAX);
-            let mut p = src;
-            let mut scrutinee = None;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let old = view.extra.get(p).copied().unwrap_or(0);
-                        scrutinee = Some(old);
-                        let pos = func.extra.len();
-                        let mapped = map_val(old, true, pos)?;
-                        func.extra.push(mapped);
-                        p = p.saturating_add(1);
-                    }
-                    Field::Values => {
-                        let n_u32 = view.extra.get(p).copied().unwrap_or(0);
-                        let n = usize::try_from(n_u32).unwrap_or(0);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(1);
-                        for k in 0..n {
-                            let old = view.extra.get(p.saturating_add(k)).copied().unwrap_or(0);
-                            let pos = func.extra.len();
-                            let mapped = map_val(old, true, pos)?;
-                            func.extra.push(mapped);
-                        }
-                        p = p.saturating_add(n);
-                    }
-                    Field::Block => {
-                        let old = view.extra.get(p).copied().unwrap_or(0);
-                        func.extra.push(map_blk(old)?);
-                        p = p.saturating_add(1);
-                    }
-                    Field::Blocks => {
-                        let n_u32 = view.extra.get(p).copied().unwrap_or(0);
-                        let n = usize::try_from(n_u32).unwrap_or(0);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(1);
-                        for k in 0..n {
-                            let old = view.extra.get(p.saturating_add(k)).copied().unwrap_or(0);
-                            func.extra.push(map_blk(old)?);
-                        }
-                        p = p.saturating_add(n);
-                    }
-                    Field::Target => {
-                        let blk = view.extra.get(p).copied().unwrap_or(0);
-                        func.extra.push(map_blk(blk)?);
-                        let n_u32 = view.extra.get(p.saturating_add(1)).copied().unwrap_or(0);
-                        let n = usize::try_from(n_u32).unwrap_or(0);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(2);
-                        for k in 0..n {
-                            let old = view.extra.get(p.saturating_add(k)).copied().unwrap_or(0);
-                            let pos = func.extra.len();
-                            let mapped = map_val(old, true, pos)?;
-                            func.extra.push(mapped);
-                        }
-                        p = p.saturating_add(n);
-                    }
-                    Field::Cases => {
-                        let n_u32 = view.extra.get(p).copied().unwrap_or(0);
-                        let n = usize::try_from(n_u32).unwrap_or(0);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(1);
-                        let w = scrutinee
-                            .and_then(|s| view.tys.get(usize::try_from(s).unwrap_or(usize::MAX)).copied())
-                            .map_or(0, |raw| usize::try_from(Ty(raw).const_words()).unwrap_or(0));
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(view.extra.get(p.saturating_add(k)).copied().unwrap_or(0));
-                            }
-                            p = p.saturating_add(w);
-                            let blk = view.extra.get(p).copied().unwrap_or(0);
-                            func.extra.push(map_blk(blk)?);
-                            let an_u32 = view.extra.get(p.saturating_add(1)).copied().unwrap_or(0);
-                            let an = usize::try_from(an_u32).unwrap_or(0);
-                            func.extra.push(an_u32);
-                            p = p.saturating_add(2);
-                            for k in 0..an {
-                                let old = view.extra.get(p.saturating_add(k)).copied().unwrap_or(0);
-                                let pos = func.extra.len();
-                                let mapped = map_val(old, true, pos)?;
-                                func.extra.push(mapped);
-                            }
-                            p = p.saturating_add(an);
-                        }
-                    }
-                    Field::Mask => {
-                        let n_u32 = view.extra.get(p).copied().unwrap_or(0);
-                        let n = usize::try_from(n_u32).unwrap_or(0);
-                        func.extra.push(n_u32);
-                        p = p.saturating_add(1);
-                        for k in 0..n {
-                            func.extra.push(view.extra.get(p.saturating_add(k)).copied().unwrap_or(0));
-                        }
-                        p = p.saturating_add(n);
-                    }
-                    Field::Const => {
-                        let w = usize::try_from(Ty(ty).const_words()).unwrap_or(0);
-                        for k in 0..w {
-                            func.extra.push(view.extra.get(p.saturating_add(k)).copied().unwrap_or(0));
-                        }
-                        p = p.saturating_add(w);
-                    }
-                    Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => {
-                        func.extra.push(view.extra.get(p).copied().unwrap_or(0));
-                        p = p.saturating_add(1);
-                    }
-                }
-            }
+            let src = super::to_idx(inst_data);
+            let dst = to_u32(func.extra.len());
+            let mut sink = RemapSink { extra: &mut func.extra, map_val, map_blk, edges, ordinal: 0 };
+            rewrite_fields(&view.extra[src..], fields, Ty(ty), view.tys, &mut sink)?;
             dst
         }
     };
-    func.ops.push(op_raw);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    Ok(u32::try_from(new_inst).unwrap_or(u32::MAX))
+    Ok(push_inst_at(func, op, Flags(flags), Ty(ty), data, attr, loc))
 }
 
 /// Copies instruction `inst` of `view` into `func`, recording a [`ValFixup`] whenever a value
@@ -1611,21 +1802,112 @@ pub(crate) fn copy_remapped_with_fixups<A: Allocator>(
     func: &mut Func<A>,
     fixups: &mut Vec<ValFixup, A>,
 ) -> u32 {
+    copy_remapped_with_edges(view, inst, val_map, blk_map, func, fixups, EdgeEdit::Keep)
+}
+
+/// Copy with deferred operands and a target edit.
+#[must_use]
+pub(super) fn copy_remapped_with_edges<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    val_map: &[u32],
+    blk_map: Option<&[u32]>,
+    func: &mut Func<A>,
+    fixups: &mut Vec<ValFixup, A>,
+    edges: EdgeEdit<'_>,
+) -> u32 {
+    copy_recording_fixups(
+        view, inst, |v| EmitVal::resolve(val_map, v), blk_map, func, |fix| fixups.push(fix), edges,
+    )
+}
+
+#[inline]
+pub(super) fn br_arm_target(
+    view: &View<'_>,
+    br_inst: usize,
+    take_then: bool,
+    to_idx: impl Fn(u32) -> usize,
+) -> (u32, usize, usize) {
+    use super::at;
+
+    let idx = to_idx(at(view.data, br_inst));
+    let t_blk = at(view.extra, idx + 1);
+    let t_argc = to_idx(at(view.extra, idx + 2));
+    let e_at = idx + 3 + t_argc;
+    let e_blk = at(view.extra, e_at);
+    let e_argc = to_idx(at(view.extra, e_at + 1));
+    if take_then { (t_blk, idx + 3, t_argc) } else { (e_blk, e_at + 2, e_argc) }
+}
+
+pub(super) fn emit_folded_br<A: Allocator>(
+    view: &View<'_>,
+    br_inst: usize,
+    take_then: bool,
+    to_idx: impl Fn(u32) -> usize + Copy,
+    val_map: &[u32],
+    blk_map: &[u32],
+    direct_exit: Option<u32>,
+    escaped_vals: &[u32],
+    func: &mut Func<A>,
+    fixups: &mut Vec<ValFixup, A>,
+) {
+    use super::at;
+
+    let (tgt_old, args_start, argc) = br_arm_target(view, br_inst, take_then, to_idx);
+    let appended = if direct_exit == Some(tgt_old) { escaped_vals } else { &[] };
+    let dst_at = to_u32(func.extra.len());
+    func.extra.push(at(blk_map, to_idx(tgt_old)));
+    func.extra.push(to_u32(argc + appended.len()));
+    for k in 0..argc {
+        push_mapped_extra(func, val_map, at(view.extra, args_start + k), fixups);
+    }
+    for &ev in appended {
+        push_mapped_extra(func, val_map, ev, fixups);
+    }
+    push_inst_at(func, Op::Jump, Flags::NONE, Ty::NONE, dst_at, 0, at(view.locs, br_inst));
+}
+
+/// Copy a loop version, forwarding escaped values to its direct exit.
+#[must_use]
+pub(super) fn copy_with_exit_args<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    val_map: &[u32],
+    blk_map: &[u32],
+    direct_exit: Option<u32>,
+    escaped_vals: &[u32],
+    func: &mut Func<A>,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    let edges = match direct_exit {
+        Some(exit) => EdgeEdit::Append { exit, values: escaped_vals },
+        None => EdgeEdit::Keep,
+    };
+    copy_remapped_with_edges(view, inst, val_map, Some(blk_map), func, fixups, edges)
+}
+
+pub(super) fn copy_recording_fixups<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    mut resolve: impl FnMut(u32) -> EmitVal,
+    blk_map: Option<&[u32]>,
+    func: &mut Func<A>,
+    mut record: impl FnMut(ValFixup),
+    edges: EdgeEdit<'_>,
+) -> u32 {
     match copy_remapped_impl::<A, core::convert::Infallible>(
         view,
         inst,
         func,
-        |v, is_extra, pos| {
-            let mapped = val_map.get(usize::try_from(v).unwrap_or(usize::MAX)).copied().unwrap_or(NONE);
-            if mapped == NONE {
-                if is_extra {
-                    fixups.push(ValFixup::Extra { pos, old_val: v });
+        |v, is_extra, pos| match resolve(v) {
+            EmitVal::New(mapped) => Ok(mapped),
+            EmitVal::Pending(old_val) => {
+                record(if is_extra {
+                    ValFixup::Extra { pos, old_val }
                 } else {
-                    fixups.push(ValFixup::Data { inst: pos, old_val: v });
-                }
+                    ValFixup::Data { inst: pos, old_val }
+                });
                 Ok(0)
-            } else {
-                Ok(mapped)
             }
         },
         |b| {
@@ -1634,6 +1916,7 @@ pub(crate) fn copy_remapped_with_fixups<A: Allocator>(
                 None => b,
             })
         },
+        edges,
     ) {
         Ok(out) => out,
         Err(never) => match never {},
@@ -1664,6 +1947,7 @@ pub(crate) fn copy_remapped_checked<A: Allocator>(
             },
             None => Ok(b),
         },
+        EdgeEdit::Keep,
     )
 }
 

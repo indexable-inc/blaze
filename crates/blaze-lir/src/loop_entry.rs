@@ -65,7 +65,7 @@ use crate::{
     Block, Func, Op, Ty, View,
     func::{BlockKind, Ext, NONE, ParamKind, ParamRec, SigRec, SlotKind, SlotRec},
     op::{Field, Layout, RewriteSink, Word, rewrite_fields, walk},
-    verify::{VerifyError, verify},
+    VerifyError, verify,
 };
 
 /// One row of a header's loop map, by its key (the module's "The convention").
@@ -368,7 +368,7 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         return Err(LoopEntryError::TooLarge);
     }
     if cfg!(debug_assertions) {
-        crate::verify::verify_in(func.view(), func.allocator()).map_err(LoopEntryError::Output)?;
+        verify::verify_in(func.view(), func.allocator()).map_err(LoopEntryError::Output)?;
     }
     Ok(func)
 }
@@ -701,7 +701,7 @@ struct LoopRewrite<'e, 'v, A: Allocator + Copy> {
 impl<A: Allocator + Copy> RewriteSink for LoopRewrite<'_, '_, A> {
     type Error = LoopEntryError;
 
-    fn put_value(&mut self, value: u32) {
+    fn put_value(&mut self, value: u32) -> Result<(), Self::Error> {
         let e = &mut *self.emit;
         if e.fetched_in[value as usize] == e.current {
             e.func.extra.push(e.fetched[value as usize]);
@@ -709,11 +709,13 @@ impl<A: Allocator + Copy> RewriteSink for LoopRewrite<'_, '_, A> {
             e.fixups.push((e.func.extra.len() as u32, false));
             e.func.extra.push(value);
         }
+        Ok(())
     }
 
-    fn put_block(&mut self, block: u32) {
+    fn put_block(&mut self, block: u32) -> Result<(), Self::Error> {
         // Every block a copied block names is reached from the header, so it is copied.
         self.emit.func.extra.push(self.emit.block_map[block as usize]);
+        Ok(())
     }
 
     fn put_slot(&mut self, slot: u32) -> Result<(), LoopEntryError> {

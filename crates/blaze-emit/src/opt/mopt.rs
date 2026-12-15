@@ -38,13 +38,14 @@
 //!    `AddReg` + `Cbz`/`Cbnz` into Apple Silicon macro-op fused `subs`/`adds` + `b.eq`/`b.ne`.
 
 use blaze_own::{Alloc, Vec};
-
-use crate::enc;
+use crate::scalar::{at, set_at as set, to_idx, u32_of};
 
 use super::mfunc::{
     AddrMode, FpAluOp, LogicalKind, MBlock, MCond, MExt, MFunc, MInstFlags, MNoteKind, MOp, MReg,
-    MShift, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp,
+    MShift, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp, block_ends_with_uncond_term,
+    mov_imm_inst_cost,
 };
+use super::mra::{visit_op_defs, visit_op_uses};
 
 /// Sliding window bound for Pass 1 intra-MBB peepholes and copy propagation (Rule 18).
 const PEEPHOLE_WINDOW: usize = 24;
@@ -122,37 +123,8 @@ const MAX_HEADER_RELOCATIONS: usize = 32;
 const MAX_BACKEDGE_SPLIT_INSTS: usize = 3;
 
 // -----------------------------------------------------------------------------
-// Zero-`as` conversion helpers
+// Machine instruction table access
 // -----------------------------------------------------------------------------
-
-#[inline]
-const fn chunk16(v: u64, hw: u32) -> u32 {
-    let shifted = v >> (hw * 16);
-    let b = shifted.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], 0, 0])
-}
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn u32_of(v: usize) -> Option<u32> {
-    u32::try_from(v).ok()
-}
-
-#[inline]
-fn at<T: Copy>(s: &[T], i: usize, def: T) -> T {
-    s.get(i).copied().unwrap_or(def)
-}
-
-#[inline]
-fn set<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
-}
 
 #[inline]
 fn op_at(func: &MFunc<'_>, idx: usize) -> MOp {
@@ -327,22 +299,11 @@ fn mark_deleted(func: &mut MFunc<'_>, idx: usize) {
 /// True if `op` transfers control flow or invokes a callee.
 #[inline]
 const fn is_control_or_call(op: &MOp) -> bool {
-    matches!(
-        *op,
-        MOp::Bl
-            | MOp::BExt
-            | MOp::Blr { .. }
-            | MOp::Br { .. }
-            | MOp::B { .. }
-            | MOp::BCond { .. }
-            | MOp::Cbz { .. }
-            | MOp::Cbnz { .. }
-            | MOp::Tbz { .. }
-            | MOp::Tbnz { .. }
-            | MOp::Ret
-            | MOp::Brk { .. }
-            | MOp::Udf
-    )
+    // Opaque words are checked separately by passes that treat them as barriers.
+    !matches!(op, MOp::RawWord { .. })
+        && (op.is_unconditional_terminator()
+            || op.is_conditional_branch()
+            || matches!(op, MOp::Bl | MOp::Blr { .. }))
 }
 
 /// True if `idx` is a call, memory barrier, trap-capable barrier, or opaque barrier `RawWord`.
@@ -385,7 +346,7 @@ const fn raw_mask_hits_reg(gpr_mask: u32, fp_mask: u32, reg: MReg) -> bool {
     }
 }
 
-/// Exhaustive typed check: true iff instruction `idx` may write `reg`.
+/// Add implicit clobbers to the allocator's explicit register definitions.
 fn inst_defines_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
     if !is_trackable_reg(reg) {
         return false;
@@ -393,115 +354,26 @@ fn inst_defines_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
     let Some(op) = func.ops.get(idx) else {
         return false;
     };
-    match *op {
-        MOp::Mov { dst, .. }
-        | MOp::MovImm { dst, .. }
-        | MOp::MovSp { dst, .. }
-        | MOp::AddImm { dst, .. }
-        | MOp::SubImm { dst, .. }
-        | MOp::AddReg { dst, .. }
-        | MOp::SubReg { dst, .. }
-        | MOp::AddExt { dst, .. }
-        | MOp::SubExt { dst, .. }
-        | MOp::LogicalImm { dst, .. }
-        | MOp::LogicalReg { dst, .. }
-        | MOp::Mvn { dst, .. }
-        | MOp::ShiftVar { dst, .. }
-        | MOp::Ubfm { dst, .. }
-        | MOp::Sbfm { dst, .. }
-        | MOp::Bfxil { dst, .. }
-        | MOp::Extr { dst, .. }
-        | MOp::Rbit { dst, .. }
-        | MOp::Clz { dst, .. }
-        | MOp::Rev { dst, .. }
-        | MOp::Mul { dst, .. }
-        | MOp::Madd { dst, .. }
-        | MOp::Msub { dst, .. }
-        | MOp::Umulh { dst, .. }
-        | MOp::Smulh { dst, .. }
-        | MOp::CarryAddSub { dst, .. }
-        | MOp::Udiv { dst, .. }
-        | MOp::Sdiv { dst, .. }
-        | MOp::Umin { dst, .. }
-        | MOp::Umax { dst, .. }
-        | MOp::Smin { dst, .. }
-        | MOp::Smax { dst, .. }
-        | MOp::Csel { dst, .. }
-        | MOp::Csinc { dst, .. }
-        | MOp::Csinv { dst, .. }
-        | MOp::Csneg { dst, .. }
-        | MOp::FpAlu { dst, .. }
-        | MOp::Fcsel { dst, .. }
-        | MOp::VecAlu { dst, .. }
-        | MOp::Adrp { dst }
-        | MOp::AddLo12 { dst, .. }
-        | MOp::AdrTable { dst, .. }
-        | MOp::Crc32 { dst, .. }
-        | MOp::Sha256H { dst, .. }
-        | MOp::Sha256H2 { dst, .. }
-        | MOp::Sha256Su0 { dst, .. }
-        | MOp::Sha256Su1 { dst, .. }
-        | MOp::Ldar { dst, .. }
-        | MOp::LseRmw { dst, .. }
-        | MOp::LseCas { dst_expected: dst, .. }
-        | MOp::Ldxr { dst, .. }
-        | MOp::Stxr { status: dst, .. } => dst == reg,
-        MOp::Ldr { dst, addr, .. } => {
-            if dst == reg {
-                return true;
-            }
-            match addr {
-                AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } => base == reg,
-                AddrMode::BaseOff { .. } | AddrMode::ScaledIdx { .. } | AddrMode::UxtwIdx { .. } => false,
-            }
-        }
-        MOp::Str { addr, .. } => match addr {
-            AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } => base == reg,
-            AddrMode::BaseOff { .. } | AddrMode::ScaledIdx { .. } | AddrMode::UxtwIdx { .. } => false,
-        },
-        MOp::Ldp { dst0, dst1, base, post_idx, pre_idx, .. } => {
-            dst0 == reg || dst1 == reg || ((post_idx || pre_idx) && base == reg)
-        }
-        MOp::Stp { base, post_idx, pre_idx, .. } => (post_idx || pre_idx) && base == reg,
-        MOp::CmpImm { .. }
-        | MOp::CmpReg { .. }
-        | MOp::TstImm { .. }
-        | MOp::TstReg { .. }
-        | MOp::CcmpImm { .. }
-        | MOp::CcmpReg { .. }
-        | MOp::FpCmp { .. }
-        | MOp::Br { .. }
-        | MOp::B { .. }
-        | MOp::BCond { .. }
-        | MOp::Cbz { .. }
-        | MOp::Cbnz { .. }
-        | MOp::Tbz { .. }
-        | MOp::Tbnz { .. }
-        | MOp::Ret
-        | MOp::Brk { .. }
-        | MOp::Prfm { .. }
-        | MOp::Stlr { .. }
-        | MOp::Udf
-        | MOp::Nop => false,
-        // Calls conservatively clobber all non-SP registers in intra-MBB analysis.
-        MOp::Bl | MOp::BExt | MOp::Blr { .. } => reg != MReg::SP,
-        MOp::ParallelCopy { start, len } => {
-            let s = to_idx(start);
-            let e = s.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-            if let Some(pairs) = func.copy_pairs.get(s..e) {
-                for &(dst, _) in pairs {
-                    if dst == reg {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        MOp::RawWord { defs_gpr, defs_fp, .. } => raw_mask_hits_reg(defs_gpr, defs_fp, reg),
+    if matches!(op, MOp::Bl | MOp::BExt | MOp::Blr { .. }) {
+        return reg != MReg::SP;
     }
+    if let MOp::RawWord { defs_gpr, defs_fp, .. } = *op {
+        return raw_mask_hits_reg(defs_gpr, defs_fp, reg);
+    }
+    let mut found = false;
+    visit_op_defs(op, &func.copy_pairs, |dst| found |= dst == reg);
+    found
 }
 
-/// Exhaustive typed check: true iff instruction `idx` may read `reg`.
+#[inline]
+fn op_reads_reg(op: &MOp, copy_pairs: &[(MReg, MReg)], reg: MReg) -> bool {
+    let mut found = false;
+    visit_op_uses(op, copy_pairs, |src| found |= src == reg);
+    found
+}
+
+/// Calls and indirect branches conservatively read every trackable register.
+/// Returns use the function's ABI live set, including LR and SP.
 fn inst_uses_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
     if !is_trackable_reg(reg) {
         return false;
@@ -509,129 +381,27 @@ fn inst_uses_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
     let Some(op) = func.ops.get(idx) else {
         return false;
     };
-    match *op {
-        MOp::Mov { src, .. } | MOp::MovSp { src, .. } => src == reg,
-        MOp::MovImm { .. }
-        | MOp::Adrp { .. }
-        | MOp::AdrTable { .. }
-        | MOp::B { .. }
-        | MOp::BCond { .. }
-        | MOp::Brk { .. }
-        | MOp::Udf
-        | MOp::Nop => false,
-        MOp::AddImm { rn, .. }
-        | MOp::SubImm { rn, .. }
-        | MOp::LogicalImm { rn, .. }
-        | MOp::Ubfm { rn, .. }
-        | MOp::Sbfm { rn, .. }
-        | MOp::Rbit { rn, .. }
-        | MOp::Clz { rn, .. }
-        | MOp::Rev { rn, .. }
-        | MOp::CmpImm { rn, .. }
-        | MOp::TstImm { rn, .. }
-        | MOp::CcmpImm { rn, .. }
-        | MOp::AddLo12 { rn, .. } => rn == reg,
-        MOp::Mvn { rm, .. } => rm == reg,
-        MOp::Bfxil { dst, rn, .. } => dst == reg || rn == reg,
-        MOp::AddReg { rn, rm, .. }
-        | MOp::SubReg { rn, rm, .. }
-        | MOp::AddExt { rn, rm, .. }
-        | MOp::SubExt { rn, rm, .. }
-        | MOp::LogicalReg { rn, rm, .. }
-        | MOp::ShiftVar { rn, rm, .. }
-        | MOp::Extr { rn, rm, .. }
-        | MOp::Mul { rn, rm, .. }
-        | MOp::Umulh { rn, rm, .. }
-        | MOp::Smulh { rn, rm, .. }
-        | MOp::CarryAddSub { rn, rm, .. }
-        | MOp::Udiv { rn, rm, .. }
-        | MOp::Sdiv { rn, rm, .. }
-        | MOp::Umin { rn, rm, .. }
-        | MOp::Umax { rn, rm, .. }
-        | MOp::Smin { rn, rm, .. }
-        | MOp::Smax { rn, rm, .. }
-        | MOp::CmpReg { rn, rm, .. }
-        | MOp::TstReg { rn, rm, .. }
-        | MOp::CcmpReg { rn, rm, .. }
-        | MOp::Csel { rn, rm, .. }
-        | MOp::Csinc { rn, rm, .. }
-        | MOp::Csinv { rn, rm, .. }
-        | MOp::Csneg { rn, rm, .. }
-        | MOp::FpCmp { rn, rm, .. }
-        | MOp::Fcsel { rn, rm, .. } => rn == reg || rm == reg,
-        MOp::Madd { rn, rm, ra, .. } | MOp::Msub { rn, rm, ra, .. } => {
-            rn == reg || rm == reg || ra == reg
-        }
-        MOp::FpAlu { rn, rm, ra, .. } => rn == reg || rm == Some(reg) || ra == Some(reg),
-        MOp::VecAlu { op: vop, dst, rn, rm, .. } => match vop {
-            VecAluOp::Zero | VecAluOp::MoviImm { .. } => false,
-            VecAluOp::Bsl
-            | VecAluOp::Bit
-            | VecAluOp::Bif
-            | VecAluOp::Mla
-            | VecAluOp::Mls
-            | VecAluOp::Fmla
-            | VecAluOp::Fmls
-            | VecAluOp::InsGpr { .. }
-            | VecAluOp::InsElem0 { .. }
-            | VecAluOp::Sdot
-            | VecAluOp::Udot => dst == reg || rn == reg || rm == Some(reg),
-            _ => rn == reg || rm == Some(reg),
-        },
-        MOp::Ldr { addr, .. } => addr_uses_reg(addr, reg),
-        MOp::Str { src, addr, .. } => src == reg || addr_uses_reg(addr, reg),
-        MOp::Ldp { base, .. }
-        | MOp::Prfm { base, .. }
-        | MOp::Ldar { base, .. }
-        | MOp::Ldxr { base, .. } => base == reg,
-        MOp::Stlr { src, base, .. } | MOp::Stxr { src, base, .. } => src == reg || base == reg,
-        MOp::Crc32 { rn, rm, .. } => rn == reg || rm == reg,
-        MOp::Sha256H { dst, rn, rm }
-        | MOp::Sha256H2 { dst, rn, rm }
-        | MOp::Sha256Su1 { dst, rn, rm } => dst == reg || rn == reg || rm == reg,
-        MOp::Sha256Su0 { dst, rn } => dst == reg || rn == reg,
-        MOp::LseRmw { val, base, .. } => val == reg || base == reg,
-        MOp::LseCas { dst_expected, new_val, base, .. } => {
-            dst_expected == reg || new_val == reg || base == reg
-        }
-        MOp::Stp { src0, src1, base, .. } => src0 == reg || src1 == reg || base == reg,
-        MOp::Cbz { rt, .. }
-        | MOp::Cbnz { rt, .. }
-        | MOp::Tbz { rt, .. }
-        | MOp::Tbnz { rt, .. } => rt == reg,
-        // Calls, indirect branches, and returns conservatively read live ABI/argument registers.
-        MOp::Bl | MOp::BExt | MOp::Blr { .. } | MOp::Br { .. } => true,
-        MOp::Ret => match reg {
-            MReg::P(PReg::Gpr(r)) if r <= 30 => (func.ret_live_gprs & (1u32 << r)) != 0 || r == 30,
-            MReg::P(PReg::Sp) => true,
-            MReg::P(PReg::V(_)) => true,
-            MReg::V(_) => true,
-            MReg::P(PReg::Gpr(_) | PReg::Xzr | PReg::Nzcv) => false,
-        },
-        MOp::ParallelCopy { start, len } => {
-            let s = to_idx(start);
-            let e = s.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-            if let Some(pairs) = func.copy_pairs.get(s..e) {
-                for &(_, src) in pairs {
-                    if src == reg {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        MOp::RawWord { uses_gpr, uses_fp, .. } => raw_mask_hits_reg(uses_gpr, uses_fp, reg),
+    if matches!(op, MOp::Bl | MOp::BExt | MOp::Blr { .. } | MOp::Br { .. }) {
+        return true;
     }
+    if matches!(op, MOp::Ret) {
+        return match reg {
+            MReg::P(PReg::Gpr(r)) if r <= 30 => (func.ret_live_gprs & (1u32 << r)) != 0 || r == 30,
+            MReg::P(PReg::Sp | PReg::V(_)) | MReg::V(_) => true,
+            MReg::P(PReg::Gpr(_) | PReg::Xzr | PReg::Nzcv) => false,
+        };
+    }
+    if let MOp::RawWord { uses_gpr, uses_fp, .. } = *op {
+        return raw_mask_hits_reg(uses_gpr, uses_fp, reg);
+    }
+    op_reads_reg(op, &func.copy_pairs, reg)
 }
 
 #[inline]
 fn addr_uses_reg(addr: AddrMode, reg: MReg) -> bool {
-    match addr {
-        AddrMode::BaseOff { base, .. }
-        | AddrMode::PostIdx { base, .. }
-        | AddrMode::PreIdx { base, .. } => base == reg,
-        AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => base == reg || idx == reg,
-    }
+    // A load reads exactly its address operands, excluding any store data register.
+    let load = MOp::Ldr { dst: MReg::XZR, addr, size: MemSize::X64, signed: false };
+    op_reads_reg(&load, &[], reg)
 }
 
 #[inline]
@@ -639,339 +409,53 @@ fn inst_touches_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
     inst_defines_reg(func, idx, reg) || inst_uses_reg(func, idx, reg)
 }
 
-/// Visits every `VReg` read by `op` (for exact SSA use counting).
+/// SSA counts include only explicit operands, with one visit per occurrence.
 fn visit_op_vreg_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(usize)) {
-    let mut reg = |r: MReg| {
+    visit_op_uses(op, copy_pairs, |r| {
         if let MReg::V(v) = r {
             f(to_idx(v.0));
         }
-    };
-    match *op {
-        MOp::Mov { src, .. } | MOp::MovSp { src, .. } => reg(src),
-        MOp::MovImm { .. }
-        | MOp::Adrp { .. }
-        | MOp::AdrTable { .. }
-        | MOp::Bl
-        | MOp::BExt
-        | MOp::B { .. }
-        | MOp::BCond { .. }
-        | MOp::Ret
-        | MOp::Brk { .. }
-        | MOp::Udf
-        | MOp::Nop
-        | MOp::RawWord { .. } => {}
-        MOp::Blr { target } | MOp::Br { target } => reg(target),
-        MOp::AddImm { rn, .. }
-        | MOp::SubImm { rn, .. }
-        | MOp::LogicalImm { rn, .. }
-        | MOp::Ubfm { rn, .. }
-        | MOp::Sbfm { rn, .. }
-        | MOp::Rbit { rn, .. }
-        | MOp::Clz { rn, .. }
-        | MOp::Rev { rn, .. }
-        | MOp::CmpImm { rn, .. }
-        | MOp::TstImm { rn, .. }
-        | MOp::CcmpImm { rn, .. }
-        | MOp::AddLo12 { rn, .. } => reg(rn),
-        MOp::Mvn { rm, .. } => reg(rm),
-        MOp::Bfxil { dst, rn, .. } => {
-            reg(dst);
-            reg(rn);
-        }
-        MOp::AddReg { rn, rm, .. }
-        | MOp::SubReg { rn, rm, .. }
-        | MOp::AddExt { rn, rm, .. }
-        | MOp::SubExt { rn, rm, .. }
-        | MOp::LogicalReg { rn, rm, .. }
-        | MOp::ShiftVar { rn, rm, .. }
-        | MOp::Extr { rn, rm, .. }
-        | MOp::Mul { rn, rm, .. }
-        | MOp::Umulh { rn, rm, .. }
-        | MOp::Smulh { rn, rm, .. }
-        | MOp::CarryAddSub { rn, rm, .. }
-        | MOp::Udiv { rn, rm, .. }
-        | MOp::Sdiv { rn, rm, .. }
-        | MOp::Umin { rn, rm, .. }
-        | MOp::Umax { rn, rm, .. }
-        | MOp::Smin { rn, rm, .. }
-        | MOp::Smax { rn, rm, .. }
-        | MOp::CmpReg { rn, rm, .. }
-        | MOp::TstReg { rn, rm, .. }
-        | MOp::CcmpReg { rn, rm, .. }
-        | MOp::Csel { rn, rm, .. }
-        | MOp::Csinc { rn, rm, .. }
-        | MOp::Csinv { rn, rm, .. }
-        | MOp::Csneg { rn, rm, .. }
-        | MOp::FpCmp { rn, rm, .. }
-        | MOp::Fcsel { rn, rm, .. } => {
-            reg(rn);
-            reg(rm);
-        }
-        MOp::Madd { rn, rm, ra, .. } | MOp::Msub { rn, rm, ra, .. } => {
-            reg(rn);
-            reg(rm);
-            reg(ra);
-        }
-        MOp::FpAlu { rn, rm, ra, .. } => {
-            reg(rn);
-            if let Some(m) = rm {
-                reg(m);
-            }
-            if let Some(a) = ra {
-                reg(a);
-            }
-        }
-        MOp::VecAlu { op: vop, dst, rn, rm, .. } => match vop {
-            VecAluOp::Zero | VecAluOp::MoviImm { .. } => {}
-            VecAluOp::Bsl
-            | VecAluOp::Bit
-            | VecAluOp::Bif
-            | VecAluOp::Mla
-            | VecAluOp::Mls
-            | VecAluOp::Fmla
-            | VecAluOp::Fmls
-            | VecAluOp::InsGpr { .. }
-            | VecAluOp::InsElem0 { .. }
-            | VecAluOp::Sdot
-            | VecAluOp::Udot => {
-                reg(dst);
-                reg(rn);
-                if let Some(m) = rm {
-                    reg(m);
-                }
-            }
-            _ => {
-                reg(rn);
-                if let Some(m) = rm {
-                    reg(m);
-                }
-            }
-        },
-        MOp::Ldr { addr, .. } => match addr {
-            AddrMode::BaseOff { base, .. }
-            | AddrMode::PostIdx { base, .. }
-            | AddrMode::PreIdx { base, .. } => reg(base),
-            AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => {
-                reg(base);
-                reg(idx);
-            }
-        },
-        MOp::Str { src, addr, .. } => {
-            reg(src);
-            match addr {
-                AddrMode::BaseOff { base, .. }
-                | AddrMode::PostIdx { base, .. }
-                | AddrMode::PreIdx { base, .. } => reg(base),
-                AddrMode::ScaledIdx { base, idx, .. } | AddrMode::UxtwIdx { base, idx, .. } => {
-                    reg(base);
-                    reg(idx);
-                }
-            }
-        }
-        MOp::Ldp { base, .. }
-        | MOp::Prfm { base, .. }
-        | MOp::Ldar { base, .. }
-        | MOp::Ldxr { base, .. } => reg(base),
-        MOp::Stlr { src, base, .. } | MOp::Stxr { src, base, .. } => {
-            reg(src);
-            reg(base);
-        }
-        MOp::Crc32 { rn, rm, .. } => {
-            reg(rn);
-            reg(rm);
-        }
-        MOp::Sha256H { dst, rn, rm }
-        | MOp::Sha256H2 { dst, rn, rm }
-        | MOp::Sha256Su1 { dst, rn, rm } => {
-            reg(dst);
-            reg(rn);
-            reg(rm);
-        }
-        MOp::Sha256Su0 { dst, rn } => {
-            reg(dst);
-            reg(rn);
-        }
-        MOp::LseRmw { val, base, .. } => {
-            reg(val);
-            reg(base);
-        }
-        MOp::LseCas { dst_expected, new_val, base, .. } => {
-            reg(dst_expected);
-            reg(new_val);
-            reg(base);
-        }
-        MOp::Stp { src0, src1, base, .. } => {
-            reg(src0);
-            reg(src1);
-            reg(base);
-        }
-        MOp::Cbz { rt, .. }
-        | MOp::Cbnz { rt, .. }
-        | MOp::Tbz { rt, .. }
-        | MOp::Tbnz { rt, .. } => reg(rt),
-        MOp::ParallelCopy { start, len } => {
-            let s = to_idx(start);
-            let e = s.saturating_add(usize::from(len)).min(copy_pairs.len());
-            if let Some(pairs) = copy_pairs.get(s..e) {
-                for &(_, src) in pairs {
-                    reg(src);
-                }
-            }
-        }
-    }
+    });
 }
 
-fn compute_vreg_use_counts<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
-    if !func.is_ssa || func.vreg_class.is_empty() {
-        return Vec::new_in(alloc);
-    }
-    let mut counts: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(func.vreg_class.len(), alloc);
-    for _ in 0..func.vreg_class.len() {
-        counts.push(0);
-    }
-    for op in func.ops.iter() {
-        visit_op_vreg_uses(op, &func.copy_pairs, |vi| {
-            if let Some(slot) = counts.get_mut(vi) {
-                *slot = slot.saturating_add(1);
-            }
-        });
-    }
-    counts
-}
-
-/// Visits every `VReg` written (defined) by `op` (for exact SSA single-def verification).
 fn visit_op_vreg_defs(op: &MOp, copy_pairs: &[(MReg, MReg)], mut f: impl FnMut(usize)) {
-    let mut reg = |r: MReg| {
+    visit_op_defs(op, copy_pairs, |r| {
         if let MReg::V(v) = r {
             f(to_idx(v.0));
         }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum VRegRole {
+    Use,
+    Def,
+}
+
+#[inline]
+fn inc_op_vreg_counts(op: &MOp, copy_pairs: &[(MReg, MReg)], counts: &mut [u32], role: VRegRole) {
+    if counts.is_empty() {
+        return;
+    }
+    let increment = |vi: usize| {
+        if let Some(slot) = counts.get_mut(vi) {
+            *slot = slot.saturating_add(1);
+        }
     };
-    match *op {
-        MOp::Mov { dst, .. }
-        | MOp::MovImm { dst, .. }
-        | MOp::MovSp { dst, .. }
-        | MOp::AddImm { dst, .. }
-        | MOp::SubImm { dst, .. }
-        | MOp::AddReg { dst, .. }
-        | MOp::SubReg { dst, .. }
-        | MOp::AddExt { dst, .. }
-        | MOp::SubExt { dst, .. }
-        | MOp::LogicalImm { dst, .. }
-        | MOp::LogicalReg { dst, .. }
-        | MOp::Mvn { dst, .. }
-        | MOp::ShiftVar { dst, .. }
-        | MOp::Ubfm { dst, .. }
-        | MOp::Sbfm { dst, .. }
-        | MOp::Bfxil { dst, .. }
-        | MOp::Extr { dst, .. }
-        | MOp::Rbit { dst, .. }
-        | MOp::Clz { dst, .. }
-        | MOp::Rev { dst, .. }
-        | MOp::Mul { dst, .. }
-        | MOp::Madd { dst, .. }
-        | MOp::Msub { dst, .. }
-        | MOp::Umulh { dst, .. }
-        | MOp::Smulh { dst, .. }
-        | MOp::CarryAddSub { dst, .. }
-        | MOp::Udiv { dst, .. }
-        | MOp::Sdiv { dst, .. }
-        | MOp::Umin { dst, .. }
-        | MOp::Umax { dst, .. }
-        | MOp::Smin { dst, .. }
-        | MOp::Smax { dst, .. }
-        | MOp::Csel { dst, .. }
-        | MOp::Csinc { dst, .. }
-        | MOp::Csinv { dst, .. }
-        | MOp::Csneg { dst, .. }
-        | MOp::FpAlu { dst, .. }
-        | MOp::Fcsel { dst, .. }
-        | MOp::VecAlu { dst, .. }
-        | MOp::Adrp { dst }
-        | MOp::AddLo12 { dst, .. }
-        | MOp::AdrTable { dst, .. }
-        | MOp::Crc32 { dst, .. }
-        | MOp::Sha256H { dst, .. }
-        | MOp::Sha256H2 { dst, .. }
-        | MOp::Sha256Su0 { dst, .. }
-        | MOp::Sha256Su1 { dst, .. }
-        | MOp::Ldar { dst, .. }
-        | MOp::LseRmw { dst, .. }
-        | MOp::LseCas { dst_expected: dst, .. }
-        | MOp::Ldxr { dst, .. }
-        | MOp::Stxr { status: dst, .. } => reg(dst),
-        MOp::Ldr { dst, addr, .. } => {
-            reg(dst);
-            if let AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } = addr {
-                reg(base);
-            }
-        }
-        MOp::Str { addr, .. } => {
-            if let AddrMode::PostIdx { base, .. } | AddrMode::PreIdx { base, .. } = addr {
-                reg(base);
-            }
-        }
-        MOp::Ldp { dst0, dst1, base, post_idx, pre_idx, .. } => {
-            reg(dst0);
-            reg(dst1);
-            if post_idx || pre_idx {
-                reg(base);
-            }
-        }
-        MOp::Stp { base, post_idx, pre_idx, .. } => {
-            if post_idx || pre_idx {
-                reg(base);
-            }
-        }
-        MOp::ParallelCopy { start, len } => {
-            let s = to_idx(start);
-            let e = s.saturating_add(usize::from(len)).min(copy_pairs.len());
-            if let Some(pairs) = copy_pairs.get(s..e) {
-                for &(dst, _) in pairs {
-                    reg(dst);
-                }
-            }
-        }
-        MOp::CmpImm { .. }
-        | MOp::CmpReg { .. }
-        | MOp::TstImm { .. }
-        | MOp::TstReg { .. }
-        | MOp::CcmpImm { .. }
-        | MOp::CcmpReg { .. }
-        | MOp::FpCmp { .. }
-        | MOp::Bl
-        | MOp::BExt
-        | MOp::Blr { .. }
-        | MOp::Br { .. }
-        | MOp::B { .. }
-        | MOp::BCond { .. }
-        | MOp::Cbz { .. }
-        | MOp::Cbnz { .. }
-        | MOp::Tbz { .. }
-        | MOp::Tbnz { .. }
-        | MOp::Ret
-        | MOp::Brk { .. }
-        | MOp::Prfm { .. }
-        | MOp::Stlr { .. }
-        | MOp::Udf
-        | MOp::Nop
-        | MOp::RawWord { .. } => {}
+    match role {
+        VRegRole::Use => visit_op_vreg_uses(op, copy_pairs, increment),
+        VRegRole::Def => visit_op_vreg_defs(op, copy_pairs, increment),
     }
 }
 
-fn compute_vreg_def_counts<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
+fn compute_vreg_counts<'a>(func: &MFunc<'_>, alloc: Alloc<'a>, role: VRegRole) -> Vec<u32, Alloc<'a>> {
     if !func.is_ssa || func.vreg_class.is_empty() {
         return Vec::new_in(alloc);
     }
-    let mut counts: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(func.vreg_class.len(), alloc);
-    for _ in 0..func.vreg_class.len() {
-        counts.push(0);
-    }
+    let mut counts = Vec::with_capacity_in(func.vreg_class.len(), alloc);
+    counts.resize(func.vreg_class.len(), 0);
     for op in func.ops.iter() {
-        visit_op_vreg_defs(op, &func.copy_pairs, |vi| {
-            if let Some(slot) = counts.get_mut(vi) {
-                *slot = slot.saturating_add(1);
-            }
-        });
+        inc_op_vreg_counts(op, &func.copy_pairs, &mut counts, role);
     }
     counts
 }
@@ -1333,14 +817,7 @@ fn dec_op_vreg_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], counts: &mut [u32]) {
 
 #[inline]
 fn inc_op_vreg_uses(op: &MOp, copy_pairs: &[(MReg, MReg)], counts: &mut [u32]) {
-    if counts.is_empty() {
-        return;
-    }
-    visit_op_vreg_uses(op, copy_pairs, |vi| {
-        if let Some(slot) = counts.get_mut(vi) {
-            *slot = slot.saturating_add(1);
-        }
-    });
+    inc_op_vreg_counts(op, copy_pairs, counts, VRegRole::Use);
 }
 
 /// True iff `reg` is provably dead immediately after `after_idx` (checked up to `block_end`, or
@@ -1947,52 +1424,6 @@ fn flags_consumers_satisfy(
 // Pass 0 (SSA Only): Global Multi-Instruction `MovImm` CSE & Dead Narrow-32 `Mov` Elision
 // -----------------------------------------------------------------------------
 
-/// Computes the exact AArch64 instruction word count (`1..=4`) emitted by `mencode` for
-/// `MOp::MovImm { imm, wide }` (matching `super::mfunc::encode_mov_imm_words`).
-#[inline]
-fn mov_imm_inst_cost(imm: u64, wide: bool) -> u32 {
-    if !wide {
-        let val = imm & 0xffff_ffff;
-        let lo = chunk16(val, 0);
-        let hi = chunk16(val, 1);
-        if hi == 0 || lo == 0 || hi == 0xffff || lo == 0xffff {
-            return 1;
-        }
-        if enc::logical_imm(val, 32).is_some() {
-            return 1;
-        }
-        return 2;
-    }
-
-    let chunks = [
-        chunk16(imm, 0),
-        chunk16(imm, 1),
-        chunk16(imm, 2),
-        chunk16(imm, 3),
-    ];
-    let mut zero_cnt: u32 = 0;
-    let mut ones_cnt: u32 = 0;
-    for &c in &chunks {
-        if c == 0 {
-            zero_cnt += 1;
-        }
-        if c == 0xffff {
-            ones_cnt += 1;
-        }
-    }
-    if zero_cnt >= 3 || ones_cnt >= 3 {
-        return 1;
-    }
-    if enc::logical_imm(imm, 64).is_some() {
-        return 1;
-    }
-    if ones_cnt > zero_cnt {
-        4 - ones_cnt
-    } else {
-        4 - zero_cnt
-    }
-}
-
 #[derive(Clone, Copy)]
 struct GlobalImmEntry {
     valid: bool,
@@ -2073,8 +1504,8 @@ fn cse_global_multi_inst_mov_imm<'a>(
         }
     }
 
-    let def_counts = compute_vreg_def_counts(func, alloc);
-    let use_counts = compute_vreg_use_counts(func, alloc);
+    let def_counts = compute_vreg_counts(func, alloc, VRegRole::Def);
+    let use_counts = compute_vreg_counts(func, alloc, VRegRole::Use);
 
     // Count multi-instruction `MovImm` candidates in deterministic encounter order (no HashMap).
     let mut table = [GlobalImmEntry::EMPTY; GLOBAL_IMM_TABLE_CAP];
@@ -2306,7 +1737,7 @@ fn mopt_dead_narrow32_mov_ssa<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats:
         return;
     }
     let n_vregs = func.vreg_class.len();
-    let def_counts = compute_vreg_def_counts(func, alloc);
+    let def_counts = compute_vreg_counts(func, alloc, VRegRole::Def);
 
     // 1. Single O(N) sweep: determine which `VReg`s are ONLY ever read in strictly 32-bit,
     //    non-protected operand positions across the entire function.
@@ -2386,7 +1817,7 @@ fn mopt_global_wide_mov_ssa<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &
         return;
     }
     let n_vregs = func.vreg_class.len();
-    let def_counts = compute_vreg_def_counts(func, alloc);
+    let def_counts = compute_vreg_counts(func, alloc, VRegRole::Def);
     let mut is_phi: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n_vregs, alloc);
     for _ in 0..n_vregs {
         is_phi.push(false);
@@ -2548,7 +1979,7 @@ impl<'a> ZeroUpper32<'a> {
 /// `SubImm`-into-`CmpImm` fusion, flag fusion, `Ubfm` LSR+UBFX fusion, and single-use shift-into-
 /// ALU fusion (works identically on both SSA `VReg`s and post-RA `PReg`s).
 fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptStats) {
-    let mut vreg_uses = compute_vreg_use_counts(func, alloc);
+    let mut vreg_uses = compute_vreg_counts(func, alloc, VRegRole::Use);
     let mut zero_hi = ZeroUpper32::new(func, alloc);
     let live_out_gprs = if !func.is_ssa {
         compute_post_ra_live_out_gprs(func, alloc)
@@ -2721,7 +2152,7 @@ fn mopt_post_load_forward_cleanup<'a>(
     alloc: Alloc<'a>,
     stats: &mut MOptStats,
 ) {
-    let mut vreg_uses = compute_vreg_use_counts(func, alloc);
+    let mut vreg_uses = compute_vreg_counts(func, alloc, VRegRole::Use);
     let mut zero_hi = ZeroUpper32::new(func, alloc);
     let n_order = func.block_order.len();
     for bi in 0..n_order {
@@ -3481,6 +2912,53 @@ fn peephole_fuse_addsub_cmp_zero(
     }
 }
 
+/// Moving a producer into its consumer must preserve the source and skip no use of the result.
+#[inline]
+fn stops_fusion(func: &MFunc<'_>, j: usize, tmp: MReg, src: MReg) -> bool {
+    let op = op_at(func, j);
+    is_control_or_call(&op)
+        || is_call_or_mem_barrier(func, j)
+        || matches!(op, MOp::RawWord { .. } | MOp::ParallelCopy { .. })
+        || inst_touches_reg(func, j, tmp)
+        || inst_defines_reg(func, j, src)
+}
+
+/// The prospective consumer still contributes one use of an SSA temporary.
+#[inline]
+fn fusion_tmp_dead(
+    func: &MFunc<'_>,
+    end: usize,
+    j: usize,
+    tmp: MReg,
+    live_out_mask: Option<u32>,
+    vreg_uses: &[u32],
+) -> bool {
+    if !func.is_ssa {
+        return is_gpr_dead_after_with_liveout(func, end, j, tmp, live_out_mask);
+    }
+    match tmp {
+        MReg::V(v) => vreg_uses.get(to_idx(v.0)).copied() == Some(1),
+        MReg::P(_) => is_reg_dead_after(func, end, j, tmp, vreg_uses),
+    }
+}
+
+#[inline]
+fn apply_fusion(
+    func: &mut MFunc<'_>,
+    i: usize,
+    j: usize,
+    fused: MOp,
+    vreg_uses: &mut [u32],
+    stats: &mut MOptStats,
+) {
+    dec_op_vreg_uses(&op_at(func, i), &func.copy_pairs, vreg_uses);
+    dec_op_vreg_uses(&op_at(func, j), &func.copy_pairs, vreg_uses);
+    mark_deleted(func, i);
+    set(&mut func.ops, j, fused);
+    inc_op_vreg_uses(&fused, &func.copy_pairs, vreg_uses);
+    stats.peepholes = stats.peepholes.saturating_add(1);
+}
+
 /// Fuses `Ubfm` LSR (`lsr rd, rn, #sh`, i.e. `imms == width - 1`) + `Ubfm` UBFX
 /// (`ubfx rd2, rd, #lsb, #w`, i.e. `imms >= immr`) into a single `Ubfm` when
 /// `sh + lsb + w <= width` and `rd` is dead after the `ubfx` (or `rd == rd2`).
@@ -3540,23 +3018,13 @@ fn peephole_fuse_lsr_ubfx(
                             imms: new_imms,
                             wide,
                         };
-                        dec_op_vreg_uses(&op_i, &func.copy_pairs, vreg_uses);
-                        dec_op_vreg_uses(&op_j, &func.copy_pairs, vreg_uses);
-                        mark_deleted(func, i);
-                        set(&mut func.ops, j, fused);
-                        inc_op_vreg_uses(&fused, &func.copy_pairs, vreg_uses);
-                        stats.peepholes = stats.peepholes.saturating_add(1);
+                        apply_fusion(func, i, j, fused, vreg_uses, stats);
                     }
                 }
                 break;
             }
 
-            if is_control_or_call(&op_j)
-                || is_call_or_mem_barrier(func, j)
-                || matches!(op_j, MOp::RawWord { .. } | MOp::ParallelCopy { .. })
-                || inst_touches_reg(func, j, rd)
-                || inst_defines_reg(func, j, rn)
-            {
+            if stops_fusion(func, j, rd, rn) {
                 break;
             }
         }
@@ -3748,34 +3216,16 @@ fn peephole_fuse_shift_into_alu(
                 };
 
                 if let Some((consumer_dst, fused)) = fused_candidate {
-                    let tmp_dead = consumer_dst == tmp
-                        || if func.is_ssa {
-                            if let MReg::V(v) = tmp {
-                                vreg_uses.get(to_idx(v.0)).copied().unwrap_or(0) == 1
-                            } else {
-                                is_reg_dead_after(func, end, j, tmp, vreg_uses)
-                            }
-                        } else {
-                            is_gpr_dead_after_with_liveout(func, end, j, tmp, live_out_mask)
-                        };
-                    if tmp_dead {
-                        dec_op_vreg_uses(&op_i, &func.copy_pairs, vreg_uses);
-                        dec_op_vreg_uses(&op_j, &func.copy_pairs, vreg_uses);
-                        mark_deleted(func, i);
-                        set(&mut func.ops, j, fused);
-                        inc_op_vreg_uses(&fused, &func.copy_pairs, vreg_uses);
-                        stats.peepholes = stats.peepholes.saturating_add(1);
+                    if consumer_dst == tmp
+                        || fusion_tmp_dead(func, end, j, tmp, live_out_mask, vreg_uses)
+                    {
+                        apply_fusion(func, i, j, fused, vreg_uses, stats);
                     }
                     break;
                 }
             }
 
-            if is_control_or_call(&op_j)
-                || is_call_or_mem_barrier(func, j)
-                || matches!(op_j, MOp::RawWord { .. } | MOp::ParallelCopy { .. })
-                || inst_touches_reg(func, j, tmp)
-                || inst_defines_reg(func, j, x)
-            {
+            if stops_fusion(func, j, tmp, x) {
                 break;
             }
         }
@@ -3855,34 +3305,16 @@ fn peephole_fuse_uxt_into_addsub(
                 };
 
                 if let Some((consumer_dst, fused)) = fused_candidate {
-                    let tmp_dead = consumer_dst == tmp
-                        || if func.is_ssa {
-                            if let MReg::V(v) = tmp {
-                                vreg_uses.get(to_idx(v.0)).copied().unwrap_or(0) == 1
-                            } else {
-                                is_reg_dead_after(func, end, j, tmp, vreg_uses)
-                            }
-                        } else {
-                            is_gpr_dead_after_with_liveout(func, end, j, tmp, live_out_mask)
-                        };
-                    if tmp_dead {
-                        dec_op_vreg_uses(&op_i, &func.copy_pairs, vreg_uses);
-                        dec_op_vreg_uses(&op_j, &func.copy_pairs, vreg_uses);
-                        mark_deleted(func, i);
-                        set(&mut func.ops, j, fused);
-                        inc_op_vreg_uses(&fused, &func.copy_pairs, vreg_uses);
-                        stats.peepholes = stats.peepholes.saturating_add(1);
+                    if consumer_dst == tmp
+                        || fusion_tmp_dead(func, end, j, tmp, live_out_mask, vreg_uses)
+                    {
+                        apply_fusion(func, i, j, fused, vreg_uses, stats);
                     }
                     break;
                 }
             }
 
-            if is_control_or_call(&op_j)
-                || is_call_or_mem_barrier(func, j)
-                || matches!(op_j, MOp::RawWord { .. } | MOp::ParallelCopy { .. })
-                || inst_touches_reg(func, j, tmp)
-                || inst_defines_reg(func, j, x)
-            {
+            if stops_fusion(func, j, tmp, x) {
                 break;
             }
         }
@@ -3960,23 +3392,13 @@ fn peephole_fuse_neg_add(
                             wide,
                             sets_flags,
                         };
-                        dec_op_vreg_uses(&op_i, &func.copy_pairs, vreg_uses);
-                        dec_op_vreg_uses(&op_j, &func.copy_pairs, vreg_uses);
-                        mark_deleted(func, i);
-                        set(&mut func.ops, j, fused);
-                        inc_op_vreg_uses(&fused, &func.copy_pairs, vreg_uses);
-                        stats.peepholes = stats.peepholes.saturating_add(1);
+                        apply_fusion(func, i, j, fused, vreg_uses, stats);
                     }
                     break;
                 }
             }
 
-            if is_control_or_call(&op_j)
-                || is_call_or_mem_barrier(func, j)
-                || matches!(op_j, MOp::RawWord { .. } | MOp::ParallelCopy { .. })
-                || inst_touches_reg(func, j, tmp)
-                || inst_defines_reg(func, j, y)
-            {
+            if stops_fusion(func, j, tmp, y) {
                 break;
             }
         }
@@ -6100,25 +5522,6 @@ fn fallthrough_reaches(
             return false;
         }
         cur = next;
-    }
-    false
-}
-
-/// Returns `true` iff `blk`'s last non-NOP instruction is an unconditional terminator (so `blk`
-/// never falls through to the next block in `func.block_order`). Returns `false` for empty blocks.
-fn block_ends_with_uncond_term(func: &MFunc<'_>, blk: MBlock) -> bool {
-    let b = to_idx(blk.0);
-    let Some(&(start_u, end_u)) = func.block_insts.get(b) else {
-        return false;
-    };
-    let start = to_idx(start_u);
-    let end = to_idx(end_u).min(func.ops.len());
-    for i in (start..end).rev() {
-        let op = op_at(func, i);
-        if matches!(op, MOp::Nop) {
-            continue;
-        }
-        return op.is_unconditional_terminator();
     }
     false
 }

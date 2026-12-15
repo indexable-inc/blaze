@@ -228,6 +228,48 @@ impl IntCond {
         IntCond::Sge,
     ];
 
+    /// Compact predicate code used by value numbering.
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+
+    /// First operand word of an integer comparison.
+    pub const fn word(self) -> u32 {
+        self.byte() as u32
+    }
+
+    /// The comparison that produces the opposite truth value.
+    pub const fn invert(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Ult => Self::Uge,
+            Self::Uge => Self::Ult,
+            Self::Ule => Self::Ugt,
+            Self::Ugt => Self::Ule,
+            Self::Slt => Self::Sge,
+            Self::Sge => Self::Slt,
+            Self::Sle => Self::Sgt,
+            Self::Sgt => Self::Sle,
+        }
+    }
+
+    /// The equivalent comparison with operands exchanged.
+    pub const fn swap(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Ult => Self::Ugt,
+            Self::Ugt => Self::Ult,
+            Self::Ule => Self::Uge,
+            Self::Uge => Self::Ule,
+            Self::Slt => Self::Sgt,
+            Self::Sgt => Self::Slt,
+            Self::Sle => Self::Sge,
+            Self::Sge => Self::Sle,
+        }
+    }
+
     pub const fn from_word(word: u32) -> Option<IntCond> {
         match (word as usize) < IntCond::ALL.len() {
             true => Some(IntCond::ALL[word as usize]),

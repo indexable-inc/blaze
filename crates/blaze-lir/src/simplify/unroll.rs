@@ -18,16 +18,18 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
+    decode::IntMode::ZeroIndex,
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, emit_data_val, filled,
         for_each_use, forward_fixups_with_aliases, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
+        owners, push_bin, push_iconst, push_raw_inst,
     },
-    at, set_at, to_u32,
+    at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
+    cfg::AllPreds,
     func::BlockKind,
     verify,
 };
@@ -122,36 +124,6 @@ struct UnrollPlan<A: Allocator> {
     promoted_exits: Vec<usize, A>,
 }
 
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(0)
-}
-
-#[inline]
-fn trunc_u32(v: u64) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(at(view.tys, inst));
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(at(view.data, inst), width),
-        Op::IconstWide => {
-            let idx = to_idx(at(view.data, inst));
-            let words = view.extra.get(idx..idx + to_idx(ty.const_words()))?;
-            wide_value(words, width)
-        }
-        _ => return None,
-    };
-    u64::try_from(v).ok()
-}
-
 fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Option<UnrollPlan<A>> {
     let blocks = view.blocks();
     let len = view.len();
@@ -159,35 +131,15 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
         return None;
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
-    }
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut inst_block, inst, b_u32);
-        }
-        let term = view.terminator(Block(b_u32));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb)
-                    && p.as_slice().last() != Some(&b_u32)
-                {
-                    p.push(b_u32);
-                }
-            }
-        });
-    }
+    let inst_block = owners(view, &alloc);
+    let preds = AllPreds::build(view, alloc);
 
     for h in 1..blocks {
         let header = to_u32(h);
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let (p0, p1) = match preds.get(h).map(Vec::as_slice) {
+        let (p0, p1) = match preds.get(h) {
             Some(&[p0, p1]) => (p0, p1),
             _ => continue,
         };
@@ -237,7 +189,7 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
             }
             (ScalarLoopShape::SingleBlock { header, exit: e_blk }, header, idx + 3, cv, ex_args)
         } else {
-            let latch_single = preds.get(to_idx(latch)).map(Vec::as_slice) == Some(&[header]);
+            let latch_single = preds.get(to_idx(latch)) == Some(&[header]);
             if !latch_single || !view.params(Block(latch)).is_empty() {
                 continue;
             }
@@ -297,8 +249,8 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
             }
             let aat = to_idx(at(view.data, back_i));
             let (al, ar) = (at(view.extra, aat), at(view.extra, aat + 1));
-            let is_step1 = (al == p_inst && const_u64(view, to_idx(ar)) == Some(1))
-                || (ar == p_inst && const_u64(view, to_idx(al)) == Some(1));
+            let is_step1 = (al == p_inst && ZeroIndex.const_u64(view, to_idx(ar)) == Some(1))
+                || (ar == p_inst && ZeroIndex.const_u64(view, to_idx(al)) == Some(1));
             if !is_step1 {
                 continue;
             }
@@ -369,7 +321,7 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                 Op::Udiv | Op::Urem => {
                     let idx = to_idx(at(view.data, inst));
                     let rhs = to_idx(at(view.extra, idx + 1));
-                    if const_u64(view, rhs).is_none_or(|d| d == 0) {
+                    if ZeroIndex.const_u64(view, rhs).is_none_or(|d| d == 0) {
                         body_ok = false;
                         break;
                     }
@@ -490,7 +442,7 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
         let mut promoted_exits: Vec<usize, A> = Vec::new_in(alloc);
         let can_promote_exit = match shape {
             ScalarLoopShape::SingleBlock { header: sh, exit: ex } => {
-                preds.get(to_idx(ex)).map(Vec::as_slice) == Some(&[sh])
+                preds.get(to_idx(ex)) == Some(&[sh])
             }
             ScalarLoopShape::HeaderBody { .. } => false,
         };
@@ -600,16 +552,16 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                                     let sat = to_idx(at(view.data, by));
                                     let lhs = at(view.extra, sat);
                                     let ok = is_iv_val(lhs)
-                                        && const_u64(view, to_idx(at(view.extra, sat + 1))) == Some(u64::from(shift));
+                                        && ZeroIndex.const_u64(view, to_idx(at(view.extra, sat + 1))) == Some(u64::from(shift));
                                     let z = if ok && lhs != iv_inst { Some(to_idx(lhs)) } else { None };
                                     (ok, z)
                                 }
                                 Op::Mul => {
                                     let mat = to_idx(at(view.data, by));
                                     let (l, r) = (at(view.extra, mat), at(view.extra, mat + 1));
-                                    if is_iv_val(l) && const_u64(view, to_idx(r)) == Some(1u64 << shift) {
+                                    if is_iv_val(l) && ZeroIndex.const_u64(view, to_idx(r)) == Some(1u64 << shift) {
                                         (true, (l != iv_inst).then_some(to_idx(l)))
-                                    } else if is_iv_val(r) && const_u64(view, to_idx(l)) == Some(1u64 << shift) {
+                                    } else if is_iv_val(r) && ZeroIndex.const_u64(view, to_idx(l)) == Some(1u64 << shift) {
                                         (true, (r != iv_inst).then_some(to_idx(r)))
                                     } else {
                                         (false, None)
@@ -767,41 +719,6 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
     None
 }
 
-fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.0);
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(0);
-    func.locs.push(0);
-    idx
-}
-
-fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    let bits = ty.bits(64);
-    if bits < 32 {
-        let masked = trunc_u32(val & ((1u64 << bits) - 1));
-        push_inst(func, Op::Iconst, Flags::NONE, ty, masked)
-    } else if bits == 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val))
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned())
-    } else {
-        let idx = to_u32(func.extra.len());
-        func.extra.push(trunc_u32(val));
-        func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, idx)
-    }
-}
-
-fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, ty: Ty, a: u32, b: u32) -> u32 {
-    let idx = to_u32(func.extra.len());
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, op, Flags::NONE, ty, idx)
-}
-
 #[derive(Clone, Copy)]
 struct UnrollPtrStream {
     base: u32,
@@ -894,7 +811,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             let rem_val = push_bin_emit(&mut func, Op::Sub, Flags::NONE, plan.iv_ty, bound_emit, iv_init_emit, &mut outer_fixups);
             let k4 = push_iconst(&mut func, plan.iv_ty, unroll_u64);
             let enough = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(rem_val), EmitVal::New(k4), &mut outer_fixups);
-            let go_unroll = push_bin(&mut func, Op::And, Ty::I1, has_rem, enough);
+            let go_unroll = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, has_rem, enough);
 
             let mut fb_args = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len()) },
@@ -908,9 +825,9 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             // --- `u_pre`: compute `u_end = iv_init + (rem & !3)`, running pointers, and init accumulators ---
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(BlockKind::Normal.to_byte());
-            let iv_starts_zero = const_u64(&view, to_idx(plan.iv_init)) == Some(0);
+            let iv_starts_zero = ZeroIndex.const_u64(&view, to_idx(plan.iv_init)) == Some(0);
             let k_mask = push_iconst(&mut func, plan.iv_ty, !(unroll_u64 - 1));
-            let u_cnt = push_bin(&mut func, Op::And, plan.iv_ty, rem_val, k_mask);
+            let u_cnt = push_bin(&mut func, Op::And, Flags::NONE, plan.iv_ty, rem_val, k_mask);
             let u_end = if iv_starts_zero {
                 u_cnt
             } else {
@@ -948,7 +865,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                     EmitVal::New(NONE)
                 } else if plan.iv_ty == Ty::I32 {
                     let zdata = emit_data_val(func.ops.len(), iv_init_emit, &mut outer_fixups);
-                    EmitVal::New(push_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, zdata))
+                    EmitVal::New(push_raw_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, zdata))
                 } else {
                     iv_init_emit
                 };
@@ -975,7 +892,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 }
                 if let Some(s0) = ptr_streams.first() {
                     let u_cnt64 = if plan.iv_ty == Ty::I32 {
-                        push_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, u_cnt)
+                        push_raw_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, u_cnt)
                     } else {
                         u_cnt
                     };
@@ -983,7 +900,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         u_cnt64
                     } else {
                         let ks = push_iconst(&mut func, Ty::I64, u64::from(s0.shift));
-                        push_bin(&mut func, Op::Shl, Ty::I64, u_cnt64, ks)
+                        push_bin(&mut func, Op::Shl, Flags::NONE, Ty::I64, u_cnt64, ks)
                     };
                     p0_end = push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, s0.init_ptr, EmitVal::New(total_bytes), &mut outer_fixups);
                 }
@@ -1020,24 +937,24 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             );
             let iv0 = if use_ptr_iv {
                 for _ in 0..ptr_streams.len() {
-                    with alloc = wave_alloc { ptr_params.push(push_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0)) };
+                    with alloc = wave_alloc { ptr_params.push(push_raw_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0)) };
                 }
                 NONE
             } else {
-                push_inst(&mut func, Op::Param, Flags::NONE, plan.iv_ty, 0)
+                push_raw_inst(&mut func, Op::Param, Flags::NONE, plan.iv_ty, 0)
             };
             let mut acc_params = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
                 move |v: blaze_own::cap::Vec<[u32; UNROLL_FACTOR]>| with alloc = wave_alloc { v.free() },
             );
             for red in &plan.reductions {
-                let a0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                let a0 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                 if red.is_single_acc() {
                     with alloc = wave_alloc { acc_params.push([a0, a0, a0, a0]) };
                 } else {
-                    let a1 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let a2 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let a3 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let a1 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let a2 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let a3 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     with alloc = wave_alloc { acc_params.push([a0, a1, a2, a3]) };
                 }
             }
@@ -1092,13 +1009,13 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                     if is_last_for_stream {
                         let step_bytes = unroll_u64 << ul.shift;
                         let k_sb = push_iconst(&mut func, Ty::I64, step_bytes);
-                        let p_next = push_bin(&mut func, Op::PtrAdd, Ty::PTR, base_p, k_sb);
+                        let p_next = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, base_p, k_sb);
                         set_at(&mut ptr_nexts, si, p_next);
                     }
                 }
             } else if !plan.unit_loads.is_empty() {
                 let iv0_64 = if plan.iv_ty == Ty::I32 {
-                    push_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, iv0)
+                    push_raw_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, iv0)
                 } else {
                     iv0
                 };
@@ -1110,7 +1027,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         existing
                     } else {
                         let ks = push_iconst(&mut func, Ty::I64, u64::from(ul.shift));
-                        let b_val = push_bin(&mut func, Op::Shl, Ty::I64, iv0_64, ks);
+                        let b_val = push_bin(&mut func, Op::Shl, Flags::NONE, Ty::I64, iv0_64, ks);
                         if let Some(slot) = boff_by_shift.iter_mut().find(|&&mut (s, _)| s == u32::MAX) {
                             *slot = (ul.shift, b_val);
                         }
@@ -1159,7 +1076,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                             iv0
                         } else if needs_iv_u {
                             let ku = push_iconst(&mut func, plan.iv_ty, u64::try_from(u).unwrap_or(0));
-                            push_bin(&mut func, Op::Add, plan.iv_ty, iv0, ku)
+                            push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, iv0, ku)
                         } else {
                             iv0
                         };
@@ -1206,7 +1123,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                                     iv0
                                 } else if needs_iv_u {
                                     let ku = push_iconst(&mut func, plan.iv_ty, u64::try_from(u).unwrap_or(0));
-                                    push_bin(&mut func, Op::Add, plan.iv_ty, iv0, ku)
+                                    push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, iv0, ku)
                                 } else {
                                     iv0
                                 };
@@ -1289,7 +1206,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 NONE
             } else {
                 let k_step4 = push_iconst(&mut func, plan.iv_ty, unroll_u64);
-                let next = push_bin(&mut func, Op::Add, plan.iv_ty, iv0, k_step4);
+                let next = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, iv0, k_step4);
                 back_args.push(EmitVal::New(next));
                 next
             };
@@ -1322,16 +1239,16 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             );
             for red in &plan.reductions {
                 if red.is_single_acc() {
-                    let d0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let d0 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     with alloc = wave_alloc { reduced_vals.push(d0) };
                 } else {
-                    let d0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let d1 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let d2 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let d3 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    let c01 = push_bin(&mut func, red.op, red.ty, d0, d1);
-                    let c23 = push_bin(&mut func, red.op, red.ty, d2, d3);
-                    with alloc = wave_alloc { reduced_vals.push(push_bin(&mut func, red.op, red.ty, c01, c23)) };
+                    let d0 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let d1 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let d2 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let d3 = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let c01 = push_bin(&mut func, red.op, Flags::NONE, red.ty, d0, d1);
+                    let c23 = push_bin(&mut func, red.op, Flags::NONE, red.ty, d2, d3);
+                    with alloc = wave_alloc { reduced_vals.push(push_bin(&mut func, red.op, Flags::NONE, red.ty, c01, c23)) };
                 }
             }
 
@@ -1429,7 +1346,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             }
             for &ridx in &plan.promoted_exits {
                 if let Some(&red) = plan.reductions.get(ridx) {
-                    let new_p = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
+                    let new_p = push_raw_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     set_at(&mut exit_upd, ridx, new_p);
                     set_at(&mut val_map, to_idx(red.update_inst), new_p);
                 }
@@ -1462,7 +1379,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
         }
     }
     apply_val_fixups(&mut func, &val_map, &outer_fixups, "unmapped operand in unroll_scalar_loops")?;
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(UnrollOutput {
         func,
         stats: UnrollStats { loops_unrolled: 1 },
@@ -1732,36 +1649,14 @@ fn rotate_one_loop<A: Allocator + Copy>(
 /// What [`plan_rotation`] reads of the whole function, computed once per scan.
 struct RotateCfg<A: Allocator> {
     /// Each block's predecessors, each once.
-    preds: Vec<Vec<u32, A>, A>,
+    preds: AllPreds<A>,
     /// Each instruction's block.
     inst_block: Vec<u32, A>,
 }
 
 fn rotate_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> RotateCfg<A> {
-    let blocks = view.blocks();
-    let len = view.len();
-    let mut inst_block = filled(len, 0u32, &alloc);
-    let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        preds.push(Vec::new_in(alloc));
-    }
-    for b in 0..blocks {
-        let b_u32 = to_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut inst_block, inst, b_u32);
-        }
-        let term = view.terminator(Block(b_u32));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item {
-                let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb)
-                    && p.as_slice().last() != Some(&b_u32)
-                {
-                    p.push(b_u32);
-                }
-            }
-        });
-    }
+    let inst_block = owners(&view, &alloc);
+    let preds = AllPreds::build(&view, alloc);
     RotateCfg { preds, inst_block }
 }
 
@@ -1778,7 +1673,7 @@ fn plan_rotation<A: Allocator + Copy>(
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let no = |reason: NotRotated| Err(Refusal::Declined(reason));
-    let preds: &[Vec<u32, A>] = &cfg.preds;
+    let preds = &cfg.preds;
     let inst_block: &[u32] = &cfg.inst_block;
     let blocks = view.blocks();
     let header = to_u32(h);
@@ -1914,7 +1809,7 @@ fn plan_rotation<A: Allocator + Copy>(
         };
 
     if body_entry < header
-        || preds.get(to_idx(body_entry)).map(Vec::as_slice) != Some(&[header])
+        || preds.get(to_idx(body_entry)) != Some(&[header])
         || !view.params(Block(body_entry)).is_empty()
     {
         return no(No::BodyEntry);
@@ -2058,7 +1953,7 @@ fn plan_rotation<A: Allocator + Copy>(
     // edge out of the loop and `exit` has no other predecessor; it is mapped for every block
     // copied after `exit`, so `exit` must be laid out after every loop block.
     if !promoted_params.is_empty() {
-        if preds.get(to_idx(exit)).map(Vec::as_slice) != Some(&[header]) || exit <= max_loop_blk {
+        if preds.get(to_idx(exit)) != Some(&[header]) || exit <= max_loop_blk {
             return no(No::ExitNotDedicated);
         }
         let mut has_other_exit = false;
@@ -2276,7 +2171,7 @@ fn rewrite_rotation<A: Allocator + Copy>(
             // Materialize rotated header params directly at the top of `body_entry`!
             for k in 0..n_params {
                 let hp = h_params.start + k;
-                let np = push_inst(&mut func, Op::Param, Flags::NONE, Ty(at(view.tys, hp)), 0);
+                let np = push_raw_inst(&mut func, Op::Param, Flags::NONE, Ty(at(view.tys, hp)), 0);
                 set_at(&mut body_hp, k, np);
                 set_at(&mut val_map, hp, np);
             }
@@ -2306,7 +2201,7 @@ fn rewrite_rotation<A: Allocator + Copy>(
             }
             for &ppos in &plan.promoted_params {
                 let hp = h_params.start + ppos;
-                let np = push_inst(&mut func, Op::Param, Flags::NONE, Ty(at(view.tys, hp)), 0);
+                let np = push_raw_inst(&mut func, Op::Param, Flags::NONE, Ty(at(view.tys, hp)), 0);
                 set_at(&mut exit_hp, ppos, np);
                 set_at(&mut val_map, hp, np);
             }
@@ -2330,7 +2225,7 @@ fn rewrite_rotation<A: Allocator + Copy>(
         set_at(&mut val_map, h_params.start + ppos, at(&exit_hp, ppos));
     }
     apply_val_fixups(&mut func, &val_map, &outer_fixups, "unmapped outer operand in rotate_loops")?;
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(func)
 }
 

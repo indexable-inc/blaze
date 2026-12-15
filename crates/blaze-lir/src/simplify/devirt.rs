@@ -362,11 +362,6 @@ fn u32_of(v: usize) -> u32 {
 }
 
 #[inline]
-fn int_cond_word(c: IntCond) -> u32 {
-    IntCond::ALL.iter().position(|&x| x == c).and_then(|i| u32::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
 fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
 }
@@ -518,7 +513,7 @@ fn devirt_one<A: Allocator + Copy>(
                 (fp_emit, exp)
             };
             let cmp_at = u32_of(func.extra.len());
-            func.extra.push(int_cond_word(IntCond::Eq));
+            func.extra.push(IntCond::Eq.word());
             push_emit_val(&mut func, lhs1, &mut fixups);
             func.extra.push(expected1);
             let is_hot = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
@@ -563,7 +558,7 @@ fn devirt_one<A: Allocator + Copy>(
                     (fp_emit, exp)
                 };
                 let cmp2_at = u32_of(func.extra.len());
-                func.extra.push(int_cond_word(IntCond::Eq));
+                func.extra.push(IntCond::Eq.word());
                 push_emit_val(&mut func, lhs2, &mut fixups);
                 func.extra.push(exp2);
                 let is_hot2 = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp2_at, loc);

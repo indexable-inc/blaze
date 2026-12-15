@@ -17,17 +17,18 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_code::record::{Held, MOST_PART_ALIGN, Space, TrapKind};
+use blaze_code::record::{Held, Space, TrapKind};
 use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
     LirTablesView, Op, Sink, Ty, Value,
-    func::{Conv, DataId, FnAttrs, ParamKind, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
+    func::{Conv, FnAttrs, ParamKind, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
     op::{Layout, Word, walk},
 };
 use blaze_own::{Alloc, Vec};
 use blaze_tier::{CallClobbers, Emitted, Machine, Names, Os, Outside, TierError, TierName};
 
 use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE};
+use crate::scalar::{to_idx, trunc_u32, u8_of, u16_of, u32_of};
 
 use super::CallMode;
 use super::mfunc::{
@@ -53,7 +54,7 @@ use super::misel::{
     emit_tail_call_site_raw, emit_tls_addr_raw,
     fits_base_off_checked, float_cond_to_mcond, insert_prologue_epilogue, int_bits, is_scalar_fp, is_scalar_int_or_ptr,
     is_supported_scalar, lookup_lir_call_clobbers, map_encode_err, map_mra_err, mem_size_for_ty,
-    mverify_refusal, sign_extend_u64, swap_int_cond, vreg_class_for_ty,
+    mverify_refusal, sign_extend_u64, vreg_class_for_ty,
 };
 use super::mra::{MRaOpts, MRaStats};
 use super::misel::{
@@ -355,32 +356,6 @@ pub fn direct_call_admission(
         return Err("i128 in a multi-return call");
     }
     direct_return_masks(sig.rets).map(|_| ())
-}
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn u32_of(v: usize) -> Option<u32> {
-    u32::try_from(v).ok()
-}
-
-#[inline]
-fn u16_of(v: u32) -> Option<u16> {
-    u16::try_from(v).ok()
-}
-
-#[inline]
-fn u8_of(v: u32) -> Option<u8> {
-    u8::try_from(v).ok()
-}
-
-#[inline]
-const fn trunc_u32(v: u64) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
 // -----------------------------------------------------------------------------
@@ -1163,130 +1138,20 @@ impl<'a> DirectFastIselSink<'a> {
         if self.data_relro_off.len() < tables.datas.len() {
             self.data_relro_off.resize(tables.datas.len(), None);
         }
-        if let Some(off) = self.data_relro_off.get(to_idx(root_row)).copied().flatten() {
-            return Ok(off);
-        }
-        let mut queue: Vec<u32, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut pending_data_words: Vec<(u32, u32, i64), Alloc<'a>> = Vec::new_in(self.alloc);
-        queue.push(root_row);
-        let mut q_idx = 0usize;
-        while let Some(&row) = queue.get(q_idx) {
-            q_idx += 1;
-            if self.data_relro_off.get(to_idx(row)).copied().flatten().is_some() {
-                continue;
+        super::lir_helpers::place_data_rows(
+            root_row,
+            tables,
+            self.names,
+            &mut self.data_relro_off,
+            super::lir_helpers::DataOutput::Direct(&mut self.relro, &mut self.targets),
+            inst.index(),
+            self.alloc,
+        ).map_err(|err| match err {
+            super::lir_helpers::DataError::Unsupported(what) => {
+                DirectIselError::UnsupportedOp { op: Op::DataAddr, inst: inst.0, what }
             }
-            let Some(&data) = tables.datas.get(to_idx(row)) else {
-                return Err(DirectIselError::UnsupportedOp {
-                    op: Op::DataAddr,
-                    inst: inst.0,
-                    what: "missing data row",
-                });
-            };
-            let Some(align_exp) = u8_of(data.align).filter(|&align| align <= MOST_PART_ALIGN) else {
-                return Err(DirectIselError::UnsupportedOp {
-                    op: Op::DataAddr,
-                    inst: inst.0,
-                    what: "data align > 4 KiB",
-                });
-            };
-            let align = 1u32 << u32::from(align_exp);
-            let cur = u32_of(self.relro.relro.len())
-                .ok_or(DirectIselError::Tier(TierError::TooLarge { tier: TierName::Optimizer, what: "relro" }))?;
-            let off = align_up_u32(cur, align)
-                .ok_or(DirectIselError::Tier(TierError::TooLarge { tier: TierName::Optimizer, what: "relro" }))?;
-            for _ in cur..off {
-                self.relro.relro.push(0);
-            }
-            let bytes = tables.data_bytes_of(DataId(row));
-            for &b in bytes {
-                self.relro.relro.push(b);
-            }
-            if align_exp > self.relro.relro_align {
-                self.relro.relro_align = align_exp;
-            }
-            if let Some(slot) = self.data_relro_off.get_mut(to_idx(row)) {
-                *slot = Some(off);
-            }
-            for rel in tables.data_relocs_of(DataId(row)) {
-                let ref_rec = tables.reference(RefId(rel.target));
-                let word_at = off.saturating_add(rel.offset);
-                match RefKind::from_word(ref_rec.kind) {
-                    Some(RefKind::Data) => {
-                        pending_data_words.push((word_at, ref_rec.place, rel.addend));
-                        if self.data_relro_off.get(to_idx(ref_rec.place)).copied().flatten().is_none() {
-                            queue.push(ref_rec.place);
-                        }
-                    }
-                    Some(RefKind::Func) => {
-                        let target = self
-                            .targets
-                            .intern_outside_func(ref_rec.place, self.names)
-                            .map_err(DirectIselError::Tier)?;
-                        self.relro.words.push(blaze_code::record::Word {
-                            at: word_at,
-                            target,
-                            addend: rel.addend,
-                        });
-                    }
-                    Some(RefKind::Static) => {
-                        let target = self
-                            .targets
-                            .intern_outside(Outside::Static(ref_rec.place), Space::Static, true, self.names, inst.index())
-                            .map_err(DirectIselError::Tier)?;
-                        self.relro.words.push(blaze_code::record::Word {
-                            at: word_at,
-                            target,
-                            addend: rel.addend,
-                        });
-                    }
-                    Some(RefKind::Vtable) => {
-                        let target = self
-                            .targets
-                            .intern_outside(Outside::Vtable(ref_rec.place), Space::Vtable, false, self.names, inst.index())
-                            .map_err(DirectIselError::Tier)?;
-                        self.relro.words.push(blaze_code::record::Word {
-                            at: word_at,
-                            target,
-                            addend: rel.addend,
-                        });
-                    }
-                    _ => {
-                        return Err(DirectIselError::UnsupportedOp {
-                            op: Op::DataAddr,
-                            inst: inst.0,
-                            what: "unsupported reloc in data row",
-                        });
-                    }
-                }
-            }
-            for pos in tables.data_positions_of(DataId(row)) {
-                let Some(field) = blaze_lir::PositionField::from_word(pos.field) else {
-                    continue;
-                };
-                let rec_field = match field {
-                    blaze_lir::PositionField::Line => blaze_code::record::PositionField::Line,
-                    blaze_lir::PositionField::Col => blaze_code::record::PositionField::Col,
-                };
-                self.relro.position_slots.push(blaze_code::record::PositionRow {
-                    part: blaze_code::record::PositionPart::Relro,
-                    at: off.saturating_add(pos.offset),
-                    item: pos.item_key(),
-                    site: pos.site,
-                    field: rec_field,
-                });
-            }
-        }
-        for &(word_at, target_row, addend) in pending_data_words.iter() {
-            let target_off = self.data_relro_off.get(to_idx(target_row)).copied().flatten().unwrap_or(0);
-            self.relro.words.push(blaze_code::record::Word {
-                at: word_at,
-                target: blaze_code::record::OWN_RELRO,
-                addend: i64::from(target_off).saturating_add(addend),
-            });
-        }
-        self.data_relro_off.get(to_idx(root_row)).copied().flatten().ok_or(
-            DirectIselError::UnsupportedOp { op: Op::DataAddr, inst: inst.0, what: "data placement failed" },
-        )
+            super::lir_helpers::DataError::Tier(err) => DirectIselError::Tier(err),
+        })
     }
 
     fn lower_div_rem_direct(&mut self, val: Value, op: Op, flags: Flags, a: Value, b: Value, res_ty: Ty) {
@@ -3237,10 +3102,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let bits = int_bits(op_ty);
                 if self.get_const_u64(a).is_some() && self.get_const_u64(b).is_none() {
                     core::mem::swap(&mut a, &mut b);
-                    cond = swap_int_cond(cond);
+                    cond = cond.swap();
                 }
                 let b_const = self.get_const_u64(b);
-                let signed = matches!(cond, IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge);
+                let signed = crate::pass::is_signed(cond);
                 let ar = self.get_val(a, false);
                 let uses_imm = !(signed && bits < 32)
                     && b_const.is_some_and(|c| super::misel::encode_add_sub_imm12(c & bit_mask(bits)).is_some());

@@ -34,13 +34,12 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{NONE, dead, filled},
-    at, set_at, to_u32,
+    dce::{NONE, apply_source_fixups, copy_with_source_fixups, dead, filled},
+    at, idx_or_zero as to_idx, set_at, to_u32, trunc_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     arith::{binary, compare, iconst_value, sext, unary, wide_value},
-    op::{Field, Layout},
     verify,
 };
 
@@ -632,68 +631,9 @@ impl<A: Allocator + Copy> SuperoptCache<A> {
 // ============================================================================
 
 #[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(0)
-}
-
-#[inline]
-const fn trunc_u32(v: u64) -> u32 {
-    let [b0, b1, b2, b3, ..] = v.to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
-}
-
-#[inline]
 const fn trunc_u64(v: u128) -> u64 {
     let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = v.to_le_bytes();
     u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-#[inline]
-const fn int_cond_word(c: IntCond) -> u32 {
-    match c {
-        IntCond::Eq => 0,
-        IntCond::Ne => 1,
-        IntCond::Ult => 2,
-        IntCond::Ule => 3,
-        IntCond::Ugt => 4,
-        IntCond::Uge => 5,
-        IntCond::Slt => 6,
-        IntCond::Sle => 7,
-        IntCond::Sgt => 8,
-        IntCond::Sge => 9,
-    }
-}
-
-#[inline]
-const fn swap_int_cond(c: IntCond) -> IntCond {
-    match c {
-        IntCond::Eq => IntCond::Eq,
-        IntCond::Ne => IntCond::Ne,
-        IntCond::Ult => IntCond::Ugt,
-        IntCond::Ule => IntCond::Uge,
-        IntCond::Ugt => IntCond::Ult,
-        IntCond::Uge => IntCond::Ule,
-        IntCond::Slt => IntCond::Sgt,
-        IntCond::Sle => IntCond::Sge,
-        IntCond::Sgt => IntCond::Slt,
-        IntCond::Sge => IntCond::Sle,
-    }
-}
-
-#[inline]
-const fn invert_int_cond(c: IntCond) -> IntCond {
-    match c {
-        IntCond::Eq => IntCond::Ne,
-        IntCond::Ne => IntCond::Eq,
-        IntCond::Ult => IntCond::Uge,
-        IntCond::Ule => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ule,
-        IntCond::Uge => IntCond::Ult,
-        IntCond::Slt => IntCond::Sge,
-        IntCond::Sle => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Sle,
-        IntCond::Sge => IntCond::Slt,
-    }
 }
 
 #[inline]
@@ -814,7 +754,7 @@ impl MachENode {
                 let fa = uf.find(a);
                 let fb = uf.find(b);
                 if fa > fb {
-                    MachENode::Icmp(swap_int_cond(cond), fb, fa)
+                    MachENode::Icmp(cond.swap(), fb, fa)
                 } else {
                     MachENode::Icmp(cond, fa, fb)
                 }
@@ -824,24 +764,24 @@ impl MachENode {
     }
 }
 
-struct UnionFind<A: Allocator> {
+pub(super) struct UnionFind<A: Allocator> {
     parent: Vec<EId, A>,
 }
 
 impl<A: Allocator> UnionFind<A> {
-    fn new(cap: usize, alloc: A) -> Self {
+    pub(super) fn new(cap: usize, alloc: A) -> Self {
         Self { parent: Vec::with_capacity_in(cap, alloc) }
     }
 
     #[inline]
-    fn make_set(&mut self) -> EId {
+    pub(super) fn make_set(&mut self) -> EId {
         let id = to_u32(self.parent.len());
         self.parent.push(id);
         id
     }
 
     #[inline]
-    fn find(&mut self, mut x: EId) -> EId {
+    pub(super) fn find(&mut self, mut x: EId) -> EId {
         while at(&self.parent, to_idx(x)) != x {
             let p = at(&self.parent, to_idx(x));
             let gp = at(&self.parent, to_idx(p));
@@ -867,7 +807,7 @@ impl<A: Allocator> UnionFind<A> {
     }
 
     #[inline]
-    fn union(&mut self, a: EId, b: EId) -> EId {
+    pub(super) fn union(&mut self, a: EId, b: EId) -> EId {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {
@@ -1666,7 +1606,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                             // `not(icmp(cond, x, y)) -> icmp(invert(cond), x, y)` on `i1`.
                             (Op::Not, MachENode::Icmp(cond, x, y)) if ty == Ty::I1 => {
                                 if let Some(inv) =
-                                    eg.add(MachENode::Icmp(invert_int_cond(cond), x, y), ty, bits)
+                                    eg.add(MachENode::Icmp(cond.invert(), x, y), ty, bits)
                                 {
                                     unions.push((cid_e, inv));
                                 }
@@ -3956,165 +3896,6 @@ fn push_const<A: Allocator + Copy>(
     idx
 }
 
-#[derive(Clone, Copy)]
-struct ValFixup {
-    in_extra: bool,
-    slot: u32,
-    old_val: u32,
-    inst: usize,
-}
-
-fn apply_val_fixups<A: Allocator>(
-    fixups: &[ValFixup],
-    val_map: &[u32],
-    func: &mut Func<A>,
-) -> Result<(), SimplifyError> {
-    for &fix in fixups {
-        let mapped = val_map.get(to_idx(fix.old_val)).copied().unwrap_or(NONE);
-        if mapped == NONE {
-            return Err(SimplifyError::Refused {
-                inst: fix.inst,
-                what: "unmapped operand in mach_egraph",
-            });
-        }
-        if fix.in_extra {
-            set_at(&mut func.extra, to_idx(fix.slot), mapped);
-        } else {
-            set_at(&mut func.data, to_idx(fix.slot), mapped);
-        }
-    }
-    Ok(())
-}
-
-fn copy_inst<A: Allocator + Copy>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    fixups: &mut Vec<ValFixup, A>,
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let flags = at(view.flags, inst);
-    let ty = at(view.tys, inst);
-    let attrs = at(view.attrs, inst);
-    let loc = at(view.locs, inst);
-    let out_idx = to_u32(func.ops.len());
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => {
-            let v = at(view.data, inst);
-            let mapped = val_map.get(to_idx(v)).copied().unwrap_or(NONE);
-            if mapped == NONE {
-                fixups.push(ValFixup { in_extra: false, slot: out_idx, old_val: v, inst });
-            }
-            mapped
-        }
-        Layout::Data(_) => at(view.data, inst),
-        Layout::Extra(fields) => {
-            let start = to_u32(func.extra.len());
-            let words = view.extra;
-            let mut pos = to_idx(at(view.data, inst));
-            let mut scrutinee = None;
-            let mut push_mapped = |w: u32, func: &mut Func<A>, fixups: &mut Vec<ValFixup, A>| {
-                let mapped = val_map.get(to_idx(w)).copied().unwrap_or(NONE);
-                if mapped == NONE {
-                    fixups.push(ValFixup {
-                        in_extra: true,
-                        slot: to_u32(func.extra.len()),
-                        old_val: w,
-                        inst,
-                    });
-                }
-                func.extra.push(mapped);
-            };
-            for &field in fields {
-                match field {
-                    Field::Value => {
-                        let w = at(words, pos);
-                        scrutinee = Some(w);
-                        push_mapped(w, func, fixups);
-                        pos += 1;
-                    }
-                    Field::Block
-                    | Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => {
-                        func.extra.push(at(words, pos));
-                        pos += 1;
-                    }
-                    Field::Target => {
-                        let block = at(words, pos);
-                        let n_u32 = at(words, pos + 1);
-                        let n = to_idx(n_u32);
-                        func.extra.push(block);
-                        func.extra.push(n_u32);
-                        for k in 0..n {
-                            push_mapped(at(words, pos + 2 + k), func, fixups);
-                        }
-                        pos += 2 + n;
-                    }
-                    Field::Values => {
-                        let n_u32 = at(words, pos);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        for k in 0..n {
-                            push_mapped(at(words, pos + 1 + k), func, fixups);
-                        }
-                        pos += 1 + n;
-                    }
-                    Field::Blocks | Field::Mask => {
-                        let n = to_idx(at(words, pos));
-                        func.extra.extend_from_slice(words.get(pos..pos + 1 + n).unwrap_or(&[]));
-                        pos += 1 + n;
-                    }
-                    Field::Const => {
-                        let n = to_idx(Ty(ty).const_words());
-                        func.extra.extend_from_slice(words.get(pos..pos + n).unwrap_or(&[]));
-                        pos += n;
-                    }
-                    Field::Cases => {
-                        let width = to_idx(
-                            scrutinee.map_or(0, |it: u32| Ty(at(view.tys, to_idx(it))).const_words()),
-                        );
-                        let n_u32 = at(words, pos);
-                        let n = to_idx(n_u32);
-                        func.extra.push(n_u32);
-                        pos += 1;
-                        for _ in 0..n {
-                            func.extra.extend_from_slice(words.get(pos..pos + width).unwrap_or(&[]));
-                            pos += width;
-                            let block = at(words, pos);
-                            let argc_u32 = at(words, pos + 1);
-                            let argc = to_idx(argc_u32);
-                            func.extra.push(block);
-                            func.extra.push(argc_u32);
-                            for k in 0..argc {
-                                push_mapped(at(words, pos + 2 + k), func, fixups);
-                            }
-                            pos += 2 + argc;
-                        }
-                    }
-                }
-            }
-            start
-        }
-    };
-    func.ops.push(at(view.ops, inst));
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attrs);
-    func.locs.push(loc);
-    out_idx
-}
-
 enum MatFrame {
     EnterClass(EId),
     EnterInline { node: MachENode, ty: Ty },
@@ -4354,7 +4135,7 @@ fn materialize_class<A: Allocator + Copy>(
                     return None;
                 };
                 let start = to_u32(func.extra.len());
-                func.extra.push(int_cond_word(cond));
+                func.extra.push(cond.word());
                 func.extra.push(ma);
                 func.extra.push(mb);
                 let idx = to_u32(func.ops.len());
@@ -4478,7 +4259,7 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = filled(len, NONE, &alloc);
-    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups = Vec::new_in(alloc);
     let mut stats = MachEGraphStats::default();
     let mut any_rewritten = false;
 
@@ -4491,7 +4272,7 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
         let run_block = !opts.hot_only || hot_blocks.get(b).copied().unwrap_or(false);
         if !run_block {
             for inst in range.start..range.end {
-                let copied = copy_inst(&view, inst, val_map.as_slice(), &mut fixups, &mut func);
+                let copied = copy_with_source_fixups(&view, inst, &val_map, &mut func, &mut fixups);
                 set_at(&mut val_map, inst, copied);
             }
             continue;
@@ -4510,7 +4291,7 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
         }
         if pure_ops == 0 {
             for inst in range.start..range.end {
-                let copied = copy_inst(&view, inst, val_map.as_slice(), &mut fixups, &mut func);
+                let copied = copy_with_source_fixups(&view, inst, &val_map, &mut func, &mut fixups);
                 set_at(&mut val_map, inst, copied);
             }
             continue;
@@ -4535,7 +4316,7 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                     }
                 } else if val_map.get(vi).copied().unwrap_or(NONE) == NONE {
                     // Operand defined in a dominating block with a higher block index: skip
-                    // entering it into the e-graph so copy_inst records a ValFixup cleanly.
+                    // entering it into the e-graph so the copier can defer the operand.
                     return None;
                 }
                 eg.add(MachENode::Var(v), expected_ty, expected_bits)
@@ -4813,7 +4594,7 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
                     continue;
                 }
             }
-            let copied = copy_inst(&view, inst, val_map.as_slice(), &mut fixups, &mut func);
+            let copied = copy_with_source_fixups(&view, inst, &val_map, &mut func, &mut fixups);
             set_at(&mut val_map, inst, copied);
             if eid != NONE {
                 let root = eg.uf.find(eid);
@@ -4825,11 +4606,11 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
         }
     }
 
-    apply_val_fixups(fixups.as_slice(), val_map.as_slice(), &mut func)?;
+    apply_source_fixups(&mut func, &val_map, &fixups, "unmapped operand in mach_egraph")?;
     if !any_rewritten {
         return Ok(MachEGraphOutput { func: view.to_func_in(alloc), stats });
     }
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;
     Ok(MachEGraphOutput { func: cleaned, stats })
 }

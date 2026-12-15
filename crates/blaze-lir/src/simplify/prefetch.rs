@@ -24,16 +24,17 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
+    decode::IntMode::Narrow,
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled,
         push_bin_emit,
+        push_bin, push_iconst, push_inst,
     },
-    set_at, to_idx, to_u32,
+    at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
     builder::{Builder, Full, MemAttrs, Param, Variadic},
     cfg::CfgAnalysis,
     func::{Conv, Ext, IntrinsicId, IntrinsicRec, ParamKind, ParamRec, SigRec},
@@ -61,16 +62,6 @@ pub struct PrefetchOutput<A: Allocator> {
 }
 
 #[inline]
-fn trunc_u32(v: u64) -> u32 {
-    u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0)
-}
-
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 { s.get(i).copied().unwrap_or(0) }
-#[inline]
-fn at_u16(s: &[u16], i: usize) -> u16 { s.get(i).copied().unwrap_or(0) }
-
-#[inline]
 fn at_u8(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
@@ -78,25 +69,6 @@ fn at_u8(s: &[u8], i: usize) -> u8 {
 #[inline]
 fn at_bool(s: &[bool], i: usize) -> bool {
     s.get(i).copied().unwrap_or(false)
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(view.tys.get(inst).copied()?);
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(view.data.get(inst).copied()?, width),
-        Op::IconstWide => {
-            let at = to_idx(view.data.get(inst).copied()?);
-            let end = at.checked_add(to_idx(ty.const_words()))?;
-            wide_value(view.extra.get(at..end)?, width)
-        }
-        _ => return None,
-    };
-    u64::try_from(v).ok()
 }
 
 /// Linear byte-offset scaling applied to an index value.
@@ -159,7 +131,7 @@ fn decompose_iv_scale(view: &View<'_>, val: u32, iv: u32) -> Option<IndexScale> 
             let at = to_idx(at_u32(view.data, vi));
             let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
             if lhs == iv {
-                let k = const_u64(view, to_idx(rhs))?;
+                let k = Narrow.const_u64(view, to_idx(rhs))?;
                 if k < 64 {
                     return Some(if k == 0 { IndexScale::Unit } else { IndexScale::Shl(k) });
                 }
@@ -170,12 +142,12 @@ fn decompose_iv_scale(view: &View<'_>, val: u32, iv: u32) -> Option<IndexScale> 
             let at = to_idx(at_u32(view.data, vi));
             let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
             if lhs == iv {
-                let c = const_u64(view, to_idx(rhs))?;
+                let c = Narrow.const_u64(view, to_idx(rhs))?;
                 if c >= 1 {
                     return Some(if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) });
                 }
             } else if rhs == iv {
-                let c = const_u64(view, to_idx(lhs))?;
+                let c = Narrow.const_u64(view, to_idx(lhs))?;
                 if c >= 1 {
                     return Some(if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) });
                 }
@@ -204,7 +176,7 @@ fn decompose_gather_offset(
         Op::Shl => {
             let at = to_idx(at_u32(view.data, vi));
             let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            if let Some(k) = const_u64(view, to_idx(rhs)).filter(|&k| k < 64) {
+            if let Some(k) = Narrow.const_u64(view, to_idx(rhs)).filter(|&k| k < 64) {
                 (lhs, if k == 0 { IndexScale::Unit } else { IndexScale::Shl(k) })
             } else {
                 (val, IndexScale::Unit)
@@ -213,9 +185,9 @@ fn decompose_gather_offset(
         Op::Mul => {
             let at = to_idx(at_u32(view.data, vi));
             let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            if let Some(c) = const_u64(view, to_idx(rhs)).filter(|&c| c >= 1) {
+            if let Some(c) = Narrow.const_u64(view, to_idx(rhs)).filter(|&c| c >= 1) {
                 (lhs, if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) })
-            } else if let Some(c) = const_u64(view, to_idx(lhs)).filter(|&c| c >= 1) {
+            } else if let Some(c) = Narrow.const_u64(view, to_idx(lhs)).filter(|&c| c >= 1) {
                 (rhs, if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) })
             } else {
                 (val, IndexScale::Unit)
@@ -238,38 +210,6 @@ fn decompose_gather_offset(
         return None;
     }
     Some((table_idx, ext, scale_ty, data_scale))
-}
-
-fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32, attr: u32) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.0);
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(0);
-    idx
-}
-
-fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    if ty.bits(64) <= 32 {
-        let mask = if ty.bits(64) == 32 { u64::from(u32::MAX) } else { (1u64 << ty.bits(64)) - 1 };
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val & mask), 0)
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned(), 0)
-    } else {
-        let at = to_u32(func.extra.len());
-        func.extra.push(trunc_u32(val));
-        func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, at, 0)
-    }
-}
-
-fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, a: u32, b: u32) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, op, flags, ty, at, 0)
 }
 
 fn push_load<A: Allocator>(func: &mut Func<A>, ty: Ty, ptr: u32, off: i32) -> u32 {
@@ -319,7 +259,7 @@ fn emit_addr_with_off<A: Allocator>(
 
 /// Ensures `"blaze.prefetch.r1"` with signature `(ptr) -> ()` exists in `func.intrinsics`,
 /// preserving canonical CSR tiling of `sigs`/`sig_params` and `intrinsics`/`names`.
-fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> IntrinsicId {
+pub(super) fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> IntrinsicId {
     let want = PREFETCH_READ_L1_INTRINSIC.as_bytes();
     for (row, rec) in func.intrinsics.iter().enumerate() {
         let start = to_idx(rec.name_first);
@@ -520,9 +460,9 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         let aat = to_idx(at_u32(view.data, iv_next));
         let (al, ar) = (at_u32(view.extra, aat), at_u32(view.extra, aat + 1));
         let step = if al == iv {
-            const_u64(&view, to_idx(ar))
+            Narrow.const_u64(&view, to_idx(ar))
         } else if ar == iv {
-            const_u64(&view, to_idx(al))
+            Narrow.const_u64(&view, to_idx(al))
         } else {
             None
         };
@@ -740,7 +680,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
 
     apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in insert_software_prefetch")?;
 
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(PrefetchOutput { func, stats })
 }
 
@@ -980,7 +920,7 @@ mod tests {
             "expected umin clamp bounding lookahead within [0, n)"
         );
         assert!(
-            (0..v.len()).any(|k| const_u64(&v, k) == Some(4)),
+            (0..v.len()).any(|k| Narrow.const_u64(&v, k) == Some(4)),
             "expected lookahead constant 4 in prefetched loop"
         );
 

@@ -28,7 +28,7 @@ use blaze_own::Vec;
 
 use crate::{
     Block, Func, Op, Scalar, Ty, Value, View,
-    coroutine::{CoroutineError, Panics, Plant, Saved, Shape, StateLayout, SuspendPointId},
+    coroutine::{CoroutineError, Panics, Plant, Saved, Shape, StateLayout, SuspendPointId, reach, successors},
     func::{NONE, SlotId},
 };
 
@@ -417,7 +417,7 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
     crate::verify::verify_in(body, &alloc).map_err(|err| MachineError::Inner(CoroutineError::Verify(err)))?;
 
     let scratch = alloc;
-    let in_poll = reach(&body, &[0], false, scratch);
+    let in_poll = reach(&body, &[0], false, &scratch);
     let suspends = collect_suspends(&body, &in_poll, scratch);
 
     // 2. Enforce the zero-Pin invariant: no local stack slot's address may survive across any
@@ -449,7 +449,7 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
     for s in suspends.iter() {
         drop_roots.push(s.cancel);
     }
-    let in_drop = reach(&body, &drop_roots, true, scratch);
+    let in_drop = reach(&body, &drop_roots, true, &scratch);
     for b in 0..body.blocks() {
         if in_poll.get(b).copied().unwrap_or(false) || in_drop.get(b).copied().unwrap_or(false) {
             continue;
@@ -505,76 +505,6 @@ fn filled<T: Clone, S: Allocator + Copy>(len: usize, item: T, alloc: S) -> Vec<T
     let mut out = Vec::with_capacity_in(len, alloc);
     out.resize(len, item);
     out
-}
-
-/// Visits every successor block of terminator `at`, paired with whether the edge is a suspend's
-/// cancel edge.
-fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
-    let mut o = view.operands(at);
-    match view.op(at) {
-        Op::Jump => f(o.target().block, false),
-        Op::Br => {
-            o.value();
-            f(o.target().block, false);
-            f(o.target().block, false);
-        }
-        Op::Switch => {
-            let scrutinee = o.value();
-            f(o.target().block, false);
-            for (_, target) in o.cases(scrutinee) {
-                f(target.block, false);
-            }
-        }
-        Op::Suspend => {
-            o.imm();
-            f(o.block(), false);
-            f(o.block(), true);
-        }
-        Op::Invoke | Op::InvokeIndirect => {
-            o.word();
-            o.sig();
-            f(o.block(), false);
-            f(o.block(), false);
-        }
-        Op::AsmBr => {
-            o.asm();
-            f(o.block(), false);
-            for &lbl in o.blocks() {
-                f(Block(lbl), false);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Iterative reachability over `view`'s blocks from `roots`. Bounded to at most `view.blocks()`
-/// worklist pops.
-fn reach<S: Allocator + Copy>(view: &View<'_>, roots: &[u32], cancel_edges: bool, alloc: S) -> Vec<bool, S> {
-    let blocks = view.blocks();
-    let mut seen = filled(blocks, false, alloc);
-    let mut work = Vec::with_capacity_in(blocks, alloc);
-    for &root in roots {
-        let idx = idx_u32(root);
-        if let Some(slot) = seen.get_mut(idx)
-            && !*slot
-        {
-            *slot = true;
-            work.push(root);
-        }
-    }
-    while let Some(b) = work.pop() {
-        successors(view, view.terminator(Block(b)), |to, cancel| {
-            let idx = to.index();
-            if (cancel_edges || !cancel)
-                && let Some(slot) = seen.get_mut(idx)
-                && !*slot
-            {
-                *slot = true;
-                work.push(to.0);
-            }
-        });
-    }
-    seen
 }
 
 /// Collects all `Op::Suspend` terminators in `in_poll`, sorted deterministically by `(point, inst)`.
@@ -749,7 +679,7 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
     for s in suspends.iter() {
         drop_roots.push(s.cancel);
     }
-    let in_drop = reach(view, &drop_roots, true, alloc);
+    let in_drop = reach(view, &drop_roots, true, &alloc);
 
     let mut block_of = filled(view.len(), NONE, alloc);
     let mut has_slot_addr = false;

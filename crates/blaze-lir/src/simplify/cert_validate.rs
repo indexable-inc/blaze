@@ -2324,20 +2324,11 @@ fn build_trap_ub_guarded_goal(
 }
 
 fn const_u64_in_view(view: View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(view.tys[inst]);
+    let ty = Ty(*view.tys.get(inst)?);
     let BvScalarTy::Bits(w) = lower_bv_ty(ty).ok()? else {
         return None;
     };
-    let width = ty.bits(view.head.ptr_bits);
-    let raw = match view.op(inst) {
-        Op::Iconst => iconst_value(view.data[inst], width),
-        Op::IconstWide => {
-            let mut ops = view.operands(inst);
-            wide_value(ops.constant(), width)
-        }
-        _ => return None,
-    };
-    let v = u64::try_from(raw).ok()?;
+    let v = super::decode::IntMode::Narrow.const_u64(&view, inst)?;
     Some(v & width_mask(u32::from(w)))
 }
 

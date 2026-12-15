@@ -23,6 +23,7 @@ use core::alloc::Allocator;
 use blaze_own::Erased;
 
 use super::{
+    decode::IntMode::Narrow,
     SimplifyError,
     aegraph::{AegraphOpts, aegraph_optimize},
     bce::eliminate_redundant_checks,
@@ -35,11 +36,10 @@ use super::{
     unroll::unroll_scalar_loops,
     unswitch::unswitch_loops,
     vectorize::auto_vectorize_loops_with_width,
-    set_at, to_idx, to_u32,
+    at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Func, Op, Ty, View,
-    arith::{iconst_value, wide_value},
     verify,
 };
 
@@ -136,11 +136,6 @@ pub struct RvsdgOutput<A: Allocator> {
 }
 
 #[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 { s.get(i).copied().unwrap_or(0) }
-#[inline]
-fn at_u16(s: &[u16], i: usize) -> u16 { s.get(i).copied().unwrap_or(0) }
-
-#[inline]
 fn at_u8(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
@@ -155,25 +150,6 @@ fn add_prob(prob: &mut [u32], idx: usize, add: u32) {
     if let Some(slot) = prob.get_mut(idx) {
         *slot = (*slot + add).min(BASE_PROB);
     }
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(view.tys.get(inst).copied()?);
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(view.data.get(inst).copied()?, width),
-        Op::IconstWide => {
-            let at = to_idx(view.data.get(inst).copied()?);
-            let end = at.checked_add(to_idx(ty.const_words()))?;
-            wide_value(view.extra.get(at..end)?, width)
-        }
-        _ => return None,
-    };
-    u64::try_from(v).ok()
 }
 
 /// Returns `true` if block `from` has a terminator edge targeting `target`.
@@ -218,9 +194,9 @@ fn detect_loop_iv_step(view: &View<'_>, header: usize, in_loop: &[bool], n_track
                                     let at = to_idx(at_u32(view.data, back_v));
                                     let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
                                     let step = if a == p_inst {
-                                        const_u64(view, to_idx(b))
+                                        Narrow.const_u64(view, to_idx(b))
                                     } else if b == p_inst {
-                                        const_u64(view, to_idx(a))
+                                        Narrow.const_u64(view, to_idx(a))
                                     } else {
                                         None
                                     };

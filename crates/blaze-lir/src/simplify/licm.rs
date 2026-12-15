@@ -12,14 +12,13 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{NONE, filled, for_each_operand_use},
+    dce::{NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, filled, for_each_operand_use},
     set_at,
 };
 use crate::{
     Block, Flags, Func, Op, Ty, View,
     arith::wide_value,
     cfg::CfgAnalysis,
-    op::{Field, Layout},
 };
 
 #[inline]
@@ -235,242 +234,44 @@ impl<A: Allocator + Copy> HeaderGroupedLoops<A> {
     }
 }
 
-/// Returns `true` if `op` is a pure, trap-free arithmetic/logic op safe to hoist out of loops (LICM).
-#[inline]
-const fn is_licm_pure(op: Op) -> bool {
-    matches!(
-        op,
-        Op::Iconst
-            | Op::IconstWide
-            | Op::Fconst
-            | Op::FconstWide
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Umulhi
-            | Op::Smulhi
-            | Op::Neg
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::Bitcast
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Icmp
-            | Op::Fcmp
-            | Op::Fdiv
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fma
-            | Op::Select
-            | Op::FuncAddr
-            | Op::DataAddr
-            | Op::SlotAddr
-            | Op::PtrAddr
-            | Op::Expose
-            | Op::FromExposed
-            | Op::PtrAdd
-            | Op::Splat
-    )
+/// Loop transforms admit different sets of operations for motion and duplication.
+pub(super) enum LoopPass {
+    Licm,
+    Nest,
 }
 
-#[derive(Clone, Copy)]
-enum ValFixup {
-    Data { dst_inst: usize, old_val: u32 },
-    Extra { dst_extra: usize, old_val: u32 },
-}
-
-/// Copies one instruction from `view` into `func`, remapping all value operands through `val_map`.
-/// Any operand whose defining block appears later in non-RPO layout order is recorded in `fixups`
-/// and patched once all blocks have been emitted.
-fn copy_inst_remapped<A: Allocator + Copy>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    fixups: &mut Vec<ValFixup, A>,
-    func: &mut Func<A>,
-) -> u32 {
-    let op = view.op(inst);
-    let flags = get_u8(view.flags, inst).unwrap_or(0);
-    let ty = view.tys.get(inst).copied().unwrap_or(0);
-    let attrs = get_u32(view.attrs, inst).unwrap_or(0);
-    let loc = get_u32(view.locs, inst).unwrap_or(0);
-    let out_idx = usize_u32(func.ops.len());
-
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => {
-            let old = get_u32(view.data, inst).unwrap_or(0);
-            let mapped = get_u32(val_map, u32_ix(old)).unwrap_or(NONE);
-            if mapped == NONE {
-                fixups.push(ValFixup::Data { dst_inst: u32_ix(out_idx), old_val: old });
-                0
-            } else {
-                mapped
-            }
-        }
-        Layout::Data(_) => get_u32(view.data, inst).unwrap_or(0),
-        Layout::Extra(fields) => {
-            let start = usize_u32(func.extra.len());
-            let words = view.extra;
-            let mut at = u32_ix(get_u32(view.data, inst).unwrap_or(0));
-            let mut scrutinee = None;
-            let mut push_val = |func: &mut Func<A>, old: u32| {
-                let mapped = get_u32(val_map, u32_ix(old)).unwrap_or(NONE);
-                if mapped == NONE {
-                    let dst_extra = func.extra.len();
-                    fixups.push(ValFixup::Extra { dst_extra, old_val: old });
-                    func.extra.push(0);
-                } else {
-                    func.extra.push(mapped);
-                }
-            };
-            for &field in fields {
-                match field {
-                    Field::Value => {
-                        let w = get_u32(words, at).unwrap_or(0);
-                        scrutinee = Some(w);
-                        push_val(func, w);
-                        at += 1;
-                    }
-                    Field::Block
-                    | Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => {
-                        func.extra.push(get_u32(words, at).unwrap_or(0));
-                        at += 1;
-                    }
-                    Field::Target => {
-                        let block = get_u32(words, at).unwrap_or(0);
-                        let n = u32_ix(get_u32(words, at + 1).unwrap_or(0));
-                        func.extra.push(block);
-                        func.extra.push(usize_u32(n));
-                        for k in 0..n {
-                            push_val(func, get_u32(words, at + 2 + k).unwrap_or(0));
-                        }
-                        at += 2 + n;
-                    }
-                    Field::Values => {
-                        let n = u32_ix(get_u32(words, at).unwrap_or(0));
-                        func.extra.push(usize_u32(n));
-                        for k in 0..n {
-                            push_val(func, get_u32(words, at + 1 + k).unwrap_or(0));
-                        }
-                        at += 1 + n;
-                    }
-                    Field::Blocks | Field::Mask => {
-                        let n = u32_ix(get_u32(words, at).unwrap_or(0));
-                        if let Some(slice) = words.get(at..at + 1 + n) {
-                            func.extra.extend_from_slice(slice);
-                        }
-                        at += 1 + n;
-                    }
-                    Field::Const => {
-                        let n = u32_ix(Ty(ty).const_words());
-                        if let Some(slice) = words.get(at..at + n) {
-                            func.extra.extend_from_slice(slice);
-                        }
-                        at += n;
-                    }
-                    Field::Cases => {
-                        let width = scrutinee
-                            .and_then(|it| view.tys.get(u32_ix(it)).copied())
-                            .map_or(0, |t| u32_ix(Ty(t).const_words()));
-                        let n = u32_ix(get_u32(words, at).unwrap_or(0));
-                        func.extra.push(usize_u32(n));
-                        at += 1;
-                        for _ in 0..n {
-                            if let Some(slice) = words.get(at..at + width) {
-                                func.extra.extend_from_slice(slice);
-                            }
-                            at += width;
-                            let block = get_u32(words, at).unwrap_or(0);
-                            let argc = u32_ix(get_u32(words, at + 1).unwrap_or(0));
-                            func.extra.push(block);
-                            func.extra.push(usize_u32(argc));
-                            for k in 0..argc {
-                                push_val(func, get_u32(words, at + 2 + k).unwrap_or(0));
-                            }
-                            at += 2 + argc;
-                        }
-                    }
-                }
-            }
-            start
-        }
-    };
-
-    func.ops.push(op.to_byte());
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attrs);
-    func.locs.push(loc);
-    out_idx
-}
-
-fn apply_val_fixups<A: Allocator>(
-    func: &mut Func<A>,
-    val_map: &[u32],
-    fixups: &[ValFixup],
-) -> Result<(), SimplifyError> {
-    for &fix in fixups {
-        match fix {
-            ValFixup::Data { dst_inst, old_val } => {
-                let mapped = get_u32(val_map, u32_ix(old_val)).unwrap_or(NONE);
-                if mapped == NONE {
-                    return Err(SimplifyError::Refused {
-                        inst: dst_inst,
-                        what: "unmapped operand during licm rewrite",
-                    });
-                }
-                set_at(&mut func.data, dst_inst, mapped);
-            }
-            ValFixup::Extra { dst_extra, old_val } => {
-                let mapped = get_u32(val_map, u32_ix(old_val)).unwrap_or(NONE);
-                if mapped == NONE {
-                    return Err(SimplifyError::Refused {
-                        inst: dst_extra,
-                        what: "unmapped operand during licm rewrite",
-                    });
-                }
-                set_at(&mut func.extra, dst_extra, mapped);
-            }
+impl LoopPass {
+    #[inline]
+    pub(super) const fn is_pure(self, op: Op) -> bool {
+        match op {
+            Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Add | Op::Sub | Op::Mul
+            | Op::Neg | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl
+            | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::Icmp | Op::Fcmp | Op::Select | Op::Zext | Op::Sext
+            | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd
+            | Op::Fsub | Op::Fmul | Op::Fneg | Op::Fabs | Op::Fma | Op::PtrAdd | Op::SlotAddr => true,
+            Op::Fdiv | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Sqrt
+            | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::PtrAddr | Op::Expose
+            | Op::FromExposed | Op::FuncAddr | Op::DataAddr | Op::Splat => matches!(self, Self::Licm),
+            Op::Vconst | Op::Null | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
+            | Op::Umax | Op::Smin | Op::Smax | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
+            | Op::FptoUi | Op::FptoSi | Op::Fmuladd => matches!(self, Self::Nest),
+            Op::Param | Op::Uninit | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::UaddOverflow
+            | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
+            | Op::Frem | Op::Freeze | Op::Assume | Op::PtrWithAddr | Op::TlsAddr | Op::SlotLive
+            | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+            | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Extract
+            | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+            | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+            | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call
+            | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress
+            | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return
+            | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
+            | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
+            | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+            | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => false,
         }
     }
-    Ok(())
 }
 
 /// Returns `true` if 64-bit value `v` encodes as a single AArch64 logical bitmask immediate
@@ -542,13 +343,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
         return Ok((view.to_func_in(alloc), 0));
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    for b in 0..blocks {
-        let b_u32 = usize_u32(b);
-        for inst in view.block(Block(b_u32)) {
-            set_at(&mut inst_block, inst, b_u32);
-        }
-    }
+    let inst_block = super::dce::owners(&view, &alloc);
 
     // `hoist_to[inst]` = target preheader block index, or `NONE`.
     let mut hoist_to = filled(len, NONE, &alloc);
@@ -693,7 +488,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                 let op = view.op(inst);
                 let pure_call = is_value_only_pure_call(&view, inst);
                 if !pure_call
-                    && (op == Op::Param || !inst_flags_zero(&view, inst) || !is_licm_pure(op))
+                    && (op == Op::Param || !inst_flags_zero(&view, inst) || !LoopPass::Licm.is_pure(op))
                 {
                     continue;
                 }
@@ -713,7 +508,7 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
                     continue;
                 }
                 let mut all_ok = true;
-                // "Are all operands invariant": `is_licm_pure` admits no terminator, so
+                // "Are all operands invariant": `LoopPass::Licm.is_pure` admits no terminator, so
                 // `inst` has no edge args.
                 for_each_operand_use(&view, inst, |v| {
                     let vi = u32_ix(v);
@@ -772,22 +567,22 @@ pub fn hoist_loop_invariants<A: Allocator + Copy>(
             if get_u32(&hoist_to, inst) != Some(NONE) {
                 continue;
             }
-            let mapped = copy_inst_remapped(&view, inst, &val_map, &mut fixups, &mut func);
+            let mapped = copy_remapped_with_fixups(&view, inst, &val_map, None, &mut func, &mut fixups);
             set_at(&mut val_map, inst, mapped);
         }
         // Insert any instructions hoisted into this preheader right before its terminator.
         if let Some(hoisted) = hoisted_by_preheader.get(b) {
             for &h_inst in hoisted.iter() {
-                let mapped = copy_inst_remapped(&view, h_inst, &val_map, &mut fixups, &mut func);
+                let mapped = copy_remapped_with_fixups(&view, h_inst, &val_map, None, &mut func, &mut fixups);
                 set_at(&mut val_map, h_inst, mapped);
             }
         }
         // Emit block terminator.
-        let mapped = copy_inst_remapped(&view, term, &val_map, &mut fixups, &mut func);
+        let mapped = copy_remapped_with_fixups(&view, term, &val_map, None, &mut func, &mut fixups);
         set_at(&mut val_map, term, mapped);
     }
 
-    apply_val_fixups(&mut func, &val_map, &fixups)?;
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand during licm rewrite")?;
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok((func, total_hoisted))
 }

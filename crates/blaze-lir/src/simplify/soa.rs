@@ -13,16 +13,17 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
+    decode::IntMode::ZeroIndex,
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, dead, each, filled,
         map_data_val, push_emit_val,
+        push_iconst_at, push_inst_at,
     },
-    at, set_at, to_u32,
+    at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
     func::MemAttrsRec,
 };
 
@@ -51,36 +52,6 @@ pub struct SoaOutput<A: Allocator> {
 struct CountedLoop<A: Allocator> {
     iv_inst: u32,
     blocks: Vec<u32, A>,
-}
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(0)
-}
-
-#[inline]
-fn trunc_u32(v: u64) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(at(view.tys, inst));
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(at(view.data, inst), width),
-        Op::IconstWide => {
-            let idx = to_idx(at(view.data, inst));
-            let words = view.extra.get(idx..idx + to_idx(ty.const_words()))?;
-            wide_value(words, width)
-        }
-        _ => return None,
-    };
-    u64::try_from(v).ok()
 }
 
 enum IvFrame {
@@ -124,7 +95,7 @@ fn decompose_iv_int<A: Allocator + Copy>(
                     continue;
                 }
                 let vi = to_idx(cur);
-                if let Some(c) = const_u64(view, vi) {
+                if let Some(c) = ZeroIndex.const_u64(view, vi) {
                     let ci = i64::try_from(c).ok()?;
                     with alloc = wave_alloc { vals.push((0, ci)) };
                     continue;
@@ -143,7 +114,7 @@ fn decompose_iv_int<A: Allocator + Copy>(
                     Op::Shl => {
                         let idx = to_idx(at(view.data, vi));
                         let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        let shift = const_u64(view, to_idx(r))?;
+                        let shift = ZeroIndex.const_u64(view, to_idx(r))?;
                         if shift >= 63 {
                             return None;
                         }
@@ -346,8 +317,8 @@ fn find_counted_loops<A: Allocator + Copy>(
                 }
                 let aat = to_idx(at(view.data, bi));
                 let (al, ar) = (at(view.extra, aat), at(view.extra, aat + 1));
-                let step1 = (al == p_inst && const_u64(view, to_idx(ar)) == Some(1))
-                    || (ar == p_inst && const_u64(view, to_idx(al)) == Some(1));
+                let step1 = (al == p_inst && ZeroIndex.const_u64(view, to_idx(ar)) == Some(1))
+                    || (ar == p_inst && ZeroIndex.const_u64(view, to_idx(al)) == Some(1));
                 if !step1 {
                     continue;
                 }
@@ -407,42 +378,6 @@ fn find_counted_loops<A: Allocator + Copy>(
     loops
 }
 
-fn push_inst<A: Allocator>(
-    func: &mut Func<A>,
-    op: Op,
-    flags: Flags,
-    ty: Ty,
-    data: u32,
-    attr: u32,
-    loc: u32,
-) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.0);
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    idx
-}
-
-fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64, loc: u32) -> u32 {
-    let bits = ty.bits(64);
-    if bits < 32 {
-        let masked = trunc_u32(val & ((1u64 << bits) - 1));
-        push_inst(func, Op::Iconst, Flags::NONE, ty, masked, 0, loc)
-    } else if bits == 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val), 0, loc)
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned(), 0, loc)
-    } else {
-        let idx = to_u32(func.extra.len());
-        func.extra.push(trunc_u32(val));
-        func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, idx, 0, loc)
-    }
-}
-
 fn push_bin_emit<A: Allocator>(
     func: &mut Func<A>,
     op: Op,
@@ -456,7 +391,7 @@ fn push_bin_emit<A: Allocator>(
     let idx = to_u32(func.extra.len());
     push_emit_val(func, a, fixups);
     push_emit_val(func, b, fixups);
-    push_inst(func, op, flags, ty, idx, 0, loc)
+    push_inst_at(func, op, flags, ty, idx, 0, loc)
 }
 
 /// Computes a safe `mem_attrs` index for a contiguous column load of element size `field_size`:
@@ -919,7 +854,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
             if b == 0 {
                 for k in 0..hot_fields.len() {
                     let cs = first_col_slot.saturating_add(to_u32(k));
-                    let addr = push_inst(&mut func, Op::SlotAddr, Flags::NONE, Ty::PTR, cs, 0, 0);
+                    let addr = push_inst_at(&mut func, Op::SlotAddr, Flags::NONE, Ty::PTR, cs, 0, 0);
                     with alloc = wave_alloc { col_bases.push(addr) };
                 }
             }
@@ -951,14 +886,14 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     EmitVal::resolve(&val_map, acc.iv_inst)
                 } else {
                     let zext_data = map_data_val(func.ops.len(), &val_map, acc.iv_inst, &mut fixups);
-                    EmitVal::New(push_inst(&mut func, Op::Zext, Flags::NONE, Ty::I64, zext_data, 0, loc))
+                    EmitVal::New(push_inst_at(&mut func, Op::Zext, Flags::NONE, Ty::I64, zext_data, 0, loc))
                 };
 
                 let byte_off = if field.size == 1 {
                     iv64
                 } else if field.size.is_power_of_two() {
                     let shift = u64::from(field.size.trailing_zeros());
-                    let k_sh = push_iconst(&mut func, Ty::I64, shift, loc);
+                    let k_sh = push_iconst_at(64, &mut func, Ty::I64, shift, loc);
                     EmitVal::New(push_bin_emit(
                         &mut func,
                         Op::Shl,
@@ -970,7 +905,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                         &mut fixups,
                     ))
                 } else {
-                    let k_sz = push_iconst(&mut func, Ty::I64, u64::from(field.size), loc);
+                    let k_sz = push_iconst_at(64, &mut func, Ty::I64, u64::from(field.size), loc);
                     EmitVal::New(push_bin_emit(
                         &mut func,
                         Op::Mul,
@@ -1000,7 +935,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     push_emit_val(&mut func, EmitVal::resolve(&val_map, old_val), &mut fixups);
                     func.extra.push(col_ptr);
                     func.extra.push(0);
-                    let new_st = push_inst(
+                    let new_st = push_inst_at(
                         &mut func,
                         Op::Store,
                         Flags(at(v.flags, inst)),
@@ -1014,7 +949,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                     let ld_at = to_u32(func.extra.len());
                     func.extra.push(col_ptr);
                     func.extra.push(0);
-                    let new_ld = push_inst(
+                    let new_ld = push_inst_at(
                         &mut func,
                         Op::Load,
                         Flags(at(v.flags, inst)),

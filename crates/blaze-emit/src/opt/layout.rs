@@ -43,6 +43,11 @@ use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 
 use super::bolt::{Bpg2BodyKey, Bpg2View};
+use super::lir_helpers::for_each_succ;
+use crate::scalar::{
+    at_bool, at_u8, at_u32, at_u64, at_u128, at_usize, has_flag, set_at, set_flag, to_idx,
+    u32_or_max as u32_of,
+};
 
 /// Maximum hot block count for full Newell–Pupyrev Ext-TSP chain merging; mega-functions above
 /// this bound use the `O(V log V + E)` weighted-greedy trace fallback (Rule 18).
@@ -342,69 +347,6 @@ pub(crate) fn compute_block_layout_with_pgo<'a>(
     })
 }
 
-#[inline]
-fn to_idx(n: u32) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX)
-}
-
-#[inline]
-fn u32_of(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn at_u8(s: &[u8], i: usize) -> u8 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u64(s: &[u64], i: usize) -> u64 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u128(s: &[u128], i: usize) -> u128 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_usize(s: &[usize], i: usize) -> usize {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_bool(s: &[bool], i: usize) -> bool {
-    s.get(i).copied().unwrap_or(false)
-}
-
-#[inline]
-fn set_at<T>(s: &mut [T], i: usize, v: T) {
-    if let Some(slot) = s.get_mut(i) {
-        *slot = v;
-    }
-}
-
-#[inline]
-fn has_flag(flags: &[u8], i: usize, bit: u8) -> bool {
-    (at_u8(flags, i) & bit) != 0
-}
-
-#[inline]
-fn set_flag(flags: &mut [u8], i: usize, bit: u8, val: bool) {
-    if let Some(slot) = flags.get_mut(i) {
-        if val {
-            *slot |= bit;
-        } else {
-            *slot &= !bit;
-        }
-    }
-}
-
 /// Counts material instructions (excluding `Param`/`Iconst`/`IconstWide`), estimates emitted
 /// post-isel code size in bytes (skipping zero-cost/folded/addressing/fallthrough ops and
 /// immediate shifts), and checks whether `block` contains any call instruction.
@@ -455,59 +397,6 @@ fn analyze_block_body(view: &View<'_>, block: usize) -> (u32, u32, bool) {
     }
     let est_code_bytes = est_code_insts.max(1).saturating_mul(4);
     (material, est_code_bytes, has_call)
-}
-
-/// Visits every valid in-bounds CFG successor block index of `block` in deterministic operand order.
-fn for_each_succ(view: &View<'_>, block: usize, mut f: impl FnMut(usize)) {
-    let blocks = view.blocks();
-    let term = view.terminator(Block(u32_of(block)));
-    let mut ops = view.operands(term);
-    let mut emit = |blk: Block| {
-        let t = to_idx(blk.0);
-        if t < blocks {
-            f(t);
-        }
-    };
-    match view.op(term) {
-        Op::Jump => emit(ops.target().block),
-        Op::Br => {
-            let _cond = ops.value();
-            emit(ops.target().block);
-            emit(ops.target().block);
-        }
-        Op::Switch => {
-            let scrut = ops.value();
-            emit(ops.target().block);
-            for (_, tgt) in ops.cases(scrut) {
-                emit(tgt.block);
-            }
-        }
-        Op::Invoke => {
-            let _callee = ops.reference();
-            let _sig = ops.sig();
-            emit(ops.block());
-            emit(ops.block());
-        }
-        Op::InvokeIndirect => {
-            let _callee = ops.value();
-            let _sig = ops.sig();
-            emit(ops.block());
-            emit(ops.block());
-        }
-        Op::AsmBr => {
-            let _asm = ops.asm();
-            emit(ops.block());
-            for &lbl in ops.blocks() {
-                emit(Block(lbl));
-            }
-        }
-        Op::Suspend => {
-            let _imm = ops.imm();
-            emit(ops.block());
-            emit(ops.block());
-        }
-        _ => {}
-    }
 }
 
 const CFG_REACHABLE: u8 = 1 << 0;

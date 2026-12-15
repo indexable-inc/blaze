@@ -18,14 +18,14 @@
 //! iterative walks (Rule 18), deterministic (Rule 25).
 
 use super::{
+    decode::{IntMode::Narrow, const_i64},
     bce_hoist::{AssumeRel, assumes_prove_ule},
     dce::NONE,
     value_info::ValueInfo,
-    to_idx, to_u32, trunc_u64,
+    at_u16, at_u32, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, IntCond, Op, Ty, View,
-    arith::{iconst_value, wide_value},
     func::{ParamFactsRec, RefId, RefKind, SigId, SlotId},
 };
 
@@ -41,48 +41,6 @@ const MAX_CONST_SPAN: i128 = 1i128 << 30;
 
 /// Maximum positive multiplier accepted on a symbolic `Soa` column stride (`1 GiB`).
 const MAX_SYM_COEFF: u64 = 1u64 << 30;
-
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn at_u16(s: &[u16], i: usize) -> u16 {
-    s.get(i).copied().unwrap_or(0)
-}
-
-#[inline]
-fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
-    let ty = Ty(view.tys.get(inst).copied()?);
-    if !ty.is_scalar() || !ty.is_int() || ty.bits(view.head.ptr_bits) > 64 {
-        return None;
-    }
-    let width = ty.bits(view.head.ptr_bits);
-    let v = match view.op(inst) {
-        Op::Iconst => iconst_value(view.data.get(inst).copied()?, width),
-        Op::IconstWide => {
-            let at = to_idx(view.data.get(inst).copied()?);
-            let end = at.checked_add(to_idx(ty.const_words()))?;
-            wide_value(view.extra.get(at..end)?, width)
-        }
-        _ => return None,
-    };
-    Some(trunc_u64(v))
-}
-
-#[inline]
-fn const_i64(view: &View<'_>, inst: usize) -> Option<i64> {
-    let ty = Ty(view.tys.get(inst).copied()?);
-    let raw = const_u64(view, inst)?;
-    let width = ty.bits(view.head.ptr_bits);
-    if width >= 64 {
-        Some(raw.cast_signed())
-    } else {
-        let shift = 64u32.saturating_sub(width);
-        Some((raw << shift).cast_signed() >> shift)
-    }
-}
 
 /// Canonical root memory object of a pointer SSA value (Rule 30, 74, 76).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -361,7 +319,7 @@ fn same_sym_var(view: &View<'_>, a: u32, b: u32) -> bool {
     if ua == ub {
         return true;
     }
-    match (const_u64(view, to_idx(a)), const_u64(view, to_idx(b))) {
+    match (Narrow.const_u64(view, to_idx(a)), Narrow.const_u64(view, to_idx(b))) {
         (Some(ca), Some(cb)) => ca == cb,
         _ => false,
     }
@@ -404,7 +362,7 @@ fn decompose_offset_term(view: &View<'_>, val: u32, depth: usize) -> Option<Offs
         Op::Shl => {
             let at = to_idx(at_u32(view.data, vi));
             let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            let Some(k) = const_u64(view, to_idx(rhs)).filter(|&k| k < 31) else {
+            let Some(k) = Narrow.const_u64(view, to_idx(rhs)).filter(|&k| k < 31) else {
                 return Some(OffsetTerm {
                     const_off: 0,
                     sym_var: Some(val),
@@ -433,11 +391,11 @@ fn decompose_offset_term(view: &View<'_>, val: u32, depth: usize) -> Option<Offs
             let at = to_idx(at_u32(view.data, vi));
             let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
             let (base_v, mult) = if let Some(c) =
-                const_u64(view, to_idx(rhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
+                Narrow.const_u64(view, to_idx(rhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
             {
                 (lhs, c)
             } else if let Some(c) =
-                const_u64(view, to_idx(lhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
+                Narrow.const_u64(view, to_idx(lhs)).filter(|&c| c > 0 && c <= MAX_SYM_COEFF)
             {
                 (rhs, c)
             } else {
@@ -654,7 +612,7 @@ fn proves_ule(view: &View<'_>, assumes: &[AssumeRel], lhs: u32, rhs: u32) -> boo
     if same_sym_var(view, lhs, rhs) {
         return true;
     }
-    if let (Some(cl), Some(cr)) = (const_u64(view, to_idx(lhs)), const_u64(view, to_idx(rhs))) {
+    if let (Some(cl), Some(cr)) = (Narrow.const_u64(view, to_idx(lhs)), Narrow.const_u64(view, to_idx(rhs))) {
         return cl <= cr;
     }
     if assumes_prove_ule_direct(view, assumes, lhs, rhs) {
@@ -732,7 +690,7 @@ fn proven_u64_upper_bound(
     if vi >= view.len() {
         return None;
     }
-    let mut best: Option<u64> = const_u64(view, vi);
+    let mut best: Option<u64> = Narrow.const_u64(view, vi);
     let mut tighten = |cand: u64| {
         best = Some(match best {
             Some(prev) => prev.min(cand),
@@ -762,7 +720,7 @@ fn proven_u64_upper_bound(
 
     for &f in assumes {
         if same_sym_var(view, f.a, val) {
-            if let Some(c) = const_u64(view, to_idx(f.b)) {
+            if let Some(c) = Narrow.const_u64(view, to_idx(f.b)) {
                 match f.cond {
                     IntCond::Ule | IntCond::Eq => tighten(c),
                     IntCond::Ult if c > 0 => tighten(c - 1),
@@ -776,7 +734,7 @@ fn proven_u64_upper_bound(
                 }
             }
         } else if same_sym_var(view, f.b, val) {
-            if let Some(c) = const_u64(view, to_idx(f.a)) {
+            if let Some(c) = Narrow.const_u64(view, to_idx(f.a)) {
                 match f.cond {
                     IntCond::Uge | IntCond::Eq => tighten(c),
                     IntCond::Ugt if c > 0 => tighten(c - 1),
@@ -875,7 +833,7 @@ pub fn provably_noalias_loop_accesses_with_escape(
         };
         let lo_i = if extent.iv_init == NONE {
             0u64
-        } else if let Some(c) = const_u64(view, to_idx(extent.iv_init)) {
+        } else if let Some(c) = Narrow.const_u64(view, to_idx(extent.iv_init)) {
             if extent.is_signed && c.cast_signed() < 0 {
                 return false;
             }
@@ -916,7 +874,7 @@ pub fn provably_noalias_loop_accesses_with_escape(
         };
         let lo_i = if extent.iv_init == NONE {
             0u64
-        } else if let Some(c) = const_u64(view, to_idx(extent.iv_init)) {
+        } else if let Some(c) = Narrow.const_u64(view, to_idx(extent.iv_init)) {
             c
         } else {
             0u64

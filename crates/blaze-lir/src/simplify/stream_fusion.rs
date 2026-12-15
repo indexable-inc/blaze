@@ -32,6 +32,7 @@ use super::{
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, copy_remapped_with_fixups,
         dead, each, filled, for_each_use, push_emit_val,
+        push_inst_at,
     },
     propagate,
     at, set_at, to_idx, to_u32,
@@ -39,7 +40,6 @@ use super::{
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
-    op::{Field, Layout},
     verify,
 };
 
@@ -264,26 +264,8 @@ enum TagRewrite {
     FlipBr { inner: u32 },
 }
 
-fn push_inst<A: Allocator>(
-    func: &mut Func<A>,
-    op: Op,
-    flags: Flags,
-    ty: Ty,
-    data: u32,
-    loc: u32,
-) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.0);
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(0);
-    func.locs.push(loc);
-    idx
-}
-
 fn push_zero_const<A: Allocator>(func: &mut Func<A>, ty: Ty, loc: u32) -> u32 {
-    push_inst(func, Op::Iconst, Flags::NONE, ty, 0, loc)
+    push_inst_at(func, Op::Iconst, Flags::NONE, ty, 0, 0, loc)
 }
 
 /// Resolves which `(target_blk, args_start, argc)` a `Switch` instruction jumps to for `val`.
@@ -456,7 +438,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
                     set_at(&mut val_map, inst, mapped);
                 }
                 TagRewrite::ConstBool(val) => {
-                    let c = push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I1, u32::from(val), loc);
+                    let c = push_inst_at(&mut func, Op::Iconst, Flags::NONE, Ty::I1, u32::from(val), 0, loc);
                     set_at(&mut val_map, inst, c);
                 }
                 TagRewrite::Alias(orig_cond) => {
@@ -467,20 +449,20 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
                     if mapped_c != NONE {
                         set_at(&mut val_map, inst, mapped_c);
                     } else {
-                        let k0 = push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I1, 0, loc);
+                        let k0 = push_inst_at(&mut func, Op::Iconst, Flags::NONE, Ty::I1, 0, 0, loc);
                         let x_at = to_u32(func.extra.len());
                         push_emit_val(&mut func, EmitVal::resolve(&val_map, orig_cond), &mut fixups);
                         func.extra.push(k0);
-                        let id = push_inst(&mut func, Op::Xor, Flags::NONE, Ty::I1, x_at, loc);
+                        let id = push_inst_at(&mut func, Op::Xor, Flags::NONE, Ty::I1, x_at, 0, loc);
                         set_at(&mut val_map, inst, id);
                     }
                 }
                 TagRewrite::Invert(orig_cond) => {
-                    let k1 = push_inst(&mut func, Op::Iconst, Flags::NONE, Ty::I1, 1, loc);
+                    let k1 = push_inst_at(&mut func, Op::Iconst, Flags::NONE, Ty::I1, 1, 0, loc);
                     let x_at = to_u32(func.extra.len());
                     push_emit_val(&mut func, EmitVal::resolve(&val_map, orig_cond), &mut fixups);
                     func.extra.push(k1);
-                    let inv = push_inst(&mut func, Op::Xor, Flags::NONE, Ty::I1, x_at, loc);
+                    let inv = push_inst_at(&mut func, Op::Xor, Flags::NONE, Ty::I1, x_at, 0, loc);
                     set_at(&mut val_map, inst, inv);
                 }
                 TagRewrite::SwitchToBr {
@@ -506,7 +488,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
                         let old_a = at(view.extra, f_args_start + k);
                         push_emit_val(&mut func, EmitVal::resolve(&val_map, old_a), &mut fixups);
                     }
-                    let br = push_inst(&mut func, Op::Br, Flags::NONE, Ty::NONE, br_at, loc);
+                    let br = push_inst_at(&mut func, Op::Br, Flags::NONE, Ty::NONE, br_at, 0, loc);
                     set_at(&mut val_map, inst, br);
                 }
                 TagRewrite::FlipBr { inner } => {
@@ -535,7 +517,7 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
                         push_emit_val(&mut func, EmitVal::resolve(&val_map, old_a), &mut fixups);
                     }
                     let fl = flip_br_flags(Flags(at(view.flags, inst)));
-                    let br = push_inst(&mut func, Op::Br, fl, Ty::NONE, br_at, loc);
+                    let br = push_inst_at(&mut func, Op::Br, fl, Ty::NONE, br_at, 0, loc);
                     set_at(&mut val_map, inst, br);
                 }
             }
@@ -858,7 +840,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         if b32 != dp.br_blk {
             if b32 == dp.hoist_then || b32 == dp.hoist_else {
                 // Dead arm: emit single `Unreachable` placeholder (`dead()` deletes this block).
-                push_inst(&mut func, Op::Unreachable, Flags::NONE, Ty::NONE, 0, 0);
+                push_inst_at(&mut func, Op::Unreachable, Flags::NONE, Ty::NONE, 0, 0, 0);
                 continue;
             }
             for inst in range {
@@ -915,11 +897,11 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 push_emit_val(&mut func, pred_emit, &mut fixups);
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, delta), &mut fixups);
                 func.extra.push(z);
-                let masked = push_inst(&mut func, Op::Select, Flags::NONE, acc_ty, sel_at, loc);
+                let masked = push_inst_at(&mut func, Op::Select, Flags::NONE, acc_ty, sel_at, 0, loc);
                 let bin_at = to_u32(func.extra.len());
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, fv), &mut fixups);
                 func.extra.push(masked);
-                let combined = push_inst(&mut func, acc_op, Flags::NONE, acc_ty, bin_at, loc);
+                let combined = push_inst_at(&mut func, acc_op, Flags::NONE, acc_ty, bin_at, 0, loc);
                 with alloc = wave_alloc { merged_args.push(EmitVal::New(combined)) };
             } else if let Some((acc_op, delta, acc_ty)) = match_masked_accum(&view, fv, tv) {
                 let z = push_zero_const(&mut func, acc_ty, loc);
@@ -927,11 +909,11 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 push_emit_val(&mut func, pred_emit, &mut fixups);
                 func.extra.push(z);
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, delta), &mut fixups);
-                let masked = push_inst(&mut func, Op::Select, Flags::NONE, acc_ty, sel_at, loc);
+                let masked = push_inst_at(&mut func, Op::Select, Flags::NONE, acc_ty, sel_at, 0, loc);
                 let bin_at = to_u32(func.extra.len());
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, tv), &mut fixups);
                 func.extra.push(masked);
-                let combined = push_inst(&mut func, acc_op, Flags::NONE, acc_ty, bin_at, loc);
+                let combined = push_inst_at(&mut func, acc_op, Flags::NONE, acc_ty, bin_at, 0, loc);
                 with alloc = wave_alloc { merged_args.push(EmitVal::New(combined)) };
             } else {
                 let ty = Ty(at(view.tys, to_idx(tv)));
@@ -939,7 +921,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 push_emit_val(&mut func, pred_emit, &mut fixups);
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, tv), &mut fixups);
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, fv), &mut fixups);
-                let sel = push_inst(&mut func, Op::Select, Flags::NONE, ty, sel_at, loc);
+                let sel = push_inst_at(&mut func, Op::Select, Flags::NONE, ty, sel_at, 0, loc);
                 with alloc = wave_alloc { merged_args.push(EmitVal::New(sel)) };
             }
         }
@@ -951,7 +933,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         for &arg in merged_args.iter() {
             push_emit_val(&mut func, arg, &mut fixups);
         }
-        let j = push_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, j_at, loc);
+        let j = push_inst_at(&mut func, Op::Jump, Flags::NONE, Ty::NONE, j_at, 0, loc);
         set_at(&mut val_map, term, j);
     }
 

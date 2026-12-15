@@ -115,107 +115,38 @@ pub(crate) fn is_vec_mask_ty(ty: Ty) -> Option<u32> {
 
 /// Visits every value operand read by `inst` (including block-edge arguments).
 pub(crate) fn for_each_use(view: &View<'_>, inst: usize, mut f: impl FnMut(u32)) {
-    use blaze_lir::op::{Field, Layout};
-    let op = view.op(inst);
-    match op.info().layout {
+    use blaze_lir::op::{Field, Layout, Word as Operand, walk};
+    match view.op(inst).info().layout {
         Layout::None => {}
-        Layout::Data(Field::Value) => {
-            if let Some(&v) = view.data.get(inst) {
-                f(v);
+        Layout::Data(field) => {
+            if field == Field::Value && let Some(&value) = view.data.get(inst) {
+                f(value);
             }
         }
-        Layout::Data(_) => {}
         Layout::Extra(fields) => {
-            let words = view.extra;
-            let Some(&data_at) = view.data.get(inst) else {
+            let (Some(&start), Some(&ty)) = (view.data.get(inst), view.tys.get(inst)) else {
                 return;
             };
-            let mut at = idx(data_at);
-            let mut scrutinee = None;
-            for &field in fields {
-                match field {
-                    Field::Value => {
-                        let Some(&w) = words.get(at) else {
-                            return;
-                        };
-                        scrutinee = Some(w);
-                        f(w);
-                        at += 1;
-                    }
-                    Field::Block
-                    | Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => at += 1,
-                    Field::Target => {
-                        let Some(&n_raw) = words.get(at + 1) else {
-                            return;
-                        };
-                        let n = idx(n_raw);
-                        if let Some(args) = words.get(at + 2..at + 2 + n) {
-                            for &v in args {
-                                f(v);
-                            }
-                        }
-                        at += 2 + n;
-                    }
-                    Field::Values => {
-                        let Some(&n_raw) = words.get(at) else {
-                            return;
-                        };
-                        let n = idx(n_raw);
-                        if let Some(vals) = words.get(at + 1..at + 1 + n) {
-                            for &v in vals {
-                                f(v);
-                            }
-                        }
-                        at += 1 + n;
-                    }
-                    Field::Blocks | Field::Mask => {
-                        let Some(&n_raw) = words.get(at) else {
-                            return;
-                        };
-                        let n = idx(n_raw);
-                        at += 1 + n;
-                    }
-                    Field::Const => {
-                        let Some(&ty_raw) = view.tys.get(inst) else {
-                            return;
-                        };
-                        at += idx(Ty(ty_raw).const_words());
-                    }
-                    Field::Cases => {
-                        let width = scrutinee
-                            .and_then(|it: u32| view.tys.get(idx(it)).copied())
-                            .map_or(0, |ty_raw| idx(Ty(ty_raw).const_words()));
-                        let Some(&n_raw) = words.get(at) else {
-                            return;
-                        };
-                        let n = idx(n_raw);
-                        at += 1;
-                        for _ in 0..n {
-                            at += width;
-                            let Some(&argc_raw) = words.get(at + 1) else {
-                                return;
-                            };
-                            let argc = idx(argc_raw);
-                            if let Some(args) = words.get(at + 2..at + 2 + argc) {
-                                for &v in args {
-                                    f(v);
-                                }
-                            }
-                            at += 2 + argc;
-                        }
-                    }
+            let Some(words) = view.extra.get(idx(start)..) else {
+                return;
+            };
+            // Selection uses verified LIR. Like cfg::for_each_succ, stop at a malformed
+            // operand if given a truncated view. The visitor itself never fails.
+            let _ = walk::<()>(words, fields, Ty(ty), view.tys, &mut |word| {
+                if let Operand::Value(value) = word {
+                    f(value);
                 }
-            }
+                Ok(())
+            });
         }
+    }
+}
+
+/// Adapts LIR successor IDs to the selector and layout's slice indices.
+#[inline]
+pub(super) fn for_each_succ(view: &View<'_>, block: usize, mut f: impl FnMut(usize)) {
+    if let Ok(src) = u32::try_from(block) {
+        blaze_lir::cfg::for_each_succ(view, src, |dst| f(idx(dst)));
     }
 }
 
@@ -271,6 +202,14 @@ pub(crate) fn for_each_edge(view: &View<'_>, inst: usize, mut f: impl FnMut(u32,
                     return;
                 };
                 let n = idx(n_raw);
+                if field == Field::Blocks {
+                    let Some(labels) = words.get(at + 1..at + 1 + n) else {
+                        return;
+                    };
+                    for &label in labels {
+                        f(label, 0, 0);
+                    }
+                }
                 at += 1 + n;
             }
             Field::Const => {
@@ -355,89 +294,44 @@ fn resolve_outside_emitted<'a>(
     }
 }
 
-/// Places a `Data` row (and any transitively referenced `Data` rows) into `out.relro`, recording
-/// internal `Word` relocations (`Static`/`Vtable`/`Func`/`Data`) and `PositionRow` source-position slots.
-pub(super) fn place_data_row<'a>(
-    root_row: u32,
-    view: &View<'_>,
-    names: &dyn Names,
-    data_relro_off: &mut [Option<u32>],
-    out: &mut Emitted<'a>,
-    inst: usize,
-    alloc: Alloc<'a>,
-) -> Result<u32, TierError> {
-    const TIER: TierName = TierName::Optimizer;
-    let u32_of = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-    let to_idx = |v: u32| usize::try_from(v).unwrap_or(0);
+/// Emitted records append targets directly. Both selectors intern them, but the direct
+/// sink preserves the builder's packed bytes, including empty rows and slot contents.
+pub(super) enum DataOutput<'b, 'a> {
+    Emitted(&'b mut Emitted<'a>),
+    Selected(&'b mut super::misel::RelroData<'a>, &'b mut super::misel::TargetTable<'a>),
+    Direct(&'b mut super::misel::RelroData<'a>, &'b mut super::misel::TargetTable<'a>),
+}
 
-    if let Some(off) = data_relro_off.get(to_idx(root_row)).copied().flatten() {
-        return Ok(off);
-    }
-    let mut queue: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut pending_data_words: Vec<(u32, u32, i64), Alloc<'a>> = Vec::new_in(alloc);
-    queue.push(root_row);
-    let mut q_idx = 0usize;
-    while let Some(&row) = queue.get(q_idx) {
-        q_idx += 1;
-        if data_relro_off.get(to_idx(row)).copied().flatten().is_some() {
-            continue;
-        }
-        let Some(&data) = view.datas.get(to_idx(row)) else {
-            return Err(TierError::Refused {
-                tier: TIER,
-                inst: Some(u32_of(inst)),
-                what: "missing data row",
-            });
+impl DataOutput<'_, '_> {
+    fn place_positions(
+        &mut self,
+        tables: &blaze_lir::LirTablesView<'_>,
+        row: DataId,
+        start: u32,
+    ) -> Result<(), DataError> {
+        let (bytes, positions, direct) = match self {
+            Self::Emitted(o) => (&mut o.relro, &mut o.position_slots, false),
+            Self::Selected(o, _) => (&mut o.relro, &mut o.position_slots, false),
+            Self::Direct(o, _) => (&mut o.relro, &mut o.position_slots, true),
         };
-        if data.align > u32::from(MOST_PART_ALIGN) {
-            return Err(TierError::Refused {
-                tier: TIER,
-                inst: Some(u32_of(inst)),
-                what: "data align > 4 KiB",
-            });
-        }
-        let align_pow = u8::try_from(data.align).unwrap_or(0);
-        let align = 8usize.max(1usize << u32::from(align_pow));
-        out.relro_align = out.relro_align.max(align_pow);
-        while out.relro.len() % align != 0 {
-            out.relro.push(0);
-        }
-        let start = u32_of(out.relro.len());
-        let bytes = view.data_bytes_of(DataId(row));
-        if bytes.is_empty() {
-            out.relro.extend_from_slice(&[0; 8]);
-        } else {
-            out.relro.extend_from_slice(bytes);
-        }
-        if let Some(slot) = data_relro_off.get_mut(to_idx(row)) {
-            *slot = Some(start);
-        }
-
-        for p in view.data_positions_of(DataId(row)) {
+        for p in tables.data_positions_of(row) {
             let field = match blaze_lir::PositionField::from_word(p.field) {
                 Some(blaze_lir::PositionField::Line) => PositionField::Line,
                 Some(blaze_lir::PositionField::Col) => PositionField::Col,
-                None => {
-                    return Err(TierError::Refused {
-                        tier: TIER,
-                        inst: Some(u32_of(inst)),
-                        what: "unknown data position field",
-                    });
-                }
+                None if direct => continue,
+                None => return Err(DataError::Unsupported("unknown data position field")),
             };
-            let at = start + p.offset;
-            let slot_end = to_idx(at).checked_add(4).unwrap_or(usize::MAX);
-            if slot_end > out.relro.len() {
-                return Err(TierError::Refused {
-                    tier: TIER,
-                    inst: Some(u32_of(inst)),
-                    what: "data position past row end",
-                });
-            }
-            if let Some(slot) = out.relro.get_mut(to_idx(at)..slot_end) {
+            let at = if direct {
+                start.saturating_add(p.offset)
+            } else {
+                let at = start.checked_add(p.offset).ok_or_else(|| data_too_large("relro position offset"))?;
+                let begin = usize::try_from(at).map_err(|_| data_too_large("relro position offset"))?;
+                let slot = bytes.get_mut(begin..begin.saturating_add(4))
+                    .ok_or(DataError::Unsupported("data position past row end"))?;
                 slot.fill(0);
-            }
-            out.position_slots.push(PositionRow {
+                at
+            };
+            positions.push(PositionRow {
                 part: PositionPart::Relro,
                 at,
                 item: p.item_key(),
@@ -445,83 +339,177 @@ pub(super) fn place_data_row<'a>(
                 field,
             });
         }
+        Ok(())
+    }
 
-        for r in view.data_relocs_of(DataId(row)) {
-            if r.offset % 8 != 0 || u64::from(r.offset) + 8 > u64::from(data.bytes_len) {
-                return Err(TierError::Refused {
-                    tier: TIER,
-                    inst: Some(u32_of(inst)),
-                    what: "invalid data reloc offset",
-                });
-            }
-            let word = start + r.offset;
-            if let Some(slot) = out.relro.get_mut(to_idx(word)..to_idx(word) + 8) {
-                slot.fill(0);
-            }
-            let target_ref = view.reference(RefId(r.target));
-            match RefKind::from_word(target_ref.kind) {
-                Some(RefKind::Static) => {
-                    let t = resolve_outside_emitted(
-                        names,
-                        Outside::Static(target_ref.place),
-                        Space::Static,
-                        true,
-                        out,
-                        inst,
-                    )?;
-                    out.words.push(Word { at: word, target: t, addend: r.addend });
-                }
-                Some(RefKind::Vtable) => {
-                    let t = resolve_outside_emitted(
-                        names,
-                        Outside::Vtable(target_ref.place),
-                        Space::Vtable,
-                        false,
-                        out,
-                        inst,
-                    )?;
-                    out.words.push(Word { at: word, target: t, addend: r.addend });
-                }
-                Some(RefKind::Func) => {
-                    let t = resolve_outside_emitted(
-                        names,
-                        Outside::Func(target_ref.place),
-                        Space::Func,
-                        true,
-                        out,
-                        inst,
-                    )?;
-                    out.words.push(Word { at: word, target: t, addend: r.addend });
-                }
-                Some(RefKind::Data) => {
-                    if data_relro_off.get(to_idx(target_ref.place)).copied().flatten().is_none() {
-                        queue.push(target_ref.place);
-                    }
-                    pending_data_words.push((word, target_ref.place, r.addend));
-                }
-                Some(RefKind::Tls) | None => {
-                    return Err(TierError::Refused {
-                        tier: TIER,
-                        inst: Some(u32_of(inst)),
-                        what: "tls reloc in data",
-                    });
-                }
-            }
+    fn push_word(&mut self, word: Word) {
+        match self {
+            Self::Emitted(out) => out.words.push(word),
+            Self::Selected(out, _) | Self::Direct(out, _) => out.words.push(word),
         }
     }
-    for &(word, target_row, addend) in pending_data_words.iter() {
-        let off = data_relro_off.get(to_idx(target_row)).copied().flatten().ok_or(
-            TierError::Refused {
-                tier: TIER,
-                inst: Some(u32_of(inst)),
-                what: "missing data relro offset",
+}
+
+/// Keep a malformed input distinct from a target-resolution failure, even when the
+/// latter is itself a tier refusal (for example a C name for a vtable).
+pub(super) enum DataError {
+    Unsupported(&'static str),
+    Tier(TierError),
+}
+
+fn data_too_large(what: &'static str) -> DataError {
+    DataError::Tier(TierError::TooLarge { tier: TierName::Optimizer, what })
+}
+
+impl DataError {
+    pub(super) fn into_tier(self, inst: usize) -> TierError {
+        match self {
+            Self::Unsupported(what) => TierError::Refused {
+                tier: TierName::Optimizer,
+                inst: u32::try_from(inst).ok(),
+                what,
             },
-        )?;
-        out.words.push(Word { at: word, target: OWN_RELRO, addend: i64::from(off) + addend });
+            Self::Tier(err) => err,
+        }
     }
-    data_relro_off.get(to_idx(root_row)).copied().flatten().ok_or(TierError::Refused {
-        tier: TIER,
-        inst: Some(u32_of(inst)),
-        what: "missing root data relro offset",
-    })
+}
+
+pub(super) fn place_data_row<'a>(
+    root_row: u32,
+    view: &View<'_>,
+    names: &dyn Names,
+    offsets: &mut [Option<u32>],
+    out: &mut Emitted<'a>,
+    inst: usize,
+    alloc: Alloc<'a>,
+) -> Result<u32, TierError> {
+    place_data_rows(root_row, &view.tables(), names, offsets, DataOutput::Emitted(out), inst, alloc)
+        .map_err(|err| err.into_tier(inst))
+}
+
+/// Publish each row's offset before queuing its outgoing edges so cycles terminate.
+/// Internal pointer words follow all outside words, in discovery order.
+pub(super) fn place_data_rows<'a>(
+    root: u32,
+    tables: &blaze_lir::LirTablesView<'_>,
+    names: &dyn Names,
+    offsets: &mut [Option<u32>],
+    mut out: DataOutput<'_, 'a>,
+    inst: usize,
+    alloc: Alloc<'a>,
+) -> Result<u32, DataError> {
+    use DataError::{Tier, Unsupported};
+    use DataOutput::{Direct, Emitted, Selected};
+
+    let direct = matches!(&out, Direct(..));
+    let root = DataId(root);
+    if let Some(off) = offsets.get(root.index()).copied().flatten() {
+        return Ok(off);
+    }
+    let mut queue: Vec<DataId, Alloc<'a>> = Vec::new_in(alloc);
+    let mut pending: Vec<(u32, DataId, i64), Alloc<'a>> = Vec::new_in(alloc);
+    queue.push(root);
+    let mut cursor = 0usize;
+    while let Some(&row) = queue.get(cursor) {
+        cursor += 1;
+        let data = tables.datas.get(row.index()).ok_or(Unsupported("missing data row"))?;
+        let slot = offsets.get_mut(row.index()).ok_or(Unsupported("missing data relro offset"))?;
+        if slot.is_some() {
+            continue;
+        }
+        let Some(pow) = u8::try_from(data.align).ok().filter(|&a| a <= MOST_PART_ALIGN) else {
+            return Err(Unsupported("data align > 4 KiB"));
+        };
+        let (bytes, align_pow) = match &mut out {
+            Emitted(o) => (&mut o.relro, &mut o.relro_align),
+            Selected(o, _) | Direct(o, _) => (&mut o.relro, &mut o.relro_align),
+        };
+        let align = 1u32 << u32::from(pow);
+        let align = if direct { align } else { align.max(8) };
+        let relocs = tables.data_relocs_of(row);
+        let size_error = if direct { "relro" } else { "relro bytes" };
+        let cur = u32::try_from(bytes.len()).map_err(|_| data_too_large(size_error))?;
+        let mut start = super::misel::align_up_u32(cur, align).ok_or_else(|| data_too_large(size_error))?;
+        // Word.at must be 8-aligned. A packed row can put the first pointer
+        // at a nonzero byte offset, so align the pointer, preserving row alignment.
+        if direct && let Some(first) = relocs.first() {
+            let at = start.checked_add(first.offset).ok_or_else(|| data_too_large("relro word offset"))?;
+            let padding = (8 - at % 8) % 8;
+            if padding % align != 0 {
+                return Err(Unsupported("invalid data reloc offset"));
+            }
+            start = start.checked_add(padding).ok_or_else(|| data_too_large(size_error))?;
+        }
+        for _ in cur..start {
+            bytes.push(0);
+        }
+        *align_pow = (*align_pow).max(pow);
+        let payload = tables.data_bytes_of(row);
+        if !direct && payload.is_empty() {
+            bytes.extend_from_slice(&[0; 8]);
+        } else {
+            bytes.extend_from_slice(payload);
+        }
+        *slot = Some(start);
+
+        if !direct {
+            out.place_positions(tables, row, start)?;
+        }
+        for r in relocs {
+            let at = start.checked_add(r.offset).ok_or_else(|| data_too_large("relro word offset"))?;
+            if at % 8 != 0 || u64::from(r.offset) + 8 > u64::from(data.bytes_len) {
+                return Err(Unsupported("invalid data reloc offset"));
+            }
+            if !direct {
+                let begin = usize::try_from(at).map_err(|_| data_too_large("relro word offset"))?;
+                let bytes = match &mut out {
+                    Emitted(o) => &mut o.relro,
+                    Selected(o, _) | Direct(o, _) => &mut o.relro,
+                };
+                let slot = bytes.get_mut(begin..begin.saturating_add(8))
+                    .ok_or(Unsupported("invalid data reloc offset"))?;
+                slot.fill(0);
+            }
+            let target = tables.refs.get(RefId(r.target).index())
+                .ok_or(Unsupported("data reloc target out of bounds"))?;
+            let place = target.place;
+            let (of, space, allow_c) = match RefKind::from_word(target.kind) {
+                Some(RefKind::Static) => (Outside::Static(place), Space::Static, true),
+                Some(RefKind::Vtable) => (Outside::Vtable(place), Space::Vtable, false),
+                Some(RefKind::Func) => (Outside::Func(place), Space::Func, true),
+                Some(RefKind::Data) => {
+                    let next = DataId(place);
+                    if offsets.get(next.index()).copied().flatten().is_none() {
+                        queue.push(next);
+                    }
+                    pending.push((at, next, r.addend));
+                    continue;
+                }
+                Some(RefKind::Tls) | None => {
+                    let what = if direct { "unsupported reloc in data row" } else { "tls reloc in data" };
+                    return Err(Unsupported(what));
+                }
+            };
+            let target = match &mut out {
+                Emitted(o) => resolve_outside_emitted(names, of, space, allow_c, o, inst),
+                Selected(_, targets) | Direct(_, targets) => {
+                    targets.intern_outside(of, space, allow_c, names, inst)
+                }
+            }.map_err(Tier)?;
+            out.push_word(Word { at, target, addend: r.addend });
+        }
+        if direct {
+            out.place_positions(tables, row, start)?;
+        }
+    }
+    for &(at, row, addend) in pending.iter() {
+        let off = offsets.get(row.index()).copied().flatten()
+            .ok_or(Unsupported("missing data relro offset"))?;
+        // Match the record placer's wrapping address arithmetic in every tier.
+        let addend = i64::from(off).wrapping_add(addend);
+        out.push_word(Word { at, target: OWN_RELRO, addend });
+    }
+    offsets.get(root.index()).copied().flatten().ok_or(Unsupported(
+        if direct { "data placement failed" } else { "missing root data relro offset" },
+    ))
 }

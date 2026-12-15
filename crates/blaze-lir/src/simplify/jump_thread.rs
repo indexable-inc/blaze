@@ -35,13 +35,13 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Edit, Edge, Item, NONE, coalesce_cfg, dead, each, filled, for_each_use, reachable, rebuild},
+    dce::{Edit, Edge, Item, NONE, coalesce_cfg, dead, each, filled, for_each_use, owners, reachable, rebuild},
     set_at, to_idx, to_u32,
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     arith::{binary, compare, convert, iconst_value, mask, unary, wide_value},
-    cfg::CfgAnalysis,
+    cfg::{CfgAnalysis, build_csr},
     func::{MemAttrsRec, ParamFactsRec, SigId},
     op::{Field, Layout},
     verify,
@@ -138,16 +138,7 @@ struct Cfg<A: Allocator> {
 impl<A: Allocator + Copy> Cfg<A> {
     fn build(view: &View<'_>, alloc: A) -> Result<Self, SimplifyError> {
         let blocks = view.blocks();
-        let len = view.len();
-
-        let mut owner = filled(len, NONE, &alloc);
-        for b in 0..blocks {
-            let b_u32 = to_u32(b);
-            for inst in view.block(Block(b_u32)) {
-                set_at(&mut owner, inst, b_u32);
-            }
-        }
-
+        let owner = owners(view, &alloc);
         let inner = CfgAnalysis::build(view, alloc);
         if !inner.dom_settled {
             return Err(SimplifyError::Refused {
@@ -180,45 +171,18 @@ impl<A: Allocator + Copy> Cfg<A> {
             set_at(&mut unique_pred, b, val);
         }
 
-        let mut in_counts = filled(blocks + 1, 0u32, &alloc);
-        for &b in inner.rpo.iter() {
-            let term = view.terminator(Block(b));
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item
-                    && edge.args.is_some()
-                {
-                    if let Some(c) = in_counts.get_mut(to_idx(edge.block) + 1) {
-                        *c += 1;
+        let mut in_start = filled(blocks + 1, 0u32, &alloc);
+        let mut in_edges = Vec::new_in(alloc);
+        let dummy = InEdge { pred: 0, ordinal: NONE, args_start: 0, args_len: 0 };
+        build_csr(&mut in_start, &mut in_edges, |v, n| v.resize(n, dummy), |emit| {
+            for &pred in &inner.rpo {
+                each(view, view.terminator(Block(pred)), |item| {
+                    if let Item::Edge(Edge { block, args: Some((args_start, args_len)), ordinal }) = item {
+                        emit(to_idx(block), InEdge { pred, ordinal, args_start, args_len });
                     }
-                }
-            });
-        }
-
-        // Build plain incoming edge CSR.
-        for b in 0..blocks {
-            let prev = at(&in_counts, b, 0);
-            if let Some(cur) = in_counts.get_mut(b + 1) {
-                *cur += prev;
+                });
             }
-        }
-        let in_start = in_counts;
-        let total_in = to_idx(at(&in_start, blocks, 0));
-        let mut in_fill = filled(blocks, 0u32, &alloc);
-        let dummy_edge = InEdge { pred: 0, ordinal: NONE, args_start: 0, args_len: 0 };
-        let mut in_edges = filled(total_in, dummy_edge, &alloc);
-        for &b in inner.rpo.iter() {
-            let term = view.terminator(Block(b));
-            each(view, term, |item| {
-                if let Item::Edge(Edge { block: target, args: Some((args_start, args_len)), ordinal }) = item {
-                    let to = to_idx(target);
-                    let pos = to_idx(at(&in_start, to, 0)) + to_idx(at(&in_fill, to, 0));
-                    set_at(&mut in_edges, pos, InEdge { pred: b, ordinal, args_start, args_len });
-                    if let Some(f) = in_fill.get_mut(to) {
-                        *f += 1;
-                    }
-                }
-            });
-        }
+        });
 
         Ok(Self { inner, plain_only, unique_pred, in_start, in_edges, owner })
     }
@@ -403,22 +367,6 @@ fn eval_int_convert(op: Op, from_ty: Ty, to_ty: Ty, ptr_bits: u32, src: EvalVal)
     }
 }
 
-#[inline]
-fn invert_cond(cond: IntCond) -> IntCond {
-    match cond {
-        IntCond::Eq => IntCond::Ne,
-        IntCond::Ne => IntCond::Eq,
-        IntCond::Ult => IntCond::Uge,
-        IntCond::Uge => IntCond::Ult,
-        IntCond::Ule => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ule,
-        IntCond::Slt => IntCond::Sge,
-        IntCond::Sge => IntCond::Slt,
-        IntCond::Sle => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Sle,
-    }
-}
-
 /// If `cond_inst` being `when_true` proves that scalar integer `var` equals a single constant `c`,
 /// returns `Some(c)`. Used to recognize two-valued niche selects such as
 /// `select (icmp ule addr, 0), addr, 1` -> `{0, 1}`.
@@ -445,7 +393,7 @@ fn cond_implies_eq(view: &View<'_>, mut cond_inst: usize, mut when_true: bool, v
                 if !op_ty.is_scalar() || !op_ty.is_int() {
                     return None;
                 }
-                let eff = if when_true { raw_cond } else { invert_cond(raw_cond) };
+                let eff = if when_true { raw_cond } else { raw_cond.invert() };
                 return match eff {
                     IntCond::Eq => {
                         if lhs == var {
@@ -676,7 +624,7 @@ fn derive_edge_facts(
                     let raw_cond = o.int_cond();
                     let lhs = o.value().0;
                     let rhs = o.value().0;
-                    let eff = if taken_true { raw_cond } else { invert_cond(raw_cond) };
+                    let eff = if taken_true { raw_cond } else { raw_cond.invert() };
                     let op_ty = Ty(at(view.tys, to_idx(lhs), 0));
                     let lval = at(global_vals, to_idx(lhs), EvalVal::Unknown);
                     let rval = at(global_vals, to_idx(rhs), EvalVal::Unknown);
@@ -1300,7 +1248,7 @@ fn match_ptr_end_guard(
     } else {
         return None;
     };
-    let eff = if taken_true { raw_cond } else { invert_cond(raw_cond) };
+    let eff = if taken_true { raw_cond } else { raw_cond.invert() };
     match (eff, p_on_left) {
         (IntCond::Ne, _) => Some(PtrEndGuard { end_v, is_ult: false }),
         (IntCond::Ult, true) | (IntCond::Ugt, false) => Some(PtrEndGuard { end_v, is_ult: true }),
@@ -1351,7 +1299,7 @@ fn match_nonzero_len_guard(
     if !cmp_ty.is_scalar() || !cmp_ty.is_int() {
         return false;
     }
-    let eff = if taken_true { raw_cond } else { invert_cond(raw_cond) };
+    let eff = if taken_true { raw_cond } else { raw_cond.invert() };
     let nonzero_var = match eff {
         IntCond::Ne => {
             if unsigned_const(view, to_idx(rhs)) == Some(0) {
@@ -2421,7 +2369,7 @@ fn rewrite_two_valued_switches<A: Allocator + Copy>(
         });
     }
     if cfg!(debug_assertions) {
-        crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+        verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     }
     Ok(func)
 }
@@ -2673,44 +2621,21 @@ impl<A: Allocator + Copy> PostCfg<A> {
         }
 
         // Tagged reachable incoming edge CSR on `Q` (preserving parallel threaded + normal edges).
-        let mut in_counts = filled(q_nodes + 1, 0u32, &alloc);
-        for &u_local in post_cfg.rpo.iter() {
-            let ui = to_idx(u_local);
-            let s_s = to_idx(at(&succ_start, ui, 0));
-            let s_e = to_idx(at(&succ_start, ui + 1, 0));
-            if let Some(slice) = succs.get(s_s..s_e) {
-                for &(to_local, _) in slice {
-                    if let Some(c) = in_counts.get_mut(to_idx(to_local) + 1) {
-                        *c = c.saturating_add(1);
+        let mut in_start = filled(q_nodes + 1, 0u32, &alloc);
+        let mut in_edges = Vec::new_in(alloc);
+        let dummy = PostInEdge { pred: 0, is_threaded: false };
+        build_csr(&mut in_start, &mut in_edges, |v, n| v.resize(n, dummy), |emit| {
+            for &pred in &post_cfg.rpo {
+                let ui = to_idx(pred);
+                let start = to_idx(at(&succ_start, ui, 0));
+                let end = to_idx(at(&succ_start, ui + 1, 0));
+                if let Some(slice) = succs.get(start..end) {
+                    for &(target, is_threaded) in slice {
+                        emit(to_idx(target), PostInEdge { pred, is_threaded });
                     }
                 }
             }
-        }
-        for i in 0..q_nodes {
-            let prev = at(&in_counts, i, 0);
-            if let Some(cur) = in_counts.get_mut(i + 1) {
-                *cur = cur.saturating_add(prev);
-            }
-        }
-        let in_start = in_counts;
-        let total_in = to_idx(at(&in_start, q_nodes, 0));
-        let mut in_fill = filled(q_nodes, 0u32, &alloc);
-        let mut in_edges = filled(total_in, PostInEdge { pred: 0, is_threaded: false }, &alloc);
-        for &u_local in post_cfg.rpo.iter() {
-            let ui = to_idx(u_local);
-            let s_s = to_idx(at(&succ_start, ui, 0));
-            let s_e = to_idx(at(&succ_start, ui + 1, 0));
-            if let Some(slice) = succs.get(s_s..s_e) {
-                for &(to_local, is_threaded) in slice {
-                    let ti = to_idx(to_local);
-                    let pos = to_idx(at(&in_start, ti, 0)) + to_idx(at(&in_fill, ti, 0));
-                    set_at(&mut in_edges, pos, PostInEdge { pred: u_local, is_threaded });
-                    if let Some(f) = in_fill.get_mut(ti) {
-                        *f = f.saturating_add(1);
-                    }
-                }
-            }
-        }
+        });
 
         Some(Self {
             cfg: post_cfg,
@@ -3555,7 +3480,7 @@ fn apply_round<A: Allocator + Copy>(
         return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns in jump_thread" });
     }
     if cfg!(debug_assertions) {
-        crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+        verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     }
     Ok(func)
 }
@@ -3801,7 +3726,7 @@ pub fn thread_jumps<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         any_coalesced = true;
     }
 
-    crate::verify::verify_in(cur.view(), cur.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(cur.view(), cur.allocator()).map_err(SimplifyError::Verify)?;
     Ok(cur)
 }
 

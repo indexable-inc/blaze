@@ -27,10 +27,11 @@ use blaze_own::{Alloc, Vec};
 
 use super::{
     SimplifyError,
-    bce::{eval_const_range, implies, invert_cond as invert_int_cond, swap_cond},
+    bce::{eval_const_range, implies},
 };
 use crate::{
     Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
+    arith::{self, low_u32},
     cfg::CfgAnalysis,
     func::{NONE, ParamKind, RefKind, SigId},
     op::{Field, Layout, Res},
@@ -194,65 +195,12 @@ fn usize_u32(v: usize) -> u32 {
     n
 }
 
+/// Keep the e-graph's scalar constant width check before folding raw IEEE bits.
 #[inline]
-fn low_u32(v: u128) -> u32 {
-    let [b0, b1, b2, b3, ..] = v.to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
-}
-
-#[inline]
-fn low_u32_u64(v: u64) -> u32 {
-    let [b0, b1, b2, b3, ..] = v.to_le_bytes();
-    u32::from_le_bytes([b0, b1, b2, b3])
-}
-
-#[inline]
-fn const_u64(eg: &AeGraph<'_>, c: EClassId) -> Option<u64> {
-    let v = eg.const_of(c)?;
-    let Ok(u) = u64::try_from(v) else {
-        return None;
-    };
-    Some(u)
-}
-
-#[inline]
-fn low_u64(v: u128) -> u64 {
-    let b = v.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
-
-#[inline]
-const fn int_cond_byte(c: IntCond) -> u8 {
-    match c {
-        IntCond::Eq => 0,
-        IntCond::Ne => 1,
-        IntCond::Ult => 2,
-        IntCond::Ule => 3,
-        IntCond::Ugt => 4,
-        IntCond::Uge => 5,
-        IntCond::Slt => 6,
-        IntCond::Sle => 7,
-        IntCond::Sgt => 8,
-        IntCond::Sge => 9,
-    }
-}
-
-#[inline]
-fn int_mask(bits: u32) -> u128 {
-    match bits {
-        0 => 0,
-        128.. => u128::MAX,
-        w => (1u128 << w) - 1,
-    }
-}
-
-#[inline]
-fn sext_val(v: u128, bits: u32) -> i128 {
-    if bits == 0 {
-        return 0;
-    }
-    let shift = 128u32.saturating_sub(bits);
-    (v << shift).cast_signed() >> shift
+fn float_const_bits(eg: &AeGraph<'_>, c: EClassId, ty: Ty) -> Option<u128> {
+    let bits = eg.const_of(c)?;
+    let limit = if ty.elem() == Scalar::F32 { u128::from(u32::MAX) } else { u128::from(u64::MAX) };
+    (bits <= limit).then_some(bits)
 }
 
 #[inline]
@@ -264,26 +212,7 @@ fn scalar_int_bits(ty: Ty, ptr_bits: u32) -> Option<(u32, u128)> {
     if bits == 0 || bits > 128 {
         return None;
     }
-    Some((bits, int_mask(bits)))
-}
-
-#[inline]
-fn iconst_decode(word: u32, bits: u32) -> u128 {
-    let raw = if bits <= 32 {
-        u128::from(word)
-    } else {
-        i128::from(word.cast_signed()).cast_unsigned()
-    };
-    raw & int_mask(bits)
-}
-
-#[inline]
-fn wide_decode(words: &[u32], bits: u32) -> u128 {
-    let mut v = 0u128;
-    for &w in words.iter().rev() {
-        v = (v << 32) | u128::from(w);
-    }
-    v & int_mask(bits)
+    Some((bits, arith::mask(bits)))
 }
 
 #[inline]
@@ -310,230 +239,6 @@ fn is_trap_free_div_rem(op: Op, cb: Option<u128>, mask: u128) -> bool {
         Op::Sdiv | Op::Srem => cb.is_some_and(|d| d != 0 && d != mask),
         _ => true,
     }
-}
-
-/// Exact integer binary evaluation matching `crate::arith::binary` (returns `None` on trap).
-fn eval_int_binary(op: Op, a: u128, b: u128, bits: u32) -> Option<u128> {
-    let m = int_mask(bits);
-    let a = a & m;
-    let b = b & m;
-    let sa = sext_val(a, bits);
-    let sb = sext_val(b, bits);
-    let smin = if bits >= 128 { i128::MIN } else { -(1i128 << (bits - 1)) };
-    let smax = if bits >= 128 { i128::MAX } else { (1i128 << (bits - 1)) - 1 };
-    let amt = low_u32(b % u128::from(bits));
-    let res = match op {
-        Op::Add => a.wrapping_add(b) & m,
-        Op::Sub => a.wrapping_sub(b) & m,
-        Op::Mul => a.wrapping_mul(b) & m,
-        Op::Udiv => {
-            if b == 0 {
-                return None;
-            }
-            a / b
-        }
-        Op::Urem => {
-            if b == 0 {
-                return None;
-            }
-            a % b
-        }
-        Op::Sdiv => {
-            if b == 0 || (sa == smin && sb == -1) {
-                return None;
-            }
-            sa.wrapping_div(sb).cast_unsigned() & m
-        }
-        Op::Srem => {
-            if b == 0 || b == m {
-                return None;
-            }
-            sa.wrapping_rem(sb).cast_unsigned() & m
-        }
-        Op::And => a & b,
-        Op::Or => a | b,
-        Op::Xor => a ^ b,
-        Op::Shl => (a << amt) & m,
-        Op::Lshr => a >> amt,
-        Op::Ashr => (sa >> amt).cast_unsigned() & m,
-        Op::Rotl => {
-            if amt == 0 {
-                a
-            } else {
-                ((a << amt) | (a >> (bits - amt))) & m
-            }
-        }
-        Op::Rotr => {
-            if amt == 0 {
-                a
-            } else {
-                ((a >> amt) | (a << (bits - amt))) & m
-            }
-        }
-        Op::Umin => a.min(b),
-        Op::Umax => a.max(b),
-        Op::Smin => sa.min(sb).cast_unsigned() & m,
-        Op::Smax => sa.max(sb).cast_unsigned() & m,
-        Op::UaddSat => match a.checked_add(b) {
-            Some(s) if s <= m => s,
-            _ => m,
-        },
-        Op::UsubSat => a.saturating_sub(b),
-        Op::SaddSat => {
-            if bits == 128 {
-                sa.saturating_add(sb).cast_unsigned()
-            } else {
-                sa.saturating_add(sb).clamp(smin, smax).cast_unsigned() & m
-            }
-        }
-        Op::SsubSat => {
-            if bits == 128 {
-                sa.saturating_sub(sb).cast_unsigned()
-            } else {
-                sa.saturating_sub(sb).clamp(smin, smax).cast_unsigned() & m
-            }
-        }
-        _ => return None,
-    };
-    Some(res)
-}
-
-/// Exact integer unary evaluation matching `crate::arith::unary`.
-fn eval_int_unary(op: Op, a: u128, bits: u32) -> Option<u128> {
-    let m = int_mask(bits);
-    let a = a & m;
-    let spare = 128u32.saturating_sub(bits);
-    Some(match op {
-        Op::Neg => a.wrapping_neg() & m,
-        Op::Not => !a & m,
-        Op::Clz => u128::from(a.leading_zeros().saturating_sub(spare)),
-        Op::Ctz => {
-            if a == 0 {
-                u128::from(bits)
-            } else {
-                u128::from(a.trailing_zeros())
-            }
-        }
-        Op::Popcnt => u128::from(a.count_ones()),
-        Op::Bswap => {
-            if bits < 16 {
-                a
-            } else {
-                a.swap_bytes() >> spare
-            }
-        }
-        Op::Bitrev => a.reverse_bits() >> spare,
-        _ => return None,
-    })
-}
-
-/// Exact integer comparison matching `crate::arith::compare`.
-fn eval_int_cmp(cond: IntCond, a: u128, b: u128, bits: u32) -> bool {
-    let m = int_mask(bits);
-    let (a, b) = (a & m, b & m);
-    let (sa, sb) = (sext_val(a, bits), sext_val(b, bits));
-    match cond {
-        IntCond::Eq => a == b,
-        IntCond::Ne => a != b,
-        IntCond::Ult => a < b,
-        IntCond::Ule => a <= b,
-        IntCond::Ugt => a > b,
-        IntCond::Uge => a >= b,
-        IntCond::Slt => sa < sb,
-        IntCond::Sle => sa <= sb,
-        IntCond::Sgt => sa > sb,
-        IntCond::Sge => sa >= sb,
-    }
-}
-
-fn eval_float_unary(op: Op, ty: Ty, bits: u64) -> Option<u64> {
-    match (op, ty.elem()) {
-        (Op::Fneg, Scalar::F32) => Some(bits ^ (1u64 << 31)),
-        (Op::Fabs, Scalar::F32) => Some(bits & !(1u64 << 31)),
-        (Op::Fneg, Scalar::F64) => Some(bits ^ (1u64 << 63)),
-        (Op::Fabs, Scalar::F64) => Some(bits & !(1u64 << 63)),
-        _ => None,
-    }
-}
-
-fn eval_float_binary(op: Op, ty: Ty, a: u64, b: u64) -> Option<u64> {
-    match ty.elem() {
-        Scalar::F32 => {
-            let Ok(a32) = u32::try_from(a) else { return None };
-            let Ok(b32) = u32::try_from(b) else { return None };
-            let fa = f32::from_bits(a32);
-            let fb = f32::from_bits(b32);
-            if fa.is_nan() || fb.is_nan() {
-                return None;
-            }
-            let r = match op {
-                Op::Fadd => fa + fb,
-                Op::Fsub => fa - fb,
-                Op::Fmul => fa * fb,
-                Op::Fdiv => fa / fb,
-                _ => return None,
-            };
-            if r.is_nan() {
-                return None;
-            }
-            Some(u64::from(r.to_bits()))
-        }
-        Scalar::F64 => {
-            let fa = f64::from_bits(a);
-            let fb = f64::from_bits(b);
-            if fa.is_nan() || fb.is_nan() {
-                return None;
-            }
-            let r = match op {
-                Op::Fadd => fa + fb,
-                Op::Fsub => fa - fb,
-                Op::Fmul => fa * fb,
-                Op::Fdiv => fa / fb,
-                _ => return None,
-            };
-            if r.is_nan() {
-                return None;
-            }
-            Some(r.to_bits())
-        }
-        _ => None,
-    }
-}
-
-fn eval_float_cmp(cond: FloatCond, ty: Ty, a: u64, b: u64) -> Option<bool> {
-    let (ord, eq, lt, gt) = match ty.elem() {
-        Scalar::F32 => {
-            let Ok(a32) = u32::try_from(a) else { return None };
-            let Ok(b32) = u32::try_from(b) else { return None };
-            let fa = f32::from_bits(a32);
-            let fb = f32::from_bits(b32);
-            (!fa.is_nan() && !fb.is_nan(), fa == fb, fa < fb, fa > fb)
-        }
-        Scalar::F64 => {
-            let fa = f64::from_bits(a);
-            let fb = f64::from_bits(b);
-            (!fa.is_nan() && !fb.is_nan(), fa == fb, fa < fb, fa > fb)
-        }
-        _ => return None,
-    };
-    Some(match cond {
-        FloatCond::False => false,
-        FloatCond::Oeq => ord && eq,
-        FloatCond::One => ord && !eq,
-        FloatCond::Olt => ord && lt,
-        FloatCond::Ole => ord && (lt || eq),
-        FloatCond::Ogt => ord && gt,
-        FloatCond::Oge => ord && (gt || eq),
-        FloatCond::Ord => ord,
-        FloatCond::Ueq => !ord || eq,
-        FloatCond::Une => !ord || !eq,
-        FloatCond::Ult => !ord || lt,
-        FloatCond::Ule => !ord || lt || eq,
-        FloatCond::Ugt => !ord || gt,
-        FloatCond::Uge => !ord || gt || eq,
-        FloatCond::Uno => !ord,
-        FloatCond::True => true,
-    })
 }
 
 /// Hash-consing key for pure expressions in [`ScopedGvn`].
@@ -954,7 +659,7 @@ impl<'a> ScopedCtxEq<'a> {
         let ca = self.const_of(a, eg);
         let cb = self.const_of(b, eg);
         let (cond, a, ca, b, cb) = if ca.is_some() && cb.is_none() {
-            (swap_cond(cond), b, cb, a, ca)
+            (cond.swap(), b, cb, a, ca)
         } else {
             (cond, a, ca, b, cb)
         };
@@ -969,7 +674,7 @@ impl<'a> ScopedCtxEq<'a> {
             let (fact_cond, other, other_const) = if same(a, ca, left, lc) {
                 (fact.cond, right, rc)
             } else if same(a, ca, right, rc) {
-                (swap_cond(fact.cond), left, lc)
+                (fact.cond.swap(), left, lc)
             } else {
                 continue;
             };
@@ -1091,7 +796,7 @@ fn assert_contextual_fact<'a>(
             let b = ctx_eq.rep_of(b0, eg);
             let ca = ctx_eq.const_of(a, eg);
             let cb = ctx_eq.const_of(b, eg);
-            let eff = if truth { icond } else { invert_int_cond(icond) };
+            let eff = if truth { icond } else { icond.invert() };
 
             // Unwrap Rust `bool` (`i1` or `zext i8 (i1)`) comparisons against `0`/`1`.
             let unwrap_i1 = |cls: EClassId| -> Option<EClassId> {
@@ -2259,7 +1964,7 @@ pub fn aegraph_optimize<'a>(
                     // Constants: record exact bit value and deduplicate in scoped GVN.
                     if op == Op::Iconst {
                         if let Some((bits, _)) = scalar_int_bits(ty, ptr_bits) {
-                            let val = iconst_decode(view.data.get(inst).copied().unwrap_or(0), bits);
+                            let val = arith::iconst_value(view.data.get(inst).copied().unwrap_or(0), bits);
                             if val <= u128::from(u64::MAX) {
                                 let key = GvnKey {
                                     op: Op::Iconst.to_byte(),
@@ -2300,7 +2005,7 @@ pub fn aegraph_optimize<'a>(
                             let at = u32_ix(at_raw);
                             let nw = u32_ix(ty.const_words());
                             if let Some(words) = view.extra.get(at..at + nw) {
-                                let val = wide_decode(words, bits);
+                                let val = arith::wide_value(words, bits);
                                 if val <= u128::from(u64::MAX) {
                                     let key = GvnKey {
                                         op: Op::Iconst.to_byte(),
@@ -2426,7 +2131,7 @@ pub fn aegraph_optimize<'a>(
                     // Pure SSA expression insertion + inline rewrite rules + scoped hash-consing GVN.
                     match op {
                         Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
-                            let Some((bits, _)) = scalar_int_bits(ty, ptr_bits) else {
+                            let Some((bits, mask)) = scalar_int_bits(ty, ptr_bits) else {
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
@@ -2444,9 +2149,8 @@ pub fn aegraph_optimize<'a>(
                             let a = ctx_eq.rep_of(a_raw, &eg);
 
                             // 1. Constant fold unary integer op (including contextually known constants).
-                            if let Some(ca) = ctx_eq.const_of(a, &eg)
-                                && let Some(res) = eval_int_unary(op, ca, bits)
-                            {
+                            if let Some(ca) = ctx_eq.const_of(a, &eg) {
+                                let res = arith::unary(op, ca & mask, bits);
                                 let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
@@ -2577,7 +2281,7 @@ pub fn aegraph_optimize<'a>(
                                 || cb != eg.const_of(b_raw)
                                 || contextual_value[u32_ix(ra)]
                                 || contextual_value[u32_ix(rb)];
-                            let safe_div = is_trap_free_div_rem(op, cb, mask);
+                            let safe_div = is_trap_free_div_rem(op, cb.map(|v| v & mask), mask);
                             if safe_div && matches!(op, Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem) {
                                 if let Some(slot) = trap_free.get_mut(inst) {
                                     *slot = true;
@@ -2587,7 +2291,7 @@ pub fn aegraph_optimize<'a>(
                             // 1. Exact constant folding (never drops trapping div/rem).
                             if let (Some(va), Some(vb)) = (ca, cb)
                                 && safe_div
-                                && let Some(res) = eval_int_binary(op, va, vb, bits)
+                                && let Ok(res) = arith::binary(op, va & mask, vb & mask, bits)
                             {
                                 note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
                                 let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
@@ -3055,11 +2759,7 @@ pub fn aegraph_optimize<'a>(
                             if let Some(ca) = ctx_eq.const_of(a, &eg)
                                 && let Some((src_bits, _)) = scalar_int_bits(src_ty, ptr_bits)
                             {
-                                let _ = bits;
-                                let res = match op {
-                                    Op::Sext => sext_val(ca, src_bits).cast_unsigned() & mask,
-                                    _ => ca & mask,
-                                };
+                                let res = arith::convert(op, ca, src_bits, bits);
                                 let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
@@ -3224,7 +2924,7 @@ pub fn aegraph_optimize<'a>(
                                 let b = ctx_eq.rep_of(b_raw, &eg);
                                 let ca = ctx_eq.const_of(a, &eg);
                                 let cb = ctx_eq.const_of(b, &eg);
-                                let width = scalar_int_bits(op_ty, ptr_bits).map(|(bits, _)| bits);
+                                let int_bits = scalar_int_bits(op_ty, ptr_bits);
                                 let contextual_operands = ca != eg.const_of(a_raw)
                                     || cb != eg.const_of(b_raw)
                                     || contextual_value[u32_ix(ra)]
@@ -3232,10 +2932,10 @@ pub fn aegraph_optimize<'a>(
                                 if ty == Ty::I1 {
                                     // 1. Exact constant comparison fold (including contextually known constants).
                                     if let (Some(va), Some(vb)) = (ca, cb)
-                                        && let Some(op_bits) = width
+                                        && let Some((op_bits, mask)) = int_bits
                                     {
                                         note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
-                                        let truth = u128::from(eval_int_cmp(cond, va, vb, op_bits));
+                                        let truth = u128::from(arith::compare(cond, va & mask, vb & mask, op_bits));
                                         let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats);
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
@@ -3271,6 +2971,7 @@ pub fn aegraph_optimize<'a>(
                                         continue;
                                     }
                                     // 3. Match exact, swapped or implied comparisons against edge facts.
+                                    let width = int_bits.map(|(bits, _)| bits);
                                     let contextual_truth = if width.is_some()
                                         || (op_ty == Ty::PTR && matches!(cond, IntCond::Eq | IntCond::Ne))
                                     {
@@ -3349,15 +3050,15 @@ pub fn aegraph_optimize<'a>(
                                     } else {
                                         (a, b)
                                     };
-                                    let (ka, kb, kcond) = match cond {
-                                        IntCond::Eq | IntCond::Ne if a_gvn.0 > b_gvn.0 => {
-                                            (b_gvn, a_gvn, int_cond_byte(cond))
-                                        }
-                                        IntCond::Ugt => (b_gvn, a_gvn, int_cond_byte(IntCond::Ult)),
-                                        IntCond::Uge => (b_gvn, a_gvn, int_cond_byte(IntCond::Ule)),
-                                        IntCond::Sgt => (b_gvn, a_gvn, int_cond_byte(IntCond::Slt)),
-                                        IntCond::Sge => (b_gvn, a_gvn, int_cond_byte(IntCond::Sle)),
-                                        _ => (a_gvn, b_gvn, int_cond_byte(cond)),
+                                    let swap = match cond {
+                                        IntCond::Eq | IntCond::Ne => a_gvn.0 > b_gvn.0,
+                                        IntCond::Ugt | IntCond::Uge | IntCond::Sgt | IntCond::Sge => true,
+                                        IntCond::Ult | IntCond::Ule | IntCond::Slt | IntCond::Sle => false,
+                                    };
+                                    let (ka, kb, kcond) = if swap {
+                                        (b_gvn, a_gvn, cond.swap().byte())
+                                    } else {
+                                        (a_gvn, b_gvn, cond.byte())
                                     };
                                     let key = GvnKey { op: Op::Icmp.to_byte(), cond: kcond, ty: ty.0, a: ka.0, b: kb.0, c: 0 };
                                     if let Some(prev) = gvn.lookup(key) {
@@ -3559,8 +3260,10 @@ pub fn aegraph_optimize<'a>(
                             if let Some(a) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             {
                                 // Exact IEEE-754 bit-exact unary float constant folding (`fneg`, `fabs`).
-                                if let Some(ca) = const_u64(&eg, a)
-                                    && let Some(res) = eval_float_unary(op, ty, ca)
+                                if matches!(op, Op::Fneg | Op::Fabs)
+                                    && let Some(ca) = float_const_bits(&eg, a, ty)
+                                    && let Some(bits) = arith::fold_float_unary(op, ty, ca)
+                                    && let Ok(res) = u64::try_from(bits)
                                 {
                                     let c = register_folded_float(&mut eg, &mut gvn, ty, inst_u32, res, &mut stats);
                                     if let Some(slot) = inst_class.get_mut(inst) {
@@ -3643,10 +3346,11 @@ pub fn aegraph_optimize<'a>(
                                 && let (Some(a), Some(b)) =
                                     (resolve(&mut eg, &inst_class, ra), resolve(&mut eg, &inst_class, rb))
                             {
-                                if let (Some(ca), Some(cb)) = (
-                                    const_u64(&eg, a),
-                                    const_u64(&eg, b),
-                                ) && let Some(res) = eval_float_binary(op, ty, ca, cb)
+                                if matches!(op, Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv)
+                                    && let Some(ca) = float_const_bits(&eg, a, ty)
+                                    && let Some(cb) = float_const_bits(&eg, b, ty)
+                                    && let Some(bits) = arith::fold_float_binary(op, ty, ca, cb)
+                                    && let Ok(res) = u64::try_from(bits)
                                 {
                                     let c = register_folded_float(&mut eg, &mut gvn, ty, inst_u32, res, &mut stats);
                                     if let Some(slot) = inst_class.get_mut(inst) {
@@ -3689,11 +3393,9 @@ pub fn aegraph_optimize<'a>(
                             {
                                 let op_ty = Ty(eg.ty_of(a));
                                 if ty == Ty::I1
-                                    && let (Some(ca), Some(cb)) = (
-                                        const_u64(&eg, a),
-                                        const_u64(&eg, b),
-                                    )
-                                    && let Some(truth) = eval_float_cmp(cond, op_ty, ca, cb)
+                                    && let Some(ca) = float_const_bits(&eg, a, op_ty)
+                                    && let Some(cb) = float_const_bits(&eg, b, op_ty)
+                                    && let Some(truth) = arith::fold_float_cmp(cond, op_ty, ca, cb)
                                 {
                                     let c = register_folded_int(
                                         &mut eg,
@@ -3832,7 +3534,7 @@ fn register_folded_float<'a>(
             op: Op::Fconst.to_byte(),
             cond: 0,
             ty: ty.0,
-            a: low_u32_u64(bits),
+            a: low_u32(u128::from(bits)),
             b: 0,
             c: 0,
         },
@@ -4327,7 +4029,7 @@ fn elaborate<'a>(
                                 let Some(val_words) = view.extra.get(cur..cur + cwords) else {
                                     break;
                                 };
-                                let case_val = wide_decode(val_words, bits);
+                                let case_val = arith::wide_value(val_words, bits);
                                 cur += cwords;
                                 let Some(&c_blk) = view.extra.get(cur) else {
                                     break;
@@ -4671,11 +4373,11 @@ fn push_raw_inst(
 
 fn emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc: u32) -> u32 {
     let bits = ty.bits(func.head.ptr_bits);
-    let masked = val & int_mask(bits);
+    let masked = val & arith::mask(bits);
     if bits <= 32 {
         return push_raw_inst(func, Op::Iconst, Flags::NONE, ty, low_u32(masked), 0, loc);
     }
-    let signed = sext_val(masked, bits);
+    let signed = arith::sext(masked, bits);
     let Ok(small) = i32::try_from(signed) else {
         let at = usize_u32(func.extra.len());
         let nw = ty.const_words();
@@ -4694,7 +4396,7 @@ fn emit_float_const(func: &mut Func<Alloc<'_>>, ty: Ty, bits: u64, loc: u32) -> 
             Op::Fconst,
             Flags::NONE,
             ty,
-            low_u32_u64(bits),
+            low_u32(u128::from(bits)),
             0,
             loc,
         ),
@@ -4881,7 +4583,7 @@ fn emit_enode(
                 MagicUdiv64::CompareGe(d) => {
                     let c_d = emit_int_const(func, Ty::I64, u128::from(d), loc);
                     let at = usize_u32(func.extra.len());
-                    func.extra.push(u32::from(int_cond_byte(IntCond::Uge)));
+                    func.extra.push(IntCond::Uge.word());
                     let pa = func.extra.len();
                     let va = resolve_class_operand(a_root, eg, class_emitted, fixups, true, pa, loc, func);
                     func.extra.push(va);

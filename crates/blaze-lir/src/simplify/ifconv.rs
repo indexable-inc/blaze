@@ -20,10 +20,11 @@ use blaze_own::Vec;
 use super::{
     SimplifyError,
     dce::{
-        Item, NONE, ValFixup, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
-        filled, for_each_use, incoming, reachable,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, constant_of, copy_remapped_with_fixups, dead, each,
+        filled, for_each_use, incoming, push_bin, push_emit_val, push_icmp_emit, push_iconst, push_jump_emit,
+        push_raw_inst, reachable,
     },
-    set_at, to_idx, to_u32,
+    at_u16, at_u32, set_at, to_idx, to_u32,
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
@@ -305,30 +306,6 @@ enum IfPattern {
 }
 
 #[inline]
-fn int_cond_word(cc: IntCond) -> u32 {
-    match cc {
-        IntCond::Eq => 0,
-        IntCond::Ne => 1,
-        IntCond::Ult => 2,
-        IntCond::Ule => 3,
-        IntCond::Ugt => 4,
-        IntCond::Uge => 5,
-        IntCond::Slt => 6,
-        IntCond::Sle => 7,
-        IntCond::Sgt => 8,
-        IntCond::Sge => 9,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EmitVal {
-    /// Already emitted in the destination `Func` (instruction index).
-    New(u32),
-    /// Defined in `view` in a block laid out after `head`; resolved via `ValFixup::Extra`.
-    Pending(u32),
-}
-
-#[inline]
 fn resolve_val(val_map: &[u32], old_val: u32) -> EmitVal {
     let mapped = at_u32(val_map, to_idx(old_val));
     if mapped == NONE {
@@ -339,53 +316,8 @@ fn resolve_val(val_map: &[u32], old_val: u32) -> EmitVal {
 }
 
 #[inline]
-fn trunc_u32(v: u64) -> u32 {
-    u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0)
-}
-
-#[inline]
-fn at_u32(s: &[u32], i: usize) -> u32 { s.get(i).copied().unwrap_or(0) }
-#[inline]
-fn at_u16(s: &[u16], i: usize) -> u16 { s.get(i).copied().unwrap_or(0) }
-
-#[inline]
 fn at_u8(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
-}
-
-fn push_inst<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, data: u32) -> u32 {
-    let idx = to_u32(func.ops.len());
-    func.ops.push(op.to_byte());
-    func.flags.push(flags.0);
-    func.tys.push(ty.0);
-    func.data.push(data);
-    func.attrs.push(0);
-    func.locs.push(0);
-    idx
-}
-
-fn push_iconst<A: Allocator>(func: &mut Func<A>, ty: Ty, val: u64) -> u32 {
-    let bits = ty.bits(64);
-    if bits < 32 {
-        let masked = trunc_u32(val & ((1u64 << bits) - 1));
-        push_inst(func, Op::Iconst, Flags::NONE, ty, masked)
-    } else if bits == 32 {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, trunc_u32(val))
-    } else if let Ok(v32) = i32::try_from(val.cast_signed()) {
-        push_inst(func, Op::Iconst, Flags::NONE, ty, v32.cast_unsigned())
-    } else {
-        let at = to_u32(func.extra.len());
-        func.extra.push(trunc_u32(val));
-        func.extra.push(trunc_u32(val >> 32));
-        push_inst(func, Op::IconstWide, Flags::NONE, ty, at)
-    }
-}
-
-fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, flags: Flags, ty: Ty, a: u32, b: u32) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(a);
-    func.extra.push(b);
-    push_inst(func, op, flags, ty, at)
 }
 
 fn push_select<A: Allocator>(func: &mut Func<A>, ty: Ty, cond: u32, t_val: u32, f_val: u32) -> u32 {
@@ -393,52 +325,7 @@ fn push_select<A: Allocator>(func: &mut Func<A>, ty: Ty, cond: u32, t_val: u32, 
     func.extra.push(cond);
     func.extra.push(t_val);
     func.extra.push(f_val);
-    push_inst(func, Op::Select, Flags::NONE, ty, at)
-}
-
-fn push_mapped_val<A: Allocator>(
-    val_map: &[u32],
-    old_val: u32,
-    fixups: &mut Vec<ValFixup, A>,
-    func: &mut Func<A>,
-) {
-    let mapped = at_u32(val_map, to_idx(old_val));
-    if mapped == NONE {
-        let pos = func.extra.len();
-        fixups.push(ValFixup::Extra { pos, old_val });
-        func.extra.push(0);
-    } else {
-        func.extra.push(mapped);
-    }
-}
-
-fn push_emit_val<A: Allocator>(
-    val: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
-    func: &mut Func<A>,
-) {
-    match val {
-        EmitVal::New(v) => func.extra.push(v),
-        EmitVal::Pending(old_val) => {
-            let pos = func.extra.len();
-            fixups.push(ValFixup::Extra { pos, old_val });
-            func.extra.push(0);
-        }
-    }
-}
-
-fn push_icmp_emit<A: Allocator>(
-    cc: IntCond,
-    lhs: EmitVal,
-    rhs: EmitVal,
-    fixups: &mut Vec<ValFixup, A>,
-    func: &mut Func<A>,
-) -> EmitVal {
-    let at = to_u32(func.extra.len());
-    func.extra.push(int_cond_word(cc));
-    push_emit_val(lhs, fixups, func);
-    push_emit_val(rhs, fixups, func);
-    EmitVal::New(push_inst(func, Op::Icmp, Flags::NONE, Ty::I1, at))
+    push_raw_inst(func, Op::Select, Flags::NONE, ty, at)
 }
 
 fn push_select_emit<A: Allocator>(
@@ -448,12 +335,12 @@ fn push_select_emit<A: Allocator>(
     f_val: EmitVal,
     fixups: &mut Vec<ValFixup, A>,
     func: &mut Func<A>,
-) -> EmitVal {
+) -> u32 {
     let at = to_u32(func.extra.len());
-    push_emit_val(cond, fixups, func);
-    push_emit_val(t_val, fixups, func);
-    push_emit_val(f_val, fixups, func);
-    EmitVal::New(push_inst(func, Op::Select, Flags::NONE, ty, at))
+    push_emit_val(func, cond, fixups);
+    push_emit_val(func, t_val, fixups);
+    push_emit_val(func, f_val, fixups);
+    push_raw_inst(func, Op::Select, Flags::NONE, ty, at)
 }
 
 struct SwitchEmitCtx<'a, A: Allocator> {
@@ -483,39 +370,13 @@ impl<A: Allocator> SwitchEmitCtx<'_, A> {
             Some(existing) => existing,
             None => {
                 let c = EmitVal::New(push_iconst(self.func, self.scrut_ty, imm));
-                let cmp = push_icmp_emit(cc, self.scrut, c, self.fixups, self.func);
+                let cmp = EmitVal::New(push_icmp_emit(self.func, cc, self.scrut, c, self.fixups));
                 set_at(&mut self.cond_cache, slot, Some(cmp));
                 cmp
             }
         };
-        push_select_emit(pty, cond, t_val, f_val, self.fixups, self.func)
+        EmitVal::New(push_select_emit(pty, cond, t_val, f_val, self.fixups, self.func))
     }
-}
-
-fn apply_val_fixups<A: Allocator>(
-    func: &mut Func<A>,
-    val_map: &[u32],
-    fixups: &[ValFixup],
-) -> Result<(), SimplifyError> {
-    for &fix in fixups {
-        match fix {
-            ValFixup::Data { inst, old_val } => {
-                let mapped = at_u32(val_map, to_idx(old_val));
-                if mapped == NONE {
-                    return Err(SimplifyError::Refused { inst, what: "unmapped operand during if-conversion" });
-                }
-                set_at(&mut func.data, inst, mapped);
-            }
-            ValFixup::Extra { pos, old_val } => {
-                let mapped = at_u32(val_map, to_idx(old_val));
-                if mapped == NONE {
-                    return Err(SimplifyError::Refused { inst: pos, what: "unmapped operand during if-conversion" });
-                }
-                set_at(&mut func.extra, pos, mapped);
-            }
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1107,13 +968,7 @@ fn emit_switch_head<A: Allocator + Copy>(
         with alloc = wave_alloc { merged.push(res) };
     }
 
-    let jat = to_u32(ctx.func.extra.len());
-    ctx.func.extra.push(sw.join);
-    ctx.func.extra.push(to_u32(merged.len()));
-    for &v in merged.iter() {
-        push_emit_val(v, ctx.fixups, ctx.func);
-    }
-    push_inst(ctx.func, Op::Jump, Flags::NONE, Ty::NONE, jat);
+    push_jump_emit(ctx.func, sw.join, merged.as_slice(), ctx.fixups);
 }
 
 fn trivial_target(view: &View<'_>, inst: usize) -> u32 {
@@ -1388,7 +1243,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
             let j_params = view.params(Block(join));
             let mut merged_vals = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(t_args_old.len()) },
-                move |v: blaze_own::cap::Vec<(u32, Option<u32>)>| with alloc = wave_alloc { v.free() },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
             );
             for k in 0..t_args_old.len() {
                 let tv_old = at_u32(&t_args_old, k);
@@ -1396,11 +1251,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 let tv = at_u32(&val_map, to_idx(tv_old));
                 let ev = at_u32(&val_map, to_idx(ev_old));
                 if tv_old == ev_old || (tv != NONE && tv == ev) {
-                    if tv == NONE {
-                        with alloc = wave_alloc { merged_vals.push((0, Some(tv_old))) };
-                    } else {
-                        with alloc = wave_alloc { merged_vals.push((tv, None)) };
-                    }
+                    with alloc = wave_alloc { merged_vals.push(resolve_val(&val_map, tv_old)) };
                     continue;
                 }
                 let pty = Ty(at_u16(view.tys, j_params.start + k));
@@ -1414,7 +1265,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     let id_c = push_iconst(&mut func, pty, id);
                     let masked_x = push_select(&mut func, pty, cond_new, x, id_c);
                     let upd = push_bin(&mut func, rop, Flags::NONE, pty, ev, masked_x);
-                    with alloc = wave_alloc { merged_vals.push((upd, None)) };
+                    with alloc = wave_alloc { merged_vals.push(EmitVal::New(upd)) };
                     canonicalized += 1;
                 } else if cond_new != NONE
                     && fixups.is_empty()
@@ -1423,30 +1274,21 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     let id_c = push_iconst(&mut func, pty, id);
                     let masked_x = push_select(&mut func, pty, cond_new, id_c, x);
                     let upd = push_bin(&mut func, rop, Flags::NONE, pty, tv, masked_x);
-                    with alloc = wave_alloc { merged_vals.push((upd, None)) };
+                    with alloc = wave_alloc { merged_vals.push(EmitVal::New(upd)) };
                     canonicalized += 1;
                 } else {
-                    let sel_at = to_u32(func.extra.len());
-                    push_mapped_val(&val_map, cond_old, &mut fixups, &mut func);
-                    push_mapped_val(&val_map, tv_old, &mut fixups, &mut func);
-                    push_mapped_val(&val_map, ev_old, &mut fixups, &mut func);
-                    let sel = push_inst(&mut func, Op::Select, Flags::NONE, pty, sel_at);
-                    with alloc = wave_alloc { merged_vals.push((sel, None)) };
+                    let sel = push_select_emit(
+                        pty,
+                        resolve_val(&val_map, cond_old),
+                        resolve_val(&val_map, tv_old),
+                        resolve_val(&val_map, ev_old),
+                        &mut fixups,
+                        &mut func,
+                    );
+                    with alloc = wave_alloc { merged_vals.push(EmitVal::New(sel)) };
                 }
             }
-            let jat = to_u32(func.extra.len());
-            func.extra.push(join);
-            func.extra.push(to_u32(merged_vals.len()));
-            for &(v, pending) in merged_vals.iter() {
-                if let Some(old_val) = pending {
-                    let pos = func.extra.len();
-                    fixups.push(ValFixup::Extra { pos, old_val });
-                    func.extra.push(0);
-                } else {
-                    func.extra.push(v);
-                }
-            }
-            push_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, jat);
+            push_jump_emit(&mut func, join, merged_vals.as_slice(), &mut fixups);
         } else {
             let is_dead_arm = match pat {
                 IfPattern::DirectSelect { .. } => false,
@@ -1465,7 +1307,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
             };
             if is_dead_arm {
                 // Now unreachable; `dead` + `coalesce_cfg` removes it immediately after.
-                push_inst(&mut func, Op::Unreachable, Flags::NONE, Ty::NONE, 0);
+                push_raw_inst(&mut func, Op::Unreachable, Flags::NONE, Ty::NONE, 0);
             } else {
                 for inst in range {
                     let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
@@ -1479,8 +1321,8 @@ fn apply_if_pattern<A: Allocator + Copy>(
         let mapped = at_u32(&val_map, to_idx(incoming_old));
         set_at(&mut val_map, param_old, mapped);
     }
-    apply_val_fixups(&mut func, &val_map, &fixups)?;
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand during if-conversion")?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let (d, d_taken) = if taken_by_block.is_empty() {
         (dead(func.view(), alloc)?, Vec::new_in(alloc))
     } else {
@@ -1520,38 +1362,6 @@ struct ConstCmp {
     ty: Ty,
     pred: IntCond,
     rhs: u128,
-}
-
-#[inline]
-const fn swap_int_cond(cc: IntCond) -> IntCond {
-    match cc {
-        IntCond::Eq => IntCond::Eq,
-        IntCond::Ne => IntCond::Ne,
-        IntCond::Ult => IntCond::Ugt,
-        IntCond::Ule => IntCond::Uge,
-        IntCond::Ugt => IntCond::Ult,
-        IntCond::Uge => IntCond::Ule,
-        IntCond::Slt => IntCond::Sgt,
-        IntCond::Sle => IntCond::Sge,
-        IntCond::Sgt => IntCond::Slt,
-        IntCond::Sge => IntCond::Sle,
-    }
-}
-
-#[inline]
-const fn invert_int_cond(cc: IntCond) -> IntCond {
-    match cc {
-        IntCond::Eq => IntCond::Ne,
-        IntCond::Ne => IntCond::Eq,
-        IntCond::Ult => IntCond::Uge,
-        IntCond::Ule => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ule,
-        IntCond::Uge => IntCond::Ult,
-        IntCond::Slt => IntCond::Sge,
-        IntCond::Sle => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Sle,
-        IntCond::Sge => IntCond::Slt,
-    }
 }
 
 fn extract_iconst(view: &View<'_>, val: u32, width: u32) -> Option<u128> {
@@ -1607,7 +1417,7 @@ fn extract_const_cmp(view: &View<'_>, cond_val: u32) -> Option<ConstCmp> {
         if view.op(rhs_idx) == Op::Uninit {
             return None;
         }
-        return Some(ConstCmp { lhs: rhs, ty, pred: swap_int_cond(pred), rhs: k });
+        return Some(ConstCmp { lhs: rhs, ty, pred: pred.swap(), rhs: k });
     }
     None
 }
@@ -1839,8 +1649,8 @@ fn try_match_select_chain(
             }
 
             let width = cmp1.ty.bits(64);
-            let p1_pred = if s1_leaf_on_true { cmp1.pred } else { invert_int_cond(cmp1.pred) };
-            let p2_pred = if s2_leaf_on_true { cmp2.pred } else { invert_int_cond(cmp2.pred) };
+            let p1_pred = if s1_leaf_on_true { cmp1.pred } else { cmp1.pred.invert() };
+            let p2_pred = if s2_leaf_on_true { cmp2.pred } else { cmp2.pred.invert() };
             let Some(imp1) = cmp_implies(p1_pred, cmp1.rhs, cmp3.pred, cmp3.rhs, width) else {
                 continue;
             };
@@ -1975,24 +1785,17 @@ fn balance_select_chains_once<A: Allocator + Copy>(
             if ri != NONE
                 && let Some(bs) = rewrites.get(to_idx(ri)).copied()
             {
-                let first_at = to_u32(func.extra.len());
-                push_mapped_val(&val_map, bs.first_cond, &mut fixups, &mut func);
-                push_mapped_val(&val_map, bs.first_t, &mut fixups, &mut func);
-                push_mapped_val(&val_map, bs.first_f, &mut fixups, &mut func);
-                let first = push_inst(&mut func, Op::Select, Flags::NONE, bs.ty, first_at);
-
-                let second_at = to_u32(func.extra.len());
-                push_mapped_val(&val_map, bs.second_cond, &mut fixups, &mut func);
-                push_mapped_val(&val_map, bs.second_t, &mut fixups, &mut func);
-                push_mapped_val(&val_map, bs.second_f, &mut fixups, &mut func);
-                let second = push_inst(&mut func, Op::Select, Flags::NONE, bs.ty, second_at);
-
+                let mapped = |v| resolve_val(&val_map, v);
+                let first = push_select_emit(
+                    bs.ty, mapped(bs.first_cond), mapped(bs.first_t), mapped(bs.first_f), &mut fixups, &mut func,
+                );
+                let second = push_select_emit(
+                    bs.ty, mapped(bs.second_cond), mapped(bs.second_t), mapped(bs.second_f), &mut fixups, &mut func,
+                );
                 let (root_t, root_f) = if bs.first_is_true_arm { (first, second) } else { (second, first) };
-                let root_at = to_u32(func.extra.len());
-                push_mapped_val(&val_map, bs.root_cond, &mut fixups, &mut func);
-                func.extra.push(root_t);
-                func.extra.push(root_f);
-                let root = push_inst(&mut func, Op::Select, Flags::NONE, bs.ty, root_at);
+                let root = push_select_emit(
+                    bs.ty, mapped(bs.root_cond), EmitVal::New(root_t), EmitVal::New(root_f), &mut fixups, &mut func,
+                );
                 set_at(&mut val_map, inst, root);
             } else {
                 let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
@@ -2001,8 +1804,8 @@ fn balance_select_chains_once<A: Allocator + Copy>(
         }
     }
 
-    apply_val_fixups(&mut func, &val_map, &fixups)?;
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand during if-conversion")?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(Some(func))
 }
 

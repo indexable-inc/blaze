@@ -1007,9 +1007,20 @@ pub enum WalkError<E> {
 pub(crate) trait RewriteSink {
     type Error;
 
-    fn put_value(&mut self, value: u32);
-    fn put_block(&mut self, block: u32);
+    fn put_value(&mut self, value: u32) -> Result<(), Self::Error>;
+    fn put_block(&mut self, block: u32) -> Result<(), Self::Error>;
     fn put_slot(&mut self, slot: u32) -> Result<(), Self::Error>;
+
+    /// One argument-bearing edge, including a switch default or case.
+    fn put_target(&mut self, block: u32, args: &[u32]) -> Result<(), Self::Error> {
+        self.put_block(block)?;
+        self.push_word(args.len() as u32);
+        for &arg in args {
+            self.put_value(arg)?;
+        }
+        Ok(())
+    }
+
     fn push_word(&mut self, word: u32);
     fn push_words(&mut self, words: &[u32]);
 }
@@ -1029,11 +1040,11 @@ pub(crate) fn rewrite_fields<S: RewriteSink>(
         match field {
             Field::Value => {
                 scrutinee = Some(words[at]);
-                sink.put_value(words[at]);
+                sink.put_value(words[at])?;
                 at += 1;
             }
             Field::Block => {
-                sink.put_block(words[at]);
+                sink.put_block(words[at])?;
                 at += 1;
             }
             Field::Slot => {
@@ -1052,13 +1063,13 @@ pub(crate) fn rewrite_fields<S: RewriteSink>(
                 sink.push_word(words[at]);
                 at += 1;
             }
-            Field::Target => at = rewrite_target(words, at, sink),
+            Field::Target => at = rewrite_target(words, at, sink)?,
             Field::Values => {
                 let count = words[at];
                 sink.push_word(count);
                 at += 1;
                 for _ in 0..count {
-                    sink.put_value(words[at]);
+                    sink.put_value(words[at])?;
                     at += 1;
                 }
             }
@@ -1067,7 +1078,7 @@ pub(crate) fn rewrite_fields<S: RewriteSink>(
                 sink.push_word(count);
                 at += 1;
                 for _ in 0..count {
-                    sink.put_block(words[at]);
+                    sink.put_block(words[at])?;
                     at += 1;
                 }
             }
@@ -1089,7 +1100,7 @@ pub(crate) fn rewrite_fields<S: RewriteSink>(
                 for _ in 0..count {
                     sink.push_words(&words[at..at + width]);
                     at += width;
-                    at = rewrite_target(words, at, sink);
+                    at = rewrite_target(words, at, sink)?;
                 }
             }
         }
@@ -1098,16 +1109,10 @@ pub(crate) fn rewrite_fields<S: RewriteSink>(
 }
 
 /// Appends the target at `words[at..]` (a block, a count, the arguments); where its words end.
-fn rewrite_target(words: &[u32], mut at: usize, sink: &mut impl RewriteSink) -> usize {
-    sink.put_block(words[at]);
-    let count = words[at + 1];
-    sink.push_word(count);
-    at += 2;
-    for _ in 0..count {
-        sink.put_value(words[at]);
-        at += 1;
-    }
-    at
+fn rewrite_target<S: RewriteSink>(words: &[u32], at: usize, sink: &mut S) -> Result<usize, S::Error> {
+    let end = at + 2 + words[at + 1] as usize;
+    sink.put_target(words[at], &words[at + 2..end])?;
+    Ok(end)
 }
 
 #[cfg(test)]

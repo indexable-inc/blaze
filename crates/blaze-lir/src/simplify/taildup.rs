@@ -31,7 +31,7 @@ use super::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, filled, for_each_use,
         push_mapped_extra,
     },
-    at, set_at, to_u32,
+    at, idx_or_zero as to_idx, set_at, to_u32,
 };
 use crate::{
     Block, BlockKind, Func, Op, Ty, View,
@@ -80,11 +80,6 @@ struct DispatchPlan<A: Allocator> {
     prom_data: Vec<u32, A>,
     dup_arms: [u32; MAX_DUPLICATED_ARMS],
     dup_count: usize,
-}
-
-#[inline]
-fn to_idx(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(0)
 }
 
 #[inline]
@@ -1091,7 +1086,7 @@ pub fn tail_duplicate_dispatch<A: Allocator + Copy>(
     }
 
     apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in tail_duplicate_dispatch")?;
-    crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     Ok(TailDupOutput {
         func,
         stats: TailDupStats {
