@@ -10,21 +10,32 @@
 #include "resolve.h"
 #include "workspace.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static void print_usage(FILE *out) {
     (void)fprintf(out,
                   "mblaze - Stage-0 Core-Blaze to ISO C99 bootstrap compiler\n"
                   "Usage:\n"
                   "  mblaze <input.rs> -o <output.c>\n"
+                  "  mblaze <input.rs> --emit-shards <dir> [--shards <N>]\n"
                   "  mblaze --check <input.rs>\n"
                   "Options:\n"
                   "  -o <path>            Write generated C99 output to <path> (default: stdout)\n"
+                  "  --emit-shards <dir>  Write shared.h, C files and shards.list instead of -o\n"
+                  "  --shards <N>         Function shards (default 16, clamped to 1..256)\n"
                   "  --check              Lex, expand macros, parse, and resolve only\n"
                   "  --lib                Emit library C99 without requiring fn main()\n"
                   "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
@@ -83,10 +94,10 @@ static const char *read_entire_file(const char *path, char **out_buf, size_t *ou
         return "out of memory reading";
     }
     nread = (len > 0u) ? fread(buf, 1u, len, f) : 0u;
-    (void)fclose(f);
-    if (nread != len) {
+    bool read_failed = ferror(f) != 0 || nread != len;
+    if (fclose(f) != 0 || read_failed) {
         free(buf);
-        return "short read on";
+        return "failed reading";
     }
     buf[len] = '\0';
     *out_buf = buf;
@@ -98,11 +109,12 @@ static bool write_entire_file(const char *path, const char *data, size_t len) {
     FILE *f = fopen(path, "wb");
     size_t nwritten;
     if (f == NULL) {
-        (void)fprintf(stderr, "mblaze error: cannot open output file '%s'\n", path);
+        (void)fprintf(stderr, "mblaze error: cannot open output file '%s': %s\n", path, strerror(errno));
         return false;
     }
     nwritten = (len > 0u) ? fwrite(data, 1u, len, f) : 0u;
-    if (fclose(f) != 0 || nwritten != len) {
+    bool write_failed = ferror(f) != 0 || nwritten != len;
+    if (fclose(f) != 0 || write_failed) {
         (void)fprintf(stderr, "mblaze error: failed writing output file '%s'\n", path);
         return false;
     }
@@ -296,6 +308,8 @@ typedef struct CompileOptions {
     const char *input_path;
     const char *explicit_crate_name;
     const char *output_path;
+    const char *shard_dir;
+    unsigned shard_count;
     const char *rt_header;
     bool check_only;
     bool is_lib;
@@ -310,6 +324,75 @@ typedef struct CompileOptions {
     size_t cli_feature_count;
     unsigned jobs;
 } CompileOptions;
+
+static bool write_shard_file(const char *dir, const char *name, const MbStrBuf *contents) {
+    MbStrBuf path = {0};
+    mb_strbuf_push_cstr(&path, dir);
+    mb_strbuf_push_char(&path, '/');
+    mb_strbuf_push_cstr(&path, name);
+    bool ok = write_entire_file(path.data, contents->data, contents->len);
+    mb_strbuf_free(&path);
+    return ok;
+}
+
+/* Unlike remove, unlink cannot delete a directory at the manifest path. */
+static bool invalidate_shard_manifest(const char *path) {
+#ifdef _WIN32
+    int status = _unlink(path);
+#else
+    int status = unlink(path);
+#endif
+    if (status == 0 || errno == ENOENT) { return true; }
+    (void)fprintf(stderr, "mblaze error: cannot invalidate '%s': %s\n", path, strerror(errno));
+    return false;
+}
+
+static bool emit_shards(MbArena *arena, const MbResolvedProgram *prog,
+                        const CompileOptions *opts, const char *crate_prefix) {
+    const char *dir = opts->shard_dir;
+    MbStrBuf shared = {0}, main_c = {0}, manifest = {0}, list_path = {0};
+    MbStrBuf shards[MB_C99_MAX_SHARDS] = {0};
+    bool ok = false;
+#ifdef _WIN32
+    int status = _mkdir(dir);
+#else
+    int status = mkdir(dir, 0777);
+#endif
+    if (status != 0 && errno != EEXIST) {
+        (void)fprintf(stderr, "mblaze error: cannot create '%s': %s\n", dir, strerror(errno));
+        return false;
+    }
+    if (!mb_emit_c99_shards(arena, prog, opts->rt_header, opts->is_lib, crate_prefix,
+                            &shared, &main_c, shards, opts->shard_count, stderr)) {
+        goto cleanup;
+    }
+    /* Invalidate the previous generation before overwriting any of its files. */
+    mb_strbuf_push_cstr(&list_path, dir);
+    mb_strbuf_push_cstr(&list_path, "/shards.list");
+    if (!invalidate_shard_manifest(list_path.data) ||
+        !write_shard_file(dir, "shared.h", &shared) ||
+        !write_shard_file(dir, "shard_main.c", &main_c)) {
+        goto cleanup;
+    }
+    mb_strbuf_push_cstr(&manifest, "shard_main.c\n");
+    for (unsigned i = 0u; i < opts->shard_count; ++i) {
+        char name[32];
+        (void)snprintf(name, sizeof(name), "shard_%02u.c", i);
+        if (!write_shard_file(dir, name, &shards[i])) { goto cleanup; }
+        mb_strbuf_push_cstr(&manifest, name);
+        mb_strbuf_push_char(&manifest, '\n');
+    }
+    /* Only manifest entries belong to this build, even when the count shrinks. */
+    ok = write_entire_file(list_path.data, manifest.data, manifest.len);
+    if (!ok) { (void)invalidate_shard_manifest(list_path.data); }
+cleanup:
+    mb_strbuf_free(&list_path);
+    mb_strbuf_free(&shared);
+    mb_strbuf_free(&main_c);
+    mb_strbuf_free(&manifest);
+    for (unsigned i = 0u; i < opts->shard_count; ++i) { mb_strbuf_free(&shards[i]); }
+    return ok;
+}
 
 static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *graph,
                          size_t selected_root_idx, const size_t *order_ptr, size_t order_count);
@@ -495,6 +578,24 @@ int main(int argc, char **argv) {
             opts.max_errors = (size_t)budget;
             continue;
         }
+        if (strcmp(arg, "--emit-shards") == 0) {
+            if (opts.shard_dir || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+                (void)fprintf(stderr, "mblaze error: '--emit-shards' requires a single output directory\n");
+                return 1;
+            }
+            opts.shard_dir = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--shards") == 0) {
+            const char *value = i + 1 < argc ? argv[++i] : NULL;
+            if (opts.shard_count || !value || !*value || strspn(value, "0123456789") != strlen(value)) {
+                (void)fprintf(stderr, "mblaze error: '--shards' requires a single unsigned integer\n");
+                return 1;
+            }
+            unsigned long n = strtoul(value, NULL, 10);
+            opts.shard_count = n > MB_C99_MAX_SHARDS ? MB_C99_MAX_SHARDS : n == 0u ? 1u : (unsigned)n;
+            continue;
+        }
         if (strcmp(arg, "-o") == 0) {
             if (i + 1 >= argc) {
                 (void)fprintf(stderr, "mblaze error: '-o' requires an output file path\n");
@@ -587,6 +688,15 @@ int main(int argc, char **argv) {
         opts.input_path = arg;
     }
 
+    if (opts.shard_count && !opts.shard_dir) {
+        (void)fprintf(stderr, "mblaze error: '--shards' requires '--emit-shards'\n");
+        return 1;
+    }
+    if (opts.shard_dir && (opts.output_path || opts.check_only || print_graph)) {
+        (void)fprintf(stderr, "mblaze error: '--emit-shards' conflicts with -o, --check and graph printing\n");
+        return 1;
+    }
+    if (!opts.shard_count) { opts.shard_count = 16u; }
     if (ws_pkg != NULL && ws_dir == NULL) {
         (void)fprintf(stderr, "mblaze error: '--workspace-pkg' requires '--workspace'\n");
         return 1;
@@ -892,9 +1002,13 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
     if (opts.explicit_crate_name != NULL) {
         root_crate_name = opts.explicit_crate_name;
     }
-    if (!mb_emit_c99(&arena, &prog, opts.rt_header, opts.is_lib,
-                     (opts.is_lib && (opts.explicit_crate_name != NULL || graph != NULL)) ? root_crate_name : NULL,
-                     &out_c, stderr)) {
+    const char *crate_prefix = opts.is_lib && (opts.explicit_crate_name != NULL || graph != NULL)
+                                 ? root_crate_name : NULL;
+    if (opts.shard_dir) {
+        if (emit_shards(&arena, &prog, &opts, crate_prefix) && resolve_ok) { exit_code = 0; }
+        goto cleanup;
+    }
+    if (!mb_emit_c99(&arena, &prog, opts.rt_header, opts.is_lib, crate_prefix, &out_c, stderr)) {
         goto cleanup;
     }
 

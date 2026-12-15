@@ -74,6 +74,8 @@ typedef struct MbEmitter {
     bool needs_str_split_next;
 } MbEmitter;
 
+static MbConstEnv *emit_const_env(MbEmitter *em);
+
 static bool em_is_partial(const MbEmitter *em) {
     return em->diag != NULL && em->diag->emit_partial;
 }
@@ -834,6 +836,19 @@ static void push_c_decl(MbStrBuf *sb, const MbType *ty, MbStr var_name) {
             return;
         }
         while (leaf->kind == MB_TY_ARRAY) { leaf = leaf->inner; }
+        if (leaf->kind == MB_TY_FN_PTR) {
+            /* Keep array bounds inside the function pointer declarator. */
+            MbStrBuf name = {0};
+            mb_strbuf_push_str(&name, var_name);
+            for (const MbType *a = ty; a != leaf; a = a->inner) {
+                mb_strbuf_push_char(&name, '[');
+                mb_strbuf_push_u64(&name, a->array_len ? a->array_len : 1u);
+                mb_strbuf_push_char(&name, ']');
+            }
+            push_c_decl(sb, leaf, mb_strbuf_as_str(&name));
+            mb_strbuf_free(&name);
+            return;
+        }
         push_c_val_type(sb, leaf);
         mb_strbuf_push_char(sb, ' ');
         mb_strbuf_push_str(sb, var_name);
@@ -9828,7 +9843,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
             if (e->rt_method == MB_RT_PTR_ALIGN_OFFSET) {
                 const MbType *target = e->lhs->resolved_ty->inner;
                 uint64_t size = 0u;
-                bool zero_size = mb_const_size_of(em->const_env, target, &size) && size == 0u;
+                bool zero_size = mb_const_size_of(emit_const_env(em), target, &size) && size == 0u;
                 MbStr ptr = emit_value_temp(em, e->lhs->resolved_ty, recv);
                 MbStr align = emit_value_temp(em, e->resolved_ty, emit_expr(em, e->args[0]));
                 MbStr addr = em_fresh_tmp(em, "_mb_align_addr");
@@ -23592,7 +23607,7 @@ static MbStr emit_using_name(const MbUsingParam *param) {
     return param->resolved_c_name.len != 0u ? param->resolved_c_name : param->name;
 }
 
-static void emit_fn_sig(MbEmitter *em, const MbItem *fn) {
+static void emit_fn_sig(MbEmitter *em, const MbItem *fn, bool sharded) {
     size_t i;
     bool need_comma = false;
     bool is_sret = (fn->ret_ty != NULL && fn->ret_ty->kind == MB_TY_ARRAY);
@@ -23601,7 +23616,7 @@ static void emit_fn_sig(MbEmitter *em, const MbItem *fn) {
                        fn->ret_ty->kind == MB_TY_FN_PTR);
     bool has_any_param = is_sret || (fn->self_kind != MB_SELF_NONE) || (fn->param_count > 0u) || (fn->using_count > 0u);
 
-    {
+    if (!sharded) {
         bool is_internal_closure =
             (fn->impl_type.len >= 10u && memcmp(fn->impl_type.ptr, "MbClosure_", 10u) == 0);
         if (is_internal_closure && fn->self_kind == MB_SELF_NONE) {
@@ -23751,14 +23766,24 @@ static void emit_fn_sig(MbEmitter *em, const MbItem *fn) {
     }
 }
 
-/* Topological emission of struct & enum value-type definitions */
-static void emit_type_def_deps(
-    const MbResolvedProgram *prog,
-    MbStrBuf *out_c,
-    const MbType *ty,
-    uint8_t *struct_state,
-    uint8_t *enum_state
-);
+/* Slices of arrays need complete element types even though the slice stores a
+ * pointer. Emit them in the same dependency walk as struct and enum fields. */
+typedef struct MbSliceDef {
+    MbStr name;
+    struct MbSliceDef *next;
+    bool pending;
+} MbSliceDef;
+
+typedef struct MbTypeDefs {
+    MbEmitter *em;
+    uint8_t *struct_state;
+    uint8_t *enum_state;
+    MbSliceDef *slices;
+    bool types_complete;
+} MbTypeDefs;
+
+static void collect_arr_slice_ty(MbArena *arena, MbStrBuf *out_c, MbTypeDefs *defs, const MbType *ty);
+static void emit_type_def_deps(const MbResolvedProgram *prog, MbStrBuf *out_c, const MbType *ty, MbTypeDefs *defs);
 
 static bool is_core_rt_struct_name(MbStr name) {
     return mb_str_eq_cstr(name, "MbLayout") || mb_str_eq_cstr(name, "MbLayoutError") ||
@@ -23790,14 +23815,15 @@ static bool is_core_rt_struct_name(MbStr name) {
            mb_str_eq_cstr(name, "MbAtomicPtr");
 }
 
-static void emit_reflect_lookup(MbStrBuf *out, const MbResolvedProgram *prog) {
+static void emit_reflect_lookup(MbStrBuf *out, const MbResolvedProgram *prog, bool sharded) {
     size_t i;
+    if (!sharded) { mb_strbuf_push_cstr(out, "static "); }
     if (prog->reflect_type_count == 0u) {
-        mb_strbuf_push_cstr(out, "static const MbReflectDesc *mb_c99_reflect_lookup(MbTypeId id) {\n"
+        mb_strbuf_push_cstr(out, "const MbReflectDesc *mb_c99_reflect_lookup(MbTypeId id) {\n"
                                 "    return mb_reflect_lookup(NULL, 0u, id);\n}\n");
         return;
     }
-    mb_strbuf_push_cstr(out, "static const MbReflectDesc mb_c99_reflected_types[] = {\n");
+    mb_strbuf_push_cstr(out, "const MbReflectDesc mb_c99_reflected_types[] = {\n");
     for (i = 0u; i < prog->reflect_type_count; i += 1u) {
         const MbReflectType *type = &prog->reflect_types[i];
         const MbItem *def = type->definition;
@@ -23856,7 +23882,9 @@ static void emit_reflect_lookup(MbStrBuf *out, const MbResolvedProgram *prog) {
         }
         mb_strbuf_push_cstr(out, "        } },\n");
     }
-    mb_strbuf_push_cstr(out, "};\nstatic const MbReflectDesc *mb_c99_reflect_lookup(MbTypeId id) {\n"
+    mb_strbuf_push_cstr(out, "};\n");
+    if (!sharded) { mb_strbuf_push_cstr(out, "static "); }
+    mb_strbuf_push_cstr(out, "const MbReflectDesc *mb_c99_reflect_lookup(MbTypeId id) {\n"
         "    return mb_reflect_lookup(mb_c99_reflected_types, "
         "sizeof(mb_c99_reflected_types) / sizeof(mb_c99_reflected_types[0]), id);\n}\n");
 }
@@ -23865,23 +23893,23 @@ static void emit_struct_def_topo(
     const MbResolvedProgram *prog,
     MbStrBuf *out_c,
     size_t idx,
-    uint8_t *struct_state,
-    uint8_t *enum_state
+    MbTypeDefs *defs
 ) {
     const MbItem *st = prog->structs[idx];
     size_t j;
-    if (struct_state[idx] != 0u) {
+    if (defs->struct_state[idx] != 0u) {
         return;
     }
-    struct_state[idx] = 1u; /* visiting */
+    defs->struct_state[idx] = 1u; /* visiting */
     if (is_core_rt_struct_name(st->name)) {
-        struct_state[idx] = 2u;
+        defs->struct_state[idx] = 2u;
         return;
     }
     for (j = 0u; j < st->field_count; j += 1u) {
-        emit_type_def_deps(prog, out_c, st->fields[j].ty, struct_state, enum_state);
+        collect_arr_slice_ty(defs->em->arena, out_c, defs, st->fields[j].ty);
+        emit_type_def_deps(prog, out_c, st->fields[j].ty, defs);
     }
-    struct_state[idx] = 2u; /* emitted */
+    defs->struct_state[idx] = 2u; /* emitted */
 
     if (st->is_phantom_data) {
         mb_strbuf_push_cstr(out_c, "__extension__ struct ");
@@ -23915,31 +23943,32 @@ static void emit_enum_def_topo(
     const MbResolvedProgram *prog,
     MbStrBuf *out_c,
     size_t idx,
-    uint8_t *struct_state,
-    uint8_t *enum_state
+    MbTypeDefs *defs
 ) {
     const MbItem *en = prog->enums[idx];
     bool has_payload = false;
     size_t j;
-    if (enum_state[idx] != 0u) {
+    if (defs->enum_state[idx] != 0u) {
         return;
     }
-    enum_state[idx] = 1u;
+    defs->enum_state[idx] = 1u;
     for (j = 0u; j < en->variant_count; j += 1u) {
         const MbVariantDecl *vd = &en->variants[j];
         size_t k;
         if (vd->tuple_count != 0u || vd->field_count != 0u) { has_payload = true; }
         if (vd->kind == MB_VAR_TUPLE) {
             for (k = 0u; k < vd->tuple_count; k += 1u) {
-                emit_type_def_deps(prog, out_c, vd->tuple_tys[k], struct_state, enum_state);
+                collect_arr_slice_ty(defs->em->arena, out_c, defs, vd->tuple_tys[k]);
+                emit_type_def_deps(prog, out_c, vd->tuple_tys[k], defs);
             }
         } else if (vd->kind == MB_VAR_STRUCT) {
             for (k = 0u; k < vd->field_count; k += 1u) {
-                emit_type_def_deps(prog, out_c, vd->fields[k].ty, struct_state, enum_state);
+                collect_arr_slice_ty(defs->em->arena, out_c, defs, vd->fields[k].ty);
+                emit_type_def_deps(prog, out_c, vd->fields[k].ty, defs);
             }
         }
     }
-    enum_state[idx] = 2u;
+    defs->enum_state[idx] = 2u;
 
     mb_strbuf_push_cstr(out_c, "struct ");
     mb_strbuf_push_str(out_c, en->name);
@@ -23990,17 +24019,16 @@ static void emit_type_def_deps(
     const MbResolvedProgram *prog,
     MbStrBuf *out_c,
     const MbType *ty,
-    uint8_t *struct_state,
-    uint8_t *enum_state
+    MbTypeDefs *defs
 ) {
     if (ty == NULL) {
         return;
     }
     if (ty->kind == MB_TY_FN_PTR) {
         size_t j;
-        emit_type_def_deps(prog, out_c, ty->inner, struct_state, enum_state);
+        emit_type_def_deps(prog, out_c, ty->inner, defs);
         for (j = 0u; j < ty->type_arg_count; j += 1u) {
-            emit_type_def_deps(prog, out_c, ty->type_args[j], struct_state, enum_state);
+            emit_type_def_deps(prog, out_c, ty->type_args[j], defs);
         }
         return;
     }
@@ -24011,18 +24039,18 @@ static void emit_type_def_deps(
         ty = leaf->inner;
     }
     if (ty->kind == MB_TY_ARRAY) {
-        emit_type_def_deps(prog, out_c, ty->inner, struct_state, enum_state);
+        emit_type_def_deps(prog, out_c, ty->inner, defs);
         return;
     }
-    if (ty->kind == MB_TY_TUPLE && ty->resolved_sym_idx >= 0) {
-        emit_struct_def_topo(prog, out_c, (size_t)ty->resolved_sym_idx, struct_state, enum_state);
-        return;
-    }
-    if (ty->kind == MB_TY_NAMED && ty->resolved_sym_idx >= 0) {
-        if (ty->is_enum_ty) {
-            emit_enum_def_topo(prog, out_c, (size_t)ty->resolved_sym_idx, struct_state, enum_state);
+    if ((ty->kind == MB_TY_TUPLE || ty->kind == MB_TY_NAMED) && ty->resolved_sym_idx >= 0) {
+        size_t idx = (size_t)ty->resolved_sym_idx;
+        bool is_enum = ty->kind == MB_TY_NAMED && ty->is_enum_ty;
+        if (idx >= (is_enum ? prog->enum_count : prog->struct_count)) {
+            em_error(defs->em, ty->span, "invalid C99 type dependency index");
+        } else if (is_enum) {
+            emit_enum_def_topo(prog, out_c, idx, defs);
         } else {
-            emit_struct_def_topo(prog, out_c, (size_t)ty->resolved_sym_idx, struct_state, enum_state);
+            emit_struct_def_topo(prog, out_c, idx, defs);
         }
     }
 }
@@ -24237,117 +24265,93 @@ static void emit_cval_const_expr(MbEmitter *em, const MbConstVal *cv, const MbTy
     }
 }
 
-typedef struct MbArrSliceSeen {
-    MbStr names[128];
-    size_t count;
-    MbStrBuf *named_arr_out;
-} MbArrSliceSeen;
-
-static void collect_arr_slice_ty(MbArena *arena, MbStrBuf *out_c, MbArrSliceSeen *seen, const MbType *ty) {
-    size_t i;
+static void collect_arr_slice_ty(MbArena *arena, MbStrBuf *out_c, MbTypeDefs *defs, const MbType *ty) {
     if (ty == NULL) { return; }
-    if (ty->kind == MB_TY_SLICE && needs_slice_typedef(ty->inner)) {
-        MbStrBuf msb;
-        MbStr mname;
-        bool dup = false;
-        collect_arr_slice_ty(arena, out_c, seen, ty->inner);
-        mb_strbuf_init(&msb);
-        if (ty->inner->kind == MB_TY_PRIM) {
-            mb_strbuf_push_cstr(&msb, prim_slice_suffix(ty->inner->prim));
+    collect_arr_slice_ty(arena, out_c, defs, ty->inner);
+    for (size_t i = 0u; i < ty->type_arg_count; ++i) {
+        collect_arr_slice_ty(arena, out_c, defs, ty->type_args[i]);
+    }
+    if (ty->kind != MB_TY_SLICE || ty->inner == NULL ||
+        (ty->inner->kind != MB_TY_ARRAY && !needs_slice_typedef(ty->inner))) { return; }
+
+    MbStrBuf name;
+    mb_strbuf_init(&name);
+    mb_mangle_type_into(&name, ty->inner);
+    for (MbSliceDef *it = defs->slices; it != NULL; it = it->next) {
+        if (mb_str_eq(it->name, mb_strbuf_as_str(&name))) {
+            if (it->pending) { em_error(defs->em, ty->span, "recursive array slice needs an incomplete C99 element type"); }
+            mb_strbuf_free(&name);
+            return;
+        }
+    }
+    MbSliceDef *slice = mb_arena_alloc(arena, sizeof(*slice), 0u);
+    slice->name = mb_arena_copy_str(arena, mb_strbuf_as_str(&name));
+    mb_strbuf_free(&name);
+    slice->next = defs->slices;
+    defs->slices = slice;
+    slice->pending = true;
+    if (!defs->types_complete && ty->inner->kind == MB_TY_ARRAY) {
+        const MbType *leaf = ty->inner;
+        while (leaf->kind == MB_TY_ARRAY) { leaf = leaf->inner; }
+        const MbResolvedProgram *prog = defs->em->prog;
+        emit_type_def_deps(prog, out_c, leaf, defs);
+        if ((leaf->kind == MB_TY_NAMED || leaf->kind == MB_TY_TUPLE) && leaf->resolved_sym_idx >= 0) {
+            size_t idx = (size_t)leaf->resolved_sym_idx;
+            bool is_enum = leaf->kind == MB_TY_NAMED && leaf->is_enum_ty;
+            if (idx < (is_enum ? prog->enum_count : prog->struct_count) &&
+                (is_enum ? defs->enum_state : defs->struct_state)[idx] == 1u) {
+                em_error(defs->em, ty->span, "recursive array slice needs an incomplete C99 element type");
+            }
+        }
+    }
+    for (unsigned immutable = 0u; immutable <= 1u; ++immutable) {
+        const char *prefix = immutable ? "MbSliceConst_" : "MbSlice_";
+        mb_strbuf_push_cstr(out_c, "typedef struct ");
+        mb_strbuf_push_cstr(out_c, prefix);
+        mb_strbuf_push_str(out_c, slice->name);
+        mb_strbuf_push_cstr(out_c, " { ");
+        if (ty->inner->kind == MB_TY_ARRAY) {
+            MbType ptr = { .kind = MB_TY_RAW_PTR, .inner = ty->inner, .is_mut = !immutable };
+            push_c_decl(out_c, &ptr, mb_str_from_cstr("ptr"));
         } else {
-            mb_mangle_type_into(&msb, ty->inner);
-        }
-        mname = mb_arena_copy_str(arena, mb_strbuf_as_str(&msb));
-        mb_strbuf_free(&msb);
-        for (i = 0u; i < seen->count; i += 1u) {
-            if (mb_str_eq(seen->names[i], mname)) { dup = true; break; }
-        }
-        if (!dup && seen->count < 128u) {
-            seen->names[seen->count] = mname;
-            seen->count += 1u;
-            mb_strbuf_push_cstr(out_c, "typedef struct MbSlice_");
-            mb_strbuf_push_str(out_c, mname);
-            mb_strbuf_push_cstr(out_c, " { ");
             push_c_val_type(out_c, ty->inner);
-            mb_strbuf_push_cstr(out_c, " *ptr; size_t len; } MbSlice_");
-            mb_strbuf_push_str(out_c, mname);
-            mb_strbuf_push_cstr(out_c, ";\n");
-            mb_strbuf_push_cstr(out_c, "typedef struct MbSliceConst_");
-            mb_strbuf_push_str(out_c, mname);
-            mb_strbuf_push_cstr(out_c, " { ");
-            push_c_val_type(out_c, ty->inner);
-            mb_strbuf_push_cstr(out_c, " const *ptr; size_t len; } MbSliceConst_");
-            mb_strbuf_push_str(out_c, mname);
-            mb_strbuf_push_cstr(out_c, ";\n");
+            mb_strbuf_push_cstr(out_c, immutable ? " const *ptr" : " *ptr");
         }
-        return;
+        mb_strbuf_push_cstr(out_c, "; size_t len; } ");
+        mb_strbuf_push_cstr(out_c, prefix);
+        mb_strbuf_push_str(out_c, slice->name);
+        mb_strbuf_push_cstr(out_c, ";\n");
     }
-    if (ty->kind == MB_TY_SLICE && ty->inner != NULL && ty->inner->kind == MB_TY_ARRAY) {
-        MbStrBuf msb;
-        MbStr mname;
-        bool dup = false;
-        mb_strbuf_init(&msb);
-        mb_mangle_type_into(&msb, ty->inner);
-        mname = mb_arena_copy_str(arena, mb_strbuf_as_str(&msb));
-        mb_strbuf_free(&msb);
-        for (i = 0u; i < seen->count; i += 1u) {
-            if (mb_str_eq(seen->names[i], mname)) { dup = true; break; }
-        }
-        if (!dup && seen->count < 128u) {
-            const MbType *leaf = ty->inner;
-            MbStrBuf *dst = out_c;
-            while (leaf->kind == MB_TY_ARRAY) { leaf = leaf->inner; }
-            if (seen->named_arr_out != NULL &&
-                (leaf->kind == MB_TY_NAMED || leaf->kind == MB_TY_TUPLE)) {
-                dst = seen->named_arr_out;
-            }
-            seen->names[seen->count] = mname;
-            seen->count += 1u;
-            mb_strbuf_push_cstr(dst, "typedef struct MbSlice_");
-            mb_strbuf_push_str(dst, mname);
-            mb_strbuf_push_cstr(dst, " { ");
-            push_c_val_type(dst, leaf);
-            mb_strbuf_push_cstr(dst, " (*ptr)");
-            for (const MbType *a = ty->inner; a != NULL && a->kind == MB_TY_ARRAY; a = a->inner) {
-                mb_strbuf_push_char(dst, '[');
-                mb_strbuf_push_u64(dst, a->array_len > 0u ? a->array_len : 1u);
-                mb_strbuf_push_char(dst, ']');
-            }
-            mb_strbuf_push_cstr(dst, "; size_t len; } MbSlice_");
-            mb_strbuf_push_str(dst, mname);
-            mb_strbuf_push_cstr(dst, ";\n");
-            mb_strbuf_push_cstr(dst, "typedef struct MbSliceConst_");
-            mb_strbuf_push_str(dst, mname);
-            mb_strbuf_push_cstr(dst, " { const ");
-            push_c_val_type(dst, leaf);
-            mb_strbuf_push_cstr(dst, " (*ptr)");
-            for (const MbType *a = ty->inner; a != NULL && a->kind == MB_TY_ARRAY; a = a->inner) {
-                mb_strbuf_push_char(dst, '[');
-                mb_strbuf_push_u64(dst, a->array_len > 0u ? a->array_len : 1u);
-                mb_strbuf_push_char(dst, ']');
-            }
-            mb_strbuf_push_cstr(dst, "; size_t len; } MbSliceConst_");
-            mb_strbuf_push_str(dst, mname);
-            mb_strbuf_push_cstr(dst, ";\n");
-        }
+    slice->pending = false;
+}
+
+/* A rest binding can introduce a slice type absent from the scrutinee. */
+static void collect_arr_slice_pat(MbArena *arena, MbStrBuf *out_c, MbTypeDefs *seen, const MbPat *pat) {
+    if (pat == NULL) { return; }
+    collect_arr_slice_ty(arena, out_c, seen, pat->resolved_ident_ty);
+    collect_arr_slice_ty(arena, out_c, seen, pat->resolved_pat_ty);
+    collect_arr_slice_pat(arena, out_c, seen, pat->inner);
+    for (size_t i = 0u; i < pat->sub_pat_count; ++i) {
+        collect_arr_slice_pat(arena, out_c, seen, pat->sub_pats[i]);
     }
-    collect_arr_slice_ty(arena, out_c, seen, ty->inner);
-    for (i = 0u; i < ty->type_arg_count; i += 1u) {
-        collect_arr_slice_ty(arena, out_c, seen, ty->type_args[i]);
+    for (size_t i = 0u; i < pat->field_pat_count; ++i) {
+        collect_arr_slice_pat(arena, out_c, seen, pat->field_pats[i].pat);
     }
 }
 
-static void collect_arr_slice_expr(MbArena *arena, MbStrBuf *out_c, MbArrSliceSeen *seen, const MbExpr *e) {
+static void collect_arr_slice_expr(MbArena *arena, MbStrBuf *out_c, MbTypeDefs *seen, const MbExpr *e) {
     size_t i;
     if (e == NULL) { return; }
     collect_arr_slice_ty(arena, out_c, seen, e->resolved_ty);
-    if (e->kind == MB_EXPR_BINARY && e->bin_op >= MB_BIN_EQ && e->bin_op <= MB_BIN_GE) {
-        collect_arr_slice_ty(arena, out_c, seen, e->rt_extra_ty);
-    }
+    collect_arr_slice_ty(arena, out_c, seen, e->rt_extra_ty);
     collect_arr_slice_ty(arena, out_c, seen, e->for_elem_ty);
+    collect_arr_slice_pat(arena, out_c, seen, e->let_pat);
+    collect_arr_slice_pat(arena, out_c, seen, e->for_pat);
     collect_arr_slice_expr(arena, out_c, seen, e->lhs);
     collect_arr_slice_expr(arena, out_c, seen, e->rhs);
     collect_arr_slice_expr(arena, out_c, seen, e->cond);
+    collect_arr_slice_expr(arena, out_c, seen, e->let_scrut);
+    collect_arr_slice_expr(arena, out_c, seen, e->let_guard);
     collect_arr_slice_expr(arena, out_c, seen, e->then_branch);
     collect_arr_slice_expr(arena, out_c, seen, e->else_branch);
     collect_arr_slice_expr(arena, out_c, seen, e->tail);
@@ -24357,6 +24361,9 @@ static void collect_arr_slice_expr(MbArena *arena, MbStrBuf *out_c, MbArrSliceSe
     for (i = 0u; i < e->elem_count; i += 1u) { collect_arr_slice_expr(arena, out_c, seen, e->elems[i]); }
     for (i = 0u; i < e->field_count; i += 1u) { collect_arr_slice_expr(arena, out_c, seen, e->fields[i].value); }
     for (i = 0u; i < e->arm_count; i += 1u) {
+        collect_arr_slice_pat(arena, out_c, seen, e->arms[i].pat);
+        collect_arr_slice_pat(arena, out_c, seen, e->arms[i].guard_pat);
+        collect_arr_slice_expr(arena, out_c, seen, e->arms[i].guard_scrut);
         collect_arr_slice_expr(arena, out_c, seen, e->arms[i].guard);
         collect_arr_slice_expr(arena, out_c, seen, e->arms[i].body);
     }
@@ -24364,6 +24371,7 @@ static void collect_arr_slice_expr(MbArena *arena, MbStrBuf *out_c, MbArrSliceSe
         const MbStmt *s = e->stmts[i];
         if (s != NULL) {
             collect_arr_slice_ty(arena, out_c, seen, s->resolved_ty);
+            collect_arr_slice_pat(arena, out_c, seen, s->pat);
             collect_arr_slice_expr(arena, out_c, seen, s->init);
             collect_arr_slice_expr(arena, out_c, seen, s->expr);
             collect_arr_slice_expr(arena, out_c, seen, s->else_branch);
@@ -24497,26 +24505,78 @@ static bool lower_error_upcasts(MbArena *arena, MbResolvedProgram *prog) {
     return true;
 }
 
-bool mb_emit_c99(
+/* Hash the exact C spelling, independent of traversal order and body size. */
+static MbStrBuf *symbol_shard(MbStrBuf *shards, unsigned count, MbStr symbol) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0u; i < symbol.len; ++i) {
+        hash ^= (unsigned char)symbol.ptr[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return &shards[hash % count];
+}
+
+/* Reuse the declarator before emitting its initializer or body. This also
+ * preserves nested pointer qualifiers and array bounds verbatim. */
+static void share_decl(MbStrBuf *header, const MbStrBuf *definition, size_t start) {
+    if (header == definition) { return; }
+    mb_strbuf_push_cstr(header, "extern ");
+    mb_strbuf_push_str(header, (MbStr){definition->data + start, definition->len - start});
+    mb_strbuf_push_cstr(header, ";\n");
+}
+
+bool mb_emit_c99(MbArena *arena, const MbResolvedProgram *prog, const char *rt_header,
+                 bool is_lib, const char *crate_prefix, MbStrBuf *out_c, FILE *err_out) {
+    return mb_emit_c99_shards(arena, prog, rt_header, is_lib, crate_prefix,
+                              out_c, out_c, NULL, 0u, err_out);
+}
+
+bool mb_emit_c99_shards(
     MbArena *arena,
     const MbResolvedProgram *prog,
     const char *rt_header,
     bool is_lib,
     const char *crate_prefix,
-    MbStrBuf *out_c,
+    MbStrBuf *shared,
+    MbStrBuf *main_c,
+    MbStrBuf *shards,
+    unsigned count,
     FILE *err_out
 ) {
     MbEmitter em;
-    uint8_t *struct_state = NULL;
-    uint8_t *enum_state = NULL;
+    MbStrBuf *out_c = shared;
+    bool sharded = count != 0u;
+    MbStrBuf prototypes = {0}, helpers = {0};
+    MbStrBuf *decls = sharded ? &prototypes : shared;
     size_t reflect_helper_offset;
     size_t split_helper_offset;
     bool uses_host = false;
     MbResolvedProgram lowered;
     size_t i;
 
-    if (arena == NULL || prog == NULL || out_c == NULL) {
+    if (arena == NULL || prog == NULL || shared == NULL || main_c == NULL ||
+        count > MB_C99_MAX_SHARDS || (sharded && (shards == NULL || shared == main_c)) ||
+        (!sharded && shared != main_c)) {
         return false;
+    }
+
+    if (sharded) {
+        if (shared->len || main_c->len) { return false; }
+        for (i = 0u; i < count; ++i) {
+            if (&shards[i] == shared || &shards[i] == main_c || shards[i].len) { return false; }
+        }
+        mb_strbuf_push_cstr(shared, "#ifndef MBLAZE_GENERATED_SHARED_H\n"
+            "#define MBLAZE_GENERATED_SHARED_H\n#define MBLAZE_SHARDED 1\n");
+        mb_strbuf_push_cstr(main_c, "#include \"shared.h\"\n"
+            "#ifdef MBLAZE_DEFINE_CORE_STATE\nMBLAZE_DEFINE_CORE_STATE\n#endif\n"
+            "#ifdef MBLAZE_DEFINE_HOST_STATE\nMBLAZE_DEFINE_HOST_STATE\n#endif\n"
+            "#ifdef MBLAZE_DEFINE_OS_STATE\nMBLAZE_DEFINE_OS_STATE\n#endif\n"
+            "#ifdef MBLAZE_DEFINE_STD_STATE\nMBLAZE_DEFINE_STD_STATE\n#endif\n"
+            "#ifdef MBLAZE_DEFINE_SYS_STATE\nMBLAZE_DEFINE_SYS_STATE\n#endif\n");
+        for (i = 0u; i < count; ++i) {
+            mb_strbuf_push_cstr(&shards[i], "#include \"shared.h\"\ntypedef int mb_shard_nonempty_");
+            mb_strbuf_push_u64(&shards[i], i);
+            mb_strbuf_push_cstr(&shards[i], ";\n");
+        }
     }
 
     lowered = *prog;
@@ -24602,57 +24662,7 @@ bool mb_emit_c99(
         mb_strbuf_push_str(out_c, prog->enums[i]->name);
         mb_strbuf_push_cstr(out_c, ";\n");
     }
-    /* 1b. Fixed-size array slice typedefs (`&[[T; N]]` / `&mut [[T; N]]`) */
-    MbStrBuf deferred_named_arr_slices;
-    mb_strbuf_init(&deferred_named_arr_slices);
-    {
-        MbArrSliceSeen seen;
-        size_t j;
-        memset(&seen, 0, sizeof(seen));
-        seen.named_arr_out = &deferred_named_arr_slices;
-        for (i = 0u; i < prog->struct_count; i += 1u) {
-            if (em_is_partial(&em) && prog->structs[i]->resolve_failed) { continue; }
-            for (j = 0u; j < prog->structs[i]->field_count; j += 1u) {
-                collect_arr_slice_ty(arena, out_c, &seen, prog->structs[i]->fields[j].ty);
-            }
-        }
-        for (i = 0u; i < prog->enum_count; i += 1u) {
-            if (em_is_partial(&em) && prog->enums[i]->resolve_failed) { continue; }
-            for (j = 0u; j < prog->enums[i]->variant_count; j += 1u) {
-                size_t k;
-                for (k = 0u; k < prog->enums[i]->variants[j].tuple_count; k += 1u) {
-                    collect_arr_slice_ty(arena, out_c, &seen, prog->enums[i]->variants[j].tuple_tys[k]);
-                }
-                for (k = 0u; k < prog->enums[i]->variants[j].field_count; k += 1u) {
-                    collect_arr_slice_ty(arena, out_c, &seen, prog->enums[i]->variants[j].fields[k].ty);
-                }
-            }
-        }
-        for (i = 0u; i < prog->fn_count; i += 1u) {
-            for (j = 0u; j < prog->fns[i]->param_count; j += 1u) {
-                collect_arr_slice_ty(arena, out_c, &seen, prog->fns[i]->params[j].ty);
-            }
-            collect_arr_slice_ty(arena, out_c, &seen, prog->fns[i]->ret_ty);
-            if (!em_is_partial(&em) || !prog->fns[i]->resolve_failed) {
-                collect_arr_slice_expr(arena, out_c, &seen, prog->fns[i]->body);
-            }
-        }
-        if (em_is_partial(&em)) {
-            /* Even a zero-initialized placeholder needs its declared type. */
-            for (i = 0u; i < prog->const_count; i += 1u) {
-                if (!em_skip_const_static(&em, prog->consts[i])) {
-                    collect_arr_slice_ty(arena, out_c, &seen, prog->consts[i]->const_ty);
-                }
-            }
-            for (i = 0u; i < prog->static_count; i += 1u) {
-                if (!em_skip_const_static(&em, prog->statics[i])) {
-                    collect_arr_slice_ty(arena, out_c, &seen, prog->statics[i]->const_ty);
-                }
-            }
-        }
-    }
-    /* 1c. dyn Trait fat-pointer & vtable struct definitions (define all MbDyn_* first so
-     * vtable methods may take other `MbDyn_*` fat pointers by value, e.g. `Workers::run(..., &dyn Fn)`). */
+    /* Define all fat pointers before types that contain them by value. */
     for (i = 0u; i < prog->dyn_trait_count; i += 1u) {
         const MbDynTraitRec *dt = &prog->dyn_traits[i];
         mb_strbuf_push_cstr(out_c, "typedef struct MbVtable_");
@@ -24667,35 +24677,6 @@ bool mb_emit_c99(
         mb_strbuf_push_cstr(out_c, " *vtable; } MbDyn_");
         mb_strbuf_push_str(out_c, dt->name);
         mb_strbuf_push_cstr(out_c, ";\n");
-    }
-    for (i = 0u; i < prog->dyn_trait_count; i += 1u) {
-        const MbDynTraitRec *dt = &prog->dyn_traits[i];
-        const MbItem *tr = dt->trait_item;
-        size_t m;
-        mb_strbuf_push_cstr(out_c, "struct MbVtable_");
-        mb_strbuf_push_str(out_c, dt->name);
-        mb_strbuf_push_cstr(out_c, " {\n");
-        mb_strbuf_push_cstr(out_c, "    MbLayout _mb_layout;\n    void (*_mb_drop)(void *);\n");
-        if (em.error_display && mb_str_eq_cstr(dt->name, "Error")) {
-            mb_strbuf_push_cstr(out_c, "    const MbVtable_Display *_mb_display;\n");
-        }
-        if (tr->method_count != 0u) {
-            for (m = 0u; m < tr->method_count; m += 1u) {
-                const MbItem *tm = tr->methods[m];
-                size_t a;
-                mb_strbuf_push_cstr(out_c, "    ");
-                push_c_type(out_c, tm->ret_ty);
-                mb_strbuf_push_cstr(out_c, " (*");
-                mb_strbuf_push_str(out_c, tm->name);
-                mb_strbuf_push_cstr(out_c, ")(void *data");
-                for (a = 0u; a < tm->param_count; a += 1u) {
-                    mb_strbuf_push_cstr(out_c, ", ");
-                    push_c_val_type(out_c, tm->params[a].ty);
-                }
-                mb_strbuf_push_cstr(out_c, ");\n");
-            }
-        }
-        mb_strbuf_push_cstr(out_c, "};\n");
     }
     if (prog->struct_count > 0u || prog->enum_count > 0u || prog->dyn_trait_count > 0u) {
         mb_strbuf_push_char(out_c, '\n');
@@ -24729,6 +24710,7 @@ bool mb_emit_c99(
         mb_strbuf_push_str(out_c, en->name);
         mb_strbuf_push_cstr(out_c, "__Tag;\n\n");
         if (custom_discriminants(en)) {
+            if (sharded) { out_c = &helpers; }
             mb_strbuf_push_cstr(out_c, "static inline int64_t ");
             mb_strbuf_push_str(out_c, en->name);
             mb_strbuf_push_cstr(out_c, "__mb_discriminant(uint32_t tag) {\n    static const int64_t values[] = {");
@@ -24737,15 +24719,17 @@ bool mb_emit_c99(
                 push_discriminant(out_c, en->variants[j].discriminant_value);
             }
             mb_strbuf_push_cstr(out_c, "};\n    return values[tag];\n}\n\n");
+            out_c = shared;
         }
     }
 
-    /* 3. Topologically ordered struct & enum definitions */
+    /* 3. Topologically ordered struct, enum and slice definitions */
+    MbTypeDefs defs = { .em = &em };
     if (prog->struct_count > 0u) {
-        struct_state = (uint8_t *)mb_arena_alloc_array(arena, prog->struct_count, sizeof(uint8_t), 1u);
+        defs.struct_state = (uint8_t *)mb_arena_alloc_array(arena, prog->struct_count, sizeof(uint8_t), 1u);
     }
     if (prog->enum_count > 0u) {
-        enum_state = (uint8_t *)mb_arena_alloc_array(arena, prog->enum_count, sizeof(uint8_t), 1u);
+        defs.enum_state = (uint8_t *)mb_arena_alloc_array(arena, prog->enum_count, sizeof(uint8_t), 1u);
     }
     if (em_is_partial(&em)) {
         /* Define placeholders before their by-value dependents. */
@@ -24753,33 +24737,93 @@ bool mb_emit_c99(
             const MbItem *s = prog->structs[i];
             if (!s->resolve_failed) { continue; }
             if (!is_core_rt_struct_name(s->name)) { emit_partial_type_def(out_c, s->name); }
-            struct_state[i] = 2u;
+            defs.struct_state[i] = 2u;
         }
         for (i = 0u; i < prog->enum_count; i += 1u) {
             const MbItem *en = prog->enums[i];
             if (!en->resolve_failed) { continue; }
             emit_partial_type_def(out_c, en->name);
-            enum_state[i] = 2u;
+            defs.enum_state[i] = 2u;
         }
     }
     for (i = 0u; i < prog->struct_count; i += 1u) {
-        emit_struct_def_topo(prog, out_c, i, struct_state, enum_state);
+        emit_struct_def_topo(prog, out_c, i, &defs);
     }
     for (i = 0u; i < prog->enum_count; i += 1u) {
-        emit_enum_def_topo(prog, out_c, i, struct_state, enum_state);
+        emit_enum_def_topo(prog, out_c, i, &defs);
     }
+    defs.types_complete = true;
     if (prog->struct_count > 0u || prog->enum_count > 0u) {
         mb_strbuf_push_char(out_c, '\n');
     }
-    if (deferred_named_arr_slices.len > 0u) {
-        mb_strbuf_push_str(out_c, mb_strbuf_as_str(&deferred_named_arr_slices));
-        mb_strbuf_push_char(out_c, '\n');
+    for (i = 0u; i < prog->fn_count; ++i) {
+        const MbItem *fn = prog->fns[i];
+        collect_arr_slice_ty(arena, out_c, &defs, fn->impl_target_ty);
+        for (size_t j = 0u; j < fn->param_count; ++j) {
+            collect_arr_slice_ty(arena, out_c, &defs, fn->params[j].ty);
+        }
+        for (size_t j = 0u; j < fn->using_count; ++j) {
+            collect_arr_slice_ty(arena, out_c, &defs, fn->usings[j].ty);
+        }
+        collect_arr_slice_ty(arena, out_c, &defs, fn->ret_ty);
     }
-    mb_strbuf_free(&deferred_named_arr_slices);
+    for (i = 0u; i < prog->dyn_trait_count; ++i) {
+        const MbItem *tr = prog->dyn_traits[i].trait_item;
+        for (size_t m = 0u; m < tr->method_count; ++m) {
+            const MbItem *method = tr->methods[m];
+            for (size_t j = 0u; j < method->param_count; ++j) {
+                collect_arr_slice_ty(arena, out_c, &defs, method->params[j].ty);
+            }
+            collect_arr_slice_ty(arena, out_c, &defs, method->ret_ty);
+        }
+    }
+    for (i = 0u; i < prog->dyn_impl_count; ++i) {
+        collect_arr_slice_ty(arena, out_c, &defs, prog->dyn_impls[i].concrete_ty);
+    }
+    for (i = 0u; i < prog->const_count; ++i) {
+        if (!em_skip_const_static(&em, prog->consts[i])) {
+            collect_arr_slice_ty(arena, out_c, &defs, prog->consts[i]->const_ty);
+        }
+    }
+    for (i = 0u; i < prog->static_count; ++i) {
+        if (!em_skip_const_static(&em, prog->statics[i])) {
+            collect_arr_slice_ty(arena, out_c, &defs, prog->statics[i]->const_ty);
+        }
+    }
 
-    reflect_helper_offset = out_c->len;
+    /* Vtable signatures may use slices of arrays of complete named types. */
+    for (i = 0u; i < prog->dyn_trait_count; i += 1u) {
+        const MbDynTraitRec *dt = &prog->dyn_traits[i];
+        const MbItem *tr = dt->trait_item;
+        size_t m;
+        mb_strbuf_push_cstr(out_c, "struct MbVtable_");
+        mb_strbuf_push_str(out_c, dt->name);
+        mb_strbuf_push_cstr(out_c, " {\n");
+        mb_strbuf_push_cstr(out_c, "    MbLayout _mb_layout;\n    void (*_mb_drop)(void *);\n");
+        if (em.error_display && mb_str_eq_cstr(dt->name, "Error")) {
+            mb_strbuf_push_cstr(out_c, "    const MbVtable_Display *_mb_display;\n");
+        }
+        if (tr->method_count != 0u) {
+            for (m = 0u; m < tr->method_count; m += 1u) {
+                const MbItem *tm = tr->methods[m];
+                size_t a;
+                mb_strbuf_push_cstr(out_c, "    ");
+                push_c_type(out_c, tm->ret_ty);
+                mb_strbuf_push_cstr(out_c, " (*");
+                mb_strbuf_push_str(out_c, tm->name);
+                mb_strbuf_push_cstr(out_c, ")(void *data");
+                for (a = 0u; a < tm->param_count; a += 1u) {
+                    mb_strbuf_push_cstr(out_c, ", ");
+                    push_c_decl(out_c, tm->params[a].ty, mb_str_empty());
+                }
+                mb_strbuf_push_cstr(out_c, ");\n");
+            }
+        }
+        mb_strbuf_push_cstr(out_c, "};\n");
+    }
 
-    /* 4. Enum constructor helpers */
+    /* 4. Constructors can escape as function pointers. Give each one a
+     * single address even when two shards independently take its address. */
     reflect_helper_offset = out_c->len;
     for (i = 0u; i < prog->enum_count; i += 1u) {
         const MbItem *en = prog->enums[i];
@@ -24788,12 +24832,14 @@ bool mb_emit_c99(
         for (j = 0u; j < en->variant_count; j += 1u) {
             const MbVariantDecl *vd = &en->variants[j];
             size_t k;
-            mb_strbuf_push_cstr(out_c, "static inline ");
+            MbStr ctor = iter_format(&em, "%.*s__make_%.*s", (int)en->name.len, en->name.ptr,
+                                     (int)vd->name.len, vd->name.ptr);
+            if (sharded) { out_c = symbol_shard(shards, count, ctor); }
+            size_t decl = out_c->len;
+            if (!sharded) { mb_strbuf_push_cstr(out_c, "static inline "); }
             mb_strbuf_push_str(out_c, en->name);
             mb_strbuf_push_char(out_c, ' ');
-            mb_strbuf_push_str(out_c, en->name);
-            mb_strbuf_push_cstr(out_c, "__make_");
-            mb_strbuf_push_str(out_c, vd->name);
+            mb_strbuf_push_str(out_c, ctor);
             mb_strbuf_push_char(out_c, '(');
             if (vd->kind == MB_VAR_TUPLE && vd->tuple_count > 0u) {
                 for (k = 0u; k < vd->tuple_count; k += 1u) {
@@ -24813,7 +24859,9 @@ bool mb_emit_c99(
             } else {
                 mb_strbuf_push_cstr(out_c, "void");
             }
-            mb_strbuf_push_cstr(out_c, ") {\n    ");
+            mb_strbuf_push_char(out_c, ')');
+            share_decl(decls, out_c, decl);
+            mb_strbuf_push_cstr(out_c, " {\n    ");
             mb_strbuf_push_str(out_c, en->name);
             mb_strbuf_push_cstr(out_c, " _v;\n    memset(&_v, 0, sizeof(_v));\n    _v.tag = (uint32_t)");
             mb_strbuf_push_str(out_c, en->name);
@@ -24873,7 +24921,8 @@ bool mb_emit_c99(
         }
     }
 
-    if (uses_host) { mb_strbuf_push_cstr(out_c, "#include \"mblaze_host.h\"\n"); }
+    if (uses_host) { mb_strbuf_push_cstr(sharded ? &helpers : shared, "#include \"mblaze_host.h\"\n"); }
+    em.out = out_c = decls;
 
     /* 5. Forward declarations for all functions, methods, closures, and dyn vtables
      * (emitted BEFORE constants & statics so const arrays/structs can reference fn pointers
@@ -24890,13 +24939,15 @@ bool mb_emit_c99(
             continue;
         }
         if (prog->fns[i]->is_extern_c || !mb_fn_has_definition(prog->fns[i])) { continue; }
-        emit_fn_sig(&em, prog->fns[i]);
+        if (sharded) { mb_strbuf_push_cstr(out_c, "extern "); }
+        emit_fn_sig(&em, prog->fns[i], sharded);
         mb_strbuf_push_cstr(out_c, ";\n");
     }
+    em.out = out_c = shared;
     for (i = 0u; i < prog->dyn_impl_count; i += 1u) {
         const MbDynImplRec *di = &prog->dyn_impls[i];
         const MbDynTraitRec *dt = &prog->dyn_traits[di->dyn_trait_idx];
-        mb_strbuf_push_cstr(out_c, "static const MbVtable_");
+        mb_strbuf_push_cstr(out_c, sharded ? "extern const MbVtable_" : "static const MbVtable_");
         mb_strbuf_push_str(out_c, dt->name);
         mb_strbuf_push_cstr(out_c, " mb_vtable_");
         mb_strbuf_push_str(out_c, dt->name);
@@ -24912,12 +24963,14 @@ bool mb_emit_c99(
     for (i = 0u; i < prog->static_count; i += 1u) {
         const MbItem *s = prog->statics[i];
         if (em_skip_const_static(&em, s)) { continue; }
-        mb_strbuf_push_cstr(out_c, "static ");
+        mb_strbuf_push_cstr(out_c, sharded ? "extern " : "static ");
         push_c_decl(out_c, s->const_ty, s->name);
         mb_strbuf_push_cstr(out_c, ";\n");
     }
+    em.out = out_c = main_c;
     for (i = 0u; i < prog->const_count; i += 1u) {
         const MbItem *c = prog->consts[i];
+        size_t decl = out_c->len;
         if (c->is_anon_const || c->const_val == NULL || mb_type_is_unit(c->const_ty) ||
             em_skip_const_static(&em, c)) {
             continue;
@@ -24937,19 +24990,25 @@ bool mb_emit_c99(
             }
             if (has_overlen_str) {
                 size_t bi;
-                mb_strbuf_push_cstr(out_c, "static const uint8_t _mb_lstr_");
+                if (!sharded) { mb_strbuf_push_cstr(out_c, "static "); }
+                mb_strbuf_push_cstr(out_c, sharded ? "const uint8_t mb_lstr_" : "const uint8_t _mb_lstr_");
                 mb_strbuf_push_u64(out_c, (uint64_t)i);
                 mb_strbuf_push_cstr(out_c, "[");
                 mb_strbuf_push_u64(out_c, (uint64_t)overlen_s.len + 1u);
-                mb_strbuf_push_cstr(out_c, "] = {");
+                mb_strbuf_push_char(out_c, ']');
+                share_decl(shared, out_c, decl);
+                mb_strbuf_push_cstr(out_c, " = {");
                 for (bi = 0u; bi < overlen_s.len; bi += 1u) {
                     if ((bi & 31u) == 0u) { mb_strbuf_push_char(out_c, '\n'); }
                     mb_strbuf_push_u64(out_c, (uint64_t)(unsigned char)overlen_s.ptr[bi]);
                     mb_strbuf_push_cstr(out_c, "u,");
                 }
-                mb_strbuf_push_cstr(out_c, "0u };\nstatic const ");
+                mb_strbuf_push_cstr(out_c, "0u };\n");
+                decl = out_c->len;
+                mb_strbuf_push_cstr(out_c, sharded ? "const " : "static const ");
                 push_c_decl(out_c, c->const_ty, c->name);
-                mb_strbuf_push_cstr(out_c, " = { (const char *)_mb_lstr_");
+                share_decl(shared, out_c, decl);
+                mb_strbuf_push_cstr(out_c, sharded ? " = { (const char *)mb_lstr_" : " = { (const char *)_mb_lstr_");
                 mb_strbuf_push_u64(out_c, (uint64_t)i);
                 mb_strbuf_push_cstr(out_c, ", ");
                 mb_strbuf_push_u64(out_c, (uint64_t)overlen_s.len);
@@ -24965,14 +25024,15 @@ bool mb_emit_c99(
                 mb_strbuf_init(&name);
                 mb_strbuf_push_cstr(&name, "const ");
                 mb_strbuf_push_str(&name, c->name);
-                mb_strbuf_push_cstr(out_c, "static ");
+                if (!sharded) { mb_strbuf_push_cstr(out_c, "static "); }
                 push_c_decl(out_c, c->const_ty, mb_strbuf_as_str(&name));
                 mb_strbuf_free(&name);
             } else {
-                mb_strbuf_push_cstr(out_c, "static const ");
+                mb_strbuf_push_cstr(out_c, sharded ? "const " : "static const ");
                 push_c_decl(out_c, c->const_ty, c->name);
             }
         }
+        share_decl(shared, out_c, decl);
         mb_strbuf_push_cstr(out_c, " = ");
         emit_const_initializer(&em, c, true);
         mb_strbuf_push_cstr(out_c, ";\n");
@@ -24982,7 +25042,7 @@ bool mb_emit_c99(
         if (em_skip_const_static(&em, s)) { continue; }
         /* Rust `static` items may contain interior mutability (`Cell`/`UnsafeCell`/`Atomic*`/`thread_local!`),
          * so always emit mutable C99 `static` storage (never `static const` in .rodata). */
-        mb_strbuf_push_cstr(out_c, "static ");
+        if (!sharded) { mb_strbuf_push_cstr(out_c, "static "); }
         push_c_decl(out_c, s->const_ty, s->name);
         mb_strbuf_push_cstr(out_c, " = ");
         emit_const_initializer(&em, s, false);
@@ -24992,11 +25052,13 @@ bool mb_emit_c99(
         mb_strbuf_push_char(out_c, '\n');
     }
 
-    if (em.const_env != NULL) {
-        mb_const_env_free(em.const_env);
+    /* 7. Function and method definitions. Each shard inherits the completed
+     * header list and prepends its own body-only slice types independently. */
+    MbTypeDefs *body_defs = &defs;
+    if (sharded) {
+        body_defs = mb_arena_alloc_array(arena, count, sizeof(*body_defs), 0u);
+        for (i = 0u; i < count; ++i) { body_defs[i] = defs; }
     }
-
-    /* 7. Function and method definitions */
     for (i = 0u; i < prog->fn_count; i += 1u) {
         const MbItem *fn = prog->fns[i];
         bool trap_fn = (em_is_partial(&em) && fn->resolve_failed) || fn->comptime_erased != NULL;
@@ -25006,7 +25068,18 @@ bool mb_emit_c99(
         em.local_aliases = NULL;
         em.next_tmp = 0u;
         em.drop_locals = NULL;
-        emit_fn_sig(&em, fn);
+        if (sharded) {
+            MbStrBuf symbol;
+            mb_strbuf_init(&symbol);
+            push_fn_c_name(&em, &symbol, fn);
+            em.out = out_c = symbol_shard(shards, count, mb_strbuf_as_str(&symbol));
+            mb_strbuf_free(&symbol);
+        }
+        if (!trap_fn) {
+            MbTypeDefs *local = sharded ? &body_defs[out_c - shards] : &defs;
+            collect_arr_slice_expr(arena, out_c, local, fn->body);
+        }
+        emit_fn_sig(&em, fn, sharded);
         mb_strbuf_push_cstr(out_c, " {\n");
         em.indent = 1u;
 
@@ -25118,7 +25191,11 @@ bool mb_emit_c99(
         mb_strbuf_push_cstr(out_c, "}\n\n");
     }
 
-    /* 7b. Static vtable wrappers & vtable definitions for `dyn Trait` */
+    /* 7b. Vtable thunks use the same partition as ordinary functions. */
+    em.cur_fn = NULL;
+    em.local_aliases = NULL;
+    em.indent = 0u;
+    em.out = out_c = main_c;
     for (i = 0u; i < prog->dyn_impl_count; i += 1u) {
         const MbDynImplRec *di = &prog->dyn_impls[i];
         const MbDynTraitRec *dt = &prog->dyn_traits[di->dyn_trait_idx];
@@ -25128,14 +25205,15 @@ bool mb_emit_c99(
             const MbItem *tm = tr->methods[m];
             const MbItem *cfn = (di->method_fn_idxs[m] >= 0) ? prog->fns[di->method_fn_idxs[m]] : NULL;
             size_t a;
-            mb_strbuf_push_cstr(out_c, "static ");
+            MbStr wrapper = iter_format(&em, "mb_vwrap_%.*s_%.*s_%.*s",
+                (int)dt->name.len, dt->name.ptr, (int)di->concrete_c_name.len,
+                di->concrete_c_name.ptr, (int)tm->name.len, tm->name.ptr);
+            if (sharded) { em.out = out_c = symbol_shard(shards, count, wrapper); }
+            size_t decl = out_c->len;
+            if (!sharded) { mb_strbuf_push_cstr(out_c, "static "); }
             push_c_type(out_c, tm->ret_ty);
-            mb_strbuf_push_cstr(out_c, " mb_vwrap_");
-            mb_strbuf_push_str(out_c, dt->name);
-            mb_strbuf_push_cstr(out_c, "_");
-            mb_strbuf_push_str(out_c, di->concrete_c_name);
-            mb_strbuf_push_cstr(out_c, "_");
-            mb_strbuf_push_str(out_c, tm->name);
+            mb_strbuf_push_char(out_c, ' ');
+            mb_strbuf_push_str(out_c, wrapper);
             mb_strbuf_push_cstr(out_c, "(void *_data");
             for (a = 0u; a < tm->param_count; a += 1u) {
                 MbStrBuf an;
@@ -25146,7 +25224,9 @@ bool mb_emit_c99(
                 push_c_decl(out_c, tm->params[a].ty, mb_strbuf_as_str(&an));
                 mb_strbuf_free(&an);
             }
-            mb_strbuf_push_cstr(out_c, ") {\n    ");
+            mb_strbuf_push_char(out_c, ')');
+            share_decl(decls, out_c, decl);
+            mb_strbuf_push_cstr(out_c, " {\n    ");
             if (cfn != NULL) {
                 bool self_is_dst = (di->concrete_ty != NULL &&
                                     (di->concrete_ty->kind == MB_TY_DYN_TRAIT ||
@@ -25227,20 +25307,32 @@ bool mb_emit_c99(
         }
         /* ISO C99 has no alignof. Use the same named probe as Layout::new. */
         MbStr probe = iter_format(&em, "mb_vlayout_%zu", i);
-        MbStr drop = iter_format(&em, "mb_vdrop_%zu", i);
+        MbStr drop = sharded
+            ? iter_format(&em, "mb_vdrop_%.*s_for_%.*s", (int)dt->name.len, dt->name.ptr,
+                          (int)di->concrete_c_name.len, di->concrete_c_name.ptr)
+            : iter_format(&em, "mb_vdrop_%zu", i);
         bool needs_drop = type_needs_drop(&em, di->concrete_ty);
-        mb_strbuf_push_str(out_c, iter_format(&em, "struct %s { char pad; ", probe.ptr));
-        push_c_decl(out_c, di->concrete_ty, mb_str_from_cstr("value"));
-        mb_strbuf_push_cstr(out_c, "; };\n");
+        mb_strbuf_push_str(main_c, iter_format(&em, "struct %s { char pad; ", probe.ptr));
+        push_c_decl(main_c, di->concrete_ty, mb_str_from_cstr("value"));
+        mb_strbuf_push_cstr(main_c, "; };\n");
         if (needs_drop) {
-            mb_strbuf_push_str(out_c, iter_format(&em, "static void %s(void *data) {\n    ", drop.ptr));
+            if (sharded) {
+                em.next_tmp = 0u;
+                em.out = out_c = symbol_shard(shards, count, drop);
+            }
+            size_t decl = out_c->len;
+            if (!sharded) { mb_strbuf_push_cstr(out_c, "static "); }
+            mb_strbuf_push_str(out_c, iter_format(&em, "void %s(void *data)", drop.ptr));
+            share_decl(decls, out_c, decl);
+            mb_strbuf_push_cstr(out_c, " {\n    ");
             MbType ptr = { .kind = MB_TY_RAW_PTR, .is_mut = true, .inner = di->concrete_ty };
             push_c_decl(out_c, &ptr, mb_str_from_cstr("value"));
             mb_strbuf_push_cstr(out_c, " = data;\n");
             emit_drop_value(&em, di->concrete_ty, mb_str_from_cstr("value"));
             mb_strbuf_push_cstr(out_c, "}\n");
         }
-        mb_strbuf_push_cstr(out_c, "static const MbVtable_");
+        em.out = out_c = main_c;
+        mb_strbuf_push_cstr(out_c, sharded ? "const MbVtable_" : "static const MbVtable_");
         mb_strbuf_push_str(out_c, dt->name);
         mb_strbuf_push_cstr(out_c, " mb_vtable_");
         mb_strbuf_push_str(out_c, dt->name);
@@ -25310,13 +25402,15 @@ bool mb_emit_c99(
                     h *= UINT64_C(1099511628211);
                 }
             }
-            mb_strbuf_push_cstr(out_c, "void mb_lib_keep_");
+            if (sharded) { mb_strbuf_push_cstr(decls, "extern "); }
+            mb_strbuf_push_cstr(decls, "void mb_lib_keep_");
             if (em.crate_prefix.len > 0u) {
-                mb_strbuf_push_str(out_c, em.crate_prefix);
-                mb_strbuf_push_char(out_c, '_');
+                mb_strbuf_push_str(decls, em.crate_prefix);
+                mb_strbuf_push_char(decls, '_');
             }
-            mb_strbuf_push_u64(out_c, h);
-            mb_strbuf_push_cstr(out_c, "(void);\nvoid mb_lib_keep_");
+            mb_strbuf_push_u64(decls, h);
+            mb_strbuf_push_cstr(decls, "(void);\n");
+            mb_strbuf_push_cstr(out_c, "void mb_lib_keep_");
             if (em.crate_prefix.len > 0u) {
                 mb_strbuf_push_str(out_c, em.crate_prefix);
                 mb_strbuf_push_char(out_c, '_');
@@ -25434,10 +25528,19 @@ bool mb_emit_c99(
         mb_strbuf_push_cstr(out_c, "}\n");
     }
 
-    if (em.uses_reflect_lookup) {
+    out_c = shared;
+    if (em.uses_reflect_lookup && sharded) {
+        if (prog->reflect_type_count != 0u) {
+            mb_strbuf_push_cstr(shared, "extern const MbReflectDesc mb_c99_reflected_types[");
+            mb_strbuf_push_u64(shared, prog->reflect_type_count);
+            mb_strbuf_push_cstr(shared, "];\n");
+        }
+        mb_strbuf_push_cstr(decls, "extern const MbReflectDesc *mb_c99_reflect_lookup(MbTypeId id);\n");
+        emit_reflect_lookup(main_c, prog, true);
+    } else if (em.uses_reflect_lookup) {
         MbStrBuf helper;
         mb_strbuf_init(&helper);
-        emit_reflect_lookup(&helper, prog);
+        emit_reflect_lookup(&helper, prog, false);
         mb_strbuf_reserve(out_c, helper.len);
         memmove(out_c->data + reflect_helper_offset + helper.len, out_c->data + reflect_helper_offset,
                 out_c->len - reflect_helper_offset + 1u);
@@ -25447,7 +25550,14 @@ bool mb_emit_c99(
     }
 
     /* Emit the helper before its callers, but omit it in units that never advance a split. */
-    if (em.needs_str_split_next) {
+    if (sharded) {
+        mb_strbuf_push_str(shared, mb_strbuf_as_str(&prototypes));
+        mb_strbuf_push_str(shared, mb_strbuf_as_str(&helpers));
+        if (em.needs_str_split_next) { mb_strbuf_push_cstr(shared, str_split_next); }
+        mb_strbuf_push_cstr(shared, "\n#endif /* MBLAZE_GENERATED_SHARED_H */\n");
+        mb_strbuf_free(&prototypes);
+        mb_strbuf_free(&helpers);
+    } else if (em.needs_str_split_next) {
         size_t helper_len = sizeof(str_split_next) - 1u;
         mb_strbuf_reserve(out_c, helper_len);
         memmove(out_c->data + split_helper_offset + helper_len, out_c->data + split_helper_offset,
@@ -25455,5 +25565,6 @@ bool mb_emit_c99(
         memcpy(out_c->data + split_helper_offset, str_split_next, helper_len);
         out_c->len += helper_len;
     }
+    mb_const_env_free(em.const_env);
     return !em.had_error;
 }

@@ -15,8 +15,13 @@ typedef struct MbHostBlock {
     struct MbHostBlock *next;
     void *data;
 } MbHostBlock;
+#ifdef MBLAZE_SHARDED
+extern MbHostBlock *mb_host_blocks;
+#define MBLAZE_DEFINE_HOST_STATE MbHostBlock *mb_host_blocks;
+#else
 static MbHostBlock *mb_host_blocks;
-static void mb_host_release(void) {
+#endif
+static inline void mb_host_release(void) {
     while (mb_host_blocks != NULL) {
         MbHostBlock *block = mb_host_blocks;
         mb_host_blocks = block->next;

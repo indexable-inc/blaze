@@ -27,7 +27,12 @@ typedef struct MbTestPanicState {
     char msg[256];
 } MbTestPanicState;
 
+#ifdef MBLAZE_SHARDED
+extern MbTestPanicState mb_test_panic_state;
+#define MBLAZE_DEFINE_PANIC_STATE MbTestPanicState mb_test_panic_state;
+#else
 static MbTestPanicState mb_test_panic_state;
+#endif
 
 #define MBLAZE_TEST_EXPECT_PANIC(out_panicked, code_block)                     \
     do {                                                                       \
@@ -2794,9 +2799,26 @@ static inline void MbLocalKey__with(MbLocalKey *key, void (*cb)(void *val, void 
 
 typedef struct MbIpv4Addr { uint8_t octets[4]; } MbIpv4Addr;
 
-static const MbIpv4Addr MB_IPV4_LOCALHOST = { { 127u, 0u, 0u, 1u } };
-static const MbIpv4Addr MB_IPV4_UNSPECIFIED = { { 0u, 0u, 0u, 0u } };
-static const MbIpv4Addr MB_IPV4_BROADCAST = { { 255u, 255u, 255u, 255u } };
+/* In sharded programs only shard_main.c expands the definitions. Preserve
+ * address identity even for immutable objects exposed through the runtime. */
+#define MBLAZE_IPV4_CONSTANTS(linkage)                                          \
+    linkage const MbIpv4Addr MB_IPV4_LOCALHOST = { { 127u, 0u, 0u, 1u } };     \
+    linkage const MbIpv4Addr MB_IPV4_UNSPECIFIED = { { 0u, 0u, 0u, 0u } };    \
+    linkage const MbIpv4Addr MB_IPV4_BROADCAST = { { 255u, 255u, 255u, 255u } };
+#ifdef MBLAZE_SHARDED
+extern const MbIpv4Addr MB_IPV4_LOCALHOST, MB_IPV4_UNSPECIFIED, MB_IPV4_BROADCAST;
+extern const MbLocation mb_default_caller;
+#ifndef MBLAZE_TEST_CATCH_PANIC
+#define MBLAZE_DEFINE_PANIC_STATE
+#endif
+#define MBLAZE_DEFINE_CORE_STATE                                              \
+    MBLAZE_DEFINE_PANIC_STATE                                                 \
+    MBLAZE_IPV4_CONSTANTS()                                                   \
+    const MbLocation mb_default_caller = { "<caller>", 8u, 1u, 1u };
+#else
+MBLAZE_IPV4_CONSTANTS(static)
+#undef MBLAZE_IPV4_CONSTANTS
+#endif
 
 static inline MbIpv4Addr mb_ipv4_addr_new(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
     MbIpv4Addr addr = { { a, b, c, d } };
@@ -2900,8 +2922,12 @@ static inline MbLocation mb_location_caller(const char *file, uint32_t line, uin
 }
 
 static inline const MbLocation *MbLocation__caller(void) {
+#ifdef MBLAZE_SHARDED
+    return &mb_default_caller;
+#else
     static const MbLocation caller = { "<caller>", 8u, 1u, 1u };
     return &caller;
+#endif
 }
 
 /* Address-only pointers must not be dereferenced without valid storage. */

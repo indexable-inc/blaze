@@ -59,6 +59,19 @@ typedef uint64_t (*MbHashFn)(const void *key, uint64_t seed0, uint64_t seed1, vo
 typedef bool (*MbEqFn)(const void *a, const void *b, void *ctx);
 typedef void (*MbStdPanicHook)(const char *msg, const char *file, uint32_t line, void *ctx);
 
+typedef struct MbStdRuntimeState {
+    MbStdPanicHook panic_hook;
+    void *panic_hook_ctx;
+    MbOsErr last_os_err;
+    MbAtomicUsize live_alloc_count;
+    MbAtomicUsize live_alloc_bytes;
+} MbStdRuntimeState;
+
+#ifdef MBLAZE_SHARDED
+extern MbStdRuntimeState mb_std_state;
+#define MBLAZE_DEFINE_STD_STATE MbStdRuntimeState mb_std_state;
+#endif
+
 void mb_std_set_panic_hook(MbStdPanicHook hook, void *ctx);
 void mb_std_panic(const char *msg, const char *file, uint32_t line);
 MbOsErr mb_std_last_os_err(void);

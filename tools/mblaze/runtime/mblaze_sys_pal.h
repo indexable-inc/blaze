@@ -16,6 +16,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef MBLAZE_SHARDED
+#include "mblaze_sys_state.h"
+#endif
 
 #if defined(__APPLE__) || defined(__linux__) || defined(__unix__)
 #include <fcntl.h>

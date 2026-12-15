@@ -1507,10 +1507,18 @@ static inline const char *mb_os_args_get(const MbOsArgs *args, size_t idx) {
     return args->argv[idx];
 }
 
-/* Single-TU process args slot (matches mblaze single-file Stage-1 C output). */
+/* Generated shards share the slot initialized by the entry point. */
+#ifdef MBLAZE_SHARDED
+extern MbOsArgs mb_os_process_args;
+#define MBLAZE_DEFINE_OS_STATE MbOsArgs mb_os_process_args;
+#endif
 static inline MbOsArgs *mb_os_process_args_slot(void) {
+#ifdef MBLAZE_SHARDED
+    return &mb_os_process_args;
+#else
     static MbOsArgs slot = { 0, NULL };
     return &slot;
+#endif
 }
 
 static inline void mb_os_args_init(int argc, const char *const *argv) {

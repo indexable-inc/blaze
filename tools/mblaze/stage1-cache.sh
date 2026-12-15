@@ -1,24 +1,114 @@
 #!/bin/sh
 # stage1-cache.sh obj|bin target opt cache-dir compiler input...
+# stage1-cache.sh shards target opt cache-dir compiler manifest count jobs shims...
 set -eu
 export LC_ALL=C
 kind=$1 target=$2 opt=$3 cache=$4 cc=$5
 shift 5
+case $target in -*) target=./$target ;; esac
+case $cache in -*) cache=./$cache ;; esac
+if [ "$kind" != shard ] && [ -d "$target" ]; then
+    echo "Stage-1 output is a directory: $target" >&2
+    exit 1
+fi
+shared=
+if [ "$kind" = shards ]; then
+    manifest=$1 count=$2 jobs=$3
+    shift 3
+    case $manifest in -*) manifest=./$manifest ;; esac
+    case $count in
+        ''|*[!0-9]*|0*|????*) echo "SHARDS must be in 1..256" >&2; exit 1 ;;
+    esac
+    if [ "$count" -gt 256 ]; then echo "SHARDS must be in 1..256" >&2; exit 1; fi
+    case $jobs in
+        ''|*[!0-9]*|0*) echo "JOBS must be a positive decimal integer" >&2; exit 1 ;;
+    esac
+    if [ "${#jobs}" -gt 3 ] || [ "$jobs" -gt "$((count + 1))" ]; then
+        jobs=$((count + 1))
+    fi
+    # Snapshot and validate all filenames before passing them to xargs. Each
+    # invocation gets private objects, even on a cache miss with sharing off.
+    work=$(mktemp -d "$target.shards.XXXXXX")
+    trap 'rm -rf "$work"' 0
+    trap 'exit 1' HUP INT TERM
+    case $manifest in
+        */*) dir=${manifest%/*} ;;
+        *) dir=. ;;
+    esac
+    awk -v n="$count" 'BEGIN {
+        print "shard_main.c"
+        for (i = 0; i < n; i++) printf "shard_%02d.c\n", i
+    }' > "$work/list"
+    cmp -s "$work/list" "$manifest" || {
+        echo "Invalid Stage-1 shard manifest: $manifest" >&2
+        exit 1
+    }
+    cp "$dir/shared.h" "$work/shared.h"
+    # A 255 exit can make xargs return while peers still use $work. Use
+    # ordinary failure and skip queued compiles until all workers drain.
+    if ! xargs -n 1 -P "$jobs" sh -c '
+        [ ! -f "$3/failed" ] || exit 1
+        sh "$@" || { : > "$3/failed"; exit 1; }
+    ' worker "$0" shard "$work" "$opt" "$cache" "$cc" "$dir" < "$work/list"; then
+        echo "Stage-1 shard compilation failed: $manifest" >&2
+        exit 1
+    fi
+
+    if [ -f "$work/failed" ] || ! cmp -s "$dir/shared.h" "$work/shared.h" ||
+            ! cmp -s "$manifest" "$work/list"; then
+        echo "Stage-1 workers failed or emission changed during compilation: $manifest" >&2
+        exit 1
+    fi
+    hits=0 total=0 shims=$#
+    while IFS= read -r src || [ -n "$src" ]; do
+        obj=$work/${src%.c}.o
+        if [ ! -s "$obj" ]; then echo "Missing Stage-1 object: $obj" >&2; exit 1; fi
+        if [ -f "$obj.hit" ]; then hits=$((hits + 1)); fi
+        total=$((total + 1))
+        set -- "$@" "$obj"
+    done < "$work/list"
+    # Preserve the original generated-code-before-runtime link order.
+    while [ "$shims" -gt 0 ]; do
+        shim=$1
+        shift
+        case $shim in -*) shim=./$shim ;; esac
+        set -- "$@" "$shim"
+        shims=$((shims - 1))
+    done
+    echo "$hits/$total shards cached, $((total - hits)) compiled"
+    sh "$0" bin "$target" "$opt" "$cache" "$cc" "$@"
+    exit 0
+elif [ "$kind" = shard ]; then
+    shared=$1/shared.h
+    target=$target/${2%.c}.o
+    set -- "$1/$2"
+    kind=obj
+fi
 case $kind in
-    obj) flags="-std=c99 -O$opt -DMBLAZE_PTHREADS -pthread -I runtime"; suffix=.o ;;
-    bin) flags=-pthread; suffix= ;;
+    obj)
+        [ "$#" -eq 1 ] || { echo "Expected one Stage-1 C source" >&2; exit 1; }
+        case $1 in -*) set -- "./$1" ;; esac
+        flags="-std=c99 -O$opt -DMBLAZE_PTHREADS -pthread -I runtime"
+        # Both shims must see the extern declarations owned by shard_main.c.
+        case ${1##*/} in mblaze_std_shim.c|mblaze_sys_bridge.c)
+            flags="$flags -DMBLAZE_SHARDED=1" ;;
+        esac
+        suffix=.o ;;
+    bin) flags="-pthread ${LDFLAGS-} -lm"; suffix= ;;
     *) echo "Unknown Stage-1 artifact: $kind" >&2; exit 1 ;;
 esac
 
-# The compiler command can include a launcher and arguments.
+# A literal compiler path may contain spaces. Otherwise CC can include
+# a launcher and whitespace-separated arguments, without shell evaluation.
 compiler() (
     set -f
+    if [ -f "$cc" ]; then "$cc" "$@"; exit; fi
     $cc "$@"
 )
 
 work=$(mktemp -d "$target.XXXXXX")
 data= meta=
-trap 'rm -f "$data" "$meta"; rm -rf "$work"' EXIT
+trap 'rm -f "$data" "$meta"; rm -rf "$work"' 0
 trap 'exit 1' HUP INT TERM
 # Mach-O ad hoc signatures include the link output's basename.
 tmp=$work/stage1-blaze-bootstrap$suffix
@@ -32,7 +122,8 @@ install_output() {
 # without changing either the command line or --version.
 tool_ids() (
     set -f
-    for arg in $cc; do
+    if [ -f "$cc" ]; then set -- "$cc"; else set -- $cc; fi
+    for arg do
         case $arg in -*) continue ;; esac
         if path=$(command -v "$arg") && [ -f "$path" ]; then
             sha "$path" || exit 1
@@ -50,8 +141,12 @@ tool_ids() (
 object_inputs() {
     # Keep raw source and runtime headers in the key. Probe the actual
     # include search too, including system headers and __FILE__ expansions.
-    # -P omits line markers containing the output-specific main.c path.
+    # -P omits line markers containing output-specific paths.
     compiler -E -P $flags "$1" -o "$work/preprocessed" || return 1
+    if [ -n "$shared" ]; then
+        printf '%s\n' "${1##*/}"
+        sha < "$shared" || return 1
+    fi
     sha - runtime/*.h < "$1" || return 1
     sha < "$work/preprocessed"
 }
@@ -80,7 +175,7 @@ if [ -n "$cache" ]; then
         for file do sha < "$file" >> "$work/inputs"; done
         inputs=$(sha < "$work/inputs")
     fi
-    printf '%s\0' stage1-v2 "$kind" "$opt" "$cc" "$version" "$tools" "$flags" "$inputs" \
+    printf '%s\0' stage1-v4 "$kind" "$opt" "$cc" "$version" "$tools" "$flags" "$inputs" \
         "${PATH-}" "${CPATH-}" "${C_INCLUDE_PATH-}" "${LIBRARY_PATH-}" \
         "${COMPILER_PATH-}" "${GCC_EXEC_PREFIX-}" "${SOURCE_DATE_EPOCH-}" \
         "${SDKROOT-}" "${DEVELOPER_DIR-}" "${MACOSX_DEPLOYMENT_TARGET-}" \
@@ -103,6 +198,7 @@ if [ -n "$cache" ]; then
                 if { [ "$kind" = bin ] && [ ! -x "$target" ]; } || ! cmp -s "$tmp" "$target"; then
                     install_output
                 fi
+                if [ -n "$shared" ]; then : > "$target.hit"; fi
                 exit 0
             fi
             rm -f "$tmp"
@@ -114,7 +210,13 @@ fi
 if [ "$kind" = obj ]; then
     compiler $flags -c "$@" -o "$tmp"
 else
-    compiler $flags "$@" -o "$tmp"
+    # Libraries must follow their users on linkers with --as-needed.
+    set -f
+    compiler "$@" $flags -o "$tmp"
+fi
+if [ ! -s "$tmp" ]; then
+    echo "Compiler produced no Stage-1 output for $target" >&2
+    exit 1
 fi
 if [ -n "$cache" ]; then
     if [ "$kind" = obj ]; then

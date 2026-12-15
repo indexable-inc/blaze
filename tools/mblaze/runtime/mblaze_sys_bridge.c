@@ -224,9 +224,12 @@ static void mb_sys_store_size_relaxed(size_t *p, size_t v) {
 #endif
 }
 
+#ifndef MBLAZE_SHARDED
+static MbSysRuntimeState mb_sys_state;
+#endif
+
 size_t mb_sys_page_size(void) {
-    static size_t cached_page = 0u;
-    size_t detected = mb_sys_load_size_relaxed(&cached_page);
+    size_t detected = mb_sys_load_size_relaxed(&mb_sys_state.cached_page);
 
     if (detected != 0u) {
         return detected;
@@ -252,7 +255,7 @@ size_t mb_sys_page_size(void) {
     if (!mb_sys_is_pow2_size(detected)) {
         detected = 4096u;
     }
-    mb_sys_store_size_relaxed(&cached_page, detected);
+    mb_sys_store_size_relaxed(&mb_sys_state.cached_page, detected);
     return detected;
 }
 
@@ -1869,16 +1872,13 @@ bool mb_sys_sleep_ns(uint64_t ns, MbSysErr *err_out) {
 }
 
 /* Deterministic SplitMix64 entropy override for reproducible bootstrap builds. */
-static bool g_entropy_deterministic = false;
-static uint64_t g_entropy_state = UINT64_C(0);
-
 void mb_sys_entropy_set_deterministic(bool enabled, uint64_t seed) {
-    g_entropy_deterministic = enabled;
-    g_entropy_state = seed;
+    mb_sys_state.entropy_deterministic = enabled;
+    mb_sys_state.entropy_state = seed;
 }
 
 bool mb_sys_entropy_is_deterministic(void) {
-    return g_entropy_deterministic;
+    return mb_sys_state.entropy_deterministic;
 }
 
 static uint64_t mb_sys_splitmix64_next(uint64_t *state) {
@@ -1938,10 +1938,10 @@ bool mb_sys_getentropy(void *buf, size_t len, MbSysErr *err_out) {
         return false;
     }
 
-    if (g_entropy_deterministic) {
+    if (mb_sys_state.entropy_deterministic) {
         size_t offset = 0u;
         while (offset < len) {
-            uint64_t word = mb_sys_splitmix64_next(&g_entropy_state);
+            uint64_t word = mb_sys_splitmix64_next(&mb_sys_state.entropy_state);
             size_t j;
             for (j = 0u; j < 8u && offset < len; ++j, ++offset) {
                 dst[offset] = (uint8_t)((word >> (j * 8u)) & UINT64_C(0xFF));
