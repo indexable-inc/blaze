@@ -518,28 +518,32 @@ pub(crate) fn seal_into<A: core::alloc::Allocator>(
     Sealed { header, footer: footer(head, digest), described: Described { namespace, count, index_at, digest }, temperature, len }
 }
 
-/// Seal a single record whose producer has already filled its final file range.
-/// The slice must have the exact measured size, including BLPS tail padding.
-pub(super) fn seal_one_in_place(namespace: Namespace, key: ContentId, tag: Tag, len: u32, bytes: &mut [u8]) -> Option<Described> {
+/// The payload is either a borrowed producer buffer or a slice of the final
+/// mapping. Both paths hash exactly the same three spans, without concatenation.
+pub(super) fn seal_one(
+    namespace: Namespace, key: ContentId, tag: Tag, head: &mut [u8], payload: &[u8], tail: &mut [u8],
+) -> Option<Described> {
     let at = HEADER.widen_to::<u64>();
+    let end = head.len().checked_add(payload.len())?;
+    let len = u32::try_from(end.checked_sub(HEADER)?).ok()?;
     let index_at = aligned(at + u64::from(len));
     let total = index_at + (ENTRY + FOOTER).widen_to::<u64>();
-    if total > SEGMENT_MOST || bytes.len().widen_to::<u64>() != total {
+    if total > SEGMENT_MOST || end.checked_add(tail.len())?.widen_to::<u64>() != total {
         return None;
     }
-    let end = HEADER + len.widen_to::<usize>();
-    // fits: the entire segment was just measured against this slice.
-    let index = index_at.narrow_or_stop::<usize>();
-    let crc = record_crc(&key, tag, &bytes[HEADER..end]);
+    let index = tail.len() - ENTRY - FOOTER;
+    let crc = crc32c::extend(record_crc(&key, tag, head.get(HEADER..)?), payload);
     let entry = Entry { key, tag, at, len, crc };
-    bytes[..HEADER].copy_from_slice(&header(namespace));
-    bytes[end..index].fill(0);
-    bytes[index..index + ENTRY].copy_from_slice(&entry.encode_array());
+    head[..HEADER].copy_from_slice(&header(namespace));
+    tail[..index].fill(0);
+    tail[index..index + ENTRY].copy_from_slice(&entry.encode_array());
     let foot = index + ENTRY;
-    bytes[foot..foot + 16].copy_from_slice(&footer_head(Temperature::for_namespace(namespace), 1, index_at));
-    let (prefix, tail) = bytes.split_at_mut(foot + 16);
-    let digest = ContentId::of(SEGMENT_DIGEST, prefix);
-    tail.copy_from_slice(&digest.0);
+    tail[foot..foot + 16].copy_from_slice(&footer_head(Temperature::for_namespace(namespace), 1, index_at));
+    let (suffix, digest_bytes) = tail.split_at_mut(foot + 16);
+    let mut hash = blaze_ids::Hasher::new(SEGMENT_DIGEST);
+    hash.update(head).update(payload).update(suffix);
+    let digest = hash.finish();
+    digest_bytes.copy_from_slice(&digest.0);
     Some(Described { namespace, count: 1, index_at, digest })
 }
 

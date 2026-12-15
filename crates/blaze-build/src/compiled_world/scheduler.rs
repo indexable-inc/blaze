@@ -4,7 +4,7 @@ use core::alloc::Allocator;
 use core::cmp::Reverse;
 use core::fmt;
 
-use blaze_own::Heap4;
+use blaze_own::{CachePadded, Heap4};
 
 use super::NodeId;
 
@@ -254,10 +254,12 @@ impl<A: Allocator + Copy> DagBuilder<A> {
             starts,
             prerequisites,
             work,
-            ready,
-            reachable_remaining,
-            completed: 0,
-            in_flight: 0,
+            dispatch: CachePadded::new(Dispatch {
+                ready,
+                reachable_remaining,
+                completed: 0,
+                in_flight: 0,
+            }),
         };
         let mut parent = roots / 2;
         while parent > 0 {
@@ -281,6 +283,12 @@ pub struct KahnLptScheduler<A: Allocator + Copy> {
     starts: Vec<usize, A>,
     prerequisites: Vec<NodeId, A>,
     work: Vec<NodeId, A>,
+    dispatch: CachePadded<Dispatch<A>>,
+}
+
+// One owner polls and completes work. Keep its heap header and counts together,
+// isolated from adjacent schedulers without widening the per-node arrays.
+struct Dispatch<A: Allocator + Copy> {
     ready: Vec<NodeId, A>,
     reachable_remaining: u32,
     completed: usize,
@@ -334,7 +342,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         self.offsets.push(self.targets.len());
         node.reachable = self.all || reachable;
         if node.reachable {
-            self.reachable_remaining += 1;
+            self.dispatch.reachable_remaining += 1;
         }
         self.nodes.push(node);
         if self.nodes[id.0 as usize].remaining == 0 {
@@ -404,7 +412,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
 
     /// Includes reachable work already in flight.
     pub fn reachable_remaining(&self) -> u32 {
-        self.reachable_remaining
+        self.dispatch.reachable_remaining
     }
 
     fn promote(&mut self, id: NodeId) {
@@ -413,7 +421,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
             return;
         }
         node.reachable = true;
-        self.reachable_remaining += 1;
+        self.dispatch.reachable_remaining += 1;
         if node.remaining != 0 {
             self.work.push(id);
         } else if node.state == State::Pending {
@@ -428,10 +436,10 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         if root.0 as usize >= self.nodes.len() {
             return Err(SchedulerError::UnknownNode(root));
         }
-        let before = self.reachable_remaining;
+        let before = self.dispatch.reachable_remaining;
         self.promote(root);
         self.promote_ancestors();
-        Ok(self.reachable_remaining - before)
+        Ok(self.dispatch.reachable_remaining - before)
     }
 
     fn promote_ancestors(&mut self) {
@@ -445,8 +453,8 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     }
 
     fn higher(&self, a: usize, b: usize) -> bool {
-        let left = self.ready[a].0;
-        let right = self.ready[b].0;
+        let left = self.dispatch.ready[a].0;
+        let right = self.dispatch.ready[b].0;
         let x = &self.nodes[left as usize];
         let y = &self.nodes[right as usize];
         if x.reachable != y.reachable {
@@ -456,15 +464,15 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     }
 
     fn swap_ready(&mut self, a: usize, b: usize) {
-        self.ready.swap(a, b);
-        self.nodes[self.ready[a].0 as usize].heap_index = a as u32;
-        self.nodes[self.ready[b].0 as usize].heap_index = b as u32;
+        self.dispatch.ready.swap(a, b);
+        self.nodes[self.dispatch.ready[a].0 as usize].heap_index = a as u32;
+        self.nodes[self.dispatch.ready[b].0 as usize].heap_index = b as u32;
     }
 
     fn sift_down(&mut self, mut parent: usize) {
-        while parent < self.ready.len() / 2 {
+        while parent < self.dispatch.ready.len() / 2 {
             let mut child = 2 * parent + 1;
-            if child + 1 < self.ready.len() && self.higher(child + 1, child) {
+            if child + 1 < self.dispatch.ready.len() && self.higher(child + 1, child) {
                 child += 1;
             }
             if !self.higher(child, parent) {
@@ -476,9 +484,9 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     }
 
     fn wake(&mut self, id: NodeId) {
-        let child = self.ready.len();
+        let child = self.dispatch.ready.len();
         self.nodes[id.0 as usize].heap_index = child as u32;
-        self.ready.push(id);
+        self.dispatch.ready.push(id);
         self.sift_up(child);
     }
 
@@ -494,16 +502,16 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     }
 
     pub fn poll_ready(&mut self) -> Option<NodeId> {
-        if self.ready.is_empty() {
+        if self.dispatch.ready.is_empty() {
             return None;
         }
-        let id = self.ready.swap_remove(0);
-        if !self.ready.is_empty() {
-            self.nodes[self.ready[0].0 as usize].heap_index = 0;
+        let id = self.dispatch.ready.swap_remove(0);
+        if !self.dispatch.ready.is_empty() {
+            self.nodes[self.dispatch.ready[0].0 as usize].heap_index = 0;
             self.sift_down(0);
         }
         self.nodes[id.0 as usize].state = State::InFlight;
-        self.in_flight += 1;
+        self.dispatch.in_flight += 1;
         Some(id)
     }
 
@@ -515,11 +523,11 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         }
         entry.state = State::Complete;
         if entry.reachable {
-            self.reachable_remaining -= 1;
+            self.dispatch.reachable_remaining -= 1;
         }
-        self.in_flight -= 1;
-        self.completed += 1;
-        let before = self.ready.len();
+        self.dispatch.in_flight -= 1;
+        self.dispatch.completed += 1;
+        let before = self.dispatch.ready.len();
         let mut head = self.nodes[i].head;
         while head != 0 {
             let (to, next) = self.extra[head - 1];
@@ -529,7 +537,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
         for edge in self.offsets[i]..self.offsets[i + 1] {
             self.release_edge(self.targets[edge]);
         }
-        Ok(WakeReport { newly_ready: self.ready.len() - before })
+        Ok(WakeReport { newly_ready: self.dispatch.ready.len() - before })
     }
 
     fn release_edge(&mut self, to: NodeId) {
@@ -541,19 +549,19 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     }
 
     pub fn is_finished(&self) -> bool {
-        self.completed == self.nodes.len()
+        self.dispatch.completed == self.nodes.len()
     }
 
     pub fn completed_count(&self) -> usize {
-        self.completed
+        self.dispatch.completed
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight
+        self.dispatch.in_flight
     }
 
     pub fn ready_count(&self) -> usize {
-        self.ready.len()
+        self.dispatch.ready.len()
     }
 
     pub fn total_nodes(&self) -> usize {
@@ -561,7 +569,7 @@ impl<A: Allocator + Copy> KahnLptScheduler<A> {
     }
 
     pub fn check_progress(&self) -> Result<(), SchedulerError> {
-        if self.ready.is_empty() && self.in_flight == 0 && !self.is_finished() {
+        if self.dispatch.ready.is_empty() && self.dispatch.in_flight == 0 && !self.is_finished() {
             return Err(SchedulerError::CycleDetected);
         }
         Ok(())

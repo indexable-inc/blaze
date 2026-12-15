@@ -79,6 +79,17 @@ use bstd::task::Scope;
 use crate::engine_body_record::SyncTypedFrom;
 use crate::job_texts::Procs;
 
+/// Keep adjacent worker queues independent, including their parking state.
+type PoolQueue<T> = blaze_own::CachePadded<bstd::sync::chan::OwnedChan<T, SharedAlloc<'static>>>;
+
+fn pool_queue<T>(
+    name: &'static str,
+    capacity: core::num::NonZeroUsize,
+    shared: SharedAlloc<'static>,
+) -> PoolQueue<T> {
+    blaze_own::CachePadded::new(bstd::sync::chan::owned(name, capacity, shared))
+}
+
 /// Narrow public facade for every codegen / JIT worker pool and serial maker in `blaze-cli`.
 pub(crate) struct CodePool;
 
@@ -249,7 +260,7 @@ impl CodePool {
             typing,
             builder,
             watch,
-            shared_front,
+            shared_front.cloned(),
             lto_lir,
             export_override_crates,
             tables,
@@ -346,7 +357,7 @@ impl CodePool {
             typing,
             builder,
             watch,
-            shared_front,
+            shared_front.cloned(),
             lto_lir,
             export_override_crates,
             tables,

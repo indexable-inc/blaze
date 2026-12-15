@@ -26,10 +26,9 @@ use blaze_lir::inline::{InlinePolicy, NoWeights, inline_guided_with_cache};
 use blaze_lir::summary::FnSummary;
 use blaze_lir::{Op, View};
 use blaze_mem::ArenaLocal;
-use blaze_own::{AVec, Alloc, Arc, Erased, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, Arc, CachePadded, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
-use bstd::sync::CachePadded;
 
 use crate::store::StoreSnapshot;
 
@@ -300,7 +299,7 @@ pub(crate) struct CachedBlzlirEntry {
 }
 
 /// Thread-safe, bounded, lock-free-read `BLZLIR03` body cache backed by [`SharedMap`]
-/// (`blaze_reclaim` epoch reads — zero locks and zero shared RMWs on cache hits) for Tier-1 opt
+/// (`blaze_reclaim` epoch reads with borrowed payloads during Tier-1 decoding) for Tier-1 opt
 /// cross-function `inline_guided_with_cache` (Rules 11, 12, 18, 21, 25, 86).
 pub(crate) struct BlzlirBodyCache {
     entries: SharedMap<[u8; 32], CachedBlzlirEntry, SharedAlloc<'static>>,
@@ -407,8 +406,7 @@ impl BlzlirBodyCache {
         true
     }
 
-    /// Zero-copy lock-free lookup returning a shared `Arc` handle to the cached `BLZLIR03` bytes
-    /// and digest (0 locks, 0 RMWs on hit).
+    /// Owned lookup for OSR, which keeps the payload after releasing the map pin.
     pub(crate) fn get(&self, symbol: CodeSymbol) -> Option<CachedBlzlirEntry> {
         let pinned = self.entries.pin();
         pinned.get(&symbol.0).cloned()
@@ -505,11 +503,17 @@ impl<'r, 'a> BlzlirBodies<'r, 'a> {
             while head < frontier.len() && callees.len() < MAX_TIER1_CALLEES_PER_FN {
                 let (sym, depth) = frontier[head];
                 head += 1;
-                let Some(entry) = cache.get(sym) else {
-                    continue;
-                };
-                let Some(mut decoded) = decode_built_lir_in(entry.bytes.as_slice(), scratch) else {
-                    continue;
+                // Borrow one immutable version through decode. Release the epoch before
+                // preparing or verifying the body, without touching its Arc count.
+                let (digest, mut decoded) = {
+                    let pinned = cache.entries.pin();
+                    let Some(entry) = pinned.get(&sym.0) else {
+                        continue;
+                    };
+                    let Some(decoded) = decode_built_lir_in(entry.bytes.as_slice(), scratch) else {
+                        continue;
+                    };
+                    (entry.digest, decoded)
                 };
                 if !decoded.func.view().data_positions.is_empty() {
                     continue;
@@ -529,7 +533,7 @@ impl<'r, 'a> BlzlirBodies<'r, 'a> {
                     }
                 }
                 let idx = callees.len();
-                callees.push(DecodedBlzlirCallee { sym, digest: entry.digest, built: decoded });
+                callees.push(DecodedBlzlirCallee { sym, digest, built: decoded });
                 by_id.0.insert(BodyId(sym.0), idx);
             }
 

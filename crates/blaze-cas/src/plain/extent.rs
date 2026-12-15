@@ -171,16 +171,25 @@ pub(super) fn seal_segment_in_place(ns: Namespace, spec: ExtentSpec, bytes: &mut
         return Err(ExtentError::LengthOverflow);
     }
     let payload = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, bytes.len().widen_to::<u64>()).ok_or(ExtentError::LengthOverflow)?;
-    let start = payload.start;
-    if !spec.extent.matches_bytes(&bytes[payload]) {
+    let (head, rest) = bytes.split_at_mut(payload.start);
+    let (data, tail) = rest.split_at_mut(payload.len());
+    seal_segment_parts(ns, spec, head, data, tail)
+}
+
+pub(super) fn seal_segment_parts(
+    ns: Namespace, spec: ExtentSpec, head: &mut [u8], data: &[u8], tail: &mut [u8],
+) -> Result<(Key, Described), ExtentError> {
+    if head.len() != HEADER + EXTENT_ENVELOPE_HEAD_LEN {
+        return Err(ExtentError::Misaligned);
+    }
+    if !spec.extent.matches_bytes(data) {
         return Err(ExtentError::DigestMismatch);
     }
     let prefix = spec.encode()?;
     let key = prefix_key(&prefix);
-    bytes[HEADER..HEADER + PREFIX].copy_from_slice(&prefix);
-    bytes[HEADER + PREFIX..start].fill(0);
-    let len = record_len(spec.extent.len, false).ok_or(ExtentError::LengthOverflow)?;
-    let described = format::seal_one_in_place(ns, key.0, EXTENT_TAG, len, bytes).ok_or(ExtentError::LengthOverflow)?;
+    head[HEADER..HEADER + PREFIX].copy_from_slice(&prefix);
+    head[HEADER + PREFIX..].fill(0);
+    let described = format::seal_one(ns, key.0, EXTENT_TAG, head, data, tail).ok_or(ExtentError::LengthOverflow)?;
     Ok((key, described))
 }
 

@@ -26,6 +26,8 @@ use crate::Key;
 
 const NS: Namespace = Namespace::LOCAL;
 const PAGE: usize = 16_384;
+// Truncate, Allocate, two payload writes and two framing writes precede Sync.
+const PRIVATE_SYNC: u32 = 6;
 
 fn spec(family: ExtentFamily, bytes: &[u8]) -> ExtentSpec {
     ExtentSpec {
@@ -310,10 +312,68 @@ struct Watched<'a> {
     private: Option<FileName>,
     refused: Option<Completion>,
     refuse: bool,
+    staging: Option<Staging>,
+}
+
+#[derive(Default)]
+struct Staging {
+    allocated: u64,
+    payload_end: u64,
+    pairs: usize,
+    syncing: Option<blaze_core::Tag>,
+    synced: bool,
+    flip: bool,
 }
 
 impl Driver for Watched<'_> {
     fn submit(&mut self, effects: &mut Vec<Effect>) {
+        let mut pair = false;
+        if let Some(stage) = &mut self.staging {
+            for effect in effects.iter() {
+                if let Effect::Truncate { file, len, .. } = effect && file.as_str().contains("/stage-") {
+                    assert_eq!(*len, 0);
+                    assert!(!self.sim.exists(file), "reused another writer's private file");
+                    // A prior boot could have left a longer file at this name.
+                    self.sim.change(file, &vec![0xa5; 8 * PAGE]);
+                    self.private = Some(file.share());
+                } else if let Effect::Allocate { file, len, .. } = effect && file.as_str().contains("/stage-") {
+                    assert_eq!(self.private.as_ref(), Some(file));
+                    assert!(self.sim.contents(file).is_empty());
+                    assert_eq!(stage.allocated, 0);
+                    stage.allocated = *len;
+                } else if let Effect::Sync { file, tag } = effect && Some(file) == self.private.as_ref() {
+                    assert_eq!(stage.pairs, 2);
+                    stage.syncing = Some(*tag);
+                } else if let Effect::Lock { file, .. } = effect && file.as_str().ends_with("/flip") {
+                    assert!(stage.synced, "flip requested before the private sync completed");
+                    stage.flip = true;
+                }
+            }
+            if let [
+                Effect::WriteAt { file, at, bytes, tag },
+                Effect::WriteAt { file: second, at: next, bytes: rest, tag: other },
+            ] = effects.as_slice() && Some(file) == self.private.as_ref() {
+                assert!(!stage.flip && !stage.synced);
+                assert_eq!(file, second);
+                assert_ne!(tag, other);
+                let end = *at + u64::try_from(bytes.len()).unwrap();
+                let limit = *next + u64::try_from(rest.len()).unwrap();
+                assert!(!bytes.is_empty() && !rest.is_empty());
+                if stage.pairs == 0 {
+                    assert_eq!(u64::try_from(self.sim.contents(file).len()).unwrap(), stage.allocated);
+                    assert_eq!(*at, STORE_EXTENT_ALIGNMENT);
+                    assert_eq!(end, *next);
+                    stage.payload_end = limit;
+                } else {
+                    assert_eq!(*at, 0);
+                    assert_eq!(end, STORE_EXTENT_ALIGNMENT);
+                    assert_eq!(*next, stage.payload_end);
+                    assert_eq!(limit, stage.allocated);
+                }
+                stage.pairs += 1;
+                pair = true;
+            }
+        }
         effects.retain(|effect| {
             if let Effect::MapWrite { file, tag, .. } = effect {
                 self.private = Some(file.share());
@@ -325,6 +385,9 @@ impl Driver for Watched<'_> {
             true
         });
         self.sim.submit(effects);
+        if pair {
+            assert_eq!(self.sim.in_flight(), 2, "both disjoint writes must be outstanding before polling");
+        }
     }
 
     fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
@@ -335,6 +398,11 @@ impl Driver for Watched<'_> {
         let first = out.len();
         let n = self.sim.poll(out, until);
         for completion in &mut out[first..] {
+            if let Some(stage) = &mut self.staging && stage.syncing == Some(completion.tag) {
+                assert!(matches!(completion.done, Done::Synced));
+                stage.synced = true;
+                stage.syncing = None;
+            }
             if let Done::MappedWrite(map) = &mut completion.done {
                 self.write_base.set(map.bytes_mut().as_ptr().addr());
             }
@@ -364,7 +432,7 @@ fn producer_writes_the_mapping_or_abandons_without_publishing() {
     let root = test_root();
     let base = Cell::new(0);
     let driver = Watched {
-        sim: Sim::new(18, Faults::default()), write_base: &base, private: None, refused: None, refuse: false,
+        sim: Sim::new(18, Faults::default()), write_base: &base, private: None, refused: None, refuse: false, staging: None,
     };
     let mut w = Driven::with(driver, Path::new("/sim"), cfg(0, 1, &root), &root).unwrap();
     let s = spec(ExtentFamily::VerifiedSourceTree, b"bytes");
@@ -394,6 +462,68 @@ fn producer_writes_the_mapping_or_abandons_without_publishing() {
         Ok(())
     }).unwrap();
     assert_eq!(w.get_extent(admitted.key()).unwrap().unwrap().bytes, b"bytes");
+}
+
+#[test]
+fn disjoint_extent_writes_overlap_before_the_flip_lock() {
+    let root = test_root();
+    let base = Cell::new(0);
+    let driver = Watched {
+        sim: Sim::new(23, Faults::default()), write_base: &base, private: None, refused: None, refuse: false, staging: None,
+    };
+    let mut writer = Driven::with(driver, Path::new("/sim"), cfg(1, 1, &root), &root).unwrap();
+    let mut previous = None;
+    for n in [PAGE, PAGE + 1, 4 * PAGE + 37] {
+        let data: Vec<u8> = (0..n).map(|i| i.to_le_bytes()[0]).collect();
+        let record = spec(ExtentFamily::CodeRecord, &data);
+        writer.driver().staging = Some(Staging::default());
+        let receipt = writer.admit_extent(NS, record, &data).unwrap();
+        let observed = writer.driver().staging.take().unwrap();
+        assert!(observed.flip && observed.synced);
+        assert_eq!(observed.pairs, 2);
+        let private = writer.driver().private.take().unwrap();
+        assert_ne!(previous.as_ref(), Some(&private));
+        previous = Some(private);
+        let file = writer.core().segment_file(receipt.segment());
+        let stored = writer.driver().sim.contents(&file);
+        assert_eq!(check_segment(&stored).unwrap().digest, receipt.segment_digest());
+        assert_eq!(writer.get_extent(receipt.key()).unwrap().unwrap().bytes, data.as_slice());
+    }
+}
+
+#[test]
+fn same_process_writers_keep_private_files_disjoint() {
+    let root = test_root();
+    let base = Cell::new(0);
+    let driver = Watched {
+        sim: Sim::new(24, Faults::default()), write_base: &base, private: None, refused: None, refuse: false, staging: None,
+    };
+    let mut first = Driven::with(driver, Path::new("/sim"), cfg(1, 1, &root), &root).unwrap();
+    first.set_pid(42);
+    first.driver().staging = Some(Staging::default());
+    // Stop after Sim synced the first private file but before the flip.
+    first.cut(Some(super::driven::Cut::After(PRIVATE_SYNC)));
+    let data = vec![0x41; PAGE];
+    let record = spec(ExtentFamily::ApiShard, &data);
+    assert!(matches!(first.admit_extent(NS, record, &data),
+        Err(ExtentError::Store(blaze_keyed::store::StoreError::Unfinished { .. }))));
+    let mut driver = first.into_driver();
+    let stage = driver.staging.take().unwrap();
+    assert!(stage.synced && !stage.flip);
+    let private = driver.private.take().unwrap();
+    let original = driver.sim.contents(&private);
+    assert_eq!(&original[PAGE..2 * PAGE], data.as_slice());
+
+    // A separate handle has the same PID, configuration nonce and first local ticket.
+    let mut second = Driven::with(driver, Path::new("/sim"), cfg(1, 1, &root), &root).unwrap();
+    second.set_pid(42);
+    second.driver().staging = Some(Staging::default());
+    let other = vec![0x42; PAGE + 1];
+    let receipt = second.admit_extent(NS, spec(ExtentFamily::ApiShard, &other), &other).unwrap();
+    assert_ne!(second.driver().private.as_ref(), Some(&private));
+    assert_eq!(second.driver().sim.contents(&private), original);
+    assert!(second.get_extent(record.key().unwrap()).unwrap().is_none());
+    assert_eq!(second.get_extent(receipt.key()).unwrap().unwrap().bytes, other.as_slice());
 }
 
 #[test]

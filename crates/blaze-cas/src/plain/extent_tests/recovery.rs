@@ -8,7 +8,7 @@ use blaze_ids::ContentId;
 use blaze_keyed::store::StoreError;
 use blaze_mem::Frame;
 
-use super::{NS, PAGE, seal_segment_in_place, segment_len, spec};
+use super::{NS, PAGE, PRIVATE_SYNC, seal_segment_in_place, segment_len, spec};
 use super::super::{
     Driven, GRACE_NS, HeadInspection, Lent, Liveness, ManifestReader, Tag, driven::Cut,
     extent::{ExtentError, ExtentFamily}, format, inspect_head, root_commit_tests::durable_local,
@@ -59,9 +59,14 @@ fn inspect(sim: &Sim) -> HeadInspection {
 
 #[test]
 fn every_extent_publish_cut_recovers_exactly_the_head() {
-    let next = spec(ExtentFamily::PrivShard, b"complete");
+    publish_cuts(b"complete", false);
+    publish_cuts(&vec![0x75; 3 * PAGE + 5], true);
+}
+
+fn publish_cuts(payload: &[u8], positional: bool) {
+    let next = spec(ExtentFamily::PrivShard, payload);
     let mut canonical = vec![0; segment_len(next).unwrap()];
-    canonical[PAGE..PAGE + 8].copy_from_slice(b"complete");
+    canonical[PAGE..PAGE + payload.len()].copy_from_slice(payload);
     let (next_key, desc) = seal_segment_in_place(NS, next, &mut canonical).unwrap();
     let mut before_fill = false;
     let mut before_flip = false;
@@ -74,11 +79,16 @@ fn every_extent_publish_cut_recovers_exactly_the_head() {
         let file = writer.core().segment_file(format::segment_id(&desc.digest));
         writer.cut(Some(Cut::After(at)));
         let mut filled = false;
-        let completed = match writer.write_extent(NS, next, |dest| {
-            dest.copy_from_slice(b"complete");
-            filled = true;
-            Ok(())
-        }) {
+        let result = if positional {
+            writer.admit_extent(NS, next, payload)
+        } else {
+            writer.write_extent(NS, next, |dest| {
+                dest.copy_from_slice(payload);
+                filled = true;
+                Ok(())
+            })
+        };
+        let completed = match result {
             Ok(proof) => {
                 assert_eq!(proof.key(), next_key);
                 true
@@ -100,13 +110,14 @@ fn every_extent_publish_cut_recovers_exactly_the_head() {
         assert_eq!(reader.report().whole, Some(head.generation), "cut {at}");
         check(&mut reader, old, b"previous");
         if published {
-            check(&mut reader, next_key, b"complete");
+            check(&mut reader, next_key, payload);
         } else {
             assert!(reader.get_extent(next_key).unwrap().is_none());
         }
         if completed {
             assert!(published, "a durable return was lost");
-            assert!(before_fill && before_flip && after_flip, "missing cuts across the publication boundary");
+            assert!(positional || before_fill, "no cut before the mapping was filled");
+            assert!(before_flip && after_flip, "missing cuts across the publication boundary");
             return;
         }
         before_fill |= !filled;
@@ -114,6 +125,53 @@ fn every_extent_publish_cut_recovers_exactly_the_head() {
         after_flip |= published;
     }
     panic!("publication never completed");
+}
+
+#[test]
+fn private_pwrite_cuts_and_short_writes_leave_the_previous_head_intact() {
+    enum Fault {
+        CutAfter(u32),
+        Full(u64),
+        Sync,
+        BadDigest,
+    }
+    let payload = vec![73; 3 * PAGE + 5];
+    let record = spec(ExtentFamily::ApiShard, &payload);
+    let key = record.key().unwrap();
+    // Even the cut after sync cannot expose a private name.
+    for seed in [641, 642, 643] {
+        let cuts = (0..=PRIVATE_SYNC).map(Fault::CutAfter);
+        let framing = u64::try_from(payload.len() + 1).unwrap();
+        for fault in cuts.chain([Fault::Full(1), Fault::Full(framing), Fault::Sync, Fault::BadDigest]) {
+            let root = test_root();
+            let mut writer = open(Sim::new(seed, Faults::default()), 1, 1, &root);
+            let old = put(&mut writer, b"durable");
+            let base = writer.core().generation();
+            let dir = FileName::new("plain").unwrap();
+            let mut input = payload.clone();
+            match fault {
+                Fault::CutAfter(at) => writer.cut(Some(Cut::After(at))),
+                Fault::Full(room) => writer.driver().fill(dir, room),
+                Fault::Sync => writer.driver().fail_syncs(dir),
+                Fault::BadDigest => input[PAGE] ^= 1,
+            }
+            let failed = writer.admit_extent(NS, record, &input);
+            match fault {
+                Fault::CutAfter(_) => assert!(matches!(failed, Err(ExtentError::Store(StoreError::Unfinished { .. })))),
+                Fault::Full(_) | Fault::Sync => assert!(matches!(failed, Err(ExtentError::Store(StoreError::Io { .. })))),
+                Fault::BadDigest => assert!(matches!(failed, Err(ExtentError::DigestMismatch))),
+            }
+            assert_eq!(writer.core().generation(), base);
+            let mut disk = writer.into_driver();
+            disk.crash();
+            assert_eq!(inspect(&disk).committed.unwrap().generation, base);
+            let mut reader = open(disk, 2, 2, &root);
+            check(&mut reader, old, b"durable");
+            assert!(reader.get_extent(key).unwrap().is_none());
+            assert_eq!(put(&mut reader, &payload), key);
+            check(&mut reader, key, &payload);
+        }
+    }
 }
 
 #[test]

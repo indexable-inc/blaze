@@ -8,8 +8,8 @@ use core::time::Duration;
 use std::sync::{Arc, Weak};
 
 use blaze_core::lock::Lock;
+use blaze_own::CachePadded;
 use bstd::clock::{Clock, Instant};
-use bstd::sync::CachePadded;
 
 /// Single-core stall duration threshold (1.0 second).
 pub(crate) const SINGLE_CORE_STALL_NS: u64 = 1_000_000_000;
@@ -217,14 +217,14 @@ pub(crate) struct BuildTelemetry {
     done: CachePadded<AtomicU64>,
     total: CachePadded<AtomicU64>,
     phase_ns: [CachePadded<AtomicU64>; BuildPhase::COUNT],
-    phase_workers: [AtomicU32; BuildPhase::COUNT],
+    phase_workers: [CachePadded<AtomicU32>; BuildPhase::COUNT],
     active_phase: AtomicU8,
     active_workers: AtomicU32,
     active_since_ns: AtomicU64,
-    active_span: Lock<SpanLabel>,
-    stall_best_ns: AtomicU64,
+    active_span: CachePadded<Lock<SpanLabel>>,
+    stall_best_ns: CachePadded<AtomicU64>,
     stall_best_phase: AtomicU8,
-    stall_best_span: Lock<SpanLabel>,
+    stall_best_span: CachePadded<Lock<SpanLabel>>,
 }
 
 impl BuildTelemetry {
@@ -235,29 +235,15 @@ impl BuildTelemetry {
             began,
             done: CachePadded::new(AtomicU64::new(0)),
             total: CachePadded::new(AtomicU64::new(0)),
-            phase_ns: [
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-                CachePadded::new(AtomicU64::new(0)),
-            ],
-            phase_workers: [
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-                AtomicU32::new(0),
-            ],
+            phase_ns: core::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
+            phase_workers: core::array::from_fn(|_| CachePadded::new(AtomicU32::new(0))),
             active_phase: AtomicU8::new(BuildPhase::Idle as u8),
             active_workers: AtomicU32::new(0),
             active_since_ns: AtomicU64::new(0),
-            active_span: Lock::new("build.telemetry.active_span", SpanLabel::EMPTY),
-            stall_best_ns: AtomicU64::new(0),
+            active_span: CachePadded::new(Lock::new("build.telemetry.active_span", SpanLabel::EMPTY)),
+            stall_best_ns: CachePadded::new(AtomicU64::new(0)),
             stall_best_phase: AtomicU8::new(BuildPhase::Idle as u8),
-            stall_best_span: Lock::new("build.telemetry.stall_span", SpanLabel::EMPTY),
+            stall_best_span: CachePadded::new(Lock::new("build.telemetry.stall_span", SpanLabel::EMPTY)),
         }
     }
 
@@ -422,9 +408,9 @@ pub(crate) fn live_rss_bytes() -> u64 {
 // Scoped active build telemetry registration (0-cost when inactive)
 // ---------------------------------------------------------------------------
 
-static ACTIVE_TELEMETRY_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_BUILD_TELEMETRY: Lock<Option<Weak<BuildTelemetry>>> =
-    Lock::new("code_pool.active_build_telemetry", None);
+static ACTIVE_TELEMETRY_COUNT: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
+static ACTIVE_BUILD_TELEMETRY: CachePadded<Lock<Option<Weak<BuildTelemetry>>>> =
+    CachePadded::new(Lock::new("code_pool.active_build_telemetry", None));
 
 std::thread_local! {
     static THREAD_BUILD_TELEMETRY: core::cell::RefCell<Option<Weak<BuildTelemetry>>> =

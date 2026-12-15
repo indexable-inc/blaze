@@ -39,13 +39,16 @@ pub mod crc32c;
 /// [`ContentId::of_array`] and [`ContentId::of_each`]: many IDs into the caller's slots.
 mod each;
 pub mod extent;
+#[cfg(feature = "rng")]
 pub mod fuse;
 pub mod git_oid;
 /// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest
 /// (docs/plan/design/key-parts.md).
 pub mod key;
 pub mod keyed;
+#[cfg(feature = "radix")]
 mod many;
+#[cfg(feature = "radix")]
 pub use many::ManyScratch;
 pub mod names;
 pub mod producer;
@@ -99,13 +102,13 @@ impl ContentId {
     /// `inputs.iter().map(|it| ContentId::of(domain, it))`, many inputs a SIMD lane each.
     ///
     /// An input of at most one BLAKE3 chunk (1 KiB) is hashed as one chunk: its blocks
-    /// before the last are compressed beside the other inputs with as many (16 at once on
-    /// AVX-512, 8 elsewhere), and its last block, whatever its length, beside other inputs'
-    /// last blocks. A longer input goes through the hasher, which hashes its whole chunks
-    /// side by side.
+    /// before the last are compressed beside inputs with the same block count (16 at once
+    /// on AVX-512, 8 on AVX2, 4 on NEON). Last blocks may have different lengths.
+    /// Longer inputs batch whole chunks and pairs of child chaining values.
     ///
     /// The IDs are in a vector of `alloc`, and the call's scratch in `alloc` too, freed before
     /// it returns.
+    #[cfg(feature = "radix")]
     pub fn of_many_in<A: Allocator + Clone>(
         domain: &'static str,
         inputs: &[&[u8]],
@@ -117,6 +120,7 @@ impl ContentId {
 
     /// [`ContentId::of_many_in`] into `out` (cleared first), working in the caller's `scratch`:
     /// a warm call whose `out` and `scratch` have the room allocates nothing.
+    #[cfg(feature = "radix")]
     pub fn of_many_into<A: Allocator, B: Allocator + Clone>(
         domain: &'static str,
         inputs: &[&[u8]],

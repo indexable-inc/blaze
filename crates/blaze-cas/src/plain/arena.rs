@@ -155,7 +155,7 @@ pub(super) struct Arena {
     blocks: AppendVec<Block16>,
     entries: AppendVec<RunEntry>,
     runs: AppendVec<RunAt>,
-    published_runs: AtomicU32,
+    published_runs: blaze_own::CachePadded<AtomicU32>,
     caps: ArenaCaps,
 }
 
@@ -175,7 +175,7 @@ impl Arena {
             blocks: AppendVec::new(caps.blocks, MemTag::Store).map_err(reserve("blocks reserved", caps.blocks))?,
             entries: AppendVec::new(caps.records, MemTag::Store).map_err(reserve("record entries reserved", caps.records))?,
             runs: AppendVec::new(caps.runs, MemTag::Store).map_err(reserve("runs reserved", caps.runs))?,
-            published_runs: AtomicU32::new(0),
+            published_runs: blaze_own::CachePadded::new(AtomicU32::new(0)),
             caps,
         })
     }

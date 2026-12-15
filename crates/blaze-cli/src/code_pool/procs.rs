@@ -17,8 +17,9 @@ use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::mem::Frame;
 use bstd::procs::WakePipe;
-use bstd::sync::chan::{OwnedChan, SendError, owned};
+use bstd::sync::chan::SendError;
 
+use super::{PoolQueue, pool_queue};
 use crate::job_texts::{MadeProcs, Procs, ProcsByNeed};
 use crate::proc_runner::ProcRunner;
 
@@ -130,8 +131,8 @@ fn shared_fmt(args: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> String<S
 /// Bounded, lifetime-free channel relay bridging `ProcsByNeed` asks from any pool worker thread
 /// (walk, Tier-0 JIT, Tier-1 opt, or multi-suite test) onto the coordinator thread.
 pub(crate) struct WorkerProcsRelay {
-    asked: OwnedChan<usize, SharedAlloc<'static>>,
-    answers: Vec<OwnedChan<ProcsAnswer, SharedAlloc<'static>>, SharedAlloc<'static>>,
+    asked: PoolQueue<usize>,
+    answers: Vec<PoolQueue<ProcsAnswer>, SharedAlloc<'static>>,
     wake: Option<Arc<WakePipe, SharedAlloc<'static>>>,
     shared: SharedAlloc<'static>,
 }
@@ -151,10 +152,10 @@ impl WorkerProcsRelay {
     ) -> Self {
         let cap = worker_slots.clamp(1, MAX_RELAY_SLOTS);
         let cap_nz = NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN);
-        let asked = owned::<usize, _>("blaze code_pool: worker procs asks", cap_nz, shared);
+        let asked = pool_queue("blaze code_pool: worker procs asks", cap_nz, shared);
         let mut answers = Vec::with_capacity_in(cap, shared);
         for _ in 0..cap {
-            answers.push(owned(
+            answers.push(pool_queue(
                 "blaze code_pool: worker procs answer",
                 NonZeroUsize::MIN,
                 shared,

@@ -1,24 +1,23 @@
 //! [`ContentId::of_many_in`](crate::ContentId::of_many_in): many short inputs hashed a SIMD lane each.
 //!
 //! A one-chunk input's blocks before its last go through [`leading_lanes`], and each input's
-//! last block, of any length, through the same lane-wise compression, 16 at a time on AVX-512
-//! and 8 elsewhere: `blaze_blake3::lanes::compress`, the one that also hashes the hasher's
-//! whole chunks side by side. `of_many_is_of_for_each` holds every path to the hasher at every
+//! last block, of any length, through the same lane-wise compression as [`b3::tree`]'s chunks
+//! and parents. `of_many_is_of_for_each` holds every path to the hasher at every
 //! length and grouping, and the tests here hold one lane from the key to `blaze-blake3`,
 //! so a change in any fails there and not in an ID.
 
 use core::alloc::Allocator;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze)))]
 use blaze_blake3::cpu::{self, Feature};
 use blaze_blake3::{
     CHUNK_END, CHUNK_START, DERIVE_KEY_MATERIAL, ROOT,
-    lanes::{block_words, columns, rows_of},
+    lanes::{block_words, columns, padded_words, rows_of},
 };
 
 use crate::{
     ContentId,
-    b3::{self, BLOCK_LEN, CHUNK_LEN, ContextKey},
+    b3::{self, BLOCK_LEN, CHUNK_LEN, ContextKey, LANES, words_of},
     radix,
 };
 
@@ -92,18 +91,6 @@ pub(crate) fn of_many_into<L: Leading, A: Allocator, B: Allocator + Clone>(
     hash_into::<L, B>(key, inputs, out, scratch);
 }
 
-/// `bytes`' eight little-endian words.
-fn words_of(bytes: &[u8; 32]) -> [u32; 8] {
-    core::array::from_fn(|word| {
-        u32::from_le_bytes([
-            bytes[4 * word],
-            bytes[4 * word + 1],
-            bytes[4 * word + 2],
-            bytes[4 * word + 3],
-        ])
-    })
-}
-
 fn hash_into<L: Leading, B: Allocator + Clone>(
     key: &ContextKey,
     inputs: &[&[u8]],
@@ -160,7 +147,7 @@ fn last_blocks(
     group: usize,
     out: &mut [ContentId],
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(mblaze)))]
     {
         if cpu::has(Feature::Avx512f) {
             return x86::last_blocks_avx512(inputs, members, start, group, out);
@@ -213,49 +200,8 @@ fn last_blocks_of<const N: usize>(
     }
 }
 
-/// The sixteen words of a last block, `bytes` (at most 64 of them) and then zeros: read eight
-/// bytes at a time, the last word read overlapping the one before it and shifted, so a block
-/// costs a load a word, with no byte loop and no `memcpy` call into a zeroed block.
-#[inline(always)]
-fn padded_words(bytes: &[u8]) -> [u32; 16] {
-    assert!(bytes.len() <= BLOCK_LEN, "a last block of {} bytes", bytes.len());
-    let mut words = [0u64; BLOCK_LEN / 8];
-    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
-        *word = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
-    }
-    let rest = bytes.len() % 8;
-    if rest > 0 {
-        words[bytes.len() / 8] = last_bytes(bytes, rest);
-    }
-    core::array::from_fn(|word| (words[word / 2] >> (32 * (word % 2))) as u32)
-}
-
-/// The last `rest` bytes of `bytes` (1 to 7 of them), little-endian in the low bytes of a word:
-/// one load where eight bytes are there to read, else two that overlap, or three bytes.
-#[inline(always)]
-fn last_bytes(bytes: &[u8], rest: usize) -> u64 {
-    let len = bytes.len();
-    if len >= 8 {
-        return u64::from_le_bytes(bytes[len - 8..].try_into().expect("8 bytes"))
-            >> (8 * (8 - rest));
-    }
-    if rest >= 4 {
-        let low = u64::from(u32::from_le_bytes(bytes[..4].try_into().expect("4 bytes")));
-        let high =
-            u64::from(u32::from_le_bytes(bytes[rest - 4..rest].try_into().expect("4 bytes")));
-        return low | high << (8 * (rest - 4));
-    }
-    let (first, middle, last) =
-        (u64::from(bytes[0]), u64::from(bytes[rest / 2]), u64::from(bytes[rest - 1]));
-    first | middle << (8 * (rest / 2)) | last << (8 * (rest - 1))
-}
-
-/// Last blocks compressed together at the baseline, a lane each: one AVX2 register of `u32`s,
-/// two NEON ones.
-const LANES: usize = 8;
-
 /// BLAKE3's compression of one block of chunk 0 in each of `N` lanes, each with its own block
-/// length: `blaze_blake3::lanes::compress` at counter 0. Gives the chaining value, the first 32
+/// length: [`b3::compress`] at counter 0. Gives the chaining value, the first 32
 /// bytes of the output when `flags` has `ROOT`. Always inlined, so a caller compiled with more
 /// vector features (`x86::leading_lanes_avx512`) vectorizes it with them.
 #[inline(always)]
@@ -265,7 +211,7 @@ fn compress_lanes<const N: usize>(
     block_len: [u32; N],
     flags: u32,
 ) -> [[u32; N]; 8] {
-    blaze_blake3::lanes::compress(cv, message, [0; N], [0; N], block_len, flags)
+    b3::compress(cv, message, [0; N], [0; N], block_len, flags)
 }
 
 /// [`Leading::leading_blocks`] by [`compress_lanes`]: 16 members at a time in AVX-512 registers
@@ -277,7 +223,7 @@ pub(crate) fn leading_lanes(
     blocks: usize,
     cvs: &mut blaze_own::Vec<[u32; 8], impl Allocator>,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(mblaze)))]
     {
         if cpu::has(Feature::Avx512f) {
             return x86::leading_lanes_avx512(key, inputs, members, blocks, cvs);
@@ -320,8 +266,8 @@ fn leading_lanes_of<const N: usize>(
 /// the transposed state one 512-bit register, the rotates `vprord`) and for AVX2 at 8 (one
 /// 256-bit register a word), where the baseline would give them SSE2's two 128-bit registers
 /// a word and three instructions a rotate.
-#[cfg(target_arch = "x86_64")]
-#[allow(unsafe_code)]
+#[cfg(all(target_arch = "x86_64", not(mblaze)))]
+#[expect(unsafe_code, reason = "each target-feature call checks the CPU and OS support first")]
 mod x86 {
     use core::alloc::Allocator;
 
@@ -429,5 +375,37 @@ mod x86 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+fn chunk_and_parent_batches_match_scalar_digests() {
+    use blaze_blake3::{Engine, Mode, digest_on};
+
+    let bytes: Vec<u8> = (0..65538usize).map(|i| (i ^ (i >> 8) ^ (i >> 11)) as u8).collect();
+    let lengths = [
+        0, 1, 63, 64, 65, 1024, 1025, 2048, 4095, 4096, 4097, 8191, 8192, 8193,
+        11 * CHUNK_LEN, 16383, 16384, 16385, 27 * CHUNK_LEN + 63, 65535, 65536, 65537,
+    ];
+    let inputs = lengths.map(|n| &bytes[1..1 + n]);
+    let domain = "blaze batched tree test";
+    let key = b3::context_key(domain);
+    let ids = ContentId::of_many_in(domain, &inputs, blaze_own::testing::TestHeap);
+    for (input, id) in inputs.into_iter().zip(&ids) {
+        let plain = digest_on(Engine::SCALAR, Mode::Hash, input);
+        assert_eq!(b3::hash(input), plain, "{} bytes", input.len());
+        assert_eq!(id.0, digest_on(Engine::SCALAR, Mode::DeriveKey(key), input));
+        // Exercise both tree widths even on hosts with only one native kernel.
+        for width in [4, 8] {
+            if input.len() >= width * CHUNK_LEN {
+                let cv = if width == 4 {
+                    b3::subtree::<4>(&blaze_blake3::IV, 0, &[], input, 0, ROOT)
+                } else {
+                    b3::subtree::<8>(&blaze_blake3::IV, 0, &[], input, 0, ROOT)
+                };
+                assert_eq!(cv, words_of(&plain), "{width} lanes, {} bytes", input.len());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(all(mblaze, target_arch = "x86_64"))))]
 mod tests;

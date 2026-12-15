@@ -24,7 +24,7 @@ use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::closure::AffinityScheduler;
 use blaze_ladder::run::make_one::export_lto::ExportLtoMachine;
 use blaze_mem::Arena;
-use blaze_own::{AVec, Alloc, Arc, Heap, SharedAlloc, String, Vec};
+use blaze_own::{AVec, Alloc, Arc, CachePadded, Heap, SharedAlloc, String, Vec};
 use blaze_run::Nanos;
 use blaze_run::jit_sched::{
     JitConfig, JitEffect, JitEvent, JitSchedError, JitScheduler, JitWorkerId, TierUpWorkerId,
@@ -34,9 +34,10 @@ use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::procs::{By, CancelToken, ChannelError, WakePipe};
-use bstd::sync::chan::{OwnedChan, RecvError, SendError, owned};
+use bstd::sync::chan::{RecvError, SendError};
 use bstd::task::{Scope, Task, TaskError};
 
+use super::{PoolQueue, pool_queue};
 use crate::engine_body_record::SyncTypedFrom;
 use crate::engine_status::Label;
 use crate::job_texts::Procs;
@@ -209,13 +210,13 @@ impl BatchWalkDriver {
         let inbox_cap = NonZeroUsize::new(per_worker.saturating_mul(2)).unwrap_or(NonZeroUsize::MIN);
         let done_cap = NonZeroUsize::new(max_workers.saturating_mul(per_worker).max(16))
             .unwrap_or(NonZeroUsize::MIN);
-        let mut inboxes: Vec<OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>, SharedAlloc<'static>> =
+        let mut inboxes: Vec<PoolQueue<CompileRequest<S::Grant>>, SharedAlloc<'static>> =
             Vec::with_capacity_in(max_workers, shared);
         for _ in 0..max_workers {
-            inboxes.push(owned("blaze code_pool: walk worker inbox", inbox_cap, shared));
+            inboxes.push(pool_queue("blaze code_pool: walk worker inbox", inbox_cap, shared));
         }
         let done_ch =
-            owned::<WorkerDone<S::PendingBatch>, _>("blaze code_pool: walk done", done_cap, shared);
+            pool_queue::<WorkerDone<S::PendingBatch>>("blaze code_pool: walk done", done_cap, shared);
         let procs_relay = WorkerProcsRelay::new(max_workers, shared);
         let procs_side = ProcsSide::of(procs);
         let active_slots = ActiveWorkerSlots::new_in(max_workers, reporter.is_active(), shared);
@@ -295,7 +296,7 @@ impl BatchWalkDriver {
 
             let send_job = |worker: usize,
                             job: CompileRequest<S::Grant>,
-                            inboxes: &[OwnedChan<CompileRequest<S::Grant>, SharedAlloc<'static>>],
+                            inboxes: &[PoolQueue<CompileRequest<S::Grant>>],
                             host: &H|
              -> Result<(), H::Error> {
                 let row = job.row;
@@ -534,14 +535,13 @@ impl fmt::Display for TieredJitError {
 impl core::error::Error for TieredJitError {}
 
 struct TieredJitChannels<'t, G, B> {
-    compile_inboxes: Vec<OwnedChan<CompileRequest<G>, SharedAlloc<'static>>, SharedAlloc<'static>>,
-    compile_done: OwnedChan<WorkerDone<B>, SharedAlloc<'static>>,
-    tier_up_inboxes:
-        Vec<OwnedChan<TierUpWork<'t, G>, SharedAlloc<'static>>, SharedAlloc<'static>>,
-    tier_up_done: OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    compile_inboxes: Vec<PoolQueue<CompileRequest<G>>, SharedAlloc<'static>>,
+    compile_done: PoolQueue<WorkerDone<B>>,
+    tier_up_inboxes: Vec<PoolQueue<TierUpWork<'t, G>>, SharedAlloc<'static>>,
+    tier_up_done: PoolQueue<TierUpOutcome<'t>>,
     procs_relay: WorkerProcsRelay,
     wake: Arc<WakePipe, SharedAlloc<'static>>,
-    stop: AtomicBool,
+    stop: CachePadded<AtomicBool>,
 }
 
 impl<G, B> TieredJitChannels<'_, G, B> {
@@ -827,11 +827,11 @@ impl TieredJitDriver {
 
         let mut compile_inboxes = Vec::with_capacity_in(compile_want, shared);
         for _ in 0..compile_want {
-            compile_inboxes.push(owned("blaze code_pool: Tier-0 inbox", inbox_cap, shared));
+            compile_inboxes.push(pool_queue("blaze code_pool: Tier-0 inbox", inbox_cap, shared));
         }
         let mut tier_up_inboxes = Vec::with_capacity_in(tier_up_want, shared);
         for _ in 0..tier_up_want {
-            tier_up_inboxes.push(owned("blaze code_pool: Tier-1 opt inbox", inbox_cap, shared));
+            tier_up_inboxes.push(pool_queue("blaze code_pool: Tier-1 opt inbox", inbox_cap, shared));
         }
         let wake = match wake_override {
             Some(w) => w,
@@ -840,12 +840,12 @@ impl TieredJitDriver {
         let channels = Arc::new_in(
             TieredJitChannels {
                 compile_inboxes,
-                compile_done: owned("blaze code_pool: Tier-0 done", compile_done_cap, shared),
+                compile_done: pool_queue("blaze code_pool: Tier-0 done", compile_done_cap, shared),
                 tier_up_inboxes,
-                tier_up_done: owned("blaze code_pool: Tier-1 opt done", tier_done_cap, shared),
+                tier_up_done: pool_queue("blaze code_pool: Tier-1 opt done", tier_done_cap, shared),
                 procs_relay: WorkerProcsRelay::with_wake(total_slots, Some(Arc::clone(&wake)), shared),
                 wake,
-                stop: AtomicBool::new(false),
+                stop: CachePadded::new(AtomicBool::new(false)),
             },
             shared,
         );
@@ -954,10 +954,10 @@ impl TieredJitDriver {
 // ---------------------------------------------------------------------------
 
 struct CachedLirChannels<'t> {
-    inboxes: Vec<OwnedChan<CachedLirWork<'t>, SharedAlloc<'static>>, SharedAlloc<'static>>,
-    done: OwnedChan<TierUpOutcome<'t>, SharedAlloc<'static>>,
+    inboxes: Vec<PoolQueue<CachedLirWork<'t>>, SharedAlloc<'static>>,
+    done: PoolQueue<TierUpOutcome<'t>>,
     wake: Arc<WakePipe, SharedAlloc<'static>>,
-    stop: AtomicBool,
+    stop: CachePadded<AtomicBool>,
 }
 
 impl CachedLirChannels<'_> {
@@ -1120,14 +1120,14 @@ impl CachedLirTierDriver {
         let done_cap = NonZeroUsize::new(want.saturating_mul(4).max(16)).unwrap_or(NonZeroUsize::MIN);
         let mut inboxes = Vec::with_capacity_in(want, shared);
         for _ in 0..want {
-            inboxes.push(owned("blaze code_pool: cached-LIR Tier-1 inbox", inbox_cap, shared));
+            inboxes.push(pool_queue("blaze code_pool: cached-LIR Tier-1 inbox", inbox_cap, shared));
         }
         let channels = Arc::new_in(
             CachedLirChannels {
                 inboxes,
-                done: owned("blaze code_pool: cached-LIR Tier-1 done", done_cap, shared),
+                done: pool_queue("blaze code_pool: cached-LIR Tier-1 done", done_cap, shared),
                 wake,
-                stop: AtomicBool::new(false),
+                stop: CachePadded::new(AtomicBool::new(false)),
             },
             shared,
         );
@@ -1232,8 +1232,8 @@ impl fmt::Display for MultiSuiteError {
 impl core::error::Error for MultiSuiteError {}
 
 struct MultiSuiteChannels {
-    inboxes: Vec<OwnedChan<SuiteRequest, SharedAlloc<'static>>, SharedAlloc<'static>>,
-    done: OwnedChan<SuiteDone, SharedAlloc<'static>>,
+    inboxes: Vec<PoolQueue<SuiteRequest>, SharedAlloc<'static>>,
+    done: PoolQueue<SuiteDone>,
     procs_relay: WorkerProcsRelay,
 }
 
@@ -1243,11 +1243,11 @@ impl MultiSuiteChannels {
         let cap_nz = NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN);
         let mut inboxes = Vec::with_capacity_in(cap, shared);
         for _ in 0..cap {
-            inboxes.push(owned("blaze code_pool: suite worker inbox", NonZeroUsize::MIN, shared));
+            inboxes.push(pool_queue("blaze code_pool: suite worker inbox", NonZeroUsize::MIN, shared));
         }
         Self {
             inboxes,
-            done: owned("blaze code_pool: suite workers done", cap_nz, shared),
+            done: pool_queue("blaze code_pool: suite workers done", cap_nz, shared),
             procs_relay: WorkerProcsRelay::new(cap, shared),
         }
     }

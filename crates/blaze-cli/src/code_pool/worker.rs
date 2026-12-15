@@ -49,14 +49,14 @@ use blaze_ladder::run::special::{MakerKind, MakerStart};
 use blaze_ladder::run::RunError;
 use blaze_launch::Slot;
 use blaze_mem::Arena;
-use blaze_own::{AVec, Alloc, Heap, SharedAlloc, String, Vec};
+use blaze_own::{AVec, Alloc, CachePadded, Heap, SharedAlloc, String, Vec};
 use blaze_run::jit_sched::TierUpWorkerId;
 use blaze_typeck::ItemKey;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::Frame;
 use bstd::procs::WakePipe;
-use bstd::sync::{CachePadded, PublishOnce};
+use bstd::sync::PublishOnce;
 use bstd::sync::chan::{OwnedChan, RecvError, SendError};
 
 use crate::body_types::TreesSeen;
@@ -112,7 +112,7 @@ pub(in crate::code_pool) fn construct_maker_of_start<'n, G, T>(
     typing: T,
     builder: &Builder,
     watch: Option<MakeWatch<'n>>,
-    shared_front: Option<&SharedLazyFrontHandle>,
+    shared_front: Option<SharedLazyFrontHandle>,
     lto_lir: Option<(ExportLtoMachine, EmitMode, SharedAlloc<'static>)>,
     export_override_crates: Option<&[usize]>,
     tables: Alloc<'static>,
@@ -131,7 +131,7 @@ where
         None => Maker::of_start(names, entry, start, typing, builder, watch, tables),
     };
     if let Some(sf) = shared_front {
-        maker.share_front(SharedLazyFrontHandle::clone(sf));
+        maker.share_front(sf);
     }
     if let Some((machine, mode, shared)) = lto_lir {
         match mode {
@@ -737,16 +737,16 @@ const HIT_AIR_CHUNK_SHIFT: u32 = 4;
 const HIT_AIR_CHUNKS: usize = 14;
 
 struct HitProgramAirLane {
-    written: AtomicUsize,
-    drained: AtomicUsize,
+    written: CachePadded<AtomicUsize>,
+    drained: CachePadded<AtomicUsize>,
     chunks: [PublishOnce<Vec<PublishOnce<blaze_cas::Key>, SharedAlloc<'static>>>; HIT_AIR_CHUNKS],
 }
 
 impl HitProgramAirLane {
     fn new() -> Self {
         Self {
-            written: AtomicUsize::new(0),
-            drained: AtomicUsize::new(0),
+            written: CachePadded::new(AtomicUsize::new(0)),
+            drained: CachePadded::new(AtomicUsize::new(0)),
             chunks: core::array::from_fn(|_| PublishOnce::new()),
         }
     }
@@ -827,7 +827,7 @@ impl HitProgramAirLane {
 }
 
 struct HitProgramAirLog {
-    lanes: Vec<CachePadded<HitProgramAirLane>, SharedAlloc<'static>>,
+    lanes: Vec<HitProgramAirLane, SharedAlloc<'static>>,
     count: CachePadded<AtomicUsize>,
     alloc: SharedAlloc<'static>,
 }
@@ -836,7 +836,7 @@ impl HitProgramAirLog {
     fn new_in(alloc: SharedAlloc<'static>) -> Self {
         let mut lanes = Vec::with_capacity_in(HIT_AIR_LANES, alloc);
         for _ in 0..HIT_AIR_LANES {
-            lanes.push(CachePadded::new(HitProgramAirLane::new()));
+            lanes.push(HitProgramAirLane::new());
         }
         Self { lanes, count: CachePadded::new(AtomicUsize::new(0)), alloc }
     }
@@ -1317,7 +1317,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         parts.typing,
         source.builder(),
         source.make_watch(),
-        Some(shared_front),
+        Some(SharedLazyFrontHandle::clone(shared_front)),
         lto_lir,
         source.export_override_crates(),
         heap.alloc(),
@@ -1789,7 +1789,7 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                                 parts.typing,
                                 source.builder(),
                                 source.make_watch(),
-                                Some(shared_front),
+                                Some(SharedLazyFrontHandle::clone(shared_front)),
                                 None,
                                 source.export_override_crates(),
                                 tables,
@@ -2070,7 +2070,7 @@ pub(in crate::code_pool) fn run_cached_lir_worker_loop<'t>(
 ///
 /// Freed automatically once every worker evicts or drops its makers for that suite (Rule 50).
 pub(crate) struct SuiteFront {
-    live: blaze_core::lock::Lock<Option<std::sync::Weak<SharedLazyFront, SharedAlloc<'static>>>>,
+    live: CachePadded<blaze_core::lock::Lock<Option<std::sync::Weak<SharedLazyFront, SharedAlloc<'static>>>>>,
     alloc: SharedAlloc<'static>,
     backing_heads: Option<BackingHeadsHandle>,
     backing_poly_code: Option<BackingPolyCodeHandle>,
@@ -2083,7 +2083,10 @@ impl SuiteFront {
         backing_poly_code: Option<BackingPolyCodeHandle>,
     ) -> Self {
         Self {
-            live: blaze_core::lock::Lock::new("blaze code_pool: suite shared lazy front", None),
+            live: CachePadded::new(blaze_core::lock::Lock::new(
+                "blaze code_pool: suite shared lazy front",
+                None,
+            )),
             alloc,
             backing_heads,
             backing_poly_code,
@@ -2391,7 +2394,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
                             typing,
                             &side.builder,
                             Some(side.make_watch),
-                            Some(&shared_front),
+                            Some(shared_front),
                             None,
                             None,
                             tables,
