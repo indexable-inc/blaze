@@ -9,7 +9,7 @@
 //! [`LinearOutcome::NoLinear`] and is not lowered again: a program with no mark pays one walk of
 //! its types and nothing else.
 //!
-//! **BorrowAir.** Otherwise the body is lowered once more with the lowering's [`Hooks`] on (each place
+//! **Flow.** Otherwise the body is lowered once more with the lowering's [`Hooks`] on (each place
 //! row's type, each aggregate's expression, each switch's arms), and a forward may-analysis runs
 //! over the flow's place rows with four bits a row (`OWN_*`: the row is itself a marked value,
 //! live and whole; `REST_*`: a part of it no row covers may hold one). A move clears the moved
@@ -72,7 +72,7 @@
 //! rows (local, parent, projection, the bits its type gives) and, per statement of the last
 //! pass, the rows whose bits are set after it ([`Pass::show_rows`]): what the pass saw.
 
-use blaze_air::borrow::{Block, BorrowAir, BorrowKind, Local, Operand, Origin, Place, Proj, Stmt, StmtKind, Value};
+use blaze_flow::flow::{Block, BorrowKind, Flow, Local, Operand, Origin, Place, Proj, Stmt, StmtKind, Value};
 use blaze_flow::LocalBorrowState;
 use blaze_own::Vec;
 use blaze_typeck::drop_with::{BindingForm, BorrowState};
@@ -609,12 +609,12 @@ enum FieldTypes<'a> {
     Variant(ItemKey, u32),
 }
 
-type SavedRow = (usize, u8, Option<blaze_air::borrow::Span>);
+type SavedRow = (usize, u8, Option<blaze_flow::flow::Span>);
 
 /// A flow and its lowering tables, kept until every required body lowers successfully.
 struct Checkable<'b, 'c, F: Facts, A: Allocator + Copy> {
     lower: blaze_own::Box<crate::lower::Lower<'b, 'c, F, A, crate::lower::one_call::Production>, A>,
-    flow: BorrowAir<A>,
+    flow: Flow<A>,
     hooks: Hooks<A>,
     of: Of,
 }
@@ -935,7 +935,7 @@ pub(crate) struct Brands<A: Allocator> {
 }
 
 impl<A: Allocator + Copy> Brands<A> {
-    pub(crate) fn new(flow: &BorrowAir<A>, alloc: A) -> Self {
+    pub(crate) fn new(flow: &Flow<A>, alloc: A) -> Self {
         let mut rows = Vec::new_in(alloc);
         let n = flow.origins as usize;
         if n == 0 || flow.local_origins.is_empty() || !flow.placeholder.iter().take(n).any(|&p| p) {
@@ -1034,7 +1034,7 @@ pub(crate) struct DropWithFlowEnv<A: Allocator> {
 }
 
 impl<A: Allocator + Copy> DropWithFlowEnv<A> {
-    pub(crate) fn build(flow: &BorrowAir<A>, identity: &[Identity], alloc: A) -> Option<Self> {
+    pub(crate) fn build(flow: &Flow<A>, identity: &[Identity], alloc: A) -> Option<Self> {
         let loan_facts = blaze_flow::loans::facts(flow, alloc).ok()?;
         let brands = Brands::new(flow, alloc);
         let nb = flow.blocks.len();
@@ -1113,7 +1113,7 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
         Some(Self { loan_facts, brands, live_in, reached, live_bits: cur, live_position: None, candidates })
     }
 
-    fn apply_storage(flow: &BorrowAir<A>, range: core::ops::Range<u32>, out: &mut [u64]) {
+    fn apply_storage(flow: &Flow<A>, range: core::ops::Range<u32>, out: &mut [u64]) {
         let n_locals = flow.locals as usize;
         for s_idx in range {
             match flow.stmt(Stmt(s_idx)).kind {
@@ -1137,7 +1137,7 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
     }
 
     /// Computes the bitset of locals lexically in scope at the entry of statement `s`.
-    pub(crate) fn live_at(&mut self, flow: &BorrowAir<A>, blk: Block, s: Stmt) -> &[u64] {
+    pub(crate) fn live_at(&mut self, flow: &Flow<A>, blk: Block, s: Stmt) -> &[u64] {
         let b = blk.index();
         if !self.reached.get(b).copied().unwrap_or(false) {
             self.live_bits.fill(0);
@@ -1158,7 +1158,7 @@ impl<A: Allocator + Copy> DropWithFlowEnv<A> {
 }
 
 struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
-    flow: &'p BorrowAir<A>,
+    flow: &'p Flow<A>,
     lower: &'p crate::lower::Lower<'b, 'c, F, A, crate::lower::one_call::Production>,
     types: &'p mut Types<'t, 'l, A>,
     /// Per row: its type, whether it is behind a `Deref`, its own and its uncovered bits.
@@ -1234,7 +1234,7 @@ const OPEN: u8 = 1;
 
 impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l, A, F> {
     fn new(
-        flow: &'p BorrowAir<A>,
+        flow: &'p Flow<A>,
         hooks: &Hooks<A>,
         lower: &'p crate::lower::Lower<'b, 'c, F, A, crate::lower::one_call::Production>,
         types: &'p mut Types<'t, 'l, A>,
@@ -2115,7 +2115,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         self.rows.get(local.index()).into_iter().flat_map(|v| v.iter()).map(|&r| r as usize).filter(move |&r| self.flow.is_prefix(p, Place(r as u32)))
     }
 
-    fn zero(&self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], p: Place) {
+    fn zero(&self, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], p: Place) {
         for q in self.subtree(p) {
             st[q] = 0;
             origins[q] = None;
@@ -2123,7 +2123,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     }
 
     /// Every row of `p` set as a value of its type it knows nothing of (a call's result).
-    fn fill(&self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], p: Place) {
+    fn fill(&self, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], p: Place) {
         for q in self.subtree(p) {
             st[q] = self.own[q] | (self.rest[q] << REST_SHIFT);
             origins[q] = None;
@@ -2172,7 +2172,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// temporary the pattern splits into `.0`, `.1`, `.2` (blaze-cli peer.rs `run`, check-13).
     /// A source row with no counterpart under `dest` puts its bits into the deepest one (the
     /// second loop), so nothing the source may hold is lost.
-    fn write_from(&self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], dest: Place, src: Place, snap: &[SavedRow]) {
+    fn write_from(&self, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], dest: Place, src: Place, snap: &[SavedRow]) {
         for q in self.subtree(dest) {
             let Some((path, n)) = self.path(dest, Place(q as u32)) else { continue };
             let (r, whole) = self.descend(src, &path[..n]);
@@ -2208,7 +2208,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         self.masked(st, dest);
     }
 
-    fn snapshot(&self, st: &[u8], origins: &[Option<blaze_air::borrow::Span>], p: Place, v: &mut Vec<SavedRow, A>) {
+    fn snapshot(&self, st: &[u8], origins: &[Option<blaze_flow::flow::Span>], p: Place, v: &mut Vec<SavedRow, A>) {
         for q in self.subtree(p) {
             v.push((q, st[q], origins[q]));
         }
@@ -2226,7 +2226,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     }
 
     /// The moved place's rows cleared, and every row above it no longer whole.
-    fn moved(&self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], p: Place) {
+    fn moved(&self, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], p: Place) {
         self.zero(st, origins, p);
         let mut cur = self.flow.places[p.index()].parent;
         while let Some(a) = cur {
@@ -2235,7 +2235,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    fn found(out: &mut Vec<LinearFinding, A>, s: blaze_air::borrow::Span, kind: LinearKind, bits: u8) {
+    fn found(out: &mut Vec<LinearFinding, A>, s: blaze_flow::flow::Span, kind: LinearKind, bits: u8) {
         out.push(LinearFinding { lo: s.lo, hi: s.hi, kind, must_handle: bits & L == 0 });
     }
 
@@ -2351,7 +2351,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// A drop point: what `p` still holds is reported (when `out` is given) and cleared.
     /// If any live row in `p`'s subtree came from a partial `{ .. }` match-arm pattern
     /// (`origins`), reports that exact pattern span instead of the enclosing scope's `{`.
-    fn ends(&mut self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], p: Place, s: Stmt, out: Option<&mut Vec<LinearFinding, A>>) {
+    fn ends(&mut self, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], p: Place, s: Stmt, out: Option<&mut Vec<LinearFinding, A>>) {
         if self.untracked(p) {
             if self.deref[p.index()] {
                 let h = if st[self.open_at(p.index())] != 0 { self.type_holds(p) } else { 0 };
@@ -2390,7 +2390,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     }
 
     /// One statement on `st`; findings go to `out` when it is given (the last pass).
-    fn step(&mut self, s: Stmt, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], mut out: Option<&mut Vec<LinearFinding, A>>) {
+    fn step(&mut self, s: Stmt, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], mut out: Option<&mut Vec<LinearFinding, A>>) {
         self.at_stmt(s);
         let row = self.flow.stmt(s);
         match row.kind {
@@ -2564,7 +2564,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    fn aggregate(&mut self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], dest: Place, s: Stmt, ops: blaze_air::borrow::Ops, out: Option<&mut Vec<LinearFinding, A>>) {
+    fn aggregate(&mut self, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], dest: Place, s: Stmt, ops: blaze_flow::flow::Ops, out: Option<&mut Vec<LinearFinding, A>>) {
         let flow = self.flow;
         let operands = flow.ops(ops);
         // One flat snapshot, with an end offset per operand. Moves affect later reads.
@@ -2659,7 +2659,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// ([`CANCEL`]) is followed holding nothing: the future is dropped by its owner there, as an
     /// unwind is (rule 3: neither is walked; a linear value live there was the `Suspend`'s
     /// finding).
-    fn edge(&mut self, s: Stmt, k: u32, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>]) {
+    fn edge(&mut self, s: Stmt, k: u32, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>]) {
         if k == CANCEL {
             st.fill(0);
             origins.fill(None);
@@ -2675,7 +2675,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
     }
 
-    fn apply_fact(&mut self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], fact: EdgeFact) {
+    fn apply_fact(&mut self, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], fact: EdgeFact) {
         match fact {
             EdgeFact::Is { at, pat, unguarded } => self.narrow(st, origins, at, pat, unguarded, 0),
             EdgeFact::Pending { at } => {
@@ -2739,7 +2739,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     /// alone or as a tuple's field) passes the pattern on to that place (default binding modes
     /// match `None` against `&Option<_>` as against the option), never as a consuming test
     /// (`unguarded` false: a test through a shared reference ends no error).
-    fn narrow(&mut self, st: &mut [u8], origins: &mut [Option<blaze_air::borrow::Span>], at: Place, pat: PatId, unguarded: bool, depth: u32) {
+    fn narrow(&mut self, st: &mut [u8], origins: &mut [Option<blaze_flow::flow::Span>], at: Place, pat: PatId, unguarded: bool, depth: u32) {
         if depth > MOST_PATH as u32 {
             return;
         }
@@ -2764,7 +2764,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         }
         let body = self.lower.body;
         let p = self.strip(pat);
-        let pat_span = body.pat_ranges.get(p.ix()).map(|r| blaze_air::borrow::Span { lo: r.start, hi: r.end });
+        let pat_span = body.pat_ranges.get(p.ix()).map(|r| blaze_flow::flow::Span { lo: r.start, hi: r.end });
         match narrowing(body, p) {
             // The whole state is saved and joined, not only `at`'s rows: an alternative may
             // narrow the place a reference field refers to ([`Pass::refs`]), and the
@@ -2775,11 +2775,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 }
                 let mut saved: Vec<u8, A> = Vec::new_in(self.alloc);
                 saved.extend_from_slice(st);
-                let mut saved_o: Vec<Option<blaze_air::borrow::Span>, A> = Vec::new_in(self.alloc);
+                let mut saved_o: Vec<Option<blaze_flow::flow::Span>, A> = Vec::new_in(self.alloc);
                 saved_o.extend_from_slice(origins);
                 let mut joined: Vec<u8, A> = Vec::new_in(self.alloc);
                 joined.resize(st.len(), 0);
-                let mut joined_o: Vec<Option<blaze_air::borrow::Span>, A> = Vec::new_in(self.alloc);
+                let mut joined_o: Vec<Option<blaze_flow::flow::Span>, A> = Vec::new_in(self.alloc);
                 joined_o.resize(origins.len(), None);
                 for &a in body.pat_lists.get(alts.range()).unwrap_or(&[]) {
                     st.copy_from_slice(&saved);
@@ -2823,11 +2823,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
     fn narrow_fields(
         &mut self,
         st: &mut [u8],
-        origins: &mut [Option<blaze_air::borrow::Span>],
+        origins: &mut [Option<blaze_flow::flow::Span>],
         at: Place,
         fields: FieldTypes<'_>,
         subs: &[(u32, PatId)],
-        pat_span: Option<blaze_air::borrow::Span>,
+        pat_span: Option<blaze_flow::flow::Span>,
         unguarded: bool,
         depth: u32,
     ) {
@@ -2980,7 +2980,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         let width = 2 * m;
         let mut entry: Vec<u8, A> = Vec::new_in(self.alloc);
         entry.resize(nb * width, 0);
-        let mut entry_origins: Vec<Option<blaze_air::borrow::Span>, A> = Vec::new_in(self.alloc);
+        let mut entry_origins: Vec<Option<blaze_flow::flow::Span>, A> = Vec::new_in(self.alloc);
         entry_origins.resize(nb * m, None);
         let mut reached: Vec<bool, A> = Vec::new_in(self.alloc);
         reached.resize(nb, false);
@@ -3004,11 +3004,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         dirty_words[start.index() / 64] |= 1u64 << (start.index() % 64);
         let mut cur: Vec<u8, A> = Vec::new_in(self.alloc);
         cur.resize(width, 0);
-        let mut cur_origins: Vec<Option<blaze_air::borrow::Span>, A> = Vec::new_in(self.alloc);
+        let mut cur_origins: Vec<Option<blaze_flow::flow::Span>, A> = Vec::new_in(self.alloc);
         cur_origins.resize(m, None);
         let mut edge: Vec<u8, A> = Vec::new_in(self.alloc);
         edge.resize(width, 0);
-        let mut edge_origins: Vec<Option<blaze_air::borrow::Span>, A> = Vec::new_in(self.alloc);
+        let mut edge_origins: Vec<Option<blaze_flow::flow::Span>, A> = Vec::new_in(self.alloc);
         edge_origins.resize(m, None);
         let mut targets: Vec<(Block, Option<(Stmt, u32)>), A> = Vec::new_in(self.alloc);
         // Each row's bits only grow: four row bits, one open bit, and one rest-origin slot.

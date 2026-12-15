@@ -3,8 +3,7 @@
 //! `--add-canary` file appender.
 //!
 //! Zero `rustc` or `cargo` invocations (rule 1): compares Blaze's own execution & codegen tiers
-//! (`JIT` vs `--aot-experimental` vs `--compile-all`, plus `check` for real-world slices and
-//! optional `blaze-air` scalar/MIR verification).
+//! (`JIT` vs `--aot-experimental` vs `--compile-all`, plus `check` for real-world slices).
 
 use std::{
     collections::BTreeMap,

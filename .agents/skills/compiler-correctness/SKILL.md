@@ -130,7 +130,7 @@ a test builds twice and compares bytes.
 
 Language semantics (ZIR and AIR building and passes, borrow checking, const eval, layout,
 code-identity hashes) go in the front end's crates in `crates/` (`blaze-scope`, `blaze-solve`,
-`blaze-ty`, `blaze-typeck`, `blaze-zir`, `blaze-air`, `blaze-flow`, `blaze-borrow`,
+`blaze-ty`, `blaze-typeck`, `blaze-zir`, `blaze-flow`, `blaze-borrow`,
 `blaze-consteval`), in a crate of their own where possible. They ask for items only through
 `blaze-surface`'s traits `Items` and `Source` (docs/plan/design/bottom.md), every answer a record
 keyed from text before the work (`outputs-are-records`). Codegen, the store, the driver, cargo

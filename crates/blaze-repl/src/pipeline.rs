@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! crates
-//!   .rdeps("blaze-air")
+//!   .rdeps("blaze-flow")
 //!   .where(|c| !c.is_proc_macro)
 //!   .build(.{ emit: Precompiled, profile: Release })
 //!   .test(.{ filter: "dst" })

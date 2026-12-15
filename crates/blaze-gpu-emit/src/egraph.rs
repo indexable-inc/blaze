@@ -12,7 +12,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::gpu::{
+use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, MonoidOp, Shape,
 };
 use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, UnmanagedVec, with_brand};
@@ -34,7 +34,7 @@ pub struct RewriteStats {
     pub map_stencil_fused: u32,
     /// Number of attention chains fused into [`ComputeOp::FusedFlashAttention`].
     pub flash_attention_fused: u32,
-    /// Number of candidate online-softmax fusions rejected due to [`blaze_air::gpu::NumericPolicy`].
+    /// Number of candidate online-softmax fusions rejected due to [`crate::gpu::NumericPolicy`].
     pub refused_by_numeric_contract: u32,
     /// Total HBM bytes eliminated by fusion + dead intermediate elimination.
     pub hbm_bytes_saved: u64,

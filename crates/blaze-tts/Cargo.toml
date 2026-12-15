@@ -14,8 +14,6 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# Stage A AIR GPU kernel RVSDG builder and shared compute vocabulary.
-blaze-air.workspace = true
 # GPU safety verification, WGSL/MSL emission, deterministic shader identity, uniform schema hashing, and hot-reload delta metadata.
 blaze-gpu-emit.workspace = true
 # Zero-stored-allocator branded collections (`BrandedAlloc`, `UnmanagedVec`, `UnmanagedString`, `DropWith`) & `Pod`.

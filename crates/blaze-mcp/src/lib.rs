@@ -721,7 +721,7 @@ fn build_blaze_eval_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     insert_str(
         &mut code_prop,
         "description",
-        "Typed relational pipeline over workspace `crates` (e.g. `crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })`, `fixpoint`, `reachable_from`, `sccs`, `.inspect()`), Rust/bstd snippet, or REPL meta-command.",
+        "Typed relational pipeline over workspace `crates` (e.g. `crates.rdeps(\"blaze-flow\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })`, `fixpoint`, `reachable_from`, `sccs`, `.inspect()`), Rust/bstd snippet, or REPL meta-command.",
         &alloc,
     );
 

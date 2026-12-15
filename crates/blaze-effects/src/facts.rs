@@ -13,7 +13,7 @@
 
 use core::fmt;
 
-use blaze_air::tys::{AirTy, Callee, ItemId};
+use blaze_typeck::typed_body::{AirTy, Callee, ItemId};
 use blaze_ty::effect_ty::EffectSet;
 
 /// A fact, or what must be made before it is known.

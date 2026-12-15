@@ -15,7 +15,7 @@
 
 use core::fmt::{self, Write};
 
-use blaze_air::gpu::{BoundaryMode, ComputeGraph, ComputeOp, ElemOp, MonoidOp, NumericPolicy};
+use crate::gpu::{BoundaryMode, ComputeGraph, ComputeOp, ElemOp, MonoidOp, NumericPolicy};
 use blaze_hw_probe::SynthesizedSchedule;
 
 use crate::compute_gpu::{count_live_inputs, input_slot_of, policy_comment, verify_direct_output};

@@ -7,7 +7,7 @@
 //!    probing (including hardware `simdgroup_float8x8` matrix TFLOPS and Metal 4.1 per-core
 //!    GPU Neural Accelerator FP16/INT8 rooflines) into a `blaze_hw_probe::HardwareProfile`,
 //!    and live cold vs. warm `MTLBinaryArchive` AGX pipeline caching.
-//! 2. `blaze_air::gpu` graph construction, e-graph FlashAttention fusion (`optimize_graph`),
+//! 2. `blaze_gpu_emit::gpu` graph construction, e-graph FlashAttention fusion (`optimize_graph`),
 //!    constraint-verified schedule synthesis (`synthesize_schedule`, including L2 2D group
 //!    swizzling and Neural Accelerator targeting), 3-way CPU/GPU/NPU placement
 //!    (`choose_placement_3way`), and `blaze_gpu_emit` emission of MSL 2.4 (`emit_compute_msl`),
@@ -19,7 +19,7 @@
 //!    FlashAttention-3), and Apple ANE (64-byte aligned `IOSurface` fp16), with exact
 //!    cross-engine numerical verification.
 
-use blaze_air::gpu::{ComputeGraph, ComputeOp, NumericPolicy, ScalarTy, Shape};
+use blaze_gpu_emit::gpu::{ComputeGraph, ComputeOp, NumericPolicy, ScalarTy, Shape};
 use blaze_gpu_emit::{
     ANE_FP16_BYTES, AneTensorAbi, ComputePtxOpts, DeviceCostModel, Msl41ElemMode, MslTarget,
     NpuCostModel, Placement, PlacementGoal, ane_input_abi, ane_output_abi, ane_tensor_abi_for,

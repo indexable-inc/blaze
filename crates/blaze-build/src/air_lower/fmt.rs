@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::tys::{
+use blaze_typeck::typed_body::{
     AggregateKind, AirTy, AssertKind, BinOp, CastKind, ConstKind, Operand, PlaceId, Proj, Range,
     Value,
 };

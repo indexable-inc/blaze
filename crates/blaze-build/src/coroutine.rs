@@ -30,8 +30,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::lower_stage_b::{CoroutinePlan, CoroutineRegionPlan, StageBError};
-use blaze_air::tys::Local;
+use crate::lower_stage_b::{CoroutinePlan, CoroutineRegionPlan, StageBError};
+use blaze_typeck::typed_body::Local;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::coroutine::{CoroutineError, StateLayout};
 use blaze_lir::func::{Conv, RefKind, SlotKind};

@@ -23,7 +23,7 @@ One Rust-superset language compiles pure, index-typed compute functions to hardw
   - `blaze_lir::numeric` lowering `NumericContractMask` → `blaze_lir::Flags`, `apply_numeric_contract`, `strip_fast_math_promises`, and `verify_float_contract`.
 
 ### 2. Structured Compute IR, Hardware Prober & Layout-Polymorphic Storage
-- **Structured compute** uses `crates/blaze-air/src/gpu_compute.rs` for compute graphs and looplets. `crates/blaze-gpu-emit` implements the sans-IO compiler and backends.
+- **Structured compute** uses `crates/blaze-gpu-emit/src/gpu_compute.rs` for compute graphs and looplets. `crates/blaze-gpu-emit` implements the sans-IO compiler and backends.
   - `frontend.rs`: parses & lowers compute surface syntax directly into `ComputeGraph` (`compile_end_to_end`).
   - `egraph.rs`: bounded e-graph algebraic fusion automatically deriving online-softmax `FusedFlashAttention` *only* when `NumericPolicy::allows_online_fusion()` holds (refusing under strict IEEE) and eliminating $O(N^2)$ intermediate HBM traffic.
   - `placement.rs`: 2-way (`choose_placement`) and 3-way energy/latency/throughput placement (`choose_placement_3way` across `Placement::{Cpu, Gpu, Npu}`, `NpuCostModel::APPLE_M4_ANE`).

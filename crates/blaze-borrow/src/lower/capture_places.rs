@@ -13,7 +13,7 @@
 //!   field's reference itself ([`Lower::place_capture_use`]); a use of a place only partly held
 //!   (`x` when `x.a` and `x.b` are the fields) is refused by name.
 
-use blaze_air::borrow::{Local, Place, Proj};
+use blaze_flow::flow::{Local, Place, Proj};
 use blaze_typeck::env_fields::{Cover, cover, use_path};
 use blaze_typeck::{AdjustKind, CaptureKind, CaptureProj, ClosureKind, EnvField, ExprId, Mutbl, PNode};
 use core::alloc::Allocator;

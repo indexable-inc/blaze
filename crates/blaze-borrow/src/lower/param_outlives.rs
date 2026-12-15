@@ -39,7 +39,7 @@
 //! opaque / closure / coroutine whose hidden implied bounds are not read. Any bound that IS read
 //! is strictly additive and sound: invalid outlives still fail `UnprovenOutlives`.
 
-use blaze_air::borrow::Origin;
+use blaze_flow::flow::Origin;
 use blaze_own::{BTreeMap, BTreeSet, Vec};
 use blaze_typeck::region_facts::{ClauseView, Outlives, RegionFacts, UnreadWhy};
 use blaze_typeck::regions::{NotKnown, Region, Unknown, region_arity};

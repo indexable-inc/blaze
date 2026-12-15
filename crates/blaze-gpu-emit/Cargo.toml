@@ -16,7 +16,6 @@ doctest = false
 [dependencies]
 # Deterministic `#![no_std]` zero-alloc BLAKE3 hashing for `ShaderId`/`ShaderContentHash`/`UniformSchemaHash` (`hot_gpu`).
 blaze-blake3.workspace = true
-blaze-air.workspace = true
 blaze-hw-probe.workspace = true
 blaze-ids.workspace = true
 blaze-lir.workspace = true

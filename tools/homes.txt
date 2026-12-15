@@ -4,11 +4,13 @@
 # adds its row. Held by scripts homes '{"command":"homes-check"}'.
 # Rows: <concept> TAB <crate dir> TAB <path::item or module>, sorted by concept, one per concept.
 aarch64 words	crates/blaze-code	blaze_code::a64
+affine dependence and bounds proofs	crates/blaze-lir	blaze_lir::polyhedral
 arena collections (no stored allocator)	crates/blaze-own	blaze_own::FrameVec
 arena hash map and set (no stored allocator)	crates/blaze-hash	blaze_hash::FrameMap
 base64	crates/blaze-base64	blaze_base64::Engine
 blake3	crates/blaze-blake3	blaze_blake3::hash
 blaze home and checkout paths	crates/blaze-paths	blaze_paths
+borrow flow rows and builder	crates/blaze-flow	blaze_flow::flow
 bzip2 (decode)	crates/blaze-bzip2	blaze_bzip2::Decoder
 cbor	crates/blaze-cbor	blaze_cbor
 cli parsing, man pages, and completions	crates/blaze-std	bstd::cli
@@ -18,6 +20,7 @@ diff and patch	crates/blaze-std	bstd::diff
 fnv-1a	crates/blaze-hash	blaze_hash::fnv
 glob (cargo workspace.members)	crates/blaze-glob	blaze_glob::Pattern
 glob (path segments: gitignore, declared files)	crates/blaze-glob	blaze_glob::path::PathPattern
+gpu IR and compute graphs	crates/blaze-gpu-emit	blaze_gpu_emit::gpu
 hex	crates/blaze-hex	blaze_hex
 integer casts	crates/blaze-int	blaze_int::Int
 json	crates/blaze-json	blaze_json
@@ -34,10 +37,13 @@ semver	crates/blaze-semver	blaze_semver::Version
 sha-1	crates/blaze-sha1	blaze_sha1
 sha-256	crates/blaze-sha256	blaze_sha256
 simd byte scanning	crates/blaze-std	bstd::simd
+stage B lowering	crates/blaze-build	blaze_build::lower_stage_b
+stage B optimization and evaluation	crates/blaze-emit	blaze_emit::stage_b
 tar	crates/blaze-tar	blaze_tar
 text formatting (Show, Writes, debug)	crates/blaze-text	blaze_text
 text size and ranges	crates/blaze-text-size	blaze_text_size::TextRange
 toml	crates/blaze-toml	blaze_toml::Document
+typed bodies and AIR records	crates/blaze-typeck	blaze_typeck::typed_body
 unicode tables	crates/blaze-unicode	blaze_unicode
 url	crates/blaze-url	blaze_url::Url
 zstd	crates/blaze-zstd	blaze_zstd

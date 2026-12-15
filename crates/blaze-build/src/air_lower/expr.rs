@@ -1,12 +1,12 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{
+use blaze_typeck::typed_body::{
     AggregateKind, AirTy, AssertKind, BinOp, BlockKind, BorrowKind, Callee, CalleeId,
-    CastKind, ConstKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, SwitchCase,
-    UnOp, Unwind, Value, ref_kind,
+    CastKind, ConstKind, LocalKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, SwitchCase,
+    UnOp, Unwind, Value, ref_flags, ref_kind,
 };
 #[cfg(feature = "regex")]
-use blaze_air::tys::Block;
+use blaze_typeck::typed_body::Block;
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 #[cfg(feature = "regex")]
@@ -302,7 +302,7 @@ using alloc: Alloc<'a> {
         &mut self,
         expr: ExprId,
         operand: Operand,
-        ty: blaze_air::tys::AirTy,
+        ty: AirTy,
         kind: CastKind,
     ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
         let dest = self.temp(ty, expr)?;
@@ -382,7 +382,7 @@ using alloc: Alloc<'a> {
         let case_start = ix(self.air.0.cases.len())?;
         for &(src_idx, _, _) in &remap {
             let block = self.block(BlockKind::Normal)?;
-            self.air.0.cases.push(blaze_air::tys::SwitchCase {
+            self.air.0.cases.push(SwitchCase {
                 value: u128::from(src_idx),
                 target: block,
             });
@@ -647,8 +647,7 @@ using alloc: Alloc<'a> {
                 let ptr = self.new_type(PNode::Ptr(mutbl, ground))?;
                 let item = self.item(item, ref_kind::STATIC)?;
                 if facts.thread_local {
-                    self.air.0.refs[item.index()].flags |=
-                        blaze_air::tys::ref_flags::IS_THREAD_LOCAL;
+                    self.air.0.refs[item.index()].flags |= ref_flags::IS_THREAD_LOCAL;
                 }
                 let addr = self.constant(ptr, ConstKind::StaticAddr(item))?;
                 let tmp = self.temp(ptr, expr)?;
@@ -1617,10 +1616,10 @@ using alloc: Alloc<'a> {
 
     pub(super) fn field_type(
         &mut self,
-        ty: blaze_air::tys::AirTy,
+        ty: AirTy,
         variant: u32,
         field: u32,
-    ) -> Result<blaze_air::tys::AirTy, BuildError> using alloc: Alloc<'a>
+    ) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
     {
         match self.node(ty)? {
             PNode::Tuple(fields) | PNode::Record(_, fields) => {
@@ -2228,7 +2227,7 @@ using alloc: Alloc<'a> {
             if op_row.parent.is_none()
                 && matches!(
                     self.air.0.locals[op_row.local.index()].kind,
-                    blaze_air::tys::LocalKind::Temp(_)
+                    LocalKind::Temp(_)
                 )
                 && let Some(pos) = self.live[op_mark..]
                     .iter()

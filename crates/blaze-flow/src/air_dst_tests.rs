@@ -1,7 +1,7 @@
 //! Differential checks over the Stage A ownership input, before any flow analysis.
 
-use blaze_air::borrow::{
-    BorrowAir, BorrowAirBuilder, BorrowKind, Local, Operand, Origin, Place, Point, Proj, Span,
+use crate::flow::{
+    BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, Point, Proj, Span,
     Stmt, StmtKind, Value,
 };
 use blaze_own::{Alloc, Vec};
@@ -15,8 +15,8 @@ use crate::moves::{
 use crate::record::{Plant, check as check_air, check_planted};
 use crate::soundness_oracle::{DEFAULT_MAX_STATES, explore_concrete_ub};
 
-type Air = BorrowAir<Alloc<'static>>;
-type Builder = BorrowAirBuilder<Alloc<'static>>;
+type Air = Flow<Alloc<'static>>;
+type Builder = FlowBuilder<Alloc<'static>>;
 type Case = Result<(), Broke>;
 const S: Span = Span { lo: 0, hi: 1 };
 const CASES: u32 = 2048;
@@ -27,7 +27,7 @@ fn field_pair(b: &mut Builder, root: Place) -> [Place; 2] {
 }
 
 fn straight_line(t: &Tape, reborrow: bool, use_after_move: bool) -> Air {
-    let mut b = BorrowAirBuilder::new_in(6, 2, crate::test_alloc());
+    let mut b = FlowBuilder::new_in(6, 2, crate::test_alloc());
     let fields = field_pair(&mut b, Place(2));
     let field = fields[t.index(fields.len(), "moved field")];
     let kind =
@@ -71,7 +71,7 @@ fn straight_line(t: &Tape, reborrow: bool, use_after_move: bool) -> Air {
 }
 
 fn cyclic(t: &Tape, conflict: bool) -> Air {
-    let mut b = BorrowAirBuilder::new_in(8, 4, crate::test_alloc());
+    let mut b = FlowBuilder::new_in(8, 4, crate::test_alloc());
     let fields = field_pair(&mut b, Place(2));
     let field = fields[t.index(fields.len(), "moved field")];
     let parent = b.origin(false);
@@ -346,7 +346,7 @@ enum Omit {
 
 fn control_case(t: &Tape, omit: Omit, planted: bool) -> Case {
     let alloc = crate::test_alloc();
-    let mut b = BorrowAirBuilder::new_in(3, 1, alloc);
+    let mut b = FlowBuilder::new_in(3, 1, alloc);
     let entry = b.block();
     b.start(entry);
     t.span("irrelevant statements", |t| {

@@ -1,8 +1,25 @@
 /// Lossless widening `u32 -> usize` without `as` casts (blaze targets 32/64-bit platforms).
 #[inline]
-pub(crate) fn u32_to_usize(v: u32) -> usize {
+pub(crate) const fn u32_to_usize(v: u32) -> usize {
     let [b0, b1, b2, b3] = v.to_le_bytes();
-    (usize::from(u16::from_le_bytes([b2, b3])) << 16) | usize::from(u16::from_le_bytes([b0, b1]))
+    let mut bytes = 0usize.to_le_bytes();
+    bytes[0] = b0;
+    bytes[1] = b1;
+    bytes[2] = b2;
+    bytes[3] = b3;
+    usize::from_le_bytes(bytes)
+}
+
+#[inline]
+pub(crate) const fn u8_to_usize(v: u8) -> usize {
+    u32_to_usize(u32::from_le_bytes([v, 0, 0, 0]))
+}
+
+/// Saturating `usize -> u16` conversion for small port/parameter indices.
+#[inline]
+pub(crate) fn usize_to_u16_sat(v: usize) -> u16 {
+    let Ok(n) = u16::try_from(v) else { return u16::MAX };
+    n
 }
 
 /// Saturating `usize -> u32` conversion for table indices/lengths.

@@ -59,8 +59,6 @@ blaze-ids.workspace = true
 blaze-apple-sdk.workspace = true
 # Vec, SortedMap, VecDeque in the command's frame.
 blaze-own.workspace = true
-# Portable AIR records read and written by the body cache.
-blaze-air.workspace = true
 # `syscalls::snapshot`: the memory layer's own system calls, counted and timed, for the profile's
 # `memory` line (rule 17).
 blaze-mem.workspace = true

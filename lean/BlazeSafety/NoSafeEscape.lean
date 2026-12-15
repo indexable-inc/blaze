@@ -32,7 +32,7 @@ explicitly ruling out ALL FIVE escape vectors:
 - `crates/blaze-typeck/src/rules/region_escape.rs` (`RegionEnv`, `check_region_block`)
 - `crates/blaze-typeck/src/rules/out_init.rs` & `crates/blaze-ty/src/out_ref_ty.rs`
 - `crates/blaze-borrow/src/lower/linear.rs` (`check_linear`)
-- `crates/blaze-build/src/air_drop.rs` & `crates/blaze-air/src/lower_stage_b.rs`
+- `crates/blaze-build/src/air_drop.rs` & `crates/blaze-build/src/lower_stage_b.rs`
 
 Core Lean 4 only (no Mathlib, zero `sorry`, zero custom axioms).
 -/

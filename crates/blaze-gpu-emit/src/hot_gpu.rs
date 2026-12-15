@@ -18,7 +18,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_air::gpu::AirGpuModule;
+use crate::gpu::AirGpuModule;
 use blaze_blake3::Hasher;
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 
@@ -967,7 +967,7 @@ mod tests {
     use core::alloc::Allocator;
 
     use crate::{GpuSafetyPolicy, PtxTarget, verify_module};
-    use blaze_air::gpu::{
+    use crate::gpu::{
         AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy,
         RegionKind, ScalarTy, Uniformity,
     };

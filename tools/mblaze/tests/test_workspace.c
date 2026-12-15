@@ -724,6 +724,8 @@ static bool find_repo_root(char *out, size_t cap) {
 }
 
 static void test_live_real_repo_crates(void) {
+    static const char *const emit_features[] = { "sfi" };
+    static const char *const scope_features[] = { "parallel" };
     char repo[1024];
     char path[1536];
     MbTargetCfg cfg = mb_target_cfg_host();
@@ -745,14 +747,17 @@ static void test_live_real_repo_crates(void) {
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-typeck", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-typeck");
     CHECK(g1.has_workspace, "workspace root discovered");
-    CHECK(g1.node_count >= 15u, "blaze-typeck closure has >= 15 crates");
+    CHECK(g1.node_count == 29u, "blaze-typeck closure has 29 crates");
     CHECK(verify_topo_invariant(&g1), "blaze-typeck topo order valid");
     CHECK(g1.external_dep_count == 0u, "blaze-typeck has zero external crates.io deps");
     CHECK(graph_contains_crate(&g1, "blaze-typeck"), "contains blaze-typeck");
-    CHECK(graph_contains_crate(&g1, "blaze-air"), "contains blaze-air");
+    CHECK(graph_contains_crate(&g1, "blaze-flow"), "contains blaze-flow");
+    CHECK(graph_contains_crate(&g1, "blaze-format"), "contains blaze-format");
+    CHECK(graph_contains_crate(&g1, "blaze-lir"), "contains blaze-lir");
     CHECK(graph_contains_crate(&g1, "blaze-own"), "contains blaze-own");
-    /* default-features = false on blaze-air MUST shed blaze-emit, blaze-c, blaze-launch-rt! */
-    CHECK(!graph_contains_crate(&g1, "blaze-emit"), "blaze-typeck sheds blaze-emit via default-features=false");
+    /* Typed records need neither target emission nor a runtime. */
+    CHECK(!graph_contains_crate(&g1, "blaze-emit"), "blaze-typeck sheds blaze-emit");
+    CHECK(!graph_contains_crate(&g1, "blaze-tier"), "blaze-typeck sheds blaze-tier");
     CHECK(!graph_contains_crate(&g1, "blaze-launch-rt"), "blaze-typeck sheds blaze-launch-rt");
     CHECK(!graph_contains_crate(&g1, "blaze-c"), "blaze-typeck sheds blaze-c");
     /* Zero dev-dep leaks */
@@ -776,7 +781,19 @@ static void test_live_real_repo_crates(void) {
     mb_ws_graph_free(&g1);
     mb_ws_graph_free(&g2);
 
-    /* 2. crates/blaze-emit */
+    /* 2. The bootstrap uses the minimal emitter, unlike the workspace SFI build. */
+    (void)snprintf(path, sizeof(path), "%s/crates/blaze-bootstrap", repo);
+    CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-bootstrap");
+    CHECK(verify_topo_invariant(&g1), "bootstrap topo order valid");
+    CHECK(graph_contains_crate(&g1, "blaze-emit"), "bootstrap includes blaze-emit");
+    CHECK(!graph_contains_crate(&g1, "blaze-sfi-verify"), "bootstrap excludes SFI");
+    CHECK(!graph_contains_crate(&g1, "blaze-launch-rt"), "bootstrap excludes launch runtime");
+    CHECK(!graph_contains_crate(&g1, "blaze-sim"), "bootstrap excludes test dependencies");
+    CHECK(!graph_contains_crate(&g1, "blaze-borrow"), "bootstrap excludes optional borrow checker");
+    mb_ws_graph_free(&g1);
+
+    opts.root_features = emit_features;
+    opts.root_feature_count = 1u;
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-emit", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-emit");
     CHECK(g1.node_count >= 6u, "blaze-emit closure has >= 6 crates");
@@ -791,7 +808,9 @@ static void test_live_real_repo_crates(void) {
     printf("  [live] crates/blaze-emit:   %zu crates resolved (0 cycles, 0 dev-dep leaks, 0 ext deps)\n", g1.node_count);
     mb_ws_graph_free(&g1);
 
-    /* 3. crates/blaze-scope */
+    /* 3. crates/blaze-scope with its optional lock dependency. */
+    opts.root_features = scope_features;
+    opts.root_feature_count = 1u;
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-scope", repo);
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve real crates/blaze-scope");
     CHECK(g1.node_count >= 15u, "blaze-scope closure has >= 15 crates");
@@ -806,6 +825,8 @@ static void test_live_real_repo_crates(void) {
     mb_ws_graph_free(&g1);
 
     /* 4. crates/blaze-core: verify [target.'cfg(blaze_check)'.dependencies] toggle! */
+    opts.root_features = NULL;
+    opts.root_feature_count = 0u;
     (void)snprintf(path, sizeof(path), "%s/crates/blaze-core", repo);
     cfg.blaze_check = false;
     CHECK_OK(mb_ws_resolve_graph(path, &opts, &g1, &err), err, "resolve blaze-core (blaze_check=false)");

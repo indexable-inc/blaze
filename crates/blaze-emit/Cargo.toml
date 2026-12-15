@@ -25,6 +25,8 @@ blaze-own.workspace = true
 blaze-tier.workspace = true
 # `opt/bolt.rs`: BOLT basic-block hashers.
 blaze-blake3.workspace = true
+# Stage B memory digests need only the core BLAKE3 API.
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # Validates the final bytes of deterministic Tier-1 SFI emission.
 blaze-sfi-verify = { workspace = true, optional = true }
 

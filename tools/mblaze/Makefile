@@ -216,7 +216,7 @@ test-host:
 
 # Reproduce a subset of the Stage-1 driver plan without rebuilding Stage 0.
 # Keep the workspace root fixed so dependency features match the full link.
-STAGE1_UNITS ?= parser blaze_air main
+STAGE1_UNITS ?= parser blaze_flow blaze_lir blaze_typeck blaze_emit blaze_build main
 .PHONY: test-stage1-units $(addprefix stage1-unit-,$(STAGE1_UNITS))
 test-stage1-units: $(addprefix stage1-unit-,$(STAGE1_UNITS))
 $(addprefix stage1-unit-,$(STAGE1_UNITS)): stage1-unit-%:
@@ -349,7 +349,7 @@ $(STAGE1_GRAPH): $(OUT) ../../Cargo.toml ../../Cargo.lock $(STAGE1_MANIFESTS) | 
 		{ if (NF != 3 || !sub(/^\(/, "", $$3) || !sub(/\/src\/lib\.rs\)$$/, "", $$3)) \
 		    { print "Invalid Stage-1 graph row: " $$0 > "/dev/stderr"; exit 1 } \
 		  printf " %s", $$3 } \
-		END { print ""; if (NR != 50) { print "Expected 50 Stage-1 crates, got " NR > "/dev/stderr"; exit 1 } }' "$$raw" > "$$tmp"; \
+		END { print ""; if (NR != 49) { print "Expected 49 Stage-1 crates, got " NR > "/dev/stderr"; exit 1 } }' "$$raw" > "$$tmp"; \
 	mv "$$raw" "$@.raw"; \
 	mv "$$tmp" "$@"
 

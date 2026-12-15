@@ -12,7 +12,7 @@
 //! is what its call may relate.
 
 use crate::{Columns, RegionTypes, SlotCount};
-use blaze_air::borrow::{Local, Place};
+use blaze_flow::flow::{Local, Place};
 use core::alloc::Allocator;
 
 use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy};

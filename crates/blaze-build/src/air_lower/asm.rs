@@ -1,6 +1,6 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{
+use blaze_typeck::typed_body::{
     AsmArch, BlockKind, Callee, ConstKind, Operand, PlaceId, Proj, Range, StmtKind, Unwind, Value, ref_kind,
 };
 use blaze_lir::func::{AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, RefKind, RefRec};
@@ -126,7 +126,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                             kind: AsmPieceRec::OPERAND, a: index, b: modifier.map_or(0, u32::from),
                         },
                         Err((constant, format)) if modifier.is_none() => AsmPieceRec {
-                            kind: blaze_air::tys::ASM_CONST_PIECE, a: constant, b: format,
+                            kind: blaze_typeck::typed_body::ASM_CONST_PIECE, a: constant, b: format,
                         },
                         Err(_) => return Err(self.unsupported(expr, "a modifier on an assembly const operand")),
                     }

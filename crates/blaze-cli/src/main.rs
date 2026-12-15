@@ -2266,7 +2266,7 @@ fn emit_json_spec_fix_box(
     };
     let example_repl = match sub {
         "build" => {
-            r#"blaze eval 'crates.rdeps("blaze-air").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'"#
+            r#"blaze eval 'crates.rdeps("blaze-flow").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'"#
         }
         "test" => r#"blaze eval 'crates.named("blaze-*").test(.{ filter: "dst" })'"#,
         _ => r#"blaze eval 'crates.named("blaze-*").check()'"#,

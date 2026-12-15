@@ -24,7 +24,7 @@ use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
 use crate::lower_gpu::{GpuEmitOpts, LowerGpuError};
 use crate::numeric::{u32_low_u16, u32_to_usize, u64_high_u32, u64_low_u32, usize_to_u32_sat};
 use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
-use blaze_air::gpu::{
+use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, FusedSink, FusedStage,
     GpuBuiltinKind, MonoidOp, NodeKind, RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
 };

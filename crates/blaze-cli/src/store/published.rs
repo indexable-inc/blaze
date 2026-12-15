@@ -939,7 +939,7 @@ pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainReco
         }
         return ToolchainRecordKind::CodeEntry;
     }
-    match blaze_air::tys::open_air_record(bytes) {
+    match blaze_typeck::typed_body::open_air_record(bytes) {
         Ok(_) => return ToolchainRecordKind::BodyIr,
         Err(error) => bstd::error::ignored(error, Ignore::AirClassificationProbe),
     }

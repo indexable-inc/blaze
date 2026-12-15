@@ -56,7 +56,6 @@ pub(crate) const DEFAULT_FALLBACK_MAX_DEPTH: u32 = 6;
 pub(crate) const DEFAULT_FALLBACK_HOT_CRATES: &[&str] = &[
     "blaze-cli",
     "blaze-ladder",
-    "blaze-air",
     "blaze-emit",
     "blaze-cas",
 ];
@@ -66,7 +65,7 @@ pub(crate) const DEFAULT_FALLBACK_HOT_CRATES: &[&str] = &[
 pub(crate) const FALLBACK_ENTRY_SPINE_DEPTH: u32 = 2;
 
 /// Emitted for an absent profile or one without effective samples.
-pub(crate) const FALLBACK_NO_BPG1_NOTICE: &str = "note: bundle=hot: no positive BPG1 weights; using the depth-2 entry spine and hot crates through max_depth=6 (blaze-cli, blaze-ladder, blaze-air, blaze-emit, blaze-cas)";
+pub(crate) const FALLBACK_NO_BPG1_NOTICE: &str = "note: bundle=hot: no positive BPG1 weights; using the depth-2 entry spine and hot crates through max_depth=6 (blaze-cli, blaze-ladder, blaze-emit, blaze-cas)";
 
 /// Tuning parameters for `--bundle=hot`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -590,7 +589,7 @@ mod tests {
         assert!(notice.contains("max_depth=6") && notice.contains("blaze-cli"));
         let walk = policy.for_walk(0);
         let at = |name, depth| walk.classify_row(sym(1), Some(name), depth, false, RowKind::Instance, 0);
-        for name in ["blaze_ladder", "blaze-cli", "blaze-air", "blaze_emit", "blaze-cas"] {
+        for name in ["blaze_ladder", "blaze-cli", "blaze_emit", "blaze-cas"] {
             assert_eq!(
                 at(name, 6),
                 HotRowDecision::CompileHot { reason: HotReason::FallbackHotCrateDepth, opt_tier: OptTier::FastDev }

@@ -70,7 +70,7 @@
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
-use blaze_air::borrow::{BorrowAir, BorrowAirBuilder, BorrowKind, Local, Operand, Origin, Place, StmtKind};
+use blaze_flow::flow::{BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, StmtKind};
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PatId, PortableTys, Range};
 
 use crate::lower::identity::{Identity, Role};
@@ -78,7 +78,7 @@ use crate::lower::{At, AwaitUnrelated, BodyOut, External, Facts, Form, Lower, Lo
 
 /// An async block's body lowered as its own flow.
 pub struct LoweredAsync<A: Allocator + Copy> {
-    pub flow: BorrowAir<A>,
+    pub flow: Flow<A>,
     /// Per local of `flow`, its type in `ck.types` (`PTy`).
     pub local_ty: Vec<PTy, A>,
     /// Per suspension, in statement order, the `Expr::Await` it came from.
@@ -103,7 +103,7 @@ pub struct LoweredAsync<A: Allocator + Copy> {
     /// expression), as a closure's is. The root block of an `async fn` has its placeholders
     /// laid by the signature (`async_fn_root`): its rows are made the same way and never read
     /// (its outlives results are the fn's own findings).
-    pub externals: Vec<(blaze_air::borrow::Origin, External), A>,
+    pub externals: Vec<(blaze_flow::flow::Origin, External), A>,
     /// The placeholders standing for what each of the body's type parameters outlives
     /// (`param_outlives.rs`, as [`crate::lower::Lowered::params`]).
     pub params: Vec<crate::lower::ParamOrigin, A>,
@@ -191,7 +191,7 @@ pub(crate) fn lower_async_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     block: ExprId,
     facts: &'b F,
     alloc: A,
-) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::lower::one_call::Production>, A>, BorrowAir<A>), Refusal> {
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::lower::one_call::Production>, A>, Flow<A>), Refusal> {
     let range = range_of(body, block);
     let Some(&Expr::AsyncBlock { body: inner, .. }) = body.exprs.get(block.ix()) else {
         return Err(Refusal { form: Form::Malformed, range });
@@ -211,7 +211,7 @@ pub(crate) fn lower_async_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
 /// under one_call.rs `Erased`, which relates no region, so a block whose regions the borrow
 /// check's lowering refuses still has one.
 ///
-/// It gives no `BorrowAir` out, by construction (rule 76): its flow's origins are laid but never
+/// It gives no `Flow` out, by construction (rule 76): its flow's origins are laid but never
 /// related, so a borrow check over it would pass what it must refuse. Only the facts a witness
 /// is read for leave it: [`AsyncWitness::interior_parts`], [`AsyncWitness::state_recipe`],
 /// [`AsyncWitness::saved`] and the per-local columns.
@@ -467,7 +467,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         let is_async_fn_root = block == self.body.root && self.body.coroutine.is_some();
         let Ok(nu) = u32::try_from(self.env_now.len()) else { return self.refuse(Form::Bound, block) };
         let Some(locals) = nu.checked_add(1) else { return self.refuse(Form::Bound, block) };
-        self.b = BorrowAirBuilder::new_in(locals, nu, self.alloc);
+        self.b = FlowBuilder::new_in(locals, nu, self.alloc);
         self.nargs = nu;
         self.start_body();
         // The next position of the future value (`External::Capture`): a capture by reference

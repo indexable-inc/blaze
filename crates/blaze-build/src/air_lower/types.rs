@@ -1,6 +1,6 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{
+use blaze_typeck::typed_body::{
     AirTy, Callee, ConstKind, ItemId, PortableTy, Range, RefEntry, ref_kind,
 };
 use blaze_own::{Alloc, Vec};

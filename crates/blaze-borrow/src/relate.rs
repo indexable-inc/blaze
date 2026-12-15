@@ -29,7 +29,7 @@
 use core::alloc::Allocator;
 use core::cell::Cell;
 
-use blaze_air::borrow::Origin;
+use blaze_flow::flow::Origin;
 use blaze_own::Vec;
 use blaze_typeck::region_facts::Outlives;
 use blaze_typeck::regions::Region;

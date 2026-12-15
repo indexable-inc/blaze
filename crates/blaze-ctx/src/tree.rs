@@ -859,7 +859,6 @@ pub fn classify_domain(hint: &str) -> &'static str {
         || has("file-items")
         || has("blaze-surface")
         || has("blaze-lex")
-        || has("blaze-air")
         || has("blaze-zir")
         || has("blaze-flow")
         || has("borrow")

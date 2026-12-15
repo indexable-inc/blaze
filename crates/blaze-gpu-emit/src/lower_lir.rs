@@ -17,7 +17,7 @@ use blaze_lir::verify::{VerifyError, verify_in};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
-use blaze_air::gpu::{
+use crate::gpu::{
     AirGpuModule, AirGpuTy, BinaryOp, FusedSink, FusedStage, MonoidOp, NodeId, NodeKind,
     NumericPolicy, RangeU32, RegionId, ScalarTy, UnaryOp, ValId,
 };
@@ -113,26 +113,26 @@ enum RegionFinish {
         else_region: RegionId,
         else_bb: Block,
         merge_bb: Block,
-        inputs: blaze_air::gpu::RangeU32,
-        node_outputs: blaze_air::gpu::RangeU32,
+        inputs: crate::gpu::RangeU32,
+        node_outputs: crate::gpu::RangeU32,
     },
     IfElse {
         merge_bb: Block,
-        node_outputs: blaze_air::gpu::RangeU32,
+        node_outputs: crate::gpu::RangeU32,
     },
     SwitchArm {
-        arms: blaze_air::gpu::RangeU32,
+        arms: crate::gpu::RangeU32,
         next_arm: usize,
         arm_blocks: [Block; MAX_SWITCH_ARMS],
         default_region: RegionId,
         default_bb: Block,
         merge_bb: Block,
-        inputs: blaze_air::gpu::RangeU32,
-        node_outputs: blaze_air::gpu::RangeU32,
+        inputs: crate::gpu::RangeU32,
+        node_outputs: crate::gpu::RangeU32,
     },
     SwitchDefault {
         merge_bb: Block,
-        node_outputs: blaze_air::gpu::RangeU32,
+        node_outputs: crate::gpu::RangeU32,
     },
     ForBody {
         hdr_bb: Block,
@@ -141,7 +141,7 @@ enum RegionFinish {
         step_lir: Value,
         carried_hdr: [Value; MAX_PORTS],
         carried_count: usize,
-        node_outputs: blaze_air::gpu::RangeU32,
+        node_outputs: crate::gpu::RangeU32,
     },
     WhileCond {
         body_region: RegionId,
@@ -150,14 +150,14 @@ enum RegionFinish {
         exit_bb: Block,
         carried_hdr: [Value; MAX_PORTS],
         carried_count: usize,
-        node_outputs: blaze_air::gpu::RangeU32,
+        node_outputs: crate::gpu::RangeU32,
     },
     WhileBody {
         cond_bb: Block,
         exit_bb: Block,
         carried_hdr: [Value; MAX_PORTS],
         carried_count: usize,
-        node_outputs: blaze_air::gpu::RangeU32,
+        node_outputs: crate::gpu::RangeU32,
     },
     TileBody,
 }
@@ -845,7 +845,7 @@ fn lookup_val(val_map: &[Value], v: ValId) -> Result<Value, LowerLirError> {
 fn bind_region_inputs(
     module: &AirGpuModule<'_>,
     region: RegionId,
-    inputs: blaze_air::gpu::RangeU32,
+    inputs: crate::gpu::RangeU32,
     val_map: &mut [Value],
 ) -> Result<(), LowerLirError> {
     let params = module.region_params(region);
@@ -886,7 +886,7 @@ fn lower_fused_pipeline<A: Allocator + Copy>(
     rhs_buf: Option<ValId>,
     len: u32,
     elem: ScalarTy,
-    stages: blaze_air::gpu::RangeU32,
+    stages: crate::gpu::RangeU32,
     sink: FusedSink,
     policy: NumericPolicy,
     outputs: &[ValId],

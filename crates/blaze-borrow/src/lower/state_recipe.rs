@@ -38,7 +38,7 @@
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
-use blaze_air::borrow::Local;
+use blaze_flow::flow::Local;
 use blaze_typeck::{BodyView, Mutbl, PTy};
 
 use crate::lower::coroutine::LoweredAsync;

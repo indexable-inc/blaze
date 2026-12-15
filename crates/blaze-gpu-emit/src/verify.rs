@@ -24,9 +24,9 @@ use blaze_blake3::{Engine, Hasher, Mode};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::numeric::{u32_to_usize, usize_to_u32_sat};
-use blaze_air::gpu::{
+use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteTileAnnotation, EventId,
-    EventOp, FusedSink, FusedStage, GpuBuiltinKind, MonoidOp, NodeId, NodeKind, ProcKind, RangeU32,
+    EventOp, FusedSink, FusedStage, GpuBuiltinKind, NodeId, NodeKind, ProcKind, RangeU32,
     RegionId, RegionKind, ScalarTy, Shape, UnaryOp, Uniformity, ValDef, ValId,
 };
 
@@ -119,16 +119,6 @@ const fn gpu_builtin_tag(k: GpuBuiltinKind) -> u8 {
     }
 }
 
-#[inline]
-const fn monoid_op_tag(op: MonoidOp) -> u8 {
-    match op {
-        MonoidOp::Add => 0,
-        MonoidOp::Mul => 1,
-        MonoidOp::Min => 2,
-        MonoidOp::Max => 3,
-    }
-}
-
 /// Maximum permitted RVSDG region nesting depth (Rule 18: bounded work).
 pub const MAX_REGION_DEPTH: usize = 64;
 
@@ -172,7 +162,7 @@ pub enum GpuAirVerifyError {
     ImpureCombinatorRegion { node: NodeId, region: RegionId },
     /// Invalid GPU thread axis (must be `0..=2`).
     InvalidAxis { node: NodeId, axis: u8 },
-    /// A Cypress [`blaze_air::gpu::EventArray`] op references an out-of-bounds or unreachable node.
+    /// A Cypress [`crate::gpu::EventArray`] op references an out-of-bounds or unreachable node.
     InvalidEventNode { event: EventId, node: NodeId },
     /// Two `EventOp::Signal` operations declared the same linear [`EventId`].
     DuplicateEventSignal { event: EventId },
@@ -182,7 +172,7 @@ pub enum GpuAirVerifyError {
     UndeclaredEventWait { event: EventId, consumer_node: NodeId },
     /// An `EventOp::Signal` and its matching `EventOp::Wait` reside in different RVSDG regions.
     CrossRegionEvent { event: EventId, producer_region: RegionId, consumer_region: RegionId },
-    /// The combined RVSDG dataflow + [`blaze_air::gpu::EventArray`] graph contains a deadlock cycle.
+    /// The combined RVSDG dataflow + [`crate::gpu::EventArray`] graph contains a deadlock cycle.
     EventDeadlockCycle { region: RegionId, node: NodeId },
     /// Function index is out of bounds for GPU safety verification.
     InvalidFuncIndex { index: usize, count: usize },
@@ -1945,7 +1935,9 @@ fn verify_region_ports(
 
 fn compute_digest(module: &AirGpuModule<'_>) -> [u8; 32] {
     let mut h = Hasher::on(Engine::SCALAR, Mode::Hash);
-    h.update(b"blaze-air-gpu-rvsdg-v1");
+    // Keep the original v1 domain bytes independent of the crate owning the IR.
+    h.update(b"blaze-");
+    h.update(b"air-gpu-rvsdg-v1");
     h.update(&usize_to_u32_sat(module.func_count()).to_le_bytes());
     h.update(&usize_to_u32_sat(module.region_count()).to_le_bytes());
     h.update(&usize_to_u32_sat(module.node_count()).to_le_bytes());
@@ -2106,7 +2098,7 @@ fn hash_ty(h: &mut Hasher, ty: AirGpuTy) {
     }
 }
 
-/// Recorded linear `Signal` entry during Cypress [`blaze_air::gpu::EventArray`] verification.
+/// Recorded linear `Signal` entry during Cypress [`crate::gpu::EventArray`] verification.
 #[derive(Clone, Copy)]
 struct SignalEntry {
     event: EventId,
@@ -2115,7 +2107,7 @@ struct SignalEntry {
     wait_count: u32,
 }
 
-/// Verifies Cypress compile-time erased linear [`blaze_air::gpu::EventArray`] invariants:
+/// Verifies Cypress compile-time erased linear [`crate::gpu::EventArray`] invariants:
 /// 1. Every `Signal` and `Wait` targets an in-bounds, reachable RVSDG node.
 /// 2. Every `Signal` declares a unique `EventId` and has at least one matching `Wait`.
 /// 3. Every `Wait` refers to a declared `Signal` in the exact same region scope.
@@ -2515,12 +2507,12 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
             h.update(&rhs.0.to_le_bytes());
         }
         NodeKind::Reduce { input, op, init } => {
-            h.update(&[21, monoid_op_tag(op)]);
+            h.update(&[21, op.tag()]);
             h.update(&input.0.to_le_bytes());
             h.update(&init.0.to_le_bytes());
         }
         NodeKind::Scan { input, op, init, out_buf, inclusive } => {
-            h.update(&[22, monoid_op_tag(op), u8::from(inclusive)]);
+            h.update(&[22, op.tag(), u8::from(inclusive)]);
             h.update(&input.0.to_le_bytes());
             h.update(&init.0.to_le_bytes());
             h.update(&out_buf.0.to_le_bytes());
@@ -2581,11 +2573,11 @@ fn hash_node_kind(h: &mut Hasher, kind: NodeKind) {
             hash_range(h, stages);
             match sink {
                 FusedSink::Reduce { op, init } => {
-                    h.update(&[0, monoid_op_tag(op)]);
+                    h.update(&[0, op.tag()]);
                     h.update(&init.0.to_le_bytes());
                 }
                 FusedSink::Scan { op, init, out_buf, inclusive } => {
-                    h.update(&[1, monoid_op_tag(op), u8::from(inclusive)]);
+                    h.update(&[1, op.tag(), u8::from(inclusive)]);
                     h.update(&init.0.to_le_bytes());
                     h.update(&out_buf.0.to_le_bytes());
                 }

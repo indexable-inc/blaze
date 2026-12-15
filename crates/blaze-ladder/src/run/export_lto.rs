@@ -298,7 +298,7 @@ pub enum ExportLtoError {
     /// `blaze_lir::lto::lto_optimize_module` refused the module.
     Optimize(SimplifyError),
     /// Stage B optimization refused the pre-LTO body.
-    StageB { symbol: [u8; 32], error: blaze_air::opt::StageBOptError },
+    StageB { symbol: [u8; 32], error: blaze_emit::stage_b::StageBOptError },
     /// A post-LTO function failed LIR verification.
     Verify { symbol: [u8; 32], error: VerifyError },
     /// An `ImportedRef` pointed to a body not present in the LTO module.
@@ -431,7 +431,7 @@ pub struct ExportLtoTimes {
     pub mid_opt_bodies: usize,
     /// Bodies emitted through `EmitProfile::Fast` (`mra_fast`).
     pub cold_fast_bodies: usize,
-    /// Cold AArch64 (`EmitProfile::Fast`) bodies streamed through `AirToSink` to `DirectFastIselSink`
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies streamed through `blaze_build::sink_bridge` to `DirectFastIselSink`
     /// (`allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified`, Unlock #3 Phase 2).
     pub direct_isel_hits: usize,
     /// Cold AArch64 (`EmitProfile::Fast`) bodies sent to the general sink by tier policy.
@@ -763,8 +763,8 @@ impl LtoProducerId {
     ) -> Self {
         let mut h = blaze_ids::Hasher::new(LTO_ID_DOMAIN);
         h.part(&builder_digest);
-        h.part(&blaze_air::tys::BZAIR_MAGIC);
-        h.part(&blaze_air::tys::BZAIR_VERSION.to_le_bytes());
+        h.part(&blaze_typeck::typed_body::BZAIR_MAGIC);
+        h.part(&blaze_typeck::typed_body::BZAIR_VERSION.to_le_bytes());
         h.part(&blaze_tier::record::MAGIC);
         h.part(BUILT_LIR_CACHE_MAGIC);
         h.part(LTO_SCC_CACHE_MAGIC);

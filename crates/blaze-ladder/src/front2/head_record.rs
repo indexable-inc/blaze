@@ -6044,7 +6044,7 @@ const HEAD_TY_INFER: u8 = 23;
 const HEAD_TY_ERROR: u8 = 24;
 
 fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
-    use blaze_air::tys::{AirTy, ConstBitsId, ItemId, PortableTy as T, Range, encode_ty};
+    use blaze_typeck::typed_body::{AirTy, ConstBitsId, ItemId, PortableTy as T, Range, encode_ty};
 
     let mut row = [0; HEAD_TY_BYTES];
     let (words, extra) = row.split_at_mut(20);
@@ -6130,7 +6130,7 @@ fn write_head_ty(node: PNode) -> [u8; HEAD_TY_BYTES] {
 }
 
 fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
-    use blaze_air::tys::{PortableTy as T, Range, TyWords, decode_ty};
+    use blaze_typeck::typed_body::{PortableTy as T, Range, TyWords, decode_ty};
 
     let key = ItemKey(u128::from_le_bytes(row[20..36].try_into().ok()?));
     let name = Name(u64::from_le_bytes(row[36..44].try_into().ok()?));

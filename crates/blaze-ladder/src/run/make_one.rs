@@ -1535,7 +1535,7 @@ pub struct MakerState {
 enum BuiltPhase<'f> {
     Coroutine { at: usize, part: usize },
     PreparedAir(blaze_build::PreparedAirStageB<'f>),
-    Air(blaze_build::AirStageB<Alloc<'f>, blaze_air::sink_bridge::PlainLir<Alloc<'f>>>),
+    Air(blaze_build::AirStageB<Alloc<'f>, blaze_build::sink_bridge::PlainLir<Alloc<'f>>>),
     Generated(blaze_build::Built<Alloc<'f>>),
 }
 
@@ -2530,7 +2530,7 @@ fn build_eligible_witness_trampoline<'f, P: FrontEnd, T: Typing<P>>(
     match attempt {
         Err(RunError::Build {
             error: BuildError::UnsupportedSig { .. }
-                | BuildError::AirStageB(blaze_air::lower_stage_b::StageBError::Witness { .. }),
+                | BuildError::AirStageB(blaze_build::lower_stage_b::StageBError::Witness { .. }),
             ..
         }) => Ok(None),
         Err(RunError::Front2(Front2Refusal::Asked {

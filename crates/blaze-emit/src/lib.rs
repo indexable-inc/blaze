@@ -178,7 +178,7 @@
 //! guess.
 
 #![cfg_attr(not(test), no_std)]
-#![feature(allocator_api, register_tool)]
+#![feature(allocator_api, custom_inner_attributes, register_tool)]
 #![register_tool(blaze)]
 // quad_run_tests.rs calls emitted `f128` functions and names the routines' `f128` signatures.
 #![cfg_attr(test, feature(f128))]
@@ -222,6 +222,7 @@ mod scalar;
 /// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;
+pub mod stage_b;
 pub mod tpde_a64;
 /// Declarative Lean-4-verified AArch64 ISel rule table (`BlazeSemantics.TransVal.verifiedIselRules`).
 pub mod verified_isel;

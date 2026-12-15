@@ -70,6 +70,7 @@ mod stalled;
 /// The impl chosen for each projection of a callee's signature at each call (impl-per-call).
 mod selected;
 mod ty;
+pub mod typed_body;
 mod world;
 /// ZIR body conversion and the caller's written-type adapter.
 pub mod zir;
@@ -182,7 +183,7 @@ impl Checked<'_> {
         body: &BodyView<'_>,
         facts: &F,
         alloc: A,
-    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_air::borrow::FlowError>
+    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_flow::flow::FlowError>
     where
         A: core::alloc::Allocator + Copy,
         F: borrow_air::Facts,
@@ -196,7 +197,7 @@ impl Checked<'_> {
         body: &BodyView<'_>,
         facts: &F,
         alloc: A,
-    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_air::borrow::FlowError>
+    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_flow::flow::FlowError>
     where
         A: core::alloc::Allocator + Copy,
         F: borrow_air::Facts,

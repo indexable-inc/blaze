@@ -226,7 +226,7 @@ pub struct DispatchMetricsSnapshot {
     pub blocking_waits: u64,
 }
 
-/// In-process Tier-0 AIR interpreter seam (plugs in `blaze_air::interp` without a crate cycle).
+/// In-process Tier-0 AIR interpreter seam (plugs in `blaze_emit::stage_b::interp` without a crate cycle).
 pub trait Tier0Interpreter {
     type Args;
     type Output;

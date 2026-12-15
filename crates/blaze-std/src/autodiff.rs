@@ -6,10 +6,8 @@
 //! - `crates/blaze-gpu-emit/src/diff.rs` differentiates shaped `f32` tensor/kernel `ComputeGraph`s
 //!   (`MatMul`, `Softmax`, `FusedFlashAttention`, `Reduce`) for GPU MSL/WGSL shader emission.
 //! - `bstd::autodiff` operates on scalar whole-function [`PureIr`] SSA graphs (`F32`/`F64`/`I64`/`Bool`)
-//!   completely decoupled from internal compiler `AIR` / `LIR` churn via the versioned `PureIrV1`
-//!   schema and canonical `BZPI01` binary interchange (`encode_pure_ir_v1` / `decode_pure_ir_v1`),
-//!   which `blaze_air::transform::pure_ir_to_air_stage_b` lowers directly onto Stage B AIR/LIR and
-//!   `blaze_air::interp::eval_stage_b`.
+//!   with a versioned `PureIrV1` schema and canonical `BZPI01` binary interchange
+//!   ([`encode_pure_ir_v1`] / [`decode_pure_ir_v1`]). [`eval_pure_ir`] evaluates these graphs directly.
 //! - Every [`PureTransform`] output is verified by [`verify_pure_ir`] inside
 //!   [`apply_pure_transform`] BEFORE any lowering or execution, and returns an
 //!   [`OwnedVerifiedPureIr`] that composes cleanly for higher-order differentiation
@@ -22,11 +20,10 @@ use core::fmt;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
-/// Stable schema version of [`PureIr`] (matches `blaze_air::transform::PURE_IR_VERSION`).
+/// Stable schema version of [`PureIr`].
 pub const PURE_IR_VERSION: u32 = 1;
 
-/// Canonical 6-byte magic header for the versioned `PureIrV1` binary interchange format
-/// shared with `blaze_air::transform`.
+/// Canonical 6-byte magic header for the versioned `PureIrV1` binary interchange format.
 pub const PURE_IR_WIRE_MAGIC: [u8; 6] = *b"BZPI01";
 
 /// Scalar SSA types supported by `PureIrV1`.
@@ -476,7 +473,7 @@ using alloc: Alloc<'_> {
 }
 
 // ============================================================================
-// Canonical `BZPI01` Binary Interchange Codec (Shared with `blaze_air::transform`)
+// Canonical `BZPI01` Binary Interchange Codec
 // ============================================================================
 
 /// Typed error returned by [`decode_pure_ir_v1`].
@@ -519,8 +516,7 @@ const WIRE_MAX_PARAMS: u32 = 4096;
 const WIRE_MAX_NODES: u32 = 1_000_000;
 const WIRE_MAX_RETURNS: u32 = 4096;
 
-/// Encodes a verified [`PureIr`] into the deterministic `BZPI01` wire format for zero-coupling
-/// exchange with `blaze_air::transform::decode_pure_ir_v1`.
+/// Encodes a verified [`PureIr`] into the deterministic `BZPI01` wire format read by [`decode_pure_ir_v1`].
 pub fn encode_pure_ir_v1(verified: &VerifiedPureIr<'_>) -> Vec<u8> using alloc: Alloc<'_> {
     let ir = verified.as_ir();
     let est = 6 + 4 + 12 + ir.params.len() + ir.nodes.len() * 14 + ir.returns.len() * 4;

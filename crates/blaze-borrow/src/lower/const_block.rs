@@ -45,7 +45,7 @@
 //! The linearity check (linear.rs) asks for a const block's flow with its tables kept by
 //! [`lower_const_block_linear`], as for a closure's (closure.rs `lower_closure_linear`).
 
-use blaze_air::borrow::Local;
+use blaze_flow::flow::Local;
 use blaze_typeck::{BodyView, Checked, Expr, ExprId, ItemKey, List};
 use core::alloc::Allocator;
 
@@ -80,7 +80,7 @@ pub(crate) fn lower_const_block_linear<'b, 'c, A: Allocator + Copy, F: Facts>(
     block: ExprId,
     facts: &'b F,
     alloc: A,
-) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::lower::one_call::Production>, A>, blaze_air::borrow::BorrowAir<A>), Refusal> {
+) -> Result<(blaze_own::Box<Lower<'b, 'c, F, A, crate::lower::one_call::Production>, A>, blaze_flow::flow::Flow<A>), Refusal> {
     let range = range_of(body, block);
     let mut l = const_block_walk::<A, F, crate::lower::one_call::Production>(body, ck, block, facts, None, true, alloc)?;
     let flow = l.take_flow(range)?;

@@ -6,7 +6,7 @@
 //!
 //! General signature instantiation and clause solving live in `one_call`.
 
-use blaze_air::borrow::{BorrowAirBuilder, Origin, Place};
+use blaze_flow::flow::{FlowBuilder, Origin, Place};
 use blaze_own::{BTreeMap, Vec};
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ExprId, ItemKey, PNode, PTy};
@@ -460,7 +460,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let mut idx_vars: Vec<crate::lower::Variance, A> = Vec::new_in(self.alloc);
         self.variances_for(crate::lower::TyD::of(idx_ty), idx_len, &mut idx_vars, e)?;
 
-        let relate_slot = |b: &mut BorrowAirBuilder<A>, actual: Origin, formal: Origin, v: crate::lower::Variance| match v {
+        let relate_slot = |b: &mut FlowBuilder<A>, actual: Origin, formal: Origin, v: crate::lower::Variance| match v {
             crate::lower::Variance::Co => b.subset(actual, formal),
             crate::lower::Variance::Contra => b.subset(formal, actual),
             crate::lower::Variance::In => {

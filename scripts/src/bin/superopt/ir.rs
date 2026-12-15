@@ -44,7 +44,7 @@ impl TargetIsa {
     }
 }
 
-/// Pure scalar integer/bitwise/select op set matching `blaze_air::rule_data::AirOpKind` 1:1.
+/// Pure scalar integer/bitwise/select op set matching `blaze_emit::stage_b::rule_data::AirOpKind` 1:1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub(crate) enum SliceOp {
@@ -695,7 +695,7 @@ pub(crate) fn eval_slice(slice: &AirSlice, inputs: &[u128], width: u32) -> EvalO
 }
 
 // ---------------------------------------------------------------------------
-// Declarative Rule Model (1:1 wire/text parity with `blaze-air/src/rule_data.rs`)
+// Declarative Rule Model (1:1 wire/text parity with `crates/blaze-emit/src/stage_b/rule_data.rs`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

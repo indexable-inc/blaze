@@ -5,7 +5,7 @@
 //! Collapses multi-stage functional stream pipelines into a single zero-allocation
 //! [`NodeKind::FusedPipeline`] loop whenever fusion strictly reduces memory traffic and fits
 //! target register / TMEM / shared-memory capacity, eliminates intermediate stream nodes,
-//! preserves linear RVSDG state edges and Cypress [`blaze_air::gpu::EventArray`] edges, and
+//! preserves linear RVSDG state edges and Cypress [`crate::gpu::EventArray`] edges, and
 //! re-verifies the resulting module.
 
 use core::alloc::Allocator;
@@ -14,7 +14,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec};
 
 use crate::numeric::{u32_to_usize, u64_from_u32, usize_to_u32_sat};
 use crate::verify::{GpuAirVerifyError, VerifiedGpuAir, verify_module};
-use blaze_air::gpu::{
+use crate::gpu::{
     AirGpuModule, AirGpuTy, EffectMask, EventOp, FusedSink, FusedStage, NodeId, NodeKind,
     NumericPolicy, RangeU32, RegionId, ScalarTy, Uniformity, ValDef, ValId,
 };

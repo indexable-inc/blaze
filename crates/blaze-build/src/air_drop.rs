@@ -2,10 +2,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::lower_stage_b::{
+use crate::lower_stage_b::{
     DropField, DropFlags, DropPlan, DropProjection, DropState, DropStep, StageBError, VariantDrop,
 };
-use blaze_air::tys::{
+use blaze_typeck::typed_body::{
     AirTy, Block, BorrowKind, Callee, CalleeId, Local, LocalKind, LoweringView, Operand, PlaceId,
     PortableTy, Proj, Range, StmtKind, SuspendKind, Unwind, Value, VerifiedLowering,
 };
@@ -1173,7 +1173,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
 mod tests {
     use std::alloc::Global;
 
-    use blaze_air::tys::{
+    use blaze_typeck::typed_body::{
         AirBodyBuilder, BlockDecl, BlockKind, LocalDecl, Place, PortableTys, Span, Statement,
         SwitchCase,
     };

@@ -1,8 +1,8 @@
-//! Real `bstd::gpu`, `blaze-air`, & `blaze-gpu-emit` Neural TTS Vocoder Compute Pipeline.
+//! Neural TTS vocoder compute pipeline using `bstd::gpu` and `blaze-gpu-emit`.
 //!
 //! Dogfoods Blaze's real GPU stack without duplicating any capability, buffer, or kernel proof
 //! types (Rule 30 & Rule 74):
-//! - Constructs real verified Stage A RVSDG `AirGpuModule` compute kernels (`blaze_air::gpu`) for all 5
+//! - Constructs real verified Stage A RVSDG `AirGpuModule` compute kernels (`blaze_gpu_emit::gpu`) for all 5
 //!   neural TTS vocoder stages (`Conv1D`, `LayerNorm`, `GELU`, `HarmonicOscillatorBank`,
 //!   `OverlapAddIstft`).
 //! - Verifies every kernel once via `blaze_gpu_emit::{verify_module, verify_safe_gpu_air}`
@@ -21,7 +21,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::gpu::{
+use blaze_gpu_emit::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BinaryOp, EffectMask, NodeKind, NumericPolicy, RegionKind,
     ScalarTy, UnaryOp, Uniformity,
 };

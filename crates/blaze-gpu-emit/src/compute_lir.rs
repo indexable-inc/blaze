@@ -4,7 +4,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_air::gpu::{
+use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeGraphError, ComputeNode, ComputeNodeId, ComputeOp, ElemOp,
     IndexSpace, LoopletId, LoopletKind, LoopletNode, LoopletProgram, MonoidOp, NumericPolicy,
     ScalarTy, Shape,

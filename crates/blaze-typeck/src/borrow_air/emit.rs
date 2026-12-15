@@ -1,7 +1,7 @@
 //! Structural Stage A ownership AIR for a checked body.
 
-use blaze_air::borrow::{
-    Block, BorrowAir, BorrowAirBuilder, BorrowKind, FlowError, Local, Operand, Place, PlaceMark,
+use blaze_flow::flow::{
+    Block, BorrowKind, Flow, FlowBuilder, FlowError, Local, Operand, Place, PlaceMark,
     Proj, Span, StmtKind,
 };
 use blaze_own::{Alloc, Vec};
@@ -18,7 +18,7 @@ use super::{AdtCopyArgs, ClosureCopy, CopyWalk, Facts, Identity, Role, pty_is_co
 ///
 /// The production region lowering supplies the lifetime relations separately.
 pub struct EmittedBorrowAir<A: Allocator> {
-    pub air: BorrowAir<A>,
+    pub air: Flow<A>,
     pub locals_by_pat: Vec<(PatId, Local), A>,
     pub identities: Vec<Identity, A>,
 }
@@ -65,7 +65,7 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
         ck,
         facts,
         alloc,
-        builder: BorrowAirBuilder::new_in(args.checked_add(1).ok_or(INVALID)?, args, alloc),
+        builder: FlowBuilder::new_in(args.checked_add(1).ok_or(INVALID)?, args, alloc),
         locals_by_pat: Vec::new_in(alloc),
         identities: Vec::new_in(alloc),
         bindings: Vec::new_in(alloc),
@@ -124,7 +124,7 @@ struct Lower<'a, 'b, 'c, A: Allocator + Copy, F: Facts> {
     ck: &'a Checked<'c>,
     facts: &'a F,
     alloc: A,
-    builder: BorrowAirBuilder<A>,
+    builder: FlowBuilder<A>,
     locals_by_pat: Vec<(PatId, Local), A>,
     identities: Vec<Identity, A>,
     bindings: Vec<Option<Local>, A>,
@@ -965,7 +965,7 @@ fn borrow_kind(mutbl: Mutbl) -> BorrowKind {
 mod tests {
     use std::vec;
 
-    use blaze_air::borrow::{BorrowKind, Local, Operand, Proj, StmtKind, Value};
+    use blaze_flow::flow::{BorrowKind, Local, Operand, Proj, StmtKind, Value};
     use blaze_own::Alloc;
 
     use super::{BorrowAirOutcome, EmittedBorrowAir, Facts, check_with_borrow_air};

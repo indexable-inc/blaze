@@ -49,21 +49,21 @@
 use core::fmt;
 use std::boxed::Box;
 
-use blaze_air::sink_bridge::{
+use blaze_build::sink_bridge::{
     SinkBridgeError, is_verified_lir_direct_eligible, select_stage_b_cold_direct_isel,
 };
 use blaze_build::PreparedAirStageB;
 use blaze_build::tls;
 use blaze_code::record::{Space, Symbol, Target, TrapSource};
-use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts};
-use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Named, Names, Os, Outside, RecordEmitError, no_address_word};
+use blaze_emit::opt::direct_isel::{DirectIselError, DirectIselOpts, DirectIselOut};
+use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Os, RecordEmitError, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::{Op, Verified};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 pub use blaze_tier::TierName;
-use blaze_tier::{Arch, CallClobbers, Machine, TierError};
+use blaze_tier::{Arch, CallClobbers, Machine, Named, Names, Outside, TierError};
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, FormError, MAGIC, RecordView, declare, encode,
     read as read_record, seal,
@@ -726,7 +726,7 @@ fn entry_declarations_require_known_targets() {
 }
 
 /// Outcome of selecting deforested direct-to-`MFunc` fast instruction selection via
-/// [`DirectFastIselSink`].
+/// [`blaze_emit::opt::direct_isel::DirectFastIselSink`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DirectIselAttempt {
     /// Emitted directly via `DirectFastIselSink -> allocate_mfunc_fast -> mverify(PostRa) -> mencode_preverified`.
@@ -737,7 +737,7 @@ pub enum DirectIselAttempt {
     Unsupported,
 }
 
-/// Session counters for live [`DirectFastIselSink`] cold AArch64 emission (Rule 23).
+/// Session counters for live [`blaze_emit::opt::direct_isel::DirectFastIselSink`] cold AArch64 emission (Rule 23).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct DirectIselCounters {
     pub hits: u64,
@@ -853,7 +853,7 @@ fn sink_error(error: SinkBridgeError) -> CodeRecordError {
     }
 }
 
-/// Attempts direct-to-`MFunc` cold AArch64 emission via [`DirectFastIselSink`] ->
+/// Attempts direct-to-`MFunc` cold AArch64 emission via [`blaze_emit::opt::direct_isel::DirectFastIselSink`] ->
 /// `allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified` (zero `InstSelSoa`,
 /// `InstLowerSoa`, `BlockLayout`, or `check_misel_subset` passes).
 ///
@@ -897,7 +897,7 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
 }
 
 fn finish_direct_record<'a>(
-    mut out: blaze_air::sink_bridge::DirectIselOut<'a>,
+    mut out: DirectIselOut<'a>,
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(blaze_tier::Emitted<'a>, u32, CallClobbers), CodeRecordError> {
@@ -924,7 +924,7 @@ pub fn make_entry_with_vtables<'a, 'd>(
     Ok(out)
 }
 
-/// [`make_entry_with_vtables`] returning whether [`DirectFastIselSink`] emitted the cold AArch64
+/// [`make_entry_with_vtables`] returning whether [`blaze_emit::opt::direct_isel::DirectFastIselSink`] emitted the cold AArch64
 /// body directly (`DirectIselAttempt::Hit`) or delegated to the general backend by tier policy.
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
 pub fn make_entry_with_vtables_tracked<'a, 'd>(

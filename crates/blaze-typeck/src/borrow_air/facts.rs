@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use blaze_air::borrow::Origin;
+use blaze_flow::flow::Origin;
 use blaze_own::Vec;
 use core::alloc::Allocator;
 

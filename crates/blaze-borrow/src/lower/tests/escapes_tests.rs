@@ -8,7 +8,7 @@
 //! 0 is Late (`e` of `on(|e| ..)`), 1 is Capture(1) (`keep`'s region), 2 is SigOwner(0).
 //! NOT YET RUN: written by a write-only lane (2026-11-21).
 
-use blaze_air::borrow::Origin;
+use blaze_flow::flow::Origin;
 
 use crate::lower::{External, escapes_closure};
 use super::region_fixture::alloc;

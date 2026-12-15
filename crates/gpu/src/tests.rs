@@ -2895,7 +2895,7 @@ fn emit_lir_bound_kernel_verified_gpu_air_e2e() {
     use crate::schedule::{
         AxisBinding, LateConfig, LoopNest, OptGoal, Schedule, TargetModel, bind_config,
     };
-    use blaze_air::gpu::{CuteLayoutAnnotation, CuteSwizzleAnnotation};
+    use blaze_gpu_emit::gpu::{CuteLayoutAnnotation, CuteSwizzleAnnotation};
     use blaze_gpu_emit::AirGpuSafetyCert;
     use blaze_own::{BrandedAlloc, Inline, with_brand};
 

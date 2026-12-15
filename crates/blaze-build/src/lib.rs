@@ -30,6 +30,7 @@ pub mod imports;
 pub mod instance;
 pub mod intrinsics;
 pub mod layout;
+pub mod lower_stage_b;
 mod mono_outline;
 mod normalize;
 mod object_reads;
@@ -38,6 +39,7 @@ mod panic_const;
 pub mod read_back;
 pub mod schema_hash;
 mod shims;
+pub mod sink_bridge;
 pub mod start;
 pub mod synthetic_item;
 pub mod tls;
@@ -1183,13 +1185,13 @@ impl UbChecks {
 #[derive(Debug)]
 pub enum BuildError {
     /// Stage A failed its structural verifier.
-    AirBody(blaze_air::tys::BodyError),
+    AirBody(blaze_typeck::typed_body::BodyError),
     /// AIR move and initialization facts could not be established.
     AirDrop { statement: u32, what: &'static str },
     /// Verified AIR could not be lowered to target LIR.
-    AirStageB(blaze_air::lower_stage_b::StageBError),
+    AirStageB(crate::lower_stage_b::StageBError),
     /// Streaming verified LIR into a sink failed.
-    AirSink(blaze_air::sink_bridge::SinkBridgeError),
+    AirSink(crate::sink_bridge::SinkBridgeError),
     /// A call that may unwind whose cleanup cannot be built exactly (walk/unwind.rs names what
     /// is missing): refused rather than miss or double a destructor.
     NoCleanup { what: &'static str },
@@ -1441,7 +1443,7 @@ pub struct BuiltCoroutine<A: Allocator> {
     /// `LayoutFacts::coroutine_niche` answers from, kept beside `state`.
     pub niche: StateNiche,
     #[cfg(all(test, target_arch = "aarch64"))]
-    pub(crate) slot_locals: Vec<(u32, blaze_air::tys::Local), A>,
+    pub(crate) slot_locals: Vec<(u32, blaze_typeck::typed_body::Local), A>,
 }
 
 impl BuildError {
@@ -1759,7 +1761,7 @@ pub fn build<A: Allocator + Copy>(
     Ok(finish_build(lowered, alloc))
 }
 
-fn do_suspend_error(body: &BodyView<'_>, span: blaze_air::tys::Span) -> BuildError {
+fn do_suspend_error(body: &BodyView<'_>, span: blaze_typeck::typed_body::Span) -> BuildError {
     let Some(expr) = body.exprs.iter().enumerate().find_map(|(index, expr)| {
         let range = body.expr_ranges.get(index).copied().unwrap_or_default();
         (matches!(expr, blaze_typeck::Expr::Do(_)) && range.start == span.lo && range.end == span.hi)

@@ -53,7 +53,6 @@ blaze-build.workspace = true
 # front2/borrows.rs: a checked body lowered to its flow, then the move and borrow checks.
 blaze-flow.workspace = true
 blaze-borrow.workspace = true
-blaze-air.workspace = true
 blaze-format.workspace = true
 # A fn head's declared effect row (front2 heads.rs `FnHead::effects`, blaze-effects marks.rs)
 # and, once the check hook lands, the effect check itself (docs/plan/design/effect-check.md).

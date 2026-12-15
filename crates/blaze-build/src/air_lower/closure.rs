@@ -1,6 +1,6 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{AirTy, BlockKind, CalleeId, Local, Operand, PlaceId, Proj};
+use blaze_typeck::typed_body::{AirTy, BlockKind, CalleeId, Local, Operand, PlaceId, Proj};
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::env_fields::{Cover, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};

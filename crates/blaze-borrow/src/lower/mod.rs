@@ -1,6 +1,6 @@
 //! The lowering from a type-checked body to its flow (docs/plan/design/flow.md, "The lowering";
 //! decision D61): the body the type checker walked (`BodyView`) and its record (`Checked`) in, a
-//! [`blaze_air::borrow::BorrowAir`] out, or a typed [`Refusal`] naming the form it does not take yet and its
+//! [`blaze_flow::flow::Flow`] out, or a typed [`Refusal`] naming the form it does not take yet and its
 //! item-relative range. A body is lowered whole or not at all.
 //!
 //! The rules, from the written sources (flow.md "Sources, quoted"): place and value expression
@@ -18,7 +18,7 @@
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
-use blaze_air::borrow::{Block, BorrowKind, BorrowAir, BorrowAirBuilder, Loan, Local, Operand, Origin, Place, Proj, Span, StmtKind};
+use blaze_flow::flow::{Block, BorrowKind, Flow, FlowBuilder, Loan, Local, Operand, Origin, Place, Proj, Span, StmtKind};
 use self::identity::{Identity, Role};
 use blaze_typeck::{
     AdjustKind, BinOp, BodyView, Checked, Def, Edition, Expr, ExprId, ItemKey, List, Mutbl, Name, PNode, PTy, PTys, Pat,
@@ -739,7 +739,7 @@ pub struct Stats {
 }
 
 pub struct Lowered<A: Allocator + Copy> {
-    pub flow: BorrowAir<A>,
+    pub flow: Flow<A>,
     pub stats: Stats,
     /// The placeholders standing for the body's type parameters (param_outlives.rs): an
     /// `UnprovenOutlives` from one is E0310 when `certain`, else `Form::ParamOutlivesUnread`.
@@ -1436,9 +1436,8 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     ck: &'c Checked<'c>,
     tys: PTys<'c>,
     facts: &'b F,
-    /// The flow being built (builder.rs: BorrowAir's builder, its subsets counted per call
-    /// for the call-rule oracle when asked).
-    b: BorrowAirBuilder<A>,
+    /// The call-rule oracle can count the builder’s subset edges for each call.
+    b: FlowBuilder<A>,
     rule: core::marker::PhantomData<R>,
     alloc: A,
     /// Per-`PTy` memo tables (0 = unknown, 1 = false, 2 = true; `u32::MAX` = unknown for `npos`).
@@ -1649,7 +1648,7 @@ impl<A: Allocator + Copy> OriginGraph<A> {
         self.edges.push((next, into, kind));
     }
 
-    fn update(&mut self, b: &BorrowAirBuilder<A>, uni: &[(Region, Origin)], inner: &[Origin]) {
+    fn update(&mut self, b: &FlowBuilder<A>, uni: &[(Region, Origin)], inner: &[Origin]) {
         self.rows.resize(b.origins_len() as usize, (usize::MAX, false, false));
         for &(from, into) in &b.known_edges()[self.known..] {
             self.link(from, into, OriginEdge::Known);
@@ -1674,7 +1673,7 @@ impl<A: Allocator + Copy> OriginGraph<A> {
 
     /// With a target, prove reachability. Without one, require a late binder
     /// in the component and reject any non-static free placeholder touching it.
-    fn search(&mut self, b: &BorrowAirBuilder<A>, start: Origin, target: Option<Origin>, static_o: Option<Origin>) -> bool {
+    fn search(&mut self, b: &FlowBuilder<A>, start: Origin, target: Option<Origin>, static_o: Option<Origin>) -> bool {
         for &o in self.queue.iter() {
             self.rows[o.index()].1 = false;
         }
@@ -1732,8 +1731,8 @@ enum CopySource<'a> {
 const MOST_POSITIONS: u32 = 4096;
 
 impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c, F, A, R> {
-    fn take_flow(&mut self, range: Range) -> Result<BorrowAir<A>, Refusal> {
-        let b = core::mem::replace(&mut self.b, BorrowAirBuilder::new_in(1, 0, self.alloc));
+    fn take_flow(&mut self, range: Range) -> Result<Flow<A>, Refusal> {
+        let b = core::mem::replace(&mut self.b, FlowBuilder::new_in(1, 0, self.alloc));
         b.finish().map_err(|_| Refusal { form: Form::Builder, range })
     }
 
@@ -1766,7 +1765,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     ) -> blaze_own::Box<Self, A> {
         let in_nested = nested_root.is_some();
         let n = if in_nested { 0 } else { body.params.len() as u32 };
-        let b = BorrowAirBuilder::new_in(1 + n, n, alloc);
+        let b = FlowBuilder::new_in(1 + n, n, alloc);
         let tys = ck.types.view();
         let (copy_memo, drop_memo, npos_memo, pat_local) = if in_nested {
             (
@@ -2373,7 +2372,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// identical region constraints), a clean flow check proves the body sound under both `Copy`
     /// and `!Copy`; any move finding or loan invalidation refuses by name (`Form::Bound`) so we
     /// neither emit a false error nor silently accept an invalid copy/move.
-    pub(crate) fn verify_copy_unknown(&self, flow: &BorrowAir<A>) -> Result<(), Refusal> {
+    pub(crate) fn verify_copy_unknown(&self, flow: &Flow<A>) -> Result<(), Refusal> {
         let Some(refusal) = self.copy_unknown.get() else {
             return Ok(());
         };
@@ -2861,20 +2860,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
     /// `parent` projected by `proj`, whose type is `child`; `parent_ty` says which positions it has.
     fn project(&mut self, parent: Place, parent_ty: TyD, proj: Proj, child: TyD, drop_type: bool, e: ExprId) -> Result<Place, Refusal> {
-        let mark = if drop_type { blaze_air::borrow::PlaceMark::DropField } else { blaze_air::borrow::PlaceMark::None };
+        let mark = if drop_type { blaze_flow::flow::PlaceMark::DropField } else { blaze_flow::flow::PlaceMark::None };
         self.project_mark(parent, parent_ty, proj, child, mark, e)
     }
 
     /// As [`Self::project`], the new place marked `mark` (blaze-flow `PlaceMark`: a field of a
     /// `Drop` type, an element of an unsized `[T]`, a deref of `&T` / raw pointer).
-    fn project_mark(&mut self, parent: Place, parent_ty: TyD, proj: Proj, child: TyD, mark: blaze_air::borrow::PlaceMark, e: ExprId) -> Result<Place, Refusal> {
-        let mark = if proj == Proj::Deref && mark == blaze_air::borrow::PlaceMark::None {
+    fn project_mark(&mut self, parent: Place, parent_ty: TyD, proj: Proj, child: TyD, mark: blaze_flow::flow::PlaceMark, e: ExprId) -> Result<Place, Refusal> {
+        let mark = if proj == Proj::Deref && mark == blaze_flow::flow::PlaceMark::None {
             let shared_or_ptr = match parent_ty.wrap {
                 Some(Mutbl::Not) => true,
                 Some(Mutbl::Mut) => false,
                 None => matches!(self.node(parent_ty.ty, e)?, PNode::Ref(Mutbl::Not, _) | PNode::Ptr(..)),
             };
-            if shared_or_ptr { blaze_air::borrow::PlaceMark::SharedDeref } else { mark }
+            if shared_or_ptr { blaze_flow::flow::PlaceMark::SharedDeref } else { mark }
         } else {
             mark
         };
@@ -3691,7 +3690,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// `parent` projected onto the partial-borrow field bitmask `mask` (`Proj::Fields`),
     /// registering the new place row in `self.lin` (`Slot::Ref`: a borrow-view projection never
     /// owns a separate linear value) and `self.pinfo`.
-    fn project_fields(&mut self, parent: Place, mask: blaze_air::borrow::FieldMask) -> Place {
+    fn project_fields(&mut self, parent: Place, mask: blaze_flow::flow::FieldMask) -> Place {
         let p = self.b.project_fields(parent, mask);
         if let Some(h) = self.lin.as_mut() {
             h.place_ty(p, None);
@@ -3723,7 +3722,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if v.is_whole() {
             return Ok((self.borrow(p, pty, kind, t, e)?, kind == BorrowKind::TwoPhase));
         }
-        use blaze_air::borrow::FieldMask;
+        use blaze_flow::flow::FieldMask;
         let shared_mask = FieldMask(v.shared_only().0);
         let mut_mask = FieldMask(v.writable.0);
         if mut_mask.is_empty() {

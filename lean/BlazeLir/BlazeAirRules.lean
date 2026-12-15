@@ -3,7 +3,7 @@ import BlazeLir.Semantics
 /-!
 # BlazeLir.BlazeAirRules — Isolated Zero-TCB Lean 4 Leaf for Declarative E-Graph Rules
 
-Every rule committed in `crates/blaze-air/src/rules.blzrules` carries a zero-TCB Lean 4
+Every rule committed in `crates/blaze-emit/src/stage_b/rules.blzrules` carries a zero-TCB Lean 4
 theorem reference in this isolated leaf module (`proof=lean:BlazeLir.BlazeAirRules.<name>`).
 MIR proofs never import this leaf (`docs/plan/decisions.json`).
 
@@ -142,7 +142,7 @@ private theorem neg_one_eq_not_zero (w : Nat) :
     rw [hmod1, Nat.mod_eq_of_lt (by omega)]
     simp
 
-/-! ### Certified Rules (`crates/blaze-air/src/rules.blzrules`) -/
+/-! ### Certified Rules (`crates/blaze-emit/src/stage_b/rules.blzrules`) -/
 
 /-- `(x - y) + y = x` for all bit widths `w`. -/
 theorem sub_add_cancel {w : Nat} (x y : BitVec w) :

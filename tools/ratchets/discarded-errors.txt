@@ -5,7 +5,6 @@
 # checked in CI.
 # crate	sites
 bgit	223
-blaze-air	14
 blaze-algebra	53
 blaze-alloc-count	8
 blaze-answer	4
@@ -14,7 +13,7 @@ blaze-arrow-ipc	18
 blaze-audit	27
 blaze-borrow	67
 blaze-bstd-convert	355
-blaze-build	143
+blaze-build	148
 blaze-build-script	97
 blaze-bytes	1
 blaze-bzip2	28
@@ -53,7 +52,7 @@ blaze-dust	3
 blaze-ecs	459
 blaze-ecs-wasm	8
 blaze-ed25519	3
-blaze-emit	299
+blaze-emit	319
 blaze-engine	267
 blaze-env	7
 blaze-expand	59
@@ -85,7 +84,7 @@ blaze-launcher	26
 blaze-leb128	2
 blaze-lex	4
 blaze-lint	30
-blaze-lir	489
+blaze-lir	493
 blaze-machine	52
 blaze-manifest	9
 blaze-mcp	5
@@ -137,7 +136,7 @@ blaze-toolchain	8
 blaze-trace	4
 blaze-tts	27
 blaze-ty	56
-blaze-typeck	364
+blaze-typeck	365
 blaze-ui	154
 blaze-unit-graph	6
 blaze-url	4

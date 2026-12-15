@@ -238,7 +238,7 @@ impl VerifiedSchedule {
     pub fn prove_polyhedral_tile(
         &self,
         target: &TargetModel,
-        proof: blaze_air::polyhedral::AffineIndependenceProof,
+        proof: blaze_lir::polyhedral::AffineIndependenceProof,
         tiled_axes: [u8; 2],
     ) -> Result<
         crate::polyhedral_bridge::ProvenTilePlan,
@@ -531,7 +531,7 @@ impl LoopNest {
     /// Applies independence facts for this nest's modeled domain and accesses.
     pub fn apply_independence_proof(
         &mut self,
-        proof: &blaze_air::polyhedral::AffineIndependenceProof,
+        proof: &blaze_lir::polyhedral::AffineIndependenceProof,
     ) -> Result<(), crate::polyhedral_bridge::PolyhedralBridgeError> {
         crate::polyhedral_bridge::apply_independence_proof_to_nest(self, proof)
     }

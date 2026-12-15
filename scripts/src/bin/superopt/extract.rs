@@ -237,7 +237,7 @@ pub(crate) fn extract_from_rust_source(
                 example_snippet: format!("{origin_prefix}:{} `{line}`", line_idx + 1),
                 corpus_hits: 1,
                 pgo_weight: pgo_w,
-                suggested_ir_layer: "blaze-air::opt::egraph_bce (SCEV loop-versioning BCE)".to_owned(),
+                suggested_ir_layer: "blaze_emit::stage_b::egraph_bce (SCEV loop-versioning BCE)".to_owned(),
             });
         }
         if line.contains(".get(") && line.contains(".unwrap") {
@@ -248,7 +248,7 @@ pub(crate) fn extract_from_rust_source(
                 example_snippet: format!("{origin_prefix}:{} `{line}`", line_idx + 1),
                 corpus_hits: 1,
                 pgo_weight: pgo_w,
-                suggested_ir_layer: "blaze-air::opt::egraph_bce (colored discriminant folding)".to_owned(),
+                suggested_ir_layer: "blaze_emit::stage_b::egraph_bce (colored discriminant folding)".to_owned(),
             });
         }
 
@@ -635,7 +635,7 @@ fn builtin_structural_seeds() -> Vec<StructuralCandidate> {
             example_snippet: "for i in 0..n { acc += a[i] * b[i]; }".to_owned(),
             corpus_hits: 840,
             pgo_weight: 5000,
-            suggested_ir_layer: "blaze-air::opt::egraph_bce + cpu_autovec (loop versioning + NEON/AVX2)".to_owned(),
+            suggested_ir_layer: "blaze_emit::stage_b::egraph_bce + cpu_autovec (loop versioning + NEON/AVX2)".to_owned(),
         },
         StructuralCandidate {
             id: "repeated_map_probe_insert".to_owned(),
@@ -644,7 +644,7 @@ fn builtin_structural_seeds() -> Vec<StructuralCandidate> {
             example_snippet: "if map.contains_key(&k) { map[&k] += 1; } else { map.insert(k, 1); }".to_owned(),
             corpus_hits: 420,
             pgo_weight: 2800,
-            suggested_ir_layer: "blaze-air::opt (entry-API / hash-slot CSE across dominating branch)".to_owned(),
+            suggested_ir_layer: "blaze_emit::stage_b (entry-API / hash-slot CSE across dominating branch)".to_owned(),
         },
         StructuralCandidate {
             id: "tagged_enum_match_cascade".to_owned(),
@@ -653,7 +653,7 @@ fn builtin_structural_seeds() -> Vec<StructuralCandidate> {
             example_snippet: "match tok { Tok::A(x) => ..., Tok::B(x) => ..., _ => ... }".to_owned(),
             corpus_hits: 360,
             pgo_weight: 2100,
-            suggested_ir_layer: "blaze-air::lower_stage_b (niche discriminant + branchless table switch)".to_owned(),
+            suggested_ir_layer: "blaze_build::lower_stage_b (niche discriminant + branchless table switch)".to_owned(),
         },
     ]
 }

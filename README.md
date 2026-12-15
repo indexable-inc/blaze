@@ -40,7 +40,7 @@ blaze test                                 # rerun only tests affected by your e
 blaze run                                  # execute immediately with lazy JIT + PGO
 blaze build --emit=precompiled             # jit | precompiled | bundle | standalone
 blaze repl                                 # interactive typed relational & JIT Rust REPL
-blaze eval --session dev 'crates.rdeps("blaze-air").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: "dst" })'
+blaze eval --session dev 'crates.rdeps("blaze-flow").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: "dst" })'
 ```
 
 <details>

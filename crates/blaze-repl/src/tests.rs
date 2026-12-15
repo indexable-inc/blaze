@@ -904,7 +904,7 @@ fn sample_workspace<'id, A: core::alloc::Allocator>(
     alloc: &BrandedAlloc<'id, A>,
 ) -> crate::WorkspaceCatalog<'id> {
     // Dependency DAG:
-    //   blaze-air  (leaf, lib, blaze-2026.11)
+    //   blaze-anchor  (leaf, lib, blaze-2026.11)
     //     <- blaze-lir       (lib, blaze-2026.11)
     //     <- blaze-macros    (proc-macro, 2024)
     //          <- blaze-app  (bin+lib, 2024, depends ONLY on blaze-macros!)
@@ -913,15 +913,15 @@ fn sample_workspace<'id, A: core::alloc::Allocator>(
     let mut crates = UnmanagedVec::new();
     crates.push(
         alloc,
-        crate::CrateRecord::new_in("blaze-air", "crates/blaze-air", "blaze-2026.11", false, false, true, &[], alloc),
+        crate::CrateRecord::new_in("blaze-anchor", "crates/blaze-anchor", "blaze-2026.11", false, false, true, &[], alloc),
     );
     crates.push(
         alloc,
-        crate::CrateRecord::new_in("blaze-lir", "crates/blaze-lir", "blaze-2026.11", false, false, true, &["blaze-air"], alloc),
+        crate::CrateRecord::new_in("blaze-lir", "crates/blaze-lir", "blaze-2026.11", false, false, true, &["blaze-anchor"], alloc),
     );
     crates.push(
         alloc,
-        crate::CrateRecord::new_in("blaze-macros", "crates/blaze-macros", "2024", true, false, true, &["blaze-air"], alloc),
+        crate::CrateRecord::new_in("blaze-macros", "crates/blaze-macros", "2024", true, false, true, &["blaze-anchor"], alloc),
     );
     crates.push(
         alloc,
@@ -949,7 +949,7 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
 
         let code = r#"
             crates
-              .rdeps("blaze-air")
+              .rdeps("blaze-anchor")
               .where(|c| !c.is_proc_macro)
               .build(.{ emit: Precompiled, profile: Release })
               .test(.{ filter: "dst" })
@@ -1022,7 +1022,7 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         // Fail-fast chaining: if build fails, chained .test(...) must not run.
         host.fail_build = true;
         let fail_out = crate::eval_pipeline(
-            r#"crates.package("blaze-air").build(.{ emit: Standalone { link: Full }, profile: Release }).test(.{ filter: "dst" })"#,
+            r#"crates.package("blaze-anchor").build(.{ emit: Standalone { link: Full }, profile: Release }).test(.{ filter: "dst" })"#,
             &catalog,
             &mut env,
             &mut host,
@@ -1046,7 +1046,7 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         // `.Standalone(.{ link: .Full, lto: .Full })` and `LtoMode::Full` select whole-program LTO.
         host.fail_build = false;
         let thin_default = crate::eval_pipeline(
-            r#"crates.package("blaze-air").build(.{ emit: .Standalone, profile: .Release })"#,
+            r#"crates.package("blaze-anchor").build(.{ emit: .Standalone, profile: .Release })"#,
             &catalog,
             &mut env,
             &mut host,
@@ -1065,7 +1065,7 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         thin_default.free(&alloc);
 
         let full_explicit = crate::eval_pipeline(
-            r#"crates.package("blaze-air").build(.{ emit: .Standalone(.{ link: .Full, lto: .Full }), profile: .Release })"#,
+            r#"crates.package("blaze-anchor").build(.{ emit: .Standalone(.{ link: .Full, lto: .Full }), profile: .Release })"#,
             &catalog,
             &mut env,
             &mut host,
@@ -1084,7 +1084,7 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         full_explicit.free(&alloc);
 
         let qualified_lto = crate::eval_pipeline(
-            r#"crates.package("blaze-air").build(.{ emit: Standalone { link: Incremental, lto: LtoMode::Full } })"#,
+            r#"crates.package("blaze-anchor").build(.{ emit: Standalone { link: Incremental, lto: LtoMode::Full } })"#,
             &catalog,
             &mut env,
             &mut host,
@@ -1104,7 +1104,7 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
 
         // Invalid lto string and invalid qualified LtoMode variant must be refused strictly.
         let bad_lto = crate::eval_pipeline(
-            r#"crates.package("blaze-air").build(.{ emit: .Standalone(.{ lto: "turbo" }) })"#,
+            r#"crates.package("blaze-anchor").build(.{ emit: .Standalone(.{ lto: "turbo" }) })"#,
             &catalog,
             &mut env,
             &mut host,
@@ -1116,7 +1116,7 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         bad_lto.free(&alloc);
 
         let bad_qual = crate::eval_pipeline(
-            r#"crates.package("blaze-air").build(.{ emit: Standalone { lto: LtoMode::Incremental } })"#,
+            r#"crates.package("blaze-anchor").build(.{ emit: Standalone { lto: LtoMode::Incremental } })"#,
             &catalog,
             &mut env,
             &mut host,
@@ -1148,10 +1148,10 @@ fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
         let mut host = RecordingHost::new();
 
         // 1. Conditional transitive reachability via `fixpoint`:
-        // Unlike `crates.rdeps("blaze-air").where(|c| !c.is_proc_macro)` (which includes `blaze-app`
+        // Unlike `crates.rdeps("blaze-anchor").where(|c| !c.is_proc_macro)` (which includes `blaze-app`
         // reachable through proc-macro `blaze-macros`), `fixpoint` stops at proc-macro edges!
         let fp = crate::eval_pipeline(
-            r#"fixpoint(crates.package("blaze-air"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).names()"#,
+            r#"fixpoint(crates.package("blaze-anchor"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).names()"#,
             &catalog,
             &mut env,
             &mut host,
@@ -1160,7 +1160,7 @@ fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
         )
         .expect("fixpoint query");
         let fp_text = fp.rendered.as_str();
-        assert!(fp_text.contains("blaze-air"), "{fp_text}");
+        assert!(fp_text.contains("blaze-anchor"), "{fp_text}");
         assert!(fp_text.contains("blaze-lir"), "{fp_text}");
         assert!(fp_text.contains("blaze-cli"), "{fp_text}");
         assert!(!fp_text.contains("blaze-macros"), "proc-macro barrier must block traversal: {fp_text}");
@@ -1180,7 +1180,7 @@ fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
         let r_text = reach.rendered.as_str();
         assert!(r_text.contains("blaze-cli"), "{r_text}");
         assert!(r_text.contains("blaze-lir"), "{r_text}");
-        assert!(r_text.contains("blaze-air"), "{r_text}");
+        assert!(r_text.contains("blaze-anchor"), "{r_text}");
         assert!(!r_text.contains("blaze-macros"), "{r_text}");
         reach.free(&alloc);
 
@@ -1208,7 +1208,7 @@ fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
         )
         .expect("tty inspect");
         assert!(tty_out.rendered.as_str().contains("────"), "expected aligned TTY header rule:\n{}", tty_out.rendered.as_str());
-        assert!(tty_out.rendered.as_str().contains("blaze-air"), "{}", tty_out.rendered.as_str());
+        assert!(tty_out.rendered.as_str().contains("blaze-anchor"), "{}", tty_out.rendered.as_str());
         tty_out.free(&alloc);
 
         // 4. Iterative Tarjan SCC + cycle detection on a cyclic graph.
@@ -1235,7 +1235,7 @@ fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
 
         // Strict error refusal on unknown BuildSpec field.
         let bad = crate::eval_pipeline(
-            r#"crates.package("blaze-air").build(.{ emit: Precompiled, bogus: true })"#,
+            r#"crates.package("blaze-anchor").build(.{ emit: Precompiled, bogus: true })"#,
             &catalog,
             &mut env,
             &mut host,
@@ -1267,7 +1267,7 @@ fn blzrepl_orthogonal_persistence_round_trip_reloads_bindings_closures_and_skips
         let snapshot_text = {
             let mut env_a = crate::PipelineEnv::new();
             let r1 = crate::eval_pipeline(
-                r#"let core = crates.rdeps("blaze-air").where(|c| !c.is_proc_macro)"#,
+                r#"let core = crates.rdeps("blaze-anchor").where(|c| !c.is_proc_macro)"#,
                 &catalog,
                 &mut env_a,
                 &mut host,

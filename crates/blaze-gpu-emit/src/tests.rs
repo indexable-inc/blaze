@@ -1,6 +1,6 @@
 //! Stage A AIR test suite for `blaze-gpu-emit` (zero Relooper):
 //! - Direct structured **WGSL**, **MSL**, **SPIR-V 1.6** (+ structural/dominance validation),
-//!   and **PTX 8.4 / 8.7** emission via `blaze_air::gpu` and `compile_shader_blob`.
+//!   and **PTX 8.4 / 8.7** emission via `crate::gpu` and `compile_shader_blob`.
 //! - Rule-74 `verify_safe_gpu_air` safety enforcement: deterministic BLAKE3 `AirGpuSafetyCert`,
 //!   loud refusals on non-Pod `f64`, zero loop fuel for dynamic loops, and shared memory overflow.
 //! - Deterministic `binary_archive_key` sensitivity across device name, content, and target.
@@ -8,7 +8,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::gpu::{
+use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, EffectMask, MonoidOp, NodeId,
     NodeKind, NumericPolicy, RegionKind, ScalarTy, Uniformity,
 };

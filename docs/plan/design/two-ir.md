@@ -3,23 +3,25 @@ status: plan
 summary: "Blaze's 2-Flat-SoA-IR Architecture (untyped per-file flat SoA ZIR + unified two-stage typed SSA flat SoA SIL/AIR) plus an in-memory source overlay using LtHash for < 1 ms live edits, a 3-phase strangler/whole-port execution plan with net-negative LOC deletion targets, and a differential blaze-sim DST oracle + bottom-up real-crate graduation ladder."
 date: 2026-12-07
 phase: partial
-built: [crates/blaze-zir, crates/blaze-air, crates/blaze-cli/src/source_tree.rs]
+built: [crates/blaze-zir, crates/blaze-typeck/src/typed_body, crates/blaze-cli/src/source_tree.rs]
 ---
 # Two Flat-SoA IRs and an In-RAM Differential Overlay
 
 ## Today
 
-- `crates/blaze-zir` and `crates/blaze-air` have initial implementations that the `blaze-two-ir` binary exercises. Integration into the main compiler pipeline remains planned.
+- The original scalar demo and its runner have been removed. The compiler builds typed bodies in `blaze_typeck::typed_body` and lowers them to LIR in `blaze_build::lower_stage_b`.
 - Built: `crates/blaze-cli/src/source_tree.rs` tracks local file and item deltas in memory. Integration with the IDE and REPL remains planned.
 
-## Thesis
+## Original proposal
 
-Blaze's current compiler pipeline translates source bytes across **seven overlapping intermediate representations and lowerings** before emitting machine code (`syntax::Tree` → `blaze-file-items::Outline` / `blaze-surface::FileItemsRoot` → `blaze-lower::LoweredRoot` → `blaze-typeck::BodyView` + sparse `Checked` side-tables → `blaze-flow::Flow` → `blaze-body::Body` → `blaze-body-flow` projecting back into `Flow` → `blaze-lir::Func`), coordinated by ~180k LOC of `crates/blaze-ladder/src/front2` glue. Every redundant lowering duplicates CFG construction, place projection tables, span attribution, and serialization traffic across L1/L2 caches.
+The design and migration steps below describe the original goals of the December 7 proposal.
+
+At the time of the proposal, Blaze's compiler pipeline translated source bytes across **seven overlapping intermediate representations and lowerings** before emitting machine code (`syntax::Tree` → `blaze-file-items::Outline` / `blaze-surface::FileItemsRoot` → `blaze-lower::LoweredRoot` → `blaze-typeck::BodyView` + sparse `Checked` side-tables → `blaze-flow::Flow` → `blaze-body::Body` → `blaze-body-flow` projecting back into `Flow` → `blaze-lir::Func`), coordinated by ~180k LOC of `crates/blaze-ladder/src/front2` glue. Every redundant lowering duplicates CFG construction, place projection tables, span attribution, and serialization traffic across L1/L2 caches.
 
 This spec defines Blaze's end-state compiler core: **exactly two immutable, zero-copy, flat Structure-of-Arrays (SoA) IRs** plus **one in-RAM differential overlay** layered over stateless content-addressed storage:
 
 1. **IR 1 — `ZIR` (`crates/blaze-zir`):** Untyped, per-file, flat SoA representation lowered directly from `crates/parser` tokens, with a cold item-relative span side-table, opaque macro-call nodes, and identical-format macro-expansion side-slabs. Zero dependency on types, name resolution, `cfg`, or other crates.
-2. **IR 2 — `SIL/AIR` (`crates/blaze-air` unified with `crates/blaze-lir`):** Unified typed SSA flat SoA buffer with **single-buffer, two-stage in-place lowering** — Stage A high-level ownership/place/region ops checked in-place by borrowck, moveck, drop elaboration, and O(1) typed lints, then lowered in-place to Stage B raw SSA ops consumed directly by `aegraph` (hot path) and TPDE `DirectFastIselSink` (cold path, `lir_op_allocs == 0`) — paired with check-once polymorphism, Swift-style witness tables, and PGO-guided hot specialization.
+2. **IR 2 — `SIL/AIR` (the proposed AIR crate unified with `crates/blaze-lir`):** Unified typed SSA flat SoA buffer with **single-buffer, two-stage in-place lowering** — Stage A high-level ownership/place/region ops checked in-place by borrowck, moveck, drop elaboration, and O(1) typed lints, then lowered in-place to Stage B raw SSA ops consumed directly by `aegraph` (hot path) and TPDE `DirectFastIselSink` (cold path, `lir_op_allocs == 0`) — paired with check-once polymorphism, Swift-style witness tables, and PGO-guided hot specialization.
 3. **In-memory source overlay:** The CLI tracks file contributions and item deltas using LtHash for live edits. Semantic Code DB queries use the private ix service through `blaze login` and `blaze query`.
 
 ---
@@ -27,8 +29,8 @@ This spec defines Blaze's end-state compiler core: **exactly two immutable, zero
 ## 1. Pre-migration Seam Inventory & Duplication Audit
 
 The table records pre-migration crate names and source line counts from the December 7 audit.
-The live syntax and typed-body crates are `crates/blaze-zir` and `crates/blaze-air`.
-Structured GPU AIR lives in `crates/blaze-air` and its backends in `crates/blaze-gpu-emit`.
+Today syntax lives in `crates/blaze-zir` and typed bodies in `crates/blaze-typeck/src/typed_body`.
+`crates/blaze-gpu-emit` owns structured GPU AIR and its backends.
 
 | Crate / Seam | Non-test LOC | Primary IR / Record | Structural Overlap Replaced |
 |---|---:|---|---|
@@ -126,7 +128,7 @@ Macros never mutate or splice into a parent file's `ZIR` buffer:
 
 ---
 
-## 3. IR 2 — Unified Typed SSA Flat SoA (`SIL/AIR`, `crates/blaze-air` + `crates/blaze-lir`)
+## 3. IR 2 — Unified Typed SSA Flat SoA (`SIL/AIR`, proposed AIR crate + `crates/blaze-lir`)
 
 ### 3.1 Single-Buffer, Two-Stage Architecture
 
@@ -244,7 +246,7 @@ Each phase follows Rule 24 (**whole-ports**: once parity reaches 100%, delete th
 
 ### Phase 1 — Unify `blaze-flow` Borrowck/Moveck Directly onto `Checked` SSA
 
-- **Scope:** Introduce `crates/blaze-air` Stage-A columns (`ops`, `flags`, `tys`, `data`, `extra`, `block_starts`, `places`, `loans`, `subsets`, `local_origins`, `known_outlives`, `drop_flags`). Emit Stage-A ownership SSA directly from `crates/blaze-typeck` (alongside `CheckSummary`). Port `crates/blaze-flow`'s `try_certify_linear_flow`, `moves::inits`, `tier_one`, `tier_two`, and `moves::drop_kind` to operate directly on Stage-A `AirFunc`, wiring `crates/blaze-borrow` constraints straight into `subsets`.
+- **Scope:** Introduce Stage-A columns in the proposed AIR crate (`ops`, `flags`, `tys`, `data`, `extra`, `block_starts`, `places`, `loans`, `subsets`, `local_origins`, `known_outlives`, `drop_flags`). Emit Stage-A ownership SSA directly from `crates/blaze-typeck` (alongside `CheckSummary`). Port `crates/blaze-flow`'s `try_certify_linear_flow`, `moves::inits`, `tier_one`, `tier_two`, and `moves::drop_kind` to operate directly on Stage-A `AirFunc`, wiring `crates/blaze-borrow` constraints straight into `subsets`.
 - **Invariant checks:**
   - 100% pass parity on all rustc moveck/borrowck fixtures and `crates/blaze-flow` planted-bug DSTs.
   - `moves::drop_kind` drives both borrowck and drop elaboration from one single function over Stage-A `AirFunc`.

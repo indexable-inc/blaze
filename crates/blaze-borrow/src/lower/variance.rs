@@ -337,7 +337,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
 
     /// `from`, a region of the subtype's position, related to `into`, the supertype's, at
     /// variance `v`: covariant `from: into`, contravariant `into: from`, invariant both.
-    pub(crate) fn relate_one(&mut self, from: blaze_air::borrow::Origin, into: blaze_air::borrow::Origin, v: Variance) {
+    pub(crate) fn relate_one(&mut self, from: blaze_flow::flow::Origin, into: blaze_flow::flow::Origin, v: Variance) {
         if v != Variance::Contra {
             self.b.subset(from, into);
         }

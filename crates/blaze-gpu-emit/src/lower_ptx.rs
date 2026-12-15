@@ -18,7 +18,7 @@ use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedString, UnmanagedVec};
 use crate::lower_gpu::LowerGpuError;
 use crate::numeric::{u64_low_u8, usize_to_u32_sat};
 use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
-use blaze_air::gpu::{
+use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, FusedSink, FusedStage,
     GpuBuiltinKind, MonoidOp, NodeId, NodeKind, NumericPolicy, RangeU32, RegionId, ScalarTy,
     UnaryOp, ValDef, ValId,
