@@ -437,8 +437,7 @@ pub fn script_can_skip_clang_shelf(
     graph: &UnitGraph<'_>,
     script: UnitId,
     host: &str,
-    files_digest: Option<&str>,
-    producer: Option<&str>,
+    inputs: crate::script_unit::NativeInputs<'_>,
     alloc: Alloc<'_>,
 ) -> bool {
     let Some(unit) = graph.units.get(script.index()) else {
@@ -457,20 +456,16 @@ pub fn script_can_skip_clang_shelf(
     if !host_tools::granted(&table, unit.name.as_str(), alloc).is_empty() {
         return false;
     }
-    let mut features = GuardedVec::with_capacity_in(unit.features.len(), alloc);
-    for f in unit.features.iter() {
-        features.push(f.as_str());
-    }
-    let module_dir = match crate::script_unit::module_of_native_files(
+    let features = with alloc = alloc { crate::module::sorted_unit_features(unit) };
+    let module_dir = match crate::script_unit::module_of_native_inputs(
         store,
         unit.name.as_str(),
         unit.version.as_str(),
         features.as_slice(),
         host,
-        files_digest,
-        producer,
+        inputs,
     ) {
-        Ok(Some(dir)) => dir,
+        Ok(Some((dir, _))) => dir,
         Ok(None) => return false,
         Err(err) => {
             bstd::error::ignored(err, UnitIgnore::SkipShelfProbe);
@@ -1041,6 +1036,56 @@ pub(crate) struct NativePlacement<'s, 'u> {
     pub(crate) target_cfg: &'s [blaze_unit_graph::CfgAtom<'u>],
 }
 
+/// The pure tier has no native store, SDK, binary, or try-compile capability.
+/// Only the pinned version and replayable git questions are supported.
+pub struct SourceInputs<'s> {
+    pub target: &'s str,
+    pub host: &'s str,
+    pub c_mode: CMode,
+    pub spawn: &'s crate::spawn_route::SpawnSetting,
+    pub deadline: Duration,
+}
+
+pub fn source_outputs<'a>(
+    inputs: SourceInputs<'_>, graph: &UnitGraph<'_>, script: UnitId,
+    side_cfg: Option<&[blaze_unit_graph::CfgAtom<'_>]>,
+    tree: &Tree, root: &crate::script_sandbox::ScriptRoot, alloc: Alloc<'a>,
+) -> crate::patches::inproc_eval::InprocOutcome<ScriptRun<'a>> {
+    use crate::patches::inproc_eval::{BailReason, InprocOutcome};
+    let Some(unit) = graph.units.get(script.index()) else { return InprocOutcome::Bail(BailReason::Unsupported) };
+    let Some(serves) = crate::script_unit::served(graph, script) else { return InprocOutcome::Bail(BailReason::Unsupported) };
+    let served = &graph.units[serves.index()];
+    // No metadata or dependency mounts are available here. Reject even an
+    // unresolved edge instead of constructing a partial environment.
+    if !unit.deps.is_empty() || unit.links.is_some() || served.links.is_some()
+        || served.deps.iter().any(|dep| graph.units.get(dep.unit.index()).is_none_or(|dep| dep.links.is_some()))
+    {
+        return InprocOutcome::Bail(BailReason::BuildDependencies);
+    }
+    let target_cfg = side_cfg.unwrap_or(served.cfg.as_slice());
+    let name = unit.name.as_str();
+    let version = unit.version.as_str();
+    let features = with alloc = alloc { crate::module::sorted_unit_features(unit) };
+    let given = Given {
+        package: PackageFacts { name, version, meta: graph.meta_of(unit.package).map(|meta| meta.vars()), links: None },
+        seen: root.seen(), features: &unit.features, target_cfg, target: inputs.target, host: inputs.host, deps: &[],
+    };
+    let env = blaze_build_script::env(&given, alloc);
+    crate::script::source_run(
+        unit, served, target_cfg, features.as_slice(), false,
+        crate::comptime_script::TracedScript {
+            key: ContentId::of("blaze build script source 1", blaze_pins::RUST_TXT.as_bytes()),
+            package: &format!("{name} {version}"),
+            program: unit.root.as_str(), tree, root, env: &env,
+            deps: &dep_mount::DepViews::none(),
+            target: inputs.target, host: inputs.host, c_mode: inputs.c_mode,
+            pins: inputs.spawn.pins.as_ref(), table: &[], probes: None,
+            limits: RunLimits::STANDARD, deadline: inputs.deadline, fuel: blaze_comptime::Fuel::SCRIPT,
+        },
+        alloc,
+    )
+}
+
 pub(crate) fn native_outputs_in<'a>(
     setting: &crate::script_unit::Setting<'_>,
     graph: &UnitGraph<'_>,
@@ -1062,10 +1107,22 @@ pub(crate) fn native_outputs_in<'a>(
         return Err(NativeUnitError::MissingHostTool { package: pkg(), tool: missing });
     }
 
-    let features: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
-
-    // The script's features and the selected side's cfg feed every execution tier.
-    let serves_unit = &graph.units[serves.index()];
+    // Producer-bound calls already admitted a native module, including after
+    // a source refusal. Never reinterpret the checkout on that path.
+    if setting.producer.is_none() && deps.is_empty() && producers.is_empty() && unit.deps.is_empty()
+        && crate::script_unit::served(graph, script) == Some(serves)
+    {
+        let inputs = SourceInputs {
+            host: setting.host, target: setting.target, c_mode: setting.c_mode,
+            spawn: &setting.spawn_setting, deadline: native.deadline,
+        };
+        if let crate::patches::inproc_eval::InprocOutcome::Done(run) =
+            source_outputs(inputs, graph, script, Some(target_cfg), &tree, &root, alloc)
+        {
+            return Ok(run);
+        }
+    }
+    let features = crate::module::sorted_unit_features(unit);
     let facts = PackageFacts { name, version, meta: graph.meta_of(unit.package).map(|meta| meta.vars()), links: unit.links.as_ref().map(|l| l.as_str()) };
     // Brief N8: the key holds each `links` value in the record's form (the wasm sight: a
     // function of the producers' records alone) and what the producers serve (`views.key`
@@ -1080,40 +1137,8 @@ pub(crate) fn native_outputs_in<'a>(
     let given = Given { package: facts, seen: root.seen(), features: &unit.features, target_cfg, target: setting.target, host: setting.host, deps: &keyed };
     let env = blaze_build_script::env(&given, alloc);
 
-    // The engine can already have built the module. Direct callers can answer
-    // even on a cold module store. Never substitute source for a build dependency.
     let pkg_label = pkg();
-    let attempt = crate::script::source_run(
-        unit, serves_unit, target_cfg, &features,
-        // The lock digest also includes ordinary and dev dependencies.
-        // source_run checks the resolved build-script unit's own edges.
-        !deps.is_empty() || !producers.is_empty(),
-        crate::comptime_script::TracedScript {
-            key: ContentId::of("blaze build script source 1", blaze_pins::RUST_TXT.as_bytes()),
-            package: &pkg_label,
-            program: unit.root.as_str(),
-            tree: &tree,
-            root: &root,
-            env: &env,
-            deps: &viewed.views,
-            target: setting.target,
-            host: setting.host,
-            c_mode: setting.c_mode,
-            pins: setting.spawn_setting.pins.as_ref(),
-            table: &setting.table,
-            probes: setting.probes.as_ref(),
-            limits: RunLimits::STANDARD,
-            deadline: native.deadline,
-            fuel: blaze_comptime::Fuel::SCRIPT,
-        },
-        alloc,
-    );
-    match attempt {
-        crate::patches::inproc_eval::InprocOutcome::Done(run) => return Ok(run),
-        crate::patches::inproc_eval::InprocOutcome::Bail(_reason) => {}
-    }
-
-    let module = crate::script_unit::module_of_native_files(setting.store, name, version, &features, setting.host, setting.files_digest, setting.producer).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
+    let module = crate::script_unit::module_for_setting(setting, name, version, features.as_slice()).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
         package: pkg(),
         features: features.iter().map(|f| (*f).to_owned()).collect(),
         store: setting.store.display().to_string(),
@@ -1123,6 +1148,15 @@ pub(crate) fn native_outputs_in<'a>(
     let module = module.to_str().ok_or_else(|| NativeUnitError::Read { path: module.display().to_string(), why: "not UTF-8".to_owned() })?.to_owned();
     let program = format!("{module}/script.bin");
     let module_digest = blaze_sha256::digest(&read_file(native.fs_root, &module, "script.bin")?);
+    if setting.producer.is_some() {
+        let recorded = read_file(native.fs_root, &module, "bin-sha256")?;
+        if !core::str::from_utf8(&recorded).is_ok_and(|sha| blaze_hex::is_encoding(sha.trim(), &module_digest)) {
+            return Err(NativeUnitError::Read {
+                path: program,
+                why: "the native build script no longer matches bin-sha256".to_owned(),
+            });
+        }
+    }
 
     // D71: the host tools the table grants this package, each at its real path, by digest.
     let pin = |why: String| NativeUnitError::PinTable { package: pkg(), why };
@@ -2075,6 +2109,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn archive_only_scripts_cannot_be_replaced_by_an_interpretable_source() {
+        use crate::patches::inproc_eval::{BailReason, InprocOutcome};
+        let alloc = blaze_own::testing::heap().alloc();
+        let tree = crate::script_sandbox::mem_tree([
+            ("build.rs", b"fn main() {}".as_slice()),
+            ("extra.rs", b"".as_slice()),
+        ], "", None);
+        let spawn = crate::spawn_route::SpawnSetting::off();
+        let host = "aarch64-apple-darwin";
+        for (name, version) in [
+            ("crossbeam-deque", "0.8.8"), ("crossbeam-epoch", "0.9.21"),
+            ("zmij", "1.0.23"), ("encoding_rs", "0.8.44"),
+        ] {
+            let mut build = unit(name, UnitKind::BuildScript, &[], None);
+            let mut served = unit(name, UnitKind::Lib, &[], Some(0));
+            build.version = unit_text(version);
+            served.version = unit_text(version);
+            let graph = unit_graph(Resolver::V2, [build, served]);
+            let inputs = super::SourceInputs {
+                host, target: host, c_mode: CMode::Deferred, spawn: &spawn,
+                deadline: crate::native_setting::NATIVE_RUN_DEADLINE,
+            };
+            let result = super::source_outputs(
+                inputs, &graph, UnitId(0), None, &tree, &crate::script_sandbox::ScriptRoot::package(), alloc,
+            );
+            assert!(matches!(result, InprocOutcome::Bail(BailReason::Unsupported)), "{name}");
+        }
+    }
+
+    #[test]
     fn linux_reports_missing_host_tools_without_falling_back() {
         const LINUX: &str = "aarch64-unknown-linux-gnu";
         const MACOS: &str = "aarch64-apple-darwin";
@@ -2165,26 +2229,30 @@ pub(crate) mod tests {
         // binary even when the script already emitted a valid instruction.
         let runtime = crate::script::ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).expect("runtime");
         let side_cfg = [CfgAtom::pair("target_os", "linux", alloc)];
-        let run_source = |source: &str| {
+        let run_source = |setting: &crate::script_unit::Setting<'_>, source: &str| {
             let tree = crate::script_sandbox::mem_tree([("build.rs", source.as_bytes())], "", None);
             crate::script_unit::outputs_given(
-                &runtime, &linux_setting, &graph, UnitId(8), Some(&side_cfg), tree,
+                &runtime, setting, &graph, UnitId(8), Some(&side_cfg), tree,
                 crate::script_sandbox::ScriptRoot::package(), &[], alloc,
             )
         };
         // Only the selected side has target_os. Dropping side_cfg would bail
         // at unwrap() and incorrectly require a compiled module.
-        let run = run_source(r#"fn main() {
+        let run = run_source(&linux_setting, r#"fn main() {
             let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
             println!("cargo:rustc-env=SOURCE={os}");
         }"#).expect("source run");
         assert_eq!(run.outputs.env.len(), 1);
         assert_eq!(run.outputs.env[0].0.as_str(), "SOURCE");
         assert_eq!(run.outputs.env[0].1.as_str(), "linux");
-        let refused = run_source(r#"fn main() {
+        let refused = run_source(&linux_setting, r#"fn main() {
             println!("cargo:rustc-env=SOURCE=yes");
             let out = std::env::var_os("OUT_DIR");
         }"#);
+        assert!(matches!(refused, Err(crate::script_unit::UnitScriptError::Native(super::NativeUnitError::NoModule { .. }))));
+        let mut admitted = make_setting(LINUX, blaze_build_script::toolchain::Sysroot::LinuxHost);
+        admitted.producer = Some("0000000000000000000000000000000000000000000000000000000000000000");
+        let refused = run_source(&admitted, "fn main() {}");
         assert!(matches!(refused, Err(crate::script_unit::UnitScriptError::Native(super::NativeUnitError::NoModule { .. }))));
 
         jobs.end().expect("end jobs");

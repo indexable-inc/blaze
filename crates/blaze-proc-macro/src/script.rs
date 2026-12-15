@@ -188,9 +188,16 @@ pub(crate) fn source_run<'a>(
     if unit.kind != blaze_unit_graph::UnitKind::BuildScript
         || unit.root.as_str() != "build.rs"
         || unit.package != served.package
+        || unit.name != served.name
+        || unit.version != served.version
         || unit.features != served.features
         || !unit.features.iter().map(|feature| feature.as_str()).eq(features.iter().copied())
     {
+        return InprocOutcome::Bail(BailReason::Unsupported);
+    }
+    // Only the archive admission site can attest the entire package. A script
+    // with a missing proof must not pass through the generic interpreter.
+    if build_scripts::requires_archive(unit.name.as_str()) {
         return InprocOutcome::Bail(BailReason::Unsupported);
     }
     // Preserve the native materializer's refusal of unpopulated submodules.
@@ -226,11 +233,11 @@ pub(crate) fn source_run<'a>(
 
     // Only the immutable package case has the archive lane's guarantees
     // about sibling inputs. A workspace script still gets the pure interpreter.
-    if matches!(script.tree, Tree::Mem { git: None, .. })
-        && crate::patches::registry_entry(crate::patches::PatchKind::BuildScript, unit.name.as_str()).is_some()
-        && let Some(defaults) = build_scripts::default_target_cfg(script.target)
-        && let Some((rustc_minor, is_nightly)) = build_scripts::pinned_rustc_info()
-    {
+    let recipe = matches!(script.tree, Tree::Mem { git: None, .. })
+        && crate::patches::registry_entry(crate::patches::PatchKind::BuildScript, unit.name.as_str()).is_some();
+    if let Some((defaults, (rustc_minor, is_nightly))) = recipe.then(|| {
+        build_scripts::default_target_cfg(script.target).zip(build_scripts::pinned_rustc_info())
+    }).flatten() {
         // Check the actual spelling served to env::var. Distinct cfg atoms can
         // map to the same variable, and an omitted atom is significant too
         // (serde_json unwraps both arch and pointer width).
@@ -284,9 +291,7 @@ pub(crate) fn source_run<'a>(
     let mut outcome = crate::comptime_script::evaluate_source(source, false, &script, alloc);
     // The scheduler saves reads separately from the base. Record the actual
     // bytes interpreted, never a second read that could race a checkout edit.
-    if let InprocOutcome::Done(run) = &mut outcome
-        && matches!(script.tree, Tree::Dir(..))
-    {
+    if let (InprocOutcome::Done(run), Tree::Dir(..)) = (&mut outcome, script.tree) {
         let subject = format!("file:{path}");
         let at = run.reads.partition_point(|read| read.subject < subject);
         run.reads.insert(at, Read {
@@ -723,12 +728,11 @@ fn run_native_build_script_in(
         }
     };
     let mut needs_sh = bin_bytes.starts_with(b"#!");
-    if let Some(&(_, rustc_val)) = dedup_env.iter().find(|&&(k, _)| k == "RUSTC")
-        && rustc_val.starts_with('/')
-        && let Ok(canon_rustc) = fs::canonicalize(rustc_val)
-        && canon_rustc.is_file()
-        && let Some(canon_rustc_str) = canon_rustc.to_str()
-    {
+    let canon_rustc = dedup_env.iter().find(|&&(k, _)| k == "RUSTC")
+        .filter(|(_, value)| value.starts_with('/'))
+        .and_then(|(_, value)| fs::canonicalize(value).ok())
+        .filter(|path| path.is_file());
+    if let Some(canon_rustc_str) = canon_rustc.as_deref().and_then(Path::to_str) {
         let under_root = canon_extra.iter().any(|dir| {
             canon_rustc_str.starts_with(dir.as_str())
                 && canon_rustc_str.as_bytes().get(dir.len()) == Some(&b'/')
@@ -736,9 +740,7 @@ fn run_native_build_script_in(
             && canon_rustc_str.as_bytes().get(manifest_str.len()) == Some(&b'/'));
         if under_root {
             push_helper(&mut helper_paths, canon_rustc_str);
-            if let Ok(rustc_bytes) = fs::read(&canon_rustc)
-                && rustc_bytes.starts_with(b"#!")
-            {
+            if fs::read(canon_rustc_str).is_ok_and(|bytes| bytes.starts_with(b"#!")) {
                 needs_sh = true;
             }
         }
@@ -838,9 +840,7 @@ fn run_native_build_script_in(
             let Some(directive) = rest else { continue };
             if let Some(v) = directive.strip_prefix("rustc-cfg=") {
                 cfgs.push(v.to_owned());
-            } else if let Some(v) = directive.strip_prefix("rustc-env=")
-                && let Some((k, val)) = v.split_once('=')
-            {
+            } else if let Some((k, val)) = directive.strip_prefix("rustc-env=").and_then(|v| v.split_once('=')) {
                 rustc_envs.push((k.to_owned(), val.to_owned()));
             }
         }
@@ -1480,9 +1480,7 @@ pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: 
     };
     if Path::new("/bin/sh").exists() {
         push_unique(helpers, "/bin/sh");
-        if let Ok(real_sh) = fs::canonicalize("/bin/sh")
-            && let Some(s) = real_sh.to_str()
-        {
+        if let Some(s) = fs::canonicalize("/bin/sh").ok().as_deref().and_then(Path::to_str) {
             push_unique(helpers, s);
         }
     }
@@ -1495,10 +1493,8 @@ pub(crate) fn append_posix_sh_confinement(helpers: &mut Vec<String>, read_dirs: 
                 push_unique(helpers, shell);
             }
         }
-        if let Ok(selected) = fs::canonicalize("/private/var/select/sh")
-            && selected.is_file()
-            && let Some(s) = selected.to_str()
-        {
+        let selected = fs::canonicalize("/private/var/select/sh").ok().filter(|path| path.is_file());
+        if let Some(s) = selected.as_deref().and_then(Path::to_str) {
             push_unique(helpers, s);
         }
         if Path::new("/private/var/select").is_dir() {

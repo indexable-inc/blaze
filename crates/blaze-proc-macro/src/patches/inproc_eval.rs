@@ -366,7 +366,7 @@ impl<'a, H: Host> Machine<'a, H> {
             "std::process::Command::new" => {
                 let [program] = args_ref else { return Err(Unsupported.into()) };
                 let program = program.string()?;
-                if !matches!(program, "git" | "rustc") && !program.ends_with("/rustc") {
+                if !matches!(program, "git" | "rustc") {
                     return Err(BailReason::Command.into());
                 }
                 V::Command { program: program.to_owned(), args: Vec::new(), cwd: None }
@@ -431,14 +431,14 @@ impl<'a, H: Host> Machine<'a, H> {
                 let V::Path(path) = value else { return Err(Unsupported) };
                 return join(&path, arg.string()?);
             }
-            if let V::Array(items) = &value && name == "contains" {
+            if let (V::Array(items), "contains") = (&value, name) {
                 for item in items.iter() {
                     if item.equal(arg)? { return Ok(V::Bool(true)); }
                 }
                 return Ok(V::Bool(false));
             }
             if let V::Bytes(bytes) = &value {
-                if let V::Int(byte) = arg && name == "contains" {
+                if let (V::Int(byte), "contains") = (arg, name) {
                     return Ok(V::Bool(bytes.contains(&u8::try_from(*byte).map_err(|_| Unsupported)?)));
                 }
                 let V::Bytes(part) = arg else { return Err(Unsupported) };
@@ -764,6 +764,49 @@ fn set_git_revision_hash() {
     }
 
     #[test]
+    fn ripgrep_source_admission_needs_no_native_runner_or_probe_table() {
+        use crate::native_unit::{SourceInputs, source_outputs, tests::{unit, unit_graph, unit_text}};
+        use blaze_unit_graph::{CfgAtom, Resolver, UnitId, UnitKind};
+        let target = "aarch64-apple-darwin";
+        with_script("macos", "", target, |script, alloc| {
+            let mut build = unit("ripgrep", UnitKind::BuildScript, &[], None);
+            let mut served = unit("ripgrep", UnitKind::Lib, &[], Some(0));
+            build.version = unit_text("16.0.0");
+            served.version = unit_text("16.0.0");
+            served.cfg.push(CfgAtom::pair("target_env", "", alloc));
+            served.cfg.push(CfgAtom::pair("target_os", "macos", alloc));
+            let graph = unit_graph(Resolver::V2, [build, served]);
+            let spawn = crate::spawn_route::SpawnSetting::off();
+            let attempt = |tree: &Tree| source_outputs(
+                SourceInputs { host: target, target, c_mode: CMode::Deferred, spawn: &spawn, deadline: script.deadline },
+                &graph, UnitId(0), None, tree, script.root, alloc,
+            );
+            let mut samples = [std::time::Duration::ZERO; 7];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                let InprocOutcome::Done(run) = attempt(script.tree) else { panic!("ripgrep requested native compilation") };
+                *sample = start.elapsed();
+                assert_eq!(run.outputs.env[0].1.as_str(), "ababababab");
+                assert_eq!(run.reads[0].subject, "git:\nrev-parse --short=10 HEAD");
+            }
+            samples.sort_unstable();
+            if !cfg!(debug_assertions) {
+                assert!(samples[3].as_micros() < 1000, "ripgrep median {:?}", samples[3]);
+            }
+            for edited in [
+                RIPGREP.replace("Command::new(\"git\")", "Command::new(\"custom\")"),
+                RIPGREP.replace("set_windows_exe_options();", r#"std::fs::write("a", "b").unwrap();"#),
+                RIPGREP.replace("set_windows_exe_options();", "std::env::vars();"),
+                RIPGREP.replace("set_windows_exe_options();", r#"std::env::var("PATH");"#),
+                RIPGREP.replace("set_windows_exe_options();", r#"std::env::var_os("OUT_DIR");"#),
+            ] {
+                let tree = crate::script_sandbox::mem_tree([("build.rs", edited.as_bytes())], "", None);
+                assert!(matches!(attempt(&tree), InprocOutcome::Bail(_)), "{edited}");
+            }
+        });
+    }
+
+    #[test]
     fn resolved_build_edges_prevent_source_execution() {
         use crate::native_unit::tests::unit;
         use blaze_unit_graph::UnitKind;
@@ -851,6 +894,7 @@ fn set_git_revision_hash() {
                 r#"fn main() { std::process::Command::new("git").arg("push"); }"#,
                 r#"fn a() {} fn b() { println!("cargo:rustc-cfg=b"); } fn main() { let a = b; a(); }"#,
                 r#"fn main() { std::process::Command::new("cc").output().unwrap(); }"#,
+                r#"fn main() { std::process::Command::new("/custom/rustc").arg("-vV").output(); }"#,
                 r#"fn main() { std::process::Command::new("git").arg("push").output().unwrap(); }"#,
                 r#"fn main() { eprintln!("warning"); }"#,
                 r#"fn main() { panic!("stop"); }"#,
